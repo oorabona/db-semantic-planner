@@ -212,6 +212,7 @@ orm.select('users').orderBy([
 integer naming a selected column by position:
 
 ```typescript
+// doctest: typecheck
 import { createOrm, ref, schema, subquery } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 

@@ -5,8 +5,9 @@ imported, and executed; a parse error, import failure, or runtime throw fails
 the suite. Blocks marked `real-db-only` run in the separate real-database
 workflow, not the compile-only run. Blocks marked `skip`, and blocks rejected
 as fragment continuations by the heuristic, are not executed; `pnpm
-check:docs-ledger` counts them and nothing more. This harness does not
-type-check blocks.
+check:docs-ledger` counts them and nothing more. Blocks marked
+`// doctest: typecheck` also compile with the repository's TypeScript configuration
+before execution. Use this marker for examples of declared relation types.
 
 ## Scope
 
@@ -25,7 +26,7 @@ Run `pnpm check:docs-ledger` to print the live source and code-block totals.
 
 1. `doctest.ts` extracts `typescript` / `ts` fences tokenized by markdown-it, including those in blockquotes and lists,
    capturing file path, line number, block index, and optional
-   annotations (`// doctest: skip — <reason>`, `// doctest: real-db-only — <reason>`).
+   annotations (`// doctest: skip — <reason>`, `// doctest: real-db-only — <reason>`, `// doctest: typecheck`).
 
 2. `generate-tests.ts` emits one `*.test.ts` per source bucket that produces at
    least one test case into the active mode's flat `__generated__/compile-only/`

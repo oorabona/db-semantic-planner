@@ -46,8 +46,14 @@ describe('declared inverse cardinality', () => {
 			users,
 			posts: { ...posts, authorId: ref('users', { inverse: 'authored' }) },
 		});
-		expect(authored.options.inverse).toBe(inverse);
-		expect(shape.definition.posts.authorId.options.inverse).toBe(inverse);
+		expect(authored.options.inverse).toStrictEqual({
+			name: 'authored',
+			many: true,
+		});
+		expect(shape.definition.posts.authorId.options.inverse).toStrictEqual({
+			name: 'authored',
+			many: true,
+		});
 		expect(shape.model.getRelation('users.authored')).toEqual(
 			legacy.model.getRelation('users.authored'),
 		);
@@ -117,8 +123,9 @@ describe('declared inverse cardinality', () => {
 				column,
 				'users',
 				JSON.stringify(name),
-				many ? 'hasOne' : 'hasMany',
-				cardinality,
+				many
+					? 'as hasOne, but the foreign key produces hasMany'
+					: 'as hasMany, but the foreign key produces hasOne',
 			]) {
 				expect(() => build(!many)).toThrow(part);
 			}
@@ -151,6 +158,7 @@ describe('declared inverse cardinality', () => {
 		{ name: 7, many: true },
 		{ name: 'authored', many: 1 },
 		{ name: 'authored', many: false, ['other' as string]: true },
+		{ name: 'authored', many: true, [Symbol('extra')]: true },
 	])(
 		'rejects malformed inverse options before cardinality validation (%j)',
 		(inverse) => {
@@ -193,7 +201,9 @@ describe('declared inverse cardinality', () => {
 			if (!(error instanceof SchemaValidationError)) throw error;
 			message = error.message;
 		}
-		expect(() => build({ name, many: false })).toThrow(message);
+		const mismatched = () => build({ name, many: false });
+		expect(mismatched).toThrow(SchemaValidationError);
+		expect(mismatched).toThrow(expect.objectContaining({ message }));
 	});
 
 	it.each([
@@ -262,6 +272,29 @@ describe('declared inverse cardinality', () => {
 			);
 		},
 	);
+
+	it('refuses an object inverse on an inherited constraint for an absent table', () => {
+		const defaults = {
+			missing: {
+				foreignKeys: [
+					ref('users', {
+						name: 'owned_posts',
+						columns: ['ownerId'],
+						inverse: { name: 'owned', many: true },
+					}),
+				],
+			},
+		};
+		const constraints = Object.setPrototypeOf({}, defaults);
+		const build = () => schema({ users }, constraints);
+		expect(build).toThrow(SchemaValidationError);
+		expect(build).toThrow(
+			expect.objectContaining({
+				table: 'missing',
+				message: expect.stringMatching(/owned_posts.*string inverse/),
+			}),
+		);
+	});
 
 	it('uses the declared-name refusal for an object inverse combined with roles', () => {
 		const build = () =>

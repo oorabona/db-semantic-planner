@@ -1266,10 +1266,12 @@ function validateConstraintInverseOptions(
 ): void {
 	if (!constraints) return;
 	// Table builders look up constraints by name, including inherited entries.
-	const names = new Set([
-		...Object.getOwnPropertyNames(constraints),
-		...tableNames,
-	]);
+	const names = new Set(tableNames);
+	let owner: object | null = constraints;
+	while (owner !== null && owner !== Object.prototype) {
+		for (const table of Object.getOwnPropertyNames(owner)) names.add(table);
+		owner = Object.getPrototypeOf(owner);
+	}
 	for (const table of names) {
 		for (const fk of constraints[table]?.foreignKeys ?? []) {
 			const { inverse } = fk.options;

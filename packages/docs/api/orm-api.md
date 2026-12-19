@@ -663,16 +663,15 @@ const changed = await orm.select('users')
 Filter by related records without loading them:
 
 ```typescript
-import { Pool } from 'pg';
+// doctest: typecheck
 import { schema, ref, createOrm, eq, exists, notExists, some, every, none } from '@dbsp/core';
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
 const __db = schema({
   users: { id: 'integer', name: 'string' },
   posts: { id: 'integer', userId: ref('users', { inverse: { name: 'posts', many: true } }), published: 'boolean' },
 } as const);
-const __pool = new Pool({ connectionString: process.env.DATABASE_URL });
-const __orm = createOrm({ schema: __db, adapter: createPgAdapter(__pool) });
+const __orm = createOrm({ schema: __db, adapter: createPgCompileOnlyAdapter() });
 
 // Users who have at least one post
 __orm.select('users').where(exists('posts'))

@@ -321,9 +321,11 @@ type OrmRelationRef<
 			DB[Target] extends Record<string, unknown>
 				? DB[Target]
 				: Record<never, never>,
-			Omit<
-				RowToColumnRefs<Target, DB[Target], InputFor<DB, Inputs, Target>>,
-				'_type' | '*'
+			Readonly<
+				Omit<
+					RowToColumnRefs<Target, DB[Target], InputFor<DB, Inputs, Target>>,
+					'_type' | '*'
+				>
 			>
 		>
 	: never;

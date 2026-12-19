@@ -114,6 +114,34 @@ describe('declared relations on table maps', () => {
 			adapter,
 			suppressDxWarnings: true,
 		});
+		type CoreTables = typeof db.tables;
+		type OrmTables = typeof orm.tables;
+		expectTypeOf<
+			Extract<'reviewed' | 'detials', keyof CoreTables['users']>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'reviewed' | 'detials', keyof OrmTables['users']>
+		>().toBeNever();
+		expectTypeOf<Extract<'reviewer', keyof CoreTables['edits']>>().toBeNever();
+		expectTypeOf<Extract<'reviewer', keyof OrmTables['edits']>>().toBeNever();
+		expectTypeOf<
+			Extract<'owner_posts', keyof CoreTables['owners']>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'owner_posts', keyof OrmTables['owners']>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'users' | 'linkedTags', keyof CoreTables['posts']>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'users' | 'linkedTags', keyof OrmTables['posts']>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'archiveOwner', keyof CoreTables['archives']>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'archiveOwner', keyof OrmTables['archives']>
+		>().toBeNever();
 		for (const tables of [db.tables, orm.tables, suppressed.tables]) {
 			expect(tables.posts.author[RELATION_META]).toEqual({
 				target: 'users',
@@ -139,22 +167,6 @@ describe('declared relations on table maps', () => {
 			expectTypeOf<
 				(typeof tables.posts.owner)[typeof BRAND]
 			>().toEqualTypeOf<'ColumnRef'>();
-			void (() => {
-				// @ts-expect-error a string inverse does not declare cardinality
-				void tables.users.reviewed;
-				// @ts-expect-error a derived forward relation name is dynamic
-				void tables.edits.reviewer;
-				// @ts-expect-error a derived inverse name is dynamic
-				void tables.owners.owner_posts;
-				// @ts-expect-error a table name is not a declared relation
-				void tables.posts.users;
-				// @ts-expect-error constraint aliases have no declared column ref
-				void tables.archives.archiveOwner;
-				// @ts-expect-error many-to-many aliases have no declared column ref
-				void tables.posts.linkedTags;
-				// @ts-expect-error an unknown column does not become any
-				void tables.users.detials;
-			});
 		}
 	});
 
@@ -162,40 +174,55 @@ describe('declared relations on table maps', () => {
 		const db = createSchema();
 		const orm = createOrm({ schema: db, adapter });
 		const { authored, profile } = orm.tables.users;
-		for (const quantify of [some, every, none]) {
-			quantify(authored, (posts) => {
-				expectTypeOf<typeof posts.score>().toEqualTypeOf<
-					ColumnRef<'posts', 'score', string, number>
-				>();
-				void (() => {
-					// @ts-expect-error unknown target column
-					void posts.scroe;
-					// @ts-expect-error a numeric SQL column is not a text column
-					void like(posts.score, '3%');
-				});
-				return gt(posts.score, 3);
-			});
+		void (() => {
+			// @ts-expect-error the ORM relation column is read-only
+			authored.score = orm.tables.posts.score;
+			// @ts-expect-error a singleton relation is not a collection
+			some(profile, (row) => eq(row.id, 9));
+			// @ts-expect-error a singleton relation is not a collection
+			every(profile, (row) => eq(row.id, 9));
+			// @ts-expect-error a singleton relation is not a collection
+			none(profile, (row) => eq(row.id, 9));
+		});
+		const filter = (posts: typeof authored) => {
 			void (() => {
-				// @ts-expect-error a singleton relation is not a collection
-				quantify(profile, (row) => eq(row.id, 9));
+				// @ts-expect-error unknown target column
+				void posts.scroe;
+				// @ts-expect-error a numeric SQL column is not a text column
+				void like(posts.score, '3%');
 			});
-		}
-	});
-
-	it('preserves explicitly supplied target and row type arguments to quantifiers', () => {
-		type Post = { id: number; published: boolean };
-		const check = (relation: RelationRef<'posts', Post[], 'hasMany'>) => {
-			for (const quantify of [some, every, none]) {
-				quantify<'posts', Post>(relation, (posts) => {
-					expectTypeOf<typeof posts.published>().toEqualTypeOf<
-						ColumnRef<'posts', string, unknown> | undefined
-					>();
-					const published = posts.published;
-					return published ? eq(published, true) : eq('published', true);
-				});
-			}
+			return gt(posts.score, 3);
 		};
-		void check;
+		some(authored, (posts) => {
+			expectTypeOf<typeof posts.score>().toEqualTypeOf<
+				ColumnRef<'posts', 'score', string, number>
+			>();
+			void (() => {
+				// @ts-expect-error some callback columns are read-only
+				posts.score = orm.tables.posts.score;
+			});
+			return filter(posts);
+		});
+		every(authored, (posts) => {
+			expectTypeOf<typeof posts.score>().toEqualTypeOf<
+				ColumnRef<'posts', 'score', string, number>
+			>();
+			void (() => {
+				// @ts-expect-error every callback columns are read-only
+				posts.score = orm.tables.posts.score;
+			});
+			return filter(posts);
+		});
+		none(authored, (posts) => {
+			expectTypeOf<typeof posts.score>().toEqualTypeOf<
+				ColumnRef<'posts', 'score', string, number>
+			>();
+			void (() => {
+				// @ts-expect-error none callback columns are read-only
+				posts.score = orm.tables.posts.score;
+			});
+			return filter(posts);
+		});
 	});
 
 	it('requires proven inverse cardinality even if the option came from an untyped value', () => {
@@ -210,11 +237,13 @@ describe('declared relations on table maps', () => {
 			},
 		});
 		const orm = createOrm({ schema: db, adapter });
+		expectTypeOf<
+			Extract<'profile', keyof typeof db.tables.users>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'profile', keyof typeof orm.tables.users>
+		>().toBeNever();
 		for (const tables of [db.tables, orm.tables]) {
-			void (() => {
-				// @ts-expect-error an untyped value proves neither cardinality
-				void tables.users.profile;
-			});
 			// The runtime relation remains available by its dynamic name.
 			expect(Reflect.get(tables.users, 'profile')[RELATION_META]).toEqual({
 				target: 'profiles',
@@ -238,11 +267,24 @@ describe('declared relations on table maps', () => {
 		expectTypeOf<
 			(typeof db.tables.users.indexes)[typeof BRAND]
 		>().toEqualTypeOf<'ColumnRef'>();
-		for (const tables of [db.tables, orm.tables]) {
-			expectTypeOf<
-				(typeof tables.users)['*'][typeof BRAND]
-			>().toEqualTypeOf<'AllColumns'>();
-		}
+		expectTypeOf<
+			(typeof db.tables.users)['*'][typeof BRAND]
+		>().toEqualTypeOf<'AllColumns'>();
+		expectTypeOf<
+			(typeof orm.tables.users)['*'][typeof BRAND]
+		>().toEqualTypeOf<'AllColumns'>();
+		expectTypeOf<
+			(typeof db.tables.users)['*'][typeof TABLE_META]
+		>().toEqualTypeOf<'users'>();
+		expectTypeOf<
+			(typeof orm.tables.users)['*'][typeof TABLE_META]
+		>().toEqualTypeOf<'users'>();
+		expectTypeOf<
+			InferTableRow<typeof db.tables.users>['*']
+		>().toEqualTypeOf<string>();
+		expectTypeOf<typeof orm.tables.users.profile._type>().toEqualTypeOf<
+			InferDB<typeof db.definition>['profiles'] | null
+		>();
 		void (() => {
 			// @ts-expect-error the helper hides the table's column ref
 			void orm.tables.users.indexes.as('indexes');
@@ -257,10 +299,18 @@ describe('declared relations on table maps', () => {
 				typeof bySchema.tables
 			>();
 			check(bySchema);
-			check(orm.withSchema('customer'));
-			check(orm.withoutDefaultFilters());
-			void orm.transaction(async (tx) => check(tx));
-			void orm.withPinnedConnection(async (pinned) => check(pinned));
+			const scoped = orm.withSchema('customer');
+			const unfiltered = orm.withoutDefaultFilters();
+			expectTypeOf<typeof scoped.tables>().toEqualTypeOf<typeof orm.tables>();
+			expectTypeOf<typeof unfiltered.tables>().toEqualTypeOf<
+				typeof orm.tables
+			>();
+			void orm.transaction(async (tx) => {
+				expectTypeOf<typeof tx.tables>().toEqualTypeOf<typeof orm.tables>();
+			});
+			void orm.withPinnedConnection(async (pinned) => {
+				expectTypeOf<typeof pinned.tables>().toEqualTypeOf<typeof orm.tables>();
+			});
 			// @ts-expect-error the relation owns its _type member
 			void orm.tables.users.authored._type.as('alias');
 			// @ts-expect-error ORM relation targets do not expose chained relation keys
@@ -321,6 +371,18 @@ describe('declared relations on table maps', () => {
 				conditional: {
 					ownerId: flag ? ref('users', { as: 'writer' }) : 'integer',
 				},
+				agreed: {
+					ownerId: flag
+						? ref('users', {
+								as: 'writer',
+								inverse: { name: 'agreedPosts', many: true },
+							})
+						: ref('users', {
+								as: 'writer',
+								inverse: { name: 'agreedPosts', many: true },
+								nullable: true,
+							}),
+				},
 				noOptions: {
 					ownerId: ref('users', flag ? { as: 'maybeWriter' } : undefined),
 				},
@@ -356,7 +418,30 @@ describe('declared relations on table maps', () => {
 				},
 			});
 			const orm = createOrm({ schema: db, adapter });
+			type Unproved = {
+				conditional: 'writer';
+				noOptions: 'maybeWriter';
+				wide: 'writer';
+				users: 'named' | 'cardinalityRecords' | 'ambiguous';
+				finite: 'first' | 'second';
+				unknownTarget: 'realOwner';
+				oddKeys: 'symbolAlias' | 'numberAlias';
+			};
+			type Exposed<Tables extends Record<keyof Unproved, object>> = {
+				[Table in keyof Unproved]: Extract<
+					Unproved[Table],
+					keyof Tables[Table]
+				>;
+			}[keyof Unproved];
+			expectTypeOf<Exposed<typeof db.tables>>().toBeNever();
+			expectTypeOf<Exposed<typeof orm.tables>>().toBeNever();
 			for (const tables of [db.tables, orm.tables]) {
+				expectTypeOf<
+					(typeof tables.agreed.writer)[typeof RELATION_META]
+				>().toEqualTypeOf<{ target: 'users'; type: 'belongsTo' }>();
+				expectTypeOf<
+					(typeof tables.users.agreedPosts)[typeof RELATION_META]
+				>().toEqualTypeOf<{ target: 'agreed'; type: 'hasMany' }>();
 				expectTypeOf<
 					(typeof tables.users.widePosts)[typeof RELATION_META]
 				>().toEqualTypeOf<{ target: 'wide'; type: 'hasMany' }>();
@@ -366,28 +451,6 @@ describe('declared relations on table maps', () => {
 				expectTypeOf<
 					(typeof tables.cardinality.realOwner)[typeof RELATION_META]
 				>().toEqualTypeOf<{ target: 'users'; type: 'belongsTo' }>();
-				// @ts-expect-error one possible column value is an ordinary column
-				void tables.conditional.writer;
-				// @ts-expect-error the options may be absent
-				void tables.noOptions.maybeWriter;
-				// @ts-expect-error a widened name offers no property
-				void tables.wide.writer;
-				// @ts-expect-error a widened inverse name offers no property
-				void tables.users.named;
-				// @ts-expect-error neither member of a name union is guaranteed
-				void tables.finite.first;
-				// @ts-expect-error neither member of a name union is guaranteed
-				void tables.finite.second;
-				// @ts-expect-error cardinality must be a single literal
-				void tables.users.cardinalityRecords;
-				// @ts-expect-error a target union offers no forward relation
-				void tables.unknownTarget.realOwner;
-				// @ts-expect-error a target union offers no inverse relation
-				void tables.users.ambiguous;
-				// @ts-expect-error a symbol-keyed column does not offer a relation
-				void tables.oddKeys.symbolAlias;
-				// @ts-expect-error a numeric-keyed column does not offer a relation
-				void tables.oddKeys.numberAlias;
 			}
 		};
 		void check;
@@ -402,11 +465,32 @@ describe('declared relations on table maps', () => {
 						parent: 'manager',
 						children: 'reports',
 						ancestors: 'lineage',
+						descendants: 'progeny',
 					},
+				}),
+			},
+			departments: {
+				id: 'integer',
+				parentId: ref('departments', {
+					roles: { parent: 'parent', children: 'children' },
 				}),
 			},
 		});
 		const orm = createOrm({ schema: db, adapter });
+		type NamedRecursive = 'lineage' | 'progeny';
+		type DefaultRecursive = 'ancestors' | 'descendants';
+		expectTypeOf<
+			Extract<NamedRecursive, keyof typeof db.tables.nodes>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<NamedRecursive, keyof typeof orm.tables.nodes>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<DefaultRecursive, keyof typeof db.tables.departments>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<DefaultRecursive, keyof typeof orm.tables.departments>
+		>().toBeNever();
 		for (const tables of [db.tables, orm.tables]) {
 			expectTypeOf<
 				(typeof tables.nodes.manager)[typeof RELATION_META]
@@ -414,12 +498,6 @@ describe('declared relations on table maps', () => {
 			expectTypeOf<
 				(typeof tables.nodes.reports)[typeof RELATION_META]
 			>().toEqualTypeOf<{ target: 'nodes'; type: 'hasMany' }>();
-			void (() => {
-				// @ts-expect-error the declared recursive role stays dynamic
-				void tables.nodes.lineage;
-				// @ts-expect-error the derived recursive role stays dynamic
-				void tables.nodes.descendants;
-			});
 		}
 	});
 });

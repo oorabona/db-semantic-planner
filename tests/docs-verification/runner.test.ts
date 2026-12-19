@@ -70,6 +70,31 @@ test('a real-db module imports expect around an already-clean block', () => {
 	);
 });
 
+test('type-checked blocks require a declared inverse for literal table-map access', async () => {
+	const readPosts = (inverse: string) => `
+		const declared = schema({
+			users: { id: 'integer' },
+			posts: { id: 'integer', authorId: ref('users', { inverse: ${inverse} }) },
+		});
+		const typed = createOrm({ schema: declared, adapter: createPgCompileOnlyAdapter() });
+		typed.select('users').where(some(typed.tables.users.posts, post => eq(post.id, 1))).dump();
+	`;
+	const loose = readPosts("'posts'");
+	const checked = { typecheck: true };
+	await runBlock(loose, [], 'relation-example.md', 10);
+	await assert.rejects(
+		runBlock(loose, [], 'relation-example.md', 10, checked),
+		/relation-example\.md:10.*TS2339.*Property 'posts' does not exist/s,
+	);
+	await runBlock(
+		readPosts("{ name: 'posts', many: true }"),
+		[],
+		'relation-example.md',
+		10,
+		checked,
+	);
+});
+
 test('hoisted imports retain local runtime bindings and filter matching ambient names', async () => {
 	const source =
 		"import * as core from '@dbsp/core';\nimport { rawExists as exists } from '@dbsp/core';\nthrow new Error(exists === core.rawExists ? 'ok' : 'wrong');";

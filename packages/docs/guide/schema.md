@@ -151,6 +151,7 @@ The schema you pass to `createOrm()` drives full TypeScript inference from schem
 Pass that `Schema<T>` object directly to `createOrm({ schema })`:
 
 ```typescript
+// doctest: typecheck
 import { createOrm, ref, schema } from '@dbsp/core';
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 

@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { CompilerOptions } from 'typescript';
 import type { BlockImport } from './block-source.js';
 import {
 	ensureOwnedGeneratedDirectory,
@@ -128,8 +129,9 @@ function emittedImports(
  * Shared __defaultDb schema literal injected into both compile-only and real-DB setups.
  * All id columns carry primaryKey: true so FK references are valid in a real PG.
  * Blocks that need exotic tables can shadow `db` / `orm` with their own declarations.
+ * The typed fixture declares the search columns as text, their generated PostgreSQL type.
  */
-const DEFAULT_SCHEMA_DEFINITION = `
+const defaultSchemaDefinition = (typecheck: boolean) => `
 // Default schema — rich enough to cover most doc scenarios without redeclaration.
 // All id columns carry primaryKey: true so FK references satisfy PG uniqueness checks.
 // Blocks that need exotic tables (embeddings, vector search, FTS index etc.)
@@ -161,7 +163,7 @@ const __defaultDb = __doctestSchema({
 		authorId: __doctestRef('users', { as: 'author', inverse: 'posts' }),
 		published: 'boolean',
 		createdAt: 'timestamp',
-		searchVector: { type: 'tsvector', nullable: true },
+		searchVector: { type: '${typecheck ? 'text' : 'tsvector'}', nullable: true },
 	},
 	comments: {
 		id: { type: 'uuid', primaryKey: true },
@@ -183,7 +185,7 @@ const __defaultDb = __doctestSchema({
 		id: { type: 'uuid', primaryKey: true },
 		title: 'string',
 		body: 'text',
-		embedding: { type: 'vector', nullable: true },
+		embedding: { type: '${typecheck ? 'text' : 'vector'}', nullable: true },
 	},
 } as const);
 `;
@@ -250,6 +252,7 @@ async function __resetSchema(): Promise<void> {
 function renderPreamble(
 	imports: readonly BlockImport[],
 	realDb: boolean,
+	typecheck: boolean,
 ): string {
 	const emitted = emittedImports(imports, realDb);
 	const locals = new Set(
@@ -273,9 +276,16 @@ import { env as __doctestEnv } from 'node:process';
 	const fixtures = [
 		fixture(
 			'db',
-			'// Expose as the names many blocks use without redeclaring.\n// Blocks that declare their own `db` / `orm` shadow these.\n// biome-ignore lint/suspicious/noExplicitAny: doctest-scoped escape hatch\nconst db: any = __defaultDb;\n',
+			typecheck
+				? 'const db = __defaultDb;\n'
+				: 'const db: any = __defaultDb;\n',
 		),
-		fixture('orm', 'const orm: any = __defaultOrm;\n'),
+		fixture(
+			'orm',
+			typecheck
+				? 'const orm = __defaultOrm;\n'
+				: 'const orm: any = __defaultOrm;\n',
+		),
 		fixture(
 			'Pool',
 			realDb
@@ -309,7 +319,7 @@ import { env as __doctestEnv } from 'node:process';
 		filteredImport('@dbsp/core', CORE_AMBIENT_NAMES, locals),
 		filteredImport('@dbsp/adapter-pgsql', ADAPTER_AMBIENT_NAMES, locals),
 	].join('');
-	return `${blockImports}${blockImports === '' ? '' : '\n'}${privateImports}${publicImports}${DEFAULT_SCHEMA_DEFINITION}\n${realDb ? REAL_DB_SETUP : COMPILE_ONLY_SETUP}\n${fixtures}`;
+	return `${blockImports}${blockImports === '' ? '' : '\n'}${privateImports}${publicImports}${defaultSchemaDefinition(typecheck)}\n${realDb ? REAL_DB_SETUP : COMPILE_ONLY_SETUP}\n${fixtures}`;
 }
 
 export function renderBlockModule(
@@ -318,6 +328,7 @@ export function renderBlockModule(
 	isRealDbOnly: boolean,
 	file = '<unknown file>',
 	line = 0,
+	typecheck = false,
 ): string {
 	if (isRealDbOnly) {
 		// Keep both the execution failure and a shutdown failure. The reset belongs
@@ -348,10 +359,38 @@ try {
 	}
 }
 if (__hasPrimaryValue) throw __primaryValue;`;
-		return `${renderPreamble(imports, true)}\nasync function __main() {\n${blockWithLifecycle}\n}\nawait __main();\n`;
+		return `${renderPreamble(imports, true, typecheck)}\nasync function __main() {\n${blockWithLifecycle}\n}\nawait __main();\n`;
 	}
 
-	return `${renderPreamble(imports, false)}\nasync function __main() {\n${code}\n}\nawait __main();\n`;
+	return `${renderPreamble(imports, false, typecheck)}\nasync function __main() {\n${code}\n}\nawait __main();\n`;
+}
+
+let compilerOptions: CompilerOptions | undefined;
+
+async function checkBlockTypes(path: string): Promise<void> {
+	const ts = await import('typescript');
+	const format = (diagnostic: import('typescript').Diagnostic) =>
+		`TS${diagnostic.code}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')}`;
+	if (compilerOptions === undefined) {
+		const parsed = ts.getParsedCommandLineOfConfigFile(
+			join(process.cwd(), 'tsconfig.json'),
+			{ noEmit: true },
+			{
+				...ts.sys,
+				onUnRecoverableConfigFileDiagnostic: (diagnostic) => {
+					throw new Error(format(diagnostic));
+				},
+			},
+		);
+		if (!parsed)
+			throw new Error('Cannot read the repository TypeScript configuration');
+		if (parsed.errors.length)
+			throw new Error(parsed.errors.map(format).join('\n'));
+		compilerOptions = parsed.options;
+	}
+	const program = ts.createProgram([path], compilerOptions);
+	const diagnostics = ts.getPreEmitDiagnostics(program);
+	if (diagnostics.length) throw new Error(diagnostics.map(format).join('\n'));
 }
 
 export async function runBlock(
@@ -359,12 +398,19 @@ export async function runBlock(
 	imports: readonly BlockImport[],
 	file: string,
 	line: number,
-	options?: { realDbOnly?: boolean },
+	options?: { realDbOnly?: boolean; typecheck?: boolean },
 ): Promise<void> {
 	// Use the pre-parsed annotation flag passed by the generator.
 	// Avoids dual-parsing risk (regex anchor vs trim-line mismatch).
 	const isRealDbOnly = REAL_DB && (options?.realDbOnly ?? false);
-	const body = renderBlockModule(code, imports, isRealDbOnly, file, line);
+	const body = renderBlockModule(
+		code,
+		imports,
+		isRealDbOnly,
+		file,
+		line,
+		options?.typecheck,
+	);
 	const tmpFile = join(TMP_ROOT, `block-${process.pid}-${randomUUID()}.ts`);
 
 	let primaryError: unknown;
@@ -375,6 +421,7 @@ export async function runBlock(
 	try {
 		writeFileSync(tmpFile, body);
 		try {
+			if (options?.typecheck) await checkBlockTypes(tmpFile);
 			await import(pathToFileURL(tmpFile).href);
 		} catch (error) {
 			retainFailedModule = true;
