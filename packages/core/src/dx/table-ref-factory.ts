@@ -532,10 +532,12 @@ export function createTableRef(
 			const columnNames = getColumnNames(tableIR.columns);
 			const relationNames = Array.from(relations.keys());
 			return [
-				...Reflect.ownKeys(target),
-				'*',
-				...columnNames,
-				...relationNames,
+				...new Set([
+					...Reflect.ownKeys(target),
+					'*',
+					...columnNames,
+					...relationNames,
+				]),
 			];
 		},
 		getOwnPropertyDescriptor(target, prop) {

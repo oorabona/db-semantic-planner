@@ -475,8 +475,6 @@ describe('Semantic Planner', () => {
 				id: { type: 'integer', primaryKey: true },
 				name: 'string',
 				parentId: ref('categories', {
-					as: 'parent',
-					inverse: 'children',
 					roles: { parent: 'parent', children: 'children' },
 				}),
 			},
@@ -1223,8 +1221,6 @@ describe('Semantic Planner', () => {
 				id: { type: 'integer', primaryKey: true },
 				name: 'string',
 				parentId: ref('categories', {
-					as: 'parent',
-					inverse: 'children',
 					roles: { parent: 'parent', children: 'children' },
 				}),
 			},

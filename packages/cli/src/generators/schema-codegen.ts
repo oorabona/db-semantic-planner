@@ -152,10 +152,9 @@ interface ColumnForeignKey {
 	unique?: boolean;
 	onDelete?: string;
 	onUpdate?: string;
-	isSelfRef?: boolean;
 	name?: string;
 	deferred?: boolean;
-	aliases?: RelationAliases;
+	relationNames?: ForeignKeyRelationNames;
 }
 
 function generateColumnCode(
@@ -234,9 +233,10 @@ function generateRefCode(
 	if (fkInfo.name !== undefined)
 		refOptions.push(`name: ${singleQuoteEscape(fkInfo.name)}`);
 	if (fkInfo.deferred) refOptions.push('deferred: true');
-	if (fkInfo.aliases) {
-		refOptions.push(`as: ${singleQuoteEscape(fkInfo.aliases.local)}`);
-		refOptions.push(`inverse: ${singleQuoteEscape(fkInfo.aliases.inverse)}`);
+	const names = fkInfo.relationNames;
+	if (names && 'local' in names) {
+		refOptions.push(`as: ${singleQuoteEscape(names.local)}`);
+		refOptions.push(`inverse: ${singleQuoteEscape(names.inverse)}`);
 	}
 
 	// C2: emit references option for non-PK FK target columns.
@@ -283,10 +283,8 @@ function generateRefCode(
 	}
 
 	// Self-referential FK needs roles
-	if (fkInfo.isSelfRef) {
-		// Infer role names from column name
-		// e.g., 'parentId' → parent: 'parent', children: 'children'
-		const { parent, children } = hierarchyRoles(column.name);
+	if (names && 'parent' in names) {
+		const { parent, children } = names;
 		refOptions.push(
 			`roles: { parent: ${singleQuoteEscape(parent)}, children: ${singleQuoteEscape(children)} }`,
 		);
@@ -320,7 +318,10 @@ function generateRefCode(
 function generateTableCode(
 	table: TableIR,
 	options: SchemaCodegenOptions,
-	relationNames: ReadonlyMap<TableIR['foreignKeys'][number], RelationAliases>,
+	relationNames: ReadonlyMap<
+		TableIR['foreignKeys'][number],
+		ForeignKeyRelationNames
+	>,
 ): string {
 	// ARCH-005: Build FK info map with extended properties
 	const fkMap = new Map<string, ColumnForeignKey>();
@@ -345,15 +346,12 @@ function generateTableCode(
 			);
 
 			const fkName = readForeignKeyName(fk)?.name ?? fk.name;
-			const aliases = relationNames.get(fk);
+			const names = relationNames.get(fk);
 			const entry: ColumnForeignKey = {
 				table: fk.references.table,
 				...(fkName === undefined ? {} : { name: fkName }),
 				...(fk.deferred ? { deferred: true } : {}),
-				...(aliases ? { aliases } : {}),
-				isSelfRef:
-					fk.references.schema === undefined &&
-					fk.references.table === table.name,
+				...(names ? { relationNames: names } : {}),
 			};
 
 			// Only include column if not 'id' (the default)
@@ -425,69 +423,95 @@ function hierarchyRoles(column: string) {
 	return { parent, children: parent === 'parent' ? 'children' : `${parent}s` };
 }
 
-interface RelationAliases {
-	local: string;
-	inverse: string;
-}
+type ForeignKeyRelationNames =
+	| { local: string; inverse: string }
+	| { parent: string; children: string };
 
 function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
-	const used = new Map<string, Set<string>>();
-	const pairs = new Map<string, Map<string, number>>();
-	for (const table of model.tables.values()) {
-		const scope = new Set([
-			'*',
-			'prototype',
-			'_type',
-			...Object.getOwnPropertyNames(Object.prototype),
-			...table.columns.map(({ name }) => generatedName(name, options)),
-		]);
-		used.set(table.name, scope);
+	const tables = [...model.tables.values()].sort((a, b) =>
+		a.name.localeCompare(b.name),
+	);
+	// These spellings were skipped only by the FK alias allocator.
+	const aliasReservations = new Set(['prototype', '_type']);
+	type NamePool = { used: Set<string>; nextSuffix: Map<string, number> };
+	const scopes = new Map(
+		tables.map((table) => {
+			const reserved = [
+				'*',
+				...Object.getOwnPropertyNames(Object.prototype),
+				...table.columns.map(({ name }) => generatedName(name, options)),
+			];
+			return [
+				table.name,
+				{
+					table: generatedName(table.name, options),
+					previous: {
+						used: new Set([...reserved, ...aliasReservations]),
+						nextSuffix: new Map<string, number>(),
+					},
+					used: new Set([
+						...reserved,
+						'truncate',
+						'vacuum',
+						'storageSize',
+						'alterColumn',
+						'indexes',
+					]),
+					nextSuffix: new Map<string, number>(),
+					shortcuts: new Set<string>(),
+				},
+			];
+		}),
+	);
+	type Scope = NonNullable<ReturnType<typeof scopes.get>>;
+	const relationKeys = new Set<string>();
+	const reserve = (scope: Scope, name: string) => {
+		scope.used.add(name);
+		relationKeys.add(`${scope.table}.${name}`);
+	};
+	const occupied = (scope: Scope, name: string) =>
+		scope.used.has(name) || relationKeys.has(`${scope.table}.${name}`);
+	const availableName = (
+		pool: NamePool,
+		base: string,
+		isTaken: (name: string) => boolean,
+	): string => {
+		if (!isTaken(base)) return base;
+		let suffix = pool.nextSuffix.get(base) ?? 1;
+		let name: string;
+		do {
+			name = `${base}_ref${suffix === 1 ? '' : suffix}`;
+			suffix++;
+		} while (isTaken(name));
+		pool.nextSuffix.set(base, suffix);
+		return name;
+	};
+	const previousName = (scope: Scope, base: string): string => {
+		const pool = scope.previous;
+		const name = availableName(pool, base, (value) => pool.used.has(value));
+		pool.used.add(name);
+		return name;
+	};
+	const names = new Map<
+		TableIR['foreignKeys'][number],
+		ForeignKeyRelationNames
+	>();
+	const hierarchyForeignKeys: {
+		fk: TableIR['foreignKeys'][number];
+		source: Scope;
+		column: string;
+	}[] = [];
+	const namedForeignKeys: {
+		fk: TableIR['foreignKeys'][number];
+		source: Scope;
+		target: Scope;
+		base: string;
+	}[] = [];
+	for (const table of tables) {
+		const source = scopes.get(table.name);
+		if (!source) continue;
 		const counts = new Map<string, number>();
 		const constraints = new Set(tableLevelForeignKeys(table));
-		for (const fk of table.foreignKeys) {
-			if (fk.references.schema === undefined) {
-				counts.set(
-					fk.references.table,
-					(counts.get(fk.references.table) ?? 0) + 1,
-				);
-				const column = fk.columns[0];
-				if (
-					column !== undefined &&
-					fk.references.table === table.name &&
-					!constraints.has(fk)
-				) {
-					const { parent, children } = hierarchyRoles(column);
-					for (const name of [parent, children, 'ancestors', 'descendants'])
-						scope.add(name);
-				}
-			}
-		}
-		pairs.set(table.name, counts);
-	}
-	for (const [source, targets] of pairs) {
-		for (const [target, count] of targets) {
-			if (source !== target && count > 1) {
-				used.get(source)?.add(generatedName(target, options));
-				used.get(target)?.add(generatedName(source, options));
-			}
-		}
-	}
-	const allocate = (scope: Set<string>, base: string) => {
-		let result = base;
-		if (scope.has(result)) {
-			result = `${base}_ref`;
-			for (let suffix = 2; scope.has(result); suffix++)
-				result = `${base}_ref${suffix}`;
-		}
-		scope.add(result);
-		return result;
-	};
-	const aliases = new Map<TableIR['foreignKeys'][number], RelationAliases>();
-	for (const table of [...model.tables.values()].sort((a, b) =>
-		a.name.localeCompare(b.name),
-	)) {
-		const sourceScope = used.get(table.name);
-		if (!sourceScope) continue;
 		const foreignKeys = table.foreignKeys.map((fk) => ({
 			fk,
 			name: readForeignKeyName(fk)?.name ?? fk.name,
@@ -495,23 +519,110 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 		for (const { fk, name } of foreignKeys.sort((a, b) =>
 			(a.name ?? '').localeCompare(b.name ?? ''),
 		)) {
-			if (!name || fk.references.schema !== undefined) continue;
+			if (fk.references.schema !== undefined) continue;
+			const target = scopes.get(fk.references.table);
 			const column = fk.columns[0];
-			if (column === undefined) continue;
+			if (!target || column === undefined) continue;
+			counts.set(
+				fk.references.table,
+				(counts.get(fk.references.table) ?? 0) + 1,
+			);
 			const base = generatedName(column, options).replace(/(?:Id|_id)$/, '');
-			if (fk.references.table === table.name) continue;
-			const targetScope = used.get(fk.references.table);
-			if (!targetScope) continue;
-			aliases.set(fk, {
-				local: allocate(sourceScope, base),
-				inverse: allocate(
-					targetScope,
-					`${base}_${generatedName(table.name, options)}`,
-				),
-			});
+			const self = fk.references.table === table.name;
+			if (self && !constraints.has(fk)) {
+				const { parent, children } = hierarchyRoles(column);
+				for (const role of [parent, children, 'ancestors', 'descendants']) {
+					source.previous.used.add(role);
+				}
+				reserve(source, 'ancestors');
+				reserve(source, 'descendants');
+				hierarchyForeignKeys.push({ fk, source, column });
+			} else if (name && !self) {
+				namedForeignKeys.push({ fk, source, target, base });
+			} else if (fk.columns.length > 1 || fk.references.columns.length > 1) {
+				// Core reloads a composite constraint without aliases using the
+				// logical first column and source table for its two names.
+				reserve(source, base);
+				reserve(target, source.table);
+			} else if (!constraints.has(fk)) {
+				reserve(source, base);
+				reserve(target, `${base}_${source.table}`);
+			}
+		}
+		for (const [target, count] of counts) {
+			if (target !== table.name && count > 1) {
+				source.shortcuts.add(generatedName(target, options));
+				scopes.get(target)?.shortcuts.add(source.table);
+			}
 		}
 	}
-	return aliases;
+	for (const scope of scopes.values()) {
+		for (const shortcut of scope.shortcuts) scope.previous.used.add(shortcut);
+	}
+
+	// Reserve every admissible name the generator used to emit before repairing
+	// any others. Shortcuts guide allocation, while only real claims can force
+	// a hierarchy role to change.
+	const repairs: (() => void)[] = [];
+	const retain = (
+		scope: Scope,
+		previous: string,
+		assign: (name: string) => void,
+		reserved?: ReadonlySet<string>,
+	) => {
+		if (previous && !previous.includes('.') && !occupied(scope, previous)) {
+			reserve(scope, previous);
+			return;
+		}
+		repairs.push(() => {
+			const base = previous.replaceAll('.', '_') || 'relation';
+			const name = availableName(
+				scope,
+				base,
+				(value) => occupied(scope, value) || (reserved?.has(value) ?? false),
+			);
+			reserve(scope, name);
+			assign(name);
+		});
+	};
+	for (const { fk, source, column } of hierarchyForeignKeys) {
+		const roles = hierarchyRoles(column);
+		names.set(fk, roles);
+		retain(source, roles.parent, (name) => {
+			roles.parent = name;
+		});
+		retain(source, roles.children, (name) => {
+			roles.children = name;
+		});
+	}
+	for (const { fk, source, target, base } of namedForeignKeys) {
+		const aliases = {
+			local: previousName(source, base),
+			inverse: previousName(target, `${base}_${source.table}`),
+		};
+		names.set(fk, aliases);
+		retain(
+			source,
+			aliases.local,
+			(name) => {
+				aliases.local = name;
+			},
+			aliasReservations,
+		);
+		retain(
+			target,
+			aliases.inverse,
+			(name) => {
+				aliases.inverse = name;
+			},
+			aliasReservations,
+		);
+	}
+	for (const scope of scopes.values()) {
+		for (const shortcut of scope.shortcuts) scope.used.add(shortcut);
+	}
+	for (const repair of repairs) repair();
+	return names;
 }
 
 function stringArrayLiteral(values: readonly string[]): string {
@@ -695,7 +806,10 @@ function generateIndexCode(
 function generateTableConstraintCode(
 	model: ModelIR,
 	options: SchemaCodegenOptions,
-	relationNames: ReadonlyMap<TableIR['foreignKeys'][number], RelationAliases>,
+	relationNames: ReadonlyMap<
+		TableIR['foreignKeys'][number],
+		ForeignKeyRelationNames
+	>,
 ): string | undefined {
 	const tableBlocks: string[] = [];
 	for (const table of model.tables.values()) {
@@ -716,7 +830,7 @@ function generateTableConstraintCode(
 						? []
 						: [`name: ${singleQuoteEscape(fkName)}`]),
 					...(fk.deferred ? ['deferred: true'] : []),
-					...(aliases
+					...(aliases && 'local' in aliases
 						? [
 								`as: ${singleQuoteEscape(aliases.local)}`,
 								`inverse: ${singleQuoteEscape(aliases.inverse)}`,

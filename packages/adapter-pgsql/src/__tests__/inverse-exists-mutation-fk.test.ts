@@ -397,8 +397,6 @@ describe('a relation-path ColumnRef in a mutation WHERE body (#991)', () => {
 			name: 'text',
 			parent_id: ref('nodes', {
 				nullable: true,
-				as: 'parent',
-				inverse: 'children',
 				roles: { parent: 'parent', children: 'children' },
 			}),
 		},
@@ -751,8 +749,6 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 				label: 'text',
 				parent_id: ref('nodes', {
 					nullable: true,
-					as: 'parent',
-					inverse: 'children',
 					roles: { parent: 'parent', children: 'children' },
 				}),
 			},

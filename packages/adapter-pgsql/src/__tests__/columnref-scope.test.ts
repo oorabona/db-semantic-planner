@@ -69,8 +69,6 @@ const nodeTables = {
 		label: 'text',
 		parent_id: ref('nodes', {
 			nullable: true,
-			as: 'parent',
-			inverse: 'children',
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},
@@ -246,8 +244,6 @@ describe('Self-join: the root keeps its own name', () => {
 				displayName: 'text',
 				parentId: ref('userProfiles', {
 					nullable: true,
-					as: 'parent',
-					inverse: 'children',
 					roles: { parent: 'parent', children: 'children' },
 				}),
 			},
@@ -342,8 +338,6 @@ describe('A relation-path ref at the top level or as data keeps its #991 reading
 			data: { type: 'json', dbType: 'jsonb' },
 			parent_id: ref('nodes', {
 				nullable: true,
-				as: 'parent',
-				inverse: 'children',
 				roles: { parent: 'parent', children: 'children' },
 			}),
 		},

@@ -10,6 +10,7 @@ import {
 	lag,
 	literal,
 	lte,
+	ModelIRImpl,
 	not,
 	ResultHydrator,
 	ref,
@@ -57,8 +58,6 @@ const model = schema({
 		id,
 		parentId: ref('nodes', {
 			nullable: true,
-			as: 'parent',
-			inverse: 'children',
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},
@@ -936,17 +935,23 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 	});
 
 	it('does not use a hydrated include as the cursor key with the same public name', async () => {
-		const withTitle = schema({
-			...model.definition,
-			posts: {
-				...model.definition.posts,
-				authorId: ref('authors', { as: 'title' }),
-			},
-		});
+		// A model supplied directly can expose a relation under a column name.
+		const relations = new Map(
+			Array.from(model.model.relations, ([key, relation]) => {
+				if (key === 'posts.author') {
+					return ['posts.title', { ...relation, name: 'title' }];
+				}
+				if (key === 'authors.author_posts') {
+					return ['authors.title_posts', { ...relation, name: 'title_posts' }];
+				}
+				return [key, relation];
+			}),
+		);
+		const withTitle = new ModelIRImpl(new Map(model.model.tables), relations);
 		const adapter = createPgAdapter(await getTestPool(), {
 			dbCasing: 'snake_case',
 		});
-		const db = createOrm({ schema: withTitle, adapter }).withSchema(SCHEMA);
+		const db = createOrm({ model: withTitle, adapter }).withSchema(SCHEMA);
 		const read = db
 			.select('posts')
 			.columns(['id'])

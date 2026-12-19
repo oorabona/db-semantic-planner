@@ -268,8 +268,6 @@ describe('window fields: ColumnRefs keep their table', () => {
 				id: { type: 'integer', primaryKey: true },
 				parentId: ref('userProfiles', {
 					nullable: true,
-					as: 'parent',
-					inverse: 'children',
 					roles: { parent: 'parent', children: 'children' },
 				}),
 			},

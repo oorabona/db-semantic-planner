@@ -16,8 +16,6 @@ const categories = schema({
 		name: 'string',
 		parentId: ref('categories', {
 			nullable: true,
-			as: 'parent',
-			inverse: 'children',
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},
@@ -30,8 +28,6 @@ const repaired = schema({
 		__visited: 'string',
 		parentId: ref('__n', {
 			nullable: true,
-			as: 'parent',
-			inverse: 'children',
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},
@@ -43,8 +39,6 @@ const repaired = schema({
 		parentId: ref('big_nodes', {
 			js: 'bigint',
 			nullable: true,
-			as: 'parent',
-			inverse: 'children',
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},
@@ -55,8 +49,6 @@ const repaired = schema({
 		),
 		parentId: ref('wide_nodes', {
 			nullable: true,
-			as: 'parent',
-			inverse: 'children',
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},
@@ -469,8 +461,6 @@ describe('#877 correlated recursive includes', () => {
 				id: { type: 'integer', primaryKey: true },
 				fooId: ref('labels', {
 					nullable: true,
-					as: 'fooParent',
-					inverse: 'fooBar',
 					roles: {
 						parent: 'fooParent',
 						children: 'fooBar',
@@ -480,8 +470,6 @@ describe('#877 correlated recursive includes', () => {
 				}),
 				barId: ref('labels', {
 					nullable: true,
-					as: 'barParent',
-					inverse: 'foo_bar',
 					roles: {
 						parent: 'barParent',
 						children: 'foo_bar',

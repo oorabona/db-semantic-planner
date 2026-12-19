@@ -8,6 +8,7 @@ import {
 	exprRef,
 	fn,
 	literal,
+	ModelIRImpl,
 	op,
 	POSTGRESQL_CAPABILITIES,
 	param,
@@ -347,13 +348,23 @@ for (const strategy of ['json_agg', 'lateral', 'join'] as const)
 	});
 
 it('907 defers unnamed root keys and refuses a declared star conflict', () => {
-	const labelModel = schema({
+	const base = schema({
 		roots: { id: { type: 'integer', primaryKey: true }, now: 'text' },
 		events: {
 			id: { type: 'integer', primaryKey: true },
-			rootId: ref('roots', { inverse: 'now' }),
+			rootId: ref('roots', { inverse: 'history' }),
 		},
 	}).model;
+	const labelModel = new ModelIRImpl(
+		new Map(base.tables),
+		new Map(
+			Array.from(base.relations, ([key, relation]) =>
+				key === 'roots.history'
+					? ['roots.now', { ...relation, name: 'now' }]
+					: [key, relation],
+			),
+		),
+	);
 	const adapter = createPgCompileOnlyAdapter({ model: labelModel });
 	const orm = createOrm({ model: labelModel, adapter });
 	expect(
