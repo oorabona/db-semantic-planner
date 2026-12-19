@@ -388,6 +388,23 @@ export type InferTableRow<T> =
 		: never;
 
 /**
+ * Helper type to infer the value type carried by a single ColumnRef.
+ *
+ * @typeParam C - A ColumnRef type, such as `typeof db.tables.users.name`
+ * @returns The TypeScript value type of the column (`never` for any non-ColumnRef)
+ *
+ * @example
+ * ```typescript
+ * type UserName = InferColumnValue<typeof db.tables.users.name>;
+ * // string
+ * ```
+ */
+export type InferColumnValue<C> =
+	C extends ColumnRef<infer _TTable, infer _TColumn, infer V, infer _TSqlType>
+		? V
+		: never;
+
+/**
  * Type guard to check if a value is a TableRef.
  *
  * @param value - The value to check
