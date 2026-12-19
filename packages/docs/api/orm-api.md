@@ -1444,13 +1444,18 @@ orm.select('users').withPlanOptions({ preferredStrategy: 'json_agg' })
 
 ```typescript
 // doctest: real-db-only — requires a live PostgreSQL connection
-const results = await orm.raw<{ count: number }>(
-  'SELECT COUNT(*) as count FROM "users" WHERE "active" = $1',
-  [true]
+const statement = orm.sql<{ count: string }>(
+  'SELECT COUNT(*) AS count FROM (VALUES ($1::integer)) AS sample(id)',
+  [17],
 );
+const { sql, params } = statement.dump();
+const [row] = await statement.all();
+if (typeof row?.count !== 'string' || row.count !== '1') {
+  throw new Error('Expected the default bigint string result');
+}
 ```
 
-> **Warning:** `raw()` bypasses the planner and type safety. Use only when the ORM API is insufficient.
+`orm.sql()` prepares caller-authored SQL. `dump()` returns the original text and bindings without sending the statement. Call `all()` for rows or explicit output conversion, or `execute()` for `Promise<void>` when only completion matters. Bind input values with parameters.
 
 ### PostgreSQL Built-in Helpers
 

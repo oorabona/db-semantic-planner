@@ -214,7 +214,7 @@ Strict mode is recommended for development and CI. You can disable it in product
 
 ### Type safety across `withSchema()`
 
-`orm.withSchema('tenant_123')` returns a new `OrmInstance` with the same type inference as the original. All builders derived from the scoped ORM carry the schema name through to the SQL compiler:
+`orm.withSchema('tenant_123')` returns a new `OrmInstance` with the same type inference as the original. Builders that compile SQL through the ORM use the configured schema. For `orm.sql()`, the caller supplies the SQL text and its table names.
 
 ```typescript
 // doctest: skip — withSchema type safety

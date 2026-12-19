@@ -165,7 +165,7 @@ __orm.select('users')
 const { sql, params } = orm.insert('users').values({ name: 'Alice' }).dump();
 ```
 
-**Multi-tenant** — Schema-per-tenant isolation with `withSchema()`. All queries in the scoped context use the given schema.
+**Multi-tenant** — Schema-per-tenant isolation with `withSchema()`. The ORM qualifies the table names it generates with the configured schema. For caller-authored `orm.sql()` statements, qualify table names in the SQL when the schema matters.
 
 ```typescript
 const tenantOrm = orm.withSchema('acme_corp');

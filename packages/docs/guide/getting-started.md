@@ -265,7 +265,7 @@ Paste this NQL equivalent in the [Playground](/playground): `users | where activ
 
 ## Step 7: Observability with dump()
 
-Every query builder exposes `.dump()`. It compiles the query without executing it and returns the full plan, SQL, and bound parameters.
+Use `.dump()` to inspect SQL and bound parameters without execution. Planned queries also include the planner's report.
 
 ```typescript
 import { eq } from '@dbsp/core';
@@ -292,7 +292,7 @@ console.log(dump.plan?.warnings);
 // [] — empty means no performance concerns
 ```
 
-`dump()` is safe to call in tests and logging pipelines — no database connection required.
+`dump()` requires no database connection. Review SQL and parameter values before logging them, since either can contain sensitive data.
 
 ::: tip Compile-only mode
 You can use `createPgCompileOnlyAdapter()` instead of `createPgAdapter(pool)` to preview SQL without a database connection. Perfect for testing and development.
@@ -302,10 +302,10 @@ You can use `createPgCompileOnlyAdapter()` instead of `createPgAdapter(pool)` to
 
 ## Step 8: Multi-Tenant Queries
 
-`orm.withSchema()` scopes every query and mutation to a PostgreSQL schema (namespace). This is the standard pattern for row-level tenant isolation.
+`orm.withSchema()` qualifies ORM-generated queries and mutations with a PostgreSQL schema. Caller-authored SQL passed to `orm.sql()` keeps its original names. Qualify those names explicitly when targeting a specific schema.
 
 ```typescript
-// All queries against tenant_42's schema
+// ORM-generated SQL uses tenant_42's schema
 const tenantOrm = orm.withSchema('tenant_42');
 
 const users = await tenantOrm.select('users').dump();

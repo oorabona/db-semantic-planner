@@ -82,7 +82,7 @@ When either session-ending limit expires, `transaction()` rejects with `PgTransa
 
 ## Errors, and the one thing that surprises people
 
-Usually, a `throw` inside the callback rolls the transaction back and re-throws the same error. You never call rollback yourself. Cleanup failures can surface over the callback error when dbsp closes the scope. For example, an unawaited `tx.raw('COMMIT')` or a rollback or release failure can retain the callback error as the surfaced error's `cause`. If savepoint recovery loses a physical transaction deadline, the cause chain identifies why recovery failed.
+Usually, a `throw` inside the callback rolls the transaction back and re-throws the same error. You never call rollback yourself. Cleanup failures can surface over the callback error when dbsp closes the scope. For example, an unawaited raw SQL execution that ends the transaction, a rollback failure or a release failure can retain the callback error as the surfaced error's `cause`. If savepoint recovery loses a physical transaction deadline, the cause chain identifies why recovery failed.
 
 But **catching a database error *inside* the callback does not give you a usable transaction back.**
 
@@ -322,9 +322,7 @@ import { createPgAdapter } from '@dbsp/adapter-pgsql';
 
 // dbsp owns the pool: it checks out a connection, and transaction() works.
 const owned = createOrm({ schema: db, adapter: createPgAdapter(pool) });
-await owned.transaction(async (tx) => {
-  await tx.raw('SELECT 1');
-});
+await owned.transaction((tx) => tx.sql('SELECT 1').execute());
 
 // You own the client: dbsp is a guest on it.
 const client = await pool.connect();
@@ -352,9 +350,7 @@ try {
       managedTransactions: true, // "run transactions on my client"
     }),
   });
-  await delegated.transaction(async (tx) => {
-    await tx.raw('SELECT 1');
-  });
+  await delegated.transaction((tx) => tx.sql('SELECT 1').execute());
 } finally {
   client.release();
 }
@@ -364,7 +360,7 @@ The declaration is the point. dbsp does not inspect the object you handed it and
 
 ## What it cannot promise
 
-**Raw SQL that ends the transaction ends it.** `tx.raw('COMMIT')` commits — right then, before dbsp can learn what the statement was. dbsp reports it loudly and kills the scope so nothing after it escapes, but it cannot un-run it: **`transaction()` rejecting is not proof that nothing was committed.** The same goes for raw `ROLLBACK` and `PREPARE TRANSACTION`, which also end the transaction.
+**Raw SQL that ends the transaction ends it.** When a raw SQL terminal sends transaction control, PostgreSQL may have applied the command before dbsp receives its reply. The adapter reports the observed outcome and marks the affected managed scope unusable. A rejected `transaction()` can therefore follow a durable PostgreSQL effect.
 
 **Raw savepoint control is a different hazard.** `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` do *not* end the transaction — they rearrange its savepoint stack, which is the stack dbsp is using to keep your nested transactions isolated. `RELEASE SAVEPOINT a` destroys every savepoint established after it, so a raw release can quietly delete the savepoint a nested `transaction()` is relying on. `ROLLBACK TO SAVEPOINT a` keeps the transaction open, but discards every change made after that savepoint and destroys later savepoints. The containment you thought you had can be gone, and so can work you already issued.
 

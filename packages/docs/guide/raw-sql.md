@@ -2,7 +2,17 @@
 
 ## When
 
-You reach for `orm.raw()` / `adapter.executeRaw()` because dbsp cannot express something. That is what it is for. This guide is about the places raw SQL and dbsp genuinely collide: **inside a transaction dbsp is managing**, and anywhere raw SQL leaves session state on a pooled PostgreSQL connection.
+Use `orm.sql(text, params)` for caller-authored SQL. Pass values as bindings and qualify physical table names when targeting a specific schema. PostgreSQL resolves unqualified names using the session's `search_path`, including on a handle returned by `withSchema()`.
+
+## Inspection and execution
+
+`orm.sql()` prepares a statement. Its `dump()` returns the SQL text and ordered `params` without submitting it. Review both fields before logging them, since either can contain sensitive data. The imported `sql(fragment)` helper is for SQL expressions in ORM builders.
+
+The legacy `orm.raw()` method has been removed. Replace it with `orm.sql()` and add `all()` wherever you use returned rows or rely on explicit output conversion, including on a `RETURNING` statement whose conversion errors matter. Use `execute()` when only completion matters. It returns `Promise<void>` and discards the rows. `selectExpression().execute()` continues to return rows.
+
+Awaiting the builder by itself leaves it unexecuted. In callbacks that returned the old call, return the terminal's promise. For an intentionally unawaited call, invoke the terminal where you previously submitted the statement. Each terminal invocation submits the statement to the adapter again.
+
+The direct adapter method remains `adapter.executeRaw()`.
 
 ## The short version
 
@@ -29,7 +39,7 @@ You reach for `orm.raw()` / `adapter.executeRaw()` because dbsp cannot express s
 // doctest: skip — this demonstrates the hazard. Running it would commit.
 await orm.transaction(async (tx) => {
   await tx.into(tx.tables.users).values({ id: idA, name: 'Ada' }).execute();
-  await tx.raw('COMMIT');                       // ← this commits. Right now.
+  await tx.sql('COMMIT').execute();             // ← this commits. Right now.
   await tx.into(tx.tables.users).values({ id: idB, name: 'Grace' }).execute();
 });                                             // throws — but Ada is committed
 ```
@@ -38,7 +48,7 @@ PostgreSQL reports what a statement *was* only **after it has run**. So dbsp lea
 
 What it cannot do is un-run your statement. **`transaction()` rejecting does not mean nothing was committed.**
 
-The same is true of several commands in one call — `tx.raw('COMMIT; INSERT …')` — and of `PREPARE TRANSACTION`, and of raw savepoint control (`SAVEPOINT`, `RELEASE`, `ROLLBACK TO`), which can rearrange the savepoint stack or discard work done since a savepoint before dbsp sees the tag.
+When PostgreSQL accepts a request with several commands, dbsp learns their outcomes from the replies. `PREPARE TRANSACTION` and raw savepoint control can also affect the transaction or savepoint stack before dbsp receives the command tag.
 
 **And raw SQL can leave effects outside the rollback boundary.** These survive a rollback: a sequence advanced by `nextval`, a session-level advisory lock such as `pg_advisory_lock`, a prepared statement created with `PREPARE`, and a temp table created outside the transaction being rolled back. A transaction-level advisory lock such as `pg_advisory_xact_lock` is released when the transaction ends.
 
@@ -90,13 +100,15 @@ try {
 
 Note the missing `managedTransactions: true`. Without it, `orm.transaction()` **throws** rather than running a transaction on a connection that is not dbsp's — which is the point. The connection is yours, so the transaction is yours, and dbsp says so instead of guessing.
 
-This does not make raw transaction control safe through dbsp. If you call `orm.raw('COMMIT')` on that borrowed client, PostgreSQL commits your transaction; dbsp can report what happened, but it cannot undo it. Send transaction-control commands through the client you own, where that control is explicit.
+Send transaction-control commands through the client you own. PostgreSQL applies a transaction-control command sent through a raw SQL terminal before dbsp can report the outcome.
+
+Keep the borrowed client and its transaction open through the terminal's settlement when the command must run in your transaction. Constructing the builder retains the ORM's adapter and leaves the caller's transaction lifetime with the caller.
 
 ## Gotchas
 
 - **Raw SQL outside a dbsp transaction still runs on a pooled session.** Avoid session-level changes unless you also reset them, or use a client whose lifetime you control.
 - **`transaction()` rejecting is not proof nothing committed** — if the callback used raw transaction control, read the error. `PgRawSqlTransactionControlError` means exactly this happened.
-- **Catch an error inside `orm.transaction()` and the transaction stays poisoned.** dbsp does not savepoint each statement, so a failed statement aborts the transaction, as PostgreSQL intends. Swallowing the error does not give you a usable transaction back; it gives you a poisoned one, and dbsp will refuse the next statement rather than let it run outside the transaction you think you are in.
+- **An error from PostgreSQL can abort a dbsp-managed transaction.** A conversion error from `all()` occurs after a successful SQL statement. Let it propagate out of the callback when that write must be rolled back. Catching the conversion error and returning normally can commit the write.
 - **On a borrowed client that is inside *your* transaction, dbsp does savepoint its own statements** — because breaking a transaction that belongs to you is not dbsp's right.
 
 ## Key files

@@ -5,7 +5,7 @@
  * Focuses on edge cases and branches not covered by existing tests
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { ModelIRImpl } from '../model-impl.js';
 import type { TableIR } from '../model-ir.js';
 import { InvalidOperationError } from './errors.js';
@@ -605,26 +605,63 @@ describe('orm-instance coverage', () => {
 		});
 	});
 
-	describe('raw', () => {
-		it('should throw if no adapter', async () => {
+	describe('sql', () => {
+		it('can dump without an adapter and refuses both execution terminals', async () => {
 			const orm = createOrmInstance(model, false, {});
-			await expect(orm.raw('SELECT 1')).rejects.toThrow(
-				'raw() requires an adapter',
+			const statement = orm.sql('SELECT 1');
+			expect(statement.dump()).toEqual({ sql: 'SELECT 1', params: [] });
+			await expect(statement.all()).rejects.toThrow(
+				'sql() requires an adapter',
+			);
+			await expect(statement.execute()).rejects.toThrow(
+				'sql() requires an adapter',
 			);
 		});
 
-		it('should delegate to adapter.executeRaw', async () => {
-			const adapter = createMockAdapter();
-			const executeRawSpy = vi
-				.spyOn(adapter, 'executeRaw')
-				.mockResolvedValue([]);
-			const orm = createOrmInstance(model, false, {}, adapter);
-			await orm.raw('SELECT * FROM users WHERE id = $1', ['user-1']);
-			expect(executeRawSpy).toHaveBeenCalledWith(
-				'SELECT * FROM users WHERE id = $1',
-				['user-1'],
-			);
-		});
+		it.each(['all', 'execute'] as const)(
+			'captures the bindings before the first %s call',
+			async (terminal) => {
+				const adapter = createMockAdapter();
+				const executeRaw = vi
+					.spyOn(adapter, 'executeRaw')
+					.mockResolvedValue([]);
+				const orm = createOrmInstance(model, false, {}, adapter);
+				const toPostgres = vi.fn(() => 'driver value');
+				const toJSON = vi.fn(() => 'JSON value');
+				const object = { toPostgres, toJSON };
+				const values = [17, object];
+				const statement = orm.sql(' SELECT $1::integer, $2::text\n', values);
+				values[0] = 99;
+				expect(executeRaw).not.toHaveBeenCalled();
+				await statement[terminal]();
+				expect(executeRaw).toHaveBeenCalledExactlyOnceWith(
+					' SELECT $1::integer, $2::text\n',
+					[17, object],
+				);
+				expect(executeRaw.mock.calls[0]?.[1]?.[1]).toBe(object);
+
+				const snapshot = statement.dump();
+				expect(snapshot).toEqual({
+					sql: ' SELECT $1::integer, $2::text\n',
+					params: [17, object],
+				});
+				expect(Reflect.set(snapshot.params, 0, 100)).toBe(true);
+				expect(statement.dump()).toEqual({
+					sql: ' SELECT $1::integer, $2::text\n',
+					params: [17, object],
+				});
+				expect(executeRaw).toHaveBeenCalledTimes(1);
+				expect(toPostgres).not.toHaveBeenCalled();
+				expect(toJSON).not.toHaveBeenCalled();
+				await statement[terminal]();
+				expect(executeRaw).toHaveBeenNthCalledWith(
+					2,
+					' SELECT $1::integer, $2::text\n',
+					[17, object],
+				);
+				expect(executeRaw.mock.calls[1]?.[1]?.[1]).toBe(object);
+			},
+		);
 
 		it('should use empty parameters array by default', async () => {
 			const adapter = createMockAdapter();
@@ -632,8 +669,17 @@ describe('orm-instance coverage', () => {
 				.spyOn(adapter, 'executeRaw')
 				.mockResolvedValue([]);
 			const orm = createOrmInstance(model, false, {}, adapter);
-			await orm.raw('SELECT 1');
-			expect(executeRawSpy).toHaveBeenCalledWith('SELECT 1', []);
+			const statement = orm.sql('SELECT 1');
+			expect(Reflect.has(statement, 'then')).toBe(false);
+			expect(await statement).toBe(statement);
+			expect(statement.dump()).toEqual({ sql: 'SELECT 1', params: [] });
+			expect(executeRawSpy).not.toHaveBeenCalled();
+			await statement.all();
+			await statement.execute();
+			expect(executeRawSpy.mock.calls).toEqual([
+				['SELECT 1', []],
+				['SELECT 1', []],
+			]);
 		});
 
 		it('should return typed results', async () => {
@@ -642,24 +688,107 @@ describe('orm-instance coverage', () => {
 				.fn()
 				.mockResolvedValue([{ id: '1', email: 'test@example.com' }]);
 			const orm = createOrmInstance(model, false, {}, adapter);
-			const result = await orm.raw<{ id: string; email: string }>(
-				'SELECT * FROM users',
+			const statement = orm.sql<{ id: string; email: string }>(
+				'SELECT * FROM users WHERE id = $1',
+				['1'] as const,
 			);
+			expectTypeOf(statement.all).returns.toEqualTypeOf<
+				Promise<{ id: string; email: string }[]>
+			>();
+			expectTypeOf(statement.execute).returns.toEqualTypeOf<Promise<void>>();
+			expectTypeOf(statement.dump().params).toEqualTypeOf<readonly unknown[]>();
+			expectTypeOf(orm).not.toHaveProperty('raw');
+			expectTypeOf(orm.withSchema('public')).toHaveProperty('sql');
+			type TransactionOrm = Parameters<
+				Parameters<typeof orm.transaction>[0]
+			>[0];
+			type PinnedOrm = Parameters<
+				Parameters<typeof orm.withPinnedConnection>[0]
+			>[0];
+			expectTypeOf<TransactionOrm>().toHaveProperty('sql');
+			expectTypeOf<TransactionOrm>().not.toHaveProperty('raw');
+			expectTypeOf<PinnedOrm>().toHaveProperty('sql');
+			expectTypeOf<PinnedOrm>().not.toHaveProperty('raw');
+			const result = await statement.all();
 			expect(result).toEqual([{ id: '1', email: 'test@example.com' }]);
 		});
+
+		it.each(['all', 'execute'] as const)(
+			'admits each %s call without sharing its result',
+			async (terminal) => {
+				const adapter = createMockAdapter();
+				let resolveFirst!: (rows: unknown[]) => void;
+				let resolveSecond!: (rows: unknown[]) => void;
+				const first = new Promise<unknown[]>((resolve) => {
+					resolveFirst = resolve;
+				});
+				const second = new Promise<unknown[]>((resolve) => {
+					resolveSecond = resolve;
+				});
+				const executeRaw = vi
+					.fn()
+					.mockReturnValueOnce(first)
+					.mockReturnValueOnce(second);
+				adapter.executeRaw = executeRaw;
+				const orm = createOrmInstance(model, false, {}, adapter);
+				const statement = orm.sql('SELECT 1');
+				const firstCall = statement[terminal]();
+				const secondCall = statement[terminal]();
+				expect(executeRaw.mock.calls).toEqual([
+					['SELECT 1', []],
+					['SELECT 1', []],
+				]);
+				const secondSettled = vi.fn();
+				void secondCall.then(secondSettled);
+				resolveFirst([{ id: 1 }]);
+				await expect(firstCall).resolves.toEqual(
+					terminal === 'all' ? [{ id: 1 }] : undefined,
+				);
+				await new Promise<void>((resolve) => {
+					setImmediate(resolve);
+				});
+				expect(secondSettled).not.toHaveBeenCalled();
+				resolveSecond([{ id: 2 }]);
+				await expect(secondCall).resolves.toEqual(
+					terminal === 'all' ? [{ id: 2 }] : undefined,
+				);
+			},
+		);
+
+		it.each(['all', 'execute'] as const)(
+			'propagates the adapter error through the %s promise',
+			async (terminal) => {
+				const adapter = createMockAdapter();
+				const failure = new Error('raw port failure');
+				const executeRaw = vi
+					.fn()
+					.mockImplementationOnce(() => {
+						throw failure;
+					})
+					.mockRejectedValueOnce(failure);
+				adapter.executeRaw = executeRaw;
+				const orm = createOrmInstance(model, false, {}, adapter);
+				const statement = orm.sql('SELECT 1');
+				await expect(statement[terminal]()).rejects.toBe(failure);
+				await expect(statement[terminal]()).rejects.toBe(failure);
+				expect(executeRaw.mock.calls).toEqual([
+					['SELECT 1', []],
+					['SELECT 1', []],
+				]);
+			},
+		);
 
 		it('should coerce declared raw bigint reads to bigint', async () => {
 			const adapter = createMockAdapter();
 			const rows = [{ n: '42' }];
 			adapter.executeRaw = vi.fn().mockResolvedValue(rows);
 			const orm = createOrmInstance(model, false, {}, adapter);
-			const result = await orm.raw<{ n: bigint }>(
-				'SELECT 42::bigint AS n',
-				[],
-				{
-					bigintReads: { n: 'bigint' },
-				},
-			);
+			const bigintReads: { n: 'bigint' | 'number' } = { n: 'bigint' };
+			const statement = orm.sql<{ n: bigint }>('SELECT 42::bigint AS n', [], {
+				bigintReads,
+			});
+			bigintReads.n = 'number';
+			const result = await statement.all();
 			expect(result).toEqual([{ n: 42n }]);
 			expect(result[0]).not.toBe(rows[0]);
 			expect(rows).toEqual([{ n: '42' }]);
@@ -669,13 +798,11 @@ describe('orm-instance coverage', () => {
 			const adapter = createMockAdapter();
 			adapter.executeRaw = vi.fn().mockResolvedValue([{ n: '42' }]);
 			const orm = createOrmInstance(model, false, {}, adapter);
-			const result = await orm.raw<{ n: number }>(
-				'SELECT 42::bigint AS n',
-				[],
-				{
+			const result = await orm
+				.sql<{ n: number }>('SELECT 42::bigint AS n', [], {
 					bigintReads: { n: 'number' },
-				},
-			);
+				})
+				.all();
 			expect(result).toEqual([{ n: 42 }]);
 		});
 
@@ -688,13 +815,11 @@ describe('orm-instance coverage', () => {
 
 			let thrown: unknown;
 			try {
-				await orm.raw<{ n: number }>(
-					'SELECT 9007199254740992::bigint AS n',
-					[],
-					{
+				await orm
+					.sql<{ n: number }>('SELECT 9007199254740992::bigint AS n', [], {
 						bigintReads: { n: 'number' },
-					},
-				);
+					})
+					.all();
 			} catch (error) {
 				thrown = error;
 			}
@@ -707,13 +832,11 @@ describe('orm-instance coverage', () => {
 			const adapter = createMockAdapter();
 			adapter.executeRaw = vi.fn().mockResolvedValue([{ n: '42' }]);
 			const orm = createOrmInstance(model, false, {}, adapter);
-			const result = await orm.raw<{ n: string }>(
-				'SELECT 42::bigint AS n',
-				[],
-				{
+			const result = await orm
+				.sql<{ n: string }>('SELECT 42::bigint AS n', [], {
 					bigintReads: { n: 'string' },
-				},
-			);
+				})
+				.all();
 			expect(result).toEqual([{ n: '42' }]);
 		});
 
@@ -722,9 +845,11 @@ describe('orm-instance coverage', () => {
 			adapter.executeRaw = vi.fn().mockResolvedValue([{ n: 42 }]);
 			const orm = createOrmInstance(model, false, {}, adapter);
 			await expect(
-				orm.raw('SELECT 42::bigint AS n', [], {
-					bigintReads: { n: 'string' },
-				}),
+				orm
+					.sql('SELECT 42::bigint AS n', [], {
+						bigintReads: { n: 'string' },
+					})
+					.all(),
 			).resolves.toStrictEqual([{ n: 42 }]);
 		});
 
@@ -734,17 +859,19 @@ describe('orm-instance coverage', () => {
 			adapter.executeRaw = vi.fn().mockResolvedValue(rows);
 			const orm = createOrmInstance(model, false, {}, adapter);
 
-			const withoutOptions = await orm.raw<{ n: string }>(
-				'SELECT 42::bigint AS n',
-			);
-			const emptyOptions = await orm.raw<{ n: string }>(
-				'SELECT 42::bigint AS n',
-				[],
-				{},
-			);
+			const withoutOptions = await orm
+				.sql<{ n: string }>('SELECT 42::bigint AS n')
+				.all();
+			const emptyOptions = await orm
+				.sql<{ n: string }>('SELECT 42::bigint AS n', [], {})
+				.all();
+			const emptyMap = await orm
+				.sql<{ n: string }>('SELECT 42::bigint AS n', [], { bigintReads: {} })
+				.all();
 
 			expect(withoutOptions).toBe(rows);
 			expect(emptyOptions).toBe(rows);
+			expect(emptyMap).toBe(rows);
 			expect(withoutOptions).toEqual([{ n: '42' }]);
 			expect(emptyOptions).toEqual([{ n: '42' }]);
 		});
@@ -753,11 +880,11 @@ describe('orm-instance coverage', () => {
 			const adapter = createMockAdapter();
 			adapter.executeRaw = vi.fn().mockResolvedValue([{ n: '42' }]);
 			const orm = createOrmInstance(model, false, {}, adapter);
-			const result = await orm.raw<{ n: bigint; missing?: number }>(
-				'SELECT 42::bigint AS n',
-				[],
-				{ bigintReads: { n: 'bigint', missing: 'number' } },
-			);
+			const result = await orm
+				.sql<{ n: bigint; missing?: number }>('SELECT 42::bigint AS n', [], {
+					bigintReads: { n: 'bigint', missing: 'number' },
+				})
+				.all();
 
 			expect(result).toEqual([{ n: 42n }]);
 			expect('missing' in result[0]).toBe(false);
@@ -767,13 +894,11 @@ describe('orm-instance coverage', () => {
 			const adapter = createMockAdapter();
 			adapter.executeRaw = vi.fn().mockResolvedValue([{ n: null }]);
 			const orm = createOrmInstance(model, false, {}, adapter);
-			const result = await orm.raw<{ n: null }>(
-				'SELECT NULL::bigint AS n',
-				[],
-				{
+			const result = await orm
+				.sql<{ n: null }>('SELECT NULL::bigint AS n', [], {
 					bigintReads: { n: 'bigint' },
-				},
-			);
+				})
+				.all();
 			expect(result).toEqual([{ n: null }]);
 		});
 	});

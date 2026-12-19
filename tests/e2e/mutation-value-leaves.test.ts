@@ -436,11 +436,15 @@ describe('array transport identity and bound cells', () => {
 		});
 		await orm.withPinnedConnection((pinned) =>
 			pinned.transaction(async (tx) => {
-				await tx.raw('SET LOCAL array_nulls=on');
-				await tx.raw(
-					'CREATE TEMP TABLE p08_read (id int4, tags text[]) ON COMMIT DROP',
-				);
-				await tx.raw("INSERT INTO p08_read VALUES (1, ARRAY['blue'])");
+				await tx.sql('SET LOCAL array_nulls=on').execute();
+				await tx
+					.sql(
+						'CREATE TEMP TABLE p08_read (id int4, tags text[]) ON COMMIT DROP',
+					)
+					.execute();
+				await tx
+					.sql("INSERT INTO p08_read VALUES (1, ARRAY['blue'])")
+					.execute();
 				const read = async (database: Pick<typeof tx, 'select'>) => {
 					const rows: unknown[] = [];
 					const query = database
@@ -455,7 +459,7 @@ describe('array transport identity and bound cells', () => {
 					return rows;
 				};
 				expect(await read(tx)).toEqual([{ v: ['blue', 'fallback', null] }]);
-				await tx.raw('SET LOCAL array_nulls=off');
+				await tx.sql('SET LOCAL array_nulls=off').execute();
 				await expect(tx.transaction(read)).rejects.toMatchObject({
 					code: '22P02',
 					message: expect.stringContaining('array_cat: SQL NULL'),

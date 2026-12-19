@@ -460,7 +460,7 @@ function toErrorResponse(error: Error, requestId: string): ErrorResponse {
 
 ### Using dump() for Observability
 
-Every query produces a `Dump` with plan, SQL, and parameters:
+Planned queries expose a planner report along with SQL and bound parameters. For `orm.sql()`, a dump contains caller-authored `sql` and ordered `params`. Review both fields for sensitive values before logging.
 
 ```typescript
 // doctest: skip — production logging example; requires a configured ORM/query context (`orm`, `eq`) and database-backed setup outside doctest scope

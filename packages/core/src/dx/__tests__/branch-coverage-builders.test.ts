@@ -665,10 +665,21 @@ describe('createOrmInstance — transaction and raw error branches', () => {
 		expect((error as Error).message).not.toContain('managedTransactions');
 	});
 
-	it('should throw when raw is called with adapter that throws not-implemented', async () => {
-		await expect(() => ormWithMock.raw('SELECT 1')).rejects.toThrow(
+	it('propagates the mock adapter raw execution refusal through both terminals', async () => {
+		const adapter = createMockAdapter();
+		const executeRaw = vi.spyOn(adapter, 'executeRaw');
+		const orm = createOrm({ schema: testSchema, adapter });
+		const statement = orm.sql('SELECT 1');
+		await expect(statement.all()).rejects.toThrow(
 			'Not implemented in mock adapter',
 		);
+		await expect(statement.execute()).rejects.toThrow(
+			'Not implemented in mock adapter',
+		);
+		expect(executeRaw.mock.calls).toEqual([
+			['SELECT 1', []],
+			['SELECT 1', []],
+		]);
 	});
 
 	it('should throw when selectExpression is called with adapter that throws not-implemented', () => {

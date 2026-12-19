@@ -43,6 +43,7 @@ import {
 import { createNqlTag, type NqlTag } from './nql.js';
 import type {
 	RawReadOptions,
+	RawSqlStatement,
 	SelectExpressionResult,
 } from './orm-instance-types.js';
 import { isQueryBuilderSource, QueryBuilderImpl } from './query-builder.js';
@@ -1127,50 +1128,38 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		// Raw SQL Execution (DX-027)
 		// =====================================================================
 
-		/**
-		 * Execute raw SQL directly - escape hatch for queries that cannot
-		 * be expressed via the intent system.
-		 *
-		 * @warning **SECURITY RISK: POTENTIAL SQL INJECTION**
-		 *
-		 * This method bypasses the semantic planner and all type safety.
-		 * Always use parameter placeholders ($1, $2, etc.) for values.
-		 *
-		 * **SAFE:**
-		 * ```typescript
-		 * orm.raw('SELECT * FROM users WHERE id = $1', [userId]);
-		 * ```
-		 *
-		 * **DANGEROUS - NEVER DO THIS:**
-		 * ```typescript
-		 * orm.raw(`SELECT * FROM users WHERE id = ${userId}`);
-		 * ```
-		 *
-		 * @param sqlString - SQL with parameter placeholders ($1, $2, etc.)
-		 * @param parameters - Values to bind (safely escaped by driver)
-		 * @returns Promise resolving to typed results
-		 *
-		 * @see {@link https://owasp.org/www-community/attacks/SQL_Injection | OWASP SQL Injection}
-		 */
-		async raw<T = unknown>(
-			sqlString: string,
+		sql<T = unknown>(
+			text: string,
 			parameters: readonly unknown[] = [],
 			options?: RawReadOptions,
-		): Promise<T[]> {
-			if (!adapter) {
-				throw new Error(
-					'raw() requires an adapter. ' +
-						'Pass an adapter when creating the ORM.',
-				);
+		): RawSqlStatement<T> {
+			const params = [...parameters];
+			const bigintReads = { ...options?.bigintReads };
+			const convertRows = Object.keys(bigintReads).length > 0;
+
+			async function executeRaw(): Promise<T[]> {
+				if (!adapter) {
+					throw new Error(
+						'sql() requires an adapter. Pass an adapter when creating the ORM.',
+					);
+				}
+				return adapter.executeRaw<T>(text, params);
 			}
 
-			// Passthrough to adapter's executeRaw API
-			const rows = await adapter.executeRaw<T>(sqlString, parameters);
-			const bigintReads = options?.bigintReads;
-			if (!bigintReads || Object.keys(bigintReads).length === 0) {
-				return rows;
-			}
-			return rows.map((row) => applyBigintReads(row, bigintReads));
+			return {
+				dump() {
+					return { sql: text, params: [...params] };
+				},
+				async all() {
+					const rows = await executeRaw();
+					return convertRows
+						? rows.map((row) => applyBigintReads(row, bigintReads))
+						: rows;
+				},
+				async execute() {
+					await executeRaw();
+				},
+			};
 		},
 
 		batchValues(

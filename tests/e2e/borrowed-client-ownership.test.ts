@@ -113,6 +113,85 @@ describe('PgAdapter borrowed client ownership', () => {
 		await closeTestDb();
 	});
 
+	it('uses the owner transaction at SQL execution on a directly borrowed client', async () => {
+		const pool = await getTestPool();
+		const owner = await pool.connect();
+		const observer = await pool.connect();
+		const text = `INSERT INTO "${SCHEMA}".items (id, label) VALUES ($1, $2) RETURNING id, label`;
+		const inspect = `SELECT id, label FROM "${SCHEMA}".items WHERE id = $1`;
+		try {
+			const orm = createOrm({
+				schema: ormSchema,
+				adapter: createPgAdapter(owner, { borrowedClient: true }),
+			});
+			const statement = orm.sql<{ id: number; label: string }>(text, [
+				17,
+				'owner',
+			]);
+			expect(statement.dump()).toEqual({ sql: text, params: [17, 'owner'] });
+			await owner.query('BEGIN');
+			try {
+				await expect(statement.all()).resolves.toEqual([
+					{ id: 17, label: 'owner' },
+				]);
+				expect((await owner.query(inspect, [17])).rows).toEqual([
+					{ id: 17, label: 'owner' },
+				]);
+				expect((await observer.query(inspect, [17])).rows).toEqual([]);
+			} finally {
+				await owner.query('ROLLBACK');
+			}
+			expect((await observer.query(inspect, [17])).rows).toEqual([]);
+			await expect(statement.execute()).resolves.toBeUndefined();
+			expect((await observer.query(inspect, [17])).rows).toEqual([
+				{ id: 17, label: 'owner' },
+			]);
+		} finally {
+			observer.release();
+			owner.release();
+		}
+	});
+
+	it('leaves explicit SQL name resolution to PostgreSQL on a withSchema handle', async () => {
+		const pool = await getTestPool();
+		const client = await pool.connect();
+		const searchSchema = `${SCHEMA}_path`;
+		try {
+			await client.query('BEGIN');
+			await client.query(`CREATE SCHEMA "${searchSchema}"`);
+			await client.query(
+				`CREATE TABLE "${searchSchema}".items (id integer PRIMARY KEY, label text)`,
+			);
+			await client.query(
+				`INSERT INTO "${searchSchema}".items VALUES ($1, $2)`,
+				[19, 'search path'],
+			);
+			await client.query(`INSERT INTO "${SCHEMA}".items VALUES ($1, $2)`, [
+				19,
+				'qualified',
+			]);
+			await client.query(`SET LOCAL search_path TO "${searchSchema}"`);
+			const orm = createOrm({
+				schema: ormSchema,
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+			}).withSchema(SCHEMA);
+			const text = 'SELECT label FROM items WHERE id = $1';
+			const unqualified = orm.sql(text, [19]);
+			expect(unqualified.dump()).toEqual({ sql: text, params: [19] });
+			await expect(unqualified.all()).resolves.toEqual([
+				{ label: 'search path' },
+			]);
+			await expect(
+				orm
+					.sql(`SELECT label FROM "${SCHEMA}".items WHERE id = $1`, [19])
+					.all(),
+			).resolves.toEqual([{ label: 'qualified' }]);
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
 	it('reuses the pool client after an ordinary query and a transaction', async () => {
 		const binaryConfig = {
 			connectionString: process.env.DATABASE_URL,
@@ -434,10 +513,12 @@ describe('PgAdapter borrowed client ownership', () => {
 		await expect(
 			orm.transaction(async (tx) => {
 				await Promise.all([
-					tx.raw('COMMIT'),
-					tx.raw(
-						`INSERT INTO "${SCHEMA}".items (id, label) VALUES (18, 'must not reach PostgreSQL')`,
-					),
+					tx.sql('COMMIT').all(),
+					tx
+						.sql(
+							`INSERT INTO "${SCHEMA}".items (id, label) VALUES (18, 'must not reach PostgreSQL')`,
+						)
+						.all(),
 				]);
 			}),
 		).rejects.toBeInstanceOf(PgRawSqlTransactionControlError);
@@ -455,7 +536,7 @@ describe('PgAdapter borrowed client ownership', () => {
 
 		await expect(
 			orm.transaction(async (tx) => {
-				sleeper = tx.raw('SELECT pg_sleep(0.1)');
+				sleeper = tx.sql('SELECT pg_sleep(0.1)').all();
 				void sleeper.catch(() => undefined);
 				insert = tx
 					.into(tx.tables.items)
@@ -484,7 +565,7 @@ describe('PgAdapter borrowed client ownership', () => {
 					.into(tx.tables.items)
 					.values({ id: 38, label: 'committed by unawaited raw commit' })
 					.execute();
-				rawCommit = tx.raw('COMMIT');
+				rawCommit = tx.sql('COMMIT').all();
 				void rawCommit.catch(() => undefined);
 				throw callbackError;
 			}),
@@ -517,7 +598,7 @@ describe('PgAdapter borrowed client ownership', () => {
 						.into(tx.tables.items)
 						.values({ id: 39, label: 'committed by borrowed raw commit' })
 						.execute();
-					rawCommit = tx.raw('COMMIT');
+					rawCommit = tx.sql('COMMIT').all();
 					void rawCommit.catch(() => undefined);
 					throw callbackError;
 				}),
@@ -553,7 +634,7 @@ describe('PgAdapter borrowed client ownership', () => {
 					.values({ id: 40, label: 'committed by swallowed raw commit' })
 					.execute();
 				try {
-					await tx.raw('COMMIT');
+					await tx.sql('COMMIT').execute();
 				} catch (error) {
 					rawCommitError = error;
 				}
@@ -673,7 +754,7 @@ describe('PgAdapter borrowed client ownership', () => {
 					.into(tx.tables.items)
 					.values({ id: 38, label: 'must be rolled back' })
 					.execute();
-				await tx.raw('SAVEPOINT s');
+				await tx.sql('SAVEPOINT s').execute();
 			}),
 		).rejects.toThrow(/Transaction control through raw SQL/);
 
@@ -741,7 +822,7 @@ describe('PgAdapter borrowed client ownership', () => {
 					.execute();
 				try {
 					await tx.transaction(async (inner) => {
-						await inner.raw('COMMIT');
+						await inner.sql('COMMIT').execute();
 					});
 				} catch (error) {
 					innerError = error;
@@ -1323,7 +1404,7 @@ describe('PgAdapter borrowed client ownership', () => {
 			child = tx.transaction(async (inner) => {
 				started.resolve();
 				await resume.promise;
-				await inner.raw('SELECT 1');
+				await inner.sql('SELECT 1').execute();
 			});
 			await started.promise;
 		});
@@ -1357,7 +1438,7 @@ describe('PgAdapter borrowed client ownership', () => {
 			second = tx.transaction(async (inner) => {
 				secondStarted.resolve();
 				await resumeSecond.promise;
-				await inner.raw('SELECT 1');
+				await inner.sql('SELECT 1').execute();
 			});
 			await secondStarted.promise;
 		});
