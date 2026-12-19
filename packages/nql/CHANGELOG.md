@@ -1,5 +1,27 @@
 # Changelog
 
+## [5.0.0](https://github.com/oorabona/db-semantic-planner/compare/nql-v4.0.0...nql-v5.0.0) (2026-12-19)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** MutationDump and NQL mutation dumps expose bound values as params instead of parameters. Read or destructure params for both query and mutation dumps, and use the intent field to distinguish the mutation variant of an NQL dump.
+* **adapter-pgsql:** NQL insert-from and upsert-from read the declared table and apply its configured source filter when a distinct binding or CTE uses the table's emitted name. To copy from the binding, name it explicitly and project its output columns. Compile the complete NQL bundle or provide captured bindings when calling the adapter with an extracted mutation that depends on a lexical producer or WHERE peer. A write predicate cannot use a model relation supplied only by a physical table that shares the local source's name. Give a CTE a distinct name if compilation reports an unresolved collision, and alias every output or pass explicit columns if a later producer's projection is incomplete.
+* **adapter-pgsql:** Local relation reads retain PostgreSQL output positions and server keys; ambiguous or unnamed downstream references and inferred writes from open or unnamed sources are refused before submission. Local physical-star inclusions expose undeclared keys with PostgreSQL JSON values, and flat reads expose them under relation-qualified keys.
+
+### Bug Fixes
+
+* **adapter-pgsql:** Preserve local projection targets and producer types ([23b7a0a](https://github.com/oorabona/db-semantic-planner/commit/23b7a0acc68077db7ec0aef1adcc4268c54ded24)), closes [#1223](https://github.com/oorabona/db-semantic-planner/issues/1223) [#1237](https://github.com/oorabona/db-semantic-planner/issues/1237) [#1265](https://github.com/oorabona/db-semantic-planner/issues/1265) [#1412](https://github.com/oorabona/db-semantic-planner/issues/1412) [#1441](https://github.com/oorabona/db-semantic-planner/issues/1441) [#1458](https://github.com/oorabona/db-semantic-planner/issues/1458) [#1460](https://github.com/oorabona/db-semantic-planner/issues/1460) [#1462](https://github.com/oorabona/db-semantic-planner/issues/1462) [#1463](https://github.com/oorabona/db-semantic-planner/issues/1463) [#1494](https://github.com/oorabona/db-semantic-planner/issues/1494) [#1499](https://github.com/oorabona/db-semantic-planner/issues/1499) [#1500](https://github.com/oorabona/db-semantic-planner/issues/1500) [#1501](https://github.com/oorabona/db-semantic-planner/issues/1501) [#1502](https://github.com/oorabona/db-semantic-planner/issues/1502) [#1505](https://github.com/oorabona/db-semantic-planner/issues/1505) [#1506](https://github.com/oorabona/db-semantic-planner/issues/1506) [#1507](https://github.com/oorabona/db-semantic-planner/issues/1507) [#1508](https://github.com/oorabona/db-semantic-planner/issues/1508) [#1509](https://github.com/oorabona/db-semantic-planner/issues/1509) [#1510](https://github.com/oorabona/db-semantic-planner/issues/1510) [#1511](https://github.com/oorabona/db-semantic-planner/issues/1511) [#1513](https://github.com/oorabona/db-semantic-planner/issues/1513) [#1517](https://github.com/oorabona/db-semantic-planner/issues/1517) [#1525](https://github.com/oorabona/db-semantic-planner/issues/1525) [#1526](https://github.com/oorabona/db-semantic-planner/issues/1526) [#1534](https://github.com/oorabona/db-semantic-planner/issues/1534) [#1535](https://github.com/oorabona/db-semantic-planner/issues/1535) [#1536](https://github.com/oorabona/db-semantic-planner/issues/1536) [#1537](https://github.com/oorabona/db-semantic-planner/issues/1537) [#1538](https://github.com/oorabona/db-semantic-planner/issues/1538) [#1539](https://github.com/oorabona/db-semantic-planner/issues/1539) [#1541](https://github.com/oorabona/db-semantic-planner/issues/1541) [#1543](https://github.com/oorabona/db-semantic-planner/issues/1543) [#1544](https://github.com/oorabona/db-semantic-planner/issues/1544) [#1546](https://github.com/oorabona/db-semantic-planner/issues/1546) [#1547](https://github.com/oorabona/db-semantic-planner/issues/1547) [#1551](https://github.com/oorabona/db-semantic-planner/issues/1551) [#1552](https://github.com/oorabona/db-semantic-planner/issues/1552) [#1553](https://github.com/oorabona/db-semantic-planner/issues/1553) [#1555](https://github.com/oorabona/db-semantic-planner/issues/1555) [#1556](https://github.com/oorabona/db-semantic-planner/issues/1556) [#1557](https://github.com/oorabona/db-semantic-planner/issues/1557) [#1558](https://github.com/oorabona/db-semantic-planner/issues/1558)
+* **adapter-pgsql:** Preserve selected NQL write sources ([a2b4d0a](https://github.com/oorabona/db-semantic-planner/commit/a2b4d0adf59e19aa4a65d763c18eb4d47b150c4c))
+* **core:** Expose bound dump values as params ([#1689](https://github.com/oorabona/db-semantic-planner/issues/1689)) ([fdf32e8](https://github.com/oorabona/db-semantic-planner/commit/fdf32e8767f2357710529c7c86d49a7a4bfddea2))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 10.0.0
+
 ## [4.0.0](https://github.com/oorabona/db-semantic-planner/compare/nql-v3.1.2...nql-v4.0.0) (2026-12-15)
 
 
