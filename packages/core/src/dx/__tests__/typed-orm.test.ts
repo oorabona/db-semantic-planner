@@ -164,7 +164,7 @@ describe('DX-040-SURFACE: typed mutations via TableRef', () => {
 		expect(normalizeSQL(dump.sql)).toBe(
 			'insert into users (name, email, active) values ($1, $2, $3)',
 		);
-		expect(dump.parameters).toEqual(['Alice', 'alice@example.com', true]);
+		expect(dump.params).toEqual(['Alice', 'alice@example.com', true]);
 	});
 
 	it('SC-08: orm.modify() produces exact UPDATE SQL', () => {
@@ -177,7 +177,7 @@ describe('DX-040-SURFACE: typed mutations via TableRef', () => {
 		expect(normalizeSQL(dump.sql)).toBe(
 			'update users set active = $1 where users.id = $2',
 		);
-		expect(dump.parameters).toEqual([false, 1]);
+		expect(dump.params).toEqual([false, 1]);
 	});
 
 	it('SC-09: orm.removeFrom() produces exact DELETE SQL', () => {
@@ -186,7 +186,7 @@ describe('DX-040-SURFACE: typed mutations via TableRef', () => {
 		expect(normalizeSQL(dump.sql)).toBe(
 			'delete from users where users.id = $1',
 		);
-		expect(dump.parameters).toEqual([1]);
+		expect(dump.params).toEqual([1]);
 	});
 
 	it('SC-10: orm.upsertInto() produces exact INSERT ... ON CONFLICT SQL', () => {
@@ -200,7 +200,7 @@ describe('DX-040-SURFACE: typed mutations via TableRef', () => {
 		expect(normalizeSQL(dump.sql)).toBe(
 			'insert into users (name, email, active) values ($1, $2, $3) on conflict (email) do nothing',
 		);
-		expect(dump.parameters).toEqual(['Alice', 'alice@example.com', true]);
+		expect(dump.params).toEqual(['Alice', 'alice@example.com', true]);
 	});
 
 	it('SC-11: orm.from() still works after typed mutations are added (regression)', () => {

@@ -183,7 +183,7 @@ describe('6. DELETE with eq WHERE', () => {
 			.where(eq('kind', 'unused'))
 			.dump();
 		expect(ws(dump.sql)).toEqual('DELETE FROM symbols WHERE symbols.kind = $1');
-		expect(dump.parameters).toEqual(['unused']);
+		expect(dump.params).toEqual(['unused']);
 	});
 });
 
@@ -201,7 +201,7 @@ describe('7. DELETE with and(inArray, gte)', () => {
 		expect(ws(dump.sql)).toEqual(
 			'DELETE FROM symbols WHERE symbols.kind = ANY ($1) AND symbols.complexity >= $2',
 		);
-		expect(dump.parameters).toEqual([['fn', 'class'], 10]);
+		expect(dump.params).toEqual([['fn', 'class'], 10]);
 	});
 });
 
@@ -220,7 +220,7 @@ describe('8. UPDATE with eq WHERE', () => {
 		expect(ws(dump.sql)).toEqual(
 			'UPDATE symbols SET exported = $1 WHERE symbols.kind = $2',
 		);
-		expect(dump.parameters).toEqual([false, 'private']);
+		expect(dump.params).toEqual([false, 'private']);
 	});
 
 	it('UPDATE with and(eq, isNotNull) WHERE', () => {
@@ -233,7 +233,7 @@ describe('8. UPDATE with eq WHERE', () => {
 		expect(ws(dump.sql)).toEqual(
 			'UPDATE symbols SET exported = $1 WHERE symbols.kind = $2 AND symbols.name IS NOT NULL',
 		);
-		expect(dump.parameters).toEqual([true, 'function']);
+		expect(dump.params).toEqual([true, 'function']);
 	});
 });
 
@@ -398,7 +398,7 @@ describe('mutation where() calls combine with AND (#1063)', () => {
 		expect(ws(dump.sql)).toEqual(
 			'UPDATE symbols SET exported = $1 WHERE symbols.id = ANY ($2) AND (symbols.name IS NULL OR symbols.kind IS DISTINCT FROM $3)',
 		);
-		expect(dump.parameters).toEqual([true, [1, 2], 'fn']);
+		expect(dump.params).toEqual([true, [1, 2], 'fn']);
 	});
 
 	it('UPDATE combines three where() calls', () => {
@@ -413,7 +413,7 @@ describe('mutation where() calls combine with AND (#1063)', () => {
 		expect(ws(dump.sql)).toEqual(
 			'UPDATE symbols SET exported = $1 WHERE symbols.kind = $2 AND symbols.complexity >= $3 AND symbols.name IS NOT NULL',
 		);
-		expect(dump.parameters).toEqual([true, 'a', 1]);
+		expect(dump.params).toEqual([true, 'a', 1]);
 	});
 
 	it('UPDATE compiles a long chain of where() calls without nesting them', () => {
@@ -422,7 +422,7 @@ describe('mutation where() calls combine with AND (#1063)', () => {
 		for (let i = 0; i < 3000; i++)
 			builder = builder.where(gte('complexity', i));
 		const dump = builder.dump();
-		expect(dump.parameters).toHaveLength(3001);
+		expect(dump.params).toHaveLength(3001);
 		expect(
 			ws(dump.sql).startsWith(
 				'UPDATE symbols SET exported = $1 WHERE symbols.complexity >= $2 AND symbols.complexity >= $3 AND',
@@ -440,7 +440,7 @@ describe('mutation where() calls combine with AND (#1063)', () => {
 		expect(ws(dump.sql)).toEqual(
 			'DELETE FROM symbols WHERE symbols.kind = $1 AND symbols.complexity >= $2',
 		);
-		expect(dump.parameters).toEqual(['unused', 10]);
+		expect(dump.params).toEqual(['unused', 10]);
 	});
 
 	it('modify(table) keeps the first condition when a second where() is added', () => {
@@ -454,6 +454,6 @@ describe('mutation where() calls combine with AND (#1063)', () => {
 		expect(ws(dump.sql)).toEqual(
 			'UPDATE symbols SET exported = $1 WHERE symbols.kind = $2 AND symbols.start_line <= $3',
 		);
-		expect(dump.parameters).toEqual([false, 'private', 5]);
+		expect(dump.params).toEqual([false, 'private', 5]);
 	});
 });

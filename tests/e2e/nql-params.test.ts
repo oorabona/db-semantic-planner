@@ -741,13 +741,13 @@ authors | where id in (new_author) | select id`;
 			}>`authors | where email = ${email} | select id | bind target_author
 update posts set published = ${true} where authorId in (target_author) | select id, published`;
 			const dump = mutation.dump();
+			expect(() => readNqlDump(mutation)).toThrow(
+				'Expected an NQL query dump, but received a mutation dump.',
+			);
 			const rows = await mutation.all();
 
 			expect(dump.sql).toMatch(/^WITH target_author AS \(/);
-			expect((dump as { parameters: readonly unknown[] }).parameters).toEqual([
-				email,
-				true,
-			]);
+			expect(dump.params).toEqual([email, true]);
 			expect(rows).toEqual([{ id: post.rows[0]!.id, published: true }]);
 		} finally {
 			await client.query('RESET search_path');
@@ -788,10 +788,7 @@ update posts set published = ${true} where authorId in (target_author) | select 
 		expect(dump.sql).toMatch(new RegExp(`\\bUPDATE\\s+${SCHEMA}\\.posts\\b`));
 		expect(dump.sql).not.toContain(`"${SCHEMA}".target_author`);
 		expect(dump.sql).not.toContain(`${SCHEMA}.target_author`);
-		expect((dump as { parameters: readonly unknown[] }).parameters).toEqual([
-			email,
-			true,
-		]);
+		expect(dump.params).toEqual([email, true]);
 		expect(rows).toEqual([{ id: post.rows[0]!.id, published: true }]);
 	});
 });

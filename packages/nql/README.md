@@ -93,18 +93,15 @@ Missing params fail compilation. `null` binds SQL `NULL`; `undefined`, `NaN`, an
 
 ## Tag mutations
 
-The `@dbsp/core` `orm.nql` tag can compile and execute final mutation statements. Use `.dump()` for compile-only inspection; mutation dumps expose `parameters` instead of query dump `params`.
+The `@dbsp/core` `orm.nql` tag can compile and execute final mutation statements. Use `.dump()` for compile-only inspection. Read and mutation dumps expose bound values as `params`.
 
 ```typescript
 const mutationDump = orm.nql<unknown>`
   insert into users set name = ${'Alice'}, email = ${'alice@example.com'}
-`.dump() as {
-  sql: string;
-  parameters: readonly unknown[];
-};
+`.dump();
 
 console.log(mutationDump.sql);
-console.log(mutationDump.parameters);
+console.log(mutationDump.params);
 ```
 
 Read-only `| bind` statements can feed a final `insert ... from ...` or `upsert ... from ...` mutation:
@@ -115,16 +112,13 @@ const pipelineDump = orm.nql<unknown>`posts
   | select id, title, authorId, published, createdAt
   | bind draft_posts
 insert into posts from draft_posts`
-  .dump() as {
-  sql: string;
-  parameters: readonly unknown[];
-};
+  .dump();
 
 console.log(pipelineDump.sql);
-console.log(pipelineDump.parameters);
+console.log(pipelineDump.params);
 ```
 
-Tag mutation execution uses the normal mutation hooks. Multi-statement tags require every non-final statement to end with `| bind <name>`, and writable mutation bodies inside `| bind` are rejected by the tag executor.
+Tag mutation execution uses the normal mutation hooks. Multi-statement tags require every non-final statement to end with `| bind <name>`. A bound mutation requires a returning projection with `| select …`.
 
 ## Documentation
 

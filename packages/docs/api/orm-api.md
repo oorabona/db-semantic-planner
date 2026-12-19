@@ -1145,7 +1145,7 @@ const guarded = orm.upsert('users')
   .dump();
 
 console.log(guarded.sql);
-console.log(guarded.parameters);
+console.log(guarded.params);
 
 // On conflict by columns
 orm.upsert('users')
@@ -1403,11 +1403,8 @@ console.log(dump.params); // [true]
 
 const mutationDump = orm.nql<unknown>`
   insert into users set name = ${'Alice'}, email = ${'alice@example.com'}
-`.dump() as {
-  sql: string;
-  parameters: readonly unknown[];
-};
-console.log(mutationDump.parameters); // ['Alice', 'alice@example.com']
+`.dump();
+console.log(mutationDump.params); // ['Alice', 'alice@example.com']
 ```
 
 Interpolated values are bound as SQL parameters. NQL tag mutations support `.dump()`, `.run()`, and `.all()`; executed tag mutations run the normal mutation hook lifecycle. Use `nqlRaw()` only for trusted NQL structure. See [Named Parameters and Template Binding](../nql/#named-parameters-and-template-binding) and [TypeScript Tag Mutations](../nql/#typescript-tag-mutations) for the detailed binding and mutation contracts.

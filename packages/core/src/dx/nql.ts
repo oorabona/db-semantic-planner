@@ -2397,7 +2397,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		const lastStatement = lastDumpSequenceStep(sequence);
 		return {
 			sql: lastStatement.sql,
-			parameters: lastStatement.params,
+			params: lastStatement.params,
 			intent: copyMutationIntent(finalStep.intent),
 			meta: dumpMeta,
 			sequence,
@@ -2423,7 +2423,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 
 		return {
 			sql: compiled.sql,
-			parameters: compiled.parameters,
+			params: compiled.parameters,
 			intent: copyMutationIntent(intent),
 			meta: dumpMeta,
 		};

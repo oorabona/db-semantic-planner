@@ -4,7 +4,7 @@ title: Observability
 
 # Observability
 
-Every query and mutation builder in `@dbsp/core` exposes a `.dump()` method that returns the compiled SQL, bound parameters, and a plan when semantic planning applies — without touching the database. This makes it straightforward to inspect, log, and test every query your application generates.
+Select and mutation builders in `@dbsp/core` can compile their statements with `.dump()`. A SQL dump includes `sql`, bound values in `params`, and a plan when semantic planning applies. Subquery builders return a query intent from `.dump()`.
 
 ---
 
@@ -12,7 +12,7 @@ The spelling of the generated SQL (qualifiers, generated aliases, casts) may cha
 
 ## dump()
 
-Call `.dump()` on any builder to get a `Dump` object:
+Call `.dump()` on a select builder to inspect its plan, SQL and bound values.
 
 ```typescript
 import { eq } from '@dbsp/core';
@@ -411,7 +411,7 @@ Inside a transaction — `orm.transaction()`, or the transaction an NQL program 
 
 ### NQL tag mutations
 
-NQL tag mutations use the same mutation hook pipeline as fluent mutation builders when they execute through `.all()` or `.run()`. A mutation `.dump()` remains compile-only: it returns SQL and `parameters` without executing or firing hooks.
+NQL tag mutations use the same mutation hook pipeline as fluent mutation builders when they execute through `.all()` or `.run()`. A mutation `.dump()` returns SQL and bound values in `params` without executing or firing hooks.
 
 When a PostgreSQL NQL read or mutation supplies native array cells to a later runtime binding, its after-hooks and observers receive the SQL PostgreSQL executed, including the private projection and any native array input guard. A read's error hook receives the SQL of the failed PostgreSQL exchange. A local error before execution after a successful Describe, such as a failure to serialize a bound parameter, reports the SQL described by PostgreSQL. If execution refused the capture before submission, the read's error hook receives the compiled SQL. The public hook parameters and intent have the same meaning as for ordinary queries. Ordinary query hooks continue to report the compiled SQL.
 
@@ -470,7 +470,7 @@ const __nqlHookOrm = createOrm({
 
 const __nqlHookDump = __nqlHookOrm.nql<unknown>`
   insert into users set name = ${'Alice'}, email = ${'alice@example.com'} | select id
-`.dump() as { sql: string; parameters: readonly unknown[] };
+`.dump();
 
 if (__nqlHookEvents.length !== 0 || !__nqlHookDump.sql.includes('INSERT INTO users')) {
   throw new Error('NQL mutation dump should compile without firing hooks');

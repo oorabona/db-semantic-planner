@@ -84,7 +84,7 @@ function createExecuteOnlyMutationTag(executeResult: readonly unknown[] = []) {
 function expectMutationDump(dump: unknown): MutationDump {
 	expect(dump).toMatchObject({
 		sql: expect.any(String),
-		parameters: expect.any(Array),
+		params: expect.any(Array),
 		intent: expect.any(Object),
 	});
 	expect(dump).not.toHaveProperty('plan');
@@ -114,7 +114,7 @@ describe('nql`...` mutation support', () => {
 				},
 			],
 		});
-		expect(dump.parameters).toEqual(['Alice', true]);
+		expect(dump.params).toEqual(['Alice', true]);
 		expect(dump.sql).toMatch(/insert into users/i);
 	});
 
@@ -138,7 +138,7 @@ describe('nql`...` mutation support', () => {
 				value: { kind: 'param', value: 2 },
 			},
 		});
-		expect(dump.parameters).toEqual(['Bob', 2]);
+		expect(dump.params).toEqual(['Bob', 2]);
 		expect(dump.sql).toMatch(/update users set/i);
 	});
 
@@ -161,7 +161,7 @@ describe('nql`...` mutation support', () => {
 				value: { kind: 'param', value: 3 },
 			},
 		});
-		expect(dump.parameters).toEqual([3]);
+		expect(dump.params).toEqual([3]);
 		expect(dump.sql).toMatch(/delete from users/i);
 	});
 
@@ -186,7 +186,7 @@ describe('nql`...` mutation support', () => {
 			],
 			onConflict: { columns: ['id'] },
 		});
-		expect(dump.parameters).toEqual([4, 'Charlie', false, 4, 'Charlie', false]);
+		expect(dump.params).toEqual([4, 'Charlie', false, 4, 'Charlie', false]);
 		expect(dump.sql).toMatch(/on conflict/i);
 	});
 

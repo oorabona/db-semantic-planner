@@ -109,9 +109,7 @@ describe('literal null comparisons (#891)', () => {
 		] as const;
 		for (const [result, sql, params] of cases) {
 			expect(result.sql).toBe(sql);
-			expect('params' in result ? result.params : result.parameters).toEqual(
-				params,
-			);
+			expect(result.params).toEqual(params);
 		}
 	});
 	it('isDistinctFrom with literal null preserves the null-safe comparison', () => {

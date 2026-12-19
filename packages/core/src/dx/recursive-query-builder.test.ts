@@ -135,7 +135,7 @@ describe('RecursiveQueryBuilder', () => {
 				...createMockAdapter(),
 				compileRecursive: vi.fn().mockReturnValue({
 					sql: 'WITH RECURSIVE category_tree AS (...) SELECT id FROM category_tree',
-					parameters: [],
+					parameters: [7],
 					columnMetadata,
 				}),
 				execute: vi.fn().mockResolvedValue([]),
@@ -146,15 +146,22 @@ describe('RecursiveQueryBuilder', () => {
 				'category_tree',
 			);
 
-			await builder
+			builder
 				.from('categories')
 				.nodeId('id')
+				.where(eq('id', 7))
 				.traverseVia('categories', { parentId: 'parent_id' })
-				.maxDepth(5)
-				.execute();
+				.maxDepth(5);
 
+			const dump = builder.dump();
+			expect(dump).toMatchObject({ params: [7], columnMetadata });
+			expect(dump).not.toHaveProperty('parameters');
+			expect(adapter.execute).not.toHaveBeenCalled();
+			await builder.execute();
+
+			expect(adapter.execute).toHaveBeenCalledOnce();
 			expect(adapter.execute).toHaveBeenCalledWith(
-				expect.objectContaining({ columnMetadata }),
+				expect.objectContaining({ parameters: [7], columnMetadata }),
 			);
 		});
 	});

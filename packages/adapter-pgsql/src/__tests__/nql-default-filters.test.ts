@@ -548,7 +548,7 @@ describe('default filters on NQL read scans', () => {
 					const dump = query.dump();
 					expect({
 						sql: dump.sql,
-						params: 'params' in dump ? dump.params : dump.parameters,
+						params: dump.params,
 					}).toEqual(expected);
 				}
 			}

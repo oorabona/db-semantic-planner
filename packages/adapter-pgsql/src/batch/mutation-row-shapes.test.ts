@@ -211,7 +211,7 @@ describe('mutation enumerable own keys contract', () => {
 				scalarSet: { updatedAt: sql('now()') },
 			}).sql,
 		).toBe(result.sql);
-		expect(result.parameters).toEqual([
+		expect(result.params).toEqual([
 			[1, 2],
 			[2, 3],
 		]);
@@ -262,11 +262,12 @@ describe('mutation enumerable own keys contract', () => {
 					exactRefusal(built, message);
 				} else {
 					const expected = `INSERT INTO t (id, a, b) VALUES ${rows.map((_, i) => `($${i + 1}, NULL, NULL)`).join(', ')}${operation === 'upsert' ? ' ON CONFLICT (id) DO NOTHING' : ''}`;
-					for (const run of [direct, built]) {
-						const result = run();
-						expect(result.sql).toBe(expected);
-						expect(result.parameters).toHaveLength(count);
-					}
+					const compiled = direct();
+					const dump = built();
+					expect(compiled.sql).toBe(expected);
+					expect(dump.sql).toBe(expected);
+					expect(compiled.parameters).toHaveLength(count);
+					expect(dump.params).toHaveLength(count);
 				}
 			});
 		}
@@ -309,11 +310,12 @@ describe('mutation enumerable own keys contract', () => {
 				exactRefusal(built, message);
 			} else {
 				const expected = `INSERT INTO t (id) VALUES ${rows.map((_, i) => `($${i + 1})`).join(', ')} ON CONFLICT (id) DO UPDATE SET a = 42 WHERE t.id = $65535`;
-				for (const run of [direct, built]) {
-					const result = run();
-					expect(result.sql).toBe(expected);
-					expect(result.parameters).toHaveLength(65535);
-				}
+				const compiled = direct();
+				const dump = built();
+				expect(compiled.sql).toBe(expected);
+				expect(dump.sql).toBe(expected);
+				expect(compiled.parameters).toHaveLength(65535);
+				expect(dump.params).toHaveLength(65535);
 			}
 		}
 	});
@@ -339,11 +341,12 @@ describe('mutation enumerable own keys contract', () => {
 								: '(DEFAULT, DEFAULT, NULL)',
 					)
 					.join(', ')}`;
-				for (const run of [direct, built]) {
-					const result = run();
-					expect(result.sql).toBe(expected);
-					expect(result.parameters).toEqual([]);
-				}
+				const compiled = direct();
+				const dump = built();
+				expect(compiled.sql).toBe(expected);
+				expect(dump.sql).toBe(expected);
+				expect(compiled.parameters).toEqual([]);
+				expect(dump.params).toEqual([]);
 			}
 		});
 	}
@@ -380,10 +383,12 @@ describe('mutation enumerable own keys contract', () => {
 				.slice(1)
 				.map((_, i) => `($${2 * i + 2}, $${2 * i + 3})`)
 				.join(', ');
-		for (const result of [insert(rows), orm.insert('t').values(rows).dump()]) {
-			expect(result.sql).toBe(expected);
-			expect(result.parameters).toHaveLength(65535);
-		}
+		const compiled = insert(rows);
+		const dump = orm.insert('t').values(rows).dump();
+		expect(compiled.sql).toBe(expected);
+		expect(dump.sql).toBe(expected);
+		expect(compiled.parameters).toHaveLength(65535);
+		expect(dump.params).toHaveLength(65535);
 	});
 
 	it('refuses a heterogeneous insert with 65536 actual binds through both entry points', () => {
@@ -641,7 +646,7 @@ describe('mutation enumerable own keys contract', () => {
 				.onConflict(['id'])
 				.doUpdate({ a: 42 })
 				.dump();
-		expect(upsertFrom(65532).parameters).toHaveLength(65535);
+		expect(upsertFrom(65532).params).toHaveLength(65535);
 		exactRefusal(
 			() => upsertFrom(65533),
 			'Invalid upsert: upsert: batch requires 65536 parameters, exceeding PostgreSQL limit 65535',

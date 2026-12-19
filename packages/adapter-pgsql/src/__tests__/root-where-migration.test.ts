@@ -380,11 +380,11 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 		const c = () => some(users.posts, () => eq('title', 'x'));
 		expect(update(c())).toMatchObject({
 			sql: `UPDATE users SET name = $1 WHERE ${relationExists(2)}`,
-			parameters: ['n', 'x'],
+			params: ['n', 'x'],
 		});
 		expect(remove(c())).toMatchObject({
 			sql: `DELETE FROM users WHERE ${relationExists(1)}`,
-			parameters: ['x'],
+			params: ['x'],
 		});
 	});
 
@@ -392,11 +392,11 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 		const c = () => none(users.posts, () => eq('title', 'x'));
 		expect(update(c())).toMatchObject({
 			sql: `UPDATE users SET name = $1 WHERE NOT (${relationExists(2)})`,
-			parameters: ['n', 'x'],
+			params: ['n', 'x'],
 		});
 		expect(remove(c())).toMatchObject({
 			sql: `DELETE FROM users WHERE NOT (${relationExists(1)})`,
-			parameters: ['x'],
+			params: ['x'],
 		});
 	});
 
@@ -411,11 +411,11 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 			);
 		expect(update(c())).toMatchObject({
 			sql: 'UPDATE users SET name = $1 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $2)',
-			parameters: ['n', 'x'],
+			params: ['n', 'x'],
 		});
 		expect(remove(c())).toMatchObject({
 			sql: 'DELETE FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1)',
-			parameters: ['x'],
+			params: ['x'],
 		});
 	});
 
@@ -423,15 +423,15 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 		const c = () => eq('posts.title', 'x');
 		expect(update(c())).toMatchObject({
 			sql: `UPDATE users SET name = $1 WHERE ${relationExists(2)}`,
-			parameters: ['n', 'x'],
+			params: ['n', 'x'],
 		});
 		expect(remove(c())).toMatchObject({
 			sql: `DELETE FROM users WHERE ${relationExists(1)}`,
-			parameters: ['x'],
+			params: ['x'],
 		});
 		expect(guard(c())).toMatchObject({
 			sql: `INSERT INTO users (id, name, score) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET name = $4 WHERE ${relationExists(5)}`,
-			parameters: [1, 'a', 0, 'b', 'x'],
+			params: [1, 'a', 0, 'b', 'x'],
 		});
 	});
 
@@ -462,14 +462,14 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 		] as const;
 		for (const [result, sql, parameters] of rows) {
 			expect(result.sql).toBe(sql);
-			expect(result.parameters).toEqual(parameters);
+			expect(result.params).toEqual(parameters);
 		}
 	});
 
 	it('AC9 LIKE keeps its ESCAPE clause in UPDATE', () => {
 		expect(update(like('name', 'c!_%', { escape: '!' }))).toMatchObject({
 			sql: 'UPDATE users SET name = $1 WHERE users.name LIKE $2 ESCAPE $3',
-			parameters: ['n', 'c!_%', '!'],
+			params: ['n', 'c!_%', '!'],
 		});
 	});
 
@@ -628,7 +628,7 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 					.dump(),
 			).toMatchObject({
 				sql: 'UPDATE "userProfiles" SET "displayName" = $1 WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE "userProfiles".id = posts_exists_0."authorId" AND posts_exists_0.title = $2)',
-				parameters: ['n', 'x'],
+				params: ['n', 'x'],
 			});
 		});
 
@@ -646,8 +646,8 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 			expect(result.sql).toBe(
 				'INSERT INTO "userProfiles" (id, "displayName") SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS "displayName" ON CONFLICT (id) DO UPDATE SET "displayName" = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE "userProfiles".id = posts_exists_0."authorId" AND posts_exists_0.title = $4)',
 			);
-			expect(result.parameters).toHaveLength(4);
-			expect(result.parameters.slice(2)).toEqual(['b', 'x']);
+			expect(result.params).toHaveLength(4);
+			expect(result.params.slice(2)).toEqual(['b', 'x']);
 		});
 	});
 

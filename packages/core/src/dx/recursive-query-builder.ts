@@ -563,14 +563,14 @@ export class RecursiveQueryBuilder<TResult = unknown> {
 	 */
 	dump(): {
 		sql: string;
-		parameters: readonly unknown[];
+		params: readonly unknown[];
 		columnMetadata?: CompiledQuery['columnMetadata'];
 		intent: RecursiveIntent;
 	} {
 		const { intent, compiled } = this.compileOnce();
 		return {
 			sql: compiled.sql,
-			parameters: compiled.parameters,
+			params: compiled.parameters,
 			...(compiled.columnMetadata !== undefined
 				? { columnMetadata: compiled.columnMetadata }
 				: {}),

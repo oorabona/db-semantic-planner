@@ -1661,7 +1661,7 @@ When NQL is used through the TypeScript `orm.nql` tag, final mutation statements
 
 | Method | Mutation behavior |
 |--------|-------------------|
-| `.dump()` | Compiles only. Returns mutation SQL, `parameters`, intent, and metadata; it does not execute and does not run hooks. |
+| `.dump()` | Compiles only. Returns mutation SQL, `params`, intent, and metadata without executing or firing hooks. |
 | `.run()` | Executes the query or mutation and discards returned rows. Mutation hooks run. |
 | `.all()` | Executes the query or mutation. For mutations with `| select ...`, returned rows flow through `afterMutation` hooks; mutations without `RETURNING` return no rows from PostgreSQL. |
 
@@ -1670,13 +1670,10 @@ Use `.dump()` when you want SQL and parameters without touching the database:
 ```typescript
 const created = orm.nql<unknown>`
   insert into users set name = ${'Alice'}, email = ${'alice@example.com'}
-`.dump() as {
-  sql: string;
-  parameters: readonly unknown[];
-};
+`.dump();
 
 console.log(created.sql);
-console.log(created.parameters);
+console.log(created.params);
 ```
 
 Read-only `| bind` pipelines can feed a final mutation. The bound query is compiled as a leading CTE with an adapter-generated name. Structured references keep reading the same binding, even when its NQL name matches a table. All tag interpolations share one generated params map across the whole template:
@@ -1687,13 +1684,10 @@ const archivedDrafts = orm.nql<unknown>`posts
   | select id, title, authorId, published, createdAt
   | bind draft_posts
 insert into posts from draft_posts`
-  .dump() as {
-  sql: string;
-  parameters: readonly unknown[];
-};
+  .dump();
 
 console.log(archivedDrafts.sql);
-console.log(archivedDrafts.parameters);
+console.log(archivedDrafts.params);
 ```
 
 `insert into … from <binding>` and `upsert into … on … from <binding>` insert the binding's named, closed output columns by name; a repeated column is inserted once. Select the intended columns before binding a physical `*`: an open star may contain server columns absent from the model, so the adapter cannot infer a complete write column list. Give computed expressions an alias before inferring write columns. The target's other columns take their defaults, and a projected column the target table does not have is refused by name before SQL runs.
@@ -1723,7 +1717,7 @@ If the source filter takes an otherwise admissible statement over PostgreSQL's 6
 
 A tag program can also contain ordered mutations. A non-final mutation may end with `| bind <name>` when it includes a `| select ...` returning projection. During execution, each mutation runs in source order inside one adapter transaction; each mutation fires its own `beforeMutation` and `afterMutation` hooks. Rows returned by a bound mutation feed later statements as a standard SQL CTE, for example `WITH created_user(id) AS (SELECT NULL::uuid AS id WHERE false UNION ALL VALUES (...))`. Each column is cast to its type from the model schema, so the CTE stays correctly typed even when zero rows come back. This is not a PostgreSQL writable CTE; NQL executes the mutation first, then materializes its returned rows for subsequent statements.
 
-Use `.dump()` to inspect the compile-only statement sequence. Its `sequence` holds each statement apart, with its own SQL and its own `$1…` parameters; the top-level `sql` and parameters are those of the last statement, the one whose result the program returns. Since `.dump()` does not execute the bound mutation, each empty runtime binding is emitted as a typed empty relation such as `WITH created_user(id) AS (SELECT NULL::uuid AS id WHERE false)`:
+Use `.dump()` to inspect the compile-only statement sequence. Each step in `sequence` has its own `sql` and `params`, numbered from `$1`. The top-level `sql` and `params` describe the last statement, whose result the program returns. Since `.dump()` does not execute the bound mutation, each empty runtime binding is emitted as a typed empty relation such as `WITH created_user(id) AS (SELECT NULL::uuid AS id WHERE false)`:
 
 ```typescript
 const mutationBindingDb = schema({
@@ -1743,16 +1737,7 @@ const orderedMutationProgram = mutationBindingOrm.nql<unknown>`
 insert into users set name = ${'Alice'}, email = ${'alice@example.com'} | select id | bind created_user
 update users set active = ${true} where id in (created_user) | select id | bind activated_user
 update users set active = ${false} where id in (activated_user) | select id
-`.dump() as {
-  sql: string;
-  parameters: readonly unknown[];
-  sequence?: ReadonlyArray<{
-    kind: string;
-    bindName?: string;
-    sql: string;
-    params: readonly unknown[];
-  }>;
-};
+`.dump();
 
 if (
   orderedMutationProgram.sequence?.length !== 3 ||
@@ -2007,9 +1992,9 @@ const bindingFinalFromOrm = createOrm({
 });
 
 const bindingFinalFromDump = bindingFinalFromOrm.nql<unknown>`users | where active = true | select id, username | bind active_users
-active_users | where username like 'a%' | select id, username | order by id | limit 5`.dump() as any;
+active_users | where username like 'a%' | select id, username | order by id | limit 5`.dump();
 const bindingFinalFromSql = 'WITH active_users AS (SELECT users.id, users.username FROM iam_example.users WHERE users.active = $1) SELECT active_users.id, active_users.username FROM active_users WHERE active_users.username LIKE $2 ORDER BY active_users.id ASC LIMIT 5';
-const bindingFinalFromParams = bindingFinalFromDump.params ?? bindingFinalFromDump.parameters;
+const bindingFinalFromParams = bindingFinalFromDump.params;
 
 if (bindingFinalFromDump.sql !== bindingFinalFromSql) {
   throw new Error(bindingFinalFromDump.sql);

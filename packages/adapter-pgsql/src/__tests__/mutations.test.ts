@@ -168,7 +168,7 @@ describe('insert returning matchInput', () => {
 		expect(query.sql).toBe(
 			`${reservation('upsert')} ON CONFLICT ON CONSTRAINT t_n_key DO NOTHING ${join} ${countChecks('upsert')} END) IS NULL`,
 		);
-		expect(query.parameters).toStrictEqual(shortParameters);
+		expect(query.params).toStrictEqual(shortParameters);
 	});
 
 	function withTypeMetadata(k: Partial<ColumnIR>, n: Partial<ColumnIR> = {}) {
@@ -334,7 +334,7 @@ describe('insert returning matchInput', () => {
 					.returning(['id', 'k'], enabled)
 					.dump();
 				expect(dump.sql).toBe(expected);
-				expect(dump.parameters).toStrictEqual([
+				expect(dump.params).toStrictEqual([
 					['text', 'other'],
 					values,
 					positions,
@@ -400,7 +400,7 @@ describe('insert returning matchInput', () => {
 				'dbsp_matched.dbsp_r1 AS k',
 				'dbsp_matched.dbsp_r1 AS "customScalar"',
 			);
-		expect([dump.sql, dump.parameters]).toEqual([
+		expect([dump.sql, dump.params]).toEqual([
 			expected,
 			[['scalar'], [1], '"types"', 'id'],
 		]);
@@ -428,7 +428,7 @@ describe('insert returning matchInput', () => {
 			.values(shortRows)
 			.returning(['id', 'k'], enabled)
 			.dump();
-		expect([dump.sql, dump.parameters]).toEqual([
+		expect([dump.sql, dump.params]).toEqual([
 			`${reservation('insert', 'match_identity_test.t')} ${join} ${countChecks('insert')} ${missingCheck} END) IS NULL`,
 			[['k3', 'k2', 'k1'], [0, 1, 2], '"match_identity_test"."t"', 'id'],
 		]);
@@ -455,7 +455,7 @@ describe('insert returning matchInput', () => {
 				.values(shortRows)
 				.returning(['id', 'k'], enabled)
 				.dump();
-			expect([dump.sql, dump.parameters]).toEqual([
+			expect([dump.sql, dump.params]).toEqual([
 				expectedInsert.replaceAll(
 					'CAST($2 AS pg_catalog.int4[])',
 					`CAST($2 AS pg_catalog.${physical}[])`,
@@ -569,11 +569,11 @@ describe('insert returning matchInput', () => {
 			)
 			.returning(['id', 'k'], enabled)
 			.dump();
-		expect([short.sql, short.parameters]).toEqual([
+		expect([short.sql, short.params]).toEqual([
 			expectedInsert,
 			shortParameters,
 		]);
-		expect([long.sql, long.parameters]).toEqual([
+		expect([long.sql, long.params]).toEqual([
 			expectedInsert,
 			[keys, nums, '"t"', 'id'],
 		]);
@@ -586,8 +586,8 @@ describe('insert returning matchInput', () => {
 			.onConflict(['k'])
 			.doNothing()
 			.dump();
-		expect([i.sql, i.parameters]).toEqual([expectedInsert, shortParameters]);
-		expect([u.sql, u.parameters]).toEqual([expectedUpsert, shortParameters]);
+		expect([i.sql, i.params]).toEqual([expectedInsert, shortParameters]);
+		expect([u.sql, u.params]).toEqual([expectedUpsert, shortParameters]);
 		const uAfterValues = orm
 			.upsert('t')
 			.returning(['id', 'k'], enabled)
@@ -595,7 +595,7 @@ describe('insert returning matchInput', () => {
 			.onConflict(['k'])
 			.doNothing()
 			.dump();
-		expect([uAfterValues.sql, uAfterValues.parameters]).toEqual([
+		expect([uAfterValues.sql, uAfterValues.params]).toEqual([
 			expectedUpsert,
 			shortParameters,
 		]);
@@ -613,7 +613,7 @@ describe('insert returning matchInput', () => {
 			i.returning(['k'], enabled).returning(['id'], { matchInput: false }),
 		]) {
 			const d = b.dump();
-			expect([d.sql, d.parameters]).toEqual([
+			expect([d.sql, d.params]).toEqual([
 				`${expected} RETURNING t.id AS id`,
 				parameters,
 			]);
@@ -625,7 +625,7 @@ describe('insert returning matchInput', () => {
 			u.returning(['k'], enabled).returning(['id'], { matchInput: false }),
 		]) {
 			const d = b.dump();
-			expect([d.sql, d.parameters]).toEqual([
+			expect([d.sql, d.params]).toEqual([
 				`${expected} ON CONFLICT (k) DO NOTHING RETURNING t.id AS id`,
 				parameters,
 			]);
@@ -886,7 +886,7 @@ describe('insert returning matchInput', () => {
 				.insert('types')
 				.values({ number: param(5) } as never)
 				.returning(['id'], enabled)
-				.dump().parameters,
+				.dump().params,
 		).toEqual([[5], '"types"', 'id']);
 		const customBox = withTypeMetadata({ originalDbType: 'app.box' });
 		expect(
@@ -2291,10 +2291,10 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 					orm
 						.insert('d')
 						.values({ k: 1, ...(cell as object) } as never)
-						.dump().parameters,
+						.dump().params,
 				).toEqual([1, text]);
 				expect(
-					orm.update('d').set(cell).where(eq('k', 1)).dump().parameters,
+					orm.update('d').set(cell).where(eq('k', 1)).dump().params,
 				).toEqual([text, 1]);
 				expect(
 					orm
@@ -2302,7 +2302,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 						.values({ k: 1, ...(cell as object) } as never)
 						.onConflict(['k'])
 						.doNothing()
-						.dump().parameters,
+						.dump().params,
 				).toEqual([1, text]);
 				expect(
 					orm
@@ -2310,7 +2310,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 						.values({ k: 1 })
 						.onConflict(['k'])
 						.doUpdate(cell)
-						.dump().parameters,
+						.dump().params,
 				).toEqual([1, text]);
 			}
 		}
@@ -2326,7 +2326,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 						new Date(0),
 					]),
 				} as never)
-				.dump().parameters,
+				.dump().params,
 		).toEqual([1, '[null,null,null,"1970-01-01T00:00:00.000Z"]']);
 		// A bare array is the value, whatever own properties it carries.
 		const shaped = Object.assign([7], { kind: 'param', value: [9] });
@@ -2334,7 +2334,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 			orm
 				.insert('d')
 				.values({ k: 1, jb: shaped } as never)
-				.dump().parameters,
+				.dump().params,
 		).toEqual([1, '[7]']);
 	});
 
@@ -2343,23 +2343,23 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 			orm.nql`insert into d set k = ${1}, jb = ${[1, 2]}`.dump(),
 		).toMatchObject({
 			sql: 'INSERT INTO d (k, jb) VALUES ($1, $2)',
-			parameters: [1, '[1,2]'],
+			params: [1, '[1,2]'],
 		});
 		expect(
 			orm.nql`upsert into d on k set k = ${1}, jb = ${[1, 2]}`.dump(),
 		).toMatchObject({
 			sql: 'INSERT INTO d (k, jb) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET k = $3, jb = $4',
-			parameters: [1, '[1,2]', 1, '[1,2]'],
+			params: [1, '[1,2]', 1, '[1,2]'],
 		});
 		expect(
 			orm.nql`update d set jb = ${[1, 2]} where k = ${1}`.dump(),
 		).toMatchObject({
 			sql: 'UPDATE d SET jb = $1 WHERE d.k = $2',
-			parameters: ['[1,2]', 1],
+			params: ['[1,2]', 1],
 		});
 		expect(
 			orm.nql`insert into d set k = ${1}, jb = ${[{ x: Number.NaN, y: undefined }]}`.dump(),
-		).toMatchObject({ parameters: [1, '[{"x":null}]'] });
+		).toMatchObject({ params: [1, '[{"x":null}]'] });
 	});
 
 	it('binds json array cells of a batch as JSON text', () => {
@@ -2371,7 +2371,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 			orm.insert('d').values(two).dump({ batchThreshold: 0 }),
 		).toMatchObject({
 			sql: 'INSERT INTO d (k, j, jb) VALUES ($1, $2, $3), ($4, $5, $6)',
-			parameters: [1, '[1,2]', '[]', 2, '[3]', '[4]'],
+			params: [1, '[1,2]', '[]', 2, '[3]', '[4]'],
 		});
 		expect(
 			orm
@@ -2382,14 +2382,14 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				.dump({ batchThreshold: 0 }),
 		).toMatchObject({
 			sql: 'INSERT INTO d (k, j, jb) VALUES ($1, $2, $3), ($4, $5, $6) ON CONFLICT (k) DO NOTHING',
-			parameters: [1, '[1,2]', '[]', 2, '[3]', '[4]'],
+			params: [1, '[1,2]', '[]', 2, '[3]', '[4]'],
 		});
 		const many = Array.from({ length: 51 }, (_, i) => ({ k: i, jb: [i] }));
-		const { sql, parameters } = orm.insert('d').values(many).dump();
+		const { sql, params } = orm.insert('d').values(many).dump();
 		expect(sql).toBe(
 			`INSERT INTO d (k, jb) VALUES ${many.map((_, i) => `($${2 * i + 1}, $${2 * i + 2})`).join(', ')}`,
 		);
-		expect(parameters).toEqual(many.flatMap((row) => [row.k, `[${row.k}]`]));
+		expect(params).toEqual(many.flatMap((row) => [row.k, `[${row.k}]`]));
 		expect(
 			orm
 				.upsert('d')
@@ -2399,7 +2399,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				.dump({ batchThreshold: 0 }),
 		).toMatchObject({
 			sql: 'INSERT INTO d (k) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS k ON CONFLICT (k) DO UPDATE SET jb = $2',
-			parameters: [[1, 2], '[1,2]'],
+			params: [[1, 2], '[1,2]'],
 		});
 	});
 
@@ -2413,11 +2413,11 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 					.values({ k: 1, j: value } as never)
 					.onConflict(['k'])
 					.doNothing()
-					.dump().parameters,
+					.dump().params,
 			).toEqual([1, value]);
 			expect(
 				orm.upsert('d').values({ k: 1 }).onConflict(['k']).doUpdate(cell).dump()
-					.parameters,
+					.params,
 			).toEqual([1, value]);
 			expect(
 				orm
@@ -2426,7 +2426,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 						{ k: 1, j: value },
 						{ k: 2, j: value },
 					] as never)
-					.dump({ batchThreshold: 0 }).parameters,
+					.dump({ batchThreshold: 0 }).params,
 			).toEqual([
 				[1, 2],
 				[value, value],
@@ -2444,34 +2444,34 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				orm
 					.insert('d')
 					.values({ k: 1, j: value } as never)
-					.dump().parameters,
+					.dump().params,
 			).toEqual([1, value]);
 			expect(
 				orm
 					.update('d')
 					.set({ j: value } as never)
 					.where(eq('k', 1))
-					.dump().parameters,
+					.dump().params,
 			).toEqual([value, 1]);
 		}
 		// null compiles to a NULL literal, as before.
 		expect(orm.insert('d').values({ k: 1, j: null }).dump()).toMatchObject({
 			sql: 'INSERT INTO d (k, j) VALUES ($1, NULL)',
-			parameters: [1],
+			params: [1],
 		});
 		const paramShaped = { kind: 'param', value: [1, 2] };
 		expect(
 			orm
 				.insert('d')
 				.values({ k: 1, j: param(paramShaped) } as never)
-				.dump().parameters,
+				.dump().params,
 		).toEqual([1, paramShaped]);
 		expect(
 			orm
 				.update('d')
 				.set({ j: param(paramShaped) } as never)
 				.where(eq('k', 1))
-				.dump().parameters,
+				.dump().params,
 		).toEqual([paramShaped, 1]);
 		expect(
 			orm
@@ -2479,7 +2479,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				.values({ k: 1, j: param(paramShaped) } as never)
 				.onConflict(['k'])
 				.doNothing()
-				.dump().parameters,
+				.dump().params,
 		).toEqual([1, paramShaped]);
 		expect(
 			orm
@@ -2487,14 +2487,14 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				.values({ k: 1 })
 				.onConflict(['k'])
 				.doUpdate({ j: param(paramShaped) } as never)
-				.dump().parameters,
+				.dump().params,
 		).toEqual([1, paramShaped]);
 		const toJsonText = Object.assign([1], { toJSON: () => '[1]' });
 		expect(
 			orm
 				.insert('d')
 				.values({ k: 1, j: toJsonText } as never)
-				.dump().parameters,
+				.dump().params,
 		).toEqual([1, '"[1]"']);
 		expect(
 			orm
@@ -2504,7 +2504,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				.dump(),
 		).toMatchObject({
 			sql: 'UPDATE d SET jb = to_jsonb(CAST($1 AS int4[])) WHERE d.k = $2',
-			parameters: [[1, 2], 1],
+			params: [[1, 2], 1],
 		});
 	});
 
@@ -2658,7 +2658,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				.dump();
 		};
 		const insertParams = (column: Column, value?: unknown) =>
-			insertDump(column, value).parameters;
+			insertDump(column, value).params;
 
 		it('serialises catalog JSON arrays offline and defers custom types', () => {
 			const serialised: Column[] = [
@@ -2722,7 +2722,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 			for (const column of candidates)
 				expect(insertDump(column), JSON.stringify(column)).toMatchObject({
 					sql: 'INSERT INTO d (k, v) VALUES ($1, $2)\n/* The adapter resolves domain array bind types when executing this compiled mutation. */',
-					parameters: [1, [1, 2]],
+					params: [1, [1, 2]],
 				});
 		});
 
@@ -2786,7 +2786,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 					.dump(),
 			).toMatchObject({
 				sql: 'INSERT INTO events (id, event_data) VALUES ($1, $2)',
-				parameters: [1, '[1,2]'],
+				params: [1, '[1,2]'],
 			});
 			expect(() =>
 				writer

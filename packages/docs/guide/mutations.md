@@ -550,9 +550,9 @@ const __mutationGuardDump = __mutationGuardOrm.update('posts')
 if (
   !__mutationGuardDump.sql.includes('WHERE EXISTS') ||
   !__mutationGuardDump.sql.includes('comments_exists_0.flagged = $2') ||
-  __mutationGuardDump.parameters.length !== 2 ||
-  __mutationGuardDump.parameters[0] !== true ||
-  __mutationGuardDump.parameters[1] !== true
+  __mutationGuardDump.params.length !== 2 ||
+  __mutationGuardDump.params[0] !== true ||
+  __mutationGuardDump.params[1] !== true
 ) {
   throw new Error('mutation exists() relation guard did not compile as expected');
 }
@@ -764,7 +764,7 @@ For projected bodies in existing code, choose the [existence test you intend](./
   const orm = createOrm({ schema: library, adapter: createPgCompileOnlyAdapter() });
 
   // Copy the posts scored 0 into archive, keeping an archived row on conflict.
-  const { sql: chainSql, parameters } = orm
+  const { sql: chainSql, params } = orm
     .withCte('fresh')
     .as(orm.select('posts').columns(['id', 'score', 'title']).where(eq('score', 0)))
     .query((db) =>
@@ -779,7 +779,7 @@ For projected bodies in existing code, choose the [existence test you intend](./
   if (
     chainSql !==
       'INSERT INTO archive (id, score, title) WITH fresh AS (SELECT posts.id, posts.score, posts.title FROM posts WHERE posts.score = $1) SELECT fresh.id, fresh.score, fresh.title FROM fresh ON CONFLICT (id) DO NOTHING' ||
-    JSON.stringify(parameters) !== '[0]'
+    JSON.stringify(params) !== '[0]'
   ) {
     throw new Error('the chain upsert did not compile as documented');
   }
@@ -836,14 +836,14 @@ These rules prevent silent data loss from forgotten filter conditions.
 All mutation builders support `.dump()` — inspect the SQL and parameters without executing:
 
 ```typescript
-const { sql, parameters } = orm.insert('users')
+const { sql, params } = orm.insert('users')
   .values({ name: 'Alice', email: 'alice@example.com' })
   .dump();
 
 console.log(sql);
-// INSERT INTO "users" ("name", "email") VALUES ($1, $2)
+// INSERT INTO users (name, email) VALUES ($1, $2)
 
-console.log(parameters);
+console.log(params);
 // ['Alice', 'alice@example.com']
 ```
 

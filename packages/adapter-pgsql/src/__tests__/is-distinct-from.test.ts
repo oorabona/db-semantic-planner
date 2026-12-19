@@ -154,7 +154,7 @@ describe('#462 isDistinctFrom', () => {
 		expect(update.sql).toBe(
 			'UPDATE t SET updated = $1 WHERE t.c IS DISTINCT FROM $2',
 		);
-		expect(update.parameters).toEqual([true, 6]);
+		expect(update.params).toEqual([true, 6]);
 
 		const nested = orm
 			.select('t')

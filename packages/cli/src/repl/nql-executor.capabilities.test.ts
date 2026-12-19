@@ -52,7 +52,7 @@ it.each(cases)('CLI and tag agree for %s', async (text, sql) => {
 	expect(cli.sql).toBe(sql);
 	expect(cli.params).toEqual([]);
 	expect(tag.sql).toBe(cli.sql);
-	expect('params' in tag && tag.params).toEqual(cli.params);
+	expect(!('intent' in tag) && tag.params).toEqual(cli.params);
 });
 
 const refusal =
@@ -210,7 +210,7 @@ it.each([
 		adapter: createPgCompileOnlyAdapter({ model: bindingDb.model }),
 	});
 	const tag = orm.nql`${nqlRaw(text)}`.dump();
-	if (!('params' in tag)) throw new Error('Expected a read dump');
+	if ('intent' in tag) throw new Error('Expected a read dump');
 	expect(cli.sql).toBe(tag.sql);
 	expect(cli.params).toEqual(tag.params);
 	expect(withoutTiming(cli.planReport)).toEqual(withoutTiming(tag.plan));
@@ -238,7 +238,7 @@ it.each([
 		adapter: createPgCompileOnlyAdapter({ model: bindingDb.model }),
 	});
 	const tag = orm.nql`${nqlRaw(text)}`.dump();
-	if (!('params' in tag)) throw new Error('Expected a read dump');
+	if ('intent' in tag) throw new Error('Expected a read dump');
 	expect(cli.sql).toBe(tag.sql);
 	expect(cli.params).toEqual(tag.params);
 	expect(cli.planReport).toBeUndefined();
@@ -255,7 +255,7 @@ it('binding include parity preserves adapter schema and casing options', async (
 		adapter: createPgCompileOnlyAdapter({ model: bindingDb.model, ...options }),
 	});
 	const tag = orm.nql`${nqlRaw(text)}`.dump();
-	if (!('params' in tag)) throw new Error('Expected a read dump');
+	if ('intent' in tag) throw new Error('Expected a read dump');
 	expect(cli.sql).toBe(tag.sql);
 	expect(cli.sql).toContain('tenant');
 	expect(cli.sql).toContain('author_id');

@@ -1299,7 +1299,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				.where(eq('id', 8));
 			expect(update.dump({ schemaName: '' })).toMatchObject({
 				sql: 'UPDATE one_ast_composition_e2e.widgets SET size_id = (SELECT categories.id FROM one_ast_composition_e2e.categories WHERE categories.id = $1) WHERE widgets.id = $2',
-				parameters: [1, 8],
+				params: [1, 8],
 			});
 			expect(() =>
 				configured('').select('categories').columns(['id']).dump(),
