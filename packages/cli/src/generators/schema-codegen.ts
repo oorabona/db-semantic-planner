@@ -431,26 +431,37 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 	const tables = [...model.tables.values()].sort((a, b) =>
 		a.name.localeCompare(b.name),
 	);
+	type NamePool = { used: Set<string>; nextSuffix: Map<string, number> };
 	const scopes = new Map(
-		tables.map((table) => [
-			table.name,
-			{
-				table: generatedName(table.name, options),
-				used: new Set([
-					'*',
-					'prototype',
-					'_type',
-					'truncate',
-					'vacuum',
-					'storageSize',
-					'alterColumn',
-					'indexes',
-					...Object.getOwnPropertyNames(Object.prototype),
-					...table.columns.map(({ name }) => generatedName(name, options)),
-				]),
-				nextSuffix: new Map<string, number>(),
-			},
-		]),
+		tables.map((table) => {
+			const reserved = [
+				'*',
+				'prototype',
+				'_type',
+				...Object.getOwnPropertyNames(Object.prototype),
+				...table.columns.map(({ name }) => generatedName(name, options)),
+			];
+			return [
+				table.name,
+				{
+					table: generatedName(table.name, options),
+					previous: {
+						used: new Set(reserved),
+						nextSuffix: new Map<string, number>(),
+					},
+					used: new Set([
+						...reserved,
+						'truncate',
+						'vacuum',
+						'storageSize',
+						'alterColumn',
+						'indexes',
+					]),
+					nextSuffix: new Map<string, number>(),
+					shortcuts: new Set<string>(),
+				},
+			];
+		}),
 	);
 	type Scope = NonNullable<ReturnType<typeof scopes.get>>;
 	const relationKeys = new Set<string>();
@@ -458,20 +469,27 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 		scope.used.add(name);
 		relationKeys.add(`${scope.table}.${name}`);
 	};
-	const allocate = (scope: Scope, candidate: string): string => {
-		const base = candidate.replaceAll('.', '_') || 'relation';
-		const occupied = (name: string) =>
-			scope.used.has(name) || relationKeys.has(`${scope.table}.${name}`);
-		let name = base;
-		if (occupied(name)) {
-			let suffix = scope.nextSuffix.get(base) ?? 1;
-			do {
-				name = `${base}_ref${suffix === 1 ? '' : suffix}`;
-				suffix++;
-			} while (occupied(name));
-			scope.nextSuffix.set(base, suffix);
-		}
-		reserve(scope, name);
+	const occupied = (scope: Scope, name: string) =>
+		scope.used.has(name) || relationKeys.has(`${scope.table}.${name}`);
+	const availableName = (
+		pool: NamePool,
+		base: string,
+		isTaken: (name: string) => boolean,
+	): string => {
+		if (!isTaken(base)) return base;
+		let suffix = pool.nextSuffix.get(base) ?? 1;
+		let name: string;
+		do {
+			name = `${base}_ref${suffix === 1 ? '' : suffix}`;
+			suffix++;
+		} while (isTaken(name));
+		pool.nextSuffix.set(base, suffix);
+		return name;
+	};
+	const previousName = (scope: Scope, base: string): string => {
+		const pool = scope.previous;
+		const name = availableName(pool, base, (value) => pool.used.has(value));
+		pool.used.add(name);
 		return name;
 	};
 	const names = new Map<
@@ -512,6 +530,10 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 			const base = generatedName(column, options).replace(/(?:Id|_id)$/, '');
 			const self = fk.references.table === table.name;
 			if (self && !constraints.has(fk)) {
+				const { parent, children } = hierarchyRoles(column);
+				for (const role of [parent, children, 'ancestors', 'descendants']) {
+					source.previous.used.add(role);
+				}
 				reserve(source, 'ancestors');
 				reserve(source, 'descendants');
 				hierarchyForeignKeys.push({ fk, source, column });
@@ -529,26 +551,64 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 		}
 		for (const [target, count] of counts) {
 			if (target !== table.name && count > 1) {
-				source.used.add(generatedName(target, options));
-				scopes.get(target)?.used.add(source.table);
+				source.shortcuts.add(generatedName(target, options));
+				scopes.get(target)?.shortcuts.add(source.table);
 			}
 		}
 	}
-	// Allocate the hierarchy's parent and children before ordinary aliases so
-	// an existing hierarchy keeps its names when another FK wants the same base.
+	for (const scope of scopes.values()) {
+		for (const shortcut of scope.shortcuts) scope.previous.used.add(shortcut);
+	}
+
+	// Reserve every admissible name the generator used to emit before repairing
+	// any others. Shortcuts guide allocation, while only real claims can force
+	// a hierarchy role to change.
+	const repairs: (() => void)[] = [];
+	const retain = (
+		scope: Scope,
+		previous: string,
+		assign: (name: string) => void,
+	) => {
+		if (previous && !previous.includes('.') && !occupied(scope, previous)) {
+			reserve(scope, previous);
+			return;
+		}
+		repairs.push(() => {
+			const base = previous.replaceAll('.', '_') || 'relation';
+			const name = availableName(scope, base, (value) =>
+				occupied(scope, value),
+			);
+			reserve(scope, name);
+			assign(name);
+		});
+	};
 	for (const { fk, source, column } of hierarchyForeignKeys) {
-		const { parent, children } = hierarchyRoles(column);
-		names.set(fk, {
-			parent: allocate(source, parent),
-			children: allocate(source, children),
+		const roles = hierarchyRoles(column);
+		names.set(fk, roles);
+		retain(source, roles.parent, (name) => {
+			roles.parent = name;
+		});
+		retain(source, roles.children, (name) => {
+			roles.children = name;
 		});
 	}
 	for (const { fk, source, target, base } of namedForeignKeys) {
-		names.set(fk, {
-			local: allocate(source, base),
-			inverse: allocate(target, `${base}_${source.table}`),
+		const aliases = {
+			local: previousName(source, base),
+			inverse: previousName(target, `${base}_${source.table}`),
+		};
+		names.set(fk, aliases);
+		retain(source, aliases.local, (name) => {
+			aliases.local = name;
+		});
+		retain(target, aliases.inverse, (name) => {
+			aliases.inverse = name;
 		});
 	}
+	for (const scope of scopes.values()) {
+		for (const shortcut of scope.shortcuts) scope.used.add(shortcut);
+	}
+	for (const repair of repairs) repair();
 	return names;
 }
 

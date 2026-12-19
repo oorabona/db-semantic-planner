@@ -65,7 +65,7 @@ describe('orm.from() table-ref API', () => {
 		const team = { id: 'integer' } as const;
 		const person = (as: string) => ({
 			id: 'integer' as const,
-			team_id: ref('teams', { as, inverse: 'members' }),
+			team_id: ref('teams', { as, inverse: 'members', nullable: true }),
 		});
 		const article = (inverse: string) => ({
 			id: 'integer' as const,
@@ -80,16 +80,26 @@ describe('orm.from() table-ref API', () => {
 				? { teams: team, article: article(inverse), person: person(local) }
 				: { teams: team, person: person(local), article: article(inverse) };
 
-		for (const articleFirst of [false, true]) {
+		const reads = [false, true].map((articleFirst) => {
 			const db = schema(definition(articleFirst, 'team', 'owned_articles'));
 			const orm = createOrm({ schema: db, adapter }).withSchema(SCHEMA);
-			const rows = (relation: string) =>
-				orm.select('person').columns(['id']).where(exists(relation)).all();
-			expect(await rows('team')).toEqual([{ id: 1 }]);
-			expect(await rows('owned_articles')).toEqual([]);
 			expect(() =>
 				schema(definition(articleFirst, 'shared', 'shared')),
 			).toThrow(expect.objectContaining({ name: 'SchemaValidationError' }));
+			return (relation: string) =>
+				orm.select('person').columns(['id']).where(exists(relation)).all();
+		});
+		for (const rows of reads) {
+			expect(await rows('team')).toEqual([{ id: 1 }]);
+			expect(await rows('owned_articles')).toEqual([]);
+		}
+		await pool.query(`
+			INSERT INTO ${SCHEMA}.person VALUES (3, NULL);
+			INSERT INTO ${SCHEMA}.article VALUES (4, 3);
+		`);
+		for (const rows of reads) {
+			expect(await rows('team')).toEqual([{ id: 1 }]);
+			expect(await rows('owned_articles')).toEqual([{ id: 3 }]);
 		}
 	});
 

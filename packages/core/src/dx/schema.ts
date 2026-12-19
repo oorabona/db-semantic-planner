@@ -952,8 +952,8 @@ export function schemaToModelIR(
 	);
 
 	buildManyToManyRelations(tables, relations, options?.relations);
+	validateLegacyLocalRelationNames(refsByTable, relations);
 	relations.validate(tables);
-	validateLegacyLocalRelationNames(refsByTable);
 
 	// Phase 5: Build ModelIR
 	const tableMap = new Map<string, TableIR>();
@@ -1273,10 +1273,11 @@ function collectRefs(
 	return refsByTable;
 }
 
-// Keep the historical check for local duplicates left after admission, including
-// derived names and references that do not produce local navigation.
+// Preserve the historical local check when there is no declared claim. When
+// there is one, admission reports all the candidates for that key.
 function validateLegacyLocalRelationNames(
 	refsByTable: ReadonlyMap<string, CollectedRef[]>,
+	relations: SchemaRelations,
 ): void {
 	for (const [tableName, refs] of refsByTable) {
 		const seenRelations = new Set<string>();
@@ -1291,7 +1292,10 @@ function validateLegacyLocalRelationNames(
 					]
 				: [ref.localRelation];
 			for (const name of names) {
-				if (seenRelations.has(name)) {
+				if (
+					seenRelations.has(name) &&
+					!relations.hasDeclaredClaim(tableName, name)
+				) {
 					throw new SchemaValidationError(
 						`Duplicate relation name '${name}'`,
 						tableName,
@@ -1959,6 +1963,13 @@ class SchemaRelations {
 	readonly modelRelations = new Map<string, RelationIR>();
 	private readonly claims = new Map<string, RelationNameClaim[]>();
 
+	hasDeclaredClaim(table: string, name: string): boolean {
+		return (
+			this.claims.get(`${table}.${name}`)?.some(({ declared }) => declared) ??
+			false
+		);
+	}
+
 	private record(claim: RelationNameClaim): void {
 		// Use the model's index key here so distinct table/name pairs that
 		// serialize to the same key are examined together.
@@ -2255,13 +2266,21 @@ function deriveCompositeConstraintRelationName(
 
 function constraintForeignKeyLabel(
 	table: string,
-	columns: readonly string[],
-	name?: string,
+	{ target, options }: RefDefinition,
 ): string {
-	const key = `${JSON.stringify(table)} (${columns.map((column) => JSON.stringify(column)).join(', ')})`;
-	return name === undefined
-		? `constraint foreign key ${key}`
-		: `constraint foreign key ${JSON.stringify(name)} on ${key}`;
+	const { columns = [], name, references = ['id'], schema } = options;
+	const list = (keys: readonly string[]) =>
+		`(${keys.map((key) => JSON.stringify(key)).join(', ')})`;
+	const source = `${JSON.stringify(table)} ${list(columns)}`;
+	const destination =
+		schema === undefined
+			? JSON.stringify(target)
+			: qualifiedClaim(schema, target);
+	const label =
+		name === undefined
+			? `constraint foreign key ${source}`
+			: `constraint foreign key ${JSON.stringify(name)} on ${source}`;
+	return `${label} referencing ${destination} ${list(references)}`;
 }
 
 function addCompositeConstraintRelations(
@@ -2278,14 +2297,21 @@ function addCompositeConstraintRelations(
 		if (!foreignKeys) continue;
 
 		for (const fkRef of foreignKeys) {
-			const { columns, name, roles } = fkRef.options;
+			const { columns, roles } = fkRef.options;
 			if (roles) {
-				relations.refuse(
-					tableName,
-					name ?? 'roles',
-					constraintForeignKeyLabel(tableName, columns ?? [], name),
-					'roles are not allowed on constraint foreign keys',
+				const entries = Object.entries(roles).filter(
+					([, value]) => typeof value === 'string',
 				);
+				if (!entries.length) entries.push(['roles', 'roles']);
+				const label = constraintForeignKeyLabel(tableName, fkRef);
+				for (const [role, declaredName] of entries) {
+					relations.refuse(
+						tableName,
+						declaredName,
+						`${label} roles.${role}`,
+						'roles are not allowed on constraint foreign keys',
+					);
+				}
 			}
 			if (hasExternalSchema(fkRef.options.schema)) continue;
 			if (!tableSet.has(fkRef.target)) continue;
@@ -2307,7 +2333,7 @@ function addCompositeConstraintRelations(
 			const isUnique = fkRef.options.unique ?? false;
 			const inverseType: RelationType = isUnique ? 'hasOne' : 'hasMany';
 			const inverseCardinality = isUnique ? 'one' : 'many';
-			const label = constraintForeignKeyLabel(tableName, columns, name);
+			const label = constraintForeignKeyLabel(tableName, fkRef);
 
 			relations.add(
 				{
@@ -2356,8 +2382,8 @@ function addExportedSingletonRelations(
 ): void {
 	if (!constraints) return;
 	for (const [tableName, table] of tablesByName) {
-		for (const { target, options } of constraints[tableName]?.foreignKeys ??
-			[]) {
+		for (const fkRef of constraints[tableName]?.foreignKeys ?? []) {
+			const { target, options } = fkRef;
 			const { as, inverse, columns, references = ['id'] } = options;
 			// A catalog export supplies both aliases. Leave historical table-level
 			// declarations to the composite relation builder.
@@ -2391,7 +2417,7 @@ function addExportedSingletonRelations(
 			const isUnique =
 				(explicitPrimaryKey && table.primaryKey === column.name) ||
 				column.unique === true;
-			const label = constraintForeignKeyLabel(tableName, columns, options.name);
+			const label = constraintForeignKeyLabel(tableName, fkRef);
 			relations.add(
 				{
 					name: as,

@@ -949,6 +949,20 @@ describe('declared relation names', () => {
 		);
 	});
 
+	it('preserves the existing refusal of duplicate derived local names', () => {
+		expectBothOrders(
+			{
+				a: { id: 'integer', ownerId: ref('users', { as: '*' }) },
+				posts: { id: 'integer', user_id: ref('users'), userId: ref('groups') },
+				users: { id: 'integer' },
+				groups: { id: 'integer' },
+			},
+			undefined,
+			'posts',
+			"Duplicate relation name 'user'",
+		);
+	});
+
 	const people = {
 		person: { id: 'integer', team_id: ref('teams', { as: 'shared' }) },
 		article: { id: 'integer', owner_id: 'integer' },
@@ -1015,6 +1029,62 @@ describe('declared relation names', () => {
 			'article',
 			'owner_id',
 			'roles',
+		);
+	});
+
+	it('reports a forbidden constraint role without treating the constraint name as an alias', () => {
+		const message = rejection(
+			() =>
+				schema(
+					{ posts: { id: 'integer', externalId: 'integer' } },
+					{
+						posts: {
+							foreignKeys: [
+								ref('accounts', {
+									name: 'audit.route',
+									schema: 'auth',
+									columns: ['externalId'],
+									roles: { parent: 'up', children: 'down' },
+								}),
+							],
+						},
+					},
+				),
+			'posts',
+			'"posts"."down"',
+			'"audit.route"',
+			'roles.children',
+		);
+		expect(message).not.toContain('declared name contains a dot');
+	});
+
+	it('names both targets when unnamed composite constraints claim the same alias', () => {
+		const target = {
+			id: { type: 'integer', primaryKey: true },
+			tenant: { type: 'integer', primaryKey: true },
+		} as const;
+		const definition = {
+			posts: { id: 'integer', contact: 'integer', tenant: 'integer' },
+			customers: target,
+			suppliers: target,
+		} as const;
+		const foreignKey = (name: string) =>
+			ref(name, {
+				columns: ['contact', 'tenant'],
+				references: ['id', 'tenant'],
+				as: 'shared',
+			});
+		const diagnostic = (order: string[]) =>
+			rejection(
+				() =>
+					schema(definition, { posts: { foreignKeys: order.map(foreignKey) } }),
+				'posts',
+				'shared',
+				'"customers"',
+				'"suppliers"',
+			);
+		expect(diagnostic(['customers', 'suppliers'])).toBe(
+			diagnostic(['suppliers', 'customers']),
 		);
 	});
 

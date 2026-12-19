@@ -551,6 +551,76 @@ void dbSchema.tables.parents.childs;
 		},
 	);
 
+	it('keeps an existing FK alias when repairing a dotted alias (#1695)', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".clients (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".suppliers (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".posts (
+				id integer PRIMARY KEY,
+				"part.owner_id" integer CONSTRAINT a_client REFERENCES "${source}".clients,
+				part_owner_id integer CONSTRAINT b_supplier REFERENCES "${source}".suppliers
+			);
+		`);
+		const { model, output } = await exportCatalog(source);
+		const { dbSchema } = await import(pathToFileURL(output).href);
+		expect(model.getRelation('posts.part_owner')).toMatchObject({
+			foreignKey: 'part_owner_id',
+			target: 'suppliers',
+		});
+		expect(dbSchema.tables.posts.part_owner[RELATION_META]).toEqual({
+			target: 'suppliers',
+			type: 'belongsTo',
+		});
+		const repaired = model
+			.getRelationsFrom('posts')
+			.find(({ foreignKey }) => foreignKey === 'part.owner_id');
+		if (!repaired) throw new Error('Expected the repaired client relation');
+		expect(repaired.name).not.toContain('.');
+		expect(dbSchema.tables.posts[repaired.name][RELATION_META]).toEqual({
+			target: 'clients',
+			type: 'belongsTo',
+		});
+	});
+
+	it('keeps a valid hierarchy role when reserving a table shortcut (#1695)', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".nodes (
+				id integer PRIMARY KEY,
+				parent_id integer CONSTRAINT a_self REFERENCES "${source}".nodes,
+				mother_id integer CONSTRAINT b_mother REFERENCES "${source}".parent,
+				father_id integer CONSTRAINT c_father REFERENCES "${source}".parent
+			);
+		`);
+		const { model, output } = await exportCatalog(source);
+		const { dbSchema } = await import(pathToFileURL(output).href);
+		expect(model.getRelation('nodes.parent')).toMatchObject({
+			foreignKey: 'parent_id',
+			target: 'nodes',
+		});
+		expect(dbSchema.tables.nodes.parent[RELATION_META]).toEqual({
+			target: 'nodes',
+			type: 'belongsTo',
+		});
+		for (const [name, foreignKey] of [
+			['mother', 'mother_id'],
+			['father', 'father_id'],
+		]) {
+			expect(model.getRelation(`nodes.${name}`)).toMatchObject({
+				foreignKey,
+				target: 'parent',
+			});
+			expect(dbSchema.tables.nodes[name][RELATION_META]).toEqual({
+				target: 'parent',
+				type: 'belongsTo',
+			});
+		}
+	});
+
 	it('allocates hierarchy roles around occupied columns and suffixes', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();
