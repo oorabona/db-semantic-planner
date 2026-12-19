@@ -1963,28 +1963,34 @@ class SchemaRelations {
 	readonly modelRelations = new Map<string, RelationIR>();
 	private readonly claims = new Map<
 		string,
-		{ claims: RelationNameClaim[]; declared: boolean }
+		{ claims: RelationNameClaim[]; declared: boolean; modelKey: boolean }
 	>();
 
 	hasDeclaredClaim(table: string, name: string): boolean {
-		return this.claims.get(`${table}.${name}`)?.declared ?? false;
+		return this.claims.get(`relation:${table}.${name}`)?.declared ?? false;
 	}
 
-	private record(claim: RelationNameClaim): void {
-		// Use the model's index key here so distinct table/name pairs that
-		// serialize to the same key are examined together.
-		const key = `${claim.table}.${claim.name}`;
+	private record(claim: RelationNameClaim, modelKey: boolean): void {
+		// Only candidates that contribute a relation compete for the model's
+		// serialized index key. Rejected options group by their exact address.
+		const key = modelKey
+			? `relation:${claim.table}.${claim.name}`
+			: `refusal:${qualifiedClaim(claim.table, claim.name)}`;
 		const existing = this.claims.get(key);
 		if (existing) {
 			existing.claims.push(claim);
 			existing.declared ||= claim.declared;
 		} else {
-			this.claims.set(key, { claims: [claim], declared: claim.declared });
+			this.claims.set(key, {
+				claims: [claim],
+				declared: claim.declared,
+				modelKey,
+			});
 		}
 	}
 
 	refuse(table: string, name: string, label: string, violation: string): void {
-		this.record({ table, name, label, declared: true, violation });
+		this.record({ table, name, label, declared: true, violation }, false);
 	}
 
 	add(
@@ -1995,13 +2001,26 @@ class SchemaRelations {
 		violation?: string,
 	): void {
 		const { source, name } = relation;
-		this.record({
-			table: source,
-			name: declared ?? name,
-			label,
-			declared: declared !== undefined,
-			...(violation === undefined ? {} : { violation }),
-		});
+		const usesDeclaredName = declared === name;
+		if (declared !== undefined && !usesDeclaredName) {
+			// Legacy derivation can fall back from an explicitly empty name.
+			this.refuse(
+				source,
+				declared,
+				label,
+				violation ?? 'the declared name is empty',
+			);
+		}
+		this.record(
+			{
+				table: source,
+				name,
+				label,
+				declared: usesDeclaredName,
+				...(usesDeclaredName && violation !== undefined ? { violation } : {}),
+			},
+			true,
+		);
 		const key = `${source}.${name}`;
 		if (!keepExisting || !this.modelRelations.has(key)) {
 			this.modelRelations.set(key, relation);
@@ -2022,11 +2041,12 @@ class SchemaRelations {
 					reasons: Set<string>;
 			  }
 			| undefined;
-		for (const { claims, declared } of this.claims.values()) {
+		for (const { claims, declared, modelKey } of this.claims.values()) {
 			if (!declared) continue;
 			const reasons = new Set<string>();
 			let earliest: RelationNameClaim | undefined;
-			if (claims.length > 1) reasons.add('collides with another relation name');
+			if (modelKey && claims.length > 1)
+				reasons.add('collides with another relation name');
 			for (const claim of claims) {
 				const { table, name } = claim;
 				if (columns.get(table)?.has(name)) {
@@ -2043,12 +2063,13 @@ class SchemaRelations {
 				if (!earliest || compareClaimNames(claim, earliest) < 0)
 					earliest = claim;
 			}
-			if (
-				earliest &&
-				reasons.size &&
-				(!first || compareClaimNames(earliest, first.claim) < 0)
-			) {
+			if (!earliest || !reasons.size) continue;
+			const order = first ? compareClaimNames(earliest, first.claim) : -1;
+			if (!first || order < 0) {
 				first = { claim: earliest, claims, reasons };
+			} else if (order === 0) {
+				first.claims = [...first.claims, ...claims];
+				for (const reason of reasons) first.reasons.add(reason);
 			}
 		}
 		if (first) {

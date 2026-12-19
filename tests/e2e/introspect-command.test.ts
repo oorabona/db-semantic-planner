@@ -688,6 +688,31 @@ void dbSchema.tables.parents.childs;
 		});
 	});
 
+	it.each([
+		['prototype_id', 'prototype'],
+		['_type_id', '_type'],
+	])('preserves the valid hierarchy role for %s', async (column, role) => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".nodes (
+				id integer PRIMARY KEY,
+				"${column}" integer CONSTRAINT self_parent REFERENCES "${source}".nodes
+			);
+		`);
+		const { model, output } = await exportCatalog(source);
+		const { dbSchema } = await import(pathToFileURL(output).href);
+		expect(model.getRelation(`nodes.${role}`)).toMatchObject({
+			foreignKey: column,
+			target: 'nodes',
+			type: 'belongsTo',
+		});
+		expect(dbSchema.tables.nodes[role][RELATION_META]).toEqual({
+			target: 'nodes',
+			type: 'belongsTo',
+		});
+	});
+
 	it('reserves the derived inverse of an alias-less composite self-reference', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();

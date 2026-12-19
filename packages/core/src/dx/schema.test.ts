@@ -922,6 +922,45 @@ describe('declared relation names', () => {
 		);
 	});
 
+	it.each(['constraint role', 'column alias', 'empty column alias'] as const)(
+		'orders a forbidden %s without claiming its serialized relation key',
+		(kind) => {
+			const definition: SchemaDefinition = {
+				a: {
+					id: 'integer',
+					[kind === 'empty column alias' ? 'b.Id' : 'b.sharedId']: ref('x'),
+				},
+				'a.a': { id: 'integer', xId: ref('x', { as: '*' }) },
+				'a.b': {
+					id: 'integer',
+					xId: {
+						'constraint role': 'integer',
+						'column alias': ref('a.b', {
+							as: 'shared',
+							roles: { parent: 'up', children: 'down' },
+						}),
+						'empty column alias': ref('x', { as: '' }),
+					}[kind],
+				},
+				x: { id: 'integer' },
+			};
+			const constraints =
+				kind === 'constraint role'
+					? {
+							'a.b': {
+								foreignKeys: [
+									ref('x', {
+										columns: ['xId'],
+										roles: { parent: 'shared', children: 'items' },
+									}),
+								],
+							},
+						}
+					: undefined;
+			expectBothOrders(definition, constraints, 'a.a', '"a.a"."*"', 'reserved');
+		},
+	);
+
 	it('reports the first table and name when several declarations are invalid', () => {
 		const id = 'integer';
 		const uId = ref('users', { as: 'truncate' });

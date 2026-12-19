@@ -80,21 +80,58 @@ it('keeps both declared many-to-many names reachable on both maps in each order'
 		definition,
 		Object.fromEntries(Object.entries(definition).reverse()),
 	]) {
-		const db = schema(input, undefined, options());
+		const db = schema(
+			input,
+			undefined,
+			options('posts', 'linkedTags', 'tags', 'postTags', 'taggedPosts'),
+		);
 		const orm = createOrm({ schema: db, adapter: createMockAdapter() });
 		for (const tables of [db.tables, orm.tables]) {
 			const posts: object = Reflect.get(tables, 'posts') ?? {};
 			const tags: object = Reflect.get(tables, 'tags') ?? {};
-			expect(Reflect.get(posts, 'tags')[RELATION_META]).toEqual({
+			expect(Reflect.get(posts, 'linkedTags')?.[RELATION_META]).toEqual({
 				target: 'tags',
 				type: 'hasMany',
 			});
-			expect(Reflect.get(tags, 'posts')[RELATION_META]).toEqual({
+			expect(Reflect.get(tags, 'taggedPosts')?.[RELATION_META]).toEqual({
 				target: 'posts',
 				type: 'hasMany',
 			});
 		}
 	}
+});
+
+it('refuses a declared many-to-many name shared by a derived table-name inverse', () => {
+	const input = {
+		...definition,
+		posts: {
+			id: { type: 'integer', primaryKey: true, unique: true },
+			region: { type: 'integer', primaryKey: true },
+		},
+		archives: { postId: 'integer', region: 'integer' },
+	} as const;
+	const build = () =>
+		schema(
+			input,
+			{
+				archives: {
+					foreignKeys: [
+						ref('posts', {
+							columns: ['postId', 'region'],
+							references: ['id', 'region'],
+						}),
+					],
+				},
+			},
+			options('posts', 'archives'),
+		);
+	expect(build).toThrow(SchemaValidationError);
+	expect(build).toThrow(
+		/"posts"\."archives".*collides with another relation name/,
+	);
+	expect(build).toThrow(
+		/constraint foreign key.*\(derived\).*many-to-many.*\(declared\)/,
+	);
 });
 
 it.each([

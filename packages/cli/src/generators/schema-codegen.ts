@@ -431,13 +431,13 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 	const tables = [...model.tables.values()].sort((a, b) =>
 		a.name.localeCompare(b.name),
 	);
+	// These spellings were skipped only by the FK alias allocator.
+	const aliasReservations = new Set(['prototype', '_type']);
 	type NamePool = { used: Set<string>; nextSuffix: Map<string, number> };
 	const scopes = new Map(
 		tables.map((table) => {
 			const reserved = [
 				'*',
-				'prototype',
-				'_type',
 				...Object.getOwnPropertyNames(Object.prototype),
 				...table.columns.map(({ name }) => generatedName(name, options)),
 			];
@@ -446,7 +446,7 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 				{
 					table: generatedName(table.name, options),
 					previous: {
-						used: new Set(reserved),
+						used: new Set([...reserved, ...aliasReservations]),
 						nextSuffix: new Map<string, number>(),
 					},
 					used: new Set([
@@ -568,6 +568,7 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 		scope: Scope,
 		previous: string,
 		assign: (name: string) => void,
+		reserved?: ReadonlySet<string>,
 	) => {
 		if (previous && !previous.includes('.') && !occupied(scope, previous)) {
 			reserve(scope, previous);
@@ -575,8 +576,10 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 		}
 		repairs.push(() => {
 			const base = previous.replaceAll('.', '_') || 'relation';
-			const name = availableName(scope, base, (value) =>
-				occupied(scope, value),
+			const name = availableName(
+				scope,
+				base,
+				(value) => occupied(scope, value) || (reserved?.has(value) ?? false),
 			);
 			reserve(scope, name);
 			assign(name);
@@ -598,12 +601,22 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 			inverse: previousName(target, `${base}_${source.table}`),
 		};
 		names.set(fk, aliases);
-		retain(source, aliases.local, (name) => {
-			aliases.local = name;
-		});
-		retain(target, aliases.inverse, (name) => {
-			aliases.inverse = name;
-		});
+		retain(
+			source,
+			aliases.local,
+			(name) => {
+				aliases.local = name;
+			},
+			aliasReservations,
+		);
+		retain(
+			target,
+			aliases.inverse,
+			(name) => {
+				aliases.inverse = name;
+			},
+			aliasReservations,
+		);
 	}
 	for (const scope of scopes.values()) {
 		for (const shortcut of scope.shortcuts) scope.used.add(shortcut);
