@@ -294,10 +294,10 @@ it('a nested quantifier starts its relation path at the related table', () => {
 					),
 					(p) =>
 						some(
-							/* Chained relation access is dynamic. */ Reflect.get(
-								p,
-								'replies',
-							),
+							/* Chained relation access is dynamic. */ Reflect.get<
+								object,
+								'replies'
+							>(p, 'replies'),
 							(c) => eq(c.body!, 'x'),
 						),
 				),
