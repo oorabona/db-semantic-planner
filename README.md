@@ -120,7 +120,7 @@ const activeUsersDump = orm
 ### Load Relations
 
 ```typescript
-// doctest: real-db-only
+// doctest: real-db-only — all() loads the nested relations from PostgreSQL.
 const usersWithPosts = await orm
   .select('users')
   .include('posts.comments')
