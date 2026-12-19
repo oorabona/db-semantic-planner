@@ -37,6 +37,7 @@ const issue762Schema = schema(
 		camelWidgets: {
 			id: { type: 'integer', primaryKey: true, autoIncrement: true },
 			displayName: 'string',
+			coverLabel: { type: 'string', nullable: true },
 		},
 	},
 	{
@@ -64,7 +65,8 @@ describe('Issue #762 — query-local names', () => {
 		await sql`
 			CREATE TABLE ${sql.ref(SCHEMA)}.camel_widgets (
 				id SERIAL PRIMARY KEY,
-				display_name TEXT NOT NULL
+				display_name TEXT NOT NULL,
+				cover_label TEXT
 			)
 		`.execute(pool);
 	});
@@ -309,7 +311,7 @@ describe('Issue #762 — query-local names', () => {
 				ifNotExists: true,
 				dialectOptions: {
 					method: 'btree',
-					include: ['id'],
+					include: ['coverLabel'],
 					opclass: { displayName: 'text_pattern_ops' },
 					with: { fillfactor: 70 },
 					where: 'id > 0',
@@ -327,12 +329,6 @@ describe('Issue #762 — query-local names', () => {
 					},
 				],
 			});
-			const legacyOptions = {
-				name: 'legacy_index_test_idx',
-				columns: ['displayName'],
-				include: ['id'],
-			};
-			await table.indexes.create(legacyOptions);
 			await table.indexes.create({
 				name: 'hash_index_test_idx',
 				columns: ['displayName'],
@@ -346,11 +342,10 @@ describe('Issue #762 — query-local names', () => {
 				JOIN pg_class c ON c.oid = i.indexrelid
 				JOIN pg_am am ON am.oid = c.relam
 				JOIN pg_opclass opc ON opc.oid = i.indclass[0]
-				WHERE i.indexrelid IN ($1::regclass, $2::regclass, $3::regclass)
+				WHERE i.indexrelid IN ($1::regclass, $2::regclass)
 				ORDER BY c.relname`,
 				[
 					`${SCHEMA}.expression_index_test_idx`,
-					`${SCHEMA}.legacy_index_test_idx`,
 					`${SCHEMA}.hash_index_test_idx`,
 				],
 			);
@@ -368,13 +363,6 @@ describe('Issue #762 — query-local names', () => {
 					expression: null,
 					opclass: 'text_ops',
 					attributes: 1,
-				},
-				{
-					name: 'legacy_index_test_idx',
-					method: 'btree',
-					expression: null,
-					opclass: 'text_ops',
-					attributes: 2,
 				},
 			]);
 			const index = await pool.query(
@@ -396,14 +384,55 @@ describe('Issue #762 — query-local names', () => {
 					predicate: '(id > 0)',
 					unifiedNulls: true,
 					opclass: 'text_pattern_ops',
-					includedColumn: 'id',
+					includedColumn: 'cover_label',
 				},
 			]);
 		} finally {
 			await pool.query(
 				`DROP INDEX IF EXISTS "${SCHEMA}".opaque_index_test_idx,
-				"${SCHEMA}".expression_index_test_idx, "${SCHEMA}".legacy_index_test_idx,
+				"${SCHEMA}".expression_index_test_idx,
 				"${SCHEMA}".hash_index_test_idx`,
+			);
+		}
+	});
+
+	it('preserves flat JavaScript expression options and ignores an inherited method', async () => {
+		const pool = await resetCamelWidgets();
+		const orm = createOrm({
+			schema: issue762Schema,
+			adapter: adapterForTest(pool),
+		});
+		const legacy = {
+			name: 'legacy_index_test_idx',
+			columns: [
+				{ expression: 'lower(display_name)', opclass: 'text_pattern_ops' },
+			],
+			include: ['coverLabel'],
+		};
+		Object.setPrototypeOf(legacy, { method: 'hash' });
+		try {
+			await orm.tables.camelWidgets!.indexes.create(legacy);
+			const observed = await pool.query(
+				`SELECT am.amname AS method, pg_get_expr(i.indexprs, i.indrelid) AS expression,
+					opc.opcname AS opclass, pg_get_indexdef(i.indexrelid, 2, true) AS included
+				FROM pg_index i
+				JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_am am ON am.oid = c.relam
+				JOIN pg_opclass opc ON opc.oid = i.indclass[0]
+				WHERE i.indexrelid = $1::regclass`,
+				[`${SCHEMA}.legacy_index_test_idx`],
+			);
+			expect(observed.rows).toEqual([
+				{
+					method: 'btree',
+					expression: 'lower(display_name)',
+					opclass: 'text_pattern_ops',
+					included: 'cover_label',
+				},
+			]);
+		} finally {
+			await pool.query(
+				`DROP INDEX IF EXISTS "${SCHEMA}".legacy_index_test_idx`,
 			);
 		}
 	});
@@ -525,17 +554,73 @@ describe('Issue #762 — query-local names', () => {
 			method: 'btree',
 			dialectOptions: { where: 'id > 0' },
 		};
-		await expect(indexes.create(mixed)).rejects.toThrow(/legacy|flat/i);
-		await expect(
-			indexes.create({
-				...base,
-				columns: [{ expression: 'lower(display_name)', dialectOptions: [] }],
-			}),
-		).rejects.toThrow(/columns\[0\]\.dialectOptions.*object/);
-		await expect(
-			indexes.create({ ...base, dialectOptions: { nullsNotDistinct: true } }),
-		).rejects.toThrow(/NULLS NOT DISTINCT is only valid for UNIQUE/);
-		expect(executeDDL).not.toHaveBeenCalled();
+		const mixedInherited = { ...base, dialectOptions: { where: 'id > 0' } };
+		Object.setPrototypeOf(mixedInherited, { include: ['id'] });
+		const cases = [
+			[mixed, /legacy|flat/i],
+			[mixedInherited, /include.*legacy|legacy.*include/i],
+			[
+				{
+					...base,
+					name: 'invalid_opclass_test_idx',
+					dialectOptions: {
+						opclass: Object.defineProperty({}, 'id', { value: 42 }),
+					},
+				},
+				/opclass.*string values/,
+			],
+			[
+				{
+					...base,
+					columns: [{ expression: 'lower(display_name)', dialectOptions: [] }],
+				},
+				/columns\[0\]\.dialectOptions.*object/,
+			],
+			[
+				{ ...base, dialectOptions: { nullsNotDistinct: true } },
+				/NULLS NOT DISTINCT is only valid for UNIQUE/,
+			],
+		] as const;
+		try {
+			for (const [options, diagnostic] of cases) {
+				await expect.soft(indexes.create(options)).rejects.toThrow(diagnostic);
+			}
+			expect(executeDDL).not.toHaveBeenCalled();
+		} finally {
+			await pool.query(
+				`DROP INDEX IF EXISTS "${SCHEMA}".invalid_opaque_test_idx, "${SCHEMA}".invalid_opclass_test_idx`,
+			);
+		}
+	});
+
+	it('uses the same covering column for validation and SQL generation', async () => {
+		const pool = await resetCamelWidgets();
+		const orm = createOrm({
+			schema: issue762Schema,
+			adapter: adapterForTest(pool),
+		});
+		const readColumn = vi
+			.fn()
+			.mockReturnValueOnce('coverLabel')
+			.mockReturnValue('displayName');
+		const include = Object.defineProperty(['coverLabel'], '0', {
+			get: readColumn,
+		});
+		try {
+			await orm.tables.camelWidgets!.indexes.create({
+				name: 'cover_snapshot_idx',
+				columns: ['id'],
+				dialectOptions: { include },
+			});
+			const observed = await pool.query(
+				'SELECT pg_get_indexdef($1::regclass, 2, true) AS included',
+				[`${SCHEMA}.cover_snapshot_idx`],
+			);
+			expect.soft(observed.rows).toEqual([{ included: 'cover_label' }]);
+			expect(readColumn).toHaveBeenCalledOnce();
+		} finally {
+			await pool.query(`DROP INDEX IF EXISTS "${SCHEMA}".cover_snapshot_idx`);
+		}
 	});
 
 	it('checks concurrent creation at execution in managed and caller-owned transactions', async () => {

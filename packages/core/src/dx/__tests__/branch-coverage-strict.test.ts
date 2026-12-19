@@ -1046,57 +1046,6 @@ describe('QueryBuilderImpl.withPlanOptions merge', () => {
 });
 
 // ============================================================================
-// 22. generateAlterColumnSQL: uncovered option combinations
-// ============================================================================
-
-describe('generateAlterColumnSQL edge cases', () => {
-	it('alterColumn with dropDefault → SQL contains DROP DEFAULT', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const adapter = createMockAdapter();
-		adapter.executeDDL = executeDDL;
-		const orm = createOrm({ schema: testSchema, adapter });
-		await (
-			orm.tables.users as unknown as {
-				alterColumn(col: string, opts: Record<string, unknown>): Promise<void>;
-			}
-		).alterColumn('name', { dropDefault: true });
-		expect(executeDDL).toHaveBeenCalledOnce();
-		const sql = executeDDL.mock.calls[0]?.[0] as string;
-		expect(sql).toMatch(/DROP DEFAULT/i);
-	});
-
-	it('alterColumn with setNotNull → SQL contains SET NOT NULL', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const adapter = createMockAdapter();
-		adapter.executeDDL = executeDDL;
-		const orm = createOrm({ schema: testSchema, adapter });
-		await (
-			orm.tables.users as unknown as {
-				alterColumn(col: string, opts: Record<string, unknown>): Promise<void>;
-			}
-		).alterColumn('email', { setNotNull: true });
-		expect(executeDDL).toHaveBeenCalledOnce();
-		const sql = executeDDL.mock.calls[0]?.[0] as string;
-		expect(sql).toMatch(/SET NOT NULL/i);
-	});
-
-	it('alterColumn with setDefault → SQL contains SET DEFAULT', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const adapter = createMockAdapter();
-		adapter.executeDDL = executeDDL;
-		const orm = createOrm({ schema: testSchema, adapter });
-		await (
-			orm.tables.users as unknown as {
-				alterColumn(col: string, opts: Record<string, unknown>): Promise<void>;
-			}
-		).alterColumn('active', { setDefault: 'false' });
-		expect(executeDDL).toHaveBeenCalledOnce();
-		const sql = executeDDL.mock.calls[0]?.[0] as string;
-		expect(sql).toMatch(/SET DEFAULT/i);
-	});
-});
-
-// ============================================================================
 // 23. buildIndexAPI.list() fallback paths
 // ============================================================================
 

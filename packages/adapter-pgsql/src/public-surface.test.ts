@@ -1,5 +1,5 @@
-import * as root from '@dbsp/adapter-pgsql';
 import type { PgCreateIndexOptions, PgIndexMethod } from '@dbsp/adapter-pgsql';
+import * as root from '@dbsp/adapter-pgsql';
 import * as internal from '@dbsp/adapter-pgsql/internal';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 
@@ -18,8 +18,11 @@ it('exports the PostgreSQL index method union and option types', () => {
 	>();
 	const options = {
 		name: 'events_index',
-		columns: ['attributes'],
-		dialectOptions: { method: 'bloom' },
+		columns: [
+			'attributes',
+			{ expression: 'lower(label)', dialectOptions: { opclass: undefined } },
+		],
+		dialectOptions: { method: 'bloom', concurrently: undefined },
 	} satisfies PgCreateIndexOptions;
 	expect(options.dialectOptions.method).toBe('bloom');
 });

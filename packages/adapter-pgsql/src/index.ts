@@ -16,13 +16,6 @@ export { normalizeSQL } from './ast-helpers.js';
 export { MissingParameterTypeError } from './compiler-utils.js';
 // PostgreSQL type spelling/canonicalization boundary.
 export { dbTypesEqual } from './db-type.js';
-// DDL Generation
-export type {
-	PgCreateIndexOptions,
-	PgIndexColumnDialectOptions,
-	PgIndexDialectOptions,
-	PgIndexMethod,
-} from './ddl/index-operations.js';
 export {
 	type AddedEnumValue,
 	AutoIncrementTransitionUnsupportedError,
@@ -97,6 +90,13 @@ export {
 	verifyGeneratedTablePostcondition,
 	withGeneratedPostconditionSession,
 } from './ddl/index.js';
+// DDL Generation
+export type {
+	PgCreateIndexOptions,
+	PgIndexColumnDialectOptions,
+	PgIndexDialectOptions,
+	PgIndexMethod,
+} from './ddl/index-operations.js';
 // EXPLAIN support
 export {
 	buildExplain,

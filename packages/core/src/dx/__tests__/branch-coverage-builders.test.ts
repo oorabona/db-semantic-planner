@@ -361,17 +361,15 @@ describe('createOrmInstance — withSchema branches', () => {
 
 	it('should call validateIdentifier with schema name and kind when adapter is present', () => {
 		const validateIdentifier = vi.fn();
-		const adapter = {
-			...createMockAdapter(),
-			validateIdentifier,
-			withSchema: () => adapter,
-		};
+		const adapter = { ...createMockAdapter(), validateIdentifier };
+		const withSchema = vi.spyOn(adapter, 'withSchema').mockReturnValue(adapter);
 		const orm = createOrm({ schema: testSchema, adapter });
 		orm.withSchema('tenant scope');
 		expect(validateIdentifier).toHaveBeenCalledExactlyOnceWith(
 			'tenant scope',
 			'schema',
 		);
+		expect(withSchema).toHaveBeenCalledExactlyOnceWith('tenant scope');
 	});
 });
 

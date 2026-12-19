@@ -19,6 +19,7 @@ import { describe, expect, it } from 'vitest';
 import { ColumnNotFoundError, InvalidOperationError } from './errors.js';
 import { objectToWhereIntent } from './object-filter.js';
 import { createOrm } from './orm.js';
+import { createOrmInstance } from './orm-instance.js';
 import { ref, schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
 
@@ -48,9 +49,7 @@ describe('audit-commit-1 security', () => {
 	// ==========================================================================
 
 	it('FIND-002: withSchema rejects injection string even without adapter', () => {
-		// withSchema calls validateIdentifier (in core) before delegating to adapter.
-		// Even with a real adapter present, the core guard fires first.
-		const orm = createOrm({ schema: testSchema, adapter: createMockAdapter() });
+		const orm = createOrmInstance(testSchema.model, false, undefined);
 		const injectionPayload = "public'; DROP TABLE users; --";
 
 		expect(() => orm.withSchema(injectionPayload)).toThrow(
