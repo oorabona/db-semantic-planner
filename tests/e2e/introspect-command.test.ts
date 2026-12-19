@@ -505,6 +505,10 @@ void dbSchema.tables.parents.childs;
 
 	it.each([
 		['truncate_id', 'truncate_id', 'integer CONSTRAINT truncate_owner'],
+		['vacuum_id', 'vacuum_id', 'integer CONSTRAINT vacuum_owner'],
+		['storageSize_id', 'storageSize_id', 'integer CONSTRAINT storage_owner'],
+		['alterColumn_id', 'alterColumn_id', 'integer CONSTRAINT alter_owner'],
+		['indexes_id', 'indexes_id', 'integer CONSTRAINT indexes_owner'],
 		['part.owner_id', 'part.owner_id', 'integer CONSTRAINT part_owner'],
 		['_id', '_id', 'integer CONSTRAINT empty_owner'],
 		['partOwnerId', 'part_owner_id', 'integer CONSTRAINT camel_owner'],
@@ -637,6 +641,15 @@ void dbSchema.tables.parents.childs;
 		const { dbSchema } = await import(pathToFileURL(output).href);
 		const relations = model.getRelationsFrom('hierarchy');
 		expect(relations).toHaveLength(4);
+		expect(relations.filter(({ type }) => type === 'belongsTo')).toHaveLength(
+			1,
+		);
+		expect(
+			relations
+				.map(({ recursive }) => recursive?.direction)
+				.filter(Boolean)
+				.sort(),
+		).toEqual(['down', 'up']);
 		for (const relation of relations) {
 			expect(relation).toMatchObject({
 				target: 'hierarchy',
@@ -647,6 +660,32 @@ void dbSchema.tables.parents.childs;
 				type: relation.type,
 			});
 		}
+	});
+
+	it('repairs a hierarchy role that would use an inherited property name', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".hierarchy (
+				id integer PRIMARY KEY,
+				constructor_id integer CONSTRAINT self_constructor REFERENCES "${source}".hierarchy
+			);
+		`);
+		const { model, output } = await exportCatalog(source);
+		const { dbSchema } = await import(pathToFileURL(output).href);
+		const parent = model
+			.getRelationsFrom('hierarchy')
+			.find(({ type }) => type === 'belongsTo');
+		if (!parent) throw new Error('Expected the repaired parent relation');
+		expect(parent).toMatchObject({
+			foreignKey: 'constructor_id',
+			target: 'hierarchy',
+		});
+		expect(parent.name).not.toBe('constructor');
+		expect(dbSchema.tables.hierarchy[parent.name][RELATION_META]).toEqual({
+			target: 'hierarchy',
+			type: 'belongsTo',
+		});
 	});
 
 	it('reserves the derived inverse of an alias-less composite self-reference', async () => {
@@ -660,6 +699,7 @@ void dbSchema.tables.parents.childs;
 				parent_id integer,
 				parent_region integer,
 				nodes_id integer CONSTRAINT nodes_owner REFERENCES "${source}".owners,
+				"parentId" integer CONSTRAINT named_owner REFERENCES "${source}".owners,
 				PRIMARY KEY (id, region),
 				CONSTRAINT nodes_parent FOREIGN KEY (parent_id, parent_region)
 					REFERENCES "${source}".nodes (id, region)
@@ -676,15 +716,22 @@ void dbSchema.tables.parents.childs;
 			target: 'nodes',
 			type: 'hasMany',
 		});
-		const owner = model
-			.getRelationsFrom('nodes')
-			.find(({ target }) => target === 'owners');
-		if (!owner) throw new Error('Expected the exported owner relation');
-		expect(owner).toMatchObject({ foreignKey: 'nodes_id', type: 'belongsTo' });
-		expect(dbSchema.tables.nodes[owner.name][RELATION_META]).toEqual({
-			target: 'owners',
+		expect(model.getRelation('nodes.parent')).toMatchObject({
+			foreignKey: ['parent_id', 'parent_region'],
+			target: 'nodes',
 			type: 'belongsTo',
 		});
+		for (const column of ['nodes_id', 'parentId']) {
+			const owner = model
+				.getRelationsFrom('nodes')
+				.find(({ foreignKey }) => foreignKey === column);
+			if (!owner) throw new Error(`Expected the exported FK on ${column}`);
+			expect(owner).toMatchObject({ target: 'owners', type: 'belongsTo' });
+			expect(dbSchema.tables.nodes[owner.name][RELATION_META]).toEqual({
+				target: 'owners',
+				type: 'belongsTo',
+			});
+		}
 	});
 
 	it('preserves the historical composite navigation alongside an unnamed singleton', async () => {

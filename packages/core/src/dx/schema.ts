@@ -1287,10 +1287,10 @@ function validateLegacyLocalRelationNames(
 				? [
 						roles.parent,
 						roles.children,
-						roles.ancestors || 'ancestors',
-						roles.descendants || 'descendants',
+						roles.ancestors ?? 'ancestors',
+						roles.descendants ?? 'descendants',
 					]
-				: [ref.localRelation];
+				: [ref.options.as ?? ref.localRelation];
 			for (const name of names) {
 				if (
 					seenRelations.has(name) &&
@@ -1961,13 +1961,13 @@ function compareClaimNames(a: RelationNameClaim, b: RelationNameClaim): number {
 
 class SchemaRelations {
 	readonly modelRelations = new Map<string, RelationIR>();
-	private readonly claims = new Map<string, RelationNameClaim[]>();
+	private readonly claims = new Map<
+		string,
+		{ claims: RelationNameClaim[]; declared: boolean }
+	>();
 
 	hasDeclaredClaim(table: string, name: string): boolean {
-		return (
-			this.claims.get(`${table}.${name}`)?.some(({ declared }) => declared) ??
-			false
-		);
+		return this.claims.get(`${table}.${name}`)?.declared ?? false;
 	}
 
 	private record(claim: RelationNameClaim): void {
@@ -1975,8 +1975,12 @@ class SchemaRelations {
 		// serialize to the same key are examined together.
 		const key = `${claim.table}.${claim.name}`;
 		const existing = this.claims.get(key);
-		if (existing) existing.push(claim);
-		else this.claims.set(key, [claim]);
+		if (existing) {
+			existing.claims.push(claim);
+			existing.declared ||= claim.declared;
+		} else {
+			this.claims.set(key, { claims: [claim], declared: claim.declared });
+		}
 	}
 
 	refuse(table: string, name: string, label: string, violation: string): void {
@@ -1988,6 +1992,7 @@ class SchemaRelations {
 		label: string,
 		declared: string | undefined,
 		keepExisting = false,
+		violation?: string,
 	): void {
 		const { source, name } = relation;
 		this.record({
@@ -1995,6 +2000,7 @@ class SchemaRelations {
 			name: declared ?? name,
 			label,
 			declared: declared !== undefined,
+			...(violation === undefined ? {} : { violation }),
 		});
 		const key = `${source}.${name}`;
 		if (!keepExisting || !this.modelRelations.has(key)) {
@@ -2016,8 +2022,8 @@ class SchemaRelations {
 					reasons: Set<string>;
 			  }
 			| undefined;
-		for (const claims of this.claims.values()) {
-			if (!claims.some(({ declared }) => declared)) continue;
+		for (const { claims, declared } of this.claims.values()) {
+			if (!declared) continue;
 			const reasons = new Set<string>();
 			let earliest: RelationNameClaim | undefined;
 			if (claims.length > 1) reasons.add('collides with another relation name');
@@ -2351,6 +2357,9 @@ function addCompositeConstraintRelations(
 				`${label} as`,
 				fkRef.options.as,
 				true,
+				roles && fkRef.options.as !== undefined
+					? 'as cannot be used with roles'
+					: undefined,
 			);
 
 			relations.add(
@@ -2369,6 +2378,9 @@ function addCompositeConstraintRelations(
 				`${label} inverse`,
 				fkRef.options.inverse,
 				true,
+				roles && fkRef.options.inverse !== undefined
+					? 'inverse cannot be used with roles'
+					: undefined,
 			);
 		}
 	}
@@ -2434,6 +2446,7 @@ function addExportedSingletonRelations(
 				`${label} as`,
 				as,
 				true,
+				options.roles ? 'as cannot be used with roles' : undefined,
 			);
 			relations.add(
 				{
@@ -2451,6 +2464,7 @@ function addExportedSingletonRelations(
 				`${label} inverse`,
 				inverse,
 				true,
+				options.roles ? 'inverse cannot be used with roles' : undefined,
 			);
 		}
 	}

@@ -30,7 +30,12 @@ import { createMockAdapter } from './test-utils.js';
 describe('table-ref-factory coverage', () => {
 	describe('enumeration of overlapping keys (#1602)', () => {
 		const outfits = {
-			derived: { id: 'integer', user: 'text', userId: ref('users') },
+			derived: {
+				id: 'integer',
+				user: 'text',
+				userId: ref('users'),
+				otherId: ref('groups'),
+			},
 			starColumn: { id: 'integer', '*': 'text' },
 			starDerived: {
 				id: 'integer',
@@ -39,18 +44,31 @@ describe('table-ref-factory coverage', () => {
 		};
 
 		it.each([
-			['derived', 'user', 'ColumnRef'],
-			['starColumn', '*', 'AllColumns'],
-			['starDerived', '*', 'AllColumns'],
+			[
+				'derived',
+				'user',
+				'ColumnRef',
+				['*', 'groups', 'id', 'other', 'otherId', 'user', 'userId', 'users'],
+			],
+			['starColumn', '*', 'AllColumns', ['*', 'id']],
+			['starDerived', '*', 'AllColumns', ['*', '*_id', 'id', 'users']],
 		])(
 			'lists the overlapping %s key once with its existing value',
-			(name, key, brand) => {
-				const db = schema({ ...outfits, users: { id: 'integer' } });
+			(name, key, brand, keys) => {
+				const db = schema({
+					...outfits,
+					users: { id: 'integer' },
+					groups: { id: 'integer' },
+				});
 				const adapter = createMockAdapter();
 				const table = db.tables[name];
-				expect(Object.keys(table).filter((value) => value === key)).toEqual([
-					key,
-				]);
+				if (name === 'starDerived') {
+					expect(db.model.getRelation('starDerived.*')).toMatchObject({
+						target: 'users',
+						foreignKey: '*_id',
+					});
+				}
+				expect(Object.keys(table).sort()).toEqual(keys);
 				expect(table[key][BRAND]).toBe(brand);
 				for (const orm of [
 					createOrm({ schema: db, adapter }),
@@ -58,9 +76,16 @@ describe('table-ref-factory coverage', () => {
 					createOrm({ model: db.model, adapter }),
 				]) {
 					const table = orm.tables[name];
-					expect(Object.keys(table).filter((value) => value === key)).toEqual([
-						key,
-					]);
+					expect(Object.keys(table).sort()).toEqual(
+						[
+							...keys,
+							'alterColumn',
+							'indexes',
+							'storageSize',
+							'truncate',
+							'vacuum',
+						].sort(),
+					);
 					expect(table[key][BRAND]).toBe(brand);
 					expect(table.id[COLUMN_META]).toBe('id');
 					expect(table[TABLE_META]).toBe(name);

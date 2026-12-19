@@ -872,6 +872,10 @@ describe('declared relation names', () => {
 					id: 'integer',
 					owner_id: ref('person', { inverse: 'shared' }),
 				},
+				profile: {
+					id: 'integer',
+					personId: ref('person', { inverse: 'shared' }),
+				},
 				teams: { id: 'integer' },
 			},
 			undefined,
@@ -879,6 +883,7 @@ describe('declared relation names', () => {
 			'shared',
 			'team_id',
 			'owner_id',
+			'personId',
 		);
 	});
 
@@ -918,22 +923,26 @@ describe('declared relation names', () => {
 	});
 
 	it('reports the first table and name when several declarations are invalid', () => {
-		expectBothOrders(
-			{
-				b: { id: 'integer', uId: ref('users', { as: '*' }) },
-				a: {
-					id: 'integer',
-					uId: ref('users', { as: 'truncate' }),
-					zId: ref('teams', { as: 'indexes' }),
+		const id = 'integer';
+		const uId = ref('users', { as: 'truncate' });
+		const zId = ref('teams', { as: 'indexes' });
+		for (const a of [
+			{ id, uId, zId },
+			{ id, zId, uId },
+		] as const) {
+			expectBothOrders(
+				{
+					b: { id, uId: ref('users', { as: '*' }) },
+					a,
+					users: { id },
+					teams: { id },
 				},
-				users: { id: 'integer' },
-				teams: { id: 'integer' },
-			},
-			undefined,
-			'a',
-			'indexes',
-			'zId',
-		);
+				undefined,
+				'a',
+				'indexes',
+				'zId',
+			);
+		}
 	});
 
 	it('preserves the multiple-FK validation before declared-name admission', () => {
@@ -948,6 +957,63 @@ describe('declared relation names', () => {
 			"require explicit 'as' naming",
 		);
 	});
+
+	it.each([
+		[ref('absent'), "references non-existent table 'absent'"],
+		[
+			ref('users', { references: ['missing'] }),
+			"references non-existent column 'users.missing'",
+		],
+	] as const)(
+		'reports an invalid FK before an unrelated alias violation (%s)',
+		(invalid, message) => {
+			expectBothOrders(
+				{
+					a: { id: 'integer', userId: ref('users', { as: '*' }) },
+					posts: { id: 'integer', ownerId: invalid },
+					users: { id: 'integer' },
+				},
+				undefined,
+				'posts',
+				message,
+			);
+		},
+	);
+
+	it.each([
+		[ref('users', { as: '' }), 'userId'],
+		[
+			ref('posts', { roles: { parent: 'p', children: 'c', ancestors: '' } }),
+			'ancestorsId',
+		],
+		[
+			ref('posts', { roles: { parent: 'p', children: 'c', descendants: '' } }),
+			'descendantsId',
+		],
+	] as const)(
+		'reports an empty declaration before its derived fallback collides (%s)',
+		(declaration, other) => {
+			const explicitColumn = other === 'userId' ? 'user_id' : 'node_id';
+			const explicit = [explicitColumn, declaration] as const;
+			const derived = [other, ref('groups')] as const;
+			const message = (
+				entries: readonly (typeof explicit | typeof derived)[],
+			) =>
+				rejection(
+					() =>
+						schema({
+							posts: { id: 'integer', ...Object.fromEntries(entries) },
+							users: { id: 'integer' },
+							groups: { id: 'integer' },
+						}),
+					'posts',
+					'"posts".""',
+					explicitColumn,
+					'empty',
+				);
+			expect(message([explicit, derived])).toBe(message([derived, explicit]));
+		},
+	);
 
 	it('preserves the existing refusal of duplicate derived local names', () => {
 		expectBothOrders(
@@ -991,6 +1057,62 @@ describe('declared relation names', () => {
 			'owner_id',
 		);
 	});
+
+	it('refuses the outgoing alias of a named scalar constraint when it shares a column', () => {
+		rejection(
+			() =>
+				schema(people, {
+					article: {
+						foreignKeys: [
+							ref('person', {
+								name: 'article_owner',
+								columns: ['owner_id'],
+								as: 'owner_id',
+								inverse: 'authored',
+							}),
+						],
+					},
+				}),
+			'article',
+			'"article"."owner_id"',
+			'article_owner',
+			'column',
+		);
+	});
+
+	it.each([false, true])(
+		'orders invalid inverse aliases for navigable constraints with roles (composite: %s)',
+		(composite) => {
+			expectBothOrders(
+				{
+					zPosts: { id: 'integer', ownerId: 'integer', region: 'integer' },
+					aUsers: {
+						id: { type: 'integer', primaryKey: true },
+						region: { type: 'integer', primaryKey: composite },
+					},
+				},
+				{
+					zPosts: {
+						foreignKeys: [
+							ref('aUsers', {
+								name: 'owner_fk',
+								columns: composite ? ['ownerId', 'region'] : ['ownerId'],
+								references: composite ? ['id', 'region'] : ['id'],
+								as: 'author',
+								inverse: 'written',
+								roles: { parent: 'p', children: 'c' },
+							}),
+						],
+					},
+				},
+				'aUsers',
+				'"aUsers"."written"',
+				'owner_fk',
+				'inverse',
+				'roles',
+			);
+		},
+	);
 
 	it('refuses roles on composite and non-navigating scalar constraints', () => {
 		const definition = {
@@ -1202,6 +1324,31 @@ describe('declared relation names', () => {
 		},
 	);
 
+	it.each([
+		['as', 'parent'],
+		['inverse', 'children'],
+	] as const)(
+		'refuses %s even when it repeats the role name %s',
+		(option, name) => {
+			rejection(
+				() =>
+					schema({
+						nodes: {
+							id: 'integer',
+							nodeId: ref('nodes', {
+								[option]: name,
+								roles: { parent: 'parent', children: 'children' },
+							}),
+						},
+					}),
+				'nodes',
+				name,
+				option,
+				'roles',
+			);
+		},
+	);
+
 	it('preserves the empty spelling of a composite constraint inverse', () => {
 		rejection(
 			() =>
@@ -1297,6 +1444,14 @@ describe('declared relation names', () => {
 					target: 'posts',
 					type: 'hasMany',
 				});
+				for (const [table, alias] of [
+					[posts, 'author'],
+					[posts, 'editor'],
+					[target, 'written'],
+					[target, 'edited'],
+				] as const) {
+					expect(Reflect.get(table, alias).id[RELATION_PATH]).toEqual([alias]);
+				}
 			}
 		}
 	});
@@ -1989,7 +2144,13 @@ describe('schema.tables (DX-040)', () => {
 });
 
 // Import symbols for runtime tests
-import { BRAND, COLUMN_META, RELATION_META, TABLE_META } from './table-ref.js';
+import {
+	BRAND,
+	COLUMN_META,
+	RELATION_META,
+	RELATION_PATH,
+	TABLE_META,
+} from './table-ref.js';
 
 describe('schema.tables runtime metadata (DX-040)', () => {
 	describe('TableRef metadata', () => {

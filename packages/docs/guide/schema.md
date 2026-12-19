@@ -171,7 +171,7 @@ const orm = createOrm({ schema: db, adapter: createPgAdapter(pool) });
 
 The planner consumes the compiled model, while TypeScript keeps the literal table and column definitions available for query result inference.
 
-On each table, choose distinct declared relation names for foreign key aliases and inverses, self-reference roles, and many-to-many relations. `schema()` rejects empty names, names containing a dot, `*`, inherited `Object.prototype` names, and the ORM table helpers `truncate`, `vacuum`, `storageSize`, `alterColumn`, and `indexes`. It also rejects a declared name that conflicts with a column, another relation name, or a qualified relation key. Use `roles` by itself on a self-referencing column foreign key. Table-level foreign key constraints cannot declare `roles`.
+On each table, choose distinct declared relation names for foreign key aliases and inverses, self-reference roles, and many-to-many relations. `schema()` rejects empty names, names containing a dot, `*`, inherited `Object.prototype` names, and the ORM table helpers `truncate`, `vacuum`, `storageSize`, `alterColumn`, and `indexes`. It also rejects a declared name that conflicts with a column, another relation name, or a qualified relation key. Many-to-many declarations use own keys. In a JavaScript object literal, `__proto__: value` sets the prototype, while `['__proto__']: value` defines an own key that `schema()` rejects. Use `roles` by itself on a self-referencing column foreign key. Table-level foreign key constraints cannot declare `roles`.
 
 ### TypeScript inference flow
 
