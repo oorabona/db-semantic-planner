@@ -254,7 +254,7 @@ describe('Issue #762 — query-local names', () => {
 				truncate: () => table.truncate(),
 				vacuum: () => table.vacuum(),
 				alterColumn: () =>
-					table.alterColumn('display_name', { setNotNull: false }),
+					table.alterColumn('display_name', { setNotNull: true }),
 				'table drop': () => table.indexes.drop('missing_generator_test_idx'),
 				'global drop': () => orm.ddl.dropIndex('missing_generator_test_idx'),
 			};
@@ -262,6 +262,11 @@ describe('Issue #762 — query-local names', () => {
 				`CREATE INDEX missing_generator_test_idx ON "${SCHEMA}".camel_widgets (id)`,
 			);
 			try {
+				if (operation === 'alterColumn') {
+					await pool.query(
+						`ALTER TABLE "${SCHEMA}".camel_widgets ALTER COLUMN display_name DROP NOT NULL`,
+					);
+				}
 				await expect(commands[operation]()).rejects.toThrow(member);
 				expect(executeDDL).not.toHaveBeenCalled();
 				const receipt = await pool.query(
@@ -272,7 +277,11 @@ describe('Issue #762 — query-local names', () => {
 					[`${SCHEMA}.missing_generator_test_idx`, `${SCHEMA}.camel_widgets`],
 				);
 				expect(receipt.rows).toEqual([
-					{ indexPresent: true, required: true, rows: 1 },
+					{
+						indexPresent: true,
+						required: operation !== 'alterColumn',
+						rows: 1,
+					},
 				]);
 			} finally {
 				await pool.query(
@@ -445,6 +454,63 @@ describe('Issue #762 — query-local names', () => {
 		).toEqual([{ displayName: 'seed' }]);
 		expect(supportsExecution(adapter)).toBe(true);
 		expect(readPool).not.toHaveBeenCalled();
+	});
+
+	it('uses PostgreSQL identifier diagnostics for scoped reads and named mutations', async () => {
+		const pool = await resetCamelWidgets('seed');
+		const adapter = adapterForTest(pool);
+		const validator = adapter.validateIdentifier.bind(adapter);
+		const validate = vi.spyOn(adapter, 'validateIdentifier');
+		const withSchema = vi.spyOn(adapter, 'withSchema');
+		const execute = vi.spyOn(adapter, 'execute');
+		const orm = createOrm({ schema: issue762Schema, adapter });
+		const refusal = new Error('Rejected by this adapter');
+		validate.mockImplementation((name, role) => {
+			if (name === SCHEMA && role === 'schema') throw refusal;
+			validator(name, role);
+		});
+		const select = () =>
+			orm.withSchema(SCHEMA).select('camelWidgets').columns(['displayName']);
+		expect(() => select().dump()).toThrow(refusal);
+		await expect(async () => select().all()).rejects.toBe(refusal);
+		expect(validate.mock.calls).toContainEqual([SCHEMA, 'schema']);
+		expect(withSchema).not.toHaveBeenCalled();
+		expect(execute).not.toHaveBeenCalled();
+		validate.mockImplementation(validator);
+		expect(await select().all()).toEqual([{ displayName: 'seed' }]);
+
+		const invalidTable = 'bad name' as 'camelWidgets'; // JavaScript can supply an undeclared name.
+		for (const method of [
+			'insert',
+			'upsert',
+			'update',
+			'updateAll',
+			'delete',
+			'deleteAll',
+		] as const) {
+			expect(() => orm[method](invalidTable)).toThrow(InvalidIdentifierError);
+		}
+		expect(
+			validate.mock.calls.filter(([name]) => name === invalidTable),
+		).toEqual([
+			['bad name', 'table'],
+			['bad name', 'table'],
+			['bad name', 'table'],
+			['bad name', 'table'],
+			['bad name', 'table'],
+			['bad name', 'table'],
+		]);
+		await orm
+			.insert('camelWidgets')
+			.values({ displayName: 'inserted' })
+			.execute();
+		expect(
+			await orm
+				.select('camelWidgets')
+				.columns(['displayName'])
+				.orderBy('id')
+				.all(),
+		).toEqual([{ displayName: 'seed' }, { displayName: 'inserted' }]);
 	});
 
 	it('refuses mixed, malformed expression, and non-unique NULL options before DDL', async () => {
