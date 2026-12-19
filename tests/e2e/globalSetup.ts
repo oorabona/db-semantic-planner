@@ -41,9 +41,7 @@ export async function setup(): Promise<void> {
 	if (process.env.DATABASE_URL) {
 		process.env[LOCAL_CONTAINER_ENV] = '0';
 		delete process.env[LOCAL_CONTAINER_ID_ENV];
-		console.log(
-			`\n🐘 Using external DATABASE_URL: ${process.env.DATABASE_URL}\n`,
-		);
+		console.log('\n🐘 Using external DATABASE_URL\n');
 		return;
 	}
 	// This branch owns local-container provenance. Clear inherited values before
@@ -97,7 +95,7 @@ export async function setup(): Promise<void> {
 		process.env.PG_USER = container.getUsername();
 		process.env.PG_PASSWORD = container.getPassword();
 
-		console.log(`✅ PostgreSQL container started at ${connectionUri}\n`);
+		console.log('✅ PostgreSQL container started\n');
 	} catch (error) {
 		delete process.env[LOCAL_CONTAINER_ENV];
 		delete process.env[LOCAL_CONTAINER_ID_ENV];
