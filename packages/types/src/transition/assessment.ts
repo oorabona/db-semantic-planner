@@ -8,6 +8,7 @@ import type { ResourceAddress } from './resource.js';
 export type OutcomeReasonCode =
 	| 'proven-applicable'
 	| 'proven-inapplicable'
+	| 'invalid-target'
 	| 'context-mismatch'
 	| 'persistence-failed'
 	| 'insufficient-evidence'
@@ -35,6 +36,10 @@ export type OutcomeReason =
 	| (OutcomeReasonBase & {
 			readonly code: 'proven-inapplicable';
 			readonly claim: ClaimId;
+	  })
+	| (OutcomeReasonBase & {
+			readonly code: 'invalid-target';
+			readonly artifact: SemanticArtifactRef;
 	  })
 	| (OutcomeReasonBase & {
 			readonly code: 'context-mismatch';

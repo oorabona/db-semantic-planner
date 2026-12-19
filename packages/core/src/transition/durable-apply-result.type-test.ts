@@ -8,6 +8,15 @@ type Equal<A, B> =
 			: false
 		: false;
 type Expect<T extends true> = T;
+type BranchKeys<T> = T extends unknown ? keyof T : never;
+
+type _DirectApplyCanReportInvalidTarget = Expect<
+	Equal<ApplyResult['kind'], 'invalid-target' | undefined>
+>;
+
+type _DurableBranchesExcludeDirectTargetRejection = Expect<
+	Equal<'kind' extends BranchKeys<DurableApplyResult> ? true : false, false>
+>;
 
 type MismatchedRecoveryRequiredResult = Omit<
 	ApplyResult,

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
 	ADD_CHECK_RULE_ID,
+	appendIntentJournal,
 	createManualSqlOperationRuntime,
 	createPgAdapter,
 	createPgObservationIssuer,
@@ -14,6 +15,7 @@ import {
 	ENUM_ADD_VALUE_RULE_ID,
 	MANUAL_SQL_OPERATION_KIND,
 	normalizeManualSqlPayload,
+	openPgTransitionJournalRun,
 	PG_RULE_PACK_ARTIFACT,
 	readPgObservationContextFromLessor,
 	readTransitionJournal,
@@ -51,7 +53,15 @@ import {
 } from '@dbsp/core/internal';
 import type { CheckConstraintIR, EnumIR } from '@dbsp/types';
 import type { Pool } from 'pg';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	describe,
+	expect,
+	it,
+	vi,
+} from 'vitest';
 import {
 	createSchema,
 	dropSchema,
@@ -805,6 +815,90 @@ describe('ADR-0003 transition executor recovery', () => {
 		expect(await checkExists()).toBe(true);
 	});
 
+	it('reports an invalid target for a verified native intent', async () => {
+		await createUsers();
+		const desired = model(usersTable({ ageNullable: true, uniqueEmail: true }));
+		const current = model(usersTable({ ageNullable: true }));
+		const { pool, registry, context, outcome } = await prove(desired, current);
+		if (outcome.kind !== 'proven') {
+			throw new Error(`expected a proven index addition, got ${outcome.kind}`);
+		}
+		const [step] = outcome.plan.steps;
+		if (!step) throw new Error('expected a proven index step');
+		const run = runMetadata(
+			outcome.plan,
+			context,
+			'invalid-target-native-intent',
+		);
+		const persister = createPgTransitionRunPersister(pool);
+		await persister.persist(run, outcome.plan);
+		const load = () => readTransitionJournal(pool, run.runId);
+		const verify = () =>
+			loadVerifiedRecoveryJournal(run.runId, run.planDigest, load);
+		const applier = createApplier(registry, persister);
+		const pristine = await verify();
+		if (!pristine.ok) throw new Error(pristine.detail);
+		const readContext = vi.fn(() =>
+			readPgObservationContextFromLessor(target, schemaName),
+		);
+		const control = await applier.resume(
+			pristine.journal,
+			readContext,
+			basePolicy,
+			target,
+		);
+		expect(control.recoveryOutcome).toBe('recovery-resume-required');
+		expect(control).not.toHaveProperty('kind');
+		expect(readContext).not.toHaveBeenCalled();
+
+		await appendIntentJournal(
+			await openPgTransitionJournalRun(pool, run.runId),
+			{
+				runId: run.runId,
+				run,
+				stepId: step.stepId,
+				operation: step.operation,
+				recordedAt: new Date().toISOString(),
+			},
+		);
+		const before = await load();
+		expect(before.events.map((event) => event.event)).toEqual(['intent']);
+		const started = await verify();
+		if (!started.ok) throw new Error(started.detail);
+		const client = await pool.connect();
+		try {
+			const result = await applier.resume(
+				started.journal,
+				readContext,
+				basePolicy,
+				client as never,
+			);
+			expect.soft(result).toMatchObject({ kind: 'invalid-target' });
+			expect.soft(result.assessment).toStrictEqual({
+				decision: 'blocked',
+				assurance: 'unproven',
+				lifecycle: 'outcome-unknown',
+				continuation: 'human-intervention-required',
+				reasons: [
+					{
+						code: 'invalid-target',
+						artifact: { id: 'dbsp.core.transition.resume', version: '0.1.0' },
+						detail:
+							'Resume requires a core-minted protocol-v2 lessor carrying a revocation capability or an active exclusive transition target.',
+						scope: [],
+					},
+				],
+			});
+			expect.soft(result).not.toHaveProperty('recoveryOutcome');
+			expect(result.journals).toEqual([]);
+			expect(result.observations).toEqual([]);
+			expect(readContext).not.toHaveBeenCalled();
+			expect((await load()).events).toEqual(before.events);
+		} finally {
+			client.release();
+		}
+	});
+
 	it('reports unknown for an unconfirmable non-atomic intent', async () => {
 		await createUsers();
 		const desired = model(usersTable({ ageNullable: true, uniqueEmail: true }));
@@ -848,6 +942,7 @@ describe('ADR-0003 transition executor recovery', () => {
 			basePolicy,
 			target,
 		);
+		expect(resumed.recoveryOutcome).toBe('recovery-unknown-step-result');
 
 		expect(resumed.assessment.decision).toBe('blocked');
 		expect(resumed.assessment.continuation).toBe('human-intervention-required');

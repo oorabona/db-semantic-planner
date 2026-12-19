@@ -1033,6 +1033,10 @@ describe('createApplier', () => {
 			release: vi.fn(),
 		}));
 		const target = { connect, release: vi.fn() };
+		const inspectDeclaration = vi.fn();
+		Object.defineProperty(target, Symbol.for('dbsp.transition.lessor'), {
+			get: inspectDeclaration,
+		});
 
 		const result = await createApplier(registry, persister).apply(
 			{ plan: planShape(), assessment: assessment() } as Parameters<
@@ -1051,6 +1055,7 @@ describe('createApplier', () => {
 			},
 		});
 		expect(connect).not.toHaveBeenCalled();
+		expect(inspectDeclaration).not.toHaveBeenCalled();
 		expect(acquisitions).toBe(0);
 		expect(rt.writeIntentJournal).not.toHaveBeenCalled();
 		expect(rt.acquireLocks).not.toHaveBeenCalled();
@@ -1082,17 +1087,44 @@ describe('createApplier', () => {
 			target as never,
 		);
 
-		expect(result.assessment.reasons[0]).toMatchObject({
-			code: 'context-mismatch',
-			fact: {
-				key: 'transition-lessor',
-				value: TRANSITION_LESSOR_REJECTION,
-			},
-		});
+		expect(result.kind).toBe('invalid-target');
+		expect(result.assessment.reasons[0]?.code).toBe('invalid-target');
+		expect(result.assessment.reasons[0]).not.toHaveProperty('fact');
 		expect(result.assessment.continuation).toBe('human-intervention-required');
 		expect(target.connect).not.toHaveBeenCalled();
-		expect(acquisitions).toBe(0);
+		expect(target.query).not.toHaveBeenCalled();
+		expect(target.release).not.toHaveBeenCalled();
 		expect(persisted).not.toHaveBeenCalled();
+		expect(rt.writeIntentJournal).not.toHaveBeenCalled();
+		expect(rt.acquireLocks).not.toHaveBeenCalled();
+		expect(rt.executeOperation).not.toHaveBeenCalled();
+	});
+
+	it('refuses an unaccepted direct apply assumption before inspecting the target', async () => {
+		const persist = vi.fn(async () => undefined);
+		const inspectDeclaration = vi.fn();
+		const target = Object.defineProperty(
+			{},
+			Symbol.for('dbsp.transition.lessor'),
+			{
+				get: inspectDeclaration,
+			},
+		);
+		const result = await createApplier(createPackRegistry([]), {
+			persist,
+		}).apply(
+			{ plan: plan(), assessment: assessment() },
+			{ accepts: [] },
+			target as never,
+		);
+
+		expect(result.assessment.reasons[0]).toMatchObject({
+			code: 'uncomposable',
+			detail: expect.stringContaining('apply policy did not accept assumption'),
+		});
+		expect(result).not.toHaveProperty('kind');
+		expect(inspectDeclaration).not.toHaveBeenCalled();
+		expect(persist).not.toHaveBeenCalled();
 	});
 
 	it('rejects a zero-segment plan with a non-lessor target before persistence', async () => {
@@ -1113,13 +1145,29 @@ describe('createApplier', () => {
 			target as never,
 		);
 
-		expect(result.assessment.reasons[0]).toMatchObject({
-			code: 'context-mismatch',
-			fact: {
-				key: 'transition-lessor',
-				value: TRANSITION_LESSOR_REJECTION,
+		expect(result).toStrictEqual({
+			kind: 'invalid-target',
+			assessment: {
+				decision: 'blocked',
+				assurance: 'unproven',
+				lifecycle: 'planned',
+				continuation: 'human-intervention-required',
+				reasons: [
+					{
+						code: 'invalid-target',
+						artifact: { id: 'dbsp.core.transition.applier', version: '0.1.0' },
+						detail:
+							'The supplied transition target was refused because it is not a core-minted protocol-v2 lessor carrying a revocation capability.',
+						scope: [],
+					},
+				],
 			},
+			journals: [],
+			observations: [],
 		});
+		expect(target.connect).not.toHaveBeenCalled();
+		expect(target.query).not.toHaveBeenCalled();
+		expect(target.release).not.toHaveBeenCalled();
 		expect(persisted).not.toHaveBeenCalled();
 	});
 
@@ -1154,9 +1202,14 @@ describe('createApplier', () => {
 			target as never,
 		);
 
-		expect(result.assessment.reasons[0]?.detail).toContain(
-			'must acquire a lease exposing query() and release()',
-		);
+		expect(result).not.toHaveProperty('kind');
+		expect(result.assessment.reasons[0]).toMatchObject({
+			code: 'context-mismatch',
+			fact: { key: 'transition-lessor', value: TRANSITION_LESSOR_REJECTION },
+			detail: expect.stringContaining(
+				'must acquire a lease exposing query() and release()',
+			),
+		});
 		expect(target.acquire).toHaveBeenCalledOnce();
 	});
 
@@ -1348,6 +1401,7 @@ describe('createApplier', () => {
 
 		expect(result.assessment.lifecycle).toBe('completed');
 		expect(result.assessment.assurance).toBe('accepted-under-assumptions');
+		expect(result).not.toHaveProperty('kind');
 		expect(result.assessment.reasons[0]).toMatchObject({
 			code: 'proven-applicable',
 			claim: claimId('dbsp.transition.claim.plan'),

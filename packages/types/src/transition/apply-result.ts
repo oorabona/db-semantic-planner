@@ -44,6 +44,8 @@ export type RecoveryOutcome =
 	| 'recovery-read-failed';
 
 export interface ApplyResult {
+	/** Present when the entry point refuses the supplied target declaration. */
+	readonly kind?: 'invalid-target';
 	readonly assessment: PlanAssessment;
 	readonly journals: readonly StepJournal[];
 	readonly observations: readonly IssuedObservation[];

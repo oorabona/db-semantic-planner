@@ -35,11 +35,11 @@ import { assumptionAccepted } from './resource-scope.js';
 import { stableJson } from './stable-json.js';
 import {
 	acquireTransitionTargetLease,
+	invalidTransitionTargetAssessment,
 	isExclusiveTransitionTarget,
 	isTransitionLessor,
 	type TransitionLease,
 	type TransitionReadTarget,
-	transitionLessorRejectionAssessment,
 } from './transition-lessor.js';
 import { validateTransitionRelationalInvariants } from './validation.js';
 
@@ -929,9 +929,11 @@ async function resumeTransitionRunInternal(
 		// Resume accepts journaled outcomes only after re-observing them through the
 		// target, so grouped records alone are not honest result journals here.
 		return {
-			assessment: transitionLessorRejectionAssessment(
+			kind: 'invalid-target',
+			assessment: invalidTransitionTargetAssessment(
 				RESUMER_ARTIFACT,
-				loaded.events.length === 0 ? 'planned' : 'outcome-unknown',
+				'outcome-unknown',
+				'Resume requires a core-minted protocol-v2 lessor carrying a revocation capability or an active exclusive transition target.',
 			),
 			journals: [],
 			observations: [],
