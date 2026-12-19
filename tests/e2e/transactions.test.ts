@@ -4,6 +4,7 @@
  * Tests transaction support: basic commit/rollback, nested, and schema-scoped.
  */
 
+import { PgAdapter } from '@dbsp/adapter-pgsql';
 import { createHookManager, createOrm } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -122,6 +123,13 @@ describe('Transactions', () => {
 			expect((await observer.query(selectRaw, [1])).rows).toEqual([
 				{ id: 1, title: 'updated' },
 			]);
+			await expect(orm.sql(selectRaw, [1]).all()).resolves.toEqual([
+				{ id: 1, title: 'updated' },
+			]);
+			await expect(orm.sql(selectRaw, [1]).execute()).resolves.toBeUndefined();
+			expect(executeRaw).toHaveBeenCalledTimes(4);
+			expect(executeRaw).toHaveBeenNthCalledWith(3, selectRaw, [1]);
+			expect(executeRaw).toHaveBeenNthCalledWith(4, selectRaw, [1]);
 			expect(beforeRead).toHaveBeenCalledTimes(1);
 			expect(afterRead).toHaveBeenCalledTimes(1);
 		} finally {
@@ -268,15 +276,35 @@ describe('Transactions', () => {
 			},
 			{ signal: abort.signal },
 		);
-		const statement = await ready;
+		let statement: ReturnType<typeof orm.sql>;
 		try {
+			statement = await Promise.race([
+				ready,
+				transaction.then(() => {
+					throw new Error('Transaction finished before entering its callback');
+				}),
+			]);
 			abort.abort();
 			await expect(transaction).rejects.toThrow(
 				'transaction aborted via AbortSignal',
 			);
-			await expect(statement.execute()).rejects.toThrow(
-				'Client was closed and is not queryable',
-			);
+			const executeRaw = vi.spyOn(PgAdapter.prototype, 'executeRaw');
+			try {
+				const result = statement.execute().catch((error: unknown) => error);
+				expect(executeRaw).toHaveBeenCalledExactlyOnceWith(insertRaw, [
+					11,
+					'aborted',
+				]);
+				const portResult = executeRaw.mock.results[0]?.value;
+				await expect(portResult).rejects.toThrow(
+					'Client was closed and is not queryable',
+				);
+				expect(await result).toBe(
+					await portResult.catch((error: unknown) => error),
+				);
+			} finally {
+				executeRaw.mockRestore();
+			}
 		} finally {
 			leave();
 		}

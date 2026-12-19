@@ -645,6 +645,7 @@ describe('orm-instance coverage', () => {
 					sql: ' SELECT $1::integer, $2::text\n',
 					params: [17, object],
 				});
+				expect(snapshot.params[1]).toBe(object);
 				expect(Reflect.set(snapshot.params, 0, 100)).toBe(true);
 				expect(statement.dump()).toEqual({
 					sql: ' SELECT $1::integer, $2::text\n',
@@ -738,19 +739,21 @@ describe('orm-instance coverage', () => {
 					['SELECT 1', []],
 					['SELECT 1', []],
 				]);
+				const firstSettled = vi.fn();
 				const secondSettled = vi.fn();
+				void firstCall.then(firstSettled);
 				void secondCall.then(secondSettled);
-				resolveFirst([{ id: 1 }]);
-				await expect(firstCall).resolves.toEqual(
-					terminal === 'all' ? [{ id: 1 }] : undefined,
-				);
+				resolveSecond([{ id: 2 }]);
 				await new Promise<void>((resolve) => {
 					setImmediate(resolve);
 				});
-				expect(secondSettled).not.toHaveBeenCalled();
-				resolveSecond([{ id: 2 }]);
-				await expect(secondCall).resolves.toEqual(
+				expect(secondSettled).toHaveBeenCalledExactlyOnceWith(
 					terminal === 'all' ? [{ id: 2 }] : undefined,
+				);
+				expect(firstSettled).not.toHaveBeenCalled();
+				resolveFirst([{ id: 1 }]);
+				await expect(firstCall).resolves.toEqual(
+					terminal === 'all' ? [{ id: 1 }] : undefined,
 				);
 			},
 		);

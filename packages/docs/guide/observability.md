@@ -202,7 +202,7 @@ The context, the statement and the rows a hook receives are read-only. A hook ad
 
 ### Reads that run the query hooks
 
-Each read statement issued from an ORM instance (`orm`, a transaction's `tx`, `withSchema()`) runs the query hooks once:
+The following reads from an ORM instance (`orm`, a transaction's `tx`, `withSchema()`) run the query hooks once per statement:
 
 - fluent `select(...).all()`, `first()` and `exists()`, and `stream()` (`beforeQuery` only);
 - fluent `union`, `unionAll`, `intersect`, `intersectAll`, `except`, `exceptAll` reads (`all()`, `first()`), and `withCte(...).query(...)` and `recursive(...)` reads (`all()` and its `execute()` alias);

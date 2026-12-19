@@ -6,7 +6,7 @@ Use `orm.sql(text, params)` for caller-authored SQL. Pass values as bindings and
 
 ## Inspection and execution
 
-`orm.sql()` prepares a statement. Its `dump()` returns the SQL text and ordered `params` without submitting it. Review both fields before logging them, since either can contain sensitive data. The imported `sql(fragment)` helper is for SQL expressions in ORM builders.
+`orm.sql()` prepares a statement. Its `dump()` returns the SQL text and ordered `params` without submitting it. Each dump copies the parameter array and retains the original parameter values, including object references. Review both fields before logging them, since either can contain sensitive data. The imported `sql(fragment)` helper is for SQL expressions in ORM builders.
 
 The legacy `orm.raw()` method has been removed. Replace it with `orm.sql()` and add `all()` wherever you use returned rows or rely on explicit output conversion, including on a `RETURNING` statement whose conversion errors matter. Use `execute()` when only completion matters. It returns `Promise<void>` and discards the rows. `selectExpression().execute()` continues to return rows.
 

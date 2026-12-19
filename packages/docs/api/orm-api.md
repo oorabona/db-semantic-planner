@@ -1444,13 +1444,13 @@ orm.select('users').withPlanOptions({ preferredStrategy: 'json_agg' })
 
 ```typescript
 // doctest: real-db-only — requires a live PostgreSQL connection
-const statement = orm.sql<{ count: string }>(
-  'SELECT COUNT(*) AS count FROM (VALUES ($1::integer)) AS sample(id)',
+const statement = orm.sql<{ value: string }>(
+  'SELECT $1::bigint AS value',
   [17],
 );
 const { sql, params } = statement.dump();
 const [row] = await statement.all();
-if (typeof row?.count !== 'string' || row.count !== '1') {
+if (typeof row?.value !== 'string' || row.value !== '17') {
   throw new Error('Expected the default bigint string result');
 }
 ```
