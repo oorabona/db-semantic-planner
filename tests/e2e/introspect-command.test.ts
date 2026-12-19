@@ -609,7 +609,7 @@ void dbSchema.tables.parents.childs;
 		for (const [name, foreignKey] of [
 			['mother', 'mother_id'],
 			['father', 'father_id'],
-		]) {
+		] as const) {
 			expect(model.getRelation(`nodes.${name}`)).toMatchObject({
 				foreignKey,
 				target: 'parent',
