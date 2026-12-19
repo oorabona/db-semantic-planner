@@ -793,13 +793,18 @@ function scoped<T extends object>(intent: T, field: unknown): T {
  * // )
  * ```
  */
-export function every<TTarget extends string, TTargetType>(
-	relation: RelationRef<TTarget, TTargetType[], 'hasMany'>,
-	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
-): WhereRelationFilterIntent;
 export function every<TRef extends AnyRelationRef>(
 	relation: TRef,
 	filter: (rel: NoInfer<TRef>) => WhereIntent,
+): WhereRelationFilterIntent;
+export function every<TTarget extends string, TTargetType>(
+	relation: RelationRef<
+		TTarget,
+		TTargetType[],
+		'hasMany',
+		Record<never, never>
+	>,
+	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
 ): WhereRelationFilterIntent;
 export function every<TRef extends AnyRelationRef>(
 	relation: TRef,
@@ -828,13 +833,18 @@ export function every<TRef extends AnyRelationRef>(
  * // )
  * ```
  */
-export function none<TTarget extends string, TTargetType>(
-	relation: RelationRef<TTarget, TTargetType[], 'hasMany'>,
-	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
-): WhereRelationFilterIntent;
 export function none<TRef extends AnyRelationRef>(
 	relation: TRef,
 	filter: (rel: NoInfer<TRef>) => WhereIntent,
+): WhereRelationFilterIntent;
+export function none<TTarget extends string, TTargetType>(
+	relation: RelationRef<
+		TTarget,
+		TTargetType[],
+		'hasMany',
+		Record<never, never>
+	>,
+	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
 ): WhereRelationFilterIntent;
 export function none<TRef extends AnyRelationRef>(
 	relation: TRef,
@@ -863,13 +873,18 @@ export function none<TRef extends AnyRelationRef>(
  * // )
  * ```
  */
-export function some<TTarget extends string, TTargetType>(
-	relation: RelationRef<TTarget, TTargetType[], 'hasMany'>,
-	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
-): WhereRelationFilterIntent;
 export function some<TRef extends AnyRelationRef>(
 	relation: TRef,
 	filter: (rel: NoInfer<TRef>) => WhereIntent,
+): WhereRelationFilterIntent;
+export function some<TTarget extends string, TTargetType>(
+	relation: RelationRef<
+		TTarget,
+		TTargetType[],
+		'hasMany',
+		Record<never, never>
+	>,
+	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
 ): WhereRelationFilterIntent;
 export function some<TRef extends AnyRelationRef>(
 	relation: TRef,

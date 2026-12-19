@@ -52,7 +52,7 @@ it('compiles some(users.posts) through a guarded table-name shortcut', () => {
 	assert(isRelationRef(posts));
 	const result = orm
 		.select('users')
-		.where(some(posts, (p) => eq(p.published!, true)))
+		.where(some(posts, () => eq('published', true)))
 		.dump();
 	expect(result.sql).toBe(
 		`SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE ${correlation} AND posts_exists_0.published = $1)`,
@@ -247,8 +247,7 @@ it('a nested quantifier starts its relation path at the related table', () => {
 			.select('users')
 			.where(
 				some(named.users.writings, (p) =>
-					// The callback types `p.replies` as a column (existing typing gap).
-					some(p.replies as never, (c) => eq(c.body!, 'x')),
+					some(p.replies, (c) => eq(c.body, 'x')),
 				),
 			)
 			.dump().sql,

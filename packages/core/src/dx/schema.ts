@@ -418,7 +418,7 @@ export interface Schema<
 	 * Provides typed access to tables, columns, and relations:
 	 * - `schema.tables.users` returns a TableRef with typed columns
 	 * - `schema.tables.users.id` returns a ColumnRef
-	 * - `schema.tables.users.posts` returns a RelationRef (if relation exists)
+	 * - `schema.tables.users.author_posts` returns a RelationRef for a post FK declared as `authorId: ref('users')`
 	 * - `schema.tables.users['*']` returns AllColumns for SELECT *
 	 *
 	 * @example
@@ -430,7 +430,7 @@ export interface Schema<
 	 * users.name      // ColumnRef<'users', 'name', string>
 	 *
 	 * // Type-safe relation access
-	 * users.posts     // RelationRef<'posts', Post[], 'hasMany'>
+	 * users.author_posts // RelationRef<'posts', Post[], 'hasMany'>
 	 *
 	 * // Wildcard for SELECT *
 	 * users['*']      // AllColumns<'users', {...}>

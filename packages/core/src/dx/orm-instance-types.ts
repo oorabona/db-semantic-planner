@@ -240,10 +240,10 @@ export type OrmOf<S> = S extends import('./schema.js').Schema<
  */
 type RowToColumnRefs<TTable extends string, TRow, TInputRow> = {
 	[K in keyof TRow & (string | number) as string extends K
-		? never
-		: number extends K
+		? unknown extends TRow[K]
 			? never
-			: `${K}`]: ColumnRef<
+			: `${K}`
+		: `${K}`]: ColumnRef<
 		TTable,
 		`${K}`,
 		TRow[K],

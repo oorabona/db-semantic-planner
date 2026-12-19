@@ -9,7 +9,7 @@ import {
 	type RangeValue,
 	type WhereIntent,
 } from '@dbsp/types';
-import { assert, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
 	caseWhen,
 	eq,
@@ -33,7 +33,6 @@ import {
 import { createOrm } from '../orm.js';
 import { rangeContainedBy, rangeContains, rangeOverlaps } from '../range.js';
 import { schema } from '../schema.js';
-import { isRelationRef } from '../table-ref.js';
 import { whereExpression } from '../test-compat/issue-442.js';
 
 const db = schema({
@@ -807,9 +806,7 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 			1052,
 		);
 		let captured: unknown;
-		const postsShortcut = d6.tables.users.posts;
-		assert(isRelationRef(postsShortcut));
-		some(postsShortcut, (p) => {
+		some(d6.tables.users.author_posts, (p) => {
 			captured = p.span;
 			return eq('id', 1);
 		});

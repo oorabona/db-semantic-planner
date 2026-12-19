@@ -687,7 +687,7 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 				.select('nodes')
 				.where(
 					some(nodes.children, (c) =>
-						some(c.children as never, (g) => eq(g.label!, 'x')),
+						some(c.children, (g) => eq(g.label!, 'x')),
 					),
 				)
 				.dump().sql,

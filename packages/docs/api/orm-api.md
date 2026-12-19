@@ -682,8 +682,9 @@ __orm.select('users').where(every(__db.tables.users.user_posts, (p) => eq(p.publ
 __orm.select('users').where(none(__db.tables.users.user_posts, (p) => eq(p.published, false)))
 ```
 
-Table-name shortcuts are typed as possibly absent, and an explicit `inverse` with a literal name gives you a precisely typed relation.
-Use `isRelationRef` before passing a dynamically resolved shortcut to a relation predicate.
+Table-name shortcuts are typed as possibly absent. A literal `inverse` gives you a precisely typed relation when the visible declarations identify it unambiguously.
+Use `isRelationRef` before passing a dynamically resolved shortcut to a relation predicate. It checks the value's relation brand. It supplies no target column names.
+An alias declared as `as: string` can resolve dynamically. Use a literal alias or an unambiguous canonical name to access typed target columns. When you discover the name at runtime, use the relation methods that accept names.
 
 ### Range Operators (PostgreSQL)
 

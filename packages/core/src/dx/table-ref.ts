@@ -20,9 +20,9 @@
  * users.name         // ColumnRef<'users', 'name', string>
  * users['*']         // AllColumns<'users', {...}>
  *
- * // RelationRef for cross-table queries
- * users.posts        // RelationRef<'posts', Post[], 'hasMany'>
- * users.posts.title  // ColumnRef<'posts', 'title', string>
+ * // Canonical inverse for posts.authorId: ref('users')
+ * users.author_posts        // RelationRef<'posts', Post[], 'hasMany'>
+ * users.author_posts.title  // ColumnRef<'posts', 'title', string>
  * ```
  *
  * @module table-ref
@@ -252,14 +252,14 @@ export type ReservedRefKey =
  *
  * @example
  * ```typescript
- * // users.posts is RelationRef<'posts', Post[], 'hasMany'>
+ * // The inverse of posts.authorId: ref('users') is users.author_posts
  *
  * // Access related table's columns
- * users.posts.title   // ColumnRef<'posts', 'title', string>
- * users.posts['*']    // AllColumns<'posts', {...}>
+ * users.author_posts.title   // ColumnRef<'posts', 'title', string>
+ * users.author_posts['*']    // AllColumns<'posts', {...}>
  *
  * // Use in cross-table queries
- * orm.from(users).where(eq(users.posts.published, true))
+ * orm.from(users).where(eq(users.author_posts.published, true))
  * // Generates EXISTS subquery
  * ```
  */
@@ -489,9 +489,7 @@ export function isColumnRef(
  * }
  * ```
  */
-export function isRelationRef(
-	value: unknown,
-): value is RelationRef<string, unknown, RelationType> {
+export function isRelationRef(value: unknown): value is AnyRelationRef {
 	return (
 		typeof value === 'object' &&
 		value !== null &&
