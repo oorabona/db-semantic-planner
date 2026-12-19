@@ -963,8 +963,16 @@ describe('transition journal primitive', () => {
 			// @ts-expect-error An object spread does not preserve the opaque handle.
 			appendIntentJournal({ ...handle }, record),
 		).rejects.toThrow('dbsp transition journal intent requires an opened run');
+		const clone = Object.create(
+			Object.getPrototypeOf(handle),
+			Object.getOwnPropertyDescriptors(handle),
+		);
+		await expect(appendIntentJournal(clone, record)).rejects.toThrow(
+			'dbsp transition journal intent requires an opened run',
+		);
 		for (const [invalid, message] of [
 			[{ ...record, runId: other.runId, run: other }, 'intent run id mismatch'],
+			[{ ...record, runId: other.runId }, 'intent run id mismatch'],
 			[{ ...record, run: other }, 'intent run id mismatch'],
 			[{ ...fields, run: metadata }, 'intent run id mismatch'],
 			[{ ...fields, runId: metadata.runId }, 'missing run metadata'],
@@ -1113,22 +1121,33 @@ describe('transition journal primitive', () => {
 		const { replayability: _replayability, ...recordRun } = metadata;
 		await persistRun(executor, metadata);
 		const handle = await openPgTransitionJournalRun(executor, metadata.runId);
-		executor.refuseIntentWrite = true;
-		const record: DurableIntentRecord = {
+		const fields = {
 			runId: metadata.runId,
-			run: { ...recordRun, startedAt: '2026-07-17T09:00:00.000+09:00' },
 			stepId: 'step:mock',
 			operation,
 			recordedAt: '2026-07-17T00:00:00.100Z',
 		};
-		const result = appendIntentJournal(handle, record);
-		await expect(result).rejects.toThrow(
-			'dbsp transition run run:journal no longer matches the opened journal run and bound plan',
-		);
+		const equivalentRuns = [
+			{ ...metadata, startedAt: '2026-07-17T09:00:00.000+09:00' },
+			recordRun,
+		];
+		executor.refuseIntentWrite = true;
+		for (const equivalentRun of equivalentRuns) {
+			await expect(
+				appendIntentJournal(handle, { ...fields, run: equivalentRun }),
+			).rejects.toThrow(
+				'dbsp transition run run:journal no longer matches the opened journal run and bound plan',
+			);
+		}
 		expect(executor.events).toEqual([]);
 		executor.refuseIntentWrite = false;
-		await appendIntentJournal(handle, record);
-		expect(executor.events).toMatchObject([{ run_id: 'run:journal', seq: 1 }]);
+		for (const equivalentRun of equivalentRuns) {
+			await appendIntentJournal(handle, { ...fields, run: equivalentRun });
+		}
+		expect(executor.events).toMatchObject([
+			{ run_id: 'run:journal', seq: 1 },
+			{ run_id: 'run:journal', seq: 2 },
+		]);
 	});
 
 	it('records distinct sequence receipts from the journal test executor', async () => {

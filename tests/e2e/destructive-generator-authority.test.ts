@@ -1510,10 +1510,12 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				pool,
 				run.runId,
 			);
-			const copy = { ...handle };
-			expectTypeOf<typeof copy>().not.toExtend<
-				Parameters<typeof appendIntentJournal>[0]
-			>();
+			expectTypeOf(() => {
+				// @ts-expect-error The public appender requires a handle, including in its overloads.
+				void appendIntentJournal(pool, record);
+				// @ts-expect-error A spread copy cannot be passed to any append overload.
+				void appendIntentJournal({ ...handle }, record);
+			}).toBeFunction();
 			await appendIntentJournal(handle, record);
 			expect(trace.mock.calls.length).toBeLessThanOrEqual(3);
 			await expect(
@@ -1777,9 +1779,6 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 	it('SC-68 / OBL-GEN-ATTEMPT1 mutation: killing a generator after its durable reservation leaves both recorded retries discoverable by run id', async () => {
 		const { schema, database: databaseId } = await fixture();
 		const pool = await getTestPool();
-		expectTypeOf<typeof pool>().not.toExtend<
-			Parameters<typeof appendIntentJournal>[0]
-		>();
 		await pool.query(
 			`CREATE TABLE ${quote(schema)}.interrupted_generator (id integer)`,
 		);
