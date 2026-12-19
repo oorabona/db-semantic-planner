@@ -908,6 +908,52 @@ describe('declared relation names', () => {
 		expect(forward).toBe(backward);
 	});
 
+	it.each([
+		[false, 'posts', ['"posts".""', 'userId', 'groupId']],
+		[true, 'accounts', ['"accounts"."*"']],
+	] as const)(
+		'orders duplicate empty aliases with an earlier violation present: %s',
+		(earlierViolation, table, mentions) => {
+			const users = { id: 'integer' } as const;
+			const groups = { id: 'integer' } as const;
+			const userId = ref('users', { as: '' });
+			const groupId = ref('groups', { as: '' });
+			const extra: SchemaDefinition = earlierViolation
+				? { accounts: { userId: ref('users', { as: '*' }) } }
+				: {};
+			const forward = { users, groups, posts: { userId, groupId }, ...extra };
+			const backward = { ...extra, groups, users, posts: { groupId, userId } };
+			expect(rejection(() => schema(forward), table, ...mentions)).toBe(
+				rejection(() => schema(backward), table, ...mentions),
+			);
+		},
+	);
+
+	it.each([{}, { as: 'owner' }])(
+		'names the real relation beside a forbidden option at the same address (%j)',
+		(ownerOptions) => {
+			expectBothOrders(
+				{
+					users: { id: 'integer' },
+					nodes: {
+						id: 'integer',
+						parentId: ref('nodes', {
+							as: 'owner',
+							roles: { parent: 'up', children: 'down' },
+						}),
+						ownerId: ref('users', ownerOptions),
+					},
+				},
+				undefined,
+				'nodes',
+				'"nodes"."owner"',
+				'as cannot be used with roles',
+				'foreign key "nodes"."parentId" as',
+				'foreign key "nodes"."ownerId" as',
+			);
+		},
+	);
+
 	it('refuses an index collision between different qualified relation pairs', () => {
 		expectBothOrders(
 			{

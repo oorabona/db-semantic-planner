@@ -1967,7 +1967,10 @@ class SchemaRelations {
 	>();
 
 	hasDeclaredClaim(table: string, name: string): boolean {
-		return this.claims.get(`relation:${table}.${name}`)?.declared ?? false;
+		return (
+			this.claims.get(`relation:${table}.${name}`)?.declared === true ||
+			this.claims.has(`refusal:${qualifiedClaim(table, name)}`)
+		);
 	}
 
 	private record(claim: RelationNameClaim, modelKey: boolean): void {
@@ -2074,9 +2077,20 @@ class SchemaRelations {
 		}
 		if (first) {
 			const { table, name } = first.claim;
+			const reported = new Set(first.claims);
+			// An actual candidate at the rejected option's exact address still
+			// belongs in the diagnostic even if it is valid in isolation.
+			for (const key of [
+				`relation:${table}.${name}`,
+				`refusal:${qualifiedClaim(table, name)}`,
+			]) {
+				for (const claim of this.claims.get(key)?.claims ?? []) {
+					if (claim.table === table && claim.name === name) reported.add(claim);
+				}
+			}
 			const columnLabels = new Set<string>();
 			const labels: string[] = [];
-			for (const claim of first.claims) {
+			for (const claim of reported) {
 				const address = qualifiedClaim(claim.table, claim.name);
 				if (columns.get(claim.table)?.has(claim.name))
 					columnLabels.add(`column ${address}`);
