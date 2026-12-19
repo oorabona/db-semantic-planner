@@ -108,7 +108,8 @@ Keep the borrowed client and its transaction open through the terminal's settlem
 
 - **Raw SQL outside a dbsp transaction still runs on a pooled session.** Avoid session-level changes unless you also reset them, or use a client whose lifetime you control.
 - **`transaction()` rejecting is not proof nothing committed** — if the callback used raw transaction control, read the error. `PgRawSqlTransactionControlError` means exactly this happened.
-- **An error from PostgreSQL can abort a dbsp-managed transaction.** A conversion error from `all()` occurs after a successful SQL statement. Let it propagate out of the callback when that write must be rolled back. Catching the conversion error and returning normally can commit the write.
+- **An error from PostgreSQL can abort a dbsp-managed transaction.** Catching that statement error leaves the scope aborted, and dbsp refuses later statements in that scope. To recover within a parent transaction, run the risky statement in a nested transaction and catch its rejection after the savepoint rolls back.
+- **A conversion error from `all()` occurs after a successful SQL statement.** Let it propagate out of the callback when that write must be rolled back. Catching the conversion error and returning normally can commit the write.
 - **On a borrowed client that is inside *your* transaction, dbsp does savepoint its own statements** — because breaking a transaction that belongs to you is not dbsp's right.
 
 ## Key files

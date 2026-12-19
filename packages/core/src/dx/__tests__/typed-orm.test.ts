@@ -49,6 +49,34 @@ const db = schema({
 const adapter = createPgCompileOnlyAdapter();
 const orm = createOrm({ schema: db, adapter });
 
+it('types SQL statements and omits the legacy method on all ORM handles', () => {
+	const statement = orm.sql<{ id: number }>('SELECT $1::integer AS id', [
+		17,
+	] as const);
+	expectTypeOf(statement.all).returns.toEqualTypeOf<
+		Promise<{ id: number }[]>
+	>();
+	expectTypeOf(statement.execute).returns.toEqualTypeOf<Promise<void>>();
+	expectTypeOf(statement.dump().params).toEqualTypeOf<readonly unknown[]>();
+	expect(statement.dump()).toEqual({
+		sql: 'SELECT $1::integer AS id',
+		params: [17],
+	});
+
+	type ScopedOrm = ReturnType<typeof orm.withSchema>;
+	type TransactionOrm = Parameters<Parameters<typeof orm.transaction>[0]>[0];
+	type PinnedOrm = Parameters<
+		Parameters<typeof orm.withPinnedConnection>[0]
+	>[0];
+	expectTypeOf<ScopedOrm>().toHaveProperty('sql');
+	expectTypeOf<TransactionOrm>().toHaveProperty('sql');
+	expectTypeOf<PinnedOrm>().toHaveProperty('sql');
+	expectTypeOf<'raw'>().not.toExtend<keyof typeof orm>();
+	expectTypeOf<'raw'>().not.toExtend<keyof ScopedOrm>();
+	expectTypeOf<'raw'>().not.toExtend<keyof TransactionOrm>();
+	expectTypeOf<'raw'>().not.toExtend<keyof PinnedOrm>();
+});
+
 function skipRuntimeTypeCanaries(): boolean {
 	return (import.meta as { vitest?: unknown }).vitest === undefined;
 }
