@@ -1322,7 +1322,7 @@ saved | select amount`.all(),
 				await expect(write(tx as typeof orm, 3)).rejects.toThrow(
 					/statement executed/,
 				);
-				await tx.raw('SELECT 1');
+				await tx.sql('SELECT 1').execute();
 			});
 			expect(await readStored()).toStrictEqual([
 				{ id: 1, amount: '0.1' },
@@ -2661,10 +2661,12 @@ rr | select *`.all(),
 		const rollback = new Error('test rollback');
 		await expect(
 			orm.transaction(async (tx) => {
-				await tx.raw(
-					`UPDATE ${SCHEMA}.readings SET observed_at = $1 WHERE id = $2`,
-					[WRITTEN_BIGINT + 1n, 1],
-				);
+				await tx
+					.sql(`UPDATE ${SCHEMA}.readings SET observed_at = $1 WHERE id = $2`, [
+						WRITTEN_BIGINT + 1n,
+						1,
+					])
+					.execute();
 				expect(await read(tx, 1).all()).toEqual([
 					{ id: 1, observedAt: WRITTEN_BIGINT + 1n },
 				]);
@@ -3068,9 +3070,11 @@ relay | select trailer, observedAt`;
 					done: false,
 					value: { id: 1, safeMetric: 42 },
 				});
-				expect(await tx.raw('SELECT name FROM pg_cursors')).toHaveLength(1);
+				expect(await tx.sql('SELECT name FROM pg_cursors').all()).toHaveLength(
+					1,
+				);
 				await expect(rows.next()).rejects.toThrow(RangeError);
-				expect(await tx.raw('SELECT name FROM pg_cursors')).toEqual([]);
+				expect(await tx.sql('SELECT name FROM pg_cursors').all()).toEqual([]);
 				await expect(rows.next()).resolves.toEqual({
 					done: true,
 					value: undefined,
@@ -3179,9 +3183,9 @@ relay | select trailer, observedAt`;
 							submittedQueryText(input)?.startsWith('FETCH '),
 						),
 					).toBe(true);
-					await expect(tx.raw('SELECT name FROM pg_cursors')).resolves.toEqual(
-						[],
-					);
+					await expect(
+						tx.sql('SELECT name FROM pg_cursors').all(),
+					).resolves.toEqual([]);
 				});
 				expect((await persisted.execute(pool)).rows).toEqual([
 					{ id: 43, name: 'initial' },

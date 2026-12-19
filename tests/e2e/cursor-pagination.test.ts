@@ -357,7 +357,9 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		const db = await orm();
 		await expect(
 			db.transaction(async (tx) => {
-				await tx.raw(`ALTER TABLE ${SCHEMA}.authors ADD COLUMN title text`);
+				await tx
+					.sql(`ALTER TABLE ${SCHEMA}.authors ADD COLUMN title text`)
+					.execute();
 				return tx
 					.select('posts')
 					.join('author')
@@ -1044,7 +1046,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 	it('keeps a PostgreSQL floating value exact at lower output precision', async () => {
 		const db = await orm();
 		await db.transaction(async (tx) => {
-			await tx.raw('SET LOCAL extra_float_digits = 0');
+			await tx.sql('SET LOCAL extra_float_digits = 0').execute();
 			const read = tx.select('posts').columns(['id']).orderBy('rating');
 			let page = await read.cursorPaginate({ limit: 1 });
 			expect(page.data).toEqual([{ id: 1 }]);
