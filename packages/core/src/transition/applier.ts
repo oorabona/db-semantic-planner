@@ -54,13 +54,14 @@ import { createTransitionRunMetadata } from './run-metadata.js';
 import {
 	acquireExclusiveTransitionLease,
 	acquireTransitionLease,
+	invalidTransitionTargetAssessment,
 	isTransitionLessor,
 	markTransitionClientCompromised,
 	planOperationSession,
 	remintTransitionLessorFromSession,
+	TRANSITION_LESSOR_REJECTION,
 	type TransitionLease,
 	type TransitionLeaseFailure,
-	transitionLessorRejectionAssessment,
 	transitionLessorRejectionDetail,
 } from './transition-lessor.js';
 import { validateTransitionRelationalInvariants } from './validation.js';
@@ -262,13 +263,10 @@ function completedAssessment(
 	};
 }
 
-function transitionLessorRejectionResult(detail?: string): ApplyResult {
+function invalidTransitionTargetResult(): ApplyResult {
 	return {
-		assessment: transitionLessorRejectionAssessment(
-			APPLIER_ARTIFACT,
-			'planned',
-			detail,
-		),
+		kind: 'invalid-target',
+		assessment: invalidTransitionTargetAssessment(APPLIER_ARTIFACT),
 		journals: [],
 		observations: [],
 	};
@@ -771,7 +769,7 @@ export function createApplier(
 			}
 			if (plan.segments.length === 0) {
 				if (!isTransitionLessor(target)) {
-					return transitionLessorRejectionResult();
+					return invalidTransitionTargetResult();
 				}
 				return uncomposablePlanResult(
 					plan,
@@ -1140,7 +1138,7 @@ export function createApplier(
 				});
 			}
 			if (!isTransitionLessor(target)) {
-				return resultWithCommittedJournals(transitionLessorRejectionResult());
+				return resultWithCommittedJournals(invalidTransitionTargetResult());
 			}
 			// Once, and here: every check above is pure and in-memory, and nothing
 			// below this line is unobservable — the first segment takes a lease,
@@ -2002,9 +2000,24 @@ export function createApplier(
 				} catch (error) {
 					const lessorRejectionDetail = transitionLessorRejectionDetail(error);
 					if (lessorRejectionDetail) {
-						return resultWithCommittedJournals(
-							transitionLessorRejectionResult(lessorRejectionDetail),
-						);
+						return resultWithCommittedJournals({
+							assessment: assessment(
+								{
+									code: 'context-mismatch',
+									artifact: APPLIER_ARTIFACT,
+									fact: {
+										key: 'transition-lessor',
+										value: TRANSITION_LESSOR_REJECTION,
+									},
+									detail: lessorRejectionDetail,
+									scope: [],
+								},
+								'planned',
+								'human-intervention-required',
+							),
+							journals: [],
+							observations: [],
+						});
 					}
 					releaseFailure = { error };
 					if (error instanceof CommitOutcomeUncertainError) {
@@ -2586,6 +2599,7 @@ export function createApplier(
 				...(policy ? { policy } : {}),
 				...(admitRecovery ? { admitRecovery } : {}),
 			});
+			if (result.kind === 'invalid-target') return result;
 			return { ...result, recoveryOutcome: recoveryOutcome(result) };
 		},
 	};

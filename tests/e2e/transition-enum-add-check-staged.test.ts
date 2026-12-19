@@ -21,7 +21,15 @@ import {
 } from '@dbsp/core/internal';
 import type { CheckConstraintIR, EnumIR } from '@dbsp/types';
 import { Pool, type PoolClient } from 'pg';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	describe,
+	expect,
+	it,
+	vi,
+} from 'vitest';
 import {
 	createSchema,
 	dropSchema,
@@ -248,6 +256,7 @@ describe('ADR-0003 transition planner: staged enum ADD VALUE plus ADD CHECK', ()
 		});
 
 		expect(result.assessment.decision).toBe('applicable');
+		expect(result).not.toHaveProperty('kind');
 		expect(result.journals.map((journal) => journal.outcome)).toEqual([
 			'completed',
 			'completed',
@@ -283,26 +292,82 @@ describe('ADR-0003 transition planner: staged enum ADD VALUE plus ADD CHECK', ()
 			const adapter = createPgAdapter(pool, { schemaName });
 			const registry = createPackRegistry([createPgTransitionPack()]);
 			const comparator = createComparator(registry);
-			const current = await adapter.introspect({ schema: schemaName });
-			const desired = desiredFromCurrent(current, {
-				enumValues: ['active', 'pending'],
-				checkExpression: "status <> 'pending'",
-			});
+			const loadCurrent = () => adapter.introspect({ schema: schemaName });
+			const readContext = () =>
+				readPgObservationContextFromLessor(target, schemaName);
+			const current = await loadCurrent();
+			const desired = modelFromTables(
+				[...current.tables.values()],
+				new Map([
+					[
+						'status',
+						{
+							name: 'status',
+							schema: schemaName,
+							values: ['active', 'pending'],
+						},
+					],
+				]),
+			);
 			const compare = comparator.compare(desired, current);
 			expect(compare.kind).toBe('transitions');
 
-			const outcome = await createProver(registry).prove(
-				compare,
+			const prover = createProver(registry);
+			const context = await readContext();
+			const proved = await prover.prove(compare, target, context);
+			if (proved.kind !== 'proven') {
+				throw new Error(`expected a proven enum addition, got ${proved.kind}`);
+			}
+			const persist = vi.fn(async () => undefined);
+			const proof = await prover.prove(compare, client as never, context);
+			const applied = await createApplier(registry, { persist }).apply(
+				proved,
+				policy,
 				client as never,
-				await readPgObservationContextFromLessor(target, schemaName),
 			);
+			const staged = await createStagedTransitionOrchestrator(registry, {
+				persist,
+			}).applyStagedTransition({
+				desired,
+				loadCurrent,
+				readContext,
+				target: client as never,
+				policy,
+			});
 
-			expect(outcome.kind).toBe('blocked');
-			if (outcome.kind === 'blocked') {
-				expect(outcome.assessment.reasons[0]).toMatchObject({
-					fact: { value: expect.stringMatching(/core-minted lessor/i) },
+			for (const [route, artifact, result] of [
+				['prove', 'dbsp.core.transition.prover', proof],
+				['apply', 'dbsp.core.transition.applier', applied],
+				['staged apply', 'dbsp.core.transition.staged-orchestrator', staged],
+			] as const) {
+				expect.soft(result, route).toMatchObject({ kind: 'invalid-target' });
+				expect.soft(result.assessment, route).toStrictEqual({
+					decision: 'blocked',
+					assurance: 'unproven',
+					lifecycle: 'planned',
+					continuation: 'human-intervention-required',
+					reasons: [
+						{
+							code: 'invalid-target',
+							artifact: { id: artifact, version: '0.1.0' },
+							detail:
+								'The supplied transition target was refused because it is not a core-minted protocol-v2 lessor carrying a revocation capability.',
+							scope: [],
+						},
+					],
 				});
 			}
+			expect(proof).not.toHaveProperty('plan');
+			expect(applied.journals).toEqual([]);
+			expect(applied.observations).toEqual([]);
+			expect(staged.journals).toEqual([]);
+			expect(staged.observations).toEqual([]);
+			expect(persist).not.toHaveBeenCalled();
+			expect(await enumLabels()).toEqual(['active']);
+			const rows = await client.query(
+				`SELECT id, status FROM ${quoteIdent(schemaName)}.${quoteIdent('tasks')}`,
+			);
+			expect(rows.rows).toEqual([{ id: 1, status: 'active' }]);
 		} finally {
 			client?.release();
 			await pool.end();

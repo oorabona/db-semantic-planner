@@ -6,6 +6,7 @@ import type { InProcessProvenPlan, TransitionPack } from '@dbsp/core/internal';
 import {
 	createPackRegistry,
 	observationContextDigest,
+	semanticArtifactId,
 	transitionPlanDigest,
 } from '@dbsp/core/internal';
 import type {
@@ -177,6 +178,55 @@ async function run(
 afterEach(() => vi.restoreAllMocks());
 
 describe('dbsp plan outcomes', () => {
+	it.each([false, true])(
+		'rejects an invalid target from an injected planner (release failure: %s)',
+		async (releaseFails) => {
+			const pool = { end: vi.fn() };
+			const releaseError = new Error('injected release failure');
+			const release = vi.fn().mockResolvedValue(undefined);
+			if (releaseFails) release.mockRejectedValue(releaseError);
+			const deps = dependencies(
+				{ kind: 'transitions', candidates: [], obligations: [] },
+				{
+					kind: 'invalid-target',
+					assessment: {
+						...blocked,
+						continuation: 'human-intervention-required',
+						reasons: [
+							{
+								code: 'invalid-target',
+								artifact: {
+									id: semanticArtifactId('dbsp.core.transition.prover'),
+									version: '0.1.0',
+								},
+								detail: 'Supply a declared transition lessor.',
+								scope: [],
+							},
+						],
+					} satisfies PlanAssessment,
+				},
+			);
+			deps.createDbConnection.mockResolvedValue({ pool, release });
+
+			const result = runPlan(
+				{ db: 'postgres://localhost/test', schemaFile: 'schema.ts' },
+				deps,
+			);
+			const message =
+				'Transition planner rejected the declared PostgreSQL target';
+			if (releaseFails) {
+				await expect(result).rejects.toMatchObject({
+					errors: [expect.objectContaining({ message }), releaseError],
+				});
+			} else {
+				await expect(result).rejects.toThrow(message);
+			}
+			expect(release).toHaveBeenCalledOnce();
+			expect(pool.end).not.toHaveBeenCalled();
+			expect(deps.persist).not.toHaveBeenCalled();
+		},
+	);
+
 	it('mutation: capturing identity after introspection can bind evidence to a replacement target', async () => {
 		const deps = dependencies(
 			{ kind: 'no-drift', claimedInvariant: { kind: 'test', scope: [] } },

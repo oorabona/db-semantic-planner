@@ -3,6 +3,7 @@ import type {
 	ApplyPolicy,
 	ApplyResult,
 	CompareOutcome,
+	IssuedObservation,
 	ModelIR,
 	ObservationContext,
 	OutcomeReason,
@@ -17,7 +18,7 @@ import type {
 } from '@dbsp/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestTransitionLessor } from './__fixtures__/transition-lessor.js';
-import { claimId, semanticArtifactId } from './ids.js';
+import { claimId, evidenceId, semanticArtifactId } from './ids.js';
 import type { PackRegistry } from './registry.js';
 
 const mocks = vi.hoisted(() => ({
@@ -329,11 +330,14 @@ describe('staged transition orchestrator convergence', () => {
 	it('reports convergence before validating an unused target', async () => {
 		const readContext = vi.fn(async () => context('converged'));
 		const loadCurrent = vi.fn(async () => desired);
-		const checkedOutClient = {
-			connect: vi.fn(),
-			query: vi.fn(),
-			release: vi.fn(),
-		};
+		const inspectDeclaration = vi.fn();
+		const checkedOutClient = Object.defineProperty(
+			{},
+			Symbol.for('dbsp.transition.lessor'),
+			{
+				get: inspectDeclaration,
+			},
+		);
 		mocks.compare.mockReturnValue({ kind: 'no-drift' });
 
 		const result = await createStagedTransitionOrchestrator(
@@ -352,10 +356,176 @@ describe('staged transition orchestrator convergence', () => {
 			lifecycle: 'completed',
 			continuation: 'none',
 		});
-		expect(checkedOutClient.connect).not.toHaveBeenCalled();
+		expect(inspectDeclaration).not.toHaveBeenCalled();
 		expect(readContext).toHaveBeenCalledOnce();
 		expect(loadCurrent).toHaveBeenCalledOnce();
 	});
+
+	it('returns a staged composition refusal before validating an unused target', async () => {
+		const inspectDeclaration = vi.fn();
+		const rawTarget = Object.defineProperty(
+			{},
+			Symbol.for('dbsp.transition.lessor'),
+			{
+				get: inspectDeclaration,
+			},
+		);
+		const assessment = blockedAssessment('composition did not permit a stage');
+		mocks.compare.mockReturnValue(transitionsFor('enum-add'));
+		mocks.preflightStagedComposition.mockReturnValue({
+			kind: 'unsupported-transition',
+			assessment,
+		});
+		const result = await createStagedTransitionOrchestrator(
+			{} as PackRegistry,
+			persister,
+		).applyStagedTransition({
+			desired,
+			loadCurrent: async () => desired,
+			readContext: async () => context('composition-refusal'),
+			target: rawTarget as never,
+			policy,
+		});
+
+		expect(result).toStrictEqual({
+			assessment,
+			journals: [],
+			observations: [],
+		});
+		expect(inspectDeclaration).not.toHaveBeenCalled();
+		expect(mocks.prove).not.toHaveBeenCalled();
+	});
+
+	it('propagates a context reader failure before inspecting the staged target', async () => {
+		const inspectDeclaration = vi.fn();
+		const rawTarget = Object.defineProperty(
+			{},
+			Symbol.for('dbsp.transition.lessor'),
+			{
+				get: inspectDeclaration,
+			},
+		);
+		const failure = new Error('context read failed');
+		const loadCurrent = vi.fn();
+		await expect(
+			createStagedTransitionOrchestrator(
+				{} as PackRegistry,
+				persister,
+			).applyStagedTransition({
+				desired,
+				loadCurrent,
+				readContext: vi.fn().mockRejectedValue(failure),
+				target: rawTarget as never,
+				policy,
+			}),
+		).rejects.toBe(failure);
+		expect(inspectDeclaration).not.toHaveBeenCalled();
+		expect(loadCurrent).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ site: 'selected-stage gate', gate: true, convergence: false },
+		{ site: 'convergence gate', gate: true, convergence: true },
+		{ site: 'selected-stage proof', gate: false, convergence: false },
+		{ site: 'convergence proof', gate: false, convergence: true },
+		{ site: 'delegated application', gate: false, convergence: false },
+	] as const)(
+		'retains prior receipts when a later stage rejects its target at the $site',
+		async ({ site, gate, convergence }) => {
+			const observed: IssuedObservation = {
+				role: 'evidence',
+				id: evidenceId('staged-prefix-enum-add'),
+				issuer: artifact,
+				request: { kind: 'test-stage-completion', scope: [resource] },
+				result: { value: 'enum-add-completed' },
+				context: context('completed-enum-add'),
+				stability: 'transaction-snapshot',
+				takenAt: '2026-07-17T00:00:01.000Z',
+				scope: [resource],
+				source: 'system-catalog',
+				validity: { invalidatedBy: [] },
+			};
+			const journal = completedJournal('enum-add');
+			const expectedJournal = structuredClone(journal);
+			const expectedObservation = structuredClone(observed);
+			const delegateReason = {
+				code: 'invalid-target',
+				artifact,
+				detail: 'The delegate refused its target declaration.',
+				scope: [],
+			} satisfies OutcomeReason;
+			const expectedDelegateReason = structuredClone(delegateReason);
+			const assessment = {
+				decision: 'blocked',
+				assurance: 'unproven',
+				lifecycle: 'planned',
+				continuation: 'human-intervention-required',
+				reasons: [delegateReason],
+			} satisfies PlanAssessment;
+			const rejected = { kind: 'invalid-target', assessment } as const;
+			const input = {
+				desired,
+				loadCurrent: async () => desired,
+				readContext: async () => context('between-stages'),
+				target,
+				policy,
+			};
+			const applyRejects = site === 'delegated application';
+			mocks.compare
+				.mockReturnValueOnce(transitionsFor('enum-add'))
+				.mockReturnValueOnce(
+					convergence ? unknownCompare() : transitionsFor('add-check'),
+				);
+			mocks.prove
+				.mockResolvedValueOnce(provenOutcome('enum-add'))
+				.mockResolvedValueOnce(
+					applyRejects ? provenOutcome('add-check') : rejected,
+				);
+			mocks.apply
+				.mockImplementationOnce(async () => {
+					if (gate) input.target = { connect: vi.fn() } as never;
+					return {
+						assessment: applicableAssessment('completed'),
+						journals: [journal],
+						observations: [observed],
+					};
+				})
+				.mockResolvedValueOnce({ ...rejected, journals: [], observations: [] });
+
+			const result = await createStagedTransitionOrchestrator(
+				{} as PackRegistry,
+				persister,
+			).applyStagedTransition(input);
+
+			expect(result).toStrictEqual({
+				kind: 'invalid-target',
+				assessment: {
+					decision: 'blocked',
+					assurance: 'unproven',
+					lifecycle: 'partially-applied',
+					continuation: 'resume-possible',
+					reasons: [
+						gate
+							? {
+									code: 'invalid-target',
+									artifact: {
+										id: 'dbsp.core.transition.staged-orchestrator',
+										version: '0.1.0',
+									},
+									detail:
+										'The supplied transition target was refused because it is not a core-minted protocol-v2 lessor carrying a revocation capability.',
+									scope: [],
+								}
+							: expectedDelegateReason,
+					],
+				},
+				journals: [expectedJournal],
+				observations: [expectedObservation],
+			});
+			expect(mocks.prove).toHaveBeenCalledTimes(gate ? 1 : 2);
+			expect(mocks.apply).toHaveBeenCalledTimes(applyRejects ? 2 : 1);
+		},
+	);
 
 	it('leaves unrelated prover failures as exceptions', async () => {
 		mocks.compare.mockReturnValue(transitionsFor('enum-add'));

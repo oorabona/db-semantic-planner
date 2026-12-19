@@ -55,10 +55,10 @@ import type { PackRegistry, RegisteredOperationSemantics } from './registry.js';
 import { stableJson } from './stable-json.js';
 import {
 	acquireTransitionLease,
+	invalidTransitionTargetAssessment,
 	isTransitionLessor,
 	type TransitionLease,
 	type TransitionLeaseFailure,
-	transitionLessorRejectionAssessment,
 } from './transition-lessor.js';
 import { validateTransitionRelationalInvariants } from './validation.js';
 
@@ -2513,8 +2513,8 @@ export function createProver(registry: PackRegistry): Prover {
 			}
 			if (!isTransitionLessor(target)) {
 				return {
-					kind: 'blocked',
-					assessment: transitionLessorRejectionAssessment(PROVER_ARTIFACT),
+					kind: 'invalid-target',
+					assessment: invalidTransitionTargetAssessment(PROVER_ARTIFACT),
 				};
 			}
 

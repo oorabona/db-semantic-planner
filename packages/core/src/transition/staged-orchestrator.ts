@@ -26,8 +26,8 @@ import {
 	projectCompareToSingleCandidate,
 } from './staging.js';
 import {
+	invalidTransitionTargetAssessment,
 	isTransitionLessor,
-	transitionLessorRejectionAssessment,
 } from './transition-lessor.js';
 
 export interface StagedTransitionInput {
@@ -257,12 +257,14 @@ export function createStagedTransitionOrchestrator(
 			const observations: IssuedObservation[] = [];
 			const completedProgress = new Set<string>();
 			const maxIterations = input.maxIterations ?? 32;
-			const targetRejectionResult = (): ApplyResult =>
-				resultWithAggregate(
-					transitionLessorRejectionAssessment(STAGED_ORCHESTRATOR_ARTIFACT),
-					journals,
-					observations,
-				);
+			const targetRejectionResult = (
+				assessment = invalidTransitionTargetAssessment(
+					STAGED_ORCHESTRATOR_ARTIFACT,
+				),
+			): ApplyResult => ({
+				...resultWithAggregate(assessment, journals, observations),
+				kind: 'invalid-target',
+			});
 			const proveAtTargetBoundary = async (
 				compare: CompareOutcome,
 				context: ObservationContext,
@@ -324,6 +326,8 @@ export function createStagedTransitionOrchestrator(
 									journals,
 									observations,
 								);
+							case 'invalid-target':
+								return targetRejectionResult(proof.assessment);
 							case 'proven':
 								return resultWithAggregate(
 									convergenceProvenAssessment(compare),
@@ -374,6 +378,9 @@ export function createStagedTransitionOrchestrator(
 					return targetRejectionResult();
 				}
 				const { proof } = proofAtBoundary;
+				if (proof.kind === 'invalid-target') {
+					return targetRejectionResult(proof.assessment);
+				}
 				if (proof.kind !== 'proven') {
 					return resultWithAggregate(proof.assessment, journals, observations);
 				}
@@ -386,6 +393,9 @@ export function createStagedTransitionOrchestrator(
 				journals.push(...applyResult.journals);
 				observations.push(...applyResult.observations);
 
+				if (applyResult.kind === 'invalid-target') {
+					return targetRejectionResult(applyResult.assessment);
+				}
 				if (
 					applyResult.assessment.decision !== 'applicable' ||
 					applyResult.assessment.lifecycle !== 'completed'

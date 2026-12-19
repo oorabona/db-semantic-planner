@@ -698,8 +698,8 @@ function releaseArgument(failure: TransitionLeaseFailure): unknown {
 		: new TransitionLeaseFailureError(failure.error);
 }
 
-/** Builds the uniform entry-point result for an undeclared transition lessor. */
-export function transitionLessorRejectionAssessment(
+/** Builds the entry-point assessment for an undeclared transition target. */
+export function invalidTransitionTargetAssessment(
 	artifact: SemanticArtifactRef,
 	lifecycle: PlanAssessment['lifecycle'] = 'planned',
 	detail = TRANSITION_LESSOR_REJECTION_DETAIL,
@@ -711,12 +711,8 @@ export function transitionLessorRejectionAssessment(
 		continuation: 'human-intervention-required',
 		reasons: [
 			{
-				code: 'context-mismatch',
+				code: 'invalid-target',
 				artifact,
-				fact: {
-					key: 'transition-lessor',
-					value: TRANSITION_LESSOR_REJECTION,
-				},
 				detail,
 				scope: [],
 			},

@@ -46,7 +46,6 @@ import { createProver } from './prover.js';
 import type { RegisteredOperationSemantics } from './registry.js';
 import { createPackRegistry } from './registry.js';
 import { preflightStagedComposition } from './staging.js';
-import { TRANSITION_LESSOR_REJECTION } from './transition-lessor.js';
 import { validateTransitionRelationalInvariants } from './validation.js';
 
 const ruleArtifact: SemanticArtifactRef = {
@@ -2362,13 +2361,16 @@ describe('createComparator', () => {
 			},
 		};
 		const baseIssuer = issuer(true);
+		const observe = vi.fn(baseIssuer.execute);
+		const readContext = vi.fn(async () => proofContext);
 		const customRegistry = createPackRegistry([
 			{
 				rules: [equivalenceRule],
 				operationSemantics: [],
 				issuer: {
 					...baseIssuer,
-					readContext: async () => proofContext,
+					execute: observe,
+					readContext,
 				},
 				equivalence,
 			},
@@ -2385,13 +2387,21 @@ describe('createComparator', () => {
 			return;
 		}
 
-		const outcome = await createProver(customRegistry).prove(
-			compare,
-			proofTarget(),
-			context,
-		);
+		const prover = createProver(customRegistry);
+		const rawClient = { connect: vi.fn(), query: vi.fn(), release: vi.fn() };
+		const refused = await prover.prove(compare, rawClient as never, context);
+		expect(refused.kind).toBe('invalid-target');
+		expect(readContext).not.toHaveBeenCalled();
+		expect(observe).not.toHaveBeenCalled();
+		expect(rawClient.connect).not.toHaveBeenCalled();
+		expect(rawClient.query).not.toHaveBeenCalled();
+		expect(rawClient.release).not.toHaveBeenCalled();
+
+		const outcome = await prover.prove(compare, proofTarget(), context);
 
 		expect(outcome.kind).toBe('no-drift');
+		expect(readContext).toHaveBeenCalled();
+		expect(observe).toHaveBeenCalled();
 		const retryContext = seenContexts.find(
 			(item) => item.proofObservationContext !== undefined,
 		);
@@ -2874,34 +2884,49 @@ describe('createComparator', () => {
 });
 
 describe('createProver', () => {
-	it('rejects a checked-out client target before connecting', async () => {
-		const target = {
-			connect: vi.fn(),
-			query: vi.fn(),
-			release: vi.fn(),
-		};
+	it.each([
+		validCompare(),
+		{ kind: 'unknown', recognitions: [], obligations: [] },
+	] satisfies CompareOutcome[])(
+		'rejects a checked-out client for $kind before using it',
+		async (compare) => {
+			const target = {
+				connect: vi.fn(),
+				query: vi.fn(),
+				release: vi.fn(),
+				toString: vi.fn(() => {
+					throw new Error('target string conversion');
+				}),
+			};
 
-		const outcome = await createProver(registry()).prove(
-			validCompare(),
-			target as never,
-			context,
-		);
-
-		expect(outcome.kind).toBe('blocked');
-		if (outcome.kind === 'blocked') {
-			expect(outcome.assessment.reasons[0]).toMatchObject({
-				code: 'context-mismatch',
-				fact: {
-					key: 'transition-lessor',
-					value: TRANSITION_LESSOR_REJECTION,
-				},
-			});
-			expect(outcome.assessment.continuation).toBe(
-				'human-intervention-required',
+			const outcome = await createProver(registry()).prove(
+				compare,
+				target as never,
+				context,
 			);
-		}
-		expect(target.connect).not.toHaveBeenCalled();
-	});
+
+			expect(outcome.kind).toBe('invalid-target');
+			expect(outcome.assessment).toStrictEqual({
+				decision: 'blocked',
+				assurance: 'unproven',
+				lifecycle: 'planned',
+				continuation: 'human-intervention-required',
+				reasons: [
+					{
+						code: 'invalid-target',
+						artifact: { id: 'dbsp.core.transition.prover', version: '0.1.0' },
+						detail:
+							'The supplied transition target was refused because it is not a core-minted protocol-v2 lessor carrying a revocation capability.',
+						scope: [],
+					},
+				],
+			});
+			expect(target.connect).not.toHaveBeenCalled();
+			expect(target.query).not.toHaveBeenCalled();
+			expect(target.release).not.toHaveBeenCalled();
+			expect(target.toString).not.toHaveBeenCalled();
+		},
+	);
 
 	it('rejects a forged lessor whose acquisition has no release()', async () => {
 		const target = {
@@ -2937,26 +2962,58 @@ describe('createProver', () => {
 		expect(target.acquire).toHaveBeenCalledOnce();
 	});
 
-	it('returns no-drift before validating an unused target', async () => {
-		const target = {
-			connect: vi.fn(),
-			query: vi.fn(),
-			release: vi.fn(),
-		};
-		const noDrift = createComparator(registry()).compare(
-			model(false),
-			model(false),
-		);
+	it.each([
+		{
+			comparison: {
+				kind: 'no-drift',
+				claimedInvariant: { kind: 'test', scope: [] },
+			},
+			kind: 'no-drift',
+			reason: 'proven-applicable',
+		},
+		{
+			comparison: { kind: 'unsupported', changes: [] },
+			kind: 'blocked',
+			reason: 'unsupported-transition',
+		},
+		{
+			comparison: { kind: 'ambiguous', candidates: [] },
+			kind: 'blocked',
+			reason: 'ambiguous-rule',
+		},
+		{
+			comparison: {
+				kind: 'uncomposable',
+				candidates: [],
+				recognitions: [],
+				obligations: [],
+				detail: 'test composition refusal',
+			},
+			kind: 'blocked',
+			reason: 'uncomposable',
+		},
+	] satisfies { comparison: CompareOutcome; kind: string; reason: string }[])(
+		'returns $comparison.kind before validating an unused target',
+		async ({ comparison, kind, reason }) => {
+			const inspectDeclaration = vi.fn();
+			const target = Object.defineProperty(
+				{},
+				Symbol.for('dbsp.transition.lessor'),
+				{
+					get: inspectDeclaration,
+				},
+			);
+			const outcome = await createProver(registry()).prove(
+				comparison,
+				target as never,
+				context,
+			);
 
-		const outcome = await createProver(registry()).prove(
-			noDrift,
-			target as never,
-			context,
-		);
-
-		expect(outcome.kind).toBe('no-drift');
-		expect(target.connect).not.toHaveBeenCalled();
-	});
+			expect(outcome.kind).toBe(kind);
+			expect(outcome.assessment.reasons[0]?.code).toBe(reason);
+			expect(inspectDeclaration).not.toHaveBeenCalled();
+		},
+	);
 
 	it('resolves two operations in one pack by operation name', () => {
 		const setNotNullOperation = operation();

@@ -48,6 +48,10 @@ export type ProveOutcome =
 			readonly assessment: ApplicableAssessment;
 	  }
 	| {
+			readonly kind: 'invalid-target';
+			readonly assessment: PlanAssessment;
+	  }
+	| {
 			readonly kind: 'blocked';
 			readonly assessment: PlanAssessment;
 	  }
@@ -119,8 +123,10 @@ export interface DurableApplyInput {
 	) => Promise<void>;
 }
 
+type DurableApplyResultBase = Omit<ApplyResult, 'kind'>;
+
 export type DurableApplyResult =
-	| (ApplyResult & {
+	| (DurableApplyResultBase & {
 			readonly unresolvedOutcome: {
 				readonly kind: 'recovery-required';
 				readonly claimId: string;
@@ -128,14 +134,14 @@ export type DurableApplyResult =
 			};
 			readonly durableOutcome: 'recovery-required';
 	  })
-	| (ApplyResult & {
+	| (DurableApplyResultBase & {
 			readonly unresolvedOutcome: {
 				readonly kind: 'transport-ambiguous';
 				readonly detail: string;
 			};
 			readonly durableOutcome: 'transport-ambiguous';
 	  })
-	| (Omit<ApplyResult, 'unresolvedOutcome' | 'durableOutcome'> & {
+	| (Omit<DurableApplyResultBase, 'unresolvedOutcome' | 'durableOutcome'> & {
 			readonly unresolvedOutcome?: never;
 			readonly durableOutcome: Exclude<
 				DurableApplyOutcome,

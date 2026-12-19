@@ -624,6 +624,11 @@ export async function runPlan(
 			const planner = deps.createPlanner();
 			const compare = planner.compare(physical.model, current, context);
 			const prove = await planner.prove(compare, pool, context);
+			if (prove.kind === 'invalid-target') {
+				throw new Error(
+					'Transition planner rejected the declared PostgreSQL target',
+				);
+			}
 
 			if (prove.kind === 'proven') {
 				let executionContract: ExecutionContract | undefined;

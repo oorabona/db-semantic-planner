@@ -303,6 +303,11 @@ export async function planPgTransitionRun(
 		createPgTransitionLessor(pool),
 		context,
 	);
+	if (prove.kind === 'invalid-target') {
+		throw new Error(
+			'Transition planner rejected the declared PostgreSQL target',
+		);
+	}
 	if (prove.kind === 'no-drift')
 		return { kind: prove.kind, compare, assessment: prove.assessment };
 	if (prove.kind !== 'proven')

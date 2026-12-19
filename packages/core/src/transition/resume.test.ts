@@ -28,7 +28,6 @@ import {
 	resumeTransitionRun,
 } from './resume.js';
 import { stableJson } from './stable-json.js';
-import { TRANSITION_LESSOR_REJECTION } from './transition-lessor.js';
 
 const artifact: SemanticArtifactRef = {
 	id: semanticArtifactId('dbsp.mock.resume.operations'),
@@ -227,7 +226,7 @@ function event(
 function completedJournal(
 	step: ProvenPlanShape['steps'][number],
 	runMetadata: TransitionRunMetadata,
-): StepJournal {
+): Extract<StepJournal, { outcome: 'completed' }> {
 	return {
 		intent: intent(step, runMetadata),
 		outcome: 'completed',
@@ -663,18 +662,164 @@ describe('resumeTransitionRun', () => {
 	it('reports an unstarted journal as planned without inspecting an unusable target', async () => {
 		const plan = planShape();
 		const runMetadata = run(plan);
+		const inspectDeclaration = vi.fn();
+		const target = Object.defineProperty(
+			{},
+			Symbol.for('dbsp.transition.lessor'),
+			{
+				get: inspectDeclaration,
+			},
+		);
 		const result = await resumeWith(plan, [], runtime({}), {
 			loadCurrent: async () => ({
 				run: runMetadata,
 				plan,
 				events: [],
 			}),
-			target: { acquire: vi.fn() } as never,
+			target: target as never,
 		});
 
 		expect(result.assessment.lifecycle).toBe('planned');
 		expect(result.assessment.continuation).toBe('resume-possible');
+		expect(result).not.toHaveProperty('kind');
+		expect(inspectDeclaration).not.toHaveBeenCalled();
 	});
+
+	it('refuses an unverified journal before inspecting an unusable target', async () => {
+		const plan = planShape();
+		const inspectDeclaration = vi.fn();
+		const target = Object.defineProperty(
+			{},
+			Symbol.for('dbsp.transition.lessor'),
+			{
+				get: inspectDeclaration,
+			},
+		);
+		const readContext = vi.fn();
+		const result = await resumeTransitionRun(createPackRegistry([]), {
+			journal: { run: run(plan), plan, events: [] } as never,
+			target: target as never,
+			readContext,
+			policy,
+		});
+
+		expect(result.assessment.reasons[0]).toMatchObject({
+			code: 'context-mismatch',
+			detail:
+				'recovery journal was not loaded and verified by the durable boundary',
+		});
+		expect(result).not.toHaveProperty('kind');
+		expect(inspectDeclaration).not.toHaveBeenCalled();
+		expect(readContext).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{
+			name: 'missing authorization',
+			recoveryPolicy: undefined,
+			code: 'context-mismatch',
+			detail: 'attempted recovery has no durable authorization',
+		},
+		{
+			name: 'unaccepted assumption',
+			recoveryPolicy: { accepts: [] },
+			code: 'uncomposable',
+			detail: expect.stringContaining(
+				'resume policy did not accept assumption',
+			),
+		},
+	])(
+		'refuses recovery with $name before inspecting the target',
+		async ({ recoveryPolicy, code, detail }) => {
+			const plan = planShape();
+			const runMetadata = run(plan);
+			const step = plan.steps[0]!;
+			const events = [
+				event(1, 'intent', step, runMetadata, intent(step, runMetadata)),
+			];
+			const loaded = await loadVerifiedRecoveryJournal(
+				runMetadata.runId,
+				runMetadata.planDigest,
+				async () => ({ run: runMetadata, plan, events }),
+			);
+			if (!loaded.ok) throw new Error(loaded.detail);
+			const inspectDeclaration = vi.fn();
+			const target = Object.defineProperty(
+				{},
+				Symbol.for('dbsp.transition.lessor'),
+				{
+					get: inspectDeclaration,
+				},
+			);
+			const readContext = vi.fn();
+			const result = await resumeTransitionRun(createPackRegistry([]), {
+				journal: loaded.journal,
+				target: target as never,
+				readContext,
+				...(recoveryPolicy ? { policy: recoveryPolicy } : {}),
+			});
+
+			expect(result.assessment.reasons[0]).toMatchObject({ code, detail });
+			expect(result).not.toHaveProperty('kind');
+			expect(inspectDeclaration).not.toHaveBeenCalled();
+			expect(readContext).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each([
+		{ withContract: true, reason: 'invalid-target' },
+		{ withContract: false, reason: 'context-mismatch' },
+	])(
+		'checks the recovery contract and target before admission (contract $withContract)',
+		async ({ withContract, reason }) => {
+			const base = planShape();
+			const plan = withContract
+				? {
+						...base,
+						executionContract: createExecutionContract([
+							{
+								kind: 'postgresql.physical-target',
+								mode: 'must-match',
+								systemIdentifier: 'cluster-1',
+								databaseOid: '5',
+								namespaces: [{ name: 'tenant', oid: '2200' }],
+							},
+						]),
+					}
+				: base;
+			const runMetadata = run(plan);
+			const step = plan.steps[0]!;
+			const readContext = vi.fn();
+			const admitRecovery = vi.fn();
+			const inspectDeclaration = vi.fn();
+			const target = Object.defineProperty(
+				{},
+				Symbol.for('dbsp.transition.lessor'),
+				{
+					get: inspectDeclaration,
+				},
+			);
+			const result = await resumeWith(
+				plan,
+				[event(1, 'intent', step, runMetadata, intent(step, runMetadata))],
+				runtime({}),
+				{ target: target as never, readContext, admitRecovery },
+			);
+
+			expect(result.assessment.reasons[0]?.code).toBe(reason);
+			if (withContract) {
+				expect(result.kind).toBe('invalid-target');
+				expect(inspectDeclaration).toHaveBeenCalled();
+			} else {
+				expect(result.assessment.reasons[0]?.detail).toContain(
+					'recovery admission contract is invalid',
+				);
+				expect(inspectDeclaration).not.toHaveBeenCalled();
+			}
+			expect(admitRecovery).not.toHaveBeenCalled();
+			expect(readContext).not.toHaveBeenCalled();
+		},
+	);
 
 	it('rejects a forged lessor whose acquisition has no release()', async () => {
 		const plan = planShape();
@@ -704,9 +849,13 @@ describe('resumeTransitionRun', () => {
 			{ target: target as never },
 		);
 
-		expect(result.assessment.reasons[0]?.detail).toContain(
-			'must acquire a lease exposing query() and release()',
-		);
+		expect(result).not.toHaveProperty('kind');
+		expect(result.assessment.reasons[0]).toMatchObject({
+			code: 'unknown-step-result',
+			detail: expect.stringContaining(
+				'must acquire a lease exposing query() and release()',
+			),
+		});
 		expect(target.acquire).toHaveBeenCalledOnce();
 	});
 
@@ -714,7 +863,14 @@ describe('resumeTransitionRun', () => {
 		const plan = planShape();
 		const runMetadata = run(plan);
 		const step = plan.steps[0]!;
-		const journal = completedJournal(step, runMetadata);
+		const journal = {
+			...completedJournal(step, runMetadata),
+			observedOutcome: {
+				stepId: step.stepId,
+				observations: [evidenceId('mock.resume.context')],
+				recordedAt: runMetadata.startedAt,
+			},
+		};
 		const loadCurrent = vi.fn(async () => ({
 			run: runMetadata,
 			plan,
@@ -736,16 +892,13 @@ describe('resumeTransitionRun', () => {
 			target: target as never,
 		});
 
-		expect(result.assessment.reasons[0]).toMatchObject({
-			code: 'context-mismatch',
-			fact: {
-				key: 'transition-lessor',
-				value: TRANSITION_LESSOR_REJECTION,
-			},
-		});
+		expect(result.kind).toBe('invalid-target');
+		expect(result.assessment.reasons[0]?.code).toBe('invalid-target');
+		expect(result.assessment.reasons[0]).not.toHaveProperty('fact');
 		expect(result.assessment.lifecycle).toBe('outcome-unknown');
 		expect(result.assessment.continuation).toBe('human-intervention-required');
 		expect(result.journals).toEqual([]);
+		expect(result.observations).toEqual([]);
 		expect(loadCurrent).toHaveBeenCalledWith(runMetadata.runId);
 		expect(readContext).not.toHaveBeenCalled();
 		expect(target.connect).not.toHaveBeenCalled();
