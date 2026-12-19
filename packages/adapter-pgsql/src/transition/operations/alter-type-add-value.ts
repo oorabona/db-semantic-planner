@@ -35,8 +35,8 @@ import { observationContextMatches } from '../context-match.js';
 import { assumptionId, evidenceId } from '../ids.js';
 import {
 	appendCompletionJournal,
-	appendIntentJournal,
 	appendObservedJournal,
+	writePgTransitionIntent,
 } from '../journal.js';
 import { readPgObservationContextFromClient } from '../observation-issuer.js';
 import { isPgGuardTimeout } from '../pg-guard-timeout.js';
@@ -708,7 +708,7 @@ export function createAlterTypeAddValueOperationRuntime() {
 			client: TransitionExecutionClient,
 			record: DurableIntentRecord,
 		) {
-			await appendIntentJournal(clientQuery(client), record);
+			await writePgTransitionIntent(clientQuery(client), record);
 		},
 		async begin(client: TransitionExecutionClient) {
 			await clientQuery(client).query('BEGIN');

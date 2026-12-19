@@ -34,6 +34,24 @@ export type TransitionJournalQueryable = {
 	query(sql: string, params?: readonly unknown[]): Promise<QueryResultLike>;
 };
 
+/** A persisted run checked on the executor that will append its intent. */
+class PgTransitionJournalRun {
+	declare private readonly brand: undefined;
+}
+
+export type { PgTransitionJournalRun };
+
+type JournalRunSnapshot = {
+	readonly executor: TransitionJournalQueryable;
+	readonly run: TransitionRunMetadata;
+	readonly startedAtEpoch: string;
+};
+
+const journalRunSnapshots = new WeakMap<
+	PgTransitionJournalRun,
+	JournalRunSnapshot
+>();
+
 /** A copied plan row is not authority for a differently named run. */
 export class TransitionRunIdentityMismatchError extends Error {
 	constructor() {
@@ -527,6 +545,7 @@ function requireRun(record: DurableIntentRecord): TransitionRunMetadata {
 	if (record.run.runId !== record.runId) {
 		throw new Error('durable transition journal intent run id mismatch');
 	}
+	runIdFromRecord('intent', record);
 	return record.run;
 }
 
@@ -559,22 +578,7 @@ async function ensureRun(
 	if (!row) {
 		throw new Error('dbsp transition run metadata was not persisted');
 	}
-	const current = runMetadataFromRow(row);
-	if (
-		current.planDigest !== run.planDigest ||
-		current.targetContextDigest !== run.targetContextDigest ||
-		current.databaseId !== run.databaseId ||
-		current.coreVersion !== run.coreVersion ||
-		current.replayability !==
-			(run.replayability === 'non-replayable-generator-removal'
-				? 'non-replayable-generator-removal'
-				: 'replayable') ||
-		!sameInstant(current.startedAt, run.startedAt)
-	) {
-		throw new Error(
-			`dbsp transition run ${run.runId} already exists with different metadata`,
-		);
-	}
+	assertJournalRunMetadata(runMetadataFromRow(row), run);
 	const plan = await executor.query(
 		`SELECT run_id, bound_run_id FROM ${transitionRunPlanTable()} WHERE run_id = $1`,
 		[run.runId],
@@ -592,6 +596,27 @@ async function ensureRun(
 	}
 }
 
+function assertJournalRunMetadata(
+	current: TransitionRunMetadata,
+	run: TransitionRunMetadata,
+): void {
+	if (
+		current.planDigest !== run.planDigest ||
+		current.targetContextDigest !== run.targetContextDigest ||
+		current.databaseId !== run.databaseId ||
+		current.coreVersion !== run.coreVersion ||
+		current.replayability !==
+			(run.replayability === 'non-replayable-generator-removal'
+				? 'non-replayable-generator-removal'
+				: 'replayable') ||
+		!sameInstant(current.startedAt, run.startedAt)
+	) {
+		throw new Error(
+			`dbsp transition run ${run.runId} already exists with different metadata`,
+		);
+	}
+}
+
 async function appendJournalEvent(params: {
 	readonly executor: TransitionJournalQueryable;
 	readonly event: TransitionJournalEventName;
@@ -602,10 +627,21 @@ async function appendJournalEvent(params: {
 		| DurableIntentRecord
 		| TransactionalCompletionRecord
 		| StepJournal;
+	readonly intentSnapshot?: JournalRunSnapshot;
 }): Promise<void> {
-	await params.executor.query(
+	const snapshot = params.intentSnapshot;
+	const runPredicate =
+		snapshot === undefined
+			? ''
+			: ' AND r.plan_digest = $7 AND r.target_context_digest = $8' +
+				' AND r.database_id = $9 AND r.core_version = $10' +
+				' AND r.replayability = $11 AND EXTRACT(EPOCH FROM r.started_at) = $12::numeric' +
+				` AND EXISTS (SELECT 1 FROM ${transitionRunPlanTable()} p` +
+				' WHERE p.run_id = r.run_id AND p.bound_run_id = r.run_id)';
+	// A constant receipt does not subject the inserted row to SELECT policies.
+	const result = await params.executor.query(
 		`WITH run_lock AS MATERIALIZED (` +
-			`SELECT r.run_id FROM ${transitionRunTable()} r WHERE r.run_id = $1 FOR UPDATE` +
+			`SELECT r.run_id FROM ${transitionRunTable()} r WHERE r.run_id = $1${runPredicate} FOR UPDATE` +
 			`), next_seq AS (` +
 			`SELECT COALESCE(max(j.seq), 0) + 1 AS seq ` +
 			`FROM run_lock ` +
@@ -613,7 +649,10 @@ async function appendJournalEvent(params: {
 			`) INSERT INTO ${transitionJournalTable()} ` +
 			'(run_id, seq, event, step_id, operation_ref, operation_kind, record) ' +
 			'SELECT $1, next_seq.seq, $2, $3, $4, $5::jsonb, $6::jsonb ' +
-			'FROM next_seq',
+			'FROM next_seq' +
+			(snapshot === undefined
+				? ''
+				: ' WHERE EXISTS (SELECT 1 FROM run_lock) RETURNING 1 AS inserted'),
 		[
 			params.runId,
 			params.event,
@@ -621,8 +660,22 @@ async function appendJournalEvent(params: {
 			params.operation.ref,
 			JSON.stringify(params.operation.operationKind),
 			JSON.stringify(params.record),
+			...(snapshot === undefined
+				? []
+				: [
+						snapshot.run.planDigest,
+						snapshot.run.targetContextDigest,
+						snapshot.run.databaseId,
+						snapshot.run.coreVersion,
+						snapshot.run.replayability,
+						snapshot.startedAtEpoch,
+					]),
 		],
 	);
+	if (snapshot !== undefined && result.rows.length === 0)
+		throw new Error(
+			`dbsp transition run ${params.runId} no longer matches the opened journal run and bound plan`,
+		);
 }
 
 /**
@@ -787,20 +840,70 @@ export function createPgTransitionRunPersister(
 	};
 }
 
-export async function appendIntentJournal(
+/** Open a persisted run on the executor that will append its intent before release. */
+export async function openPgTransitionJournalRun(
 	executor: TransitionJournalQueryable,
+	runId: string,
+): Promise<PgTransitionJournalRun> {
+	const result = await executor.query(
+		'SELECT r.run_id, r.plan_digest, r.target_context_digest, r.database_id, ' +
+			'r.core_version, r.replayability, r.started_at, ' +
+			'EXTRACT(EPOCH FROM r.started_at)::text AS started_at_epoch, ' +
+			'p.run_id AS plan_run_id, p.bound_run_id ' +
+			`FROM ${transitionRunTable()} r LEFT JOIN ${transitionRunPlanTable()} p ` +
+			'ON p.run_id = r.run_id WHERE r.run_id = $1',
+		[runId],
+	);
+	const row = result.rows[0];
+	if (!row) throw new Error('dbsp transition run metadata was not persisted');
+	if (row.plan_run_id == null)
+		throw new Error(
+			`dbsp transition run ${runId} has no persisted proven plan`,
+		);
+	if (row.bound_run_id !== runId)
+		throw new TransitionRunIdentityMismatchError();
+	const run = runMetadataFromRow(row);
+	const startedAtEpoch = row.started_at_epoch;
+	if (typeof startedAtEpoch !== 'string')
+		throw new Error('dbsp transition run row has an invalid start timestamp');
+	const handle = new PgTransitionJournalRun();
+	Object.freeze(handle);
+	journalRunSnapshots.set(handle, { executor, run, startedAtEpoch });
+	return handle;
+}
+
+export async function appendIntentJournal(
+	handle: PgTransitionJournalRun,
 	record: DurableIntentRecord,
 ): Promise<void> {
 	const run = requireRun(record);
-	await ensureRun(executor, run);
+	const snapshot = journalRunSnapshots.get(handle);
+	if (snapshot === undefined)
+		throw new Error('dbsp transition journal intent requires an opened run');
+	if (run.runId !== snapshot.run.runId)
+		throw new Error('durable transition journal intent run id mismatch');
+	assertJournalRunMetadata(snapshot.run, run);
 	await appendJournalEvent({
-		executor,
+		executor: snapshot.executor,
 		event: 'intent',
 		runId: run.runId,
 		stepId: record.stepId,
 		operation: record.operation,
 		record,
+		intentSnapshot: snapshot,
 	});
+}
+
+/** Write an intent from a PostgreSQL operation runtime's existing session. */
+export async function writePgTransitionIntent(
+	executor: TransitionJournalQueryable,
+	record: DurableIntentRecord,
+): Promise<void> {
+	const handle = await openPgTransitionJournalRun(
+		executor,
+		requireRun(record).runId,
+	);
+	await appendIntentJournal(handle, record);
 }
 
 export async function appendCompletionJournal(

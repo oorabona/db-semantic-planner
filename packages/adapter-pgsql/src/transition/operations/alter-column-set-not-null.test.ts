@@ -450,6 +450,21 @@ describe('AlterColumnSetNotNull operation runtime', () => {
 					if (sql.includes('dbsp_transition_journal_shape')) {
 						return { rows: [journalTableShape(String(params?.[1]))] };
 					}
+					if (sql.includes(' AS plan_run_id,')) {
+						return {
+							rows: [
+								{
+									...journalRunRow(run),
+									started_at_epoch: '0.000000',
+									plan_run_id: run.runId,
+									bound_run_id: run.runId,
+								},
+							],
+						};
+					}
+					if (sql.endsWith('RETURNING 1 AS inserted')) {
+						return { rows: [{ inserted: 1 }] };
+					}
 					if (sql.includes('FROM "dbsp_meta"."dbsp_transition_run_plan"')) {
 						return {
 							rows: [{ run_id: run.runId, bound_run_id: run.runId }],

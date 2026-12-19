@@ -13,6 +13,7 @@ import {
 	generateMigrationSQL,
 	type MigratePgOptions,
 	migratePg,
+	openPgTransitionJournalRun,
 	PG_LEDGER_SHAPE_VERSION,
 	type PgApplicationStepTx,
 	readPgLedgerAddressChain,
@@ -7521,7 +7522,8 @@ describe('PostgreSQL schema migration', () => {
 				};
 
 				await createPgTransitionRunPersister(pool).persist(run, plan);
-				await appendIntentJournal(pool, {
+				const journalRun = await openPgTransitionJournalRun(pool, runId);
+				await appendIntentJournal(journalRun, {
 					runId,
 					run,
 					stepId: plannedClaimKey,

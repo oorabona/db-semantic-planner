@@ -89,6 +89,8 @@ export {
 	appendTransitionAuthorization,
 	createPgTransitionRunPersister,
 	ensureTransitionJournal,
+	openPgTransitionJournalRun,
+	type PgTransitionJournalRun,
 	readTransitionJournal,
 	renderCreateDbspMetaSchemaSql,
 	renderCreateTransitionAuthorizationTableSql,

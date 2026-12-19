@@ -12,6 +12,10 @@ import {
 	DBSP_LEDGER_EVENT_TABLE,
 	DBSP_LEDGER_MARKER_TABLE,
 	DBSP_TRANSITION_JOURNAL_TABLE,
+	DBSP_TRANSITION_RUN_PLAN_TABLE,
+	DBSP_TRANSITION_RUN_TABLE,
+	openPgTransitionJournalRun,
+	type PgTransitionJournalRun,
 	readPgCatalogueIdentity,
 	readPgLedgerAddressChain,
 	readPgRemovalEffectsClosure,
@@ -31,16 +35,27 @@ import {
 	transitionPlanDigest,
 } from '@dbsp/core/internal';
 import type {
+	DurableIntentRecord,
 	LedgerAddress,
 	NormalizedManagedStep,
+	ProvenPlanShape,
 	ProvenPlanStep,
+	TransitionRunMetadata,
 } from '@dbsp/types';
 import type {
 	CascadeCoveredOutcomeClaimPlan,
 	LedgerReservationRow,
 } from '@dbsp/types/internal';
 import pg from 'pg';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import {
+	afterAll,
+	afterEach,
+	describe,
+	expect,
+	expectTypeOf,
+	it,
+	vi,
+} from 'vitest';
 import {
 	runApply,
 	runNoArgumentApply,
@@ -56,6 +71,7 @@ import { dropSchema, getTestPool } from './testkit/index.js';
 
 const schemas: string[] = [];
 const schemaFiles: string[] = [];
+const intentFixtureRunIds = new Set<string>();
 
 let afterIndexRemovalRecheck: (() => Promise<void>) | undefined;
 vi.mock('@dbsp/adapter-pgsql/internal', async (importOriginal) => {
@@ -129,6 +145,61 @@ async function fixture(): Promise<{
 		throw new Error('fixture could not initialize a current ledger lineage');
 	schemas.push(schema);
 	return { schema, database: await database() };
+}
+
+const intentPlan: ProvenPlanShape = {
+	observations: [],
+	claims: [],
+	assumptions: [],
+	preconditions: [],
+	segments: [],
+	steps: [],
+	postconditions: [],
+};
+const intentJournalTable = `dbsp_meta.${DBSP_TRANSITION_JOURNAL_TABLE}`;
+
+function persistedIntentFixture(databaseId: string) {
+	const run: TransitionRunMetadata = {
+		runId: `journal intent '${randomUUID()}`,
+		planDigest: transitionPlanDigest(intentPlan),
+		targetContextDigest: 'native-intent-fixture',
+		databaseId,
+		coreVersion: 'native-intent-fixture',
+		startedAt: '2026-12-19T00:00:00.123456Z',
+	};
+	const record: DurableIntentRecord = {
+		runId: run.runId,
+		run,
+		stepId: 'native-intent',
+		operation: {
+			ref: 'postgresql:native-intent-fixture',
+			operationKind: {
+				artifact: { id: semanticArtifactId('dbsp.e2e'), version: '1' },
+				name: 'NativeIntentFixture',
+			},
+			payload: {},
+		},
+		recordedAt: run.startedAt,
+	};
+	intentFixtureRunIds.add(run.runId);
+	return { run, record };
+}
+
+async function removeIntentFixtures(): Promise<void> {
+	if (intentFixtureRunIds.size === 0) return;
+	const pool = await getTestPool();
+	const ids = [...intentFixtureRunIds];
+	for (const table of [
+		DBSP_TRANSITION_JOURNAL_TABLE,
+		DBSP_TRANSITION_RUN_PLAN_TABLE,
+		DBSP_TRANSITION_RUN_TABLE,
+	]) {
+		await pool.query(
+			`DELETE FROM dbsp_meta.${table} WHERE run_id = ANY($1::text[])`,
+			[ids],
+		);
+	}
+	intentFixtureRunIds.clear();
 }
 
 function tableAddress(
@@ -357,13 +428,21 @@ async function expectSingleChildChain(
 }
 
 afterEach(async () => {
-	const schema = schemas.pop();
-	if (schema) await dropSchema(schema);
-	while (schemaFiles.length) await unlink(schemaFiles.pop()!).catch(() => {});
+	try {
+		await removeIntentFixtures();
+	} finally {
+		const schema = schemas.pop();
+		if (schema) await dropSchema(schema);
+		while (schemaFiles.length) await unlink(schemaFiles.pop()!).catch(() => {});
+	}
 });
 afterAll(async () => {
-	while (schemas.length) await dropSchema(schemas.pop()!);
-	while (schemaFiles.length) await unlink(schemaFiles.pop()!).catch(() => {});
+	try {
+		await removeIntentFixtures();
+	} finally {
+		while (schemas.length) await dropSchema(schemas.pop()!);
+		while (schemaFiles.length) await unlink(schemaFiles.pop()!).catch(() => {});
+	}
 });
 
 describe('unit 11 destructive generator authority (SC-46…52)', {
@@ -741,6 +820,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					};
 				}
 				let outcome: Awaited<ReturnType<typeof runNoArgumentApply>>;
+				let appliedRunId: string | undefined;
 				try {
 					outcome = await runNoArgumentApply(
 						{
@@ -751,6 +831,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 						},
 						async () => true,
 						async (runId, options) => {
+							appliedRunId = runId;
 							if (changed) {
 								await pool.query(
 									`ALTER INDEX ${qualified('aaa_full')} SET (fillfactor = 70)`,
@@ -782,6 +863,27 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					expect(await read()).toEqual(before);
 				} else {
 					expect(outcome.outcome).toBe('completed');
+					const attempt = await pool.query<{
+						seq: string;
+						step_id: string;
+						operation_ref: string;
+						execution_id: string;
+					}>(
+						`SELECT seq, step_id, operation_ref, record ->> 'executionId' AS execution_id
+						 FROM dbsp_meta.${DBSP_TRANSITION_JOURNAL_TABLE}
+						 WHERE run_id = $1 AND event = 'intent'`,
+						[appliedRunId],
+					);
+					expect(attempt.rows).toEqual([
+						{
+							seq: '1',
+							step_id: `dbsp.generator.attempt:${attempt.rows[0]?.execution_id}`,
+							operation_ref: 'dbsp.generator.attempt',
+							execution_id: expect.stringMatching(
+								/^dbsp\.generator\.execution\./,
+							),
+						},
+					]);
 					expect(contenderBlocked).toBe(true);
 					expect(await read()).toEqual({
 						automatic: before.automatic,
@@ -793,7 +895,12 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 							{ scope: 'schema', schema },
 							{ ...parent, kind: 'index', name: 'aaa_full', parent },
 						),
-					).resolves.toMatchObject({ terminalMember: { eventKind: 'absent' } });
+					).resolves.toMatchObject({
+						terminalMember: {
+							eventKind: 'absent',
+							executionId: attempt.rows[0]?.execution_id,
+						},
+					});
 				}
 			},
 		);
@@ -1389,6 +1496,286 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		expect(terminals.rows).toEqual([]);
 	});
 
+	it('writes a checked intent using the existing column grants', async () => {
+		const { database: databaseId } = await fixture();
+		const pool = await getTestPool();
+		const { run, record } = persistedIntentFixture(databaseId);
+		const roleName = `dbsp_intent_${randomUUID().replaceAll('-', '')}`;
+		const role = quote(roleName);
+		await createPgTransitionRunPersister(pool).persist(run, intentPlan);
+		const reader = await pool.connect();
+		const trace = vi.spyOn(pool, 'query');
+		try {
+			const handle: PgTransitionJournalRun = await openPgTransitionJournalRun(
+				pool,
+				run.runId,
+			);
+			expectTypeOf(() => {
+				// @ts-expect-error The public appender requires a handle, including in its overloads.
+				void appendIntentJournal(pool, record);
+				// @ts-expect-error A spread copy cannot be passed to any append overload.
+				void appendIntentJournal({ ...handle }, record);
+			}).toBeFunction();
+			await appendIntentJournal(handle, record);
+			expect(trace.mock.calls.length).toBeLessThanOrEqual(3);
+			await expect(
+				reader.query(
+					`SELECT j.event, j.seq, p.bound_run_id
+				 FROM ${intentJournalTable} j
+				 JOIN dbsp_meta.dbsp_transition_run_plan p USING (run_id)
+				 WHERE run_id = $1`,
+					[run.runId],
+				),
+			).resolves.toMatchObject({
+				rows: [{ event: 'intent', seq: '1', bound_run_id: run.runId }],
+			});
+		} finally {
+			trace.mockRestore();
+			reader.release();
+		}
+		const restricted = await pool.connect();
+		let createdRole = false;
+		try {
+			await pool.query(`CREATE ROLE ${role} NOLOGIN`);
+			createdRole = true;
+			await pool.query(`
+				GRANT USAGE ON SCHEMA dbsp_meta TO ${role};
+				GRANT SELECT (run_id, plan_digest, target_context_digest, database_id, core_version, replayability, started_at),
+					UPDATE (run_id) ON dbsp_meta.dbsp_transition_run TO ${role};
+				GRANT SELECT (run_id, bound_run_id) ON dbsp_meta.dbsp_transition_run_plan TO ${role};
+				GRANT SELECT (run_id, seq), INSERT ON ${intentJournalTable} TO ${role};
+			`);
+			await restricted.query(`SET ROLE ${role}`);
+			const handle = await openPgTransitionJournalRun(restricted, run.runId);
+			await restricted.query('BEGIN');
+			try {
+				await restricted.query(
+					"SET LOCAL DateStyle TO 'SQL, DMY'; SET LOCAL TIME ZONE 'Pacific/Auckland'",
+				);
+				await appendIntentJournal(handle, record);
+				await restricted.query('COMMIT');
+			} catch (error) {
+				await restricted.query('ROLLBACK');
+				throw error;
+			}
+			await expect(
+				pool.query(
+					`SELECT j.event, j.seq, p.bound_run_id
+				 FROM ${intentJournalTable} j
+				 JOIN dbsp_meta.dbsp_transition_run_plan p USING (run_id)
+				 WHERE run_id = $1 ORDER BY seq`,
+					[run.runId],
+				),
+			).resolves.toMatchObject({
+				rows: [
+					{ event: 'intent', seq: '1', bound_run_id: run.runId },
+					{ event: 'intent', seq: '2', bound_run_id: run.runId },
+				],
+			});
+			await restricted.query('RESET ROLE');
+			await restricted.query('BEGIN');
+			try {
+				await restricted.query(`
+					ALTER TABLE ${intentJournalTable} ENABLE ROW LEVEL SECURITY;
+					CREATE POLICY ${quote(`${roleName}_visible`)} ON ${intentJournalTable}
+						FOR SELECT TO ${role} USING (seq < 3);
+					CREATE POLICY ${quote(`${roleName}_append`)} ON ${intentJournalTable}
+						FOR INSERT TO ${role} WITH CHECK (true);
+				`);
+				await restricted.query(`SET LOCAL ROLE ${role}`);
+				await appendIntentJournal(handle, record);
+				await expect(
+					restricted.query(
+						`SELECT seq FROM ${intentJournalTable} WHERE run_id = $1 ORDER BY seq`,
+						[run.runId],
+					),
+				).resolves.toMatchObject({ rows: [{ seq: '1' }, { seq: '2' }] });
+				await restricted.query('RESET ROLE');
+				await expect(
+					restricted.query(
+						`SELECT seq FROM ${intentJournalTable} WHERE run_id = $1 ORDER BY seq`,
+						[run.runId],
+					),
+				).resolves.toMatchObject({
+					rows: [{ seq: '1' }, { seq: '2' }, { seq: '3' }],
+				});
+			} finally {
+				await restricted.query('ROLLBACK');
+			}
+		} finally {
+			try {
+				await restricted.query('RESET ROLE');
+				if (createdRole)
+					await restricted.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+			} finally {
+				restricted.release();
+			}
+		}
+	});
+
+	it('reuses the same checked intent handle after an identical replay', async () => {
+		const { database: databaseId } = await fixture();
+		const pool = await getTestPool();
+		const { run, record } = persistedIntentFixture(databaseId);
+		const readEvents = (executor: Pick<typeof pool, 'query'>) =>
+			executor.query(
+				`SELECT event, seq FROM ${intentJournalTable} WHERE run_id = $1`,
+				[run.runId],
+			);
+		const client = await pool.connect();
+		try {
+			await client.query('BEGIN');
+			await createPgTransitionRunPersister(client).persist(run, intentPlan);
+			const handle = await openPgTransitionJournalRun(client, run.runId);
+			await appendIntentJournal(handle, record);
+			await expect(readEvents(client)).resolves.toMatchObject({
+				rows: [{ event: 'intent', seq: '1' }],
+			});
+			await client.query('ROLLBACK');
+			await expect(readEvents(pool)).resolves.toMatchObject({ rows: [] });
+			await expect(appendIntentJournal(handle, record)).rejects.toThrow(
+				`dbsp transition run ${run.runId} no longer matches the opened journal run and bound plan`,
+			);
+			await expect(
+				openPgTransitionJournalRun(client, run.runId),
+			).rejects.toThrow('dbsp transition run metadata was not persisted');
+			await createPgTransitionRunPersister(pool).persist(run, intentPlan);
+			await appendIntentJournal(handle, record);
+			await expect(readEvents(pool)).resolves.toMatchObject({
+				rows: [{ event: 'intent', seq: '1' }],
+			});
+		} finally {
+			await client.query('ROLLBACK').finally(() => client.release());
+		}
+	});
+
+	it.each([
+		{ name: 'context', change: { targetContextDigest: 'replacement-context' } },
+		{ name: 'database', change: { databaseId: 'replacement-database' } },
+		{ name: 'core version', change: { coreVersion: 'replacement-version' } },
+		{
+			name: 'replayability',
+			change: { replayability: 'non-replayable-generator-removal' as const },
+		},
+		{
+			name: 'start microseconds',
+			change: { startedAt: '2026-12-19T00:00:00.123457Z' },
+		},
+		{
+			name: 'plan digest',
+			replacementPlan: {
+				...intentPlan,
+				segments: [
+					{
+						segmentId: 'replacement',
+						stepIds: [],
+						transaction: 'joins-current' as const,
+						commitBoundaryBefore: false,
+						commitBoundaryAfter: false,
+					},
+				],
+			},
+		},
+		{ name: 'plan deletion', planChange: 'delete' },
+		{ name: 'plan rebinding', planChange: 'rebind' },
+	])(
+		'refuses an intent when $name changes before the writing statement',
+		async (scenario) => {
+			const { database: databaseId } = await fixture();
+			const pool = await getTestPool();
+			const { run, record } = persistedIntentFixture(databaseId);
+			const client = await pool.connect();
+			const persister = createPgTransitionRunPersister(pool);
+			const queried: string[] = [];
+			let interrupted = false;
+			try {
+				if (scenario.planChange === undefined) {
+					await client.query('BEGIN');
+					await createPgTransitionRunPersister(client).persist(run, intentPlan);
+				} else {
+					await persister.persist(run, intentPlan);
+				}
+				const executor = {
+					async query(sql: string, parameters: readonly unknown[] = []) {
+						queried.push(sql);
+						if (
+							sql.includes(
+								`INSERT INTO "dbsp_meta"."${DBSP_TRANSITION_JOURNAL_TABLE}"`,
+							)
+						) {
+							interrupted = true;
+							if (scenario.planChange !== undefined) {
+								const change =
+									scenario.planChange === 'delete'
+										? 'DELETE FROM dbsp_meta.dbsp_transition_run_plan WHERE run_id = $1'
+										: "UPDATE dbsp_meta.dbsp_transition_run_plan SET bound_run_id = 'replacement-binding' WHERE run_id = $1";
+								const result = await pool.query(change, [run.runId]);
+								expect(result.rowCount).toBe(1);
+							} else {
+								await client.query('ROLLBACK');
+								const plan = scenario.replacementPlan ?? intentPlan;
+								await persister.persist(
+									{
+										...run,
+										...scenario.change,
+										planDigest: transitionPlanDigest(plan),
+									},
+									plan,
+								);
+							}
+						}
+						return client.query(sql, [...parameters]);
+					},
+				};
+				const handle = await openPgTransitionJournalRun(executor, run.runId);
+				const refusal: unknown = await appendIntentJournal(
+					handle,
+					record,
+				).catch((error: unknown) => error);
+				expect(refusal).toHaveProperty(
+					'message',
+					`dbsp transition run ${run.runId} no longer matches the opened journal run and bound plan`,
+				);
+				expect(Object.getPrototypeOf(refusal)).toBe(Error.prototype);
+				expect(interrupted).toBe(true);
+				expect(queried.length).toBeLessThanOrEqual(3);
+				await expect(
+					pool.query(
+						`SELECT event FROM ${intentJournalTable} WHERE run_id = $1`,
+						[run.runId],
+					),
+				).resolves.toMatchObject({ rows: [] });
+				if (scenario.name === 'context') {
+					const current = {
+						...run,
+						targetContextDigest: 'replacement-context',
+					};
+					const replacementRecord = { ...record, run: current };
+					const countBefore = queried.length;
+					await expect(
+						appendIntentJournal(handle, replacementRecord),
+					).rejects.toThrow('already exists with different metadata');
+					expect(queried).toHaveLength(countBefore);
+					const fresh = await openPgTransitionJournalRun(pool, run.runId);
+					await appendIntentJournal(fresh, replacementRecord);
+					await expect(
+						pool.query(
+							`SELECT event, seq, record -> 'run' ->> 'targetContextDigest' AS context
+							 FROM ${intentJournalTable} WHERE run_id = $1`,
+							[run.runId],
+						),
+					).resolves.toMatchObject({
+						rows: [
+							{ event: 'intent', seq: '1', context: 'replacement-context' },
+						],
+					});
+				}
+			} finally {
+				await client.query('ROLLBACK').finally(() => client.release());
+			}
+		},
+	);
+
 	it('SC-68 / OBL-GEN-ATTEMPT1 mutation: killing a generator after its durable reservation leaves both recorded retries discoverable by run id', async () => {
 		const { schema, database: databaseId } = await fixture();
 		const pool = await getTestPool();
@@ -1426,8 +1813,9 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		const plannedClaimKey = step.plannedClaimKeys[0]!;
 		const executionId = `dbsp.generator.execution.${randomUUID()}`;
 		const retryExecutionId = `dbsp.generator.execution.${randomUUID()}`;
+		const journalRun = await openPgTransitionJournalRun(pool, runId);
 		for (const recordedExecutionId of [executionId, retryExecutionId])
-			await appendIntentJournal(pool, {
+			await appendIntentJournal(journalRun, {
 				run,
 				runId,
 				executionId: recordedExecutionId,

@@ -8,6 +8,7 @@ import {
 	createPgTransitionLessor,
 	escapeDiagnosticText,
 	executionIdsForRun,
+	openPgTransitionJournalRun,
 	readPgLedgerAddressChain,
 	readPgLedgerReservationsForExecution,
 	readTransitionJournal,
@@ -1418,7 +1419,11 @@ async function runApplyInternal(
 							const journalLease =
 								await acquireExclusiveTransitionLease(target);
 							try {
-								await appendIntentJournal(journalLease.session, {
+								const journalRun = await openPgTransitionJournalRun(
+									journalLease.session,
+									current.run.runId,
+								);
+								await appendIntentJournal(journalRun, {
 									runId: current.run.runId,
 									run: current.run,
 									executionId,
