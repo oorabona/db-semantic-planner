@@ -383,6 +383,7 @@ export {
 	type AllColumns,
 	type ColumnRef,
 	type InferColumnTypes,
+	type InferColumnValue,
 	type InferTableRow,
 	// Type guards
 	isAliasedColumn,

@@ -27,8 +27,14 @@ import {
 import { distinct, eq, gt, rowNumber, sql, wSum } from '../filters.js';
 import { createOrm } from '../orm.js';
 import type { QueryBuilder } from '../query-builder-types.js';
-import { ref, schema } from '../schema.js';
+import {
+	type InferredRangeValue,
+	type JsonValue,
+	ref,
+	schema,
+} from '../schema.js';
 import { outerRef, subquery } from '../subquery-builder.js';
+import type { InferColumnValue, InferTableRow } from '../table-ref.js';
 
 const db = schema({
 	users: {
@@ -80,6 +86,53 @@ it('types SQL statements and omits the legacy method on all ORM handles', () => 
 function skipRuntimeTypeCanaries(): boolean {
 	return (import.meta as { vitest?: unknown }).vitest === undefined;
 }
+
+describe('InferColumnValue', () => {
+	const typed = schema({
+		items: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'string',
+			note: { type: 'string', nullable: true },
+			meta: 'jsonb',
+			span: 'int4range',
+		},
+	});
+	const typedOrm = createOrm({ schema: typed, adapter });
+
+	it('infers the value type of plain, nullable, json and range columns', () => {
+		const items = typed.tables.items;
+		expectTypeOf<InferColumnValue<typeof items.name>>().toEqualTypeOf<string>();
+		expectTypeOf<InferColumnValue<typeof items.id>>().toEqualTypeOf<number>();
+		expectTypeOf<InferColumnValue<typeof items.note>>().toEqualTypeOf<
+			string | null
+		>();
+		expectTypeOf<InferColumnValue<typeof items.meta>>().toEqualTypeOf<
+			InferTableRow<typeof items>['meta']
+		>();
+		expectTypeOf<InferColumnValue<typeof items.span>>().toEqualTypeOf<
+			InferTableRow<typeof items>['span']
+		>();
+	});
+
+	it('infers the same types through orm.tables', () => {
+		const items = typedOrm.tables.items;
+		expectTypeOf<InferColumnValue<typeof items.name>>().toEqualTypeOf<string>();
+		expectTypeOf<InferColumnValue<typeof items.note>>().toEqualTypeOf<
+			string | null
+		>();
+		expectTypeOf<
+			InferColumnValue<typeof items.meta>
+		>().toEqualTypeOf<JsonValue>();
+		expectTypeOf<InferColumnValue<typeof items.span>>().toEqualTypeOf<
+			InferredRangeValue<number>
+		>();
+	});
+
+	it('is never for a non-ColumnRef', () => {
+		expectTypeOf<InferColumnValue<string>>().toBeNever();
+		expectTypeOf<InferColumnValue<{ _type: string }>>().toBeNever();
+	});
+});
 
 describe('DX-040-SURFACE: orm.tables', () => {
 	it('SC-01: orm.tables returns table ref objects', () => {

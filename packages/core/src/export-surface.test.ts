@@ -42,6 +42,7 @@ const rootTypeAdditions = [
 	'ManyToManyOptions',
 	'ManyToManyDefinition',
 	'ReferenceLeaf',
+	'InferColumnValue',
 	'SetOperationOrderBySpec',
 ];
 const internalAdditions = [
