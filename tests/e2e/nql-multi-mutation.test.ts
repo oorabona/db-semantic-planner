@@ -7,7 +7,7 @@
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import { createHookManager, createOrm, eq } from '@dbsp/core';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
 	blogSchema,
 	closeTestDb,
@@ -551,6 +551,7 @@ b | select published, n`.all();
 		hooks: ReturnType<typeof createHookManager>,
 		// Receives 'sql:select' for each read statement, beside the hook events.
 		trace?: string[],
+		compileTrace?: string[],
 	) => {
 		const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 		const statements: string[] = [];
@@ -577,14 +578,40 @@ b | select published, n`.all();
 				return query(...args);
 			};
 		});
-		const orm = createOrm({
-			schema: blogSchema,
-			adapter: createPgAdapter(pool, {
-				model: blogSchema.model,
-				dbCasing: 'snake_case',
-			}),
-			hooks,
-		}).withSchema(SCHEMA);
+		const adapter = createPgAdapter(pool, {
+			model: blogSchema.model,
+			dbCasing: 'snake_case',
+		});
+		if (compileTrace !== undefined) {
+			const withSchema = adapter.withSchema.bind(adapter);
+			vi.spyOn(adapter, 'withSchema').mockImplementation((schemaName) => {
+				const scoped = withSchema(schemaName);
+				if (scoped.transaction === undefined)
+					throw new Error('Expected a transactional adapter');
+				const transaction = scoped.transaction.bind(scoped);
+				vi.spyOn(scoped, 'transaction').mockImplementation((run, options) =>
+					transaction(async (tx) => {
+						const compile = tx.compile.bind(tx);
+						const compilation = vi
+							.spyOn(tx, 'compile')
+							.mockImplementation((plan, compileOptions) => {
+								if ('query' in plan && plan.query !== undefined)
+									compileTrace.push(`compile:${plan.query.from}`);
+								return compile(plan, compileOptions);
+							});
+						try {
+							return await run(tx);
+						} finally {
+							compilation.mockRestore();
+						}
+					}, options),
+				);
+				return scoped;
+			});
+		}
+		const orm = createOrm({ schema: blogSchema, adapter, hooks }).withSchema(
+			SCHEMA,
+		);
 		return { orm, pool, statements };
 	};
 	const eventHooks = (events: string[]) =>
@@ -765,26 +792,82 @@ b | select title`.all(),
 		}
 	});
 
-	it('ignores a changed program read step', async () => {
-		// The same program with and without a narrowing hook sends the same
-		// statements: the hook's change to a read step is ignored.
+	it('refuses changed program read steps and rolls back earlier writes', async () => {
 		const program = (orm: ReturnType<typeof recordedOrm>['orm'], id: number) =>
 			orm.nql`insert into posts set id = ${id}, title = ${'kept'}, content = ${'hooks fixture'}, authorId = ${1}, published = ${false} | select id, title | bind m
 m | select title | bind b
 update posts set title = ${'updated'} where id = ${id} | select id | bind changed
 b | select title`.all();
-		const narrowingCalls: string[] = [];
-		const narrowed = recordedOrm(
-			createHookManager().beforeQuery((ctx) => {
-				narrowingCalls.push(ctx.table);
-				return {
-					...ctx,
-					intent: { ...ctx.intent, where: eq('title', 'other') },
-				};
-			}),
-		);
+
+		for (const [failAt, id] of [
+			['m', 98520],
+			['b', 98523],
+		] as const) {
+			const events: string[] = [];
+			const narrowed = recordedOrm(
+				createHookManager()
+					.beforeQuery((ctx) => {
+						events.push(`before:${ctx.table}`);
+						if (ctx.table === failAt)
+							return {
+								...ctx,
+								intent: { ...ctx.intent, where: eq('title', 'other') },
+							};
+						return ctx;
+					})
+					.beforeQuery((ctx) => {
+						events.push(`next:${ctx.table}`);
+					})
+					.observeAfterQuery((ctx) => {
+						events.push(`observe:${ctx.table}`);
+					})
+					.afterQuery((ctx, rows) => {
+						events.push(`after:${ctx.table}`);
+						return rows;
+					})
+					.onError((ctx) => {
+						events.push(`error:${ctx.table}:${ctx.phase}:${ctx.inTransaction}`);
+						return ctx.error;
+					}),
+				events,
+				events,
+			);
+			try {
+				await expect(program(narrowed.orm, id)).rejects.toHaveProperty(
+					'message',
+					'beforeQuery cannot replace intent on a fixed NQL program read step. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.',
+				);
+				expect(events).toEqual([
+					...(failAt === 'b'
+						? [
+								'before:m',
+								'next:m',
+								'compile:m',
+								'sql:select',
+								'observe:m',
+								'after:m',
+							]
+						: []),
+					`before:${failAt}`,
+					`error:${failAt}:beforeQuery:true`,
+				]);
+				const insert = narrowed.statements.findIndex((text) =>
+					/^\s*INSERT\b/i.test(text),
+				);
+				const rollback = narrowed.statements.findIndex((text) =>
+					/^\s*ROLLBACK\s*;?\s*$/i.test(text),
+				);
+				expect(insert).toBeGreaterThanOrEqual(0);
+				expect(rollback).toBeGreaterThan(insert);
+				expect(
+					narrowed.statements.some((text) => /^\s*UPDATE\b/i.test(text)),
+				).toBe(failAt === 'b');
+			} finally {
+				await narrowed.pool.end();
+			}
+		}
+
 		const unhooked = recordedOrm(createHookManager());
-		// A guarded hook returning nothing on a fixed read lets every step run.
 		const guarded = recordedOrm(
 			createHookManager().beforeQuery((ctx) =>
 				ctx.fixed
@@ -793,21 +876,18 @@ b | select title`.all();
 			),
 		);
 		try {
-			expect(await program(narrowed.orm, 98520)).toEqual([{ title: 'kept' }]);
 			expect(await program(unhooked.orm, 98521)).toEqual([{ title: 'kept' }]);
 			expect(await program(guarded.orm, 98522)).toEqual([{ title: 'kept' }]);
-			expect(narrowingCalls).toEqual(['m', 'b']);
-			expect(narrowed.statements).toEqual(unhooked.statements);
 			expect(guarded.statements).toEqual(unhooked.statements);
 			const persisted = await sql<{ id: number; title: string }>`
-				SELECT id, title FROM ${sql.ref(SCHEMA)}.posts WHERE id IN (98520, 98521) ORDER BY id
+				SELECT id, title FROM ${sql.ref(SCHEMA)}.posts
+				WHERE id IN (98520, 98521, 98522, 98523) ORDER BY id
 			`.execute(await getTestPool());
 			expect(persisted.rows).toEqual([
-				{ id: 98520, title: 'updated' },
 				{ id: 98521, title: 'updated' },
+				{ id: 98522, title: 'updated' },
 			]);
 		} finally {
-			await narrowed.pool.end();
 			await unhooked.pool.end();
 			await guarded.pool.end();
 		}
