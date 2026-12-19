@@ -52,12 +52,14 @@ const testSchema = schema({
 	},
 });
 
-// Cast to OrmInstanceInternal to access string-based mutation methods used in error tests.
-// These are @internal APIs — external consumers use the typed entry points (into/modify/etc).
-const orm = createOrm({
+const typedOrm = createOrm({
 	adapter: createMockAdapter(),
 	schema: testSchema,
-}) as unknown as OrmInstanceInternal;
+});
+
+// Cast to OrmInstanceInternal to access string-based mutation methods used in error tests.
+// These are @internal APIs — external consumers use the typed entry points (into/modify/etc).
+const orm = typedOrm as unknown as OrmInstanceInternal;
 
 describe('returning matchInput adapter requirements', () => {
 	function setup(supportsMatchInput: boolean, withMeta: boolean) {
@@ -565,7 +567,9 @@ describe('mutation values (ADR 0011 delivery 4)', () => {
 				.doUpdate({ name: union() }),
 		).toThrow(notASubquery('upsert'));
 		const relation = () =>
-			orm.update('posts').set({ title: orm.tables.posts?.author.id as never });
+			orm
+				.update('posts')
+				.set({ title: typedOrm.tables.posts.author.id as never });
 		expect(relation).toThrow(NotYetSupportedError);
 		expect(relation).toThrow(
 			'a relation-reached ColumnRef in a mutation value is not supported yet (#1052).',

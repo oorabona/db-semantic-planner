@@ -9,6 +9,18 @@
  */
 
 import { describe, expect, expectTypeOf, it } from 'vitest';
+import { eq, some } from './filters.js';
+import { createOrm, type SimplifiedOrmOptions } from './orm.js';
+import type { OrmOf } from './orm-instance-types.js';
+import {
+	manyToMany,
+	type RefOptions,
+	ref,
+	type Schema,
+	type SchemaOptions,
+	schema,
+} from './schema.js';
+import type { TableDDL } from './table-ddl-types.js';
 import {
 	type AliasedColumn,
 	type AllColumns,
@@ -29,6 +41,448 @@ import {
 	type TableRef,
 } from './table-ref.js';
 import { createColumnRef } from './table-ref-factory.js';
+import { createMockAdapter } from './test-utils.js';
+
+describe('reference naming evidence', () => {
+	it('infers the default local name when ref options are omitted', () => {
+		const declared = schema({
+			users: { id: 'integer', name: 'text' },
+			posts: { id: 'integer', authorId: ref('users') },
+		});
+		const author = declared.tables.posts.author;
+
+		expectTypeOf(author.name).toEqualTypeOf<
+			ColumnRef<'users', 'name', string, string>
+		>();
+		expect(author[RELATION_META]).toEqual({
+			target: 'users',
+			type: 'belongsTo',
+		});
+	});
+
+	it('preserves guarded access for an alias in widened optional ref options', () => {
+		const options: RefOptions = { as: 'writer' };
+		const declared = schema({
+			users: { id: 'integer', name: 'text' },
+			posts: { id: 'integer', authorId: ref('users', options) },
+		});
+		const orm = createOrm({ schema: declared, adapter: createMockAdapter() });
+
+		const schemaName = declared.tables.posts.writer?.name;
+		const ormName = orm.tables.posts.writer?.name;
+		expectTypeOf(schemaName).toEqualTypeOf<
+			ColumnRef<'users', 'name', string, string> | undefined
+		>();
+		expectTypeOf(ormName).toEqualTypeOf<
+			ColumnRef<'users', 'name', string, string> | undefined
+		>();
+		expect(schemaName?.[COLUMN_META]).toBe('name');
+		expect(ormName?.[COLUMN_META]).toBe('name');
+	});
+
+	it('keeps the existing access to the chosen member of a union alias', () => {
+		const chooseAlias = (): 'author' | 'editor' => 'editor';
+		const declared = schema({
+			users: { id: 'integer', name: 'text' },
+			posts: { id: 'integer', authorId: ref('users', { as: chooseAlias() }) },
+		});
+		const orm = createOrm({ schema: declared, adapter: createMockAdapter() });
+
+		expect(declared.tables.posts.editor.name[COLUMN_META]).toBe('name');
+		expect(orm.tables.posts.editor.name[COLUMN_META]).toBe('name');
+	});
+});
+
+describe('schema-backed ORM TableRefs', () => {
+	const definition = {
+		people: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'text',
+			balance: 'decimal',
+		},
+		items: {
+			id: { type: 'integer', primaryKey: true },
+			left_id: ref('people', {
+				name: 'items_left_fk',
+				unique: true,
+				as: 'leftOwner',
+				inverse: 'leftItems',
+			}),
+			right_id: 'integer',
+		},
+	} as const;
+	const adapter = createMockAdapter();
+	const declared = schema(definition);
+	const orm = createOrm({ schema: declared, adapter });
+
+	it('requires the requested column to be declared (#1315)', () => {
+		expectTypeOf(orm.tables.people.name).toEqualTypeOf<
+			ColumnRef<'people', 'name', string, string>
+		>();
+		// @ts-expect-error #1315: there is no nmae column.
+		expect(orm.tables.people.nmae).toBeUndefined();
+	});
+
+	it('requires the requested relation to be declared (#621)', () => {
+		expect(orm.tables.people.leftItems[RELATION_META]).toEqual({
+			target: 'items',
+			type: 'hasOne',
+		});
+		// @ts-expect-error #621: there is no leftItmes relation.
+		expect(orm.tables.people.leftItmes).toBeUndefined();
+	});
+
+	it('retains the declared table refs in ORM annotations and scoped callbacks', () => {
+		const scoped = orm.withSchema('tenant').withoutDefaultFilters();
+		const suppressed = createOrm({
+			schema: declared,
+			adapter,
+			suppressDxWarnings: true,
+		});
+		type TransactionOrm = Parameters<
+			Parameters<typeof scoped.transaction>[0]
+		>[0];
+		type PinnedOrm = Parameters<
+			Parameters<typeof scoped.withPinnedConnection>[0]
+		>[0];
+		expectTypeOf(scoped.tables).toEqualTypeOf<typeof orm.tables>();
+		expectTypeOf(suppressed.tables).toEqualTypeOf<typeof orm.tables>();
+		expect(suppressed.tables.people.leftItems[RELATION_META]).toEqual(
+			orm.tables.people.leftItems[RELATION_META],
+		);
+		expectTypeOf<OrmOf<typeof declared>['tables']>().toEqualTypeOf<
+			typeof orm.tables
+		>();
+		expectTypeOf<TransactionOrm['tables']>().toEqualTypeOf<typeof orm.tables>();
+		expectTypeOf<PinnedOrm['tables']>().toEqualTypeOf<typeof orm.tables>();
+
+		const optional: SimplifiedOrmOptions<typeof definition> = {
+			schema: declared,
+			adapter,
+		};
+		const optionalOrm = createOrm(optional);
+		const modelOrm = createOrm<typeof definition>({
+			model: declared.model,
+			adapter,
+		});
+		// @ts-expect-error The schema on the options type is optional.
+		void optionalOrm.tables.people.leftItems;
+		// @ts-expect-error The row annotation alone does not declare relations.
+		void modelOrm.tables.people.leftItems;
+
+		const erased: Schema<typeof definition> = declared;
+		const erasedOrm = createOrm({ schema: erased, adapter });
+		const rowHint: OrmOf<typeof definition> = createOrm({
+			model: declared.model,
+			adapter,
+		});
+		expectTypeOf<undefined>().toExtend<typeof erasedOrm.tables.people.items>();
+		expectTypeOf<undefined>().toExtend<typeof rowHint.tables.people.items>();
+	});
+
+	it('keeps canonical relation types when another foreign key removes a shortcut', () => {
+		const constrained = schema(definition, {
+			items: {
+				foreignKeys: [
+					ref('people', {
+						name: 'items_right_fk',
+						as: 'rightOwner',
+						inverse: 'rightItems',
+						columns: ['right_id'],
+						references: ['id'],
+					}),
+				],
+			},
+		});
+		const constrainedOrm = createOrm({ schema: constrained, adapter });
+
+		expectTypeOf(
+			declared.tables.people.items[RELATION_META].type,
+		).toEqualTypeOf<'hasOne'>();
+		expectTypeOf(
+			orm.tables.people.items[RELATION_META].type,
+		).toEqualTypeOf<'hasOne'>();
+		expect(declared.tables.people.items[RELATION_META].type).toBe('hasOne');
+		expect(orm.tables.people.items[RELATION_META].type).toBe('hasOne');
+		expectTypeOf<undefined>().toExtend<
+			typeof constrained.tables.people.items
+		>();
+		expectTypeOf<undefined>().toExtend<
+			typeof constrainedOrm.tables.people.items
+		>();
+		expectTypeOf<typeof constrained>().not.toExtend<typeof declared>();
+		expectTypeOf<typeof constrainedOrm>().not.toExtend<typeof orm>();
+		expect(constrained.tables.people.items).toBeUndefined();
+		expect(constrainedOrm.tables.people.items).toBeUndefined();
+		expectTypeOf(
+			constrained.tables.people.leftItems[RELATION_META].type,
+		).toEqualTypeOf<'hasOne'>();
+		expectTypeOf(
+			constrainedOrm.tables.people.leftItems[RELATION_META].type,
+		).toEqualTypeOf<'hasOne'>();
+	});
+
+	it('allows dynamic shortcut presence and kind when supplied options hide relations', () => {
+		const junction = {
+			...definition,
+			links: {
+				person_id: ref('people', { isPrimaryKey: true }),
+				item_id: ref('items', { isPrimaryKey: true }),
+			},
+		} as const;
+		const options = {
+			defaultPkColumnName: 'id',
+			relations: {
+				people: {
+					relatedItems: manyToMany('items', {
+						through: 'links',
+						sourceForeignKey: ['person_id'],
+						targetForeignKey: ['item_id'],
+						inverse: 'relatedPeople',
+					}),
+				},
+			},
+		};
+		const erased: Pick<SchemaOptions, 'defaultPkColumnName'> = options;
+		const hidden = schema(junction, undefined, erased);
+		const hiddenOrm = createOrm({ schema: hidden, adapter });
+		const shortcut = hiddenOrm.tables.people.items;
+
+		expectTypeOf<undefined>().toExtend<typeof shortcut>();
+		expectTypeOf<
+			NonNullable<typeof shortcut>[typeof RELATION_META]['type']
+		>().toEqualTypeOf<RelationType>();
+		expect(shortcut?.[RELATION_META].type).toBe('hasMany');
+		expect(hidden.tables.people.items?.[RELATION_META].type).toBe('hasMany');
+		expectTypeOf(
+			hiddenOrm.tables.people.leftItems[RELATION_META].type,
+		).toEqualTypeOf<'hasOne'>();
+		expect(hiddenOrm.tables.people.leftItems[RELATION_META].type).toBe(
+			'hasOne',
+		);
+	});
+
+	it('keeps a number operand and a string read for related decimal columns', () => {
+		const { items } = orm.tables;
+		expectTypeOf(items.leftOwner.balance).toEqualTypeOf<
+			ColumnRef<'people', 'balance', string, number>
+		>();
+		void eq(items.leftOwner.balance, 12);
+		const filtered = some(items.leftOwner, (owner) => {
+			expectTypeOf(owner.balance).toEqualTypeOf<
+				ColumnRef<'people', 'balance', string, number>
+			>();
+			return eq(owner.balance, 12);
+		});
+		expect(filtered.kind).toBe('relationFilter');
+	});
+
+	it('distinguishes the default shortcut from the canonical inverse kind', () => {
+		const unnamed = schema({
+			people: { id: 'integer' },
+			item: { id: 'integer', owner_id: ref('people', { unique: true }) },
+		});
+		const explicit = schema({
+			people: { id: 'integer' },
+			item: {
+				id: 'integer',
+				owner_id: ref('people', { unique: true, inverse: 'item' }),
+			},
+		});
+
+		expectTypeOf(
+			unnamed.tables.people.owner_item[RELATION_META].type,
+		).toEqualTypeOf<'hasOne'>();
+		expectTypeOf(
+			unnamed.tables.people.item[RELATION_META].type,
+		).toEqualTypeOf<'hasMany'>();
+		expectTypeOf(
+			explicit.tables.people.item[RELATION_META].type,
+		).toEqualTypeOf<'hasOne'>();
+		expect(unnamed.tables.people.owner_item[RELATION_META].type).toBe('hasOne');
+		expect(unnamed.tables.people.item[RELATION_META].type).toBe('hasMany');
+		expect(explicit.tables.people.item[RELATION_META].type).toBe('hasOne');
+		// @ts-expect-error The default inverse and shortcut never pluralize item.
+		expect(unnamed.tables.people.items).toBeUndefined();
+	});
+
+	it('keeps the existing shortcut kind with mixed named and unnamed foreign keys', () => {
+		const mixed = schema({
+			people: { id: 'integer' },
+			items: {
+				id: 'integer',
+				left_id: ref('people', {
+					name: 'items_left_fk',
+					as: 'left',
+					inverse: 'leftItems',
+					unique: true,
+				}),
+				right_id: ref('people', { as: 'right' }),
+			},
+		});
+		const { people } = createOrm({ schema: mixed, adapter }).tables;
+
+		expectTypeOf(
+			people.leftItems[RELATION_META].type,
+		).toEqualTypeOf<'hasOne'>();
+		expectTypeOf(
+			people.right_items[RELATION_META].type,
+		).toEqualTypeOf<'hasMany'>();
+		expectTypeOf(people.items[RELATION_META].type).toEqualTypeOf<'hasMany'>();
+		expect(people.leftItems[RELATION_META].type).toBe('hasOne');
+		expect(people.right_items[RELATION_META].type).toBe('hasMany');
+		expect(people.items[RELATION_META].type).toBe('hasMany');
+	});
+
+	it('widens canonical inverse kinds when uniqueness or primary key flags are widened', () => {
+		const enabled = (): boolean => true;
+		const declaredFlags = schema({
+			people: { id: 'integer' },
+			cards: {
+				id: 'integer',
+				person_id: ref('people', { inverse: 'cards', unique: enabled() }),
+			},
+			details: {
+				person_id: ref('people', {
+					inverse: 'details',
+					isPrimaryKey: enabled(),
+				}),
+			},
+		});
+		const { people } = createOrm({ schema: declaredFlags, adapter }).tables;
+
+		expectTypeOf(people.cards[RELATION_META].type).toEqualTypeOf<
+			'hasOne' | 'hasMany'
+		>();
+		expectTypeOf(people.details[RELATION_META].type).toEqualTypeOf<
+			'hasOne' | 'hasMany'
+		>();
+		expect(people.cards[RELATION_META].type).toBe('hasOne');
+		expect(people.details[RELATION_META].type).toBe('hasOne');
+	});
+
+	it('uses recursive roles ahead of aliases and keeps default recursive names', () => {
+		const tree = schema({
+			nodes: {
+				id: 'integer',
+				parent_id: ref('nodes', {
+					as: 'alias',
+					inverse: 'inverse',
+					roles: {
+						parent: 'up',
+						children: 'down',
+						ancestors: '',
+						descendants: '',
+					},
+				}),
+			},
+		});
+		const { nodes } = createOrm({ schema: tree, adapter }).tables;
+
+		expectTypeOf(nodes.up[RELATION_META].type).toEqualTypeOf<'belongsTo'>();
+		expectTypeOf(nodes.down[RELATION_META].type).toEqualTypeOf<'hasMany'>();
+		expectTypeOf(
+			nodes.ancestors[RELATION_META].type,
+		).toEqualTypeOf<'hasMany'>();
+		expectTypeOf(
+			nodes.descendants[RELATION_META].type,
+		).toEqualTypeOf<'hasMany'>();
+		expect(nodes.up[RELATION_META].type).toBe('belongsTo');
+		expect(nodes.down[RELATION_META].type).toBe('hasMany');
+		expect(nodes.ancestors[RELATION_META].type).toBe('hasMany');
+		expect(nodes.descendants[RELATION_META].type).toBe('hasMany');
+		// @ts-expect-error The parent role takes precedence over as.
+		expect(nodes.alias).toBeUndefined();
+		// @ts-expect-error The child and recursive roles take precedence over inverse.
+		expect(nodes.inverse).toBeUndefined();
+	});
+
+	it('keeps a canonical inverse claimed by two foreign keys dynamic', () => {
+		const ambiguous = schema({
+			people: { id: 'integer' },
+			items: {
+				id: 'integer',
+				left_id: ref('people', { as: 'left', inverse: 'matching' }),
+				right_id: ref('people', {
+					as: 'right',
+					inverse: 'matching',
+					unique: true,
+				}),
+			},
+		});
+		const ambiguousOrm = createOrm({ schema: ambiguous, adapter });
+
+		expectTypeOf<undefined>().toExtend<
+			typeof ambiguous.tables.people.matching
+		>();
+		expectTypeOf<undefined>().toExtend<
+			typeof ambiguousOrm.tables.people.matching
+		>();
+		expectTypeOf<
+			NonNullable<
+				typeof ambiguousOrm.tables.people.matching
+			>[typeof RELATION_META]['type']
+		>().toEqualTypeOf<RelationType>();
+	});
+
+	it('does not narrow a fixed name that may also be claimed by a dynamic inverse', () => {
+		const chooseName = (): string => 'matching';
+		const ambiguous = schema({
+			people: { id: 'integer' },
+			items: {
+				id: 'integer',
+				left_id: ref('people', {
+					as: 'left',
+					inverse: 'matching',
+					unique: true,
+				}),
+				right_id: ref('people', { as: 'right', inverse: chooseName() }),
+			},
+		});
+		const { people } = createOrm({ schema: ambiguous, adapter }).tables;
+		const matching = people.matching;
+
+		expectTypeOf<undefined>().toExtend<typeof matching>();
+		expectTypeOf<
+			NonNullable<typeof matching>[typeof RELATION_META]['type']
+		>().toEqualTypeOf<RelationType>();
+		expect(matching?.[RELATION_META].target).toBe('items');
+	});
+
+	it('preserves numeric column keys and gives DDL helpers precedence on ORM refs', () => {
+		const declaredProperties = schema({
+			properties: {
+				id: 'integer',
+				42: 'text',
+				constructor: 'text',
+				indexes: 'text',
+				_type: 'text',
+			},
+			links: { id: 'integer', propertyId: ref('properties') },
+		});
+		const { links, properties } = createOrm({
+			schema: declaredProperties,
+			adapter,
+		}).tables;
+		expectTypeOf(properties[42]).toEqualTypeOf<
+			ColumnRef<'properties', '42', string, string>
+		>();
+		expect(properties[42][COLUMN_META]).toBe('42');
+		expectTypeOf(properties.indexes).toEqualTypeOf<TableDDL['indexes']>();
+		expectTypeOf(properties.constructor).not.toExtend<
+			ColumnRef<'properties', 'constructor', string>
+		>();
+		expect(typeof properties.constructor).toBe('function');
+		expect(declaredProperties.tables.properties.indexes[COLUMN_META]).toBe(
+			'indexes',
+		);
+		expect(properties._type[COLUMN_META]).toBe('_type');
+		expectTypeOf(links.property._type).not.toExtend<
+			ColumnRef<'properties', '_type', string>
+		>();
+		expect(links.property._type).toBeUndefined();
+	});
+});
 
 // ============================================================================
 // Test fixtures: Mock TableRef for type testing

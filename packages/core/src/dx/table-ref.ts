@@ -222,6 +222,21 @@ interface RelationRefBase<
 	readonly _type: TTargetType;
 }
 
+export type ReservedRefKey =
+	| 'constructor'
+	| 'hasOwnProperty'
+	| 'isPrototypeOf'
+	| 'propertyIsEnumerable'
+	| 'toLocaleString'
+	| 'toString'
+	| 'valueOf'
+	| '__proto__'
+	| '__defineGetter__'
+	| '__defineSetter__'
+	| '__lookupGetter__'
+	| '__lookupSetter__'
+	| '*';
+
 /**
  * Reference to a relation (FK-based join path).
  *
@@ -253,14 +268,22 @@ export type RelationRef<
 	TTargetType,
 	TRelationType extends RelationType,
 	TTargetColumns extends Record<string, unknown> = Record<string, unknown>,
+	TTargetInputs extends Record<string, unknown> = Record<never, never>,
 > = RelationRefBase<TTarget, TTargetType, TRelationType> & {
 	/**
 	 * Access columns through relation (for cross-table queries).
 	 */
-	readonly [K in keyof TTargetColumns]: ColumnRef<
+	readonly [K in keyof TTargetColumns & (string | number) as `${K}` extends
+		| ReservedRefKey
+		| '_type'
+		? never
+		: `${K}`]: ColumnRef<
 		TTarget,
-		K & string,
-		TTargetColumns[K]
+		`${K}`,
+		TTargetColumns[K],
+		K extends keyof TTargetInputs
+			? ColumnSqlInput<TTargetColumns[K], TTargetInputs[K]>
+			: TTargetColumns[K]
 	>;
 } & {
 	/**
@@ -273,6 +296,22 @@ export type RelationRef<
 	 */
 	readonly '*': AllColumns<TTarget, TTargetColumns>;
 };
+
+/** Preserve the operand type of a column whose database input differs from its read type. */
+export type ColumnSqlInput<TValue, TInput> = unknown extends TInput
+	? TValue
+	: number extends TInput
+		? number
+		: bigint extends TInput
+			? bigint
+			: TValue;
+
+export type AnyRelationRef = RelationRef<
+	string,
+	unknown,
+	RelationType,
+	Record<never, never>
+>;
 
 /**
  * Base interface for TableRef metadata (using Symbols).
@@ -324,20 +363,22 @@ interface TableRefBase<TName extends string> {
 export type TableRef<
 	TName extends string,
 	TColumns extends Record<string, ColumnRef<TName, string, unknown>>,
-	TRelations extends Record<
-		string,
-		RelationRef<string, unknown, RelationType>
-	> = Record<never, never>,
+	TRelations extends Record<string, AnyRelationRef | undefined> = Record<
+		never,
+		never
+	>,
 > = TableRefBase<TName> & {
 	/**
 	 * All columns as ColumnRef properties.
 	 */
-	readonly [K in keyof TColumns]: TColumns[K];
+	readonly [K in keyof TColumns as K extends ReservedRefKey
+		? never
+		: K]: TColumns[K];
 } & {
 	/**
 	 * All relations as RelationRef properties (excluding column name conflicts).
 	 */
-	readonly [K in keyof TRelations as K extends keyof TColumns
+	readonly [K in keyof TRelations as K extends keyof TColumns | ReservedRefKey
 		? never
 		: K]: TRelations[K];
 } & {
@@ -382,10 +423,12 @@ export type InferColumnTypes<
  * // { id: number; name: string; email: string }
  * ```
  */
-export type InferTableRow<T> =
-	T extends TableRef<infer _TName, infer TColumns>
-		? InferColumnTypes<TColumns>
-		: never;
+export type InferTableRow<T> = T extends {
+	readonly [BRAND]: 'TableRef';
+	readonly '*': AllColumns<infer _TName, infer TRow>;
+}
+	? TRow
+	: never;
 
 /**
  * Type guard to check if a value is a TableRef.

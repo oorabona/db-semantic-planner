@@ -51,9 +51,8 @@ declare const noNonexistentColumn: false;
 declare const rejectedIncorrectActiveValue: false;
 export function verifyCompatibilityCanary(): void {
 	const _canary: ReturnType<typeof compatibilityAll> = intendedUserRows;
-	// This is the restored `orm.tables.users.nonexistent` negative assertion.
+	// @ts-expect-error #1315: the schema declares no column or relation named nonexistent.
 	void compatibilityUsers.nonexistent;
-	// @ts-expect-error #443: nonexistent is currently accepted through a broad TableRef index; remove when it is rejected.
 	const _nonexistent: HasNonexistentColumn = noNonexistentColumn;
 	const _mutationValue: IncorrectActiveValueIsAccepted =
 		rejectedIncorrectActiveValue;

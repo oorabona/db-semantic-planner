@@ -33,6 +33,7 @@ import {
 	none,
 	not,
 	notExists,
+	type OrmOf,
 	or,
 	planRecursive,
 	rangeContainedBy,
@@ -40,6 +41,7 @@ import {
 	rangeOverlaps,
 	rawExists,
 	ref,
+	type Schema,
 	SubqueryExpression,
 	schema,
 	some,
@@ -84,7 +86,7 @@ type Position = {
 	prefix?: string;
 	run: (c: WhereIntent) => Result;
 };
-type MatrixOrm = typeof orm;
+type MatrixOrm = OrmOf<Schema<typeof db.definition, boolean, true>>;
 function makePositions(
 	orm: MatrixOrm,
 	adapter: ReturnType<typeof createPgCompileOnlyAdapter>,

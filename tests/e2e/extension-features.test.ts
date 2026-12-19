@@ -492,9 +492,11 @@ upsert into sink on id from sourceRows where id in (seed_rows | where id < ${9} 
 						.all()) as DocumentRow[]
 				).map((row) => row.title);
 
-			expect(await ranked(orm.tables.documents!.id!)).toEqual(
-				await ranked('id'),
-			);
+			// This fixture gets its columns from the runtime extension model.
+			const documents = orm.tables.documents as NonNullable<
+				typeof orm.tables.documents
+			> & { id: Parameters<typeof score>[0] };
+			expect(await ranked(documents.id)).toEqual(await ranked('id'));
 			expect(await ranked('id')).toEqual(documentTitles.bm25Order);
 		});
 

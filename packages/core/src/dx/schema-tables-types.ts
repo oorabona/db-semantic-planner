@@ -1,4 +1,4 @@
-import { REF_BRAND } from '@dbsp/types';
+import type { ColumnJsReadType, REF_BRAND } from '@dbsp/types';
 /**
  * @fileoverview Type utilities for inferring TableRef types from schema definitions.
  *
@@ -9,96 +9,24 @@ import { REF_BRAND } from '@dbsp/types';
  * @since DX-040
  */
 
-import type { ColumnRef, RelationRef, TableRef } from './table-ref.js';
-
-// ============================================================================
-// Import schema types (we'll use type-only imports to avoid circular deps)
-// ============================================================================
-
-/**
- * Supported column types in schema definitions.
- * Matches SchemaColumnType from schema.ts.
- */
-type SchemaColumnType =
-	| 'string'
-	| 'text'
-	| 'uuid'
-	| 'number'
-	| 'integer'
-	| 'decimal'
-	| 'bigint'
-	| 'boolean'
-	| 'date'
-	| 'time'
-	| 'datetime'
-	| 'timestamp'
-	| 'json'
-	| 'jsonb'
-	| 'daterange'
-	| 'tsrange'
-	| 'tstzrange'
-	| 'int4range'
-	| 'int8range'
-	| 'numrange';
-
-/** JavaScript read-side representation for PostgreSQL bigint/int8 values. */
-type ColumnJsReadType = 'bigint' | 'number' | 'string';
-
-/**
- * Column definition - short form or long form.
- */
-type ColumnDef =
-	| SchemaColumnType
-	| {
-			type: SchemaColumnType;
-			dbType?: string;
-			js?: ColumnJsReadType;
-			nullable?: boolean;
-			unique?: boolean;
-			primaryKey?: boolean;
-			autoIncrement?: boolean;
-			/** Default value (optional). `{ sql: string }` and a string ending in `()` are emitted as SQL text; column names in that text are database names after `dbCasing`, which does not rewrite them. */
-			default?: unknown;
-			index?: boolean;
-	  };
-
-/**
- * Ref definition marker.
- * Generic over target and options to preserve literal types for inference.
- */
-interface RefDefinition<
-	TTarget extends string = string,
-	TOptions extends RefOptionsShape = RefOptionsShape,
-> {
-	readonly [REF_BRAND]: 'ref';
-	readonly target: TTarget;
-	readonly options: TOptions;
-}
-
-/** Shape of ref options (structural, avoids importing RefOptions). */
-interface RefOptionsShape {
-	name?: string;
-	isPrimaryKey?: boolean;
-	as?: string;
-	inverse?: string;
-	type?: SchemaColumnType;
-	nullable?: boolean;
-	unique?: boolean;
-	js?: ColumnJsReadType;
-	onDelete?: string;
-	onUpdate?: string;
-	roles?: unknown;
-}
-
-/**
- * Table definition - columns and refs.
- */
-type TableDef = Record<string, ColumnDef | RefDefinition>;
-
-/**
- * Schema definition - tables.
- */
-type SchemaDefinition = Record<string, TableDef>;
+import type {
+	ColumnDef,
+	InferDB,
+	InferDBInput,
+	RefDefinition,
+	SchemaColumnType,
+	SchemaDefinition,
+	TableDef,
+} from './schema.js';
+import type {
+	AnyRelationRef,
+	ColumnRef,
+	RELATION_META,
+	RelationRef,
+	RelationType,
+	ReservedRefKey,
+	TableRef,
+} from './table-ref.js';
 
 // ============================================================================
 // Type utilities
@@ -427,12 +355,12 @@ type BuildColumnRefs<
 	TTable extends TableDef,
 	TSchema extends SchemaDefinition,
 > = {
-	[K in keyof ExtractColumns<TTable> as K extends string
-		? K
-		: never]: K extends string
+	[K in keyof ExtractColumns<TTable> as K extends string | number
+		? `${K}`
+		: never]: K extends string | number
 		? ColumnRef<
 				TName,
-				K,
+				`${K}`,
 				TTable[K] extends RefDefinition
 					? InferRefReadTypeFromSchema<TSchema, TTable[K]>
 					: InferColumnTSType<TTable[K]>,
@@ -444,21 +372,41 @@ type BuildColumnRefs<
 };
 
 /**
- * Get the relation name for a ref (uses 'as' option or defaults to column name without 'Id' suffix).
+ * Get the local relation name from role metadata, an alias, or the column name.
  */
 type GetRelationName<
 	TColName extends string,
 	TRef extends RefDefinition,
-> = TRef['options'] extends { as: infer A extends string }
-	? A
-	: TRef['options'] extends {
-				name: string;
-				roles: { parent: infer Parent extends string };
-			}
-		? Parent
-		: TColName extends `${infer Base}Id`
+> = LocalNameFromOptions<TRef['options'], DefaultRelationName<TColName>>;
+
+type LocalNameFromOptions<Options, Fallback extends string> = Options extends {
+	roles: { parent: infer Parent extends string };
+}
+	? Parent
+	: NameFromOption<Options, 'as', Fallback>;
+
+type NameFromOption<
+	Options,
+	Key extends PropertyKey,
+	Fallback extends string,
+> = Key extends keyof Options
+	? [Options[Key]] extends [never]
+		? Fallback
+		: AliasOrFallback<Options[Key], Fallback>
+	: Fallback;
+
+type AliasOrFallback<Alias, Fallback extends string> = Alias extends string
+	? Alias extends ''
+		? Fallback
+		: Alias
+	: Fallback;
+
+type DefaultRelationName<TColumn extends string> =
+	TColumn extends `${infer Base}Id`
+		? Base
+		: TColumn extends `${infer Base}_id`
 			? Base
-			: TColName;
+			: TColumn;
 
 /**
  * Get the target table name from a ref.
@@ -467,44 +415,42 @@ type GetRefTarget<TRef> = TRef extends { target: infer T extends string }
 	? T
 	: never;
 
-/**
- * Infer the row type for a table (used for relation target types).
- */
-type InferRowType<TTable extends TableDef> = {
-	[K in keyof ExtractColumns<TTable> as K extends string
-		? K
-		: never]: InferColumnTSType<TTable[K]>;
-};
+type SchemaRelation<
+	TSchema extends SchemaDefinition,
+	TTarget extends keyof TSchema & string,
+	TKind extends RelationType,
+	TRow extends Record<string, unknown> = InferDB<TSchema>[TTarget],
+> = RelationRef<
+	TTarget,
+	TKind extends 'hasMany' ? TRow[] : TRow | null,
+	TKind,
+	TRow,
+	InferDBInput<TSchema>[TTarget]
+>;
 
 /**
  * Build RelationRef for a local relation (belongsTo - FK in this table).
  */
 type BuildLocalRelation<
-	_TColName extends string,
 	TRef extends RefDefinition,
 	TSchema extends SchemaDefinition,
 > =
 	GetRefTarget<TRef> extends keyof TSchema
-		? RelationRef<
-				GetRefTarget<TRef> & string,
-				InferRowType<TSchema[GetRefTarget<TRef>]> | null,
-				'belongsTo',
-				InferRowType<TSchema[GetRefTarget<TRef>]>
-			>
+		? SchemaRelation<TSchema, GetRefTarget<TRef> & string, 'belongsTo'>
 		: never;
 
 /**
  * Build local relations (belongsTo) for a table.
  */
 type BuildLocalRelations<
-	_TName extends string,
 	TTable extends TableDef,
 	TSchema extends SchemaDefinition,
 > = {
-	[K in keyof ExtractRefs<TTable> as K extends string
-		? GetRelationName<K, TTable[K] & RefDefinition>
-		: never]: K extends string
-		? BuildLocalRelation<K, TTable[K] & RefDefinition, TSchema>
+	[K in keyof ExtractRefs<TTable> &
+		(string | number) as TTable[K] extends RefDefinition
+		? GetRelationName<`${K}`, TTable[K]>
+		: never]: TTable[K] extends RefDefinition
+		? BuildLocalRelation<TTable[K], TSchema>
 		: never;
 };
 
@@ -521,28 +467,22 @@ type KeysReferencing<TTable extends TableDef, TTarget extends string> = {
 
 type InverseName<
 	TSource extends string,
-	TTarget extends string,
-	TTable extends TableDef,
-	K extends keyof TTable,
-	TOptions,
+	TColumn extends string,
+	TRef extends RefDefinition,
+	TOptions = TRef['options'],
 > = TOptions extends {
-	name: string;
 	roles: { children: infer Children extends string };
 }
-	? Children
-	: TOptions extends { name: string }
-		?
-				| (Exclude<KeysReferencing<TTable, TTarget>, K> extends never
-						? TSource
-						: never)
-				| (TOptions extends { inverse: infer Inverse extends string }
-						? Inverse
-						: never)
-		: TOptions extends { inverse: infer Inverse extends string }
-			? Inverse
-			: TSource extends `${string}s`
-				? TSource
-				: `${TSource}s`;
+	? Children | RecursiveRelationNames<TOptions['roles']>
+	: NameFromOption<
+			TOptions,
+			'inverse',
+			`${GetRelationName<TColumn, TRef>}_${TSource}`
+		>;
+
+type RecursiveRelationNames<Roles> =
+	| NameFromOption<Roles, 'ancestors', 'ancestors'>
+	| NameFromOption<Roles, 'descendants', 'descendants'>;
 
 type ExplicitPrimaryKeyColumns<TTable extends TableDef> = {
 	[K in keyof TTable]: TTable[K] extends
@@ -552,83 +492,327 @@ type ExplicitPrimaryKeyColumns<TTable extends TableDef> = {
 		: never;
 }[keyof TTable];
 
+type OptionCanBeTrue<
+	Options,
+	Key extends PropertyKey,
+> = Key extends keyof Options
+	? true extends Options[Key]
+		? true
+		: false
+	: false;
+
+type PossiblePrimaryKeyColumns<TTable extends TableDef> = {
+	[K in keyof TTable]: TTable[K] extends RefDefinition
+		? OptionCanBeTrue<TTable[K]['options'], 'isPrimaryKey'> extends true
+			? K
+			: never
+		: OptionCanBeTrue<TTable[K], 'primaryKey'> extends true
+			? K
+			: never;
+}[keyof TTable];
+
+type MayBeUnique<Options> =
+	OptionCanBeTrue<Options, 'unique'> extends true ? boolean : false;
+
 type InverseIsOne<
 	TTable extends TableDef,
 	K extends keyof TTable,
 	TOptions,
 > = TOptions extends { roles: unknown }
 	? false
-	: TOptions extends { name: string; unique: true }
+	: TOptions extends { unique: true }
 		? true
-		: TOptions extends { isPrimaryKey: true }
+		: OptionCanBeTrue<TOptions, 'isPrimaryKey'> extends true
 			? Exclude<ExplicitPrimaryKeyColumns<TTable>, K> extends never
-				? true
-				: false
-			: false;
+				? TOptions extends { isPrimaryKey: true }
+					? Exclude<PossiblePrimaryKeyColumns<TTable>, K> extends never
+						? true
+						: boolean
+					: boolean
+				: MayBeUnique<TOptions>
+			: MayBeUnique<TOptions>;
 
 type InverseEntries<
-	TSource extends string,
+	TSource extends keyof TSchema & string,
 	TTarget extends string,
 	TTable extends TableDef,
+	TSchema extends SchemaDefinition,
+	Shortcuts extends boolean,
 > = {
-	[K in KeysReferencing<TTable, TTarget>]: TTable[K] extends RefDefinition<
-		string,
-		infer TOptions
-	>
-		? {
-				name: InverseName<TSource, TTarget, TTable, K, TOptions>;
-				ref: InverseIsOne<TTable, K, TOptions> extends true
-					? RelationRef<
-							TSource,
-							InferRowType<TTable> | null,
-							'hasOne',
-							InferRowType<TTable>
-						>
-					: RelationRef<
-							TSource,
-							Array<InferRowType<TTable>>,
-							'hasMany',
-							InferRowType<TTable>
-						>;
-			}
+	[K in KeysReferencing<TTable, TTarget> &
+		(string | number)]: TTable[K] extends RefDefinition
+		? Shortcuts extends true
+			? InverseShortcut<
+					TSource,
+					TTarget,
+					TTable,
+					TSchema,
+					K,
+					TTable[K]['options']
+				>
+			: {
+					name: InverseName<TSource, `${K}`, TTable[K]>;
+					source: TSource;
+					column: K;
+					ref: InverseRelation<
+						TSource,
+						TSchema,
+						InverseIsOne<TTable, K, TTable[K]['options']>
+					>;
+				}
 		: never;
-}[KeysReferencing<TTable, TTarget>];
+}[KeysReferencing<TTable, TTarget> & (string | number)];
+
+type InverseRelation<
+	TSource extends keyof TSchema & string,
+	TSchema extends SchemaDefinition,
+	IsOne extends boolean,
+> = IsOne extends true
+	? SchemaRelation<TSchema, TSource, 'hasOne'>
+	: SchemaRelation<TSchema, TSource, 'hasMany'>;
+
+type InverseShortcut<
+	TSource extends keyof TSchema & string,
+	TTarget extends string,
+	TTable extends TableDef,
+	TSchema extends SchemaDefinition,
+	K extends keyof TTable,
+	TOptions,
+> = TSource extends TTarget
+	? never
+	: TOptions extends { name: string }
+		? Exclude<KeysReferencing<TTable, TTarget>, K> extends never
+			? {
+					name: TSource;
+					ref: InverseRelation<
+						TSource,
+						TSchema,
+						InverseIsOne<TTable, K, TOptions>
+					>;
+				}
+			: never
+		: { name: TSource; ref: InverseRelation<TSource, TSchema, false> };
 
 type AllInverseEntries<
 	TTarget extends string,
 	TSchema extends SchemaDefinition,
+	Shortcuts extends boolean,
 > = {
-	[S in keyof TSchema & string]: InverseEntries<S, TTarget, TSchema[S]>;
+	[S in keyof TSchema & string]: InverseEntries<
+		S,
+		TTarget,
+		TSchema[S],
+		TSchema,
+		Shortcuts
+	>;
 }[keyof TSchema & string];
 
 type FindInverseRelations<
 	TName extends string,
 	TSchema extends SchemaDefinition,
+	Shortcuts extends boolean = false,
+	Entries extends { name: string; ref: unknown } = AllInverseEntries<
+		TName,
+		TSchema,
+		Shortcuts
+	>,
 > = {
-	[E in AllInverseEntries<TName, TSchema> as E['name']]: E['ref'];
+	[E in Entries as Shortcuts extends true
+		? E['name']
+		: Exclude<E['name'], AmbiguousInverseNames<Entries>>]: Record<
+		never,
+		never
+	> extends Record<E['name'], unknown>
+		? DynamicRelation<E['ref']>
+		: E['ref'];
 };
 
+type AmbiguousInverseNames<
+	Entries extends { name: string },
+	Entry extends Entries = Entries,
+> = Entry extends unknown
+	? AmbiguousInverseName<Entries, Entry['name']>
+	: never;
+
+type AmbiguousInverseName<
+	Entries extends { name: string },
+	Name extends string,
+> = Name extends string
+	? Record<never, never> extends Record<Name, unknown>
+		? never
+		: true extends IsUnion<EntriesByName<Entries, Name>>
+			? Name
+			: never
+	: never;
+
+type EntriesByName<
+	Entries extends { name: string },
+	Name extends string,
+> = Entries extends unknown
+	? Name extends Entries['name']
+		? Entries
+		: never
+	: never;
+
+type IsUnion<Value, Whole = Value> = Value extends unknown
+	? [Whole] extends [Value]
+		? false
+		: true
+	: never;
+
+type OutgoingShortcut<
+	TName extends string,
+	TTable extends TableDef,
+	TSchema extends SchemaDefinition,
+	K extends keyof TTable & (string | number),
+> =
+	TTable[K] extends RefDefinition<infer Target, infer Options>
+		? Target extends keyof TSchema & string
+			? Target extends TName
+				? never
+				: KeysReferencing<TSchema[Target], TName> extends never
+					? Options extends { name: string }
+						? Exclude<KeysReferencing<TTable, Target>, K> extends never
+							? { name: Target; ref: BuildLocalRelation<TTable[K], TSchema> }
+							: never
+						: {
+								name: Target;
+								ref: InverseRelation<Target, TSchema, false>;
+							}
+					: never
+			: never
+		: never;
+
+type FindOutgoingShortcuts<
+	TName extends string,
+	TTable extends TableDef,
+	TSchema extends SchemaDefinition,
+> = {
+	[K in keyof ExtractRefs<TTable> & (string | number) as OutgoingShortcut<
+		TName,
+		TTable,
+		TSchema,
+		K
+	>['name']]: OutgoingShortcut<TName, TTable, TSchema, K>['ref'];
+};
+
+type DeclaredKeys<T> = keyof {
+	[K in keyof T as Record<never, never> extends Record<K, unknown>
+		? never
+		: K]: T[K];
+};
+
+type WithoutKeys<Relations, Keys> = {
+	[K in keyof Relations as K extends Keys ? never : K]: Relations[K];
+};
+
+type RelationAt<Relations, Key> = Key extends keyof Relations
+	? Relations[Key]
+	: never;
+
+type DynamicRelation<Ref> = AnyRelationRef & {
+	readonly [K in keyof NonNullable<Ref> &
+		string as K extends keyof AnyRelationRef ? never : K]?: ColumnRef<
+		string,
+		K,
+		unknown
+	>;
+};
+
+type DynamicRelations<Refs> = {
+	readonly [K in keyof Refs]?: DynamicRelation<Refs[K]>;
+};
+
+type ShortcutProperties<Shortcuts, Proven extends boolean> = [Proven] extends [
+	true,
+]
+	? Shortcuts
+	: DynamicRelations<Shortcuts>;
+
 /**
- * Combine local and inverse relations for a table.
+ * A shortcut defers to the canonical names. Two canonical declarations claiming
+ * the same name do not prove which relation the model resolves.
  */
 type BuildAllRelations<
 	TName extends string,
 	TTable extends TableDef,
 	TSchema extends SchemaDefinition,
-> = BuildLocalRelations<TName, TTable, TSchema> &
-	FindInverseRelations<TName, TSchema>;
+	Proven extends boolean,
+	Local = BuildLocalRelations<TTable, TSchema>,
+	Inverse = FindInverseRelations<TName, TSchema>,
+	Entries extends { name: string; ref: unknown } = AllInverseEntries<
+		TName,
+		TSchema,
+		false
+	>,
+	Ambiguous =
+		| AmbiguousInverseNames<Entries>
+		| (DeclaredKeys<Local> & keyof Inverse)
+		| (DeclaredKeys<Inverse> & keyof Local),
+> = WithoutKeys<Local, Ambiguous> &
+	WithoutKeys<Inverse, Ambiguous> & {
+		readonly [K in Ambiguous & string]?: DynamicRelation<
+			| RelationAt<Local, K>
+			| RelationAt<Inverse, K>
+			| EntriesByName<Entries, K>['ref']
+		>;
+	} & ShortcutProperties<
+		WithoutKeys<
+			FindInverseRelations<TName, TSchema, true> &
+				FindOutgoingShortcuts<TName, TTable, TSchema>,
+			DeclaredKeys<Local> | DeclaredKeys<Inverse> | Ambiguous
+		>,
+		Proven
+	>;
+
+type RelatedTable<T> = T extends {
+	readonly [RELATION_META]: { target: infer Target extends string };
+}
+	? Target
+	: never;
+
+type RelationPath<
+	TSchema extends SchemaDefinition,
+	T extends string,
+	Proven extends boolean,
+> = string extends T
+	? Record<never, never>
+	: T extends keyof TSchema & string
+		? WithoutKeys<
+				InferTableRelations<TSchema, T, Proven, true>,
+				| `${keyof ExtractColumns<TSchema[T]> & (string | number)}`
+				| ReservedRefKey
+				| '_type'
+			>
+		: Record<never, never>;
+
+/** Infer the declared relations and their navigable paths for a schema table. */
+export type InferTableRelations<
+	TSchema extends SchemaDefinition,
+	TName extends keyof TSchema & string,
+	Proven extends boolean,
+	NamesProven extends boolean = true,
+	TRelations = BuildAllRelations<TName, TSchema[TName], TSchema, Proven>,
+> = [NamesProven] extends [true]
+	? {
+			readonly [K in keyof TRelations]: TRelations[K] &
+				AnyRelationRef &
+				RelationPath<TSchema, RelatedTable<TRelations[K]>, Proven>;
+		}
+	: DynamicRelations<TRelations>;
 
 /**
  * Build a complete TableRef for a table in the schema.
  */
 type BuildTableRef<
-	TName extends string,
-	TTable extends TableDef,
+	TName extends keyof TSchema & string,
 	TSchema extends SchemaDefinition,
+	Proven extends boolean,
+	NamesProven extends boolean,
 > = TableRef<
 	TName,
-	BuildColumnRefs<TName, TTable, TSchema>,
-	BuildAllRelations<TName, TTable, TSchema>
+	BuildColumnRefs<TName, TSchema[TName], TSchema>,
+	InferTableRelations<TSchema, TName, Proven, NamesProven>
 >;
 
 /**
@@ -649,10 +833,14 @@ type BuildTableRef<
  * // s.tables.users.posts is RelationRef<'posts', Post[], 'hasMany'>
  * ```
  */
-export type InferTables<TSchema extends SchemaDefinition> = {
+export type InferTables<
+	TSchema extends SchemaDefinition,
+	ShortcutsProven extends boolean = boolean,
+	NamesProven extends boolean = true,
+> = {
 	[TName in keyof TSchema as TName extends string
 		? TName
 		: never]: TName extends string
-		? BuildTableRef<TName, TSchema[TName], TSchema>
+		? BuildTableRef<TName, TSchema, ShortcutsProven, NamesProven>
 		: never;
 };

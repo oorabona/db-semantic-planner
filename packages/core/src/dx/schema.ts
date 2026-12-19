@@ -392,7 +392,18 @@ export interface SchemaOptions {
 	defaultPkColumnName?: string | null;
 }
 
-export interface Schema<T extends SchemaDefinition> {
+declare const relationTypingEvidence: unique symbol;
+
+export interface Schema<
+	T extends SchemaDefinition,
+	ShortcutsProven extends boolean = boolean,
+	NamesProven extends boolean = boolean,
+> {
+	/** @internal Relation evidence carried by the schema's type. */
+	readonly [relationTypingEvidence]?: {
+		readonly names: NamesProven;
+		readonly shortcuts: ShortcutsProven;
+	};
 	/** The raw schema definition */
 	readonly definition: T;
 	/** Table-level constraints supplied to schema() or reconstructed from introspection */
@@ -431,7 +442,7 @@ export interface Schema<T extends SchemaDefinition> {
 	 *
 	 * @since DX-040
 	 */
-	readonly tables: InferTables<T>;
+	readonly tables: InferTables<T, ShortcutsProven, NamesProven>;
 	/**
 	 * DB column casing — describes what casing the database uses.
 	 * @see DbCasing
@@ -733,6 +744,14 @@ function normalizeRefOptions<TOptions extends RefOptions>(
  * parentId: ref('categories', { roles: { parent: 'parent', children: 'children' } })
  * ```
  */
+export function ref<const TTarget extends string>(
+	target: TTarget,
+	options?: undefined,
+): RefDefinition<TTarget, Record<string, never>>;
+export function ref<
+	const TTarget extends string,
+	const TOptions extends RefOptions = Record<string, never>,
+>(target: TTarget, options?: TOptions): RefDefinition<TTarget, TOptions>;
 export function ref<
 	const TTarget extends string,
 	const TOptions extends RefOptions = Record<string, never>,
@@ -811,6 +830,18 @@ function validateDefaultFilter(
  * const orm = createOrm({ model: db.model, adapter });
  * ```
  */
+export function schema<const T extends SchemaDefinition>(
+	definition: T,
+	constraints?: undefined,
+	options?: undefined,
+	extras?: SchemaExtras,
+): Schema<T, true, true>;
+export function schema<const T extends SchemaDefinition>(
+	definition: T,
+	constraints?: SchemaConstraints,
+	options?: SchemaOptions,
+	extras?: SchemaExtras,
+): Schema<T, boolean, true>;
 export function schema<const T extends SchemaDefinition>(
 	definition: T,
 	constraints?: SchemaConstraints,

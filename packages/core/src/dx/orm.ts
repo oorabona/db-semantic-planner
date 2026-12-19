@@ -262,8 +262,22 @@ function tablesForSnapshot(
  * ```
  */
 export function createOrm<T extends SchemaDefinition>(
+	options: SimplifiedOrmOptions<T> & { readonly schema: Schema<T, true, true> },
+): OrmInstance<InferDB<T>, InferDBInput<T>, T, true, true>;
+export function createOrm<T extends SchemaDefinition>(
+	options: SimplifiedOrmOptions<T> & {
+		readonly schema: Schema<T, boolean, true>;
+	},
+): OrmInstance<InferDB<T>, InferDBInput<T>, T, boolean, true>;
+export function createOrm<T extends SchemaDefinition>(
+	options: SimplifiedOrmOptions<T> & { readonly schema: Schema<T> },
+): OrmInstance<InferDB<T>, InferDBInput<T>, T>;
+export function createOrm<T extends SchemaDefinition>(
 	options: SimplifiedOrmOptions<T>,
-): OrmInstance<InferDB<T>, InferDBInput<T>> {
+): OrmInstance<InferDB<T>, InferDBInput<T>>;
+export function createOrm<T extends SchemaDefinition>(
+	options: SimplifiedOrmOptions<T>,
+): OrmInstance<InferDB<T>, InferDBInput<T>, T> {
 	const {
 		schema: schemaObj,
 		model: modelDirect,
@@ -401,7 +415,7 @@ export function createOrm<T extends SchemaDefinition>(
 			},
 		);
 		if (compiler) staged.publish();
-		return orm as unknown as OrmInstance<InferDB<T>, InferDBInput<T>>;
+		return orm as unknown as OrmInstance<InferDB<T>, InferDBInput<T>, T>;
 	} finally {
 		staged.release();
 	}

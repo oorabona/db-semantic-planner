@@ -908,10 +908,13 @@ describe('mutation WHERE with a quantifier or a dotted relation path touches exa
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ model: existsCorrectnessModel, adapter });
 		const scoped = orm.withSchema(MUTATION_SCHEMA);
-		// A model-built ORM carries no relation types on orm.tables.
-		const usersPosts = orm.tables.users?.posts as unknown as Parameters<
-			typeof some
-		>[0];
+		// This fixture exercises a relation obtained through a runtime model.
+		const users = orm.tables.users as
+			| (NonNullable<typeof orm.tables.users> & {
+					posts: Parameters<typeof some>[0];
+			  })
+			| undefined;
+		const usersPosts = users?.posts as Parameters<typeof some>[0];
 
 		const updated = await scoped
 			.update('users')

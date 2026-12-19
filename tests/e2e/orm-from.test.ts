@@ -1,4 +1,11 @@
-import { any, createOrm, eq, normalizeSQL, schema } from '@dbsp/core';
+import {
+	any,
+	type ColumnRef,
+	createOrm,
+	eq,
+	normalizeSQL,
+	schema,
+} from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	blogModel,
@@ -111,7 +118,12 @@ describe('orm.from() table-ref API', () => {
 	it('populates orm.tables and executes from() for model-created ORMs', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ model: blogModel, adapter }).withSchema(SCHEMA);
-		const { authors } = orm.tables;
+		// This test specifically exercises the model-created table proxy.
+		const authors = orm.tables.authors as
+			| (NonNullable<typeof orm.tables.authors> & {
+					email?: ColumnRef<'authors', 'email', string>;
+			  })
+			| undefined;
 		if (authors === undefined) throw new Error('Expected authors table');
 		if (authors.email === undefined)
 			throw new Error('Expected authors.email column');

@@ -3,7 +3,7 @@
  * custom type declarations.
  */
 
-import { createOrm, eq, inArray, not } from '@dbsp/core';
+import { type ColumnRef, createOrm, eq, inArray, not } from '@dbsp/core';
 import type { ModelIR, TableIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -189,9 +189,15 @@ describe('comparison parameter type authority', () => {
 			{ name: 'manager_id', type: 'number', originalDbType: 'integer' },
 			{ name: 'id', type: 'number', originalDbType: 'integer' },
 		]);
+		// This fixture deliberately builds the table and PG types from a runtime model.
+		const employees = orm.tables.employees as
+			| (NonNullable<typeof orm.tables.employees> & {
+					id: ColumnRef<'employees', 'id', number>;
+			  })
+			| undefined;
 		const { sql, params } = orm
 			.select('employees')
-			.where(eq('manager_id', orm.tables.employees?.id as never))
+			.where(eq('manager_id', employees?.id as never))
 			.dump();
 		expect({ sql, params }).toEqual({
 			sql: 'SELECT employees.* FROM employees WHERE employees.manager_id = employees.id',

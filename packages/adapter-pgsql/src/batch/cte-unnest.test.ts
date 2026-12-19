@@ -2151,7 +2151,10 @@ describe('a chain ending with an insert (#1212)', () => {
 	const filtered = schema(tables, undefined, {
 		defaultFilters: { posts: eq('score', 0) },
 	});
-	const ormOf = (model: typeof plain, dbCasing?: 'snake_case') =>
+	const ormOf = (
+		model: typeof plain | typeof filtered,
+		dbCasing?: 'snake_case',
+	) =>
 		createOrm({
 			schema: model,
 			adapter: createPgCompileOnlyAdapter({

@@ -28,8 +28,16 @@ import type {
 	RawCteQueryBuilder,
 	RecursiveOptions,
 } from './raw-cte-builder.js';
+import type { SchemaDefinition } from './schema.js';
+import type { InferTableRelations } from './schema-tables-types.js';
 import type { DropIndexOptions, TableDDL } from './table-ddl-types.js';
-import type { ColumnRef, InferTableRow, TableRef } from './table-ref.js';
+import type {
+	ColumnRef,
+	ColumnSqlInput,
+	InferTableRow,
+	TABLE_META,
+	TableRef,
+} from './table-ref.js';
 import type { ListHierarchyOptions, RelationHints } from './types.js';
 
 /**
@@ -203,16 +211,24 @@ export interface OrmOptionsWithAdapter<DB = unknown>
  * ```
  */
 export type OrmOf<S> = S extends import('./schema.js').Schema<
-	infer T extends import('./schema.js').SchemaDefinition
+	infer T extends import('./schema.js').SchemaDefinition,
+	infer ShortcutsProven extends boolean,
+	infer NamesProven extends boolean
 >
 	? OrmInstance<
 			import('./schema.js').InferDB<T>,
-			import('./schema.js').InferDBInput<T>
+			import('./schema.js').InferDBInput<T>,
+			T,
+			ShortcutsProven,
+			NamesProven
 		>
 	: S extends import('./schema.js').SchemaDefinition
 		? OrmInstance<
 				import('./schema.js').InferDB<S>,
-				import('./schema.js').InferDBInput<S>
+				import('./schema.js').InferDBInput<S>,
+				S,
+				boolean,
+				false
 			>
 		: never;
 
@@ -226,28 +242,21 @@ export type OrmOf<S> = S extends import('./schema.js').Schema<
  * @typeParam TRow   - The row type from `DB[K]` (e.g. `{ id: number; name: string }`)
  */
 type RowToColumnRefs<TTable extends string, TRow, TInputRow> = {
-	[K in keyof TRow & string]: ColumnRef<
+	[K in keyof TRow & (string | number) as `${K}`]: ColumnRef<
 		TTable,
-		K,
+		`${K}`,
 		TRow[K],
-		K extends keyof TInputRow
-			? unknown extends TInputRow[K]
-				? TRow[K]
-				: number extends TInputRow[K]
-					? number
-					: bigint extends TInputRow[K]
-						? bigint
-						: TRow[K]
-			: TRow[K]
+		K extends keyof TInputRow ? ColumnSqlInput<TRow[K], TInputRow[K]> : TRow[K]
 	>;
 };
 
-type InputRowForRef<TTable, Inputs> =
-	TTable extends TableRef<infer Name, infer _Columns, infer _Relations>
-		? Name extends keyof Inputs
-			? Inputs[Name]
-			: InferTableRow<TTable>
-		: never;
+type InputRowForRef<TTable, Inputs> = TTable extends {
+	readonly [TABLE_META]: infer Name;
+}
+	? Name extends keyof Inputs
+		? Inputs[Name]
+		: InferTableRow<TTable>
+	: never;
 
 type InputFor<DB, Inputs, K extends keyof DB> = K extends keyof Inputs
 	? Inputs[K]
@@ -283,7 +292,35 @@ export interface RawReadOptions {
 	readonly bigintReads?: Readonly<Record<string, ColumnJsReadType>>;
 }
 
-export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
+type OrmTableRelations<
+	Schema,
+	Table extends string,
+	ShortcutsProven extends boolean,
+	NamesProven extends boolean,
+> = Schema extends SchemaDefinition
+	? string extends keyof Schema
+		? Record<never, never>
+		: Table extends keyof Schema
+			? InferTableRelations<Schema, Table, ShortcutsProven, NamesProven>
+			: Record<never, never>
+	: Record<never, never>;
+
+type WithTableDDL<T> = {
+	[K in keyof T as K extends keyof TableDDL ? never : K]: T[K];
+} & TableDDL;
+
+declare const ormShortcutEvidence: unique symbol;
+
+export interface OrmInstance<
+	DB = Record<string, unknown>,
+	Inputs = DB,
+	TSchema extends SchemaDefinition | undefined = undefined,
+	ShortcutsProven extends boolean = boolean,
+	NamesProven extends boolean = boolean,
+> {
+	/** @internal Construction evidence for required table-name shortcuts. */
+	readonly [ormShortcutEvidence]?: ShortcutsProven;
+
 	/**
 	 * Type-safe table references for query building.
 	 *
@@ -305,21 +342,15 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	 * @since DX-040-SURFACE
 	 */
 	readonly tables: {
-		// TRelations is `any` because `DB` only encodes row types, not schema relations.
-		// To compute proper RelationRef types, the full schema definition would be needed.
-		// TODO(FIND-030): Thread a TSchema generic through OrmInstance to replace `any`
-		// with `RowToRelationRefs<K, DB, TSchema>` once the schema-tables-types
-		// infrastructure is wired through createOrm().
-		// The `& TableDDL` intersection reflects the runtime augmentation done by
-		// wrapTablesProxyWithDDL (Object.assign(tableRef, ddl)) — the query-building
-		// TableRef and the DDL runtime helpers coexist on the same object.
-		[K in keyof DB & string]: TableRef<
-			K,
-			RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
-			// biome-ignore lint/suspicious/noExplicitAny: TRelations is unavailable without schema-level information.
-			any
-		> &
-			TableDDL;
+		[K in keyof DB & string]: WithTableDDL<
+			TableRef<
+				K,
+				string extends K
+					? Record<never, never>
+					: RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
+				OrmTableRelations<TSchema, K, ShortcutsProven, NamesProven>
+			>
+		>;
 	};
 
 	/**
@@ -537,9 +568,17 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	 * // SQL: SELECT * FROM "blog"."users"
 	 * ```
 	 */
-	withSchema(schemaName: string): OrmInstance<DB, Inputs>;
+	withSchema(
+		schemaName: string,
+	): OrmInstance<DB, Inputs, TSchema, ShortcutsProven, NamesProven>;
 	/** Return a view whose reads omit schema default filters. */
-	withoutDefaultFilters(): OrmInstance<DB, Inputs>;
+	withoutDefaultFilters(): OrmInstance<
+		DB,
+		Inputs,
+		TSchema,
+		ShortcutsProven,
+		NamesProven
+	>;
 
 	// =========================================================================
 	// Hierarchy List Methods (DX-022)
@@ -658,7 +697,9 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	 * ```
 	 */
 	transaction<T>(
-		fn: (tx: OrmInstance<DB, Inputs>) => Promise<T>,
+		fn: (
+			tx: OrmInstance<DB, Inputs, TSchema, ShortcutsProven, NamesProven>,
+		) => Promise<T>,
 		options?: TransactionOptions,
 	): Promise<T>;
 
@@ -672,7 +713,9 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	 * @returns Promise resolving to the callback's return value
 	 */
 	withPinnedConnection<T>(
-		fn: (pinned: OrmInstance<DB, Inputs>) => Promise<T>,
+		fn: (
+			pinned: OrmInstance<DB, Inputs, TSchema, ShortcutsProven, NamesProven>,
+		) => Promise<T>,
 		options?: PinnedConnectionOptions,
 	): Promise<T>;
 
