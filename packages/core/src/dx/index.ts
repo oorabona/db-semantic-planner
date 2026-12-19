@@ -371,7 +371,6 @@ export type {
 	DropIndexOptions,
 	IndexColumnDef,
 	IndexInfo,
-	IndexMethod,
 	ListIndexOptions,
 	TableDDL,
 	TableIndexes,

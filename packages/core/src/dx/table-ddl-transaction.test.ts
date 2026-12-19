@@ -6,7 +6,6 @@ describe('Transaction Safety Checks (DDL-TABLE-001)', () => {
 	function makeTxAdapter(inTransaction = true) {
 		const executeDDL = vi.fn().mockResolvedValue(undefined);
 		const generateVacuum = vi.fn().mockReturnValue('VACUUM users');
-		const generateCreateIndex = vi.fn().mockReturnValue('CREATE INDEX idx');
 		const generateDropIndex = vi.fn().mockReturnValue('DROP INDEX idx');
 		const adapter = {
 			executeDDL,
@@ -20,7 +19,6 @@ describe('Transaction Safety Checks (DDL-TABLE-001)', () => {
 			withSchema: vi.fn().mockReturnThis(),
 			validateIdentifier: vi.fn(),
 			generateVacuum,
-			generateCreateIndex,
 			generateDropIndex,
 			generateDDL: vi.fn(),
 			dbCasing: 'snake_case',
@@ -29,7 +27,6 @@ describe('Transaction Safety Checks (DDL-TABLE-001)', () => {
 			adapter,
 			executeDDL,
 			generateVacuum,
-			generateCreateIndex,
 			generateDropIndex,
 		};
 	}
@@ -49,27 +46,6 @@ describe('Transaction Safety Checks (DDL-TABLE-001)', () => {
 		);
 		expect(executeDDL).not.toHaveBeenCalled();
 		expect(generateVacuum).not.toHaveBeenCalled();
-	});
-
-	it('refuses borrowed-client CREATE INDEX CONCURRENTLY at the core boundary', async () => {
-		const { adapter, executeDDL, generateCreateIndex } = makeTxAdapter(true);
-		const tables = wrapTablesProxyWithDDL(
-			{ users: mockTable },
-			adapter,
-			undefined,
-		) as any;
-
-		await expect(
-			tables.users.indexes.create({
-				name: 'idx',
-				columns: ['id'],
-				concurrently: true,
-			}),
-		).rejects.toThrow(
-			'CREATE INDEX CONCURRENTLY cannot run inside a transaction block',
-		);
-		expect(executeDDL).not.toHaveBeenCalled();
-		expect(generateCreateIndex).not.toHaveBeenCalled();
 	});
 
 	it('throws when dropping index CONCURRENTLY inside a transaction', async () => {

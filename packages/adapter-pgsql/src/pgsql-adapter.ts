@@ -193,6 +193,7 @@ import type { GenerateDDLOptions } from './ddl/index.js';
 import {
 	generateCreateIndexSQL,
 	generateDropIndexSQL,
+	normalizeCreateIndexOptions,
 } from './ddl/index-operations.js';
 import { generateDDL as generateDDLStatements } from './ddl/public-api.js';
 import {
@@ -10213,8 +10214,16 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	generateCreateIndex(
 		table: string,
 		schemaName: string,
-		options: CreateIndexOptions,
+		input: CreateIndexOptions,
+		purpose?: 'execute',
 	): string {
+		const options = normalizeCreateIndexOptions(input);
+		if (purpose === 'execute' && options.concurrently && this.inTransaction) {
+			throw new InvalidOperationError(
+				'createIndex',
+				'CREATE INDEX CONCURRENTLY cannot run inside a transaction block',
+			);
+		}
 		const names = this.helperDeclaredNames(schemaName);
 		const physicalOptions =
 			names === undefined

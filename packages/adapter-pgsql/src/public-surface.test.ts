@@ -1,6 +1,28 @@
 import * as root from '@dbsp/adapter-pgsql';
+import type { PgCreateIndexOptions, PgIndexMethod } from '@dbsp/adapter-pgsql';
 import * as internal from '@dbsp/adapter-pgsql/internal';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+
+it('exports the PostgreSQL index method union and option types', () => {
+	expectTypeOf<PgIndexMethod>().toEqualTypeOf<
+		| 'btree'
+		| 'hash'
+		| 'gist'
+		| 'gin'
+		| 'brin'
+		| 'spgist'
+		| 'bloom'
+		| 'hnsw'
+		| 'ivfflat'
+		| 'bm25'
+	>();
+	const options = {
+		name: 'events_index',
+		columns: ['attributes'],
+		dialectOptions: { method: 'bloom' },
+	} satisfies PgCreateIndexOptions;
+	expect(options.dialectOptions.method).toBe('bloom');
+});
 
 // Split retired spellings so repository searches distinguish regressions from fixtures.
 const renamedExports = [

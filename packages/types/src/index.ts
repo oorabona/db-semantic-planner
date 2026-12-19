@@ -36,7 +36,6 @@ export type {
 	FeatureWarning,
 	IndexColumnDef,
 	IndexInfo,
-	IndexMethod,
 	IntrospectingAdapter,
 	IntrospectionResult,
 	NqlBindingColumnLineage,

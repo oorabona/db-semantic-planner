@@ -30,6 +30,7 @@ FunctionExpressionIntent	type	intent/expression-intent.ts
 GuardPredicate	type	transition/guard.ts
 GuardProtocol	type	transition/guard.ts
 GuardProtocolKind	type	transition/guard.ts
+IndexMethod	type	adapter.ts
 IsTypeSupported	type	dialects.ts
 JoinDefault	type	model-ir.ts
 JsonAggOrderKey	type	json-agg-order-key.ts

@@ -521,7 +521,7 @@ export interface BaseAdapter {
 	/**
 	 * Optional side-effect-free execution availability check.
 	 *
-	 * When present, core uses this instead of probing a raw connection handle.
+	 * When omitted, core checks the execution members on the adapter port.
 	 */
 	executionAvailable?(): boolean;
 
@@ -806,45 +806,26 @@ export interface RawSqlAdapter extends BaseAdapter {
 // Defined here so adapter.ts can reference them without importing from @dbsp/core.
 // ============================================================================
 
-/**
- * PostgreSQL index access method.
- */
-export type IndexMethod =
-	| 'btree'
-	| 'hash'
-	| 'gist'
-	| 'gin'
-	| 'brin'
-	| 'spgist'
-	| 'bloom'
-	| 'hnsw'
-	| 'ivfflat'
-	| 'bm25';
-
 /** A column reference in an index: either a column name or an expression. */
-export type IndexColumnDef =
+export type IndexColumnDef<DialectOptions = unknown> =
 	| string
 	| {
-			/** Column names in this physical SQL use database names after `dbCasing`; identifiers inside it are not rewritten. PostgreSQL requires a non-function expression key to have its own parentheses. */
-			expression: string;
-			opclass?: string;
+			/** Caller-authored SQL expression using physical column names. */
+			readonly expression: string;
+			readonly dialectOptions?: DialectOptions;
 	  };
 
 /** Options for CREATE INDEX. */
-export type CreateIndexOptions = {
+export type CreateIndexOptions<
+	DialectOptions = unknown,
+	ColumnDialectOptions = unknown,
+> = {
 	readonly name: string;
-	readonly columns: readonly IndexColumnDef[];
-	readonly method?: IndexMethod;
-	readonly opclass?: Readonly<Record<string, string>>;
-	readonly include?: readonly string[];
-	readonly with?: Readonly<Record<string, unknown>>;
-	/** Partial index predicate (WHERE clause). Column names in this physical SQL use database names after `dbCasing`; identifiers inside it are not rewritten. */
-	readonly where?: string;
+	readonly columns: readonly IndexColumnDef<ColumnDialectOptions>[];
 	readonly unique?: boolean;
-	/** PG15+ — valid only on UNIQUE indexes; declaring it on a non-unique index is a fail-loud error. */
-	readonly nullsNotDistinct?: boolean;
 	readonly ifNotExists?: boolean;
-	readonly concurrently?: boolean;
+	/** Options interpreted by the chosen adapter. */
+	readonly dialectOptions?: DialectOptions;
 };
 
 /** Options for DROP INDEX. */
@@ -925,11 +906,14 @@ export interface TableDDLGeneratorAdapter {
 
 	/**
 	 * Generate SQL for CREATE INDEX.
+	 * An executing helper supplies `purpose: 'execute'` so the adapter
+	 * can enforce execution restrictions for its dialect options.
 	 */
 	generateCreateIndex(
 		table: string,
 		schemaName: string,
 		options: CreateIndexOptions,
+		purpose?: 'execute',
 	): string;
 
 	/**

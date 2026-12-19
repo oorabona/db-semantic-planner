@@ -7,13 +7,201 @@
  * @module ddl/index-operations
  */
 
-import type { CreateIndexOptions, DropIndexOptions } from '@dbsp/core';
+import { InvalidOperationError } from '@dbsp/core';
+import type {
+	CreateIndexOptions,
+	DropIndexOptions,
+	IndexColumnDef,
+} from '@dbsp/types';
 import {
 	type IndexCapabilityContext,
 	type IndexRenderSpec,
 	renderCreateIndex,
 } from './index-render.js';
 import { quoteIdent } from './phases/utils.js';
+
+export type PgIndexMethod =
+	| 'btree'
+	| 'hash'
+	| 'gist'
+	| 'gin'
+	| 'brin'
+	| 'spgist'
+	| 'bloom'
+	| 'hnsw'
+	| 'ivfflat'
+	| 'bm25';
+
+export type PgIndexDialectOptions = {
+	readonly method?: PgIndexMethod;
+	readonly opclass?: Readonly<Record<string, string>>;
+	readonly include?: readonly string[];
+	readonly with?: Readonly<Record<string, unknown>>;
+	/** Partial index predicate written with physical column names. */
+	readonly where?: string;
+	/** PostgreSQL supports this option on unique indexes. */
+	readonly nullsNotDistinct?: boolean;
+	readonly concurrently?: boolean;
+};
+
+export type PgIndexColumnDialectOptions = {
+	readonly opclass?: string;
+};
+
+export type PgCreateIndexOptions = CreateIndexOptions<
+	PgIndexDialectOptions,
+	PgIndexColumnDialectOptions
+>;
+
+type PgIndexSqlColumn =
+	| string
+	| { readonly expression: string; readonly opclass?: string | undefined };
+
+type PgIndexSqlFlags = PgIndexDialectOptions &
+	Pick<CreateIndexOptions, 'unique' | 'ifNotExists'>;
+
+type PgCreateIndexSqlOptions = {
+	readonly name: string;
+	readonly columns: readonly PgIndexSqlColumn[];
+} & {
+	readonly [Key in keyof PgIndexSqlFlags]?: PgIndexSqlFlags[Key] | undefined;
+};
+
+type OptionField = {
+	readonly expected: string;
+	readonly accepts: (value: unknown) => boolean;
+};
+
+function isOptionRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const stringField = {
+	expected: 'a string',
+	accepts: (value: unknown) => typeof value === 'string',
+} satisfies OptionField;
+const booleanField = {
+	expected: 'a boolean',
+	accepts: (value: unknown) => typeof value === 'boolean',
+} satisfies OptionField;
+
+const indexFields = {
+	method: stringField,
+	opclass: {
+		expected: 'an object with string values',
+		accepts: (value) =>
+			isOptionRecord(value) && Object.values(value).every(stringField.accepts),
+	},
+	include: {
+		expected: 'an array of strings',
+		accepts: (value) =>
+			Array.isArray(value) && Array.from(value).every(stringField.accepts),
+	},
+	with: { expected: 'an object', accepts: isOptionRecord },
+	where: stringField,
+	nullsNotDistinct: booleanField,
+	concurrently: booleanField,
+} satisfies Record<keyof PgIndexDialectOptions, OptionField>;
+
+const expressionFields = {
+	opclass: stringField,
+} satisfies Record<keyof PgIndexColumnDialectOptions, OptionField>;
+
+function readDialectOptions<T extends object>(
+	value: unknown,
+	fields: Record<keyof T, OptionField>,
+	legacy: object,
+	location: string,
+): T {
+	if (!isOptionRecord(value)) {
+		throw new InvalidOperationError(
+			'createIndex',
+			`${location} must be an object.`,
+		);
+	}
+	const flatField = Object.keys(fields).find((field) =>
+		Object.hasOwn(legacy, field),
+	);
+	if (flatField !== undefined) {
+		throw new InvalidOperationError(
+			'createIndex',
+			`Use ${location}.${flatField} or the legacy flat field, without mixing both forms.`,
+		);
+	}
+	const entries: [string, unknown][] = [];
+	for (const key of Reflect.ownKeys(value)) {
+		if (typeof key !== 'string' || !Object.hasOwn(fields, key)) {
+			throw new InvalidOperationError(
+				'createIndex',
+				`${location} has an unknown option "${String(key)}".`,
+			);
+		}
+		const field = fields[key as keyof T];
+		const entry = value[key];
+		if (entry !== undefined && !field.accepts(entry)) {
+			throw new InvalidOperationError(
+				'createIndex',
+				`${location}.${key} must be ${field.expected}.`,
+			);
+		}
+		entries.push([key, entry]);
+	}
+	return Object.fromEntries(entries) as T;
+}
+
+function normalizeIndexColumn(
+	column: IndexColumnDef,
+	position: number,
+): PgIndexSqlColumn {
+	if (typeof column === 'string') return column;
+	const dialectOptions = column.dialectOptions;
+	const options =
+		dialectOptions === undefined
+			? (column as typeof column & PgIndexColumnDialectOptions)
+			: readDialectOptions<PgIndexColumnDialectOptions>(
+					dialectOptions,
+					expressionFields,
+					column,
+					`columns[${position}].dialectOptions`,
+				);
+	return { expression: column.expression, opclass: options.opclass };
+}
+
+/** Lower the table-helper options to the PostgreSQL renderer's flat input. */
+export function normalizeCreateIndexOptions(
+	options: CreateIndexOptions,
+): PgCreateIndexSqlOptions {
+	const dialectOptions = options.dialectOptions;
+	const {
+		method,
+		opclass,
+		include,
+		with: storage,
+		where,
+		nullsNotDistinct,
+		concurrently,
+	} = dialectOptions === undefined
+		? (options as CreateIndexOptions & PgIndexDialectOptions)
+		: readDialectOptions<PgIndexDialectOptions>(
+				dialectOptions,
+				indexFields,
+				options,
+				'dialectOptions',
+			);
+	return {
+		name: options.name,
+		columns: options.columns.map(normalizeIndexColumn),
+		unique: options.unique,
+		ifNotExists: options.ifNotExists,
+		method,
+		opclass,
+		include,
+		with: storage,
+		where,
+		nullsNotDistinct,
+		concurrently,
+	};
+}
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -77,7 +265,7 @@ function validateSchemaName(schemaName: string): string {
 export function generateCreateIndexSQL(
 	table: string,
 	schemaName: string,
-	options: CreateIndexOptions,
+	options: PgCreateIndexSqlOptions,
 	context?: IndexCapabilityContext,
 ): string {
 	const validatedSchemaName = validateSchemaName(schemaName);

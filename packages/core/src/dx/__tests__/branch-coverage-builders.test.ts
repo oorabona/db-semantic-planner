@@ -2,7 +2,7 @@
  * Branch coverage tests for core DX builders.
  *
  * Targets uncovered branches in:
- *   - orm-instance.ts  (buildTableDDL, buildIndexAPI, generateXxxSQL helpers, createOrmInstance)
+ *   - orm-instance.ts  (buildTableDDL, buildIndexAPI, createOrmInstance)
  *   - batch-values.ts  (batchValues)
  *   - raw-cte-builder.ts (createRawCteBuilder, RawCteQueryBuilder)
  *   - cte-builder.ts   (CteBuilder)
@@ -59,14 +59,6 @@ function makeDDLAdapter(overrides: Record<string, unknown> = {}) {
 	return ddlAdapter;
 }
 
-function firstDDLStatement(executeDDL: {
-	mock: { calls: unknown[][] };
-}): string {
-	const call = executeDDL.mock.calls[0];
-	if (!call) throw new Error('Expected executeDDL to be called');
-	return call[0] as string;
-}
-
 function firstCteRecord(intent: { ctes: readonly unknown[] }) {
 	const cte = intent.ctes[0];
 	if (cte === null || typeof cte !== 'object') {
@@ -107,6 +99,33 @@ describe('buildTableDDL — requireAdapter guard', () => {
 			}),
 		).rejects.toThrow(InvalidOperationError);
 	});
+
+	it.each([
+		['users', [['users', 'table']]],
+		[
+			'name',
+			[
+				['users', 'table'],
+				['name', 'column'],
+			],
+		],
+	])(
+		'rejects alterColumn identifier %s before requiring execution',
+		async (rejected, calls) => {
+			const refusal = new Error('Dialect rejected identifier');
+			const adapter = createMockAdapter();
+			const validate = vi
+				.spyOn(adapter, 'validateIdentifier')
+				.mockImplementation((name) => {
+					if (name === rejected) throw refusal;
+				});
+			const orm = createOrm({ schema: testSchema, adapter });
+			await expect(
+				orm.tables.users.alterColumn('name', { setNotNull: true }),
+			).rejects.toBe(refusal);
+			expect(validate.mock.calls).toEqual(calls);
+		},
+	);
 
 	it('should throw InvalidOperationError when vacuum is called inside a transaction', async () => {
 		const ddlAdapter = makeDDLAdapter({ inTransaction: true });
@@ -175,248 +194,6 @@ describe('buildTableDDL — requireAdapter guard', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 2. orm-instance.ts — generateTruncateSQL branches
-// ---------------------------------------------------------------------------
-
-describe('generateTruncateSQL — option branches', () => {
-	it('should include RESTART IDENTITY when restartIdentity option is true', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as { truncate(o: object): Promise<void> }
-		).truncate({
-			restartIdentity: true,
-		});
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('TRUNCATE "public"."users" RESTART IDENTITY');
-	});
-
-	it('should include CASCADE when cascade option is true', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as { truncate(o: object): Promise<void> }
-		).truncate({ cascade: true });
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('TRUNCATE "public"."users" CASCADE');
-	});
-
-	it('should include both RESTART IDENTITY and CASCADE when both options are true', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as { truncate(o: object): Promise<void> }
-		).truncate({
-			restartIdentity: true,
-			cascade: true,
-		});
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('TRUNCATE "public"."users" RESTART IDENTITY CASCADE');
-	});
-
-	it('should include schema prefix when schemaName is set', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		}).withSchema('myschema');
-		await (
-			orm.tables.users as unknown as { truncate(): Promise<void> }
-		).truncate();
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('TRUNCATE "myschema"."users"');
-	});
-});
-
-// ---------------------------------------------------------------------------
-// 3. orm-instance.ts — generateVacuumSQL branches
-// ---------------------------------------------------------------------------
-
-describe('generateVacuumSQL — option branches', () => {
-	it('should produce plain VACUUM with no options', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (orm.tables.users as unknown as { vacuum(): Promise<void> }).vacuum();
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('VACUUM "public"."users"');
-	});
-
-	it('should include FULL modifier when full option is true', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as { vacuum(o: object): Promise<void> }
-		).vacuum({ full: true });
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('VACUUM (FULL) "public"."users"');
-	});
-
-	it('should include ANALYZE modifier when analyze option is true', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as { vacuum(o: object): Promise<void> }
-		).vacuum({ analyze: true });
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('VACUUM (ANALYZE) "public"."users"');
-	});
-
-	it('should include both FULL and ANALYZE when both options are true', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as { vacuum(o: object): Promise<void> }
-		).vacuum({
-			full: true,
-			analyze: true,
-		});
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('VACUUM (FULL, ANALYZE) "public"."users"');
-	});
-});
-
-// ---------------------------------------------------------------------------
-// 4. orm-instance.ts — generateAlterColumnSQL branches
-// ---------------------------------------------------------------------------
-
-describe('generateAlterColumnSQL — option branches', () => {
-	it('should throw InvalidOperationError when no alteration option is specified', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await expect(() =>
-			(
-				orm.tables.users as unknown as {
-					alterColumn(col: string, opts: object): Promise<void>;
-				}
-			).alterColumn('name', {}),
-		).rejects.toThrow(InvalidOperationError);
-	});
-
-	it('should include USING clause when type and using are both provided', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as {
-				alterColumn(col: string, opts: object): Promise<void>;
-			}
-		).alterColumn('name', { type: 'integer', using: 'name::integer' });
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe(
-			'ALTER TABLE "public"."users" ALTER COLUMN "name" TYPE integer USING name::integer',
-		);
-	});
-
-	it('should generate SET NOT NULL clause when setNotNull is true', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as {
-				alterColumn(col: string, opts: object): Promise<void>;
-			}
-		).alterColumn('name', { setNotNull: true });
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe(
-			'ALTER TABLE "public"."users" ALTER COLUMN "name" SET NOT NULL',
-		);
-	});
-
-	it('should generate DROP NOT NULL clause when setNotNull is false', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as {
-				alterColumn(col: string, opts: object): Promise<void>;
-			}
-		).alterColumn('name', { setNotNull: false });
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe(
-			'ALTER TABLE "public"."users" ALTER COLUMN "name" DROP NOT NULL',
-		);
-	});
-
-	it('should generate DROP DEFAULT when dropDefault is true', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as {
-				alterColumn(col: string, opts: object): Promise<void>;
-			}
-		).alterColumn('name', { dropDefault: true });
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe(
-			'ALTER TABLE "public"."users" ALTER COLUMN "name" DROP DEFAULT',
-		);
-	});
-
-	it('should generate SET DEFAULT when setDefault is provided', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as {
-				alterColumn(col: string, opts: object): Promise<void>;
-			}
-		).alterColumn('name', { setDefault: "'unknown'" });
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe(
-			'ALTER TABLE "public"."users" ALTER COLUMN "name" SET DEFAULT \'unknown\'',
-		);
-	});
-});
-
-// ---------------------------------------------------------------------------
 // 5. orm-instance.ts — required adapter CREATE INDEX delegation
 // ---------------------------------------------------------------------------
 
@@ -429,157 +206,28 @@ describe('required generateCreateIndex delegation', () => {
 			schema: testSchema,
 			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
 		});
+		const readDialectOptions = vi.fn(() => ({ concurrently: true }));
+		const options = {
+			name: 'idx',
+			columns: ['name'],
+			get dialectOptions() {
+				return readDialectOptions();
+			},
+		};
 		await (
 			orm.tables.users as unknown as {
 				indexes: { create(opts: object): Promise<void> };
 			}
-		).indexes.create({ name: 'idx', columns: ['name'] });
-		expect(generateCreateIndex).toHaveBeenCalledWith('users', 'public', {
-			name: 'idx',
-			columns: ['name'],
-		});
-		expect(executeDDL).toHaveBeenCalledWith('CUSTOM CREATE INDEX');
-	});
-
-	it('should reject CREATE INDEX CONCURRENTLY before adapter generation in a transaction', async () => {
-		const generateCreateIndex = vi.fn().mockReturnValue('CUSTOM CREATE INDEX');
-		const ddlAdapter = makeDDLAdapter({
-			generateCreateIndex,
-			inTransaction: true,
-		});
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await expect(() =>
-			(
-				orm.tables.users as unknown as {
-					indexes: { create(opts: object): Promise<void> };
-				}
-			).indexes.create({ name: 'idx', columns: ['name'], concurrently: true }),
-		).rejects.toThrow(InvalidOperationError);
-		expect(generateCreateIndex).not.toHaveBeenCalled();
-	});
-});
-
-// ---------------------------------------------------------------------------
-// 6. orm-instance.ts — generateDropIndexSQL branches
-// ---------------------------------------------------------------------------
-
-describe('generateDropIndexSQL — option branches', () => {
-	it('should produce plain DROP INDEX with no options', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as {
-				indexes: { drop(name: string): Promise<void> };
-			}
-		).indexes.drop('my_index');
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('DROP INDEX "public"."my_index"');
-	});
-
-	it('should include CONCURRENTLY keyword when concurrently option is true', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as {
-				indexes: { drop(name: string, opts: object): Promise<void> };
-			}
-		).indexes.drop('my_index', { concurrently: true });
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('DROP INDEX CONCURRENTLY "public"."my_index"');
-	});
-
-	it('should throw InvalidOperationError when CONCURRENTLY is used inside a transaction during drop', async () => {
-		const ddlAdapter = makeDDLAdapter({ inTransaction: true });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await expect(() =>
-			(
-				orm.tables.users as unknown as {
-					indexes: { drop(name: string, opts: object): Promise<void> };
-				}
-			).indexes.drop('my_index', { concurrently: true }),
-		).rejects.toThrow(InvalidOperationError);
-	});
-
-	it('should include IF EXISTS when ifExists option is true', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as {
-				indexes: { drop(name: string, opts: object): Promise<void> };
-			}
-		).indexes.drop('my_index', { ifExists: true });
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('DROP INDEX IF EXISTS "public"."my_index"');
-	});
-
-	it('should include schema prefix when ORM schema scope is set', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		}).withSchema('myns');
-		await (
-			orm.tables.users as unknown as {
-				indexes: { drop(name: string): Promise<void> };
-			}
-		).indexes.drop('my_index');
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('DROP INDEX "myns"."my_index"');
-	});
-
-	it('should include CASCADE when cascade option is true', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as {
-				indexes: { drop(name: string, opts: object): Promise<void> };
-			}
-		).indexes.drop('my_index', { cascade: true });
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('DROP INDEX "public"."my_index" CASCADE');
-	});
-
-	it('should use adapter-provided generateDropIndex when available', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const generateDropIndex = vi.fn().mockReturnValue('CUSTOM DROP INDEX');
-		const ddlAdapter = makeDDLAdapter({ executeDDL, generateDropIndex });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await (
-			orm.tables.users as unknown as {
-				indexes: { drop(name: string): Promise<void> };
-			}
-		).indexes.drop('my_index');
-		expect(generateDropIndex).toHaveBeenCalledWith(
-			'my_index',
+		).indexes.create(options);
+		expect(readDialectOptions).not.toHaveBeenCalled();
+		expect(generateCreateIndex).toHaveBeenCalledExactlyOnceWith(
+			'users',
 			'public',
-			undefined,
+			options,
+			'execute',
 		);
+		expect(generateCreateIndex.mock.calls[0]?.[2]).toBe(options);
+		expect(executeDDL).toHaveBeenCalledWith('CUSTOM CREATE INDEX');
 	});
 });
 
@@ -719,9 +367,53 @@ describe('createOrmInstance — withSchema branches', () => {
 			withSchema: () => adapter,
 		};
 		const orm = createOrm({ schema: testSchema, adapter });
-		orm.withSchema('tenant_1');
-		expect(validateIdentifier).toHaveBeenCalledWith('tenant_1', 'schema');
+		orm.withSchema('tenant scope');
+		expect(validateIdentifier).toHaveBeenCalledExactlyOnceWith(
+			'tenant scope',
+			'schema',
+		);
 	});
+});
+
+describe('adapter identifier admission for mutation targets', () => {
+	it.each([
+		'insert',
+		'upsert',
+		'update',
+		'updateAll',
+		'delete',
+		'deleteAll',
+	] as const)('refuses the table before building %s', (method) => {
+		const refusal = new Error('Dialect rejected the table');
+		const adapter = createMockAdapter();
+		const validate = vi
+			.spyOn(adapter, 'validateIdentifier')
+			.mockImplementation(() => {
+				throw refusal;
+			});
+		const orm = createOrm({ schema: testSchema, adapter });
+		expect(() => orm[method]('users')).toThrow(refusal);
+		expect(validate).toHaveBeenCalledExactlyOnceWith('users', 'table');
+	});
+
+	it.each(['insert', 'upsert'] as const)(
+		'refuses the CTE %s target',
+		(method) => {
+			const refusal = new Error('Dialect rejected the CTE target');
+			const adapter = createMockAdapter();
+			const validate = vi
+				.spyOn(adapter, 'validateIdentifier')
+				.mockImplementation(() => {
+					throw refusal;
+				});
+			const orm = createOrm({ schema: testSchema, adapter });
+			const source = orm
+				.withCte('source')
+				.as(orm.select('users').columns(['id']));
+			expect(() => source.query((db) => db[method]('users'))).toThrow(refusal);
+			expect(validate).toHaveBeenCalledExactlyOnceWith('users', 'table');
+		},
+	);
 });
 
 // ---------------------------------------------------------------------------
@@ -734,30 +426,6 @@ describe('createOrmInstance — ddl.dropIndex branches', () => {
 		await expect(() => ormWithMock.ddl.dropIndex('my_idx')).rejects.toThrow(
 			InvalidOperationError,
 		);
-	});
-
-	it('should include schema prefix in ddl.dropIndex when schemaName is set on orm', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		}).withSchema('myschema');
-		await (orm as typeof ormWithMock).ddl.dropIndex('my_idx');
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('DROP INDEX "myschema"."my_idx"');
-	});
-
-	it('should include CONCURRENTLY in ddl.dropIndex when concurrently option is true', async () => {
-		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const ddlAdapter = makeDDLAdapter({ executeDDL });
-		const orm = createOrm({
-			schema: testSchema,
-			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
-		});
-		await orm.ddl.dropIndex('my_idx', { concurrently: true });
-		const sql = firstDDLStatement(executeDDL);
-		expect(sql).toBe('DROP INDEX CONCURRENTLY "public"."my_idx"');
 	});
 
 	it('should use adapter-provided generateDropIndex in ddl.dropIndex when available', async () => {

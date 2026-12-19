@@ -72,30 +72,9 @@ function makeDDLAdapter() {
 			return `ALTER TABLE ${tbl} ${clauses.join(', ')}`;
 		},
 	);
-	const generateCreateIndex = vi.fn(
-		(table: string, schemaName: string, options: CreateIndexOptions) => {
-			const tbl = `${schemaName}.${table}`;
-			const parts: string[] = ['CREATE'];
-			if (options.unique) parts.push('UNIQUE');
-			parts.push('INDEX');
-			if (options.concurrently) parts.push('CONCURRENTLY');
-			if (options.ifNotExists) parts.push('IF NOT EXISTS');
-			parts.push(String(options.name));
-			parts.push('ON');
-			parts.push(tbl);
-			if (options.method) parts.push(`USING ${options.method}`);
-			const cols = options.columns
-				.map((column) =>
-					typeof column === 'string' ? column : column.expression,
-				)
-				.join(', ');
-			parts.push(`(${cols})`);
-			if (options.unique && options.nullsNotDistinct) {
-				parts.push('NULLS NOT DISTINCT');
-			}
-			return parts.join(' ');
-		},
-	);
+	const generateCreateIndex = vi
+		.fn()
+		.mockReturnValue('adapter index statement');
 	const generateDropIndex = vi.fn(
 		(name: string, schemaName: string, options?: DropIndexOptions) => {
 			const parts: string[] = ['DROP INDEX'];
@@ -257,18 +236,29 @@ describe('orm.tables.X.truncate()', () => {
 	it('uses the adapter schema when the ORM is not schema-scoped', async () => {
 		const { adapter, generateTruncate } = makeDDLAdapter();
 		(adapter as Adapter & { getSchemaName(): string }).getSchemaName = () =>
-			'adapter_schema';
+			'adapter schema';
+		const validateIdentifier = vi.spyOn(adapter, 'validateIdentifier');
 		const proxy = wrapTablesProxyWithDDL(
 			{ users: {} },
 			adapter,
 			undefined,
 		) as TableProxy;
 		await proxy.users.truncate();
+		expect(validateIdentifier).toHaveBeenCalledExactlyOnceWith(
+			'adapter schema',
+			'schema',
+		);
 		expect(generateTruncate).toHaveBeenCalledWith(
 			'users',
-			'adapter_schema',
+			'adapter schema',
 			undefined,
 		);
+		const refusal = new Error('Rejected adapter schema');
+		validateIdentifier.mockImplementation(() => {
+			throw refusal;
+		});
+		await expect(proxy.users.truncate()).rejects.toBe(refusal);
+		expect(generateTruncate).toHaveBeenCalledOnce();
 	});
 
 	it('throws when adapter has no executeDDL', async () => {
@@ -418,13 +408,16 @@ describe('orm.tables.X.indexes.create()', () => {
 			name: 'idx_users_email',
 			columns: ['email'],
 		});
-		expect(generateCreateIndex).toHaveBeenCalledWith('users', 'public', {
-			name: 'idx_users_email',
-			columns: ['email'],
-		});
-		expect(executeDDL).toHaveBeenCalledWith(
-			expect.stringContaining('CREATE INDEX'),
+		expect(generateCreateIndex).toHaveBeenCalledWith(
+			'users',
+			'public',
+			{
+				name: 'idx_users_email',
+				columns: ['email'],
+			},
+			'execute',
 		);
+		expect(executeDDL).toHaveBeenCalledWith('adapter index statement');
 	});
 
 	it('lets the runtime helper request IF NOT EXISTS', async () => {
@@ -441,17 +434,20 @@ describe('orm.tables.X.indexes.create()', () => {
 			ifNotExists: true,
 		});
 
-		expect(generateCreateIndex).toHaveBeenCalledWith('users', 'public', {
-			name: 'idx_users_email',
-			columns: ['email'],
-			ifNotExists: true,
-		});
-		expect(executeDDL).toHaveBeenCalledWith(
-			'CREATE INDEX IF NOT EXISTS idx_users_email ON public.users (email)',
+		expect(generateCreateIndex).toHaveBeenCalledWith(
+			'users',
+			'public',
+			{
+				name: 'idx_users_email',
+				columns: ['email'],
+				ifNotExists: true,
+			},
+			'execute',
 		);
+		expect(executeDDL).toHaveBeenCalledWith('adapter index statement');
 	});
 
-	it('forwards nullsNotDistinct to adapter SQL generation', async () => {
+	it('forwards the options and execution purpose without inspecting dialect options', async () => {
 		const { adapter, executeDDL, generateCreateIndex } = makeDDLAdapter();
 		const idxProxy = wrapTablesProxyWithDDL(
 			{ users: {} },
@@ -459,22 +455,22 @@ describe('orm.tables.X.indexes.create()', () => {
 			undefined,
 		) as IndexProxy;
 
-		await idxProxy.users.indexes.create({
-			name: 'uk_users_email_nulls',
+		const readDialectOptions = vi.fn(() => ({ nullsNotDistinct: true }));
+		const options = {
+			name: 'uk_users_email',
 			columns: ['email'],
 			unique: true,
-			nullsNotDistinct: true,
-		});
-
-		expect(generateCreateIndex).toHaveBeenCalledWith('users', 'public', {
-			name: 'uk_users_email_nulls',
-			columns: ['email'],
-			unique: true,
-			nullsNotDistinct: true,
-		});
-		expect(executeDDL).toHaveBeenCalledWith(
-			'CREATE UNIQUE INDEX uk_users_email_nulls ON public.users (email) NULLS NOT DISTINCT',
-		);
+			get dialectOptions() {
+				return readDialectOptions();
+			},
+		};
+		await idxProxy.users.indexes.create(options);
+		expect(readDialectOptions).not.toHaveBeenCalled();
+		const [table, schema, received, purpose] =
+			generateCreateIndex.mock.calls[0] ?? [];
+		expect([table, schema, purpose]).toEqual(['users', 'public', 'execute']);
+		expect(received).toBe(options);
+		expect(executeDDL).toHaveBeenCalledWith('adapter index statement');
 	});
 
 	it('passes schema to adapter.generateCreateIndex', async () => {
@@ -482,54 +478,47 @@ describe('orm.tables.X.indexes.create()', () => {
 		const idxProxy = wrapTablesProxyWithDDL(
 			{ users: {} },
 			adapter,
-			'public',
+			'tenant_8',
 		) as IndexProxy;
 		await idxProxy.users.indexes.create({
 			name: 'idx_x',
 			columns: ['id'],
 		});
-		expect(generateCreateIndex).toHaveBeenCalledWith('users', 'public', {
-			name: 'idx_x',
-			columns: ['id'],
-		});
-	});
-
-	it('throws when CONCURRENTLY inside transaction', async () => {
-		const { adapter } = makeDDLAdapter();
-		Object.defineProperty(adapter, 'inTransaction', { value: true });
-		const idxProxy = wrapTablesProxyWithDDL(
-			{ users: {} },
-			adapter,
-			undefined,
-		) as IndexProxy;
-		await expect(
-			idxProxy.users.indexes.create({
+		expect(generateCreateIndex).toHaveBeenCalledWith(
+			'users',
+			'tenant_8',
+			{
 				name: 'idx_x',
 				columns: ['id'],
-				concurrently: true,
-			}),
-		).rejects.toThrow(
-			'CREATE INDEX CONCURRENTLY cannot run inside a transaction',
+			},
+			'execute',
 		);
 	});
 
-	it('refuses CONCURRENTLY when adapter omits inTransaction', async () => {
+	it('preserves the generator refusal before DDL execution', async () => {
 		const { adapter, executeDDL, generateCreateIndex } = makeDDLAdapter();
-		Reflect.deleteProperty(adapter, 'inTransaction');
+		const refusal = new Error('Adapter refused index execution');
+		generateCreateIndex.mockImplementation(() => {
+			throw refusal;
+		});
 		const idxProxy = wrapTablesProxyWithDDL(
 			{ users: {} },
 			adapter,
 			undefined,
 		) as IndexProxy;
 
-		await expect(
-			idxProxy.users.indexes.create({
-				name: 'idx_x',
-				columns: ['id'],
-				concurrently: true,
-			}),
-		).rejects.toThrow('inTransaction: boolean');
-		expect(generateCreateIndex).not.toHaveBeenCalled();
+		const options = {
+			name: 'idx_x',
+			columns: ['id'],
+			dialectOptions: { concurrently: true },
+		};
+		await expect(idxProxy.users.indexes.create(options)).rejects.toBe(refusal);
+		expect(generateCreateIndex).toHaveBeenCalledExactlyOnceWith(
+			'users',
+			'public',
+			options,
+			'execute',
+		);
 		expect(executeDDL).not.toHaveBeenCalled();
 	});
 });
@@ -598,6 +587,36 @@ describe('orm.tables.X.indexes.drop()', () => {
 				cascade: true,
 			},
 		);
+	});
+
+	it('uses the scoped generator and keeps the selected schema on success and refusal', async () => {
+		const { adapter, executeDDL, generateDropIndex } = makeDDLAdapter();
+		const generateTableDropIndex = vi
+			.fn()
+			.mockReturnValue('scoped drop statement');
+		const table = wrapTablesProxyWithDDL(
+			{ users: {} },
+			{ ...adapter, generateTableDropIndex } as Adapter,
+			'selected_schema',
+		) as { users: { indexes: IndexProxy } };
+		const options = { schema: 'displaced_schema', ifExists: true };
+		await table.users.indexes.drop('idx_users', options);
+		expect(generateTableDropIndex).toHaveBeenCalledExactlyOnceWith(
+			'users',
+			'idx_users',
+			'selected_schema',
+			{ ifExists: true },
+		);
+		expect(executeDDL).toHaveBeenCalledExactlyOnceWith('scoped drop statement');
+		const refusal = new Error('Scoped generator refused');
+		generateTableDropIndex.mockImplementation(() => {
+			throw refusal;
+		});
+		await expect(table.users.indexes.drop('idx_users', options)).rejects.toBe(
+			refusal,
+		);
+		expect(generateDropIndex).not.toHaveBeenCalled();
+		expect(executeDDL).toHaveBeenCalledOnce();
 	});
 
 	it('throws when CONCURRENTLY inside transaction', async () => {

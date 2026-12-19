@@ -84,10 +84,12 @@ export async function createExtensionFeatureIndexes(
 		await tables.vectors.indexes.create({
 			name: 'idx_extension_vectors_embedding_hnsw',
 			columns: ['embedding'],
-			method: 'hnsw',
-			opclass: { embedding: 'vector_cosine_ops' },
-			with: { m: 16, ef_construction: 64 },
 			ifNotExists: true,
+			dialectOptions: {
+				method: 'hnsw',
+				opclass: { embedding: 'vector_cosine_ops' },
+				with: { m: 16, ef_construction: 64 },
+			},
 		});
 	}
 
@@ -95,9 +97,11 @@ export async function createExtensionFeatureIndexes(
 		await tables.documents.indexes.create({
 			name: 'idx_extension_documents_bm25',
 			columns: ['id', 'title', 'body'],
-			method: 'bm25',
-			with: { key_field: "'id'" },
 			ifNotExists: true,
+			dialectOptions: {
+				method: 'bm25',
+				with: { key_field: "'id'" },
+			},
 		});
 	}
 }

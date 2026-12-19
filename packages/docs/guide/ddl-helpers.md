@@ -81,15 +81,25 @@ orm.tables.users.indexes.exists(name)  // name: string → Promise<boolean>
 |-------|------|----------|-------------|
 | `name` | `string` | yes | Index name |
 | `columns` | `IndexColumnDef[]` | yes | Columns to index |
-| `method` | `IndexMethod` | no | Access method: `btree` (default), `hash`, `gist`, `gin`, `brin`, `spgist`, `bloom`, `hnsw`, `ivfflat`, `bm25` |
-| `opclass` | `Record<string, string>` | no | Per-column operator class (e.g. `{ vector: 'vector_cosine_ops' }`) |
-| `include` | `string[]` | no | Covering index columns (INCLUDE) |
-| `with` | `Record<string, unknown>` | no | Storage parameters (e.g. `{ m: 16, ef_construction: 64 }`) |
-| `where` | `string` | no | Partial index predicate (raw SQL — see Gotchas) |
 | `unique` | `boolean` | no | Unique index |
-| `nullsNotDistinct` | `boolean` | no | PG15+ `NULLS NOT DISTINCT`; valid only on unique indexes and fails loudly on non-unique indexes |
 | `ifNotExists` | `boolean` | no | Skip if already exists |
-| `concurrently` | `boolean` | no | Non-blocking CREATE INDEX CONCURRENTLY |
+| `dialectOptions` | Adapter-specific object | no | Options interpreted by the selected adapter |
+
+For PostgreSQL, use `PgCreateIndexOptions` from `@dbsp/adapter-pgsql` for type checking when authoring the options.
+
+| PostgreSQL `dialectOptions` field | Type | Description |
+|-------|------|-------------|
+| `method` | `PgIndexMethod` | Access method such as `btree` (default), `gin`, `gist` or `hnsw` |
+| `opclass` | `Record<string, string>` | Per-column operator classes |
+| `include` | `string[]` | Covering index columns |
+| `with` | `Record<string, unknown>` | Storage parameters |
+| `where` | `string` | Partial index predicate in physical SQL |
+| `nullsNotDistinct` | `boolean` | `NULLS NOT DISTINCT` on a unique index |
+| `concurrently` | `boolean` | Non-blocking CREATE INDEX CONCURRENTLY |
+
+Each expression key accepts its own `dialectOptions.opclass`. The PostgreSQL adapter refuses invalid or unknown fields inside these option objects before running DDL.
+
+When upgrading TypeScript callers, move the PostgreSQL fields on the index and its expression keys into their respective `dialectOptions` objects. Move `IndexMethod` imports to `PgIndexMethod` from `@dbsp/adapter-pgsql`. Existing JavaScript callers can still use the flat options. Mixing flat and nested PostgreSQL options at the same level is rejected.
 
 **`DropIndexOptions`** fields: `{ ifExists?, cascade?, concurrently? }`
 
@@ -157,18 +167,20 @@ VACUUM FULL ANALYZE "public"."events"
 ```typescript
 // doctest: skip — exec-only DDL operation; requires a real PostgreSQL connection and table bootstrap
 import { schema, createOrm } from '@dbsp/core';
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { createPgAdapter, type PgCreateIndexOptions } from '@dbsp/adapter-pgsql';
 const __db = schema({ embeddings: { id: 'integer', vector: { type: 'text', dbType: 'vector(384)', nullable: true } } });
 const __orm = createOrm({ schema: __db, adapter: createPgAdapter(pool) });
 
 await __orm.tables.embeddings.indexes.create({
   name: 'idx_embeddings_vector_hnsw',
   columns: ['vector'],
-  method: 'hnsw',
-  opclass: { vector: 'vector_cosine_ops' },
-  with: { m: 16, ef_construction: 64 },
   ifNotExists: true,
-})
+  dialectOptions: {
+    method: 'hnsw',
+    opclass: { vector: 'vector_cosine_ops' },
+    with: { m: 16, ef_construction: 64 },
+  },
+} satisfies PgCreateIndexOptions)
 ```
 
 Generated SQL:
@@ -180,18 +192,20 @@ CREATE INDEX IF NOT EXISTS "idx_embeddings_vector_hnsw"
 
 ### 4. Expression index (partial)
 
-Index expressions and `where` predicates are physical SQL: column names must be
+Index expressions and `dialectOptions.where` predicates are physical SQL: column names must be
 the database names after `dbCasing`, and identifiers in the SQL text are not
 rewritten. PostgreSQL requires a key that is not a function call to have its
 own parentheses.
 
 ```typescript
 // doctest: real-db-only — requires a live PostgreSQL connection
+import type { PgCreateIndexOptions } from '@dbsp/adapter-pgsql';
+
 await orm.tables.users.indexes.create({
   name: 'idx_users_email_lower',
   columns: [{ expression: 'lower(email)' }],
-  where: '"active" = true',
-})
+  dialectOptions: { where: '"active" = true' },
+} satisfies PgCreateIndexOptions)
 ```
 
 Generated SQL:
@@ -258,7 +272,7 @@ console.log(`embeddings table: ${(size / 1024 / 1024).toFixed(1)} MB`)
 
 ## Key Files
 
-- **Option types:** `packages/types/src/adapter.ts` — `TruncateOptions`, `VacuumOptions`, `AlterColumnOptions`, `CreateIndexOptions`, `DropIndexOptions`, `IndexInfo`, `IndexMethod`
+- **Option types:** `packages/types/src/adapter.ts` for shared types and `packages/adapter-pgsql/src/ddl/index-operations.ts` for PostgreSQL index options
 - **TableDDL / TableIndexes types:** `packages/core/src/dx/table-ddl-types.ts` — public interface
 - **Core delegation:** `packages/core/src/dx/orm-instance.ts` — `buildTableDDL()`, delegates all SQL generation to adapter
 - **Adapter SQL (tables):** `packages/adapter-pgsql/src/pgsql-adapter.ts` — `generateTruncate()`, `generateVacuum()`, `generateAlterColumn()`
@@ -267,10 +281,11 @@ console.log(`embeddings table: ${(size / 1024 / 1024).toFixed(1)} MB`)
 ## Gotchas
 
 - **VACUUM cannot run inside a transaction** — calling `vacuum()` will throw if called within a transaction block. The adapter executes it outside any transaction automatically, but if you wrap it manually you'll get a PostgreSQL error.
-- **CREATE INDEX CONCURRENTLY cannot run inside a transaction** — same constraint. Use `concurrently: true` only outside explicit transaction blocks.
-- **`where` in `CreateIndexOptions` is raw SQL** — it is not parameterized. Never interpolate untrusted user input into this field. Use hard-coded SQL expressions only (e.g. `'"active" = true'`).
+- **CREATE INDEX CONCURRENTLY cannot run inside a transaction** — use `dialectOptions.concurrently: true` outside explicit transaction blocks.
+- **`dialectOptions.where` is raw SQL** — use hard-coded SQL expressions (e.g. `'"active" = true'`).
 - **`expression` in `CreateIndexOptions` is raw SQL** — it is not parameterized, and identifiers inside it are not rewritten. Use database column names after `dbCasing`; wrap non-function expression keys in their own parentheses as PostgreSQL requires.
 - **`using` and SQL-form `setDefault` in `AlterColumnOptions` are raw SQL** — `using`, `setDefault: { sql }` and a `setDefault` string ending in `()` are emitted as SQL, not parameterized. Write them in code; never build them from request data.
 - **`storageSize()` uses `pg_total_relation_size`** — this includes the table heap, indexes, and TOAST storage. For heap-only size use `pg_relation_size`.
-- **Core generates zero SQL** — all DDL SQL is delegated to the adapter. If you use `createPgCompileOnlyAdapter()`, DDL methods that require a live connection (truncate, vacuum, storageSize) will throw.
+- **The adapter generates SQL for these DDL helpers.** Truncate, vacuum, alter-column and either index-drop helper require the corresponding adapter generator. Table-scoped drop prefers `generateTableDropIndex()` before `generateDropIndex()`; the global shortcut uses `generateDropIndex()`. PostgreSQL wrappers forward the `'execute'` argument when delegating `generateCreateIndex()` from an executing helper.
+- **Adapter-backed identifier checks use the adapter's diagnostic.** PostgreSQL reports `InvalidIdentifierError` with the authored name and its role.
 - **`alterColumn` with `setNotNull: true`** triggers a full table scan in PostgreSQL to validate the constraint. On large tables, prefer adding a CHECK constraint first and then promoting it.
