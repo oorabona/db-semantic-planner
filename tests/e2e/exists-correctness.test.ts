@@ -46,6 +46,7 @@ import {
 	star,
 	subquery,
 } from '@dbsp/core';
+import type { QueryConfig } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
 	closeTestDb,
@@ -927,11 +928,49 @@ describe('mutation WHERE with a quantifier or a dotted relation path touches exa
 			.execute()) as Array<{ name: string }>;
 		expect(sortedNames(inactive)).toEqual(['Alice', 'Carol']);
 
-		const deleteUsers = scoped.delete('users');
-		const deleted = await deleteUsers
-			.where(eq('posts.title', 'y'))
-			.affectedRows();
-		expect(deleted).toBe(2);
+		const client = await (await getTestPool()).connect();
+		const query = vi.spyOn(client, 'query');
+		try {
+			const deleteUsers = createOrm({
+				model: existsCorrectnessModel,
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					dbCasing: 'snake_case',
+				}),
+			})
+				.withSchema(MUTATION_SCHEMA)
+				.delete('users');
+			const deleted = await deleteUsers
+				.where(eq('posts.title', 'y'))
+				.affectedRows();
+			expect(deleted).toBe(2);
+			const statements = query.mock.calls
+				.map(
+					([command, parameters]: readonly [
+						string | QueryConfig,
+						...unknown[],
+					]) =>
+						typeof command === 'string'
+							? { text: command, values: parameters }
+							: { text: command.text, values: command.values },
+				)
+				.filter(
+					({ text }) =>
+						!/^(?:SAVEPOINT|ROLLBACK TO SAVEPOINT|RELEASE SAVEPOINT) /.test(
+							text,
+						),
+				);
+			expect(statements).toStrictEqual([
+				{
+					text: 'DELETE FROM exists_correctness_mutation_e2e.users WHERE EXISTS (SELECT 1 FROM exists_correctness_mutation_e2e.posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.title = $1)',
+					values: ['y'],
+				},
+			]);
+			expect.soft('cascade' in deleteUsers, 'delete()').toBe(false);
+		} finally {
+			query.mockRestore();
+			client.release();
+		}
 		const remaining = (await scoped
 			.select('users')
 			.columns(['name'])
@@ -942,7 +981,6 @@ describe('mutation WHERE with a quantifier or a dotted relation path touches exa
 		`.execute(await getTestPool());
 		expect(remainingPosts).toStrictEqual([{ id: 3 }]);
 
-		expect.soft('cascade' in deleteUsers, 'delete()').toBe(false);
 		expect
 			.soft('cascade' in scoped.deleteAll('users'), 'deleteAll()')
 			.toBe(false);
