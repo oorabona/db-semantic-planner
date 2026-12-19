@@ -681,7 +681,7 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 		(filtered) => {
 			expect(batchSet(guardOrm(filtered).orm, quantifierBody())).toMatchObject({
 				sql: `UPDATE users SET email = t.email FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS email) AS t WHERE users.id OPERATOR(pg_catalog.=) t.id AND ${nestedExists}`,
-				parameters: [[1], ['x']],
+				params: [[1], ['x']],
 			});
 		},
 	);
@@ -717,7 +717,7 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 				),
 			).toMatchObject({
 				sql: `UPDATE users SET email = t.email FROM (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS email) AS t WHERE users.id OPERATOR(pg_catalog.=) t.id AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1${filter})`,
-				parameters: ['t', [1], ['x']],
+				params: ['t', [1], ['x']],
 			});
 		}
 	});
@@ -913,14 +913,14 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 insert into archivedPosts from subset where title = 'x'`.dump(),
 		).toMatchObject({
 			sql: `${cte} INSERT INTO "archivedPosts" (id, title) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.title AS title FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.title = $2`,
-			parameters: [false, 'x'],
+			params: [false, 'x'],
 		});
 		expect(
 			orm.nql`blogPosts | where published = false | select id, title | bind subset
 upsert into archivedPosts on id from subset where title = 'x'`.dump(),
 		).toMatchObject({
 			sql: `${cte} INSERT INTO "archivedPosts" (id, title) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.title AS title FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.title = $2 ON CONFLICT (id) DO UPDATE SET title = excluded.title`,
-			parameters: [false, 'x'],
+			params: [false, 'x'],
 		});
 		// A dotted qualifier naming a table absent from the statement is refused
 		// (bound-source-dotted-refused).
@@ -964,7 +964,7 @@ upsert into archivedPosts on id from subset where title = 'x'`.dump(),
 				.dump(),
 		).toMatchObject({
 			sql: 'UPDATE tenant.users SET email = t.email FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS email) AS t WHERE users.id OPERATOR(pg_catalog.=) t.id AND EXISTS (SELECT 1 FROM tenant.posts AS posts_exists_0 WHERE users.id = posts_exists_0.user_id)',
-			parameters: [[1], ['x']],
+			params: [[1], ['x']],
 		});
 	});
 
@@ -988,7 +988,7 @@ upsert into archivedPosts on id from subset where title = 'x'`.dump(),
 				.dump(),
 		).toMatchObject({
 			sql: 'UPDATE user_accounts SET display_name = t.display_name FROM (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS display_name) AS t WHERE user_accounts.id OPERATOR(pg_catalog.=) t.id AND user_accounts.display_name = $1',
-			parameters: ['a', [1], ['x']],
+			params: ['a', [1], ['x']],
 		});
 	});
 });

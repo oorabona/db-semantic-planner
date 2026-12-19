@@ -61,9 +61,9 @@ const orm = createOrm({
 const P = orm.tables.posts;
 const UNNEST = { batchThreshold: 0 } as const;
 
-const dumped = (d: { sql: string; parameters: readonly unknown[] }) => ({
+const dumped = (d: { sql: string; params: readonly unknown[] }) => ({
 	sql: d.sql,
-	params: d.parameters,
+	params: d.params,
 });
 const expectedNullGuard = (label: string, array: string, mask: string) =>
 	`CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(${array}) AS value, pg_catalog.generate_subscripts(${array}, 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('${mask}'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(${array})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
@@ -171,32 +171,26 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 			operator: 'eq',
 			value: 1,
 		} as const;
-		expect(
-			dumped(
-				adapter.compileUpdate(
-					{ type: 'update', table: 'posts', set: { score: P.id }, where },
-					{ model: db.model },
-				),
-			),
-		).toEqual({
+		const column = adapter.compileUpdate(
+			{ type: 'update', table: 'posts', set: { score: P.id }, where },
+			{ model: db.model },
+		);
+		expect(column).toMatchObject({
 			sql: 'UPDATE posts SET score = posts.id WHERE posts.id = $1',
-			params: [1],
+			parameters: [1],
 		});
-		expect(
-			dumped(
-				adapter.compileUpdate(
-					{
-						type: 'update',
-						table: 'posts',
-						set: { score: subquery('users').count() },
-						where,
-					},
-					{ model: db.model },
-				),
-			),
-		).toEqual({
+		const subqueryValue = adapter.compileUpdate(
+			{
+				type: 'update',
+				table: 'posts',
+				set: { score: subquery('users').count() },
+				where,
+			},
+			{ model: db.model },
+		);
+		expect(subqueryValue).toMatchObject({
 			sql: 'UPDATE posts SET score = (SELECT count(*) FROM users) WHERE posts.id = $1',
-			params: [1],
+			parameters: [1],
 		});
 	});
 
@@ -913,14 +907,11 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 			expected.push(i + 1, 7);
 		}
 		const template = Object.assign([...strings], { raw: [...strings] });
-		const d = orm.nql(template as TemplateStringsArray, ...args).dump() as {
-			sql: string;
-			parameters: readonly unknown[];
-		};
+		const d = orm.nql(template as TemplateStringsArray, ...args).dump();
 		expect(d.sql).toBe(
 			`INSERT INTO posts (id, score) VALUES ${Array.from({ length: 51 }, (_, i) => `($${2 * i + 1}, $${2 * i + 2})`).join(', ')}`,
 		);
-		expect(d.parameters).toEqual(expected);
+		expect(d.params).toEqual(expected);
 	});
 });
 
@@ -1136,7 +1127,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		expect(d.sql).toBe(
 			`${EMBEDDINGS_BODY} WHERE EXISTS (SELECT 1 FROM symbols AS symbols_sq WHERE symbols_sq.id = batch.symbol_id) ON CONFLICT (symbol_id, model, chunk_index) DO UPDATE SET vector = excluded.vector RETURNING embeddings.symbol_id AS symbol_id`,
 		);
-		expect(d.parameters).toEqual(batchParams);
+		expect(d.params).toEqual(batchParams);
 	});
 
 	it('from(): inserts from a batch', () => {
@@ -1148,20 +1139,20 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		expect(d.sql).toBe(
 			`${EMBEDDINGS_BODY} RETURNING embeddings.symbol_id AS symbol_id`,
 		);
-		expect(d.parameters).toEqual(batchParams);
+		expect(d.params).toEqual(batchParams);
 	});
 
 	it('from(): issues the batch read through every entry', async () => {
 		const insertSql = `INSERT INTO archive (id, score, title) ${BODY}`;
 		const into = o.into(o.tables.archive).from(ab).dump();
-		expect([into.sql, into.parameters]).toEqual([insertSql, P]);
+		expect([into.sql, into.params]).toEqual([insertSql, P]);
 		const upsertInto = o
 			.upsertInto(o.tables.archive)
 			.from(ab)
 			.onConflict(['id'])
 			.doNothing()
 			.dump();
-		expect([upsertInto.sql, upsertInto.parameters]).toEqual([
+		expect([upsertInto.sql, upsertInto.params]).toEqual([
 			`${insertSql} ON CONFLICT (id) DO NOTHING`,
 			P,
 		]);
@@ -1170,9 +1161,9 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			.insert('archive')
 			.from(ab)
 			.dump();
-		expect([unfiltered.sql, unfiltered.parameters]).toEqual([insertSql, P]);
+		expect([unfiltered.sql, unfiltered.params]).toEqual([insertSql, P]);
 		const scoped = o.withSchema('s1').insert('archive').from(ab).dump();
-		expect([scoped.sql, scoped.parameters]).toEqual([
+		expect([scoped.sql, scoped.params]).toEqual([
 			`INSERT INTO s1.archive (id, score, title) ${BODY}`,
 			P,
 		]);
@@ -1192,7 +1183,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			.where(gt('score', 1))
 			.where(lt('id', 9))
 			.dump();
-		expect([d.sql, d.parameters]).toEqual([
+		expect([d.sql, d.params]).toEqual([
 			`INSERT INTO archive (id, score, title) ${BODY} WHERE batch.score > $4 AND batch.id < $5`,
 			[...P, 1, 9],
 		]);
@@ -1200,13 +1191,13 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		const objectForm = o.insert('archive').from(ab).where(filter);
 		filter.title = 'b';
 		const od = objectForm.dump();
-		expect([od.sql, od.parameters]).toEqual([
+		expect([od.sql, od.params]).toEqual([
 			`INSERT INTO archive (id, score, title) ${BODY} WHERE batch.title = $4`,
 			[...P, 'a'],
 		]);
 		const base = o.insert('archive').from(ab);
-		expect(base.where(eq('title', 'a')).dump().parameters).toEqual([...P, 'a']);
-		expect(base.where(eq('title', 'b')).dump().parameters).toEqual([...P, 'b']);
+		expect(base.where(eq('title', 'a')).dump().params).toEqual([...P, 'a']);
+		expect(base.where(eq('title', 'b')).dump().params).toEqual([...P, 'b']);
 		expect(base.dump().sql).toBe(
 			`INSERT INTO archive (id, score, title) ${BODY}`,
 		);
@@ -1216,8 +1207,8 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			['id', 'score', 'title'],
 			['integer', 'integer', 'text'],
 		);
-		expect(b0.from(ab).dump().parameters).toEqual(P);
-		expect(b0.from(ab2).dump().parameters).toEqual([[3], [7], ['c']]);
+		expect(b0.from(ab).dump().params).toEqual(P);
+		expect(b0.from(ab2).dump().params).toEqual([[3], [7], ['c']]);
 	});
 
 	it('from(): reads a condition subquery under its default filter', () => {
@@ -1233,7 +1224,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		const sqlText =
 			'INSERT INTO archive (id) SELECT batch.id FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS batch WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2';
 		const filtered = o.insert('archive').from(ib).where(condition()).dump();
-		expect([filtered.sql, filtered.parameters]).toEqual([
+		expect([filtered.sql, filtered.params]).toEqual([
 			`${sqlText} AND posts_sq.score = $3)`,
 			[[1, 2], 1, 0],
 		]);
@@ -1243,10 +1234,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			.from(ib)
 			.where(condition())
 			.dump();
-		expect([optOut.sql, optOut.parameters]).toEqual([
-			`${sqlText})`,
-			[[1, 2], 1],
-		]);
+		expect([optOut.sql, optOut.params]).toEqual([`${sqlText})`, [[1, 2], 1]]);
 	});
 
 	it('from(): keeps conflict and returning given before from()', () => {
@@ -1286,7 +1274,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		const builder = o.insert('archive').from(sb, { columns });
 		columns.reverse();
 		const d = builder.dump();
-		expect([d.sql, d.parameters]).toEqual([
+		expect([d.sql, d.params]).toEqual([
 			'INSERT INTO archive (id, score) SELECT batch.id, batch.score FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS score, pg_catalog.unnest(CAST($2 AS integer[])) AS id, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS integer[])), pg_catalog.cardinality(CAST($2 AS integer[])))) AS g ORDER BY g)) AS ord) AS batch',
 			[
 				[5, 6],
@@ -1332,10 +1320,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			['id', 'doc'],
 			['integer', 'pg_catalog.jsonb'],
 		);
-		expect(o.insert('docs').from(jb).dump().parameters).toEqual([
-			[1],
-			['[1,2]'],
-		]);
+		expect(o.insert('docs').from(jb).dump().params).toEqual([[1], ['[1,2]']]);
 	});
 
 	it('from(): compiles each conflict action as values() does', () => {
@@ -1401,9 +1386,9 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		];
 		for (const [builder, tail, params] of cases) {
 			const d = (
-				builder as { dump(): { sql: string; parameters: unknown[] } }
+				builder as { dump(): { sql: string; params: readonly unknown[] } }
 			).dump();
-			expect([d.sql, d.parameters]).toEqual([head + tail, params]);
+			expect([d.sql, d.params]).toEqual([head + tail, params]);
 		}
 		const idOnly = o.batchValues([[1, 2]], ['id'], ['integer']);
 		expect(
@@ -1458,7 +1443,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 				),
 			)
 			.dump();
-		expect([plain.sql, plain.parameters]).toEqual([`${head})`, [...P, 9, 1]]);
+		expect([plain.sql, plain.params]).toEqual([`${head})`, [...P, 9, 1]]);
 		const issued = o
 			.upsert('archive')
 			.from(ab)
@@ -1468,7 +1453,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 				rawExists(o.select('posts').where(eq('score', 1))),
 			)
 			.dump();
-		expect([issued.sql, issued.parameters]).toEqual([
+		expect([issued.sql, issued.params]).toEqual([
 			`${head} AND posts_sq.score = $6)`,
 			[...P, 9, 1, 0],
 		]);
@@ -1505,7 +1490,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		run.intent.action.set.score = 2;
 		run.intent.returning.push('score');
 		const again = updating.dump();
-		expect([again.sql, again.parameters]).toEqual([
+		expect([again.sql, again.params]).toEqual([
 			`INSERT INTO archive (id, score, title) ${BODY} WHERE batch.title = $4 ON CONFLICT (id) DO UPDATE SET score = $5 RETURNING archive.id AS id`,
 			[...P, 't', 1],
 		]);
@@ -1767,7 +1752,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 				.dump({ maxBatchSize: 1 }),
 		).toThrow('Invalid upsert: Batch size 2 exceeds maxBatchSize 1');
 		expect(
-			o.insert('archive').from(ab).dump({ maxBatchSize: 2 }).parameters,
+			o.insert('archive').from(ab).dump({ maxBatchSize: 2 }).params,
 		).toEqual(P);
 	});
 

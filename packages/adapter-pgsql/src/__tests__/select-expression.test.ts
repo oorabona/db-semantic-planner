@@ -799,7 +799,7 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 			.set({ score: 1 })
 			.where(any('id', [param(1), param(2)]))
 			.dump();
-		expect([update.sql, update.parameters]).toEqual([
+		expect([update.sql, update.params]).toEqual([
 			'UPDATE posts SET score = $1 WHERE posts.id = ANY ($2)',
 			[1, [1, 2]],
 		]);
@@ -807,7 +807,7 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 			.delete('posts')
 			.where(any('id', [param(1), param(2)]))
 			.dump();
-		expect([remove.sql, remove.parameters]).toEqual([
+		expect([remove.sql, remove.params]).toEqual([
 			'DELETE FROM posts WHERE posts.id = ANY ($1)',
 			[[1, 2]],
 		]);
@@ -888,7 +888,7 @@ describe('correlated subquery on the right of a comparison (ADR 0011 delivery 2)
 			.set({ price: 1 })
 			.where(gt('price', average()))
 			.dump();
-		expect([dump.sql, dump.parameters]).toEqual([
+		expect([dump.sql, dump.params]).toEqual([
 			'UPDATE products SET price = $1 WHERE products.price > (SELECT avg(products_1.price) FROM products AS products_1 WHERE products_1."categoryId" = products."categoryId")',
 			[1],
 		]);
@@ -1889,7 +1889,7 @@ describe('subquery leaves (ADR 0011 delivery 5)', () => {
 			.set({ name: 'x' })
 			.where(eq('id', optout()))
 			.dump();
-		expect([dump.sql, dump.parameters]).toEqual([
+		expect([dump.sql, dump.params]).toEqual([
 			`UPDATE users SET name = $1 WHERE users.id = ${OPT}`,
 			['x'],
 		]);

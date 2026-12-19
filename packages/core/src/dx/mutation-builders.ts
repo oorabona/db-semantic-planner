@@ -286,7 +286,7 @@ export interface MutationDump {
 	/** Compiled SQL string */
 	readonly sql: string;
 	/** Bound parameter values */
-	readonly parameters: readonly unknown[];
+	readonly params: readonly unknown[];
 	/** The mutation intent */
 	readonly intent: MutationIntent;
 	/** Optional metadata */
@@ -1431,7 +1431,7 @@ abstract class MutationBuilderBase<
 			intent.action.set !== undefined;
 		return {
 			sql: compiled.sql,
-			parameters: compiled.parameters,
+			params: compiled.parameters,
 			intent:
 				hasConflictAssignment || writtenValuesOf(intent) !== undefined
 					? copyMutationIntent(intent, true)

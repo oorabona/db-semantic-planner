@@ -159,10 +159,10 @@ __orm.select('users')
 // → WHERE EXISTS (SELECT 1 FROM "posts" WHERE ...)
 ```
 
-**Full Observability** — Every query exposes its plan, SQL, and parameters via `dump()`. Works on selects, mutations, and subqueries.
+**Observability** — Select and mutation dumps expose SQL and bound values in `params`. Planned reads also expose their plan. Subquery dumps expose their query intent.
 
 ```typescript
-const { sql, params, plan } = orm.insert('users').values({ name: 'Alice' }).dump();
+const { sql, params } = orm.insert('users').values({ name: 'Alice' }).dump();
 ```
 
 **Multi-tenant** — Schema-per-tenant isolation with `withSchema()`. All queries in the scoped context use the given schema.

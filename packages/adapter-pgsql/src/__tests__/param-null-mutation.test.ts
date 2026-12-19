@@ -23,7 +23,7 @@ describe('explicit null mutation parameters (#891)', () => {
 			.where(eq('id', 1))
 			.dump();
 		expect(result.sql).toBe('UPDATE t SET j = $1 WHERE t.id = $2');
-		expect(result.parameters).toEqual([null, 1]);
+		expect(result.params).toEqual([null, 1]);
 	});
 	it.each([null, undefined])('insert binds param(%s)', (value) => {
 		const result = orm
@@ -31,7 +31,7 @@ describe('explicit null mutation parameters (#891)', () => {
 			.values({ id: 1, j: param(value) as never })
 			.dump();
 		expect(result.sql).toBe('INSERT INTO t (id, j) VALUES ($1, $2)');
-		expect(result.parameters).toEqual([1, null]);
+		expect(result.params).toEqual([1, null]);
 	});
 	it.each([null, undefined])('upsert binds param(%s) in VALUES', (value) => {
 		const result = orm
@@ -43,7 +43,7 @@ describe('explicit null mutation parameters (#891)', () => {
 		expect(result.sql).toBe(
 			'INSERT INTO t (id, j) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET j = excluded.j',
 		);
-		expect(result.parameters).toEqual([1, null]);
+		expect(result.params).toEqual([1, null]);
 	});
 	it.each([undefined, { batchThreshold: 0 }])(
 		'param() binds a ParamIntent-shaped object unwrapped one level only (%o)',
@@ -61,7 +61,7 @@ describe('explicit null mutation parameters (#891)', () => {
 			expect(result.sql).toBe(
 				'INSERT INTO t (id, j) VALUES ($1, $2), ($3, $4)',
 			);
-			expect(result.parameters).toEqual([1, inner, 2, inner]);
+			expect(result.params).toEqual([1, inner, 2, inner]);
 		},
 	);
 	it('param() never reclassifies its content as an expression or SQL', () => {
@@ -74,13 +74,13 @@ describe('explicit null mutation parameters (#891)', () => {
 		];
 		const values = orm.insert('t').values(rows).dump();
 		expect(values.sql).toBe('INSERT INTO t (id, j) VALUES ($1, $2), ($3, $4)');
-		expect(values.parameters).toEqual([1, marker, 2, marker]);
-		expect(Object.is(values.parameters[1], marker)).toBe(false);
+		expect(values.params).toEqual([1, marker, 2, marker]);
+		expect(Object.is(values.params[1], marker)).toBe(false);
 		const unnest = orm.insert('t').values(rows).dump({ batchThreshold: 0 });
 		expect(unnest.sql).toBe(
 			'INSERT INTO t (id, j) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS j',
 		);
-		expect(unnest.parameters).toEqual([
+		expect(unnest.params).toEqual([
 			[1, 2],
 			[marker, marker],
 		]);
@@ -94,8 +94,8 @@ describe('explicit null mutation parameters (#891)', () => {
 				])
 				.dump(options);
 			expect(bound.sql).toBe('INSERT INTO t (id, j) VALUES ($1, $2), ($3, $4)');
-			expect(bound.parameters[1]).toBe(five);
-			expect(bound.parameters[3]).toBe(five);
+			expect(bound.params[1]).toBe(five);
+			expect(bound.params[3]).toBe(five);
 		}
 	});
 	it('upsert preserves bare undefined as NULL through the ORM', () => {
@@ -108,7 +108,7 @@ describe('explicit null mutation parameters (#891)', () => {
 		expect(result.sql).toBe(
 			'INSERT INTO t (id, j) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET j = excluded.j',
 		);
-		expect(result.parameters).toEqual([1]);
+		expect(result.params).toEqual([1]);
 	});
 	it.each([true, false])(
 		'public compileUpsert binds every placeholder with useExcluded=%s',
@@ -143,10 +143,10 @@ describe('explicit null mutation parameters (#891)', () => {
 			.where(eq('id', 1))
 			.dump();
 		expect(update.sql).toBe('UPDATE t SET j = NULL WHERE t.id = $1');
-		expect(update.parameters).toEqual([1]);
+		expect(update.params).toEqual([1]);
 		const insert = orm.insert('t').values({ id: 1, j: null }).dump();
 		expect(insert.sql).toBe('INSERT INTO t (id, j) VALUES ($1, NULL)');
-		expect(insert.parameters).toEqual([1]);
+		expect(insert.params).toEqual([1]);
 		const upsert = orm
 			.upsert('t')
 			.values({ id: 1, j: null })
@@ -156,7 +156,7 @@ describe('explicit null mutation parameters (#891)', () => {
 		expect(upsert.sql).toBe(
 			'INSERT INTO t (id, j) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET j = $2',
 		);
-		expect(upsert.parameters).toEqual([1, null]);
+		expect(upsert.params).toEqual([1, null]);
 	});
 });
 

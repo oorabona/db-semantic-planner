@@ -345,13 +345,13 @@ describe('NQL physical write sources with default filters', () => {
 			orm.nql`insert into archive from posts where id >= ${1} limit ${3}`.dump();
 		expect(query).toMatchObject({
 			sql: 'INSERT INTO archive (id, score) SELECT id AS id, score AS score FROM posts WHERE posts.score = $1 AND posts.id >= $2 LIMIT $3',
-			parameters: [0, 1, 3],
+			params: [0, 1, 3],
 		});
 		const disjunction =
 			orm.nql`insert into archive from posts where id = ${1} or id = ${2} limit ${3}`.dump();
 		expect(disjunction).toMatchObject({
 			sql: 'INSERT INTO archive (id, score) SELECT id AS id, score AS score FROM posts WHERE posts.score = $1 AND (posts.id = $2 OR posts.id = $3) LIMIT $4',
-			parameters: [0, 1, 2, 3],
+			params: [0, 1, 2, 3],
 		});
 	});
 
@@ -359,13 +359,13 @@ describe('NQL physical write sources with default filters', () => {
 		const filtered = orm.nql`upsert into archive on id from posts`.dump();
 		expect(filtered).toMatchObject({
 			sql: 'INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE posts.score = $1 ON CONFLICT (id) DO UPDATE SET score = excluded.score',
-			parameters: [0],
+			params: [0],
 		});
 		const optedOut = orm.withoutDefaultFilters()
 			.nql`upsert into archive on id from posts`.dump();
 		expect(optedOut).toMatchObject({
 			sql: 'INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts ON CONFLICT (id) DO UPDATE SET score = excluded.score',
-			parameters: [],
+			params: [],
 		});
 	});
 
@@ -417,18 +417,16 @@ describe('NQL physical write sources with default filters', () => {
 			const captured =
 				database.nql`insert into kv_mid from kv_source where id = ${99} | select id, key | bind r
 insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
-			if (!('parameters' in captured))
-				throw new Error('Expected a mutation dump');
-			expect([captured.sql, captured.parameters]).toStrictEqual([
+			if (!('intent' in captured)) throw new Error('Expected a mutation dump');
+			expect([captured.sql, captured.params]).toStrictEqual([
 				`WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::integer AS id, NULL::${spelling} AS key WHERE false) INSERT INTO kv_sink (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (${bindingCast})`,
 				[[uuid]],
 			]);
 			if (tableCast) {
 				const table =
 					database.nql`insert into kv_sink from kv_source where key = ANY(${[uuid]})`.dump();
-				if (!('parameters' in table))
-					throw new Error('Expected a mutation dump');
-				expect([table.sql, table.parameters]).toStrictEqual([
+				if (!('intent' in table)) throw new Error('Expected a mutation dump');
+				expect([table.sql, table.params]).toStrictEqual([
 					'INSERT INTO kv_sink (id, key) SELECT id AS id, key AS key FROM kv_source WHERE kv_source.key = ANY ($1)',
 					[[uuid]],
 				]);
@@ -464,10 +462,9 @@ insert into sink from picked where key not in (${[uuid]})`.dump(),
 			],
 		] as const;
 		for (const [result, predicate] of cases) {
-			if (!('parameters' in result))
-				throw new Error('Expected a mutation dump');
+			if (!('intent' in result)) throw new Error('Expected a mutation dump');
 			expect
-				.soft([result.sql, result.parameters])
+				.soft([result.sql, result.params])
 				.toStrictEqual([
 					`WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM items) INSERT INTO sink (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE ${predicate}`,
 					[[uuid]],
@@ -499,7 +496,7 @@ insert into sink from picked where key not in (${[uuid]})`.dump(),
 		expect(query.dump()).toMatchObject({
 			intent,
 			sql: dump.sql,
-			parameters: dump.parameters,
+			params: dump.params,
 		});
 		expect(query.toIntentIR()).toStrictEqual(intent);
 		const lowLevelInsert = adapter.compileInsertFrom(insert, options);
@@ -3016,11 +3013,11 @@ describe('NQL → SQL multi-row INSERT E2E', () => {
 			};
 			expect(dump(51)).toMatchObject({
 				sql: `${sql} SELECT dbsp_array.dbsp_value0 AS id, dbsp_array.dbsp_value1 AS label, ${jsonAssignment} AS doc FROM (${inputSource} WHERE ${expectedNullGuard('insert into docs', 'CAST($2 AS pg_catalog.varchar[])', 2)}) AS dbsp_array`,
-				parameters: [ids, labels, docs],
+				params: [ids, labels, docs],
 			});
 			expect(dump(50)).toMatchObject({
 				sql: `${sql} VALUES ${expectedValues}`,
-				parameters: scalarParameters,
+				params: scalarParameters,
 			});
 		}
 		const upsert = compile(
@@ -3077,7 +3074,8 @@ describe('NQL → SQL multi-row INSERT E2E', () => {
 		expect(result.sql).toBe(
 			'INSERT INTO t (a, b) VALUES ($1, DEFAULT), (DEFAULT, $2)',
 		);
-		expect('parameters' in result && result.parameters).toEqual([1, 2]);
+		expect(result.params).toEqual([1, 2]);
+		expect(result).toHaveProperty('intent.type', 'insert');
 	});
 
 	it('B8d: Multi-row INSERT with 3+ rows', () => {
@@ -3364,7 +3362,7 @@ draft_posts | where id in (comments | select postId) | select id`.dump();
 		expect(sql).toContain('from draft_posts');
 		expect(sql).toContain('from tenant_bound.comments');
 		expect(sql).not.toContain('from tenant_bound.draft_posts');
-		if (!('params' in dump)) {
+		if ('intent' in dump) {
 			throw new Error('expected NQL dump to be a query dump');
 		}
 		expect(dump.params).toEqual([false]);
@@ -3948,7 +3946,7 @@ describe('CASE expression enhancements', () => {
 		const level = 'high';
 		const dump =
 			orm.nql`employees | select case when salary > 80000 then ${level} else 'low' end as level`.dump();
-		if (!('params' in dump)) throw new Error('expected a read dump');
+		if ('intent' in dump) throw new Error('expected a read dump');
 		expect(dump.sql).toBe(
 			"SELECT CASE WHEN employees.salary > $1 THEN $2 ELSE 'low' END AS level FROM employees",
 		);

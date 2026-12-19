@@ -12,12 +12,12 @@ const orm = createOrm({ adapter, model });
 const normalize = (sql: string) => sql.replace(/\s+/g, ' ').trim();
 
 function check(
-	query: { sql: string; parameters: readonly unknown[] },
+	query: { sql: string; params: readonly unknown[] },
 	expected: string,
 	params: unknown[],
 ) {
 	expect(normalize(query.sql)).toBe(expected);
-	expect(query.parameters).toEqual(params);
+	expect(query.params).toEqual(params);
 }
 
 describe('#914 independent INSERT and conflict SET values', () => {
@@ -91,20 +91,21 @@ describe('#914 independent INSERT and conflict SET values', () => {
 		);
 	});
 	it('binds SET once after unnested column arrays', () => {
+		const query = adapter.compileUpsert(
+			{
+				type: 'upsert',
+				table: 't',
+				values: [
+					{ id: 1, n: 'a' },
+					{ id: 2, n: 'c' },
+				],
+				onConflict: { columns: ['id'] },
+				action: { type: 'doUpdate', set: { n: 'b' } },
+			},
+			{ batchThreshold: 1 },
+		);
 		check(
-			adapter.compileUpsert(
-				{
-					type: 'upsert',
-					table: 't',
-					values: [
-						{ id: 1, n: 'a' },
-						{ id: 2, n: 'c' },
-					],
-					onConflict: { columns: ['id'] },
-					action: { type: 'doUpdate', set: { n: 'b' } },
-				},
-				{ batchThreshold: 1 },
-			),
+			{ sql: query.sql, params: query.parameters },
 			'INSERT INTO t (id, n) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS n ON CONFLICT (id) DO UPDATE SET n = $3',
 			[[1, 2], ['a', 'c'], 'b'],
 		);
@@ -166,17 +167,18 @@ describe('#914 physical names, casts and exported compiler', () => {
 	it('casts typed SET parameters without changing VALUES', () => {
 		const rangeModel = schema({ t: { id: 'integer', n: 'int4range' } }).model;
 		const rangeAdapter = createPgCompileOnlyAdapter({ model: rangeModel });
+		const query = rangeAdapter.compileUpsert({
+			type: 'upsert',
+			table: 't',
+			values: [{ id: 1, n: '[1,3)' }],
+			onConflict: { columns: ['id'] },
+			action: {
+				type: 'doUpdate',
+				set: { n: param('[2,4)') },
+			},
+		});
 		check(
-			rangeAdapter.compileUpsert({
-				type: 'upsert',
-				table: 't',
-				values: [{ id: 1, n: '[1,3)' }],
-				onConflict: { columns: ['id'] },
-				action: {
-					type: 'doUpdate',
-					set: { n: param('[2,4)') },
-				},
-			}),
+			{ sql: query.sql, params: query.parameters },
 			'INSERT INTO t (id, n) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET n = $3',
 			[1, '[1,3)', '[2,4)'],
 		);
@@ -202,7 +204,7 @@ it('#914 exported compileUpsert binds explicit SET independently', () => {
 		state,
 	);
 	check(
-		{ sql: deparseQuoted(ast), parameters: state.parameters },
+		{ sql: deparseQuoted(ast), params: state.parameters },
 		'INSERT INTO t (id, n) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET n = $3, extra = $4',
 		[1, 'a', 'b', null],
 	);

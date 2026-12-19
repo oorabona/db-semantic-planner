@@ -605,7 +605,7 @@ insert into archivedUsers from active_users`.dump() as MutationDump;
 		expect(dump.sql).toBe(
 			'WITH __dbsp_write_source_1 AS (SELECT users.id, users.name, users.active FROM users WHERE users.active = $1) INSERT INTO "archivedUsers" (id, name, active) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name, __dbsp_write_source_1.active AS active FROM __dbsp_write_source_1',
 		);
-		expect(dump.parameters).toEqual([true]);
+		expect(dump.params).toEqual([true]);
 	});
 });
 
@@ -867,9 +867,9 @@ describe('NQL beforeMutation written values', () => {
 		await upsertFrom.run();
 		expect(plain.statements.at(-1)).toEqual({
 			sql: upsertFromDump.sql,
-			parameters: [...upsertFromDump.parameters],
+			parameters: [...upsertFromDump.params],
 		});
-		expect(upsertFromDump.parameters).toContain(2);
+		expect(upsertFromDump.params).toContain(2);
 
 		const insertFrom = plain.orm
 			.nql<unknown>`insert into archivedUsers from users where active = true limit ${3}`;
@@ -878,9 +878,9 @@ describe('NQL beforeMutation written values', () => {
 		await insertFrom.run();
 		expect(plain.statements.at(-1)).toEqual({
 			sql: insertFromDump.sql,
-			parameters: [...insertFromDump.parameters],
+			parameters: [...insertFromDump.params],
 		});
-		expect(insertFromDump.parameters).toContain(3);
+		expect(insertFromDump.params).toContain(3);
 	});
 
 	it('feeds both branches of an NQL upsert from its accepted row', async () => {

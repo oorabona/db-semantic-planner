@@ -2842,26 +2842,15 @@ saved | select id, boxes`;
 			const programDump = program.dump();
 			const boxesDump = boxes.dump();
 			const writtenBoxesDump = writtenBoxes.dump();
-			expect([
-				programDump.sql,
-				'params' in programDump ? programDump.params : programDump.parameters,
-			]).toStrictEqual([
+			expect([programDump.sql, programDump.params]).toStrictEqual([
 				'WITH saved(id, tags) AS (SELECT NULL::integer AS id, NULL::array_guard_1338_rebind.text_element_1338[] AS tags WHERE false) SELECT saved.id, saved.tags FROM saved',
 				[],
 			]);
-			expect([
-				boxesDump.sql,
-				'params' in boxesDump ? boxesDump.params : boxesDump.parameters,
-			]).toStrictEqual([
+			expect([boxesDump.sql, boxesDump.params]).toStrictEqual([
 				'WITH saved(id, boxes) AS (SELECT NULL::integer AS id, NULL::box[] AS boxes WHERE false) SELECT saved.id, saved.boxes FROM saved',
 				[],
 			]);
-			expect([
-				writtenBoxesDump.sql,
-				'params' in writtenBoxesDump
-					? writtenBoxesDump.params
-					: writtenBoxesDump.parameters,
-			]).toStrictEqual([
+			expect([writtenBoxesDump.sql, writtenBoxesDump.params]).toStrictEqual([
 				'WITH saved(id, boxes) AS (SELECT NULL::integer AS id, NULL::box[] AS boxes WHERE false) SELECT saved.id, saved.boxes FROM saved',
 				[],
 			]);

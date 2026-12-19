@@ -1947,7 +1947,7 @@ describe('owned compiled reads', () => {
 		>[0];
 		expect(preview.dump({ schemaName: '' })).toMatchObject({
 			sql: 'INSERT INTO child_scope.things (id, name) VALUES ($1, $2)',
-			parameters: [1, 'one'],
+			params: [1, 'one'],
 		});
 		expect(preview.dump({ schemaName: 'second_preview' }).sql).toBe(
 			'INSERT INTO second_preview.things (id, name) VALUES ($1, $2)',
@@ -2448,7 +2448,7 @@ describe('owned compiled reads', () => {
 				.returning(['id'], { matchInput: true })
 				.dump();
 		const before = insert();
-		expect(before.parameters).toEqual([['eight'], '"items"', 'id']);
+		expect(before.params).toEqual([['eight'], '"items"', 'id']);
 		try {
 			// Assign an own property so other roots keep their normal PostgreSQL capabilities.
 			Object.defineProperty(adapter, 'capabilities', {
@@ -2466,7 +2466,7 @@ describe('owned compiled reads', () => {
 			});
 			expect(insert()).toMatchObject({
 				sql: before.sql,
-				parameters: [['eight'], '"items"', 'id'],
+				params: [['eight'], '"items"', 'id'],
 			});
 		} finally {
 			Reflect.deleteProperty(adapter, 'capabilities');

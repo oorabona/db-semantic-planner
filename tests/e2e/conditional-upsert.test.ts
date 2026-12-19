@@ -165,11 +165,11 @@ describe('Issue #160 — conditional upsert', () => {
 			active: boolean;
 		}>`upsert into widgets on sku set sku = ${'TAG_LOCKED'}, name = ${'tag new locked'}, active = ${false} where active = ${true} | select sku, name, active`;
 		const lockedDump = locked.dump();
-		if (!('parameters' in lockedDump)) {
+		if (!('intent' in lockedDump)) {
 			throw new Error('Expected mutation dump for NQL upsert');
 		}
 		expect(lockedDump).not.toHaveProperty('plan');
-		expect(lockedDump.parameters).toEqual([
+		expect(lockedDump.params).toEqual([
 			'TAG_LOCKED',
 			'tag new locked',
 			false,

@@ -1098,7 +1098,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 		expect(error).toBeInstanceOf(InvalidOperationError);
 		expect(error).toMatchObject({ message: r9Message });
 	};
-	type Dumped = { sql: string; params?: unknown; parameters?: unknown };
+	type Dumped = { sql: string; params: unknown };
 	const dumpOf = (build: () => unknown): Dumped => {
 		const built = build() as { dump?: () => Dumped } & Dumped;
 		return typeof built.dump === 'function' ? built.dump() : built;
@@ -1110,7 +1110,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 	): void => {
 		const dumped = dumpOf(build);
 		expect(dumped.sql).toBe(sql);
-		expect(dumped.params ?? dumped.parameters).toEqual(parameters);
+		expect(dumped.params).toEqual(parameters);
 	};
 
 	it('AC1 / exists (A1)', () => {

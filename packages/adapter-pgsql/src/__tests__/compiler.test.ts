@@ -55,7 +55,7 @@ const orm = createOrm({
 function compiled(dump: Dump | MutationDump) {
 	return {
 		sql: dump.sql,
-		params: 'parameters' in dump ? dump.parameters : dump.params,
+		params: dump.params,
 	};
 }
 

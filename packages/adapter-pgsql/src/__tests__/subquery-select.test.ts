@@ -620,9 +620,9 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		 */
 		const mutationGrouped =
 			'(SELECT count(posts.id) AS n FROM posts WHERE posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > $2)';
-		const dumped = (d: { sql: string; parameters: readonly unknown[] }) => ({
+		const dumped = (d: { sql: string; params: readonly unknown[] }) => ({
 			sql: d.sql,
-			params: d.parameters,
+			params: d.params,
 		});
 		it.each(configs)('AC3b update-where (%s)', (_name, o) => {
 			expect(
@@ -783,7 +783,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 					).gt(0),
 				)
 				.dump();
-			expect({ sql: d.sql, params: d.parameters }).toEqual({
+			expect({ sql: d.sql, params: d.params }).toEqual({
 				sql: 'UPDATE posts SET score = $1 WHERE abs((SELECT count(posts_1.id) AS n FROM posts AS posts_1 WHERE posts_1.user_id = posts.id)) > $2',
 				params: [1, 0],
 			});
@@ -958,7 +958,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 					.dump();
 			expect(update(scoped(plain))).toMatchObject({
 				sql: 'UPDATE tenant_1.users SET bonus = $1 WHERE abs((SELECT count(posts.id) AS n FROM tenant_1.posts WHERE posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > $2)) > $3',
-				parameters: [1, 1, 0],
+				params: [1, 1, 0],
 			});
 			expect(() => update(plain)).toThrow(/schema scope/);
 		});

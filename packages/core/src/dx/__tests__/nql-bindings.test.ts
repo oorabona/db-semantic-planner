@@ -2574,7 +2574,7 @@ update users set active = ${true} where id in (new_user) | select id`.dump() as 
 			/WITH new_user\s+as\s+\(\s*insert/i,
 		);
 		expect(dump.sql).toBe(dump.sequence?.[1]?.sql);
-		expect(dump.parameters).toEqual([true]);
+		expect(dump.params).toEqual([true]);
 		expect(dump.intent).toMatchObject({ type: 'update', table: 'users' });
 		expect(dump.meta?.compiledAt).toBeInstanceOf(Date);
 	});

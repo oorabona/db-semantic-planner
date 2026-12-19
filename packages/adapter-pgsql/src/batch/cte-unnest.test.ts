@@ -852,9 +852,9 @@ describe('Gap 1: batchSet().where() guard propagation', () => {
 		expect(result.sql).toContain('$2');
 		expect(result.sql).toContain('$3');
 		// Parameters: $1 = 'function' guard, $2 = id array, $3 = callee_id array
-		expect(result.parameters[0]).toBe('function');
-		expect(result.parameters[1]).toEqual([1]);
-		expect(result.parameters[2]).toEqual([42]);
+		expect(result.params[0]).toBe('function');
+		expect(result.params[1]).toEqual([1]);
+		expect(result.params[2]).toEqual([42]);
 	});
 
 	it('batchSet().where() guard does not appear without .where() call', () => {
@@ -867,7 +867,7 @@ describe('Gap 1: batchSet().where() guard propagation', () => {
 
 		// Only the match condition — no AND guard
 		expect(result.sql).toContain('calls.id OPERATOR(pg_catalog.=) t.id');
-		expect(result.parameters).toHaveLength(2);
+		expect(result.params).toHaveLength(2);
 		// No $3
 		expect(result.sql).not.toContain('$3');
 	});
@@ -2164,10 +2164,10 @@ describe('a chain ending with an insert (#1212)', () => {
 	const fOrm = ormOf(filtered);
 	const C = ['id', 'score', 'title'];
 	const sqlOf = (builder: {
-		dump(): { sql: string; parameters: readonly unknown[] };
+		dump(): { sql: string; params: readonly unknown[] };
 	}) => {
-		const { sql, parameters } = builder.dump();
-		return { sql, parameters };
+		const { sql, params } = builder.dump();
+		return { sql, parameters: params };
 	};
 	const refusal = (operation: string, reason: string) =>
 		expect.objectContaining({
@@ -2338,7 +2338,7 @@ describe('a chain ending with an insert (#1212)', () => {
 				)
 				.dump();
 		const fits = upsert(65534);
-		expect(fits.parameters).toHaveLength(65535);
+		expect(fits.params).toHaveLength(65535);
 		expect(
 			fits.sql.endsWith('ON CONFLICT (id) DO UPDATE SET score = $65535'),
 		).toBe(true);
@@ -2486,10 +2486,10 @@ describe('a chain ending with an insert (#1212)', () => {
 		expect(firstIds).not.toBe(ids);
 		expect(firstIds).toBe(named(second, 'seed').columns?.id);
 		expect(Object.isFrozen(firstIds)).toBe(true);
-		expect(first.parameters[0]).toEqual([1, 2]);
-		expect(second.parameters[0]).toEqual([1, 2]);
+		expect(first.params[0]).toEqual([1, 2]);
+		expect(second.params[0]).toEqual([1, 2]);
 		ids.push(3);
-		expect(mixed.dump().parameters[0]).toEqual([1, 2]);
+		expect(mixed.dump().params[0]).toEqual([1, 2]);
 
 		// A builder captured in a call that returns a read compiles on its own.
 		let captured: unknown;
@@ -2508,7 +2508,7 @@ describe('a chain ending with an insert (#1212)', () => {
 			const r = recent(orm).query((db) =>
 				db.insert('archive').from('recent', { columns: ['id'] }),
 			);
-			expectTypeOf(r.dump().parameters).toEqualTypeOf<readonly unknown[]>();
+			expectTypeOf(r.dump().params).toEqualTypeOf<readonly unknown[]>();
 			// @ts-expect-error a mutation builder has no all()
 			r.all;
 			expectTypeOf(r.returning(['id']).execute).returns.toEqualTypeOf<

@@ -682,7 +682,7 @@ describe('array transport identity and bound cells', () => {
 					],
 					{ duplicateMatchCheck },
 				);
-				expect([write.dump().sql, write.dump().parameters]).toEqual([
+				expect([write.dump().sql, write.dump().params]).toEqual([
 					sql,
 					[
 						['<A/>', '<C/>'],
@@ -739,7 +739,7 @@ describe('array transport identity and bound cells', () => {
 				(await client.query('SELECT k::text, value FROM p08_interval')).rows;
 			await batch.execute();
 			expect(await rows()).toEqual([{ k: '1 day', value: 'original' }]);
-			expect([batch.dump().sql, batch.dump().parameters]).toEqual([
+			expect([batch.dump().sql, batch.dump().params]).toEqual([
 				'UPDATE p08_interval SET value = t.value FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.interval[])) AS k, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS value) AS t WHERE p08_interval.k OPERATOR(pg_catalog.=) t.k',
 				[['1 day 01:00'], ['wrong']],
 			]);
@@ -800,7 +800,7 @@ describe('array transport identity and bound cells', () => {
 				[nothing, ' ON CONFLICT (id) DO NOTHING'],
 				[update, ' ON CONFLICT (id) DO UPDATE SET note = excluded.note'],
 			] as const) {
-				expect([write.dump().sql, write.dump().parameters]).toEqual([
+				expect([write.dump().sql, write.dump().params]).toEqual([
 					sql + suffix,
 					[
 						Array.from({ length: 60 }, (_, i) => i + 1),
@@ -1015,7 +1015,7 @@ describe('array transport identity and bound cells', () => {
 				(await client.query('SELECT id, label FROM p08_shadow ORDER BY id'))
 					.rows,
 			).toEqual(rows);
-			expect([write.dump().sql, write.dump().parameters]).toEqual([
+			expect([write.dump().sql, write.dump().params]).toEqual([
 				'INSERT INTO p08_shadow (id, label) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS label',
 				[
 					Array.from({ length: 60 }, (_, i) => i + 1),
@@ -1466,11 +1466,11 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 			const nqlDump = nql.dump();
 			expect.soft(nqlDump).toMatchObject({
 				sql: 'WITH __dbsp_write_source_1 AS (SELECT probe_items.id, probe_items.amount FROM probe_items) INSERT INTO probe_destination (id, amount) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.amount AS amount FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.amount = ANY ($1) RETURNING probe_destination.id AS id',
-				parameters: [[0.1]],
+				params: [[0.1]],
 			});
 			const fluentDump = fluent.dump();
 			expect
-				.soft([fluentDump.sql, fluentDump.parameters])
+				.soft([fluentDump.sql, fluentDump.params])
 				.toStrictEqual([
 					'INSERT INTO probe_destination (id, amount) WITH picked AS (SELECT probe_items.id, probe_items.amount FROM probe_items) SELECT picked.id, picked.amount FROM picked WHERE picked.amount = ANY ($1) RETURNING probe_destination.id AS id',
 					[[0.1]],
@@ -1527,7 +1527,7 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 					[[0.104]],
 				]);
 			expect
-				.soft([write.dump().sql, write.dump().parameters])
+				.soft([write.dump().sql, write.dump().params])
 				.toStrictEqual([
 					`INSERT INTO probe_destination (id, amount) ${cte} SELECT cells.id, cells.amount FROM cells WHERE ${predicate} RETURNING probe_destination.id AS id`,
 					[[0.104]],
@@ -2826,7 +2826,7 @@ insert into probe_destination from snapshot | select id`;
 					.all();
 			const single = update.set({ qty: 11 }).where(eq('code', 'A '));
 			expect
-				.soft([single.dump().sql, single.dump().parameters])
+				.soft([single.dump().sql, single.dump().params])
 				.toStrictEqual([
 					'UPDATE probe_quantity SET qty = $1 WHERE probe_quantity.code = $2',
 					[11, 'A '],
@@ -2837,7 +2837,7 @@ insert into probe_destination from snapshot | select id`;
 				.resolves.toStrictEqual([{ code: 'A', qty: 11 }]);
 			const batch = update.batchSet('code', [{ code: 'A ', qty: 22 }]);
 			expect
-				.soft([batch.dump().sql, batch.dump().parameters])
+				.soft([batch.dump().sql, batch.dump().params])
 				.toStrictEqual([
 					'UPDATE probe_quantity SET qty = t.qty FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.bpchar[])) AS code, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS qty) AS t WHERE probe_quantity.code OPERATOR(pg_catalog.=) t.code',
 					[['A '], [22]],
@@ -4333,7 +4333,7 @@ describe('known native array parameters (#1338)', () => {
 						.update('records')
 						.where(eq('id', 1))
 						.set({ tags: nativeArray(['a', null]) });
-					expect([write.dump().sql, write.dump().parameters]).toStrictEqual([
+					expect([write.dump().sql, write.dump().params]).toStrictEqual([
 						`UPDATE ${physical}.records SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::${physical}.records).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE records.id = $2`,
 						[['a', null], 1],
 					]);
@@ -4396,7 +4396,7 @@ describe('known native array parameters (#1338)', () => {
 						.update('items')
 						.where(eq('id', 1))
 						.set({ tags: nativeArray(['a', null]) });
-					expect([write.dump().sql, write.dump().parameters]).toStrictEqual([
+					expect([write.dump().sql, write.dump().params]).toStrictEqual([
 						'UPDATE items SET tags = $1 WHERE items.id = $2',
 						[['a', null], 1],
 					]);
@@ -4448,7 +4448,7 @@ describe('known native array parameters (#1338)', () => {
 						.update(table as never)
 						.where(eq('id', 1))
 						.set({ tags: nativeArray(['red', null]) } as never);
-					expect([write.dump().sql, write.dump().parameters]).toStrictEqual([
+					expect([write.dump().sql, write.dump().params]).toStrictEqual([
 						`UPDATE public.${table} SET tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS "public".${type}[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS "public".${type}[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS "public".${type}[]) ELSE NULL END WHERE ${table}.id = $2`,
 						[['red', null], 1],
 					]);
@@ -4505,12 +4505,7 @@ describe('known native array parameters (#1338)', () => {
 			const namesake = db.nql`records | select id, id as tags | bind records
 update records set tags = ${nativeArray(['red', null])} where id = 1 | select id, tags`;
 			const namesakeDump = namesake.dump();
-			expect([
-				namesakeDump.sql,
-				'params' in namesakeDump
-					? namesakeDump.params
-					: namesakeDump.parameters,
-			]).toStrictEqual([
+			expect([namesakeDump.sql, namesakeDump.params]).toStrictEqual([
 				`WITH records AS (SELECT records.id, records.id AS tags FROM ${physical}.records) UPDATE ${physical}.records SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::${physical}.records).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE records.id = $2 RETURNING records.id AS id, records.tags AS tags`,
 				[['red', null], 1],
 			]);
@@ -4540,13 +4535,13 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					.update('records')
 					.where(eq('id', 1))
 					.set({ native: nativeArray(['red', null]) });
-				expect([update.dump().sql, update.dump().parameters]).toStrictEqual([
+				expect([update.dump().sql, update.dump().params]).toStrictEqual([
 					`UPDATE ${physical}.records SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::${physical}.records).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE records.id = $2`,
 					[['red', null], 1],
 				]);
 				expect([
 					nativeUpdate.dump().sql,
-					nativeUpdate.dump().parameters,
+					nativeUpdate.dump().params,
 				]).toStrictEqual([
 					`UPDATE ${physical}.records SET native = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.text[]) ELSE NULL END WHERE records.id = $2`,
 					[['red', null], 1],
@@ -4943,7 +4938,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					cteSql,
 					[['a', null]],
 				]);
-				expect([update.dump().sql, update.dump().parameters]).toStrictEqual([
+				expect([update.dump().sql, update.dump().params]).toStrictEqual([
 					setSql,
 					[['a', null], 1],
 				]);
@@ -5576,11 +5571,11 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 						.update('array_width_1338')
 						.where(eq('id', 1))
 						.set({ bits: nativeArray(['101', null, '010']) });
-					expect([chars.dump().sql, chars.dump().parameters]).toStrictEqual([
+					expect([chars.dump().sql, chars.dump().params]).toStrictEqual([
 						"UPDATE pg_temp.array_width_1338 SET chars = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.bpchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.bpchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.bpchar[]) ELSE NULL END WHERE array_width_1338.id = $2",
 						[['foo', null, 'bar'], 1],
 					]);
-					expect([bits.dump().sql, bits.dump().parameters]).toStrictEqual([
+					expect([bits.dump().sql, bits.dump().params]).toStrictEqual([
 						"UPDATE pg_temp.array_width_1338 SET bits = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.bit[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.bit[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.bit[]) ELSE NULL END WHERE array_width_1338.id = $2",
 						[['101', null, '010'], 1],
 					]);
@@ -5686,7 +5681,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 						column === 'native'
 							? 'pg_catalog._text'
 							: `${scope}.element_domain[]`;
-					expect([update.dump().sql, update.dump().parameters]).toStrictEqual([
+					expect([update.dump().sql, update.dump().params]).toStrictEqual([
 						`UPDATE ${scope}.records SET ${column} = CASE WHEN CASE WHEN NOT ((CAST($1 AS ${type}))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS ${type}))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS ${type}) ELSE NULL END WHERE records.id = $2`,
 						[['a', null, 'NULL'], 1],
 					]);
@@ -5823,7 +5818,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 			const compiledBeforeMutation = update.dump();
 			expect([
 				compiledBeforeMutation.sql,
-				compiledBeforeMutation.parameters,
+				compiledBeforeMutation.params,
 			]).toStrictEqual([
 				`UPDATE ${scope}.records SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::${scope}.records).tags, $1)) SELECT $1) WHERE records.id = $2`,
 				[['a', 'b'], 1],
@@ -5854,7 +5849,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 				.where(eq('id', 1))
 				.set({ tags: nativeArray(['c', null]) });
 			const refusedSql = `UPDATE ${scope}.records SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::${scope}.records).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE records.id = $2`;
-			expect([refused.dump().sql, refused.dump().parameters]).toStrictEqual([
+			expect([refused.dump().sql, refused.dump().params]).toStrictEqual([
 				refusedSql,
 				[['c', null], 1],
 			]);
@@ -6009,17 +6004,17 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					.doUpdate();
 				const guardedTags =
 					"(WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END)";
-				expect([insert.dump().sql, insert.dump().parameters]).toStrictEqual([
+				expect([insert.dump().sql, insert.dump().params]).toStrictEqual([
 					`INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, ${guardedTags})`,
 					[2, 'new', ['a', null]],
 				]);
-				expect([upsert.dump().sql, upsert.dump().parameters]).toStrictEqual([
+				expect([upsert.dump().sql, upsert.dump().params]).toStrictEqual([
 					`INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, ${guardedTags}) ON CONFLICT (id) DO UPDATE SET label = excluded.label, tags = excluded.tags`,
 					[1, 'changed', ['a', null]],
 				]);
 				expect([
 					upsertMissing.dump().sql,
-					upsertMissing.dump().parameters,
+					upsertMissing.dump().params,
 				]).toStrictEqual([
 					`INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, ${guardedTags}) ON CONFLICT (id) DO UPDATE SET label = excluded.label, tags = excluded.tags`,
 					[3, 'missing', ['b', null]],
@@ -6138,26 +6133,26 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 				);
 				const guardedSet =
 					"CASE WHEN CASE WHEN NOT ((CAST($4 AS pg_catalog.varchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($4 AS pg_catalog.varchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($4 AS pg_catalog.varchar[]) ELSE NULL END";
-				expect([guarded.dump().sql, guarded.dump().parameters]).toStrictEqual([
+				expect([guarded.dump().sql, guarded.dump().params]).toStrictEqual([
 					`INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, CAST($3 AS pg_catalog.varchar[])) ON CONFLICT (id) DO UPDATE SET tags = ${guardedSet}`,
 					[1, 'candidate', ['new', 'old'], ['foo', null]],
 				]);
 				expect([
 					guardedWrapped.dump().sql,
-					guardedWrapped.dump().parameters,
+					guardedWrapped.dump().params,
 				]).toStrictEqual([
 					`INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, CAST($3 AS pg_catalog.varchar[])) ON CONFLICT (id) DO UPDATE SET tags = ${guardedSet}`,
 					[1, 'candidate', ['new', 'old'], ['bar', null]],
 				]);
-				expect([skipped.dump().sql, skipped.dump().parameters]).toStrictEqual([
+				expect([skipped.dump().sql, skipped.dump().params]).toStrictEqual([
 					`INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, CAST($3 AS pg_catalog.varchar[])) ON CONFLICT (id) DO UPDATE SET tags = ${guardedSet} WHERE array_parameter_1338.label = $5`,
 					[1, 'candidate', ['new', 'old'], ['foo', null], 'nobody'],
 				]);
-				expect([tooLong.dump().sql, tooLong.dump().parameters]).toStrictEqual([
+				expect([tooLong.dump().sql, tooLong.dump().params]).toStrictEqual([
 					'UPDATE pg_temp.array_parameter_1338 SET tags = CAST($1 AS pg_catalog.varchar[]) WHERE array_parameter_1338.id = $2',
 					[['four', 'ok'], 1],
 				]);
-				expect([mixed.dump().sql, mixed.dump().parameters]).toStrictEqual([
+				expect([mixed.dump().sql, mixed.dump().params]).toStrictEqual([
 					"UPDATE pg_temp.array_parameter_1338 SET tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.varchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.varchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.varchar[]) ELSE NULL END WHERE array_parameter_1338.id = $2",
 					[['four', null], 1],
 				]);
@@ -6249,7 +6244,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					.update('array_parameter_1338_numeric')
 					.where(eq('id', 1))
 					.set({ amounts: nativeArray(['1.235', null]) });
-				expect([write.dump().sql, write.dump().parameters]).toStrictEqual([
+				expect([write.dump().sql, write.dump().params]).toStrictEqual([
 					"UPDATE array_parameter_1338_numeric SET amounts = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.numeric[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.numeric[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.numeric[]) ELSE NULL END WHERE array_parameter_1338_numeric.id = $2",
 					[['1.235', null], 1],
 				]);
@@ -6311,16 +6306,14 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					.from(source)
 					.onConflict(['id'])
 					.doUpdate({ tags: nativeArray(['b', null]) });
-				expect([batch.dump().sql, batch.dump().parameters]).toStrictEqual([
+				expect([batch.dump().sql, batch.dump().params]).toStrictEqual([
 					"UPDATE pg_temp.array_parameter_1338 SET label = t.label,tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END) FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS label) AS t WHERE array_parameter_1338.id OPERATOR(pg_catalog.=) t.id",
 					[[1], ['batch'], ['a', null]],
 				]);
-				expect([conflict.dump().sql, conflict.dump().parameters]).toStrictEqual(
-					[
-						"INSERT INTO pg_temp.array_parameter_1338 (id, label) SELECT batch.id, batch.label FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS batch ON CONFLICT (id) DO UPDATE SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END)",
-						[[1], ['source'], ['b', null]],
-					],
-				);
+				expect([conflict.dump().sql, conflict.dump().params]).toStrictEqual([
+					"INSERT INTO pg_temp.array_parameter_1338 (id, label) SELECT batch.id, batch.label FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS batch ON CONFLICT (id) DO UPDATE SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END)",
+					[[1], ['source'], ['b', null]],
+				]);
 				const stored = () =>
 					client.query(
 						'SELECT label, tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
@@ -6593,11 +6586,11 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 				]);
 				expect(update.dump()).toMatchObject({
 					sql: setSql,
-					parameters: [['a', null], 1],
+					params: [['a', null], 1],
 				});
 				expect([
 					castedUpdate.dump().sql,
-					castedUpdate.dump().parameters,
+					castedUpdate.dump().params,
 				]).toStrictEqual([
 					"UPDATE pg_temp.array_parameter_1338 SET tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END WHERE array_parameter_1338.id = $2",
 					[['casted', null], 1],
@@ -7062,7 +7055,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 						.where(eq('id', 1))
 						.set({ tags: nativeArray(values as unknown[]) });
 					const expectedSql = `UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)${subscript} IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE array_parameter_1338.id = $2`;
-					expect([update.dump().sql, update.dump().parameters]).toStrictEqual([
+					expect([update.dump().sql, update.dump().params]).toStrictEqual([
 						expectedSql,
 						[values, 1],
 					]);
@@ -7094,7 +7087,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					.set({ tags: nativeArray(dense) });
 				expect([
 					denseUpdate.dump().sql,
-					denseUpdate.dump().parameters,
+					denseUpdate.dump().params,
 				]).toStrictEqual([
 					"UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest($1) AS value, pg_catalog.generate_series(1, pg_catalog.cardinality($1)) AS position) AS bound_cells WHERE pg_catalog.get_bit('x5'::pg_catalog.varbit, CAST(position AS pg_catalog.int4) OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE array_parameter_1338.id = $2",
 					[dense, 1],
@@ -7129,7 +7122,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					.set({ tags: nativeArray(later) });
 				expect([
 					laterUpdate.dump().sql,
-					laterUpdate.dump().parameters,
+					laterUpdate.dump().params,
 				]).toStrictEqual([
 					"UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2][2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE array_parameter_1338.id = $2",
 					[later, 1],
@@ -7200,19 +7193,14 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 									.where(eq('id', 999))
 									.set({ tags: nativeArray(values as unknown as unknown[]) })
 							: undefined;
-					expect([invalid.dump().sql, invalid.dump().parameters]).toStrictEqual(
-						[
-							'UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT $1) WHERE array_parameter_1338.id = $2',
-							[values, 1],
-						],
-					);
+					expect([invalid.dump().sql, invalid.dump().params]).toStrictEqual([
+						'UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT $1) WHERE array_parameter_1338.id = $2',
+						[values, 1],
+					]);
 					for (const setting of ['on', 'off'] as const) {
 						await client.query(`SET array_nulls = ${setting}`);
 						if (pruned) {
-							expect([
-								pruned.dump().sql,
-								pruned.dump().parameters,
-							]).toStrictEqual([
+							expect([pruned.dump().sql, pruned.dump().params]).toStrictEqual([
 								'UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT $1) WHERE array_parameter_1338.id = $2',
 								[values, 999],
 							]);
@@ -7948,11 +7936,11 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 		});
 		expect(offline.insert('docs').values(input).dump()).toMatchObject({
 			sql: insert('docs'),
-			parameters: [ids, inputDocuments],
+			params: [ids, inputDocuments],
 		});
 		expect(write.dump()).toMatchObject({
 			sql: insert('docs'),
-			parameters: [ids, inputDocuments],
+			params: [ids, inputDocuments],
 		});
 		await write.execute();
 		const stored = await client.query(
@@ -9710,10 +9698,7 @@ insert into archive from feed where id in (written) | select id`,
 			.values(ids.map((id) => ({ id, doc: { original: true } })));
 		expect(write.dump()).toMatchObject({
 			sql: 'INSERT INTO json_array_transport.docs (id, doc) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS doc',
-			parameters: [
-				ids,
-				Array<{ original: boolean }>(51).fill({ original: true }),
-			],
+			params: [ids, Array<{ original: boolean }>(51).fill({ original: true })],
 		});
 		expect(receipts).toBe(0);
 		const query = vi.spyOn(client, 'query');
@@ -10502,7 +10487,7 @@ describe('matchInput', () => {
 				].join(' ');
 				const compiled = guarded.dump();
 				expect(compiled.sql).toBe(precisionSql(nullableSource, '$5', '$6'));
-				expect(compiled.parameters).toStrictEqual([
+				expect(compiled.params).toStrictEqual([
 					['2026-12-03 15:02:06.128+02'],
 					[1],
 					['10.128'],
@@ -11071,7 +11056,7 @@ describe('matchInput', () => {
 			if (supported > 2048) {
 				// Leave room for the compiler's frames on the native serializer's stack.
 				const depth = Math.max(2049, supported - 64);
-				const { parameters } = jsonInsert(db, 'deep', nested(depth))
+				const { params: parameters } = jsonInsert(db, 'deep', nested(depth))
 					.returning(['doc'], enabled)
 					.dump();
 				const [text] = parameters[1] as [string];
@@ -11221,9 +11206,7 @@ describe('matchInput', () => {
 					const valid = build(db, 'foreign-control', { nested: child })
 						.returning(['doc'], enabled)
 						.dump();
-					expect(valid.parameters[1]).toStrictEqual([
-						'{"nested":{"tag":"kept"}}',
-					]);
+					expect(valid.params[1]).toStrictEqual(['{"nested":{"tag":"kept"}}']);
 					Object.defineProperty(prototype, marker, { get: getter });
 					const documents = [
 						own,
@@ -13320,7 +13303,7 @@ describe('matchInput', () => {
 					const result = await mutation.execute();
 					if (fixture.returned) expect(result).toStrictEqual(fixture.returned);
 					if (fixture.bound) {
-						expect(compiled.parameters).toStrictEqual(fixture.bound);
+						expect(compiled.params).toStrictEqual(fixture.bound);
 						expect(recordings).toStrictEqual([
 							{ sql: compiled.sql, parameters: fixture.bound },
 						]);
@@ -13342,7 +13325,7 @@ describe('matchInput', () => {
 					code: '22007',
 				});
 				expect(recordings).toStrictEqual([
-					{ sql: compiled.sql, parameters: compiled.parameters },
+					{ sql: compiled.sql, parameters: compiled.params },
 				]);
 				expect(
 					await query(`SELECT k FROM ${scope}.null_setting`),
@@ -13393,7 +13376,7 @@ describe('matchInput', () => {
 					{ k: null, v: null, doc: null, bin: null },
 				],
 			});
-			expect(mutation.dump().parameters).toStrictEqual([
+			expect(mutation.dump().params).toStrictEqual([
 				['a', 'b', 'c'],
 				[1, 2, 3],
 				['NULL', 'value'],
@@ -13766,7 +13749,7 @@ describe('matchInput', () => {
 				`WHEN ${repeatedReservations} OPERATOR(pg_catalog.>) 0 THEN CAST(pg_catalog.concat('upsert on arbiters: ', ${repeatedReservations}, ' reserved keys repeat') AS pg_catalog.int4) END) IS NULL`,
 			].join(' '),
 		);
-		expect(dump.parameters).toStrictEqual([
+		expect(dump.params).toStrictEqual([
 			['first', 'different-k', 'last'],
 			[10, 99, 11],
 			'"insert_match_input"."arbiters"',
@@ -14090,7 +14073,7 @@ describe('matchInput', () => {
 					['a', value, ...Array(58).fill('a')],
 				];
 				const dump = write.dump();
-				expect([dump.sql, dump.parameters]).toStrictEqual([
+				expect([dump.sql, dump.params]).toStrictEqual([
 					dumpValue === null ? guarded : insert,
 					parameters(dumpValue),
 				]);
@@ -14385,7 +14368,7 @@ describe('matchInput', () => {
 					{ k: 'b', n: 9 },
 				])
 				.returning(['k', 'n'], enabled);
-			const { sql, parameters } = b.dump();
+			const { sql, params: parameters } = b.dump();
 			expect(parameters).toEqual([
 				['a', 'b'],
 				[9],
@@ -14412,7 +14395,7 @@ describe('matchInput', () => {
 			.insert('camelRows')
 			.values([{ someValue: 'value' }])
 			.returning(['rowId', 'someValue'], enabled);
-		expect(b.dump().parameters).toEqual([
+		expect(b.dump().params).toEqual([
 			['value'],
 			'"insert_match_input"."camel_rows"',
 			'row_id',
@@ -14706,6 +14689,67 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		await closeTestDb();
 	});
 
+	it('uses params to inspect and replay a fluent mutation dump (#1090)', async () => {
+		await insert('posts', [{ id: 7, score: 11 }]);
+		const read = orm.select('posts').columns(['id']).where(eq('id', 7));
+		const dump = orm
+			.update('posts')
+			.set({ score: 19 })
+			.where(eq('id', 7))
+			.returning(['score'])
+			.dump();
+
+		expect(read.dump().params).toEqual([7]);
+		expect(dump).toMatchObject({
+			sql: 'UPDATE mutation_value_leaves_e2e.posts SET score = $1 WHERE posts.id = $2 RETURNING posts.score AS score',
+			params: [19, 7],
+		});
+		expect(dump).not.toHaveProperty('parameters');
+		expect(await query(`SELECT score FROM ${SCHEMA}.posts`)).toEqual([
+			{ score: 11 },
+		]);
+		const replay = await (await getTestPool()).query(dump.sql, [
+			...dump.params,
+		]);
+		expect(replay.rows).toEqual([{ score: 19 }]);
+	});
+
+	it('uses params on a single NQL mutation dump (#1090)', async () => {
+		await insert('posts', [{ id: 7, score: 11 }]);
+		const write = orm.nql`update posts set score = ${21} where id = ${7} | select score`;
+		const dump = write.dump();
+
+		expect(dump).toMatchObject({
+			sql: 'UPDATE mutation_value_leaves_e2e.posts SET score = $1 WHERE posts.id = $2 RETURNING posts.score AS score',
+			params: [21, 7],
+		});
+		expect(dump).not.toHaveProperty('parameters');
+		expect(await query(`SELECT score FROM ${SCHEMA}.posts`)).toEqual([
+			{ score: 11 },
+		]);
+		expect(await write.all()).toEqual([{ score: 21 }]);
+	});
+
+	it('uses params on the final mutation of an NQL sequence dump (#1090)', async () => {
+		const write = orm.nql`insert into posts set id = ${8}, score = ${23} | select id | bind added
+update posts set score = ${25} where id in (added) | select score`;
+		const dump = write.dump();
+
+		expect(dump).toMatchObject({
+			params: [25],
+			sequence: [
+				{ kind: 'mutation', bindName: 'added', params: [8, 23] },
+				{ kind: 'mutation', params: [25] },
+			],
+		});
+		expect(dump).not.toHaveProperty('parameters');
+		expect(await query(`SELECT id FROM ${SCHEMA}.posts`)).toEqual([]);
+		expect(await write.all()).toEqual([{ score: 25 }]);
+		expect(await query(`SELECT id, score FROM ${SCHEMA}.posts`)).toEqual([
+			{ id: 8, score: 25 },
+		]);
+	});
+
 	it.each([
 		['toJSON', 'method'],
 		['toPostgres', 'method'],
@@ -14902,7 +14946,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			expect(insertedDump.sql).toBe(
 				`INSERT INTO ${SCHEMA}.posts (id, title) VALUES ($1, $2), ($3, (SELECT src3.title FROM ${SCHEMA}.src3 WHERE src3.id = $4)), ($5, (SELECT src3.title FROM ${SCHEMA}.src3 WHERE src3.id = $6))`,
 			);
-			expect(insertedDump.parameters).toEqual([1, 'explicit', 2, 2, 3, 1]);
+			expect(insertedDump.params).toEqual([1, 'explicit', 2, 2, 3, 1]);
 			await inserted.execute();
 			expect(
 				await query(`SELECT id, title FROM ${SCHEMA}.posts ORDER BY id`),
@@ -14923,7 +14967,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				expect(dump.sql).toBe(
 					`UPDATE ${SCHEMA}.posts SET title = (SELECT src3.title FROM ${SCHEMA}.src3 WHERE src3.id = posts.id) WHERE posts.id = $1`,
 				);
-				expect(dump.parameters).toEqual([id]);
+				expect(dump.params).toEqual([id]);
 				await write.execute();
 			}
 			expect(
@@ -14957,7 +15001,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			['__proto__']: { kept: true },
 		};
 		const write = orm.insert('posts').values({ id: 1, meta: input });
-		const { sql, parameters } = write.dump();
+		const { sql, params: parameters } = write.dump();
 		expect(sql).toBe(`INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2)`);
 		expect(parameters).toStrictEqual([1, expected]);
 		await write.execute();
@@ -15788,7 +15832,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				const insert = orm.nql`insert into posts set id = ${1}, meta = ${ids()}`;
 				expect(insert.dump()).toMatchObject({
 					sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2)`,
-					parameters: [1, '[42]'],
+					params: [1, '[42]'],
 				});
 				await insert.run();
 				expect(
@@ -16403,7 +16447,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				.set({ meta: orm.tables.posts.score });
 			expect(fluent.dump()).toMatchObject({
 				sql: `UPDATE ${posts} SET meta = posts.score WHERE posts.id = $1`,
-				parameters: [1],
+				params: [1],
 			});
 			const adapter = createPgCompileOnlyAdapter({
 				model: db.model,
@@ -16425,7 +16469,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				.set({ meta: ref('score') as never });
 			expect(schemaReference.dump()).toMatchObject({
 				sql: `UPDATE ${posts} SET meta = posts.score WHERE posts.id = $1`,
-				parameters: [1],
+				params: [1],
 			});
 			const predicate = orm
 				.select('posts')
@@ -16443,7 +16487,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				.doUpdate({ meta: rawSql('to_jsonb(posts.score)') });
 			expect(sql.dump()).toMatchObject({
 				sql: `INSERT INTO ${posts} (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET meta = to_jsonb(posts.score)`,
-				parameters: [1],
+				params: [1],
 			});
 			await sql.execute();
 			expect(await stored()).toEqual([{ doc: '7', is_null: false }]);
@@ -16591,8 +16635,8 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 									.doUpdate({ meta: doc });
 					const dump = write.dump();
 					expect(traps).toEqual([]);
-					expect(dump.parameters).toHaveLength(2);
-					expect(dump.parameters[1]).toBe(doc);
+					expect(dump.params).toHaveLength(2);
+					expect(dump.params[1]).toBe(doc);
 					await write.execute();
 				});
 				expect(beforeSubmission).toHaveBeenCalledOnce();
@@ -16717,7 +16761,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				const write = writer
 					.insert('posts')
 					.values({ id: 1, meta: doc as never });
-				expect(write.dump().parameters[1]).toBe(doc);
+				expect(write.dump().params[1]).toBe(doc);
 				expect(traps).not.toHaveBeenCalled();
 				await write.execute();
 			});
@@ -16762,7 +16806,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					const write = writer
 						.insert('posts')
 						.values({ id: 1, meta: document });
-					expect(write.dump().parameters[1] === document).toBe(true);
+					expect(write.dump().params[1] === document).toBe(true);
 					expect(reflection).not.toHaveBeenCalled();
 					await write.execute();
 				});
@@ -17280,7 +17324,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					await query(`TRUNCATE ${posts}`);
 					if (prior) await seed();
 					const write = build();
-					expect(write.dump()).toMatchObject({ sql, parameters: params });
+					expect(write.dump()).toMatchObject({ sql, params });
 					await write.execute();
 					expect(await stored()).toEqual([{ doc: text, is_null: false }]);
 					if (twoRows) {
@@ -17313,7 +17357,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					);
 				expect(cte.dump()).toMatchObject({
 					sql: `INSERT INTO ${posts} (id, meta) WITH selected AS (SELECT 1 AS id, posts.meta FROM ${posts} WHERE posts.id = $1) SELECT selected.id, selected.meta FROM selected ON CONFLICT (id) DO UPDATE SET meta = $2`,
-					parameters: [2, doc],
+					params: [2, doc],
 				});
 				await cte.execute();
 				expect(await stored()).toEqual([{ doc: text, is_null: false }]);
@@ -17321,7 +17365,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				const jsonWrite = orm.insert('ev2').values({ id: 1, j: doc });
 				expect(jsonWrite.dump()).toMatchObject({
 					sql: `INSERT INTO ${SCHEMA}.ev2 (id, j) VALUES ($1, $2)`,
-					parameters: [1, doc],
+					params: [1, doc],
 				});
 				await jsonWrite.execute();
 				expect(
@@ -17339,7 +17383,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				.set({ meta: foreign });
 			expect(update.dump()).toMatchObject({
 				sql: `UPDATE ${posts} SET meta = $1 WHERE posts.id = $2`,
-				parameters: [{ kind: 'param', value: 7, tag: 'kept' }, 1],
+				params: [{ kind: 'param', value: 7, tag: 'kept' }, 1],
 			});
 			await update.execute();
 			expect(await stored()).toEqual([
@@ -17357,7 +17401,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					.values({ id: 1, meta: array as never });
 				expect(write.dump()).toMatchObject({
 					sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
-					parameters: [1, '[1,2]'],
+					params: [1, '[1,2]'],
 				});
 				await write.execute();
 				expect(await stored()).toEqual([{ doc: '[1, 2]', is_null: false }]);
@@ -17372,7 +17416,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				.set({ meta: param(outerRef('id')) as never });
 			expect(actualRef.dump()).toMatchObject({
 				sql: `UPDATE ${posts} SET meta = $1 WHERE posts.id = $2`,
-				parameters: [{ kind: 'ref', column: 'id', outer: true }, 1],
+				params: [{ kind: 'ref', column: 'id', outer: true }, 1],
 			});
 			await actualRef.execute();
 			expect(await stored()).toEqual([
@@ -17411,7 +17455,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			});
 			expect(bound.dump()).toMatchObject({
 				sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
-				parameters: [1, { kind: 'param', value: null, tag: 'kept' }],
+				params: [1, { kind: 'param', value: null, tag: 'kept' }],
 			});
 			await bound.execute();
 			expect(await stored()).toEqual([
@@ -17433,7 +17477,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				});
 			expect(correlated.dump()).toMatchObject({
 				sql: `UPDATE ${posts} SET meta = (SELECT ev2.j FROM ${SCHEMA}.ev2 WHERE ev2.id = posts.id) WHERE posts.id = $1`,
-				parameters: [1],
+				params: [1],
 			});
 			await correlated.execute();
 			expect(await stored()).toEqual([
@@ -17464,7 +17508,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				const write = orm.insert('posts').values({ id: 1, meta: doc });
 				expect(write.dump()).toMatchObject({
 					sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
-					parameters: [1, doc],
+					params: [1, doc],
 				});
 				await write.execute();
 				expect(await stored()).toEqual([{ doc: storedText, is_null: false }]);
@@ -17480,7 +17524,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				.doUpdate({ meta: { kind: 'param', value: ['inner'], tag: 'kept' } });
 			expect(write.dump()).toMatchObject({
 				sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET meta = $3`,
-				parameters: [
+				params: [
 					1,
 					{ proposed: true },
 					{ kind: 'param', value: ['inner'], tag: 'kept' },
@@ -17506,11 +17550,11 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			});
 			expect(first.dump()).toMatchObject({
 				sql: `INSERT INTO ${posts} (id, title) VALUES ($1, $2)`,
-				parameters: [1, { kind: 'param', value: 'inner' }],
+				params: [1, { kind: 'param', value: 'inner' }],
 			});
 			expect(second.dump()).toMatchObject({
 				sql: `INSERT INTO ${posts} (id, title) VALUES ($1, $2)`,
-				parameters: [2, { kind: 'ref', column: 'label', outer: true }],
+				params: [2, { kind: 'ref', column: 'label', outer: true }],
 			});
 			await first.execute();
 			await second.execute();
@@ -17526,7 +17570,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				.batchSet('meta', [{ meta: { arbitrary: 'key' }, title: 'selected' }]);
 			expect(batch.dump()).toMatchObject({
 				sql: `UPDATE ${posts} SET title = t.title FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.jsonb[])) AS meta, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS title) AS t WHERE posts.meta OPERATOR(pg_catalog.=) t.meta`,
-				parameters: [[{ arbitrary: 'key' }], ['selected']],
+				params: [[{ arbitrary: 'key' }], ['selected']],
 			});
 			await batch.execute();
 			expect(
@@ -17582,7 +17626,10 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 									.values(payload as never)
 									.onConflict(['id'])
 									.doUpdate();
-					expect(write.dump()).toMatchObject(wanted);
+					expect(write.dump()).toMatchObject({
+						sql: wanted.sql,
+						params: wanted.parameters,
+					});
 					await write.execute();
 					expect(
 						submittedWrites(send.mock.calls, `INSERT INTO ${SCHEMA}.ev2 `),
@@ -18355,7 +18402,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					.batchSet('id', [{ id: 1, meta: nonEnumerable }]);
 				expect(write.dump()).toMatchObject({
 					sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS meta) AS t WHERE posts.id OPERATOR(pg_catalog.=) t.id`,
-					parameters: [[1], [{ kind: 'param', tag: 'kept' }]],
+					params: [[1], [{ kind: 'param', tag: 'kept' }]],
 				});
 				await write.execute();
 				const submitted = submittedWrites(send.mock.calls, `UPDATE ${posts} `);
@@ -18603,12 +18650,9 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			const first = write.dump();
 			expect(first).toMatchObject({
 				sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
-				parameters: [
-					1,
-					{ kind: 'param', value: { nested: 'kept' }, tag: 'kept' },
-				],
+				params: [1, { kind: 'param', value: { nested: 'kept' }, tag: 'kept' }],
 			});
-			expect(Object.getPrototypeOf(first.parameters[1])).toBeNull();
+			expect(Object.getPrototypeOf(first.params[1])).toBeNull();
 			expect(before).toHaveBeenCalledTimes(0);
 			if (first.intent.type !== 'insert')
 				throw new Error('expected insert intent');
@@ -18617,16 +18661,16 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				'tag',
 				'edited dump intent',
 			);
-			expect(write.dump().parameters).toEqual([
+			expect(write.dump().params).toEqual([
 				1,
 				{ kind: 'param', value: { nested: 'kept' }, tag: 'kept' },
 			]);
 			Reflect.set(
-				write.dump().parameters[1] as typeof doc,
+				write.dump().params[1] as typeof doc,
 				'tag',
 				'edited dump parameter',
 			);
-			expect(write.dump().parameters).toEqual([
+			expect(write.dump().params).toEqual([
 				1,
 				{ kind: 'param', value: { nested: 'kept' }, tag: 'kept' },
 			]);
@@ -18730,8 +18774,8 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					);
 					expect(write.dump()).toMatchObject(
 						initialShape
-							? { sql: valuesSql, parameters: values }
-							: { sql: arraySql, parameters: arrays },
+							? { sql: valuesSql, params: values }
+							: { sql: arraySql, params: arrays },
 					);
 					expect(receipt).not.toHaveBeenCalled();
 					await write.execute();
@@ -18989,7 +19033,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 						)
 						.where(inArray('id', []));
 					expect(pruned.dump()).toMatchObject({
-						parameters: [[null], ['a']],
+						params: [[null], ['a']],
 						sql: expect.stringMatching(/AS batch WHERE false$/),
 					});
 					await expect(pruned.execute()).rejects.toMatchObject(intInputError);
@@ -19046,7 +19090,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					expect(jsonDump.sql).toBe(
 						`INSERT INTO typed_batch (id, plain_doc) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS json[])) AS plain_doc WHERE ${bitmapGuard('insert into typed_batch', 'CAST($2 AS json[])', 'x600000000000000')}`,
 					);
-					expect(jsonDump.parameters).toStrictEqual([
+					expect(jsonDump.params).toStrictEqual([
 						jsonIds,
 						['{"k": 1}', null, null, ...Array(57).fill('{"k": 1}')],
 					]);
@@ -19079,7 +19123,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				const expectedDurations: (string | null)[] =
 					Array(51).fill('2 days 4 hours');
 				expectedDurations[1] = null;
-				expect(intervalDump.parameters).toStrictEqual([ids, expectedDurations]);
+				expect(intervalDump.params).toStrictEqual([ids, expectedDurations]);
 				if (setting === 'off') {
 					await expect(intervals.execute()).rejects.toMatchObject({
 						code: '22007',
@@ -22230,9 +22274,9 @@ second | select id, score`,
 				.nql`insert into archive from posts where id = ${99} | select id, score | bind captured
 insert into narrow from captured | select id`;
 			const preview = migration.dump();
-			if (!('parameters' in preview))
+			if (!('intent' in preview))
 				throw new Error('Expected a mutation preview');
-			expect([preview.sql, preview.parameters]).toStrictEqual([
+			expect([preview.sql, preview.params]).toStrictEqual([
 				'WITH __dbsp_write_source_1(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id',
 				[],
 			]);
@@ -22761,10 +22805,9 @@ insert into narrow from posts where id in (posts)`
 						: db.nql`posts | where id = 2 | select id + 10 as id | bind posts
 insert into narrow from posts where id in (posts | select id)`;
 				const dump = write.dump();
-				if (!('parameters' in dump))
-					throw new Error('Expected a mutation dump');
+				if (!('intent' in dump)) throw new Error('Expected a mutation dump');
 				expect
-					.soft([dump.sql, dump.parameters])
+					.soft([dump.sql, dump.params])
 					.toStrictEqual([
 						'WITH __dbsp_write_source_1 AS (SELECT posts.id + $1 AS id FROM posts WHERE posts.id = $2) INSERT INTO narrow (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.id = ANY (SELECT posts_subq_0.id FROM __dbsp_write_source_1 AS posts_subq_0)',
 						[10, 2],
@@ -23048,7 +23091,7 @@ insert into small_dest from picked where key = ANY(${[1, 40000]})`.dump(),
 					{
 						label: 'standalone upsert',
 						table: 'dest',
-						conflict: true,
+						conflict: true as const,
 						sql: 'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM type1214.items WHERE items.id = $1) INSERT INTO type1214.dest (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($2 AS pg_catalog.uuid[])) ON CONFLICT (id) DO UPDATE SET key = excluded.key',
 						parameters: [1, [key1]],
 						rows: [{ id: 1, key: key1 }],
@@ -23087,10 +23130,12 @@ insert into dest from picked where key = ANY(${[key1]}) and id in (other | where
 					},
 				];
 				for (const entry of cases) {
-					if (!('parameters' in entry.dump))
-						throw new Error('Expected a mutation dump');
+					const params = entry.conflict
+						? entry.dump.parameters
+						: entry.dump.params;
+					if (!entry.conflict) expect(entry.dump).toHaveProperty('intent');
 					expect
-						.soft([entry.dump.sql, entry.dump.parameters], entry.label)
+						.soft([entry.dump.sql, params], entry.label)
 						.toStrictEqual([entry.sql, entry.parameters]);
 					await fixture.query(
 						entry.shadow
@@ -23104,7 +23149,7 @@ insert into dest from picked where key = ANY(${[key1]}) and id in (other | where
 						]);
 					const execute = entry.conflict
 						? adapter.execute(entry.dump)
-						: fixture.query(entry.dump.sql, [...entry.dump.parameters]);
+						: fixture.query(entry.dump.sql, [...params]);
 					if (entry.error) {
 						await expect
 							.soft(execute, entry.label)
@@ -23664,8 +23709,8 @@ copied | select id`,
 			const shadowed = db.nql`posts | where id > ${1} | select id, score, key, uid | bind posts
 insert into archive from posts where score in (posts | where score = ${0} | select id)`;
 			const dump = shadowed.dump();
-			if (!('parameters' in dump)) throw new Error('Expected a mutation dump');
-			expect([dump.sql, dump.parameters]).toStrictEqual([
+			if (!('intent' in dump)) throw new Error('Expected a mutation dump');
+			expect([dump.sql, dump.params]).toStrictEqual([
 				'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score, posts.key, posts.uid FROM posts WHERE posts.id > $1) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.score = ANY (SELECT posts_subq_0.id FROM __dbsp_write_source_1 AS posts_subq_0 WHERE posts_subq_0.score = $2)',
 				[1, 0],
 			]);
@@ -23759,10 +23804,10 @@ insert into archive from src where score in (posts | where score = ${0} | select
 			const limited = db.nql`posts | order by id desc | limit 1 | select id, score, key, uid | bind src
 insert into archive from src where score = ${0}`;
 			const limitedDump = limited.dump();
-			if (!('parameters' in limitedDump))
+			if (!('intent' in limitedDump))
 				throw new Error('Expected a mutation dump');
 			expect
-				.soft([limitedDump.sql, limitedDump.parameters])
+				.soft([limitedDump.sql, limitedDump.params])
 				.toStrictEqual([
 					'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score, posts.key, posts.uid FROM posts ORDER BY posts.id DESC LIMIT 1) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.score = $1',
 					[0],
@@ -23773,10 +23818,10 @@ insert into archive from src where score = ${0}`;
 			const filtered = scoped.nql`posts | order by id desc | limit 1 | select id, score, key, uid | bind src
 insert into archive from src where id = 1`;
 			const filteredDump = filtered.dump();
-			if (!('parameters' in filteredDump))
+			if (!('intent' in filteredDump))
 				throw new Error('Expected a mutation dump');
 			expect
-				.soft([filteredDump.sql, filteredDump.parameters])
+				.soft([filteredDump.sql, filteredDump.params])
 				.toStrictEqual([
 					'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score, posts.key, posts.uid FROM posts WHERE posts.score = $1 ORDER BY posts.id DESC LIMIT 1) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.id = $2',
 					[0, 1],
@@ -23796,11 +23841,11 @@ insert into scores from src`.run();
 			const repeated = db.nql`posts | select id, id, score | bind src
 insert into narrow from src`;
 			const dump = repeated.dump();
-			if (!('parameters' in dump)) throw new Error('Expected a mutation dump');
+			if (!('intent' in dump)) throw new Error('Expected a mutation dump');
 			expect(dump.sql).toBe(
 				'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1',
 			);
-			expect(dump.parameters).toStrictEqual([]);
+			expect(dump.params).toStrictEqual([]);
 			await repeated.run();
 			expect(
 				(await fixture.query('SELECT id, score FROM narrow ORDER BY id')).rows,
@@ -23823,10 +23868,9 @@ upsert into archive on id from src`.run();
 			const projected = db.nql`posts | select id, score | bind excluded
 upsert into archive on id from excluded`;
 			const dumped = projected.dump();
-			if (!('parameters' in dumped))
-				throw new Error('Expected a mutation dump');
+			if (!('intent' in dumped)) throw new Error('Expected a mutation dump');
 			expect
-				.soft([dumped.sql, dumped.parameters])
+				.soft([dumped.sql, dumped.params])
 				.toStrictEqual([
 					'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.score = $1) INSERT INTO archive (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET score = excluded.score',
 					[0],
@@ -23847,17 +23891,16 @@ upsert into archive on id from excluded`;
 			const dumped = fixtureOrm()
 				.nql`posts | where id = ${1} | select id, score | bind posts
 upsert into archive on id from posts`.dump();
-			if (!('parameters' in dumped))
-				throw new Error('Expected a mutation dump');
+			if (!('intent' in dumped)) throw new Error('Expected a mutation dump');
 			expect
-				.soft([dumped.sql, dumped.parameters])
+				.soft([dumped.sql, dumped.params])
 				.toStrictEqual([
 					'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1) INSERT INTO archive (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET score = excluded.score',
 					[1],
 				]);
 			const conflict = await fixture.query(
 				`${dumped.sql} + 9 WHERE EXISTS (SELECT 1 FROM posts WHERE posts.id = $2)`,
-				[...dumped.parameters, 2],
+				[...dumped.params, 2],
 			);
 			expect(conflict.rowCount).toBe(1);
 			expect(await archived()).toStrictEqual([{ ...first, score: 9 }]);
@@ -24599,7 +24642,7 @@ insert into bookarch from src where period overlaps [2024-01-16,2024-01-20)`,
 				const direct = db.nql`insert into destination_data from source_data`;
 				expect.soft(direct.dump()).toMatchObject({
 					sql: 'INSERT INTO destination_data (id, b, a) SELECT id AS id, b AS b, a AS a FROM source_data',
-					parameters: [],
+					params: [],
 				});
 				await expect
 					.soft(direct.run())
@@ -24615,7 +24658,7 @@ insert into bookarch from src where period overlaps [2024-01-16,2024-01-20)`,
 insert into destination_data from copy_source`;
 				expect(positional.dump()).toMatchObject({
 					sql: 'WITH __dbsp_write_source_1 AS (SELECT source_data.id, source_data.a AS b, source_data.b AS a FROM source_data) INSERT INTO destination_data (id, b, a) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.b AS b, __dbsp_write_source_1.a AS a FROM __dbsp_write_source_1',
-					parameters: [],
+					params: [],
 				});
 				await positional.run();
 				expect(
@@ -24867,7 +24910,7 @@ insert into ghost from narrow`,
 			const write = db.nql`insert into special_target from special_source`;
 			expect.soft(write.dump()).toMatchObject({
 				sql: 'INSERT INTO special_target (computed, identity_id) SELECT computed AS computed, identity_id AS identity_id FROM special_source',
-				parameters: [],
+				params: [],
 			});
 			await write.run();
 			expect(
@@ -24916,7 +24959,7 @@ insert into ghost from narrow`,
 					const write = db.nql`insert into special_target from narrow`;
 					expect.soft(write.dump()).toMatchObject({
 						sql: 'INSERT INTO special_target (id, score) SELECT id AS id, score AS score FROM narrow',
-						parameters: [],
+						params: [],
 					});
 					if (identity === 'byDefault') {
 						await write.run();
@@ -24972,7 +25015,7 @@ insert into ghost from narrow`,
 				const write = db.nql`insert into camelTarget from camelSource where recordId >= ${1} limit ${1}`;
 				expect.soft(write.dump()).toMatchObject({
 					sql: 'INSERT INTO nql_copy_real.camel_target (record_id, net_total, gross_total) SELECT record_id AS record_id, net_total AS net_total, gross_total AS gross_total FROM nql_copy_real.camel_source WHERE camel_source.gross_total = $1 AND camel_source.record_id >= $2 LIMIT $3',
-					parameters: [101, 1, 1],
+					params: [101, 1, 1],
 				});
 				await write.run();
 				expect
@@ -25027,7 +25070,7 @@ insert into ghost from narrow`,
 insert into shadow_sink from sourceRows where id in (source_rows | select id)`;
 				expect.soft(write.dump()).toMatchObject({
 					sql: 'WITH __dbsp_write_source_1 AS (SELECT shadow_seed.id, shadow_seed.score AS val FROM shadow_seed) INSERT INTO shadow_sink (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT source_rows_subq_0.id FROM __dbsp_write_source_1 AS source_rows_subq_0)',
-					parameters: [],
+					params: [],
 				});
 				await write.run();
 				expect
@@ -25495,10 +25538,10 @@ insert into archivedItems from narrow where id in (archived_items | select id)`;
 			const selected = typed.nql`items | select id, key | bind picked
 insert into destination from picked where key = ANY(${[urn]}) | select id`;
 			const selectedDump = selected.dump();
-			if (!('parameters' in selectedDump))
+			if (!('intent' in selectedDump))
 				throw new Error('Expected a mutation dump');
 			expect
-				.soft([selectedDump.sql, selectedDump.parameters])
+				.soft([selectedDump.sql, selectedDump.params])
 				.toStrictEqual([
 					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS pg_catalog.uuid[])) RETURNING destination.id AS id',
 					[[urn]],
@@ -25525,10 +25568,10 @@ insert into destination from picked where key = ANY(${[urn]}) | select id`;
 			const legacy = uncertain.nql`items | select id, key | bind picked
 insert into destination from picked where key = ANY(${[urn]}) | select id`;
 			const legacyDump = legacy.dump();
-			if (!('parameters' in legacyDump))
+			if (!('intent' in legacyDump))
 				throw new Error('Expected a mutation dump');
 			expect
-				.soft([legacyDump.sql, legacyDump.parameters])
+				.soft([legacyDump.sql, legacyDump.params])
 				.toStrictEqual([
 					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($1) RETURNING destination.id AS id',
 					[[urn]],
@@ -25546,10 +25589,10 @@ insert into destination from picked where key = ANY(${[urn]}) | select id`;
 			const canonical = typed.nql`items | select id, key | bind picked
 upsert into destination on id from picked where key = ANY(${[uuid]}) | select id`;
 			const canonicalDump = canonical.dump();
-			if (!('parameters' in canonicalDump))
+			if (!('intent' in canonicalDump))
 				throw new Error('Expected a mutation dump');
 			expect
-				.soft([canonicalDump.sql, canonicalDump.parameters])
+				.soft([canonicalDump.sql, canonicalDump.params])
 				.toStrictEqual([
 					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS pg_catalog.uuid[])) ON CONFLICT (id) DO UPDATE SET key = excluded.key RETURNING destination.id AS id',
 					[[uuid]],
@@ -25570,10 +25613,9 @@ upsert into destination on id from picked where key = ANY(${[urn]}) | select id`
 			const nullComparison = typed.nql`items | select id, key | bind picked
 insert into destination from picked where not (key = ANY(${[null]})) | select id`;
 			const nullDump = nullComparison.dump();
-			if (!('parameters' in nullDump))
-				throw new Error('Expected a mutation dump');
+			if (!('intent' in nullDump)) throw new Error('Expected a mutation dump');
 			expect
-				.soft([nullDump.sql, nullDump.parameters])
+				.soft([nullDump.sql, nullDump.params])
 				.toStrictEqual([
 					"WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE NOT (__dbsp_write_source_1.key = ANY (CAST((SELECT CAST($1 AS pg_catalog.uuid[]) WHERE CASE WHEN NOT ((CAST($1 AS pg_catalog.uuid[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.uuid[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS pg_catalog.uuid[]))) RETURNING destination.id AS id",
 					[[null]],
@@ -25658,10 +25700,10 @@ insert into destination from picked where not (key = ANY(${[null]})) | select id
 			const domainCopy = domains.nql`domain_in | select id, key | bind picked
 insert into domain_out from picked where key = ANY(${[uuid]})`;
 			const domainDump = domainCopy.dump();
-			if (!('parameters' in domainDump))
+			if (!('intent' in domainDump))
 				throw new Error('Expected a mutation dump');
 			expect
-				.soft([domainDump.sql, domainDump.parameters])
+				.soft([domainDump.sql, domainDump.params])
 				.toStrictEqual([
 					'WITH __dbsp_write_source_1 AS (SELECT domain_in.id, domain_in.key FROM nql_write_uuid_data.domain_in) INSERT INTO nql_write_uuid_data.domain_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($1)',
 					[[uuid]],
@@ -25682,10 +25724,10 @@ update items set key = ${previous} where id = 1 | select id | bind updated
 snapshot | select id, key as forwarded_key | bind forwarded
 insert into forwarded_out from forwarded where forwarded_key = ANY(${[uuid]}) | select id`;
 			const forwardedDump = forwarded.dump();
-			if (!('parameters' in forwardedDump))
+			if (!('intent' in forwardedDump))
 				throw new Error('Expected a mutation dump');
 			expect
-				.soft([forwardedDump.sql, forwardedDump.parameters])
+				.soft([forwardedDump.sql, forwardedDump.params])
 				.toStrictEqual([
 					'WITH snapshot(id, key) AS (SELECT NULL::integer AS id, NULL::pg_catalog.uuid AS key WHERE false), __dbsp_write_source_1 AS (SELECT snapshot.id, snapshot.key AS forwarded_key FROM snapshot) INSERT INTO nql_write_uuid_data.forwarded_out (id, forwarded_key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.forwarded_key AS forwarded_key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.forwarded_key = ANY (CAST($1 AS pg_catalog.uuid[])) RETURNING forwarded_out.id AS id',
 					[[uuid]],
@@ -25714,9 +25756,8 @@ insert into forwarded_out from forwarded where forwarded_key = ANY(${[uuid]}) | 
 			const preview =
 				introspected.nql`insert into destination from items where id = ${99} | select id, key | bind r
 insert into snapshot_out from r where key = ANY(${[uuid]})`.dump();
-			if (!('parameters' in preview))
-				throw new Error('Expected a mutation dump');
-			expect([preview.sql, preview.parameters]).toStrictEqual([
+			if (!('intent' in preview)) throw new Error('Expected a mutation dump');
+			expect([preview.sql, preview.params]).toStrictEqual([
 				'WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false) INSERT INTO nql_write_uuid_data.snapshot_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($1)',
 				[[uuid]],
 			]);
@@ -25976,7 +26017,7 @@ upsert into archive3 on id from src3 where id in (ids)`.run();
 			const reordered = unfiltered.nql`insert into reordered from source_rows`;
 			expect.soft(reordered.dump()).toMatchObject({
 				sql: 'INSERT INTO reordered (score, id, label) SELECT score AS score, id AS id, label AS label FROM source_rows',
-				parameters: [],
+				params: [],
 			});
 			await reordered.run();
 			expect
@@ -25997,7 +26038,7 @@ upsert into archive3 on id from src3 where id in (ids)`.run();
 			const named = unfiltered.nql`upsert into reordered on id from source_rows`;
 			expect(named.dump()).toMatchObject({
 				sql: 'INSERT INTO reordered (score, id, label) SELECT source_rows.score AS score, source_rows.id AS id, source_rows.label AS label FROM source_rows ON CONFLICT (id) DO UPDATE SET score = excluded.score, label = excluded.label',
-				parameters: [],
+				params: [],
 			});
 			await named.run();
 			expect(

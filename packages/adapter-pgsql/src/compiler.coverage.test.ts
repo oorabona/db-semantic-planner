@@ -510,7 +510,7 @@ u | select id, authored.title`.dump(),
 
 	describe('INSERT/UPDATE/DELETE', () => {
 		it('compiles INSERT with RETURNING *', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.insert('users')
 				.values({ name: 'Alice', email: 'alice@example.com' })
 				.returning(['*'])
@@ -522,7 +522,7 @@ u | select id, authored.title`.dump(),
 		});
 
 		it('compiles INSERT with RETURNING specific column', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.insert('users')
 				.values({ name: 'Bob', email: 'bob@example.com' })
 				.returning(['id'])
@@ -534,7 +534,7 @@ u | select id, authored.title`.dump(),
 		});
 
 		it('compiles UPDATE with RETURNING', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.update('users')
 				.set({ active: false })
 				.where(eq('id', 42))
@@ -547,7 +547,7 @@ u | select id, authored.title`.dump(),
 		});
 
 		it('compiles DELETE with RETURNING', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.delete('users')
 				.where(eq('id', 99))
 				.returning(['id'])
@@ -559,7 +559,7 @@ u | select id, authored.title`.dump(),
 		});
 
 		it('compiles INSERT with schema', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.withSchema('tenant_x')
 				.insert('users')
 				.values({ name: 'Test' })
@@ -571,7 +571,7 @@ u | select id, authored.title`.dump(),
 		});
 
 		it('compiles UPDATE with schema', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.withSchema('tenant_y')
 				.update('users')
 				.set({ name: 'Updated' })
@@ -584,7 +584,7 @@ u | select id, authored.title`.dump(),
 		});
 
 		it('compiles DELETE with schema', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.withSchema('tenant_z')
 				.delete('users')
 				.where(eq('id', 1))
@@ -750,7 +750,7 @@ u | select id, authored.title`.dump(),
 
 	describe('insert statement type', () => {
 		it('detects insert type', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.insert('users')
 				.values({ name: 'Alice' })
 				.dump();
@@ -773,7 +773,7 @@ u | select id, authored.title`.dump(),
 
 	describe('insert returning', () => {
 		it('compiles INSERT with RETURNING *', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.insert('users')
 				.values({ name: 'Alice', email: 'alice@example.com' })
 				.returning(['*'])
@@ -785,7 +785,7 @@ u | select id, authored.title`.dump(),
 		});
 
 		it('compiles INSERT with RETURNING specific column', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.insert('users')
 				.values({ name: 'Bob', email: 'bob@example.com' })
 				.returning(['id'])
@@ -799,7 +799,7 @@ u | select id, authored.title`.dump(),
 
 	describe('delete returning', () => {
 		it('compiles DELETE with RETURNING *', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.delete('users')
 				.where(eq('id', 1))
 				.returning(['*'])
@@ -811,7 +811,7 @@ u | select id, authored.title`.dump(),
 		});
 
 		it('compiles DELETE with RETURNING specific column', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.delete('users')
 				.where(eq('id', 99))
 				.returning(['id'])
@@ -825,7 +825,7 @@ u | select id, authored.title`.dump(),
 
 	describe('update returning', () => {
 		it('compiles UPDATE with RETURNING *', () => {
-			const { sql, parameters } = coverageOrm
+			const { sql, params: parameters } = coverageOrm
 				.update('users')
 				.set({ name: 'Bob' })
 				.where(eq('id', 1))

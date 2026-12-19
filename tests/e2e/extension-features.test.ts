@@ -329,7 +329,7 @@ describe('extension feature real-DB e2e', () => {
 				const dump = direct.dump();
 				expect(dump).toMatchObject({
 					sql: "INSERT INTO sink (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'extra', query_string => $1))]) AND source_rows.id < $2 ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING sink.id AS id, sink.score AS score",
-					parameters: ['keep', 4],
+					params: ['keep', 4],
 				});
 				await direct.run();
 				expect(await stored('sink')).toStrictEqual(kept);

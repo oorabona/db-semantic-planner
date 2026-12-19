@@ -392,7 +392,7 @@ const { plan, sql, params } = await orm.select('users').where(eq('active', true)
 // params         — bound parameter values
 ```
 
-`Dump` carries `{ plan?, sql, params, meta?, sequence? }`; it does not carry the NQL AST or IntentAST. `MutationDump` carries `{ sql, parameters, intent, meta?, sequence? }` and has no `plan` field.
+`Dump` carries `{ plan?, sql, params, meta?, sequence? }`; it does not carry the NQL AST or IntentAST. `MutationDump` carries `{ sql, params, intent, meta?, sequence? }` and has no `plan` field.
 
 ### Convention
 
@@ -523,7 +523,7 @@ Adding a new mutation type (e.g., `MergeBuilder`) requires only implementing `bu
 - All state for a mutation builder is stored in `readonly` properties set via the constructor
 - `baseOpts` (spread pattern) is used to propagate existing state into new instances from fluent methods
 - Every subclass's `compileIntent` calls shared `compileMutationIntent(adapter, intent, options)`, which dispatches by `intent.type` to the corresponding `adapter.compileXxx()` method
-- `MutationDump` is the common return type for all `dump()` calls — `{ sql, parameters, intent, meta?, sequence? }`
+- Mutation builders return `MutationDump` from `dump()`, with `{ sql, params, intent, meta?, sequence? }`.
 - Mutations do NOT go through the planner — there is no `PlanReport` for mutations
 
 ### When to use

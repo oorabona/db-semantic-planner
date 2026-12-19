@@ -302,12 +302,12 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 			.set({ title: 'b' })
 			.where(rangeOverlaps('span', RV))
 			.dump();
-		expect([update.sql, update.parameters]).toEqual([
+		expect([update.sql, update.params]).toEqual([
 			"UPDATE posts SET title = $1 WHERE posts.span && int4range($2, $3, '[)')",
 			['b', 1, 5],
 		]);
 		const del = d6.delete('posts').where(rangeOverlaps('span', RV)).dump();
-		expect([del.sql, del.parameters]).toEqual([
+		expect([del.sql, del.params]).toEqual([
 			"DELETE FROM posts WHERE posts.span && int4range($1, $2, '[)')",
 			[1, 5],
 		]);
@@ -317,7 +317,7 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 			.onConflict(['id'])
 			.doUpdate({ title: 'b' }, rangeOverlaps('span', RV))
 			.dump();
-		expect([upsert.sql, upsert.parameters]).toEqual([
+		expect([upsert.sql, upsert.params]).toEqual([
 			"INSERT INTO posts (id, title) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET title = $3 WHERE posts.span && int4range($4, $5, '[)')",
 			[1, 'a', 'b', 1, 5],
 		]);
@@ -1131,7 +1131,7 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 		expect(update.sql).toBe(
 			"UPDATE nodes SET score = $1 WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.id = nodes_exists_0.parent_id AND nodes_exists_0.span && int4range($2, CASE WHEN EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes.parent_id = nodes_exists_1.id AND nodes_exists_1.score = $3) THEN 1 ELSE 2 END, '[)'))",
 		);
-		expect(update.parameters).toEqual([2, 1, 1]);
+		expect(update.params).toEqual([2, 1, 1]);
 	});
 
 	it('RF14 a plain bound object is data for the unplanned-read walker', () => {

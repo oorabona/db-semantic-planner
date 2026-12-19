@@ -62,14 +62,14 @@ it.each([
 	expect(result.params).toEqual([doc]);
 	const insert = orm.insert('t').values({ doc }).dump();
 	expect(insert.sql).toBe('INSERT INTO t (doc) VALUES ($1)');
-	expect(insert.parameters).toEqual([doc]);
+	expect(insert.params).toEqual([doc]);
 	const update = orm
 		.modify(orm.tables.t)
 		.set({ doc })
 		.where(eq('__expr', true))
 		.dump();
 	expect(update.sql).toBe('UPDATE t SET doc = $1 WHERE t.__expr = $2');
-	expect(update.parameters).toEqual([doc, true]);
+	expect(update.params).toEqual([doc, true]);
 });
 it.each([
 	[literal(1), EXPRESSION_BRAND, true],
