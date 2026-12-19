@@ -840,7 +840,7 @@ export function createPgTransitionRunPersister(
 	};
 }
 
-/** Open a persisted run on the executor that will append its intent. */
+/** Open a persisted run on the executor that will append its intent before release. */
 export async function openPgTransitionJournalRun(
 	executor: TransitionJournalQueryable,
 	runId: string,
@@ -860,7 +860,7 @@ export async function openPgTransitionJournalRun(
 		throw new Error(
 			`dbsp transition run ${runId} has no persisted proven plan`,
 		);
-	if (row.plan_run_id !== runId || row.bound_run_id !== runId)
+	if (row.bound_run_id !== runId)
 		throw new TransitionRunIdentityMismatchError();
 	const run = runMetadataFromRow(row);
 	const startedAtEpoch = row.started_at_epoch;

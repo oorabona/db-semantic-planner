@@ -10,6 +10,7 @@ import type {
 } from '@dbsp/types';
 import type { Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
+import { createTestTransitionSession } from './__fixtures__/transition-session.js';
 import { semanticArtifactId } from './ids.js';
 import {
 	appendCompletionJournal,
@@ -24,6 +25,12 @@ import {
 	type TransitionJournalQueryable,
 	TransitionRunIdentityMismatchError,
 } from './journal.js';
+import { createAlterColumnSetNotNullOperationRuntime } from './operations/alter-column-set-not-null.js';
+import { createAlterTableAddCheckOperationRuntime } from './operations/alter-table-add-check.js';
+import { createAlterTypeAddValueOperationRuntime } from './operations/alter-type-add-value.js';
+import { createAttachLogicalIdentityOperationRuntime } from './operations/attach-logical-identity.js';
+import { createCreateUniqueIndexConcurrentlyOperationRuntime } from './operations/create-unique-index-concurrently.js';
+import { createManualSqlOperationRuntime } from './operations/manual-sql.js';
 
 const operation: PhysicalOperation = {
 	ref: 'postgresql:mock',
@@ -962,6 +969,35 @@ describe('transition journal primitive', () => {
 			[{ ...fields, run: metadata }, 'intent run id mismatch'],
 			[{ ...fields, runId: metadata.runId }, 'missing run metadata'],
 			[
+				{ ...record, run: { ...metadata, planDigest: 'another-plan' } },
+				'already exists with different metadata',
+			],
+			[
+				{
+					...record,
+					run: { ...metadata, targetContextDigest: 'another-context' },
+				},
+				'already exists with different metadata',
+			],
+			[
+				{ ...record, run: { ...metadata, databaseId: 'another-database' } },
+				'already exists with different metadata',
+			],
+			[
+				{ ...record, run: { ...metadata, coreVersion: 'another-version' } },
+				'already exists with different metadata',
+			],
+			[
+				{
+					...record,
+					run: {
+						...metadata,
+						replayability: 'non-replayable-generator-removal',
+					},
+				},
+				'already exists with different metadata',
+			],
+			[
 				{
 					...record,
 					run: { ...metadata, startedAt: '2026-07-17T00:00:00.001Z' },
@@ -979,6 +1015,97 @@ describe('transition journal primitive', () => {
 		expect(executor.sql).toHaveLength(queryCount);
 		expect(executor.events).toEqual([]);
 	});
+
+	it('sends an intent to the executor that opened its handle', async () => {
+		const first = new FakeJournalExecutor();
+		const second = new FakeJournalExecutor();
+		const metadata = run();
+		await persistRun(first, metadata);
+		await persistRun(second, metadata);
+		const firstHandle = await openPgTransitionJournalRun(first, metadata.runId);
+		await openPgTransitionJournalRun(second, metadata.runId);
+		await appendIntentJournal(firstHandle, {
+			runId: metadata.runId,
+			run: metadata,
+			stepId: 'step:mock',
+			operation,
+			recordedAt: '2026-07-17T00:00:00.100Z',
+		});
+		expect(first.events).toMatchObject([
+			{ run_id: 'run:journal', seq: 1, event: 'intent', step_id: 'step:mock' },
+		]);
+		expect(second.events).toEqual([]);
+	});
+
+	it('propagates executor errors when opening and writing an intent', async () => {
+		const executor = new FakeJournalExecutor();
+		const metadata = run();
+		await persistRun(executor, metadata);
+		const query = vi.spyOn(executor, 'query');
+		const openError = new Error('open query failed');
+		query.mockRejectedValueOnce(openError);
+		await expect(
+			openPgTransitionJournalRun(executor, metadata.runId),
+		).rejects.toBe(openError);
+		expect(query).toHaveBeenCalledTimes(1);
+		const handle = await openPgTransitionJournalRun(executor, metadata.runId);
+		query.mockClear();
+		const writeError = new Error('write query failed');
+		query.mockRejectedValueOnce(writeError);
+		await expect(
+			appendIntentJournal(handle, {
+				runId: metadata.runId,
+				run: metadata,
+				stepId: 'step:mock',
+				operation,
+				recordedAt: '2026-07-17T00:00:00.100Z',
+			}),
+		).rejects.toBe(writeError);
+		expect(query).toHaveBeenCalledTimes(1);
+		expect(executor.events).toEqual([]);
+	});
+
+	it.each([
+		['AlterColumnSetNotNull', createAlterColumnSetNotNullOperationRuntime],
+		['AlterTableAddCheck', createAlterTableAddCheckOperationRuntime],
+		['AlterTypeAddValue', createAlterTypeAddValueOperationRuntime],
+		['AttachLogicalIdentity', createAttachLogicalIdentityOperationRuntime],
+		[
+			'CreateUniqueIndexConcurrently',
+			createCreateUniqueIndexConcurrentlyOperationRuntime,
+		],
+		['ManualSql', createManualSqlOperationRuntime],
+	] as const)(
+		'rejects a stale intent in the %s runtime',
+		async (kind, create) => {
+			const executor = new FakeJournalExecutor();
+			const metadata = run();
+			await persistRun(executor, metadata);
+			executor.refuseIntentWrite = true;
+			const client = createTestTransitionSession({
+				query: (sql, params) =>
+					executor.query(sql, params as readonly unknown[]),
+			});
+			await expect(
+				create().writeIntentJournal(
+					{ opaqueClient: client },
+					{
+						runId: metadata.runId,
+						run: metadata,
+						stepId: 'step:mock',
+						operation: {
+							...operation,
+							operationKind: { ...operation.operationKind, name: kind },
+						},
+						recordedAt: '2026-07-17T00:00:00.100Z',
+					},
+				),
+			).rejects.toThrow(
+				'dbsp transition run run:journal no longer matches the opened journal run and bound plan',
+			);
+			expect(executor.events).toEqual([]);
+		},
+	);
 
 	it('reports a zero-row intent write as stale when record metadata is equivalent', async () => {
 		const executor = new FakeJournalExecutor();

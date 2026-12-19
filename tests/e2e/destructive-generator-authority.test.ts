@@ -12,7 +12,10 @@ import {
 	DBSP_LEDGER_EVENT_TABLE,
 	DBSP_LEDGER_MARKER_TABLE,
 	DBSP_TRANSITION_JOURNAL_TABLE,
+	DBSP_TRANSITION_RUN_PLAN_TABLE,
+	DBSP_TRANSITION_RUN_TABLE,
 	openPgTransitionJournalRun,
+	type PgTransitionJournalRun,
 	readPgCatalogueIdentity,
 	readPgLedgerAddressChain,
 	readPgRemovalEffectsClosure,
@@ -68,6 +71,7 @@ import { dropSchema, getTestPool } from './testkit/index.js';
 
 const schemas: string[] = [];
 const schemaFiles: string[] = [];
+const intentFixtureRunIds = new Set<string>();
 
 let afterIndexRemovalRecheck: (() => Promise<void>) | undefined;
 vi.mock('@dbsp/adapter-pgsql/internal', async (importOriginal) => {
@@ -177,7 +181,25 @@ function persistedIntentFixture(databaseId: string) {
 		},
 		recordedAt: run.startedAt,
 	};
+	intentFixtureRunIds.add(run.runId);
 	return { run, record };
+}
+
+async function removeIntentFixtures(): Promise<void> {
+	if (intentFixtureRunIds.size === 0) return;
+	const pool = await getTestPool();
+	const ids = [...intentFixtureRunIds];
+	for (const table of [
+		DBSP_TRANSITION_JOURNAL_TABLE,
+		DBSP_TRANSITION_RUN_PLAN_TABLE,
+		DBSP_TRANSITION_RUN_TABLE,
+	]) {
+		await pool.query(
+			`DELETE FROM dbsp_meta.${table} WHERE run_id = ANY($1::text[])`,
+			[ids],
+		);
+	}
+	intentFixtureRunIds.clear();
 }
 
 function tableAddress(
@@ -406,13 +428,21 @@ async function expectSingleChildChain(
 }
 
 afterEach(async () => {
-	const schema = schemas.pop();
-	if (schema) await dropSchema(schema);
-	while (schemaFiles.length) await unlink(schemaFiles.pop()!).catch(() => {});
+	try {
+		await removeIntentFixtures();
+	} finally {
+		const schema = schemas.pop();
+		if (schema) await dropSchema(schema);
+		while (schemaFiles.length) await unlink(schemaFiles.pop()!).catch(() => {});
+	}
 });
 afterAll(async () => {
-	while (schemas.length) await dropSchema(schemas.pop()!);
-	while (schemaFiles.length) await unlink(schemaFiles.pop()!).catch(() => {});
+	try {
+		await removeIntentFixtures();
+	} finally {
+		while (schemas.length) await dropSchema(schemas.pop()!);
+		while (schemaFiles.length) await unlink(schemaFiles.pop()!).catch(() => {});
+	}
 });
 
 describe('unit 11 destructive generator authority (SC-46…52)', {
@@ -836,9 +866,10 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					const attempt = await pool.query<{
 						seq: string;
 						step_id: string;
+						operation_ref: string;
 						execution_id: string;
 					}>(
-						`SELECT seq, step_id, record ->> 'executionId' AS execution_id
+						`SELECT seq, step_id, operation_ref, record ->> 'executionId' AS execution_id
 						 FROM dbsp_meta.${DBSP_TRANSITION_JOURNAL_TABLE}
 						 WHERE run_id = $1 AND event = 'intent'`,
 						[appliedRunId],
@@ -847,6 +878,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 						{
 							seq: '1',
 							step_id: `dbsp.generator.attempt:${attempt.rows[0]?.execution_id}`,
+							operation_ref: 'dbsp.generator.attempt',
 							execution_id: expect.stringMatching(
 								/^dbsp\.generator\.execution\./,
 							),
@@ -1474,7 +1506,10 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		const reader = await pool.connect();
 		const trace = vi.spyOn(pool, 'query');
 		try {
-			const handle = await openPgTransitionJournalRun(pool, run.runId);
+			const handle: PgTransitionJournalRun = await openPgTransitionJournalRun(
+				pool,
+				run.runId,
+			);
 			const copy = { ...handle };
 			expectTypeOf<typeof copy>().not.toExtend<
 				Parameters<typeof appendIntentJournal>[0]
@@ -1510,10 +1545,11 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			`);
 			await restricted.query(`SET ROLE ${role}`);
 			const handle = await openPgTransitionJournalRun(restricted, run.runId);
-			await restricted.query(
-				"BEGIN; SET LOCAL DateStyle TO 'SQL, DMY'; SET LOCAL TIME ZONE 'Pacific/Auckland'",
-			);
+			await restricted.query('BEGIN');
 			try {
+				await restricted.query(
+					"SET LOCAL DateStyle TO 'SQL, DMY'; SET LOCAL TIME ZONE 'Pacific/Auckland'",
+				);
 				await appendIntentJournal(handle, record);
 				await restricted.query('COMMIT');
 			} catch (error) {
@@ -1690,9 +1726,15 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					},
 				};
 				const handle = await openPgTransitionJournalRun(executor, run.runId);
-				await expect(appendIntentJournal(handle, record)).rejects.toThrow(
+				const refusal: unknown = await appendIntentJournal(
+					handle,
+					record,
+				).catch((error: unknown) => error);
+				expect(refusal).toHaveProperty(
+					'message',
 					`dbsp transition run ${run.runId} no longer matches the opened journal run and bound plan`,
 				);
+				expect(Object.getPrototypeOf(refusal)).toBe(Error.prototype);
 				expect(interrupted).toBe(true);
 				expect(queried.length).toBeLessThanOrEqual(3);
 				await expect(
@@ -1727,25 +1769,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					});
 				}
 			} finally {
-				try {
-					await client.query('ROLLBACK');
-					if (scenario.planChange !== undefined) {
-						await client.query(
-							`DELETE FROM ${intentJournalTable} WHERE run_id = $1`,
-							[run.runId],
-						);
-						await client.query(
-							'DELETE FROM dbsp_meta.dbsp_transition_run_plan WHERE run_id = $1',
-							[run.runId],
-						);
-						await client.query(
-							'DELETE FROM dbsp_meta.dbsp_transition_run WHERE run_id = $1',
-							[run.runId],
-						);
-					}
-				} finally {
-					client.release();
-				}
+				await client.query('ROLLBACK').finally(() => client.release());
 			}
 		},
 	);
