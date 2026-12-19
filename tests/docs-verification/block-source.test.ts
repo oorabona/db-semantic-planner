@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { type SpawnSyncReturns, spawnSync } from 'node:child_process';
 import {
+	copyFileSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -303,7 +305,16 @@ test('generation emits one transform failure and continues with other blocks', (
 		writeFileSync(join(root, 'README.md'), fixtureMarkdown);
 		writeFileSync(
 			join(root, 'packages/types/README.md'),
-			'```ts\nconst generated = true;\n```\n',
+			[
+				'```ts',
+				'const generated = true;',
+				'```',
+				'',
+				'```ts',
+				'// doctest: typecheck',
+				"const typed: number = 'text';",
+				'```',
+			].join('\n'),
 		);
 
 		const env = { ...process.env };
@@ -360,6 +371,43 @@ test('generation emits one transform failure and continues with other blocks', (
 			'utf8',
 		);
 		assert.match(successfulSuite, /await runBlock\("const generated = true;"/);
+
+		const workspace = process.cwd();
+		symlinkSync(
+			join(workspace, 'node_modules'),
+			join(root, 'node_modules'),
+			'junction',
+		);
+		symlinkSync(
+			join(workspace, 'tests/docs-verification/runner.ts'),
+			join(root, 'tests/docs-verification/runner.ts'),
+			'file',
+		);
+		copyFileSync(join(workspace, 'tsconfig.json'), join(root, 'tsconfig.json'));
+		writeFileSync(join(root, 'package.json'), '{"type":"module"}');
+		const config = join(root, 'vitest.config.mjs');
+		writeFileSync(
+			config,
+			'export default { test: { include: ["tests/docs-verification/__generated__/compile-only/package-readmes.test.ts"] } };',
+		);
+		const executed = spawnSync(
+			join(workspace, 'node_modules/.bin/vitest'),
+			['run', '--config', config],
+			{
+				cwd: root,
+				encoding: 'utf8',
+				env,
+				maxBuffer: 256 * 1024,
+				timeout: 60000,
+			},
+		);
+		assert.equal(executed.error, undefined);
+		assert.equal(executed.signal, null);
+		assert.equal(executed.status, 1, executed.stdout + executed.stderr);
+		assert.match(
+			executed.stdout + executed.stderr,
+			/packages\/types\/README\.md:5 — TS2322/,
+		);
 	} finally {
 		rmSync(root, { force: true, recursive: true });
 	}

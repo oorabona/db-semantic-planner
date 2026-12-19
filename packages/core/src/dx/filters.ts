@@ -701,6 +701,24 @@ type ToManyRelationRef = RelationRef<
 	Record<never, never>
 >;
 
+// Re-rooting retains the relation metadata and target columns. Model-only
+// table maps expose dynamic refs, whose callbacks still receive ColumnRefs.
+type QuantifierRelation<Relation extends ToManyRelationRef> = 0 extends 1 &
+	Relation
+	? RelationRef<string, unknown[], 'hasMany'>
+	: Relation extends ToManyRelationRef
+		? Pick<
+				Relation,
+				| keyof ToManyRelationRef
+				| Extract<
+						keyof Relation,
+						[Relation['*']] extends [never]
+							? keyof Relation['_type'][number]
+							: keyof Relation['*']['_columns']
+				  >
+			>
+		: never;
+
 /**
  * Get the relation a quantifier traverses: the RelationRef's relation path from
  * the table it was taken from (`users.writings.replies` → `writings.replies`).
@@ -724,11 +742,14 @@ function getRelationName(rel: AnyRelationRef): string {
  * path. A hand-built RelationRef without the accessor is passed unchanged.
  * @internal
  */
-function rerootRelation<T extends AnyRelationRef>(rel: T, scope: object): T {
+function rerootRelation<T extends ToManyRelationRef>(
+	rel: T,
+	scope: object,
+): QuantifierRelation<T> {
 	const reroot = (rel as { readonly [RELATION_REROOT]?: (s: object) => T })[
 		RELATION_REROOT
 	];
-	return reroot === undefined ? rel : reroot(scope);
+	return (reroot === undefined ? rel : reroot(scope)) as QuantifierRelation<T>;
 }
 
 /**
@@ -742,7 +763,7 @@ function rerootRelation<T extends AnyRelationRef>(rel: T, scope: object): T {
 function quantify<Relation extends ToManyRelationRef>(
 	mode: 'every' | 'some' | 'none',
 	relation: Relation,
-	filter: (rel: NoInfer<Relation>) => WhereIntent,
+	filter: (rel: QuantifierRelation<NoInfer<Relation>>) => WhereIntent,
 ): WhereRelationFilterIntent {
 	const relationName = getRelationName(relation);
 	const scope = {};
@@ -803,7 +824,7 @@ function scoped<T extends object>(intent: T, field: unknown): T {
  */
 export function every<Relation extends ToManyRelationRef>(
 	relation: Relation,
-	filter: (rel: NoInfer<Relation>) => WhereIntent,
+	filter: (rel: QuantifierRelation<NoInfer<Relation>>) => WhereIntent,
 ): WhereRelationFilterIntent {
 	return quantify('every', relation, filter);
 }
@@ -831,7 +852,7 @@ export function every<Relation extends ToManyRelationRef>(
  */
 export function none<Relation extends ToManyRelationRef>(
 	relation: Relation,
-	filter: (rel: NoInfer<Relation>) => WhereIntent,
+	filter: (rel: QuantifierRelation<NoInfer<Relation>>) => WhereIntent,
 ): WhereRelationFilterIntent {
 	return quantify('none', relation, filter);
 }
@@ -859,7 +880,7 @@ export function none<Relation extends ToManyRelationRef>(
  */
 export function some<Relation extends ToManyRelationRef>(
 	relation: Relation,
-	filter: (rel: NoInfer<Relation>) => WhereIntent,
+	filter: (rel: QuantifierRelation<NoInfer<Relation>>) => WhereIntent,
 ): WhereRelationFilterIntent {
 	return quantify('some', relation, filter);
 }

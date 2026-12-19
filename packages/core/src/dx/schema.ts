@@ -924,7 +924,7 @@ export function validateSchemaIndexOptions(
  */
 export function schemaToModelIR(
 	definition: SchemaDefinition,
-	constraints?: SchemaConstraints,
+	authoredConstraints?: SchemaConstraints,
 	extras?: SchemaExtras,
 	options?: SchemaOptions,
 ): ModelIR {
@@ -948,14 +948,15 @@ export function schemaToModelIR(
 
 	// Phase 2: Collect all refs and validate constraints
 	const refsByTable = collectRefs(definition);
-	validateConstraintInverseOptions(tableNames, constraints);
+	const constraintsByTable = readConstraintEntries(authoredConstraints);
+	validateConstraintInverseOptions(tableNames, constraintsByTable);
 
 	// Phase 3: Build tables (columns, PKs, FKs, indexes) — inferPrimaryKey runs here
 	const tables = buildTables(
 		definition,
 		refsByTable,
 		tableNames,
-		constraints,
+		constraintsByTable,
 		options,
 	);
 
@@ -970,7 +971,7 @@ export function schemaToModelIR(
 		refsByTable,
 		tableNames,
 		definition,
-		constraints,
+		constraintsByTable,
 	);
 
 	buildManyToManyRelations(tables, relations, options?.relations);
@@ -1260,20 +1261,28 @@ function parseColumnInverse(
 	);
 }
 
+function readConstraintEntries(
+	constraints: SchemaConstraints | undefined,
+): ReadonlyMap<string, SchemaTableOptions> {
+	const entries = new Map<string, SchemaTableOptions>();
+	if (constraints) {
+		for (const table of Object.keys(constraints)) {
+			if (!Object.hasOwn(constraints, table)) continue;
+			const entry = constraints[table];
+			if (entry !== undefined) entries.set(table, entry);
+		}
+	}
+	return entries;
+}
+
 function validateConstraintInverseOptions(
 	tableNames: readonly string[],
-	constraints?: SchemaConstraints,
+	constraintsByTable: ReadonlyMap<string, SchemaTableOptions>,
 ): void {
-	if (!constraints) return;
-	// Table builders look up constraints by name, including inherited entries.
-	const names = new Set(tableNames);
-	let owner: object | null = constraints;
-	while (owner !== null && owner !== Object.prototype) {
-		for (const table of Object.getOwnPropertyNames(owner)) names.add(table);
-		owner = Object.getPrototypeOf(owner);
-	}
+	if (constraintsByTable.size === 0) return;
+	const names = new Set([...tableNames, ...constraintsByTable.keys()]);
 	for (const table of names) {
-		for (const fk of constraints[table]?.foreignKeys ?? []) {
+		for (const fk of constraintsByTable.get(table)?.foreignKeys ?? []) {
 			const { inverse } = fk.options;
 			if (inverse !== undefined && typeof inverse !== 'string') {
 				throw new SchemaValidationError(
@@ -1750,7 +1759,7 @@ function buildColumnIndexes(tableName: string, tableDef: TableDef): IndexIR[] {
  */
 function buildTableConstraints(
 	tableName: string,
-	constraints: SchemaConstraints | undefined,
+	tableConstraints: SchemaTableOptions | undefined,
 ): {
 	extraIndexes: IndexIR[];
 	checkConstraints: CheckConstraintIR[];
@@ -1760,7 +1769,6 @@ function buildTableConstraints(
 	const checkConstraints: CheckConstraintIR[] = [];
 	const extraForeignKeys: ForeignKeyIR[] = [];
 
-	const tableConstraints = constraints?.[tableName];
 	if (!tableConstraints) {
 		return { extraIndexes, checkConstraints, extraForeignKeys };
 	}
@@ -1842,7 +1850,7 @@ function buildTables(
 	definition: SchemaDefinition,
 	refsByTable: Map<string, CollectedRef[]>,
 	tableNames: string[],
-	constraints?: SchemaConstraints,
+	constraintsByTable: ReadonlyMap<string, SchemaTableOptions>,
 	options?: SchemaOptions,
 ): TableIR[] {
 	const tables: TableIR[] = [];
@@ -1850,12 +1858,11 @@ function buildTables(
 	for (const tableName of tableNames) {
 		const tableDef = definition[tableName];
 		if (!tableDef) continue;
+		const tableConstraints = constraintsByTable.get(tableName);
 		const lifecycleDirectives = [
-			constraints?.[tableName]?.adopt === true ? 'adopt' : undefined,
-			constraints?.[tableName]?.replace === true ? 'replace' : undefined,
-			constraints?.[tableName]?.readdress === undefined
-				? undefined
-				: 'readdress',
+			tableConstraints?.adopt === true ? 'adopt' : undefined,
+			tableConstraints?.replace === true ? 'replace' : undefined,
+			tableConstraints?.readdress === undefined ? undefined : 'readdress',
 		].filter((directive): directive is string => directive !== undefined);
 		if (lifecycleDirectives.length > 1)
 			throw new Error(
@@ -1871,18 +1878,14 @@ function buildTables(
 		const pseudoColumns = buildPseudoColumns(tableName, refsByTable, finalPk);
 		const columnIndexes = buildColumnIndexes(tableName, tableDef);
 		const { extraIndexes, checkConstraints, extraForeignKeys } =
-			buildTableConstraints(tableName, constraints);
+			buildTableConstraints(tableName, tableConstraints);
 
 		const table: TableIR = {
 			name: tableName,
-			...(constraints?.[tableName]?.adopt === true
-				? { adopt: true as const }
-				: {}),
-			...(constraints?.[tableName]?.replace === true
-				? { replace: true as const }
-				: {}),
-			...(constraints?.[tableName]?.readdress
-				? { readdress: constraints[tableName].readdress }
+			...(tableConstraints?.adopt === true ? { adopt: true as const } : {}),
+			...(tableConstraints?.replace === true ? { replace: true as const } : {}),
+			...(tableConstraints?.readdress
+				? { readdress: tableConstraints.readdress }
 				: {}),
 			columns,
 			...(finalPk !== undefined ? { primaryKey: finalPk } : {}),
@@ -2186,7 +2189,7 @@ function buildRelations(
 	refsByTable: Map<string, CollectedRef[]>,
 	tableNames: string[],
 	definition: SchemaDefinition,
-	constraints?: SchemaConstraints,
+	constraintsByTable: ReadonlyMap<string, SchemaTableOptions>,
 ): SchemaValidationError | undefined {
 	const tablesByName = new Map(tables.map((table) => [table.name, table]));
 	let inverseCardinalityError: SchemaValidationError | undefined;
@@ -2376,12 +2379,12 @@ function buildRelations(
 		}
 	}
 
-	addCompositeConstraintRelations(relations, tableNames, constraints);
+	addCompositeConstraintRelations(relations, tableNames, constraintsByTable);
 	addExportedSingletonRelations(
 		relations,
 		tablesByName,
 		definition,
-		constraints,
+		constraintsByTable,
 	);
 	return inverseCardinalityError;
 }
@@ -2415,14 +2418,14 @@ function constraintForeignKeyLabel(
 function addCompositeConstraintRelations(
 	relations: SchemaRelations,
 	tableNames: readonly string[],
-	constraints?: SchemaConstraints,
+	constraintsByTable: ReadonlyMap<string, SchemaTableOptions>,
 ): void {
-	if (!constraints) return;
+	if (constraintsByTable.size === 0) return;
 
 	const tableSet = new Set(tableNames);
 
 	for (const tableName of tableNames) {
-		const foreignKeys = constraints[tableName]?.foreignKeys;
+		const foreignKeys = constraintsByTable.get(tableName)?.foreignKeys;
 		if (!foreignKeys) continue;
 
 		for (const fkRef of foreignKeys) {
@@ -2517,11 +2520,11 @@ function addExportedSingletonRelations(
 	relations: SchemaRelations,
 	tablesByName: ReadonlyMap<string, TableIR>,
 	definition: SchemaDefinition,
-	constraints?: SchemaConstraints,
+	constraintsByTable: ReadonlyMap<string, SchemaTableOptions>,
 ): void {
-	if (!constraints) return;
+	if (constraintsByTable.size === 0) return;
 	for (const [tableName, table] of tablesByName) {
-		for (const fkRef of constraints[tableName]?.foreignKeys ?? []) {
+		for (const fkRef of constraintsByTable.get(tableName)?.foreignKeys ?? []) {
 			const { target, options } = fkRef;
 			const { as, inverse, columns, references = ['id'] } = options;
 			// A catalog export supplies both aliases. Leave historical table-level
