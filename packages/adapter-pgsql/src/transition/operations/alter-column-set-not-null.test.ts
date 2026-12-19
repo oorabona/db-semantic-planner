@@ -462,8 +462,8 @@ describe('AlterColumnSetNotNull operation runtime', () => {
 							],
 						};
 					}
-					if (sql.endsWith('RETURNING run_id')) {
-						return { rows: [{ run_id: run.runId }] };
+					if (sql.endsWith('RETURNING 1 AS inserted')) {
+						return { rows: [{ inserted: 1 }] };
 					}
 					if (sql.includes('FROM "dbsp_meta"."dbsp_transition_run_plan"')) {
 						return {

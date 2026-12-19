@@ -294,7 +294,7 @@ class FakeJournalExecutor implements TransitionJournalQueryable {
 		if (sql.includes('INSERT INTO "dbsp_meta"."dbsp_transition_journal"')) {
 			const [runId, event, stepId, operationRef, operationKind, record] =
 				params;
-			if (this.refuseIntentWrite && sql.endsWith('RETURNING run_id'))
+			if (this.refuseIntentWrite && sql.endsWith('RETURNING 1 AS inserted'))
 				return { rows: [] };
 			if (!this.runs.has(String(runId))) {
 				throw new Error(
@@ -314,7 +314,7 @@ class FakeJournalExecutor implements TransitionJournalQueryable {
 				record: JSON.parse(String(record)) as unknown,
 			});
 			return {
-				rows: sql.endsWith('RETURNING run_id') ? [{ run_id: runId }] : [],
+				rows: sql.endsWith('RETURNING 1 AS inserted') ? [{ inserted: 1 }] : [],
 			};
 		}
 		if (sql.includes('INSERT INTO "dbsp_meta"."dbsp_transition_authorization"'))
@@ -892,7 +892,7 @@ describe('transition journal primitive', () => {
 					') INSERT INTO "dbsp_meta"."dbsp_transition_journal" ' +
 					'(run_id, seq, event, step_id, operation_ref, operation_kind, record) ' +
 					'SELECT $1, next_seq.seq, $2, $3, $4, $5::jsonb, $6::jsonb ' +
-					'FROM next_seq WHERE EXISTS (SELECT 1 FROM run_lock) RETURNING run_id',
+					'FROM next_seq WHERE EXISTS (SELECT 1 FROM run_lock) RETURNING 1 AS inserted',
 				params: [
 					'run:journal',
 					'intent',
@@ -939,9 +939,12 @@ describe('transition journal primitive', () => {
 		const executor = new FakeJournalExecutor();
 		const metadata = run();
 		const other = { ...metadata, runId: 'run:other' };
+		const empty = { ...metadata, runId: '' };
 		await persistRun(executor, metadata);
 		await persistRun(executor, other);
+		await persistRun(executor, empty);
 		const handle = await openPgTransitionJournalRun(executor, metadata.runId);
+		const emptyHandle = await openPgTransitionJournalRun(executor, empty.runId);
 		const fields = {
 			stepId: 'step:mock',
 			operation,
@@ -949,9 +952,10 @@ describe('transition journal primitive', () => {
 		};
 		const record = { ...fields, runId: metadata.runId, run: metadata };
 		const queryCount = executor.sql.length;
-		await expect(appendIntentJournal({ ...handle }, record)).rejects.toThrow(
-			'dbsp transition journal intent requires an opened run',
-		);
+		await expect(
+			// @ts-expect-error An object spread does not preserve the opaque handle.
+			appendIntentJournal({ ...handle }, record),
+		).rejects.toThrow('dbsp transition journal intent requires an opened run');
 		for (const [invalid, message] of [
 			[{ ...record, runId: other.runId, run: other }, 'intent run id mismatch'],
 			[{ ...record, run: other }, 'intent run id mismatch'],
@@ -969,6 +973,9 @@ describe('transition journal primitive', () => {
 				message,
 			);
 		}
+		await expect(
+			appendIntentJournal(emptyHandle, { ...record, runId: '', run: empty }),
+		).rejects.toThrow('missing run id');
 		expect(executor.sql).toHaveLength(queryCount);
 		expect(executor.events).toEqual([]);
 	});

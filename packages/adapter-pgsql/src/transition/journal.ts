@@ -34,14 +34,12 @@ export type TransitionJournalQueryable = {
 	query(sql: string, params?: readonly unknown[]): Promise<QueryResultLike>;
 };
 
-const pgTransitionJournalRunBrand: unique symbol = Symbol(
-	'pgTransitionJournalRun',
-);
-
 /** A persisted run checked on the executor that will append its intent. */
-export type PgTransitionJournalRun = {
-	readonly [pgTransitionJournalRunBrand]: true;
-};
+class PgTransitionJournalRun {
+	declare private readonly brand: undefined;
+}
+
+export type { PgTransitionJournalRun };
 
 type JournalRunSnapshot = {
 	readonly executor: TransitionJournalQueryable;
@@ -547,6 +545,7 @@ function requireRun(record: DurableIntentRecord): TransitionRunMetadata {
 	if (record.run.runId !== record.runId) {
 		throw new Error('durable transition journal intent run id mismatch');
 	}
+	runIdFromRecord('intent', record);
 	return record.run;
 }
 
@@ -639,6 +638,7 @@ async function appendJournalEvent(params: {
 				' AND r.replayability = $11 AND EXTRACT(EPOCH FROM r.started_at) = $12::numeric' +
 				` AND EXISTS (SELECT 1 FROM ${transitionRunPlanTable()} p` +
 				' WHERE p.run_id = r.run_id AND p.bound_run_id = r.run_id)';
+	// A constant receipt does not subject the inserted row to SELECT policies.
 	const result = await params.executor.query(
 		`WITH run_lock AS MATERIALIZED (` +
 			`SELECT r.run_id FROM ${transitionRunTable()} r WHERE r.run_id = $1${runPredicate} FOR UPDATE` +
@@ -652,7 +652,7 @@ async function appendJournalEvent(params: {
 			'FROM next_seq' +
 			(snapshot === undefined
 				? ''
-				: ' WHERE EXISTS (SELECT 1 FROM run_lock) RETURNING run_id'),
+				: ' WHERE EXISTS (SELECT 1 FROM run_lock) RETURNING 1 AS inserted'),
 		[
 			params.runId,
 			params.event,
@@ -866,9 +866,8 @@ export async function openPgTransitionJournalRun(
 	const startedAtEpoch = row.started_at_epoch;
 	if (typeof startedAtEpoch !== 'string')
 		throw new Error('dbsp transition run row has an invalid start timestamp');
-	const handle = Object.freeze({
-		[pgTransitionJournalRunBrand]: true as const,
-	});
+	const handle = new PgTransitionJournalRun();
+	Object.freeze(handle);
 	journalRunSnapshots.set(handle, { executor, run, startedAtEpoch });
 	return handle;
 }

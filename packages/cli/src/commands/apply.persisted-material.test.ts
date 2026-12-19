@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 
 const fixture = vi.hoisted(() => {
-	const appendIntent = vi.fn(async () => undefined);
+	const appendIntent = vi.fn(
+		async (_handle: unknown, _record: unknown) => undefined,
+	);
 	const journalRun = {};
-	const openJournalRun = vi.fn(async () => journalRun);
+	const openJournalRun = vi.fn(
+		async (_executor: unknown, _runId: string) => journalRun,
+	);
 	const readLease = { session: {}, release: vi.fn(async () => undefined) };
 	const acquireExclusiveLease = vi.fn(async () => readLease);
 	const reservations = vi.fn(async () => []);
@@ -263,10 +267,23 @@ describe('apply persisted generator material', () => {
 			fixture.readLease.release.mockClear();
 			fixture.journalLease.release.mockClear();
 			const failure = new Error(`journal ${failurePhase} failed`);
+			let signalWriting!: () => void;
+			const writing = new Promise<void>((resolve) => {
+				signalWriting = resolve;
+			});
+			let finishWriting!: () => void;
+			const written = new Promise<undefined>((resolve) => {
+				finishWriting = () => resolve(undefined);
+			});
 			if (failurePhase === 'open')
 				fixture.openJournalRun.mockRejectedValueOnce(failure);
 			if (failurePhase === 'append')
 				fixture.appendIntent.mockRejectedValueOnce(failure);
+			if (failurePhase === undefined)
+				fixture.appendIntent.mockImplementationOnce(() => {
+					signalWriting();
+					return written;
+				});
 			executeGeneratorPlan.mockImplementationOnce(async (input) => {
 				await input.recordAttempt('dbsp.generator.execution.minted-attempt');
 				return { outcome: 'completed' };
@@ -280,22 +297,32 @@ describe('apply persisted generator material', () => {
 					},
 					{} as never,
 				);
-				if (failurePhase === undefined)
+				if (failurePhase === undefined) {
+					await Promise.race([writing, result]);
+					expect(fixture.journalLease.release).not.toHaveBeenCalled();
+					finishWriting();
 					await expect(result).resolves.toMatchObject({ outcome: 'completed' });
-				else await expect(result).rejects.toBe(failure);
+				} else await expect(result).rejects.toBe(failure);
 				expect(fixture.openJournalRun).toHaveBeenCalledExactlyOnceWith(
 					fixture.journalLease.session,
 					fixture.journal.run.runId,
 				);
+				expect(fixture.openJournalRun.mock.calls[0]?.[0]).toBe(
+					fixture.journalLease.session,
+				);
 				if (failurePhase === 'open')
 					expect(fixture.appendIntent).not.toHaveBeenCalled();
-				else
+				else {
 					expect(fixture.appendIntent).toHaveBeenCalledExactlyOnceWith(
 						fixture.journalRun,
 						expect.objectContaining({
 							executionId: 'dbsp.generator.execution.minted-attempt',
 						}),
 					);
+					expect(fixture.appendIntent.mock.calls[0]?.[0]).toBe(
+						fixture.journalRun,
+					);
+				}
 				expect(fixture.journalLease.release).toHaveBeenCalledExactlyOnceWith();
 				expect(
 					fixture.readLease.release.mock.invocationCallOrder[0],
@@ -307,6 +334,7 @@ describe('apply persisted generator material', () => {
 					fixture.journalLease.release.mock.invocationCallOrder[0]!,
 				);
 			} finally {
+				finishWriting();
 				executeGeneratorPlan.mockReset();
 				fixture.reservations.mockReset();
 				fixture.journal.events = previous.events;

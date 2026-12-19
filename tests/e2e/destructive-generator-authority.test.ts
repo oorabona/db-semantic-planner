@@ -863,7 +863,12 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 							{ scope: 'schema', schema },
 							{ ...parent, kind: 'index', name: 'aaa_full', parent },
 						),
-					).resolves.toMatchObject({ terminalMember: { eventKind: 'absent' } });
+					).resolves.toMatchObject({
+						terminalMember: {
+							eventKind: 'absent',
+							executionId: attempt.rows[0]?.execution_id,
+						},
+					});
 				}
 			},
 		);
@@ -1463,12 +1468,17 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		const { database: databaseId } = await fixture();
 		const pool = await getTestPool();
 		const { run, record } = persistedIntentFixture(databaseId);
-		const role = quote(`dbsp_intent_${randomUUID().replaceAll('-', '')}`);
+		const roleName = `dbsp_intent_${randomUUID().replaceAll('-', '')}`;
+		const role = quote(roleName);
 		await createPgTransitionRunPersister(pool).persist(run, intentPlan);
 		const reader = await pool.connect();
 		const trace = vi.spyOn(pool, 'query');
 		try {
 			const handle = await openPgTransitionJournalRun(pool, run.runId);
+			const copy = { ...handle };
+			expectTypeOf<typeof copy>().not.toExtend<
+				Parameters<typeof appendIntentJournal>[0]
+			>();
 			await appendIntentJournal(handle, record);
 			expect(trace.mock.calls.length).toBeLessThanOrEqual(3);
 			await expect(
@@ -1524,6 +1534,36 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					{ event: 'intent', seq: '2', bound_run_id: run.runId },
 				],
 			});
+			await restricted.query('RESET ROLE');
+			await restricted.query('BEGIN');
+			try {
+				await restricted.query(`
+					ALTER TABLE ${intentJournalTable} ENABLE ROW LEVEL SECURITY;
+					CREATE POLICY ${quote(`${roleName}_visible`)} ON ${intentJournalTable}
+						FOR SELECT TO ${role} USING (seq < 3);
+					CREATE POLICY ${quote(`${roleName}_append`)} ON ${intentJournalTable}
+						FOR INSERT TO ${role} WITH CHECK (true);
+				`);
+				await restricted.query(`SET LOCAL ROLE ${role}`);
+				await appendIntentJournal(handle, record);
+				await expect(
+					restricted.query(
+						`SELECT seq FROM ${intentJournalTable} WHERE run_id = $1 ORDER BY seq`,
+						[run.runId],
+					),
+				).resolves.toMatchObject({ rows: [{ seq: '1' }, { seq: '2' }] });
+				await restricted.query('RESET ROLE');
+				await expect(
+					restricted.query(
+						`SELECT seq FROM ${intentJournalTable} WHERE run_id = $1 ORDER BY seq`,
+						[run.runId],
+					),
+				).resolves.toMatchObject({
+					rows: [{ seq: '1' }, { seq: '2' }, { seq: '3' }],
+				});
+			} finally {
+				await restricted.query('ROLLBACK');
+			}
 		} finally {
 			try {
 				await restricted.query('RESET ROLE');
@@ -1687,7 +1727,25 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					});
 				}
 			} finally {
-				await client.query('ROLLBACK').finally(() => client.release());
+				try {
+					await client.query('ROLLBACK');
+					if (scenario.planChange !== undefined) {
+						await client.query(
+							`DELETE FROM ${intentJournalTable} WHERE run_id = $1`,
+							[run.runId],
+						);
+						await client.query(
+							'DELETE FROM dbsp_meta.dbsp_transition_run_plan WHERE run_id = $1',
+							[run.runId],
+						);
+						await client.query(
+							'DELETE FROM dbsp_meta.dbsp_transition_run WHERE run_id = $1',
+							[run.runId],
+						);
+					}
+				} finally {
+					client.release();
+				}
 			}
 		},
 	);
