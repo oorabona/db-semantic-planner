@@ -133,7 +133,7 @@ parentId: ref('categories', {
 | `onDelete` | `'CASCADE'`, `'SET NULL'`, `'RESTRICT'`, `'NO ACTION'` |
 | `onUpdate` | Same options as `onDelete` |
 | `as` | Custom name for this relation direction |
-| `inverse` | Custom name for the reverse relation on the target table |
+| `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
 | `roles` | Required for self-referential tables: `{ parent, children }` |
 
 The planner uses these relations to auto-resolve `.include()` calls and choose optimal join strategies.
@@ -161,7 +161,7 @@ const db = schema({
   },
   posts: {
     id: 'uuid',
-    authorId: ref('users', { inverse: 'posts' }),
+    authorId: ref('users', { as: 'author', inverse: { name: 'posts', many: true } }),
     title: 'text',
   },
 } as const);
@@ -172,6 +172,12 @@ const orm = createOrm({ schema: db, adapter: createPgAdapter(pool) });
 The planner consumes the compiled model, while TypeScript keeps the literal table and column definitions available for query result inference.
 
 On each table, choose distinct declared relation names for foreign key aliases and inverses, self-reference roles, and many-to-many relations. The aliases and inverses of a table-level foreign key constraint claim names only when the constraint creates a navigable relation. `schema()` rejects empty names, names containing a dot, `*`, inherited `Object.prototype` names, and the ORM table helpers `truncate`, `vacuum`, `storageSize`, `alterColumn`, and `indexes`. It also rejects a declared name that conflicts with a column, another relation name, or a qualified relation key. Many-to-many declarations use own keys. In a JavaScript object literal, `__proto__: value` sets the prototype, while `['__proto__']: value` defines an own key that `schema()` rejects. Use `roles` by itself on a self-referencing column foreign key. Table-level foreign key constraints cannot declare `roles`.
+
+A literal `as` on a column foreign key exposes a `belongsTo` relation on both table maps. The object form of `inverse` exposes `hasMany` when `many` is `true` and `hasOne` when it is `false`. Literal `parent` and `children` roles expose their direct relations. String inverses and derived names remain available through their existing runtime paths and string APIs. When `posts` has an author and an editor foreign key to `users`, pass the canonical names such as `exists('author')` and `include('editor')` to select the intended relationship.
+
+`schema()` checks `many` against the foreign key's actual cardinality before publishing a table map. It rejects the object form in table constraints. Use `many: false` for an FK such as `userId: ref('users', { unique: true, inverse: { name: 'profile', many: false } })` and `many: true` for a regular author FK.
+
+Table-map types follow the schema definition's static type. Keep the literal table and column definitions available to inference. A type argument, annotation, `Pick`, or cast that describes a different schema is a claim made by the caller.
 
 ### TypeScript inference flow
 

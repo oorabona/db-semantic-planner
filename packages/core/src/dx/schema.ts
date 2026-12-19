@@ -136,8 +136,8 @@ export interface RefOptions {
 	// Relation naming
 	/** Local relation name (e.g., 'createdBy' for createdById column) */
 	as?: string;
-	/** Inverse relation name on target table (e.g., 'writings' instead of 'author_posts') */
-	inverse?: string;
+	/** Inverse name, or a name and declared cardinality on a column ref. */
+	inverse?: string | { readonly name: string; readonly many: boolean };
 
 	// Self-ref only (MANDATORY when source === target)
 	/** Role names for self-referential relations */
@@ -411,7 +411,7 @@ export interface Schema<T extends SchemaDefinition> {
 	 * Provides typed access to tables, columns, and relations:
 	 * - `schema.tables.users` returns a TableRef with typed columns
 	 * - `schema.tables.users.id` returns a ColumnRef
-	 * - `schema.tables.users.posts` returns a RelationRef (if relation exists)
+	 * - `schema.tables.users.posts` types the inverse declared with `{ name: 'posts', many: true }`
 	 * - `schema.tables.users['*']` returns AllColumns for SELECT *
 	 *
 	 * @example
@@ -733,14 +733,28 @@ function normalizeRefOptions<TOptions extends RefOptions>(
  * parentId: ref('categories', { roles: { parent: 'parent', children: 'children' } })
  * ```
  */
+export function ref<const TTarget extends string>(
+	target: TTarget,
+): RefDefinition<TTarget, Record<string, never>>;
 export function ref<
 	const TTarget extends string,
 	const TOptions extends RefOptions = Record<string, never>,
->(target: TTarget, options?: TOptions): RefDefinition<TTarget, TOptions> {
+>(target: TTarget): RefDefinition<TTarget, TOptions>;
+export function ref<
+	const TTarget extends string,
+	const TOptions extends RefOptions | undefined = undefined,
+>(
+	target: TTarget,
+	options: TOptions,
+): RefDefinition<
+	TTarget,
+	TOptions extends undefined ? Record<string, never> : NonNullable<TOptions>
+>;
+export function ref(target: string, options?: RefOptions): RefDefinition {
 	return brandIssuedValue(
 		{
 			target,
-			options: options ? normalizeRefOptions(options) : ({} as TOptions),
+			options: options ? normalizeRefOptions(options) : {},
 		},
 		REF_BRAND,
 		'ref' as const,
@@ -927,6 +941,7 @@ export function schemaToModelIR(
 
 	// Phase 2: Collect all refs and validate constraints
 	const refsByTable = collectRefs(definition);
+	validateConstraintInverseOptions(constraints);
 
 	// Phase 3: Build tables (columns, PKs, FKs, indexes) — inferPrimaryKey runs here
 	const tables = buildTables(
@@ -942,7 +957,7 @@ export function schemaToModelIR(
 
 	// Phase 4: Build relations from refs and table-level composite FK constraints
 	const relations = new SchemaRelations();
-	buildRelations(
+	const inverseCardinalityError = buildRelations(
 		relations,
 		tables,
 		refsByTable,
@@ -954,6 +969,7 @@ export function schemaToModelIR(
 	buildManyToManyRelations(tables, relations, options?.relations);
 	validateLegacyLocalRelationNames(refsByTable, relations);
 	relations.validate(tables);
+	if (inverseCardinalityError) throw inverseCardinalityError;
 
 	// Phase 5: Build ModelIR
 	const tableMap = new Map<string, TableIR>();
@@ -1209,6 +1225,48 @@ interface CollectedRef {
 	options: RefOptions;
 	localRelation: string; // Derived relation name
 	inverseRelation: string; // Derived inverse relation name
+	inverse: { name: string; many?: boolean } | undefined;
+}
+
+function parseColumnInverse(
+	inverse: RefOptions['inverse'],
+	table: string,
+	column: string,
+): CollectedRef['inverse'] {
+	if (inverse === undefined) return undefined;
+	if (typeof inverse === 'string') return { name: inverse };
+	if (
+		inverse !== null &&
+		typeof inverse === 'object' &&
+		Reflect.ownKeys(inverse).length === 2 &&
+		Object.hasOwn(inverse, 'name') &&
+		Object.hasOwn(inverse, 'many')
+	) {
+		const { name, many } = inverse;
+		if (typeof name === 'string' && typeof many === 'boolean')
+			return { name, many };
+	}
+	throw new SchemaValidationError(
+		`Foreign key ${qualifiedClaim(table, column)} requires an inverse object with exactly a string name and a boolean many.`,
+		table,
+		column,
+	);
+}
+
+function validateConstraintInverseOptions(
+	constraints?: SchemaConstraints,
+): void {
+	for (const [table, constraint] of Object.entries(constraints ?? {})) {
+		for (const fk of constraint.foreignKeys ?? []) {
+			const { inverse } = fk.options;
+			if (inverse !== undefined && typeof inverse !== 'string') {
+				throw new SchemaValidationError(
+					`The ${constraintForeignKeyLabel(table, fk)} only accepts a string inverse.`,
+					table,
+				);
+			}
+		}
+	}
 }
 
 /**
@@ -1225,6 +1283,11 @@ function collectRefs(
 
 		for (const [columnName, columnDef] of Object.entries(tableDef)) {
 			if (isRef(columnDef)) {
+				const inverse = parseColumnInverse(
+					columnDef.options.inverse,
+					tableName,
+					columnName,
+				);
 				// Derive relation names
 				const localRelation = deriveLocalRelation(
 					columnName,
@@ -1233,7 +1296,7 @@ function collectRefs(
 				const inverseRelation = deriveInverseRelation(
 					localRelation,
 					tableName,
-					columnDef.options,
+					inverse?.name,
 					columnDef.target === tableName,
 				);
 
@@ -1243,6 +1306,7 @@ function collectRefs(
 					options: columnDef.options,
 					localRelation,
 					inverseRelation,
+					inverse,
 				};
 				refs.push(ref);
 				const byTarget = refsByTarget.get(ref.target);
@@ -1342,7 +1406,7 @@ function deriveLocalRelation(columnName: string, options: RefOptions): string {
 function deriveInverseRelation(
 	localRelation: string,
 	sourceTable: string,
-	options: RefOptions,
+	name: string | undefined,
 	isSelfRef: boolean,
 ): string {
 	// Self-ref doesn't use standard inverse naming
@@ -1350,12 +1414,7 @@ function deriveInverseRelation(
 		return ''; // Handled via roles
 	}
 
-	if (options.inverse) {
-		return options.inverse;
-	}
-
-	// Pattern: author -> author_posts (for source table 'posts')
-	return `${localRelation}_${sourceTable}`;
+	return name || `${localRelation}_${sourceTable}`;
 }
 
 // ============================================================================
@@ -2112,8 +2171,9 @@ function buildRelations(
 	tableNames: string[],
 	definition: SchemaDefinition,
 	constraints?: SchemaConstraints,
-): void {
+): SchemaValidationError | undefined {
 	const tablesByName = new Map(tables.map((table) => [table.name, table]));
+	let inverseCardinalityError: SchemaValidationError | undefined;
 
 	for (const tableName of tableNames) {
 		const refs = refsByTable.get(tableName) || [];
@@ -2142,7 +2202,7 @@ function buildRelations(
 				// Self-referential - generate 4 relations
 				const roles = ref.options.roles;
 				for (const option of ['as', 'inverse'] as const) {
-					const name = ref.options[option];
+					const name = option === 'as' ? ref.options.as : ref.inverse?.name;
 					if (name !== undefined) {
 						relations.refuse(
 							tableName,
@@ -2268,6 +2328,17 @@ function buildRelations(
 				// 2. Inverse relation from target to source
 				const inverseType: RelationType = isUnique ? 'hasOne' : 'hasMany';
 				const inverseCardinality = isUnique ? 'one' : 'many';
+				if (
+					!inverseCardinalityError &&
+					ref.inverse?.many !== undefined &&
+					ref.inverse.many !== (inverseType === 'hasMany')
+				) {
+					inverseCardinalityError = new SchemaValidationError(
+						`Foreign key ${qualifiedClaim(tableName, ref.columnName)} declares inverse ${qualifiedClaim(ref.target, ref.inverse.name)} as ${ref.inverse.many ? 'hasMany' : 'hasOne'}, but the foreign key produces ${inverseType}.`,
+						tableName,
+						ref.columnName,
+					);
+				}
 
 				relations.add(
 					{
@@ -2283,7 +2354,7 @@ function buildRelations(
 						joinDefault: 'auto',
 					},
 					`${provenance} inverse`,
-					ref.options.inverse,
+					ref.inverse?.name,
 				);
 			}
 		}
@@ -2296,6 +2367,7 @@ function buildRelations(
 		definition,
 		constraints,
 	);
+	return inverseCardinalityError;
 }
 
 function deriveCompositeConstraintRelationName(
@@ -2370,7 +2442,11 @@ function addCompositeConstraintRelations(
 				foreignKey[0]!,
 				fkRef.options,
 			);
-			const inverseName = fkRef.options.inverse ?? tableName;
+			const inverse =
+				typeof fkRef.options.inverse === 'string'
+					? fkRef.options.inverse
+					: undefined;
+			const inverseName = inverse ?? tableName;
 			const isUnique = fkRef.options.unique ?? false;
 			const inverseType: RelationType = isUnique ? 'hasOne' : 'hasMany';
 			const inverseCardinality = isUnique ? 'one' : 'many';
@@ -2411,9 +2487,9 @@ function addCompositeConstraintRelations(
 					joinDefault: 'auto',
 				},
 				`${label} inverse`,
-				fkRef.options.inverse,
+				inverse,
 				true,
-				roles && fkRef.options.inverse !== undefined
+				roles && inverse !== undefined
 					? 'inverse cannot be used with roles'
 					: undefined,
 			);
@@ -2437,7 +2513,7 @@ function addExportedSingletonRelations(
 			if (
 				options.name === undefined ||
 				as === undefined ||
-				inverse === undefined ||
+				typeof inverse !== 'string' ||
 				columns?.length !== 1 ||
 				references.length !== 1 ||
 				hasExternalSchema(options.schema) ||

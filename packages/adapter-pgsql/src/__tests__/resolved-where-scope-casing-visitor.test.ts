@@ -50,17 +50,35 @@ const cases: [string, WhereIntent, string][] = [
 	],
 	[
 		'some',
-		some(orm.tables.users.posts, () => child),
+		some(
+			/* Keep the runtime relation path in this test. */ Reflect.get(
+				orm.tables.users,
+				'posts',
+			),
+			() => child,
+		),
 		'EXISTS (SELECT 1 FROM posts AS posts_exists_1 WHERE users.id = posts_exists_1."userId" AND posts_exists_1.id = profile.id)',
 	],
 	[
 		'every',
-		every(orm.tables.users.posts, () => child),
+		every(
+			/* Keep the runtime relation path in this test. */ Reflect.get(
+				orm.tables.users,
+				'posts',
+			),
+			() => child,
+		),
 		'NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_1 WHERE users.id = posts_exists_1."userId" AND NOT (posts_exists_1.id = profile.id)))',
 	],
 	[
 		'none',
-		none(orm.tables.users.posts, () => child),
+		none(
+			/* Keep the runtime relation path in this test. */ Reflect.get(
+				orm.tables.users,
+				'posts',
+			),
+			() => child,
+		),
 		'NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_1 WHERE users.id = posts_exists_1."userId" AND posts_exists_1.id = profile.id))',
 	],
 	[

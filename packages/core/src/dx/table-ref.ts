@@ -229,6 +229,7 @@ interface RelationRefBase<
  * @typeParam TTargetType - The TypeScript type of related records (e.g., Post[])
  * @typeParam TRelationType - The relation type: 'belongsTo' | 'hasMany' | 'hasOne'
  * @typeParam TTargetColumns - Record mapping target column names to their types
+ * @typeParam TColumnRefs - Column references when the target has separate SQL input types
  *
  * @description
  * RelationRef enables cross-table queries by allowing access to columns
@@ -253,26 +254,25 @@ export type RelationRef<
 	TTargetType,
 	TRelationType extends RelationType,
 	TTargetColumns extends Record<string, unknown> = Record<string, unknown>,
-> = RelationRefBase<TTarget, TTargetType, TRelationType> & {
-	/**
-	 * Access columns through relation (for cross-table queries).
-	 */
-	readonly [K in keyof TTargetColumns]: ColumnRef<
-		TTarget,
-		K & string,
-		TTargetColumns[K]
-	>;
-} & {
-	/**
-	 * Wildcard for selecting all columns from the related table.
-	 *
-	 * @example
-	 * ```typescript
-	 * users.posts['*']  // AllColumns<'posts', {...}>
-	 * ```
-	 */
-	readonly '*': AllColumns<TTarget, TTargetColumns>;
-};
+	TColumnRefs extends Record<string, ColumnRef<TTarget, string, unknown>> = {
+		readonly [K in keyof TTargetColumns]: ColumnRef<
+			TTarget,
+			K & string,
+			TTargetColumns[K]
+		>;
+	},
+> = RelationRefBase<TTarget, TTargetType, TRelationType> &
+	TColumnRefs & {
+		/**
+		 * Wildcard for selecting all columns from the related table.
+		 *
+		 * @example
+		 * ```typescript
+		 * users.posts['*']  // AllColumns<'posts', {...}>
+		 * ```
+		 */
+		readonly '*': AllColumns<TTarget, TTargetColumns>;
+	};
 
 /**
  * Base interface for TableRef metadata (using Symbols).
@@ -312,7 +312,7 @@ interface TableRefBase<TName extends string> {
  * users.name      // ColumnRef<'users', 'name', string>
  *
  * // Access relations
- * users.posts     // RelationRef<'posts', Post[], 'hasMany'>
+ * users.posts     // RelationRef<'posts', Post[], 'hasMany'> for an object inverse named 'posts'
  *
  * // Wildcard
  * users['*']      // AllColumns<'users', {...}>
@@ -332,18 +332,18 @@ export type TableRef<
 	/**
 	 * All columns as ColumnRef properties.
 	 */
-	readonly [K in keyof TColumns]: TColumns[K];
+	readonly [K in keyof TColumns as K extends '*' ? never : K]: TColumns[K];
 } & {
 	/**
 	 * All relations as RelationRef properties (excluding column name conflicts).
 	 */
-	readonly [K in keyof TRelations as K extends keyof TColumns
+	readonly [K in keyof TRelations as K extends keyof TColumns | '*'
 		? never
 		: K]: TRelations[K];
 } & {
 	/**
 	 * Wildcard for SELECT * operations.
-	 * The `'*'` character is never a valid SQL identifier, preventing collisions.
+	 * A quoted column named `'*'` stays in the row type and this key selects all columns.
 	 *
 	 * @example
 	 * ```typescript
@@ -382,10 +382,11 @@ export type InferColumnTypes<
  * // { id: number; name: string; email: string }
  * ```
  */
-export type InferTableRow<T> =
-	T extends TableRef<infer _TName, infer TColumns>
-		? InferColumnTypes<TColumns>
-		: never;
+export type InferTableRow<T> = T extends TableRefBase<string> & {
+	readonly '*': AllColumns<string, infer TColumns>;
+}
+	? TColumns
+	: never;
 
 /**
  * Helper type to infer the value type carried by a single ColumnRef.

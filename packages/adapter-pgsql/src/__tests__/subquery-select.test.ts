@@ -1219,7 +1219,17 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			],
 			some: [
 				(o: Orm, x: WhereIntent) =>
-					o.select('users').where(some(o.tables.users.writings, () => x)),
+					o
+						.select('users')
+						.where(
+							some(
+								/* Keep the runtime relation path in this test. */ Reflect.get(
+									o.tables.users,
+									'writings',
+								),
+								() => x,
+							),
+						),
 				(b: string, name: string) =>
 					`SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.user_id${own('posts_exists_0', name)} AND abs(${b}) > $1)`,
 				'posts_exists_0',
@@ -1336,7 +1346,14 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 					`posts_exists_1.id = (SELECT comments_subq_2.post_id FROM comments AS comments_subq_2 WHERE ${c})`,
 			],
 			some: [
-				(o: Orm, x: WhereIntent) => some(o.tables.posts.replies, () => x),
+				(o: Orm, x: WhereIntent) =>
+					some(
+						/* Keep the runtime relation path in this test. */ Reflect.get(
+							o.tables.posts,
+							'replies',
+						),
+						() => x,
+					),
 				(c: string) =>
 					`EXISTS (SELECT 1 FROM comments AS comments_exists_2 WHERE posts_exists_1.id = comments_exists_2.post_id AND ${c})`,
 			],

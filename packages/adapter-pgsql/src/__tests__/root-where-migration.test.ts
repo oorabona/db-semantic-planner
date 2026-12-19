@@ -377,7 +377,14 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 		`EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.title = $${n})`;
 
 	it('AC1 some() compiles in UPDATE and DELETE', () => {
-		const c = () => some(users.posts, () => eq('title', 'x'));
+		const c = () =>
+			some(
+				/* Keep the runtime relation path in this test. */ Reflect.get(
+					users,
+					'posts',
+				),
+				() => eq('title', 'x'),
+			);
 		expect(update(c())).toMatchObject({
 			sql: `UPDATE users SET name = $1 WHERE ${relationExists(2)}`,
 			params: ['n', 'x'],
@@ -389,7 +396,14 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 	});
 
 	it('AC2 none() compiles in UPDATE and DELETE', () => {
-		const c = () => none(users.posts, () => eq('title', 'x'));
+		const c = () =>
+			none(
+				/* Keep the runtime relation path in this test. */ Reflect.get(
+					users,
+					'posts',
+				),
+				() => eq('title', 'x'),
+			);
 		expect(update(c())).toMatchObject({
 			sql: `UPDATE users SET name = $1 WHERE NOT (${relationExists(2)})`,
 			params: ['n', 'x'],
@@ -495,7 +509,13 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 
 	it('C2 without a model, every position is refused', () => {
 		const noModel = createPgCompileOnlyAdapter();
-		const quantifier = some(users.posts, () => eq('title', 'x'));
+		const quantifier = some(
+			/* Keep the runtime relation path in this test. */ Reflect.get(
+				users,
+				'posts',
+			),
+			() => eq('title', 'x'),
+		);
 		const raw = rawExists(
 			new SubqueryExpression({
 				type: 'select',
@@ -702,7 +722,15 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 			expect(
 				snake
 					.delete('users')
-					.where(some(snake.tables.users.posts, () => eq('postTitle', 'x')))
+					.where(
+						some(
+							/* Keep the runtime relation path in this test. */ Reflect.get(
+								snake.tables.users,
+								'posts',
+							),
+							() => eq('postTitle', 'x'),
+						),
+					)
 					.dump().sql,
 			).toBe(
 				'DELETE FROM users WHERE EXISTS (SELECT 1 FROM blog_posts AS "blogPosts_exists_0" WHERE users.id = "blogPosts_exists_0".author_id AND "blogPosts_exists_0".post_title = $1)',
@@ -837,7 +865,10 @@ describe('HAVING, CASE WHEN and aggregate FILTER resolve through the root resolv
 			name: 'SOME',
 			build: (o) =>
 				some(
-					o.tables.users?.posts as unknown as Parameters<typeof some>[0],
+					/* Keep the runtime relation path in this test. */ Reflect.get(
+						o.tables.users ?? Object.create(null),
+						'posts',
+					) as unknown as Parameters<typeof some>[0],
 					() => eq('title', 'x'),
 				),
 			fragment: relationExists,
@@ -847,7 +878,10 @@ describe('HAVING, CASE WHEN and aggregate FILTER resolve through the root resolv
 			name: 'NONE',
 			build: (o) =>
 				none(
-					o.tables.users?.posts as unknown as Parameters<typeof none>[0],
+					/* Keep the runtime relation path in this test. */ Reflect.get(
+						o.tables.users ?? Object.create(null),
+						'posts',
+					) as unknown as Parameters<typeof none>[0],
 					() => eq('title', 'x'),
 				),
 			fragment: (n, on) => `NOT (${relationExists(n, on)})`,

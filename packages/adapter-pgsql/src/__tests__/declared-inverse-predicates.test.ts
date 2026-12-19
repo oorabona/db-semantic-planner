@@ -47,13 +47,21 @@ const rawPosts: WhereIntent = {
 const correlation = 'users.id = posts_exists_0.user_id';
 
 it('compiles the README some(users.posts) example with declared inverse keys', () => {
-	expect(db.tables.users.posts).toBeDefined();
-	// Use the existing broad predicate type; schema callback typing is outside this fix.
+	expect(
+		/* Exercise the existing string-inverse navigation. */ Reflect.get(
+			db.tables.users,
+			'posts',
+		),
+	).toBeDefined();
 	const result = orm
 		.select('users')
 		.where(
-			some(db.tables.users.posts as typeof orm.tables.users.posts, (p) =>
-				eq(p.published!, true),
+			some(
+				/* Exercise the existing string-inverse navigation. */ Reflect.get(
+					db.tables.users,
+					'posts',
+				),
+				(p) => eq(p.published!, true),
 			),
 		)
 		.dump();
@@ -65,8 +73,26 @@ it('compiles the README some(users.posts) example with declared inverse keys', (
 
 for (const [name, predicate] of [
 	['some', rawPosts],
-	['every', every(orm.tables.users.posts, () => eq('published', true))],
-	['none', none(orm.tables.users.posts, () => eq('published', true))],
+	[
+		'every',
+		every(
+			/* Exercise the existing string-inverse navigation. */ Reflect.get(
+				orm.tables.users,
+				'posts',
+			),
+			() => eq('published', true),
+		),
+	],
+	[
+		'none',
+		none(
+			/* Exercise the existing string-inverse navigation. */ Reflect.get(
+				orm.tables.users,
+				'posts',
+			),
+			() => eq('published', true),
+		),
+	],
 	['exists', exists('posts', { where: eq('published', true) })],
 	['notExists', notExists('posts', { where: eq('published', true) })],
 ] as const) {
@@ -226,7 +252,15 @@ it('some() over a relation named unlike its table binds callback columns to the 
 	expect(
 		namedOrm
 			.select('users')
-			.where(some(named.users.writings, (p) => eq(p.published!, true)))
+			.where(
+				some(
+					/* Exercise the existing string-inverse navigation. */ Reflect.get(
+						named.users,
+						'writings',
+					),
+					(p) => eq(p.published!, true),
+				),
+			)
 			.dump().sql,
 	).toBe(writingsExists('posts_exists_0.published = $1'));
 });
@@ -235,7 +269,15 @@ it('some() over a two-hop relation path traverses both hops', () => {
 	expect(
 		namedOrm
 			.select('users')
-			.where(some(named.users.writings.replies, (c) => eq(c.body!, 'x')))
+			.where(
+				some(
+					/* Exercise the existing string-inverse navigation. */ Reflect.get(
+						named.users,
+						'writings',
+					).replies,
+					(c) => eq(c.body!, 'x'),
+				),
+			)
 			.dump().sql,
 	).toBe(writingsExists(repliesWhere));
 });
@@ -245,9 +287,19 @@ it('a nested quantifier starts its relation path at the related table', () => {
 		namedOrm
 			.select('users')
 			.where(
-				some(named.users.writings, (p) =>
-					// The callback types `p.replies` as a column (existing typing gap).
-					some(p.replies as never, (c) => eq(c.body!, 'x')),
+				some(
+					/* Exercise the existing string-inverse navigation. */ Reflect.get(
+						named.users,
+						'writings',
+					),
+					(p) =>
+						some(
+							/* Chained relation access is dynamic. */ Reflect.get(
+								p,
+								'replies',
+							),
+							(c) => eq(c.body!, 'x'),
+						),
 				),
 			)
 			.dump().sql,
@@ -258,7 +310,15 @@ it('every/some/none pick the relation, not the target table, with two relations 
 	expect(
 		namedOrm
 			.select('users')
-			.where(some(named.users.edits, (p) => eq(p.published!, true)))
+			.where(
+				some(
+					/* Exercise the existing string-inverse navigation. */ Reflect.get(
+						named.users,
+						'edits',
+					),
+					(p) => eq(p.published!, true),
+				),
+			)
 			.dump().sql,
 	).toBe(
 		'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.editor_id AND posts_exists_0.published = $1)',
@@ -266,7 +326,15 @@ it('every/some/none pick the relation, not the target table, with two relations 
 	expect(
 		namedOrm
 			.select('users')
-			.where(every(named.users.writings, (p) => eq(p.published!, true)))
+			.where(
+				every(
+					/* Exercise the existing string-inverse navigation. */ Reflect.get(
+						named.users,
+						'writings',
+					),
+					(p) => eq(p.published!, true),
+				),
+			)
 			.dump().sql,
 	).toBe(
 		'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND NOT (posts_exists_0.published = $1)))',
@@ -274,7 +342,15 @@ it('every/some/none pick the relation, not the target table, with two relations 
 	expect(
 		namedOrm
 			.select('users')
-			.where(none(named.users.edits, (p) => eq(p.published!, true)))
+			.where(
+				none(
+					/* Exercise the existing string-inverse navigation. */ Reflect.get(
+						named.users,
+						'edits',
+					),
+					(p) => eq(p.published!, true),
+				),
+			)
 			.dump().sql,
 	).toBe(
 		'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.editor_id AND posts_exists_0.published = $1))',

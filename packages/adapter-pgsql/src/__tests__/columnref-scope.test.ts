@@ -135,7 +135,15 @@ describe('ColumnRef in WHERE: the ref keeps its table', () => {
 			fileOrm
 				.select('calls')
 				.join('callee.file')
-				.where(eq(calls.callee.file.path, 'x'))
+				.where(
+					eq(
+						/* Keep the runtime relation path in this test. */ Reflect.get(
+							calls.callee,
+							'file',
+						).path,
+						'x',
+					),
+				)
 				.dump().sql,
 		).toBe(
 			'SELECT calls.* FROM calls JOIN symbols AS callee ON calls.callee_id = callee.id JOIN files AS callee_file ON callee.file_id = callee_file.id WHERE EXISTS (SELECT 1 FROM files AS files_exists_2 WHERE callee.file_id = files_exists_2.id AND files_exists_2.path = $1)',
@@ -201,7 +209,15 @@ describe('ColumnRef in WHERE: a renamed relation join', () => {
 			orm
 				.select('users')
 				.join('writings', { as: 'w' })
-				.where(eq(orm.tables.users.writings.published, true))
+				.where(
+					eq(
+						/* Keep the runtime relation path in this test. */ Reflect.get(
+							orm.tables.users,
+							'writings',
+						).published,
+						true,
+					),
+				)
 				.dump().sql,
 		).toBe(
 			'SELECT users.* FROM users JOIN posts AS w ON users.id = w.author_id WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_1 WHERE users.id = posts_exists_1.author_id AND posts_exists_1.published = $1)',
@@ -330,7 +346,14 @@ describe('A relation-path ref at the top level or as data keeps its #991 reading
 		adapter: createPgCompileOnlyAdapter({ model: postsDb.model }),
 		suppressDxWarnings: true,
 	});
-	const P = () => eq(postsOrm.tables.users.posts.published, true);
+	const P = () =>
+		eq(
+			/* Keep the runtime relation path in this test. */ Reflect.get(
+				postsOrm.tables.users,
+				'posts',
+			).published,
+			true,
+		);
 	const dataDb = schema({
 		nodes: {
 			id: { type: 'integer', primaryKey: true },
@@ -384,7 +407,15 @@ describe('A relation-path ref at the top level or as data keeps its #991 reading
 			writingsOrm
 				.update('users')
 				.set({ email: 'e' })
-				.where(eq(users.writings.published, true))
+				.where(
+					eq(
+						/* Keep the runtime relation path in this test. */ Reflect.get(
+							users,
+							'writings',
+						).published,
+						true,
+					),
+				)
 				.dump().sql,
 		).toBe(
 			'UPDATE users SET email = $1 WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.published = $2)',
@@ -397,7 +428,15 @@ describe('A relation-path ref at the top level or as data keeps its #991 reading
 		expect(
 			writingsOrm
 				.select('users')
-				.where(some(users.writings, (p) => eq(p.published!, true)))
+				.where(
+					some(
+						/* Keep the runtime relation path in this test. */ Reflect.get(
+							users,
+							'writings',
+						),
+						(p) => eq(p.published!, true),
+					),
+				)
 				.dump().sql,
 		).toBe(expected);
 		expect(
@@ -411,7 +450,15 @@ describe('A relation-path ref at the top level or as data keeps its #991 reading
 	it('AC36 in-operand-outside-body', () => {
 		const result = writingsOrm
 			.select('users')
-			.where(inSubquery(users.writings.id, subquery('posts').select('id')))
+			.where(
+				inSubquery(
+					/* Keep the runtime relation path in this test. */ Reflect.get(
+						users,
+						'writings',
+					).id,
+					subquery('posts').select('id'),
+				),
+			)
 			.dump();
 		expect(result.sql).toBe(
 			'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.id = ANY (SELECT posts_subq_1.id FROM posts AS posts_subq_1))',
@@ -552,7 +599,13 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 		suppressDxWarnings: true,
 	});
 	const replies = (mode: keyof typeof quantifiers = 'some') =>
-		quantifiers[mode](posts.replies, (r) => eq(r.body!, 'x'));
+		quantifiers[mode](
+			/* Keep the runtime relation path in this test. */ Reflect.get(
+				posts,
+				'replies',
+			),
+			(r) => eq(r.body!, 'x'),
+		);
 	const children = (mode: keyof typeof quantifiers = 'some') =>
 		quantifiers[mode](nodes.children, (c) => eq(c.label!, 'x'));
 
@@ -681,7 +734,13 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 				.select('nodes')
 				.where(
 					some(nodes.children, (c) =>
-						some(c.children as never, (g) => eq(g.label!, 'x')),
+						some(
+							/* Chained relation access is dynamic. */ Reflect.get(
+								c,
+								'children',
+							),
+							(g) => eq(g.label!, 'x'),
+						),
 					),
 				)
 				.dump().sql,
@@ -765,7 +824,13 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 						new SubqueryExpression({
 							type: 'select',
 							from: 'users',
-							where: some(users.writings.replies, (r) => eq(r.body!, 'x')),
+							where: some(
+								/* Keep the runtime relation path in this test. */ Reflect.get(
+									users,
+									'writings',
+								).replies,
+								(r) => eq(r.body!, 'x'),
+							),
 						}),
 					),
 				)
@@ -781,8 +846,12 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 				.select('accounts')
 				.where(
 					exists('profiles', {
-						where: some(casedOrm.tables.userProfiles.notes, (n) =>
-							eq(n.body!, 'x'),
+						where: some(
+							/* Keep the runtime relation path in this test. */ Reflect.get(
+								casedOrm.tables.userProfiles,
+								'notes',
+							),
+							(n) => eq(n.body!, 'x'),
 						),
 					}),
 				)
@@ -825,7 +894,15 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 				.select('comments')
 				.columns([
 					subquery('users')
-						.where(some(users.writings.replies, (r) => eq(r.body!, 'x')))
+						.where(
+							some(
+								/* Keep the runtime relation path in this test. */ Reflect.get(
+									users,
+									'writings',
+								).replies,
+								(r) => eq(r.body!, 'x'),
+							),
+						)
 						.count()
 						.asExpr('n'),
 				])
@@ -845,7 +922,15 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 						'users.id',
 						subquery('posts')
 							.select('user_id')
-							.where(some(plainOrm.tables.posts.comments, () => and())),
+							.where(
+								some(
+									/* Keep the runtime relation path in this test. */ Reflect.get(
+										plainOrm.tables.posts,
+										'comments',
+									),
+									() => and(),
+								),
+							),
 					),
 				)
 				.dump().sql,
@@ -861,7 +946,15 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 			plainOrm
 				.select('posts')
 				.columns(['user_id'])
-				.where(some(plainOrm.tables.posts.comments, () => and())) as never,
+				.where(
+					some(
+						/* Keep the runtime relation path in this test. */ Reflect.get(
+							plainOrm.tables.posts,
+							'comments',
+						),
+						() => and(),
+					),
+				) as never,
 		).subquery;
 		expect(
 			plainOrm
@@ -891,10 +984,16 @@ describe('A callback-scoped ColumnRef in an ordering, grouping, aggregate or win
 	});
 	const captured = (() => {
 		let ref: any;
-		some(scopeOrm.tables.users.posts, (p) => {
-			ref = p;
-			return eq(p.id!, 1);
-		});
+		some(
+			/* Keep the runtime relation path in this test. */ Reflect.get(
+				scopeOrm.tables.users,
+				'posts',
+			),
+			(p) => {
+				ref = p;
+				return eq(p.id!, 1);
+			},
+		);
 		return ref;
 	})();
 

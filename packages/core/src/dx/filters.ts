@@ -690,7 +690,15 @@ export function rawNotExists(sq: SubqueryArgument): WhereRawNotExistsIntent {
 type AnyRelationRef = RelationRef<
 	string,
 	unknown,
-	'belongsTo' | 'hasMany' | 'hasOne'
+	'belongsTo' | 'hasMany' | 'hasOne',
+	Record<never, never>
+>;
+
+type ToManyRelationRef = RelationRef<
+	string,
+	unknown[],
+	'hasMany',
+	Record<never, never>
 >;
 
 /**
@@ -731,10 +739,10 @@ function rerootRelation<T extends AnyRelationRef>(rel: T, scope: object): T {
  * `pathRef` with its table (`pathTable`), and a relation from an enclosing
  * callback carries that callback's token.
  */
-function quantify<TTarget extends string, TTargetType>(
+function quantify<Relation extends ToManyRelationRef>(
 	mode: 'every' | 'some' | 'none',
-	relation: RelationRef<TTarget, TTargetType[], 'hasMany'>,
-	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
+	relation: Relation,
+	filter: (rel: NoInfer<Relation>) => WhereIntent,
 ): WhereRelationFilterIntent {
 	const relationName = getRelationName(relation);
 	const scope = {};
@@ -792,9 +800,9 @@ function scoped<T extends object>(intent: T, field: unknown): T {
  * // )
  * ```
  */
-export function every<TTarget extends string, TTargetType>(
-	relation: RelationRef<TTarget, TTargetType[], 'hasMany'>,
-	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
+export function every<Relation extends ToManyRelationRef>(
+	relation: Relation,
+	filter: (rel: NoInfer<Relation>) => WhereIntent,
 ): WhereRelationFilterIntent {
 	return quantify('every', relation, filter);
 }
@@ -819,9 +827,9 @@ export function every<TTarget extends string, TTargetType>(
  * // )
  * ```
  */
-export function none<TTarget extends string, TTargetType>(
-	relation: RelationRef<TTarget, TTargetType[], 'hasMany'>,
-	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
+export function none<Relation extends ToManyRelationRef>(
+	relation: Relation,
+	filter: (rel: NoInfer<Relation>) => WhereIntent,
 ): WhereRelationFilterIntent {
 	return quantify('none', relation, filter);
 }
@@ -846,9 +854,9 @@ export function none<TTarget extends string, TTargetType>(
  * // )
  * ```
  */
-export function some<TTarget extends string, TTargetType>(
-	relation: RelationRef<TTarget, TTargetType[], 'hasMany'>,
-	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
+export function some<Relation extends ToManyRelationRef>(
+	relation: Relation,
+	filter: (rel: NoInfer<Relation>) => WhereIntent,
 ): WhereRelationFilterIntent {
 	return quantify('some', relation, filter);
 }

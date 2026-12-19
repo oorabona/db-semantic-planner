@@ -260,7 +260,7 @@ const db = schema({
 | `onDelete` | `'CASCADE' \| 'SET NULL' \| 'RESTRICT' \| 'NO ACTION'` | Delete action |
 | `onUpdate` | `'CASCADE' \| 'SET NULL' \| 'RESTRICT' \| 'NO ACTION'` | Update action |
 | `as` | `string` | Local relation name override |
-| `inverse` | `string` | Reverse relation name on target table |
+| `inverse` | `string` or `{ name: string; many: boolean }` | Reverse relation name on the target table. The object form on a column FK declares the collection (`many: true`) or singleton (`many: false`) and exposes it on the target table map. `schema()` rejects a declaration that disagrees with the FK's cardinality. |
 | `roles` | `SelfRefRoles` | Role names for self-referential relations |
 | `columns` | `string[]` | Source columns (composite FK) |
 | `references` | `string[]` | Target columns. The default is `['id']`. |
@@ -669,7 +669,7 @@ import { createPgAdapter } from '@dbsp/adapter-pgsql';
 
 const __db = schema({
   users: { id: 'integer', name: 'string' },
-  posts: { id: 'integer', userId: ref('users'), published: 'boolean' },
+  posts: { id: 'integer', userId: ref('users', { inverse: { name: 'posts', many: true } }), published: 'boolean' },
 } as const);
 const __pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const __orm = createOrm({ schema: __db, adapter: createPgAdapter(__pool) });

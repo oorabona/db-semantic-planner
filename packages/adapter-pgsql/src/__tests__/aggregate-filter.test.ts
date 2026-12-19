@@ -394,7 +394,10 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 			name: 'some()',
 			build: (v) =>
 				some(
-					v.orm.tables.users?.posts as unknown as Parameters<typeof some>[0],
+					/* Keep the runtime relation path in this test. */ Reflect.get(
+						v.orm.tables.users ?? Object.create(null),
+						'posts',
+					) as unknown as Parameters<typeof some>[0],
 					() => eq('title', 'x'),
 				),
 			where: relationExists,
@@ -404,7 +407,10 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 			name: 'none()',
 			build: (v) =>
 				none(
-					v.orm.tables.users?.posts as unknown as Parameters<typeof none>[0],
+					/* Keep the runtime relation path in this test. */ Reflect.get(
+						v.orm.tables.users ?? Object.create(null),
+						'posts',
+					) as unknown as Parameters<typeof none>[0],
 					() => eq('title', 'x'),
 				),
 			where: (on) => `NOT (${relationExists(on)})`,

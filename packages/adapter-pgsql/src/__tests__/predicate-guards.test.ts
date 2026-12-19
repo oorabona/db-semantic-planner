@@ -56,7 +56,13 @@ describe('#888 include preflight', () => {
 			['notExists', notExists('comments')],
 			[
 				'relationFilter',
-				some(orm.tables.posts.comments, () => eq('published', true)),
+				some(
+					/* Keep the runtime relation path in this test. */ Reflect.get(
+						orm.tables.posts,
+						'comments',
+					),
+					() => eq('published', true),
+				),
 			],
 			['nested boolean', and(eq('id', 1), not(or(exists('comments'))))],
 		] as const) {
@@ -89,6 +95,7 @@ describe('#888 include preflight', () => {
 					include: [
 						{
 							relation: 'comments',
+							// @ts-expect-error exercise runtime include preflight for a to-one ref
 							where: some(orm.tables.comments.post, () => eq('id', 1)),
 						},
 					],
@@ -248,7 +255,13 @@ it('everyHandler negates both conditions and binds both parameters', () => {
 	const result = orm
 		.select('users')
 		.where(
-			every(orm.tables.users.posts, () => and(eq('id', 1), eq('authorId', 2))),
+			every(
+				/* Keep the runtime relation path in this test. */ Reflect.get(
+					orm.tables.users,
+					'posts',
+				),
+				() => and(eq('id', 1), eq('authorId', 2)),
+			),
 		)
 		.dump();
 	expect({ sql: result.sql, params: result.params }).toEqual({
@@ -286,6 +299,7 @@ for (const join of ['inner', 'left'] as const) {
 for (const predicate of [
 	exists('post'),
 	notExists('post'),
+	// @ts-expect-error exercise runtime predicate admission for a to-one ref
 	some(orm.tables.comments.post, () => eq('id', 1)),
 ]) {
 	const body = {
