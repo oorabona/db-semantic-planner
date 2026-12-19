@@ -5,6 +5,7 @@ import {
 	every,
 	exists,
 	fn,
+	isRelationRef,
 	none,
 	notExists,
 	planRecursive,
@@ -14,7 +15,7 @@ import {
 	star,
 } from '@dbsp/core';
 import type { RecursiveIntent, WhereIntent } from '@dbsp/types';
-import { expect, it } from 'vitest';
+import { assert, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
 const db = schema({
@@ -46,16 +47,12 @@ const rawPosts: WhereIntent = {
 };
 const correlation = 'users.id = posts_exists_0.user_id';
 
-it('compiles the README some(users.posts) example with declared inverse keys', () => {
-	expect(db.tables.users.posts).toBeDefined();
-	// Use the existing broad predicate type; schema callback typing is outside this fix.
+it('compiles some(users.posts) through a guarded table-name shortcut', () => {
+	const posts = db.tables.users.posts;
+	assert(isRelationRef(posts));
 	const result = orm
 		.select('users')
-		.where(
-			some(db.tables.users.posts as typeof orm.tables.users.posts, (p) =>
-				eq(p.published!, true),
-			),
-		)
+		.where(some(posts, (p) => eq(p.published!, true)))
 		.dump();
 	expect(result.sql).toBe(
 		`SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE ${correlation} AND posts_exists_0.published = $1)`,
@@ -63,10 +60,12 @@ it('compiles the README some(users.posts) example with declared inverse keys', (
 	expect(result.params).toEqual([true]);
 });
 
+const postsShortcut = orm.tables.users.posts;
+assert(isRelationRef(postsShortcut));
 for (const [name, predicate] of [
 	['some', rawPosts],
-	['every', every(orm.tables.users.posts, () => eq('published', true))],
-	['none', none(orm.tables.users.posts, () => eq('published', true))],
+	['every', every(postsShortcut, () => eq('published', true))],
+	['none', none(postsShortcut, () => eq('published', true))],
 	['exists', exists('posts', { where: eq('published', true) })],
 	['notExists', notExists('posts', { where: eq('published', true) })],
 ] as const) {

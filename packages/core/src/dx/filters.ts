@@ -779,14 +779,14 @@ function scoped<T extends object>(intent: T, field: unknown): T {
  *
  * This generates SQL like: NOT EXISTS (SELECT 1 FROM related WHERE NOT condition)
  *
- * @param relation - RelationRef from schema (e.g., users.posts)
+ * @param relation - Canonical RelationRef from schema (e.g., users.author_posts)
  * @param filter - Callback that receives relation and returns a filter condition
  *
  * @example
  * ```typescript
  * // Find users where ALL their posts are published
  * orm.from(users)
- *   .where(every(users.posts, p => eq(p.published, true)))
+ *   .where(every(users.author_posts, p => eq(p.published, true)))
  *
  * // SQL: ... WHERE NOT EXISTS (
  * //   SELECT 1 FROM posts WHERE posts.author_id = users.id AND NOT (posts.published = true)
@@ -814,14 +814,14 @@ export function every<TRef extends AnyRelationRef>(
  *
  * This is equivalent to: NOT EXISTS (SELECT 1 FROM related WHERE condition)
  *
- * @param relation - RelationRef from schema (e.g., users.posts)
+ * @param relation - Canonical RelationRef from schema (e.g., users.author_posts)
  * @param filter - Callback that receives relation and returns a filter condition
  *
  * @example
  * ```typescript
  * // Find users with no flagged posts
  * orm.from(users)
- *   .where(none(users.posts, p => eq(p.flagged, true)))
+ *   .where(none(users.author_posts, p => eq(p.flagged, true)))
  *
  * // SQL: ... WHERE NOT EXISTS (
  * //   SELECT 1 FROM posts WHERE posts.author_id = users.id AND posts.flagged = true
@@ -849,14 +849,14 @@ export function none<TRef extends AnyRelationRef>(
  *
  * This is the default behavior for relation filters and is equivalent to EXISTS.
  *
- * @param relation - RelationRef from schema (e.g., users.posts)
+ * @param relation - Canonical RelationRef from schema (e.g., users.author_posts)
  * @param filter - Callback that receives relation and returns a filter condition
  *
  * @example
  * ```typescript
  * // Find users with at least one published post
  * orm.from(users)
- *   .where(some(users.posts, p => eq(p.published, true)))
+ *   .where(some(users.author_posts, p => eq(p.published, true)))
  *
  * // SQL: ... WHERE EXISTS (
  * //   SELECT 1 FROM posts WHERE posts.author_id = users.id AND posts.published = true

@@ -286,8 +286,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 	const filteredDb = schema(tables, undefined, {
 		defaultFilters: { posts: isNull('deletedAt') },
 	});
-	type Db = typeof plainDb | typeof filteredDb;
-	const ormOf = (db: Db, schemaName?: string) => {
+	const ormOf = (db: typeof plainDb, schemaName?: string) => {
 		const adapter = createPgCompileOnlyAdapter({ model: db.model });
 		return createOrm({
 			schema: db,
@@ -353,7 +352,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		`(SELECT count(posts.id) AS n FROM posts WHERE ${where(name)}posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > $1)`;
 
 	const recursiveSql = (
-		db: Db,
+		db: typeof plainDb,
 		where: QueryIntent['where'],
 		schemaName?: string,
 	) => {
@@ -1495,7 +1494,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			from: 'users',
 			select: { type: 'fields', fields: ['id'] },
 		};
-		const compileWith = (db: Db) => {
+		const compileWith = (db: typeof plainDb) => {
 			const adapter = createPgCompileOnlyAdapter({ model: db.model });
 			const options = {
 				model: db.model,
@@ -1503,7 +1502,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			};
 			return { adapter, options };
 		};
-		const bundled = (db: Db, mutation: unknown) => {
+		const bundled = (db: typeof plainDb, mutation: unknown) => {
 			const { adapter, options } = compileWith(db);
 			const compiled = adapter.compile(
 				{ mutation, bindings: new Map([['ids', ids]]) } as never,

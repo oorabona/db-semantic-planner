@@ -351,7 +351,7 @@ interface TableRefBase<TName extends string> {
  * users.name      // ColumnRef<'users', 'name', string>
  *
  * // Access relations
- * users.posts     // RelationRef<'posts', Post[], 'hasMany'>
+ * users.author_posts // RelationRef<'posts', Post[], 'hasMany'> for posts.authorId
  *
  * // Wildcard
  * users['*']      // AllColumns<'users', {...}>
@@ -363,10 +363,10 @@ interface TableRefBase<TName extends string> {
 export type TableRef<
 	TName extends string,
 	TColumns extends Record<string, ColumnRef<TName, string, unknown>>,
-	TRelations extends Record<string, AnyRelationRef | undefined> = Record<
-		never,
-		never
-	>,
+	TRelations extends Record<
+		string,
+		AnyRelationRef | ColumnRef<string, string, unknown> | undefined
+	> = Record<never, never>,
 > = TableRefBase<TName> & {
 	/**
 	 * All columns as ColumnRef properties.
@@ -376,7 +376,7 @@ export type TableRef<
 		: K]: TColumns[K];
 } & {
 	/**
-	 * All relations as RelationRef properties (excluding column name conflicts).
+	 * Canonical relations and dynamically resolved shortcut properties.
 	 */
 	readonly [K in keyof TRelations as K extends keyof TColumns | ReservedRefKey
 		? never

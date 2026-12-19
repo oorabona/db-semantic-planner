@@ -6,7 +6,15 @@ import { REF_BRAND } from '@dbsp/types';
  * Structure: AAA (Arrange-Act-Assert) for unit tests.
  */
 
-import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import {
+	assert,
+	beforeEach,
+	describe,
+	expect,
+	expectTypeOf,
+	it,
+	vi,
+} from 'vitest';
 import { inArray, like } from './filters.js';
 import { avg, lower, sum, upper } from './functions.js';
 import { resetLogger } from './logger.js';
@@ -1503,7 +1511,13 @@ describe('schema.tables (DX-040)', () => {
 });
 
 // Import symbols for runtime tests
-import { BRAND, COLUMN_META, RELATION_META, TABLE_META } from './table-ref.js';
+import {
+	BRAND,
+	COLUMN_META,
+	isRelationRef,
+	RELATION_META,
+	TABLE_META,
+} from './table-ref.js';
 
 describe('schema.tables runtime metadata (DX-040)', () => {
 	describe('TableRef metadata', () => {
@@ -1632,7 +1646,7 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 			const postsRelation = s.tables.users.posts;
 
 			// Assert
-			expect(postsRelation).toBeDefined();
+			assert(isRelationRef(postsRelation));
 			expect(postsRelation[BRAND]).toBe('RelationRef');
 			expect(postsRelation[RELATION_META]).toEqual({
 				target: 'posts',

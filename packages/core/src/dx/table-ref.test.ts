@@ -11,7 +11,7 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import { eq, some } from './filters.js';
 import { createOrm, type SimplifiedOrmOptions } from './orm.js';
-import type { OrmOf } from './orm-instance-types.js';
+import type { OrmInstance, OrmOf } from './orm-instance-types.js';
 import {
 	manyToMany,
 	type RefOptions,
@@ -42,6 +42,15 @@ import {
 } from './table-ref.js';
 import { createColumnRef } from './table-ref-factory.js';
 import { createMockAdapter } from './test-utils.js';
+
+type RefAfterRelationGuard<Ref> = Extract<
+	Ref,
+	{ readonly [RELATION_META]: unknown }
+>;
+
+function shortcutKind(value: unknown): RelationType | undefined {
+	return isRelationRef(value) ? value[RELATION_META].type : undefined;
+}
 
 describe('reference naming evidence', () => {
 	it('infers the default local name when ref options are omitted', () => {
@@ -90,6 +99,39 @@ describe('reference naming evidence', () => {
 
 		expect(declared.tables.posts.editor.name[COLUMN_META]).toBe('name');
 		expect(orm.tables.posts.editor.name[COLUMN_META]).toBe('name');
+	});
+
+	it('keeps a union alias dynamic when its spelling can also be a shortcut', () => {
+		const makeSchema = (alias: 'people' | 'editor') =>
+			schema({
+				people: { id: 'integer', name: 'text' },
+				items: {
+					id: 'integer',
+					left_id: ref('people', { name: 'items_left_fk', as: alias }),
+					right_id: ref('people', { name: 'items_right_fk', as: 'right' }),
+				},
+			});
+		const tableAlias = makeSchema('people');
+		const editorAlias = makeSchema('editor');
+		const editorOrm = createOrm({
+			schema: editorAlias,
+			adapter: createMockAdapter(),
+		});
+		const schemaShortcut = editorAlias.tables.items.people;
+		const ormShortcut = editorOrm.tables.items.people;
+
+		expectTypeOf<undefined>().toExtend<typeof schemaShortcut>();
+		expectTypeOf<undefined>().toExtend<typeof ormShortcut>();
+		expectTypeOf<
+			RefAfterRelationGuard<typeof schemaShortcut>[typeof RELATION_META]['type']
+		>().toEqualTypeOf<RelationType>();
+		expectTypeOf<
+			RefAfterRelationGuard<typeof ormShortcut>[typeof RELATION_META]['type']
+		>().toEqualTypeOf<RelationType>();
+		expect(shortcutKind(tableAlias.tables.items.people)).toBe('belongsTo');
+		expect(schemaShortcut).toBeUndefined();
+		expect(ormShortcut).toBeUndefined();
+		expect(editorOrm.tables.items.editor.name[COLUMN_META]).toBe('name');
 	});
 });
 
@@ -196,22 +238,20 @@ describe('schema-backed ORM TableRefs', () => {
 		});
 		const constrainedOrm = createOrm({ schema: constrained, adapter });
 
-		expectTypeOf(
-			declared.tables.people.items[RELATION_META].type,
-		).toEqualTypeOf<'hasOne'>();
-		expectTypeOf(
-			orm.tables.people.items[RELATION_META].type,
-		).toEqualTypeOf<'hasOne'>();
-		expect(declared.tables.people.items[RELATION_META].type).toBe('hasOne');
-		expect(orm.tables.people.items[RELATION_META].type).toBe('hasOne');
+		expectTypeOf(declared.tables.people.items).toEqualTypeOf<
+			typeof constrained.tables.people.items
+		>();
+		expectTypeOf(orm.tables.people.items).toEqualTypeOf<
+			typeof constrainedOrm.tables.people.items
+		>();
+		expect(shortcutKind(declared.tables.people.items)).toBe('hasOne');
+		expect(shortcutKind(orm.tables.people.items)).toBe('hasOne');
 		expectTypeOf<undefined>().toExtend<
 			typeof constrained.tables.people.items
 		>();
 		expectTypeOf<undefined>().toExtend<
 			typeof constrainedOrm.tables.people.items
 		>();
-		expectTypeOf<typeof constrained>().not.toExtend<typeof declared>();
-		expectTypeOf<typeof constrainedOrm>().not.toExtend<typeof orm>();
 		expect(constrained.tables.people.items).toBeUndefined();
 		expect(constrainedOrm.tables.people.items).toBeUndefined();
 		expectTypeOf(
@@ -220,6 +260,105 @@ describe('schema-backed ORM TableRefs', () => {
 		expectTypeOf(
 			constrainedOrm.tables.people.leftItems[RELATION_META].type,
 		).toEqualTypeOf<'hasOne'>();
+	});
+
+	it('keeps the canonical target when its name is another table shortcut', () => {
+		const collision = schema({
+			...definition,
+			logs: {
+				id: 'integer',
+				message: 'text',
+				owner_id: ref('people', { inverse: 'items' }),
+			},
+		});
+		const collisionOrm = createOrm({ schema: collision, adapter });
+		const schemaRef = collision.tables.people.items;
+		const ormRef = collisionOrm.tables.people.items;
+
+		expectTypeOf(schemaRef.message).toEqualTypeOf<
+			ColumnRef<'logs', 'message', string, string>
+		>();
+		expectTypeOf(ormRef.message).toEqualTypeOf<
+			ColumnRef<'logs', 'message', string, string>
+		>();
+		expect(schemaRef[RELATION_META]).toEqual({
+			target: 'logs',
+			type: 'hasMany',
+		});
+		expect(ormRef[RELATION_META]).toEqual({ target: 'logs', type: 'hasMany' });
+	});
+
+	it('keeps a shortcut optional when the definition hides an additional named foreign key (#1672)', () => {
+		const fullItems = {
+			...definition.items,
+			right_id: ref('people', {
+				name: 'items_right_fk',
+				as: 'rightOwner',
+				inverse: 'rightItems',
+			}),
+		};
+		const narrowed: Pick<typeof fullItems, 'id' | 'left_id'> = fullItems;
+		const reduced = schema({ ...definition, items: narrowed });
+		const reducedOrm = createOrm({ schema: reduced, adapter });
+		const schemaShortcut = reduced.tables.people.items;
+		const ormShortcut = reducedOrm.tables.people.items;
+
+		expectTypeOf<undefined>().toExtend<typeof schemaShortcut>();
+		expectTypeOf<undefined>().toExtend<typeof ormShortcut>();
+		expectTypeOf<
+			RefAfterRelationGuard<typeof schemaShortcut>[typeof RELATION_META]['type']
+		>().toEqualTypeOf<RelationType>();
+		expectTypeOf<
+			RefAfterRelationGuard<typeof ormShortcut>[typeof RELATION_META]['type']
+		>().toEqualTypeOf<RelationType>();
+		expect(schemaShortcut).toBeUndefined();
+		expect(ormShortcut).toBeUndefined();
+		expectTypeOf(
+			reducedOrm.tables.people.leftItems[RELATION_META].type,
+		).toEqualTypeOf<'hasOne'>();
+		expect(reducedOrm.tables.people.leftItems[RELATION_META].type).toBe(
+			'hasOne',
+		);
+
+		const owner = reducedOrm.tables.items.leftOwner;
+		expectTypeOf<undefined>().toExtend<typeof owner.items>();
+		expect(owner.items).toBeUndefined();
+		expect(owner.leftItems[RELATION_META].type).toBe('hasOne');
+		some(owner, (scopedOwner) => {
+			expectTypeOf<undefined>().toExtend<typeof scopedOwner.items>();
+			expect(scopedOwner.items).toBeUndefined();
+			expect(scopedOwner.leftItems[RELATION_META].type).toBe('hasOne');
+			return eq(scopedOwner.id, 1);
+		});
+	});
+
+	it('requires the relation guard when a narrowed definition hides a column at a shortcut key (#1676)', () => {
+		const fullPeople = { ...definition.people, items: 'integer' } as const;
+		const people: Omit<typeof fullPeople, 'items'> = fullPeople;
+		const fullItems = {
+			...definition.items,
+			right_id: ref('people', {
+				name: 'items_right_fk',
+				as: 'rightOwner',
+				inverse: 'rightItems',
+			}),
+		};
+		const items: Omit<typeof fullItems, 'right_id'> = fullItems;
+		const reduced = schema({ people, items });
+		const reducedOrm = createOrm({ schema: reduced, adapter });
+		const schemaShortcut = reduced.tables.people.items;
+		const ormShortcut = reducedOrm.tables.people.items;
+
+		expectTypeOf<ColumnRef<'people', 'items', unknown>>().toExtend<
+			typeof schemaShortcut
+		>();
+		expectTypeOf<ColumnRef<'people', 'items', unknown>>().toExtend<
+			typeof ormShortcut
+		>();
+		expect(schemaShortcut?.[BRAND]).toBe('ColumnRef');
+		expect(ormShortcut?.[BRAND]).toBe('ColumnRef');
+		expect(isRelationRef(schemaShortcut)).toBe(false);
+		expect(isRelationRef(ormShortcut)).toBe(false);
 	});
 
 	it('allows dynamic shortcut presence and kind when supplied options hide relations', () => {
@@ -250,10 +389,10 @@ describe('schema-backed ORM TableRefs', () => {
 
 		expectTypeOf<undefined>().toExtend<typeof shortcut>();
 		expectTypeOf<
-			NonNullable<typeof shortcut>[typeof RELATION_META]['type']
+			RefAfterRelationGuard<typeof shortcut>[typeof RELATION_META]['type']
 		>().toEqualTypeOf<RelationType>();
-		expect(shortcut?.[RELATION_META].type).toBe('hasMany');
-		expect(hidden.tables.people.items?.[RELATION_META].type).toBe('hasMany');
+		expect(shortcutKind(shortcut)).toBe('hasMany');
+		expect(shortcutKind(hidden.tables.people.items)).toBe('hasMany');
 		expectTypeOf(
 			hiddenOrm.tables.people.leftItems[RELATION_META].type,
 		).toEqualTypeOf<'hasOne'>();
@@ -293,14 +432,16 @@ describe('schema-backed ORM TableRefs', () => {
 		expectTypeOf(
 			unnamed.tables.people.owner_item[RELATION_META].type,
 		).toEqualTypeOf<'hasOne'>();
-		expectTypeOf(
-			unnamed.tables.people.item[RELATION_META].type,
-		).toEqualTypeOf<'hasMany'>();
+		expectTypeOf<
+			RefAfterRelationGuard<
+				typeof unnamed.tables.people.item
+			>[typeof RELATION_META]['type']
+		>().toEqualTypeOf<RelationType>();
 		expectTypeOf(
 			explicit.tables.people.item[RELATION_META].type,
 		).toEqualTypeOf<'hasOne'>();
 		expect(unnamed.tables.people.owner_item[RELATION_META].type).toBe('hasOne');
-		expect(unnamed.tables.people.item[RELATION_META].type).toBe('hasMany');
+		expect(shortcutKind(unnamed.tables.people.item)).toBe('hasMany');
 		expect(explicit.tables.people.item[RELATION_META].type).toBe('hasOne');
 		// @ts-expect-error The default inverse and shortcut never pluralize item.
 		expect(unnamed.tables.people.items).toBeUndefined();
@@ -328,10 +469,12 @@ describe('schema-backed ORM TableRefs', () => {
 		expectTypeOf(
 			people.right_items[RELATION_META].type,
 		).toEqualTypeOf<'hasMany'>();
-		expectTypeOf(people.items[RELATION_META].type).toEqualTypeOf<'hasMany'>();
+		expectTypeOf<
+			RefAfterRelationGuard<typeof people.items>[typeof RELATION_META]['type']
+		>().toEqualTypeOf<RelationType>();
 		expect(people.leftItems[RELATION_META].type).toBe('hasOne');
 		expect(people.right_items[RELATION_META].type).toBe('hasMany');
-		expect(people.items[RELATION_META].type).toBe('hasMany');
+		expect(shortcutKind(people.items)).toBe('hasMany');
 	});
 
 	it('widens canonical inverse kinds when uniqueness or primary key flags are widened', () => {
@@ -348,6 +491,12 @@ describe('schema-backed ORM TableRefs', () => {
 					isPrimaryKey: enabled(),
 				}),
 			},
+			locations: {
+				slot: enabled()
+					? ({ type: 'integer', primaryKey: true } as const)
+					: 'integer',
+				person_id: ref('people', { inverse: 'locations', isPrimaryKey: true }),
+			},
 		});
 		const { people } = createOrm({ schema: declaredFlags, adapter }).tables;
 
@@ -357,8 +506,37 @@ describe('schema-backed ORM TableRefs', () => {
 		expectTypeOf(people.details[RELATION_META].type).toEqualTypeOf<
 			'hasOne' | 'hasMany'
 		>();
+		expectTypeOf(people.locations[RELATION_META].type).toEqualTypeOf<
+			'hasOne' | 'hasMany'
+		>();
 		expect(people.cards[RELATION_META].type).toBe('hasOne');
 		expect(people.details[RELATION_META].type).toBe('hasOne');
+		expect(people.locations[RELATION_META].type).toBe('hasMany');
+	});
+
+	it('keeps declared column types for a map of dynamic table names', () => {
+		type Tables = OrmInstance<Record<string, { id: number }>>['tables'];
+		expectTypeOf<Tables[string]['id']>().toEqualTypeOf<
+			ColumnRef<string, 'id', number, number>
+		>();
+	});
+
+	it('keeps both canonical inverse kinds when the definition hides a primary-key column', () => {
+		const fullDetails = {
+			person_id: ref('people', { inverse: 'details', isPrimaryKey: true }),
+			slot: { type: 'integer', primaryKey: true },
+		} as const;
+		const narrowed: Pick<typeof fullDetails, 'person_id'> = fullDetails;
+		const detailsDb = schema({ people: { id: 'integer' }, details: narrowed });
+		const detailsOrm = createOrm({ schema: detailsDb, adapter });
+
+		expectTypeOf(
+			detailsOrm.tables.people.details[RELATION_META].type,
+		).toEqualTypeOf<'hasOne' | 'hasMany'>();
+		expect(detailsDb.tables.people.details[RELATION_META].type).toBe('hasMany');
+		expect(detailsOrm.tables.people.details[RELATION_META].type).toBe(
+			'hasMany',
+		);
 	});
 
 	it('uses recursive roles ahead of aliases and keeps default recursive names', () => {

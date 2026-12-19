@@ -21,6 +21,7 @@ import {
 	InvalidOperationError,
 	isDeleteIntent,
 	isInsertIntent,
+	isRelationRef,
 	isUpdateIntent,
 	isUpsertIntent,
 	literal,
@@ -55,7 +56,7 @@ import {
 	NQL_EXPRESSION_IDENTITY,
 	NQL_SELECT_WINDOW_FUNCTIONS,
 } from '@dbsp/types/internal';
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from 'vitest';
 import { normalizeSQL } from '../ast-helpers.js';
 import { intentToDecisions } from '../intent-to-decisions.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -4874,12 +4875,14 @@ describe('typed function intent arguments (#1116)', () => {
 		).toThrowError(originRefusal);
 	});
 	it('AC-A3 / callback', () => {
+		const postsShortcut = T.users.posts;
+		assert(isRelationRef(postsShortcut));
 		expect(() =>
 			orm
 				.select('users')
 				.columns(['id'])
 				.where(
-					some(T.users.posts, (p) =>
+					some(postsShortcut, (p) =>
 						tf('coalesce', [
 							issueValue(
 								caseWhen(eq(p.title!, 'x'), literal(1)).else(literal(0)).intent,

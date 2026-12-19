@@ -396,14 +396,10 @@ declare const relationTypingEvidence: unique symbol;
 
 export interface Schema<
 	T extends SchemaDefinition,
-	ShortcutsProven extends boolean = boolean,
 	NamesProven extends boolean = boolean,
 > {
 	/** @internal Relation evidence carried by the schema's type. */
-	readonly [relationTypingEvidence]?: {
-		readonly names: NamesProven;
-		readonly shortcuts: ShortcutsProven;
-	};
+	readonly [relationTypingEvidence]?: NamesProven;
 	/** The raw schema definition */
 	readonly definition: T;
 	/** Table-level constraints supplied to schema() or reconstructed from introspection */
@@ -442,7 +438,7 @@ export interface Schema<
 	 *
 	 * @since DX-040
 	 */
-	readonly tables: InferTables<T, ShortcutsProven, NamesProven>;
+	readonly tables: InferTables<T, NamesProven>;
 	/**
 	 * DB column casing — describes what casing the database uses.
 	 * @see DbCasing
@@ -832,22 +828,10 @@ function validateDefaultFilter(
  */
 export function schema<const T extends SchemaDefinition>(
 	definition: T,
-	constraints?: undefined,
-	options?: undefined,
-	extras?: SchemaExtras,
-): Schema<T, true, true>;
-export function schema<const T extends SchemaDefinition>(
-	definition: T,
 	constraints?: SchemaConstraints,
 	options?: SchemaOptions,
 	extras?: SchemaExtras,
-): Schema<T, boolean, true>;
-export function schema<const T extends SchemaDefinition>(
-	definition: T,
-	constraints?: SchemaConstraints,
-	options?: SchemaOptions,
-	extras?: SchemaExtras,
-): Schema<T> {
+): Schema<T, true> {
 	// Validate and convert to ModelIR
 	const model = schemaToModelIR(definition, constraints, extras, options);
 	const tableNames = Object.keys(definition) as (keyof T)[];

@@ -154,7 +154,7 @@ const __orm = createOrm({ schema: __db, adapter: createPgAdapter(__pool) });
 
 // Find users with at least one published post
 __orm.select('users')
-  .where(some(__db.tables.users.posts, (p) => eq(p.published, true)))
+  .where(some(__db.tables.users.user_posts, (p) => eq(p.published, true)))
   .dump();
 // → WHERE EXISTS (SELECT 1 FROM "posts" WHERE ...)
 ```

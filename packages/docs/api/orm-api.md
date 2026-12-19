@@ -673,14 +673,17 @@ __orm.select('users').where(exists('posts'))
 __orm.select('users').where(notExists('posts'))
 
 // Users who have at least one published post — some() requires a RelationRef
-__orm.select('users').where(some(__db.tables.users.posts, (p) => eq(p.published, true)))
+__orm.select('users').where(some(__db.tables.users.user_posts, (p) => eq(p.published, true)))
 
 // Users where ALL posts are published
-__orm.select('users').where(every(__db.tables.users.posts, (p) => eq(p.published, true)))
+__orm.select('users').where(every(__db.tables.users.user_posts, (p) => eq(p.published, true)))
 
 // Users where NO post is a draft (false = not draft)
-__orm.select('users').where(none(__db.tables.users.posts, (p) => eq(p.published, false)))
+__orm.select('users').where(none(__db.tables.users.user_posts, (p) => eq(p.published, false)))
 ```
+
+Table-name shortcuts are typed as possibly absent, and an explicit `inverse` with a literal name gives you a precisely typed relation.
+Use `isRelationRef` before passing a dynamically resolved shortcut to a relation predicate.
 
 ### Range Operators (PostgreSQL)
 

@@ -212,14 +212,12 @@ export interface OrmOptionsWithAdapter<DB = unknown>
  */
 export type OrmOf<S> = S extends import('./schema.js').Schema<
 	infer T extends import('./schema.js').SchemaDefinition,
-	infer ShortcutsProven extends boolean,
 	infer NamesProven extends boolean
 >
 	? OrmInstance<
 			import('./schema.js').InferDB<T>,
 			import('./schema.js').InferDBInput<T>,
 			T,
-			ShortcutsProven,
 			NamesProven
 		>
 	: S extends import('./schema.js').SchemaDefinition
@@ -227,7 +225,6 @@ export type OrmOf<S> = S extends import('./schema.js').Schema<
 				import('./schema.js').InferDB<S>,
 				import('./schema.js').InferDBInput<S>,
 				S,
-				boolean,
 				false
 			>
 		: never;
@@ -242,7 +239,11 @@ export type OrmOf<S> = S extends import('./schema.js').Schema<
  * @typeParam TRow   - The row type from `DB[K]` (e.g. `{ id: number; name: string }`)
  */
 type RowToColumnRefs<TTable extends string, TRow, TInputRow> = {
-	[K in keyof TRow & (string | number) as `${K}`]: ColumnRef<
+	[K in keyof TRow & (string | number) as string extends K
+		? never
+		: number extends K
+			? never
+			: `${K}`]: ColumnRef<
 		TTable,
 		`${K}`,
 		TRow[K],
@@ -295,13 +296,12 @@ export interface RawReadOptions {
 type OrmTableRelations<
 	Schema,
 	Table extends string,
-	ShortcutsProven extends boolean,
 	NamesProven extends boolean,
 > = Schema extends SchemaDefinition
 	? string extends keyof Schema
 		? Record<never, never>
 		: Table extends keyof Schema
-			? InferTableRelations<Schema, Table, ShortcutsProven, NamesProven>
+			? InferTableRelations<Schema, Table, NamesProven>
 			: Record<never, never>
 	: Record<never, never>;
 
@@ -309,18 +309,12 @@ type WithTableDDL<T> = {
 	[K in keyof T as K extends keyof TableDDL ? never : K]: T[K];
 } & TableDDL;
 
-declare const ormShortcutEvidence: unique symbol;
-
 export interface OrmInstance<
 	DB = Record<string, unknown>,
 	Inputs = DB,
 	TSchema extends SchemaDefinition | undefined = undefined,
-	ShortcutsProven extends boolean = boolean,
 	NamesProven extends boolean = boolean,
 > {
-	/** @internal Construction evidence for required table-name shortcuts. */
-	readonly [ormShortcutEvidence]?: ShortcutsProven;
-
 	/**
 	 * Type-safe table references for query building.
 	 *
@@ -345,10 +339,8 @@ export interface OrmInstance<
 		[K in keyof DB & string]: WithTableDDL<
 			TableRef<
 				K,
-				string extends K
-					? Record<never, never>
-					: RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
-				OrmTableRelations<TSchema, K, ShortcutsProven, NamesProven>
+				RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
+				OrmTableRelations<TSchema, K, NamesProven>
 			>
 		>;
 	};
@@ -568,17 +560,9 @@ export interface OrmInstance<
 	 * // SQL: SELECT * FROM "blog"."users"
 	 * ```
 	 */
-	withSchema(
-		schemaName: string,
-	): OrmInstance<DB, Inputs, TSchema, ShortcutsProven, NamesProven>;
+	withSchema(schemaName: string): OrmInstance<DB, Inputs, TSchema, NamesProven>;
 	/** Return a view whose reads omit schema default filters. */
-	withoutDefaultFilters(): OrmInstance<
-		DB,
-		Inputs,
-		TSchema,
-		ShortcutsProven,
-		NamesProven
-	>;
+	withoutDefaultFilters(): OrmInstance<DB, Inputs, TSchema, NamesProven>;
 
 	// =========================================================================
 	// Hierarchy List Methods (DX-022)
@@ -697,9 +681,7 @@ export interface OrmInstance<
 	 * ```
 	 */
 	transaction<T>(
-		fn: (
-			tx: OrmInstance<DB, Inputs, TSchema, ShortcutsProven, NamesProven>,
-		) => Promise<T>,
+		fn: (tx: OrmInstance<DB, Inputs, TSchema, NamesProven>) => Promise<T>,
 		options?: TransactionOptions,
 	): Promise<T>;
 
@@ -713,9 +695,7 @@ export interface OrmInstance<
 	 * @returns Promise resolving to the callback's return value
 	 */
 	withPinnedConnection<T>(
-		fn: (
-			pinned: OrmInstance<DB, Inputs, TSchema, ShortcutsProven, NamesProven>,
-		) => Promise<T>,
+		fn: (pinned: OrmInstance<DB, Inputs, TSchema, NamesProven>) => Promise<T>,
 		options?: PinnedConnectionOptions,
 	): Promise<T>;
 

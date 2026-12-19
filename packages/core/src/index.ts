@@ -311,6 +311,7 @@ export {
 	wMin,
 	wSum,
 } from './dx/index.js';
+export { isRelationRef } from './dx/table-ref.js';
 
 // ============================================================================
 // Dialect Capabilities (CORE-004)
