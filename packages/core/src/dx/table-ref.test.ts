@@ -376,6 +376,7 @@ describe('declared relations on table maps', () => {
 						? ref('users', {
 								as: 'writer',
 								inverse: { name: 'agreedPosts', many: true },
+								nullable: false,
 							})
 						: ref('users', {
 								as: 'writer',
