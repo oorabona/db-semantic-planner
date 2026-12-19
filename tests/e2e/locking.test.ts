@@ -161,10 +161,12 @@ describe('E15 — Row-level locking', () => {
 		await orm.withPinnedConnection(async (pinned) => {
 			let lockHeld = false;
 			try {
-				const [lock] = await pinned.raw<{ locked: boolean }>(
-					'SELECT pg_try_advisory_lock($1, $2) AS locked',
-					key,
-				);
+				const [lock] = await pinned
+					.sql<{ locked: boolean }>(
+						'SELECT pg_try_advisory_lock($1, $2) AS locked',
+						key,
+					)
+					.all();
 				lockHeld = lock?.locked === true;
 				expect(lockHeld).toBe(true);
 
@@ -175,10 +177,12 @@ describe('E15 — Row-level locking', () => {
 				expect(second.rows[0]?.locked).toBe(false);
 			} finally {
 				if (lockHeld) {
-					const [unlock] = await pinned.raw<{ unlocked: boolean }>(
-						'SELECT pg_advisory_unlock($1, $2) AS unlocked',
-						key,
-					);
+					const [unlock] = await pinned
+						.sql<{ unlocked: boolean }>(
+							'SELECT pg_advisory_unlock($1, $2) AS unlocked',
+							key,
+						)
+						.all();
 					expect(unlock?.unlocked).toBe(true);
 				}
 			}
@@ -495,7 +499,7 @@ describe('E15 — Row-level locking', () => {
 		const idleSql =
 			"SELECT current_setting('idle_in_transaction_session_timeout') AS timeout";
 		await expect(
-			orm.transaction((tx) => tx.raw(idleSql), {
+			orm.transaction((tx) => tx.sql(idleSql).all(), {
 				idleInTransactionTimeoutMs: 2345,
 			}),
 		).resolves.toEqual([{ timeout: '2345ms' }]);
@@ -512,7 +516,7 @@ describe('E15 — Row-level locking', () => {
 			const totalSql =
 				"SELECT current_setting('transaction_timeout') AS timeout";
 			await expect(
-				orm.transaction((tx) => tx.raw(totalSql), {
+				orm.transaction((tx) => tx.sql(totalSql).all(), {
 					transactionTimeoutMs: 3456,
 				}),
 			).resolves.toEqual([{ timeout: '3456ms' }]);
@@ -525,11 +529,13 @@ describe('E15 — Row-level locking', () => {
 		]);
 		await orm.transaction(async (outer) => {
 			await expect(
-				outer.transaction((inner) => inner.raw(idleSql), {
+				outer.transaction((inner) => inner.sql(idleSql).all(), {
 					idleInTransactionTimeoutMs: 2345,
 				}),
 			).resolves.toEqual([{ timeout: '2345ms' }]);
-			await expect(outer.raw(idleSql)).resolves.toEqual([{ timeout: '0' }]);
+			await expect(outer.sql(idleSql).all()).resolves.toEqual([
+				{ timeout: '0' },
+			]);
 		});
 	});
 
@@ -554,9 +560,11 @@ describe('E15 — Row-level locking', () => {
 					'transactionTimeoutMs applies to the physical transaction and cannot be set in a savepoint',
 				);
 				if (version >= 170000) {
-					await expect(parent.raw('SHOW transaction_timeout')).resolves.toEqual(
-						[{ transaction_timeout: options === undefined ? '0' : '2s' }],
-					);
+					await expect(
+						parent.sql('SHOW transaction_timeout').all(),
+					).resolves.toEqual([
+						{ transaction_timeout: options === undefined ? '0' : '2s' },
+					]);
 				}
 			}, options);
 		}
@@ -584,11 +592,13 @@ describe('E15 — Row-level locking', () => {
 		const observed = vi.fn<(error: unknown) => void>();
 		const aborted = orm.transaction(
 			async (parent) => {
-				written = await parent.raw(
-					`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('lost-deadline', 1) RETURNING status`,
-				);
+				written = await parent
+					.sql(
+						`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('lost-deadline', 1) RETURNING status`,
+					)
+					.all();
 				await parent
-					.transaction((child) => child.raw('SELECT 1 / 0'))
+					.transaction((child) => child.sql('SELECT 1 / 0').all())
 					.catch(observed);
 				await delay(400);
 				callbackFinished = true;
@@ -697,7 +707,7 @@ describe('E15 — Row-level locking', () => {
 							throw failure;
 						}),
 					).rejects.toBe(failure);
-					return parent.raw('SHOW transaction_timeout');
+					return parent.sql('SHOW transaction_timeout').all();
 				},
 				{ transactionTimeoutMs: 2000 },
 			),
@@ -748,13 +758,15 @@ describe('E15 — Row-level locking', () => {
 			adapter: createPgAdapter(pool),
 		});
 		const expired = orm.transaction(async (outer) => {
-			await outer.raw(
-				`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('nested-idle-timeout', 1)`,
-			);
+			await outer
+				.sql(
+					`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('nested-idle-timeout', 1)`,
+				)
+				.execute();
 			await expect(
 				outer.transaction(
 					async (inner) => {
-						await inner.raw('SELECT 1');
+						await inner.sql('SELECT 1').execute();
 						await delay(500);
 					},
 					{ idleInTransactionTimeoutMs: 100 },

@@ -1518,8 +1518,8 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 		const orm = createOrm({ schema: ownershipOrmSchema, adapter });
 
 		const transaction = orm.transaction(async (tx) => {
-			void tx.raw('SELECT first');
-			void tx.raw('SELECT second');
+			void tx.sql('SELECT first').execute();
+			void tx.sql('SELECT second').execute();
 		});
 
 		await firstStarted.promise;
@@ -1583,7 +1583,7 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 
 		const error = await captureRejection(() =>
 			orm.transaction(async (tx) => {
-				rawCommit = tx.raw('COMMIT');
+				rawCommit = tx.sql('COMMIT').all();
 				void rawCommit.catch(() => undefined);
 				throw callbackError;
 			}),
@@ -1620,18 +1620,11 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 		const pool = makePool({ rows: [] }, txClient);
 		const adapter = createPgAdapter(pool);
 		const orm = createOrm({ schema: ownershipOrmSchema, adapter });
-		let txAfterReturn:
-			| {
-					raw<T = unknown>(
-						sql: string,
-						parameters?: readonly unknown[],
-					): Promise<T[]>;
-			  }
-			| undefined;
+		let txAfterReturn: Pick<typeof orm, 'sql'> | undefined;
 
 		const transaction = orm.transaction(async (tx) => {
 			txAfterReturn = tx;
-			void tx.raw('SELECT first');
+			void tx.sql('SELECT first').execute();
 			setTimeout(() => callbackReturned.resolve(), 0);
 		});
 
@@ -1642,7 +1635,7 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 		}
 
 		let lateError: unknown;
-		const late = txAfterReturn.raw('SELECT after callback');
+		const late = txAfterReturn.sql('SELECT after callback').all();
 		const lateState = await Promise.race([
 			late.then(
 				() => 'resolved',
@@ -1766,12 +1759,12 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 			const transactionError = await captureRejection(() =>
 				orm.transaction(async (tx) => {
 					try {
-						await tx.raw(statement);
+						await tx.sql(statement).execute();
 					} catch (error) {
 						firstError = error;
 					}
 					try {
-						await tx.raw(postControlSql);
+						await tx.sql(postControlSql).execute();
 					} catch (error) {
 						secondError = error;
 					}
@@ -2008,8 +2001,8 @@ describe('PgAdapter.transaction — ROLLBACK on fn error', () => {
 		const orm = createOrm({ schema: ownershipOrmSchema, adapter });
 
 		const transaction = orm.transaction(async (tx) => {
-			void tx.raw('SELECT first');
-			void tx.raw('SELECT second');
+			void tx.sql('SELECT first').execute();
+			void tx.sql('SELECT second').execute();
 			throw callbackError;
 		});
 
@@ -3471,7 +3464,7 @@ describe('PgAdapter.transaction — borrowed client contract', () => {
 
 		const error = await captureRejection(() =>
 			orm.transaction(async (tx) => {
-				rawCommit = tx.raw('COMMIT');
+				rawCommit = tx.sql('COMMIT').all();
 				void rawCommit.catch(() => undefined);
 				throw callbackError;
 			}),

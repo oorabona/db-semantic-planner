@@ -113,9 +113,17 @@ describe('connectionless execution refusal', () => {
 		).rejects.toThrow(ormConnectionlessMessage('delete()'));
 	});
 
-	it('raw SQL: refuses uniformly', async () => {
+	it('raw SQL: dumps without a connection and refuses both execution terminals', async () => {
 		const { orm } = createConnectionlessOrm();
-		await expect(orm.raw('SELECT 1')).rejects.toThrow(
+		const statement = orm.sql('SELECT $1::integer AS id', [17]);
+		expect(statement.dump()).toEqual({
+			sql: 'SELECT $1::integer AS id',
+			params: [17],
+		});
+		await expect(statement.all()).rejects.toThrow(
+			connectionlessMessage('executeRaw'),
+		);
+		await expect(statement.execute()).rejects.toThrow(
 			connectionlessMessage('executeRaw'),
 		);
 	});

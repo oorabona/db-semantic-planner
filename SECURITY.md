@@ -72,7 +72,7 @@ When using db-semantic-planner in your applications:
 | Parameterized queries | All values are bound, never concatenated |
 | Identifier validation | Schema/table/column names validated |
 | Type safety | TypeScript prevents many injection vectors |
-| No raw SQL by default | Raw SQL requires explicit `raw()` escape hatch |
+| No raw SQL by default | `orm.sql()` requires an explicit execution terminal to submit caller-authored SQL |
 
 ## Scope
 

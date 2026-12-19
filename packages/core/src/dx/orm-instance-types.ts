@@ -8,7 +8,11 @@
  * @since R01
  */
 
-import type { ColumnJsReadType, PinnedConnectionOptions } from '@dbsp/types';
+import type {
+	ColumnJsReadType,
+	Dump,
+	PinnedConnectionOptions,
+} from '@dbsp/types';
 import type { Adapter, TransactionOptions } from '../adapter.js';
 import type { DialectCapabilities } from '../dialects/index.js';
 import type { ModelIR } from '../model-ir.js';
@@ -283,6 +287,16 @@ export interface RawReadOptions {
 	readonly bigintReads?: Readonly<Record<string, ColumnJsReadType>>;
 }
 
+/** A caller-authored SQL statement with explicit inspection and execution. */
+export interface RawSqlStatement<T> {
+	/** Inspect the SQL and ordered bindings without submitting the statement. */
+	dump(): Pick<Dump, 'sql' | 'params'>;
+	/** Execute the statement and return its rows with any declared output conversion. */
+	all(): Promise<T[]>;
+	/** Execute the statement and discard its returned rows. */
+	execute(): Promise<void>;
+}
+
 export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	/**
 	 * Type-safe table references for query building.
@@ -523,8 +537,8 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 
 	/**
 	 * Create a schema-scoped ORM instance.
-	 * All queries from the returned instance will include the schema prefix.
-	 * Type information is preserved in the returned instance.
+	 * ORM-generated SQL uses the configured schema and preserves type information.
+	 * Caller-authored SQL passed to `sql()` keeps its original identifiers.
 	 *
 	 * @param schemaName - The database schema name (e.g., 'public', 'blog', 'tenant_123')
 	 * @returns A new ORM instance scoped to the schema
@@ -699,23 +713,21 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	// =========================================================================
 
 	/**
-	 * Execute raw SQL directly.
-	 * This is the ultimate escape hatch for queries that cannot be
-	 * expressed via the intent system.
-	 *
-	 * ⚠️  WARNING: This bypasses the planner and all type safety.
+	 * Prepare caller-authored SQL for inspection or explicit execution.
+	 * Use placeholders for bound values and qualify table names when targeting
+	 * a specific schema. Call `all()` for rows or `execute()` to discard them.
 	 *
 	 * @typeParam T - Expected result type (defaults to unknown)
-	 * @param sql - Raw SQL string with parameter placeholders
+	 * @param text - SQL with parameter placeholders
 	 * @param parameters - Parameter values for placeholders
 	 * @param options - Explicit raw read coercion options
-	 * @returns Promise resolving to array of results
+	 * @returns A statement with `dump()`, `all()` and `execute()`
 	 */
-	raw<T = unknown>(
-		sql: string,
+	sql<T = unknown>(
+		text: string,
 		parameters?: readonly unknown[],
 		options?: RawReadOptions,
-	): Promise<T[]>;
+	): RawSqlStatement<T>;
 
 	/**
 	 * Start a `WITH` chain with a CTE named `name`. Give it a source with
