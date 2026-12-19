@@ -1,5 +1,53 @@
 # Changelog
 
+## [8.0.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v7.0.1...cli-v8.0.0) (2026-12-19)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core,cli:** schema() rejects declared relation names that are empty, contain a dot, use a reserved name, or collide with a column, another relation, or a qualified relation key. Give competing names distinct aliases. Use roles alone on a self-referencing column foreign key and omit roles on table-level foreign keys.
+* **core:** MutationDump and NQL mutation dumps expose bound values as params instead of parameters. Read or destructure params for both query and mutation dumps, and use the intent field to distinguish the mutation variant of an NQL dump.
+* **core:** handle the new `invalid-target` proof and direct application or recovery result. Its assessment reason identifies the rejected target declaration without a schema context fact.
+* **adapter-pgsql:** require a persisted run handle for journal intents ([#1675](https://github.com/oorabona/db-semantic-planner/issues/1675))
+* **adapter-pgsql,cli:** explicit PostgreSQL 10 through 14 targets are rejected by `derivePgCapabilitiesForVersion()` and `dbsp generate ddl --postgresql-version`. Upgrade to a supported PostgreSQL major before generating DDL. Transition plans retain their own recorded version requirements.
+* **cli:** dbsp repl now rejects terminal NQL mutations preceded by any bindings. Use orm.nql to execute the complete program. Execute standalone INSERT FROM and UPSERT FROM through orm.nql.
+* **adapter-pgsql:** PostgreSQL `compareSchemata` and `comparePgDatabaseSchema` now preserve installed extensions absent from the model by default. Pass `{ ignoreUnmanagedExtensions: false }` to restore the previous full-list comparison, including destructive drops for installed extensions absent from the model.
+* **cli:** In connected assertion runs, db.success requires a recorded database outcome. Use success to check compilation or local command status. Offline database assertions still skip.
+* **adapter-pgsql:** PostgreSQL introspection without a schema uses the configured adapter schema when available, then the current PostgreSQL schema. Pass `{ schema: 'public' }` to retain the former selection. Await each introspection before starting another on the same pinned connection. Await ambient introspection before issuing other statements there. When borrowing a client through transaction-mode pooling, call ambient introspection inside the caller's transaction. A failure rejects waiting introspections on the pinned checkout with the first error as their cause. Passing the literal `pg_temp` alias throws a synchronous argument error. If an earlier introspection's transaction is still active when the pinned callback exits, the callback reports the unawaited transaction error. To target a temporary schema, pass its concrete catalog name on the owning connection.
+* **cli:** The shared-primary-key inverse accessors `parents.child` and `parents.id_child` return a row or null instead of an array. Replace array handling with a null check. The type-only `parents.childs` accessor is removed. Use `parents.child` instead.
+* **adapter-pgsql:** Replace convergePg with migratePg(pool, program, { mode, initialize }). Supply program.physical from createPgPhysicalModel in the same loaded adapter instance and put external indexes, application steps and adoption and index policies in the program. Keep initialization and write approvals in the run options. Use the renamed PgMigrate types and handle invalid calls as promise rejections. Physical model collection views are ordinary read-only objects rather than native Map or Set instances: use their get, has, entries and other exposed reads, or copy a map view with new Map(view.entries()). The previous entry point has no alias.
+* **adapter-pgsql:** PostgreSQL schema comparison can report missing automatic foreign-key indexes on existing tables and destructive removal of undeclared surplus lookups. Converge requires actual lookup coverage for fresh foreign keys. CLI apply rejects pending explicit adoption combined with changes whose proof and approval contract the generator cannot preserve.
+
+### Features
+
+* **adapter-pgsql:** Migrate PostgreSQL schemas from a program ([d4a20ae](https://github.com/oorabona/db-semantic-planner/commit/d4a20aee8d6958cd0295490488a1b4c51aafa486))
+
+
+### Bug Fixes
+
+* **adapter-pgsql,cli:** Require PostgreSQL 15 targets ([79251f6](https://github.com/oorabona/db-semantic-planner/commit/79251f65a5a88022494170e9878cd9736ec0ce90))
+* **adapter-pgsql:** Honor PostgreSQL introspection schema selection ([#1574](https://github.com/oorabona/db-semantic-planner/issues/1574)) ([74d7044](https://github.com/oorabona/db-semantic-planner/commit/74d70442f3a46057d43b6a12faf21a53215bf09e))
+* **adapter-pgsql:** Keep zero-column tables in introspection ([23aec52](https://github.com/oorabona/db-semantic-planner/commit/23aec5294322c66427c3c8773f59744b1cc2828e))
+* **adapter-pgsql:** Materialize automatic foreign-key index allocations ([#1471](https://github.com/oorabona/db-semantic-planner/issues/1471)) ([6726364](https://github.com/oorabona/db-semantic-planner/commit/6726364ad093b810bf0e85e4365e5bde4a5a2c5b))
+* **adapter-pgsql:** Preserve undeclared PostgreSQL extensions by default ([b75cf9a](https://github.com/oorabona/db-semantic-planner/commit/b75cf9af4672fb97e7c7d136c4fd622198cf8b2c))
+* **adapter-pgsql:** Require a persisted run handle for journal intents ([#1675](https://github.com/oorabona/db-semantic-planner/issues/1675)) ([a5b1679](https://github.com/oorabona/db-semantic-planner/commit/a5b16795cad0dbab6ed928edef895b7b592d376e)), closes [#1433](https://github.com/oorabona/db-semantic-planner/issues/1433)
+* **cli:** Preserve foreign keys in PostgreSQL schema exports ([bc11398](https://github.com/oorabona/db-semantic-planner/commit/bc11398a7d354519df0af5aa501e40d2e522424b))
+* **cli:** Refuse terminal NQL mutations with preceding bindings ([34e82e2](https://github.com/oorabona/db-semantic-planner/commit/34e82e2b483a18dad0b231db8367fe34ce4f2aac))
+* **cli:** Require database execution for connected assertions ([14852df](https://github.com/oorabona/db-semantic-planner/commit/14852dfba78665224f0d235a94037ca89821bd84)), closes [#1405](https://github.com/oorabona/db-semantic-planner/issues/1405) [#1581](https://github.com/oorabona/db-semantic-planner/issues/1581)
+* **core,cli:** Require reachable declared relation names ([47e6326](https://github.com/oorabona/db-semantic-planner/commit/47e6326a08dba55ecc0fcf6948e360e959296174)), closes [#1668](https://github.com/oorabona/db-semantic-planner/issues/1668) [#1602](https://github.com/oorabona/db-semantic-planner/issues/1602) [#1695](https://github.com/oorabona/db-semantic-planner/issues/1695)
+* **core:** Classify invalid transition targets ([#1683](https://github.com/oorabona/db-semantic-planner/issues/1683)) ([bb9231d](https://github.com/oorabona/db-semantic-planner/commit/bb9231d4d66eebd99db6a7bbc6bb7cedee2db5bb)), closes [#402](https://github.com/oorabona/db-semantic-planner/issues/402)
+* **core:** Expose bound dump values as params ([#1689](https://github.com/oorabona/db-semantic-planner/issues/1689)) ([fdf32e8](https://github.com/oorabona/db-semantic-planner/commit/fdf32e8767f2357710529c7c86d49a7a4bfddea2))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 13.0.0
+    * @dbsp/core bumped to 11.0.0
+    * @dbsp/nql bumped to 5.0.0
+    * @dbsp/types bumped to 10.0.0
+
 ## [7.0.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v7.0.0...cli-v7.0.1) (2026-12-15)
 
 
