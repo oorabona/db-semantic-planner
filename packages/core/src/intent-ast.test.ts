@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import type { DeleteIntent as NqlDeleteIntent } from '@dbsp/nql';
+import type { DeleteIntent as PublishedDeleteIntent } from '@dbsp/types';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import type { DeleteBuilder } from './index.js';
 import type {
 	AggregateIntent,
 	DeleteIntent,
@@ -854,6 +857,17 @@ describe('IntentAST', () => {
 	});
 
 	describe('DeleteIntent', () => {
+		it('excludes cascade from the public delete types', () => {
+			expectTypeOf<Extract<'cascade', keyof DeleteBuilder>>().toBeNever();
+			expectTypeOf<
+				Extract<'cascade', keyof ConstructorParameters<typeof DeleteBuilder>[0]>
+			>().toBeNever();
+			expectTypeOf<
+				Extract<'cascade', keyof PublishedDeleteIntent>
+			>().toBeNever();
+			expectTypeOf<Extract<'cascade', keyof NqlDeleteIntent>>().toBeNever();
+		});
+
 		it('should represent delete with where clause', () => {
 			const del: DeleteIntent = {
 				type: 'delete',
@@ -880,28 +894,6 @@ describe('IntentAST', () => {
 
 			expect(del.allowAll).toBe(true);
 			expect(del.where).toBeUndefined();
-		});
-
-		it('should support cascade: true for all relations', () => {
-			const del: DeleteIntent = {
-				type: 'delete',
-				table: 'users',
-				where: { kind: 'comparison', field: 'id', operator: 'eq', value: 1 },
-				cascade: true,
-			};
-
-			expect(del.cascade).toBe(true);
-		});
-
-		it('should support cascade with specific relations', () => {
-			const del: DeleteIntent = {
-				type: 'delete',
-				table: 'users',
-				where: { kind: 'comparison', field: 'id', operator: 'eq', value: 1 },
-				cascade: ['posts', 'comments'],
-			};
-
-			expect(del.cascade).toEqual(['posts', 'comments']);
 		});
 
 		it('should be identified by type guard', () => {

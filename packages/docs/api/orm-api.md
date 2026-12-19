@@ -1083,6 +1083,8 @@ const updated = await orm.update('users')
 
 ### Delete
 
+To delete related rows when a parent is deleted, configure `ON DELETE CASCADE` on the deployed foreign key.
+
 ```typescript
 // Delete with WHERE (required)
 orm.delete('users')
@@ -1091,9 +1093,6 @@ orm.delete('users')
 
 // Delete all rows (explicit intent)
 orm.deleteAll('users').dump();
-
-// Related rows: declare ON DELETE CASCADE on the foreign key.
-// cascade() is not implemented and throws InvalidOperationError.
 
 // With RETURNING
 const deleted = await orm.delete('posts')

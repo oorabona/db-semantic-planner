@@ -926,8 +926,8 @@ describe('mutation WHERE with a quantifier or a dotted relation path touches exa
 			.execute()) as Array<{ name: string }>;
 		expect(sortedNames(inactive)).toEqual(['Alice', 'Carol']);
 
-		const deleted = await scoped
-			.delete('users')
+		const deleteUsers = scoped.delete('users');
+		const deleted = await deleteUsers
 			.where(eq('posts.title', 'y'))
 			.affectedRows();
 		expect(deleted).toBe(2);
@@ -936,6 +936,21 @@ describe('mutation WHERE with a quantifier or a dotted relation path touches exa
 			.columns(['name'])
 			.execute()) as Array<{ name: string }>;
 		expect(sortedNames(remaining)).toEqual(['Carol', 'Dave']);
+		const { rows: remainingPosts } = await sql`
+			SELECT id FROM ${sql.ref(MUTATION_SCHEMA)}.posts ORDER BY id
+		`.execute(await getTestPool());
+		expect(remainingPosts).toStrictEqual([{ id: 3 }]);
+
+		expect.soft('cascade' in deleteUsers, 'delete()').toBe(false);
+		expect
+			.soft('cascade' in scoped.deleteAll('users'), 'deleteAll()')
+			.toBe(false);
+		expect
+			.soft(
+				'cascade' in scoped.removeFrom(scoped.tables.users!),
+				'removeFrom()',
+			)
+			.toBe(false);
 	});
 });
 
