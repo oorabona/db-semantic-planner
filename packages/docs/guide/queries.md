@@ -212,14 +212,21 @@ orm.select('users').orderBy([
 integer naming a selected column by position:
 
 ```typescript
-import { subquery } from '@dbsp/core';
+// doctest: typecheck
+import { createOrm, ref, schema, subquery } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
+const db = schema({
+  users: { id: 'integer', name: 'text' },
+  posts: { id: 'integer', title: 'text', createdAt: 'timestamp', authorId: ref('users', { as: 'author' }) },
+});
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
 const { posts } = orm.tables;
 
 orm.select('posts').orderBy(posts.createdAt, 'desc').dump();
 // SQL: SELECT posts.* FROM posts ORDER BY posts."createdAt" DESC
 
-// A relation ColumnRef orders by the joined relation
+// A ColumnRef reached through the declared `as: 'author'` orders by the joined relation
 orm.select('posts').join('author').orderBy(posts.author.name).dump();
 // SQL: SELECT posts.* FROM posts JOIN users AS author ON posts."authorId" = author.id ORDER BY author.name ASC
 

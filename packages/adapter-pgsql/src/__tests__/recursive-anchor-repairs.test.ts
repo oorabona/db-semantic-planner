@@ -152,7 +152,13 @@ const leaves: readonly [string, WhereIntent, string, readonly unknown[]][] = [
 	],
 	[
 		'nested relation filter',
-		some(orm.tables.posts.comments, () => like('name', 'a!%', { escape: '!' })),
+		some(
+			/* Keep the runtime relation path in this test. */ Reflect.get(
+				orm.tables.posts,
+				'comments',
+			),
+			() => like('name', 'a!%', { escape: '!' }),
+		),
 		'EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1."postId" AND comments_exists_1.name LIKE $1 ESCAPE $2)',
 		['a!%', '!'],
 	],
@@ -182,19 +188,37 @@ describe('#891 recursive anchor review repairs', () => {
 		],
 		[
 			'some',
-			some(orm.tables.users.posts, () => escaped),
+			some(
+				/* Keep the runtime relation path in this test. */ Reflect.get(
+					orm.tables.users,
+					'posts',
+				),
+				() => escaped,
+			),
 			postsSql('posts_exists_0.name LIKE $1 ESCAPE $2'),
 			['a!%', '!'],
 		],
 		[
 			'none',
-			none(orm.tables.users.posts, () => escaped),
+			none(
+				/* Keep the runtime relation path in this test. */ Reflect.get(
+					orm.tables.users,
+					'posts',
+				),
+				() => escaped,
+			),
 			postsSql('posts_exists_0.name LIKE $1 ESCAPE $2', true),
 			['a!%', '!'],
 		],
 		[
 			'every',
-			every(orm.tables.users.posts, () => escaped),
+			every(
+				/* Keep the runtime relation path in this test. */ Reflect.get(
+					orm.tables.users,
+					'posts',
+				),
+				() => escaped,
+			),
 			postsSql('NOT (posts_exists_0.name LIKE $1 ESCAPE $2)', true),
 			['a!%', '!'],
 		],
@@ -703,13 +727,27 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 		['rel', () => exists('posts', { where: eq('title', 'x') }), rel, ['x']],
 		[
 			'some',
-			(orm) => some(orm.tables.categories.posts, () => eq('title', 'x')),
+			(orm) =>
+				some(
+					/* Keep the runtime relation path in this test. */ Reflect.get(
+						orm.tables.categories,
+						'posts',
+					),
+					() => eq('title', 'x'),
+				),
 			rel,
 			['x'],
 		],
 		[
 			'none',
-			(orm) => none(orm.tables.categories.posts, () => eq('title', 'x')),
+			(orm) =>
+				none(
+					/* Keep the runtime relation path in this test. */ Reflect.get(
+						orm.tables.categories,
+						'posts',
+					),
+					() => eq('title', 'x'),
+				),
 			(filter) => `NOT (${rel(filter)})`,
 			['x'],
 		],

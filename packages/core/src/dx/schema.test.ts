@@ -27,8 +27,416 @@ import {
 	schemaToModelIR,
 } from './schema.js';
 import type { ColumnRef } from './table-ref.js';
+import * as tableRefs from './table-ref-factory.js';
 import { stringMutationOrm } from './test-compat/issue-441.js';
 import { createMockAdapter } from './test-utils.js';
+
+describe('declared inverse cardinality', () => {
+	const users = {
+		id: 'integer',
+		occupied: 'text',
+	} as const;
+
+	it('builds the same inverse as the string form and retains the authored object', () => {
+		const people = {
+			...users,
+			code: { type: 'integer', unique: true },
+		} as const;
+		const inverse = { name: 'authored', many: true } as const;
+		const authored = ref('users', {
+			schema: '  ',
+			references: ['code'],
+			inverse,
+		});
+		const posts = { id: 'integer', authorId: authored } as const;
+		const shape = schema({
+			users: people,
+			posts,
+			profiles: {
+				id: 'integer',
+				ownerId: ref('users', {
+					unique: true,
+					inverse: { name: 'profile', many: false },
+				}),
+			},
+		});
+		const legacy = schema({
+			users: people,
+			posts: {
+				...posts,
+				authorId: ref('users', { references: ['code'], inverse: 'authored' }),
+			},
+		});
+		expect(authored.options.inverse).toStrictEqual({
+			name: 'authored',
+			many: true,
+		});
+		expect(shape.definition.posts.authorId.options.inverse).toStrictEqual({
+			name: 'authored',
+			many: true,
+		});
+		expect(shape.definition.profiles.ownerId.options.inverse).toStrictEqual({
+			name: 'profile',
+			many: false,
+		});
+		expect(shape.model.getRelation('users.authored')).toEqual(
+			legacy.model.getRelation('users.authored'),
+		);
+		expect(shape.model.getRelation('users.authored')).toMatchObject({
+			name: 'authored',
+			source: 'users',
+			target: 'posts',
+			type: 'hasMany',
+			foreignKey: 'authorId',
+			sourceKey: ['code'],
+		});
+	});
+
+	it('preserves explicit ref option types when the value can be absent', () => {
+		const makeRef = (options: RefOptions | undefined) =>
+			ref<'users', RefOptions>('users', options);
+		expect(makeRef(undefined).options).toEqual({});
+		expect(makeRef({ inverse: 'owned' }).options).toEqual({
+			inverse: 'owned',
+		});
+	});
+
+	it.each([
+		['plain', 'personId', {}, {}, true, 'hasMany'],
+		['unique', 'personId', { unique: true }, {}, false, 'hasOne'],
+		[
+			'sole marked primary key',
+			'personId',
+			{ isPrimaryKey: true },
+			{},
+			false,
+			'hasOne',
+		],
+		[
+			'composite primary key',
+			'personId',
+			{ isPrimaryKey: true },
+			{ region: { type: 'integer', primaryKey: true } },
+			true,
+			'hasMany',
+		],
+		['implicit primary key', 'id', {}, {}, true, 'hasMany'],
+	] as const)(
+		'checks the %s inverse against the built cardinality',
+		(_, column, options, other, many, cardinality) => {
+			const name = `author's "posts"`;
+			const build = (declared: boolean) =>
+				schema({
+					users,
+					posts: {
+						...other,
+						[column]: ref('users', {
+							...options,
+							inverse: { name, many: declared },
+						}),
+					},
+				});
+			expect(build(many).model.getRelation(`users.${name}`)?.type).toBe(
+				cardinality,
+			);
+			expect(() => build(!many)).toThrow(SchemaValidationError);
+			expect(() => build(!many)).toThrow(
+				expect.objectContaining({ table: 'posts', column }),
+			);
+			for (const part of [
+				'posts',
+				column,
+				'users',
+				JSON.stringify(name),
+				many
+					? 'as hasOne, but the foreign key produces hasMany'
+					: 'as hasMany, but the foreign key produces hasOne',
+			]) {
+				expect(() => build(!many)).toThrow(part);
+			}
+		},
+	);
+
+	it('checks inverse cardinality before publishing any table map', () => {
+		const map = vi.spyOn(tableRefs, 'createTablesProxy');
+		const build = (many: boolean) =>
+			schema({
+				users,
+				posts: {
+					id: 'integer',
+					ownerId: ref('users', { inverse: { name: 'authored', many } }),
+				},
+			});
+		try {
+			expect(() => build(false)).toThrow(SchemaValidationError);
+			expect(map).not.toHaveBeenCalled();
+			build(true);
+			expect(map).toHaveBeenCalledOnce();
+		} finally {
+			map.mockRestore();
+		}
+	});
+
+	it.each([
+		{ many: true },
+		{ name: 'authored' },
+		{ name: 7, many: true },
+		{ name: 'authored', many: 1 },
+		{ name: 'authored', many: false, ['other' as string]: true },
+		{ name: 'authored', many: true, [Symbol('extra')]: true },
+	])(
+		'rejects malformed inverse options before cardinality validation (%j)',
+		(inverse) => {
+			const build = () =>
+				schema({
+					users,
+					posts: {
+						id: 'integer',
+						ownerId: ref('users', { inverse: inverse as never }),
+					},
+				});
+			expect(build).toThrow(SchemaValidationError);
+			expect(build).toThrow(
+				expect.objectContaining({ table: 'posts', column: 'ownerId' }),
+			);
+			expect(build).toThrow(/inverse.*name.*many/i);
+		},
+	);
+
+	it.each([
+		'',
+		'occupied',
+		'*',
+		'truncate',
+		'constructor',
+		'dotted.name',
+		'shared',
+	])('orders name admission before cardinality for %j', (name) => {
+		const build = (inverse: string | { name: string; many: boolean }) =>
+			schema({
+				users: { ...users, teamId: ref('teams', { as: 'shared' }) },
+				teams: { id: 'integer' },
+				posts: { id: 'integer', ownerId: ref('users', { inverse }) },
+			});
+		let message: string;
+		try {
+			build(name);
+			throw new Error('Expected the string inverse to be refused');
+		} catch (error) {
+			if (!(error instanceof SchemaValidationError)) throw error;
+			message = error.message;
+		}
+		for (const many of [false, true]) {
+			const invalid = () => build({ name, many });
+			expect(invalid).toThrow(SchemaValidationError);
+			expect(invalid).toThrow(expect.objectContaining({ message }));
+		}
+	});
+
+	it.each([
+		'scalar navigable',
+		'scalar without aliases',
+		'composite',
+		'absent source',
+		'external target',
+	] as const)('refuses an object inverse on a %s constraint FK', (kind) => {
+		const primaryKey = { type: 'integer', primaryKey: true } as const;
+		const composite = kind === 'composite';
+		const source = kind === 'absent source' ? 'missing' : 'posts';
+		const target = composite ? { id: primaryKey, region: primaryKey } : users;
+		const build = () =>
+			schema(
+				{
+					users: target,
+					posts: { id: 'integer', ownerId: 'integer', region: 'integer' },
+				},
+				{
+					[source]: {
+						foreignKeys: [
+							ref('users', {
+								name: 'owned_posts',
+								columns: composite ? ['ownerId', 'region'] : ['ownerId'],
+								references: composite ? ['id', 'region'] : ['id'],
+								...(kind === 'external target' ? { schema: 'auth' } : {}),
+								...(kind === 'scalar without aliases' ? {} : { as: 'owner' }),
+								inverse: { name: 'owned', many: true },
+							}),
+						],
+					},
+				},
+			);
+		expect(build).toThrow(SchemaValidationError);
+		expect(build).toThrow(expect.objectContaining({ table: source }));
+		expect(build).toThrow(/inverse.*owned_posts|owned_posts.*inverse/i);
+	});
+
+	const inheritedOptions = {
+		foreignKeys: [
+			ref('users', {
+				name: 'owned_posts',
+				columns: ['ownerId'],
+				as: 'owner',
+				inverse: { name: 'owned', many: true },
+			}),
+		],
+	};
+
+	it.each([
+		[
+			'an inherited entry for a modeled table',
+			Object.setPrototypeOf({}, { posts: inheritedOptions }),
+		],
+		[
+			'an inherited entry for an absent table',
+			Object.setPrototypeOf({}, { missing: inheritedOptions }),
+		],
+		['a __proto__ literal', { __proto__: inheritedOptions }],
+		[
+			'a non-enumerable entry',
+			Object.defineProperty({}, 'posts', { value: inheritedOptions }),
+		],
+	] as const)('keeps the model unchanged with %s', (_, constraints) => {
+		const posts = { id: 'integer', ownerId: 'integer' } as const;
+		const definition = { users, posts, ['__proto__']: posts } as const;
+		const expected = schema(definition).model;
+		const actual = schema(definition, constraints).model;
+		expect(actual.tables).toEqual(expected.tables);
+		expect(actual.relations).toEqual(expected.relations);
+		expect(actual.getTable('posts')?.foreignKeys).toEqual([]);
+		expect(actual.getTable('__proto__')?.foreignKeys).toEqual([]);
+	});
+
+	it('refuses an object inverse under an own __proto__ key', () => {
+		const build = () => schema({ users }, { ['__proto__']: inheritedOptions });
+		expect(build).toThrow(SchemaValidationError);
+		expect(build).toThrow(
+			expect.objectContaining({
+				table: '__proto__',
+				message: expect.stringMatching(/owned_posts.*string inverse/),
+			}),
+		);
+	});
+
+	it('builds only the captured string-keyed entries when constraints are mixed', () => {
+		const posts = { id: 'integer', ownerId: 'integer' } as const;
+		const definition = { users, posts, ['__proto__']: posts } as const;
+		const configured = {
+			['__proto__']: {
+				foreignKeys: [
+					ref('users', {
+						name: 'accepted_owner',
+						columns: ['ownerId'],
+						as: 'owner',
+						inverse: 'owned',
+					}),
+				],
+			},
+			[Symbol('posts')]: inheritedOptions,
+		};
+		Object.setPrototypeOf(configured, {
+			posts: {
+				foreignKeys: [
+					ref('users', {
+						name: 'ignored_owner',
+						columns: ['ownerId'],
+						as: 'owner',
+						inverse: 'ignoredPosts',
+					}),
+				],
+			},
+		});
+		const { model } = schema(definition, configured);
+		expect(model.getTable('__proto__')?.foreignKeys).toEqual([
+			expect.objectContaining({
+				name: 'accepted_owner',
+				columns: ['ownerId'],
+				references: { table: 'users', columns: ['id'] },
+			}),
+		]);
+		expect(model.getRelation('__proto__.owner')?.target).toBe('users');
+		expect(model.getRelation('users.owned')?.target).toBe('__proto__');
+		expect(model.getTable('posts')?.foreignKeys).toEqual([]);
+		expect(model.getRelation('posts.owner')).toBeUndefined();
+		expect(model.getRelation('users.ignoredPosts')).toBeUndefined();
+	});
+
+	it('uses the captured constraint entry for both the FK and its relations', () => {
+		let entry: SchemaConstraints[string] = {
+			foreignKeys: [
+				ref('users', {
+					name: 'captured_owner',
+					columns: ['ownerId'],
+					as: 'owner',
+					inverse: 'owned',
+				}),
+			],
+		};
+		const constraints = {
+			get posts() {
+				const captured = entry;
+				entry = {
+					foreignKeys: [
+						ref('users', {
+							name: 'later_editor',
+							columns: ['editorId'],
+							as: 'editor',
+							inverse: 'edited',
+						}),
+					],
+				};
+				return captured;
+			},
+		};
+		const { model } = schema(
+			{
+				users,
+				posts: { id: 'integer', ownerId: 'integer', editorId: 'integer' },
+			},
+			constraints,
+		);
+		expect(model.getTable('posts')?.foreignKeys).toEqual([
+			expect.objectContaining({ name: 'captured_owner', columns: ['ownerId'] }),
+		]);
+		expect(model.getRelation('posts.owner')?.target).toBe('users');
+		expect(model.getRelation('users.owned')?.target).toBe('posts');
+		expect(model.getRelation('posts.editor')).toBeUndefined();
+		expect(model.getRelation('users.edited')).toBeUndefined();
+	});
+
+	it('uses the declared-name refusal for an object inverse combined with roles', () => {
+		const build = () =>
+			schema({
+				nodes: {
+					id: 'integer',
+					parentId: ref('nodes', {
+						roles: { parent: 'parent', children: 'children' },
+						inverse: { name: 'related', many: true },
+					}),
+				},
+			});
+		expect(build).toThrow(SchemaValidationError);
+		expect(build).toThrow(
+			/"nodes"\."related".*inverse cannot be used with roles/,
+		);
+	});
+
+	it('retains the string form on a constraint whose table is absent', () => {
+		const constraints = {
+			absent: {
+				foreignKeys: [
+					ref('users', {
+						name: 'owned_posts',
+						columns: ['ownerId'],
+						inverse: 'owned',
+					}),
+				],
+			},
+		};
+		const db = schema({ users }, constraints);
+		expect(db.constraints).toBe(constraints);
+		expect(db.model.getTable('absent')).toBeUndefined();
+	});
+});
 
 describe('ref()', () => {
 	describe('when called with target only', () => {
@@ -2317,7 +2725,11 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 
 			// Act - belongsTo relation (FK in posts -> users)
 			// The relation name is derived from 'authorId' -> 'author' (strips 'Id' suffix)
-			const authorRelation = s.tables.posts.author;
+			const authorRelation =
+				/* A derived relation is reachable at runtime. */ Reflect.get(
+					s.tables.posts,
+					'author',
+				);
 
 			// Assert
 			expect(authorRelation).toBeDefined();
@@ -2334,7 +2746,7 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 				users: { id: 'integer', name: 'string' },
 				posts: {
 					id: 'integer',
-					authorId: ref('users'),
+					authorId: ref('users', { as: 'author' }),
 				},
 			});
 
@@ -2361,7 +2773,11 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 
 			// Act - hasMany inverse relation (users -> posts)
 			// posts table has authorId ref to users, so users has inverse 'posts' relation
-			const postsRelation = s.tables.users.posts;
+			const postsRelation =
+				/* A derived relation is reachable at runtime. */ Reflect.get(
+					s.tables.users,
+					'posts',
+				);
 
 			// Assert
 			expect(postsRelation).toBeDefined();

@@ -774,7 +774,13 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 								new SubqueryExpression({
 									type: 'select',
 									from: 'categories',
-									where: some(users.posts, (p) => eq(p.id!, 1)),
+									where: some(
+										/* Keep the runtime relation path in this test. */ Reflect.get(
+											users,
+											'posts',
+										),
+										(p) => eq(p.id!, 1),
+									),
 								}),
 							),
 						}),
@@ -792,7 +798,13 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 						new SubqueryExpression({
 							type: 'select',
 							from: 'users',
-							where: every(users.posts, () => and()),
+							where: every(
+								/* Keep the runtime relation path in this test. */ Reflect.get(
+									users,
+									'posts',
+								),
+								() => and(),
+							),
 						}),
 					),
 				),

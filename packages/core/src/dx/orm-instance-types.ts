@@ -32,8 +32,25 @@ import type {
 	RawCteQueryBuilder,
 	RecursiveOptions,
 } from './raw-cte-builder.js';
+import type {
+	InferDB,
+	InferDBInput,
+	Schema,
+	SchemaDefinition,
+} from './schema.js';
+import type {
+	DeclaredRelationsFor,
+	RelatedRows,
+} from './schema-tables-types.js';
 import type { DropIndexOptions, TableDDL } from './table-ddl-types.js';
-import type { ColumnRef, InferTableRow, TableRef } from './table-ref.js';
+import type {
+	ColumnRef,
+	InferTableRow,
+	RelationRef,
+	RelationType,
+	TABLE_META,
+	TableRef,
+} from './table-ref.js';
 import type { ListHierarchyOptions, RelationHints } from './types.js';
 
 /**
@@ -206,19 +223,12 @@ export interface OrmOptionsWithAdapter<DB = unknown>
  * type MyOrm = OrmOf<{ users: { id: 'integer' } }>;  // uses InferDB directly
  * ```
  */
-export type OrmOf<S> = S extends import('./schema.js').Schema<
-	infer T extends import('./schema.js').SchemaDefinition
->
-	? OrmInstance<
-			import('./schema.js').InferDB<T>,
-			import('./schema.js').InferDBInput<T>
-		>
-	: S extends import('./schema.js').SchemaDefinition
-		? OrmInstance<
-				import('./schema.js').InferDB<S>,
-				import('./schema.js').InferDBInput<S>
-			>
-		: never;
+export type OrmOf<S> =
+	S extends Schema<infer T>
+		? OrmInstance<InferDB<T>, InferDBInput<T>, T>
+		: S extends SchemaDefinition
+			? OrmInstance<InferDB<S>, InferDBInput<S>, S>
+			: never;
 
 /**
  * Convert a row type `{ col: Type }` to column refs `{ col: ColumnRef<Table, 'col', Type> }`
@@ -246,12 +256,13 @@ type RowToColumnRefs<TTable extends string, TRow, TInputRow> = {
 	>;
 };
 
-type InputRowForRef<TTable, Inputs> =
-	TTable extends TableRef<infer Name, infer _Columns, infer _Relations>
-		? Name extends keyof Inputs
-			? Inputs[Name]
-			: InferTableRow<TTable>
-		: never;
+type InputRowForRef<TTable, Inputs> = TTable extends {
+	readonly [TABLE_META]: infer Name;
+}
+	? Name extends keyof Inputs
+		? Inputs[Name]
+		: InferTableRow<TTable>
+	: never;
 
 type InputFor<DB, Inputs, K extends keyof DB> = K extends keyof Inputs
 	? Inputs[K]
@@ -297,7 +308,52 @@ export interface RawSqlStatement<T> {
 	execute(): Promise<void>;
 }
 
-export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
+type OrmRelationRef<
+	DB,
+	Inputs,
+	Target extends string,
+	Kind extends RelationType,
+> = Target extends keyof DB
+	? RelationRef<
+			Target,
+			RelatedRows<DB[Target], Kind>,
+			Kind,
+			DB[Target] extends Record<string, unknown>
+				? DB[Target]
+				: Record<never, never>,
+			Readonly<
+				Omit<
+					RowToColumnRefs<Target, DB[Target], InputFor<DB, Inputs, Target>>,
+					'_type' | '*'
+				>
+			>
+		>
+	: never;
+
+type OrmTableRelations<
+	DB,
+	Inputs,
+	Table extends string,
+	TSchema extends SchemaDefinition,
+> = {
+	[Relation in DeclaredRelationsFor<
+		Table,
+		TSchema
+	> as Relation['name']]: OrmRelationRef<
+		DB,
+		Inputs,
+		Relation['target'],
+		Relation['kind']
+	>;
+};
+
+type WithTableDDL<Table> = Omit<Table, keyof TableDDL> & TableDDL;
+
+export interface OrmInstance<
+	DB = Record<string, unknown>,
+	Inputs = DB,
+	TSchema extends SchemaDefinition | undefined = undefined,
+> {
 	/**
 	 * Type-safe table references for query building.
 	 *
@@ -319,21 +375,21 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	 * @since DX-040-SURFACE
 	 */
 	readonly tables: {
-		// TRelations is `any` because `DB` only encodes row types, not schema relations.
-		// To compute proper RelationRef types, the full schema definition would be needed.
-		// TODO(FIND-030): Thread a TSchema generic through OrmInstance to replace `any`
-		// with `RowToRelationRefs<K, DB, TSchema>` once the schema-tables-types
-		// infrastructure is wired through createOrm().
-		// The `& TableDDL` intersection reflects the runtime augmentation done by
-		// wrapTablesProxyWithDDL (Object.assign(tableRef, ddl)) — the query-building
-		// TableRef and the DDL runtime helpers coexist on the same object.
-		[K in keyof DB & string]: TableRef<
-			K,
-			RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
-			// biome-ignore lint/suspicious/noExplicitAny: TRelations is unavailable without schema-level information.
-			any
-		> &
-			TableDDL;
+		[K in keyof DB & string]: TSchema extends SchemaDefinition
+			? WithTableDDL<
+					TableRef<
+						K,
+						RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
+						OrmTableRelations<DB, Inputs, K, TSchema>
+					>
+				>
+			: TableRef<
+					K,
+					RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
+					// biome-ignore lint/suspicious/noExplicitAny: Model-only ORMs retain the untyped relation map.
+					any
+				> &
+					TableDDL;
 	};
 
 	/**
@@ -551,9 +607,9 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	 * // SQL: SELECT * FROM "blog"."users"
 	 * ```
 	 */
-	withSchema(schemaName: string): OrmInstance<DB, Inputs>;
+	withSchema(schemaName: string): OrmInstance<DB, Inputs, TSchema>;
 	/** Return a view whose reads omit schema default filters. */
-	withoutDefaultFilters(): OrmInstance<DB, Inputs>;
+	withoutDefaultFilters(): OrmInstance<DB, Inputs, TSchema>;
 
 	// =========================================================================
 	// Hierarchy List Methods (DX-022)
@@ -672,7 +728,7 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	 * ```
 	 */
 	transaction<T>(
-		fn: (tx: OrmInstance<DB, Inputs>) => Promise<T>,
+		fn: (tx: OrmInstance<DB, Inputs, TSchema>) => Promise<T>,
 		options?: TransactionOptions,
 	): Promise<T>;
 
@@ -686,7 +742,7 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	 * @returns Promise resolving to the callback's return value
 	 */
 	withPinnedConnection<T>(
-		fn: (pinned: OrmInstance<DB, Inputs>) => Promise<T>,
+		fn: (pinned: OrmInstance<DB, Inputs, TSchema>) => Promise<T>,
 		options?: PinnedConnectionOptions,
 	): Promise<T>;
 

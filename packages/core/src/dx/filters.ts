@@ -690,8 +690,34 @@ export function rawNotExists(sq: SubqueryArgument): WhereRawNotExistsIntent {
 type AnyRelationRef = RelationRef<
 	string,
 	unknown,
-	'belongsTo' | 'hasMany' | 'hasOne'
+	'belongsTo' | 'hasMany' | 'hasOne',
+	Record<never, never>
 >;
+
+type ToManyRelationRef = RelationRef<
+	string,
+	unknown[],
+	'hasMany',
+	Record<never, never>
+>;
+
+// Re-rooting retains the relation metadata and target columns. Model-only
+// table maps expose dynamic refs, whose callbacks still receive ColumnRefs.
+type QuantifierRelation<Relation extends ToManyRelationRef> = 0 extends 1 &
+	Relation
+	? RelationRef<string, unknown[], 'hasMany'>
+	: Relation extends ToManyRelationRef
+		? Pick<
+				Relation,
+				| keyof ToManyRelationRef
+				| Extract<
+						keyof Relation,
+						[Relation['*']] extends [never]
+							? keyof Relation['_type'][number]
+							: keyof Relation['*']['_columns']
+				  >
+			>
+		: never;
 
 /**
  * Get the relation a quantifier traverses: the RelationRef's relation path from
@@ -716,11 +742,14 @@ function getRelationName(rel: AnyRelationRef): string {
  * path. A hand-built RelationRef without the accessor is passed unchanged.
  * @internal
  */
-function rerootRelation<T extends AnyRelationRef>(rel: T, scope: object): T {
+function rerootRelation<T extends ToManyRelationRef>(
+	rel: T,
+	scope: object,
+): QuantifierRelation<T> {
 	const reroot = (rel as { readonly [RELATION_REROOT]?: (s: object) => T })[
 		RELATION_REROOT
 	];
-	return reroot === undefined ? rel : reroot(scope);
+	return (reroot === undefined ? rel : reroot(scope)) as QuantifierRelation<T>;
 }
 
 /**
@@ -731,10 +760,10 @@ function rerootRelation<T extends AnyRelationRef>(rel: T, scope: object): T {
  * `pathRef` with its table (`pathTable`), and a relation from an enclosing
  * callback carries that callback's token.
  */
-function quantify<TTarget extends string, TTargetType>(
+function quantify<Relation extends ToManyRelationRef>(
 	mode: 'every' | 'some' | 'none',
-	relation: RelationRef<TTarget, TTargetType[], 'hasMany'>,
-	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
+	relation: Relation,
+	filter: (rel: QuantifierRelation<NoInfer<Relation>>) => WhereIntent,
 ): WhereRelationFilterIntent {
 	const relationName = getRelationName(relation);
 	const scope = {};
@@ -783,6 +812,7 @@ function scoped<T extends object>(intent: T, field: unknown): T {
  *
  * @example
  * ```typescript
+ * // The post's author FK declares inverse: { name: 'posts', many: true }.
  * // Find users where ALL their posts are published
  * orm.from(users)
  *   .where(every(users.posts, p => eq(p.published, true)))
@@ -792,9 +822,9 @@ function scoped<T extends object>(intent: T, field: unknown): T {
  * // )
  * ```
  */
-export function every<TTarget extends string, TTargetType>(
-	relation: RelationRef<TTarget, TTargetType[], 'hasMany'>,
-	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
+export function every<Relation extends ToManyRelationRef>(
+	relation: Relation,
+	filter: (rel: QuantifierRelation<NoInfer<Relation>>) => WhereIntent,
 ): WhereRelationFilterIntent {
 	return quantify('every', relation, filter);
 }
@@ -810,6 +840,7 @@ export function every<TTarget extends string, TTargetType>(
  *
  * @example
  * ```typescript
+ * // The post's author FK declares inverse: { name: 'posts', many: true }.
  * // Find users with no flagged posts
  * orm.from(users)
  *   .where(none(users.posts, p => eq(p.flagged, true)))
@@ -819,9 +850,9 @@ export function every<TTarget extends string, TTargetType>(
  * // )
  * ```
  */
-export function none<TTarget extends string, TTargetType>(
-	relation: RelationRef<TTarget, TTargetType[], 'hasMany'>,
-	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
+export function none<Relation extends ToManyRelationRef>(
+	relation: Relation,
+	filter: (rel: QuantifierRelation<NoInfer<Relation>>) => WhereIntent,
 ): WhereRelationFilterIntent {
 	return quantify('none', relation, filter);
 }
@@ -837,6 +868,7 @@ export function none<TTarget extends string, TTargetType>(
  *
  * @example
  * ```typescript
+ * // The post's author FK declares inverse: { name: 'posts', many: true }.
  * // Find users with at least one published post
  * orm.from(users)
  *   .where(some(users.posts, p => eq(p.published, true)))
@@ -846,9 +878,9 @@ export function none<TTarget extends string, TTargetType>(
  * // )
  * ```
  */
-export function some<TTarget extends string, TTargetType>(
-	relation: RelationRef<TTarget, TTargetType[], 'hasMany'>,
-	filter: (rel: RelationRef<TTarget, TTargetType[], 'hasMany'>) => WhereIntent,
+export function some<Relation extends ToManyRelationRef>(
+	relation: Relation,
+	filter: (rel: QuantifierRelation<NoInfer<Relation>>) => WhereIntent,
 ): WhereRelationFilterIntent {
 	return quantify('some', relation, filter);
 }

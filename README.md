@@ -141,16 +141,15 @@ See the [Getting Started guide](https://oorabona.github.io/db-semantic-planner/g
 **Semantic Planning** — The planner chooses relation filters by cardinality and include strategies by query shape and dialect capabilities. No configuration required.
 
 ```typescript
-import { Pool } from 'pg';
+// doctest: typecheck
 import { schema, ref, createOrm, eq, some } from '@dbsp/core';
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
 const __db = schema({
   users: { id: 'integer', name: 'string' },
-  posts: { id: 'integer', userId: ref('users'), published: 'boolean' },
+  posts: { id: 'integer', userId: ref('users', { inverse: { name: 'posts', many: true } }), published: 'boolean' },
 } as const);
-const __pool = new Pool({ connectionString: process.env.DATABASE_URL });
-const __orm = createOrm({ schema: __db, adapter: createPgAdapter(__pool) });
+const __orm = createOrm({ schema: __db, adapter: createPgCompileOnlyAdapter() });
 
 // Find users with at least one published post
 __orm.select('users')

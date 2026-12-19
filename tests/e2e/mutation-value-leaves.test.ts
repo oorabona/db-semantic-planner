@@ -12848,7 +12848,7 @@ describe('matchInput', () => {
 			const application = authored(`${scope}.bytea`);
 			const write = (
 				mode: 'insert' | 'upsert',
-				db: typeof withProvenance,
+				db: Pick<typeof withProvenance, 'insert' | 'upsert'>,
 				table: 'binary_native' | 'binary_application',
 				k: string,
 				v: string | ReturnType<typeof param>,
@@ -20594,11 +20594,17 @@ copied | select id`;
 				.where(
 					and(
 						eq('id', 1),
-						some(db.tables.users.writings, (writing) => {
-							if (!writing.uid)
-								throw new Error('Expected the posts.uid fixture column');
-							return eq(writing.uid, 1);
-						}),
+						some(
+							/* Keep the runtime relation path in this test. */ Reflect.get(
+								db.tables.users,
+								'writings',
+							),
+							(writing) => {
+								if (!writing.uid)
+									throw new Error('Expected the posts.uid fixture column');
+								return eq(writing.uid, 1);
+							},
+						),
 					),
 				)
 				.asExpr('matched');

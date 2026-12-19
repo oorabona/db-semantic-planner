@@ -9,6 +9,17 @@
  */
 
 import { describe, expect, expectTypeOf, it } from 'vitest';
+import { eq, every, gt, like, none, some } from './filters.js';
+import type { SimplifiedOrmOptions } from './orm.js';
+import { createOrm } from './orm.js';
+import type { OrmInstance, OrmOf } from './orm-instance-types.js';
+import type {
+	InferDB,
+	InferDBInput,
+	InferredRangeValue,
+	JsonValue,
+} from './schema.js';
+import { manyToMany, ref, schema } from './schema.js';
 import {
 	type AliasedColumn,
 	type AllColumns,
@@ -29,6 +40,606 @@ import {
 	type TableRef,
 } from './table-ref.js';
 import { createColumnRef } from './table-ref-factory.js';
+import { createMockAdapter } from './test-utils.js';
+
+describe('declared relations on table maps', () => {
+	const adapter = createMockAdapter();
+	const createSchema = () =>
+		schema(
+			{
+				users: {
+					id: 'integer',
+					indexes: 'text',
+					'*': 'text',
+					details: 'jsonb',
+					tenure: 'int4range',
+				},
+				posts: {
+					id: 'integer',
+					authorId: ref('users', {
+						as: 'author',
+						inverse: { name: 'authored', many: true },
+					}),
+					owner: ref('owners'),
+					score: 'decimal',
+					_type: 'text',
+				},
+				owners: { id: 'integer' },
+				profiles: {
+					id: 'integer',
+					userId: ref('users', {
+						unique: true,
+						inverse: { name: 'profile', many: false },
+					}),
+				},
+				edits: {
+					id: 'integer',
+					reviewerId: ref('users', { inverse: 'reviewed' }),
+				},
+				archives: { id: 'integer', ownerId: 'integer' },
+				tags: { id: 'integer' },
+				postTags: { postId: ref('posts'), tagId: ref('tags') },
+			},
+			{
+				archives: {
+					foreignKeys: [
+						ref('users', {
+							name: 'archive_owner_fk',
+							columns: ['ownerId'],
+							as: 'archiveOwner',
+							inverse: 'archivesOwned',
+						}),
+					],
+				},
+			},
+			{
+				relations: {
+					posts: {
+						linkedTags: manyToMany('tags', {
+							through: 'postTags',
+							sourceForeignKey: ['postId'],
+							targetForeignKey: ['tagId'],
+							inverse: 'taggedPosts',
+						}),
+					},
+				},
+			},
+		);
+
+	it('types the authored relations and leaves other navigation off both maps', () => {
+		const db = createSchema();
+		const orm = createOrm({ schema: db, adapter });
+		const suppressed = createOrm({
+			schema: db,
+			adapter,
+			suppressDxWarnings: true,
+		});
+		type CoreTables = typeof db.tables;
+		type OrmTables = typeof orm.tables;
+		expectTypeOf<
+			Extract<
+				'reviewed' | 'archivesOwned' | 'detials',
+				keyof CoreTables['users']
+			>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<
+				'reviewed' | 'archivesOwned' | 'detials',
+				keyof OrmTables['users']
+			>
+		>().toBeNever();
+		expectTypeOf<Extract<'reviewer', keyof CoreTables['edits']>>().toBeNever();
+		expectTypeOf<Extract<'reviewer', keyof OrmTables['edits']>>().toBeNever();
+		expectTypeOf<
+			Extract<'owner_posts', keyof CoreTables['owners']>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'owner_posts', keyof OrmTables['owners']>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'users' | 'linkedTags', keyof CoreTables['posts']>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'users' | 'linkedTags', keyof OrmTables['posts']>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'archiveOwner', keyof CoreTables['archives']>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'archiveOwner', keyof OrmTables['archives']>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'taggedPosts', keyof CoreTables['tags']>
+		>().toBeNever();
+		expectTypeOf<Extract<'taggedPosts', keyof OrmTables['tags']>>().toBeNever();
+		expectTypeOf<Extract<'post', keyof CoreTables['postTags']>>().toBeNever();
+		expectTypeOf<Extract<'post', keyof OrmTables['postTags']>>().toBeNever();
+		expectTypeOf<
+			CoreTables['users']['profile'][typeof RELATION_META]
+		>().toEqualTypeOf<{ target: 'profiles'; type: 'hasOne' }>();
+		expectTypeOf<
+			OrmTables['users']['profile'][typeof RELATION_META]
+		>().toEqualTypeOf<{ target: 'profiles'; type: 'hasOne' }>();
+		for (const tables of [db.tables, orm.tables, suppressed.tables]) {
+			expect(tables.posts.author[RELATION_META]).toEqual({
+				target: 'users',
+				type: 'belongsTo',
+			});
+			expect(tables.users.authored[RELATION_META]).toEqual({
+				target: 'posts',
+				type: 'hasMany',
+			});
+			expect(tables.users.profile[RELATION_META]).toEqual({
+				target: 'profiles',
+				type: 'hasOne',
+			});
+			expectTypeOf<
+				(typeof tables.posts.author)[typeof RELATION_META]
+			>().toEqualTypeOf<{ target: 'users'; type: 'belongsTo' }>();
+			expectTypeOf<
+				(typeof tables.users.authored)[typeof RELATION_META]
+			>().toEqualTypeOf<{ target: 'posts'; type: 'hasMany' }>();
+			expectTypeOf<
+				(typeof tables.posts.owner)[typeof BRAND]
+			>().toEqualTypeOf<'ColumnRef'>();
+		}
+	});
+
+	it('carries exact column references into quantifiers on declared collections', () => {
+		const db = createSchema();
+		const orm = createOrm({ schema: db, adapter });
+		const { authored, profile } = orm.tables.users;
+		const { author } = orm.tables.posts;
+		void (() => {
+			// @ts-expect-error the ORM relation column is read-only
+			authored.score = orm.tables.posts.score;
+			// @ts-expect-error a singleton relation is not a collection
+			some(profile, (row) => eq(row.id, 9));
+			// @ts-expect-error a singleton relation is not a collection
+			every(profile, (row) => eq(row.id, 9));
+			// @ts-expect-error a singleton relation is not a collection
+			none(profile, (row) => eq(row.id, 9));
+			// @ts-expect-error a forward relation is not a collection
+			some(author, (row) => eq(row.id, 9));
+			// @ts-expect-error a forward relation is not a collection
+			every(author, (row) => eq(row.id, 9));
+			// @ts-expect-error a forward relation is not a collection
+			none(author, (row) => eq(row.id, 9));
+		});
+		const filter = (posts: typeof authored) => {
+			void (() => {
+				// @ts-expect-error a numeric SQL column is not a text column
+				void like(posts.score, '3%');
+			});
+			return gt(posts.score, 3);
+		};
+		some(authored, (posts) => {
+			expectTypeOf<typeof posts.score>().toEqualTypeOf<
+				ColumnRef<'posts', 'score', string, number>
+			>();
+			void (() => {
+				// @ts-expect-error 'scroe' is not a target column
+				void posts.scroe;
+				// @ts-expect-error some callback columns are read-only
+				posts.score = orm.tables.posts.score;
+			});
+			return filter(posts);
+		});
+		every(authored, (posts) => {
+			expectTypeOf<typeof posts.score>().toEqualTypeOf<
+				ColumnRef<'posts', 'score', string, number>
+			>();
+			void (() => {
+				// @ts-expect-error 'scroe' is not a target column
+				void posts.scroe;
+				// @ts-expect-error every callback columns are read-only
+				posts.score = orm.tables.posts.score;
+			});
+			return filter(posts);
+		});
+		none(authored, (posts) => {
+			expectTypeOf<typeof posts.score>().toEqualTypeOf<
+				ColumnRef<'posts', 'score', string, number>
+			>();
+			void (() => {
+				// @ts-expect-error 'scroe' is not a target column
+				void posts.scroe;
+				// @ts-expect-error none callback columns are read-only
+				posts.score = orm.tables.posts.score;
+			});
+			return filter(posts);
+		});
+	});
+
+	it('types quantifier callbacks from the recreated relation and its legacy column surface', () => {
+		const db = createSchema();
+		const orm = createOrm({ schema: db, adapter });
+		const modelOnly = createOrm<typeof db.definition>({
+			model: db.model,
+			adapter,
+		});
+		const checkAddedProperty = () => {
+			const extended = Object.assign(orm.tables.users.authored, { note: 'ok' });
+			some(extended, (row) => {
+				// @ts-expect-error the recreated ref does not carry authored object properties
+				void row.note;
+				return gt(row.score, 3);
+			});
+			every(extended, (row) => {
+				// @ts-expect-error the recreated ref does not carry authored object properties
+				void row.note;
+				return gt(row.score, 3);
+			});
+			none(extended, (row) => {
+				// @ts-expect-error the recreated ref does not carry authored object properties
+				void row.note;
+				return gt(row.score, 3);
+			});
+		};
+		const checkModelOnly = () => {
+			const relation = modelOnly.tables.users.authored;
+			some(relation, (row) => {
+				expectTypeOf<typeof row.id>().toEqualTypeOf<
+					ColumnRef<string, string, unknown> | undefined
+				>();
+				// @ts-expect-error a legacy callback column is still a ColumnRef
+				void row.id?.();
+				return eq('id', 1);
+			});
+			every(relation, (row) => {
+				expectTypeOf<typeof row.id>().toEqualTypeOf<
+					ColumnRef<string, string, unknown> | undefined
+				>();
+				// @ts-expect-error a legacy callback column is still a ColumnRef
+				void row.id?.();
+				return eq('id', 1);
+			});
+			none(relation, (row) => {
+				expectTypeOf<typeof row.id>().toEqualTypeOf<
+					ColumnRef<string, string, unknown> | undefined
+				>();
+				// @ts-expect-error a legacy callback column is still a ColumnRef
+				void row.id?.();
+				return eq('id', 1);
+			});
+		};
+		const checkOmissible = (
+			options: SimplifiedOrmOptions<typeof db.definition>,
+		) =>
+			some(createOrm(options).tables.users.authored, (row) => {
+				expectTypeOf<typeof row.id>().toEqualTypeOf<
+					ColumnRef<string, string, unknown> | undefined
+				>();
+				// @ts-expect-error an omissible schema retains legacy callback column types
+				void row.id?.();
+				return eq('id', 1);
+			});
+		void checkAddedProperty;
+		void checkModelOnly;
+		void checkOmissible;
+	});
+
+	it('keeps target columns in a Core callback when the target has a physical star column', () => {
+		const db = schema({
+			users: { id: 'integer' },
+			posts: {
+				id: 'integer',
+				'*': 'text',
+				authorId: ref('users', { inverse: { name: 'authored', many: true } }),
+			},
+		});
+		const { authored } = db.tables.users;
+		some(authored, (row) => eq(row.id, 1));
+		every(authored, (row) => eq(row.id, 1));
+		none(authored, (row) => eq(row.id, 1));
+	});
+
+	it('requires proven inverse cardinality even if the option came from an untyped value', () => {
+		const db = schema({
+			users: { id: 'integer' },
+			profiles: {
+				id: 'integer',
+				userId: ref('users', {
+					unique: true,
+					inverse: { name: 'profile', many: JSON.parse('false') },
+				}),
+			},
+		});
+		const orm = createOrm({ schema: db, adapter });
+		expectTypeOf<
+			Extract<'profile', keyof typeof db.tables.users>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<'profile', keyof typeof orm.tables.users>
+		>().toBeNever();
+		for (const tables of [db.tables, orm.tables]) {
+			// The runtime relation remains available by its dynamic name.
+			expect(Reflect.get(tables.users, 'profile')[RELATION_META]).toEqual({
+				target: 'profiles',
+				type: 'hasOne',
+			});
+		}
+	});
+
+	it('preserves the ORM row, wildcard, helper and schema views', () => {
+		const db = createSchema();
+		const orm = createOrm({ schema: db, adapter });
+		const fromUser = orm.from(orm.tables.users);
+		type Row = Awaited<ReturnType<typeof fromUser.all>>[number];
+		expectTypeOf<Row['indexes']>().toEqualTypeOf<string>();
+		expectTypeOf<Row['*']>().toEqualTypeOf<string>();
+		expectTypeOf<Row['details']>().toEqualTypeOf<JsonValue>();
+		expectTypeOf<Row['tenure']>().toEqualTypeOf<InferredRangeValue<number>>();
+		expectTypeOf<
+			ReturnType<typeof orm.tables.users.indexes.list>
+		>().not.toBeAny();
+		expectTypeOf<
+			(typeof db.tables.users.indexes)[typeof BRAND]
+		>().toEqualTypeOf<'ColumnRef'>();
+		expectTypeOf<
+			(typeof db.tables.users)['*'][typeof BRAND]
+		>().toEqualTypeOf<'AllColumns'>();
+		expectTypeOf<
+			(typeof orm.tables.users)['*'][typeof BRAND]
+		>().toEqualTypeOf<'AllColumns'>();
+		expectTypeOf<
+			(typeof db.tables.users)['*'][typeof TABLE_META]
+		>().toEqualTypeOf<'users'>();
+		expectTypeOf<
+			(typeof orm.tables.users)['*'][typeof TABLE_META]
+		>().toEqualTypeOf<'users'>();
+		expectTypeOf<
+			(typeof db.tables.users.authored)['*'][typeof TABLE_META]
+		>().toEqualTypeOf<'posts'>();
+		expectTypeOf<
+			(typeof db.tables.users.authored)['*']['_columns']
+		>().toEqualTypeOf<InferDB<typeof db.definition>['posts']>();
+		expectTypeOf<
+			InferTableRow<typeof db.tables.users>['*']
+		>().toEqualTypeOf<string>();
+		expectTypeOf<typeof orm.tables.users.profile._type>().toEqualTypeOf<
+			InferDB<typeof db.definition>['profiles'] | null
+		>();
+		void (() => {
+			// @ts-expect-error the helper hides the table's column ref
+			void orm.tables.users.indexes.as('indexes');
+			const check = (view: OrmOf<typeof db>) => {
+				expectTypeOf<typeof view.tables.users.authored.score>().toEqualTypeOf<
+					ColumnRef<'posts', 'score', string, number>
+				>();
+			};
+			const byDefinition: OrmOf<typeof db.definition> = orm;
+			const bySchema: OrmOf<typeof db> = byDefinition;
+			expectTypeOf<typeof byDefinition.tables>().toEqualTypeOf<
+				typeof bySchema.tables
+			>();
+			check(bySchema);
+			const scoped = orm.withSchema('customer');
+			const unfiltered = orm.withoutDefaultFilters();
+			expectTypeOf<typeof scoped.tables>().toEqualTypeOf<typeof orm.tables>();
+			expectTypeOf<typeof unfiltered.tables>().toEqualTypeOf<
+				typeof orm.tables
+			>();
+			void orm.transaction(async (tx) => {
+				expectTypeOf<typeof tx.tables>().toEqualTypeOf<typeof orm.tables>();
+			});
+			void orm.withPinnedConnection(async (pinned) => {
+				expectTypeOf<typeof pinned.tables>().toEqualTypeOf<typeof orm.tables>();
+			});
+			// @ts-expect-error the relation owns its _type member
+			void orm.tables.users.authored._type.as('alias');
+			// @ts-expect-error ORM relation targets do not expose chained relation keys
+			void orm.tables.users.authored.author;
+			const simpleDb = schema({
+				posts: { id: 'integer', ownerId: ref('users', { as: 'owner' }) },
+				users: { id: 'integer' },
+			});
+			const erased: OrmInstance<
+				InferDB<typeof simpleDb.definition>,
+				InferDBInput<typeof simpleDb.definition>
+			> = createOrm({ schema: simpleDb, adapter });
+			void erased.transaction(async (tx) => tx.tables.posts.id);
+			void erased.withPinnedConnection(
+				async (pinned) => pinned.tables.posts.id,
+			);
+		});
+	});
+
+	it('keeps the existing table types when the schema is omissible', () => {
+		const db = createSchema();
+		const modelOrm = createOrm({ model: db.model, adapter });
+		expectTypeOf<typeof modelOrm.tables>().toEqualTypeOf<
+			OrmInstance<
+				InferDB<import('./schema.js').SchemaDefinition>,
+				InferDBInput<import('./schema.js').SchemaDefinition>
+			>['tables']
+		>();
+		const check = (
+			options: SimplifiedOrmOptions<typeof db.definition>,
+			optional: typeof db | undefined,
+		) => {
+			const omissible = createOrm(options);
+			expectTypeOf<typeof omissible.tables>().toEqualTypeOf<
+				OrmInstance<
+					InferDB<typeof db.definition>,
+					InferDBInput<typeof db.definition>
+				>['tables']
+			>();
+			// @ts-expect-error an explicit undefined value requires omission instead
+			void createOrm({ schema: optional, adapter });
+		};
+		void check;
+	});
+
+	it('offers a name only if every possible declaration gives it', () => {
+		const check = (
+			flag: boolean,
+			name: string,
+			finite: 'first' | 'second',
+			many: boolean,
+			target: 'users' | 'groups',
+		) => {
+			const symbol = Symbol('column');
+			const db = schema({
+				users: { id: 'integer' },
+				groups: { id: 'integer' },
+				conditional: {
+					ownerId: flag ? ref('users', { as: 'writer' }) : 'integer',
+				},
+				agreed: {
+					ownerId: flag
+						? ref('users', {
+								as: 'writer',
+								inverse: { name: 'agreedPosts', many: true },
+								nullable: false,
+							})
+						: ref('users', {
+								as: 'writer',
+								inverse: { name: 'agreedPosts', many: true },
+								nullable: true,
+							}),
+				},
+				noOptions: {
+					ownerId: ref('users', flag ? { as: 'maybeWriter' } : undefined),
+				},
+				wide: {
+					ownerId: ref('users', {
+						as: name,
+						inverse: { name: 'widePosts', many: true },
+					}),
+				},
+				named: {
+					ownerId: ref('users', {
+						as: 'realOwner',
+						inverse: { name, many: true },
+					}),
+				},
+				finite: { ownerId: ref('users', { as: finite }) },
+				cardinality: {
+					ownerId: ref('users', {
+						as: 'realOwner',
+						inverse: { name: 'cardinalityRecords', many },
+					}),
+				},
+				unknownTarget: {
+					ownerId: ref(target, {
+						as: 'realOwner',
+						inverse: { name: 'ambiguous', many: true },
+					}),
+				},
+				oddKeys: {
+					id: 'integer',
+					[symbol]: ref('users', {
+						as: 'symbolAlias',
+						inverse: { name: 'symbolRecords', many: true },
+					}),
+					4: ref('groups', {
+						as: 'numberAlias',
+						inverse: { name: 'numberRecords', many: true },
+					}),
+				},
+			});
+			const orm = createOrm({ schema: db, adapter });
+			type Unproved = {
+				conditional: 'writer';
+				noOptions: 'maybeWriter';
+				wide: 'writer';
+				users: 'named' | 'cardinalityRecords' | 'ambiguous' | 'symbolRecords';
+				groups: 'ambiguous' | 'numberRecords';
+				finite: 'first' | 'second';
+				unknownTarget: 'realOwner';
+				oddKeys: 'symbolAlias' | 'numberAlias';
+			};
+			type Exposed<Tables extends Record<keyof Unproved, object>> = {
+				[Table in keyof Unproved]: Extract<
+					Unproved[Table],
+					keyof Tables[Table]
+				>;
+			}[keyof Unproved];
+			expectTypeOf<Exposed<typeof db.tables>>().toBeNever();
+			expectTypeOf<Exposed<typeof orm.tables>>().toBeNever();
+			for (const tables of [db.tables, orm.tables]) {
+				expectTypeOf<
+					(typeof tables.agreed.writer)[typeof RELATION_META]
+				>().toEqualTypeOf<{ target: 'users'; type: 'belongsTo' }>();
+				expectTypeOf<
+					(typeof tables.users.agreedPosts)[typeof RELATION_META]
+				>().toEqualTypeOf<{ target: 'agreed'; type: 'hasMany' }>();
+				expectTypeOf<
+					(typeof tables.users.widePosts)[typeof RELATION_META]
+				>().toEqualTypeOf<{ target: 'wide'; type: 'hasMany' }>();
+				expectTypeOf<
+					(typeof tables.named.realOwner)[typeof RELATION_META]
+				>().toEqualTypeOf<{ target: 'users'; type: 'belongsTo' }>();
+				expectTypeOf<
+					(typeof tables.cardinality.realOwner)[typeof RELATION_META]
+				>().toEqualTypeOf<{ target: 'users'; type: 'belongsTo' }>();
+			}
+		};
+		void check;
+	});
+
+	it('types named parent and children roles, leaving recursive roles dynamic', () => {
+		const db = schema({
+			nodes: {
+				id: 'integer',
+				parentId: ref('nodes', {
+					roles: {
+						parent: 'manager',
+						children: 'reports',
+						ancestors: 'lineage',
+						descendants: 'progeny',
+					},
+				}),
+			},
+			departments: {
+				id: 'integer',
+				parentId: ref('departments', {
+					roles: { parent: 'parent', children: 'children' },
+				}),
+			},
+		});
+		const orm = createOrm({ schema: db, adapter });
+		type NamedRecursive = 'lineage' | 'progeny';
+		type DefaultRecursive = 'ancestors' | 'descendants';
+		expectTypeOf<
+			Extract<NamedRecursive, keyof typeof db.tables.nodes>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<NamedRecursive, keyof typeof orm.tables.nodes>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<DefaultRecursive, keyof typeof db.tables.departments>
+		>().toBeNever();
+		expectTypeOf<
+			Extract<DefaultRecursive, keyof typeof orm.tables.departments>
+		>().toBeNever();
+		expectTypeOf<
+			(typeof db.tables.nodes.manager)[typeof RELATION_META]
+		>().toEqualTypeOf<{ target: 'nodes'; type: 'belongsTo' }>();
+		expectTypeOf<
+			(typeof orm.tables.nodes.manager)[typeof RELATION_META]
+		>().toEqualTypeOf<{ target: 'nodes'; type: 'belongsTo' }>();
+		expectTypeOf<
+			(typeof db.tables.nodes.reports)[typeof RELATION_META]
+		>().toEqualTypeOf<{ target: 'nodes'; type: 'hasMany' }>();
+		expectTypeOf<
+			(typeof orm.tables.nodes.reports)[typeof RELATION_META]
+		>().toEqualTypeOf<{ target: 'nodes'; type: 'hasMany' }>();
+		expectTypeOf<
+			(typeof db.tables.departments.parent)[typeof RELATION_META]
+		>().toEqualTypeOf<{ target: 'departments'; type: 'belongsTo' }>();
+		expectTypeOf<
+			(typeof orm.tables.departments.parent)[typeof RELATION_META]
+		>().toEqualTypeOf<{ target: 'departments'; type: 'belongsTo' }>();
+		expectTypeOf<
+			(typeof db.tables.departments.children)[typeof RELATION_META]
+		>().toEqualTypeOf<{ target: 'departments'; type: 'hasMany' }>();
+		expectTypeOf<
+			(typeof orm.tables.departments.children)[typeof RELATION_META]
+		>().toEqualTypeOf<{ target: 'departments'; type: 'hasMany' }>();
+	});
+});
 
 // ============================================================================
 // Test fixtures: Mock TableRef for type testing

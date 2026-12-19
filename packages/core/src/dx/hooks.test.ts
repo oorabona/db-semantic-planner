@@ -775,7 +775,7 @@ describe('runOnErrorHooks', () => {
 import type { Adapter, Dump } from '../adapter.js';
 import { plan } from '../planner.js';
 import { createOrm } from './orm.js';
-import type { OrmInstanceInternal } from './orm-instance-types.js';
+import type { OrmInstanceInternal, OrmOf } from './orm-instance-types.js';
 import { ref, schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
 
@@ -2039,7 +2039,7 @@ describe('SC-23: stream beforeQuery wrapped in re-entrancy guard', () => {
 
 		let outerCallCount = 0;
 		// ORM reference captured after creation (closed over in the hook below)
-		let orm: ReturnType<typeof createOrm>;
+		let orm: OrmOf<typeof testSchema>;
 		const hooks = createHookManager().beforeQuery((ctx) => {
 			outerCallCount++;
 			// Intentional re-entrant query — should NOT recurse into hooks
@@ -2135,7 +2135,7 @@ describe('re-entrancy guard per async chain', () => {
 	it('skips hooks for a query issued from inside a hook', async () => {
 		const adapter = createSpyAdapterForHooks([{ id: 1 }]);
 		let runs = 0;
-		let orm: ReturnType<typeof createOrm>;
+		let orm: OrmOf<typeof testSchema>;
 		const hooks = createHookManager().beforeQuery(async (ctx) => {
 			runs++;
 			await sleep(5);
@@ -2174,7 +2174,7 @@ describe('re-entrancy guard per async chain', () => {
 			resolveRendezvous = resolve;
 			rejectRendezvous = reject;
 		});
-		let orm: ReturnType<typeof createOrm>;
+		let orm: OrmOf<typeof testSchema>;
 		const hooks = createHookManager().beforeQuery((ctx) => {
 			runs++;
 			if (runs === 1) {
@@ -2198,7 +2198,7 @@ describe('re-entrancy guard per async chain', () => {
 		addStreamSupport(adapter);
 		let beforeRuns = 0;
 		let errorRuns = 0;
-		let orm: ReturnType<typeof createOrm>;
+		let orm: OrmOf<typeof testSchema>;
 		const hooks = createHookManager()
 			.beforeQuery((ctx) => {
 				beforeRuns++;
@@ -2263,7 +2263,7 @@ describe('re-entrancy guard per async chain', () => {
 	it('shares the guard between ORMs built from one frozen manager', async () => {
 		const run = async (freeze: boolean) => {
 			let runs = 0;
-			let other: ReturnType<typeof createOrm>;
+			let other: OrmOf<typeof testSchema>;
 			let manager = createHookManager().beforeQuery(async (ctx) => {
 				runs++;
 				if (runs === 1) await other.select('users').all();
@@ -2291,8 +2291,8 @@ describe('re-entrancy guard per async chain', () => {
 	it('keeps the stores of the enclosing chain while another store runs', async () => {
 		let runsA = 0;
 		let runsB = 0;
-		let ormA: ReturnType<typeof createOrm>;
-		let ormB: ReturnType<typeof createOrm>;
+		let ormA: OrmOf<typeof testSchema>;
+		let ormB: OrmOf<typeof testSchema>;
 		const hooksA = createHookManager().beforeQuery(async (ctx) => {
 			runsA++;
 			if (runsA === 1) await ormB.select('users').all();

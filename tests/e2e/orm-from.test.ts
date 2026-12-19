@@ -3,11 +3,17 @@ import {
 	createOrm,
 	eq,
 	exists,
+	gt,
 	normalizeSQL,
 	ref,
 	schema,
+	some,
 } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+	RELATION_META,
+	RELATION_PATH,
+} from '../../packages/core/src/dx/symbols.js';
 import {
 	blogModel,
 	blogSchema,
@@ -100,6 +106,122 @@ describe('orm.from() table-ref API', () => {
 		for (const rows of reads) {
 			expect(await rows('team')).toEqual([{ id: 1 }]);
 			expect(await rows('owned_articles')).toEqual([{ id: 3 }]);
+		}
+	});
+
+	it('queries two object inverses by their authored keys and hydrates a singleton', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.people (id integer PRIMARY KEY);
+			CREATE TABLE ${SCHEMA}.items (
+				id integer PRIMARY KEY,
+				left_id integer REFERENCES ${SCHEMA}.people,
+				right_id integer REFERENCES ${SCHEMA}.people,
+				score numeric NOT NULL
+			);
+			CREATE TABLE ${SCHEMA}.profiles (
+				id integer PRIMARY KEY,
+				person_id integer UNIQUE REFERENCES ${SCHEMA}.people,
+				label text NOT NULL
+			);
+			INSERT INTO ${SCHEMA}.people VALUES (1), (2), (3);
+			INSERT INTO ${SCHEMA}.items VALUES (4, 1, 2, 10.5), (5, 3, 1, 0.5);
+			INSERT INTO ${SCHEMA}.profiles VALUES (9, 1, 'visible');
+		`);
+		const db = schema({
+			people: { id: 'integer' },
+			items: {
+				id: 'integer',
+				left_id: ref('people', {
+					as: 'left',
+					inverse: { name: 'left_items', many: true },
+				}),
+				right_id: ref('people', {
+					as: 'right',
+					inverse: { name: 'right_items', many: true },
+				}),
+				score: 'decimal',
+			},
+			profiles: {
+				id: 'integer',
+				person_id: ref('people', {
+					unique: true,
+					inverse: { name: 'profile', many: false },
+				}),
+				label: 'text',
+			},
+		});
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ schema: db, adapter }).withSchema(SCHEMA);
+		const { items, people } = orm.tables;
+		expect(Reflect.get(people.left_items, RELATION_PATH)).toEqual([
+			'left_items',
+		]);
+		expect(Reflect.get(people.right_items, RELATION_PATH)).toEqual([
+			'right_items',
+		]);
+		expect(Reflect.get(items.left, RELATION_PATH)).toEqual(['left']);
+		expect(Reflect.get(items.right, RELATION_PATH)).toEqual(['right']);
+		const readLeftItems = (view: typeof orm) =>
+			view
+				.from(view.tables.people)
+				.where(some(view.tables.people.left_items, (item) => gt(item.score, 5)))
+				.columns(['id'])
+				.all();
+		expect(await readLeftItems(orm)).toEqual([{ id: 1 }]);
+		expect(await orm.transaction(readLeftItems)).toEqual([{ id: 1 }]);
+		expect(await orm.withPinnedConnection(readLeftItems)).toEqual([{ id: 1 }]);
+		expect(
+			await orm
+				.from(people)
+				.where(some(people.right_items, (item) => gt(item.score, 5)))
+				.columns(['id'])
+				.all(),
+		).toEqual([{ id: 2 }]);
+		expect(
+			await orm.from(items).where(eq(items.left.id, 1)).columns(['id']).all(),
+		).toEqual([{ id: 4 }]);
+		expect(
+			await orm.from(items).where(eq(items.right.id, 1)).columns(['id']).all(),
+		).toEqual([{ id: 5 }]);
+		expect(
+			await orm
+				.from(people)
+				.columns(['id'])
+				.where(eq(people.id, 1))
+				.include('profile', {
+					select: { type: 'fields', fields: ['id', 'label'] },
+				})
+				.all(),
+		).toEqual([{ id: 1, profile: { id: 9, label: 'visible' } }]);
+		const legacy = schema({
+			...db.definition,
+			profiles: {
+				...db.definition.profiles,
+				person_id: ref('people', { unique: true, inverse: 'profile' }),
+			},
+		});
+		const legacyOrm = createOrm({ schema: legacy, adapter }).withSchema(SCHEMA);
+		expect(
+			await legacyOrm
+				.select('people')
+				.columns(['id'])
+				.where(eq('id', 1))
+				.include('profile', {
+					select: { type: 'fields', fields: ['id', 'label'] },
+				})
+				.all(),
+		).toEqual([{ id: 1, profile: { id: 9, label: 'visible' } }]);
+		for (const tables of [db.tables, orm.tables]) {
+			expect(
+				/* A derived relation is reachable at runtime. */ Reflect.get(
+					tables.profiles,
+					'person',
+				)?.[RELATION_META],
+			).toEqual({
+				target: 'people',
+				type: 'belongsTo',
+			});
 		}
 	});
 

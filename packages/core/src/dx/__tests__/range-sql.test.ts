@@ -727,7 +727,10 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 			score: 'integer',
 			period: { type: 'daterange' },
 			span: { type: 'int4range' },
-			user_id: ref('users', { as: 'author' }),
+			user_id: ref('users', {
+				as: 'author',
+				inverse: { name: 'posts', many: true },
+			}),
 		},
 	});
 	const d6 = createOrm({

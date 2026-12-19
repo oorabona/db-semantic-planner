@@ -4877,13 +4877,19 @@ describe('typed function intent arguments (#1116)', () => {
 				.select('users')
 				.columns(['id'])
 				.where(
-					some(T.users.posts, (p) =>
-						tf('coalesce', [
-							issueValue(
-								caseWhen(eq(p.title!, 'x'), literal(1)).else(literal(0)).intent,
-								NQL_EXPRESSION_IDENTITY,
-							),
-						]).eq(1),
+					some(
+						/* Keep the runtime relation path in this test. */ Reflect.get(
+							T.users,
+							'posts',
+						),
+						(p) =>
+							tf('coalesce', [
+								issueValue(
+									caseWhen(eq(p.title!, 'x'), literal(1)).else(literal(0))
+										.intent,
+									NQL_EXPRESSION_IDENTITY,
+								),
+							]).eq(1),
 					),
 				)
 				.dump(),

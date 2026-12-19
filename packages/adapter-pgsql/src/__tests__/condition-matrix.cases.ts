@@ -187,7 +187,15 @@ function makePositions(
 			run: (c: WhereIntent) =>
 				orm
 					.select('users')
-					.where({ some, every, none }[name](orm.tables.users.posts, () => c))
+					.where(
+						{ some, every, none }[name](
+							/* Keep the runtime relation path in this test. */ Reflect.get(
+								orm.tables.users,
+								'posts',
+							),
+							() => c,
+						),
+					)
 					.dump(),
 		})),
 		{
@@ -449,8 +457,14 @@ function predicates(
 	const child = p.table === 'posts' ? 'comments' : 'posts';
 	const relation =
 		p.table === 'posts'
-			? matrixOrm.tables.posts.comments
-			: matrixOrm.tables.users.posts;
+			? /* Keep the runtime relation path in this test. */ Reflect.get(
+					matrixOrm.tables.posts,
+					'comments',
+				)
+			: /* Keep the runtime relation path in this test. */ Reflect.get(
+					matrixOrm.tables.users,
+					'posts',
+				);
 	const inner = subquery('posts').select('id').where(eq('score', 53));
 	const ordered = {
 		...subquery('posts')

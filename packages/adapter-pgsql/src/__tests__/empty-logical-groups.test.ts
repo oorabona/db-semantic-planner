@@ -84,7 +84,15 @@ for (const [name, helper] of [
 		add(`${name} ${constant}`, () =>
 			orm
 				.select('users')
-				.where(helper(orm.tables.users.posts, () => condition))
+				.where(
+					helper(
+						/* Keep the runtime relation path in this test. */ Reflect.get(
+							orm.tables.users,
+							'posts',
+						),
+						() => condition,
+					),
+				)
 				.dump(),
 		);
 add('include join', () => {

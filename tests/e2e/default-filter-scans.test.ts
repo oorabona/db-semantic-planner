@@ -753,7 +753,13 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 					new SubqueryExpression({
 						type: 'select',
 						from: 'categories',
-						where: some(o.tables.users.posts, (p) => gt(p.id!, 0)),
+						where: some(
+							/* Keep the runtime relation path in this test. */ Reflect.get(
+								o.tables.users,
+								'posts',
+							),
+							(p) => gt(p.id!, 0),
+						),
 					}),
 				),
 		},
@@ -851,7 +857,14 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 				name: 'S3',
 				model: postsFiltered,
 				bodyTable: 'users',
-				condition: (o) => every(o.tables.users.posts, () => and()),
+				condition: (o) =>
+					every(
+						/* Keep the runtime relation path in this test. */ Reflect.get(
+							o.tables.users,
+							'posts',
+						),
+						() => and(),
+					),
 			};
 			const filtered = await scopedOrm(postsFiltered);
 			const expected = [form.ids(1), form.ids(2)];

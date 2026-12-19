@@ -503,7 +503,13 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 			new SubqueryExpression({
 				type: 'select',
 				from: 'users',
-				where: some(plainOrm.tables.users.posts, () => and()),
+				where: some(
+					/* Keep the runtime relation path in this test. */ Reflect.get(
+						plainOrm.tables.users,
+						'posts',
+					),
+					() => and(),
+				),
 			}),
 		);
 	const unambiguousBody = () =>
@@ -511,11 +517,23 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 			new SubqueryExpression({
 				type: 'select',
 				from: 'posts',
-				where: some(posts.comments, () => and()),
+				where: some(
+					/* Keep the runtime relation path in this test. */ Reflect.get(
+						posts,
+						'comments',
+					),
+					() => and(),
+				),
 			}),
 		);
 	const topLevel = () =>
-		some(plainOrm.tables.users.posts, (p) => eq(p.published!, true));
+		some(
+			/* Keep the runtime relation path in this test. */ Reflect.get(
+				plainOrm.tables.users,
+				'posts',
+			),
+			(p) => eq(p.published!, true),
+		);
 	const batchSet = (where: WhereIntent) =>
 		plainOrm
 			.update('users')
@@ -531,7 +549,15 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 					createPgCompileOnlyAdapter(),
 					entryPoint,
 					'users',
-					exists('writings', { where: eq(users.writings.published!, true) }),
+					exists('writings', {
+						where: eq(
+							/* Keep the runtime relation path in this test. */ Reflect.get(
+								users,
+								'writings',
+							).published!,
+							true,
+						),
+					}),
 				),
 			).toThrow(
 				new Error(

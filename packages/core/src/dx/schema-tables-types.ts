@@ -9,7 +9,12 @@ import { REF_BRAND } from '@dbsp/types';
  * @since DX-040
  */
 
-import type { ColumnRef, RelationRef, TableRef } from './table-ref.js';
+import type {
+	ColumnRef,
+	RelationRef,
+	RelationType,
+	TableRef,
+} from './table-ref.js';
 
 // ============================================================================
 // Import schema types (we'll use type-only imports to avoid circular deps)
@@ -80,7 +85,7 @@ interface RefOptionsShape {
 	name?: string;
 	isPrimaryKey?: boolean;
 	as?: string;
-	inverse?: string;
+	inverse?: string | { readonly name: string; readonly many: boolean };
 	type?: SchemaColumnType;
 	nullable?: boolean;
 	unique?: boolean;
@@ -103,11 +108,6 @@ type SchemaDefinition = Record<string, TableDef>;
 // ============================================================================
 // Type utilities
 // ============================================================================
-
-/**
- * Check if a definition is a RefDefinition.
- */
-type IsRef<T> = T extends { [REF_BRAND]: 'ref' } ? true : false;
 
 /**
  * Extract the column type from a ColumnDef.
@@ -413,13 +413,6 @@ type ExtractColumns<T extends TableDef> = {
 };
 
 /**
- * Extract only ref definitions from a TableDef.
- */
-type ExtractRefs<T extends TableDef> = {
-	[K in keyof T as IsRef<T[K]> extends true ? K : never]: T[K];
-};
-
-/**
  * Build ColumnRef types for all columns in a table.
  */
 type BuildColumnRefs<
@@ -444,30 +437,6 @@ type BuildColumnRefs<
 };
 
 /**
- * Get the relation name for a ref (uses 'as' option or defaults to column name without 'Id' suffix).
- */
-type GetRelationName<
-	TColName extends string,
-	TRef extends RefDefinition,
-> = TRef['options'] extends { as: infer A extends string }
-	? A
-	: TRef['options'] extends {
-				name: string;
-				roles: { parent: infer Parent extends string };
-			}
-		? Parent
-		: TColName extends `${infer Base}Id`
-			? Base
-			: TColName;
-
-/**
- * Get the target table name from a ref.
- */
-type GetRefTarget<TRef> = TRef extends { target: infer T extends string }
-	? T
-	: never;
-
-/**
  * Infer the row type for a table (used for relation target types).
  */
 type InferRowType<TTable extends TableDef> = {
@@ -476,147 +445,122 @@ type InferRowType<TTable extends TableDef> = {
 		: never]: InferColumnTSType<TTable[K]>;
 };
 
-/**
- * Build RelationRef for a local relation (belongsTo - FK in this table).
- */
-type BuildLocalRelation<
-	_TColName extends string,
-	TRef extends RefDefinition,
-	TSchema extends SchemaDefinition,
-> =
-	GetRefTarget<TRef> extends keyof TSchema
-		? RelationRef<
-				GetRefTarget<TRef> & string,
-				InferRowType<TSchema[GetRefTarget<TRef>]> | null,
-				'belongsTo',
-				InferRowType<TSchema[GetRefTarget<TRef>]>
-			>
-		: never;
+type IsUnion<T, Whole = T> = T extends unknown
+	? [Whole] extends [T]
+		? false
+		: true
+	: never;
 
-/**
- * Build local relations (belongsTo) for a table.
- */
-type BuildLocalRelations<
-	_TName extends string,
-	TTable extends TableDef,
-	TSchema extends SchemaDefinition,
-> = {
-	[K in keyof ExtractRefs<TTable> as K extends string
-		? GetRelationName<K, TTable[K] & RefDefinition>
-		: never]: K extends string
-		? BuildLocalRelation<K, TTable[K] & RefDefinition, TSchema>
-		: never;
-};
+type SingleName<Name extends string> =
+	Record<never, never> extends Record<Name, unknown>
+		? never
+		: true extends IsUnion<Name>
+			? never
+			: Name;
 
-/**
- * Find inverse relations (hasMany/hasOne) from other tables pointing to this table.
- */
-type KeysReferencing<TTable extends TableDef, TTarget extends string> = {
-	[K in keyof TTable]: TTable[K] extends RefDefinition
-		? GetRefTarget<TTable[K]> extends TTarget
-			? K
-			: never
-		: never;
-}[keyof TTable];
+type RelationDeclaration<
+	Source extends string,
+	Name extends string,
+	Target extends string,
+	Kind extends RelationType,
+> = [SingleName<Name>] extends [never]
+	? never
+	: {
+			source: Source;
+			name: Name;
+			target: Target;
+			kind: Kind;
+		};
 
-type InverseName<
-	TSource extends string,
-	TTarget extends string,
-	TTable extends TableDef,
-	K extends keyof TTable,
-	TOptions,
-> = TOptions extends {
-	name: string;
-	roles: { children: infer Children extends string };
-}
-	? Children
-	: TOptions extends { name: string }
-		?
-				| (Exclude<KeysReferencing<TTable, TTarget>, K> extends never
-						? TSource
-						: never)
-				| (TOptions extends { inverse: infer Inverse extends string }
-						? Inverse
-						: never)
-		: TOptions extends { inverse: infer Inverse extends string }
-			? Inverse
-			: TSource extends `${string}s`
-				? TSource
-				: `${TSource}s`;
+type ForwardDeclaration<
+	Source extends string,
+	Target extends string,
+	Options,
+> = [Options] extends [{ readonly as: infer Name extends string }]
+	? RelationDeclaration<Source, Name, Target, 'belongsTo'>
+	: never;
 
-type ExplicitPrimaryKeyColumns<TTable extends TableDef> = {
-	[K in keyof TTable]: TTable[K] extends
-		| { primaryKey: true }
-		| { options: { isPrimaryKey: true } }
-		? K
-		: never;
-}[keyof TTable];
+type InverseDeclaration<
+	Source extends string,
+	Target extends string,
+	Options,
+> = [Options] extends [
+	{
+		readonly inverse: {
+			readonly name: infer Name extends string;
+			readonly many: infer Many extends boolean;
+		};
+	},
+]
+	? boolean extends Many
+		? never
+		: [Many] extends [never]
+			? never
+			: [Many] extends [true]
+				? RelationDeclaration<Target, Name, Source, 'hasMany'>
+				: RelationDeclaration<Target, Name, Source, 'hasOne'>
+	: never;
 
-type InverseIsOne<
-	TTable extends TableDef,
-	K extends keyof TTable,
-	TOptions,
-> = TOptions extends { roles: unknown }
-	? false
-	: TOptions extends { name: string; unique: true }
-		? true
-		: TOptions extends { isPrimaryKey: true }
-			? Exclude<ExplicitPrimaryKeyColumns<TTable>, K> extends never
-				? true
-				: false
-			: false;
+type RoleDeclarations<Table extends string, Options> = [Options] extends [
+	{
+		readonly roles: {
+			readonly parent: infer Parent extends string;
+			readonly children: infer Children extends string;
+		};
+	},
+]
+	?
+			| RelationDeclaration<Table, Parent, Table, 'belongsTo'>
+			| RelationDeclaration<Table, Children, Table, 'hasMany'>
+	: never;
 
-type InverseEntries<
-	TSource extends string,
-	TTarget extends string,
-	TTable extends TableDef,
-> = {
-	[K in KeysReferencing<TTable, TTarget>]: TTable[K] extends RefDefinition<
-		string,
-		infer TOptions
-	>
-		? {
-				name: InverseName<TSource, TTarget, TTable, K, TOptions>;
-				ref: InverseIsOne<TTable, K, TOptions> extends true
-					? RelationRef<
-							TSource,
-							InferRowType<TTable> | null,
-							'hasOne',
-							InferRowType<TTable>
-						>
-					: RelationRef<
-							TSource,
-							Array<InferRowType<TTable>>,
-							'hasMany',
-							InferRowType<TTable>
-						>;
-			}
-		: never;
-}[KeysReferencing<TTable, TTarget>];
+type ColumnRelationDeclarations<Source extends string, Value> = [
+	Value,
+] extends [RefDefinition<infer Target, infer Options>]
+	? [SingleName<Target>] extends [never]
+		? never
+		: [Target] extends [Source]
+			? RoleDeclarations<Source, Options>
+			:
+					| ForwardDeclaration<Source, Target, Options>
+					| InverseDeclaration<Source, Target, Options>
+	: never;
 
-type AllInverseEntries<
-	TTarget extends string,
-	TSchema extends SchemaDefinition,
-> = {
-	[S in keyof TSchema & string]: InverseEntries<S, TTarget, TSchema[S]>;
+type RelationDeclarations<TSchema extends SchemaDefinition> = {
+	[Table in keyof TSchema & string]: {
+		[Column in keyof TSchema[Table] & string]: ColumnRelationDeclarations<
+			Table,
+			TSchema[Table][Column]
+		>;
+	}[keyof TSchema[Table] & string];
 }[keyof TSchema & string];
 
-type FindInverseRelations<
-	TName extends string,
+export type DeclaredRelationsFor<
+	Table extends string,
+	TSchema extends SchemaDefinition,
+> = Extract<
+	RelationDeclarations<TSchema>,
+	{ source: Table; target: keyof TSchema & string }
+>;
+
+export type RelatedRows<Row, Kind extends RelationType> = Kind extends 'hasMany'
+	? Row[]
+	: Row | null;
+
+type BuildDeclaredRelations<
+	Table extends string,
 	TSchema extends SchemaDefinition,
 > = {
-	[E in AllInverseEntries<TName, TSchema> as E['name']]: E['ref'];
+	[Relation in DeclaredRelationsFor<
+		Table,
+		TSchema
+	> as Relation['name']]: RelationRef<
+		Relation['target'],
+		RelatedRows<InferRowType<TSchema[Relation['target']]>, Relation['kind']>,
+		Relation['kind'],
+		InferRowType<TSchema[Relation['target']]>
+	>;
 };
-
-/**
- * Combine local and inverse relations for a table.
- */
-type BuildAllRelations<
-	TName extends string,
-	TTable extends TableDef,
-	TSchema extends SchemaDefinition,
-> = BuildLocalRelations<TName, TTable, TSchema> &
-	FindInverseRelations<TName, TSchema>;
 
 /**
  * Build a complete TableRef for a table in the schema.
@@ -628,7 +572,7 @@ type BuildTableRef<
 > = TableRef<
 	TName,
 	BuildColumnRefs<TName, TTable, TSchema>,
-	BuildAllRelations<TName, TTable, TSchema>
+	BuildDeclaredRelations<TName, TSchema>
 >;
 
 /**
@@ -641,7 +585,7 @@ type BuildTableRef<
  * ```typescript
  * const s = schema({
  *   users: { id: 'uuid', name: 'text' },
- *   posts: { id: 'uuid', authorId: ref('users'), title: 'text' },
+ *   posts: { id: 'uuid', authorId: ref('users', { inverse: { name: 'posts', many: true } }), title: 'text' },
  * });
  *
  * // s.tables.users is TableRef<'users', { id: ColumnRef<...>, name: ColumnRef<...> }, { posts: RelationRef<...> }>

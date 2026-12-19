@@ -228,16 +228,13 @@ describe('dbsp introspect', { concurrent: false }, () => {
 		await typecheckExport(
 			loaded.output,
 			`
-const child = dbSchema.tables.parents.child._type;
 const children = dbSchema.tables.nodes.children._type;
 type Equal<A, B> = 0 extends (1 & A) ? false : [A] extends [B] ? [B] extends [A] ? true : false : false;
-const singleton: Equal<typeof child, { id: number | string } | null> = true;
 const collection: Equal<typeof children, { id: number; parent_id: number | string | null }[]> = true;
 void children;
-void singleton;
 void collection;
-// @ts-expect-error The export exposes the real child accessor.
-void dbSchema.tables.parents.childs;
+// @ts-expect-error Introspection emits a string inverse, which stays dynamic.
+void dbSchema.tables.parents.child;
 `,
 		);
 		const desired = createPgPhysicalModel({

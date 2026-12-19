@@ -3,8 +3,7 @@
  *
  * Extracts markdown-it-tokenized `typescript` and `ts` fences from Markdown.
  *
- * Goal: prevent documentation drift by transpiling and executing runnable
- * TypeScript fences from configured sources without type-checking.
+ * The harness executes runnable TypeScript fences and checks types for opt-in blocks.
  */
 import { readFileSync } from 'node:fs';
 import MarkdownIt from 'markdown-it';
@@ -15,6 +14,8 @@ export interface Annotation {
 	skip?: boolean;
 	/** When true, the block is skipped in compile-only mode and runs only when DBSP_DOCTEST_REAL_DB=1. */
 	realDbOnly?: boolean;
+	/** Check the generated module with the repository's TypeScript options. */
+	typecheck?: boolean;
 }
 
 export interface ExtractedBlock {
@@ -33,6 +34,7 @@ export interface ExtractedBlock {
  * Recognised forms (each on its own line, anywhere in the block):
  *   // doctest: skip        — skip this block entirely
  *   // doctest: real-db-only — runs only when DBSP_DOCTEST_REAL_DB=1
+ *   // doctest: typecheck   — check types before executing the block
  */
 function parseAnnotations(code: string): Annotation {
 	const lines = code.split('\n');
@@ -41,6 +43,7 @@ function parseAnnotations(code: string): Annotation {
 		const line = raw.trim();
 		if (/^\/\/\s*doctest:\s*skip\b/i.test(line)) ann.skip = true;
 		if (/^\/\/\s*doctest:\s*real-db-only\b/i.test(line)) ann.realDbOnly = true;
+		if (/^\/\/\s*doctest:\s*typecheck\b/i.test(line)) ann.typecheck = true;
 	}
 	return ann;
 }

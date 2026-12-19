@@ -96,7 +96,15 @@ describe('literal null comparisons (#891)', () => {
 			[
 				orm
 					.select('users')
-					.where(some(orm.tables.users.posts, () => c))
+					.where(
+						some(
+							/* Keep the runtime relation path in this test. */ Reflect.get(
+								orm.tables.users,
+								'posts',
+							),
+							() => c,
+						),
+					)
 					.dump(),
 				`SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND posts_exists_0.score ${op})`,
 				[],

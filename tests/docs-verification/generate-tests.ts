@@ -116,8 +116,9 @@ for (const [bucket, mdFiles] of Object.entries(SOURCES)) {
 			// which wraps it in an async IIFE and evaluates via dynamic import.
 			const encoded = JSON.stringify(cleaned.body);
 			const encodedImports = JSON.stringify(cleaned.imports);
+			const typecheck = block.annotations.typecheck === true;
 			cases.push(
-				`it(${label}, async () => { await runBlock(${encoded}, ${encodedImports}, ${JSON.stringify(block.file)}, ${block.line}, { realDbOnly: ${block.annotations.realDbOnly === true} }); });`,
+				`it(${label}, async () => { await runBlock(${encoded}, ${encodedImports}, ${JSON.stringify(block.file)}, ${block.line}, { realDbOnly: ${block.annotations.realDbOnly === true}, typecheck: ${typecheck} }); }${typecheck ? ', 30000' : ''});`,
 			);
 		}
 	}
