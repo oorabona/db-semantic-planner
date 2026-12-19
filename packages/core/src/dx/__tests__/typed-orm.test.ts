@@ -27,9 +27,14 @@ import {
 import { distinct, eq, gt, rowNumber, sql, wSum } from '../filters.js';
 import { createOrm } from '../orm.js';
 import type { QueryBuilder } from '../query-builder-types.js';
-import { ref, schema } from '../schema.js';
+import {
+	type InferredRangeValue,
+	type JsonValue,
+	ref,
+	schema,
+} from '../schema.js';
 import { outerRef, subquery } from '../subquery-builder.js';
-import type { InferColumnValue } from '../table-ref.js';
+import type { InferColumnValue, InferTableRow } from '../table-ref.js';
 
 const db = schema({
 	users: {
@@ -101,13 +106,12 @@ describe('InferColumnValue', () => {
 		expectTypeOf<InferColumnValue<typeof items.note>>().toEqualTypeOf<
 			string | null
 		>();
-		// json and range columns read as `unknown` on a table ref today.
-		expectTypeOf<
-			InferColumnValue<typeof items.meta>
-		>().toEqualTypeOf<unknown>();
-		expectTypeOf<
-			InferColumnValue<typeof items.span>
-		>().toEqualTypeOf<unknown>();
+		expectTypeOf<InferColumnValue<typeof items.meta>>().toEqualTypeOf<
+			InferTableRow<typeof items>['meta']
+		>();
+		expectTypeOf<InferColumnValue<typeof items.span>>().toEqualTypeOf<
+			InferTableRow<typeof items>['span']
+		>();
 	});
 
 	it('infers the same types through orm.tables', () => {
@@ -115,6 +119,12 @@ describe('InferColumnValue', () => {
 		expectTypeOf<InferColumnValue<typeof items.name>>().toEqualTypeOf<string>();
 		expectTypeOf<InferColumnValue<typeof items.note>>().toEqualTypeOf<
 			string | null
+		>();
+		expectTypeOf<
+			InferColumnValue<typeof items.meta>
+		>().toEqualTypeOf<JsonValue>();
+		expectTypeOf<InferColumnValue<typeof items.span>>().toEqualTypeOf<
+			InferredRangeValue<number>
 		>();
 	});
 
