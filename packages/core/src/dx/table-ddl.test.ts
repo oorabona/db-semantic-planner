@@ -386,6 +386,17 @@ describe('orm.tables.X.alterColumn()', () => {
 			'At least one alteration option must be specified',
 		);
 	});
+
+	it('refuses an invalid alter-column name before requiring an adapter', async () => {
+		const proxy = wrapTablesProxyWithDDL(
+			{ users: {} },
+			undefined,
+			undefined,
+		) as TableProxy;
+		await expect(
+			proxy.users.alterColumn('bad name', { setNotNull: true }),
+		).rejects.toThrow(/column name contains invalid characters/);
+	});
 });
 
 // -----------------------------------------------------------------------

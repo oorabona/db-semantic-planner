@@ -332,7 +332,11 @@ describe('Issue #762 — query-local names', () => {
 			await table.indexes.create({
 				name: 'hash_index_test_idx',
 				columns: ['displayName'],
-				dialectOptions: { method: 'hash' },
+				dialectOptions: {
+					method: 'hash',
+					concurrently: undefined,
+					where: undefined,
+				},
 			});
 			const extended = await pool.query(
 				`SELECT c.relname AS name, am.amname AS method,
@@ -437,9 +441,79 @@ describe('Issue #762 — query-local names', () => {
 		}
 	});
 
+	it('preserves flat JavaScript index options in the native catalog', async () => {
+		const pool = await resetCamelWidgets();
+		const orm = createOrm({
+			schema: issue762Schema,
+			adapter: adapterForTest(pool),
+		});
+		const indexes = orm.tables.camelWidgets!.indexes;
+		const unique = {
+			name: 'legacy_unique_idx',
+			columns: ['displayName'],
+			unique: true,
+			nullsNotDistinct: true,
+			opclass: { displayName: 'text_pattern_ops' },
+			with: { fillfactor: 70 },
+			where: 'id > 0',
+		};
+		const hash = {
+			name: 'legacy_hash_idx',
+			columns: ['displayName'],
+			method: 'hash',
+			where: 'id > 0',
+		};
+		try {
+			await indexes.create(unique);
+			await indexes.create(hash);
+			const catalog = await pool.query(
+				`SELECT c.relname AS name, am.amname AS method, c.reloptions AS storage,
+					pg_get_expr(i.indpred, i.indrelid) AS predicate, i.indnullsnotdistinct AS "unifiedNulls",
+					opc.opcname AS opclass
+				FROM pg_index i
+				JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_am am ON am.oid = c.relam
+				JOIN pg_opclass opc ON opc.oid = i.indclass[0]
+				WHERE i.indexrelid IN ($1::regclass, $2::regclass)
+				ORDER BY c.relname`,
+				[`${SCHEMA}.legacy_unique_idx`, `${SCHEMA}.legacy_hash_idx`],
+			);
+			expect(catalog.rows).toEqual([
+				{
+					name: 'legacy_hash_idx',
+					method: 'hash',
+					storage: null,
+					predicate: '(id > 0)',
+					unifiedNulls: false,
+					opclass: 'text_ops',
+				},
+				{
+					name: 'legacy_unique_idx',
+					method: 'btree',
+					storage: ['fillfactor=70'],
+					predicate: '(id > 0)',
+					unifiedNulls: true,
+					opclass: 'text_pattern_ops',
+				},
+			]);
+		} finally {
+			await pool.query(
+				`DROP INDEX IF EXISTS "${SCHEMA}".legacy_unique_idx, "${SCHEMA}".legacy_hash_idx`,
+			);
+		}
+	});
+
 	it.each([
 		[{ nullsNotDistinct: 'true' }, /nullsNotDistinct.*boolean/],
+		[{ concurrently: 'false' }, /concurrently.*boolean/],
+		[{ method: 1 }, /method.*string/],
+		[{ include: 'id' }, /include.*array of strings/],
+		[{ include: ['id', 1] }, /include.*array of strings/],
+		[{ with: [] }, /with.*object/],
+		[{ where: 3 }, /where.*string/],
 		[{ wher: 'id > 0' }, /unknown.*wher/i],
+		[null, /dialectOptions.*object/],
+		[[], /dialectOptions.*object/],
 	] as const)(
 		'refuses invalid PostgreSQL index options before DDL',
 		async (dialectOptions, diagnostic) => {
@@ -577,6 +651,43 @@ describe('Issue #762 — query-local names', () => {
 				/columns\[0\]\.dialectOptions.*object/,
 			],
 			[
+				{
+					...base,
+					columns: [
+						{
+							expression: 'lower(display_name)',
+							dialectOptions: { extra: 'text_ops' },
+						},
+					],
+				},
+				/columns\[0\]\.dialectOptions.*unknown.*extra/,
+			],
+			[
+				{
+					...base,
+					columns: [
+						{
+							expression: 'lower(display_name)',
+							dialectOptions: { opclass: 5 },
+						},
+					],
+				},
+				/columns\[0\]\.dialectOptions\.opclass.*string/,
+			],
+			[
+				{
+					...base,
+					columns: [
+						{
+							expression: 'lower(display_name)',
+							opclass: 'text_pattern_ops',
+							dialectOptions: { opclass: 'text_ops' },
+						},
+					],
+				},
+				/columns\[0\]\.dialectOptions\.opclass.*legacy/,
+			],
+			[
 				{ ...base, dialectOptions: { nullsNotDistinct: true } },
 				/NULLS NOT DISTINCT is only valid for UNIQUE/,
 			],
@@ -635,6 +746,11 @@ describe('Issue #762 — query-local names', () => {
 			columns: ['id'],
 			dialectOptions: { concurrently: true },
 		};
+		const legacyConcurrent = {
+			name: 'concurrent_scope_idx',
+			columns: ['id'],
+			concurrently: true,
+		};
 		const refusal =
 			'CREATE INDEX CONCURRENTLY cannot run inside a transaction block';
 		const concurrentSQL = `CREATE INDEX CONCURRENTLY "concurrent_scope_idx" ON "${SCHEMA}"."camel_widgets" ("id")`;
@@ -642,6 +758,7 @@ describe('Issue #762 — query-local names', () => {
 			await orm.transaction(async (tx) => {
 				const indexes = tx.tables.camelWidgets!.indexes;
 				await expect(indexes.create(concurrent)).rejects.toThrow(refusal);
+				await expect(indexes.create(legacyConcurrent)).rejects.toThrow(refusal);
 				expect(ddl).not.toHaveBeenCalled();
 				expect(
 					await tx.select('camelWidgets').columns(['displayName']).all(),
@@ -674,6 +791,9 @@ describe('Issue #762 — query-local names', () => {
 				).toBe(concurrentSQL);
 				await expect(
 					borrowedOrm.tables.camelWidgets!.indexes.create(concurrent),
+				).rejects.toThrow(refusal);
+				await expect(
+					borrowedOrm.tables.camelWidgets!.indexes.create(legacyConcurrent),
 				).rejects.toThrow(refusal);
 				expect(ddl).not.toHaveBeenCalled();
 				expect((await client.query('SELECT 1 AS alive')).rows).toEqual([
