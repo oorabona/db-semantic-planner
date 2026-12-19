@@ -454,6 +454,7 @@ describe('staged transition orchestrator convergence', () => {
 				detail: 'The delegate refused its target declaration.',
 				scope: [],
 			} satisfies OutcomeReason;
+			const expectedDelegateReason = structuredClone(delegateReason);
 			const assessment = {
 				decision: 'blocked',
 				assurance: 'unproven',
@@ -515,7 +516,7 @@ describe('staged transition orchestrator convergence', () => {
 										'The supplied transition target was refused because it is not a core-minted protocol-v2 lessor carrying a revocation capability.',
 									scope: [],
 								}
-							: delegateReason,
+							: expectedDelegateReason,
 					],
 				},
 				journals: [expectedJournal],
