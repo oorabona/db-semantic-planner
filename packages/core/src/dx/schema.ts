@@ -750,6 +750,13 @@ export function ref<
 	TTarget,
 	TOptions extends undefined ? Record<string, never> : NonNullable<TOptions>
 >;
+export function ref<
+	const TTarget extends string,
+	const TOptions extends RefOptions,
+>(
+	target: TTarget,
+	options: NoInfer<TOptions> | undefined,
+): RefDefinition<TTarget, TOptions | Record<string, never>>;
 export function ref(target: string, options?: RefOptions): RefDefinition {
 	return brandIssuedValue(
 		{
@@ -941,7 +948,7 @@ export function schemaToModelIR(
 
 	// Phase 2: Collect all refs and validate constraints
 	const refsByTable = collectRefs(definition);
-	validateConstraintInverseOptions(constraints);
+	validateConstraintInverseOptions(tableNames, constraints);
 
 	// Phase 3: Build tables (columns, PKs, FKs, indexes) — inferPrimaryKey runs here
 	const tables = buildTables(
@@ -1254,10 +1261,17 @@ function parseColumnInverse(
 }
 
 function validateConstraintInverseOptions(
+	tableNames: readonly string[],
 	constraints?: SchemaConstraints,
 ): void {
-	for (const [table, constraint] of Object.entries(constraints ?? {})) {
-		for (const fk of constraint.foreignKeys ?? []) {
+	if (!constraints) return;
+	// Table builders look up constraints by name, including inherited entries.
+	const names = new Set([
+		...Object.getOwnPropertyNames(constraints),
+		...tableNames,
+	]);
+	for (const table of names) {
+		for (const fk of constraints[table]?.foreignKeys ?? []) {
 			const { inverse } = fk.options;
 			if (inverse !== undefined && typeof inverse !== 'string') {
 				throw new SchemaValidationError(

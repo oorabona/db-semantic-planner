@@ -238,6 +238,7 @@ interface RelationRefBase<
  *
  * @example
  * ```typescript
+ * // The post's author FK declares inverse: { name: 'posts', many: true }.
  * // users.posts is RelationRef<'posts', Post[], 'hasMany'>
  *
  * // Access related table's columns

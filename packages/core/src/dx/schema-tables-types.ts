@@ -492,11 +492,13 @@ type InverseDeclaration<
 		};
 	},
 ]
-	? [Many] extends [true]
-		? RelationDeclaration<Target, Name, Source, 'hasMany'>
-		: [Many] extends [false]
-			? RelationDeclaration<Target, Name, Source, 'hasOne'>
-			: never
+	? boolean extends Many
+		? never
+		: [Many] extends [never]
+			? never
+			: [Many] extends [true]
+				? RelationDeclaration<Target, Name, Source, 'hasMany'>
+				: RelationDeclaration<Target, Name, Source, 'hasOne'>
 	: never;
 
 type RoleDeclarations<Table extends string, Options> = [Options] extends [

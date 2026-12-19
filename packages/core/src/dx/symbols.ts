@@ -29,6 +29,7 @@
  *
  * @example
  * ```typescript
+ * // The post's author FK declares inverse: { name: 'posts', many: true }.
  * const { users } = schema.tables;
  * const tableName = users[TABLE_META]; // 'users'
  * ```

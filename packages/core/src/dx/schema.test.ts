@@ -61,6 +61,15 @@ describe('declared inverse cardinality', () => {
 		});
 	});
 
+	it('preserves explicit ref option types when the value can be absent', () => {
+		const makeRef = (options: RefOptions | undefined) =>
+			ref<'users', RefOptions>('users', options);
+		expect(makeRef(undefined).options).toEqual({});
+		expect(makeRef({ inverse: 'owned' }).options).toEqual({
+			inverse: 'owned',
+		});
+	});
+
 	it.each([
 		['plain', 'personId', {}, {}, true, 'hasMany'],
 		['unique', 'personId', { unique: true }, {}, false, 'hasOne'],
@@ -221,6 +230,38 @@ describe('declared inverse cardinality', () => {
 		expect(build).toThrow(expect.objectContaining({ table: source }));
 		expect(build).toThrow(/inverse.*owned_posts|owned_posts.*inverse/i);
 	});
+
+	it.each(['inherited', 'non-enumerable'] as const)(
+		'refuses an object inverse on a constraint FK with %s options',
+		(kind) => {
+			const posts = {
+				foreignKeys: [
+					ref('users', {
+						name: 'owned_posts',
+						columns: ['ownerId'],
+						as: 'owner',
+						inverse: { name: 'owned', many: true },
+					}),
+				],
+			};
+			const constraints =
+				kind === 'inherited'
+					? Object.setPrototypeOf({}, { posts })
+					: Object.defineProperty({}, 'posts', { value: posts });
+			expect(() =>
+				schema(
+					{ users, posts: { id: 'integer', ownerId: 'integer' } },
+					constraints,
+				),
+			).toThrow(
+				expect.objectContaining({
+					name: 'SchemaValidationError',
+					table: 'posts',
+					message: expect.stringMatching(/owned_posts.*string inverse/),
+				}),
+			);
+		},
+	);
 
 	it('uses the declared-name refusal for an object inverse combined with roles', () => {
 		const build = () =>

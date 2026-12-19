@@ -162,13 +162,15 @@ describe('orm.from() table-ref API', () => {
 		]);
 		expect(Reflect.get(items.left, RELATION_PATH)).toEqual(['left']);
 		expect(Reflect.get(items.right, RELATION_PATH)).toEqual(['right']);
-		expect(
-			await orm
-				.from(people)
-				.where(some(people.left_items, (item) => gt(item.score, 5)))
+		const readLeftItems = (view: typeof orm) =>
+			view
+				.from(view.tables.people)
+				.where(some(view.tables.people.left_items, (item) => gt(item.score, 5)))
 				.columns(['id'])
-				.all(),
-		).toEqual([{ id: 1 }]);
+				.all();
+		expect(await readLeftItems(orm)).toEqual([{ id: 1 }]);
+		expect(await orm.transaction(readLeftItems)).toEqual([{ id: 1 }]);
+		expect(await orm.withPinnedConnection(readLeftItems)).toEqual([{ id: 1 }]);
 		expect(
 			await orm
 				.from(people)

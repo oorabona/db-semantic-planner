@@ -123,6 +123,10 @@ describe('declared relations on table maps', () => {
 				target: 'posts',
 				type: 'hasMany',
 			});
+			expect(tables.users.profile[RELATION_META]).toEqual({
+				target: 'profiles',
+				type: 'hasOne',
+			});
 			expectTypeOf<
 				(typeof tables.posts.author)[typeof RELATION_META]
 			>().toEqualTypeOf<{ target: 'users'; type: 'belongsTo' }>();
@@ -174,6 +178,47 @@ describe('declared relations on table maps', () => {
 			void (() => {
 				// @ts-expect-error a singleton relation is not a collection
 				quantify(profile, (row) => eq(row.id, 9));
+			});
+		}
+	});
+
+	it('preserves explicitly supplied target and row type arguments to quantifiers', () => {
+		type Post = { id: number; published: boolean };
+		const check = (relation: RelationRef<'posts', Post[], 'hasMany'>) => {
+			for (const quantify of [some, every, none]) {
+				quantify<'posts', Post>(relation, (posts) => {
+					expectTypeOf<typeof posts.published>().toEqualTypeOf<
+						ColumnRef<'posts', string, unknown> | undefined
+					>();
+					const published = posts.published;
+					return published ? eq(published, true) : eq('published', true);
+				});
+			}
+		};
+		void check;
+	});
+
+	it('requires proven inverse cardinality even if the option came from an untyped value', () => {
+		const db = schema({
+			users: { id: 'integer' },
+			profiles: {
+				id: 'integer',
+				userId: ref('users', {
+					unique: true,
+					inverse: { name: 'profile', many: JSON.parse('false') },
+				}),
+			},
+		});
+		const orm = createOrm({ schema: db, adapter });
+		for (const tables of [db.tables, orm.tables]) {
+			void (() => {
+				// @ts-expect-error an untyped value proves neither cardinality
+				void tables.users.profile;
+			});
+			// The runtime relation remains available by its dynamic name.
+			expect(Reflect.get(tables.users, 'profile')[RELATION_META]).toEqual({
+				target: 'profiles',
+				type: 'hasOne',
 			});
 		}
 	});
