@@ -13,7 +13,6 @@ export type {
 	DropIndexOptions,
 	IndexColumnDef,
 	IndexInfo,
-	IndexMethod,
 	TruncateOptions,
 	VacuumOptions,
 } from '@dbsp/types';

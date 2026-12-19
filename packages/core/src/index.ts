@@ -217,7 +217,6 @@ export {
 	type IncludeOptions,
 	type IndexColumnDef,
 	type IndexInfo,
-	type IndexMethod,
 	type InferColumnValue,
 	type InferTableRow,
 	InsertBuilder,

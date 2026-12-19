@@ -5,9 +5,22 @@
  * detect a FROM alias whose declaration and later reference differ by casing.
  */
 
-import { createOrm, isInsertIntent, plan, schema } from '@dbsp/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
+import {
+	batchValues,
+	createOrm,
+	eq,
+	isInsertIntent,
+	plan,
+	schema,
+} from '@dbsp/core';
+import { supportsExecution } from '@dbsp/core/internal';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+	createPgAdapter,
+	createPgCompileOnlyAdapter,
+	PgAdapter,
+} from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
+import { InvalidIdentifierError } from '../../packages/adapter-pgsql/src/validate.js';
 import { compile } from '../../packages/nql/src/index.js';
 import {
 	closeTestDb,
@@ -24,6 +37,7 @@ const issue762Schema = schema(
 		camelWidgets: {
 			id: { type: 'integer', primaryKey: true, autoIncrement: true },
 			displayName: 'string',
+			coverLabel: { type: 'string', nullable: true },
 		},
 	},
 	{
@@ -51,7 +65,8 @@ describe('Issue #762 — query-local names', () => {
 		await sql`
 			CREATE TABLE ${sql.ref(SCHEMA)}.camel_widgets (
 				id SERIAL PRIMARY KEY,
-				display_name TEXT NOT NULL
+				display_name TEXT NOT NULL,
+				cover_label TEXT
 			)
 		`.execute(pool);
 	});
@@ -163,7 +178,7 @@ describe('Issue #762 — query-local names', () => {
 	});
 
 	it('runs table helpers with declared logical names', async () => {
-		const pool = await resetCamelWidgets();
+		const pool = await resetCamelWidgets('seed');
 		const adapter = adapterForTest(pool);
 		const orm = createOrm({
 			schema: issue762Schema,
@@ -188,8 +203,777 @@ describe('Issue #762 — query-local names', () => {
 		await orm.tables.camelWidgets!.alterColumn('displayName', {
 			setNotNull: true,
 		});
-		await orm.tables.camelWidgets!.truncate();
+		await pool.query(
+			`CREATE INDEX idx_embeddings_vector_fixture ON "${SCHEMA}".camel_widgets (id)`,
+		);
+		await pool.query(
+			`CREATE INDEX "native label" ON "${SCHEMA}".camel_widgets (display_name)`,
+		);
+		await orm.transaction(async (tx) => {
+			const table = tx.tables.camelWidgets!;
+			await table.truncate();
+			const names = (await table.indexes.list()).map((index) => index.name);
+			expect(names).toContain('idx_embeddings_vector_fixture');
+			expect(names).toContain('native label');
+			await table.indexes.drop('idx_embeddings_vector_fixture', {
+				ifExists: true,
+			});
+			await table.indexes.drop('native label', { ifExists: true });
+		});
+		const remaining = (await orm.tables.camelWidgets!.indexes.list()).map(
+			(index) => index.name,
+		);
+		expect(remaining).toEqual(['camel_widgets_pkey']);
+		expect(await orm.select('camelWidgets').all()).toEqual([]);
 	});
+
+	it.each([
+		['truncate', 'generateTruncate'],
+		['vacuum', 'generateVacuum'],
+		['alterColumn', 'generateAlterColumn'],
+		['table drop', 'generateDropIndex'],
+		['global drop', 'generateDropIndex'],
+	] as const)(
+		'refuses %s without %s before PostgreSQL sees DDL',
+		async (operation, member) => {
+			const pool = await resetCamelWidgets('seed');
+			const physicalSchema = schema({
+				camel_widgets: {
+					id: { type: 'integer', primaryKey: true },
+					display_name: 'string',
+				},
+			});
+			const adapter = createPgAdapter(pool, {
+				schemaName: SCHEMA,
+				model: physicalSchema.model,
+			});
+			Reflect.set(adapter, member, undefined);
+			Reflect.set(adapter, 'generateTableDropIndex', undefined);
+			const executeDDL = vi.spyOn(adapter, 'executeDDL');
+			const orm = createOrm({ schema: physicalSchema, adapter });
+			const table = orm.tables.camel_widgets!;
+			const commands = {
+				truncate: () => table.truncate(),
+				vacuum: () => table.vacuum(),
+				alterColumn: () =>
+					table.alterColumn('display_name', { setNotNull: true }),
+				'table drop': () => table.indexes.drop('missing_generator_test_idx'),
+				'global drop': () => orm.ddl.dropIndex('missing_generator_test_idx'),
+			};
+			await pool.query(
+				`CREATE INDEX missing_generator_test_idx ON "${SCHEMA}".camel_widgets (id)`,
+			);
+			try {
+				if (operation === 'alterColumn') {
+					await pool.query(
+						`ALTER TABLE "${SCHEMA}".camel_widgets ALTER COLUMN display_name DROP NOT NULL`,
+					);
+				}
+				await expect(commands[operation]()).rejects.toThrow(member);
+				expect(executeDDL).not.toHaveBeenCalled();
+				const receipt = await pool.query(
+					`SELECT to_regclass($1) IS NOT NULL AS "indexPresent",
+					(SELECT attnotnull FROM pg_attribute
+					WHERE attrelid = $2::regclass AND attname = 'display_name') AS required,
+					(SELECT count(*)::integer FROM "${SCHEMA}".camel_widgets) AS rows`,
+					[`${SCHEMA}.missing_generator_test_idx`, `${SCHEMA}.camel_widgets`],
+				);
+				expect(receipt.rows).toEqual([
+					{
+						indexPresent: true,
+						required: operation !== 'alterColumn',
+						rows: 1,
+					},
+				]);
+			} finally {
+				await pool.query(
+					`DROP INDEX IF EXISTS "${SCHEMA}".missing_generator_test_idx`,
+				);
+				await pool.query(
+					`ALTER TABLE "${SCHEMA}".camel_widgets ALTER COLUMN display_name SET NOT NULL`,
+				);
+			}
+		},
+	);
+
+	it('carries nested PostgreSQL index options into the native catalog', async () => {
+		const pool = await resetCamelWidgets();
+		const orm = createOrm({
+			schema: issue762Schema,
+			adapter: adapterForTest(pool),
+		});
+		const table = orm.tables.camelWidgets!;
+		try {
+			const options = {
+				name: 'opaque_index_test_idx',
+				columns: ['displayName'],
+				unique: true,
+				ifNotExists: true,
+				dialectOptions: {
+					method: 'btree',
+					include: ['coverLabel'],
+					opclass: { displayName: 'text_pattern_ops' },
+					with: { fillfactor: 70 },
+					where: 'id > 0',
+					nullsNotDistinct: true,
+				},
+			};
+			await table.indexes.create(options);
+			await table.indexes.create(options);
+			await table.indexes.create({
+				name: 'expression_index_test_idx',
+				columns: [
+					{
+						expression: 'lower(display_name)',
+						dialectOptions: { opclass: 'text_pattern_ops' },
+					},
+				],
+			});
+			await table.indexes.create({
+				name: 'hash_index_test_idx',
+				columns: ['displayName'],
+				dialectOptions: {
+					method: 'hash',
+					concurrently: undefined,
+					where: undefined,
+				},
+			});
+			const extended = await pool.query(
+				`SELECT c.relname AS name, am.amname AS method,
+					pg_get_expr(i.indexprs, i.indrelid) AS expression, opc.opcname AS opclass,
+					i.indnatts AS attributes
+				FROM pg_index i
+				JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_am am ON am.oid = c.relam
+				JOIN pg_opclass opc ON opc.oid = i.indclass[0]
+				WHERE i.indexrelid IN ($1::regclass, $2::regclass)
+				ORDER BY c.relname`,
+				[
+					`${SCHEMA}.expression_index_test_idx`,
+					`${SCHEMA}.hash_index_test_idx`,
+				],
+			);
+			expect(extended.rows).toEqual([
+				{
+					name: 'expression_index_test_idx',
+					method: 'btree',
+					expression: 'lower(display_name)',
+					opclass: 'text_pattern_ops',
+					attributes: 1,
+				},
+				{
+					name: 'hash_index_test_idx',
+					method: 'hash',
+					expression: null,
+					opclass: 'text_ops',
+					attributes: 1,
+				},
+			]);
+			const index = await pool.query(
+				`SELECT i.indnkeyatts AS keys, i.indnatts AS attributes,
+					c.reloptions AS storage, pg_get_expr(i.indpred, i.indrelid) AS predicate,
+					i.indnullsnotdistinct AS "unifiedNulls", opc.opcname AS opclass,
+					pg_get_indexdef(i.indexrelid, 2, true) AS "includedColumn"
+				FROM pg_index i
+				JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_opclass opc ON opc.oid = i.indclass[0]
+				WHERE i.indexrelid = $1::regclass`,
+				[`${SCHEMA}.opaque_index_test_idx`],
+			);
+			expect(index.rows).toEqual([
+				{
+					keys: 1,
+					attributes: 2,
+					storage: ['fillfactor=70'],
+					predicate: '(id > 0)',
+					unifiedNulls: true,
+					opclass: 'text_pattern_ops',
+					includedColumn: 'cover_label',
+				},
+			]);
+		} finally {
+			await pool.query(
+				`DROP INDEX IF EXISTS "${SCHEMA}".opaque_index_test_idx,
+				"${SCHEMA}".expression_index_test_idx,
+				"${SCHEMA}".hash_index_test_idx`,
+			);
+		}
+	});
+
+	it('preserves flat JavaScript expression options and ignores an inherited method', async () => {
+		const pool = await resetCamelWidgets();
+		const orm = createOrm({
+			schema: issue762Schema,
+			adapter: adapterForTest(pool),
+		});
+		const legacy = {
+			name: 'legacy_index_test_idx',
+			columns: [
+				{ expression: 'lower(display_name)', opclass: 'text_pattern_ops' },
+			],
+			include: ['coverLabel'],
+		};
+		Object.setPrototypeOf(legacy, { method: 'hash' });
+		try {
+			await orm.tables.camelWidgets!.indexes.create(legacy);
+			const observed = await pool.query(
+				`SELECT am.amname AS method, pg_get_expr(i.indexprs, i.indrelid) AS expression,
+					opc.opcname AS opclass, pg_get_indexdef(i.indexrelid, 2, true) AS included
+				FROM pg_index i
+				JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_am am ON am.oid = c.relam
+				JOIN pg_opclass opc ON opc.oid = i.indclass[0]
+				WHERE i.indexrelid = $1::regclass`,
+				[`${SCHEMA}.legacy_index_test_idx`],
+			);
+			expect(observed.rows).toEqual([
+				{
+					method: 'btree',
+					expression: 'lower(display_name)',
+					opclass: 'text_pattern_ops',
+					included: 'cover_label',
+				},
+			]);
+		} finally {
+			await pool.query(
+				`DROP INDEX IF EXISTS "${SCHEMA}".legacy_index_test_idx`,
+			);
+		}
+	});
+
+	it('preserves flat JavaScript index options in the native catalog', async () => {
+		const pool = await resetCamelWidgets();
+		const orm = createOrm({
+			schema: issue762Schema,
+			adapter: adapterForTest(pool),
+		});
+		const indexes = orm.tables.camelWidgets!.indexes;
+		const unique = {
+			name: 'legacy_unique_idx',
+			columns: ['displayName'],
+			unique: true,
+			nullsNotDistinct: true,
+			opclass: { displayName: 'text_pattern_ops' },
+			with: { fillfactor: 70 },
+			where: 'id > 0',
+		};
+		const hash = {
+			name: 'legacy_hash_idx',
+			columns: ['displayName'],
+			method: 'hash',
+			where: 'id > 0',
+		};
+		try {
+			await indexes.create(unique);
+			await indexes.create(hash);
+			const catalog = await pool.query(
+				`SELECT c.relname AS name, am.amname AS method, c.reloptions AS storage,
+					pg_get_expr(i.indpred, i.indrelid) AS predicate, i.indnullsnotdistinct AS "unifiedNulls",
+					opc.opcname AS opclass
+				FROM pg_index i
+				JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_am am ON am.oid = c.relam
+				JOIN pg_opclass opc ON opc.oid = i.indclass[0]
+				WHERE i.indexrelid IN ($1::regclass, $2::regclass)
+				ORDER BY c.relname`,
+				[`${SCHEMA}.legacy_unique_idx`, `${SCHEMA}.legacy_hash_idx`],
+			);
+			expect(catalog.rows).toEqual([
+				{
+					name: 'legacy_hash_idx',
+					method: 'hash',
+					storage: null,
+					predicate: '(id > 0)',
+					unifiedNulls: false,
+					opclass: 'text_ops',
+				},
+				{
+					name: 'legacy_unique_idx',
+					method: 'btree',
+					storage: ['fillfactor=70'],
+					predicate: '(id > 0)',
+					unifiedNulls: true,
+					opclass: 'text_pattern_ops',
+				},
+			]);
+		} finally {
+			await pool.query(
+				`DROP INDEX IF EXISTS "${SCHEMA}".legacy_unique_idx, "${SCHEMA}".legacy_hash_idx`,
+			);
+		}
+	});
+
+	it.each([
+		[{ nullsNotDistinct: 'true' }, /nullsNotDistinct.*boolean/],
+		[{ concurrently: 'false' }, /concurrently.*boolean/],
+		[{ method: 1 }, /method.*string/],
+		[{ include: 'id' }, /include.*array of strings/],
+		[{ include: ['id', 1] }, /include.*array of strings/],
+		[{ with: [] }, /with.*object/],
+		[{ where: 3 }, /where.*string/],
+		[{ wher: 'id > 0' }, /unknown.*wher/i],
+		[null, /dialectOptions.*object/],
+		[[], /dialectOptions.*object/],
+	] as const)(
+		'refuses invalid PostgreSQL index options before DDL',
+		async (dialectOptions, diagnostic) => {
+			const pool = await resetCamelWidgets();
+			const adapter = adapterForTest(pool);
+			const executeDDL = vi.spyOn(adapter, 'executeDDL');
+			const orm = createOrm({ schema: issue762Schema, adapter });
+			try {
+				await expect(
+					orm.tables.camelWidgets!.indexes.create({
+						name: 'invalid_opaque_test_idx',
+						columns: ['id'],
+						unique: true,
+						dialectOptions,
+					}),
+				).rejects.toThrow(diagnostic);
+				expect(executeDDL).not.toHaveBeenCalled();
+				const observed = await pool.query('SELECT to_regclass($1) AS name', [
+					`${SCHEMA}.invalid_opaque_test_idx`,
+				]);
+				expect(observed.rows).toEqual([{ name: null }]);
+			} finally {
+				await pool.query(
+					`DROP INDEX IF EXISTS "${SCHEMA}".invalid_opaque_test_idx`,
+				);
+			}
+		},
+	);
+
+	it('detects an executing port without accessing its raw connection handle', async () => {
+		const pool = await resetCamelWidgets('seed');
+		const adapter = adapterForTest(pool);
+		Reflect.set(adapter, 'executionAvailable', undefined);
+		const readPool = vi.fn(() => () => {
+			throw new Error('The adapter does not expose a raw pool');
+		});
+		Object.defineProperty(adapter, 'getPoolInstance', { get: readPool });
+		const orm = createOrm({ schema: issue762Schema, adapter });
+		expect(
+			await orm.select('camelWidgets').columns(['displayName']).all(),
+		).toEqual([{ displayName: 'seed' }]);
+		expect(supportsExecution(adapter)).toBe(true);
+		expect(readPool).not.toHaveBeenCalled();
+	});
+
+	it('uses PostgreSQL identifier diagnostics for scoped reads and named mutations', async () => {
+		const pool = await resetCamelWidgets('seed');
+		const adapter = adapterForTest(pool);
+		const validator = adapter.validateIdentifier.bind(adapter);
+		const validate = vi.spyOn(adapter, 'validateIdentifier');
+		const withSchema = vi.spyOn(adapter, 'withSchema');
+		const execute = vi.spyOn(adapter, 'execute');
+		const orm = createOrm({ schema: issue762Schema, adapter });
+		const refusal = new Error('Rejected by this adapter');
+		validate.mockImplementation((name, role) => {
+			if (name === SCHEMA && role === 'schema') throw refusal;
+			validator(name, role);
+		});
+		const select = () =>
+			orm.withSchema(SCHEMA).select('camelWidgets').columns(['displayName']);
+		expect(() => select().dump()).toThrow(refusal);
+		await expect(async () => select().all()).rejects.toBe(refusal);
+		expect(validate.mock.calls).toContainEqual([SCHEMA, 'schema']);
+		expect(withSchema).not.toHaveBeenCalled();
+		expect(execute).not.toHaveBeenCalled();
+		validate.mockImplementation(validator);
+		expect(await select().all()).toEqual([{ displayName: 'seed' }]);
+
+		const invalidTable = 'bad name' as 'camelWidgets'; // JavaScript can supply an undeclared name.
+		for (const method of [
+			'insert',
+			'upsert',
+			'update',
+			'updateAll',
+			'delete',
+			'deleteAll',
+		] as const) {
+			expect(() => orm[method](invalidTable)).toThrow(InvalidIdentifierError);
+		}
+		expect(
+			validate.mock.calls.filter(([name]) => name === invalidTable),
+		).toEqual([
+			['bad name', 'table'],
+			['bad name', 'table'],
+			['bad name', 'table'],
+			['bad name', 'table'],
+			['bad name', 'table'],
+			['bad name', 'table'],
+		]);
+		await orm
+			.insert('camelWidgets')
+			.values({ displayName: 'inserted' })
+			.execute();
+		expect(
+			await orm
+				.select('camelWidgets')
+				.columns(['displayName'])
+				.orderBy('id')
+				.all(),
+		).toEqual([{ displayName: 'seed' }, { displayName: 'inserted' }]);
+	});
+
+	it('refuses mixed, malformed expression, and non-unique NULL options before DDL', async () => {
+		const pool = await resetCamelWidgets();
+		const adapter = adapterForTest(pool);
+		const executeDDL = vi.spyOn(adapter, 'executeDDL');
+		const orm = createOrm({ schema: issue762Schema, adapter });
+		const indexes = orm.tables.camelWidgets!.indexes;
+		const base = { name: 'invalid_opaque_test_idx', columns: ['id'] };
+		const mixed = {
+			...base,
+			method: 'btree',
+			dialectOptions: { where: 'id > 0' },
+		};
+		const mixedInherited = { ...base, dialectOptions: { where: 'id > 0' } };
+		Object.setPrototypeOf(mixedInherited, { include: ['id'] });
+		const cases = [
+			[mixed, /legacy|flat/i],
+			[mixedInherited, /include.*legacy|legacy.*include/i],
+			[
+				{
+					...base,
+					name: 'invalid_opclass_test_idx',
+					dialectOptions: {
+						opclass: Object.defineProperty({}, 'id', { value: 42 }),
+					},
+				},
+				/opclass.*string values/,
+			],
+			[
+				{
+					...base,
+					columns: [{ expression: 'lower(display_name)', dialectOptions: [] }],
+				},
+				/columns\[0\]\.dialectOptions.*object/,
+			],
+			[
+				{
+					...base,
+					columns: [
+						{
+							expression: 'lower(display_name)',
+							dialectOptions: { extra: 'text_ops' },
+						},
+					],
+				},
+				/columns\[0\]\.dialectOptions.*unknown.*extra/,
+			],
+			[
+				{
+					...base,
+					columns: [
+						{
+							expression: 'lower(display_name)',
+							dialectOptions: { opclass: 5 },
+						},
+					],
+				},
+				/columns\[0\]\.dialectOptions\.opclass.*string/,
+			],
+			[
+				{
+					...base,
+					columns: [
+						{
+							expression: 'lower(display_name)',
+							opclass: 'text_pattern_ops',
+							dialectOptions: { opclass: 'text_ops' },
+						},
+					],
+				},
+				/columns\[0\]\.dialectOptions\.opclass.*legacy/,
+			],
+			[
+				{ ...base, dialectOptions: { nullsNotDistinct: true } },
+				/NULLS NOT DISTINCT is only valid for UNIQUE/,
+			],
+		] as const;
+		try {
+			for (const [options, diagnostic] of cases) {
+				await expect.soft(indexes.create(options)).rejects.toThrow(diagnostic);
+			}
+			expect(executeDDL).not.toHaveBeenCalled();
+		} finally {
+			await pool.query(
+				`DROP INDEX IF EXISTS "${SCHEMA}".invalid_opaque_test_idx, "${SCHEMA}".invalid_opclass_test_idx`,
+			);
+		}
+	});
+
+	it('uses the same covering column for validation and SQL generation', async () => {
+		const pool = await resetCamelWidgets();
+		const orm = createOrm({
+			schema: issue762Schema,
+			adapter: adapterForTest(pool),
+		});
+		const readColumn = vi
+			.fn()
+			.mockReturnValueOnce('coverLabel')
+			.mockReturnValue('displayName');
+		const include = Object.defineProperty(['coverLabel'], '0', {
+			get: readColumn,
+		});
+		try {
+			await orm.tables.camelWidgets!.indexes.create({
+				name: 'cover_snapshot_idx',
+				columns: ['id'],
+				dialectOptions: { include },
+			});
+			const observed = await pool.query(
+				'SELECT pg_get_indexdef($1::regclass, 2, true) AS included',
+				[`${SCHEMA}.cover_snapshot_idx`],
+			);
+			expect.soft(observed.rows).toEqual([{ included: 'cover_label' }]);
+			expect(readColumn).toHaveBeenCalledOnce();
+		} finally {
+			await pool.query(`DROP INDEX IF EXISTS "${SCHEMA}".cover_snapshot_idx`);
+		}
+	});
+
+	it('checks concurrent creation at execution in managed and caller-owned transactions', async () => {
+		const pool = await resetCamelWidgets('seed');
+		const orm = createOrm({
+			schema: issue762Schema,
+			adapter: adapterForTest(pool),
+		});
+		const ddl = vi.spyOn(PgAdapter.prototype, 'executeDDL');
+		const concurrent = {
+			name: 'concurrent_scope_idx',
+			columns: ['id'],
+			dialectOptions: { concurrently: true },
+		};
+		const legacyConcurrent = {
+			name: 'concurrent_scope_idx',
+			columns: ['id'],
+			concurrently: true,
+		};
+		const refusal =
+			'CREATE INDEX CONCURRENTLY cannot run inside a transaction block';
+		const concurrentSQL = `CREATE INDEX CONCURRENTLY "concurrent_scope_idx" ON "${SCHEMA}"."camel_widgets" ("id")`;
+		try {
+			await orm.transaction(async (tx) => {
+				const indexes = tx.tables.camelWidgets!.indexes;
+				await expect(indexes.create(concurrent)).rejects.toThrow(refusal);
+				await expect(indexes.create(legacyConcurrent)).rejects.toThrow(refusal);
+				expect(ddl).not.toHaveBeenCalled();
+				expect(
+					await tx.select('camelWidgets').columns(['displayName']).all(),
+				).toEqual([{ displayName: 'seed' }]);
+				await indexes.create({
+					...concurrent,
+					name: 'ordinary_scope_idx',
+					dialectOptions: { concurrently: false },
+				});
+			});
+			expect(ddl.mock.calls.map(([statement]) => statement)).toEqual([
+				`CREATE INDEX "ordinary_scope_idx" ON "${SCHEMA}"."camel_widgets" ("id")`,
+			]);
+			ddl.mockClear();
+			const client = await pool.connect();
+			try {
+				const borrowed = createPgAdapter(client, {
+					borrowedClient: true,
+					schemaName: SCHEMA,
+					dbCasing: 'snake_case',
+					model: issue762Schema.model,
+				});
+				const borrowedOrm = createOrm({
+					schema: issue762Schema,
+					adapter: borrowed,
+				});
+				await client.query('BEGIN');
+				expect(
+					borrowed.generateCreateIndex('camelWidgets', SCHEMA, concurrent),
+				).toBe(concurrentSQL);
+				await expect(
+					borrowedOrm.tables.camelWidgets!.indexes.create(concurrent),
+				).rejects.toThrow(refusal);
+				await expect(
+					borrowedOrm.tables.camelWidgets!.indexes.create(legacyConcurrent),
+				).rejects.toThrow(refusal);
+				expect(ddl).not.toHaveBeenCalled();
+				expect((await client.query('SELECT 1 AS alive')).rows).toEqual([
+					{ alive: 1 },
+				]);
+			} finally {
+				try {
+					await client.query('ROLLBACK');
+				} finally {
+					client.release();
+				}
+			}
+			const readConcurrent = vi
+				.fn()
+				.mockReturnValueOnce(true)
+				.mockReturnValue(false);
+			await orm.tables.camelWidgets!.indexes.create({
+				...concurrent,
+				dialectOptions: {
+					get concurrently() {
+						return readConcurrent();
+					},
+				},
+			});
+			expect(readConcurrent).toHaveBeenCalledOnce();
+			expect(ddl.mock.calls.map(([statement]) => statement)).toEqual([
+				concurrentSQL,
+			]);
+			expect(
+				(
+					await pool.query('SELECT to_regclass($1) IS NOT NULL AS present', [
+						`${SCHEMA}.concurrent_scope_idx`,
+					])
+				).rows,
+			).toEqual([{ present: true }]);
+		} finally {
+			ddl.mockRestore();
+			await pool.query(
+				`DROP INDEX IF EXISTS "${SCHEMA}".ordinary_scope_idx, "${SCHEMA}".concurrent_scope_idx`,
+			);
+		}
+	});
+
+	it.each(['connected', 'compile-only'] as const)(
+		'refuses a manual join alias through the %s PostgreSQL adapter',
+		async (mode) => {
+			const pool = await resetCamelWidgets('seed');
+			const adapter =
+				mode === 'connected'
+					? adapterForTest(pool)
+					: createPgCompileOnlyAdapter({
+							schemaName: SCHEMA,
+							model: issue762Schema.model,
+						});
+			const refusal = new Error('The dialect refuses this alias');
+			const validator = adapter.validateIdentifier.bind(adapter);
+			const validate = vi
+				.spyOn(adapter, 'validateIdentifier')
+				.mockImplementation((name, role) => {
+					if (name === 'dialect_denied') throw refusal;
+					validator(name, role);
+				});
+			const execute = vi.spyOn(adapter, 'execute');
+			const orm = createOrm({ schema: issue762Schema, adapter });
+			const query = () =>
+				orm
+					.select('camelWidgets')
+					.join('camelWidgets', {
+						as: 'dialect_denied',
+						on: eq('camelWidgets.id', 1),
+					})
+					.columns(['id']);
+			expect(() => query().dump()).toThrow(refusal);
+			await expect(async () => query().all()).rejects.toThrow(refusal);
+			expect(validate.mock.calls).toContainEqual(['dialect_denied', 'alias']);
+			expect(execute).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each([
+		['camelWidgets', 'table', 'connected'],
+		['camelWidgets', 'table', 'compile-only'],
+		['batch_input', 'alias', 'connected'],
+		['batch_id', 'column', 'connected'],
+		['batch_override', 'alias', 'connected'],
+	] as const)(
+		'uses the adapter decision for join identifier %s with role %s in %s mode',
+		async (name, role, mode) => {
+			const pool = await resetCamelWidgets('seed');
+			const adapter =
+				mode === 'compile-only'
+					? createPgCompileOnlyAdapter({
+							schemaName: SCHEMA,
+							model: issue762Schema.model,
+						})
+					: adapterForTest(pool);
+			const refusal = new Error('Rejected by this adapter');
+			const validator = adapter.validateIdentifier.bind(adapter);
+			const validate = vi
+				.spyOn(adapter, 'validateIdentifier')
+				.mockImplementation((input, inputRole) => {
+					if (input === name && inputRole === role) throw refusal;
+					validator(input, inputRole);
+				});
+			const execute = vi.spyOn(adapter, 'execute');
+			const orm = createOrm({ schema: issue762Schema, adapter });
+			const source =
+				name === 'camelWidgets'
+					? 'camelWidgets'
+					: batchValues([[1]], ['batch_id'], ['int4'], {
+							alias: 'batch_input',
+						});
+			const joined = () => {
+				const selection = orm.select('camelWidgets');
+				const options = { as: 'batch_override', on: eq('camelWidgets.id', 1) };
+				const join =
+					typeof source === 'string'
+						? selection.join(source, options)
+						: selection.join(source, options);
+				return join.columns(['id']);
+			};
+			expect(() => joined().dump()).toThrow(refusal);
+			await expect(async () => joined().all()).rejects.toThrow(refusal);
+			expect(validate.mock.calls).toContainEqual([name, role]);
+			expect(execute).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(['connected', 'compile-only'] as const)(
+		'uses the %s adapter for DDL names before generation',
+		async (mode) => {
+			const pool = await resetCamelWidgets('seed');
+			const adapter =
+				mode === 'compile-only'
+					? createPgCompileOnlyAdapter({
+							schemaName: SCHEMA,
+							model: issue762Schema.model,
+						})
+					: adapterForTest(pool);
+			const validator = adapter.validateIdentifier.bind(adapter);
+			const refusal = new Error('Rejected by this adapter');
+			const validate = vi.spyOn(adapter, 'validateIdentifier');
+			const alter = vi.spyOn(adapter, 'generateAlterColumn');
+			const drop = vi.spyOn(adapter, 'generateDropIndex');
+			const execute = vi.spyOn(adapter, 'executeDDL');
+			const orm = createOrm({ schema: issue762Schema, adapter });
+			const alterDisplayName = () =>
+				orm.tables.camelWidgets!.alterColumn('displayName', {
+					setNotNull: true,
+				});
+			const cases = [
+				['camelWidgets', 'table', alterDisplayName],
+				['displayName', 'column', alterDisplayName],
+				[
+					'fixture_idx',
+					'index',
+					() => orm.ddl.dropIndex('fixture_idx', { ifExists: true }),
+				],
+				[SCHEMA, 'schema', alterDisplayName],
+			] as const;
+			for (const [name, role, operation] of cases) {
+				validate.mockImplementation((input, inputRole) => {
+					if (input === name && inputRole === role) throw refusal;
+					validator(input, inputRole);
+				});
+				await expect(operation()).rejects.toBe(refusal);
+				expect(validate.mock.calls).toContainEqual([name, role]);
+			}
+			validate.mockImplementation(validator);
+			const invalidIndex = orm.ddl.dropIndex('bad name');
+			await expect(invalidIndex).rejects.toBeInstanceOf(InvalidIdentifierError);
+			await expect(invalidIndex).rejects.toMatchObject({
+				identifier: 'bad name',
+				identifierType: 'index',
+			});
+			expect(alter).not.toHaveBeenCalled();
+			expect(drop).not.toHaveBeenCalled();
+			expect(execute).not.toHaveBeenCalled();
+		},
+	);
 
 	it('hydrates a truncated physical label and executes an NQL bind query', async () => {
 		const longColumn =

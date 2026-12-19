@@ -17,7 +17,7 @@ import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
  */
 
 import { type Adapter, createOrm, exists, plan, ref, schema } from '@dbsp/core';
-import type { TransactionOptions } from '@dbsp/types';
+import type { CreateIndexOptions, TransactionOptions } from '@dbsp/types';
 import {
 	compiledQueryFromProjection,
 	projectionlessCompiledQuery,
@@ -3975,26 +3975,16 @@ describe('PgAdapter.executeDDL — success path', () => {
 		]);
 	});
 
-	it('lets core refuse CREATE INDEX CONCURRENTLY for a borrowed client already in a caller transaction', async () => {
+	it('refuses CREATE INDEX CONCURRENTLY for a borrowed client already in a caller transaction', async () => {
 		const client = Object.assign(makeClient(), { _txStatus: 'T' });
 		const adapter = createPgAdapter(client, { borrowedClient: true });
 		const orm = createOrm({ schema: ownershipOrmSchema, adapter });
 
 		await expect(
-			(
-				orm.tables.items as unknown as {
-					indexes: {
-						create(options: {
-							name: string;
-							columns: string[];
-							concurrently: true;
-						}): Promise<void>;
-					};
-				}
-			).indexes.create({
+			orm.tables.items.indexes.create({
 				name: 'idx_items_label',
 				columns: ['label'],
-				concurrently: true,
+				dialectOptions: { concurrently: true },
 			}),
 		).rejects.toThrow(
 			'CREATE INDEX CONCURRENTLY cannot run inside a transaction block',
@@ -6309,11 +6299,7 @@ describe('PgAdapter [P2-T5b]: transaction() preserves full config', () => {
 			readonly tables: {
 				readonly items: {
 					readonly indexes: {
-						create(options: {
-							readonly name: string;
-							readonly columns: readonly string[];
-							readonly concurrently: true;
-						}): Promise<void>;
+						create(options: CreateIndexOptions): Promise<void>;
 					};
 				};
 			};
@@ -6343,7 +6329,7 @@ describe('PgAdapter [P2-T5b]: transaction() preserves full config', () => {
 			committedOrm.tables.items.indexes.create({
 				name: 'idx_items_label_after_commit',
 				columns: ['label'],
-				concurrently: true,
+				dialectOptions: { concurrently: true },
 			}),
 		);
 

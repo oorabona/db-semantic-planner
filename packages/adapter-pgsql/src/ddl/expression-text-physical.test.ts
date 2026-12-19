@@ -206,7 +206,7 @@ describe('physical SQL expression text', () => {
 			adapter.generateCreateIndex('events', 'public', {
 				name: 'events_expression',
 				columns: ['userEmail', { expression: 'lower(userEmail)' }],
-				where: 'deletedAt IS NULL',
+				dialectOptions: { where: 'deletedAt IS NULL' },
 			}),
 		).toBe(
 			'CREATE INDEX "events_expression" ON "public"."events" ("user_email", lower(userEmail)) WHERE deletedAt IS NULL',

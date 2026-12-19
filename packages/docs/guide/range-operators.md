@@ -234,7 +234,7 @@ Range operators benefit substantially from a GiST index on the range column. The
 // compile-only adapter used elsewhere in this guide cannot execute DDL).
 import { Pool } from 'pg';
 import { schema, createOrm } from '@dbsp/core';
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { createPgAdapter, type PgCreateIndexOptions } from '@dbsp/adapter-pgsql';
 
 const db = schema({
   bookings: { id: 'integer', period: 'daterange' },
@@ -245,8 +245,8 @@ const orm = createOrm({ schema: db, adapter: createPgAdapter(pool) });
 await orm.tables.bookings.indexes.create({
   name: 'bookings_period_gist',
   columns: ['period'],
-  method: 'gist',
-});
+  dialectOptions: { method: 'gist' },
+} satisfies PgCreateIndexOptions);
 ```
 
 Without a GiST index, range queries fall back to a sequential scan; with one, the planner uses index-only `&&`/`@>` lookups. See the [DDL Helpers guide](./ddl-helpers.md) for the full index API.

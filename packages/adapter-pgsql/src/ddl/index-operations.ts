@@ -7,13 +7,192 @@
  * @module ddl/index-operations
  */
 
-import type { CreateIndexOptions, DropIndexOptions } from '@dbsp/core';
+import { InvalidOperationError } from '@dbsp/core';
+import type {
+	CreateIndexOptions,
+	DropIndexOptions,
+	IndexColumnDef,
+} from '@dbsp/types';
 import {
 	type IndexCapabilityContext,
 	type IndexRenderSpec,
 	renderCreateIndex,
 } from './index-render.js';
 import { quoteIdent } from './phases/utils.js';
+
+export type PgIndexMethod =
+	| 'btree'
+	| 'hash'
+	| 'gist'
+	| 'gin'
+	| 'brin'
+	| 'spgist'
+	| 'bloom'
+	| 'hnsw'
+	| 'ivfflat'
+	| 'bm25';
+
+export type PgIndexDialectOptions = {
+	readonly method?: PgIndexMethod | undefined;
+	readonly opclass?: Readonly<Record<string, string>> | undefined;
+	readonly include?: readonly string[] | undefined;
+	readonly with?: Readonly<Record<string, unknown>> | undefined;
+	/** Partial index predicate written with physical column names. */
+	readonly where?: string | undefined;
+	/** PostgreSQL supports this option on unique indexes. */
+	readonly nullsNotDistinct?: boolean | undefined;
+	readonly concurrently?: boolean | undefined;
+};
+
+export type PgIndexColumnDialectOptions = {
+	readonly opclass?: string | undefined;
+};
+
+export type PgCreateIndexOptions = CreateIndexOptions<
+	PgIndexDialectOptions,
+	PgIndexColumnDialectOptions
+>;
+
+type PgIndexSqlColumn =
+	| string
+	| (Exclude<IndexColumnDef, string> & PgIndexColumnDialectOptions);
+
+type PgCreateIndexSqlOptions = {
+	readonly name: string;
+	readonly columns: readonly PgIndexSqlColumn[];
+	readonly unique?: boolean | undefined;
+	readonly ifNotExists?: boolean | undefined;
+} & PgIndexDialectOptions;
+
+type OptionField = {
+	readonly expected: string;
+	readonly accepts: (value: unknown) => boolean;
+	readonly snapshot?: (value: unknown) => unknown;
+};
+
+function isOptionRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const stringField = {
+	expected: 'a string',
+	accepts: (value: unknown) => typeof value === 'string',
+} satisfies OptionField;
+const booleanField = {
+	expected: 'a boolean',
+	accepts: (value: unknown) => typeof value === 'boolean',
+} satisfies OptionField;
+
+const indexFields = {
+	method: stringField,
+	opclass: {
+		expected: 'an object with string values',
+		accepts: (value) =>
+			isOptionRecord(value) &&
+			Reflect.ownKeys(value).every(
+				(key) => typeof key === 'string' && stringField.accepts(value[key]),
+			),
+		snapshot: (value) =>
+			isOptionRecord(value)
+				? Object.fromEntries(
+						Reflect.ownKeys(value).map((key) => [key, Reflect.get(value, key)]),
+					)
+				: value,
+	},
+	include: {
+		expected: 'an array of strings',
+		accepts: (value) =>
+			Array.isArray(value) && value.every(stringField.accepts),
+		snapshot: (value) => (Array.isArray(value) ? Array.from(value) : value),
+	},
+	with: { expected: 'an object', accepts: isOptionRecord },
+	where: stringField,
+	nullsNotDistinct: booleanField,
+	concurrently: booleanField,
+} satisfies Record<keyof PgIndexDialectOptions, OptionField>;
+
+const expressionFields = {
+	opclass: stringField,
+} satisfies Record<keyof PgIndexColumnDialectOptions, OptionField>;
+
+function readDialectOptions<T extends object>(
+	value: unknown,
+	fields: Record<keyof T, OptionField>,
+	legacy: object,
+	location: string,
+): T {
+	if (!isOptionRecord(value)) {
+		throw new InvalidOperationError(
+			'createIndex',
+			`${location} must be an object.`,
+		);
+	}
+	const flatField = Object.keys(fields).find((field) => field in legacy);
+	if (flatField !== undefined) {
+		throw new InvalidOperationError(
+			'createIndex',
+			`Use ${location}.${flatField} or the legacy flat field, without mixing both forms.`,
+		);
+	}
+	const entries: [string, unknown][] = [];
+	for (const key of Reflect.ownKeys(value)) {
+		if (typeof key !== 'string' || !Object.hasOwn(fields, key)) {
+			throw new InvalidOperationError(
+				'createIndex',
+				`${location} has an unknown option "${String(key)}".`,
+			);
+		}
+		const field = fields[key as keyof T];
+		const supplied = value[key];
+		const entry = field.snapshot ? field.snapshot(supplied) : supplied;
+		if (entry !== undefined && !field.accepts(entry)) {
+			throw new InvalidOperationError(
+				'createIndex',
+				`${location}.${key} must be ${field.expected}.`,
+			);
+		}
+		entries.push([key, entry]);
+	}
+	return Object.fromEntries(entries) as T;
+}
+
+function normalizeIndexColumn(
+	column: PgIndexSqlColumn,
+	position: number,
+): PgIndexSqlColumn {
+	if (typeof column === 'string') return column;
+	const dialectOptions = column.dialectOptions;
+	if (dialectOptions === undefined) return column;
+	const { opclass } = readDialectOptions<PgIndexColumnDialectOptions>(
+		dialectOptions,
+		expressionFields,
+		column,
+		`columns[${position}].dialectOptions`,
+	);
+	return { expression: column.expression, opclass };
+}
+
+/** Lower the table-helper options to the PostgreSQL renderer's flat input. */
+export function normalizeCreateIndexOptions(
+	options: CreateIndexOptions,
+): PgCreateIndexSqlOptions {
+	const dialectOptions = options.dialectOptions;
+	// Legacy input is copied and mapped in the same order as the flat API.
+	if (dialectOptions === undefined) return options;
+	const normalized = readDialectOptions<PgIndexDialectOptions>(
+		dialectOptions,
+		indexFields,
+		options,
+		'dialectOptions',
+	);
+	return {
+		...normalized,
+		name: options.name,
+		columns: options.columns,
+		unique: options.unique,
+		ifNotExists: options.ifNotExists,
+	};
+}
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -77,16 +256,19 @@ function validateSchemaName(schemaName: string): string {
 export function generateCreateIndexSQL(
 	table: string,
 	schemaName: string,
-	options: CreateIndexOptions,
+	options: PgCreateIndexSqlOptions,
 	context?: IndexCapabilityContext,
 ): string {
 	const validatedSchemaName = validateSchemaName(schemaName);
-	const keys: IndexRenderSpec['keys'] = options.columns.map((col) => {
-		if (typeof col === 'string') {
-			return { column: col, opclass: options.opclass?.[col] };
-		}
-		return { expression: col.expression, opclass: col.opclass };
-	});
+	const keys: IndexRenderSpec['keys'] = options.columns.map(
+		(column, position) => {
+			const col = normalizeIndexColumn(column, position);
+			if (typeof col === 'string') {
+				return { column: col, opclass: options.opclass?.[col] };
+			}
+			return { expression: col.expression, opclass: col.opclass };
+		},
+	);
 
 	return renderCreateIndex(
 		{

@@ -113,19 +113,24 @@ describe('supportsExecution', () => {
 		expect(getPoolInstance).not.toHaveBeenCalled();
 	});
 
-	it('falls back to the legacy raw connection probe when executionAvailable is absent', () => {
+	it('uses the execution methods without reading a raw connection accessor', () => {
 		const getPoolInstance = vi.fn(() => {
 			throw new Error('connection unavailable');
 		});
 		const adapter = {
-			getPoolInstance,
+			get getPoolInstance() {
+				readPool();
+				return getPoolInstance;
+			},
 			execute: () => {},
 			executeOne: () => {},
 			executeOneOrThrow: () => {},
 		} as unknown as BaseAdapter;
+		const readPool = vi.fn();
 
-		expect(supportsExecution(adapter)).toBe(false);
-		expect(getPoolInstance).toHaveBeenCalledOnce();
+		expect(supportsExecution(adapter)).toBe(true);
+		expect(readPool).not.toHaveBeenCalled();
+		expect(getPoolInstance).not.toHaveBeenCalled();
 	});
 });
 

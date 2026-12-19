@@ -850,7 +850,7 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 		 * Drop an index by name (schema-aware, not table-scoped).
 		 *
 		 * @param name - Index name to drop
-		 * @param options - Optional DROP INDEX options (concurrently, ifExists, cascade, schema)
+		 * @param options - Optional DROP INDEX options (concurrently, ifExists, cascade)
 		 */
 		dropIndex(name: string, options?: DropIndexOptions): Promise<void>;
 	};

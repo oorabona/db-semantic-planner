@@ -708,16 +708,24 @@ describe('QueryBuilderImpl.paginate branches', () => {
 // ============================================================================
 
 describe('join(batchValuesRef) — identifier validation (GAP-1)', () => {
-	const { adapter: spyAdapter } = createSpyAdapter();
-	const o = createOrm({ adapter: spyAdapter, schema: testSchema });
-
-	it('throws InvalidOperationError when opts.as contains SQL-injection characters', () => {
+	it('propagates the adapter refusal of a BatchValues join alias before compilation', () => {
+		const { adapter, compileSpy } = createSpyAdapter();
+		const refusal = new Error('Rejected by this adapter');
+		const validate = vi
+			.spyOn(adapter, 'validateIdentifier')
+			.mockImplementation((name, role) => {
+				if (name === 'batch_override' && role === 'alias') throw refusal;
+			});
+		const orm = createOrm({ adapter, schema: testSchema });
 		const bv = batchValues([[1]], ['id'], ['integer'], { alias: 'batch' });
 		expect(() =>
-			o
+			orm
 				.select('users')
-				.join(bv, { on: eq('users.id', 1), as: 'a"; DROP TABLE users;--' }),
-		).toThrow(InvalidOperationError);
+				.join(bv, { on: eq('users.id', 1), as: 'batch_override' })
+				.dump(),
+		).toThrow(refusal);
+		expect(validate.mock.calls).toContainEqual(['batch_override', 'alias']);
+		expect(compileSpy).not.toHaveBeenCalled();
 	});
 
 	it('throws InvalidOperationError when bv.alias contains SQL-injection characters', () => {
@@ -738,7 +746,9 @@ describe('join(batchValuesRef) — identifier validation (GAP-1)', () => {
 	it('does not throw for a valid opts.as alias', () => {
 		const bv = batchValues([[1]], ['id'], ['integer'], { alias: 'batch' });
 		expect(() =>
-			o.select('users').join(bv, { on: eq('users.id', 1), as: 'valid_alias' }),
+			orm
+				.select('users')
+				.join(bv, { on: eq('users.id', 1), as: 'valid_alias' }),
 		).not.toThrow();
 	});
 
@@ -747,7 +757,7 @@ describe('join(batchValuesRef) — identifier validation (GAP-1)', () => {
 			alias: 'my_batch',
 		});
 		expect(() =>
-			o.select('users').join(bv, { on: eq('users.id', 1) }),
+			orm.select('users').join(bv, { on: eq('users.id', 1) }),
 		).not.toThrow();
 	});
 });

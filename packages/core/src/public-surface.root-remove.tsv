@@ -59,6 +59,7 @@ HydrateOptions	type	dx/result-hydrator.ts
 InapplicableAssessment	type	transition/assessment.ts
 IncludeOptionsWithRecursive	type	dx/types.ts
 IndexDelta	type	transition/index-delta.ts
+IndexMethod	type	adapter.ts
 IndexSetEntry	type	transition/index-delta.ts
 InferColumn	type	dx/schema.ts
 InferColumnNonNull	type	dx/schema.ts

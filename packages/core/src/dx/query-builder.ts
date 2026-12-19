@@ -6,7 +6,12 @@ import {
 	issueValue,
 	requestCursorRead,
 } from '@dbsp/types/internal';
-import { type Adapter, type Dump, executeCompiledQuery } from '../adapter.js';
+import {
+	type Adapter,
+	type Dump,
+	executeCompiledQuery,
+	validateAdapterIdentifier,
+} from '../adapter.js';
 import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
 import { isDeclaredNamedForeignKeyRelation } from '../foreign-key-name.js';
 import {
@@ -54,7 +59,6 @@ import {
 	ExecutionError,
 	InvalidOperationError,
 	NotFoundError,
-	validateIdentifier,
 } from './errors.js';
 import { buildExistsIntent } from './exists-intent.js';
 import type { PredicateRef } from './expressions.js';
@@ -710,12 +714,12 @@ export class QueryBuilderImpl<TResult = unknown>
 			// Validate all identifiers that reach SQL as quoted names in the
 			// batch range: source alias, column aliases, and the
 			// explicit join alias override (opts.as).
-			validateIdentifier(bv.alias, 'alias');
+			validateAdapterIdentifier(this.ctx.adapter, bv.alias, 'alias');
 			for (const col of bv.columns) {
-				validateIdentifier(col, 'column');
+				validateAdapterIdentifier(this.ctx.adapter, col, 'column');
 			}
 			if (alias !== undefined) {
-				validateIdentifier(alias, 'alias');
+				validateAdapterIdentifier(this.ctx.adapter, alias, 'alias');
 			}
 			const joinIntent: JoinIntent = {
 				batchValues: {
@@ -732,13 +736,19 @@ export class QueryBuilderImpl<TResult = unknown>
 			builder.joinIntents.push(joinIntent);
 		} else if (opts?.on) {
 			// FIND-011: Validate string table argument
-			validateIdentifier(relationOrTableOrBatch, 'table');
+			validateAdapterIdentifier(
+				this.ctx.adapter,
+				relationOrTableOrBatch,
+				'table',
+			);
 			if (alias !== undefined && typeof alias !== 'string')
 				throw new Error(
 					`join('${relationOrTableOrBatch}'): an alias list requires a relation path.`,
 				);
 			// FIND-008: Validate the as alias when provided
-			if (alias !== undefined) validateIdentifier(alias, 'alias');
+			if (alias !== undefined) {
+				validateAdapterIdentifier(this.ctx.adapter, alias, 'alias');
+			}
 			builder.joinIntents.push({
 				table: relationOrTableOrBatch,
 				on: opts.on,

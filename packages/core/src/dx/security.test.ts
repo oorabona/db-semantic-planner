@@ -16,9 +16,12 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { batchValues } from './batch-values.js';
 import { ColumnNotFoundError, InvalidOperationError } from './errors.js';
+import { eq } from './filters.js';
 import { objectToWhereIntent } from './object-filter.js';
 import { createOrm } from './orm.js';
+import { createOrmInstance } from './orm-instance.js';
 import { ref, schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
 
@@ -42,15 +45,61 @@ const testSchema = schema({
 	},
 });
 
+describe('identifier validation without an adapter', () => {
+	const orm = createOrmInstance(testSchema.model, false, {});
+	const invalidName = 'bad name';
+	const invalidTable = /table name contains invalid characters/;
+	const invalidAlias = /alias name contains invalid characters/;
+
+	it.each([
+		'insert',
+		'upsert',
+		'update',
+		'updateAll',
+		'delete',
+		'deleteAll',
+	] as const)('refuses an invalid table in %s', (method) => {
+		expect(() => orm[method](invalidName)).toThrow(invalidTable);
+	});
+
+	it.each(['insert', 'upsert'] as const)(
+		'refuses an invalid CTE %s target',
+		(method) => {
+			const source = orm
+				.withCte('listed')
+				.as(orm.select('users').columns(['id']));
+			expect(() => source.query((db) => db[method](invalidName))).toThrow(
+				invalidTable,
+			);
+		},
+	);
+
+	it('refuses invalid table and alias arguments for manual joins', () => {
+		const selection = orm.select('users');
+		const on = eq('users.id', 1);
+		expect(() => selection.join(invalidName, { on })).toThrow(invalidTable);
+		expect(() => selection.join('categories', { on, as: invalidName })).toThrow(
+			invalidAlias,
+		);
+	});
+
+	it('refuses an invalid BatchValues join alias override', () => {
+		const source = batchValues([[1]], ['id'], ['integer'], { alias: 'batch' });
+		expect(() =>
+			orm
+				.select('users')
+				.join(source, { on: eq('users.id', 1), as: invalidName }),
+		).toThrow(invalidAlias);
+	});
+});
+
 describe('audit-commit-1 security', () => {
 	// ==========================================================================
 	// Test 1 — FIND-002: withSchema rejects injection even without adapter
 	// ==========================================================================
 
 	it('FIND-002: withSchema rejects injection string even without adapter', () => {
-		// withSchema calls validateIdentifier (in core) before delegating to adapter.
-		// Even with a real adapter present, the core guard fires first.
-		const orm = createOrm({ schema: testSchema, adapter: createMockAdapter() });
+		const orm = createOrmInstance(testSchema.model, false, {});
 		const injectionPayload = "public'; DROP TABLE users; --";
 
 		expect(() => orm.withSchema(injectionPayload)).toThrow(

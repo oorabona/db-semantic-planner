@@ -28,7 +28,6 @@ export type {
 	ExecutingAdapter,
 	IndexColumnDef,
 	IndexInfo,
-	IndexMethod,
 	IntrospectingAdapter,
 	IntrospectionResult,
 	NqlRuntimeBinding,
@@ -58,7 +57,7 @@ import type {
 	StreamingAdapter,
 	TransactionalAdapter,
 } from '@dbsp/types';
-import { ExecutionError } from './dx/errors.js';
+import { ExecutionError, validateIdentifier } from './dx/errors.js';
 
 // ============================================================================
 // Feature Detection Helpers (DX-104)
@@ -70,25 +69,27 @@ import { ExecutionError } from './dx/errors.js';
 export function supportsExecution(
 	adapter: BaseAdapter,
 ): adapter is ExecutingAdapter {
-	const connectionProvider = adapter as BaseAdapter & {
-		executionAvailable?: () => boolean;
-		getPoolInstance?: () => unknown;
-	};
-	if (typeof connectionProvider.executionAvailable === 'function') {
-		return connectionProvider.executionAvailable();
-	}
-	if (typeof connectionProvider.getPoolInstance === 'function') {
-		try {
-			connectionProvider.getPoolInstance();
-		} catch {
-			return false;
-		}
+	if (typeof adapter.executionAvailable === 'function') {
+		return adapter.executionAvailable();
 	}
 	return (
 		typeof (adapter as ExecutingAdapter).execute === 'function' &&
 		typeof (adapter as ExecutingAdapter).executeOne === 'function' &&
 		typeof (adapter as ExecutingAdapter).executeOneOrThrow === 'function'
 	);
+}
+
+/** Use the dialect's policy when a builder has an adapter. */
+export function validateAdapterIdentifier(
+	adapter: BaseAdapter | undefined,
+	value: string,
+	role: string,
+): void {
+	if (adapter) {
+		adapter.validateIdentifier(value, role);
+	} else {
+		validateIdentifier(value, role);
+	}
 }
 
 /**

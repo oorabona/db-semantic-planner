@@ -9,6 +9,7 @@ import {
 	assertConnectionAvailable,
 	supportsTransactions,
 	type TransactionOptions,
+	validateAdapterIdentifier,
 } from '../adapter.js';
 import { copyDefaultFilters } from '../default-filter-map.js';
 import type { DialectCapabilities } from '../dialects/index.js';
@@ -19,11 +20,7 @@ import { batchValues } from './batch-values.js';
 import { coerceReference, type ReferenceLeaf } from './coerce.js';
 import type { OrmCompilation } from './compile-cache.js';
 import { CteBuilder, withCteSourceModel } from './cte-builder.js';
-import {
-	ExecutionError,
-	InvalidOperationError,
-	validateIdentifier,
-} from './errors.js';
+import { ExecutionError, InvalidOperationError } from './errors.js';
 import { eq } from './filters.js';
 import {
 	extractRecursiveField,
@@ -86,12 +83,7 @@ import type {
 /**
  * Build the DDL methods object for a specific table.
  */
-// ─── DDL SQL generation helpers ──────────────────────────────────────────────
-
-/** Double-quote a PostgreSQL identifier. */
-function quoteIdent(name: string): string {
-	return `"${name.replace(/"/g, '""')}"`;
-}
+// ─── DDL schema and options ──────────────────────────────────────────────────
 
 const DEFAULT_DDL_SCHEMA_NAME = 'public';
 
@@ -107,7 +99,7 @@ function resolveDDLSchemaName(
 		schemaName ??
 		(adapter as SchemaConfiguredDDLAdapter | undefined)?.getSchemaName?.() ??
 		DEFAULT_DDL_SCHEMA_NAME;
-	validateIdentifier(resolved, 'schema');
+	validateAdapterIdentifier(adapter, resolved, 'schema');
 	return resolved;
 }
 
@@ -121,34 +113,6 @@ function sanitizeDropIndexOptions(
 		readonly schema?: unknown;
 	};
 	return Object.keys(rest).length > 0 ? rest : undefined;
-}
-
-/** Build a qualified `"schema"."table"` reference. */
-function buildQualifiedTable(tableName: string, schemaName: string): string {
-	return `${quoteIdent(schemaName)}.${quoteIdent(tableName)}`;
-}
-
-function generateTruncateSQL(
-	tableName: string,
-	schemaName: string,
-	options: TruncateOptions | undefined,
-): string {
-	const parts = [`TRUNCATE ${buildQualifiedTable(tableName, schemaName)}`];
-	if (options?.restartIdentity) parts.push('RESTART IDENTITY');
-	if (options?.cascade) parts.push('CASCADE');
-	return parts.join(' ');
-}
-
-function generateVacuumSQL(
-	tableName: string,
-	schemaName: string,
-	options: VacuumOptions | undefined,
-): string {
-	const modifiers: string[] = [];
-	if (options?.full) modifiers.push('FULL');
-	if (options?.analyze) modifiers.push('ANALYZE');
-	const mod = modifiers.length > 0 ? `(${modifiers.join(', ')}) ` : '';
-	return `VACUUM ${mod}${buildQualifiedTable(tableName, schemaName)}`;
 }
 
 function createUnsupportedTransactionError(): ExecutionError {
@@ -246,55 +210,6 @@ function assertOutsideTransaction(
 	}
 }
 
-function generateAlterColumnSQL(
-	tableName: string,
-	schemaName: string | undefined,
-	column: string,
-	options: AlterColumnOptions,
-): string {
-	const tbl = buildQualifiedTable(tableName, resolveDDLSchemaName(schemaName));
-	const col = quoteIdent(column);
-	const clauses: string[] = [];
-
-	if (options.type !== undefined) {
-		let clause = `ALTER COLUMN ${col} TYPE ${options.type}`;
-		if (options.using !== undefined) {
-			clause += ` USING ${options.using}`;
-		}
-		clauses.push(clause);
-	}
-	if (options.setNotNull === true) {
-		clauses.push(`ALTER COLUMN ${col} SET NOT NULL`);
-	} else if (options.setNotNull === false) {
-		clauses.push(`ALTER COLUMN ${col} DROP NOT NULL`);
-	}
-	if (options.dropDefault === true) {
-		clauses.push(`ALTER COLUMN ${col} DROP DEFAULT`);
-	} else if (options.setDefault !== undefined) {
-		clauses.push(`ALTER COLUMN ${col} SET DEFAULT ${options.setDefault}`);
-	}
-	if (clauses.length === 0) {
-		throw new InvalidOperationError(
-			'alterColumn',
-			'At least one alteration option must be specified.',
-		);
-	}
-	return `ALTER TABLE ${tbl} ${clauses.join(', ')}`;
-}
-
-function generateDropIndexSQL(
-	name: string,
-	schemaName: string,
-	options: DropIndexOptions | undefined,
-): string {
-	const parts: string[] = ['DROP INDEX'];
-	if (options?.concurrently) parts.push('CONCURRENTLY');
-	if (options?.ifExists) parts.push('IF EXISTS');
-	parts.push(`${quoteIdent(schemaName)}.${quoteIdent(name)}`);
-	if (options?.cascade) parts.push('CASCADE');
-	return parts.join(' ');
-}
-
 // ─── indexes sub-API builder ──────────────────────────────────────────────────
 
 function buildIndexAPI(
@@ -306,11 +221,13 @@ function buildIndexAPI(
 	return {
 		async create(opts: CreateIndexOptions): Promise<void> {
 			const a = requireAdapter();
-			if (opts.concurrently) {
-				assertOutsideTransaction(a, 'createIndex', 'CREATE INDEX CONCURRENTLY');
-			}
 			const ddlSchemaName = resolveDDLSchemaName(schemaName, a);
-			const sql = a.generateCreateIndex(tableName, ddlSchemaName, opts);
+			const sql = a.generateCreateIndex(
+				tableName,
+				ddlSchemaName,
+				opts,
+				'execute',
+			);
 			await a.executeDDL?.(sql);
 		},
 
@@ -329,16 +246,22 @@ function buildIndexAPI(
 					options?: DropIndexOptions,
 				) => string;
 			};
-			const sql = scopedDropGenerator.generateTableDropIndex
-				? scopedDropGenerator.generateTableDropIndex(
-						tableName,
-						name,
-						ddlSchemaName,
-						sanitizedOptions,
-					)
-				: a.generateDropIndex
-					? a.generateDropIndex(name, ddlSchemaName, sanitizedOptions)
-					: generateDropIndexSQL(name, ddlSchemaName, sanitizedOptions);
+			let sql: string;
+			if (scopedDropGenerator.generateTableDropIndex) {
+				sql = scopedDropGenerator.generateTableDropIndex(
+					tableName,
+					name,
+					ddlSchemaName,
+					sanitizedOptions,
+				);
+			} else if (a.generateDropIndex) {
+				sql = a.generateDropIndex(name, ddlSchemaName, sanitizedOptions);
+			} else {
+				throw new InvalidOperationError(
+					'indexes.drop',
+					'indexes.drop() requires an adapter that implements generateDropIndex().',
+				);
+			}
 			await a.executeDDL?.(sql);
 		},
 
@@ -413,9 +336,13 @@ function buildTableDDL(
 		async truncate(options?: TruncateOptions): Promise<void> {
 			const a = requireAdapter();
 			const ddlSchemaName = resolveDDLSchemaName(schemaName, a);
-			const sql = a.generateTruncate
-				? a.generateTruncate(tableName, ddlSchemaName, options)
-				: generateTruncateSQL(tableName, ddlSchemaName, options);
+			if (!a.generateTruncate) {
+				throw new InvalidOperationError(
+					'truncate',
+					'truncate() requires an adapter that implements generateTruncate().',
+				);
+			}
+			const sql = a.generateTruncate(tableName, ddlSchemaName, options);
 			await a.executeDDL?.(sql);
 		},
 
@@ -423,9 +350,13 @@ function buildTableDDL(
 			const a = requireAdapter();
 			assertOutsideTransaction(a, 'vacuum', 'VACUUM');
 			const ddlSchemaName = resolveDDLSchemaName(schemaName, a);
-			const sql = a.generateVacuum
-				? a.generateVacuum(tableName, ddlSchemaName, options)
-				: generateVacuumSQL(tableName, ddlSchemaName, options);
+			if (!a.generateVacuum) {
+				throw new InvalidOperationError(
+					'vacuum',
+					'vacuum() requires an adapter that implements generateVacuum().',
+				);
+			}
+			const sql = a.generateVacuum(tableName, ddlSchemaName, options);
 			await a.executeDDL?.(sql);
 		},
 
@@ -433,13 +364,22 @@ function buildTableDDL(
 			column: string,
 			options: AlterColumnOptions,
 		): Promise<void> {
-			validateIdentifier(tableName, 'table');
-			validateIdentifier(column, 'column');
+			validateAdapterIdentifier(adapter, tableName, 'table');
+			validateAdapterIdentifier(adapter, column, 'column');
 			const a = requireAdapter();
 			const ddlSchemaName = resolveDDLSchemaName(schemaName, a);
-			const sql = a.generateAlterColumn
-				? a.generateAlterColumn(tableName, ddlSchemaName, column, options)
-				: generateAlterColumnSQL(tableName, ddlSchemaName, column, options);
+			if (!a.generateAlterColumn) {
+				throw new InvalidOperationError(
+					'alterColumn',
+					'alterColumn() requires an adapter that implements generateAlterColumn().',
+				);
+			}
+			const sql = a.generateAlterColumn(
+				tableName,
+				ddlSchemaName,
+				column,
+				options,
+			);
 			await a.executeDDL?.(sql);
 		},
 
@@ -708,10 +648,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		},
 		withSchema(schemaName: string): OrmInstanceInternal<DB> {
 			// Always validate schema name — even without an adapter — to prevent injection
-			validateIdentifier(schemaName, 'schema');
-			if (adapter) {
-				adapter.validateIdentifier(schemaName, 'schema');
-			}
+			validateAdapterIdentifier(adapter, schemaName, 'schema');
 			// Create a schema-scoped adapter if we have one
 			const scopedAdapter = adapter?.withSchema(schemaName);
 			return createOrmInstance(
@@ -954,22 +891,22 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		// =====================================================================
 
 		insert<K extends keyof DB & string>(table: K): InsertBuilder<DB[K]> {
-			validateIdentifier(table, 'table');
+			validateAdapterIdentifier(adapter, table, 'table');
 			return new InsertBuilder<DB[K]>({ table, ...mutationOpts });
 		},
 
 		update<K extends keyof DB & string>(table: K): UpdateBuilder<DB[K]> {
-			validateIdentifier(table, 'table');
+			validateAdapterIdentifier(adapter, table, 'table');
 			return new UpdateBuilder<DB[K]>({ table, ...mutationOpts });
 		},
 
 		delete<K extends keyof DB & string>(table: K): DeleteBuilder<DB[K]> {
-			validateIdentifier(table, 'table');
+			validateAdapterIdentifier(adapter, table, 'table');
 			return new DeleteBuilder<DB[K]>({ table, ...mutationOpts });
 		},
 
 		updateAll<K extends keyof DB & string>(table: K): UpdateBuilder<DB[K]> {
-			validateIdentifier(table, 'table');
+			validateAdapterIdentifier(adapter, table, 'table');
 			return new UpdateBuilder<DB[K]>({
 				table,
 				allowAll: true,
@@ -978,7 +915,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		},
 
 		deleteAll<K extends keyof DB & string>(table: K): DeleteBuilder<DB[K]> {
-			validateIdentifier(table, 'table');
+			validateAdapterIdentifier(adapter, table, 'table');
 			return new DeleteBuilder<DB[K]>({
 				table,
 				allowAll: true,
@@ -988,7 +925,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 
 		// DX-026: Upsert support
 		upsert<K extends keyof DB & string>(table: K): UpsertBuilder<DB[K]> {
-			validateIdentifier(table, 'table');
+			validateAdapterIdentifier(adapter, table, 'table');
 			return new UpsertBuilder<DB[K]>({ table, ...mutationOpts });
 		},
 
@@ -1208,11 +1145,11 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 						[],
 						{
 							insert: (table, cteChain) => {
-								validateIdentifier(table, 'table');
+								validateAdapterIdentifier(adapter, table, 'table');
 								return new InsertBuilder({ table, ...mutationOpts, cteChain });
 							},
 							upsert: (table, cteChain) => {
-								validateIdentifier(table, 'table');
+								validateAdapterIdentifier(adapter, table, 'table');
 								return new UpsertBuilder({ table, ...mutationOpts, cteChain });
 							},
 						},
@@ -1270,21 +1207,20 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 					);
 				}
 				// FIND-003: Validate index name and schema before building SQL
-				validateIdentifier(name, 'index');
+				validateAdapterIdentifier(adapter, name, 'index');
 				const ddlSchemaName = resolveDDLSchemaName(schemaName, adapter);
 				const sanitizedOptions = sanitizeDropIndexOptions(options);
-				const sql = adapter.generateDropIndex
-					? adapter.generateDropIndex(name, ddlSchemaName, sanitizedOptions)
-					: (() => {
-							const parts: string[] = ['DROP INDEX'];
-							if (sanitizedOptions?.concurrently) parts.push('CONCURRENTLY');
-							if (sanitizedOptions?.ifExists) parts.push('IF EXISTS');
-							parts.push(
-								`"${ddlSchemaName.replace(/"/g, '""')}"."${name.replace(/"/g, '""')}"`,
-							);
-							if (sanitizedOptions?.cascade) parts.push('CASCADE');
-							return parts.join(' ');
-						})();
+				if (!adapter.generateDropIndex) {
+					throw new InvalidOperationError(
+						'ddl.dropIndex',
+						'ddl.dropIndex() requires an adapter that implements generateDropIndex().',
+					);
+				}
+				const sql = adapter.generateDropIndex(
+					name,
+					ddlSchemaName,
+					sanitizedOptions,
+				);
 				await adapter.executeDDL(sql);
 			},
 		},
