@@ -877,6 +877,12 @@ describe('schema-backed ORM TableRefs', () => {
 		});
 		const ambiguousOrm = createOrm({ schema: ambiguous, adapter });
 
+		expectTypeOf<Record<never, never>>().toExtend<
+			Pick<typeof ambiguous.tables.people, 'matching'>
+		>();
+		expectTypeOf<Record<never, never>>().toExtend<
+			Pick<typeof ambiguousOrm.tables.people, 'matching'>
+		>();
 		expectTypeOf<undefined>().toExtend<
 			typeof ambiguous.tables.people.matching
 		>();
@@ -907,6 +913,9 @@ describe('schema-backed ORM TableRefs', () => {
 		const { people } = createOrm({ schema: ambiguous, adapter }).tables;
 		const matching = people.matching;
 
+		expectTypeOf<Record<never, never>>().toExtend<
+			Pick<typeof people, 'matching'>
+		>();
 		expectTypeOf<undefined>().toExtend<typeof matching>();
 		expectTypeOf<
 			NonNullable<typeof matching>[typeof RELATION_META]['type']

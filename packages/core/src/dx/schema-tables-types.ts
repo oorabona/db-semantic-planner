@@ -476,18 +476,47 @@ type BuildLocalRelations<
 		: never;
 };
 
-/**
- * Find inverse relations (hasMany/hasOne) from other tables pointing to this table.
- */
-type KeysReferencing<TTable extends TableDef, TTarget extends string> = {
-	[K in keyof TTable]: TTable[K] extends RefDefinition
-		? string extends GetRefTarget<TTable[K]>
-			? never
-			: TTarget extends GetRefTarget<TTable[K]>
-				? K
-				: never
+type KnownTargets<
+	Target extends string,
+	Tables extends string,
+> = string extends Target
+	? never
+	: BroadNames<Target> extends never
+		? Extract<Target, Tables>
+		: Extract<Tables, Target>;
+
+type OutgoingForeignKeys<
+	Source extends string,
+	Table extends TableDef,
+	Tables extends string,
+> = {
+	[Column in keyof Table &
+		(string | number)]: Table[Column] extends RefDefinition
+		? {
+				source: Source;
+				column: Column;
+				target: KnownTargets<GetRefTarget<Table[Column]>, Tables>;
+				ref: Table[Column];
+			}
 		: never;
-}[keyof TTable];
+}[keyof Table & (string | number)];
+
+/** Index declared foreign keys once so each target can read its inbound claims. */
+type IncomingForeignKeys<
+	Schema extends SchemaDefinition,
+	Tables extends keyof Schema & string = keyof Schema & string,
+	Claims extends { target: string } = {
+		[Source in Tables]: OutgoingForeignKeys<Source, Schema[Source], Tables>;
+	}[Tables],
+> = {
+	[Claim in Claims as Claim['target']]: Claim;
+};
+
+// The fallback keeps absent targets empty without recomputing the remapped keys.
+type IncomingFor<
+	Schema extends SchemaDefinition,
+	Target extends string,
+> = (IncomingForeignKeys<Schema> & Record<string, never>)[Target];
 
 type InverseName<
 	TSource extends string,
@@ -542,18 +571,6 @@ type InverseIsOne<
 					: false
 				: false;
 
-type InverseEntries<
-	TSource extends keyof TSchema & string,
-	TTarget extends string,
-	TTable extends TableDef,
-	TSchema extends SchemaDefinition,
-> = {
-	[K in KeysReferencing<TTable, TTarget> &
-		(string | number)]: TTable[K] extends RefDefinition
-		? InverseClaims<TSource, TTarget, TTable, TSchema, K, TTable[K]>
-		: never;
-}[KeysReferencing<TTable, TTarget> & (string | number)];
-
 type InverseClaims<
 	Source extends keyof Schema & string,
 	Target extends string,
@@ -593,26 +610,30 @@ type InverseRelation<
 	: SchemaRelation<TSchema, TSource, 'hasMany'>;
 
 type AllInverseEntries<
-	TTarget extends string,
-	TSchema extends SchemaDefinition,
-> = {
-	[S in keyof TSchema & string]: InverseEntries<
-		S,
-		TTarget,
-		TSchema[S],
-		TSchema
-	>;
-}[keyof TSchema & string];
+	Target extends string,
+	Schema extends SchemaDefinition,
+	Incoming = IncomingFor<Schema, Target>,
+> = Incoming extends {
+	source: infer Source extends keyof Schema & string;
+	column: infer Column extends string | number;
+	ref: infer Ref extends RefDefinition;
+}
+	? InverseClaims<
+			Source,
+			Target,
+			Schema[Source],
+			Schema,
+			Column & keyof Schema[Source],
+			Ref
+		>
+	: never;
 
 type FindInverseRelations<
 	TName extends string,
-	TSchema extends SchemaDefinition,
-	Entries extends { name: string; ref: unknown } = AllInverseEntries<
-		TName,
-		TSchema
-	>,
+	Entries extends { name: string; ref: unknown },
+	Ambiguous extends string,
 > = {
-	[E in Entries as Exclude<E['name'], AmbiguousInverseNames<Entries>>]: Record<
+	[E in Entries as Exclude<E['name'], Ambiguous>]: Record<
 		never,
 		never
 	> extends Record<E['name'], unknown>
@@ -620,29 +641,56 @@ type FindInverseRelations<
 		: E['ref'];
 };
 
+type InverseClaimIndex<Entries extends { name: string }> = {
+	[Entry in Entries as FiniteNames<Entry['name']>]: Entry;
+};
+
 type AmbiguousInverseNames<
 	Entries extends { name: string },
+	Claims = InverseClaimIndex<Entries>,
+	DynamicEntries = BroadInverseEntry<Entries>,
 	Entry extends Entries = Entries,
 > = Entry extends unknown
-	? AmbiguousInverseName<Entries, Entry['name']>
+	? AmbiguousInverseName<Claims, DynamicEntries, FiniteNames<Entry['name']>>
 	: never;
 
 type AmbiguousInverseName<
-	Entries extends { name: string },
+	Claims,
+	DynamicEntries,
 	Name extends string,
-> = Name extends string
-	? Record<never, never> extends Record<Name, unknown>
-		? never
-		: true extends IsUnion<EntriesByName<Entries, Name>>
-			? Name
-			: never
+> = Name extends unknown
+	? true extends IsUnion<
+			| (Claims & Record<string, never>)[Name]
+			| EntriesByName<DynamicEntries, Name>
+		>
+		? Name
+		: never
 	: never;
 
-type EntriesByName<
-	Entries extends { name: string },
-	Name extends string,
-> = Entries extends unknown
-	? Name extends Entries['name']
+type BroadInverseEntry<Entry> = Entry extends {
+	name: infer Name extends string;
+}
+	? BroadNames<Name> extends never
+		? never
+		: Entry
+	: never;
+
+type BroadNames<Name extends string> = Name extends unknown
+	? Record<never, never> extends Record<Name, unknown>
+		? Name
+		: never
+	: never;
+
+type FiniteNames<Name extends string> = Name extends unknown
+	? Record<never, never> extends Record<Name, unknown>
+		? never
+		: Name
+	: never;
+
+type EntriesByName<Entries, Name extends string> = Entries extends {
+	name: infer Claimed extends string;
+}
+	? Name extends Claimed
 		? Entries
 		: never
 	: never;
@@ -673,15 +721,16 @@ type ShortcutTargets<
 	TName extends string,
 	TTable extends TableDef,
 	TSchema extends SchemaDefinition,
-> = {
-	[Target in keyof TSchema & string]: Target extends TName
-		? never
-		:
-					| KeysReferencing<TTable, Target>
-					| KeysReferencing<TSchema[Target], TName> extends never
-			? never
-			: Target;
-}[keyof TSchema & string];
+	Targets extends string =
+		| ReferenceSide<
+				OutgoingForeignKeys<TName, TTable, keyof TSchema & string>,
+				'target'
+		  >
+		| ReferenceSide<IncomingFor<TSchema, TName>, 'source'>,
+> = [TName] extends [never] ? never : Exclude<Targets, TName>;
+
+type ReferenceSide<Claim, Side extends 'source' | 'target'> =
+	Claim extends Record<Side, infer Table extends string> ? Table : never;
 
 type DeclaredKeys<T> = keyof {
 	[K in keyof T as Record<never, never> extends Record<K, unknown>
@@ -712,7 +761,6 @@ type BuildAllRelations<
 	TTable extends TableDef,
 	TSchema extends SchemaDefinition,
 	Local = BuildLocalRelations<TName, TTable, TSchema>,
-	Inverse = FindInverseRelations<TName, TSchema>,
 	Entries extends { name: string; ref: unknown } = AllInverseEntries<
 		TName,
 		TSchema
@@ -722,8 +770,10 @@ type BuildAllRelations<
 		TTable,
 		TSchema
 	>,
+	InverseCollisions extends string = AmbiguousInverseNames<Entries>,
+	Inverse = FindInverseRelations<TName, Entries, InverseCollisions>,
 	Ambiguous =
-		| AmbiguousInverseNames<Entries>
+		| InverseCollisions
 		| (DeclaredKeys<Local> & keyof Inverse)
 		| (DeclaredKeys<Inverse> & keyof Local)
 		| (Shortcuts &

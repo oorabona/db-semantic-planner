@@ -262,10 +262,14 @@ function tablesForSnapshot(
  * ```
  */
 export function createOrm<T extends SchemaDefinition>(
-	options: SimplifiedOrmOptions<T> & { readonly schema: Schema<T, true> },
+	options: Omit<SimplifiedOrmOptions<T>, 'schema'> & {
+		readonly schema: Schema<T, true>;
+	},
 ): OrmInstance<InferDB<T>, InferDBInput<T>, T, true>;
 export function createOrm<T extends SchemaDefinition>(
-	options: SimplifiedOrmOptions<T> & { readonly schema: Schema<T> },
+	options: Omit<SimplifiedOrmOptions<T>, 'schema'> & {
+		readonly schema: Schema<T>;
+	},
 ): OrmInstance<InferDB<T>, InferDBInput<T>, T>;
 export function createOrm<T extends SchemaDefinition>(
 	options: SimplifiedOrmOptions<T>,

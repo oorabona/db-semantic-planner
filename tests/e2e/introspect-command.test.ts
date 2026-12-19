@@ -228,13 +228,19 @@ describe('dbsp introspect', { concurrent: false }, () => {
 		await typecheckExport(
 			loaded.output,
 			`
-const child = dbSchema.tables.parents.child._type;
+import type { ColumnRef, RelationRef } from '@dbsp/core';
+const shortcut = dbSchema.tables.parents.child;
+const child = dbSchema.tables.parents.id_child._type;
 const children = dbSchema.tables.nodes.children._type;
 type Equal<A, B> = 0 extends (1 & A) ? false : [A] extends [B] ? [B] extends [A] ? true : false : false;
-const singleton: Equal<typeof child, { id: number | string } | null> = true;
+type GenericRelation = RelationRef<string, unknown, 'belongsTo' | 'hasOne' | 'hasMany', Record<never, never>>;
+type Child = { id: number | string };
+const shape: Equal<typeof shortcut, GenericRelation | ColumnRef<'parents', 'child', unknown> | undefined> = true;
+const canonical: Equal<typeof child, Child | Child[] | null> = true;
 const collection: Equal<typeof children, { id: number; parent_id: number | string | null }[]> = true;
 void children;
-void singleton;
+void shape;
+void canonical;
 void collection;
 // @ts-expect-error The export exposes the real child accessor.
 void dbSchema.tables.parents.childs;
