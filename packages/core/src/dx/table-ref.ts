@@ -20,7 +20,7 @@
  * users.name         // ColumnRef<'users', 'name', string>
  * users['*']         // AllColumns<'users', {...}>
  *
- * // RelationRef for cross-table queries
+ * // RelationRef for an object inverse named 'posts'
  * users.posts        // RelationRef<'posts', Post[], 'hasMany'>
  * users.posts.title  // ColumnRef<'posts', 'title', string>
  * ```

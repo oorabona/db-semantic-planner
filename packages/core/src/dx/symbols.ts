@@ -29,7 +29,6 @@
  *
  * @example
  * ```typescript
- * // The post's author FK declares inverse: { name: 'posts', many: true }.
  * const { users } = schema.tables;
  * const tableName = users[TABLE_META]; // 'users'
  * ```
@@ -60,6 +59,7 @@ export const COLUMN_META: unique symbol = Symbol.for('dbsp:column');
  *
  * @example
  * ```typescript
+ * // The post's author FK declares inverse: { name: 'posts', many: true }.
  * const { users } = schema.tables;
  * const relInfo = users.posts[RELATION_META];
  * // { target: 'posts', type: 'hasMany' }
@@ -96,11 +96,10 @@ export const BRAND: unique symbol = Symbol.for('dbsp:brand');
  *
  * @example
  * ```typescript
+ * // The post's author FK declares inverse: { name: 'posts', many: true }.
  * const { users } = schema.tables;
  * const col = users.posts.published;
- * const path = col[RELATION_PATH]; // ['posts']
- * // Multiple hops: users.posts.comments.author
- * // path would be ['posts', 'comments']
+ * const path = Reflect.get(col, RELATION_PATH); // ['posts']
  * ```
  */
 export const RELATION_PATH: unique symbol = Symbol.for('dbsp:relationPath');

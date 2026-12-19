@@ -791,6 +791,7 @@ function scoped<T extends object>(intent: T, field: unknown): T {
  *
  * @example
  * ```typescript
+ * // The post's author FK declares inverse: { name: 'posts', many: true }.
  * // Find users where ALL their posts are published
  * orm.from(users)
  *   .where(every(users.posts, p => eq(p.published, true)))
@@ -826,6 +827,7 @@ export function every<Relation extends ToManyRelationRef>(
  *
  * @example
  * ```typescript
+ * // The post's author FK declares inverse: { name: 'posts', many: true }.
  * // Find users with no flagged posts
  * orm.from(users)
  *   .where(none(users.posts, p => eq(p.flagged, true)))
@@ -861,6 +863,7 @@ export function none<Relation extends ToManyRelationRef>(
  *
  * @example
  * ```typescript
+ * // The post's author FK declares inverse: { name: 'posts', many: true }.
  * // Find users with at least one published post
  * orm.from(users)
  *   .where(some(users.posts, p => eq(p.published, true)))
