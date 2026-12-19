@@ -37,8 +37,8 @@ import { observationContextMatches } from '../context-match.js';
 import { assumptionId } from '../ids.js';
 import {
 	appendCompletionJournal,
-	appendIntentJournal,
 	appendObservedJournal,
+	writePgTransitionIntent,
 } from '../journal.js';
 import {
 	normalizePgIndexCatalogRow,
@@ -1040,7 +1040,7 @@ export function createCreateUniqueIndexConcurrentlyOperationRuntime() {
 			client: TransitionExecutionClient,
 			record: DurableIntentRecord,
 		) {
-			await appendIntentJournal(clientQuery(client), record);
+			await writePgTransitionIntent(clientQuery(client), record);
 		},
 		async begin(_client: TransitionExecutionClient) {
 			throw new Error(

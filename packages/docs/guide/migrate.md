@@ -50,6 +50,12 @@ objects rather than native `Map` or `Set` instances. To make a mutable copy of a
    single instance. To prepare the ledger in a separate setup step instead, run
    `runPgReinitializePreflight` once and keep `initialize: 'never'`; it must run as the same role as
    every later `migratePg` call, since the ledger's owner is the only role converge admits.
+
+   For direct intent appends, use `openPgTransitionJournalRun(executor, runId)` from
+   `@dbsp/adapter-pgsql` after persisting the run, then pass the returned handle to
+   `appendIntentJournal`. The bound plan must be visible in the writing statement's
+   PostgreSQL snapshot. A Repeatable Read transaction can use an earlier snapshot.
+   Concurrent manual edits to dbsp-owned plan rows are outside this contract.
 3. **After converge, from a single instance:** create or repair the indexes you manage yourself (see
    [External indexes](#external-indexes)). The ledger lock is released when `migratePg` returns, so
    it does not serialize this step.

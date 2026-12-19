@@ -17,10 +17,12 @@ import {
 	appendObservedJournal,
 	appendTransitionAuthorization,
 	createPgTransitionRunPersister,
+	openPgTransitionJournalRun,
 	readTransitionJournal,
 	readTransitionRunIdsForExecutionIds,
 	reserveTransitionJournalRun,
 	type TransitionJournalQueryable,
+	TransitionRunIdentityMismatchError,
 } from './journal.js';
 
 const operation: PhysicalOperation = {
@@ -111,6 +113,7 @@ class FakeJournalExecutor implements TransitionJournalQueryable {
 	}[] = [];
 	readonly shapeOverrides = new Map<string, Record<string, unknown>>();
 	runUpsertAttempts = 0;
+	refuseIntentWrite = false;
 
 	tableShape(table: string): Record<string, unknown> {
 		const override = this.shapeOverrides.get(table);
@@ -262,7 +265,26 @@ class FakeJournalExecutor implements TransitionJournalQueryable {
 			}
 			return { rows: [] };
 		}
-		if (sql.includes('FROM "dbsp_meta"."dbsp_transition_run_plan"')) {
+		if (sql.includes(' AS plan_run_id,')) {
+			const run = this.runs.get(String(params[0]));
+			const plan = this.plans.get(String(params[0]));
+			return {
+				rows: run
+					? [
+							{
+								...run,
+								started_at_epoch: '1784246400.000000',
+								plan_run_id: plan?.run_id ?? null,
+								bound_run_id: plan?.bound_run_id ?? null,
+							},
+						]
+					: [],
+			};
+		}
+		if (
+			sql.startsWith('SELECT ') &&
+			sql.includes('FROM "dbsp_meta"."dbsp_transition_run_plan"')
+		) {
 			return {
 				rows: [this.plans.get(String(params[0]))].filter(
 					(row): row is Record<string, unknown> => row !== undefined,
@@ -272,6 +294,8 @@ class FakeJournalExecutor implements TransitionJournalQueryable {
 		if (sql.includes('INSERT INTO "dbsp_meta"."dbsp_transition_journal"')) {
 			const [runId, event, stepId, operationRef, operationKind, record] =
 				params;
+			if (this.refuseIntentWrite && sql.endsWith('RETURNING run_id'))
+				return { rows: [] };
 			if (!this.runs.has(String(runId))) {
 				throw new Error(
 					'insert or update on table "dbsp_transition_journal" violates foreign key constraint',
@@ -289,7 +313,9 @@ class FakeJournalExecutor implements TransitionJournalQueryable {
 				recorded_at: '2026-07-17T00:00:01.000Z',
 				record: JSON.parse(String(record)) as unknown,
 			});
-			return { rows: [] };
+			return {
+				rows: sql.endsWith('RETURNING run_id') ? [{ run_id: runId }] : [],
+			};
 		}
 		if (sql.includes('INSERT INTO "dbsp_meta"."dbsp_transition_authorization"'))
 			return {
@@ -522,7 +548,11 @@ describe('transition journal primitive', () => {
 		const executor = new FakeJournalExecutor();
 		const metadata = run();
 		await persistRun(executor, metadata);
-		await appendIntentJournal(executor, {
+		const journalRun = await openPgTransitionJournalRun(
+			executor,
+			metadata.runId,
+		);
+		await appendIntentJournal(journalRun, {
 			runId: metadata.runId,
 			run: metadata,
 			stepId: 'step:mock',
@@ -599,7 +629,10 @@ describe('transition journal primitive', () => {
 
 		await persistRun(executor, metadata);
 		const writesAfterPlanning = executor.sql.length;
-		await appendIntentJournal(executor, intent);
+		await appendIntentJournal(
+			await openPgTransitionJournalRun(executor, metadata.runId),
+			intent,
+		);
 		await appendCompletionJournal(executor, operation, completion);
 		await appendObservedJournal(executor, journal);
 		expect(
@@ -816,7 +849,7 @@ describe('transition journal primitive', () => {
 		},
 	);
 
-	it('allocates journal seq while holding the run row lock shared with authorization', async () => {
+	it('allocates the intent sequence from the guarded run row lock', async () => {
 		const executor = new FakeJournalExecutor();
 		const metadata = run();
 		const intent: DurableIntentRecord = {
@@ -828,25 +861,143 @@ describe('transition journal primitive', () => {
 		};
 
 		await persistRun(executor, metadata);
-		await appendIntentJournal(executor, intent);
+		const start = executor.queryLog.length;
+		await appendIntentJournal(
+			await openPgTransitionJournalRun(executor, metadata.runId),
+			intent,
+		);
 
-		const appendQuery = executor.queryLog.find(({ sql }) =>
-			sql.includes('INSERT INTO "dbsp_meta"."dbsp_transition_journal"'),
-		);
-		expect(appendQuery?.params[0]).toBe(metadata.runId);
-		expect(appendQuery?.sql).toContain('WITH run_lock AS MATERIALIZED');
-		expect(appendQuery?.sql).toContain(
-			'FROM "dbsp_meta"."dbsp_transition_run" r',
-		);
-		expect(appendQuery?.sql).toContain('FOR UPDATE');
-		expect(appendQuery?.sql).toContain(
-			'SELECT COALESCE(max(j.seq), 0) + 1 AS seq',
-		);
-		expect(appendQuery?.sql).toContain('LEFT JOIN');
-		expect(appendQuery?.sql).not.toContain(metadata.runId);
+		expect(executor.queryLog.slice(start)).toEqual([
+			{
+				sql:
+					'SELECT r.run_id, r.plan_digest, r.target_context_digest, r.database_id, ' +
+					'r.core_version, r.replayability, r.started_at, ' +
+					'EXTRACT(EPOCH FROM r.started_at)::text AS started_at_epoch, ' +
+					'p.run_id AS plan_run_id, p.bound_run_id ' +
+					'FROM "dbsp_meta"."dbsp_transition_run" r LEFT JOIN "dbsp_meta"."dbsp_transition_run_plan" p ' +
+					'ON p.run_id = r.run_id WHERE r.run_id = $1',
+				params: ['run:journal'],
+			},
+			{
+				sql:
+					'WITH run_lock AS MATERIALIZED (' +
+					'SELECT r.run_id FROM "dbsp_meta"."dbsp_transition_run" r WHERE r.run_id = $1' +
+					' AND r.plan_digest = $7 AND r.target_context_digest = $8' +
+					' AND r.database_id = $9 AND r.core_version = $10' +
+					' AND r.replayability = $11 AND EXTRACT(EPOCH FROM r.started_at) = $12::numeric' +
+					' AND EXISTS (SELECT 1 FROM "dbsp_meta"."dbsp_transition_run_plan" p' +
+					' WHERE p.run_id = r.run_id AND p.bound_run_id = r.run_id) FOR UPDATE' +
+					'), next_seq AS (SELECT COALESCE(max(j.seq), 0) + 1 AS seq ' +
+					'FROM run_lock LEFT JOIN "dbsp_meta"."dbsp_transition_journal" j ON j.run_id = $1' +
+					') INSERT INTO "dbsp_meta"."dbsp_transition_journal" ' +
+					'(run_id, seq, event, step_id, operation_ref, operation_kind, record) ' +
+					'SELECT $1, next_seq.seq, $2, $3, $4, $5::jsonb, $6::jsonb ' +
+					'FROM next_seq WHERE EXISTS (SELECT 1 FROM run_lock) RETURNING run_id',
+				params: [
+					'run:journal',
+					'intent',
+					'step:mock',
+					'postgresql:mock',
+					JSON.stringify(operation.operationKind),
+					JSON.stringify(intent),
+					metadata.planDigest,
+					'context-digest',
+					'database-id',
+					'0.1.0',
+					'replayable',
+					'1784246400.000000',
+				],
+			},
+		]);
 	});
 
-	it('allows concurrent same-run public appends to complete with distinct seqs', async () => {
+	it('refuses missing and misbound plans at open', async () => {
+		const executor = new FakeJournalExecutor();
+		const metadata = run();
+		await expect(
+			openPgTransitionJournalRun(executor, metadata.runId),
+		).rejects.toThrow('dbsp transition run metadata was not persisted');
+		await persistRun(executor, metadata);
+		executor.plans.delete(metadata.runId);
+		await expect(
+			openPgTransitionJournalRun(executor, metadata.runId),
+		).rejects.toThrow(
+			'dbsp transition run run:journal has no persisted proven plan',
+		);
+		executor.plans.set(metadata.runId, {
+			run_id: metadata.runId,
+			bound_run_id: 'run:other',
+			plan,
+		});
+		await expect(
+			openPgTransitionJournalRun(executor, metadata.runId),
+		).rejects.toBeInstanceOf(TransitionRunIdentityMismatchError);
+		expect(executor.events).toEqual([]);
+	});
+
+	it('rejects copied handles and conflicting or missing record metadata before SQL', async () => {
+		const executor = new FakeJournalExecutor();
+		const metadata = run();
+		const other = { ...metadata, runId: 'run:other' };
+		await persistRun(executor, metadata);
+		await persistRun(executor, other);
+		const handle = await openPgTransitionJournalRun(executor, metadata.runId);
+		const fields = {
+			stepId: 'step:mock',
+			operation,
+			recordedAt: '2026-07-17T00:00:00.100Z',
+		};
+		const record = { ...fields, runId: metadata.runId, run: metadata };
+		const queryCount = executor.sql.length;
+		await expect(appendIntentJournal({ ...handle }, record)).rejects.toThrow(
+			'dbsp transition journal intent requires an opened run',
+		);
+		for (const [invalid, message] of [
+			[{ ...record, runId: other.runId, run: other }, 'intent run id mismatch'],
+			[{ ...record, run: other }, 'intent run id mismatch'],
+			[{ ...fields, run: metadata }, 'intent run id mismatch'],
+			[{ ...fields, runId: metadata.runId }, 'missing run metadata'],
+			[
+				{
+					...record,
+					run: { ...metadata, startedAt: '2026-07-17T00:00:00.001Z' },
+				},
+				'already exists with different metadata',
+			],
+		] as const) {
+			await expect(appendIntentJournal(handle, invalid)).rejects.toThrow(
+				message,
+			);
+		}
+		expect(executor.sql).toHaveLength(queryCount);
+		expect(executor.events).toEqual([]);
+	});
+
+	it('reports a zero-row intent write as stale when record metadata is equivalent', async () => {
+		const executor = new FakeJournalExecutor();
+		const metadata = run();
+		const { replayability: _replayability, ...recordRun } = metadata;
+		await persistRun(executor, metadata);
+		const handle = await openPgTransitionJournalRun(executor, metadata.runId);
+		executor.refuseIntentWrite = true;
+		const record: DurableIntentRecord = {
+			runId: metadata.runId,
+			run: { ...recordRun, startedAt: '2026-07-17T09:00:00.000+09:00' },
+			stepId: 'step:mock',
+			operation,
+			recordedAt: '2026-07-17T00:00:00.100Z',
+		};
+		const result = appendIntentJournal(handle, record);
+		await expect(result).rejects.toThrow(
+			'dbsp transition run run:journal no longer matches the opened journal run and bound plan',
+		);
+		expect(executor.events).toEqual([]);
+		executor.refuseIntentWrite = false;
+		await appendIntentJournal(handle, record);
+		expect(executor.events).toMatchObject([{ run_id: 'run:journal', seq: 1 }]);
+	});
+
+	it('records distinct sequence receipts from the journal test executor', async () => {
 		const executor = new FakeJournalExecutor();
 		const metadata = run();
 		const intent: DurableIntentRecord = {
@@ -870,7 +1021,10 @@ describe('transition journal primitive', () => {
 		};
 
 		await persistRun(executor, metadata);
-		await appendIntentJournal(executor, intent);
+		await appendIntentJournal(
+			await openPgTransitionJournalRun(executor, metadata.runId),
+			intent,
+		);
 		await Promise.all([
 			appendCompletionJournal(executor, operation, firstCompletion),
 			appendCompletionJournal(executor, operation, secondCompletion),
@@ -903,7 +1057,10 @@ describe('transition journal primitive', () => {
 		};
 
 		await persistRun(executor, metadata);
-		await appendIntentJournal(executor, intent);
+		await appendIntentJournal(
+			await openPgTransitionJournalRun(executor, metadata.runId),
+			intent,
+		);
 		executor.runs.delete(metadata.runId);
 		executor.events.splice(0);
 
@@ -939,7 +1096,10 @@ describe('transition journal primitive', () => {
 		};
 
 		await persistRun(executor, metadata);
-		await appendIntentJournal(executor, intent);
+		await appendIntentJournal(
+			await openPgTransitionJournalRun(executor, metadata.runId),
+			intent,
+		);
 		await appendObservedJournal(executor, journal);
 
 		expect(executor.runUpsertAttempts).toBe(1);
@@ -1015,7 +1175,16 @@ describe('transition journal primitive', () => {
 			started_at: metadata.startedAt,
 		});
 
-		await expect(appendIntentJournal(executor, intent)).rejects.toThrow(
+		executor.plans.set(metadata.runId, {
+			run_id: metadata.runId,
+			bound_run_id: metadata.runId,
+			plan,
+		});
+		const journalRun = await openPgTransitionJournalRun(
+			executor,
+			metadata.runId,
+		);
+		await expect(appendIntentJournal(journalRun, intent)).rejects.toThrow(
 			/different metadata/,
 		);
 		expect(executor.events).toHaveLength(0);

@@ -359,6 +359,25 @@ class FakeEnumPool {
 			}
 			return { rows: [] };
 		}
+		if (sql.includes(' AS plan_run_id,')) {
+			const run = this.runs.get(String(params?.[0]));
+			const plan = this.plans.get(String(params?.[0]));
+			return {
+				rows: run
+					? [
+							{
+								...run,
+								started_at_epoch: '0.000000',
+								plan_run_id: plan?.run_id ?? null,
+								bound_run_id: plan?.bound_run_id ?? null,
+							},
+						]
+					: [],
+			};
+		}
+		if (sql.endsWith('RETURNING run_id')) {
+			return { rows: [{ run_id: params?.[0] }] };
+		}
 		if (sql.includes('FROM "dbsp_meta"."dbsp_transition_run_plan"')) {
 			return {
 				rows: [this.plans.get(String(params?.[0]))].filter(

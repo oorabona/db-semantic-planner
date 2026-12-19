@@ -2,6 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 
 const fixture = vi.hoisted(() => {
 	const appendIntent = vi.fn(async () => undefined);
+	const journalRun = {};
+	const openJournalRun = vi.fn(async () => journalRun);
+	const readLease = { session: {}, release: vi.fn(async () => undefined) };
+	const acquireExclusiveLease = vi.fn(async () => readLease);
 	const reservations = vi.fn(async () => []);
 	const chain = vi.fn(async () => ({ events: [] }));
 	const journal = {
@@ -30,11 +34,18 @@ const fixture = vi.hoisted(() => {
 		events: [],
 	};
 	return {
+		acquireExclusiveLease,
 		appendIntent,
 		chain,
 		journal,
 		journalReadError: undefined as Error | undefined,
+		journalLease: { session: {}, release: vi.fn(async () => undefined) },
+		journalRun,
+		openJournalRun,
+		initialLease: { session: {}, release: vi.fn(async () => undefined) },
+		readLease,
 		reservations,
+		recoveryLease: { session: {}, release: vi.fn(async () => undefined) },
 	};
 });
 
@@ -47,6 +58,7 @@ vi.mock('@dbsp/adapter-pgsql', async (importOriginal) => {
 		...actual,
 		appendIntentJournal: fixture.appendIntent,
 		createPgTransitionLessor: vi.fn(() => ({})),
+		openPgTransitionJournalRun: fixture.openJournalRun,
 		readPgLedgerAddressChain: fixture.chain,
 		readPgLedgerReservationsForExecution: fixture.reservations,
 		readTransitionJournal: vi.fn(async () => {
@@ -73,11 +85,10 @@ vi.mock('@dbsp/adapter-pgsql/internal', async (importOriginal) => {
 
 vi.mock('@dbsp/core/internal', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('@dbsp/core/internal')>();
-	const lease = { session: {}, release: vi.fn(async () => undefined) };
 	return {
 		...actual,
-		acquireTransitionLease: vi.fn(async () => lease),
-		acquireExclusiveTransitionLease: vi.fn(async () => lease),
+		acquireTransitionLease: vi.fn(async () => fixture.initialLease),
+		acquireExclusiveTransitionLease: fixture.acquireExclusiveLease,
 	};
 });
 
@@ -234,42 +245,76 @@ describe('apply persisted generator material', () => {
 		}
 	});
 
-	it('retries a recorded generator attempt with no ledger evidence and records a new attempt', async () => {
-		const previous = {
-			events: fixture.journal.events,
-			plan: fixture.journal.plan,
-			planDigest: fixture.journal.run.planDigest,
-		};
-		prepareReplayableGeneratorJournal();
-		executeGeneratorPlan.mockImplementationOnce(async (input) => {
-			await input.recordAttempt('dbsp.generator.execution.minted-attempt');
-			return { outcome: 'completed' };
-		});
-		try {
-			await expect(
-				runApply(
+	it.each([undefined, 'open', 'append'] as const)(
+		'uses the intent lease when retrying a recorded generator attempt (failure: %s)',
+		async (failurePhase) => {
+			const previous = {
+				events: fixture.journal.events,
+				plan: fixture.journal.plan,
+				planDigest: fixture.journal.run.planDigest,
+			};
+			prepareReplayableGeneratorJournal();
+			fixture.acquireExclusiveLease
+				.mockResolvedValueOnce(fixture.readLease)
+				.mockResolvedValueOnce(fixture.recoveryLease)
+				.mockResolvedValueOnce(fixture.journalLease);
+			fixture.openJournalRun.mockClear();
+			fixture.appendIntent.mockClear();
+			fixture.readLease.release.mockClear();
+			fixture.journalLease.release.mockClear();
+			const failure = new Error(`journal ${failurePhase} failed`);
+			if (failurePhase === 'open')
+				fixture.openJournalRun.mockRejectedValueOnce(failure);
+			if (failurePhase === 'append')
+				fixture.appendIntent.mockRejectedValueOnce(failure);
+			executeGeneratorPlan.mockImplementationOnce(async (input) => {
+				await input.recordAttempt('dbsp.generator.execution.minted-attempt');
+				return { outcome: 'completed' };
+			});
+			try {
+				const result = runApply(
 					fixture.journal.run.runId,
 					{
 						db: 'postgres://must-not-connect',
 						planDigest: fixture.journal.run.planDigest,
 					},
 					{} as never,
-				),
-			).resolves.toMatchObject({ outcome: 'completed' });
-			expect(fixture.appendIntent).toHaveBeenCalledWith(
-				expect.anything(),
-				expect.objectContaining({
-					executionId: 'dbsp.generator.execution.minted-attempt',
-				}),
-			);
-		} finally {
-			executeGeneratorPlan.mockReset();
-			fixture.reservations.mockReset();
-			fixture.journal.events = previous.events;
-			fixture.journal.plan = previous.plan;
-			fixture.journal.run.planDigest = previous.planDigest;
-		}
-	});
+				);
+				if (failurePhase === undefined)
+					await expect(result).resolves.toMatchObject({ outcome: 'completed' });
+				else await expect(result).rejects.toBe(failure);
+				expect(fixture.openJournalRun).toHaveBeenCalledExactlyOnceWith(
+					fixture.journalLease.session,
+					fixture.journal.run.runId,
+				);
+				if (failurePhase === 'open')
+					expect(fixture.appendIntent).not.toHaveBeenCalled();
+				else
+					expect(fixture.appendIntent).toHaveBeenCalledExactlyOnceWith(
+						fixture.journalRun,
+						expect.objectContaining({
+							executionId: 'dbsp.generator.execution.minted-attempt',
+						}),
+					);
+				expect(fixture.journalLease.release).toHaveBeenCalledExactlyOnceWith();
+				expect(
+					fixture.readLease.release.mock.invocationCallOrder[0],
+				).toBeLessThan(fixture.openJournalRun.mock.invocationCallOrder[0]!);
+				const lastJournalCall =
+					fixture.appendIntent.mock.invocationCallOrder[0] ??
+					fixture.openJournalRun.mock.invocationCallOrder[0];
+				expect(lastJournalCall).toBeLessThan(
+					fixture.journalLease.release.mock.invocationCallOrder[0]!,
+				);
+			} finally {
+				executeGeneratorPlan.mockReset();
+				fixture.reservations.mockReset();
+				fixture.journal.events = previous.events;
+				fixture.journal.plan = previous.plan;
+				fixture.journal.run.planDigest = previous.planDigest;
+			}
+		},
+	);
 
 	it('OBL-LIFE2: substituted declaration resolves to a digest refusal, never a throw', async () => {
 		await expect(

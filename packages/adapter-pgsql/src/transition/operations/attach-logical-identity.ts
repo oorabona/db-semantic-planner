@@ -36,9 +36,9 @@ import { observationContextMatches } from '../context-match.js';
 import { assumptionId } from '../ids.js';
 import {
 	appendCompletionJournal,
-	appendIntentJournal,
 	appendObservedJournal,
 	renderCreateDbspMetaSchemaSql,
+	writePgTransitionIntent,
 } from '../journal.js';
 import {
 	assertLogicalIdentityCarrierTableManagedIfPresent,
@@ -732,7 +732,7 @@ export function createAttachLogicalIdentityOperationRuntime() {
 			client: TransitionExecutionClient,
 			record: DurableIntentRecord,
 		) {
-			await appendIntentJournal(clientQuery(client), record);
+			await writePgTransitionIntent(clientQuery(client), record);
 		},
 		async begin(client: TransitionExecutionClient) {
 			await clientQuery(client).query('BEGIN');
