@@ -1,4 +1,12 @@
-import { any, createOrm, eq, normalizeSQL, schema } from '@dbsp/core';
+import {
+	any,
+	createOrm,
+	eq,
+	exists,
+	normalizeSQL,
+	ref,
+	schema,
+} from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	blogModel,
@@ -7,6 +15,7 @@ import {
 	createBlogSchema,
 	dropBlogSchema,
 	getTestAdapter,
+	getTestPool,
 	seedBlogData,
 } from './testkit/index.js';
 
@@ -41,6 +50,47 @@ describe('orm.from() table-ref API', () => {
 			email: 'alice@example.com',
 			companyId: 1,
 		});
+	});
+
+	it('refuses order-dependent relation queries and preserves distinct aliases (#1668)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.teams (id integer PRIMARY KEY);
+			CREATE TABLE ${SCHEMA}.person (id integer PRIMARY KEY, team_id integer REFERENCES ${SCHEMA}.teams);
+			CREATE TABLE ${SCHEMA}.article (id integer PRIMARY KEY, owner_id integer REFERENCES ${SCHEMA}.person);
+			INSERT INTO ${SCHEMA}.teams VALUES (2);
+			INSERT INTO ${SCHEMA}.person VALUES (1, 2);
+		`);
+		const adapter = await getTestAdapter();
+		const team = { id: 'integer' } as const;
+		const person = (as: string) => ({
+			id: 'integer' as const,
+			team_id: ref('teams', { as, inverse: 'members' }),
+		});
+		const article = (inverse: string) => ({
+			id: 'integer' as const,
+			owner_id: ref('person', { as: 'owner', inverse }),
+		});
+		const definition = (
+			articleFirst: boolean,
+			local: string,
+			inverse: string,
+		) =>
+			articleFirst
+				? { teams: team, article: article(inverse), person: person(local) }
+				: { teams: team, person: person(local), article: article(inverse) };
+
+		for (const articleFirst of [false, true]) {
+			const db = schema(definition(articleFirst, 'team', 'owned_articles'));
+			const orm = createOrm({ schema: db, adapter }).withSchema(SCHEMA);
+			const rows = (relation: string) =>
+				orm.select('person').columns(['id']).where(exists(relation)).all();
+			expect(await rows('team')).toEqual([{ id: 1 }]);
+			expect(await rows('owned_articles')).toEqual([]);
+			expect(() =>
+				schema(definition(articleFirst, 'shared', 'shared')),
+			).toThrow(expect.objectContaining({ name: 'SchemaValidationError' }));
+		}
 	});
 
 	it('matches select() SQL and execution results for the same query', async () => {

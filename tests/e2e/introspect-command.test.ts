@@ -503,6 +503,120 @@ void dbSchema.tables.parents.childs;
 		});
 	});
 
+	it.each([
+		['truncate_id', 'truncate_id', 'integer CONSTRAINT truncate_owner'],
+		['part.owner_id', 'part.owner_id', 'integer CONSTRAINT part_owner'],
+		['_id', '_id', 'integer CONSTRAINT empty_owner'],
+		['partOwnerId', 'part_owner_id', 'integer CONSTRAINT camel_owner'],
+	])(
+		'exports a reachable FK for column %s',
+		async (column, physical, declaration) => {
+			const source = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+			CREATE TABLE "${source}".owners (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".things (
+				id integer PRIMARY KEY,
+				"${physical}" ${declaration} REFERENCES "${source}".owners
+			);
+		`);
+			const { model, output } = await exportCatalog(
+				source,
+				column === physical ? 'preserve' : 'snake_case',
+			);
+			const { dbSchema } = await import(pathToFileURL(output).href);
+			const [local] = model.getRelationsFrom('things');
+			const [inverse] = model.getRelationsFrom('owners');
+			if (!local || !inverse)
+				throw new Error('Expected both exported relations');
+			expect(local).toMatchObject({
+				foreignKey: column,
+				target: 'owners',
+				type: 'belongsTo',
+			});
+			expect(inverse).toMatchObject({
+				foreignKey: column,
+				target: 'things',
+				type: 'hasMany',
+			});
+			for (const relation of [local, inverse]) {
+				expect(relation.name).not.toMatch(/^$|\.|^truncate$/);
+				expect(
+					dbSchema.tables[relation.source][relation.name][RELATION_META],
+				).toEqual({
+					target: relation.target,
+					type: relation.type,
+				});
+			}
+		},
+	);
+
+	it('allocates hierarchy roles around occupied columns and suffixes', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".hierarchy (
+				id integer PRIMARY KEY,
+				parent integer,
+				parent_ref integer,
+				parent_ref2 integer,
+				parent_id integer CONSTRAINT self_parent REFERENCES "${source}".hierarchy
+			);
+		`);
+		const { model, output } = await exportCatalog(source);
+		const { dbSchema } = await import(pathToFileURL(output).href);
+		const relations = model.getRelationsFrom('hierarchy');
+		expect(relations).toHaveLength(4);
+		for (const relation of relations) {
+			expect(relation).toMatchObject({
+				target: 'hierarchy',
+				foreignKey: 'parent_id',
+			});
+			expect(dbSchema.tables.hierarchy[relation.name][RELATION_META]).toEqual({
+				target: 'hierarchy',
+				type: relation.type,
+			});
+		}
+	});
+
+	it('reserves the derived inverse of an alias-less composite self-reference', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".owners (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".nodes (
+				id integer NOT NULL,
+				region integer NOT NULL,
+				parent_id integer,
+				parent_region integer,
+				nodes_id integer CONSTRAINT nodes_owner REFERENCES "${source}".owners,
+				PRIMARY KEY (id, region),
+				CONSTRAINT nodes_parent FOREIGN KEY (parent_id, parent_region)
+					REFERENCES "${source}".nodes (id, region)
+			);
+		`);
+		const { model, output } = await exportCatalog(source);
+		const { dbSchema } = await import(pathToFileURL(output).href);
+		expect(model.getRelation('nodes.nodes')).toMatchObject({
+			foreignKey: ['parent_id', 'parent_region'],
+			target: 'nodes',
+			type: 'hasMany',
+		});
+		expect(dbSchema.tables.nodes.nodes[RELATION_META]).toEqual({
+			target: 'nodes',
+			type: 'hasMany',
+		});
+		const owner = model
+			.getRelationsFrom('nodes')
+			.find(({ target }) => target === 'owners');
+		if (!owner) throw new Error('Expected the exported owner relation');
+		expect(owner).toMatchObject({ foreignKey: 'nodes_id', type: 'belongsTo' });
+		expect(dbSchema.tables.nodes[owner.name][RELATION_META]).toEqual({
+			target: 'owners',
+			type: 'belongsTo',
+		});
+	});
+
 	it('preserves the historical composite navigation alongside an unnamed singleton', async () => {
 		const target = await emptySchema();
 		const pool = await getTestPool();

@@ -326,8 +326,6 @@ describe('DX-CATA-1: .exists() and .existsDump()', () => {
 				name: 'string',
 				parentId: ref('categories', {
 					nullable: true,
-					as: 'parent',
-					inverse: 'children',
 					roles: { parent: 'parent', children: 'children' },
 				}),
 			},

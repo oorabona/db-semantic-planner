@@ -2,6 +2,7 @@ import { NotYetSupportedError } from '@dbsp/types';
 import { expect, it } from 'vitest';
 import { plan } from '../planner.js';
 import { exists } from './filters.js';
+import { createOrm } from './orm.js';
 import {
 	manyToMany,
 	ref,
@@ -10,6 +11,8 @@ import {
 	SchemaValidationError,
 	schema,
 } from './schema.js';
+import { RELATION_META } from './table-ref.js';
+import { createMockAdapter } from './test-utils.js';
 
 const definition: SchemaDefinition = {
 	posts: { id: 'integer' },
@@ -71,6 +74,57 @@ it('emits exact forward and inverse declarations', () => {
 		targetKey: ['id'],
 	});
 });
+
+it('keeps both declared many-to-many names reachable on both maps in each order', () => {
+	for (const input of [
+		definition,
+		Object.fromEntries(Object.entries(definition).reverse()),
+	]) {
+		const db = schema(input, undefined, options());
+		const orm = createOrm({ schema: db, adapter: createMockAdapter() });
+		for (const tables of [db.tables, orm.tables]) {
+			const posts: object = Reflect.get(tables, 'posts') ?? {};
+			const tags: object = Reflect.get(tables, 'tags') ?? {};
+			expect(Reflect.get(posts, 'tags')[RELATION_META]).toEqual({
+				target: 'tags',
+				type: 'hasMany',
+			});
+			expect(Reflect.get(tags, 'posts')[RELATION_META]).toEqual({
+				target: 'posts',
+				type: 'hasMany',
+			});
+		}
+	}
+});
+
+it.each([
+	['posts', 'postId', 'tags'],
+	['tags', 'tagId', 'posts'],
+])(
+	'refuses a declared inverse shared by a many-to-many name on %s',
+	(table, column, alias) => {
+		const input = {
+			...definition,
+			watched: { id: 'integer', [column]: ref(table, { inverse: alias }) },
+		} as const;
+		const build = () => schema(input, undefined, options());
+		expect(build).toThrow(SchemaValidationError);
+		expect(build).toThrow(`relation name "${table}"."${alias}"`);
+		expect(build).toThrow(`"watched"."${column}"`);
+		expect(build).toThrow('many-to-many');
+	},
+);
+
+it('refuses a many-to-many inverse that shares a DDL helper name', () => {
+	const build = () =>
+		schema(
+			definition,
+			undefined,
+			options('posts', 'tags', 'tags', 'postTags', 'truncate'),
+		);
+	expect(build).toThrow(SchemaValidationError);
+	expect(build).toThrow(/"tags"\."truncate".*many-to-many/i);
+});
 for (const [name, opts, message] of [
 	['unknown source', options('missing'), "unknown source table 'missing'"],
 	[
@@ -96,12 +150,12 @@ for (const [name, opts, message] of [
 	[
 		'column collision',
 		options('posts', 'id'),
-		"relation name 'posts.id' collides",
+		'relation name "posts"."id": collides',
 	],
 	[
 		'inverse collision',
 		options('posts', 'tags', 'tags', 'postTags', 'name'),
-		"relation name 'tags.name' collides",
+		'relation name "tags"."name": collides',
 	],
 	['relation collision', options('posts', 'post_postTags'), 'collides'],
 ] as const)
@@ -209,12 +263,12 @@ it('retains ordered composite referenced keys on both directions', () => {
 					ref('posts', {
 						columns: ['tenant', 'post'],
 						references: ['tenant', 'code'],
-						as: 'post',
+						as: 'linkedPost',
 					}),
 					ref('tags', {
 						columns: ['tenant', 'tag'],
 						references: ['tenant', 'code'],
-						as: 'tag',
+						as: 'linkedTag',
 					}),
 				],
 				indexes: [{ columns: ['tenant', 'post', 'tag'], unique: true }],

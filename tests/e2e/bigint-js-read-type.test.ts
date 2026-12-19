@@ -406,8 +406,6 @@ describe('#310 bigint js read type e2e', () => {
 					id: { type: 'integer', primaryKey: true },
 					parentId: ref('decimal_nodes', {
 						nullable: true,
-						as: 'parent',
-						inverse: 'children',
 						roles: { parent: 'parent', children: 'children' },
 					}),
 					amount: 'decimal',

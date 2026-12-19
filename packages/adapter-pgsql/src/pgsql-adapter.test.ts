@@ -2014,8 +2014,6 @@ describe('owned compiled reads', () => {
 				span: 'int4range',
 				parentId: ref('nodes', {
 					nullable: true,
-					as: 'parent',
-					inverse: 'children',
 					roles: { parent: 'parent', children: 'children' },
 				}),
 			},

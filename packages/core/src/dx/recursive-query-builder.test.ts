@@ -49,8 +49,6 @@ const categoryModel = schema({
 		name: 'string',
 		parentId: ref('categories', {
 			nullable: true,
-			as: 'parent',
-			inverse: 'children',
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},

@@ -58,8 +58,6 @@ function makeModel(composite: boolean) {
 			categories: {
 				...fields,
 				parentId: ref('categories', {
-					as: 'parent',
-					inverse: 'descendants',
 					roles: {
 						parent: 'parent',
 						children: 'children',

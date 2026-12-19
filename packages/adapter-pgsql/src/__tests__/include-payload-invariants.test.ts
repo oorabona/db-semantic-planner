@@ -1,5 +1,6 @@
 import {
 	createOrm,
+	ModelIRImpl,
 	ResultHydrator,
 	ref,
 	relationColumn,
@@ -133,13 +134,23 @@ it('an absent parent stays absent despite deeper related values', () => {
 	).toEqual([{ children: null }]);
 });
 it('special relation names are own data properties', () => {
-	const specialModel = schema({
+	const base = schema({
 		roots: { id: { type: 'integer', primaryKey: true } },
 		children: {
 			id: { type: 'integer', primaryKey: true },
-			rootId: ref('roots', { inverse: '__proto__' }),
+			rootId: ref('roots', { inverse: 'related' }),
 		},
 	}).model;
+	const specialModel = new ModelIRImpl(
+		new Map(base.tables),
+		new Map(
+			Array.from(base.relations, ([key, relation]) =>
+				key === 'roots.related'
+					? ['roots.__proto__', { ...relation, name: '__proto__' }]
+					: [key, relation],
+			),
+		),
+	);
 	const adapter = createPgCompileOnlyAdapter({ model: specialModel });
 	const report = createOrm({ model: specialModel, adapter })
 		.select('roots')

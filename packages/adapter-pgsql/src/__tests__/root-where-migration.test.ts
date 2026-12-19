@@ -776,8 +776,6 @@ describe('HAVING, CASE WHEN and aggregate FILTER resolve through the root resolv
 			deletedAt: { type: 'timestamp', nullable: true },
 			parentId: ref('categories', {
 				nullable: true,
-				as: 'parent',
-				inverse: 'children',
 				roles: { parent: 'parent', children: 'children' },
 			}),
 		},
@@ -1484,8 +1482,6 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 			period: { type: 'daterange' },
 			parentId: ref('categories', {
 				nullable: true,
-				as: 'parent',
-				inverse: 'children',
 				roles: { parent: 'parent', children: 'children' },
 			}),
 		},
