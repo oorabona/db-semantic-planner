@@ -943,6 +943,7 @@ describe('ADR-0003 transition executor recovery', () => {
 			target,
 		);
 		expect(resumed.recoveryOutcome).toBe('recovery-unknown-step-result');
+		expect(resumed).not.toHaveProperty('kind');
 
 		expect(resumed.assessment.decision).toBe('blocked');
 		expect(resumed.assessment.continuation).toBe('human-intervention-required');

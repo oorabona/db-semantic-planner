@@ -2362,6 +2362,7 @@ describe('createComparator', () => {
 		};
 		const baseIssuer = issuer(true);
 		const observe = vi.fn(baseIssuer.execute);
+		const readContext = vi.fn(async () => proofContext);
 		const customRegistry = createPackRegistry([
 			{
 				rules: [equivalenceRule],
@@ -2369,7 +2370,7 @@ describe('createComparator', () => {
 				issuer: {
 					...baseIssuer,
 					execute: observe,
-					readContext: async () => proofContext,
+					readContext,
 				},
 				equivalence,
 			},
@@ -2390,6 +2391,7 @@ describe('createComparator', () => {
 		const rawClient = { connect: vi.fn(), query: vi.fn(), release: vi.fn() };
 		const refused = await prover.prove(compare, rawClient as never, context);
 		expect(refused.kind).toBe('invalid-target');
+		expect(readContext).not.toHaveBeenCalled();
 		expect(observe).not.toHaveBeenCalled();
 		expect(rawClient.connect).not.toHaveBeenCalled();
 		expect(rawClient.query).not.toHaveBeenCalled();
@@ -2398,6 +2400,7 @@ describe('createComparator', () => {
 		const outcome = await prover.prove(compare, proofTarget(), context);
 
 		expect(outcome.kind).toBe('no-drift');
+		expect(readContext).toHaveBeenCalled();
 		expect(observe).toHaveBeenCalled();
 		const retryContext = seenContexts.find(
 			(item) => item.proofObservationContext !== undefined,
@@ -2903,13 +2906,21 @@ describe('createProver', () => {
 			);
 
 			expect(outcome.kind).toBe('invalid-target');
-			expect(outcome.assessment.reasons.map((reason) => reason.code)).toEqual([
-				'invalid-target',
-			]);
-			expect(outcome.assessment.reasons[0]).not.toHaveProperty('fact');
-			expect(outcome.assessment.continuation).toBe(
-				'human-intervention-required',
-			);
+			expect(outcome.assessment).toStrictEqual({
+				decision: 'blocked',
+				assurance: 'unproven',
+				lifecycle: 'planned',
+				continuation: 'human-intervention-required',
+				reasons: [
+					{
+						code: 'invalid-target',
+						artifact: { id: 'dbsp.core.transition.prover', version: '0.1.0' },
+						detail:
+							'The supplied transition target was refused because it is not a core-minted protocol-v2 lessor carrying a revocation capability.',
+						scope: [],
+					},
+				],
+			});
 			expect(target.connect).not.toHaveBeenCalled();
 			expect(target.query).not.toHaveBeenCalled();
 			expect(target.release).not.toHaveBeenCalled();

@@ -744,11 +744,11 @@ describe('resumeTransitionRun', () => {
 	});
 
 	it.each([
-		{ withContract: true, reason: 'invalid-target', declarationReads: 1 },
-		{ withContract: false, reason: 'context-mismatch', declarationReads: 0 },
+		{ withContract: true, reason: 'invalid-target' },
+		{ withContract: false, reason: 'context-mismatch' },
 	])(
 		'checks the recovery contract and target before admission (contract $withContract)',
-		async ({ withContract, reason, declarationReads }) => {
+		async ({ withContract, reason }) => {
 			const base = planShape();
 			const plan = withContract
 				? {
@@ -784,12 +784,15 @@ describe('resumeTransitionRun', () => {
 			);
 
 			expect(result.assessment.reasons[0]?.code).toBe(reason);
-			if (withContract) expect(result.kind).toBe('invalid-target');
-			else
+			if (withContract) {
+				expect(result.kind).toBe('invalid-target');
+				expect(inspectDeclaration).toHaveBeenCalled();
+			} else {
 				expect(result.assessment.reasons[0]?.detail).toContain(
 					'recovery admission contract is invalid',
 				);
-			expect(inspectDeclaration).toHaveBeenCalledTimes(declarationReads);
+				expect(inspectDeclaration).not.toHaveBeenCalled();
+			}
 			expect(admitRecovery).not.toHaveBeenCalled();
 			expect(readContext).not.toHaveBeenCalled();
 		},

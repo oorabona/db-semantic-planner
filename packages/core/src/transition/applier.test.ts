@@ -1095,7 +1095,10 @@ describe('createApplier', () => {
 		expect(target.query).not.toHaveBeenCalled();
 		expect(target.release).not.toHaveBeenCalled();
 		expect(persisted).not.toHaveBeenCalled();
+		expect(rt.observeContext).not.toHaveBeenCalled();
 		expect(rt.writeIntentJournal).not.toHaveBeenCalled();
+		expect(rt.writeCompletionJournal).not.toHaveBeenCalled();
+		expect(rt.writeObservedJournal).not.toHaveBeenCalled();
 		expect(rt.acquireLocks).not.toHaveBeenCalled();
 		expect(rt.executeOperation).not.toHaveBeenCalled();
 	});
