@@ -2,9 +2,9 @@
 	"version": 1,
 	"files": {
 		"README.md": {
-			"explicit-skip": 2,
-			"real-db-only": 0,
-			"heuristic-fragment": 1
+			"explicit-skip": 0,
+			"real-db-only": 1,
+			"heuristic-fragment": 0
 		},
 		"packages/types/README.md": {
 			"explicit-skip": 1,

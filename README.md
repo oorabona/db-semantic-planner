@@ -1,7 +1,7 @@
 # db-semantic-planner
 
 [![npm](https://img.shields.io/npm/v/@dbsp/core)](https://www.npmjs.com/package/@dbsp/core)
-[![Tests](https://img.shields.io/badge/tests-7%2C700%2B-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-36%2C800%2B-brightgreen)](https://github.com/oorabona/db-semantic-planner/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-blue)]()
 
@@ -20,26 +20,25 @@ Most ORMs hide SQL behind abstractions that break the moment you need to debug a
 ## The Solution
 
 ```typescript
-const result = await orm
+const result = orm
   .select('users')
   .where(eq('active', true))
   .include('posts')
   .dump();
 
 // result.sql
-// → SELECT "u".*, COALESCE(...) AS "posts"
-//     FROM "users" "u"
-//     -- COALESCE wraps a correlated json_agg subquery for posts
+// → SELECT users.*, COALESCE(...) AS posts_json
+//     FROM users WHERE users.active = $1
 
 // result.plan.decisions
 // → [{ type: 'include-strategy', choice: 'json_agg',
-//      context: { relation: 'posts', ... },
+//      context: { intentPath: 'include[0]', ... },
 //      reasoning: 'Relation users.posts (hasMany, cardinality: many) - using json_agg selected by nested output', ... }]
 
 // result.params → [true]
 ```
 
-The planner selects relation filters (EXISTS or JOIN) by cardinality and include strategies by query shape and dialect capabilities, then surfaces every decision via `dump()`. Nothing is hidden.
+Relation predicates compile to correlated EXISTS expressions. The planner selects include strategies using relation hints, query shape and dialect capabilities. Inspect its decisions with `dump()`.
 
 ---
 
@@ -50,13 +49,13 @@ The planner selects relation filters (EXISTS or JOIN) by cardinality and include
 | Query plan inspection | Yes | No | No | No |
 | Decision transparency | Yes | No | No | No |
 | Auto N+1 prevention | Yes | Yes | Yes | No |
-| Include strategies | 4 (join, json_agg, lateral, cte) | 1 (findMany) | Partial | No |
+| Include strategies | join, json_agg, lateral, cte | [join or query (v7 preview)](https://www.prisma.io/docs/orm/v7/reference/prisma-client-reference#relationloadstrategy-preview) | Partial | No |
 | Multi-tenant (schema-per-tenant) | Built-in | Manual | Manual | Manual |
 | Type-safe queries | Yes | Yes | Yes | Yes |
 | Zero codegen | Yes | No | Yes | Yes |
 | PostgreSQL extensions (pgvector, BM25) | Built-in helpers | Raw SQL | Raw SQL | Raw SQL |
 
-See [full comparison](https://oorabona.github.io/db-semantic-planner/comparison) with 16 tools.
+See the [full comparison](https://oorabona.github.io/db-semantic-planner/comparison).
 
 ---
 
@@ -64,8 +63,10 @@ See [full comparison](https://oorabona.github.io/db-semantic-planner/comparison)
 
 ### Install
 
+dbsp supports PostgreSQL 15 through 18. The catalogue test matrix covers each supported major.
+
 ```bash
-pnpm add @dbsp/core @dbsp/adapter-pgsql
+pnpm add @dbsp/core @dbsp/adapter-pgsql pg
 ```
 
 ### Define Your Schema
@@ -75,17 +76,23 @@ import { schema, ref } from '@dbsp/core';
 
 const db = schema({
   users: {
-    id: 'uuid',
+    id: { type: 'uuid', primaryKey: true, default: 'gen_random_uuid()' },
     name: 'string',
-    email: 'string',
-    createdAt: 'timestamp',
+    email: { type: 'string', unique: true },
+    active: { type: 'boolean', default: true },
+    createdAt: { type: 'timestamp', default: 'now()' },
   },
   posts: {
-    id: 'uuid',
+    id: { type: 'uuid', primaryKey: true },
     title: 'string',
     content: { type: 'text', nullable: true },
-    authorId: ref('users'),
+    authorId: ref('users', { as: 'author', inverse: { name: 'posts', many: true } }),
     published: 'boolean',
+  },
+  comments: {
+    id: { type: 'uuid', primaryKey: true },
+    body: 'text',
+    postId: ref('posts', { as: 'post', inverse: { name: 'comments', many: true } }),
   },
 });
 ```
@@ -104,7 +111,7 @@ const orm = createOrm({
   adapter: createPgAdapter(pool),
 });
 
-const activeUsers = orm
+const activeUsersDump = orm
   .select('users')
   .where(eq('active', true))
   .dump();
@@ -113,21 +120,21 @@ const activeUsers = orm
 ### Load Relations
 
 ```typescript
-// doctest: skip — exec-only operation; requires a real PostgreSQL connection
-// Relations are inferred from ref() — no configuration needed
+// doctest: real-db-only — all() loads the nested relations from PostgreSQL.
 const usersWithPosts = await orm
   .select('users')
-  .include('posts')
   .include('posts.comments')
   .all();
 ```
+
+Use the relation names declared by `ref()`. The inverse declarations above name `users.posts` and `posts.comments` and give the table map their to-many cardinality with `many: true`.
 
 ### Inspect Everything
 
 ```typescript
 const dump = orm.select('users').where(eq('active', true)).dump();
 
-console.log(dump.sql);     // SELECT "users".* FROM "users" WHERE "active" = $1
+console.log(dump.sql);     // SELECT users.* FROM users WHERE users.active = $1
 console.log(dump.params);  // [true]
 console.log(dump.plan);    // { decisions: [...], warnings: [...] }
 ```
@@ -138,7 +145,7 @@ See the [Getting Started guide](https://oorabona.github.io/db-semantic-planner/g
 
 ## Features
 
-**Semantic Planning** — The planner chooses relation filters by cardinality and include strategies by query shape and dialect capabilities. No configuration required.
+**Semantic Planning** — Relation predicates use EXISTS. The planner also selects include strategies for queries with related data.
 
 ```typescript
 // doctest: typecheck
@@ -161,27 +168,28 @@ __orm.select('users')
 **Observability** — Select and mutation dumps expose SQL and bound values in `params`. Planned reads also expose their plan. Subquery dumps expose their query intent.
 
 ```typescript
-const { sql, params } = orm.insert('users').values({ name: 'Alice' }).dump();
+const { sql, params } = orm.insert('users')
+  .values({ name: 'Alice', email: 'alice@example.com' }).dump();
 ```
 
-**Multi-tenant** — Schema-per-tenant isolation with `withSchema()`. The ORM qualifies the table names it generates with the configured schema. For caller-authored `orm.sql()` statements, qualify table names in the SQL when the schema matters.
+**Multi-tenant** — `withSchema()` qualifies ORM-generated table names with the configured schema. Use `orm.sql(text, params)` for caller-authored SQL and qualify its table names explicitly when targeting a schema.
 
 ```typescript
 const tenantOrm = orm.withSchema('acme_corp');
 tenantOrm.select('users').dump();
-// → SELECT * FROM "acme_corp"."users"
+// → SELECT users.* FROM acme_corp.users
 ```
 
-**Expression Primitives** — Type-safe `op()`, `fn()`, `ref()`, `cast()` for complex PostgreSQL expressions without raw SQL.
+**Expression Primitives** — Build expressions with `op()`, `fn()`, `exprRef()` and `cast()`.
 
 ```typescript
-.orderBy(op('<=>', ref('embedding'), cast(param(queryVec), 'vector')))
+orm.select('users').columns([fn('lower', exprRef('name')).as('normalized_name')]).dump();
 ```
 
 **Recursive Queries** — Hierarchies via `include({ recursive: true })` with automatic CTE generation.
 
 ```typescript
-orm.select('categories').where(eq('id', 5))
+orm.select('categories').where(eq('id', '550e8400-e29b-41d4-a716-446655440000'))
   .include('parent', { recursive: true, direction: 'ancestors' })
   .dump();
 ```
@@ -199,23 +207,25 @@ orm.upsert('users').values({ email: 'alice@example.com', name: 'Alice' })
 users | where active = true | select id, name | limit 10
 ```
 
-**DDL Management** — Schema introspection, diff, and migration generation against a live PostgreSQL instance.
+**DDL Management** — Schema introspection, diff, and migration generation against a live PostgreSQL instance. `@dbsp/adapter-pgsql` exports the PostgreSQL index method type `PgIndexMethod`.
+
+Save the declaration with `export default db` in `dbsp.schema.ts`. With `@dbsp/cli` installed, compare it with the live database.
 
 ```bash
-dbsp verify --schema ./dbsp.schema.ts --db postgres://localhost/mydb
+pnpm exec dbsp verify --schema ./dbsp.schema.ts --db "$DATABASE_URL"
 ```
 
-**pgvector + ParadeDB** — Built-in helpers for vector similarity search and full-text BM25. No raw SQL.
+**pgvector + ParadeDB** — PostgreSQL adapter helpers for vector search and BM25 on databases with the corresponding extensions. For a `vector` column, order by L2 distance to find the nearest rows.
 
 ```typescript
-// doctest: skip — exec-only operation (.all() requires a real PostgreSQL connection); the `docs` table is also not in the default doctest preamble (preamble uses `documents`)
-import { cosineDistance } from '@dbsp/adapter-pgsql';
-orm.select('docs').orderBy(cosineDistance('embedding', queryVec).as('score')).limit(10).all();
+import { l2Distance } from '@dbsp/adapter-pgsql';
+const nearest = orm.select('documents')
+  .orderBy(l2Distance('embedding', [0.1, 0.2, 0.3])).limit(10).dump();
 ```
 
 **Range Operators** — First-class PostgreSQL range type support: `rangeOverlaps()`, `rangeContains()`, `rangeContainedBy()` covering `daterange`, `int4range`, `tsrange`, and friends. No raw SQL needed.
 
-**Observability Metadata** — Pass `{ queryName, correlationId }` to `.dump()` to propagate request context to logs and traces without coupling your query layer to your observability stack.
+**Observability Metadata** — Pass `{ queryName, correlationId }` to `.dump()` to include request context in the returned metadata.
 
 ```typescript
 const requestId = 'req-abc-123'; // typically req.headers['x-request-id']
@@ -224,7 +234,7 @@ const dump = orm.select('users').where(eq('active', true))
 // dump.meta?.correlationId === requestId
 ```
 
-**Silencing DX Warnings** — DX warnings are categorized (`'dx'` vs `'runtime'`). The reserved-word column-access hint (`'dx'`) warns once per process; raw-SQL usage (`'runtime'`) fires on every non-production compile and is not deduped. Silence `'dx'` per ORM instance, or globally via env var.
+**Silencing DX Warnings** — The reserved-word column-access hint (`'dx'`) warns once per process. Using a `raw()` expression emits a `'runtime'` warning on each non-production compile. Silence `'dx'` per ORM instance or with an environment variable.
 
 ```typescript
 const orm2 = createOrm({ schema: db, adapter, suppressDxWarnings: true });
@@ -269,26 +279,40 @@ See [Production: Observability & Logging](https://oorabona.github.io/db-semantic
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-The core package is database-agnostic. It only knows about schema shapes and query intents. The adapter translates plans into parameterized SQL using PostgreSQL's native expression AST — no raw string templates.
+The core package plans queries against schema models and adapter capabilities. The PostgreSQL adapter translates those plans into parameterized SQL through its PostgreSQL AST compiler and also provides PostgreSQL-specific helpers and DDL.
 
 ---
 
 ## Packages
 
-| Package | Description |
-|---------|-------------|
-| `@dbsp/core` | Schema DSL, query intents, semantic planner, ORM API |
-| `@dbsp/adapter-pgsql` | PostgreSQL-native SQL compilation + execution (pg Pool) |
-| `@dbsp/types` | Shared type contracts (Adapter, ModelIR, IntentAST, PlanReport) |
-| `@dbsp/nql` | Natural Query Language parser (Chevrotain) |
-| `@dbsp/cli` | CLI tools: generate, verify, repl |
-| `@dbsp/mcp-server` | MCP server for AI assistant integration |
+| Package | npm version | Description |
+|---------|-------------|-------------|
+| `@dbsp/core` | 11.0.0 | Schema DSL, query intents, semantic planner, ORM API |
+| `@dbsp/adapter-pgsql` | 13.0.0 | PostgreSQL compilation and execution with a pg Pool |
+| `@dbsp/types` | 10.0.0 | Shared types for adapters, schema models, intents and plans |
+| `@dbsp/nql` | 5.0.0 | Natural Query Language parser (Chevrotain) |
+| `@dbsp/cli` | 8.0.0 | CLI commands including `generate`, `verify` and `repl` |
+| `@dbsp/mcp-server` | — | Private MCP server scaffold |
+
+---
+
+## Quality
+
+The 2026-12-19 Monocart coverage baseline combines unit tests and PostgreSQL E2E tests at [`a722fff3`](https://github.com/oorabona/db-semantic-planner/commit/a722fff39f4c34a492bed409f28fc8a72958010b).
+
+| Package | Lines | Branches | Functions |
+|---------|------:|---------:|----------:|
+| `@dbsp/core` | 94.80% | 94.86% | 96.15% |
+| `@dbsp/adapter-pgsql` | 90.80% | 83.63% | 93.05% |
+| `@dbsp/types` | 96.75% | 94.22% | 96.63% |
+| `@dbsp/nql` | 94.27% | 72.68% | 97.43% |
+| `@dbsp/cli` | 76.50% | 73.20% | 93.64% |
 
 ---
 
 ## Documentation
 
-Full documentation is published at **[dbsp.dev](https://oorabona.github.io/db-semantic-planner/)** (GitHub Pages).
+Full documentation is published on [GitHub Pages](https://oorabona.github.io/db-semantic-planner/).
 
 | Guide | Description |
 |-------|-------------|
@@ -301,8 +325,8 @@ Full documentation is published at **[dbsp.dev](https://oorabona.github.io/db-se
 | [DDL Helpers](https://oorabona.github.io/db-semantic-planner/guide/ddl-helpers) | Schema diff and DDL generation |
 | [Full-text Search](https://oorabona.github.io/db-semantic-planner/guide/full-text-search) | pgvector and ParadeDB BM25 |
 | [Recursive CTEs](https://oorabona.github.io/db-semantic-planner/guide/recursive-cte) | Tree traversal with `include()` |
-| [Comparison](https://oorabona.github.io/db-semantic-planner/comparison) | dbsp vs 16 query libraries |
-| [Examples](./examples) | Eight runnable schemas (blog, ecommerce, iam, hierarchy…) with assertions, DDL, seed, and TypeScript schema files |
+| [Comparison](https://oorabona.github.io/db-semantic-planner/comparison) | dbsp and other query libraries |
+| [Examples](./examples) | Runnable schemas with TypeScript declarations, DDL and seed data |
 
 ---
 
