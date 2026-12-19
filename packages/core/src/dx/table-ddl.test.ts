@@ -572,13 +572,17 @@ describe('orm.tables.X.indexes.drop()', () => {
 		);
 	});
 
-	it('passes the ORM schema scope to the adapter', async () => {
+	it('strips a legacy schema option when table drop uses the generic generator', async () => {
 		const { adapter, generateDropIndex } = makeDDLAdapter();
-		await getScopedIndexes(adapter, 'tenant_7').drop('idx_users_email');
-		expect(generateDropIndex).toHaveBeenCalledWith(
+		const options = { schema: 'displaced_schema', ifExists: true };
+		await getScopedIndexes(adapter, 'tenant_7').drop(
+			'idx_users_email',
+			options,
+		);
+		expect(generateDropIndex).toHaveBeenCalledExactlyOnceWith(
 			'idx_users_email',
 			'tenant_7',
-			undefined,
+			{ ifExists: true },
 		);
 	});
 
