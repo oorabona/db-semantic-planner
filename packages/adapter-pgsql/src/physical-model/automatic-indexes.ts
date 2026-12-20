@@ -32,7 +32,7 @@ export interface PgIndexInventory {
 	readonly names: ReadonlySet<string>;
 	readonly indexes: ReadonlyMap<string, PgIndexFact>;
 	readonly partitionLookupKeys: ReadonlySet<string>;
-	/** Unattached indexes on ordinary tables outside a partition hierarchy. */
+	/** Unattached indexes that back no constraint on ordinary tables outside a partition hierarchy. */
 	readonly standaloneIndexNames?: ReadonlySet<string>;
 }
 

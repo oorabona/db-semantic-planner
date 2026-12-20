@@ -478,7 +478,7 @@ async function rewriteLedger(
 }
 
 /**
- * The astix pre-port install: `symbols` created by hand with the synthetic and
+ * A downstream consumer's pre-port install had `symbols` created by hand with the synthetic and
  * body-hash indexes, adopted, then the named index chains removed so the table
  * chain is the only record, as a ledger written at 77f3e393 holds it.
  */
@@ -9968,7 +9968,7 @@ describe('PostgreSQL schema migration', () => {
 		}
 	});
 
-	it('adds astix-style NOT NULL literal-default columns to a populated managed table without a rewrite', async () => {
+	it('adds consumer-style NOT NULL literal-default columns to a populated managed table without a rewrite', async () => {
 		const pool = await getTestPool();
 		const databaseId = await database();
 		const name = 'literal_default_columns_fixture';
@@ -12072,6 +12072,64 @@ describe('PostgreSQL schema migration', () => {
 				}
 			},
 		);
+
+		it('refuses a constraint-backed historical lookup during adoption (#1718)', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema: target,
+				model: defineSchema(
+					{
+						parents: { id: { type: 'integer', primaryKey: true } },
+						children: {
+							id: { type: 'integer', primaryKey: true },
+							parent_id: ref('parents', { onDelete: 'CASCADE' }),
+						},
+					},
+					{
+						children: {
+							indexes: [{ name: 'by_parent', columns: ['parent_id'] }],
+						},
+					},
+				).model,
+			});
+			await pool.query(`
+				CREATE TABLE "${target}".parents (id integer PRIMARY KEY);
+				CREATE TABLE "${target}".children (
+					id integer PRIMARY KEY,
+					parent_id integer NOT NULL REFERENCES "${target}".parents(id) ON DELETE CASCADE,
+					CONSTRAINT idx_children_parent_id EXCLUDE USING btree (parent_id WITH =)
+				);
+				INSERT INTO "${target}".parents VALUES (1);
+				INSERT INTO "${target}".children VALUES (2,1);
+			`);
+			const historical = await liveIndexOid(target, 'idx_children_parent_id');
+			expect(historical).not.toBeNull();
+			await expect(
+				pool.query(`INSERT INTO "${target}".children VALUES (3,1)`),
+			).rejects.toMatchObject({ code: '23P01' });
+			await expect(
+				migratePg(pool, { physical }, { initialize: 'adopt-existing' }),
+			).rejects.toMatchObject({
+				refusal: 'adoption-refused',
+				changes: [
+					{
+						kind: 'create_index',
+						table: 'children',
+						index: 'by_parent',
+						details: 'Create index on (parent_id)',
+					},
+				],
+			});
+			expect(await liveIndexOid(target, 'idx_children_parent_id')).toBe(
+				historical,
+			);
+			expect(await liveIndexOid(target, 'by_parent')).toBeNull();
+			await expect(
+				pool.query(`SELECT * FROM "${target}".children`),
+			).resolves.toMatchObject({ rows: [{ id: 2, parent_id: 1 }] });
+		});
 
 		it('drops a managed partial index the model no longer declares, then reports no drift', async () => {
 			const target = await createdSymbols();

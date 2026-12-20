@@ -1779,7 +1779,8 @@ function compareIndexes(
 			if (
 				lookup !== undefined &&
 				namespace &&
-				!namespace.names.has(replacementKey)
+				!namespace.names.has(replacementKey) &&
+				!managed?.has(pgIndexAddressKey(schema.name, replacementKey))
 			) {
 				// Consume one match while keeping the lookup at its live address.
 				observedRetainedLookupsByKey.delete(key);

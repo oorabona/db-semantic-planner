@@ -345,7 +345,7 @@ const indexInventoryQuery = (oneIndex = false) => `
 		SELECT name, oid, table_name, table_oid, definition, predicate, indpred::text AS predicate_tree, key_column, tablespace,
 		       COALESCE(simple AND NOT indisunique AND indpred IS NULL
 		           AND reloptions IS NULL, false) AS automatic,
-		       ordinary_table AND NOT attached AS standalone,
+		       ordinary_table AND NOT attached AND NOT constrained AS standalone,
 		       COALESCE(simple AND relkind = 'i' AND NOT indisreplident
 		           AND NOT attached AND NOT constrained, false) AS restorable,
 		       dependency_columns, partition_lookup_columns

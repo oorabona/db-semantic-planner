@@ -514,6 +514,14 @@ export default { ...schema({}), model: new ModelIRImpl(
 					live.name,
 				]),
 			).toEqual([['first_alias', lookupName]]);
+			expect(diff.matches?.indexes.map(({ live }) => live)).toEqual([
+				{
+					name: lookupName,
+					columns: ['parent_id'],
+					valid: true,
+					ready: true,
+				},
+			]);
 			const statements = generatePhysicalMigrationSQL(diff);
 			expect(statements).toEqual([
 				`CREATE INDEX "second_alias" ON ${qualified('children')} ("parent_id");`,
@@ -637,6 +645,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 			).toEqual([
 				expect.objectContaining({
 					kind: 'create_index',
+					destructive: false,
 					meta: expect.objectContaining({
 						index: expect.objectContaining({
 							name: 'occupied_alias',
@@ -658,6 +667,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 				}),
 				expect.objectContaining({
 					kind: 'drop_index',
+					destructive: false,
 					meta: expect.objectContaining({
 						index: expect.objectContaining({
 							name: 'occupied_alias',
@@ -665,6 +675,26 @@ export default { ...schema({}), model: new ModelIRImpl(
 						}),
 					}),
 				}),
+			]);
+		});
+
+		it('keeps an alias creation when another table holds its name (#1718)', async () => {
+			await execute([
+				...generatePhysicalDDL(desired(childrenWithFk)),
+				`CREATE INDEX first_alias ON ${qualified('parents')} (id);`,
+			]);
+			const diff = await comparePhysical(
+				desired({
+					...childrenWithFk,
+					indexes: [{ name: 'first_alias', columns: ['parent_id'] }],
+				}),
+			);
+			expect(diff.matches?.indexes).toEqual([]);
+			expect(
+				generatePhysicalMigrationSQL(diff, { includeDestructive: false }),
+			).toEqual([
+				`DROP INDEX IF EXISTS ${qualified('first_alias')};`,
+				`CREATE INDEX "first_alias" ON ${qualified('children')} ("parent_id");`,
 			]);
 		});
 
@@ -680,6 +710,14 @@ export default { ...schema({}), model: new ModelIRImpl(
 					with: { fillfactor: '70' },
 				},
 				statement: `CREATE INDEX "storage_alias" ON ${qualified('children')} ("parent_id") WITH (fillfactor = 70);`,
+			},
+			{
+				index: {
+					name: 'partial_alias',
+					columns: ['parent_id'],
+					where: 'id > 0',
+				},
+				statement: `CREATE INDEX "partial_alias" ON ${qualified('children')} ("parent_id") WHERE (id > 0);`,
 			},
 		])(
 			'builds the different definition at $index.name (#1718)',
@@ -814,6 +852,42 @@ export default { ...schema({}), model: new ModelIRImpl(
 				expect(await indexOid(attached)).toBe(existing);
 			},
 		);
+
+		it('keeps a declared alias creation on a partitioned root (#1718)', async () => {
+			await execute([
+				`CREATE TABLE ${qualified('parents')} (id integer PRIMARY KEY);`,
+				`CREATE TABLE ${qualified('children')} (id integer NOT NULL, parent_id integer NOT NULL REFERENCES ${qualified('parents')}(id)) PARTITION BY RANGE (id);`,
+				`CREATE TABLE ${qualified('children_low')} PARTITION OF ${qualified('children')} FOR VALUES FROM (0) TO (100);`,
+				`CREATE INDEX ${lookupName} ON ${qualified('children')} (parent_id);`,
+			]);
+			const live = await adapter.introspect({ schema: SCHEMA });
+			const requested = model([
+				live.getTable('parents')!,
+				{
+					...live.getTable('children')!,
+					indexes: [{ name: 'by_parent', columns: ['parent_id'] }],
+				},
+				live.getTable('children_low')!,
+			]);
+			const diff = await comparePhysical(
+				createPgPhysicalModel({
+					mode: 'logical',
+					schema: SCHEMA,
+					model: requested,
+				}),
+			);
+			const historical = await indexOid(lookupName);
+			expect(historical).not.toBeNull();
+			const statements = generatePhysicalMigrationSQL(diff, {
+				includeDestructive: false,
+			});
+			expect(statements).toEqual([
+				`CREATE INDEX "by_parent" ON ${qualified('children')} ("parent_id");`,
+			]);
+			await execute(statements);
+			expect(await indexOid('by_parent')).not.toBeNull();
+			expect(await indexOid(lookupName)).toBe(historical);
+		});
 
 		it('keeps PostgreSQL observations of a missing lookup free of index requirements', async () => {
 			await execute(generatePhysicalDDL(desired(childrenWithFk, false)));

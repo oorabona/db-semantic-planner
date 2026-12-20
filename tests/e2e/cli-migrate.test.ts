@@ -211,6 +211,64 @@ describe('dbsp migrate CLI convergence', { concurrent: false }, () => {
 		},
 	);
 
+	it('refuses a missing recorded index despite an equivalent historical lookup (#1718)', async () => {
+		const { databaseUrl, directory, pool, schema } = await prepared();
+		const args = [
+			'migrate',
+			'./schema.ts',
+			'--db',
+			databaseUrl,
+			'--schema',
+			schema,
+			'--format',
+			'json',
+		];
+		const first = execute(directory, args);
+		expect(first.status, `${first.stdout}\n${first.stderr}`).toBe(0);
+		const ledger = async () =>
+			(
+				await pool.query(
+					`SELECT event_id, event_kind FROM "${schema}".dbsp_ledger_event
+				WHERE address_kind = 'index' AND address_name = 'cli_migrate_child_parent_id_index'
+				ORDER BY event_id`,
+				)
+			).rows;
+		const events = await ledger();
+		expect(events).toContainEqual(
+			expect.objectContaining({ event_kind: 'observed' }),
+		);
+		await pool.query(`
+			CREATE INDEX idx_cli_migrate_child_parent_id ON "${schema}".cli_migrate_child(parent_id);
+			DROP INDEX "${schema}".cli_migrate_child_parent_id_index;
+		`);
+		const readHistoricalOid = async () =>
+			(
+				await pool.query(
+					'SELECT pg_catalog.to_regclass($1)::oid::text AS oid',
+					[`${schema}.idx_cli_migrate_child_parent_id`],
+				)
+			).rows[0]?.oid;
+		const historical = await readHistoricalOid();
+		expect(historical).toBeTruthy();
+		const completed = execute(directory, args);
+		expect(completed.status, `${completed.stdout}\n${completed.stderr}`).toBe(
+			74,
+		);
+		expect(JSON.parse(completed.stdout)).toMatchObject({
+			outcome: 'unsupported-change',
+			exitCode: 74,
+			changes: [
+				{
+					kind: 'create_index',
+					table: 'cli_migrate_child',
+					index: 'cli_migrate_child_parent_id_index',
+				},
+			],
+		});
+		expect(await readHistoricalOid()).toBe(historical);
+		expect(await ledger()).toEqual(events);
+	});
+
 	it('creates related tables, the declared index and foreign key, then reports no drift', async () => {
 		const { databaseUrl, directory, pool, schema } = await prepared();
 		const args = [
