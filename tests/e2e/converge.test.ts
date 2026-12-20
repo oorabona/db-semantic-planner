@@ -478,7 +478,7 @@ async function rewriteLedger(
 }
 
 /**
- * The astix pre-port install: `symbols` created by hand with the synthetic and
+ * A downstream consumer's pre-port install had `symbols` created by hand with the synthetic and
  * body-hash indexes, adopted, then the named index chains removed so the table
  * chain is the only record, as a ledger written at 77f3e393 holds it.
  */
@@ -9968,7 +9968,7 @@ describe('PostgreSQL schema migration', () => {
 		}
 	});
 
-	it('adds astix-style NOT NULL literal-default columns to a populated managed table without a rewrite', async () => {
+	it('adds consumer-style NOT NULL literal-default columns to a populated managed table without a rewrite', async () => {
 		const pool = await getTestPool();
 		const databaseId = await database();
 		const name = 'literal_default_columns_fixture';
@@ -11983,6 +11983,247 @@ describe('PostgreSQL schema migration', () => {
 	describe('index records and removals', () => {
 		const withoutSynthetic = () => model([symbolsTable([bodyHash])]);
 		const withBoth = () => model([symbolsTable([synthetic, bodyHash])]);
+
+		it.each([
+			{
+				suffix: '_id',
+				applied: ['adopt_table', 'adopt_table'],
+				records: [],
+			},
+			{
+				suffix: '',
+				applied: ['adopt_table', 'adopt_table', 'adopt_index', 'adopt_index'],
+				records: ['adopt-intent', 'adopt'],
+			},
+		])(
+			'adopts a table with two lookups with suffix "$suffix" (#1718)',
+			async ({ suffix, applied, records }) => {
+				const target = await indexSchema();
+				const pool = await getTestPool();
+				const physical = createPgPhysicalModel({
+					mode: 'logical',
+					schema: target,
+					model: defineSchema(
+						{
+							parents: { id: { type: 'integer', primaryKey: true } },
+							children: {
+								id: { type: 'integer', primaryKey: true },
+								parent_id: ref('parents', {
+									as: 'parent',
+									onDelete: 'CASCADE',
+								}),
+								guardian_id: ref('parents', {
+									as: 'guardian',
+									onDelete: 'CASCADE',
+								}),
+							},
+						},
+						{
+							children: {
+								indexes: [
+									{ name: 'idx_children_parent', columns: ['parent_id'] },
+									{ name: 'idx_children_guardian', columns: ['guardian_id'] },
+								],
+							},
+						},
+					).model,
+				});
+				await pool.query(`
+				CREATE TABLE "${target}".parents (id integer PRIMARY KEY);
+				CREATE TABLE "${target}".children (
+					id integer PRIMARY KEY,
+					parent_id integer NOT NULL REFERENCES "${target}".parents(id) ON DELETE CASCADE,
+					guardian_id integer NOT NULL REFERENCES "${target}".parents(id) ON DELETE CASCADE
+				);
+				CREATE INDEX "idx_children_parent${suffix}" ON "${target}".children (parent_id);
+				CREATE INDEX "idx_children_guardian${suffix}" ON "${target}".children (guardian_id);
+				INSERT INTO "${target}".parents VALUES (1), (3);
+				INSERT INTO "${target}".children VALUES (2,1,3);
+			`);
+				const indexes = async () =>
+					(
+						await pool.query(
+							`SELECT c.oid::text AS oid, c.relname AS name, pg_get_indexdef(c.oid) AS definition
+						FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+						WHERE i.indrelid = $1::regclass ORDER BY c.relname`,
+							[`${target}.children`],
+						)
+					).rows;
+				const before = await indexes();
+				expect(before.map(({ name }) => name)).toEqual([
+					'children_pkey',
+					`idx_children_guardian${suffix}`,
+					`idx_children_parent${suffix}`,
+				]);
+				await expect(
+					migratePg(pool, { physical }, { initialize: 'adopt-existing' }),
+				).resolves.toEqual({ kind: 'applied', applied });
+				expect(await indexes()).toEqual(before);
+				await expect(
+					pool.query(`SELECT * FROM "${target}".children`),
+				).resolves.toMatchObject({
+					rows: [{ id: 2, parent_id: 1, guardian_id: 3 }],
+				});
+				for (const name of ['idx_children_guardian', 'idx_children_parent']) {
+					expect(
+						(await indexEvents(target, name)).map((event) => event.event_kind),
+					).toEqual(records);
+					expect(await indexEvents(target, `${name}_id`)).toEqual([]);
+				}
+			},
+		);
+
+		it('refuses a constraint-backed historical lookup during adoption (#1718)', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema: target,
+				model: defineSchema(
+					{
+						parents: { id: { type: 'integer', primaryKey: true } },
+						children: {
+							id: { type: 'integer', primaryKey: true },
+							parent_id: ref('parents', { onDelete: 'CASCADE' }),
+						},
+					},
+					{
+						children: {
+							indexes: [{ name: 'by_parent', columns: ['parent_id'] }],
+						},
+					},
+				).model,
+			});
+			await pool.query(`
+				CREATE TABLE "${target}".parents (id integer PRIMARY KEY);
+				CREATE TABLE "${target}".children (
+					id integer PRIMARY KEY,
+					parent_id integer NOT NULL REFERENCES "${target}".parents(id) ON DELETE CASCADE,
+					CONSTRAINT idx_children_parent_id EXCLUDE USING btree (parent_id WITH =)
+				);
+				INSERT INTO "${target}".parents VALUES (1);
+				INSERT INTO "${target}".children VALUES (2,1);
+			`);
+			const historical = await liveIndexOid(target, 'idx_children_parent_id');
+			expect(historical).not.toBeNull();
+			await expect(
+				pool.query(`INSERT INTO "${target}".children VALUES (3,1)`),
+			).rejects.toMatchObject({ code: '23P01' });
+			await expect(
+				migratePg(pool, { physical }, { initialize: 'adopt-existing' }),
+			).rejects.toMatchObject({
+				refusal: 'adoption-refused',
+				changes: [
+					{
+						kind: 'create_index',
+						table: 'children',
+						index: 'by_parent',
+						details: 'Create index on (parent_id)',
+					},
+				],
+			});
+			expect(await liveIndexOid(target, 'idx_children_parent_id')).toBe(
+				historical,
+			);
+			expect(await liveIndexOid(target, 'by_parent')).toBeNull();
+			await expect(
+				pool.query(`SELECT * FROM "${target}".children`),
+			).resolves.toMatchObject({ rows: [{ id: 2, parent_id: 1 }] });
+		});
+
+		it('distinguishes an adopted index record from its table declaration (#1718)', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema: target,
+				model: defineSchema(
+					{
+						parents: { id: { type: 'integer', primaryKey: true } },
+						children: {
+							id: { type: 'integer', primaryKey: true },
+							parent_id: ref('parents', { onDelete: 'CASCADE' }),
+						},
+					},
+					{
+						children: {
+							indexes: [{ name: 'by_parent', columns: ['parent_id'] }],
+						},
+					},
+				).model,
+			});
+			await pool.query(`
+				CREATE TABLE "${target}".parents (id integer PRIMARY KEY);
+				CREATE TABLE "${target}".children (
+					id integer PRIMARY KEY,
+					parent_id integer NOT NULL REFERENCES "${target}".parents(id) ON DELETE CASCADE
+				);
+				CREATE INDEX idx_children_parent_id ON "${target}".children (parent_id);
+				CREATE INDEX by_parent ON "${target}".children (parent_id);
+				INSERT INTO "${target}".parents VALUES (1);
+				INSERT INTO "${target}".children VALUES (2,1);
+			`);
+			await expect(
+				migratePg(pool, { physical }, { initialize: 'adopt-existing' }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_table', 'adopt_table', 'adopt_index'],
+			});
+			const events = await indexEvents(target, 'by_parent');
+			expect(events.map(({ event_kind }) => event_kind)).toEqual([
+				'adopt-intent',
+				'adopt',
+			]);
+			await pool.query(`DROP INDEX "${target}".by_parent`);
+			const historical = await liveIndexOid(target, 'idx_children_parent_id');
+			expect(historical).not.toBeNull();
+			const check = () =>
+				migratePg(
+					pool,
+					{ physical, existingTableIndexes: 'build-in-transaction' },
+					{ mode: 'check' },
+				);
+			await expect(check()).resolves.toMatchObject({
+				kind: 'would-apply',
+				steps: [
+					{
+						kind: 'create_index',
+						table: 'children',
+						address: { kind: 'index', name: 'by_parent' },
+					},
+				],
+			});
+			expect(await indexEvents(target, 'by_parent')).toEqual(events);
+			expect(await liveIndexOid(target, 'by_parent')).toBeNull();
+
+			await deleteIndexChain(target, 'by_parent');
+			await expect(
+				pool.query(
+					`SELECT declared #> '{shape,indexes}' AS indexes
+				FROM "${target}".dbsp_ledger_event WHERE address_kind = 'table'
+				  AND address_name = 'children' AND event_kind = 'adopt-intent'`,
+				),
+			).resolves.toMatchObject({
+				rows: [
+					{
+						indexes: [
+							{ name: 'by_parent', unique: false, columns: ['parent_id'] },
+						],
+					},
+				],
+			});
+			const count = await eventCount(target);
+			await expect(check()).resolves.toEqual({ kind: 'no-drift' });
+			expect(await indexEvents(target, 'by_parent')).toEqual([]);
+			expect(await eventCount(target)).toBe(count);
+			expect(await liveIndexOid(target, 'by_parent')).toBeNull();
+			expect(await liveIndexOid(target, 'idx_children_parent_id')).toBe(
+				historical,
+			);
+			await expect(
+				pool.query(`SELECT * FROM "${target}".children`),
+			).resolves.toMatchObject({ rows: [{ id: 2, parent_id: 1 }] });
+		});
 
 		it('drops a managed partial index the model no longer declares, then reports no drift', async () => {
 			const target = await createdSymbols();

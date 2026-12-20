@@ -1,5 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createPgPhysicalModel, migratePg } from '@dbsp/adapter-pgsql';
+import { schema as defineSchema, ref } from '@dbsp/core';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
 	CliFixtures,
@@ -50,6 +52,272 @@ function prepared() {
 afterEach(() => fixtures.cleanup());
 
 describe('dbsp migrate CLI convergence', { concurrent: false }, () => {
+	it.each([
+		{ route: 'SDK check after adoption', fresh: false, check: true },
+		{ route: 'CLI after adoption', fresh: false, check: false },
+		{ route: 'CLI after a fresh install', fresh: true, check: false },
+	])(
+		'reports no drift through $route with two lookups (#1718)',
+		async ({ fresh, check }) => {
+			const databaseUrl = process.env.DATABASE_URL;
+			if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+			const schema = fixtures.schemaName();
+			const pool = await getTestPool();
+			await createSchema(schema);
+			const tables = {
+				parents: { id: { type: 'integer', primaryKey: true } },
+				children: {
+					id: { type: 'integer', primaryKey: true },
+					parent_id: ref('parents', { as: 'parent', onDelete: 'CASCADE' }),
+					guardian_id: ref('parents', { as: 'guardian', onDelete: 'CASCADE' }),
+				},
+			} as const;
+			const declaredIndexes = [
+				{ name: 'idx_children_parent', columns: ['parent_id'] },
+				{ name: 'idx_children_guardian', columns: ['guardian_id'] },
+			];
+			const declared = defineSchema(tables, {
+				children: { indexes: declaredIndexes },
+			});
+			const physical = (model: ReturnType<typeof defineSchema>['model']) =>
+				createPgPhysicalModel({ mode: 'logical', schema, model });
+			if (fresh) {
+				await expect(
+					migratePg(
+						pool,
+						{ physical: physical(declared.model) },
+						{
+							initialize: 'pristine',
+						},
+					),
+				).resolves.toMatchObject({ kind: 'applied' });
+			} else {
+				await pool.query(`
+				CREATE TABLE "${schema}".parents (id integer PRIMARY KEY);
+				CREATE TABLE "${schema}".children (
+					id integer PRIMARY KEY,
+					parent_id integer NOT NULL REFERENCES "${schema}".parents(id) ON DELETE CASCADE,
+					guardian_id integer NOT NULL REFERENCES "${schema}".parents(id) ON DELETE CASCADE
+				);
+				CREATE INDEX idx_children_parent_id ON "${schema}".children (parent_id);
+				CREATE INDEX idx_children_guardian_id ON "${schema}".children (guardian_id);
+			`);
+				// Reproduce a legacy adoption ledger with two table records.
+				await expect(
+					migratePg(
+						pool,
+						{ physical: physical(defineSchema(tables).model) },
+						{
+							initialize: 'adopt-existing',
+						},
+					),
+				).resolves.toEqual({
+					kind: 'applied',
+					applied: ['adopt_table', 'adopt_table'],
+				});
+			}
+			await pool.query(`
+				INSERT INTO "${schema}".parents VALUES (1), (3);
+				INSERT INTO "${schema}".children VALUES (2,1,3);
+			`);
+			const indexes = async () =>
+				(
+					await pool.query(
+						`SELECT c.oid::text AS oid, c.relname AS name, pg_get_indexdef(c.oid) AS definition
+						FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+						WHERE i.indrelid = $1::regclass ORDER BY c.relname`,
+						[`${schema}.children`],
+					)
+				).rows;
+			const ledger = async () =>
+				(
+					await pool.query(
+						`SELECT event_id, address_kind, xmin::text, ctid::text
+						FROM "${schema}".dbsp_ledger_event ORDER BY event_id`,
+					)
+				).rows;
+			const beforeIndexes = await indexes();
+			const beforeLedger = await ledger();
+			expect(beforeIndexes.map(({ name }) => name)).toEqual(
+				fresh
+					? ['idx_children_guardian', 'idx_children_parent', 'pk_children']
+					: [
+							'children_pkey',
+							'idx_children_guardian_id',
+							'idx_children_parent_id',
+						],
+			);
+			if (!fresh) {
+				expect(beforeLedger.map((row) => row.address_kind)).toEqual([
+					'table',
+					'table',
+					'table',
+					'table',
+				]);
+			}
+			if (check) {
+				await expect(
+					migratePg(
+						pool,
+						{
+							physical: physical(declared.model),
+							existingTableIndexes: 'build-in-transaction',
+						},
+						{ mode: 'check' },
+					),
+				).resolves.toEqual({ kind: 'no-drift' });
+			} else {
+				const directory = await fixtures.directory();
+				await writeFile(
+					join(directory, 'schema.ts'),
+					`
+					import { ref, schema } from '@dbsp/core';
+					export default schema({
+						parents: { id: { type: 'integer', primaryKey: true } },
+						children: {
+							id: { type: 'integer', primaryKey: true },
+							parent_id: ref('parents', { as: 'parent', onDelete: 'CASCADE' }),
+							guardian_id: ref('parents', { as: 'guardian', onDelete: 'CASCADE' }),
+						},
+					}, { children: { indexes: ${JSON.stringify(declaredIndexes)} } });
+				`,
+				);
+				const completed = execute(directory, [
+					'migrate',
+					'./schema.ts',
+					'--db',
+					databaseUrl,
+					'--schema',
+					schema,
+					'--format',
+					'json',
+				]);
+				expect(
+					completed.status,
+					`${completed.stdout}\n${completed.stderr}`,
+				).toBe(0);
+				expect(JSON.parse(completed.stdout)).toMatchObject({
+					outcome: 'no-drift',
+					exitCode: 0,
+				});
+			}
+			expect(await indexes()).toEqual(beforeIndexes);
+			expect(await ledger()).toEqual(beforeLedger);
+			await expect(
+				pool.query(`SELECT * FROM "${schema}".children`),
+			).resolves.toMatchObject({
+				rows: [{ id: 2, parent_id: 1, guardian_id: 3 }],
+			});
+		},
+	);
+
+	it.each(['migrate', 'apply'] as const)(
+		'handles a missing recorded index through %s despite a historical lookup (#1718)',
+		async (command) => {
+			const { databaseUrl, directory, pool, schema } = await prepared();
+			const args = [
+				'migrate',
+				'./schema.ts',
+				'--db',
+				databaseUrl,
+				'--schema',
+				schema,
+				'--format',
+				'json',
+			];
+			const first = execute(directory, args);
+			expect(first.status, `${first.stdout}\n${first.stderr}`).toBe(0);
+			const ledger = async () =>
+				(
+					await pool.query(
+						`SELECT event_id, event_kind, address_kind, address_name, xmin::text, ctid::text
+					FROM "${schema}".dbsp_ledger_event ORDER BY event_id`,
+					)
+				).rows;
+			const events = await ledger();
+			expect(events).toContainEqual(
+				expect.objectContaining({
+					event_kind: 'observed',
+					address_kind: 'index',
+					address_name: 'cli_migrate_child_parent_id_index',
+				}),
+			);
+			await pool.query(`
+			CREATE INDEX idx_cli_migrate_child_parent_id ON "${schema}".cli_migrate_child(parent_id);
+			DROP INDEX "${schema}".cli_migrate_child_parent_id_index;
+		`);
+			const indexOid = async (name: string) =>
+				(
+					await pool.query(
+						'SELECT pg_catalog.to_regclass($1)::oid::text AS oid',
+						[`${schema}.${name}`],
+					)
+				).rows[0]?.oid;
+			const historicalName = 'idx_cli_migrate_child_parent_id';
+			const historical = await indexOid(historicalName);
+			expect(historical).toBeTruthy();
+			if (command === 'migrate') {
+				const completed = execute(directory, args);
+				expect(
+					completed.status,
+					`${completed.stdout}\n${completed.stderr}`,
+				).toBe(74);
+				expect(JSON.parse(completed.stdout)).toMatchObject({
+					outcome: 'unsupported-change',
+					exitCode: 74,
+					changes: [
+						{
+							kind: 'create_index',
+							table: 'cli_migrate_child',
+							index: 'cli_migrate_child_parent_id_index',
+						},
+					],
+				});
+			} else {
+				const completed = execute(directory, [
+					'apply',
+					'--schema-file',
+					'./schema.ts',
+					'--db',
+					databaseUrl,
+					'--schema',
+					schema,
+					'--dry-run',
+					'--format',
+					'json',
+				]);
+				expect(
+					completed.status,
+					`${completed.stdout}\n${completed.stderr}`,
+				).toBe(0);
+				expect(JSON.parse(completed.stdout)).toMatchObject({
+					outcome: 'dry-run',
+					exitCode: 0,
+					plan: {
+						compareKind: 'transitions',
+						persisted: false,
+						plan: {
+							generator: {
+								changes: [
+									{
+										kind: 'create_index',
+										table: 'cli_migrate_child',
+										statements: [
+											`CREATE INDEX "cli_migrate_child_parent_id_index" ON "${schema}"."cli_migrate_child" ("parent_id");`,
+										],
+									},
+								],
+							},
+						},
+					},
+				});
+			}
+			expect(await indexOid('cli_migrate_child_parent_id_index')).toBeNull();
+			expect(await indexOid(historicalName)).toBe(historical);
+			expect(await ledger()).toEqual(events);
+		},
+	);
+
 	it('creates related tables, the declared index and foreign key, then reports no drift', async () => {
 		const { databaseUrl, directory, pool, schema } = await prepared();
 		const args = [

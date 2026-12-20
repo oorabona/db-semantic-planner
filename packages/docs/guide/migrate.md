@@ -146,8 +146,8 @@ to dbsp-owned plan rows are outside this contract.
 - **Adoption** of existing tables and standalone sequences you mark `adopt: true`, or of every
   existing declared one under `initialize: 'adopt-existing'` (see
   [Adopting an existing install](#adopting-an-existing-install)).
-- **Index records**: each declared index of a table it manages gets its own ledger record, holding
-  the index's identity (see [Index records and removals](#index-records-and-removals)).
+- **Index records** for eligible indexes at their declared names, holding the indexes' identities
+  (see [Index records and removals](#index-records-and-removals)).
 - **Removal of an index it manages** once the model stops declaring it.
 - **Indexes on tables it manages**, only when the program sets `existingTableIndexes: 'build-in-transaction'`,
   and **foreign keys on tables it manages**, added then validated (added only when declared
@@ -248,12 +248,15 @@ Converge drops only an index it can prove it manages: one with its own ledger re
 identity is the live index's OID.
 
 - **Records.** An index converge creates is recorded when it is created. When converge adopts a table,
-  it records each of the table's declared indexes in the same call. For a table that is already
-  managed, each declared index with no record of its own is recorded once, on the next call (a
-  backfill). An index is recorded only when it is valid and a definition proof matches it: PostgreSQL
-  builds a scratch copy of the declared index on a temporary copy of the table, and the two must agree
-  on structure, predicate, collations, operator classes and their parameters. An index owned by an
-  assert's `owns` is never recorded by converge.
+  it records eligible indexes found at their declared names in the same call. On an already managed
+  table, converge backfills missing records for eligible indexes on the next call. A declared index
+  at a free name with no prior record can be satisfied by an equivalent automatic foreign-key
+  lookup. That lookup must be unattached, back no constraint, and belong to an ordinary table
+  outside a partition hierarchy. It stays at its live address, and converge writes no index record
+  at the missing name. To be eligible for a record, an index must be valid and pass a definition
+  proof. PostgreSQL builds a scratch copy of the declared index on a temporary copy of the table.
+  The two indexes must agree on structure, predicate, collations, operator classes and their
+  parameters. Converge excludes indexes owned by an assert's `owns` from recording.
 - **Hidden definition differences.** The schema comparison does not see a key's collation, which of
   two operator classes of the same name an index uses, or an operator class's parameters (such as
   `siglen`). The definition proof does. Converge refuses `unsupported-change` when the live index of a
@@ -273,9 +276,9 @@ identity is the live index's OID.
   five-second `lock_timeout`, holding the parent table's lock (`ACCESS SHARE` to record,
   `ACCESS EXCLUSIVE` to drop). A failure or a lock timeout rolls the whole transaction back and leaves
   no ledger record or reservation; the next call retries.
-- **Upgrading.** The first check after you upgrade reports the backfill as `adopt_index` steps
-  (`would-apply`). If your application refuses to start on `would-apply`, run your `migratePg` apply
-  once after upgrading (for astix, `astix migrate`).
+- **Upgrading.** If the first check after you upgrade finds eligible indexes at their declared names that
+  need backfill, it reports `adopt_index` steps (`would-apply`). If your application refuses to
+  start on `would-apply`, run your `migratePg` apply once after upgrading.
 - **Identity bound.** A backfill proves an index by its name and its definition, not by an OID the
   ledger already held: the model's definition for a declared index, or its table's recorded adoption
   entry for an index being removed. An index that someone dropped and recreated with the same name
@@ -711,10 +714,11 @@ them as `unmanaged-object`. Two ways take them into management:
 - One pass in which the model marks each table `adopt: true`, then drop the flag. The rules below
   apply to both ways:
 
-- A table is adopted only if it exists, its ledger state is unknown, and it matches its declaration
-  exactly, columns, types, defaults, keys and indexes included (after [External indexes](#external-indexes)
-  masking and [Owned surfaces](#owned-surfaces) masking: owned CHECKs, owned indexes and owned column
-  types are masked). A mismatch found while planning refuses
+- A table is adopted only if it exists, its ledger state is unknown, and the schema comparison matches
+  its columns, types, defaults, keys and indexes. Indexes follow the lookup rule in
+  [Index records and removals](#index-records-and-removals). The comparison masks
+  [external indexes](#external-indexes) and [owned surfaces](#owned-surfaces), including owned CHECKs,
+  indexes and column types. A mismatch found while planning refuses
   `adoption-refused` before any adoption step runs. A table that passes these checks is still refused
   `unsupported-change` when one of its declared indexes has a hidden definition difference (see
   [Index records and removals](#index-records-and-removals)). In both refusals,
@@ -723,12 +727,11 @@ them as `unmanaged-object`. Two ways take them into management:
   refused, and tables adopted earlier in the same call stay adopted; the next call skips them.
 - A table that is already managed is never adopted again, with `adopt: true` or
   `adopt-existing`: its model changes converge like those of any managed table.
-- Adopting a table also records each of its declared indexes, in the same call (see
-  [Index records and removals](#index-records-and-removals)).
+- Adopting a table also records eligible indexes found at their declared names in the same call
+  (see [Index records and removals](#index-records-and-removals)).
 - A declared index that is not valid on a table the call adopts does not stop the adoption; the next
   call, which reads the table as managed, refuses it with its repair (see [Refusals](#refusals)).
-- A foreign key to a table adopted in the same call is refused: adopt the table first with a model
-  without that foreign key, then add the foreign key in a later call.
+- Converge refuses to add a foreign key that references a table being adopted in the same call.
 - Without `adopt-existing`, `adopt: true` on a table that does not exist is refused, so do not set it
   on a fresh install.
 - An install that lags the model, for example a missing column, must be brought to the model before

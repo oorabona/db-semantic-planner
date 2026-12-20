@@ -1729,8 +1729,23 @@ function compareIndexes(
 			next: number;
 		}
 	>();
+	const observedRetainedLookupsByKey = new Map<string, IndexIR>();
 	for (const unmatched of unmatchedDbIndexes) {
-		if (unmatched.matched) continue;
+		if (unmatched.matched) {
+			// A parent index statement can attach or drop a lookup on a partition.
+			const name = unmatched.index.name;
+			if (
+				name !== undefined &&
+				retained.has(name) &&
+				namespace?.standaloneIndexNames?.has(name)
+			) {
+				observedRetainedLookupsByKey.set(
+					indexComparisonKey(unmatched.index),
+					unmatched.index,
+				);
+			}
+			continue;
+		}
 		const key = indexComparisonKey(unmatched.index);
 		const bucket = unmatchedDbIndexesByKey.get(key);
 		if (bucket === undefined) {
@@ -1759,9 +1774,22 @@ function compareIndexes(
 		const bucket = unmatchedDbIndexesByKey.get(key);
 		const dbIndex = bucket?.items[bucket.next++];
 		if (dbIndex === undefined) {
+			const replacementKey = indexReplacementKey(schema.name, idx);
+			const lookup = observedRetainedLookupsByKey.get(key);
+			if (
+				lookup !== undefined &&
+				namespace &&
+				!namespace.names.has(replacementKey) &&
+				!managed?.has(pgIndexAddressKey(schema.name, replacementKey))
+			) {
+				// Consume one match while keeping the lookup at its live address.
+				observedRetainedLookupsByKey.delete(key);
+				indexMatches.push({ table: schema.name, declared: idx, live: lookup });
+				continue;
+			}
 			pendingCreates.push({
 				index: idx,
-				replacementKey: indexReplacementKey(schema.name, idx),
+				replacementKey,
 				details: `Create ${idx.unique ? 'unique ' : ''}index on (${idx.columns.join(', ')})`,
 				destructive: false,
 			});
