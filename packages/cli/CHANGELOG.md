@@ -1,5 +1,14 @@
 # Changelog
 
+## [8.0.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v8.0.0...cli-v8.0.1) (2026-12-20)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 13.0.1
+
 ## [8.0.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v7.0.1...cli-v8.0.0) (2026-12-19)
 
 
