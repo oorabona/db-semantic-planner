@@ -12131,6 +12131,100 @@ describe('PostgreSQL schema migration', () => {
 			).resolves.toMatchObject({ rows: [{ id: 2, parent_id: 1 }] });
 		});
 
+		it('distinguishes an adopted index record from its table declaration (#1718)', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema: target,
+				model: defineSchema(
+					{
+						parents: { id: { type: 'integer', primaryKey: true } },
+						children: {
+							id: { type: 'integer', primaryKey: true },
+							parent_id: ref('parents', { onDelete: 'CASCADE' }),
+						},
+					},
+					{
+						children: {
+							indexes: [{ name: 'by_parent', columns: ['parent_id'] }],
+						},
+					},
+				).model,
+			});
+			await pool.query(`
+				CREATE TABLE "${target}".parents (id integer PRIMARY KEY);
+				CREATE TABLE "${target}".children (
+					id integer PRIMARY KEY,
+					parent_id integer NOT NULL REFERENCES "${target}".parents(id) ON DELETE CASCADE
+				);
+				CREATE INDEX idx_children_parent_id ON "${target}".children (parent_id);
+				CREATE INDEX by_parent ON "${target}".children (parent_id);
+				INSERT INTO "${target}".parents VALUES (1);
+				INSERT INTO "${target}".children VALUES (2,1);
+			`);
+			await expect(
+				migratePg(pool, { physical }, { initialize: 'adopt-existing' }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_table', 'adopt_table', 'adopt_index'],
+			});
+			const events = await indexEvents(target, 'by_parent');
+			expect(events.map(({ event_kind }) => event_kind)).toEqual([
+				'adopt-intent',
+				'adopt',
+			]);
+			await pool.query(`DROP INDEX "${target}".by_parent`);
+			const historical = await liveIndexOid(target, 'idx_children_parent_id');
+			expect(historical).not.toBeNull();
+			const check = () =>
+				migratePg(
+					pool,
+					{ physical, existingTableIndexes: 'build-in-transaction' },
+					{ mode: 'check' },
+				);
+			await expect(check()).resolves.toMatchObject({
+				kind: 'would-apply',
+				steps: [
+					{
+						kind: 'create_index',
+						table: 'children',
+						address: { kind: 'index', name: 'by_parent' },
+					},
+				],
+			});
+			expect(await indexEvents(target, 'by_parent')).toEqual(events);
+			expect(await liveIndexOid(target, 'by_parent')).toBeNull();
+
+			await deleteIndexChain(target, 'by_parent');
+			await expect(
+				pool.query(
+					`SELECT declared #> '{shape,indexes}' AS indexes
+				FROM "${target}".dbsp_ledger_event WHERE address_kind = 'table'
+				  AND address_name = 'children' AND event_kind = 'adopt-intent'`,
+				),
+			).resolves.toMatchObject({
+				rows: [
+					{
+						indexes: [
+							{ name: 'by_parent', unique: false, columns: ['parent_id'] },
+						],
+					},
+				],
+			});
+			const count = await eventCount(target);
+			await expect(check()).resolves.toEqual({ kind: 'no-drift' });
+			expect(await indexEvents(target, 'by_parent')).toEqual([]);
+			expect(await eventCount(target)).toBe(count);
+			expect(await liveIndexOid(target, 'by_parent')).toBeNull();
+			expect(await liveIndexOid(target, 'idx_children_parent_id')).toBe(
+				historical,
+			);
+			await expect(
+				pool.query(`SELECT * FROM "${target}".children`),
+			).resolves.toMatchObject({ rows: [{ id: 2, parent_id: 1 }] });
+		});
+
 		it('drops a managed partial index the model no longer declares, then reports no drift', async () => {
 			const target = await createdSymbols();
 			const pool = await getTestPool();

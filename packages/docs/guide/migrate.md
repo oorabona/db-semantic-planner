@@ -714,10 +714,11 @@ them as `unmanaged-object`. Two ways take them into management:
 - One pass in which the model marks each table `adopt: true`, then drop the flag. The rules below
   apply to both ways:
 
-- A table is adopted only if it exists, its ledger state is unknown, and it matches its declaration
-  exactly, columns, types, defaults, keys and indexes included (after [External indexes](#external-indexes)
-  masking and [Owned surfaces](#owned-surfaces) masking: owned CHECKs, owned indexes and owned column
-  types are masked). A mismatch found while planning refuses
+- A table is adopted only if it exists, its ledger state is unknown, and the schema comparison matches
+  its columns, types, defaults, keys and indexes. Indexes follow the lookup rule in
+  [Index records and removals](#index-records-and-removals). The comparison masks
+  [external indexes](#external-indexes) and [owned surfaces](#owned-surfaces), including owned CHECKs,
+  indexes and column types. A mismatch found while planning refuses
   `adoption-refused` before any adoption step runs. A table that passes these checks is still refused
   `unsupported-change` when one of its declared indexes has a hidden definition difference (see
   [Index records and removals](#index-records-and-removals)). In both refusals,

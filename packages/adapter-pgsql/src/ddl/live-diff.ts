@@ -806,6 +806,9 @@ export async function comparePgDatabaseSchema(
 		options?.respectIndexLedger ? desiredModel : undefined,
 		retiringLookupTables,
 	);
+	const managedIndexNames = options?.respectIndexLedger
+		? new Set([...indexHistory.managed, ...(options.managedIndexNames ?? [])])
+		: options?.managedIndexNames;
 	for (const [physicalName, authoredName] of declaredSequenceNames ?? []) {
 		if (
 			physicalName !== authoredName &&
@@ -918,9 +921,7 @@ export async function comparePgDatabaseSchema(
 							: { withdrawnIndexNames: options.withdrawnIndexNames }),
 						retiredLookupAuthorship: indexHistory.authored,
 					}),
-			...(options?.managedIndexNames === undefined
-				? {}
-				: { managedIndexNames: options.managedIndexNames }),
+			...(managedIndexNames === undefined ? {} : { managedIndexNames }),
 			...(physicalDesired === undefined
 				? {}
 				: { physicalIndexModel: physicalDesired }),
