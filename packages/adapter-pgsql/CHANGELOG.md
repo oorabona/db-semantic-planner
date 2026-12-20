@@ -1,5 +1,12 @@
 # Changelog
 
+## [13.0.1](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v13.0.0...adapter-pgsql-v13.0.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Preserve equivalent adopted lookup indexes ([#1721](https://github.com/oorabona/db-semantic-planner/issues/1721)) ([f2664d2](https://github.com/oorabona/db-semantic-planner/commit/f2664d28470e837d6327cb2c15ee721c73d9582b))
+
 ## [13.0.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v12.0.1...adapter-pgsql-v13.0.0) (2026-12-19)
 
 
