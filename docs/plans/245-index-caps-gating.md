@@ -83,7 +83,7 @@ THIS index declares). A future general `CreateIndex` rule needs shape-specific r
 "required-capabilities-for-this-match" hook. #245 does NOT build that; the bridge + the descriptor ids are the
 seam a future rule reuses. Deferred to #323 / transition-planner maturation.
 
-**#348 compatibility — VERIFIED (agents, astix):** the transition planner emits index SQL only via standalone
+**#348 compatibility — VERIFIED (agents, code index):** the transition planner emits index SQL only via standalone
 plain-btree emitters (`hasUnsupportedShape` rejects gated features), never through the port/core-fallback/
 generateMigrationSQL, constructs no Adapter for indexes, and passes no version. Making `generateCreateIndex`
 required does not touch it; registering new descriptors is additive. **Nothing in #348 changes.**

@@ -30,7 +30,7 @@ no `js:` is unchanged (string passthrough, current inferred type kept). Full-cor
 **Out of scope (follow-ups):** flip the DEFAULT bigint→BigInt (breaking) = **#350**; generalize the read-type
 guarantee to `numeric`/`decimal` (also driver-strings) = **#351**.
 
-## §2 Reality constraints (grounded, 2 astix/native passes)
+## §2 Reality constraints (grounded, 2 code-index/native passes)
 
 - **The inferred type already lies:** `InferColumnType<'bigint'>` = `bigint` today (schema.ts:396-425), but the
   runtime value is a string. `js:'bigint'` makes runtime finally match the type (an opt-in *repair*, not a type

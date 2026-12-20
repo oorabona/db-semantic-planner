@@ -485,7 +485,7 @@ and cross-schema FK apply MUST be proven there, not on codex's word.
 
 ## §5 Adversarial findings ledger (§12.5)
 
-opus adversarial pass (code-verified via astix), 2026-07-08.
+opus adversarial pass (code-verified via a code index), 2026-07-08.
 
 | # | Perspective | Finding | S/M/L | Resolution |
 |---|-------------|---------|-------|------------|

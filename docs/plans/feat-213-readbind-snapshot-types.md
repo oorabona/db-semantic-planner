@@ -44,7 +44,7 @@ NOT cross a mutation, no new public API.
 ## §2 Reality constraints & pre-analysis deltas (verified against HEAD `56cb7ff3`, 2026-07-02)
 
 The issue plan was re-verified symbol-by-symbol against the code (read-only
-astix pass). Constraints the design MUST honor — reviewers: anchor here instead
+code-index pass). Constraints the design MUST honor — reviewers: anchor here instead
 of re-litigating:
 
 | # | Reality | Consequence for design |
@@ -287,7 +287,7 @@ Each block: unit + e2e in the same dispatch; suites green before the next block.
 - **Adapter unit:** `compileNqlRuntimeBindingCte` typed-CTE emission from `columnTypes` (incl. count→bigint, originalDbType preference, validateTypeName rejection) + model-walk fallback parity (same SQL as today for #186 shapes — byte-identical assertion).
 - **e2e (real PG, drift authority):** extend `tests/e2e/nql-multi-mutation.test.ts` with S1-S4, S8, S9. Real-DB e2e is the row-correctness authority for this family (memory: shape-asserts miss literal-vs-identifier and type-anchor bugs).
 - **Doctests:** compile-only + real-DB harness green (`test:docs`, `nql-reference-plans`).
-- **Line anchors caveat:** the cited test line numbers (nql-bindings.test.ts:379/:410/:426/:441, nql-multi-mutation.test.ts:83-189) could not be re-certified by the reality audit (anonymous `it()` callbacks are not astix-addressable) — implementer re-confirms them with a direct read at dispatch time.
+- **Line anchors caveat:** the cited test line numbers (nql-bindings.test.ts:379/:410/:426/:441, nql-multi-mutation.test.ts:83-189) could not be re-certified by the reality audit (anonymous `it()` callbacks are not addressable by the code index) — implementer re-confirms them with a direct read at dispatch time.
 
 ## §7 Out of scope / deferred (tracked, not silent)
 

@@ -82,11 +82,11 @@ function ws(sql: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Case 1: Cross-column comparison with FK declared (astix fetchCommunityMeta)
+// Case 1: Cross-column comparison with FK declared (a downstream consumer's query)
 // ---------------------------------------------------------------------------
 
 describe('exists() vs rawExists() — API comparison TNR', () => {
-	describe('case 1: cross-column comparison with FK declared (astix-style)', () => {
+	describe('case 1: cross-column comparison with FK declared (consumer-style)', () => {
 		/**
 		 * exists('files', { where: gt('lastParsed', outerRef('createdAt')) })
 		 *

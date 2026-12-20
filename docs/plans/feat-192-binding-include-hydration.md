@@ -46,7 +46,7 @@ Reuse the **entire existing include pipeline unchanged** (adapter `jsonAggInclud
 - belongsToMany / through (junction), composite FK (**#179**), recursive (**#193**).
 - Type-level inference of the nested shape — runtime + explicit `nql<{...}>` generic is the contract.
 
-## §2 Reality constraints (load-bearing — verified via astix on HEAD `da0d49b`)
+## §2 Reality constraints (load-bearing — verified via a code index on HEAD `da0d49b`)
 
 1. **The existing include pipeline is reusable by hand-crafting a synthetic decision.** The adapter consumes an `include-strategy` decision via `extractJsonAggDecisions` → `toJsonAggDecision` (`plan-decision-extractor.ts:1964/1998`) → `jsonAggIncludeHandler` → `compileJsonAggRecursive` (`handlers/include/json-agg.ts:32`). The decision `context` must carry: `relation` (canonical, drives the `<relation>_json` alias), `target`, `sourceTable`, `relationType`, `foreignKey`, `includeAlias`, `intentPath`. The hydrator `hydrateJsonAggIncludes` (`core/dx/hydration-utils.ts:15`) keys on `type==='include-strategy'`, `choice==='json_agg'`, `context.relation` (→ `<relation>_json`, camel fallback), `context.relationType` (to-one unwrap). **Integration invariant: the adapter alias base and the hydrator both derive from `context.relation` — so the synthetic decision MUST set `context.relation` to the relation name and the emission MUST alias off `relation` (NOT `includeAlias`).**
 2. **`createBindingFinalPlan` (`core/dx/nql.ts:222`) currently returns `decisions:[]`** → hydrator no-ops. This increment populates it with the synthetic include decisions. The binding-final query must then go through the normal `adapter.compile(planReport)` so the handler emits the include SQL (today binding-final may take a SQL-only path — confirm + route includes through the decision path).
@@ -96,7 +96,7 @@ Reuse the **entire existing include pipeline unchanged** (adapter `jsonAggInclud
 
 ## §7 Hardening summary
 
-Adversarial (astix-verified) + multi-engine spec review folded (one engine succeeded; the other two were unavailable). Both surfaced the same load-bearing reality, which reshaped the design:
+Adversarial (code-index-verified) + multi-engine spec review folded (one engine succeeded; the other two were unavailable). Both surfaced the same load-bearing reality, which reshaped the design:
 
 1. **The increment reuses the existing include pipeline via a synthetic core-side `include-strategy` decision** — the original "parallel emission reusing only `jsonAggSubquery`" framing was wrong (the real path is `extractJsonAggDecisions` → `jsonAggIncludeHandler` → `compileJsonAggRecursive`, which owns FK derivation, the `__t__` alias, and the `<relation>_json` name). Going through the existing handler+hydrator is both more correct and less new code.
 2. **No ORDER BY** — existing includes are unordered; matching that removes the `jsonAggSubquery` AST change AND the PK-accessor/duck-type extension the draft assumed. Determinism is cross-cutting → #196.

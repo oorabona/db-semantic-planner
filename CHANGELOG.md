@@ -165,8 +165,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix 2 P0 bugs — (#33)
 - Make wCount() field optional for COUNT(*) OVER() (#34)
 - Fix oidvector → oid[] cast in index introspection query (#35)
-- Fix 6 integration bugs blocking astix ORM migration (#39)
-- Fix 3 more astix integration bugs (2HOP-WHERE,) (#40)
+- Fix 6 integration bugs blocking a downstream ORM migration (#39)
+- Fix 3 more downstream integration bugs (2HOP-WHERE,) (#40)
 - Bridge WhereIntent.field to CompilerDecision.column for comparison/null kinds
 - **(adapter)** Fix TSC errors — CompilerDecision→Decision rename, readonly array casts
 - Synthesize LEFT JOIN when include alias is camelCase of snake_case relation (#41)
@@ -176,7 +176,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Review findings — JSDoc accuracy, toContain→toEqual in FTS+vector tests
 - 6 security/correctness bugs from multi-LLM review
 - BatchSet() now propagates .where() guard (Gap 1) + rawExists/rawNotExists types (Gap 2 partial)
-- 7 astix gaps — rawExists, JOIN ON aliases/expressions, CTE+JOINs, selectExpression, op(subquery)
+- 7 downstream gaps — rawExists, JOIN ON aliases/expressions, CTE+JOINs, selectExpression, op(subquery)
 - Review fixes — 6 E2E assertions, 43 TSC errors, Gap 1 test, like() overload
 - **(core)** Cascade LEFT JOIN in multi-hop flat include chains — prevent INNER JOIN on required relations from dropping parent rows when ancestor used LEFT JOIN. 3 regression tests.
 - **(core)** Reset LEFT JOIN cascade after explicit join override (Codex P2) — simplify cascade logic to use actual emitted join type, replace old tests with focused q4Schema regression tests

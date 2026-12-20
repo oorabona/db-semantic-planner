@@ -1447,7 +1447,7 @@ describe('subquery fields and selectExpression leaves (ADR 0011 delivery 6)', ()
 		]);
 	};
 
-	it('AC9 unchanged subquery string forms (astix)', () => {
+	it('AC9 unchanged subquery string forms (consumer)', () => {
 		expect(out(column(correlated().select('title')))).toEqual([
 			'SELECT users.id, (SELECT posts.title FROM posts WHERE posts.user_id = users.id) AS t FROM users',
 			[],

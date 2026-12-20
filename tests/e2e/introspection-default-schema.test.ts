@@ -5,7 +5,7 @@
  * On a connection whose search_path points at a non-public schema, the adapter's
  * catalog helpers (listIndexes / indexExists / storageSize) must inspect that
  * schema when no explicit/adapter schema is given — previously they hard-coded
- * 'public' and silently missed the objects (astix-io/astix#195).
+ * 'public' and silently missed the objects (reported by a downstream consumer).
  */
 
 import { execFileSync } from 'node:child_process';

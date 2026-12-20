@@ -74,7 +74,7 @@ function buildExplicitColumnsPlan(overrides?: {
 
 describe('Issue 15: include camelCase alias — synthesizeMissingJoinDecisions', () => {
 	it('emits LEFT JOIN for include(enclosingSymbol, join:left) when planner emitted no include-strategy', () => {
-		// Reproduces the astix checkUnusedVariables query pattern:
+		// Reproduces a downstream consumer's query pattern:
 		//   orm.from(variable_defs)
 		//     .include('enclosingSymbol', { join: 'left' })
 		const plan: PlanReport = nativePlan(

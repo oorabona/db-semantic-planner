@@ -193,7 +193,7 @@ until it can. It never binds the leaf as data.
   the configurable `batchThreshold` (default 50; 0 makes a non-empty batch eligible for unnest, subject to the
   shape, type and transport conditions) and on the rows being homogeneous. The mutation
   family is verified on both strategies (#1048).
-- **Breaking changes**, listed once in the release notes (the only consumer is astix):
+- **Breaking changes**, listed once in the release notes (there is a single downstream consumer):
   - a number or boolean argument of `fn`, `op`, `unary`, `namedArg` or `array` is inlined instead of bound:
     `round(score, 2)` instead of `round(score, $1)`. The result is the same;
   - a string `literal()` in a CASE result is inlined instead of bound;

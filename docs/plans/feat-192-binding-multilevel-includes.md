@@ -40,7 +40,7 @@ Tail hops reuse the existing real-table include expansion + emission AS-IS. What
 - First hop belongsToMany / composite FK (#179); recursive (#193) at any hop; include options at any level.
 - Nested-to-one-unwrap normalization → separate cross-cutting issue (parity gap, not 3a).
 
-## §2 Reality constraints (verified via astix on HEAD `9e1a07d`)
+## §2 Reality constraints (verified via a code index on HEAD `9e1a07d`)
 1. **Flat decisions, not children.** `processInclude` (planner.ts:1044) pushes flat `include-strategy` decisions tagged with `intentPath`; nesting is rebuilt adapter-side by `buildIncludeTree`/`extractJsonAggDecisions` (plan-decision-extractor.ts:1920/2001). `createBindingFinalPlan` (nql.ts:394) + `createBindingIncludeDecision` today emit only `intentPath: include[i]` (no chaining). [adversarial F1]
 2. **`processInclude` is not directly root-reusable.** It needs `PlannerState` + `Required<PlanOptions>`, does disambiguation/strategy/CTE, and would re-emit the first hop. To expand only the tail: invoke it on `intent.include[i].include` with `sourceTable = firstHopTarget`, `intentPath` base `include[i]`, then drop its first-hop decision and keep the binding's proven first-hop decision. Explicit plumbing (state setup, intentPath base, merge). [adversarial F2]
 3. **Correlation safety is sound by construction** (each decision carries its own FK; binding parentKey only on the first hop) — contingent on tail decisions carrying real-table context (§1). [adversarial F3]
@@ -84,7 +84,7 @@ Tail hops reuse the existing real-table include expansion + emission AS-IS. What
 6. Ordering: NONE (parity; #196). Adapter/hydrator reused, not forked.
 
 ## §7 Hardening summary
-Adversarial (astix-verified) + multi-engine spec review folded (one engine succeeded; the other two unavailable). Both corrected the draft's core model:
+Adversarial (code-index-verified) + multi-engine spec review folded (one engine succeeded; the other two unavailable). Both corrected the draft's core model:
 1. The increment is **core plumbing**, not "relax reject + delegate to unchanged machinery": emit FLAT tail decisions with chained `intentPath` + real-table context (the adapter rebuilds the tree), plus a reused tail-expansion rooted at the first-hop target and a compile-time tail-relation walk.
 2. **Four reject points** gate binding includes (the draft listed three; `assertNoBindingIncludeOptions` was the omitted fourth) — relax in lockstep; keep the scalar-column reject for 3b.
 3. **Correlation safety is sound by construction** (per-decision FK; binding key only on the first hop) — confirmed, contingent on tail decisions carrying real-table context.

@@ -218,7 +218,7 @@ describe('FIX-249: orderBy dotted string', () => {
 
 describe('FIX-347: any() casts by the declared column type when dbType is absent', () => {
 	// A manually defined schema declares `type` but not `dbType`, so no
-	// originalDbType is populated (this is how astix defines its schema). The
+	// originalDbType is populated (this is how a downstream consumer defines its schema). The
 	// array element type must come from the declared ColumnType, not runtime value
 	// sniffing — otherwise ids that read back from PostgreSQL as JS strings emit
 	// `col = ANY($1::text[])` and PostgreSQL rejects `integer = text`.
