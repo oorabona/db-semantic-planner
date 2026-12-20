@@ -87,7 +87,7 @@ The deparser change is part of this decision.
 `createLeafCompileFn` and the callback form of `compileSetOperation` compose already-deparsed `CompiledQuery` values,
 which carry no tree. They are replaced by an adapter entry that compiles a whole `SetOperationIntent` from intents in
 one pass. The CLI and the GUI sidecar move to that entry. The removed exports are listed in the release notes; the
-only external consumer is astix, which does not use them.
+only external consumer does not use them.
 
 ### `raw()` and `sql()` keep their own contracts
 

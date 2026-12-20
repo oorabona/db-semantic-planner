@@ -38,7 +38,7 @@ First hop correlates on the binding CTE (as #194); each tail hop appends a JOIN 
 - **hasMany at ANY hop** (first/mid/leaf) → non-scalar → fail-loud.
 - belongsToMany / composite FK (#179) / recursive (#193) at any hop. Filter + include paths unchanged.
 
-## §2 Reality constraints (verified via astix on HEAD `831ddc7`)
+## §2 Reality constraints (verified via a code index on HEAD `831ddc7`)
 1. `compileBindingRelationColumnSubquery` (compiler.ts ~1323-1349) cardinality `'one'`: `selectStmt({ targetList:[col], from:[target], where: eq(target.fk, binding.src) })` via `buildCorrelatedRelationRefs` — NO `joinExpr` today; appending JOINs is new code (localized).
 2. `explainUnsupportedNqlBindingIncludeHop` (types/internal.ts:37) **ALLOWS hasMany** (correct for includes). So it CANNOT be the scalar gate alone — a per-hop **to-one** gate (`relationCardinality === 'one'`, i.e. belongsTo/hasOne) must run on EVERY hop (hop 1 included), as a HARD gate distinct from the allowlist, INSIDE the relaxed reject branch. A to-many mid-chain via JOIN multiplies rows → silently wrong scalar (may not even error).
 3. The proof is one-hop today (`NqlTrustedRelationFilterFields.relation` single; `NqlBindingVirtualRelation` flat). No hop chain is frozen → §1.1 is new contract surface.
@@ -79,7 +79,7 @@ First hop correlates on the binding CTE (as #194); each tail hop appends a JOIN 
 6. Aliases `${base}_h${i}` never shadow the binding/root alias.
 
 ## §7 Hardening summary
-Adversarial (astix-verified) + multi-engine review folded (one engine succeeded; others unavailable). Both corrected the draft's framing:
+Adversarial (code-index-verified) + multi-engine review folded (one engine succeeded; others unavailable). Both corrected the draft's framing:
 1. **Three net-new structures**, not "extensions": the frozen `hops[]` proof chain, the tail-walk model resolver, and the JOIN-in-subquery emission. The single-correlated-subquery-with-internal-JOINs shape is confirmed correct (real-table 2-hop uses a different OUTER-select path) and localized to `compileBindingRelationColumnSubquery`, but is new code.
 2. **The per-hop to-one gate is the load-bearing correctness invariant** — the reused allowlist permits hasMany, so a distinct `relationCardinality === 'one'` gate must fire on every hop (incl. hop 1) inside the relaxed branch; a to-many mid-chain produces a silently-wrong scalar.
 3. Leaf column validated on the final target; FK direction reuses the existing per-type computation; tail aliases per-subquery-base; to-one is fail-loud (PG ">1 row"), not a hard guarantee; reject relaxation is column-path-specific and does not widen filters/includes.

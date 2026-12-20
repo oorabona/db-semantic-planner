@@ -119,7 +119,7 @@ Coverage gate: 80/80. No mocks for DB (e2e on testcontainers). Determinism + fai
 
 ## §7 Hardening summary
 
-The spec was challenged by an independent adversarial pass (claims verified against HEAD via astix) and a multi-engine spec review. Both independently surfaced the same two load-bearing gaps; all resolutions are already folded into §1–§6. The durable design decisions that resulted:
+The spec was challenged by an independent adversarial pass (claims verified against HEAD via a code index) and a multi-engine spec review. Both independently surfaced the same two load-bearing gaps; all resolutions are already folded into §1–§6. The durable design decisions that resulted:
 
 1. **Type gate must hold at the adapter layer, not only at compile.** The adapter routes to the relation-column subquery on `selectedColumn` presence and enforces cardinality only via a throw; `hasMany` and `belongsToMany` are both `cardinality:'many'`. Therefore the proven `relationType` is carried in the frozen proof and the adapter `'many'` branch asserts `relationType === 'hasMany'` independently of the compile-layer gate (§6.2). Primary anti-forgery remains the unforgeable module-private Symbol payload.
 2. **Ordering uses the projected column, not the target PK.** The nql duck-type `ColumnValidatorSchema.getTable` exposes only column names — there is no primary-key accessor — so a target-PK order column is not resolvable without widening that interface. Increment 1 orders by `selectedColumn` (NULLS LAST), which is deterministic and needs no interface change; identity/PK order is deferred to increment 2 (`include()`), which will extend the interface (§1 ordering decision, §6.5).

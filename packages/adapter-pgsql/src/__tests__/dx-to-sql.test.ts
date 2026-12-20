@@ -5,7 +5,7 @@
  * These tests use EXACT SQL matching (toEqual) to catch regressions like Issue 14
  * where field->column mapping was lost in the WHERE lowering.
  *
- * Schema mirrors the astix project structure:
+ * Schema mirrors a downstream consumer's project structure:
  *   symbols - id, name, kind, start_line, end_line, complexity, exported, file_id->files
  *   files   - id, path
  *   calls   - id, caller_id->symbols, callee_id->symbols

@@ -1712,7 +1712,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		});
 	});
 
-	it.each(configs)('AC7 astix (%s)', (name, o) => {
+	it.each(configs)('AC7 consumer (%s)', (name, o) => {
 		const d = o
 			.select('users')
 			.columns([
