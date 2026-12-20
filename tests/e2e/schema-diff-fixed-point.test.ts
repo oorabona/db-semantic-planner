@@ -497,6 +497,124 @@ export default { ...schema({}), model: new ModelIRImpl(
 			expect(comparePhysicalSchemata(physical, rehydrated).changes).toEqual([]);
 		});
 
+		it('uses an observed lookup for only one equivalent declaration (#1718)', async () => {
+			await execute(generatePhysicalDDL(desired(childrenWithFk)));
+			const design = desired({
+				...childrenWithFk,
+				indexes: [
+					{ name: 'first_alias', columns: ['parent_id'] },
+					{ name: 'second_alias', columns: ['parent_id'] },
+				],
+			});
+			const diff = await comparePhysical(design);
+			expect(
+				diff.matches?.indexes.map(({ declared, live }) => [
+					declared.name,
+					live.name,
+				]),
+			).toEqual([['first_alias', lookupName]]);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				`CREATE INDEX "second_alias" ON ${qualified('children')} ("parent_id");`,
+			]);
+
+			// A physical snapshot reconstructed from tables has no schema namespace inventory.
+			const observed = await adapter.introspect({ schema: SCHEMA });
+			const snapshot = createPgPhysicalModel({
+				mode: 'physical',
+				schema: SCHEMA,
+				model: model([...observed.tables.values()]),
+			});
+			const snapshotDiff = comparePhysicalSchemata(design, snapshot);
+			expect(snapshotDiff.matches?.indexes).toEqual([]);
+			expect(generatePhysicalMigrationSQL(snapshotDiff)).toEqual([
+				`CREATE INDEX "first_alias" ON ${qualified('children')} ("parent_id");`,
+				`CREATE INDEX "second_alias" ON ${qualified('children')} ("parent_id");`,
+			]);
+
+			// A later exact declaration owns its occurrence before any alias can match.
+			const exactDiff = await comparePhysical(
+				desired({
+					...childrenWithFk,
+					indexes: [
+						{ name: 'first_alias', columns: ['parent_id'] },
+						{ name: lookupName, columns: ['parent_id'] },
+					],
+				}),
+			);
+			expect(
+				exactDiff.matches?.indexes.map(({ declared, live }) => [
+					declared.name,
+					live.name,
+				]),
+			).toEqual([[lookupName, lookupName]]);
+			expect(generatePhysicalMigrationSQL(exactDiff)).toEqual([
+				`CREATE INDEX "first_alias" ON ${qualified('children')} ("parent_id");`,
+			]);
+		});
+
+		it('prefers an ordinary equivalent index over a retained lookup (#1718)', async () => {
+			await execute([
+				...generatePhysicalDDL(desired(childrenWithFk)),
+				`CREATE INDEX ordinary_lookup ON ${qualified('children')} (parent_id);`,
+			]);
+			const diff = await comparePhysical(
+				desired({
+					...childrenWithFk,
+					indexes: [{ name: 'new_alias', columns: ['parent_id'] }],
+				}),
+			);
+			expect(diff.changes).toEqual([]);
+			expect(
+				diff.matches?.indexes.map(({ declared, live }) => [
+					declared.name,
+					live.name,
+				]),
+			).toEqual([['new_alias', 'ordinary_lookup']]);
+		});
+
+		it('uses a retained lookup only for the free address with an equivalent key (#1718)', async () => {
+			await execute([
+				...generatePhysicalDDL(desired(childrenWithFk)),
+				`CREATE INDEX occupied_alias ON ${qualified('children')} (id);`,
+			]);
+			const diff = await comparePhysical(
+				desired({
+					...childrenWithFk,
+					indexes: [
+						{ name: 'occupied_alias', columns: ['parent_id'] },
+						{ name: 'unique_alias', columns: ['parent_id'], unique: true },
+						{ name: 'free_alias', columns: ['parent_id'] },
+					],
+				}),
+			);
+			expect(
+				diff.matches?.indexes.map(({ declared, live }) => [
+					declared.name,
+					live.name,
+				]),
+			).toEqual([['free_alias', lookupName]]);
+			expect(diff.changes).toEqual([
+				expect.objectContaining({
+					kind: 'create_index',
+					meta: expect.objectContaining({
+						index: expect.objectContaining({ name: 'occupied_alias' }),
+					}),
+				}),
+				expect.objectContaining({
+					kind: 'create_index',
+					meta: expect.objectContaining({
+						index: expect.objectContaining({ name: 'unique_alias' }),
+					}),
+				}),
+				expect.objectContaining({
+					kind: 'drop_index',
+					meta: expect.objectContaining({
+						index: expect.objectContaining({ name: 'occupied_alias' }),
+					}),
+				}),
+			]);
+		});
+
 		it('keeps PostgreSQL observations of a missing lookup free of index requirements', async () => {
 			await execute(generatePhysicalDDL(desired(childrenWithFk, false)));
 			const observed = await adapter.introspect({ schema: SCHEMA });

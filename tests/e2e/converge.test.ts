@@ -11984,6 +11984,79 @@ describe('PostgreSQL schema migration', () => {
 		const withoutSynthetic = () => model([symbolsTable([bodyHash])]);
 		const withBoth = () => model([symbolsTable([synthetic, bodyHash])]);
 
+		it.each([
+			{
+				name: 'idx_children_parent_id',
+				applied: ['adopt_table', 'adopt_table'],
+				records: [],
+			},
+			{
+				name: 'idx_children_parent',
+				applied: ['adopt_table', 'adopt_table', 'adopt_index'],
+				records: ['adopt-intent', 'adopt'],
+			},
+		])(
+			'adopts a table with a lookup at $name (#1718)',
+			async ({ name, applied, records }) => {
+				const target = await indexSchema();
+				const pool = await getTestPool();
+				const physical = createPgPhysicalModel({
+					mode: 'logical',
+					schema: target,
+					model: defineSchema(
+						{
+							parents: { id: { type: 'integer', primaryKey: true } },
+							children: {
+								id: { type: 'integer', primaryKey: true },
+								parent_id: ref('parents', { onDelete: 'CASCADE' }),
+							},
+						},
+						{
+							children: {
+								indexes: [
+									{ name: 'idx_children_parent', columns: ['parent_id'] },
+								],
+							},
+						},
+					).model,
+				});
+				await pool.query(`
+				CREATE TABLE "${target}".parents (id integer PRIMARY KEY);
+				CREATE TABLE "${target}".children (
+					id integer PRIMARY KEY,
+					parent_id integer NOT NULL REFERENCES "${target}".parents(id) ON DELETE CASCADE
+				);
+				CREATE INDEX "${name}" ON "${target}".children (parent_id);
+				INSERT INTO "${target}".parents VALUES (1);
+				INSERT INTO "${target}".children VALUES (2,1);
+			`);
+				const indexes = async () =>
+					(
+						await pool.query(
+							`SELECT c.oid::text AS oid, c.relname AS name, pg_get_indexdef(c.oid) AS definition
+						FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+						WHERE i.indrelid = $1::regclass ORDER BY c.relname`,
+							[`${target}.children`],
+						)
+					).rows;
+				const before = await indexes();
+				expect(before.map(({ name }) => name)).toEqual(['children_pkey', name]);
+				await expect(
+					migratePg(pool, { physical }, { initialize: 'adopt-existing' }),
+				).resolves.toEqual({ kind: 'applied', applied });
+				expect(await indexes()).toEqual(before);
+				await expect(
+					pool.query(`SELECT * FROM "${target}".children`),
+				).resolves.toMatchObject({ rows: [{ id: 2, parent_id: 1 }] });
+				expect(
+					(await indexEvents(target, 'idx_children_parent')).map(
+						(event) => event.event_kind,
+					),
+				).toEqual(records);
+				expect(await indexEvents(target, 'idx_children_parent_id')).toEqual([]);
+			},
+		);
+
 		it('drops a managed partial index the model no longer declares, then reports no drift', async () => {
 			const target = await createdSymbols();
 			const pool = await getTestPool();

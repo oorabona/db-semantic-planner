@@ -1,5 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createPgPhysicalModel, migratePg } from '@dbsp/adapter-pgsql';
+import { schema as defineSchema, ref } from '@dbsp/core';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
 	CliFixtures,
@@ -50,6 +52,132 @@ function prepared() {
 afterEach(() => fixtures.cleanup());
 
 describe('dbsp migrate CLI convergence', { concurrent: false }, () => {
+	it.each(['check', 'CLI'] as const)(
+		'reports no drift in %s for a previously adopted lookup (#1718)',
+		async (entryPoint) => {
+			const databaseUrl = process.env.DATABASE_URL;
+			if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+			const schema = fixtures.schemaName();
+			const directory = await fixtures.directory();
+			const pool = await getTestPool();
+			await createSchema(schema);
+			const tables = {
+				parents: { id: { type: 'integer', primaryKey: true } },
+				children: {
+					id: { type: 'integer', primaryKey: true },
+					parent_id: ref('parents', { onDelete: 'CASCADE' }),
+				},
+			} as const;
+			const physical = (model: ReturnType<typeof defineSchema>['model']) =>
+				createPgPhysicalModel({ mode: 'logical', schema, model });
+			await pool.query(`
+				CREATE TABLE "${schema}".parents (id integer PRIMARY KEY);
+				CREATE TABLE "${schema}".children (
+					id integer PRIMARY KEY,
+					parent_id integer NOT NULL REFERENCES "${schema}".parents(id) ON DELETE CASCADE
+				);
+				CREATE INDEX idx_children_parent_id ON "${schema}".children (parent_id);
+				INSERT INTO "${schema}".parents VALUES (1);
+				INSERT INTO "${schema}".children VALUES (2,1);
+			`);
+			// Reproduce a legacy adoption ledger: the two table records and no index record.
+			await expect(
+				migratePg(
+					pool,
+					{ physical: physical(defineSchema(tables).model) },
+					{
+						initialize: 'adopt-existing',
+					},
+				),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_table', 'adopt_table'],
+			});
+			const indexes = async () =>
+				(
+					await pool.query(
+						`SELECT c.oid::text AS oid, c.relname AS name, pg_get_indexdef(c.oid) AS definition
+						FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+						WHERE i.indrelid = $1::regclass ORDER BY c.relname`,
+						[`${schema}.children`],
+					)
+				).rows;
+			const ledger = async () =>
+				(
+					await pool.query(
+						`SELECT event_id, address_kind, xmin::text, ctid::text
+						FROM "${schema}".dbsp_ledger_event ORDER BY event_id`,
+					)
+				).rows;
+			const beforeIndexes = await indexes();
+			const beforeLedger = await ledger();
+			expect(beforeIndexes.map(({ name }) => name)).toEqual([
+				'children_pkey',
+				'idx_children_parent_id',
+			]);
+			expect(beforeLedger.map((row) => row.address_kind)).toEqual([
+				'table',
+				'table',
+				'table',
+				'table',
+			]);
+			if (entryPoint === 'check') {
+				const declared = defineSchema(tables, {
+					children: {
+						indexes: [{ name: 'idx_children_parent', columns: ['parent_id'] }],
+					},
+				});
+				await expect(
+					migratePg(
+						pool,
+						{
+							physical: physical(declared.model),
+							existingTableIndexes: 'build-in-transaction',
+						},
+						{ mode: 'check' },
+					),
+				).resolves.toEqual({ kind: 'no-drift' });
+			} else {
+				await writeFile(
+					join(directory, 'schema.ts'),
+					`
+					import { ref, schema } from '@dbsp/core';
+					export default schema({
+						parents: { id: { type: 'integer', primaryKey: true } },
+						children: {
+							id: { type: 'integer', primaryKey: true },
+							parent_id: ref('parents', { onDelete: 'CASCADE' }),
+						},
+					}, { children: { indexes: [{ name: 'idx_children_parent', columns: ['parent_id'] }] } });
+				`,
+				);
+				const completed = execute(directory, [
+					'migrate',
+					'./schema.ts',
+					'--db',
+					databaseUrl,
+					'--schema',
+					schema,
+					'--format',
+					'json',
+				]);
+				expect(
+					completed.status,
+					`${completed.stdout}\n${completed.stderr}`,
+				).toBe(0);
+				expect(JSON.parse(completed.stdout)).toMatchObject({
+					outcome: 'no-drift',
+					exitCode: 0,
+				});
+			}
+			expect(await indexes()).toEqual(beforeIndexes);
+			expect(await ledger()).toEqual(beforeLedger);
+			await expect(
+				pool.query(`SELECT * FROM "${schema}".children`),
+			).resolves.toMatchObject({ rows: [{ id: 2, parent_id: 1 }] });
+		},
+	);
+
 	it('creates related tables, the declared index and foreign key, then reports no drift', async () => {
 		const { databaseUrl, directory, pool, schema } = await prepared();
 		const args = [

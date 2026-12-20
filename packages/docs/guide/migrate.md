@@ -248,9 +248,11 @@ Converge drops only an index it can prove it manages: one with its own ledger re
 identity is the live index's OID.
 
 - **Records.** An index converge creates is recorded when it is created. When converge adopts a table,
-  it records each of the table's declared indexes in the same call. For a table that is already
-  managed, each declared index with no record of its own is recorded once, on the next call (a
-  backfill). An index is recorded only when it is valid and a definition proof matches it: PostgreSQL
+  it records its indexes found at their declared names in the same call. On an already managed table,
+  converge backfills missing records for those indexes on the next call. An equivalent automatic
+  foreign-key lookup can satisfy a declaration whose name is free. The lookup stays at its live
+  address and converge writes no index record at the missing name. An index is recorded only when
+  it is valid and a definition proof matches it: PostgreSQL
   builds a scratch copy of the declared index on a temporary copy of the table, and the two must agree
   on structure, predicate, collations, operator classes and their parameters. An index owned by an
   assert's `owns` is never recorded by converge.
@@ -723,7 +725,7 @@ them as `unmanaged-object`. Two ways take them into management:
   refused, and tables adopted earlier in the same call stay adopted; the next call skips them.
 - A table that is already managed is never adopted again, with `adopt: true` or
   `adopt-existing`: its model changes converge like those of any managed table.
-- Adopting a table also records each of its declared indexes, in the same call (see
+- Adopting a table also records its indexes found at their declared names in the same call (see
   [Index records and removals](#index-records-and-removals)).
 - A declared index that is not valid on a table the call adopts does not stop the adoption; the next
   call, which reads the table as managed, refuses it with its repair (see [Refusals](#refusals)).
