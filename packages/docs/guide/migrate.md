@@ -275,9 +275,9 @@ identity is the live index's OID.
   five-second `lock_timeout`, holding the parent table's lock (`ACCESS SHARE` to record,
   `ACCESS EXCLUSIVE` to drop). A failure or a lock timeout rolls the whole transaction back and leaves
   no ledger record or reservation; the next call retries.
-- **Upgrading.** The first check after you upgrade reports the backfill as `adopt_index` steps
-  (`would-apply`). If your application refuses to start on `would-apply`, run your `migratePg` apply
-  once after upgrading (for astix, `astix migrate`).
+- **Upgrading.** If the first check after you upgrade finds indexes at their declared names that
+  need backfill, it reports `adopt_index` steps (`would-apply`). If your application refuses to
+  start on `would-apply`, run your `migratePg` apply once after upgrading (for astix, `astix migrate`).
 - **Identity bound.** A backfill proves an index by its name and its definition, not by an OID the
   ledger already held: the model's definition for a declared index, or its table's recorded adoption
   entry for an index being removed. An index that someone dropped and recreated with the same name

@@ -513,7 +513,8 @@ export default { ...schema({}), model: new ModelIRImpl(
 					live.name,
 				]),
 			).toEqual([['first_alias', lookupName]]);
-			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+			const statements = generatePhysicalMigrationSQL(diff);
+			expect(statements).toEqual([
 				`CREATE INDEX "second_alias" ON ${qualified('children')} ("parent_id");`,
 			]);
 
@@ -550,6 +551,22 @@ export default { ...schema({}), model: new ModelIRImpl(
 			expect(generatePhysicalMigrationSQL(exactDiff)).toEqual([
 				`CREATE INDEX "first_alias" ON ${qualified('children')} ("parent_id");`,
 			]);
+
+			const historicalOid = await indexOid(lookupName);
+			expect(historicalOid).not.toBeNull();
+			await execute(statements);
+			const fixedPoint = await comparePhysical(design);
+			expect(fixedPoint.changes).toEqual([]);
+			expect(
+				fixedPoint.matches?.indexes.map(({ declared, live }) => [
+					declared.name,
+					live.name,
+				]),
+			).toEqual([
+				['first_alias', lookupName],
+				['second_alias', 'second_alias'],
+			]);
+			expect(await indexOid(lookupName)).toBe(historicalOid);
 		});
 
 		it('prefers an ordinary equivalent index over a retained lookup (#1718)', async () => {
@@ -576,12 +593,14 @@ export default { ...schema({}), model: new ModelIRImpl(
 			await execute([
 				...generatePhysicalDDL(desired(childrenWithFk)),
 				`CREATE INDEX occupied_alias ON ${qualified('children')} (id);`,
+				`CREATE VIEW ${qualified('occupied_view')} AS SELECT 1 AS id;`,
 			]);
 			const diff = await comparePhysical(
 				desired({
 					...childrenWithFk,
 					indexes: [
 						{ name: 'occupied_alias', columns: ['parent_id'] },
+						{ name: 'occupied_view', columns: ['parent_id'] },
 						{ name: 'unique_alias', columns: ['parent_id'], unique: true },
 						{ name: 'free_alias', columns: ['parent_id'] },
 					],
@@ -593,11 +612,21 @@ export default { ...schema({}), model: new ModelIRImpl(
 					live.name,
 				]),
 			).toEqual([['free_alias', lookupName]]);
-			expect(diff.changes).toEqual([
+			expect(
+				diff.changes.filter(
+					({ kind }) => kind === 'create_index' || kind === 'drop_index',
+				),
+			).toEqual([
 				expect.objectContaining({
 					kind: 'create_index',
 					meta: expect.objectContaining({
 						index: expect.objectContaining({ name: 'occupied_alias' }),
+					}),
+				}),
+				expect.objectContaining({
+					kind: 'create_index',
+					meta: expect.objectContaining({
+						index: expect.objectContaining({ name: 'occupied_view' }),
 					}),
 				}),
 				expect.objectContaining({
