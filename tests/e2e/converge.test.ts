@@ -11986,18 +11986,18 @@ describe('PostgreSQL schema migration', () => {
 
 		it.each([
 			{
-				name: 'idx_children_parent_id',
+				suffix: '_id',
 				applied: ['adopt_table', 'adopt_table'],
 				records: [],
 			},
 			{
-				name: 'idx_children_parent',
-				applied: ['adopt_table', 'adopt_table', 'adopt_index'],
+				suffix: '',
+				applied: ['adopt_table', 'adopt_table', 'adopt_index', 'adopt_index'],
 				records: ['adopt-intent', 'adopt'],
 			},
 		])(
-			'adopts a table with a lookup at $name (#1718)',
-			async ({ name, applied, records }) => {
+			'adopts a table with two lookups with suffix "$suffix" (#1718)',
+			async ({ suffix, applied, records }) => {
 				const target = await indexSchema();
 				const pool = await getTestPool();
 				const physical = createPgPhysicalModel({
@@ -12008,13 +12008,21 @@ describe('PostgreSQL schema migration', () => {
 							parents: { id: { type: 'integer', primaryKey: true } },
 							children: {
 								id: { type: 'integer', primaryKey: true },
-								parent_id: ref('parents', { onDelete: 'CASCADE' }),
+								parent_id: ref('parents', {
+									as: 'parent',
+									onDelete: 'CASCADE',
+								}),
+								guardian_id: ref('parents', {
+									as: 'guardian',
+									onDelete: 'CASCADE',
+								}),
 							},
 						},
 						{
 							children: {
 								indexes: [
 									{ name: 'idx_children_parent', columns: ['parent_id'] },
+									{ name: 'idx_children_guardian', columns: ['guardian_id'] },
 								],
 							},
 						},
@@ -12024,11 +12032,13 @@ describe('PostgreSQL schema migration', () => {
 				CREATE TABLE "${target}".parents (id integer PRIMARY KEY);
 				CREATE TABLE "${target}".children (
 					id integer PRIMARY KEY,
-					parent_id integer NOT NULL REFERENCES "${target}".parents(id) ON DELETE CASCADE
+					parent_id integer NOT NULL REFERENCES "${target}".parents(id) ON DELETE CASCADE,
+					guardian_id integer NOT NULL REFERENCES "${target}".parents(id) ON DELETE CASCADE
 				);
-				CREATE INDEX "${name}" ON "${target}".children (parent_id);
-				INSERT INTO "${target}".parents VALUES (1);
-				INSERT INTO "${target}".children VALUES (2,1);
+				CREATE INDEX "idx_children_parent${suffix}" ON "${target}".children (parent_id);
+				CREATE INDEX "idx_children_guardian${suffix}" ON "${target}".children (guardian_id);
+				INSERT INTO "${target}".parents VALUES (1), (3);
+				INSERT INTO "${target}".children VALUES (2,1,3);
 			`);
 				const indexes = async () =>
 					(
@@ -12040,20 +12050,26 @@ describe('PostgreSQL schema migration', () => {
 						)
 					).rows;
 				const before = await indexes();
-				expect(before.map(({ name }) => name)).toEqual(['children_pkey', name]);
+				expect(before.map(({ name }) => name)).toEqual([
+					'children_pkey',
+					`idx_children_guardian${suffix}`,
+					`idx_children_parent${suffix}`,
+				]);
 				await expect(
 					migratePg(pool, { physical }, { initialize: 'adopt-existing' }),
 				).resolves.toEqual({ kind: 'applied', applied });
 				expect(await indexes()).toEqual(before);
 				await expect(
 					pool.query(`SELECT * FROM "${target}".children`),
-				).resolves.toMatchObject({ rows: [{ id: 2, parent_id: 1 }] });
-				expect(
-					(await indexEvents(target, 'idx_children_parent')).map(
-						(event) => event.event_kind,
-					),
-				).toEqual(records);
-				expect(await indexEvents(target, 'idx_children_parent_id')).toEqual([]);
+				).resolves.toMatchObject({
+					rows: [{ id: 2, parent_id: 1, guardian_id: 3 }],
+				});
+				for (const name of ['idx_children_guardian', 'idx_children_parent']) {
+					expect(
+						(await indexEvents(target, name)).map((event) => event.event_kind),
+					).toEqual(records);
+					expect(await indexEvents(target, `${name}_id`)).toEqual([]);
+				}
 			},
 		);
 

@@ -277,6 +277,7 @@ type RawIndexOccupant = {
 	key_column: string | null;
 	tablespace: string;
 	automatic: boolean;
+	standalone: boolean;
 	restorable: boolean;
 	dependency_columns: string[];
 	partition_lookup_columns: string[];
@@ -298,6 +299,7 @@ const indexInventoryQuery = (oneIndex = false) => `
 			           AND op.opcdefault AND i.indexprs IS NULL AS simple,
 			       i.indisunique, i.indpred, c.reloptions,
 			       c.relkind, i.indisreplident,
+			       t.relkind = 'r' AND t.relispartition IS FALSE AS ordinary_table,
 			       ARRAY(
 			           SELECT DISTINCT col.attname::text
 			           FROM pg_catalog.pg_depend dep
@@ -343,6 +345,7 @@ const indexInventoryQuery = (oneIndex = false) => `
 		SELECT name, oid, table_name, table_oid, definition, predicate, indpred::text AS predicate_tree, key_column, tablespace,
 		       COALESCE(simple AND NOT indisunique AND indpred IS NULL
 		           AND reloptions IS NULL, false) AS automatic,
+		       ordinary_table AND NOT attached AS standalone,
 		       COALESCE(simple AND relkind = 'i' AND NOT indisreplident
 		           AND NOT attached AND NOT constrained, false) AS restorable,
 		       dependency_columns, partition_lookup_columns
@@ -356,11 +359,13 @@ function buildIndexInventory(
 	const names = new Set<string>();
 	const indexes = new Map<string, PgIndexFact>();
 	const partitionLookupKeys = new Set<string>();
+	const standaloneIndexNames = new Set<string>();
 	for (const row of rows) {
 		names.add(row.name);
 		for (const column of row.partition_lookup_columns)
 			partitionLookupKeys.add(pgIndexAddressKey(row.name, column));
 		if (!row.table_name || !row.table_oid || !row.definition) continue;
+		if (row.standalone === true) standaloneIndexNames.add(row.name);
 		indexes.set(row.name, {
 			schema,
 			table: row.table_name,
@@ -379,7 +384,7 @@ function buildIndexInventory(
 			dependencyColumns: row.dependency_columns,
 		});
 	}
-	return { schema, names, indexes, partitionLookupKeys };
+	return { schema, names, indexes, partitionLookupKeys, standaloneIndexNames };
 }
 
 /** Observe namespace occupants and deciding removal facts on a leased session. */

@@ -1732,10 +1732,13 @@ function compareIndexes(
 	const observedRetainedLookupsByKey = new Map<string, IndexIR>();
 	for (const unmatched of unmatchedDbIndexes) {
 		if (unmatched.matched) {
-			// With the live inventory, the allocator retains only lookups whose
-			// eligibility it verified against the catalogue.
+			// A parent index statement can attach or drop a lookup on a partition.
 			const name = unmatched.index.name;
-			if (namespace !== undefined && name !== undefined && retained.has(name)) {
+			if (
+				name !== undefined &&
+				retained.has(name) &&
+				namespace?.standaloneIndexNames?.has(name)
+			) {
 				observedRetainedLookupsByKey.set(
 					indexComparisonKey(unmatched.index),
 					unmatched.index,

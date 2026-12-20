@@ -50,6 +50,7 @@ import {
 	it,
 	onTestFinished,
 } from 'vitest';
+import { readPgIndexInventory } from '../../packages/adapter-pgsql/src/introspection.js';
 import {
 	connect,
 	disconnect,
@@ -531,6 +532,17 @@ export default { ...schema({}), model: new ModelIRImpl(
 				`CREATE INDEX "first_alias" ON ${qualified('children')} ("parent_id");`,
 				`CREATE INDEX "second_alias" ON ${qualified('children')} ("parent_id");`,
 			]);
+			const { schema, names, indexes, partitionLookupKeys } =
+				await readPgIndexInventory(await getTestPool(), SCHEMA);
+			expect(indexes.get(lookupName)?.automatic).toBe(true);
+			const incompleteDiff = comparePhysicalSchemata(design, snapshot, {
+				observedIndexInventory: { schema, names, indexes, partitionLookupKeys },
+			});
+			expect(incompleteDiff.matches?.indexes).toEqual([]);
+			expect(generatePhysicalMigrationSQL(incompleteDiff)).toEqual([
+				`CREATE INDEX "first_alias" ON ${qualified('children')} ("parent_id");`,
+				`CREATE INDEX "second_alias" ON ${qualified('children')} ("parent_id");`,
+			]);
 
 			// A later exact declaration owns its occurrence before any alias can match.
 			const exactDiff = await comparePhysical(
@@ -577,7 +589,10 @@ export default { ...schema({}), model: new ModelIRImpl(
 			const diff = await comparePhysical(
 				desired({
 					...childrenWithFk,
-					indexes: [{ name: 'new_alias', columns: ['parent_id'] }],
+					indexes: [
+						{ name: 'new_alias', columns: ['parent_id'] },
+						{ name: 'second_alias', columns: ['parent_id'] },
+					],
 				}),
 			);
 			expect(diff.changes).toEqual([]);
@@ -586,7 +601,10 @@ export default { ...schema({}), model: new ModelIRImpl(
 					declared.name,
 					live.name,
 				]),
-			).toEqual([['new_alias', 'ordinary_lookup']]);
+			).toEqual([
+				['new_alias', 'ordinary_lookup'],
+				['second_alias', lookupName],
+			]);
 		});
 
 		it('uses a retained lookup only for the free address with an equivalent key (#1718)', async () => {
@@ -620,7 +638,10 @@ export default { ...schema({}), model: new ModelIRImpl(
 				expect.objectContaining({
 					kind: 'create_index',
 					meta: expect.objectContaining({
-						index: expect.objectContaining({ name: 'occupied_alias' }),
+						index: expect.objectContaining({
+							name: 'occupied_alias',
+							columns: ['parent_id'],
+						}),
 					}),
 				}),
 				expect.objectContaining({
@@ -638,11 +659,161 @@ export default { ...schema({}), model: new ModelIRImpl(
 				expect.objectContaining({
 					kind: 'drop_index',
 					meta: expect.objectContaining({
-						index: expect.objectContaining({ name: 'occupied_alias' }),
+						index: expect.objectContaining({
+							name: 'occupied_alias',
+							columns: ['id'],
+						}),
 					}),
 				}),
 			]);
 		});
+
+		it.each([
+			{
+				index: { name: 'hash_alias', columns: ['parent_id'], method: 'hash' },
+				statement: `CREATE INDEX "hash_alias" ON ${qualified('children')} USING hash ("parent_id");`,
+			},
+			{
+				index: {
+					name: 'storage_alias',
+					columns: ['parent_id'],
+					with: { fillfactor: '70' },
+				},
+				statement: `CREATE INDEX "storage_alias" ON ${qualified('children')} ("parent_id") WITH (fillfactor = 70);`,
+			},
+		])(
+			'builds the different definition at $index.name (#1718)',
+			async ({ index, statement }) => {
+				await execute(generatePhysicalDDL(desired(childrenWithFk)));
+				const historicalOid = await indexOid(lookupName);
+				expect(historicalOid).not.toBeNull();
+				const design = desired({ ...childrenWithFk, indexes: [index] });
+				const statements = generatePhysicalMigrationSQL(
+					await comparePhysical(design),
+				);
+				expect(statements).toEqual([statement]);
+				await execute(statements);
+				expect(await indexOid(index.name)).not.toBeNull();
+				expect(await indexOid(lookupName)).toBe(historicalOid);
+				expect((await comparePhysical(design)).changes).toEqual([]);
+			},
+		);
+
+		it.each(['dropping', 'creating'] as const)(
+			'creates independent leaf coverage when %s the parent index (#1718)',
+			async (operation) => {
+				const leaf = 'children_low';
+				const attached = 'idx_children_low_parent_id';
+				const dropping = operation === 'dropping';
+				const createParent = `CREATE INDEX "root_lookup" ON ${qualified('children')} ("parent_id");`;
+				await execute([
+					`CREATE TABLE ${qualified('parents')} (id integer PRIMARY KEY);`,
+					`CREATE TABLE ${qualified('children')} (id integer NOT NULL, parent_id integer NOT NULL) PARTITION BY RANGE (id);`,
+					`CREATE TABLE ${qualified(leaf)} PARTITION OF ${qualified('children')} FOR VALUES FROM (0) TO (100);`,
+					`ALTER TABLE ${qualified(leaf)} ADD CONSTRAINT fk_children_low_parent_id FOREIGN KEY (parent_id) REFERENCES ${qualified('parents')}(id);`,
+					...(dropping
+						? [
+								createParent,
+								`ALTER INDEX ${qualified('children_low_parent_id_idx')} RENAME TO ${attached};`,
+							]
+						: [`CREATE INDEX ${attached} ON ${qualified(leaf)} (parent_id);`]),
+					`INSERT INTO ${qualified('parents')} VALUES (1);`,
+					`INSERT INTO ${qualified(leaf)} VALUES (2,1);`,
+				]);
+				const pool = await getTestPool();
+				const existing = await indexOid(attached);
+				expect(existing).not.toBeNull();
+				await expect(
+					pool.query(
+						'SELECT p.relname AS parent FROM pg_inherits h JOIN pg_class p ON p.oid = h.inhparent WHERE h.inhrelid = $1::oid',
+						[existing],
+					),
+				).resolves.toMatchObject({
+					rows: dropping ? [{ parent: 'root_lookup' }] : [],
+				});
+				const live = await adapter.introspect({ schema: SCHEMA });
+				const requested = model([
+					live.getTable('parents')!,
+					{
+						...live.getTable('children')!,
+						indexes: dropping
+							? []
+							: [{ name: 'root_lookup', columns: ['parent_id'] }],
+					},
+					{
+						...live.getTable(leaf)!,
+						indexes: [{ name: 'by_parent', columns: ['parent_id'] }],
+					},
+				]);
+				const physical = await comparePhysical(
+					createPgPhysicalModel({
+						mode: 'logical',
+						schema: SCHEMA,
+						model: requested,
+					}),
+				);
+				const modelDiff = await changes(requested);
+				const expected = [
+					dropping
+						? `DROP INDEX IF EXISTS ${qualified('root_lookup')};`
+						: createParent,
+					`CREATE INDEX "by_parent" ON ${qualified(leaf)} ("parent_id");`,
+				];
+				const leafIndexes = [
+					{
+						name: 'by_parent',
+						definition: `CREATE INDEX by_parent ON ${SCHEMA}.${leaf} USING btree (parent_id)`,
+						parent: null,
+					},
+					...(dropping
+						? []
+						: [
+								{
+									name: attached,
+									definition: `CREATE INDEX ${attached} ON ${SCHEMA}.${leaf} USING btree (parent_id)`,
+									parent: 'root_lookup',
+								},
+							]),
+				];
+				const client = await pool.connect();
+				try {
+					for (const includeDestructive of [false, true]) {
+						const statements = [
+							generatePhysicalMigrationSQL(physical, { includeDestructive }),
+							generateMigrationSQL(modelDiff, {
+								includeDestructive,
+								schemaName: SCHEMA,
+							}),
+						];
+						for (const batch of statements) {
+							await client.query('BEGIN');
+							try {
+								for (const statement of batch) await client.query(statement);
+								await expect(
+									client.query(
+										`SELECT c.relname AS name, pg_get_indexdef(c.oid) AS definition, p.relname AS parent
+								FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+								LEFT JOIN pg_inherits h ON h.inhrelid = c.oid
+								LEFT JOIN pg_class p ON p.oid = h.inhparent
+								WHERE i.indrelid = $1::regclass ORDER BY c.relname`,
+										[qualified(leaf)],
+									),
+								).resolves.toMatchObject({ rows: leafIndexes });
+								await expect(
+									client.query(`SELECT * FROM ${qualified(leaf)}`),
+								).resolves.toMatchObject({ rows: [{ id: 2, parent_id: 1 }] });
+								expect(batch).toEqual(expected);
+							} finally {
+								await client.query('ROLLBACK');
+							}
+						}
+					}
+				} finally {
+					client.release();
+				}
+				expect(await indexOid(attached)).toBe(existing);
+			},
+		);
 
 		it('keeps PostgreSQL observations of a missing lookup free of index requirements', async () => {
 			await execute(generatePhysicalDDL(desired(childrenWithFk, false)));

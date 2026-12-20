@@ -146,8 +146,8 @@ to dbsp-owned plan rows are outside this contract.
 - **Adoption** of existing tables and standalone sequences you mark `adopt: true`, or of every
   existing declared one under `initialize: 'adopt-existing'` (see
   [Adopting an existing install](#adopting-an-existing-install)).
-- **Index records**: each declared index of a table it manages gets its own ledger record, holding
-  the index's identity (see [Index records and removals](#index-records-and-removals)).
+- **Index records** for eligible indexes at their declared names, holding the indexes' identities
+  (see [Index records and removals](#index-records-and-removals)).
 - **Removal of an index it manages** once the model stops declaring it.
 - **Indexes on tables it manages**, only when the program sets `existingTableIndexes: 'build-in-transaction'`,
   and **foreign keys on tables it manages**, added then validated (added only when declared
@@ -249,10 +249,11 @@ identity is the live index's OID.
 
 - **Records.** An index converge creates is recorded when it is created. When converge adopts a table,
   it records its indexes found at their declared names in the same call. On an already managed table,
-  converge backfills missing records for those indexes on the next call. An equivalent automatic
-  foreign-key lookup can satisfy a declaration whose name is free. The lookup stays at its live
-  address and converge writes no index record at the missing name. An index is recorded only when
-  it is valid and a definition proof matches it: PostgreSQL
+  converge backfills missing records for those indexes on the next call. An equivalent unattached
+  automatic foreign-key lookup on an ordinary table outside a partition hierarchy can satisfy a
+  declaration whose name is free. The lookup stays at its live address and converge writes no index
+  record at the missing name. An index is recorded only when it is valid and a definition proof
+  matches it: PostgreSQL
   builds a scratch copy of the declared index on a temporary copy of the table, and the two must agree
   on structure, predicate, collations, operator classes and their parameters. An index owned by an
   assert's `owns` is never recorded by converge.
@@ -277,7 +278,7 @@ identity is the live index's OID.
   no ledger record or reservation; the next call retries.
 - **Upgrading.** If the first check after you upgrade finds indexes at their declared names that
   need backfill, it reports `adopt_index` steps (`would-apply`). If your application refuses to
-  start on `would-apply`, run your `migratePg` apply once after upgrading (for astix, `astix migrate`).
+  start on `would-apply`, run your `migratePg` apply once after upgrading.
 - **Identity bound.** A backfill proves an index by its name and its definition, not by an OID the
   ledger already held: the model's definition for a declared index, or its table's recorded adoption
   entry for an index being removed. An index that someone dropped and recreated with the same name
