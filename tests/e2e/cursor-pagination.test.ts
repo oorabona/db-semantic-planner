@@ -14,6 +14,7 @@ import {
 	not,
 	ResultHydrator,
 	ref,
+	rowNumber,
 	schema,
 	star,
 } from '@dbsp/core';
@@ -934,6 +935,123 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				{ id: 4, author: { id: 4, label: 'b' } },
 			],
 		]);
+	});
+
+	describe('window projections', () => {
+		it('keeps the value each row has in the complete query, in both directions', async () => {
+			const db = await orm();
+			const read = db
+				.select('posts')
+				.columns(['id', rowNumber().orderBy('id').as('rank')])
+				.where(lte('id', 4))
+				.orderBy('id');
+			const complete = await read.all();
+			expect(complete).toEqual([
+				{ id: 1, rank: '1' },
+				{ id: 2, rank: '2' },
+				{ id: 3, rank: '3' },
+				{ id: 4, rank: '4' },
+			]);
+			submitted.length = 0;
+
+			const first = await read.cursorPaginate({ limit: 2 });
+			const last = await read.cursorPaginate({
+				limit: 2,
+				cursor: first.nextCursor,
+			});
+			const back = await read.cursorPaginate({
+				limit: 2,
+				cursor: last.prevCursor,
+				direction: 'backward',
+			});
+
+			expect(first.data).toEqual(complete.slice(0, 2));
+			expect(last).toEqual({
+				data: complete.slice(2),
+				nextCursor: null,
+				prevCursor: token({ id: 3 }),
+				hasNextPage: false,
+				hasPrevPage: true,
+			});
+			expect(back.data).toEqual(complete.slice(0, 2));
+			expect(submitted).toEqual([
+				{
+					sql: `SELECT posts.id, row_number() OVER (ORDER BY posts.id ASC) AS rank, CAST(posts.id AS text) AS __dbsp_cursor_0 FROM ${SCHEMA}.posts WHERE posts.id <= $1 ORDER BY posts.id ASC NULLS LAST LIMIT 3`,
+					parameters: [4],
+				},
+				{
+					sql: `SELECT __dbsp_page.* FROM (SELECT posts.id, row_number() OVER (ORDER BY posts.id ASC) AS rank, CAST(posts.id AS text) AS __dbsp_cursor_0, posts.id AS __dbsp_sort_0 FROM ${SCHEMA}.posts WHERE posts.id <= $1) AS __dbsp_page WHERE __dbsp_page.__dbsp_sort_0 > $2 ORDER BY __dbsp_page.__dbsp_sort_0 ASC NULLS LAST LIMIT 3`,
+					parameters: [4, 2],
+				},
+				{
+					sql: `SELECT __dbsp_page.* FROM (SELECT posts.id, row_number() OVER (ORDER BY posts.id ASC) AS rank, CAST(posts.id AS text) AS __dbsp_cursor_0, posts.id AS __dbsp_sort_0 FROM ${SCHEMA}.posts WHERE posts.id <= $1) AS __dbsp_page WHERE __dbsp_page.__dbsp_sort_0 < $2 ORDER BY __dbsp_page.__dbsp_sort_0 DESC NULLS FIRST LIMIT 3`,
+					parameters: [4, 3],
+				},
+			]);
+		});
+
+		it('sorts and seeks on nullable keys that are not selected', async () => {
+			const db = await orm();
+			const read = db
+				.select('posts')
+				.columns(['id', lag('id').orderBy('id').as('previous')])
+				.orderBy('title', 'desc', { nulls: 'last' })
+				.orderBy('id');
+			const complete = await read.all();
+			expect(complete).toEqual([
+				{ id: 2, previous: 1 },
+				{ id: 5, previous: 4 },
+				{ id: 1, previous: null },
+				{ id: 3, previous: 2 },
+				{ id: 4, previous: 3 },
+			]);
+			const a = await read.cursorPaginate({ limit: 2 });
+			const b = await read.cursorPaginate({ limit: 2, cursor: a.nextCursor });
+			const c = await read.cursorPaginate({ limit: 2, cursor: b.nextCursor });
+			expect([...a.data, ...b.data, ...c.data]).toEqual(complete);
+			const back = await read.cursorPaginate({
+				limit: 2,
+				cursor: c.prevCursor,
+				direction: 'backward',
+			});
+			expect(back.data).toEqual(b.data);
+		});
+
+		it('numbers groups over the complete query', async () => {
+			const db = await orm();
+			const read = db
+				.select('posts')
+				.columns(['title', rowNumber().orderBy('title').as('rank')])
+				.groupBy(['title'])
+				.orderBy('title');
+			const first = await read.cursorPaginate({ limit: 2 });
+			const last = await read.cursorPaginate({
+				limit: 2,
+				cursor: first.nextCursor,
+			});
+			expect([...first.data, ...last.data]).toEqual([
+				{ title: 'a', rank: '1' },
+				{ title: 'b', rank: '2' },
+				{ title: null, rank: '3' },
+			]);
+		});
+
+		it('keeps every column of a star and an included relation', async () => {
+			const db = await orm();
+			const read = db
+				.select('posts')
+				.columns([star(), rowNumber().orderBy('id').as('rank')])
+				.include('author')
+				.orderBy('id');
+			const complete = await read.all();
+			const first = await read.cursorPaginate({ limit: 3 });
+			const last = await read.cursorPaginate({
+				limit: 3,
+				cursor: first.nextCursor,
+			});
+			expect(complete).toHaveLength(5);
+			expect([...first.data, ...last.data]).toEqual(complete);
+		});
 	});
 
 	it('keeps the cursor of a page whose rows a hook removed', async () => {

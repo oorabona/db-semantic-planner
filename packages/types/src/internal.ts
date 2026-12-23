@@ -20,7 +20,10 @@ export type CursorReadSlot = {
 	readonly key: string;
 	readonly output: string;
 	readonly encoding: 'scalar' | 'boolean' | 'integer' | 'bigint' | 'float';
+	/** Name of the extra private column that sorts the page, when it needs one. */
+	readonly sortOutput?: string;
 };
+
 export type CursorRead = {
 	readonly boundary: Readonly<Record<string, CursorCell>> | null;
 	readonly backward: boolean;

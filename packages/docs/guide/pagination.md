@@ -199,6 +199,8 @@ orm.select('users').orderBy('createdAt', 'desc').orderBy('id', 'desc').cursorPag
 ```
 :::
 
+On PostgreSQL, a window function in the projection, such as `rowNumber()`, returns the value it has in the complete query on every page. From the second page on, PostgreSQL therefore computes the query from its first row up to the page, projected subqueries and includes included, and only then applies the cursor. The cost grows with the position of the page, as with `OFFSET`.
+
 On PostgreSQL, `cursorPaginate()` reads the ordered source values independently of the public columns. Bare and qualified column names and column references work when they identify the same source used by the sort. If a projection alias shadows the key, use `orderBy(exprRef('users.id'))` to name the source explicitly.
 
 The resume honors each key's NULL placement in both directions. Use declared scalar columns with exact comparison values, such as text, integers, decimals, floating-point values, UUIDs and timestamps. Restart pagination if an earlier cursor captured the wrong column or lost precision. Computed sorts, positive offsets and `DISTINCT ON` are refused before PostgreSQL executes the page.

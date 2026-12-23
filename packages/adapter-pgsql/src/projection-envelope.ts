@@ -118,6 +118,7 @@ export type FromAstProjectionOptions = {
 	readonly declaredNames?: DeclaredNameResolver;
 	readonly hydrationPlan?: PlanReport;
 	readonly cursorSlots?: readonly CursorReadSlot[];
+	readonly pageSource?: Node;
 	readonly localSources?: ReadonlyMap<string, ProjectionEnvelope>;
 	readonly targetRecords?: readonly {
 		readonly descriptor?: OutputDescriptor & {
@@ -550,25 +551,33 @@ function planAfterAdapterHydration(
 	};
 }
 
+/** Private columns behind the public ones: every slot, then every sort column. */
+export function privateCursorWidth(slots: readonly CursorReadSlot[]): number {
+	return (
+		slots.length +
+		slots.filter(({ sortOutput }) => sortOutput !== undefined).length
+	);
+}
+
 export function fromAstProjection<T = unknown>(
 	options: FromAstProjectionOptions,
 ): ProjectionEnvelope<T> {
 	let projectionAst = options.ast;
 	let targetRecords = options.targetRecords;
 	if (options.cursorSlots !== undefined) {
-		const statement = (options.ast as { SelectStmt?: SelectStmt }).SelectStmt;
-		if (
-			!statement?.targetList ||
-			statement.targetList.length <= options.cursorSlots.length
-		)
+		const statement = (
+			(options.pageSource ?? options.ast) as { SelectStmt?: SelectStmt }
+		).SelectStmt;
+		const width = privateCursorWidth(options.cursorSlots);
+		if (!statement?.targetList || statement.targetList.length <= width)
 			throw new Error('Invalid public projection for a cursor read');
 		projectionAst = {
 			SelectStmt: {
 				...statement,
-				targetList: statement.targetList.slice(0, -options.cursorSlots.length),
+				targetList: statement.targetList.slice(0, -width),
 			},
 		};
-		targetRecords = targetRecords?.slice(0, -options.cursorSlots.length);
+		targetRecords = targetRecords?.slice(0, -width);
 	}
 	const local = new Map(
 		[...(options.localSources ?? [])].map(
