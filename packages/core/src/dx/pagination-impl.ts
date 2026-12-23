@@ -250,6 +250,21 @@ function readCursorCell(slot: CursorReadSlot, raw: unknown): CursorCell {
 	);
 }
 
+/**
+ * Navigation flags in result order. They also decide the cursors: a page with
+ * rows offers one toward each side whose flag is true. A backward page scans
+ * toward the start, so its lookahead tells about the previous page.
+ */
+function pageNavigation(
+	hasMore: boolean,
+	resumed: boolean,
+	backward: boolean,
+): { readonly hasNextPage: boolean; readonly hasPrevPage: boolean } {
+	return backward
+		? { hasNextPage: resumed, hasPrevPage: hasMore }
+		: { hasNextPage: hasMore, hasPrevPage: resumed };
+}
+
 function privateCursorPage<TResult>(
 	builder: QueryBuilderImpl<TResult>,
 	adapter: ReturnType<QueryBuilderImpl<TResult>['getConfiguredAdapter']>,
@@ -257,7 +272,7 @@ function privateCursorPage<TResult>(
 	limit: number,
 	backward: boolean,
 ): Promise<CursorPaginatedResult<TResult>> {
-	let hasMore = false;
+	let navigation = pageNavigation(false, boundary !== null, backward);
 	let nextCursor: string | null = null;
 	let prevCursor: string | null = null;
 	return builder
@@ -267,15 +282,19 @@ function privateCursorPage<TResult>(
 			lookahead: limit + 1,
 			backward,
 			capture: (rows, slots) => {
-				hasMore = rows.length > limit;
+				navigation = pageNavigation(
+					rows.length > limit,
+					boundary !== null,
+					backward,
+				);
 				for (let index = limit; index < rows.length; index++)
 					takeCursorCells(rows[index]);
 				rows.length = Math.min(rows.length, limit);
 				if (backward) rows.reverse();
 				for (const [index, result] of rows.entries()) {
 					const cells = takeCursorCells(result);
-					const previous = index === 0 && (backward || boundary !== null);
-					const next = index === rows.length - 1 && hasMore;
+					const previous = index === 0 && navigation.hasPrevPage;
+					const next = index === rows.length - 1 && navigation.hasNextPage;
 					const record: Record<string, CursorCell> | undefined =
 						previous || next ? Object.create(null) : undefined;
 					for (const [position, slot] of slots.entries()) {
@@ -294,8 +313,7 @@ function privateCursorPage<TResult>(
 			data,
 			nextCursor,
 			prevCursor,
-			hasNextPage: backward ? boundary !== null : hasMore,
-			hasPrevPage: backward ? hasMore : boundary !== null,
+			...navigation,
 		}));
 }
 
@@ -574,21 +592,24 @@ export async function cursorPaginate<TResult>(
 	// For backward direction, reverse results to restore original ordering
 	const data = direction === 'backward' ? sliced.slice().reverse() : sliced;
 
+	const navigation = pageNavigation(
+		hasMore,
+		cursor !== null,
+		direction === 'backward',
+	);
 	const nextCursor =
-		hasMore && data.length > 0
+		navigation.hasNextPage && data.length > 0
 			? legacyBookmark(orders, data[data.length - 1] as Record<string, unknown>)
 			: null;
 	const prevCursor =
-		data.length > 0
+		navigation.hasPrevPage && data.length > 0
 			? legacyBookmark(orders, data[0] as Record<string, unknown>)
 			: null;
 
 	return {
 		data,
 		nextCursor,
-		prevCursor:
-			direction === 'forward' ? (cursor ? prevCursor : null) : prevCursor,
-		hasNextPage: direction === 'forward' ? hasMore : cursor !== null,
-		hasPrevPage: direction === 'forward' ? cursor !== null : hasMore,
+		prevCursor,
+		...navigation,
 	};
 }

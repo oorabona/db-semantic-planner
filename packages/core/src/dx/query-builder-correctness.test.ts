@@ -671,6 +671,65 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 		expect(nextId).toBeGreaterThanOrEqual(prevId);
 	});
 
+	const token = (id: number) =>
+		Buffer.from(JSON.stringify({ id }), 'utf-8').toString('base64');
+
+	// Rows are what the database returns for the page: scan order, one extra row
+	// when more exist.
+	it.each([
+		{
+			page: 'last page, read without a cursor',
+			rows: [4, 3, 2],
+			cursor: null,
+			expected: {
+				data: [{ id: 3 }, { id: 4 }],
+				nextCursor: null,
+				prevCursor: token(3),
+				hasNextPage: false,
+				hasPrevPage: true,
+			},
+		},
+		{
+			page: 'first page, read from the following one',
+			rows: [2, 1],
+			cursor: token(3),
+			expected: {
+				data: [{ id: 1 }, { id: 2 }],
+				nextCursor: token(2),
+				prevCursor: null,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		},
+		{
+			page: 'only page',
+			rows: [2, 1],
+			cursor: null,
+			expected: {
+				data: [{ id: 1 }, { id: 2 }],
+				nextCursor: null,
+				prevCursor: null,
+				hasNextPage: false,
+				hasPrevPage: false,
+			},
+		},
+	])(
+		'backward $page: offers a cursor exactly where a page exists',
+		async ({ rows, cursor, expected }) => {
+			const orm = createOrm({
+				adapter: createSpyAdapter(rows.map((id) => ({ id }))),
+				schema: simpleSchema,
+			});
+
+			const result = await orm
+				.select('users')
+				.orderBy('id', 'asc')
+				.cursorPaginate({ cursor, limit: 2, direction: 'backward' });
+
+			expect(result).toEqual(expected);
+		},
+	);
+
 	it('forward-then-backward round-trip: prevCursor from forward page encodes first row', async () => {
 		// Forward page: data=[51,52,53], hasMore=true (extra row 54 present)
 		const forwardDbRows = [{ id: 51 }, { id: 52 }, { id: 53 }, { id: 54 }]; // 4 rows for limit=3

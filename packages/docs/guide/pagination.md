@@ -174,10 +174,12 @@ while (true) {
 | Field | Type | Note |
 |-------|------|------|
 | `data` | `T[]` | Current page rows |
-| `nextCursor` | `string \| null` | Pass as `cursor` on the next call; `null` means no more pages |
-| `prevCursor` | `string \| null` | Pass as `cursor` with `direction: 'backward'` |
-| `hasNextPage` | `boolean` | |
-| `hasPrevPage` | `boolean` | |
+| `nextCursor` | `string \| null` | Pass as `cursor` to read the following page; `null` when `hasNextPage` is false |
+| `prevCursor` | `string \| null` | Pass as `cursor` with `direction: 'backward'` to read the preceding page; `null` when `hasPrevPage` is false |
+| `hasNextPage` | `boolean` | Rows follow this page in the query's order; always true for a backward page read with a `cursor` |
+| `hasPrevPage` | `boolean` | Rows precede this page in the query's order; always true for a forward page read with a `cursor` |
+
+Both cursors and both flags follow the query's order, whichever `direction` the page was read in. `direction: 'backward'` without a cursor reads the last page. A page without rows has no cursor, even when a flag is true.
 
 **Why prefer over offset pagination:**
 

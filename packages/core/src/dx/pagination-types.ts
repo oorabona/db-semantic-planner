@@ -118,10 +118,16 @@ export interface CursorPaginatedResult<T> {
 	/** The data for the current page */
 	readonly data: T[];
 
-	/** Cursor for the next page (null if no more items) */
+	/**
+	 * Cursor for the next page in result order, whatever the direction of the
+	 * request. Null when `hasNextPage` is false or the page has no row.
+	 */
 	readonly nextCursor: string | null;
 
-	/** Cursor for the previous page (null if at the beginning) */
+	/**
+	 * Cursor for the previous page in result order, whatever the direction of the
+	 * request. Null when `hasPrevPage` is false or the page has no row.
+	 */
 	readonly prevCursor: string | null;
 
 	/** Whether there are more items after this page */
