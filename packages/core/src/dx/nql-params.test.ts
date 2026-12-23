@@ -14,7 +14,7 @@ import type {
 	Dump,
 } from '../adapter.js';
 import type { MutationIntent, QueryIntent } from '../intent-ast.js';
-import type { PlanReport } from '../planner.js';
+import { type PlanReport, plan } from '../planner.js';
 import { InvalidOperationError } from './errors.js';
 import { eq } from './filters.js';
 import {
@@ -1456,6 +1456,71 @@ describe('NQL read hook lifecycle', () => {
 			],
 		};
 		expect(reported).toEqual([conjunction, conjunction]);
+	});
+
+	it('reports an intent whose default filter a new plan does not repeat (#1514)', async () => {
+		const filters = { users: eq('active', true) };
+		const db = schema(
+			{ users: { id: 'integer', active: 'boolean' } } as const,
+			undefined,
+			{ defaultFilters: filters },
+		);
+		const { adapter } = recorder();
+		const reported: QueryIntent[] = [];
+		const hooks = createHookManager().afterQuery((ctx, rows) => {
+			reported.push(ctx.intent);
+			return rows;
+		});
+		const orm = createOrm({ schema: db, adapter, hooks });
+		await orm.nql`users | select id`.all();
+		await orm.nql`users | where id = 2 | select id`.all();
+		expect(
+			reported.map((intent) => {
+				const { sql, parameters } = adapter.compile(
+					plan(intent, db.model, { defaultFilters: filters }),
+					{ model: db.model },
+				);
+				return [sql, parameters];
+			}),
+		).toEqual([
+			['SELECT users.id FROM users WHERE users.active = $1', [true]],
+			[
+				'SELECT users.id FROM users WHERE users.active = $1 AND users.id = $2',
+				[true, 2],
+			],
+		]);
+	});
+
+	it('copies a planned default filter stored as a document before each hook (#1514)', async () => {
+		const db = schema(
+			{ users: { id: 'integer', active: 'boolean', profile: 'json' } } as const,
+			undefined,
+			{ defaultFilters: { users: eq('active', true) } },
+		);
+		const { adapter } = recorder();
+		const executed: CompiledQuery[] = [];
+		adapter.executeWithMeta = async <T>(query: CompiledQuery<T>) => {
+			executed.push(query as CompiledQuery);
+			return { rows: [] as T[], rowCount: 1 };
+		};
+		const hooks = createHookManager().beforeMutation((ctx) => {
+			const data = ctx.data as { profile: { value: unknown } };
+			data.profile.value = false;
+			throw new Error('hook failed');
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter,
+			hooks,
+			onHookError: () => 'continue',
+		});
+		const profile = orm.select('users').plan().intent.where;
+		await orm.insert('users').values({ id: 1, profile }).execute();
+		expect(executed[0]?.parameters).toEqual([
+			1,
+			{ kind: 'comparison', field: 'active', operator: 'eq', value: true },
+		]);
+		expect(profile).toEqual(eq('active', true));
 	});
 
 	it('ignores a return that changes the source, as a whole', async () => {

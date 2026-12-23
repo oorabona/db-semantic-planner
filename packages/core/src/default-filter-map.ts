@@ -1,9 +1,5 @@
 import type { WhereIntent } from '@dbsp/types';
-import {
-	inheritValueMarks,
-	issuedValueMark,
-	issueValue,
-} from '@dbsp/types/internal';
+import { inheritValueMarks } from '@dbsp/types/internal';
 
 type FilterMap = Readonly<Record<string, WhereIntent>>;
 
@@ -27,10 +23,8 @@ export function getDefaultFilter(
 	return filters && Object.hasOwn(filters, table) ? filters[table] : undefined;
 }
 
-/** Marks the occurrence of a default filter that a builder adds; holds the filter. */
-const INJECTED_DEFAULT_FILTER = Symbol.for(
-	'dbsp:brand:injected-default-filter:v1',
-);
+/** The occurrences builders added to a root WHERE, each with the filter it copies. */
+const injectedDefaultFilters = new WeakMap<object, WhereIntent>();
 
 /**
  * The occurrence of a default filter a builder adds to a root WHERE. It is a
@@ -41,11 +35,8 @@ export function injectDefaultFilter(filter: WhereIntent): WhereIntent {
 		Object.getPrototypeOf(filter),
 		Object.getOwnPropertyDescriptors(filter),
 	) as WhereIntent;
-	return issueValue(
-		inheritValueMarks(filter, occurrence),
-		INJECTED_DEFAULT_FILTER,
-		filter,
-	);
+	injectedDefaultFilters.set(occurrence, filter);
+	return inheritValueMarks(filter, occurrence);
 }
 
 /** Whether a builder added this condition as an occurrence of `filter`. */
@@ -54,7 +45,8 @@ export function isInjectedDefaultFilter(
 	filter: WhereIntent | undefined,
 ): boolean {
 	return (
+		condition !== undefined &&
 		filter !== undefined &&
-		issuedValueMark(condition, INJECTED_DEFAULT_FILTER) === filter
+		injectedDefaultFilters.get(condition) === filter
 	);
 }

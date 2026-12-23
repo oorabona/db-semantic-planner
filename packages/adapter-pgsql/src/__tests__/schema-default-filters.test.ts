@@ -371,7 +371,8 @@ it('applies the default filter beside an authored occurrence of the same object 
 		parameters: [7],
 	});
 
-	// An intent a builder already filtered keeps its single occurrence, copied or not.
+	// An intent a builder already filtered keeps its single occurrence, also in a
+	// shallow copy that holds the same WHERE node.
 	expect(compile(built)).toEqual({
 		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1',
 		parameters: [7],
@@ -379,5 +380,37 @@ it('applies the default filter beside an authored occurrence of the same object 
 	expect(compile({ ...built, limit: 2 })).toEqual({
 		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 LIMIT 2',
 		parameters: [7],
+	});
+
+	// Under an OR the builder's occurrence does not filter the whole read.
+	expect(
+		compile({ ...built, where: or(built.where!, eq('title', 'a')) }),
+	).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND (posts.id = $2 OR posts.title = $3)',
+		parameters: [7, 7, 'a'],
+	});
+
+	// Another filter in force does not count as applied.
+	const other = adapter.compile(
+		plan(built, db.model, { defaultFilters: { posts: eq('id', 8) } }),
+		{ model: db.model },
+	);
+	expect({ sql: other.sql, parameters: other.parameters }).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts.id = $2',
+		parameters: [8, 7],
+	});
+});
+
+it('applies a default filter that is a conjunction once (#1514)', () => {
+	const db = schema(definition, undefined, {
+		defaultFilters: { posts: and(eq('id', 7), isNull('deletedAt')) },
+	});
+	const orm = createOrm({
+		schema: db,
+		adapter: createPgCompileOnlyAdapter({ model: db.model }),
+	});
+	expect(orm.select('posts').columns(['title']).dump()).toMatchObject({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts."deletedAt" IS NULL',
+		params: [7],
 	});
 });
