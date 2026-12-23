@@ -691,6 +691,16 @@ describe('managed ledger storage', () => {
 		);
 	});
 
+	it('reports a failure without SQLSTATE as unverifiable', () => {
+		expect(
+			classifyPgLedgerShapeError(new Error('Connection terminated')),
+		).toEqual({ kind: 'unverifiable', cause: 'unknown' });
+		expect(classifyPgLedgerShapeError(undefined)).toEqual({
+			kind: 'unverifiable',
+			cause: 'unknown',
+		});
+	});
+
 	it('generates a deterministic specification manifest', () => {
 		expect(JSON.stringify(generatePgLedgerExpectedManifest())).toBe(
 			JSON.stringify(generatePgLedgerExpectedManifest()),
