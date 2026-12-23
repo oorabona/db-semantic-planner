@@ -34,6 +34,18 @@ export const CAPTURED_ARRAY_SOURCE = Symbol.for(
 export const FLUENT_BATCH_ROW_IDENTITY = Symbol.for(
 	'dbsp:brand:fluent-batch-row:v1',
 );
+export const NQL_BINDING_ARRAY_CELLS = Symbol.for(
+	'dbsp:brand:nql-binding-array-cells:v1',
+);
+export const NQL_BINDING_JSON_NULLS = Symbol.for(
+	'dbsp:brand:nql-binding-json-nulls:v1',
+);
+
+/** Evidence kept with a returned row. The row is still caller data. */
+const ROW_EVIDENCE = new Set<symbol>([
+	NQL_BINDING_ARRAY_CELLS,
+	NQL_BINDING_JSON_NULLS,
+]);
 
 /** Issue an identity without altering the public properties of the value. */
 export function issueValue<T extends object>(
@@ -58,11 +70,15 @@ export function issuedValueMark(value: unknown, brand: symbol): unknown {
 }
 
 export function isIssuedValue(value: unknown): boolean {
-	return (
-		value !== null &&
-		(typeof value === 'object' || typeof value === 'function') &&
-		issuedValues.has(value)
-	);
+	if (
+		value === null ||
+		(typeof value !== 'object' && typeof value !== 'function')
+	)
+		return false;
+	const marks = issuedValues.get(value);
+	if (marks === undefined) return false;
+	for (const brand of marks.keys()) if (!ROW_EVIDENCE.has(brand)) return true;
+	return false;
 }
 
 /** Retain issued identity when the library copies a structural node. */

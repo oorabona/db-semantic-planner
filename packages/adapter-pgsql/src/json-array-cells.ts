@@ -232,39 +232,50 @@ export function decodedJsonKind(
 	return undefined;
 }
 
-/** The columns of a returned binding row whose null is a JSON null. */
-export const NQL_BINDING_JSON_NULLS = Symbol.for(
-	'dbsp:brand:nql-binding-json-nulls:v1',
-);
-
-const JSON_NULL_CELL = Symbol('json null');
+/** A JSON null the driver decoded to null or undefined. */
+class JsonNullCell {
+	constructor(
+		readonly text: string,
+		readonly value: null | undefined,
+	) {}
+}
 
 /**
  * Wrap the parser of a json/jsonb field. pg parses only a cell that is not
  * SQL NULL, so a JSON null is known here and nowhere after.
  */
-export function markJsonNullCells(
-	parser: (text: string) => unknown,
-): (text: string) => unknown {
-	return (text) => {
-		const value = parser(text);
-		return value === null && text.trim() === 'null' ? JSON_NULL_CELL : value;
+export function markJsonNullCells<TWire>(
+	parser: (wire: TWire) => unknown,
+	textOf: (wire: TWire) => string,
+): (wire: TWire) => unknown {
+	return (wire) => {
+		const value = parser(wire);
+		if (value !== null && value !== undefined) return value;
+		const text = textOf(wire);
+		return text.trim() === 'null' ? new JsonNullCell(text, value) : value;
 	};
 }
 
-/** Give marked cells back as null and return their columns. */
+/** The JSON text of a binary json or jsonb cell; jsonb starts with a version byte. */
+export function binaryJsonText(typeOid: number, wire: Buffer | string): string {
+	const bytes = Buffer.from(wire as string);
+	return bytes.toString('utf8', typeOid === 3802 ? 1 : 0);
+}
+
+/** Give marked cells back as decoded and return their JSON text by column. */
 export function takeJsonNullCells(
 	row: unknown[],
-	slots: readonly { readonly key: string }[],
-): ReadonlySet<string> | undefined {
-	let columns: Set<string> | undefined;
-	for (const [index, { key }] of slots.entries()) {
-		if (row[index] !== JSON_NULL_CELL) continue;
-		row[index] = null;
-		columns ??= new Set();
-		columns.add(key);
+	jsonFields: readonly { readonly index: number; readonly key: string }[],
+): ReadonlyMap<string, string> | undefined {
+	let texts: Map<string, string> | undefined;
+	for (const { index, key } of jsonFields) {
+		const cell = row[index];
+		if (!(cell instanceof JsonNullCell)) continue;
+		row[index] = cell.value;
+		texts ??= new Map();
+		texts.set(key, cell.text);
 	}
-	return columns;
+	return texts;
 }
 
 const jsonTexts = (value: unknown): unknown =>
@@ -293,15 +304,15 @@ const jsonTexts = (value: unknown): unknown =>
  * domain over json from another type: there a returned array of such a domain
  * still travels as a PostgreSQL array.
  *
- * `jsonNull` says that the null in a json/jsonb cell was a JSON null.
+ * `jsonNull` is the text of a json/jsonb cell that held a JSON null.
  */
 export function rebindReturnedCell(
 	decoded: 'json' | 'jsonArray' | undefined | 'unreported',
 	pgType: string | undefined,
 	value: unknown,
-	jsonNull = false,
+	jsonNull?: string,
 ): unknown {
-	if (value === null && jsonNull) return 'null';
+	if (jsonNull !== undefined) return jsonNull;
 	if (value === null || value === undefined) return value;
 	if (decoded !== 'unreported') {
 		if (decoded === 'json') return JSON.stringify(value);

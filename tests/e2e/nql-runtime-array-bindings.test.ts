@@ -1452,17 +1452,20 @@ insert into copied from staged | select id`.all(),
 		try {
 			await pool.query(`CREATE SCHEMA ${scope};
 				CREATE DOMAIN ${scope}.payload AS jsonb;
-				CREATE TABLE ${scope}.source(id integer PRIMARY KEY, label text, scalar jsonb, plain json, dom ${scope}.payload, big bigint, tags text[]);
-				CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, scalar jsonb, plain json, dom ${scope}.payload, big bigint, tags text[]);
+				CREATE DOMAIN ${scope}.padded AS json CHECK (VALUE::text = ' null ');
+				CREATE TABLE ${scope}.source(id integer PRIMARY KEY, label text, scalar jsonb, plain json, dom ${scope}.payload, pad ${scope}.padded, big bigint, tags text[]);
+				CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, scalar jsonb, plain json, dom ${scope}.payload, pad ${scope}.padded, big bigint, tags text[]);
 				INSERT INTO ${scope}.source VALUES
-					(1, 'old', 'null', ' null ', 'null', 1, '{a,NULL}'),
-					(2, 'old', NULL, NULL, NULL, NULL, NULL),
-					(3, 'old', '{"a":null}', '"null"', '[null]', 3, '{}')`);
+					(1, 'old', 'null', 'null', 'null', ' null ', 1, '{a,NULL}'),
+					(2, 'old', NULL, NULL, NULL, NULL, NULL, NULL),
+					(3, 'old', '{"a":null}', '"null"', '[null]', NULL, 3, '{}'),
+					(4, 'old', 'null', NULL, NULL, ' null ', 4, '{b}')`);
 			const cells = {
 				id: { type: 'integer', primaryKey: true },
 				scalar: { type: 'jsonb', nullable: true },
 				plain: { type: 'json', nullable: true },
 				dom: { type: 'jsonb', dbType: `${scope}.payload`, nullable: true },
+				pad: { type: 'json', dbType: `${scope}.padded`, nullable: true },
 				big: { type: 'bigint', js: 'bigint', nullable: true },
 				tags: { type: 'text', dbType: 'text[]', nullable: true },
 			} as const;
@@ -1470,7 +1473,7 @@ insert into copied from staged | select id`.all(),
 				source: { ...cells, label: 'text' },
 				copied: cells,
 			});
-			const observed: unknown[] = [];
+			let observed: unknown[] = [];
 			const db = createOrm({
 				schema: model,
 				adapter: createPgAdapter(pool, {
@@ -1489,73 +1492,234 @@ insert into copied from staged | select id`.all(),
 						return rows;
 					}),
 			}).withSchema(scope);
-			const programs = [
-				() => db.nql`source | select id, scalar, plain, dom | order by id | bind saved
-update source set label = ${'touched'} where id = ${1} | select id | bind touched
-insert into copied from saved | select id`,
-				() => db.nql`update source set label = ${'touched'} where id > ${0} | select id, scalar, plain, dom | bind saved
-insert into copied from saved | select id`,
-				() => db.nql`source | select id, scalar, plain, dom, big, tags | order by id | bind saved
-update source set label = ${'touched'} where id = ${1} | select id | bind touched
-insert into copied from saved | select id`,
+			const stored = [
+				{ id: 1, scalar: 'null', plain: 'null', dom: 'null', pad: ' null ' },
+				{ id: 2, scalar: null, plain: null, dom: null, pad: null },
+				{
+					id: 3,
+					scalar: '{"a": null}',
+					plain: '"null"',
+					dom: '[null]',
+					pad: null,
+				},
+				{ id: 4, scalar: 'null', plain: null, dom: null, pad: ' null ' },
 			];
-			for (const [index, program] of programs.entries()) {
-				await pool.query(`TRUNCATE ${scope}.copied`);
-				observed.length = 0;
-				await program().all();
-				const wide = index === 2;
-				const { rows } = await pool.query(
-					`SELECT id, scalar::text, plain::text, dom::text, big::text, tags::text FROM ${scope}.copied ORDER BY id`,
-				);
-				expect(rows).toStrictEqual([
-					{
-						id: 1,
-						scalar: 'null',
-						plain: 'null',
-						dom: 'null',
-						big: wide ? '1' : null,
-						tags: wide ? '{a,NULL}' : null,
-					},
-					{
-						id: 2,
-						scalar: null,
-						plain: null,
-						dom: null,
-						big: null,
-						tags: null,
-					},
-					{
-						id: 3,
-						scalar: '{"a": null}',
-						plain: '"null"',
-						dom: '[null]',
-						big: wide ? '3' : null,
-						tags: wide ? '{}' : null,
-					},
-				]);
-				// The public decoder still gives null for both.
-				expect(observed).toContainEqual(
-					expect.objectContaining({
-						id: 1,
-						scalar: null,
-						plain: null,
-						dom: null,
-					}),
-				);
-				expect(observed).toContainEqual(
-					expect.objectContaining({
-						id: 2,
-						scalar: null,
-						plain: null,
-						dom: null,
-					}),
-				);
-			}
+			// The public decoder gives null for both.
+			const decoded = [
+				{ id: 1, scalar: null, plain: null, dom: null, pad: null },
+				{ id: 2, scalar: null, plain: null, dom: null, pad: null },
+				{ id: 3, scalar: { a: null }, plain: 'null', dom: [null], pad: null },
+				{ id: 4, scalar: null, plain: null, dom: null, pad: null },
+			];
+			const byId = (rows: readonly unknown[]) =>
+				[...(rows as { id: number }[])].sort((a, b) => a.id - b.id);
+			const copied = async () =>
+				(
+					await pool.query(
+						`SELECT id, scalar::text, plain::text, dom::text, pad::text FROM ${scope}.copied ORDER BY id`,
+					)
+				).rows;
+
+			const returned =
+				await db.nql`source | select id, scalar, plain, dom, pad | order by id | bind saved
+update source set label = ${'touched'} where id = ${1} | select id | bind touched
+insert into copied from saved | select id, scalar, plain, dom, pad`.all();
+			expect(await copied()).toStrictEqual(stored);
+			expect(byId(returned)).toStrictEqual(decoded);
+			expect(observed).toStrictEqual([...decoded, { id: 1 }]);
+
+			await pool.query(`TRUNCATE ${scope}.copied`);
+			observed = [];
+			await db.nql`update source set label = ${'touched'} where id > ${0} | select id, scalar, plain, dom, pad | bind saved
+insert into copied from saved | select id`.all();
+			expect(await copied()).toStrictEqual(stored);
+			expect(byId(observed)).toStrictEqual(decoded);
+
+			await pool.query(`TRUNCATE ${scope}.copied`);
+			await db.nql`source | select id, scalar, plain, dom, pad, big, tags | order by id | bind saved
+update source set label = ${'touched'} where id = ${1} | select id | bind touched
+insert into copied from saved | select id`.all();
+			expect(await copied()).toStrictEqual(stored);
+			expect(
+				(
+					await pool.query(
+						`SELECT big::text, tags::text FROM ${scope}.copied ORDER BY id`,
+					)
+				).rows,
+			).toStrictEqual([
+				{ big: '1', tags: '{a,NULL}' },
+				{ big: null, tags: null },
+				{ big: '3', tags: '{}' },
+				{ big: '4', tags: '{b}' },
+			]);
+
+			expect(
+				await db.nql`update source set label = ${'touched'} where id > ${0} | select id, scalar | bind saved
+saved | where scalar is null | select id`.all(),
+			).toStrictEqual([{ id: 2 }]);
 		} finally {
 			await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
 			await pool.end();
 		}
 	});
+
+	it.each([
+		{ format: 'text', binary: false },
+		{ format: 'binary', binary: true },
+	])(
+		'reads a JSON null from the $format cell and not from the configured decoder (#1633)',
+		async ({ format, binary }) => {
+			const selected = vi.fn();
+			const options: NonNullable<ConstructorParameters<typeof Pool>[0]> & {
+				binary: boolean;
+			} = {
+				connectionString: process.env.DATABASE_URL,
+				max: 1,
+				binary,
+				types: {
+					getTypeParser(oid, requested) {
+						const jsonb = Number(oid) === 3802;
+						if ((!jsonb && Number(oid) !== 114) || requested !== format)
+							return types.getTypeParser(oid, requested);
+						selected();
+						return (wire: Buffer | string) => {
+							const text = binary
+								? Buffer.from(wire as string).toString('utf8', jsonb ? 1 : 0)
+								: String(wire);
+							const value = JSON.parse(text);
+							if (value === null) return jsonb ? undefined : { empty: true };
+							return value.redacted ? null : value;
+						};
+					},
+				},
+			};
+			const pool = new Pool(options);
+			const scope = `json_null_${format}_decoder`;
+			try {
+				await pool.query(`CREATE SCHEMA ${scope};
+				CREATE TABLE ${scope}.source(id integer PRIMARY KEY, label text, scalar jsonb, plain json);
+				CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, scalar jsonb, plain json);
+				INSERT INTO ${scope}.source VALUES
+					(1, 'old', 'null', 'null'),
+					(2, 'old', '{"redacted":true}', '{"redacted":true}'),
+					(3, 'old', NULL, NULL)`);
+				const cells = {
+					id: { type: 'integer', primaryKey: true },
+					scalar: { type: 'jsonb', nullable: true },
+					plain: { type: 'json', nullable: true },
+				} as const;
+				const model = schema({
+					source: { ...cells, label: 'text' },
+					copied: cells,
+				});
+				const observed: unknown[] = [];
+				const db = createOrm({
+					schema: model,
+					adapter: createPgAdapter(pool, {
+						model: model.model,
+						schemaName: scope,
+					}),
+					hooks: createHookManager().afterMutation((ctx, rows) => {
+						if (ctx.table === 'source' && Array.isArray(rows))
+							observed.push(...rows);
+						return rows;
+					}),
+				}).withSchema(scope);
+				await db.nql`update source set label = ${'touched'} where id > ${0} | select id, scalar, plain | bind saved
+insert into copied from saved | select id`.all();
+				expect(selected).toHaveBeenCalled();
+				expect(observed).toStrictEqual([
+					{ id: 1, scalar: undefined, plain: { empty: true } },
+					{ id: 2, scalar: null, plain: null },
+					{ id: 3, scalar: null, plain: null },
+				]);
+				expect(
+					(
+						await pool.query(
+							`SELECT id, scalar::text, plain::jsonb::text FROM ${scope}.copied ORDER BY id`,
+						)
+					).rows,
+				).toStrictEqual([
+					{ id: 1, scalar: 'null', plain: '{"empty": true}' },
+					{ id: 2, scalar: null, plain: null },
+					{ id: 3, scalar: null, plain: null },
+				]);
+			} finally {
+				await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
+				await pool.end();
+			}
+		},
+	);
+
+	it.each([
+		{ kind: 'a JSON null', slug: 'json', column: 'scalar' },
+		{ kind: 'an array', slug: 'array', column: 'tags' },
+	])(
+		'copies a returned binding row holding $kind like any other document',
+		async ({ slug, column }) => {
+			const pool = new Pool({
+				connectionString: process.env.DATABASE_URL,
+				max: 1,
+			});
+			const scope = `binding_row_document_${slug}`;
+			try {
+				await pool.query(`CREATE SCHEMA ${scope};
+				CREATE TABLE ${scope}.source(id integer PRIMARY KEY, label text, scalar jsonb, tags text[]);
+				CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, scalar jsonb, tags text[]);
+				CREATE TABLE ${scope}.audit(id integer PRIMARY KEY, meta jsonb);
+				INSERT INTO ${scope}.source VALUES (1, 'old', 'null', '{a}')`);
+				const cells = {
+					id: { type: 'integer', primaryKey: true },
+					scalar: { type: 'jsonb', nullable: true },
+					tags: { type: 'text', dbType: 'text[]', nullable: true },
+				} as const;
+				const model = schema({
+					source: { ...cells, label: 'text' },
+					copied: cells,
+					audit: { id: cells.id, meta: 'jsonb' },
+				});
+				let saved: { id: number } | undefined;
+				const db = createOrm({
+					schema: model,
+					adapter: createPgAdapter(pool, {
+						model: model.model,
+						schemaName: scope,
+					}),
+					onHookError: () => 'continue',
+					hooks: createHookManager()
+						.afterMutation((ctx, rows) => {
+							if (ctx.table === 'source' && Array.isArray(rows))
+								saved = rows[0] as { id: number };
+							return rows;
+						})
+						.beforeMutation((ctx) => {
+							if (ctx.table !== 'audit') return;
+							(ctx.data as { meta: { id: number } }).meta.id = 99;
+							throw new Error('rejected hook');
+						}),
+				}).withSchema(scope);
+				const statement =
+					column === 'scalar'
+						? db.nql`update source set label = ${'touched'} where id > ${0} | select id, scalar | bind saved
+insert into copied from saved | select id`
+						: db.nql`update source set label = ${'touched'} where id > ${0} | select id, tags | bind saved
+insert into copied from saved | select id`;
+				await statement.all();
+				await db
+					.insert('audit')
+					.values({ id: 1, meta: saved ?? null })
+					.execute();
+				expect(
+					(await pool.query(`SELECT meta FROM ${scope}.audit`)).rows,
+				).toStrictEqual([
+					{ meta: { id: 1, [column]: column === 'scalar' ? null : ['a'] } },
+				]);
+			} finally {
+				await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
+				await pool.end();
+			}
+		},
+	);
 
 	it('keeps ordinary array queries on their existing SQL and decoder', async () => {
 		const parser = vi.fn((_text: string) => ['decoded by application']);
