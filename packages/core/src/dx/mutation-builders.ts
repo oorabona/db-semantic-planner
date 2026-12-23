@@ -174,9 +174,9 @@ type MutationReturningRow<T, K extends MutationKey<T>> = T extends object
 type MutationWhereCondition = WhereIntent | PredicateRef;
 
 /**
- * Give `target` the property a descriptor describes. Plain assignment has the
- * same effect for an ordinary data property the target does not yet reach,
- * and costs a fraction of a definition on rows with many cells.
+ * Give an ordinary object the property a descriptor describes. Assignment has
+ * the same effect for an ordinary data property that `Object.prototype` does
+ * not name, and costs a fraction of a definition on rows with many cells.
  */
 function copyProperty(
 	target: Record<PropertyKey, unknown>,
@@ -806,9 +806,10 @@ function copyRow(
 	copies?: WeakMap<object, object>,
 ): Record<string, unknown> {
 	const prototype = Object.getPrototypeOf(row);
-	// A literal keeps V8's fast property layout; Object.create does not.
-	const copy: Record<PropertyKey, unknown> =
-		prototype === Object.prototype ? {} : Object.create(prototype);
+	const ordinary = prototype === Object.prototype;
+	const copy: Record<PropertyKey, unknown> = ordinary
+		? {}
+		: Object.create(prototype);
 	for (const key of Reflect.ownKeys(row)) {
 		const descriptor = Object.getOwnPropertyDescriptor(row, key);
 		if (!descriptor) continue;
@@ -821,7 +822,9 @@ function copyRow(
 				descriptor.value,
 				copies ?? new WeakMap(),
 			);
-		copyProperty(copy, key, descriptor);
+		// Assignment could reach a setter or a proxy on another prototype.
+		if (ordinary) copyProperty(copy, key, descriptor);
+		else Object.defineProperty(copy, key, descriptor);
 	}
 	copyNqlCaptures(row, copy);
 	if (issuedValueMark(row, FLUENT_BATCH_ROW_IDENTITY) === true)
@@ -1205,6 +1208,35 @@ function copyRows(
 	rows: readonly Record<string, unknown>[] | undefined,
 ): Record<string, unknown>[] | undefined {
 	return rows?.map((row) => copyRow(row));
+}
+
+/** Row arrays made here and handed to no caller: a builder may hold them. */
+const preparedRows = new WeakSet<readonly Record<string, unknown>[]>();
+
+function prepareRows(
+	given: readonly unknown[],
+	helper: 'insert' | 'upsert',
+	rowKeys: readonly ReadonlySet<string>[],
+): readonly Record<string, unknown>[] {
+	const rows: Record<string, unknown>[] = [];
+	for (const [index, keys] of rowKeys.entries())
+		rows.push(
+			coerceMutationValues(
+				given[index] as Record<string, unknown>,
+				helper,
+				keys,
+				true,
+			),
+		);
+	preparedRows.add(rows);
+	return rows;
+}
+
+function heldRows(
+	values: readonly Record<string, unknown>[] | undefined,
+): readonly Record<string, unknown>[] {
+	if (values !== undefined && preparedRows.has(values)) return values;
+	return copyRows(values) ?? [];
 }
 
 /**
@@ -1622,15 +1654,13 @@ export class InsertBuilder<
 	constructor(
 		opts: MutationBaseOpts & {
 			values?: readonly Record<string, unknown>[] | undefined;
-			/** Rows nobody else holds, kept without another copy. */
-			ownRows?: readonly Record<string, unknown>[] | undefined;
 			returning?: readonly string[] | undefined;
 			valuesGiven?: boolean | undefined;
 			batchSource?: BatchSource | undefined;
 		},
 	) {
 		super(opts);
-		this.valuesData = opts.ownRows ?? copyRows(opts.values) ?? [];
+		this.valuesData = heldRows(opts.values);
 		this.valuesGiven = opts.valuesGiven ?? opts.values !== undefined;
 		this.batchSource = opts.batchSource;
 	}
@@ -1732,11 +1762,7 @@ export class InsertBuilder<
 		assertMutationPayloadColumns('insert', this.model, this.table, columns);
 		return new InsertBuilder<TRow, TResult, TSources, TInputRow>({
 			...this.baseOpts,
-			valuesGiven: true,
-			ownRows: (valueArray as readonly Record<string, unknown>[]).map(
-				(row, index) =>
-					coerceMutationValues(row, 'insert', rowKeys[index], true),
-			),
+			values: prepareRows(valueArray, 'insert', rowKeys),
 			returning: this.returningColumns,
 		});
 	}
@@ -2255,8 +2281,6 @@ export class UpsertBuilder<
 	constructor(
 		opts: MutationBaseOpts & {
 			values?: readonly Record<string, unknown>[] | undefined;
-			/** Rows nobody else holds, kept without another copy. */
-			ownRows?: readonly Record<string, unknown>[] | undefined;
 			onConflict?: UpsertConflictTarget | undefined;
 			action?: UpsertConflictAction | undefined;
 			returning?: readonly string[] | undefined;
@@ -2265,7 +2289,7 @@ export class UpsertBuilder<
 		},
 	) {
 		super(opts);
-		this.valuesData = opts.ownRows ?? copyRows(opts.values) ?? [];
+		this.valuesData = heldRows(opts.values);
 		this.valuesGiven = opts.valuesGiven ?? opts.values !== undefined;
 		this.batchSource = opts.batchSource;
 		this.conflictTarget =
@@ -2390,11 +2414,7 @@ export class UpsertBuilder<
 		assertMutationPayloadColumns('upsert', this.model, this.table, columns);
 		return new UpsertBuilder<TRow, TResult, TSources, TInputRow>({
 			...this.baseOpts,
-			valuesGiven: true,
-			ownRows: (valueArray as readonly Record<string, unknown>[]).map(
-				(row, index) =>
-					coerceMutationValues(row, 'upsert', rowKeys[index], true),
-			),
+			values: prepareRows(valueArray, 'upsert', rowKeys),
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,
 			returning: this.returningColumns,

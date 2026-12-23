@@ -3731,7 +3731,9 @@ draft_posts | where id in (comments | select postId) | select id`.dump();
 				} as any,
 				{ model: mutationSchema.model },
 			),
-		).toThrow(/NQL binding reference marker.*leaked_posts.*survived/i);
+		).toThrow(
+			/NQL binding reference marker.*leaked_posts.*survived.*parameters\[0\]\[0\]/i,
+		);
 	});
 
 	it('does not reject user JSON with $ref on a direct mutation compile path', () => {

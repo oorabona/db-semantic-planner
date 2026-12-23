@@ -13,12 +13,16 @@ export function inspectMutationRows(
 	heterogeneous: boolean;
 	rowKeys: ReadonlySet<string>[];
 } {
-	const firstKeys = rows[0] === undefined ? [] : Object.keys(rows[0]);
-	const firstRowKeys: ReadonlySet<string> = new Set(firstKeys);
+	let firstKeys: string[] = [];
+	let firstRowKeys: ReadonlySet<string> = new Set();
 	// Rows of a bulk write mostly list the same keys: they share one set.
 	const rowKeys = rows.map((row, index) => {
-		if (index === 0) return firstRowKeys;
 		const keys = Object.keys(row);
+		if (index === 0) {
+			firstKeys = keys;
+			firstRowKeys = new Set(keys);
+			return firstRowKeys;
+		}
 		return keys.length === firstKeys.length &&
 			keys.every((key, position) => key === firstKeys[position])
 			? firstRowKeys
