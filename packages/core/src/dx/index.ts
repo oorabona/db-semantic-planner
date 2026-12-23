@@ -24,7 +24,6 @@ export type { ReferenceLeaf } from './coerce.js';
 export {
 	CteBuilder,
 	type CteDump,
-	type CteOptions,
 	CteQueryBuilder,
 } from './cte-builder.js';
 // Errors

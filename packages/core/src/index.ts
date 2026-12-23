@@ -181,7 +181,6 @@ export {
 	type ColumnSpec,
 	type CreateIndexOptions,
 	CteBuilder,
-	type CteOptions,
 	CteQueryBuilder,
 	type CursorPaginatedResult,
 	type CursorPaginateOptions,
