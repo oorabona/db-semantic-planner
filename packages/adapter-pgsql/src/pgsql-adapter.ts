@@ -9597,7 +9597,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								numericTextParsers.push(client.getTypeParser(oid, 'text'));
 								return (value: string) => value;
 							}
-							numericTextParsers.push(undefined);
+							if (textResults === true) numericTextParsers.push(undefined);
 							const parser = client.getTypeParser(oid, format);
 							// pg normalizes binary input to a Buffer in object mode.
 							// Give the same input to the selected client's parser.
@@ -9633,9 +9633,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									cursorParsers,
 								);
 							} else if (textResults === true) {
+								const last = lastQueryResult(
+									result as MaybeMultipleQueryResults<T>,
+								);
+								// Earlier statements of one command also selected parsers.
 								selectedNumericTextParsers.set(
-									lastQueryResult(result as MaybeMultipleQueryResults<T>),
-									numericTextParsers,
+									last,
+									numericTextParsers.slice(-last.fields.length),
 								);
 							}
 							const arrayRows = observedArrays?.();
