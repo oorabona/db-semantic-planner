@@ -22,9 +22,10 @@ differ fundamentally in *where the schema knowledge comes from*.
   `SubqueryExpression` is also accepted.
 
 - **`rawExists(subquery('table').where(...))`** — the same body without an ORM instance. It takes the
-  schema scope and the default filters of the statement that contains it, so in a read it compiles to the same SQL as
-  the `orm.select('table').where(...)` body of the same ORM. The `WHERE` of an `UPDATE` or `DELETE` applies no default filter, so
-  there the `subquery()` body has none, while an `orm.select()` body keeps its own: the two can match different rows.
+  schema scope and the default filters in force in the statement that contains it, while an `orm.select()` body keeps
+  those of its own ORM. The two match the same rows when both filter policies are the same. They can differ when only
+  the outer query calls `withoutDefaultFilters()`, and in the `WHERE` of an `UPDATE` or `DELETE`, which applies no
+  default filter to a `subquery()` body.
 
 ## When
 

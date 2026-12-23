@@ -145,7 +145,7 @@ function assertPredicateProjection(
 	if (use === 'exists') {
 		if (select !== undefined)
 			throw new Error(
-				'An EXISTS or NOT EXISTS body cannot have an explicit projection. Use a projection-free orm.select(...), subquery(table) or SubqueryExpression to test source rows with the same filters. To test rows produced by the projection, put it in a separate source and use a projection-free body to read it. Verify the matched rows before writing.',
+				'An EXISTS or NOT EXISTS body cannot have an explicit projection. Remove the projection to test source rows with the same filters. To test rows produced by the projection, put it in a separate source and use a projection-free body to read it. Verify the matched rows before writing.',
 			);
 		return;
 	}

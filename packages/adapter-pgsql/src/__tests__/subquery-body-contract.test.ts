@@ -16,6 +16,7 @@ import {
 	star,
 	subquery,
 } from '@dbsp/core';
+import { rawNotExists } from '@dbsp/core/internal';
 import type { ModelIR, QueryIntent, WhereIntent } from '@dbsp/types';
 import { expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -537,6 +538,10 @@ const companyOrm = createOrm({
 });
 const staff = () =>
 	subquery('employees').where(eq('department_id', outerRef('departments.id')));
+const selectedStaff = () =>
+	companyOrm
+		.select('employees')
+		.where(eq('department_id', outerRef('departments.id')));
 const STAFF =
 	'SELECT 1 FROM employees AS employees_sq WHERE employees_sq.department_id = departments.id';
 
@@ -548,7 +553,19 @@ it.each([
 		[true],
 	],
 	[
-		'NOT EXISTS',
+		'EXISTS, as an orm.select() body',
+		companyOrm.select('departments').where(rawExists(selectedStaff())),
+		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF} AND employees_sq.active = $1)`,
+		[true],
+	],
+	[
+		'rawNotExists',
+		companyOrm.select('departments').where(rawNotExists(staff())),
+		`SELECT departments.* FROM departments WHERE NOT (EXISTS (${STAFF} AND employees_sq.active = $1))`,
+		[true],
+	],
+	[
+		'a negated EXISTS',
 		companyOrm.select('departments').where(not(rawExists(staff()))),
 		`SELECT departments.* FROM departments WHERE NOT (EXISTS (${STAFF} AND employees_sq.active = $1))`,
 		[true],
@@ -569,41 +586,60 @@ it.each([
 		[],
 	],
 	[
+		'EXISTS without a condition or a default filter',
+		companyOrm
+			.withoutDefaultFilters()
+			.select('departments')
+			.where(rawExists(subquery('employees'))),
+		'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_sq)',
+		[],
+	],
+	[
+		'an outer query that drops its default filters',
+		companyOrm
+			.select('departments')
+			.withoutDefaultFilters()
+			.where(rawExists(staff())),
+		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF})`,
+		[],
+	],
+	[
+		'an outer query that drops its default filters, unlike an orm.select() body',
+		companyOrm
+			.select('departments')
+			.withoutDefaultFilters()
+			.where(rawExists(selectedStaff())),
+		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF} AND employees_sq.active = $1)`,
+		[true],
+	],
+	[
 		'a query in another schema',
 		companyOrm.withSchema('hr').select('departments').where(rawExists(staff())),
 		'SELECT departments.* FROM hr.departments WHERE EXISTS (SELECT 1 FROM hr.employees AS employees_sq WHERE employees_sq.department_id = departments.id AND employees_sq.active = $1)',
 		[true],
 	],
 	[
-		'a mutation, which applies no default filter',
+		'an UPDATE, which applies no default filter',
+		companyOrm
+			.update('departments')
+			.set({ title: 'x' })
+			.where(rawExists(staff())),
+		`UPDATE departments SET title = $1 WHERE EXISTS (${STAFF})`,
+		['x'],
+	],
+	[
+		'a DELETE, which applies no default filter',
 		companyOrm.delete('departments').where(rawExists(staff())),
 		`DELETE FROM departments WHERE EXISTS (${STAFF})`,
 		[],
 	],
 ] as const)(
-	'takes a subquery() body without a projection in %s (#1734)',
+	'compiles a body without a projection in %s (#1734)',
 	(_, query, sql, params) => {
 		const result = query.dump();
 		expect([result.sql, result.params]).toStrictEqual([sql, params]);
 	},
 );
-
-it('compiles a subquery() body as the orm.select() body of the same query (#1734)', () => {
-	const read = (body: Parameters<typeof rawExists>[0]) => {
-		const { sql, params } = companyOrm
-			.select('departments')
-			.where(rawExists(body))
-			.dump();
-		return [sql, params];
-	};
-	expect(read(staff())).toStrictEqual(
-		read(
-			companyOrm
-				.select('employees')
-				.where(eq('department_id', outerRef('departments.id'))),
-		),
-	);
-});
 
 it('still refuses a projected subquery() body of EXISTS and an unprojected one elsewhere (#1734)', () => {
 	for (const body of [
@@ -611,14 +647,17 @@ it('still refuses a projected subquery() body of EXISTS and an unprojected one e
 		staff().select(fn('lower', 'title')),
 		staff().count(),
 	])
-		expect(() =>
-			companyOrm.select('departments').where(rawExists(body)).dump(),
-		).toThrow(
-			'An EXISTS or NOT EXISTS body cannot have an explicit projection.',
-		);
+		for (const predicate of [rawExists, rawNotExists])
+			expect(() =>
+				companyOrm.select('departments').where(predicate(body)).dump(),
+			).toThrow(
+				'An EXISTS or NOT EXISTS body cannot have an explicit projection.',
+			);
 	const unprojected =
 		'Subquery must have either select() or an aggregate function';
 	expect(() => inSubquery('id', staff())).toThrow(unprojected);
 	expect(() => eq('id', staff())).toThrow(unprojected);
+	expect(() => eq(staff(), 1)).toThrow(unprojected);
+	expect(() => rawExists(staff().select(''))).toThrow(unprojected);
 	expect(() => staff().build()).toThrow(unprojected);
 });

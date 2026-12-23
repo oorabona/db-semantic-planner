@@ -194,7 +194,7 @@ export class SubqueryBuilder {
 	 * Called automatically by aggregate methods or explicitly when using select().
 	 */
 	build(): SubqueryExpression {
-		if (!this.hasProjection()) {
+		if (!this._select && !this._selectExpression && !this._aggregate) {
 			throw new Error(
 				'Subquery must have either select() or an aggregate function',
 			);
@@ -226,16 +226,18 @@ export class SubqueryBuilder {
 		return new SubqueryExpression(issueValue(intent, RAW_SUBQUERY_WHERE));
 	}
 
-	private hasProjection(): boolean {
-		return Boolean(this._select || this._selectExpression || this._aggregate);
-	}
-
 	/**
 	 * @internal The body of an EXISTS, which tests rows and needs no projection.
-	 * A projected body is returned with its projection, which `plan()` refuses.
+	 * A body given a projection goes through `build()`: an empty one is refused
+	 * there, any other by `plan()`.
 	 */
 	buildExistsBody(): SubqueryExpression {
-		if (this.hasProjection()) return this.build();
+		if (
+			this._select !== undefined ||
+			this._selectExpression !== undefined ||
+			this._aggregate !== undefined
+		)
+			return this.build();
 		return new SubqueryExpression(
 			issueValue(
 				{

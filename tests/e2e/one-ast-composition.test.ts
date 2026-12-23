@@ -970,7 +970,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					const query = vi.spyOn(client, 'query');
 					const source = () => orm.select('p05_scores').where(or());
 					const diagnostic =
-						'An EXISTS or NOT EXISTS body cannot have an explicit projection. Use a projection-free orm.select(...), subquery(table) or SubqueryExpression to test source rows with the same filters. To test rows produced by the projection, put it in a separate source and use a projection-free body to read it. Verify the matched rows before writing.';
+						'An EXISTS or NOT EXISTS body cannot have an explicit projection. Remove the projection to test source rows with the same filters. To test rows produced by the projection, put it in a separate source and use a projection-free body to read it. Verify the matched rows before writing.';
 					const projections =
 						issue === '#1010'
 							? [
