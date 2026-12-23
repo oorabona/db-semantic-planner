@@ -11,7 +11,7 @@
  */
 import { basename, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MonocartCoverageProvider, default as monocart } from '@oorabona/vitest-monocart-coverage';
+import { MonocartCoverageProvider, MonocartReporter, default as monocart } from '@oorabona/vitest-monocart-coverage';
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
 const measured = /^packages\/(types|nql|core|adapter-pgsql)\/(src|dist)\/.+\.[jt]s$/;
@@ -30,6 +30,11 @@ class RawProfileProvider extends MonocartCoverageProvider {
 			logging: 'error',
 		};
 		await super.initialize(ctx);
+		// A profile is identified by its path and text. Paths relative to a package
+		// would make one file of two identical ones, such as the `stable-json.ts` of
+		// core and of the adapter.
+		const { config, reportOptions } = this.reporter;
+		this.reporter = await MonocartReporter.create(config, { ...reportOptions, baseDir: repository });
 	}
 
 	// Vitest's globs are relative to each package root, and a package's tests
