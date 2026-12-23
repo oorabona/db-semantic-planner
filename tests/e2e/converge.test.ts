@@ -7988,13 +7988,19 @@ describe('PostgreSQL schema migration', () => {
 						return Reflect.apply(original, this, args);
 					} as typeof original);
 				await expect(
-					migratePgInternal(
+					migratePg(
 						pool,
-						model(
-							[table('late_drift_a'), table('late_drift_b')],
-							[{ name: 'late_drift_sequence' }],
-						),
-						{ schema: target, initialize: 'adopt-existing' },
+						{
+							physical: createPgPhysicalModel({
+								mode: 'logical',
+								model: model(
+									[table('late_drift_a'), table('late_drift_b')],
+									[{ name: 'late_drift_sequence' }],
+								),
+								schema: target,
+							}),
+						},
+						{ initialize: 'adopt-existing' },
 					),
 				).rejects.toMatchObject({
 					refusal: 'adoption-refused',

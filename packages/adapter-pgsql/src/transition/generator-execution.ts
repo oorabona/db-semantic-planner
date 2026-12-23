@@ -1236,9 +1236,10 @@ export async function executeGeneratorPlan(input: {
 		const steps = managedSteps(manifest);
 		const adoptionPool = isPoolQueryable(input.pool) ? input.pool : undefined;
 		// One catalogue read serves every table compared in this pass; a sequence
-		// keeps its own query. Each table is read again before its claim and inside
-		// it, so a change another session makes after the shared read can be refused
-		// there, when earlier steps may already have committed.
+		// keeps its own query. Each table step that is reached reads the catalogue
+		// again before opening a claim, and an opened claim compares the shape once
+		// more before it adopts. A change made after the shared read can therefore
+		// be refused at that step, when earlier steps may already have committed.
 		const preflightCatalogRead: PgAdoptionCatalogRead = {};
 		for (const step of steps) {
 			if (step.lifecycle?.kind === 'adoption-refused')

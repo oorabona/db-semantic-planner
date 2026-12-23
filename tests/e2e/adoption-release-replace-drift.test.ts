@@ -1570,6 +1570,15 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			return result.rows[0]?.count;
 		}
 
+		/** Every ledger event of one table, oldest first. */
+		async function tableEvents(schema: string, name: string) {
+			const result = await (await getTestPool()).query(
+				`SELECT event_kind FROM ${quote(schema)}.dbsp_ledger_event WHERE address_kind = 'table' AND address_name = $1 ORDER BY recorded_at, CASE WHEN event_kind = 'adopt-intent' THEN 0 ELSE 1 END`,
+				[name],
+			);
+			return result.rows.map((row) => row.event_kind);
+		}
+
 		async function switchToNotEnforced(
 			schema: string,
 			table = 'orders',
@@ -1834,19 +1843,24 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				reads: 5,
 				reached: 2,
 			});
-			await expect(adoptEvents(control, 'customer_orders')).resolves.toBe(1);
+			await expect(tableEvents(control, 'customer_orders')).resolves.toEqual([
+				'adopt-intent',
+				'adopt',
+			]);
 			await expect(fallbackRun(schema, 'in the claim')).resolves.toEqual({
 				outcome: 'adoption-refused',
 				reads: 5,
 				reached: 2,
 			});
-			await expect(adoptEvents(schema, 'customer_orders')).resolves.toBe(0);
+			await expect(tableEvents(schema, 'customer_orders')).resolves.toEqual([
+				'adopt-intent',
+				'refused',
+			]);
 			await expect(fallbackRun(beforeAny, 'before any check')).resolves.toEqual(
 				{ outcome: 'adoption-refused', reads: 1, reached: 0 },
 			);
-			await expect(adoptEvents(beforeAny, 'customer_accounts')).resolves.toBe(
-				0,
-			);
+			for (const name of ['customer_accounts', 'customer_orders'])
+				await expect(tableEvents(beforeAny, name)).resolves.toEqual([]);
 			// The second table is refused before its claim opens.
 			await expect(
 				fallbackRun(afterFirst, 'after the first adoption'),
@@ -1855,10 +1869,12 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				reads: 4,
 				reached: 1,
 			});
-			await expect(adoptEvents(afterFirst, 'customer_accounts')).resolves.toBe(
-				1,
+			await expect(
+				tableEvents(afterFirst, 'customer_accounts'),
+			).resolves.toEqual(['adopt-intent', 'adopt']);
+			await expect(tableEvents(afterFirst, 'customer_orders')).resolves.toEqual(
+				[],
 			);
-			await expect(adoptEvents(afterFirst, 'customer_orders')).resolves.toBe(0);
 		});
 	});
 
