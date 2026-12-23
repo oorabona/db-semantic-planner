@@ -1,29 +1,38 @@
 import type { OrmInstance } from '@dbsp/core';
 import { PgTransactionOptionsError } from './pgsql-adapter.js';
 
-/** Names with a single value dbsp and its driver can work with. */
-const FIXED_PARAMETERS: ReadonlyMap<string, string> = new Map([
+/**
+ * The driver can work with one `client_encoding` only. The expiry of the two
+ * limits ends the session, which dbsp handles only for a limit it was given as
+ * an option.
+ */
+const REFUSED_PARAMETERS: ReadonlyMap<string, string> = new Map([
 	['client_encoding', 'the driver always writes UTF-8'],
 	[
-		'standard_conforming_strings',
-		'dbsp writes its string constants for the default setting',
+		'transaction_timeout',
+		'use the transactionTimeoutMs option of the outermost orm.transaction(), so that dbsp handles its expiry',
+	],
+	[
+		'idle_in_transaction_session_timeout',
+		'use the idleInTransactionTimeoutMs option of orm.transaction(), so that dbsp handles its expiry',
 	],
 ]);
 
 /**
- * Set PostgreSQL parameters for the current transaction only, as `SET LOCAL`
- * does.
+ * Set PostgreSQL parameters for the current transaction only. The values last
+ * as long as with `SET LOCAL`. The call is a query, so under `repeatable read`
+ * or `serializable` it can fix the snapshot of the transaction.
  *
  * PostgreSQL decides which names and values exist, and its error is passed on.
- * While the library of an extension is not loaded, it accepts a wrong dotted
- * name or value, and only warns when the library loads.
+ * It cannot check a dotted name while no loaded library has claimed it.
  *
  * @param tx - The instance given to the callback of `orm.transaction()`
  * @param parameters - Values by parameter name; an empty object sends nothing.
  * The order in which PostgreSQL applies them is not specified.
  * @throws PgTransactionOptionsError before anything is sent, outside a
  * transaction, for a value that is not a string, number or boolean, and for
- * `client_encoding` and `standard_conforming_strings`
+ * `client_encoding`, `transaction_timeout` and
+ * `idle_in_transaction_session_timeout`
  *
  * @example
  * ```typescript
@@ -45,7 +54,7 @@ export async function setTransactionParameters(
 	const entries: readonly (readonly [string, unknown])[] =
 		Object.entries(parameters);
 	for (const [name, value] of entries) {
-		const reason = FIXED_PARAMETERS.get(name.toLowerCase());
+		const reason = REFUSED_PARAMETERS.get(name.toLowerCase());
 		if (reason !== undefined) {
 			throw new PgTransactionOptionsError(
 				`setTransactionParameters() cannot change "${name}": ${reason}.`,

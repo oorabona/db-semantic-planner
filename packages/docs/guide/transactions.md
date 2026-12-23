@@ -73,43 +73,56 @@ When either session-ending limit expires, `transaction()` rejects with `PgTransa
 
 ## PostgreSQL settings for one transaction
 
-`setTransactionParameters()` from `@dbsp/adapter-pgsql` sets PostgreSQL parameters for the current transaction only, as `SET LOCAL` does. Give it the `tx` of the callback:
+`setTransactionParameters()` from `@dbsp/adapter-pgsql` sets PostgreSQL parameters for the current transaction only. The values last as long as with `SET LOCAL`. Give it the `tx` of the callback:
 
 ```typescript
 // doctest: real-db-only — requires a live PostgreSQL connection
 import { setTransactionParameters } from '@dbsp/adapter-pgsql';
 
-const inside = await orm.transaction(async (tx) => {
-  await setTransactionParameters(tx, {
-    plan_cache_mode: 'force_custom_plan',
-    work_mem: '64MB',
-  });
-  // The queries of `tx` now run with these settings.
-  return tx.sql<{ work_mem: string }>('SHOW work_mem').all();
-});
-const outside = await orm.sql<{ work_mem: string }>('SHOW work_mem').all();
+const readWorkMem = async (on: Pick<typeof orm, 'sql'>) => {
+  const [row] = await on.sql<{ work_mem: string }>('SHOW work_mem').all();
+  if (!row) throw new Error('SHOW returns one row');
+  return row.work_mem;
+};
 
-if (inside[0]?.work_mem !== '64MB' || outside[0]?.work_mem === '64MB') {
-  throw new Error('the setting should hold inside the transaction only');
-}
+await orm.withPinnedConnection(async (pinned) => {
+  const before = await readWorkMem(pinned);
+  const wanted = before === '64MB' ? '32MB' : '64MB';
+
+  const inside = await pinned.transaction(async (tx) => {
+    await setTransactionParameters(tx, { work_mem: wanted });
+    // The queries of `tx` now run with this setting.
+    return readWorkMem(tx);
+  });
+
+  const after = await readWorkMem(pinned);
+  if (inside !== wanted || after !== before) {
+    throw new Error('the setting should hold inside the transaction only');
+  }
+});
 ```
 
-Names and values are sent as bound parameters, in one statement. Values are strings, numbers or booleans. The call rejects with `PgTransactionOptionsError`, before it sends anything, outside a transaction or for any other kind of value. It is meant for the `tx` of `orm.transaction()`, not for an instance on a client you lent to dbsp.
+Names and values are sent as bound parameters, in one statement. Values are strings, numbers or booleans. The call rejects with `PgTransactionOptionsError`, before it sends anything, outside a transaction or for any other kind of value. It is meant for the `tx` of `orm.transaction()`, not for a client you lent to dbsp, even with `managedTransactions: true`.
 
 - **How long it holds.** Until the transaction ends. A nested transaction that rolls back restores the previous value. One that succeeds passes its value on to the parent, except for a time limit the nested transaction received in its own options.
+- **What can remain.** The value goes away, but something PostgreSQL did with it can stay on the connection. For example, a temporary table sizes the session's buffers from `temp_buffers`, `seed` changes the next `random()` values, and a dotted name nobody defined reads as an empty string.
 - **Order.** PostgreSQL applies the parameters of one call in no specified order. When one depends on another, use two calls.
-- **Extensions.** Parameters such as pgvector's `hnsw.ef_search` can be set before the extension's library is loaded in the session. PostgreSQL then accepts a misspelled name or an invalid value. When the library loads, it removes the unknown name, or replaces the invalid value with the default, with a warning only. An unknown name without a dot is rejected at once.
-- **Isolation level.** Choose it with the `isolationLevel` option when dbsp opens the transaction. PostgreSQL refuses to change it here.
-- **Time limits.** Setting `statement_timeout` or another limit this way changes PostgreSQL's value only. The options of `orm.transaction()` decide which expired limits dbsp reports with its own errors.
+- **Snapshot.** The call is a query. As the first one of a `repeatable read` or `serializable` transaction, it fixes the snapshot, so later queries do not see what others commit after it. `SET LOCAL` does not do that.
+- **Extensions.** Parameters such as pgvector's `hnsw.ef_search` can be set before the extension's library is loaded in the session. PostgreSQL then accepts a misspelled name or an invalid value. When the library loads, PostgreSQL ignores an invalid value with a warning, and the previous valid value or the default applies. It also removes an unknown name with a warning, if the extension reserves its prefix. An unknown name without a dot is rejected at once.
+- **Isolation level and access mode.** Choose them with the `isolationLevel` and `readOnly` options when dbsp opens the transaction. PostgreSQL refuses to change `transaction_isolation` or `transaction_deferrable` here, or to turn `transaction_read_only` off.
+- **Time limits.** Setting `lock_timeout` or `statement_timeout` this way changes PostgreSQL's value only. The options of `orm.transaction()` decide which expired limits dbsp reports with its own errors.
 
-Two parameters are refused because only one value works: `client_encoding` (the driver always writes UTF-8) and `standard_conforming_strings` (dbsp writes its string constants for the default setting).
+Three parameters are refused:
+
+- `client_encoding`, because the driver always writes UTF-8.
+- `transaction_timeout` and `idle_in_transaction_session_timeout`, because their expiry ends the session. Use the options of `orm.transaction()`, so that dbsp handles it: `transactionTimeoutMs` on the outermost call, and `idleInTransactionTimeoutMs`.
 
 ::: warning Settings that change what you read or write
 - `DateStyle`: keep an ISO style, such as `ISO, DMY`. With another style, the driver's default parsers can return `null` for dates and timestamps.
 - `IntervalStyle`: with `iso_8601`, the driver's default parser returns an interval as an empty object.
 - `array_nulls`: with `off`, PostgreSQL reads a `NULL` in an array sent as text as the word `NULL`. See [Mutations](./mutations).
-- `search_path`: it also decides which types, functions and operators dbsp finds when it writes them without a schema, such as pgvector's `<=>`.
-- `seed`: its effect on `random()` lasts after the transaction, on the same connection.
+- `search_path`: it also decides which tables, types, functions and operators PostgreSQL finds when dbsp writes them without a schema, such as pgvector's `<=>`. To choose the schema of your tables, use `orm.withSchema()`.
+- `standard_conforming_strings`: PostgreSQL reads the text you write in `tx.sql()` and `raw()` with the value you chose.
 :::
 
 ## Aborting with a signal
