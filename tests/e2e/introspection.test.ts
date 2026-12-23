@@ -357,6 +357,60 @@ describe('Auto-Introspection (ARCH-006)', () => {
 		});
 	});
 
+	describe('table patterns', () => {
+		const GLOB_SCHEMA = 'introspection_table_patterns';
+		const LITERAL = String.raw`a.b+c^d$e{1}f(g)|h[i]j\k`;
+		const TABLES = [
+			LITERAL,
+			`${LITERAL}_old`,
+			'log1_a',
+			'log12_a',
+			'tenant.v1_data',
+			'tenantXv1_data',
+		];
+
+		beforeAll(async () => {
+			await dropSchema(GLOB_SCHEMA);
+			await createSchema(GLOB_SCHEMA);
+			await (await getTestPool()).query(
+				TABLES.map(
+					(table) => `CREATE TABLE ${GLOB_SCHEMA}."${table}" (id integer);`,
+				).join('\n'),
+			);
+		});
+
+		afterAll(async () => {
+			await dropSchema(GLOB_SCHEMA);
+		});
+
+		it.each([
+			['tenant.v1*', ['tenant.v1_data']],
+			[`${LITERAL}*`, [LITERAL, `${LITERAL}_old`]],
+			['log?_*', ['log1_a']],
+			['*_a', ['log12_a', 'log1_a']],
+			['tenant.v1_data', ['tenant.v1_data']],
+		])(
+			'reads punctuation in %s literally (#1548)',
+			async (pattern, matches) => {
+				const adapter = createPgAdapter(await getTestPool());
+				const read = async (filter: {
+					include?: string[];
+					exclude?: string[];
+				}) =>
+					[
+						...(
+							await adapter.introspect({ schema: GLOB_SCHEMA, ...filter })
+						).tables.keys(),
+					].sort();
+
+				expect(await read({ include: [pattern] })).toEqual(matches);
+				expect(await read({ exclude: [pattern] })).toEqual(
+					TABLES.filter((table) => !matches.includes(table)).sort(),
+				);
+			},
+		);
+	});
+
 	describe('live foreign-key facts', () => {
 		const FACTS_SCHEMA = 'introspection_fk_facts';
 
