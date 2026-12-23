@@ -54,6 +54,13 @@ vi.mock('../ddl/generated-postcondition-reader.js', async (importOriginal) => {
 	};
 });
 
+// The canned query scripts below answer the proof's own reads; restoring the
+// session settings around scratch DDL is proved on a real server.
+vi.mock('./generated-ddl-settings.js', () => ({
+	readPgGeneratedDdlSettings: async () => ({}),
+	applyPgGeneratedDdlSettings: async () => undefined,
+}));
+
 vi.mock('./adoption.js', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('./adoption.js')>();
 	return {

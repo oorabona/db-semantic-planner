@@ -42,6 +42,11 @@ import {
 	markEngineCanonicalIndex,
 } from './expression-provenance.js';
 import type { PgRollbackOnlyScope } from './pgsql-adapter.js';
+import {
+	type PgScratchDdlRunner,
+	pgScratchDdlRunner,
+} from './transition/generated-ddl-settings.js';
+import type { TransitionJournalQueryable } from './transition/journal.js';
 import { escapeDiagnosticText, validateCheckExpression } from './validate.js';
 
 export interface CheckConstraintCanonicalizationWarning {
@@ -159,6 +164,8 @@ export type PgsqlCanonicalizationScope = {
 		sql: string,
 		parameters?: readonly unknown[],
 	): Promise<T[]>;
+	/** Run scratch DDL; under an event trigger, put the DDL settings back after it. */
+	executeScratchDdl(sql: string): Promise<void>;
 	transaction<T>(
 		fn: (scope: PgsqlCanonicalizationScope) => Promise<T>,
 	): Promise<T>;
@@ -196,11 +203,45 @@ export function renderOwnedTableChecksInScratchScope(
 	return renderOwnedTableChecks(canonicalizationScope(adapter), request);
 }
 
-/** Mint canonicalization provenance from the adapter's rollback-only scope. */
-function canonicalizationScope(
-	adapter: PgRollbackOnlyScope,
+/** Mint canonicalization provenance from a rollback-only scope. */
+export function canonicalizationScope(
+	adapter: RawScratchScope,
 ): PgsqlCanonicalizationScope {
-	return adapter as unknown as PgsqlCanonicalizationScope;
+	return bindCanonicalizationScope(adapter, pgScratchDdlRunner());
+}
+
+/** The part of a rollback-only scope that canonicalization builds on. */
+type RawScratchScope = {
+	executeRaw<T = unknown>(
+		sql: string,
+		parameters?: readonly unknown[],
+	): Promise<T[]>;
+	transaction<T>(fn: (scope: RawScratchScope) => Promise<T>): Promise<T>;
+};
+
+function bindCanonicalizationScope(
+	adapter: RawScratchScope,
+	runScratchDdl: PgScratchDdlRunner,
+): PgsqlCanonicalizationScope {
+	return {
+		executeRaw: (sql, parameters) => adapter.executeRaw(sql, parameters),
+		executeScratchDdl: (sql) => runScratchDdl(rawExecutor(adapter), sql),
+		transaction: (fn) =>
+			adapter.transaction((tx) =>
+				fn(bindCanonicalizationScope(tx, runScratchDdl)),
+			),
+		[pgsqlCanonicalizationScopeBrand]: pgsqlCanonicalizationScopeBrand,
+	};
+}
+
+function rawExecutor(adapter: RawScratchScope): TransitionJournalQueryable {
+	return {
+		query: async (sql: string, parameters?: readonly unknown[]) => ({
+			rows: await (parameters === undefined
+				? adapter.executeRaw<Record<string, unknown>>(sql)
+				: adapter.executeRaw<Record<string, unknown>>(sql, parameters)),
+		}),
+	};
 }
 
 /** Only deparse readers below may mint this provenance brand. */
@@ -686,7 +727,6 @@ export async function canonicalizeExpressionSurfaces(
 	dbModel: ModelIR,
 	options?: CanonicalizeExpressionSurfacesOptions,
 ): Promise<CanonicalizedExpressionModels> {
-	const scope = canonicalizationScope(adapter);
 	const defaultTargets = collectColumnDefaultTargets(desired, dbModel);
 	const desiredPredicateTargets = collectDesiredIndexPredicateTargets(
 		desired,
@@ -729,6 +769,7 @@ export async function canonicalizeExpressionSurfaces(
 			indexPredicateOutcomes: expressionIndexPredicateOutcomes,
 		};
 	}
+	const scope = canonicalizationScope(adapter);
 	const enumCreationFailure = await createMissingDesiredEnumTypes(
 		scope,
 		desired,
@@ -1371,7 +1412,7 @@ export async function canonicalizeIndexPredicate(
 		}
 	} else if (request.likeTable !== undefined) {
 		try {
-			await adapter.executeRaw(
+			await adapter.executeScratchDdl(
 				`CREATE TEMP TABLE ${tempTable} (LIKE ${request.likeTable}) ON COMMIT DROP`,
 			);
 		} catch (error) {
@@ -1393,7 +1434,7 @@ export async function canonicalizeIndexPredicate(
 			),
 		);
 		try {
-			await adapter.executeRaw(
+			await adapter.executeScratchDdl(
 				`CREATE TEMP TABLE ${tempTable} (${columns.join(', ')}) ON COMMIT DROP`,
 			);
 		} catch (error) {
@@ -1401,7 +1442,7 @@ export async function canonicalizeIndexPredicate(
 		}
 	}
 	try {
-		await adapter.executeRaw(
+		await adapter.executeScratchDdl(
 			`CREATE INDEX ${quoteIdent(tempIndexName, 'alias')} ON ${tempTable} ` +
 				`((1)) WHERE ${requestedPredicate}`,
 		);
@@ -1471,7 +1512,7 @@ async function renderOwnedTableChecks(
 		request.physicalTable,
 		'table',
 	)}`;
-	await adapter.executeRaw(
+	await adapter.executeScratchDdl(
 		`CREATE TEMP TABLE ${tempTable} (LIKE ${liveRelation}) ON COMMIT DROP`,
 	);
 
@@ -1483,7 +1524,7 @@ async function renderOwnedTableChecks(
 		const tempName = `${request.tempPrefix}_${i}`;
 		try {
 			await adapter.transaction((tx) =>
-				tx.executeRaw(
+				tx.executeScratchDdl(
 					`ALTER TABLE ${tempTable} ADD CONSTRAINT ${quoteIdent(tempName, 'alias')} ${renderCheckConstraintClause({ expression: check.expression })}`,
 				),
 			);
@@ -1727,7 +1768,7 @@ async function canonicalizeColumnDefault(
 	);
 	try {
 		await adapter.transaction((tx) =>
-			tx.executeRaw(
+			tx.executeScratchDdl(
 				`ALTER TABLE ${tempTable} ALTER COLUMN ${quoteIdent(databaseColumnName, 'column')} SET DEFAULT ${formattedDefault}`,
 			),
 		);
@@ -1941,7 +1982,7 @@ async function canonicalizeTableChecks(
 		try {
 			try {
 				await adapter.transaction((tx) =>
-					tx.executeRaw(
+					tx.executeScratchDdl(
 						`ALTER TABLE ${tempTable} ADD CONSTRAINT ${quoteIdent(tempConstraintName, 'alias')} ${expression}`,
 					),
 				);
@@ -2135,7 +2176,7 @@ async function createProjectedScratchRelation(
 		readonly options: CanonicalizationOptions | undefined;
 	},
 ): Promise<void> {
-	await adapter.executeRaw(
+	await adapter.executeScratchDdl(
 		`CREATE TEMP TABLE ${request.tempTable} (LIKE ${request.liveRelation}) ON COMMIT DROP`,
 	);
 
@@ -2148,7 +2189,7 @@ async function createProjectedScratchRelation(
 
 	for (const databaseColumn of request.databaseTable.columns) {
 		if (desiredByDatabaseName.has(databaseColumn.name)) continue;
-		await adapter.executeRaw(
+		await adapter.executeScratchDdl(
 			`ALTER TABLE ${request.tempTable} DROP COLUMN ${quoteIdent(databaseColumn.name, 'column')}`,
 		);
 	}
@@ -2157,7 +2198,7 @@ async function createProjectedScratchRelation(
 		const databaseName = desiredColumn.name;
 		const databaseColumn = databaseByName.get(databaseName);
 		if (databaseColumn === undefined) {
-			await adapter.executeRaw(
+			await adapter.executeScratchDdl(
 				`ALTER TABLE ${request.tempTable} ADD COLUMN ${generateColumnDef(
 					toScratchColumn(desiredColumn, databaseByName),
 					request.options?.schemaName,
@@ -2173,12 +2214,12 @@ async function createProjectedScratchRelation(
 			const collation = desiredColumn.collation
 				? ` COLLATE ${quoteCollation(desiredColumn.collation)}`
 				: '';
-			await adapter.executeRaw(
+			await adapter.executeScratchDdl(
 				`ALTER TABLE ${request.tempTable} ALTER COLUMN ${quoteIdent(databaseName, 'column')} TYPE ${mapColumnType(desiredColumn, request.options?.schemaName)}${collation}`,
 			);
 		}
 		if (desiredColumn.nullable !== databaseColumn.nullable) {
-			await adapter.executeRaw(
+			await adapter.executeScratchDdl(
 				`ALTER TABLE ${request.tempTable} ALTER COLUMN ${quoteIdent(databaseName, 'column')} ${desiredColumn.nullable ? 'DROP NOT NULL' : 'SET NOT NULL'}`,
 			);
 		}
@@ -2195,7 +2236,7 @@ async function createDesiredScratchRelation(
 	const columns = table.columns.map((column) =>
 		generateColumnDef(toScratchColumn(column, new Map()), options?.schemaName),
 	);
-	await adapter.executeRaw(
+	await adapter.executeScratchDdl(
 		`CREATE TEMP TABLE ${tempTable} (${columns.join(', ')}) ON COMMIT DROP`,
 	);
 }
@@ -2262,7 +2303,7 @@ async function createMissingDesiredEnumTypes(
 	};
 	for (const statement of generateEnumTypesPhase(context)) {
 		try {
-			await adapter.transaction((tx) => tx.executeRaw(statement));
+			await adapter.transaction((tx) => tx.executeScratchDdl(statement));
 		} catch (error) {
 			return new PlannedSchemaStagingError('CREATE TYPE', error);
 		}
@@ -2315,7 +2356,7 @@ async function createMissingDesiredSequences(
 	};
 	for (const statement of generateSequencesPhase(context)) {
 		try {
-			await adapter.transaction((tx) => tx.executeRaw(statement));
+			await adapter.transaction((tx) => tx.executeScratchDdl(statement));
 		} catch (error) {
 			return new PlannedSchemaStagingError('CREATE SEQUENCE', error);
 		}

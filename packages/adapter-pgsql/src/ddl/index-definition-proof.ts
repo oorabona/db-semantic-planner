@@ -14,6 +14,7 @@
  * The caller holds the parent table lock it needs; this proof takes none.
  */
 import type { IndexIR } from '@dbsp/types';
+import { pgScratchDdlRunner } from '../transition/generated-ddl-settings.js';
 import { generateCreateIndex } from './ddl-generator.js';
 import { DEFAULT_DDL_LOCK_TIMEOUT_MS } from './lock-timeout.js';
 import { quoteIdent } from './phases/utils.js';
@@ -236,11 +237,13 @@ export async function provePgIndexDefinition(
 			throw new Error(
 				'converge index definition proof requires database TEMP privilege for its scratch table; grant TEMP and retry',
 			);
-		await executor.query(
+		const runScratchDdl = pgScratchDdlRunner();
+		await runScratchDdl(
+			executor,
 			`CREATE TEMP TABLE ${quoteIdent(scratchTable, 'table')} (LIKE ${quoteIdent(input.schema, 'schema')}.${quoteIdent(input.table, 'table')} INCLUDING DEFAULTS INCLUDING IDENTITY)`,
 		);
 		try {
-			await executor.query(scratchSql);
+			await runScratchDdl(executor, scratchSql);
 		} catch (error) {
 			const code = errorCode(error);
 			if (code !== undefined && NO_LONGER_APPLIES.has(code))

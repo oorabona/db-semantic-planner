@@ -95,6 +95,7 @@ import {
 	removalKey,
 } from './converge-index-plan.js';
 import { classifyPgDatabaseWritability } from './database-writability.js';
+import { readPgGeneratedDdlSettings } from './generated-ddl-settings.js';
 import { executeGeneratorPlan } from './generator-execution.js';
 import { readTransitionRunIdsForExecutionIds } from './journal.js';
 import {
@@ -2810,6 +2811,8 @@ export async function convergePgPhysical(
 			);
 		locked = true;
 		lockedConvergeClients.add(client);
+		// Read before this client sends any DDL: an event trigger can change them.
+		const generatedDdlSettings = await readPgGeneratedDdlSettings(client);
 		try {
 			await ensurePgLedgerStorageVersion(client);
 		} catch (error) {
@@ -3809,6 +3812,7 @@ export async function convergePgPhysical(
 							),
 					}
 				: {}),
+			generatedDdlSettings,
 			...(late.entries.length > 0 ? { reportAdoptionPartial: true } : {}),
 			recordAttempt: async () => undefined,
 			// D4: a plan holding index removals accepts its own destructive steps.

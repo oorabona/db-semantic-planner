@@ -16,7 +16,9 @@ const repository = join(adapterSource, '..', '..', '..');
  *   whitespace) with ALTER, CREATE, DROP, GRANT, REVOKE, or TRUNCATE;
  * - that expression, or a known binding for it, passed as the first argument
  *   to a direct `.query(...)` call or to a direct one-argument forwarder that
- *   calls `.query(...)`; and
+ *   calls `.query(...)`;
+ * - that expression passed to a scratch-DDL runner, `runScratchDdl(...)` or
+ *   `.executeScratchDdl(...)`; and
  * - a direct `.query(statement.sql)` planned-statement sender, plus the few
  *   named executor entry points below.
  *
@@ -38,6 +40,7 @@ const DDL_TRIPWIRE_ALLOWLIST: Readonly<Record<string, string>> = {
 	'../../cli/src/ddl-executor.ts': 'explicitly unmanaged test fixture API',
 	'ddl/generated-postcondition-verifier.ts': 'rollback-only managed DDL proof',
 	'ddl/index-definition-proof.ts': 'rollback-only managed DDL proof',
+	'expression-canonicalizer.ts': 'rollback-only managed DDL proof',
 	'pgsql-adapter.ts': 'explicitly unmanaged API',
 	'transition/ledger.ts': 'ledger bootstrap and explicitly managed storage API',
 	'transition/observation-issuer.ts': 'token-gated managed DDL',
@@ -159,6 +162,19 @@ function hasDdlSink(source: string, file: string): boolean {
 		)
 			found = true;
 		if (
+			ts.isCallExpression(node) &&
+			((ts.isIdentifier(node.expression) &&
+				node.expression.text === 'runScratchDdl') ||
+				(ts.isPropertyAccessExpression(node.expression) &&
+					node.expression.name.text === 'executeScratchDdl')) &&
+			node.arguments.some(
+				(argument) =>
+					isDdlSqlExpression(argument) ||
+					(ts.isIdentifier(argument) && ddlBindings.has(argument.text)),
+			)
+		)
+			found = true;
+		if (
 			ts.isFunctionDeclaration(node) &&
 			(node.name?.text === 'executeGeneratorPlan' ||
 				node.name?.text === 'executeDDL' ||
@@ -199,6 +215,15 @@ describe('SC-65 DDL execution syntactic tripwire', () => {
 				'dynamic-indirection.ts',
 			),
 		).toBe(true);
+	});
+
+	it.each([
+		"await scope.executeScratchDdl('CREATE TEMP TABLE scratch (id integer)');",
+		"await runScratchDdl(executor, 'CREATE TEMP TABLE scratch (id integer)');",
+		"const sql = 'CREATE TEMP TABLE scratch (id integer)'; await scope.executeScratchDdl(sql);",
+		"const sql = 'CREATE TEMP TABLE scratch (id integer)'; await runScratchDdl(executor, sql);",
+	])('rejects DDL sent through a scratch runner: %s', (source) => {
+		expect(hasDdlSink(source, 'scratch.ts')).toBe(true);
 	});
 
 	it('requires labels for every syntactically recognized DDL shape', async () => {

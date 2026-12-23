@@ -27,6 +27,7 @@ import {
 } from '../check-expression.js';
 import { formatSqlDefault, quoteIdent } from '../ddl/phases/utils.js';
 import {
+	canonicalizationScope,
 	canonicalizeIndexPredicate,
 	deparseIndexPredicate,
 	type PgsqlCanonicalizationScope,
@@ -1068,21 +1069,19 @@ function vendorValidatedPredicate(text: string): VendorValidatedExpression {
 	};
 }
 
-function canonicalizationScope(
+function observationScratchScope(
 	executor: Queryable,
 ): PgsqlCanonicalizationScope {
 	// The caller opens a transaction and savepoint before minting this narrow
 	// adapter. That savepoint is always rolled back by
 	// cleanupObservationScratchScope, giving observation deparse the same
 	// rollback-only contract as PgAdapter.withScratchScope().
-	const scope = {
+	const scope: Parameters<typeof canonicalizationScope>[0] = {
 		executeRaw: async <T>(sql: string, parameters?: readonly unknown[]) =>
 			(await executor.query(sql, parameters)).rows as T[],
-		transaction: async <T>(
-			fn: (inner: PgsqlCanonicalizationScope) => Promise<T>,
-		) => fn(scope as PgsqlCanonicalizationScope),
+		transaction: (fn) => fn(scope),
 	};
-	return scope as unknown as PgsqlCanonicalizationScope;
+	return canonicalizationScope(scope);
 }
 
 /**
@@ -1189,7 +1188,7 @@ async function observeIndexPredicateDeparse(
 			await executor.query(`SAVEPOINT ${quoteIdent(savepoint, 'table')}`);
 			savepointActive = true;
 		}
-		const scope = canonicalizationScope(executor);
+		const scope = observationScratchScope(executor);
 		const relation = `${quoteIdent(target.schema, 'schema')}.${quoteIdent(target.table, 'table')}`;
 		const desiredCanonical = await canonicalizeIndexPredicate(scope, {
 			table: target.table,
@@ -1290,14 +1289,15 @@ async function observeTableCheckDeparse(
 			await executor.query(`SAVEPOINT ${quoteIdent(savepoint, 'table')}`);
 			savepointActive = true;
 		}
-		await executor.query(
+		const scope = observationScratchScope(executor);
+		await scope.executeScratchDdl(
 			`CREATE TEMP TABLE ${quoteIdent(tempTable, 'table')} ` +
 				`(LIKE ${quoteIdent(target.schema, 'schema')}.${quoteIdent(
 					target.table,
 					'table',
 				)} INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING IDENTITY)`,
 		);
-		await executor.query(
+		await scope.executeScratchDdl(
 			`ALTER TABLE ${quoteIdent(tempTable, 'table')} ` +
 				`ADD CONSTRAINT ${quoteIdent(target.constraint, 'alias')} ${desiredClause}`,
 		);
@@ -1425,14 +1425,15 @@ async function observeExpressionDeparse(
 			await executor.query('BEGIN');
 			startedTransaction = true;
 		}
-		await executor.query(
+		const scope = observationScratchScope(executor);
+		await scope.executeScratchDdl(
 			`CREATE TEMP TABLE ${quoteIdent(tempTable, 'table')} ` +
 				`(LIKE ${quoteIdent(target.schema, 'schema')}.${quoteIdent(
 					target.table,
 					'table',
 				)} INCLUDING DEFAULTS)`,
 		);
-		await executor.query(
+		await scope.executeScratchDdl(
 			`ALTER TABLE ${quoteIdent(tempTable, 'table')} ` +
 				`ALTER COLUMN ${quoteIdent(target.column, 'column')} ` +
 				`SET DEFAULT ${desiredSql}`,

@@ -206,6 +206,15 @@ vi.mock('../ddl/live-diff.js', async (importOriginal) => ({
 vi.mock('../pgsql-adapter.js', () => ({
 	createPgAdapter: () => mocks.adapter,
 }));
+vi.mock('./generated-ddl-settings.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('./generated-ddl-settings.js')>()),
+	readPgGeneratedDdlSettings: async () => ({
+		TimeZone: 'UTC',
+		DateStyle: 'ISO, MDY',
+		IntervalStyle: 'postgres',
+		search_path: 'public',
+	}),
+}));
 vi.mock('./generator-execution.js', () => ({
 	executeGeneratorPlan: (...args: unknown[]) => forward(mocks.execute, args),
 }));
