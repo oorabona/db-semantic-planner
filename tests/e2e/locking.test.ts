@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
 	createPgAdapter,
 	PgAdapter,
+	PgPinnedConnectionAbortSignalError,
 	PgTransactionAbortedError,
 	PgTransactionAbortSignalError,
 	PgTransactionOptionsError,
@@ -25,6 +26,7 @@ import {
 	exprRef,
 	schema,
 } from '@dbsp/core';
+import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createSchema, dropSchema } from './testkit/db.js';
 import {
@@ -920,6 +922,77 @@ describe('E15 — Row-level locking', () => {
 			),
 		).resolves.toBeUndefined();
 	});
+
+	it.each([
+		{
+			entryPoint: 'transaction()',
+			errorClass: PgTransactionAbortSignalError,
+			run: (
+				adapter: PgAdapter,
+				fn: () => Promise<unknown>,
+				signal: AbortSignal,
+			): Promise<unknown> => adapter.transaction(fn, { signal }),
+		},
+		{
+			entryPoint: 'withPinnedConnection()',
+			errorClass: PgPinnedConnectionAbortSignalError,
+			run: (
+				adapter: PgAdapter,
+				fn: () => Promise<unknown>,
+				signal: AbortSignal,
+			): Promise<unknown> => adapter.withPinnedConnection(fn, { signal }),
+		},
+		{
+			entryPoint: 'withAdvisoryLock()',
+			errorClass: PgPinnedConnectionAbortSignalError,
+			run: (
+				adapter: PgAdapter,
+				fn: () => Promise<unknown>,
+				signal: AbortSignal,
+			): Promise<unknown> => adapter.withAdvisoryLock(1737n, fn, { signal }),
+		},
+	])(
+		'AbortSignal ends the wait of $entryPoint for a busy pool and keeps the connection',
+		async ({ errorClass, run }) => {
+			const pool = new pg.Pool({
+				connectionString: process.env.DATABASE_URL,
+				max: 1,
+			});
+			try {
+				const adapter = createPgAdapter(pool) as PgAdapter;
+				const holder = await pool.connect();
+				const backendPid = async (
+					client: Pick<pg.Pool, 'query'>,
+				): Promise<unknown> =>
+					(await client.query('SELECT pg_backend_pid() AS pid')).rows[0]?.pid;
+				const held = await backendPid(holder as unknown as pg.Pool);
+				const controller = new AbortController();
+				const fn = vi.fn(async () => undefined);
+				let settled: unknown;
+				try {
+					const call = run(adapter, fn, controller.signal).catch(
+						(error: unknown) => error,
+					);
+					expect(pool.waitingCount).toBe(1);
+					controller.abort();
+					settled = await Promise.race([call, delay(1000, 'still waiting')]);
+				} finally {
+					holder.release();
+				}
+
+				expect(settled).toBeInstanceOf(errorClass);
+				expect(await backendPid(pool)).toBe(held);
+				expect(fn).not.toHaveBeenCalled();
+				expect({
+					total: pool.totalCount,
+					idle: pool.idleCount,
+					waiting: pool.waitingCount,
+				}).toEqual({ total: 1, idle: 1, waiting: 0 });
+			} finally {
+				await pool.end();
+			}
+		},
+	);
 
 	it('SKIP LOCKED returns empty when all rows are locked', async () => {
 		const pool = await getTestPool();

@@ -226,10 +226,12 @@ export interface TransactionOptions extends TransactionBeginOptions {
 	readonly idleInTransactionTimeoutMs?: number;
 	/** PostgreSQL 17+ physical transaction limit in milliseconds, starting when set. Expiry ends the session. */
 	readonly transactionTimeoutMs?: number;
+	/** Rejects the transaction when it aborts, including while it waits for a pool connection. */
 	readonly signal?: AbortSignal;
 }
 
 export interface PinnedConnectionOptions {
+	/** Rejects the call when it aborts, including while it waits for a pool connection. */
 	readonly signal?: AbortSignal;
 }
 

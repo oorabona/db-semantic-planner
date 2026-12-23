@@ -28,6 +28,7 @@ import {
 	derivePgCapabilitiesForVersion,
 	introspect,
 	PgAdvisoryLockOptionsError,
+	PgPinnedConnectionAbortSignalError,
 	PgPreparedStatementReplayError,
 	PgRawSqlTransactionControlError,
 	PgTransactionAbortedCommitError,
@@ -1263,6 +1264,136 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 			'BEGIN',
 		]);
 	});
+
+	describe.each([
+		{
+			entryPoint: 'transaction()',
+			errorClass: PgTransactionAbortSignalError,
+			run: (
+				adapter: PgAdapter,
+				fn: () => Promise<unknown>,
+				signal: AbortSignal,
+			): Promise<unknown> => adapter.transaction(fn, { signal }),
+		},
+		{
+			entryPoint: 'withPinnedConnection()',
+			errorClass: PgPinnedConnectionAbortSignalError,
+			run: (
+				adapter: PgAdapter,
+				fn: () => Promise<unknown>,
+				signal: AbortSignal,
+			): Promise<unknown> => adapter.withPinnedConnection(fn, { signal }),
+		},
+		{
+			entryPoint: 'withAdvisoryLock()',
+			errorClass: PgPinnedConnectionAbortSignalError,
+			run: (
+				adapter: PgAdapter,
+				fn: () => Promise<unknown>,
+				signal: AbortSignal,
+			): Promise<unknown> => adapter.withAdvisoryLock(1n, fn, { signal }),
+		},
+	])(
+		'$entryPoint aborted while waiting for a pool client',
+		({ errorClass, run }) => {
+			it('rejects before the client arrives, then returns it reusable', async () => {
+				const pending = deferred<PoolClient>();
+				const client = makeClient();
+				const pool = makePool({ rows: [] }, client);
+				vi.mocked(pool.connect).mockImplementation(() => pending.promise);
+				const controller = new AbortController();
+				const fn = vi.fn(async () => undefined);
+
+				const call = run(createPgAdapter(pool), fn, controller.signal);
+				const outcome = Promise.race([
+					captureRejection(() => call),
+					new Promise((resolve) => setTimeout(resolve, 50, 'still waiting')),
+				]);
+				controller.abort();
+
+				expect(await outcome).toBeInstanceOf(errorClass);
+				expect(client.release).not.toHaveBeenCalled();
+
+				pending.resolve(client);
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				expect(vi.mocked(client.release).mock.calls).toEqual([[]]);
+				expect(client.query).not.toHaveBeenCalled();
+				expect(fn).not.toHaveBeenCalled();
+			});
+
+			it('leaves no unhandled rejection when connect() fails after the abort', async () => {
+				const pending = deferred<PoolClient>();
+				const pool = makePool();
+				vi.mocked(pool.connect).mockImplementation(() => pending.promise);
+				const controller = new AbortController();
+				const unhandled = vi.fn();
+				process.on('unhandledRejection', unhandled);
+				try {
+					const call = run(
+						createPgAdapter(pool),
+						async () => undefined,
+						controller.signal,
+					);
+					const rejection = captureRejection(() => call);
+					controller.abort();
+					pending.reject(new Error('connect failed'));
+
+					expect(await rejection).toBeInstanceOf(errorClass);
+					await new Promise((resolve) => setTimeout(resolve, 10));
+					expect(unhandled).not.toHaveBeenCalled();
+				} finally {
+					process.off('unhandledRejection', unhandled);
+				}
+			});
+
+			it('reports a connect() failure as is when the signal has not aborted', async () => {
+				const failure = new Error('connect failed');
+				const pool = makePool();
+				vi.mocked(pool.connect).mockImplementation(() =>
+					Promise.reject(failure),
+				);
+				const { signal } = new AbortController();
+				const removeListener = vi.spyOn(signal, 'removeEventListener');
+				const addListener = vi.spyOn(signal, 'addEventListener');
+
+				const error = await captureRejection(() =>
+					run(createPgAdapter(pool), async () => undefined, signal),
+				);
+
+				expect(error).toBe(failure);
+				expect(removeListener).toHaveBeenCalledTimes(
+					addListener.mock.calls.length,
+				);
+			});
+
+			it.each([0, 1, 2])(
+				'releases the unused client once when the abort lands %i microtasks after it arrives',
+				async (microtasks) => {
+					const pending = deferred<PoolClient>();
+					const client = makeClient();
+					const pool = makePool({ rows: [] }, client);
+					vi.mocked(pool.connect).mockImplementation(() => pending.promise);
+					const controller = new AbortController();
+
+					const rejection = captureRejection(() =>
+						run(
+							createPgAdapter(pool),
+							() => new Promise<never>(() => undefined),
+							controller.signal,
+						),
+					);
+					pending.resolve(client);
+					for (let i = 0; i < microtasks; i++) await Promise.resolve();
+					controller.abort();
+
+					expect(await rejection).toBeInstanceOf(errorClass);
+					await new Promise((resolve) => setTimeout(resolve, 0));
+					expect(vi.mocked(client.release).mock.calls).toEqual([[]]);
+					expect(client.query).not.toHaveBeenCalled();
+				},
+			);
+		},
+	);
 
 	it('ignores aborts after COMMIT has started', async () => {
 		const controller = new AbortController();
