@@ -606,9 +606,9 @@ describe('Transactions', () => {
 			expect(before).toEqual({ pid: expect.any(Number) });
 			expect((await show(orm, ...names)).slice(0, 2)).toEqual(['auto', '4MB']);
 			await orm.transaction(async (tx) => {
-				expect(await trace(() => setTransactionParameters(tx, three))).toEqual(
-					threeSent,
-				);
+				expect(
+					await trace(() => setTransactionParameters(tx, three)),
+				).toStrictEqual(threeSent);
 				expect(await show(tx, ...names)).toEqual([
 					'force_custom_plan',
 					'8MB',
@@ -651,22 +651,25 @@ describe('Transactions', () => {
 		});
 
 		it('sends nothing without an own enumerable string key', async () => {
-			const ignored = Object.defineProperty(
-				Object.assign(Object.create({ transaction_timeout: 'inherited' }), {
-					[Symbol('client_encoding')]: 'symbol',
-				}),
-				'client_encoding',
-				{ value: 'hidden', enumerable: false },
+			const get = () => {
+				throw new Error('an ignored entry was read');
+			};
+			const ignored = Object.create(
+				Object.create(null, { transaction_timeout: { get, enumerable: true } }),
+				{
+					client_encoding: { get, enumerable: false },
+					[Symbol('client_encoding')]: { get, enumerable: true },
+				},
 			) as Record<string, string>;
 			await setup().transaction(async (tx) => {
 				for (const parameters of [{}, ignored])
 					expect(
 						await trace(() => setTransactionParameters(tx, parameters)),
-					).toEqual({ value: undefined, sent: [] });
+					).toStrictEqual({ value: undefined, sent: [] });
 				ignored.work_mem = '8MB';
 				expect(
 					await trace(() => setTransactionParameters(tx, ignored)),
-				).toEqual({
+				).toStrictEqual({
 					value: undefined,
 					sent: settings('SELECT pg_catalog.set_config($1, $2, true)', [
 						'work_mem',
@@ -691,7 +694,7 @@ describe('Transactions', () => {
 					]);
 					expect(
 						await trace(() => setTransactionParameters(tx, three)),
-					).toEqual(threeSent);
+					).toStrictEqual(threeSent);
 					expect(await show(tx, ...Object.keys(three))).toEqual([
 						'force_custom_plan',
 						'8MB',
@@ -729,7 +732,7 @@ describe('Transactions', () => {
 					const outcome = await trace(() =>
 						setTransactionParameters(instance, parameters),
 					);
-					expect(outcome).toEqual({
+					expect(outcome).toStrictEqual({
 						reason: expect.any(PgTransactionOptionsError),
 						sent: [],
 					});
@@ -758,7 +761,7 @@ describe('Transactions', () => {
 			],
 			[
 				'Idle_In_Transaction_Session_Timeout',
-				{ Idle_In_Transaction_Session_Timeout: '0' },
+				{ Idle_In_Transaction_Session_Timeout: 0 },
 			],
 		])(
 			'refuses %s after a valid entry before sending anything',
@@ -778,7 +781,7 @@ describe('Transactions', () => {
 							...(refused as unknown as Record<string, string>),
 						}),
 					);
-					expect(outcome).toEqual({
+					expect(outcome).toStrictEqual({
 						reason: expect.any(PgTransactionOptionsError),
 						sent: [],
 					});
@@ -816,7 +819,7 @@ describe('Transactions', () => {
 			).rejects.toThrow();
 			expect(raised).toMatchObject({ code: '42704' });
 			expect(received).toBe(raised);
-			expect(later).toEqual({
+			expect(later).toStrictEqual({
 				reason: expect.any(PgTransactionAbortedError),
 				sent: [],
 			});
@@ -832,7 +835,7 @@ describe('Transactions', () => {
 					);
 				}),
 			).rejects.toThrow();
-			expect(outcome).toEqual({
+			expect(outcome).toStrictEqual({
 				reason: expect.objectContaining({ code: '42704' }),
 				sent: settings('SELECT pg_catalog.set_config($1, $2, true)', [
 					name,
