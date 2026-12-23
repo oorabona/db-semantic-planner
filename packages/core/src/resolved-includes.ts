@@ -932,8 +932,8 @@ export function resolveReportIncludes(
 	 * may only share the name. Text names the include itself by its key, then the
 	 * relations joined from its source, then from each enclosing source. A typed
 	 * path names the relation joined from the table it starts at: the outermost
-	 * enclosing source of that table, else one in another branch. An authored
-	 * alias (the root, a manual join) keeps its range.
+	 * range of that table from the root to this include, else the first one in
+	 * another branch. An authored alias (the root, a manual join) keeps its range.
 	 */
 	const declaredInclude =
 		(node: ResolvedIncludeNode) =>
@@ -947,7 +947,9 @@ export function resolveReportIncludes(
 			if (!typed && qualifier === node.publicKey) return node.targetRange;
 			let outermost: ResolvedRange | undefined;
 			for (
-				let source: ResolvedRange | undefined = node.sourceRange;
+				let source: ResolvedRange | undefined = typed
+					? node.targetRange
+					: node.sourceRange;
 				source;
 				source = includeSources.get(source.id)
 			) {

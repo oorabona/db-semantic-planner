@@ -743,6 +743,27 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 			},
 		);
 
+		it('reads a typed path from a nested include written with its table name', () => {
+			const { sql, params } = orm
+				.select('uses')
+				.columns(['id'])
+				.include('file', {
+					join: 'left',
+					select: id,
+					where: eq(definitionsRef.file.path, 'a'),
+				})
+				.include('definition', {
+					join: 'left',
+					select: id,
+					include: [{ relation: 'files', join: 'left', select: id }],
+				})
+				.dump();
+			expect({ sql, params }).toEqual({
+				sql: 'SELECT uses.id, file.id AS "file.id", file.id AS __dbsp_presence_file, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, file_1.id AS "definition.files.id", file_1.id AS "__dbsp_presence_definition.files" FROM uses LEFT JOIN files AS file ON uses."fileId" = file.id LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS file_1 ON definition."fileId" = file_1.id WHERE file_1.path = $1',
+				params: ['a'],
+			});
+		});
+
 		it('keeps a manual join alias ahead of the relation of an include', () => {
 			const tables = schema({
 				files: { id: { type: 'integer', primaryKey: true } },
@@ -808,8 +829,13 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 
 		describe('on a table that references itself', () => {
 			const tree = schema({
+				teams: {
+					id: { type: 'integer', primaryKey: true },
+					mentorId: ref('employees', { as: 'mentor', inverse: 'mentored' }),
+				},
 				employees: {
 					id: { type: 'integer', primaryKey: true },
+					teamId: ref('teams', { as: 'team', inverse: 'members' }),
 					managerId: ref('employees', {
 						nullable: true,
 						roles: { parent: 'manager', children: 'reports' },
@@ -938,6 +964,57 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				});
 			});
 
+			it('reads a typed path in another branch, past a source that does not join the relation', () => {
+				const mentor = { relation: 'mentor', ...left };
+				const { sql, params } = query()
+					.include('team', { ...left, include: [mentor] })
+					.include('manager', { ...left, include: [mentor] })
+					.include('employees', {
+						...left,
+						where: eq(staff.tables.employees.mentor.id, 5),
+					})
+					.dump();
+				expect({ sql, params }).toEqual({
+					sql: 'SELECT employees.id, team.id AS "team.id", team.id AS __dbsp_presence_team, mentor.id AS "team.mentor.id", mentor.id AS "__dbsp_presence_team.mentor", manager.id AS "manager.id", manager.id AS __dbsp_presence_manager, mentor_1.id AS "manager.mentor.id", mentor_1.id AS "__dbsp_presence_manager.mentor", employees_1.id AS "employees.id", employees_1.id AS __dbsp_presence_employees FROM employees LEFT JOIN teams AS team ON employees."teamId" = team.id LEFT JOIN employees AS mentor ON team."mentorId" = mentor.id LEFT JOIN employees AS manager ON employees."managerId" = manager.id LEFT JOIN employees AS mentor_1 ON manager."mentorId" = mentor_1.id LEFT JOIN employees AS employees_1 ON employees."selfId" = employees_1.id WHERE mentor_1.id = $1',
+					params: [5],
+				});
+			});
+
+			it('reads a typed path from the filtered include to its own child', () => {
+				const mentor = { relation: 'mentor', ...left };
+				const team = { ...left, include: [mentor] };
+				const { sql, params } = query()
+					.include('mentor', {
+						...left,
+						include: [{ relation: 'team', ...team }],
+					})
+					.include('team', {
+						...team,
+						where: eq(staff.tables.teams.mentor.id, 5),
+					})
+					.dump();
+				expect({ sql, params }).toEqual({
+					sql: 'SELECT employees.id, mentor.id AS "mentor.id", mentor.id AS __dbsp_presence_mentor, team.id AS "mentor.team.id", team.id AS "__dbsp_presence_mentor.team", mentor_1.id AS "mentor.team.mentor.id", mentor_1.id AS "__dbsp_presence_mentor.team.mentor", team_1.id AS "team.id", team_1.id AS __dbsp_presence_team, mentor_2.id AS "team.mentor.id", mentor_2.id AS "__dbsp_presence_team.mentor" FROM employees LEFT JOIN employees AS mentor ON employees."mentorId" = mentor.id LEFT JOIN teams AS team ON mentor."teamId" = team.id LEFT JOIN employees AS mentor_1 ON team."mentorId" = mentor_1.id LEFT JOIN teams AS team_1 ON employees."teamId" = team_1.id LEFT JOIN employees AS mentor_2 ON team_1."mentorId" = mentor_2.id WHERE mentor_2.id = $1',
+					params: [5],
+				});
+			});
+
+			it('reads a typed path in the first of two other branches', () => {
+				const mentor = { relation: 'mentor', ...left };
+				const { sql, params } = query()
+					.include('manager', { ...left, include: [mentor] })
+					.include('employees', { ...left, include: [mentor] })
+					.include('team', {
+						...left,
+						where: eq(staff.tables.employees.mentor.id, 5),
+					})
+					.dump();
+				expect({ sql, params }).toEqual({
+					sql: 'SELECT employees.id, manager.id AS "manager.id", manager.id AS __dbsp_presence_manager, mentor.id AS "manager.mentor.id", mentor.id AS "__dbsp_presence_manager.mentor", employees_1.id AS "employees.id", employees_1.id AS __dbsp_presence_employees, mentor_1.id AS "employees.mentor.id", mentor_1.id AS "__dbsp_presence_employees.mentor", team.id AS "team.id", team.id AS __dbsp_presence_team FROM employees LEFT JOIN employees AS manager ON employees."managerId" = manager.id LEFT JOIN employees AS mentor ON manager."mentorId" = mentor.id LEFT JOIN employees AS employees_1 ON employees."selfId" = employees_1.id LEFT JOIN employees AS mentor_1 ON employees_1."mentorId" = mentor_1.id LEFT JOIN teams AS team ON employees."teamId" = team.id WHERE mentor.id = $1',
+					params: [5],
+				});
+			});
+
 			it('resolves a sibling written in a later call', () => {
 				const { sql, params } = query()
 					.include('manager', {
@@ -978,10 +1055,14 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				});
 			});
 
-			it.each(['employees', 'mentor'] as const)(
-				'keeps the root ahead of an include with its name, in a filter of %s',
-				(filtered) => {
-					const where = { where: eq('employees.id', 5) };
+			it.each([
+				['employees', 'text', eq('employees.id', 5)],
+				['mentor', 'text', eq('employees.id', 5)],
+				['mentor', 'a typed path', eq(staff.tables.employees.employees.id, 5)],
+			] as const)(
+				'keeps the root ahead of an include with its name, in a filter of %s written as %s',
+				(filtered, _form, predicate) => {
+					const where = { where: predicate };
 					const { sql, params } = query()
 						.include('employees', {
 							...left,
