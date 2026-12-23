@@ -1510,8 +1510,10 @@ describe('NQL read hook lifecycle', () => {
 			return { rows: [] as T[], rowCount: 1 };
 		};
 		const failure = new Error('hook failed after its edit');
+		const received: unknown[] = [];
 		const hooks = createHookManager().beforeMutation((ctx) => {
 			const data = ctx.data as { profile: { value: unknown } };
+			received.push({ ...data.profile });
 			data.profile.value = false;
 			throw failure;
 		});
@@ -1530,7 +1532,11 @@ describe('NQL read hook lifecycle', () => {
 			{ kind: 'comparison', field: 'active', operator: 'eq', value: true },
 		]);
 		expect(profile).toEqual(eq('active', true));
-		// The hook reached its edit: its own error stopped it, once.
+		// The hook received the document and reached its edit: its own error
+		// stopped it, once.
+		expect(received).toEqual([
+			{ kind: 'comparison', field: 'active', operator: 'eq', value: true },
+		]);
 		expect(onHookError.mock.calls.map(([error]) => error)).toEqual([failure]);
 	});
 

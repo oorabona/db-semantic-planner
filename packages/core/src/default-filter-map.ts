@@ -25,8 +25,8 @@ export function getDefaultFilter(
 
 /**
  * The occurrences builders added to a root WHERE, each with the filter it
- * copies. Copies of this module loaded in one process share it: an intent one
- * of them built may be planned by another.
+ * copies. Copies of this module that run on the same `globalThis` share it: an
+ * intent one of them built may be planned by another.
  */
 const INJECTED_FILTERS = Symbol.for('@dbsp/core/injected-default-filters:v1');
 const registryHost = globalThis as typeof globalThis & {

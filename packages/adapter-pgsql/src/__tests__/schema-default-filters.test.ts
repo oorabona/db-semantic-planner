@@ -420,29 +420,44 @@ it('applies the default filter beside an authored occurrence of the same object 
 
 it('recognises a filter injected by another loaded copy of core (#1514)', async () => {
 	const shared = eq('id', 7);
-	const db = schema(definition, undefined, {
-		defaultFilters: { posts: shared },
-	});
-	const built = createOrm({
-		schema: db,
-		adapter: createPgCompileOnlyAdapter({ model: db.model }),
-	})
-		.select('posts')
-		.columns(['title'])
-		.plan().intent;
+	const load = async () => {
+		const core = await import('@dbsp/core');
+		const pgsql = await import('../pgsql-adapter.js');
+		const db = core.schema(definition, undefined, {
+			defaultFilters: { posts: shared },
+		});
+		const adapter = pgsql.createPgCompileOnlyAdapter({ model: db.model });
+		return {
+			plan: core.plan,
+			built: core
+				.createOrm({ schema: db, adapter })
+				.select('posts')
+				.columns(['title'])
+				.plan().intent,
+			compile: (intent: Parameters<typeof plan>[0], filter: WhereIntent) => {
+				const { sql, parameters } = adapter.compile(
+					core.plan(intent, db.model, { defaultFilters: { posts: filter } }),
+					{ model: db.model },
+				);
+				return { sql, parameters };
+			},
+		};
+	};
+	const first = await load();
 	vi.resetModules();
-	const otherCore = await import('@dbsp/core');
-	const otherAdapter = await import('../pgsql-adapter.js');
-	expect(otherCore.plan).not.toBe(plan);
-	const { sql, parameters } = otherAdapter
-		.createPgCompileOnlyAdapter({ model: db.model })
-		.compile(
-			otherCore.plan(built, db.model, { defaultFilters: { posts: shared } }),
-			{ model: db.model },
-		);
-	expect({ sql, parameters }).toEqual({
+	const second = await load();
+	expect(second.plan).not.toBe(first.plan);
+
+	const once = {
 		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1',
 		parameters: [7],
+	};
+	expect(second.compile(first.built, shared)).toEqual(once);
+	expect(first.compile(second.built, shared)).toEqual(once);
+	// The other copy's occurrence still counts only for the filter it copies.
+	expect(second.compile(first.built, eq('id', 8))).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts.id = $2',
+		parameters: [8, 7],
 	});
 });
 
