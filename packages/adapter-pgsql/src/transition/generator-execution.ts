@@ -40,6 +40,7 @@ import {
 import {
 	comparePgDeclaredAdoptionSchema,
 	modelForDeclaredAdoption,
+	type PgAdoptionCatalogRead,
 } from '../ddl/live-diff.js';
 import { pgDeclaredSequenceAdoptionDeclaration } from '../ddl/managed-step-manifest.js';
 import { readPgIndexInventory } from '../introspection.js';
@@ -212,6 +213,7 @@ async function adoptionShapeMatches(
 	schema: string,
 	shape: TableIR,
 	dbCasing: DbCasing,
+	catalogRead?: PgAdoptionCatalogRead,
 ): Promise<boolean> {
 	const diff = await comparePgDeclaredAdoptionSchema({
 		executor: executor as Pool | PoolClient,
@@ -219,6 +221,7 @@ async function adoptionShapeMatches(
 		schema,
 		// The recorded shape is the declared (logical) table: the plan's casing names it physically.
 		dbCasing,
+		...(catalogRead === undefined ? {} : { catalogRead }),
 	});
 	// The comparison is scoped to this one declared table: any change is a mismatch, whatever its physical name.
 	return diff.changes.length === 0;
@@ -543,10 +546,14 @@ export async function executeGeneratorPlan(input: {
 	 * Converge supplies its lock-holding canonical comparison here.  The
 	 * callback receives both the preflight executor and the executor inside the
 	 * admitted outcome transaction, so adoption never escapes that session.
+	 * `catalogRead` is given only while the steps are checked together, before
+	 * any claim opens. Without it a table comparison must read the catalogue
+	 * again.
 	 */
 	readonly verifyDeclaredAdoptionShape?: (
 		executor: TransitionJournalQueryable,
 		step: NormalizedManagedStep,
+		catalogRead?: PgAdoptionCatalogRead,
 	) => Promise<boolean>;
 	/**
 	 * Converge's transactional index operations. When present, an index
@@ -1228,6 +1235,12 @@ export async function executeGeneratorPlan(input: {
 		await input.recordAttempt(executionId);
 		const steps = managedSteps(manifest);
 		const adoptionPool = isPoolQueryable(input.pool) ? input.pool : undefined;
+		// One catalogue read serves every table compared in this pass; a sequence
+		// keeps its own query. Each table step that is reached reads the catalogue
+		// again before opening a claim, and an opened claim compares the shape once
+		// more before it adopts. A change made after the shared read can therefore
+		// be refused at that step, when earlier steps may already have committed.
+		const preflightCatalogRead: PgAdoptionCatalogRead = {};
 		for (const step of steps) {
 			if (step.lifecycle?.kind === 'adoption-refused')
 				return {
@@ -1282,13 +1295,18 @@ export async function executeGeneratorPlan(input: {
 				expectedCatalogueIdentity: step.expectedCatalogueIdentity,
 				shapeMatches: (executor) =>
 					input.verifyDeclaredAdoptionShape
-						? input.verifyDeclaredAdoptionShape(executor, step)
+						? input.verifyDeclaredAdoptionShape(
+								executor,
+								step,
+								preflightCatalogRead,
+							)
 						: lifecycle.kind === 'adoption'
 							? adoptionShapeMatches(
 									executor,
 									input.schema,
 									lifecycle.shape,
 									input.dbCasing ?? 'preserve',
+									preflightCatalogRead,
 								)
 							: Promise.resolve(false),
 			});

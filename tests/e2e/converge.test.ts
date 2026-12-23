@@ -27,9 +27,11 @@ import {
 import {
 	appendPgLedgerClaim,
 	comparePgDatabaseSchema,
+	comparePgDeclaredAdoptionSchema,
 	executeGeneratorPlan,
 	lockPgJournalRun,
 	migratePgInternal,
+	modelForDeclaredAdoption,
 	PgMigrateRefusalError,
 	planPgTransitionRun,
 	provePgIndexDefinition,
@@ -7878,6 +7880,240 @@ describe('PostgreSQL schema migration', () => {
 				applied: [],
 			},
 		);
+	});
+
+	it('reads the catalogue once for all pre-claim adoption checks and twice more per table', async () => {
+		const pool = await getTestPool();
+		const names = ['read_once_a', 'read_once_b', 'read_once_c'];
+		for (const name of names)
+			await pool.query(
+				`CREATE TABLE "${schema}"."${name}" ("id" integer PRIMARY KEY, "nickname" varchar)`,
+			);
+		const original = pg.Client.prototype.query;
+		const inventoryReads: { text: string; values: unknown[] }[] = [];
+		const query = vi
+			.spyOn(pg.Client.prototype, 'query')
+			.mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+				const text =
+					typeof args[0] === 'string'
+						? args[0]
+						: (args[0] as { text?: string } | undefined)?.text;
+				if (text?.includes('partition_lookup_columns') === true)
+					inventoryReads.push({
+						text,
+						values: (args[1] as unknown[] | undefined) ?? [],
+					});
+				return Reflect.apply(original, this, args);
+			} as typeof original);
+		try {
+			await expect(
+				migratePgInternal(
+					pool,
+					model(names.map((name) => ({ ...table(name), adopt: true }))),
+					{ schema },
+				),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_table', 'adopt_table', 'adopt_table'],
+			});
+		} finally {
+			query.mockRestore();
+		}
+		// One to plan, one before the first claim, then two for each table.
+		expect(inventoryReads).toHaveLength(8);
+
+		// Whether an index backs a constraint is decided from one constraint scan.
+		const explained = await pool.query(
+			`EXPLAIN (ANALYZE, FORMAT JSON) ${inventoryReads[0]!.text}`,
+			inventoryReads[0]!.values,
+		);
+		type PlanNode = {
+			readonly 'Relation Name'?: string;
+			readonly Alias?: string;
+			readonly 'Actual Loops': number;
+			readonly Plans?: readonly PlanNode[];
+		};
+		const constraintScans: number[] = [];
+		const visit = (node: PlanNode): void => {
+			if (
+				node['Relation Name'] === 'pg_constraint' &&
+				/^k(_\d+)?$/.test(node.Alias ?? '')
+			)
+				constraintScans.push(node['Actual Loops']);
+			for (const child of node.Plans ?? []) visit(child);
+		};
+		visit(explained.rows[0]['QUERY PLAN'][0].Plan);
+		expect(constraintScans).toEqual([1]);
+	});
+
+	it.each([
+		[
+			'table',
+			'late_drift_b',
+			(target: string) =>
+				`ALTER TABLE "${target}"."late_drift_b" ADD COLUMN "extra" integer`,
+		],
+		[
+			'sequence',
+			'late_drift_sequence',
+			(target: string) =>
+				`ALTER SEQUENCE "${target}"."late_drift_sequence" INCREMENT BY 7`,
+		],
+	] as const)(
+		'adopts nothing when a later %s changes after planning',
+		async (_kind, changed, change) => {
+			const target = `converge_late_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+			const pool = await getTestPool();
+			await createSchema(target);
+			const original = pg.Client.prototype.query;
+			let executionStarts = 0;
+			let query: { mockRestore(): void } | undefined;
+			try {
+				for (const name of ['late_drift_a', 'late_drift_b'])
+					await pool.query(
+						`CREATE TABLE "${target}"."${name}" ("id" integer PRIMARY KEY, "nickname" varchar)`,
+					);
+				await pool.query(`CREATE SEQUENCE "${target}"."late_drift_sequence"`);
+				query = vi
+					.spyOn(pg.Client.prototype, 'query')
+					.mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+						// Planning reads the database name once; the second read starts execution.
+						if (
+							args[0] === 'SELECT current_database() AS database_id' &&
+							++executionStarts === 2
+						)
+							return pool
+								.query(change(target))
+								.then(() => Reflect.apply(original, this, args));
+						return Reflect.apply(original, this, args);
+					} as typeof original);
+				await expect(
+					migratePg(
+						pool,
+						{
+							physical: createPgPhysicalModel({
+								mode: 'logical',
+								model: model(
+									[table('late_drift_a'), table('late_drift_b')],
+									[{ name: 'late_drift_sequence' }],
+								),
+								schema: target,
+							}),
+						},
+						{ initialize: 'adopt-existing' },
+					),
+				).rejects.toMatchObject({
+					refusal: 'adoption-refused',
+					message: expect.stringContaining(changed),
+				});
+				expect(executionStarts).toBe(2);
+				query.mockRestore();
+				query = undefined;
+				await expect(
+					pool.query(
+						`SELECT count(*)::int AS count FROM "${target}"."dbsp_ledger_event" WHERE event_kind IN ('adopt-intent', 'adopt')`,
+					),
+				).resolves.toMatchObject({ rows: [{ count: 0 }] });
+			} finally {
+				query?.mockRestore();
+				await dropSchema(target);
+			}
+		},
+	);
+
+	it('finds the same adoption differences from a shared catalogue read', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${schema}"."shared_parent" (
+				"id" integer PRIMARY KEY, "nickname" varchar DEFAULT 'none',
+				CONSTRAINT "shared_parent_id_check" CHECK ("id" > 0)
+			);
+			CREATE TABLE "${schema}"."shared_child" (
+				"id" integer PRIMARY KEY,
+				"parent_id" integer NOT NULL REFERENCES "${schema}"."shared_parent"("id")
+			);
+			CREATE INDEX "shared_child_parent_partial"
+				ON "${schema}"."shared_child" ("parent_id") WHERE "parent_id" > 0;
+			CREATE TABLE "${schema}"."shared_drift" ("id" integer PRIMARY KEY)`);
+		const tables: readonly TableIR[] = [
+			{
+				...table('shared_parent'),
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{
+						name: 'nickname',
+						type: 'string',
+						nullable: true,
+						default: 'none',
+					},
+				],
+				checkConstraints: [
+					{ name: 'shared_parent_id_check', expression: '"id" > 0' },
+				],
+			},
+			{
+				...table('shared_child', false),
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{ name: 'parent_id', type: 'integer', nullable: false },
+				],
+				foreignKeys: [
+					{
+						columns: ['parent_id'],
+						references: { table: 'shared_parent', columns: ['id'] },
+					},
+				],
+				indexes: [
+					{
+						name: 'shared_child_parent_partial',
+						columns: ['parent_id'],
+						where: '"parent_id" > 0',
+					},
+				],
+			},
+			table('shared_drift'),
+		];
+		const client = await pool.connect();
+		try {
+			const compare = async (
+				declared: TableIR,
+				catalogRead?: Parameters<
+					typeof comparePgDeclaredAdoptionSchema
+				>[0]['catalogRead'],
+			) =>
+				(
+					await comparePgDeclaredAdoptionSchema({
+						executor: client,
+						model: modelForDeclaredAdoption(declared),
+						schema,
+						dbCasing: 'preserve',
+						...(catalogRead === undefined ? {} : { catalogRead }),
+					})
+				).changes;
+			const separate = new Map<string, unknown>();
+			for (const declared of tables)
+				separate.set(declared.name, await compare(declared));
+			expect(separate.get('shared_parent')).toEqual([]);
+			expect(separate.get('shared_child')).toEqual([]);
+			expect(separate.get('shared_drift')).toMatchObject([
+				{
+					kind: 'add_column',
+					table: 'shared_drift',
+					column: 'nickname',
+					destructive: false,
+				},
+			]);
+			for (const order of [tables, [...tables].reverse()]) {
+				const catalogRead = {};
+				// Twice, so a comparison that altered the shared read would show.
+				for (const declared of [...order, ...order])
+					expect(await compare(declared, catalogRead), declared.name).toEqual(
+						separate.get(declared.name),
+					);
+			}
+		} finally {
+			client.release();
+		}
 	});
 
 	it('refuses a dropped and recreated managed declared adoption during planning', async () => {
