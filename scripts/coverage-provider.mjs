@@ -1,0 +1,41 @@
+/**
+ * Vitest coverage provider that keeps the raw V8 profile of one test run.
+ *
+ * Load it from the command line, so an ordinary test run never sees it:
+ *   pnpm test:unit --coverage --coverage.provider=custom \
+ *     --coverage.customProviderModule="$PWD/scripts/coverage-provider.mjs"
+ *
+ * Each Vitest root writes coverage/profiles/<package>, and the E2E suite
+ * coverage/profiles/e2e. scripts/coverage-merge.mjs merges them.
+ */
+import { basename, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { MonocartCoverageProvider, default as monocart } from '@oorabona/vitest-monocart-coverage';
+
+const repository = fileURLToPath(new URL('..', import.meta.url));
+const measured = /^packages\/(types|nql|core|adapter-pgsql)\/(src|dist)\/.+\.[jt]s$/;
+
+class RawProfileProvider extends MonocartCoverageProvider {
+	async initialize(ctx) {
+		const run = relative(repository, ctx.config.root) === '' ? 'e2e' : basename(ctx.config.root);
+		const profile = resolve(repository, 'coverage/profiles', run);
+		const { coverage } = ctx.config;
+		coverage.reportsDirectory = resolve(repository, 'coverage/vitest', run);
+		coverage.customOptions = {
+			outputDir: profile,
+			reports: ['raw'],
+			lcov: false,
+			sourceFilter: () => true,
+			logging: 'error',
+		};
+		await super.initialize(ctx);
+	}
+
+	// Vitest's globs are relative to each package root, and a package's tests
+	// also execute its siblings: one repository-wide rule covers every run.
+	isIncluded(filename) {
+		return measured.test(relative(repository, filename).split(sep).join('/'));
+	}
+}
+
+export default { ...monocart, getProvider: () => new RawProfileProvider() };

@@ -323,6 +323,12 @@ E2E tests use [Testcontainers](https://testcontainers.com/) to spin up a real Po
 export TESTCONTAINERS_RYUK_DISABLED=true
 ```
 
+### Coverage check
+
+The `e2e` CI job merges the coverage of the unit and E2E runs for `types`, `nql`, `core` and `adapter-pgsql`, and prints one row per package in the job summary. It fails when a package's line or branch fraction is below `.github/coverage/monocart-baseline.json` on `main`. Add tests for the lines your change leaves uncovered.
+
+To raise the baseline, copy `measured.json` from the job's `coverage-measured` artifact over that file. A pull request that lowers it fails; a maintainer who accepts a loss, for example after deleting well-covered code, commits the new counts and merges past the check.
+
 ### What tests to write
 
 | Change type | Required tests |

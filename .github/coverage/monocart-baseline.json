@@ -1,0 +1,42 @@
+{
+	"types": {
+		"lines": {
+			"covered": 3844,
+			"total": 3973
+		},
+		"branches": {
+			"covered": 847,
+			"total": 899
+		}
+	},
+	"nql": {
+		"lines": {
+			"covered": 9509,
+			"total": 10087
+		},
+		"branches": {
+			"covered": 2841,
+			"total": 3909
+		}
+	},
+	"core": {
+		"lines": {
+			"covered": 43528,
+			"total": 45914
+		},
+		"branches": {
+			"covered": 12462,
+			"total": 13137
+		}
+	},
+	"adapter-pgsql": {
+		"lines": {
+			"covered": 90632,
+			"total": 99816
+		},
+		"branches": {
+			"covered": 24415,
+			"total": 29195
+		}
+	}
+}
