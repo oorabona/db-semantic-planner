@@ -324,7 +324,7 @@ type OrmRelationRef<
 			Readonly<
 				Omit<
 					RowToColumnRefs<Target, DB[Target], InputFor<DB, Inputs, Target>>,
-					'_type' | '*'
+					'*'
 				>
 			>
 		>

@@ -28,17 +28,20 @@ import {
 	none,
 	notExists,
 	param,
+	raw,
 	rawExists,
 	ref,
+	resetLogger,
 	rowNumber,
 	SubqueryExpression,
 	schema,
+	setLogger,
 	some,
 	star,
 	subquery,
 	wSum,
 } from '@dbsp/core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
 const fileDb = schema({
@@ -3119,4 +3122,105 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			expect(decided(build)).toEqual({ warnings: [], decisions });
 		},
 	);
+});
+
+describe('a column named like a member of the table reference (#1703, #1707)', () => {
+	type Any = any;
+	const db = schema({
+		departments: {
+			id: { type: 'integer', primaryKey: true },
+			toString: 'text',
+			constructor: 'text',
+			_type: 'text',
+		},
+		employees: {
+			id: { type: 'integer', primaryKey: true },
+			department_id: ref('departments', {
+				as: 'department',
+				inverse: { name: 'staff', many: true },
+			}),
+			toString: 'text',
+			constructor: 'text',
+			_type: 'text',
+		},
+	} as Any) as Any;
+	const orm = createOrm({
+		schema: db,
+		adapter: createPgCompileOnlyAdapter({ model: db.model }),
+	}) as Any;
+	const { departments, employees } = orm.tables;
+
+	it.each([
+		['toString', '"toString"'],
+		['constructor', 'constructor'],
+		['_type', '_type'],
+	])('compiles %s from a table, a relation and a callback', (name, sql) => {
+		const read = (root: string, condition: Any) => {
+			const dump = orm.select(root).where(condition).dump();
+			return [dump.sql, dump.params];
+		};
+		const related = `SELECT employees.* FROM employees WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_0 WHERE employees.department_id = departments_exists_0.id AND departments_exists_0.${sql} = $1)`;
+		expect([
+			read('departments', eq(departments[name], 'x')),
+			read('departments', eq(db.tables.departments[name], 'x')),
+			read('employees', eq(employees.department[name], 'x')),
+			read(
+				'departments',
+				some(departments.staff, (e: Any) => {
+					expect(Object.keys(e)).toContain(name);
+					return eq(e[name], 'x');
+				}),
+			),
+		]).toStrictEqual([
+			[
+				`SELECT departments.* FROM departments WHERE departments.${sql} = $1`,
+				['x'],
+			],
+			[
+				`SELECT departments.* FROM departments WHERE departments.${sql} = $1`,
+				['x'],
+			],
+			[related, ['x']],
+			[
+				`SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND employees_exists_0.${sql} = $1)`,
+				['x'],
+			],
+		]);
+	});
+
+	it('keeps the columns of two schemas with the same table name apart', () => {
+		const columns = ['city', 'floor'].map((column) => {
+			const own = schema({
+				sites: { id: { type: 'integer', primaryKey: true }, [column]: 'text' },
+			}) as Any;
+			const view = createOrm({
+				schema: own,
+				adapter: createPgCompileOnlyAdapter({ model: own.model }),
+			}) as Any;
+			return Object.keys(view.tables.sites).filter((key) =>
+				['city', 'floor'].includes(key),
+			);
+		});
+		expect(columns).toEqual([['city'], ['floor']]);
+	});
+
+	it('still warns for raw SQL when suppressDxWarnings is set', () => {
+		const warn = vi.fn();
+		setLogger({ warn });
+		try {
+			createOrm({
+				schema: db,
+				adapter: createPgCompileOnlyAdapter({ model: db.model }),
+				suppressDxWarnings: true,
+			})
+				.select('departments')
+				.columns([raw('now()', 'at')])
+				.dump();
+		} finally {
+			resetLogger();
+		}
+		expect(warn.mock.calls).toEqual([
+			['[adapter-pgsql] ⚠️ Raw SQL expression used: now()'],
+		]);
+	});
 });
