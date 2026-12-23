@@ -613,6 +613,9 @@ export function resolveReportIncludes(
 			.filter((d) => d.type === 'include-strategy')
 			.map((d) => [d.context.intentPath, d]),
 	);
+	/** The source of each joined include range, and the relations joined from it. */
+	const includeSources = new Map<string, ResolvedRange>();
+	const joinedRelations = new Map<string, Map<string, ResolvedRange>>();
 	const predicates = new Map<
 		string,
 		{
@@ -824,6 +827,14 @@ export function resolveReportIncludes(
 					target: targetRange,
 					output: outputRange,
 				});
+			if (strategy === 'join') {
+				includeSources.set(targetRange.id, sourceRange);
+				const joined =
+					joinedRelations.get(sourceRange.id) ??
+					new Map<string, ResolvedRange>();
+				joinedRelations.set(sourceRange.id, joined);
+				if (!joined.has(name)) joined.set(name, targetRange);
+			}
 			if (include.where)
 				predicates.set(intentPath, {
 					where: include.where,
@@ -916,36 +927,39 @@ export function resolveReportIncludes(
 	const aliasState = {
 		count: joins.length + new Set(includeRanges.map((range) => range.id)).size,
 	};
-	type DeclaredName = readonly [string, ResolvedRange];
-	const authoredNames = [rootRange, ...joins.map((j) => j.range)].map(
-		(range): DeclaredName => [range.alias, range],
-	);
-	// The first declaration of a name wins: an authored alias, the include's own
-	// key, then a join include of its level, then of each enclosing one. The key
-	// is the table name in `include('files')`, which names only that include: in
-	// another one, `files` is that include's own table.
-	const declaredNames = (
-		node: ResolvedIncludeNode,
-		relationNames: readonly DeclaredName[],
-	) =>
-		new Map(
-			[
-				...authoredNames,
-				[node.publicKey, node.targetRange] as const,
-				...relationNames,
-			].reverse(),
-		);
+	/**
+	 * The join include that a qualifier declares for a predicate of `node`, when
+	 * it matches the alias of an include: aliases are generated, so that include
+	 * may only share the name. The include's own key comes first, then the
+	 * relations joined from its source, then from each enclosing source. A typed
+	 * path reads the relation of the table it starts at, outermost first. An
+	 * authored alias (the root, a manual join) keeps its range.
+	 */
+	const declaredInclude =
+		(node: ResolvedIncludeNode) =>
+		(
+			qualifier: string,
+			matched: ResolvedRange,
+			fromTable: string | undefined,
+		): ResolvedRange | undefined => {
+			if (!includeSources.has(matched.id)) return undefined;
+			const sources: ResolvedRange[] = [];
+			for (
+				let source: ResolvedRange | undefined = node.sourceRange;
+				source;
+				source = includeSources.get(source.id)
+			)
+				if (joinedRelations.get(source.id)?.has(qualifier))
+					sources.push(source);
+			const typed = sources.filter((r) => r.table === fromTable).pop();
+			if (!typed && qualifier === node.publicKey) return node.targetRange;
+			const source = typed ?? sources[0];
+			return source && joinedRelations.get(source.id)?.get(qualifier);
+		};
 	const resolvePredicates = (
 		nodes: readonly ResolvedIncludeNode[],
-		enclosingNames: readonly DeclaredName[] = [],
-	): ResolvedIncludeNode[] => {
-		const relationNames = [
-			...nodes
-				.filter((node) => node.strategy === 'join')
-				.map((node): DeclaredName => [node.relationName, node.targetRange]),
-			...enclosingNames,
-		];
-		return nodes.map((node) => {
+	): ResolvedIncludeNode[] =>
+		nodes.map((node) => {
 			const predicate = predicates.get(node.intentPath);
 			const recursiveRanges = node.recursiveRanges;
 			const anchorDefaultFilter =
@@ -997,7 +1011,7 @@ export function resolveReportIncludes(
 							[],
 							{
 								include: true,
-								includeNames: declaredNames(node, relationNames),
+								declaredInclude: declaredInclude(node),
 								defaultFilters: options.defaultFilters,
 								outerQualifiers: predicate.qualifiers,
 								aliasState,
@@ -1008,10 +1022,9 @@ export function resolveReportIncludes(
 						outerRange: node.sourceRange,
 					},
 				}),
-				children: resolvePredicates(node.children, relationNames),
+				children: resolvePredicates(node.children),
 			};
 		});
-	};
 	const includes = resolvePredicates(allocatedIncludes);
 	let where = resolveConditionContext(
 		intent.where,
