@@ -203,7 +203,7 @@ describe('negated IN keeps the comparison when the outer key can be NULL (#1562,
 			CREATE TABLE ${SCHEMA}.owners (id integer UNIQUE);
 			CREATE TABLE ${SCHEMA}.pets (id integer PRIMARY KEY, owner_id integer NOT NULL REFERENCES ${SCHEMA}.owners(id));
 			INSERT INTO ${SCHEMA}.owners VALUES (NULL), (1), (2);
-			INSERT INTO ${SCHEMA}.pets VALUES (1, 1);
+			INSERT INTO ${SCHEMA}.pets VALUES (10, 1);
 		`);
 	});
 
@@ -267,7 +267,7 @@ describe('negated IN keeps the comparison when the outer key can be NULL (#1562,
 				.where(not(inSubquery('id', none)))
 				.all(),
 		).resolves.toEqual([{ id: 1 }, { id: 2 }, { id: null }]);
-		const one = subquery('pets').select('ownerId').where(eq('id', 1));
+		const one = subquery('pets').select('ownerId').where(eq('id', 10));
 		await expect(
 			read()
 				.where(not(inSubquery('id', one)))
