@@ -10,7 +10,7 @@
 
 /**
  * Category of a DX warning, used internally by {@link emitWarning} to decide
- * env/per-instance suppression (#159). The category is NEVER passed to the
+ * environment and per-call suppression (#159). The category is NEVER passed to the
  * logger sink (see {@link Logger.warn}) — it only drives the suppression
  * decision inside `emitWarning`.
  *
