@@ -647,7 +647,7 @@ async function queryAllCatalogs(
 				[schema],
 			),
 		() =>
-			// 2. Primary keys. PostgreSQL makes a constraint name unique per table only.
+			// 2. Primary keys. A foreign key on another table can reuse a primary key's name.
 			pool.query<RawPrimaryKey>(
 				`SELECT tc.table_name, kcu.column_name
 			 FROM information_schema.table_constraints tc
