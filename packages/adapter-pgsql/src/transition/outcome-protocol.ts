@@ -1029,9 +1029,11 @@ export interface PgOutcomeTransactionalRequest extends PgOutcomeClaimRequest {
 	/** Core has already opened the segment transaction; never nest BEGIN. */
 	readonly transactionOpen?: boolean;
 	/**
-	 * Interpret every statement of the bundle, and its read-back, under these
-	 * values: an event trigger fired by an earlier statement may have changed
-	 * the session's. They last until the transaction ends.
+	 * Put these values back before sending each statement of the bundle and
+	 * before its read-back: an event trigger fired by an earlier statement may
+	 * have changed the session's. They last until the transaction ends. A
+	 * trigger the statement itself fires at `ddl_command_start` still runs
+	 * after they are put back and before PostgreSQL interprets the statement.
 	 */
 	readonly generatedDdlSettings?: PgGeneratedDdlSettings;
 	/**

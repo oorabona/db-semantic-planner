@@ -16,7 +16,7 @@ export type PgGeneratedDdlSettings = Readonly<
 	Record<(typeof GENERATED_DDL_SETTINGS)[number], string>
 >;
 
-/** Read the configured values before any DDL of the call can change them. */
+/** Read the values the executing connection has now. */
 export async function readPgGeneratedDdlSettings(
 	executor: TransitionJournalQueryable,
 ): Promise<PgGeneratedDdlSettings> {

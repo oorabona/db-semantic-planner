@@ -2806,7 +2806,7 @@ export async function convergePgPhysical(
 			);
 		locked = true;
 		lockedConvergeClients.add(client);
-		// Read before any DDL of the call: an event trigger can change them.
+		// Read before this client sends any DDL: an event trigger can change them.
 		const generatedDdlSettings = await readPgGeneratedDdlSettings(client);
 		try {
 			await ensurePgLedgerStorageVersion(client);

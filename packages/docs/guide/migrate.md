@@ -186,11 +186,13 @@ The tables a call creates and every change on them commit in one transaction: if
 none of them remains and the next call starts again from absent tables. A sequence created by the
 same call commits on its own and can remain after a failure.
 
-Converge reads the connection's `TimeZone`, `DateStyle`, `IntervalStyle` and `search_path` before it
-runs any DDL, and puts them back, for the current transaction, before each statement that creates a
-declared object. If an event trigger changes one of them after an earlier statement, a later default
-such as `'2026-03-01 02:00:00'` is still interpreted with the values you configured. Converge does
-not put back any other setting a trigger changes.
+Converge reads `TimeZone`, `DateStyle`, `IntervalStyle` and `search_path` on the connection that
+changes your declared tables, before its first change, and puts them back, for the current
+transaction, before it sends each statement that creates a declared object. If an event trigger
+changes one of them after an earlier statement, a later default such as `'2026-03-01 02:00:00'` is
+still interpreted with the values you configured. A trigger that fires at the start of the statement
+itself (`ddl_command_start`) can still change how that statement is interpreted. Converge does not
+put back any other setting a trigger changes.
 
 ### Indexes and foreign keys on existing tables
 

@@ -1647,19 +1647,23 @@ async function assertTemporaryTablePrivilege(
 }
 
 /**
- * Stage the target's shape. Creating the scratch table can itself fire an event
- * trigger, so the declaration staged next is parsed under the values that were
- * in effect before it.
+ * Stage a declaration on a copy of the target's shape. Either statement can
+ * fire an event trigger that changes the session, so the values in effect
+ * before both are put back after each: the declaration is parsed, and then
+ * rendered by the caller's read, as the live object was.
  */
-async function createScratchTable(
+async function stageOnScratchTable(
 	session: GeneratedPostconditionSession,
 	scratchTable: string,
 	like: { readonly schema: string; readonly table: string },
+	declarationSql: string,
 ): Promise<void> {
 	const settings = await readPgGeneratedDdlSettings(session);
 	await session.query(
 		`CREATE TEMP TABLE ${quoteIdent(scratchTable, 'table')} (LIKE ${quoteIdent(like.schema, 'schema')}.${quoteIdent(like.table, 'table')} INCLUDING DEFAULTS INCLUDING IDENTITY)`,
 	);
+	await applyPgGeneratedDdlSettings(session, settings);
+	await session.query(declarationSql);
 	await applyPgGeneratedDdlSettings(session, settings);
 }
 
@@ -1672,14 +1676,16 @@ async function stageAuthoredDefaults(
 	if (expected.length === 0) return new Map();
 	const scratchTable = nextScratchName('table');
 	await assertTemporaryTablePrivilege(session);
-	await createScratchTable(session, scratchTable, target);
 	const staged = new Map<string, string>();
 	for (const column of expected) {
 		if (column.default === undefined)
 			throw replan('generated column postcondition is unsupported');
 		validateCheckExpression(column.default, 'generated column default');
 	}
-	await session.query(
+	await stageOnScratchTable(
+		session,
+		scratchTable,
+		target,
 		`ALTER TABLE ${quoteIdent(scratchTable, 'table')} ${expected
 			.map(
 				(column) =>
@@ -1986,8 +1992,7 @@ async function verifyIndexStructure(input: {
 				);
 			const staged = await (async () => {
 				await assertTemporaryTablePrivilege(session);
-				await createScratchTable(session, scratchTable, expected);
-				await session.query(scratchSql);
+				await stageOnScratchTable(session, scratchTable, expected, scratchSql);
 				return readScratchIndexProjection(session, scratchTable, scratchIndex);
 			})();
 			if (!sameIndexStructure(live, staged))
@@ -2099,8 +2104,10 @@ async function verifyCheckStructure(input: {
 			const scratchConstraint = nextScratchName('constraint');
 			const staged = await (async () => {
 				await assertTemporaryTablePrivilege(session);
-				await createScratchTable(session, scratchTable, input.target);
-				await session.query(
+				await stageOnScratchTable(
+					session,
+					scratchTable,
+					input.target,
 					`ALTER TABLE ${quoteIdent(scratchTable, 'table')} ADD CONSTRAINT ${quoteIdent(scratchConstraint, 'alias')} ${clause}`,
 				);
 				return readScratchCheckProjection(
