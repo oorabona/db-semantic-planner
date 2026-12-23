@@ -181,7 +181,7 @@ while (true) {
 
 Both cursors and both flags follow the query's order, whichever `direction` the page was read in. The query looks one row ahead in the direction it reads. On the other side, the flag is true whenever a `cursor` was given, so that page can turn out empty if its rows changed in the meantime.
 
-A page that read no row has no cursor, even when a flag is true. Rows that an `afterQuery` hook removes still count as read, so an emptied page keeps the cursor to the next one.
+A page that read no row has no cursor, even when a flag is true. Cursors and flags are computed before `afterQuery` hooks run, so a hook that removes rows does not change them.
 
 **Why prefer over offset pagination:**
 
