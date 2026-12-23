@@ -2293,6 +2293,248 @@ describe('PostgreSQL schema migration', () => {
 			}
 		});
 
+		/**
+		 * Runs `work` on a one-connection pool whose server fires an event trigger
+		 * that changes `setting` for the session, and returns the stored defaults.
+		 */
+		async function withSettingTrigger<T>(
+			input: {
+				readonly tag: 'CREATE TABLE' | 'ALTER TABLE';
+				readonly setting: string;
+				readonly value: string;
+				/** Fire for this object identity only; every tagged command otherwise. */
+				readonly only?: string;
+			},
+			work: (
+				sessionPool: pg.Pool,
+				installTrigger: () => Promise<void>,
+				storedDefaults: () => Promise<readonly unknown[]>,
+			) => Promise<T>,
+		): Promise<T> {
+			const event = `${schema}_setting_event`;
+			const handler = `public."${schema}_change_setting"`;
+			const sessionPool = new pg.Pool({
+				connectionString: removalUrl,
+				max: 1,
+				options: '-c TimeZone=UTC -c search_path=public',
+			});
+			try {
+				return await work(
+					sessionPool,
+					async () => {
+						await removalPool.query(`
+							CREATE FUNCTION ${handler}() RETURNS event_trigger
+							LANGUAGE plpgsql AS $$ BEGIN
+								IF ${
+									input.only === undefined
+										? 'true'
+										: `EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands() command WHERE command.object_identity = '${schema}.${input.only}')`
+								} THEN
+									PERFORM set_config('${input.setting}', '${input.value}', false);
+								END IF;
+							END $$;
+							CREATE EVENT TRIGGER "${event}" ON ddl_command_end
+							WHEN TAG IN ('${input.tag}') EXECUTE FUNCTION ${handler}();`);
+					},
+					async () =>
+						(
+							await sessionPool.query(
+								`SELECT relation.relname AS "table", attribute.attname AS "column",
+								        pg_get_expr(stored.adbin, stored.adrelid) AS "default"
+								   FROM pg_attrdef stored
+								   JOIN pg_class relation ON relation.oid = stored.adrelid
+								   JOIN pg_attribute attribute ON attribute.attrelid = stored.adrelid AND attribute.attnum = stored.adnum
+								  WHERE relation.relnamespace = $1::regnamespace AND relation.relname LIKE 'setting_%'
+								  ORDER BY 1, 2`,
+								[schema],
+							)
+						).rows,
+				);
+			} finally {
+				try {
+					await removalPool.query(`
+						DROP EVENT TRIGGER IF EXISTS "${event}";
+						DROP FUNCTION IF EXISTS ${handler}();`);
+				} finally {
+					await sessionPool.end();
+				}
+			}
+		}
+		const settingTable = (
+			name: string,
+			defaults: Readonly<Record<string, readonly [type: string, sql: string]>>,
+		): TableIR => ({
+			...table(name, false),
+			columns: [
+				{ name: 'id', type: 'integer', nullable: false },
+				...Object.entries(defaults).map(([column, [type, sql]]) => ({
+					name: column,
+					type,
+					nullable: true,
+					default: { sql },
+				})),
+			],
+		});
+
+		it.each([
+			{
+				setting: 'TimeZone',
+				value: 'Pacific/Honolulu',
+				type: 'timestamp',
+				authored: "TIMESTAMPTZ '2026-03-01 02:00:00'",
+				stored: "'2026-03-01 02:00:00+00'::timestamp with time zone",
+			},
+			{
+				setting: 'DateStyle',
+				value: 'ISO, DMY',
+				type: 'date',
+				authored: "DATE '02/03/2026'",
+				stored: "'2026-02-03'::date",
+			},
+			{
+				setting: 'IntervalStyle',
+				value: 'sql_standard',
+				type: 'interval',
+				authored: "INTERVAL '-1 day 02:00:00'",
+				stored: "'-1 days +02:00:00'::interval",
+			},
+			{
+				setting: 'search_path',
+				value: `${schema}_alternate, public`,
+				type: 'integer',
+				authored: 'setting_pick()',
+				stored: 'setting_pick()',
+			},
+		])(
+			'interprets a later default of an atomic creation under the configured $setting (#1612)',
+			async ({ setting, value, type, authored, stored }) => {
+				const first = `setting_a_${setting.toLowerCase()}`;
+				const second = `setting_b_${setting.toLowerCase()}`;
+				const alternate = `"${schema}_alternate"`;
+				await removalPool.query(`
+				CREATE SCHEMA ${alternate};
+				CREATE FUNCTION public.setting_pick() RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT 1';
+				CREATE FUNCTION ${alternate}.setting_pick() RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT 2';`);
+				try {
+					await withSettingTrigger(
+						{ tag: 'CREATE TABLE', setting, value, only: first },
+						async (sessionPool, installTrigger, storedDefaults) => {
+							await installTrigger();
+							await expect(
+								migratePg(sessionPool, {
+									physical: physical([
+										settingTable(first, {}),
+										settingTable(second, { chosen: [type, authored] }),
+									]),
+								}),
+							).resolves.toStrictEqual({
+								kind: 'applied',
+								applied: ['create_table', 'create_table'],
+							});
+							expect(await storedDefaults()).toStrictEqual([
+								{ table: second, column: 'chosen', default: stored },
+							]);
+						},
+					);
+				} finally {
+					await removalPool.query(`
+					DROP TABLE IF EXISTS "${schema}"."${first}", "${schema}"."${second}";
+					DROP FUNCTION public.setting_pick();
+					DROP SCHEMA ${alternate} CASCADE;`);
+				}
+			},
+		);
+
+		it('creates tables with temporal defaults when a trigger changes the time zone at every CREATE TABLE (#1612)', async () => {
+			const at = ['timestamp', "TIMESTAMPTZ '2026-03-01 02:00:00'"] as const;
+			try {
+				await withSettingTrigger(
+					{
+						tag: 'CREATE TABLE',
+						setting: 'TimeZone',
+						value: 'Pacific/Honolulu',
+					},
+					async (sessionPool, installTrigger, storedDefaults) => {
+						await installTrigger();
+						await expect(
+							migratePg(sessionPool, {
+								physical: physical([
+									settingTable('setting_every_a', { at }),
+									settingTable('setting_every_b', { at }),
+								]),
+							}),
+						).resolves.toStrictEqual({
+							kind: 'applied',
+							applied: ['create_table', 'create_table'],
+						});
+						const stored = "'2026-03-01 02:00:00+00'::timestamp with time zone";
+						expect(await storedDefaults()).toStrictEqual([
+							{ table: 'setting_every_a', column: 'at', default: stored },
+							{ table: 'setting_every_b', column: 'at', default: stored },
+						]);
+					},
+				);
+			} finally {
+				await removalPool.query(
+					`DROP TABLE IF EXISTS "${schema}".setting_every_a, "${schema}".setting_every_b`,
+				);
+			}
+		});
+
+		it('interprets a column added after an earlier addition under the configured time zone (#1612)', async () => {
+			const initial = settingTable('setting_added', {});
+			const desired: TableIR = {
+				...initial,
+				columns: [
+					...initial.columns,
+					{ name: 'a_count', type: 'integer', nullable: false, default: 0 },
+					{
+						name: 'b_at',
+						type: 'timestamp',
+						originalDbType: 'timestamptz',
+						nullable: false,
+						default: '2026-03-01 02:00:00',
+					},
+				],
+			};
+			try {
+				await withSettingTrigger(
+					{
+						tag: 'ALTER TABLE',
+						setting: 'TimeZone',
+						value: 'Pacific/Honolulu',
+						only: 'setting_added',
+					},
+					async (sessionPool, installTrigger, storedDefaults) => {
+						await migratePg(sessionPool, {
+							physical: physical([initial]),
+						});
+						await installTrigger();
+						await expect(
+							migratePg(sessionPool, {
+								physical: physical([desired]),
+							}),
+						).resolves.toStrictEqual({
+							kind: 'applied',
+							applied: ['add_column', 'add_column'],
+						});
+						expect(await storedDefaults()).toStrictEqual([
+							{ table: 'setting_added', column: 'a_count', default: '0' },
+							{
+								table: 'setting_added',
+								column: 'b_at',
+								default: "'2026-03-01 02:00:00+00'::timestamp with time zone",
+							},
+						]);
+					},
+				);
+			} finally {
+				await removalPool.query(
+					`DROP TABLE IF EXISTS "${schema}".setting_added`,
+				);
+			}
+		});
+
 		it.each([
 			['migration comparison (#1609)', false],
 			['direct schema comparison (#1611)', true],

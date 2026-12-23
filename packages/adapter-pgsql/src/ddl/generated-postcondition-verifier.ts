@@ -6,6 +6,10 @@ import {
 	stripDbTypeSchema,
 } from '../db-type.js';
 import {
+	applyPgGeneratedDdlSettings,
+	readPgGeneratedDdlSettings,
+} from '../transition/generated-ddl-settings.js';
+import {
 	lockPgRelation,
 	PgResolvableRelationLockError,
 } from '../transition/lock-relation.js';
@@ -1642,6 +1646,23 @@ async function assertTemporaryTablePrivilege(
 		);
 }
 
+/**
+ * Stage the target's shape. Creating the scratch table can itself fire an event
+ * trigger, so the declaration staged next is parsed under the values that were
+ * in effect before it.
+ */
+async function createScratchTable(
+	session: GeneratedPostconditionSession,
+	scratchTable: string,
+	like: { readonly schema: string; readonly table: string },
+): Promise<void> {
+	const settings = await readPgGeneratedDdlSettings(session);
+	await session.query(
+		`CREATE TEMP TABLE ${quoteIdent(scratchTable, 'table')} (LIKE ${quoteIdent(like.schema, 'schema')}.${quoteIdent(like.table, 'table')} INCLUDING DEFAULTS INCLUDING IDENTITY)`,
+	);
+	await applyPgGeneratedDdlSettings(session, settings);
+}
+
 async function stageAuthoredDefaults(
 	session: GeneratedPostconditionSession,
 	target: GeneratedPostconditionTarget,
@@ -1651,9 +1672,7 @@ async function stageAuthoredDefaults(
 	if (expected.length === 0) return new Map();
 	const scratchTable = nextScratchName('table');
 	await assertTemporaryTablePrivilege(session);
-	await session.query(
-		`CREATE TEMP TABLE ${quoteIdent(scratchTable, 'table')} (LIKE ${quoteIdent(target.schema, 'schema')}.${quoteIdent(target.table, 'table')} INCLUDING DEFAULTS INCLUDING IDENTITY)`,
-	);
+	await createScratchTable(session, scratchTable, target);
 	const staged = new Map<string, string>();
 	for (const column of expected) {
 		if (column.default === undefined)
@@ -1967,9 +1986,7 @@ async function verifyIndexStructure(input: {
 				);
 			const staged = await (async () => {
 				await assertTemporaryTablePrivilege(session);
-				await session.query(
-					`CREATE TEMP TABLE ${quoteIdent(scratchTable, 'table')} (LIKE ${quoteIdent(expected.schema, 'schema')}.${quoteIdent(expected.table, 'table')} INCLUDING DEFAULTS INCLUDING IDENTITY)`,
-				);
+				await createScratchTable(session, scratchTable, expected);
 				await session.query(scratchSql);
 				return readScratchIndexProjection(session, scratchTable, scratchIndex);
 			})();
@@ -2082,9 +2099,7 @@ async function verifyCheckStructure(input: {
 			const scratchConstraint = nextScratchName('constraint');
 			const staged = await (async () => {
 				await assertTemporaryTablePrivilege(session);
-				await session.query(
-					`CREATE TEMP TABLE ${quoteIdent(scratchTable, 'table')} (LIKE ${quoteIdent(input.target.schema, 'schema')}.${quoteIdent(input.target.table, 'table')} INCLUDING DEFAULTS INCLUDING IDENTITY)`,
-				);
+				await createScratchTable(session, scratchTable, input.target);
 				await session.query(
 					`ALTER TABLE ${quoteIdent(scratchTable, 'table')} ADD CONSTRAINT ${quoteIdent(scratchConstraint, 'alias')} ${clause}`,
 				);
