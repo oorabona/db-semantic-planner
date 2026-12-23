@@ -5,10 +5,11 @@
  *   node scripts/coverage-ratchet.mjs <revision of main>
  *
  * The floor is .github/coverage/monocart-baseline.json as committed in that
- * revision, so a pull request cannot lower the floor it is measured against.
- * It may raise it: copy coverage/measured.json, which the CI artifact carries,
- * over the baseline. Only a revision without a baseline falls back to the
- * checkout's own file, which is how the first one lands.
+ * revision, so editing the file in a pull request does not lower the floor. The
+ * check guards against an unnoticed loss, not against a pull request that
+ * rewrites it. To raise the floor, copy coverage/measured.json, which the CI
+ * artifact carries, over the baseline. Only a revision without a baseline falls
+ * back to the checkout's own file, which is how the first one lands.
  */
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';

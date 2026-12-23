@@ -29,12 +29,12 @@ if (verification) {
 		});
 	}
 } else if (process.env.DBSP_COVERAGE) {
-	// Only the packages whose tests execute a measured one, the list that
-	// coverage-merge.mjs reads back; the others run as usual. Collecting slows
-	// the slowest cases past Vitest's 5 s default.
+	// The four measured packages and the two command-line front ends, the list
+	// coverage-merge.mjs reads back. The GUI and docs suites run as usual: what
+	// they alone execute counts as uncovered. Collecting slows the slowest cases
+	// past Vitest's 5 s default.
 	const collected = ['types', 'nql', 'core', 'adapter-pgsql', 'cli', 'mcp-server'];
 	const provider = fileURLToPath(new URL('./coverage-provider.mjs', import.meta.url));
-	run([...workspace, ...collected.flatMap((name) => ['--filter', `!./packages/${name}`]), 'test', ...args]);
 	run([
 		'-r',
 		...collected.flatMap((name) => ['--filter', `./packages/${name}`]),
@@ -45,4 +45,5 @@ if (verification) {
 		'--testTimeout=30000',
 		...args,
 	]);
+	run([...workspace, ...collected.flatMap((name) => ['--filter', `!./packages/${name}`]), 'test', ...args]);
 } else run([...workspace, 'test', ...args]);
