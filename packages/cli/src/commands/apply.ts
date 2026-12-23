@@ -1438,7 +1438,11 @@ async function runApplyInternal(
 								await journalLease.release();
 							}
 						},
-						verifyDeclaredAdoptionShape: async (executor, step) => {
+						verifyDeclaredAdoptionShape: async (
+							executor,
+							step,
+							catalogRead,
+						) => {
 							if (step.lifecycle?.kind !== 'adoption') return false;
 							const compared = await comparePgDeclaredAdoptionSchema({
 								// Outcome protocol provides its claimed pg session here. It is
@@ -1447,6 +1451,7 @@ async function runApplyInternal(
 								model: modelForDeclaredAdoption(step.lifecycle.shape),
 								schema: recordedSchema,
 								dbCasing: material.dbCasing,
+								...(catalogRead === undefined ? {} : { catalogRead }),
 							});
 							return compared.changes.length === 0;
 						},

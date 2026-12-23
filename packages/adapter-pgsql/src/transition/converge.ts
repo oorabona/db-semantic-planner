@@ -35,6 +35,7 @@ import {
 import {
 	comparePgDeclaredAdoptionSchema,
 	modelForDeclaredAdoption,
+	type PgAdoptionCatalogRead,
 	pgsqlSurfaceKey,
 	resolvePgsqlDeclaredIndexName,
 } from '../ddl/live-diff.js';
@@ -996,6 +997,7 @@ async function compareConvergeMaskedSchema(input: {
 	readonly declaredSequenceNames: ReadonlyMap<string, string>;
 	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
+	readonly catalogRead?: PgAdoptionCatalogRead;
 }) {
 	try {
 		return await comparePgDeclaredAdoptionSchema({
@@ -1015,6 +1017,9 @@ async function compareConvergeMaskedSchema(input: {
 			...(input.withdrawnIndexNames === undefined
 				? {}
 				: { withdrawnIndexNames: input.withdrawnIndexNames }),
+			...(input.catalogRead === undefined
+				? {}
+				: { catalogRead: input.catalogRead }),
 		});
 	} catch (error) {
 		if (error instanceof PgNamedForeignKeyPlanRefusal)
@@ -3829,7 +3834,7 @@ export async function convergePgPhysical(
 					]),
 				),
 			}),
-			verifyDeclaredAdoptionShape: async (executor, step) => {
+			verifyDeclaredAdoptionShape: async (executor, step, catalogRead) => {
 				if (executor !== client)
 					throw new Error(
 						'converge adoption verifier received an unexpected executor',
@@ -3857,6 +3862,7 @@ export async function convergePgPhysical(
 					externalIndexes,
 					declaredSequenceNames,
 					...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
+					...(catalogRead === undefined ? {} : { catalogRead }),
 				});
 				return !compared.changes.some(
 					(change) => change.table === address.name,

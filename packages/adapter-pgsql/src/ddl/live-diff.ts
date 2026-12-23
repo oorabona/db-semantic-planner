@@ -25,6 +25,7 @@ import {
 } from '../expression-canonicalizer.js';
 import { isEngineCanonicalIndex } from '../expression-provenance.js';
 import type {
+	IntrospectedModelIR,
 	IntrospectionOptions,
 	SchemaScopeOptions,
 } from '../introspection.js';
@@ -123,6 +124,17 @@ export interface ComparePgDeclaredAdoptionSchemaInput {
 	readonly declaredSequenceNames?: ReadonlyMap<string, string>;
 	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
+	/** Shares one catalogue read with the other comparisons given this object. */
+	readonly catalogRead?: PgAdoptionCatalogRead;
+}
+
+/**
+ * The catalogue read of one pass over several declared tables. The first
+ * comparison fills it. Use a new one per pass, for one schema and one executor,
+ * and only while nothing in the pass changes the schema.
+ */
+export interface PgAdoptionCatalogRead {
+	introspected?: Promise<IntrospectedModelIR>;
 }
 
 /** Internal converge-only declaration mask; public database comparison is unchanged. */
@@ -495,13 +507,21 @@ export async function comparePgDeclaredAdoptionSchema(
 	);
 	assertDeclaredEnumMapIdentity(input.model.enums);
 	const declaredEnums = new Set(input.model.enums?.keys() ?? []);
+	const readCatalog = (
+		options?: IntrospectionOptions,
+	): Promise<IntrospectedModelIR> => {
+		const shared = input.catalogRead;
+		if (shared === undefined) return adapter.introspect(options);
+		shared.introspected ??= adapter.introspect(options);
+		return shared.introspected;
+	};
 	const declarationScopedAdapter = new Proxy(adapter, {
 		get(target, property, receiver) {
 			if (property === 'introspect')
 				return (
 					introspectionOptions?: Parameters<typeof target.introspect>[0],
 				) =>
-					target.introspect(introspectionOptions).then((introspected) => {
+					readCatalog(introspectionOptions).then((introspected) => {
 						const tables = new Map(
 							[...introspected.tables].filter(([name]) =>
 								declaredTables.has(name),

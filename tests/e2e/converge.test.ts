@@ -24,9 +24,11 @@ import {
 import {
 	appendPgLedgerClaim,
 	comparePgDatabaseSchema,
+	comparePgDeclaredAdoptionSchema,
 	executeGeneratorPlan,
 	lockPgJournalRun,
 	migratePgInternal,
+	modelForDeclaredAdoption,
 	PgMigrateRefusalError,
 	planPgTransitionRun,
 	provePgIndexDefinition,
@@ -7147,6 +7149,134 @@ describe('PostgreSQL schema migration', () => {
 				applied: [],
 			},
 		);
+	});
+
+	it('reads the catalogue once for all pre-claim adoption checks and twice more per table', async () => {
+		const pool = await getTestPool();
+		const names = ['read_once_a', 'read_once_b', 'read_once_c'];
+		for (const name of names)
+			await pool.query(
+				`CREATE TABLE "${schema}"."${name}" ("id" integer PRIMARY KEY, "nickname" varchar)`,
+			);
+		const original = pg.Client.prototype.query;
+		let inventoryReads = 0;
+		const query = vi
+			.spyOn(pg.Client.prototype, 'query')
+			.mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+				const text =
+					typeof args[0] === 'string'
+						? args[0]
+						: (args[0] as { text?: string } | undefined)?.text;
+				if (text?.includes('partition_lookup_columns') === true)
+					inventoryReads += 1;
+				return Reflect.apply(original, this, args);
+			} as typeof original);
+		try {
+			await expect(
+				migratePgInternal(
+					pool,
+					model(names.map((name) => ({ ...table(name), adopt: true }))),
+					{ schema },
+				),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_table', 'adopt_table', 'adopt_table'],
+			});
+		} finally {
+			query.mockRestore();
+		}
+		// One to plan, one before the first claim, then two for each table.
+		expect(inventoryReads).toBe(8);
+	});
+
+	it('finds the same adoption differences from a shared catalogue read', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${schema}"."shared_parent" (
+				"id" integer PRIMARY KEY, "nickname" varchar DEFAULT 'none',
+				CONSTRAINT "shared_parent_id_check" CHECK ("id" > 0)
+			);
+			CREATE TABLE "${schema}"."shared_child" (
+				"id" integer PRIMARY KEY,
+				"parent_id" integer NOT NULL REFERENCES "${schema}"."shared_parent"("id")
+			);
+			CREATE INDEX "shared_child_parent_partial"
+				ON "${schema}"."shared_child" ("parent_id") WHERE "parent_id" > 0;
+			CREATE TABLE "${schema}"."shared_drift" ("id" integer PRIMARY KEY)`);
+		const tables: readonly TableIR[] = [
+			{
+				...table('shared_parent'),
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{
+						name: 'nickname',
+						type: 'string',
+						nullable: true,
+						default: 'none',
+					},
+				],
+				checkConstraints: [
+					{ name: 'shared_parent_id_check', expression: '"id" > 0' },
+				],
+			},
+			{
+				...table('shared_child', false),
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{ name: 'parent_id', type: 'integer', nullable: false },
+				],
+				foreignKeys: [
+					{
+						columns: ['parent_id'],
+						references: { table: 'shared_parent', columns: ['id'] },
+					},
+				],
+				indexes: [
+					{
+						name: 'shared_child_parent_partial',
+						columns: ['parent_id'],
+						where: '"parent_id" > 0',
+					},
+				],
+			},
+			table('shared_drift'),
+		];
+		const client = await pool.connect();
+		try {
+			const compare = async (
+				declared: TableIR,
+				catalogRead?: Parameters<
+					typeof comparePgDeclaredAdoptionSchema
+				>[0]['catalogRead'],
+			) =>
+				(
+					await comparePgDeclaredAdoptionSchema({
+						executor: client,
+						model: modelForDeclaredAdoption(declared),
+						schema,
+						dbCasing: 'preserve',
+						...(catalogRead === undefined ? {} : { catalogRead }),
+					})
+				).changes;
+			const separate = new Map<string, unknown>();
+			for (const declared of tables)
+				separate.set(declared.name, await compare(declared));
+			expect(separate.get('shared_parent')).toEqual([]);
+			expect(separate.get('shared_child')).toEqual([]);
+			expect(separate.get('shared_drift')).toMatchObject([
+				{ kind: 'add_column', table: 'shared_drift' },
+			]);
+			for (const order of [tables, [...tables].reverse()]) {
+				const catalogRead = {};
+				// Twice, so a comparison that altered the shared read would show.
+				for (const declared of [...order, ...order])
+					expect(await compare(declared, catalogRead), declared.name).toEqual(
+						separate.get(declared.name),
+					);
+			}
+		} finally {
+			client.release();
+		}
 	});
 
 	it('refuses a dropped and recreated managed declared adoption during planning', async () => {
