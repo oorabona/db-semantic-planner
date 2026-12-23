@@ -1364,6 +1364,16 @@ describe('NQL bind CTE identifier injection defense', () => {
 		);
 		if (!compiled.success || !compiled.ast)
 			throw new Error('NQL compilation failed');
+		// Such a row keeps its private evidence; only the caller's cells count.
+		const returnedByAnEarlierProgram = (row: Record<string, unknown>) =>
+			issueValue(
+				row,
+				NQL_BINDING_JSON_NULLS,
+				new Map([
+					['jb', 'null'],
+					['j', 'null'],
+				]),
+			);
 		const bundle: CompiledNqlQuery = {
 			...compiled.ast,
 			runtimeBindings: new Map([
@@ -1373,17 +1383,8 @@ describe('NQL bind CTE identifier injection defense', () => {
 						columns: ['jb', 'j'],
 						rows: [
 							{ jb: [], j: [1, 2] },
-							// A returned row keeps its private evidence when a caller edits
-							// it; only the caller's cells count here.
-							issueValue(
-								{ jb: 'a', j: { a: [1] } },
-								NQL_BINDING_JSON_NULLS,
-								new Map([
-									['jb', 'null'],
-									['j', 'null'],
-								]),
-							),
-							{ jb: 5, j: null },
+							returnedByAnEarlierProgram({ jb: 'a', j: { a: [1] } }),
+							returnedByAnEarlierProgram({ jb: 5, j: null }),
 						],
 						decodedJsonColumns: { jb: 'json', j: 'json' },
 					},

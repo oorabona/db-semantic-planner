@@ -1674,7 +1674,7 @@ insert into copied from saved | select id`.all();
 				expect(
 					(
 						await pool.query(
-							`SELECT id, scalar::text::varchar AS scalar, plain::jsonb::text::varchar AS plain, pad::text = ' null ' AS padded, note IS NULL AS blank FROM ${scope}.copied ORDER BY id`,
+							`SELECT id, scalar::text::varchar AS scalar, plain::jsonb::text::varchar AS plain, pad::text = ' null ' AS padded, note::varchar AS note FROM ${scope}.copied ORDER BY id`,
 						)
 					).rows,
 				).toStrictEqual([
@@ -1683,11 +1683,11 @@ insert into copied from saved | select id`.all();
 						scalar: 'null',
 						plain: '{"empty": true}',
 						padded: true,
-						blank: true,
+						note: null,
 					},
-					{ id: 2, scalar: null, plain: null, padded: null, blank: false },
-					{ id: 3, scalar: null, plain: null, padded: null, blank: true },
-					{ id: 4, scalar: null, plain: null, padded: null, blank: true },
+					{ id: 2, scalar: null, plain: null, padded: null, note: 'kept' },
+					{ id: 3, scalar: null, plain: null, padded: null, note: null },
+					{ id: 4, scalar: null, plain: null, padded: null, note: null },
 				]);
 			} finally {
 				await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
@@ -1761,6 +1761,19 @@ insert into copied from saved | select id`,
 insert into copied from saved | select id`,
 				};
 				await statements[slug as keyof typeof statements]().all();
+				expect(
+					(
+						await pool.query(
+							`SELECT id, scalar::text, tags::text FROM ${scope}.copied`,
+						)
+					).rows,
+				).toStrictEqual([
+					{
+						id: 1,
+						scalar: 'scalar' in held ? 'null' : null,
+						tags: 'tags' in held ? '{a}' : null,
+					},
+				]);
 				await db
 					.insert('audit')
 					.values({ id: 1, meta: saved ?? null })
