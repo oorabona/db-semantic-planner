@@ -85,13 +85,14 @@ export function setOperationStatement(
 	};
 }
 
-/** `name [(columns)] AS (query)`. */
+/** `name [(columns)] AS [[NOT] MATERIALIZED] (query)`. */
 export function commonTableExpression(
 	name: string,
 	query: Node,
 	options: {
 		readonly columns?: readonly string[];
 		readonly recursive?: boolean;
+		readonly materialized?: boolean | undefined;
 	} = {},
 ): Node {
 	const cte: CommonTableExpr = {
@@ -104,6 +105,11 @@ export function commonTableExpression(
 				})),
 			}),
 		...(options.recursive === true && { cterecursive: true }),
+		...(options.materialized !== undefined && {
+			ctematerialized: options.materialized
+				? 'CTEMaterializeAlways'
+				: 'CTEMaterializeNever',
+		}),
 	};
 	return { CommonTableExpr: cte };
 }

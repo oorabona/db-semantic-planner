@@ -896,6 +896,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 						requireStatementAst(innerCompiled, `CTE '${cte.name}'`),
 						allCteParams.length,
 					),
+					{ materialized: innerCte.materialized },
 				),
 			);
 			allCteParams.push(...innerCompiled.parameters);
@@ -1080,12 +1081,11 @@ function buildUnnestCte(
 	};
 
 	return {
-		node: {
-			CommonTableExpr: {
-				ctename: emittedBindName(queryLocal(cte.name)),
-				ctequery: { SelectStmt: cteSelectStmt },
-			},
-		},
+		node: commonTableExpression(
+			emittedBindName(queryLocal(cte.name)),
+			{ SelectStmt: cteSelectStmt },
+			{ materialized: cte.materialized },
+		),
 		declaredOutputs: inputs.map(({ name, declaredType }) => ({
 			outputKey: name,
 			source: { kind: 'expression', reason: 'fromUnnest output', declaredType },

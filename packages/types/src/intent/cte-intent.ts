@@ -15,6 +15,13 @@ export interface UnnestCteIntent {
 	readonly types?: Readonly<Record<string, string>>;
 	/** Optional column name for the 0-based ordinality index. */
 	readonly indexColumn?: string;
+	/**
+	 * The caller's choice, passed to the adapter: `true` to keep the CTE apart
+	 * from the query that reads it, `false` to let the database merge it. Absent,
+	 * the database decides. The PostgreSQL adapter emits it as
+	 * `[NOT] MATERIALIZED`.
+	 */
+	readonly materialized?: boolean;
 }
 
 /**
@@ -58,6 +65,13 @@ export interface SimpleCteIntent {
 	readonly kind: 'simpleCte';
 	readonly name: string;
 	readonly query: QueryIntent;
+	/**
+	 * The caller's choice, passed to the adapter: `true` to keep the CTE apart
+	 * from the query that reads it, `false` to let the database merge it. Absent,
+	 * the database decides. The PostgreSQL adapter emits it as
+	 * `[NOT] MATERIALIZED`.
+	 */
+	readonly materialized?: boolean;
 }
 
 export interface CteQueryIntent {

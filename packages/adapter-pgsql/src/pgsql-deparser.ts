@@ -952,6 +952,11 @@ function deparseCommonTableExpr(node: CommonTableExpr): string {
 		result = `${quoteIdent(cteName)}(${cols.join(', ')}) AS `;
 	}
 
+	if (node.ctematerialized === 'CTEMaterializeAlways')
+		result += 'MATERIALIZED ';
+	else if (node.ctematerialized === 'CTEMaterializeNever')
+		result += 'NOT MATERIALIZED ';
+
 	result += `(${ctequery ? deparse(ctequery) : ''})`;
 
 	if (cycleClause) {
