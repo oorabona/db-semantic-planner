@@ -1122,7 +1122,7 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 				{ amount: '0.125', peer: '2.5' },
 			]);
 			selections = 0;
-			const commands = `SELECT 99::numeric, 100::integer; SELECT 88::integer; ${statement}, 3.5::numeric AS other`;
+			const commands = `SELECT 99::numeric, 100::integer; SELECT 88::integer, 89::integer; ${statement}, 3.5::numeric AS other`;
 			await expect(
 				adapter.execute(
 					compiledQueryFromProjection({
