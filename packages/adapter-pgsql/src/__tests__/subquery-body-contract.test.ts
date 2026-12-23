@@ -518,3 +518,107 @@ it('handler subquery aliases fit 63 bytes across siblings', () => {
 	);
 	expect(result.params).toEqual([]);
 });
+
+const company = schema(
+	{
+		departments: { id: { type: 'integer', primaryKey: true }, title: 'text' },
+		employees: {
+			id: { type: 'integer', primaryKey: true },
+			department_id: 'integer',
+			active: 'boolean',
+		},
+	},
+	undefined,
+	{ defaultFilters: { employees: eq('active', true) } },
+);
+const companyOrm = createOrm({
+	schema: company,
+	adapter: createPgCompileOnlyAdapter({ model: company.model }),
+});
+const staff = () =>
+	subquery('employees').where(eq('department_id', outerRef('departments.id')));
+const STAFF =
+	'SELECT 1 FROM employees AS employees_sq WHERE employees_sq.department_id = departments.id';
+
+it.each([
+	[
+		'EXISTS',
+		companyOrm.select('departments').where(rawExists(staff())),
+		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF} AND employees_sq.active = $1)`,
+		[true],
+	],
+	[
+		'NOT EXISTS',
+		companyOrm.select('departments').where(not(rawExists(staff()))),
+		`SELECT departments.* FROM departments WHERE NOT (EXISTS (${STAFF} AND employees_sq.active = $1))`,
+		[true],
+	],
+	[
+		'EXISTS without a condition',
+		companyOrm.select('departments').where(rawExists(subquery('employees'))),
+		'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_sq WHERE employees_sq.active = $1)',
+		[true],
+	],
+	[
+		'a query without default filters',
+		companyOrm
+			.withoutDefaultFilters()
+			.select('departments')
+			.where(rawExists(staff())),
+		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF})`,
+		[],
+	],
+	[
+		'a query in another schema',
+		companyOrm.withSchema('hr').select('departments').where(rawExists(staff())),
+		'SELECT departments.* FROM hr.departments WHERE EXISTS (SELECT 1 FROM hr.employees AS employees_sq WHERE employees_sq.department_id = departments.id AND employees_sq.active = $1)',
+		[true],
+	],
+	[
+		'a mutation, which applies no default filter',
+		companyOrm.delete('departments').where(rawExists(staff())),
+		`DELETE FROM departments WHERE EXISTS (${STAFF})`,
+		[],
+	],
+] as const)(
+	'takes a subquery() body without a projection in %s (#1734)',
+	(_, query, sql, params) => {
+		const result = query.dump();
+		expect([result.sql, result.params]).toStrictEqual([sql, params]);
+	},
+);
+
+it('compiles a subquery() body as the orm.select() body of the same query (#1734)', () => {
+	const read = (body: Parameters<typeof rawExists>[0]) => {
+		const { sql, params } = companyOrm
+			.select('departments')
+			.where(rawExists(body))
+			.dump();
+		return [sql, params];
+	};
+	expect(read(staff())).toStrictEqual(
+		read(
+			companyOrm
+				.select('employees')
+				.where(eq('department_id', outerRef('departments.id'))),
+		),
+	);
+});
+
+it('still refuses a projected subquery() body of EXISTS and an unprojected one elsewhere (#1734)', () => {
+	for (const body of [
+		staff().select('id'),
+		staff().select(fn('lower', 'title')),
+		staff().count(),
+	])
+		expect(() =>
+			companyOrm.select('departments').where(rawExists(body)).dump(),
+		).toThrow(
+			'An EXISTS or NOT EXISTS body cannot have an explicit projection.',
+		);
+	const unprojected =
+		'Subquery must have either select() or an aggregate function';
+	expect(() => inSubquery('id', staff())).toThrow(unprojected);
+	expect(() => eq('id', staff())).toThrow(unprojected);
+	expect(() => staff().build()).toThrow(unprojected);
+});
