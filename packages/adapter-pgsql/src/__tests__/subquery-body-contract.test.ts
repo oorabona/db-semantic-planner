@@ -587,10 +587,25 @@ it.each([
 			.withCte('recent')
 			.as(companyOrm.withSchema('hr').select('employees').columns(['id']))
 			.query((cte) =>
-				cte.select('departments').where(rawExists(subquery('recent'))),
+				cte
+					.select('departments')
+					.where(rawExists(subquery('recent').where(eq('id', 7)))),
 			),
-		'WITH recent AS (SELECT employees.id FROM hr.employees WHERE employees.active = $1) SELECT departments.* FROM hr.departments WHERE EXISTS (SELECT 1 FROM recent AS recent_sq)',
-		[true],
+		'WITH recent AS (SELECT employees.id FROM hr.employees WHERE employees.active = $1) SELECT departments.* FROM hr.departments WHERE EXISTS (SELECT 1 FROM recent AS recent_sq WHERE recent_sq.id = $2)',
+		[true, 7],
+	],
+	[
+		'a body that drops its default filters',
+		companyOrm.select('departments').where(
+			rawExists(
+				companyOrm
+					.withoutDefaultFilters()
+					.select('departments')
+					.where(rawExists(subquery('employees'))),
+			),
+		),
+		'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM departments AS departments_sq WHERE EXISTS (SELECT 1 FROM employees AS employees_sq))',
+		[],
 	],
 	[
 		'a CASE condition',
@@ -687,12 +702,12 @@ it('still refuses a projected subquery() body of EXISTS and an unprojected one e
 		staff().select(fn('lower', 'title')),
 		staff().count(),
 	])
-		for (const predicate of [rawExists, rawNotExists])
-			expect(() =>
-				companyOrm.select('departments').where(predicate(body)).dump(),
-			).toThrow(
+		for (const predicate of [rawExists, rawNotExists]) {
+			const query = companyOrm.select('departments').where(predicate(body));
+			expect(() => query.dump()).toThrow(
 				'An EXISTS or NOT EXISTS body cannot have an explicit projection.',
 			);
+		}
 	const unprojected =
 		'Subquery must have either select() or an aggregate function';
 	expect(() => inSubquery('id', staff())).toThrow(unprojected);
