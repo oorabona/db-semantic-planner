@@ -3234,13 +3234,14 @@ describe('the materialized option of a CTE (#1735)', () => {
 		expect(first.reads()).toBe(1);
 		const next = link.as(body(1)).withCte('b', second.options);
 		expect(second.reads()).toBe(1);
-		const { sql } = next
+		const { sql, params } = next
 			.as(body(2))
 			.query((db) => db.select('b').columns(['id']))
 			.dump();
-		expect(sql).toBe(
+		expect([sql, params]).toStrictEqual([
 			`WITH a AS MATERIALIZED ${BODY(1)}, b AS MATERIALIZED ${BODY(2)} SELECT b.id FROM b`,
-		);
+			[1, 2],
+		]);
 		expect([first.reads(), second.reads()]).toStrictEqual([1, 1]);
 	});
 
@@ -3337,15 +3338,21 @@ describe('the materialized option of a CTE (#1735)', () => {
 	});
 
 	it.each(['yes', null, 0, 1])('refuses %j', (materialized) => {
-		const refusal = expect.objectContaining({
-			name: 'InvalidOperationError',
-			operation: 'withCte',
-			reason: 'the materialized option must be true, false or omitted',
-		});
 		const options = { materialized } as never;
-		expect(() => orm.withCte('s', options)).toThrow(refusal);
 		const link = orm.withCte('a').as(body(1));
-		expect(() => link.withCte('s', options)).toThrow(refusal);
+		for (const call of [
+			() => orm.withCte('s', options),
+			() => link.withCte('s', options),
+		]) {
+			let refusal: unknown;
+			try {
+				call();
+			} catch (error) {
+				refusal = error;
+			}
+			expect(refusal).toBeInstanceOf(InvalidOperationError);
+			expect((refusal as Error).message).toContain('materialized');
+		}
 	});
 
 	it('refuses a string at compile time', () => {

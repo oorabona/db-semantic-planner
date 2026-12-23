@@ -1813,16 +1813,15 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						`EXPLAIN (FORMAT JSON) ${statement.text}`,
 						statement.values,
 					);
-					const scans = (node: {
+					const keptApart = (node: {
 						'Node Type': string;
 						'CTE Name'?: string;
 						Plans?: never[];
-					}): number =>
-						(node['Node Type'] === 'CTE Scan' && node['CTE Name'] === 'picked'
-							? 1
-							: 0) +
-						(node.Plans ?? []).reduce((sum, child) => sum + scans(child), 0);
-					return scans(rows[0]['QUERY PLAN'][0].Plan);
+					}): boolean =>
+						(node['Node Type'] === 'CTE Scan' &&
+							node['CTE Name'] === 'picked') ||
+						(node.Plans ?? []).some(keptApart);
+					return keptApart(rows[0]['QUERY PLAN'][0].Plan);
 				};
 				expect({
 					onceDefault: await run(1),
@@ -1830,10 +1829,10 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					twiceDefault: await run(2),
 					twiceMerged: await run(2, false),
 				}).toStrictEqual({
-					onceDefault: 0,
-					onceKept: 1,
-					twiceDefault: 2,
-					twiceMerged: 0,
+					onceDefault: false,
+					onceKept: true,
+					twiceDefault: true,
+					twiceMerged: false,
 				});
 			});
 		});

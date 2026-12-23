@@ -242,9 +242,9 @@ orm
 
 ### Keep a CTE apart, or let PostgreSQL merge it
 
-By default PostgreSQL merges a CTE that is read once into the query that reads it, so the outer conditions reach
-its body, and computes a CTE that is read several times once, apart. A body with a volatile function or a row lock
-always stays apart. The `materialized` option of `withCte` changes the default for the CTE it names:
+By default PostgreSQL can merge a CTE that is read once into the query that reads it, which may let the outer
+conditions reach its body, and computes a CTE that is read several times once, apart. A body with a volatile function
+or a row lock always stays apart. The `materialized` option of `withCte` changes the default for the CTE it names:
 
 ```typescript
 import { createOrm, eq, exprRef, schema } from '@dbsp/core';

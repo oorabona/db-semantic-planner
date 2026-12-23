@@ -793,8 +793,9 @@ export interface OrmInstance<
 	 * the chain with `.query(outer)`.
 	 *
 	 * @param name - The CTE name
-	 * @param options - `materialized: true` emits `AS MATERIALIZED`, `false`
-	 *   emits `AS NOT MATERIALIZED`; omitted, PostgreSQL decides
+	 * @param options - with the PostgreSQL adapter of the same release,
+	 *   `materialized: true` emits `AS MATERIALIZED` and `false` emits
+	 *   `AS NOT MATERIALIZED`; omitted, PostgreSQL decides
 	 * @returns The chain's first link
 	 */
 	withCte<Name extends string>(

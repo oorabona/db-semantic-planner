@@ -173,9 +173,11 @@ type ClosingScopeOf<
 /** Options of one CTE of a `withCte` chain. */
 export type CteOptions = {
 	/**
-	 * `true` emits `AS MATERIALIZED`: PostgreSQL keeps the CTE apart from the
-	 * query that reads it. `false` emits `AS NOT MATERIALIZED`: PostgreSQL may
-	 * merge it into each query that reads it. Omitted, PostgreSQL decides.
+	 * With the PostgreSQL adapter of the same release, `true` emits
+	 * `AS MATERIALIZED`: PostgreSQL keeps a CTE that is read apart from the query
+	 * that reads it. `false` emits `AS NOT MATERIALIZED`: PostgreSQL may merge it
+	 * into each query that reads it. Omitted, PostgreSQL decides. Another adapter
+	 * may ignore the choice.
 	 */
 	readonly materialized?: boolean | undefined;
 };
