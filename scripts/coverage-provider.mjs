@@ -1,8 +1,9 @@
 /**
  * Vitest coverage provider that keeps the raw V8 profile of one test run.
  *
- * Load it from the command line, so an ordinary test run never sees it:
- *   pnpm test:unit --coverage --coverage.provider=custom \
+ * It is loaded from the command line, so an ordinary test run never sees it:
+ *   DBSP_COVERAGE=1 pnpm test:unit
+ *   pnpm test:e2e --coverage --coverage.provider=custom \
  *     --coverage.customProviderModule="$PWD/scripts/coverage-provider.mjs"
  *
  * Each Vitest root writes coverage/profiles/<package>, and the E2E suite

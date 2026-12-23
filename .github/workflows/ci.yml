@@ -36,12 +36,10 @@ jobs:
       # Workspace-wide, never a hand-written list of packages: this step used to
       # name core, adapter-pgsql and nql, so cli, gui, mcp-server and types were
       # never run here and could go red without CI noticing.
-      # The raw V8 profiles feed the coverage check of the `e2e` job. Collecting
-      # them slows the slowest cases past Vitest's 5 s default.
-      - run: >-
-          pnpm test:unit --coverage --coverage.provider=custom
-          --coverage.customProviderModule="$PWD/scripts/coverage-provider.mjs"
-          --testTimeout=30000
+      # The raw V8 profiles feed the coverage check of the `e2e` job.
+      - run: pnpm test:unit
+        env:
+          DBSP_COVERAGE: '1'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-unit

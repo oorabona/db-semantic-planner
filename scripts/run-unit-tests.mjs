@@ -28,4 +28,21 @@ if (verification) {
 			DBSP_COMPILE_CACHE_INVOCATION: name,
 		});
 	}
+} else if (process.env.DBSP_COVERAGE) {
+	// Only the packages whose tests execute a measured one, the list that
+	// coverage-merge.mjs reads back; the others run as usual. Collecting slows
+	// the slowest cases past Vitest's 5 s default.
+	const collected = ['types', 'nql', 'core', 'adapter-pgsql', 'cli', 'mcp-server'];
+	const provider = fileURLToPath(new URL('./coverage-provider.mjs', import.meta.url));
+	run([...workspace, ...collected.flatMap((name) => ['--filter', `!./packages/${name}`]), 'test', ...args]);
+	run([
+		'-r',
+		...collected.flatMap((name) => ['--filter', `./packages/${name}`]),
+		'test',
+		'--coverage',
+		'--coverage.provider=custom',
+		`--coverage.customProviderModule=${provider}`,
+		'--testTimeout=30000',
+		...args,
+	]);
 } else run([...workspace, 'test', ...args]);
