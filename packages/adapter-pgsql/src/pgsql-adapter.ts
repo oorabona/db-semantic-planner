@@ -88,6 +88,7 @@ import {
 	issueValue,
 	markPlannedReport,
 	NQL_BINDING_ARRAY_CELLS,
+	NQL_BINDING_JSON_NULLS,
 	NQL_BINDING_PRODUCER,
 	NQL_BINDING_SUBMITTED_SQL,
 	type NqlBindingProducer,
@@ -214,11 +215,15 @@ import {
 	introspectWithExecutor as introspectDb,
 } from './introspection.js';
 import {
+	binaryJsonText,
+	decodedJsonKind,
 	encodeReturnedArrayEvidence,
+	markJsonNullCells,
 	nqlArrayTypeCatalog,
 	type ReturnedArrayCell,
 	type ReturnedArrayEvidence,
 	rebindReturnedCell,
+	takeJsonNullCells,
 	verifyReturnedArray,
 } from './json-array-cells.js';
 import {
@@ -779,6 +784,8 @@ type StatementExecutionOptions = {
 	readonly rawSqlStatement?: boolean;
 	readonly arrayInput?: ArrayInputCheck;
 	readonly nqlArrayCapture?: NqlArrayCapture;
+	/** Tell a JSON null from SQL NULL in the rows of a consumed NQL binding. */
+	readonly markJsonNulls?: boolean;
 };
 
 type ClientTransactionSuccessAction = 'commit' | 'rollback';
@@ -3606,63 +3613,80 @@ function runtimeBindingCteNode(
 		issuedValueMark(binding, NQL_BINDING_PRODUCER) !== undefined;
 	const arrayTypes = new Map<number, ReturnedArrayCell>();
 	let nextParam = parameterOffset + 1;
-	const valuesLists: Node[] = binding.rows.map((row) => ({
-		List: {
-			items: binding.columns.map((column, columnIndex) => {
-				const pgType = rowTypes[columnIndex];
-				const value = row[column];
-				if (
-					hasProducer &&
-					pgType !== undefined &&
-					isKnownNativeArrayType(pgType)
-				) {
-					const cells = issuedValueMark(row, NQL_BINDING_ARRAY_CELLS) as
-						| ReadonlyMap<string, ReturnedArrayCell>
-						| undefined;
-					const cell = cells?.get(column);
-					const prior = arrayTypes.get(columnIndex);
+	const valuesLists: Node[] = binding.rows.map((row) => {
+		const jsonNulls = hasProducer
+			? (issuedValueMark(row, NQL_BINDING_JSON_NULLS) as
+					| ReadonlyMap<string, string>
+					| undefined)
+			: undefined;
+		return {
+			List: {
+				items: binding.columns.map((column, columnIndex) => {
+					const pgType = rowTypes[columnIndex];
+					const value = row[column];
 					if (
-						cell === undefined ||
-						(prior !== undefined &&
-							(prior.typeOid !== cell.typeOid ||
-								prior.widening?.replayOid !== cell.widening?.replayOid ||
-								prior.widening?.sourceSchema !== cell.widening?.sourceSchema ||
-								prior.widening?.sourceType !== cell.widening?.sourceType))
+						hasProducer &&
+						pgType !== undefined &&
+						isKnownNativeArrayType(pgType)
 					) {
-						throw new InvalidOperationError(
-							`NQL binding ${name}.${column}`,
-							'PostgreSQL array text evidence is missing or inconsistent',
+						const cells = issuedValueMark(row, NQL_BINDING_ARRAY_CELLS) as
+							| ReadonlyMap<string, ReturnedArrayCell>
+							| undefined;
+						const cell = cells?.get(column);
+						const prior = arrayTypes.get(columnIndex);
+						if (
+							cell === undefined ||
+							(prior !== undefined &&
+								(prior.typeOid !== cell.typeOid ||
+									prior.widening?.replayOid !== cell.widening?.replayOid ||
+									prior.widening?.sourceSchema !==
+										cell.widening?.sourceSchema ||
+									prior.widening?.sourceType !== cell.widening?.sourceType))
+						) {
+							throw new InvalidOperationError(
+								`NQL binding ${name}.${column}`,
+								'PostgreSQL array text evidence is missing or inconsistent',
+							);
+						}
+						arrayTypes.set(columnIndex, cell);
+						parameters.push(
+							JSON.stringify([
+								cell.textBase64,
+								cell.binaryBase64,
+								cell.encoding,
+							]),
 						);
+						return typeCast(createParamRef(nextParam++), 'pg_catalog.text');
 					}
-					arrayTypes.set(columnIndex, cell);
-					parameters.push(
-						JSON.stringify([cell.textBase64, cell.binaryBase64, cell.encoding]),
+					// The driver decoded a returned JSON cell into its JSON value; it
+					// goes back as JSON text, or the driver would send an array as a
+					// PostgreSQL array (#1171, #1181). This reads the values pg's default
+					// json/jsonb parsers return.
+					const rebound = rebindReturnedCell(
+						binding.decodedJsonColumns === undefined
+							? 'unreported'
+							: Object.hasOwn(binding.decodedJsonColumns, column)
+								? binding.decodedJsonColumns[column]
+								: undefined,
+						pgType,
+						value,
+						jsonNulls?.get(column),
 					);
-					return typeCast(createParamRef(nextParam++), 'pg_catalog.text');
-				}
-				// The driver decoded a returned JSON cell into its JSON value; it
-				// goes back as JSON text, or the driver would send an array as a
-				// PostgreSQL array (#1171, #1181). This reads the values pg's default
-				// json/jsonb parsers return.
-				const rebound = rebindReturnedCell(
-					binding.decodedJsonColumns === undefined
-						? 'unreported'
-						: Object.hasOwn(binding.decodedJsonColumns, column)
-							? binding.decodedJsonColumns[column]
-							: undefined,
-					pgType,
-					value,
-				);
-				parameters.push(rebound);
-				const paramRef = createParamRef(nextParam++);
-				if (pgType === undefined) return paramRef;
-				const cast = runtimeBindingCast(paramRef, pgType);
-				return isKnownNativeArrayType(pgType)
-					? guardTypedArrayValue(rebound, cast, `NQL binding ${name}.${column}`)
-					: cast;
-			}),
-		},
-	}));
+					parameters.push(rebound);
+					const paramRef = createParamRef(nextParam++);
+					if (pgType === undefined) return paramRef;
+					const cast = runtimeBindingCast(paramRef, pgType);
+					return isKnownNativeArrayType(pgType)
+						? guardTypedArrayValue(
+								rebound,
+								cast,
+								`NQL binding ${name}.${column}`,
+							)
+						: cast;
+				}),
+			},
+		};
+	});
 	return {
 		cte: commonTableExpression(
 			cteName,
@@ -6221,6 +6245,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				positional: true,
 				...(arrayInput !== undefined && { arrayInput }),
 				...(nqlArrayCapture !== undefined && { nqlArrayCapture }),
+				...(producer !== undefined && { markJsonNulls: true }),
 				...(cursorSlots !== undefined
 					? {
 							textResults: requiresTextResultFormat(projection)
@@ -6329,11 +6354,25 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		} else {
 			const cursorParsers =
 				cursorSlots === undefined ? undefined : cursorResultParsers.get(result);
+			const jsonFields =
+				producer === undefined
+					? undefined
+					: slots.flatMap(({ key }, index) =>
+							decodedJsonKind(fields[index]?.dataTypeID ?? 0) === 'json'
+								? [{ index, key }]
+								: [],
+						);
 			rows = returnsRowsWithoutData(guardedQuery)
 				? []
 				: result.rows.map((row, index) => {
 						if (cursorSlots === undefined) {
+							const jsonNulls =
+								jsonFields === undefined
+									? undefined
+									: takeJsonNullCells(row, jsonFields);
 							const data = materializeExecutedResultRow(row, slots);
+							if (jsonNulls !== undefined)
+								issueValue(data, NQL_BINDING_JSON_NULLS, jsonNulls);
 							if (arraySlots !== undefined && arrayRows !== undefined) {
 								const cells = new Map<string, ReturnedArrayCell>();
 								for (const [
@@ -9407,6 +9446,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				options.textResults ?? false,
 				options.arrayInput,
 				options.nqlArrayCapture,
+				options.markJsonNulls,
 			);
 			if (client) {
 				const session = transactionSessions.get(client);
@@ -9580,6 +9620,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		textResults: ResultDecodingMode = false,
 		arrayInput?: ArrayInputCheck,
 		nqlArrayCapture?: NqlArrayCapture,
+		markJsonNulls = false,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],
@@ -9654,7 +9695,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								cursorParsers.push(parse);
 								return (value: string) => value;
 							}
-							return format === 'binary' ? parse : parser;
+							const marked = markJsonNulls && decodedJsonKind(oid) === 'json';
+							if (format === 'binary')
+								return marked
+									? markJsonNullCells(parse, (wire) =>
+											binaryJsonText(oid, wire),
+										)
+									: parse;
+							return marked ? markJsonNullCells(parser, String) : parser;
 						},
 					};
 				}

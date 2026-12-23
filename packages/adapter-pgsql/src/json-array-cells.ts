@@ -232,6 +232,52 @@ export function decodedJsonKind(
 	return undefined;
 }
 
+/** A JSON null the driver decoded to null or undefined. */
+class JsonNullCell {
+	constructor(
+		readonly text: string,
+		readonly value: null | undefined,
+	) {}
+}
+
+/**
+ * Wrap the parser of a json/jsonb field. pg parses only a cell that is not
+ * SQL NULL, so a JSON null is known here and nowhere after.
+ */
+export function markJsonNullCells<TWire>(
+	parser: (wire: TWire) => unknown,
+	textOf: (wire: TWire) => string,
+): (wire: TWire) => unknown {
+	return (wire) => {
+		const value = parser(wire);
+		if (value !== null && value !== undefined) return value;
+		const text = textOf(wire);
+		return text.trim() === 'null' ? new JsonNullCell(text, value) : value;
+	};
+}
+
+/** The JSON text of a binary json or jsonb cell; jsonb starts with a version byte. */
+export function binaryJsonText(typeOid: number, wire: Buffer | string): string {
+	const bytes = Buffer.from(wire as string);
+	return bytes.toString('utf8', typeOid === 3802 ? 1 : 0);
+}
+
+/** Give marked cells back as decoded and return their JSON text by column. */
+export function takeJsonNullCells(
+	row: unknown[],
+	jsonFields: readonly { readonly index: number; readonly key: string }[],
+): ReadonlyMap<string, string> | undefined {
+	let texts: Map<string, string> | undefined;
+	for (const { index, key } of jsonFields) {
+		const cell = row[index];
+		if (!(cell instanceof JsonNullCell)) continue;
+		row[index] = cell.value;
+		texts ??= new Map();
+		texts.set(key, cell.text);
+	}
+	return texts;
+}
+
 const jsonTexts = (value: unknown): unknown =>
 	Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype
 		? value.map((item) =>
@@ -257,12 +303,16 @@ const jsonTexts = (value: unknown): unknown =>
  * reports no result metadata) the cast type decides, and it cannot tell a
  * domain over json from another type: there a returned array of such a domain
  * still travels as a PostgreSQL array.
+ *
+ * `jsonNull` is the text of a json/jsonb cell that held a JSON null.
  */
 export function rebindReturnedCell(
 	decoded: 'json' | 'jsonArray' | undefined | 'unreported',
 	pgType: string | undefined,
 	value: unknown,
+	jsonNull?: string,
 ): unknown {
+	if (jsonNull !== undefined) return jsonNull;
 	if (value === null || value === undefined) return value;
 	if (decoded !== 'unreported') {
 		if (decoded === 'json') return JSON.stringify(value);

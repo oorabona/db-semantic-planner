@@ -23,7 +23,11 @@ import type {
 	UpsertIntent,
 	WhereIntent,
 } from '@dbsp/types';
-import { issueValue, PARAM_INTENT_IDENTITY } from '@dbsp/types/internal';
+import {
+	issueValue,
+	NQL_BINDING_JSON_NULLS,
+	PARAM_INTENT_IDENTITY,
+} from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import {
 	createPgCompileOnlyAdapter,
@@ -1360,6 +1364,16 @@ describe('NQL bind CTE identifier injection defense', () => {
 		);
 		if (!compiled.success || !compiled.ast)
 			throw new Error('NQL compilation failed');
+		// Such a row keeps its private evidence; only the caller's cells count.
+		const returnedByAnEarlierProgram = (row: Record<string, unknown>) =>
+			issueValue(
+				row,
+				NQL_BINDING_JSON_NULLS,
+				new Map([
+					['jb', 'null'],
+					['j', 'null'],
+				]),
+			);
 		const bundle: CompiledNqlQuery = {
 			...compiled.ast,
 			runtimeBindings: new Map([
@@ -1369,8 +1383,8 @@ describe('NQL bind CTE identifier injection defense', () => {
 						columns: ['jb', 'j'],
 						rows: [
 							{ jb: [], j: [1, 2] },
-							{ jb: 'a', j: { a: [1] } },
-							{ jb: 5, j: null },
+							returnedByAnEarlierProgram({ jb: 'a', j: { a: [1] } }),
+							returnedByAnEarlierProgram({ jb: 5, j: null }),
 						],
 						decodedJsonColumns: { jb: 'json', j: 'json' },
 					},
