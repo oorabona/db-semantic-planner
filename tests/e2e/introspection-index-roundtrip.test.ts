@@ -672,13 +672,13 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			]);
 		});
 
-		it.each([
+		it.for([
 			{ differs: 'a referenced column', table: 'room', columns: 'r, note' },
 			{ differs: 'the referenced order', table: 'room', columns: 'valid, r' },
 			{ differs: 'the referenced table', table: 'annex', columns: 'r, valid' },
 		])(
 			'renders a copied ordinary foreign key that differs from a removed temporal one by $differs',
-			async ({ table, columns, skip }) => {
+			async ({ table, columns }, { skip }) => {
 				if ((await serverVersion()) < 180000) skip();
 				await createSource(
 					`CREATE TABLE $s.room (r daterange, valid daterange, note daterange, CONSTRAINT room_swap UNIQUE (valid, r), CONSTRAINT room_period UNIQUE (r, valid WITHOUT OVERLAPS), CONSTRAINT room_note UNIQUE (r, note));
