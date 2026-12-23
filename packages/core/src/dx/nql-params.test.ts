@@ -1474,6 +1474,12 @@ describe('NQL read hook lifecycle', () => {
 		const orm = createOrm({ schema: db, adapter, hooks });
 		await orm.nql`users | select id`.all();
 		await orm.nql`users | where id = 2 | select id`.all();
+		expect(reported[0]?.where).toEqual({
+			kind: 'comparison',
+			field: 'active',
+			operator: 'eq',
+			value: true,
+		});
 		expect(
 			reported.map((intent) => {
 				const { sql, parameters } = adapter.compile(
@@ -1491,7 +1497,7 @@ describe('NQL read hook lifecycle', () => {
 		]);
 	});
 
-	it('copies a planned default filter stored as a document before each hook (#1514)', async () => {
+	it('copies a planned default filter stored as a document before a hook edits it (#1514)', async () => {
 		const db = schema(
 			{ users: { id: 'integer', active: 'boolean', profile: 'json' } } as const,
 			undefined,
@@ -1503,24 +1509,29 @@ describe('NQL read hook lifecycle', () => {
 			executed.push(query as CompiledQuery);
 			return { rows: [] as T[], rowCount: 1 };
 		};
+		const failure = new Error('hook failed after its edit');
 		const hooks = createHookManager().beforeMutation((ctx) => {
 			const data = ctx.data as { profile: { value: unknown } };
 			data.profile.value = false;
-			throw new Error('hook failed');
+			throw failure;
 		});
+		const onHookError = vi.fn((_error: Error) => 'continue' as const);
 		const orm = createOrm({
 			schema: db,
 			adapter,
 			hooks,
-			onHookError: () => 'continue',
+			onHookError,
 		});
-		const profile = orm.select('users').plan().intent.where;
+		const profile = orm.select('users').plan().intent
+			.where as unknown as Record<string, boolean | string>;
 		await orm.insert('users').values({ id: 1, profile }).execute();
 		expect(executed[0]?.parameters).toEqual([
 			1,
 			{ kind: 'comparison', field: 'active', operator: 'eq', value: true },
 		]);
 		expect(profile).toEqual(eq('active', true));
+		// The hook reached its edit: its own error stopped it, once.
+		expect(onHookError.mock.calls.map(([error]) => error)).toEqual([failure]);
 	});
 
 	it('ignores a return that changes the source, as a whole', async () => {

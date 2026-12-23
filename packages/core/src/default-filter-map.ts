@@ -23,8 +23,21 @@ export function getDefaultFilter(
 	return filters && Object.hasOwn(filters, table) ? filters[table] : undefined;
 }
 
-/** The occurrences builders added to a root WHERE, each with the filter it copies. */
-const injectedDefaultFilters = new WeakMap<object, WhereIntent>();
+/**
+ * The occurrences builders added to a root WHERE, each with the filter it
+ * copies. Copies of this module loaded in one process share it: an intent one
+ * of them built may be planned by another.
+ */
+const INJECTED_FILTERS = Symbol.for('@dbsp/core/injected-default-filters:v1');
+const registryHost = globalThis as typeof globalThis & {
+	[INJECTED_FILTERS]?: WeakMap<object, WhereIntent>;
+};
+const injectedDefaultFilters =
+	registryHost[INJECTED_FILTERS] ?? new WeakMap<object, WhereIntent>();
+if (registryHost[INJECTED_FILTERS] === undefined)
+	Object.defineProperty(registryHost, INJECTED_FILTERS, {
+		value: injectedDefaultFilters,
+	});
 
 /**
  * The occurrence of a default filter a builder adds to a root WHERE. It is a

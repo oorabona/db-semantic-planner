@@ -2609,6 +2609,8 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		compiledIntent: Extract<CompiledNqlIntent, { kind: 'query' }>,
 	): QueryIntent {
 		const intent = compiledIntent.intent;
+		// Without hooks nothing reads the reported intent.
+		if (this.hookStore === undefined) return intent;
 		// A root that is a binding has no default filter of its own.
 		if (
 			!this.defaultFilters ||

@@ -27,7 +27,7 @@ import {
 	subquery,
 } from '@dbsp/core';
 import type { WhereIntent } from '@dbsp/types';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
 const definition = {
@@ -398,6 +398,77 @@ it('applies the default filter beside an authored occurrence of the same object 
 	expect({ sql: other.sql, parameters: other.parameters }).toEqual({
 		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts.id = $2',
 		parameters: [8, 7],
+	});
+	const equal = adapter.compile(
+		plan(built, db.model, { defaultFilters: { posts: eq('id', 7) } }),
+		{ model: db.model },
+	);
+	expect({ sql: equal.sql, parameters: equal.parameters }).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts.id = $2',
+		parameters: [7, 7],
+	});
+
+	// Without a filter in force the builder's occurrence is an ordinary condition.
+	const unfiltered = adapter.compile(plan(built, db.model), {
+		model: db.model,
+	});
+	expect({ sql: unfiltered.sql, parameters: unfiltered.parameters }).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1',
+		parameters: [7],
+	});
+});
+
+it('recognises a filter injected by another loaded copy of core (#1514)', async () => {
+	const shared = eq('id', 7);
+	const db = schema(definition, undefined, {
+		defaultFilters: { posts: shared },
+	});
+	const built = createOrm({
+		schema: db,
+		adapter: createPgCompileOnlyAdapter({ model: db.model }),
+	})
+		.select('posts')
+		.columns(['title'])
+		.plan().intent;
+	vi.resetModules();
+	const otherCore = await import('@dbsp/core');
+	const otherAdapter = await import('../pgsql-adapter.js');
+	expect(otherCore.plan).not.toBe(plan);
+	const { sql, parameters } = otherAdapter
+		.createPgCompileOnlyAdapter({ model: db.model })
+		.compile(
+			otherCore.plan(built, db.model, { defaultFilters: { posts: shared } }),
+			{ model: db.model },
+		);
+	expect({ sql, parameters }).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1',
+		parameters: [7],
+	});
+});
+
+it('binds a reused injected filter to the relation it is written for (#1514)', () => {
+	const db = schema(
+		{
+			users: { id: { type: 'integer', primaryKey: true }, active: 'boolean' },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				userId: ref('users', { as: 'user' }),
+				active: 'boolean',
+			},
+		} as const,
+		undefined,
+		{ defaultFilters: { posts: eq('active', true) } },
+	);
+	const orm = createOrm({
+		schema: db,
+		adapter: createPgCompileOnlyAdapter({ model: db.model }),
+	});
+	const where = orm.select('posts').plan().intent.where!;
+	expect(
+		orm.select('posts').columns(['id']).where(exists('user', { where })).dump(),
+	).toMatchObject({
+		sql: 'SELECT posts.id FROM posts WHERE posts.active = $1 AND EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts."userId" = users_exists_0.id AND users_exists_0.active = $2)',
+		params: [true, true],
 	});
 });
 
