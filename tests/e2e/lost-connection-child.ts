@@ -60,6 +60,18 @@ async function loseDuring(statement: Promise<unknown>): Promise<unknown> {
 	return result.value;
 }
 
+/** Ends the backend once its COMMIT is running. */
+async function loseDuringCommit(): Promise<void> {
+	const { processID } = clients.at(-1) as unknown as { processID: number };
+	for (;;) {
+		const { rowCount } = await admin.query(
+			"SELECT FROM pg_catalog.pg_stat_activity WHERE pid = $1 AND state = 'active' AND query = 'COMMIT'",
+			[processID],
+		);
+		if (rowCount) return lose();
+	}
+}
+
 function applicationStep(apply: (tx: PgApplicationStepTx) => Promise<void>) {
 	return migratePg(
 		pool,
@@ -92,6 +104,23 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 	'transaction, end': () => adapter.transaction(() => lose()),
 	'transaction, running statement': () =>
 		adapter.transaction((tx) => loseDuring(tx.executeRaw(sleep))),
+	'transaction, running commit': async () => {
+		let losing: Promise<void> | undefined;
+		try {
+			return await adapter.transaction(async (tx) => {
+				for (const sql of [
+					'CREATE TEMP TABLE employees (id integer)',
+					'CREATE FUNCTION pg_temp.wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_sleep(30); RETURN NULL; END $$',
+					'CREATE CONSTRAINT TRIGGER wait AFTER INSERT ON pg_temp.employees DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp.wait()',
+					'INSERT INTO pg_temp.employees VALUES (1)',
+				])
+					await tx.executeRaw(sql);
+				losing = loseDuringCommit();
+			});
+		} finally {
+			await losing;
+		}
+	},
 	'transaction, error of the callback': () =>
 		adapter.transaction(async () => {
 			await lose();
@@ -117,7 +146,12 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 			await lose();
 			return pinned.executeRaw('SELECT 1');
 		}),
-	'pinned, end': () => adapter.withPinnedConnection(() => lose()),
+	'pinned, end': () =>
+		adapter.withPinnedConnection(async (pinned) => {
+			const rows = await pinned.executeRaw('SELECT 1 AS n');
+			await lose();
+			return rows;
+		}),
 	'pinned, running statement': () =>
 		adapter.withPinnedConnection((pinned) =>
 			loseDuring(pinned.executeRaw(sleep)),

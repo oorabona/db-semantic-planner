@@ -635,6 +635,8 @@ const BORROWED_TRANSACTION_ABORT_SIGNAL_MESSAGE =
 const BORROWED_PINNED_CONNECTION_ABORT_SIGNAL_MESSAGE =
 	'AbortSignal is only supported for a pool-owned withPinnedConnection(); it cannot be used with a borrowed or nested pinned connection because dbsp does not own that connection.';
 
+const ADVISORY_LOCK_LOST_MESSAGE =
+	'PostgreSQL released the advisory lock before the callback ended, because the connection was lost. Another session may have taken it. Work that was already committed stays committed.';
 const ADVISORY_LOCK_CLEANUP_OWNERSHIP_MESSAGE =
 	'the session may still hold the advisory lock; pool-owned connections are destroyed to free it, but borrowed connections remain caller-owned and must not be returned to a pool while they may still hold the lock';
 
@@ -7316,9 +7318,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				try {
 					await this.unlockAdvisoryLock(pgLocked, lockKey);
 				} catch (cleanupError) {
-					// PostgreSQL released the lock when the session ended.
 					const lost = pgLocked.client && lostPgCheckout(pgLocked.client);
-					if (lost) throw hasOriginalError ? originalError : lost;
+					if (lost) {
+						if (hasOriginalError) throw originalError;
+						// Another session may have held the lock while the callback ran.
+						throw new Error(ADVISORY_LOCK_LOST_MESSAGE, { cause: lost.cause });
+					}
 					if (hasOriginalError) {
 						throw createCleanupFailureError(
 							`PostgreSQL advisory lock cleanup failed: pg_advisory_unlock failed after the advisory lock body failed; ${ADVISORY_LOCK_CLEANUP_OWNERSHIP_MESSAGE}`,
@@ -7509,8 +7514,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			this.closeScopeAndAssertChildren(scopeState);
 			await this.drainScopeWork(scopeState);
 			this.throwIfScopePoisoned(scopeState);
-			const lost = lostPgCheckout(client);
-			if (lost) throw lost;
+			// No check for a lost connection: completed statements are committed,
+			// and a rejection would invite the caller to run them again.
 			return result;
 		} catch (error) {
 			let pinnedError = error;

@@ -52,6 +52,7 @@ describe('a connection lost while dbsp holds it', () => {
 		['transaction, next call', [lost(killed), killed]],
 		['transaction, end', [lost(killed), killed]],
 		['transaction, running statement', [killed]],
+		['transaction, running commit', [killed]],
 		[
 			'transaction, error of the callback',
 			[{ message: 'application failure' }],
@@ -64,11 +65,19 @@ describe('a connection lost while dbsp holds it', () => {
 		['idle limit, next call', [lost(idle), idle]],
 		['idle limit, end', [lost(idle), idle]],
 		['pinned, next call', [lost(killed), killed]],
-		['pinned, end', [lost(killed), killed]],
 		['pinned, running statement', [killed]],
 		['pinned, statement that ends the session', [killed]],
 		['pinned, introspection', [killed]],
-		['advisory lock', [lost(killed), killed]],
+		[
+			'advisory lock',
+			[
+				{
+					message:
+						'PostgreSQL released the advisory lock before the callback ended, because the connection was lost. Another session may have taken it. Work that was already committed stays committed.',
+				},
+				killed,
+			],
+		],
 		[
 			'advisory lock, error of the callback',
 			[{ message: 'application failure' }],
@@ -109,6 +118,8 @@ describe('a connection lost while dbsp holds it', () => {
 	);
 
 	it.each([
+		// Its statements are committed one by one.
+		['pinned, end', [{ n: 1 }]],
 		// The callback's outcome stands: PostgreSQL released the lock itself.
 		['run lock, end', { kind: 'acquired' }],
 		['REPL at the prompt', 'usable'],

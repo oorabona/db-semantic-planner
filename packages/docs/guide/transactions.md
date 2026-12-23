@@ -73,11 +73,13 @@ When either session-ending limit expires, `transaction()` rejects with `PgTransa
 
 ## Losing the connection
 
-PostgreSQL can end a connection at any time: an administrator ends the session, the server restarts, or a limit configured on the server expires. PostgreSQL rolls the transaction back.
+PostgreSQL can end a connection at any time: an administrator ends the session, the server restarts, or a limit configured on the server expires. On a connection from the pool, dbsp then rejects, and the connection leaves the pool. The `cause` of the error is the one PostgreSQL sent, for example with the code `57P01`. A statement that was running rejects with PostgreSQL's error itself.
 
-On a connection from the pool, `transaction()`, `withPinnedConnection()`, `withAdvisoryLock()` and streams then reject, and the connection leaves the pool. The `cause` of the error is the one PostgreSQL sent, for example with the code `57P01`. A statement that was running rejects with PostgreSQL's error itself.
+- **`transaction()` and streams** reject, and PostgreSQL rolls the transaction back. If the connection is lost while the commit itself is running, the call rejects too, but the commit may have succeeded: check your data before you retry.
+- **`withPinnedConnection()`** rejects only if a statement runs or is sent after the loss. Otherwise it returns the callback's result, because each completed statement is already committed.
+- **`withAdvisoryLock()`** rejects even if every statement succeeded. PostgreSQL released the lock when the connection ended, so another session may have entered while your callback was still running. Work that was already committed stays committed.
 
-If the callback is doing other work at that moment, the call rejects at the callback's next statement, or when the callback ends. dbsp cannot stop your code, and rejecting earlier would let you retry while the first attempt is still running. The limits of the previous section, set as options, reject without waiting for the callback.
+If the callback is doing other work at that moment, dbsp reports the loss at the callback's next statement, or when the callback ends. dbsp cannot stop your code, and rejecting earlier would let you retry while the first attempt is still running. The limits of the previous section, set as options, reject without waiting for the callback.
 
 A client you lent to dbsp stays yours: listen to its `error` event, because Node ends the process when nobody does. For the idle connections of your pool, use `pool.on('error', handler)`.
 
