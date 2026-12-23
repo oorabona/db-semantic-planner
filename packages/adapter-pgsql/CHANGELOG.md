@@ -1,5 +1,44 @@
 # Changelog
 
+## [13.1.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v13.0.1...adapter-pgsql-v13.1.0) (2026-12-23)
+
+
+### Features
+
+* **core:** Accept a subquery() body in rawExists ([#1772](https://github.com/oorabona/db-semantic-planner/issues/1772)) ([2a14449](https://github.com/oorabona/db-semantic-planner/commit/2a14449756ea63fbf7bd7c40d96bcfd0a21cfff2)), closes [#1734](https://github.com/oorabona/db-semantic-planner/issues/1734)
+* **core:** Choose whether a CTE is materialized ([#1760](https://github.com/oorabona/db-semantic-planner/issues/1760)) ([526815f](https://github.com/oorabona/db-semantic-planner/commit/526815f2c9935ace01da9fb00314dfddf1ea459a)), closes [#1735](https://github.com/oorabona/db-semantic-planner/issues/1735)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Compute windows before the cursor boundary ([#1773](https://github.com/oorabona/db-semantic-planner/issues/1773)) ([e679b01](https://github.com/oorabona/db-semantic-planner/commit/e679b0141f6b06675ac08d9d574988cddf323716)), closes [#1607](https://github.com/oorabona/db-semantic-planner/issues/1607)
+* **adapter-pgsql:** End the wait for a pool connection on abort ([#1748](https://github.com/oorabona/db-semantic-planner/issues/1748)) ([222ab5d](https://github.com/oorabona/db-semantic-planner/commit/222ab5db982250e613809474192f31ad8ecc8831)), closes [#1737](https://github.com/oorabona/db-semantic-planner/issues/1737)
+* **adapter-pgsql:** Keep a backslash in a string constant under every setting ([#1788](https://github.com/oorabona/db-semantic-planner/issues/1788)) ([9101487](https://github.com/oorabona/db-semantic-planner/commit/9101487c0c25c2313b50e71264d4267ece3e6bb4))
+* **adapter-pgsql:** Keep a JSON null when an NQL binding is written back ([#1765](https://github.com/oorabona/db-semantic-planner/issues/1765)) ([6500394](https://github.com/oorabona/db-semantic-planner/commit/650039404a2c73e91fde219e9e4e55f3b1ff8b0c)), closes [#1633](https://github.com/oorabona/db-semantic-planner/issues/1633)
+* **adapter-pgsql:** Keep configured settings when an event trigger changes them ([#1744](https://github.com/oorabona/db-semantic-planner/issues/1744)) ([324fbc6](https://github.com/oorabona/db-semantic-planner/commit/324fbc606f4ab8256bc160fa3c64ce3478749237)), closes [#1612](https://github.com/oorabona/db-semantic-planner/issues/1612) [#1745](https://github.com/oorabona/db-semantic-planner/issues/1745)
+* **adapter-pgsql:** Keep the numeric parser selected for each result position ([#1746](https://github.com/oorabona/db-semantic-planner/issues/1746)) ([e881e4c](https://github.com/oorabona/db-semantic-planner/commit/e881e4c25549ba247091f105dd34f3800e3e93ed)), closes [#1622](https://github.com/oorabona/db-semantic-planner/issues/1622)
+* **adapter-pgsql:** Match table pattern punctuation literally ([#1757](https://github.com/oorabona/db-semantic-planner/issues/1757)) ([e8dbec1](https://github.com/oorabona/db-semantic-planner/commit/e8dbec1b52b47fd331bcecc7b22ce791162b6efc)), closes [#1548](https://github.com/oorabona/db-semantic-planner/issues/1548)
+* **adapter-pgsql:** Match the owning table in the primary-key join ([#1738](https://github.com/oorabona/db-semantic-planner/issues/1738)) ([7b83b59](https://github.com/oorabona/db-semantic-planner/commit/7b83b592feeaac04a23cfa312ad15974dfe47eea)), closes [#1524](https://github.com/oorabona/db-semantic-planner/issues/1524)
+* **adapter-pgsql:** Recreate multi-column UNIQUE constraints from a snapshot ([#1774](https://github.com/oorabona/db-semantic-planner/issues/1774)) ([9317cfc](https://github.com/oorabona/db-semantic-planner/commit/9317cfc3456cac7d8355f680ee9c4417ea77e600)), closes [#1531](https://github.com/oorabona/db-semantic-planner/issues/1531)
+* **core:** Keep an authored condition equal to the default filter ([#1739](https://github.com/oorabona/db-semantic-planner/issues/1739)) ([26f96e9](https://github.com/oorabona/db-semantic-planner/commit/26f96e92da5aa3bc7bb4a014cea2e66436ccbbef)), closes [#1514](https://github.com/oorabona/db-semantic-planner/issues/1514)
+* **core:** Keep an include key on its include in an include filter ([#1775](https://github.com/oorabona/db-semantic-planner/issues/1775)) ([19c679b](https://github.com/oorabona/db-semantic-planner/commit/19c679bd1eb3094ef4fe20197c5e9e9fd07b5803)), closes [#1593](https://github.com/oorabona/db-semantic-planner/issues/1593)
+* **core:** Keep NOT IN when the outer key can be NULL ([#1758](https://github.com/oorabona/db-semantic-planner/issues/1758)) ([c252679](https://github.com/oorabona/db-semantic-planner/commit/c252679cea03cc6a11920428a7429fcd719ea66e)), closes [#1562](https://github.com/oorabona/db-semantic-planner/issues/1562) [#1578](https://github.com/oorabona/db-semantic-planner/issues/1578)
+* **core:** Return a declared column before a member of its table ref ([#1779](https://github.com/oorabona/db-semantic-planner/issues/1779)) ([1191b80](https://github.com/oorabona/db-semantic-planner/commit/1191b803b086d0cb6871f3d9fab5f3e87dfa2ae2)), closes [#1703](https://github.com/oorabona/db-semantic-planner/issues/1703) [#1707](https://github.com/oorabona/db-semantic-planner/issues/1707) [#1728](https://github.com/oorabona/db-semantic-planner/issues/1728) [#1699](https://github.com/oorabona/db-semantic-planner/issues/1699)
+
+
+### Performance Improvements
+
+* **adapter-pgsql:** Read the catalogue less often while adopting tables ([#1777](https://github.com/oorabona/db-semantic-planner/issues/1777)) ([ba141a0](https://github.com/oorabona/db-semantic-planner/commit/ba141a05357a48832fa30a62234d929604668c49)), closes [#852](https://github.com/oorabona/db-semantic-planner/issues/852)
+* **core:** Prepare bulk insert rows with fewer copies ([#1769](https://github.com/oorabona/db-semantic-planner/issues/1769)) ([5594a3b](https://github.com/oorabona/db-semantic-planner/commit/5594a3bd6535e6a6b05ab30d2007cfb314f296b3)), closes [#1314](https://github.com/oorabona/db-semantic-planner/issues/1314)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 11.1.0
+    * @dbsp/types bumped to 10.1.0
+
 ## [13.0.1](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v13.0.0...adapter-pgsql-v13.0.1) (2026-12-20)
 
 

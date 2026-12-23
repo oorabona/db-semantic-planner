@@ -1,5 +1,20 @@
 # Changelog
 
+## [10.1.0](https://github.com/oorabona/db-semantic-planner/compare/types-v10.0.0...types-v10.1.0) (2026-12-23)
+
+
+### Features
+
+* **core:** Choose whether a CTE is materialized ([#1760](https://github.com/oorabona/db-semantic-planner/issues/1760)) ([526815f](https://github.com/oorabona/db-semantic-planner/commit/526815f2c9935ace01da9fb00314dfddf1ea459a)), closes [#1735](https://github.com/oorabona/db-semantic-planner/issues/1735)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Compute windows before the cursor boundary ([#1773](https://github.com/oorabona/db-semantic-planner/issues/1773)) ([e679b01](https://github.com/oorabona/db-semantic-planner/commit/e679b0141f6b06675ac08d9d574988cddf323716)), closes [#1607](https://github.com/oorabona/db-semantic-planner/issues/1607)
+* **adapter-pgsql:** End the wait for a pool connection on abort ([#1748](https://github.com/oorabona/db-semantic-planner/issues/1748)) ([222ab5d](https://github.com/oorabona/db-semantic-planner/commit/222ab5db982250e613809474192f31ad8ecc8831)), closes [#1737](https://github.com/oorabona/db-semantic-planner/issues/1737)
+* **adapter-pgsql:** Keep a JSON null when an NQL binding is written back ([#1765](https://github.com/oorabona/db-semantic-planner/issues/1765)) ([6500394](https://github.com/oorabona/db-semantic-planner/commit/650039404a2c73e91fde219e9e4e55f3b1ff8b0c)), closes [#1633](https://github.com/oorabona/db-semantic-planner/issues/1633)
+* **adapter-pgsql:** Match table pattern punctuation literally ([#1757](https://github.com/oorabona/db-semantic-planner/issues/1757)) ([e8dbec1](https://github.com/oorabona/db-semantic-planner/commit/e8dbec1b52b47fd331bcecc7b22ce791162b6efc)), closes [#1548](https://github.com/oorabona/db-semantic-planner/issues/1548)
+
 ## [10.0.0](https://github.com/oorabona/db-semantic-planner/compare/types-v9.0.0...types-v10.0.0) (2026-12-19)
 
 

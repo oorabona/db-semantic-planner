@@ -1,5 +1,14 @@
 # Changelog
 
+## [5.0.1](https://github.com/oorabona/db-semantic-planner/compare/nql-v5.0.0...nql-v5.0.1) (2026-12-23)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 10.1.0
+
 ## [5.0.0](https://github.com/oorabona/db-semantic-planner/compare/nql-v4.0.0...nql-v5.0.0) (2026-12-19)
 
 

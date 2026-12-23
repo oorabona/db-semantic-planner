@@ -1,5 +1,22 @@
 # Changelog
 
+## [8.0.2](https://github.com/oorabona/db-semantic-planner/compare/cli-v8.0.1...cli-v8.0.2) (2026-12-23)
+
+
+### Performance Improvements
+
+* **adapter-pgsql:** Read the catalogue less often while adopting tables ([#1777](https://github.com/oorabona/db-semantic-planner/issues/1777)) ([ba141a0](https://github.com/oorabona/db-semantic-planner/commit/ba141a05357a48832fa30a62234d929604668c49)), closes [#852](https://github.com/oorabona/db-semantic-planner/issues/852)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 13.1.0
+    * @dbsp/core bumped to 11.1.0
+    * @dbsp/nql bumped to 5.0.1
+    * @dbsp/types bumped to 10.1.0
+
 ## [8.0.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v8.0.0...cli-v8.0.1) (2026-12-20)
 
 
