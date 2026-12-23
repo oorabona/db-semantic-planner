@@ -78,7 +78,8 @@ export interface IntrospectionOptions extends SchemaScopeOptions {
 	readonly schema?: string;
 	/**
 	 * Tables to exclude. With a `*`, a pattern matches any characters there and one
-	 * character at each `?`; without one it is an exact name.
+	 * character at each `?`; without one it is an exact name. Neither wildcard matches
+	 * a line break, and an emoji counts as two characters.
 	 */
 	readonly exclude?: readonly string[];
 	/** Tables to include, with the same patterns (default: all). Applied before exclude. */
@@ -2334,8 +2335,9 @@ function isTableInIntrospectionScope(
 }
 
 /**
- * Without `*` a pattern is an exact name. With one, `*` matches any characters,
- * `?` matches one, and every other character stands for itself.
+ * Without `*` a pattern is an exact name. With one, `*` matches any characters but
+ * line breaks, `?` matches one UTF-16 code unit but a line break, and every other
+ * character stands for itself.
  */
 function matchGlob(pattern: string, value: string): boolean {
 	if (!pattern.includes('*')) return pattern === value;
@@ -2343,5 +2345,5 @@ function matchGlob(pattern: string, value: string): boolean {
 		.replace(/[\\^$.+()[\]{}|]/g, '\\$&')
 		.replace(/\*/g, '.*')
 		.replace(/\?/g, '.');
-	return new RegExp(`^${source}$`, 'su').test(value);
+	return new RegExp(`^${source}$`).test(value);
 }
