@@ -156,28 +156,32 @@ while (true) {
     // process user
   }
 
-  if (!result.hasNextPage) break;
+  if (result.nextCursor === null) break;
   cursor = result.nextCursor;
 }
 ```
 
-**Options** (`CursorPaginateOptions` — `pagination-types.ts:88`):
+**Options** (`CursorPaginateOptions` — `pagination-types.ts:92`):
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `cursor` | `string \| null` | `null` | Cursor from previous page; `null` fetches the first page |
+| `cursor` | `string \| null` | `null` | Cursor from another page of the same query; `null` starts from the first row, or from the last one with `direction: 'backward'` |
 | `limit` | `number` | `20` | Rows per page |
 | `direction` | `'forward' \| 'backward'` | `'forward'` | Pagination direction |
 
-**Result** (`CursorPaginatedResult<T>` — `pagination-types.ts:113`):
+**Result** (`CursorPaginatedResult<T>` — `pagination-types.ts:118`):
 
 | Field | Type | Note |
 |-------|------|------|
 | `data` | `T[]` | Current page rows |
-| `nextCursor` | `string \| null` | Pass as `cursor` on the next call; `null` means no more pages |
-| `prevCursor` | `string \| null` | Pass as `cursor` with `direction: 'backward'` |
-| `hasNextPage` | `boolean` | |
-| `hasPrevPage` | `boolean` | |
+| `nextCursor` | `string \| null` | Pass as `cursor` with `direction: 'forward'` (the default) to read the following page; `null` when `hasNextPage` is false |
+| `prevCursor` | `string \| null` | Pass as `cursor` with `direction: 'backward'` to read the preceding page; `null` when `hasPrevPage` is false |
+| `hasNextPage` | `boolean` | More rows after this page |
+| `hasPrevPage` | `boolean` | More rows before this page |
+
+Both cursors and both flags follow the query's order, whichever `direction` the page was read in. The query looks one row ahead in the direction it reads. On the other side, the flag is true whenever a `cursor` was given, so that page can turn out empty if its rows changed in the meantime.
+
+A page that read no row has no cursor, even when a flag is true. On PostgreSQL, cursors and flags are computed before `afterQuery` hooks run, so a hook that removes rows does not change them.
 
 **Why prefer over offset pagination:**
 

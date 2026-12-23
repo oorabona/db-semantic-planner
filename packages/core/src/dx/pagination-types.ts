@@ -91,8 +91,9 @@ export interface PaginatedResult<T> {
  */
 export interface CursorPaginateOptions {
 	/**
-	 * Cursor pointing to the last item of the previous page.
-	 * Pass undefined/null for the first page.
+	 * Cursor returned with another page of the same query.
+	 * Pass undefined/null to start from the first row, or from the last one when
+	 * `direction` is 'backward'.
 	 */
 	readonly cursor?: string | null;
 
@@ -118,15 +119,29 @@ export interface CursorPaginatedResult<T> {
 	/** The data for the current page */
 	readonly data: T[];
 
-	/** Cursor for the next page (null if no more items) */
+	/**
+	 * Cursor for the next page in result order, whatever the direction of the
+	 * request. Pass it with `direction: 'forward'`. Null when `hasNextPage` is false
+	 * or the page read no row.
+	 */
 	readonly nextCursor: string | null;
 
-	/** Cursor for the previous page (null if at the beginning) */
+	/**
+	 * Cursor for the previous page in result order, whatever the direction of the
+	 * request. Pass it with `direction: 'backward'`. Null when `hasPrevPage` is false
+	 * or the page read no row.
+	 */
 	readonly prevCursor: string | null;
 
-	/** Whether there are more items after this page */
+	/**
+	 * Whether there are more items after this page. A backward page read with a
+	 * cursor reports true without checking.
+	 */
 	readonly hasNextPage: boolean;
 
-	/** Whether there are items before this page */
+	/**
+	 * Whether there are items before this page. A forward page read with a cursor
+	 * reports true without checking.
+	 */
 	readonly hasPrevPage: boolean;
 }

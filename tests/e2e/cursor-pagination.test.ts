@@ -221,8 +221,87 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				direction: 'backward',
 			});
 			expect(backFromForward.data).toEqual(a.data);
+			const forwardFromBack = await read.cursorPaginate({
+				cursor: previous.nextCursor,
+				limit: 2,
+			});
+			expect(forwardFromBack.data).toEqual(lastPage.data);
 		},
 	);
+
+	it('returns cursors that agree with the flags, in both directions', async () => {
+		const db = await orm();
+		const read = db
+			.select('posts')
+			.columns(['id'])
+			.where(lte('id', 4))
+			.orderBy('id');
+		const middle = {
+			data: [{ id: 2 }, { id: 3 }],
+			nextCursor: token({ id: 3 }),
+			prevCursor: token({ id: 2 }),
+			hasNextPage: true,
+			hasPrevPage: true,
+		};
+		const first = {
+			data: [{ id: 1 }, { id: 2 }],
+			nextCursor: token({ id: 2 }),
+			prevCursor: null,
+			hasNextPage: true,
+			hasPrevPage: false,
+		};
+		const last = {
+			data: [{ id: 3 }, { id: 4 }],
+			nextCursor: null,
+			prevCursor: token({ id: 3 }),
+			hasNextPage: false,
+			hasPrevPage: true,
+		};
+		const backward = (cursor: string | null, limit = 2) =>
+			read.cursorPaginate({ cursor, limit, direction: 'backward' });
+
+		expect(await backward(null)).toEqual(last);
+		expect(await backward(last.prevCursor)).toEqual(first);
+		expect(await backward(token({ id: 4 }))).toEqual(middle);
+		expect(await read.cursorPaginate({ limit: 2 })).toEqual(first);
+		expect(
+			await read.cursorPaginate({ cursor: first.nextCursor, limit: 2 }),
+		).toEqual(last);
+		expect(
+			await read.cursorPaginate({ cursor: token({ id: 1 }), limit: 2 }),
+		).toEqual(middle);
+		// One row anchors both cursors.
+		expect(await backward(token({ id: 3 }), 1)).toEqual({
+			data: [{ id: 2 }],
+			nextCursor: token({ id: 2 }),
+			prevCursor: token({ id: 2 }),
+			hasNextPage: true,
+			hasPrevPage: true,
+		});
+		const empty = { data: [], nextCursor: null, prevCursor: null };
+		expect(await backward(token({ id: 1 }))).toEqual({
+			...empty,
+			hasNextPage: true,
+			hasPrevPage: false,
+		});
+		expect(
+			await read.cursorPaginate({ cursor: token({ id: 4 }), limit: 2 }),
+		).toEqual({ ...empty, hasNextPage: false, hasPrevPage: true });
+		expect(await backward(null, 0)).toEqual({
+			...empty,
+			hasNextPage: false,
+			hasPrevPage: true,
+		});
+		const only = {
+			data: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }],
+			nextCursor: null,
+			prevCursor: null,
+			hasNextPage: false,
+			hasPrevPage: false,
+		};
+		expect(await backward(null, 4)).toEqual(only);
+		expect(await read.cursorPaginate({ limit: 4 })).toEqual(only);
+	});
 
 	it('uses false when the last NULL has no advancing key', async () => {
 		const db = await orm();
@@ -855,6 +934,43 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				{ id: 4, author: { id: 4, label: 'b' } },
 			],
 		]);
+	});
+
+	it('keeps the cursor of a page whose rows a hook removed', async () => {
+		const db = await orm(
+			createHookManager().afterQuery(<R>(_ctx: unknown, rows: R): R => {
+				return (rows as { id: number }[]).filter(({ id }) => id > 3) as R;
+			}),
+		);
+		const read = db
+			.select('posts')
+			.columns(['id'])
+			.where(lte('id', 4))
+			.orderBy('id');
+		const first = await read.cursorPaginate({ limit: 2 });
+		expect(first).toEqual({
+			data: [],
+			nextCursor: token({ id: 2 }),
+			prevCursor: null,
+			hasNextPage: true,
+			hasPrevPage: false,
+		});
+		expect(
+			(await read.cursorPaginate({ limit: 2, cursor: first.nextCursor })).data,
+		).toEqual([{ id: 4 }]);
+		expect(
+			await read.cursorPaginate({
+				limit: 1,
+				cursor: token({ id: 4 }),
+				direction: 'backward',
+			}),
+		).toEqual({
+			data: [],
+			nextCursor: token({ id: 3 }),
+			prevCursor: token({ id: 3 }),
+			hasNextPage: true,
+			hasPrevPage: true,
+		});
 	});
 
 	it('uses the seek and default filter of the root supplied by a before-query hook', async () => {
