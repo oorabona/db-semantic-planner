@@ -547,7 +547,8 @@ export async function executeGeneratorPlan(input: {
 	 * callback receives both the preflight executor and the executor inside the
 	 * admitted outcome transaction, so adoption never escapes that session.
 	 * `catalogRead` is given only while the steps are checked together, before
-	 * any claim opens. Without it the callback must read the catalogue again.
+	 * any claim opens. Without it a table comparison must read the catalogue
+	 * again.
 	 */
 	readonly verifyDeclaredAdoptionShape?: (
 		executor: TransitionJournalQueryable,
@@ -1234,8 +1235,10 @@ export async function executeGeneratorPlan(input: {
 		await input.recordAttempt(executionId);
 		const steps = managedSteps(manifest);
 		const adoptionPool = isPoolQueryable(input.pool) ? input.pool : undefined;
-		// This pass changes nothing, so one catalogue read serves every step. Each
-		// step reads again before its claim, and again inside it.
+		// One catalogue read serves every table compared in this pass; a sequence
+		// keeps its own query. A table that another session changes after that read
+		// is refused by the fresh reads before and inside its own claim, when
+		// earlier steps may already have committed.
 		const preflightCatalogRead: PgAdoptionCatalogRead = {};
 		for (const step of steps) {
 			if (step.lifecycle?.kind === 'adoption-refused')

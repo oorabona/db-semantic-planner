@@ -7890,7 +7890,7 @@ describe('PostgreSQL schema migration', () => {
 				`CREATE TABLE "${schema}"."${name}" ("id" integer PRIMARY KEY, "nickname" varchar)`,
 			);
 		const original = pg.Client.prototype.query;
-		let inventoryReads = 0;
+		const inventoryReads: { text: string; values: unknown[] }[] = [];
 		const query = vi
 			.spyOn(pg.Client.prototype, 'query')
 			.mockImplementation(function (this: pg.Client, ...args: unknown[]) {
@@ -7899,7 +7899,10 @@ describe('PostgreSQL schema migration', () => {
 						? args[0]
 						: (args[0] as { text?: string } | undefined)?.text;
 				if (text?.includes('partition_lookup_columns') === true)
-					inventoryReads += 1;
+					inventoryReads.push({
+						text,
+						values: (args[1] as unknown[] | undefined) ?? [],
+					});
 				return Reflect.apply(original, this, args);
 			} as typeof original);
 		try {
@@ -7917,7 +7920,30 @@ describe('PostgreSQL schema migration', () => {
 			query.mockRestore();
 		}
 		// One to plan, one before the first claim, then two for each table.
-		expect(inventoryReads).toBe(8);
+		expect(inventoryReads).toHaveLength(8);
+
+		// Whether an index backs a constraint is decided from one constraint scan.
+		const explained = await pool.query(
+			`EXPLAIN (ANALYZE, FORMAT JSON) ${inventoryReads[0]!.text}`,
+			inventoryReads[0]!.values,
+		);
+		type PlanNode = {
+			readonly 'Relation Name'?: string;
+			readonly Alias?: string;
+			readonly 'Actual Loops': number;
+			readonly Plans?: readonly PlanNode[];
+		};
+		const constraintScans: number[] = [];
+		const visit = (node: PlanNode): void => {
+			if (
+				node['Relation Name'] === 'pg_constraint' &&
+				/^k(_\d+)?$/.test(node.Alias ?? '')
+			)
+				constraintScans.push(node['Actual Loops']);
+			for (const child of node.Plans ?? []) visit(child);
+		};
+		visit(explained.rows[0]['QUERY PLAN'][0].Plan);
+		expect(constraintScans).toEqual([1]);
 	});
 
 	it('finds the same adoption differences from a shared catalogue read', async () => {
@@ -7995,7 +8021,7 @@ describe('PostgreSQL schema migration', () => {
 			expect(separate.get('shared_parent')).toEqual([]);
 			expect(separate.get('shared_child')).toEqual([]);
 			expect(separate.get('shared_drift')).toMatchObject([
-				{ kind: 'add_column', table: 'shared_drift' },
+				{ kind: 'add_column', table: 'shared_drift', column: 'nickname' },
 			]);
 			for (const order of [tables, [...tables].reverse()]) {
 				const catalogRead = {};

@@ -73,6 +73,29 @@ function unique(subject: string): string {
 	return `${subject}_${randomUUID().replaceAll('-', '')}`;
 }
 
+/** Runs `action` and counts the index inventories it reads, one per whole-schema read. */
+async function countCatalogReads<T>(
+	action: () => Promise<T>,
+): Promise<{ readonly result: T; readonly reads: number }> {
+	const original = pg.Client.prototype.query;
+	let reads = 0;
+	const query = vi
+		.spyOn(pg.Client.prototype, 'query')
+		.mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+			const text =
+				typeof args[0] === 'string'
+					? args[0]
+					: (args[0] as { text?: string } | undefined)?.text;
+			if (text?.includes('partition_lookup_columns') === true) reads += 1;
+			return Reflect.apply(original, this, args);
+		} as typeof original);
+	try {
+		return { result: await action(), reads };
+	} finally {
+		query.mockRestore();
+	}
+}
+
 async function database(): Promise<string> {
 	const result = await (await getTestPool()).query(
 		'SELECT current_database() AS database',
@@ -723,12 +746,16 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				expect.objectContaining({ kind: 'adopt_table', table: 'orders' }),
 			]),
 		);
-		const applied = await runApply(
-			reviewed.runId,
-			{ db: process.env.DATABASE_URL!, planDigest: reviewed.planDigest },
-			pool,
+		const applied = await countCatalogReads(() =>
+			runApply(
+				reviewed.runId,
+				{ db: process.env.DATABASE_URL!, planDigest: reviewed.planDigest },
+				pool,
+			),
 		);
-		expect(applied).toMatchObject({ outcome: 'completed' });
+		expect(applied.result).toMatchObject({ outcome: 'completed' });
+		// One before the first claim, then two for each table.
+		expect(applied.reads).toBe(5);
 	});
 
 	it('adopts and replays foreign-key-target adoption through the reviewed apply run', async () => {
@@ -817,6 +844,12 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 		});
 		generatorSchemaFiles.set(planned, schemaFile);
 		const reviewed = generatorPlan(planned);
+		// customers comes first: refusing orders must leave it unadopted too.
+		expect(
+			reviewed.plan.steps.map(
+				(step) => (step as { address?: { name?: string } }).address?.name,
+			),
+		).toEqual(['customers', 'orders']);
 		expect(reviewed.plan.generator.changes).toContainEqual(
 			expect.objectContaining({ kind: 'adopt_table', table: 'orders' }),
 		);
@@ -831,7 +864,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 		expect(applied).toMatchObject({ outcome: 'adoption-refused' });
 		await expect(
 			pool.query(
-				`SELECT count(*)::int AS count FROM ${quote(schema)}.dbsp_ledger_event WHERE address_name = 'orders' AND event_kind = 'adopt'`,
+				`SELECT count(*)::int AS count FROM ${quote(schema)}.dbsp_ledger_event WHERE address_name IN ('customers', 'orders') AND event_kind IN ('adopt-intent', 'adopt')`,
 			),
 		).resolves.toMatchObject({ rows: [{ count: 0 }] });
 	});
@@ -1730,38 +1763,42 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				});
 				let reached = 0;
 				try {
-					const result = await executeGeneratorPlan({
-						pool: runPool,
-						plan: reviewed.plan,
-						planDigest: reviewed.planDigest,
-						schema: target,
-						dbCasing: 'snake_case',
-						run: lockPgJournalRun(
-							mintDurablyLoadedRun({
-								runId: reviewed.runId,
-								planDigest: reviewed.planDigest,
-								targetContextDigest: `fallback:${target}`,
-								databaseId,
-								coreVersion: 'fallback-e2e',
-								startedAt: '2026-11-30T00:00:00.000Z',
-								replayability: 'replayable',
-							}),
-						),
-						runId: reviewed.runId,
-						recordAttempt: async () => undefined,
-						observer: async (point) => {
-							if (point !== 'post-lock-integrity-before-append') return;
-							reached += 1;
-							if (switchAt && reached === ordersClaim)
-								await switchToNotEnforced(
-									target,
-									'customer_orders',
-									'fk_customer_orders_customer_id',
-								);
-						},
-					});
+					const run = await countCatalogReads(() =>
+						executeGeneratorPlan({
+							pool: runPool,
+							plan: reviewed.plan,
+							planDigest: reviewed.planDigest,
+							schema: target,
+							dbCasing: 'snake_case',
+							run: lockPgJournalRun(
+								mintDurablyLoadedRun({
+									runId: reviewed.runId,
+									planDigest: reviewed.planDigest,
+									targetContextDigest: `fallback:${target}`,
+									databaseId,
+									coreVersion: 'fallback-e2e',
+									startedAt: '2026-11-30T00:00:00.000Z',
+									replayability: 'replayable',
+								}),
+							),
+							runId: reviewed.runId,
+							recordAttempt: async () => undefined,
+							observer: async (point) => {
+								if (point !== 'post-lock-integrity-before-append') return;
+								reached += 1;
+								if (switchAt && reached === ordersClaim)
+									await switchToNotEnforced(
+										target,
+										'customer_orders',
+										'fk_customer_orders_customer_id',
+									);
+							},
+						}),
+					);
 					expect(reached).toBeGreaterThanOrEqual(ordersClaim);
-					return result;
+					// One before the first claim, then two for each table.
+					expect(run.reads).toBe(5);
+					return run.result;
 				} finally {
 					await runPool.end();
 				}
