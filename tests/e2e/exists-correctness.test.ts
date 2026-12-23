@@ -29,6 +29,7 @@
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
+	batchValues,
 	createOrm,
 	eq,
 	every,
@@ -178,6 +179,71 @@ describe('Case 3: inSubquery and not(inSubquery) produce correct complementary s
 		// Dave and Eve have no published posts → they are NOT IN the author set.
 		// Bug: if polarity of the NOT inversion is wrong, returns Alice/Bob/Carol instead.
 		expect(sortedNames(rows)).toEqual(['Dave', 'Eve']);
+	});
+});
+
+describe('negated IN keeps the comparison when the outer key can be NULL (#1562, #1578)', () => {
+	const define = (nullable: boolean, options?: Parameters<typeof schema>[2]) =>
+		schema(
+			{
+				owners: { id: { type: 'integer', unique: true, nullable } },
+				pets: {
+					id: { type: 'integer', primaryKey: true },
+					ownerId: ref('owners', { as: 'owner', inverse: 'pets' }),
+				},
+			},
+			undefined,
+			options,
+		);
+	const members = subquery('pets').select('ownerId');
+
+	beforeAll(async () => {
+		await (await getTestPool()).query(`
+			CREATE TABLE ${SCHEMA}.owners (id integer UNIQUE);
+			CREATE TABLE ${SCHEMA}.pets (id integer PRIMARY KEY, owner_id integer NOT NULL REFERENCES ${SCHEMA}.owners(id));
+			INSERT INTO ${SCHEMA}.owners VALUES (NULL), (1), (2);
+			INSERT INTO ${SCHEMA}.pets VALUES (1, 1);
+		`);
+	});
+
+	it.each([
+		{ key: 'no primary key', options: { defaultPkColumnName: null } },
+		{ key: 'an inferred primary key', options: undefined },
+	])('excludes a NULL key of a table with $key', async ({ options }) => {
+		const orm = createOrm({
+			schema: define(true, options),
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const read = () => orm.select('owners').columns(['id']).orderBy('id');
+		for (const negative of [
+			read().where(not(inSubquery('id', members))),
+			read().where({ ...inSubquery('id', members), not: true }),
+		]) {
+			expect(negative.dump()).toMatchObject({
+				sql: 'SELECT owners.id FROM exists_correctness_e2e.owners WHERE NOT (owners.id = ANY (SELECT pets_subq_0.owner_id FROM exists_correctness_e2e.pets AS pets_subq_0)) ORDER BY owners.id ASC',
+				params: [],
+			});
+			await expect(negative.all()).resolves.toEqual([{ id: 2 }]);
+		}
+		const positive = read().where(inSubquery('id', members));
+		expect(positive.dump()).toMatchObject({
+			sql: 'SELECT owners.id FROM exists_correctness_e2e.owners WHERE EXISTS (SELECT 1 FROM exists_correctness_e2e.pets AS pets_exists_0 WHERE owners.id = pets_exists_0.owner_id) ORDER BY owners.id ASC',
+			params: [],
+		});
+		await expect(positive.all()).resolves.toEqual([{ id: 1 }]);
+	});
+
+	it('excludes a NULL value of a batch named like a table with a non-null key', async () => {
+		const orm = createOrm({
+			schema: define(false),
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const read = orm
+			.from(
+				batchValues([[null, 1, 2]], ['id'], ['integer'], { alias: 'owners' }),
+			)
+			.where(not(inSubquery('id', members)));
+		await expect(read.all()).resolves.toEqual([{ id: 2 }]);
 	});
 });
 
