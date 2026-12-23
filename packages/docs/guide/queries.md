@@ -343,6 +343,9 @@ orm.select('users').max('createdAt', 'latestSignup').dump();
 // SQL: SELECT max(users."createdAt") AS "latestSignup" FROM users
 ```
 
+To add a count of related rows to each row of another table, see
+[Counting: aggregate or scalar subquery](./subqueries#counting-aggregate-or-scalar-subquery).
+
 ### GROUP BY and HAVING
 
 ```typescript

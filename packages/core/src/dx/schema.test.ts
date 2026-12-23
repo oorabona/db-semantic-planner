@@ -6,10 +6,9 @@ import { REF_BRAND } from '@dbsp/types';
  * Structure: AAA (Arrange-Act-Assert) for unit tests.
  */
 
-import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { inArray, like } from './filters.js';
 import { avg, lower, sum, upper } from './functions.js';
-import { resetLogger } from './logger.js';
 import { createOrm } from './orm.js';
 import type {
 	InferDB,
@@ -2842,14 +2841,7 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 		});
 	});
 
-	describe('JS reserved words handling (H-03, ERR-05)', () => {
-		// #159: reserved-word warning dedup is now module-level (once per
-		// process), not per-schema()/createTableRef() call. Reset before each
-		// test so these tests stay isolated from each other.
-		beforeEach(() => {
-			resetLogger();
-		});
-
+	describe('JS reserved words as column names', () => {
 		it('should return ColumnRef for reserved word column names', () => {
 			// Arrange - Use 'delete' as it's a JS keyword but not an object property
 			const s = schema({
@@ -2865,51 +2857,6 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 			// Assert - Should still work and return ColumnRef
 			expect(deleteCol[BRAND]).toBe('ColumnRef');
 			expect(deleteCol[COLUMN_META]).toBe('delete');
-		});
-
-		it('should log warning for reserved word column access', () => {
-			// Arrange
-			const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-			const s = schema({
-				users: {
-					id: 'integer',
-					delete: 'string',
-				},
-			});
-
-			// Act - Access reserved word column
-			s.tables.users.delete;
-
-			// Assert - Warning should be logged
-			expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('delete'));
-			expect(warnSpy).toHaveBeenCalledWith(
-				expect.stringContaining('reserved word'),
-			);
-
-			// Cleanup
-			warnSpy.mockRestore();
-		});
-
-		it('should only warn once per reserved word column', () => {
-			// Arrange
-			const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-			const s = schema({
-				users: {
-					id: 'integer',
-					delete: 'string',
-				},
-			});
-
-			// Act - Access same reserved word multiple times
-			s.tables.users.delete;
-			s.tables.users.delete;
-			s.tables.users.delete;
-
-			// Assert - Warning should only be logged once
-			expect(warnSpy).toHaveBeenCalledTimes(1);
-
-			// Cleanup
-			warnSpy.mockRestore();
 		});
 	});
 

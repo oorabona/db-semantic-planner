@@ -8,16 +8,14 @@
  * - Structured logging
  */
 
-import { resetWarnedReservedWords } from './table-ref-factory.js';
-
 /**
  * Category of a DX warning, used internally by {@link emitWarning} to decide
- * env/per-instance suppression (#159). The category is NEVER passed to the
+ * environment and per-call suppression (#159). The category is NEVER passed to the
  * logger sink (see {@link Logger.warn}) — it only drives the suppression
  * decision inside `emitWarning`.
  *
- * - `'dx'`: developer-experience warnings (e.g. reserved word column access).
- *   Suppressible via `DBSP_SUPPRESS_DX_WARNINGS` and per-instance `suppressDxWarnings`.
+ * - `'dx'`: developer-experience warnings. dbsp emits none itself.
+ *   Suppressible via `DBSP_SUPPRESS_DX_WARNINGS`.
  * - `'runtime'`: operational warnings (e.g. raw SQL usage). Suppressible via
  *   its own gate (e.g. `NODE_ENV`) plus the global logger, but NOT via
  *   `DBSP_SUPPRESS_DX_WARNINGS` or per-instance `suppressDxWarnings`.
@@ -63,7 +61,7 @@ export function isolateCompileWarnings<T>(run: () => T): T {
 export interface Logger {
 	/**
 	 * Log a warning message.
-	 * Used for: reserved word usage, raw SQL warnings, deprecation notices.
+	 * Used for: raw SQL warnings, deprecation notices.
 	 *
 	 * @param message - The warning message text (stable across versions —
 	 *   downstream consumers may parse it). This is the ONLY argument the
@@ -129,14 +127,9 @@ export function getLogger(): Logger {
 
 /**
  * Reset logger to default (for testing).
- *
- * Also clears the module-level reserved-word warning dedup (#159) so tests
- * that install a spy logger and assert on warn call counts stay isolated
- * from each other.
  */
 export function resetLogger(): void {
 	globalLogger = defaultLogger;
-	resetWarnedReservedWords();
 }
 
 /**
@@ -144,9 +137,8 @@ export function resetLogger(): void {
  */
 export interface EmitWarningOptions {
 	/**
-	 * Categories to suppress for this call site — e.g. an ORM instance's
-	 * `suppressDxWarnings` option (passing `['dx']`). Union'd with the env gate: a warning is
-	 * suppressed if EITHER applies.
+	 * Categories to suppress for this call site. Union'd with the env gate: a
+	 * warning is suppressed if EITHER applies.
 	 */
 	readonly suppress?: readonly WarningCategory[];
 }
@@ -188,7 +180,7 @@ function isEnvFlagEnabled(value: string | undefined): boolean {
  * {@link Logger.warn}).
  *
  * @returns `true` when the warning was actually emitted, `false` when
- *   suppressed. Callers that dedup (e.g. the reserved-word warning) MUST
+ *   suppressed. Callers that dedup MUST
  *   only record the dedup key when this returns `true` — recording it
  *   unconditionally would let a suppressed call permanently "poison" the
  *   dedup slot for every later, non-suppressed caller in the same process.

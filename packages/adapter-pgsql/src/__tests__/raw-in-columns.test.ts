@@ -70,6 +70,15 @@ describe('RAW-IN-COLUMNS: raw() expressions compile correctly in SELECT', () => 
 		expect(dump.params).toHaveLength(0);
 	});
 
+	it('raw() keeps a string constant holding a backslash as written', () => {
+		const dump = buildOrm()
+			.select('orders')
+			.columns([raw("concat('C:\\temp', '')", 'path')])
+			.dump();
+
+		expect(dump.sql).toBe("SELECT concat('C:\\temp', '') AS path FROM orders");
+	});
+
 	it('raw() mixed with regular columns', () => {
 		const orm = buildOrm();
 		const dump = orm

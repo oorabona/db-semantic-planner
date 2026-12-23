@@ -73,6 +73,29 @@ function unique(subject: string): string {
 	return `${subject}_${randomUUID().replaceAll('-', '')}`;
 }
 
+/** Runs `action` and counts the index inventories it reads, one per whole-schema read. */
+async function countCatalogReads<T>(
+	action: () => Promise<T>,
+): Promise<{ readonly result: T; readonly reads: number }> {
+	const original = pg.Client.prototype.query;
+	let reads = 0;
+	const query = vi
+		.spyOn(pg.Client.prototype, 'query')
+		.mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+			const text =
+				typeof args[0] === 'string'
+					? args[0]
+					: (args[0] as { text?: string } | undefined)?.text;
+			if (text?.includes('partition_lookup_columns') === true) reads += 1;
+			return Reflect.apply(original, this, args);
+		} as typeof original);
+	try {
+		return { result: await action(), reads };
+	} finally {
+		query.mockRestore();
+	}
+}
+
 async function database(): Promise<string> {
 	const result = await (await getTestPool()).query(
 		'SELECT current_database() AS database',
@@ -723,12 +746,16 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				expect.objectContaining({ kind: 'adopt_table', table: 'orders' }),
 			]),
 		);
-		const applied = await runApply(
-			reviewed.runId,
-			{ db: process.env.DATABASE_URL!, planDigest: reviewed.planDigest },
-			pool,
+		const applied = await countCatalogReads(() =>
+			runApply(
+				reviewed.runId,
+				{ db: process.env.DATABASE_URL!, planDigest: reviewed.planDigest },
+				pool,
+			),
 		);
-		expect(applied).toMatchObject({ outcome: 'completed' });
+		expect(applied.result).toMatchObject({ outcome: 'completed' });
+		// One before the first claim, then two for each table.
+		expect(applied.reads).toBe(5);
 	});
 
 	it('adopts and replays foreign-key-target adoption through the reviewed apply run', async () => {
@@ -817,21 +844,30 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 		});
 		generatorSchemaFiles.set(planned, schemaFile);
 		const reviewed = generatorPlan(planned);
+		// customers comes first: refusing orders must leave it unadopted too.
+		expect(
+			reviewed.plan.steps.map(
+				(step) => (step as { address?: { name?: string } }).address?.name,
+			),
+		).toEqual(['customers', 'orders']);
 		expect(reviewed.plan.generator.changes).toContainEqual(
 			expect.objectContaining({ kind: 'adopt_table', table: 'orders' }),
 		);
 		await pool.query(
 			`ALTER TABLE ${quote(schema)}.orders ADD CONSTRAINT orders_customer_id_fkey FOREIGN KEY (customer_id) REFERENCES ${quote(schema)}.customers(id)`,
 		);
-		const applied = await runApply(
-			reviewed.runId,
-			{ db: process.env.DATABASE_URL!, planDigest: reviewed.planDigest },
-			pool,
+		const applied = await countCatalogReads(() =>
+			runApply(
+				reviewed.runId,
+				{ db: process.env.DATABASE_URL!, planDigest: reviewed.planDigest },
+				pool,
+			),
 		);
-		expect(applied).toMatchObject({ outcome: 'adoption-refused' });
+		expect(applied.result).toMatchObject({ outcome: 'adoption-refused' });
+		expect(applied.reads).toBe(1);
 		await expect(
 			pool.query(
-				`SELECT count(*)::int AS count FROM ${quote(schema)}.dbsp_ledger_event WHERE address_name = 'orders' AND event_kind = 'adopt'`,
+				`SELECT count(*)::int AS count FROM ${quote(schema)}.dbsp_ledger_event WHERE address_name IN ('customers', 'orders') AND event_kind IN ('adopt-intent', 'adopt')`,
 			),
 		).resolves.toMatchObject({ rows: [{ count: 0 }] });
 	});
@@ -1534,6 +1570,15 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			return result.rows[0]?.count;
 		}
 
+		/** Every ledger event of one table, oldest first. */
+		async function tableEvents(schema: string, name: string) {
+			const result = await (await getTestPool()).query(
+				`SELECT event_kind FROM ${quote(schema)}.dbsp_ledger_event WHERE address_kind = 'table' AND address_name = $1 ORDER BY recorded_at, CASE WHEN event_kind = 'adopt-intent' THEN 0 ELSE 1 END`,
+				[name],
+			);
+			return result.rows.map((row) => row.event_kind);
+		}
+
 		async function switchToNotEnforced(
 			schema: string,
 			table = 'orders',
@@ -1681,9 +1726,13 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 
 		it('adopts, then refuses after a switch, through the fallback adoption check on the claimed session of a one-connection pool', async () => {
 			const control = unique('unit13');
+			const beforeAny = unique('unit13');
+			const afterFirst = unique('unit13');
 			const { database: databaseId, schemas: names } = await fixture(
 				unique('unit13'),
 				control,
+				beforeAny,
+				afterFirst,
 			);
 			const schema = names[0]!;
 			// camelCase tables and column under snake_case: the fallback names the recorded shape with the plan's casing.
@@ -1705,8 +1754,21 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				'utf8',
 			);
 			schemaFiles.push(schemaFile);
-			/** Runs the reviewed plan with no verifier on a one-connection pool; `switchAt` names the claim to switch at. */
-			const fallbackRun = async (target: string, switchAt: boolean) => {
+			/** Runs the reviewed plan with no verifier on a one-connection pool; `switchAt` names when the foreign key changes. */
+			const fallbackRun = async (
+				target: string,
+				switchAt:
+					| 'never'
+					| 'before any check'
+					| 'after the first adoption'
+					| 'in the claim',
+			) => {
+				const change = () =>
+					switchToNotEnforced(
+						target,
+						'customer_orders',
+						'fk_customer_orders_customer_id',
+					);
 				await (await getTestPool()).query(
 					`CREATE TABLE ${quote(target)}.customer_accounts (id integer PRIMARY KEY); CREATE TABLE ${quote(target)}.customer_orders (id integer PRIMARY KEY, customer_id integer); ALTER TABLE ${quote(target)}.customer_orders ADD CONSTRAINT fk_customer_orders_customer_id FOREIGN KEY (customer_id) REFERENCES ${quote(target)}.customer_accounts(id)`,
 				);
@@ -1729,52 +1791,90 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 					max: 1,
 				});
 				let reached = 0;
+				let committed = 0;
 				try {
-					const result = await executeGeneratorPlan({
-						pool: runPool,
-						plan: reviewed.plan,
-						planDigest: reviewed.planDigest,
-						schema: target,
-						dbCasing: 'snake_case',
-						run: lockPgJournalRun(
-							mintDurablyLoadedRun({
-								runId: reviewed.runId,
-								planDigest: reviewed.planDigest,
-								targetContextDigest: `fallback:${target}`,
-								databaseId,
-								coreVersion: 'fallback-e2e',
-								startedAt: '2026-11-30T00:00:00.000Z',
-								replayability: 'replayable',
-							}),
-						),
-						runId: reviewed.runId,
-						recordAttempt: async () => undefined,
-						observer: async (point) => {
-							if (point !== 'post-lock-integrity-before-append') return;
-							reached += 1;
-							if (switchAt && reached === ordersClaim)
-								await switchToNotEnforced(
-									target,
-									'customer_orders',
-									'fk_customer_orders_customer_id',
-								);
-						},
-					});
-					expect(reached).toBeGreaterThanOrEqual(ordersClaim);
-					return result;
+					const run = await countCatalogReads(() =>
+						executeGeneratorPlan({
+							pool: runPool,
+							plan: reviewed.plan,
+							planDigest: reviewed.planDigest,
+							schema: target,
+							dbCasing: 'snake_case',
+							run: lockPgJournalRun(
+								mintDurablyLoadedRun({
+									runId: reviewed.runId,
+									planDigest: reviewed.planDigest,
+									targetContextDigest: `fallback:${target}`,
+									databaseId,
+									coreVersion: 'fallback-e2e',
+									startedAt: '2026-11-30T00:00:00.000Z',
+									replayability: 'replayable',
+								}),
+							),
+							runId: reviewed.runId,
+							recordAttempt: async () => {
+								if (switchAt === 'before any check') await change();
+							},
+							observer: async (point) => {
+								if (point === 'commit-acknowledged') {
+									committed += 1;
+									if (
+										switchAt === 'after the first adoption' &&
+										committed === 1
+									)
+										await change();
+								}
+								if (point !== 'post-lock-integrity-before-append') return;
+								reached += 1;
+								if (switchAt === 'in the claim' && reached === ordersClaim)
+									await change();
+							},
+						}),
+					);
+					return { outcome: run.result.outcome, reads: run.reads, reached };
 				} finally {
 					await runPool.end();
 				}
 			};
 
-			await expect(fallbackRun(control, false)).resolves.toMatchObject({
+			// Reads: one before the first claim, then two for each table.
+			await expect(fallbackRun(control, 'never')).resolves.toEqual({
 				outcome: 'completed',
+				reads: 5,
+				reached: 2,
 			});
-			await expect(adoptEvents(control, 'customer_orders')).resolves.toBe(1);
-			await expect(fallbackRun(schema, true)).resolves.toMatchObject({
+			await expect(tableEvents(control, 'customer_orders')).resolves.toEqual([
+				'adopt-intent',
+				'adopt',
+			]);
+			await expect(fallbackRun(schema, 'in the claim')).resolves.toEqual({
 				outcome: 'adoption-refused',
+				reads: 5,
+				reached: 2,
 			});
-			await expect(adoptEvents(schema, 'customer_orders')).resolves.toBe(0);
+			await expect(tableEvents(schema, 'customer_orders')).resolves.toEqual([
+				'adopt-intent',
+				'refused',
+			]);
+			await expect(fallbackRun(beforeAny, 'before any check')).resolves.toEqual(
+				{ outcome: 'adoption-refused', reads: 1, reached: 0 },
+			);
+			for (const name of ['customer_accounts', 'customer_orders'])
+				await expect(tableEvents(beforeAny, name)).resolves.toEqual([]);
+			// The second table is refused before its claim opens.
+			await expect(
+				fallbackRun(afterFirst, 'after the first adoption'),
+			).resolves.toEqual({
+				outcome: 'adoption-refused',
+				reads: 4,
+				reached: 1,
+			});
+			await expect(
+				tableEvents(afterFirst, 'customer_accounts'),
+			).resolves.toEqual(['adopt-intent', 'adopt']);
+			await expect(tableEvents(afterFirst, 'customer_orders')).resolves.toEqual(
+				[],
+			);
 		});
 	});
 

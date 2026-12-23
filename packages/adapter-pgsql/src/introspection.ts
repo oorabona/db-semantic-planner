@@ -374,7 +374,9 @@ const indexInventoryQuery = (oneIndex = false) => `
 			             AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits linked WHERE linked.inhrelid = child.indexrelid)
 			       ) ELSE ARRAY[]::text[] END AS partition_lookup_columns,
 			       EXISTS (SELECT FROM pg_catalog.pg_inherits h WHERE h.inhrelid = c.oid) AS attached,
-			       EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conindid = c.oid) AS constrained
+			       -- conindid has no index: IN lets PostgreSQL hash pg_constraint once
+			       -- instead of scanning it for every relation.
+			       c.oid IN (SELECT k.conindid FROM pg_catalog.pg_constraint k) AS constrained
 			FROM pg_catalog.pg_class c
 			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 			JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database()

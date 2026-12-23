@@ -99,6 +99,54 @@ expression column: `subquery('posts').select(fn('lower', exprRef('title')))` giv
 posts …)`, `.select(orm.tables.users.name)` reads the enclosing query's column. An expression column serves the
 scalar positions (`.asExpr()`, a comparison operand); `inSubquery` takes a field only and refuses it.
 
+### Counting: aggregate or scalar subquery
+
+Both forms count employees per department, and they return different rows:
+
+- `fn('count', star())` is an aggregate over the query's own rows. With `.groupBy()`, the result has one row per
+  group instead of one row per employee.
+- `subquery('employees').count()` counts the rows of another source. The result keeps one row per department, and
+  the count is one more column.
+
+```typescript
+import { schema, createOrm, ref, subquery, outerRef, eq, fn, star } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({
+  departments: { id: 'integer', name: 'string' },
+  employees: { id: 'integer', departmentId: ref('departments') },
+} as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+// Aggregate: one row per departmentId found in employees
+orm.select('employees')
+  .columns(['departmentId', fn('count', star()).as('headcount')])
+  .groupBy(['departmentId'])
+  .dump();
+// SQL: SELECT employees."departmentId", count(*) AS headcount
+//      FROM employees GROUP BY employees."departmentId"
+
+// Scalar subquery: one row per department
+orm.select('departments')
+  .columns([
+    'id',
+    'name',
+    subquery('employees')
+      .where(eq('departmentId', outerRef('id')))
+      .count()
+      .asExpr('headcount'),
+  ])
+  .dump();
+// SQL: SELECT departments.id, departments.name,
+//        (SELECT count(*) FROM employees WHERE employees."departmentId" = departments.id) AS headcount
+//      FROM departments
+```
+
+A department without employees is absent from the first result, because no row of `employees` names it. It is
+present in the second, with a count of `0`. Use the aggregate to summarize the rows you are reading, and the scalar
+subquery to add a count to rows you want to keep. Without the `outerRef()` condition, every department gets the count
+of all employees.
+
 ---
 
 ## Pattern: EXISTS with the `exists()` builder

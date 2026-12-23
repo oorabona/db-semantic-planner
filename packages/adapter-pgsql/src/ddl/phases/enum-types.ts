@@ -8,6 +8,7 @@
  */
 
 import { assertDeclaredEnumMapIdentity } from '@dbsp/core/internal';
+import { sqlStringLiteral } from '../../sql-string-literal.js';
 import { type PhaseContext, sup } from './types.js';
 import { quoteIdent as quoteId, validateEnumLabel } from './utils.js';
 
@@ -40,7 +41,7 @@ export function generateEnumTypesPhase(ctx: PhaseContext): string[] {
 		const values = enumDef.values
 			.map((v) => {
 				validateEnumLabel(v, 'enum value');
-				return `'${v.replace(/'/g, "''")}'`;
+				return sqlStringLiteral(v);
 			})
 			.join(', ');
 		statements.push(`CREATE TYPE ${enumName} AS ENUM (${values});`);

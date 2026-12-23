@@ -6,6 +6,7 @@
  */
 
 import { validateDbType } from './db-type.js';
+import { sqlStringLiteral } from './sql-string-literal.js';
 
 export { escapeDiagnosticText } from '@dbsp/core/internal';
 
@@ -204,7 +205,7 @@ export function formatStorageParameterValue(
 		return value;
 	}
 
-	return `'${value.replace(/'/g, "''")}'`;
+	return sqlStringLiteral(value);
 }
 
 // ============================================================================

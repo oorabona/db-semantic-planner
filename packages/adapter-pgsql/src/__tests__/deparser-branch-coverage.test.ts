@@ -434,7 +434,7 @@ describe('deparseAExpr: AEXPR_LIKE / AEXPR_ILIKE', () => {
 			unknown
 		>;
 		inner.escape = escapeNode;
-		expect(deparse(baseNode)).toBe("path LIKE '50\\%%' ESCAPE '\\'");
+		expect(deparse(baseNode)).toBe("path LIKE E'50\\\\%%' ESCAPE E'\\\\'");
 	});
 
 	it('ILIKE (~~*)', () => {
