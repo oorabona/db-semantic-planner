@@ -50,6 +50,10 @@ import {
 } from './physical-model/automatic-indexes.js';
 import { makeObjectName } from './physical-model/index.js';
 import {
+	type PgObservedConstraints,
+	pgObservedConstraints,
+} from './physical-model/observed-constraints.js';
+import {
 	DBSP_META_SCHEMA,
 	isDbspLedgerInfrastructureTable,
 } from './transition/constants.js';
@@ -172,6 +176,7 @@ interface RawForeignKey {
 	initially_deferred: string;
 	not_valid: boolean;
 	enforced: boolean;
+	period: boolean;
 }
 
 /** Catalogue facts of a live foreign key, kept off the IR (`notEnforced` is read where the server has `conenforced`). */
@@ -186,6 +191,8 @@ export interface PgLiveForeignKeyFact {
 	};
 	readonly notValid: boolean;
 	readonly notEnforced: boolean;
+	/** Whether the key is temporal (`PERIOD`). Introspection always states it. */
+	readonly period?: boolean;
 }
 
 /** The foreign-key facts the catalogue read that produced this model returned, if any. */
@@ -212,6 +219,7 @@ function liveForeignKeyFacts(
 			refs: string[];
 			notValid: boolean;
 			notEnforced: boolean;
+			period: boolean;
 		}
 	>();
 	for (const row of rows) {
@@ -231,6 +239,7 @@ function liveForeignKeyFacts(
 			refs: [row.target_column],
 			notValid: row.not_valid === true,
 			notEnforced: row.enforced === false,
+			period: row.period === true,
 		});
 	}
 	return [...byConstraint.values()].map((entry) => ({
@@ -244,6 +253,7 @@ function liveForeignKeyFacts(
 		},
 		notValid: entry.notValid,
 		notEnforced: entry.notEnforced,
+		period: entry.period,
 	}));
 }
 
@@ -262,6 +272,17 @@ interface RawIndex {
 	method: string;
 	predicate: string | null;
 	reloptions: string[] | null;
+}
+
+interface RawCompositeUnique {
+	table_name: string;
+	constraint_name: string;
+	columns: string[];
+	include_columns: string[];
+	nulls_not_distinct: boolean;
+	is_deferrable: boolean;
+	initially_deferred: boolean;
+	period: boolean;
 }
 
 interface RawUniqueColumn {
@@ -515,6 +536,7 @@ interface CatalogResults {
 	indexes: RawIndex[];
 	indexInventory: PgIndexInventory;
 	uniqueColumns: RawUniqueColumn[];
+	compositeUniques: RawCompositeUnique[];
 	enums: Array<{ name: string; schema: string; values: string[] }>;
 	comments: Array<{
 		table_name: string;
@@ -551,10 +573,11 @@ interface CatalogResults {
 }
 
 /**
- * Run all 14 catalog queries in parallel.
+ * Run the catalog queries, in parallel unless the connection reads sequentially.
  * Order matches the coverage test mock sequence: tables and columns, pks, fks, indexes,
  * unique columns, enums, comments, checks, partitions, extensions (no schema
- * param), sequences, rls state, policies, formatted column types.
+ * param), sequences, rls state, policies, formatted column types, multi-column
+ * unique constraints.
  */
 async function queryAllCatalogs(
 	pool: CatalogQueryExecutor,
@@ -691,7 +714,8 @@ async function queryAllCatalogs(
 			   CASE WHEN c.condeferrable THEN 'YES' ELSE 'NO' END AS is_deferrable,
 			   CASE WHEN c.condeferred THEN 'YES' ELSE 'NO' END AS initially_deferred,
 			   NOT c.convalidated AS not_valid,
-			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced
+			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
+			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period
 			 FROM pg_constraint c
 			 JOIN pg_class source_rel ON source_rel.oid = c.conrelid
 			 JOIN pg_namespace source_ns ON source_ns.oid = source_rel.relnamespace
@@ -970,6 +994,36 @@ async function queryAllCatalogs(
 			   )`,
 				[schema],
 			),
+		() =>
+			// 15. Multi-column UNIQUE constraints, which no IR field carries
+			pool.query<RawCompositeUnique>(
+				`SELECT rel.relname AS table_name, c.conname AS constraint_name,
+			   ARRAY(
+			     SELECT a.attname::text
+			     FROM pg_catalog.unnest(ix.indkey) WITH ORDINALITY AS k(attnum, n)
+			     JOIN pg_catalog.pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+			     WHERE k.n <= ix.indnkeyatts ORDER BY k.n
+			   ) AS columns,
+			   ARRAY(
+			     SELECT a.attname::text
+			     FROM pg_catalog.unnest(ix.indkey) WITH ORDINALITY AS k(attnum, n)
+			     JOIN pg_catalog.pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+			     WHERE k.n > ix.indnkeyatts ORDER BY k.n
+			   ) AS include_columns,
+			   COALESCE((pg_catalog.to_jsonb(ix) ->> 'indnullsnotdistinct')::boolean, false) AS nulls_not_distinct,
+			   c.condeferrable AS is_deferrable,
+			   c.condeferred AS initially_deferred,
+			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period
+			 FROM pg_catalog.pg_constraint c
+			 JOIN pg_catalog.pg_class rel ON rel.oid = c.conrelid
+			 JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
+			 JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.conindid
+			 WHERE c.contype = 'u'
+			   AND pg_catalog.array_length(c.conkey, 1) > 1
+			   AND ns.nspname = $1
+			 ORDER BY rel.relname, c.conname`,
+				[schema],
+			),
 	] as const;
 
 	const results = pool.sequentialCatalogReads
@@ -996,6 +1050,7 @@ async function queryAllCatalogs(
 		rlsResult,
 		policiesResult,
 		formattedColumnTypesResult,
+		compositeUniquesResult,
 	] = results as [
 		QueryResult<RawRelationColumn>,
 		QueryResult<RawPrimaryKey>,
@@ -1035,6 +1090,7 @@ async function queryAllCatalogs(
 			with_check_expr: string | null;
 		}>,
 		QueryResult<RawFormattedColumnType>,
+		QueryResult<RawCompositeUnique>,
 	];
 
 	return {
@@ -1054,6 +1110,7 @@ async function queryAllCatalogs(
 			indexesResult.rows.flatMap((row) => row.namespace_occupant ?? []),
 		),
 		uniqueColumns: uniqueColumnsResult.rows,
+		compositeUniques: compositeUniquesResult.rows,
 		enums: enumsResult.rows,
 		comments: commentsResult.rows,
 		checks: checksResult.rows,
@@ -2008,6 +2065,14 @@ async function readIntrospectionCatalog(
 		tables.set(tableName, table);
 	}
 
+	for (const unique of raw.compositeUniques) {
+		if (unique.period && tables.has(unique.table_name)) {
+			warnings.push(
+				`UNIQUE constraint ${JSON.stringify(unique.constraint_name)} on table ${JSON.stringify(unique.table_name)} uses WITHOUT OVERLAPS, which generateDDL does not recreate`,
+			);
+		}
+	}
+
 	const extensions: string[] = raw.extensions.map((r) => r.name);
 	const sequenceMap = buildSequenceMap(raw.sequences);
 	const relations = inferRelations(fksByConstraint, tableNames, schema);
@@ -2037,10 +2102,33 @@ async function readIntrospectionCatalog(
 		externalTables,
 	);
 
+	const foreignKeyFacts = liveForeignKeyFacts(raw.fks, schema);
 	return Object.assign(modelIR, {
 		// Beside the IR, as an own enumerable field, so a spread of the result keeps it.
-		foreignKeyFacts: liveForeignKeyFacts(raw.fks, schema),
+		foreignKeyFacts,
 		[pgIndexInventory]: raw.indexInventory,
+		[pgObservedConstraints]: {
+			unique: raw.compositeUniques
+				.filter((row) => !row.period)
+				.map((row) => ({
+					table: row.table_name,
+					name: row.constraint_name,
+					columns: row.columns,
+					include: row.include_columns,
+					nullsNotDistinct: row.nulls_not_distinct,
+					deferrable: row.is_deferrable,
+					initiallyDeferred: row.initially_deferred,
+				})),
+			temporalForeignKeys: foreignKeyFacts
+				.filter((fact) => fact.period)
+				.map(({ table, name, columns, references }) => ({
+					table,
+					catalogTable: table,
+					name,
+					columns,
+					references,
+				})),
+		} satisfies PgObservedConstraints,
 		hierarchies,
 		introspectedAt: new Date(),
 		warnings,

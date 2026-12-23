@@ -1870,6 +1870,37 @@ void dbSchema.tables.parents.child;
 		},
 	);
 
+	it('writes no index and no unique column for a multi-column UNIQUE constraint (#1531)', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const schema = testSchema();
+		const directory = await mkdtemp(
+			join(repositoryRoot, '.dbsp-introspect-command-'),
+		);
+		const outputPath = join(directory, 'dbsp.schema.ts');
+		schemas.push(schema);
+		directories.push(directory);
+		await createSchema(schema);
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE "${schema}".parent (id integer PRIMARY KEY, area integer, code integer, CONSTRAINT parent_pair UNIQUE (area, code));
+			 CREATE TABLE "${schema}".child (a integer, c integer, FOREIGN KEY (a, c) REFERENCES "${schema}".parent (area, code))`,
+		);
+		await introspectCommand.parseAsync(
+			['--db', databaseUrl, '--schema-name', schema, '--out', outputPath],
+			{ from: 'user' },
+		);
+		const parent = (await loadSchema(outputPath)).model.getTable('parent');
+		expect(parent?.indexes).toEqual([]);
+		expect(
+			parent?.columns.map(({ name, unique }) => ({ name, unique })),
+		).toEqual([
+			{ name: 'id', unique: undefined },
+			{ name: 'area', unique: undefined },
+			{ name: 'code', unique: undefined },
+		]);
+	});
+
 	it('writes a schema file from the live PostgreSQL fixture', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');

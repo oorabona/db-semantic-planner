@@ -381,7 +381,7 @@ function makeIntrospectPool(
 		formattedColumnTypes?: Record<string, unknown>[];
 	},
 ): Pool {
-	// queryAllCatalogs fires the 14 catalog queries in sequence via Promise.all;
+	// queryAllCatalogs fires the catalog queries in sequence via Promise.all;
 	// makePool returns these in call order, so the order MUST match queryAllCatalogs.
 	const results: Record<string, unknown>[][] = [
 		columns, // 1. columns

@@ -43,6 +43,7 @@ function createMockPool(
 	rlsState: QueryResult<any> = { rows: [] },
 	policies: QueryResult<any> = { rows: [] },
 	formattedColumnTypes: QueryResult<any> = { rows: [] },
+	compositeUniques: QueryResult<any> = { rows: [] },
 ) {
 	return catalogFixturePool(
 		vi
@@ -61,6 +62,7 @@ function createMockPool(
 			.mockResolvedValueOnce(rlsState) // RLS enabled state per table
 			.mockResolvedValueOnce(policies) // RLS policies
 			.mockResolvedValueOnce(formattedColumnTypes) // formatted column types
+			.mockResolvedValueOnce(compositeUniques) // multi-column unique constraints
 			.mockResolvedValueOnce({ rows: [{ exists: false }] }), // logical identity side table
 	) as any;
 }
@@ -120,7 +122,7 @@ describe('introspection — column type mapping', () => {
 				?.columns.find((column) => column.name === 'not_generated')
 				?.autoIncrement,
 		).toBeUndefined();
-		expect(pool.query).toHaveBeenCalledTimes(15);
+		expect(pool.query).toHaveBeenCalledTimes(16);
 	});
 
 	it('maps uuid UDT type', async () => {
@@ -1256,6 +1258,7 @@ describe('introspection — FK handling and delete rules', () => {
 				references: { table: 'parent', columns: ['a', 'b'] },
 				notValid: false,
 				notEnforced: true,
+				period: false,
 			},
 			{
 				table: 'audit',
@@ -1264,6 +1267,7 @@ describe('introspection — FK handling and delete rules', () => {
 				references: { table: 'parent', columns: ['a'] },
 				notValid: true,
 				notEnforced: false,
+				period: false,
 			},
 		]);
 	});
@@ -2057,7 +2061,7 @@ describe('introspection — hierarchy detection', () => {
 		);
 		expect(model.introspectedAt.getTime()).toBeLessThanOrEqual(after.getTime());
 		// Default schema = 'public' (passed to queries); 14 catalog queries plus the logical-identity carrier probe.
-		expect(pool.query).toHaveBeenCalledTimes(15);
+		expect(pool.query).toHaveBeenCalledTimes(16);
 		expect(pool.query.mock.calls[0][1]).toEqual(['public']);
 	});
 
