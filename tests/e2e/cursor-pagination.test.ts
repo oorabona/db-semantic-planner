@@ -7,16 +7,19 @@ import {
 	eq,
 	exprRef,
 	fn,
+	gt,
 	lag,
 	literal,
 	lte,
 	ModelIRImpl,
 	not,
 	ResultHydrator,
+	raw,
 	ref,
 	rowNumber,
 	schema,
 	star,
+	subquery,
 } from '@dbsp/core';
 import type {
 	CompiledNqlQuery,
@@ -1036,6 +1039,120 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			]);
 		});
 
+		it('numbers only the groups that HAVING keeps', async () => {
+			const db = await orm();
+			const read = db
+				.select('posts')
+				.columns([
+					'title',
+					rowNumber().orderBy('title').as('rank'),
+					fn('count', star()).as('n'),
+				])
+				.groupBy(['title'])
+				.having(gt(fn('count', star()), 1))
+				.orderBy('title');
+			const first = await read.cursorPaginate({ limit: 1 });
+			const last = await read.cursorPaginate({
+				limit: 1,
+				cursor: first.nextCursor,
+			});
+			expect(first.data).toEqual([{ title: 'b', rank: '1', n: '2' }]);
+			expect(last.data).toEqual([{ title: null, rank: '2', n: '2' }]);
+		});
+
+		it('compares a floating sort key as a number', async () => {
+			const db = await orm();
+			const read = db
+				.select('posts')
+				.columns(['id', rowNumber().orderBy('id').as('rank')])
+				.orderBy('rating');
+			let page = await read.cursorPaginate({ limit: 1 });
+			expect(page.data).toEqual([{ id: 1, rank: '1' }]);
+			for (const id of [2, 4, 3, 5]) {
+				page = await read.cursorPaginate({ limit: 1, cursor: page.nextCursor });
+				expect(page.data).toEqual([{ id, rank: String(id) }]);
+			}
+			expect(page.nextCursor).toBeNull();
+		});
+
+		it('sorts on a key of a joined table', async () => {
+			const db = await orm();
+			const read = db
+				.select('posts')
+				.join('author')
+				.columns(['id', rowNumber().orderBy('id').as('rank')])
+				.orderBy('author.id')
+				.orderBy('id');
+			const first = await read.cursorPaginate({ limit: 2 });
+			const second = await read.cursorPaginate({
+				limit: 2,
+				cursor: first.nextCursor,
+			});
+			expect(first.data.map((row) => row.id)).toEqual([1, 5]);
+			expect(second.data.map((row) => row.id)).toEqual([2, 3]);
+		});
+
+		it('keeps a public field named like a private sort column', async () => {
+			const db = await orm();
+			const read = db
+				.select('posts')
+				.columns(['id', rowNumber().orderBy('id').as('__dbsp_sort_0')])
+				.orderBy('id');
+			const first = await read.cursorPaginate({ limit: 4 });
+			expect(
+				(await read.cursorPaginate({ limit: 4, cursor: first.nextCursor }))
+					.data,
+			).toEqual([{ id: 5, __dbsp_sort_0: '5' }]);
+		});
+
+		it('keeps the value of a window written as raw SQL', async () => {
+			const db = await orm();
+			const read = db
+				.select('posts')
+				.columns(['id', raw('row_number() OVER (ORDER BY posts.id)', 'rank')])
+				.orderBy('id');
+			const first = await read.cursorPaginate({ limit: 4 });
+			expect(
+				(await read.cursorPaginate({ limit: 4, cursor: first.nextCursor }))
+					.data,
+			).toEqual([{ id: 5, rank: '5' }]);
+		});
+
+		it('keeps a scalar subquery beside a window', async () => {
+			const db = await orm();
+			const read = db
+				.select('posts')
+				.columns([
+					'id',
+					rowNumber().orderBy('id').as('rank'),
+					subquery('authors').count().asExpr('authors'),
+				])
+				.orderBy('id');
+			const first = await read.cursorPaginate({ limit: 4 });
+			expect(
+				(await read.cursorPaginate({ limit: 4, cursor: first.nextCursor }))
+					.data,
+			).toEqual([{ id: 5, rank: '5', authors: '4' }]);
+		});
+
+		it('keeps the plain query when no window reads its rows', async () => {
+			const db = await orm();
+			const read = db
+				.select('posts')
+				.columns(['id', fn('abs', exprRef('score')).as('size')])
+				.orderBy('id');
+			const cursor = token({ id: 4 });
+			expect((await read.cursorPaginate({ limit: 1, cursor })).data).toEqual([
+				{ id: 5, size: 20 },
+			]);
+			expect(submitted).toEqual([
+				{
+					sql: `SELECT posts.id, abs(score) AS size, CAST(posts.id AS text) AS __dbsp_cursor_0 FROM ${SCHEMA}.posts WHERE posts.id > $1 ORDER BY posts.id ASC NULLS LAST LIMIT 2`,
+					parameters: [4],
+				},
+			]);
+		});
+
 		it('keeps every column of a star and an included relation', async () => {
 			const db = await orm();
 			const read = db
@@ -1051,6 +1168,12 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			});
 			expect(complete).toHaveLength(5);
 			expect([...first.data, ...last.data]).toEqual(complete);
+			expect(last.data[0]).toMatchObject({
+				id: 4,
+				score: 40,
+				rank: '4',
+				author: { id: 4, label: 'b' },
+			});
 		});
 	});
 

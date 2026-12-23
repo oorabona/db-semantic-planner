@@ -642,7 +642,10 @@ function cursorTransport(
 	return undefined;
 }
 
-/** Whether an expression of this query level holds a window function. */
+/**
+ * Whether an expression of this query level holds a window function. Raw SQL is
+ * not parsed: the word OVER is enough, and a false match only costs time.
+ */
 function hasWindow(value: unknown): boolean {
 	if (value === null || typeof value !== 'object') return false;
 	if (Array.isArray(value)) return value.some(hasWindow);
@@ -650,6 +653,7 @@ function hasWindow(value: unknown): boolean {
 		([kind, node]) =>
 			(kind === 'FuncCall' &&
 				(node as { over?: unknown }).over !== undefined) ||
+			(kind === 'RawSQL' && /\bover\b/i.test((node as { sql: string }).sql)) ||
 			(kind !== 'SubLink' && hasWindow(node)),
 	);
 }
@@ -3776,8 +3780,11 @@ export class PlanCompiler {
 		for (const key of keys)
 			targets.push(sqlResTarget(key.transport, queryLocal(key.slot.output)));
 		if (overWindow) {
+			// A public column of the same name would make the outer reference ambiguous.
+			const written = JSON.stringify(targets);
 			for (const [index, key] of keys.entries()) {
-				const sortOutput = `__dbsp_sort_${index}`;
+				let sortOutput = `__dbsp_sort_${index}`;
+				while (written.includes(sortOutput)) sortOutput += '_';
 				const output = queryLocal(sortOutput);
 				targets.push(sqlResTarget(key.sortColumn, output));
 				key.slot = { ...key.slot, sortOutput };
