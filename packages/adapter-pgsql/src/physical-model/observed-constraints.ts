@@ -1,5 +1,5 @@
 import { readForeignKeyName } from '@dbsp/core/internal';
-import type { ModelIR } from '@dbsp/types';
+import type { ForeignKeyIR, ModelIR } from '@dbsp/types';
 
 /** A multi-column UNIQUE constraint read from the catalogue. */
 export interface PgObservedUniqueConstraint {
@@ -18,6 +18,8 @@ export interface PgObservedTemporalForeignKey {
 	/** The table's catalogue name, kept when `table` is mapped to a physical name. */
 	readonly catalogTable: string;
 	readonly name: string;
+	readonly columns: readonly string[];
+	readonly referencedTable: string;
 }
 
 /** Catalogue constraints that a snapshot carries beside its tables. */
@@ -28,6 +30,22 @@ export interface PgObservedConstraints {
 
 export const pgObservedConstraints = Symbol('PostgreSQL observed constraints');
 
+/** A foreign key copied by a caller loses its recorded name, so its columns identify it. */
+function isObservedForeignKey(
+	fk: ForeignKeyIR,
+	observed: PgObservedTemporalForeignKey,
+): boolean {
+	const recorded = readForeignKeyName(fk);
+	if (recorded !== undefined) {
+		return recorded.source === 'catalog' && recorded.name === observed.name;
+	}
+	return (
+		fk.references.table === observed.referencedTable &&
+		fk.columns.length === observed.columns.length &&
+		fk.columns.every((column, index) => column === observed.columns[index])
+	);
+}
+
 /** The observed constraints whose table, columns and foreign key are still in the model. */
 export function observedPgConstraints(
 	model: ModelIR,
@@ -35,18 +53,18 @@ export function observedPgConstraints(
 	const observed = (
 		model as ModelIR & { [pgObservedConstraints]?: PgObservedConstraints }
 	)[pgObservedConstraints];
-	if (observed === undefined) return undefined;
+	if (
+		observed === undefined ||
+		observed.unique.length + observed.temporalForeignKeys.length === 0
+	) {
+		return undefined;
+	}
 	const tables = new Map(
 		[...model.tables.values()].map((table) => [
 			table.name,
 			{
 				columns: new Set(table.columns.map((column) => column.name)),
-				foreignKeys: new Set(
-					table.foreignKeys.flatMap((fk) => {
-						const recorded = readForeignKeyName(fk);
-						return recorded?.source === 'catalog' ? [recorded.name] : [];
-					}),
-				),
+				foreignKeys: table.foreignKeys,
 			},
 		]),
 	);
@@ -61,7 +79,9 @@ export function observedPgConstraints(
 			);
 		}),
 		temporalForeignKeys: observed.temporalForeignKeys.filter((fk) =>
-			tables.get(fk.table)?.foreignKeys.has(fk.name),
+			tables
+				.get(fk.table)
+				?.foreignKeys.some((candidate) => isObservedForeignKey(candidate, fk)),
 		),
 	};
 }
@@ -86,7 +106,12 @@ export function physicalizeObservedPgConstraints(
 		),
 		temporalForeignKeys: Object.freeze(
 			observed.temporalForeignKeys.map((fk) =>
-				Object.freeze({ ...fk, table: map(fk.table) }),
+				Object.freeze({
+					...fk,
+					table: map(fk.table),
+					columns: Object.freeze(fk.columns.map(map)),
+					referencedTable: map(fk.referencedTable),
+				}),
 			),
 		),
 	});

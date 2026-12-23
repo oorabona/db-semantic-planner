@@ -1883,7 +1883,8 @@ void dbSchema.tables.parents.child;
 		await createSchema(schema);
 		const pool = await getTestPool();
 		await pool.query(
-			`CREATE TABLE "${schema}".parent (id integer PRIMARY KEY, area integer, code integer, CONSTRAINT parent_pair UNIQUE (area, code))`,
+			`CREATE TABLE "${schema}".parent (id integer PRIMARY KEY, area integer, code integer, CONSTRAINT parent_pair UNIQUE (area, code));
+			 CREATE TABLE "${schema}".child (a integer, c integer, FOREIGN KEY (a, c) REFERENCES "${schema}".parent (area, code))`,
 		);
 		await introspectCommand.parseAsync(
 			['--db', databaseUrl, '--schema-name', schema, '--out', outputPath],

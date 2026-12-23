@@ -23,7 +23,6 @@ import {
 	createPgPhysicalModel,
 	pgForeignKeyName,
 	pgPrimaryKeyName,
-	pgUniqueConstraintName,
 } from '../physical-model/index.js';
 import {
 	observedPgConstraints,
@@ -256,19 +255,20 @@ export function generateDDL(
 	return statements;
 }
 
-/** A constraint keeps its catalogue name, which a generated name can already use. */
+/**
+ * A constraint keeps its catalogue name, which another object of the DDL can
+ * have. Only names the DDL writes count: PostgreSQL names an inline UNIQUE.
+ */
 function assertUniqueConstraintNamesAreFree(
 	constraints: readonly PgObservedUniqueConstraint[],
 	tables: readonly TableIR[],
 	automaticIndexes: readonly PgAutomaticIndex[],
 ): void {
+	if (constraints.length === 0) return;
 	const taken = new Set([
 		...tables.flatMap((table) => [
 			table.name,
 			table.primaryKeyName,
-			...table.columns
-				.filter((column) => column.unique)
-				.map((column) => pgUniqueConstraintName(table.name, column.name)),
 			...table.indexes.map((index) => index.name),
 		]),
 		...automaticIndexes.map(({ index }) => index.name),

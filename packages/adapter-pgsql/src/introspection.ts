@@ -573,10 +573,11 @@ interface CatalogResults {
 }
 
 /**
- * Run all 14 catalog queries in parallel.
+ * Run the catalog queries, in parallel unless the connection reads sequentially.
  * Order matches the coverage test mock sequence: tables and columns, pks, fks, indexes,
  * unique columns, enums, comments, checks, partitions, extensions (no schema
- * param), sequences, rls state, policies, formatted column types.
+ * param), sequences, rls state, policies, formatted column types, multi-column
+ * unique constraints.
  */
 async function queryAllCatalogs(
 	pool: CatalogQueryExecutor,
@@ -2120,7 +2121,13 @@ async function readIntrospectionCatalog(
 				})),
 			temporalForeignKeys: foreignKeyFacts
 				.filter((fact) => fact.period)
-				.map(({ table, name }) => ({ table, catalogTable: table, name })),
+				.map(({ table, name, columns, references }) => ({
+					table,
+					catalogTable: table,
+					name,
+					columns,
+					referencedTable: references.table,
+				})),
 		} satisfies PgObservedConstraints,
 		hierarchies,
 		introspectedAt: new Date(),
