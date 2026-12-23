@@ -170,6 +170,16 @@ type ClosingScopeOf<
 	Inputs
 >;
 
+/** Options of one CTE of a `withCte` chain. */
+export type CteOptions = {
+	/**
+	 * `true` emits `AS MATERIALIZED`: PostgreSQL keeps the CTE apart from the
+	 * query that reads it. `false` emits `AS NOT MATERIALIZED`: PostgreSQL may
+	 * merge it into each query that reads it. Omitted, PostgreSQL decides.
+	 */
+	readonly materialized?: boolean | undefined;
+};
+
 /** Creates a select builder on the chain's ORM. */
 export type CteSelectFactory = (name: string) => QueryBuilder<unknown>;
 
@@ -188,6 +198,7 @@ type CteDeclaration = {
 	readonly name: string;
 	readonly source: UnnestSource | QuerySource;
 	readonly indexColumn?: string;
+	readonly materialized?: boolean;
 };
 
 /**
@@ -234,6 +245,16 @@ function refuse(reason: string): never {
 	throw new InvalidOperationError('withCte', reason);
 }
 
+/** @internal Read a `withCte` call's options, once, when it is made. */
+export function readCteMaterialized(
+	options: CteOptions | undefined,
+): boolean | undefined {
+	const materialized: unknown = options?.materialized;
+	if (materialized === undefined || typeof materialized === 'boolean')
+		return materialized;
+	return refuse('the materialized option must be true, false or omitted');
+}
+
 // ============================================================================
 // CteBuilder
 // ============================================================================
@@ -271,6 +292,7 @@ export class CteBuilder<
 		select?: CteSelectFactory,
 		previous: readonly CteDeclaration[] = [],
 		mutate?: CteMutationFactory,
+		private readonly materialized?: boolean,
 	) {
 		this.cteName = name;
 		this.context = { adapter, schemaName, model, select, mutate };
@@ -360,9 +382,12 @@ export class CteBuilder<
 	/**
 	 * Declare the next CTE of the chain. Returns a new link; this one is left
 	 * unchanged.
+	 *
+	 * @param options - Options of the CTE `name`, not of the whole chain.
 	 */
 	withCte<Next extends string>(
 		name: Next,
+		options?: CteOptions,
 	): CteBuilder<
 		DB,
 		Names | Current,
@@ -376,6 +401,7 @@ export class CteBuilder<
 		Next,
 		Inputs
 	> {
+		const materialized = readCteMaterialized(options);
 		const declarations = this.declarations();
 		if (declarations.some((declaration) => declaration.name === name))
 			refuse(`CTE '${name}' is already defined in this WITH`);
@@ -389,6 +415,7 @@ export class CteBuilder<
 					this.context.select,
 					declarations,
 					this.context.mutate,
+					materialized,
 				),
 				cteSourceModels.get(this),
 			),
@@ -469,6 +496,9 @@ export class CteBuilder<
 				source: this.source,
 				...(this.indexColumnName !== undefined && {
 					indexColumn: this.indexColumnName,
+				}),
+				...(this.materialized !== undefined && {
+					materialized: this.materialized,
 				}),
 			},
 		];
@@ -691,6 +721,9 @@ function issueDeclarations(
 	const ctes: (UnnestCteIntent | SimpleCteIntent)[] = [];
 	const visible: string[] = [];
 	for (const declaration of declarations) {
+		const choice = declaration.materialized !== undefined && {
+			materialized: declaration.materialized,
+		};
 		if (declaration.source.kind === 'unnest') {
 			ctes.push({
 				kind: 'unnestCte',
@@ -705,6 +738,7 @@ function issueDeclarations(
 				...(declaration.indexColumn !== undefined && {
 					indexColumn: declaration.indexColumn,
 				}),
+				...choice,
 			});
 		} else {
 			const query = declaration.source.body.buildRelationalReadIntent(
@@ -713,7 +747,12 @@ function issueDeclarations(
 				[...visible],
 			);
 			refuseLockOnCteRead(query, visible);
-			ctes.push({ kind: 'simpleCte', name: declaration.name, query });
+			ctes.push({
+				kind: 'simpleCte',
+				name: declaration.name,
+				query,
+				...choice,
+			});
 		}
 		visible.push(declaration.name);
 	}

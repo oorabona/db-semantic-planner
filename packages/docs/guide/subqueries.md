@@ -239,8 +239,67 @@ orm
   // SQL: INSERT INTO posts (id, "authorId") WITH recent AS (SELECT posts.id, posts."authorId" FROM posts
   //        WHERE posts.score = $1 AND posts."authorId" = $2) SELECT recent.id, recent."authorId" FROM recent
   ```
-- PostgreSQL inlines a CTE that is read once and has no side effects, so the outer query's conditions can reach
-  its body; a CTE read more than once stays an optimisation fence.
+
+### Keep a CTE apart, or let PostgreSQL merge it
+
+By default PostgreSQL merges a CTE that is read once into the query that reads it, so the outer conditions reach
+its body, and computes a CTE that is read several times once, apart. The `materialized` option of `withCte` changes
+that for the CTE it names:
+
+```typescript
+import { createOrm, eq, exprRef, schema } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const company = schema({
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    name: 'text',
+    departmentId: 'integer',
+  },
+});
+const orm = createOrm({ schema: company, adapter: createPgCompileOnlyAdapter() });
+
+// Find the department's employees first, then sort them.
+orm
+  .withCte('team', { materialized: true })
+  .as(orm.select('employees').columns(['id', 'name']).where(eq('departmentId', 7)))
+  .query((db) => db.select('team').columns(['id', 'name']).orderBy('id', 'desc').limit(10))
+  .dump();
+// SQL: WITH team AS MATERIALIZED (SELECT employees.id, employees.name FROM employees
+//        WHERE employees."departmentId" = $1)
+//      SELECT team.id, team.name FROM team ORDER BY team.id DESC LIMIT 10
+
+// Find who shares the name of employee 5: one read can use an index on id, the other an index on name.
+orm
+  .withCte('staff', { materialized: false })
+  .as(orm.select('employees').columns(['id', 'name']))
+  .query((db) =>
+    db
+      .select('staff')
+      .join('staff', { as: 'namesake', on: eq('staff.name', exprRef('namesake.name')) })
+      .columns(['id', 'name'])
+      .where(eq('id', 5)),
+  )
+  .dump();
+// SQL: WITH staff AS NOT MATERIALIZED (SELECT employees.id, employees.name FROM employees)
+//      SELECT staff.id, staff.name FROM staff JOIN staff AS namesake ON staff.name = namesake.name
+//      WHERE staff.id = $1
+```
+
+- **`materialized: true`** emits `AS MATERIALIZED`: a CTE that is read is computed on its own, before the conditions,
+  order and limit of the query that reads it apply. Use it when merging leads PostgreSQL to a worse plan. In the first
+  query above, it may otherwise walk the primary key backwards until it has met ten employees of the department:
+  on PostgreSQL 18 with 500,000 employees and an index on `departmentId`, where the 2,000 of department 7 have the
+  lowest ids, the merged query read 4,536 buffers and the materialized one 17.
+- **`materialized: false`** emits `AS NOT MATERIALIZED`: PostgreSQL may merge the CTE into each query that reads it. Use
+  it when the CTE is read several times and each read is selective, so that each can use an index: on the same
+  employees, with an index on `name`, the second query read 3,184 buffers by default and 8 with the option. A merged
+  CTE may be computed once per read, which costs more when its body is expensive and the reads are not selective.
+- **Omitted**, PostgreSQL decides. Compare the plans with `EXPLAIN (ANALYZE, BUFFERS)` on your data before choosing.
+
+The option belongs to one CTE: each `withCte` of a chain takes its own. Whatever the choice, PostgreSQL does not run a
+SELECT CTE that nothing reads, and it keeps apart a body with a volatile function or a row lock. The option needs the
+`@dbsp/adapter-pgsql` of the same release as `@dbsp/core`.
 
 ## Common pitfalls
 

@@ -15,6 +15,11 @@ export interface UnnestCteIntent {
 	readonly types?: Readonly<Record<string, string>>;
 	/** Optional column name for the 0-based ordinality index. */
 	readonly indexColumn?: string;
+	/**
+	 * `true`: `AS MATERIALIZED`; `false`: `AS NOT MATERIALIZED`; absent: the
+	 * database's default.
+	 */
+	readonly materialized?: boolean;
 }
 
 /**
@@ -58,6 +63,11 @@ export interface SimpleCteIntent {
 	readonly kind: 'simpleCte';
 	readonly name: string;
 	readonly query: QueryIntent;
+	/**
+	 * `true`: `AS MATERIALIZED`; `false`: `AS NOT MATERIALIZED`; absent: the
+	 * database's default.
+	 */
+	readonly materialized?: boolean;
 }
 
 export interface CteQueryIntent {
