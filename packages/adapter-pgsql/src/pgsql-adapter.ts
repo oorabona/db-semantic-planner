@@ -2169,6 +2169,9 @@ function findNqlBindingRefMarker(
 	for (let i = 0; i < value.length; i++) {
 		const descriptor = Object.getOwnPropertyDescriptor(value, i);
 		if (!descriptor || !('value' in descriptor)) continue;
+		// Only an object can hold a marker: build no path for a scalar.
+		if (descriptor.value === null || typeof descriptor.value !== 'object')
+			continue;
 		const found = findNqlBindingRefMarker(
 			descriptor.value,
 			`${path}[${i}]`,

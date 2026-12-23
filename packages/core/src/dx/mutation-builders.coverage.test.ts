@@ -4,6 +4,7 @@
  * Targets uncovered branches not tested in mutation-builders.test.ts or mutation-builders.errors.test.ts
  */
 
+import { issueValue, PARAM_INTENT_IDENTITY } from '@dbsp/types/internal';
 import { describe, expect, it, vi } from 'vitest';
 import { createOrm } from './orm.js';
 import { ref, schema } from './schema.js';
@@ -1162,4 +1163,27 @@ describe('row copies keep every column', () => {
 			)?.value,
 		).toBe('x');
 	});
+
+	it.each(['insert', 'upsert'] as const)(
+		'keeps a parameter cell of an %s row as values() received it',
+		async (kind) => {
+			const { adapter, compiled } = makeRecordingAdapter();
+			const orm = createOrm({ schema: testSchema, adapter });
+			// The cell an NQL program gives its hooks for a parameter.
+			const name = issueValue(
+				{ kind: 'param', value: 'given' },
+				PARAM_INTENT_IDENTITY,
+			);
+			const row = { id: 1, name };
+			const builder =
+				kind === 'insert'
+					? orm.insert('users').values(row)
+					: orm.upsert('users').values(row).onConflict(['id']).doNothing();
+
+			name.value = 'edited later';
+			await builder.execute();
+
+			expect(compiled.at(-1).intent.values[0].name.value).toBe('given');
+		},
+	);
 });
