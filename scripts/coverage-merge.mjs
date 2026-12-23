@@ -13,7 +13,7 @@ import { CoverageReport } from 'monocart-coverage-reports';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const packages = ['types', 'nql', 'core', 'adapter-pgsql'];
-// Every run whose tests execute one of the four packages.
+// The unit runs that scripts/run-unit-tests.mjs collects, and the E2E suite.
 const runs = [...packages, 'cli', 'mcp-server', 'e2e'];
 
 const shipped = new Set();
