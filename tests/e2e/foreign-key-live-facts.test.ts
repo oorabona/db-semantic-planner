@@ -983,10 +983,17 @@ describe('SQL rendered for a live foreign key', { concurrent: false }, () => {
 			' DEFERRABLE INITIALLY IMMEDIATE',
 			{},
 		],
+		[
+			'deferrable immediate declared deferred',
+			'manual_fk',
+			' DEFERRABLE INITIALLY IMMEDIATE',
+			{ deferred: true },
+			' INITIALLY DEFERRED',
+		],
 		['a name that needs quoting', QUOTED, '', {}],
 	])(
 		'changes a foreign key and restores it as the catalogue had it: %s',
-		async (_label, name, suffix, overrides) => {
+		async (_label, name, suffix, overrides, timing = '') => {
 			const prepared = await handWritten([
 				{ name, clause: `${TO_PARENT} ON DELETE RESTRICT${suffix}` },
 			]);
@@ -999,10 +1006,11 @@ describe('SQL rendered for a live foreign key', { concurrent: false }, () => {
 			expect(await definitions(prepared)).toEqual([
 				{
 					...before[0],
-					definition: before[0]?.definition.replace(
+					...(timing === '' ? {} : { deferred: true }),
+					definition: `${before[0]?.definition.replace(
 						'ON DELETE RESTRICT',
 						'ON DELETE CASCADE',
-					),
+					)}${timing}`,
 				},
 			]);
 			await runAll(prepared, down(diff));
@@ -1043,6 +1051,12 @@ describe('SQL rendered for a live foreign key', { concurrent: false }, () => {
 			'',
 		],
 		[
+			'a name holding a carriage return',
+			'manual\rDROP TABLE x; --',
+			`${COMPOSITE} MATCH FULL`,
+			'',
+		],
+		[
 			'a column the identifier rule refuses',
 			'manual_fk',
 			'FOREIGN KEY ("parent id") REFERENCES $S.fk_parent (id)',
@@ -1056,7 +1070,7 @@ describe('SQL rendered for a live foreign key', { concurrent: false }, () => {
 			await runAll(prepared, up(diff));
 			expect(await definitions(prepared)).toEqual([]);
 			expect(down(diff)).toEqual([
-				`-- WARNING: Cannot reverse drop_foreign_key "${name.replace('\n', '\\n')}" on "fk_child" -- dbsp cannot restore its live definition`,
+				`-- WARNING: Cannot reverse drop_foreign_key "${name.replace('\n', '\\n').replace('\r', '\\r')}" on "fk_child" -- dbsp cannot restore its live definition`,
 			]);
 			expect(down(diff, false)).toEqual([]);
 		},
@@ -1154,7 +1168,6 @@ describe('dbsp apply on a removed or changed foreign key', {
 		foreignKeys: [],
 		indexes: [],
 	};
-	const PAIR = 'fk_fk_child_parent_id_other_id';
 
 	/** Every dbsp row outside this suite's own tables, to show that a refusal records nothing. */
 	async function ledger(prepared: Prepared) {
@@ -1177,7 +1190,7 @@ describe('dbsp apply on a removed or changed foreign key', {
 	}
 
 	it.each([
-		['a removed foreign key', toParent('parent_id'), [], 'remove', DECLARED],
+		['a removed foreign key', toParent('parent_id'), [], 'remove', 'manual_fk'],
 		[
 			'a changed action',
 			toParent('parent_id'),
@@ -1194,14 +1207,14 @@ describe('dbsp apply on a removed or changed foreign key', {
 				}),
 			],
 			'remove',
-			DECLARED,
+			'manual_fk',
 		],
 		[
 			'column pairs in another order',
 			composite(['parent_id', 'other_id'], ['a', 'b']),
 			[composite(['other_id', 'parent_id'], ['b', 'a'])],
 			'remove',
-			PAIR,
+			'manual_fk',
 		],
 	])(
 		'refuses to remove or replace a foreign key through apply: %s',
@@ -1214,6 +1227,12 @@ describe('dbsp apply on a removed or changed foreign key', {
 				childTable([initial]),
 			]);
 			migrate(prepared);
+			const [created] = await foreignKeys(prepared);
+			if (created?.name !== name)
+				await sql(
+					prepared,
+					`ALTER TABLE ${child(prepared)} RENAME CONSTRAINT ${created?.name} TO ${name}`,
+				);
 			const before = {
 				foreignKeys: await foreignKeys(prepared),
 				definitions: await definitions(prepared),

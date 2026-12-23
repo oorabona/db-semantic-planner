@@ -5713,14 +5713,15 @@ describe('live foreign-key facts and matches', () => {
 			'ALTER TABLE "child" ADD CONSTRAINT "a_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id");',
 			'ALTER TABLE "child" ADD CONSTRAINT "z_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id") NOT VALID;',
 		]);
-		expect(() =>
-			compareSchemata(undeclared, recorded, {
-				schema: 'app',
-				liveForeignKeyFacts: [complete('a_fk', false)],
-			}),
-		).toThrow(
-			'live schema comparison has no catalogue facts for foreign key parent_id on child',
-		);
+		for (const only of ['a_fk', 'z_fk'])
+			expect(() =>
+				compareSchemata(undeclared, recorded, {
+					schema: 'app',
+					liveForeignKeyFacts: [complete(only, false)],
+				}),
+			).toThrow(
+				'live schema comparison has no catalogue facts for foreign key parent_id on child',
+			);
 	});
 
 	it('does not match a composite declaration with a single column whose name holds the separators', () => {

@@ -621,6 +621,7 @@ export function compareSchemata(
 			liveFactsByTable === undefined
 				? undefined
 				: (liveFactsByTable.get(name) ?? []),
+			namedLogicalPlan,
 		);
 		compareIndexes(
 			schemaTable,
@@ -1461,6 +1462,7 @@ function compareForeignKeys(
 		liveFacts?: LiveForeignKeyFact;
 	}[],
 	liveFacts: readonly LiveForeignKeyFact[] | undefined,
+	namedLogicalPlan: boolean,
 ): void {
 	const dbFKs = db.foreignKeys;
 
@@ -1505,13 +1507,21 @@ function compareForeignKeys(
 						...declaration,
 						name: pgForeignKeyName(schema.name, declaration.columns),
 					};
+		// So does a catalogue name of the declaration the live side does not confirm.
+		const addressed =
+			name?.source === 'catalog' && name.name === declaration.name
+				? {
+						...declaration,
+						name: pgForeignKeyName(schema.name, declaration.columns),
+					}
+				: fk;
 		if (!dbFKMap.has(key)) {
 			changes.push({
 				kind: 'add_foreign_key',
 				table: schema.name,
 				destructive: false,
 				details: `Add FK (${fk.columns.join(', ')}) → ${fk.references.table}(${fk.references.columns.join(', ')})`,
-				meta: { fk },
+				meta: { fk: addressed },
 			});
 		} else {
 			// FK exists in both — check onDelete, onUpdate, deferred, and notValid
@@ -1541,7 +1551,7 @@ function compareForeignKeys(
 				fk.name ??
 				catalogueForeignKeyName(fk) ??
 				pgForeignKeyName(schema.name, fk.columns);
-			const liveMeta = live === undefined ? {} : { live };
+			const changeMeta = live === undefined ? { fk: addressed } : { fk, live };
 			// A blocking state is a diagnostic change that renders no SQL and replaces any DDL for the pair.
 			if (facts?.notEnforced === true) {
 				changes.push({
@@ -1559,7 +1569,9 @@ function compareForeignKeys(
 			} else if (
 				live !== undefined &&
 				live.name !== declaredName &&
-				(alterNeeded || validationNeeded)
+				// A named logical plan refuses a replacement it has no facts for.
+				((alterNeeded && !(namedLogicalPlan && facts === undefined)) ||
+					validationNeeded)
 			) {
 				changes.push({
 					kind: 'foreign_key_name_mismatch',
@@ -1583,10 +1595,9 @@ function compareForeignKeys(
 						(live !== undefined && live.restore === undefined),
 					details: `Alter FK (${fk.columns.join(', ')}) — onDelete/onUpdate/deferred changed`,
 					meta: {
-						fk,
+						...changeMeta,
 						previousOnDelete: dbOnDelete,
 						oldFk: dbFK,
-						...liveMeta,
 					},
 				});
 			} else if (validationNeeded) {
@@ -1595,7 +1606,7 @@ function compareForeignKeys(
 					table: schema.name,
 					destructive: false,
 					details: `Validate FK constraint on (${fk.columns.join(', ')})`,
-					meta: { fk, ...liveMeta },
+					meta: changeMeta,
 				});
 			}
 		}

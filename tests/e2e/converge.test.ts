@@ -19326,6 +19326,11 @@ describe('PostgreSQL schema migration', () => {
 				],
 			],
 			[
+				'two keys of one shape in the reverse of name order',
+				[`a_fk ${TO_PARENTS}`, `b_fk ${TO_PARENTS}`],
+				[toParents({ name: 'b_fk' }), toParents({ name: 'a_fk' })],
+			],
+			[
 				'declared notValid false',
 				[`manual_fk ${TO_PARENTS}`],
 				[toParents({ name: 'manual_fk', notValid: false })],
@@ -19413,6 +19418,24 @@ describe('PostgreSQL schema migration', () => {
 				'NOT VALID declared valid',
 				`manual_fk ${TO_PARENTS} NOT VALID`,
 				toParents({ name: 'manual_fk' }),
+				unsupported,
+			],
+			[
+				'NOT VALID declared notValid false',
+				`manual_fk ${TO_PARENTS} NOT VALID`,
+				toParents({ name: 'manual_fk', notValid: false }),
+				unsupported,
+			],
+			[
+				'ON DELETE CASCADE declared NO ACTION',
+				`manual_fk ${TO_PARENTS} ON DELETE CASCADE`,
+				toParents({ name: 'manual_fk', onDelete: 'NO ACTION' }),
+				unsupported,
+			],
+			[
+				'ON UPDATE CASCADE declared NO ACTION',
+				`manual_fk ${TO_PARENTS} ON UPDATE CASCADE`,
+				toParents({ name: 'manual_fk', onUpdate: 'NO ACTION' }),
 				unsupported,
 			],
 			[

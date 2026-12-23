@@ -6683,11 +6683,11 @@ describe('foreign keys compared with their catalogue state', () => {
 		references: { table: 'parent', columns: ['id'] },
 		notValid: false,
 		notEnforced: false,
+		period: false,
 	});
 	const fact = (name: string, notValid = false) => ({
 		...oldFact(name),
 		notValid,
-		period: false,
 		deferrable: false,
 		initiallyDeferred: false,
 		matchFull: false,
@@ -6809,6 +6809,57 @@ describe('foreign keys compared with their catalogue state', () => {
 		]);
 		expect(generateMigrationSQL(diff)).toEqual([]);
 	});
+
+	it.each([
+		[
+			'another action',
+			toParent(),
+			toParent({ onDelete: 'CASCADE' }),
+			[
+				'ALTER TABLE "child" DROP CONSTRAINT IF EXISTS "fk_child_parent_id";\nALTER TABLE "child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id") ON DELETE CASCADE;',
+			],
+		],
+		[
+			'a validation',
+			toParent({ notValid: true }),
+			toParent(),
+			['ALTER TABLE "child" VALIDATE CONSTRAINT "fk_child_parent_id";'],
+		],
+		[
+			'another target',
+			toParent({ references: { table: 'child', columns: ['parent_id'] } }),
+			toParent(),
+			[
+				'ALTER TABLE "child" DROP CONSTRAINT IF EXISTS "fk_child_parent_id";',
+				'ALTER TABLE "child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id");',
+			],
+		],
+	])(
+		'keeps the derived name when only the declaration comes from a catalogue: %s',
+		(_label, live, declared, expected) => {
+			const target = (key: ForeignKeyIR, name?: string) =>
+				generateMigrationSQL(
+					compareSchemata(
+						createPgPhysicalModel({
+							mode: 'physical',
+							schema: 'public',
+							model: modelWith([
+								name === undefined
+									? key
+									: recordForeignKeyName(
+											{ ...key },
+											{ name, source: 'catalog' },
+										),
+							]),
+						}).model,
+						modelWith([live]),
+					),
+				);
+			expect(target(declared)).toEqual(expected);
+			expect(target(declared, 'manual_fk')).toEqual(expected);
+			expect(target(declared, 'manual link')).toEqual(expected);
+		},
+	);
 
 	it('compares two snapshots of one constraint under its recorded name', () => {
 		const diff = compareSchemata(

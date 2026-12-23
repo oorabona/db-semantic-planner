@@ -207,6 +207,22 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				expect(orm.select('child').dump().sql).toBe(
 					`SELECT child.* FROM ${scope}.child`,
 				);
+				expect(
+					generateDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							schema: scope,
+							model: schema.model,
+						}),
+					).filter(
+						(statement) =>
+							statement.includes('FOREIGN KEY') ||
+							statement.includes('"pk_child"'),
+					),
+				).toEqual([
+					`CREATE TABLE "${scope}"."child" (\n  "id" INT4 NOT NULL,\n  "parent_id" INT4,\n  CONSTRAINT "pk_child" PRIMARY KEY ("id")\n);`,
+					`ALTER TABLE "${scope}"."child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "${scope}"."parent" ("id");`,
+				]);
 			} finally {
 				await dropSchema(scope);
 			}
