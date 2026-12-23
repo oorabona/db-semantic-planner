@@ -8,6 +8,7 @@
  */
 
 import { isEngineCanonicalSqlDefault } from '../../expression-provenance.js';
+import { sqlStringLiteral } from '../../sql-string-literal.js';
 import {
 	assertString,
 	validateCollationName,
@@ -272,20 +273,12 @@ export function formatSqlDefault(
 			validateSqlExpression(value, context);
 			return value;
 		}
-		return formatSqlStringLiteral(value);
+		return sqlStringLiteral(value);
 	}
 
 	if (typeof value === 'number') return String(value);
 	if (typeof value === 'boolean') return value ? 'true' : 'false';
 
 	// Fallback: single-quoted string representation
-	return formatSqlStringLiteral(String(value));
-}
-
-/** A scalar backslash must not inherit standard_conforming_strings semantics. */
-function formatSqlStringLiteral(value: string): string {
-	const escaped = value.replace(/'/g, "''");
-	return value.includes('\\')
-		? `E'${escaped.replace(/\\/g, '\\\\')}'`
-		: `'${escaped}'`;
+	return sqlStringLiteral(String(value));
 }

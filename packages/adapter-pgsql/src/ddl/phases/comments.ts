@@ -7,6 +7,7 @@
  * @module ddl/phases/comments
  */
 
+import { sqlStringLiteral } from '../../sql-string-literal.js';
 import { assertString } from '../../validate.js';
 import { type PhaseContext, sup } from './types.js';
 import {
@@ -32,7 +33,7 @@ export function generateCommentsPhase(ctx: PhaseContext): string[] {
 			assertString(tableComment, 'table comment');
 			const qualifiedTable = qualifyTable(table.name, schemaName);
 			statements.push(
-				`COMMENT ON TABLE ${qualifiedTable} IS '${tableComment.replace(/'/g, "''")}';`,
+				`COMMENT ON TABLE ${qualifiedTable} IS ${sqlStringLiteral(tableComment)};`,
 			);
 		}
 		for (const col of table.columns) {
@@ -41,7 +42,7 @@ export function generateCommentsPhase(ctx: PhaseContext): string[] {
 				assertString(columnComment, 'column comment');
 				const qualifiedTable = qualifyTable(table.name, schemaName);
 				statements.push(
-					`COMMENT ON COLUMN ${qualifiedTable}.${quoteId(col.name)} IS '${columnComment.replace(/'/g, "''")}';`,
+					`COMMENT ON COLUMN ${qualifiedTable}.${quoteId(col.name)} IS ${sqlStringLiteral(columnComment)};`,
 				);
 			}
 		}
