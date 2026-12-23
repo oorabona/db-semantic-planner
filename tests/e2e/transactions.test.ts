@@ -4,8 +4,14 @@
  * Tests transaction support: basic commit/rollback, nested, and schema-scoped.
  */
 
-import { PgAdapter } from '@dbsp/adapter-pgsql';
-import { createHookManager, createOrm } from '@dbsp/core';
+import {
+	createPgAdapter,
+	PgAdapter,
+	PgTransactionOptionsError,
+	setTransactionParameters,
+} from '@dbsp/adapter-pgsql';
+import { createHookManager, createOrm, type OrmInstance } from '@dbsp/core';
+import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
 	blogSchema,
@@ -510,6 +516,287 @@ describe('Transactions', () => {
 			// Assert — neither row persisted
 			const after = await scoped.select('posts').all();
 			expect(after.length).toBe(countBefore);
+		});
+	});
+
+	describe('setTransactionParameters', () => {
+		let pool: pg.Pool;
+		let submitted: { text: string; values: unknown }[];
+
+		const setup = () =>
+			createOrm({ schema: blogSchema, adapter: createPgAdapter(pool) });
+		const settings = (text: string, values: unknown) => [{ text, values }];
+		/** What reaches PostgreSQL during `call` alone. */
+		const trace = async (call: () => Promise<unknown>) => {
+			submitted = [];
+			const error = await call().then(
+				(value) => ({ value }),
+				(reason: unknown) => ({ reason }),
+			);
+			const sent = [...submitted];
+			return { ...error, sent };
+		};
+		const show = async (tx: Pick<OrmInstance, 'sql'>, ...names: string[]) =>
+			(
+				await tx
+					.sql<{ v: string }>(
+						'SELECT pg_catalog.current_setting(n, true) AS v FROM pg_catalog.unnest($1::pg_catalog.text[]) WITH ORDINALITY AS s(n, i) ORDER BY i',
+						[names],
+					)
+					.all()
+			).map(({ v }) => v);
+
+		beforeAll(() => {
+			pool = new pg.Pool({
+				connectionString: process.env.DATABASE_URL,
+				max: 1,
+			});
+			pool.on('connect', (client) => {
+				const query = client.query.bind(client) as (
+					...args: unknown[]
+				) => unknown;
+				client.query = ((...args: unknown[]) => {
+					const [first, values] = args;
+					submitted?.push(
+						typeof first === 'string'
+							? { text: first, values }
+							: (first as { text: string; values: unknown }),
+					);
+					return query(...args);
+				}) as typeof client.query;
+			});
+		});
+
+		afterAll(async () => {
+			await pool.end();
+		});
+
+		it('sets built-in and custom parameters until the transaction ends', async () => {
+			const orm = setup();
+			const pid = async (on: Pick<OrmInstance, 'sql'>) =>
+				(await on.sql('SELECT pg_catalog.pg_backend_pid() AS pid').all())[0];
+			const names = ['plan_cache_mode', 'work_mem', 'demo.setting'];
+			const before = await pid(orm);
+			expect((await show(orm, ...names)).slice(0, 2)).toEqual(['auto', '4MB']);
+			await orm.transaction(async (tx) => {
+				const { value, sent } = (await trace(() =>
+					setTransactionParameters(tx, {
+						plan_cache_mode: 'force_custom_plan',
+						work_mem: '8MB',
+						'demo.setting': "it's",
+					}),
+				)) as { value?: unknown; sent: unknown };
+				expect(value).toBeUndefined();
+				expect(sent).toEqual(
+					settings(
+						'SELECT pg_catalog.set_config($1, $2, true), pg_catalog.set_config($3, $4, true), pg_catalog.set_config($5, $6, true)',
+						[
+							'plan_cache_mode',
+							'force_custom_plan',
+							'work_mem',
+							'8MB',
+							'demo.setting',
+							"it's",
+						],
+					),
+				);
+				expect(await show(tx, ...names)).toEqual([
+					'force_custom_plan',
+					'8MB',
+					"it's",
+				]);
+				expect(await pid(tx)).toEqual(before);
+			});
+			expect((await show(orm, ...names)).slice(0, 2)).toEqual(['auto', '4MB']);
+			expect(await pid(orm)).toEqual(before);
+		});
+
+		it('accepts booleans and numbers, also in a nested transaction', async () => {
+			const names = ['enable_seqscan', 'random_page_cost', 'work_mem'];
+			await setup().transaction(async (tx) => {
+				await setTransactionParameters(tx, {
+					enable_seqscan: true,
+					random_page_cost: 3,
+					work_mem: '5MB',
+				});
+				expect(await show(tx, ...names)).toEqual(['on', '3', '5MB']);
+				await tx.transaction((nested) =>
+					setTransactionParameters(nested, {
+						enable_seqscan: false,
+						random_page_cost: 1.1,
+						work_mem: 8192,
+					}),
+				);
+				expect(await show(tx, ...names)).toEqual(['off', '1.1', '8MB']);
+			});
+		});
+
+		it('sends nothing without an own enumerable string key', async () => {
+			const ignored = Object.defineProperty(
+				Object.assign(
+					Object.create({ standard_conforming_strings: 'inherited' }),
+					{
+						[Symbol('client_encoding')]: 'symbol',
+					},
+				),
+				'client_encoding',
+				{ value: 'hidden', enumerable: false },
+			) as Record<string, string>;
+			await setup().transaction(async (tx) => {
+				for (const parameters of [{}, ignored])
+					expect(
+						await trace(() => setTransactionParameters(tx, parameters)),
+					).toEqual({ value: undefined, sent: [] });
+			});
+		});
+
+		it('does not depend on search_path', async () => {
+			const schema = 'transaction_parameters_e2e';
+			await pool.query(
+				`CREATE SCHEMA ${schema}; CREATE DOMAIN ${schema}.text AS pg_catalog.text CHECK (VALUE <> '8MB')`,
+			);
+			try {
+				await setup().transaction(async (tx) => {
+					await setTransactionParameters(tx, {
+						search_path: `${schema}, pg_catalog`,
+					});
+					const { sent } = await trace(() =>
+						setTransactionParameters(tx, { work_mem: '8MB' }),
+					);
+					expect(sent).toEqual(
+						settings('SELECT pg_catalog.set_config($1, $2, true)', [
+							'work_mem',
+							'8MB',
+						]),
+					);
+					expect(await show(tx, 'work_mem')).toEqual(['8MB']);
+				});
+			} finally {
+				await pool.query(`DROP SCHEMA ${schema} CASCADE`);
+			}
+		});
+
+		it('refuses an instance outside a transaction before sending anything', async () => {
+			const orm = setup();
+			const refuse = async (instance: typeof orm) => {
+				for (const parameters of [{ work_mem: '8MB' }, {}]) {
+					const outcome = await trace(() =>
+						setTransactionParameters(instance, parameters),
+					);
+					expect(outcome).toEqual({
+						reason: expect.any(PgTransactionOptionsError),
+						sent: [],
+					});
+					expect(outcome).toHaveProperty(
+						'reason.message',
+						expect.stringContaining('orm.transaction()'),
+					);
+				}
+			};
+			await refuse(orm);
+			await orm.withPinnedConnection(refuse);
+		});
+
+		it.each([
+			['undefined', { 'demo.secret': undefined }, 'demo.secret'],
+			['null', { 'demo.secret': null }, 'demo.secret'],
+			[
+				'an object',
+				{ 'demo.secret': { toString: () => 's3cret' } },
+				'demo.secret',
+			],
+			['client_encoding', { client_encoding: 'LATIN1' }, 'always writes UTF-8'],
+			[
+				'client_encoding, working value',
+				{ client_encoding: 'UTF8' },
+				'always writes UTF-8',
+			],
+			['CLIENT_ENCODING', { CLIENT_ENCODING: 'UTF8' }, 'always writes UTF-8'],
+			[
+				'standard_conforming_strings',
+				{ standard_conforming_strings: 'off' },
+				'string constants for the default setting',
+			],
+			[
+				'standard_conforming_strings, working value',
+				{ standard_conforming_strings: 'on' },
+				'string constants for the default setting',
+			],
+			[
+				'Standard_Conforming_Strings',
+				{ Standard_Conforming_Strings: 'on' },
+				'string constants for the default setting',
+			],
+		])(
+			'refuses %s after a valid entry before sending anything',
+			async (_, refused, message) => {
+				await setup().transaction(async (tx) => {
+					const outcome = await trace(() =>
+						setTransactionParameters(tx, {
+							work_mem: '8MB',
+							...(refused as unknown as Record<string, string>),
+						}),
+					);
+					expect(outcome).toEqual({
+						reason: expect.any(PgTransactionOptionsError),
+						sent: [],
+					});
+					const { message: text } = (outcome as unknown as { reason: Error })
+						.reason;
+					expect(text).toContain(message);
+					expect(text).toContain(Object.keys(refused)[0]);
+					expect(text).not.toMatch(/s3cret|LATIN1|undefined|null|8MB/);
+				});
+			},
+		);
+
+		it('passes on the error of an unknown name', async () => {
+			let raised: unknown;
+			let received: unknown;
+			await expect(
+				setup().transaction(async (tx) => {
+					const observed: Pick<OrmInstance, 'inTransaction' | 'sql'> = {
+						inTransaction: tx.inTransaction === true,
+						sql: ((text: string, values?: readonly unknown[]) => {
+							const statement = tx.sql(text, values);
+							return {
+								execute: () =>
+									statement.execute().catch((error: unknown) => {
+										raised = error;
+										throw error;
+									}),
+							};
+						}) as OrmInstance['sql'],
+					};
+					await setTransactionParameters(observed, {
+						enable_seqscn: 'off',
+					}).catch((error: unknown) => {
+						received = error;
+						throw error;
+					});
+				}),
+			).rejects.toThrow();
+			expect(raised).toMatchObject({ code: '42704' });
+			expect(received).toBe(raised);
+		});
+
+		it('sends a name holding SQL as data', async () => {
+			const name = "work_mem', '1MB', true); SELECT 1; --";
+			let outcome: unknown;
+			await expect(
+				setup().transaction(async (tx) => {
+					outcome = await trace(() =>
+						setTransactionParameters(tx, { [name]: '8MB' }),
+					);
+				}),
+			).rejects.toThrow();
+			expect(outcome).toEqual({
+				reason: expect.objectContaining({ code: '42704' }),
+				sent: settings('SELECT pg_catalog.set_config($1, $2, true)', [
+					name,
+					'8MB',
+				]),
+			});
 		});
 	});
 });

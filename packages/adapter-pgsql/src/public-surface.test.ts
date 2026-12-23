@@ -27,6 +27,15 @@ it('exports the PostgreSQL index method union and option types', () => {
 	expect(options.dialectOptions.method).toBe('bloom');
 });
 
+it('types the values of transaction parameters', () => {
+	expectTypeOf(root.setTransactionParameters)
+		.parameter(1)
+		.toEqualTypeOf<Readonly<Record<string, string | number | boolean>>>();
+	expectTypeOf(root.setTransactionParameters).returns.toEqualTypeOf<
+		Promise<void>
+	>();
+});
+
 // Split retired spellings so repository searches distinguish regressions from fixtures.
 const renamedExports = [
 	{ old: 'Pg' + 'sqlAdapter', name: 'PgAdapter', root: true, internal: false },
