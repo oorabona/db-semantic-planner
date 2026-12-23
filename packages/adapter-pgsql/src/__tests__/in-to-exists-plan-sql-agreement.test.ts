@@ -291,6 +291,54 @@ describe('NOT IN: the outer key must be declared non-null', () => {
 		);
 	});
 
+	it('rewrites NOT IN over a non-null key with a custom inferred name', () => {
+		const db = schema(
+			{
+				shelves: { shelf_key: { type: 'integer', unique: true } },
+				books: {
+					id: 'integer',
+					shelfId: ref('shelves', {
+						references: ['shelf_key'],
+						as: 'shelf',
+						inverse: 'books',
+					}),
+				},
+			},
+			undefined,
+			{ defaultPkColumnName: 'shelf_key' },
+		);
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgCompileOnlyAdapter({ model: db.model }),
+		});
+		expect(
+			orm
+				.select('shelves')
+				.columns(['shelf_key'])
+				.where(
+					not(inSubquery('shelf_key', subquery('books').select('shelfId'))),
+				)
+				.dump().sql,
+		).toBe(
+			'SELECT shelves.shelf_key FROM shelves WHERE NOT (EXISTS (SELECT 1 FROM books AS books_exists_0 WHERE shelves.shelf_key = books_exists_0."shelfId"))',
+		);
+	});
+
+	it.each([true, false])(
+		'rewrites a double negation and keeps both negations (nullable key: %s)',
+		(nullable) => {
+			const twice = not({
+				...inSubquery('id', subquery('pets').select('ownerId')),
+				not: true,
+			});
+			expect(
+				read(nullable).select('owners').columns(['id']).where(twice).dump().sql,
+			).toBe(
+				'SELECT owners.id FROM owners WHERE NOT (NOT (EXISTS (SELECT 1 FROM pets AS pets_exists_0 WHERE owners.id = pets_exists_0."ownerId")))',
+			);
+		},
+	);
+
 	it('keeps NOT IN for a batch named like a table with a non-null key', () => {
 		const rows = batchValues([[1, 2]], ['id'], ['integer'], {
 			alias: 'owners',

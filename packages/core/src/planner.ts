@@ -895,8 +895,8 @@ function optimizeInToExists(
 	// The outer boolean structure (not/and/or wrappers) is PRESERVED by recursion,
 	// so the form must mirror only the in-intent's own polarity.  The `negated`
 	// parity is XOR'd with `inWhere.not` to compute whether the rewrite would
-	// occur in a negated context — used ONLY to block rewrites where the FK is
-	// nullable (NULL-unsafe under effective negation).
+	// occur in a negated context — used ONLY to require proof that both compared
+	// columns are non-null (the rewrite is NULL-unsafe under effective negation).
 	//
 	// Examples at the 'in' leaf:
 	//   • inSubquery(...)  at negated=false  → effectiveNeg=false, form=exists     → exists

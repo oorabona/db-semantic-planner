@@ -36,6 +36,7 @@ import {
 	exists,
 	fn,
 	inSubquery,
+	isNotNull,
 	like,
 	ModelIRImpl,
 	not,
@@ -254,7 +255,7 @@ describe('negated IN keeps the comparison when the outer key can be NULL (#1562,
 		).resolves.toEqual([{ id: 2 }]);
 	});
 
-	it('keeps a NULL key only when the members are empty, and excludes it under AND', async () => {
+	it('keeps a NULL key only when the members are empty, and excludes it under AND and OR', async () => {
 		const orm = createOrm({
 			schema: define(true),
 			adapter: await getTestAdapter(),
@@ -266,6 +267,12 @@ describe('negated IN keeps the comparison when the outer key can be NULL (#1562,
 				.where(not(inSubquery('id', none)))
 				.all(),
 		).resolves.toEqual([{ id: 1 }, { id: 2 }, { id: null }]);
+		const one = subquery('pets').select('ownerId').where(eq('id', 1));
+		await expect(
+			read()
+				.where(not(inSubquery('id', one)))
+				.all(),
+		).resolves.toEqual([{ id: 2 }]);
 
 		const both = read().where(not(and(inSubquery('id', members), eq('id', 1))));
 		expect(both.dump()).toMatchObject({
@@ -273,6 +280,16 @@ describe('negated IN keeps the comparison when the outer key can be NULL (#1562,
 			params: [1],
 		});
 		await expect(both.all()).resolves.toEqual([{ id: 2 }]);
+
+		// IS NOT NULL is false for the NULL key, so only NOT IN can exclude it.
+		const either = read().where(
+			not(or(inSubquery('id', members), isNotNull('id'))),
+		);
+		expect(either.dump()).toMatchObject({
+			sql: 'SELECT owners.id FROM exists_correctness_e2e.owners WHERE NOT (owners.id = ANY (SELECT pets_subq_0.owner_id FROM exists_correctness_e2e.pets AS pets_subq_0) OR owners.id IS NOT NULL) ORDER BY owners.id ASC',
+			params: [],
+		});
+		await expect(either.all()).resolves.toEqual([]);
 	});
 
 	it('checks the declared column of a key with a custom inferred name', async () => {
