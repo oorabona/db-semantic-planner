@@ -508,28 +508,16 @@ const users = await orm.select('users')
 }
 ```
 
-### Silencing DX Warnings
+### Silencing Warnings
 
-DX warnings (reserved-word column access, raw SQL usage, etc.) carry a `WarningCategory`:
+A warning carries a `WarningCategory`:
 
 | Category | Examples | Dedup | Suppressible via |
 |----------|----------|-------|-------------------|
-| `'dx'` | Reserved-word column access | Once per process (keyed by table + column) | `DBSP_SUPPRESS_DX_WARNINGS` env var, per-instance `suppressDxWarnings` |
+| `'dx'` | None today | — | `DBSP_SUPPRESS_DX_WARNINGS` env var, per-instance `suppressDxWarnings` |
 | `'runtime'` | Raw SQL expression usage | **Not deduped** — fires on every non-production compile | `NODE_ENV` gate (adapter-side), global logger only — not env/per-instance suppressible |
 
-Only the reserved-word `'dx'` hint is deduped; it is emitted **once per process**, not once per `createOrm()` call. Raw-SQL `'runtime'` warnings have no dedup and fire on every non-production compile of a `raw()` expression.
-
-Suppress `'dx'` warnings for a single ORM instance:
-
-```typescript
-const quietOrm = createOrm({ schema: db, adapter, suppressDxWarnings: true });
-```
-
-Suppress `'dx'` warnings process-wide via environment variable:
-
-```bash
-DBSP_SUPPRESS_DX_WARNINGS=1 node app.js
-```
+`suppressDxWarnings` and `DBSP_SUPPRESS_DX_WARNINGS` are still accepted and have no effect while no `'dx'` warning exists. Reading a column prints no warning, whatever its name: `orm.tables.employees.name` and `orm.tables.employees['name']` are the same column.
 
 Replace the logger entirely — silences every warning routed through the dbsp logger (both `'dx'` and `'runtime'`), at the sink. (A few internal unsupported-feature diagnostics call `console.warn` directly and are not affected.)
 
@@ -547,8 +535,6 @@ setLogger({
   warn: (message) => myLogger.warn(message, '[dbsp]'),
 });
 ```
-
-Suppression precedence (a warning is silenced if ANY apply): the env gate (`'dx'` only) → the per-instance `suppressDxWarnings` option → the global logger being `silentLogger`. With none of these set, warnings behave exactly as before. A suppressed reserved-word warning does NOT consume its dedup slot — a later, non-suppressed ORM instance in the same process still warns.
 
 ### Metrics to Track
 
