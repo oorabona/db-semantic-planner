@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
 	createPgAdapter,
 	PgAdapter,
+	PgPinnedConnectionAbortSignalError,
 	PgTransactionAbortedError,
 	PgTransactionAbortSignalError,
 	PgTransactionOptionsError,
@@ -25,6 +26,7 @@ import {
 	exprRef,
 	schema,
 } from '@dbsp/core';
+import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createSchema, dropSchema } from './testkit/db.js';
 import {
@@ -920,6 +922,105 @@ describe('E15 — Row-level locking', () => {
 			),
 		).resolves.toBeUndefined();
 	});
+
+	it.each([
+		{
+			entryPoint: 'orm.transaction()',
+			errorClass: PgTransactionAbortSignalError,
+			run: (
+				adapter: PgAdapter,
+				fn: () => Promise<unknown>,
+				signal: AbortSignal,
+			): Promise<unknown> =>
+				createOrm({ schema: jobSchema, adapter }).transaction(fn, { signal }),
+		},
+		{
+			entryPoint: 'orm.withPinnedConnection()',
+			errorClass: PgPinnedConnectionAbortSignalError,
+			run: (
+				adapter: PgAdapter,
+				fn: () => Promise<unknown>,
+				signal: AbortSignal,
+			): Promise<unknown> =>
+				createOrm({ schema: jobSchema, adapter }).withPinnedConnection(fn, {
+					signal,
+				}),
+		},
+		{
+			entryPoint: 'withAdvisoryLock()',
+			errorClass: PgPinnedConnectionAbortSignalError,
+			run: (
+				adapter: PgAdapter,
+				fn: () => Promise<unknown>,
+				signal: AbortSignal,
+			): Promise<unknown> => adapter.withAdvisoryLock(1737n, fn, { signal }),
+		},
+		{
+			entryPoint: "withAdvisoryLock({ wait: 'try' })",
+			errorClass: PgPinnedConnectionAbortSignalError,
+			run: (
+				adapter: PgAdapter,
+				fn: () => Promise<unknown>,
+				signal: AbortSignal,
+			): Promise<unknown> =>
+				adapter.withAdvisoryLock(1737n, fn, { wait: 'try', signal }),
+		},
+	])(
+		'AbortSignal ends the wait of $entryPoint for a busy pool and keeps the connection',
+		async ({ errorClass, run }) => {
+			const pool = new pg.Pool({
+				connectionString: process.env.DATABASE_URL,
+				max: 1,
+			});
+			const borrowed = new Set<pg.PoolClient>();
+			pool.on('acquire', (client) => borrowed.add(client));
+			pool.on('release', (_error, client) => borrowed.delete(client));
+			try {
+				const adapter = createPgAdapter(pool) as PgAdapter;
+				const controller = new AbortController();
+				const fn = vi.fn(async () => undefined);
+				const holder = await pool.connect();
+				const query = vi.spyOn(holder, 'query');
+				let held: unknown;
+				try {
+					held = (await holder.query('SELECT pg_backend_pid() AS pid')).rows;
+					const call = run(adapter, fn, controller.signal).then(
+						() => 'resolved',
+						(error: unknown) => error,
+					);
+					await vi.waitFor(() => expect(pool.waitingCount).toBe(1));
+					controller.abort();
+					expect(
+						await Promise.race([call, delay(1000, 'still waiting')]),
+					).toBeInstanceOf(errorClass);
+					// pg cannot withdraw the request, as the transactions guide states.
+					expect(pool.waitingCount).toBe(1);
+				} finally {
+					holder.release();
+				}
+
+				await vi.waitFor(() =>
+					expect({
+						total: pool.totalCount,
+						idle: pool.idleCount,
+						waiting: pool.waitingCount,
+					}).toEqual({ total: 1, idle: 1, waiting: 0 }),
+				);
+				// The waiting request then received this same client: only the holder
+				// has sent SQL on it.
+				expect(query).toHaveBeenCalledOnce();
+				expect(held).toEqual([{ pid: expect.any(Number) }]);
+				expect(
+					(await pool.query('SELECT pg_backend_pid() AS pid')).rows,
+				).toEqual(held);
+				expect(fn).not.toHaveBeenCalled();
+			} finally {
+				// A leaked client would keep end() pending and hide the failed assertion.
+				for (const client of borrowed) client.release(true);
+				await pool.end();
+			}
+		},
+	);
 
 	it('SKIP LOCKED returns empty when all rows are locked', async () => {
 		const pool = await getTestPool();

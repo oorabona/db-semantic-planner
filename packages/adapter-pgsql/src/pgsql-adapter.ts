@@ -616,7 +616,7 @@ const TRANSACTION_ABORT_SIGNAL_MESSAGE =
 	'transaction aborted via AbortSignal before it committed';
 
 const PINNED_CONNECTION_ABORT_SIGNAL_MESSAGE =
-	'pinned connection aborted via AbortSignal before the callback completed';
+	'pinned connection aborted via AbortSignal before the call completed';
 
 const BORROWED_TRANSACTION_ABORT_SIGNAL_MESSAGE =
 	'AbortSignal is only supported for a pool-owned top-level transaction; it cannot be used with a borrowed or nested transaction because dbsp does not own that connection.';
@@ -874,8 +874,8 @@ export class PgTransactionAbortedError extends Error {
 
 /**
  * Raised when a pool-owned top-level transaction is aborted through
- * `TransactionOptions.signal`. If the signal aborts while `pool.connect()` is
- * still pending, dbsp honors it only after a client is acquired.
+ * `TransactionOptions.signal`, including while it waits for a pool client. A
+ * client that arrives after the abort returns to the pool unused.
  */
 export class PgTransactionAbortSignalError extends Error {
 	readonly dbspTransactionAbortSignal = true;
@@ -886,6 +886,11 @@ export class PgTransactionAbortSignalError extends Error {
 	}
 }
 
+/**
+ * Raised when a pool-owned `withPinnedConnection()` or `withAdvisoryLock()` is
+ * aborted through its `signal`, including while it waits for a pool client. A
+ * client that arrives after the abort returns to the pool unused.
+ */
 export class PgPinnedConnectionAbortSignalError extends Error {
 	readonly dbspPinnedConnectionAbortSignal = true;
 
@@ -7338,7 +7343,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (signal?.aborted) {
 				throw new PgPinnedConnectionAbortSignalError();
 			}
-			const client = await pool.connect();
+			const client = await this.connectUnlessAborted(
+				pool,
+				signal,
+				() => new PgPinnedConnectionAbortSignalError(),
+			);
 			let released = false;
 			const releaseOnce = (reason?: Error | boolean): void => {
 				if (released) return;
@@ -7350,7 +7359,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					? undefined
 					: new PgPinnedConnectionAbortSignalError();
 			if (signal?.aborted) {
-				releaseOnce(abortErr);
+				releaseOnce();
 				throw abortErr;
 			}
 
@@ -7557,9 +7566,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				if (signal?.aborted) {
 					throw new PgTransactionAbortSignalError();
 				}
-				// Abort during pool.connect() is honored after acquisition; we do not
-				// race pool.connect() itself.
-				const client = await pool.connect();
+				const client = await this.connectUnlessAborted(
+					pool,
+					signal,
+					() => new PgTransactionAbortSignalError(),
+				);
 				let released = false;
 				const releaseOnce = (reason?: Error | boolean): void => {
 					if (released) return;
@@ -7571,7 +7582,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						? undefined
 						: new PgTransactionAbortSignalError();
 				if (signal?.aborted) {
-					releaseOnce(abortErr);
+					releaseOnce();
 					throw abortErr;
 				}
 				let commitStarted = false;
@@ -8336,6 +8347,39 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				releaseScope(scopeFailure);
 			}
 		}
+	}
+
+	/**
+	 * Wait for a pool client until the signal aborts. pg cannot withdraw a waiting
+	 * `connect()`, so a client that arrives after the abort goes back unused.
+	 */
+	private connectUnlessAborted(
+		pool: Pool,
+		signal: AbortSignal | undefined,
+		createAbortError: () => Error,
+	): Promise<PoolClient> {
+		if (signal === undefined) return pool.connect();
+		return new Promise<PoolClient>((deliver, reject) => {
+			let abandoned = false;
+			const onAbort = (): void => {
+				abandoned = true;
+				reject(createAbortError());
+			};
+			signal.addEventListener('abort', onAbort, { once: true });
+			void (async () => {
+				try {
+					const client = await pool.connect();
+					if (abandoned) this.releaseClient(client);
+					else deliver(client);
+				} catch (error) {
+					// After an abort the promise is already settled: a late connection
+					// failure has no caller left to report to.
+					reject(error);
+				} finally {
+					signal.removeEventListener('abort', onAbort);
+				}
+			})();
+		});
 	}
 
 	private releaseClient(client: PoolClient, error?: Error | boolean): void {
