@@ -76,9 +76,13 @@ export interface SchemaScopeOptions {
 export interface IntrospectionOptions extends SchemaScopeOptions {
 	/** Catalog schema name. Defaults to the adapter's configured schema, then the current schema. */
 	readonly schema?: string;
-	/** Tables to exclude (glob patterns: * matches any chars) */
+	/**
+	 * Tables to exclude. In a pattern containing `*`, `*` and `?` match what `.*` and
+	 * `.` match in a JavaScript regular expression without flags, and every other
+	 * character stands for itself. A pattern without `*` is an exact name.
+	 */
 	readonly exclude?: readonly string[];
-	/** Tables to include (default: all). Applied before exclude. */
+	/** Tables to include, with the same patterns (default: all). Applied before exclude. */
 	readonly include?: readonly string[];
 }
 
@@ -2330,11 +2334,12 @@ function isTableInIntrospectionScope(
 	return true;
 }
 
-/** Simple glob matching (supports * wildcard) */
+/** Match one table name against a pattern, as `IntrospectionOptions.exclude` describes. */
 function matchGlob(pattern: string, value: string): boolean {
 	if (!pattern.includes('*')) return pattern === value;
-	const regex = new RegExp(
-		`^${pattern.replace(/\*/g, '.*').replace(/\?/g, '.')}$`,
-	);
-	return regex.test(value);
+	const source = pattern
+		.replace(/[\\^$.+()[\]{}|]/g, '\\$&')
+		.replace(/\*/g, '.*')
+		.replace(/\?/g, '.');
+	return new RegExp(`^${source}$`).test(value);
 }
