@@ -616,7 +616,7 @@ const TRANSACTION_ABORT_SIGNAL_MESSAGE =
 	'transaction aborted via AbortSignal before it committed';
 
 const PINNED_CONNECTION_ABORT_SIGNAL_MESSAGE =
-	'pinned connection aborted via AbortSignal before the callback completed';
+	'pinned connection aborted via AbortSignal before the call completed';
 
 const BORROWED_TRANSACTION_ABORT_SIGNAL_MESSAGE =
 	'AbortSignal is only supported for a pool-owned top-level transaction; it cannot be used with a borrowed or nested transaction because dbsp does not own that connection.';

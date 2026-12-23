@@ -1348,17 +1348,15 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 
 			it('does not ask the pool for a client when the signal has already aborted', async () => {
 				const pool = makePool();
+				const fn = vi.fn(async () => undefined);
 
 				const error = await captureRejection(() =>
-					run(
-						createPgAdapter(pool),
-						async () => undefined,
-						AbortSignal.abort(),
-					),
+					run(createPgAdapter(pool), fn, AbortSignal.abort()),
 				);
 
 				expect(error).toBeInstanceOf(errorClass);
 				expect(pool.connect).not.toHaveBeenCalled();
+				expect(fn).not.toHaveBeenCalled();
 			});
 
 			it('destroys the client once when the signal aborts during the callback', async () => {
