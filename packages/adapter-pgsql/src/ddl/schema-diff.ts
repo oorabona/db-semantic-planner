@@ -192,6 +192,8 @@ export interface LiveForeignKeyFact {
 	};
 	readonly notValid: boolean;
 	readonly notEnforced: boolean;
+	/** Whether the key is temporal (`PERIOD`). */
+	readonly period?: boolean;
 }
 
 export interface CompareSchemataOptions {

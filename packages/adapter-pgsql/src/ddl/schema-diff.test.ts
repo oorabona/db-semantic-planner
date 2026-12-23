@@ -5591,7 +5591,11 @@ describe('live foreign-key facts and matches', () => {
 	const fact = (
 		table: string,
 		name: string,
-		state: { notValid?: boolean; notEnforced?: boolean } = {},
+		state: {
+			notValid?: boolean;
+			notEnforced?: boolean;
+			period?: boolean;
+		} = {},
 	): LiveForeignKeyFact => ({
 		table,
 		name,
@@ -5599,6 +5603,7 @@ describe('live foreign-key facts and matches', () => {
 		references: { table: 'parent', columns: ['id'] },
 		notValid: state.notValid ?? false,
 		notEnforced: state.notEnforced ?? false,
+		...(state.period === undefined ? {} : { period: state.period }),
 	});
 
 	it('binds each table its own fact for one key, so only the NOT VALID one plans a validation', () => {
@@ -5651,12 +5656,13 @@ describe('live foreign-key facts and matches', () => {
 			schema: 'app',
 			liveForeignKeyFacts: [
 				fact('child', 'a_fk'),
-				fact('child', 'z_fk', { notValid: true }),
+				fact('child', 'z_fk', { notValid: true, period: true }),
 			],
 		});
 		expect(diff.matches?.foreignKeys.map((pair) => pair.liveFacts)).toEqual([
-			fact('child', 'z_fk', { notValid: true }),
+			fact('child', 'z_fk', { notValid: true, period: true }),
 		]);
+		expect(diff.matches?.foreignKeys[0]?.liveFacts?.period).toBe(true);
 		expect(
 			withoutAutomaticCreations(diff.changes).map((change) => change.kind),
 		).toEqual(['validate_constraint']);

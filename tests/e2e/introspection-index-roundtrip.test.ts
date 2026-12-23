@@ -6,6 +6,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+	comparePgDatabaseSchema,
 	compareSchemata,
 	createPgAdapter,
 	createPgPhysicalModel,
@@ -675,6 +676,20 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 				dbCasing: 'snake_case',
 			});
 			expect(() => generateDDL(mapped)).toThrow(refusal);
+
+			const compared = await comparePgDatabaseSchema(
+				await createPgsqlAdapterForSchema(SOURCE),
+				createPgPhysicalModel({ mode: 'physical', model, schema: SOURCE }),
+			);
+			expect(
+				compared.matches?.foreignKeys.map(({ table, liveFacts }) => [
+					table,
+					liveFacts?.period,
+				]),
+			).toEqual([
+				['floor', false],
+				['roomBooking', true],
+			]);
 
 			const copied = await introspectSource();
 			const { foreignKeys, ...booking } = copied.tables.get('roomBooking')!;
