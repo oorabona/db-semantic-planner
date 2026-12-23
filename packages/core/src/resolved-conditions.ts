@@ -34,7 +34,10 @@ import {
 	PARAM_INTENT_IDENTITY,
 	resolveDeclaredRelationPath,
 } from '@dbsp/types/internal';
-import { getDefaultFilter } from './default-filter-map.js';
+import {
+	getDefaultFilter,
+	isInjectedDefaultFilter,
+} from './default-filter-map.js';
 import {
 	assertCompatibleValue,
 	coerceListElement,
@@ -1568,8 +1571,8 @@ export function resolveConditionContext(
 	): ResolvedCondition => {
 		if (
 			current === root &&
-			node === getDefaultFilter(activeFilters, root.table) &&
-			mode?.rootDefaultFilter
+			mode?.rootDefaultFilter &&
+			isInjectedDefaultFilter(node, getDefaultFilter(activeFilters, root.table))
 		)
 			return mode.rootDefaultFilter;
 		if (node.kind === 'and' || node.kind === 'or')

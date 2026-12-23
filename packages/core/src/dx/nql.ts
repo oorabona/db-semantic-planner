@@ -1,4 +1,8 @@
-import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
+import {
+	copyDefaultFilters,
+	getDefaultFilter,
+	injectDefaultFilter,
+} from '../default-filter-map.js';
 import {
 	validateRecursiveIncludeStrategy,
 	validateRecursiveSetOperation,
@@ -2613,9 +2617,10 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			return intent;
 		const filter = getDefaultFilter(this.defaultFilters, intent.from);
 		if (!filter) return intent;
+		const injected = injectDefaultFilter(filter);
 		return {
 			...intent,
-			where: intent.where ? and(filter, intent.where) : filter,
+			where: intent.where ? and(injected, intent.where) : injected,
 		};
 	}
 

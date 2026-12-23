@@ -18,6 +18,7 @@ import {
 	or,
 	outerRef,
 	param,
+	plan,
 	rawExists,
 	ref,
 	SubqueryExpression,
@@ -332,4 +333,51 @@ it('leaves generic count to PostgreSQL while refusing a structurally marked aggr
 			},
 		}),
 	).toThrowError("Default filter for table 'posts': forbidden aggregate call");
+});
+
+it('applies the default filter beside an authored occurrence of the same object in a direct plan (#1514)', () => {
+	const shared = eq('id', 7);
+	const db = schema(definition, undefined, {
+		defaultFilters: { posts: shared },
+	});
+	const adapter = createPgCompileOnlyAdapter({ model: db.model });
+	const orm = createOrm({ schema: db, adapter });
+	const compile = (intent: Parameters<typeof plan>[0]) => {
+		const { sql, parameters } = adapter.compile(
+			plan(intent, db.model, { defaultFilters: { posts: shared } }),
+			{ model: db.model },
+		);
+		return { sql, parameters };
+	};
+	const read = {
+		type: 'select',
+		from: 'posts',
+		select: { type: 'fields', fields: ['title'] },
+	} as const;
+
+	// A builder that adds the filter first must not turn the object into its own.
+	const built = orm.select('posts').columns(['title']).plan().intent;
+
+	expect(compile({ ...read, where: shared })).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts.id = $2',
+		parameters: [7, 7],
+	});
+	expect(compile({ ...read, where: and(shared, eq('title', 'a')) })).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts.id = $2 AND posts.title = $3',
+		parameters: [7, 7, 'a'],
+	});
+	expect(compile(read)).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1',
+		parameters: [7],
+	});
+
+	// An intent a builder already filtered keeps its single occurrence, copied or not.
+	expect(compile(built)).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1',
+		parameters: [7],
+	});
+	expect(compile({ ...built, limit: 2 })).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 LIMIT 2',
+		parameters: [7],
+	});
 });
