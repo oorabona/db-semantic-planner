@@ -208,7 +208,8 @@ function isNonSubqueryBuilder(leaf: object): boolean {
  * Convert a library-issued subquery argument to a `SubqueryExpression` (ADR 0011):
  * - a `SubqueryExpression` is returned unchanged;
  * - a `subquery(table)` builder is built without a policy of its own, so its
- *   body inherits the filters in force where it is planned;
+ *   body inherits the filters in force where it is planned; `build` names the
+ *   method that builds it, `buildExistsBody` for a body that needs no projection;
  * - a select query builder issues its body with its own policy: its ORM's
  *   default filters, or none for `withoutDefaultFilters()` and for an ORM
  *   without default filters.
@@ -221,6 +222,7 @@ export function toSubqueryExpression(
 	leaf: unknown,
 	helper: string,
 	read: ReadProperty = Reflect.get,
+	build: 'build' | 'buildExistsBody' = 'build',
 ): SubqueryExpression | undefined {
 	if (typeof leaf !== 'object' || leaf === null) return undefined;
 	if (!isIssuedValue(leaf)) {
@@ -229,15 +231,15 @@ export function toSubqueryExpression(
 	}
 	if (hasSubqueryExpressionBrand(leaf, read)) return leaf;
 	if (isSubqueryBuilder(leaf)) {
-		const build = read(leaf, 'build') as typeof leaf.build;
-		return Reflect.apply(build, leaf, []);
+		const buildBody = read(leaf, build) as () => SubqueryExpression;
+		return Reflect.apply(buildBody, leaf, []);
 	}
 	if (isSelectBuilder(leaf)) {
-		const build = read(
+		const buildIntent = read(
 			leaf,
 			'buildSubqueryIntent',
 		) as typeof leaf.buildSubqueryIntent;
-		return new SubqueryExpression(Reflect.apply(build, leaf, []));
+		return new SubqueryExpression(Reflect.apply(buildIntent, leaf, []));
 	}
 	if (isNonSubqueryBuilder(leaf))
 		throw new InvalidOperationError(helper, NOT_A_SUBQUERY);

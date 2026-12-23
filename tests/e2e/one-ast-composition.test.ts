@@ -746,6 +746,21 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			).resolves.toEqual([]);
 		});
 
+		it('reads the rows an unprojected subquery() body matches (#1734)', async () => {
+			const orm = await readOrm();
+			const scored = rawExists(
+				subquery('p05_scores').where(
+					eq('score', outerRef('p05_targets.score')),
+				),
+			);
+			const read = () =>
+				orm.select('p05_targets').columns(['id']).orderBy('id');
+			expect({
+				exists: await read().where(scored).all(),
+				absent: await read().where(not(scored)).all(),
+			}).toStrictEqual({ exists: [{ id: 1 }, { id: 2 }], absent: [{ id: 3 }] });
+		});
+
 		it('distinguishes filtered input and COUNT output in both EXISTS polarities', async () => {
 			await withRollback(async (client) => {
 				await client.query(`
@@ -955,7 +970,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					const query = vi.spyOn(client, 'query');
 					const source = () => orm.select('p05_scores').where(or());
 					const diagnostic =
-						'An EXISTS or NOT EXISTS body cannot have an explicit projection. Use a projection-free orm.select(...) or SubqueryExpression to test source rows with the same filters. To test rows produced by the projection, put it in a separate source and use a projection-free body to read it. Verify the matched rows before writing.';
+						'An EXISTS or NOT EXISTS body cannot have an explicit projection. Remove the projection to test source rows with the same filters. To test rows produced by the projection, put it in a separate source and use a projection-free body to read it. Verify the matched rows before writing.';
 					const projections =
 						issue === '#1010'
 							? [
