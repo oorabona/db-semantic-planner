@@ -731,18 +731,15 @@ export function resolveConditionContext(
 		// A named range takes precedence in include comparisons. Legacy scopes
 		// first keep any written binding, and marked predicates use visible ranges.
 		const rule = !outer && scope === visible ? includeQualifierScope : 'legacy';
+		const written = writtenQualifiers.get(scope)?.get(qualifier);
+		if (rule === 'legacy' && written) return written;
 		const matched = scope.find((r) => r.alias === qualifier);
 		const exact =
-			(rule === 'legacy'
-				? writtenQualifiers.get(scope)?.get(qualifier)
-				: undefined) ??
 			(matched && !outer && scope === visible
 				? mode?.declaredInclude?.(qualifier, matched, fromTable)
 				: undefined) ??
 			matched ??
-			(rule === 'alias-first'
-				? writtenQualifiers.get(scope)?.get(qualifier)
-				: undefined);
+			(rule === 'alias-first' ? written : undefined);
 		if (exact) return exact;
 		const candidates = scope.filter((r) => r.table === qualifier);
 		if (candidates.length > 1)

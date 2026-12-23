@@ -615,7 +615,7 @@ export function resolveReportIncludes(
 	);
 	/** The source of each joined include range, and the relations joined from it. */
 	const includeSources = new Map<string, ResolvedRange>();
-	const joinedRelations = new Map<string, Map<string, ResolvedRange>>();
+	const joinedRelations = new Map<ResolvedRange, Map<string, ResolvedRange>>();
 	const predicates = new Map<
 		string,
 		{
@@ -830,9 +830,8 @@ export function resolveReportIncludes(
 			if (strategy === 'join') {
 				includeSources.set(targetRange.id, sourceRange);
 				const joined =
-					joinedRelations.get(sourceRange.id) ??
-					new Map<string, ResolvedRange>();
-				joinedRelations.set(sourceRange.id, joined);
+					joinedRelations.get(sourceRange) ?? new Map<string, ResolvedRange>();
+				joinedRelations.set(sourceRange, joined);
 				if (!joined.has(name)) joined.set(name, targetRange);
 			}
 			if (include.where)
@@ -930,10 +929,11 @@ export function resolveReportIncludes(
 	/**
 	 * The join include that a qualifier declares for a predicate of `node`, when
 	 * it matches the alias of an include: aliases are generated, so that include
-	 * may only share the name. The include's own key comes first, then the
+	 * may only share the name. Text names the include itself by its key, then the
 	 * relations joined from its source, then from each enclosing source. A typed
-	 * path reads the relation of the table it starts at, outermost first. An
-	 * authored alias (the root, a manual join) keeps its range.
+	 * path names the relation joined from the table it starts at: the outermost
+	 * enclosing source of that table, else one in another branch. An authored
+	 * alias (the root, a manual join) keeps its range.
 	 */
 	const declaredInclude =
 		(node: ResolvedIncludeNode) =>
@@ -943,18 +943,23 @@ export function resolveReportIncludes(
 			fromTable: string | undefined,
 		): ResolvedRange | undefined => {
 			if (!includeSources.has(matched.id)) return undefined;
-			const sources: ResolvedRange[] = [];
+			const typed = fromTable !== undefined;
+			if (!typed && qualifier === node.publicKey) return node.targetRange;
+			let outermost: ResolvedRange | undefined;
 			for (
 				let source: ResolvedRange | undefined = node.sourceRange;
 				source;
 				source = includeSources.get(source.id)
-			)
-				if (joinedRelations.get(source.id)?.has(qualifier))
-					sources.push(source);
-			const typed = sources.filter((r) => r.table === fromTable).pop();
-			if (!typed && qualifier === node.publicKey) return node.targetRange;
-			const source = typed ?? sources[0];
-			return source && joinedRelations.get(source.id)?.get(qualifier);
+			) {
+				const target = joinedRelations.get(source)?.get(qualifier);
+				if (target && !typed) return target;
+				if (target && source.table === fromTable) outermost = target;
+			}
+			if (outermost || !typed) return outermost;
+			for (const [source, targets] of joinedRelations)
+				if (source.table === fromTable && targets.has(qualifier))
+					return targets.get(qualifier);
+			return undefined;
 		};
 	const resolvePredicates = (
 		nodes: readonly ResolvedIncludeNode[],
