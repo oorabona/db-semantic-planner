@@ -57,7 +57,7 @@ import {
 	LegacySequenceNameError,
 	physicalizeDeclaredSequences,
 } from '../sequence-name.js';
-import { escapeDiagnosticText } from '../validate.js';
+import { escapeDiagnosticText, validateIdentifier } from '../validate.js';
 import { canGenerateCreateIndex } from './ddl-generator.js';
 import {
 	normalizeOptionalBoolean,
@@ -192,8 +192,29 @@ export interface LiveForeignKeyFact {
 	};
 	readonly notValid: boolean;
 	readonly notEnforced: boolean;
-	/** Whether the key is temporal (`PERIOD`). */
+	/**
+	 * Whether the key is temporal (`PERIOD`). Introspection always states this
+	 * field and the ones below. Without one of them, a removal cannot be reversed.
+	 */
 	readonly period?: boolean;
+	readonly deferrable?: boolean;
+	readonly initiallyDeferred?: boolean;
+	readonly matchFull?: boolean;
+	readonly deleteColumnList?: boolean;
+}
+
+/** The catalogue state of the foreign key a change drops, replaces or validates, kept in `meta.live`. */
+export interface LiveForeignKeyState {
+	/** The constraint name in the catalogue. */
+	readonly name: string;
+	readonly period: boolean;
+	/** What the IR does not state and rendering restores; absent when dbsp cannot restore the constraint. */
+	readonly restore?: {
+		readonly notValid: boolean;
+		readonly notEnforced: boolean;
+		readonly deferrable: boolean;
+		readonly initiallyDeferred: boolean;
+	};
 }
 
 export interface CompareSchemataOptions {
@@ -928,7 +949,7 @@ function formatReferencedKeyRemovalConflict(
 		`Refusing to remove or replace ${namedKey} on ${formatDiagnosticIdentifier(conflict.table)} ` +
 		`${formatDiagnosticColumns(conflict.keyColumns)}: foreign key ` +
 		`${formatDiagnosticIdentifier(conflict.referencingTable)}${formatDiagnosticColumns(conflict.foreignKeyColumns)} ` +
-		'may depend on it. dbsp cannot address or retarget that foreign key because its constraint name and backing key are not modeled (#319). ' +
+		'may depend on it. dbsp cannot address or retarget that foreign key because its backing key is not modeled (#319). ' +
 		'Keep the key unchanged, or run a reviewed manual migration that drops the foreign key, changes the key and recreates the foreign key, then plan again. ' +
 		'Do not retry with CASCADE.'
 	);
@@ -1443,28 +1464,32 @@ function compareForeignKeys(
 	const dbFKs = db.foreignKeys;
 
 	const schemaFKMap = declaredForeignKeysByKey(schema, comparedSchema);
-	// Facts bind to live occurrences before the map keeps one occurrence per key: both follow the catalogue order.
-	const unusedFacts = groupFacts(liveFacts ?? [], (fact) =>
-		fkKey(
-			{ columns: fact.columns, references: fact.references },
-			comparedSchema,
-		),
-	);
+	// Each live foreign key takes its fact before they are grouped by key.
+	const factOf = bindForeignKeyFacts(dbFKs, liveFacts ?? [], comparedSchema);
 	const dbFKMap = new Map<
 		string,
-		{ readonly fk: ForeignKeyIR; readonly facts?: LiveForeignKeyFact }
+		{
+			readonly fk: ForeignKeyIR;
+			readonly facts?: LiveForeignKeyFact;
+			readonly live?: LiveForeignKeyState;
+		}[]
 	>();
 	for (const fk of dbFKs) {
+		const facts = factOf.get(fk);
+		if (liveFacts !== undefined && facts === undefined)
+			throw new Error(
+				`live schema comparison has no catalogue facts for foreign key ${fk.columns.join(', ')} on ${db.name}`,
+			);
+		const live = liveForeignKeyState(fk, facts);
 		const key = fkKey(fk, comparedSchema);
-		const facts = unusedFacts.get(key)?.shift();
-		dbFKMap.set(key, facts === undefined ? { fk } : { fk, facts });
+		const occurrences = dbFKMap.get(key) ?? [];
+		occurrences.push({
+			fk,
+			...(facts === undefined ? {} : { facts }),
+			...(live === undefined ? {} : { live }),
+		});
+		dbFKMap.set(key, occurrences);
 	}
-	if (liveFacts !== undefined)
-		for (const { fk, facts } of dbFKMap.values())
-			if (facts === undefined)
-				throw new Error(
-					`live schema comparison has no catalogue facts for foreign key ${fk.columns.join(', ')} on ${db.name}`,
-				);
 
 	// FKs in schema but not in DB → add
 	for (const [key, declaration] of schemaFKMap) {
@@ -1489,7 +1514,7 @@ function compareForeignKeys(
 			});
 		} else {
 			// FK exists in both — check onDelete, onUpdate, deferred, and notValid
-			const { fk: dbFK, facts } = dbFKMap.get(key)!;
+			const { fk: dbFK, facts, live } = dbFKMap.get(key)!.at(-1)!;
 			fkMatches.push({
 				table: schema.name,
 				declared: fk,
@@ -1511,7 +1536,11 @@ function compareForeignKeys(
 			const validationNeeded = dbNotValid && !schemaNotValid && !alterNeeded;
 			const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
 			const qualified = `${quote(comparedSchema ?? 'public')}.${quote(schema.name)}`;
-			const declaredName = fk.name ?? pgForeignKeyName(schema.name, fk.columns);
+			const declaredName =
+				fk.name ??
+				catalogueForeignKeyName(fk) ??
+				pgForeignKeyName(schema.name, fk.columns);
+			const liveMeta = live === undefined ? {} : { live };
 			// A blocking state is a diagnostic change that renders no SQL and replaces any DDL for the pair.
 			if (facts?.notEnforced === true) {
 				changes.push({
@@ -1527,29 +1556,37 @@ function compareForeignKeys(
 					},
 				});
 			} else if (
-				facts !== undefined &&
-				facts.name !== declaredName &&
+				live !== undefined &&
+				live.name !== declaredName &&
 				(alterNeeded || validationNeeded)
 			) {
 				changes.push({
 					kind: 'foreign_key_name_mismatch',
 					table: schema.name,
 					destructive: false,
-					details: `foreign key ${facts.name} on ${schema.name}: it is named ${facts.name}, not ${declaredName}; rename it with ALTER TABLE ${qualified} RENAME CONSTRAINT ${quote(facts.name)} TO ${quote(declaredName)}`,
+					details: `foreign key ${live.name} on ${schema.name}: it is named ${live.name}, not ${declaredName}; rename it with ALTER TABLE ${qualified} RENAME CONSTRAINT ${quote(live.name)} TO ${quote(declaredName)}`,
 					meta: {
 						fk,
-						liveName: facts.name,
+						liveName: live.name,
 						declaredName,
-						repair: `ALTER TABLE ${qualified} RENAME CONSTRAINT ${quote(facts.name)} TO ${quote(declaredName)}`,
+						repair: `ALTER TABLE ${qualified} RENAME CONSTRAINT ${quote(live.name)} TO ${quote(declaredName)}`,
 					},
 				});
 			} else if (alterNeeded) {
 				changes.push({
 					kind: 'alter_foreign_key',
 					table: schema.name,
-					destructive: false,
+					// Losing the validation, or a constraint DOWN cannot restore, needs consent.
+					destructive:
+						(!dbNotValid && schemaNotValid) ||
+						(live !== undefined && live.restore === undefined),
 					details: `Alter FK (${fk.columns.join(', ')}) — onDelete/onUpdate/deferred changed`,
-					meta: { fk, previousOnDelete: dbOnDelete, oldFk: dbFK },
+					meta: {
+						fk,
+						previousOnDelete: dbOnDelete,
+						oldFk: dbFK,
+						...liveMeta,
+					},
 				});
 			} else if (validationNeeded) {
 				changes.push({
@@ -1557,23 +1594,123 @@ function compareForeignKeys(
 					table: schema.name,
 					destructive: false,
 					details: `Validate FK constraint on (${fk.columns.join(', ')})`,
-					meta: { fk },
+					meta: { fk, ...liveMeta },
 				});
 			}
 		}
 	}
 
 	// FKs in DB but not in schema → drop
-	for (const [key, { fk }] of dbFKMap) {
-		if (!schemaFKMap.has(key)) {
+	for (const [key, occurrences] of dbFKMap) {
+		if (schemaFKMap.has(key)) continue;
+		for (const { fk, live } of occurrences) {
+			// Without a catalogue name, one derived name addresses every occurrence.
+			if (live === undefined && fk !== occurrences.at(-1)!.fk) continue;
 			changes.push({
 				kind: 'drop_foreign_key',
 				table: schema.name,
 				destructive: true,
 				details: `Drop FK (${fk.columns.join(', ')}) → ${fk.references.table}(${fk.references.columns.join(', ')})`,
-				meta: { fk },
+				meta: { fk, ...(live === undefined ? {} : { live }) },
 			});
 		}
+	}
+}
+
+/** The name introspection recorded on a foreign key. */
+function catalogueForeignKeyName(fk: ForeignKeyIR): string | undefined {
+	const recorded = readForeignKeyName(fk);
+	return recorded?.source === 'catalog' ? recorded.name : undefined;
+}
+
+/**
+ * The fact of each live foreign key: the one of its shape with its recorded name, else the next unused one of its shape.
+ */
+export function bindForeignKeyFacts(
+	foreignKeys: readonly ForeignKeyIR[],
+	facts: readonly LiveForeignKeyFact[],
+	comparedSchema: string | undefined,
+): Map<ForeignKeyIR, LiveForeignKeyFact> {
+	const unused = groupFacts(facts, (fact) => fkKey(fact, comparedSchema));
+	const bound = new Map<ForeignKeyIR, LiveForeignKeyFact>();
+	for (const byName of [true, false])
+		for (const fk of foreignKeys) {
+			if (bound.has(fk)) continue;
+			const candidates = unused.get(fkKey(fk, comparedSchema)) ?? [];
+			const recorded = catalogueForeignKeyName(fk);
+			const index = byName
+				? candidates.findIndex((fact) => fact.name === recorded)
+				: 0;
+			const [fact] = index < 0 ? [] : candidates.splice(index, 1);
+			if (fact !== undefined) bound.set(fk, fact);
+		}
+	return bound;
+}
+
+/** A fact that states everything introspection reads; a caller's own fact may not. */
+export function isCompleteForeignKeyFact(
+	fact: LiveForeignKeyFact,
+): fact is Required<LiveForeignKeyFact> {
+	return [
+		fact.notValid,
+		fact.notEnforced,
+		fact.period,
+		fact.deferrable,
+		fact.initiallyDeferred,
+		fact.matchFull,
+		fact.deleteColumnList,
+	].every((value) => typeof value === 'boolean');
+}
+
+/** Whether `ForeignKeyIR` has no field for a part of this constraint's definition. */
+export function hasInexpressibleForeignKeyClause(
+	fact: LiveForeignKeyFact,
+): boolean {
+	return (
+		fact.period === true ||
+		fact.matchFull === true ||
+		fact.deleteColumnList === true
+	);
+}
+
+function liveForeignKeyState(
+	fk: ForeignKeyIR,
+	facts: LiveForeignKeyFact | undefined,
+): LiveForeignKeyState | undefined {
+	const name = facts?.name ?? catalogueForeignKeyName(fk);
+	if (name === undefined) return undefined;
+	const restorable =
+		facts !== undefined &&
+		isCompleteForeignKeyFact(facts) &&
+		!hasInexpressibleForeignKeyClause(facts) &&
+		hasRenderableIdentifiers(fk);
+	return {
+		name,
+		period: facts?.period === true,
+		...(restorable
+			? {
+					restore: {
+						notValid: facts.notValid,
+						notEnforced: facts.notEnforced,
+						deferrable: facts.deferrable,
+						initiallyDeferred: facts.initiallyDeferred,
+					},
+				}
+			: {}),
+	};
+}
+
+/** Whether the renderers' identifier rule accepts every identifier of the constraint's definition. */
+function hasRenderableIdentifiers(fk: ForeignKeyIR): boolean {
+	try {
+		for (const column of [...fk.columns, ...fk.references.columns])
+			validateIdentifier(column, 'alias');
+		validateIdentifier(fk.references.table, 'table');
+		if (fk.references.schema !== undefined)
+			validateIdentifier(fk.references.schema, 'schema');
+		return true;
+	} catch {
+		return false;
 	}
 }
 
@@ -1620,7 +1757,7 @@ export function isLocalReference(
 	);
 }
 
-function fkKey(
+export function fkKey(
 	fk: Pick<ForeignKeyIR, 'columns' | 'references'>,
 	comparedSchema: string | undefined,
 ): string {

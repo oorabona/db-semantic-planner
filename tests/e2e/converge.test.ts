@@ -19235,4 +19235,260 @@ describe('PostgreSQL schema migration', () => {
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 	});
+
+	describe('foreign keys in transition planning', () => {
+		type ForeignKey = TableIR['foreignKeys'][number];
+		const toParents = (overrides: Partial<ForeignKey> = {}): ForeignKey => ({
+			columns: ['parent_id'],
+			references: { table: 'parents', columns: ['id'] },
+			...overrides,
+		});
+		const pair = (
+			columns: string[],
+			references: string[],
+			name = 'manual_fk',
+		): ForeignKey => ({
+			columns,
+			name,
+			references: { table: 'parents', columns: references },
+		});
+		const COMPOSITE =
+			'FOREIGN KEY (parent_id, other_id) REFERENCES $S.parents (a, b)';
+		const TO_PARENTS = 'FOREIGN KEY (parent_id) REFERENCES $S.parents (id)';
+
+		/** Plans the live schema against itself, `children` declaring these foreign keys. */
+		async function planned(
+			constraints: readonly string[],
+			foreignKeys: readonly ForeignKey[],
+			reread: (live: ModelIR) => ModelIR = (live) => live,
+			mode: 'physical' | 'logical' = 'physical',
+		) {
+			const pool = await getTestPool();
+			const target = `${schema}_fk_plan`;
+			await createSchema(target);
+			try {
+				await pool.query(`
+					CREATE TABLE "${target}".parents (id integer PRIMARY KEY, a integer, b integer);
+					CREATE UNIQUE INDEX parents_pair ON "${target}".parents (a, b);
+					CREATE TABLE "${target}".rooms (id int4range, held daterange, PRIMARY KEY (id, held WITHOUT OVERLAPS));
+					CREATE TABLE "${target}".children (id integer PRIMARY KEY, parent_id integer, other_id integer, room int4range, held daterange);
+					CREATE INDEX children_parent_id ON "${target}".children (parent_id);
+					CREATE INDEX children_other_id ON "${target}".children (other_id);
+				`);
+				for (const constraint of constraints)
+					await pool.query(
+						`ALTER TABLE "${target}".children ADD CONSTRAINT ${constraint.replaceAll('$S', `"${target}"`)}`,
+					);
+				const live = await createPgAdapter(pool).introspect({ schema: target });
+				const { kind, compare } = await planPgTransitionRun(
+					createPgPhysicalModel({
+						mode,
+						schema: target,
+						model: Object.assign(
+							model(
+								[...live.tables.values()].map((item) => ({
+									...item,
+									primaryKeyName: `${item.name}_pkey`,
+									foreignKeys: item.name === 'children' ? foreignKeys : [],
+								})),
+							),
+							{ relations: live.relations },
+						),
+					}),
+					async (client) =>
+						reread(
+							await createPgAdapter(client as unknown as pg.PoolClient, {
+								borrowedClient: true,
+							}).introspect({ schema: target }),
+						),
+					pool,
+					{ persist: false },
+				);
+				return { kind, compare: compare.kind };
+			} finally {
+				await dropSchema(target);
+			}
+		}
+
+		const noDrift = { kind: 'no-drift', compare: 'no-drift' };
+		const unsupported = { kind: 'blocked', compare: 'unsupported' };
+
+		it.each<[string, string[], ForeignKey[]]>([
+			[
+				'declared in the reverse of name order',
+				[
+					`a_fk ${TO_PARENTS}`,
+					'b_fk FOREIGN KEY (other_id) REFERENCES $S.parents (id)',
+				],
+				[
+					toParents({ columns: ['other_id'], name: 'b_fk' }),
+					toParents({ name: 'a_fk' }),
+				],
+			],
+			[
+				'declared notValid false',
+				[`manual_fk ${TO_PARENTS}`],
+				[toParents({ name: 'manual_fk', notValid: false })],
+			],
+			[
+				'declared NO ACTION',
+				[`manual_fk ${TO_PARENTS}`],
+				[
+					toParents({
+						name: 'manual_fk',
+						onDelete: 'NO ACTION',
+						onUpdate: 'NO ACTION',
+					}),
+				],
+			],
+		])(
+			'plans no change for foreign keys whose live names match (#1435): %s',
+			async (_label, constraints, declared) => {
+				expect(await planned(constraints, declared)).toEqual(noDrift);
+			},
+		);
+
+		it('plans no change for foreign keys whose live names match (#1435): named with ref', async () => {
+			const declared = defineSchema({
+				parents: { id: { type: 'integer', primaryKey: true } },
+				children: { parent_id: ref('parents', { name: 'manual_fk' }) },
+			}).model.getTable('children')?.foreignKeys;
+			expect(
+				await planned(
+					[`manual_fk ${TO_PARENTS}`],
+					declared ?? [],
+					undefined,
+					'logical',
+				),
+			).toEqual(noDrift);
+		});
+
+		/** A reader that states the constraint names itself, with or without the facts. */
+		const naming = (keepFacts: boolean) => (live: ModelIR) =>
+			Object.assign(
+				model(
+					[...live.tables.values()].map((item) => ({
+						...item,
+						foreignKeys: item.foreignKeys.map((key) => ({
+							...key,
+							name: 'manual_fk',
+						})),
+					})),
+				),
+				{ relations: live.relations },
+				keepFacts
+					? { foreignKeyFacts: Reflect.get(live, 'foreignKeyFacts') }
+					: {},
+			);
+
+		it.each<
+			[
+				string,
+				string,
+				ForeignKey,
+				typeof noDrift,
+				((live: ModelIR) => ModelIR)?,
+			]
+		>([
+			[
+				'a different live name',
+				`manual_fk ${TO_PARENTS}`,
+				toParents({ name: 'declared_fk' }),
+				unsupported,
+			],
+			[
+				'an unnamed declaration',
+				`manual_fk ${TO_PARENTS}`,
+				toParents(),
+				noDrift,
+			],
+			[
+				'a reader without facts',
+				`manual_fk ${TO_PARENTS}`,
+				toParents({ name: 'manual_fk' }),
+				noDrift,
+				naming(false),
+			],
+			[
+				'NOT VALID declared valid',
+				`manual_fk ${TO_PARENTS} NOT VALID`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+			],
+			[
+				'NOT ENFORCED',
+				`manual_fk ${TO_PARENTS} NOT ENFORCED`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+			],
+			[
+				'NOT ENFORCED declared NOT VALID',
+				`manual_fk ${TO_PARENTS} NOT ENFORCED`,
+				toParents({ name: 'manual_fk', notValid: true }),
+				unsupported,
+			],
+			[
+				'DEFERRABLE INITIALLY IMMEDIATE',
+				`manual_fk ${TO_PARENTS} DEFERRABLE INITIALLY IMMEDIATE`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+			],
+			[
+				'MATCH FULL',
+				`manual_fk ${COMPOSITE} MATCH FULL`,
+				pair(['parent_id', 'other_id'], ['a', 'b']),
+				unsupported,
+			],
+			[
+				'a delete action naming its columns',
+				`manual_fk ${COMPOSITE} ON DELETE SET NULL (other_id)`,
+				{
+					...pair(['parent_id', 'other_id'], ['a', 'b']),
+					onDelete: 'SET NULL',
+				},
+				unsupported,
+			],
+			[
+				'PERIOD',
+				'manual_fk FOREIGN KEY (room, PERIOD held) REFERENCES $S.rooms (id, PERIOD held)',
+				{
+					name: 'manual_fk',
+					columns: ['room', 'held'],
+					references: { table: 'rooms', columns: ['id', 'held'] },
+				},
+				unsupported,
+			],
+			[
+				'NOT VALID on both sides',
+				`manual_fk ${TO_PARENTS} NOT VALID`,
+				toParents({ name: 'manual_fk', notValid: true }),
+				noDrift,
+			],
+			[
+				'column pairs in another order',
+				`manual_fk ${COMPOSITE}`,
+				pair(['other_id', 'parent_id'], ['b', 'a']),
+				unsupported,
+			],
+			[
+				'a reader stating the name and NOT VALID, declared valid',
+				`manual_fk ${TO_PARENTS} NOT VALID`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name of a NOT ENFORCED key',
+				`manual_fk ${TO_PARENTS} NOT ENFORCED`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+				naming(true),
+			],
+		])(
+			'keeps the other foreign-key answers of transition planning: %s',
+			async (_label, constraint, declared, answer, reread) => {
+				expect(await planned([constraint], [declared], reread)).toEqual(answer);
+			},
+		);
+	});
 });

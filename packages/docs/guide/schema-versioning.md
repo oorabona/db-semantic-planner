@@ -45,7 +45,27 @@ dependent objects outside the compared schema.
 `plan` refuses a change that removes or replaces a unique index, a primary key
 or a column's unique constraint when a foreign key in the compared schema
 references the same columns, and so does `generateMigrationSQL` with
-`includeDestructive`. dbsp cannot address that foreign key yet (#319): drop it,
-change the key and recreate it in a reviewed manual migration, then plan again.
-The schema comparison still reports the change, with the foreign keys in
-`meta.referencedBy`.
+`includeDestructive`. dbsp does not know which key backs that foreign key (#319):
+drop it, change the key and recreate it in a reviewed manual migration, then
+plan again. The schema comparison still reports the change, with the foreign
+keys in `meta.referencedBy`.
+
+SQL rendered from `comparePgDatabaseSchema` drops, replaces or validates a
+foreign key under the name PostgreSQL holds for it at the comparison. Compare
+again after another migration has run: the SQL carries no identity of the
+constraint. A model built from an introspection keeps that name too; without
+one, the SQL uses the declared or derived name.
+
+- `generateDownSQL` restores a removed or replaced foreign key with its name,
+  columns, actions, deferrability and validity, and `NOT ENFORCED` for a removed
+  one. When dbsp cannot render its definition (`MATCH FULL`,
+  `ON DELETE SET NULL (column)`, `PERIOD`, or an identifier dbsp refuses), or
+  the comparison had only its name, the output holds a `-- WARNING: Cannot
+  reverse …` comment instead, and the change is destructive.
+- A replacement that turns a validated foreign key into a `NOT VALID` one is
+  destructive too, so `includeDestructive: false` leaves it out.
+- A replacement keeps a live `DEFERRABLE INITIALLY IMMEDIATE`, which a schema
+  cannot declare, unless the schema declares `deferred: true`.
+- Both renderers refuse a replacement of a `PERIOD` foreign key.
+- `dbsp apply` refuses to remove or replace a foreign key and names it: run a
+  reviewed manual migration for it.

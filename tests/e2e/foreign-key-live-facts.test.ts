@@ -1,10 +1,18 @@
 /**
  * A managed live foreign key's catalogue state (NOT VALID, NOT ENFORCED, its
  * name, a reference naming the schema) driven through `dbsp verify`,
- * `dbsp apply` and the GUI's live comparison.
+ * `dbsp apply` and the GUI's live comparison, and through the SQL rendered from
+ * a comparison with the live schema.
  */
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import {
+	comparePgDatabaseSchema,
+	createPgAdapter,
+	createPgPhysicalModel,
+	generateDownSQL,
+	generateMigrationSQL as renderMigrationSQL,
+} from '@dbsp/adapter-pgsql';
 import {
 	generateMigrationSQL,
 	migratePgInternal,
@@ -812,4 +820,418 @@ export default schema(
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 	});
+});
+
+/** Every foreign key of `fk_child`, as the catalogue defines it. */
+async function definitions(prepared: Prepared) {
+	return (
+		await prepared.pool.query<{ name: string; definition: string }>(
+			`SELECT c.conname AS name,
+			        c.condeferrable AS deferrable, c.condeferred AS deferred,
+			        c.convalidated AS validated,
+			        COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
+			        pg_catalog.pg_get_constraintdef(c.oid) AS definition
+			   FROM pg_catalog.pg_constraint c
+			  WHERE c.conrelid = $1::regclass AND c.contype = 'f'
+			  ORDER BY c.conname`,
+			[child(prepared)],
+		)
+	).rows;
+}
+
+/** `fk_parent` and `fk_child` in a fresh schema, with these foreign keys added by hand. */
+async function handWritten(
+	constraints: readonly { name: string; clause: string }[],
+	columns = '',
+): Promise<Prepared> {
+	const prepared = await fixtures.prepared('');
+	const schema = quoteIdent(prepared.schema);
+	await sql(
+		prepared,
+		`CREATE TABLE ${schema}.fk_parent (id integer PRIMARY KEY, a integer, b integer, UNIQUE (a, b));
+		 CREATE TABLE ${schema}.fk_room (id int4range, held daterange, PRIMARY KEY (id, held WITHOUT OVERLAPS));
+		 CREATE TABLE ${schema}.fk_child (id integer PRIMARY KEY, parent_id integer, other_id integer, room int4range, held daterange${columns});
+		 CREATE INDEX fk_child_parent_id_index ON ${schema}.fk_child (parent_id);`,
+	);
+	for (const { name, clause } of constraints)
+		await sql(
+			prepared,
+			`ALTER TABLE ${child(prepared)} ADD CONSTRAINT "${name.replaceAll('"', '""')}" ${clause.replaceAll('$S', schema)}`,
+		);
+	return prepared;
+}
+
+const TO_PARENT = 'FOREIGN KEY (parent_id) REFERENCES $S.fk_parent (id)';
+const COMPOSITE =
+	'FOREIGN KEY (parent_id, other_id) REFERENCES $S.fk_parent (a, b)';
+const TEMPORAL =
+	'FOREIGN KEY (room, PERIOD held) REFERENCES $S.fk_room (id, PERIOD held)';
+const QUOTED = `billing 'link"x`;
+
+/** The comparison of the live schema with itself, `fk_child` declaring these foreign keys. */
+async function compared(
+	prepared: Prepared,
+	declare: (live: readonly ForeignKeyIR[]) => readonly ForeignKeyIR[],
+) {
+	const adapter = createPgAdapter(prepared.pool);
+	const live = await adapter.introspect({ schema: prepared.schema });
+	return comparePgDatabaseSchema(
+		adapter,
+		createPgPhysicalModel({
+			mode: 'physical',
+			schema: prepared.schema,
+			model: modelOf(
+				[...live.tables.values()].map((table) => ({
+					...table,
+					primaryKeyName: `${table.name}_pkey`,
+					foreignKeys:
+						table.name === 'fk_child'
+							? declare(table.foreignKeys)
+							: table.foreignKeys,
+				})),
+			),
+		}),
+	);
+}
+
+type Compared = Awaited<ReturnType<typeof compared>>;
+
+function up(diff: Compared, includeDestructive = true) {
+	return renderMigrationSQL(diff, { includeDestructive });
+}
+
+function down(diff: Compared, includeDestructive = true) {
+	return generateDownSQL(diff, { includeDestructive });
+}
+
+async function runAll(prepared: Prepared, statements: readonly string[]) {
+	for (const statement of statements) await sql(prepared, statement);
+}
+
+const removeAll = () => [];
+/** The one live foreign key, declared under `name` with these differences. */
+const redeclare =
+	(name: string, overrides: Partial<ForeignKeyIR>) =>
+	([live]: readonly ForeignKeyIR[]): readonly ForeignKeyIR[] => [
+		{ ...(live as ForeignKeyIR), name, ...overrides },
+	];
+
+describe('SQL rendered for a live foreign key', { concurrent: false }, () => {
+	it.each([
+		['a hand-written name', [{ name: 'manual_fk', clause: TO_PARENT }]],
+		['a name that needs quoting', [{ name: QUOTED, clause: TO_PARENT }]],
+		[
+			'two foreign keys of one shape',
+			[
+				{ name: 'a_fk', clause: `${TO_PARENT} ON UPDATE CASCADE` },
+				{ name: 'b_fk', clause: `${TO_PARENT} ON UPDATE RESTRICT` },
+			],
+		],
+	])(
+		'removes a live foreign key under its catalogue name: %s',
+		async (_label, constraints) => {
+			const prepared = await handWritten(constraints);
+			const before = await definitions(prepared);
+			expect(before.map(({ name }) => name)).toEqual(
+				constraints.map(({ name }) => name),
+			);
+			const diff = await compared(prepared, removeAll);
+			expect(up(diff)).toEqual(
+				constraints.map(
+					({ name }) =>
+						`ALTER TABLE "${prepared.schema}"."fk_child" DROP CONSTRAINT IF EXISTS "${name.replaceAll('"', '""')}";`,
+				),
+			);
+			await runAll(prepared, up(diff));
+			expect(await definitions(prepared)).toEqual([]);
+			await runAll(prepared, down(diff));
+			expect(await definitions(prepared)).toEqual(before);
+		},
+	);
+
+	it.each([
+		['validated', 'manual_fk', ''],
+		['NOT VALID', 'manual_fk', ' NOT VALID'],
+		['deferrable immediate', 'manual_fk', ' DEFERRABLE INITIALLY IMMEDIATE'],
+		['deferrable deferred', 'manual_fk', ' DEFERRABLE INITIALLY DEFERRED'],
+		['NOT ENFORCED', 'manual_fk', ' NOT ENFORCED'],
+		['a name that needs quoting', QUOTED, ''],
+	])(
+		'restores a removed foreign key as the catalogue had it: %s',
+		async (_label, name, suffix) => {
+			const prepared = await handWritten([
+				{
+					name,
+					clause: `${TO_PARENT} ON UPDATE CASCADE ON DELETE SET NULL${suffix}`,
+				},
+			]);
+			const before = await definitions(prepared);
+			const diff = await compared(prepared, removeAll);
+			await runAll(prepared, up(diff));
+			expect(await definitions(prepared)).toEqual([]);
+			await runAll(prepared, down(diff));
+			expect(await definitions(prepared)).toEqual(before);
+		},
+	);
+
+	it.each([
+		['validated', 'manual_fk', '', {}],
+		['NOT VALID', 'manual_fk', ' NOT VALID', { notValid: true }],
+		[
+			'deferrable immediate',
+			'manual_fk',
+			' DEFERRABLE INITIALLY IMMEDIATE',
+			{},
+		],
+		['a name that needs quoting', QUOTED, '', {}],
+	])(
+		'changes a foreign key and restores it as the catalogue had it: %s',
+		async (_label, name, suffix, overrides) => {
+			const prepared = await handWritten([
+				{ name, clause: `${TO_PARENT} ON DELETE RESTRICT${suffix}` },
+			]);
+			const before = await definitions(prepared);
+			const diff = await compared(
+				prepared,
+				redeclare(name, { onDelete: 'CASCADE', ...overrides }),
+			);
+			await runAll(prepared, up(diff));
+			expect(await definitions(prepared)).toEqual([
+				{
+					...before[0],
+					definition: before[0]?.definition.replace(
+						'ON DELETE RESTRICT',
+						'ON DELETE CASCADE',
+					),
+				},
+			]);
+			await runAll(prepared, down(diff));
+			expect(await definitions(prepared)).toEqual(before);
+		},
+	);
+
+	it('leaves a CHECK holding the derived name', async () => {
+		const prepared = await handWritten(
+			[{ name: 'manual_fk', clause: TO_PARENT }],
+			`, CONSTRAINT ${DECLARED} CHECK (id > 0)`,
+		);
+		await runAll(prepared, up(await compared(prepared, removeAll)));
+		expect(await definitions(prepared)).toEqual([]);
+		expect(
+			(
+				await prepared.pool.query(
+					`SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND contype = 'c'`,
+					[child(prepared)],
+				)
+			).rows,
+		).toEqual([{ conname: DECLARED }]);
+	});
+
+	it.each([
+		['MATCH FULL', 'manual_fk', `${COMPOSITE} MATCH FULL`, ''],
+		[
+			'a delete action naming its columns',
+			'manual_fk',
+			`${COMPOSITE} ON DELETE SET NULL (other_id)`,
+			'',
+		],
+		['PERIOD', 'manual_fk', TEMPORAL, ''],
+		[
+			'a name holding a line break',
+			'manual\nDROP TABLE x; --',
+			`${COMPOSITE} MATCH FULL`,
+			'',
+		],
+		[
+			'a column the identifier rule refuses',
+			'manual_fk',
+			'FOREIGN KEY ("parent id") REFERENCES $S.fk_parent (id)',
+			', "parent id" integer',
+		],
+	])(
+		'says it cannot restore a foreign key it cannot express: %s',
+		async (_label, name, clause, columns) => {
+			const prepared = await handWritten([{ name, clause }], columns);
+			const diff = await compared(prepared, removeAll);
+			await runAll(prepared, up(diff));
+			expect(await definitions(prepared)).toEqual([]);
+			expect(down(diff)).toEqual([
+				`-- WARNING: Cannot reverse drop_foreign_key "${name.replace('\n', '\\n')}" on "fk_child" -- dbsp cannot restore its live definition`,
+			]);
+			expect(down(diff, false)).toEqual([]);
+		},
+	);
+
+	it('says it cannot restore a foreign key it cannot express: a changed MATCH FULL', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: `${COMPOSITE} MATCH FULL` },
+		]);
+		const diff = await compared(
+			prepared,
+			redeclare('manual_fk', { onDelete: 'CASCADE' }),
+		);
+		expect(diff.changes.map(({ kind }) => kind)).toEqual(['alter_foreign_key']);
+		expect(up(diff, false)).toEqual([]);
+		expect(down(diff, false)).toEqual([]);
+		expect(down(diff)).toEqual([
+			'-- WARNING: Cannot reverse alter_foreign_key "manual_fk" on "fk_child" -- dbsp cannot restore its live definition',
+		]);
+	});
+
+	it('validates a foreign key whose name needs quoting', async () => {
+		const prepared = await handWritten([
+			{ name: QUOTED, clause: `${TO_PARENT} NOT VALID` },
+		]);
+		const [before] = await foreignKeys(prepared);
+		expect(before?.validated).toBe(false);
+		const diff = await compared(
+			prepared,
+			redeclare(QUOTED, { notValid: false }),
+		);
+		await runAll(prepared, up(diff));
+		expect(await foreignKeys(prepared)).toEqual([
+			{ name: QUOTED, oid: before?.oid, validated: true, enforced: true },
+		]);
+	});
+
+	it.each([
+		['another ON UPDATE', { onUpdate: 'CASCADE' as const }],
+		['another timing', { deferred: true }],
+	])(
+		'refuses to change a PERIOD foreign key: %s',
+		async (_label, overrides) => {
+			const prepared = await handWritten([
+				{ name: 'manual_fk', clause: TEMPORAL },
+			]);
+			const diff = await compared(prepared, redeclare('manual_fk', overrides));
+			expect(diff.changes.map(({ kind }) => kind)).toEqual([
+				'alter_foreign_key',
+			]);
+			const message =
+				'Cannot change foreign key manual_fk on fk_child: it uses PERIOD, which dbsp cannot render';
+			for (const includeDestructive of [true, false]) {
+				expect(() => up(diff, includeDestructive)).toThrow(message);
+				expect(() => down(diff, includeDestructive)).toThrow(message);
+			}
+		},
+	);
+});
+
+describe('dbsp apply on a removed or changed foreign key', {
+	concurrent: false,
+}, () => {
+	const guardian = { ...parentTable, name: 'fk_guardian' };
+	const composite = (columns: string[], references: string[]) => ({
+		columns,
+		references: { table: 'fk_pair', columns: references },
+	});
+	const pair: TableIR = {
+		name: 'fk_pair',
+		columns: [
+			{ name: 'a', type: 'integer', nullable: false },
+			{ name: 'b', type: 'integer', nullable: false },
+		],
+		primaryKey: ['a', 'b'],
+		foreignKeys: [],
+		indexes: [],
+	};
+	const PAIR = 'fk_fk_child_parent_id_other_id';
+
+	/** Every dbsp row outside this suite's own tables, to show that a refusal records nothing. */
+	async function ledger(prepared: Prepared) {
+		const { rows: tables } = await prepared.pool.query<{ name: string }>(
+			`SELECT format('%I.%I', schemaname, tablename) AS name FROM pg_catalog.pg_tables
+			  WHERE schemaname = $1 AND tablename LIKE 'dbsp%' ORDER BY 1`,
+			[prepared.schema],
+		);
+		expect(tables).not.toEqual([]);
+		return Promise.all(
+			tables.map(async ({ name }) => ({
+				name,
+				rows: (
+					await prepared.pool.query(
+						`SELECT t::text AS row FROM ${name} t ORDER BY 1`,
+					)
+				).rows,
+			})),
+		);
+	}
+
+	it.each([
+		['a removed foreign key', toParent('parent_id'), [], 'remove', DECLARED],
+		[
+			'a changed action',
+			toParent('parent_id'),
+			[toParent('parent_id', { onDelete: 'CASCADE' })],
+			'replace',
+			DECLARED,
+		],
+		[
+			'a changed referenced table',
+			toParent('parent_id'),
+			[
+				toParent('parent_id', {
+					references: { table: 'fk_guardian', columns: ['id'] },
+				}),
+			],
+			'remove',
+			DECLARED,
+		],
+		[
+			'column pairs in another order',
+			composite(['parent_id', 'other_id'], ['a', 'b']),
+			[composite(['other_id', 'parent_id'], ['b', 'a'])],
+			'remove',
+			PAIR,
+		],
+	])(
+		'refuses to remove or replace a foreign key through apply: %s',
+		async (_label, initial, declared, verb, name) => {
+			const prepared = await fixtures.prepared('');
+			await declare(prepared, [
+				parentTable,
+				guardian,
+				pair,
+				childTable([initial]),
+			]);
+			migrate(prepared);
+			const before = {
+				foreignKeys: await foreignKeys(prepared),
+				definitions: await definitions(prepared),
+				ledger: await ledger(prepared),
+			};
+			expect(before.foreignKeys.map((key) => key.name)).toEqual([name]);
+			const target = childTable(declared);
+			await declare(prepared, [
+				parentTable,
+				guardian,
+				pair,
+				{
+					...target,
+					columns: [
+						...target.columns,
+						{ name: 'note', type: 'integer', nullable: true },
+					],
+				},
+			]);
+			const refused = apply(prepared);
+			expect(refused.status, refused.output).toBe(29);
+			expect(json(refused).error).toBe(
+				`generator planning refuses to ${verb} foreign key "${name}" on table "fk_child": dbsp apply cannot do it; run a reviewed manual migration for it, then plan again`,
+			);
+			expect({
+				foreignKeys: await foreignKeys(prepared),
+				definitions: await definitions(prepared),
+				ledger: await ledger(prepared),
+			}).toEqual(before);
+			expect(
+				(
+					await prepared.pool.query(
+						`SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = $1::regclass AND attname = 'note'`,
+						[child(prepared)],
+					)
+				).rows,
+			).toEqual([]);
+		},
+	);
 });

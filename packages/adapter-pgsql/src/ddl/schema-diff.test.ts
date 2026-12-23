@@ -1,5 +1,8 @@
 import { ModelIRImpl, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
-import { EnumNameMapKeyMismatchError } from '@dbsp/core/internal';
+import {
+	EnumNameMapKeyMismatchError,
+	recordForeignKeyName,
+} from '@dbsp/core/internal';
 import type {
 	ColumnIR,
 	DialectCapabilities,
@@ -5670,6 +5673,50 @@ describe('live foreign-key facts and matches', () => {
 			compareSchemata(declared, live, {
 				schema: 'app',
 				liveForeignKeyFacts: [fact('child', 'a_fk')],
+			}),
+		).toThrow(
+			'live schema comparison has no catalogue facts for foreign key parent_id on child',
+		);
+
+		// Recorded names bind each fact, whatever the order the facts come in.
+		const complete = (name: string, notValid: boolean) => ({
+			...fact('child', name, { notValid }),
+			period: false,
+			deferrable: false,
+			initiallyDeferred: false,
+			matchFull: false,
+			deleteColumnList: false,
+		});
+		const recorded = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: ['a_fk', 'z_fk'].map((name) =>
+					recordForeignKeyName(toParent(), { name, source: 'catalog' }),
+				),
+			}),
+		]);
+		const undeclared = makeModel([
+			parent,
+			makeTable({ name: 'child', columns: childColumns }),
+		]);
+		const removal = compareSchemata(undeclared, recorded, {
+			schema: 'app',
+			liveForeignKeyFacts: [complete('z_fk', true), complete('a_fk', false)],
+		});
+		expect(generateMigrationSQL(removal)).toEqual([
+			'ALTER TABLE "child" DROP CONSTRAINT IF EXISTS "a_fk";',
+			'ALTER TABLE "child" DROP CONSTRAINT IF EXISTS "z_fk";',
+		]);
+		expect(generateDownSQL(removal)).toEqual([
+			'ALTER TABLE "child" ADD CONSTRAINT "a_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id");',
+			'ALTER TABLE "child" ADD CONSTRAINT "z_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id") NOT VALID;',
+		]);
+		expect(() =>
+			compareSchemata(undeclared, recorded, {
+				schema: 'app',
+				liveForeignKeyFacts: [complete('a_fk', false)],
 			}),
 		).toThrow(
 			'live schema comparison has no catalogue facts for foreign key parent_id on child',

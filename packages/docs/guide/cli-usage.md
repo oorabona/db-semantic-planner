@@ -49,6 +49,11 @@ and one of a table another declared table has a foreign key to, since
 `DROP TABLE` would break it. `apply` does not create comments, row-level
 security or policies on any table.
 
+No-argument `apply` refuses, before it changes any table, a schema file that
+removes a foreign key the database has or changes its target, columns, actions
+or deferrability, and names the constraint: run a reviewed manual migration for
+it, then plan again.
+
 For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and
 the target schema. The resulting physical names are used for declarations and

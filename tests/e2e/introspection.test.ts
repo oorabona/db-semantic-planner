@@ -8,7 +8,11 @@
  * The old async path (createOrm({ adapter })) was removed in ARCH-006.
  */
 
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import {
+	createPgAdapter,
+	createPgPhysicalModel,
+	generateDDL,
+} from '@dbsp/adapter-pgsql';
 import {
 	createOrm,
 	schema as declareSchema,
@@ -140,6 +144,69 @@ describe('Auto-Introspection (ARCH-006)', () => {
 						references: { table: 'guardians', columns: ['id'] },
 					},
 				]);
+			} finally {
+				await dropSchema(scope);
+			}
+		});
+
+		it('queries an introspected schema with two foreign keys on one column (#1749)', async () => {
+			const scope = 'introspection_shared_fk_column';
+			await createSchema(scope);
+			try {
+				const pool = await getTestPool();
+				await pool.query(`
+					CREATE TABLE "${scope}".parents (id integer PRIMARY KEY);
+					CREATE TABLE "${scope}".guardians (id integer PRIMARY KEY);
+					CREATE TABLE "${scope}".both_sides (
+						id integer PRIMARY KEY REFERENCES "${scope}".parents,
+						CONSTRAINT "guardian 'link""x" FOREIGN KEY (id) REFERENCES "${scope}".guardians
+					);
+				`);
+				const adapter = createPgAdapter(pool);
+				const schema = await getSchemaFromDb(adapter, { schema: scope });
+				const orm = createOrm({ schema, adapter }).withSchema(scope);
+				expect(orm.select('parents').dump().sql).toBe(
+					`SELECT parents.* FROM ${scope}.parents`,
+				);
+				expect(orm.select('both_sides').dump().sql).toBe(
+					`SELECT both_sides.* FROM ${scope}.both_sides`,
+				);
+				await expect(orm.select('both_sides').all()).resolves.toEqual([]);
+				expect(
+					generateDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							schema: scope,
+							model: schema.model,
+						}),
+					).filter((statement) => statement.includes('FOREIGN KEY')),
+				).toEqual([
+					`ALTER TABLE "${scope}"."both_sides" ADD CONSTRAINT "both_sides_id_fkey" FOREIGN KEY ("id") REFERENCES "${scope}"."parents" ("id");`,
+					`ALTER TABLE "${scope}"."both_sides" ADD CONSTRAINT "guardian 'link""x" FOREIGN KEY ("id") REFERENCES "${scope}"."guardians" ("id");`,
+				]);
+			} finally {
+				await dropSchema(scope);
+			}
+		});
+
+		it('queries an introspected schema whose foreign key holds the derived primary-key name (#1749)', async () => {
+			const scope = 'introspection_pk_named_fk';
+			await createSchema(scope);
+			try {
+				const pool = await getTestPool();
+				await pool.query(`
+					CREATE TABLE "${scope}".parent (id integer PRIMARY KEY);
+					CREATE TABLE "${scope}".child (
+						id integer PRIMARY KEY,
+						parent_id integer CONSTRAINT pk_child REFERENCES "${scope}".parent
+					);
+				`);
+				const adapter = createPgAdapter(pool);
+				const schema = await getSchemaFromDb(adapter, { schema: scope });
+				const orm = createOrm({ schema, adapter }).withSchema(scope);
+				expect(orm.select('child').dump().sql).toBe(
+					`SELECT child.* FROM ${scope}.child`,
+				);
 			} finally {
 				await dropSchema(scope);
 			}

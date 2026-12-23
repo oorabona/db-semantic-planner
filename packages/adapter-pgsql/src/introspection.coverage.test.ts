@@ -1259,6 +1259,10 @@ describe('introspection — FK handling and delete rules', () => {
 				notValid: false,
 				notEnforced: true,
 				period: false,
+				deferrable: false,
+				initiallyDeferred: false,
+				matchFull: false,
+				deleteColumnList: false,
 			},
 			{
 				table: 'audit',
@@ -1268,6 +1272,10 @@ describe('introspection — FK handling and delete rules', () => {
 				notValid: true,
 				notEnforced: false,
 				period: false,
+				deferrable: false,
+				initiallyDeferred: false,
+				matchFull: false,
+				deleteColumnList: false,
 			},
 		]);
 	});

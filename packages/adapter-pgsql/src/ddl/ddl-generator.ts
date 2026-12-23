@@ -547,7 +547,8 @@ export function generateAlterTableAddFK(
 	const qualifiedTable = qualifyTable(tableName, schemaName);
 	const explicit = readForeignKeyName(fk);
 	const constraintName =
-		explicit?.source === 'declaration'
+		explicit !== undefined &&
+		(explicit.source === 'declaration' || explicit.name === fk.name)
 			? quoteCatalogIdentifier(explicit.name)
 			: quoteIdentifier(fk.name ?? pgForeignKeyName(tableName, fk.columns));
 

@@ -358,6 +358,38 @@ export function assertPgExportedForeignKeyNames(
 	}
 }
 
+/** The introspected foreign keys whose catalogue name no other constraint of the modelled table claims. */
+function availableCatalogueForeignKeyNames(
+	table: TableIR,
+	physicalTable: string,
+	claimed: readonly string[],
+	name: (value: string) => string,
+): ReadonlySet<ForeignKeyIR> {
+	const derived = (fk: ForeignKeyIR) =>
+		pgForeignKeyName(physicalTable, fk.columns.map(name));
+	const taken = new Set([
+		...claimed,
+		...(table.checkConstraints ?? []).map((check) => name(check.name)),
+	]);
+	const kept = new Map<ForeignKeyIR, string>();
+	for (const fk of table.foreignKeys) {
+		const recorded = readForeignKeyName(fk);
+		if (recorded?.source === 'catalog') kept.set(fk, recorded.name);
+		else taken.add(recorded?.name ?? derived(fk));
+	}
+	// A foreign key that gives up its name takes its derived one, which another may hold.
+	for (let changed = true; changed; ) {
+		changed = false;
+		for (const [fk, recorded] of kept) {
+			if (!taken.has(recorded)) continue;
+			kept.delete(fk);
+			taken.add(derived(fk));
+			changed = true;
+		}
+	}
+	return new Set(kept.keys());
+}
+
 function foreignKeyClaim(table: string, fk: ForeignKeyIR): string {
 	return `foreign key ${table}.${fk.columns.join(',')} to ${fk.references.table}.${fk.references.columns.join(',')}`;
 }
@@ -534,10 +566,26 @@ export function createPgPhysicalModel(
 			);
 		}
 
+		const catalogueNames = physical
+			? availableCatalogueForeignKeyNames(
+					table,
+					physicalTable,
+					claims.values.flatMap((claim) =>
+						claim.namespace === 'constraint' &&
+						claim.schema === tableSchema &&
+						claim.table === physicalTable
+							? [claim.physicalName]
+							: [],
+					),
+					name,
+				)
+			: undefined;
 		const foreignKeys = table.foreignKeys.map((foreignKey) => {
 			const nameMetadata = readForeignKeyName(foreignKey);
 			const explicit =
-				physical && nameMetadata?.source === 'declaration'
+				physical &&
+				(nameMetadata?.source === 'declaration' ||
+					catalogueNames?.has(foreignKey))
 					? nameMetadata
 					: undefined;
 			if (explicit !== undefined) {
