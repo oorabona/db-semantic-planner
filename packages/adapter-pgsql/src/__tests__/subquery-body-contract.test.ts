@@ -1,11 +1,13 @@
 import {
 	and,
 	any,
+	caseWhen,
 	createOrm,
 	eq,
 	exists,
 	fn,
 	inSubquery,
+	literal,
 	not,
 	or,
 	outerRef,
@@ -565,6 +567,44 @@ it.each([
 		[true],
 	],
 	[
+		'rawNotExists without a condition',
+		companyOrm.select('departments').where(rawNotExists(subquery('employees'))),
+		'SELECT departments.* FROM departments WHERE NOT (EXISTS (SELECT 1 FROM employees AS employees_sq WHERE employees_sq.active = $1))',
+		[true],
+	],
+	[
+		'EXISTS with two conditions',
+		companyOrm
+			.select('departments')
+			.where(rawExists(staff().where(eq('id', 7)))),
+		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF} AND employees_sq.id = $1 AND employees_sq.active = $2)`,
+		[7, true],
+	],
+	[
+		'EXISTS over a CTE',
+		companyOrm
+			.withSchema('hr')
+			.withCte('recent')
+			.as(companyOrm.withSchema('hr').select('employees').columns(['id']))
+			.query((cte) =>
+				cte.select('departments').where(rawExists(subquery('recent'))),
+			),
+		'WITH recent AS (SELECT employees.id FROM hr.employees WHERE employees.active = $1) SELECT departments.* FROM hr.departments WHERE EXISTS (SELECT 1 FROM recent AS recent_sq)',
+		[true],
+	],
+	[
+		'a CASE condition',
+		companyOrm
+			.select('departments')
+			.columns([
+				caseWhen(rawExists(staff()), literal('yes'))
+					.else(literal('no'))
+					.as('staffed'),
+			]),
+		`SELECT CASE WHEN EXISTS (${STAFF} AND employees_sq.active = $1) THEN 'yes' ELSE 'no' END AS staffed FROM departments`,
+		[true],
+	],
+	[
 		'a negated EXISTS',
 		companyOrm.select('departments').where(not(rawExists(staff()))),
 		`SELECT departments.* FROM departments WHERE NOT (EXISTS (${STAFF} AND employees_sq.active = $1))`,
@@ -659,5 +699,6 @@ it('still refuses a projected subquery() body of EXISTS and an unprojected one e
 	expect(() => eq('id', staff())).toThrow(unprojected);
 	expect(() => eq(staff(), 1)).toThrow(unprojected);
 	expect(() => rawExists(staff().select(''))).toThrow(unprojected);
+	expect(() => rawNotExists(staff().select(''))).toThrow(unprojected);
 	expect(() => staff().build()).toThrow(unprojected);
 });

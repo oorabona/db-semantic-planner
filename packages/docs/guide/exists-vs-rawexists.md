@@ -21,11 +21,9 @@ differ fundamentally in *where the schema knowledge comes from*.
   `orm.withoutDefaultFilters().select(...)` body stays unfiltered. A projection-free
   `SubqueryExpression` is also accepted.
 
-- **`rawExists(subquery('table').where(...))`** — the same body without an ORM instance. It takes the
-  schema scope and the default filters in force in the statement that contains it, while an `orm.select()` body keeps
-  those of its own ORM. The two match the same rows when both filter policies are the same. They can differ when only
-  the outer query calls `withoutDefaultFilters()`, and in the `WHERE` of an `UPDATE` or `DELETE`, which applies no
-  default filter to a `subquery()` body.
+- **`rawExists(subquery('table').where(...))`** — the same body without an ORM instance. It has no model, schema
+  scope or default filters of its own and takes those in force where the predicate is placed. Placed directly in the
+  `WHERE` of an `UPDATE` or `DELETE`, it gets no default filter, while an `orm.select()` body keeps those of its ORM.
 
 ## When
 

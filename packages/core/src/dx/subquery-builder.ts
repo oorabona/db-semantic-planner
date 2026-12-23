@@ -229,7 +229,7 @@ export class SubqueryBuilder {
 	/**
 	 * @internal The body of an EXISTS, which tests rows and needs no projection.
 	 * A body given a projection goes through `build()`: an empty one is refused
-	 * there, any other by `plan()`.
+	 * there, any other when the predicate is resolved.
 	 */
 	buildExistsBody(): SubqueryExpression {
 		if (
