@@ -1346,6 +1346,40 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 				}
 			});
 
+			it('does not ask the pool for a client when the signal has already aborted', async () => {
+				const pool = makePool();
+
+				const error = await captureRejection(() =>
+					run(
+						createPgAdapter(pool),
+						async () => undefined,
+						AbortSignal.abort(),
+					),
+				);
+
+				expect(error).toBeInstanceOf(errorClass);
+				expect(pool.connect).not.toHaveBeenCalled();
+			});
+
+			it('destroys the client once when the signal aborts during the callback', async () => {
+				const client = makeClient();
+				const controller = new AbortController();
+
+				const error = await captureRejection(() =>
+					run(
+						createPgAdapter(makePool({ rows: [] }, client)),
+						() => {
+							controller.abort();
+							return new Promise<never>(() => undefined);
+						},
+						controller.signal,
+					),
+				);
+
+				expect(error).toBeInstanceOf(errorClass);
+				expect(vi.mocked(client.release).mock.calls).toEqual([[error]]);
+			});
+
 			it('reports a connect() failure as is and stops listening to the signal', async () => {
 				const failure = new Error('connect failed');
 				const pool = makePool();
@@ -1429,6 +1463,27 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 			});
 		},
 	);
+
+	it('rejects withAdvisoryLock() when the signal aborts while the lock is released', async () => {
+		const controller = new AbortController();
+		const client = makeClient((sql) => {
+			if (!sql.includes('pg_advisory_unlock'))
+				return Promise.resolve({ rows: [], rowCount: 0, command: 'SELECT' });
+			controller.abort();
+			return new Promise<never>(() => undefined);
+		});
+		const fn = vi.fn(async () => 'done');
+
+		const error = await captureRejection(() =>
+			createPgAdapter(makePool({ rows: [] }, client)).withAdvisoryLock(1n, fn, {
+				signal: controller.signal,
+			}),
+		);
+
+		expect(error).toBeInstanceOf(PgPinnedConnectionAbortSignalError);
+		expect(fn).toHaveBeenCalledOnce();
+		expect(vi.mocked(client.release).mock.calls).toEqual([[error]]);
+	});
 
 	it('ignores aborts after COMMIT has started', async () => {
 		const controller = new AbortController();

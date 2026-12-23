@@ -935,13 +935,16 @@ describe('E15 — Row-level locking', () => {
 				createOrm({ schema: jobSchema, adapter }).transaction(fn, { signal }),
 		},
 		{
-			entryPoint: 'withPinnedConnection()',
+			entryPoint: 'orm.withPinnedConnection()',
 			errorClass: PgPinnedConnectionAbortSignalError,
 			run: (
 				adapter: PgAdapter,
 				fn: () => Promise<unknown>,
 				signal: AbortSignal,
-			): Promise<unknown> => adapter.withPinnedConnection(fn, { signal }),
+			): Promise<unknown> =>
+				createOrm({ schema: jobSchema, adapter }).withPinnedConnection(fn, {
+					signal,
+				}),
 		},
 		{
 			entryPoint: 'withAdvisoryLock()',
@@ -969,15 +972,20 @@ describe('E15 — Row-level locking', () => {
 				connectionString: process.env.DATABASE_URL,
 				max: 1,
 			});
+			const borrowed = new Set<pg.PoolClient>();
+			pool.on('acquire', (client) => borrowed.add(client));
+			pool.on('release', (_error, client) => borrowed.delete(client));
 			try {
 				const adapter = createPgAdapter(pool) as PgAdapter;
 				const controller = new AbortController();
 				const fn = vi.fn(async () => undefined);
 				const holder = await pool.connect();
+				const query = vi.spyOn(holder, 'query');
 				let held: unknown;
 				try {
 					held = (await holder.query('SELECT pg_backend_pid() AS pid')).rows;
-					const call = run(adapter, fn, controller.signal).catch(
+					const call = run(adapter, fn, controller.signal).then(
+						() => 'resolved',
 						(error: unknown) => error,
 					);
 					await vi.waitFor(() => expect(pool.waitingCount).toBe(1));
@@ -998,6 +1006,9 @@ describe('E15 — Row-level locking', () => {
 						waiting: pool.waitingCount,
 					}).toEqual({ total: 1, idle: 1, waiting: 0 }),
 				);
+				// The waiting request then received this same client: only the holder
+				// has sent SQL on it.
+				expect(query).toHaveBeenCalledOnce();
 				expect(held).toEqual([{ pid: expect.any(Number) }]);
 				expect(
 					(await pool.query('SELECT pg_backend_pid() AS pid')).rows,
@@ -1005,7 +1016,8 @@ describe('E15 — Row-level locking', () => {
 				expect(fn).not.toHaveBeenCalled();
 			} finally {
 				// A leaked client would keep end() pending and hide the failed assertion.
-				await Promise.race([pool.end(), delay(1000)]);
+				for (const client of borrowed) client.release(true);
+				await pool.end();
 			}
 		},
 	);

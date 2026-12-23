@@ -73,13 +73,13 @@ When either session-ending limit expires, `transaction()` rejects with `PgTransa
 
 ## Aborting with a signal
 
-These limits start once the transaction has a connection. To give up on the whole call, including the wait for a connection when the pool is busy, pass an `AbortSignal` as `signal`, for example `AbortSignal.timeout(5000)`. It is accepted on a top-level transaction whose connection comes from the pool.
+PostgreSQL applies these limits once dbsp has set them inside the transaction, so none of them covers the wait for a connection. To give up on the whole call, including that wait, pass an `AbortSignal` as `signal`, for example `AbortSignal.timeout(5000)`. It is accepted on a top-level transaction whose connection comes from the pool.
 
-- **While it waits for a connection**, `transaction()` rejects at once with `PgTransactionAbortSignalError` and never runs the callback. pg cannot withdraw a waiting request, so it keeps its place in the pool's queue; the connection it eventually receives returns to the pool unused.
+- **While it waits for a connection**, `transaction()` rejects at once with `PgTransactionAbortSignalError` and never runs the callback. pg cannot withdraw a waiting request, so it keeps its place in the pool's queue; the connection it eventually receives returns to the pool unused. Retrying while the pool is still busy adds another request, and the pool's `connectionTimeoutMillis` bounds how long each one stays.
 - **While the callback runs**, it rejects with the same error and closes the connection, so PostgreSQL rolls the transaction back.
 - **Once the commit starts**, the signal has no effect.
 
-On an adapter that takes its connections from the pool, `withPinnedConnection()` and `withAdvisoryLock()` take the same `signal` and reject with `PgPinnedConnectionAbortSignalError` when it aborts before their callback completes. An adapter already bound to one connection refuses the option with `PgTransactionOptionsError`.
+On an adapter that takes its connections from the pool, `withPinnedConnection()` and `withAdvisoryLock()` take the same `signal` and reject with `PgPinnedConnectionAbortSignalError`. The signal has effect until the callback completes, and for `withAdvisoryLock()` until the lock is released: an abort during the release rejects the call although the callback has returned. An adapter already bound to one connection refuses the option with `PgTransactionOptionsError`.
 
 ## What it guarantees
 
