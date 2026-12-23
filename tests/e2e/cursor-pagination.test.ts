@@ -1130,6 +1130,8 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		it.each([
 			'row_number() OVER (ORDER BY posts.id)',
 			'row_number() over(ORDER BY posts.id)',
+			'row_number() OVER /* by id */ (ORDER BY posts.id)',
+			'row_number() OVER -- by id\n (ORDER BY posts.id)',
 		])('keeps the value of a window written as raw SQL: %s', async (sql) => {
 			const db = await orm();
 			const read = db
@@ -1160,7 +1162,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			).toEqual([{ id: 5, rank: '5', authors: '4' }]);
 		});
 
-		it('keeps the plain query for function calls and raw text without a window', async () => {
+		it("keeps the plain query for abs(score) and the raw text 'over'", async () => {
 			const db = await orm();
 			const read = db
 				.select('posts')
