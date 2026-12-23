@@ -20,8 +20,8 @@ const REFUSED_PARAMETERS: ReadonlyMap<string, string> = new Map([
 
 /**
  * Set PostgreSQL parameters for the current transaction only. The values last
- * as long as with `SET LOCAL`. The call is a query, so under `repeatable read`
- * or `serializable` it can fix the snapshot of the transaction.
+ * as long as with `SET LOCAL`. They are sent as a query, which under
+ * `repeatable read` or `serializable` can fix the snapshot of the transaction.
  *
  * PostgreSQL decides which names and values exist, and its error is passed on.
  * It cannot check a dotted name while no loaded library has claimed it.

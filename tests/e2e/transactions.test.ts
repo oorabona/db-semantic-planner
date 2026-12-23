@@ -647,6 +647,10 @@ describe('Transactions', () => {
 					{ statementTimeoutMs: 9000 },
 				);
 				expect(await show(tx, 'statement_timeout')).toEqual(['7s']);
+				await tx.transaction((nested) =>
+					setTransactionParameters(nested, { statement_timeout: '8s' }),
+				);
+				expect(await show(tx, 'statement_timeout')).toEqual(['8s']);
 			});
 		});
 
