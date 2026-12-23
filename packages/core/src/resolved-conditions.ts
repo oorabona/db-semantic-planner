@@ -465,6 +465,16 @@ export function resolveConditionContext(
 		readonly firstJoinByQualifier?: ReadonlyMap<string, number>;
 		readonly intentIndex?: number;
 		readonly include?: boolean;
+		/**
+		 * The range that a qualifier declares in an include predicate, when the
+		 * range whose alias it matches only got that alias by generation.
+		 * `fromTable` is the table that a typed relation path starts at.
+		 */
+		readonly declaredInclude?: (
+			qualifier: string,
+			matched: ResolvedRange,
+			fromTable: string | undefined,
+		) => ResolvedRange | undefined;
 		readonly aliasState?: { count: number };
 		readonly outerQualifiers?: readonly ReadonlyMap<string, ResolvedRange>[];
 		readonly label?: string;
@@ -715,19 +725,22 @@ export function resolveConditionContext(
 		qualifier: string,
 		scope: readonly ResolvedRange[],
 		outer: boolean,
+		fromTable?: string,
 	): ResolvedRange | undefined => {
 		assertQualifierVisible(qualifier, scope);
 		// A named range takes precedence in include comparisons. Legacy scopes
 		// first keep any written binding, and marked predicates use visible ranges.
 		const rule = !outer && scope === visible ? includeQualifierScope : 'legacy';
+		const written = () => writtenQualifiers.get(scope)?.get(qualifier);
+		const bound = rule === 'legacy' ? written() : undefined;
+		if (bound) return bound;
+		const matched = scope.find((r) => r.alias === qualifier);
 		const exact =
-			(rule === 'legacy'
-				? writtenQualifiers.get(scope)?.get(qualifier)
+			(matched && !outer && scope === visible
+				? mode?.declaredInclude?.(qualifier, matched, fromTable)
 				: undefined) ??
-			scope.find((r) => r.alias === qualifier) ??
-			(rule === 'alias-first'
-				? writtenQualifiers.get(scope)?.get(qualifier)
-				: undefined);
+			matched ??
+			(rule === 'alias-first' ? written() : undefined);
 		if (exact) return exact;
 		const candidates = scope.filter((r) => r.table === qualifier);
 		if (candidates.length > 1)
@@ -745,6 +758,7 @@ export function resolveConditionContext(
 		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
 		outer = false,
+		fromTable?: string,
 	): ResolvedColumnOperand => {
 		const written = name;
 		const dot = name.lastIndexOf('.');
@@ -772,7 +786,7 @@ export function resolveConditionContext(
 			}
 		} else if (parts.length > 1) {
 			const qualifier = parts.shift()!;
-			const found = matchQualifier(qualifier, ranges, false);
+			const found = matchQualifier(qualifier, ranges, false, fromTable);
 			if (found) range = found;
 			else if (mode?.include && includeQualifierScope !== 'visible')
 				range = allocator.bind(qualifier, qualifier);
@@ -1694,7 +1708,14 @@ export function resolveConditionContext(
 		}
 		const left = () => {
 			if (!('field' in node)) throw new Error('Condition requires a column');
-			return column(fieldOverride ?? node.field, current, ranges, enclosing);
+			return column(
+				fieldOverride ?? node.field,
+				current,
+				ranges,
+				enclosing,
+				false,
+				(node as { readonly pathTable?: string }).pathTable,
+			);
 		};
 		const leftOperand = (): ResolvedLeftOperand => aliasOperand || left();
 		const rhs = (value: unknown, cast: ResolvedCast): ResolvedRhs => {
