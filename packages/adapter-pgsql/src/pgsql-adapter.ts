@@ -9639,7 +9639,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								// Earlier statements of one command also selected parsers.
 								selectedNumericTextParsers.set(
 									last,
-									numericTextParsers.slice(-last.fields.length),
+									numericTextParsers.slice(
+										numericTextParsers.length - last.fields.length,
+									),
 								);
 							}
 							const arrayRows = observedArrays?.();

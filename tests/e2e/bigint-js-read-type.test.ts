@@ -1083,7 +1083,10 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 			if (oid === 20) throw new Error('unused int8 parser requested');
 			if (selections !== undefined && oid === 1700) {
 				const selection = ++selections;
-				return ((value: string) => `${selection}:${value}`) as ReturnType<
+				return ((value: string) =>
+					selection === 3
+						? Number(value)
+						: `${selection}:${value}`) as ReturnType<
 					typeof originalGetTypeParser
 				>;
 			}
@@ -1119,14 +1122,14 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 				{ amount: '0.125', peer: '2.5' },
 			]);
 			selections = 0;
-			const pair = `SELECT 99::integer; ${statement}`;
+			const commands = `SELECT 99::numeric, 100::integer; SELECT 88::integer; ${statement}, 3.5::numeric AS other`;
 			await expect(
 				adapter.execute(
 					compiledQueryFromProjection({
-						sql: pair,
+						sql: commands,
 						parameters: [],
 						columnMetadata: new Map(),
-						resultProjection: encodeResultProjection(pair, {
+						resultProjection: encodeResultProjection(commands, {
 							targets: [
 								{
 									name: 'amount',
@@ -1138,11 +1141,14 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 									},
 								},
 								{ name: 'peer' },
+								{ name: 'other' },
 							],
 						}),
 					}),
 				),
-			).resolves.toStrictEqual([{ amount: '0.125', peer: '2:2.5' }]);
+			).resolves.toStrictEqual([
+				{ amount: '0.125', peer: 2.5, other: '4:3.5' },
+			]);
 			selections = undefined;
 			rejectPeer = true;
 			await expect(adapter.execute(compiled)).rejects.toMatchObject({
