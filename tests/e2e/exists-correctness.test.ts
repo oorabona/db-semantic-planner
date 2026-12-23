@@ -238,12 +238,125 @@ describe('negated IN keeps the comparison when the outer key can be NULL (#1562,
 			schema: define(false),
 			adapter: await getTestAdapter(),
 		}).withSchema(SCHEMA);
-		const read = orm
-			.from(
+		const read = () =>
+			orm.from(
 				batchValues([[null, 1, 2]], ['id'], ['integer'], { alias: 'owners' }),
+			);
+		await expect(
+			read()
+				.where(not(inSubquery('id', members)))
+				.all(),
+		).resolves.toEqual([{ id: 2 }]);
+		await expect(
+			read()
+				.where({ ...inSubquery('id', members), not: true })
+				.all(),
+		).resolves.toEqual([{ id: 2 }]);
+	});
+
+	it('keeps a NULL key only when the members are empty, and excludes it under AND', async () => {
+		const orm = createOrm({
+			schema: define(true),
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const read = () => orm.select('owners').columns(['id']).orderBy('id');
+		const none = subquery('pets').select('ownerId').where(eq('id', 0));
+		await expect(
+			read()
+				.where(not(inSubquery('id', none)))
+				.all(),
+		).resolves.toEqual([{ id: 1 }, { id: 2 }, { id: null }]);
+
+		const both = read().where(not(and(inSubquery('id', members), eq('id', 1))));
+		expect(both.dump()).toMatchObject({
+			sql: 'SELECT owners.id FROM exists_correctness_e2e.owners WHERE NOT (owners.id = ANY (SELECT pets_subq_0.owner_id FROM exists_correctness_e2e.pets AS pets_subq_0) AND owners.id = $1) ORDER BY owners.id ASC',
+			params: [1],
+		});
+		await expect(both.all()).resolves.toEqual([{ id: 2 }]);
+	});
+
+	it('checks the declared column of a key with a custom inferred name', async () => {
+		await (await getTestPool()).query(`
+			CREATE TABLE ${SCHEMA}.shelves (id integer NOT NULL, shelf_key integer UNIQUE);
+			CREATE TABLE ${SCHEMA}.books (id integer NOT NULL, shelf_id integer NOT NULL REFERENCES ${SCHEMA}.shelves(shelf_key));
+			INSERT INTO ${SCHEMA}.shelves VALUES (7, NULL), (8, 1), (9, 2);
+			INSERT INTO ${SCHEMA}.books VALUES (1, 1);
+		`);
+		const orm = createOrm({
+			schema: schema(
+				{
+					shelves: {
+						id: 'integer',
+						shelf_key: { type: 'integer', unique: true, nullable: true },
+					},
+					books: {
+						id: 'integer',
+						shelfId: ref('shelves', {
+							references: ['shelf_key'],
+							as: 'shelf',
+							inverse: 'books',
+						}),
+					},
+				},
+				undefined,
+				{ defaultPkColumnName: 'shelf_key' },
+			),
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const read = (where: Parameters<typeof not>[0]) =>
+			orm.select('shelves').columns(['id']).where(where).orderBy('id');
+		const listed = inSubquery('shelf_key', subquery('books').select('shelfId'));
+		// The positive read shows that the key is the one the rewrite recognises.
+		expect(read(listed).dump().sql).toBe(
+			'SELECT shelves.id FROM exists_correctness_e2e.shelves WHERE EXISTS (SELECT 1 FROM exists_correctness_e2e.books AS books_exists_0 WHERE shelves.shelf_key = books_exists_0.shelf_id) ORDER BY shelves.id ASC',
+		);
+		await expect(read(listed).all()).resolves.toEqual([{ id: 8 }]);
+		await expect(read(not(listed)).all()).resolves.toEqual([{ id: 9 }]);
+	});
+
+	it('keeps the comparison for a non-null key read through a LEFT JOIN', async () => {
+		await (await getTestPool()).query(`
+			CREATE TABLE ${SCHEMA}.departments (id integer PRIMARY KEY, parent_id integer REFERENCES ${SCHEMA}.departments(id));
+			CREATE TABLE ${SCHEMA}.budgets (id integer PRIMARY KEY, department_id integer NOT NULL REFERENCES ${SCHEMA}.departments(id));
+			INSERT INTO ${SCHEMA}.departments VALUES (1, NULL), (2, 1), (3, 2);
+			INSERT INTO ${SCHEMA}.budgets VALUES (1, 1);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				departments: {
+					id,
+					parentId: ref('departments', {
+						nullable: true,
+						roles: { parent: 'parent', children: 'children' },
+					}),
+				},
+				budgets: {
+					id,
+					departmentId: ref('departments', {
+						as: 'department',
+						inverse: 'budgets',
+					}),
+				},
+			}),
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const query = orm
+			.select('departments')
+			.columns(['id'])
+			.join('parent', { type: 'left' })
+			.where(
+				not(
+					inSubquery('parent.id', subquery('budgets').select('departmentId')),
+				),
 			)
-			.where(not(inSubquery('id', members)));
-		await expect(read.all()).resolves.toEqual([{ id: 2 }]);
+			.orderBy('id');
+		expect(query.dump()).toMatchObject({
+			sql: 'SELECT departments.id FROM exists_correctness_e2e.departments LEFT JOIN exists_correctness_e2e.departments AS parent ON departments.parent_id = parent.id WHERE NOT (parent.id = ANY (SELECT budgets_subq_1.department_id FROM exists_correctness_e2e.budgets AS budgets_subq_1)) ORDER BY departments.id ASC',
+			params: [],
+		});
+		// Department 1 has no parent: its joined key is NULL.
+		await expect(query.all()).resolves.toEqual([{ id: 3 }]);
 	});
 });
 

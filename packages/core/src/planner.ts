@@ -850,11 +850,8 @@ function generateBidirectionalReasoning(
  * Check whether the FK column resolved by a WHERE EXISTS rewrite is provably
  * non-nullable in the ModelIR.
  *
- * Used to guard NOT(IN-subquery) → NOT EXISTS rewrites: SQL's three-valued logic
- * means `x NOT IN (SELECT y ...)` returns UNKNOWN (not TRUE) when y can be NULL,
- * so it excludes the row.  NOT EXISTS does not have this behavior — it returns
- * TRUE when the subquery is empty.  The rewrite is only semantically equivalent
- * when the FK column is NOT NULL.
+ * One of the two proofs a NOT(IN-subquery) → NOT EXISTS rewrite needs; the
+ * null-safety guard of `optimizeInToExists` says why.
  *
  * Returns `false` (conservative) when the relation or column cannot be resolved.
  */
@@ -905,7 +902,7 @@ function optimizeInToExists(
 	//   • inSubquery(...)  at negated=false  → effectiveNeg=false, form=exists     → exists
 	//   • inSubquery(...)  at negated=true   → effectiveNeg=true,  nullable?keep:form=exists  → exists (outer not preserved)
 	//   • {not:true}       at negated=false  → effectiveNeg=true,  nullable?keep:form=notExists
-	//   • {not:true}       at negated=true   → effectiveNeg=false, form=exists (double-neg, outer not preserved)
+	//   • {not:true}       at negated=true   → effectiveNeg=false, form=notExists → NOT (NOT EXISTS (...)), outer not preserved
 	negated = false,
 ): WhereIntent {
 	switch (where.kind) {
@@ -991,14 +988,16 @@ function optimizeInToExists(
 
 			// NULL-safety guard: compute effective negation (XOR of outer context parity
 			// and the in-intent's own `not` flag) to determine whether this rewrite
-			// occurs under effective negation.  Under effective negation,
-			// `x NOT IN (SELECT y ...)` is UNKNOWN (row excluded) when a y is NULL, or
-			// when x is NULL and the subquery returns a row, whereas `NOT EXISTS` is
-			// TRUE — so the rewrite would BROADEN the filter.  Block it in both cases.
+			// occurs under effective negation.  When no y equals x,
+			// `x NOT IN (SELECT y ...)` is UNKNOWN (row excluded) if some y is NULL, or
+			// if x is NULL and the subquery returns a row, whereas `NOT EXISTS` is TRUE
+			// — so the rewrite would BROADEN the filter unless both columns are non-null.
 			const effectiveNegated = negated !== Boolean(inWhere.not);
 			if (effectiveNegated) {
 				// The negated rewrite needs both compared columns non-null, which only
-				// the model proves; a local source on either side proves nothing.
+				// the model proves; a local source on either side proves nothing. The
+				// outer operand is this query's root: a joined column is written with its
+				// qualifier, which the key match above does not accept.
 				if (
 					classifySource?.(sourceTable) === 'local' ||
 					classifySource?.(inWhere.subquery.from) === 'local'
