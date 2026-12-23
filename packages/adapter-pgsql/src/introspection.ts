@@ -2343,5 +2343,5 @@ function matchGlob(pattern: string, value: string): boolean {
 		.replace(/[\\^$.+()[\]{}|]/g, '\\$&')
 		.replace(/\*/g, '.*')
 		.replace(/\?/g, '.');
-	return new RegExp(`^${source}$`).test(value);
+	return new RegExp(`^${source}$`, 'su').test(value);
 }

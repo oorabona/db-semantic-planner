@@ -363,10 +363,20 @@ describe('Auto-Introspection (ARCH-006)', () => {
 		const TABLES = [
 			LITERAL,
 			`${LITERAL}_old`,
+			'log?',
+			'log1',
+			'log_a',
 			'log1_a',
+			'log\n_a',
+			'log\u{1F4C1}_a',
 			'log12_a',
+			'log12_archive',
 			'tenant.v1_data',
+			'tenant.v1_eu_data',
+			'tenant.v1_eu_data_archive',
 			'tenantXv1_data',
+			'old_tenant.v1_data',
+			String.raw`tenant\archive`,
 		];
 
 		beforeAll(async () => {
@@ -384,13 +394,21 @@ describe('Auto-Introspection (ARCH-006)', () => {
 		});
 
 		it.each([
-			['tenant.v1*', ['tenant.v1_data']],
+			[
+				'tenant.v1*',
+				['tenant.v1_data', 'tenant.v1_eu_data', 'tenant.v1_eu_data_archive'],
+			],
+			['tenant.v1*_data', ['tenant.v1_data', 'tenant.v1_eu_data']],
+			['tenant.v1*_data_*', ['tenant.v1_eu_data_archive']],
+			[String.raw`tenant\*`, [String.raw`tenant\archive`]],
 			[`${LITERAL}*`, [LITERAL, `${LITERAL}_old`]],
-			['log?_*', ['log1_a']],
-			['*_a', ['log12_a', 'log1_a']],
+			['log?_*', ['log1_a', 'log\n_a', 'log\u{1F4C1}_a']],
+			['log??_*', ['log12_a', 'log12_archive']],
+			['log?', ['log?']],
+			['*_a', ['log_a', 'log1_a', 'log\n_a', 'log\u{1F4C1}_a', 'log12_a']],
 			['tenant.v1_data', ['tenant.v1_data']],
 		])(
-			'reads punctuation in %s literally (#1548)',
+			'selects and excludes tables with %s (#1548)',
 			async (pattern, matches) => {
 				const adapter = createPgAdapter(await getTestPool());
 				const read = async (filter: {
@@ -403,7 +421,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 						).tables.keys(),
 					].sort();
 
-				expect(await read({ include: [pattern] })).toEqual(matches);
+				expect(await read({ include: [pattern] })).toEqual([...matches].sort());
 				expect(await read({ exclude: [pattern] })).toEqual(
 					TABLES.filter((table) => !matches.includes(table)).sort(),
 				);
