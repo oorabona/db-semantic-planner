@@ -36,7 +36,19 @@ jobs:
       # Workspace-wide, never a hand-written list of packages: this step used to
       # name core, adapter-pgsql and nql, so cli, gui, mcp-server and types were
       # never run here and could go red without CI noticing.
-      - run: pnpm test:unit
+      # The raw V8 profiles feed the coverage check of the `e2e` job. Collecting
+      # them slows the slowest cases past Vitest's 5 s default.
+      - run: >-
+          pnpm test:unit --coverage --coverage.provider=custom
+          --coverage.customProviderModule="$PWD/scripts/coverage-provider.mjs"
+          --testTimeout=30000
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-unit
+          path: coverage/profiles
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
       # `pnpm -r` runs the eight packages but not the root, where the guards under
       # scripts/ live. The glob is deliberate: a new guard's tests run here
       # without anyone remembering to add a line.
@@ -102,6 +114,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A pull request is tested as a merge commit: its first parent is the
+          # commit of main whose coverage baseline applies.
+          fetch-depth: 2
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -113,6 +129,24 @@ jobs:
       - run: pnpm -C packages/core build
       - run: pnpm -C packages/adapter-pgsql build
       - name: Run E2E tests
-        run: pnpm test:e2e
+        run: >-
+          pnpm test:e2e --coverage --coverage.provider=custom
+          --coverage.customProviderModule="$PWD/scripts/coverage-provider.mjs"
         env:
           TESTCONTAINERS_RYUK_DISABLED: "true"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-unit
+          path: coverage/profiles
+      - name: Merge the unit and E2E profiles
+        run: node scripts/coverage-merge.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-measured
+          path: coverage/measured.json
+          if-no-files-found: error
+          overwrite: true
+      - name: Compare coverage with the baseline of main
+        run: node scripts/coverage-ratchet.mjs "$BASE"
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'HEAD' }}
