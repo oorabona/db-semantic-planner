@@ -18,6 +18,7 @@ import {
 	or,
 	outerRef,
 	param,
+	plan,
 	rawExists,
 	ref,
 	SubqueryExpression,
@@ -26,7 +27,7 @@ import {
 	subquery,
 } from '@dbsp/core';
 import type { WhereIntent } from '@dbsp/types';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
 const definition = {
@@ -332,4 +333,170 @@ it('leaves generic count to PostgreSQL while refusing a structurally marked aggr
 			},
 		}),
 	).toThrowError("Default filter for table 'posts': forbidden aggregate call");
+});
+
+it('applies the default filter beside an authored occurrence of the same object in a direct plan (#1514)', () => {
+	const shared = eq('id', 7);
+	const db = schema(definition, undefined, {
+		defaultFilters: { posts: shared },
+	});
+	const adapter = createPgCompileOnlyAdapter({ model: db.model });
+	const orm = createOrm({ schema: db, adapter });
+	const compile = (intent: Parameters<typeof plan>[0]) => {
+		const { sql, parameters } = adapter.compile(
+			plan(intent, db.model, { defaultFilters: { posts: shared } }),
+			{ model: db.model },
+		);
+		return { sql, parameters };
+	};
+	const read = {
+		type: 'select',
+		from: 'posts',
+		select: { type: 'fields', fields: ['title'] },
+	} as const;
+
+	// A builder that adds the filter first must not turn the object into its own.
+	const built = orm.select('posts').columns(['title']).plan().intent;
+
+	expect(compile({ ...read, where: shared })).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts.id = $2',
+		parameters: [7, 7],
+	});
+	expect(compile({ ...read, where: and(shared, eq('title', 'a')) })).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts.id = $2 AND posts.title = $3',
+		parameters: [7, 7, 'a'],
+	});
+	expect(compile(read)).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1',
+		parameters: [7],
+	});
+
+	// An intent a builder already filtered keeps its single occurrence, also in a
+	// shallow copy that holds the same WHERE node.
+	expect(compile(built)).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1',
+		parameters: [7],
+	});
+	expect(compile({ ...built, limit: 2 })).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 LIMIT 2',
+		parameters: [7],
+	});
+
+	// Under an OR the builder's occurrence does not filter the whole read.
+	expect(
+		compile({ ...built, where: or(built.where!, eq('title', 'a')) }),
+	).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND (posts.id = $2 OR posts.title = $3)',
+		parameters: [7, 7, 'a'],
+	});
+
+	// Another filter in force does not count as applied.
+	const other = adapter.compile(
+		plan(built, db.model, { defaultFilters: { posts: eq('id', 8) } }),
+		{ model: db.model },
+	);
+	expect({ sql: other.sql, parameters: other.parameters }).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts.id = $2',
+		parameters: [8, 7],
+	});
+	const equal = adapter.compile(
+		plan(built, db.model, { defaultFilters: { posts: eq('id', 7) } }),
+		{ model: db.model },
+	);
+	expect({ sql: equal.sql, parameters: equal.parameters }).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts.id = $2',
+		parameters: [7, 7],
+	});
+
+	// Without a filter in force the builder's occurrence is an ordinary condition.
+	const unfiltered = adapter.compile(plan(built, db.model), {
+		model: db.model,
+	});
+	expect({ sql: unfiltered.sql, parameters: unfiltered.parameters }).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1',
+		parameters: [7],
+	});
+});
+
+it('recognises a filter injected by another loaded copy of core (#1514)', async () => {
+	const shared = eq('id', 7);
+	const load = async () => {
+		const core = await import('@dbsp/core');
+		const pgsql = await import('../pgsql-adapter.js');
+		const db = core.schema(definition, undefined, {
+			defaultFilters: { posts: shared },
+		});
+		const adapter = pgsql.createPgCompileOnlyAdapter({ model: db.model });
+		return {
+			plan: core.plan,
+			built: core
+				.createOrm({ schema: db, adapter })
+				.select('posts')
+				.columns(['title'])
+				.plan().intent,
+			compile: (intent: Parameters<typeof plan>[0], filter: WhereIntent) => {
+				const { sql, parameters } = adapter.compile(
+					core.plan(intent, db.model, { defaultFilters: { posts: filter } }),
+					{ model: db.model },
+				);
+				return { sql, parameters };
+			},
+		};
+	};
+	const first = await load();
+	vi.resetModules();
+	const second = await load();
+	expect(second.plan).not.toBe(first.plan);
+
+	const once = {
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1',
+		parameters: [7],
+	};
+	expect(second.compile(first.built, shared)).toEqual(once);
+	expect(first.compile(second.built, shared)).toEqual(once);
+	// The other copy's occurrence still counts only for the filter it copies.
+	expect(second.compile(first.built, eq('id', 8))).toEqual({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts.id = $2',
+		parameters: [8, 7],
+	});
+});
+
+it('binds a reused injected filter to the relation it is written for (#1514)', () => {
+	const db = schema(
+		{
+			users: { id: { type: 'integer', primaryKey: true }, active: 'boolean' },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				userId: ref('users', { as: 'user' }),
+				active: 'boolean',
+			},
+		} as const,
+		undefined,
+		{ defaultFilters: { posts: eq('active', true) } },
+	);
+	const orm = createOrm({
+		schema: db,
+		adapter: createPgCompileOnlyAdapter({ model: db.model }),
+	});
+	const where = orm.select('posts').plan().intent.where!;
+	expect(
+		orm.select('posts').columns(['id']).where(exists('user', { where })).dump(),
+	).toMatchObject({
+		sql: 'SELECT posts.id FROM posts WHERE posts.active = $1 AND EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts."userId" = users_exists_0.id AND users_exists_0.active = $2)',
+		params: [true, true],
+	});
+});
+
+it('applies a default filter that is a conjunction once (#1514)', () => {
+	const db = schema(definition, undefined, {
+		defaultFilters: { posts: and(eq('id', 7), isNull('deletedAt')) },
+	});
+	const orm = createOrm({
+		schema: db,
+		adapter: createPgCompileOnlyAdapter({ model: db.model }),
+	});
+	expect(orm.select('posts').columns(['title']).dump()).toMatchObject({
+		sql: 'SELECT posts.title FROM posts WHERE posts.id = $1 AND posts."deletedAt" IS NULL',
+		params: [7],
+	});
 });

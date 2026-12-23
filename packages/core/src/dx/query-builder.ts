@@ -12,7 +12,11 @@ import {
 	executeCompiledQuery,
 	validateAdapterIdentifier,
 } from '../adapter.js';
-import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
+import {
+	copyDefaultFilters,
+	getDefaultFilter,
+	injectDefaultFilter,
+} from '../default-filter-map.js';
 import { isDeclaredNamedForeignKeyRelation } from '../foreign-key-name.js';
 import {
 	type AggregateIntent,
@@ -1575,7 +1579,8 @@ export class QueryBuilderImpl<TResult = unknown>
 			intent.batchValuesSource
 		)
 			return undefined;
-		return getDefaultFilter(this.ctx.defaultFilters, intent.from);
+		const filter = getDefaultFilter(this.ctx.defaultFilters, intent.from);
+		return filter && injectDefaultFilter(filter);
 	}
 
 	/**
