@@ -3274,86 +3274,98 @@ describe('the materialized option of a CTE (#1735)', () => {
 		expect(choices(dump)).toStrictEqual(['absent', 'absent']);
 	});
 
-	it('is kept by a chain that ends with an insert or an upsert', () => {
-		const insert = orm
-			.withCte('s', { materialized: true })
-			.as(body(1))
-			.query((db) =>
-				db.insert('archive').from('s', { columns: ['id', 'title'] }),
-			)
-			.dump();
-		expect([insert.sql, insert.params]).toStrictEqual([
-			`INSERT INTO archive (id, title) WITH s AS MATERIALIZED ${BODY(1)} SELECT s.id, s.title FROM s`,
-			[1],
-		]);
-		const upsert = orm
-			.withCte('u', { materialized: false })
-			.fromUnnest({ id: [7] }, { id: 'int4' })
-			.query((db) =>
-				db
-					.upsert('archive')
-					.from('u', { columns: ['id'] })
-					.onConflict(['id'])
-					.doUpdate({ score: 9 }),
-			)
-			.dump();
-		expect([upsert.sql, upsert.params]).toStrictEqual([
-			'INSERT INTO archive (id) WITH u AS NOT MATERIALIZED (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT u.id FROM u ON CONFLICT (id) DO UPDATE SET score = $2',
-			[[7], 9],
-		]);
-	});
-
-	it('is kept beside a recursive CTE, by both compiler entry points', () => {
-		const adapter = createPgCompileOnlyAdapter({ model: model.model });
-		const scan = (from: string) =>
-			({
-				type: 'select',
-				from,
-				select: { type: 'fields', fields: ['id'] },
-			}) as const;
-		const cteQuery = {
-			kind: 'cteQuery',
-			ctes: [
-				{
-					kind: 'unnestCte',
-					name: 'u',
-					columns: { id: [7] },
-					types: { id: 'int4' },
-					materialized: true,
-				},
-				{
-					kind: 'rawCte',
-					name: 'tree',
-					base: scan('posts'),
-					step: scan('tree'),
-					unionAll: true,
-				},
-				{
-					kind: 'simpleCte',
-					name: 's',
-					query: {
-						...scan('posts'),
-						where: {
-							kind: 'comparison',
-							field: 'score',
-							operator: 'eq',
-							value: 3,
-						},
-					},
-					materialized: false,
-				},
-			],
-			query: scan('s'),
-		} as const;
-		for (const compiled of [
-			adapter.compileCteQuery(cteQuery),
-			adapter.compile({ cteQuery }),
-		])
-			expect([compiled.sql, compiled.parameters]).toStrictEqual([
-				'WITH RECURSIVE u AS MATERIALIZED (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t), tree AS (SELECT posts.id FROM posts UNION ALL SELECT tree.id FROM tree), s AS NOT MATERIALIZED (SELECT posts.id FROM posts WHERE posts.score = $2) SELECT s.id FROM s',
-				[[7], 3],
+	it.each([
+		[true, 'MATERIALIZED'],
+		[false, 'NOT MATERIALIZED'],
+	])(
+		'is kept by a chain that ends with an insert or an upsert: %j',
+		(materialized, keyword) => {
+			const insert = orm
+				.withCte('s', { materialized })
+				.as(body(1))
+				.query((db) =>
+					db.insert('archive').from('s', { columns: ['id', 'title'] }),
+				)
+				.dump();
+			expect([insert.sql, insert.params]).toStrictEqual([
+				`INSERT INTO archive (id, title) WITH s AS ${keyword} ${BODY(1)} SELECT s.id, s.title FROM s`,
+				[1],
 			]);
-	});
+			const upsert = orm
+				.withCte('u', { materialized })
+				.fromUnnest({ id: [7] }, { id: 'int4' })
+				.query((db) =>
+					db
+						.upsert('archive')
+						.from('u', { columns: ['id'] })
+						.onConflict(['id'])
+						.doUpdate({ score: 9 }),
+				)
+				.dump();
+			expect([upsert.sql, upsert.params]).toStrictEqual([
+				`INSERT INTO archive (id) WITH u AS ${keyword} (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT u.id FROM u ON CONFLICT (id) DO UPDATE SET score = $2`,
+				[[7], 9],
+			]);
+		},
+	);
+
+	it.each([
+		[true, 'MATERIALIZED', 'NOT MATERIALIZED'],
+		[false, 'NOT MATERIALIZED', 'MATERIALIZED'],
+	])(
+		'is kept beside a recursive CTE, by both compiler entry points: %j',
+		(unnested, first, last) => {
+			const adapter = createPgCompileOnlyAdapter({ model: model.model });
+			const scan = (from: string) =>
+				({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields: ['id'] },
+				}) as const;
+			const cteQuery = {
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'unnestCte',
+						name: 'u',
+						columns: { id: [7] },
+						types: { id: 'int4' },
+						materialized: unnested,
+					},
+					{
+						kind: 'rawCte',
+						name: 'tree',
+						base: scan('posts'),
+						step: scan('tree'),
+						unionAll: true,
+					},
+					{
+						kind: 'simpleCte',
+						name: 's',
+						query: {
+							...scan('posts'),
+							where: {
+								kind: 'comparison',
+								field: 'score',
+								operator: 'eq',
+								value: 3,
+							},
+						},
+						materialized: !unnested,
+					},
+				],
+				query: scan('s'),
+			} as const;
+			for (const compiled of [
+				adapter.compileCteQuery(cteQuery),
+				adapter.compile({ cteQuery }),
+			])
+				expect([compiled.sql, compiled.parameters]).toStrictEqual([
+					`WITH RECURSIVE u AS ${first} (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t), tree AS (SELECT posts.id FROM posts UNION ALL SELECT tree.id FROM tree), s AS ${last} (SELECT posts.id FROM posts WHERE posts.score = $2) SELECT s.id FROM s`,
+					[[7], 3],
+				]);
+		},
+	);
 
 	it.each(['yes', null, 0, 1])('refuses %j', (materialized) => {
 		const options = { materialized } as never;
