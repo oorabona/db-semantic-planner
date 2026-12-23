@@ -703,7 +703,7 @@ async function queryAllCatalogs(
 			 WHERE c.contype = 'f'
 			   AND c.conparentid = 0
 			   AND source_ns.nspname = $1
-			 ORDER BY c.conname, cols.ord`,
+			 ORDER BY c.conname, source_rel.relname, cols.ord`,
 				[schema],
 			),
 		() =>
@@ -2062,7 +2062,8 @@ function inferRelations(
 ): Map<string, RelationIR> {
 	const relations = new Map<string, RelationIR>();
 	const inferred: { belongsTo: RelationIR; hasMany: RelationIR }[] = [];
-	// A table name is a shortcut for the relation that targets it.
+	// A table name also finds the relations that target it, so no other relation
+	// may take it.
 	const targets = new Set<string>();
 
 	for (const [, fk] of fksByConstraint) {
@@ -2117,9 +2118,11 @@ function inferRelations(
 	const nameOf = (relation: RelationIR, base: string): string => {
 		if (relations.get(`${relation.source}.${relation.name}`) === relation)
 			return relation.name;
+		// A dot separates relations in a path.
+		const stem = base.replaceAll('.', '_');
 		const columns = tables.get(relation.source)?.columns;
 		for (let attempt = 1; ; attempt++) {
-			const name = attempt === 1 ? base : `${base}_${attempt}`;
+			const name = attempt === 1 ? stem : `${stem}_${attempt}`;
 			const key = `${relation.source}.${name}`;
 			if (relations.has(key) || targets.has(key)) continue;
 			if (columns?.some((column) => column.name === name)) continue;

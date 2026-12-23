@@ -372,22 +372,31 @@ describe('Auto-Introspection (ARCH-006)', () => {
 						CONSTRAINT both_1 REFERENCES parents
 						CONSTRAINT both_2 REFERENCES guardians
 				);
-				CREATE TABLE users (id integer PRIMARY KEY, name text);
+				CREATE TABLE users (id integer PRIMARY KEY, code integer UNIQUE, name text);
 				CREATE TABLE posts (
 					id integer PRIMARY KEY,
-					author_id integer CONSTRAINT posts_1 REFERENCES users,
-					editor_id integer CONSTRAINT posts_2 REFERENCES users
+					editor_code integer CONSTRAINT posts_2 REFERENCES users (code),
+					author_id integer CONSTRAINT posts_1 REFERENCES users
 				);
 				CREATE TABLE customers (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
-				CREATE TABLE regions (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
-				CREATE TABLE orders (
-					id integer PRIMARY KEY, tenant_id integer, customer_id integer, region_id integer,
-					CONSTRAINT orders_1 FOREIGN KEY (tenant_id, customer_id) REFERENCES customers,
-					CONSTRAINT orders_2 FOREIGN KEY (tenant_id, region_id) REFERENCES regions
+				CREATE TABLE regions (
+					tenant_id integer, id integer, code integer,
+					PRIMARY KEY (tenant_id, id), UNIQUE (tenant_id, code)
 				);
-				CREATE TABLE people (id integer PRIMARY KEY);
+				CREATE TABLE tenant_regions (id integer PRIMARY KEY);
+				CREATE TABLE orders (
+					id integer PRIMARY KEY, tenant_id integer, customer_id integer, region_code integer,
+					CONSTRAINT orders_1 FOREIGN KEY (tenant_id, customer_id) REFERENCES customers,
+					CONSTRAINT orders_2 FOREIGN KEY (tenant_id, region_code) REFERENCES regions (tenant_id, code)
+				);
 				CREATE TABLE teams (id integer PRIMARY KEY);
-				CREATE TABLE vendors (id integer PRIMARY KEY);
+				CREATE TABLE "org.units" (id integer PRIMARY KEY);
+				CREATE TABLE crews (id integer PRIMARY KEY);
+				CREATE TABLE vendors (id integer PRIMARY KEY, owner_vendors_3_assets text);
+				CREATE TABLE people (
+					id integer PRIMARY KEY,
+					assets_id integer CONSTRAINT assets_1 REFERENCES vendors
+				);
 				CREATE TABLE owner_vendors (id integer PRIMARY KEY);
 				CREATE TABLE assets (
 					id integer PRIMARY KEY, owner_teams text,
@@ -395,14 +404,16 @@ describe('Auto-Introspection (ARCH-006)', () => {
 						CONSTRAINT assets_1 REFERENCES people
 						CONSTRAINT assets_2 REFERENCES teams
 						CONSTRAINT assets_3 REFERENCES vendors
-						CONSTRAINT assets_4 REFERENCES vendors,
-					supplier_id integer CONSTRAINT assets_5 REFERENCES owner_vendors
+						CONSTRAINT assets_4 REFERENCES vendors
+						CONSTRAINT assets_5 REFERENCES "org.units",
+					supplier_id integer CONSTRAINT assets_6 REFERENCES owner_vendors,
+					owner_teams_2_id integer CONSTRAINT assets_7 REFERENCES crews
 				);
 				INSERT INTO customers VALUES (7, 3);
-				INSERT INTO regions VALUES (7, 3), (7, 4);
-				INSERT INTO orders VALUES (1, 7, 3, 4);
-				INSERT INTO users VALUES (1, 'Ada'), (2, 'Grace');
-				INSERT INTO posts VALUES (10, 1, 2), (11, 1, 1);
+				INSERT INTO regions VALUES (7, 3, 4), (7, 4, 3), (8, 3, 4);
+				INSERT INTO orders VALUES (1, 7, 3, 4), (2, 7, 3, NULL);
+				INSERT INTO users VALUES (1, 2, 'Ada'), (2, 1, 'Grace');
+				INSERT INTO posts (id, author_id, editor_code) VALUES (10, 1, 1), (11, 1, 2);
 				RESET search_path;
 			`);
 		});
@@ -424,27 +435,49 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			expect(inventory).toEqual([
 				'assets.owner belongsTo people (owner_id)',
 				'people.assets hasMany assets (owner_id)',
+				'vendors.people hasMany people (assets_id)',
 				'teams.assets hasMany assets (owner_id)',
 				'vendors.assets hasMany assets (owner_id)',
+				'org.units.assets hasMany assets (owner_id)',
 				'assets.supplier belongsTo owner_vendors (supplier_id)',
 				'owner_vendors.assets hasMany assets (supplier_id)',
+				'assets.owner_teams_2 belongsTo crews (owner_teams_2_id)',
+				'crews.assets hasMany assets (owner_teams_2_id)',
 				'both_sides.id belongsTo parents (id)',
 				'parents.both_sides hasMany both_sides (id)',
 				'guardians.both_sides hasMany both_sides (id)',
 				'orders.tenant belongsTo customers (tenant_id,customer_id)',
 				'customers.orders hasMany orders (tenant_id,customer_id)',
-				'regions.orders hasMany orders (tenant_id,region_id)',
+				'regions.orders hasMany orders (tenant_id,region_code)',
 				'posts.author belongsTo users (author_id)',
 				'users.posts hasMany posts (author_id)',
-				'posts.editor belongsTo users (editor_id)',
-				// owner_teams is a column, owner_vendors a table assets references.
-				'assets.owner_teams_2 belongsTo teams (owner_id)',
+				'posts.editor_code belongsTo users (editor_code)',
+				// Both constraints named assets_1 derive people.assets: the one on assets comes first.
+				'people.assets_vendors belongsTo vendors (assets_id)',
+				// owner_teams is a column and owner_teams_2 the name of a later relation.
+				'assets.owner_teams_3 belongsTo teams (owner_id)',
+				// owner_vendors is a table assets references.
 				'assets.owner_vendors_2 belongsTo vendors (owner_id)',
 				'assets.owner_vendors_3 belongsTo vendors (owner_id)',
-				'vendors.owner_vendors_3_assets hasMany assets (owner_id)',
+				// owner_vendors_3_assets is a column of vendors.
+				'vendors.owner_vendors_3_assets_2 hasMany assets (owner_id)',
+				'assets.owner_org_units belongsTo org.units (owner_id)',
 				'both_sides.id_guardians belongsTo guardians (id)',
-				'orders.tenant_regions belongsTo regions (tenant_id,region_id)',
-				'users.editor_posts hasMany posts (editor_id)',
+				'orders.tenant_regions belongsTo regions (tenant_id,region_code)',
+				'users.editor_code_posts hasMany posts (editor_code)',
+			]);
+		});
+
+		it('reserves only the names of the tables it reads', async () => {
+			const model = await createPgAdapter(await getTestPool()).introspect({
+				schema: NAMES_SCHEMA,
+				include: ['assets', 'vendors'],
+			});
+			expect([...model.relations.keys()]).toEqual([
+				'assets.owner',
+				'vendors.assets',
+				'assets.owner_vendors',
+				'vendors.owner_vendors_assets',
 			]);
 		});
 
@@ -457,28 +490,45 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			const orm = createOrm({ schema, adapter });
 
 			expect(
-				await orm.select('orders').include('tenant_regions').all(),
+				await orm
+					.select('orders')
+					.include('tenant_regions')
+					.orderBy('id')
+					.all(),
 			).toEqual([
 				{
 					id: 1,
 					tenant_id: 7,
 					customer_id: 3,
-					region_id: 4,
-					tenant_regions: { tenant_id: 7, id: 4 },
-				},
-			]);
-			expect(
-				await orm.select('users').include('editor_posts').orderBy('id').all(),
-			).toEqual([
-				{
-					id: 1,
-					name: 'Ada',
-					editor_posts: [{ id: 11, author_id: 1, editor_id: 1 }],
+					region_code: 4,
+					tenant_regions: { tenant_id: 7, id: 3, code: 4 },
 				},
 				{
 					id: 2,
+					tenant_id: 7,
+					customer_id: 3,
+					region_code: null,
+					tenant_regions: null,
+				},
+			]);
+			expect(
+				await orm
+					.select('users')
+					.include('editor_code_posts')
+					.orderBy('id')
+					.all(),
+			).toEqual([
+				{
+					id: 1,
+					code: 2,
+					name: 'Ada',
+					editor_code_posts: [{ id: 11, author_id: 1, editor_code: 2 }],
+				},
+				{
+					id: 2,
+					code: 1,
 					name: 'Grace',
-					editor_posts: [{ id: 10, author_id: 1, editor_id: 2 }],
+					editor_code_posts: [{ id: 10, author_id: 1, editor_code: 1 }],
 				},
 			]);
 		});
