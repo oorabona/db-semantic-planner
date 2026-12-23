@@ -20,7 +20,6 @@ export interface PgObservedTemporalForeignKey {
 	readonly name: string;
 	readonly columns: readonly string[];
 	readonly references: {
-		readonly schema?: string;
 		readonly table: string;
 		readonly columns: readonly string[];
 	};
@@ -43,8 +42,9 @@ export const pgObservedConstraints = Symbol('PostgreSQL observed constraints');
 
 /**
  * A foreign key copied by a caller loses its recorded name, so its columns and
- * reference identify it. An ordinary key copied from the same columns to the
- * same reference looks the same and is refused too.
+ * the table and columns it references identify it. An ordinary key copied with
+ * the same ones is refused too, in whatever schema its target is: a copy can
+ * name the schema of the same target.
  */
 function isObservedForeignKey(
 	fk: ForeignKeyIR,
@@ -55,7 +55,6 @@ function isObservedForeignKey(
 		return recorded.source === 'catalog' && recorded.name === observed.name;
 	}
 	return (
-		fk.references.schema === observed.references.schema &&
 		fk.references.table === observed.references.table &&
 		sameNames(fk.columns, observed.columns) &&
 		sameNames(fk.references.columns, observed.references.columns)
