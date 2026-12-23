@@ -1449,6 +1449,7 @@ export function compileSelectEnvelope<T = unknown>(
 		...(result.cursorSlots !== undefined && {
 			cursorSlots: result.cursorSlots,
 		}),
+		...(result.pageSource !== undefined && { pageSource: result.pageSource }),
 		rootTable: plan.rootTable,
 		model: resolvedModelForCompiler,
 		...(deps.relationTargetProjections !== undefined && {

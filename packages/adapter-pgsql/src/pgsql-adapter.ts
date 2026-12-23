@@ -264,6 +264,7 @@ import {
 	outputKeyMapFor,
 	type ProjectionEnvelope,
 	preserveOneToOne,
+	privateCursorWidth,
 	projectNamedFields,
 } from './projection-envelope.js';
 import { modelColumnReadSource } from './read-policy.js';
@@ -6270,7 +6271,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const cursorStart =
 			cursorSlots === undefined
 				? result.fields.length
-				: result.fields.length - cursorSlots.length;
+				: result.fields.length - privateCursorWidth(cursorSlots);
 		if (
 			cursorSlots?.some(
 				(slot, index) =>
@@ -6406,7 +6407,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							row.slice(0, cursorStart),
 							slots,
 						);
-						recordCursorCells(data, row.slice(cursorStart));
+						recordCursorCells(
+							data,
+							row.slice(cursorStart, cursorStart + cursorSlots.length),
+						);
 						return data;
 					});
 		}
