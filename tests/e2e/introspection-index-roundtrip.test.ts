@@ -1,15 +1,20 @@
 /**
  * #245 — index intent survives introspection -> codegen -> schema() round-trip.
+ * #1531 — multi-column UNIQUE constraints survive introspection -> generateDDL.
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
 	compareSchemata,
+	createPgAdapter,
 	createPgPhysicalModel,
+	derivePgCapabilitiesForVersion,
+	generateDDL,
 	generateMigrationSQL,
+	type IntrospectedModelIR,
 } from '@dbsp/adapter-pgsql';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { generateSchemaFileWithDiagnostics } from '../../packages/cli/src/generators/schema-codegen.js';
 import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
 import {
@@ -21,6 +26,10 @@ import {
 } from './testkit/index.js';
 
 const SCHEMA = 'introspection_index_roundtrip_test';
+
+afterAll(async () => {
+	await closeTestDb();
+});
 
 describe('#245 introspection index intent round-trip (real PG)', () => {
 	beforeAll(async () => {
@@ -101,7 +110,6 @@ describe('#245 introspection index intent round-trip (real PG)', () => {
 
 	afterAll(async () => {
 		await dropSchema(SCHEMA);
-		await closeTestDb();
 	});
 
 	it('regenerates FK-column and literal-predicate indexes while reporting expression indexes as destructive drift', async () => {
@@ -170,5 +178,452 @@ describe('#245 introspection index intent round-trip (real PG)', () => {
 		} finally {
 			rmSync(tmpDir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real PG)', () => {
+	const SOURCE = 'composite_unique_source_test';
+	const COPY = 'composite_unique_copy_test';
+
+	const createSource = async (sql: string) => {
+		const pool = await getTestPool();
+		await pool.query(sql.replaceAll('$s', SOURCE));
+	};
+
+	const introspectSource = async (
+		options: { exclude?: string[] } = {},
+	): Promise<IntrospectedModelIR> => {
+		const adapter = await createPgsqlAdapterForSchema(SOURCE);
+		return adapter.introspect({ schema: SOURCE, ...options });
+	};
+
+	/** Introspect with a role that can read one column of one table. */
+	const introspectAsReader = async (
+		column: string,
+		table: string,
+	): Promise<IntrospectedModelIR> => {
+		const pool = await getTestPool();
+		const client = await pool.connect();
+		try {
+			await client.query('BEGIN');
+			await client.query(`
+				CREATE ROLE composite_unique_reader;
+				GRANT USAGE ON SCHEMA ${SOURCE} TO composite_unique_reader;
+				GRANT SELECT (${column}) ON ${SOURCE}.${table} TO composite_unique_reader;
+				DO $$
+				BEGIN
+					IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
+						GRANT USAGE ON SCHEMA dbsp_meta TO composite_unique_reader;
+						GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO composite_unique_reader;
+					END IF;
+				END $$;
+				SET LOCAL ROLE composite_unique_reader;
+			`);
+			return await createPgAdapter(client, {
+				borrowedClient: true,
+			}).introspect({ schema: SOURCE });
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	};
+
+	const render = (model: IntrospectedModelIR) =>
+		generateDDL(
+			createPgPhysicalModel({ mode: 'physical', model, schema: COPY }),
+		).filter((statement) => !statement.startsWith('CREATE EXTENSION'));
+
+	const apply = async (statements: readonly string[]) => {
+		const pool = await getTestPool();
+		for (const statement of statements) await pool.query(statement);
+	};
+
+	const constraints = async (schema: string, type: 'u' | 'f') => {
+		const pool = await getTestPool();
+		const result = await pool.query<{
+			relation: string;
+			name: string;
+			definition: string;
+		}>(
+			`SELECT rel.relname AS relation, c.conname AS name,
+			        pg_get_constraintdef(c.oid) AS definition
+			 FROM pg_constraint c JOIN pg_class rel ON rel.oid = c.conrelid
+			 WHERE c.connamespace = $1::regnamespace AND c.contype = $2
+			 ORDER BY rel.relname, c.conname`,
+			[schema, type],
+		);
+		return result.rows.map(
+			({ relation, name, definition }) =>
+				`${relation} | ${name} | ${definition}`,
+		);
+	};
+
+	const uniqueStatements = (statements: readonly string[]) =>
+		statements.filter((statement) =>
+			/ADD CONSTRAINT .* UNIQUE/.test(statement),
+		);
+
+	const without = (
+		model: IntrospectedModelIR,
+		table: string,
+		column: string,
+	) => {
+		const { columns, ...rest } = model.tables.get(table)!;
+		(
+			model.tables as Map<string, typeof rest & { columns: typeof columns }>
+		).set(table, {
+			...rest,
+			columns: columns.filter(({ name }) => name !== column),
+		});
+		return model;
+	};
+
+	const removeTable = (model: IntrospectedModelIR, table: string) => {
+		(model.tables as Map<string, unknown>).delete(table);
+		return model;
+	};
+
+	const serverVersion = async () => {
+		const pool = await getTestPool();
+		const result = await pool.query<{ server_version_num: string }>(
+			'SHOW server_version_num',
+		);
+		return Number(result.rows[0]!.server_version_num);
+	};
+
+	beforeEach(async () => {
+		for (const schema of [SOURCE, COPY]) {
+			await dropSchema(schema);
+			await createSchema(schema);
+		}
+	});
+
+	afterAll(async () => {
+		await dropSchema(SOURCE);
+		await dropSchema(COPY);
+	});
+
+	it('keeps the name and the column order of the constraint', async () => {
+		await createSource(
+			`CREATE TABLE $s.employees (dropped integer, area integer, code integer, CONSTRAINT "employee ""pair""" UNIQUE (code, area));
+			 ALTER TABLE $s.employees DROP COLUMN dropped;
+			 CREATE TABLE $s.offices (code integer, area integer, CONSTRAINT office_pair UNIQUE (code, area))`,
+		);
+		await apply(render(await introspectSource()));
+		const expected = [
+			'employees | employee "pair" | UNIQUE (code, area)',
+			'offices | office_pair | UNIQUE (code, area)',
+		];
+		expect(await constraints(SOURCE, 'u')).toEqual(expected);
+		expect(await constraints(COPY, 'u')).toEqual(expected);
+	});
+
+	it('keeps every clause of several constraints on one table', async () => {
+		await createSource(
+			`CREATE TABLE $s.employees (
+				id integer PRIMARY KEY, area integer, code integer, note text, badge integer,
+				CONSTRAINT employees_deferred UNIQUE (area, note) DEFERRABLE INITIALLY DEFERRED,
+				CONSTRAINT employees_deferrable UNIQUE (code, area) DEFERRABLE,
+				CONSTRAINT employees_nulls UNIQUE NULLS NOT DISTINCT (note, code) INCLUDE (badge, area),
+				CONSTRAINT employees_area UNIQUE (area) INCLUDE (note)
+			)`,
+		);
+		await apply(render(await introspectSource()));
+		const composite = [
+			'employees | employees_deferrable | UNIQUE (code, area) DEFERRABLE',
+			'employees | employees_deferred | UNIQUE (area, note) DEFERRABLE INITIALLY DEFERRED',
+			'employees | employees_nulls | UNIQUE NULLS NOT DISTINCT (note, code) INCLUDE (badge, area)',
+		];
+		expect(await constraints(SOURCE, 'u')).toEqual([
+			'employees | employees_area | UNIQUE (area) INCLUDE (note)',
+			...composite,
+		]);
+		expect(await constraints(COPY, 'u')).toEqual([
+			'employees | employees_area_key | UNIQUE (area)',
+			...composite,
+		]);
+	});
+
+	it('creates the key before the foreign key that references it', async () => {
+		await createSource(
+			`CREATE TABLE $s.parent (id integer PRIMARY KEY, area integer NOT NULL, code integer NOT NULL, CONSTRAINT parent_pair UNIQUE (area, code));
+			 CREATE TABLE $s.child (c integer, a integer, CONSTRAINT child_parent FOREIGN KEY (a, c) REFERENCES $s.parent (area, code));
+			 CREATE TABLE $s.unrelated (id integer PRIMARY KEY, parent_id integer REFERENCES $s.parent (id))`,
+		);
+		const statements = render(await introspectSource());
+		expect(
+			statements.flatMap((statement) => {
+				if (statement.startsWith('CREATE TABLE')) return ['table'];
+				if (statement.includes(' FOREIGN KEY ')) return ['foreign key'];
+				return statement.includes(' UNIQUE ') ? [statement] : [];
+			}),
+		).toEqual([
+			'table',
+			'table',
+			'table',
+			`ALTER TABLE "${COPY}"."parent" ADD CONSTRAINT "parent_pair" UNIQUE ("area", "code");`,
+			'foreign key',
+			'foreign key',
+		]);
+		await apply(statements);
+		expect(await constraints(COPY, 'f')).toEqual([
+			`child | fk_child_a_c | FOREIGN KEY (a, c) REFERENCES ${COPY}.parent(area, code)`,
+			`unrelated | fk_unrelated_parent_id | FOREIGN KEY (parent_id) REFERENCES ${COPY}.parent(id)`,
+		]);
+	});
+
+	it('recreates the constraints that partitions inherit', async () => {
+		await createSource(
+			`CREATE TABLE $s.events (tenant integer, kind integer, CONSTRAINT events_pair UNIQUE (tenant, kind)) PARTITION BY LIST (tenant);
+			 CREATE TABLE $s.events_1 PARTITION OF $s.events FOR VALUES IN (1) PARTITION BY LIST (kind);
+			 CREATE TABLE $s.events_1_1 PARTITION OF $s.events_1 FOR VALUES IN (1)`,
+		);
+		await apply(render(await introspectSource()));
+		expect(await constraints(COPY, 'u')).toEqual([
+			'events | events_pair | UNIQUE (tenant, kind)',
+			'events_1 | events_1_tenant_kind_key | UNIQUE (tenant, kind)',
+			'events_1_1 | events_1_1_tenant_kind_key | UNIQUE (tenant, kind)',
+		]);
+	});
+
+	it('leaves out the constraints of what the caller removed', async () => {
+		await createSource(
+			`CREATE TABLE $s.employees ("codeId" integer, code_id integer, area integer, note text, CONSTRAINT employees_pair UNIQUE ("codeId", area) INCLUDE (note));
+			 CREATE TABLE $s.offices (code integer, area integer, CONSTRAINT offices_pair UNIQUE (code, area))`,
+		);
+		const employees = `ALTER TABLE "${COPY}"."employees" ADD CONSTRAINT "employees_pair" UNIQUE ("codeId", "area") INCLUDE ("note");`;
+		const offices = `ALTER TABLE "${COPY}"."offices" ADD CONSTRAINT "offices_pair" UNIQUE ("code", "area");`;
+		expect(uniqueStatements(render(await introspectSource()))).toEqual([
+			employees,
+			offices,
+		]);
+		expect(
+			uniqueStatements(
+				render(removeTable(await introspectSource(), 'employees')),
+			),
+		).toEqual([offices]);
+		expect(
+			uniqueStatements(
+				render(without(await introspectSource(), 'employees', 'note')),
+			),
+		).toEqual([offices]);
+		expect(
+			uniqueStatements(
+				generateDDL(
+					createPgPhysicalModel({
+						mode: 'logical',
+						model: without(await introspectSource(), 'employees', 'codeId'),
+						schema: COPY,
+						dbCasing: 'snake_case',
+					}),
+				),
+			),
+		).toEqual([offices]);
+	});
+
+	it('leaves out a constraint on a column the role cannot read', async () => {
+		await createSource(
+			`CREATE TABLE $s.employees (area integer, code integer, CONSTRAINT employees_pair UNIQUE (area, code))`,
+		);
+		expect(render(await introspectAsReader('area', 'employees'))).toEqual([
+			`CREATE TABLE "${COPY}"."employees" (\n  "area" INT4\n);`,
+		]);
+	});
+
+	it('follows the physical names and keeps the constraint name', async () => {
+		await createSource(
+			`CREATE TABLE $s."officeMembers" ("orgId" integer, "userId" integer, "badgeNo" integer, CONSTRAINT "member ""Pair""" UNIQUE ("userId", "orgId") INCLUDE ("badgeNo"))`,
+		);
+		const statements = generateDDL(
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: await introspectSource(),
+				schema: COPY,
+				dbCasing: 'snake_case',
+			}),
+		);
+		expect(uniqueStatements(statements)).toEqual([
+			`ALTER TABLE "${COPY}"."office_members" ADD CONSTRAINT "member ""Pair""" UNIQUE ("user_id", "org_id") INCLUDE ("badge_no");`,
+		]);
+	});
+
+	it('keeps constraints and separate unique indexes apart', async () => {
+		await createSource(
+			`CREATE TABLE $s.employees (area integer, code integer, note text, CONSTRAINT employees_pair UNIQUE (area, code));
+			 CREATE UNIQUE INDEX employees_lookup ON $s.employees (code, note)`,
+		);
+		const model = await introspectSource();
+		expect(
+			model.getTable('employees')?.indexes.map(({ name }) => name),
+		).toEqual(['employees_lookup']);
+		await apply(render(model));
+		expect(await constraints(COPY, 'u')).toEqual([
+			'employees | employees_pair | UNIQUE (area, code)',
+		]);
+		const pool = await getTestPool();
+		const indexes = await pool.query<{ indexdef: string }>(
+			'SELECT indexdef FROM pg_indexes WHERE schemaname = $1 ORDER BY indexname',
+			[COPY],
+		);
+		expect(indexes.rows.map(({ indexdef }) => indexdef)).toEqual([
+			`CREATE UNIQUE INDEX employees_lookup ON ${COPY}.employees USING btree (code, note)`,
+			`CREATE UNIQUE INDEX employees_pair ON ${COPY}.employees USING btree (area, code)`,
+		]);
+	});
+
+	it.each([
+		{
+			generated: 'primary key',
+			name: 'pk_employees',
+			columns: 'id integer CONSTRAINT employees_pkey PRIMARY KEY',
+		},
+		{
+			generated: 'single-column UNIQUE',
+			name: 'employees_area_key',
+			columns: 'note text',
+			constraint: ', CONSTRAINT employees_area UNIQUE (area)',
+		},
+	])(
+		'refuses a constraint named like a generated $generated',
+		async ({ name, columns, constraint = '' }) => {
+			await createSource(
+				`CREATE TABLE $s.employees (${columns}, area integer, code integer, CONSTRAINT ${name} UNIQUE (area, code)${constraint})`,
+			);
+			const physical = createPgPhysicalModel({
+				mode: 'physical',
+				model: await introspectSource(),
+				schema: COPY,
+			});
+			expect(() => generateDDL(physical)).toThrow(
+				`UNIQUE constraint "${name}" on table "employees" has the name of another table or index in the generated DDL`,
+			);
+		},
+	);
+
+	it.each([
+		{
+			capability: 'supportsDDLIndexNullsNotDistinct',
+			clause: 'UNIQUE NULLS NOT DISTINCT (area, code)',
+			removed: 'code',
+			feature: 'NULLS NOT DISTINCT',
+		},
+		{
+			capability: 'supportsDDLIndexInclude',
+			clause: 'UNIQUE (area, code) INCLUDE (note)',
+			removed: 'note',
+			feature: 'INCLUDE',
+		},
+	])(
+		'refuses $feature when the target lacks it',
+		async ({ capability, clause, removed, feature }) => {
+			await createSource(
+				`CREATE TABLE $s.employees (area integer, code integer, note text, CONSTRAINT employees_pair ${clause});
+			 CREATE TABLE $s.offices (code integer, area integer, CONSTRAINT offices_pair UNIQUE (code, area))`,
+			);
+			const renderFor = (model: IntrospectedModelIR) =>
+				generateDDL(
+					createPgPhysicalModel({ mode: 'physical', model, schema: COPY }),
+					{
+						dialectCapabilities: {
+							...derivePgCapabilitiesForVersion('18'),
+							[capability]: false,
+						},
+					},
+				);
+			const model = await introspectSource();
+			expect(() => renderFor(model)).toThrow(
+				`index \`employees_pair\`: ${feature} is not enabled in the supplied dialect capabilities`,
+			);
+			expect(
+				uniqueStatements(
+					renderFor(without(await introspectSource(), 'employees', removed)),
+				),
+			).toEqual([
+				`ALTER TABLE "${COPY}"."offices" ADD CONSTRAINT "offices_pair" UNIQUE ("code", "area");`,
+			]);
+		},
+	);
+
+	describe('temporal constraints (PostgreSQL 18)', () => {
+		it('names the WITHOUT OVERLAPS constraint it does not recreate', async ({
+			skip,
+		}) => {
+			if ((await serverVersion()) < 180000) skip();
+			await createSource(
+				`CREATE TABLE $s.room (r int4range, valid daterange, CONSTRAINT room_period UNIQUE (r, valid WITHOUT OVERLAPS))`,
+			);
+			const warning =
+				'UNIQUE constraint "room_period" on table "room" uses WITHOUT OVERLAPS, which generateDDL does not recreate';
+			const model = await introspectSource();
+			expect(model.warnings).toEqual([
+				'Table "room" has no primary key',
+				warning,
+			]);
+			expect(render(model)).toEqual([
+				`CREATE TABLE "${COPY}"."room" (\n  "r" INT4RANGE,\n  "valid" DATERANGE\n);`,
+			]);
+			expect((await introspectSource({ exclude: ['room'] })).warnings).toEqual(
+				[],
+			);
+
+			expect((await introspectAsReader('r', 'room')).warnings).toEqual([
+				'Table "room" has no primary key',
+				warning,
+			]);
+		});
+
+		it('refuses a temporal foreign key it would render as an ordinary one', async ({
+			skip,
+		}) => {
+			if ((await serverVersion()) < 180000) skip();
+			await createSource(
+				`CREATE TABLE $s.building (id integer PRIMARY KEY);
+				 CREATE TABLE $s.floor (id integer PRIMARY KEY, building_id integer REFERENCES $s.building (id));
+				 CREATE TABLE $s.room (r int4range, valid daterange, CONSTRAINT room_period UNIQUE (r, valid WITHOUT OVERLAPS), CONSTRAINT room_pair UNIQUE (r, valid));
+				 CREATE TABLE $s."roomBooking" ("roomId" int4range, valid daterange, CONSTRAINT booking_fk FOREIGN KEY ("roomId", PERIOD valid) REFERENCES $s.room (r, PERIOD valid))`,
+			);
+			const model = await introspectSource();
+			expect(
+				model.foreignKeyFacts?.map(({ name, period }) => ({ name, period })),
+			).toEqual([
+				{ name: 'booking_fk', period: true },
+				{ name: 'floor_building_id_fkey', period: false },
+			]);
+			const refusal =
+				'generateDDL cannot recreate a temporal foreign key (PERIOD): "booking_fk" on table "roomBooking"';
+			expect(() => render(model)).toThrow(refusal);
+			expect(() =>
+				generateDDL(
+					createPgPhysicalModel({
+						mode: 'logical',
+						model,
+						schema: COPY,
+						dbCasing: 'snake_case',
+					}),
+				),
+			).toThrow(refusal);
+
+			const constraintStatements = (statements: readonly string[]) =>
+				statements.filter((statement) => statement.includes('ADD CONSTRAINT'));
+			const rest = [
+				`ALTER TABLE "${COPY}"."room" ADD CONSTRAINT "room_pair" UNIQUE ("r", "valid");`,
+				`ALTER TABLE "${COPY}"."floor" ADD CONSTRAINT "fk_floor_building_id" FOREIGN KEY ("building_id") REFERENCES "${COPY}"."building" ("id");`,
+			];
+			expect(
+				constraintStatements(
+					render(await introspectSource({ exclude: ['roomBooking'] })),
+				),
+			).toEqual(rest);
+			expect(
+				constraintStatements(render(removeTable(model, 'roomBooking'))),
+			).toEqual(rest);
+			expect(
+				render(
+					await introspectSource({ exclude: ['room', 'building', 'floor'] }),
+				),
+			).toEqual([
+				`CREATE TABLE "${COPY}"."roomBooking" (\n  "roomId" INT4RANGE,\n  "valid" DATERANGE\n);`,
+			]);
+		});
 	});
 });

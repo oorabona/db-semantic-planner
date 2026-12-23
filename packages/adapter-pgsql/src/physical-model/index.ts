@@ -37,6 +37,10 @@ import {
 	type PgIndexInventory,
 	pgIndexInventory,
 } from './automatic-indexes.js';
+import {
+	pgObservedConstraints,
+	physicalizeObservedPgConstraints,
+} from './observed-constraints.js';
 
 export type PgPhysicalModelInput =
 	| {
@@ -1086,12 +1090,19 @@ function createModel(
 	// Match introspection and keep an implicit-only declaration unmanaged.
 	const extensions = model.extensions?.filter((name) => name !== 'plpgsql');
 	const indexInventory = observedPgIndexes(model);
-	const copied: ModelIR & { [pgIndexInventory]?: typeof indexInventory } = {
+	const constraints = physicalizeObservedPgConstraints(model, map);
+	const copied: ModelIR & {
+		[pgIndexInventory]?: typeof indexInventory;
+		[pgObservedConstraints]?: typeof constraints;
+	} = {
 		tables: readonlyTables,
 		relations: readonlyRelations,
 		...(indexInventory === undefined
 			? {}
 			: { [pgIndexInventory]: indexInventory }),
+		...(constraints === undefined
+			? {}
+			: { [pgObservedConstraints]: constraints }),
 		...(extensions === undefined ||
 		(extensions.length === 0 && model.extensions?.length !== 0)
 			? {}

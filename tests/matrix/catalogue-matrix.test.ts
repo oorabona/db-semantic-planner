@@ -1,5 +1,7 @@
 import {
 	createPgAdapter,
+	createPgPhysicalModel,
+	generateDDL,
 	generatedPostconditionForChange,
 	type SchemaChange,
 	verifyGeneratedCheckPostcondition,
@@ -554,6 +556,25 @@ matrixDescribe(matrixSuiteName, () => {
 		},
 	);
 	matrixProof(
+		'recreates a multi-column UNIQUE constraint from a snapshot',
+		async () => {
+			await withMatrixClient(undefined, async (client) => {
+				await client.query(
+					`CREATE TABLE ${schema}.unique_pair (area integer, code integer, CONSTRAINT unique_pair_key UNIQUE (code, area))`,
+				);
+			});
+			const model = await createPgAdapter(livePool()).introspect({ schema });
+			const statements = generateDDL(
+				createPgPhysicalModel({ mode: 'physical', model, schema }),
+			);
+			expect(
+				statements.filter((statement) => statement.includes('unique_pair_key')),
+			).toEqual([
+				`ALTER TABLE "${schema}"."unique_pair" ADD CONSTRAINT "unique_pair_key" UNIQUE ("code", "area");`,
+			]);
+		},
+	);
+	matrixProof(
 		'introspects foreign-key facts beside an unchanged IR',
 		async () => {
 			await withMatrixClient(undefined, async (client) => {
@@ -576,6 +597,7 @@ matrixDescribe(matrixSuiteName, () => {
 					references: { table: 'fk_facts_parent', columns: ['id'] },
 					notValid: true,
 					notEnforced: false,
+					period: false,
 				},
 			]);
 		},

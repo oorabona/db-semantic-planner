@@ -23,7 +23,12 @@ import {
 	createPgPhysicalModel,
 	pgForeignKeyName,
 	pgPrimaryKeyName,
+	pgUniqueConstraintName,
 } from '../physical-model/index.js';
+import {
+	observedPgConstraints,
+	type PgObservedUniqueConstraint,
+} from '../physical-model/observed-constraints.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
 import { validateIdentifier, validateSqlExpression } from '../validate.js';
 import { normalizeOptionalBoolean } from './generated-source-normalizers.js';
@@ -124,7 +129,7 @@ export function assertPartitionStrategy(value: string): PartitionStrategy {
  *
  * Uses a two-pass approach to handle circular FK dependencies:
  * 1. CREATE TABLE (without FK constraints)
- * 2. ALTER TABLE ADD CONSTRAINT for foreign keys
+ * 2. ALTER TABLE ADD CONSTRAINT for a snapshot's multi-column UNIQUE constraints, then for foreign keys
  * 3. CREATE INDEX (explicit + auto-generated for FKs)
  *
  * @param schema - The ModelIR schema to generate DDL from
@@ -192,6 +197,25 @@ export function generateDDL(
 	});
 	assertSchemaName(scope, schemaName, MODEL_SCHEMA_SCOPE_SUBJECT);
 
+	const observed = observedPgConstraints(schema);
+	const uniqueConstraints = observed?.unique ?? [];
+	const temporal = observed?.temporalForeignKeys ?? [];
+	if (temporal.length > 0) {
+		throw new Error(
+			`generateDDL cannot recreate a temporal foreign key (PERIOD): ${temporal
+				.map(
+					(fk) =>
+						`${JSON.stringify(fk.name)} on table ${JSON.stringify(fk.catalogTable)}`,
+				)
+				.join(', ')}`,
+		);
+	}
+	assertUniqueConstraintNamesAreFree(
+		uniqueConstraints,
+		tables,
+		automaticIndexes,
+	);
+
 	const ctx: PhaseContext = {
 		schema,
 		tables,
@@ -199,10 +223,21 @@ export function generateDDL(
 		caps,
 		fkAutoIndex: resolvedFkAutoIndex,
 		automaticIndexes,
+		uniqueConstraints,
 		includeDropStatements,
 	};
 	assertCreateIndexesSupported(
-		collectGeneratedCreateIndexSpecs(tables, schemaName, automaticIndexes),
+		[
+			...collectGeneratedCreateIndexSpecs(tables, schemaName, automaticIndexes),
+			...uniqueConstraints.map((constraint) => ({
+				name: constraint.name,
+				table: constraint.table,
+				unique: true,
+				keys: constraint.columns.map((column) => ({ column })),
+				include: constraint.include,
+				nullsNotDistinct: constraint.nullsNotDistinct,
+			})),
+		],
 		indexContextFromCaps(caps),
 	);
 
@@ -212,13 +247,39 @@ export function generateDDL(
 		...generateDropStatementsPhase(ctx), // PASS 0: DROP TABLE (optional)
 		...generateEnumTypesPhase(ctx), // PASS 0.5: CREATE TYPE ... AS ENUM
 		...generateTablesPhase(ctx), // PASS 1: CREATE TABLE
-		...generateConstraintsPhase(ctx), // PASS 2 + 2.5: FK + CHECK constraints
+		...generateConstraintsPhase(ctx), // PASS 2 + 2.5: UNIQUE + FK + CHECK constraints
 		...generateIndexesPhase(ctx), // PASS 3: CREATE INDEX
 		...generateRlsPhase(ctx), // PASS 3.5: RLS + policies
 		...generateCommentsPhase(ctx), // PASS 4: COMMENT ON
 	];
 
 	return statements;
+}
+
+/** A constraint keeps its catalogue name, which a generated name can already use. */
+function assertUniqueConstraintNamesAreFree(
+	constraints: readonly PgObservedUniqueConstraint[],
+	tables: readonly TableIR[],
+	automaticIndexes: readonly PgAutomaticIndex[],
+): void {
+	const taken = new Set([
+		...tables.flatMap((table) => [
+			table.name,
+			table.primaryKeyName,
+			...table.columns
+				.filter((column) => column.unique)
+				.map((column) => pgUniqueConstraintName(table.name, column.name)),
+			...table.indexes.map((index) => index.name),
+		]),
+		...automaticIndexes.map(({ index }) => index.name),
+	]);
+	for (const { name, table } of constraints) {
+		if (taken.has(name)) {
+			throw new Error(
+				`UNIQUE constraint ${JSON.stringify(name)} on table ${JSON.stringify(table)} has the name of another table or index in the generated DDL`,
+			);
+		}
+	}
 }
 
 function buildIndexRenderSpec(

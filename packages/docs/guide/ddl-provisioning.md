@@ -9,6 +9,13 @@ PostgreSQL DDL APIs take a `PgPhysicalModel`, created once with
 same value to `generateDDL`, `compareSchemata`, and live comparison; an
 introspected model is wrapped with `mode: 'physical'` and is never mapped again.
 
+From an introspected model, `generateDDL` also recreates each UNIQUE constraint
+over several columns, under its own name, before the foreign keys. It throws
+when another table or index in the generated DDL has that name, the index of a
+primary key or of a single-column UNIQUE included, and when the snapshot has a
+temporal foreign key (`PERIOD`), which it cannot recreate. A `WITHOUT OVERLAPS`
+constraint is not recreated either; the snapshot's `warnings` name it.
+
 CHECK expressions, index predicates and expressions, policy `USING` and
 `WITH CHECK`, and SQL default expression text use database column names after
 `dbCasing`; identifiers inside those SQL strings are not rewritten. If
