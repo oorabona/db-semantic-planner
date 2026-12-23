@@ -916,10 +916,36 @@ export function resolveReportIncludes(
 	const aliasState = {
 		count: joins.length + new Set(includeRanges.map((range) => range.id)).size,
 	};
+	type DeclaredName = readonly [string, ResolvedRange];
+	const authoredNames = [rootRange, ...joins.map((j) => j.range)].map(
+		(range): DeclaredName => [range.alias, range],
+	);
+	// The first declaration of a name wins: an authored alias, the include's own
+	// key, then a join include of its level, then of each enclosing one. The key
+	// is the table name in `include('files')`, which names only that include: in
+	// another one, `files` is that include's own table.
+	const declaredNames = (
+		node: ResolvedIncludeNode,
+		relationNames: readonly DeclaredName[],
+	) =>
+		new Map(
+			[
+				...authoredNames,
+				[node.publicKey, node.targetRange] as const,
+				...relationNames,
+			].reverse(),
+		);
 	const resolvePredicates = (
 		nodes: readonly ResolvedIncludeNode[],
-	): ResolvedIncludeNode[] =>
-		nodes.map((node) => {
+		enclosingNames: readonly DeclaredName[] = [],
+	): ResolvedIncludeNode[] => {
+		const relationNames = [
+			...nodes
+				.filter((node) => node.strategy === 'join')
+				.map((node): DeclaredName => [node.relationName, node.targetRange]),
+			...enclosingNames,
+		];
+		return nodes.map((node) => {
 			const predicate = predicates.get(node.intentPath);
 			const recursiveRanges = node.recursiveRanges;
 			const anchorDefaultFilter =
@@ -971,6 +997,7 @@ export function resolveReportIncludes(
 							[],
 							{
 								include: true,
+								includeNames: declaredNames(node, relationNames),
 								defaultFilters: options.defaultFilters,
 								outerQualifiers: predicate.qualifiers,
 								aliasState,
@@ -981,9 +1008,10 @@ export function resolveReportIncludes(
 						outerRange: node.sourceRange,
 					},
 				}),
-				children: resolvePredicates(node.children),
+				children: resolvePredicates(node.children, relationNames),
 			};
 		});
+	};
 	const includes = resolvePredicates(allocatedIncludes);
 	let where = resolveConditionContext(
 		intent.where,

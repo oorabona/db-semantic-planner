@@ -1,5 +1,6 @@
 import {
 	createOrm,
+	eq,
 	exprRef,
 	fn,
 	isNotNull,
@@ -205,6 +206,44 @@ describe('FIX-154 invalid SQL regressions', () => {
 			expect(row).not.toHaveProperty('file.id');
 			expect(row).not.toHaveProperty('file.path');
 		}
+	});
+
+	it('filters each include by its own key when both read a relation of one name (#1593)', async () => {
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ model: issue154Model, adapter }).withSchema(SCHEMA);
+		// Both uses read /use.ts; their definition reads /def.ts.
+		const byRootFile = async (path: string) =>
+			orm
+				.select('uses')
+				.include('definition.file', { join: 'left' })
+				.include('file', { join: 'left', where: eq('file.path', path) })
+				.columns(['id', relationColumn('file', 'path', 'path')])
+				.orderBy('id')
+				.execute();
+		const byNestedFile = async (path: string) =>
+			orm
+				.select('uses')
+				.include('file', { join: 'left' })
+				.include('definition', {
+					join: 'left',
+					include: [
+						{ relation: 'file', join: 'left', where: eq('file.path', path) },
+					],
+				})
+				.columns(['id'])
+				.orderBy('id')
+				.execute();
+
+		await expect(byRootFile('/def.ts')).resolves.toEqual([]);
+		await expect(byRootFile('/use.ts')).resolves.toMatchObject([
+			{ id: 1000, file: { path: '/use.ts' } },
+			{ id: 1001, file: { path: '/use.ts' } },
+		]);
+		await expect(byNestedFile('/use.ts')).resolves.toEqual([]);
+		await expect(byNestedFile('/def.ts')).resolves.toMatchObject([
+			{ id: 1000, definition: { file: { path: '/def.ts' } } },
+			{ id: 1001, definition: { file: { path: '/def.ts' } } },
+		]);
 	});
 
 	it('S3 locks raw() in columns with an explicit alias', async () => {

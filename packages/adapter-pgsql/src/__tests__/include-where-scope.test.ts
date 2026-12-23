@@ -10,6 +10,7 @@ import {
 	literal,
 	plan as nativePlan,
 	op,
+	outerRef,
 	POSTGRESQL_CAPABILITIES,
 	type PredicateExpressionRef,
 	param,
@@ -28,7 +29,7 @@ import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
  * the joined range before SQL emission folds it into the root WHERE.
  */
 
-import type { PlanReport } from '@dbsp/types';
+import type { PlanReport, WhereIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { normalizeSQL } from '../ast-helpers.js';
 
@@ -386,6 +387,281 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				/^WHERE qualifier 'users' is ambiguous between 'author', 'reviewer'\.$/,
 			);
 		}
+	});
+
+	describe('an include key keeps its include when a generated alias equals it (#1593)', () => {
+		const db = schema({
+			files: { id: { type: 'integer', primaryKey: true }, path: 'string' },
+			definitions: {
+				id: { type: 'integer', primaryKey: true },
+				fileId: ref('files', { as: 'file', inverse: 'definitions' }),
+			},
+			uses: {
+				id: { type: 'integer', primaryKey: true },
+				defId: ref('definitions', { as: 'definition', inverse: 'uses' }),
+				fileId: ref('files', { as: 'file', inverse: 'uses' }),
+				altFileId: ref('files', { as: 'file_1', inverse: 'altUses' }),
+			},
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgCompileOnlyAdapter({ model: db.model }),
+		});
+		type Where = WhereIntent;
+		const id = { type: 'fields', fields: ['id'] } as const;
+		// The nested file takes the alias `file`, so the root `file` becomes `file_1`
+		// and the root `file_1` becomes `file_1_1`.
+		const read = (wheres: { nested?: Where; file?: Where; file1?: Where }) => {
+			const { sql, params } = orm
+				.select('uses')
+				.columns(['id'])
+				.include('definition', {
+					join: 'left',
+					select: id,
+					include: [
+						{
+							relation: 'file',
+							join: 'left',
+							select: id,
+							...(wheres.nested && { where: wheres.nested }),
+						},
+					],
+				})
+				.include('file', {
+					join: 'left',
+					select: id,
+					...(wheres.file && { where: wheres.file }),
+				})
+				.include('file_1', {
+					join: 'left',
+					select: id,
+					...(wheres.file1 && { where: wheres.file1 }),
+				})
+				.dump();
+			return { sql, params };
+		};
+		const joined =
+			'SELECT uses.id, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, file.id AS "definition.file.id", file.id AS "__dbsp_presence_definition.file", file_1.id AS "file.id", file_1.id AS __dbsp_presence_file, file_1_1.id AS "file_1.id", file_1_1.id AS __dbsp_presence_file_1 FROM uses LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS file ON definition."fileId" = file.id LEFT JOIN files AS file_1 ON uses."fileId" = file_1.id LEFT JOIN files AS file_1_1 ON uses."altFileId" = file_1_1.id';
+
+		it.each([
+			[
+				'its own key',
+				{ file: eq('file.path', 'a') },
+				'file_1.path = $1',
+				['a'],
+			],
+			[
+				'its own key in an expression',
+				{ file: op('=', exprRef('file.path'), param('a')) },
+				'file_1.path = $1',
+				['a'],
+			],
+			[
+				'its own key in a function',
+				{ file: fn('lower', exprRef('file.path')).eq('a') },
+				'lower(file_1.path) = $1',
+				['a'],
+			],
+			[
+				'its own key in a CASE',
+				{
+					file: op(
+						'=',
+						caseWhen(eq('file.path', 'a'), literal('y')).else(literal('n')),
+						literal('y'),
+					),
+				},
+				"CASE WHEN file_1.path = $1 THEN 'y' ELSE 'n' END = 'y'",
+				['a'],
+			],
+			[
+				'its own key, equal to the alias of another include',
+				{ file1: eq('file_1.path', 'a') },
+				'file_1_1.path = $1',
+				['a'],
+			],
+			[
+				'a sibling key',
+				{ file1: eq('file.path', 'a') },
+				'file_1.path = $1',
+				['a'],
+			],
+			[
+				'a sibling key on the right',
+				{ file1: eq('id', exprRef('file.id')) },
+				'file_1_1.id = file_1.id',
+				[],
+			],
+			[
+				'its own key when nested',
+				{ nested: eq('file.path', 'a') },
+				'file.path = $1',
+				['a'],
+			],
+			[
+				'the key of an enclosing level when nested',
+				{ nested: eq('file_1.path', 'a') },
+				'file_1_1.path = $1',
+				['a'],
+			],
+		] as const)('resolves %s', (_name, wheres, filter, params) => {
+			expect(read(wheres as Parameters<typeof read>[0])).toEqual({
+				sql: `${joined} WHERE ${filter}`,
+				params,
+			});
+		});
+
+		describe('an include written with its table name', () => {
+			// `nested` names the relation from definitions to files.
+			const ormWith = (nested: string) => {
+				const tables = schema({
+					files: { id: { type: 'integer', primaryKey: true }, path: 'string' },
+					definitions: {
+						id: { type: 'integer', primaryKey: true },
+						fileId: ref('files', { as: nested, inverse: 'definitions' }),
+					},
+					uses: {
+						id: { type: 'integer', primaryKey: true },
+						defId: ref('definitions', { as: 'definition', inverse: 'uses' }),
+						fileId: ref('files', { as: 'file', inverse: 'uses' }),
+					},
+				});
+				return createOrm({
+					schema: tables,
+					adapter: createPgCompileOnlyAdapter({ model: tables.model }),
+				});
+			};
+
+			it.each([
+				['its key, taken as an alias by a nested include', 'files', 'file'],
+				[
+					'its relation, taken as an alias by a nested include',
+					'file',
+					'file_1',
+				],
+			])('resolves %s', (_name, nested, alias) => {
+				const { sql, params } = ormWith(nested)
+					.select('uses')
+					.columns(['id'])
+					.include('definition', {
+						join: 'left',
+						select: id,
+						include: [{ relation: nested, join: 'left', select: id }],
+					})
+					.include('files' as 'file', {
+						join: 'left',
+						select: id,
+						where: eq(`${nested}.path`, 'a'),
+					})
+					.dump();
+				expect({ sql, params }).toEqual({
+					sql: `SELECT uses.id, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, ${nested}.id AS "definition.${nested}.id", ${nested}.id AS "__dbsp_presence_definition.${nested}", ${alias}.id AS "files.id", ${alias}.id AS __dbsp_presence_files FROM uses LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS ${nested} ON definition."fileId" = ${nested}.id LEFT JOIN files AS ${alias} ON uses."fileId" = ${alias}.id WHERE ${alias}.path = $1`,
+					params: ['a'],
+				});
+			});
+
+			it('leaves the table name to a nested include that reads the same table', () => {
+				const { sql, params } = ormWith('file')
+					.select('uses')
+					.columns(['id'])
+					.include('files' as 'file', { join: 'left', select: id })
+					.include('definition', {
+						join: 'left',
+						select: id,
+						include: [
+							{
+								relation: 'file',
+								join: 'left',
+								select: id,
+								where: eq('files.path', 'a'),
+							},
+						],
+					})
+					.dump();
+				expect({ sql, params }).toEqual({
+					sql: 'SELECT uses.id, file.id AS "files.id", file.id AS __dbsp_presence_files, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, file_1.id AS "definition.file.id", file_1.id AS "__dbsp_presence_definition.file" FROM uses LEFT JOIN files AS file ON uses."fileId" = file.id LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS file_1 ON definition."fileId" = file_1.id WHERE file_1.path = $1',
+					params: ['a'],
+				});
+			});
+		});
+
+		it('refuses a sibling key in outerRef()', () => {
+			expect(() => read({ file1: eq('id', outerRef('file.id')) })).toThrow(
+				"outerRef qualifier 'file' is not visible in an enclosing query.",
+			);
+		});
+
+		it('resolves the nested include of a repeated relation', () => {
+			const { sql, params } = employeeOrm
+				.select('users')
+				.columns(['id'])
+				.include('manager', {
+					join: 'left',
+					select: id,
+					include: [
+						{
+							relation: 'manager',
+							join: 'left',
+							select: id,
+							where: eq('manager.id', 5),
+						},
+					],
+				})
+				.dump();
+			expect({ sql, params }).toEqual({
+				sql: 'SELECT users.id, manager.id AS "manager.id", manager.id AS __dbsp_presence_manager, manager_1.id AS "manager.manager.id", manager_1.id AS "__dbsp_presence_manager.manager" FROM users LEFT JOIN users AS manager ON users."managerId" = manager.id LEFT JOIN users AS manager_1 ON manager."managerId" = manager_1.id WHERE manager_1.id = $1',
+				params: [5],
+			});
+		});
+
+		it('keeps the root ahead of an include with the key of its table', () => {
+			const tree = schema({
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					managerId: ref('employees', {
+						nullable: true,
+						roles: { parent: 'employees', children: 'reports' },
+					}),
+				},
+			});
+			const { sql, params } = createOrm({
+				schema: tree,
+				adapter: createPgCompileOnlyAdapter({ model: tree.model }),
+			})
+				.select('employees')
+				.columns(['id'])
+				.include('employees', {
+					join: 'left',
+					select: id,
+					where: eq('employees.id', exprRef('id')),
+				})
+				.dump();
+			expect({ sql, params }).toEqual({
+				sql: 'SELECT employees.id, employees_1.id AS "employees.id", employees_1.id AS __dbsp_presence_employees FROM employees LEFT JOIN employees AS employees_1 ON employees."managerId" = employees_1.id WHERE employees.id = employees_1.id',
+				params: [],
+			});
+		});
+
+		it('still accepts a generated alias that no include declares', () => {
+			const { sql, params } = orm
+				.select('uses')
+				.columns(['id'])
+				.include('definition', {
+					join: 'left',
+					select: id,
+					include: [{ relation: 'file', join: 'left', select: id }],
+				})
+				.include('file', {
+					join: 'left',
+					select: id,
+					where: eq('file_1.path', 'a'),
+				})
+				.dump();
+			expect({ sql, params }).toEqual({
+				sql: 'SELECT uses.id, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, file.id AS "definition.file.id", file.id AS "__dbsp_presence_definition.file", file_1.id AS "file.id", file_1.id AS __dbsp_presence_file FROM uses LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS file ON definition."fileId" = file.id LEFT JOIN files AS file_1 ON uses."fileId" = file_1.id WHERE file_1.path = $1',
+				params: ['a'],
+			});
+		});
 	});
 
 	it('names include WHERE for invalid direct and nested predicate arguments', () => {

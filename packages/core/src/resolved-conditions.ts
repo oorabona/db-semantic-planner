@@ -465,6 +465,8 @@ export function resolveConditionContext(
 		readonly firstJoinByQualifier?: ReadonlyMap<string, number>;
 		readonly intentIndex?: number;
 		readonly include?: boolean;
+		/** The range each name declares in an include predicate, whatever alias that range got. */
+		readonly includeNames?: ReadonlyMap<string, ResolvedRange>;
 		readonly aliasState?: { count: number };
 		readonly outerQualifiers?: readonly ReadonlyMap<string, ResolvedRange>[];
 		readonly label?: string;
@@ -723,6 +725,10 @@ export function resolveConditionContext(
 		const exact =
 			(rule === 'legacy'
 				? writtenQualifiers.get(scope)?.get(qualifier)
+				: undefined) ??
+			// A generated alias may equal the key of another include.
+			(!outer && scope === visible
+				? mode?.includeNames?.get(qualifier)
 				: undefined) ??
 			scope.find((r) => r.alias === qualifier) ??
 			(rule === 'alias-first'
