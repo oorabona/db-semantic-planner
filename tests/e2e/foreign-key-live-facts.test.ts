@@ -1078,6 +1078,25 @@ describe('SQL rendered for a live foreign key', { concurrent: false }, () => {
 		]);
 	});
 
+	it('keeps the timing of a changed foreign key it cannot restore', async () => {
+		const prepared = await handWritten([
+			{
+				name: 'manual_fk',
+				clause: `${COMPOSITE} MATCH FULL DEFERRABLE INITIALLY IMMEDIATE`,
+			},
+		]);
+		const diff = await compared(
+			prepared,
+			redeclare('manual_fk', { onDelete: 'CASCADE' }),
+		);
+		await runAll(prepared, up(diff));
+		expect(
+			(await definitions(prepared)).map(({ definition }) => definition),
+		).toEqual([
+			`FOREIGN KEY (parent_id, other_id) REFERENCES ${prepared.schema}.fk_parent(a, b) ON DELETE CASCADE DEFERRABLE`,
+		]);
+	});
+
 	it('validates a foreign key whose name needs quoting', async () => {
 		const prepared = await handWritten([
 			{ name: QUOTED, clause: `${TO_PARENT} NOT VALID` },

@@ -1075,14 +1075,14 @@ function restoreForeignKeySQL(
 	schemaName: string | undefined,
 ): string | undefined {
 	if (live.restore === undefined) return undefined;
-	const { notValid, notEnforced, deferrable, initiallyDeferred } = live.restore;
+	const { notValid, notEnforced, initiallyDeferred } = live.restore;
 	return generateAddFKSQL(
 		change.table,
 		{ ...fk, notValid, deferred: initiallyDeferred },
 		schemaName,
 		{
 			constraintName: quoteCatalogIdentifier(live.name),
-			deferrableImmediate: deferrable && !initiallyDeferred,
+			deferrableImmediate: live.deferrableImmediate,
 			notEnforced,
 		},
 	);
@@ -1124,8 +1124,7 @@ function upAlterForeignKey(
 	const add = generateAddFKSQL(change.table, fk, schemaName, {
 		...(live === undefined ? {} : { constraintName }),
 		// A declaration cannot state this timing, so it is kept.
-		deferrableImmediate:
-			live?.restore?.deferrable === true && !live.restore.initiallyDeferred,
+		deferrableImmediate: live?.deferrableImmediate === true,
 	});
 	return `${drop}\n${add}`;
 }

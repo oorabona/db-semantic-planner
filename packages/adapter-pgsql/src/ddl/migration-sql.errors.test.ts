@@ -1349,7 +1349,7 @@ describe('foreign-key names read from the catalogue', () => {
 							columns: ['parent_id'],
 							references: { table: 'parent', columns: ['id'] },
 						},
-						live: { name, period: false },
+						live: { name, period: false, deferrableImmediate: false },
 					},
 				},
 			]);

@@ -208,11 +208,12 @@ export interface LiveForeignKeyState {
 	/** The constraint name in the catalogue. */
 	readonly name: string;
 	readonly period: boolean;
+	/** `DEFERRABLE INITIALLY IMMEDIATE`, which a declaration cannot state. */
+	readonly deferrableImmediate: boolean;
 	/** What the IR does not state and rendering restores; absent when dbsp cannot restore the constraint. */
 	readonly restore?: {
 		readonly notValid: boolean;
 		readonly notEnforced: boolean;
-		readonly deferrable: boolean;
 		readonly initiallyDeferred: boolean;
 	};
 }
@@ -1687,12 +1688,13 @@ function liveForeignKeyState(
 	return {
 		name,
 		period: facts?.period === true,
+		deferrableImmediate:
+			facts?.deferrable === true && facts.initiallyDeferred === false,
 		...(restorable
 			? {
 					restore: {
 						notValid: facts.notValid,
 						notEnforced: facts.notEnforced,
-						deferrable: facts.deferrable,
 						initiallyDeferred: facts.initiallyDeferred,
 					},
 				}

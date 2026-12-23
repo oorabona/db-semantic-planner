@@ -362,15 +362,14 @@ export function assertPgExportedForeignKeyNames(
 function availableCatalogueForeignKeyNames(
 	table: TableIR,
 	physicalTable: string,
-	claimed: readonly string[],
+	isClaimed: (constraint: string) => boolean,
 	name: (value: string) => string,
 ): ReadonlySet<ForeignKeyIR> {
 	const derived = (fk: ForeignKeyIR) =>
 		pgForeignKeyName(physicalTable, fk.columns.map(name));
-	const taken = new Set([
-		...claimed,
-		...(table.checkConstraints ?? []).map((check) => name(check.name)),
-	]);
+	const taken = new Set(
+		(table.checkConstraints ?? []).map((check) => name(check.name)),
+	);
 	const kept = new Map<ForeignKeyIR, string>();
 	for (const fk of table.foreignKeys) {
 		const recorded = readForeignKeyName(fk);
@@ -381,7 +380,7 @@ function availableCatalogueForeignKeyNames(
 	for (let changed = true; changed; ) {
 		changed = false;
 		for (const [fk, recorded] of kept) {
-			if (!taken.has(recorded)) continue;
+			if (!taken.has(recorded) && !isClaimed(recorded)) continue;
 			kept.delete(fk);
 			taken.add(derived(fk));
 			changed = true;
@@ -570,13 +569,8 @@ export function createPgPhysicalModel(
 			? availableCatalogueForeignKeyNames(
 					table,
 					physicalTable,
-					claims.values.flatMap((claim) =>
-						claim.namespace === 'constraint' &&
-						claim.schema === tableSchema &&
-						claim.table === physicalTable
-							? [claim.physicalName]
-							: [],
-					),
+					(constraint) =>
+						claims.has('constraint', tableSchema, physicalTable, constraint),
 					name,
 				)
 			: undefined;
@@ -1316,9 +1310,26 @@ function entry(
 			};
 }
 
+function claimKey(
+	namespace: PgPhysicalNamespace,
+	schema: string,
+	table: string | undefined,
+	physicalName: string,
+): string {
+	return `${namespace}\u0000${schema}\u0000${table ?? ''}\u0000${physicalName}`;
+}
+
 class ClaimCollector {
 	readonly values: PgPhysicalNameClaim[] = [];
 	#seen = new Map<string, PgPhysicalNameClaim>();
+	has(
+		namespace: PgPhysicalNamespace,
+		schema: string,
+		table: string | undefined,
+		physicalName: string,
+	): boolean {
+		return this.#seen.has(claimKey(namespace, schema, table, physicalName));
+	}
 	add(
 		namespace: PgPhysicalNamespace,
 		schema: string,
@@ -1333,7 +1344,7 @@ class ClaimCollector {
 			physicalName,
 			logicalOrigin,
 		});
-		const key = `${namespace}\u0000${schema}\u0000${table ?? ''}\u0000${physicalName}`;
+		const key = claimKey(namespace, schema, table, physicalName);
 		const first = this.#seen.get(key);
 		if (first)
 			throw new PgPhysicalNameCollisionError({

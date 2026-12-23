@@ -443,6 +443,12 @@ function observedForeignKeyView(
 	facts: readonly LiveForeignKeyFact[],
 	schema: string | undefined,
 ): ModelIR {
+	const factsByTable = new Map<string, LiveForeignKeyFact[]>();
+	for (const fact of facts) {
+		const group = factsByTable.get(fact.table) ?? [];
+		group.push(fact);
+		factsByTable.set(fact.table, group);
+	}
 	const tables = new Map(observed.tables);
 	for (const [key, table] of tables) {
 		const target = declared.tables.get(key);
@@ -452,7 +458,7 @@ function observedForeignKeyView(
 			foreignKeys: observedForeignKeys(
 				target,
 				table,
-				facts.filter((fact) => fact.table === table.name),
+				factsByTable.get(table.name) ?? [],
 				schema,
 			),
 		});
