@@ -495,31 +495,34 @@ describe('mutation enumerable own keys contract', () => {
 			exactRefusal(() => built.dump(options), message);
 		});
 		it(`inspects ${operation} enumerable own keys once per public compilation`, () => {
-			let scans = 0;
-			const row = new Proxy(
-				{ id: 1, a: 2 },
-				{
-					ownKeys(target) {
-						scans++;
-						return Reflect.ownKeys(target);
-					},
-				},
+			const scans = [0, 0];
+			const rows = scans.map(
+				(_, index) =>
+					new Proxy(
+						{ id: index, a: 2 },
+						{
+							ownKeys(target) {
+								scans[index]!++;
+								return Reflect.ownKeys(target);
+							},
+						},
+					),
 			);
 			const built =
 				operation === 'insert'
-					? orm.insert('t').values([row])
-					: orm.upsert('t').values([row]).onConflict(['id']).doNothing();
-			expect(scans).toBe(1);
-			const expected = `INSERT INTO t (id, a) VALUES ($1, $2)${operation === 'upsert' ? ' ON CONFLICT (id) DO NOTHING' : ''}`;
-			// A direct compilation reads the caller's row once; the builder holds
-			// its own copy, so its dump() does not read the caller's row again.
+					? orm.insert('t').values(rows)
+					: orm.upsert('t').values(rows).onConflict(['id']).doNothing();
+			expect(scans).toEqual([1, 1]);
+			const expected = `INSERT INTO t (id, a) VALUES ($1, $2), ($3, $4)${operation === 'upsert' ? ' ON CONFLICT (id) DO NOTHING' : ''}`;
+			// A direct compilation reads each caller row once; the builder holds its
+			// own copies, so its dump() does not read the caller's rows again.
 			for (const [run, reads] of [
-				[() => (operation === 'insert' ? insert([row]) : upsert([row])), 1],
+				[() => (operation === 'insert' ? insert(rows) : upsert(rows)), 1],
 				[() => built.dump(), 0],
 			] as const) {
-				scans = 0;
+				scans.fill(0);
 				expect(run().sql).toBe(expected);
-				expect(scans).toBe(reads);
+				expect(scans).toEqual([reads, reads]);
 			}
 		});
 	}

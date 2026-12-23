@@ -18,7 +18,7 @@ describe('inspectMutationRows', () => {
 		});
 		expect(Object.hasOwn(rows[1]!, 'b')).toBe(false);
 	});
-	it('refuses a missing first row instead of reading it as an empty one', () => {
+	it('refuses an undefined first row instead of reading it as an empty one', () => {
 		const rows = [undefined, { a: 1 }] as unknown as Record<string, unknown>[];
 		expect(() => inspectMutationRows(rows, { operation: 'insert' })).toThrow(
 			TypeError,
