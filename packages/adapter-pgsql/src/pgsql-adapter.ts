@@ -3614,9 +3614,11 @@ function runtimeBindingCteNode(
 	const arrayTypes = new Map<number, ReturnedArrayCell>();
 	let nextParam = parameterOffset + 1;
 	const valuesLists: Node[] = binding.rows.map((row) => {
-		const jsonNulls = issuedValueMark(row, NQL_BINDING_JSON_NULLS) as
-			| ReadonlyMap<string, string>
-			| undefined;
+		const jsonNulls = hasProducer
+			? (issuedValueMark(row, NQL_BINDING_JSON_NULLS) as
+					| ReadonlyMap<string, string>
+					| undefined)
+			: undefined;
 		return {
 			List: {
 				items: binding.columns.map((column, columnIndex) => {

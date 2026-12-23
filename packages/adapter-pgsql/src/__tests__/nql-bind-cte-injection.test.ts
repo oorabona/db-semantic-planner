@@ -23,7 +23,11 @@ import type {
 	UpsertIntent,
 	WhereIntent,
 } from '@dbsp/types';
-import { issueValue, PARAM_INTENT_IDENTITY } from '@dbsp/types/internal';
+import {
+	issueValue,
+	NQL_BINDING_JSON_NULLS,
+	PARAM_INTENT_IDENTITY,
+} from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import {
 	createPgCompileOnlyAdapter,
@@ -1369,7 +1373,16 @@ describe('NQL bind CTE identifier injection defense', () => {
 						columns: ['jb', 'j'],
 						rows: [
 							{ jb: [], j: [1, 2] },
-							{ jb: 'a', j: { a: [1] } },
+							// A returned row keeps its private evidence when a caller edits
+							// it; only the caller's cells count here.
+							issueValue(
+								{ jb: 'a', j: { a: [1] } },
+								NQL_BINDING_JSON_NULLS,
+								new Map([
+									['jb', 'null'],
+									['j', 'null'],
+								]),
+							),
 							{ jb: 5, j: null },
 						],
 						decodedJsonColumns: { jb: 'json', j: 'json' },
