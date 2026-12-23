@@ -325,7 +325,7 @@ export TESTCONTAINERS_RYUK_DISABLED=true
 
 ### Coverage check
 
-The `e2e` CI job merges the coverage of the E2E suite and of the unit tests of the four API packages, the CLI and the MCP server for `types`, `nql`, `core` and `adapter-pgsql`, and prints one row per package in the job summary. Code that only a child process or the GUI and docs tests execute counts as uncovered. The job fails when a package's line or branch fraction is below `.github/coverage/monocart-baseline.json` on `main`. Add tests for the lines your change leaves uncovered: `coverage-report.json` in the job's `coverage-measured` artifact lists them per source.
+The `e2e` CI job merges the coverage of the E2E suite and of the unit tests of the four API packages, the CLI and the MCP server for `types`, `nql`, `core` and `adapter-pgsql`, and prints one row per package in the job summary. Code that only a child process, a module loaded through `tsx`, or the GUI and docs tests execute counts as uncovered. The job fails when a package's line or branch fraction is below `.github/coverage/monocart-baseline.json` on `main`. Add tests for the lines your change leaves uncovered: `coverage-report.json` in the job's `coverage-measured` artifact lists them per source.
 
 To raise the baseline, copy `measured.json` from the same artifact over that file. If two runs of the same code disagree, a test depends on timing: cover that line with a deterministic test first. A pull request that lowers it fails; a maintainer who accepts a loss, for example after deleting well-covered code, commits the new counts and merges past the check.
 

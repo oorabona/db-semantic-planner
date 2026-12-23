@@ -16,7 +16,7 @@ minimumReleaseAgeExclude:
   - '@dbsp/*'
   # Advisory fix, younger than the age limit.
   - hono@4.13.26
-  - '@oorabona/vitest-monocart-coverage@4.0.0'
+  - '@oorabona/vitest-monocart-coverage@4.0.2'
 # Which dependency build scripts may run. A name absent from this map is
 # undecided, and pnpm reports it on every install until someone decides.
 #
@@ -80,7 +80,7 @@ catalog:
   '@types/react': ^19.2.17
   '@types/react-dom': ^19.2.3
   '@vitejs/plugin-react': ^6.0.3
-  '@oorabona/vitest-monocart-coverage': ^4.0.0
+  '@oorabona/vitest-monocart-coverage': ^4.0.2
   '@vitest/coverage-v8': ^5.1.1
   better-sqlite3: ^12.6.0
   chevrotain: ^13.2.0
