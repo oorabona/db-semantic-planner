@@ -232,6 +232,41 @@ export function decodedJsonKind(
 	return undefined;
 }
 
+/** The columns of a returned binding row whose null is a JSON null. */
+export const NQL_BINDING_JSON_NULLS = Symbol.for(
+	'dbsp:brand:nql-binding-json-nulls:v1',
+);
+
+const JSON_NULL_CELL = Symbol('json null');
+
+/**
+ * Wrap the parser of a json/jsonb field. pg parses only a cell that is not
+ * SQL NULL, so a JSON null is known here and nowhere after.
+ */
+export function markJsonNullCells(
+	parser: (text: string) => unknown,
+): (text: string) => unknown {
+	return (text) => {
+		const value = parser(text);
+		return value === null && text.trim() === 'null' ? JSON_NULL_CELL : value;
+	};
+}
+
+/** Give marked cells back as null and return their columns. */
+export function takeJsonNullCells(
+	row: unknown[],
+	slots: readonly { readonly key: string }[],
+): ReadonlySet<string> | undefined {
+	let columns: Set<string> | undefined;
+	for (const [index, { key }] of slots.entries()) {
+		if (row[index] !== JSON_NULL_CELL) continue;
+		row[index] = null;
+		columns ??= new Set();
+		columns.add(key);
+	}
+	return columns;
+}
+
 const jsonTexts = (value: unknown): unknown =>
 	Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype
 		? value.map((item) =>
@@ -257,12 +292,16 @@ const jsonTexts = (value: unknown): unknown =>
  * reports no result metadata) the cast type decides, and it cannot tell a
  * domain over json from another type: there a returned array of such a domain
  * still travels as a PostgreSQL array.
+ *
+ * `jsonNull` says that the null in a json/jsonb cell was a JSON null.
  */
 export function rebindReturnedCell(
 	decoded: 'json' | 'jsonArray' | undefined | 'unreported',
 	pgType: string | undefined,
 	value: unknown,
+	jsonNull = false,
 ): unknown {
+	if (value === null && jsonNull) return 'null';
 	if (value === null || value === undefined) return value;
 	if (decoded !== 'unreported') {
 		if (decoded === 'json') return JSON.stringify(value);

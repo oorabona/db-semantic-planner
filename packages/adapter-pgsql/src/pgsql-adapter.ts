@@ -214,11 +214,15 @@ import {
 	introspectWithExecutor as introspectDb,
 } from './introspection.js';
 import {
+	decodedJsonKind,
 	encodeReturnedArrayEvidence,
+	markJsonNullCells,
+	NQL_BINDING_JSON_NULLS,
 	nqlArrayTypeCatalog,
 	type ReturnedArrayCell,
 	type ReturnedArrayEvidence,
 	rebindReturnedCell,
+	takeJsonNullCells,
 	verifyReturnedArray,
 } from './json-array-cells.js';
 import {
@@ -779,6 +783,8 @@ type StatementExecutionOptions = {
 	readonly rawSqlStatement?: boolean;
 	readonly arrayInput?: ArrayInputCheck;
 	readonly nqlArrayCapture?: NqlArrayCapture;
+	/** Tell a JSON null from SQL NULL in the rows of a consumed NQL binding. */
+	readonly markJsonNulls?: boolean;
 };
 
 type ClientTransactionSuccessAction = 'commit' | 'rollback';
@@ -3609,6 +3615,9 @@ function runtimeBindingCteNode(
 	const valuesLists: Node[] = binding.rows.map((row) => ({
 		List: {
 			items: binding.columns.map((column, columnIndex) => {
+				const jsonNulls = issuedValueMark(row, NQL_BINDING_JSON_NULLS) as
+					| ReadonlySet<string>
+					| undefined;
 				const pgType = rowTypes[columnIndex];
 				const value = row[column];
 				if (
@@ -3652,6 +3661,7 @@ function runtimeBindingCteNode(
 							: undefined,
 					pgType,
 					value,
+					jsonNulls?.has(column),
 				);
 				parameters.push(rebound);
 				const paramRef = createParamRef(nextParam++);
@@ -6221,6 +6231,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				positional: true,
 				...(arrayInput !== undefined && { arrayInput }),
 				...(nqlArrayCapture !== undefined && { nqlArrayCapture }),
+				...(producer !== undefined && { markJsonNulls: true }),
 				...(cursorSlots !== undefined
 					? {
 							textResults: requiresTextResultFormat(projection)
@@ -6333,7 +6344,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				? []
 				: result.rows.map((row, index) => {
 						if (cursorSlots === undefined) {
+							const jsonNulls =
+								producer === undefined
+									? undefined
+									: takeJsonNullCells(row, slots);
 							const data = materializeExecutedResultRow(row, slots);
+							if (jsonNulls !== undefined)
+								issueValue(data, NQL_BINDING_JSON_NULLS, jsonNulls);
 							if (arraySlots !== undefined && arrayRows !== undefined) {
 								const cells = new Map<string, ReturnedArrayCell>();
 								for (const [
@@ -9407,6 +9424,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				options.textResults ?? false,
 				options.arrayInput,
 				options.nqlArrayCapture,
+				options.markJsonNulls,
 			);
 			if (client) {
 				const session = transactionSessions.get(client);
@@ -9580,6 +9598,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		textResults: ResultDecodingMode = false,
 		arrayInput?: ArrayInputCheck,
 		nqlArrayCapture?: NqlArrayCapture,
+		markJsonNulls = false,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],
@@ -9654,7 +9673,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								cursorParsers.push(parse);
 								return (value: string) => value;
 							}
-							return format === 'binary' ? parse : parser;
+							if (format === 'binary') return parse;
+							return markJsonNulls && decodedJsonKind(oid) === 'json'
+								? markJsonNullCells(parser)
+								: parser;
 						},
 					};
 				}
