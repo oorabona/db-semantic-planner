@@ -14,8 +14,8 @@
  * logger sink (see {@link Logger.warn}) — it only drives the suppression
  * decision inside `emitWarning`.
  *
- * - `'dx'`: developer-experience warnings; none is emitted today.
- *   Suppressible via `DBSP_SUPPRESS_DX_WARNINGS` and per-instance `suppressDxWarnings`.
+ * - `'dx'`: developer-experience warnings. dbsp emits none itself.
+ *   Suppressible via `DBSP_SUPPRESS_DX_WARNINGS`.
  * - `'runtime'`: operational warnings (e.g. raw SQL usage). Suppressible via
  *   its own gate (e.g. `NODE_ENV`) plus the global logger, but NOT via
  *   `DBSP_SUPPRESS_DX_WARNINGS` or per-instance `suppressDxWarnings`.
@@ -137,9 +137,8 @@ export function resetLogger(): void {
  */
 export interface EmitWarningOptions {
 	/**
-	 * Categories to suppress for this call site — e.g. an ORM instance's
-	 * `suppressDxWarnings` option (passing `['dx']`). Union'd with the env gate: a warning is
-	 * suppressed if EITHER applies.
+	 * Categories to suppress for this call site. Union'd with the env gate: a
+	 * warning is suppressed if EITHER applies.
 	 */
 	readonly suppress?: readonly WarningCategory[];
 }

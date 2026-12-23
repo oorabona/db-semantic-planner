@@ -3166,7 +3166,10 @@ describe('a column named like a member of the table reference (#1703, #1707)', (
 			read('employees', eq(employees.department[name], 'x')),
 			read(
 				'departments',
-				some(departments.staff, (e: Any) => eq(e[name], 'x')),
+				some(departments.staff, (e: Any) => {
+					expect(Object.keys(e)).toContain(name);
+					return eq(e[name], 'x');
+				}),
 			),
 		]).toStrictEqual([
 			[

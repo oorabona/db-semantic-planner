@@ -510,7 +510,7 @@ const users = await orm.select('users')
 
 ### Silencing Warnings
 
-A `raw()` expression emits a warning on each compile outside production (`NODE_ENV=production`). The `suppressDxWarnings` option and the `DBSP_SUPPRESS_DX_WARNINGS` variable are accepted but silence nothing: dbsp emits no warning they apply to.
+A `raw()` expression emits a warning on each compile outside production (`NODE_ENV=production`). The `suppressDxWarnings` option has no effect. The `DBSP_SUPPRESS_DX_WARNINGS` variable silences none of dbsp's own warnings.
 
 Replace the logger to silence or redirect every warning routed through the dbsp logger. (A few internal unsupported-feature diagnostics call `console.warn` directly and are not affected.)
 

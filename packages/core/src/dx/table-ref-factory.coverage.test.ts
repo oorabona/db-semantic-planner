@@ -658,9 +658,12 @@ describe('table-ref-factory coverage', () => {
 				[...NAMES].sort(),
 			);
 			expect(new Set(keys).size).toBe(keys.length);
+			expect(
+				Object.getOwnPropertyDescriptor(read(), '_type')?.value?.[COLUMN_META],
+			).toBe('_type');
 		});
 
-		it('keeps the members of the ref when no column has their name', () => {
+		it('keeps the members of the ref when no column or relation has their name', () => {
 			const table = db.tables.employees;
 			expect(table.toString).toBe(Object.prototype.toString);
 			expect(table.missing).toBeUndefined();
@@ -678,6 +681,7 @@ describe('table-ref-factory coverage', () => {
 					kinds: { id },
 					valueOf: { id },
 					constructor: { id },
+					people: { id },
 					sites: {
 						id,
 						toString_id: ref('users'),
@@ -685,6 +689,8 @@ describe('table-ref-factory coverage', () => {
 						valueId: 'integer',
 						firstId: 'integer',
 						secondId: 'integer',
+						ownerId: 'integer',
+						guardId: 'integer',
 					},
 					hasOwnProperty: { id, siteId: ref('sites') },
 					crews: { id, siteId: ref('sites', { as: 'site' }) },
@@ -695,6 +701,8 @@ describe('table-ref-factory coverage', () => {
 							['valueOf', 'valueId', 'value'],
 							['constructor', 'firstId', 'first'],
 							['constructor', 'secondId', 'second'],
+							['people', 'ownerId', 'owner'],
+							['people', 'guardId', 'guard'],
 						].map(([table, column, as]) =>
 							ref(table, {
 								name: `${as}_fk`,
@@ -714,7 +722,8 @@ describe('table-ref-factory coverage', () => {
 				],
 			];
 			const read = (parent, name) => [
-				parent[name]?.[RELATION_META]?.target,
+				parent[name]?.[BRAND],
+				parent[name]?.[RELATION_META],
 				parent[name]?.[RELATION_PATH],
 			];
 
@@ -724,10 +733,14 @@ describe('table-ref-factory coverage', () => {
 						read(tables.sites, name),
 					),
 				).toStrictEqual([
-					['users', ['toString']],
-					['kinds', ['_type']],
-					['valueOf', ['value']],
-					['hasOwnProperty', ['hasOwnProperty']],
+					['RelationRef', { target: 'users', type: 'belongsTo' }, ['toString']],
+					['RelationRef', { target: 'kinds', type: 'belongsTo' }, ['_type']],
+					['RelationRef', { target: 'valueOf', type: 'belongsTo' }, ['value']],
+					[
+						'RelationRef',
+						{ target: 'hasOwnProperty', type: 'hasMany' },
+						['hasOwnProperty'],
+					],
 				]);
 			});
 
@@ -739,10 +752,26 @@ describe('table-ref-factory coverage', () => {
 							read(tables.crews.site, name),
 						),
 					).toStrictEqual([
-						['users', ['site', 'toString']],
-						['kinds', ['site', '_type']],
-						['valueOf', ['site', 'value']],
-						['hasOwnProperty', ['site', 'hasOwnProperty']],
+						[
+							'RelationRef',
+							{ target: 'users', type: 'belongsTo' },
+							['site', 'toString'],
+						],
+						[
+							'RelationRef',
+							{ target: 'kinds', type: 'belongsTo' },
+							['site', '_type'],
+						],
+						[
+							'RelationRef',
+							{ target: 'valueOf', type: 'belongsTo' },
+							['site', 'value'],
+						],
+						[
+							'RelationRef',
+							{ target: 'hasOwnProperty', type: 'hasMany' },
+							['site', 'hasOwnProperty'],
+						],
 					]);
 				},
 			);
@@ -753,11 +782,20 @@ describe('table-ref-factory coverage', () => {
 						read(sites.tables.crews.site, name),
 					),
 				).toStrictEqual([
-					['constructor', ['site', 'first']],
-					['constructor', ['site', 'second']],
+					[
+						'RelationRef',
+						{ target: 'constructor', type: 'belongsTo' },
+						['site', 'first'],
+					],
+					[
+						'RelationRef',
+						{ target: 'constructor', type: 'belongsTo' },
+						['site', 'second'],
+					],
 				]);
 				expect(sites.tables.sites.constructor).toBe(Object);
 				expect(sites.tables.crews.site.constructor).toBe(Object);
+				expect(sites.tables.crews.site.people).toBeUndefined();
 			});
 
 			it('keeps the members after a relation when nothing has their name', () => {

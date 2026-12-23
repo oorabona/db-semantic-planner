@@ -431,10 +431,18 @@ describe('declared relations on table maps', () => {
 				orm.tables.users.authored,
 				db.tables.users.authored,
 			]) {
-				void relation._type.as('alias');
+				const relationAlias = relation._type.as('alias');
+				expectTypeOf<(typeof relationAlias)['_type']>().toEqualTypeOf<string>();
+				expectTypeOf<
+					(typeof relationAlias)[typeof COLUMN_META]
+				>().toEqualTypeOf<'_type'>();
 				void eq(relation._type, 'x');
 				void some(relation, (row) => {
-					void row._type.as('alias');
+					const rowAlias = row._type.as('alias');
+					expectTypeOf<(typeof rowAlias)['_type']>().toEqualTypeOf<string>();
+					expectTypeOf<
+						(typeof rowAlias)[typeof COLUMN_META]
+					>().toEqualTypeOf<'_type'>();
 					return eq(row._type, 'x');
 				});
 			}
