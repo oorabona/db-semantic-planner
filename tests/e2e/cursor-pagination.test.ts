@@ -224,7 +224,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		},
 	);
 
-	it('offers a cursor exactly where a page exists, in both directions', async () => {
+	it('returns cursors that agree with the flags, in both directions', async () => {
 		const db = await orm();
 		const read = db
 			.select('posts')
@@ -265,6 +265,28 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		expect(
 			await read.cursorPaginate({ cursor: token({ id: 1 }), limit: 2 }),
 		).toEqual(middle);
+		// One row anchors both cursors.
+		expect(await backward(token({ id: 3 }), 1)).toEqual({
+			data: [{ id: 2 }],
+			nextCursor: token({ id: 2 }),
+			prevCursor: token({ id: 2 }),
+			hasNextPage: true,
+			hasPrevPage: true,
+		});
+		const empty = { data: [], nextCursor: null, prevCursor: null };
+		expect(await backward(token({ id: 1 }))).toEqual({
+			...empty,
+			hasNextPage: true,
+			hasPrevPage: false,
+		});
+		expect(
+			await read.cursorPaginate({ cursor: token({ id: 4 }), limit: 2 }),
+		).toEqual({ ...empty, hasNextPage: false, hasPrevPage: true });
+		expect(await backward(null, 0)).toEqual({
+			...empty,
+			hasNextPage: false,
+			hasPrevPage: true,
+		});
 		expect(await backward(null, 4)).toEqual({
 			data: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }],
 			nextCursor: null,
@@ -905,6 +927,30 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				{ id: 4, author: { id: 4, label: 'b' } },
 			],
 		]);
+	});
+
+	it('keeps the cursor of a page whose rows a hook removed', async () => {
+		const db = await orm(
+			createHookManager().afterQuery(<R>(_ctx: unknown, rows: R): R => {
+				return (rows as { id: number }[]).filter(({ id }) => id > 2) as R;
+			}),
+		);
+		const read = db
+			.select('posts')
+			.columns(['id'])
+			.where(lte('id', 4))
+			.orderBy('id');
+		const first = await read.cursorPaginate({ limit: 2 });
+		expect(first).toEqual({
+			data: [],
+			nextCursor: token({ id: 2 }),
+			prevCursor: null,
+			hasNextPage: true,
+			hasPrevPage: false,
+		});
+		expect(
+			(await read.cursorPaginate({ limit: 2, cursor: first.nextCursor })).data,
+		).toEqual([{ id: 3 }, { id: 4 }]);
 	});
 
 	it('uses the seek and default filter of the root supplied by a before-query hook', async () => {

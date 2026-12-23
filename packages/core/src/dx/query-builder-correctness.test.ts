@@ -678,7 +678,9 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 	// when more exist.
 	it.each([
 		{
-			page: 'last page, read without a cursor',
+			page: 'last page',
+			direction: 'backward',
+			limit: 2,
 			rows: [4, 3, 2],
 			cursor: null,
 			expected: {
@@ -690,7 +692,23 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 			},
 		},
 		{
-			page: 'first page, read from the following one',
+			page: 'middle page',
+			direction: 'backward',
+			limit: 2,
+			rows: [3, 2, 1],
+			cursor: token(4),
+			expected: {
+				data: [{ id: 2 }, { id: 3 }],
+				nextCursor: token(3),
+				prevCursor: token(2),
+				hasNextPage: true,
+				hasPrevPage: true,
+			},
+		},
+		{
+			page: 'first page',
+			direction: 'backward',
+			limit: 2,
 			rows: [2, 1],
 			cursor: token(3),
 			expected: {
@@ -703,6 +721,8 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 		},
 		{
 			page: 'only page',
+			direction: 'backward',
+			limit: 2,
 			rows: [2, 1],
 			cursor: null,
 			expected: {
@@ -713,9 +733,121 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 				hasPrevPage: false,
 			},
 		},
+		{
+			page: 'no row before the cursor',
+			direction: 'backward',
+			limit: 2,
+			rows: [],
+			cursor: token(1),
+			expected: {
+				data: [],
+				nextCursor: null,
+				prevCursor: null,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		},
+		{
+			page: 'page size zero',
+			direction: 'backward',
+			limit: 0,
+			rows: [4],
+			cursor: null,
+			expected: {
+				data: [],
+				nextCursor: null,
+				prevCursor: null,
+				hasNextPage: false,
+				hasPrevPage: true,
+			},
+		},
+		{
+			page: 'first page',
+			direction: 'forward',
+			limit: 2,
+			rows: [1, 2, 3],
+			cursor: null,
+			expected: {
+				data: [{ id: 1 }, { id: 2 }],
+				nextCursor: token(2),
+				prevCursor: null,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		},
+		{
+			page: 'middle page',
+			direction: 'forward',
+			limit: 2,
+			rows: [2, 3, 4],
+			cursor: token(1),
+			expected: {
+				data: [{ id: 2 }, { id: 3 }],
+				nextCursor: token(3),
+				prevCursor: token(2),
+				hasNextPage: true,
+				hasPrevPage: true,
+			},
+		},
+		{
+			page: 'last page',
+			direction: 'forward',
+			limit: 2,
+			rows: [3, 4],
+			cursor: token(2),
+			expected: {
+				data: [{ id: 3 }, { id: 4 }],
+				nextCursor: null,
+				prevCursor: token(3),
+				hasNextPage: false,
+				hasPrevPage: true,
+			},
+		},
+		{
+			page: 'only page',
+			direction: 'forward',
+			limit: 2,
+			rows: [1, 2],
+			cursor: null,
+			expected: {
+				data: [{ id: 1 }, { id: 2 }],
+				nextCursor: null,
+				prevCursor: null,
+				hasNextPage: false,
+				hasPrevPage: false,
+			},
+		},
+		{
+			page: 'no row after the cursor',
+			direction: 'forward',
+			limit: 2,
+			rows: [],
+			cursor: token(4),
+			expected: {
+				data: [],
+				nextCursor: null,
+				prevCursor: null,
+				hasNextPage: false,
+				hasPrevPage: true,
+			},
+		},
+		{
+			page: 'page size zero',
+			direction: 'forward',
+			limit: 0,
+			rows: [1],
+			cursor: null,
+			expected: {
+				data: [],
+				nextCursor: null,
+				prevCursor: null,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		},
 	])(
-		'backward $page: offers a cursor exactly where a page exists',
-		async ({ rows, cursor, expected }) => {
+		'$direction, $page: cursors and flags agree',
+		async ({ direction, limit, rows, cursor, expected }) => {
 			const orm = createOrm({
 				adapter: createSpyAdapter(rows.map((id) => ({ id }))),
 				schema: simpleSchema,
@@ -724,7 +856,11 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 			const result = await orm
 				.select('users')
 				.orderBy('id', 'asc')
-				.cursorPaginate({ cursor, limit: 2, direction: 'backward' });
+				.cursorPaginate({
+					cursor,
+					limit,
+					direction: direction as 'forward' | 'backward',
+				});
 
 			expect(result).toEqual(expected);
 		},
