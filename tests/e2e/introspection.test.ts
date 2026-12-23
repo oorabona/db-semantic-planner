@@ -372,6 +372,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 						CONSTRAINT both_1 REFERENCES parents
 						CONSTRAINT both_2 REFERENCES guardians
 				);
+				CREATE TABLE employees (
+					id integer PRIMARY KEY,
+					employees_id integer CONSTRAINT employees_1 REFERENCES employees
+				);
 				CREATE TABLE users (id integer PRIMARY KEY, code integer UNIQUE, name text);
 				CREATE TABLE posts (
 					id integer PRIMARY KEY,
@@ -446,6 +450,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				'both_sides.id belongsTo parents (id)',
 				'parents.both_sides hasMany both_sides (id)',
 				'guardians.both_sides hasMany both_sides (id)',
+				'employees.employees belongsTo employees (employees_id)',
 				'orders.tenant belongsTo customers (tenant_id,customer_id)',
 				'customers.orders hasMany orders (tenant_id,customer_id)',
 				'regions.orders hasMany orders (tenant_id,region_code)',
@@ -463,6 +468,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				'vendors.owner_vendors_3_assets_2 hasMany assets (owner_id)',
 				'assets.owner_org_units belongsTo org.units (owner_id)',
 				'both_sides.id_guardians belongsTo guardians (id)',
+				'employees.employees_employees hasMany employees (employees_id)',
 				'orders.tenant_regions belongsTo regions (tenant_id,region_code)',
 				'users.editor_code_posts hasMany posts (editor_code)',
 			]);

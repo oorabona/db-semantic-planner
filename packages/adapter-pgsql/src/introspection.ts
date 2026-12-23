@@ -2062,8 +2062,8 @@ function inferRelations(
 ): Map<string, RelationIR> {
 	const relations = new Map<string, RelationIR>();
 	const inferred: { belongsTo: RelationIR; hasMany: RelationIR }[] = [];
-	// A table name also finds the relations that target it, so no other relation
-	// may take it.
+	// A table name also finds the relations that target it, so an added name
+	// avoids it.
 	const targets = new Set<string>();
 
 	for (const [, fk] of fksByConstraint) {
