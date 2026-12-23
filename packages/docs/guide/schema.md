@@ -178,6 +178,8 @@ The table maps infer relations from string-keyed tables and columns in the schem
 
 `schema()` checks `many` against the foreign key's actual cardinality before publishing a table map. Table constraints use own enumerable string table names and reject the object form. Use `many: false` for an FK such as `userId: ref('users', { unique: true, inverse: { name: 'profile', many: false } })` and `many: true` for a regular author FK.
 
+`getSchemaFromDb()` infers both directions of every foreign key between the tables it reads. The `belongsTo` relation takes the first foreign key column without its `_id` or `Id` suffix, and the `hasMany` relation takes the name of the referencing table. When several foreign keys derive one name, the first in constraint-name order keeps it. The others become `<name>_<target table>` for `belongsTo` and `<belongsTo name>_<referencing table>` for `hasMany`: with `posts.author_id` and `posts.editor_id` both referencing `users`, `users` has `posts` for the author and `editor_posts` for the editor. A number from 2 follows when a column, a referenced table or another relation already has that name.
+
 Table-map types follow the schema definition's static type. Keep the literal table and column definitions available to inference. A type argument, annotation, `Pick`, or cast that describes a different schema is a claim made by the caller.
 
 ### TypeScript inference flow

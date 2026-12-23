@@ -357,6 +357,133 @@ describe('Auto-Introspection (ARCH-006)', () => {
 		});
 	});
 
+	describe('relation names', () => {
+		const NAMES_SCHEMA = 'introspection_relation_names';
+
+		beforeAll(async () => {
+			await dropSchema(NAMES_SCHEMA);
+			await createSchema(NAMES_SCHEMA);
+			await (await getTestPool()).query(`
+				SET search_path TO ${NAMES_SCHEMA};
+				CREATE TABLE parents (id integer PRIMARY KEY);
+				CREATE TABLE guardians (id integer PRIMARY KEY);
+				CREATE TABLE both_sides (
+					id integer PRIMARY KEY
+						CONSTRAINT both_1 REFERENCES parents
+						CONSTRAINT both_2 REFERENCES guardians
+				);
+				CREATE TABLE users (id integer PRIMARY KEY, name text);
+				CREATE TABLE posts (
+					id integer PRIMARY KEY,
+					author_id integer CONSTRAINT posts_1 REFERENCES users,
+					editor_id integer CONSTRAINT posts_2 REFERENCES users
+				);
+				CREATE TABLE customers (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
+				CREATE TABLE regions (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
+				CREATE TABLE orders (
+					id integer PRIMARY KEY, tenant_id integer, customer_id integer, region_id integer,
+					CONSTRAINT orders_1 FOREIGN KEY (tenant_id, customer_id) REFERENCES customers,
+					CONSTRAINT orders_2 FOREIGN KEY (tenant_id, region_id) REFERENCES regions
+				);
+				CREATE TABLE people (id integer PRIMARY KEY);
+				CREATE TABLE teams (id integer PRIMARY KEY);
+				CREATE TABLE vendors (id integer PRIMARY KEY);
+				CREATE TABLE owner_vendors (id integer PRIMARY KEY);
+				CREATE TABLE assets (
+					id integer PRIMARY KEY, owner_teams text,
+					owner_id integer
+						CONSTRAINT assets_1 REFERENCES people
+						CONSTRAINT assets_2 REFERENCES teams
+						CONSTRAINT assets_3 REFERENCES vendors
+						CONSTRAINT assets_4 REFERENCES vendors,
+					supplier_id integer CONSTRAINT assets_5 REFERENCES owner_vendors
+				);
+				INSERT INTO customers VALUES (7, 3);
+				INSERT INTO regions VALUES (7, 3), (7, 4);
+				INSERT INTO orders VALUES (1, 7, 3, 4);
+				INSERT INTO users VALUES (1, 'Ada'), (2, 'Grace');
+				INSERT INTO posts VALUES (10, 1, 2), (11, 1, 1);
+				RESET search_path;
+			`);
+		});
+
+		afterAll(async () => {
+			await dropSchema(NAMES_SCHEMA);
+		});
+
+		it('gives both directions of every foreign key a relation of its own (#1523)', async () => {
+			const model = await createPgAdapter(await getTestPool()).introspect({
+				schema: NAMES_SCHEMA,
+			});
+			const inventory = [...model.relations.entries()].map(
+				([key, { type, source, name, target, foreignKey }]) => {
+					expect(key).toBe(`${source}.${name}`);
+					return `${key} ${type} ${target} (${foreignKey})`;
+				},
+			);
+			expect(inventory).toEqual([
+				'assets.owner belongsTo people (owner_id)',
+				'people.assets hasMany assets (owner_id)',
+				'teams.assets hasMany assets (owner_id)',
+				'vendors.assets hasMany assets (owner_id)',
+				'assets.supplier belongsTo owner_vendors (supplier_id)',
+				'owner_vendors.assets hasMany assets (supplier_id)',
+				'both_sides.id belongsTo parents (id)',
+				'parents.both_sides hasMany both_sides (id)',
+				'guardians.both_sides hasMany both_sides (id)',
+				'orders.tenant belongsTo customers (tenant_id,customer_id)',
+				'customers.orders hasMany orders (tenant_id,customer_id)',
+				'regions.orders hasMany orders (tenant_id,region_id)',
+				'posts.author belongsTo users (author_id)',
+				'users.posts hasMany posts (author_id)',
+				'posts.editor belongsTo users (editor_id)',
+				// owner_teams is a column, owner_vendors a table assets references.
+				'assets.owner_teams_2 belongsTo teams (owner_id)',
+				'assets.owner_vendors_2 belongsTo vendors (owner_id)',
+				'assets.owner_vendors_3 belongsTo vendors (owner_id)',
+				'vendors.owner_vendors_3_assets hasMany assets (owner_id)',
+				'both_sides.id_guardians belongsTo guardians (id)',
+				'orders.tenant_regions belongsTo regions (tenant_id,region_id)',
+				'users.editor_posts hasMany posts (editor_id)',
+			]);
+		});
+
+		it('navigates the relations whose derived name was taken', async () => {
+			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
+			const schema = await getSchemaFromDb(adapter, {
+				schema: NAMES_SCHEMA,
+				tables: ['users', 'posts', 'customers', 'regions', 'orders'],
+			});
+			const orm = createOrm({ schema, adapter });
+
+			expect(
+				await orm.select('orders').include('tenant_regions').all(),
+			).toEqual([
+				{
+					id: 1,
+					tenant_id: 7,
+					customer_id: 3,
+					region_id: 4,
+					tenant_regions: { tenant_id: 7, id: 4 },
+				},
+			]);
+			expect(
+				await orm.select('users').include('editor_posts').orderBy('id').all(),
+			).toEqual([
+				{
+					id: 1,
+					name: 'Ada',
+					editor_posts: [{ id: 11, author_id: 1, editor_id: 1 }],
+				},
+				{
+					id: 2,
+					name: 'Grace',
+					editor_posts: [{ id: 10, author_id: 1, editor_id: 2 }],
+				},
+			]);
+		});
+	});
+
 	describe('live foreign-key facts', () => {
 		const FACTS_SCHEMA = 'introspection_fk_facts';
 

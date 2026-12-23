@@ -2006,7 +2006,7 @@ async function readIntrospectionCatalog(
 
 	const extensions: string[] = raw.extensions.map((r) => r.name);
 	const sequenceMap = buildSequenceMap(raw.sequences);
-	const relations = inferRelations(fksByConstraint, tableNames, schema);
+	const relations = inferRelations(fksByConstraint, tables, schema);
 	const hierarchies = detectHierarchies(
 		tables,
 		fksByConstraint,
@@ -2050,18 +2050,24 @@ async function readIntrospectionCatalog(
 /**
  * Infer bidirectional relations from FK constraints.
  * Each FK produces: belongsTo (source → target) + hasMany (target → source).
+ *
+ * The first relation that derives a name keeps it. The others come after all of
+ * those, as `<name>_<target>` for a belongsTo and `<belongsTo name>_<source>` for
+ * a hasMany, numbered from 2 when that is taken too.
  */
 function inferRelations(
 	fksByConstraint: Map<string, FKEntry>,
-	filteredTables: string[],
+	tables: ReadonlyMap<string, TableIR>,
 	schema: string,
 ): Map<string, RelationIR> {
 	const relations = new Map<string, RelationIR>();
-	const filteredSet = new Set(filteredTables);
+	const inferred: { belongsTo: RelationIR; hasMany: RelationIR }[] = [];
+	// A table name is a shortcut for the relation that targets it.
+	const targets = new Set<string>();
 
 	for (const [, fk] of fksByConstraint) {
 		if (fk.targetSchema !== undefined && fk.targetSchema !== schema) continue;
-		if (!filteredSet.has(fk.source) || !filteredSet.has(fk.target)) continue;
+		if (!tables.has(fk.source) || !tables.has(fk.target)) continue;
 
 		// Derive relation name from FK column
 		// author_id → author (belongsTo)
@@ -2073,38 +2079,57 @@ function inferRelations(
 		};
 
 		// belongsTo: source (FK owner) → target
-		const belongsToKey = `${fk.source}.${belongsToName}`;
-		if (!relations.has(belongsToKey)) {
-			relations.set(belongsToKey, {
-				name: belongsToName,
-				type: 'belongsTo' as RelationType,
-				source: fk.source,
-				target: fk.target,
-				...buildRelationKeyFields(relationFk, 'belongsTo'),
-				cardinality: 'one',
-				optionality: 'optional',
-				includeStrategy: 'auto',
-				joinDefault: 'auto',
-			});
-		}
+		const belongsTo: RelationIR = {
+			name: belongsToName,
+			type: 'belongsTo' as RelationType,
+			source: fk.source,
+			target: fk.target,
+			...buildRelationKeyFields(relationFk, 'belongsTo'),
+			cardinality: 'one',
+			optionality: 'optional',
+			includeStrategy: 'auto',
+			joinDefault: 'auto',
+		};
 
 		// hasMany: target → source (FK owner)
 		// users.posts (users hasMany posts)
 		const hasManyName = fk.source; // Use source table name for hasMany
-		const hasManyKey = `${fk.target}.${hasManyName}`;
-		if (!relations.has(hasManyKey)) {
-			relations.set(hasManyKey, {
-				name: hasManyName,
-				type: 'hasMany' as RelationType,
-				source: fk.target,
-				target: fk.source,
-				...buildRelationKeyFields(relationFk, 'inverse'),
-				cardinality: 'many',
-				optionality: 'optional',
-				includeStrategy: 'auto',
-				joinDefault: 'auto',
-			});
+		const hasMany: RelationIR = {
+			name: hasManyName,
+			type: 'hasMany' as RelationType,
+			source: fk.target,
+			target: fk.source,
+			...buildRelationKeyFields(relationFk, 'inverse'),
+			cardinality: 'many',
+			optionality: 'optional',
+			includeStrategy: 'auto',
+			joinDefault: 'auto',
+		};
+
+		for (const relation of [belongsTo, hasMany]) {
+			targets.add(`${relation.source}.${relation.target}`);
+			const key = `${relation.source}.${relation.name}`;
+			if (!relations.has(key)) relations.set(key, relation);
 		}
+		inferred.push({ belongsTo, hasMany });
+	}
+
+	const nameOf = (relation: RelationIR, base: string): string => {
+		if (relations.get(`${relation.source}.${relation.name}`) === relation)
+			return relation.name;
+		const columns = tables.get(relation.source)?.columns;
+		for (let attempt = 1; ; attempt++) {
+			const name = attempt === 1 ? base : `${base}_${attempt}`;
+			const key = `${relation.source}.${name}`;
+			if (relations.has(key) || targets.has(key)) continue;
+			if (columns?.some((column) => column.name === name)) continue;
+			relations.set(key, { ...relation, name });
+			return name;
+		}
+	};
+	for (const { belongsTo, hasMany } of inferred) {
+		const local = nameOf(belongsTo, `${belongsTo.name}_${belongsTo.target}`);
+		nameOf(hasMany, `${local}_${hasMany.target}`);
 	}
 
 	return relations;
