@@ -3176,15 +3176,8 @@ describe('the materialized option of a CTE (#1735)', () => {
 			.withIndex('idx')
 			.query((db) => db.select('u'))
 			.dump();
-		const plain = orm
-			.withCte('u')
-			.fromUnnest({ id: [7] }, { id: 'int4' })
-			.withIndex('idx')
-			.query((db) => db.select('u'))
-			.dump();
-		expect(plain.sql.startsWith('WITH u AS (SELECT ')).toBe(true);
 		expect([indexed.sql, indexed.params]).toStrictEqual([
-			plain.sql.replace('WITH u AS (', 'WITH u AS MATERIALIZED ('),
+			'WITH u AS MATERIALIZED (SELECT t.id AS id, t.ordinality - 1 AS idx FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS int4[])))) AS ordinality) AS t) SELECT u.* FROM u',
 			[[7]],
 		]);
 		expect(choices(indexed)).toStrictEqual([true]);
@@ -3211,13 +3204,15 @@ describe('the materialized option of a CTE (#1735)', () => {
 		const dump = second
 			.withCte('c', options)
 			.as(body(3))
+			.withCte('d')
+			.as(body(4))
 			.query((db) => db.select('c').columns(['id']).where(eq('title', 't')))
 			.dump();
 		expect([dump.sql, dump.params]).toStrictEqual([
-			`WITH a AS ${BODY(1)}, b AS MATERIALIZED ${BODY(2)}, c AS NOT MATERIALIZED ${BODY(3)} SELECT c.id FROM c WHERE c.title = $4`,
-			[1, 2, 3, 't'],
+			`WITH a AS ${BODY(1)}, b AS MATERIALIZED ${BODY(2)}, c AS NOT MATERIALIZED ${BODY(3)}, d AS ${BODY(4)} SELECT c.id FROM c WHERE c.title = $5`,
+			[1, 2, 3, 4, 't'],
 		]);
-		expect(choices(dump)).toStrictEqual(['absent', true, false]);
+		expect(choices(dump)).toStrictEqual(['absent', true, false, 'absent']);
 	});
 
 	it('reads the option once, before withCte returns', () => {

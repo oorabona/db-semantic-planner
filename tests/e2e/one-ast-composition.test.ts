@@ -1774,18 +1774,18 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 		it('lets a CTE choose whether PostgreSQL keeps it apart (#1735)', async () => {
 			await withBorrowed(async (client, adapter) => {
 				const orm = createOrm({
-					schema: schema({ widgets: { id, label: 'text' } }),
+					schema: schema({ nodes: { id, parent_id: 'integer' } }),
 					adapter,
 				}).withSchema(SCHEMA);
 				const run = async (reads: 1 | 2, materialized?: boolean) => {
 					const query = orm
 						.withCte('picked', { materialized })
-						.as(orm.select('widgets').columns(['id', 'label']))
+						.as(orm.select('nodes').columns(['id', 'parent_id']))
 						.query((db) => {
 							const once = db
 								.select('picked')
-								.columns(['id', 'label'])
-								.where(gte('id', 8))
+								.columns(['id', 'parent_id'])
+								.where(gte('id', 5))
 								.orderBy('id');
 							return reads === 1
 								? once
@@ -1798,8 +1798,8 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					let statement: { text: string; values: unknown[] };
 					try {
 						expect(await query.all()).toStrictEqual([
-							{ id: 8, label: 'label-8' },
-							{ id: 9, label: 'label-9' },
+							{ id: 5, parent_id: 4 },
+							{ id: 6, parent_id: 5 },
 						]);
 						const statements = submitted.mock.calls
 							.map(([config]) => config as unknown as typeof statement)
