@@ -644,7 +644,7 @@ function cursorTransport(
 
 /**
  * Whether an expression of this query level holds a window function. Raw SQL is
- * not parsed: the word OVER is enough, and a false match only costs time.
+ * not parsed: `OVER (` anywhere in it counts as one.
  */
 function hasWindow(value: unknown): boolean {
 	if (value === null || typeof value !== 'object') return false;
@@ -653,7 +653,8 @@ function hasWindow(value: unknown): boolean {
 		([kind, node]) =>
 			(kind === 'FuncCall' &&
 				(node as { over?: unknown }).over !== undefined) ||
-			(kind === 'RawSQL' && /\bover\b/i.test((node as { sql: string }).sql)) ||
+			(kind === 'RawSQL' &&
+				/\bover\s*\(/i.test((node as { sql: string }).sql)) ||
 			(kind !== 'SubLink' && hasWindow(node)),
 	);
 }

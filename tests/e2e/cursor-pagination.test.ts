@@ -1088,8 +1088,14 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				limit: 2,
 				cursor: first.nextCursor,
 			});
-			expect(first.data.map((row) => row.id)).toEqual([1, 5]);
-			expect(second.data.map((row) => row.id)).toEqual([2, 3]);
+			expect(first.data).toEqual([
+				{ id: 1, rank: '1' },
+				{ id: 5, rank: '5' },
+			]);
+			expect(second.data).toEqual([
+				{ id: 2, rank: '2' },
+				{ id: 3, rank: '3' },
+			]);
 		});
 
 		it('keeps a public field named like a private sort column', async () => {
@@ -1105,11 +1111,30 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			).toEqual([{ id: 5, __dbsp_sort_0: '5' }]);
 		});
 
-		it('keeps the value of a window written as raw SQL', async () => {
+		it('numbers rows within their partition', async () => {
 			const db = await orm();
 			const read = db
 				.select('posts')
-				.columns(['id', raw('row_number() OVER (ORDER BY posts.id)', 'rank')])
+				.columns([
+					'id',
+					rowNumber().partitionBy('title').orderBy('id').as('rank'),
+				])
+				.orderBy('id');
+			const first = await read.cursorPaginate({ limit: 4 });
+			expect(
+				(await read.cursorPaginate({ limit: 4, cursor: first.nextCursor }))
+					.data,
+			).toEqual([{ id: 5, rank: '2' }]);
+		});
+
+		it.each([
+			'row_number() OVER (ORDER BY posts.id)',
+			'row_number() over(ORDER BY posts.id)',
+		])('keeps the value of a window written as raw SQL: %s', async (sql) => {
+			const db = await orm();
+			const read = db
+				.select('posts')
+				.columns(['id', raw(sql, 'rank')])
 				.orderBy('id');
 			const first = await read.cursorPaginate({ limit: 4 });
 			expect(
@@ -1135,22 +1160,46 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			).toEqual([{ id: 5, rank: '5', authors: '4' }]);
 		});
 
-		it('keeps the plain query when no window reads its rows', async () => {
+		it('keeps the plain query for function calls and raw text without a window', async () => {
 			const db = await orm();
 			const read = db
 				.select('posts')
-				.columns(['id', fn('abs', exprRef('score')).as('size')])
+				.columns([
+					'id',
+					fn('abs', exprRef('score')).as('size'),
+					raw("'over'", 'label'),
+				])
 				.orderBy('id');
 			const cursor = token({ id: 4 });
 			expect((await read.cursorPaginate({ limit: 1, cursor })).data).toEqual([
-				{ id: 5, size: 20 },
+				{ id: 5, size: 20, label: 'over' },
 			]);
 			expect(submitted).toEqual([
 				{
-					sql: `SELECT posts.id, abs(score) AS size, CAST(posts.id AS text) AS __dbsp_cursor_0 FROM ${SCHEMA}.posts WHERE posts.id > $1 ORDER BY posts.id ASC NULLS LAST LIMIT 2`,
+					sql: `SELECT posts.id, abs(score) AS size, 'over' AS label, CAST(posts.id AS text) AS __dbsp_cursor_0 FROM ${SCHEMA}.posts WHERE posts.id > $1 ORDER BY posts.id ASC NULLS LAST LIMIT 2`,
 					parameters: [4],
 				},
 			]);
+		});
+
+		it('keeps a recursive inclusion beside a window', async () => {
+			const db = await orm();
+			const read = db
+				.select('nodes')
+				.columns(['id', rowNumber().orderBy('id').as('rank')])
+				.where(lte('id', 2))
+				.orderBy('id')
+				.include('children', { recursive: true, direction: 'descendants' });
+			const complete = await read.all();
+			const first = await read.cursorPaginate({ limit: 1 });
+			const last = await read.cursorPaginate({
+				limit: 1,
+				cursor: first.nextCursor,
+			});
+			expect(last.data).toMatchObject([
+				{ id: 2, rank: '2', children: [{ id: 2, children: [{ id: 4 }] }] },
+			]);
+			expect([...first.data, ...last.data]).toEqual(complete);
 		});
 
 		it('keeps every column of a star and an included relation', async () => {
