@@ -71,6 +71,16 @@ Pass the limits in the second argument to `orm.transaction()`. The adapter appli
 
 When either session-ending limit expires, `transaction()` rejects with `PgTransactionSessionTimeoutError` from `@dbsp/adapter-pgsql`. Its `timeout` identifies the PostgreSQL setting, and `cause` retains the PostgreSQL error. PostgreSQL ends the connection and rolls back the physical transaction.
 
+## Losing the connection
+
+PostgreSQL can end a connection at any time: an administrator ends the session, the server restarts, or a limit configured on the server expires. PostgreSQL rolls the transaction back.
+
+On a connection from the pool, `transaction()`, `withPinnedConnection()`, `withAdvisoryLock()` and streams then reject, and the connection leaves the pool. The `cause` of the error is the one PostgreSQL sent, for example with the code `57P01`. A statement that was running rejects with PostgreSQL's error itself.
+
+If the callback is doing other work at that moment, the call rejects at the callback's next statement, or when the callback ends. dbsp cannot stop your code, and rejecting earlier would let you retry while the first attempt is still running. The limits of the previous section, set as options, reject without waiting for the callback.
+
+A client you lent to dbsp stays yours: listen to its `error` event, because Node ends the process when nobody does. For the idle connections of your pool, use `pool.on('error', handler)`.
+
 ## PostgreSQL settings for one transaction
 
 `setTransactionParameters()` from `@dbsp/adapter-pgsql` sets PostgreSQL parameters for the current transaction only. The values last as long as with `SET LOCAL`. Give it the `tx` of the callback:

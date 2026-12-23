@@ -8,9 +8,11 @@ import {
 	createPgPhysicalModel,
 	migratePg,
 	type PgAdapter,
+	type PgApplicationStepTx,
 	withPgTransitionRunLock,
 } from '@dbsp/adapter-pgsql';
 import { schema as defineSchema } from '@dbsp/core';
+import { acquireExclusiveTransitionLease } from '@dbsp/core/internal';
 import pg from 'pg';
 import { executeDdl } from '../../packages/cli/src/ddl-executor.js';
 import { createDbConnection } from '../../packages/cli/src/repl/db-connection.js';
@@ -58,6 +60,29 @@ async function loseDuring(statement: Promise<unknown>): Promise<unknown> {
 	return result.value;
 }
 
+function applicationStep(apply: (tx: PgApplicationStepTx) => Promise<void>) {
+	return migratePg(
+		pool,
+		{
+			physical: createPgPhysicalModel({
+				mode: 'logical',
+				model: defineSchema({ employees: { id: 'integer' } }).model,
+				schema: target,
+			}),
+			steps: [
+				{
+					kind: 'once',
+					phase: 'before-generated-ddl',
+					id: 'wait',
+					digest: 'v1',
+					apply,
+				},
+			],
+		},
+		{ initialize: 'pristine' },
+	);
+}
+
 const scenarios: Record<string, () => Promise<unknown>> = {
 	'transaction, next call': () =>
 		adapter.transaction(async (tx) => {
@@ -74,6 +99,13 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 		}),
 	'nested transaction': () =>
 		adapter.transaction((tx) => tx.transaction(() => lose())),
+	'nested transaction, error of the callback': () =>
+		adapter.transaction((tx) =>
+			tx.transaction(async () => {
+				await lose();
+				throw new Error('application failure');
+			}),
+		),
 	'idle limit, end': () => adapter.transaction(() => expire()),
 	'idle limit, next call': () =>
 		adapter.transaction(async (tx) => {
@@ -90,6 +122,13 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 		adapter.withPinnedConnection((pinned) =>
 			loseDuring(pinned.executeRaw(sleep)),
 		),
+	// The client goes back on PostgreSQL's reply, before the socket closes.
+	'pinned, statement that ends the session': () =>
+		adapter.withPinnedConnection((pinned) =>
+			pinned.executeRaw(
+				'SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid())',
+			),
+		),
 	'pinned, introspection': () =>
 		adapter.withPinnedConnection(async (pinned) => {
 			const client = clients.at(-1) as pg.PoolClient;
@@ -105,6 +144,11 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 			return (pinned as PgAdapter).introspect({ schema: target });
 		}),
 	'advisory lock': () => adapter.withAdvisoryLock(1789n, () => lose()),
+	'advisory lock, error of the callback': () =>
+		adapter.withAdvisoryLock(1789n, async () => {
+			await lose();
+			throw new Error('application failure');
+		}),
 	'scratch scope': () => adapter.withScratchScope(() => lose()),
 	stream: async () => {
 		for await (const _ of adapter.streamRaw(
@@ -124,28 +168,19 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 			break;
 		}
 	},
-	'run lock': () => withPgTransitionRunLock(pool, 'run-1', () => lose()),
-	'application step': () =>
-		migratePg(
-			pool,
-			{
-				physical: createPgPhysicalModel({
-					mode: 'logical',
-					model: defineSchema({ employees: { id: 'integer' } }).model,
-					schema: target,
-				}),
-				steps: [
-					{
-						kind: 'once',
-						phase: 'before-generated-ddl',
-						id: 'wait',
-						digest: 'v1',
-						apply: () => lose(),
-					},
-				],
-			},
-			{ initialize: 'pristine' },
-		),
+	'run lock, next call': () =>
+		withPgTransitionRunLock(pool, 'run-1', async (target) => {
+			const lease = await acquireExclusiveTransitionLease(target);
+			await lose();
+			return lease.session.query('SELECT 1');
+		}),
+	'run lock, end': () => withPgTransitionRunLock(pool, 'run-1', () => lose()),
+	'application step, next call': () =>
+		applicationStep(async (tx) => {
+			await lose();
+			await tx.query('SELECT 1');
+		}),
+	'application step, end': () => applicationStep(() => lose()),
 	'DDL executor': () =>
 		executeDdl(
 			{

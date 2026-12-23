@@ -12,6 +12,7 @@ import {
 	renderOwnedTableChecksInScratchScope,
 } from '../expression-canonicalizer.js';
 import { createPgAdapter, type PgRollbackOnlyScope } from '../pgsql-adapter.js';
+import { lostPgCheckout } from '../pool-checkout.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
 import type { TransitionJournalQueryable } from './journal.js';
 import {
@@ -505,7 +506,8 @@ function createRevocablePgApplicationStepTx(
 				values: values === undefined ? [] : [...values],
 				queryMode: 'extended',
 			};
-			return client.query(query);
+			const lost = lostPgCheckout(client);
+			return lost ? Promise.reject(lost) : client.query(query);
 		},
 		revoke: () => {
 			active = false;
@@ -541,7 +543,10 @@ async function withPgApplicationStepTx<T>(
 	try {
 		try {
 			onCallback?.();
-			return await callback(tx);
+			const result = await callback(tx);
+			const lost = lostPgCheckout(client);
+			if (lost) throw lost;
+			return result;
 		} finally {
 			tx.revoke();
 		}

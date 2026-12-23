@@ -30,7 +30,7 @@ const SESSION_ENDING_SQLSTATES = new Set([
 
 function lostConnectionError(cause: Error): Error {
 	return new Error(
-		`The PostgreSQL connection was lost while dbsp held it: ${cause.message}`,
+		`PostgreSQL connection lost while dbsp held it: ${cause.message}`,
 		{ cause },
 	);
 }
@@ -67,16 +67,15 @@ export function notePgCheckoutError(client: object, error: unknown): void {
 	const checkout = checkouts.get(client);
 	if (checkout === undefined || !(error instanceof Error)) return;
 	const { code, severity } = error as { code?: unknown; severity?: unknown };
-	if (severity === 'FATAL' || severity === 'PANIC') {
-		checkout.fatal ??= error;
-		checkout.lost ??= lostConnectionError(error);
-	} else if (
-		// PostgreSQL localizes severity: wait for the driver to confirm.
-		severity !== 'ERROR' &&
-		typeof code === 'string' &&
-		SESSION_ENDING_SQLSTATES.has(code)
+	if (
+		severity === 'FATAL' ||
+		severity === 'PANIC' ||
+		// PostgreSQL localizes severity.
+		(severity !== 'ERROR' &&
+			typeof code === 'string' &&
+			SESSION_ENDING_SQLSTATES.has(code))
 	)
-		checkout.fatal = error;
+		checkout.fatal ??= error;
 }
 
 /** Stops watching a client, before its release. Returns why the pool must drop it. */

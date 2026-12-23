@@ -10,7 +10,11 @@ import type {
 	TransitionQueryClient,
 } from '@dbsp/types';
 import type { Pool, PoolClient } from 'pg';
-import { endPgCheckout, watchPgCheckout } from '../pool-checkout.js';
+import {
+	endPgCheckout,
+	lostPgCheckout,
+	watchPgCheckout,
+} from '../pool-checkout.js';
 import { classifyPgWrite } from './database-writability.js';
 
 export type PgTransitionRunLockResult<T> =
@@ -198,6 +202,8 @@ export async function withPgTransitionRunLock<T>(
 	const query = async (sql: string, params?: unknown) => {
 		refuseAfterLeaseReleaseFailure();
 		try {
+			const lost = lostPgCheckout(client);
+			if (lost) throw lost;
 			return (await client.query(sql, params as never)) as {
 				readonly rows: readonly Record<string, unknown>[];
 			};
