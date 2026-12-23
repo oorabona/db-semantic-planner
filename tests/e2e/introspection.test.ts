@@ -302,6 +302,91 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			);
 		});
 	});
+	describe('primary keys', () => {
+		const PK_SCHEMA = 'introspection_pk_test';
+
+		beforeAll(async () => {
+			await dropSchema(PK_SCHEMA);
+			await createSchema(PK_SCHEMA);
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE ${PK_SCHEMA}.departments (
+					id integer, code integer, CONSTRAINT shared_pk PRIMARY KEY (id)
+				);
+				CREATE TABLE ${PK_SCHEMA}.employees (
+					id integer PRIMARY KEY, code integer,
+					CONSTRAINT shared_pk FOREIGN KEY (code)
+						REFERENCES ${PK_SCHEMA}.departments (id)
+				);
+				CREATE TABLE ${PK_SCHEMA}.assignments (
+					employee_id integer, project_id integer, starts_on date,
+					CONSTRAINT assignments_key PRIMARY KEY (starts_on, employee_id, project_id)
+				);
+				CREATE TABLE ${PK_SCHEMA}.notes (
+					body text, CONSTRAINT assignments_key CHECK (body <> '')
+				);
+			`);
+		});
+
+		afterAll(async () => {
+			await dropSchema(PK_SCHEMA);
+		});
+
+		it('reads each key from its own table, in key order, when another table reuses the constraint name (#1524)', async () => {
+			const model = await createPgAdapter(await getTestPool()).introspect({
+				schema: PK_SCHEMA,
+			});
+			expect(
+				[...model.tables.values()].map(({ name, primaryKey }) => [
+					name,
+					primaryKey,
+				]),
+			).toEqual([
+				['assignments', ['starts_on', 'employee_id', 'project_id']],
+				['departments', 'id'],
+				['employees', 'id'],
+				['notes', undefined],
+			]);
+		});
+
+		it('reads a key for a role that sees all its columns and omits a key with a hidden column (#1524)', async () => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(`
+					BEGIN;
+					CREATE ROLE introspection_pk_reader;
+					GRANT USAGE ON SCHEMA ${PK_SCHEMA} TO introspection_pk_reader;
+					GRANT SELECT ON ${PK_SCHEMA}.departments TO introspection_pk_reader;
+					GRANT SELECT (employee_id), INSERT (employee_id)
+						ON ${PK_SCHEMA}.assignments TO introspection_pk_reader;
+					DO $$
+					BEGIN
+						IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
+							GRANT USAGE ON SCHEMA dbsp_meta TO introspection_pk_reader;
+							GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO introspection_pk_reader;
+						END IF;
+					END $$;
+					SET LOCAL ROLE introspection_pk_reader;
+				`);
+				const model = await createPgAdapter(client, {
+					borrowedClient: true,
+				}).introspect({ schema: PK_SCHEMA });
+				expect(
+					[...model.tables.values()].map(({ name, primaryKey }) => [
+						name,
+						primaryKey,
+					]),
+				).toEqual([
+					['assignments', undefined],
+					['departments', 'id'],
+				]);
+			} finally {
+				await client.query('ROLLBACK');
+				client.release();
+			}
+		});
+	});
+
 	describe('live foreign-key facts', () => {
 		const FACTS_SCHEMA = 'introspection_fk_facts';
 
