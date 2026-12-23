@@ -274,6 +274,10 @@ function legacyCanonicalizationName(name: string): string {
 	);
 }
 
+/** Sent once, before the first scratch statement. */
+const EVENT_TRIGGER_PROBE =
+	"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger";
+
 class FakePgClient {
 	readonly statements: string[] = [];
 	readonly queries: Array<{
@@ -919,6 +923,7 @@ describe('canonicalizeCheckConstraints', () => {
 			'BEGIN',
 			'SAVEPOINT dbsp_savepoint',
 			'SAVEPOINT dbsp_savepoint',
+			EVENT_TRIGGER_PROBE,
 			'CREATE TEMP TABLE "_dbsp_check_canon_0" (LIKE "public"."users") ON COMMIT DROP',
 			'ALTER TABLE "_dbsp_check_canon_0" ADD COLUMN "age" INTEGER NOT NULL',
 			'ALTER TABLE "_dbsp_check_canon_0" ADD COLUMN "status" VARCHAR(255) NOT NULL',
@@ -997,6 +1002,7 @@ describe('canonicalizeCheckConstraints', () => {
 			'SAVEPOINT dbsp_savepoint',
 			'SAVEPOINT dbsp_savepoint',
 			'SAVEPOINT dbsp_savepoint',
+			EVENT_TRIGGER_PROBE,
 			'CREATE TEMP TABLE "_dbsp_check_canon_0" (LIKE "public"."users") ON COMMIT DROP',
 			'SAVEPOINT dbsp_savepoint',
 			'ALTER TABLE "_dbsp_check_canon_0" ADD CONSTRAINT "_dbsp_check_canon_0_0" CHECK (age > 0)',
@@ -1133,6 +1139,7 @@ describe('canonicalizeCheckConstraints', () => {
 			'BEGIN',
 			'SAVEPOINT dbsp_savepoint',
 			'SAVEPOINT dbsp_savepoint',
+			EVENT_TRIGGER_PROBE,
 			'CREATE TEMP TABLE "_dbsp_check_canon_0" (LIKE "public"."jobs") ON COMMIT DROP',
 			'SAVEPOINT dbsp_savepoint',
 			'ALTER TABLE "_dbsp_check_canon_0" ADD CONSTRAINT "_dbsp_check_canon_0_0" CHECK (status = \'pending\')',
@@ -1353,6 +1360,7 @@ describe('canonicalizeCheckConstraints', () => {
 			'BEGIN',
 			'SAVEPOINT dbsp_savepoint',
 			'SAVEPOINT dbsp_savepoint',
+			EVENT_TRIGGER_PROBE,
 			'CREATE TEMP TABLE "_dbsp_check_canon_0" (LIKE "public"."jobs") ON COMMIT DROP',
 			'SAVEPOINT dbsp_savepoint',
 			'ALTER TABLE "_dbsp_check_canon_0" ADD CONSTRAINT "_dbsp_check_canon_0_0" CHECK (status = \'pending\')',
@@ -1392,6 +1400,7 @@ describe('canonicalizeCheckConstraints', () => {
 			'BEGIN',
 			'SAVEPOINT dbsp_savepoint',
 			'SAVEPOINT dbsp_savepoint',
+			EVENT_TRIGGER_PROBE,
 			'CREATE TEMP TABLE "_dbsp_check_canon_0" ("id" INTEGER NOT NULL, "amount" INTEGER NOT NULL) ON COMMIT DROP',
 			'SAVEPOINT dbsp_savepoint',
 			'ALTER TABLE "_dbsp_check_canon_0" ADD CONSTRAINT "_dbsp_check_canon_0_0" CHECK (amount > 0)',
@@ -1710,6 +1719,7 @@ describe('canonicalizeCheckConstraints', () => {
 			'BEGIN',
 			'SAVEPOINT dbsp_savepoint',
 			'SAVEPOINT dbsp_savepoint',
+			EVENT_TRIGGER_PROBE,
 			'CREATE TEMP TABLE "_dbsp_check_canon_0" (LIKE "public"."users") ON COMMIT DROP',
 			'ROLLBACK TO SAVEPOINT dbsp_savepoint',
 			'ROLLBACK',
@@ -1828,6 +1838,7 @@ describe('canonicalizeCheckConstraints', () => {
 			'BEGIN',
 			'SAVEPOINT dbsp_savepoint',
 			'SAVEPOINT dbsp_savepoint',
+			EVENT_TRIGGER_PROBE,
 			'CREATE TEMP TABLE "_dbsp_check_canon_0" (LIKE "public"."users") ON COMMIT DROP',
 			'ROLLBACK TO SAVEPOINT dbsp_savepoint',
 			'ROLLBACK TO SAVEPOINT dbsp_savepoint',

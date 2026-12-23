@@ -49,6 +49,7 @@ import {
 } from './adoption.js';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
+import type { PgGeneratedDdlSettings } from './generated-ddl-settings.js';
 import type { TransitionJournalQueryable } from './journal.js';
 import { acquirePgLedgerLocks, pgLedgerLockFailureDetail } from './ledger.js';
 import {
@@ -553,6 +554,8 @@ export async function executeGeneratorPlan(input: {
 	 * claim, checks, DDL, read-back and terminal commit or roll back together.
 	 */
 	readonly indexOperations?: PgGeneratorIndexOperations;
+	/** The configured settings each generated creation is interpreted under. */
+	readonly generatedDdlSettings?: PgGeneratedDdlSettings;
 	/** Include unexecuted late work after an earlier adoption committed. */
 	readonly reportAdoptionPartial?: true;
 	readonly adoptionPositionProof?: 'if-complete' | 'required';
@@ -667,6 +670,9 @@ export async function executeGeneratorPlan(input: {
 				},
 				recordCatalogueIdentity: true,
 				...(transactionOpen ? { transactionOpen: true } : {}),
+				...(input.generatedDdlSettings === undefined
+					? {}
+					: { generatedDdlSettings: input.generatedDdlSettings }),
 				...(input.observer === undefined ? {} : { observer: input.observer }),
 				vacancy: async (executor: LedgerQueryable) =>
 					(await readPgCatalogueIdentity(executor, address))

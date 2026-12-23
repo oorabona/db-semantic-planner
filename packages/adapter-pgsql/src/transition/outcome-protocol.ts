@@ -49,6 +49,10 @@ import { DEFAULT_DDL_LOCK_TIMEOUT_MS } from '../ddl/lock-timeout.js';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
 import { classifyPgWrite } from './database-writability.js';
+import {
+	applyPgGeneratedDdlSettings,
+	type PgGeneratedDdlSettings,
+} from './generated-ddl-settings.js';
 import type { TransitionJournalQueryable } from './journal.js';
 import {
 	acquirePgLedgerLocks,
@@ -1024,6 +1028,14 @@ export interface PgOutcomeTransactionalRequest extends PgOutcomeClaimRequest {
 	readonly readCommitted?: true;
 	/** Core has already opened the segment transaction; never nest BEGIN. */
 	readonly transactionOpen?: boolean;
+	/**
+	 * Put these values back before sending each statement of the bundle and
+	 * before its read-back: an event trigger fired by an earlier statement may
+	 * have changed the session's. They last until the transaction ends. A
+	 * trigger the statement itself fires at `ddl_command_start` still runs
+	 * after they are put back and before PostgreSQL interprets the statement.
+	 */
+	readonly generatedDdlSettings?: PgGeneratedDdlSettings;
 	/**
 	 * Operation-owned terminal read-back; generic catalogue identity is not
 	 * evidence. It receives the admitted session so transactional DDL is read
@@ -2284,6 +2296,7 @@ function claimSubject(plan: OutcomeClaimPlan): string {
 async function executePgManagedBundle(
 	executor: TransitionJournalQueryable,
 	request: PgOutcomeExecutionRequest,
+	settings?: PgGeneratedDdlSettings,
 ): Promise<undefined | OutcomeProtocolRefusal> {
 	const tokenClaimId = claimIdForToken(request.token);
 	if (tokenClaimId !== request.claim.plan.claimId)
@@ -2300,8 +2313,12 @@ async function executePgManagedBundle(
 		request.statements,
 	);
 	if ('kind' in consumption) return consumption;
-	for (const statement of consumption.statements)
+	for (const statement of consumption.statements) {
+		if (settings) await applyPgGeneratedDdlSettings(executor, settings);
 		await classifyPgWrite(() => executor.query(statement.sql));
+	}
+	// The read-back parses the declaration again on this session.
+	if (settings) await applyPgGeneratedDdlSettings(executor, settings);
 }
 
 /**
@@ -2314,15 +2331,16 @@ async function sendPgAdmittedBundle(
 	request: {
 		readonly permit: AdmittedPermit;
 		readonly statements: readonly ClaimBundleStatement[];
+		readonly settings?: PgGeneratedDdlSettings | undefined;
 	},
 ): Promise<undefined | OutcomeProtocolRefusal> {
 	const claim = admittedClaim(request.permit);
 	if (!claim) return refusal('managed DDL sender refuses an unadmitted permit');
-	return executePgManagedBundle(executor, {
-		token: claim.token,
-		claim,
-		statements: request.statements,
-	});
+	return executePgManagedBundle(
+		executor,
+		{ token: claim.token, claim, statements: request.statements },
+		request.settings,
+	);
 }
 
 /**
@@ -2502,6 +2520,7 @@ async function runPgTransactionalOutcomeOnSession(
 				: await sendPgAdmittedBundle(executor, {
 						permit,
 						statements: admission.plan.statementBundle.statements,
+						settings: request.generatedDdlSettings,
 					});
 		if (sent) throw new Error(sent.reason);
 		await checkpoint(request.observer, 'ddl-completed-before-read-back');
