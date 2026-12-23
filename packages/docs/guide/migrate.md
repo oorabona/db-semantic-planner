@@ -190,9 +190,11 @@ Converge reads `TimeZone`, `DateStyle`, `IntervalStyle` and `search_path` on the
 changes your declared tables, before its first change, and puts them back, for the current
 transaction, before it sends each statement that creates a declared object. If an event trigger
 changes one of them after an earlier statement, a later default such as `'2026-03-01 02:00:00'` is
-still interpreted with the values you configured. A trigger that fires at the start of the statement
-itself (`ddl_command_start`) can still change how that statement is interpreted. Converge does not
-put back any other setting a trigger changes.
+still interpreted with the values you configured. The comparison with the live database also creates
+temporary tables, which fire the same triggers: when the database has an enabled event trigger, the
+comparison puts the four settings back after each of its own temporary statements. A trigger that
+fires at the start of the statement itself (`ddl_command_start`) can still change how that statement
+is interpreted. Converge does not put back any other setting a trigger changes.
 
 ### Indexes and foreign keys on existing tables
 

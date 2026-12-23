@@ -49,3 +49,38 @@ export async function applyPgGeneratedDdlSettings(
 		GENERATED_DDL_SETTINGS.map((name) => settings[name]),
 	);
 }
+
+/** Run one scratch statement, then undo what a trigger did to the session. */
+export type PgScratchDdlRunner = (
+	executor: TransitionJournalQueryable,
+	sql: string,
+) => Promise<void>;
+
+/**
+ * A runner for the scratch DDL of one transaction. An enabled DDL event trigger
+ * fires on scratch tables too and can change how PostgreSQL reads the next
+ * authored expression, so with one the values found before the first statement
+ * are put back after each statement, for the open transaction only.
+ */
+export function pgScratchDdlRunner(): PgScratchDdlRunner {
+	let settings: Promise<PgGeneratedDdlSettings | undefined> | undefined;
+	return async (executor, sql) => {
+		settings ??= readSettingsUnderEventTrigger(executor);
+		const found = await settings;
+		await executor.query(sql);
+		if (found !== undefined) await applyPgGeneratedDdlSettings(executor, found);
+	};
+}
+
+async function readSettingsUnderEventTrigger(
+	executor: TransitionJournalQueryable,
+): Promise<PgGeneratedDdlSettings | undefined> {
+	const row = (
+		await executor.query(
+			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger",
+		)
+	).rows[0];
+	return row?.has_event_trigger === true
+		? readPgGeneratedDdlSettings(executor)
+		: undefined;
+}
