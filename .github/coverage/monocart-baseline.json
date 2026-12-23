@@ -21,22 +21,22 @@
 	},
 	"core": {
 		"lines": {
-			"covered": 41278,
-			"total": 43633
+			"covered": 41320,
+			"total": 43679
 		},
 		"branches": {
-			"covered": 12281,
-			"total": 12942
+			"covered": 12290,
+			"total": 12953
 		}
 	},
 	"adapter-pgsql": {
 		"lines": {
-			"covered": 89539,
-			"total": 98731
+			"covered": 89618,
+			"total": 98768
 		},
 		"branches": {
-			"covered": 24254,
-			"total": 28458
+			"covered": 24271,
+			"total": 28460
 		}
 	}
 }
