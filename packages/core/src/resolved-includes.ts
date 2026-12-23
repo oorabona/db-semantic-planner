@@ -29,7 +29,10 @@ import {
 	resolveIncludeRelationName,
 } from '@dbsp/types/internal';
 import { singularize } from './conventions.js';
-import { getDefaultFilter } from './default-filter-map.js';
+import {
+	getDefaultFilter,
+	isInjectedDefaultFilter,
+} from './default-filter-map.js';
 import {
 	refuseTypedFunctionObjects,
 	refuseTypedFunctionOriginRef,
@@ -1010,9 +1013,9 @@ export function resolveReportIncludes(
 	);
 	const alreadyApplied =
 		!authoredWhere &&
-		(intent.where === rootFilterIntent ||
+		(isInjectedDefaultFilter(intent.where, rootFilterIntent) ||
 			(intent.where?.kind === 'and' &&
-				intent.where.conditions[0] === rootFilterIntent));
+				isInjectedDefaultFilter(intent.where.conditions[0], rootFilterIntent)));
 	if (rootDefaultFilter && !alreadyApplied)
 		where = where
 			? { kind: 'and', conditions: [rootDefaultFilter, where] }

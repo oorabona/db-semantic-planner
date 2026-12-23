@@ -444,9 +444,10 @@ function observeNqlArrayResult<T extends QueryResultRow>(
 					...(reason !== undefined && { reason }),
 				};
 }
+/** One entry per result position; only deferred numeric positions hold a parser. */
 const selectedNumericTextParsers = new WeakMap<
 	object,
-	ReadonlyMap<number, TextFieldParser>
+	readonly (TextFieldParser | undefined)[]
 >();
 const cursorResultParsers = new WeakMap<
 	object,
@@ -464,9 +465,7 @@ function restoreUnconvertedNumericFields(
 		for (const [index, slot] of slots.entries()) {
 			if (slot.conversion !== undefined) continue;
 			const fieldIndex = index + offset;
-			const oid = result.fields[fieldIndex]!.dataTypeID;
-			if (oid !== 20 && oid !== 1700) continue;
-			const parser = parsers.get(oid);
+			const parser = parsers[fieldIndex];
 			const value = row[fieldIndex];
 			if (typeof value === 'string' && parser !== undefined)
 				row[fieldIndex] = parser(value);
@@ -616,7 +615,7 @@ const TRANSACTION_ABORT_SIGNAL_MESSAGE =
 	'transaction aborted via AbortSignal before it committed';
 
 const PINNED_CONNECTION_ABORT_SIGNAL_MESSAGE =
-	'pinned connection aborted via AbortSignal before the callback completed';
+	'pinned connection aborted via AbortSignal before the call completed';
 
 const BORROWED_TRANSACTION_ABORT_SIGNAL_MESSAGE =
 	'AbortSignal is only supported for a pool-owned top-level transaction; it cannot be used with a borrowed or nested transaction because dbsp does not own that connection.';
@@ -874,8 +873,8 @@ export class PgTransactionAbortedError extends Error {
 
 /**
  * Raised when a pool-owned top-level transaction is aborted through
- * `TransactionOptions.signal`. If the signal aborts while `pool.connect()` is
- * still pending, dbsp honors it only after a client is acquired.
+ * `TransactionOptions.signal`, including while it waits for a pool client. A
+ * client that arrives after the abort returns to the pool unused.
  */
 export class PgTransactionAbortSignalError extends Error {
 	readonly dbspTransactionAbortSignal = true;
@@ -886,6 +885,11 @@ export class PgTransactionAbortSignalError extends Error {
 	}
 }
 
+/**
+ * Raised when a pool-owned `withPinnedConnection()` or `withAdvisoryLock()` is
+ * aborted through its `signal`, including while it waits for a pool client. A
+ * client that arrives after the abort returns to the pool unused.
+ */
 export class PgPinnedConnectionAbortSignalError extends Error {
 	readonly dbspPinnedConnectionAbortSignal = true;
 
@@ -7338,7 +7342,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (signal?.aborted) {
 				throw new PgPinnedConnectionAbortSignalError();
 			}
-			const client = await pool.connect();
+			const client = await this.connectUnlessAborted(
+				pool,
+				signal,
+				() => new PgPinnedConnectionAbortSignalError(),
+			);
 			let released = false;
 			const releaseOnce = (reason?: Error | boolean): void => {
 				if (released) return;
@@ -7350,7 +7358,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					? undefined
 					: new PgPinnedConnectionAbortSignalError();
 			if (signal?.aborted) {
-				releaseOnce(abortErr);
+				releaseOnce();
 				throw abortErr;
 			}
 
@@ -7557,9 +7565,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				if (signal?.aborted) {
 					throw new PgTransactionAbortSignalError();
 				}
-				// Abort during pool.connect() is honored after acquisition; we do not
-				// race pool.connect() itself.
-				const client = await pool.connect();
+				const client = await this.connectUnlessAborted(
+					pool,
+					signal,
+					() => new PgTransactionAbortSignalError(),
+				);
 				let released = false;
 				const releaseOnce = (reason?: Error | boolean): void => {
 					if (released) return;
@@ -7571,7 +7581,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						? undefined
 						: new PgTransactionAbortSignalError();
 				if (signal?.aborted) {
-					releaseOnce(abortErr);
+					releaseOnce();
 					throw abortErr;
 				}
 				let commitStarted = false;
@@ -8336,6 +8346,39 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				releaseScope(scopeFailure);
 			}
 		}
+	}
+
+	/**
+	 * Wait for a pool client until the signal aborts. pg cannot withdraw a waiting
+	 * `connect()`, so a client that arrives after the abort goes back unused.
+	 */
+	private connectUnlessAborted(
+		pool: Pool,
+		signal: AbortSignal | undefined,
+		createAbortError: () => Error,
+	): Promise<PoolClient> {
+		if (signal === undefined) return pool.connect();
+		return new Promise<PoolClient>((deliver, reject) => {
+			let abandoned = false;
+			const onAbort = (): void => {
+				abandoned = true;
+				reject(createAbortError());
+			};
+			signal.addEventListener('abort', onAbort, { once: true });
+			void (async () => {
+				try {
+					const client = await pool.connect();
+					if (abandoned) this.releaseClient(client);
+					else deliver(client);
+				} catch (error) {
+					// After an abort the promise is already settled: a late connection
+					// failure has no caller left to report to.
+					reject(error);
+				} finally {
+					signal.removeEventListener('abort', onAbort);
+				}
+			})();
+		});
 	}
 
 	private releaseClient(client: PoolClient, error?: Error | boolean): void {
@@ -9565,7 +9608,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						binary?: boolean;
 						types?: { getTypeParser: typeof pg.types.getTypeParser };
 					});
-			const numericTextParsers = new Map<number, TextFieldParser>();
+			// pg selects a parser for each position in its row description.
+			const numericTextParsers: (TextFieldParser | undefined)[] = [];
 			const cursorRead =
 				textResults === 'cursor' || textResults === 'cursor-text';
 			const cursorParsers: DeferredFieldParser[] | undefined = cursorRead
@@ -9577,12 +9621,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				query.types = {
 					getTypeParser(oid, format) {
 						if (format === 'text' && (oid === 20 || oid === 1700)) {
-							numericTextParsers.set(
-								oid,
-								selectedTypes.getTypeParser(oid, 'text'),
-							);
+							numericTextParsers.push(selectedTypes.getTypeParser(oid, 'text'));
 							return (value: string) => value;
 						}
+						numericTextParsers.push(undefined);
 						return selectedTypes.getTypeParser(oid, format);
 					},
 				};
@@ -9596,9 +9638,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								format === 'text' &&
 								(oid === 20 || oid === 1700)
 							) {
-								numericTextParsers.set(oid, client.getTypeParser(oid, 'text'));
+								numericTextParsers.push(client.getTypeParser(oid, 'text'));
 								return (value: string) => value;
 							}
+							if (textResults === true) numericTextParsers.push(undefined);
 							const parser = client.getTypeParser(oid, format);
 							// pg normalizes binary input to a Buffer in object mode.
 							// Give the same input to the selected client's parser.
@@ -9634,9 +9677,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									cursorParsers,
 								);
 							} else if (textResults === true) {
+								const last = lastQueryResult(
+									result as MaybeMultipleQueryResults<T>,
+								);
+								// Earlier statements of one command also selected parsers.
 								selectedNumericTextParsers.set(
-									lastQueryResult(result as MaybeMultipleQueryResults<T>),
-									numericTextParsers,
+									last,
+									numericTextParsers.slice(
+										numericTextParsers.length - last.fields.length,
+									),
 								);
 							}
 							const arrayRows = observedArrays?.();

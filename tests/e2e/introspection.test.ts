@@ -302,6 +302,61 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			);
 		});
 	});
+	describe('primary keys', () => {
+		const PK_SCHEMA = 'introspection_pk_test';
+		const OTHER_SCHEMA = 'introspection_pk_other';
+
+		beforeAll(async () => {
+			await dropSchema(PK_SCHEMA);
+			await dropSchema(OTHER_SCHEMA);
+			await createSchema(PK_SCHEMA);
+			await createSchema(OTHER_SCHEMA);
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE ${PK_SCHEMA}.departments (
+					id integer, code integer, CONSTRAINT shared_pk PRIMARY KEY (id)
+				);
+				CREATE TABLE ${PK_SCHEMA}.employees (
+					id integer PRIMARY KEY, code integer,
+					CONSTRAINT shared_pk FOREIGN KEY (code)
+						REFERENCES ${PK_SCHEMA}.departments (id)
+				);
+				CREATE TABLE ${PK_SCHEMA}.assignments (
+					employee_id integer, project_id integer, starts_on date,
+					CONSTRAINT assignments_key PRIMARY KEY (starts_on, employee_id, project_id)
+				);
+				CREATE TABLE ${PK_SCHEMA}.notes (
+					body text, CONSTRAINT assignments_key CHECK (body <> '')
+				);
+				CREATE TABLE ${OTHER_SCHEMA}.departments (
+					id integer, code integer, CONSTRAINT shared_pk PRIMARY KEY (code)
+				);
+			`);
+		});
+
+		afterAll(async () => {
+			await dropSchema(PK_SCHEMA);
+			await dropSchema(OTHER_SCHEMA);
+		});
+
+		it('reads each key from its own table, in key order, when another table or schema reuses the constraint name (#1524)', async () => {
+			const model = await createPgAdapter(await getTestPool()).introspect({
+				schema: PK_SCHEMA,
+			});
+			expect(
+				[...model.tables.values()].map(({ name, primaryKey }) => [
+					name,
+					primaryKey,
+				]),
+			).toEqual([
+				['assignments', ['starts_on', 'employee_id', 'project_id']],
+				['departments', 'id'],
+				['employees', 'id'],
+				['notes', undefined],
+			]);
+		});
+	});
+
 	describe('live foreign-key facts', () => {
 		const FACTS_SCHEMA = 'introspection_fk_facts';
 

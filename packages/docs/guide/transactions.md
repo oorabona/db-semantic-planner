@@ -71,6 +71,16 @@ Pass the limits in the second argument to `orm.transaction()`. The adapter appli
 
 When either session-ending limit expires, `transaction()` rejects with `PgTransactionSessionTimeoutError` from `@dbsp/adapter-pgsql`. Its `timeout` identifies the PostgreSQL setting, and `cause` retains the PostgreSQL error. PostgreSQL ends the connection and rolls back the physical transaction.
 
+## Aborting with a signal
+
+PostgreSQL applies these limits once dbsp has set them inside the transaction, so none of them covers the wait for a connection. To give up on a call before its commit starts, including that wait, pass an `AbortSignal` as `signal`, for example `AbortSignal.timeout(5000)`. It is accepted on a top-level transaction whose connection comes from the pool.
+
+- **While it waits for a connection**, `transaction()` rejects at once with `PgTransactionAbortSignalError` and never runs the callback. pg cannot withdraw a waiting request, so it keeps its place in the pool's queue; the connection it eventually receives returns to the pool unused. Retrying while the pool is still busy adds another request. Without a positive `connectionTimeoutMillis` on the pool, each one stays queued until a connection is free.
+- **While the callback runs**, it rejects with the same error and closes the connection, so PostgreSQL rolls the transaction back.
+- **Once the commit starts**, the signal has no effect.
+
+On an adapter that takes its connections from the pool, `withPinnedConnection()` and `withAdvisoryLock()` take the same `signal` and reject with `PgPinnedConnectionAbortSignalError`. After it has acquired the lock, `withAdvisoryLock()` can still reject this way while it waits for the unlock to be confirmed, although the callback has returned. An adapter already bound to one connection refuses the option with `PgTransactionOptionsError`.
+
 ## What it guarantees
 
 - The callback's work commits together, or not at all.
