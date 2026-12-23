@@ -298,8 +298,9 @@ orm
 - **Omitted**, PostgreSQL decides. Compare the plans with `EXPLAIN (ANALYZE, BUFFERS)` on your data before choosing.
 
 The option belongs to one CTE: each `withCte` of a chain takes its own. Whatever the choice, PostgreSQL does not run a
-SELECT CTE that nothing reads, and it keeps apart a body with a volatile function or a row lock. The option needs the
-`@dbsp/adapter-pgsql` of the same release as `@dbsp/core`.
+SELECT CTE that nothing reads, and it keeps apart a body with a volatile function or a row lock. The choice would have no effect on a recursive CTE,
+which PostgreSQL never merges, so `orm.recursive()` does not take it. The option needs the `@dbsp/adapter-pgsql` of
+the same release as `@dbsp/core`.
 
 ## Common pitfalls
 
