@@ -882,6 +882,83 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 		}
 	});
 
+	it.each([
+		{
+			storage: 'bigint',
+			oid: 20,
+			declared: { type: 'bigint', js: 'bigint' },
+			converted: 21n,
+		},
+		{
+			storage: 'numeric',
+			oid: 1700,
+			declared: { type: 'decimal', js: 'number' },
+			converted: 21,
+		},
+	] as const)(
+		'restores the parser selected for each $storage result position (#1622)',
+		async ({ storage, oid, declared, converted }) => {
+			let selections = 0;
+			const pool = new pg.Pool({
+				connectionString: process.env.DATABASE_URL,
+				max: 1,
+				types: {
+					getTypeParser: ((requested: number, format: 'text') => {
+						if (requested !== oid)
+							return pg.types.getTypeParser(requested, format);
+						const selection = ++selections;
+						return (value: string) => `${selection}:${value}`;
+					}) as typeof pg.types.getTypeParser,
+				},
+			});
+			try {
+				await pool.query(`
+					CREATE TEMP TABLE position_parsers (
+						id integer PRIMARY KEY,
+						declared ${storage}, "left" ${storage}, "right" ${storage}
+					);
+					INSERT INTO position_parsers VALUES (1, 21, -22, -23);
+				`);
+				const orm = createOrm({
+					schema: schema({
+						position_parsers: {
+							id: { type: 'integer', primaryKey: true },
+							declared,
+							left: declared,
+							right: declared,
+						},
+					}),
+					adapter: createPgAdapter(pool),
+				});
+				const expressions = [
+					fn('abs', exprRef('left')).as('leftAbs'),
+					fn('abs', exprRef('right')).as('rightAbs'),
+				] as const;
+				const mixed = orm
+					.select('position_parsers')
+					.columns(['id', 'declared', ...expressions]);
+				await expect(mixed.all()).resolves.toStrictEqual([
+					{ id: 1, declared: converted, leftAbs: '2:22', rightAbs: '3:23' },
+				]);
+				selections = 0;
+				const streamed: unknown[] = [];
+				for await (const row of mixed.stream()) streamed.push(row);
+				expect(streamed).toStrictEqual([
+					{ id: 1, declared: converted, leftAbs: '2:22', rightAbs: '3:23' },
+				]);
+				selections = 0;
+				await expect(
+					orm
+						.select('position_parsers')
+						.columns([...expressions])
+						.all(),
+				).resolves.toStrictEqual([{ leftAbs: '1:22', rightAbs: '2:23' }]);
+			} finally {
+				await pool.end();
+			}
+		},
+	);
+
 	it('releases a failed text transport after the first described row (#351)', async () => {
 		const binaryConfig = {
 			connectionString: process.env.DATABASE_URL,

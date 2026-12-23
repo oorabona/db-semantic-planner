@@ -444,9 +444,10 @@ function observeNqlArrayResult<T extends QueryResultRow>(
 					...(reason !== undefined && { reason }),
 				};
 }
+/** One entry per result position; only deferred numeric positions hold a parser. */
 const selectedNumericTextParsers = new WeakMap<
 	object,
-	ReadonlyMap<number, TextFieldParser>
+	readonly (TextFieldParser | undefined)[]
 >();
 const cursorResultParsers = new WeakMap<
 	object,
@@ -464,9 +465,7 @@ function restoreUnconvertedNumericFields(
 		for (const [index, slot] of slots.entries()) {
 			if (slot.conversion !== undefined) continue;
 			const fieldIndex = index + offset;
-			const oid = result.fields[fieldIndex]!.dataTypeID;
-			if (oid !== 20 && oid !== 1700) continue;
-			const parser = parsers.get(oid);
+			const parser = parsers[fieldIndex];
 			const value = row[fieldIndex];
 			if (typeof value === 'string' && parser !== undefined)
 				row[fieldIndex] = parser(value);
@@ -9565,7 +9564,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						binary?: boolean;
 						types?: { getTypeParser: typeof pg.types.getTypeParser };
 					});
-			const numericTextParsers = new Map<number, TextFieldParser>();
+			// pg selects a parser for each position in its row description.
+			const numericTextParsers: (TextFieldParser | undefined)[] = [];
 			const cursorRead =
 				textResults === 'cursor' || textResults === 'cursor-text';
 			const cursorParsers: DeferredFieldParser[] | undefined = cursorRead
@@ -9577,12 +9577,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				query.types = {
 					getTypeParser(oid, format) {
 						if (format === 'text' && (oid === 20 || oid === 1700)) {
-							numericTextParsers.set(
-								oid,
-								selectedTypes.getTypeParser(oid, 'text'),
-							);
+							numericTextParsers.push(selectedTypes.getTypeParser(oid, 'text'));
 							return (value: string) => value;
 						}
+						numericTextParsers.push(undefined);
 						return selectedTypes.getTypeParser(oid, format);
 					},
 				};
@@ -9596,9 +9594,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								format === 'text' &&
 								(oid === 20 || oid === 1700)
 							) {
-								numericTextParsers.set(oid, client.getTypeParser(oid, 'text'));
+								numericTextParsers.push(client.getTypeParser(oid, 'text'));
 								return (value: string) => value;
 							}
+							numericTextParsers.push(undefined);
 							const parser = client.getTypeParser(oid, format);
 							// pg normalizes binary input to a Buffer in object mode.
 							// Give the same input to the selected client's parser.
