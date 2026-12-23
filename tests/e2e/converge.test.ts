@@ -2308,6 +2308,8 @@ describe('PostgreSQL schema migration', () => {
 				readonly tags: readonly string[];
 				readonly setting: string;
 				readonly value: string;
+				/** Only a statement matching this regular expression counts. */
+				readonly statement?: string;
 			},
 			work: (session: {
 				readonly pool: pg.Pool;
@@ -2338,6 +2340,7 @@ describe('PostgreSQL schema migration', () => {
 						`
 							CREATE FUNCTION ${handler}() RETURNS event_trigger
 							LANGUAGE plpgsql AS $$ BEGIN
+								IF current_query() !~ '${input.statement ?? ''}' THEN RETURN; END IF;
 								RAISE NOTICE 'setting % % under %', TG_TAG,
 									(SELECT min(command.object_identity) FROM pg_event_trigger_ddl_commands() command WHERE TG_TAG LIKE '% ' || upper(command.object_type)),
 									current_setting('${input.setting}');
@@ -2418,7 +2421,7 @@ describe('PostgreSQL schema migration', () => {
 				'type' | 'originalDbType'
 			>;
 			readonly authored: string;
-			/** The default `ADD COLUMN` accepts: a literal, so no function call. */
+			/** `migratePg` adds a column to a managed table with a literal default only. */
 			readonly literal?: string;
 			readonly stored: string;
 		}[];
@@ -2833,15 +2836,25 @@ describe('PostgreSQL schema migration', () => {
 		);
 
 		it.each([
-			{ statement: 'ALTER TABLE ... DROP COLUMN', kind: 'drop_column' },
-			{ statement: 'ALTER TABLE ... ADD COLUMN', kind: 'add_column' },
-			{ statement: 'ALTER TABLE ... TYPE', kind: 'alter_column_type' },
+			{ statement: 'ALTER TABLE .* DROP COLUMN "other"', kind: 'drop_column' },
+			{ statement: 'ALTER TABLE .* ADD COLUMN "another"', kind: 'add_column' },
 			{
-				statement: 'ALTER TABLE ... SET NOT NULL',
+				statement: 'ALTER TABLE .* "other" TYPE ',
+				kind: 'alter_column_type',
+			},
+			{
+				statement: 'ALTER TABLE .* "other" SET NOT NULL',
 				kind: 'alter_column_nullable',
 			},
-			{ statement: 'CREATE TYPE', kind: 'create_enum' },
-			{ statement: 'CREATE SEQUENCE', kind: 'create_sequence' },
+			{
+				statement: 'ALTER TABLE .* "other" DROP NOT NULL',
+				kind: 'alter_column_nullable',
+			},
+			{ statement: 'CREATE TYPE .*"setting_enum"', kind: 'create_enum' },
+			{
+				statement: 'CREATE SEQUENCE .*"setting_sequence"',
+				kind: 'create_sequence',
+			},
 		])(
 			'compares expressions under the configured time zone when only $statement on scratch objects fires the trigger (#1745)',
 			async ({ statement, kind }) => {
@@ -2859,7 +2872,7 @@ describe('PostgreSQL schema migration', () => {
 								{
 									...other,
 									...(kind === 'alter_column_type' ? { type: 'bigint' } : {}),
-									nullable: kind !== 'alter_column_nullable',
+									nullable: !statement.includes('SET NOT NULL'),
 								},
 								...(kind === 'add_column'
 									? [{ ...other, name: 'another' }]
@@ -2868,13 +2881,18 @@ describe('PostgreSQL schema migration', () => {
 				const tag = statement.split(' ').slice(0, 2).join(' ');
 				try {
 					await withSettingTrigger(
-						{ tags: [tag], setting: 'TimeZone', value: 'Pacific/Honolulu' },
+						{
+							tags: [tag],
+							setting: 'TimeZone',
+							value: 'Pacific/Honolulu',
+							statement,
+						},
 						async ({ pool, triggerSql, fired }) => {
 							await pool.query(`
 								CREATE TABLE "${schema}"."${name}" (
 									"id" integer NOT NULL PRIMARY KEY,
 									"at" timestamptz DEFAULT ${authored},
-									"other" integer,
+									"other" integer ${statement.includes('DROP NOT NULL') ? 'NOT NULL' : ''},
 									CONSTRAINT "${name}_check" CHECK (at >= ${authored})
 								);
 								CREATE INDEX "${name}_partial" ON "${schema}"."${name}" ("id") WHERE at >= ${authored};`);
@@ -2933,9 +2951,9 @@ describe('PostgreSQL schema migration', () => {
 									)
 									.map((change) => change.kind),
 							).toStrictEqual([kind]);
-							expect(fired[0]).toMatch(
-								new RegExp(`^${tag} .* under Asia/Tokyo$`),
-							);
+							expect(
+								new Set(fired.map((line) => line.split(' under ')[1])),
+							).toStrictEqual(new Set(['Asia/Tokyo']));
 						},
 					);
 				} finally {
@@ -2944,64 +2962,67 @@ describe('PostgreSQL schema migration', () => {
 			},
 		);
 
-		it('reports an owned CHECK healthy under the configured time zone when a trigger changes it on the scratch table (#1745)', async () => {
-			const authored = "TIMESTAMPTZ '2026-03-01 02:00:00'";
-			const name = 'setting_owned';
-			const checkName = `${name}_check`;
-			const observed: unknown[] = [];
-			const repair = vi.fn(async () => {});
-			try {
-				await withSettingTrigger(
-					{
-						tags: ['CREATE TABLE'],
-						setting: 'TimeZone',
-						value: 'Pacific/Honolulu',
-					},
-					async ({ pool, triggerSql, fired }) => {
-						const desired = physical([
-							{
-								...table(name, false),
-								columns: [
-									{ name: 'id', type: 'integer', nullable: false },
-									{ name: 'at', type: 'timestamp', nullable: true },
-								],
-								checkConstraints: [
-									{ name: checkName, expression: `at >= ${authored}` },
-								],
-							},
-						]);
-						await migratePg(pool, { physical: desired });
-						for (const sql of triggerSql) await pool.query(sql);
-						await migratePg(pool, {
-							physical: desired,
-							steps: [
+		it.each(['CREATE TABLE', 'ALTER TABLE'])(
+			'reports an owned CHECK healthy under the configured time zone when a trigger changes it at %s on the scratch table (#1745)',
+			async (tag) => {
+				const authored = "TIMESTAMPTZ '2026-03-01 02:00:00'";
+				const name = 'setting_owned';
+				const checkName = `${name}_check`;
+				const observed: unknown[] = [];
+				const repair = vi.fn(async () => {});
+				try {
+					await withSettingTrigger(
+						{
+							tags: [tag],
+							setting: 'TimeZone',
+							value: 'Pacific/Honolulu',
+						},
+						async ({ pool, triggerSql, fired }) => {
+							const desired = physical([
 								{
-									kind: 'assert',
-									id: 'setting-owned',
-									digest: 'v1',
-									phase: 'after-generated-ddl',
-									owns: { checks: [{ table: name, name: checkName }] },
-									inspect: async (_tx, owned = emptyOwnedCheckInspection) => {
-										observed.push(owned.checks[0]?.state);
-										return owned.checks[0]?.state === 'healthy'
-											? 'healthy'
-											: 'unhealthy';
-									},
-									apply: repair,
+									...table(name, false),
+									columns: [
+										{ name: 'id', type: 'integer', nullable: false },
+										{ name: 'at', type: 'timestamp', nullable: true },
+									],
+									checkConstraints: [
+										{ name: checkName, expression: `at >= ${authored}` },
+									],
 								},
-							],
-						});
-						expect(new Set(observed)).toStrictEqual(new Set(['healthy']));
-						expect(repair).not.toHaveBeenCalled();
-						expect(
-							fired.some((line) => line.includes('dbsp_owned_check_')),
-						).toBe(true);
-					},
-				);
-			} finally {
-				await removalPool.query(`DROP TABLE IF EXISTS "${schema}"."${name}"`);
-			}
-		});
+							]);
+							await migratePg(pool, { physical: desired });
+							for (const sql of triggerSql) await pool.query(sql);
+							await migratePg(pool, {
+								physical: desired,
+								steps: [
+									{
+										kind: 'assert',
+										id: 'setting-owned',
+										digest: 'v1',
+										phase: 'after-generated-ddl',
+										owns: { checks: [{ table: name, name: checkName }] },
+										inspect: async (_tx, owned = emptyOwnedCheckInspection) => {
+											observed.push(owned.checks[0]?.state);
+											return owned.checks[0]?.state === 'healthy'
+												? 'healthy'
+												: 'unhealthy';
+										},
+										apply: repair,
+									},
+								],
+							});
+							expect(new Set(observed)).toStrictEqual(new Set(['healthy']));
+							expect(repair).not.toHaveBeenCalled();
+							expect(
+								fired.some((line) => line.includes('dbsp_owned_check_')),
+							).toBe(true);
+						},
+					);
+				} finally {
+					await removalPool.query(`DROP TABLE IF EXISTS "${schema}"."${name}"`);
+				}
+			},
+		);
 
 		it.each([
 			['migration comparison (#1609)', false],

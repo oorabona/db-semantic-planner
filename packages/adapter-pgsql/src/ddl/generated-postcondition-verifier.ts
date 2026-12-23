@@ -1648,10 +1648,11 @@ async function assertTemporaryTablePrivilege(
 
 /**
  * Stage a declaration on a copy of the target's shape. Either statement can
- * fire an event trigger that changes the session, so the settings found on
- * entry are put back after each: the declaration is parsed, and then rendered
- * by the caller's read, under them. The caller answers for those being the
- * settings the live object was created under.
+ * fire an event trigger that changes the session, so the four
+ * `PgGeneratedDdlSettings` values found on entry are put back after each, for
+ * the open transaction: the declaration is parsed, and then rendered by the
+ * caller's read, under them. The caller answers for those being the values the
+ * live object was created under.
  */
 async function stageOnScratchTable(
 	session: GeneratedPostconditionSession,
