@@ -2378,48 +2378,53 @@ describe('PostgreSQL schema migration', () => {
 			}
 		}
 
+		const settingCases = [
+			{
+				setting: 'TimeZone',
+				value: 'Pacific/Honolulu',
+				column: { type: 'timestamp' },
+				authored: "TIMESTAMPTZ '2026-03-01 02:00:00'",
+				literal: '2026-03-01 02:00:00',
+				stored: "'2026-03-01 02:00:00+09'::timestamp with time zone",
+			},
+			{
+				setting: 'DateStyle',
+				value: 'SQL, MDY',
+				column: { type: 'date' },
+				authored: "DATE '02/03/2026'",
+				literal: '02/03/2026',
+				stored: "'2026-03-02'::date",
+			},
+			{
+				setting: 'IntervalStyle',
+				value: 'postgres',
+				column: { type: 'string', originalDbType: 'interval' },
+				authored: "INTERVAL '-1 day 02:00:00'",
+				literal: '-1 day 02:00:00',
+				stored: "'-1 2:00:00'::interval",
+			},
+			{
+				setting: 'search_path',
+				value: 'public',
+				column: { type: 'integer' },
+				authored: 'setting_pick()',
+				stored: 'setting_pick()',
+			},
+		] as readonly {
+			readonly setting: string;
+			readonly value: string;
+			readonly column: Pick<
+				TableIR['columns'][number],
+				'type' | 'originalDbType'
+			>;
+			readonly authored: string;
+			/** The default `ADD COLUMN` accepts: a literal, so no function call. */
+			readonly literal?: string;
+			readonly stored: string;
+		}[];
+
 		it.each(
-			(
-				[
-					{
-						setting: 'TimeZone',
-						value: 'Pacific/Honolulu',
-						column: { type: 'timestamp' },
-						authored: "TIMESTAMPTZ '2026-03-01 02:00:00'",
-						stored: "'2026-03-01 02:00:00+09'::timestamp with time zone",
-					},
-					{
-						setting: 'DateStyle',
-						value: 'ISO, MDY',
-						column: { type: 'date' },
-						authored: "DATE '02/03/2026'",
-						stored: "'2026-03-02'::date",
-					},
-					{
-						setting: 'IntervalStyle',
-						value: 'postgres',
-						column: { type: 'string', originalDbType: 'interval' },
-						authored: "INTERVAL '-1 day 02:00:00'",
-						stored: "'-1 2:00:00'::interval",
-					},
-					{
-						setting: 'search_path',
-						value: 'public',
-						column: { type: 'integer' },
-						authored: 'setting_pick()',
-						stored: 'setting_pick()',
-					},
-				] satisfies readonly {
-					readonly setting: string;
-					readonly value: string;
-					readonly column: Pick<
-						TableIR['columns'][number],
-						'type' | 'originalDbType'
-					>;
-					readonly authored: string;
-					readonly stored: string;
-				}[]
-			).flatMap((row) => [
+			settingCases.flatMap((row) => [
 				// Installed by a step, the trigger spares the comparison's own scratch tables.
 				{ ...row, installed: 'after the comparison (#1612)' as const },
 				{ ...row, installed: 'before the call (#1745)' as const },
@@ -2497,8 +2502,6 @@ describe('PostgreSQL schema migration', () => {
 									predicates: expression,
 								})),
 							);
-							// The trigger left its value on this connection.
-							await pool.query('RESET ALL');
 							await expect(
 								migratePg(pool, { physical: declared }),
 							).resolves.toMatchObject({ kind: 'no-drift' });
@@ -2548,8 +2551,6 @@ describe('PostgreSQL schema migration', () => {
 							schema,
 						);
 						const observe = async (detail: Record<string, JsonValue>) => {
-							// The trigger leaves its value on this connection.
-							await pool.query('RESET ALL');
 							const client = await pool.connect();
 							try {
 								return await issuer.execute(
@@ -2600,7 +2601,6 @@ describe('PostgreSQL schema migration', () => {
 						).toMatchObject({
 							result: { value: { desiredCanonical: `(at >= ${stored})` } },
 						});
-						await pool.query('RESET ALL');
 						await expect(
 							migratePg(
 								pool,
@@ -2747,64 +2747,259 @@ describe('PostgreSQL schema migration', () => {
 			}
 		});
 
-		it('adds columns under the configured time zone when a trigger changes it at every ALTER TABLE (#1612)', async () => {
-			const initial: TableIR = {
-				...table('setting_added', false),
-				columns: [{ name: 'id', type: 'integer', nullable: false }],
-			};
-			const desired: TableIR = {
-				...initial,
-				columns: [
-					...initial.columns,
-					{ name: 'a_count', type: 'integer', nullable: false, default: 0 },
-					{
-						name: 'b_at',
-						type: 'timestamp',
-						originalDbType: 'timestamptz',
-						nullable: false,
-						default: '2026-03-01 02:00:00',
-					},
-				],
-			};
+		it.each(settingCases)(
+			'adds columns and a partial index to a managed table under the configured $setting when a trigger changes it at every statement (#1612)',
+			async ({ setting, value, column, authored, literal, stored }) => {
+				const configured = `"${schema}_configured"`;
+				const initial: TableIR = {
+					...table('setting_added', false),
+					columns: [{ name: 'id', type: 'integer', nullable: false }],
+				};
+				const desired: TableIR = {
+					...initial,
+					columns: [
+						...initial.columns,
+						{ name: 'a_count', type: 'integer', nullable: false, default: 0 },
+						{
+							name: 'chosen',
+							...column,
+							...(literal === undefined
+								? { nullable: true }
+								: { nullable: false, default: literal }),
+						},
+					],
+					indexes: [
+						{
+							name: 'setting_added_partial',
+							columns: ['id'],
+							unique: false,
+							where: `chosen <> ${authored}`,
+						},
+					],
+				};
+				await removalPool.query(`
+				CREATE SCHEMA ${configured};
+				CREATE FUNCTION ${configured}.setting_pick() RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT 1';
+				CREATE FUNCTION public.setting_pick() RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT 2';`);
+				try {
+					await withSettingTrigger(
+						{ tags: ['ALTER TABLE', 'CREATE INDEX'], setting, value },
+						async ({ pool, triggerSql, fired, storedExpressions }) => {
+							await migratePg(pool, { physical: physical([initial]) });
+							const { found } = (
+								await pool.query(
+									`SELECT current_setting('${setting}') AS found`,
+								)
+							).rows[0];
+							for (const sql of triggerSql) await pool.query(sql);
+							await expect(
+								migratePg(pool, {
+									physical: physical([desired]),
+									existingTableIndexes: 'build-in-transaction',
+								}),
+							).resolves.toStrictEqual({
+								kind: 'applied',
+								applied: ['add_column', 'add_column', 'create_index'],
+							});
+							expect(await storedExpressions()).toStrictEqual([
+								{
+									table: 'setting_added',
+									defaults:
+										literal === undefined
+											? 'a_count = 0'
+											: `a_count = 0; chosen = ${stored}`,
+									checks: null,
+									predicates: `(chosen <> ${stored})`,
+								},
+							]);
+							expect(
+								fired.filter((line) =>
+									line.includes(` ${schema}.setting_added`),
+								),
+							).toStrictEqual([
+								`ALTER TABLE ${schema}.setting_added under ${found}`,
+								`ALTER TABLE ${schema}.setting_added under ${found}`,
+								`CREATE INDEX ${schema}.setting_added_partial under ${found}`,
+							]);
+						},
+					);
+				} finally {
+					await removalPool.query(`
+					DROP TABLE IF EXISTS "${schema}".setting_added;
+					DROP FUNCTION public.setting_pick();
+					DROP SCHEMA ${configured} CASCADE;`);
+				}
+			},
+		);
+
+		it.each([
+			{ statement: 'ALTER TABLE ... DROP COLUMN', kind: 'drop_column' },
+			{ statement: 'ALTER TABLE ... ADD COLUMN', kind: 'add_column' },
+			{ statement: 'ALTER TABLE ... TYPE', kind: 'alter_column_type' },
+			{
+				statement: 'ALTER TABLE ... SET NOT NULL',
+				kind: 'alter_column_nullable',
+			},
+			{ statement: 'CREATE TYPE', kind: 'create_enum' },
+			{ statement: 'CREATE SEQUENCE', kind: 'create_sequence' },
+		])(
+			'compares expressions under the configured time zone when only $statement on scratch objects fires the trigger (#1745)',
+			async ({ statement, kind }) => {
+				const authored = "TIMESTAMPTZ '2026-03-01 02:00:00'";
+				const name = 'setting_shaped';
+				const other = {
+					name: 'other',
+					type: 'integer',
+					nullable: true,
+				} as const;
+				const reshaped: TableIR['columns'] =
+					kind === 'drop_column'
+						? []
+						: [
+								{
+									...other,
+									...(kind === 'alter_column_type' ? { type: 'bigint' } : {}),
+									nullable: kind !== 'alter_column_nullable',
+								},
+								...(kind === 'add_column'
+									? [{ ...other, name: 'another' }]
+									: []),
+							];
+				const tag = statement.split(' ').slice(0, 2).join(' ');
+				try {
+					await withSettingTrigger(
+						{ tags: [tag], setting: 'TimeZone', value: 'Pacific/Honolulu' },
+						async ({ pool, triggerSql, fired }) => {
+							await pool.query(`
+								CREATE TABLE "${schema}"."${name}" (
+									"id" integer NOT NULL PRIMARY KEY,
+									"at" timestamptz DEFAULT ${authored},
+									"other" integer,
+									CONSTRAINT "${name}_check" CHECK (at >= ${authored})
+								);
+								CREATE INDEX "${name}_partial" ON "${schema}"."${name}" ("id") WHERE at >= ${authored};`);
+							for (const sql of triggerSql) await pool.query(sql);
+							const diff = await comparePhysicalDatabaseSchema(
+								createPgAdapter(pool),
+								createPgPhysicalModel({
+									mode: 'physical',
+									schema,
+									model: model(
+										[
+											{
+												...table(name, false),
+												columns: [
+													{ name: 'id', type: 'integer', nullable: false },
+													{
+														name: 'at',
+														type: 'timestamp',
+														originalDbType: 'timestamptz',
+														nullable: true,
+														default: { sql: authored },
+													},
+													...reshaped,
+												],
+												checkConstraints: [
+													{
+														name: `${name}_check`,
+														expression: `at >= ${authored}`,
+													},
+												],
+												indexes: [
+													{
+														name: `${name}_partial`,
+														columns: ['id'],
+														unique: false,
+														where: `at >= ${authored}`,
+													},
+												],
+											},
+										],
+										kind === 'create_sequence'
+											? [{ name: 'setting_sequence' }]
+											: [],
+										kind === 'create_enum'
+											? [{ name: 'setting_enum', values: ['a'] }]
+											: [],
+									),
+								}),
+							);
+							expect(
+								diff.changes
+									.filter(
+										(change) =>
+											change.table === name ||
+											/setting_(enum|sequence)/.test(JSON.stringify(change)),
+									)
+									.map((change) => change.kind),
+							).toStrictEqual([kind]);
+							expect(fired[0]).toMatch(
+								new RegExp(`^${tag} .* under Asia/Tokyo$`),
+							);
+						},
+					);
+				} finally {
+					await removalPool.query(`DROP TABLE IF EXISTS "${schema}"."${name}"`);
+				}
+			},
+		);
+
+		it('reports an owned CHECK healthy under the configured time zone when a trigger changes it on the scratch table (#1745)', async () => {
+			const authored = "TIMESTAMPTZ '2026-03-01 02:00:00'";
+			const name = 'setting_owned';
+			const checkName = `${name}_check`;
+			const observed: unknown[] = [];
+			const repair = vi.fn(async () => {});
 			try {
 				await withSettingTrigger(
 					{
-						tags: ['ALTER TABLE'],
+						tags: ['CREATE TABLE'],
 						setting: 'TimeZone',
 						value: 'Pacific/Honolulu',
 					},
-					async ({ pool, triggerSql, fired, storedExpressions }) => {
-						await migratePg(pool, { physical: physical([initial]) });
-						for (const sql of triggerSql) await pool.query(sql);
-						await expect(
-							migratePg(pool, { physical: physical([desired]) }),
-						).resolves.toStrictEqual({
-							kind: 'applied',
-							applied: ['add_column', 'add_column'],
-						});
-						expect(await storedExpressions()).toStrictEqual([
+					async ({ pool, triggerSql, fired }) => {
+						const desired = physical([
 							{
-								table: 'setting_added',
-								defaults:
-									"a_count = 0; b_at = '2026-03-01 02:00:00+09'::timestamp with time zone",
-								checks: null,
-								predicates: null,
+								...table(name, false),
+								columns: [
+									{ name: 'id', type: 'integer', nullable: false },
+									{ name: 'at', type: 'timestamp', nullable: true },
+								],
+								checkConstraints: [
+									{ name: checkName, expression: `at >= ${authored}` },
+								],
 							},
 						]);
+						await migratePg(pool, { physical: desired });
+						for (const sql of triggerSql) await pool.query(sql);
+						await migratePg(pool, {
+							physical: desired,
+							steps: [
+								{
+									kind: 'assert',
+									id: 'setting-owned',
+									digest: 'v1',
+									phase: 'after-generated-ddl',
+									owns: { checks: [{ table: name, name: checkName }] },
+									inspect: async (_tx, owned = emptyOwnedCheckInspection) => {
+										observed.push(owned.checks[0]?.state);
+										return owned.checks[0]?.state === 'healthy'
+											? 'healthy'
+											: 'unhealthy';
+									},
+									apply: repair,
+								},
+							],
+						});
+						expect(new Set(observed)).toStrictEqual(new Set(['healthy']));
+						expect(repair).not.toHaveBeenCalled();
 						expect(
-							fired.filter((line) =>
-								line.startsWith(`ALTER TABLE ${schema}.setting_added `),
-							),
-						).toStrictEqual([
-							`ALTER TABLE ${schema}.setting_added under Asia/Tokyo`,
-							`ALTER TABLE ${schema}.setting_added under Asia/Tokyo`,
-						]);
+							fired.some((line) => line.includes('dbsp_owned_check_')),
+						).toBe(true);
 					},
 				);
 			} finally {
-				await removalPool.query(
-					`DROP TABLE IF EXISTS "${schema}".setting_added`,
-				);
+				await removalPool.query(`DROP TABLE IF EXISTS "${schema}"."${name}"`);
 			}
 		});
 

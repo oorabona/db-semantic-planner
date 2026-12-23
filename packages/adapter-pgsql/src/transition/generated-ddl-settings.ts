@@ -50,7 +50,7 @@ export async function applyPgGeneratedDdlSettings(
 	);
 }
 
-/** Run one scratch statement, then undo what a trigger did to the session. */
+/** Run one scratch statement; under an event trigger, put the DDL settings back after it. */
 export type PgScratchDdlRunner = (
 	executor: TransitionJournalQueryable,
 	sql: string,

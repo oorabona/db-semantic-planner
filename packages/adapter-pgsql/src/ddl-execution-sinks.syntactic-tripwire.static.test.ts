@@ -167,7 +167,11 @@ function hasDdlSink(source: string, file: string): boolean {
 				node.expression.text === 'runScratchDdl') ||
 				(ts.isPropertyAccessExpression(node.expression) &&
 					node.expression.name.text === 'executeScratchDdl')) &&
-			node.arguments.some(isDdlSqlExpression)
+			node.arguments.some(
+				(argument) =>
+					isDdlSqlExpression(argument) ||
+					(ts.isIdentifier(argument) && ddlBindings.has(argument.text)),
+			)
 		)
 			found = true;
 		if (
@@ -216,6 +220,8 @@ describe('SC-65 DDL execution syntactic tripwire', () => {
 	it.each([
 		"await scope.executeScratchDdl('CREATE TEMP TABLE scratch (id integer)');",
 		"await runScratchDdl(executor, 'CREATE TEMP TABLE scratch (id integer)');",
+		"const sql = 'CREATE TEMP TABLE scratch (id integer)'; await scope.executeScratchDdl(sql);",
+		"const sql = 'CREATE TEMP TABLE scratch (id integer)'; await runScratchDdl(executor, sql);",
 	])('rejects DDL sent through a scratch runner: %s', (source) => {
 		expect(hasDdlSink(source, 'scratch.ts')).toBe(true);
 	});

@@ -164,7 +164,7 @@ export type PgsqlCanonicalizationScope = {
 		sql: string,
 		parameters?: readonly unknown[],
 	): Promise<T[]>;
-	/** Run scratch DDL, then undo what a DDL event trigger did to the session. */
+	/** Run scratch DDL; under an event trigger, put the DDL settings back after it. */
 	executeScratchDdl(sql: string): Promise<void>;
 	transaction<T>(
 		fn: (scope: PgsqlCanonicalizationScope) => Promise<T>,
