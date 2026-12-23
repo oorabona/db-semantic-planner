@@ -1002,7 +1002,7 @@ describe('introspect', () => {
 					return queryResult(rows);
 				}
 
-				if (normalized.includes("pk.contype = 'p'")) {
+				if (normalized.includes('FROM information_schema.table_constraints')) {
 					const rows = [{ table_name: 'jobQueue', column_name: 'id' }];
 					return queryResult(rows);
 				}

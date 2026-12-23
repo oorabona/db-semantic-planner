@@ -418,7 +418,7 @@ class FakeEnumValueLiveDiffClient implements FakeQueryableClient {
 			};
 		}
 
-		if (normalized.includes("pk.contype = 'p'")) {
+		if (normalized.includes('FROM information_schema.table_constraints')) {
 			return {
 				rows: [{ table_name: 'jobs', column_name: 'id' }],
 				rowCount: 1,

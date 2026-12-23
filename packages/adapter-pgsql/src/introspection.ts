@@ -647,18 +647,17 @@ async function queryAllCatalogs(
 				[schema],
 			),
 		() =>
-			// 2. Primary keys, by the owning table: a constraint name is unique per table only
+			// 2. Primary keys. PostgreSQL makes a constraint name unique per table only.
 			pool.query<RawPrimaryKey>(
-				`SELECT rel.relname AS table_name, att.attname AS column_name
-			 FROM pg_catalog.pg_constraint pk
-			 JOIN pg_catalog.pg_class rel ON rel.oid = pk.conrelid
-			 JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
-			 CROSS JOIN LATERAL unnest(pk.conkey) WITH ORDINALITY AS key(attnum, position)
-			 JOIN pg_catalog.pg_attribute att
-			   ON att.attrelid = pk.conrelid AND att.attnum = key.attnum
-			 WHERE pk.contype = 'p'
-			   AND ns.nspname = $1
-			 ORDER BY rel.relname, key.position`,
+				`SELECT tc.table_name, kcu.column_name
+			 FROM information_schema.table_constraints tc
+			 JOIN information_schema.key_column_usage kcu
+			   ON tc.constraint_name = kcu.constraint_name
+			   AND tc.table_schema = kcu.table_schema
+			   AND tc.table_name = kcu.table_name
+			 WHERE tc.constraint_type = 'PRIMARY KEY'
+			   AND tc.table_schema = $1
+			 ORDER BY tc.table_name, kcu.ordinal_position`,
 				[schema],
 			),
 		() =>
@@ -1521,13 +1520,7 @@ function findLateBoundSequenceNames(
 /** Build a single TableIR from all pre-grouped maps. */
 function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 	const rawCols = ctx.tableColumns.get(tableName) ?? [];
-	// The key comes from pg_constraint, the columns from a view filtered by
-	// privilege: a key with a hidden column is omitted, never truncated.
-	const visibleColumns = new Set(rawCols.map((col) => col.column_name));
-	const catalogKey = ctx.tablePKs.get(tableName);
-	const pkCols = catalogKey?.every((column) => visibleColumns.has(column))
-		? catalogKey
-		: undefined;
+	const pkCols = ctx.tablePKs.get(tableName);
 	const uniqueColumns = ctx.uniqueColumns.get(tableName);
 
 	const columns: ColumnIR[] = rawCols.map((col) => {
