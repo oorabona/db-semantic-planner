@@ -7946,6 +7946,75 @@ describe('PostgreSQL schema migration', () => {
 		expect(constraintScans).toEqual([1]);
 	});
 
+	it.each([
+		[
+			'table',
+			'late_drift_b',
+			(target: string) =>
+				`ALTER TABLE "${target}"."late_drift_b" ADD COLUMN "extra" integer`,
+		],
+		[
+			'sequence',
+			'late_drift_sequence',
+			(target: string) =>
+				`ALTER SEQUENCE "${target}"."late_drift_sequence" INCREMENT BY 7`,
+		],
+	] as const)(
+		'adopts nothing when a later %s changes after planning',
+		async (_kind, changed, change) => {
+			const target = `converge_late_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+			const pool = await getTestPool();
+			await createSchema(target);
+			const original = pg.Client.prototype.query;
+			let executionStarts = 0;
+			let query: { mockRestore(): void } | undefined;
+			try {
+				for (const name of ['late_drift_a', 'late_drift_b'])
+					await pool.query(
+						`CREATE TABLE "${target}"."${name}" ("id" integer PRIMARY KEY, "nickname" varchar)`,
+					);
+				await pool.query(`CREATE SEQUENCE "${target}"."late_drift_sequence"`);
+				query = vi
+					.spyOn(pg.Client.prototype, 'query')
+					.mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+						// Planning reads the database name once; the second read starts execution.
+						if (
+							args[0] === 'SELECT current_database() AS database_id' &&
+							++executionStarts === 2
+						)
+							return pool
+								.query(change(target))
+								.then(() => Reflect.apply(original, this, args));
+						return Reflect.apply(original, this, args);
+					} as typeof original);
+				await expect(
+					migratePgInternal(
+						pool,
+						model(
+							[table('late_drift_a'), table('late_drift_b')],
+							[{ name: 'late_drift_sequence' }],
+						),
+						{ schema: target, initialize: 'adopt-existing' },
+					),
+				).rejects.toMatchObject({
+					refusal: 'adoption-refused',
+					message: expect.stringContaining(changed),
+				});
+				expect(executionStarts).toBe(2);
+				query.mockRestore();
+				query = undefined;
+				await expect(
+					pool.query(
+						`SELECT count(*)::int AS count FROM "${target}"."dbsp_ledger_event" WHERE event_kind IN ('adopt-intent', 'adopt')`,
+					),
+				).resolves.toMatchObject({ rows: [{ count: 0 }] });
+			} finally {
+				query?.mockRestore();
+				await dropSchema(target);
+			}
+		},
+	);
+
 	it('finds the same adoption differences from a shared catalogue read', async () => {
 		const pool = await getTestPool();
 		await pool.query(`
@@ -8021,7 +8090,12 @@ describe('PostgreSQL schema migration', () => {
 			expect(separate.get('shared_parent')).toEqual([]);
 			expect(separate.get('shared_child')).toEqual([]);
 			expect(separate.get('shared_drift')).toMatchObject([
-				{ kind: 'add_column', table: 'shared_drift', column: 'nickname' },
+				{
+					kind: 'add_column',
+					table: 'shared_drift',
+					column: 'nickname',
+					destructive: false,
+				},
 			]);
 			for (const order of [tables, [...tables].reverse()]) {
 				const catalogRead = {};

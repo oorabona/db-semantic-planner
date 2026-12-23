@@ -856,12 +856,15 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 		await pool.query(
 			`ALTER TABLE ${quote(schema)}.orders ADD CONSTRAINT orders_customer_id_fkey FOREIGN KEY (customer_id) REFERENCES ${quote(schema)}.customers(id)`,
 		);
-		const applied = await runApply(
-			reviewed.runId,
-			{ db: process.env.DATABASE_URL!, planDigest: reviewed.planDigest },
-			pool,
+		const applied = await countCatalogReads(() =>
+			runApply(
+				reviewed.runId,
+				{ db: process.env.DATABASE_URL!, planDigest: reviewed.planDigest },
+				pool,
+			),
 		);
-		expect(applied).toMatchObject({ outcome: 'adoption-refused' });
+		expect(applied.result).toMatchObject({ outcome: 'adoption-refused' });
+		expect(applied.reads).toBe(1);
 		await expect(
 			pool.query(
 				`SELECT count(*)::int AS count FROM ${quote(schema)}.dbsp_ledger_event WHERE address_name IN ('customers', 'orders') AND event_kind IN ('adopt-intent', 'adopt')`,
@@ -1714,9 +1717,13 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 
 		it('adopts, then refuses after a switch, through the fallback adoption check on the claimed session of a one-connection pool', async () => {
 			const control = unique('unit13');
+			const beforeAny = unique('unit13');
+			const afterFirst = unique('unit13');
 			const { database: databaseId, schemas: names } = await fixture(
 				unique('unit13'),
 				control,
+				beforeAny,
+				afterFirst,
 			);
 			const schema = names[0]!;
 			// camelCase tables and column under snake_case: the fallback names the recorded shape with the plan's casing.
@@ -1738,8 +1745,21 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				'utf8',
 			);
 			schemaFiles.push(schemaFile);
-			/** Runs the reviewed plan with no verifier on a one-connection pool; `switchAt` names the claim to switch at. */
-			const fallbackRun = async (target: string, switchAt: boolean) => {
+			/** Runs the reviewed plan with no verifier on a one-connection pool; `switchAt` names when the foreign key changes. */
+			const fallbackRun = async (
+				target: string,
+				switchAt:
+					| 'never'
+					| 'before any check'
+					| 'after the first adoption'
+					| 'in the claim',
+			) => {
+				const change = () =>
+					switchToNotEnforced(
+						target,
+						'customer_orders',
+						'fk_customer_orders_customer_id',
+					);
 				await (await getTestPool()).query(
 					`CREATE TABLE ${quote(target)}.customer_accounts (id integer PRIMARY KEY); CREATE TABLE ${quote(target)}.customer_orders (id integer PRIMARY KEY, customer_id integer); ALTER TABLE ${quote(target)}.customer_orders ADD CONSTRAINT fk_customer_orders_customer_id FOREIGN KEY (customer_id) REFERENCES ${quote(target)}.customer_accounts(id)`,
 				);
@@ -1762,6 +1782,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 					max: 1,
 				});
 				let reached = 0;
+				let committed = 0;
 				try {
 					const run = await countCatalogReads(() =>
 						executeGeneratorPlan({
@@ -1782,36 +1803,62 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 								}),
 							),
 							runId: reviewed.runId,
-							recordAttempt: async () => undefined,
+							recordAttempt: async () => {
+								if (switchAt === 'before any check') await change();
+							},
 							observer: async (point) => {
+								if (point === 'commit-acknowledged') {
+									committed += 1;
+									if (
+										switchAt === 'after the first adoption' &&
+										committed === 1
+									)
+										await change();
+								}
 								if (point !== 'post-lock-integrity-before-append') return;
 								reached += 1;
-								if (switchAt && reached === ordersClaim)
-									await switchToNotEnforced(
-										target,
-										'customer_orders',
-										'fk_customer_orders_customer_id',
-									);
+								if (switchAt === 'in the claim' && reached === ordersClaim)
+									await change();
 							},
 						}),
 					);
-					expect(reached).toBeGreaterThanOrEqual(ordersClaim);
-					// One before the first claim, then two for each table.
-					expect(run.reads).toBe(5);
-					return run.result;
+					return { outcome: run.result.outcome, reads: run.reads, reached };
 				} finally {
 					await runPool.end();
 				}
 			};
 
-			await expect(fallbackRun(control, false)).resolves.toMatchObject({
+			// Reads: one before the first claim, then two for each table.
+			await expect(fallbackRun(control, 'never')).resolves.toEqual({
 				outcome: 'completed',
+				reads: 5,
+				reached: 2,
 			});
 			await expect(adoptEvents(control, 'customer_orders')).resolves.toBe(1);
-			await expect(fallbackRun(schema, true)).resolves.toMatchObject({
+			await expect(fallbackRun(schema, 'in the claim')).resolves.toEqual({
 				outcome: 'adoption-refused',
+				reads: 5,
+				reached: 2,
 			});
 			await expect(adoptEvents(schema, 'customer_orders')).resolves.toBe(0);
+			await expect(fallbackRun(beforeAny, 'before any check')).resolves.toEqual(
+				{ outcome: 'adoption-refused', reads: 1, reached: 0 },
+			);
+			await expect(adoptEvents(beforeAny, 'customer_accounts')).resolves.toBe(
+				0,
+			);
+			// The second table is refused before its claim opens.
+			await expect(
+				fallbackRun(afterFirst, 'after the first adoption'),
+			).resolves.toEqual({
+				outcome: 'adoption-refused',
+				reads: 4,
+				reached: 1,
+			});
+			await expect(adoptEvents(afterFirst, 'customer_accounts')).resolves.toBe(
+				1,
+			);
+			await expect(adoptEvents(afterFirst, 'customer_orders')).resolves.toBe(0);
 		});
 	});
 
