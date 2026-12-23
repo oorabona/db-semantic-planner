@@ -53,6 +53,7 @@ import {
 	type PgObservedConstraints,
 	pgObservedConstraints,
 } from './physical-model/observed-constraints.js';
+import { releasePgCheckout, watchPgCheckout } from './pool-checkout.js';
 import {
 	DBSP_META_SCHEMA,
 	isDbspLedgerInfrastructureTable,
@@ -1950,24 +1951,22 @@ async function readOwnedCurrentSchema(
 	pool: Pool,
 	read: (executor: CatalogQueryExecutor) => Promise<IntrospectedModelIR>,
 ): Promise<IntrospectedModelIR> {
-	const client = await pool.connect();
-	return guardCatalogTransport(client, async () => {
-		let releaseError: Error | true | undefined;
-		try {
-			// A transaction-mode pooler can reassign even a checked-out client
-			// between autocommit statements.
-			await client.query('BEGIN READ ONLY');
-			const model = await read(ownedCatalogExecutor(client, true));
-			await client.query('ROLLBACK');
-			return model;
-		} catch (error) {
-			// Discard the checkout if the transaction or its cleanup failed.
-			releaseError = error instanceof Error ? error : true;
-			throw error;
-		} finally {
-			client.release(releaseError);
-		}
-	});
+	const client = watchPgCheckout(await pool.connect());
+	let releaseError: Error | true | undefined;
+	try {
+		// A transaction-mode pooler can reassign even a checked-out client
+		// between autocommit statements.
+		await client.query('BEGIN READ ONLY');
+		const model = await read(ownedCatalogExecutor(client, true));
+		await client.query('ROLLBACK');
+		return model;
+	} catch (error) {
+		// Discard the checkout if the transaction or its cleanup failed.
+		releaseError = error instanceof Error ? error : true;
+		throw error;
+	} finally {
+		releasePgCheckout(client, releaseError);
+	}
 }
 
 /**

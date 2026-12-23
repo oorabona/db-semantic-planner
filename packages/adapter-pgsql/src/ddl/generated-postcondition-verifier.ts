@@ -5,6 +5,7 @@ import {
 	quoteTypeSchemaIdentifier,
 	stripDbTypeSchema,
 } from '../db-type.js';
+import { releasePgCheckout, watchPgCheckout } from '../pool-checkout.js';
 import {
 	applyPgGeneratedDdlSettings,
 	readPgGeneratedDdlSettings,
@@ -195,7 +196,7 @@ export async function withGeneratedPostconditionSession<T>(
 	work: (session: GeneratedPostconditionSession) => Promise<T>,
 	lockTimeoutMs?: number,
 ): Promise<T> {
-	const client = await executor.connect();
+	const client = watchPgCheckout(await executor.connect());
 	let result!: T;
 	let failed = false;
 	let failure: unknown;
@@ -217,14 +218,15 @@ export async function withGeneratedPostconditionSession<T>(
 		failed && !isSafeGeneratedPostconditionFailure(failure, capability);
 	try {
 		if (shouldEvict)
-			await client.release(
+			await releasePgCheckout(
+				client,
 				failure instanceof Error
 					? failure
 					: new Error('generated postcondition verification failed', {
 							cause: failure,
 						}),
 			);
-		else await client.release();
+		else await releasePgCheckout(client);
 	} catch (releaseError) {
 		if (failed)
 			throw new AggregateError(

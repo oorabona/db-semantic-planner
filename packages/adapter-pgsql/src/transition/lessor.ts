@@ -10,6 +10,7 @@ import type {
 	TransitionQueryClient,
 } from '@dbsp/types';
 import type { Pool, PoolClient } from 'pg';
+import { endPgCheckout, watchPgCheckout } from '../pool-checkout.js';
 import { classifyPgWrite } from './database-writability.js';
 
 export type PgTransitionRunLockResult<T> =
@@ -141,16 +142,18 @@ export async function acquirePgTransitionClient(
 				'acquired lease could be returned. Pass a pg Pool.',
 		);
 	}
+	watchPgCheckout(client);
+	const releaseLease = (error?: unknown) => {
+		const lost = endPgCheckout(client);
+		return release.call(client, error || lost);
+	};
 	try {
 		await configurePgUtf8({
 			query: (sql, params) => query.call(client, sql, params),
 		});
 	} catch (error) {
 		try {
-			release.call(
-				client,
-				error instanceof Error ? error : new Error(String(error)),
-			);
+			releaseLease(error instanceof Error ? error : new Error(String(error)));
 		} catch {
 			// The UTF-8 acquisition failure remains the useful result.
 		}
@@ -159,7 +162,7 @@ export async function acquirePgTransitionClient(
 	return Object.freeze({
 		client,
 		query: (sql: string, params?: unknown) => query.call(client, sql, params),
-		release: (error?: unknown) => release.call(client, error),
+		release: releaseLease,
 	});
 }
 
@@ -174,7 +177,7 @@ export async function withPgTransitionRunLock<T>(
 	runId: string,
 	callback: (target: ExclusiveTransitionTarget) => Promise<T>,
 ): Promise<PgTransitionRunLockResult<T>> {
-	const client = await pool.connect();
+	const client = watchPgCheckout(await pool.connect());
 	const key = advisoryKey(runId);
 	let locked = false;
 	let bodyFailed = false;
@@ -317,6 +320,7 @@ export async function withPgTransitionRunLock<T>(
 		// destroys a client when release receives a truthy error, which is the only
 		// safe cleanup because PostgreSQL releases session locks on disconnect.
 		try {
+			const lost = endPgCheckout(client);
 			const returned = client.release(
 				leaseReleaseFailure ??
 					cleanupFailure ??
@@ -330,7 +334,7 @@ export async function withPgTransitionRunLock<T>(
 						? new Error(
 								'PostgreSQL transition plan operation violated the exclusive session invariants',
 							)
-						: undefined),
+						: lost),
 			);
 			void Promise.resolve(returned).catch(() => undefined);
 		} catch {
