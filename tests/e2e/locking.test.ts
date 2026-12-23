@@ -925,13 +925,14 @@ describe('E15 — Row-level locking', () => {
 
 	it.each([
 		{
-			entryPoint: 'transaction()',
+			entryPoint: 'orm.transaction()',
 			errorClass: PgTransactionAbortSignalError,
 			run: (
 				adapter: PgAdapter,
 				fn: () => Promise<unknown>,
 				signal: AbortSignal,
-			): Promise<unknown> => adapter.transaction(fn, { signal }),
+			): Promise<unknown> =>
+				createOrm({ schema: jobSchema, adapter }).transaction(fn, { signal }),
 		},
 		{
 			entryPoint: 'withPinnedConnection()',
@@ -951,6 +952,16 @@ describe('E15 — Row-level locking', () => {
 				signal: AbortSignal,
 			): Promise<unknown> => adapter.withAdvisoryLock(1737n, fn, { signal }),
 		},
+		{
+			entryPoint: "withAdvisoryLock({ wait: 'try' })",
+			errorClass: PgPinnedConnectionAbortSignalError,
+			run: (
+				adapter: PgAdapter,
+				fn: () => Promise<unknown>,
+				signal: AbortSignal,
+			): Promise<unknown> =>
+				adapter.withAdvisoryLock(1737n, fn, { wait: 'try', signal }),
+		},
 	])(
 		'AbortSignal ends the wait of $entryPoint for a busy pool and keeps the connection',
 		async ({ errorClass, run }) => {
@@ -960,36 +971,41 @@ describe('E15 — Row-level locking', () => {
 			});
 			try {
 				const adapter = createPgAdapter(pool) as PgAdapter;
-				const holder = await pool.connect();
-				const backendPid = async (
-					client: Pick<pg.Pool, 'query'>,
-				): Promise<unknown> =>
-					(await client.query('SELECT pg_backend_pid() AS pid')).rows[0]?.pid;
-				const held = await backendPid(holder as unknown as pg.Pool);
 				const controller = new AbortController();
 				const fn = vi.fn(async () => undefined);
-				let settled: unknown;
+				const holder = await pool.connect();
+				let held: unknown;
 				try {
+					held = (await holder.query('SELECT pg_backend_pid() AS pid')).rows;
 					const call = run(adapter, fn, controller.signal).catch(
 						(error: unknown) => error,
 					);
-					expect(pool.waitingCount).toBe(1);
+					await vi.waitFor(() => expect(pool.waitingCount).toBe(1));
 					controller.abort();
-					settled = await Promise.race([call, delay(1000, 'still waiting')]);
+					expect(
+						await Promise.race([call, delay(1000, 'still waiting')]),
+					).toBeInstanceOf(errorClass);
+					// pg cannot withdraw the request, as the transactions guide states.
+					expect(pool.waitingCount).toBe(1);
 				} finally {
 					holder.release();
 				}
 
-				expect(settled).toBeInstanceOf(errorClass);
-				expect(await backendPid(pool)).toBe(held);
+				await vi.waitFor(() =>
+					expect({
+						total: pool.totalCount,
+						idle: pool.idleCount,
+						waiting: pool.waitingCount,
+					}).toEqual({ total: 1, idle: 1, waiting: 0 }),
+				);
+				expect(held).toEqual([{ pid: expect.any(Number) }]);
+				expect(
+					(await pool.query('SELECT pg_backend_pid() AS pid')).rows,
+				).toEqual(held);
 				expect(fn).not.toHaveBeenCalled();
-				expect({
-					total: pool.totalCount,
-					idle: pool.idleCount,
-					waiting: pool.waitingCount,
-				}).toEqual({ total: 1, idle: 1, waiting: 0 });
 			} finally {
-				await pool.end();
+				// A leaked client would keep end() pending and hide the failed assertion.
+				await Promise.race([pool.end(), delay(1000)]);
 			}
 		},
 	);

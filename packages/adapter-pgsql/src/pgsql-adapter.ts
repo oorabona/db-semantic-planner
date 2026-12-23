@@ -8358,24 +8358,27 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		signal: AbortSignal | undefined,
 		createAbortError: () => Error,
 	): Promise<PoolClient> {
-		const connecting = pool.connect();
-		if (signal === undefined) return connecting;
-		return new Promise<PoolClient>((resolve, reject) => {
+		if (signal === undefined) return pool.connect();
+		return new Promise<PoolClient>((deliver, reject) => {
 			let abandoned = false;
 			const onAbort = (): void => {
 				abandoned = true;
 				reject(createAbortError());
 			};
 			signal.addEventListener('abort', onAbort, { once: true });
-			connecting
-				.then((client) => {
+			void (async () => {
+				try {
+					const client = await pool.connect();
 					if (abandoned) this.releaseClient(client);
-					else resolve(client);
-				})
-				// After an abort the promise is already settled: a late connection
-				// failure has no caller left to report to.
-				.catch(reject)
-				.finally(() => signal.removeEventListener('abort', onAbort));
+					else deliver(client);
+				} catch (error) {
+					// After an abort the promise is already settled: a late connection
+					// failure has no caller left to report to.
+					reject(error);
+				} finally {
+					signal.removeEventListener('abort', onAbort);
+				}
+			})();
 		});
 	}
 

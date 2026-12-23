@@ -77,9 +77,9 @@ These limits start once the transaction has a connection. To give up on the whol
 
 - **While it waits for a connection**, `transaction()` rejects at once with `PgTransactionAbortSignalError` and never runs the callback. pg cannot withdraw a waiting request, so it keeps its place in the pool's queue; the connection it eventually receives returns to the pool unused.
 - **While the callback runs**, it rejects with the same error and closes the connection, so PostgreSQL rolls the transaction back.
-- **Once `COMMIT` has been sent**, the signal has no effect.
+- **Once the commit starts**, the signal has no effect.
 
-The adapter's `withPinnedConnection()` and `withAdvisoryLock()` take the same `signal` and reject with `PgPinnedConnectionAbortSignalError`.
+On an adapter that takes its connections from the pool, `withPinnedConnection()` and `withAdvisoryLock()` take the same `signal` and reject with `PgPinnedConnectionAbortSignalError` when it aborts before their callback completes. An adapter already bound to one connection refuses the option with `PgTransactionOptionsError`.
 
 ## What it guarantees
 
