@@ -510,16 +510,9 @@ const users = await orm.select('users')
 
 ### Silencing Warnings
 
-A warning carries a `WarningCategory`:
+A `raw()` expression emits a warning on each compile outside production (`NODE_ENV=production`). The `suppressDxWarnings` option and the `DBSP_SUPPRESS_DX_WARNINGS` variable are accepted but silence nothing: dbsp emits no warning they apply to.
 
-| Category | Examples | Dedup | Suppressible via |
-|----------|----------|-------|-------------------|
-| `'dx'` | None today | — | `DBSP_SUPPRESS_DX_WARNINGS` env var, per-instance `suppressDxWarnings` |
-| `'runtime'` | Raw SQL expression usage | **Not deduped** — fires on every non-production compile | `NODE_ENV` gate (adapter-side), global logger only — not env/per-instance suppressible |
-
-`suppressDxWarnings` and `DBSP_SUPPRESS_DX_WARNINGS` are still accepted and have no effect while no `'dx'` warning exists. Reading a column prints no warning, whatever its name: `orm.tables.employees.name` and `orm.tables.employees['name']` are the same column.
-
-Replace the logger entirely — silences every warning routed through the dbsp logger (both `'dx'` and `'runtime'`), at the sink. (A few internal unsupported-feature diagnostics call `console.warn` directly and are not affected.)
+Replace the logger to silence or redirect every warning routed through the dbsp logger. (A few internal unsupported-feature diagnostics call `console.warn` directly and are not affected.)
 
 ```typescript
 // doctest: skip — routes warnings to the application's own myLogger, which the example does not define
@@ -528,9 +521,7 @@ import { setLogger, silentLogger } from '@dbsp/core';
 // Silence all logger-routed dbsp warnings (e.g. in tests)
 setLogger(silentLogger);
 
-// Or route to your own logging framework. Logger.warn is 1-arg only —
-// WarningCategory drives suppression internally and is never passed to
-// the sink, so a rest-arg/pino-style wrapper never sees an extra token.
+// Or route to your own logging framework. Logger.warn receives the message only.
 setLogger({
   warn: (message) => myLogger.warn(message, '[dbsp]'),
 });

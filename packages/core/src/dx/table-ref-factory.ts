@@ -239,7 +239,7 @@ export function createRelationRef(
 							currentPath,
 							origin,
 						)
-					: undefined;
+					: Reflect.get(target, prop, receiver);
 			}
 
 			// Check inverse relations

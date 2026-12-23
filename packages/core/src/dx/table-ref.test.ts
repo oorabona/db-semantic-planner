@@ -426,8 +426,20 @@ describe('declared relations on table maps', () => {
 			void orm.withPinnedConnection(async (pinned) => {
 				expectTypeOf<typeof pinned.tables>().toEqualTypeOf<typeof orm.tables>();
 			});
-			// @ts-expect-error the relation owns its _type member
-			void orm.tables.users.authored._type.as('alias');
+			// A target column named _type is a column on both maps (#1707)
+			for (const relation of [
+				orm.tables.users.authored,
+				db.tables.users.authored,
+			]) {
+				void relation._type.as('alias');
+				void eq(relation._type, 'x');
+				void some(relation, (row) => {
+					void row._type.as('alias');
+					return eq(row._type, 'x');
+				});
+			}
+			// @ts-expect-error a relation whose target has no _type column has no such ref
+			void orm.tables.users.profile._type?.as('alias');
 			// @ts-expect-error ORM relation targets do not expose chained relation keys
 			void orm.tables.users.authored.author;
 			const simpleDb = schema({

@@ -669,5 +669,111 @@ describe('table-ref-factory coverage', () => {
 			expect('_type' in relation).toBe(true);
 			expect(relation._type).toBeUndefined();
 		});
+
+		describe('relations named like a member', () => {
+			const id = { type: 'integer', primaryKey: true };
+			const sites = schema(
+				{
+					users: { id },
+					kinds: { id },
+					valueOf: { id },
+					constructor: { id },
+					sites: {
+						id,
+						toString_id: ref('users'),
+						kindId: ref('kinds', { as: '_type' }),
+						valueId: 'integer',
+						firstId: 'integer',
+						secondId: 'integer',
+					},
+					hasOwnProperty: { id, siteId: ref('sites') },
+					crews: { id, siteId: ref('sites', { as: 'site' }) },
+				},
+				{
+					sites: {
+						foreignKeys: [
+							['valueOf', 'valueId', 'value'],
+							['constructor', 'firstId', 'first'],
+							['constructor', 'secondId', 'second'],
+						].map(([table, column, as]) =>
+							ref(table, {
+								name: `${as}_fk`,
+								columns: [column],
+								as,
+								inverse: `${as}Sites`,
+							}),
+						),
+					},
+				},
+			);
+			const maps = [
+				['db.tables', sites.tables],
+				[
+					'orm.tables',
+					createOrm({ schema: sites, adapter: createMockAdapter() }).tables,
+				],
+			];
+			const read = (parent, name) => [
+				parent[name]?.[RELATION_META]?.target,
+				parent[name]?.[RELATION_PATH],
+			];
+
+			it.each(maps)('returns each relation from a table of %s', (_, tables) => {
+				expect(
+					['toString', '_type', 'valueOf', 'hasOwnProperty'].map((name) =>
+						read(tables.sites, name),
+					),
+				).toStrictEqual([
+					['users', ['toString']],
+					['kinds', ['_type']],
+					['valueOf', ['value']],
+					['hasOwnProperty', ['hasOwnProperty']],
+				]);
+			});
+
+			it.each(maps)(
+				'returns each relation after a relation of %s',
+				(_, tables) => {
+					expect(
+						['toString', '_type', 'valueOf', 'hasOwnProperty'].map((name) =>
+							read(tables.crews.site, name),
+						),
+					).toStrictEqual([
+						['users', ['site', 'toString']],
+						['kinds', ['site', '_type']],
+						['valueOf', ['site', 'value']],
+						['hasOwnProperty', ['site', 'hasOwnProperty']],
+					]);
+				},
+			);
+
+			it('keeps the member when a table name matches two relations', () => {
+				expect(
+					['first', 'second'].map((name) =>
+						read(sites.tables.crews.site, name),
+					),
+				).toStrictEqual([
+					['constructor', ['site', 'first']],
+					['constructor', ['site', 'second']],
+				]);
+				expect(sites.tables.sites.constructor).toBe(Object);
+				expect(sites.tables.crews.site.constructor).toBe(Object);
+			});
+
+			it('keeps the members after a relation when nothing has their name', () => {
+				const { site } = sites.tables.crews;
+				expect(site.isPrototypeOf).toBe(Object.prototype.isPrototypeOf);
+				expect(site.missing).toBeUndefined();
+			});
+		});
+
+		it('enumerates a physical star column once after a relation (#1699)', () => {
+			const { owner } = schema({
+				owners: { id: 'integer', '*': 'text' },
+				posts: { id: 'integer', ownerId: ref('owners') },
+			}).tables.posts;
+			expect(Object.keys(owner)).toStrictEqual(['_type', '*', 'id']);
+			expect(owner['*'][BRAND]).toBe('AllColumns');
+		});
 	});
 });
