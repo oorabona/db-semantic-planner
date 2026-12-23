@@ -19,7 +19,11 @@ export interface PgObservedTemporalForeignKey {
 	readonly catalogTable: string;
 	readonly name: string;
 	readonly columns: readonly string[];
-	readonly referencedTable: string;
+	readonly references: {
+		readonly schema?: string;
+		readonly table: string;
+		readonly columns: readonly string[];
+	};
 }
 
 /** Catalogue constraints that a snapshot carries beside its tables. */
@@ -28,9 +32,20 @@ export interface PgObservedConstraints {
 	readonly temporalForeignKeys: readonly PgObservedTemporalForeignKey[];
 }
 
+function sameNames(left: readonly string[], right: readonly string[]): boolean {
+	return (
+		left.length === right.length &&
+		left.every((name, index) => name === right[index])
+	);
+}
+
 export const pgObservedConstraints = Symbol('PostgreSQL observed constraints');
 
-/** A foreign key copied by a caller loses its recorded name, so its columns identify it. */
+/**
+ * A foreign key copied by a caller loses its recorded name, so its columns and
+ * reference identify it. An ordinary key copied from the same columns to the
+ * same reference looks the same and is refused too.
+ */
 function isObservedForeignKey(
 	fk: ForeignKeyIR,
 	observed: PgObservedTemporalForeignKey,
@@ -40,9 +55,10 @@ function isObservedForeignKey(
 		return recorded.source === 'catalog' && recorded.name === observed.name;
 	}
 	return (
-		fk.references.table === observed.referencedTable &&
-		fk.columns.length === observed.columns.length &&
-		fk.columns.every((column, index) => column === observed.columns[index])
+		fk.references.schema === observed.references.schema &&
+		fk.references.table === observed.references.table &&
+		sameNames(fk.columns, observed.columns) &&
+		sameNames(fk.references.columns, observed.references.columns)
 	);
 }
 
@@ -110,7 +126,11 @@ export function physicalizeObservedPgConstraints(
 					...fk,
 					table: map(fk.table),
 					columns: Object.freeze(fk.columns.map(map)),
-					referencedTable: map(fk.referencedTable),
+					references: Object.freeze({
+						...fk.references,
+						table: map(fk.references.table),
+						columns: Object.freeze(fk.references.columns.map(map)),
+					}),
 				}),
 			),
 		),

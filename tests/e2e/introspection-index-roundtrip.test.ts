@@ -548,6 +548,30 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 		},
 	);
 
+	it('checks the name of a primary key only when the DDL has that key', async () => {
+		await createSource(
+			`CREATE TABLE $s.employees (id integer CONSTRAINT employees_pkey PRIMARY KEY, area integer, code integer, CONSTRAINT pk_employees UNIQUE (area, code))`,
+		);
+		const model = await introspectSource();
+		const physical = createPgPhysicalModel({
+			mode: 'physical',
+			model,
+			schema: COPY,
+		});
+		expect(() => generateDDL(physical)).toThrow(
+			'UNIQUE constraint "pk_employees" on table "employees" has the name of another table or index in the generated DDL',
+		);
+		const { primaryKey: _, ...employees } = model.tables.get('employees')!;
+		(model.tables as Map<string, unknown>).set('employees', {
+			...employees,
+			primaryKeyName: 'pk_employees',
+		});
+		await apply(render(model));
+		expect(await constraints(COPY, 'u')).toEqual([
+			'employees | pk_employees | UNIQUE (area, code)',
+		]);
+	});
+
 	it('leaves the name of an inline UNIQUE to PostgreSQL', async () => {
 		await createSource(
 			`CREATE TABLE $s.employees (id integer PRIMARY KEY, area integer, code integer);
@@ -644,6 +668,30 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			]);
 		});
 
+		it('renders a copied ordinary foreign key once the temporal one is removed', async ({
+			skip,
+		}) => {
+			if ((await serverVersion()) < 180000) skip();
+			await createSource(
+				`CREATE TABLE $s.room (r int4range, valid daterange, note daterange, CONSTRAINT room_period UNIQUE (r, valid WITHOUT OVERLAPS), CONSTRAINT room_note UNIQUE (r, note));
+				 CREATE TABLE $s.booking (room int4range, valid daterange,
+					CONSTRAINT booking_period FOREIGN KEY (room, PERIOD valid) REFERENCES $s.room (r, PERIOD valid),
+					CONSTRAINT booking_note FOREIGN KEY (room, valid) REFERENCES $s.room (r, note))`,
+			);
+			const model = await introspectSource();
+			const { foreignKeys, ...booking } = model.tables.get('booking')!;
+			(model.tables as Map<string, unknown>).set('booking', {
+				...booking,
+				foreignKeys: foreignKeys
+					.filter(({ references }) => references.columns.includes('note'))
+					.map((fk) => ({ ...fk })),
+			});
+			await apply(render(model));
+			expect(await constraints(COPY, 'f')).toEqual([
+				`booking | fk_booking_room_valid | FOREIGN KEY (room, valid) REFERENCES ${COPY}.room(r, note)`,
+			]);
+		});
+
 		it('refuses a temporal foreign key it would render as an ordinary one', async ({
 			skip,
 		}) => {
@@ -651,8 +699,8 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			await createSource(
 				`CREATE TABLE $s.building (id integer PRIMARY KEY);
 				 CREATE TABLE $s.floor (id integer PRIMARY KEY, building_id integer REFERENCES $s.building (id));
-				 CREATE TABLE $s.room (r int4range, valid daterange, CONSTRAINT room_period UNIQUE (r, valid WITHOUT OVERLAPS), CONSTRAINT room_pair UNIQUE (r, valid));
-				 CREATE TABLE $s."roomBooking" ("roomId" int4range, valid daterange, CONSTRAINT booking_fk FOREIGN KEY ("roomId", PERIOD valid) REFERENCES $s.room (r, PERIOD valid))`,
+				 CREATE TABLE $s.room ("roomNo" int4range, valid daterange, CONSTRAINT room_period UNIQUE ("roomNo", valid WITHOUT OVERLAPS), CONSTRAINT room_pair UNIQUE ("roomNo", valid));
+				 CREATE TABLE $s."roomBooking" ("roomId" int4range, valid daterange, CONSTRAINT booking_fk FOREIGN KEY ("roomId", PERIOD valid) REFERENCES $s.room ("roomNo", PERIOD valid))`,
 			);
 			const model = await introspectSource();
 			expect(
@@ -690,6 +738,9 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 				['floor', false],
 				['roomBooking', true],
 			]);
+			expect(
+				compared.changes.filter(({ kind }) => kind.includes('foreign_key')),
+			).toEqual([]);
 
 			const copied = await introspectSource();
 			const { foreignKeys, ...booking } = copied.tables.get('roomBooking')!;
@@ -698,12 +749,19 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 				foreignKeys: foreignKeys.map((fk) => ({ ...fk })),
 			});
 			expect(() => render(copied)).toThrow(refusal);
+			const mappedCopy = createPgPhysicalModel({
+				mode: 'logical',
+				model: copied,
+				schema: COPY,
+				dbCasing: 'snake_case',
+			});
+			expect(() => generateDDL(mappedCopy)).toThrow(refusal);
 
 			const rest = [
 				`CREATE TABLE "${COPY}"."building" (\n  "id" INT4 NOT NULL,\n  CONSTRAINT "pk_building" PRIMARY KEY ("id")\n);`,
 				`CREATE TABLE "${COPY}"."floor" (\n  "id" INT4 NOT NULL,\n  "building_id" INT4,\n  CONSTRAINT "pk_floor" PRIMARY KEY ("id")\n);`,
-				`CREATE TABLE "${COPY}"."room" (\n  "r" INT4RANGE,\n  "valid" DATERANGE\n);`,
-				`ALTER TABLE "${COPY}"."room" ADD CONSTRAINT "room_pair" UNIQUE ("r", "valid");`,
+				`CREATE TABLE "${COPY}"."room" (\n  "roomNo" INT4RANGE,\n  "valid" DATERANGE\n);`,
+				`ALTER TABLE "${COPY}"."room" ADD CONSTRAINT "room_pair" UNIQUE ("roomNo", "valid");`,
 				`ALTER TABLE "${COPY}"."floor" ADD CONSTRAINT "fk_floor_building_id" FOREIGN KEY ("building_id") REFERENCES "${COPY}"."building" ("id");`,
 			];
 			expect(

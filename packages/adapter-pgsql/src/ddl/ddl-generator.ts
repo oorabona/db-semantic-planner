@@ -268,7 +268,7 @@ function assertUniqueConstraintNamesAreFree(
 	const taken = new Set([
 		...tables.flatMap((table) => [
 			table.name,
-			table.primaryKeyName,
+			table.primaryKey === undefined ? undefined : table.primaryKeyName,
 			...table.indexes.map((index) => index.name),
 		]),
 		...automaticIndexes.map(({ index }) => index.name),

@@ -1000,13 +1000,13 @@ async function queryAllCatalogs(
 				`SELECT rel.relname AS table_name, c.conname AS constraint_name,
 			   ARRAY(
 			     SELECT a.attname::text
-			     FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, n)
+			     FROM pg_catalog.unnest(ix.indkey) WITH ORDINALITY AS k(attnum, n)
 			     JOIN pg_catalog.pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
 			     WHERE k.n <= ix.indnkeyatts ORDER BY k.n
 			   ) AS columns,
 			   ARRAY(
 			     SELECT a.attname::text
-			     FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, n)
+			     FROM pg_catalog.unnest(ix.indkey) WITH ORDINALITY AS k(attnum, n)
 			     JOIN pg_catalog.pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
 			     WHERE k.n > ix.indnkeyatts ORDER BY k.n
 			   ) AS include_columns,
@@ -1019,7 +1019,7 @@ async function queryAllCatalogs(
 			 JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
 			 JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.conindid
 			 WHERE c.contype = 'u'
-			   AND array_length(c.conkey, 1) > 1
+			   AND pg_catalog.array_length(c.conkey, 1) > 1
 			   AND ns.nspname = $1
 			 ORDER BY rel.relname, c.conname`,
 				[schema],
@@ -2126,7 +2126,7 @@ async function readIntrospectionCatalog(
 					catalogTable: table,
 					name,
 					columns,
-					referencedTable: references.table,
+					references,
 				})),
 		} satisfies PgObservedConstraints,
 		hierarchies,
