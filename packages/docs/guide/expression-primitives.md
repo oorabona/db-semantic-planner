@@ -162,6 +162,9 @@ literal(null)   // → NULL
 Use `literal()` only for constants that must be inlined (e.g., arithmetic constants,
 SQL keywords). For user data, always use `param()`.
 
+A string holding a backslash is written as an escape constant, `E'C:\\temp'` for `C:\temp`, so
+PostgreSQL reads the same value whether `standard_conforming_strings` is on or off.
+
 ### `unary(operator, expr)` — unary operator
 
 ```typescript

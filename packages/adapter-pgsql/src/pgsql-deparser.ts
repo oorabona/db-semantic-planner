@@ -7,7 +7,7 @@
  *
  * Formatting rules:
  * - Identifiers: double-quoted  →  "table"."column"
- * - String literals: single-quoted  →  'value'
+ * - String literals: single-quoted  →  'value', E'…' when one holds a backslash
  * - Parameters: $1, $2, etc.
  * - TypeCast: CAST(arg AS type) form (pgsql-deparser normalizes to CAST)
  * - Operators: spaces around  →  a + b, a = b
@@ -60,6 +60,7 @@ import type {
 	WindowDef,
 	WithClause,
 } from '@pgsql/types';
+import { sqlStringLiteral } from './sql-string-literal.js';
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -325,10 +326,6 @@ function quoteIdent(name: string): string {
 	return `"${name.replace(/"/g, '""')}"`;
 }
 
-function quoteString(value: string): string {
-	return `'${value.replace(/'/g, "''")}'`;
-}
-
 function nodeToStr(n: Node): string {
 	return deparse(n);
 }
@@ -388,7 +385,7 @@ function deparseAConst(node: A_Const): string {
 	if ('sval' in rec && rec.sval !== undefined) {
 		const sv = rec.sval as Record<string, unknown> | string;
 		const s = typeof sv === 'object' ? String(sv.sval ?? '') : sv;
-		return quoteString(s);
+		return sqlStringLiteral(s);
 	}
 	return 'NULL';
 }
