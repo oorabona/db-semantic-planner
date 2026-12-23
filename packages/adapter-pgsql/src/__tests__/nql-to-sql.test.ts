@@ -3715,24 +3715,33 @@ draft_posts | where id in (comments | select postId) | select id`.dump();
 		expect(result.parameters).toEqual([false, 1]);
 	});
 
-	it('fails closed when a branded binding ref reaches a direct mutation compile path', () => {
-		const adapter = createPgCompileOnlyAdapter();
+	it.each([
+		{ before: [], path: 'parameters[0][0]' },
+		{ before: [123], path: 'parameters[0][1]' },
+		{ before: [null], path: 'parameters[0][1]' },
+	])(
+		'fails closed when a branded binding ref reaches a direct mutation compile path after $before',
+		({ before, path }) => {
+			const adapter = createPgCompileOnlyAdapter();
 
-		expect(() =>
-			adapter.compileDelete(
-				{
-					type: 'delete',
-					table: 'comments',
-					where: {
-						kind: 'in',
-						field: 'postId',
-						values: [createNqlBindingRef('leaked_posts')],
-					},
-				} as any,
-				{ model: mutationSchema.model },
-			),
-		).toThrow(/NQL binding reference marker.*leaked_posts.*survived/i);
-	});
+			expect(() =>
+				adapter.compileDelete(
+					{
+						type: 'delete',
+						table: 'comments',
+						where: {
+							kind: 'in',
+							field: 'postId',
+							values: [...before, createNqlBindingRef('leaked_posts')],
+						},
+					} as any,
+					{ model: mutationSchema.model },
+				),
+			).toThrow(
+				`NQL binding reference marker 'leaked_posts' survived into emitted SQL parameters at ${path} while compiling`,
+			);
+		},
+	);
 
 	it('does not reject user JSON with $ref on a direct mutation compile path', () => {
 		const adapter = createPgCompileOnlyAdapter();

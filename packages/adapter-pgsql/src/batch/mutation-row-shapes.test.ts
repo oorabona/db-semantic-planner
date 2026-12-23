@@ -494,34 +494,46 @@ describe('mutation enumerable own keys contract', () => {
 					: orm.upsert('t').values(rows).onConflict(['id']).doNothing();
 			exactRefusal(() => built.dump(options), message);
 		});
-		it(`inspects ${operation} enumerable own keys once per public compilation`, () => {
-			let scans = 0;
-			const row = new Proxy(
-				{ id: 1, a: 2 },
-				{
-					ownKeys(target) {
-						scans++;
-						return Reflect.ownKeys(target);
-					},
-				},
-			);
-			const built =
-				operation === 'insert'
-					? orm.insert('t').values([row])
-					: orm.upsert('t').values([row]).onConflict(['id']).doNothing();
-			expect(scans).toBe(1);
-			const expected = `INSERT INTO t (id, a) VALUES ($1, $2)${operation === 'upsert' ? ' ON CONFLICT (id) DO NOTHING' : ''}`;
-			// A direct compilation reads the caller's row once; the builder holds
-			// its own copy, so its dump() does not read the caller's row again.
-			for (const [run, reads] of [
-				[() => (operation === 'insert' ? insert([row]) : upsert([row])), 1],
-				[() => built.dump(), 0],
-			] as const) {
-				scans = 0;
-				expect(run().sql).toBe(expected);
-				expect(scans).toBe(reads);
-			}
-		});
+		it.each([
+			{ count: 1, tuples: '($1, $2)', params: [0, 2] },
+			{ count: 2, tuples: '($1, $2), ($3, $4)', params: [0, 2, 1, 2] },
+		])(
+			`inspects ${operation} enumerable own keys once per public compilation of $count row(s)`,
+			({ count, tuples, params }) => {
+				const scans = Array.from({ length: count }, () => 0);
+				const rows = scans.map(
+					(_, index) =>
+						new Proxy(
+							{ id: index, a: 2 },
+							{
+								ownKeys(target) {
+									scans[index]!++;
+									return Reflect.ownKeys(target);
+								},
+							},
+						),
+				);
+				const once = scans.map(() => 1);
+				const built =
+					operation === 'insert'
+						? orm.insert('t').values(rows)
+						: orm.upsert('t').values(rows).onConflict(['id']).doNothing();
+				expect(scans).toEqual(once);
+				const expected = `INSERT INTO t (id, a) VALUES ${tuples}${operation === 'upsert' ? ' ON CONFLICT (id) DO NOTHING' : ''}`;
+
+				scans.fill(0);
+				const direct = operation === 'insert' ? insert(rows) : upsert(rows);
+				expect(direct).toMatchObject({ sql: expected, parameters: params });
+				expect(scans).toEqual(once);
+
+				// The builder holds its own copies: dump() neither reads the caller's
+				// rows again nor sees a later change to them.
+				scans.fill(0);
+				for (const row of rows) row.a = 9;
+				expect(built.dump()).toMatchObject({ sql: expected, params });
+				expect(scans).toEqual(scans.map(() => 0));
+			},
+		);
 	}
 	it('ignores hidden insert cells and refuses hidden upsert and match keys', () => {
 		const hidden = Object.defineProperty({ id: 1 }, 'a', { value: 99 });
