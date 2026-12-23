@@ -77,9 +77,9 @@ export interface IntrospectionOptions extends SchemaScopeOptions {
 	/** Catalog schema name. Defaults to the adapter's configured schema, then the current schema. */
 	readonly schema?: string;
 	/**
-	 * Tables to exclude. With a `*`, a pattern matches any characters there and one
-	 * character at each `?`; without one it is an exact name. Neither wildcard matches
-	 * a line break, and an emoji counts as two characters.
+	 * Tables to exclude. In a pattern containing `*`, `*` and `?` match what `.*` and
+	 * `.` match in a JavaScript regular expression without flags, and every other
+	 * character stands for itself. A pattern without `*` is an exact name.
 	 */
 	readonly exclude?: readonly string[];
 	/** Tables to include, with the same patterns (default: all). Applied before exclude. */
@@ -2334,11 +2334,7 @@ function isTableInIntrospectionScope(
 	return true;
 }
 
-/**
- * Without `*` a pattern is an exact name. With one, `*` matches any characters but
- * line breaks, `?` matches one UTF-16 code unit but a line break, and every other
- * character stands for itself.
- */
+/** Match one table name against a pattern, as `IntrospectionOptions.exclude` describes. */
 function matchGlob(pattern: string, value: string): boolean {
 	if (!pattern.includes('*')) return pattern === value;
 	const source = pattern

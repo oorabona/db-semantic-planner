@@ -686,7 +686,7 @@ export interface IntrospectionOptions {
 	readonly schema?: string;
 	/** Tables to include (default: all). Applied before exclude. */
 	readonly include?: readonly string[];
-	/** Tables to exclude (glob patterns: * matches any chars) */
+	/** Tables to exclude, as names or as patterns the adapter describes. */
 	readonly exclude?: readonly string[];
 }
 
