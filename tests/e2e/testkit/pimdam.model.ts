@@ -49,8 +49,8 @@ const pimdamSchema = schema({
 	},
 	productImages: {
 		id: { type: 'integer', primaryKey: true },
-		productId: ref('products'),
-		assetId: ref('assets'),
+		productId: ref('products', { inverse: 'productImages' }),
+		assetId: ref('assets', { inverse: 'productImages' }),
 		locale: 'string',
 		status: 'string',
 		isMain: 'boolean',

@@ -758,7 +758,6 @@ describe('orm.ddl.dropIndex()', () => {
 		const { adapter, executeDDL, dropIndex } = makeDDLAdapter();
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			adapter,
 			undefined,
@@ -775,7 +774,6 @@ describe('orm.ddl.dropIndex()', () => {
 		Reflect.deleteProperty(adapter, 'dropIndex');
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			adapter,
 			undefined,
@@ -796,7 +794,6 @@ describe('orm.ddl.dropIndex()', () => {
 		Reflect.deleteProperty(adapter, 'executeDDL');
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			adapter,
 			undefined,
@@ -808,7 +805,6 @@ describe('orm.ddl.dropIndex()', () => {
 	it('names dropIndex() when there is no adapter', async () => {
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			undefined,
 			undefined,
@@ -826,7 +822,6 @@ describe('orm.ddl.dropIndex()', () => {
 		Object.defineProperty(adapter, 'inTransaction', { value: true });
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			adapter,
 			undefined,
@@ -846,7 +841,6 @@ describe('orm.ddl.dropIndex()', () => {
 		Reflect.deleteProperty(adapter, 'inTransaction');
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			adapter,
 			undefined,
@@ -866,7 +860,6 @@ describe('orm.ddl.dropIndex()', () => {
 		const { adapter, dropIndex } = makeDDLAdapter();
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			adapter,
 			'tenant_7',
@@ -883,7 +876,6 @@ describe('orm.ddl.dropIndex()', () => {
 		const { adapter, dropIndex } = makeDDLAdapter();
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			adapter,
 			'tenant_7',

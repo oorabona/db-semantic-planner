@@ -169,6 +169,7 @@ function validateSelectPathExpression(
 	const targetTable = ctx.validator.resolveRelationPathTarget(
 		ctx.currentFromTable,
 		segments.slice(0, -1),
+		`'${segments.join('.')}'`,
 	);
 	if (targetTable && !ctx.validator.isKnownCteTable(targetTable)) {
 		ctx.validator.validateColumn(targetTable, segments[segments.length - 1]!);
@@ -785,6 +786,7 @@ function compileMultiSegmentPath(
 			ctx.validator.resolveRelationPathTarget(
 				ctx.currentFromTable,
 				segments.slice(0, -1),
+				`'${segments.join('.')}'`,
 			);
 		if (targetTable && !ctx.validator.isKnownCteTable(targetTable)) {
 			ctx.validator.validateColumn(targetTable, column);

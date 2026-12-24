@@ -49,6 +49,7 @@ const FROZEN_CHANGE_KIND_CLASSIFICATIONS: Readonly<
 	foreign_key_not_enforced: 'refuses',
 	foreign_key_name_mismatch: 'refuses',
 	undeclared_temporal_foreign_key: 'refuses',
+	extension_schema_mismatch: 'refuses',
 	unique_constraint_mismatch: 'refuses',
 };
 

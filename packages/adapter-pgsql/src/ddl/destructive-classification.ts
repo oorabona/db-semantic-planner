@@ -64,6 +64,7 @@ export function classifyGeneratedMutation(
 		kind === 'foreign_key_not_enforced' ||
 		kind === 'foreign_key_name_mismatch' ||
 		kind === 'undeclared_temporal_foreign_key' ||
+		kind === 'extension_schema_mismatch' ||
 		kind === 'unique_constraint_mismatch'
 	)
 		throw new Error(

@@ -1,5 +1,4 @@
 import {
-	AmbiguousIncludeError,
 	arrayAgg,
 	createOrm,
 	exprRef,
@@ -246,33 +245,13 @@ describe('#915 / #917 / #927 public include contract', () => {
 		);
 	});
 
-	it('normalized collisions expose candidates and include path in both planning modes and compilation', () => {
-		for (const strict of [true, false]) {
-			const error = errorOf(() =>
-				createOrm({ model, adapter, strictMode: strict })
-					.select('comments')
-					.include('post.fooBAr')
-					.plan(),
-			);
-			expect(error).toBeInstanceOf(AmbiguousIncludeError);
-			expect(error).toMatchObject({
-				candidates: ['foo_b_ar', 'foo_bAr'],
-				includePath: 'post.fooBAr',
-			});
-			expect(error.message).toBe(
-				'Ambiguous include relation "fooBAr" from table "posts" at "post.fooBAr". Use the exact relation name or "via" to specify one of: foo_b_ar, foo_bAr',
-			);
-		}
-		const chosen = plan(
-			{
-				type: 'select',
-				from: 'posts',
-				include: [{ relation: 'users', join: 'left' }],
-			},
-			model,
-			{ ...caps, disambiguate: { 'posts.users': 'author' } },
+	it('a name that differs from two relations by case names both', () => {
+		const error = errorOf(() =>
+			orm.select('comments').include('post.fooBAr').plan(),
 		);
-		expect(adapter.compile(chosen).sql).toContain('LEFT JOIN users AS author');
+		expect(error.message).toBe(
+			"include('post.fooBAr'): 'fooBAr' is not a relation of table 'posts'. Did you mean 'foo_b_ar' or 'foo_bAr'?",
+		);
 
 		const external = report();
 		external.intent = {
@@ -283,24 +262,16 @@ describe('#915 / #917 / #927 public include contract', () => {
 			'message',
 			'Adapter compilation requires a report planned by this loaded copy of dbsp (plan(), the ORM or NQL); plan the query with this loaded copy',
 		);
-		expect(
-			errorOf(() => orm.select('posts').include('fooBAr').dump()),
-		).toBeInstanceOf(AmbiguousIncludeError);
 	});
 
-	it('unknown includes are refused by path in both modes, builder and external report', () => {
-		for (const strict of [true, false]) {
-			expect(
-				errorOf(() =>
-					createOrm({ model, adapter, strictMode: strict })
-						.select('posts')
-						.include('nope', { join: 'left' })
-						.plan(),
-				).message,
-			).toBe(
-				'Invalid include: Unknown relation "nope" from table "posts" at "nope"',
-			);
-		}
+	it('unknown includes are refused by path, builder and external report', () => {
+		const unknown =
+			"include('nope'): 'nope' is not a relation of table 'posts'. Relations: 'author', 'foo_b_ar', 'foo_bAr', 'comments'.";
+		expect(
+			errorOf(() =>
+				orm.select('posts').include('nope', { join: 'left' }).plan(),
+			).message,
+		).toBe(unknown);
 		expect(
 			errorOf(() =>
 				plan(
@@ -312,16 +283,12 @@ describe('#915 / #917 / #927 public include contract', () => {
 					model,
 				),
 			).message,
-		).toBe(
-			'Invalid include: Unknown relation "nope" from table "posts" at "nope"',
-		);
+		).toBe(unknown);
 		expect(
 			errorOf(() =>
 				orm.select('posts').include('nope', { join: 'left' }).dump(),
 			).message,
-		).toBe(
-			'Invalid include: Unknown relation "nope" from table "posts" at "nope"',
-		);
+		).toBe(unknown);
 		const external = report();
 		external.intent = {
 			...external.intent!,

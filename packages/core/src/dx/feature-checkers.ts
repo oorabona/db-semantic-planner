@@ -87,7 +87,7 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			feature: 'extension',
 			detectUsage(model) {
 				if (!model.extensions?.length) return [];
-				return model.extensions.map((ext) => ({ detail: ext }));
+				return model.extensions.map((ext) => ({ detail: ext.name }));
 			},
 		},
 

@@ -167,16 +167,16 @@ describe('dbsp introspect', { concurrent: false }, () => {
 		const { dbSchema } = await import(pathToFileURL(loaded.output).href);
 		const parents = dbSchema.tables.parents;
 		for (const accessor of [
-			parents.child,
 			parents.id_child,
-			dbSchema.tables.child.parents.child,
+			dbSchema.tables.child.id_ref.id_child,
 		]) {
 			expect(accessor[RELATION_META]).toEqual({
 				target: 'child',
 				type: 'hasOne',
 			});
 		}
-		expect(dbSchema.tables.child.parents.child[RELATION_PATH]).toEqual([
+		expect(parents.child).toBeUndefined();
+		expect(dbSchema.tables.child.id_ref.id_child[RELATION_PATH]).toEqual([
 			'id_ref',
 			'id_child',
 		]);
@@ -364,8 +364,8 @@ void dbSchema.tables.parents.child;
 		const orm = createOrm({ model, adapter }).withSchema(source);
 		expect(() => orm.select('pair').include('parent').plan()).toThrow(
 			expect.objectContaining({
-				name: 'AmbiguousRelationError',
-				options: expect.arrayContaining(['key_ref', 'key_ref2']),
+				name: 'RelationNotFoundError',
+				available: expect.arrayContaining(['key_ref', 'key_ref2']),
 			}),
 		);
 		expect(await orm.select('pair').include('key_ref').execute()).toEqual([
@@ -843,7 +843,7 @@ void dbSchema.tables.parents.child;
 		const { model, output } = await exportCatalog(source);
 		const { dbSchema } = await import(pathToFileURL(output).href);
 		expect(dbSchema.tables.parents.multi).toBeUndefined();
-		expect(dbSchema.tables.tag.parents.multi).toBeUndefined();
+		expect(dbSchema.tables.tag.parent.multi).toBeUndefined();
 		expect(dbSchema.tables.multi.parents).toBeUndefined();
 		expect(dbSchema.tables.note.multi.parents).toBeUndefined();
 		const navigations = (table: string) =>
@@ -897,8 +897,8 @@ void dbSchema.tables.parents.child;
 			await expect(
 				orm.select('multi').include('parents').execute(),
 			).rejects.toMatchObject({
-				name: 'AmbiguousRelationError',
-				options: expect.arrayContaining(['billed_to_ref', 'recipient_ref']),
+				name: 'RelationNotFoundError',
+				available: expect.arrayContaining(['billed_to_ref', 'recipient_ref']),
 			});
 			expect(compile).not.toHaveBeenCalled();
 			expect(execute).not.toHaveBeenCalled();
@@ -917,12 +917,15 @@ void dbSchema.tables.parents.child;
 		}
 		expect(() => orm.select('parents').include('multi').plan()).toThrow(
 			expect.objectContaining({
-				options: expect.arrayContaining(['billed_to_multi', 'recipient_multi']),
+				available: expect.arrayContaining([
+					'billed_to_multi',
+					'recipient_multi',
+				]),
 			}),
 		);
 		expect(() => orm.select('multi').include('parents').plan()).toThrow(
 			expect.objectContaining({
-				options: expect.arrayContaining(['billed_to_ref', 'recipient_ref']),
+				available: expect.arrayContaining(['billed_to_ref', 'recipient_ref']),
 			}),
 		);
 		expect(

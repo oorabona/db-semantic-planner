@@ -344,6 +344,7 @@ function changeTargetsDeclaredTable(
 	return !new Set([
 		'create_extension',
 		'drop_extension',
+		'extension_schema_mismatch',
 		'create_enum',
 		'drop_enum',
 		'alter_enum_add_value',
@@ -411,6 +412,7 @@ function getGeneratorPhase(
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 		case 'undeclared_temporal_foreign_key':
+		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
 			return 16;
 		case 'enable_rls':
@@ -743,11 +745,12 @@ export async function runGeneratorPlan(input: {
 			}
 		}
 		// A diagnostic state refuses the plan with its details. A table under a reviewed replacement never
-		// carries one here: a diagnosed constraint is declared, and its replacement was refused at planning.
+		// carries a constraint one here: a diagnosed constraint is declared, and its replacement was refused at planning.
 		const blocking = executableDiff.changes.find(
 			(change) =>
 				change.kind === 'foreign_key_not_enforced' ||
 				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch',
 		);
 		if (blocking)

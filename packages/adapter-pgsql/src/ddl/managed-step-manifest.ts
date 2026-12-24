@@ -909,12 +909,14 @@ export function assertDeclarableChangeKind(
 	| 'foreign_key_not_enforced'
 	| 'foreign_key_name_mismatch'
 	| 'undeclared_temporal_foreign_key'
+	| 'extension_schema_mismatch'
 	| 'unique_constraint_mismatch'
 > {
 	switch (kind) {
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 		case 'undeclared_temporal_foreign_key':
+		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
 			throw new Error(
 				`generator planning refuses ${kind}: it is diagnostic-only and non-declarable`,
@@ -1143,6 +1145,7 @@ export function addressForChange(input: {
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 		case 'undeclared_temporal_foreign_key':
+		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
 			throw new Error(
 				`generator planning refuses ${change.kind}: it is diagnostic-only and non-declarable`,

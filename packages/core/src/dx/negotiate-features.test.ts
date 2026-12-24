@@ -34,7 +34,7 @@ function makeModel(
 	tables: Map<string, TableIR>,
 	opts?: {
 		enums?: Map<string, EnumIR>;
-		extensions?: readonly string[];
+		extensions?: ModelIR['extensions'];
 		sequences?: Map<string, SequenceIR>;
 	},
 ): ModelIR {
@@ -103,7 +103,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 		it('should default to warning behavior when behavior param is omitted', () => {
 			// Arrange
 			const model = makeModel(new Map([['users', MINIMAL_TABLE]]), {
-				extensions: ['pgvector'],
+				extensions: [{ name: 'pgvector', schema: 'public' }],
 			});
 			const caps = noDDLCaps();
 
@@ -113,6 +113,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			// Assert
 			expect(result.warnings).toHaveLength(1);
 			expect(result.warnings[0]!.feature).toBe('extension');
+			expect(result.warnings[0]!.element).toBe('pgvector');
 		});
 	});
 
@@ -162,7 +163,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			const model = makeModel(new Map([['users', MINIMAL_TABLE]]), {
 				enums: new Map([['status', { name: 'status', values: ['a'] }]]),
 				sequences: new Map([['seq1', { name: 'seq1' } satisfies SequenceIR]]),
-				extensions: ['pgvector'],
+				extensions: [{ name: 'pgvector', schema: 'public' }],
 			});
 			const caps = noDDLCaps();
 
@@ -184,7 +185,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			const model = makeModel(new Map([['users', MINIMAL_TABLE]]), {
 				enums: new Map([['status', { name: 'status', values: ['a'] }]]),
 				sequences: new Map([['seq1', { name: 'seq1' } satisfies SequenceIR]]),
-				extensions: ['pgvector'],
+				extensions: [{ name: 'pgvector', schema: 'public' }],
 			});
 			const caps = noDDLCaps();
 
@@ -210,7 +211,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			const model = makeModel(new Map([['users', MINIMAL_TABLE]]), {
 				enums: new Map([['status', { name: 'status', values: ['a'] }]]),
 				sequences: new Map([['seq1', { name: 'seq1' } satisfies SequenceIR]]),
-				extensions: ['pgcrypto'],
+				extensions: [{ name: 'pgcrypto', schema: 'public' }],
 			});
 
 			// Act
@@ -251,7 +252,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			// Arrange — enum: ignore, extension: warning (default)
 			const model = makeModel(new Map([['users', MINIMAL_TABLE]]), {
 				enums: new Map([['status', { name: 'status', values: ['a'] }]]),
-				extensions: ['pgvector'],
+				extensions: [{ name: 'pgvector', schema: 'public' }],
 			});
 			const caps = noDDLCaps();
 			const config: FeatureBehaviorConfig = {

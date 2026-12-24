@@ -3138,6 +3138,7 @@ export async function convergePgPhysical(
 				change.kind === 'alter_foreign_key' ||
 				change.kind === 'foreign_key_not_enforced' ||
 				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch';
 			const liveName = (change: SchemaChange) =>
 				String(
@@ -3145,7 +3146,7 @@ export async function convergePgPhysical(
 						(change.meta?.live as LiveForeignKeyState | undefined)?.name,
 				);
 			const sortKey = (change: SchemaChange) =>
-				`${change.table}\u0000${liveName(change)}`;
+				`${change.table}\u0000${change.meta?.extension === undefined ? liveName(change) : String(change.meta.extension)}`;
 			const diagnostics = rejected
 				.filter(isDiagnostic)
 				.sort((left, right) =>

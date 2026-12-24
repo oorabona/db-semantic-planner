@@ -103,7 +103,7 @@
 		},
 		"packages/docs/guide/extensions.md": {
 			"explicit-skip": 0,
-			"real-db-only": 0,
+			"real-db-only": 1,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/full-text-search.md": {
@@ -212,7 +212,7 @@
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/schema.md": {
-			"explicit-skip": 5,
+			"explicit-skip": 4,
 			"real-db-only": 1,
 			"heuristic-fragment": 0
 		},

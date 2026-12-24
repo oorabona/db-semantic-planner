@@ -14,7 +14,6 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
-	AmbiguousRelationError,
 	ColumnNotFoundError,
 	ErrorCode,
 	Errors,
@@ -329,15 +328,6 @@ describe('Errors.notFound (coverage)', () => {
 // ============================================================================
 
 describe('Errors type guards (coverage)', () => {
-	it('isAmbiguousRelation identifies AmbiguousRelationError', () => {
-		const error = new AmbiguousRelationError('users', 'posts', ['rel1']);
-		expect(Errors.isAmbiguousRelation(error)).toBe(true);
-	});
-
-	it('isAmbiguousRelation returns false for non-matching error', () => {
-		expect(Errors.isAmbiguousRelation(new Error('test'))).toBe(false);
-	});
-
 	it('isRelationNotFound identifies RelationNotFoundError', () => {
 		const error = new RelationNotFoundError({
 			table: 'users',
@@ -420,14 +410,6 @@ describe('Errors type guards (coverage)', () => {
 	it('isDbspError returns true for UnsafeOperationError', () => {
 		expect(
 			Errors.isDbspError(new UnsafeOperationError('update', 'add WHERE')),
-		).toBe(true);
-	});
-
-	it('isDbspError returns true for AmbiguousRelationError', () => {
-		expect(
-			Errors.isDbspError(
-				new AmbiguousRelationError('users', 'posts', ['rel1']),
-			),
 		).toBe(true);
 	});
 
@@ -515,9 +497,6 @@ describe('Errors.hasCode (coverage)', () => {
 			),
 		).toBe(true);
 		expect(Errors.hasCode(Errors.notFound('t'))).toBe(true);
-		expect(Errors.hasCode(Errors.ambiguousRelation('a', 'b', ['r']))).toBe(
-			true,
-		);
 		expect(
 			Errors.hasCode(
 				Errors.relationNotFound({
@@ -570,22 +549,5 @@ describe('UnsafeOperationError (coverage)', () => {
 		expect(error.fix).toBe('Add WHERE clause or use .all()');
 		expect(error.message).toBe('Unsafe delete: Add WHERE clause or use .all()');
 		expect(error.name).toBe('UnsafeOperationError');
-	});
-});
-
-// ============================================================================
-// AmbiguousRelationError — empty options edge case
-// ============================================================================
-
-describe('AmbiguousRelationError (coverage)', () => {
-	it('handles empty options array (generic message + empty options)', () => {
-		const error = new AmbiguousRelationError('users', 'posts', []);
-
-		// .message is the generic form; structured fields carry the detail
-		expect(error.message).toBe('Ambiguous relation');
-		expect(error.publicMessage).toBe('Ambiguous relation');
-		expect(error.sourceTable).toBe('users');
-		expect(error.targetTable).toBe('posts');
-		expect(error.options).toEqual([]);
 	});
 });
