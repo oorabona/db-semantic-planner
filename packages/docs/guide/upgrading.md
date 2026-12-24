@@ -37,6 +37,7 @@ the published release returns for the same code.
 | declares a foreign key to another schema with `ref()` under `dbCasing: 'snake_case'` | `ref(` with `schema:` | [foreign keys to another schema](#a-foreign-key-to-another-schema-names-its-target-as-written) |
 | migrates a table with a primary key that the schema does not declare, or copies a schema read from the database | tables without `primaryKey`, `ON CONFLICT ON CONSTRAINT` | [undeclared primary keys](#a-primary-key-that-the-schema-does-not-declare-is-removed) |
 | uses `every()` on a column that can be NULL | `every(`, NQL `every(` and `all ` | [`every()` and NULL](#every-no-longer-keeps-a-row-whose-related-row-makes-the-condition-null) |
+| writes a decimal number inside an NQL expression | `/ 7.0`, `round(`, decimals in NQL `select`, `set`, `where` | [numbers in NQL expressions](#a-number-inside-an-nql-expression-is-a-constant-typed-from-its-digits) |
 
 <!-- One row per change below, in the same order: the most common uses first, then the writes that reach other rows. -->
 
@@ -930,6 +931,25 @@ To keep the old rows, accept NULL in the condition: `or(eq(p.published, true), i
 In the database: a partial index made for the old SQL, such as `WHERE NOT (published = true)`, is no longer used, even
 on a `NOT NULL` column. Make it `WHERE NOT (published = true) OR published IS NULL`.
 
+### A number inside an NQL expression is a constant, typed from its digits
+
+[#1981](https://github.com/oorabona/db-semantic-planner/pull/1981)
+
+A number written inside an NQL expression is now part of the SQL text, typed by PostgreSQL from its digits. Before, it
+was sent as a parameter, and `7.0` arrived as the integer 7. With `salary integer` = 100, on PostgreSQL 18:
+
+| NQL | Before | Now |
+|---|---|---|
+| `round(2.5)` | `2` | `'3'` |
+| `round(salary / 7.0, 2)` | `'14.00'` | `'14.29'` |
+
+To keep the integer division, write `salary / 7`.
+
+- A number passed as `${value}` or `:name` is still a parameter, which PostgreSQL types from the expression around
+  it: `round(salary / ${7.0}, 2)` still gives `'14.00'`.
+- Numbers inside expressions are now in the SQL text. Check what your logs keep, and pass a sensitive number as a
+  parameter.
+
 ## What to check in the database before the upgrade
 
 These changes compare the database with the schema more strictly. Run `dbsp verify` against each database with the
@@ -1124,6 +1144,7 @@ For temporal keys: `pg_get_constraintdef(oid) LIKE '%PERIOD%'` with `contype = '
 | `limit`, `offset`, a depth and the offset of `lag` and `lead` ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | `limit 1.9` read as `limit 1` | refused when not whole or above 9007199254740991; `limit 1.0` still works | those keywords followed by a decimal |
 | A function that takes text, given a large number ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | the text of a rounded number | refused by PostgreSQL; quote it: `lower('9007199254740993')` | large numbers in function arguments |
 | A nested quantifier named by a table ([#1870](https://github.com/oorabona/db-semantic-planner/pull/1870)) | `some(teams, some(members, …))` compiled when the query's table declared `members` | refused; write the relation's name, `some(teams, some(roster, …))` | nested `some`, `none`, `every` |
+| A number where text goes, in an NQL expression ([#1981](https://github.com/oorabona/db-semantic-planner/pull/1981)) | sent as a parameter, typed as text | refused by PostgreSQL: `lower(42)` (42883), `coalesce(name, 0)` (42804), `lag(name, 1, 0) over (…)` (42883); quote the digits, `lower('42')`, `coalesce(name, '0')`. Newly accepted: `1 + 2`, `salary * 1.1`, `salary + 3000000000`, `coalesce(level, 0.5)` | numbers as arguments of text functions, `coalesce(` and `lag(` in NQL |
 | `NqlNumberLiteral.value` ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | `number` | `string`, the text written; `LiteralExpressionIntent.value` can also be `{ exactNumber: '…' }` | code that walks the NQL tree or the intents |
 
 ### `@dbsp/adapter-pgsql`
