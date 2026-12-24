@@ -52,6 +52,7 @@ import {
 } from '../ddl/migration-sql.js';
 import {
 	isLocalReference,
+	type LiveForeignKeyState,
 	needsDataMigration,
 	PgNamedForeignKeyPlanRefusal,
 	type SchemaDiffMatches,
@@ -2156,7 +2157,7 @@ async function assertExistingTableAdmissions(input: {
 			const fk = foreignKeyForChange(change);
 			if (!fk) continue;
 			const referenced = referencedTableAddress(change, database, schema);
-			const name = fk.name ?? generatedAddress(change, database, schema).name;
+			const { name } = generatedAddress(change, database, schema);
 			if (
 				partitioned(change.table) ||
 				partition(change.table) ||
@@ -2584,7 +2585,7 @@ export function physicalConvergeOptions(
  * `existingTableIndexes: 'build-in-transaction'`. It adds a foreign key on a
  * created table, and on an existing managed table as a `NOT VALID` addition
  * followed by its validation (the addition alone for a foreign key declared
- * `notValid: true`), when the referenced table is declared, in the
+ * `notValid: true` or `notEnforced: true`), when the referenced table is declared, in the
  * target schema, created or managed, and not adopted by the call, its table
  * is neither partitioned nor a partition, and the referenced table is not
  * partitioned (a foreign key between two tables the call creates keeps its
@@ -2947,6 +2948,7 @@ export async function convergePgPhysical(
 				if (index.name)
 					withdrawnIndexes.add(pgsqlSurfaceKey(table.name, index.name));
 		}
+		const plannedCatalogRead: PgAdoptionCatalogRead = {};
 		const compared = await compareConvergeMaskedSchema({
 			executor: client,
 			physical,
@@ -2954,6 +2956,7 @@ export async function convergePgPhysical(
 			declaredSequenceNames,
 			tolerateAdoptedLookups: toleratedLookups,
 			withdrawnIndexNames: withdrawnIndexes,
+			catalogRead: plannedCatalogRead,
 			...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
 		});
 		const diff = compared;
@@ -2975,9 +2978,6 @@ export async function convergePgPhysical(
 					: !standingAdoptionRelations.tables.has(physicalName)
 			)
 				continue;
-			const adoptionChanges = diff.changes.filter(
-				(change) => change.table === physicalName,
-			);
 			const address = {
 				scope: 'schema' as const,
 				engine: 'postgresql',
@@ -2994,6 +2994,25 @@ export async function convergePgPhysical(
 					[],
 					`declared adoption for ${physicalName} refuses ledger admission`,
 				);
+			// The adoption compares the table alone, so a partition declared without its
+			// primary key cannot rely there on the declaration of its parent.
+			const alone =
+				table.primaryKey === undefined || table.primaryKey.length === 0
+					? await compareConvergeMaskedSchema({
+							executor: client,
+							catalogRead: plannedCatalogRead,
+							physical,
+							model: modelForDeclaredAdoption(table),
+							externalIndexes,
+							declaredSequenceNames,
+							...(ownershipMask === undefined
+								? {}
+								: { ownership: ownershipMask }),
+						})
+					: diff;
+			const adoptionChanges = alone.changes.filter(
+				(change) => change.table === physicalName,
+			);
 			if (adoptionChanges.length > 0)
 				throw refusal(
 					'adoption-refused',
@@ -3133,17 +3152,22 @@ export async function convergePgPhysical(
 				),
 		);
 		if (rejected.length > 0) {
-			// A diagnostic state prints its own details, before the other refused kinds, and
-			// so does an undeclared UNIQUE constraint: its name says what to declare.
+			// These print their own details, before the other refused kinds.
 			const isDiagnostic = (change: SchemaChange) =>
+				change.kind === 'alter_foreign_key' ||
 				change.kind === 'foreign_key_not_enforced' ||
 				change.kind === 'foreign_key_name_mismatch' ||
 				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
 				change.kind === 'drop_unique_constraint' ||
 				needsDataMigration(change);
+			const liveName = (change: SchemaChange) =>
+				String(
+					change.meta?.liveName ??
+						(change.meta?.live as LiveForeignKeyState | undefined)?.name,
+				);
 			const sortKey = (change: SchemaChange) =>
-				`${change.table}\u0000${String(change.meta?.liveName ?? change.meta?.extension)}`;
+				`${change.table}\u0000${change.meta?.extension === undefined ? liveName(change) : String(change.meta.extension)}`;
 			const diagnostics = rejected
 				.filter(isDiagnostic)
 				.sort((left, right) =>
@@ -3155,7 +3179,11 @@ export async function convergePgPhysical(
 				);
 			const others = rejected.filter((change) => !isDiagnostic(change));
 			const details = [
-				...diagnostics.map((change) => `converge refuses ${change.details}`),
+				...diagnostics.map((change) =>
+					change.kind === 'alter_foreign_key'
+						? `converge refuses ${change.details} (foreign key ${liveName(change)} on ${change.table})`
+						: `converge refuses ${change.details}`,
+				),
 				...(others.length === 0
 					? []
 					: [
@@ -3379,7 +3407,9 @@ export async function convergePgPhysical(
 			)
 				return [change];
 			const fk = foreignKeyForChange(change);
-			if (!fk || fk.notValid === true) return [change];
+			// PostgreSQL never validates a key it does not enforce.
+			if (!fk || fk.notValid === true || fk.notEnforced === true)
+				return [change];
 			const addition: SchemaChange = {
 				...change,
 				meta: { ...change.meta, fk: { ...fk, notValid: true } },

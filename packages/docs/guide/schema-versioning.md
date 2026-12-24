@@ -104,6 +104,9 @@ its statements.
 
 - Forward removals name an object that must exist where the statement has no
   `IF EXISTS`: an extension, an enum or an identity already gone is an error.
+- A primary key is removed under the name it has in the database, such as
+  `employees_pkey` when PostgreSQL named it. One that dbsp adds to a table is `pk_<table>`,
+  shortened when it exceeds 63 bytes. PostgreSQL names the ones it creates on partitions.
 - Removed tables go in one statement, and so do removed extensions, so two that
   depend on each other can both go.
 - A table that belongs to a removed extension goes with the extension and has no
@@ -126,7 +129,8 @@ statement that removes a value from an enum. The comparison reports them as
 `partition_change` and `enum_value_removal`. When the diff contains one,
 `generateMigrationSQL` and `generateDownSQL` throw `DataMigrationRequiredError`,
 with the changes in `changes`. Write that migration by hand, or pass
-`includeDestructive: false` to render the rest without its removals.
+`includeDestructive: false` to render the rest without its removals; the other
+refusals, such as that of a temporal foreign key, still apply.
 `dbsp apply` and `migratePg` refuse them with the same reason, except that
 `dbsp apply` follows the directive of a table that the schema marks `adopt` or
 `replace`, and reports its outcome. `dbsp verify` reports
@@ -150,8 +154,15 @@ changes together:
 - **Index, primary key, `UNIQUE`, `CHECK`, foreign key, `NOT NULL`.** The plan has one
   statement per table. It adds them to the partitions first, so that PostgreSQL attaches
   them to those of the parent, and removes them from the parent first. A foreign key that
-  a partition adds under the name of one that its parent replaces comes after the
-  replacement.
+  a partition adds comes after its parent's when the two differ, or when it takes the
+  name of one that the parent replaces.
+- **Primary key left out on a partition.** A partition can have its primary key through
+  another table: its parent, or the parent of that one. Declared without a key, it is no
+  difference while the table that owns the key is declared in the same schema and keeps it. When
+  that table removes or replaces its key, the plan also names the partition's, so
+  that DOWN restores it under its name; a partition that the schema does not declare gets a
+  name from PostgreSQL. Adoption compares one table at a time, so there the partition must
+  declare its key.
 - **Default.** A default belongs to each table. The one of the parent is set with
   `ALTER TABLE ONLY`, and each partition keeps its own until the schema declares another.
   A partition that the schema does not declare then keeps its old default too: a row
@@ -160,8 +171,7 @@ changes together:
   partitions, the new default of the parent goes to all of them.
 
 A foreign key that a partition has through its parent counts for the same one declared on
-the partition, unless it has a clause that a declaration cannot state, such as
-`MATCH FULL`. Identity columns are compared table by table.
+the partition. Identity columns are compared table by table.
 
 When the parent loses an index or a constraint that a partition has only through it, and
 the schema still declares it on the partition, the next comparison plans it there. A
@@ -265,23 +275,51 @@ drop it, change the key and recreate it in a reviewed manual migration, then
 plan again. The schema comparison still reports the change, with the foreign
 keys in `meta.referencedBy`.
 
-SQL rendered from `comparePgDatabaseSchema` drops, replaces or validates a
-foreign key under the name PostgreSQL holds for it at the comparison. Compare
+The comparison matches a foreign key by its columns and the key it references. It compares its actions, the columns
+that `ON DELETE` changes, its match type, when it is checked, and whether it is enforced and valid. The change names each
+attribute that differs with both values, such as `MATCH FULL → MATCH SIMPLE`.
+
+SQL rendered from `comparePgDatabaseSchema` drops, alters, replaces or validates a
+foreign key under the name PostgreSQL holds for it at the comparison, whatever name the schema declares, and the
+comparison does not report that the names differ. Compare
 again after another migration has run: the SQL carries no identity of the
 constraint. A model built from an introspection keeps that name too; without
-one, the SQL uses the declared or derived name.
+one, the SQL uses the declared or derived name. The database side of a
+comparison must describe the database, the names of its foreign keys included.
 
-- `generateDownSQL` restores a removed or replaced foreign key with its name,
-  columns, actions, deferrability and validity, and `NOT ENFORCED` for a removed
-  one. When dbsp cannot render its definition (`MATCH FULL`,
-  `ON DELETE SET NULL (column)`, a removed `PERIOD` one, or an identifier dbsp
-  refuses), or the comparison had only its name, the output holds a
-  `-- WARNING: Cannot reverse …` comment instead, and the change is destructive.
-- A replacement that turns a validated foreign key into a `NOT VALID` one is
-  destructive too, so `includeDestructive: false` leaves it out.
-- A replacement keeps a live `DEFERRABLE INITIALLY IMMEDIATE`, which a schema
-  cannot declare, unless the schema declares `deferred: true`.
-- Both renderers throw on a change of the actions or deferrability of a `PERIOD`
-  foreign key.
+- Another action, column list or match type replaces the constraint in one
+  statement, `ALTER TABLE … DROP CONSTRAINT …, ADD CONSTRAINT …`. If rows break
+  the new definition, the statement fails and the old constraint stays.
+- When nothing else requires that replacement, another timing, or a foreign key
+  declared `notEnforced`, changes the constraint in place with `ALTER CONSTRAINT`,
+  and a `NOT VALID` foreign key declared valid is validated in place.
+- An ordinary foreign key that is `NOT ENFORCED` in the database and declared enforced gives
+  no SQL: the change is a diagnostic with the statement to run.
+- A change is destructive, so `includeDestructive: false` leaves it out, when the
+  foreign key loses `MATCH FULL`, its enforcement or its validation, or when
+  `generateDownSQL` cannot restore it.
+  `generateDownSQL` applies the same rule to its own statements.
+- `generateDownSQL` restores the live definition of an altered, replaced or
+  removed foreign key, under its name. It gives a `-- WARNING: Cannot reverse …`
+  comment instead when it lacks a part of that definition or when dbsp refuses an
+  identifier in it, and for a validation: the foreign key stays valid. If rows
+  written in between break a foreign key that DOWN enforces again, PostgreSQL
+  refuses the statement and the foreign key keeps its state.
+- On a partitioned table, DOWN restores the foreign key of the parent only. If the
+  new one equals a foreign key that a partition already had of its own, PostgreSQL
+  merges the two, and DOWN does not bring the partition's own back. A partition
+  validated while its parent was `NOT VALID` is `NOT VALID` after DOWN: validate it again.
+- When the parent's new foreign key and one that a partition already had differ only in
+  the columns that `ON DELETE` changes, PostgreSQL merges them too, and applies the
+  parent's columns. Compare again after the migration: the comparison then adds the
+  partition's own foreign key.
+- A schema cannot declare a temporal foreign key (`PERIOD`). The comparison
+  reports one that no declaration matches, on a table the schema declares, as
+  `undeclared_temporal_foreign_key`, without SQL, and never plans its removal; removing its table or its columns
+  removes it. To remove its columns and what they reference, run two migrations, its own columns first:
+  in one, PostgreSQL can refuse the order of the statements with the error `2BP01`,
+  `cannot drop table … because other objects depend on it` or
+  `cannot drop column … of table … because other objects depend on it`. When a declaration matches it and no
+  ordinary foreign key, both renderers throw.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a
   reviewed manual migration for it.

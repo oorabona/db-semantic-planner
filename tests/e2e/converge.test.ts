@@ -49,6 +49,7 @@ import {
 	canonicalJsonDigest,
 	mintDurablyLoadedRun,
 	projectLedgerChain,
+	recordForeignKeyName,
 	semanticArtifactId,
 	transitionPlanDigest,
 } from '@dbsp/core/internal';
@@ -2646,6 +2647,148 @@ describe('PostgreSQL schema migration', () => {
 				}
 			},
 		);
+
+		it('observes an authored CHECK and predicate as equivalent to the text PostgreSQL gives them at a second reading (#1951)', async () => {
+			const pool = await getTestPool();
+			const name = 'second_reading';
+			const authored = "status IN ('open', 'closed')";
+			const once =
+				"((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[]))";
+			const twice =
+				"((status)::text = ANY (ARRAY[('open'::character varying)::text, ('closed'::character varying)::text]))";
+			try {
+				await pool.query(`
+					CREATE TABLE "${schema}"."${name}" (
+						"id" integer NOT NULL PRIMARY KEY,
+						"status" varchar(255) NOT NULL,
+						CONSTRAINT "${name}_check" CHECK (${once})
+					);
+					CREATE INDEX "${name}_partial" ON "${schema}"."${name}" ("id") WHERE ${once};
+					ALTER TABLE "${schema}"."${name}" ADD CONSTRAINT "${name}_row" CHECK ("${name}" IS NOT NULL);
+					ALTER TABLE "${schema}"."${name}" ADD CONSTRAINT "${name}_new" CHECK (${once}) NOT VALID;
+					CREATE FUNCTION "${schema}".lower(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT $1';
+					ALTER TABLE "${schema}"."${name}" ADD CONSTRAINT "${name}_lower" CHECK ("${schema}".lower(status) = 'open');`);
+				const issuer = createPgObservationIssuer();
+				const context = await readPgObservationContextFromLessor(
+					createPgTransitionLessor(pool),
+					schema,
+				);
+				const observe = async (
+					detail: Record<string, JsonValue>,
+					searchPath?: string,
+				) => {
+					const client = await pool.connect();
+					try {
+						if (searchPath !== undefined)
+							await client.query(`SET search_path TO ${searchPath}`);
+						return await issuer.execute(
+							{
+								kind: 'postgresql.expression.deparse',
+								scope: [],
+								detail: {
+									schema,
+									table: name,
+									category: 'predicate',
+									...detail,
+								},
+							},
+							client as unknown as Parameters<typeof issuer.execute>[1],
+							context,
+						);
+					} finally {
+						await client.query('RESET search_path');
+						client.release();
+					}
+				};
+				const check = {
+					surface: 'table-check',
+					constraint: `${name}_check`,
+				};
+				// PostgreSQL names the table in a whole-row condition, so the scratch
+				// table cannot read it back.
+				expect(
+					await observe({
+						surface: 'table-check',
+						constraint: `${name}_row`,
+						expression: 'id > 0',
+					}),
+				).toMatchObject({
+					result: {
+						value: {
+							equivalentToCatalog: false,
+							desiredCanonical: 'CHECK ((id > 0))',
+						},
+					},
+				});
+				expect(
+					await observe({
+						surface: 'table-check',
+						constraint: `${name}_new`,
+						expression: authored,
+					}),
+				).toMatchObject({ result: { value: { equivalentToCatalog: false } } });
+				// On this path PostgreSQL writes the live function without its schema.
+				expect(
+					await observe(
+						{
+							surface: 'table-check',
+							constraint: `${name}_lower`,
+							expression: "pg_catalog.lower(status) = 'open'",
+						},
+						`"${schema}", pg_catalog`,
+					),
+				).toMatchObject({
+					result: {
+						value: {
+							equivalentToCatalog: false,
+							catalogCanonical:
+								"CHECK ((lower((status)::text) = 'open'::text))",
+						},
+					},
+				});
+				const index = { surface: 'index-predicate', index: `${name}_partial` };
+				expect(await observe({ ...check, expression: authored })).toMatchObject(
+					{
+						result: {
+							value: {
+								equivalentToCatalog: true,
+								desiredCanonical: `CHECK (${twice})`,
+								catalogCanonical: `CHECK (${twice})`,
+								desiredPredicateCanonical: twice,
+								catalogPredicateCanonical: twice,
+								expression: { text: `CHECK (${twice})` },
+								predicate: { text: twice },
+							},
+						},
+					},
+				);
+				expect(await observe({ ...index, expression: authored })).toMatchObject(
+					{
+						result: {
+							value: {
+								equivalentToCatalog: true,
+								desiredCanonical: twice,
+								catalogCanonical: twice,
+								predicate: { text: twice },
+							},
+						},
+					},
+				);
+				for (const surface of [check, index])
+					expect(
+						await observe({
+							...surface,
+							expression: "status IN ('open', 'archived')",
+						}),
+					).toMatchObject({
+						result: { value: { equivalentToCatalog: false } },
+					});
+			} finally {
+				await pool.query(`
+					DROP TABLE IF EXISTS "${schema}"."${name}";
+					DROP FUNCTION IF EXISTS "${schema}".lower(text);`);
+			}
+		});
 
 		it('proves existing indexes and expressions under the configured time zone when a trigger changes it on scratch tables (#1745)', async () => {
 			const authored = "TIMESTAMPTZ '2026-03-01 02:00:00'";
@@ -12724,6 +12867,69 @@ describe('PostgreSQL schema migration', () => {
 		).resolves.toEqual(definitionBefore);
 	});
 
+	it('finds an owned CHECK healthy when PostgreSQL stored it as a second reading of the declared text (#1951)', async () => {
+		const pool = await getTestPool();
+		const name = `owned_reread_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+		const checkName = `${name}_check`;
+		const observed: string[] = [];
+		const desired = model([
+			{
+				...table(name, false),
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{ name: 'status', type: 'string', nullable: false },
+				],
+				primaryKey: 'id',
+				checkConstraints: [
+					{ name: checkName, expression: "status IN ('open', 'closed')" },
+				],
+			},
+		]);
+		const run = () =>
+			migratePgInternal(pool, desired, {
+				schema,
+				initialize: 'pristine',
+				steps: [
+					{
+						kind: 'assert' as const,
+						id: `${name}-assert`,
+						digest: 'v1',
+						phase: 'after-generated-ddl' as const,
+						owns: { checks: [{ table: name, name: checkName }] },
+						inspect: async (
+							_tx: PgApplicationStepTx,
+							owned: OwnedCheckInspection = emptyOwnedCheckInspection,
+						) => {
+							const state = owned.checks[0]?.state;
+							if (state) observed.push(state);
+							return state === 'healthy'
+								? ('healthy' as const)
+								: ('unhealthy' as const);
+						},
+						apply: async (tx: PgApplicationStepTx) => {
+							await tx.query(
+								`ALTER TABLE "${name}" DROP CONSTRAINT IF EXISTS "${checkName}"`,
+							);
+							await tx.query(
+								`ALTER TABLE "${name}" ADD CONSTRAINT "${checkName}" CHECK ((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[]))`,
+							);
+						},
+					},
+				],
+			});
+		await run();
+		expect(observed.at(-1)).toBe('healthy');
+
+		observed.length = 0;
+		await pool.query(`
+			ALTER TABLE "${schema}"."${name}"
+				DROP CONSTRAINT "${checkName}",
+				ADD CONSTRAINT "${checkName}" CHECK ((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[])) NOT VALID`);
+		await run();
+		expect(observed[0]).toBe('unvalidated');
+		expect(observed.at(-1)).toBe('healthy');
+	});
+
 	it('reports and repairs absent, mismatched, unvalidated, and unrenderable owned CHECK state', async () => {
 		const pool = await getTestPool();
 		const name = `owned_states_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
@@ -17816,6 +18022,257 @@ describe('PostgreSQL schema migration', () => {
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
+		/** The public entry, on the physical model of a logical one. */
+		const migrateLogical = (
+			pool: Awaited<ReturnType<typeof getTestPool>>,
+			desired: ModelIR,
+			{ schema, ...options }: { schema: string; mode?: 'check' },
+		) =>
+			migratePg(
+				pool,
+				{
+					physical: createPgPhysicalModel({
+						mode: 'logical',
+						schema,
+						model: desired,
+					}),
+				},
+				options,
+			);
+
+		const DEFINED = `SELECT constraint_item.conname AS name, constraint_item.oid::text AS oid, replace(pg_catalog.pg_get_constraintdef(constraint_item.oid), $1 || '.', '') AS definition
+			   FROM pg_catalog.pg_constraint constraint_item
+			  WHERE constraint_item.conrelid = to_regclass($1 || '.child') AND constraint_item.contype = 'f'`;
+		const definedKey = async (target: string) =>
+			(await (await getTestPool()).query(DEFINED, [target])).rows[0];
+		const LISTED = {
+			match: 'FULL',
+			onDelete: 'SET NULL',
+			onDeleteColumns: ['parent_id'],
+			deferred: true,
+		} as const;
+		const LISTED_SQL =
+			'FOREIGN KEY (parent_id) REFERENCES parent(id) MATCH FULL ON DELETE SET NULL (parent_id) DEFERRABLE INITIALLY DEFERRED';
+
+		it.each([
+			[
+				'a new table',
+				LISTED,
+				LISTED_SQL,
+				true,
+				['create_table', 'create_index', 'add_foreign_key'],
+			],
+			[
+				'a new table, deferrable alone',
+				{ deferrable: true },
+				'FOREIGN KEY (parent_id) REFERENCES parent(id) DEFERRABLE',
+				true,
+				['create_table', 'create_index', 'add_foreign_key'],
+			],
+			[
+				'an existing table',
+				LISTED,
+				LISTED_SQL,
+				false,
+				['add_foreign_key', 'validate_constraint'],
+			],
+			[
+				'an existing table, not enforced',
+				{ notEnforced: true },
+				'FOREIGN KEY (parent_id) REFERENCES parent(id) NOT ENFORCED',
+				false,
+				['add_foreign_key'],
+			],
+		] as const)(
+			'creates a foreign key with its attributes on %s',
+			async (_label, attributes, definition, fresh, applied) => {
+				const target = await managedTables(
+					fresh ? [parentTable()] : [parentTable(), childTable()],
+				);
+				const pool = await getTestPool();
+				const desired = model([
+					parentTable(),
+					childTable([fkTo('parent_id', 'parent', attributes)]),
+				]);
+				await expect(
+					migrateLogical(pool, desired, { schema: target }),
+				).resolves.toEqual({ kind: 'applied', applied: [...applied] });
+				expect(await definedKey(target)).toMatchObject({ definition });
+				await expect(
+					migrateLogical(pool, desired, { schema: target, mode: 'check' }),
+				).resolves.toEqual({ kind: 'no-drift' });
+			},
+		);
+
+		it('refuses a managed foreign key made deferrable by hand, with both timings', async () => {
+			const desired = [
+				parentTable(),
+				childTable([fkTo('parent_id', 'parent')]),
+			];
+			const target = await managedTables(desired);
+			const pool = await getTestPool();
+			await pool.query(
+				`ALTER TABLE "${target}".child ALTER CONSTRAINT fk_child_parent_id DEFERRABLE`,
+			);
+			const before = await definedKey(target);
+			await expect(
+				migrateLogical(pool, model(desired), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: expect.stringContaining(
+					'DEFERRABLE INITIALLY IMMEDIATE → NOT DEFERRABLE (foreign key fk_child_parent_id on child)',
+				),
+			});
+			expect(await definedKey(target)).toEqual(before);
+		});
+
+		it('converges a managed foreign key that has another live name', async () => {
+			const desired = [
+				parentTable(),
+				childTable([fkTo('parent_id', 'parent')]),
+			];
+			const target = await managedTables(desired);
+			const pool = await getTestPool();
+			await pool.query(
+				`ALTER TABLE "${target}".child RENAME CONSTRAINT fk_child_parent_id TO renamed_fk`,
+			);
+			const before = await definedKey(target);
+			await expect(
+				migrateLogical(pool, model(desired), {
+					schema: target,
+					mode: 'check',
+				}),
+			).resolves.toEqual({ kind: 'no-drift' });
+			const parent = parentTable();
+			const child = childTable([
+				recordForeignKeyName(fkTo('parent_id', 'parent'), {
+					name: 'declared_fk',
+					source: 'declaration',
+				}),
+			]);
+			await expect(
+				migrateLogical(pool, model([parent, child]), {
+					schema: target,
+					mode: 'check',
+				}),
+			).resolves.toEqual({ kind: 'no-drift' });
+			const wider = model([
+				parent,
+				{ ...child, columns: [...child.columns, intColumn('extra', true)] },
+			]);
+			await expect(
+				migrateLogical(pool, wider, { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
+			await pool.query(`SELECT extra FROM "${target}".child`);
+			expect(await definedKey(target)).toEqual(before);
+		});
+
+		describe('adoption of a table with foreign-key attributes', () => {
+			const ALL =
+				'MATCH FULL ON DELETE SET NULL (b) DEFERRABLE INITIALLY DEFERRED';
+			const DECLARED = {
+				match: 'FULL',
+				onDelete: 'SET NULL',
+				onDeleteColumns: ['b'],
+				deferred: true,
+			} as const;
+			async function adopts(
+				live: string,
+				attributes: Partial<TableIR['foreignKeys'][number]>,
+			) {
+				const parent: TableIR = {
+					name: 'parent',
+					columns: [
+						intColumn('id'),
+						intColumn('a'),
+						intColumn('b'),
+						intColumn('c'),
+					],
+					primaryKey: 'id',
+					foreignKeys: [],
+					indexes: [
+						{ name: 'parent_key', columns: ['a', 'b', 'c'], unique: true },
+					],
+				};
+				const target = await managedTables([parent]);
+				const pool = await getTestPool();
+				await pool.query(
+					`CREATE TABLE "${target}".child (id integer CONSTRAINT pk_child PRIMARY KEY, a integer, b integer, c integer, CONSTRAINT manual_fk FOREIGN KEY (a, b, c) REFERENCES "${target}".parent (a, b, c) ${live})`,
+				);
+				const before = await definedKey(target);
+				const result = await migrateLogical(
+					pool,
+					model([
+						parent,
+						{
+							name: 'child',
+							adopt: true,
+							columns: [
+								intColumn('id'),
+								intColumn('a', true),
+								intColumn('b', true),
+								intColumn('c', true),
+							],
+							primaryKey: 'id',
+							foreignKeys: [
+								recordForeignKeyName(
+									{
+										columns: ['a', 'b', 'c'],
+										references: { table: 'parent', columns: ['a', 'b', 'c'] },
+										...attributes,
+									},
+									{ name: 'declared_fk', source: 'declaration' },
+								),
+							],
+							indexes: [],
+						},
+					]),
+					{ schema: target },
+				).catch((error: unknown) => error);
+				expect(await definedKey(target)).toEqual(before);
+				return result;
+			}
+
+			it.each<[string, string, Partial<TableIR['foreignKeys'][number]>]>([
+				[
+					'another match type',
+					ALL,
+					{ onDelete: 'SET NULL', onDeleteColumns: ['b'], deferred: true },
+				],
+				['another list', ALL, { ...DECLARED, onDeleteColumns: ['a'] }],
+				[
+					'another timing',
+					ALL,
+					{ ...DECLARED, deferred: false, deferrable: true },
+				],
+			])('refuses %s', async (_label, live, attributes) => {
+				expect(await adopts(live, attributes)).toMatchObject({
+					refusal: 'adoption-refused',
+				});
+			});
+
+			it.each<[string, string, Partial<TableIR['foreignKeys'][number]>]>([
+				['the same attributes, under another name', ALL, DECLARED],
+				[
+					'a list in another order',
+					'ON DELETE SET NULL (b, a)',
+					{ onDelete: 'SET NULL', onDeleteColumns: ['a', 'b'] },
+				],
+				[
+					'a list of every column against none',
+					'ON DELETE SET NULL (c, b, a)',
+					{ onDelete: 'SET NULL' },
+				],
+				['deferrable false against absent', '', { deferrable: false }],
+				['notValid against a validated key', '', { notValid: true }],
+			])('adopts %s', async (_label, live, attributes) => {
+				expect(await adopts(live, attributes)).toEqual({
+					kind: 'applied',
+					applied: ['adopt_table'],
+				});
+			});
+		});
+
 		it('F4 / constraint name held: a foreign key under a name a constraint of the table holds refuses', async () => {
 			const pool = await getTestPool();
 			const parent: TableIR = {
@@ -17912,7 +18369,7 @@ describe('PostgreSQL schema migration', () => {
 			const target = await managedTables([parentTable(), childTable()]);
 			const pool = await getTestPool();
 			await expect(
-				migratePgInternal(
+				migrateLogical(
 					pool,
 					model([
 						parentTable(),
@@ -17927,14 +18384,14 @@ describe('PostgreSQL schema migration', () => {
 			]);
 			expect(
 				stepKinds(
-					await migratePgInternal(pool, desired, {
+					await migrateLogical(pool, desired, {
 						schema: target,
 						mode: 'check',
 					}),
 				),
 			).toEqual(['validate_constraint']);
 			await expect(
-				migratePgInternal(pool, desired, { schema: target }),
+				migrateLogical(pool, desired, { schema: target }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['validate_constraint'],
@@ -17943,8 +18400,36 @@ describe('PostgreSQL schema migration', () => {
 				{ table: 'child', name: 'fk_child_parent_id', valid: true },
 			]);
 			await expect(
-				migratePgInternal(pool, desired, { schema: target, mode: 'check' }),
+				migrateLogical(pool, desired, { schema: target, mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('validates a managed foreign key under its live name when another is declared', async () => {
+			const target = await managedTables([parentTable(), childTable()]);
+			const pool = await getTestPool();
+			await migrateLogical(
+				pool,
+				model([
+					parentTable(),
+					childTable([fkTo('parent_id', 'parent', { notValid: true })]),
+				]),
+				{ schema: target },
+			);
+			const named = recordForeignKeyName(fkTo('parent_id', 'parent'), {
+				name: 'declared_fk',
+				source: 'declaration',
+			});
+			await expect(
+				migrateLogical(pool, model([parentTable(), childTable([named])]), {
+					schema: target,
+				}),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['validate_constraint'],
+			});
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'child', name: 'fk_child_parent_id', valid: true },
+			]);
 		});
 
 		it('F5 / to a created table: plans the created table, the dependent addition and its validation', async () => {
@@ -18636,7 +19121,7 @@ describe('PostgreSQL schema migration', () => {
 				`ALTER TABLE "${target}".child ADD CONSTRAINT fk_child_parent_id FOREIGN KEY (parent_id) REFERENCES "${target}".parent (id) NOT VALID`,
 			);
 			await expect(
-				migratePgInternal(
+				migrateLogical(
 					pool,
 					model([parentTable(), childTable([fkTo('parent_id', 'parent')])]),
 					{
@@ -20102,7 +20587,9 @@ describe('PostgreSQL schema migration', () => {
 				await pool.query(`
 					CREATE TABLE "${target}".parents (id integer PRIMARY KEY, a integer, b integer);
 					CREATE UNIQUE INDEX parents_pair ON "${target}".parents (a, b);
-					CREATE TABLE "${target}".rooms (id int4range, held daterange, PRIMARY KEY (id, held WITHOUT OVERLAPS));
+					CREATE TABLE "${target}".rooms (id int4range, held daterange);
+					CREATE UNIQUE INDEX rooms_pair ON "${target}".rooms (id, held);
+					ALTER TABLE "${target}".rooms ADD UNIQUE (id, held WITHOUT OVERLAPS);
 					CREATE TABLE "${target}".children (id integer PRIMARY KEY, parent_id integer, other_id integer, room int4range, held daterange);
 					CREATE INDEX children_parent_id ON "${target}".children (parent_id);
 					CREATE INDEX children_other_id ON "${target}".children (other_id);
@@ -20168,6 +20655,11 @@ describe('PostgreSQL schema migration', () => {
 				[toParents({ name: 'manual_fk', notValid: false })],
 			],
 			[
+				'unnamed and declared deferrable false',
+				[`manual_fk ${TO_PARENTS}`],
+				[toParents({ deferrable: false })],
+			],
+			[
 				'declared deferred false',
 				[`manual_fk ${TO_PARENTS}`],
 				[toParents({ name: 'manual_fk', deferred: false })],
@@ -20206,6 +20698,35 @@ describe('PostgreSQL schema migration', () => {
 					declared ?? [],
 					undefined,
 					'logical',
+				),
+			).toEqual(noDrift);
+		});
+
+		it('plans no change for a temporal key that nothing declares', async () => {
+			expect(
+				await planned(
+					[
+						'manual_fk FOREIGN KEY (room, PERIOD held) REFERENCES $S.rooms (id, PERIOD held)',
+					],
+					[],
+				),
+			).toEqual(noDrift);
+		});
+
+		it('takes the ordinary key when the declaration has the name of a temporal one on the same columns', async () => {
+			expect(
+				await planned(
+					[
+						'a_fk FOREIGN KEY (room, PERIOD held) REFERENCES $S.rooms (id, PERIOD held)',
+						'b_fk FOREIGN KEY (room, held) REFERENCES $S.rooms (id, held)',
+					],
+					[
+						{
+							name: 'a_fk',
+							columns: ['room', 'held'],
+							references: { table: 'rooms', columns: ['id', 'held'] },
+						},
+					],
 				),
 			).toEqual(noDrift);
 		});
@@ -20276,7 +20797,7 @@ describe('PostgreSQL schema migration', () => {
 				'a different live name',
 				`manual_fk ${TO_PARENTS}`,
 				toParents({ name: 'declared_fk' }),
-				unsupported,
+				noDrift,
 			],
 			[
 				'an unnamed declaration',
@@ -20418,6 +20939,39 @@ describe('PostgreSQL schema migration', () => {
 				toParents({ name: 'manual_fk' }),
 				unsupported,
 				naming(true),
+			],
+			[
+				'a delete list in another order',
+				`manual_fk ${COMPOSITE} ON DELETE SET NULL (other_id, parent_id)`,
+				{
+					...pair(['parent_id', 'other_id'], ['a', 'b']),
+					onDelete: 'SET NULL',
+					onDeleteColumns: ['parent_id', 'other_id'],
+				},
+				noDrift,
+			],
+			[
+				'another delete list',
+				`manual_fk ${COMPOSITE} ON DELETE SET NULL (other_id)`,
+				{
+					...pair(['parent_id', 'other_id'], ['a', 'b']),
+					onDelete: 'SET NULL',
+					onDeleteColumns: ['parent_id'],
+				},
+				unsupported,
+			],
+			[
+				'every attribute declared',
+				`manual_fk ${COMPOSITE} MATCH FULL ON DELETE SET NULL (other_id) DEFERRABLE INITIALLY DEFERRED NOT VALID`,
+				{
+					...pair(['parent_id', 'other_id'], ['a', 'b']),
+					match: 'FULL',
+					onDelete: 'SET NULL',
+					onDeleteColumns: ['other_id'],
+					deferred: true,
+					notValid: true,
+				},
+				noDrift,
 			],
 		])(
 			'keeps the other foreign-key answers of transition planning: %s',

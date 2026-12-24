@@ -155,16 +155,16 @@ describe('default filters on physical read scans', () => {
 		const filtered = build(orm).dump();
 		const unfiltered = build(orm).withoutDefaultFilters().dump();
 		expect({ sql: filtered.sql, params: filtered.params }).toEqual({
-			sql: 'SELECT users.*, COALESCE((SELECT json_agg(__lim.__row ORDER BY __lim.__key0 DESC) FROM (SELECT jsonb_build_object(\'id\', __t__.id, \'title\', __t__.title, \'deletedAt\', __t__."deletedAt", \'authorId\', __t__."authorId") AS __row, __t__.id AS __key0 FROM posts AS __t__ WHERE __t__."authorId" = users.id AND __t__."deletedAt" IS NULL ORDER BY __t__.id DESC LIMIT 2) AS __lim), \'[]\'::json) AS authored_json FROM users WHERE users."deletedAt" IS NULL',
+			sql: 'SELECT users.*, COALESCE((SELECT json_agg(__lim.__row ORDER BY __lim.__key0 DESC) FROM (SELECT jsonb_build_object(\'id\', __t__.id, \'title\', __t__.title, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."deletedAt", NULL)) AS oid), __t__."deletedAt") AS text), \'authorId\', __t__."authorId") AS __row, __t__.id AS __key0 FROM posts AS __t__ WHERE __t__."authorId" = users.id AND __t__."deletedAt" IS NULL ORDER BY __t__.id DESC LIMIT 2) AS __lim), \'[]\'::json) AS authored_json FROM users WHERE users."deletedAt" IS NULL',
 			params: [],
 		});
 		expect({ sql: unfiltered.sql, params: unfiltered.params }).toEqual({
-			sql: "SELECT users.*, COALESCE((SELECT json_agg(__lim.__row ORDER BY __lim.__key0 DESC) FROM (SELECT jsonb_build_object('id', __t__.id, 'title', __t__.title, 'deletedAt', __t__.\"deletedAt\", 'authorId', __t__.\"authorId\") AS __row, __t__.id AS __key0 FROM posts AS __t__ WHERE __t__.\"authorId\" = users.id ORDER BY __t__.id DESC LIMIT 2) AS __lim), '[]'::json) AS authored_json FROM users",
+			sql: "SELECT users.*, COALESCE((SELECT json_agg(__lim.__row ORDER BY __lim.__key0 DESC) FROM (SELECT jsonb_build_object('id', __t__.id, 'title', __t__.title, 'deletedAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.\"deletedAt\", NULL)) AS oid), __t__.\"deletedAt\") AS text), 'authorId', __t__.\"authorId\") AS __row, __t__.id AS __key0 FROM posts AS __t__ WHERE __t__.\"authorId\" = users.id ORDER BY __t__.id DESC LIMIT 2) AS __lim), '[]'::json) AS authored_json FROM users",
 			params: [],
 		});
 		const view = build(orm.withoutDefaultFilters()).dump();
 		expect({ sql: view.sql, params: view.params }).toEqual({
-			sql: "SELECT users.*, COALESCE((SELECT json_agg(__lim.__row ORDER BY __lim.__key0 DESC) FROM (SELECT jsonb_build_object('id', __t__.id, 'title', __t__.title, 'deletedAt', __t__.\"deletedAt\", 'authorId', __t__.\"authorId\") AS __row, __t__.id AS __key0 FROM posts AS __t__ WHERE __t__.\"authorId\" = users.id ORDER BY __t__.id DESC LIMIT 2) AS __lim), '[]'::json) AS authored_json FROM users",
+			sql: "SELECT users.*, COALESCE((SELECT json_agg(__lim.__row ORDER BY __lim.__key0 DESC) FROM (SELECT jsonb_build_object('id', __t__.id, 'title', __t__.title, 'deletedAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.\"deletedAt\", NULL)) AS oid), __t__.\"deletedAt\") AS text), 'authorId', __t__.\"authorId\") AS __row, __t__.id AS __key0 FROM posts AS __t__ WHERE __t__.\"authorId\" = users.id ORDER BY __t__.id DESC LIMIT 2) AS __lim), '[]'::json) AS authored_json FROM users",
 			params: [],
 		});
 	});
@@ -554,18 +554,18 @@ describe('default filters on unsupported read paths', () => {
 	});
 	it('filters non-root scans in rawCte reads and allows the ORM opt-out', () => {
 		expect(builds.rawCte(orm).dump().sql).toBe(
-			'WITH RECURSIVE walk AS (SELECT users.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'title\', __t__.title, \'deletedAt\', __t__."deletedAt", \'authorId\', __t__."authorId") ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__."authorId" = users.id AND __t__."deletedAt" IS NULL), \'[]\'::json) AS authored_json FROM users WHERE users."deletedAt" IS NULL UNION ALL SELECT users.* FROM users WHERE users."deletedAt" IS NULL) SELECT walk.* FROM walk',
+			'WITH RECURSIVE walk AS (SELECT users.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'title\', __t__.title, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."deletedAt", NULL)) AS oid), __t__."deletedAt") AS text), \'authorId\', __t__."authorId") ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__."authorId" = users.id AND __t__."deletedAt" IS NULL), \'[]\'::json) AS authored_json FROM users WHERE users."deletedAt" IS NULL UNION ALL SELECT users.* FROM users WHERE users."deletedAt" IS NULL) SELECT walk.* FROM walk',
 		);
 		expect(builds.rawCte(orm.withoutDefaultFilters()).dump().sql).toBe(
-			"WITH RECURSIVE walk AS (SELECT users.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'deletedAt', __t__.\"deletedAt\", 'authorId', __t__.\"authorId\") ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__.\"authorId\" = users.id), '[]'::json) AS authored_json FROM users UNION ALL SELECT users.* FROM users) SELECT walk.* FROM walk",
+			"WITH RECURSIVE walk AS (SELECT users.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'deletedAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.\"deletedAt\", NULL)) AS oid), __t__.\"deletedAt\") AS text), 'authorId', __t__.\"authorId\") ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__.\"authorId\" = users.id), '[]'::json) AS authored_json FROM users UNION ALL SELECT users.* FROM users) SELECT walk.* FROM walk",
 		);
 	});
 	it('filters non-root scans in cte reads and allows the ORM opt-out', () => {
 		expect(builds.cte(orm).dump().sql).toBe(
-			'WITH lookups AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'title\', __t__.title, \'deletedAt\', __t__."deletedAt", \'authorId\', __t__."authorId") ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__."authorId" = users.id AND __t__."deletedAt" IS NULL), \'[]\'::json) AS authored_json FROM users WHERE users."deletedAt" IS NULL',
+			'WITH lookups AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'title\', __t__.title, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."deletedAt", NULL)) AS oid), __t__."deletedAt") AS text), \'authorId\', __t__."authorId") ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__."authorId" = users.id AND __t__."deletedAt" IS NULL), \'[]\'::json) AS authored_json FROM users WHERE users."deletedAt" IS NULL',
 		);
 		expect(builds.cte(orm.withoutDefaultFilters()).dump().sql).toBe(
-			"WITH lookups AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'deletedAt', __t__.\"deletedAt\", 'authorId', __t__.\"authorId\") ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__.\"authorId\" = users.id), '[]'::json) AS authored_json FROM users",
+			"WITH lookups AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'deletedAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.\"deletedAt\", NULL)) AS oid), __t__.\"deletedAt\") AS text), 'authorId', __t__.\"authorId\") ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__.\"authorId\" = users.id), '[]'::json) AS authored_json FROM users",
 		);
 	});
 	it('filters NQL roots and allows the ORM opt-out', () => {
@@ -638,7 +638,7 @@ describe('default filters on unsupported read paths', () => {
 			invalid.withoutDefaultFilters().select('posts').include('author').dump()
 				.sql,
 		).toBe(
-			"SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'deletedAt', __t__.\"deletedAt\") ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts.\"authorId\"), '[]'::json) AS author_json FROM posts",
+			"SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'deletedAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.\"deletedAt\", NULL)) AS oid), __t__.\"deletedAt\") AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts.\"authorId\"), '[]'::json) AS author_json FROM posts",
 		);
 	});
 	it('keeps the original ORM filtered after creating an opt-out view', () => {

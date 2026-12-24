@@ -51,8 +51,19 @@ security or policies on any table.
 
 No-argument `apply` refuses, before it changes any table, a plan that removes
 or replaces a foreign key the database has, and names the constraint: run a
-reviewed manual migration for it, then plan again. A foreign key that is only
-`DEFERRABLE INITIALLY IMMEDIATE` in the database is not reported as a change.
+reviewed manual migration for it, then plan again. A change of its match type,
+of the columns `ON DELETE` changes, of its timing or of its enforcement counts as
+a replacement. `dbsp verify` names both values of each: its issue has the type
+`fk_on_delete_mismatch` when `ON DELETE` differs, `fk_definition_mismatch`
+otherwise. An ordinary foreign key that the database does not enforce and the
+schema does is reported only as `fk_not_enforced`, with the statement that
+repairs it; verify again after it to read the other differences. A temporal
+foreign key (`PERIOD`) that the schema does not declare, on a table it declares,
+is no change to apply; `verify` gives it a warning, `fk_temporal_undeclared`.
+
+`dbsp introspect` writes the
+[attributes of each foreign key](/guide/schema#foreign-key-attributes), except a
+temporal one, which it leaves out with a warning.
 
 For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and
@@ -73,6 +84,22 @@ and one that is the replica identity of its table. `verify` reports it as inform
 (`missing_unique_in_schema`). Before the first `apply` on an existing database,
 write the schema with `dbsp introspect`, or add the constraints you want to keep to
 `uniqueConstraints`.
+
+By default, `introspect` writes `user_name` as `userName`, and `dbCasing: 'snake_case'`
+gives `user_name` back. Some database names do not come back: `"userName"` also
+becomes `user_name`, `"Accounts"` becomes `accounts`, and `account_i_d` becomes
+`account_id`. When the new name belongs to another column of the table, or to
+another table, view or sequence of the schema, exported or not, `introspect` writes
+no file and names both. Otherwise it writes the file and warns, because a query
+cannot read such a table or column. Export with `--db-casing preserve` to use these names.
+
+A foreign key between two exported tables gives a relation to each of them, named after
+its first column and its table: `author_id` in `posts` gives `author`, and `author_posts`
+on the other table. When another foreign key could take the same name, neither gets it.
+Both take another one, built from all the columns, the table or the constraint name. So
+when you export again after adding a foreign key, a name can disappear from the file, but
+it does not move to another foreign key. In the rare case where no name is left, `introspect`
+writes no file and lists the names that it tried.
 
 A file written by `introspect --db-casing preserve` keeps the database's column
 names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.

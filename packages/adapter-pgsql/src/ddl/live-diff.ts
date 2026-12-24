@@ -59,6 +59,7 @@ import {
 	compareSchemata,
 	type EnumColumnTransition,
 	ExpressionCanonicalizationUnavailableError,
+	managedSchemaDiff,
 	misplacedExtensionDetails,
 	needsDataMigration,
 	type PartialIndexNameOccupant,
@@ -603,7 +604,7 @@ export async function comparePgDeclaredAdoptionSchema(
 	);
 	const masked: SchemaDiff = {
 		...compared,
-		changes: compared.changes.filter((change) => {
+		changes: managedSchemaDiff(compared).changes.filter((change) => {
 			const indexName = indexNameForChange(change);
 			return (
 				indexName === undefined ||
@@ -1659,8 +1660,9 @@ function hasEmittedPredicateBearingCreateIndex(
 		...diff,
 		changes: diff.changes.filter(
 			(change) =>
-				// It emits no index, and rendering a PERIOD one is refused.
+				// They emit no index, and rendering a PERIOD one is refused.
 				change.kind !== 'alter_foreign_key' &&
+				change.kind !== 'add_foreign_key' &&
 				!needsDataMigration(change) &&
 				change.meta?.protectedIndexRemoval !== true &&
 				change.meta?.unsafePartitionIndexCreation !== true &&

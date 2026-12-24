@@ -153,6 +153,14 @@ export interface QueryIntent {
 	readonly existsWrap?: boolean;
 
 	/**
+	 * When true, the adapter wraps the query in
+	 * `SELECT count(*) AS "_count" FROM (<the query>) AS "_count_subq"`, keeping
+	 * the inner target list. The result is one row `{ _count }`. An adapter that
+	 * compiles it declares `enableCountReads()`.
+	 */
+	readonly countWrap?: boolean;
+
+	/**
 	 * Row-level lock for SELECT queries (e.g., FOR UPDATE SKIP LOCKED).
 	 * Only valid in SELECT context — incompatible with GROUP BY, set operations.
 	 */

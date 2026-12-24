@@ -7,7 +7,8 @@
  *     --coverage.customProviderModule="$PWD/scripts/coverage-provider.mjs"
  *
  * Each Vitest root writes coverage/profiles/<package>, and the E2E suite
- * coverage/profiles/e2e. scripts/coverage-merge.mjs merges them.
+ * coverage/profiles/e2e, or the name DBSP_COVERAGE_RUN gives one of its shards,
+ * such as e2e-converge. scripts/coverage-merge.mjs merges them.
  */
 import { basename, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,9 +17,16 @@ import { MonocartCoverageProvider, MonocartReporter, default as monocart } from 
 const repository = fileURLToPath(new URL('..', import.meta.url));
 const measured = /^packages\/(types|nql|core|adapter-pgsql)\/(src|dist)\/.+\.[jt]s$/;
 
+// Shards of the E2E suite run on separate machines; each writes its own directory.
+function e2eRun() {
+	const run = process.env.DBSP_COVERAGE_RUN ?? 'e2e';
+	if (!/^e2e(-[a-z0-9]+)*$/.test(run)) throw new Error(`DBSP_COVERAGE_RUN must be e2e or e2e-<shard>, not ${run}`);
+	return run;
+}
+
 class RawProfileProvider extends MonocartCoverageProvider {
 	async initialize(ctx) {
-		const run = relative(repository, ctx.config.root) === '' ? 'e2e' : basename(ctx.config.root);
+		const run = relative(repository, ctx.config.root) === '' ? e2eRun() : basename(ctx.config.root);
 		const profile = resolve(repository, 'coverage/profiles', run);
 		const { coverage } = ctx.config;
 		coverage.reportsDirectory = resolve(repository, 'coverage/vitest', run);

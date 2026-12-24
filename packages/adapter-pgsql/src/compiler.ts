@@ -53,6 +53,7 @@ import {
 	binaryExpr,
 	booleanConstNode,
 	coalesceExpr,
+	countStar,
 	emptyJsonArrayNode,
 	eqExpr,
 	funcCall,
@@ -474,6 +475,8 @@ export interface SimplifiedPlanReport {
 	readonly schema?: string;
 	/** If true, wrap result in SELECT EXISTS(SELECT 1 ...) AS "exists" */
 	readonly existsWrap?: boolean;
+	/** If true, wrap result in SELECT count(*) AS "_count" FROM (...) AS "_count_subq" */
+	readonly countWrap?: boolean;
 	/** Row-level lock (FOR UPDATE/SHARE/etc.) */
 	readonly lock?: import('@dbsp/types').LockIntent;
 	/**
@@ -564,6 +567,24 @@ function fieldRead(
 					? 'number'
 					: undefined);
 	return js === undefined ? {} : { bigint: js, decimal: js };
+}
+
+function payloadColumnByLabel(
+	shape: IncludePayloadShape,
+	label: string,
+):
+	| {
+			readonly table: string;
+			readonly column: IncludePayloadShape['columns'][number];
+	  }
+	| undefined {
+	const column = shape.columns.find(({ outputLabel }) => outputLabel === label);
+	if (column !== undefined) return { table: shape.table, column };
+	for (const child of shape.children) {
+		const found = payloadColumnByLabel(child, label);
+		if (found !== undefined) return found;
+	}
+	return undefined;
 }
 
 function nestedIncludeSlots(
@@ -1230,6 +1251,8 @@ export class PlanCompiler {
 		// Handle existsWrap: SELECT EXISTS(SELECT 1 ...) AS "exists"
 		if (plan.existsWrap) {
 			ast = this.wrapSelectInExists(ast);
+		} else if (plan.countWrap) {
+			ast = this.wrapSelectInCount(ast);
 		}
 
 		const sql = deparseQuoted(ast);
@@ -1238,7 +1261,8 @@ export class PlanCompiler {
 			sql,
 			parameters: this.state.parameters,
 			ast,
-			targetRecords: plan.existsWrap ? [] : this.emittedTargetRecords,
+			targetRecords:
+				plan.existsWrap || plan.countWrap ? [] : this.emittedTargetRecords,
 			...(this.cursorSlots !== undefined && { cursorSlots: this.cursorSlots }),
 			...(this.pageSource !== undefined && { pageSource: this.pageSource }),
 		};
@@ -2939,15 +2963,15 @@ export class PlanCompiler {
 				const name = (target as { ResTarget?: { name?: string } }).ResTarget
 					?.name;
 				if (name !== undefined) {
-					const column = shape?.columns.find(
-						(candidate) => candidate.outputLabel === name,
-					);
+					// A lateral include also emits the columns of its nested includes.
+					const owned = shape && payloadColumnByLabel(shape, name);
+					const column = owned?.column;
 					const handling = column?.readHandling;
 					const sourceTarget =
-						shape === undefined
+						owned === undefined
 							? undefined
 							: resolveRelationTarget(
-									queryLocal(shape.table),
+									queryLocal(owned.table),
 									this.createHandlerContext(plan),
 								);
 					const inherited =
@@ -2958,7 +2982,7 @@ export class PlanCompiler {
 					const physical =
 						sourceTarget?.cteName === undefined && column !== undefined
 							? this.model
-									?.getTable(shape!.table)
+									?.getTable(owned!.table)
 									?.columns.find(
 										(candidate) => candidate.name === column.logicalName,
 									)
@@ -2990,7 +3014,7 @@ export class PlanCompiler {
 								? {
 										descriptor: {
 											outputKey: name,
-											source: modelColumnReadSource(shape!.table, physical),
+											source: modelColumnReadSource(owned!.table, physical),
 											shape: { kind: 'scalar', cardinality: 'one' },
 											producerColumn: physical,
 										},
@@ -3993,6 +4017,35 @@ export class PlanCompiler {
 	 * 2. Wrapping in SubLink with EXISTS_SUBLINK
 	 * 3. Creating outer SELECT with EXISTS result aliased as "exists"
 	 */
+	/**
+	 * `SELECT count(*) AS "_count" FROM (<inner>) AS "_count_subq"`. The inner
+	 * statement is kept whole: its target list decides the count under DISTINCT,
+	 * GROUP BY, a root aggregate or a set-returning function.
+	 */
+	private wrapSelectInCount(innerAst: Node): Node {
+		if (!(innerAst as SelectStmtNode).SelectStmt) {
+			throw new Error('countWrap requires a SelectStmt');
+		}
+		return selectStmt({
+			targetList: [
+				{
+					ResTarget: {
+						val: countStar(),
+						name: '_count',
+					},
+				},
+			],
+			from: [
+				{
+					RangeSubselect: {
+						subquery: innerAst,
+						alias: { aliasname: '_count_subq' },
+					},
+				},
+			],
+		});
+	}
+
 	private wrapSelectInExists(innerAst: Node): Node {
 		// Get the inner SelectStmt and modify its targetList to just `1`
 		const innerSelectNode = innerAst as SelectStmtNode;

@@ -2701,6 +2701,257 @@ export default { ...schema({}), model: new ModelIRImpl(
 		});
 	});
 
+	it.each([
+		['named by PostgreSQL', 'PRIMARY KEY (id)', 'employees_pkey'],
+		[
+			'named by hand',
+			'CONSTRAINT "Staff ""key""" PRIMARY KEY (id)',
+			'Staff "key"',
+		],
+		[
+			'named by dbsp',
+			'CONSTRAINT pk_employees PRIMARY KEY (id)',
+			'pk_employees',
+		],
+	])(
+		'removes and replaces the primary key %s (#1847)',
+		async (_label, key, name) => {
+			const pool = await getTestPool();
+			const quoted = `"${name.replaceAll('"', '""')}"`;
+			const employees = `"${SCHEMA}"."employees"`;
+			const columns = [column('id', 'integer'), column('badge', 'integer')];
+			const primaryKeys = async () =>
+				(
+					await pool.query(
+						`SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND contype = 'p'`,
+						[employees],
+					)
+				).rows;
+			await pool.query(
+				`CREATE TABLE ${employees} (id integer NOT NULL, badge integer NOT NULL, ${key})`,
+			);
+			const original = [{ conname: name, definition: 'PRIMARY KEY (id)' }];
+			expect(await primaryKeys()).toEqual(original);
+
+			const copy = generatePhysicalDDL(
+				createPgPhysicalModel({
+					mode: 'physical',
+					model: await adapter.introspect({ schema: SCHEMA }),
+					schema: SCHEMA,
+				}),
+			);
+			await pool.query(`DROP TABLE ${employees}`);
+			for (const statement of copy) await pool.query(statement);
+			expect(await primaryKeys()).toEqual(original);
+
+			const removed = model([table('employees', columns)]);
+			const removal = await changes(removed);
+			const up = generateMigrationSQL(removal, { schemaName: SCHEMA });
+			expect(up).toEqual([
+				`ALTER TABLE ${employees} DROP CONSTRAINT IF EXISTS ${quoted};`,
+			]);
+			const down = generateDownSQL(removal, { schemaName: SCHEMA });
+			expect(down).toEqual([
+				`ALTER TABLE ${employees} ADD CONSTRAINT ${quoted} PRIMARY KEY ("id");`,
+			]);
+			for (const statement of up) await pool.query(statement);
+			expect(await primaryKeys()).toEqual([]);
+			expect((await changes(removed)).changes).toEqual([]);
+			for (const statement of down) await pool.query(statement);
+			expect(await primaryKeys()).toEqual(original);
+
+			const replaced = model([
+				table('employees', columns, { primaryKey: 'badge' }),
+			]);
+			const replacement = generateMigrationSQL(await changes(replaced), {
+				schemaName: SCHEMA,
+			});
+			expect(replacement).toEqual([
+				`ALTER TABLE ${employees} DROP CONSTRAINT IF EXISTS ${quoted};`,
+				`ALTER TABLE ${employees} ADD CONSTRAINT "pk_employees" PRIMARY KEY ("badge");`,
+			]);
+			for (const statement of replacement) await pool.query(statement);
+			expect(await primaryKeys()).toEqual([
+				{ conname: 'pk_employees', definition: 'PRIMARY KEY (badge)' },
+			]);
+			expect((await changes(replaced)).changes).toEqual([]);
+		},
+	);
+
+	it.each([
+		['keeps', ['year', 'id'], [], ['year', 'id']],
+		[
+			'replaces',
+			['year'],
+			[
+				`ALTER TABLE "${SCHEMA}"."orders" DROP CONSTRAINT IF EXISTS "orders_pkey";`,
+				`ALTER TABLE "${SCHEMA}"."orders_2024" DROP CONSTRAINT IF EXISTS "key of 2024";`,
+				`ALTER TABLE "${SCHEMA}"."orders_2024_q1" DROP CONSTRAINT IF EXISTS "key of q1";`,
+				`ALTER TABLE "${SCHEMA}"."orders" ADD CONSTRAINT "pk_orders" PRIMARY KEY ("year");`,
+			],
+			['year'],
+		],
+		[
+			'removes',
+			undefined,
+			[
+				`ALTER TABLE "${SCHEMA}"."orders" DROP CONSTRAINT IF EXISTS "orders_pkey";`,
+				`ALTER TABLE "${SCHEMA}"."orders_2024" DROP CONSTRAINT IF EXISTS "key of 2024";`,
+				`ALTER TABLE "${SCHEMA}"."orders_2024_q1" DROP CONSTRAINT IF EXISTS "key of q1";`,
+			],
+			undefined,
+		],
+	])(
+		'leaves the primary keys of a partition tree to a root that %s its own (#1847)',
+		async (_label, primaryKey, expected, left) => {
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL, id integer NOT NULL, PRIMARY KEY (year, id)) PARTITION BY RANGE (year);
+				 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" FOR VALUES FROM (2024) TO (2025) PARTITION BY RANGE (year);
+				 CREATE TABLE "${SCHEMA}"."orders_2024_q1" PARTITION OF "${SCHEMA}"."orders_2024" FOR VALUES FROM (2024) TO (2025);
+				 ALTER TABLE "${SCHEMA}"."orders_2024" RENAME CONSTRAINT "orders_2024_pkey" TO "key of 2024";
+				 ALTER TABLE "${SCHEMA}"."orders_2024_q1" RENAME CONSTRAINT "orders_2024_q1_pkey" TO "key of q1"`,
+			);
+			const keys = async () =>
+				(
+					await pool.query<{ name: string; definition: string }>(
+						`SELECT conname AS name, pg_get_constraintdef(oid) AS definition FROM pg_catalog.pg_constraint WHERE connamespace = $1::regnamespace AND contype = 'p' ORDER BY 1`,
+						[SCHEMA],
+					)
+				).rows;
+			const before = await keys();
+			expect(before).toHaveLength(3);
+			const columns = [column('year', 'integer'), column('id', 'integer')];
+			const desired = model([
+				table('orders', columns, {
+					partition: { strategy: 'RANGE', columns: ['year'] },
+					...(primaryKey === undefined ? {} : { primaryKey }),
+				}),
+				table('orders_2024', columns, {
+					partition: { strategy: 'RANGE', columns: ['year'] },
+				}),
+				table('orders_2024_q1', columns),
+			]);
+			const diff = await changes(desired);
+			const up = generateMigrationSQL(diff, { schemaName: SCHEMA });
+			expect(up).toEqual(expected);
+			for (const statement of up) await pool.query(statement);
+			expect((await changes(desired)).changes).toEqual([]);
+			expect((await keys()).map(({ definition }) => definition)).toEqual(
+				left === undefined
+					? []
+					: Array(3).fill(`PRIMARY KEY (${left.join(', ')})`),
+			);
+			for (const statement of generateDownSQL(diff, { schemaName: SCHEMA }))
+				await pool.query(statement);
+			expect(await keys()).toEqual(before);
+		},
+	);
+
+	it.each([
+		['the same schema', SCHEMA],
+		['another schema', `${SCHEMA}_archive`],
+	])(
+		'keeps the primary key that a partition has through an undeclared one in %s (#1847)',
+		async (_label, middle) => {
+			const pool = await getTestPool();
+			const columns = [column('year', 'integer')];
+			const tree = (leaf: Partial<TableIR>) =>
+				model([
+					table('orders', columns, {
+						primaryKey: 'year',
+						partition: { strategy: 'RANGE', columns: ['year'] },
+					}),
+					table('orders_2024_q1', columns, leaf),
+				]);
+			await pool.query(`CREATE SCHEMA IF NOT EXISTS "${middle}"`);
+			try {
+				await pool.query(
+					`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL, PRIMARY KEY (year)) PARTITION BY RANGE (year);
+					 CREATE TABLE "${middle}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" FOR VALUES FROM (2024) TO (2025) PARTITION BY RANGE (year);
+					 CREATE TABLE "${SCHEMA}"."orders_2024_q1" PARTITION OF "${middle}"."orders_2024" FOR VALUES FROM (2024) TO (2025)`,
+				);
+				await migratePgInternal(pool, tree({ primaryKey: 'year' }), {
+					schema: SCHEMA,
+					initialize: 'adopt-existing',
+				});
+				await expect(
+					migratePgInternal(pool, tree({}), { schema: SCHEMA, mode: 'check' }),
+				).resolves.toEqual({ kind: 'no-drift' });
+				expect(
+					(await changes(tree({}))).changes.filter(
+						({ kind }) => kind === 'drop_primary_key',
+					),
+				).toEqual([]);
+			} finally {
+				if (middle !== SCHEMA)
+					await pool.query(`DROP SCHEMA "${middle}" CASCADE`);
+			}
+		},
+	);
+
+	it('reports the primary key of a partition whose owner is not declared (#1847)', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL) PARTITION BY RANGE (year);
+			 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" (PRIMARY KEY (year)) FOR VALUES FROM (2024) TO (2025) PARTITION BY RANGE (year);
+			 CREATE TABLE "${SCHEMA}"."orders_2024_q1" PARTITION OF "${SCHEMA}"."orders_2024" FOR VALUES FROM (2024) TO (2025)`,
+		);
+		const columns = [column('year', 'integer')];
+		const diff = await changes(
+			model([
+				table('orders', columns, {
+					partition: { strategy: 'RANGE', columns: ['year'] },
+				}),
+				table('orders_2024_q1', columns),
+			]),
+		);
+		expect(
+			diff.changes.filter(({ kind }) => kind === 'drop_primary_key'),
+		).toMatchObject([{ table: 'orders_2024_q1' }]);
+	});
+
+	it.each([
+		['check', undefined],
+		['check', []],
+		['apply', undefined],
+		['apply', []],
+	] as const)(
+		'refuses to adopt a partition declared without its primary key, in %s mode with %j (#1847)',
+		async (mode, primaryKey) => {
+			const pool = await getTestPool();
+			const columns = [column('year', 'integer')];
+			await migratePgInternal(pool, model([table('customers', columns)]), {
+				schema: SCHEMA,
+				initialize: 'pristine',
+			});
+			await pool.query(
+				`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL, PRIMARY KEY (year)) PARTITION BY RANGE (year);
+				 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" FOR VALUES FROM (2024) TO (2025)`,
+			);
+			const desired = model([
+				table('customers', columns),
+				table('orders', columns, {
+					adopt: true,
+					primaryKey: 'year',
+					partition: { strategy: 'RANGE', columns: ['year'] },
+				}),
+				table('orders_2024', columns, {
+					adopt: true,
+					...(primaryKey === undefined ? {} : { primaryKey }),
+				}),
+			]);
+			await expect(
+				mode === 'check'
+					? migratePgInternal(pool, desired, { schema: SCHEMA, mode })
+					: migratePgInternal(pool, desired, { schema: SCHEMA }),
+			).rejects.toMatchObject({
+				refusal: 'adoption-refused',
+				changes: [{ kind: 'drop_primary_key', table: 'orders_2024' }],
+			});
+		},
+	);
+
 	it('annotates then refuses rendering a primary-key replacement under a live foreign key', async () => {
 		const pool = await getTestPool();
 		await pool.query(

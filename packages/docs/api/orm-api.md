@@ -257,8 +257,14 @@ const db = schema({
 | `autoIncrement` | `boolean` | Generate values for an integer foreign-key column. The column cannot declare a `default`. |
 | `nullable` | `boolean` | Optional relation (LEFT JOIN) |
 | `unique` | `boolean` | Makes it 1:1 instead of 1:N |
-| `onDelete` | `'CASCADE' \| 'SET NULL' \| 'RESTRICT' \| 'NO ACTION'` | Delete action |
-| `onUpdate` | `'CASCADE' \| 'SET NULL' \| 'RESTRICT' \| 'NO ACTION'` | Update action |
+| `onDelete` | `'CASCADE' \| 'SET NULL' \| 'SET DEFAULT' \| 'RESTRICT' \| 'NO ACTION'` | Delete action |
+| `onDeleteColumns` | `string[]` | Columns that `SET NULL` or `SET DEFAULT` changes; every column of the key by default |
+| `onUpdate` | `'CASCADE' \| 'SET NULL' \| 'SET DEFAULT' \| 'RESTRICT' \| 'NO ACTION'` | Update action |
+| `match` | `'FULL'` | `MATCH FULL`; `MATCH SIMPLE` by default |
+| `deferrable` | `boolean` | `DEFERRABLE INITIALLY IMMEDIATE` |
+| `deferred` | `boolean` | `DEFERRABLE INITIALLY DEFERRED` |
+| `notValid` | `boolean` | `NOT VALID`: existing rows are not checked when the key is added |
+| `notEnforced` | `boolean` | `NOT ENFORCED` (PostgreSQL 18 and later) |
 | `as` | `string` | Local relation name override |
 | `inverse` | `string` or `{ name: string; many: boolean }` | Reverse relation name on the target table. The object form on a column FK declares the collection (`many: true`) or singleton (`many: false`). On string-keyed tables and columns, the map exposes a typed inverse when every possible type of the column declares the same literal target, inverse name, and cardinality. `schema()` rejects a declaration that disagrees with the FK's cardinality. |
 | `roles` | `SelfRefRoles` | Role names for self-referential relations |
