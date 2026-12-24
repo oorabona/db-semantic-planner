@@ -242,23 +242,37 @@ describe('cursorPaginate — error paths', () => {
 		},
 		{ page: 'a page size of zero', options: { limit: 0 } },
 		{ page: 'a page without orderBy', options: { limit: 1 }, order: [] },
+		{
+			page: 'a page that projects its key, without hooks',
+			options: { limit: 1 },
+			columns: ['id'],
+			hooked: false,
+		},
 	] as const)(
 		'refuses $page before any hook or query when the adapter does not return the ordering values',
-		async ({ options, order = ['id'] }) => {
-			const adapter = createSpyAdapter([{ id: 2 }]);
-			const beforeQuery = vi.fn();
-			const hooks = createHookManager().beforeQuery(beforeQuery);
-			const o = createOrm({ adapter, schema: testSchema, hooks });
+		async ({ options, order = ['id'], columns = ['name'], hooked = true }) => {
+			const adapter = createSpyAdapter([{ id: 2 }, { id: 4 }]);
+			const hook = vi.fn();
+			const hooks = createHookManager()
+				.beforeQuery(hook)
+				.observeAfterQuery(hook)
+				.afterQuery(hook)
+				.onError(hook);
+			const o = createOrm({
+				adapter,
+				schema: testSchema,
+				...(hooked && { hooks }),
+			});
 			const read = order.reduce(
 				(query, column) => query.orderBy(column),
-				o.select('users').columns(['name']),
+				o.select('users').columns([...columns]),
 			);
 			const error = await read.cursorPaginate(options).catch((e) => e);
 			expect(error).toBeInstanceOf(InvalidOperationError);
 			expect(error.message).toBe(
-				'Invalid cursorPaginate: This adapter does not return the database values that order the page. Use paginate(), or where() with orderBy() and limit()',
+				'Invalid cursorPaginate: This adapter does not return the database values that order the page. Use paginate()',
 			);
-			expect(beforeQuery).not.toHaveBeenCalled();
+			expect(hook).not.toHaveBeenCalled();
 			expect(adapter.compile).not.toHaveBeenCalled();
 			expect(adapter.execute).not.toHaveBeenCalled();
 		},
@@ -306,27 +320,45 @@ describe('cursorPaginate — error paths', () => {
 		const badCursor = Buffer.from('not json at all').toString('base64');
 		await expect(
 			orm.select('users').orderBy('id').cursorPaginate({ cursor: badCursor }),
-		).rejects.toThrow(InvalidOperationError);
+		).rejects.toThrow(/Invalid cursor format/);
 	});
 
 	it.each([
-		{ payload: ['bigint-v1', { id: '1' }] },
-		{ payload: ['bigint-v1', [], ['id']] },
-		{ payload: ['bigint-v1', { id: '1' }, []] },
-		{ payload: ['bigint-v1', { id: '1' }, [0]] },
-		{ payload: ['bigint-v1', { id: '1' }, ['id', 'id']] },
-		{ payload: ['bigint-v1', {}, ['toString']] },
-		{ payload: ['bigint-v1', { id: 1 }, ['id']] },
-		{ payload: ['bigint-v1', { id: '0x10' }, ['id']] },
+		{ payload: ['bigint-v1', { id: '1' }], reason: 'malformed bigint cursor' },
+		{ payload: ['bigint-v1', [], ['id']], reason: 'malformed bigint cursor' },
+		{
+			payload: ['bigint-v1', { id: '1' }, []],
+			reason: 'malformed bigint cursor',
+		},
+		{
+			payload: ['bigint-v1', { id: '1' }, [0]],
+			reason: 'invalid bigint field or value',
+		},
+		{
+			payload: ['bigint-v1', { id: '1' }, ['id', 'id']],
+			reason: 'invalid bigint field or value',
+		},
+		{
+			payload: ['bigint-v1', {}, ['toString']],
+			reason: 'invalid bigint field or value',
+		},
+		{
+			payload: ['bigint-v1', { id: 1 }, ['id']],
+			reason: 'invalid bigint field or value',
+		},
+		{
+			payload: ['bigint-v1', { id: '0x10' }, ['id']],
+			reason: 'invalid bigint field or value',
+		},
 	])(
 		'rejects malformed bigint cursor $payload before querying',
-		async ({ payload }) => {
+		async ({ payload, reason }) => {
 			const cursor = Buffer.from(JSON.stringify(payload)).toString('base64');
 			const adapter = createSpyAdapter([]);
 			const orm = createOrm({ adapter, schema: testSchema });
 			await expect(
 				orm.select('users').orderBy('id').cursorPaginate({ cursor }),
-			).rejects.toThrow(InvalidOperationError);
+			).rejects.toThrow(`Invalid cursorPaginate: Invalid cursor: ${reason}`);
 			expect(adapter.execute).not.toHaveBeenCalled();
 		},
 	);

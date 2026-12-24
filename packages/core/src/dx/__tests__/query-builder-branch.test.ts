@@ -393,7 +393,7 @@ describe('QueryBuilderImpl.cursorPaginate branches', () => {
 		const o = createOrm({ adapter, schema: testSchema });
 		await expect(
 			o.select('users').orderBy('id').cursorPaginate({ limit: -1 }),
-		).rejects.toThrow(InvalidOperationError);
+		).rejects.toThrow('limit must be a non-negative safe integer');
 	});
 
 	it('throws InvalidOperationError for invalid cursor format', async () => {
@@ -404,7 +404,7 @@ describe('QueryBuilderImpl.cursorPaginate branches', () => {
 				.select('users')
 				.orderBy('id')
 				.cursorPaginate({ cursor: '!!!invalid!!!' }),
-		).rejects.toThrow(InvalidOperationError);
+		).rejects.toThrow('Invalid cursor format');
 	});
 
 	it('throws for valid base64 but non-JSON cursor', async () => {
@@ -413,7 +413,7 @@ describe('QueryBuilderImpl.cursorPaginate branches', () => {
 		const badCursor = Buffer.from('not json').toString('base64');
 		await expect(
 			o.select('users').orderBy('id').cursorPaginate({ cursor: badCursor }),
-		).rejects.toThrow(InvalidOperationError);
+		).rejects.toThrow('Invalid cursor format');
 	});
 });
 

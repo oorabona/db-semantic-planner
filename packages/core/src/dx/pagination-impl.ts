@@ -422,7 +422,7 @@ export async function cursorPaginate<TResult>(
 	if (!supportsCursorReads(adapter)) {
 		throw new InvalidOperationError(
 			'cursorPaginate',
-			'This adapter does not return the database values that order the page. Use paginate(), or where() with orderBy() and limit()',
+			'This adapter does not return the database values that order the page. Use paginate()',
 		);
 	}
 	return privateCursorPage(
