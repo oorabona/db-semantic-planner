@@ -81,7 +81,7 @@ orm.select('profiles')
 
 ## Pattern: compare the whole document
 
-On a column declared `json` or `jsonb`, a filter reads its value as a write does. An array or an object is one JSON document, and a string is the text of a document:
+On a column declared `jsonb`, a filter reads its value as a write does. An array or an object is one JSON document, and a string is the text of a document:
 
 ```typescript
 import { schema, createOrm, eq, inArray } from '@dbsp/core';
@@ -102,6 +102,10 @@ orm.select('profiles').where(inArray('data', [[1, 2], [3]])).dump();
 ```
 
 `eq('data', '[1,2]')` also finds the document `[1, 2]`. To find the JSON string `x`, pass its JSON text: `eq('data', JSON.stringify('x'))`.
+
+PostgreSQL has no equality on a native `json` column, so declare the column `jsonb` to compare its document.
+
+When the `dbType` of the column is a domain, dbsp cannot tell a domain over `jsonb` from a domain over `jsonb[]`. `eq` then sends an array as a PostgreSQL array: pass `JSON.stringify([1, 2])` to compare a document. `inArray` and `any` send documents.
 
 ---
 

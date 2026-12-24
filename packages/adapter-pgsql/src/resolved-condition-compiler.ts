@@ -436,17 +436,23 @@ function operandDeclaration(
 	return { output, col };
 }
 
-/** The name to show for a compared operand that holds one JSON document. */
+/**
+ * The name to show for a compared operand that holds one JSON document.
+ * Only the server knows whether a domain holds a document or an SQL array. In a
+ * list it holds a document: PostgreSQL has no `ANY` over a domain of arrays.
+ */
 function jsonOperandName(
 	operand: ResolvedLeftOperand | undefined,
 	ctx: CompilerContext,
 	state: CompilerState,
+	inList = false,
 ): string | undefined {
 	if (operand === undefined || operand.kind === 'aggregate') return undefined;
 	const { output, col } = operandDeclaration(operand, ctx, state);
-	return (output === undefined || output.shape.kind === 'scalar') &&
-		(col?.type === 'json' || col?.type === 'jsonb') &&
-		jsonArrayDisposition(col) !== 'keep'
+	if (output !== undefined && output.shape.kind !== 'scalar') return undefined;
+	if (col?.type !== 'json' && col?.type !== 'jsonb') return undefined;
+	const disposition = jsonArrayDisposition(col);
+	return disposition === 'serialise' || (inList && disposition === 'describe')
 		? operand.column
 		: undefined;
 }
@@ -473,10 +479,19 @@ function jsonDocuments(
 	values: unknown[],
 	operandName: () => string | undefined,
 ): unknown[] {
-	const documents = values.map((value) => jsonDocument(value, operandName));
-	return documents.some((document, index) => document !== values[index])
-		? documents
-		: values;
+	let resolved: { readonly name: string | undefined } | undefined;
+	const nameOnce = () => {
+		resolved ??= { name: operandName() };
+		return resolved.name;
+	};
+	let documents: unknown[] | undefined;
+	for (const [index, value] of values.entries()) {
+		const document = jsonDocument(value, nameOnce);
+		if (Object.is(document, value)) continue;
+		documents ??= [...values];
+		documents[index] = document;
+	}
+	return documents ?? values;
 }
 
 /** Use concrete casts only for an exact, proven composite declaration. */
@@ -727,7 +742,7 @@ function comparison(
 ): Node {
 	if (right.kind === 'parameter') {
 		const value = jsonDocument(right.value, jsonName);
-		if (value !== right.value) right = { ...right, value };
+		if (!Object.is(value, right.value)) right = { ...right, value };
 	}
 	if (right.kind === 'parameter' && 'bound' in right && !right.bound) {
 		const nullResult = compileLiteralNullComparison(
@@ -1170,8 +1185,10 @@ function compileResolvedConditionUnchecked(
 	const visit = (n: ResolvedCondition) =>
 		compileResolvedConditionUnchecked(n, ctx, state);
 	const col = (c: ResolvedColumnOperand) => column(c, ctx);
-	const jsonName = (c: ResolvedLeftOperand) => () =>
-		jsonOperandName(c, ctx, state);
+	const jsonName =
+		(c: ResolvedLeftOperand, inList = false) =>
+		() =>
+			jsonOperandName(c, ctx, state, inList);
 	/** A HAVING alias compiles as its aggregate call, its FILTER bound first. */
 	const left = (c: ResolvedLeftOperand): Node =>
 		c.kind !== 'aggregate'
@@ -1224,11 +1241,12 @@ function compileResolvedConditionUnchecked(
 				state,
 				tree.jsonPath ? undefined : tree.left,
 				undefined,
-				tree.jsonPath &&
-					(() =>
-						tree.jsonMode === 'json' && tree.left.kind !== 'aggregate'
-							? tree.left.column
-							: undefined),
+				tree.jsonPath?.length
+					? () =>
+							tree.jsonMode === 'json' && tree.left.kind !== 'aggregate'
+								? tree.left.column
+								: undefined
+					: jsonName(tree.left),
 			);
 		}
 		case 'like': {
@@ -1263,7 +1281,7 @@ function compileResolvedConditionUnchecked(
 			const node = compileAny(
 				left(tree.left),
 				Array.isArray(tree.values.value)
-					? jsonDocuments(tree.values.value, jsonName(tree.left))
+					? jsonDocuments(tree.values.value, jsonName(tree.left, true))
 					: [],
 				state,
 				writeSourceType === 'pg_catalog.uuid'
@@ -1304,7 +1322,7 @@ function compileResolvedConditionUnchecked(
 			return compileInValues(
 				left(tree.left),
 				state,
-				jsonDocuments(values, jsonName(tree.left)),
+				jsonDocuments(values, jsonName(tree.left, true)),
 				tree.negated,
 				tree.operand.parameter.cast === 'column-array'
 					? leftType(tree.left, ctx, state)
