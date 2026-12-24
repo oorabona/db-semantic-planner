@@ -45,7 +45,6 @@ function QuerySummary({
 		}
 		parts.push(describeOutcome(execResult));
 		parts.push(`${execResult.executionTimeMs.toFixed(0)}ms`);
-		if (execResult.truncated) parts.push('truncated');
 	}
 
 	if (queryResult) {

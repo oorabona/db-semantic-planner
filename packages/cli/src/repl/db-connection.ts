@@ -13,9 +13,6 @@ import pg from 'pg';
 
 const { Pool } = pg;
 
-/** Maximum rows to return from a query */
-const MAX_ROWS = 100;
-
 /** Commands whose tag gives the number of rows written. */
 const ROW_WRITING_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
 
@@ -49,7 +46,6 @@ export interface ExecutionResult {
 	affectedRows?: number;
 	executionTimeMs: number;
 	error?: string;
-	truncated?: boolean;
 }
 
 /**
@@ -143,11 +139,9 @@ export async function createDbConnection(
 			const rows = (poolResult.rows ?? []) as Record<string, unknown>[];
 			const columns = poolResult.fields?.map((f) => f.name) ?? [];
 			const rowCount = poolResult.rowCount ?? rows?.length ?? 0;
-			const truncated = rows.length > MAX_ROWS;
-			const limitedRows = truncated ? rows.slice(0, MAX_ROWS) : rows;
 
 			return {
-				rows: limitedRows,
+				rows,
 				columns,
 				rowCount,
 				...(writes.length > 0 && {
@@ -157,7 +151,6 @@ export async function createDbConnection(
 					),
 				}),
 				executionTimeMs,
-				truncated,
 			};
 		} catch (error) {
 			const endTime = performance.now();

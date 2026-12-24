@@ -6,6 +6,13 @@ import { describe, expect, it } from 'vitest';
 import { formatOutput } from './output-formatter.js';
 
 describe('formatOutput', () => {
+	it('formats more rows than a function call can take as arguments', () => {
+		const rows = Array.from({ length: 200_000 }, () => ({ id: 1 }));
+		expect(formatOutput(rows, ['id'], 'table').split('\n')).toHaveLength(
+			200_002,
+		);
+	});
+
 	describe('json mode', () => {
 		it('should format rows as nested JSON', () => {
 			// Arrange
