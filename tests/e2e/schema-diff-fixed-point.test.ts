@@ -2882,19 +2882,19 @@ export default { ...schema({}), model: new ModelIRImpl(
 				`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL, PRIMARY KEY (year)) PARTITION BY RANGE (year);
 				 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" FOR VALUES FROM (2024) TO (2025)`,
 			);
+			const desired = model([
+				table('customers', columns),
+				table('orders', columns, {
+					adopt: true,
+					primaryKey: 'year',
+					partition: { strategy: 'RANGE', columns: ['year'] },
+				}),
+				table('orders_2024', columns, { adopt: true }),
+			]);
 			await expect(
-				migratePgInternal(
-					pool,
-					model([
-						table('customers', columns),
-						table('orders', columns, {
-							primaryKey: 'year',
-							partition: { strategy: 'RANGE', columns: ['year'] },
-						}),
-						table('orders_2024', columns),
-					]),
-					{ schema: SCHEMA, initialize: 'adopt-existing', mode },
-				),
+				mode === 'check'
+					? migratePgInternal(pool, desired, { schema: SCHEMA, mode })
+					: migratePgInternal(pool, desired, { schema: SCHEMA }),
 			).rejects.toMatchObject({
 				refusal: 'adoption-refused',
 				changes: [{ kind: 'drop_primary_key', table: 'orders_2024' }],
