@@ -711,11 +711,11 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 		expect(Object.is(byDate.params[0], day)).toBe(false);
 		expect(sqlOf(where(eq('data', [1, 2])))).toEqual([
 			'SELECT posts.id FROM posts WHERE posts.data = $1',
-			[[1, 2]],
+			['[1,2]'],
 		]);
 		expect(sqlOf(where({ data: [1, 2] }))).toEqual([
 			'SELECT posts.id FROM posts WHERE posts.data = $1',
-			[[1, 2]],
+			['[1,2]'],
 		]);
 		// A JSON value shaped like a subquery is data: only a genuine
 		// SubqueryExpression carries the brand.

@@ -79,6 +79,32 @@ orm.select('profiles')
 
 ---
 
+## Pattern: compare the whole document
+
+On a column declared `json` or `jsonb`, a filter reads its value as a write does. An array or an object is one JSON document, and a string is the text of a document:
+
+```typescript
+import { schema, createOrm, eq, inArray } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({ profiles: { id: 'integer', userId: 'integer', data: 'jsonb' } } as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+// Rows whose document is [1, 2]
+orm.select('profiles').where(eq('data', [1, 2])).dump();
+// SQL: SELECT profiles.* FROM profiles WHERE profiles.data = $1
+// params: ['[1,2]']
+
+// Rows whose document is [1, 2] or [3]
+orm.select('profiles').where(inArray('data', [[1, 2], [3]])).dump();
+// SQL: SELECT profiles.* FROM profiles WHERE profiles.data = ANY ($1)
+// params: [['[1,2]', '[3]']]
+```
+
+`eq('data', '[1,2]')` also finds the document `[1, 2]`. To find the JSON string `x`, pass its JSON text: `eq('data', JSON.stringify('x'))`.
+
+---
+
 ## Pattern: containment check (`@>`)
 
 Find all profiles with a specific role embedded in the document:

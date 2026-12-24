@@ -97,6 +97,12 @@ import {
 	resolveAddressedColumn,
 	resolveAddressedColumnMetadata,
 } from './handlers/where/utils.js';
+import {
+	isCatalogJsonTypeName,
+	jsonArrayDisposition,
+	serialiseJsonArray,
+	validateJsonCollection,
+} from './json-array-cells.js';
 import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js';
 import { unwrapIssuedParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
@@ -400,13 +406,12 @@ function columnType(
 		: dbTypeCastTarget(type);
 }
 
-/** Use concrete casts only for an exact, proven composite declaration. */
-function comparisonType(
-	operand: ResolvedLeftOperand,
+/** What an operand's range declares for it: its output, and its model column. */
+function operandDeclaration(
+	operand: ResolvedColumnOperand,
 	ctx: CompilerContext,
 	state: CompilerState,
-): ComparisonParameterType | undefined {
-	if (operand.kind === 'aggregate') return undefined;
+) {
 	const { binding, identifier } = address(operand, ctx);
 	const output =
 		binding.outputs?.get(identifier) ??
@@ -428,6 +433,61 @@ function comparisonType(
 						state,
 					)
 				: undefined;
+	return { output, col };
+}
+
+/** The name to show for a compared operand that holds one JSON document. */
+function jsonOperandName(
+	operand: ResolvedLeftOperand | undefined,
+	ctx: CompilerContext,
+	state: CompilerState,
+): string | undefined {
+	if (operand === undefined || operand.kind === 'aggregate') return undefined;
+	const { output, col } = operandDeclaration(operand, ctx, state);
+	return (output === undefined || output.shape.kind === 'scalar') &&
+		(col?.type === 'json' || col?.type === 'jsonb') &&
+		jsonArrayDisposition(col) !== 'keep'
+		? operand.column
+		: undefined;
+}
+
+/**
+ * The value a filter binds for a JSON operand, by the rule writes follow: an
+ * array is one document, a collection without a JSON form is refused, and text
+ * is the document's own text. The operand is resolved only for an object.
+ */
+function jsonDocument(
+	value: unknown,
+	operandName: () => string | undefined,
+): unknown {
+	if (typeof value !== 'object' || value === null) return value;
+	const name = operandName();
+	if (name === undefined) return value;
+	if (Array.isArray(value)) return serialiseJsonArray(value, name, 'filter');
+	validateJsonCollection(value, name, 'filter');
+	return value;
+}
+
+/** A list with no array element is returned as it is: templates track it. */
+function jsonDocuments(
+	values: unknown[],
+	operandName: () => string | undefined,
+): unknown[] {
+	const documents = values.map((value) => jsonDocument(value, operandName));
+	return documents.some((document, index) => document !== values[index])
+		? documents
+		: values;
+}
+
+/** Use concrete casts only for an exact, proven composite declaration. */
+function comparisonType(
+	operand: ResolvedLeftOperand,
+	ctx: CompilerContext,
+	state: CompilerState,
+): ComparisonParameterType | undefined {
+	if (operand.kind === 'aggregate') return undefined;
+	const { output, col } = operandDeclaration(operand, ctx, state);
+	const source = output?.source;
 	const declared =
 		source?.kind === 'expression' && source.declaredType !== undefined
 			? source.declaredType
@@ -663,7 +723,12 @@ function comparison(
 	state: CompilerState,
 	operand?: ResolvedLeftOperand,
 	arrayType?: string,
+	jsonName = () => jsonOperandName(operand, ctx, state),
 ): Node {
+	if (right.kind === 'parameter') {
+		const value = jsonDocument(right.value, jsonName);
+		if (value !== right.value) right = { ...right, value };
+	}
 	if (right.kind === 'parameter' && 'bound' in right && !right.bound) {
 		const nullResult = compileLiteralNullComparison(
 			op(operator),
@@ -1105,6 +1170,8 @@ function compileResolvedConditionUnchecked(
 	const visit = (n: ResolvedCondition) =>
 		compileResolvedConditionUnchecked(n, ctx, state);
 	const col = (c: ResolvedColumnOperand) => column(c, ctx);
+	const jsonName = (c: ResolvedLeftOperand) => () =>
+		jsonOperandName(c, ctx, state);
 	/** A HAVING alias compiles as its aggregate call, its FILTER bound first. */
 	const left = (c: ResolvedLeftOperand): Node =>
 		c.kind !== 'aggregate'
@@ -1156,6 +1223,12 @@ function compileResolvedConditionUnchecked(
 				ctx,
 				state,
 				tree.jsonPath ? undefined : tree.left,
+				undefined,
+				tree.jsonPath &&
+					(() =>
+						tree.jsonMode === 'json' && tree.left.kind !== 'aggregate'
+							? tree.left.column
+							: undefined),
 			);
 		}
 		case 'like': {
@@ -1189,7 +1262,9 @@ function compileResolvedConditionUnchecked(
 					: ctx.writeSourceAnyType?.(tree.left);
 			const node = compileAny(
 				left(tree.left),
-				Array.isArray(tree.values.value) ? tree.values.value : [],
+				Array.isArray(tree.values.value)
+					? jsonDocuments(tree.values.value, jsonName(tree.left))
+					: [],
 				state,
 				writeSourceType === 'pg_catalog.uuid'
 					? { cast: writeSourceType }
@@ -1229,7 +1304,7 @@ function compileResolvedConditionUnchecked(
 			return compileInValues(
 				left(tree.left),
 				state,
-				values,
+				jsonDocuments(values, jsonName(tree.left)),
 				tree.negated,
 				tree.operand.parameter.cast === 'column-array'
 					? leftType(tree.left, ctx, state)
@@ -1246,8 +1321,13 @@ function compileResolvedConditionUnchecked(
 					upper: unknown;
 				};
 				const arrayType = columnType(tree.left, ctx, state);
-				const checkedBound = (value: unknown): Node => {
-					state.parameters.push(unwrapIssuedParamIntent(value));
+				const checkedBound = (authored: unknown): Node => {
+					state.parameters.push(
+						jsonDocument(
+							unwrapIssuedParamIntent(authored),
+							jsonName(tree.left),
+						),
+					);
 					const node = createParamRef(++state.paramIndex);
 					return arrayType !== undefined &&
 						isKnownNativeArrayType(arrayType) &&
@@ -1327,7 +1407,12 @@ function compileResolvedConditionUnchecked(
 			return compileJsonOperator(
 				col(tree.left),
 				parameter(
-					tree.kind === 'jsonContains' ? tree.value : tree.key,
+					tree.kind === 'jsonContains'
+						? {
+								...tree.value,
+								value: jsonDocument(tree.value.value, jsonName(tree.left)),
+							}
+						: tree.key,
 					ctx,
 					state,
 				),
@@ -1360,6 +1445,13 @@ function compileResolvedConditionUnchecked(
 						state,
 						undefined,
 						arrayType,
+						() =>
+							tree.expression.kind === 'ref'
+								? jsonOperandName(tree.expression.operand, ctx, state)
+								: tree.expression.kind === 'cast' &&
+										isCatalogJsonTypeName(tree.expression.typeName)
+									? tree.expression.typeName
+									: undefined,
 					)
 				: left;
 		}
