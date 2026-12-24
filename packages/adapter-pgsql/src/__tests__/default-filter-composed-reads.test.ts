@@ -1121,6 +1121,13 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 								subquery('userProfiles').max('id').toWhereIntent('id', 'eq'),
 							),
 					),
+				lateralInclude: () =>
+					under(
+						o
+							.select('posts')
+							.include('profile')
+							.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+					),
 			};
 		};
 		it.each([
@@ -1165,6 +1172,20 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 				params,
 			});
 		});
+		it.each([
+			['without a schema, the CTE', '', ''],
+			['with a schema, the table', 'probe', 'probe.'],
+		] as const)(
+			'reads, through a lateral include %s (#1196)',
+			(_case, schemaName, prefix) => {
+				const o = schemaName ? base.withSchema(schemaName) : base;
+				const filter = filterOn('"userProfiles_inner_0"');
+				expect(dumped(forms(o).lateralInclude())).toEqual({
+					sql: `${CTE} SELECT posts.*, "userProfiles_lat_0".id AS "profile.id", "userProfiles_lat_0".active AS "profile.active", "userProfiles_lat_0".__dbsp_presence_profile AS __dbsp_presence_profile FROM ${prefix}posts LEFT JOIN LATERAL (SELECT "userProfiles_inner_0".id, "userProfiles_inner_0".active, "userProfiles_inner_0".id AS __dbsp_presence_profile FROM ${prefix}user_profiles AS "userProfiles_inner_0" WHERE "userProfiles_inner_0".id = posts.profile_id${filter ? ` AND ${filter}` : ''}) AS "userProfiles_lat_0" ON true`,
+					params,
+				});
+			},
+		);
 		it('keeps the refusal of a root and of a scalar projection, with and without a schema', () => {
 			for (const o of [base, base.withSchema('probe')]) {
 				const under = (body: ReturnType<typeof o.select>) =>
