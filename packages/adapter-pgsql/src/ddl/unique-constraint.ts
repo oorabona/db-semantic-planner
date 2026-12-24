@@ -1,0 +1,192 @@
+/**
+ * UNIQUE constraints over several columns: rendering, and comparison of the
+ * declared ones with those of the database.
+ *
+ * @module ddl/unique-constraint
+ */
+
+import type { IndexIR, TableIR } from '@dbsp/types';
+import {
+	declaredPgUniqueConstraints,
+	type PgObservedUniqueConstraint,
+} from '../physical-model/observed-constraints.js';
+import { quoteCatalogIdentifier } from './index-operations.js';
+import type { IndexRenderSpec } from './index-render.js';
+import { sameColumnSet } from './key-column-set.js';
+import { qualifyTableIdent, quoteIdent } from './phases/utils.js';
+
+/** Quotes a name of the database for a message: it can be one that dbsp does not accept in SQL. */
+function quoteForMessage(name: string): string {
+	return `"${name.replaceAll('"', '""')}"`;
+}
+
+/** Two constraints have the same definition when their clauses are equal. */
+function uniqueConstraintClause(
+	constraint: PgObservedUniqueConstraint,
+	quote: (name: string) => string = quoteForMessage,
+): string {
+	const columnList = (names: readonly string[]) =>
+		names.map((name) => quote(name)).join(', ');
+	return `UNIQUE${constraint.nullsNotDistinct ? ' NULLS NOT DISTINCT' : ''} (${columnList(constraint.columns)})${constraint.include.length > 0 ? ` INCLUDE (${columnList(constraint.include)})` : ''}${constraint.deferrable ? ' DEFERRABLE' : ''}${constraint.initiallyDeferred ? ' INITIALLY DEFERRED' : ''}`;
+}
+
+export function addUniqueConstraintSQL(
+	constraint: PgObservedUniqueConstraint,
+	schemaName: string | undefined,
+): string {
+	return `ALTER TABLE ${qualifyTableIdent(constraint.table, schemaName)} ADD CONSTRAINT ${quoteCatalogIdentifier(constraint.name)} ${uniqueConstraintClause(constraint, quoteIdent)};`;
+}
+
+export function dropUniqueConstraintSQL(
+	constraint: PgObservedUniqueConstraint,
+	schemaName: string | undefined,
+): string {
+	return `ALTER TABLE ${qualifyTableIdent(constraint.table, schemaName)} DROP CONSTRAINT IF EXISTS ${quoteCatalogIdentifier(constraint.name)};`;
+}
+
+/** The index a constraint builds, for the capability check of its options. */
+export function uniqueConstraintIndexSpec(
+	constraint: PgObservedUniqueConstraint,
+): IndexRenderSpec {
+	return {
+		name: constraint.name,
+		table: constraint.table,
+		unique: true,
+		keys: constraint.columns.map((column) => ({ column })),
+		include: constraint.include,
+		nullsNotDistinct: constraint.nullsNotDistinct,
+	};
+}
+
+export type UniqueConstraintChange = {
+	readonly kind: 'add_unique_constraint' | 'unique_constraint_mismatch';
+	readonly table: string;
+	readonly destructive: false;
+	readonly details: string;
+	readonly meta: { readonly uniqueConstraint: PgObservedUniqueConstraint };
+};
+
+function change(
+	kind: UniqueConstraintChange['kind'],
+	constraint: PgObservedUniqueConstraint,
+	details: string,
+): UniqueConstraintChange {
+	return {
+		kind,
+		table: constraint.table,
+		destructive: false,
+		details,
+		meta: { uniqueConstraint: constraint },
+	};
+}
+
+function mismatch(
+	constraint: PgObservedUniqueConstraint,
+	fact: string,
+): UniqueConstraintChange {
+	return change(
+		'unique_constraint_mismatch',
+		constraint,
+		`UNIQUE constraint ${quoteForMessage(constraint.name)} on ${quoteForMessage(constraint.table)} is declared as ${uniqueConstraintClause(constraint)}; the database has ${fact}`,
+	);
+}
+
+export function addUniqueConstraintChange(
+	constraint: PgObservedUniqueConstraint,
+): UniqueConstraintChange {
+	return change(
+		'add_unique_constraint',
+		constraint,
+		`Add UNIQUE constraint ${quoteForMessage(constraint.name)}: ${uniqueConstraintClause(constraint)}`,
+	);
+}
+
+/**
+ * The declared constraints of a table against the database's. `missing` holds
+ * those that no database constraint has the name or the definition of.
+ */
+export function compareUniqueConstraints(
+	table: TableIR,
+	live: readonly PgObservedUniqueConstraint[],
+): {
+	readonly mismatches: readonly UniqueConstraintChange[];
+	readonly missing: readonly PgObservedUniqueConstraint[];
+} {
+	const declared = declaredPgUniqueConstraints(table);
+	const liveByName = new Map(live.map((item) => [item.name, item]));
+	const satisfied = new Set(
+		declared.flatMap((constraint) => {
+			const namesake = liveByName.get(constraint.name);
+			return namesake !== undefined &&
+				uniqueConstraintClause(namesake) === uniqueConstraintClause(constraint)
+				? [namesake]
+				: [];
+		}),
+	);
+	const mismatches: UniqueConstraintChange[] = [];
+	const missing: PgObservedUniqueConstraint[] = [];
+	for (const constraint of declared) {
+		const namesake = liveByName.get(constraint.name);
+		if (namesake !== undefined) {
+			if (!satisfied.has(namesake))
+				mismatches.push(
+					mismatch(
+						constraint,
+						`that name on ${uniqueConstraintClause(namesake)}`,
+					),
+				);
+			continue;
+		}
+		const clause = uniqueConstraintClause(constraint);
+		const twin = live.find(
+			(item) => !satisfied.has(item) && uniqueConstraintClause(item) === clause,
+		);
+		if (twin === undefined) missing.push(constraint);
+		else
+			mismatches.push(
+				mismatch(
+					constraint,
+					`that definition under the name ${quoteForMessage(twin.name)}`,
+				),
+			);
+	}
+	return { mismatches, missing };
+}
+
+/** Whether an index has the constraint's key columns, in any order: PostgreSQL lets an index repeat one. */
+export function uniqueIndexHolds(
+	index: IndexIR,
+	constraint: PgObservedUniqueConstraint,
+): boolean {
+	return (
+		index.unique === true &&
+		!index.expressions?.length &&
+		sameColumnSet([...new Set(index.columns)], constraint.columns)
+	);
+}
+
+export function uniqueIndexMismatch(
+	constraint: PgObservedUniqueConstraint,
+	indexes: readonly IndexIR[],
+): UniqueConstraintChange {
+	const describe = (index: IndexIR) => {
+		const facts = [
+			...(index.where === undefined ? [] : [`partial, WHERE ${index.where}`]),
+			...(index.valid === false ? ['invalid'] : []),
+			...(index.ready === false ? ['not ready'] : []),
+		];
+		return `${index.name === undefined ? 'an unnamed one' : quoteForMessage(index.name)} on (${index.columns.map(quoteForMessage).join(', ')})${facts.length > 0 ? ` (${facts.join('; ')})` : ''}`;
+	};
+	return mismatch(
+		constraint,
+		`no such constraint but ${indexes.length === 1 ? 'a unique index' : 'unique indexes'} on these columns: ${indexes.map(describe).join(', ')}`,
+	);
+}
+
+export function uniqueConstraintForChange(change: {
+	readonly meta?: Readonly<Record<string, unknown>>;
+}): PgObservedUniqueConstraint | undefined {
+	return change.meta?.uniqueConstraint as
+		| PgObservedUniqueConstraint
+		| undefined;
+}

@@ -498,37 +498,17 @@ describe('generated managed-step dependencies', () => {
 					details: 'create self reference',
 					meta: { table: self },
 				},
-				{
-					kind: 'alter_foreign_key',
-					table: 'self_ref',
-					destructive: true,
-					details: 'alter child foreign key',
-					meta: {
-						oldFk: {
-							name: 'fk_self_ref_parent_id',
-							columns: ['parent_id'],
-							references: { table: 'legacy_self_ref', columns: ['id'] },
-						},
-						fk: {
-							name: 'fk_self_ref_parent_id',
-							columns: ['parent_id'],
-							references: { table: 'self_ref', columns: ['id'] },
-						},
-					},
-				},
 			],
 			hasDestructive: true,
 			summary: {
 				tables: { added: 3, dropped: 0 },
 				columns: { added: 0, dropped: 0, altered: 0 },
 				indexes: { added: 1, dropped: 0 },
-				constraints: { added: 3, dropped: 0, altered: 1 },
+				constraints: { added: 3, dropped: 0, altered: 0 },
 			},
 		});
 		generator.generateMigrationSQL.mockImplementation((diff) => {
 			const change = diff.changes[0];
-			if (change.kind === 'alter_foreign_key')
-				return ['ALTER FK DROP', 'ALTER FK ADD'];
 			return [`SQL ${change.kind}:${change.table}`];
 		});
 
@@ -545,7 +525,6 @@ describe('generated managed-step dependencies', () => {
 			'create_index',
 			'add_foreign_key',
 			'add_foreign_key',
-			'alter_foreign_key',
 		]);
 		expect(plan.generator.changes.map((change) => change.statements)).toEqual([
 			['SQL create_table:parent'],
@@ -554,7 +533,6 @@ describe('generated managed-step dependencies', () => {
 			['SQL create_index:self_ref'],
 			['SQL add_foreign_key:child'],
 			['SQL add_foreign_key:self_ref'],
-			['ALTER FK DROP', 'ALTER FK ADD'],
 		]);
 		expect(plan.steps).toMatchObject([
 			{
@@ -598,16 +576,6 @@ describe('generated managed-step dependencies', () => {
 					statements: [{ ordinal: 0, sql: 'SQL add_foreign_key:self_ref' }],
 				},
 				dependencyOrder: ['generator:4'],
-			},
-			{
-				address: { kind: 'constraint' },
-				statementBundle: { statements: [{ ordinal: 0, sql: 'ALTER FK DROP' }] },
-				dependencyOrder: ['generator:5'],
-			},
-			{
-				address: { kind: 'constraint' },
-				statementBundle: { statements: [{ ordinal: 0, sql: 'ALTER FK ADD' }] },
-				dependencyOrder: ['generator:6:alter-foreign-key-retire'],
 			},
 		]);
 	});

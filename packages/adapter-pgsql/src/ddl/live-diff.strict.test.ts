@@ -1157,6 +1157,54 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 		});
 	});
 
+	it('returns the change of a PERIOD foreign key when a raw partial-index fallback inspects the diff', async () => {
+		const tables = (where: string, onUpdate?: 'CASCADE') => [
+			makeTable({ name: 'parent' }),
+			makeTable({
+				name: 'child',
+				columns: [makeCol('id'), makeCol('parent_id')],
+				foreignKeys: [
+					{
+						columns: ['parent_id'],
+						references: { table: 'parent', columns: ['id'] },
+						...(onUpdate === undefined ? {} : { onUpdate }),
+					},
+				],
+				indexes: [
+					{ name: 'child_parent_id_index', columns: ['parent_id'] },
+					{ name: 'child_id_index', columns: ['id'], where },
+				],
+			}),
+		];
+		const live = Object.assign(makeModel(tables('(id > 0)')), {
+			foreignKeyFacts: [
+				{
+					table: 'child',
+					name: 'fk_child_parent_id',
+					columns: ['parent_id'],
+					references: { table: 'parent', columns: ['id'] },
+					notValid: false,
+					notEnforced: false,
+					period: true,
+					deferrable: false,
+					initiallyDeferred: false,
+					matchFull: false,
+					deleteColumnList: false,
+				},
+			],
+		});
+		const adapter = makeAdapter(live, async () => {
+			throw tempTablePermissionDeniedError();
+		});
+
+		const { changes } = await comparePgDatabaseSchema(
+			adapter,
+			makeModel(tables('(id > 0)', 'CASCADE')),
+			{ onWarning: vi.fn() },
+		);
+		expect(changes.map(({ kind }) => kind)).toEqual(['alter_foreign_key']);
+	});
+
 	it('allows an ordinary replacement with an omitted predicate through both raw-predicate guards', async () => {
 		const desired = makeModel(
 			[

@@ -361,6 +361,16 @@ export default { ...schema({}), model: new ModelIRImpl(
 				address: constraintLookup,
 			},
 			{
+				claim: 'a declared UNIQUE constraint over several columns',
+				before: [receiver],
+				after: [
+					{
+						...receiver,
+						uniqueConstraints: [{ name: lookupName, columns: ['id', 'code'] }],
+					},
+				],
+			},
+			{
 				claim: 'the unique index needed by an added foreign key',
 				before: [receiver, fkSource],
 				after: [

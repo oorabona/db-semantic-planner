@@ -5,6 +5,10 @@
  * a single transaction; it is not a managed CLI execution path.
  */
 
+import {
+	connectPgCheckout,
+	releasePgCheckout,
+} from '@dbsp/adapter-pgsql/internal';
 import type { Pool, PoolClient } from 'pg';
 
 // ============================================================================
@@ -44,8 +48,9 @@ export async function executeDdl(
 	}
 
 	let client: PoolClient | undefined;
+	let releaseError: unknown;
 	try {
-		client = await pool.connect();
+		client = await connectPgCheckout(pool);
 		await client.query('BEGIN');
 
 		for (const stmt of statements) {
@@ -56,12 +61,17 @@ export async function executeDdl(
 		return { statementsExecuted: statements.length, dryRun: false };
 	} catch (error) {
 		if (client) {
-			await client.query('ROLLBACK');
+			try {
+				await client.query('ROLLBACK');
+			} catch (rollbackError) {
+				// The statement's own failure is the one to report.
+				releaseError = rollbackError;
+			}
 		}
 		throw error;
 	} finally {
 		if (client) {
-			client.release();
+			releasePgCheckout(client, releaseError);
 		}
 	}
 }

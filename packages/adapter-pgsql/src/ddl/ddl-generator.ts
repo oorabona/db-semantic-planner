@@ -25,6 +25,7 @@ import {
 	pgPrimaryKeyName,
 } from '../physical-model/index.js';
 import {
+	declaredPgUniqueConstraints,
 	observedPgConstraints,
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
@@ -60,6 +61,7 @@ import {
 	MODEL_SCHEMA_SCOPE_SUBJECT,
 } from './schema-scope.js';
 import { mapColumnType, mapOnDeleteAction } from './type-mapping.js';
+import { uniqueConstraintIndexSpec } from './unique-constraint.js';
 
 // ============================================================================
 // Options
@@ -128,7 +130,7 @@ export function assertPartitionStrategy(value: string): PartitionStrategy {
  *
  * Uses a two-pass approach to handle circular FK dependencies:
  * 1. CREATE TABLE (without FK constraints)
- * 2. ALTER TABLE ADD CONSTRAINT for a snapshot's multi-column UNIQUE constraints, then for foreign keys
+ * 2. ALTER TABLE ADD CONSTRAINT for multi-column UNIQUE constraints, then for foreign keys
  * 3. CREATE INDEX (explicit + auto-generated for FKs)
  *
  * @param schema - The ModelIR schema to generate DDL from
@@ -197,7 +199,10 @@ export function generateDDL(
 	assertSchemaName(scope, schemaName, MODEL_SCHEMA_SCOPE_SUBJECT);
 
 	const observed = observedPgConstraints(schema);
-	const uniqueConstraints = observed?.unique ?? [];
+	const uniqueConstraints = [
+		...(observed?.unique ?? []),
+		...tables.flatMap(declaredPgUniqueConstraints),
+	];
 	const temporal = observed?.temporalForeignKeys ?? [];
 	if (temporal.length > 0) {
 		throw new Error(
@@ -228,14 +233,7 @@ export function generateDDL(
 	assertCreateIndexesSupported(
 		[
 			...collectGeneratedCreateIndexSpecs(tables, schemaName, automaticIndexes),
-			...uniqueConstraints.map((constraint) => ({
-				name: constraint.name,
-				table: constraint.table,
-				unique: true,
-				keys: constraint.columns.map((column) => ({ column })),
-				include: constraint.include,
-				nullsNotDistinct: constraint.nullsNotDistinct,
-			})),
+			...uniqueConstraints.map(uniqueConstraintIndexSpec),
 		],
 		indexContextFromCaps(caps),
 	);
@@ -279,6 +277,7 @@ function assertUniqueConstraintNamesAreFree(
 				`UNIQUE constraint ${JSON.stringify(name)} on table ${JSON.stringify(table)} has the name of another table or index in the generated DDL`,
 			);
 		}
+		taken.add(name);
 	}
 }
 
@@ -547,7 +546,8 @@ export function generateAlterTableAddFK(
 	const qualifiedTable = qualifyTable(tableName, schemaName);
 	const explicit = readForeignKeyName(fk);
 	const constraintName =
-		explicit?.source === 'declaration'
+		explicit !== undefined &&
+		(explicit.source === 'declaration' || explicit.name === fk.name)
 			? quoteCatalogIdentifier(explicit.name)
 			: quoteIdentifier(fk.name ?? pgForeignKeyName(tableName, fk.columns));
 

@@ -1,4 +1,5 @@
 import { EventEmitter, getEventListeners } from 'node:events';
+import { type AddressInfo, createServer } from 'node:net';
 import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 /**
  * Strict branch-coverage tests for pgsql-adapter.ts using pg.Pool mocks.
@@ -22,7 +23,7 @@ import {
 	compiledQueryFromProjection,
 	projectionlessCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
-import type { Pool, PoolClient } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import {
 	derivePgCapabilitiesForVersion,
@@ -444,6 +445,143 @@ describe('@dbsp/adapter-pgsql public API', () => {
 });
 
 describe('PgAdapter.withPinnedConnection', () => {
+	it.each([
+		['FATAL with any code', { severity: 'FATAL', code: 'XX000' }, true],
+		['PANIC with any code', { severity: 'PANIC', code: 'XX000' }, true],
+		[
+			'a translated severity with 25P03',
+			{ severity: 'FATALE', code: '25P03' },
+			true,
+		],
+		[
+			'a translated severity with 25P04',
+			{ severity: 'FATALE', code: '25P04' },
+			true,
+		],
+		[
+			'a translated severity with 57P01',
+			{ severity: 'FATALE', code: '57P01' },
+			true,
+		],
+		[
+			'a translated severity with 57P02',
+			{ severity: 'FATALE', code: '57P02' },
+			true,
+		],
+		[
+			'a translated severity with 57P05',
+			{ severity: 'FATALE', code: '57P05' },
+			true,
+		],
+		[
+			'a translated severity with another code',
+			{ severity: 'ERREUR', code: '42P01' },
+			false,
+		],
+		[
+			'ERROR with a code that ends the session',
+			{ severity: 'ERROR', code: '57P01' },
+			false,
+		],
+	])(
+		'decides whether the client leaves the pool: %s',
+		async (_, reply, dropped) => {
+			const error = Object.assign(new Error('refused'), reply);
+			const release = vi.fn();
+			const client = {
+				query: vi.fn().mockRejectedValue(error),
+				on: vi.fn(),
+				removeListener: vi.fn(),
+				release,
+			} as unknown as PoolClient;
+			const pool = {
+				query: vi.fn(),
+				connect: vi.fn().mockResolvedValue(client),
+			} as unknown as Pool;
+			const adapter = createPgAdapter(pool) as PgAdapter;
+
+			await expect(
+				adapter.withPinnedConnection((pinned) => pinned.executeRaw('SELECT 1')),
+			).rejects.toBe(error);
+
+			expect(release).toHaveBeenCalledTimes(1);
+			expect(release.mock.calls[0]?.[0]).toBe(dropped ? error : undefined);
+		},
+	);
+
+	it.each(['callback', 'promise'])(
+		'takes the client of a derived pool that answers with a %s',
+		async (answer) => {
+			const client = makeClient(async () => ({
+				rows: [{ n: 1 }],
+				rowCount: 1,
+				command: 'SELECT',
+			}));
+			class ApplicationPool extends Pool {
+				override connect(): Promise<PoolClient>;
+				override connect(
+					done: (error?: Error, client?: PoolClient) => void,
+				): void;
+				override async connect(
+					done?: (error?: Error, client?: PoolClient) => void,
+				): Promise<PoolClient | undefined> {
+					if (answer === 'promise') return client;
+					done?.(undefined, client);
+					return undefined;
+				}
+			}
+
+			await expect(
+				createPgAdapter(new ApplicationPool()).withPinnedConnection((pinned) =>
+					pinned.executeRaw('SELECT 1'),
+				),
+			).resolves.toEqual([{ n: 1 }]);
+			expect(client.release).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it('listens before the driver reads what follows the greeting', async () => {
+		const message = (type: string, body: Buffer) => {
+			const length = Buffer.alloc(4);
+			length.writeInt32BE(body.length + 4);
+			return Buffer.concat([Buffer.from(type), length, body]);
+		};
+		const server = createServer((socket) => {
+			socket.on('error', () => {});
+			socket.once('data', () =>
+				socket.end(
+					Buffer.concat([
+						message('R', Buffer.alloc(4)),
+						message('Z', Buffer.from('I')),
+						message(
+							'E',
+							Buffer.from('SFATAL\0VFATAL\0C57P01\0Mshutting down\0\0'),
+						),
+					]),
+				),
+			);
+		});
+		await new Promise<void>((resolve) =>
+			server.listen(0, '127.0.0.1', resolve),
+		);
+		const { port } = server.address() as AddressInfo;
+		const pool = new Pool({ host: '127.0.0.1', port, user: 'u', ssl: false });
+		try {
+			await expect(
+				createPgAdapter(pool).withPinnedConnection((pinned) =>
+					pinned.executeRaw('SELECT 1'),
+				),
+			).rejects.toMatchObject({
+				message: 'PostgreSQL connection lost while dbsp held it: shutting down',
+				cause: { code: '57P01' },
+			});
+			expect(pool.totalCount).toBe(0);
+		} finally {
+			await pool.end();
+			server.close();
+		}
+	});
+
 	it('pins pool-owned work to one client and releases once on success', async () => {
 		const query = vi.fn(async (input: MockQueryInput) => {
 			const sql = queryText(input);

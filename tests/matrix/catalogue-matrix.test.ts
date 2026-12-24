@@ -1,14 +1,17 @@
 import {
+	comparePgDatabaseSchema,
 	createPgAdapter,
 	createPgPhysicalModel,
 	generateDDL,
 	generatedPostconditionForChange,
+	generateMigrationSQL,
 	type SchemaChange,
 	verifyGeneratedCheckPostcondition,
 	verifyGeneratedIndexPostcondition,
 	verifyGeneratedTablePostcondition,
 	withGeneratedPostconditionSession,
 } from '@dbsp/adapter-pgsql';
+import { schema as defineSchema } from '@dbsp/core';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { requireCatalogueColumnCapability } from './catalogue-matrix-capability.js';
@@ -575,6 +578,81 @@ matrixDescribe(matrixSuiteName, () => {
 		},
 	);
 	matrixProof(
+		'adds a declared multi-column UNIQUE constraint and finds it again',
+		async () => {
+			await withMatrixClient(undefined, async (client) => {
+				await client.query(
+					`CREATE TABLE ${schema}.unique_declared (id integer PRIMARY KEY, area integer, code integer, note text)`,
+				);
+			});
+			const nullable = (type: 'integer' | 'text') => ({ type, nullable: true });
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema,
+				model: defineSchema(
+					{
+						unique_declared: {
+							id: { type: 'integer', primaryKey: true },
+							area: nullable('integer'),
+							code: nullable('integer'),
+							note: nullable('text'),
+						},
+					},
+					{
+						unique_declared: {
+							uniqueConstraints: [
+								{
+									name: 'Declared Pair',
+									columns: ['code', 'area'],
+									include: ['note'],
+									nullsNotDistinct: true,
+									initiallyDeferred: true,
+								},
+							],
+						},
+					},
+				).model,
+			});
+			const compare = async () => {
+				const diff = await comparePgDatabaseSchema(
+					createPgAdapter(livePool()),
+					physical,
+				);
+				return {
+					...diff,
+					changes: diff.changes.filter(
+						(change) => change.table === 'unique_declared',
+					),
+				};
+			};
+			const before = await compare();
+			expect(before.changes.map(({ kind }) => kind)).toEqual([
+				'add_unique_constraint',
+			]);
+			const statements = generateMigrationSQL(before);
+			expect(statements).toEqual([
+				`ALTER TABLE "${schema}"."unique_declared" ADD CONSTRAINT "Declared Pair" UNIQUE NULLS NOT DISTINCT ("code", "area") INCLUDE ("note") DEFERRABLE INITIALLY DEFERRED;`,
+			]);
+			await withMatrixClient(undefined, async (client) => {
+				for (const statement of statements) await client.query(statement);
+				expect(
+					(
+						await client.query(
+							`SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid = '${schema}.unique_declared'::regclass AND contype = 'u'`,
+						)
+					).rows,
+				).toEqual([
+					{
+						conname: 'Declared Pair',
+						definition:
+							'UNIQUE NULLS NOT DISTINCT (code, area) INCLUDE (note) DEFERRABLE INITIALLY DEFERRED',
+					},
+				]);
+			});
+			expect((await compare()).changes).toEqual([]);
+		},
+	);
+	matrixProof(
 		'introspects foreign-key facts beside an unchanged IR',
 		async () => {
 			await withMatrixClient(undefined, async (client) => {
@@ -598,6 +676,10 @@ matrixDescribe(matrixSuiteName, () => {
 					notValid: true,
 					notEnforced: false,
 					period: false,
+					deferrable: false,
+					initiallyDeferred: false,
+					matchFull: false,
+					deleteColumnList: false,
 				},
 			]);
 		},
