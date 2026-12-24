@@ -121,7 +121,7 @@ Some values do not have the type of this table:
 - An array of two dimensions is read as an array of arrays. Write its `dbType` with two pairs of brackets, `integer[][]`, to keep the type that `type` gives.
 - With `IntervalStyle` set to `iso_8601`, an interval is read as an empty object. See [Settings that change what you read or write](./transactions).
 
-Two values lose a part when you read them and write them back. A `Date` holds milliseconds, so the microseconds of a timestamp are lost. A JavaScript array starts at 0, so an array with another lower bound in PostgreSQL, such as `[0:1]={10,20}`, is written back with the bound 1. To copy or compare these values exactly, read the column as text: `cast(exprRef('at'), 'text').as('at')`.
+Some values lose a part when you read them and write them back. For example, a `Date` holds milliseconds, so the microseconds of a timestamp are lost. A number in a JSON value is rounded when a JavaScript number cannot hold it. An array with another lower bound than 1, such as `[0:1]={10,20}`, is written back with the bound 1. To copy or compare these values exactly, read the column as text: `cast(exprRef('at'), 'text').as('at')`.
 
 An array of another type is read as one text, such as `'{ok,NULL}'`, and keeps the type that `type` gives: an enum, `daterange`, `int4range`, `tstzrange` and the other ranges except `numrange`, `circle`, `xml`, `bit`, `tsvector`, `name`. To read an array, cast the column: `cast(exprRef('moods'), 'text[]').as('moods')`.
 

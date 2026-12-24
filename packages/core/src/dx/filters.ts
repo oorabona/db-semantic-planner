@@ -67,6 +67,7 @@ import { InvalidOperationError, validateIdentifier } from './errors.js';
 import type { PredicateRef } from './expressions.js';
 import type { QueryBuilder } from './query-builder-types.js';
 import { explicitWhereCondition } from './read-condition.js';
+import type { JsonValue } from './schema.js';
 import type {
 	SubqueryBuilder,
 	SubqueryExpression,
@@ -177,6 +178,11 @@ export type ExpressionLeftOperand = Exclude<
 type ComparableValue<V, TSql> = unknown extends TSql
 	? V
 	: TSql | Exclude<V, object> | Extract<V, Date>;
+
+/** PostgreSQL has no array of arrays, so a list holds no array but a JSON one. */
+type ListedValue<V, TSql> = [JsonValue[]] extends [TSql]
+	? ComparableValue<V, TSql>
+	: Exclude<ComparableValue<V, TSql>, readonly unknown[]>;
 
 type ComparisonFilter = {
 	<T extends string, C extends string, V, TSql>(
@@ -340,7 +346,7 @@ export function like(
  */
 export function inArray<T extends string, C extends string, V, TSql>(
 	field: ColumnRef<T, C, V, TSql>,
-	values: readonly ComparableValue<V, TSql>[],
+	values: readonly ListedValue<V, TSql>[],
 ): WhereInIntent;
 export function inArray(
 	field: string,

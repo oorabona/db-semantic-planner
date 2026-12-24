@@ -759,6 +759,7 @@ describe('bigint js schema validation', () => {
 
 		const { samples } = db.tables;
 		eq(samples.prices, prices);
+		// @ts-expect-error PostgreSQL has no array of numeric[]
 		inArray(samples.prices, [prices]);
 		eq(samples.exactBytes, bytes);
 		eq(samples.bytes, bytes);
@@ -772,6 +773,7 @@ describe('bigint js schema validation', () => {
 
 		const columns = orm.tables.samples;
 		eq(columns.prices, prices);
+		// @ts-expect-error PostgreSQL has no array of numeric[]
 		inArray(columns.prices, [prices]);
 		eq(columns.exactBytes, bytes);
 		eq(columns.bytes, bytes);
@@ -793,7 +795,7 @@ describe('bigint js schema validation', () => {
 		});
 	});
 
-	it('refuses the JSON values, points and circles read from a column declared string', () => {
+	it('refuses the JSON arrays, points and circles read from a column declared string', () => {
 		const db = schema({
 			samples: {
 				id: 'integer',
