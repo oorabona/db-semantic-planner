@@ -36,6 +36,24 @@ describe('query-executor', () => {
 		};
 	}
 
+	it.each([
+		['INSERT', 2, 2],
+		['UPDATE', 2, 2],
+		['DELETE', 0, 0],
+		['MERGE', 2, 2],
+		['COPY', 2, undefined],
+		['MOVE', 2, undefined],
+		['CREATE', null, undefined],
+	])('counts the rows that %s writes: %s', async (command, rowCount, total) => {
+		const answer = { rows: [], fields: [], command, rowCount };
+		const pool = { query: vi.fn().mockResolvedValue(answer) };
+		const result = await handleExecuteSQL(
+			{ connectionId: 'c1', sql: 'DELETE FROM users' },
+			() => pool,
+		);
+		expect(result.totalRows).toBe(total);
+	});
+
 	describe('handleExecuteSQL — SELECT pagination', () => {
 		it('wraps SELECT with LIMIT N+1', async () => {
 			const rows = Array.from({ length: 5 }, (_, i) => ({
@@ -445,7 +463,12 @@ describe('handleExecuteNQL — mutations', () => {
 			}).model;
 			const mod = await import('./query-executor.js');
 			const pool = {
-				query: vi.fn().mockResolvedValue({ rows: [], fields: [], rowCount: 1 }),
+				query: vi.fn().mockResolvedValue({
+					rows: [],
+					fields: [],
+					command: 'UPDATE',
+					rowCount: 2,
+				}),
 			};
 			const result = await mod.handleExecuteNQL(
 				{ connectionId: 'c1', nql, maxRows: 10 },
@@ -457,6 +480,7 @@ describe('handleExecuteNQL — mutations', () => {
 				params,
 			});
 			expect(pool.query).toHaveBeenCalledWith(sql, params);
+			expect(result.totalRows).toBe(2);
 		},
 	);
 });

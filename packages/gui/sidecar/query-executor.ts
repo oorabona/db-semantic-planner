@@ -33,11 +33,29 @@ export interface FetchMoreParams {
 	maxRows?: number;
 }
 
+/** Commands whose tag gives the number of rows written. */
+const ROW_WRITING_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
+
+/**
+ * Other commands give a count that does not say whether rows were written: COPY
+ * has the same one for an import and an export, and CREATE TABLE AS has the one
+ * of a read.
+ */
+function writtenRows(result: {
+	command?: string;
+	rowCount?: number | null;
+}): number | undefined {
+	return ROW_WRITING_COMMANDS.has(result.command ?? '')
+		? (result.rowCount ?? undefined)
+		: undefined;
+}
+
 interface QueryResponse {
 	rows: Record<string, unknown>[];
 	columns: string[];
 	durationMs: number;
-	totalRows?: number;
+	/** Rows written. Absent for a statement that writes none by its nature. */
+	totalRows?: number | undefined;
 	truncated?: boolean;
 	cursorId?: string;
 	sql?: string;
@@ -248,7 +266,7 @@ export async function handleExecuteSQL(
 		rows,
 		columns,
 		durationMs,
-		totalRows: result.rowCount ?? rows.length,
+		totalRows: writtenRows(result),
 	};
 }
 
@@ -382,7 +400,7 @@ export async function handleExecuteNQL(
 		rows,
 		columns,
 		durationMs,
-		totalRows: dbResult.rowCount ?? rows.length,
+		totalRows: writtenRows(dbResult),
 		sql,
 		params: sqlParams,
 		plan: planReport,

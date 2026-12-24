@@ -23,7 +23,7 @@ export interface QueryResult {
 	readonly rows: ReadonlyArray<Record<string, unknown>>;
 	/** Execution time in milliseconds */
 	readonly durationMs: number;
-	/** Total row count if truncated (from server) */
+	/** Rows written by an INSERT, UPDATE, DELETE or MERGE */
 	readonly totalRows?: number | undefined;
 	/** Whether the result was truncated by maxRows */
 	readonly truncated?: boolean | undefined;
@@ -35,6 +35,15 @@ export interface QueryResult {
 	readonly params?: ReadonlyArray<unknown> | undefined;
 	/** Plan report (from NQL execution) */
 	readonly plan?: unknown | undefined;
+}
+
+/** Rows returned, or written by a statement that returns none. */
+export function countRows(result: QueryResult): number | undefined {
+	// A read has columns even when it finds nothing, and `SELECT FROM t` has rows
+	// without columns. Without either, a read looks like any other statement.
+	return result.columns.length > 0 || result.rows.length > 0
+		? result.rows.length
+		: result.totalRows;
 }
 
 export interface ResultsState {
