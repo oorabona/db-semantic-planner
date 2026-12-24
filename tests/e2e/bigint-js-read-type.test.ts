@@ -13,6 +13,7 @@ import {
 	fn,
 	gt,
 	gte,
+	inArray,
 	literal,
 	op,
 	param,
@@ -4935,6 +4936,7 @@ describe('read type of expression outputs (#1733)', () => {
 			plain: 'bigint',
 			decimalNumber: { type: 'decimal', js: 'number' },
 			exact: 'decimal',
+			storedNumeric: { type: 'bigint', dbType: 'numeric', js: 'bigint' },
 			small: 'integer',
 			wide: { type: 'bigint', js: 'number' },
 		},
@@ -5014,9 +5016,10 @@ describe('read type of expression outputs (#1733)', () => {
 				(1, 1, 2, ${LARGE}, 1.5, 'a'), (2, 1, 3, 5, 2.25, 'b'), (3, 2, 4, 7, 0.25, 'c');
 			CREATE TABLE ${READS}.samples (
 				id int PRIMARY KEY, "asNumber" bigint, "asString" bigint, plain bigint,
-				"decimalNumber" numeric, exact numeric, small int, wide bigint, undeclared bigint
+				"decimalNumber" numeric, exact numeric, small int, wide bigint, undeclared bigint,
+				"storedNumeric" numeric
 			);
-			INSERT INTO ${READS}.samples VALUES (1, 42, 43, 44, 1.5, 2.5, 6, ${LARGE}, ${LARGE});
+			INSERT INTO ${READS}.samples VALUES (1, 42, 43, 44, 1.5, 2.5, 6, ${LARGE}, ${LARGE}, 45);
 			CREATE TABLE ${READS}.returned (id int PRIMARY KEY, undeclared bigint DEFAULT ${LARGE});
 			INSERT INTO ${READS}.returned VALUES (9, 8);
 			CREATE VIEW ${READS}.tallies AS SELECT id, amount::${READS}.tally AS tally FROM ${READS}.orders;
@@ -5473,6 +5476,7 @@ describe('read type of expression outputs (#1733)', () => {
 			[['plain', 'decimalNumber'], 44],
 			[['small', 'exact'], '6'],
 			[['plain', 'asString'], 44n],
+			[['storedNumeric'], '45'],
 		] as const)(
 			'reads coalesce(%j) with the type of its row',
 			async (fields, value) => {
@@ -5783,6 +5787,30 @@ describe('read type of expression outputs (#1733)', () => {
 			await expect(branches()).rejects.toThrow(
 				/align the set-operation branches/,
 			);
+			// The same two columns, one level further down.
+			const number = (field: string, options?: { js: 'number' }) =>
+				db.select('samples').columns([exprRef(field).as('n', options)]);
+			const inner = () => nested(number('asNumber'), number('decimalNumber'));
+			await expect(
+				runUnion(nested(number('plain', { js: 'number' }), inner())),
+			).resolves.toStrictEqual([{ n: 44 }, { n: 42 }, { n: 1.5 }]);
+			await expect(runUnion(nested(number('plain'), inner()))).rejects.toThrow(
+				/align the set-operation branches/,
+			);
+		});
+
+		it('settles a recursive CTE of different families where it is selected', async () => {
+			const db = await orm();
+			const chain = db.recursive('chain', {
+				base: db.select('samples').columns([exprRef('asNumber').as('n')]),
+				step: db.select('samples').columns([exprRef('decimalNumber').as('n')]),
+			});
+			await expect(
+				chain.columns([exprRef('n').as('n', { js: 'string' })]).all(),
+			).resolves.toStrictEqual([{ n: '42' }, { n: '1.5' }]);
+			await expect(chain.columns(['n']).all()).rejects.toThrow(
+				/align the set-operation branches/,
+			);
 		});
 
 		it('refuses an option the first branch does not have', async () => {
@@ -5981,6 +6009,63 @@ counted | select n | union all (counted | select n)`),
 				submitted.stop();
 			});
 		});
+
+		it.each(['param', 'literal'] as const)(
+			'refuses a %s with an option in a branch, a filter and an assigned value',
+			async (kind) => {
+				await withPool({}, async (db, pool) => {
+					const submitted = observeSubmittedQueries(pool);
+					const value = (js: boolean): any => {
+						const bare: any = kind === 'param' ? param(5) : literal(5);
+						return js ? bare.as('n', { js: 'number' }) : bare;
+					};
+					const places: ((operand: any) => any)[] = [
+						(operand) =>
+							db
+								.select('orders')
+								.columns([
+									caseWhen(eq('id', 1), operand).else(literal(0)).as('v'),
+								]),
+						(operand) =>
+							db
+								.select('orders')
+								.columns([
+									caseWhen(eq('id', 1), literal(0)).else(operand).as('v'),
+								]),
+						(operand) =>
+							db.select('orders').columns(['id']).where(eq('id', operand)),
+						(operand) =>
+							db
+								.select('orders')
+								.columns(['id'])
+								.count('id', 'c')
+								.groupBy(['id'])
+								.having(gt('c', operand)),
+						(operand) =>
+							db.update('orders').set({ amount: operand }).where(eq('id', 99)),
+						// A list accepts no other expression than param() (#1064).
+						...(kind === 'param'
+							? [
+									(operand: any) =>
+										db
+											.select('orders')
+											.columns(['id'])
+											.where(inArray('id', [operand])),
+								]
+							: []),
+					];
+					for (const place of places) {
+						await expect(
+							(async () => place(value(true)).execute())(),
+						).rejects.toThrow(/'n' is used inside another expression/);
+					}
+					expect(submitted.calls).toStrictEqual([]);
+					for (const place of places) await place(value(false)).execute();
+					expect(submitted.calls).toHaveLength(places.length);
+					submitted.stop();
+				});
+			},
+		);
 
 		it('refuses one alias with two read types and keeps equal ones as one output', async () => {
 			const db = await orm();

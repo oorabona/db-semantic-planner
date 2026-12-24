@@ -43,6 +43,8 @@ const rootTypeAdditions = [
 	'ManyToManyDefinition',
 	'ReferenceLeaf',
 	'InferColumnValue',
+	// What `.as()` and `.asExpr()` accept beside the alias (#1733).
+	'ExpressionReadOptions',
 	'SetOperationOrderBySpec',
 ];
 const internalAdditions = [

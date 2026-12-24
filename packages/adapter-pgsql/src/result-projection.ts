@@ -479,16 +479,6 @@ function describeSlot(
 	for (const candidate of candidates)
 		if (candidate.js === 'number')
 			numberFamilies.add(candidate.readFamily ?? 'bigint');
-	if (
-		(field.dataTypeID === 1700 ||
-			field.dataTypeID === 700 ||
-			field.dataTypeID === 701) &&
-		numberFamilies.has('bigint') &&
-		numberFamilies.has('decimal')
-	)
-		throw layoutError(
-			`numeric result for ${JSON.stringify(field.name)} has incompatible bigint and decimal number conversions; align the set-operation branches or cast both projected values to a common type`,
-		);
 	if (slot?.requestedRead !== undefined)
 		return {
 			key: slot.key ?? field.name,
@@ -849,16 +839,6 @@ function associateProjection(
 					numberFamilies.add(choice.conversion.readFamily ?? 'bigint');
 			}
 		}
-		if (
-			(fields[index]?.dataTypeID === 1700 ||
-				fields[index]?.dataTypeID === 700 ||
-				fields[index]?.dataTypeID === 701) &&
-			numberFamilies.has('bigint') &&
-			numberFamilies.has('decimal')
-		)
-			throw layoutError(
-				`numeric result for ${JSON.stringify(fields[index]!.name)} has incompatible bigint and decimal number conversions; align the set-operation branches or cast both projected values to a common type`,
-			);
 		const retainedFamilies = [...numberFamilies];
 		if (
 			branches.some((branch) =>
@@ -958,6 +938,17 @@ function optionError(message: string): Error {
 function resolvedRead(slot: BoundSlot, field: FieldDef): BoundSlot {
 	const { requestedRead, ...bound } = slot;
 	const family = numericFamily(field);
+	// Checked here, once the first branch of the whole operation is known: its
+	// own option decides whatever the other branches declare.
+	if (
+		requestedRead?.option !== 'written' &&
+		[700, 701, 1700].includes(field.dataTypeID) &&
+		slot.numberFamilies?.includes('bigint') &&
+		slot.numberFamilies.includes('decimal')
+	)
+		throw layoutError(
+			`numeric result for ${JSON.stringify(field.name)} has incompatible bigint and decimal number conversions; align the set-operation branches or cast both projected values to a common type`,
+		);
 	if (requestedRead?.option !== undefined) {
 		if (family === undefined)
 			throw optionError(

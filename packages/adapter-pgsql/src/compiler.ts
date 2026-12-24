@@ -2465,7 +2465,9 @@ export class PlanCompiler {
 				? preferred
 				: types.includes('string')
 					? 'string'
-					: 'number';
+					: types.includes('number')
+						? 'number'
+						: preferred;
 		};
 		return {
 			bigint: choose('bigint', 'bigint'),
