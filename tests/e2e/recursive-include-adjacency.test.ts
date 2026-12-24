@@ -218,8 +218,10 @@ describe('#891 adjacency recursion and public CTE includes', () => {
 
 const HIERARCHY_SCHEMA = 'hierarchy_parent_id';
 const hierarchyDb = schema({
+	teams: { id: { type: 'integer', primaryKey: true } },
 	employees: {
 		id: { type: 'integer', primaryKey: true },
+		team_id: ref('teams', { as: 'team', inverse: 'staff', nullable: true }),
 		manager_id: ref('employees', {
 			roles: {
 				parent: 'manager',
@@ -250,10 +252,10 @@ const hierarchyDb = schema({
 
 // Two hierarchies on one table: 4 reports to 2, who reports to 1; 3 mentors 2 and 4.
 const employees = [
-	{ id: 1, manager_id: null, mentor_id: null },
-	{ id: 2, manager_id: 1, mentor_id: 3 },
-	{ id: 3, manager_id: null, mentor_id: null },
-	{ id: 4, manager_id: 2, mentor_id: 3 },
+	{ id: 1, team_id: null, manager_id: null, mentor_id: null },
+	{ id: 2, team_id: null, manager_id: 1, mentor_id: 3 },
+	{ id: 3, team_id: null, manager_id: null, mentor_id: null },
+	{ id: 4, team_id: null, manager_id: 2, mentor_id: 3 },
 ] as const;
 const employee = (id: number, depth: number) => ({
 	...employees.find((row) => row.id === id),
@@ -274,9 +276,12 @@ describe('#1833 listAncestors and listDescendants follow parentId', () => {
 		await dropSchema(HIERARCHY_SCHEMA);
 		await createSchema(HIERARCHY_SCHEMA);
 		const pool = await getTestPool();
+		const teams = sql.ref(`${HIERARCHY_SCHEMA}.teams`);
+		await sql`CREATE TABLE ${teams} (id INTEGER PRIMARY KEY)`.execute(pool);
 		const table = sql.ref(`${HIERARCHY_SCHEMA}.employees`);
 		await sql`CREATE TABLE ${table} (
 			id INTEGER PRIMARY KEY,
+			team_id INTEGER REFERENCES ${teams}(id),
 			manager_id INTEGER REFERENCES ${table}(id),
 			mentor_id INTEGER REFERENCES ${table}(id)
 		)`.execute(pool);
@@ -334,29 +339,73 @@ describe('#1833 listAncestors and listDescendants follow parentId', () => {
 		},
 	);
 
+	const notSelf = (table: string, names: string) =>
+		`parentId does not name a self-referencing foreign key of table '${table}'; write ${names}`;
+	const required = (names: string) => `parentId is required; write ${names}`;
 	it.each([
 		[
 			'listAncestors',
+			'employees',
 			{ parentId: 'managerId' },
-			"parentId does not name a self-referencing foreign key of table 'employees'; write one of 'manager_id', 'mentor_id'",
+			notSelf('employees', "one of 'manager_id', 'mentor_id'"),
 		],
 		[
 			'listDescendants',
-			{ parentId: 'id' },
-			"parentId does not name a self-referencing foreign key of table 'employees'; write one of 'manager_id', 'mentor_id'",
+			'employees',
+			{ parentId: 'managerId' },
+			notSelf('employees', "one of 'manager_id', 'mentor_id'"),
 		],
 		[
 			'listAncestors',
-			{},
-			"parentId is required; write one of 'manager_id', 'mentor_id'",
+			'employees',
+			{ parentId: 'manager' },
+			notSelf('employees', "one of 'manager_id', 'mentor_id'"),
 		],
+		[
+			'listDescendants',
+			'employees',
+			{ parentId: 'team_id' },
+			notSelf('employees', "one of 'manager_id', 'mentor_id'"),
+		],
+		[
+			'listAncestors',
+			'employees',
+			{},
+			required("one of 'manager_id', 'mentor_id'"),
+		],
+		[
+			'listDescendants',
+			'employees',
+			{},
+			required("one of 'manager_id', 'mentor_id'"),
+		],
+		[
+			'listAncestors',
+			'categories',
+			{ parentId: 'parentId' },
+			notSelf('categories', "'parent_id'"),
+		],
+		[
+			'listDescendants',
+			'categories',
+			{ parentId: 'parentId' },
+			notSelf('categories', "'parent_id'"),
+		],
+		['listAncestors', 'categories', {}, required("'parent_id'")],
+		['listDescendants', 'categories', {}, required("'parent_id'")],
 	] as const)(
-		'refuses %s with %j on a table with two self-references',
-		async (method, options, reason) => {
+		'refuses %s on %s with %j before any query',
+		async (method, table, options, reason) => {
 			const { orm, sent } = await watchedOrm();
-			await expect(
-				orm[method]('employees', 4, options as unknown as { parentId: string }),
-			).rejects.toThrow(new InvalidOperationError(method, reason));
+			const refused = orm[method](
+				table,
+				1,
+				options as unknown as { parentId: string },
+			);
+			await expect(refused).rejects.toBeInstanceOf(InvalidOperationError);
+			await expect(refused).rejects.toThrow(
+				new InvalidOperationError(method, reason),
+			);
 			expect(sent).toEqual([]);
 		},
 	);
@@ -371,18 +420,5 @@ describe('#1833 listAncestors and listDescendants follow parentId', () => {
 			{ ...childA, depth: 1 },
 			{ ...rootA, depth: 2 },
 		]);
-	});
-
-	it('refuses a parentId the only self-reference does not have', async () => {
-		const { orm, sent } = await watchedOrm();
-		await expect(
-			orm.listDescendants('categories', rootA.id, { parentId: 'parentId' }),
-		).rejects.toThrow(
-			new InvalidOperationError(
-				'listDescendants',
-				"parentId does not name a self-referencing foreign key of table 'categories'; write 'parent_id'",
-			),
-		);
-		expect(sent).toEqual([]);
 	});
 });

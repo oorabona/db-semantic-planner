@@ -36,10 +36,14 @@ export type SelfRefLookup =
  * Find the self-referential relation on a table, in the desired direction,
  * whose foreign key is the `parentId` column.
  *
- * A `parentId` that is missing, or that names no self-referential foreign key
- * of the table, is refused with the declared column names to write instead.
- * Several relations on the same column (roles of one hierarchy) all lead to
- * the same rows; the first declared is kept.
+ * Only single-column foreign keys are candidates: recursive includes cannot
+ * walk a composite key. A `parentId` that is missing, or that names no such
+ * self-referencing foreign key of the table, is refused with the columns that
+ * can be written for this direction. A column whose self-reference has no
+ * relation in this direction (a unique foreign key has no `hasMany` inverse)
+ * is refused as such, and so is a column whose relations reference different
+ * keys. Several relations on one column referencing one key (roles of one
+ * hierarchy) give the same rows; the first declared is kept.
  *
  * @param model - The model IR
  * @param table - The table name
@@ -53,34 +57,60 @@ export function findSelfRefRelation(
 	direction: 'ancestors' | 'descendants',
 	parentId: unknown,
 ): SelfRefLookup | null {
-	const byColumn = new Map<string, { name: string; type: string }>();
+	const single = (key: string | readonly string[] | undefined) =>
+		typeof key === 'string' ? key : key?.length === 1 ? key[0] : undefined;
+	const selfColumns = new Set<string>();
+	const byColumn = new Map<
+		string,
+		{ name: string; type: string; references: Set<string> }
+	>();
 	for (const relation of model.getRelationsFrom(table) ?? []) {
 		if (relation.source !== relation.target) continue;
+		const column = single(relation.foreignKey);
+		if (column === undefined) continue;
+		selfColumns.add(column);
 		const matches =
 			direction === 'ancestors'
 				? relation.type === 'belongsTo' || relation.type === 'hasOne'
 				: relation.type === 'hasMany';
-		if (!matches || relation.foreignKey === undefined) continue;
-		const column =
-			typeof relation.foreignKey === 'string'
-				? relation.foreignKey
-				: relation.foreignKey.join(', ');
-		if (!byColumn.has(column))
-			byColumn.set(column, { name: relation.name, type: relation.type });
+		if (!matches) continue;
+		const referenced = single(
+			relation.type === 'belongsTo' ? relation.targetKey : relation.sourceKey,
+		);
+		const entry = byColumn.get(column) ?? {
+			name: relation.name,
+			type: relation.type,
+			references: new Set<string>(),
+		};
+		if (referenced !== undefined) entry.references.add(referenced);
+		byColumn.set(column, entry);
 	}
 	if (byColumn.size === 0) return null;
 	const found =
 		typeof parentId === 'string' ? byColumn.get(parentId) : undefined;
-	if (found) return { relation: found };
+	if (found && found.references.size > 1)
+		return {
+			refusal: `parentId '${parentId}' references more than one key of table '${table}' (${[
+				...found.references,
+			]
+				.map((key) => `'${key}'`)
+				.join(', ')}); include the relation by name instead`,
+		};
+	if (found) return { relation: { name: found.name, type: found.type } };
 	const columns = [...byColumn.keys()].map((column) => `'${column}'`);
 	const write =
 		columns.length === 1
 			? `write ${columns[0]}`
 			: `write one of ${columns.join(', ')}`;
+	if (typeof parentId !== 'string')
+		return { refusal: `parentId is required; ${write}` };
+	if (selfColumns.has(parentId))
+		return {
+			refusal: `the self-reference '${parentId}' of table '${table}' has no relation for ${
+				direction === 'ancestors' ? 'ancestor' : 'descendant'
+			} traversal; ${write}`,
+		};
 	return {
-		refusal:
-			typeof parentId === 'string'
-				? `parentId does not name a self-referencing foreign key of table '${table}'; ${write}`
-				: `parentId is required; ${write}`,
+		refusal: `parentId does not name a self-referencing foreign key of table '${table}'; ${write}`,
 	};
 }

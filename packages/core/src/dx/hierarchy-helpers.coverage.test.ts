@@ -241,6 +241,100 @@ describe('findSelfRefRelation', () => {
 		).toEqual({ relation: { name: 'children', type: 'hasMany' } });
 	});
 
+	it('matches a single-column key stored as an array and never offers a composite one', () => {
+		const model = makeMockModel([
+			makeRelation({
+				name: 'scopedParent',
+				source: 'nodes',
+				target: 'nodes',
+				type: 'belongsTo',
+				foreignKey: ['tenant_id', 'local_parent_id'],
+			}),
+			makeRelation({
+				name: 'parent',
+				source: 'nodes',
+				target: 'nodes',
+				type: 'belongsTo',
+				foreignKey: ['parent_id'],
+			}),
+		]);
+		expect(
+			findSelfRefRelation(model, 'nodes', 'ancestors', 'parent_id'),
+		).toEqual({
+			relation: { name: 'parent', type: 'belongsTo' },
+		});
+		expect(
+			findSelfRefRelation(
+				model,
+				'nodes',
+				'ancestors',
+				'tenant_id, local_parent_id',
+			),
+		).toEqual({
+			refusal:
+				"parentId does not name a self-referencing foreign key of table 'nodes'; write 'parent_id'",
+		});
+	});
+
+	it('refuses a column whose relations reference different keys', () => {
+		const model = makeMockModel([
+			makeRelation({
+				name: 'byId',
+				source: 'employees',
+				target: 'employees',
+				type: 'belongsTo',
+				foreignKey: 'manager_id',
+				targetKey: ['id'],
+			}),
+			makeRelation({
+				name: 'byCode',
+				source: 'employees',
+				target: 'employees',
+				type: 'belongsTo',
+				foreignKey: 'manager_id',
+				targetKey: ['code'],
+			}),
+		]);
+		expect(
+			findSelfRefRelation(model, 'employees', 'ancestors', 'manager_id'),
+		).toEqual({
+			refusal:
+				"parentId 'manager_id' references more than one key of table 'employees' ('id', 'code'); include the relation by name instead",
+		});
+	});
+
+	it('names a self-reference that has no relation in the direction asked', () => {
+		const model = makeMockModel([
+			makeRelation({
+				name: 'buddy',
+				source: 'employees',
+				target: 'employees',
+				type: 'belongsTo',
+				foreignKey: 'buddy_id',
+			}),
+			makeRelation({
+				name: 'buddyOf',
+				source: 'employees',
+				target: 'employees',
+				type: 'hasOne',
+				foreignKey: 'buddy_id',
+			}),
+			makeRelation({
+				name: 'reports',
+				source: 'employees',
+				target: 'employees',
+				type: 'hasMany',
+				foreignKey: 'manager_id',
+			}),
+		]);
+		expect(
+			findSelfRefRelation(model, 'employees', 'descendants', 'buddy_id'),
+		).toEqual({
+			refusal:
+				"the self-reference 'buddy_id' of table 'employees' has no relation for descendant traversal; write 'manager_id'",
+		});
+	});
+
 	it('returns null for self-ref belongsToMany (no matching direction)', () => {
 		const model = makeMockModel([
 			makeRelation({

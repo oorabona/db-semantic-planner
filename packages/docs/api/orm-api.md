@@ -1420,7 +1420,7 @@ Interpolated values are bound as SQL parameters. NQL tag mutations support `.dum
 
 ### Hierarchy Shortcuts
 
-`parentId` names the self-referencing foreign key to follow, as the column is declared in the schema (`managerId`, not `manager_id`, when the schema says `managerId`). A table with several self-references, such as a manager and a mentor, lists the hierarchy of the column given. A `parentId` that is no self-referencing foreign key of the table, or a missing one, is refused with an `InvalidOperationError` naming the columns to write.
+`parentId` names the single-column self-referencing foreign key to follow, as the column is declared in the schema (`managerId`, not `manager_id`, when the schema says `managerId`). A table with several self-references, such as a manager and a mentor, lists the hierarchy of the column given, provided the model has a relation for that column in the direction asked: `listDescendants` needs a `hasMany` inverse. A `parentId` that is missing, names no such foreign key, has no relation in that direction, or whose relations reference different keys, is refused with an `InvalidOperationError` naming the columns that can be written.
 
 ```typescript
 // doctest: skip — exec-only operation; listAncestors/listDescendants require a real PostgreSQL connection and an employees table not in default preamble

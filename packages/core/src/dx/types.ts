@@ -358,10 +358,10 @@ export interface HierarchyOptions {
  */
 export interface ListHierarchyOptions {
 	/**
-	 * The self-referencing foreign key column to follow, as declared in the
-	 * schema. On a table with several self-references it selects the
-	 * hierarchy; a column that is not a self-referencing foreign key of the
-	 * table is refused with the names to write.
+	 * The single-column self-referencing foreign key to follow, as declared in
+	 * the schema. On a table with several self-references it selects the
+	 * hierarchy; a column with no self-referencing relation in the direction
+	 * asked is refused with the names that can be written.
 	 * @example 'parentCategoryId', 'parentId', 'managerId'
 	 */
 	readonly parentId: string;
