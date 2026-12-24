@@ -4,7 +4,7 @@
  * Tests for the injectable logger module.
  */
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
 	defaultLogger,
 	emitWarning,
@@ -103,6 +103,8 @@ describe('Logger', () => {
 			const warnSpy = vi.fn();
 			setLogger({ warn: warnSpy });
 
+			expectTypeOf(emitWarning).parameters.toEqualTypeOf<[message: string]>();
+			expect(emitWarning('message')).toBe(true);
 			// @ts-expect-error A warning has no category.
 			expect(emitWarning('category', 'dx')).toBe(true);
 			expect(
@@ -110,7 +112,11 @@ describe('Logger', () => {
 				emitWarning('options', 'dx', { suppress: ['dx'] }),
 			).toBe(true);
 
-			expect(warnSpy.mock.calls).toEqual([['category'], ['options']]);
+			expect(warnSpy.mock.calls).toEqual([
+				['message'],
+				['category'],
+				['options'],
+			]);
 		});
 
 		it('calls a custom logger that does nothing', () => {

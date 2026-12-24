@@ -109,7 +109,7 @@ describe('declared relations on table maps', () => {
 	it('types the authored relations and leaves other navigation off both maps', () => {
 		const db = createSchema();
 		const orm = createOrm({ schema: db, adapter });
-		// @ts-expect-error createOrm has no option that silences warnings.
+		// @ts-expect-error createOrm does not accept suppressDxWarnings.
 		createOrm({ schema: db, adapter, suppressDxWarnings: true });
 		type CoreTables = typeof db.tables;
 		type OrmTables = typeof orm.tables;

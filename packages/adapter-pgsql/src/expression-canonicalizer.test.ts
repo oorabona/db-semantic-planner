@@ -1753,9 +1753,7 @@ describe('canonicalizeCheckConstraints', () => {
 		}
 		expect(warning.mock.calls).toEqual([
 			[
-				expect.stringMatching(
-					/^Warning: Could not canonicalize one CHECK constraint/u,
-				),
+				'Warning: Could not canonicalize one CHECK constraint with PostgreSQL; falling back to best-effort raw string comparison. Inspect the warning table and constraint fields for its identity. Reason: permission denied to create temporary tables',
 			],
 		]);
 	});

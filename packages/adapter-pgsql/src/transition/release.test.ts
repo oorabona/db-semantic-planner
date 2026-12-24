@@ -409,13 +409,17 @@ describe('PostgreSQL release admission', () => {
 		expect(mocks.appendRelease).not.toHaveBeenCalled();
 	});
 
-	it.each(['column', 'policy'] as const)(
+	it.each([
+		['column', 'status'],
+		['constraint', 'accounts_check'],
+		['policy', 'accounts_policy'],
+	] as const)(
 		'locks the parent table for a %s release using the child schema',
-		async (kind) => {
+		async (kind, name) => {
 			const child = {
 				...address,
 				kind,
-				name: kind === 'column' ? 'status' : 'accounts_policy',
+				name,
 				parent: { ...address, schema: 'stale_parent_schema' },
 			};
 			const warning = vi.fn();
@@ -443,9 +447,11 @@ describe('PostgreSQL release admission', () => {
 			expect(relationLockOrder).toBeLessThan(
 				mocks.readIdentity.mock.invocationCallOrder[1]!,
 			);
-			expect(warning).toHaveBeenCalledWith(
-				expect.stringContaining('ignores mismatched parent schema'),
-			);
+			expect(warning.mock.calls).toEqual([
+				[
+					`release lock ignores mismatched parent schema stale_parent_schema for ${kind} ${name}; catalogue identity resolves tenant`,
+				],
+			]);
 		},
 	);
 

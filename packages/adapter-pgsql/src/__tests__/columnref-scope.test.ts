@@ -3192,6 +3192,7 @@ describe('a column named like a member of the table reference (#1703, #1707)', (
 		['production', []],
 	])('warns for raw SQL outside production: %s', (environment, expected) => {
 		const warn = vi.fn();
+		const output = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		vi.stubEnv('NODE_ENV', environment);
 		setLogger({ warn });
 		try {
@@ -3202,9 +3203,11 @@ describe('a column named like a member of the table reference (#1703, #1707)', (
 				.select('departments')
 				.columns([raw('now()', 'at')])
 				.dump();
+			expect(output).not.toHaveBeenCalled();
 		} finally {
 			resetLogger();
 			vi.unstubAllEnvs();
+			output.mockRestore();
 		}
 		expect(warn.mock.calls).toEqual(expected);
 	});
