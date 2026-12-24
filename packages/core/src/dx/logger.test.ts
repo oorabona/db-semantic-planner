@@ -18,6 +18,8 @@ import {
 describe('Logger', () => {
 	afterEach(() => {
 		resetLogger();
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
 	});
 
 	describe('defaultLogger', () => {
@@ -25,7 +27,6 @@ describe('Logger', () => {
 			const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			defaultLogger.warn('test message');
 			expect(spy).toHaveBeenCalledWith('test message');
-			spy.mockRestore();
 		});
 	});
 
@@ -34,7 +35,6 @@ describe('Logger', () => {
 			const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			silentLogger.warn('test message');
 			expect(spy).not.toHaveBeenCalled();
-			spy.mockRestore();
 		});
 	});
 
@@ -92,11 +92,25 @@ describe('Logger', () => {
 		});
 
 		it('reports nothing emitted when the global logger is silentLogger', () => {
-			const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const spy = vi.spyOn(silentLogger, 'warn');
 			setLogger(silentLogger);
 			expect(emitWarning('a warning')).toBe(false);
 			expect(spy).not.toHaveBeenCalled();
-			spy.mockRestore();
+		});
+
+		it('takes the message only, and ignores the removed controls', () => {
+			vi.stubEnv('DBSP_SUPPRESS_DX_WARNINGS', '1');
+			const warnSpy = vi.fn();
+			setLogger({ warn: warnSpy });
+
+			// @ts-expect-error A warning has no category.
+			expect(emitWarning('category', 'dx')).toBe(true);
+			expect(
+				// @ts-expect-error A warning takes no options.
+				emitWarning('options', 'dx', { suppress: ['dx'] }),
+			).toBe(true);
+
+			expect(warnSpy.mock.calls).toEqual([['category'], ['options']]);
 		});
 
 		it('calls a custom logger that does nothing', () => {

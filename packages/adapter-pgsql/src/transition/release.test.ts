@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetLogger, setLogger } from '@dbsp/core';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
 	locks: vi.fn(),
@@ -109,6 +110,8 @@ function currentManaged(
 }
 
 describe('PostgreSQL release admission', () => {
+	afterEach(resetLogger);
+
 	beforeEach(() => {
 		vi.resetAllMocks();
 		mocks.postLockEvidence.mockResolvedValue({});
@@ -415,7 +418,8 @@ describe('PostgreSQL release admission', () => {
 				name: kind === 'column' ? 'status' : 'accounts_policy',
 				parent: { ...address, schema: 'stale_parent_schema' },
 			};
-			const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const warning = vi.fn();
+			setLogger({ warn: warning });
 			currentManaged('owner', '10', child as never);
 			const client = executor();
 			await expect(
@@ -442,7 +446,6 @@ describe('PostgreSQL release admission', () => {
 			expect(warning).toHaveBeenCalledWith(
 				expect.stringContaining('ignores mismatched parent schema'),
 			);
-			warning.mockRestore();
 		},
 	);
 

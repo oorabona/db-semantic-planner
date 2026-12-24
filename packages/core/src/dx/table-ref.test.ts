@@ -109,10 +109,8 @@ describe('declared relations on table maps', () => {
 	it('types the authored relations and leaves other navigation off both maps', () => {
 		const db = createSchema();
 		const orm = createOrm({ schema: db, adapter });
-		const suppressed = createOrm({
-			schema: db,
-			adapter,
-		});
+		// @ts-expect-error createOrm has no option that silences warnings.
+		createOrm({ schema: db, adapter, suppressDxWarnings: true });
 		type CoreTables = typeof db.tables;
 		type OrmTables = typeof orm.tables;
 		expectTypeOf<
@@ -159,7 +157,7 @@ describe('declared relations on table maps', () => {
 		expectTypeOf<
 			OrmTables['users']['profile'][typeof RELATION_META]
 		>().toEqualTypeOf<{ target: 'profiles'; type: 'hasOne' }>();
-		for (const tables of [db.tables, orm.tables, suppressed.tables]) {
+		for (const tables of [db.tables, orm.tables]) {
 			expect(tables.posts.author[RELATION_META]).toEqual({
 				target: 'users',
 				type: 'belongsTo',

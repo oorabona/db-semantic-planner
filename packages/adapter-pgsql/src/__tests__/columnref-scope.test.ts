@@ -36,6 +36,7 @@ import {
 	SubqueryExpression,
 	schema,
 	setLogger,
+	silentLogger,
 	some,
 	star,
 	subquery,
@@ -3186,8 +3187,12 @@ describe('a column named like a member of the table reference (#1703, #1707)', (
 		expect(columns).toEqual([['city'], ['floor']]);
 	});
 
-	it('warns for raw SQL', () => {
+	it.each([
+		['test', [['[adapter-pgsql] ⚠️ Raw SQL expression used: now()']]],
+		['production', []],
+	])('warns for raw SQL outside production: %s', (environment, expected) => {
 		const warn = vi.fn();
+		vi.stubEnv('NODE_ENV', environment);
 		setLogger({ warn });
 		try {
 			createOrm({
@@ -3199,9 +3204,28 @@ describe('a column named like a member of the table reference (#1703, #1707)', (
 				.dump();
 		} finally {
 			resetLogger();
+			vi.unstubAllEnvs();
 		}
-		expect(warn.mock.calls).toEqual([
-			['[adapter-pgsql] ⚠️ Raw SQL expression used: now()'],
-		]);
+		expect(warn.mock.calls).toEqual(expected);
+	});
+
+	it('writes no raw SQL warning under silentLogger', () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		vi.stubEnv('NODE_ENV', 'test');
+		setLogger(silentLogger);
+		try {
+			createOrm({
+				schema: db,
+				adapter: createPgCompileOnlyAdapter({ model: db.model }),
+			})
+				.select('departments')
+				.columns([raw('now()', 'at')])
+				.dump();
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			resetLogger();
+			vi.unstubAllEnvs();
+			warn.mockRestore();
+		}
 	});
 });
