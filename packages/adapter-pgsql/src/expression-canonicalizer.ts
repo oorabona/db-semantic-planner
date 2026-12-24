@@ -78,7 +78,7 @@ export interface IndexPredicateCanonicalizationWarning {
 	readonly message: string;
 	readonly cause: unknown;
 	readonly outcome: 'unavailable' | 'rejected' | 'refused';
-	/** Predicate fallback always compares both complete models raw. */
+	/** No canonical text is used for this predicate: its input text is compared, or the comparison is refused. */
 	readonly comparison: 'raw';
 	readonly side?: 'desired' | 'database';
 }
@@ -105,7 +105,7 @@ export interface CanonicalizeCheckConstraintsOptions {
 
 export interface CanonicalizeExpressionSurfacesOptions
 	extends Omit<CanonicalizeCheckConstraintsOptions, 'onWarning'> {
-	/** Called when PostgreSQL cannot canonicalise a CHECK or column default. */
+	/** Called when a CHECK, a column default or an index predicate is not canonicalised. */
 	readonly onWarning?: (warning: ExpressionCanonicalizationWarning) => void;
 }
 
@@ -1323,7 +1323,11 @@ async function canonicalizeIndexPredicates(
 					reason: rejection.reason,
 				};
 				outcomes.push(outcome);
-				reportIndexPredicateCanonicalizationFailure(outcome, options);
+				reportIndexPredicateCanonicalizationFailure(
+					outcome,
+					options,
+					rejection,
+				);
 			}
 		}
 		return { desired, database, indexPredicateOutcomes: outcomes };
@@ -2701,6 +2705,13 @@ function createCheckCanonicalizationNameScope(): CheckCanonicalizationNameScope 
 	};
 }
 
+/** Name one object for a reader who only gets the text of a warning. */
+function namedOnTable(kind: string, name: string, table: string): string {
+	const quoted = (text: string) =>
+		`"${escapeDiagnosticText(text).replaceAll('"', '""')}"`;
+	return `${kind} ${quoted(name)} on table ${quoted(table)}`;
+}
+
 function reportCanonicalizationFailure(
 	target: CheckConstraintTarget,
 	cause: unknown,
@@ -2719,8 +2730,7 @@ function reportConstraintCanonicalizationFailure(
 ): void {
 	const dbCheckName = target.dbCheckNames[checkIndex]!;
 	const message =
-		'Could not canonicalize one CHECK constraint with PostgreSQL; falling back to best-effort raw string comparison. ' +
-		'Inspect the warning table and constraint fields for its identity. ' +
+		`Could not canonicalize ${namedOnTable('CHECK constraint', dbCheckName, target.dbTableName)} with PostgreSQL; falling back to best-effort raw string comparison. ` +
 		`Reason: ${errorMessage(cause)}`;
 	const warning: CheckConstraintCanonicalizationWarning = {
 		table: target.dbTableName,
@@ -2749,8 +2759,7 @@ function reportColumnDefaultCanonicalizationFailure(
 ): void {
 	const columnName = column.name;
 	const message =
-		'Could not canonicalize one column default with PostgreSQL; falling back to verbatim raw comparison. ' +
-		'Inspect the warning table and name fields for its identity. ' +
+		`Could not canonicalize ${namedOnTable('the default of column', columnName, target.dbTableName)} with PostgreSQL; falling back to verbatim raw comparison. ` +
 		`Reason: ${errorMessage(cause)}`;
 	const warning: ColumnDefaultCanonicalizationWarning = {
 		table: target.dbTableName,
@@ -2783,9 +2792,8 @@ function reportUnavailableColumnDefault(
 				? 'with PostgreSQL; strict canonicalization refused raw comparison for this column. '
 				: 'with PostgreSQL; falling back to verbatim raw comparison for this column. ';
 	const message =
-		'Could not canonicalize one column default ' +
+		`Could not canonicalize ${namedOnTable('the default of column', outcome.column, outcome.table)} ` +
 		comparisonMessage +
-		'Inspect the warning table and name fields for its identity. ' +
 		`Reason: ${errorMessage(cause)}`;
 	const warning: ColumnDefaultCanonicalizationWarning = {
 		table: outcome.table,
@@ -2810,16 +2818,26 @@ function reportIndexPredicateCanonicalizationFailure(
 		{ readonly status: 'unavailable' | 'rejected' }
 	>,
 	options: CanonicalizeExpressionSurfacesOptions | undefined,
+	/** The refused predicate that left this one unread. */
+	refusedFirst?: { readonly index: string; readonly table: string },
 ): void {
 	const refused = options?.requireCanonicalization === true;
+	const predicate = namedOnTable(
+		`the ${outcome.side === 'desired' ? 'declared' : 'live'} predicate of index`,
+		outcome.index,
+		outcome.table,
+	);
 	const message =
-		'Could not canonicalize one partial-index predicate with PostgreSQL; ' +
+		(refusedFirst === undefined
+			? `Could not canonicalize ${predicate} with PostgreSQL; `
+			: `Did not canonicalize ${predicate} because PostgreSQL refused ${namedOnTable('the declared predicate of index', refusedFirst.index, refusedFirst.table)}; `) +
 		(outcome.status === 'rejected'
 			? 'the live migration is refused. '
 			: refused
 				? 'strict canonicalization refused raw comparison. '
-				: 'the live comparison restarts from both raw models. ') +
-		'Inspect the warning table and name fields for its identity. ' +
+				: outcome.unavailableCause === 'expression-keyed'
+					? 'falling back to raw comparison for this predicate. '
+					: 'the live comparison restarts from both raw models. ') +
 		`Reason: ${errorMessage(outcome.reason)}`;
 	const warning: IndexPredicateCanonicalizationWarning = {
 		table: outcome.table,

@@ -1151,7 +1151,7 @@ describe('canonicalizeCheckConstraints', () => {
 				table: 'jobs',
 				constraint: 'jobs_status_check',
 				message: expect.stringContaining(
-					'Could not canonicalize one CHECK constraint',
+					'Could not canonicalize CHECK constraint "jobs_status_check" on table "jobs"',
 				),
 			}),
 		]);
@@ -1243,7 +1243,7 @@ describe('canonicalizeCheckConstraints', () => {
 			expect.objectContaining({
 				constraint: 'jobs_status_check',
 				message: expect.stringContaining(
-					'Could not canonicalize one CHECK constraint',
+					'Could not canonicalize CHECK constraint "jobs_status_check" on table "jobs"',
 				),
 			}),
 		]);
@@ -1732,7 +1732,9 @@ describe('canonicalizeCheckConstraints', () => {
 			{ name: 'users_age_check', expression: 'age > 0' },
 		]);
 		expect(warnings).toEqual([
-			expect.stringContaining('Could not canonicalize one CHECK constraint'),
+			expect.stringContaining(
+				'Could not canonicalize CHECK constraint "users_age_check" on table "users"',
+			),
 		]);
 		expect(warnings[0]).toContain('best-effort raw string comparison');
 		expect(client.tempTables.size).toBe(0);
@@ -1776,7 +1778,7 @@ describe('canonicalizeCheckConstraints', () => {
 		}
 		expect(warning.mock.calls).toEqual([
 			[
-				'Warning: Could not canonicalize one CHECK constraint with PostgreSQL; falling back to best-effort raw string comparison. Inspect the warning table and constraint fields for its identity. Reason: permission denied to create temporary tables',
+				'Warning: Could not canonicalize CHECK constraint "users_age_check" on table "users" with PostgreSQL; falling back to best-effort raw string comparison. Reason: permission denied to create temporary tables',
 			],
 		]);
 	});
@@ -1862,7 +1864,7 @@ describe('canonicalizeCheckConstraints', () => {
 				table: 'users',
 				constraint: 'users_age_check',
 				message: expect.stringContaining(
-					'Could not canonicalize one CHECK constraint',
+					'Could not canonicalize CHECK constraint "users_age_check" on table "users"',
 				),
 			}),
 		]);
@@ -2178,7 +2180,9 @@ describe('canonicalizeCheckConstraints', () => {
 				{ canonicalizeCheckConstraints: false },
 			);
 			expect(warn).toHaveBeenCalledWith(
-				expect.stringContaining('Could not canonicalize one column default'),
+				expect.stringContaining(
+					'Could not canonicalize the default of column "state\\tdefault" on table "jobs\\nwarning"',
+				),
 			);
 			expect(warn).toHaveBeenCalledWith(
 				expect.stringContaining('database\\nerror\\u001b[2J'),
@@ -2566,6 +2570,9 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 			expect.objectContaining({
 				kind: 'index_predicate',
 				outcome: 'rejected',
+				message: expect.stringContaining(
+					'Could not canonicalize the declared predicate of index "idx_jobs_payload_digest" on table "jobs" with PostgreSQL; the live migration is refused. Reason: ',
+				),
 			}),
 		);
 		expect(client.statements).not.toContainEqual(
@@ -2595,10 +2602,10 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 		]);
 		const database = makeModel([
 			makeTable({
-				name: 'jobs',
+				name: 'events',
 				indexes: [
 					{
-						name: 'idx_jobs_live',
+						name: 'idx_events_live',
 						columns: ['id'],
 						where: 'state = 1',
 					},
@@ -2622,15 +2629,29 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 			}),
 			expect.objectContaining({
 				side: 'database',
-				index: 'idx_jobs_live',
+				index: 'idx_events_live',
 				status: 'rejected',
 				comparison: 'raw',
 			}),
 		]);
-		expect(onWarning).toHaveBeenCalledTimes(2);
-		expect(onWarning).toHaveBeenCalledWith(
-			expect.objectContaining({ side: 'database', name: 'idx_jobs_live' }),
-		);
+		expect(onWarning.mock.calls).toEqual([
+			[
+				expect.objectContaining({
+					side: 'desired',
+					name: 'idx_jobs_desired',
+					message:
+						'Could not canonicalize the declared predicate of index "idx_jobs_desired" on table "jobs" with PostgreSQL; the live migration is refused. Reason: function does not exist',
+				}),
+			],
+			[
+				expect.objectContaining({
+					side: 'database',
+					name: 'idx_events_live',
+					message:
+						'Did not canonicalize the live predicate of index "idx_events_live" on table "events" because PostgreSQL refused the declared predicate of index "idx_jobs_desired" on table "jobs"; the live migration is refused. Reason: function does not exist',
+				}),
+			],
+		]);
 	});
 
 	it('canonicalizes duplicate structural indexes independently without overwriting either predicate', async () => {
@@ -2779,7 +2800,19 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 				],
 			}),
 		]);
-		const database = makeModel([makeTable({ name: 'users' })]);
+		const database = makeModel([
+			makeTable({
+				name: 'users',
+				indexes: [
+					{
+						name: 'idx "live"\nemail',
+						columns: [],
+						expressions: ['lower(email)'],
+						where: 'active',
+					},
+				],
+			}),
+		]);
 		const onWarning = vi.fn();
 
 		const canonical = await adapterForPool(
@@ -2802,14 +2835,17 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 						'Partial-index predicates on expression-keyed indexes are not canonicalized.',
 				}),
 			}),
-		]);
-		expect(onWarning).toHaveBeenCalledWith(
 			expect.objectContaining({
-				kind: 'index_predicate',
-				name: 'idx_users_active_email',
-				outcome: 'unavailable',
+				side: 'database',
+				index: 'idx "live"\nemail',
+				status: 'unavailable',
+				comparison: 'raw',
 			}),
-		);
+		]);
+		expect(onWarning.mock.calls.map(([warning]) => warning.message)).toEqual([
+			'Could not canonicalize the declared predicate of index "idx_users_active_email" on table "users" with PostgreSQL; falling back to raw comparison for this predicate. Reason: Partial-index predicates on expression-keyed indexes are not canonicalized.',
+			'Could not canonicalize the live predicate of index "idx ""live""\\nemail" on table "users" with PostgreSQL; falling back to raw comparison for this predicate. Reason: Partial-index predicates on expression-keyed indexes are not canonicalized.',
+		]);
 		expect(client.statements).not.toContainEqual(
 			expect.stringMatching(/^CREATE INDEX/u),
 		);
@@ -3999,6 +4035,8 @@ describe('canonicalizeExpressionSurfaces column defaults', () => {
 				kind: 'column_default',
 				name: 'state',
 				outcome: 'unavailable',
+				message:
+					'Could not canonicalize the default of column "state" on table "jobs" with PostgreSQL; falling back to verbatim raw comparison for this column. Reason: PostgreSQL default disappeared before paired deparse',
 				comparison: 'raw',
 			}),
 		]);
@@ -4171,9 +4209,11 @@ describe('canonicalizeExpressionSurfaces column defaults', () => {
 			await adapterForPool(new FakePgPool(new FakePgClient())).withScratchScope(
 				(scratch) => canonicalizeExpressionSurfaces(scratch, desired, database),
 			);
-			expect(warning).toHaveBeenCalledWith(
-				expect.stringContaining('Could not canonicalize one column default'),
-			);
+			expect(warning.mock.calls).toEqual([
+				[
+					'Warning: Could not canonicalize the default of column "state" on table "jobs" with PostgreSQL because it has no matching default on the opposite model side; comparison is unavailable for this column. Reason: the column is absent from the database',
+				],
+			]);
 			expect(consoleWarning).not.toHaveBeenCalled();
 		} finally {
 			resetLogger();
@@ -4216,7 +4256,8 @@ describe('canonicalizeExpressionSurfaces column defaults', () => {
 		expect(warnings).toEqual([
 			expect.objectContaining({
 				outcome: 'refused',
-				message: expect.not.stringContaining('falling back'),
+				message:
+					'Could not canonicalize the default of column "state" on table "jobs" with PostgreSQL; strict canonicalization refused raw comparison for this column. Reason: PostgreSQL default disappeared before paired deparse',
 			}),
 		]);
 	});
