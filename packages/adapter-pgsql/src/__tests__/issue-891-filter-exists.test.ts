@@ -89,7 +89,9 @@ describe('#891 relation predicates always use EXISTS', () => {
 				.distinctOn('author.name')
 				.dump(),
 		).toThrow(
-			'relation column "author"."name" has no emitted alias in this query',
+			new Error(
+				"Qualifier 'author' is not visible in this query. The query reads 'posts'.",
+			),
 		);
 		expect(
 			orm.select('posts').join('author').distinctOn('author.name').dump().sql,
@@ -102,7 +104,9 @@ describe('#891 relation predicates always use EXISTS', () => {
 		expect(() =>
 			orm.select('posts').where(exists('author')).orderBy('author.name').dump(),
 		).toThrow(
-			'relation column "author"."name" has no emitted alias in this query',
+			new Error(
+				"Qualifier 'author' is not visible in this query. The query reads 'posts'.",
+			),
 		);
 		expect(
 			orm.select('posts').join('author').orderBy('author.name').dump().sql,

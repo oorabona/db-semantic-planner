@@ -9,8 +9,7 @@
  */
 
 import type { Node } from '@pgsql/types';
-import { sqlColumnRefStar, sqlResTarget } from '../../ast-helpers.js';
-import { resolveVisibleRelationAlias } from '../../relation-alias.js';
+import { sqlResTarget } from '../../ast-helpers.js';
 import { queryLocal } from '../../sql-identifier.js';
 import type {
 	CompilerState,
@@ -18,10 +17,7 @@ import type {
 	ExpressionCompilerContext,
 	ExpressionHandler,
 } from '../types.js';
-import {
-	expressionQualifiedColumnRef,
-	expressionRelationBinding,
-} from '../types.js';
+import { expressionRelationColumnRef } from '../types.js';
 
 /**
  * Relation star handler
@@ -35,8 +31,8 @@ export const relationStarHandler: ExpressionHandler = {
 
 	compile(
 		decision: Decision,
-		_ctx: ExpressionCompilerContext,
-		state: CompilerState,
+		ctx: ExpressionCompilerContext,
+		_state: CompilerState,
 	): Node {
 		const relation = decision.relation ?? decision.expandRelation;
 
@@ -44,8 +40,7 @@ export const relationStarHandler: ExpressionHandler = {
 			throw new Error('Relation star handler requires relation name');
 		}
 
-		const alias = resolveVisibleRelationAlias(relation, '*', state.aliases);
-		return sqlColumnRefStar(expressionRelationBinding(alias, _ctx).qualifier);
+		return expressionRelationColumnRef(relation, '*', ctx);
 	},
 };
 
@@ -62,7 +57,7 @@ export const relationColumnHandler: ExpressionHandler = {
 	compile(
 		decision: Decision,
 		ctx: ExpressionCompilerContext,
-		state: CompilerState,
+		_state: CompilerState,
 	): Node {
 		const relation = decision.relation ?? decision.expandRelation;
 		const column = decision.column;
@@ -74,13 +69,7 @@ export const relationColumnHandler: ExpressionHandler = {
 			throw new Error('Relation column handler requires column name');
 		}
 
-		const alias = resolveVisibleRelationAlias(relation, column, state.aliases);
-
-		// Wildcard: relation.* should produce unquoted * (A_Star), not quoted "*"
-		if (column === '*')
-			return sqlColumnRefStar(expressionRelationBinding(alias, ctx).qualifier);
-
-		return expressionQualifiedColumnRef(column, alias, ctx);
+		return expressionRelationColumnRef(relation, column, ctx);
 	},
 };
 
@@ -101,7 +90,7 @@ export const relationColumnsHandler: ExpressionHandler = {
 	compile(
 		decision: Decision,
 		ctx: ExpressionCompilerContext,
-		state: CompilerState,
+		_state: CompilerState,
 	): Node {
 		const relation = decision.relation ?? decision.expandRelation;
 		const columns = decision.relationColumns ?? decision.columns;
@@ -113,17 +102,11 @@ export const relationColumnsHandler: ExpressionHandler = {
 			throw new Error('Relation columns handler requires columns array');
 		}
 
-		const alias = resolveVisibleRelationAlias(
-			relation,
-			columns[0]!,
-			state.aliases,
-		);
-
 		// Build the first column reference (handler must return a single node)
 		// For multiple columns, the compiler should call this handler multiple times
 		// or use a different approach
 		const column = columns[0]!;
-		const colRef = expressionQualifiedColumnRef(column, alias, ctx);
+		const colRef = expressionRelationColumnRef(relation, column, ctx);
 
 		// If there's an alias specified, wrap in ResTarget
 		const outputAlias = decision.alias;
@@ -148,7 +131,7 @@ export const relationAliasHandler: ExpressionHandler = {
 	compile(
 		decision: Decision,
 		ctx: ExpressionCompilerContext,
-		state: CompilerState,
+		_state: CompilerState,
 	): Node {
 		const relation = decision.relation ?? decision.expandRelation;
 		const column = decision.column;
@@ -161,12 +144,7 @@ export const relationAliasHandler: ExpressionHandler = {
 			throw new Error('Relation alias handler requires column name');
 		}
 
-		const tableAlias = resolveVisibleRelationAlias(
-			relation,
-			column,
-			state.aliases,
-		);
-		const colRef = expressionQualifiedColumnRef(column, tableAlias, ctx);
+		const colRef = expressionRelationColumnRef(relation, column, ctx);
 
 		// If no output alias, return just the column ref
 		if (!outputAlias) {
@@ -192,7 +170,7 @@ export const prefixedRelationColumnHandler: ExpressionHandler = {
 	compile(
 		decision: Decision,
 		ctx: ExpressionCompilerContext,
-		state: CompilerState,
+		_state: CompilerState,
 	): Node {
 		const relation = decision.relation ?? decision.expandRelation;
 		const column = decision.column;
@@ -206,12 +184,7 @@ export const prefixedRelationColumnHandler: ExpressionHandler = {
 			throw new Error('Prefixed relation column handler requires column name');
 		}
 
-		const tableAlias = resolveVisibleRelationAlias(
-			relation,
-			column,
-			state.aliases,
-		);
-		const colRef = expressionQualifiedColumnRef(column, tableAlias, ctx);
+		const colRef = expressionRelationColumnRef(relation, column, ctx);
 
 		// Create prefixed output alias: relation_column
 		const prefixedAlias = `${relation}_${column}`;

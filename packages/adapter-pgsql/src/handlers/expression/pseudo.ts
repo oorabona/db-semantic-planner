@@ -36,10 +36,7 @@ import type {
 	ExpressionCompilerContext,
 	ExpressionHandler,
 } from '../types.js';
-import {
-	expressionColumnIdentifier,
-	expressionRelationBinding,
-} from '../types.js';
+import { emittedRange, expressionColumnIdentifier } from '../types.js';
 
 // ============================================================================
 // Helper: Build Recursive CTE
@@ -55,16 +52,7 @@ function emittedQualifier(
 	ctx: ExpressionCompilerContext,
 	qualifier: string,
 ): SqlIdentifier {
-	const binding = expressionRelationBinding(qualifier, ctx);
-	if (binding.kind !== 'declared-table') return binding.qualifier;
-	return resolveDeclaredIdentifier(
-		ctx.declaredNames,
-		ctx.dbCasing ?? 'preserve',
-		{
-			kind: 'table',
-			table: binding.logicalTable!,
-		},
-	);
+	return emittedRange(qualifier, ctx).qualifier;
 }
 
 function emittedQualifierColumn(
@@ -74,7 +62,7 @@ function emittedQualifierColumn(
 ): SqlIdentifier {
 	return expressionColumnIdentifier(
 		column,
-		expressionRelationBinding(qualifier, ctx),
+		emittedRange(qualifier, ctx),
 		ctx.declaredNames,
 	);
 }

@@ -256,7 +256,9 @@ describe('a relation name reads the rows of its own foreign key', () => {
 		expect(await read('owner')).toMatchObject([{ id: 1 }]);
 		expect(await read('reviewer')).toMatchObject([{ id: 2 }]);
 		await expect(read('owner', 'reviewer')).rejects.toThrow(
-			"matches several includes: 'owner.department', 'reviewer.department'",
+			new Error(
+				"WHERE qualifier 'department' is joined by several includes. Write the path of one: 'owner.department', 'reviewer.department'. Their aliases are 'department', 'department_1'.",
+			),
 		);
 	});
 

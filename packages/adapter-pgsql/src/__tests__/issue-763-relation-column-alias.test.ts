@@ -98,6 +98,8 @@ function e2eOrm() {
 	return createOrm({ model: e2eBlogSchema.model, adapter });
 }
 
+const invisibleAuthor =
+	"Qualifier 'author' is not visible in this query. The query reads 'posts'.";
 const missingAlias =
 	'relation column "author"."name" has no emitted alias in this query';
 
@@ -320,20 +322,20 @@ describe('issue 763: relation qualifiers require an emitted SQL alias', () => {
 
 	it('refuses dotted GROUP BY and DISTINCT ON relation qualifiers with no join', () => {
 		expect(() => orm().select('posts').groupBy(['author.name']).dump()).toThrow(
-			missingAlias,
+			new Error(invisibleAuthor),
 		);
 		expect(() =>
 			orm().select('posts').distinctOn('author.name').dump(),
-		).toThrow(missingAlias);
+		).toThrow(new Error(invisibleAuthor));
 	});
 
 	it('refuses qualified GROUP BY and DISTINCT ON when an include emits no outer alias', () => {
 		expect(() =>
 			orm().select('posts').include('author').groupBy(['author.name']).dump(),
-		).toThrow(missingAlias);
+		).toThrow(new Error(invisibleAuthor));
 		expect(() =>
 			orm().select('posts').include('author').distinctOn('author.name').dump(),
-		).toThrow(missingAlias);
+		).toThrow(new Error(invisibleAuthor));
 	});
 
 	it('refuses grouped join includes even with a via alias', () => {

@@ -43,17 +43,18 @@ import type { CompilerContext, Decision } from '../handlers/types.js';
 import { createCompilerState } from '../handlers/types.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 import { queryLocal } from '../sql-identifier.js';
+import { withRootRange } from './helpers/test-context.js';
 
 // ============================================================================
 // Helpers
 // ============================================================================
 
 function makeCtx(overrides: Partial<CompilerContext> = {}): CompilerContext {
-	return {
+	return withRootRange({
 		rootTable: 'orders',
 		maxRecursiveDepth: 100,
 		...overrides,
-	} as CompilerContext;
+	}) as CompilerContext;
 }
 
 /** Build a pre-compiled filterWhere node: "status" = $1 */

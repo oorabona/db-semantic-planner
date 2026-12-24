@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { withRootRange } from '../../__tests__/helpers/test-context.js';
 import { includeHandlerFixture } from '../../__tests__/include-handler-fixture.js';
 import { identityNaming } from '../../naming-plugin.js';
 import type { CompilerContext, Decision } from '../types.js';
@@ -14,14 +15,14 @@ import { createCompilerState } from '../types.js';
 import { jsonAggIncludeHandler } from './json-agg.js';
 
 function makeCtx(overrides: Partial<CompilerContext> = {}): CompilerContext {
-	return {
+	return withRootRange({
 		naming: identityNaming,
 		rootTable: 'users',
 		maxRecursiveDepth: 100,
 		defaultPkColumnName: 'id',
 		deriveFkColumnName: (tableName: string) => `${tableName}_id`,
 		...overrides,
-	} as CompilerContext;
+	}) as CompilerContext;
 }
 
 // ============================================================================

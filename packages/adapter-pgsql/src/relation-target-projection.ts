@@ -8,7 +8,7 @@ import {
 	type RelationBindingOutput,
 	relationBinding,
 	requirePendingOutputName,
-	tableBindingFor,
+	sourceBindingFor,
 } from './binding-registry.js';
 import { isKnownNativeArrayType } from './column-array-null-guard.js';
 import {
@@ -28,9 +28,6 @@ export type RelationTargetProjectionRegistry = ReadonlyMap<
 	ProjectionEnvelope
 >;
 
-/** A query-scope binding from an emitted SQL alias to the relation it exposes. */
-export type AliasColumnAuthority = ReadonlyMap<string, ResolvedRelationTarget>;
-
 /** A column name after deciding whether it is logical input or emitted output. */
 export type ResolvedColumnReference = {
 	readonly requestedName: SqlIdentifier;
@@ -40,7 +37,6 @@ export type ResolvedColumnReference = {
 export type ResolvedRelationTarget = {
 	readonly target: SqlIdentifier;
 	readonly cteName?: SqlIdentifier;
-	readonly logicalTable?: string;
 	readonly outputs?: ReadonlyMap<string, RelationBindingOutput>;
 	readonly openOutputs?: true;
 	readonly openPhysicalRow?: true;
@@ -62,7 +58,8 @@ export type RelationTargetProjectionContext = {
 		| undefined;
 };
 
-function legacyScope(
+/** The scope of a context, built from its registries when it carries none. */
+export function contextScope(
 	ctx: RelationTargetProjectionContext,
 ): QueryScope | undefined {
 	if (ctx.scope !== undefined) return ctx.scope;
@@ -132,7 +129,6 @@ export function queryScopeForBindingProjections(
 	pendingNames?: ReadonlyMap<string, ReadonlySet<string>>,
 ): QueryScope | undefined {
 	if (bindingNames === undefined) return undefined;
-	const earlier = new Map<string, RelationBindingOutput>();
 	return queryScope(
 		[...bindingNames].map((name) => {
 			const qualifier = queryLocal(name);
@@ -155,23 +151,8 @@ export function queryScopeForBindingProjections(
 					? new Map<SqlIdentifier, RelationBindingOutput>(
 							[...envelope.projection.outputs.values()].map((output, index) => {
 								const target = alignedTargets?.[index]?.ResTarget?.val;
-								const fields = (
-									target as
-										| {
-												ColumnRef?: {
-													fields?: { String?: { sval?: string } }[];
-												};
-										  }
-										| undefined
-								)?.ColumnRef?.fields?.map((field) => field.String?.sval);
-								const inherited =
-									fields?.length === 2 && fields[0] && fields[1]
-										? earlier.get(`${fields[0]}.${fields[1]}`)?.nativeArrayType
-										: undefined;
 								const nativeArrayType =
-									output.nativeArrayType ??
-									castNativeArrayType(target) ??
-									inherited;
+									output.nativeArrayType ?? castNativeArrayType(target);
 								return [
 									queryLocal(output.outputKey),
 									{
@@ -186,9 +167,6 @@ export function queryScopeForBindingProjections(
 							}),
 						)
 					: undefined;
-			if (outputs)
-				for (const [key, output] of outputs)
-					earlier.set(`${name}.${identifierText(key)}`, output);
 			return relationBinding({
 				qualifier,
 				kind: 'cte-bind',
@@ -229,29 +207,16 @@ export function emittedColumnReference(
 	return { requestedName: emittedName, emittedName };
 }
 
-export function bindAliasAuthority(
-	authorities: AliasColumnAuthority | undefined,
-	alias: SqlIdentifier,
-	target: ResolvedRelationTarget,
-): AliasColumnAuthority {
-	const next = new Map(authorities);
-	next.set(alias, target);
-	return next;
-}
-
 /** The sole resolver for relation-target column authority. */
 export function resolveRelationTarget(
 	target: SqlIdentifier,
 	ctx: RelationTargetProjectionContext,
 ): ResolvedRelationTarget {
-	const binding = tableBindingFor(legacyScope(ctx), target);
+	const binding = sourceBindingFor(contextScope(ctx), target);
 	if (binding === undefined) return { target };
 	return {
 		target,
 		...(binding.kind === 'cte-bind' && { cteName: binding.qualifier }),
-		...(binding.logicalTable !== undefined && {
-			logicalTable: binding.logicalTable,
-		}),
 		...(binding.outputs !== undefined && {
 			outputs: new Map(
 				[...binding.outputs].map(([label, output]) => [
