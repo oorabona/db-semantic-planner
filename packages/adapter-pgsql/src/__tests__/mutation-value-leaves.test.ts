@@ -2073,7 +2073,6 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		const db = createOrm({
 			schema: typed,
 			adapter: createPgCompileOnlyAdapter({ model: typed.model }),
-			suppressDxWarnings: true,
 		});
 		const dump = (column: string, type: string, cell: unknown = 'x') =>
 			db
