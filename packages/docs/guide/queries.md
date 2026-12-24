@@ -178,8 +178,9 @@ orm.select('employees').where(exists('department', { where: eq('name', ref('code
 | in the `on` of a join | the row of the first table | the joined row |
 
 A condition inside the right side, in a `caseWhen()` or a subquery, does not see the row that the path on the left
-reached either: `orm.tables.employees.department.name` opens a department of its own there, or reads the joined one
-after `.join('department')`. To test one related row on both sides, write the condition in `exists()`.
+reached either: `orm.tables.employees.department.name` opens a department of its own there. After
+`.join('department')`, it reads the joined row in a `caseWhen()`; in a subquery, `outerRef('department.name')` does. To
+test one related row on both sides, write the condition in `exists()`.
 
 The `where` of a query does not see an included relation by name: `ref('profile.id')` needs `.join('profile')` there.
 Inside a body, `outerRef('profile.id')` reads a relation included with a join.
