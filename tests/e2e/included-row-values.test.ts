@@ -134,9 +134,19 @@ const TYPES = {
 	bigs: [
 		'bigint[]',
 		{ type: 'string', dbType: 'bigint[]' },
-		`'{${WIDE},NULL}'`,
-		[`${WIDE}`, null],
+		`'{${WIDE},NULL,-7}'`,
+		[WIDE, null, -7n],
 	],
+	bigs_grid: [
+		'bigint[]',
+		{ type: 'bigint', dbType: 'int8[]' },
+		`'[0:1][2:3]={{1,2},{3,NULL}}'`,
+		[
+			[1n, 2n],
+			[3n, null],
+		],
+	],
+	bigs_empty: ['bigint[]', { type: 'bigint', dbType: 'int8[]' }, `'{}'`, []],
 	amounts: [
 		'numeric[]',
 		{ type: 'decimal', dbType: 'numeric[]' },
@@ -330,6 +340,11 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 		const rows = await orm.select('leaves').orderBy('id').all();
 		check(rows[0], rows[1]);
 		expect(rows[0].doc).toEqual({ ...VALUES, ...documents }.doc);
+		const page = await orm
+			.select('leaves')
+			.orderBy('id')
+			.cursorPaginate({ limit: 2 });
+		check(page.data[0], page.data[1]);
 	});
 
 	it('reads the same values with a bound filter', async () => {
