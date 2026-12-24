@@ -720,13 +720,21 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			const safeMaxDepth = Math.min(rawMaxDepth, MAX_RECURSION_DEPTH);
 
 			// Find the self-referential relation that matches the parent direction
-			const selfRefRelation = findSelfRefRelation(model, table, 'ancestors');
-			if (!selfRefRelation) {
+			const selfRef = findSelfRefRelation(
+				model,
+				table,
+				'ancestors',
+				options.parentId,
+			);
+			if (!selfRef) {
 				throw new InvalidOperationError(
 					'listAncestors',
-					'Table has no self-referential belongsTo/hasOne relation for ancestor traversal',
+					'Table has no single-column self-referential belongsTo/hasOne relation for ancestor traversal',
 				);
 			}
+			if ('refusal' in selfRef)
+				throw new InvalidOperationError('listAncestors', selfRef.refusal);
+			const selfRefRelation = selfRef.relation;
 
 			const nodeIdCol = options.nodeId ?? 'id';
 
@@ -795,13 +803,21 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			const safeMaxDepth = Math.min(rawMaxDepth, MAX_RECURSION_DEPTH);
 
 			// Find the self-referential relation that matches the children direction
-			const selfRefRelation = findSelfRefRelation(model, table, 'descendants');
-			if (!selfRefRelation) {
+			const selfRef = findSelfRefRelation(
+				model,
+				table,
+				'descendants',
+				options.parentId,
+			);
+			if (!selfRef) {
 				throw new InvalidOperationError(
 					'listDescendants',
-					'Table has no self-referential hasMany relation for descendant traversal',
+					'Table has no single-column self-referential hasMany relation for descendant traversal',
 				);
 			}
+			if ('refusal' in selfRef)
+				throw new InvalidOperationError('listDescendants', selfRef.refusal);
+			const selfRefRelation = selfRef.relation;
 
 			const nodeIdCol = options.nodeId ?? 'id';
 
