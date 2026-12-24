@@ -215,12 +215,15 @@ Every item follows the [argument rule](#argument-rule), as in `fn()` and `op()`.
 
 ```typescript
 // doctest: skip — pseudo-code with placeholders (replace `(...)` with concrete arguments to make runnable)
-import { fn, star, cast, eq } from '@dbsp/core';
+import { count, cast, eq } from '@dbsp/core';
 
-fn('count', star())                     // → count(*)
-fn('count', star()).filter(eq(...))     // → count(*) FILTER (WHERE ...)
-cast(fn('count', star()), 'int')        // → CAST(count(*) AS int)
+count()                     // → count(*)
+count().filter(eq(...))     // → count(*) FILTER (WHERE ...)
+cast(count(), 'int')        // → CAST(count(*) AS int)
 ```
+
+`count()` is typed `bigint`; `fn('count', star())` gives the same SQL, typed `unknown`. See
+[Aggregates as expressions](./queries#aggregates-as-expressions).
 
 ## ExpressionRef Chaining
 
@@ -246,11 +249,11 @@ its own `js` keeps that reading wherever it is selected as is.
 `.as(alias, { js })` chooses another type for one output:
 
 ```typescript
-import { exprRef, fn, op, param, star } from '@dbsp/core';
+import { count, exprRef, fn, op, param } from '@dbsp/core';
 
 const totals = orm.select('posts')
   .columns([
-    fn('count', star()).as('postCount', { js: 'number' }),
+    count().as('postCount', { js: 'number' }),
     fn('sum', op('*', exprRef('id'), param(2))).as('total', { js: 'string' }),
   ])
   .dump();

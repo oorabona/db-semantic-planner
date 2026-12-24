@@ -484,7 +484,7 @@ default filter, and its columns are the CTE's: a column the CTE does not project
 
 In a SELECT's WHERE, a qualified field starts at a visible range when its first segment names the root table or alias, or a manual join alias. Middle segments traverse declared relations and the last segment names the column. Otherwise the whole dotted path starts at the root as a relation path. For example, `.join('caller').where(eq('caller.name', 'Ada'))` filters the joined `caller` range directly; `caller.posts.title` traverses `posts` from that range. Unqualified fields inside a relation predicate bind to its target.
 
-The same rule applies to CASE WHEN and aggregate FILTER conditions, with or without default filters: `fn('count', star()).filter(eq('posts.title', 'x'))` compiles to the `EXISTS` the WHERE produces.
+The same rule applies to CASE WHEN and aggregate FILTER conditions, with or without default filters: `count().filter(eq('posts.title', 'x'))` compiles to the `EXISTS` the WHERE produces.
 
 HAVING follows the same rule. In HAVING, CASE WHEN and aggregate FILTER, a bare column inside an expression operand binds the root range, as in WHERE: `fn('length', exprRef('name'))` compiles to `length(posts.name)`.
 

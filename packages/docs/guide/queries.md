@@ -433,16 +433,16 @@ declared column of that type:
 `js` beside its alias, to `'bigint'`, `'number'` or `'string'`:
 
 ```typescript
-import { exprRef, fn, star } from '@dbsp/core';
+import { avg, count } from '@dbsp/core';
 
 const { sql } = orm.select('posts')
   .columns([
-    fn('count', star()).as('total'),
-    fn('count', star()).as('postCount', { js: 'number' }),
-    fn('avg', exprRef('id')).as('meanId', { js: 'string' }),
+    count().as('total'),
+    count().as('postCount', { js: 'number' }),
+    avg('id').as('meanId', { js: 'string' }),
   ])
   .dump();
-expect(sql).toBe('SELECT count(*) AS total, count(*) AS "postCount", avg(id) AS "meanId" FROM posts');
+expect(sql).toBe('SELECT count(*) AS total, count(*) AS "postCount", avg(posts.id) AS "meanId" FROM posts');
 ```
 
 The option changes no SQL. In the row type, an `fn()` entry stays `unknown`, with or without `js`, because dbsp does
