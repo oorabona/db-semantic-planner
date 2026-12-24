@@ -1,5 +1,6 @@
 import {
 	canonicalJsonDigest,
+	outcomeClaimId,
 	type ValidatedManagedStepManifest,
 	validateNormalizedManagedStepManifest,
 } from '@dbsp/core/internal';
@@ -2091,91 +2092,7 @@ describe('generator execution fixture shim', () => {
 			return sessions;
 		}
 
-		it('keeps a matching member and executes the next one', async () => {
-			const executor = atomicExecutor();
-			const sessions = madeBy('atomic:0', executor);
-			readGeneratedPostconditionMock.mockResolvedValue(undefined);
-			executePgAdmittedOperation.mockResolvedValue({
-				kind: 'executed-outcome-claim',
-			});
-
-			const steps = [replayStep('atomic:0', 0), replayStep('atomic:1', 1)];
-			await expect(
-				executeGeneratorPlan(atomicInput(executor, steps)),
-			).resolves.toEqual({ outcome: 'completed' });
-			expect(
-				executePgAdmittedOperation.mock.calls.map(
-					([, input]) => input.operation.request.plan.plannedClaimKey,
-				),
-			).toEqual(['atomic:1:root']);
-			expect(sessions).toHaveLength(1);
-			const [first] = steps;
-			expect(readGeneratedPostconditionMock.mock.calls).toEqual([
-				[{ pinnedOn: sessions[0] }, first, first!.address],
-			]);
-			expect(executor.query.mock.calls.map(([sql]) => sql)).toContain('COMMIT');
-		});
-
-		it('refuses a member that differs and rolls back the member before it', async () => {
-			const executor = atomicExecutor();
-			madeBy('atomic:1', executor);
-			const mismatch = new Error('index definition differs');
-			replayReads.divergent.add(mismatch);
-			readGeneratedPostconditionMock.mockRejectedValue(mismatch);
-			executePgAdmittedOperation.mockResolvedValue({
-				kind: 'executed-outcome-claim',
-			});
-
-			const result = await executeGeneratorPlan(
-				atomicInput(executor, [
-					replayStep('atomic:0', 0),
-					replayStep('atomic:1', 1),
-				]),
-			);
-			expect(result).toEqual(
-				expect.objectContaining({
-					outcome: 'execution-failed',
-					detail: expect.stringMatching(
-						/^creation claim \S+ refuses occupied live address atomic:1$/,
-					),
-				}),
-			);
-			expect(executePgAdmittedOperation).toHaveBeenCalledTimes(1);
-			const statements = executor.query.mock.calls.map(([sql]) => sql);
-			expect(statements).toContain('ROLLBACK');
-			expect(statements).not.toContain('COMMIT');
-		});
-
-		it('reports a failed proof read as it is and rolls back the member before it', async () => {
-			const executor = atomicExecutor();
-			madeBy('atomic:1', executor);
-			executePgAdmittedOperation.mockResolvedValue({
-				kind: 'executed-outcome-claim',
-			});
-			readGeneratedPostconditionMock.mockRejectedValue(
-				new Error('terminating connection due to administrator command'),
-			);
-
-			await expect(
-				executeGeneratorPlan(
-					atomicInput(executor, [
-						replayStep('atomic:0', 0),
-						replayStep('atomic:1', 1),
-					]),
-				),
-			).resolves.toEqual(
-				expect.objectContaining({
-					outcome: 'execution-failed',
-					detail: 'terminating connection due to administrator command',
-				}),
-			);
-			expect(executePgAdmittedOperation).toHaveBeenCalledTimes(1);
-			const statements = executor.query.mock.calls.map(([sql]) => sql);
-			expect(statements).toContain('ROLLBACK');
-			expect(statements).not.toContain('COMMIT');
-		});
-
-		/** A pool distinct from the connection it lends, outside any atomic group. */
+		/** A pool distinct from the connection it lends. */
 		function lendingPool() {
 			const client = atomicExecutor();
 			const pool = {
@@ -2189,44 +2106,192 @@ describe('generator execution fixture shim', () => {
 			return { client, pool };
 		}
 
+		/** Run inputs that keep the execution id the claims of the run are bound to. */
 		function planInput(
 			pool: ReturnType<typeof lendingPool>['pool'],
 			steps: readonly NormalizedManagedStep[],
+			atomic = false,
 		) {
+			const attempt: { executionId?: string } = {};
 			return {
-				pool: pool as never,
-				run: {} as never,
-				plan: { steps },
-				planDigest: 'replay-plan',
-				schema: 'tenant',
-				runId: 'replay-run',
-				recordAttempt: async () => undefined,
+				attempt,
+				input: {
+					pool: pool as never,
+					run: {} as never,
+					plan: { steps },
+					planDigest: 'replay-plan',
+					schema: 'tenant',
+					runId: 'replay-run',
+					recordAttempt: async (executionId: string) => {
+						attempt.executionId = executionId;
+					},
+					...(atomic
+						? { atomicCreationGroup: steps.map((step) => step.stepKey) }
+						: {}),
+				},
 			};
 		}
+
+		/** The refusal of `step`, at the address its proof was given. */
+		function refusal(
+			executionId: string | undefined,
+			step: NormalizedManagedStep,
+		): string {
+			const proof = readGeneratedPostconditionMock.mock.calls.find(
+				([, proved]) =>
+					(proved as NormalizedManagedStep).stepKey === step.stepKey,
+			);
+			const address = proof?.[2] as LedgerAddress;
+			const claim = outcomeClaimId(
+				executionId as string,
+				step.plannedClaimKeys[0] as string,
+				address,
+			);
+			return `creation claim ${claim} refuses occupied live address ${address.name}`;
+		}
+
+		/** The proof of `failing` rejects with `error`; the proof of any other step matches. */
+		function proofFails(failing: NormalizedManagedStep, error: Error) {
+			readGeneratedPostconditionMock.mockImplementation(
+				async (_session: unknown, step: NormalizedManagedStep) => {
+					if (step.stepKey === failing.stepKey) throw error;
+					return undefined;
+				},
+			);
+		}
+
+		function admitted() {
+			return executePgAdmittedOperation.mock.calls.map(([, input]) => ({
+				claim: input.operation.request.plan.plannedClaimKey,
+				transactionOpen: input.operation.request.transactionOpen,
+			}));
+		}
+
+		it('keeps a matching member and executes the next one', async () => {
+			const { client, pool } = lendingPool();
+			const sessions = madeBy('atomic:0', client);
+			readGeneratedPostconditionMock.mockResolvedValue(undefined);
+			executePgAdmittedOperation.mockResolvedValue({
+				kind: 'executed-outcome-claim',
+			});
+			const steps = [replayStep('atomic:0', 0), replayStep('atomic:1', 1)];
+
+			await expect(
+				executeGeneratorPlan(planInput(pool, steps, true).input),
+			).resolves.toEqual({ outcome: 'completed' });
+			expect(admitted()).toEqual([
+				{ claim: 'atomic:1:root', transactionOpen: true },
+			]);
+			expect(sessions).toEqual([client]);
+			expect(readGeneratedPostconditionMock.mock.calls).toEqual([
+				[{ pinnedOn: client }, steps[0], steps[0]?.address],
+			]);
+			expect(client.query.mock.calls.map(([sql]) => sql)).toContain('COMMIT');
+		});
+
+		it('refuses a member that differs and rolls back the member before it', async () => {
+			const { client, pool } = lendingPool();
+			madeBy('atomic:1', client);
+			const steps = [replayStep('atomic:0', 0), replayStep('atomic:1', 1)];
+			const mismatch = new Error('index definition differs');
+			replayReads.divergent.add(mismatch);
+			proofFails(steps[1] as NormalizedManagedStep, mismatch);
+			executePgAdmittedOperation.mockResolvedValue({
+				kind: 'executed-outcome-claim',
+			});
+			const { attempt, input } = planInput(pool, steps, true);
+
+			const result = await executeGeneratorPlan(input);
+			expect(result).toEqual({
+				outcome: 'execution-failed',
+				detail: refusal(attempt.executionId, steps[1] as NormalizedManagedStep),
+			});
+			expect(admitted()).toEqual([
+				{ claim: 'atomic:0:root', transactionOpen: true },
+			]);
+			expect(readGeneratedPostconditionMock.mock.calls).toEqual([
+				[{ pinnedOn: client }, steps[1], steps[1]?.address],
+			]);
+			const statements = client.query.mock.calls.map(([sql]) => sql);
+			expect(statements).toContain('ROLLBACK');
+			expect(statements).not.toContain('COMMIT');
+		});
+
+		it('reports a failed proof read as it is and rolls back the member before it', async () => {
+			const { client, pool } = lendingPool();
+			madeBy('atomic:1', client);
+			const steps = [replayStep('atomic:0', 0), replayStep('atomic:1', 1)];
+			proofFails(
+				steps[1] as NormalizedManagedStep,
+				new Error('canceling statement due to lock timeout'),
+			);
+			executePgAdmittedOperation.mockResolvedValue({
+				kind: 'executed-outcome-claim',
+			});
+
+			await expect(
+				executeGeneratorPlan(planInput(pool, steps, true).input),
+			).resolves.toEqual({
+				outcome: 'execution-failed',
+				detail: 'canceling statement due to lock timeout',
+			});
+			expect(admitted()).toEqual([
+				{ claim: 'atomic:0:root', transactionOpen: true },
+			]);
+			const statements = client.query.mock.calls.map(([sql]) => sql);
+			expect(statements).not.toContain('COMMIT');
+			const rollback = statements.indexOf('ROLLBACK');
+			expect(rollback).toBeGreaterThan(-1);
+			const [admission] = executePgAdmittedOperation.mock.invocationCallOrder;
+			const [proof] = readGeneratedPostconditionMock.mock.invocationCallOrder;
+			expect(admission).toBeLessThan(proof as number);
+			expect(proof).toBeLessThan(
+				client.query.mock.invocationCallOrder[rollback] as number,
+			);
+		});
 
 		it('reports the matching step and refuses the divergent one without admitting either', async () => {
 			const { client, pool } = lendingPool();
 			const sessions = madeBy(['plan:0', 'plan:1'], client);
+			const steps = [replayStep('plan:0', 0), replayStep('plan:1', 1)];
 			const mismatch = new Error('index definition differs');
 			replayReads.divergent.add(mismatch);
-			readGeneratedPostconditionMock
-				.mockResolvedValueOnce(undefined)
-				.mockRejectedValueOnce(mismatch);
+			proofFails(steps[1] as NormalizedManagedStep, mismatch);
+			const { attempt, input } = planInput(pool, steps);
 
-			const result = await executeGeneratorPlan(
-				planInput(pool, [replayStep('plan:0', 0), replayStep('plan:1', 1)]),
-			);
-			expect(result).toEqual(
-				expect.objectContaining({
-					outcome: 'partially-applied',
-					completedStepKeys: ['plan:0'],
-					detail: expect.stringMatching(
-						/^creation claim \S+ refuses occupied live address plan:1$/,
-					),
-				}),
-			);
+			const result = await executeGeneratorPlan(input);
+			expect(result).toEqual({
+				outcome: 'partially-applied',
+				detail: refusal(attempt.executionId, steps[1] as NormalizedManagedStep),
+				completedStepKeys: ['plan:0'],
+				notStartedStepKeys: ['plan:1'],
+			});
 			expect(executePgAdmittedOperation).not.toHaveBeenCalled();
 			expect(sessions).toEqual([client, client]);
+			expect(readGeneratedPostconditionMock.mock.calls).toEqual([
+				[{ pinnedOn: client }, steps[0], steps[0]?.address],
+				[{ pinnedOn: client }, steps[1], steps[1]?.address],
+			]);
+		});
+
+		it('keeps the matching step when the proof of the next one fails', async () => {
+			const { client, pool } = lendingPool();
+			madeBy(['plan:0', 'plan:1'], client);
+			const steps = [replayStep('plan:0', 0), replayStep('plan:1', 1)];
+			proofFails(
+				steps[1] as NormalizedManagedStep,
+				new Error('canceling statement due to lock timeout'),
+			);
+
+			await expect(
+				executeGeneratorPlan(planInput(pool, steps).input),
+			).resolves.toEqual({
+				outcome: 'partially-applied',
+				detail: 'canceling statement due to lock timeout',
+				completedStepKeys: ['plan:0'],
+				notStartedStepKeys: ['plan:1'],
+			});
+			expect(executePgAdmittedOperation).not.toHaveBeenCalled();
 		});
 
 		it('reports a failed proof read as it is outside an atomic group', async () => {
@@ -2237,7 +2302,7 @@ describe('generator execution fixture shim', () => {
 			);
 
 			await expect(
-				executeGeneratorPlan(planInput(pool, [replayStep('plan:0', 0)])),
+				executeGeneratorPlan(planInput(pool, [replayStep('plan:0', 0)]).input),
 			).resolves.toEqual({
 				outcome: 'execution-failed',
 				detail: 'canceling statement due to lock timeout',
