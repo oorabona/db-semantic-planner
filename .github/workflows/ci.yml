@@ -85,39 +85,22 @@ jobs:
         working-directory: packages/gui/src-tauri
         run: cargo check --locked
 
-  compile-cache-verification:
+  # The E2E files run one after another inside a job, and converge.test.ts
+  # alone takes as long as half of the others: on main on 2026-12-24 it took
+  # 493 s of 1178 s. It runs on its own, and Vitest splits the other files in
+  # two. The cache shards below run the same three.
+  e2e-shard:
+    name: e2e shard (${{ matrix.shard.name }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - { name: converge, args: tests/e2e/converge.test.ts }
+          - { name: rest1, args: --exclude tests/e2e/converge.test.ts --shard=1/2 }
+          - { name: rest2, args: --exclude tests/e2e/converge.test.ts --shard=2/2 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          # The lowest major the packages support; the other jobs use .nvmrc. This
-          # job runs every unit and E2E suite again, so it also proves this one.
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm -C packages/types build
-      - run: pnpm -C packages/nql build
-      - run: pnpm -C packages/core build
-      - run: pnpm -C packages/adapter-pgsql build
-      - name: Compare compiled read hits with fresh PostgreSQL statements
-        env:
-          TESTCONTAINERS_RYUK_DISABLED: 'true'
-        run: |
-          export DBSP_COMPILE_CACHE_RECEIPTS="$(mktemp -d)"
-          pnpm test
-          node scripts/check-compile-cache-receipts.mjs "$DBSP_COMPILE_CACHE_RECEIPTS"
-
-  e2e:
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # A pull request is tested as a merge commit: its first parent is the
-          # commit of main whose coverage baseline applies.
-          fetch-depth: 2
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -130,14 +113,58 @@ jobs:
       - run: pnpm -C packages/adapter-pgsql build
       - name: Run E2E tests
         run: >-
-          pnpm test:e2e --coverage --coverage.provider=custom
+          pnpm test:e2e ${{ matrix.shard.args }} --coverage --coverage.provider=custom
           --coverage.customProviderModule="$PWD/scripts/coverage-provider.mjs"
         env:
           TESTCONTAINERS_RYUK_DISABLED: "true"
+          DBSP_COVERAGE_RUN: e2e-${{ matrix.shard.name }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-e2e-${{ matrix.shard.name }}
+          path: coverage/profiles
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # `e2e` is a required check, and GitHub counts a skipped required job as
+  # passed. This job therefore always runs, and fails unless every job it needs
+  # passed.
+  e2e:
+    needs: [test, e2e-shard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every job this one needs to have passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A pull request is tested as a merge commit: its first parent is the
+          # commit of main whose coverage baseline applies.
+          fetch-depth: 2
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # The merge reads the shipped sources from the source maps of the builds.
+      - run: pnpm -C packages/types build
+      - run: pnpm -C packages/nql build
+      - run: pnpm -C packages/core build
+      - run: pnpm -C packages/adapter-pgsql build
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: coverage-unit
           path: coverage/profiles
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-e2e-*
+          path: coverage/profiles
+          merge-multiple: true
       - name: Merge the unit and E2E profiles
         run: node scripts/coverage-merge.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -153,3 +180,92 @@ jobs:
         run: node scripts/coverage-ratchet.mjs "$BASE"
         env:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'HEAD' }}
+
+  # The compile cache check runs every unit and E2E suite again with each cache
+  # hit compared with a fresh statement, on the lowest Node major the packages
+  # support; the other jobs use .nvmrc. The unit suites and the E2E shards run
+  # apart, and the last job checks their receipts together.
+  compile-cache-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -C packages/types build
+      - run: pnpm -C packages/nql build
+      - run: pnpm -C packages/core build
+      - run: pnpm -C packages/adapter-pgsql build
+      - name: Run the unit suites with cache verification
+        run: |
+          export DBSP_COMPILE_CACHE_RECEIPTS="$RUNNER_TEMP/receipts"
+          mkdir "$DBSP_COMPILE_CACHE_RECEIPTS"
+          pnpm test:unit
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compile-cache-receipts-unit
+          path: ${{ runner.temp }}/receipts
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  compile-cache-e2e:
+    name: compile-cache-e2e (${{ matrix.shard.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The shards of `e2e-shard`.
+        shard:
+          - { name: converge, args: tests/e2e/converge.test.ts }
+          - { name: rest1, args: --exclude tests/e2e/converge.test.ts --shard=1/2 }
+          - { name: rest2, args: --exclude tests/e2e/converge.test.ts --shard=2/2 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -C packages/types build
+      - run: pnpm -C packages/nql build
+      - run: pnpm -C packages/core build
+      - run: pnpm -C packages/adapter-pgsql build
+      - name: Run the E2E tests with cache verification
+        env:
+          TESTCONTAINERS_RYUK_DISABLED: 'true'
+        run: |
+          export DBSP_COMPILE_CACHE_RECEIPTS="$RUNNER_TEMP/receipts"
+          mkdir "$DBSP_COMPILE_CACHE_RECEIPTS"
+          pnpm test:e2e ${{ matrix.shard.args }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compile-cache-receipts-e2e-${{ matrix.shard.name }}
+          path: ${{ runner.temp }}/receipts
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  compile-cache-verification:
+    needs: [compile-cache-unit, compile-cache-e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every job this one needs to have passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: compile-cache-receipts-*
+          path: ${{ runner.temp }}/receipts
+          merge-multiple: true
+      - name: Compare compiled read hits with fresh PostgreSQL statements
+        run: node scripts/check-compile-cache-receipts.mjs "$RUNNER_TEMP/receipts"

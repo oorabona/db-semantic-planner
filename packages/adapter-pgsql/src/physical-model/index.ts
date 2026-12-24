@@ -634,10 +634,15 @@ export function createPgPhysicalModel(
 				columns: Object.freeze(columnsForFk),
 				references: Object.freeze({
 					...cloneRecord(foreignKey.references),
-					table:
-						tableNames.get(foreignKey.references.table) ??
-						name(foreignKey.references.table),
-					columns: Object.freeze(foreignKey.references.columns.map(name)),
+					// A target with its schema is outside the model: its names are the database's.
+					...(foreignKey.references.schema === undefined
+						? {
+								table:
+									tableNames.get(foreignKey.references.table) ??
+									name(foreignKey.references.table),
+								columns: Object.freeze(foreignKey.references.columns.map(name)),
+							}
+						: {}),
 				}),
 				...(foreignKey.onDeleteColumns === undefined
 					? {}
