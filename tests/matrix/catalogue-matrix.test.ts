@@ -11,7 +11,7 @@ import {
 	verifyGeneratedTablePostcondition,
 	withGeneratedPostconditionSession,
 } from '@dbsp/adapter-pgsql';
-import { schema as defineSchema } from '@dbsp/core';
+import { schema as defineSchema, ModelIRImpl } from '@dbsp/core';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -583,6 +583,50 @@ matrixDescribe(matrixSuiteName, () => {
 			]);
 		},
 	);
+	for (const [owner, constraint, dropped] of [
+		['primary key', 'PRIMARY KEY', []],
+		['UNIQUE constraint', 'UNIQUE', ['drop_primary_key']],
+	] as const)
+		matrixProof(
+			`compares the own key of a partition attached to a ${owner}`,
+			async () => {
+				const root = `attached_${constraint.slice(0, 1).toLowerCase()}`;
+				const leaf = `${root}_leaf`;
+				await withMatrixClient(undefined, async (client) => {
+					await client.query(
+						`CREATE TABLE ${schema}.${root} (year integer NOT NULL, ${constraint} (year)) PARTITION BY RANGE (year);
+						 CREATE TABLE ${schema}.${leaf} (year integer NOT NULL, CONSTRAINT "own ${root}" PRIMARY KEY (year));
+						 ALTER TABLE ${schema}.${root} ATTACH PARTITION ${schema}.${leaf} FOR VALUES FROM (2024) TO (2025);`,
+					);
+				});
+				const adapter = createPgAdapter(livePool());
+				const live = await adapter.introspect({ schema });
+				expect(live.getTable(leaf)?.catalog?.primaryKeyOwner).toEqual(
+					constraint === 'PRIMARY KEY' ? { schema, name: root } : undefined,
+				);
+				const tables = new Map(
+					[...live.tables].filter(([name]) => name === root || name === leaf),
+				);
+				const { primaryKey: _key, ...keyless } = tables.get(leaf)!;
+				tables.set(leaf, keyless);
+				const diff = await comparePgDatabaseSchema(
+					adapter,
+					createPgPhysicalModel({
+						mode: 'physical',
+						schema,
+						model: new ModelIRImpl(tables, new Map()),
+					}),
+				);
+				expect(
+					diff.changes
+						.filter(
+							({ kind, table }) =>
+								kind === 'drop_primary_key' && table === leaf,
+						)
+						.map(({ kind }) => kind),
+				).toEqual(dropped);
+			},
+		);
 	matrixProof(
 		'adds a declared multi-column UNIQUE constraint and finds it again',
 		async () => {
