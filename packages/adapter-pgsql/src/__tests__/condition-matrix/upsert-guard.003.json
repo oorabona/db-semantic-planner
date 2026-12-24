@@ -18,7 +18,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "leaf",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $4))",
 			"params": [1, 43, 47, 53],
@@ -26,7 +26,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "and",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $4)) AND users.score = $5",
 			"params": [1, 43, 47, 53, 13],
@@ -34,7 +34,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "or",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $4)) OR users.score = $5",
 			"params": [1, 43, 47, 53, 13],
@@ -42,7 +42,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "not",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $4)))",
 			"params": [1, 43, 47, 53],
@@ -50,7 +50,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "two-level",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $5))) OR users.score = $6)",
 			"params": [1, 43, 47, 13, 53, 17],

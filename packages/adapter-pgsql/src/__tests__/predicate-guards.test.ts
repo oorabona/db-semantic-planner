@@ -182,17 +182,16 @@ describe('#888 recursive anchor', () => {
 	}
 	it('refuses an undeclared relation with the select WHERE message', () => {
 		const where = exists('missing');
-		let message = '';
-		try {
-			orm.select('users').where(where).dump();
-		} catch (error) {
-			if (!(error instanceof Error)) throw error;
-			message = error.message;
-		}
-		expect(message).toContain(
-			"no relation 'missing' is declared on table 'users'",
-		);
-		expect(() => recursive(where)).toThrow(new Error(message));
+		for (const run of [
+			() => orm.select('users').where(where).dump(),
+			() => recursive(where),
+		])
+			expect(run).toThrow(
+				expect.objectContaining({
+					message:
+						"exists('missing'): 'missing' is not a relation of table 'users'. Relations: 'posts'. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+				}),
+			);
 	});
 	it('negates a supported comparison and binds its value', () => {
 		const result = recursive(not(eq('name', 'x')));
@@ -314,8 +313,8 @@ for (const predicate of [
 			{ kind: 'subquery', field: 'id', operator: 'eq', subquery: body },
 		],
 		['IN', { kind: 'in', field: 'id', subquery: body }],
-		['rawExists', { kind: 'rawExists', subquery: body }],
-		['rawNotExists', { kind: 'rawNotExists', subquery: body }],
+		['existsSubquery', { kind: 'existsSubquery', subquery: body }],
+		['notExistsSubquery', { kind: 'notExistsSubquery', subquery: body }],
 		[
 			'expression',
 			{
@@ -347,8 +346,11 @@ for (const predicate of [
 		[
 			'deep query',
 			{
-				kind: 'rawExists',
-				subquery: { ...body, where: { kind: 'rawNotExists', subquery: body } },
+				kind: 'existsSubquery',
+				subquery: {
+					...body,
+					where: { kind: 'notExistsSubquery', subquery: body },
+				},
 			},
 		],
 	] as const) {

@@ -605,7 +605,8 @@ export async function preparePgExecutionSession(
 			{ readonly kind: 'postgresql.physical-target' }
 		> => requirement.kind === 'postgresql.physical-target',
 	);
-	if (!physical)
+	const targetSchema = physical?.namespaces[0]?.name;
+	if (targetSchema === undefined)
 		return {
 			ok: false,
 			kind: 'refused',
@@ -614,10 +615,7 @@ export async function preparePgExecutionSession(
 	try {
 		return {
 			ok: true,
-			context: await readPgObservationContextFromClient(
-				target,
-				physical.namespaces[0]?.name,
-			),
+			context: await readPgObservationContextFromClient(target, targetSchema),
 		};
 	} catch (error) {
 		return {
@@ -652,7 +650,8 @@ export async function preparePgRecoveryAdmission(
 			{ readonly kind: 'postgresql.physical-target' }
 		> => requirement.kind === 'postgresql.physical-target',
 	);
-	if (!physical)
+	const targetSchema = physical?.namespaces[0]?.name;
+	if (physical === undefined || targetSchema === undefined)
 		return {
 			ok: false,
 			detail: 'recovery admission contract has no physical target clause',
@@ -667,10 +666,7 @@ export async function preparePgRecoveryAdmission(
 			return { ok: false, detail: `postgresql.physical-target: ${mismatch}` };
 		return {
 			ok: true,
-			context: await readPgObservationContextFromClient(
-				target,
-				physical.namespaces[0]?.name,
-			),
+			context: await readPgObservationContextFromClient(target, targetSchema),
 		};
 	} catch (error) {
 		return {

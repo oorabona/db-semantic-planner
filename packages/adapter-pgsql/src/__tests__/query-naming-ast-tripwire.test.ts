@@ -238,16 +238,16 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 			users: { id: { type: 'integer', primaryKey: true } },
 			userRoles: {
 				id: { type: 'integer', primaryKey: true },
-				userId: ref('users'),
+				userId: ref('users', { inverse: 'userRoles' }),
 				roleId: 'integer',
 			},
 			auditLogs: {
 				id: { type: 'integer', primaryKey: true },
-				userRoleId: ref('userRoles'),
+				userRoleId: ref('userRoles', { inverse: 'auditLogs' }),
 			},
 			auditEvents: {
 				id: { type: 'integer', primaryKey: true },
-				auditLogId: ref('auditLogs'),
+				auditLogId: ref('auditLogs', { inverse: 'auditEvents' }),
 			},
 		}).model;
 		const orm = createOrm({

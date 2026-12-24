@@ -402,9 +402,9 @@ try {
         // Schema mismatch
         logger.error('Table not found', { table: error.table });
         break;
-      case ErrorCode.AMBIGUOUS_RELATION:
-        // Schema needs explicit relation
-        logger.error('Ambiguous relation', { details: error.message });
+      case ErrorCode.RELATION_NOT_FOUND:
+        // The message names the relations of the table
+        logger.error('Relation not found', { details: error.message });
         break;
       case ErrorCode.EXECUTION_ERROR:
         // Database error
@@ -511,7 +511,7 @@ const users = await orm.select('users')
 
 ### Silencing Warnings
 
-A `raw()` expression emits a warning on each compile outside production (`NODE_ENV=production`). The `suppressDxWarnings` option has no effect. The `DBSP_SUPPRESS_DX_WARNINGS` variable silences none of dbsp's own warnings.
+A `raw()` expression emits a warning on each compile outside production (`NODE_ENV=production`).
 
 Replace the logger to silence or redirect every warning routed through the dbsp logger. (A few internal unsupported-feature diagnostics call `console.warn` directly and are not affected.)
 
@@ -536,7 +536,7 @@ setLogger({
 | Query count | Queries per second | Anomaly detection |
 | Error rate | Failed queries | > 1% |
 | Pool utilization | `waiting / max` | > 80% |
-| Plan warnings | Ambiguous relations | Any |
+| Plan warnings | Entries of `plan.warnings`, such as an include deeper than `maxIncludeDepth` | Any |
 
 ---
 

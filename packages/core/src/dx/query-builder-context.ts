@@ -17,7 +17,6 @@ import type { DefaultFilters } from './schema.js';
  */
 export interface QueryBuilderContext {
 	readonly model: ModelIR;
-	readonly strictMode: boolean;
 	readonly adapter?: Adapter | undefined;
 	readonly schemaName?: string | undefined;
 	readonly dialectCapabilities?: DialectCapabilities | undefined;

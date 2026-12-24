@@ -70,10 +70,7 @@ export {
 } from './column-list.js';
 // Dialect types (capabilities, column type unions)
 export type { DialectCapabilities } from './dialects.js';
-export {
-	AmbiguousIncludeError,
-	NotYetSupportedError,
-} from './include-errors.js';
+export { NotYetSupportedError } from './include-errors.js';
 // IntentAST types (shared between core and nql)
 export {
 	type AdjacencyTraversal,
@@ -193,6 +190,7 @@ export {
 	type WhereAnyIntent,
 	type WhereComparisonIntent,
 	type WhereExistsIntent,
+	type WhereExistsSubqueryIntent,
 	type WhereExpressionIntent,
 	type WhereInIntent,
 	type WhereInSubqueryIntent,
@@ -202,12 +200,11 @@ export {
 	type WhereJsonExistsIntent,
 	type WhereLikeIntent,
 	type WhereNotExistsIntent,
+	type WhereNotExistsSubqueryIntent,
 	type WhereNotIntent,
 	type WhereNullIntent,
 	type WhereOrIntent,
 	type WhereRangeIntent,
-	type WhereRawExistsIntent,
-	type WhereRawNotExistsIntent,
 	type WhereRelationFilterIntent,
 	type WhereSubqueryIntent,
 	type WindowFunction,

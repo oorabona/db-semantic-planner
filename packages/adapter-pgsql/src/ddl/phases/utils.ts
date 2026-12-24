@@ -7,6 +7,7 @@
  * @module ddl/phases/utils
  */
 
+import type { EnumIR } from '@dbsp/types';
 import { isEngineCanonicalSqlDefault } from '../../expression-provenance.js';
 import { sqlStringLiteral } from '../../sql-string-literal.js';
 import {
@@ -116,6 +117,17 @@ export function quoteIdent(
 ): string {
 	validateIdentifier(name, type);
 	return `"${name.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Name an enum type with its schema, `public` included, so the statement never
+ * reaches a homonym through the session's search_path. The name stays bare only
+ * when neither the caller nor the enum gives a schema.
+ */
+export function qualifyEnumType(enumDef: EnumIR, schemaName?: string): string {
+	const schema = schemaName ?? enumDef.schema;
+	const name = quoteIdent(enumDef.name, 'alias');
+	return schema ? `${quoteIdent(schema, 'schema')}.${name}` : name;
 }
 
 /**

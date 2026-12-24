@@ -104,7 +104,6 @@ export interface PlanDecision {
 // ============================================================================
 
 export type PlanWarningCode =
-	| 'AMBIGUOUS_RELATION'
 	| 'POTENTIAL_ROW_EXPLOSION'
 	| 'CIRCULAR_INCLUDE'
 	| 'MISSING_INDEX_HINT'
@@ -269,12 +268,6 @@ export interface PlanOptions {
 	 * @default 5
 	 */
 	maxIncludeDepth?: number;
-
-	/**
-	 * Disambiguation hints for ambiguous relations
-	 * Map of "sourceTable.targetTable" -> relation name
-	 */
-	disambiguate?: Record<string, string>;
 
 	/**
 	 * Default include strategy for relations when set to 'auto'.

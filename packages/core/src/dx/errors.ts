@@ -1,3 +1,9 @@
+import type { ModelIR } from '@dbsp/types';
+import {
+	describeUnknownRelation,
+	escapeDiagnosticText,
+} from '@dbsp/types/internal';
+
 /**
  * Error thrown when attempting to execute a query without a database configured.
  *
@@ -73,70 +79,6 @@ export class NotFoundError extends Error {
 			this.hint = hint;
 		}
 		Object.setPrototypeOf(this, NotFoundError.prototype);
-	}
-}
-
-/**
- * Error thrown when strict mode is enabled and an ambiguous relation is detected.
- *
- * This error provides detailed information about the ambiguity and available options
- * for disambiguation.
- *
- * @example
- * ```typescript
- * try {
- *   orm.select('users').include('posts').plan();
- * } catch (error) {
- *   if (error instanceof AmbiguousRelationError) {
- *     console.log(error.options); // ['authoredPosts', 'reviewedPosts']
- *   }
- * }
- * ```
- */
-export class AmbiguousRelationError extends Error {
-	override readonly name = 'AmbiguousRelationError' as const;
-
-	/**
-	 * The source table where the ambiguous relation originates.
-	 */
-	readonly sourceTable: string;
-
-	/**
-	 * The target table that has multiple possible relations.
-	 */
-	readonly targetTable: string;
-
-	/**
-	 * Available relation names that can be used to disambiguate.
-	 * Use one of these values with `{ via: 'relationName' }` to resolve the ambiguity.
-	 */
-	readonly options: readonly string[];
-
-	/**
-	 * Public-safe message (no schema enumeration).
-	 * Matches the pattern of RelationNotFoundError, TableNotFoundError, ColumnNotFoundError.
-	 */
-	readonly publicMessage: string;
-
-	constructor(
-		sourceTable: string,
-		targetTable: string,
-		options: readonly string[],
-	) {
-		// Generic message for .message — does NOT embed schema details to avoid info leakage.
-		// Detailed developer guidance is available via .sourceTable, .targetTable, .options.
-		const genericMessage = 'Ambiguous relation';
-
-		super(genericMessage);
-
-		this.sourceTable = sourceTable;
-		this.targetTable = targetTable;
-		this.options = options;
-		this.publicMessage = genericMessage;
-
-		// Required for proper instanceof checks when extending built-in classes
-		// See: https://github.com/microsoft/TypeScript/wiki/FAQ#why-doesnt-extending-built-ins-like-error-array-and-map-work
-		Object.setPrototypeOf(this, AmbiguousRelationError.prototype);
 	}
 }
 
@@ -244,11 +186,19 @@ abstract class TableScopedError extends Error {
 	readonly suggestion?: string;
 	readonly publicMessage: string;
 
-	protected constructor(opts: TableScopedErrorOptions, genericMessage: string) {
-		const suggestion = findClosestMatch(opts.requested, opts.available);
+	protected constructor(
+		opts: TableScopedErrorOptions,
+		genericMessage: string,
+		detail?: string,
+	) {
+		// A detailed message already says what to write: no closest match to search.
+		const suggestion =
+			detail === undefined
+				? findClosestMatch(opts.requested, opts.available)
+				: undefined;
 
 		// Generic message — does NOT embed available list to avoid info leakage
-		super(genericMessage);
+		super(detail ?? genericMessage);
 
 		this.table = opts.table;
 		this.requested = opts.requested;
@@ -306,12 +256,16 @@ export class RelationNotFoundError extends TableScopedError {
 	 */
 	declare readonly publicMessage: string;
 
-	constructor(opts: {
-		table: string;
-		requested: string;
-		available: readonly string[];
-	}) {
-		super(opts, 'Relation not found');
+	constructor(
+		opts: {
+			table: string;
+			requested: string;
+			available: readonly string[];
+		},
+		/** Developer message naming schema objects; `publicMessage` stays generic. */
+		detail?: string,
+	) {
+		super(opts, 'Relation not found', detail);
 		Object.setPrototypeOf(this, RelationNotFoundError.prototype);
 	}
 }
@@ -596,8 +550,6 @@ export const ErrorCode = {
 	EXECUTION_ERROR: 'DBSP_E001',
 	/** No record found (firstOrThrow) */
 	NOT_FOUND: 'DBSP_E002',
-	/** Ambiguous relation detected in strict mode */
-	AMBIGUOUS_RELATION: 'DBSP_E003',
 	/** Relation not found in schema */
 	RELATION_NOT_FOUND: 'DBSP_E004',
 	/** Invalid operation in current context */
@@ -672,18 +624,6 @@ export const Errors = {
 	},
 
 	/**
-	 * Create an ambiguous relation error.
-	 */
-	ambiguousRelation(
-		sourceTable: string,
-		targetTable: string,
-		options: readonly string[],
-	): AmbiguousRelationError & { code: typeof ErrorCode.AMBIGUOUS_RELATION } {
-		const error = new AmbiguousRelationError(sourceTable, targetTable, options);
-		return Object.assign(error, { code: ErrorCode.AMBIGUOUS_RELATION });
-	},
-
-	/**
 	 * Create a relation not found error.
 	 */
 	relationNotFound(opts: {
@@ -754,11 +694,6 @@ export const Errors = {
 		return error instanceof NotFoundError;
 	},
 
-	/** Check if error is an AmbiguousRelationError */
-	isAmbiguousRelation(error: unknown): error is AmbiguousRelationError {
-		return error instanceof AmbiguousRelationError;
-	},
-
 	/** Check if error is a RelationNotFoundError */
 	isRelationNotFound(error: unknown): error is RelationNotFoundError {
 		return error instanceof RelationNotFoundError;
@@ -797,7 +732,6 @@ export const Errors = {
 	): error is
 		| ExecutionError
 		| NotFoundError
-		| AmbiguousRelationError
 		| RelationNotFoundError
 		| InvalidOperationError
 		| UnsafeOperationError
@@ -807,7 +741,6 @@ export const Errors = {
 		return (
 			error instanceof ExecutionError ||
 			error instanceof NotFoundError ||
-			error instanceof AmbiguousRelationError ||
 			error instanceof RelationNotFoundError ||
 			error instanceof InvalidOperationError ||
 			error instanceof UnsafeOperationError ||
@@ -827,3 +760,29 @@ export const Errors = {
 		);
 	},
 } as const;
+
+/**
+ * Refuse a name that `table` declares no relation under. `written` is the
+ * caller's construct (`include('users')`); `advice` follows the message.
+ * @internal
+ */
+export function unknownRelationError(
+	model: ModelIR,
+	table: string,
+	requested: string,
+	written: string,
+	advice?: string,
+): RelationNotFoundError & { code: typeof ErrorCode.RELATION_NOT_FOUND } {
+	const { message, available } = describeUnknownRelation(
+		model,
+		table,
+		requested,
+	);
+	return Object.assign(
+		new RelationNotFoundError(
+			{ table, requested, available },
+			`${escapeDiagnosticText(written)}: ${message}${advice ? ` ${advice}` : ''}`,
+		),
+		{ code: ErrorCode.RELATION_NOT_FOUND },
+	);
+}

@@ -23,44 +23,66 @@ export function extractRecursiveField<T>(
 }
 
 /**
- * Find a self-referential relation on a table that matches the desired direction.
+ * The self-referential relation a hierarchy shortcut follows, or the reason
+ * the `parentId` it was given selects none.
+ *
+ * @internal
+ */
+export type SelfRefLookup =
+	| { readonly relation: { readonly name: string; readonly type: string } }
+	| { readonly refusal: string };
+
+/**
+ * Find the self-referential relation on a table, in the desired direction,
+ * whose foreign key is the `parentId` column.
+ *
+ * Candidates are the single-column self-referencing foreign keys with a
+ * relation in that direction. A `parentId` that is missing or names none of
+ * them is refused with the candidates to write. When several relations share
+ * the column, the first declared is taken; the planner refuses what it cannot
+ * walk.
  *
  * @param model - The model IR
  * @param table - The table name
  * @param direction - 'ancestors' (needs belongsTo/hasOne) or 'descendants' (needs hasMany)
- * @returns The matching relation or null if not found
+ * @param parentId - The column referencing the parent node, as declared in the model
+ * @returns The relation, a refusal, or null when the table has no candidate in that direction
  */
 export function findSelfRefRelation(
 	model: ModelIR,
 	table: string,
 	direction: 'ancestors' | 'descendants',
-): { name: string; type: string } | null {
-	// Get all relations from this table
-	const tableRelations = model.getRelationsFrom(table);
-	if (!tableRelations || tableRelations.length === 0) {
-		return null;
+	parentId: unknown,
+): SelfRefLookup | null {
+	const byColumn = new Map<string, { name: string; type: string }>();
+	for (const relation of model.getRelationsFrom(table) ?? []) {
+		if (relation.source !== relation.target) continue;
+		const key = relation.foreignKey;
+		const column =
+			typeof key === 'string' ? key : key?.length === 1 ? key[0] : undefined;
+		if (column === undefined) continue;
+		const matches =
+			direction === 'ancestors'
+				? relation.type === 'belongsTo' || relation.type === 'hasOne'
+				: relation.type === 'hasMany';
+		if (matches && !byColumn.has(column))
+			byColumn.set(column, { name: relation.name, type: relation.type });
 	}
-
-	// Find self-referential relations that match the direction
-	for (const relation of tableRelations) {
-		// Must be self-referential
-		if (relation.source !== relation.target) {
-			continue;
-		}
-
-		// Check if direction matches relation type
-		if (direction === 'ancestors') {
-			// Need belongsTo or hasOne for ancestor traversal
-			if (relation.type === 'belongsTo' || relation.type === 'hasOne') {
-				return { name: relation.name, type: relation.type };
-			}
-		} else {
-			// Need hasMany for descendant traversal
-			if (relation.type === 'hasMany') {
-				return { name: relation.name, type: relation.type };
-			}
-		}
-	}
-
-	return null;
+	if (byColumn.size === 0) return null;
+	const found =
+		typeof parentId === 'string' ? byColumn.get(parentId) : undefined;
+	if (found) return { relation: found };
+	const columns = [...byColumn.keys()].map((column) => `'${column}'`);
+	const write =
+		columns.length === 1
+			? `write ${columns[0]}`
+			: `write one of ${columns.join(', ')}`;
+	return {
+		refusal:
+			typeof parentId === 'string'
+				? `parentId is not a parent column of table '${table}' for ${
+						direction === 'ancestors' ? 'ancestor' : 'descendant'
+					} traversal; ${write}`
+				: `parentId is required; ${write}`,
+	};
 }

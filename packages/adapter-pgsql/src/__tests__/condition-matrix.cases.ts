@@ -16,6 +16,7 @@ import {
 	eq,
 	every,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -38,7 +39,6 @@ import {
 	rangeContainedBy,
 	rangeContains,
 	rangeOverlaps,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -154,13 +154,13 @@ function makePositions(
 					.dump(),
 		},
 		{
-			name: 'raw-exists-body',
+			name: 'exists-subquery-body',
 			table: 'posts',
 			run: (c) =>
 				orm
 					.select('users')
 					.where(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'posts',
@@ -543,8 +543,8 @@ function predicates(
 			},
 		],
 		[
-			'rawExists',
-			rawExists(
+			'existsSubquery',
+			existsSubquery(
 				new SubqueryExpression({
 					type: 'select',
 					from: 'posts',
@@ -553,8 +553,8 @@ function predicates(
 			),
 		],
 		[
-			'rawExists-like-escape',
-			rawExists(
+			'existsSubquery-like-escape',
+			existsSubquery(
 				new SubqueryExpression({
 					type: 'select',
 					from: 'posts',
@@ -563,8 +563,8 @@ function predicates(
 			),
 		],
 		[
-			'rawExists-range',
-			rawExists(
+			'existsSubquery-range',
+			existsSubquery(
 				new SubqueryExpression({
 					type: 'select',
 					from: 'posts',
@@ -576,7 +576,10 @@ function predicates(
 			'inSubquery-order-limit',
 			{ kind: 'in', field: field('id'), subquery: ordered },
 		],
-		['rawExists-order-limit', { kind: 'rawExists', subquery: ordered }],
+		[
+			'existsSubquery-order-limit',
+			{ kind: 'existsSubquery', subquery: ordered },
+		],
 		[
 			'scalar-subquery-order-limit',
 			{
@@ -609,9 +612,9 @@ function predicates(
 		),
 
 		[
-			'rawNotExists',
+			'notExistsSubquery',
 			{
-				kind: 'rawNotExists',
+				kind: 'notExistsSubquery',
 				subquery: { type: 'select', from: 'posts', where: eq('score', 53) },
 			},
 		],

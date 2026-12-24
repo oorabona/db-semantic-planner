@@ -120,8 +120,8 @@ export default withMermaid(
 								link: '/guide/expression-primitives',
 							},
 							{
-								text: 'exists() vs rawExists()',
-								link: '/guide/exists-vs-rawexists',
+								text: 'exists() vs existsSubquery()',
+								link: '/guide/exists-vs-exists-subquery',
 							},
 							{ text: 'Joins', link: '/guide/joins' },
 							{ text: 'Set Operations', link: '/guide/set-operations' },

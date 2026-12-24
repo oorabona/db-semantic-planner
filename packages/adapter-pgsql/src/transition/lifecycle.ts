@@ -53,7 +53,6 @@ import {
 import type { PgPhysicalModel } from '../physical-model/index.js';
 import { resolvePgAutomaticIndexes } from '../physical-model/index.js';
 import { observedPgUniqueConstraintsByTable } from '../physical-model/observed-constraints.js';
-import { DBSP_META_SCHEMA, DBSP_TRANSITION_RUN_TABLE } from './constants.js';
 import {
 	createPgExecutionContract,
 	PgExecutionContractDerivationError,
@@ -65,7 +64,9 @@ import {
 	appendTransitionAuthorization,
 	createPgTransitionRunPersister,
 	ensureTransitionJournal,
+	openSuppliedTransitionJournalRun,
 	readTransitionJournal,
+	reserveTransitionJournalRun,
 } from './journal.js';
 import {
 	acquirePgTransitionClient,
@@ -231,9 +232,7 @@ export async function planPgTransitionRun(
 	let targetIdentity: PostgreSqlObservationTargetIdentity;
 	try {
 		targetIdentity = (
-			await readPgExecutionTargetFromClient(targetLease.session, [
-				schema ?? 'public',
-			])
+			await readPgExecutionTargetFromClient(targetLease.session, [schema])
 		).identity;
 	} finally {
 		await targetLease.release();
@@ -255,7 +254,7 @@ export async function planPgTransitionRun(
 	try {
 		const observed = await readPgExecutionTargetFromClient(
 			introspectionLease.client as unknown as TransitionSessionClient,
-			[schema ?? 'public'],
+			[schema],
 		);
 		const mismatch = pgTargetIdentityMismatch(
 			targetIdentity,
@@ -572,19 +571,6 @@ export interface ApplyPgTransitionRunOptions {
 	}) => Promise<TransitionRunAuthorization>;
 }
 
-async function readLockedTransitionAuthorizationJournal(
-	session: Parameters<typeof withPgTransitionTransaction>[0],
-	runId: string,
-): Promise<TransitionRunJournal & { readonly plan: ProvenPlanShape }> {
-	const locked = await session.query(
-		`SELECT run_id FROM "${DBSP_META_SCHEMA}"."${DBSP_TRANSITION_RUN_TABLE}" WHERE run_id = $1 FOR UPDATE`,
-		[runId],
-	);
-	if (!locked.rows[0])
-		throw new Error(`dbsp transition run ${runId} was not found`);
-	return readTransitionJournal(session, runId, { ensure: false });
-}
-
 function hasExactTransitionAuthorization(
 	journal: TransitionRunJournal,
 	record: TransitionRunAuthorization,
@@ -633,17 +619,22 @@ export async function applyPgTransitionRun(
 			target,
 			authorize: async (run, plan, session) => {
 				await withPgTransitionTransaction(session, async (transaction) => {
-					const current = await readLockedTransitionAuthorizationJournal(
+					await reserveTransitionJournalRun(transaction, run.runId);
+					// Opened before the read, so the approval is for the run core loaded.
+					const opened = await openSuppliedTransitionJournalRun(
 						transaction,
-						run.runId,
+						run,
 					);
+					const current = await readTransitionJournal(transaction, run.runId, {
+						ensure: false,
+					});
 					const record = await options.authorize({ run, plan, current });
 					if (record.runId !== run.runId)
 						throw new Error(
 							`transition authorization run id ${record.runId} does not match ${run.runId}`,
 						);
 					if (!hasExactTransitionAuthorization(current, record))
-						await appendTransitionAuthorization(transaction, record);
+						await appendTransitionAuthorization(opened, record);
 				});
 			},
 		});

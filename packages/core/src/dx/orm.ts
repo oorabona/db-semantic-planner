@@ -80,11 +80,6 @@ export interface SimplifiedOrmOptions<
 	 */
 	readonly adapter: Adapter<unknown>;
 
-	/**
-	 * Enable strict mode validation (default: false).
-	 */
-	readonly strictMode?: boolean;
-
 	// ============================================================
 	// Global Limits (NQL-ALIGN Block 3)
 	// ============================================================
@@ -160,24 +155,6 @@ export interface SimplifiedOrmOptions<
 	readonly unsupportedFeatures?:
 		| UnsupportedFeatureBehavior
 		| FeatureBehaviorConfig;
-
-	/**
-	 * Suppress `'dx'` warnings for this ORM instance (#159). dbsp emits none
-	 * today, so the option currently has no effect.
-	 *
-	 * Deliberately DX-only (not `WarningCategory[]`): `'runtime'` warnings
-	 * (raw-SQL usage) are emitted by the adapter's compiler, which has no
-	 * per-ORM-instance context, so a `'runtime'` entry here would silently
-	 * do nothing. `'runtime'` warnings are controlled only by the adapter's
-	 * `NODE_ENV` gate and the global logger (e.g. `silentLogger`) — not by
-	 * `DBSP_SUPPRESS_DX_WARNINGS` or this option.
-	 *
-	 * @example
-	 * ```typescript
-	 * const orm = createOrm({ schema, adapter, suppressDxWarnings: true });
-	 * ```
-	 */
-	readonly suppressDxWarnings?: boolean;
 }
 
 const snapshotTables = new WeakMap<ModelIR, object>();
@@ -198,7 +175,7 @@ function tablesForSnapshot(model: ModelIR): object {
  *   Keys are table names, values are row types.
  *   When provided, query() provides autocomplete and type inference.
  *
- * @param options - Configuration options including model and strictMode
+ * @param options - Configuration options including the model and the adapter
  * @returns An ORM instance for building and planning queries
  *
  * @example With schema() + ref() API (recommended)
@@ -262,7 +239,6 @@ export function createOrm<T extends SchemaDefinition>(
 		schema: schemaObj,
 		model: modelDirect,
 		adapter,
-		strictMode = false,
 		planOptions: globalPlanOptions,
 		hooks: hookManager,
 		onHookError,
@@ -354,7 +330,6 @@ export function createOrm<T extends SchemaDefinition>(
 		// Cast to InferDB<T> since createOrmInstance uses internal types
 		const orm = createOrmInstance(
 			model,
-			strictMode,
 			{}, // relationHints removed in ARCH-006
 			executionAdapter,
 			undefined, // schemaName

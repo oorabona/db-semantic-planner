@@ -830,12 +830,12 @@ export function stripDbTypeSchema(dbType: string): string {
 /**
  * Render a column's PostgreSQL type at an emission site. Structural custom type
  * identity lives in `originalDbTypeSchema`/`originalDbTypeSchemaScope`; this
- * function decides whether and how to qualify against the current target schema.
+ * function qualifies every custom type whose schema is known, `public` included,
+ * so its resolution never depends on the session's search_path.
  */
 export function renderColumnDbType(
 	col: ColumnIR,
 	targetSchema?: string,
-	options?: { readonly qualifyTargetPublic?: boolean },
 ): string {
 	const originalDbType = col.originalDbType?.trim();
 	if (!originalDbType) return mapColumnTypeFallback(col.type);
@@ -853,16 +853,6 @@ export function renderColumnDbType(
 		const scope = col.originalDbTypeSchemaScope ?? 'absolute';
 		const effectiveSchema =
 			scope === 'absolute' ? originalSchema : (targetSchema ?? originalSchema);
-		// Keep the default target-public spelling. Callers that use the emitted
-		// type to classify a cast need its known schema even when it is public.
-		if (
-			effectiveSchema === 'public' &&
-			scope === 'target' &&
-			!isPgSerialPseudoType(stripDbTypeSchema(originalDbType)) &&
-			!options?.qualifyTargetPublic
-		) {
-			return stripDbTypeSchema(originalDbType);
-		}
 		return `${quoteTypeSchemaIdentifier(effectiveSchema)}.${stripDbTypeSchema(originalDbType)}`;
 	}
 

@@ -336,11 +336,11 @@ db.output:
 | 5 |
 
 # ─────────────────────────────────────────
-# Query 37: users | select *, userRoles.* | limit userRoles.role 1
+# Query 37: users | select *, userRoles.*, userRoles.role.* | limit userRoles.role 1
 # Per-include LIMIT nested (dotted path)
 # ─────────────────────────────────────────
 --- query: 37
 success: true
-sql.equals: SELECT users.*, "userRoles".id AS "userRoles.id", "userRoles".user_id AS "userRoles.userId", "userRoles".role_id AS "userRoles.roleId", "userRoles".granted_at AS "userRoles.grantedAt" FROM iam_example.users LEFT JOIN iam_example.user_roles AS "userRoles" ON users.id = "userRoles".user_id
+sql.equals: SELECT users.*, "userRoles_lat_0".id AS "userRoles.id", "userRoles_lat_0".user_id AS "userRoles.userId", "userRoles_lat_0".role_id AS "userRoles.roleId", "userRoles_lat_0".granted_at AS "userRoles.grantedAt", roles_lat_1.id AS "userRoles.role.id", roles_lat_1.name AS "userRoles.role.name", roles_lat_1.description AS "userRoles.role.description", roles_lat_1.active AS "userRoles.role.active" FROM iam_example.users LEFT JOIN LATERAL (SELECT "userRoles_inner_0".id, "userRoles_inner_0".user_id, "userRoles_inner_0".role_id, "userRoles_inner_0".granted_at FROM iam_example.user_roles AS "userRoles_inner_0" WHERE "userRoles_inner_0".user_id = users.id) AS "userRoles_lat_0" ON true LEFT JOIN LATERAL (SELECT roles_inner_1.id, roles_inner_1.name, roles_inner_1.description, roles_inner_1.active FROM iam_example.roles AS roles_inner_1 WHERE roles_inner_1.id = "userRoles_lat_0".role_id ORDER BY roles_inner_1.id ASC NULLS LAST LIMIT 1) AS roles_lat_1 ON true
 params.equals: []
 db.rows.equals: 8

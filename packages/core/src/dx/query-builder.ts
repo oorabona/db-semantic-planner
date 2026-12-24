@@ -1,3 +1,4 @@
+import type { RowSource } from './types.js';
 /* biome-ignore-all lint/style/noNonNullAssertion: Builder internals use non-null assertions on validated state */
 
 import type { Mutable } from '@dbsp/types/internal';
@@ -20,7 +21,6 @@ import {
 	getDefaultFilter,
 	injectDefaultFilter,
 } from '../default-filter-map.js';
-import { isDeclaredNamedForeignKeyRelation } from '../foreign-key-name.js';
 import {
 	type AggregateIntent,
 	type ColumnExpressionIntent,
@@ -36,11 +36,7 @@ import {
 } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions, PlanReport } from '../planner.js';
-import {
-	AmbiguousPlanError,
-	planInScope,
-	validateIncludeStrategy,
-} from '../planner.js';
+import { planInScope, validateIncludeStrategy } from '../planner.js';
 import {
 	issuingReadContext,
 	registerRelationalReadPlan,
@@ -62,7 +58,6 @@ import type { CompileCacheReport } from './compile-cache.js';
 import { readShape } from './compile-cache-key.js';
 import { cacheCounters } from './compile-cache-observation.js';
 import {
-	AmbiguousRelationError,
 	ExecutionError,
 	InvalidOperationError,
 	NotFoundError,
@@ -104,6 +99,7 @@ import { ResultHydrator } from './result-hydrator.js';
 import {
 	buildSetOperationIntent,
 	type QueryIntentSource,
+	type SetOperand,
 	type SetOperationBuilder,
 	SetOperationBuilderImpl,
 } from './set-operation-builder.js';
@@ -127,13 +123,14 @@ import {
 	type ColumnSpec,
 	type CursorPaginatedResult,
 	type CursorPaginateOptions,
-	type ExpressionSpec,
 	type IncludeOptionsWithRecursive,
 	isExpressionSpec,
 	type OrderByRecord,
 	type OrderBySpec,
 	type PaginatedResult,
 	type PaginateOptions,
+	type ProjectedRow,
+	type ProjectionEntry,
 	type QueryBuilder,
 	type RelationHints,
 	type SortDirection,
@@ -168,7 +165,6 @@ export class QueryBuilderImpl<TResult = unknown>
 	selectIntent: SelectIntent | undefined = undefined;
 	/** @internal — mutated by pagination-impl on clones */
 	whereIntents: WhereIntent[] = [];
-	private strictModeOverride: boolean | undefined = undefined;
 	/** @internal — mutated by pagination-impl on clones */
 	aggregates: AggregateIntent[] = [];
 	/** @internal — read by pagination-impl */
@@ -223,9 +219,14 @@ export class QueryBuilderImpl<TResult = unknown>
 		};
 		validateOptions(options);
 		const builder = this.clone();
+		// Support dot notation for nested includes: 'posts.comments.author'
+		const nested = relation.includes('.');
+		const intent = nested
+			? parseDotNotationInclude(relation, options)
+			: includeOptionsToIntent(relation, options);
 
-		// Validate recursive includes (DX-017)
-		if (isRecursiveIncludeOptions(options)) {
+		// Validate recursive includes (DX-017); the planner refuses a nested one.
+		if (!nested && isRecursiveIncludeOptions(options)) {
 			validateRecursiveInclude(
 				this.ctx.model,
 				this.from,
@@ -236,50 +237,31 @@ export class QueryBuilderImpl<TResult = unknown>
 			// DX-017: No longer store separately - let includeOptionsToIntent handle conversion
 		}
 
-		// Support dot notation for nested includes: 'posts.comments.author'
-		if (relation.includes('.')) {
-			builder.includes.push(parseDotNotationInclude(relation, options));
-		} else {
-			builder.includes.push(includeOptionsToIntent(relation, options));
-		}
+		builder.includes.push(intent);
 		return builder;
 	}
 
-	// Overload: typed columns (string keys only) → Pick<TResult, K>
-	columns<K extends keyof TResult & string>(
-		columns: readonly K[],
-	): QueryBuilder<Pick<TResult, K>>;
-	// Overload: mixed strings + AliasedExprColumn → extends result type with aliased props
-	columns<
-		const T extends readonly (
-			| (keyof TResult & string)
-			| AliasedExprColumn<string>
-		)[],
-	>(
+	// Overload: names, expressions and references → one key per entry
+	columns<const T extends readonly ProjectionEntry<TResult>[]>(
 		columns: T,
 	): QueryBuilder<
-		Pick<TResult, Extract<T[number], keyof TResult & string>> & {
-			[E in Extract<
-				T[number],
-				AliasedExprColumn<string>
-			> as E['__alias']]: E['__value'];
-		}
+		ProjectedRow<RowSource<string, TResult>, T>,
+		TResult,
+		RowSource<string, TResult>
 	>;
-	// Overload: mixed columns (strings + expressions) → TResult
-	columns(columns: readonly ColumnSpec[]): QueryBuilder<TResult>;
 	// Implementation — cast to TResult to match the most general overload signature.
 	// The overloads above refine the type; the implementation signature is intentionally
-	// broad to satisfy all three overloads (TypeScript requires an assignable
+	// broad to satisfy every overload (TypeScript requires an assignable
 	// implementation signature).
 	// biome-ignore lint/suspicious/noExplicitAny: implementation signature accepts erased type — public overloads above guarantee the correct narrowed return type for callers
-	columns(columns: readonly ColumnSpec[]): QueryBuilder<any> {
+	columns(columns: readonly unknown[]): QueryBuilder<any> {
 		const builder = this.clone();
 
 		// Build columns array (direct ExpressionIntent format - NQL compatible)
 		const expressionColumns: ExpressionIntent[] = [];
 		let hasExpressions = false;
 
-		for (const col of columns as readonly unknown[]) {
+		for (const col of columns) {
 			const entry = columnEntry(col, this.from);
 			if (isExpressionSpec(col as ColumnSpec) || entry.kind !== 'column')
 				hasExpressions = true;
@@ -305,10 +287,9 @@ export class QueryBuilderImpl<TResult = unknown>
 		return builder as QueryBuilder<any>;
 	}
 
-	coalesce<K extends keyof TResult & string, Alias extends string>(
-		fields: readonly K[],
-		as: Alias,
-	): QueryBuilder<TResult & { [P in Alias]: NonNullable<TResult[K]> }> {
+	// The interface types the added column.
+	// biome-ignore lint/suspicious/noExplicitAny: the row type is set by the interface
+	coalesce(fields: readonly string[], as: string): QueryBuilder<any> {
 		const builder = this.clone();
 
 		// Create CoalesceExpressionIntent
@@ -347,9 +328,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		// The runtime value is identical (same QueryBuilderImpl), only the
 		// phantom TResult type parameter changes — invariant in QueryBuilder,
 		// hence the double cast.
-		return builder as unknown as QueryBuilder<
-			TResult & { [P in Alias]: NonNullable<TResult[K]> }
-		>;
+		return builder as unknown as QueryBuilder<TResult>;
 	}
 
 	count(
@@ -770,15 +749,15 @@ export class QueryBuilderImpl<TResult = unknown>
 		return builder;
 	}
 
-	withStrictMode(strict: boolean): QueryBuilder<TResult> {
-		const builder = this.clone();
-		builder.strictModeOverride = strict;
-		return builder;
-	}
-
 	withRelationHint(target: string, relation: string): QueryBuilder<TResult> {
 		const builder = this.clone();
-		(builder.relationHints as Record<string, string>)[target] = relation;
+		// Defined, not assigned: `__proto__` is a name like any other.
+		Object.defineProperty(builder.relationHints, target, {
+			value: relation,
+			configurable: true,
+			enumerable: true,
+			writable: true,
+		});
 		return builder;
 	}
 
@@ -789,15 +768,6 @@ export class QueryBuilderImpl<TResult = unknown>
 				...options,
 			},
 		});
-	}
-
-	/**
-	 * Get effective strict mode (override takes precedence over ORM-level).
-	 */
-	private getEffectiveStrictMode(): boolean {
-		return this.strictModeOverride !== undefined
-			? this.strictModeOverride
-			: this.ctx.strictMode;
 	}
 
 	private withDefaultFilterPlanOptions(options: PlanOptions): PlanOptions {
@@ -841,7 +811,6 @@ export class QueryBuilderImpl<TResult = unknown>
 			emitWarning(
 				'[dbsp] Row-level lock (FOR UPDATE/SHARE) used outside a transaction. ' +
 					'Locks are only effective within a transaction.',
-				'runtime',
 			);
 		}
 
@@ -857,16 +826,9 @@ export class QueryBuilderImpl<TResult = unknown>
 			...this.ctx.planOptionsOverride,
 		});
 
-		try {
-			return planInScope(intentWithHints, this.ctx.model, planOptions, {
-				classifySource,
-			});
-		} catch (error) {
-			if (error instanceof AmbiguousPlanError) {
-				return this.handleAmbiguity(error, intentWithHints, planOptions);
-			}
-			throw error;
-		}
+		return planInScope(intentWithHints, this.ctx.model, planOptions, {
+			classifySource,
+		});
 	}
 
 	private cacheBypass():
@@ -909,7 +871,6 @@ export class QueryBuilderImpl<TResult = unknown>
 			readShape(
 				candidate,
 				this.ctx.model,
-				this.getEffectiveStrictMode(),
 				compiler.scope(compileOptions),
 				cache.keyLimit,
 			);
@@ -1118,7 +1079,6 @@ export class QueryBuilderImpl<TResult = unknown>
 			const shape = readShape(
 				intent,
 				this.ctx.model,
-				this.getEffectiveStrictMode(),
 				compiler.scope(compileOptions),
 				cache.keyLimit,
 			);
@@ -1198,10 +1158,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			...this.ctx.planOptionsOverride,
 		};
 
-		const planReport = this.planWithAmbiguityHandling(
-			intentWithHints,
-			planOptions,
-		);
+		const planReport = this.planBuiltIntent(intentWithHints, planOptions);
 
 		const compileOptions: {
 			schemaName?: string;
@@ -1236,7 +1193,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			startTime,
 			prepare: (hookedIntent) => {
 				const intent = this.applyDefaultFiltersToIntent(hookedIntent);
-				const planReport = this.planWithAmbiguityHandling(
+				const planReport = this.planBuiltIntent(
 					this.applyRelationHints(this.buildExistsIntentFromIntent(intent)),
 					{
 						...(this.ctx.dialectCapabilities && {
@@ -1277,10 +1234,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			...this.ctx.planOptionsOverride,
 		};
 
-		const planReport = this.planWithAmbiguityHandling(
-			intentWithHints,
-			planOptions,
-		);
+		const planReport = this.planBuiltIntent(intentWithHints, planOptions);
 
 		const compileOptions: {
 			schemaName?: string;
@@ -1379,7 +1333,9 @@ export class QueryBuilderImpl<TResult = unknown>
 	 *   orm.select('posts').where(eq('user_id', outerRef('id'))).count({ as: 'n' }).asExpr('postCount'),
 	 * ])
 	 */
-	asExpr(alias: string): ExpressionSpec {
+	asExpr<const TAlias extends string>(
+		alias: TAlias,
+	): AliasedExprColumn<TAlias> {
 		// A select builder always converts: toSubqueryExpression never returns
 		// undefined for it.
 		return (toSubqueryExpression(this, 'asExpr') as SubqueryExpression).asExpr(
@@ -1629,10 +1585,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		const planReport =
 			page !== undefined
 				? this.planWith(undefined, true, intent)
-				: this.planWithAmbiguityHandling(
-						this.applyRelationHints(intent),
-						planOptions,
-					);
+				: this.planBuiltIntent(this.applyRelationHints(intent), planOptions);
 		const compileOptions = this.compileOptions();
 		if (page !== undefined) {
 			requestCursorRead(compileOptions, {
@@ -1723,97 +1676,11 @@ export class QueryBuilderImpl<TResult = unknown>
 	 * Handle ambiguity based on strict mode setting.
 	 */
 
-	/**
-	 * Thin wrapper around the planner that applies the same ambiguity-handling
-	 * logic as `plan()` (the builder method).  Used by exists/existsDump paths
-	 * which build their own planOptions and therefore cannot call `this.plan()`
-	 * directly (which would rebuild the intent from scratch).
-	 *
-	 * FIND-016: exists() / existsDump() called the raw planner function directly,
-	 * bypassing the ambiguity catch that lives in the builder's plan() wrapper.
-	 */
+	/** Plan an intent already built, with this builder's default filters. */
 	/** @internal — called by stream-impl */
-	planWithAmbiguityHandling(
-		intent: QueryIntent,
-		planOptions: PlanOptions,
-	): PlanReport {
+	planBuiltIntent(intent: QueryIntent, planOptions: PlanOptions): PlanReport {
 		planOptions = this.withDefaultFilterPlanOptions(planOptions);
-		try {
-			return planInScope(intent, this.ctx.model, planOptions, {});
-		} catch (error) {
-			if (error instanceof AmbiguousPlanError) {
-				return this.handleAmbiguity(error, intent, planOptions);
-			}
-			throw error;
-		}
-	}
-
-	private handleAmbiguity(
-		error: AmbiguousPlanError,
-		intent: QueryIntent,
-		basePlanOptions: PlanOptions = {},
-	): PlanReport {
-		const candidates = this.ctx.model
-			.getRelationsFrom(error.sourceTable)
-			.filter(
-				(relation) =>
-					relation.target === error.targetTable &&
-					error.options.includes(relation.name),
-			);
-		if (
-			this.getEffectiveStrictMode() ||
-			(candidates.length > 1 &&
-				candidates.every((relation) =>
-					isDeclaredNamedForeignKeyRelation(this.ctx.model, relation),
-				))
-		) {
-			// Strict mode: convert to AmbiguousRelationError and throw
-			throw new AmbiguousRelationError(
-				error.sourceTable,
-				error.targetTable,
-				error.options,
-			);
-		}
-
-		// Lenient mode: deterministic tie-break — sort alphabetically so that
-		// schema definition order does not influence which relation is chosen.
-		// This ensures stable query results across schema refactoring.
-		// FIND-015: picking options[0] without sorting is non-deterministic.
-		const sortedOptions = error.options.slice().sort();
-		const firstRelation = sortedOptions[0];
-		if (!firstRelation) {
-			throw error; // Safety: should never happen
-		}
-
-		const disambiguateKey = `${error.sourceTable}.${error.targetTable}`;
-		const planOptions: PlanOptions = {
-			...basePlanOptions,
-			disambiguate: {
-				...basePlanOptions.disambiguate,
-				[disambiguateKey]: firstRelation, // alphabetically-first (see sortedOptions)
-			},
-		};
-
-		// Re-plan with disambiguation
-		const result = planInScope(intent, this.ctx.model, planOptions, {});
-
-		// Add warning about automatic disambiguation.
-		// The chosen relation is the alphabetically-first name (deterministic
-		// tie-break), not insertion order, so schema refactoring cannot silently
-		// change query results.
-		const warning = {
-			code: 'AMBIGUOUS_RELATION' as const,
-			message:
-				`Ambiguous relation to '${error.targetTable}' from '${error.sourceTable}' ` +
-				`was automatically resolved to '${firstRelation}' (alphabetical tie-break). ` +
-				`Available options: ${sortedOptions.join(', ')}.`,
-			suggestion: `Use { via: '${firstRelation}' } or another option to make this explicit.`,
-		};
-
-		return {
-			...result,
-			warnings: [...result.warnings, warning],
-		};
+		return planInScope(intent, this.ctx.model, planOptions, {});
 	}
 
 	/**
@@ -1866,7 +1733,6 @@ export class QueryBuilderImpl<TResult = unknown>
 		builder.isDistinctQuery = this.isDistinctQuery;
 		builder.distinctOnColumns = [...this.distinctOnColumns];
 		builder.skipDefaultFilters = this.skipDefaultFilters;
-		builder.strictModeOverride = this.strictModeOverride;
 		builder.limitValue = this.limitValue;
 		builder.offsetValue = this.offsetValue;
 		builder.lockIntent = this.lockIntent;
@@ -1934,7 +1800,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	union(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	union(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'union',
@@ -1949,7 +1818,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	unionAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	unionAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'union',
@@ -1964,7 +1836,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	intersect(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	intersect(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'intersect',
@@ -1979,7 +1854,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	intersectAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	intersectAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'intersect',
@@ -1994,7 +1872,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	except(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	except(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'except',
@@ -2009,7 +1890,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	exceptAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	exceptAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'except',

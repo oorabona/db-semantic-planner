@@ -69,7 +69,7 @@ const qv = [0.1, 0.2, 0.3]; // query vector (same dimension as stored vectors)
 
 const results = orm
   .select('embeddings')
-  .include('symbols', { join: 'inner' })        // INNER JOIN — filter root rows
+  .include('symbol', { join: 'inner' })         // INNER JOIN — filter root rows
   .columns(['*', cosineDistance('vector', qv).as('score')])  // similarity score in SELECT
   .where(cosineDistance('vector', qv).gte(0.5))      // threshold filter
   .orderBy(rawDistance('vector', qv), 'asc')         // ANN index-friendly ORDER BY
@@ -249,7 +249,7 @@ const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
 const qv = [0.1, 0.2, 0.3];
 
 orm.select('embeddings')
-  .include('symbols', { join: 'inner' })   // INNER JOIN — drops embeddings with no symbol
+  .include('symbol', { join: 'inner' })   // INNER JOIN — drops embeddings with no symbol
   .columns(['*', cosineDistance('vector', qv).as('score')])
   .orderBy(rawDistance('vector', qv), 'asc')
   .dump();

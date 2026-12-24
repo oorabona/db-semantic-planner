@@ -48,10 +48,10 @@ describe('table-ref-factory coverage', () => {
 				'derived',
 				'user',
 				'ColumnRef',
-				['*', 'groups', 'id', 'other', 'otherId', 'user', 'userId', 'users'],
+				['*', 'id', 'other', 'otherId', 'user', 'userId'],
 			],
 			['starColumn', '*', 'AllColumns', ['*', 'id']],
-			['starDerived', '*', 'AllColumns', ['*', '*_id', 'id', 'users']],
+			['starDerived', '*', 'AllColumns', ['*', '*_id', 'id']],
 		])(
 			'lists the overlapping %s key once with its existing value',
 			(name, key, brand, keys) => {
@@ -72,7 +72,6 @@ describe('table-ref-factory coverage', () => {
 				expect(table[key][BRAND]).toBe(brand);
 				for (const orm of [
 					createOrm({ schema: db, adapter }),
-					createOrm({ schema: db, adapter, suppressDxWarnings: true }),
 					createOrm({ model: db.model, adapter }),
 				]) {
 					const table = orm.tables[name];
@@ -280,13 +279,6 @@ describe('table-ref-factory coverage', () => {
 			expect(desc?.enumerable).toBe(true);
 			expect(desc?.configurable).toBe(true);
 		});
-
-		it('should handle inverse relations', () => {
-			const ref = createRelationRef('users', 'belongsTo', model);
-			// Access posts via inverse relation
-			const posts = (ref as unknown as Record<string, unknown>).posts;
-			expect(posts[BRAND]).toBe('RelationRef');
-		});
 	});
 
 	describe('createTableRef', () => {
@@ -440,13 +432,6 @@ describe('table-ref-factory coverage', () => {
 			expect(desc).toBeDefined();
 			expect(desc?.enumerable).toBe(true);
 			expect(desc?.configurable).toBe(true);
-		});
-
-		it('should handle inverse relations', () => {
-			const ref = createTableRef('users', model);
-			// posts should be available as inverse relation
-			const posts = (ref as unknown as Record<string, unknown>).posts;
-			expect(posts[BRAND]).toBe('RelationRef');
 		});
 
 		it('should skip self-referential inverse relations', () => {
@@ -729,7 +714,7 @@ describe('table-ref-factory coverage', () => {
 
 			it.each(maps)('returns each relation from a table of %s', (_, tables) => {
 				expect(
-					['toString', '_type', 'valueOf', 'hasOwnProperty'].map((name) =>
+					['toString', '_type', 'value', 'site_hasOwnProperty'].map((name) =>
 						read(tables.sites, name),
 					),
 				).toStrictEqual([
@@ -739,7 +724,7 @@ describe('table-ref-factory coverage', () => {
 					[
 						'RelationRef',
 						{ target: 'hasOwnProperty', type: 'hasMany' },
-						['hasOwnProperty'],
+						['site_hasOwnProperty'],
 					],
 				]);
 			});
@@ -748,7 +733,7 @@ describe('table-ref-factory coverage', () => {
 				'returns each relation after a relation of %s',
 				(_, tables) => {
 					expect(
-						['toString', '_type', 'valueOf', 'hasOwnProperty'].map((name) =>
+						['toString', '_type', 'value', 'site_hasOwnProperty'].map((name) =>
 							read(tables.crews.site, name),
 						),
 					).toStrictEqual([
@@ -770,7 +755,7 @@ describe('table-ref-factory coverage', () => {
 						[
 							'RelationRef',
 							{ target: 'hasOwnProperty', type: 'hasMany' },
-							['site', 'hasOwnProperty'],
+							['site', 'site_hasOwnProperty'],
 						],
 					]);
 				},

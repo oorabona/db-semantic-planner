@@ -1365,6 +1365,19 @@ employees | select name, title, manager.name
 
 The same refusal applies to a chained traversal such as `manager.manager.name`.
 
+### Conditions on a Hierarchy
+
+A condition on `allReports` or `managementChain` reads every level. This keeps the employees who have employee 7 below
+them, at any level:
+
+```nql
+employees | where some(allReports, id = 7)
+```
+
+A depth is not supported in a condition: `allReports[3].name = 'Ada'` is refused with a message that names the path to
+write, `allReports.name`. For one level, use `directReports` or `manager`. The forms, costs and limits are in
+[Conditions on a Hierarchy](../guide/includes.md#conditions-on-a-hierarchy).
+
 ### Recursive Ancestors (CTE)
 
 `managementChain` walks from the immediate manager toward the root. The correlated scalar aggregate tracks non-null referenced keys, stops before a node repeats, without an error, and stops at the relation's `maxDepth` (10 here).
@@ -2113,7 +2126,7 @@ SELECT users.*, "userRoles_lat_0".id AS "userRoles.id", "userRoles_lat_0".user_i
 Supports dotted paths for nested relations — all ancestors in the path are automatically switched to LATERAL:
 
 ```nql
-users | select *, userRoles.* | limit userRoles.role 1
+users | select *, userRoles.*, userRoles.role.* | limit userRoles.role 1
 ```
 
 *Schema: test-locking*
@@ -2325,7 +2338,7 @@ Requires a self-referencing FK with roles defined in the schema:
 
 Each include column uses its explicit alias, or its declared model name when no alias is supplied. Physical database names never become payload keys: `dbCasing` affects SQL references only. This includes aliases that happen to equal a physical name and bigint read conversions, which run under the public key.
 
-A relation uses the requested include name at every depth. For example, `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, even when the model resolves that child to a relation named `post_comments`.
+A non-recursive include returns its rows under the relation's own name at every depth; a recursive one keeps the name you wrote. For example, `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`. The name is one that the table declares, or that `schema()` derives: see [Relation names](../guide/includes.md#relation-names).
 
 NQL's unaliased `relation.column` label is a default flat label, not an explicit alias. Flat SQL keeps that label; nested JSON uses the column's declared name. An explicit `as` supplies the public column key.
 

@@ -43,7 +43,7 @@ const advancedSchema = schema({
 	},
 	orders: {
 		id: { type: 'integer', primaryKey: true },
-		productId: ref('products'),
+		productId: ref('products', { inverse: 'orders' }),
 		quantity: 'integer',
 		totalPrice: 'decimal',
 		customerName: 'string',
@@ -52,7 +52,7 @@ const advancedSchema = schema({
 	},
 	reviews: {
 		id: { type: 'integer', primaryKey: true },
-		productId: ref('products'),
+		productId: ref('products', { inverse: 'reviews' }),
 		rating: 'integer',
 		comment: { type: 'string', nullable: true },
 		reviewerName: 'string',
