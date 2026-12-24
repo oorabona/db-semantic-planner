@@ -31,7 +31,7 @@ import {
 	outputNameFields,
 } from './expression-read-options.js';
 import type { ColumnRef } from './table-ref.js';
-import type { ExpressionSpec } from './types.js';
+import type { AliasedExprColumn } from './types.js';
 
 // ============================================================================
 // Internal Helpers
@@ -174,7 +174,10 @@ export class WindowBuilder {
 	 * @example
 	 * columns(['id', rowNumber().orderBy('date').as('rn')])
 	 */
-	as(alias: string, options?: ExpressionReadOptions): ExpressionSpec {
+	as<const TAlias extends string>(
+		alias: TAlias,
+		options?: ExpressionReadOptions,
+	): AliasedExprColumn<TAlias> {
 		const { js } = outputNameFields('as', alias, options);
 		return brandIssuedValue(
 			{
@@ -185,7 +188,7 @@ export class WindowBuilder {
 			},
 			EXPRESSION_BRAND,
 			true as const,
-		);
+		) as unknown as AliasedExprColumn<TAlias>;
 	}
 
 	/**
