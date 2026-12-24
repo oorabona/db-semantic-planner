@@ -19,6 +19,7 @@ import {
 	InvalidOperationError,
 	isSqlRaw,
 	POSTGRESQL_CAPABILITIES,
+	UnsafeOperationError,
 } from '@dbsp/core';
 import {
 	assertCompatibleValue,
@@ -1714,6 +1715,15 @@ export function compileNqlWriteSourcePolicy(
 	return { predicate, parameters: state.parameters };
 }
 
+/** A statement without a WHERE writes the whole table: the intent must say so. */
+function assertWholeTableAuthorized(intent: UpdateIntent | DeleteIntent): void {
+	if (intent.where || intent.allowAll === true) return;
+	throw new UnsafeOperationError(
+		intent.type,
+		'WHERE clause required. Add `where` to the intent, or `allowAll: true` to write every row.',
+	);
+}
+
 // ============================================================================
 // compileUpdate
 // ============================================================================
@@ -1727,6 +1737,7 @@ export function compileUpdate(
 	_options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
+	assertWholeTableAuthorized(intent);
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
@@ -2039,6 +2050,7 @@ export function compileDelete(
 	_options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
+	assertWholeTableAuthorized(intent);
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();

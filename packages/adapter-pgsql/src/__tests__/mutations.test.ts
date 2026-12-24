@@ -18,7 +18,14 @@ import {
 	schema as schemaFn,
 } from '@dbsp/core';
 
-import type { ColumnIR, ModelIR, TableIR } from '@dbsp/types';
+import { compile as compileNql } from '@dbsp/nql';
+import type {
+	ColumnIR,
+	DeleteIntent,
+	ModelIR,
+	TableIR,
+	UpdateIntent,
+} from '@dbsp/types';
 
 import type { Node } from '@pgsql/types';
 import { describe, expect, it } from 'vitest';
@@ -1715,6 +1722,101 @@ describe('DELETE with notExists / exists WHERE (DELETE-NOT-EXISTS)', () => {
 				'PgAdapter compilation requires a ModelIR; pass { model } to the adapter or to the compile options.',
 			),
 		);
+	});
+});
+
+describe('whole-table authorization of direct intents (#1686)', () => {
+	const database = schemaFn({
+		orders: { id: { type: 'integer', primaryKey: true }, status: 'text' },
+	});
+	const adapter = createPgCompileOnlyAdapter({ model: database.model });
+	const fix =
+		'WHERE clause required. Add `where` to the intent, or `allowAll: true` to write every row.';
+	const remove: DeleteIntent = { type: 'delete', table: 'orders' };
+	const update: UpdateIntent = {
+		type: 'update',
+		table: 'orders',
+		set: { status: 'closed' },
+	};
+	const compile = {
+		direct: (intent: DeleteIntent | UpdateIntent) =>
+			intent.type === 'delete'
+				? adapter.compileDelete(intent)
+				: adapter.compileUpdate(intent),
+		bundle: (intent: DeleteIntent | UpdateIntent) =>
+			adapter.compile({ mutation: intent }, { model: database.model }),
+	};
+
+	it.each([
+		['direct', 'delete', remove],
+		['direct', 'update', update],
+		['bundle', 'delete', remove],
+		['bundle', 'update', update],
+	] as const)(
+		'refuses a %s %s without where unless allowAll is true',
+		(entry, operation, intent) => {
+			const refusal = expect.objectContaining({
+				name: 'UnsafeOperationError',
+				message: `Unsafe ${operation}: ${fix}`,
+				operation,
+				fix,
+			});
+			expect(() => compile[entry](intent)).toThrow(refusal);
+			expect(() => compile[entry]({ ...intent, allowAll: false })).toThrow(
+				refusal,
+			);
+		},
+	);
+
+	it.each(['direct', 'bundle'] as const)(
+		'compiles a %s intent that says it writes every row',
+		(entry) => {
+			const deleted = compile[entry]({ ...remove, allowAll: true });
+			expect([deleted.sql, deleted.parameters]).toEqual([
+				'DELETE FROM orders',
+				[],
+			]);
+			const updated = compile[entry]({ ...update, allowAll: true });
+			expect([updated.sql, updated.parameters]).toEqual([
+				'UPDATE orders SET status = $1',
+				['closed'],
+			]);
+		},
+	);
+
+	it.each(['direct', 'bundle'] as const)(
+		'compiles a filtered %s intent without allowAll',
+		(entry) => {
+			const deleted = compile[entry]({ ...remove, where: eq('id', 7) });
+			expect([deleted.sql, deleted.parameters]).toEqual([
+				'DELETE FROM orders WHERE orders.id = $1',
+				[7],
+			]);
+			const updated = compile[entry]({ ...update, where: eq('id', 7) });
+			expect([updated.sql, updated.parameters]).toEqual([
+				'UPDATE orders SET status = $1 WHERE orders.id = $2',
+				['closed', 7],
+			]);
+		},
+	);
+
+	it.each([
+		[
+			'delete from orders | select id',
+			'DELETE FROM orders RETURNING orders.id AS id',
+			[],
+		],
+		[
+			"update orders set status = 'closed'",
+			'UPDATE orders SET status = $1',
+			['closed'],
+		],
+	])('keeps the NQL authorization of %s', (text, sql, parameters) => {
+		const { ast } = compileNql(text, database.model, undefined, {
+			allowUnfilteredMutations: true,
+		});
+		const compiled = adapter.compile(ast!, { model: database.model });
+		expect([compiled.sql, compiled.parameters]).toEqual([sql, parameters]);
 	});
 });
 

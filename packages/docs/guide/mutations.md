@@ -828,9 +828,34 @@ an ordinary update.
 | `orm.delete()` | Requires `.where()` — throws `UnsafeOperationError` without it |
 | `orm.updateAll()` | No WHERE required — explicit opt-in for full-table update |
 | `orm.deleteAll()` | No WHERE required — explicit opt-in for full-table delete |
+| Update or delete intent given to an adapter | Requires `where`, or `allowAll: true` to write every row — throws `UnsafeOperationError` otherwise |
 | `values()` / `doUpdate()` / `set()` | Column keys and value types are checked; INSERT requiredness remains database-enforced until default/serial metadata is modeled |
 
 These rules prevent silent data loss from forgotten filter conditions.
+
+An intent compiled without the builders follows the same rule:
+
+```typescript
+import { UnsafeOperationError } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const adapter = createPgCompileOnlyAdapter({ model: db.model });
+
+let refused = false;
+try {
+  adapter.compileDelete({ type: 'delete', table: 'posts' });
+} catch (error) {
+  refused = error instanceof UnsafeOperationError;
+}
+console.log(refused); // true
+
+const everyRow = adapter.compileDelete({
+  type: 'delete',
+  table: 'posts',
+  allowAll: true,
+});
+console.log(everyRow.sql); // DELETE FROM posts
+```
 
 ---
 

@@ -954,6 +954,7 @@ describe('domain assignment inputs', () => {
 					type: 'update',
 					table: 'documents',
 					set: { doc: '[]', nested: '[]' },
+					allowAll: true,
 				},
 				{ model },
 			);
@@ -1165,7 +1166,7 @@ update documents set doc = ${array} where id in (one) | select id`.all(),
 						0: { get: () => bytes },
 					});
 					const array = adapter.compileUpdate(
-						{ type: 'update', table: 'target', set: { data } },
+						{ type: 'update', table: 'target', set: { data }, allowAll: true },
 						{ model },
 					);
 					(array.parameters[0] as Buffer[])[0]![0] = 2;
@@ -1480,7 +1481,12 @@ update documents set doc = ${array} where id in (one) | select id`.all(),
 				get: () => (++reads === 1 ? 'safe' : 'changed'),
 			});
 			const statement = adapter.compileUpdate(
-				{ type: 'update', table: 'target', set: { tags: '{old}' } },
+				{
+					type: 'update',
+					table: 'target',
+					set: { tags: '{old}' },
+					allowAll: true,
+				},
 				{ model: definition.model },
 			);
 			const rebuilt = rebuildCompiledQuery(statement, {
