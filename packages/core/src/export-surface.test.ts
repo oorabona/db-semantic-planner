@@ -105,10 +105,10 @@ const internalAdditions = [
 	'compileCacheVerificationReceipt',
 	'enableCompileCacheVerification',
 	'observeCompileCache',
-	// FK declaration and catalog provenance shared by the adapter and CLI.
+	// FK declaration and catalog provenance shared by core and the adapter.
 	'readForeignKeyName',
 	'recordForeignKeyName',
-	// The rules on foreign key attributes, shared by the adapter and CLI.
+	// The rules on foreign key attributes, shared by core and the adapter.
 	'describeForeignKeyProblem',
 	'foreignKeyAttributeProblem',
 	'statedForeignKeyAttributes',
@@ -117,9 +117,20 @@ const internalAdditions = [
 	'elsewhereMessage',
 	'invisibleQualifierMessage',
 	'severalBranchesMessage',
+	// An introspected model as a schema: the CLI prints it (#1904).
+	'notExpressedMessage',
+	'schemaName',
+	'translatedPrimaryKey',
+	'translateIntrospectedModel',
 ];
 // The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
-const internalTypeAdditions = ['PlanScope'];
+const internalTypeAdditions = [
+	'PlanScope',
+	// The answers and the result of that translation.
+	'NotExpressed',
+	'SchemaTranslationAnswers',
+	'TranslatedSchema',
+];
 const rootNames = [
 	'NotYetSupportedError',
 	...names(before.root.declarations).filter((name) => !excluded.has(name)),

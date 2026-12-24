@@ -43,16 +43,13 @@ export {
 } from './ddl/schema-diff.js';
 export { showIncludedValues } from './included-values.js';
 export { truncatePgIdentifier } from './physical-model/automatic-indexes.js';
-export {
-	assertPgExportedForeignKeyNames,
-	pgUniqueConstraintName,
-} from './physical-model/index.js';
-export { observedPgUniqueConstraintsByTable } from './physical-model/observed-constraints.js';
+export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
 export {
 	connectPgCheckout,
 	queryPgCheckout,
 	releasePgCheckout,
 } from './pool-checkout.js';
+export { pgSchemaTranslationAnswers } from './schema-translation.js';
 export type {
 	PgApplicationStepTx,
 	PgMigrateApplicationStep,

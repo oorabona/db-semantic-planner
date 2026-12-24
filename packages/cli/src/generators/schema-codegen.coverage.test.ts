@@ -892,6 +892,27 @@ describe('CODEX-11: SQL-expression defaults round-trip', () => {
 		expect(result).toContain("{ sql: 'nextval(\\'seq\\'::regclass)' }");
 		expect(result).not.toContain('[object Object]');
 	});
+
+	it('refuses a default whose shape has no known text', () => {
+		const { model } = schema({
+			employees: { id: { type: 'integer', primaryKey: true } },
+		});
+		const employees = model.getTable('employees') as TableIR;
+		const [id] = employees.columns;
+		const broken = {
+			...model,
+			tables: new Map([
+				[
+					'employees',
+					{ ...employees, columns: [{ ...id, default: { sql: 42 } }] },
+				],
+			]),
+		};
+
+		expect(() => generateSchemaCode(broken)).toThrow(
+			'[schema-codegen] Unrecognized default shape: {"sql":42}',
+		);
+	});
 });
 
 describe('CODEX-14: string defaults are properly escaped', () => {
