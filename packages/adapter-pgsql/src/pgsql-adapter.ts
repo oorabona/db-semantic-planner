@@ -560,7 +560,10 @@ import {
 	transactionTimeoutStatements,
 } from './transaction-timeouts.js';
 import { validateIdentifier } from './validate.js';
-import { disambiguateNqlWriteSources } from './write-source-names.js';
+import {
+	declaredTableNamed,
+	disambiguateNqlWriteSources,
+} from './write-source-names.js';
 import {
 	isCatalogUuidColumn,
 	isCatalogUuidDeclaration,
@@ -5063,10 +5066,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const retainReadScope = (
 			read: QueryIntent,
 			position: number,
-			viaNamesake = false,
+			physical = false,
 		): void => {
 			for (const name of legacyReadSources(read, model))
-				retainBinding(name, position, viaNamesake);
+				retainBinding(name, position, physical);
 			const select = read.select;
 			const aggregates =
 				select?.type === 'aggregate'
@@ -5092,22 +5095,24 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			}
 		};
 		const legacyVisited = new Set<string>();
-		const namesakeDependencies = new Set<string>();
+		// The bindings that a write reads by name alone: their tables are physical.
+		const physicalReads = new Set<string>();
 		const retainBinding = (
 			name: string,
 			before: number,
-			viaNamesake = false,
+			physical = false,
 		): void => {
 			const position = bindingPositions.get(name);
 			if (position === undefined || position >= before) return;
 			referencedBeforeLeaf.add(name);
 			if (capturedBindings.has(name)) return;
-			if (viaNamesake) namesakeDependencies.add(name);
-			if (legacyVisited.has(name)) return;
+			if (legacyVisited.has(name) && (!physical || physicalReads.has(name)))
+				return;
+			if (physical) physicalReads.add(name);
 			legacyVisited.add(name);
 			const read = bundle.bindings?.get(name);
 			if (read !== undefined)
-				retainReadScope(read, position, viaNamesake || finalNames.has(name));
+				retainReadScope(read, position, physical || finalNames.has(name));
 		};
 		for (const [position, name] of orderedBindings.entries()) {
 			const mutation = bundle.runtimeBindings?.has(name)
@@ -5130,11 +5135,16 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						mutation.source,
 						model,
 					)) {
-						retainBinding(name, position);
+						retainBinding(name, position, true);
 					}
 				}
 				if (mutation.sourceKind !== 'declared')
-					retainBinding(mutation.source, position);
+					retainBinding(
+						mutation.source,
+						position,
+						mutation.sourceKind === undefined &&
+							mutation.sourceQuery === undefined,
+					);
 				if (
 					mutation.sourceKind === undefined &&
 					mutation.sourceQuery !== undefined &&
@@ -5146,27 +5156,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const shadowedBindings = new Set(
 			localCteNames.filter((name) => referencedBeforeLeaf.has(name)),
 		);
-		if (bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte')) {
-			for (const name of namesakeDependencies) {
-				const read = bundle.bindings?.get(name);
-				if (
-					read === undefined ||
-					shadowedBindings.has(name) ||
-					!finalNames.has(read.from) ||
-					getRelationalReadPolicy(read) !== undefined
-				)
-					continue;
-				const position = bindingPositions.get(name)!;
-				if (
-					(bindingPositions.get(read.from) ?? position) >= position &&
-					model.getTable(read.from) !== undefined
-				)
-					throw new InvalidOperationError(
-						'NQL write source',
-						`The read binding '${name}' uses the physical table '${read.from}' with a recursive CTE namesake. Give the CTE a distinct name.`,
-					);
-			}
-		}
 		const bindingNamesInOrder = removeShadowedNqlBindingNames(
 			orderedBindings,
 			localCteNames.filter((name) => !shadowedBindings.has(name)),
@@ -5430,13 +5419,22 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				bindingProjections.get(queryIntent.from)?.sourceTypeUnresolved
 					? { ...compiled, sourceTypeUnresolved: true }
 					: compiled;
+			const body = requireStatementAst(compiled, `NQL binding '${name}'`);
+			const hidden =
+				rawCteNames.size > 0 &&
+				physicalReads.has(name) &&
+				!shadowedBindings.has(name)
+					? declaredTableNamed(body, finalNames)
+					: undefined;
+			if (hidden !== undefined)
+				throw new InvalidOperationError(
+					'NQL write source',
+					`The read binding '${name}' uses the physical table '${hidden}' with a recursive CTE namesake. Give the CTE a distinct name.`,
+				);
 			ctes.push(
 				commonTableExpression(
 					cteName,
-					shiftParameters(
-						requireStatementAst(compiled, `NQL binding '${name}'`),
-						parameters.length,
-					),
+					shiftParameters(body, parameters.length),
 				),
 			);
 			parameters.push(...compiled.parameters);
