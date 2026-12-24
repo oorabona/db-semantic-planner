@@ -411,7 +411,16 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			 CREATE TABLE $s.events_1 PARTITION OF $s.events FOR VALUES IN (1) PARTITION BY LIST (kind);
 			 CREATE TABLE $s.events_1_1 PARTITION OF $s.events_1 FOR VALUES IN (1)`,
 		);
-		await apply(render(await introspectSource()));
+		const model = await introspectSource();
+		const pair = (name: string) => [{ name, columns: ['tenant', 'kind'] }];
+		expect(model.uniqueConstraints).toEqual(
+			new Map([
+				['events', pair('events_pair')],
+				['events_1', pair('events_1_tenant_kind_key')],
+				['events_1_1', pair('events_1_1_tenant_kind_key')],
+			]),
+		);
+		await apply(render(model));
 		const expected = [
 			'events | events_pair | UNIQUE (tenant, kind)',
 			'events_1 | events_1_tenant_kind_key | UNIQUE (tenant, kind)',
@@ -466,6 +475,57 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			`CREATE TABLE "${COPY}"."offices" (\n  "code" INT4,\n  "area" INT4\n);`,
 			offices,
 		]);
+	});
+
+	it('lists the multi-column constraints beside the tables', async () => {
+		await createSource(
+			`CREATE TABLE $s.employees (
+				area integer, code integer, note text, badge integer,
+				CONSTRAINT employees_pair UNIQUE NULLS NOT DISTINCT (code, area) INCLUDE (note),
+				CONSTRAINT employees_deferred UNIQUE (area, badge) DEFERRABLE INITIALLY DEFERRED,
+				CONSTRAINT employees_badge UNIQUE (badge) INCLUDE (area)
+			);
+			 CREATE UNIQUE INDEX employees_lookup ON $s.employees (code, note);
+			 CREATE TABLE $s.offices (code integer, area integer, CONSTRAINT offices_pair UNIQUE (code, area))`,
+		);
+		const all = await introspectSource({ exclude: ['offices'] });
+		expect(all.uniqueConstraints).toEqual(
+			new Map([
+				[
+					'employees',
+					[
+						{
+							name: 'employees_deferred',
+							columns: ['area', 'badge'],
+							deferrable: true,
+							initiallyDeferred: true,
+						},
+						{
+							name: 'employees_pair',
+							columns: ['code', 'area'],
+							include: ['note'],
+							nullsNotDistinct: true,
+						},
+					],
+				],
+			]),
+		);
+		expect(all.getTable('employees')).toBeDefined();
+		expect(all.getTable('employees')?.uniqueConstraints).toBeUndefined();
+		const deferred = {
+			name: 'employees_deferred',
+			columns: ['area', 'badge'],
+			deferrable: true,
+			initiallyDeferred: true,
+		};
+		for (const [columns, expected] of [
+			['area', new Map()],
+			['area, code', new Map()],
+			['area, badge', new Map([['employees', [deferred]]])],
+		] as const)
+			expect(
+				(await introspectAsReader(columns, 'employees')).uniqueConstraints,
+			).toEqual(expected);
 	});
 
 	it('leaves out a constraint on a column the role cannot read', async () => {
@@ -666,6 +726,7 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 				'Table "room" has no primary key',
 				warning,
 			]);
+			expect(model.uniqueConstraints).toEqual(new Map());
 			expect(render(model)).toEqual([
 				`CREATE TABLE "${COPY}"."room" (\n  "r" INT4RANGE,\n  "valid" DATERANGE\n);`,
 			]);

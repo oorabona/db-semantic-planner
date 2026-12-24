@@ -715,7 +715,9 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 
 		expect(mockCanonicalizeExpressionSurfaces).not.toHaveBeenCalled();
 		expect(onWarning).toHaveBeenCalledWith(
-			expect.stringContaining('Could not canonicalize one CHECK constraint'),
+			expect.stringContaining(
+				'Could not canonicalize CHECK constraint "users_age_check" on table "users"',
+			),
 		);
 		expect(logged).not.toHaveBeenCalled();
 		expect(diff.changes.map((change) => change.kind)).toEqual([
@@ -739,7 +741,7 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 
 		expect(warning.mock.calls).toEqual([
 			[
-				'Warning: Could not canonicalize one CHECK constraint with PostgreSQL; falling back to best-effort raw string comparison. Inspect the warning table and constraint fields for its identity. Reason: permission denied to create temporary tables in database "dbsp_test"',
+				'Warning: Could not canonicalize CHECK constraint "users_age_check" on table "users" with PostgreSQL; falling back to best-effort raw string comparison. Reason: permission denied to create temporary tables in database "dbsp_test"',
 			],
 		]);
 	});
@@ -773,7 +775,7 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 			'alter_column_default',
 		]);
 		expect(onWarning).toHaveBeenCalledWith(
-			expect.stringContaining('Could not canonicalize one column default'),
+			'Could not canonicalize the default of column "state" on table "users" with PostgreSQL; falling back to verbatim raw comparison. Reason: permission denied to create temporary tables in database "dbsp_test"',
 		);
 	});
 
@@ -986,7 +988,7 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 					name: 'jobs_status_check',
 					constraint: 'jobs_status_check',
 					message:
-						'Could not canonicalize one CHECK constraint with PostgreSQL; falling back to best-effort raw string comparison. Inspect the warning table and constraint fields for its identity. Reason: unsafe use of new value "pending" of enum type status',
+						'Could not canonicalize CHECK constraint "jobs_status_check" on table "jobs" with PostgreSQL; falling back to best-effort raw string comparison. Reason: unsafe use of new value "pending" of enum type status',
 					cause: new Error(
 						'unsafe use of new value "pending" of enum type status',
 					),
@@ -1327,7 +1329,7 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 					name: 'jobs_status_check',
 					constraint: 'jobs_status_check',
 					message:
-						'Could not canonicalize one CHECK constraint with PostgreSQL; falling back to best-effort raw string comparison. Inspect the warning table and constraint fields for its identity. Reason: scratch DDL failed',
+						'Could not canonicalize CHECK constraint "jobs_status_check" on table "jobs" with PostgreSQL; falling back to best-effort raw string comparison. Reason: scratch DDL failed',
 					cause: new Error('scratch DDL failed'),
 				});
 				return { desired: desiredModel, database: databaseModel };

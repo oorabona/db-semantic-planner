@@ -11088,6 +11088,49 @@ describe('PostgreSQL schema migration', () => {
 		).resolves.toMatchObject({ kind: 'no-drift' });
 	});
 
+	it('names the table and the CHECK that PostgreSQL refuses in the logged warning (#1832)', async () => {
+		const pool = await getTestPool();
+		const table: TableIR = {
+			name: 'refused_check_fixture',
+			columns: [{ name: 'id', type: 'integer', nullable: false }],
+			primaryKey: 'id',
+			foreignKeys: [],
+			indexes: [],
+		};
+		await expect(
+			migratePgInternal(pool, model([table]), { schema }),
+		).resolves.toMatchObject({ kind: 'applied' });
+
+		const warning = vi.fn();
+		setLogger({ warn: warning });
+		try {
+			await expect(
+				migratePgInternal(
+					pool,
+					model([
+						{
+							...table,
+							checkConstraints: [
+								{
+									name: 'refused_check_fixture_id_check',
+									expression: 'missing_function(id)',
+								},
+							],
+						},
+					]),
+					{ schema, mode: 'check' },
+				),
+			).rejects.toThrow('converge refuses change add_check_constraint');
+		} finally {
+			resetLogger();
+		}
+		expect(warning.mock.calls).toEqual([
+			[
+				'Warning: Could not canonicalize CHECK constraint "refused_check_fixture_id_check" on table "refused_check_fixture" with PostgreSQL; falling back to best-effort raw string comparison. Reason: function missing_function(integer) does not exist',
+			],
+		]);
+	});
+
 	it('does not warn for serial defaults or pristine defaulted tables', async () => {
 		const pool = await getTestPool();
 		const serialName = 'serial_default_no_warning_fixture';

@@ -21,6 +21,7 @@ import type {
 	ExtensionIR,
 	ForeignKeyIR,
 	IndexIR,
+	IntrospectionResult,
 	LogicalIdentity,
 	ModelIR,
 	OnDeleteAction,
@@ -55,6 +56,7 @@ import {
 } from './physical-model/automatic-indexes.js';
 import { makeObjectName } from './physical-model/index.js';
 import {
+	observedPgUniqueConstraintsByTable,
 	type PgObservedConstraints,
 	pgObservedConstraints,
 } from './physical-model/observed-constraints.js';
@@ -120,6 +122,9 @@ export interface IntrospectedModelIR extends ModelIR {
 	 * filled by this introspection; a live comparison refuses any live foreign key it examines without its fact.
 	 */
 	readonly foreignKeyFacts?: readonly PgLiveForeignKeyFact[];
+	readonly uniqueConstraints?: NonNullable<
+		IntrospectionResult['uniqueConstraints']
+	>;
 }
 
 // ============================================================================
@@ -2362,7 +2367,7 @@ async function readIntrospectionCatalog(
 	);
 
 	const foreignKeyFacts = liveForeignKeyFacts(raw.fks, schema);
-	return Object.assign(modelIR, {
+	const model = Object.assign(modelIR, {
 		// Beside the IR, as an own enumerable field, so a spread of the result keeps it.
 		foreignKeyFacts,
 		[pgIndexInventory]: raw.indexInventory,
@@ -2393,6 +2398,9 @@ async function readIntrospectionCatalog(
 		hierarchies,
 		introspectedAt: new Date(),
 		warnings,
+	});
+	return Object.assign(model, {
+		uniqueConstraints: observedPgUniqueConstraintsByTable(model),
 	}) as IntrospectedModelIR;
 }
 
