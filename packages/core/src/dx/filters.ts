@@ -39,16 +39,16 @@ import type {
 	WhereAnyIntent,
 	WhereComparisonIntent,
 	WhereExistsIntent,
+	WhereExistsSubqueryIntent,
 	WhereExpressionIntent,
 	WhereInIntent,
 	WhereIntent,
 	WhereLikeIntent,
 	WhereNotExistsIntent,
+	WhereNotExistsSubqueryIntent,
 	WhereNotIntent,
 	WhereNullIntent,
 	WhereOrIntent,
-	WhereRawExistsIntent,
-	WhereRawNotExistsIntent,
 	WhereRelationFilterIntent,
 } from '../intent-ast.js';
 import {
@@ -358,7 +358,7 @@ export function inArray(
 }
 
 /**
- * A subquery argument of `inSubquery`, `rawExists` and `rawNotExists`
+ * A subquery argument of `inSubquery`, `existsSubquery` and `notExistsSubquery`
  * (ADR 0011): a select query builder (its body keeps the builder's filter
  * policy), a `subquery(table)` builder (its body inherits the enclosing
  * filters) or a `SubqueryExpression`.
@@ -630,8 +630,10 @@ export function notExists(
 }
 
 /**
- * EXISTS with an arbitrary subquery (not FK-resolved).
+ * EXISTS over a structured subquery that no declared relation resolves.
  *
+ * The body is a structured query, not raw SQL: it follows the same quoting and
+ * parameter rules as any other query.
  * Use when the subquery does not follow a declared schema relation.
  * Pass a projection-free `orm.select(...)` builder, `subquery(table)` builder or
  * `SubqueryExpression`. An `orm.select(...)` body keeps its own filter policy; a
@@ -649,19 +651,26 @@ export function notExists(
  * @example
  * // EXISTS (SELECT 1 FROM audit_log WHERE audit_log.entity_type = 'login')
  * // Uncorrelated: no reference to the outer row — inner filter is a plain value.
- * rawExists(orm.select('audit_log').where(eq('entityType', 'login')))
+ * existsSubquery(orm.select('audit_log').where(eq('entityType', 'login')))
  *
  * @example
  * // EXISTS with a full query builder — polymorphic table, no FK to source
- * rawExists(orm.select('sessions').where(and(eq('status', 'active'), gt('expiresAt', new Date()))))
+ * existsSubquery(orm.select('sessions').where(and(eq('status', 'active'), gt('expiresAt', new Date()))))
  */
-export function rawExists(sq: SubqueryArgument): WhereRawExistsIntent {
-	return { kind: 'rawExists', subquery: subqueryBody(sq, 'rawExists') };
+export function existsSubquery(
+	sq: SubqueryArgument,
+): WhereExistsSubqueryIntent {
+	return {
+		kind: 'existsSubquery',
+		subquery: subqueryBody(sq, 'existsSubquery'),
+	};
 }
 
 /**
- * NOT EXISTS with an arbitrary subquery (not FK-resolved).
+ * NOT EXISTS over a structured subquery that no declared relation resolves.
  *
+ * The body is a structured query, not raw SQL: it follows the same quoting and
+ * parameter rules as any other query.
  * Use when the subquery does not follow a declared schema relation.
  * Pass a projection-free `orm.select(...)` builder, `subquery(table)` builder or
  * `SubqueryExpression`. An `orm.select(...)` body keeps its own filter policy; a
@@ -679,16 +688,21 @@ export function rawExists(sq: SubqueryArgument): WhereRawExistsIntent {
  * @example
  * // NOT EXISTS (SELECT 1 FROM bans WHERE bans.reason = 'spam')
  * // Uncorrelated: inner filter is a plain value, no reference to the outer row.
- * rawNotExists(orm.select('bans').where(eq('reason', 'spam')))
+ * notExistsSubquery(orm.select('bans').where(eq('reason', 'spam')))
  *
  * @example
  * // Correlated body in query WHERE
- * orm.select('users').where(rawNotExists(
+ * orm.select('users').where(notExistsSubquery(
  *   orm.select('bans').where(eq('userId', outerRef('id')))
  * ))
  */
-export function rawNotExists(sq: SubqueryArgument): WhereRawNotExistsIntent {
-	return { kind: 'rawNotExists', subquery: subqueryBody(sq, 'rawNotExists') };
+export function notExistsSubquery(
+	sq: SubqueryArgument,
+): WhereNotExistsSubqueryIntent {
+	return {
+		kind: 'notExistsSubquery',
+		subquery: subqueryBody(sq, 'notExistsSubquery'),
+	};
 }
 
 // ============================================================================

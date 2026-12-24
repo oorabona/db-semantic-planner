@@ -574,8 +574,11 @@ export interface HierarchyOptions {
  */
 export interface ListHierarchyOptions {
 	/**
-	 * The column that references the parent node (for adjacency list pattern).
-	 * This is used to auto-detect the self-referential relation.
+	 * The self-referencing foreign key column to follow, as declared in the
+	 * schema. On a table with several self-references it selects the
+	 * hierarchy; a column that is not a single-column self-referencing foreign
+	 * key with a relation in the direction asked is refused with the columns
+	 * that are.
 	 * @example 'parentCategoryId', 'parentId', 'managerId'
 	 */
 	readonly parentId: string;

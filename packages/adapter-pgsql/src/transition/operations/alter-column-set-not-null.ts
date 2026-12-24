@@ -18,6 +18,7 @@ import type {
 	ResourceAddress,
 	StepJournal,
 	TransactionalCompletionRecord,
+	TransitionRunMetadata,
 	TransitionSessionClient,
 } from '@dbsp/types';
 import type { EquivalenceResult } from '@dbsp/types/internal';
@@ -1144,8 +1145,14 @@ export function createAlterColumnSetNotNullOperationRuntime() {
 			client: TransitionExecutionClient,
 			operation: PhysicalOperation,
 			record: TransactionalCompletionRecord,
+			run?: TransitionRunMetadata,
 		) {
-			await appendCompletionJournal(clientQuery(client), operation, record);
+			await appendCompletionJournal(
+				clientQuery(client),
+				operation,
+				record,
+				run,
+			);
 		},
 		async commit(client: TransitionExecutionClient) {
 			await clientQuery(client).query('COMMIT');

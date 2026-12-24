@@ -5,6 +5,7 @@ import {
 	eq,
 	every,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -13,7 +14,6 @@ import {
 	planRecursive,
 	type QueryBuilder,
 	RawCteQueryBuilder,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -239,7 +239,7 @@ describe('default filters in composed reads', () => {
 					.select('edges')
 					.columns(['id'])
 					.where(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({ type: 'select', from: 'nodes' }),
 						),
 					),
@@ -406,7 +406,7 @@ describe('a name reads the visible CTE of that name', () => {
 						.select('users')
 						.columns(['id'])
 						.where(
-							rawExists(
+							existsSubquery(
 								new SubqueryExpression({
 									type: 'select',
 									from: 'posts',
@@ -473,7 +473,7 @@ describe('a name reads the visible CTE of that name', () => {
 						local
 							.from(batchValues([[2]], ['id'], ['int4'], { alias: 'users' }))
 							.where(
-								rawExists(
+								existsSubquery(
 									new SubqueryExpression({ type: 'select', from: 'users' }),
 								),
 							),
@@ -645,7 +645,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 	const W =
 		'WITH w AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t)';
 	const pathBody = () =>
-		rawExists(
+		existsSubquery(
 			new SubqueryExpression({
 				type: 'select',
 				from: 'entries',
@@ -694,7 +694,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		expect(
 			dumped(
 				underCte(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'entries',
@@ -713,7 +713,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		expect(
 			dumped(
 				underCte(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'entries',
@@ -767,11 +767,11 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		expect(
 			dumped(
 				under(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'users',
-							where: rawExists(
+							where: existsSubquery(
 								new SubqueryExpression({
 									type: 'select',
 									from: 'categories',
@@ -795,7 +795,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		expect(
 			dumped(
 				under(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'users',
@@ -826,7 +826,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		expect(
 			dumped(
 				walk(filtered, 'w').where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'entries',
@@ -901,7 +901,9 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 				walk(
 					off,
 					'w',
-					rawExists(new SubqueryExpression({ type: 'select', from: 'users' })),
+					existsSubquery(
+						new SubqueryExpression({ type: 'select', from: 'users' }),
+					),
 				).buildIntent(),
 				competing,
 			);
@@ -935,7 +937,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 					query: {
 						type: 'select',
 						from: 'w',
-						where: rawExists(
+						where: existsSubquery(
 							new SubqueryExpression({ type: 'select', from: 'users' }),
 						),
 					},
@@ -952,8 +954,8 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 				dumped(
 					walk(filtered, 'w').where(
 						and(
-							rawExists(off.select('users')),
-							rawExists(
+							existsSubquery(off.select('users')),
+							existsSubquery(
 								new SubqueryExpression({ type: 'select', from: 'users' }),
 							),
 						),
@@ -969,7 +971,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 				o
 					.from(batchValues([[id]], ['id'], ['int4'], { alias: 'b' }))
 					.where(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({ type: 'select', from: 'users' }),
 						),
 					);
@@ -1075,7 +1077,7 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 				body: () =>
 					under(
 						o.select('posts').where(
-							rawExists(
+							existsSubquery(
 								new SubqueryExpression({
 									type: 'select',
 									from: 'userProfiles',
@@ -1364,7 +1366,9 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 			.buildIntent().ctes[0]!;
 		const intent = new RawCteQueryBuilder('w', branches as never, adapter)
 			.where(
-				rawExists(new SubqueryExpression({ type: 'select', from: 'users' })),
+				existsSubquery(
+					new SubqueryExpression({ type: 'select', from: 'users' }),
+				),
 			)
 			.buildIntent();
 		expect(getRelationalReadPolicy(intent.query)).toBeUndefined();

@@ -258,7 +258,10 @@ describe('UPSERT-RAW: raw SQL in compileUpdate set()', () => {
 
 	it('AC-9: raw SQL without WHERE clause', () => {
 		const adapter = createRawMutationAdapter();
-		const intent = makeUpdateIntent({ last_parsed: sql('now()') });
+		const intent = {
+			...makeUpdateIntent({ last_parsed: sql('now()') }),
+			allowAll: true,
+		};
 
 		const result = adapter.compileUpdate(intent as any);
 
@@ -268,10 +271,13 @@ describe('UPSERT-RAW: raw SQL in compileUpdate set()', () => {
 
 	it('AC-10: multiple raw expressions in UPDATE SET', () => {
 		const adapter = createRawMutationAdapter();
-		const intent = makeUpdateIntent({
-			last_parsed: sql('now()'),
-			updated_at: sql('now()'),
-		});
+		const intent = {
+			...makeUpdateIntent({
+				last_parsed: sql('now()'),
+				updated_at: sql('now()'),
+			}),
+			allowAll: true,
+		};
 
 		const result = adapter.compileUpdate(intent as any);
 

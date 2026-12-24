@@ -28,6 +28,7 @@ import {
 	type ReferenceLeaf,
 } from './coerce.js';
 import { isRelationPathColumn } from './column-utils.js';
+import { Errors } from './errors.js';
 import { CALLBACK_SCOPE } from './symbols.js';
 import {
 	COLUMN_META,
@@ -43,6 +44,8 @@ type SubqueryField = string | ColumnRef<string, string, unknown>;
 // ============================================================================
 // Subquery Builder
 // ============================================================================
+
+type AggregateFn = 'count' | 'sum' | 'avg' | 'min' | 'max';
 
 /**
  * Fluent builder for scalar subqueries.
@@ -73,10 +76,7 @@ export class SubqueryBuilder {
 	private _select?: string;
 	private _selectExpression?: ExpressionIntent;
 	private _where?: WhereIntent;
-	private _aggregate?: {
-		fn: 'count' | 'sum' | 'avg' | 'min' | 'max';
-		field: string;
-	};
+	private _aggregate?: { fn: AggregateFn; field: string };
 
 	constructor(table: string) {
 		this._from = table;
@@ -119,8 +119,45 @@ export class SubqueryBuilder {
 		);
 	}
 
-	private aggregateField(field: unknown, method: string): string {
-		return coerceColumnName(field, method, 'aggregate field', this._from);
+	/**
+	 * An aggregate takes the place of the selection, so it reads the selected
+	 * column. `count()` counts the rows, whatever they select.
+	 */
+	private aggregate(fn: AggregateFn, input: unknown): SubqueryExpression {
+		const field = coerceColumnName(input, fn, 'aggregate field', this._from);
+		const selected = this._select ?? this.selectedColumn();
+		const replaced =
+			(selected !== undefined || this._selectExpression !== undefined) &&
+			selected !== '*' &&
+			field !== '*' &&
+			this.ownColumnName(selected) !== this.ownColumnName(field);
+		if (replaced)
+			throw Errors.invalidOperation(
+				fn,
+				`subquery('${this._from}') selects ${
+					selected === undefined ? 'an expression' : `'${selected}'`
+				} and aggregates '${field}', but an aggregate replaces the selection. Drop .select() and aggregate a column of '${this._from}'.`,
+			);
+		const clone = this.clone();
+		clone._aggregate = { fn, field };
+		return clone.build();
+	}
+
+	/** The column an expression selection names; undefined when it computes one. */
+	private selectedColumn(): string | undefined {
+		const expression = this._selectExpression;
+		if (expression?.kind === 'star') return '*';
+		return expression?.kind === 'ref' ||
+			expression?.kind === 'column' ||
+			expression?.kind === 'columnAlias'
+			? expression.column
+			: undefined;
+	}
+
+	/** A column of this table, without the table's name in front. */
+	private ownColumnName(name: string | undefined): string | undefined {
+		const prefix = `${this._from}.`;
+		return name?.startsWith(prefix) ? name.slice(prefix.length) : name;
 	}
 
 	/**
@@ -141,48 +178,35 @@ export class SubqueryBuilder {
 	 * COUNT aggregate - count rows in subquery
 	 */
 	count(field: SubqueryField = '*'): SubqueryExpression {
-		const clone = this.clone();
-		clone._aggregate = {
-			fn: 'count',
-			field: this.aggregateField(field, 'count'),
-		};
-		return clone.build();
+		return this.aggregate('count', field);
 	}
 
 	/**
 	 * SUM aggregate - sum values in subquery
 	 */
 	sum(field: SubqueryField): SubqueryExpression {
-		const clone = this.clone();
-		clone._aggregate = { fn: 'sum', field: this.aggregateField(field, 'sum') };
-		return clone.build();
+		return this.aggregate('sum', field);
 	}
 
 	/**
 	 * AVG aggregate - average values in subquery
 	 */
 	avg(field: SubqueryField): SubqueryExpression {
-		const clone = this.clone();
-		clone._aggregate = { fn: 'avg', field: this.aggregateField(field, 'avg') };
-		return clone.build();
+		return this.aggregate('avg', field);
 	}
 
 	/**
 	 * MIN aggregate - minimum value in subquery
 	 */
 	min(field: SubqueryField): SubqueryExpression {
-		const clone = this.clone();
-		clone._aggregate = { fn: 'min', field: this.aggregateField(field, 'min') };
-		return clone.build();
+		return this.aggregate('min', field);
 	}
 
 	/**
 	 * MAX aggregate - maximum value in subquery
 	 */
 	max(field: SubqueryField): SubqueryExpression {
-		const clone = this.clone();
-		clone._aggregate = { fn: 'max', field: this.aggregateField(field, 'max') };
-		return clone.build();
+		return this.aggregate('max', field);
 	}
 
 	// ========================================================================
