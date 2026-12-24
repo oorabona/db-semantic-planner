@@ -291,7 +291,6 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		return createOrm({
 			schema: db,
 			adapter: schemaName ? adapter.withSchema(schemaName) : adapter,
-			suppressDxWarnings: true,
 		});
 	};
 	const plain = ormOf(plainDb);
@@ -2523,12 +2522,10 @@ describe('builder leaves keep their filter policy (ADR 0011 delivery 5)', () => 
 	const o = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter({ model: filteredDb.model }),
-		suppressDxWarnings: true,
 	});
 	const p = createOrm({
 		schema: plainDb,
 		adapter: createPgCompileOnlyAdapter({ model: plainDb.model }),
-		suppressDxWarnings: true,
 	});
 	const sqlOf = (dump: { sql: string; params: readonly unknown[] }) => [
 		dump.sql,
@@ -2670,14 +2667,13 @@ describe('a body on a query-local source is planned like a body on a table (#104
 	} as const;
 	const db = schema(tables);
 	const adapter = createPgCompileOnlyAdapter({ model: db.model });
-	const o = createOrm({ schema: db, adapter, suppressDxWarnings: true });
+	const o = createOrm({ schema: db, adapter });
 	const filteredDb = schema(tables, undefined, {
 		defaultFilters: { posts: eq('score', 0) },
 	});
 	const of = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter({ model: filteredDb.model }),
-		suppressDxWarnings: true,
 	});
 	const collisionDb = schema({
 		users: { id: { type: 'integer', primaryKey: true } },
@@ -2689,7 +2685,6 @@ describe('a body on a query-local source is planned like a body on a table (#104
 	const oc = createOrm({
 		schema: collisionDb,
 		adapter: createPgCompileOnlyAdapter({ model: collisionDb.model }),
-		suppressDxWarnings: true,
 	}).withSchema('t1');
 	type Out = { sql?: string; params?: readonly unknown[]; error?: string };
 	const result = (
@@ -3616,7 +3611,6 @@ describe('toWhereIntent scalar bodies project one column (#1093)', () => {
 	const o = createOrm({
 		schema: db,
 		adapter: createPgCompileOnlyAdapter({ model: db.model }),
-		suppressDxWarnings: true,
 	});
 	const reason = (why: string) =>
 		`scalar subquery with ${why} (scalar subquery must project exactly one column — select one field or one aggregate) is not supported.`;

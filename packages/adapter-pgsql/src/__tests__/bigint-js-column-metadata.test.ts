@@ -1398,7 +1398,7 @@ describe('characterisation: read types through positional merges over local rela
 		},
 	});
 	const adapter = createPgCompileOnlyAdapter();
-	const orm: any = createOrm({ schema: db, adapter, suppressDxWarnings: true });
+	const orm: any = createOrm({ schema: db, adapter });
 	type Intent = Record<string, unknown>;
 	const cteQuery = (ctes: Intent[], query: Intent) =>
 		adapter.compileCteQuery({ kind: 'cteQuery', ctes, query } as never, {

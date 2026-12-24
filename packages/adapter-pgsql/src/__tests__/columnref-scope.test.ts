@@ -36,6 +36,7 @@ import {
 	SubqueryExpression,
 	schema,
 	setLogger,
+	silentLogger,
 	some,
 	star,
 	subquery,
@@ -60,7 +61,6 @@ const fileDb = schema({
 const fileOrm = createOrm({
 	schema: fileDb,
 	adapter: createPgCompileOnlyAdapter({ model: fileDb.model }),
-	suppressDxWarnings: true,
 });
 const { files, symbols, calls } = fileOrm.tables;
 const FILE_JOIN =
@@ -80,7 +80,6 @@ const nodeDb = schema(nodeTables);
 const nodeOrm = createOrm({
 	schema: nodeDb,
 	adapter: createPgCompileOnlyAdapter({ model: nodeDb.model }),
-	suppressDxWarnings: true,
 });
 const { nodes } = nodeOrm.tables;
 const PARENT_JOIN =
@@ -204,7 +203,6 @@ describe('ColumnRef in WHERE: a renamed relation join', () => {
 	const orm = createOrm({
 		schema: db,
 		adapter: createPgCompileOnlyAdapter({ model: db.model }),
-		suppressDxWarnings: true,
 	});
 
 	it('a relation-path ref traverses from the root', () => {
@@ -273,7 +271,6 @@ describe('Self-join: the root keeps its own name', () => {
 				model: db.model,
 				dbCasing: 'snake_case',
 			}),
-			suppressDxWarnings: true,
 		});
 		expect(
 			orm
@@ -299,7 +296,6 @@ describe('ColumnRef in an upsert guard', () => {
 		const orm = createOrm({
 			schema: db,
 			adapter: createPgCompileOnlyAdapter({ model: db.model }),
-			suppressDxWarnings: true,
 		});
 		const { t } = orm.tables;
 		expect(
@@ -333,7 +329,6 @@ describe('A relation-path ref at the top level or as data keeps its #991 reading
 	const writingsOrm = createOrm({
 		schema: writingsDb,
 		adapter: createPgCompileOnlyAdapter({ model: writingsDb.model }),
-		suppressDxWarnings: true,
 	});
 	const { users, posts } = writingsOrm.tables;
 	const postsDb = schema({
@@ -347,7 +342,6 @@ describe('A relation-path ref at the top level or as data keeps its #991 reading
 	const postsOrm = createOrm({
 		schema: postsDb,
 		adapter: createPgCompileOnlyAdapter({ model: postsDb.model }),
-		suppressDxWarnings: true,
 	});
 	const P = () =>
 		eq(
@@ -371,7 +365,6 @@ describe('A relation-path ref at the top level or as data keeps its #991 reading
 	const dataOrm = createOrm({
 		schema: dataDb,
 		adapter: createPgCompileOnlyAdapter({ model: dataDb.model }),
-		suppressDxWarnings: true,
 	});
 	const dataNodes = dataOrm.tables.nodes;
 
@@ -561,7 +554,6 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 	const writingsOrm = createOrm({
 		schema: writingsDb,
 		adapter: createPgCompileOnlyAdapter({ model: writingsDb.model }),
-		suppressDxWarnings: true,
 	});
 	const { users, posts } = writingsOrm.tables;
 	const plainDb = schema({
@@ -578,7 +570,6 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 	const plainOrm = createOrm({
 		schema: plainDb,
 		adapter: createPgCompileOnlyAdapter({ model: plainDb.model }),
-		suppressDxWarnings: true,
 	});
 	const casedDb = schema({
 		userProfiles: {
@@ -599,7 +590,6 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 			model: casedDb.model,
 			dbCasing: 'snake_case',
 		}),
-		suppressDxWarnings: true,
 	});
 	const replies = (mode: keyof typeof quantifiers = 'some') =>
 		quantifiers[mode](
@@ -983,7 +973,6 @@ describe('A callback-scoped ColumnRef in an ordering, grouping, aggregate or win
 	const scopeOrm = createOrm({
 		schema: scopeDb,
 		adapter: createPgCompileOnlyAdapter({ model: scopeDb.model }),
-		suppressDxWarnings: true,
 	});
 	const captured = (() => {
 		let ref: any;
@@ -1107,26 +1096,21 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 		undefined,
 		{ defaultFilters: { posts: isNull('deleted_at') } },
 	);
-	const options = { suppressDxWarnings: true } as const;
 	const b = createOrm({
 		schema: B,
 		adapter: createPgCompileOnlyAdapter({ model: B.model }),
-		...options,
 	});
 	const d = createOrm({
 		schema: D,
 		adapter: createPgCompileOnlyAdapter({ model: D.model }),
-		...options,
 	});
 	const s = createOrm({
 		schema: S,
 		adapter: createPgCompileOnlyAdapter({ model: S.model }),
-		...options,
 	});
 	const df = createOrm({
 		schema: DF,
 		adapter: createPgCompileOnlyAdapter({ model: DF.model }),
-		...options,
 	});
 	// The probes' fixtures are untyped JavaScript; the typed relations are read
 	// through these loosely typed handles.
@@ -2970,7 +2954,6 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 	const bi = createOrm({
 		schema: BI,
 		adapter: createPgCompileOnlyAdapter({ model: BI.model }),
-		...options,
 	});
 	const bn: Any = bi.tables.nodes;
 	it('O1 include-where body starts at the statement root', () => {
@@ -3204,23 +3187,48 @@ describe('a column named like a member of the table reference (#1703, #1707)', (
 		expect(columns).toEqual([['city'], ['floor']]);
 	});
 
-	it('still warns for raw SQL when suppressDxWarnings is set', () => {
+	it.each([
+		['test', [['[adapter-pgsql] ⚠️ Raw SQL expression used: now()']]],
+		['production', []],
+	])('warns for raw SQL outside production: %s', (environment, expected) => {
 		const warn = vi.fn();
+		const output = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		vi.stubEnv('NODE_ENV', environment);
 		setLogger({ warn });
 		try {
 			createOrm({
 				schema: db,
 				adapter: createPgCompileOnlyAdapter({ model: db.model }),
-				suppressDxWarnings: true,
 			})
 				.select('departments')
 				.columns([raw('now()', 'at')])
 				.dump();
+			expect(output).not.toHaveBeenCalled();
 		} finally {
 			resetLogger();
+			vi.unstubAllEnvs();
+			output.mockRestore();
 		}
-		expect(warn.mock.calls).toEqual([
-			['[adapter-pgsql] ⚠️ Raw SQL expression used: now()'],
-		]);
+		expect(warn.mock.calls).toEqual(expected);
+	});
+
+	it('writes no raw SQL warning under silentLogger', () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		vi.stubEnv('NODE_ENV', 'test');
+		setLogger(silentLogger);
+		try {
+			createOrm({
+				schema: db,
+				adapter: createPgCompileOnlyAdapter({ model: db.model }),
+			})
+				.select('departments')
+				.columns([raw('now()', 'at')])
+				.dump();
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			resetLogger();
+			vi.unstubAllEnvs();
+			warn.mockRestore();
+		}
 	});
 });

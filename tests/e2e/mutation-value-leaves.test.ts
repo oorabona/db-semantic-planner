@@ -119,7 +119,6 @@ function p08Orm(client: PoolClient) {
 	return createOrm({
 		schema: p08Model,
 		adapter: createPgAdapter(client, { borrowedClient: true }),
-		suppressDxWarnings: true,
 	});
 }
 
@@ -3813,7 +3812,6 @@ insert into probe_destination from snapshot | select id`;
 			const orm = createOrm({
 				schema: definition,
 				adapter: createPgAdapter(client, { borrowedClient: true }),
-				suppressDxWarnings: true,
 			});
 			const expression = caseWhen(eq('id', 1), cast(exprRef('v'), 'int4[]'))
 				.else(cast(exprRef('w'), 'numeric[]'))
@@ -7798,7 +7796,6 @@ const makeOrm = (pool: Awaited<ReturnType<typeof getTestPool>>) =>
 	createOrm({
 		schema: db,
 		adapter: createPgAdapter(pool, { model: db.model, schemaName: SCHEMA }),
-		suppressDxWarnings: true,
 	});
 
 describe('JSON text in column-array writes (#1344 and #1293)', () => {
@@ -7847,7 +7844,6 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 				model: definition.model,
 				schemaName: scope,
 			}),
-			suppressDxWarnings: true,
 		});
 	}
 
@@ -20057,7 +20053,6 @@ update posts set score = ${25} where id in (added) | select score`;
 					model: db.model,
 					schemaName: SCHEMA,
 				}),
-				suppressDxWarnings: true,
 			});
 			await insert('ev2', [{ id: 1 }, { id: 2 }]);
 			const ts = new Date('2024-01-01T12:00:00Z');
@@ -20217,7 +20212,6 @@ src | select dom`.all(),
 				hookedReads.push(ctx.table);
 				return rows;
 			}),
-			suppressDxWarnings: true,
 		});
 		await query(`TRUNCATE ${SCHEMA}.jd`);
 		await query(`INSERT INTO ${SCHEMA}.jd (id, dom) VALUES (1, '[1,2]')`);
@@ -26782,7 +26776,6 @@ describe('NQL projection identifiers before SQL submission', () => {
 				schema: projectionSchema,
 				adapter,
 				hooks,
-				suppressDxWarnings: true,
 			});
 			const spy = vi.spyOn(client, 'query');
 			try {
@@ -27059,7 +27052,6 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 		createOrm({
 			schema: dmDb,
 			adapter: createPgAdapter(p, { model: dmDb.model, schemaName: DM_SCHEMA }),
-			suppressDxWarnings: true,
 		});
 	const q = async (text: string) => (await pool.query(text)).rows;
 	const table = (name: string) =>
@@ -27318,7 +27310,6 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 				schemaName: DM_SCHEMA,
 				dbCasing: 'snake_case',
 			}),
-			suppressDxWarnings: true,
 		});
 		const casedRefusal = await refusal(() =>
 			cased
@@ -27790,7 +27781,6 @@ describe('from(): a vector batch (#1189)', () => {
 				model: vectorDb.model,
 				schemaName: BATCH_SCHEMA,
 			}),
-			suppressDxWarnings: true,
 		});
 	});
 
@@ -27926,7 +27916,6 @@ describe('from(): a CTE source (#1212)', () => {
 				model: filteredDb.model,
 				schemaName: CTE_SCHEMA,
 			}),
-			suppressDxWarnings: true,
 		}) as any;
 		await pool.query(
 			`INSERT INTO ${CTE_SCHEMA}.posts VALUES (1, 0, 't'), (2, 1, 't'), (3, 0, 'u')`,
@@ -27973,7 +27962,6 @@ describe('from(): a CTE source (#1212)', () => {
 					model: plainDb.model,
 					borrowedClient: true,
 				}),
-				suppressDxWarnings: true,
 			}) as any;
 			const upsert = orm
 				.withCte('posts')
@@ -28058,7 +28046,6 @@ describe('a composite batch column (#1225)', () => {
 		orm = createOrm({
 			schema: rDb,
 			adapter: createPgAdapter(pool, { model: rDb.model, schemaName: R }),
-			suppressDxWarnings: true,
 		});
 	});
 
@@ -28351,7 +28338,6 @@ describe('a composite batch column (#1225)', () => {
 					model: rDb.model,
 					borrowedClient: true,
 				}),
-				suppressDxWarnings: true,
 			}) as any;
 			expect(
 				await pinned
@@ -28513,7 +28499,6 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				model: typmodDb.model,
 				schemaName: TYPMOD_SCHEMA,
 			}),
-			suppressDxWarnings: true,
 		});
 	});
 
@@ -28748,7 +28733,6 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				borrowedClient: true,
 				preparedStatements: true,
 			}),
-			suppressDxWarnings: true,
 		});
 	}
 

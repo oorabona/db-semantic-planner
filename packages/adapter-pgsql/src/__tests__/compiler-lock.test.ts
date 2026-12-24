@@ -162,12 +162,10 @@ describe('Compiler — lock clause beside a batch (#1225)', () => {
 			model: model.model,
 			dbCasing: 'snake_case',
 		}),
-		suppressDxWarnings: true,
 	});
 	const plain = createOrm({
 		schema: model,
 		adapter: createPgCompileOnlyAdapter({ model: model.model }),
-		suppressDxWarnings: true,
 	});
 	const ids = () => batchValues([[1, 2]], ['id'], ['integer'], { alias: 'b' });
 	const jobsBatch = () =>
