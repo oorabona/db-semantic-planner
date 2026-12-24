@@ -577,8 +577,30 @@ The model of `adapter.introspect()` keeps the database names of tables and colum
 `posts` on `users`, not `author_posts`, when `posts` has one foreign key to `users`. Pass it as `model` to use these names:
 
 ```typescript
-// doctest: skip — needs an existing database
-const orm = createOrm({ model: await adapter.introspect({ schema: 'hr' }), adapter }).withSchema('hr');
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { createOrm } from '@dbsp/core';
+import { Pool } from 'pg';
+
+const newsPool = new Pool({ connectionString: process.env.DATABASE_URL });
+await newsPool.query('CREATE SCHEMA news');
+await newsPool.query('CREATE TABLE news.users (id int PRIMARY KEY)');
+await newsPool.query('CREATE TABLE news.posts (id int PRIMARY KEY, author_id int REFERENCES news.users)');
+await newsPool.query('INSERT INTO news.users VALUES (1)');
+await newsPool.query('INSERT INTO news.posts VALUES (10, 1)');
+
+try {
+  const newsAdapter = createPgAdapter(newsPool);
+  const model = await newsAdapter.introspect({ schema: 'news' });
+  const news = createOrm({ model, adapter: newsAdapter }).withSchema('news');
+
+  expect(await news.select('users').include('posts').all()).toEqual([
+    { id: 1, posts: [{ id: 10, author_id: 1 }] },
+  ]);
+} finally {
+  await newsPool.query('DROP SCHEMA news CASCADE');
+  await newsPool.end();
+}
 ```
 
 There, a relation takes the first of these names that no other relation of its table could also take:
