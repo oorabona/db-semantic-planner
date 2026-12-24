@@ -256,6 +256,8 @@ class FakeLiveDiffClient {
 			return { rows: [{ schemas: ['public'] }], rowCount: 1 };
 		}
 
+		if (normalized.startsWith('SELECT pg_catalog.to_regclass($1) IS NOT NULL'))
+			return { rows: [{ present: false, readable: null }], rowCount: 1 };
 		if (normalized.startsWith('CREATE TEMP TABLE')) {
 			if (this.failCanonicalization) {
 				throw Object.assign(

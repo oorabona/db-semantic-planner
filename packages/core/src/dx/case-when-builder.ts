@@ -14,6 +14,7 @@ import type {
 	QualifiedOf,
 	Uses,
 } from './column-names.js';
+import type { ExpressionReadOptions } from './expression-read-options.js';
 import { type AliasedExpressionRef, ExpressionRef } from './expressions.js';
 import { BRAND } from './symbols.js';
 
@@ -77,8 +78,9 @@ export class CaseBuilder<U = Uses<never>> {
 
 	as<const TAlias extends string>(
 		alias: TAlias,
+		options?: ExpressionReadOptions,
 	): AliasedExpressionRef<TAlias> & U {
-		return this.toExpr().as(alias) as any;
+		return this.toExpr().as(alias, options) as any;
 	}
 
 	toExpr(): ExpressionRef & U {

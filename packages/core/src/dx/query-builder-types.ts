@@ -37,6 +37,7 @@ import type {
 } from '../intent-ast.js';
 import type { PlanOptions, PlanReport } from '../planner.js';
 import type { OrderByLeaf } from './coerce.js';
+import type { ExpressionReadOptions } from './expression-read-options.js';
 import type { ExpressionRef } from './expressions.js';
 import type { DistinctField } from './filters.js';
 import type { WhereFilter } from './object-filter.js';
@@ -412,7 +413,10 @@ export interface QueryBuilder<
 	 * ]);
 	 * ```
 	 */
-	asExpr<const TAlias extends string>(alias: TAlias): AliasedExprColumn<TAlias>;
+	asExpr<const TAlias extends string>(
+		alias: TAlias,
+		options?: ExpressionReadOptions,
+	): AliasedExprColumn<TAlias>;
 
 	/**
 	 * Add a COALESCE expression to the select, with full type inference.

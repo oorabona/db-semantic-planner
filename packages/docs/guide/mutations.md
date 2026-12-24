@@ -191,9 +191,8 @@ for the native type, and include the type schema for a custom type with either
 name. Schema generation continues to use `jsonb` by default for the logical
 shorthand. Set `dbType: 'pg_catalog.json'` to generate a physical `json` column.
 
-If the application configures custom driver parsers, the correspondence
-guarantee relies on preserving the private `bool` and `int8` values.
-An `int8` parser that returns the same integer as a `bigint` is compatible.
+Custom driver parsers do not affect the correspondence: dbsp reads its private
+positions itself. They still apply to the columns you asked for.
 
 A matching batch containing SQL NULL requires `array_nulls=on` on its
 connection. With `array_nulls=off`, the statement rejects the entire batch.

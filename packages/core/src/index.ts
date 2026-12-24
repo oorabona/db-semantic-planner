@@ -201,6 +201,7 @@ export {
 	ErrorCode,
 	Errors,
 	ExecutionError,
+	type ExpressionReadOptions,
 	ExpressionRef,
 	type ExpressionSpec,
 	emitWarning,

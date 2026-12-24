@@ -608,6 +608,23 @@ export function buildResultTargets(
 	declaredNames?: DeclaredNameResolver,
 	local: ReadonlyMap<string, ResultProjection> = new Map(),
 ): readonly ResultTarget[] {
+	return buildResultTargetGroups(
+		ast,
+		rootTable,
+		model,
+		declaredNames,
+		local,
+	).flat();
+}
+
+/** The lowered targets of each SQL target: a `*` gives one per range it reads. */
+export function buildResultTargetGroups(
+	ast: Node,
+	rootTable: string,
+	model: ModelIR | undefined,
+	declaredNames?: DeclaredNameResolver,
+	local: ReadonlyMap<string, ResultProjection> = new Map(),
+): readonly (readonly ResultTarget[])[] {
 	const targets = targetListForAst(ast);
 	if (!targets) return [];
 	const ctx =
@@ -615,7 +632,7 @@ export function buildResultTargets(
 			? buildAliasContext(ast, rootTable, model, declaredNames, local.keys())
 			: undefined;
 	let ranges: readonly RangeProjection[] | undefined;
-	return targets.flatMap((target): readonly ResultTarget[] => {
+	return targets.map((target): readonly ResultTarget[] => {
 		const res = (target as { ResTarget?: { val?: unknown; name?: string } })
 			.ResTarget;
 		const fields = columnRefFields(res ? res.val : target);

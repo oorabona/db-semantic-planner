@@ -124,13 +124,16 @@ type InTable<T extends string, N extends string> = string extends T
 	? never
 	: string extends N
 		? never
-		: {
-				readonly [K in N as K extends `${string}.${string}`
-					? K
-					: K extends '*'
-						? never
-						: `${T}.${K}`]: K extends `${string}.${string}` ? K : `${T}.${K}`;
-			};
+		: // One record per table: the table of a body may itself be a union.
+			T extends unknown
+			? {
+					readonly [K in N as K extends `${string}.${string}`
+						? K
+						: K extends '*'
+							? never
+							: `${T}.${K}`]: K extends `${string}.${string}` ? K : `${T}.${K}`;
+				}
+			: never;
 /** In a body, an unqualified name is a column of the table the body reads. */
 export type InBody<T extends string, L> = L extends string
 	? string extends L

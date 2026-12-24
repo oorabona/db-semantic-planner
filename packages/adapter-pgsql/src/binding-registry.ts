@@ -10,6 +10,7 @@ import type {
 	ColumnSource,
 	CompiledColumnMetadata,
 } from '@dbsp/types/internal';
+import type { RequestedRead } from './result-projection.js';
 import {
 	identifierText,
 	queryLocal,
@@ -37,6 +38,7 @@ export type RelationBindingOutput = OutputDescriptor & {
 	readonly agreedConversion?: CompiledColumnMetadata;
 	readonly numericCandidates?: readonly CompiledColumnMetadata[];
 	readonly everyCandidateIsString?: true;
+	readonly requestedRead?: RequestedRead;
 };
 
 export type RelationBinding = {

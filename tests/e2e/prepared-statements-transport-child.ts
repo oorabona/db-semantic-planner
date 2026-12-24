@@ -20,13 +20,18 @@ if (dropSocket) {
 		const originalQuery = monitored.query;
 		monitored.query = function (...args) {
 			const input = args[0] as
-				| { text?: string; name?: string; rowMode?: string; values?: unknown[] }
+				| {
+						text?: string;
+						name?: string;
+						_rowMode?: string;
+						values?: unknown[];
+				  }
 				| undefined;
 			if (input?.text === pendingSql && input.values?.[0] === true)
 				console.log(
 					`pending-submission:${JSON.stringify({
 						name: input.name ?? null,
-						rowMode: input.rowMode ?? null,
+						rowMode: input._rowMode ?? null,
 					})}`,
 				);
 			return originalQuery.apply(this, args);

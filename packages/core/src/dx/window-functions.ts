@@ -27,6 +27,10 @@ import type {
 	WindowIntent,
 } from '../intent-ast.js';
 import { coerceColumnName } from './coerce.js';
+import {
+	type ExpressionReadOptions,
+	outputNameFields,
+} from './expression-read-options.js';
 import type { ColumnRef } from './table-ref.js';
 import type { AliasedExprColumn } from './types.js';
 
@@ -168,16 +172,22 @@ export class WindowBuilder<C extends string = never, Q = never> {
 	 * Returns ExpressionSpec for use in columns().
 	 *
 	 * @param alias - Required alias for the result column
+	 * @param options - `js`: the type a `bigint` or `numeric` output is returned as
 	 *
 	 * @example
 	 * columns(['id', rowNumber().orderBy('date').as('rn')])
 	 */
 	as<const TAlias extends string>(
 		alias: TAlias,
+		options?: ExpressionReadOptions,
 	): AliasedExprColumn<TAlias> & Uses<NoInfer<C>, NoInfer<Q>> {
+		const { js } = outputNameFields('as', alias, options);
 		return brandIssuedValue(
 			{
-				intent: this.toWindowIntent(alias),
+				intent: {
+					...this.toWindowIntent(alias),
+					...(js !== undefined && { js }),
+				},
 			},
 			EXPRESSION_BRAND,
 			true as const,
