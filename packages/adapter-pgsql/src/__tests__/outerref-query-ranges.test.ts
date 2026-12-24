@@ -617,6 +617,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 				flags: {
 					id,
 					score: 'integer',
+					scoreValue: 'integer',
 					groupId: ref('accountGroups', {
 						as: 'group',
 						inverse: { name: 'flags', many: true },
@@ -660,7 +661,10 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 	it('reads a join alias spelled like a CTE from an IN body in ON (#1489)', () => {
 		const result = groups()
 			.withCte('q')
-			.fromUnnest({ id: [1] }, { id: 'int4' })
+			.fromUnnest(
+				{ id: [1], scoreValue: [9] },
+				{ id: 'int4', scoreValue: 'int4' },
+			)
 			.query((db) =>
 				db
 					.select('accountGroups')
@@ -673,16 +677,18 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 								'accountGroups.score',
 								subquery('scores')
 									.select('score')
-									.where(and(eq('score', outerRef('q.score')), eq('id', 1))),
+									.where(
+										and(eq('score', outerRef('q.scoreValue')), eq('id', 1)),
+									),
 							),
 						),
 					}),
 			)
 			.dump();
 		expect(result.sql).toBe(
-			'WITH q AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT account_groups.id FROM account_groups JOIN flags AS q ON account_groups.id = q.id AND account_groups.score = ANY (SELECT scores_subq_0.score FROM scores AS scores_subq_0 WHERE scores_subq_0.score = q.score AND scores_subq_0.id = $2)',
+			'WITH q AS (SELECT t.id AS id, t."scoreValue" AS "scoreValue" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "scoreValue") AS t) SELECT account_groups.id FROM account_groups JOIN flags AS q ON account_groups.id = q.id AND account_groups.score = ANY (SELECT scores_subq_0.score FROM scores AS scores_subq_0 WHERE scores_subq_0.score = q.score_value AND scores_subq_0.id = $3)',
 		);
-		expect(result.params).toEqual([[1], 1]);
+		expect(result.params).toEqual([[1], [9], 1]);
 	});
 
 	it('compares an array column with an ARRAY_AGG body (#1490)', () => {
@@ -780,12 +786,33 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		expect(result.params).toEqual([]);
 	});
 
-	it.each([
+	const rankBody = () =>
+		subquery('scores').where(eq('rank', outerRef('batch.camelValue')));
+	const batchBodies = [
+		[
+			'an EXISTS',
+			() => rawExists(rankBody()),
+			'EXISTS (SELECT 1 FROM scores AS scores_sq WHERE scores_sq.rank = batch."camelValue")',
+		],
+		[
+			'an IN',
+			() => inSubquery('rank', rankBody().select('rank')),
+			'users_exists_1.rank = ANY (SELECT scores_subq_2.rank FROM scores AS scores_subq_2 WHERE scores_subq_2.rank = batch."camelValue")',
+		],
+	] as const;
+	const namesakes = [
 		['no declared namesake', {}],
 		['a declared namesake', { batch: { id, camelValue: 'integer' } }],
-	] as const)(
-		'reads a joined batch from a body under a relation filter, with %s (#1503)',
-		(_name, extra) => {
+	] as const;
+	it.each(
+		batchBodies.flatMap(([kind, where, sql]) =>
+			namesakes.map(
+				([name, extra]) => [kind, name, where, extra, sql] as const,
+			),
+		),
+	)(
+		'reads a joined batch from %s body under a relation filter, with %s (#1503)',
+		(_kind, _name, where, extra, bodySql) => {
 			const orm = snake({
 				users: { id, rank: 'integer' },
 				posts: { id, authorId: ref('users', { as: 'author' }) },
@@ -806,18 +833,10 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 					),
 					{ on: eq('posts.id', exprRef('batch.id')) },
 				)
-				.where(
-					exists('author', {
-						where: rawExists(
-							subquery('scores').where(
-								eq('rank', outerRef('batch.camelValue')),
-							),
-						),
-					}),
-				)
+				.where(exists('author', { where: where() }))
 				.dump();
 			expect(result.sql).toBe(
-				'SELECT posts.id FROM posts JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS "camelValue") AS batch ON posts.id = batch.id WHERE EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts.author_id = users_exists_1.id AND EXISTS (SELECT 1 FROM scores AS scores_sq WHERE scores_sq.rank = batch."camelValue"))',
+				`SELECT posts.id FROM posts JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS "camelValue") AS batch ON posts.id = batch.id WHERE EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts.author_id = users_exists_1.id AND ${bodySql})`,
 			);
 			expect(result.params).toEqual([[1], [20]]);
 		},

@@ -478,10 +478,11 @@ it('reads an authored body once however many EXISTS enclose it (#1492)', () => {
 });
 
 it('compiles 400 nested EXISTS bodies (#1498)', () => {
-	let where: WhereIntent = eq('id', 1);
+	// The deepest body compares with 400, the outermost with 1.
+	let where: WhereIntent = eq('id', 400);
 	// dump() adds the outermost of the 400 bodies.
-	for (let level = 1; level < 400; level++)
-		where = and(eq('id', 1), rawExists(existenceBody('posts', where)));
+	for (let level = 399; level > 0; level--)
+		where = and(eq('id', level), rawExists(existenceBody('posts', where)));
 	const result = dump(where);
 	const bodies = Array.from({ length: 400 }, (_, level) => {
 		const alias = level === 0 ? 'posts_sq' : `posts_sq_${level}`;
@@ -490,7 +491,7 @@ it('compiles 400 nested EXISTS bodies (#1498)', () => {
 	expect(result.sql).toBe(
 		`SELECT users.* FROM users WHERE ${bodies.join(' AND ')}${')'.repeat(400)}`,
 	);
-	expect(result.params).toEqual(Array(400).fill(1));
+	expect(result.params).toEqual(Array.from({ length: 400 }, (_, i) => i + 1));
 });
 
 it('names the modifier or the placement of an IN body before its star (#1497)', () => {
@@ -515,7 +516,17 @@ it('names the modifier or the placement of an IN body before its star (#1497)', 
 				),
 			})
 			.dump(),
-	).toThrow('#1079');
+	).toThrow(
+		'a correlated IN subquery body in an include where is not supported yet (#1079).',
+	);
+	expect(() =>
+		orm
+			.select('users')
+			.where(inSubquery('id', orm.select('posts').columns(['*'])))
+			.dump(),
+	).toThrow(
+		"IN subquery with a '*' field (IN subquery must project exactly one named column) is not supported.",
+	);
 });
 
 it('qualified outerRef binds nearest enclosing same-table query at depth three', () => {
