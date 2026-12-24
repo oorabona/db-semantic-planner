@@ -266,7 +266,7 @@ describe('listeners on a client that keeps working', () => {
 		async (use) => {
 			const pool = new pg.Pool({
 				connectionString: process.env.DATABASE_URL,
-				binary: use === 'statement of a binary pool',
+				...(use === 'statement of a binary pool' ? { binary: true } : {}),
 			});
 			const clients: pg.PoolClient[] = [];
 			const listeners: number[] = [];
