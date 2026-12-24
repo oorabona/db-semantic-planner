@@ -77,13 +77,7 @@ import {
 	type HookStore,
 	hasAfterQueryHooks,
 	hasHooks,
-	normalizeHookError,
-	type QueryHookContext,
 	type QueryResultType,
-	runAfterQueryHooks,
-	runAfterQueryObservers,
-	runBeforeQueryHooks,
-	runOnErrorHooks,
 	withReentrancyGuard,
 } from './hooks.js';
 import { applyHintToIncludeRecursive } from './include-hints.js';
@@ -1192,116 +1186,49 @@ export class QueryBuilderImpl<TResult = unknown>
 		store: HookStore,
 	): Promise<boolean> {
 		const startTime = Date.now();
-
-		// Build raw intent (without defaultFilters) for hooks
-		const rawIntent = this.buildIntent(false);
-		const beforeCtx: QueryHookContext = {
-			table: rawIntent.from,
-			operation: 'select',
-			intent: rawIntent,
+		return runReadWithHooks<boolean>({
+			store,
+			table: this.from,
+			// Default filters apply after the hooks (INV-01).
+			rawIntent: this.buildIntent(false),
 			resultType: 'exists',
-			...(this.ctx.schemaName !== undefined && {
-				schemaName: this.ctx.schemaName,
-			}),
-			...(this.ctx.inTransaction && { inTransaction: true }),
-		};
-
-		// Run beforeQuery hooks
-		let intent: QueryIntent;
-		let afterHookCtx: QueryHookContext;
-		try {
-			afterHookCtx = await runBeforeQueryHooks(
-				store.beforeQuery,
-				beforeCtx,
-				this.ctx.onHookError,
-			);
-			intent = afterHookCtx.intent;
-		} catch (error) {
-			if (store.onError.length > 0) {
-				throw await runOnErrorHooks(store.onError, {
-					table: this.from,
-					operation: 'select',
-					error: normalizeHookError(error),
-					intent: rawIntent,
-					phase: 'beforeQuery',
+			schemaName: this.ctx.schemaName,
+			inTransaction: this.ctx.inTransaction,
+			onHookError: this.ctx.onHookError,
+			onObserverError: this.ctx.onObserverError,
+			startTime,
+			prepare: (hookedIntent) => {
+				const intent = this.applyDefaultFiltersToIntent(hookedIntent);
+				const planReport = this.planBuiltIntent(
+					this.applyRelationHints(this.buildExistsIntentFromIntent(intent)),
+					{
+						...(this.ctx.dialectCapabilities && {
+							dialectCapabilities: this.ctx.dialectCapabilities,
+						}),
+						...this.ctx.planOptionsOverride,
+					},
+				);
+				const compiled = adapter.compile(planReport, {
+					model: this.ctx.model,
+					...(this.ctx.schemaName !== undefined && {
+						schemaName: this.ctx.schemaName,
+					}),
 				});
-			}
-			throw error;
-		}
-
-		// Apply defaultFilters AFTER hooks (INV-01)
-		intent = this.applyDefaultFiltersToIntent(intent);
-
-		// Build exists-wrapped intent from the (potentially modified) intent
-		const existsIntent = this.buildExistsIntentFromIntent(intent);
-		const intentWithHints = this.applyRelationHints(existsIntent);
-		const planOptions: PlanOptions = {
-			...(this.ctx.dialectCapabilities && {
-				dialectCapabilities: this.ctx.dialectCapabilities,
-			}),
-			...this.ctx.planOptionsOverride,
-		};
-		const planReport = this.planBuiltIntent(intentWithHints, planOptions);
-		const compileOptions: { schemaName?: string; model: ModelIR } = {
-			model: this.ctx.model,
-		};
-		if (this.ctx.schemaName !== undefined) {
-			compileOptions.schemaName = this.ctx.schemaName;
-		}
-		const compiled = adapter.compile(planReport, compileOptions);
-		const rows = await executeCompiledQuery(adapter, compiled, 'exists()');
-		const result =
-			rows.length > 0 &&
-			requireServerBoolean(
-				(rows[0] as Record<string, unknown>).exists,
-				'exists()',
-			);
-
-		// afterQuery with boolean result
-		const afterCtx: QueryHookContext = {
-			table: intent.from,
-			operation: 'select',
-			intent,
-			resultType: 'exists',
-			sql: compiled.sql,
-			parameters: compiled.parameters,
-			duration: Date.now() - startTime,
-			...(this.ctx.schemaName !== undefined && {
-				schemaName: this.ctx.schemaName,
-			}),
-			...(this.ctx.inTransaction !== undefined && {
-				inTransaction: this.ctx.inTransaction,
-			}),
-			...(afterHookCtx.correlationId !== undefined && {
-				correlationId: afterHookCtx.correlationId,
-			}),
-		};
-		try {
-			await runAfterQueryObservers(
-				store.afterQueryObservers,
-				afterCtx,
-				result,
-				this.ctx.onObserverError,
-			);
-			return await runAfterQueryHooks(
-				store.afterQuery,
-				afterCtx,
-				result,
-				this.ctx.onHookError,
-			);
-		} catch (error) {
-			if (store.onError.length > 0) {
-				throw await runOnErrorHooks(store.onError, {
-					table: this.from,
-					operation: 'select',
-					error: normalizeHookError(error),
+				return {
 					intent,
-					phase: 'afterQuery',
+					compiled,
 					sql: compiled.sql,
-				});
-			}
-			throw error;
-		}
+					parameters: compiled.parameters,
+					execute: () => executeCompiledQuery(adapter, compiled, 'exists()'),
+					result: (rows) =>
+						rows.length > 0 &&
+						requireServerBoolean(
+							(rows[0] as Record<string, unknown>).exists,
+							'exists()',
+						),
+				};
+			},
+		});
 	}
 
 	existsDump(): Dump {

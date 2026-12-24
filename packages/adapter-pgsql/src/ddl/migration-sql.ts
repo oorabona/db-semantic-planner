@@ -81,6 +81,7 @@ import {
 	isManagedIndex,
 	type LiveForeignKeyState,
 	needsDataMigration,
+	orderPartitionTrees,
 	ReferencedKeyRemovalError,
 	type SchemaChange,
 	type SchemaDiff,
@@ -582,7 +583,9 @@ function changesAppliedByUp(
 	const includeDestructive = options?.includeDestructive ?? true;
 	const filteredChanges = includeDestructive
 		? diff.changes
-		: diff.changes.filter((c) => !c.destructive);
+		: diff.changes.filter(
+				(c) => !c.destructive && c.meta?.followsDestructiveChange !== true,
+			);
 
 	const caps = options?.dialectCapabilities;
 	const supportedChanges = (
@@ -1017,10 +1020,12 @@ function groupByPhase(changes: readonly SchemaChange[]): SchemaChange[][] {
 			change.kind === 'drop_table'
 				? tableCatalog(change)?.extension
 				: undefined;
-		const phase =
-			extension !== undefined && removedExtensions.has(extension)
-				? UNUSED_OBJECT_PHASE
-				: getPhase(change.kind);
+		let phase = getPhase(change.kind);
+		if (extension !== undefined && removedExtensions.has(extension))
+			phase = UNUSED_OBJECT_PHASE;
+		// The partition still has a foreign key of that name from its parent.
+		if (change.meta?.needsNameOfReplaced === true)
+			phase = getPhase('alter_foreign_key') + 1;
 		phases[phase]!.push(change);
 	}
 	// Only a column change can still need the old object beside the new one.
@@ -1278,6 +1283,10 @@ function upAlterColumnNullable(
 	const nullable = change.meta?.nullable as boolean;
 	const action = nullable ? 'DROP NOT NULL' : 'SET NOT NULL';
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} ${action};`;
+}
+
+function onlyWithoutPartitions({ meta }: SchemaChange): 'ONLY ' | '' {
+	return meta?.withoutPartitions === true ? 'ONLY ' : '';
 }
 
 function upAlterColumnDefault(
@@ -1647,7 +1656,11 @@ function changeToUpSQL(
 		case 'alter_column_nullable':
 			return upAlterColumnNullable(change, schemaName);
 		case 'alter_column_default':
-			return upAlterColumnDefault(change, schemaName);
+			return upAlterColumnDefault(
+				change,
+				schemaName,
+				onlyWithoutPartitions(change),
+			);
 		case 'alter_column_unique':
 			return upAlterColumnUnique(change, schemaName);
 		case 'add_primary_key':
@@ -1885,13 +1898,13 @@ function changeToDownSQL(
 			}
 			if (oldDefault === null) {
 				return {
-					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} DROP DEFAULT;`,
+					sql: `ALTER TABLE ${onlyWithoutPartitions(change)}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} DROP DEFAULT;`,
 					// Allowlisted: restores the recorded prior state of "no default".
 					destructive: false,
 				};
 			}
 			return {
-				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(oldDefault)};`,
+				sql: `ALTER TABLE ${onlyWithoutPartitions(change)}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(oldDefault)};`,
 				// Allowlisted: restores the recorded prior default value.
 				destructive: false,
 			};
@@ -2454,7 +2467,10 @@ export function generateDownMigrationSQL(
 	// DOWN mirrors UP's filter first: rollback may only reverse changes the
 	// forward migration actually applied. It still applies its own rollback-side
 	// destructiveness filter below.
-	const changes = changesAppliedByUp(diff, options);
+	const changes = orderPartitionTrees(
+		changesAppliedByUp(diff, options),
+		'down',
+	);
 	const indexContext = indexContextFromOptions(options);
 
 	const phases = groupByPhase(changes);

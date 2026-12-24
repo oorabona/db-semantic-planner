@@ -94,6 +94,7 @@ export {
 	type DeleteIntent,
 	type EdgeTableTraversal,
 	type EmitJoinClause,
+	type ExactNumber,
 	type ExpressionIntent,
 	type FieldRef,
 	getNodeIdAlias,

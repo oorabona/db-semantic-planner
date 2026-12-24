@@ -512,7 +512,7 @@ describe('Q8: Ambiguity via/role', () => {
 			expect(() =>
 				orm.withSchema(SCHEMA).select('products').include('users').plan(),
 			).toThrow(
-				"include('users'): 'users' is not a relation of table 'products'. Relations to 'users': 'author', 'reviewer'.",
+				"include('users'): 'users' is not a relation of table 'products'. One of its relations may be meant: 'author' (authorId -> users), 'reviewer' (reviewerId -> users), 'category' (categoryId -> categories), 'family' (familyId -> families), 'productImages' (productImages.productId), 'product_variants' (variants.productId), 'product_productAttributes' (productAttributes.productId), 'components' (bundleComponents.bundleId), 'bundles' (bundleComponents.componentId).",
 			);
 		});
 

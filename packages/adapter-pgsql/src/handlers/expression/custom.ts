@@ -57,7 +57,11 @@ import {
 	expressionWholeRowRef,
 } from '../types.js';
 import { resolveCaseValue } from './case-value.js';
-import { numericLiteralNode } from './numeric-literal.js';
+import {
+	exactNumberNode,
+	isExactNumber,
+	numericLiteralNode,
+} from './numeric-literal.js';
 
 // ---------------------------------------------------------------------------
 // Operator validation helper
@@ -325,6 +329,7 @@ export function compileSelectedExpression(
 			if (typeof i.value === 'string') {
 				return stringConstNode(i.value);
 			}
+			if (isExactNumber(i.value)) return exactNumberNode(i.value);
 			// Reject all other types (objects, arrays, bigint, Symbol, etc.) —
 			// String() coercion is not safe for SQL emission.
 			throw new Error(

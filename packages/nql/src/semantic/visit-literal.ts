@@ -18,7 +18,7 @@ export function visitLiteral(ctx: CstContext, visit: VisitFn): NqlLiteral {
 	if (ctx.NumberLiteral) {
 		return {
 			type: 'number',
-			value: parseFloat(getImage(ctx.NumberLiteral[0]!)),
+			value: getImage(ctx.NumberLiteral[0]!),
 		};
 	}
 	if (ctx.True) {

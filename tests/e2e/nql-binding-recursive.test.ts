@@ -84,6 +84,24 @@ c
 		]);
 	});
 
+	it('reads a depth of 1.0 as one level and refuses 1.9', async () => {
+		const orm = createOrm({
+			model: categoriesModel,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const one = orm.nql`categories | where id = 1 | select id, parentId | bind c
+c | select id, descendant[1.0].id as below`;
+		expect(await one.all()).toEqual([{ id: 1, below: [2] }]);
+		expect(one.dump().sql).toMatch(/__rc_0\.__depth < 1 AND/);
+
+		expect(() =>
+			orm.nql`categories | select id, parentId | bind c
+c | select id, descendant[1.9].id as below`.dump(),
+		).toThrow(
+			/a depth must be a whole number from 0 to 9007199254740991, got 1\.9/,
+		);
+	});
+
 	it('terminates recursive binding columns on cyclic adjacency data', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ model: categoriesModel, adapter }).withSchema(

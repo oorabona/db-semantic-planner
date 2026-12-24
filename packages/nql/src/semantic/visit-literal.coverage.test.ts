@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parse } from '../index.js';
+import { compile, cstToAst, parse, parseCst } from '../index.js';
 
 /**
  * Coverage tests for visit-literal.ts branches.
@@ -67,7 +67,7 @@ describe('visit-literal: number literal', () => {
 		if (where.condition.type !== 'comparison') return;
 		const right = where.condition.right;
 		expect(right.type).toBe('number');
-		if (right.type === 'number') expect(right.value).toBe(42);
+		if (right.type === 'number') expect(right.value).toBe('42');
 	});
 
 	it('parses float literal', () => {
@@ -89,7 +89,7 @@ describe('visit-literal: number literal', () => {
 		if (where.condition.type !== 'comparison') return;
 		const right = where.condition.right;
 		expect(right.type).toBe('number');
-		if (right.type === 'number') expect(right.value).toBe(0);
+		if (right.type === 'number') expect(right.value).toBe('0');
 	});
 });
 
@@ -358,5 +358,118 @@ describe('visit-literal: value list', () => {
 		for (const v of where.condition.values) {
 			expect(v.type).toBe('number');
 		}
+	});
+});
+
+// ============================================================
+// EXACT NUMBERS
+// ============================================================
+
+/** The value a filter binds for a number written in NQL. */
+function boundFor(written: string) {
+	const result = compile(`items | where amount = ${written}`, undefined);
+	if (!result.success)
+		throw new Error(`Compile error: ${result.errors[0]?.message}`);
+	const where = result.ast?.query?.where;
+	return (where as { value?: unknown } | undefined)?.value;
+}
+
+describe('number literals keep the digits written', () => {
+	it.each(['9007199254740993', '007', '1.50'])(
+		'publishes %s as written in the tree',
+		(written) => {
+			const { ast } = cstToAst(
+				parseCst(`items | where amount = ${written}`).cst!,
+			);
+			expect(ast.statements[0]).toMatchObject({
+				clauses: [{ condition: { right: { type: 'number', value: written } } }],
+			});
+		},
+	);
+
+	it.each([
+		['9007199254740991', 9007199254740991],
+		['9007199254740992', '9007199254740992'],
+		['-9007199254740991', -9007199254740991],
+		['-9007199254740992', '-9007199254740992'],
+		['123456789012345678901.0', '123456789012345678901'],
+		['9007199254740993.10', '9007199254740993.10'],
+		['9007199254740992.5', '9007199254740992.5'],
+		['00.30000000000000004', 0.30000000000000004],
+		['00.300000000000000040001', '0.300000000000000040001'],
+		['0.0', 0],
+		['1000000000000.50', 1000000000000.5],
+	])('binds %s as %j', (written, bound) => {
+		expect(boundFor(written)).toBe(bound);
+	});
+
+	it('keeps the value of very long digits', () => {
+		const zeros = '0'.repeat(200_000);
+		expect(boundFor(`${zeros}7`)).toBe(7);
+		expect(boundFor(`1.5${zeros}`)).toBe(1.5);
+		expect(boundFor(`0.${zeros}1`)).toBe(`0.${zeros}1`);
+		expect(boundFor(`1${zeros}`)).toBe(`1${zeros}`);
+		expect(boundFor(`0.1${zeros}1`)).toBe(`0.1${zeros}1`);
+	});
+
+	it.each([
+		'users | select meta->>-9007199254740993 as n',
+		'users | select meta->-5 as n',
+	])('refuses a signed key in %s', (text) => {
+		expect(parse(text).errors[0]?.message).toMatch(/but found: '-'$/);
+	});
+
+	it.each([
+		['items | limit 1.9', '1.9', 14],
+		['items | limit 1.00000000000000001', '1.00000000000000001', 14],
+		['items | limit 9007199254740993', '9007199254740993', 14],
+		['items | limit 9007199254740993 | limit 1', '9007199254740993', 14],
+		['items | offset 1.9', '1.9', 15],
+		['items | select id[1.00000000000000001]', '1.00000000000000001', 18],
+		['items | select id[9007199254740993]', '9007199254740993', 18],
+	])('parse refuses the count in %s and says where', (text, got, offset) => {
+		const prefix = 'items | select id | bind first\n';
+		const result = parse(prefix + text);
+		expect(result.success).toBe(false);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]?.message).toBe(
+			`${text.includes('[') ? 'a depth' : 'limit and offset'} must be a whole number from 0 to 9007199254740991, got ${got}`,
+		);
+		expect(result.errors[0]?.location).toEqual({
+			line: 2,
+			column: offset + 1,
+			offset: prefix.length + offset,
+		});
+	});
+
+	it.each([
+		['lag', '1.00000000000000001'],
+		['lead', '1.00000000000000001'],
+		['lag', '9007199254740993'],
+		['lead', '9007199254740993'],
+	])(
+		'parses the offset of %s and refuses it in compile: %s',
+		(name, offset) => {
+			const text = `items | select ${name}(id, ${offset}) over (order by id) as n`;
+			expect(parse(text).success).toBe(true);
+			const result = compile(text, null);
+			expect(result.success).toBe(false);
+			expect(result.errors.map((error) => error.message)).toEqual([
+				expect.stringContaining(
+					'lag/lead offset must resolve to a non-negative safe integer',
+				),
+			]);
+		},
+	);
+
+	it('keeps a count a number in the tree', () => {
+		expect(
+			parseNql('items | limit 1.0 | offset 007').statements[0],
+		).toMatchObject({
+			clauses: [
+				{ type: 'limit', count: 1 },
+				{ type: 'offset', count: 7 },
+			],
+		});
 	});
 });
