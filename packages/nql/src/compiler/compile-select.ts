@@ -959,7 +959,9 @@ export function expressionToOperand(
 ): unknown {
 	const compiles =
 		(expr.type === 'binary' && !['and', 'or'].includes(expr.operator)) ||
-		(expr.type === 'unary' && negatedNumberLiteral(expr) === undefined) ||
+		(expr.type === 'unary' &&
+			expr.operator === '-' &&
+			negatedNumberLiteral(expr) === undefined) ||
 		expr.type === 'function' ||
 		expr.type === 'case';
 	if (

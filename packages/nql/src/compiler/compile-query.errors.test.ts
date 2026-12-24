@@ -167,6 +167,71 @@ describe('expressions in positions bound as data (#1815)', () => {
 		expect(result.errors.map((e) => e.message)).toEqual([message]);
 	});
 
+	const RELATION =
+		'inside a relation filter or against a relation column: the table its columns would be read from is not settled there, so its values are bound as data. Compare with a literal or a named parameter.';
+	const relationRefused: ReadonlyArray<readonly [string, string]> = [
+		[
+			'users | where posts.id > id + 1 | select id',
+			`The arithmetic expression 'id + 1' cannot be used as a value ${RELATION}`,
+		],
+		[
+			'users | where some(posts, id > id + 1) | select id',
+			`The arithmetic expression 'id + 1' cannot be used as a value ${RELATION}`,
+		],
+		[
+			'users | where some(posts as p, p.id > id + 1) | select id',
+			`The arithmetic expression 'id + 1' cannot be used as a value ${RELATION}`,
+		],
+		[
+			"users | where some(posts, title = body->>'a') | select id",
+			`The JSON access expression cannot be used as a value ${RELATION}`,
+		],
+		[
+			"users | where some(posts, title = upper(json_extract_text(body, 'a'))) | select id",
+			`The function call 'upper(json_extract_text(body, 'a'))' cannot be used as a value ${RELATION}`,
+		],
+		[
+			'users | where some(posts as p, p.id in (p.authorId + 1, 2)) | select id',
+			`The arithmetic expression 'p.authorId + 1' cannot be used as a value ${RELATION}`,
+		],
+	];
+
+	// A relation filter is recognised by its syntax, so no schema is needed.
+	it.each(relationRefused)('refuses %s', (text, message) => {
+		const result = compile(text, null);
+		expect(result.success).toBe(false);
+		expect(result.errors.map((e) => e.message)).toEqual([message]);
+	});
+
+	const jsonNested: ReadonlyArray<string> = [
+		"users | where id > (email->>'a') + 1 | select id",
+		"users | where id > -(email->>'a') | select id",
+		"users | where id = case when email->>'a' = 'x' then 1 else 0 end | select id",
+		"users | where name = case when id = 1 then email->>'a' else name end | select id",
+		"users | where name = case when id = 1 then name else email->>'a' end | select id",
+	];
+
+	it.each(jsonNested)('refuses the JSON extraction nested in %s', (text) => {
+		const result = compile(text, schema);
+		expect(result.success).toBe(false);
+		expect(result.errors.map((e) => e.message)).toEqual([
+			expect.stringMatching(
+				/^The (arithmetic expression|unary expression|CASE expression)( '.*')? cannot be used as a value here: a JSON extraction is not compiled inside a value expression\. Write the JSON extraction on the left of the comparison, or select it first and bind the result\.$/,
+			),
+		]);
+	});
+
+	it('refuses an expression as the upper bound of between', () => {
+		const result = compile(
+			'users | where id between 1 and id + 9 | select id',
+			schema,
+		);
+		expect(result.success).toBe(false);
+		expect(result.errors.map((e) => e.message)).toEqual([
+			`The arithmetic expression 'id + 9' cannot be used as a value here: ${DATA}. ${LITERAL}`,
+		]);
+	});
+
 	it('keeps a chain of minus signs over a number literal as a value', () => {
 		const result = compile(
 			'users | where id between -(-2) and 10 | select id',

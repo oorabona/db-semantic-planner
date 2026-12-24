@@ -140,6 +140,36 @@ describe('NQL value expressions (#1815)', () => {
 		expect(await negated.all()).toEqual([{ id: 1 }, { id: 2 }]);
 	});
 
+	it('compares with a CASE, an aggregate with an expression, and a JSON function with an expression', async () => {
+		const db = await orm();
+		const pool = await getTestPool();
+		await pool.query(
+			`UPDATE ${SCHEMA}.employees SET meta = '{"tag":"ANN"}' WHERE id = 1`,
+		);
+		const banded = db.nql`employees | where salary > case when level > 6 then 250 else 50 end | select id`;
+		expect(banded.dump().sql).toBe(
+			'SELECT employees.id FROM nql_value_expressions_e2e.employees WHERE employees.salary > CASE WHEN employees.level > $1 THEN 250 ELSE 50 END',
+		);
+		expect(await banded.all()).toEqual([{ id: 1 }]);
+
+		const grouped = db.nql`employees | group by level | where count(*) > level - 6 | select level`;
+		expect(grouped.dump().sql).toBe(
+			'SELECT employees.level FROM nql_value_expressions_e2e.employees GROUP BY employees.level HAVING count(*) > (employees.level - $1)',
+		);
+		expect(await grouped.all()).toEqual([{ level: 5 }]);
+
+		const tagged = db.nql`employees | where json_extract_text(meta, 'tag') = upper(name) | select id`;
+		expect(await tagged.all()).toEqual([{ id: 1 }]);
+	});
+
+	it('leaves the row alone when the upsert condition is false', async () => {
+		const db = await orm();
+		const upsert = db.nql`upsert into employees on id set id = 2, name = 'z', level = 1, salary = 1 where salary > level + 195 | select id`;
+		expect(upsert.dump().params).toEqual([2, 'z', 1, 1, 2, 'z', 1, 1, 195]);
+		expect(await upsert.all()).toEqual([]);
+		expect(await rows()).toEqual(SEED);
+	});
+
 	it('compares a JSON key and a CASE condition with an expression', async () => {
 		const db = await orm();
 		const pool = await getTestPool();
@@ -218,12 +248,17 @@ describe('NQL value expressions (#1815)', () => {
 		// A string is a value, never the column of that name.
 		const text = db.nql`update employees set salary = salary + '5' where id = 2 | select salary`;
 		expect(await text.all()).toEqual([{ salary: 205 }]);
+		const leading = db.nql`update employees set salary = '5' + salary where id = 2 | select salary`;
+		expect(leading.dump().sql).toBe(
+			"UPDATE nql_value_expressions_e2e.employees SET salary = '5' + employees.salary WHERE employees.id = $1 RETURNING employees.salary AS salary",
+		);
+		expect(await leading.all()).toEqual([{ salary: 210 }]);
 		await expect(
 			db.nql`update employees set salary = salary + 'bonus' where id = 2 | select salary`.all(),
 		).rejects.toMatchObject({ code: '22P02' });
 		expect(await rows()).toEqual([
 			{ ...SEED[0], salary: 107 },
-			{ ...SEED[1], salary: 205 },
+			{ ...SEED[1], salary: 210 },
 		]);
 	});
 });

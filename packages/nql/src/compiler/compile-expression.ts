@@ -47,6 +47,7 @@ import {
 	resolveBindingRelationFilter,
 	resolveFilterValue,
 	resolveNamedParam,
+	type ValuePosition,
 	validateWhereField,
 } from './expression-utils.js';
 import type { CompilerContext, CompilerFns } from './types.js';
@@ -128,8 +129,24 @@ function compileLogical(
  * (#1815). Inside a relation filter, or against a column reached through a
  * relation, the table an expression's columns would be read from is not
  * settled, so values keep their data-only resolution, which refuses an
- * expression.
+ * expression. `outerAliases` is defined only inside a relation filter
+ * (`compileRelationFilter` passes at least `[]`), so it marks that scope
+ * with or without a schema validator.
  */
+function inRelationScope(
+	ctx: CompilerContext,
+	field: string,
+	aliasContext?: string,
+	outerAliases?: string[],
+): boolean {
+	return (
+		aliasContext !== undefined ||
+		outerAliases !== undefined ||
+		ctx.currentRelationTarget !== undefined ||
+		field.includes('.')
+	);
+}
+
 function filterOperand(
 	expr: NqlExpression,
 	ctx: CompilerContext,
@@ -138,12 +155,7 @@ function filterOperand(
 	aliasContext?: string,
 	outerAliases?: string[],
 ): unknown {
-	const relationScope =
-		aliasContext !== undefined ||
-		(outerAliases?.length ?? 0) > 0 ||
-		ctx.currentRelationTarget !== undefined ||
-		field.includes('.');
-	return relationScope
+	return inRelationScope(ctx, field, aliasContext, outerAliases)
 		? resolveFilterValue(
 				expr,
 				ctx,
@@ -435,15 +447,25 @@ function compileMembership(
 
 	let values: unknown[];
 	if (Array.isArray(inExpr.values)) {
+		// Inside a relation filter a comparison with an expression is refused
+		// too, so the list gets the relation message rather than that advice.
+		const position: ValuePosition = inRelationScope(
+			ctx,
+			field,
+			aliasContext,
+			outerAliases,
+		)
+			? RELATION_FILTER_VALUE_POSITION
+			: {
+					where: 'in an IN list',
+					reason: 'the list is bound as data',
+					instead: (text) => {
+						const comparison = `${field} = ${text ?? '<expression>'} or ...`;
+						return `Write the comparisons instead (${inExpr.negated ? `not (${comparison})` : comparison}), or use literals and named parameters in the list.`;
+					},
+				};
 		values = inExpr.values.map((v) =>
-			resolveFilterValue(v, ctx, aliasContext, outerAliases, {
-				where: 'in an IN list',
-				reason: 'the list is bound as data',
-				instead: (text) => {
-					const comparison = `${field} = ${text ?? '<expression>'} or ...`;
-					return `Write the comparisons instead (${inExpr.negated ? `not (${comparison})` : comparison}), or use literals and named parameters in the list.`;
-				},
-			}),
+			resolveFilterValue(v, ctx, aliasContext, outerAliases, position),
 		);
 
 		// Amendment 11: detect if ALL values are date range patterns → expand to OR of ANDs
