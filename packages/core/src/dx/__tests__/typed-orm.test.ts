@@ -1352,7 +1352,7 @@ describe('row type of columns()', () => {
 		).toThrow();
 	});
 
-	it('types each aggregate helper with each js value (#1920)', () => {
+	it('types the helpers with each js value not covered above, in both chaining orders (#1920)', () => {
 		const query = orders.columns([
 			count().as('c'),
 			count().as('cBigint', { js: 'bigint' }),
@@ -1401,10 +1401,12 @@ describe('row type of columns()', () => {
 		const query = orders.columns([
 			count().as('optional', optional),
 			count().as('conditional', flag ? { js: 'number' } : undefined),
+			count().as('empty', {}),
 		]);
 		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
 			optional: bigint | number;
 			conditional: bigint | number;
+			empty: bigint;
 		}>();
 	});
 

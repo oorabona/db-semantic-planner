@@ -21,6 +21,7 @@ import {
 	createOrm,
 	distinct,
 	ExpressionRef,
+	eq,
 	exprRef,
 	fn,
 	gt,
@@ -224,6 +225,69 @@ describe('count(), sum(), avg(), min() and max() as expressions (#1920)', () => 
 	it.each(cases)('$label', (c) => {
 		const { sql, params } = c.query().dump();
 		expect({ sql, params }).toEqual({ sql: c.sql, params: c.params });
+	});
+
+	it('keeps the alias of a named aggregate equal to an unnamed one, for ORDER BY', () => {
+		for (const columns of [
+			[count(), count().as('count')],
+			[count().as('count'), count()],
+		]) {
+			const { sql, params } = orm
+				.select('symbols')
+				.columns(columns)
+				.orderBy('count')
+				.dump();
+			expect({ sql, params }).toEqual({
+				sql: 'SELECT count(*) AS count FROM symbols ORDER BY count ASC',
+				params: [],
+			});
+		}
+	});
+
+	it('orders by the alias of an aggregate read through js', () => {
+		const { sql, params } = orm
+			.select('symbols')
+			.columns([count().as('n', { js: 'number' })])
+			.orderBy('n', 'desc')
+			.dump();
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT count(*) AS n FROM symbols ORDER BY n DESC',
+			params: [],
+		});
+	});
+
+	it('applies the default filter of the related table inside a FILTER, unless disabled', () => {
+		const filtered = createOrm({
+			schema: schema(
+				{
+					users: { id: { type: 'integer', primaryKey: true } },
+					posts: {
+						id: { type: 'integer', primaryKey: true },
+						title: 'text',
+						hidden: 'boolean',
+						authorId: ref('users', { as: 'author', inverse: 'posts' }),
+					},
+				},
+				undefined,
+				{ defaultFilters: { posts: eq('hidden', false) } },
+			),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const column = () => count().filter(eq('posts.title', 'x')).as('n');
+		const active = filtered.select('users').columns([column()]).dump();
+		expect({ sql: active.sql, params: active.params }).toEqual({
+			sql: 'SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND posts_exists_0.hidden = $2 AND posts_exists_0.title = $1)) AS n FROM users',
+			params: ['x', false],
+		});
+		const disabled = filtered
+			.withoutDefaultFilters()
+			.select('users')
+			.columns([column()])
+			.dump();
+		expect({ sql: disabled.sql, params: disabled.params }).toEqual({
+			sql: 'SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND posts_exists_0.title = $1)) AS n FROM users',
+			params: ['x'],
+		});
 	});
 
 	it('refuses an aggregate operand whose extra arguments would be dropped', () => {

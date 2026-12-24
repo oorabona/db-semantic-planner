@@ -5137,6 +5137,15 @@ describe('read type of expression outputs (#1733)', () => {
 			note: { type: 'text', nullable: true },
 		},
 		blank: { id: { type: 'integer', primaryKey: true }, total: 'decimal' },
+		regions: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		shops: {
+			id: { type: 'integer', primaryKey: true },
+			region_id: ref('regions', { as: 'region', inverse: 'shops' }),
+		},
+		sales: {
+			id: { type: 'integer', primaryKey: true },
+			shop_id: ref('shops', { as: 'shop', inverse: 'sales' }),
+		},
 	});
 	type PoolOptions = pg.PoolConfig & { binary?: boolean };
 	type GetParser = typeof pg.types.getTypeParser;
@@ -6855,6 +6864,44 @@ counted | select n | union all (written | select n)`,
 				rows: [{ m: 'Lin' }],
 			},
 			{
+				label: 'an empty table read through js',
+				query: (db) =>
+					db
+						.select('blank')
+						.columns([
+							countRows().as('n', { js: 'number' }),
+							sum('total').as('s', { js: 'number' }),
+							avg('total').as('a', { js: 'number' }),
+							min('total').as('lo', { js: 'number' }),
+							max('total').as('hi', { js: 'number' }),
+						]),
+				sql: `SELECT count(*) AS n, sum(blank.total) AS s, avg(blank.total) AS a, min(blank.total) AS lo, max(blank.total) AS hi FROM ${READS}.blank`,
+				params: [],
+				rows: [{ n: 0, s: null, a: null, lo: null, hi: null }],
+			},
+			{
+				label: 'an explicit join alias',
+				query: (db) =>
+					db
+						.select('orders')
+						.join('customer', { as: 'buyer' })
+						.columns([max('buyer.name').as('m')]),
+				sql: `SELECT max(buyer.name) AS m FROM ${READS}.orders JOIN ${READS}.customers AS buyer ON orders."customerId" = buyer.id`,
+				params: [],
+				rows: [{ m: 'Lin' }],
+			},
+			{
+				label: 'two hops through the emitted range alias',
+				query: (db) =>
+					db
+						.select('sales')
+						.join('shop.region')
+						.columns([min('shop_region.name').as('m'), countRows().as('n')]),
+				sql: `SELECT min(shop_region.name) AS m, count(*) AS n FROM ${READS}.sales JOIN ${READS}.shops AS shop ON sales.shop_id = shop.id JOIN ${READS}.regions AS shop_region ON shop.region_id = shop_region.id`,
+				params: [],
+				rows: [{ m: 'north', n: 3n }],
+			},
+			{
 				label: "count('*')",
 				query: (db) => db.select('ledger').columns([countRows('*').as('n')]),
 				sql: `SELECT count(*) AS n ${LEDGER}`,
@@ -6952,6 +6999,12 @@ counted | select n | union all (written | select n)`,
 					(4, 1, 20.00, 20.00, 1, NULL, NULL),
 					(5, 2, 4.25, 4.25, 5, 'paid', 'b');
 				CREATE TABLE ${READS}.blank (id int PRIMARY KEY, total numeric NOT NULL);
+				CREATE TABLE ${READS}.regions (id int PRIMARY KEY, name text NOT NULL);
+				INSERT INTO ${READS}.regions VALUES (1, 'north'), (2, 'south'), (3, 'east');
+				CREATE TABLE ${READS}.shops (id int PRIMARY KEY, region_id int NOT NULL);
+				INSERT INTO ${READS}.shops VALUES (1, 2), (2, 1);
+				CREATE TABLE ${READS}.sales (id int PRIMARY KEY, shop_id int NOT NULL);
+				INSERT INTO ${READS}.sales VALUES (1, 1), (2, 1), (3, 2);
 			`);
 		});
 
@@ -7064,9 +7117,25 @@ counted | select n | union all (written | select n)`,
 					() => db.select('ledger').having(countRows(distinct('*')).gt(1)),
 					"Invalid count: count(distinct('*')) is not valid SQL: PostgreSQL has no DISTINCT over every column; name a column",
 				],
+				...(['sum', 'avg', 'min', 'max'] as const).flatMap(
+					(name): [() => unknown, string][] => [
+						[
+							() => ({ sum, avg, min, max })[name](''),
+							`Invalid ${name}: field is empty; name the column to aggregate`,
+						],
+						[
+							() => ({ sum, avg, min, max })[name]('*'),
+							`Invalid ${name}: ${name}('*') names no column; name the column to aggregate`,
+						],
+					],
+				),
 				[
-					() => sum('*'),
-					"Invalid sum: sum('*') names no column; name the column to aggregate",
+					() => countRows(distinct('')),
+					'Invalid count: field is empty; write count() for count(*)',
+				],
+				[
+					() => avg(distinct('')),
+					'Invalid avg: field is empty; name the column to aggregate',
 				],
 				// @ts-expect-error count(*) is written count()
 				[() => countRows(star()), 'Invalid count: count(*) is written count()'],

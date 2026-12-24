@@ -38,14 +38,17 @@ type JsValue<TJs> = TJs extends 'bigint'
 /**
  * The value an aggregate reads: `TValue` without `js`, and the type `js` names
  * otherwise, with `TNull` for an aggregate that is `null` over no rows. An
- * option whose `js` may be absent, or a union with `undefined`, gives both.
+ * option whose `js` may be absent, or a union with `undefined`, gives both;
+ * an option without `js`, such as `{}`, gives `TValue`.
  */
 type AggregateValue<TValue, TNull, TOptions> = TOptions extends {
 	readonly js: infer TJs extends ColumnJsReadType;
 }
 	? JsValue<TJs> | TNull
-	: TOptions extends { readonly js?: infer TJs extends ColumnJsReadType }
-		? JsValue<TJs> | TNull | TValue
+	: 'js' extends keyof TOptions
+		? TOptions extends { readonly js?: infer TJs extends ColumnJsReadType }
+			? JsValue<TJs> | TNull | TValue
+			: TValue
 		: TValue;
 
 /**

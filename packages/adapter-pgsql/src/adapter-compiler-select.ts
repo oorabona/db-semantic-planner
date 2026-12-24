@@ -143,24 +143,39 @@ export function deduplicateRootProjection(
 	if (select.type !== 'expressions' || !Array.isArray(select.columns))
 		return intent;
 	const seen = new Set<string>();
+	// As for builder aggregates: of two equal aggregates, the named one is kept,
+	// so that its alias stays visible to ORDER BY.
+	const aliasedAggregates = new Map(
+		select.columns
+			.filter((expr) => expr.kind === 'aggregate' && expr.as !== undefined)
+			.map((expr) => [aggregateProjectionIdentity(expr), expr]),
+	);
 	return {
 		...intent,
 		select: {
 			...select,
-			columns: select.columns.filter((expr) => {
-				const identity =
-					expr.kind === 'column' || expr.kind === 'columnAlias'
-						? stableJson([
-								expr.column,
-								expr.kind === 'column' ? (expr.as ?? expr.column) : expr.alias,
-							])
-						: expr.kind === 'aggregate'
-							? aggregateProjectionIdentity(expr)
-							: stableJson(expr);
-				if (seen.has(identity)) return false;
-				seen.add(identity);
-				return true;
-			}),
+			columns: select.columns
+				.map((expr) =>
+					expr.kind === 'aggregate'
+						? (aliasedAggregates.get(aggregateProjectionIdentity(expr)) ?? expr)
+						: expr,
+				)
+				.filter((expr) => {
+					const identity =
+						expr.kind === 'column' || expr.kind === 'columnAlias'
+							? stableJson([
+									expr.column,
+									expr.kind === 'column'
+										? (expr.as ?? expr.column)
+										: expr.alias,
+								])
+							: expr.kind === 'aggregate'
+								? aggregateProjectionIdentity(expr)
+								: stableJson(expr);
+					if (seen.has(identity)) return false;
+					seen.add(identity);
+					return true;
+				}),
 		},
 	};
 }
