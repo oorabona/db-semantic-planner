@@ -2296,8 +2296,8 @@ function* legacyPredicateSources(
 			yield* legacyPredicateSources(where.condition, source, model);
 			break;
 		case 'in':
-		case 'rawExists':
-		case 'rawNotExists':
+		case 'existsSubquery':
+		case 'notExistsSubquery':
 		case 'subquery':
 			if (where.subquery) yield* legacyReadSources(where.subquery, model);
 			break;

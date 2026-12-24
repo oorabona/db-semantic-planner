@@ -36,7 +36,13 @@ const names = (rows: Row[]) => rows.map((row) => row.name);
 const sorted = (values: Iterable<string>) => [...new Set(values)].sort();
 const excluded = new Set([...names(moved), ...names(removed)]);
 // Issue #929 adds a caller-visible read error and the shared CLI binding planner.
-const rootAdditions = ['InvalidJsonAggPayloadError', 'manyToMany'];
+const rootAdditions = [
+	'InvalidJsonAggPayloadError',
+	'manyToMany',
+	// The EXISTS filters over a structured subquery (#1730, #1140).
+	'existsSubquery',
+	'notExistsSubquery',
+];
 // The leaf type of the expression constructors' public signatures (ADR 0011, #1045).
 const rootTypeAdditions = [
 	'ManyToManyOptions',

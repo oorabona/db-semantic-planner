@@ -2,16 +2,16 @@ import {
 	caseWhen,
 	createOrm,
 	exists,
+	existsSubquery,
 	fn,
 	isNull,
 	literal,
+	notExistsSubquery,
 	plan,
-	rawExists,
 	ref,
 	schema,
 	star,
 } from '@dbsp/core';
-import { rawNotExists } from '@dbsp/core/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -45,10 +45,14 @@ const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
 
 describe('nested builder filter ownership', () => {
 	for (const [name, predicate, sql] of [
-		['rawExists', rawExists, 'EXISTS (SELECT 1 FROM posts AS posts_sq)'],
 		[
-			'rawNotExists',
-			rawNotExists,
+			'existsSubquery',
+			existsSubquery,
+			'EXISTS (SELECT 1 FROM posts AS posts_sq)',
+		],
+		[
+			'notExistsSubquery',
+			notExistsSubquery,
 			'NOT (EXISTS (SELECT 1 FROM posts AS posts_sq))',
 		],
 	] as const) {
@@ -63,7 +67,10 @@ describe('nested builder filter ownership', () => {
 			);
 		});
 	}
-	for (const [name, predicate] of Object.entries({ rawExists, rawNotExists })) {
+	for (const [name, predicate] of Object.entries({
+		existsSubquery,
+		notExistsSubquery,
+	})) {
 		for (const position of [
 			'CASE',
 			'ORDER BY',
@@ -92,7 +99,7 @@ describe('nested builder filter ownership', () => {
 										]);
 					const existsSql = `EXISTS (SELECT 1 FROM posts AS posts_sq${innerFiltered ? ' WHERE posts_sq."deletedAt" IS NULL' : ''})`;
 					const predicateSql =
-						name === 'rawExists' ? existsSql : `NOT (${existsSql})`;
+						name === 'existsSubquery' ? existsSql : `NOT (${existsSql})`;
 					const caseSql = `CASE WHEN ${predicateSql} THEN 1 ELSE 0 END`;
 					const rootWhere = innerFiltered
 						? ''
@@ -116,7 +123,7 @@ describe('nested builder filter ownership', () => {
 			orm
 				.select('users')
 				.withoutDefaultFilters()
-				.where(rawExists(orm.select('posts').where(exists('comments'))))
+				.where(existsSubquery(orm.select('posts').where(exists('comments'))))
 				.dump().sql,
 		).toBe(
 			'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0."postId" AND comments_exists_0."deletedAt" IS NULL) AND posts_sq."deletedAt" IS NULL)',

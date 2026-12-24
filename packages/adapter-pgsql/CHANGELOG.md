@@ -1,5 +1,29 @@
 # Changelog
 
+## [13.2.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v13.1.0...adapter-pgsql-v13.2.0) (2026-12-24)
+
+
+### Features
+
+* **adapter-pgsql:** Set PostgreSQL parameters for one transaction ([#1787](https://github.com/oorabona/db-semantic-planner/issues/1787)) ([3073c80](https://github.com/oorabona/db-semantic-planner/commit/3073c80c339e2258425182f34aa05cfdf6fdf0a3)), closes [#1311](https://github.com/oorabona/db-semantic-planner/issues/1311)
+* **core,adapter-pgsql,types:** Ask for the plan of a read with explain() ([#1818](https://github.com/oorabona/db-semantic-planner/issues/1818)) ([#1889](https://github.com/oorabona/db-semantic-planner/issues/1889)) ([2f0913c](https://github.com/oorabona/db-semantic-planner/commit/2f0913c02143c329f0c447a662b45cc1dfd5ffda))
+* **core:** Declare UNIQUE constraints over several columns ([#1804](https://github.com/oorabona/db-semantic-planner/issues/1804)) ([cf28501](https://github.com/oorabona/db-semantic-planner/commit/cf285018399d50f48c68df4a3fca1939a32f96ea)), closes [#1763](https://github.com/oorabona/db-semantic-planner/issues/1763)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Address live foreign keys by their catalogue name ([#1791](https://github.com/oorabona/db-semantic-planner/issues/1791)) ([1a097ac](https://github.com/oorabona/db-semantic-planner/commit/1a097acf58e4e653a475830e99b883dafaf66f28)), closes [#1247](https://github.com/oorabona/db-semantic-planner/issues/1247) [#1435](https://github.com/oorabona/db-semantic-planner/issues/1435) [#1528](https://github.com/oorabona/db-semantic-planner/issues/1528) [#1749](https://github.com/oorabona/db-semantic-planner/issues/1749)
+* **adapter-pgsql:** Keep a backslash in migrated comments and enum labels ([58810f5](https://github.com/oorabona/db-semantic-planner/commit/58810f5ea1de59866659ba16f95f6034667e36f6))
+* **adapter-pgsql:** Survive the loss of a connection taken from a pool ([#1801](https://github.com/oorabona/db-semantic-planner/issues/1801)) ([a1a29a7](https://github.com/oorabona/db-semantic-planner/commit/a1a29a7bcd30cca82c7b9399c4ac9d4271980983)), closes [#1789](https://github.com/oorabona/db-semantic-planner/issues/1789) [#1573](https://github.com/oorabona/db-semantic-planner/issues/1573)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 11.2.0
+    * @dbsp/types bumped to 10.2.0
+
 ## [13.1.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v13.0.1...adapter-pgsql-v13.1.0) (2026-12-23)
 
 
