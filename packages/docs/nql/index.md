@@ -1697,7 +1697,7 @@ When NQL is used through the TypeScript `orm.nql` tag, final mutation statements
 | `.run()` | Executes the query or mutation and discards returned rows. Mutation hooks run. |
 | `.all()` | Executes the query or mutation. For mutations with `| select ...`, returned rows flow through `afterMutation` hooks; mutations without `RETURNING` return no rows from PostgreSQL. |
 
-The `| select` that ends a mutation returns columns of the written rows, renamed with `as` if needed. An expression there, `distinct`, a relation's `.*` or a second `select` is refused before the write is sent. To compute something from the written rows, bind them and read the binding; if later statements read those rows too, bind that read in turn. A read of a binding refuses window functions and some functions such as `array_agg`, and its error names them. The bound rows are sent back to PostgreSQL as parameters: a read of bindings takes at most 32,000 parameters in all (rows × columns of each binding it reads, plus its own), and past that it is refused before it runs:
+The `| select` that ends a mutation returns columns of the written rows, renamed with `as` if needed. An expression there, `distinct`, a relation's `.*` or a second `select` is refused before the write is sent. To compute something from the written rows, bind them and read the binding. A read of a binding has limits of its own, and its error names what it refuses:
 
 ```typescript
 const renamed = orm.nql<unknown>`

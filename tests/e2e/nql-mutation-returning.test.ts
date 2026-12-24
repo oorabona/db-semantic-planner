@@ -61,7 +61,7 @@ async function watchedOrm() {
 }
 
 function expressionRefusal(named: string): string {
-	return `The select after a mutation can only return columns, and ${named} is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and compute it in a following '<name> | select ...'.`;
+	return `The select after a mutation can only return columns, and ${named} is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and read them in a following '<name> | select ...'.`;
 }
 
 describe('the select that ends an NQL mutation (#1823)', () => {

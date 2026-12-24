@@ -759,7 +759,7 @@ describe('compile-mutation: RETURNING with alias', () => {
 
 		expect(result.success).toBe(false);
 		expect(result.errors.map((e) => e.message)).toEqual([
-			"The select after a mutation can only return columns, and item 2 is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and compute it in a following '<name> | select ...'.",
+			"The select after a mutation can only return columns, and item 2 is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and read them in a following '<name> | select ...'.",
 		]);
 	});
 
@@ -782,15 +782,15 @@ describe('compile-mutation: RETURNING with alias', () => {
 		],
 		[
 			"update users set name = 'B' where id = 1 | select upper(name) as n | bind w\nw | select n",
-			"The select after a mutation can only return columns, and 'n' is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and compute it in a following '<name> | select ...'.",
+			"The select after a mutation can only return columns, and 'n' is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and read them in a following '<name> | select ...'.",
 		],
 		[
 			'users | select name | bind src\ninsert into users from src | select lower(name) as n',
-			"The select after a mutation can only return columns, and 'n' is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and compute it in a following '<name> | select ...'.",
+			"The select after a mutation can only return columns, and 'n' is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and read them in a following '<name> | select ...'.",
 		],
 		[
 			`update users set name = 'B' where id = 1 | select upper(name) as "say ""hi"""`,
-			`The select after a mutation can only return columns, and 'say "hi"' is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and compute it in a following '<name> | select ...'.`,
+			`The select after a mutation can only return columns, and 'say "hi"' is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and read them in a following '<name> | select ...'.`,
 		],
 	])('refuses %s with its code and message (#1823)', (text, message) => {
 		const result = compile(text, null);
