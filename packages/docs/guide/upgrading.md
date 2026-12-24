@@ -772,6 +772,104 @@ and what PostgreSQL treats as part of it; PostgreSQL refuses the rest with `2BP0
 Before you apply a plan that removes a column, a table or a type, remove or change the views and foreign keys that
 depend on it.
 
+### Foreign key attributes that the schema does not declare
+
+`comparePgDatabaseSchema` now compares `MATCH FULL`, the column list of `ON DELETE SET NULL (…)` and
+`SET DEFAULT (…)`, and `DEFERRABLE INITIALLY IMMEDIATE` with the schema
+([#1917](https://github.com/oorabona/db-semantic-planner/pull/1917)). A key that has one of them and a schema that
+does not declare it give an `alter_foreign_key`. `generateMigrationSQL` removes the attribute from the database,
+`migratePg` refuses the change as `unsupported-change`, and `dbsp verify` warns. Declare the attribute in `ref()`:
+`match: 'FULL'`, `onDeleteColumns: [...]` or `deferrable: true`; `dbsp introspect` writes them.
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+// in the database: FOREIGN KEY (department_id) REFERENCES departments (id) DEFERRABLE
+department_id: ref('departments', { nullable: true }),
+// before: no change
+// now:    ALTER TABLE "public"."employees" ALTER CONSTRAINT "fk_employees_department_id" NOT DEFERRABLE;
+department_id: ref('departments', { nullable: true, deferrable: true }),
+// now:    no change
+```
+
+::: details Complete example, run against PostgreSQL
+
+```typescript
+// doctest: real-db-only — compares a real database
+import { ref, schema } from '@dbsp/core';
+import {
+  comparePgDatabaseSchema,
+  createPgAdapter,
+  createPgPhysicalModel,
+  generateMigrationSQL,
+} from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_fk_attrs;
+  CREATE TABLE upgrade_fk_attrs.departments (id integer CONSTRAINT pk_departments PRIMARY KEY);
+  CREATE TABLE upgrade_fk_attrs.employees (
+    id integer CONSTRAINT pk_employees PRIMARY KEY,
+    department_id integer,
+    CONSTRAINT fk_employees_department_id FOREIGN KEY (department_id)
+      REFERENCES upgrade_fk_attrs.departments (id) DEFERRABLE
+  );
+  CREATE INDEX idx_employees_department_id ON upgrade_fk_attrs.employees (department_id);
+`);
+try {
+  const plan = async (deferrable: boolean) => {
+    const app = schema({
+      departments: { id: { type: 'integer', primaryKey: true } },
+      employees: {
+        id: { type: 'integer', primaryKey: true },
+        department_id: ref('departments', { nullable: true, ...(deferrable ? { deferrable } : {}) }),
+      },
+    });
+    const diff = await comparePgDatabaseSchema(
+      createPgAdapter(pool),
+      createPgPhysicalModel({ mode: 'logical', model: app.model, schema: 'upgrade_fk_attrs' }),
+    );
+    return generateMigrationSQL(diff);
+  };
+  expect(await plan(false)).toEqual([
+    'ALTER TABLE "upgrade_fk_attrs"."employees" ALTER CONSTRAINT "fk_employees_department_id" NOT DEFERRABLE;',
+  ]);
+  expect(await plan(true)).toEqual([]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_fk_attrs CASCADE');
+  await pool.end();
+}
+```
+
+:::
+
+With `MATCH FULL` in place of `DEFERRABLE`, the SQL is one `DROP CONSTRAINT …, ADD CONSTRAINT …` that recreates the key
+without it, and `includeDestructive: false` leaves it out.
+
+A temporal foreign key (`PERIOD`, PostgreSQL 18) that the schema does not declare is now reported as
+`undeclared_temporal_foreign_key`, without SQL. Before, it was read as an ordinary key and its removal was planned.
+`dbsp introspect` leaves it out with a warning.
+
+`dbsp verify` reports a changed foreign key as `fk_on_delete_mismatch` only when its `ON DELETE` differs, and as
+`fk_definition_mismatch` otherwise; before, every change was `fk_on_delete_mismatch`. A temporal key that the schema
+does not declare is the warning `fk_temporal_undeclared`. Scripts that read `dbsp verify --json` and filter on
+`fk_on_delete_mismatch` see fewer issues.
+
+**Find it:** in the database, the keys with one of these attributes. This also lists the `NOT ENFORCED` keys, already
+reported before; declare them with `notEnforced: true`. `confdelsetcols` exists from PostgreSQL 15.
+
+```sql
+SELECT c.conrelid::regclass AS table_name, c.conname AS constraint_name, pg_get_constraintdef(c.oid) AS definition
+FROM pg_constraint c
+WHERE c.contype = 'f' AND c.conparentid = 0
+  AND (c.confmatchtype = 'f' OR c.confdelsetcols IS NOT NULL
+    OR (c.condeferrable AND NOT c.condeferred)
+    OR to_jsonb(c) ->> 'conenforced' = 'false')
+ORDER BY 1, 2;
+```
+
+For temporal keys: `pg_get_constraintdef(oid) LIKE '%PERIOD%'` with `contype = 'f'`.
+
 <!-- Add a check of this kind as a level-3 heading here. -->
 
 ## What stops with an error or no longer compiles
@@ -797,6 +895,7 @@ depend on it.
 | `time` columns ([#1918](https://github.com/oorabona/db-semantic-planner/pull/1918)) | typed `Date` | typed `string`; write `'12:34:56'` | columns of type `time` |
 | Foreign keys ([#1918](https://github.com/oorabona/db-semantic-planner/pull/1918), [#1810](https://github.com/oorabona/db-semantic-planner/pull/1810)) | typed `number \| string` | typed as the column they reference, for example `bigint` or `boolean` | `ref(` to a key that is not an integer |
 | Column options chosen at run time ([#1810](https://github.com/oorabona/db-semantic-planner/pull/1810)) | typed with one choice | typed with every choice, `null` included | `nullable`, `js`, `type` or `references` that are not literals |
+| Foreign key attributes that PostgreSQL has no key for ([#1917](https://github.com/oorabona/db-semantic-planner/pull/1917)) | accepted | `schema()` and `createPgPhysicalModel()` refuse them, for example `deferred: true` with `deferrable: false`, or `onDeleteColumns` without `onDelete: 'SET NULL'` or `'SET DEFAULT'`; the message says what to write | `deferred:`, `onDeleteColumns:` in `ref(` |
 | `js: 'number'` on a value it cannot hold exactly ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | no such option | throws `RangeError` | `js: 'number'` |
 
 ### `@dbsp/nql`
@@ -817,6 +916,7 @@ depend on it.
 | `indexes.drop()` ([#1907](https://github.com/oorabona/db-semantic-planner/pull/1907)) | passed the name into the SQL | refuses an index of another table and a name that designates two indexes; an absent index is an `InvalidOperationError` | `indexes.drop(`, `ddl.dropIndex(` |
 | `listIndexes()` and `dropIndex()` of an adapter you implement ([#1907](https://github.com/oorabona/db-semantic-planner/pull/1907)) | `{ name, definition, … }`, `generateDropIndex()` | `{ id, name, definition, … }`, `dropIndex()` | your adapter |
 | EXPLAIN helpers ([#1908](https://github.com/oorabona/db-semantic-planner/pull/1908)) | `buildExplain`, `parseExplainJson` and their kin | removed; call `.explain()` on the read | those names |
+| A replaced foreign key ([#1917](https://github.com/oorabona/db-semantic-planner/pull/1917)) | one string, `DROP CONSTRAINT IF EXISTS …;` then `ADD CONSTRAINT …;` | one statement, `ALTER TABLE … DROP CONSTRAINT …, ADD CONSTRAINT …;`, without `IF EXISTS`: if rows break the new key, the old one stays; a change of timing alone is `ALTER CONSTRAINT` | tests or scripts that compare or split this SQL |
 | Generated SQL names the schema of `public` types ([#1836](https://github.com/oorabona/db-semantic-planner/pull/1836)) | `"shade"` | `"public"."shade"`; update stored SQL snapshots | snapshots of generated SQL |
 | A changed partitioning and a removed enum value ([#1868](https://github.com/oorabona/db-semantic-planner/pull/1868)) | `drop_table` with `isPartitionChange`, `drop_enum` with `isValueRemoval` | `partition_change`, `enum_value_removal`; `generateMigrationSQL()` throws `DataMigrationRequiredError` | those kinds |
 | Extensions ([#1867](https://github.com/oorabona/db-semantic-planner/pull/1867)) | `'vector'` | `{ name: 'vector', schema: 'public' }`; `ModelIR.extensions` holds these objects | `extensions:` |
