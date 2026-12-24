@@ -166,6 +166,34 @@ const dump = (__rawExistsOrm as any)
 // params: ["login"]
 ```
 
+### The same table without an ORM instance
+
+`subquery('auditLog')` builds the body from the table name alone. `outerRef('id')` ties each audit entry to the user being
+tested, so this query keeps the users who have at least one entry of their own:
+
+```typescript
+import { and, createOrm, eq, outerRef, rawExists, schema, subquery } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const auditDb = schema({
+  users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+  auditLog: { id: { type: 'integer', primaryKey: true }, entityType: 'text', entityId: 'integer' },
+} as const);
+const auditOrm = createOrm({ schema: auditDb, adapter: createPgCompileOnlyAdapter() });
+
+const audited = auditOrm
+  .select('users')
+  .where(
+    rawExists(
+      subquery('auditLog').where(and(eq('entityType', 'user'), eq('entityId', outerRef('id')))),
+    ),
+  )
+  .dump();
+
+expect(audited.sql).toBe('SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM "auditLog" AS "auditLog_sq" WHERE "auditLog_sq"."entityType" = $1 AND "auditLog_sq"."entityId" = users.id)');
+expect(audited.params).toEqual(['user']);
+```
+
 ### Undeclared relations refuse during planning
 
 `exists('auditLog', { where: ... })` requires a declared relation from the source table. Without it, `plan()` refuses and suggests a projection-free `rawExists(orm.select(...))` body. `.dump()` reports the same refusal before SQL emission. A declared relation also needs declared foreign keys. Use the explicit subquery above for the polymorphic case.
