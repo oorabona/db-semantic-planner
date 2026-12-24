@@ -199,8 +199,8 @@ export class ExpressionRef {
 	 */
 	filter(
 		condition: WhereIntent,
-	): this extends AliasedExprColumn<infer TAlias>
-		? AliasedExpressionRef<TAlias>
+	): this extends AliasedExprColumn<infer TAlias, infer TValue>
+		? AliasedExpressionRef<TAlias, TValue>
 		: ExpressionRef {
 		if (this.intent.kind !== 'customFn') {
 			throw new Error(

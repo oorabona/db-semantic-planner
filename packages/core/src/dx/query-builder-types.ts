@@ -182,11 +182,12 @@ export interface QueryBuilder<
 	 * Add a COALESCE expression to the select, with full type inference.
 	 *
 	 * Returns the first non-null value from the specified fields.
-	 * The result type is inferred as `NonNullable<TResult[K]>` where K is the union
-	 * of the field types being coalesced.
+	 * Its type is the union of the types of the fields. It includes `null` unless
+	 * one of them, written in the call, cannot be `null`.
 	 *
-	 * @typeParam K - Field names from TResult to coalesce
-	 * @typeParam Alias - The alias for the result column (must be a string literal)
+	 * @typeParam TFields - The list of fields, columns of the table the query reads
+	 * @typeParam Alias - The alias for the result column; the row type has it when
+	 * it is a string literal
 	 * @param fields - Array of field names to check (first non-null wins)
 	 * @param as - Alias for the resulting column
 	 * @returns A new QueryBuilder with the coalesced column added to TResult
@@ -198,7 +199,8 @@ export interface QueryBuilder<
 	 *   .columns(['id', 'email'])
 	 *   .coalesce(['bio', 'name'], 'displayText')
 	 *   .all();
-	 * // Type: { id: number; email: string; displayText: string }[]
+	 * // Type when `name` cannot be null:
+	 * // { id: number; email: string; displayText: string }[]
 	 *
 	 * // Chain multiple coalesces
 	 * const products = await orm.select('products')
@@ -206,14 +208,18 @@ export interface QueryBuilder<
 	 *   .coalesce(['title_fr', 'title_en'], 'title')
 	 *   .coalesce(['desc_fr', 'desc_en'], 'description')
 	 *   .all();
-	 * // Type: { id: number; title: string; description: string }[]
+	 * // Type when every field can be null:
+	 * // { id: number; title: string | null; description: string | null }[]
 	 * ```
 	 */
-	coalesce<K extends keyof TSource['row'] & string, Alias extends string>(
-		fields: readonly K[],
+	coalesce<
+		const TFields extends readonly (keyof TSource['row'] & string)[],
+		Alias extends string,
+	>(
+		fields: TFields,
 		as: Alias,
 	): QueryBuilder<
-		TResult & CoalescedColumn<TSource['row'], K, Alias>,
+		TResult & CoalescedColumn<TSource['row'], TFields, Alias>,
 		TInput,
 		TSource
 	>;

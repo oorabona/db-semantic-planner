@@ -1,4 +1,3 @@
-import type { CombinedRow } from './set-operation-builder.js';
 import type { RowSource } from './types.js';
 /**
  * `withCte()`: a `WITH` built from fluent sources (#1190, BATCH-001 Block 5).
@@ -430,22 +429,15 @@ export class CteBuilder<
 
 	/**
 	 * Close the chain with its outer query: a select builder, whose result
-	 * type it keeps unless a CTE has the name of its table (the values are then
-	 * `unknown`, because it reads the CTE), or a callback `(db) => builder` with the result type
+	 * type it keeps, or a callback `(db) => builder` with the result type
 	 * given explicitly. The callback may instead return `db.insert(table)` or
 	 * `db.upsert(table)` reading a CTE of the chain with `from(name, { columns })`
 	 * (#1212); `query()` then returns that builder.
 	 */
-	query<TResult, TSource extends RowSource>(
+	query<TResult>(
 		// biome-ignore lint/suspicious/noExplicitAny: a projection leaves the filter type apart from the row type
-		selectBuilder: QueryBuilder<TResult, any, TSource>,
-	): CteQueryBuilder<
-		[Extract<TSource['table'], Names | Current>] extends [never]
-			? TResult
-			: unknown extends TResult
-				? TResult
-				: CombinedRow<TResult>
-	>;
+		selectBuilder: QueryBuilder<TResult, any, any>,
+	): CteQueryBuilder<TResult>;
 	/**
 	 * Close the chain with an insert or upsert reading one of its CTEs
 	 * (#1212): the callback's `db.insert(table).from(name, { columns })` or

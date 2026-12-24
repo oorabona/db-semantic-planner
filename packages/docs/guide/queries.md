@@ -198,7 +198,8 @@ query.dump().sql;
 
 An expression is typed `unknown`: check or convert its value before you use it. An expression without an alias adds
 nothing to the row type, because the database chooses its name. `['*']` and `[]` keep every column of the
-table; write `'*'`, not `star()`. An entry chosen at run time, such as `flag ? 'title' : 'id'`, makes both keys optional. A column of another table can be `null`. When the list is a `string[]` built at run time, TypeScript cannot
+table; write `'*'`, not `star()`. An entry chosen at run time, such as `flag ? 'title' : 'id'`, makes both keys optional. An alias
+held in a `string` variable adds nothing to the row type. A column of another table can be `null`. When the list is a `string[]` built at run time, TypeScript cannot
 know which columns it holds, so all of them are optional.
 
 A constant (`1`, `true`, a `Date`, an array) and a bare `subquery(...)` need a name, so `.columns()` refuses them with

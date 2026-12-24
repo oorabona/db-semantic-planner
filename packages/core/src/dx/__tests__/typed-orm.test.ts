@@ -44,7 +44,12 @@ import {
 	schema,
 } from '../schema.js';
 import { outerRef, subquery } from '../subquery-builder.js';
-import type { InferColumnValue, InferTableRow } from '../table-ref.js';
+import type {
+	ColumnRef,
+	InferColumnValue,
+	InferTableRow,
+} from '../table-ref.js';
+import type { AliasedExprColumn } from '../types.js';
 
 const db = schema({
 	users: {
@@ -751,6 +756,12 @@ describe('row type of columns()', () => {
 			total: 'integer',
 			note: { type: 'text', nullable: true },
 		},
+		labels: {
+			id: 'integer',
+			label: 'text',
+			note: { type: 'text', nullable: true },
+			memo: { type: 'text', nullable: true },
+		},
 	});
 	const rowsOrm = createOrm({ schema: rowsSchema, adapter });
 	const orders = rowsOrm.select('orders');
@@ -843,6 +854,23 @@ describe('row type of columns()', () => {
 		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
 			value: number | null;
 		}>();
+		const byRef = rowsOrm
+			.select(table)
+			.columns([ref('orders.id'), literal(1).as('one')]);
+		expectTypeOf<Row<typeof byRef>>().toEqualTypeOf<{ one: unknown }>();
+		const picked = table === 'orders' ? ordersTable.id : customers.id;
+		const either = orders
+			.join('customer', { type: 'left' })
+			.columns([picked as ColumnRef<'orders' | 'customers', 'id', number>]);
+		expectTypeOf<Row<typeof either>>().toEqualTypeOf<{ id: number | null }>();
+		const widened = orders
+			.join('customer', { type: 'left' })
+			.columns([picked as ColumnRef<string, 'id', number>]);
+		expectTypeOf<Row<typeof widened>>().toEqualTypeOf<{ id: number | null }>();
+		const joinedRef = orders
+			.join('customer', { type: 'left' })
+			.columns(['total', ref('customers.id')]);
+		expectTypeOf<Row<typeof joinedRef>>().toEqualTypeOf<{ total: number }>();
 		const fromRef = rowsOrm
 			.from(ordersTable)
 			.columns([ordersTable.id, customers.id.as('joinedId')]);
@@ -884,11 +912,49 @@ describe('row type of columns()', () => {
 		}>();
 	});
 
-	it('leaves undefined possible under an alias known only at run time', () => {
-		const alias: string = 'a';
-		const query = orders.columns([ordersTable.id.as(alias)]);
+	it('makes every column optional for a name the type does not know', () => {
+		const name: string = 'id';
+		const query = orders.columns([name, literal(1).as('one')]);
 		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
-			[x: string]: number | undefined;
+			id?: number;
+			customerId?: number;
+			total?: number;
+			note?: string | null;
+			one: unknown;
+		}>();
+	});
+
+	it('adds no key for an alias the type does not know', () => {
+		const alias: string = 'a';
+		const pattern = 'value_a' as `value_${string}`;
+		const query = orders.columns([
+			ordersTable.id.as(alias),
+			ordersTable.total.as(pattern),
+			ordersTable.note.as('memo'),
+		]);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			memo: string | null;
+		}>();
+	});
+
+	it('makes a key optional when the other choice adds none', () => {
+		const flag = true as boolean;
+		const unnamed = orders.columns([flag ? ordersTable.id : literal(1)]);
+		expectTypeOf<Row<typeof unnamed>>().toEqualTypeOf<{ id?: number }>();
+		const empty = orders.columns([ordersTable.id.as(flag ? 'memo' : '')]);
+		expectTypeOf<Row<typeof empty>>().toEqualTypeOf<{ memo?: number }>();
+		const reference = orders.columns([
+			ref(flag ? 'orders.id' : 'orders.customer_id'),
+		]);
+		expectTypeOf<Row<typeof reference>>().toEqualTypeOf<{ id?: number }>();
+		const star = orders.columns(['*', literal(1).as(flag ? 'a' : 'b')]);
+		expectTypeOf<Row<typeof star>>().toEqualTypeOf<{
+			id: number;
+			customerId: number;
+			total: number;
+			note: string | null;
+			a?: unknown;
+			b?: unknown;
 		}>();
 	});
 
@@ -975,23 +1041,48 @@ describe('row type of columns()', () => {
 	});
 
 	it('types coalesce() as nullable unless one field cannot be null', () => {
-		const nullable = orders.columns(['id']).coalesce(['note'], 'text');
+		const flag = true as boolean;
+		const joined = rowsOrm.select('labels').columns(['id']);
+		type Coalesced<Q extends { all: () => Promise<readonly unknown[]> }> =
+			Row<Q> extends { value: infer TValue } ? TValue : never;
+		const nullable = joined.coalesce(['note', 'memo'], 'value');
 		expectTypeOf<Row<typeof nullable>>().toEqualTypeOf<{
 			id: number;
-			text: string | null;
+			value: string | null;
 		}>();
-		const certain = orders.columns(['id']).coalesce(['note', 'total'], 'some');
-		expectTypeOf<Row<typeof certain>>().toEqualTypeOf<{
-			id: number;
-			some: string | number;
-		}>();
-		const alias = 'a' as 'a' | 'b';
-		const chosen = orders.columns(['id']).coalesce(['total'], alias);
+		const certain = joined.coalesce(['note', 'label'], 'value');
+		expect(certain.dump().sql).toBe(
+			'SELECT labels.id, COALESCE(labels.note, labels.label) AS value FROM labels',
+		);
+		expectTypeOf<Coalesced<typeof certain>>().toEqualTypeOf<string>();
+		const chosen = joined.coalesce([flag ? 'label' : 'note'], 'value');
+		expectTypeOf<Coalesced<typeof chosen>>().toEqualTypeOf<string | null>();
+		const fields: ('label' | 'note')[] = ['note'];
+		const listed = joined.coalesce(fields, 'value');
+		expectTypeOf<Coalesced<typeof listed>>().toEqualTypeOf<string | null>();
+		const labels: 'label'[] = ['label'];
+		const sure = joined.coalesce(labels, 'value');
+		expectTypeOf<Coalesced<typeof sure>>().toEqualTypeOf<string>();
+	});
+
+	it('adds the alias of coalesce() only when it is known', () => {
+		const from = orders.columns(['id']);
+		const chosen = from.coalesce(['total'], 'a' as 'a' | 'b');
 		expectTypeOf<Row<typeof chosen>>().toEqualTypeOf<{
 			id: number;
 			a?: number;
 			b?: number;
 		}>();
+		const alias: string = 'a';
+		const open = from.coalesce(['total'], alias);
+		expectTypeOf<Row<typeof open>>().toEqualTypeOf<{ id: number }>();
+	});
+
+	it('keeps the value type of an expression through filter()', () => {
+		const count = fn('count', distinct('id')).as('n');
+		const typed = count as typeof count & AliasedExprColumn<'n', number>;
+		const query = orders.columns([typed.filter(eq('total', 1))]);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{ n: number }>();
 	});
 
 	it('reads every later clause from the table, not from the projection', () => {
@@ -1073,7 +1164,8 @@ describe('row type of columns()', () => {
 		const ids = orders.columns(['id']);
 		const otherTable = ids.union(rowsOrm.select('customers').columns(['id']));
 		expectTypeOf<Row<typeof otherTable>>().toEqualTypeOf<{ id: number }>();
-		const nullable = ids.union(orders.columns([customers.id]));
+		const joined = orders.join('customer', { type: 'left' });
+		const nullable = ids.union(joined.columns([customers.id]));
 		expectTypeOf<Row<typeof nullable>>().toEqualTypeOf<{ id: unknown }>();
 		const reused = nullable.union(ids);
 		expectTypeOf<Row<typeof reused>>().toEqualTypeOf<{ id: unknown }>();
@@ -1125,11 +1217,8 @@ describe('row type of columns()', () => {
 		}>();
 		const aliasOnly = chain().query(orders.columns([literal(1).as('one')]));
 		expectTypeOf<Row<typeof aliasOnly>>().toEqualTypeOf<{ one: unknown }>();
-		const shadowed = rowsOrm
-			.withCte('orders')
-			.fromUnnest({ id: ['x'] }, { id: 'text' })
-			.query(orders.columns([ordersTable.id.as('value')]));
-		expectTypeOf<Row<typeof shadowed>>().toEqualTypeOf<{ value: unknown }>();
+		const explicit = chain().query<{ id: number }>(orders.columns(['id']));
+		expectTypeOf<Row<typeof explicit>>().toEqualTypeOf<{ id: number }>();
 		const reused = chain().query(
 			orders.columns([ordersTable.total.as('note')]),
 		);
