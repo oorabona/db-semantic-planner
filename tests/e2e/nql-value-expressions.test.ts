@@ -422,9 +422,12 @@ describe('a number inside an NQL expression is a constant PostgreSQL types (#183
 		});
 		expect(await integer.all()).toEqual([{ n: 14 }]);
 		const factor = 1.5;
-		await expect(
-			db.nql`employees | select salary * ${factor} as n`.all(),
-		).rejects.toMatchObject({
+		const refused = db.nql`employees | select salary * ${factor} as n`;
+		expect(refused.dump()).toMatchObject({
+			sql: `SELECT employees.salary * $1 AS n FROM ${SCHEMA}.employees`,
+			params: [1.5],
+		});
+		await expect(refused.all()).rejects.toMatchObject({
 			code: '22P02',
 			message: 'invalid input syntax for type integer: "1.5"',
 		});
