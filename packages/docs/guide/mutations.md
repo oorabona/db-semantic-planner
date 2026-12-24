@@ -850,14 +850,14 @@ try {
 } catch (error) {
   refused = error instanceof UnsafeOperationError;
 }
-expect(refused).toBe(true);
+if (!refused) throw new Error('A delete without where was compiled');
 
 const everyRow = adapter.compileDelete({
   type: 'delete',
   table: 'posts',
   allowAll: true,
 });
-expect(everyRow.sql).toBe('DELETE FROM posts');
+if (everyRow.sql !== 'DELETE FROM posts') throw new Error(everyRow.sql);
 ```
 
 ---
