@@ -46,7 +46,11 @@ export type TranslatableModel = ModelIR & {
 /** An object of the database that the schema leaves out. */
 export interface NotExpressed {
 	readonly table: string;
-	readonly kind: 'UNIQUE constraint' | 'Index' | 'Expression index';
+	readonly kind:
+		| 'UNIQUE constraint'
+		| 'Index'
+		| 'Expression index'
+		| 'Foreign key';
 	readonly name?: string;
 	readonly reason: string;
 }
@@ -264,7 +268,16 @@ function allocateRelationNames(model: ModelIR, casing: DbCasing) {
 				}
 			} else if (self && fk.columns.length === 1 && constraint) {
 				// Another key shares its column. When this one was alone it had the
-				// names of a hierarchy, so it asks for the same ones here.
+				// names of a hierarchy, so it asks for the same ones here, and no other
+				// key takes those of the whole hierarchy.
+				for (const side of ['ancestors', 'descendants'] as const)
+					for (const name of hierarchyNames(
+						side,
+						column,
+						source.name,
+						constraint,
+					))
+						source.reserved.add(name);
 				const aliases = { local: '', inverse: '' };
 				names.set(fk, aliases);
 				for (const [role, side] of [
@@ -617,14 +630,18 @@ function uniqueNotExpressed(
 	casing: DbCasing,
 	answers: SchemaTranslationAnswers,
 ): NotExpressed | undefined {
+	const written = (name: string) =>
+		answers.databaseName?.(schemaName(name, casing), casing) ?? name;
+	const tableName = written(table.name);
 	const column = table.columns.find(
 		({ name, unique }) =>
 			unique === true &&
-			answers.uniqueConstraintName?.(table.name, name) === constraint.name,
+			answers.uniqueConstraintName?.(tableName, written(name)) ===
+				constraint.name,
 	);
 	const owner = column
 		? `UNIQUE constraint of column ${JSON.stringify(column.name)}`
-		: answers.primaryKeyName?.(table.name) === constraint.name &&
+		: answers.primaryKeyName?.(tableName) === constraint.name &&
 				translatedPrimaryKey(table, casing) !== undefined
 			? 'primary key'
 			: undefined;
@@ -634,18 +651,20 @@ function uniqueNotExpressed(
 				table: table.name,
 				kind: 'UNIQUE constraint',
 				name: constraint.name,
-				reason: `is left out of the schema: dbsp computes the same name for the ${owner}. Rename it in the database and export again to keep it.`,
+				reason: `is left out of the schema: dbsp computes the same name for the ${owner}. A comparison with this schema proposes to drop the constraint, and a database created from it has neither the constraint nor a foreign key that references it. Rename it in the database and export again to keep it.`,
 			};
 }
 
-/** A schema cannot declare a temporal key; introspection warns about each one. */
-export function withoutTemporalForeignKeys<T extends ModelIR>(source: T): T {
+function keepForeignKeys<T extends ModelIR>(
+	source: T,
+	keeps: (fk: ForeignKeyIR, table: TableIR) => boolean,
+): T {
 	const tables = new Map(
 		[...source.tables].map(([name, table]) => [
 			name,
 			{
 				...table,
-				foreignKeys: table.foreignKeys.filter((fk) => fk.period !== true),
+				foreignKeys: table.foreignKeys.filter((fk) => keeps(fk, table)),
 			},
 		]),
 	);
@@ -656,14 +675,57 @@ export function withoutTemporalForeignKeys<T extends ModelIR>(source: T): T {
 	};
 }
 
+/** A schema cannot declare a temporal key; introspection warns about each one. */
+export function withoutTemporalForeignKeys<T extends ModelIR>(source: T): T {
+	return keepForeignKeys(source, (fk) => fk.period !== true);
+}
+
+/** A foreign key can have a column that the role of the connection cannot read. */
+function foreignKeyNotExpressed(
+	model: ModelIR,
+	table: TableIR,
+	fk: ForeignKeyIR,
+): NotExpressed | undefined {
+	const { columns, references } = fk;
+	const target =
+		references.schema === undefined
+			? model.getTable(references.table)
+			: undefined;
+	for (const [owner, names] of [
+		[table, columns],
+		[target, references.columns],
+	] as const) {
+		const known = new Set(owner?.columns.map(({ name }) => name));
+		const missing = names.find(
+			(name) =>
+				// The model may already have the names of the schema.
+				!known.has(name) && !known.has(schemaName(name, 'snake_case')),
+		);
+		if (owner === undefined || missing === undefined) continue;
+		const name = readForeignKeyName(fk)?.name ?? fk.name;
+		return {
+			table: table.name,
+			kind: 'Foreign key',
+			...(name !== undefined && { name }),
+			reason: `is left out of the schema: column ${JSON.stringify(missing)} of table ${JSON.stringify(owner.name)} was not read. The role of the connection needs a privilege on it.`,
+		};
+	}
+	return undefined;
+}
+
 export function translateIntrospectedModel(
 	source: TranslatableModel,
 	casing: DbCasing,
 	answers: SchemaTranslationAnswers = {},
 ): TranslatedSchema {
-	const model = withoutTemporalForeignKeys(source);
-	const relationNames = allocateRelationNames(model, casing);
 	const notExpressed: NotExpressed[] = [];
+	const model = keepForeignKeys(source, (fk, table) => {
+		if (fk.period === true) return false;
+		const entry = foreignKeyNotExpressed(source, table, fk);
+		if (entry) notExpressed.push(entry);
+		return entry === undefined;
+	});
+	const relationNames = allocateRelationNames(model, casing);
 	const keep = <T>(
 		items: readonly T[],
 		refusal: (item: T) => NotExpressed | undefined,

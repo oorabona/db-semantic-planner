@@ -244,7 +244,9 @@ await pool.query('DROP SCHEMA unique_guide CASCADE');
 
 `dbsp introspect` leaves a constraint out, with a warning, when its name is the one that dbsp computes for the UNIQUE
 constraint of a column: `employees_area_code_key` on a table `employees` whose column `area_code` is unique. A schema
-that declares both is refused. Rename the constraint in the database and export again to keep it.
+that declares both is refused. The same goes for a constraint with the name computed for the primary key, `pk_employees`.
+A comparison of the database with that file then proposes to drop the constraint: rename it in the database and export again
+to keep it.
 
 A declared constraint that the database lacks is a change to apply. In three cases it is instead reported as a mismatch
 that names both sides and plans nothing:
@@ -502,15 +504,17 @@ The adapter's own `introspect()` returns the model without building a schema. Th
 ### Names in an introspected schema
 
 `getSchemaFromDb()` uses the names of the file that `dbsp introspect` writes for the same database and the same `dbCasing`.
-You can start with one and move to the other without changing your queries.
+You can start with one and move to the other without changing the names in your queries. The primary key can differ:
+the file lists its columns in the order of the table, and gives a key to a table that has none when it finds a column to
+infer it from. A query that depends on the key, such as `byIds()`, can then read other rows.
 
 **Tables and columns.** With an adapter whose `dbCasing` is `snake_case`, `department_id` becomes `departmentId`, in the
 schema, in queries, in writes and in rows. With `preserve`, the default, names stay as they are in the database.
 `tables` and `exclude` always take the names of the database.
 
-**Relations.** Every foreign key between two tables that are read gives a relation to each of them. The copy that a
-partition inherits from its parent table is not one of them, and constraints that repeat a foreign key, with its columns in
-the same order, count once.
+**Relations.** Every foreign key between two tables that are read gives a relation to each of them, also when two
+constraints repeat the same key. Three kinds give none: the copy that a partition inherits from its parent table, a temporal
+key (`PERIOD`), and a key with a column that the role of the connection cannot read.
 
 | Foreign keys, with `preserve` | Relations |
 |--------------|-----------|
@@ -554,8 +558,9 @@ try {
 }
 ```
 
-**Warnings.** What a schema cannot express is left out, and `warnings` on the result says what. The function prints nothing,
-and the field is absent when there is nothing to say.
+**Warnings.** `definition` and `constraints` leave out what a schema cannot express. `warnings` on the result names the
+indexes, UNIQUE constraints and foreign keys left out; a CHECK constraint is left out without a warning. `model` still has
+the CHECK constraints, all the indexes and the foreign keys. The function prints nothing, and `warnings` is absent when there is nothing to say.
 
 **Names that do not come back.** With `snake_case`, `"userName"` becomes `userName`, which a query writes as `user_name`:
 `warnings` names such a table or column. When the new name belongs to another column of the table, or to another table, view

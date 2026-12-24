@@ -44,7 +44,8 @@ export type SelfRefLookup =
  *
  * @param model - The model IR
  * @param table - The table name
- * @param direction - 'ancestors' (needs belongsTo/hasOne) or 'descendants' (needs hasMany)
+ * @param direction - 'ancestors' (needs belongsTo/hasOne) or 'descendants' (needs hasMany, or the
+ *   hasOne that a UNIQUE column gives to the referenced row)
  * @param parentId - The column referencing the parent node, as declared in the model
  * @returns The relation, a refusal, or null when the table has no candidate in that direction
  */
@@ -61,6 +62,7 @@ export function findSelfRefRelation(
 	const shared = new Map<string, string[]>();
 	for (const relation of model.getRelationsFrom(table) ?? []) {
 		if (relation.source !== relation.target) continue;
+		if (relation.type === 'belongsToMany') continue;
 		const { foreignKey } = relation;
 		const column =
 			typeof foreignKey === 'string'
@@ -69,11 +71,11 @@ export function findSelfRefRelation(
 					? foreignKey[0]
 					: undefined;
 		if (column === undefined) continue;
-		const matches =
-			direction === 'ancestors'
-				? relation.type === 'belongsTo' || relation.type === 'hasOne'
-				: relation.type === 'hasMany';
-		if (!matches) continue;
+		// Only the side of the referenced row has a sourceKey.
+		const inverse =
+			relation.type === 'hasMany' ||
+			(relation.type === 'hasOne' && relation.sourceKey !== undefined);
+		if (inverse !== (direction === 'descendants')) continue;
 		const key = JSON.stringify(
 			[
 				(direction === 'ancestors' ? relation.targetKey : relation.sourceKey) ??

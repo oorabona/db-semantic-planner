@@ -23,7 +23,9 @@ import {
 	schema,
 } from '@dbsp/core';
 import { projectLedgerChain, readForeignKeyName } from '@dbsp/core/internal';
-import type { ModelIR } from '@dbsp/types';
+import type { IntrospectionResult, ModelIR } from '@dbsp/types';
+import type { IntrospectionOptions } from '@dbsp/types/internal';
+import { Pool } from 'pg';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { introspectCommand } from '../../packages/cli/src/commands/introspect.js';
 import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
@@ -957,6 +959,30 @@ void dbSchema.tables.parents.child;
 		return { result, output, written: await readFile(output, 'utf8') };
 	}
 
+	/** The address of a new role that can select these columns of the schema only. */
+	async function readerOf(source: string, columns: readonly string[]) {
+		const pool = await getTestPool();
+		const role = `${source}_reader`;
+		await pool.query(`
+			CREATE ROLE "${role}" LOGIN PASSWORD 'reader';
+			GRANT USAGE ON SCHEMA "${source}" TO "${role}";
+			${columns.map((item) => `GRANT SELECT ${item.replace(' ON ', ` ON "${source}".`)} TO "${role}";`).join('\n')}
+			DO $$ BEGIN
+				IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
+					GRANT USAGE ON SCHEMA dbsp_meta TO "${role}";
+					GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO "${role}";
+				END IF;
+			END $$;
+		`);
+		onTestFinished(async () => {
+			await pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
+		});
+		const url = new URL(process.env.DATABASE_URL as string);
+		url.username = role;
+		url.password = 'reader';
+		return url.toString();
+	}
+
 	describe('relation names after another foreign key is added (#1898)', () => {
 		const names = async (source: string, casing?: 'snake_case') => {
 			const { model } = await exportCatalog(source, casing);
@@ -1870,30 +1896,15 @@ void dbSchema.tables.parents.child;
 		it('refuses the name of a column that the user cannot read, and creates no file', async () => {
 			const source = await emptySchema();
 			const pool = await getTestPool();
-			const role = `${source}_reader`;
-			await pool.query(`
-				CREATE TABLE "${source}".plain (id integer PRIMARY KEY, "userName" text, user_name text);
-				CREATE ROLE "${role}" LOGIN PASSWORD 'reader';
-				GRANT USAGE ON SCHEMA "${source}" TO "${role}";
-				GRANT SELECT (id, "userName") ON "${source}".plain TO "${role}";
-				DO $$ BEGIN
-					IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
-						GRANT USAGE ON SCHEMA dbsp_meta TO "${role}";
-						GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO "${role}";
-					END IF;
-				END $$;
-			`);
-			onTestFinished(async () => {
-				await pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
-			});
-			const url = new URL(process.env.DATABASE_URL as string);
-			url.username = role;
-			url.password = 'reader';
+			await pool.query(
+				`CREATE TABLE "${source}".plain (id integer PRIMARY KEY, "userName" text, user_name text)`,
+			);
+			const url = await readerOf(source, ['(id, "userName") ON plain']);
 			const absent = join('absent', 'dbsp.schema.ts');
 			const { result, output } = await introspectInto(
 				source,
 				['--out', absent],
-				url.toString(),
+				url,
 			);
 			expect(result.status).toBe(1);
 			expect(result.stderr.trim()).toBe(
@@ -2437,6 +2448,9 @@ void dbSchema.tables.parents.child;
 						.insert('employees')
 						.values({ id: 11, ...bob } as Record<string, unknown>)
 						.execute();
+					expect(
+						await orm.select('employees').where(eq('id', 11)).all(),
+					).toEqual([{ id: 11, ...bob }]);
 					await orm
 						.update('employees')
 						.set(transfer)
@@ -2548,21 +2562,63 @@ void dbSchema.tables.parents.child;
 			}
 		});
 
-		it('keeps a column named like a hierarchy relation', async () => {
-			const { both, connect } = await database(`
-				CREATE TABLE $S.employees (id integer PRIMARY KEY, ancestors text, manager_id integer REFERENCES $S.employees);
-				INSERT INTO $S.employees VALUES (1, 'none', NULL);`);
-			for (const { model } of await both()) {
+		it.each([
+			['ancestors', 'manager_ancestors', 'manager_descendants'],
+			['descendants', 'manager_ancestors', 'manager_descendants'],
+			// The first longer name is not free either.
+			[
+				'ancestors, manager_ancestors',
+				'manager_ancestors_ref',
+				'manager_descendants',
+			],
+		])(
+			'keeps the columns %s beside a hierarchy',
+			async (columns, ancestors, descendants) => {
+				const { both, connect } = await database(
+					`CREATE TABLE $S.employees (id integer PRIMARY KEY, ${columns.replace(/\w+/g, '$& text')}, manager_id integer REFERENCES $S.employees);
+					INSERT INTO $S.employees (id, ${columns}) VALUES (1, ${columns.replace(/\w+/g, "'none'")});`,
+					'preserve',
+				);
+				for (const { model } of await both()) {
+					expect(relations(model)).toEqual(
+						['manager', ancestors, descendants, 'managers']
+							.map((name) => `employees.${name}`)
+							.sort(),
+					);
+					expect(await connect(model).select('employees').all()).toEqual([
+						{
+							id: 1,
+							manager_id: null,
+							...Object.fromEntries(
+								columns.split(', ').map((name) => [name, 'none']),
+							),
+						},
+					]);
+				}
+			},
+		);
+
+		it('gives the name of a whole hierarchy to no key added later', async () => {
+			const { pool, source, both } = await database(`
+				CREATE TABLE $S.ancestors (id integer PRIMARY KEY);
+				CREATE TABLE $S.employees (id integer PRIMARY KEY,
+					manager_id integer REFERENCES $S.employees, mentor_id integer REFERENCES $S.employees);`);
+			for (const { model } of await both())
+				expect(relations(model)).toContain('employees.manager_ancestors');
+			await pool.query(
+				`ALTER TABLE "${source}".employees ADD CONSTRAINT to_ancestor FOREIGN KEY (manager_id) REFERENCES "${source}".ancestors`,
+			);
+			for (const { model } of await both())
 				expect(relations(model)).toEqual([
-					'employees.manager',
-					'employees.manager_ancestors',
-					'employees.manager_descendants',
+					'ancestors.manager_employees',
+					'employees.ancestors',
+					'employees.descendants',
+					'employees.manager_employees',
 					'employees.managers',
+					'employees.mentor',
+					'employees.mentors',
+					'employees.to_ancestor',
 				]);
-				expect(await connect(model).select('employees').all()).toEqual([
-					{ id: 1, ancestors: 'none', managerId: null },
-				]);
-			}
 		});
 
 		it('names a key to its own table whose column has another key', async () => {
@@ -2642,6 +2698,45 @@ void dbSchema.tables.parents.child;
 					by_badge_parent: { id: 2, badge: 1, managerId: null },
 				},
 			]);
+		});
+
+		it('walks a UNIQUE column that has one key to its own table', async () => {
+			const { both, connect } = await database(`
+				CREATE TABLE $S.persons (id integer PRIMARY KEY);
+				CREATE TABLE $S.employees (id integer PRIMARY KEY, badge integer UNIQUE,
+					manager_badge integer UNIQUE CONSTRAINT to_employee REFERENCES $S.employees (badge) CONSTRAINT to_person REFERENCES $S.persons);
+				INSERT INTO $S.persons VALUES (10), (20);
+				INSERT INTO $S.employees VALUES (1, 10, NULL), (2, 20, 10), (3, 30, 20);`);
+			const parentId = 'managerBadge';
+			const ids = (rows: readonly unknown[]) =>
+				rows.map((row) => (row as { id: number }).id);
+			for (const { model } of await both()) {
+				const orm = connect(model);
+				expect(
+					ids(await orm.listAncestors('employees', 3, { parentId })),
+				).toEqual([2, 1]);
+				expect(
+					ids(await orm.listDescendants('employees', 1, { parentId })),
+				).toEqual([2, 3]);
+			}
+		});
+
+		it('names both relations of a UNIQUE column that has two keys to its own table', async () => {
+			const { read, connect } = await database(`
+				CREATE TABLE $S.employees (id integer PRIMARY KEY, badge integer UNIQUE,
+					manager_id integer UNIQUE CONSTRAINT by_id REFERENCES $S.employees (id) CONSTRAINT by_badge REFERENCES $S.employees (badge));`);
+			const orm = connect((await read()).model);
+			const parentId = 'managerId';
+			await expect(
+				orm.listAncestors('employees', 1, { parentId }),
+			).rejects.toThrow(
+				"include one of these relations by its name: 'by_badge_parent', 'by_id_parent'",
+			);
+			await expect(
+				orm.listDescendants('employees', 1, { parentId }),
+			).rejects.toThrow(
+				"include one of these relations by its name: 'by_badge_children', 'by_id_children'",
+			);
 		});
 
 		it('projects a hierarchy relation in NQL', async () => {
@@ -2735,6 +2830,91 @@ void dbSchema.tables.parents.child;
 			).toEqual([['invoiceSeq', 'invoiceSeq']]);
 		});
 
+		it('keeps the other facts of the introspected model, and that model', async () => {
+			const { adapter, read } = await database(`
+				CREATE TABLE $S.user_accounts (
+					account_no integer GENERATED ALWAYS AS IDENTITY CONSTRAINT account_key PRIMARY KEY,
+					first_name text COLLATE "C" DEFAULT 'first_name', last_name text,
+					manager_no integer REFERENCES $S.user_accounts,
+					CONSTRAINT full_name UNIQUE (first_name, last_name) INCLUDE (manager_no));
+				CREATE INDEX by_lower_name ON $S.user_accounts (lower(first_name), last_name);
+				CREATE POLICY own_rows ON $S.user_accounts USING (first_name = 'x') WITH CHECK (last_name = 'y');
+				CREATE SEQUENCE $S.invoice_seq INCREMENT 5 MINVALUE 10 MAXVALUE 100 START 20;`);
+			let received: ModelIR | undefined;
+			let before = '';
+			const text = (model: ModelIR) =>
+				JSON.stringify([
+					[...model.tables],
+					[...model.relations],
+					[...(model.sequences ?? [])],
+				]);
+			const introspect = adapter.introspect.bind(adapter);
+			const spy = vi
+				.spyOn(adapter, 'introspect')
+				.mockImplementation(async (options) => {
+					const result = await introspect(options);
+					received = result;
+					before = text(result);
+					return result;
+				});
+			onTestFinished(() => spy.mockRestore());
+			const { model } = await read();
+
+			expect(text(received as ModelIR)).toBe(before);
+			const accounts = model.getTable('userAccounts');
+			const [accountNo, firstName] = accounts?.columns ?? [];
+			expect(accounts?.primaryKeyName).toBe('account_key');
+			expect(accountNo).toMatchObject({
+				name: 'accountNo',
+				identity: 'always',
+			});
+			expect(firstName).toMatchObject({
+				name: 'firstName',
+				default: { sql: "'first_name'::text" },
+			});
+			expect(firstName?.collation).toEqual(
+				received?.getTable('user_accounts')?.columns[1]?.collation,
+			);
+			expect(firstName?.collation).toBeDefined();
+			expect(accounts?.uniqueConstraints).toEqual([
+				{
+					name: 'full_name',
+					columns: ['firstName', 'lastName'],
+					include: ['managerNo'],
+				},
+			]);
+			expect(accounts?.indexes).toMatchObject([
+				{
+					name: 'by_lower_name',
+					columns: ['lastName'],
+					expressions: ['lower(first_name)'],
+				},
+			]);
+			expect(accounts?.policies).toMatchObject([
+				{
+					name: 'own_rows',
+					using: "(first_name = 'x'::text)",
+					withCheck: "(last_name = 'y'::text)",
+				},
+			]);
+			expect(model.sequences?.get('invoiceSeq')).toMatchObject({
+				name: 'invoiceSeq',
+				incrementBy: '5',
+				minValue: '10',
+				maxValue: '100',
+				startWith: '20',
+			});
+			expect(
+				(model as IntrospectionResult).hierarchies?.map(
+					({ nodeTable, parentColumn, nodeIdColumn }) => [
+						nodeTable,
+						parentColumn,
+						nodeIdColumn,
+					],
+				),
+			).toEqual([['userAccounts', 'managerNo', 'accountNo']]);
+		});
+
 		/** A schema file that exports the result of getSchemaFromDb(). */
 		async function generateFrom(
 			source: string,
@@ -2785,6 +2965,20 @@ void dbSchema.tables.parents.child;
 			},
 		);
 
+		it('keeps a temporal key, which generate ddl refuses', async () => {
+			const { source } = await database(`
+				CREATE TABLE $S.rooms (id int4range, held daterange, PRIMARY KEY (id, held WITHOUT OVERLAPS));
+				CREATE TABLE $S.bookings (id integer PRIMARY KEY, room int4range, held daterange,
+					CONSTRAINT stay FOREIGN KEY (room, PERIOD held) REFERENCES $S.rooms (id, PERIOD held));`);
+			const { status, stderr } = await generateFrom(
+				source,
+				'{}',
+				await emptySchema(),
+			);
+			expect(status).not.toBe(0);
+			expect(stderr).toContain('stay');
+		});
+
 		it('keeps the names of a table in another PostgreSQL schema', async () => {
 			const other = await emptySchema();
 			const { source, pool } = await database(`
@@ -2820,6 +3014,19 @@ void dbSchema.tables.parents.child;
 						)
 					).rows,
 				).toEqual([{ tablename: local }, { tablename: 'user_accounts' }]);
+				// As with the exported file, a foreign key gets its index.
+				expect(
+					(
+						await pool.query(
+							`SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'user_accounts' ORDER BY 1`,
+							[target],
+						)
+					).rows.map(({ indexname }) => indexname),
+				).toEqual([
+					'idx_user_accounts_account_id',
+					'idx_user_accounts_user_id',
+					'pk_user_accounts',
+				]);
 			}
 		});
 
@@ -2870,6 +3077,10 @@ void dbSchema.tables.parents.child;
 			const rebuilt = schema(definition, constraints).model;
 
 			expect(rebuilt.getTable('departments')?.primaryKey).toBe('code');
+			expect(rebuilt.getTable('offices')?.primaryKey).toEqual([
+				'areaNo',
+				'officeNo',
+			]);
 			const employees = rebuilt.getTable('employees');
 			expect(
 				employees?.foreignKeys.map((fk) => [
@@ -2926,6 +3137,9 @@ void dbSchema.tables.parents.child;
 				.insert('employees')
 				.values({ id: 11, first_name: 'Bob', department_id: 1 })
 				.execute();
+			expect(await orm.select('employees').where(eq('id', 11)).all()).toEqual([
+				{ id: 11, first_name: 'Bob', department_id: 1 },
+			]);
 			await orm
 				.update('employees')
 				.set({ department_id: 2 })
@@ -2992,19 +3206,19 @@ void dbSchema.tables.parents.child;
 			).toHaveLength(2);
 			expect((await read()).warnings).toEqual([
 				'Table "notes" has no primary key',
-				'UNIQUE constraint "assets_area_code_key" on table "assets" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". Rename it in the database and export again to keep it.',
+				'UNIQUE constraint "assets_area_code_key" on table "assets" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". A comparison with this schema proposes to drop the constraint, and a database created from it has neither the constraint nor a foreign key that references it. Rename it in the database and export again to keep it.',
 				'dbCasing "snake_case" does not give back these names, so a query or a statement of generateDDL() uses another name: column "userName" of table "assets" becomes "user_name". Read the schema with an adapter whose dbCasing is "preserve" to use them, or leave a table out with exclude.',
 			]);
 			for (const spy of spies) expect(spy).not.toHaveBeenCalled();
 		});
 
 		it('leaves out a UNIQUE constraint named like the computed primary key', async () => {
-			const { read, connect, source } = await database(`
+			const { adapter, read, connect, source } = await database(`
 				CREATE TABLE $S.employees (id integer CONSTRAINT employees_pkey PRIMARY KEY, area integer, code integer,
 					CONSTRAINT pk_employees UNIQUE (area, code));
 				INSERT INTO $S.employees VALUES (1, 2, 3);`);
 			const warning =
-				'UNIQUE constraint "pk_employees" on table "employees" is left out of the schema: dbsp computes the same name for the primary key. Rename it in the database and export again to keep it.';
+				'UNIQUE constraint "pk_employees" on table "employees" is left out of the schema: dbsp computes the same name for the primary key. A comparison with this schema proposes to drop the constraint, and a database created from it has neither the constraint nor a foreign key that references it. Rename it in the database and export again to keep it.';
 			const result = await read();
 			expect(result.warnings).toEqual([warning]);
 			const exported = await introspectInto(source, []);
@@ -3013,6 +3227,118 @@ void dbSchema.tables.parents.child;
 				expect(await connect(model).select('employees').all()).toEqual([
 					{ id: 1, area: 2, code: 3 },
 				]);
+			const diff = await comparePgDatabaseSchema(
+				adapter,
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: result.model,
+					schema: source,
+				}),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			expect(diff.changes.map(({ kind }) => kind)).toEqual([
+				'drop_unique_constraint',
+			]);
+		});
+
+		it('compares the name of a UNIQUE constraint with the names that the DDL computes', async () => {
+			const { read } = await database(`
+				CREATE TABLE $S."UserAccounts" (id integer CONSTRAINT accounts_pkey PRIMARY KEY, "areaCode" integer CONSTRAINT area_uq UNIQUE, area integer, code integer,
+					CONSTRAINT pk_user_accounts UNIQUE (area, code),
+					CONSTRAINT user_accounts_area_code_key UNIQUE (code, area),
+					CONSTRAINT "pk_UserAccounts" UNIQUE (id, code));`);
+			const { constraints, warnings } = await read();
+			expect(
+				constraints?.UserAccounts?.uniqueConstraints?.map(({ name }) => name),
+			).toEqual(['pk_UserAccounts']);
+			expect(
+				warnings
+					?.filter((text) => text.startsWith('UNIQUE'))
+					.map((text) => text.slice(0, text.indexOf('. A comparison'))),
+			).toEqual([
+				'UNIQUE constraint "pk_user_accounts" on table "UserAccounts" is left out of the schema: dbsp computes the same name for the primary key',
+				'UNIQUE constraint "user_accounts_area_code_key" on table "UserAccounts" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "areaCode"',
+			]);
+		});
+
+		it('leaves out a foreign key with a column that the role cannot read', async () => {
+			const { source } = await database(`
+				CREATE TABLE $S.areas (region integer, area integer, name text, PRIMARY KEY (region, area));
+				CREATE TABLE $S.sites (id integer PRIMARY KEY, region integer, area integer, name text,
+					CONSTRAINT site_area FOREIGN KEY (region, area) REFERENCES $S.areas);
+				CREATE TABLE $S.visits (id integer PRIMARY KEY, region integer, area integer,
+					CONSTRAINT visit_area FOREIGN KEY (region, area) REFERENCES $S.areas);
+				INSERT INTO $S.sites VALUES (1, NULL, NULL, 'North');`);
+			const url = await readerOf(source, [
+				'(region, name) ON areas',
+				'(id, region, name) ON sites',
+				'(id, region, area) ON visits',
+			]);
+			const left = [
+				'Foreign key "site_area" on table "sites" is left out of the schema: column "area" of table "sites" was not read. The role of the connection needs a privilege on it.',
+				'Foreign key "visit_area" on table "visits" is left out of the schema: column "area" of table "areas" was not read. The role of the connection needs a privilege on it.',
+			];
+			const reader = new Pool({ connectionString: url });
+			try {
+				const adapter = createPgAdapter(reader, { schemaName: source });
+				const { model, warnings } = await getSchemaFromDb(adapter, {
+					schema: source,
+				});
+				expect(warnings).toEqual(expect.arrayContaining(left));
+				expect(relations(model)).toEqual([]);
+				expect(
+					await createOrm({ model, adapter })
+						.withSchema(source)
+						.select('sites')
+						.columns(['id', 'name'])
+						.all(),
+				).toEqual([{ id: 1, name: 'North' }]);
+			} finally {
+				await reader.end();
+			}
+			const exported = await introspectInto(source, [], url);
+			for (const text of left) expect(exported.result.stdout).toContain(text);
+			expect(relations((await loadSchema(exported.output)).model)).toEqual([]);
+		});
+
+		it('names a table and a sequence that the casing does not give back', async () => {
+			const { read } = await database(
+				'CREATE TABLE $S."userNotes" (id integer PRIMARY KEY); CREATE SEQUENCE $S."InvoiceSeq"',
+			);
+			expect((await read()).warnings).toEqual([
+				'dbCasing "snake_case" does not give back these names, so a query or a statement of generateDDL() uses another name: table "userNotes" becomes "user_notes"; sequence "InvoiceSeq" becomes "invoice_seq". Read the schema with an adapter whose dbCasing is "preserve" to use them, or leave a table out with exclude.',
+			]);
+		});
+
+		it('checks the names of the model alone for an adapter that gives no other', async () => {
+			const { adapter, source } = await database(
+				'CREATE TABLE $S.orders (account_i_d integer, account_id integer); CREATE VIEW $S.order AS SELECT 1 AS id',
+			);
+			const asked: unknown[] = [];
+			const other = {
+				introspect: async (options?: IntrospectionOptions) => {
+					asked.push(options);
+					const { catalogNames: _, ...model } =
+						await adapter.introspect(options);
+					return {
+						...model,
+						getTable: (name: string) => model.tables.get(name),
+					};
+				},
+			};
+			expect((await getSchemaFromDb(other, { schema: source })).dbCasing).toBe(
+				'preserve',
+			);
+			await expect(
+				getSchemaFromDb(
+					{ ...other, dbCasing: 'snake_case' },
+					{ schema: source },
+				),
+			).rejects.toThrow('column "account_i_d" of table "orders" becomes');
+			expect(asked).toEqual([
+				{ schema: source },
+				{ schema: source, catalogNames: true },
+			]);
 		});
 
 		it.each([
@@ -3047,6 +3373,17 @@ void dbSchema.tables.parents.child;
 				exclude: ['accounts'],
 				names:
 					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'two tables that become a name the database does not have',
+				sql: 'CREATE TABLE $S."userNotes" (id integer PRIMARY KEY); CREATE TABLE $S."UserNotes" (id integer PRIMARY KEY)',
+				names: 'table "userNotes" becomes "user_notes", like table "UserNotes"',
+			},
+			{
+				title: 'two sequences that become a name the database does not have',
+				sql: 'CREATE SEQUENCE $S."invoiceSeq"; CREATE SEQUENCE $S."InvoiceSeq"',
+				names:
+					'sequence "InvoiceSeq" becomes "invoice_seq", like sequence "invoiceSeq"',
 			},
 			{
 				title: 'a sequence',
@@ -4461,7 +4798,7 @@ void dbSchema.tables.parents.child;
 			expect(
 				exported.stdout.split('\n').filter((line) => line.includes('left out')),
 			).toEqual([
-				'   ⚠️  UNIQUE constraint "employees_area_code_key" on table "employees" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". Rename it in the database and export again to keep it.',
+				'   ⚠️  UNIQUE constraint "employees_area_code_key" on table "employees" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". A comparison with this schema proposes to drop the constraint, and a database created from it has neither the constraint nor a foreign key that references it. Rename it in the database and export again to keep it.',
 			]);
 			const { model } = await loadSchema(fixture.schemaFile);
 			expect(model.getTable('employees')?.uniqueConstraints).toEqual([
