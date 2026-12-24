@@ -57,6 +57,7 @@ import {
 	collectExpressionSurfaces,
 	compareSchemata,
 	ExpressionCanonicalizationUnavailableError,
+	misplacedExtensionDetails,
 	type PartialIndexNameOccupant,
 	partialIndexAdditionNames,
 	type SchemaChange,
@@ -768,6 +769,32 @@ export async function comparePgDatabaseSchema(
 	desired: ModelIR,
 	options: ComparePgDatabaseSchemaOptions,
 ): Promise<SchemaDiff> {
+	let live: ModelIR | undefined;
+	try {
+		return await compareLiveSchema(adapter, desired, options, (model) => {
+			live = model;
+		});
+	} catch (error) {
+		// No diff carries the misplaced extensions now, so the error lists them:
+		// an expression that names the declared schema of one is a possible cause.
+		if (live !== undefined && error instanceof Error) {
+			const misplaced = misplacedExtensionDetails(desired, live);
+			if (misplaced.length > 0) {
+				error.message += `\nThis comparison also found extensions outside their declared schema. SQL that names the schema of an extension must name the one it is installed in.`;
+				for (const details of misplaced)
+					error.message += `\n${escapeDiagnosticText(details)}`;
+			}
+		}
+		throw error;
+	}
+}
+
+async function compareLiveSchema(
+	adapter: PgAdapter,
+	desired: ModelIR,
+	options: ComparePgDatabaseSchemaOptions,
+	onIntrospected: (model: ModelIR) => void,
+): Promise<SchemaDiff> {
 	if (typeof options?.schema !== 'string' || options.schema.length === 0)
 		throw new PgPhysicalModelInputError('schema');
 	const physicalDesired =
@@ -792,6 +819,7 @@ export async function comparePgDatabaseSchema(
 	const rawDatabaseModel = await adapter.introspect(
 		toIntrospectionOptions(options),
 	);
+	onIntrospected(rawDatabaseModel);
 	const observedIndexInventory = observedPgIndexes(rawDatabaseModel);
 	const observedLookupKeys = new Set<string>();
 	for (const fact of observedIndexInventory?.indexes.values() ?? []) {

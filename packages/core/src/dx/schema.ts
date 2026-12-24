@@ -18,9 +18,10 @@ import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
  * ```
  */
 
-import type { WhereIntent } from '@dbsp/types';
+import type { ExtensionIR, WhereIntent } from '@dbsp/types';
 import type { Mutable } from '@dbsp/types/internal';
 import type { DbCasing } from '../adapter.js';
+import { copyDeclaredExtensions } from '../extension-declaration.js';
 import {
 	readForeignKeyName,
 	recordForeignKeyName,
@@ -294,8 +295,12 @@ export type SchemaConstraints = Record<string, SchemaTableOptions>;
  * Top-level schema-wide DDL objects: extensions, sequences.
  */
 export interface SchemaExtras {
-	/** PostgreSQL extensions to ensure. The implicit plpgsql extension is unmanaged. */
-	extensions?: string[];
+	/**
+	 * PostgreSQL extensions to ensure, each with the schema that holds it, for
+	 * example `{ name: 'hstore', schema: 'public' }`. The schema must exist; it is
+	 * used as written. The implicit plpgsql extension is unmanaged.
+	 */
+	extensions?: readonly ExtensionIR[];
 	/**
 	 * Sequences to create (CREATE SEQUENCE), or, with `adopt: true`, an existing standalone
 	 * sequence for `migratePg` to take into management. Key = sequence name
@@ -501,8 +506,8 @@ export interface InferredRangeValue<T> {
  * Maps a ColumnType string to its TypeScript type.
  */
 export type InferColumnType<T extends SchemaColumnType> =
-	// String types
-	T extends 'string' | 'text' | 'uuid'
+	// String types; PostgreSQL's `time` has no date, so it is read as text
+	T extends 'string' | 'text' | 'uuid' | 'time'
 		? string
 		: // Numeric types
 			T extends 'number' | 'integer' | 'decimal'
@@ -514,7 +519,7 @@ export type InferColumnType<T extends SchemaColumnType> =
 					T extends 'boolean'
 					? boolean
 					: // Date/time types
-						T extends 'date' | 'time' | 'datetime' | 'timestamp'
+						T extends 'date' | 'datetime' | 'timestamp'
 						? Date
 						: // JSON types
 							T extends 'json' | 'jsonb'
@@ -981,7 +986,12 @@ export function schemaToModelIR(
 	}
 
 	// Phase 6: Build extras (extensions, sequences)
-	const extensions = extras?.extensions;
+	const extensions =
+		extras?.extensions &&
+		copyDeclaredExtensions(
+			extras.extensions,
+			(message) => new SchemaValidationError(message),
+		);
 	const sequenceMap = extras?.sequences
 		? new Map(
 				Object.entries(extras.sequences).map(([name, seq]) => {

@@ -248,13 +248,20 @@ type RowToColumnRefs<TTable extends string, TRow, TInputRow> = {
 			? unknown extends TInputRow[K]
 				? TRow[K]
 				: number extends TInputRow[K]
-					? number
+					? number | TextBesideRead<TRow[K], TInputRow[K]>
 					: bigint extends TInputRow[K]
 						? bigint
 						: TRow[K]
 			: TRow[K]
 	>;
 };
+
+/** `string` when the column is written as text but read as something else. */
+type TextBesideRead<Read, Input> = string extends Input
+	? [Extract<Read, string>] extends [never]
+		? string
+		: never
+	: never;
 
 type InputRowForRef<TTable, Inputs> = TTable extends {
 	readonly [TABLE_META]: infer Name;
