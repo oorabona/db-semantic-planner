@@ -4208,6 +4208,7 @@ describe('onError stages', () => {
 	it.each([
 		['all', SELECT],
 		['exists', SELECT],
+		['set operation', 'set operation'],
 		['insert', INSERT],
 		['affectedRows', INSERT],
 	] as const)(
@@ -4220,6 +4221,8 @@ describe('onError stages', () => {
 			const run = {
 				all: () => orm.select('users').all(),
 				exists: () => exists(),
+				'set operation': () =>
+					orm.select('users').union(orm.select('users')).all(),
 				insert: () => insert(),
 				affectedRows: () =>
 					(orm as unknown as OrmInstanceInternal)
