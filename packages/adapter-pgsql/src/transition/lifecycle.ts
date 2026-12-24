@@ -17,10 +17,12 @@ import type {
 	ApplyResult,
 	CompareOutcome,
 	ExecutionContract,
+	ForeignKeyIR,
 	ModelIR,
 	ObservationContext,
 	PlanAssessment,
 	ProvenPlanShape,
+	TableIR,
 	TransitionRunJournal,
 	TransitionRunMetadata,
 	TransitionSessionClient,
@@ -31,7 +33,17 @@ import type {
 } from '@dbsp/types/internal';
 import type { Pool } from 'pg';
 import { lookupIndexHistory } from '../ddl/live-diff.js';
-import { readPgIndexInventory } from '../introspection.js';
+import {
+	bindForeignKeyFacts,
+	fkKey,
+	hasInexpressibleForeignKeyClause,
+	isCompleteForeignKeyFact,
+	type LiveForeignKeyFact,
+} from '../ddl/schema-diff.js';
+import {
+	pgLiveForeignKeyFacts,
+	readPgIndexInventory,
+} from '../introspection.js';
 import {
 	applyPgAutomaticIndexProjection,
 	observedPgIndexes,
@@ -290,11 +302,16 @@ export async function planPgTransitionRun(
 	});
 	const compare = createComparator(registry).compare(
 		transitionIndexView(physical.model, automatic),
-		transitionIndexView(
-			current,
-			[],
-			false,
-			inventory === undefined ? [] : automatic,
+		observedForeignKeyView(
+			physical.model,
+			transitionIndexView(
+				current,
+				[],
+				false,
+				inventory === undefined ? [] : automatic,
+			),
+			pgLiveForeignKeyFacts(current) ?? [],
+			schema,
 		),
 		equivalenceContext(context),
 	);
@@ -413,6 +430,109 @@ function transitionIndexView(
 		getRelationsFrom: (name) => model.getRelationsFrom(name),
 		getRelationsTo: (name) => model.getRelationsTo(name),
 		isAmbiguous: (source, target) => model.isAmbiguous(source, target),
+	};
+}
+
+/**
+ * The observed model with the foreign-key facts its declaration states, in the declaration's order:
+ * the comparator reads neither the facts nor the order as equivalent by itself.
+ */
+function observedForeignKeyView(
+	declared: ModelIR,
+	observed: ModelIR,
+	facts: readonly LiveForeignKeyFact[],
+	schema: string | undefined,
+): ModelIR {
+	const factsByTable = new Map<string, LiveForeignKeyFact[]>();
+	for (const fact of facts) {
+		const group = factsByTable.get(fact.table) ?? [];
+		group.push(fact);
+		factsByTable.set(fact.table, group);
+	}
+	const tables = new Map(observed.tables);
+	for (const [key, table] of tables) {
+		const target = declared.tables.get(key);
+		if (target === undefined || table.foreignKeys.length === 0) continue;
+		tables.set(key, {
+			...table,
+			foreignKeys: observedForeignKeys(
+				target,
+				table,
+				factsByTable.get(table.name) ?? [],
+				schema,
+			),
+		});
+	}
+	return {
+		...observed,
+		tables,
+		getTable: (name) => tables.get(name),
+	};
+}
+
+function observedForeignKeys(
+	declared: TableIR,
+	observed: TableIR,
+	facts: readonly LiveForeignKeyFact[],
+	schema: string | undefined,
+): readonly ForeignKeyIR[] {
+	const factOf = bindForeignKeyFacts(observed.foreignKeys, facts, schema);
+	const liveName = (fk: ForeignKeyIR) => factOf.get(fk)?.name ?? fk.name;
+	const declaredNames = new Set(declared.foreignKeys.map((fk) => fk.name));
+	const unpaired = [...observed.foreignKeys];
+	const paired = declared.foreignKeys.flatMap((declaration) => {
+		const candidates = unpaired.filter(
+			(fk) => fkKey(fk, schema) === fkKey(declaration, schema),
+		);
+		const live =
+			candidates.find((fk) => liveName(fk) === declaration.name) ??
+			// One that another declaration names is left to it.
+			candidates.find((fk) => !declaredNames.has(liveName(fk))) ??
+			candidates[0];
+		if (live === undefined) return [];
+		unpaired.splice(unpaired.indexOf(live), 1);
+		return [observedForeignKey(declaration, live, factOf.get(live))];
+	});
+	return [...paired, ...unpaired];
+}
+
+function observedForeignKey(
+	declaration: ForeignKeyIR,
+	live: ForeignKeyIR,
+	fact: LiveForeignKeyFact | undefined,
+): ForeignKeyIR {
+	if (
+		declaration.name === undefined ||
+		fact === undefined ||
+		!isCompleteForeignKeyFact(fact)
+	)
+		return live;
+	const { name: _name, notValid: _notValid, ...definition } = live;
+	const expressible =
+		!fact.notEnforced &&
+		(!fact.deferrable || fact.initiallyDeferred) &&
+		!hasInexpressibleForeignKeyClause(fact);
+	if (!expressible) return definition;
+	return {
+		...definition,
+		name: fact.name,
+		...(fact.notValid
+			? { notValid: true }
+			: declaration.notValid === false
+				? { notValid: false }
+				: {}),
+		// A default the declaration spells out is no difference.
+		...(definition.onDelete === undefined &&
+		declaration.onDelete === 'NO ACTION'
+			? { onDelete: 'NO ACTION' as const }
+			: {}),
+		...(definition.onUpdate === undefined &&
+		declaration.onUpdate === 'NO ACTION'
+			? { onUpdate: 'NO ACTION' as const }
+			: {}),
+		...(definition.deferred === undefined && declaration.deferred === false
+			? { deferred: false }
+			: {}),
 	};
 }
 
