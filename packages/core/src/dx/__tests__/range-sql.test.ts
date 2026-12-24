@@ -14,6 +14,7 @@ import {
 	caseWhen,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -22,7 +23,6 @@ import {
 	op,
 	outerRef,
 	param,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	some,
@@ -1015,7 +1015,7 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 				.select('tree' as never)
 				.columns(['id', 'score', 'span'])
 				.where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'posts',
@@ -1151,7 +1151,7 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 			.select('tree' as never)
 			.columns(['id', 'score', 'span'])
 			.where(
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'posts',

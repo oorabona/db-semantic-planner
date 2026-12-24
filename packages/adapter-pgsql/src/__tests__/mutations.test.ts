@@ -7,12 +7,12 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	fn,
 	literal,
 	ModelIRImpl,
 	notExists,
 	param,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema as schemaFn,
@@ -3055,7 +3055,7 @@ describe('insert_select and upsert_select at the adapter (#1189)', () => {
 			.from(bb)
 			.columns(columns)
 			.where(
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'posts',

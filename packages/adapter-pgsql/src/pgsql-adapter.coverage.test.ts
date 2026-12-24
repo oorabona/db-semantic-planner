@@ -22,12 +22,12 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
 	literal,
 	outerRef,
-	rawExists,
 	ref,
 	schema,
 } from '@dbsp/core';
@@ -2320,7 +2320,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			} as any;
 
 			// Unissued relation reports refuse before attempting model resolution.
-			// Use rawExists(subquery(...)) for EXISTS over uncorrelated/undeclared targets.
+			// Use existsSubquery(subquery(...)) for EXISTS over uncorrelated/undeclared targets.
 			expect(() => adapter.compile(plan)).toThrow(
 				'Adapter compilation requires a report planned by this loaded copy of dbsp (plan(), the ORM or NQL); plan the query with this loaded copy',
 			);
@@ -2725,13 +2725,13 @@ describe('compile without a model', () => {
 				}),
 		],
 		[
-			'an update guarded by rawExists()',
+			'an update guarded by existsSubquery()',
 			() =>
 				noModel.compileUpdate({
 					type: 'update',
 					table: 'users',
 					set: { name: 'x' },
-					where: rawExists(
+					where: existsSubquery(
 						new SubqueryExpression({ type: 'select', from: 'posts' }),
 					),
 				}),

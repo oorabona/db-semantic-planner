@@ -3,10 +3,10 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	outerRef,
 	POSTGRESQL_CAPABILITIES,
 	plan,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -65,7 +65,7 @@ describe('resolved root WHERE refusal proofs (#891)', () => {
 			'relation-none',
 			'dotted-relation',
 			'dotted-two-hop',
-			'raw-exists-body',
+			'exists-subquery-body',
 			'in-subquery-body',
 			'scalar-subquery-body',
 		]);
@@ -132,7 +132,7 @@ describe('resolved root WHERE refusal proofs (#891)', () => {
 			.where(
 				and(
 					eq('caller.name', 'Ada'),
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'comments',
@@ -186,11 +186,11 @@ describe('resolved root WHERE refusal proofs (#891)', () => {
 		const nested = orm
 			.select('users')
 			.where(
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'calls',
-						where: rawExists(
+						where: existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'comments',
@@ -307,7 +307,9 @@ describe('resolved root WHERE refusal proofs (#891)', () => {
 			exists('calls'),
 			eq('calls.id', 7),
 			eq('id', outerRef('id')),
-			rawExists(new SubqueryExpression({ type: 'select', from: 'comments' })),
+			existsSubquery(
+				new SubqueryExpression({ type: 'select', from: 'comments' }),
+			),
 		])
 			expect(() =>
 				adapter.compile({ ...plain, intent: { ...plain.intent!, where } }),

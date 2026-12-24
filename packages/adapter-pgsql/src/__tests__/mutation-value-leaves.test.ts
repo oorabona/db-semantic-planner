@@ -11,6 +11,7 @@ import {
 	createHookManager,
 	createOrm,
 	eq,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -20,7 +21,6 @@ import {
 	op,
 	outerRef,
 	param,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -1100,7 +1100,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		'(SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS score, pg_catalog.unnest(CAST($3 AS text[])) AS title) AS batch';
 	const BODY = `SELECT batch.id, batch.score, batch.title FROM ${B}`;
 	const symbolExists = () =>
-		rawExists(
+		existsSubquery(
 			new SubqueryExpression({
 				type: 'select',
 				from: 'symbols',
@@ -1209,7 +1209,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 	it('from(): reads a condition subquery under its default filter', () => {
 		const ib = o.batchValues([[1, 2]], ['id'], ['integer']);
 		const condition = () =>
-			rawExists(
+			existsSubquery(
 				new SubqueryExpression({
 					type: 'select',
 					from: 'posts',
@@ -1428,7 +1428,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			.onConflict(['id'])
 			.doUpdate(
 				{ score: 9 },
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'posts',
@@ -1444,7 +1444,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			.onConflict(['id'])
 			.doUpdate(
 				{ score: 9 },
-				rawExists(o.select('posts').where(eq('score', 1))),
+				existsSubquery(o.select('posts').where(eq('score', 1))),
 			)
 			.dump();
 		expect([issued.sql, issued.params]).toEqual([

@@ -5,6 +5,7 @@ import {
 	ExpressionRef,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	inSubquery,
@@ -18,7 +19,6 @@ import {
 	op,
 	outerRef,
 	plan,
-	rawExists,
 	ref,
 	relationColumn,
 	SubqueryExpression,
@@ -29,8 +29,8 @@ import {
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
-const rawNotExists = (q: SubqueryExpression): WhereIntent => ({
-	kind: 'rawNotExists',
+const notExistsSubquery = (q: SubqueryExpression): WhereIntent => ({
+	kind: 'notExistsSubquery',
 	subquery: q.toIntent(),
 });
 const db = schema(
@@ -116,7 +116,7 @@ cases.tableJoin = (o) =>
 		on: eq('authorId', exprRef('u.id')),
 	});
 // field ref: use exprRef rather than schema ref
-for (const [name, f] of Object.entries({ rawExists, rawNotExists }))
+for (const [name, f] of Object.entries({ existsSubquery, notExistsSubquery }))
 	cases[name] = (o) =>
 		o.select('users').where(
 			f(
@@ -413,7 +413,7 @@ describe('default filters on physical read scans', () => {
 		});
 	});
 	it('filters hand-written exists subquery bodies', () => {
-		const build = cases['rawExists'];
+		const build = cases['existsSubquery'];
 		if (!build) throw new Error('Missing query factory');
 		const filtered = build(orm).dump();
 		const unfiltered = build(orm).withoutDefaultFilters().dump();
@@ -432,7 +432,7 @@ describe('default filters on physical read scans', () => {
 		});
 	});
 	it('filters hand-written not-exists subquery bodies', () => {
-		const build = cases['rawNotExists'];
+		const build = cases['notExistsSubquery'];
 		if (!build) throw new Error('Missing query factory');
 		const filtered = build(orm).dump();
 		const unfiltered = build(orm).withoutDefaultFilters().dump();
@@ -808,7 +808,9 @@ describe('default filters in SELECT expression conditions', () => {
 				.select('users')
 				.count()
 				.having(
-					rawExists(new SubqueryExpression({ type: 'select', from: 'posts' })),
+					existsSubquery(
+						new SubqueryExpression({ type: 'select', from: 'posts' }),
+					),
 				),
 		casePredicate: (o: typeof orm) =>
 			o
@@ -922,7 +924,7 @@ describe('selectExpression bodies and nested issued policies', () => {
 	const outer = filtered.withoutDefaultFilters();
 	const issuedPosts = () => filtered.select('posts');
 	const nestedPolicyBody = () =>
-		subquery('users').where(rawExists(issuedPosts())).count().asExpr('n');
+		subquery('users').where(existsSubquery(issuedPosts())).count().asExpr('n');
 
 	it('filters the body table', () => {
 		const result = filtered.selectExpression(
@@ -1073,7 +1075,7 @@ describe('selectExpression bodies and nested issued policies', () => {
 		const scalar = new SubqueryExpression({
 			type: 'select',
 			from: 'posts',
-			where: rawExists(issuedPosts()),
+			where: existsSubquery(issuedPosts()),
 			select: {
 				type: 'aggregate',
 				aggregates: [{ function: 'count', field: '*', filter: eq('score', 1) }],
@@ -1096,16 +1098,16 @@ describe('selectExpression bodies and nested issued policies', () => {
 			},
 		} as never);
 		expect(() =>
-			filtered.select('users').where(rawExists(body)).dump(),
+			filtered.select('users').where(existsSubquery(body)).dump(),
 		).toThrow(/EXISTS.*explicit projection/);
 	});
 
 	describe('an IN body carrying its own policy is not rewritten to EXISTS', () => {
 		const inBody = (orm: typeof filtered) =>
 			new SubqueryExpression(
-				rawExists(
+				existsSubquery(
 					orm.select('posts').columns(['author_id']) as unknown as Parameters<
-						typeof rawExists
+						typeof existsSubquery
 					>[0],
 				).subquery,
 			);
@@ -1194,7 +1196,7 @@ describe('selectExpression bodies and nested issued policies', () => {
 				filteredDb.model,
 			),
 		);
-	const nestedPolicyWhere = () => rawExists(issuedPosts());
+	const nestedPolicyWhere = () => existsSubquery(issuedPosts());
 
 	it('compiles a nested-policy body with an expression SELECT', () => {
 		expect(

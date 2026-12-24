@@ -837,9 +837,13 @@ export function createManualSqlOperationRuntime() {
 			_operation: PhysicalOperation,
 			proofContext: ObservationContext,
 		) {
+			if (!proofContext.targetSchema)
+				throw new Error(
+					'ManualSql execution requires a proof context with a target schema; read the context for the schema the SQL targets',
+				);
 			return readPgObservationContextFromClient(
 				client.opaqueClient,
-				proofContext.targetSchema ?? proofContext.searchPath?.[0] ?? 'public',
+				proofContext.targetSchema,
 			);
 		},
 		async observeOperation(
