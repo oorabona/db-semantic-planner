@@ -493,7 +493,7 @@ describe('E2E-004: Strategy Matrix', () => {
 
 	describe('Section I: every include strategy returns the relation', () => {
 		const CTE_REFUSAL = (path: string) =>
-			`Invalid include: Include ${path} cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.`;
+			`Invalid include: Include ${path} cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.`;
 		const ALICE = {
 			id: 1,
 			name: 'Alice Johnson',

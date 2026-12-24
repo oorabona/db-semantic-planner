@@ -611,7 +611,7 @@ it('refuses a plan-wide cte default on a self-referential include that is not re
 			.include('children')
 			.dump(),
 	).toThrow(
-		"Invalid include: Include include[0](children) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.",
+		"Invalid include: Include include[0](children) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.",
 	);
 });
 
@@ -627,7 +627,7 @@ it('keeps a recursive include under a plan-wide cte default and refuses its ordi
 			.dump().sql,
 	);
 	expect(() => recursive.include('parent').dump()).toThrow(
-		"Invalid include: Include include[1](parent) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.",
+		"Invalid include: Include include[1](parent) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.",
 	);
 });
 

@@ -101,7 +101,7 @@ describe('include option refusals', () => {
 	it('refuses cte on an include that is not recursive (#1776)', () =>
 		exactError(
 			() => compile({ relation: 'posts', limit: 1 }, 'cte'),
-			"Invalid include: Include include[0](posts) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.",
+			"Invalid include: Include include[0](posts) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.",
 		));
 	it('refuses runtime expression order', () =>
 		exactError(

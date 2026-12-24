@@ -26,7 +26,7 @@ export const cteIncludeHandler: IncludeHandler = {
 		if (decision.recursiveInclude)
 			return compileRecursiveInclude(decision, ctx, state);
 		throw new Error(
-			`Include '${decision.relation ?? decision.targetTable ?? '?'}' cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.`,
+			`Include '${decision.relation ?? decision.targetTable ?? '?'}' cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.`,
 		);
 	},
 };

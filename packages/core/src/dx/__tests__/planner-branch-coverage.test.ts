@@ -825,7 +825,7 @@ describe('planner: cte default on an ordinary include', () => {
 				defaultIncludeStrategy: 'cte',
 			}),
 		).toThrow(
-			"Invalid include: Include include[0](author) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.",
+			"Invalid include: Include include[0](author) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.",
 		);
 	});
 });

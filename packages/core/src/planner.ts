@@ -1446,7 +1446,7 @@ function processInclude(
 	if (includeStrategy === 'cte' && !isRecursiveInclude)
 		throw new InvalidOperationError(
 			'include',
-			`Include ${optionPath} cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.`,
+			`Include ${optionPath} cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.`,
 		);
 
 	validateIncludeOptions(include, includeStrategy, intentPath, fullPath);

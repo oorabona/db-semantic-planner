@@ -29,7 +29,7 @@ describe('cteIncludeHandler errors', () => {
 		expect(() =>
 			cteIncludeHandler.compile(decision, ctx, createCompilerState()),
 		).toThrow(
-			"Include 'posts' cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.",
+			"Include 'posts' cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.",
 		);
 	});
 });

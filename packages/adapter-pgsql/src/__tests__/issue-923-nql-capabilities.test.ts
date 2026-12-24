@@ -197,7 +197,7 @@ const operators = [
 const cteRefusal = (relation: string) =>
 	new InvalidOperationError(
 		'include',
-		`Include include[0](${relation}) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.`,
+		`Include include[0](${relation}) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.`,
 	);
 const refusal =
 	"Set operations with nested relation output are not supported; use | flat in every branch. A relation with includeStrategy hint 'json_agg' or 'cte' cannot be flattened; change that hint or select from the joined table.";
