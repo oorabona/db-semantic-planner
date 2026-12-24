@@ -49,7 +49,6 @@ const rootAdditions = [
 	'existsSubquery',
 	'notExistsSubquery',
 	// count(), sum(), avg(), min() and max() as typed expressions (#1920).
-	'AggregateExpressionRef',
 	'avg',
 	'count',
 	'max',
@@ -69,8 +68,9 @@ const rootTypeAdditions = [
 	'ExplainReadOptions',
 	// Declared multi-column UNIQUE constraints (#1763).
 	'SchemaUniqueConstraintOptions',
-	// The field an aggregate helper reads (#1920).
+	// The field an aggregate helper reads and the expression type (#1920).
 	'AggregateField',
+	'AggregateExpressionRef',
 ];
 const internalAdditions = [
 	// The mutation value rule's leaf and resolver (ADR 0011 delivery 4).

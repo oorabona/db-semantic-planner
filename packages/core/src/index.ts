@@ -161,7 +161,7 @@ export {
 	type AfterMutationObserver,
 	type AfterQueryHook,
 	type AfterQueryObserver,
-	AggregateExpressionRef,
+	type AggregateExpressionRef,
 	type AggregateField,
 	type AggregateOptions,
 	type AlterColumnOptions,

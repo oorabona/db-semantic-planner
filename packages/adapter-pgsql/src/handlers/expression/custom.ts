@@ -267,9 +267,16 @@ export function compileSelectedExpression(
 		}
 
 		case 'aggregate': {
-			// count(), sum(), avg(), min() and max() used as an operand of
-			// orderBy() or cast(): the same rendering as in the select list.
+			// An aggregate expression used as an operand (orderBy(), cast(), an
+			// argument of another expression): the same rendering as in the
+			// select list.
 			const i = intent as AggregateExpressionIntent;
+			// The renderer takes one field: an extra argument would be dropped.
+			if (i.extraArgs !== undefined && i.extraArgs.length > 0) {
+				throw new Error(
+					`${escapeDiagnosticText(i.function)}() with extra arguments is not supported as an operand; its arguments would be dropped.`,
+				);
+			}
 			if (i.filter && !ctx.compileCustomFnFilter) {
 				throw new Error(
 					`${escapeDiagnosticText(i.function)}().filter() (FILTER (WHERE ...)) is not supported in this compilation context.`,

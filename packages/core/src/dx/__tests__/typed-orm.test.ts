@@ -1352,6 +1352,62 @@ describe('row type of columns()', () => {
 		).toThrow();
 	});
 
+	it('types each aggregate helper with each js value (#1920)', () => {
+		const query = orders.columns([
+			count().as('c'),
+			count().as('cBigint', { js: 'bigint' }),
+			count().as('cString', { js: 'string' }),
+			sum('total').as('sBigint', { js: 'bigint' }),
+			sum('total').as('sString', { js: 'string' }),
+			avg('total').as('a'),
+			avg('total').as('aBigint', { js: 'bigint' }),
+			avg('total').as('aNumber', { js: 'number' }),
+			min('total').as('loBigint', { js: 'bigint' }),
+			min('total').as('loNumber', { js: 'number' }),
+			min('total').as('loString', { js: 'string' }),
+			max('total').as('hi'),
+			max('total').as('hiNumber', { js: 'number' }),
+			max('total').as('hiString', { js: 'string' }),
+			sum('total').filter(eq('id', 1)).as('filteredFirst', { js: 'number' }),
+			sum('total').as('namedFirst', { js: 'number' }).filter(eq('id', 1)),
+		]);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			c: bigint;
+			cBigint: bigint;
+			cString: string;
+			sBigint: bigint | null;
+			sString: string | null;
+			a: unknown;
+			aBigint: bigint | null;
+			aNumber: number | null;
+			loBigint: bigint | null;
+			loNumber: number | null;
+			loString: string | null;
+			hi: unknown;
+			hiNumber: number | null;
+			hiString: string | null;
+			filteredFirst: number | null;
+			namedFirst: number | null;
+		}>();
+		// @ts-expect-error max() takes no distinct()
+		expect(() => max(distinct('total'))).toThrow(
+			'Invalid max: a plain object is not a column; use a column name or a ColumnRef',
+		);
+	});
+
+	it('types a js option that may be absent as either read (#1920)', () => {
+		const optional: { readonly js?: 'number' } = {};
+		const flag = Math.random() > 2;
+		const query = orders.columns([
+			count().as('optional', optional),
+			count().as('conditional', flag ? { js: 'number' } : undefined),
+		]);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			optional: bigint | number;
+			conditional: bigint | number;
+		}>();
+	});
+
 	it('leaves a query without a row type unknown', () => {
 		const untyped = null as unknown as QueryBuilder<unknown>;
 		const project = () => untyped.columns(['id', total.as('sum')]);

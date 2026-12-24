@@ -5,7 +5,7 @@
 
 // Aggregate expressions (#1920)
 export {
-	AggregateExpressionRef,
+	type AggregateExpressionRef,
 	type AggregateField,
 	avg,
 	count,

@@ -1,9 +1,10 @@
 /**
  * `count()`, `sum()`, `avg()`, `min()` and `max()` as expressions.
  *
- * Each builds the aggregate intent the builder's methods of the same name
- * produce, so the column is resolved in the range it names, as there. The
- * value type travels on the expression: `count()` is a `bigint`, and the
+ * Each builds an aggregate expression intent (`kind: 'aggregate'`), which the
+ * adapter renders with the same aggregate renderer as the builder's methods of
+ * the same name, so the column is resolved in the range it names, as there.
+ * The value type travels on the expression: `count()` is a `bigint`, and the
  * others are `unknown` unless `.as(alias, { js })` names a JavaScript type.
  */
 
@@ -36,13 +37,16 @@ type JsValue<TJs> = TJs extends 'bigint'
 
 /**
  * The value an aggregate reads: `TValue` without `js`, and the type `js` names
- * otherwise, with `TNull` for an aggregate that is `null` over no rows.
+ * otherwise, with `TNull` for an aggregate that is `null` over no rows. An
+ * option whose `js` may be absent, or a union with `undefined`, gives both.
  */
 type AggregateValue<TValue, TNull, TOptions> = TOptions extends {
 	readonly js: infer TJs extends ColumnJsReadType;
 }
 	? JsValue<TJs> | TNull
-	: TValue;
+	: TOptions extends { readonly js?: infer TJs extends ColumnJsReadType }
+		? JsValue<TJs> | TNull | TValue
+		: TValue;
 
 /**
  * An aggregate expression, with the type of the value it reads.
@@ -63,14 +67,21 @@ export class AggregateExpressionRef<
 	 * @example count().as('n')                       // bigint
 	 * @example sum('total').as('s', { js: 'number' }) // number | null
 	 */
+	override as<const TAlias extends string>(
+		alias: TAlias,
+	): AggregateExpressionRef<TValue, TNull> & AliasedExprColumn<TAlias, TValue>;
 	override as<
 		const TAlias extends string,
-		const TOptions extends ExpressionReadOptions | undefined = undefined,
+		const TOptions extends ExpressionReadOptions | undefined,
 	>(
 		alias: TAlias,
-		options?: TOptions,
+		options: TOptions,
 	): AggregateExpressionRef<TValue, TNull> &
-		AliasedExprColumn<TAlias, AggregateValue<TValue, TNull, TOptions>> {
+		AliasedExprColumn<TAlias, AggregateValue<TValue, TNull, TOptions>>;
+	override as(
+		alias: string,
+		options?: ExpressionReadOptions,
+	): AggregateExpressionRef<TValue, TNull> {
 		const named = super.as(alias, options);
 		return new AggregateExpressionRef(
 			named.intent as AggregateExpressionIntent,

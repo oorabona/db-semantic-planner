@@ -1,20 +1,26 @@
 import {
 	array,
 	arrayAgg,
+	avg,
 	batchValues,
 	boolFn,
 	caseWhen,
 	cast,
 	coalesce,
+	count as countRows,
 	createHookManager,
 	createOrm,
+	distinct,
 	eq,
 	exprRef,
 	fn,
 	gt,
 	gte,
+	InvalidOperationError,
 	inArray,
 	literal,
+	max,
+	min,
 	op,
 	param,
 	type QueryHookContext,
@@ -23,6 +29,7 @@ import {
 	schema,
 	star,
 	subquery,
+	sum,
 	wCount,
 } from '@dbsp/core';
 import { observeCompileCache } from '@dbsp/core/internal';
@@ -5000,6 +5007,16 @@ describe('read type of expression outputs (#1733)', () => {
 		},
 		returned: { id: { type: 'integer', primaryKey: true } },
 		tallies: { id: { type: 'integer', primaryKey: true }, tally: 'text' },
+		ledger: {
+			id: { type: 'integer', primaryKey: true },
+			buyer: 'integer',
+			total: 'decimal',
+			price: { type: 'decimal', js: 'number' },
+			quantity: 'integer',
+			status: { type: 'text', nullable: true },
+			note: { type: 'text', nullable: true },
+		},
+		blank: { id: { type: 'integer', primaryKey: true }, total: 'decimal' },
 	});
 	type PoolOptions = pg.PoolConfig & { binary?: boolean };
 	type GetParser = typeof pg.types.getTypeParser;
@@ -6462,6 +6479,487 @@ counted | select n | union all (written | select n)`,
 			await expect(twice('number', 'number')).resolves.toStrictEqual([
 				{ n: 5 },
 			]);
+		});
+	});
+
+	describe('count(), sum(), avg(), min() and max() as expressions (#1920)', () => {
+		// `ledger` has duplicates and nulls, so that count(), count(field),
+		// count(distinct(field)) and FILTER each give their own number.
+		const LEDGER = `FROM ${READS}.ledger`;
+		const ORDERS_CUSTOMER = `FROM ${READS}.orders JOIN ${READS}.customers AS customer ON orders."customerId" = customer.id`;
+		type Case = {
+			readonly label: string;
+			readonly query: (db: any) => any;
+			readonly sql: string;
+			readonly params: readonly unknown[];
+			readonly rows: readonly unknown[];
+		};
+		const cases: readonly Case[] = [
+			{
+				label: 'count per group',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns(['buyer', countRows().as('n')])
+						.groupBy(['buyer'])
+						.orderBy('buyer'),
+				sql: `SELECT ledger.buyer, count(*) AS n ${LEDGER} GROUP BY ledger.buyer ORDER BY ledger.buyer ASC`,
+				params: [],
+				rows: [
+					{ buyer: 1, n: 3n },
+					{ buyer: 2, n: 2n },
+				],
+			},
+			{
+				label: 'count per group with fn(), the same SQL and values',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns(['buyer', fn('count', star()).as('n')])
+						.groupBy(['buyer'])
+						.orderBy('buyer'),
+				sql: `SELECT ledger.buyer, count(*) AS n ${LEDGER} GROUP BY ledger.buyer ORDER BY ledger.buyer ASC`,
+				params: [],
+				rows: [
+					{ buyer: 1, n: 3n },
+					{ buyer: 2, n: 2n },
+				],
+			},
+			{
+				label: 'count distinct qualifies its column',
+				query: (db) =>
+					db.select('ledger').columns([countRows(distinct('buyer')).as('c')]),
+				sql: `SELECT count(DISTINCT ledger.buyer) AS c ${LEDGER}`,
+				params: [],
+				rows: [{ c: 2n }],
+			},
+			{
+				label: 'count distinct with fn() leaves its column bare',
+				query: (db) =>
+					db.select('ledger').columns([fn('count', distinct('buyer')).as('c')]),
+				sql: `SELECT count(DISTINCT buyer) AS c ${LEDGER}`,
+				params: [],
+				rows: [{ c: 2n }],
+			},
+			{
+				label: 'sum read as a number',
+				query: (db) =>
+					db.select('ledger').columns([sum('total').as('s', { js: 'number' })]),
+				sql: `SELECT sum(ledger.total) AS s ${LEDGER}`,
+				params: [],
+				rows: [{ s: 49.5 }],
+			},
+			{
+				label: 'sum read as a number with fn()',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns([fn('sum', exprRef('total')).as('s', { js: 'number' })]),
+				sql: `SELECT sum(total) AS s ${LEDGER}`,
+				params: [],
+				rows: [{ s: 49.5 }],
+			},
+			{
+				label: 'filtered count',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns([countRows().filter(eq('status', 'paid')).as('paid')]),
+				sql: `SELECT count(*) FILTER (WHERE ledger.status = $1) AS paid ${LEDGER}`,
+				params: ['paid'],
+				rows: [{ paid: 3n }],
+			},
+			{
+				label: 'filtered count named first',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns([countRows().as('paid').filter(eq('status', 'paid'))]),
+				sql: `SELECT count(*) FILTER (WHERE ledger.status = $1) AS paid ${LEDGER}`,
+				params: ['paid'],
+				rows: [{ paid: 3n }],
+			},
+			{
+				label: 'filtered count with fn()',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns([
+							fn('count', star()).filter(eq('status', 'paid')).as('paid'),
+						]),
+				sql: `SELECT count(*) FILTER (WHERE ledger.status = $1) AS paid ${LEDGER}`,
+				params: ['paid'],
+				rows: [{ paid: 3n }],
+			},
+			{
+				label: 'a filtered sum read as a number, in either order',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns([
+							sum('total')
+								.filter(eq('status', 'paid'))
+								.as('first', { js: 'number' }),
+							sum('total')
+								.as('second', { js: 'number' })
+								.filter(eq('status', 'paid')),
+						]),
+				sql: `SELECT sum(ledger.total) FILTER (WHERE ledger.status = $1) AS first, sum(ledger.total) FILTER (WHERE ledger.status = $2) AS second ${LEDGER}`,
+				params: ['paid', 'paid'],
+				rows: [{ first: 25.25, second: 25.25 }],
+			},
+			{
+				label: 'each variant gives its own number',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns([
+							countRows().as('rows'),
+							countRows('note').as('notes'),
+							countRows(distinct('note')).as('distinctNotes'),
+							sum(distinct('total')).as('distinctSum'),
+							avg(distinct('quantity')).as('distinctAvg'),
+							sum('total').as('sum'),
+							avg('quantity').as('avg'),
+						]),
+				sql: `SELECT count(*) AS rows, count(ledger.note) AS notes, count(DISTINCT ledger.note) AS "distinctNotes", sum(DISTINCT ledger.total) AS "distinctSum", avg(DISTINCT ledger.quantity) AS "distinctAvg", sum(ledger.total) AS sum, avg(ledger.quantity) AS avg ${LEDGER}`,
+				params: [],
+				rows: [
+					{
+						rows: 5n,
+						notes: 4n,
+						distinctNotes: 2n,
+						distinctSum: '34.75',
+						distinctAvg: '2.7500000000000000',
+						sum: '49.50',
+						avg: '3.2000000000000000',
+					},
+				],
+			},
+			{
+				label: 'min and max read as the builder reads them',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns([
+							min('total').as('lo'),
+							max('total').as('hi'),
+							min('price').as('plo'),
+							max('price').as('phi'),
+							min('status').as('s'),
+						]),
+				sql: `SELECT min(ledger.total) AS lo, max(ledger.total) AS hi, min(ledger.price) AS plo, max(ledger.price) AS phi, min(ledger.status) AS s ${LEDGER}`,
+				params: [],
+				rows: [
+					{ lo: '4.25', hi: '20.00', plo: '4.25', phi: '20.00', s: 'open' },
+				],
+			},
+			{
+				label: "the builder's min and max of a column read as a number",
+				query: (db) =>
+					db.select('ledger').min('price', 'plo').max('price', 'phi'),
+				sql: `SELECT min(ledger.price) AS plo, max(ledger.price) AS phi ${LEDGER}`,
+				params: [],
+				rows: [{ plo: '4.25', phi: '20.00' }],
+			},
+			{
+				label: 'an explicit js on each helper',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns([
+							countRows().as('n', { js: 'number' }),
+							sum('quantity').as('s', { js: 'string' }),
+							avg(distinct('quantity')).as('a', { js: 'number' }),
+							min('total').as('lo', { js: 'number' }),
+							max('total').as('hi', { js: 'number' }),
+						]),
+				sql: `SELECT count(*) AS n, sum(ledger.quantity) AS s, avg(DISTINCT ledger.quantity) AS a, min(ledger.total) AS lo, max(ledger.total) AS hi ${LEDGER}`,
+				params: [],
+				rows: [{ n: 5, s: '16', a: 2.75, lo: 4.25, hi: 20 }],
+			},
+			{
+				label: 'an empty table',
+				query: (db) =>
+					db
+						.select('blank')
+						.columns([
+							countRows().as('n'),
+							sum('total').as('s'),
+							avg('total').as('a'),
+							min('total').as('lo'),
+							max('total').as('hi'),
+						]),
+				sql: `SELECT count(*) AS n, sum(blank.total) AS s, avg(blank.total) AS a, min(blank.total) AS lo, max(blank.total) AS hi FROM ${READS}.blank`,
+				params: [],
+				rows: [{ n: 0n, s: null, a: null, lo: null, hi: null }],
+			},
+			{
+				label: 'a column of the root after a join where both tables have it',
+				query: (db) =>
+					db
+						.select('orders')
+						.join('customer')
+						.columns([countRows('id').as('n')]),
+				sql: `SELECT count(orders.id) AS n ${ORDERS_CUSTOMER}`,
+				params: [],
+				rows: [{ n: 3n }],
+			},
+			{
+				label: "the builder's count of the same column after the join",
+				query: (db) => db.select('orders').join('customer').count('id', 'n'),
+				sql: `SELECT count(orders.id) AS n ${ORDERS_CUSTOMER}`,
+				params: [],
+				rows: [{ n: 3n }],
+			},
+			{
+				label: 'a relation column',
+				query: (db) =>
+					db
+						.select('orders')
+						.join('customer')
+						.columns([min('customer.name').as('m')]),
+				sql: `SELECT min(customer.name) AS m ${ORDERS_CUSTOMER}`,
+				params: [],
+				rows: [{ m: 'Ada' }],
+			},
+			{
+				label: 'a ColumnRef reached through the relation',
+				query: (db) =>
+					db
+						.select('orders')
+						.join('customer')
+						.columns([max(db.tables.orders.customer.name).as('m')]),
+				sql: `SELECT max(customer.name) AS m ${ORDERS_CUSTOMER}`,
+				params: [],
+				rows: [{ m: 'Lin' }],
+			},
+			{
+				label: "count('*')",
+				query: (db) => db.select('ledger').columns([countRows('*').as('n')]),
+				sql: `SELECT count(*) AS n ${LEDGER}`,
+				params: [],
+				rows: [{ n: 5n }],
+			},
+			{
+				label: 'having',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns(['buyer'])
+						.groupBy(['buyer'])
+						.having(countRows().gt(2)),
+				sql: `SELECT ledger.buyer ${LEDGER} GROUP BY ledger.buyer HAVING count(*) > $1`,
+				params: [2],
+				rows: [{ buyer: 1 }],
+			},
+			{
+				label: 'having with a filtered count',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns(['buyer'])
+						.groupBy(['buyer'])
+						.having(countRows().filter(eq('status', 'open')).gt(0)),
+				sql: `SELECT ledger.buyer ${LEDGER} GROUP BY ledger.buyer HAVING count(*) FILTER (WHERE ledger.status = $1) > $2`,
+				params: ['open', 0],
+				rows: [{ buyer: 2 }],
+			},
+			{
+				label: 'orderBy(count())',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns(['buyer'])
+						.groupBy(['buyer'])
+						.orderBy(countRows(), 'asc'),
+				sql: `SELECT ledger.buyer ${LEDGER} GROUP BY ledger.buyer ORDER BY count(*) ASC`,
+				params: [],
+				rows: [{ buyer: 2 }, { buyer: 1 }],
+			},
+			{
+				label: 'orderBy with a filtered sum',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns(['buyer'])
+						.groupBy(['buyer'])
+						.orderBy(sum('total').filter(eq('status', 'open')), 'desc'),
+				sql: `SELECT ledger.buyer ${LEDGER} GROUP BY ledger.buyer ORDER BY sum(ledger.total) FILTER (WHERE ledger.status = $1) DESC`,
+				params: ['open'],
+				rows: [{ buyer: 1 }, { buyer: 2 }],
+			},
+			{
+				label: 'cast of a filtered count',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns([
+							cast(countRows().filter(eq('status', 'paid')), 'integer').as(
+								'paid',
+							),
+						]),
+				sql: `SELECT CAST(count(*) FILTER (WHERE ledger.status = $1) AS integer) AS paid ${LEDGER}`,
+				params: ['paid'],
+				rows: [{ paid: 3 }],
+			},
+			{
+				label: 'an unaliased count',
+				query: (db) => db.select('ledger').columns([countRows()]),
+				sql: `SELECT count(*) ${LEDGER}`,
+				params: [],
+				rows: [{ count: 5n }],
+			},
+			{
+				label: "the builder's unaliased count",
+				query: (db) => db.select('ledger').count(),
+				sql: `SELECT count(*) ${LEDGER}`,
+				params: [],
+				rows: [{ count: 5n }],
+			},
+		];
+
+		beforeAll(async () => {
+			await (await getTestPool()).query(`
+				CREATE TABLE ${READS}.ledger (
+					id int PRIMARY KEY, buyer int NOT NULL, total numeric NOT NULL, price numeric NOT NULL,
+					quantity int NOT NULL, status text, note text
+				);
+				INSERT INTO ${READS}.ledger VALUES
+					(1, 1, 10.50, 10.50, 2, 'paid', 'a'),
+					(2, 1, 10.50, 10.50, 3, 'paid', 'a'),
+					(3, 2, 4.25, 4.25, 5, 'open', 'b'),
+					(4, 1, 20.00, 20.00, 1, NULL, NULL),
+					(5, 2, 4.25, 4.25, 5, 'paid', 'b');
+				CREATE TABLE ${READS}.blank (id int PRIMARY KEY, total numeric NOT NULL);
+			`);
+		});
+
+		it.each(cases)('$label', async (c) => {
+			const db = await orm();
+			const dump = c.query(db).dump();
+			expect({ sql: dump.sql, params: dump.params }).toStrictEqual({
+				sql: c.sql,
+				params: c.params,
+			});
+			await expect(c.query(db).all()).resolves.toStrictEqual(c.rows);
+		});
+
+		it('refuses a sum that a number cannot hold, read through js', async () => {
+			const db = await orm();
+			await expect(
+				db
+					.select('orders')
+					.columns([sum('amount').as('s', { js: 'number' })])
+					.all(),
+			).rejects.toThrow(
+				'Cannot convert decimal output "s" to number: value is not exactly representable as a JavaScript number.',
+			);
+		});
+
+		it('refuses js on an operand, and a missing column, before anything is sent', async () => {
+			await withPool({}, async (db, pool) => {
+				const submitted = observeSubmittedQueries(pool);
+				try {
+					const js = { js: 'number' } as const;
+					const operand =
+						"'n' is used inside another expression, a filter or an ordering, where it is not an output; set `js` on the expression that is selected";
+					const refused: readonly [() => any, string][] = [
+						[
+							() =>
+								db
+									.select('ledger')
+									.columns(['buyer'])
+									.groupBy(['buyer'])
+									.having(countRows().as('n', js).gt(1)),
+							`Invalid js option: ${operand}`,
+						],
+						[
+							() =>
+								db
+									.select('ledger')
+									.columns(['buyer'])
+									.groupBy(['buyer'])
+									.orderBy(countRows().as('n', js), 'desc'),
+							`Invalid js option: ${operand}`,
+						],
+						[
+							() =>
+								db
+									.select('ledger')
+									.columns([cast(countRows().as('n', js), 'integer').as('c')]),
+							`Invalid js option: ${operand}`,
+						],
+						[
+							() => db.select('ledger').columns([sum('nope').as('s')]),
+							"Declared column 'ledger.nope' is absent from the physical model.",
+						],
+					];
+					for (const [query, message] of refused) {
+						expect(() => query().dump()).toThrow(message);
+						await expect((async () => query().all())()).rejects.toThrow(
+							message,
+						);
+					}
+					expect(submitted.calls).toStrictEqual([]);
+					await expect(
+						db
+							.select('ledger')
+							.columns(['buyer'])
+							.groupBy(['buyer'])
+							.having(countRows().gt(2))
+							.all(),
+					).resolves.toStrictEqual([{ buyer: 1 }]);
+					expect(submitted.calls).toHaveLength(1);
+				} finally {
+					submitted.stop();
+				}
+			});
+		});
+
+		it('refuses at the call, before any query', async () => {
+			const db = await orm();
+			const refused: readonly [() => unknown, string][] = [
+				[
+					() => countRows(''),
+					'Invalid count: field is empty; write count() for count(*)',
+				],
+				[
+					() => sum(distinct('')),
+					'Invalid sum: field is empty; name the column to aggregate',
+				],
+				[
+					() => countRows(distinct('*')),
+					"Invalid count: count(distinct('*')) is not valid SQL: PostgreSQL has no DISTINCT over every column; name a column",
+				],
+				[
+					() => sum(distinct('*')),
+					"Invalid sum: sum(distinct('*')) is not valid SQL: PostgreSQL has no DISTINCT over every column; name a column",
+				],
+				[
+					() => avg(distinct('*')),
+					"Invalid avg: avg(distinct('*')) is not valid SQL: PostgreSQL has no DISTINCT over every column; name a column",
+				],
+				[
+					() => db.select('ledger').having(countRows(distinct('*')).gt(1)),
+					"Invalid count: count(distinct('*')) is not valid SQL: PostgreSQL has no DISTINCT over every column; name a column",
+				],
+				[
+					() => sum('*'),
+					"Invalid sum: sum('*') names no column; name the column to aggregate",
+				],
+				// @ts-expect-error count(*) is written count()
+				[() => countRows(star()), 'Invalid count: count(*) is written count()'],
+				[
+					// @ts-expect-error max() takes no distinct()
+					() => max(distinct('total')),
+					'Invalid max: a plain object is not a column; use a column name or a ColumnRef',
+				],
+			];
+			for (const [call, message] of refused) {
+				expect(call).toThrow(InvalidOperationError);
+				expect(call).toThrow(message);
+			}
 		});
 	});
 });

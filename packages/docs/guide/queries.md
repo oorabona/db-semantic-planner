@@ -199,8 +199,9 @@ query.dump().sql;
 // rows: { title: string; n: bigint; first: unknown }[]
 ```
 
-`count()` is typed `bigint`. Any other expression is typed `unknown`, `sum()`, `avg()`, `min()` and `max()`
-included, unless its `js` option names a type: check or convert its value before you use it. An expression without an alias adds
+`count()` is typed `bigint`, and `sum()`, `avg()`, `min()` and `max()` are typed `unknown`; with `.as(alias, { js })`,
+each of these five is typed as `js` names, and the four that are `null` over no rows add `| null`. Any other expression,
+`fn()` included, is typed `unknown` with or without `js`: check or convert its value before you use it. An expression without an alias adds
 nothing to the row type, because the database chooses its name. `['*']` and `[]` keep every column of the
 table; write `'*'`, not `star()`. An entry chosen at run time, such as `flag ? 'title' : 'id'`, makes both keys optional. An alias
 held in a `string` variable adds nothing to the row type. A column of another table can be `null`. When the list is a `string[]` built at run time, TypeScript cannot
