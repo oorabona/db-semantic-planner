@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { Adapter } from '../adapter.js';
+import { eq, inArray } from './filters.js';
 import { createOrm } from './orm.js';
 import type {
 	ColumnDef,
 	InferColumn,
 	InferDB,
 	InferDBInput,
+	JsonValue,
 } from './schema.js';
 import { ref, schema } from './schema.js';
 
@@ -369,6 +371,163 @@ export async function conditionalCalls(adapter: Adapter) {
 	posts.values({ refUnknownColumn: null });
 	return row;
 }
+
+declare const startsByName: readonly string[];
+const readTypesSchema = () =>
+	schema({
+		slots: {
+			id: 'integer',
+			day: { type: 'date', unique: true },
+			at: { type: 'timestamp', unique: true },
+			updated: { type: 'datetime', unique: true },
+			starts: { type: 'time', unique: true },
+			open: { type: 'boolean', unique: true },
+			doc: { type: 'json', unique: true },
+			details: { type: 'jsonb', unique: true },
+		},
+		shifts: {
+			id: 'integer',
+			endsAt: 'time',
+			day: ref('slots', {
+				references: ['day'],
+				unique: true,
+				as: 'a',
+				inverse: 'ia',
+			}),
+			at: ref('slots', {
+				references: ['at'],
+				nullable: true,
+				as: 'b',
+				inverse: 'ib',
+			}),
+			updated: ref('slots', {
+				references: ['updated'],
+				as: 'c',
+				inverse: 'ic',
+			}),
+			starts: ref('slots', { references: ['starts'], as: 'd', inverse: 'ij' }),
+			typed: ref('slots', {
+				references: startsByName,
+				type: 'time',
+				as: 'e',
+				inverse: 'ie',
+			}),
+			open: ref('slots', { references: ['open'], as: 'f', inverse: 'if' }),
+			doc: ref('slots', { references: ['doc'], as: 'g', inverse: 'ig' }),
+			details: ref('slots', {
+				references: ['details'],
+				as: 'h',
+				inverse: 'ih',
+			}),
+		},
+		breaks: {
+			id: 'integer',
+			day: ref('shifts', { references: ['day'] }),
+			either: ref(
+				'slots',
+				flag ? { references: ['day'] } : { references: ['starts'] },
+			),
+		},
+	});
+type ReadTypesSchema = ReturnType<typeof readTypesSchema>;
+type ShiftReads = {
+	id: number;
+	endsAt: string;
+	day: Date;
+	at: Date | null;
+	updated: Date;
+	starts: string;
+	typed: string;
+	open: boolean;
+	doc: JsonValue;
+	details: JsonValue;
+};
+type _ShiftRow = Expect<
+	Equal<Mutable<InferDB<ReadTypesSchema['definition']>['shifts']>, ShiftReads>
+>;
+type _ShiftColumns = Expect<
+	Equal<
+		{
+			[K in keyof ShiftReads]: ReadTypesSchema['tables']['shifts'][K]['_type'];
+		},
+		ShiftReads
+	>
+>;
+type _BreakRow = Expect<
+	Equal<
+		Mutable<InferDB<ReadTypesSchema['definition']>['breaks']>,
+		{ id: number; day: Date; either: Date | string }
+	>
+>;
+type _ShiftInput = Expect<
+	Equal<
+		Mutable<InferDBInput<ReadTypesSchema['definition']>['shifts']>,
+		{
+			id: number;
+			endsAt: string;
+			day: Date | number | string;
+			at: Date | number | string | null;
+			updated: Date | number | string;
+			starts: number | string;
+			typed: number | string;
+			open: boolean | number | string;
+			doc: number | string;
+			details: number | string;
+		}
+	>
+>;
+
+/** Compile-only: the public calls use the same read and write types. */
+export function readTypeCalls(adapter: Adapter) {
+	const db = readTypesSchema();
+	const orm = createOrm({ schema: db, adapter });
+	const shifts = orm.insert('shifts');
+	const columns = orm.tables.shifts;
+	shifts.values({ endsAt: '12:34:56', day: new Date(0), open: true });
+	shifts.values({ day: '2026-01-02', open: 'true', details: '{"a":1}' });
+	orm.select('shifts').where({ endsAt: '12:34:56', day: new Date(0) });
+	orm.select('shifts').where({ day: '2026-01-02', open: 'true' });
+	shifts.values({ day: 1, at: 1, starts: 1, open: 1, details: 1 });
+	shifts.values({ at: '2026-01-02T03:04:05Z' });
+	orm.update('shifts').set({ day: 1 });
+	orm.upsert('shifts').values({ open: 'true' });
+	eq(db.tables.shifts.day, '2026-01-02');
+	eq(db.tables.shifts.open, 'true');
+	eq(columns.updated, '2026-01-02');
+	eq(columns.day, new Date(0));
+	eq(columns.day, '2026-01-02');
+	eq(columns.open, 'true');
+	eq(columns.endsAt, '12:34:56');
+	inArray(columns.at, ['2026-01-02', new Date(0)]);
+	// @ts-expect-error PostgreSQL refuses the text of a Date for a time column
+	shifts.values({ endsAt: new Date(0) });
+	// @ts-expect-error a time column is compared with its text
+	orm.select('shifts').where({ endsAt: new Date(0) });
+	// @ts-expect-error a time column is compared with its text
+	eq(columns.endsAt, new Date(0));
+	// @ts-expect-error a foreign key to a time column takes no Date
+	shifts.values({ starts: new Date(0) });
+	// @ts-expect-error a foreign key to a JSON column takes no array
+	shifts.values({ details: [1, 2] });
+	// @ts-expect-error a date column takes no boolean
+	shifts.values({ day: true });
+	// @ts-expect-error null would be an SQL NULL, not a JSON null
+	shifts.values({ details: null });
+	return {
+		rows: orm.select('shifts').all(),
+		projected: orm.select('shifts').columns(['day', 'endsAt']).all(),
+	};
+}
+type ReadCalls = ReturnType<typeof readTypeCalls>;
+type _ShiftQueryRow = Expect<
+	Equal<Mutable<Awaited<ReadCalls['rows']>[number]>, ShiftReads>
+>;
+type _ShiftProjectedRow = Expect<
+	Equal<
+		Mutable<Awaited<ReadCalls['projected']>[number]>,
+		{ day: Date; endsAt: string }
+	>
+>;
 
 /** Compile-only: a write accepts a bigint when one choice stores a bigint. */
 export function conditionalBigintWrites(adapter: Adapter) {
