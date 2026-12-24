@@ -23,6 +23,7 @@ import {
 	literal,
 	op,
 	param,
+	star,
 } from '../expressions.js';
 import {
 	coalesce,
@@ -1142,6 +1143,22 @@ describe('row type of columns()', () => {
 		const alias: string = 'a';
 		const open = from.coalesce(['total'], alias);
 		expectTypeOf<Row<typeof open>>().toEqualTypeOf<{ id: number }>();
+	});
+
+	it('adds the alias of an expression whose read type is set', () => {
+		const count = fn('count', star());
+		const query = orders.columns([
+			'id',
+			count.as('byDefault'),
+			count.as('asNumber', { js: 'number' }),
+			wSum('total').orderBy('id').as('running', { js: 'string' }),
+		]);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			id: number;
+			byDefault: unknown;
+			asNumber: unknown;
+			running: unknown;
+		}>();
 	});
 
 	it('keeps the value type of an expression through filter()', () => {
