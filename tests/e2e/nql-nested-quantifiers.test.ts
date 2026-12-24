@@ -188,7 +188,7 @@ const CASES: readonly Case[] = [
 		label: 'R-T5 table, inner name not on reached table',
 		nql: 'posts | where some(author, some(author, id = 1)) | select id',
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'R-T6 none nested',
@@ -239,7 +239,7 @@ const CASES: readonly Case[] = [
 		label: 'R-B1 binding, inner name not on reached table',
 		nql: 'posts | select id, writer_id | bind p\np | where some(author, some(author, id = 1)) | select id',
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'R-B2 binding, inner name on reached table',
@@ -281,7 +281,7 @@ const CASES: readonly Case[] = [
 		label: 'U-T5 update, inner name not on reached table',
 		nql: "update posts set title = 'z' where some(author, some(author, id = 1)) | select id",
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'D-T1 delete members via team.department nested',
@@ -305,13 +305,13 @@ const CASES: readonly Case[] = [
 		label: 'D-T5 delete, inner name not on reached table',
 		nql: 'delete from posts where some(author, some(author, id = 1)) | select id',
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'D-B1 delete via binding, wrong join',
 		nql: 'posts | select id, writer_id | bind p\ndelete from logs where id in (p | where some(author, some(author, id = 1)) | select id) | select id',
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'D-B2 delete via binding, right name',
@@ -335,25 +335,25 @@ const CASES: readonly Case[] = [
 		label: 'R-B5 binding, inner name on source not reached, column absent',
 		nql: 'posts | select id, writer_id, editor_id | bind p\np | where some(author, some(editor, id = 3)) | select id',
 		refused:
-			"NQL compilation failed: Relation 'editor' is not declared on table 'users'.",
+			"NQL compilation failed: some('editor'): 'editor' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'R-B6 binding none nested',
 		nql: 'posts | select id, writer_id | bind p\np | where none(author, some(author, id = 1)) | select id',
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'R-B7 binding every nested',
 		nql: 'posts | select id, writer_id | bind p\np | where every(author, some(author, id = 1)) | select id',
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'R-B8 binding, three levels',
 		nql: 'posts | select id, writer_id | bind p\np | where some(author, some(author, some(author, id = 1))) | select id',
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'R-B9 binding, inner column of reached table',
@@ -368,7 +368,7 @@ const CASES: readonly Case[] = [
 		label: 'U-B1 update via binding, wrong join',
 		nql: "posts | select id, writer_id | bind p\nupdate posts set title = 'z' where id in (p | where some(author, some(author, id = 1)) | select id) | select id",
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'R-T12 subquery column leak',
@@ -407,7 +407,7 @@ const CASES: readonly Case[] = [
 		label: 'R-T17 inner name absent from reached table, every',
 		nql: 'users | where none(written, every(written, id = 1)) | select id',
 		refused:
-			"NQL compilation failed: Relation 'written' is not declared on table 'posts'.",
+			"NQL compilation failed: every('written'): 'written' is not a relation of table 'posts'. Relations: 'author', 'editor'.",
 	},
 	{
 		label: 'D-T7 delete, subquery restarts from its own table',
@@ -493,7 +493,7 @@ const CASES: readonly Case[] = [
 		label: 'R-B11 binding, third level not declared',
 		nql: 'posts | select id, writer_id | bind p\np | where some(author, some(written, some(written, id = 1))) | select id',
 		refused:
-			"NQL compilation failed: Relation 'written' is not declared on table 'posts'.",
+			"NQL compilation failed: some('written'): 'written' is not a relation of table 'posts'. Relations: 'author', 'editor'.",
 	},
 	{
 		label: 'U-B2 update via binding, declared name',
@@ -508,13 +508,13 @@ const CASES: readonly Case[] = [
 		label: 'U-B3 update via binding none, wrong join',
 		nql: "posts | select id, writer_id | bind p\nupdate posts set title = 'z' where id in (p | where none(author, some(author, id = 1)) | select id) | select id",
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'D-B3 delete via binding every, wrong join',
 		nql: 'posts | select id, writer_id | bind p\ndelete from logs where id in (p | where every(author, some(author, id = 1)) | select id) | select id',
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'R-T18 enclosing column after inner quantifier',
@@ -538,7 +538,7 @@ const CASES: readonly Case[] = [
 		label: 'R-T20 subquery relation declared only on enclosing table',
 		nql: 'departments | where some(teams, id in (members | where some(department, id = 100) | select team_id)) | select id',
 		refused:
-			"NQL compilation failed: Relation 'department' is not declared on table 'members'.",
+			"NQL compilation failed: some('department'): 'department' is not a relation of table 'members'. Relations: 'team'.",
 	},
 	{
 		label: 'R-T22 subquery column named like an outer HAVING alias',
@@ -553,25 +553,25 @@ const CASES: readonly Case[] = [
 		label: 'U-B4 update via binding every, wrong join',
 		nql: "posts | select id, writer_id | bind p\nupdate posts set title = 'z' where id in (p | where every(author, some(author, id = 1)) | select id) | select id",
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'D-B4 delete via binding none, wrong join',
 		nql: 'posts | select id, writer_id | bind p\ndelete from logs where id in (p | where none(author, some(author, id = 1)) | select id) | select id',
 		refused:
-			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+			"NQL compilation failed: some('author'): 'author' is not a relation of table 'users'. Relations: 'written', 'edited'.",
 	},
 	{
 		label: 'U-B5 update via binding, third level not declared',
 		nql: "posts | select id, writer_id | bind p\nupdate posts set title = 'z' where id in (p | where some(author, some(written, some(written, id = 1))) | select id) | select id",
 		refused:
-			"NQL compilation failed: Relation 'written' is not declared on table 'posts'.",
+			"NQL compilation failed: some('written'): 'written' is not a relation of table 'posts'. Relations: 'author', 'editor'.",
 	},
 	{
 		label: 'D-B5 delete via binding, third level not declared',
 		nql: 'posts | select id, writer_id | bind p\ndelete from logs where id in (p | where some(author, some(written, some(written, id = 1))) | select id) | select id',
 		refused:
-			"NQL compilation failed: Relation 'written' is not declared on table 'posts'.",
+			"NQL compilation failed: some('written'): 'written' is not a relation of table 'posts'. Relations: 'author', 'editor'.",
 	},
 	{
 		label: 'R-B12 renamed key, two quantifiers at one level',
@@ -610,7 +610,7 @@ const CASES: readonly Case[] = [
 		label: 'D-T11 delete, subquery relation declared only on enclosing table',
 		nql: 'delete from departments where some(teams, id in (members | where some(department, id = 100) | select team_id)) | select id',
 		refused:
-			"NQL compilation failed: Relation 'department' is not declared on table 'members'.",
+			"NQL compilation failed: some('department'): 'department' is not a relation of table 'members'. Relations: 'team'.",
 	},
 	{
 		label: 'U-T10 update, subquery with its own quantifier',
@@ -694,7 +694,7 @@ const CASES: readonly Case[] = [
 		label: 'U-T11 update, subquery relation declared only on enclosing table',
 		nql: "update departments set name = 'z' where some(teams, id in (members | where some(department, id = 100) | select team_id)) | select id",
 		refused:
-			"NQL compilation failed: Relation 'department' is not declared on table 'members'.",
+			"NQL compilation failed: some('department'): 'department' is not a relation of table 'members'. Relations: 'team'.",
 	},
 	{
 		label: 'R-T24 HAVING alias still refused after a sub-query',

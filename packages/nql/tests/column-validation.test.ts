@@ -427,7 +427,8 @@ describe('Column Validation', () => {
 			).toEqual([
 				{
 					code: 'ERR-SEM-007',
-					message: "Relation 'orders' is not declared on table 'orders'.",
+					message:
+						"some('orders'): 'orders' is not a relation of table 'orders'. Relations: 'user', 'products'.",
 				},
 			]);
 		});
