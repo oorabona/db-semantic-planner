@@ -98,6 +98,7 @@ import {
 	resolveAddressedColumnMetadata,
 } from './handlers/where/utils.js';
 import {
+	bindJsonCastDocument,
 	isCatalogJsonTypeName,
 	jsonArrayDisposition,
 	serialiseJsonArray,
@@ -107,6 +108,7 @@ import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js
 import { unwrapIssuedParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { renumberParamRefsInAst } from './param-renumber.js';
+import { provenJsonDocument } from './projection-envelope.js';
 import {
 	identifierText,
 	queryLocal,
@@ -456,6 +458,8 @@ function jsonOperand(
 ): JsonOperand | undefined {
 	if (operand === undefined || operand.kind === 'aggregate') return undefined;
 	const { output, col } = operandDeclaration(operand, ctx, state);
+	if (output !== undefined && provenJsonDocument(output))
+		return { name: operand.column, arrayIsDocument: true };
 	if (output !== undefined && output.shape.kind !== 'scalar') return undefined;
 	if (col?.type !== 'json' && col?.type !== 'jsonb') return undefined;
 	const disposition = jsonArrayDisposition(col);
@@ -552,7 +556,8 @@ function comparisonType(
 			return { cast: base };
 	}
 	if (isArray || col?.type === 'uuid' || builtin) return undefined;
-	const enumType = (ctx.typeLookupModel ?? ctx.model)?.enums?.get(name);
+	const enumType =
+		ctx.typeLookupModel?.enums?.get(name) ?? ctx.model?.enums?.get(name);
 	const originalSchema = col?.originalDbTypeSchema ?? (schema || undefined);
 	if (enumType !== undefined && enumType.schema === originalSchema)
 		return undefined;
@@ -1024,6 +1029,7 @@ function compileResolvedExpressionUnchecked(
 			validateTypeName(expr.typeName);
 			{
 				const argument = compile(expr.expression);
+				bindJsonCastDocument(argument, expr.typeName, state.parameters);
 				const cast = typeCast(argument, expr.typeName);
 				return 'ParamRef' in argument && isKnownNativeArrayType(expr.typeName)
 					? guardTypedArrayValue(

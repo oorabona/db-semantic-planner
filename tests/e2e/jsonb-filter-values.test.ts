@@ -1,5 +1,5 @@
 /**
- * #1916: a filter on a declared jsonb column compares JSON documents, by the
+ * #1916, #1964: a filter on a declared jsonb column compares JSON documents, by the
  * rule that writes follow. A native json column has no equality: only the value
  * bound for it is checked.
  */
@@ -7,10 +7,12 @@
 import {
 	and,
 	any,
+	batchValues,
 	caseWhen,
 	cast,
 	createOrm,
 	eq,
+	existsSubquery,
 	exprRef,
 	gt,
 	inArray,
@@ -18,6 +20,7 @@ import {
 	literal,
 	neq,
 	not,
+	op,
 	param,
 	ref,
 	schema,
@@ -131,6 +134,15 @@ describe('#1916 filters on JSON columns', () => {
 		['any on a domain', any('boxed', [[1, 2]]), [1]],
 		['not inArray with NULL', not(inArray('body', [[1, 2], null])), []],
 		['gt', gt('body', [1]), [1, 2, 6]],
+		['a cast value', eq('body', cast(param([1, 2]), 'jsonb')), [1]],
+		['a cast empty array', eq('body', cast(param([]), 'jsonb')), [4]],
+		['a cast object', eq('body', cast(param({ a: [1, 2] }), 'jsonb')), [2]],
+		['a cast text', eq('body', cast(param('[1,2]'), 'jsonb')), [1]],
+		[
+			'a cast value in op()',
+			op('=', exprRef('body'), cast(param([1, 2]), 'jsonb')) as never,
+			[1],
+		],
 		[
 			'an IN intent that is negated',
 			{
@@ -326,6 +338,139 @@ d | where document = ${value} | select id`.all(),
 		} finally {
 			await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id IN (20, 21)`);
 		}
+	});
+
+	it('stores a cast array as one document', async () => {
+		const pool = await getTestPool();
+		try {
+			expect(
+				await (await orm)
+					.insert('docs')
+					.values({ id: 40, body: cast(param([]), 'jsonb') as never })
+					.returning(['id', 'body'])
+					.execute(),
+			).toEqual([{ id: 40, body: [] }]);
+		} finally {
+			await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id = 40`);
+		}
+	});
+
+	it('selects a cast array as one document', async () => {
+		expect(
+			await (await orm)
+				.select('docs')
+				.columns(['id', cast(param([1, 2]), 'jsonb').as('value')])
+				.where(eq('id', 1))
+				.all(),
+		).toEqual([{ id: 1, value: [1, 2] }]);
+	});
+
+	it('keeps an array cast to an SQL array', async () => {
+		const { params } = (await orm)
+			.select('docs')
+			.where(eq('cells', cast(param([1, 2]), 'jsonb[]')))
+			.dump();
+		expect(params).toEqual([[1, 2]]);
+	});
+
+	it.each<[string, Where, unknown[]]>([
+		['eq', eq('doc', [1, 2]), [{ doc: [1, 2] }]],
+		['eq with an empty array', eq('doc', []), [{ doc: [] }]],
+		['inArray', inArray('doc', [[1, 2], [9]]), [{ doc: [1, 2] }]],
+	])('compares a column of batchValues(): %s', async (_name, where, rows) => {
+		for (const type of ['jsonb', 'pg_catalog.jsonb'])
+			expect(
+				await (await orm)
+					.from(batchValues([[[1, 2], [], {}]], ['doc'], [type]))
+					.where(where)
+					.all(),
+			).toEqual(rows);
+	});
+
+	it('compares a computed output with a document', async () => {
+		const scoped = await orm;
+		const value = [1, 2];
+		const rows = [{ id: 2 }];
+		expect(
+			await scoped.nql`docs | select id, json_extract(body, 'a') as doc | bind d
+d | where doc = ${value} | select id`.all(),
+		).toEqual(rows);
+		expect(
+			await scoped.nql`docs | select id, json_path(body, 'a') as doc | bind d
+d | where doc in (${value}, ${[]}) | select id`.all(),
+		).toEqual(rows);
+		expect(
+			await scoped.nql`docs | select id, json_extract(body, 'a') as doc | bind d
+d | bind e
+e | select id, doc as renamed | bind f
+f | where renamed = ${value} | select id`.all(),
+		).toEqual(rows);
+		expect(
+			await scoped
+				.withCte('d')
+				.as(
+					scoped
+						.select('docs')
+						.columns(['id', cast(exprRef('body'), 'jsonb').as('doc')]),
+				)
+				.query((from) =>
+					from.select('d').columns(['id']).where(eq('doc', value)),
+				)
+				.all(),
+		).toEqual([{ id: 1 }]);
+	});
+
+	it('leaves an extracted text output as it is', async () => {
+		const { params } = (await orm)
+			.nql`docs | select id, json_extract_text(body, 'a') as doc | bind d
+d | where doc = ${[1, 2]} | select id`.dump();
+		expect(params).toEqual(['a', [1, 2]]);
+	});
+
+	it('uses the model of the inner query in existsSubquery()', async () => {
+		const outer = schema({
+			docs: { id: { type: 'integer', primaryKey: true }, body: 'jsonb' },
+		});
+		const outerOrm = createOrm({
+			schema: outer,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const notes = (await orm).select('notes');
+		const read = (value: unknown) =>
+			outerOrm
+				.select('docs')
+				.columns(['id'])
+				.where(
+					and(
+						eq('body', [1, 2]),
+						existsSubquery(notes.where(eq('body', value))),
+						existsSubquery(notes.where(inArray('labels', [value]))),
+					),
+				);
+		const { sql, params } = read([1]).dump();
+		expect(sql).toBe(
+			`SELECT docs.id FROM ${SCHEMA}.docs WHERE docs.body = $1 AND EXISTS (SELECT 1 FROM ${SCHEMA}.notes AS notes_sq WHERE notes_sq.body = $2) AND EXISTS (SELECT 1 FROM ${SCHEMA}.notes AS notes_sq_1 WHERE notes_sq_1.labels = ANY ($3))`,
+		);
+		expect(params).toEqual(['[1,2]', '[1]', ['[1]']]);
+		expect(await read([1]).all()).toEqual([]);
+	});
+
+	it('leaves the array of op() and a lone param() in a list', async () => {
+		const scoped = await orm;
+		const path = op('#>', exprRef('body'), param(['a']));
+		expect(
+			await scoped
+				.select('docs')
+				.columns(['id', path.as('found')])
+				.where(eq('id', 2))
+				.all(),
+		).toEqual([{ id: 2, found: [1, 2] }]);
+		expect(
+			scoped
+				.select('docs')
+				.where(inArray('body', [param([1, 2])]))
+				.dump().params,
+		).toEqual([[1, 2]]);
 	});
 
 	it.each<[string, Where, unknown]>([

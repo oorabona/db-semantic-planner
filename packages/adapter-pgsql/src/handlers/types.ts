@@ -480,8 +480,8 @@ export interface CompilerState {
 	requiresUnnamedExecution?: true;
 	/** Addressed metadata shared across contexts for this compilation. */
 	addressedColumns?: Map<
-		string,
-		Map<string, import('@dbsp/types').ColumnIR | undefined>
+		ModelIR,
+		Map<string, Map<string, import('@dbsp/types').ColumnIR | undefined>>
 	>;
 	/** Collected parameters in order */
 	parameters: unknown[];

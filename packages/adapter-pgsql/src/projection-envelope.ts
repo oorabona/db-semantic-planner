@@ -34,6 +34,10 @@ import {
 import { renderColumnDbType } from './db-type.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import {
+	isCatalogJsonTypeName,
+	jsonArrayDisposition,
+} from './json-array-cells.js';
+import {
 	annotateArrayInputSql,
 	arrayInputSites,
 	captureArrayInputSites,
@@ -107,6 +111,8 @@ export type OutputProjection = OutputDescriptor & {
 	readonly requestedRead?: RequestedRead;
 	/** Every proven producer is an array, even when its exact SQL type is unknown. */
 	readonly arrayFamily?: true;
+	/** The output holds one JSON document, whatever expression computes it. */
+	readonly jsonDocument?: true;
 };
 export type { OutputDescriptor, OutputValueShape } from '@dbsp/types';
 export type { OutputSource } from '@dbsp/types/internal';
@@ -133,6 +139,7 @@ export type FromAstProjectionOptions = {
 			readonly agreedConversion?: CompiledColumnMetadata;
 			readonly requestedRead?: RequestedRead;
 			readonly nativeArrayType?: string;
+			readonly jsonDocument?: true;
 		};
 		readonly unnamed?: true;
 		readonly transportName?: string;
@@ -302,6 +309,25 @@ function provenArrayFamily(
 	return undefined;
 }
 
+/** Whether an output holds one JSON document, whatever produces it. */
+export function provenJsonDocument(output: {
+	readonly source: OutputSource;
+	readonly producerColumn?: ColumnIR;
+	readonly jsonDocument?: true;
+}): boolean {
+	if (output.jsonDocument) return true;
+	if (output.source.kind === 'expression')
+		return (
+			output.source.declaredType !== undefined &&
+			isCatalogJsonTypeName(output.source.declaredType)
+		);
+	const column = output.producerColumn;
+	return (
+		(column?.type === 'json' || column?.type === 'jsonb') &&
+		jsonArrayDisposition(column) === 'serialise'
+	);
+}
+
 export function resultSlotForOutput(output: OutputProjection): ResultSlot {
 	const handling = resolveOutputReadHandling(output);
 	return {
@@ -372,6 +398,7 @@ function withOutputKey(
 			provenArrayFamily(output),
 			output.agreedConversion,
 		),
+		...(output.jsonDocument && { jsonDocument: true }),
 		...(output.numericCandidates !== undefined && {
 			numericCandidates: output.numericCandidates,
 		}),
@@ -781,6 +808,7 @@ function outputDescriptorWithEmittedKey(
 		readonly everyCandidateIsString?: true;
 		readonly requestedRead?: RequestedRead;
 		readonly nativeArrayType?: string;
+		readonly jsonDocument?: true;
 	},
 	emittedKey?: string,
 	logicalKey?: string,
@@ -801,6 +829,7 @@ function outputDescriptorWithEmittedKey(
 		...(output.nativeArrayType !== undefined && {
 			nativeArrayType: output.nativeArrayType,
 		}),
+		...(output.jsonDocument && { jsonDocument: true }),
 		...(output.numericCandidates !== undefined && {
 			numericCandidates: output.numericCandidates,
 		}),

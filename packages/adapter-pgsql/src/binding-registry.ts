@@ -29,6 +29,8 @@ export type RelationBindingOutput = OutputDescriptor & {
 	readonly nativeArrayType?: string;
 	/** The emitting target proves an array family without proving an exact type. */
 	readonly arrayFamily?: true;
+	/** The output holds one JSON document, whatever expression computes it. */
+	readonly jsonDocument?: true;
 	/** The issuing declaration of a directly relayed model column. */
 	readonly producerColumn?: ColumnIR;
 	/** Agreed scalar read conversion without an exact common producer type. */

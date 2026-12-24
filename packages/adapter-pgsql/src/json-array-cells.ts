@@ -107,6 +107,46 @@ export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
 	return 'describe';
 }
 
+const jsonDocumentNodes = new WeakSet<Node>();
+
+/** Record that an emitted node reads a JSON document out of another one. */
+export function markJsonDocument(node: Node): Node {
+	jsonDocumentNodes.add(node);
+	return node;
+}
+
+/** Whether an emitted node is a cast to JSON or a marked JSON extraction. */
+export function emitsJsonDocument(node: Node | undefined): boolean {
+	if (node === undefined) return false;
+	if (jsonDocumentNodes.has(node)) return true;
+	if (!('TypeCast' in node)) return false;
+	const type = node.TypeCast.typeName;
+	if (type === undefined || type.arrayBounds?.length) return false;
+	const names = type.names?.map((part) =>
+		'String' in part ? part.String.sval : undefined,
+	);
+	return (
+		names?.every((name) => name !== undefined) === true &&
+		isCatalogJsonTypeName(names.join('.'))
+	);
+}
+
+/**
+ * Bind an array in a cast to JSON as one document. The cast names the type, so
+ * no column is needed to know it.
+ */
+export function bindJsonCastDocument(
+	argument: Node,
+	typeName: string,
+	parameters: unknown[],
+): void {
+	if (!('ParamRef' in argument) || !isCatalogJsonTypeName(typeName)) return;
+	const index = argument.ParamRef.number! - 1;
+	const value = parameters[index];
+	if (Array.isArray(value))
+		parameters[index] = serialiseJsonArray(value, typeName, 'cast');
+}
+
 /** The reason a serialiser threw, readable whatever was thrown. */
 function thrownReason(thrown: unknown): string {
 	try {

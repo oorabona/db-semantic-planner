@@ -105,7 +105,38 @@ orm.select('profiles').where(inArray('data', [[1, 2], [3]])).dump();
 
 In the object form of a filter, an object whose keys all start with `$` is a set of operators. Write `{ data: { $eq: { $ref: 'x' } } }` to find the document `{"$ref": "x"}`.
 
-Some forms send an array as a PostgreSQL array: `op()`, `cast(param([1, 2]), 'jsonb')` as the value, and a comparison with a column of `batchValues()`. Pass the JSON text of the array there, for example `op('=', exprRef('data'), param(JSON.stringify([1, 2])))`. In `inArray` and `$in`, a list that holds one `param()` alone takes its array as the whole list: write `inArray('data', [[1, 2]])` or `{ data: { $in: [[1, 2]] } }`.
+The type can also come from something other than a declared column. The value is read in the same way when it is compared with:
+
+- a column of `batchValues()` whose type is `json` or `jsonb`;
+- an output that `json_extract()`, `json_path()` or a cast to `json` or `jsonb` computes, read after a `bind` or a `withCte()`;
+- a column that only the model of the query inside `existsSubquery()` declares.
+
+`cast(param([1, 2]), 'jsonb')` is one document too, wherever you write it.
+
+For an output that another function computes, dbsp does not know the type, and an array is sent as a PostgreSQL array. PostgreSQL refuses `[1, 2]` there. **An empty array gives wrong rows and no error**: PostgreSQL reads it as `{}`, the empty object. Cast the output to `jsonb`:
+
+```typescript
+import { schema, createOrm, cast, eq, exprRef, fn } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({ profiles: { id: 'integer', userId: 'integer', data: 'jsonb' } } as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+const clean = fn('jsonb_strip_nulls', exprRef('data'));
+
+// Wrong: finds the rows whose document is {}, not []
+orm.withCte('p').as(orm.select('profiles').columns(['id', clean.as('doc')]))
+  .query((from) => from.select('p').where(eq('doc', []))).dump();
+// params: [[]]
+
+// Right: finds the rows whose document is []
+orm.withCte('p').as(orm.select('profiles').columns(['id', cast(clean, 'jsonb').as('doc')]))
+  .query((from) => from.select('p').where(eq('doc', []))).dump();
+// params: ['[]']
+```
+
+In NQL, pass the JSON text: `where doc = ${JSON.stringify([])}`.
+
+`op()` sends an array as a PostgreSQL array, because an operator such as `#>` needs one: `op('#>', exprRef('data'), param(['a', 'b']))`. To compare a document, write `op('=', exprRef('data'), cast(param([1, 2]), 'jsonb'))`. In `inArray` and `$in`, a list that holds one `param()` alone takes its array as the whole list: write `inArray('data', [[1, 2]])` or `{ data: { $in: [[1, 2]] } }`.
 
 PostgreSQL has no equality on a native `json` column, so declare the column `jsonb` to compare its document.
 
