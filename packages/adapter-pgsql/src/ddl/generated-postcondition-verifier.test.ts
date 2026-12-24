@@ -376,6 +376,23 @@ describe('generated postcondition verifier', () => {
 				session: tableSession([
 					{
 						column_name: 'mood',
+						column_type: 'mood',
+						column_type_schema: 'tenant',
+						is_not_null: true,
+					},
+				]),
+				postcondition: v3Table([
+					{ name: 'mood', type: '"public".mood', nullable: false },
+				]),
+				address: tableAddress,
+			}),
+		).rejects.toThrow('columns[0].type');
+
+		await expect(
+			verifyGeneratedTablePostcondition({
+				session: tableSession([
+					{
+						column_name: 'mood',
 						column_type: '"Mixed_Case".mood',
 						column_type_schema: 'Mixed_Case',
 						is_not_null: true,
@@ -388,13 +405,19 @@ describe('generated postcondition verifier', () => {
 			}),
 		).resolves.toMatchObject({ kind: 'table' });
 
-		for (const expected of ['mood', '"public".mood'])
+		// `format_type` qualifies the type when `public` is not on the search_path.
+		for (const [expected, reported] of [
+			['mood', 'mood'],
+			['mood', 'public.mood'],
+			['"public".mood', 'mood'],
+			['"public".mood', 'public.mood'],
+		] as const)
 			await expect(
 				verifyGeneratedTablePostcondition({
 					session: tableSession([
 						{
 							column_name: 'mood',
-							column_type: 'mood',
+							column_type: reported,
 							column_type_schema: 'public',
 							is_not_null: true,
 						},

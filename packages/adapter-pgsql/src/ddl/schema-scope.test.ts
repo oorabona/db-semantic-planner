@@ -163,15 +163,84 @@ describe('schema-scoped DDL guard', () => {
 		]);
 	});
 
-	it('does not throw for public managed enums', () => {
+	it('qualifies public managed enums and counts them as scope once tables follow', () => {
+		const status = { name: 'status', schema: 'public', values: ['active'] };
+
+		expect(generateDDL(makeModel([], [status]))).toEqual([
+			`CREATE TYPE "public"."status" AS ENUM ('active');`,
+		]);
+		expect(() =>
+			generateDDL(makeModel([makeTable([])], [status])),
+		).toThrowError(expectedModelMessage(['public']));
+	});
+
+	it('qualifies array columns and retargets public types to an explicit schema', () => {
 		const model = makeModel(
-			[],
+			[
+				makeTable([
+					{
+						...targetScopedColumn('history', 'public'),
+						originalDbType: 'status[]',
+					},
+				]),
+			],
 			[{ name: 'status', schema: 'public', values: ['active'] }],
 		);
 
-		expect(generateDDL(model)).toEqual([
-			`CREATE TYPE "status" AS ENUM ('active');`,
+		for (const schemaName of ['public', 'tenant_2'])
+			expect(generateDDL(model, { schemaName })).toEqual([
+				`CREATE TYPE "${schemaName}"."status" AS ENUM ('active');`,
+				`CREATE TABLE "${schemaName}"."accounts" (
+  "history" "${schemaName}".status[] NOT NULL
+);`,
+			]);
+
+		const fromTenant = makeModel(
+			[makeTable([targetScopedColumn()])],
+			[{ name: 'status', schema: 'tenant_1', values: ['active'] }],
+		);
+		expect(generateDDL(fromTenant, { schemaName: 'public' })).toEqual([
+			`CREATE TYPE "public"."status" AS ENUM ('active');`,
+			`CREATE TABLE "public"."accounts" (
+  "status" "public".status NOT NULL
+);`,
 		]);
+	});
+
+	it('requires a schemaName for table SQL whose types live in public', () => {
+		const column = targetScopedColumn('status', 'public');
+		expect(() => generateDDL(makeModel([makeTable([column])]))).toThrowError(
+			expectedModelMessage(['public']),
+		);
+
+		const added: SchemaChange = {
+			kind: 'add_column',
+			table: 'accounts',
+			column: 'status',
+			destructive: false,
+			details: 'Add column',
+			meta: { column },
+		};
+		const enumWithTable = [
+			{
+				kind: 'create_enum',
+				table: '',
+				destructive: false,
+				details: 'Create enum',
+				meta: {
+					enum: { name: 'status', schema: 'public', values: ['active'] },
+				},
+			},
+			{
+				...added,
+				meta: { column: makeColumn({ name: 'status', type: 'string' }) },
+			},
+		] satisfies SchemaChange[];
+		for (const changes of [[added], enumWithTable])
+			for (const generate of [generateMigrationSQL, generateDownSQL])
+				expect(() => generate(makeDiff(changes))).toThrowError(
+					expectedDiffMessage(['public']),
+				);
 	});
 
 	it('does not count scoped enum DDL when enum types are capability-filtered', () => {
