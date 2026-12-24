@@ -4470,7 +4470,7 @@ describe('Column enhancements — migration SQL', () => {
 			},
 		]);
 		const sql = generateMigrationSQL(diff);
-		expect(sql[0]).toContain("O''Brien''s table");
+		expect(sql).toEqual([`COMMENT ON TABLE "users" IS 'O''Brien''s table';`]);
 	});
 
 	it('should apply schema prefix to comment statements', () => {
@@ -5105,8 +5105,8 @@ describe('generateDownSQL — comment changes (F-001 regression)', () => {
 		const diff = compareSchemata(
 			makeCommentModel({}),
 			makeCommentModel({
-				tableComment: 'old table',
-				columnComment: 'old column',
+				tableComment: "Ada's table",
+				columnComment: "Ada's column",
 			}),
 		);
 
@@ -5121,8 +5121,8 @@ describe('generateDownSQL — comment changes (F-001 regression)', () => {
 
 		const down = generateDownMigrationSQL(diff);
 		expect(down.statements).toEqual([
-			`COMMENT ON TABLE "users" IS 'old table';`,
-			`COMMENT ON COLUMN "users"."email" IS 'old column';`,
+			`COMMENT ON TABLE "users" IS 'Ada''s table';`,
+			`COMMENT ON COLUMN "users"."email" IS 'Ada''s column';`,
 		]);
 		expect(down.destructive).toBe(false);
 	});
