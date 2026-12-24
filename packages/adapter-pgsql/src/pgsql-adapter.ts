@@ -220,6 +220,7 @@ import {
 } from './declared-name-resolver.js';
 import { deparseQuoted } from './deparse.js';
 import { describeArrayInput } from './describe-array-input.js';
+import { registerPgGroupedTextSender } from './grouped-text.js';
 import { type CompilerContext, createCompilerState } from './handlers/types.js';
 import {
 	includedValueShapes,
@@ -821,6 +822,8 @@ type StatementExecutionOptions = {
 	readonly protectBorrowedClientTransaction?: boolean;
 	/** Set only by execute()/executeWithMeta() for compiled parameterized SQL. */
 	readonly prepareEligible?: boolean;
+	/** Set only for dbsp's own grouped scratch text: several results are expected. */
+	readonly severalCommands?: boolean;
 	readonly positional?: boolean;
 	/** Ask for text results whatever the binary setting of the client. */
 	readonly textResults?: true;
@@ -7860,7 +7863,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		scopeState: DbspScopeState,
 		rollbackOnlyScope = false,
 	): PgAdapter<DB> {
-		return createPgsqlAdapterFromConstructionOptions<DB>(
+		const scoped = createPgsqlAdapterFromConstructionOptions<DB>(
 			client,
 			this.cloneOptions({
 				borrowedClient: true,
@@ -7871,6 +7874,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				dbspScopeState: scopeState,
 			}),
 		);
+		if (rollbackOnlyScope)
+			registerPgGroupedTextSender(scoped, async (sql) => {
+				await scoped.executeQueryProtectingOpenTransaction(sql, undefined, {
+					severalCommands: true,
+				});
+			});
+		return scoped;
 	}
 
 	private createPinnedConnectionAdapter(
@@ -9590,11 +9600,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					rawResult,
 					allowedScopeToken,
 				);
-				this.assertNoMultiCommandRawCall(
-					executor,
-					rawResult,
-					allowedScopeToken,
-				);
+				if (options.severalCommands !== true)
+					this.assertNoMultiCommandRawCall(
+						executor,
+						rawResult,
+						allowedScopeToken,
+					);
 			}
 			result = lastQueryResult(rawResult);
 		} catch (error) {

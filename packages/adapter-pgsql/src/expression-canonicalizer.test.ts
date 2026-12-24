@@ -282,7 +282,7 @@ function legacyCanonicalizationName(name: string): string {
 
 /** Sent once, before the first scratch statement. */
 const EVENT_TRIGGER_PROBE =
-	"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger";
+	"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger, pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP') AS may_create_temp, pg_catalog.current_setting('standard_conforming_strings') AS standard_conforming_strings, pg_catalog.current_setting('search_path') AS search_path";
 
 class FakePgClient {
 	readonly statements: string[] = [];
