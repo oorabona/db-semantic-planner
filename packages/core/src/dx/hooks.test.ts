@@ -4030,7 +4030,7 @@ describe('onError stages', () => {
 		options: {
 			readonly rows?: unknown[];
 			readonly compile?: (sql: string) => void;
-			readonly execute?: () => Promise<never>;
+			readonly execute?: (sql: string) => Promise<never>;
 			readonly hooks?: (
 				manager: ReturnType<typeof createHookManager>,
 			) => ReturnType<typeof createHookManager>;
@@ -4047,9 +4047,9 @@ describe('onError stages', () => {
 			options.compile?.(sql);
 			return { sql, parameters: [] };
 		};
-		const run = async () => {
+		const run = async (query: { sql: string }) => {
 			log.push('execute');
-			await options.execute?.();
+			await options.execute?.(query.sql);
 			return rows;
 		};
 		const adapter = {
@@ -4060,7 +4060,10 @@ describe('onError stages', () => {
 			compileUpdate: writes.compileUpdate,
 			compileDelete: writes.compileDelete,
 			execute: run,
-			executeWithMeta: async () => ({ rows: await run(), rowCount: 1 }),
+			executeWithMeta: async (query: { sql: string }) => ({
+				rows: await run(query),
+				rowCount: 1,
+			}),
 			transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(adapter),
 			withSchema: () => adapter,
 		} as unknown as Adapter;
@@ -4440,7 +4443,8 @@ describe('onError stages', () => {
 
 	it('keeps the stage and SQL of statements that fail while others run', async () => {
 		const unplanned = new Error('compile failed');
-		const lost = new Error('connection lost');
+		const lostRead = new Error('connection lost');
+		const lostWrite = new Error('connection lost');
 		let release: () => void = () => undefined;
 		const gate = new Promise<void>((resolve) => {
 			release = resolve;
@@ -4449,9 +4453,9 @@ describe('onError stages', () => {
 			compile: (sql) => {
 				if (sql === SELECT) throw unplanned;
 			},
-			execute: async () => {
+			execute: async (sql) => {
 				await gate;
-				throw lost;
+				throw sql === INSERT ? lostWrite : lostRead;
 			},
 		});
 		const caught = (error: unknown) => error;
@@ -4467,16 +4471,18 @@ describe('onError stages', () => {
 		} finally {
 			release();
 		}
-		for (const outcome of running) expect(await outcome).toBe(lost);
+		expect(await running[0]).toBe(lostRead);
+		expect(await running[1]).toBe(lostWrite);
 
 		expect(errors[0]?.error).toBe(unplanned);
-		expect(errors.map(stage)[0]).toStrictEqual({ phase: 'prepare' });
 		expect(errors).toHaveLength(3);
-		expect(new Set(errors.slice(1).map(stage))).toStrictEqual(
-			new Set([
-				{ phase: 'execute', sql: 'set operation' },
-				{ phase: 'execute', sql: INSERT },
-			]),
-		);
+		// The two released statements can fail in either order.
+		const read = errors.find((ctx) => ctx.error === lostRead);
+		const write = errors.find((ctx) => ctx.error === lostWrite);
+		expect([errors[0], read, write].map((ctx) => ctx && stage(ctx))).toEqual([
+			{ phase: 'prepare' },
+			{ phase: 'execute', sql: 'set operation' },
+			{ phase: 'execute', sql: INSERT },
+		]);
 	});
 });

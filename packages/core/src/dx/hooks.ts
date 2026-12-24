@@ -131,9 +131,10 @@ export type MutationHookContext<T = unknown> = {
  * - `prepare`: planning or compiling the statement
  * - `execute`: running it, decoding the rows the server returned included
  * - `hydrate`: adding the included relations to the rows of a read
- * - `afterQuery`: an after hook; the read had completed
- * - `afterMutation`: an after hook, or reading the list it returned; the
- *   statement had completed
+ * - `afterQuery`: an after hook, or preparing what it receives; the read had
+ *   completed
+ * - `afterMutation`: an after hook, preparing what it receives, or reading the
+ *   list it returned; the statement had completed
  *
  * `stream().throw(error)` also reports `afterQuery`, whether or not the read
  * had started.
