@@ -107,7 +107,6 @@ export type CheckedCondition<
 interface GivenPredicate<TNames extends string, TRanges, TBody, TOuter>
 	extends Reads<TNames, TRanges, TBody>,
 		OuterNames<TOuter> {
-	readonly kind?: undefined;
 	readonly intent?: unknown;
 	readonly [VALUE_ONLY]?: false;
 }
@@ -213,11 +212,18 @@ type Lacks<L, K, TTable extends string> = L extends readonly unknown[]
 type OneKey<K extends string> = IsUnion<K> extends true ? Maybe<K> : K;
 type Maybe<K extends string> = string extends K ? string : Perhaps<K>;
 /** After a choice between lists, one of them empty: what the others project is there or not. */
-type PerhapsProjected<TResult, TSource extends RowSource> = [
-	Exclude<TResult, TSource['row']>,
-] extends [never]
-	? Partial<TResult>
-	: OneOfRows<Exclude<TResult, TSource['row']>>;
+type PerhapsProjected<TResult, TSource extends RowSource> = OneOfRows<
+	| NotWhole<TResult, TSource['row']>
+	| ([Extract<TSource['projection'], 'star' | 'every'>] extends [never]
+			? never
+			: TSource['row'])
+>;
+/** `[]` leaves the row of the table; the projection tells a list of every column from it. */
+type NotWhole<T, TRow> = T extends unknown
+	? (<X>() => X extends T ? 1 : 2) extends <X>() => X extends TRow ? 1 : 2
+		? never
+		: T
+	: never;
 type OneOfRows<T> = { readonly [K in KeysOf<T>]?: ValueIn<T, K> };
 type ValueIn<T, K> = T extends unknown
 	? K extends keyof T
@@ -234,7 +240,7 @@ export type AggregateRow<
 	? TResult
 	: Any<TSource['projection']> extends true
 		? Partial<TResult> & Aggregates<A, V>
-		: TSource['projection'] extends 'some' | 'star'
+		: TSource['projection'] extends 'some' | 'every' | 'star'
 			? Plus<TResult, Aggregates<A, V>>
 			: [TSource['aggregates']] extends [never]
 				? TSource['projection'] extends 'all'
@@ -282,7 +288,7 @@ type CoalesceRow<
 	? TResult
 	: Any<TSource['projection']> extends true
 		? Partial<TResult> & C
-		: TSource['projection'] extends 'some' | 'star'
+		: TSource['projection'] extends 'some' | 'every' | 'star'
 			? Plus<TResult, C>
 			: TSource['projection'] extends 'all' | 'none'
 				? C
@@ -559,7 +565,9 @@ export interface QueryBuilder<
 					? 'star'
 					: true extends UnknownAlias<T[number]>
 						? 'star'
-						: 'some'
+						: [keyof TSource['row']] extends [T[number]]
+							? 'every'
+							: 'some'
 		>
 	>;
 

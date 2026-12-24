@@ -47,6 +47,7 @@ import {
 	gte,
 	inArray,
 	inSubquery,
+	isDistinctFrom,
 	isNotNull,
 	isNull,
 	lag,
@@ -1752,6 +1753,28 @@ describe('column names of a typed query (#1729)', () => {
 		});
 	});
 
+	it('checks the names of every comparison, and keeps its four type parameters', () => {
+		const { id: ref } = db.tables.employees;
+		const wrong = subquery('departments').select('zz');
+		compiled(() => {
+			for (const c of [eq, neq, gt, gte, lt, lte, isDistinctFrom]) {
+				q.where(c('id', 1)).where(c(ref, 1));
+				q.where(c<'employees', 'id', number, unknown>(ref, 1));
+				// @ts-expect-error not a column
+				q.where(c('nope', 1));
+				// @ts-expect-error not a column of the body
+				q.where(c(ref, wrong));
+			}
+		});
+	});
+
+	it('refuses an object whose only key is an undefined kind', () => {
+		compiled(() => {
+			// @ts-expect-error not a column
+			q.where({ kind: undefined });
+		});
+	});
+
 	it('checks the condition of doUpdate against the target', () => {
 		compiled(() => {
 			const up = db
@@ -1760,6 +1783,8 @@ describe('column names of a typed query (#1729)', () => {
 				.onConflict(['id']);
 			up.doUpdate({ title: 'b' }, eq('title', 'a'));
 			up.doUpdate({ title: 'b' }, eq('departments.title', 'a'));
+			// The check when the SQL is built refuses it.
+			up.doUpdate({ title: 'b' }, eq('departments.nope', 'a'));
 			// @ts-expect-error an object without a kind is not a condition
 			up.doUpdate({ title: 'b' }, {});
 			// @ts-expect-error not a column of the target
@@ -2202,7 +2227,7 @@ describe('column names of a typed query (#1729)', () => {
 				t.groupBy(['zz']).distinctOn('zz').sum('zz');
 				t.columns(['zz']).coalesce(['zz', 'yy'], 'x').count('zz');
 				t.orderBy({ zz: 'asc' }).orderBy([{ column: 'zz' }]);
-				t.where({ zz: 1 });
+				t.where({ zz: 1 }).orderBy(name);
 				t.avg('zz').min('zz').max('zz').count({ field: 'zz' });
 				t.join('departments', { as: 'd', on: eq(name, 1) });
 			}
@@ -2219,6 +2244,10 @@ describe('column names of a typed query (#1729)', () => {
 				o.select('employees').join('t', { on: eq(name, 1) });
 				o.update('employees').set({ zz: 1 }).where(eq(name, 1));
 				o.delete('employees').where(eq(name, 1));
+				o.upsert('employees')
+					.values({ zz: 1 })
+					.onConflict(['zz'])
+					.doUpdate({ zz: 1 }, eq(name, 1));
 			};
 			ofAnyOrm(anything);
 			const ofAny = (t: QueryBuilder<any>) =>
@@ -2365,6 +2394,8 @@ describe('column names of a typed query (#1729)', () => {
 			q.where(and(...wrong));
 			// @ts-expect-error not a column
 			q.where(and(wrong));
+			// @ts-expect-error not a column
+			q.where(or(...wrong));
 		});
 	});
 
@@ -2447,6 +2478,16 @@ describe('column names of a typed query (#1729)', () => {
 		const pattern = null as unknown as `p_${string}`;
 		const ids = null as unknown as readonly ['id'] | readonly [];
 		const more = null as unknown as readonly ['id'] | readonly ['name'] | [];
+		const star = null as unknown as readonly ['id'] | readonly ['*'] | [];
+		const every = null as unknown as readonly ['id'] | typeof columns | [];
+		const columns = [
+			'id',
+			'name',
+			'nickname',
+			'salary',
+			'period',
+			'departmentId',
+		] as const;
 		const make = () => ({
 			whole: q.where(eq('id', 1)),
 			alone: q.count(),
@@ -2455,6 +2496,15 @@ describe('column names of a typed query (#1729)', () => {
 			both: q.groupBy(['id']).count({ as: 'n' }).groupBy(['name']),
 			refs: q.groupBy([db.tables.employees.id]).count(),
 			none: q.count().columns([]),
+			min: q.min('salary'),
+			minAs: q.min('salary', 'low'),
+			max: q.max('salary'),
+			sum: q.sum('salary'),
+			avg: q.avg('salary'),
+			orStar: q.columns(star).count(),
+			orEvery: q.columns(every).count(),
+			orStarMerged: q.columns(star).coalesce(['name'], 'a'),
+			orEveryMerged: q.columns(every).coalesce(['name'], 'a'),
 			projected: q.count({ as: 'n' }).columns(['id']),
 			ungrouped: q.columns(['id']).groupBy(['name']).count(),
 			joined: d.columns([]),
@@ -2549,6 +2599,16 @@ describe('column names of a typed query (#1729)', () => {
 			Flat<{ readonly id?: number } & N>
 		>();
 		expectTypeOf<M['oneOf']>().toEqualTypeOf<Maybe2>();
+		expectTypeOf<M['orStar']>().toEqualTypeOf<Flat<Partial<Whole> & N>>();
+		expectTypeOf<M['orEvery']>().toEqualTypeOf<Flat<Partial<Whole> & N>>();
+		type Merged = keyof Whole | 'a';
+		expectTypeOf<keyof M['orStarMerged']>().toEqualTypeOf<Merged>();
+		expectTypeOf<keyof M['orEveryMerged']>().toEqualTypeOf<Merged>();
+		expectTypeOf<M['min']>().toEqualTypeOf<{ readonly min: unknown }>();
+		expectTypeOf<M['minAs']>().toEqualTypeOf<{ readonly low: unknown }>();
+		expectTypeOf<M['max']>().toEqualTypeOf<{ readonly max: unknown }>();
+		expectTypeOf<M['sum']>().toEqualTypeOf<{ readonly sum: unknown }>();
+		expectTypeOf<M['avg']>().toEqualTypeOf<{ readonly avg: unknown }>();
 		expectTypeOf<M['eitherMerged']['id']>().toEqualTypeOf<number | undefined>();
 		expectTypeOf<keyof M['eitherMerged']>().toEqualTypeOf<'id' | 'a'>();
 		expect(() => d.groupBy(['d.title']).count().dump()).toThrow(

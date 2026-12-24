@@ -6,7 +6,7 @@ title: Column names
 
 With a [typed schema](./schema.md), a query accepts the column names the schema declares. A wrong name is a compile error at the place where it is written.
 
-The compiler catches most wrong names, not all of them. The check when the SQL is built stays: a name the compiler lets through is refused there when the source has a known list of columns. PostgreSQL refuses the others, except a name in a part the SQL leaves out, which nothing reads.
+The compiler catches most wrong names, not all of them. The check when the SQL is built stays: a name the compiler lets through is refused there when the source has a known list of columns. The others go to PostgreSQL, which refuses a name that is not a column. Two never reach it as a name: one in a part the SQL leaves out, and a text with a space given to `coalesce()`, which is sent as a value.
 
 ```typescript
 // doctest: typecheck
@@ -52,7 +52,7 @@ The types check that a name is declared. They say nothing about what PostgreSQL 
 | a column of a joined table, `eq('c.name', 'Ada')` | checked | checked |
 | the alias of an aggregate, in `having` or `orderBy` | checked, once the call that gives it is written | checked |
 | the alias of an expression of `columns()`, in `orderBy` | checked, once the call that gives it is written | checked |
-| the alias of an expression of `columns()`, in `having` | the alias compiles | read as a column: refused, unless the table read has a column of that name |
+| the alias of an expression of `columns()`, in `having` | the alias compiles | read as a column: refused, unless a table the query reads has a column of that name |
 | a column of a CTE whose body is a query on a table or on another CTE | checked | checked when the body lists its columns, otherwise PostgreSQL refuses it |
 | a column of a CTE whose body has `'*'` beside other entries | any name compiles | PostgreSQL refuses it |
 | a column of a CTE with an alias in a `string` variable, or from `fromUnnest()` | any name compiles | checked when the columns are known, otherwise PostgreSQL refuses it |

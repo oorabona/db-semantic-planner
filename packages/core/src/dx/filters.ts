@@ -226,6 +226,11 @@ type ComparisonFilter = {
 		NoInfer<OuterOf<R>>,
 		NoInfer<BodyOf<R>>
 	>;
+	/** With the four types written in the call, which leaves `value` unchecked until the SQL is built. */
+	<T extends string, C extends string, V, TSql>(
+		field: ColumnRef<T, C, V, TSql>,
+		value: V | (unknown extends TSql ? never : TSql) | ValueExpression,
+	): NamedComparison<never>;
 	<const L extends ExpressionLeftOperand, const V>(
 		field: L,
 		value: V,

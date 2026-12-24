@@ -94,8 +94,8 @@ export type ProjectionEntry<TResult> =
 	| RefDefinition;
 
 /** `all`: not called; `none`: `columns([])`; `some`: columns or expressions. */
-/** `'star'`: outputs that the type cannot list, from a star or an alias in a variable. */
-export type Projection = 'all' | 'none' | 'some' | 'star';
+/** `'star'`: outputs that the type cannot list, from a star or an alias in a variable. `'every'`: a list that names each column of the table. */
+export type Projection = 'all' | 'none' | 'some' | 'every' | 'star';
 
 /**
  * What a query reads: the name of its table and the full row of that table.
