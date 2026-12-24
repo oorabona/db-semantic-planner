@@ -537,6 +537,13 @@ export interface OriginFrame {
 	readonly localWriteRoot?: ResolvedRange;
 }
 
+/** The row and scopes a condition is written in. */
+interface WrittenScope {
+	readonly current: ResolvedRange;
+	readonly ranges: readonly ResolvedRange[];
+	readonly enclosing: readonly (readonly ResolvedRange[])[];
+}
+
 /** Resolve a condition with explicit current, visible and enclosing query ranges. */
 export function resolveConditionContext(
 	where: WhereIntent | undefined,
@@ -779,6 +786,8 @@ export function resolveConditionContext(
 		readonly ResolvedRange[],
 		ReadonlyMap<string, ResolvedRange>
 	>();
+	/** The alias an NQL quantifier gives the row it reaches, by the scope it opens. */
+	const quantifierAliases = new Map<readonly ResolvedRange[], string>();
 	const relationsOf = new Map<
 		readonly ResolvedRange[],
 		RelationRanges | undefined
@@ -996,6 +1005,28 @@ export function resolveConditionContext(
 		return outer
 			? registerOuterOperandModel(operand, modelFor(range))
 			: operand;
+	};
+	/**
+	 * The enclosing row a quantifier's condition names: the one reached by the
+	 * nearest quantifier with this alias, or, without an alias, the row the
+	 * nearest quantifier starts from.
+	 */
+	const enclosingRow = (
+		written: string,
+		alias: string | undefined,
+		enclosing: readonly (readonly ResolvedRange[])[],
+	): { row: ResolvedRange; scope: readonly ResolvedRange[] } => {
+		const scope =
+			alias === undefined
+				? enclosing[0]
+				: enclosing.find((s) => quantifierAliases.get(s) === alias);
+		if (!scope)
+			throw new Error(
+				alias === undefined
+					? `Column '${escapeDiagnosticText(written)}' is read from an enclosing row, and there is none here.`
+					: `Column '${escapeDiagnosticText(`${alias}.${written}`)}' names the alias of no enclosing quantifier.`,
+			);
+		return { row: scope[0]!, scope };
 	};
 	const pathFor = (
 		source: ResolvedRange,
@@ -1359,7 +1390,11 @@ export function resolveConditionContext(
 		enclosing: readonly (readonly ResolvedRange[])[],
 		segments: readonly string[],
 		nested?: WhereIntent,
-		dotted?: { node: WhereIntent & { field: string }; field: string },
+		dotted?: {
+			node: WhereIntent & { field: string };
+			field: string;
+			authored: WrittenScope;
+		},
 	): ResolvedCondition => {
 		const model = modelFor(source);
 		if (mode?.unreadableRange && source.id === mode.unreadableRange.id)
@@ -1495,6 +1530,8 @@ export function resolveConditionContext(
 		}
 		const innerRanges = [target, ...includes.map((i) => i.range)];
 		writtenQualifiers.set(innerRanges, includeQualifiers);
+		if (node.kind === 'relationFilter' && node.alias !== undefined)
+			quantifierAliases.set(innerRanges, node.alias);
 		if (included.length > 0)
 			relationsOf.set(
 				innerRanges,
@@ -1528,7 +1565,14 @@ export function resolveConditionContext(
 				: inFrame(relationFrame, () => {
 						const outer = [enclosingScope(ranges), ...enclosing];
 						return dotted
-							? visit(dotted.node, target, innerRanges, outer, dotted.field)
+							? visit(
+									dotted.node,
+									target,
+									innerRanges,
+									outer,
+									dotted.field,
+									dotted.authored,
+								)
 							: visit(nested!, target, innerRanges, outer);
 					});
 		const resolved: ResolvedRelationPredicate = {
@@ -1893,6 +1937,9 @@ export function resolveConditionContext(
 		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
 		fieldOverride?: string,
+		// Where the condition is written: a path or an outer column on its left
+		// moves `current`, and a column on its right stays read from here.
+		authored: WrittenScope = { current, ranges, enclosing },
 	): ResolvedCondition => {
 		if (
 			current === root &&
@@ -1949,6 +1996,35 @@ export function resolveConditionContext(
 				node.where,
 			);
 		}
+		if (
+			fieldOverride === undefined &&
+			'fieldScope' in node &&
+			node.fieldScope === 'outer'
+		) {
+			const { row, scope } = enclosingRow(
+				node.field,
+				node.fieldAlias,
+				enclosing,
+			);
+			const parts = node.field.split('.');
+			const found =
+				node.fieldAlias === undefined && parts.length > 1
+					? matchQualifier(parts[0]!, scope, false)
+					: undefined;
+			if (found) parts.shift();
+			const field = parts.pop()!;
+			return parts.length === 0
+				? visit(node, found ?? row, ranges, enclosing, field, authored)
+				: relation(
+						{ kind: 'exists', relation: parts.join('.') },
+						found ?? row,
+						ranges,
+						enclosing,
+						parts,
+						undefined,
+						{ node, field, authored },
+					);
+		}
 		if (fieldOverride === undefined && 'field' in node) {
 			const token = mark(node, CALLBACK_SCOPE);
 			const pathRef = (node as { readonly pathRef?: true }).pathRef === true;
@@ -1979,7 +2055,7 @@ export function resolveConditionContext(
 					enclosing,
 					rest,
 					undefined,
-					{ node, field: columnName },
+					{ node, field: columnName, authored },
 				);
 			}
 		}
@@ -2019,7 +2095,7 @@ export function resolveConditionContext(
 					enclosing,
 					parts,
 					undefined,
-					{ node, field },
+					{ node, field, authored },
 				);
 			}
 		}
@@ -2050,14 +2126,21 @@ export function resolveConditionContext(
 			if (
 				issuedValueMark(value, FIELD_REF_INTENT_IDENTITY) === true &&
 				isFieldRef(value)
-			)
+			) {
+				const scope = authored.enclosing.find(
+					(s) =>
+						value.alias !== undefined &&
+						quantifierAliases.get(s) === value.alias,
+				);
+				if (scope) return column(value.column, scope[0]!, scope, [scope], true);
 				return column(
 					value.alias ? `${value.alias}.${value.column}` : value.column,
-					current,
-					ranges,
-					enclosing,
+					authored.current,
+					authored.ranges,
+					authored.enclosing,
 					value.scope === 'outer',
 				);
+			}
 			if (isRef(value)) return column(value.target, current, ranges, enclosing);
 			if (isExpression(value))
 				return expression(value.intent, current, ranges, enclosing);

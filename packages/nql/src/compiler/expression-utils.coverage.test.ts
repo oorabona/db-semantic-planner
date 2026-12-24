@@ -3,7 +3,7 @@
  * Coverage tests for expression-utils.ts — exercises all uncovered branches
  * in pure expression utility functions: expressionToField, expressionToValue,
  * expressionToSql, expressionToRangeValue, resolveFilterValue,
- * isAggregateFunction, mapComparisonOperator, validateWhereField.
+ * isAggregateFunction, mapComparisonOperator, filterField, validateWhereField.
  */
 
 import { getNqlBindingRefName, isNqlBindingRef } from '@dbsp/types/internal';
@@ -26,6 +26,7 @@ import {
 	expressionToRangeValue,
 	expressionToSql,
 	expressionToValue,
+	filterField,
 	isAggregateFunction,
 	mapComparisonOperator,
 	resolveFilterValue,
@@ -810,7 +811,7 @@ describe('validateWhereField', () => {
 			type: 'path',
 			segments: ['o', 'status'],
 		};
-		validateWhereField(ctx, 'status', 'o', originalExpr);
+		expect(filterField(originalExpr, ctx, 'o')).toEqual({ field: 'status' });
 		expect(validateColumn).toHaveBeenCalledWith('orders', 'status');
 	});
 
@@ -833,7 +834,10 @@ describe('validateWhereField', () => {
 			type: 'path',
 			segments: ['email'],
 		};
-		validateWhereField(ctx, 'email', 'o', originalExpr);
+		expect(filterField(originalExpr, ctx, 'o')).toEqual({
+			field: 'email',
+			fieldScope: 'outer',
+		});
 		expect(validateColumn).toHaveBeenCalledWith('users', 'email');
 	});
 
@@ -873,7 +877,7 @@ describe('validateWhereField', () => {
 			type: 'path',
 			segments: ['o', 'item', 'name'],
 		};
-		validateWhereField(ctx, 'item.name', 'o', originalExpr);
+		expect(filterField(originalExpr, ctx, 'o')).toEqual({ field: 'item.name' });
 		// Dotted field — validation skipped
 		expect(validateColumn).not.toHaveBeenCalled();
 	});

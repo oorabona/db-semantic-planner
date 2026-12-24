@@ -52,7 +52,56 @@ export function isFieldRef(value: unknown): value is FieldRef {
 	);
 }
 
-export interface WhereComparisonIntent {
+/**
+ * The row a condition's `field` is read from, when it is not the row the
+ * condition tests: inside `some(orders as o, minimum > 10)`, `minimum` belongs
+ * to the row the quantifier starts from, as a {@link FieldRef} does on the
+ * right side.
+ */
+export interface WhereFieldScope {
+	/** `field`, a column or a relation path, starts from an enclosing row. */
+	readonly fieldScope?: 'outer';
+	/**
+	 * The alias of the enclosing quantifier whose related row `field` starts
+	 * from. Absent, it is the row the nearest quantifier starts from.
+	 */
+	readonly fieldAlias?: string;
+}
+
+/** A table whose row a nested condition can name, innermost first in a list. */
+export interface PredicateScope {
+	readonly table: string;
+	readonly alias?: string | undefined;
+}
+
+/** The scopes of a relation predicate's condition, over the table it reaches. */
+export function predicateScopes(
+	node: WhereExistsIntent | WhereNotExistsIntent | WhereRelationFilterIntent,
+	table: string,
+	enclosing: readonly PredicateScope[],
+): readonly PredicateScope[] {
+	return [
+		{ table, ...('alias' in node && { alias: node.alias }) },
+		...enclosing,
+	];
+}
+
+/** The table whose row a condition's `field` starts from. */
+export function predicateFieldTable(
+	node: WhereFieldScope,
+	scopes: readonly PredicateScope[],
+): string {
+	const [current, ...enclosing] = scopes;
+	if (current === undefined) throw new Error('A condition has no scope.');
+	if (node.fieldScope !== 'outer') return current.table;
+	const scope =
+		node.fieldAlias === undefined
+			? enclosing[0]
+			: enclosing.find((s) => s.alias === node.fieldAlias);
+	return (scope ?? current).table;
+}
+
+export interface WhereComparisonIntent extends WhereFieldScope {
 	readonly kind: 'comparison';
 	readonly field: string;
 	/**
@@ -79,7 +128,7 @@ export interface WhereComparisonIntent {
 /**
  * String filter: field like pattern
  */
-export interface WhereLikeIntent {
+export interface WhereLikeIntent extends WhereFieldScope {
 	readonly kind: 'like';
 	readonly field: string;
 	/**
@@ -108,7 +157,7 @@ export interface WhereLikeIntent {
 /**
  * Array filter (values branch): field IN (v1, v2, ...)
  */
-export interface WhereInValueIntent {
+export interface WhereInValueIntent extends WhereFieldScope {
 	readonly kind: 'in';
 	readonly field: string;
 	/**
@@ -132,7 +181,7 @@ export interface WhereInValueIntent {
 /**
  * Array filter (subquery branch): field IN (SELECT ...)
  */
-export interface WhereInSubqueryIntent {
+export interface WhereInSubqueryIntent extends WhereFieldScope {
 	readonly kind: 'in';
 	readonly field: string;
 	/**
@@ -163,7 +212,7 @@ export type WhereInIntent = WhereInValueIntent | WhereInSubqueryIntent;
  * Array membership filter using PostgreSQL ANY() operator.
  * Compiles to: "col" = ANY($N::type[])
  */
-export interface WhereAnyIntent {
+export interface WhereAnyIntent extends WhereFieldScope {
 	readonly kind: 'any';
 	readonly field: string;
 	/**
@@ -221,7 +270,7 @@ export type RangeOperator = 'overlaps' | 'contains' | 'containedBy' | 'between';
  * // Check if salary range contains a value
  * { kind: 'range', field: 'salary_range', operator: 'contains', value: 50000 }
  */
-export interface WhereRangeIntent {
+export interface WhereRangeIntent extends WhereFieldScope {
 	readonly kind: 'range';
 	readonly field: string;
 	readonly operator: RangeOperator;
@@ -234,7 +283,7 @@ export interface WhereRangeIntent {
 /**
  * Null filter: field is null / is not null
  */
-export interface WhereNullIntent {
+export interface WhereNullIntent extends WhereFieldScope {
 	readonly kind: 'null';
 	readonly field: string;
 	/**
@@ -470,7 +519,7 @@ export interface SubqueryRefIntent {
  *   subquery: { from: 'products', select: { kind: 'aggregate', fn: 'max', field: 'price' } }
  * }
  */
-export interface WhereSubqueryIntent {
+export interface WhereSubqueryIntent extends WhereFieldScope {
 	readonly kind: 'subquery';
 	/** Field to compare on the parent query */
 	readonly field: string;
@@ -489,7 +538,7 @@ export interface WhereSubqueryIntent {
  * @example { kind: 'jsonContains', field: 'data', value: '{"active":true}', reversed: false }
  *          → WHERE "data" @> $1
  */
-export interface WhereJsonContainsIntent {
+export interface WhereJsonContainsIntent extends WhereFieldScope {
 	readonly kind: 'jsonContains';
 	readonly field: string;
 	readonly value: unknown;
@@ -502,7 +551,7 @@ export interface WhereJsonContainsIntent {
  * @example { kind: 'jsonExists', field: 'data', key: 'email' }
  *          → WHERE "data" ? $1
  */
-export interface WhereJsonExistsIntent {
+export interface WhereJsonExistsIntent extends WhereFieldScope {
 	readonly kind: 'jsonExists';
 	readonly field: string;
 	readonly key: string | ParamIntent;

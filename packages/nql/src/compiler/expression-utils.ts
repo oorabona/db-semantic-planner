@@ -10,6 +10,7 @@ import {
 	NQL_SELECT_AGGREGATE_FUNCTIONS,
 	type NqlBindingVirtualRelation,
 	type ParamIntent,
+	type WhereFieldScope,
 } from '@dbsp/types';
 import {
 	CAPTURED_ARRAY_SOURCE,
@@ -859,10 +860,7 @@ export function resolveFilterValue(
 			outerAliases.includes(firstSegment)
 		) {
 			const column = segments.slice(1).join('.');
-			// Outer alias → validate against root table
-			if (ctx.currentFromTable && !column.includes('.')) {
-				ctx.validator?.validateColumn(ctx.currentFromTable, column);
-			}
+			validateEnclosingField(ctx, column, firstSegment);
 			return issueValue(
 				{
 					kind: 'fieldRef',
@@ -873,11 +871,9 @@ export function resolveFilterValue(
 				FIELD_REF_INTENT_IDENTITY,
 			);
 		}
-		// bare column in aliased context → outer scope reference to root table
+		// A bare column belongs to the row the quantifier starts from.
 		const bareColumn = segments.join('.');
-		if (ctx.currentFromTable && !bareColumn.includes('.')) {
-			ctx.validator?.validateColumn(ctx.currentFromTable, bareColumn);
-		}
+		validateEnclosingField(ctx, bareColumn);
 		return issueValue(
 			{
 				kind: 'fieldRef',
@@ -937,74 +933,92 @@ export function isAggregateFunction(name: string): boolean {
 }
 
 /**
- * Validate a WHERE field reference against the current table context.
- * Handles dotted paths (relation.column) and aliased context (relation filters).
+ * Validate a field of an enclosing row: the one the quantifier with this alias
+ * reached, or, without an alias, the one the nearest quantifier starts from.
  */
-export function validateWhereField(
+function validateEnclosingField(
 	ctx: CompilerContext,
 	field: string,
-	aliasContext?: string,
-	originalExpr?: NqlExpression,
+	alias?: string,
 ): void {
+	const around = ctx.quantifiers ?? [];
+	const table =
+		(alias === undefined
+			? around.at(-1)?.source
+			: around
+					.slice(0, -1)
+					.reverse()
+					.find((q) => q.alias === alias)?.target) ?? ctx.currentFromTable;
+	if (table === undefined) return;
+	if (!field.includes('.')) validateColumnForTable(ctx, table, field);
+	else if (isBindingTable(ctx, table))
+		assertNoBindingRelationPath(ctx, table, field);
+}
+
+/** The field a condition tests, and the enclosing row it starts from, if any. */
+export type FilterField = { readonly field: string } & WhereFieldScope;
+
+/**
+ * Read and validate the field a condition tests. In the body of a quantifier
+ * with an alias, `alias.column` is a column of the row it reaches, the alias of
+ * an outer quantifier names the row that one reaches, and any other name
+ * belongs to the row the quantifier starts from, on both sides of a condition.
+ * Returns null when the expression names no field.
+ */
+export function filterField(
+	expr: NqlExpression,
+	ctx: CompilerContext,
+	aliasContext?: string,
+	outerAliases?: readonly string[],
+): FilterField | null {
+	const field = expressionToField(expr, aliasContext);
+	if (field === null || expr.type !== 'path') return null;
+	const [first, ...rest] = expr.segments;
+	if (!aliasContext || (rest.length > 0 && first === aliasContext)) {
+		validateWhereField(ctx, field);
+		return { field };
+	}
+	// The reached table's own name still reads the reached row, as it does in a
+	// body without an alias, unless the enclosing row is of that table too.
 	if (
-		!aliasContext &&
-		!field.includes('.') &&
-		ctx.currentHavingAliases?.has(field)
+		rest.length === 1 &&
+		first === ctx.currentRelationTarget &&
+		first !== (ctx.quantifiers?.at(-1)?.source ?? ctx.currentFromTable)
 	) {
+		validateWhereField(ctx, rest[0]!);
+		return { field };
+	}
+	if (first !== undefined && rest.length > 0 && outerAliases?.includes(first)) {
+		const outerField = rest.join('.');
+		validateEnclosingField(ctx, outerField, first);
+		return { field: outerField, fieldScope: 'outer', fieldAlias: first };
+	}
+	validateEnclosingField(ctx, field);
+	return { field, fieldScope: 'outer' };
+}
+
+/**
+ * Validate a field of the row being tested: the row a quantifier reaches, or
+ * the row of the query. A relation path is checked where it is resolved.
+ */
+export function validateWhereField(ctx: CompilerContext, field: string): void {
+	const isPath = field.includes('.');
+	if (!isPath && ctx.currentHavingAliases?.has(field)) {
 		throw new NqlSemanticException(
 			NqlErrorCodes.SEM_INVALID_SYNTAX,
 			`HAVING cannot reference SELECT alias '${field}'. PostgreSQL does not allow SELECT aliases in HAVING; repeat the aggregate expression or filter the result in an outer query.`,
 		);
 	}
-	// Inside dot-syntax relation filters, bare fields belong to the related table.
-	// This must run before the binding-source check so safe binding-final
-	// relation filters validate their inner predicate against the real target.
-	if (!aliasContext && ctx.currentRelationTarget && !field.includes('.')) {
-		ctx.validator?.validateColumn(ctx.currentRelationTarget, field);
+	if (ctx.currentRelationTarget) {
+		if (!isPath)
+			ctx.validator?.validateColumn(ctx.currentRelationTarget, field);
 		return;
 	}
-	if (
-		!aliasContext &&
-		ctx.currentFromTable &&
-		isBindingTable(ctx, ctx.currentFromTable)
-	) {
-		if (field.includes('.')) {
-			assertNoBindingRelationPath(ctx, ctx.currentFromTable, field);
-		} else {
-			validateColumnForTable(ctx, ctx.currentFromTable, field);
-		}
-		return;
-	}
-	if (!ctx.validator) return;
-	if (aliasContext) {
-		// Inside relation filter — determine if field is inner or outer scope
-		const isInnerScope =
-			originalExpr?.type === 'path' &&
-			(originalExpr as NqlPathExpression).segments.length > 1 &&
-			(originalExpr as NqlPathExpression).segments[0] === aliasContext;
-		if (isInnerScope) {
-			// Inner scope → validate against relation's target table
-			if (ctx.currentRelationTarget && !field.includes('.')) {
-				ctx.validator.validateColumn(ctx.currentRelationTarget, field);
-			}
-		} else {
-			// Outer scope (bare column or non-alias-prefixed) → validate against root table
-			if (ctx.currentFromTable && !field.includes('.')) {
-				ctx.validator.validateColumn(ctx.currentFromTable, field);
-			}
-		}
-		return;
-	}
-	// Simple column on root table
-	if (ctx.currentFromTable && field.includes('.')) {
-		if (isBindingTable(ctx, ctx.currentFromTable)) {
-			assertNoBindingRelationPath(ctx, ctx.currentFromTable, field);
-		}
-		return;
-	}
-	if (ctx.currentFromTable && !field.includes('.')) {
-		validateColumnForTable(ctx, ctx.currentFromTable, field);
-	}
+	const table = ctx.currentFromTable;
+	if (table === undefined) return;
+	if (!isPath) validateColumnForTable(ctx, table, field);
+	else if (isBindingTable(ctx, table))
+		assertNoBindingRelationPath(ctx, table, field);
 }
 
 /**

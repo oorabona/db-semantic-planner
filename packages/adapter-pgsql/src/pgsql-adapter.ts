@@ -103,6 +103,9 @@ import {
 	NQL_BINDING_PRODUCER,
 	NQL_BINDING_SUBMITTED_SQL,
 	type NqlBindingProducer,
+	type PredicateScope,
+	predicateFieldTable,
+	predicateScopes,
 	recordCursorCells,
 	resolveDeclaredRelationPath,
 } from '@dbsp/types/internal';
@@ -2275,15 +2278,17 @@ function* legacyPredicateSources(
 	where: WhereIntent | undefined,
 	source: string,
 	model: ModelIR,
+	scopes: readonly PredicateScope[] = [{ table: source }],
 ): Iterable<string> {
 	if (where === undefined) return;
-	const relationPath = (segments: readonly string[]) =>
-		resolveDeclaredRelationPath(model, source, segments);
+	const relationPath = (segments: readonly string[], from = source) =>
+		resolveDeclaredRelationPath(model, from, segments);
 	if ('field' in where && where.field.includes('.')) {
 		const segments = where.field.split('.');
-		if (segments[0] === source) segments.shift();
+		const from = predicateFieldTable(where, scopes);
+		if (segments[0] === from) segments.shift();
 		if (segments.length > 1) {
-			const path = relationPath(segments.slice(0, -1));
+			const path = relationPath(segments.slice(0, -1), from);
 			if (path.ok) for (const hop of path.hops) yield hop.toTable;
 		}
 	}
@@ -2291,10 +2296,10 @@ function* legacyPredicateSources(
 		case 'and':
 		case 'or':
 			for (const condition of where.conditions)
-				yield* legacyPredicateSources(condition, source, model);
+				yield* legacyPredicateSources(condition, source, model, scopes);
 			break;
 		case 'not':
-			yield* legacyPredicateSources(where.condition, source, model);
+			yield* legacyPredicateSources(where.condition, source, model, scopes);
 			break;
 		case 'in':
 		case 'existsSubquery':
@@ -2320,7 +2325,12 @@ function* legacyPredicateSources(
 			if (trusted !== undefined) {
 				for (const hop of trusted.hops) yield hop.target;
 				yield trusted.targetTable;
-				yield* legacyPredicateSources(where.where, trusted.targetTable, model);
+				yield* legacyPredicateSources(
+					where.where,
+					trusted.targetTable,
+					model,
+					predicateScopes(where, trusted.targetTable, scopes),
+				);
 				break;
 			}
 			const segments =
@@ -2330,7 +2340,12 @@ function* legacyPredicateSources(
 			const path = relationPath(segments);
 			if (path.ok) {
 				for (const hop of path.hops) yield hop.toTable;
-				yield* legacyPredicateSources(where.where, path.targetTable, model);
+				yield* legacyPredicateSources(
+					where.where,
+					path.targetTable,
+					model,
+					predicateScopes(where, path.targetTable, scopes),
+				);
 			}
 			break;
 		}

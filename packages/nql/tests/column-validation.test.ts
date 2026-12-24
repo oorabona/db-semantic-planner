@@ -355,6 +355,28 @@ describe('Column Validation', () => {
 		});
 	});
 
+	describe('JSON predicates (#1878)', () => {
+		it.each([
+			"payload->>'x' = 'a'",
+			"json_extract_text(payload, 'x') = 'a'",
+			"json_contains(payload, '{}')",
+			"json_contained_by(payload, '{}')",
+			"json_exists(payload, 'x')",
+			"payload ? 'x'",
+			"payload @> '{}'",
+			"payload <@ '{}'",
+		])('refuses a column the table does not have: %s', (condition) => {
+			for (const input of [
+				`orders | where ${condition}`,
+				`users | where some(orders, ${condition})`,
+				`users | where some(orders as o, ${condition.replace('payload', 'o.payload')})`,
+			])
+				expect(compile(input, schema).errors.map((e) => e.message)).toEqual([
+					"Column 'payload' does not exist on table 'orders'. Available columns: id, userId, total, status, createdAt",
+				]);
+		});
+	});
+
 	describe('relation filter context validation', () => {
 		it('should validate inner scope column in relation filter', () => {
 			const result = compile(
@@ -457,6 +479,63 @@ describe('Column Validation', () => {
 			);
 			expect(result.errors).toEqual([]);
 			expect(result.success).toBe(true);
+		});
+
+		it.each([
+			[
+				'a bare name, on the row the inner quantifier starts from',
+				"users | where some(orders, some(products as p, email = 'x'))",
+				"Column 'email' does not exist on table 'orders'. Available columns: id, userId, total, status, createdAt",
+			],
+			[
+				'the alias of an outer quantifier, on the row that one reached',
+				"users | where some(orders as o, some(products as p, o.email = 'x'))",
+				"Column 'email' does not exist on table 'orders'. Available columns: id, userId, total, status, createdAt",
+			],
+			[
+				'a bare name on the right, on the row the inner quantifier starts from',
+				'users | where some(orders, some(products as p, p.name = email))',
+				"Column 'email' does not exist on table 'orders'. Available columns: id, userId, total, status, createdAt",
+			],
+		])('validates %s', (_, input, message) => {
+			expect(compile(input, schema).errors.map((e) => e.message)).toEqual([
+				message,
+			]);
+		});
+
+		it.each([
+			"users | where some(orders, some(products as p, status = 'x'))",
+			"users | where some(orders as o, some(products as p, o.status = 'x'))",
+			'users | where some(orders, some(products as p, p.name = status))',
+		])('accepts a column of that row: %s', (input) => {
+			expect(compile(input, schema).errors).toEqual([]);
+		});
+
+		it.each(['count(*) > 1', 'sum(total) > 1'])(
+			'refuses the aggregate %s in the condition of a quantifier',
+			(condition) => {
+				const name = condition.slice(0, condition.indexOf('('));
+				for (const input of [
+					`users | where some(orders, ${condition}) | select id`,
+					`users | group by id | where some(orders, ${condition}) | select id`,
+				])
+					expect(compile(input, schema).errors.map((e) => e.message)).toEqual([
+						`${name}() is an aggregate, and the condition of a relation quantifier tests one related row at a time. Compare a column of that row instead.`,
+					]);
+			},
+		);
+
+		it('hides a select alias only from the body of a quantifier', () => {
+			const grouped = (where: string) =>
+				compile(
+					`users | group by id | where ${where} | select id, count(*) as status`,
+					schema,
+				).errors.map((e) => e.message);
+			expect(grouped("some(orders, status = 'x')")).toEqual([]);
+			expect(grouped('some(orders, status is null)')).toEqual([]);
+			expect(grouped("some(orders, status = 'x') and status > 1")).toEqual([
+				"HAVING cannot reference SELECT alias 'status'. PostgreSQL does not allow SELECT aliases in HAVING; repeat the aggregate expression or filter the result in an outer query.",
+			]);
 		});
 
 		it('leaves no quantifier scope behind after a refusal', () => {

@@ -715,6 +715,154 @@ const CASES: readonly Case[] = [
 		refused:
 			"NQL compilation failed: HAVING cannot reference SELECT alias 'name'. PostgreSQL does not allow SELECT aliases in HAVING; repeat the aggregate expression or filter the result in an outer query.",
 	},
+	// #1874: in a quantifier with an alias, a name without it belongs to the row
+	// the quantifier starts from, on both sides of a condition.
+	{
+		label: 'S1 bare left',
+		nql: "departments | where some(teams as t, name = 'd1') | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND departments.name = $1)',
+		params: ['d1'],
+		rows: [{ id: 100 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S2 bare left and alias',
+		nql: 'departments | where some(teams as t, t.id = 200 and id = 100) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.id = $1 AND departments.id = $2)',
+		params: [200, 100],
+		rows: [{ id: 100 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S3 bare left, column right',
+		nql: 'departments | where some(teams as t, name < t.name) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND departments.name < teams_exists_0.name)',
+		params: [],
+		rows: [{ id: 100 }, { id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S4 bare left under none',
+		nql: "departments | where none(teams as t, name = 'd1') | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND departments.name = $1))',
+		params: ['d1'],
+		rows: [{ id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S5 bare left, inner level',
+		nql: "departments | where some(teams, some(members as m, name = 't1' and m.name = 'x')) | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND teams_exists_0.name = $1 AND members_exists_1.name = $2))',
+		params: ['t1', 'x'],
+		rows: [{ id: 100 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S6 bare right, inner level',
+		nql: 'departments | where some(teams, some(members as m, m.team_id > department_id)) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND members_exists_1.team_id > teams_exists_0.department_id))',
+		params: [],
+		rows: [{ id: 100 }, { id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S7 alias of the outer quantifier',
+		nql: "departments | where some(teams as t, some(members as m, t.name = 't2')) | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND teams_exists_0.name = $1))',
+		params: ['t2'],
+		rows: [{ id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S8 bare path',
+		nql: "teams | where some(members as m, department.name = 'd1') | select id",
+		sql: 'SELECT teams.id FROM nql_nested_quantifiers_e2e.teams WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_0 WHERE teams.id = members_exists_0.team_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_1 WHERE teams.department_id = departments_exists_1.id AND departments_exists_1.name = $1))',
+		params: ['d1'],
+		rows: [{ id: 200 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S9 list with a column',
+		nql: 'departments | where some(teams as t, id in (t.department_id, 7)) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND (departments.id = ANY ($1) OR departments.id = teams_exists_0.department_id))',
+		params: [[7]],
+		rows: [{ id: 100 }, { id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S10 bare left, DELETE',
+		nql: "delete from members where some(team as t, name = 'x') | select id",
+		sql: 'DELETE FROM nql_nested_quantifiers_e2e.members WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE members.team_id = teams_exists_0.id AND members.name = $1) RETURNING members.id AS id',
+		params: ['x'],
+		rows: [{ id: 300 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[301] logs[10,11]',
+	},
+	{
+		label: 'S11 bare left, binding',
+		nql: 'posts | select id, writer_id | bind p\np | where some(author as a, id = 10) | select id',
+		sql: 'WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE p.writer_id = users_exists_0.id AND p.id = $1)',
+		params: [10],
+		rows: [{ id: 10 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	// #1886: a select alias of the query is not visible in a quantifier's body.
+	{
+		label: 'H1 select alias',
+		nql: "departments | group by id | where some(teams, name = 't1') | select id, count(*) as name",
+		sql: 'SELECT departments.id, count(*) AS name FROM nql_nested_quantifiers_e2e.departments GROUP BY departments.id HAVING EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.name = $1)',
+		params: ['t1'],
+		rows: [{ id: 100, name: 1n }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'H2 aggregate in a body',
+		nql: 'departments | group by id | where some(teams, count(*) > 1) | select id',
+		refused:
+			'NQL compilation failed: count() is an aggregate, and the condition of a relation quantifier tests one related row at a time. Compare a column of that row instead.',
+	},
+	// #1887: a path in a body starts from the reached row, not from the binding.
+	{
+		label: 'P1 path in a body over a binding',
+		nql: "members | select id, team_id | bind m\nm | where some(team, department.name = 'd1') | select id",
+		sql: 'WITH m AS (SELECT members.id, members.team_id FROM nql_nested_quantifiers_e2e.members) SELECT m.id FROM m WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE m.team_id = teams_exists_0.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_1 WHERE teams_exists_0.department_id = departments_exists_1.id AND departments_exists_1.name = $1))',
+		params: ['d1'],
+		rows: [{ id: 300 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'P2 the same, DELETE',
+		nql: "members | select id, team_id | bind m\ndelete from members where id in (m | where some(team, department.name = 'd1') | select id) | select id",
+		sql: 'WITH m AS (SELECT members.id, members.team_id FROM nql_nested_quantifiers_e2e.members) DELETE FROM nql_nested_quantifiers_e2e.members WHERE members.id = ANY (SELECT m_subq_0.id FROM m AS m_subq_0 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_1 WHERE m_subq_0.team_id = teams_exists_1.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_2 WHERE teams_exists_1.department_id = departments_exists_2.id AND departments_exists_2.name = $1))) RETURNING members.id AS id',
+		params: ['d1'],
+		rows: [{ id: 300 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[301] logs[10,11]',
+	},
+	{
+		label: 'P3 path from the binding',
+		nql: "members | select id, team_id | bind m\nm | where team.name = 't1' | select id",
+		refused:
+			"NQL compilation failed: Query 'm' reads from an NQL binding and cannot reference relation path 'team.name'. Relation paths require a physical model table, not a CTE binding.",
+	},
+	{
+		label: 'P4 path from the binding, in an aliased body',
+		nql: "members | select id, team_id | bind m\nm | where some(team as t, team.name = 't1') | select id",
+		refused:
+			"NQL compilation failed: Query 'm' reads from an NQL binding and cannot reference relation path 'team.name'. Relation paths require a physical model table, not a CTE binding.",
+	},
 ];
 
 describe('nested NQL relation quantifiers (#1828)', () => {

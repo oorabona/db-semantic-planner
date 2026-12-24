@@ -116,9 +116,20 @@ export interface ReturningColumnInfo {
 	readonly aliased: boolean;
 }
 
+/** A relation quantifier whose body is being compiled. */
+export interface QuantifierScope {
+	/** The table it starts from; undefined without schema metadata. */
+	readonly source: string | undefined;
+	/** The table it reaches; undefined without schema metadata. */
+	readonly target: string | undefined;
+	readonly alias: string | undefined;
+}
+
 export interface CompilerContext {
 	currentFromTable: string | undefined;
 	currentRelationTarget: string | undefined;
+	/** The quantifiers around the current position, innermost last. */
+	quantifiers?: readonly QuantifierScope[] | undefined;
 	currentHavingAliases?: ReadonlySet<string> | undefined;
 	readonly pseudoColumnKeywords: ReadonlySet<string>;
 	readonly recursiveKeywords: ReadonlySet<string>;

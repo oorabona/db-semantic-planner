@@ -26,6 +26,9 @@ import {
 	getNqlBindingRefName,
 	getTrustedNqlRelationFilterFields,
 	isNqlBindingRef,
+	type PredicateScope,
+	predicateFieldTable,
+	predicateScopes,
 } from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
@@ -65,10 +68,11 @@ export function collectPredicateBindings(
 	ctx: CompilerContext,
 	bindings: ReadonlyMap<string, QueryIntent>,
 	references: Set<string>,
+	scopes: readonly PredicateScope[] = [{ table: source }],
 ): void {
 	if (!where) return;
-	const recordPath = (segments: readonly string[]) => {
-		const path = ctx.validator?.resolveDeclaredPath(source, segments);
+	const recordPath = (segments: readonly string[], from = source) => {
+		const path = ctx.validator?.resolveDeclaredPath(from, segments);
 		if (path?.ok) {
 			for (const hop of path.hops)
 				if (bindings.has(hop.toTable)) references.add(hop.toTable);
@@ -77,14 +81,22 @@ export function collectPredicateBindings(
 	};
 	if ('field' in where && where.field.includes('.')) {
 		const segments = where.field.split('.');
-		if (segments[0] === source) segments.shift();
-		if (segments.length > 1) recordPath(segments.slice(0, -1));
+		const from = predicateFieldTable(where, scopes);
+		if (segments[0] === from) segments.shift();
+		if (segments.length > 1) recordPath(segments.slice(0, -1), from);
 	}
 	switch (where.kind) {
 		case 'and':
 		case 'or':
 			for (const condition of where.conditions)
-				collectPredicateBindings(condition, source, ctx, bindings, references);
+				collectPredicateBindings(
+					condition,
+					source,
+					ctx,
+					bindings,
+					references,
+					scopes,
+				);
 			return;
 		case 'not':
 			collectPredicateBindings(
@@ -93,6 +105,7 @@ export function collectPredicateBindings(
 				ctx,
 				bindings,
 				references,
+				scopes,
 			);
 			return;
 		case 'in':
@@ -123,6 +136,7 @@ export function collectPredicateBindings(
 					ctx,
 					bindings,
 					references,
+					predicateScopes(where, trusted.targetTable, scopes),
 				);
 				return;
 			}
@@ -138,6 +152,7 @@ export function collectPredicateBindings(
 					ctx,
 					bindings,
 					references,
+					predicateScopes(where, target, scopes),
 				);
 			}
 			return;

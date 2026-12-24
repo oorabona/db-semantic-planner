@@ -5199,3 +5199,122 @@ describe('whole-table authorization of NQL mutations (#1686)', () => {
 		}
 	});
 });
+
+describe('the row a name reads in an NQL quantifier (#1874)', () => {
+	const own = { name: 'text', data: 'jsonb', period: 'daterange' } as const;
+	const id = { type: 'integer', primaryKey: true } as const;
+	const orm = createOrm({
+		schema: schema({
+			departments: { id, ...own },
+			employees: {
+				id,
+				department_id: ref('departments', {
+					as: 'department',
+					inverse: 'staff',
+				}),
+				...own,
+			},
+			badges: {
+				id,
+				employee_id: ref('employees', { as: 'holder', inverse: 'badges' }),
+				...own,
+			},
+		}),
+		adapter: createPgCompileOnlyAdapter(),
+	});
+	const sqlOf = (where: string) =>
+		orm
+			.nql([
+				`departments | where ${where} | select id`,
+			] as unknown as TemplateStringsArray)
+			.dump().sql;
+
+	const D = 'departments';
+	const E = 'employees_exists_0';
+	const B = 'badges_exists_1';
+	/** The table each name starts from, by the aliases of the two quantifiers. */
+	const levels: readonly [
+		body: (condition: string) => string,
+		rows: Readonly<Record<string, string>>,
+	][] = [
+		[(c) => `some(staff, some(badges, ${c}))`, { '': B }],
+		[(c) => `some(staff as s, some(badges, ${c}))`, { '': B }],
+		[(c) => `some(staff, some(badges as b, ${c}))`, { '': E, 'b.': B }],
+		[
+			(c) => `some(staff as s, some(badges as b, ${c}))`,
+			{ '': E, 's.': E, 'b.': B },
+		],
+		// The inner alias hides the outer one.
+		[(c) => `some(staff as x, some(badges as x, ${c}))`, { '': E, 'x.': B }],
+	];
+	/** A condition on the column `N`, and its SQL on the table `T`. */
+	const forms: readonly [condition: string, sql: string][] = [
+		["Nname = 'a'", 'T.name = $1'],
+		["Nname != 'a'", 'T.name <> $1'],
+		["Nname like 'a%'", 'T.name LIKE $1'],
+		["Nname in ('a', 'b')", 'T.name = ANY ($1)'],
+		["Nname between 'a' and 'b'", 'T.name BETWEEN $1 AND $2'],
+		['Nname is null', 'T.name IS NULL'],
+		['Nname is not null', 'T.name IS NOT NULL'],
+		[
+			'Nid in (badges | select id)',
+			'T.id = ANY (SELECT badges_subq_2.id FROM badges AS badges_subq_2)',
+		],
+		["Ndata ? 'k'", 'T.data ? $1'],
+		["Ndata @> '{}'", 'T.data @> $1'],
+		["Ndata->>'k' = 'a'", '(T.data ->> $1) = $2'],
+		["json_exists(Ndata, 'k')", 'T.data ? $1'],
+		['Nperiod overlaps [2024-01-01, 2024-01-31]', 'T.period && $1'],
+	];
+
+	for (const [body, rows] of levels)
+		for (const [name, table] of Object.entries(rows))
+			it(`reads ${name}column from ${table} in ${body('…')}`, () => {
+				for (const [condition, sql] of forms)
+					expect(sqlOf(body(condition.replace('N', name)))).toBe(
+						`SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM badges AS badges_exists_1 WHERE employees_exists_0.id = badges_exists_1.employee_id AND ${sql.replace('T', table)}))`,
+					);
+			});
+
+	it.each([
+		['name', 's.name', D, E],
+		['s.name', 'name', E, D],
+		['s.name', 's.name', E, E],
+		['name', 'name', D, D],
+	])('compares %s with %s on their own rows', (left, right, from, to) => {
+		const start =
+			'SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND ';
+		expect(sqlOf(`some(staff as s, ${left} < ${right})`)).toBe(
+			`${start}${from}.name < ${to}.name)`,
+		);
+		expect(sqlOf(`some(staff as s, ${left} in (${right}, 'a'))`)).toBe(
+			`${start}(${from}.name = ANY ($1) OR ${from}.name = ${to}.name))`,
+		);
+	});
+
+	it('starts a relation path from the row its first name reads', () => {
+		const paths = (left: string) =>
+			sqlOf(`some(staff as s, some(badges as b, ${left} = name))`).slice(
+				'SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM badges AS badges_exists_1 WHERE employees_exists_0.id = badges_exists_1.employee_id AND '
+					.length,
+			);
+		const department =
+			'EXISTS (SELECT 1 FROM departments AS departments_exists_2 WHERE employees_exists_0.department_id = departments_exists_2.id AND departments_exists_2.name = employees_exists_0.name)))';
+		expect(paths('department.name')).toBe(department);
+		expect(paths('s.department.name')).toBe(department);
+		expect(paths('b.holder.name')).toBe(
+			'EXISTS (SELECT 1 FROM employees AS employees_exists_2 WHERE badges_exists_1.employee_id = employees_exists_2.id AND employees_exists_2.name = employees_exists_0.name)))',
+		);
+	});
+
+	it.each([
+		[
+			's.data @> data',
+			"Column 'data' cannot be the value of '@>', which is bound as data. Use a literal or a named parameter.",
+		],
+	])('refuses a column where a value is bound: %s', (condition, message) => {
+		expect(() => sqlOf(`some(staff as s, ${condition})`)).toThrow(
+			new Error(`NQL compilation failed: ${message}`),
+		);
+	});
+});

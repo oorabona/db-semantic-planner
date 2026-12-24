@@ -84,6 +84,8 @@ const rootNames = [
 	'ExplainReadOptions',
 	// The declared UNIQUE constraint over several columns (#1763).
 	'UniqueConstraintIR',
+	// The row a condition's field is read from (#1874).
+	'WhereFieldScope',
 ];
 const rootRuntime = [
 	'RangeAllocator',
@@ -103,6 +105,8 @@ const relationNameExports = [
 	'findDeclaredRelation',
 	'listRelationNames',
 ];
+// The tables a nested condition can name, for the readers of an intent (#1874).
+const predicateScopeExports = ['predicateFieldTable', 'predicateScopes'];
 // The resolved relation path contract (#787, #891 step 5).
 const relationPathTypes = ['ResolvedRelationPath'];
 // Readers of include decisions find their resolved include node (#891 step 5).
@@ -156,6 +160,7 @@ const internalNames = [
 	'CursorRead',
 	'CursorReadSlot',
 	'NqlBindingProducer',
+	'PredicateScope',
 	'TableCatalogIR',
 	...cursorReadExports,
 	'convertDeclaredNumericReadValue',
@@ -166,6 +171,7 @@ const internalNames = [
 	...joinIncludeExports,
 	...relationNameExports,
 	...resolvedIncludeExports,
+	...predicateScopeExports,
 	...relationPathTypes,
 	...rootNames,
 	...names(before.internal.declarations).filter(
@@ -187,6 +193,7 @@ const internalRuntime = [
 	...joinIncludeExports,
 	...relationNameExports,
 	...resolvedIncludeExports,
+	...predicateScopeExports,
 	...rootRuntime,
 	...before.internal.runtime.filter(
 		(name) => !before.root.runtime.includes(name) && !replaced.includes(name),

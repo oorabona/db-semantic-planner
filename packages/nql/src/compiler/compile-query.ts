@@ -107,12 +107,14 @@ export function compileNestedQuery(
 	const savedContext = {
 		currentFromTable: ctx.currentFromTable,
 		currentRelationTarget: ctx.currentRelationTarget,
+		quantifiers: ctx.quantifiers,
 		currentHavingAliases: ctx.currentHavingAliases,
 	};
 
 	// A sub-query starts from its own table, outside any quantifier and any
 	// enclosing grouping (#1828).
 	ctx.currentRelationTarget = undefined;
+	ctx.quantifiers = undefined;
 	ctx.currentHavingAliases = undefined;
 	try {
 		const nestedBindings = bindings ?? activeBindingScopes.get(ctx);
@@ -123,6 +125,7 @@ export function compileNestedQuery(
 	} finally {
 		ctx.currentFromTable = savedContext.currentFromTable;
 		ctx.currentRelationTarget = savedContext.currentRelationTarget;
+		ctx.quantifiers = savedContext.quantifiers;
 		ctx.currentHavingAliases = savedContext.currentHavingAliases;
 	}
 }

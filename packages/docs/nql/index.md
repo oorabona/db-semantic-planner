@@ -1180,6 +1180,18 @@ WHERE EXISTS (
 
 *(3 rows — only departments that have at least one active employee)*
 
+`some(relation, condition)`, `none(…)` and `every(…)` write the same test with a condition of any form. Without an alias,
+a column in the condition belongs to the related row. With an alias, `alias.column` belongs to the related row, and a
+column without the alias belongs to the row the quantifier starts from, on both sides of a comparison. This keeps the
+departments that pay one of their employees more than their own budget:
+
+```nql
+departments | where some(employees as e, e.salary > budget)
+```
+
+A quantifier inside another one starts from the row the outer one reached, and can also name that row by the outer
+alias. The condition tests one related row at a time, so an aggregate such as `count(*)` is refused there.
+
 ---
 
 ## Set Operations
