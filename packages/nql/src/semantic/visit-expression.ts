@@ -74,6 +74,10 @@ export function visitNotExpr(ctx: CstContext, visit: VisitFn): NqlExpression {
 	return expr;
 }
 
+/** A name as a query writes it, quoted when it is not a plain identifier. */
+const writtenName = (name: string): string =>
+	/^[A-Za-z_]\w*$/.test(name) ? name : `"${name.replaceAll('"', '""')}"`;
+
 /**
  * Refuse a depth written in a condition (`descendant[3].name = 'A'`): a
  * condition reads every level of a recursive relation, one level of another.
@@ -89,7 +93,7 @@ function refuseConditionDepth(node: unknown): void {
 	if (expr.type === 'subquery') return;
 	if (expr.type === 'path') {
 		if (expr.depthHint === undefined) return;
-		const [first, ...rest] = expr.segments!;
+		const [first, ...rest] = expr.segments!.map(writtenName);
 		const path = [first, ...rest].join('.');
 		const written = [`${first}[${expr.depthHint}]`, ...rest].join('.');
 		throw new NqlSemanticException(
@@ -617,8 +621,10 @@ export function visitCaseExpr(
 		subject = visit(asCstNode(expressions[0]!));
 		refuseConditionDepth(subject);
 		for (let i = 0; i < whenCount; i++) {
+			const condition = visit(asCstNode(expressions[1 + i * 2]!));
+			refuseConditionDepth(condition);
 			whenClauses.push({
-				condition: visit(asCstNode(expressions[1 + i * 2]!)),
+				condition,
 				result: visit(asCstNode(expressions[2 + i * 2]!)),
 			});
 		}
@@ -747,6 +753,7 @@ export function visitQuantifiedRelationFilter(
 		'quantifiedRelationFilter missing expression',
 	);
 	const right = visit(asCstNode(ctx.expression[0]!));
+	refuseConditionDepth(right);
 
 	const condition = {
 		type: 'comparison' as const,
@@ -783,6 +790,7 @@ export function visitAllRelationFilter(
 	const operator = visit(asCstNode(ctx.compOp[0]!)) as string;
 	requireFirst(ctx, 'expression', 'allRelationFilter missing expression');
 	const right = visit(asCstNode(ctx.expression[0]!));
+	refuseConditionDepth(right);
 
 	const condition = {
 		type: 'comparison' as const,

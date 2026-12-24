@@ -203,11 +203,12 @@ With Ada (1) managing Bob (2), and Bob managing Carol (3):
 
 - **No bound.** `maxDepth` bounds a recursive include, not a condition: a condition reads the whole hierarchy. The `{ recursive: … }` option of `exists()` and `notExists()` is refused, and so is a depth written in an NQL condition (`allReports[3].name = 'Carol'`). For one level, name the direct role (`reports`, `manager`).
 - **Cycles.** The query ends on a cycle, and no row is its own ancestor or descendant.
-- **Default filters** apply at every level: a row they reject also hides the rows that are only reached through it.
+- **Default filters**, where the query applies them, apply at every level: a row they reject also hides the rows that are only reached through it. The `where` of a direct `UPDATE` or `DELETE` applies none, so it reaches those rows; see [EXISTS bodies](./exists-vs-rawexists.md).
 - **NULL keys.** A row whose referenced key is NULL is not reached.
 - **A column named like a role.** When a table has a column called `ancestors` or `descendants`, name the role yourself (`roles: { …, ancestors: 'allManagers' }`), so that each name says which one is read.
 - **Changing values.** PostgreSQL promises no number of evaluations for a `WHERE` condition, so a condition whose value changes between evaluations, such as one calling `random()`, has no promised answer.
 - **Key types.** The recursive query needs a referenced key that PostgreSQL can hash. With a `varbit` key, PostgreSQL refuses it: `could not implement recursive UNION`. `exists('allReports')` without a condition still works.
+- **Batches.** When the starting rows come from a `batchValues` source named like the table, give its key and link columns the types of the table's columns. With `recursive-per-row`, PostgreSQL refuses an `integer` batch over a `bigint` key: `recursive query … column 1 has type integer in non-recursive term but type bigint overall`.
 
 ### Which query is written
 

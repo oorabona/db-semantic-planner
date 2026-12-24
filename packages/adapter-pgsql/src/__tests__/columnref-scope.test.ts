@@ -3498,6 +3498,32 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 			[],
 		],
 		[
+			'A12: an and() that holds only empty ones',
+			() => all(exists('allReports', { where: and(and(), and()) })),
+			'SELECT employees.* FROM employees WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE employees.id = employees_exists_0.manager_id AND employees_exists_0.id IS NOT NULL AND employees_exists_0.id IS DISTINCT FROM employees.id AND true AND true)',
+			[],
+			['one-level'],
+		],
+		[
+			'A11: a segment after the role, without a condition',
+			() => all(exists('allReports.department')),
+			'SELECT employees.* FROM employees WHERE EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS NOT NULL AND EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees_exists_0.department_id = departments_exists_1.id) UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS NOT NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)',
+			[],
+			['recursive-set'],
+		],
+		[
+			'A16: a relation of the reached row, tested on its own columns',
+			() =>
+				all(
+					exists('allReports', {
+						where: exists('department', { where: eq('name', 'x') }),
+					}),
+				),
+			'SELECT employees.* FROM employees WHERE EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS NOT NULL AND EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees_exists_0.department_id = departments_exists_1.id AND departments_exists_1.name = $1) UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS NOT NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)',
+			['x'],
+			['recursive-set'],
+		],
+		[
 			'A13: a schema scope names every table, pairs',
 			() => all(below(3), o.withSchema('hr')),
 			'SELECT employees.* FROM hr.employees WHERE EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM hr.employees AS employees_exists_0 WHERE employees_exists_0.id IS NOT NULL AND employees_exists_0.id = $1 UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN hr.employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS NOT NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)',
@@ -3895,6 +3921,19 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 				"Relation 'allReports' is recursive: the condition joins its rows, so a recursive query runs from each row it is joined to",
 			],
 		]);
+	});
+
+	it('A18: a role read by the condition of another comes after it', () => {
+		expect(
+			all(
+				exists('allReports', {
+					where: exists('chain', { where: eq('id', 1) }),
+				}),
+			)
+				.dump()
+				.plan.decisions.filter((d: Any) => FORMS.includes(d.choice))
+				.map((d: Any) => d.context.relation),
+		).toEqual(['allReports', 'chain']);
 	});
 
 	it('A18: a role alone in its path keeps the decision it had', () => {

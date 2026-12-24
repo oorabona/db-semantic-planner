@@ -1444,6 +1444,26 @@ describe('visit-expression: a depth in a condition is refused (#1706)', () => {
 		expect(() =>
 			parseNql('employees | where all descendant[3].id = 3'),
 		).toThrow(refusal('descendant.id', 'descendant[3].id'));
+		expect(() =>
+			parseNql('employees | where all reports.name = manager[2].name'),
+		).toThrow(refusal('manager.name', 'manager[2].name'));
+	});
+
+	it.each([
+		'case descendant[3].id when 1 then 1 else 0 end',
+		'case id when 1 then 1 when descendant[3].id then 2 else 0 end',
+	])('%s', (expression) => {
+		expect(() => parseNql(`employees | select ${expression} as f`)).toThrow(
+			refusal('descendant.id', 'descendant[3].id'),
+		);
+	});
+
+	it('a quoted column stays quoted in the message', () => {
+		expect(() =>
+			parseNql(`employees | where descendant[3]."first ""name" = 'A'`),
+		).toThrow(
+			refusal('descendant."first ""name"', 'descendant[3]."first ""name"'),
+		);
 	});
 
 	it('a direct relation', () => {
@@ -1458,6 +1478,9 @@ describe('visit-expression: a depth in a condition is refused (#1706)', () => {
 		).not.toThrow();
 		expect(() =>
 			parseNql('employees | select id, descendant[3].name'),
+		).not.toThrow();
+		expect(() =>
+			parseNql('employees | where id in (employees | select descendant[3].id)'),
 		).not.toThrow();
 	});
 });

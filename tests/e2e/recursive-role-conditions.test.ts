@@ -829,28 +829,32 @@ describe('every position that accepts a condition', () => {
 
 	it('A24: the start of a traversal', async () => {
 		const adapter = await getTestAdapter();
+		const plan = planRecursive(
+			{
+				type: 'recursive',
+				cteName: 'walk',
+				start: {
+					from: 'employees',
+					nodeIdExpr: { kind: 'column', name: 'id' },
+					where: below3(),
+				},
+				traversal: {
+					kind: 'adjacency',
+					nodeTable: 'employees',
+					nodeId: 'id',
+					parentId: 'managerId',
+					direction: 'descendants',
+				},
+				maxDepth: 3,
+				track: { depth: {} },
+			} as RecursiveIntent,
+			db.model,
+		);
+		expect(plan.decisions.map((decision) => decision.choice)).toContain(
+			'recursive-set',
+		);
 		const walk = adapter.compileRecursive<{ id: number; __depth: number }>(
-			planRecursive(
-				{
-					type: 'recursive',
-					cteName: 'walk',
-					start: {
-						from: 'employees',
-						nodeIdExpr: { kind: 'column', name: 'id' },
-						where: below3(),
-					},
-					traversal: {
-						kind: 'adjacency',
-						nodeTable: 'employees',
-						nodeId: 'id',
-						parentId: 'managerId',
-						direction: 'descendants',
-					},
-					maxDepth: 3,
-					track: { depth: {} },
-				} as RecursiveIntent,
-				db.model,
-			),
+			plan,
 			db.model,
 			{ schemaName: SCHEMA },
 		);
