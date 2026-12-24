@@ -11,6 +11,7 @@ import {
 } from '@dbsp/types/internal';
 import { describe, expect, it, vi } from 'vitest';
 import type { Adapter, Dump, TransactionOptions } from '../adapter.js';
+import { InvalidOperationError } from './errors.js';
 import { createHookManager } from './hooks.js';
 import { createOrm } from './orm.js';
 import { ref, schema } from './schema.js';
@@ -525,12 +526,9 @@ describe('FIND-019: cursorPaginate buildCursor with field-based orderBy', () => 
 			.orderBy('id')
 			.cursorPaginate({ cursor, limit: 2, direction: 'forward' });
 		expect(result.data).toHaveLength(2);
-		if (result.prevCursor) {
-			const decoded = JSON.parse(
-				Buffer.from(result.prevCursor, 'base64').toString('utf-8'),
-			);
-			expect(decoded).toHaveProperty('id');
-		}
+		expect(result.prevCursor).toBe(
+			Buffer.from('{"id":11}', 'utf-8').toString('base64'),
+		);
 	});
 	it('empty result set: no cursor built, no throw', async () => {
 		const adapter = createCursorAdapter([]);
@@ -558,10 +556,13 @@ describe('FIND-019: cursorPaginate buildCursor with field-based orderBy', () => 
 	it('refuses a page without orderBy before compiling it', async () => {
 		const adapter = createCursorAdapter([]);
 		const orm = createOrm({ adapter, schema: simpleSchema });
-		await expect(
-			orm.select('users').cursorPaginate({ limit: 5 }),
-		).rejects.toThrow(
-			'Cursor pagination requires an orderBy clause on a row query',
+		const error = await orm
+			.select('users')
+			.cursorPaginate({ limit: 5 })
+			.catch((e) => e);
+		expect(error).toBeInstanceOf(InvalidOperationError);
+		expect(error.message).toBe(
+			'Invalid cursorPaginate: Cursor pagination requires an orderBy clause on a row query',
 		);
 		expect(adapter.compile).not.toHaveBeenCalled();
 	});
@@ -920,7 +921,7 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 		},
 	);
 
-	it('forward-then-backward round-trip: prevCursor from forward page encodes first row', async () => {
+	it('prevCursor from a forward page encodes its first row', async () => {
 		// Forward page: data=[51,52,53], hasMore=true (extra row 54 present)
 		const forwardDbRows = [{ id: 51 }, { id: 52 }, { id: 53 }, { id: 54 }]; // 4 rows for limit=3
 		const adapter = createCursorAdapter(forwardDbRows);

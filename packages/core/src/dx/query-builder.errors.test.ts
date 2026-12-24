@@ -232,19 +232,33 @@ describe('paginate — error paths', () => {
 // ============================================================================
 
 describe('cursorPaginate — error paths', () => {
-	it.each([null, Buffer.from('{"id":1}').toString('base64')])(
-		'refuses an adapter that does not return the ordering values, before any query (cursor: %s)',
-		async (cursor) => {
+	const afterFirst = Buffer.from('{"id":1}').toString('base64');
+	it.each([
+		{ page: 'a first page', options: { limit: 1 } },
+		{ page: 'a next page', options: { cursor: afterFirst, limit: 1 } },
+		{
+			page: 'a previous page',
+			options: { cursor: afterFirst, direction: 'backward', limit: 1 },
+		},
+		{ page: 'a page size of zero', options: { limit: 0 } },
+		{ page: 'a page without orderBy', options: { limit: 1 }, order: [] },
+	] as const)(
+		'refuses $page before any hook or query when the adapter does not return the ordering values',
+		async ({ options, order = ['id'] }) => {
 			const adapter = createSpyAdapter([{ id: 2 }]);
-			const o = createOrm({ adapter, schema: testSchema });
-			await expect(
-				o.select('users').orderBy('id').cursorPaginate({ cursor, limit: 1 }),
-			).rejects.toThrow(
-				new InvalidOperationError(
-					'cursorPaginate',
-					'This adapter does not return the database values that order the page. Use paginate(), or where() with orderBy() and limit()',
-				),
+			const beforeQuery = vi.fn();
+			const hooks = createHookManager().beforeQuery(beforeQuery);
+			const o = createOrm({ adapter, schema: testSchema, hooks });
+			const read = order.reduce(
+				(query, column) => query.orderBy(column),
+				o.select('users').columns(['name']),
 			);
+			const error = await read.cursorPaginate(options).catch((e) => e);
+			expect(error).toBeInstanceOf(InvalidOperationError);
+			expect(error.message).toBe(
+				'Invalid cursorPaginate: This adapter does not return the database values that order the page. Use paginate(), or where() with orderBy() and limit()',
+			);
+			expect(beforeQuery).not.toHaveBeenCalled();
 			expect(adapter.compile).not.toHaveBeenCalled();
 			expect(adapter.execute).not.toHaveBeenCalled();
 		},
