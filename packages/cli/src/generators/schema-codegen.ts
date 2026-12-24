@@ -59,8 +59,8 @@ export interface SchemaCodegenOptions {
 	 * @default 'preserve'
 	 */
 	readonly dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
-	/** The relations of the database schema, exported or not. */
-	readonly relationNames?: readonly string[];
+	/** The columns of each relation of the database schema, exported or not. */
+	readonly catalogColumns?: ReadonlyMap<string, readonly string[]>;
 }
 
 export type SchemaCodegenDiagnosticsOptions = SchemaCodegenOptions;
@@ -371,9 +371,9 @@ function generateTableCode(
 			// Find the column to check nullable/unique
 			// FK column names may be snake_case (from raw SQL) while column.name
 			// is camelCase (when CamelCasePlugin is active)
-			const colDef = table.columns.find(
-				(c) => c.name === localCol || c.name === snakeToCamelCase(localCol),
-			);
+			const colDef =
+				table.columns.find((c) => c.name === localCol) ??
+				table.columns.find((c) => c.name === snakeToCamelCase(localCol));
 
 			const fkName = readForeignKeyName(fk)?.name ?? fk.name;
 			const names = relationNames.get(fk);
@@ -409,12 +409,7 @@ function generateTableCode(
 				entry.onUpdate = fk.onUpdate;
 			}
 
-			// A model may name the column of the key in camelCase
-			fkMap.set(localCol, entry);
-			const camelCol = snakeToCamelCase(localCol);
-			if (!table.columns.some(({ name }) => name === localCol)) {
-				fkMap.set(camelCol, entry);
-			}
+			if (colDef) fkMap.set(colDef.name, entry);
 		}
 	}
 
@@ -995,7 +990,7 @@ function dbCasingWarnings(
 		tableNames,
 		(name) => `table ${JSON.stringify(name)}`,
 		'table',
-		new Set([...tableNames, ...(options.relationNames ?? [])]),
+		new Set([...tableNames, ...(options.catalogColumns?.keys() ?? [])]),
 		'another relation of the schema',
 	);
 	for (const table of tables) {
@@ -1005,7 +1000,7 @@ function dbCasingWarnings(
 			(name) =>
 				`column ${JSON.stringify(name)} of table ${JSON.stringify(table.name)}`,
 			'column',
-			new Set(columns),
+			new Set([...columns, ...(options.catalogColumns?.get(table.name) ?? [])]),
 			'another column',
 		);
 	}

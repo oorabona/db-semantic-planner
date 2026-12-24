@@ -362,7 +362,7 @@ again when dbsp can recreate the columns they reference with their primary key o
 
 A foreign key can reference a table that the model does not declare, in another schema. Declare it in the table options,
 with a type on its own columns. Write the referenced table and the columns in `references` with their exact database
-names: `dbCasing` does not map them. The names in `columns` stay model names.
+names: `dbCasing` does not map them. `generateDDL` accepts only names made of letters, digits, `_` and `$`. The names in `columns` stay model names.
 
 ```typescript
 // doctest: typecheck

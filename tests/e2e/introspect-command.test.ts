@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
 	comparePgDatabaseSchema,
@@ -23,7 +23,7 @@ import {
 	schema,
 } from '@dbsp/core';
 import { projectLedgerChain } from '@dbsp/core/internal';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { introspectCommand } from '../../packages/cli/src/commands/introspect.js';
 import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
 import {
@@ -1052,6 +1052,7 @@ void dbSchema.tables.parents.child;
 		async function introspectInto(
 			source: string,
 			options: readonly string[] = [],
+			url = process.env.DATABASE_URL as string,
 		) {
 			const directory = await mkdtemp(
 				join(repositoryRoot, '.dbsp-introspect-command-'),
@@ -1062,7 +1063,7 @@ void dbSchema.tables.parents.child;
 			const result = executeCli(directory, [
 				'introspect',
 				'--db',
-				process.env.DATABASE_URL as string,
+				url,
 				'--schema-name',
 				source,
 				'--out',
@@ -1177,11 +1178,47 @@ void dbSchema.tables.parents.child;
 				names:
 					'table "Accounts" becomes "accounts", the name of another relation of the schema',
 			},
+			{
+				title: 'a table that takes the name of one that changes too',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"._accounts (id integer PRIMARY KEY); CREATE TABLE "${schema}".__accounts (id integer PRIMARY KEY)`,
+				options: [],
+				names:
+					'table "__accounts" becomes "_accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a table whose new name is cut inside a character',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."éééééééééééééééééééééééééééééaaBé" (id integer PRIMARY KEY); CREATE TABLE "${schema}"."éééééééééééééééééééééééééééééaa_b" (id integer PRIMARY KEY)`,
+				options: [],
+				names:
+					'table "éééééééééééééééééééééééééééééaaBé" becomes "éééééééééééééééééééééééééééééaa_b", the name of another relation of the schema',
+			},
+			{
+				title: 'a column that takes the name of a system column',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "Ctid" text)`,
+				options: [],
+				names:
+					'column "Ctid" of table "plain" becomes "ctid", the name of another column',
+			},
+			{
+				title: 'several names at once',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "userName" text, user_name text); CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE VIEW "${schema}".accounts AS SELECT 1 AS id`,
+				options: ['--exclude', 'accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema; column "userName" of table "plain" becomes "user_name", the name of another column',
+			},
 		])(
 			'refuses $title before it writes the file',
 			async ({ ddl, options, names }) => {
 				const source = await emptySchema();
-				await (await getTestPool()).query(ddl(source));
+				const pool = await getTestPool();
+				onTestFinished(async () => {
+					await pool.query(`DROP SERVER IF EXISTS "${source}" CASCADE`);
+				});
+				await pool.query(ddl(source));
 				const { result, written } = await introspectInto(source, options);
 				expect(result.status).toBe(1);
 				expect(written).toBe('previous export');
@@ -1206,8 +1243,8 @@ void dbSchema.tables.parents.child;
 				await (await getTestPool()).query(`
 				CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
 				CREATE TABLE "${source}".child (
-					id integer PRIMARY KEY, "parentId" integer,
-					parent_id integer REFERENCES "${source}".parent
+					id integer PRIMARY KEY, "parentId" integer UNIQUE,
+					parent_id integer NOT NULL REFERENCES "${source}".parent
 				);
 			`);
 				const { result, output } = await introspectInto(source, [
@@ -1218,16 +1255,55 @@ void dbSchema.tables.parents.child;
 				expect(result.stdout).not.toContain('does not give back');
 				const { model } = await loadSchema(output);
 				const child = model.getTable('child');
-				expect(child?.columns.map(({ name }) => name)).toEqual([
-					'id',
-					'parentId',
-					'parent_id',
+				expect(
+					child?.columns.map(({ name, nullable, unique }) => [
+						name,
+						nullable,
+						unique ?? false,
+					]),
+				).toEqual([
+					['id', false, false],
+					['parentId', true, true],
+					['parent_id', false, false],
 				]);
 				expect(child?.foreignKeys.map(({ columns }) => columns)).toEqual([
 					['parent_id'],
 				]);
 			},
 		);
+
+		it('refuses the name of a column that the user cannot read, and creates no file', async () => {
+			const source = await emptySchema();
+			const pool = await getTestPool();
+			const role = `${source}_reader`;
+			await pool.query(`
+				CREATE TABLE "${source}".plain (id integer PRIMARY KEY, "userName" text, user_name text);
+				CREATE ROLE "${role}" LOGIN PASSWORD 'reader';
+				GRANT USAGE ON SCHEMA "${source}" TO "${role}";
+				GRANT SELECT (id, "userName") ON "${source}".plain TO "${role}";
+				CREATE SCHEMA IF NOT EXISTS dbsp_meta;
+				GRANT USAGE ON SCHEMA dbsp_meta TO "${role}";
+			`);
+			onTestFinished(async () => {
+				await pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
+			});
+			const url = new URL(process.env.DATABASE_URL as string);
+			url.username = role;
+			url.password = 'reader';
+			const absent = join('absent', 'dbsp.schema.ts');
+			const { result, output } = await introspectInto(
+				source,
+				['--out', absent],
+				url.toString(),
+			);
+			expect(result.status).toBe(1);
+			expect(result.stderr.trim()).toBe(
+				'❌ dbCasing "snake_case" gives two names of the database one name: column "userName" of table "plain" becomes "user_name", the name of another column. Export with --db-casing preserve, or rename one of them in the database.',
+			);
+			await expect(readFile(join(dirname(output), absent))).rejects.toThrow(
+				'ENOENT',
+			);
+		});
 
 		it('warns about names that become names the database does not have', async () => {
 			const source = await emptySchema();
@@ -1236,6 +1312,7 @@ void dbSchema.tables.parents.child;
 			await pool.query(`
 				CREATE TABLE "${source}".lone (id integer PRIMARY KEY, "userName" text, line_1 text);
 				CREATE TABLE "${source}".other (id integer PRIMARY KEY, user_name text);
+				CREATE TABLE "${source}".third (id integer PRIMARY KEY, "userName" text);
 				CREATE TABLE "${source}"."Accounts" (id integer PRIMARY KEY);
 				CREATE TABLE "${source}".hidden (line integer);
 				CREATE INDEX accounts ON "${source}".hidden (line);
@@ -1250,7 +1327,7 @@ void dbSchema.tables.parents.child;
 			expect(
 				result.stdout.split('\n').filter((line) => line.includes('dbCasing')),
 			).toEqual([
-				'   ⚠️  dbCasing "snake_case" does not give back these names, so a query cannot read them: table "Accounts" becomes "accounts"; column "userName" of table "lone" becomes "user_name". Export with --db-casing preserve to use them, or leave a table out with --exclude.',
+				'   ⚠️  dbCasing "snake_case" does not give back these names, so a query cannot read them: table "Accounts" becomes "accounts"; column "userName" of table "lone" becomes "user_name"; column "userName" of table "third" becomes "user_name". Export with --db-casing preserve to use them, or leave a table out with --exclude.',
 			]);
 			const { model } = await loadSchema(output);
 			const orm = createOrm({
@@ -1274,11 +1351,13 @@ void dbSchema.tables.parents.child;
 		await pool.query(`
 			CREATE TABLE "${external}"."Accounts" ("AccountID" integer PRIMARY KEY);
 			CREATE TABLE "${external}".accounts (account_id integer PRIMARY KEY);
+			CREATE TABLE "${external}"."Account_records" ("Account_id" integer PRIMARY KEY);
 			CREATE TABLE "${external}".user_accounts ("TenantID" integer, account_id integer, PRIMARY KEY ("TenantID", account_id));
 			CREATE TABLE "${source}".accounts (id integer PRIMARY KEY);
 			CREATE TABLE "${source}".external_child (
 				id integer PRIMARY KEY, tenant_id integer, account_id integer,
 				CONSTRAINT quoted_fk FOREIGN KEY (account_id) REFERENCES "${external}"."Accounts" ("AccountID"),
+				CONSTRAINT mixed_fk FOREIGN KEY (account_id) REFERENCES "${external}"."Account_records" ("Account_id"),
 				CONSTRAINT composite_fk FOREIGN KEY (tenant_id, account_id) REFERENCES "${external}".user_accounts ("TenantID", account_id),
 				CONSTRAINT local_fk FOREIGN KEY (account_id) REFERENCES "${source}".accounts (id)
 			);
@@ -1326,6 +1405,11 @@ void dbSchema.tables.parents.child;
 				conname: 'local_fk',
 				referenced: `${schema}.accounts`,
 				definition: `FOREIGN KEY (account_id) REFERENCES ${schema}.accounts(id)`,
+			},
+			{
+				conname: 'mixed_fk',
+				referenced: `${external}."Account_records"`,
+				definition: `FOREIGN KEY (account_id) REFERENCES ${external}."Account_records"("Account_id")`,
 			},
 			{
 				conname: 'quoted_fk',

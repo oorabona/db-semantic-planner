@@ -89,11 +89,15 @@ export const introspectCommand = new Command('introspect')
 						...(includePatterns ? { include: includePatterns } : {}),
 					});
 
-					// Every relation a query could read, exported or not
+					// Every relation and column a query could read, exported or not
 					const relations =
 						options.dbCasing === 'snake_case'
-							? await pool.query<{ relname: string }>(
-									`SELECT relname FROM pg_catalog.pg_class
+							? await pool.query<{ relation: string; columns: string[] }>(
+									`SELECT relname::text AS relation, ARRAY(
+							SELECT attname::text FROM pg_catalog.pg_attribute
+							WHERE attrelid = pg_class.oid AND NOT attisdropped
+						) AS columns
+						FROM pg_catalog.pg_class
 						WHERE relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $1)
 							AND relkind IN ('r', 'p', 'v', 'm', 'f', 'S')`,
 									[options.schemaName],
@@ -117,7 +121,12 @@ export const introspectCommand = new Command('introspect')
 						schemaName: options.schemaName,
 						dbCasing: options.dbCasing,
 						...(relations && {
-							relationNames: relations.rows.map(({ relname }) => relname),
+							catalogColumns: new Map(
+								relations.rows.map(({ relation, columns }) => [
+									relation,
+									columns,
+								]),
+							),
 						}),
 					};
 
