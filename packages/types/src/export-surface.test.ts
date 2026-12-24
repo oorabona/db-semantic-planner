@@ -103,6 +103,8 @@ const relationNameExports = [
 	'findDeclaredRelation',
 	'listRelationNames',
 ];
+// The refusal of a column name its source does not have (#1729).
+const unknownColumnExports = ['unknownColumnMessage'];
 // The resolved relation path contract (#787, #891 step 5).
 const relationPathTypes = ['ResolvedRelationPath'];
 // Readers of include decisions find their resolved include node (#891 step 5).
@@ -155,6 +157,8 @@ const internalNames = [
 	'CursorReadSlot',
 	'NqlBindingProducer',
 	'TableCatalogIR',
+	'ColumnSource',
+	...unknownColumnExports,
 	...cursorReadExports,
 	'convertDeclaredNumericReadValue',
 	...namingRuntime,
@@ -177,6 +181,7 @@ const movedRuntime = before.root.runtime.filter((name) =>
 	names(moved).includes(name),
 );
 const internalRuntime = [
+	...unknownColumnExports,
 	'convertDeclaredNumericReadValue',
 	...cursorReadExports,
 	...namingRuntime,
