@@ -47,7 +47,7 @@ interface QueryResponse {
 	durationMs: number;
 	totalRows?: number;
 	truncated?: boolean;
-	cursorId?: string;
+	cursorId?: string | undefined;
 	sql?: string;
 	params?: readonly unknown[];
 	plan?: unknown;
