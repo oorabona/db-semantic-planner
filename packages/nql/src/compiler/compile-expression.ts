@@ -447,8 +447,9 @@ function compileMembership(
 
 	let values: unknown[];
 	if (Array.isArray(inExpr.values)) {
-		// Inside a relation filter a comparison with an expression is refused
-		// too, so the list gets the relation message rather than that advice.
+		// Inside a relation filter, a comparison of a column with an
+		// expression is refused too, so the list gets the relation message
+		// rather than advice to write such comparisons.
 		const position: ValuePosition = inRelationScope(
 			ctx,
 			field,

@@ -1571,7 +1571,7 @@ WHERE products.sku = $2
 ```
 </details>
 
-An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes a pattern written as a string.
+An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes its pattern as a value, never as an expression.
 
 ```nql
 update products set price = price * 1.1, name = upper(name) where stock > 0!

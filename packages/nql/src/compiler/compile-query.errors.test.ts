@@ -34,8 +34,8 @@ const schema = {
 		};
 		return tables[name];
 	},
-	getRelationsFrom() {
-		return [];
+	getRelationsFrom(sourceTable: string) {
+		return sourceTable === 'users' ? [{ name: 'posts', target: 'posts' }] : [];
 	},
 	getRelationsTo() {
 		return [];
@@ -194,11 +194,40 @@ describe('expressions in positions bound as data (#1815)', () => {
 			'users | where some(posts as p, p.id in (p.authorId + 1, 2)) | select id',
 			`The arithmetic expression 'p.authorId + 1' cannot be used as a value ${RELATION}`,
 		],
+		[
+			'users | where some(posts as p, p.id not in (p.authorId + 1, 2)) | select id',
+			`The arithmetic expression 'p.authorId + 1' cannot be used as a value ${RELATION}`,
+		],
+		[
+			'users | where some(posts, id in (authorId + 1, 2)) | select id',
+			`The arithmetic expression 'authorId + 1' cannot be used as a value ${RELATION}`,
+		],
+		[
+			'users | where posts.id in (id + 1, 2) | select id',
+			`The arithmetic expression 'id + 1' cannot be used as a value ${RELATION}`,
+		],
+		[
+			"users | where some(posts, body->>'tag' = upper(title)) | select id",
+			`The function call 'upper(title)' cannot be used as a value ${RELATION}`,
+		],
+		[
+			"users | where some(posts, json_extract_text(body, 'tag') = upper(title)) | select id",
+			`The function call 'upper(title)' cannot be used as a value ${RELATION}`,
+		],
 	];
 
-	// A relation filter is recognised by its syntax, so no schema is needed.
-	it.each(relationRefused)('refuses %s', (text, message) => {
-		const result = compile(text, null);
+	// A relation filter is recognised by its syntax, so the refusal holds
+	// whether or not a schema resolves the relation.
+	it.each(
+		relationRefused.flatMap(([text, message]) => [
+			[text, 'with a schema', message] as const,
+			[text, 'without a schema', message] as const,
+		]),
+	)('refuses %s %s', (text, withSchema, message) => {
+		const result = compile(
+			text,
+			withSchema === 'with a schema' ? schema : null,
+		);
 		expect(result.success).toBe(false);
 		expect(result.errors.map((e) => e.message)).toEqual([message]);
 	});
