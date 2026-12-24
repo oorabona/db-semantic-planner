@@ -25,7 +25,6 @@ import {
 	andExpr,
 	binaryExpr,
 	booleanConstNode,
-	coalesceExpr,
 	distinctExpr,
 	funcCall,
 	integerNode,
@@ -1388,11 +1387,7 @@ function compileResolvedConditionUnchecked(
 			let predicate = tree.predicate && visit(tree.predicate);
 			// A row for which the condition is NULL does not satisfy it.
 			if (predicate && tree.quantifier === 'every')
-				predicate = notExpr(
-					neverNull(tree.predicate!)
-						? predicate
-						: coalesceExpr([predicate, booleanConstNode(false)]),
-				);
+				predicate = notSatisfied(predicate);
 			for (let i = tree.hops.length - 1; i >= 0; i--) {
 				const hop = tree.hops[i]!;
 				const link = {
@@ -1455,16 +1450,32 @@ interface RelationLink {
 type VisitCondition = (condition: ResolvedCondition) => Node;
 
 /**
- * Whether a condition is always TRUE or FALSE. `NOT` is then enough, and
- * PostgreSQL plans `NOT (EXISTS …)` as an anti join.
+ * Whether PostgreSQL never gives NULL for a compiled condition. `NOT` is then
+ * enough to negate it, and the planner still reads through it: a partial index
+ * can match it, and `NOT (EXISTS …)` can become an anti join.
  */
-const neverNull = (tree: ResolvedCondition): boolean =>
-	tree.kind === 'relation' ||
-	tree.kind === 'null' ||
-	(tree.kind === 'subquery' && tree.use === 'exists') ||
-	(tree.kind === 'not' && neverNull(tree.condition)) ||
-	((tree.kind === 'and' || tree.kind === 'or') &&
-		tree.conditions.every(neverNull));
+function neverNull(node: Node): boolean {
+	if ('BoolExpr' in node) return (node.BoolExpr.args ?? []).every(neverNull);
+	if ('A_Expr' in node)
+		return (
+			node.A_Expr.kind === 'AEXPR_DISTINCT' ||
+			node.A_Expr.kind === 'AEXPR_NOT_DISTINCT'
+		);
+	if ('SubLink' in node) return node.SubLink.subLinkType === 'EXISTS_SUBLINK';
+	if ('A_Const' in node) return node.A_Const.boolval !== undefined;
+	return 'NullTest' in node;
+}
+
+/**
+ * True for each row that does not satisfy a compiled condition, a NULL included.
+ * PostgreSQL estimates `IS NOT TRUE` from the condition's statistics; it has
+ * none for a condition inside a function such as `COALESCE`.
+ */
+function notSatisfied(node: Node): Node {
+	return neverNull(node)
+		? notExpr(node)
+		: { BooleanTest: { arg: node, booltesttype: 'IS_NOT_TRUE' } };
+}
 
 const allOf = (nodes: readonly Node[]): Node =>
 	nodes.length === 1 ? nodes[0]! : andExpr(...nodes);

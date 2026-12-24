@@ -102,7 +102,7 @@ for (const [name, predicate] of [
 			.select('users')
 			.columns([fn('count', star()).filter(predicate).as('n')])
 			.dump();
-		const inner = `${correlation} AND ${name === 'every' ? 'NOT (COALESCE(posts_exists_0.published = $1, false))' : 'posts_exists_0.published = $1'}`;
+		const inner = `${correlation} AND ${name === 'every' ? '(posts_exists_0.published = $1) IS NOT TRUE' : 'posts_exists_0.published = $1'}`;
 		const positive = `EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE ${inner})`;
 		const condition =
 			name === 'every' || name === 'none' || name === 'notExists'
@@ -334,7 +334,7 @@ it('every/some/none pick the relation, not the target table, with two relations 
 			)
 			.dump().sql,
 	).toBe(
-		'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND NOT (COALESCE(posts_exists_0.published = $1, false))))',
+		'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND (posts_exists_0.published = $1) IS NOT TRUE))',
 	);
 	expect(
 		namedOrm

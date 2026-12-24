@@ -697,7 +697,7 @@ describe('A19: named graphs, both forms, both directions', () => {
 		{ id: 1, name: 'p' },
 		{ id: 2, manager: 1, name: null },
 		{ id: 3, manager: 2, name: 'p' },
-		{ id: 4, manager: 1, name: 'q' },
+		{ id: 4, manager: 1, name: 'p' },
 	];
 	const FILTERED: Row[] = [
 		{ id: 1, name: 'p' },

@@ -15,9 +15,18 @@
  */
 
 import {
+	and,
 	createOrm,
 	eq,
+	every,
 	exists,
+	inArray,
+	isDistinctFrom,
+	isNotNull,
+	isNull,
+	neq,
+	not,
+	or,
 	outerRef,
 	POSTGRESQL_CAPABILITIES,
 	plan,
@@ -293,13 +302,15 @@ describe('SCHEMA-SCOPING: nested exists — inner FROM must be schema-qualified'
 // ============================================================================
 // EVERY-QUANTIFIER CONSISTENCY (PR #130 correctness suite)
 //
-// The `every` quantifier must compile to NOT EXISTS(path WHERE NOT cond) on
+// The `every` quantifier must compile to
+// NOT EXISTS(path WHERE cond IS NOT TRUE) on
 // ALL three paths:
 //   1. Direct compile-where path (the WHERE lowering / handleRelationFilterIntent)
 //   2. Intent-to-decisions path (the WHERE lowering → everyHandler)
 //   3. Nested multi-hop path (enrichExistsStubsInConditions)
 //
-// Invariant: every(cond) = NOT EXISTS(path WHERE NOT cond)
+// Invariant: every(cond) = NOT EXISTS(path WHERE cond IS NOT TRUE),
+//            with NOT (cond) for a condition that is never NULL
 //            every(vacuous) = TRUE   — never a bare NOT EXISTS
 // ============================================================================
 
@@ -334,6 +345,68 @@ function buildEveryOrm() {
 // ---------------------------------------------------------------------------
 // FIX 2 (compile-where direct path): empty-and → vacuous TRUE (no EXISTS emitted)
 // ---------------------------------------------------------------------------
+
+describe('every() counts a NULL condition as a counterexample (#1875)', () => {
+	const orm = buildEveryOrm();
+	// A relation declared by a string inverse has no static type.
+	const posts = orm.tables.users!.posts as unknown as Parameters<
+		typeof every
+	>[0];
+	const p = (column: string) => `posts_exists_0.${column}`;
+	it.each([
+		['eq', eq('published', true), `(${p('published')} = $1) IS NOT TRUE`],
+		['eq null', eq('published', null), `NOT (${p('published')} IS NULL)`],
+		['neq null', neq('published', null), `NOT (${p('published')} IS NOT NULL)`],
+		['is null', isNull('published'), `NOT (${p('published')} IS NULL)`],
+		[
+			'is distinct from',
+			isDistinctFrom('published', true),
+			`NOT (${p('published')} IS DISTINCT FROM $1)`,
+		],
+		['empty list', inArray('id', []), 'NOT (false)'],
+		['list', inArray('id', [1]), `(${p('id')} = ANY ($1)) IS NOT TRUE`],
+		[
+			'not, of eq',
+			not(eq('published', true)),
+			`(NOT (${p('published')} = $1)) IS NOT TRUE`,
+		],
+		[
+			'not, of not, of eq',
+			not(not(eq('published', true))),
+			`(NOT (NOT (${p('published')} = $1))) IS NOT TRUE`,
+		],
+		[
+			'not, of is null',
+			not(isNull('published')),
+			`NOT (NOT (${p('published')} IS NULL))`,
+		],
+		[
+			'is not null and exists',
+			and(isNotNull('published'), exists('comments')),
+			`NOT (${p('published')} IS NOT NULL AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE ${p('id')} = comments_exists_1.post_id))`,
+		],
+		[
+			'is null or exists',
+			or(isNull('published'), exists('comments')),
+			`NOT (${p('published')} IS NULL OR EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE ${p('id')} = comments_exists_1.post_id))`,
+		],
+		[
+			'is null or eq',
+			or(isNull('published'), eq('published', true)),
+			`(${p('published')} IS NULL OR ${p('published')} = $1) IS NOT TRUE`,
+		],
+	])('%s', (_name, condition, sql) => {
+		expect(
+			orm
+				.select('users')
+				.columns(['id'])
+				.where(every(posts, () => condition))
+				.dump().sql,
+		).toBe(
+			`SELECT users.id FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND ${sql}))`,
+		);
+	});
+});
 
 // ---------------------------------------------------------------------------
 // FIX 3 (plan-decision-extractor nested multi-hop): vacuous every → TRUE

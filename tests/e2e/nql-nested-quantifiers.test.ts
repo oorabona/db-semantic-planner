@@ -434,7 +434,7 @@ const CASES: readonly Case[] = [
 	{
 		label: 'R-T21 every inside, read',
 		nql: "departments | where some(teams, every(members, name = 'x')) | select id",
-		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND NOT (COALESCE(members_exists_1.name = $1, false)))))',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND (members_exists_1.name = $1) IS NOT TRUE)))',
 		params: ['x'],
 		rows: [{ id: 100 }],
 		after:
@@ -717,19 +717,22 @@ const CASES: readonly Case[] = [
 	},
 ];
 
+const LEAD_SCHEMA = 'nql_nested_quantifiers_lead_e2e';
+
+// Every group below creates its schema again, so the pool closes after the last.
+afterAll(async () => {
+	try {
+		const pool = await getTestPool();
+		await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA}, ${LEAD_SCHEMA} CASCADE`);
+	} finally {
+		await closeTestDb();
+	}
+});
+
 describe('nested NQL relation quantifiers (#1828)', () => {
 	beforeEach(async () => {
 		const pool = await getTestPool();
 		await pool.query(SETUP);
-	});
-
-	afterAll(async () => {
-		try {
-			const pool = await getTestPool();
-			await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
-		} finally {
-			await closeTestDb();
-		}
 	});
 
 	it.each(CASES)('$label', async (c) => {
@@ -756,8 +759,6 @@ describe('nested NQL relation quantifiers (#1828)', () => {
 
 // The reached table declares a relation with the inner name, on another column
 // than the binding's projected key: the inner level follows that relation.
-const LEAD_SCHEMA = 'nql_nested_quantifiers_lead_e2e';
-
 const leadDefinition = schema({
 	people: { id: { type: 'integer', primaryKey: true } },
 	users: {
@@ -796,15 +797,6 @@ describe('a nested quantifier from a binding follows the reached table (#1828)',
 			INSERT INTO ${LEAD_SCHEMA}.posts VALUES (10, 2);
 			INSERT INTO ${LEAD_SCHEMA}.logs VALUES (10), (11);
 		`);
-	});
-
-	afterAll(async () => {
-		try {
-			const pool = await getTestPool();
-			await pool.query(`DROP SCHEMA IF EXISTS ${LEAD_SCHEMA} CASCADE`);
-		} finally {
-			await closeTestDb();
-		}
 	});
 
 	async function logs(): Promise<unknown[]> {
@@ -912,14 +904,14 @@ update users set writer_id = 9 where id in (p | where some(author, some(author, 
 
 describe('every() and a condition that is NULL (#1875)', () => {
 	// Team 200 has a member without a name beside 'x', team 202 has no member,
-	// team 203 has only 'x'.
+	// team 203 has only 'x', team 204 only a member without a name.
 	beforeEach(async () => {
 		const pool = await getTestPool();
 		await pool.query(SETUP);
 		await pool.query(`
-			INSERT INTO ${SCHEMA}.departments VALUES (102, 'd3');
-			INSERT INTO ${SCHEMA}.teams VALUES (202, 102, 't3'), (203, 102, 't4');
-			INSERT INTO ${SCHEMA}.members VALUES (302, 200, NULL), (303, 203, 'x');
+			INSERT INTO ${SCHEMA}.departments VALUES (102, 'd3'), (103, 'd4');
+			INSERT INTO ${SCHEMA}.teams VALUES (202, 102, 't3'), (203, 102, 't4'), (204, 103, 't5');
+			INSERT INTO ${SCHEMA}.members VALUES (302, 200, NULL), (303, 203, 'x'), (304, 204, NULL);
 		`);
 	});
 
@@ -943,9 +935,11 @@ describe('every() and a condition that is NULL (#1875)', () => {
 		["every(members, not name = 'y')", [202, 203]],
 		["every(members, name = 'x' and id > 0)", [202, 203]],
 		["every(members, name = 'x' or id = 302)", [200, 202, 203]],
-		['every(members, name is null)', [202]],
-		["not every(members, name = 'x')", [200, 201]],
-		["none(members, name = 'x')", [201, 202]],
+		["every(members, name = 'x' or id = 300)", [202, 203]],
+		["every(members, name = 'x' or name is null)", [200, 202, 203, 204]],
+		['every(members, name is null)', [202, 204]],
+		["not every(members, name = 'x')", [200, 201, 204]],
+		["none(members, name = 'x')", [201, 202, 204]],
 	])('%s', async (condition, expected) => {
 		expect(await run(`teams | where ${condition} | select id`)).toEqual(
 			expected,
@@ -966,6 +960,26 @@ describe('every() and a condition that is NULL (#1875)', () => {
 				"update teams set name = 'z' where every(members, name = 'x') | select id",
 			),
 		).toEqual([202, 203]);
+		const { rows } = await (await getTestPool()).query(
+			`SELECT id, name FROM ${SCHEMA}.teams ORDER BY id`,
+		);
+		expect(rows.map((row) => `${row.id}:${row.name}`).join(' ')).toBe(
+			'200:t1 201:t2 202:z 203:z 204:t5',
+		);
+	});
+
+	it('deletes no member whose team has no name', async () => {
+		const pool = await getTestPool();
+		await pool.query(`UPDATE ${SCHEMA}.teams SET name = NULL WHERE id = 200`);
+		expect(
+			await run(
+				"delete from members where every(team, name = 't4') | select id",
+			),
+		).toEqual([303]);
+		const { rows } = await pool.query(
+			`SELECT id FROM ${SCHEMA}.members ORDER BY id`,
+		);
+		expect(rows.map((row) => row.id)).toEqual([300, 301, 302, 304]);
 	});
 
 	it('the builder gives the same rows', async () => {
@@ -983,7 +997,7 @@ describe('every() and a condition that is NULL (#1875)', () => {
 				),
 			);
 		expect(query.dump().sql).toBe(
-			`SELECT teams.id FROM ${SCHEMA}.teams WHERE NOT (EXISTS (SELECT 1 FROM ${SCHEMA}.members AS members_exists_0 WHERE teams.id = members_exists_0.team_id AND NOT (COALESCE(members_exists_0.name = $1, false))))`,
+			`SELECT teams.id FROM ${SCHEMA}.teams WHERE NOT (EXISTS (SELECT 1 FROM ${SCHEMA}.members AS members_exists_0 WHERE teams.id = members_exists_0.team_id AND (members_exists_0.name = $1) IS NOT TRUE))`,
 		);
 		expect(byId(await query.all())).toEqual([{ id: 202 }, { id: 203 }]);
 	});

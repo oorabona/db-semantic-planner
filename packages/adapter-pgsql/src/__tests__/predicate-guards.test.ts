@@ -264,7 +264,7 @@ it('everyHandler negates both conditions and binds both parameters', () => {
 		)
 		.dump();
 	expect({ sql: result.sql, params: result.params }).toEqual({
-		sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND NOT (COALESCE(posts_exists_0.id = $1 AND posts_exists_0."authorId" = $2, false))))',
+		sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND (posts_exists_0.id = $1 AND posts_exists_0."authorId" = $2) IS NOT TRUE))',
 		params: [1, 2],
 	});
 });

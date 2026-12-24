@@ -837,8 +837,9 @@ function scoped<T extends object>(intent: T, field: unknown): T {
  * In root SELECT WHERE the relationFilter path and keys resolve at plan();
  * unqualified filter fields bind to the target range.
  *
- * A related record for which the condition is NULL does not match it, so its
- * parent is left out. A parent without related records is kept.
+ * The related records are those the target's default filter lets through. One
+ * for which the condition is NULL does not match it, so its parent is left out.
+ * A parent without related records is kept.
  *
  * @param relation - RelationRef from schema (e.g., users.posts)
  * @param filter - Callback that receives relation and returns a filter condition
@@ -851,7 +852,7 @@ function scoped<T extends object>(intent: T, field: unknown): T {
  *   .where(every(users.posts, p => eq(p.published, true)))
  *
  * // SQL: ... WHERE NOT EXISTS (
- * //   SELECT 1 FROM posts WHERE posts.author_id = users.id AND NOT (COALESCE(posts.published = true, false))
+ * //   SELECT 1 FROM posts WHERE posts.author_id = users.id AND (posts.published = true) IS NOT TRUE
  * // )
  * ```
  */

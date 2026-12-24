@@ -68,7 +68,7 @@ const cases: [string, WhereIntent, string][] = [
 			),
 			() => child,
 		),
-		'NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_1 WHERE users.id = posts_exists_1."userId" AND NOT (COALESCE(posts_exists_1.id = profile.id, false))))',
+		'NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_1 WHERE users.id = posts_exists_1."userId" AND (posts_exists_1.id = profile.id) IS NOT TRUE))',
 	],
 	[
 		'none',
