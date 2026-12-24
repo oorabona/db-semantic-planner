@@ -38,6 +38,11 @@ export {
 	compareSchemata,
 } from './ddl/schema-diff.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
+export {
+	connectPgCheckout,
+	queryPgCheckout,
+	releasePgCheckout,
+} from './pool-checkout.js';
 export type {
 	PgApplicationStepTx,
 	PgMigrateApplicationStep,
