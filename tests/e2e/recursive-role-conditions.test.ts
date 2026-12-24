@@ -17,6 +17,7 @@ import {
 	exprRef,
 	fn,
 	gte,
+	isNull,
 	literal,
 	ModelIRImpl,
 	none,
@@ -80,6 +81,17 @@ const tables = {
 	bits: {
 		id: { type: 'text', dbType: 'varbit', primaryKey: true },
 		parentId: ref('bits', { nullable: true, roles }),
+	},
+	// The referenced key is a composite value.
+	parts: {
+		id: { type: 'integer', primaryKey: true },
+		code: { type: 'text', dbType: 'part_code', unique: true },
+		tag: 'text',
+		parentCode: ref('parts', {
+			references: ['code'],
+			nullable: true,
+			roles,
+		}),
 	},
 	accounts: {
 		id: { type: 'bigint', primaryKey: true },
@@ -165,6 +177,15 @@ const ids = async (query: Any): Promise<number[]> =>
 	((await query.all()) as { id: number }[])
 		.map((row) => row.id)
 		.sort((a, b) => a - b);
+/** The code and message PostgreSQL gives a query that dbsp compiled. */
+const serverError = async (query: Any): Promise<unknown[]> => {
+	const failure = (await query.all().then(
+		() => undefined,
+		(error: unknown) => error,
+	)) as Any;
+	const server = failure?.cause?.code ? failure.cause : failure;
+	return [server?.code, server?.message];
+};
 const matching = (where: Any, from: Orm = orm) =>
 	from.select('employees').where(where);
 
@@ -192,6 +213,8 @@ beforeAll(async () => {
  CREATE TABLE coded (id integer PRIMARY KEY, code integer UNIQUE, tag text NOT NULL DEFAULT 'k', parent_code integer);
  CREATE TABLE people (id integer PRIMARY KEY, ancestors text NOT NULL, parent_id integer);
  CREATE TABLE bits (id varbit PRIMARY KEY, parent_id varbit);
+ CREATE TYPE part_code AS (number integer, suffix text);
+ CREATE TABLE parts (id integer PRIMARY KEY, code part_code UNIQUE, tag text NOT NULL DEFAULT 'k', parent_code part_code);
  CREATE TABLE accounts (id bigint PRIMARY KEY, parent_id bigint);
  CREATE TABLE settings (key text PRIMARY KEY, value integer NOT NULL);
  INSERT INTO settings VALUES ('wanted', 3);
@@ -496,6 +519,7 @@ describe('cycles, filters and paths', () => {
 		expect(await reports('left', eq('allReports.id', 4))).toEqual([1, 2]);
 		expect(await reports('left', eq('id', 4))).toEqual([3]);
 		expect(await reports('inner', eq('id', 4))).toEqual([]);
+		expect(await reports('left', isNull('allReports.id'))).toEqual([3]);
 	});
 
 	it('A23: a joined relation missing on a middle row does not end the walk', async () => {
@@ -544,13 +568,31 @@ describe('cycles, filters and paths', () => {
 				.where(exists('allReports'))
 				.all(),
 		).toEqual([{ id: '01' }]);
-		await expect(
-			orm
-				.select('bits')
-				.where(exists('allReports', { where: eq('id', '10') }))
-				.all(),
-		).rejects.toThrow('could not implement recursive UNION');
+		const query = orm
+			.select('bits')
+			.where(exists('allReports', { where: eq('id', '10') }));
+		expect(written(query)).toBe('recursive-set');
+		expect(await serverError(query)).toEqual([
+			'0A000',
+			'could not implement recursive UNION',
+		]);
 	});
+
+	it.each(FORMS)(
+		'a composite key with a NULL field is a key (%s)',
+		async (form, as) => {
+			await execInSchema(
+				SCHEMA,
+				`TRUNCATE parts; INSERT INTO parts (id, code, parent_code) VALUES (1, '(1,)', NULL), (2, '(2,)', '(1,)'), (3, '(3,)', '(2,)')`,
+			);
+			const parts = (where: Any) =>
+				orm.select('parts').columns(['id']).where(where);
+			expect(await ids(parts(exists('allReports')))).toEqual([1, 2]);
+			const query = parts(exists('allReports', { where: as(eq('id', 3)) }));
+			expect(written(query)).toBe(form);
+			expect(await ids(query)).toEqual([1, 2]);
+		},
+	);
 });
 
 describe('A19: named graphs, both forms, both directions', () => {
@@ -714,14 +756,17 @@ describe('A19: named graphs, both forms, both directions', () => {
 			SCHEMA,
 			`TRUNCATE units; INSERT INTO units (org, id, parent, name) VALUES (1, 1, NULL, 'a'), (1, 2, 1, 'b'), (1, 3, 2, 'c'), (2, 1, NULL, 'd')`,
 		);
-		const rows = await (await unitsOrm())
+		const query = (await unitsOrm())
 			.select('units')
 			.columns(['org', 'id'])
 			.groupBy(['org', 'id'])
 			.having(exists('below', { where: eq('id', 3) }))
-			.orderBy('id')
-			.all();
-		expect(rows).toEqual([
+			.orderBy('id');
+		expect(query.dump().params).toEqual([3]);
+		expect(query.dump().sql).toBe(
+			`SELECT units.org, units.id FROM ${SCHEMA}.units GROUP BY units.org, units.id HAVING EXISTS (SELECT 1 FROM (WITH RECURSIVE units_exists_0_walk(key_1, key_2, link_1, link_2) AS (SELECT units_exists_0.org, units_exists_0.id, units_exists_0.org, units_exists_0.parent FROM ${SCHEMA}.units AS units_exists_0 WHERE units_exists_0.org IS DISTINCT FROM NULL AND units_exists_0.id IS DISTINCT FROM NULL AND units_exists_0.id = $1 UNION SELECT units_exists_0_walk.key_1, units_exists_0_walk.key_2, units_exists_0_step.org, units_exists_0_step.parent FROM units_exists_0_walk JOIN ${SCHEMA}.units AS units_exists_0_step ON units_exists_0_step.org = units_exists_0_walk.link_1 AND units_exists_0_step.id = units_exists_0_walk.link_2 WHERE units_exists_0_step.org IS DISTINCT FROM NULL AND units_exists_0_step.id IS DISTINCT FROM NULL) SELECT units_exists_0_walk.* FROM units_exists_0_walk) AS units_exists_0_walk WHERE units_exists_0_walk.link_1 = units.org AND units_exists_0_walk.link_2 = units.id AND (units_exists_0_walk.key_1 IS DISTINCT FROM units.org OR units_exists_0_walk.key_2 IS DISTINCT FROM units.id)) ORDER BY units.id ASC`,
+		);
+		expect(await query.all()).toEqual([
 			{ org: 1, id: 1 },
 			{ org: 1, id: 2 },
 		]);
@@ -877,12 +922,7 @@ describe('every position that accepts a condition', () => {
 			.groupBy(['managerId'])
 			.having(exists('chain'));
 		expect(() => query.dump()).not.toThrow();
-		const failure = (await query.all().then(
-			() => undefined,
-			(error: unknown) => error,
-		)) as Any;
-		const server = failure?.cause?.code ? failure.cause : failure;
-		expect([server?.code, server?.message]).toEqual([
+		expect(await serverError(query)).toEqual([
 			'42803',
 			'subquery uses ungrouped column "employees.id" from outer query',
 		]);

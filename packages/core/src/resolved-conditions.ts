@@ -1140,12 +1140,14 @@ export function resolveConditionContext(
 			? path.relations[hop.segmentIndex]?.recursive?.direction
 			: undefined;
 	};
-	/** A name built on another one: never a source, table or alias in scope. */
+	const taken = (alias: string): boolean =>
+		allocator.hasReserved(alias) || mode?.classifySource?.(alias) === 'local';
+	/** The name of a query or alias a walk opens: never a source in scope. */
 	const freeName = (base: string, ending: string): string => {
 		let alias = generated(base, ending);
 		for (
 			let suffix = 1;
-			allocator.hasReserved(alias) || mode?.classifySource?.(alias) === 'local';
+			taken(alias) || modelFor()?.getTable(alias) !== undefined;
 			suffix++
 		)
 			alias = generated(base, `${ending}_${suffix}`);
@@ -1242,7 +1244,7 @@ export function resolveConditionContext(
 		let from = source;
 		const hopRanges = path.hops.map((hop) => {
 			let alias = generated(hop.toTable, `_exists_${aliasCount++}`);
-			while (allocator.hasReserved(alias))
+			while (taken(alias))
 				alias = generated(hop.toTable, `_exists_${aliasCount++}`);
 			const to = allocator.allocate(hop.toTable, alias, subqueryScope);
 			allocator.reserve(to.alias);

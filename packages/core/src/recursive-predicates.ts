@@ -53,9 +53,7 @@ function perRowReason(
 	};
 	const left = (operand: ResolvedLeftOperand): string | undefined => {
 		if (operand.kind === 'aggregate') return 'the condition holds an aggregate';
-		return operand.kind === 'column' && opened.has(operand.range.id)
-			? undefined
-			: READS_OUTSIDE;
+		return opened.has(operand.range.id) ? undefined : READS_OUTSIDE;
 	};
 	const expression = (node: ResolvedExpression): string | undefined => {
 		switch (node.kind) {

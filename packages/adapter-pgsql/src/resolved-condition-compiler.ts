@@ -1547,9 +1547,10 @@ function keyIsKnown(
 	relation: string,
 	ctx: CompilerContext,
 ): Node[] {
-	return rangeColumns(range, key, ctx, relation).map((arg) => ({
-		NullTest: { arg, nulltesttype: 'IS_NOT_NULL' },
-	}));
+	// `IS NOT NULL` is false for a composite value that holds one NULL field.
+	return rangeColumns(range, key, ctx, relation).map((arg) =>
+		distinctExpr(arg, nullConstNode()),
+	);
 }
 
 /** The two keys differ in at least one component, NULL counting as a value. */

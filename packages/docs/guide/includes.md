@@ -211,7 +211,7 @@ With Ada (1) managing Bob (2), and Bob managing Carol (3):
 
 ### Which query is written
 
-The plan names the form in one more `filter-strategy` decision per recursive role. It depends on the condition and on the default filter of the tables it reads, so a filter that calls a function gives `recursive-per-row` for a condition that would otherwise get `recursive-set`:
+The plan names the form in one more `filter-strategy` decision per recursive role; for an NQL query with bindings, it covers the final query only. It depends on the condition and on the default filter of the tables it reads, so a filter that calls a function gives `recursive-per-row` for a condition that would otherwise get `recursive-set`:
 
 | Choice | When | Query |
 |--------|------|-------|
@@ -232,19 +232,27 @@ A deep chain costs more than a tree: on a chain of 5,000 rows with every row tes
 
 ### Grouped queries
 
-In `HAVING`, and in the `SELECT` or `ORDER BY` of a grouped query, the condition reads the referenced key and the link column of the starting row, so group by both; the primary key of the table is enough alone. Otherwise PostgreSQL refuses the query: `subquery uses ungrouped column … from outer query`. For a computation over the matching rows only, put the condition in `where`; this changes what an aggregate counts. For the first level only, use the direct role, such as `exists('manager')`.
+In `HAVING`, and in the `SELECT` or `ORDER BY` of a grouped query, the condition reads columns of the starting row, and the group must determine each of them:
+
+- going down (`allReports`), the referenced key;
+- going up (`allManagers`), the referenced key and the link column;
+- any other column the condition itself reads with `outerRef()`.
+
+Grouping by the primary key of the table is always enough. Otherwise PostgreSQL refuses the query: `subquery uses ungrouped column … from outer query`. For a computation over the matching rows only, put the condition in `where`; this changes what an aggregate counts. For the first level only, use the direct role, such as `exists('manager')`; a row that is its own parent then matches itself.
 
 ### Concurrent changes
 
-An `UPDATE` or `DELETE` reads the hierarchy as it was when the statement began. Under `READ COMMITTED`:
+An `UPDATE` or `DELETE` reads the hierarchy of its snapshot: as it was when the statement began under `READ COMMITTED`, and when the transaction first read or wrote under the two stricter levels. What happens when another transaction commits a change of the hierarchy while the statement runs:
 
-- A change of a row in between, committed while the statement runs, is not seen: the statement acts as if it had run before that change.
-- The `recursive-per-row` form can write a row whose own parent another transaction has just changed.
+| Isolation level | It changed a row in between | It changed the row being written |
+|-----------------|-----------------------------|----------------------------------|
+| `READ COMMITTED` | Not seen: the statement acts as if it had run first | The `recursive-per-row` form can write the row although it no longer matches |
+| `REPEATABLE READ` | Not seen: the statement acts as if it had run first | SQLSTATE `40001` |
+| `SERIALIZABLE` | The statement acts as if it had run first, or fails with `40001` when no order of the two transactions explains both | SQLSTATE `40001` |
 
-To avoid both, use one of these:
+After a `40001`, from a statement or from the `COMMIT`, run the whole transaction again. Rows given by `RETURNING` before a failed `COMMIT` were not written.
 
-- `SERIALIZABLE`, running the whole transaction again when a statement or the `COMMIT` fails with SQLSTATE `40001`. Rows given by `RETURNING` before a failed `COMMIT` were not written.
-- `LOCK TABLE … IN SHARE ROW EXCLUSIVE MODE` as the first statement of the transaction, on the table that holds the hierarchy, which may not be the table written.
+To act on the latest hierarchy and keep it unchanged until the transaction ends, run `LOCK TABLE … IN SHARE ROW EXCLUSIVE MODE` as the first statement of the transaction, on the table that holds the hierarchy, which may not be the table written.
 
 ---
 
