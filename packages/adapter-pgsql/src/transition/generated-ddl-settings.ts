@@ -43,18 +43,43 @@ export async function readPgGeneratedDdlSettings(
 export async function applyPgGeneratedDdlSettings(
 	executor: TransitionJournalQueryable,
 	settings: PgGeneratedDdlSettings,
+	conformingStrings?: 'on' | 'off',
 ): Promise<void> {
-	await executor.query(
-		"SELECT pg_catalog.set_config('TimeZone', $1, true), pg_catalog.set_config('DateStyle', $2, true), pg_catalog.set_config('IntervalStyle', $3, true), pg_catalog.set_config('search_path', $4, true)",
-		GENERATED_DDL_SETTINGS.map((name) => settings[name]),
-	);
+	const sql =
+		"SELECT pg_catalog.set_config('TimeZone', $1, true), pg_catalog.set_config('DateStyle', $2, true), pg_catalog.set_config('IntervalStyle', $3, true), pg_catalog.set_config('search_path', $4, true)";
+	const values = GENERATED_DDL_SETTINGS.map((name) => settings[name]);
+	if (conformingStrings === undefined) await executor.query(sql, values);
+	else
+		await executor.query(
+			`${sql}, pg_catalog.set_config('standard_conforming_strings', $5, true)`,
+			[...values, conformingStrings],
+		);
 }
 
-/** Run one scratch statement; under an event trigger, put the DDL settings back after it. */
-export type PgScratchDdlRunner = (
-	executor: TransitionJournalQueryable,
-	sql: string,
-) => Promise<void>;
+/** What one transaction finds before its first scratch statement. */
+export interface PgScratchFacts {
+	/** Whether the role may create temporary tables. */
+	readonly mayCreateTemp: boolean;
+	readonly standardConformingStrings: boolean;
+	readonly searchPath: string;
+	/** The DDL settings, when an enabled event trigger can change them. */
+	readonly settings: PgGeneratedDdlSettings | undefined;
+}
+
+/**
+ * Run one scratch statement. Under an event trigger, put back after it the DDL
+ * settings and `standard_conforming_strings`, which decides how PostgreSQL
+ * writes a backslash: to `on` when the caller has set it so, else as found.
+ */
+export interface PgScratchDdlRunner {
+	(
+		executor: TransitionJournalQueryable,
+		sql: string,
+		conformingStrings?: 'on',
+	): Promise<void>;
+	/** Read, once, what the transaction finds. */
+	facts(executor: TransitionJournalQueryable): Promise<PgScratchFacts>;
+}
 
 /**
  * A runner for the scratch DDL of one transaction. An enabled DDL event trigger
@@ -63,24 +88,46 @@ export type PgScratchDdlRunner = (
  * are put back after each statement, for the open transaction only.
  */
 export function pgScratchDdlRunner(): PgScratchDdlRunner {
-	let settings: Promise<PgGeneratedDdlSettings | undefined> | undefined;
-	return async (executor, sql) => {
-		settings ??= readSettingsUnderEventTrigger(executor);
-		const found = await settings;
-		await executor.query(sql);
-		if (found !== undefined) await applyPgGeneratedDdlSettings(executor, found);
+	let found: Promise<PgScratchFacts> | undefined;
+	const facts = (executor: TransitionJournalQueryable) => {
+		found ??= readScratchFacts(executor);
+		return found;
 	};
+	return Object.assign(
+		async (
+			executor: TransitionJournalQueryable,
+			sql: string,
+			conformingStrings?: 'on',
+		) => {
+			const { settings, standardConformingStrings } = await facts(executor);
+			await executor.query(sql);
+			if (settings !== undefined)
+				await applyPgGeneratedDdlSettings(
+					executor,
+					settings,
+					conformingStrings ?? (standardConformingStrings ? 'on' : 'off'),
+				);
+		},
+		{ facts },
+	);
 }
 
-async function readSettingsUnderEventTrigger(
+async function readScratchFacts(
 	executor: TransitionJournalQueryable,
-): Promise<PgGeneratedDdlSettings | undefined> {
+): Promise<PgScratchFacts> {
 	const row = (
 		await executor.query(
-			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger",
+			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger, pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP') AS may_create_temp, pg_catalog.current_setting('standard_conforming_strings') AS standard_conforming_strings, pg_catalog.current_setting('search_path') AS search_path",
 		)
 	).rows[0];
-	return row?.has_event_trigger === true
-		? readPgGeneratedDdlSettings(executor)
-		: undefined;
+	return {
+		mayCreateTemp:
+			row?.may_create_temp === true && typeof row.search_path === 'string',
+		standardConformingStrings: row?.standard_conforming_strings === 'on',
+		searchPath: typeof row?.search_path === 'string' ? row.search_path : '',
+		settings:
+			row?.has_event_trigger === true
+				? await readPgGeneratedDdlSettings(executor)
+				: undefined,
+	};
 }

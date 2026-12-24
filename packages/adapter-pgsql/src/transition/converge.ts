@@ -37,6 +37,7 @@ import {
 	modelForDeclaredAdoption,
 	type PgAdoptionCatalogRead,
 	pgsqlSurfaceKey,
+	planPgDeclaredAdoptionSchema,
 	resolvePgsqlDeclaredIndexName,
 } from '../ddl/live-diff.js';
 import {
@@ -1010,9 +1011,15 @@ async function compareConvergeMaskedSchema(input: {
 	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
 	readonly catalogRead?: PgAdoptionCatalogRead;
+	/** Set for the plan of the whole model only: nothing else is grouped. */
+	readonly planning?: true;
 }) {
+	const compare =
+		input.planning === true
+			? planPgDeclaredAdoptionSchema
+			: comparePgDeclaredAdoptionSchema;
 	try {
-		return await comparePgDeclaredAdoptionSchema({
+		return await compare({
 			executor: input.executor,
 			model: input.model ?? input.physical.model,
 			schema: input.physical.schema,
@@ -2957,6 +2964,7 @@ export async function convergePgPhysical(
 			tolerateAdoptedLookups: toleratedLookups,
 			withdrawnIndexNames: withdrawnIndexes,
 			catalogRead: plannedCatalogRead,
+			planning: true,
 			...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
 		});
 		const diff = compared;

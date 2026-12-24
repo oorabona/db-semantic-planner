@@ -223,6 +223,7 @@ import {
 } from './declared-name-resolver.js';
 import { deparseQuoted } from './deparse.js';
 import { describeArrayInput } from './describe-array-input.js';
+import { registerPgGroupedTextSender } from './grouped-text.js';
 import { type CompilerContext, createCompilerState } from './handlers/types.js';
 import {
 	includedValueShapes,
@@ -858,6 +859,8 @@ type StatementExecutionOptions = {
 	readonly protectBorrowedClientTransaction?: boolean;
 	/** Set only by execute()/executeWithMeta() for compiled parameterized SQL. */
 	readonly prepareEligible?: boolean;
+	/** Set only for dbsp's own grouped scratch text: several results are expected. */
+	readonly severalCommands?: boolean;
 	readonly positional?: boolean;
 	/** Ask for text results whatever the binary setting of the client. */
 	readonly textResults?: true;
@@ -2152,6 +2155,21 @@ function resolvePgAdvisoryLockKey(
 	throw new PgAdvisoryLockOptionsError(
 		'PostgreSQL advisory lock key must be a bigint or { classId, objId }; strings are not accepted and dbsp does not hash lock keys.',
 	);
+}
+
+/** Whether `target` is already among the causes of `error`. */
+function hasErrorCause(error: unknown, target: unknown): boolean {
+	const seen = new Set<unknown>();
+	const pending: unknown[] = [error];
+	while (pending.length > 0) {
+		const item = pending.pop();
+		if (item === target) return true;
+		if (typeof item !== 'object' || item === null || seen.has(item)) continue;
+		seen.add(item);
+		pending.push((item as { readonly cause?: unknown }).cause);
+		if (item instanceof AggregateError) pending.push(...item.errors);
+	}
+	return false;
 }
 
 function isRawSqlTransactionControlError(error: unknown): boolean {
@@ -7902,7 +7920,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		scopeState: DbspScopeState,
 		rollbackOnlyScope = false,
 	): PgAdapter<DB> {
-		return createPgsqlAdapterFromConstructionOptions<DB>(
+		const scoped = createPgsqlAdapterFromConstructionOptions<DB>(
 			client,
 			this.cloneOptions({
 				borrowedClient: true,
@@ -7913,6 +7931,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				dbspScopeState: scopeState,
 			}),
 		);
+		if (rollbackOnlyScope)
+			registerPgGroupedTextSender(scoped, async (sql) => {
+				await scoped.executeQueryProtectingOpenTransaction(sql, undefined, {
+					severalCommands: true,
+				});
+			});
+		return scoped;
 	}
 
 	private createPinnedConnectionAdapter(
@@ -9192,7 +9217,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const poison = scopeState?.poisoned;
 		if (poison === undefined || poison.error === error) return error;
 		if (poison.origin === 'cleanup') {
-			if (error instanceof Error && !Object.hasOwn(error, 'cause')) {
+			if (
+				error instanceof Error &&
+				!Object.hasOwn(error, 'cause') &&
+				!hasErrorCause(poison.error, error)
+			) {
 				Object.defineProperty(error, 'cause', {
 					value: poison.error,
 					configurable: true,
@@ -9203,10 +9232,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		if (!isRawSqlTransactionControlError(poison.error)) {
 			return error;
 		}
-		Object.defineProperty(poison.error, 'cause', {
-			value: error,
-			configurable: true,
-		});
+		// The caller may have wrapped this very error: a loop would never end.
+		if (!hasErrorCause(error, poison.error))
+			Object.defineProperty(poison.error, 'cause', {
+				value: error,
+				configurable: true,
+			});
 		return poison.error;
 	}
 
@@ -9632,11 +9663,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					rawResult,
 					allowedScopeToken,
 				);
-				this.assertNoMultiCommandRawCall(
-					executor,
-					rawResult,
-					allowedScopeToken,
-				);
+				if (options.severalCommands !== true)
+					this.assertNoMultiCommandRawCall(
+						executor,
+						rawResult,
+						allowedScopeToken,
+					);
 			}
 			result = lastQueryResult(rawResult);
 		} catch (error) {

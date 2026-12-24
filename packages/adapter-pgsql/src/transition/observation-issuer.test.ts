@@ -1107,7 +1107,7 @@ describe('PostgreSQL transition observation issuer', () => {
 		expect(queries[firstSavepoint + 1]).toBe('BEGIN');
 		expect(queries[firstSavepoint + 2]).toMatch(/^SAVEPOINT /u);
 		expect(queries[firstSavepoint + 3]).toBe(
-			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger",
+			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger, pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP') AS may_create_temp, pg_catalog.current_setting('standard_conforming_strings') AS standard_conforming_strings, pg_catalog.current_setting('search_path') AS search_path",
 		);
 		expect(queries[firstSavepoint + 4]).toMatch(/^CREATE TEMP TABLE /u);
 		expect(queries).toContain('ROLLBACK');
