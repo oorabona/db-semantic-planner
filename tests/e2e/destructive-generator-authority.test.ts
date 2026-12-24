@@ -2424,7 +2424,11 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			]);
 		});
 
-		async function replay(planA: { runId?: string; planDigest?: string }) {
+		/** Applies the stored plan of a run that asked for confirmation. */
+		async function replay(planA: {
+			readonly runId: string | null;
+			readonly planDigest: string | null;
+		}) {
 			return runApply(
 				planA.runId!,
 				{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
