@@ -8,6 +8,7 @@ import {
 	ExpressionRef,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	inSubquery,
@@ -19,7 +20,6 @@ import {
 	outerRef,
 	param,
 	plan,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -78,14 +78,14 @@ it.each([
 	],
 	[
 		exists('authored'),
-		"exists('authored'): no relation 'authored' is declared on table 'posts'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+		"exists('authored'): no relation 'authored' is declared on table 'posts'. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 	],
 	[
 		isNull('author.deletedAt'),
-		"exists('author'): no relation 'author' is declared on table 'posts'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+		"exists('author'): no relation 'author' is declared on table 'posts'. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 	],
 	[
-		rawExists(new SubqueryExpression({ type: 'select', from: 'posts' })),
+		existsSubquery(new SubqueryExpression({ type: 'select', from: 'posts' })),
 		"forbidden condition kind 'subquery'",
 	],
 	[
@@ -104,7 +104,7 @@ it.each([
 		'every',
 		'none',
 		'relationFilter',
-		'rawNotExists',
+		'notExistsSubquery',
 		'subquery',
 		'expression',
 	].map((kind): [unknown, string] => [

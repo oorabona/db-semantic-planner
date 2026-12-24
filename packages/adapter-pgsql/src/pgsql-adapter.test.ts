@@ -14,6 +14,7 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	inArray,
 	inSubquery,
@@ -25,7 +26,6 @@ import {
 	or,
 	type PlanReport,
 	param,
-	rawExists,
 	ref,
 	relationColumn,
 	resetLogger,
@@ -1385,7 +1385,9 @@ describe('owned compiled reads', () => {
 				'SELECT posts.* FROM posts WHERE posts.id = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_1 WHERE posts_subq_0.backup_author_id = authors_exists_1.id AND authors_exists_1.name = $1) LIMIT 1)',
 			],
 			[
-				rawExists(liveRight.select('posts').where(eq('author.name', 'Alice'))),
+				existsSubquery(
+					liveRight.select('posts').where(eq('author.name', 'Alice')),
+				),
 				'SELECT posts.* FROM posts WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_0 WHERE posts_sq.backup_author_id = authors_exists_0.id AND authors_exists_0.name = $1))',
 			],
 		] as const) {
@@ -3278,7 +3280,9 @@ describe('PgAdapter', () => {
 			const adapter = createPgAdapter(pool, { model: mutationTestModel });
 
 			const intent = {
+				type: 'update',
 				table: 'users',
+				allowAll: true,
 				set: { name: 'Bob' },
 			} as any;
 
@@ -3293,7 +3297,9 @@ describe('PgAdapter', () => {
 			const adapter = createPgAdapter(pool, { model: mutationTestModel });
 
 			const intent = {
+				type: 'delete',
 				table: 'users',
+				allowAll: true,
 			} as any;
 
 			const compiled = adapter.compileDelete(intent);
@@ -3351,7 +3357,9 @@ describe('PgAdapter', () => {
 			const adapter = createPgAdapter(pool, { model });
 
 			const intent = {
+				type: 'update',
 				table: 'priceTiers',
+				allowAll: true,
 				set: { name: 'Updated Tier', quantityRange: '[10,100)' },
 			} as any;
 

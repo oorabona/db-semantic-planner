@@ -120,15 +120,54 @@ When you supply a checked-out client to an API that accepts one, you own its lif
 The adapter leaves that client with you. Event triggers may have changed its session,
 so check or clean up that state before reusing the client.
 
-## Appending a journal intent
+## Appending journal events
 
 After persisting the run and its plan, call `openPgTransitionJournalRun(executor, runId)`
 from `@dbsp/adapter-pgsql`, then pass the handle to `appendIntentJournal`. The handle
-uses the opening executor. If you checked out a client, append before releasing it.
+uses the opening executor. If you checked out a client, wait for each append to finish
+before releasing it.
 
 The bound plan must be visible in the writing statement's PostgreSQL snapshot.
 A Repeatable Read transaction can use an earlier snapshot. Concurrent manual edits
 to dbsp-owned plan rows are outside this contract.
+
+A completion or an observation is appended by the runtime of its operation, such as
+`createManualSqlOperationRuntime()`. `client` is the `TransitionExecutionClient` that `apply` hands
+to the runtime, not a client of your pool. Give the metadata of the run, as `readTransitionJournal`
+returns them:
+
+- `writeCompletionJournal(client, operation, record, run)`
+- `writeObservedJournal(client, journal)`, with the run in `journal.intent.run`
+
+The write is then refused when the stored metadata differ, or when the plan is no longer bound to
+the run. The stored start time is compared to the millisecond with the one you give, then to the
+microsecond with the one read when the append opened the run. A replacement that passes this
+comparison is not told apart from your run.
+
+Without the run, the event is appended by run ID alone. The write requires that the run holding this
+ID has a plan and an earlier event visible to the writing statement. It does not prove that this run
+is the one you executed: if that one was rolled back and another run with the same ID already has an
+event, yours is written on the other run. Pass the run to add the comparison above.
+
+To authorize a run, open it, read what you approve, then call
+`appendTransitionAuthorization(handle, record)` with that same handle. Opening the run again means
+approving it again. The authorization is refused when the stored metadata differ from those opened, when the plan is no longer bound to the
+run, or when the writing statement sees an event of the run. The start time is compared to the
+microsecond here. The statement does not see an event that a row policy hides, or one committed
+after its snapshot: a write waiting for another transaction can miss the event that transaction
+commits, and so can a Repeatable Read transaction. `applyPgTransitionRun` locks the run before it
+reads.
+
+A role that appends needs `USAGE` on the schema `dbsp_meta` and these privileges:
+
+| Table | By run ID alone | With the run, and for an intent | Authorization |
+|---|---|---|---|
+| `dbsp_transition_run` | `SELECT` and `UPDATE` on `run_id` | also `SELECT` on `plan_digest`, `target_context_digest`, `database_id`, `core_version`, `replayability`, `started_at` | as with the run |
+| `dbsp_transition_run_plan` | `SELECT` on `run_id` | also `SELECT` on `bound_run_id` | as with the run |
+| `dbsp_transition_journal` | `INSERT`, `SELECT` on `run_id` and `seq` | the same | `SELECT` on `run_id` |
+| `dbsp_transition_authorization` | none | none | `INSERT`, `SELECT` on `run_id` and `seq` |
+
+`UPDATE` is what PostgreSQL asks for to lock the row of the run; the append does not change it.
 
 ## What converge applies
 

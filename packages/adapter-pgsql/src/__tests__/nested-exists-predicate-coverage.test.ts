@@ -1,8 +1,8 @@
 /**
  * Tests for nested-exists predicate coverage — every WhereIntent kind that
  * can appear inside an exists() where clause must survive enrichment and
- * appear in the emitted SQL.  Before the fix, several kinds (rawExists,
- * rawNotExists, subquery/scalar, jsonContains, jsonExists, any) fell through
+ * appear in the emitted SQL.  Before the fix, several kinds (existsSubquery,
+ * notExistsSubquery, subquery/scalar, jsonContains, jsonExists, any) fell through
  * to `default: return []` in convertWhereToDecisions, silently dropping the
  * predicate and broadening the filter.
  *
@@ -15,22 +15,22 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	gt,
 	inArray,
+	notExistsSubquery,
 	or,
 	POSTGRESQL_CAPABILITIES,
 	plan,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
 } from '@dbsp/core';
-import { rawNotExists } from '@dbsp/core/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
 // ---------------------------------------------------------------------------
-// Schema: users → posts (hasMany), plus auditLog (standalone, for rawExists)
+// Schema: users → posts (hasMany), plus auditLog (standalone, for existsSubquery)
 // ---------------------------------------------------------------------------
 const testSchema = schema({
 	users: {
@@ -69,17 +69,17 @@ function ws(sql: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// rawExists nested inside exists() — primary defect case
+// existsSubquery nested inside exists() — primary defect case
 // ---------------------------------------------------------------------------
 
-describe('nested rawExists inside exists() where clause — NOT silently dropped', () => {
-	it('exists(posts, { where: rawExists(auditLog) }) — emits BOTH EXISTS subqueries', () => {
+describe('nested existsSubquery inside exists() where clause — NOT silently dropped', () => {
+	it('exists(posts, { where: existsSubquery(auditLog) }) — emits BOTH EXISTS subqueries', () => {
 		const orm = buildOrm();
 		const { sql } = (orm as any)
 			.select('users')
 			.where(
 				exists('posts', {
-					where: rawExists(
+					where: existsSubquery(
 						new SubqueryExpression({ type: 'select', from: 'auditLog' }),
 					),
 				}),
@@ -95,7 +95,7 @@ describe('nested rawExists inside exists() where clause — NOT silently dropped
 		expect(normalized).toMatch(/auditLog|audit_log/i);
 	});
 
-	it('exists(posts, { where: and(eq(published,true), rawExists(auditLog)) }) — both predicates present', () => {
+	it('exists(posts, { where: and(eq(published,true), existsSubquery(auditLog)) }) — both predicates present', () => {
 		const orm = buildOrm();
 		const { sql, params } = (orm as any)
 			.select('users')
@@ -103,7 +103,7 @@ describe('nested rawExists inside exists() where clause — NOT silently dropped
 				exists('posts', {
 					where: and(
 						eq('published', true),
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({ type: 'select', from: 'auditLog' }),
 						),
 					),
@@ -112,7 +112,7 @@ describe('nested rawExists inside exists() where clause — NOT silently dropped
 			.dump();
 		const normalized = ws(sql);
 
-		// Two EXISTS: outer posts (with WHERE) + inner auditLog rawExists.
+		// Two EXISTS: outer posts (with WHERE) + inner auditLog existsSubquery.
 		const existsCount = (normalized.match(/\bEXISTS\b/g) ?? []).length;
 		expect(existsCount, `Expected 2 EXISTS, got: ${normalized}`).toBe(2);
 
@@ -124,13 +124,13 @@ describe('nested rawExists inside exists() where clause — NOT silently dropped
 		expect(normalized).toMatch(/auditLog|audit_log/i);
 	});
 
-	it('exists(posts, { where: rawNotExists(auditLog) }) — rawNotExists NOT dropped', () => {
+	it('exists(posts, { where: notExistsSubquery(auditLog) }) — notExistsSubquery NOT dropped', () => {
 		const orm = buildOrm();
 		const { sql } = (orm as any)
 			.select('users')
 			.where(
 				exists('posts', {
-					where: rawNotExists(
+					where: notExistsSubquery(
 						new SubqueryExpression({ type: 'select', from: 'auditLog' }),
 					),
 				}),
@@ -145,11 +145,11 @@ describe('nested rawExists inside exists() where clause — NOT silently dropped
 });
 
 // ---------------------------------------------------------------------------
-// rawExists modifier guard still fires when nested
+// existsSubquery modifier guard still fires when nested
 // ---------------------------------------------------------------------------
 
-describe('nested rawExists modifier guard still applies', () => {
-	it('exists(posts, { where: rawExists(subquery.limit(0)) }) — guard fires for nested rawExists', () => {
+describe('nested existsSubquery modifier guard still applies', () => {
+	it('exists(posts, { where: existsSubquery(subquery.limit(0)) }) — guard fires for nested existsSubquery', () => {
 		const orm = buildOrm();
 		// SubqueryBuilder has no .limit(); pass the QueryIntent as a SubqueryExpression.
 		const limitedSubquery = new SubqueryExpression({
@@ -163,14 +163,14 @@ describe('nested rawExists modifier guard still applies', () => {
 				.select('users')
 				.where(
 					exists('posts', {
-						where: rawExists(limitedSubquery as any),
+						where: existsSubquery(limitedSubquery as any),
 					}),
 				)
 				.dump();
 		}).toThrow(/LIMIT.*not supported|not supported.*LIMIT/i);
 	});
 
-	it('exists(posts, { where: rawExists(subquery.groupBy(...)) }) — guard fires for GROUP BY', () => {
+	it('exists(posts, { where: existsSubquery(subquery.groupBy(...)) }) — guard fires for GROUP BY', () => {
 		const orm = buildOrm();
 		const groupedSubquery = new SubqueryExpression({
 			type: 'select' as const,
@@ -183,7 +183,7 @@ describe('nested rawExists modifier guard still applies', () => {
 				.select('users')
 				.where(
 					exists('posts', {
-						where: rawExists(groupedSubquery as any),
+						where: existsSubquery(groupedSubquery as any),
 					}),
 				)
 				.dump();
@@ -294,7 +294,7 @@ describe('regression: comparison, and, or, not, nested-exists still work', () =>
 		expect(params).toContain('x');
 	});
 
-	it('exists(posts, { where: exists(auditLog-via-rawExists) }) — nested exists still works', () => {
+	it('exists(posts, { where: exists(auditLog-via-existsSubquery) }) — nested exists still works', () => {
 		const orm = buildOrm();
 		const { sql } = (orm as any)
 			.select('users')

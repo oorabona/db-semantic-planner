@@ -17,6 +17,7 @@ import {
 	type ResolvedParameter,
 	type ResolvedProjection,
 	type ResolvedRange,
+	type ResolvedRelationPredicate,
 	type ResolvedRhs,
 	type ResolvedSubqueryBody,
 	type WhereIntent,
@@ -54,6 +55,7 @@ import {
 } from './dx/symbols.js';
 import { containsOriginRefs } from './path-ref-scan.js';
 import { planNestedSelect } from './planner.js';
+import { recursionForm, testsNothing } from './recursive-predicates.js';
 import {
 	getRelationalReadPolicy,
 	registerOuterOperandModel,
@@ -824,13 +826,15 @@ export function resolveConditionContext(
 		kind: string,
 	) => {
 		const model = modelFor(source);
+		const subqueryHelper =
+			kind === 'notExists' ? 'notExistsSubquery' : 'existsSubquery';
 		if (segments.length > 10)
 			throw new Error(
 				`Dotted relation path exceeds the maximum depth of 10 hops: "${segments.join('.')}…".`,
 			);
 		if (!model)
 			throw new Error(
-				`${kind}('${segments.join('.')}'): cannot resolve relation '${segments.join('.')}' — no model configured. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`,
+				`${kind}('${segments.join('.')}'): cannot resolve relation '${segments.join('.')}' — no model configured. Use ${subqueryHelper}(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`,
 			);
 		let table = source.table;
 		const names: string[] = [];
@@ -847,9 +851,9 @@ export function resolveConditionContext(
 				throw new Error(
 					kind === 'relationFilter'
 						? segments.length === 1
-							? `relationFilter('${segment}'): no relation '${segment}' declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
-							: `relationFilter(${JSON.stringify(segments)}): no relation '${segment}' declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
-						: `${kind}('${segments.join('.')}'): no relation '${segment}' is declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`,
+							? `relationFilter('${segment}'): no relation '${segment}' declared on table '${table}'. Use existsSubquery(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
+							: `relationFilter(${JSON.stringify(segments)}): no relation '${segment}' declared on table '${table}'. Use existsSubquery(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
+						: `${kind}('${segments.join('.')}'): no relation '${segment}' is declared on table '${table}'. Use ${subqueryHelper}(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`,
 				);
 			if (rel.type === 'belongsToMany')
 				throw new NotYetSupportedError(
@@ -948,7 +952,7 @@ export function resolveConditionContext(
 			assertNoUnsupportedSubqueryModifiers(
 				query,
 				use === 'exists'
-					? 'rawExists'
+					? 'existsSubquery'
 					: use === 'in'
 						? 'IN'
 						: subqueryRefusal
@@ -1126,6 +1130,49 @@ export function resolveConditionContext(
 			{ use: U }
 		>;
 	}
+	/** The direction of the recursive role a hop of a path reads, if it reads one. */
+	const recursiveDirection = (
+		path: ResolvedRelationPredicate['path'],
+		index: number,
+	): 'up' | 'down' | undefined => {
+		const hop = path.hops[index]!;
+		return hop.fromTable === hop.toTable
+			? path.relations[hop.segmentIndex]?.recursive?.direction
+			: undefined;
+	};
+	const taken = (alias: string): boolean =>
+		allocator.hasReserved(alias) || mode?.classifySource?.(alias) === 'local';
+	/** The name of a query or alias a walk opens: never a source in scope. */
+	const freeName = (base: string, ending: string): string => {
+		let alias = generated(base, ending);
+		for (let suffix = 1; taken(alias); suffix++)
+			alias = generated(base, `${ending}_${suffix}`);
+		return alias;
+	};
+	const walkRange = (reached: ResolvedRange, scope: string): ResolvedRange => {
+		const walk = allocator.allocate(
+			reached.table,
+			freeName(reached.alias, '_walk'),
+			scope,
+			'local',
+		);
+		allocator.reserve(walk.alias);
+		return walk;
+	};
+	const stepRead = (
+		reached: ResolvedRange,
+		scope: string,
+		model: ModelIR | undefined,
+	): { range: ResolvedRange; defaultFilter?: ResolvedCondition } => {
+		const range = allocator.allocate(
+			reached.table,
+			freeName(reached.alias, '_step'),
+			scope,
+		);
+		allocator.reserve(range.alias);
+		const defaultFilter = resolveScanDefaultFilter(activeFilters, range, model);
+		return { range, ...(defaultFilter && { defaultFilter }) };
+	};
 	const relation = (
 		node: WhereIntent,
 		source: ResolvedRange,
@@ -1146,6 +1193,8 @@ export function resolveConditionContext(
 			throw new Error(
 				`${currentLabel()} ${node.kind}('${segments.join('.')}'): recursive relation predicates are not supported inside ${currentLabel()}.`,
 			);
+		// Taken before the inner condition resolves, so an outer role comes first.
+		const recursiveIndex = allocator.recursivePredicates.length;
 		const path = trusted
 			? {
 					ok: true as const,
@@ -1183,12 +1232,15 @@ export function resolveConditionContext(
 					: 'some';
 		const vacuous =
 			quantifier === 'every' &&
-			(!nested || (nested.kind === 'and' && nested.conditions.length === 0));
+			(!nested ||
+				(nested.kind === 'and' && nested.conditions.length === 0) ||
+				(testsNothing(nested) &&
+					path.hops.some((_, i) => recursiveDirection(path, i))));
 		const subqueryScope = `where-relation-${scopeIndex++}`;
 		let from = source;
 		const hopRanges = path.hops.map((hop) => {
 			let alias = generated(hop.toTable, `_exists_${aliasCount++}`);
-			while (allocator.hasReserved(alias))
+			while (taken(alias))
 				alias = generated(hop.toTable, `_exists_${aliasCount++}`);
 			const to = allocator.allocate(hop.toTable, alias, subqueryScope);
 			allocator.reserve(to.alias);
@@ -1198,10 +1250,7 @@ export function resolveConditionContext(
 			return result;
 		});
 		const target = from;
-		const includes: Extract<
-			ResolvedCondition,
-			{ kind: 'relation' }
-		>['joins'][number][] = [];
+		const includes: ResolvedRelationPredicate['joins'][number][] = [];
 		const includeQualifiers = new Map<string, ResolvedRange>();
 		if ('include' in node && node.include) {
 			for (const [name, options] of Object.entries(node.include)) {
@@ -1219,6 +1268,7 @@ export function resolveConditionContext(
 				);
 				allocator.reserve(range.alias);
 				includeQualifiers.set(name, range);
+				const direction = recursiveDirection(includePath, 0);
 				includes.push({
 					path: includePath,
 					source: includeSource,
@@ -1232,6 +1282,16 @@ export function resolveConditionContext(
 						);
 						return defaultFilter ? { defaultFilter } : {};
 					})(),
+					...(direction && {
+						recursion: {
+							direction,
+							form: 'recursive-per-row' as const,
+							reason:
+								'the condition joins its rows, so a recursive query runs from each row it is joined to',
+							walk: walkRange(range, subqueryScope),
+							step: stepRead(range, subqueryScope, model),
+						},
+					}),
 				});
 			}
 		}
@@ -1259,31 +1319,77 @@ export function resolveConditionContext(
 						hops: hopRanges.map((hop) => hop.to),
 						...(typeof token === 'object' && token !== null && { token }),
 					};
-		return inFrame(relationFrame, () => ({
+		const predicate =
+			vacuous || !(nested || dotted)
+				? undefined
+				: inFrame(relationFrame, () => {
+						const outer = [enclosingScope(ranges), ...enclosing];
+						return dotted
+							? visit(dotted.node, target, innerRanges, outer, dotted.field)
+							: visit(nested!, target, innerRanges, outer);
+					});
+		const resolved: ResolvedRelationPredicate = {
 			kind: 'relation',
 			path,
 			quantifier,
 			source,
-			hops: hopRanges,
+			hops: hopRanges.map((hop, index) => {
+				const direction = recursiveDirection(path, index);
+				if (!direction || vacuous) return hop;
+				const later = hopRanges.slice(index + 1);
+				const joined = later.length === 0 && includes.length > 0;
+				const { form, reason } = recursionForm(hop, {
+					later,
+					joins: includes,
+					predicate,
+				});
+				if (form === 'one-level')
+					return { ...hop, recursion: { direction, form, reason } };
+				const walk = walkRange(hop.to, subqueryScope);
+				if (form === 'recursive-set')
+					return {
+						...hop,
+						recursion: {
+							direction,
+							form,
+							reason,
+							walk,
+							step: stepRead(hop.to, subqueryScope, model),
+						},
+					};
+				const joinBase =
+					joined &&
+					allocator.allocate(
+						hop.to.table,
+						freeName(hop.to.alias, '_row'),
+						subqueryScope,
+						'local',
+					);
+				if (joinBase) allocator.reserve(joinBase.alias);
+				return {
+					...hop,
+					recursion: {
+						direction,
+						form,
+						reason,
+						walk,
+						...(joinBase && { joinBase }),
+					},
+				};
+			}),
 			target,
 			vacuous,
 			joins: includes,
-			...(!vacuous &&
-				(nested || dotted) && {
-					predicate: dotted
-						? visit(
-								dotted.node,
-								target,
-								innerRanges,
-								[enclosingScope(ranges), ...enclosing],
-								dotted.field,
-							)
-						: visit(nested!, target, innerRanges, [
-								enclosingScope(ranges),
-								...enclosing,
-							]),
-				}),
-		}));
+			...(predicate && { predicate }),
+		};
+		// A vacuous `every` is the constant true: it reads no role.
+		if (
+			!vacuous &&
+			(resolved.hops.some((hop) => hop.recursion) ||
+				resolved.joins.some((join) => join.recursion))
+		)
+			allocator.recursivePredicates.splice(recursiveIndex, 0, resolved);
+		return resolved;
 	};
 	/** HAVING's own level: not inside an aggregate FILTER or an absorbed body. */
 	const aliasActive = (ranges: readonly ResolvedRange[]): boolean =>
@@ -1848,10 +1954,10 @@ export function resolveConditionContext(
 				};
 			case 'jsonExists':
 				return { kind: 'jsonExists', left: left(), key: parameter(node.key) };
-			case 'rawExists':
-			case 'rawNotExists':
+			case 'existsSubquery':
+			case 'notExistsSubquery':
 				if (subqueryRefusal || mode?.include) {
-					assertNoUnsupportedSubqueryModifiers(node.subquery, 'rawExists');
+					assertNoUnsupportedSubqueryModifiers(node.subquery, 'existsSubquery');
 					if (containsOuterReference(node.subquery.where))
 						throw new NotYetSupportedError(
 							`a correlated ${node.kind}() body`,
@@ -1862,7 +1968,7 @@ export function resolveConditionContext(
 				return {
 					kind: 'subquery',
 					use: 'exists',
-					negated: node.kind === 'rawNotExists',
+					negated: node.kind === 'notExistsSubquery',
 					body: body(node.subquery, 'exists', ranges, enclosing),
 				};
 			case 'subquery':

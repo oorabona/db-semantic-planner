@@ -14,6 +14,7 @@ import {
 	caseWhen,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -22,7 +23,6 @@ import {
 	op,
 	outerRef,
 	param,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	some,
@@ -108,7 +108,6 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 	const d6 = createOrm({
 		schema: d6Db,
 		adapter: createPgCompileOnlyAdapter({ model: d6Db.model }),
-		suppressDxWarnings: true,
 	});
 	const posts = d6.tables.posts;
 	const q = () => d6.select('posts').columns(['id']);
@@ -639,7 +638,6 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 		const torm = createOrm({
 			schema: typed,
 			adapter: createPgCompileOnlyAdapter({ model: typed.model }),
-			suppressDxWarnings: true,
 		});
 		const sqlFor = (column: string) =>
 			out(
@@ -704,7 +702,6 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 		const form = createOrm({
 			schema: filtered,
 			adapter: createPgCompileOnlyAdapter({ model: filtered.model }),
-			suppressDxWarnings: true,
 		});
 		expect(out(form.select('posts').columns(['id']).dump())).toEqual([
 			"SELECT posts.id FROM posts WHERE posts.span && int4range(posts.score, $1, '[)')",
@@ -736,7 +733,6 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 	const d6 = createOrm({
 		schema: d6Db,
 		adapter: createPgCompileOnlyAdapter({ model: d6Db.model }),
-		suppressDxWarnings: true,
 	});
 	const posts = d6.tables.posts;
 	const q = () => d6.select('posts').columns(['id']);
@@ -947,7 +943,6 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 		const torm = createOrm({
 			schema: typed,
 			adapter: createPgCompileOnlyAdapter({ model: typed.model }),
-			suppressDxWarnings: true,
 		});
 		const compile = (column: string) => () =>
 			torm.select('t').columns(['id']).where(rangeOverlaps(column, RV)).dump();
@@ -1013,7 +1008,6 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 		const form = createOrm({
 			schema: filtered,
 			adapter: createPgCompileOnlyAdapter({ model: filtered.model }),
-			suppressDxWarnings: true,
 		});
 		const base = form.select('posts').columns(['id', 'score', 'span']);
 		const step = (bound: unknown) =>
@@ -1021,7 +1015,7 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 				.select('tree' as never)
 				.columns(['id', 'score', 'span'])
 				.where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'posts',
@@ -1076,7 +1070,6 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 		const torm = createOrm({
 			schema: typed,
 			adapter: createPgCompileOnlyAdapter({ model: typed.model }),
-			suppressDxWarnings: true,
 		});
 		const compile = (column: string) => () =>
 			torm.select('t').columns(['id']).where(rangeOverlaps(column, RV)).dump();
@@ -1102,7 +1095,6 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 		const norm = createOrm({
 			schema: nodesDb,
 			adapter: createPgCompileOnlyAdapter({ model: nodesDb.model }),
-			suppressDxWarnings: true,
 		});
 		const nodes = norm.tables.nodes;
 		const bound = caseWhen(eq(nodes.parent.score, 1), literal(1)).else(
@@ -1152,7 +1144,6 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 		const form = createOrm({
 			schema: filtered,
 			adapter: createPgCompileOnlyAdapter({ model: filtered.model }),
-			suppressDxWarnings: true,
 		});
 		const base = form.select('posts').columns(['id', 'score', 'span']);
 		const bound = { from: 'users', table: 'users', value: 1 };
@@ -1160,7 +1151,7 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 			.select('tree' as never)
 			.columns(['id', 'score', 'span'])
 			.where(
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'posts',

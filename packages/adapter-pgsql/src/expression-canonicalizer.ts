@@ -2468,7 +2468,7 @@ function reportConstraintCanonicalizationFailure(
 	if (onWarning) {
 		onWarning(warning);
 	} else {
-		emitWarning(`Warning: ${message}`, 'runtime');
+		emitWarning(`Warning: ${message}`);
 	}
 }
 
@@ -2496,7 +2496,7 @@ function reportColumnDefaultCanonicalizationFailure(
 	if (options?.onWarning) {
 		options.onWarning(warning);
 	} else {
-		emitWarning(`Warning: ${message}`, 'runtime');
+		emitWarning(`Warning: ${message}`);
 	}
 }
 
@@ -2532,7 +2532,7 @@ function reportUnavailableColumnDefault(
 	if (options?.onWarning) {
 		options.onWarning(warning);
 	} else {
-		emitWarning(`Warning: ${message}`, 'runtime');
+		emitWarning(`Warning: ${message}`);
 	}
 }
 
@@ -2566,7 +2566,7 @@ function reportIndexPredicateCanonicalizationFailure(
 	if (options?.onWarning) {
 		options.onWarning(warning);
 	} else {
-		emitWarning(`Warning: ${message}`, 'runtime');
+		emitWarning(`Warning: ${message}`);
 	}
 }
 

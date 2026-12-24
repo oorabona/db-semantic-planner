@@ -16,6 +16,7 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -26,7 +27,6 @@ import {
 	NotYetSupportedError,
 	param,
 	type QueryIntent,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -334,7 +334,6 @@ describe('SC-14b: a scalar body on a CTE is a nested select (#1040)', () => {
 		return createOrm({
 			schema: db,
 			adapter: createPgCompileOnlyAdapter({ model: db.model }),
-			suppressDxWarnings: true,
 		});
 	};
 	type Orm = ReturnType<typeof ormOf>;
@@ -900,17 +899,14 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 	const o = createOrm({
 		schema: plainDb,
 		adapter: createPgCompileOnlyAdapter({ model: plainDb.model }),
-		suppressDxWarnings: true,
 	});
 	const of = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter({ model: filteredDb.model }),
-		suppressDxWarnings: true,
 	});
 	const oc = createOrm({
 		schema: collisionDb,
 		adapter: createPgCompileOnlyAdapter({ model: collisionDb.model }),
-		suppressDxWarnings: true,
 	}).withSchema('t1');
 	type Out = { sql?: string; params?: readonly unknown[]; error?: string };
 	const result = (
@@ -1077,7 +1073,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 						oc.select('recent' as 'users').columns([
 							subquery('recent')
 								.where(
-									rawExists(
+									existsSubquery(
 										new SubqueryExpression({
 											type: 'select',
 											from: 'recent_1',
@@ -1168,7 +1164,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			},
 		],
 		[
-			'AC7 descendant-shadow rawExists (D2)',
+			'AC7 descendant-shadow existsSubquery (D2)',
 			() =>
 				of
 					.withCte('posts')
@@ -1178,7 +1174,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 							of
 								.select('posts')
 								.where(
-									rawExists(
+									existsSubquery(
 										new SubqueryExpression({ type: 'select', from: 'posts' }),
 									),
 								)
@@ -1217,7 +1213,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 				of
 					.withCte('posts')
 					.fromUnnest({ id: [1], score: [5] }, { id: 'int4', score: 'int4' })
-					.query(of.select('users').where(rawExists(of.select('posts')))),
+					.query(of.select('users').where(existsSubquery(of.select('posts')))),
 			{
 				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq)',
 				params: [[1], [5]],
@@ -1354,7 +1350,6 @@ describe('a query body CTE (#1190)', () => {
 				model: model.model,
 				...(dbCasing !== undefined && { dbCasing }),
 			}),
-			suppressDxWarnings: true,
 		});
 	const orm = ormOf(postsOnly);
 	const orm2 = ormOf(both);
@@ -1558,7 +1553,6 @@ describe('a query body CTE (#1190)', () => {
 		const o = createOrm({
 			schema: postsOnly,
 			adapter,
-			suppressDxWarnings: true,
 		});
 		const query = o
 			.withCte('raw')
@@ -1874,7 +1868,6 @@ describe('a query body CTE (#1190)', () => {
 				model: items.model,
 				dbCasing: 'snake_case',
 			}),
-			suppressDxWarnings: true,
 		});
 		const capture = new Error(
 			"Declared table 'postItems' emits as 'post_items', which is shadowed by bind or CTE 'post_items' in scope.",
@@ -1929,7 +1922,6 @@ describe('a query body CTE (#1190)', () => {
 		const foreign = createOrm({
 			schema: foreignSchema,
 			adapter: createPgCompileOnlyAdapter({ model: foreignSchema.model }),
-			suppressDxWarnings: true,
 		});
 		const reason = refusal(
 			'withCte',
@@ -1952,7 +1944,6 @@ describe('a query body CTE (#1190)', () => {
 		const sameModel = createOrm({
 			schema: postsOnly,
 			adapter: createPgCompileOnlyAdapter({ model: postsOnly.model }),
-			suppressDxWarnings: true,
 		});
 		const equalModel = ormOf(
 			schema(tables, undefined, {
@@ -2158,7 +2149,6 @@ describe('a chain ending with an insert (#1212)', () => {
 				model: model.model,
 				...(dbCasing !== undefined && { dbCasing }),
 			}),
-			suppressDxWarnings: true,
 		});
 	const orm = ormOf(plain);
 	const fOrm = ormOf(filtered);
@@ -2221,7 +2211,7 @@ describe('a chain ending with an insert (#1212)', () => {
 							.select('notes')
 							.columns(['id', 'title'])
 							.where(
-								rawExists(
+								existsSubquery(
 									new SubqueryExpression({ type: 'select', from: 'posts' }),
 								),
 							),
@@ -2760,7 +2750,7 @@ describe('a chain ending with an insert (#1212)', () => {
 						.onConflict(['id'])
 						.doUpdate(
 							{ score: 9 },
-							rawExists(
+							existsSubquery(
 								new SubqueryExpression({ type: 'select', from: 'recent' }),
 							),
 						),
@@ -2781,7 +2771,7 @@ describe('a chain ending with an insert (#1212)', () => {
 						.onConflict(['id'])
 						.doUpdate(
 							{ score: 9 },
-							rawExists(
+							existsSubquery(
 								new SubqueryExpression({ type: 'select', from: 'posts' }),
 							),
 						),
@@ -2822,7 +2812,7 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 		},
 	});
 	const adapter = createPgCompileOnlyAdapter();
-	const orm = createOrm({ schema: db, adapter, suppressDxWarnings: true });
+	const orm = createOrm({ schema: db, adapter });
 	const unnestA = () =>
 		orm
 			.withCte('a')

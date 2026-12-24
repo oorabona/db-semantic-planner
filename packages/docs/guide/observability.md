@@ -80,7 +80,7 @@ Common decision types:
 | Type | Description |
 |------|-------------|
 | `include-strategy` | Which SQL strategy was chosen for an `.include()` call |
-| `filter-strategy` | Relation predicates use `exists`, with no alternatives |
+| `filter-strategy` | `exists` for a relation predicate, with no alternatives; a condition on a recursive role adds one decision, `one-level`, `recursive-set` or `recursive-per-row` ([which query is written](./includes.md#which-query-is-written)). For an NQL query with bindings, the plan covers the final query, not the bindings |
 | `cte-extraction` | Whether a subquery was lifted into a CTE |
 | `join-type` | INNER vs LEFT JOIN for a relation |
 
@@ -208,6 +208,8 @@ The following reads from an ORM instance (`orm`, a transaction's `tx`, `withSche
 - fluent `union`, `unionAll`, `intersect`, `intersectAll`, `except`, `exceptAll` reads (`all()`, `first()`), and `withCte(...).query(...)` and `recursive(...)` reads (`all()` and its `execute()` alias);
 - NQL `all()`, `first()` and `run()`, for every read shape: a plain read, a read with bindings, a CTE read, a set operation;
 - in an NQL program, each read that executes as its own statement — a binding kept across a later mutation, and the final read — in statement order, inside the program's transaction (`inTransaction: true`); a binding inlined into a later statement does not run them on its own.
+
+`explain()` on a `select()` or `orm.from()` builder, a set operation or an NQL read runs `beforeQuery` with `resultType: 'all'`. `onError` receives the error of a `beforeQuery` hook that propagates, without `ctx.sql` because nothing is compiled yet. It also receives the error of the adapter when it asks for the plan, and `ctx.sql` is then the read: a `position` in PostgreSQL's error counts from the start of the `EXPLAIN` command, so it does not point into `ctx.sql`. `explain()` has no rows, so neither `observeAfterQuery` nor `afterQuery` runs. See [EXPLAIN for Optimization](/guide/production#explain-for-optimization).
 
 A terminal that delegates to `all()` or `first()` (`firstOrThrow()`, `byId()`, `byIds()`) runs what its delegate runs. `paginate()` runs one sequence for its data read and a second for its count; only the first with `withCount: false`, or when it counts a grouped or joined read through raw SQL. Raw SQL terminals from `orm.sql()`, `selectExpression(...).execute()` and a builder created by `createRawCteBuilder` without an ORM run no query hook. `orm.sql().dump()` exposes the original SQL and bound values without execution or a planner report.
 

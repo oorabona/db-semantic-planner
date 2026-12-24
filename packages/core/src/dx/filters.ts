@@ -39,16 +39,16 @@ import type {
 	WhereAnyIntent,
 	WhereComparisonIntent,
 	WhereExistsIntent,
+	WhereExistsSubqueryIntent,
 	WhereExpressionIntent,
 	WhereInIntent,
 	WhereIntent,
 	WhereLikeIntent,
 	WhereNotExistsIntent,
+	WhereNotExistsSubqueryIntent,
 	WhereNotIntent,
 	WhereNullIntent,
 	WhereOrIntent,
-	WhereRawExistsIntent,
-	WhereRawNotExistsIntent,
 	WhereRelationFilterIntent,
 } from '../intent-ast.js';
 import {
@@ -84,7 +84,7 @@ import {
 	type RelationRef,
 } from './table-ref.js';
 import { withCallbackScope } from './table-ref-factory.js';
-import type { AliasedExprColumn, ExpressionSpec } from './types.js';
+import type { AliasedExprColumn } from './types.js';
 
 // ============================================================================
 // Type-Safe Column Reference Support (DX-040)
@@ -358,7 +358,7 @@ export function inArray(
 }
 
 /**
- * A subquery argument of `inSubquery`, `rawExists` and `rawNotExists`
+ * A subquery argument of `inSubquery`, `existsSubquery` and `notExistsSubquery`
  * (ADR 0011): a select query builder (its body keeps the builder's filter
  * policy), a `subquery(table)` builder (its body inherits the enclosing
  * filters) or a `SubqueryExpression`.
@@ -563,15 +563,16 @@ export function not(condition: LogicalCondition): WhereNotIntent {
 /**
  * EXISTS subquery: filter by existence of related records.
  * Root SELECT WHERE resolves declared relation paths and keys at plan(); missing
- * relations/keys, many-to-many traversal and recursive predicates refuse there.
- * Unqualified nested fields bind to the target range.
+ * relations/keys, many-to-many traversal and the `recursive` option refuse there.
+ * Unqualified nested fields bind to the target range. An `ancestors` or
+ * `descendants` role reads every level of the hierarchy, whatever its `maxDepth`.
  *
  * @param relation - Relation name defined in schema
- * @param options - Optional nested filter on related records, with optional recursive options
+ * @param options - Optional nested filter on related records
  *
  * @example exists('posts') → EXISTS (SELECT 1 FROM posts WHERE ...)
  * @example exists('posts', { where: eq('published', true) })
- * @example // Recursive predicates currently refuse at plan(): exists('ancestors', { recursive: { direction: 'up', through: 'parent', maxDepth: 10 }, where: eq('name', 'Electronics') })
+ * @example exists('ancestors', { where: eq('name', 'Electronics') }) // at any level above
  */
 export function exists(
 	relation: string,
@@ -600,10 +601,10 @@ export function exists(
  * declared-relation requirements and refusals as exists().
  *
  * @param relation - Relation name defined in schema
- * @param options - Optional nested filter on related records, with optional recursive options
+ * @param options - Optional nested filter on related records
  *
  * @example notExists('comments') → NOT EXISTS (SELECT 1 FROM comments WHERE ...)
- * @example // Recursive predicates currently refuse at plan(): notExists('ancestors', { recursive: { direction: 'up', through: 'parent' }, where: eq('name', 'Obsolete') })
+ * @example notExists('ancestors', { where: eq('name', 'Obsolete') }) // at no level above
  */
 export function notExists(
 	relation: string,
@@ -630,8 +631,10 @@ export function notExists(
 }
 
 /**
- * EXISTS with an arbitrary subquery (not FK-resolved).
+ * EXISTS over a structured subquery that no declared relation resolves.
  *
+ * The body is a structured query, not raw SQL: it follows the same quoting and
+ * parameter rules as any other query.
  * Use when the subquery does not follow a declared schema relation.
  * Pass a projection-free `orm.select(...)` builder, `subquery(table)` builder or
  * `SubqueryExpression`. An `orm.select(...)` body keeps its own filter policy; a
@@ -649,19 +652,26 @@ export function notExists(
  * @example
  * // EXISTS (SELECT 1 FROM audit_log WHERE audit_log.entity_type = 'login')
  * // Uncorrelated: no reference to the outer row — inner filter is a plain value.
- * rawExists(orm.select('audit_log').where(eq('entityType', 'login')))
+ * existsSubquery(orm.select('audit_log').where(eq('entityType', 'login')))
  *
  * @example
  * // EXISTS with a full query builder — polymorphic table, no FK to source
- * rawExists(orm.select('sessions').where(and(eq('status', 'active'), gt('expiresAt', new Date()))))
+ * existsSubquery(orm.select('sessions').where(and(eq('status', 'active'), gt('expiresAt', new Date()))))
  */
-export function rawExists(sq: SubqueryArgument): WhereRawExistsIntent {
-	return { kind: 'rawExists', subquery: subqueryBody(sq, 'rawExists') };
+export function existsSubquery(
+	sq: SubqueryArgument,
+): WhereExistsSubqueryIntent {
+	return {
+		kind: 'existsSubquery',
+		subquery: subqueryBody(sq, 'existsSubquery'),
+	};
 }
 
 /**
- * NOT EXISTS with an arbitrary subquery (not FK-resolved).
+ * NOT EXISTS over a structured subquery that no declared relation resolves.
  *
+ * The body is a structured query, not raw SQL: it follows the same quoting and
+ * parameter rules as any other query.
  * Use when the subquery does not follow a declared schema relation.
  * Pass a projection-free `orm.select(...)` builder, `subquery(table)` builder or
  * `SubqueryExpression`. An `orm.select(...)` body keeps its own filter policy; a
@@ -679,16 +689,21 @@ export function rawExists(sq: SubqueryArgument): WhereRawExistsIntent {
  * @example
  * // NOT EXISTS (SELECT 1 FROM bans WHERE bans.reason = 'spam')
  * // Uncorrelated: inner filter is a plain value, no reference to the outer row.
- * rawNotExists(orm.select('bans').where(eq('reason', 'spam')))
+ * notExistsSubquery(orm.select('bans').where(eq('reason', 'spam')))
  *
  * @example
  * // Correlated body in query WHERE
- * orm.select('users').where(rawNotExists(
+ * orm.select('users').where(notExistsSubquery(
  *   orm.select('bans').where(eq('userId', outerRef('id')))
  * ))
  */
-export function rawNotExists(sq: SubqueryArgument): WhereRawNotExistsIntent {
-	return { kind: 'rawNotExists', subquery: subqueryBody(sq, 'rawNotExists') };
+export function notExistsSubquery(
+	sq: SubqueryArgument,
+): WhereNotExistsSubqueryIntent {
+	return {
+		kind: 'notExistsSubquery',
+		subquery: subqueryBody(sq, 'notExistsSubquery'),
+	};
 }
 
 // ============================================================================
@@ -918,10 +933,10 @@ export function some<Relation extends ToManyRelationRef>(
  *   ])
  * ```
  */
-export function coalesce(
+export function coalesce<const TAlias extends string>(
 	fields: readonly string[],
-	as: string,
-): ExpressionSpec {
+	as: TAlias,
+): AliasedExprColumn<TAlias> {
 	if (fields.length === 0) {
 		throw new Error('coalesce() requires at least one field');
 	}
@@ -939,7 +954,7 @@ export function coalesce(
 		},
 		EXPRESSION_BRAND,
 		true as const,
-	);
+	) as unknown as AliasedExprColumn<TAlias>;
 }
 
 /**
@@ -983,7 +998,10 @@ export function coalesce(
  * @see {@link https://owasp.org/www-community/attacks/SQL_Injection | OWASP SQL Injection}
  * @see {@link https://cheatsheetseries.owasp.org/cheatsheets/Query_Parameterization_Cheat_Sheet.html | OWASP Parameterization}
  */
-export function raw(sqlFragment: string, as: string): ExpressionSpec {
+export function raw<const TAlias extends string>(
+	sqlFragment: string,
+	as: TAlias,
+): AliasedExprColumn<TAlias> {
 	if (typeof as !== 'string' || as.trim().length === 0) {
 		throw new InvalidOperationError(
 			'raw',
@@ -998,7 +1016,7 @@ export function raw(sqlFragment: string, as: string): ExpressionSpec {
 		},
 		EXPRESSION_BRAND,
 		true as const,
-	);
+	) as unknown as AliasedExprColumn<TAlias>;
 }
 
 /**
@@ -1025,7 +1043,10 @@ export function raw(sqlFragment: string, as: string): ExpressionSpec {
  * ])
  * ```
  */
-export function col(column: string, alias: string): ExpressionSpec {
+export function col<const TAlias extends string>(
+	column: string,
+	alias: TAlias,
+): AliasedExprColumn<TAlias> {
 	// FIND-008: Validate column name and alias as SQL identifiers (same strictness as coalesce)
 	validateIdentifier(column, 'column');
 	validateIdentifier(alias, 'column');
@@ -1035,7 +1056,7 @@ export function col(column: string, alias: string): ExpressionSpec {
 		},
 		EXPRESSION_BRAND,
 		true as const,
-	);
+	) as unknown as AliasedExprColumn<TAlias>;
 }
 
 /**

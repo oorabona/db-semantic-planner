@@ -1,4 +1,4 @@
-import { ModelIRImpl } from '@dbsp/core';
+import { ModelIRImpl, resetLogger, setLogger } from '@dbsp/core';
 import type { ColumnIR, EnumIR, ModelIR, TableIR } from '@dbsp/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -706,18 +706,41 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 			throw tempError;
 		});
 		const onWarning = vi.fn();
+		const logged = vi.fn();
+		setLogger({ warn: logged });
 
 		const diff = await comparePgDatabaseSchema(adapter, desired, {
 			onWarning,
-		});
+		}).finally(resetLogger);
 
 		expect(mockCanonicalizeExpressionSurfaces).not.toHaveBeenCalled();
 		expect(onWarning).toHaveBeenCalledWith(
 			expect.stringContaining('Could not canonicalize one CHECK constraint'),
 		);
+		expect(logged).not.toHaveBeenCalled();
 		expect(diff.changes.map((change) => change.kind)).toEqual([
 			'drop_check_constraint',
 			'add_check_constraint',
+		]);
+	});
+
+	it('sends a fallback warning to the core logger without a callback', async () => {
+		const { desired, dbModel } = makeCheckFallbackModels();
+		const adapter = makeAdapter(dbModel, async () => {
+			throw tempTablePermissionDeniedError();
+		});
+		const warning = vi.fn();
+		setLogger({ warn: warning });
+		try {
+			await comparePgDatabaseSchema(adapter, desired);
+		} finally {
+			resetLogger();
+		}
+
+		expect(warning.mock.calls).toEqual([
+			[
+				'Warning: Could not canonicalize one CHECK constraint with PostgreSQL; falling back to best-effort raw string comparison. Inspect the warning table and constraint fields for its identity. Reason: permission denied to create temporary tables in database "dbsp_test"',
+			],
 		]);
 	});
 

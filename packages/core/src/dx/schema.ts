@@ -51,9 +51,13 @@ import {
 import { isWhereIntent } from './object-filter.js';
 import type {
 	DecimalColumnReadType,
+	InferRefInputFromSchema,
+	InferRefOptionsReadType,
 	InferRefReadTypeFromSchema,
-	InferRefSqlTypeFromSchema,
 	InferTables,
+	JsReadOr,
+	NullInputOf,
+	NullOf,
 } from './schema-tables-types.js';
 import { createTablesProxy } from './table-ref-factory.js';
 
@@ -542,38 +546,28 @@ type ExtractColumnType<C extends ColumnDef> = C extends SchemaColumnType
 		: never;
 
 /**
- * Checks if a ColumnDef is nullable.
- */
-type IsNullable<C extends ColumnDef> = C extends { readonly nullable: true }
-	? true
-	: false;
-
-/**
  * Infers the non-null TypeScript type for a single column definition.
  * Exact decimal columns read as text by default; bigint columns read as bigint.
  * Floating storage reads as number.
  */
-export type InferColumnNonNull<C extends ColumnDef> =
-	ExtractColumnType<C> extends 'bigint'
-		? C extends { readonly js: 'number' }
-			? number
-			: C extends { readonly js: 'bigint' }
-				? bigint
-				: C extends { readonly js: 'string' }
-					? string
-					: InferColumnType<ExtractColumnType<C>>
-		: ExtractColumnType<C> extends 'decimal'
-			? DecimalColumnReadType<C>
-			: InferColumnType<ExtractColumnType<C>>;
+export type InferColumnNonNull<C extends ColumnDef> = C extends unknown
+	? ColumnReadOfType<ExtractColumnType<C>, C>
+	: never;
+
+type ColumnReadOfType<Type extends SchemaColumnType, C> = Type extends 'bigint'
+	? JsReadOr<C, bigint>
+	: Type extends 'decimal'
+		? DecimalColumnReadType<C>
+		: InferColumnType<Type>;
 
 /**
  * Infers the TypeScript type for a single column definition.
  * Handles both short form ('string') and long form ({ type: 'string', nullable: true }).
+ * A conditional `type`, `js` or `nullable` contributes the type of each choice.
  */
 export type InferColumn<C extends ColumnDef> =
-	IsNullable<C> extends true
-		? InferColumnNonNull<C> | null
-		: InferColumnNonNull<C>;
+	| InferColumnNonNull<C>
+	| NullOf<C>;
 
 /**
  * Infers the FK column type from a RefDefinition.
@@ -596,29 +590,9 @@ export type InferColumn<C extends ColumnDef> =
  * authorId: ref('users')                        // Type: number | string
  * editorId: ref('users', { nullable: true })    // Type: number | string | null
  */
-type InferRefColumnNonNull<R extends RefDefinition> = R extends {
-	readonly options: { readonly js: 'number' };
-}
-	? number
-	: R extends { readonly options: { readonly js: 'bigint' } }
-		? bigint
-		: R extends { readonly options: { readonly js: 'string' } }
-			? string
-			: R extends {
-						readonly options: {
-							readonly type: infer T extends SchemaColumnType;
-						};
-					}
-				? T extends 'decimal'
-					? string
-					: InferColumnType<T>
-				: number | string;
-
-export type InferRefColumn<R extends RefDefinition> = R extends {
-	readonly options: { readonly nullable: true };
-}
-	? InferRefColumnNonNull<R> | null
-	: InferRefColumnNonNull<R>;
+export type InferRefColumn<R extends RefDefinition> =
+	| InferRefOptionsReadType<R['options']>
+	| NullOf<R['options']>;
 
 /**
  * Infers the row type for a single table definition.
@@ -660,27 +634,29 @@ export type InferDB<S extends SchemaDefinition> = {
 	};
 };
 
+type ColumnInputOfType<
+	Type extends SchemaColumnType,
+	C,
+> = Type extends 'decimal'
+	? C extends {
+			readonly dbType:
+				| 'real'
+				| 'float4'
+				| 'double precision'
+				| 'float8'
+				| 'float';
+		}
+		? number
+		: number | string
+	: ColumnReadOfType<Type, C> | (Type extends 'bigint' ? bigint : never);
+
 type InferColumnInput<C extends ColumnDef> =
-	ExtractColumnType<C> extends 'decimal'
-		?
-				| (C extends {
-						readonly dbType:
-							| 'real'
-							| 'float4'
-							| 'double precision'
-							| 'float8'
-							| 'float';
-				  }
-						? number
-						: number | string)
-				| (IsNullable<C> extends true ? null : never)
-		: InferColumn<C>;
+	| (C extends unknown ? ColumnInputOfType<ExtractColumnType<C>, C> : never)
+	| NullInputOf<C>;
 
 type InferRefColumnInput<S extends SchemaDefinition, R extends RefDefinition> =
-	| InferRefReadTypeFromSchema<S, R>
-	| (InferRefSqlTypeFromSchema<S, R> extends number | bigint
-			? InferRefSqlTypeFromSchema<S, R>
-			: never);
+	| InferRefInputFromSchema<S, R>
+	| NullInputOf<R['options']>;
 
 /** Values accepted for writes and predicates; exact numeric reads remain strings. */
 export type InferDBInput<S extends SchemaDefinition> = {

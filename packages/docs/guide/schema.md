@@ -254,7 +254,22 @@ parentId: ref('categories', {
 | `onUpdate` | Same options as `onDelete` |
 | `as` | Custom name for this relation direction |
 | `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
-| `roles` | Required for self-referential tables: `{ parent, children }` |
+| `roles` | Required for self-referential tables: `{ parent, children }`, plus optional names for `ancestors` and `descendants` |
+
+`nullable`, `js`, `type` and `references` may be chosen at run time. The row type then includes what each choice reads. A write accepts the values of every choice, because the types do not know which one runs. It accepts `null` only when every choice makes the column nullable, with two exceptions. The type of a JSON column always includes `null`. When the types know neither the column that `references` names nor a `type` or `js` option, the type is `unknown` and accepts anything. When the relation name depends on the choice, the types of `orm.tables` do not list the relation; at run time, `orm.tables` has it under the chosen name.
+
+```typescript
+import { ref, schema } from '@dbsp/core';
+
+function buildSchema(options?: { nullable: true; as: 'editor' }) {
+  return schema({
+    users: { id: 'integer', name: 'text' },
+    posts: { id: 'integer', reviewerId: ref('users', options) },
+  });
+}
+// Rows: posts.reviewerId is number | string | null.
+// Relation: 'editor' with the options, 'reviewer' without them.
+```
 
 The planner uses these relations to auto-resolve `.include()` calls and choose optimal join strategies.
 

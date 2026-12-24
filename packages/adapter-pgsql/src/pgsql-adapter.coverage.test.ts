@@ -22,12 +22,12 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
 	literal,
 	outerRef,
-	rawExists,
 	ref,
 	schema,
 } from '@dbsp/core';
@@ -759,7 +759,9 @@ describe('PgAdapter - Coverage Tests', () => {
 		it('compiles a basic UPDATE', () => {
 			const adapter = createPgCompileOnlyAdapter({ model: coverageModel });
 			const intent = {
+				type: 'update',
 				table: 'users',
+				allowAll: true,
 				set: { name: 'Updated' },
 			};
 			const result = adapter.compileUpdate(intent as any);
@@ -784,7 +786,9 @@ describe('PgAdapter - Coverage Tests', () => {
 		it('compiles UPDATE with RETURNING', () => {
 			const adapter = createPgCompileOnlyAdapter({ model: coverageModel });
 			const intent = {
+				type: 'update',
 				table: 'users',
+				allowAll: true,
 				set: { active: true },
 				returning: ['*'],
 			};
@@ -799,7 +803,9 @@ describe('PgAdapter - Coverage Tests', () => {
 				schemaName: 'tenant_upd',
 			});
 			const intent = {
+				type: 'update',
 				table: 'users',
+				allowAll: true,
 				set: { name: 'X' },
 			};
 			const result = adapter.compileUpdate(intent as any);
@@ -809,7 +815,9 @@ describe('PgAdapter - Coverage Tests', () => {
 		it('compiles UPDATE with schema from compile options', () => {
 			const adapter = createPgCompileOnlyAdapter({ model: coverageModel });
 			const intent = {
+				type: 'update',
 				table: 'users',
+				allowAll: true,
 				set: { name: 'X' },
 			};
 			const result = adapter.compileUpdate(intent as any, {
@@ -822,7 +830,7 @@ describe('PgAdapter - Coverage Tests', () => {
 	describe('compileDelete', () => {
 		it('compiles a basic DELETE', () => {
 			const adapter = createPgCompileOnlyAdapter({ model: coverageModel });
-			const intent = { table: 'users' };
+			const intent = { type: 'delete', table: 'users', allowAll: true };
 			const result = adapter.compileDelete(intent as any);
 			const sql = result.sql.toLowerCase();
 			expect(sql).toContain('delete');
@@ -858,14 +866,14 @@ describe('PgAdapter - Coverage Tests', () => {
 				model: coverageModel,
 				schemaName: 'tenant_del',
 			});
-			const intent = { table: 'users' };
+			const intent = { type: 'delete', table: 'users', allowAll: true };
 			const result = adapter.compileDelete(intent as any);
 			expect(result.sql).toContain('tenant_del');
 		});
 
 		it('compiles DELETE with schema from compile options', () => {
 			const adapter = createPgCompileOnlyAdapter({ model: coverageModel });
-			const intent = { table: 'users' };
+			const intent = { type: 'delete', table: 'users', allowAll: true };
 			const result = adapter.compileDelete(intent as any, {
 				schemaName: 'del_schema',
 			});
@@ -2320,7 +2328,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			} as any;
 
 			// Unissued relation reports refuse before attempting model resolution.
-			// Use rawExists(subquery(...)) for EXISTS over uncorrelated/undeclared targets.
+			// Use existsSubquery(subquery(...)) for EXISTS over uncorrelated/undeclared targets.
 			expect(() => adapter.compile(plan)).toThrow(
 				'Adapter compilation requires a report planned by this loaded copy of dbsp (plan(), the ORM or NQL); plan the query with this loaded copy',
 			);
@@ -2725,13 +2733,13 @@ describe('compile without a model', () => {
 				}),
 		],
 		[
-			'an update guarded by rawExists()',
+			'an update guarded by existsSubquery()',
 			() =>
 				noModel.compileUpdate({
 					type: 'update',
 					table: 'users',
 					set: { name: 'x' },
-					where: rawExists(
+					where: existsSubquery(
 						new SubqueryExpression({ type: 'select', from: 'posts' }),
 					),
 				}),
@@ -2753,7 +2761,6 @@ describe('compile without a model', () => {
 		const orm = createOrm({
 			schema: db,
 			adapter: noModel,
-			suppressDxWarnings: true,
 		});
 		it.each<[string, () => { sql: string }, string]>([
 			[

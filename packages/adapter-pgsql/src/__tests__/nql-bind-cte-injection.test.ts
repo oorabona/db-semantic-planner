@@ -2600,7 +2600,6 @@ describe('orm.nql plans a scalar body on a binding like a body on a table (#1040
 				defaultFilters ? { defaultFilters } : undefined,
 			),
 			adapter: createPgCompileOnlyAdapter(),
-			suppressDxWarnings: true,
 		});
 	it.each(configs)('T4 binding body (%s)', (name, filters) => {
 		const query = ormOf(filters).nql`items | select id | bind recent_items
@@ -2640,7 +2639,6 @@ describe('scalar bodies on NQL bindings and with CTEs are nested selects (#1040)
 	const orm = createOrm({
 		schema: db,
 		adapter: createPgCompileOnlyAdapter({ model: db.model }),
-		suppressDxWarnings: true,
 	});
 	const out = (q: ReturnType<typeof orm.nql>) => {
 		const { sql, params } = q.dump() as {
