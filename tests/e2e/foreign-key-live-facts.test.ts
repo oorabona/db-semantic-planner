@@ -1992,7 +1992,7 @@ describe('declared names of foreign keys (#319)', { concurrent: false }, () => {
 				kind: 'foreign_key_ambiguous',
 				table: 'fk_child',
 				destructive: false,
-				details: `foreign key declared_fk on fk_child: several foreign keys have its columns and its reference, none has its name, and they differ (a_fk → z_fk: ON DELETE NO ACTION → ON DELETE CASCADE; VALID → NOT VALID); rename the right one with ${rename(prepared, 'a_fk', 'declared_fk')} or ${rename(prepared, 'z_fk', 'declared_fk')}, then compare again`,
+				details: `foreign key declared_fk on fk_child: several foreign keys, a_fk, z_fk, have its columns and its reference, none has its name, and they differ (a_fk → z_fk: ON DELETE NO ACTION → ON DELETE CASCADE; VALID → NOT VALID); rename the right one with ${rename(prepared, 'a_fk', 'declared_fk')} or ${rename(prepared, 'z_fk', 'declared_fk')}, then compare again`,
 				meta: expect.objectContaining({ declaredName: 'declared_fk' }),
 			},
 		]);
@@ -2005,11 +2005,11 @@ describe('declared names of foreign keys (#319)', { concurrent: false }, () => {
 	});
 
 	it.each([
-		['the timing', 'DEFERRABLE'],
-		['the validation', 'NOT VALID'],
+		['the timing', 'DEFERRABLE', 'ALTER CONSTRAINT "z_fk" NOT DEFERRABLE'],
+		['the validation', 'NOT VALID', 'VALIDATE CONSTRAINT "z_fk"'],
 	])(
 		'refuses to choose between keys that differ only in %s',
-		async (_label, clause) => {
+		async (_label, clause, statement) => {
 			const prepared = await handWritten([
 				{ name: 'a_fk', clause: TO_PARENT },
 				{ name: 'z_fk', clause: `${TO_PARENT} ${clause}` },
@@ -2018,11 +2018,9 @@ describe('declared names of foreign keys (#319)', { concurrent: false }, () => {
 				(await comparedNames(prepared, named('declared_fk'))).changes,
 			).toMatchObject([{ kind: 'foreign_key_ambiguous' }]);
 			// Without a name, the last one is compared.
-			expect(
-				(await comparedNames(prepared, fromRefs(singleRef()))).changes,
-			).not.toContainEqual(
-				expect.objectContaining({ kind: 'foreign_key_ambiguous' }),
-			);
+			expect(up(await comparedNames(prepared, fromRefs(singleRef())))).toEqual([
+				`ALTER TABLE ${child(prepared)} ${statement};`,
+			]);
 		},
 	);
 
@@ -2638,7 +2636,8 @@ export default { ...schema({}), model: new ModelIRImpl(new Map(tables.map((table
 			await declareNamed(prepared, declaredName, '', '', true);
 			return prepared;
 		};
-		const AMBIGUOUS = 'several foreign keys have its columns and its reference';
+		const AMBIGUOUS =
+			'several foreign keys, a_fk, z_fk, have its columns and its reference';
 
 		it.each(['migrate', 'apply'])(
 			'plans the adoption only if they are alike when none has the declared name: %s',
@@ -2660,8 +2659,12 @@ export default { ...schema({}), model: new ModelIRImpl(new Map(tables.map((table
 								'--format',
 								'json',
 							]);
-				if (alike) expect(result.status, result.output).toBe(0);
-				else {
+				if (alike) {
+					expect(result.status, result.output).toBe(0);
+					expect(await adoptions(prepared)).toEqual(
+						expect.arrayContaining(ADOPTED),
+					);
+				} else {
 					expect(result.status, result.output).toBe(
 						command === 'apply' ? 29 : 62,
 					);
@@ -2678,11 +2681,17 @@ export default { ...schema({}), model: new ModelIRImpl(new Map(tables.map((table
 		it('replaces a key renamed after the plan only by one that is alike', async () => {
 			const prepared = await twins('a_fk');
 			const applied = await adoptedAfter(prepared, () =>
-				rename(prepared, 'a_fk', 'renamed_fk'),
+				// The last of the two, the one that is compared when none is chosen.
+				rename(prepared, 'a_fk', 'zz_renamed_fk'),
 			);
 			expect(json(applied)).toMatchObject({
 				outcome: alike ? 'completed' : 'adoption-refused',
 			});
+			expect(await adoptions(prepared)).toEqual(
+				alike
+					? expect.arrayContaining(ADOPTED)
+					: expect.not.arrayContaining(['fk_child']),
+			);
 		});
 	});
 
@@ -3062,6 +3071,54 @@ export default { ...schema({}), model: new ModelIRImpl(new Map(tables.map((table
 		expect((await compare()).kinds).toEqual([]);
 	});
 
+	it.each([
+		['z_fk', 'z_fk', 'a_fk'],
+		['a_fk', 'leaf_fk', 'z_fk'],
+	])(
+		'leaves the name of a partition to the next comparison when its parent changes %s of two alike keys and it declares %s',
+		async (changed, declaredName, kept) => {
+			const { prepared, compare, leafKeys } = await partitioned(
+				[underName(changed, toR({ onDelete: 'CASCADE' }))],
+				[underName(declaredName, toR())],
+			);
+			const target = quoteIdent(prepared.schema);
+			const key = `FOREIGN KEY (ref) REFERENCES ${target}.r (id)`;
+			await sql(
+				prepared,
+				`ALTER TABLE ${target}.p DROP CONSTRAINT fk_l_ref;
+			 ALTER TABLE ${target}.p ADD CONSTRAINT a_fk ${key};
+			 ALTER TABLE ${target}.p ADD CONSTRAINT z_fk ${key}`,
+			);
+			const { diff, kinds } = await compare();
+			expect(kinds).toEqual(['alter_foreign_key p']);
+			await runAll(
+				prepared,
+				renderMigrationSQL(diff, { includeDestructive: true }),
+			);
+			expect(await leafKeys()).toEqual([
+				{
+					name: 'a_fk',
+					inherited: true,
+					deferrable: false,
+					action: kept === 'a_fk' ? 'a' : 'c',
+				},
+				{
+					name: 'z_fk',
+					inherited: true,
+					deferrable: false,
+					action: kept === 'z_fk' ? 'a' : 'c',
+				},
+			]);
+			const next = (await compare()).diff.changes;
+			expect(next).toMatchObject([
+				{ kind: 'foreign_key_name_mismatch', table: 'l' },
+			]);
+			expect(next[0]?.details).toContain(
+				`it is named ${kept}, not ${declaredName}`,
+			);
+		},
+	);
+
 	it.each(['', ' NOT VALID'])(
 		'validates the key of the declared name on a partition beside another one:%s',
 		async (other) => {
@@ -3133,6 +3190,19 @@ export default { ...schema({}), model: new ModelIRImpl(new Map(tables.map((table
 				]),
 			).changes,
 		).toEqual([]);
+		// The other names of the table were not read.
+		expect(
+			compareSchemata(
+				physical('logical', named('declared_fk')()),
+				physical('physical', [
+					live('a_fk'),
+					live('b_fk'),
+					live('z_fk', { onDelete: 'CASCADE' }),
+				]),
+			).changes.map(({ details }) => details),
+		).toEqual([
+			'foreign key declared_fk on fk_child: several foreign keys, a_fk, b_fk, z_fk, have its columns and its reference, none has its name, and they differ (a_fk → z_fk: ON DELETE NO ACTION → ON DELETE CASCADE); check that no other constraint of the table has that name, rename the right one, then compare again',
+		]);
 		const diff = compareSchemata(
 			physical('logical', named('declared_fk')()),
 			physical('physical', [live('manual_fk', { notValid: true })]),

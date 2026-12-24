@@ -316,8 +316,8 @@ adopted or not managed by dbsp follows its own rules above.
   foreign key to add, the call is refused `unsupported-change` and changes nothing. Rename or remove that
   constraint, then run the call again.
 - **Foreign key that could be several.** When several foreign keys have the columns and the reference of the
-  declared one, none has its name and they differ, the call is refused `unsupported-change` too. Rename the
-  right one to the declared name.
+  declared one, none has its name and they differ, the call is refused `unsupported-change` too, or
+  `adoption-refused` when it adopts the table. Rename the right one to the declared name.
 - **Foreign key that is not a change.** Converge ignores the name of a foreign key that is not the
   declared one, and applies or refuses its other differences as usual. `dbsp verify`
   [reports the name](/guide/schema-versioning#keys-and-foreign-keys). It also ignores a temporal foreign key (`PERIOD`) that the model does not declare.

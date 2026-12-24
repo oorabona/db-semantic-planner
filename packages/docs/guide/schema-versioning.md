@@ -389,9 +389,10 @@ A name declared with [`ref(…, { name })`](/guide/schema#foreign-key-attributes
 - Several foreign keys of a table can have the same columns and the same reference. The comparison then
   takes an ordinary one before a temporal one, and among them the one that has the declared name.
   When none has it, keys that are alike are interchangeable. Keys that differ give a
-  `foreign_key_ambiguous` change, which renders no SQL: its details say what differs and give the
-  statements that rename one of them. `dbsp apply` and `migratePg` refuse this change.
-- A partition has the foreign keys of its parent, each under a name of its own. When the parent's is
+  `foreign_key_ambiguous` change, which renders no SQL: its details name the keys, say what differs, and give the
+  statements that rename one of them when the declared name is free. `dbsp apply` and `migratePg` refuse this change.
+- A partition has the foreign keys of its parent, each under a name of its own. Among them, the one whose
+  definition is the declared one is compared. When the parent's is
   replaced, a comparison made after that migration reports the name that differs on the partition.
 - A foreign key declared without a name matches whatever its name is. So does one of a schema
   built from an introspection, whose names are not declarations. Its names only choose, as a declared
