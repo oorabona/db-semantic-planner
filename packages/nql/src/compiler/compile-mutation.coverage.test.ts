@@ -20,9 +20,17 @@ import type {
 	WhereComparisonIntent,
 	WhereInIntent,
 } from '@dbsp/types';
+import { EXPRESSION_BRAND } from '@dbsp/types';
+import { issuedValueMark } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import { compile } from '../index.js';
 import type { CompileResult } from './index.js';
+
+/** An assignment value that core compiles as SQL, not as a bound parameter. */
+function expectExpressionValue(value: unknown, intent: unknown): void {
+	expect(issuedValueMark(value, EXPRESSION_BRAND)).toBe(true);
+	expect((value as { intent: unknown }).intent).toEqual(intent);
+}
 
 type MutationWithWhere = UpdateIntent | DeleteIntent;
 
@@ -621,10 +629,11 @@ describe('compile-mutation: edge cases', () => {
 
 		const insert = result.mutation as InsertIntent;
 		expect(insert.values[0]!.name).toBe('click');
-		// now() in value context → special $fn object
-		expect(insert.values[0]!.created_at).toEqual({
-			$fn: 'now',
-			$args: [],
+		// #1815: now() compiles as an expression value, never as a bound object
+		expectExpressionValue(insert.values[0]!.created_at, {
+			kind: 'function',
+			name: 'now',
+			args: [],
 		});
 	});
 
@@ -634,9 +643,10 @@ describe('compile-mutation: edge cases', () => {
 		);
 
 		const update = result.mutation as UpdateIntent;
-		expect(update.set.updated_at).toEqual({
-			$fn: 'now',
-			$args: [],
+		expectExpressionValue(update.set.updated_at, {
+			kind: 'function',
+			name: 'now',
+			args: [],
 		});
 	});
 
