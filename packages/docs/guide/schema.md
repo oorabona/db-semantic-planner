@@ -253,8 +253,8 @@ that names both sides and plans nothing:
 
 Change the declaration or the database yourself.
 
-A constraint that the database has and the schema does not declare is not reported, so removing a
-declaration does not remove the constraint ([#1784](https://github.com/oorabona/db-semantic-planner/issues/1784)).
+A partition has a copy of each constraint of its parent, and `dbsp introspect` writes both. To remove the constraint,
+remove both declarations: while the schema declares the copy, the comparison reports it and does not plan the removal.
 
 ## Relations
 

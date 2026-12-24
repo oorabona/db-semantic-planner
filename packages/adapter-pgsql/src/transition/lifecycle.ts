@@ -40,7 +40,10 @@ import {
 	isCompleteForeignKeyFact,
 	type LiveForeignKeyFact,
 } from '../ddl/schema-diff.js';
-import { desiredUniqueConstraints } from '../ddl/unique-constraint.js';
+import {
+	desiredUniqueConstraints,
+	uniqueConstraintAddress,
+} from '../ddl/unique-constraint.js';
 import {
 	pgLiveForeignKeyFacts,
 	readPgIndexInventory,
@@ -54,6 +57,7 @@ import {
 import type { PgPhysicalModel } from '../physical-model/index.js';
 import { resolvePgAutomaticIndexes } from '../physical-model/index.js';
 import {
+	groupPgUniqueConstraintsByTable,
 	observedPgConstraints,
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
@@ -309,6 +313,9 @@ export async function planPgTransitionRun(
 		physical.model.tables.values(),
 		observedPgConstraints(physical.model)?.unique,
 	);
+	const wantedAddresses = new Set(
+		wantedUniqueConstraints.map(uniqueConstraintAddress),
+	);
 	const compare = createComparator(registry).compare(
 		uniqueConstraintView(
 			transitionIndexView(physical.model, automatic),
@@ -325,11 +332,8 @@ export async function planPgTransitionRun(
 				),
 				(observedPgConstraints(current)?.unique ?? []).filter(
 					(constraint) =>
-						!constraint.inherited ||
-						wantedUniqueConstraints.some(
-							({ table, name }) =>
-								table === constraint.table && name === constraint.name,
-						),
+						constraint.inheritedFrom === undefined ||
+						wantedAddresses.has(uniqueConstraintAddress(constraint)),
 				),
 			),
 			pgLiveForeignKeyFacts(current) ?? [],
@@ -423,12 +427,11 @@ function uniqueConstraintView(
 	model: ModelIR,
 	constraints: readonly PgObservedUniqueConstraint[],
 ): ModelIR {
+	const byTable = groupPgUniqueConstraintsByTable(constraints);
 	const tables = new Map(model.tables);
 	for (const [key, table] of tables) {
-		const uniqueConstraints = constraints.filter(
-			(constraint) => constraint.table === table.name,
-		);
-		if (uniqueConstraints.length > 0)
+		const uniqueConstraints = byTable.get(table.name);
+		if (uniqueConstraints !== undefined)
 			tables.set(key, { ...table, uniqueConstraints });
 	}
 	return { ...model, tables, getTable: (name) => tables.get(name) };

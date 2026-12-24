@@ -2067,6 +2067,12 @@ function changeToDownSQL(
 		}
 		case 'drop_unique_constraint': {
 			const constraint = uniqueConstraintForChange(change);
+			const lost = change.meta?.droppedColumns;
+			if (constraint && Array.isArray(lost))
+				return {
+					sql: `-- WARNING: Cannot reverse drop_unique_constraint "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(constraint.name)}" -- this migration also removes ${lost.map((column) => `"${sanitizeCommentText(String(column))}"`).join(', ')}`,
+					destructive: true,
+				};
 			return {
 				sql: constraint && addUniqueConstraintSQL(constraint, schemaName),
 				// Allowlisted: re-adds the dropped constraint from metadata.

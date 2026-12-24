@@ -123,17 +123,69 @@ export function desiredUniqueConstraints(
 	observed: readonly PgObservedUniqueConstraint[] = [],
 ): readonly PgObservedUniqueConstraint[] {
 	const declared = [...tables].flatMap(declaredPgUniqueConstraints);
+	const addresses = new Set(declared.map(uniqueConstraintAddress));
 	return [
 		...declared,
 		...observed.filter(
 			(constraint) =>
-				!constraint.inherited &&
-				!declared.some(
-					({ table, name }) =>
-						table === constraint.table && name === constraint.name,
-				),
+				constraint.inheritedFrom === undefined &&
+				!addresses.has(uniqueConstraintAddress(constraint)),
 		),
 	];
+}
+
+export function uniqueConstraintAddress(constraint: {
+	readonly table: string;
+	readonly name: string;
+}): string {
+	return JSON.stringify([constraint.table, constraint.name]);
+}
+
+/** The copies that partitions, at any level, have of a constraint: its removal removes them. */
+export function uniqueConstraintCopies(
+	live: Iterable<PgObservedUniqueConstraint>,
+): (
+	constraint: PgObservedUniqueConstraint,
+) => readonly PgObservedUniqueConstraint[] {
+	const byParent = new Map<string, PgObservedUniqueConstraint[]>();
+	for (const constraint of live) {
+		const parent = constraint.inheritedFrom;
+		if (parent === undefined || parent.schema !== undefined) continue;
+		const address = uniqueConstraintAddress(parent);
+		const copies = byParent.get(address);
+		if (copies === undefined) byParent.set(address, [constraint]);
+		else copies.push(constraint);
+	}
+	const copiesOf = (
+		constraint: PgObservedUniqueConstraint,
+	): readonly PgObservedUniqueConstraint[] =>
+		(byParent.get(uniqueConstraintAddress(constraint)) ?? []).flatMap(
+			(copy) => [copy, ...copiesOf(copy)],
+		);
+	return copiesOf;
+}
+
+/** Removing the constraint would remove a copy that its partition declares. */
+export function declaredCopyMismatch(
+	constraint: PgObservedUniqueConstraint,
+	copies: readonly PgObservedUniqueConstraint[],
+	desired: (table: string) => readonly PgObservedUniqueConstraint[],
+): UniqueConstraintChange | undefined {
+	const kept = copies.find((copy) =>
+		desired(copy.table).some(
+			(wanted) =>
+				wanted.name === copy.name ||
+				uniqueConstraintClause(wanted) === uniqueConstraintClause(copy),
+		),
+	);
+	return (
+		kept &&
+		change(
+			'unique_constraint_mismatch',
+			constraint,
+			`UNIQUE constraint ${quoteForMessage(constraint.name)} on ${quoteForMessage(constraint.table)} is not declared, but partition ${quoteForMessage(kept.table)} declares its copy ${quoteForMessage(kept.name)}: declare it on ${quoteForMessage(constraint.table)}, or on neither`,
+		)
+	);
 }
 
 /**
@@ -167,19 +219,23 @@ export function compareUniqueConstraints(
 		const namesake = liveByName.get(constraint.name);
 		if (namesake !== undefined) {
 			reported.add(namesake);
-			if (!satisfied.has(namesake))
-				mismatches.push(
-					mismatch(
-						constraint,
-						`that name on ${uniqueConstraintClause(namesake)}`,
-					),
-				);
-			continue;
+			if (satisfied.has(namesake)) continue;
+			mismatches.push(
+				mismatch(
+					constraint,
+					`that name on ${uniqueConstraintClause(namesake)}`,
+				),
+			);
 		}
 		const clause = uniqueConstraintClause(constraint);
 		const twin = live.find(
 			(item) => !satisfied.has(item) && uniqueConstraintClause(item) === clause,
 		);
+		if (namesake !== undefined) {
+			// The name is taken, so only this one holds the declared definition.
+			if (twin !== undefined) reported.add(twin);
+			continue;
+		}
 		if (twin === undefined) missing.push(constraint);
 		else {
 			reported.add(twin);
@@ -195,7 +251,7 @@ export function compareUniqueConstraints(
 		mismatches,
 		missing,
 		undeclared: live
-			.filter((item) => !item.inherited && !reported.has(item))
+			.filter((item) => item.inheritedFrom === undefined && !reported.has(item))
 			.map(dropUniqueConstraintChange),
 	};
 }

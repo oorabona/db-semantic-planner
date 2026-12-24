@@ -2219,6 +2219,11 @@ void dbSchema.tables.parents.child;
 					},
 				],
 			});
+			const undeclared = await printed(employees(''));
+			expect(undeclared.status).toBe(0);
+			expect(undeclared.lines).toContain(
+				'Drop UNIQUE constraint "line\\nfeed": UNIQUE ("code", "area")',
+			);
 			const text = await printed(declared);
 			expect(text.status).toBe(1);
 			expect(text.lines).toContain(
@@ -2325,10 +2330,13 @@ void dbSchema.tables.parents.child;
 		}, 120_000);
 
 		it('removes a constraint the schema does not declare with apply (#1784)', async () => {
-			const fixture = await managed(employees(constraint()));
-			expect(await definitions(fixture.schema)).toEqual([
-				'employees_pair | UNIQUE (area, code)',
-			]);
+			const fixture = await managed(
+				employees(constraint(', deferrable: true, initiallyDeferred: true')),
+			);
+			const live = [
+				'employees_pair | UNIQUE (area, code) DEFERRABLE INITIALLY DEFERRED',
+			];
+			expect(await definitions(fixture.schema)).toEqual(live);
 			const undeclared = employees('');
 			const verified = await run(fixture, 'verify', undeclared, '--json');
 			expect(verified.status).toBe(0);
@@ -2336,8 +2344,9 @@ void dbSchema.tables.parents.child;
 				expect.objectContaining({
 					type: 'missing_unique_in_schema',
 					severity: 'info',
+					table: 'employees',
 					message:
-						'Drop UNIQUE constraint "employees_pair": UNIQUE ("area", "code")',
+						'Drop UNIQUE constraint "employees_pair": UNIQUE ("area", "code") DEFERRABLE INITIALLY DEFERRED',
 				}),
 			]);
 			const refused = await run(
@@ -2351,9 +2360,7 @@ void dbSchema.tables.parents.child;
 			expect(refusal).toMatchObject({
 				outcome: 'destructive-authority-refused',
 			});
-			expect(await definitions(fixture.schema)).toEqual([
-				'employees_pair | UNIQUE (area, code)',
-			]);
+			expect(await definitions(fixture.schema)).toEqual(live);
 			const applied = await run(
 				fixture,
 				'apply',
