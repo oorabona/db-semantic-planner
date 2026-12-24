@@ -71,9 +71,171 @@ Pass the limits in the second argument to `orm.transaction()`. The adapter appli
 
 When either session-ending limit expires, `transaction()` rejects with `PgTransactionSessionTimeoutError` from `@dbsp/adapter-pgsql`. Its `timeout` identifies the PostgreSQL setting, and `cause` retains the PostgreSQL error. PostgreSQL ends the connection and rolls back the physical transaction.
 
+## PostgreSQL settings for one transaction
+
+`setTransactionParameters()` from `@dbsp/adapter-pgsql` sets PostgreSQL parameters for the current transaction only. The values last as long as with `SET LOCAL`. Give it the `tx` of the callback:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { setTransactionParameters } from '@dbsp/adapter-pgsql';
+
+const readWorkMem = async (on: Pick<typeof orm, 'sql'>) => {
+  const [row] = await on.sql<{ work_mem: string }>('SHOW work_mem').all();
+  if (!row) throw new Error('SHOW returns one row');
+  return row.work_mem;
+};
+
+await orm.withPinnedConnection(async (pinned) => {
+  const before = await readWorkMem(pinned);
+  const wanted = before === '64MB' ? '32MB' : '64MB';
+
+  const inside = await pinned.transaction(async (tx) => {
+    await setTransactionParameters(tx, { work_mem: wanted });
+    // The queries of `tx` now run with this setting.
+    return readWorkMem(tx);
+  });
+
+  const after = await readWorkMem(pinned);
+  if (inside !== wanted || after !== before) {
+    throw new Error('the setting should hold inside the transaction only');
+  }
+});
+```
+
+Names and values are sent as bound parameters, in one statement. Values are strings, numbers or booleans. The call rejects with `PgTransactionOptionsError`, before it sends anything, outside a transaction or for any other kind of value. It is meant for the `tx` of `orm.transaction()`, not for a client you lent to dbsp, even with `managedTransactions: true`.
+
+- **How long it holds.** Until the transaction ends. A nested transaction that rolls back restores the previous value. One that succeeds passes its value on to the parent, except for a time limit the nested transaction received in its own options.
+- **What can remain.** The value goes away, but something PostgreSQL did with it can stay on the connection. For example, a temporary table sizes the session's buffers from `temp_buffers`, `seed` changes the next `random()` values, and a dotted name the session did not know before can read as an empty string instead of being unknown.
+- **Order.** PostgreSQL applies the parameters of one call in no specified order. When one depends on another, use two calls.
+- **Snapshot.** The call sends a query, unless it is refused or has no parameter. As the first query of a `repeatable read` or `serializable` transaction, it fixes the snapshot, so later queries do not see what others commit after it. `SET LOCAL` does not do that.
+- **Extensions.** Parameters such as pgvector's `hnsw.ef_search` can be set before the extension's library is loaded in the session. PostgreSQL then accepts a misspelled name or an invalid value. When the library loads, PostgreSQL ignores an invalid value with a warning, and the previous valid value or the default applies. It also removes an unknown name with a warning, if the extension reserves its prefix. An unknown name without a dot is rejected at once.
+- **Isolation level and access mode.** Choose them with the `isolationLevel` and `readOnly` options when dbsp opens the transaction. PostgreSQL refuses to change `transaction_isolation` or `transaction_deferrable` here, or to turn `transaction_read_only` off.
+- **Time limits.** Setting `lock_timeout` or `statement_timeout` this way changes PostgreSQL's value only. The options of `orm.transaction()` decide which expired limits dbsp reports with its own errors.
+
+Three parameters are refused:
+
+- `client_encoding`, because the driver always writes UTF-8.
+- `transaction_timeout` and `idle_in_transaction_session_timeout`, because their expiry ends the session. Use the options of `orm.transaction()`, so that dbsp handles it: `transactionTimeoutMs` on the outermost call, and `idleInTransactionTimeoutMs`.
+
+::: warning Settings that change what you read or write
+- `DateStyle`: keep an ISO style, such as `ISO, DMY`. With another style, the driver's default parsers can return `null` for dates and timestamps.
+- `IntervalStyle`: with `iso_8601`, the driver's default parser returns an interval as an empty object.
+- `array_nulls`: with `off`, PostgreSQL reads a `NULL` in an array sent as text as the word `NULL`. See [Mutations](./mutations).
+- `search_path`: it also decides which tables, types, functions and operators PostgreSQL finds when dbsp writes them without a schema, such as pgvector's `<=>`. To choose the schema of your tables, use `orm.withSchema()`.
+- `standard_conforming_strings`: PostgreSQL reads the text you write in `tx.sql()` and `raw()` with the value you chose.
+:::
+
+### Bulk writes on a pool that forces custom plans
+
+A pool can set `plan_cache_mode` to `force_custom_plan`, for example so that every query is planned with its own values. PostgreSQL then also plans each foreign-key check again, once per written row. Give the bulk write the default mode back:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { createOrm } from '@dbsp/core';
+import { createPgAdapter, setTransactionParameters } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const bulkPool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  options: '-c plan_cache_mode=force_custom_plan',
+});
+const bulkOrm = createOrm({ schema: db, adapter: createPgAdapter(bulkPool) });
+
+const authorId = crypto.randomUUID();
+await bulkOrm
+  .into(bulkOrm.tables.users)
+  .values({ id: authorId, name: 'Ada', email: 'ada@example.com', createdAt: new Date(), active: true })
+  .execute();
+
+const newPosts = Array.from({ length: 1000 }, (_, n) => ({
+  id: crypto.randomUUID(),
+  title: `Post ${n}`,
+  authorId,
+  published: false,
+  createdAt: new Date(),
+}));
+
+await bulkOrm.transaction(async (tx) => {
+  await setTransactionParameters(tx, { plan_cache_mode: 'auto' });
+  await tx.into(tx.tables.posts).values(newPosts).execute();
+});
+
+await bulkPool.end();
+```
+
+In one test on PostgreSQL 18.7, inserting 300,000 rows into a table with one foreign key took 49 s with forced custom plans and 13 s with `auto`.
+
+### Filtered vector search
+
+With an HNSW index, pgvector applies the `WHERE` conditions after it has read its candidates from the index, 40 by default. A selective filter can then leave fewer rows than `LIMIT` asks for. Raise `hnsw.ef_search` for that query:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection with pgvector
+import { createOrm, eq, schema } from '@dbsp/core';
+import { createPgAdapter, rawDistance, setTransactionParameters } from '@dbsp/adapter-pgsql';
+
+await pool.query('CREATE EXTENSION IF NOT EXISTS vector');
+await pool.query('CREATE TABLE articles (id int PRIMARY KEY, language text NOT NULL, embedding vector(3) NOT NULL)');
+await pool.query('CREATE INDEX ON articles USING hnsw (embedding vector_cosine_ops)');
+await pool.query("INSERT INTO articles VALUES (1, 'en', '[1,0,0]'), (2, 'fr', '[1,1,0]'), (3, 'fr', '[0,0,1]')");
+
+const articlesDb = schema({
+  articles: {
+    id: { type: 'integer', primaryKey: true },
+    language: 'text',
+    embedding: { type: 'text', dbType: 'vector(3)' },
+  },
+} as const);
+const articlesOrm = createOrm({ schema: articlesDb, adapter: createPgAdapter(pool) });
+
+try {
+  const nearest = await articlesOrm.transaction(async (tx) => {
+    await setTransactionParameters(tx, { 'hnsw.ef_search': 200 });
+    return tx
+      .select('articles')
+      .columns(['id'])
+      .where(eq('language', 'fr'))
+      .orderBy(rawDistance('embedding', [1, 0, 0]), 'asc')
+      .limit(10)
+      .all();
+  });
+  expect(nearest).toEqual([{ id: 2 }, { id: 3 }]);
+} finally {
+  await pool.query('DROP TABLE articles');
+}
+```
+
+A higher value reads more candidates, so the query takes longer. It still does not guarantee that `LIMIT` is reached.
+
 ## Aborting with a signal
 
 PostgreSQL applies these limits once dbsp has set them inside the transaction, so none of them covers the wait for a connection. To give up on a call before its commit starts, including that wait, pass an `AbortSignal` as `signal`, for example `AbortSignal.timeout(5000)`. It is accepted on a top-level transaction whose connection comes from the pool.
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { PgTransactionAbortSignalError } from '@dbsp/adapter-pgsql';
+
+let gaveUp = false;
+try {
+  await orm.transaction(
+    async (tx) => {
+      await tx
+        .into(tx.tables.users)
+        .values({ id: crypto.randomUUID(), name: 'Ada', email: 'ada@example.com', createdAt: new Date(), active: true })
+        .execute();
+      await tx.sql('SELECT pg_sleep(5)').all(); // stands for slow work
+    },
+    { signal: AbortSignal.timeout(500) },
+  );
+} catch (error) {
+  if (!(error instanceof PgTransactionAbortSignalError)) throw error;
+  gaveUp = true; // the user was not inserted
+}
+if (!gaveUp) throw new Error('the transaction should have been aborted');
+
+// The same option on a pinned connection
+await orm.withPinnedConnection((pinned) => pinned.sql('SELECT 1').all(), { signal: AbortSignal.timeout(5000) });
+```
 
 - **While it waits for a connection**, `transaction()` rejects at once with `PgTransactionAbortSignalError` and never runs the callback. pg cannot withdraw a waiting request, so it keeps its place in the pool's queue; the connection it eventually receives returns to the pool unused. Retrying while the pool is still busy adds another request. Without a positive `connectionTimeoutMillis` on the pool, each one stays queued until a connection is free.
 - **While the callback runs**, it rejects with the same error and closes the connection, so PostgreSQL rolls the transaction back.

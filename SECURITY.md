@@ -2,10 +2,7 @@
 
 ## Supported Versions
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.x     | :white_check_mark: |
-| < 1.0   | :x:                |
+Each package is versioned on its own. Security fixes go into the latest release of each package; earlier major versions do not receive them.
 
 ## Reporting a Vulnerability
 
@@ -43,19 +40,21 @@ When using db-semantic-planner in your applications:
 
 ### Input Validation
 
-- All user inputs are parameterized (never interpolated into SQL)
+- Values given to the query builders, to `param()` and as `${value}` in the `orm.nql` tag are bound as parameters
+- `literal()` and some constants written in NQL text are placed in the SQL as escaped constants. Never pass user input to `literal()`, and never build NQL text from user input: use `${value}`
+- The text of `raw()` and `orm.sql()` is sent as written
 - Schema and table names are validated against identifier patterns
 - The library rejects invalid identifiers at compile time
 
 ### Multi-Tenant Isolation
 
 - Use `withSchema()` for tenant isolation
-- Schema names must match the pattern: `^[a-zA-Z_][a-zA-Z0-9_]*$`
+- Schema names must match the pattern: `^[a-zA-Z_][a-zA-Z0-9_$]*$`
 - Never pass user input directly as schema names without validation
 
 ### Logging
 
-- Parameter values can be redacted in logs using `redactParams: true`
+- Redact parameter values before logging them with `redactParams()` from `@dbsp/adapter-pgsql`
 - Correlation IDs help trace queries without exposing sensitive data
 - Never log raw SQL with interpolated user data
 
@@ -69,7 +68,7 @@ When using db-semantic-planner in your applications:
 
 | Feature | Description |
 |---------|-------------|
-| Parameterized queries | All values are bound, never concatenated |
+| Parameterized queries | Values given to the builders, `param()` and `${value}` are bound, never concatenated |
 | Identifier validation | Schema/table/column names validated |
 | Type safety | TypeScript prevents many injection vectors |
 | No raw SQL by default | `orm.sql()` requires an explicit execution terminal to submit caller-authored SQL |
@@ -78,6 +77,8 @@ When using db-semantic-planner in your applications:
 
 This security policy applies to:
 
+- `@dbsp/types`
+- `@dbsp/nql`
 - `@dbsp/core`
 - `@dbsp/adapter-pgsql`
 - `@dbsp/cli`

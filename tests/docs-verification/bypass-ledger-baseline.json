@@ -213,7 +213,7 @@
 		},
 		"packages/docs/guide/schema.md": {
 			"explicit-skip": 5,
-			"real-db-only": 0,
+			"real-db-only": 1,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/set-operations.md": {
@@ -228,7 +228,7 @@
 		},
 		"packages/docs/guide/transactions.md": {
 			"explicit-skip": 1,
-			"real-db-only": 6,
+			"real-db-only": 10,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/why-dbsp.md": {
