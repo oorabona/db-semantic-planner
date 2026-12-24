@@ -159,6 +159,10 @@ In `dbsp repl`, the JSON report and `db.rows.equals` write a date as an instant,
 infinite date as `null`. Cast the column to text to get the day that PostgreSQL holds. The CSV and
 table reports and `.dump` write that day.
 
+`.dump` writes `NULL` as an empty cell and an empty text as `""`. `.load` reads an empty cell as
+`NULL`, except in a column that accepts an empty text, such as `text` or `bytea`: there, a `NULL`
+comes back as an empty value.
+
 ## Published internal adapter export
 
 `@dbsp/adapter-pgsql/internal` is a published subpath used by DBSP's managed

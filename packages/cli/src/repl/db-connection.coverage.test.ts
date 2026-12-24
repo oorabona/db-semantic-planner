@@ -9,14 +9,14 @@ const mockRelease = vi.fn();
 const mockClientQuery = vi.fn();
 
 vi.mock('pg', async (importOriginal) => {
-	const { types } = (await importOriginal()).default;
+	const { DatabaseError, types } = (await importOriginal()).default;
 	class MockPool {
 		query = mockQuery;
 		end = mockEnd;
 		on = vi.fn();
 		connect = mockConnect;
 	}
-	return { default: { Pool: MockPool, types } };
+	return { default: { Pool: MockPool, DatabaseError, types } };
 });
 
 import { createDbConnection, getDatabaseName } from './db-connection.js';

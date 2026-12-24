@@ -178,4 +178,6 @@ export interface ExecutionResult {
 	executionTimeMs: number;
 	/** Error message if execution failed */
 	error?: string;
+	/** SQLSTATE of the error, when PostgreSQL reports one */
+	errorCode?: string;
 }

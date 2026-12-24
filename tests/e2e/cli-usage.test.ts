@@ -313,6 +313,25 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				expect((await missing(copy, original)).rows).toEqual([]);
 			}, 60_000);
 
+			it('come back as NULL, or as an empty text where the column accepts one', async () => {
+				const { schema, pool, original, copy, run } = await start();
+				await pool.query(`TRUNCATE ${original}`);
+				await pool.query(`INSERT INTO ${original} (day) VALUES (NULL)`);
+				await run([
+					`.use ${schema}`,
+					'.dump employees rows.csv',
+					'.load copies rows.csv',
+				]);
+				const { rows } = await pool.query(`SELECT * FROM ${copy}`);
+				expect(rows).toHaveLength(1);
+				expect(
+					Object.entries(rows[0]).filter(([, value]) => value !== null),
+				).toEqual([
+					['badge', Buffer.alloc(0)],
+					['attributes_tier', ''],
+				]);
+			}, 60_000);
+
 			it('are all in a CSV and in a table report', async () => {
 				const { original, run } = await start();
 				const read = `!SELECT * FROM ${original}`;

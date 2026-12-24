@@ -441,6 +441,22 @@ async function handleImport(
 	}
 }
 
+/**
+ * Whether PostgreSQL refuses an empty text as a value of the column.
+ * `COALESCE` makes it read the text as the type of the column.
+ */
+async function refusesEmptyText(
+	db: DbConnection,
+	table: string,
+	column: string,
+): Promise<boolean> {
+	const { errorCode } = await db.executeRaw(
+		`SELECT COALESCE("${column}", '') FROM ${table} LIMIT 0`,
+	);
+	// Class 22 is an invalid value. Another error says nothing about the value.
+	return errorCode?.startsWith('22') ?? false;
+}
+
 async function handleLoad(
 	arg: string,
 	schema: LoadedSchema,
@@ -519,6 +535,18 @@ async function handleLoad(
 			};
 		}
 
+		const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
+		const table = `${schemaPrefix}"${tableName}"`;
+		const emptyIsNull = new Set<string>();
+		for (const col of validColumns) {
+			if (
+				csvData.rows.some((row) => row[col] === null) &&
+				(await refusesEmptyText(state.dbConnection, table, col))
+			) {
+				emptyIsNull.add(col);
+			}
+		}
+
 		// Batch insert (100 rows per batch to avoid parameter limit)
 		const BATCH_SIZE = 100;
 		let totalInserted = 0;
@@ -531,15 +559,14 @@ async function handleLoad(
 			for (const row of batch) {
 				const placeholders: string[] = [];
 				for (const col of validColumns) {
-					params.push(row[col] ?? null);
+					params.push(row[col] ?? (emptyIsNull.has(col) ? null : ''));
 					placeholders.push(`$${params.length}`);
 				}
 				valueRows.push(`(${placeholders.join(', ')})`);
 			}
 
 			const quotedCols = validColumns.map((c) => `"${c}"`).join(', ');
-			const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
-			const sql = `INSERT INTO ${schemaPrefix}"${tableName}" (${quotedCols}) VALUES ${valueRows.join(', ')}`;
+			const sql = `INSERT INTO ${table} (${quotedCols}) VALUES ${valueRows.join(', ')}`;
 
 			dbSuccess = false;
 			const result = await state.dbConnection.executeRaw(sql, params);

@@ -43,6 +43,8 @@ export interface ExecutionResult {
 	rowCount: number;
 	executionTimeMs: number;
 	error?: string;
+	/** SQLSTATE of the error, when PostgreSQL reports one */
+	errorCode?: string;
 }
 
 /** Read the rows as the driver does, from the text of their values. */
@@ -168,6 +170,8 @@ export async function createDbConnection(
 				rowCount: 0,
 				executionTimeMs,
 				error: message,
+				...(error instanceof pg.DatabaseError &&
+					error.code !== undefined && { errorCode: error.code }),
 			};
 		}
 	}

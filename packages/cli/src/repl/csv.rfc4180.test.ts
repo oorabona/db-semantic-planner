@@ -57,6 +57,23 @@ describe('RFC 4180 multiline quoted fields', () => {
 		expect(data.rows[0]!.notes).toBe(originalValue);
 	});
 
+	it('tells an empty text from NULL, as COPY does', async () => {
+		const dumpedCsv = formatCsv(
+			[
+				{ id: 1, notes: '', city: null },
+				{ id: 2, notes: null, city: '' },
+			],
+			['id', 'notes', 'city'],
+		);
+		expect(dumpedCsv).toBe('id,notes,city\n1,"",\n2,,""');
+
+		const data = await parseCsvFile(createTempCsv(dumpedCsv));
+		expect(data.rows).toEqual([
+			{ id: '1', notes: '', city: null },
+			{ id: '2', notes: null, city: '' },
+		]);
+	});
+
 	it('round-trips multiple multiline fields', async () => {
 		const rows = [
 			{ id: '1', content: 'line A\nline B' },

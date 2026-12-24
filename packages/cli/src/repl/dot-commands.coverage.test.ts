@@ -634,6 +634,41 @@ describe('processDotCommand — coverage', () => {
 			expect(sql).toContain('"my_tenant".');
 		});
 
+		it.each([
+			['is NULL where PostgreSQL refuses an empty text', '22007', null],
+			['is an empty text where PostgreSQL accepts one', undefined, ''],
+			['is an empty text when the table cannot be read', '42501', ''],
+		])('an empty cell %s', async (_, errorCode, expected) => {
+			const csvFile = join(testDir, 'empty-cell.csv');
+			writeFileSync(csvFile, 'id,name\n1,\n2,""\n');
+			const mockExecuteRaw = vi.fn().mockImplementation((sql: string) =>
+				Promise.resolve({
+					rows: [],
+					columns: [],
+					rowCount: 0,
+					executionTimeMs: 1,
+					...(sql.startsWith('SELECT') &&
+						errorCode && { error: 'refused', errorCode }),
+				}),
+			);
+			const db = createMockDbConnection({ executeRaw: mockExecuteRaw });
+
+			const result = await processDotCommand(
+				`.load users ${csvFile}`,
+				mockSchema,
+				createState({ dbConnection: db }),
+			);
+
+			expect(result.success).toBe(true);
+			expect(mockExecuteRaw.mock.calls).toEqual([
+				[`SELECT COALESCE("name", '') FROM "users" LIMIT 0`],
+				[
+					'INSERT INTO "users" ("id", "name") VALUES ($1, $2), ($3, $4)',
+					['1', expected, '2', ''],
+				],
+			]);
+		});
+
 		it('.load uses $N parameter binding placeholders (not bare digit literals)', async () => {
 			const csvFile = join(testDir, 'params.csv');
 			writeFileSync(csvFile, 'id,name\n1,Alice\n2,Bob\n');
