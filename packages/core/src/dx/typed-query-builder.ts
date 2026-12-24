@@ -14,6 +14,7 @@ import type { QueryIntent, SelectIntent, WhereIntent } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanReport } from '../planner.js';
 import { plan as executePlan } from '../planner.js';
+import { requireServerBoolean } from '../server-boolean.js';
 import { getBareColumnName } from './column-utils.js';
 import { InvalidOperationError } from './errors.js';
 import { buildExistsIntent } from './exists-intent.js';
@@ -286,7 +287,11 @@ class FromBuilderImpl<
 			'typed exists()',
 		);
 		return (
-			rows.length > 0 && (rows[0] as Record<string, unknown>).exists === true
+			rows.length > 0 &&
+			requireServerBoolean(
+				(rows[0] as Record<string, unknown>).exists,
+				'exists()',
+			)
 		);
 	}
 

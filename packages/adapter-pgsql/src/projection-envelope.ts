@@ -22,7 +22,7 @@ import type { Node, SelectStmt } from '@pgsql/types';
 import { isKnownNativeArrayType } from './column-array-null-guard.js';
 import {
 	buildModelColumnProjections,
-	buildResultTargets,
+	buildResultTargetGroups,
 	type ColumnMetadataProjection,
 	truncateIdentifier,
 } from './column-metadata.js';
@@ -39,8 +39,13 @@ import {
 	captureArrayInputSites,
 } from './native-array-input.js';
 import {
+	assertSetOperationOptions,
 	encodeResultProjection,
 	fixedResultSlots,
+	inheritedProjection,
+	inheritedRequest,
+	mergedRequest,
+	type RequestedRead,
 	type ResultProjection,
 	type ResultSlot,
 	type ResultTarget,
@@ -98,6 +103,8 @@ export type OutputProjection = OutputDescriptor & {
 	readonly numericCandidates?: readonly CompiledColumnMetadata[];
 	/** Every branch has a string read policy; select its family from the returned OID. */
 	readonly everyCandidateIsString?: true;
+	/** Replaces the declared read type for this output. */
+	readonly requestedRead?: RequestedRead;
 	/** Every proven producer is an array, even when its exact SQL type is unknown. */
 	readonly arrayFamily?: true;
 };
@@ -124,6 +131,7 @@ export type FromAstProjectionOptions = {
 		readonly descriptor?: OutputDescriptor & {
 			readonly producerColumn?: ColumnIR;
 			readonly agreedConversion?: CompiledColumnMetadata;
+			readonly requestedRead?: RequestedRead;
 			readonly nativeArrayType?: string;
 		};
 		readonly unnamed?: true;
@@ -303,10 +311,15 @@ function resultSlotForOutput(output: OutputProjection): ResultSlot {
 			numericCandidates: output.numericCandidates,
 		}),
 		...(output.everyCandidateIsString && { everyCandidateIsString: true }),
-		...(output.agreedConversion !== undefined && {
-			conversion: output.agreedConversion,
+		...(output.requestedRead !== undefined && {
+			requestedRead: output.requestedRead,
 		}),
-		...(output.agreedConversion === undefined &&
+		...(output.requestedRead === undefined &&
+			output.agreedConversion !== undefined && {
+				conversion: output.agreedConversion,
+			}),
+		...(output.requestedRead === undefined &&
+			output.agreedConversion === undefined &&
 			handling.kind === 'scalarConvert' && {
 				conversion: {
 					table: handling.table,
@@ -363,7 +376,19 @@ function withOutputKey(
 			numericCandidates: output.numericCandidates,
 		}),
 		...(output.everyCandidateIsString && { everyCandidateIsString: true }),
+		...(output.requestedRead !== undefined && {
+			requestedRead: output.requestedRead,
+		}),
 	};
+}
+
+/** The output of a CTE body as the queries that read the CTE see it. */
+export function inheritedOutput<
+	T extends { readonly requestedRead?: RequestedRead },
+>(output: T): T {
+	return output.requestedRead?.option === 'written'
+		? { ...output, requestedRead: inheritedRequest(output.requestedRead) }
+		: output;
 }
 
 function makeEnvelope<T = unknown>(
@@ -584,7 +609,9 @@ export function fromAstProjection<T = unknown>(
 			([name, source]) =>
 				[
 					name,
-					source.resultProjection ?? { targets: [{ range: [] }] },
+					inheritedProjection(
+						source.resultProjection ?? { targets: [{ range: [] }] },
+					),
 				] as const,
 		),
 	);
@@ -610,17 +637,20 @@ export function fromAstProjection<T = unknown>(
 		recordedTargets.every((targets) => targets !== undefined)
 			? (recordedTargets.flat() as readonly ResultTarget[])
 			: undefined;
-	const resultTargets =
-		completeRecordedTargets ??
-		buildResultTargets(
-			projectionAst,
-			options.rootTable,
-			options.model,
-			options.declaredNames,
-			local,
-		);
+	const targetGroups =
+		completeRecordedTargets === undefined
+			? buildResultTargetGroups(
+					projectionAst,
+					options.rootTable,
+					options.model,
+					options.declaredNames,
+					local,
+				)
+			: [];
+	const resultTargets = completeRecordedTargets ?? targetGroups.flat();
+	// One record per SQL target, whatever a `*` beside it expands to.
 	const alignedRecords =
-		resultTargets.length === targetRecords?.length ? targetRecords : undefined;
+		targetGroups.length === targetRecords?.length ? targetRecords : undefined;
 	let localProjection: ProjectionState | undefined;
 	return makeEnvelope<T>({
 		sql: options.sql,
@@ -687,7 +717,9 @@ export function fromAstProjection<T = unknown>(
 			(completeRecordedTargets !== undefined
 				? { targets: completeRecordedTargets }
 				: {
-						targets: resultTargets.map((target, index) => {
+						targets: targetGroups.flatMap((group, index) => {
+							const target = group[0];
+							if (target === undefined || group.length > 1) return group;
 							const record = alignedRecords?.[index];
 							if (
 								record?.star &&
@@ -747,6 +779,7 @@ function outputDescriptorWithEmittedKey(
 		readonly agreedConversion?: CompiledColumnMetadata;
 		readonly numericCandidates?: readonly CompiledColumnMetadata[];
 		readonly everyCandidateIsString?: true;
+		readonly requestedRead?: RequestedRead;
 		readonly nativeArrayType?: string;
 	},
 	emittedKey?: string,
@@ -772,6 +805,9 @@ function outputDescriptorWithEmittedKey(
 			numericCandidates: output.numericCandidates,
 		}),
 		...(output.everyCandidateIsString && { everyCandidateIsString: true }),
+		...(output.requestedRead !== undefined && {
+			requestedRead: output.requestedRead,
+		}),
 	};
 }
 
@@ -855,6 +891,13 @@ export function fromOutputDescriptors<T = unknown>(
 	});
 }
 
+function withRequestedRead(
+	output: OutputProjection,
+	requestedRead: RequestedRead | undefined,
+): OutputProjection {
+	return requestedRead === undefined ? output : { ...output, requestedRead };
+}
+
 export function supplementOutputDescriptors<T = unknown>(
 	source: ProjectionEnvelope<T>,
 	descriptors: readonly OutputDescriptor[],
@@ -902,7 +945,19 @@ export function supplementOutputDescriptors<T = unknown>(
 					? local
 					: {
 							kind: 'known',
-							outputs: new Map([...local.outputs, ...additions]),
+							outputs: new Map([
+								...local.outputs,
+								...[...additions].map(
+									([key, output]) =>
+										[
+											key,
+											withRequestedRead(
+												output,
+												local.outputs.get(key)?.requestedRead,
+											),
+										] as const,
+								),
+							]),
 							...(local.open && { open: true }),
 							...(local.hasUnnamed && { hasUnnamed: true }),
 							...(local.ambiguousOutputs && {
@@ -925,7 +980,9 @@ export function supplementOutputDescriptors<T = unknown>(
 						? target
 						: resolveOutputReadHandling(addition).kind === 'nestedTransform'
 							? target
-							: resultSlotForOutput(addition);
+							: resultSlotForOutput(
+									withRequestedRead(addition, target.requestedRead),
+								);
 				}),
 			},
 		}),
@@ -1148,6 +1205,8 @@ export function foldPositionalUnion<T = unknown>(
 	const projections = branches.map(
 		(branch) => branch.resultProjection ?? { targets: [{ range: [] }] },
 	);
+	if (options.reason === 'raw-recursive-cte-positional-merge')
+		assertSetOperationOptions({ branches: projections });
 	const physicalStarLayout = commonPhysicalStarProjection(projections);
 	const sameRecursiveLayout =
 		options.reason === 'raw-recursive-cte-positional-merge' &&
@@ -1278,6 +1337,29 @@ function mergedOutput(
 	left: OutputProjection,
 	others: readonly OutputProjection[],
 ): OutputProjection {
+	const inputs = [left, ...others];
+	if (inputs.every((output) => output.requestedRead === undefined))
+		return mergedDeclaredOutput(left, others);
+	const {
+		agreedConversion: _agreed,
+		numericCandidates,
+		everyCandidateIsString: _string,
+		...merged
+	} = mergedDeclaredOutput(left, others);
+	// The first branch's own option decides for every branch.
+	if (left.requestedRead?.option === 'written')
+		return { ...merged, requestedRead: left.requestedRead };
+	return {
+		...merged,
+		...(numericCandidates !== undefined && { numericCandidates }),
+		requestedRead: mergedRequest(inputs.map(resultSlotForOutput)),
+	};
+}
+
+function mergedDeclaredOutput(
+	left: OutputProjection,
+	others: readonly OutputProjection[],
+): OutputProjection {
 	const sameAuthority = others.every((right) =>
 		sameExactAuthority(left, right),
 	);
@@ -1389,6 +1471,20 @@ function foldLocalProjection(
 					open: sharedLayout.targets.some((target) => 'range' in target),
 				};
 		}
+		// The first branch's own option decides, whatever a `*` returns.
+		const anchor = branches[0]?.projection;
+		const decided =
+			anchor?.kind === 'known'
+				? [...anchor.outputs.values()].filter(
+						(output) => output.requestedRead?.option === 'written',
+					)
+				: [];
+		if (decided.length > 0)
+			return {
+				kind: 'known',
+				outputs: new Map(decided.map((output) => [output.outputKey, output])),
+				open: true,
+			};
 		return {
 			kind: 'dropped',
 			reason,
@@ -1431,6 +1527,7 @@ export function finalizeEnvelope<T = unknown>(
 	const duplicateNames = new Set<string>();
 	const fixedKeysByName = new Map<string, Set<string>>();
 	const resultProjection = env.resultProjection;
+	assertSetOperationOptions(resultProjection);
 	for (const target of inspectionTargets(resultProjection)) {
 		if (
 			!('range' in target) &&

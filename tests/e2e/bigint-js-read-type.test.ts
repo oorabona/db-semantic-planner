@@ -1,29 +1,49 @@
 import {
 	array,
+	arrayAgg,
 	batchValues,
+	boolFn,
 	caseWhen,
 	cast,
+	coalesce,
 	createHookManager,
 	createOrm,
 	eq,
 	exprRef,
 	fn,
+	gt,
 	gte,
+	inArray,
 	literal,
+	op,
+	param,
 	type QueryHookContext,
 	ref,
+	rowNumber,
 	schema,
 	star,
+	subquery,
+	wCount,
 } from '@dbsp/core';
 import { observeCompileCache } from '@dbsp/core/internal';
 import { compile as compileNql } from '@dbsp/nql';
+import type {
+	CompiledNqlQuery,
+	CompiledQuery,
+	CompileOptions,
+	PlanReport,
+	SetOperationIntent,
+} from '@dbsp/types';
 import {
 	compiledQueryFromProjection,
 	rebuildCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
+import {
+	createPgAdapter,
+	PgAdapter,
+} from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import { encodeResultProjection } from '../../packages/adapter-pgsql/src/result-projection.js';
 import {
 	closeTestDb,
@@ -189,6 +209,126 @@ describe('#310 bigint js read type e2e', () => {
 	afterAll(async () => {
 		await dropSchema(SCHEMA);
 		await closeTestDb();
+	});
+
+	it('reads time as text and a foreign key as its target column (#1834)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.slots (
+				id integer PRIMARY KEY,
+				day date NOT NULL UNIQUE,
+				open boolean NOT NULL UNIQUE,
+				starts time NOT NULL UNIQUE,
+				details jsonb NOT NULL UNIQUE
+			);
+			CREATE TABLE ${SCHEMA}.shifts (
+				id integer PRIMARY KEY,
+				ends_at time NOT NULL,
+				day date NOT NULL REFERENCES ${SCHEMA}.slots (day),
+				open boolean NOT NULL REFERENCES ${SCHEMA}.slots (open),
+				starts time NOT NULL REFERENCES ${SCHEMA}.slots (starts),
+				details jsonb NOT NULL REFERENCES ${SCHEMA}.slots (details)
+			);
+		`);
+		const db = schema({
+			slots: {
+				id: 'integer',
+				day: { type: 'date', unique: true },
+				open: { type: 'boolean', unique: true },
+				starts: { type: 'time', unique: true },
+				details: { type: 'jsonb', unique: true },
+			},
+			shifts: {
+				id: 'integer',
+				endsAt: 'time',
+				day: ref('slots', {
+					references: ['day'],
+					as: 'byDay',
+					inverse: 'days',
+				}),
+				open: ref('slots', {
+					references: ['open'],
+					as: 'byOpen',
+					inverse: 'opens',
+				}),
+				starts: ref('slots', {
+					references: ['starts'],
+					as: 'byStart',
+					inverse: 'starting',
+				}),
+				details: ref('slots', {
+					references: ['details'],
+					as: 'byDetails',
+					inverse: 'detailed',
+				}),
+			},
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const slot = {
+			day: '2026-01-02',
+			open: true,
+			starts: '12:34:56',
+			details: { a: 1 },
+		};
+		await pool.query(
+			`INSERT INTO ${SCHEMA}.slots VALUES (1, $1, $2, $3, $4)`,
+			Object.values(slot),
+		);
+		await orm
+			.insert('shifts')
+			.values({
+				id: 1,
+				endsAt: '18:00:41',
+				...slot,
+				open: 'true',
+				details: '{"a":1}',
+			})
+			.execute();
+		const rows: readonly {
+			id: number;
+			endsAt: string;
+			day: Date;
+			open: boolean;
+			starts: string;
+		}[] = await orm.select('shifts').all();
+		expect(rows).toEqual([
+			{
+				id: 1,
+				endsAt: '18:00:41',
+				day: new Date(2026, 0, 2),
+				open: true,
+				starts: '12:34:56',
+				details: { a: 1 },
+			},
+		]);
+		const { shifts } = orm.tables;
+		const on = (day: string) =>
+			orm.select('shifts').where(eq(shifts.day, day)).all();
+		await expect(on('2026-01-02')).resolves.toEqual(rows);
+		await expect(on('2026-01-03')).resolves.toEqual([]);
+	});
+
+	it('reads an infinite date as a number (#1834)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.validity (id integer PRIMARY KEY, day date, at timestamptz);
+			INSERT INTO ${SCHEMA}.validity VALUES
+				(1, 'infinity', '-infinity'), (2, '-infinity', 'infinity');
+		`);
+		const db = schema({
+			validity: { id: 'integer', day: 'date', at: 'timestamp' },
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		await expect(orm.select('validity').orderBy('id').all()).resolves.toEqual([
+			{ id: 1, day: Infinity, at: -Infinity },
+			{ id: 2, day: -Infinity, at: Infinity },
+		]);
 	});
 
 	it('reads a declared bigint as bigint without a js option (#350)', async () => {
@@ -801,7 +941,7 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 		}
 	});
 
-	it('uses the selected pool member parser for untyped peers beside a decimal read (#351)', async () => {
+	it('uses the selected pool member text parser and never its numeric one (#351)', async () => {
 		const setup = await getTestPool();
 		await setup.query(`
 			CREATE TABLE ${SCHEMA}.decimal_parser_members (
@@ -833,45 +973,39 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 			second = await members.connect();
 			first.setTypeParser(25, 'text', (value) => `A:${value}`);
 			second.setTypeParser(25, 'text', (value) => `B:${value}`);
+			// `bigint` and `numeric` never go through the connection's parsers.
 			first.setTypeParser(1700, 'text', (value) => `A:${value}`);
 			second.setTypeParser(1700, 'text', (value) => `B:${value}`);
 			second.release();
 			second = undefined;
 			await expect(read()).resolves.toStrictEqual([
-				{ id: 1, amount: '0.125', marker: 'B:peer', peer: 'B:7.5' },
+				{ id: 1, amount: '0.125', marker: 'B:peer', peer: '7.5' },
 			]);
 			heldSecond = await members.connect();
 			first.release();
 			first = undefined;
 			await expect(read()).resolves.toStrictEqual([
-				{ id: 1, amount: '0.125', marker: 'A:peer', peer: 'A:7.5' },
+				{ id: 1, amount: '0.125', marker: 'A:peer', peer: '7.5' },
 			]);
 			const onRelease = (_error: Error | undefined, client: pg.PoolClient) => {
-				client.setTypeParser(1700, 'text', (value) => `later:${value}`);
+				client.setTypeParser(25, 'text', (value) => `later:${value}`);
 			};
 			members.on('release', onRelease);
 			try {
 				await expect(read()).resolves.toStrictEqual([
-					{ id: 1, amount: '0.125', marker: 'A:peer', peer: 'A:7.5' },
+					{ id: 1, amount: '0.125', marker: 'A:peer', peer: '7.5' },
 				]);
 			} finally {
 				members.off('release', onRelease);
 			}
-			const parserError = Object.freeze(new Error('selected parser failed'));
 			const selected = await members.connect();
 			selected.setTypeParser(1700, 'text', () => {
-				throw parserError;
+				throw new Error('numeric parser called');
 			});
 			selected.release();
-			const failure = await read().catch((error: unknown) => error);
-			expect(failure).toBeInstanceOf(Error);
-			expect((failure as Error).message).toContain(
-				'statement executed, but selected parser failed',
-			);
-			expect(
-				(failure as Error & { statementExecuted?: boolean }).statementExecuted,
-			).toBe(true);
-			expect((failure as Error).cause).toBe(parserError);
+			await expect(read()).resolves.toStrictEqual([
+				{ id: 1, amount: '0.125', marker: 'later:peer', peer: '7.5' },
+			]);
 		} finally {
 			first?.release();
 			second?.release();
@@ -888,6 +1022,7 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 			declared: { type: 'bigint', js: 'bigint' },
 			converted: 21n,
 			next: 24n,
+			computed: [22n, 23n, 26n],
 		},
 		{
 			storage: 'numeric',
@@ -895,10 +1030,12 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 			declared: { type: 'decimal', js: 'number' },
 			converted: 21,
 			next: 24,
+			computed: ['22', '23', '26'],
 		},
 	] as const)(
-		'restores the parser selected for each $storage result position (#1622)',
-		async ({ storage, oid, declared, converted, next }) => {
+		'never runs a pool parser on a $storage result position (#1622)',
+		async ({ storage, oid, declared, converted, next, computed }) => {
+			const [left, right, last] = computed;
 			let selections = 0;
 			const pool = new pg.Pool({
 				connectionString: process.env.DATABASE_URL,
@@ -940,16 +1077,16 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 					.columns(['id', 'declared', ...expressions])
 					.orderBy('id');
 				await expect(mixed.all()).resolves.toStrictEqual([
-					{ id: 1, declared: converted, leftAbs: '2:22', rightAbs: '3:23' },
-					{ id: 2, declared: next, leftAbs: null, rightAbs: '3:26' },
+					{ id: 1, declared: converted, leftAbs: left, rightAbs: right },
+					{ id: 2, declared: next, leftAbs: null, rightAbs: last },
 				]);
 				selections = 0;
 				const streamed: unknown[] = [];
 				for await (const row of mixed.stream({ chunkSize: 1 }))
 					streamed.push(row);
 				expect(streamed).toStrictEqual([
-					{ id: 1, declared: converted, leftAbs: '2:22', rightAbs: '3:23' },
-					{ id: 2, declared: next, leftAbs: null, rightAbs: '6:26' },
+					{ id: 1, declared: converted, leftAbs: left, rightAbs: right },
+					{ id: 2, declared: next, leftAbs: null, rightAbs: last },
 				]);
 				selections = 0;
 				await expect(
@@ -958,14 +1095,15 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 						.columns([...expressions])
 						.where(eq('id', 1))
 						.all(),
-				).resolves.toStrictEqual([{ leftAbs: '1:22', rightAbs: '2:23' }]);
+				).resolves.toStrictEqual([{ leftAbs: left, rightAbs: right }]);
+				expect(selections).toBe(0);
 			} finally {
 				await pool.end();
 			}
 		},
 	);
 
-	it('restores numeric parsers past the matchInput prefix (#1622)', async () => {
+	it('reads numeric text past the matchInput prefix (#1622)', async () => {
 		let selections = 0;
 		const pool = new pg.Pool({
 			connectionString: process.env.DATABASE_URL,
@@ -999,7 +1137,7 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 					.values([{ amount: 21, peer: '22' }])
 					.returning(['amount', 'peer'], { matchInput: true })
 					.execute(),
-			).resolves.toStrictEqual([{ amount: 21, peer: '2:22' }]);
+			).resolves.toStrictEqual([{ amount: 21, peer: '22' }]);
 		} finally {
 			await pool.end();
 		}
@@ -1073,31 +1211,18 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 		}
 	});
 
-	it('looks up only needed numeric peer parsers and reports post-execution failures (#351)', async () => {
+	it('never looks up a bigint or numeric parser (#351)', async () => {
 		const client = await (await getTestPool()).connect();
 		const originalGetTypeParser = client.getTypeParser;
-		let rejectPeer = false;
-		let selections: number | undefined;
 		client.getTypeParser = ((oid, format) => {
-			if (oid === 20) throw new Error('unused int8 parser requested');
-			if (selections !== undefined && oid === 1700) {
-				const selection = ++selections;
-				return ((value: string) =>
-					selection === 3
-						? Number(value)
-						: `${selection}:${value}`) as ReturnType<
-					typeof originalGetTypeParser
-				>;
-			}
-			if (rejectPeer && oid === 1700)
-				return (() => {
-					throw new Error('numeric peer rejected');
-				}) as ReturnType<typeof originalGetTypeParser>;
+			if (oid === 20 || oid === 1700)
+				throw new Error(`parser of type ${oid} requested`);
 			return originalGetTypeParser.call(client, oid, format);
 		}) as typeof client.getTypeParser;
 		try {
 			const adapter = createPgAdapter(client, { borrowedClient: true });
-			const statement = 'SELECT 0.125::numeric AS amount, 2.5::numeric AS peer';
+			const statement =
+				"SELECT 0.125::numeric AS amount, 2.5::numeric AS peer, 'x'::text AS label";
 			const compiled = compiledQueryFromProjection({
 				sql: statement,
 				parameters: [],
@@ -1114,13 +1239,13 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 							},
 						},
 						{ name: 'peer' },
+						{ name: 'label' },
 					],
 				}),
 			});
 			await expect(adapter.execute(compiled)).resolves.toStrictEqual([
-				{ amount: '0.125', peer: '2.5' },
+				{ amount: '0.125', peer: '2.5', label: 'x' },
 			]);
-			selections = 0;
 			const commands = `SELECT 99::numeric, 100::integer; SELECT 88::integer, 89::integer; ${statement}, 3.5::numeric AS other`;
 			await expect(
 				adapter.execute(
@@ -1140,20 +1265,15 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 									},
 								},
 								{ name: 'peer' },
+								{ name: 'label' },
 								{ name: 'other' },
 							],
 						}),
 					}),
 				),
 			).resolves.toStrictEqual([
-				{ amount: '0.125', peer: 2.5, other: '4:3.5' },
+				{ amount: '0.125', peer: '2.5', label: 'x', other: '3.5' },
 			]);
-			selections = undefined;
-			rejectPeer = true;
-			await expect(adapter.execute(compiled)).rejects.toMatchObject({
-				message: expect.stringContaining('numeric peer rejected'),
-				statementExecuted: true,
-			});
 		} finally {
 			client.getTypeParser = originalGetTypeParser;
 			client.release();
@@ -1917,6 +2037,39 @@ rr | select *`.all(),
 		}
 	});
 
+	it('keeps the option of an output beside a joined star (#1733)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.star_left (id int4, extra text);
+			INSERT INTO ${SCHEMA}.star_left VALUES (1, 'left');
+			CREATE TABLE ${SCHEMA}.star_right (k int4, payload text);
+			INSERT INTO ${SCHEMA}.star_right VALUES (1, 'right');
+		`);
+		const orm = createOrm({
+			schema: schema({
+				star_left: { id: 'integer' },
+				star_right: { k: 'integer', payload: 'text' },
+			}),
+			adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+		});
+		const read = (value: ReturnType<typeof cast>) =>
+			orm
+				.select('star_left')
+				.join('star_right', { on: eq('star_left.id', exprRef('star_right.k')) })
+				.columns([star(), value.as('n', { js: 'number' })])
+				.all();
+		try {
+			await expect(read(cast(literal(7), 'bigint'))).resolves.toStrictEqual([
+				{ id: 1, extra: 'left', k: 1, payload: 'right', n: 7 },
+			]);
+			await expect(read(cast(literal('7'), 'text'))).rejects.toThrow(
+				/"n" has a js option and its type is neither bigint nor numeric/,
+			);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.star_left, ${SCHEMA}.star_right`);
+		}
+	});
+
 	it('uses one physical layout for both stars of the same-table union (#1478)', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
@@ -1961,8 +2114,8 @@ rr | select *`.all(),
 			`SELECT readings.* FROM ${SCHEMA}.readings WHERE readings.id = $1 UNION ALL SELECT readings.* FROM ${SCHEMA}.readings WHERE readings.id = $2`,
 		);
 		await expect(read.all()).resolves.toEqual([
-			{ id: 1, accountId: 1, observedAt: '9007199254740993', safeMetric: 42 },
-			{ id: 1, accountId: 1, observedAt: '9007199254740993', safeMetric: 42 },
+			{ id: 1, accountId: 1, observedAt: WRITTEN_BIGINT, safeMetric: 42 },
+			{ id: 1, accountId: 1, observedAt: WRITTEN_BIGINT, safeMetric: 42 },
 		]);
 	});
 
@@ -2007,7 +2160,7 @@ rr | select *`.all(),
 		}
 	});
 
-	it('keeps the selected binary parser when union read modes disagree (#350)', async () => {
+	it('reads the default when union read modes disagree, whatever the parsers of the client (#350)', async () => {
 		const binaryConfig = {
 			connectionString: process.env.DATABASE_URL,
 			binary: true,
@@ -2049,8 +2202,8 @@ rr | select *`.all(),
 				);
 			for (let run = 0; run < 2; run++) {
 				await expect(read.all()).resolves.toStrictEqual([
-					{ observedAt: 'binary bigint' },
-					{ observedAt: 'binary bigint' },
+					{ observedAt: WRITTEN_BIGINT },
+					{ observedAt: WRITTEN_BIGINT },
 				]);
 			}
 			await expect(
@@ -2063,9 +2216,9 @@ rr | select *`.all(),
 					)
 					.all(),
 			).resolves.toStrictEqual([
-				{ observedAt: 'binary bigint' },
-				{ observedAt: 'binary bigint' },
-				{ observedAt: 'binary bigint' },
+				{ observedAt: WRITTEN_BIGINT },
+				{ observedAt: WRITTEN_BIGINT },
+				{ observedAt: WRITTEN_BIGINT },
 			]);
 		} finally {
 			client.release();
@@ -2437,7 +2590,7 @@ rr | select *`.all(),
 		}
 	});
 
-	it('uses the returned bigint parser when the left union column has no conversion (#351)', async () => {
+	it('reads a returned bigint as bigint when the left union column has no conversion (#351)', async () => {
 		const pool = await getTestPool();
 		await pool.query(`CREATE TABLE ${SCHEMA}.integer_for_star (amount integer);
 			CREATE TABLE ${SCHEMA}.bigint_for_star (amount bigint);
@@ -2458,8 +2611,8 @@ rr | select *`.all(),
 			const described = await pool.query(read.dump().sql);
 			expect(described.fields[0]?.dataTypeID).toBe(20);
 			await expect(read.all()).resolves.toStrictEqual([
-				{ amount: '7' },
-				{ amount: '42' },
+				{ amount: 7n },
+				{ amount: 42n },
 			]);
 		} finally {
 			await pool.query(
@@ -2933,7 +3086,7 @@ rr | select *`.all(),
 		]);
 	});
 
-	it('converts through UNION when every branch has the same js read type, and returns the driver value when they differ (#352)', async () => {
+	it('converts through UNION when every branch has the same js read type, and reads the default when they differ (#352)', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
 			SCHEMA,
@@ -2971,15 +3124,10 @@ rr | select *`.all(),
 		expect(disagree.dump().sql).toBe(
 			`SELECT readings.observed_at FROM ${SCHEMA}.readings WHERE readings.id = $1 UNION ALL SELECT readings.safe_metric FROM ${SCHEMA}.readings WHERE readings.id = $2`,
 		);
-		const rows = (await disagree.all()) as unknown as { observedAt: string }[];
+		const rows = (await disagree.all()) as unknown as { observedAt: bigint }[];
 		expect(
-			rows.sort((left, right) =>
-				left.observedAt.localeCompare(right.observedAt),
-			),
-		).toEqual([
-			{ observedAt: '42' },
-			{ observedAt: WRITTEN_BIGINT.toString() },
-		]);
+			rows.sort((left, right) => (left.observedAt < right.observedAt ? -1 : 1)),
+		).toEqual([{ observedAt: 42n }, { observedAt: WRITTEN_BIGINT }]);
 	});
 
 	it('converts through WITH RECURSIVE when anchor and step agree on the js read type (#352)', async () => {
@@ -3644,11 +3792,10 @@ describe('characterisation: values read through local relations (#1237)', () => 
 			}) as any,
 		};
 	};
-	const localWithIncludeStrategy = async (
+	const modelWithIncludeStrategy = (
 		strategy: 'join' | 'lateral' | 'json_agg',
-		dbCasing?: 'snake_case',
-	) => {
-		const model = new Proxy(localSchema.model, {
+	) =>
+		new Proxy(localSchema.model, {
 			get(target, property) {
 				if (property === 'getRelation')
 					return (name: string) => {
@@ -3670,6 +3817,11 @@ describe('characterisation: values read through local relations (#1237)', () => 
 				return typeof value === 'function' ? value.bind(target) : value;
 			},
 		});
+	const localWithIncludeStrategy = async (
+		strategy: 'join' | 'lateral' | 'json_agg',
+		dbCasing?: 'snake_case',
+	) => {
+		const model = modelWithIncludeStrategy(strategy);
 		return createOrm({
 			model,
 			adapter: createPgAdapter(await getTestPool(), {
@@ -4320,6 +4472,84 @@ articles | select title, author.* | flat`.all();
 		}
 	});
 
+	it('reads an included CTE column with its js option, or refuses it inside JSON (#1733)', async () => {
+		const pool = await getTestPool();
+		// NQL lets a CTE take the name of a declared relation and has no syntax for
+		// the option, so the adapter puts it on the body's intent as it compiles.
+		const read = async (
+			strategy: 'join' | 'lateral' | 'json_agg',
+			js?: 'string' | 'number',
+			selection: 'author.lower' | 'author.*' = 'author.lower',
+		) => {
+			const model = modelWithIncludeStrategy(strategy);
+			class OptionAdapter extends PgAdapter {
+				override compile<T>(
+					plan: PlanReport | CompiledNqlQuery,
+					options?: CompileOptions,
+				): CompiledQuery<T> {
+					if (!('cteQuery' in plan) || plan.cteQuery === undefined)
+						return super.compile<T>(plan, options);
+					const cteQuery = structuredClone(plan.cteQuery);
+					(cteQuery.ctes[0] as any).query.select = {
+						type: 'expressions',
+						columns: [
+							{ kind: 'column', column: 'id' },
+							{
+								kind: 'ref',
+								column: 'lower',
+								as: 'lower',
+								...(js && { js }),
+							},
+						],
+					};
+					return super.compile<T>({ ...plan, cteQuery }, options);
+				}
+			}
+			const orm = createOrm({
+				model,
+				adapter: new OptionAdapter(pool, { model, schemaName: LOCAL }),
+			}) as any;
+			return selection === 'author.*'
+				? orm.nql`with authors as (authors | select id, lower)
+articles | select title, author.*`.all()
+				: orm.nql`with authors as (authors | select id, lower)
+articles | select title, author.lower`.all();
+		};
+		for (const strategy of ['join', 'lateral'] as const) {
+			await expect(read(strategy)).resolves.toStrictEqual([
+				{ title: 't', author: { lower: WRITTEN_BIGINT } },
+			]);
+			await expect(read(strategy, 'string')).resolves.toStrictEqual([
+				{ title: 't', author: { lower: WRITTEN_BIGINT.toString() } },
+			]);
+			await expect(read(strategy, 'string', 'author.*')).resolves.toStrictEqual(
+				[{ title: 't', author: { id: 1, lower: WRITTEN_BIGINT.toString() } }],
+			);
+			await pool.query(`UPDATE ${LOCAL}.authors SET lower = 42 WHERE id = 1`);
+			try {
+				await expect(read(strategy, 'number')).resolves.toStrictEqual([
+					{ title: 't', author: { lower: 42 } },
+				]);
+			} finally {
+				await pool.query(
+					`UPDATE ${LOCAL}.authors SET lower = ${WRITTEN_BIGINT} WHERE id = 1`,
+				);
+			}
+		}
+		await expect(read('json_agg')).resolves.toStrictEqual([
+			{ title: 't', author: { lower: WRITTEN_BIGINT } },
+		]);
+		const submitted = observeSubmittedQueries(pool);
+		try {
+			await expect(read('json_agg', 'string')).rejects.toThrow(
+				/'lower' of 'authors' has a js option, which cannot apply to a value an include returns inside JSON/,
+			);
+			expect(submitted.calls).toStrictEqual([]);
+		} finally {
+			submitted.stop();
+		}
+	});
+
 	it('keeps explicit local JOIN and LATERAL include selections narrow (#1534)', async () => {
 		for (const strategy of ['join', 'lateral'] as const) {
 			const orm = await localWithIncludeStrategy(strategy);
@@ -4540,7 +4770,7 @@ articles | select title, author.missing`.all(),
 				.withCte('relay')
 				.as(orm.select('users').columns(columns))
 				.query((q: typeof orm) => q.select('relay').columns(['*']));
-		await expect(read([expression]).all()).resolves.toEqual([{ amount: '0' }]);
+		await expect(read([expression]).all()).resolves.toEqual([{ amount: 0n }]);
 		await expect(read(['amount', expression]).all()).rejects.toThrow(
 			/duplicate public key "amount"/,
 		);
@@ -4563,7 +4793,7 @@ articles | select title, author.missing`.all(),
 					.groupBy(['id']),
 			)
 			.query((q: typeof orm) => q.select('counts').columns(['count']));
-		await expect(namedCount.all()).resolves.toEqual([{ count: '1' }]);
+		await expect(namedCount.all()).resolves.toEqual([{ count: 1n }]);
 	});
 
 	it('returns a relayed json_agg cell read as a relation column as an array', async () => {
@@ -4795,10 +5025,10 @@ b | select id, author.amount`.all()
 				.select('users')
 				.columns(['observedAt', expression.as('caseValue')])
 				.execute(),
-		).resolves.toEqual([{ observedAt: 9007199254740993n, caseValue: '0' }]);
+		).resolves.toEqual([{ observedAt: 9007199254740993n, caseValue: 0n }]);
 		expect(after).toHaveBeenCalledOnce();
 		expect(after.mock.calls[0]?.[1]).toEqual([
-			{ observedAt: 9007199254740993n, caseValue: '0' },
+			{ observedAt: 9007199254740993n, caseValue: 0n },
 		]);
 	});
 
@@ -4853,10 +5083,1505 @@ b | select id, author.amount`.all()
 		try {
 			await expect(stream.next()).resolves.toEqual({
 				done: false,
-				value: { observedAt: 9007199254740993n, caseValue: '0' },
+				value: { observedAt: 9007199254740993n, caseValue: 0n },
 			});
 		} finally {
 			await stream.return?.();
 		}
+	});
+});
+
+describe('read type of expression outputs (#1733)', () => {
+	const READS = 'expression_reads_e2e';
+	const LARGE = 9_007_199_254_740_993n;
+	const readsSchema = schema({
+		customers: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'text',
+		},
+		orders: {
+			id: { type: 'integer', primaryKey: true },
+			customerId: ref('customers', { as: 'customer', inverse: 'orders' }),
+			quantity: 'integer',
+			amount: 'bigint',
+			ratio: 'decimal',
+			label: 'text',
+		},
+		samples: {
+			id: { type: 'integer', primaryKey: true },
+			asNumber: { type: 'bigint', js: 'number' },
+			asString: { type: 'bigint', js: 'string' },
+			plain: 'bigint',
+			decimalNumber: { type: 'decimal', js: 'number' },
+			exact: 'decimal',
+			storedNumeric: { type: 'bigint', dbType: 'numeric', js: 'bigint' },
+			small: 'integer',
+			wide: { type: 'bigint', js: 'number' },
+		},
+		returned: { id: { type: 'integer', primaryKey: true } },
+		tallies: { id: { type: 'integer', primaryKey: true }, tally: 'text' },
+	});
+	type PoolOptions = pg.PoolConfig & { binary?: boolean };
+	type GetParser = typeof pg.types.getTypeParser;
+
+	const withPool = async <T>(
+		options: PoolOptions,
+		run: (orm: any, pool: pg.Pool) => Promise<T>,
+	): Promise<T> => {
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+			...options,
+		} as pg.PoolConfig);
+		try {
+			return await run(ormOn(pool), pool);
+		} finally {
+			await pool.end();
+		}
+	};
+	const ormOn = (connection: pg.Pool): any =>
+		createOrm({
+			schema: readsSchema,
+			adapter: createPgAdapter(connection, {
+				model: readsSchema.model,
+				schemaName: READS,
+			}),
+		});
+	const orm = async (): Promise<any> => ormOn(await getTestPool());
+	/** A pool whose parser lookup is `override`, or the standard one. */
+	const parsers = (
+		override: (oid: number, format?: string) => unknown,
+	): PoolOptions => ({
+		types: {
+			getTypeParser: ((oid: number, format?: 'text') =>
+				override(oid, format) ??
+				pg.types.getTypeParser(oid, format)) as GetParser,
+		},
+	});
+	const throwingNumbers = () =>
+		parsers((oid) => {
+			if (oid === 20 || oid === 1700)
+				throw new Error(`parser of type ${oid} requested`);
+			return undefined;
+		});
+	const count = () => fn('count', star());
+	const numeric = (value: string) => cast(literal(value), 'numeric');
+	const totals = [
+		count().as('n'),
+		fn('sum', exprRef('quantity')).as('units'),
+		fn('sum', exprRef('amount')).as('amount'),
+		fn('avg', exprRef('quantity')).as('mean'),
+	];
+	const totalsRow = {
+		n: 3n,
+		units: 9n,
+		amount: '9007199254741005',
+		mean: '3.0000000000000000',
+	};
+
+	beforeAll(async () => {
+		await dropSchema(READS);
+		await createSchema(READS);
+		await (await getTestPool()).query(`
+			CREATE DOMAIN ${READS}.tally AS bigint;
+			CREATE TABLE ${READS}.customers (id int PRIMARY KEY, name text);
+			INSERT INTO ${READS}.customers VALUES (1, 'Ada'), (2, 'Lin');
+			CREATE TABLE ${READS}.orders (
+				id int PRIMARY KEY, "customerId" int, quantity int, amount bigint, ratio numeric, label text
+			);
+			INSERT INTO ${READS}.orders VALUES
+				(1, 1, 2, ${LARGE}, 1.5, 'a'), (2, 1, 3, 5, 2.25, 'b'), (3, 2, 4, 7, 0.25, 'c');
+			CREATE TABLE ${READS}.samples (
+				id int PRIMARY KEY, "asNumber" bigint, "asString" bigint, plain bigint,
+				"decimalNumber" numeric, exact numeric, small int, wide bigint, undeclared bigint,
+				"storedNumeric" numeric
+			);
+			INSERT INTO ${READS}.samples VALUES (1, 42, 43, 44, 1.5, 2.5, 6, ${LARGE}, ${LARGE}, 45);
+			CREATE TABLE ${READS}.returned (id int PRIMARY KEY, undeclared bigint DEFAULT ${LARGE});
+			INSERT INTO ${READS}.returned VALUES (9, 8);
+			CREATE VIEW ${READS}.tallies AS SELECT id, amount::${READS}.tally AS tally FROM ${READS}.orders;
+		`);
+	});
+
+	afterAll(async () => {
+		await dropSchema(READS);
+		await closeTestDb();
+	});
+
+	describe('default', () => {
+		it('reads bigint aggregates as bigint and numeric ones as exact text', async () => {
+			const db = await orm();
+			await expect(
+				db.select('orders').columns(totals).all(),
+			).resolves.toStrictEqual([totalsRow]);
+		});
+
+		it('names the output or the column whose decimal a number cannot hold', async () => {
+			const db = await orm();
+			const pool = await getTestPool();
+			await expect(
+				db
+					.selectExpression(
+						numeric('0.1234567890123456789').as('n', { js: 'number' }),
+					)
+					.execute(),
+			).rejects.toThrow(
+				'Cannot convert decimal output "n" to number: value is not exactly representable as a JavaScript number.',
+			);
+			await pool.query(
+				`INSERT INTO ${READS}.samples (id, "decimalNumber") VALUES (2, 0.1234567890123456789)`,
+			);
+			try {
+				await expect(
+					db
+						.select('samples')
+						.columns(['decimalNumber'])
+						.where(eq('id', 2))
+						.all(),
+				).rejects.toThrow(
+					'Cannot convert decimal column "samples.decimalNumber" output key "decimalNumber" to number: value is not exactly representable as a JavaScript number.',
+				);
+			} finally {
+				await pool.query(`DELETE FROM ${READS}.samples WHERE id = 2`);
+			}
+		});
+
+		it('keeps the type min and max return for their column', async () => {
+			const db = await orm();
+			await expect(
+				db
+					.select('orders')
+					.columns([
+						fn('min', exprRef('amount')).as('least'),
+						fn('max', exprRef('amount')).as('most'),
+						fn('min', exprRef('quantity')).as('fewest'),
+						fn('max', exprRef('quantity')).as('largest'),
+					])
+					.all(),
+			).resolves.toStrictEqual([
+				{ least: 5n, most: LARGE, fewest: 2, largest: 4 },
+			]);
+		});
+
+		it('reads the count of every query shape as bigint', async () => {
+			const db = await orm();
+			await expect(
+				db
+					.select('orders')
+					.groupBy(['customerId'])
+					.count('id', 'n')
+					.orderBy('customerId')
+					.all(),
+			).resolves.toStrictEqual([
+				{ customerId: 1, n: 2n },
+				{ customerId: 2, n: 1n },
+			]);
+			await expect(
+				db
+					.select('orders')
+					.columns(['id', wCount().as('n')])
+					.orderBy('id')
+					.limit(1)
+					.all(),
+			).resolves.toStrictEqual([{ id: 1, n: 3n }]);
+			await expect(
+				db
+					.select('customers')
+					.columns(['id', subquery('orders').count().asExpr('n')])
+					.orderBy('id')
+					.limit(1)
+					.all(),
+			).resolves.toStrictEqual([{ id: 1, n: 3n }]);
+			await expect(
+				db
+					.withCte('counted')
+					.as(db.select('orders').columns([count().as('n')]))
+					.query((q: any) => q.select('counted').columns(['n']))
+					.all(),
+			).resolves.toStrictEqual([{ n: 3n }]);
+			await expect(
+				db.nql`orders | select count(*) as n`.all(),
+			).resolves.toStrictEqual([{ n: 3n }]);
+			await expect(
+				db.selectExpression(subquery('orders').count().asExpr('n')).execute(),
+			).resolves.toStrictEqual([{ n: 3n }]);
+			const streamed: unknown[] = [];
+			for await (const row of db
+				.select('orders')
+				.columns([count().as('n')])
+				.stream())
+				streamed.push(row);
+			expect(streamed).toStrictEqual([{ n: 3n }]);
+		});
+
+		it('reads an undeclared bigint column behind a star as bigint', async () => {
+			const db = await orm();
+			await expect(
+				db.select('returned').columns(['*']).where(eq('id', 9)).all(),
+			).resolves.toStrictEqual([{ id: 9, undeclared: 8n }]);
+			await expect(
+				db.insert('returned').values({ id: 1 }).returning(['*']).execute(),
+			).resolves.toStrictEqual([{ id: 1, undeclared: LARGE }]);
+		});
+
+		it('reads the default when the branches of a union disagree', async () => {
+			const db = await orm();
+			await expect(
+				db
+					.select('orders')
+					.columns([count().as('n')])
+					.unionAll(db.select('samples').columns([exprRef('asNumber').as('n')]))
+					.all(),
+			).resolves.toStrictEqual([{ n: 3n }, { n: 42n }]);
+			await expect(
+				db
+					.select('samples')
+					.columns([exprRef('asNumber').as('n')])
+					.unionAll(db.select('samples').columns([exprRef('plain').as('n')]))
+					.all(),
+			).resolves.toStrictEqual([{ n: 42n }, { n: 44n }]);
+		});
+
+		it('keeps null for a sum over no row, with and without an option', async () => {
+			const db = await orm();
+			const none = db.select('orders').where(eq('id', 0));
+			const sum = fn('sum', exprRef('quantity'));
+			await expect(none.columns([sum.as('n')]).all()).resolves.toStrictEqual([
+				{ n: null },
+			]);
+			await expect(
+				none.columns([sum.as('n', { js: 'number' })]).all(),
+			).resolves.toStrictEqual([{ n: null }]);
+		});
+
+		it('reads a domain over bigint as bigint', async () => {
+			const db = await orm();
+			await expect(
+				db
+					.select('tallies')
+					.columns([exprRef('tally').as('n')])
+					.where(eq('id', 1))
+					.all(),
+			).resolves.toStrictEqual([{ n: LARGE }]);
+		});
+
+		it('leaves an array of bigint and orm.sql() to the driver', async () => {
+			const db = await orm();
+			await expect(
+				db
+					.select('orders')
+					.columns([arrayAgg('amount').as('amounts')])
+					.where(eq('customerId', 2))
+					.all(),
+			).resolves.toStrictEqual([{ amounts: ['7'] }]);
+			const text = `SELECT count(*) AS n FROM ${READS}.orders WHERE id > $1`;
+			await expect(db.sql(text, [0]).all()).resolves.toStrictEqual([
+				{ n: '3' },
+			]);
+			await expect(
+				db.sql(text, [0], { bigintReads: { n: 'number' } }).all(),
+			).resolves.toStrictEqual([{ n: 3 }]);
+		});
+
+		it('gives a hook the converted value and the caller what the hook returns', async () => {
+			const seen: unknown[] = [];
+			const pool = await getTestPool();
+			const hooked = (replace: (rows: unknown) => unknown) =>
+				createOrm({
+					schema: readsSchema,
+					adapter: createPgAdapter(pool, {
+						model: readsSchema.model,
+						schemaName: READS,
+					}),
+					hooks: createHookManager().afterQuery(
+						<R>(_ctx: unknown, rows: R): R => {
+							seen.push(structuredClone(rows));
+							return replace(rows) as R;
+						},
+					),
+				}) as any;
+			const db = hooked(() => [{ n: 'from the hook' }]);
+			await expect(
+				db
+					.select('orders')
+					.columns([count().as('n')])
+					.all(),
+			).resolves.toStrictEqual([{ n: 'from the hook' }]);
+			expect(seen).toStrictEqual([[{ n: 3n }]]);
+			seen.length = 0;
+			const page = await hooked((rows) =>
+				(rows as any[]).map((row) =>
+					'_count' in row ? { _count: row._count + 4n } : row,
+				),
+			)
+				.select('orders')
+				.columns(['id'])
+				.orderBy('id')
+				.paginate({ page: 1, perPage: 2, withCount: true });
+			expect(page.data).toStrictEqual([{ id: 1 }, { id: 2 }]);
+			expect(seen).toContainEqual([{ _count: 3n }]);
+			expect(page.pagination.total).toBe(7);
+			expect(page.pagination.totalPages).toBe(4);
+		});
+
+		it('reads a query built without a projection', async () => {
+			await withPool(throwingNumbers(), async (_db, pool) => {
+				const text = "SELECT 7::int8 AS n, 1.50::numeric AS d WHERE $1 = 'x'";
+				await expect(
+					createPgAdapter(pool).execute(
+						compiledQueryFromProjection({
+							sql: text,
+							parameters: ['x'],
+							columnMetadata: new Map(),
+						}),
+					),
+				).resolves.toStrictEqual([{ n: 7n, d: '1.50' }]);
+			});
+		});
+	});
+
+	describe('connections', () => {
+		it('gives the same rows on a binary pool', async () => {
+			await withPool({ binary: true }, async (db, pool) => {
+				await expect(
+					db.select('orders').columns(totals).where(gt('id', 0)).all(),
+				).resolves.toStrictEqual([totalsRow]);
+				await expect(
+					db
+						.select('orders')
+						.columns([cast(literal('200'), 'integer').as('small')])
+						.where(eq('id', 1))
+						.all(),
+				).resolves.toStrictEqual([{ small: 200 }]);
+				await expect(
+					db
+						.sql(
+							`SELECT 200::int AS small, count(*) AS n FROM ${READS}.orders WHERE id > $1`,
+							[0],
+						)
+						.all(),
+				).resolves.toStrictEqual([{ small: 200, n: '3' }]);
+				const streamed: unknown[] = [];
+				for await (const row of db
+					.select('orders')
+					.columns([count().as('n')])
+					.where(gt('id', 0))
+					.stream())
+					streamed.push(row);
+				expect(streamed).toStrictEqual([{ n: 3n }]);
+				await pool.query(
+					'CREATE TEMP TABLE many (id int PRIMARY KEY); INSERT INTO many SELECT generate_series(1, 200)',
+				);
+				const many = createOrm({
+					schema: schema({
+						many: { id: { type: 'integer', primaryKey: true } },
+					}),
+					adapter: createPgAdapter(pool),
+				}) as any;
+				const options = { page: 1, perPage: 1, withCount: true };
+				const simple = many.select('many').columns(['id']).where(gt('id', 0));
+				expect(
+					(await simple.orderBy('id').paginate(options)).pagination.total,
+				).toBe(200);
+				const grouped = many
+					.select('many')
+					.columns(['id'])
+					.groupBy(['id'])
+					.where(gt('id', 0));
+				expect(
+					(await grouped.orderBy('id').paginate(options)).pagination.total,
+				).toBe(200);
+			});
+		});
+
+		it('gives the text values of other types on a binary pool', async () => {
+			await withPool({ binary: true }, async (db) => {
+				await expect(
+					db
+						.select('orders')
+						.columns([
+							cast(literal('1.5'), 'real').as('real'),
+							cast(literal('[-1:-1]={abc}'), 'text[]').as('list'),
+							fn('decode', literal('4142'), literal('hex')).as('bytes'),
+							cast(literal('{"label":"ok"}'), 'jsonb').as('document'),
+						])
+						.where(eq('id', 1))
+						.all(),
+				).resolves.toStrictEqual([
+					{
+						real: 1.5,
+						list: ['abc'],
+						bytes: Buffer.from('4142', 'hex'),
+						document: { label: 'ok' },
+					},
+				]);
+			});
+		});
+
+		it('never asks the pool for a bigint or numeric parser', async () => {
+			const asked: number[] = [];
+			const options = parsers((oid) => {
+				if (oid === 20 || oid === 1700) {
+					asked.push(oid);
+					throw new Error(`parser of type ${oid} requested`);
+				}
+				return oid === 25 ? (value: string) => `T${value}` : undefined;
+			});
+			await withPool(options, async (db) => {
+				await expect(
+					db
+						.select('orders')
+						.columns([...totals, fn('max', exprRef('label')).as('label')])
+						.all(),
+				).resolves.toStrictEqual([{ ...totalsRow, label: 'Tc' }]);
+				const read = db
+					.select('orders')
+					.columns(['id', wCount().as('n'), exprRef('ratio').as('ratio')])
+					.orderBy('id');
+				const streamed: unknown[] = [];
+				for await (const row of read.stream({ chunkSize: 1 }))
+					streamed.push(row);
+				expect(streamed).toStrictEqual([
+					{ id: 1, n: 3n, ratio: '1.5' },
+					{ id: 2, n: 3n, ratio: '2.25' },
+					{ id: 3, n: 3n, ratio: '0.25' },
+				]);
+				expect(asked).toStrictEqual([]);
+				expect((await read.cursorPaginate({ limit: 1 })).data).toStrictEqual([
+					{ id: 1, n: 3n, ratio: '1.5' },
+				]);
+				expect(asked).toStrictEqual([]);
+			});
+		});
+
+		it('keeps the pool parser in orm.sql() and a right grouped total beside it', async () => {
+			await withPool(
+				parsers((oid) =>
+					oid === 20 ? (value: string) => `P${value}` : undefined,
+				),
+				async (db) => {
+					await expect(
+						db
+							.sql(
+								`SELECT count(*) AS n FROM ${READS}.orders WHERE id > $1`,
+								[0],
+							)
+							.all(),
+					).resolves.toStrictEqual([{ n: 'P3' }]);
+					const page = await db
+						.select('orders')
+						.columns(['id'])
+						.groupBy(['id'])
+						.orderBy('id')
+						.paginate({ page: 1, perPage: 1, withCount: true });
+					expect(page.pagination.total).toBe(3);
+				},
+			);
+		});
+
+		it.each([{ binary: false }, { binary: true }])(
+			'aligns matchInput rows whatever the boolean parser (binary=$binary)',
+			async ({ binary }) => {
+				await withPool(
+					{
+						...parsers((oid) => {
+							if (oid === 20) throw new Error('parser of type 20 requested');
+							return oid === 16 ? () => 'mark' : undefined;
+						}),
+						binary,
+					},
+					async (_db, pool) => {
+						await pool.query(
+							"CREATE TEMP TABLE flags (id serial PRIMARY KEY, code text UNIQUE, active boolean); INSERT INTO flags (code, active) VALUES ('b', true)",
+						);
+						const db = createOrm({
+							schema: schema({
+								flags: {
+									id: {
+										type: 'integer',
+										primaryKey: true,
+										autoIncrement: true,
+									},
+									code: { type: 'text', unique: true },
+									active: 'boolean',
+								},
+							}),
+							adapter: createPgAdapter(pool),
+						});
+						await expect(
+							db
+								.upsert('flags')
+								.values([
+									{ code: 'a', active: true },
+									{ code: 'b', active: false },
+									{ code: 'c', active: false },
+								])
+								.onConflict(['code'])
+								.doNothing()
+								.returning(['code', 'active'], { matchInput: true })
+								.execute(),
+						).resolves.toStrictEqual([
+							{ code: 'a', active: 'mark' },
+							null,
+							{ code: 'c', active: 'mark' },
+						]);
+					},
+				);
+			},
+		);
+
+		it.each([{ binary: false }, { binary: true }])(
+			'exists() refuses a replaced boolean parser (binary=$binary)',
+			async ({ binary }) => {
+				await withPool(
+					{
+						...parsers((oid) =>
+							oid === 16
+								? (value: string) => (value === 't' ? 1 : 0)
+								: undefined,
+						),
+						binary,
+					},
+					async (db, pool) => {
+						const { orders } = db.tables;
+						const hooked = createOrm({
+							schema: readsSchema,
+							adapter: createPgAdapter(pool, { schemaName: READS }),
+							hooks: createHookManager().afterQuery((_context, rows) => rows),
+						});
+						for (const id of [1, 0])
+							for (const read of [
+								db.select('orders').where(eq('id', id)),
+								db.from(orders).where(eq(orders.id, id)),
+								hooked.select('orders').where(eq('id', id)),
+							])
+								await expect(read.exists()).rejects.toThrow(
+									/the database returned a boolean and the driver gave a value of type number.*keeps the driver's standard boolean parser/,
+								);
+					},
+				);
+				await withPool({ binary }, async (db) => {
+					const { orders } = db.tables;
+					for (const [id, found] of [
+						[1, true],
+						[0, false],
+					] as const) {
+						await expect(
+							db.select('orders').where(eq('id', id)).exists(),
+						).resolves.toBe(found);
+						await expect(
+							db.from(orders).where(eq(orders.id, id)).exists(),
+						).resolves.toBe(found);
+					}
+				});
+			},
+		);
+	});
+
+	describe('coalesce', () => {
+		it.each([
+			[['asString'], '43'],
+			[['asNumber'], 42],
+			[['plain'], 44n],
+			[['asString', 'asNumber'], '43'],
+			[['asNumber', 'asString'], '42'],
+			[['decimalNumber'], 1.5],
+			[['plain', 'decimalNumber'], 44],
+			[['small', 'exact'], '6'],
+			[['plain', 'asString'], 44n],
+			[['storedNumeric'], '45'],
+		] as const)(
+			'reads coalesce(%j) with the type of its row',
+			async (fields, value) => {
+				const db = await orm();
+				await expect(
+					db.select('samples').columns([]).coalesce(fields, 'n').all(),
+				).resolves.toStrictEqual([{ n: value }]);
+			},
+		);
+
+		it('refuses a number above 2^53 and follows its fields in columns()', async () => {
+			const db = await orm();
+			await expect(
+				db.select('samples').columns([]).coalesce(['wide'], 'n').all(),
+			).rejects.toThrow(RangeError);
+			await expect(
+				db
+					.select('samples')
+					.columns([
+						coalesce(['asString', 'asNumber'], 'n'),
+						coalesce(['asNumber', 'asString'], 'm'),
+					])
+					.all(),
+			).resolves.toStrictEqual([{ n: '43', m: '42' }]);
+		});
+
+		it('reads a wide numeric result as a number it holds exactly', async () => {
+			await (await getTestPool()).query(
+				`INSERT INTO ${READS}.samples (id, plain) VALUES (2, 18014398509481984)`,
+			);
+			try {
+				await expect(
+					(await orm())
+						.select('samples')
+						.columns([])
+						.coalesce(['plain', 'decimalNumber'], 'n')
+						.where(eq('id', 2))
+						.all(),
+				).resolves.toStrictEqual([{ n: 18014398509481984 }]);
+			} finally {
+				await (await getTestPool()).query(
+					`DELETE FROM ${READS}.samples WHERE id = 2`,
+				);
+			}
+		});
+
+		it('leaves a storage it does not recognise to the reported type', async () => {
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE ${READS}.stored (
+					id int, quoted int8, tallied ${READS}.tally, short int4, ratio numeric
+				);
+				INSERT INTO ${READS}.stored VALUES (1, ${LARGE}, ${LARGE}, 5, 1.5);
+			`);
+			const db = createOrm({
+				schema: schema({
+					stored: {
+						id: 'integer',
+						quoted: { type: 'integer', dbType: '"int8"' },
+						tallied: { type: 'integer', dbType: `${READS}.tally` },
+						short: { type: 'integer', dbType: '"int4"' },
+						ratio: { type: 'decimal', js: 'number' },
+					},
+				}),
+				adapter: createPgAdapter(pool, { schemaName: READS }),
+			}) as any;
+			try {
+				for (const field of ['quoted', 'tallied'] as const) {
+					await expect(
+						db.select('stored').columns([field]).all(),
+					).resolves.toStrictEqual([{ [field]: LARGE }]);
+					await expect(
+						db.select('stored').columns([]).coalesce([field], 'n').all(),
+					).resolves.toStrictEqual([{ n: LARGE }]);
+				}
+				// Quoted, `int4` is still the type the driver reads as a number.
+				await expect(
+					db
+						.select('stored')
+						.columns([])
+						.coalesce(['short', 'ratio'], 'n')
+						.all(),
+				).resolves.toStrictEqual([{ n: 5 }]);
+			} finally {
+				await pool.query(`DROP TABLE ${READS}.stored`);
+			}
+		});
+	});
+
+	describe('js option', () => {
+		it('reads a count and an average as asked', async () => {
+			const db = await orm();
+			await expect(
+				db
+					.select('orders')
+					.columns([
+						count().as('n', { js: 'number' }),
+						count().as('text', { js: 'string' }),
+						fn('avg', numeric('1.5')).as('mean', { js: 'number' }),
+					])
+					.all(),
+			).resolves.toStrictEqual([{ n: 3, text: '3', mean: 1.5 }]);
+		});
+
+		it('applies from each entry that names an output', async () => {
+			const db = await orm();
+			const n = { js: 'number' } as const;
+			const big = cast(literal(7), 'bigint');
+			await expect(
+				db
+					.select('orders')
+					.columns([
+						exprRef('amount').as('ref', n),
+						caseWhen(eq('id', 2), big).as('when', n),
+						caseWhen(eq('id', 9), big).else(big).as('otherwise', n),
+						wCount().as('windowed', n),
+						db.select('customers').count('id', 'c').asExpr('query', n),
+						subquery('customers')
+							.where(eq('id', 1))
+							.select('id')
+							.max('id')
+							.asExpr('largest'),
+						subquery('customers').count().asExpr('counted', n),
+						subquery('samples').select('plain').asExpr('built', n),
+					])
+					.where(eq('id', 2))
+					.all(),
+			).resolves.toStrictEqual([
+				{
+					ref: 5,
+					when: 7,
+					otherwise: 7,
+					windowed: 1,
+					query: 2,
+					largest: 1,
+					counted: 2,
+					built: 44,
+				},
+			]);
+			await expect(
+				db.selectExpression(big.as('n', n)).execute(),
+			).resolves.toStrictEqual([{ n: 7 }]);
+			await expect(
+				db
+					.selectExpression(subquery('samples').select('plain').asExpr('n', n))
+					.execute(),
+			).resolves.toStrictEqual([{ n: 44 }]);
+		});
+
+		it('leaves the declared read type of the column beside it', async () => {
+			const db = await orm();
+			await expect(
+				db
+					.select('samples')
+					.columns([
+						'asNumber',
+						exprRef('asNumber').as('n', { js: 'bigint' }),
+						'decimalNumber',
+						exprRef('decimalNumber').as('text', { js: 'string' }),
+					])
+					.all(),
+			).resolves.toStrictEqual([
+				{ asNumber: 42, n: 42n, decimalNumber: 1.5, text: '1.5' },
+			]);
+		});
+
+		it('emits the same SQL and parameters as without it', async () => {
+			const db = await orm();
+			const dump = (options?: { js: 'number' }) => {
+				const { sql: text, params } = db
+					.select('orders')
+					.columns([
+						op('+', exprRef('amount'), param(2)).as('n', options),
+						subquery('customers')
+							.where(eq('id', 1))
+							.count()
+							.asExpr('c', options),
+					])
+					.where(eq('id', 3))
+					.dump();
+				return { sql: text, params };
+			};
+			const expected = {
+				sql: `SELECT amount + $1 AS n, (SELECT count(*) FROM ${READS}.customers WHERE customers.id = $2) AS c FROM ${READS}.orders WHERE orders.id = $3`,
+				params: [2, 1, 3],
+			};
+			expect(dump()).toStrictEqual(expected);
+			expect(dump({ js: 'number' })).toStrictEqual(expected);
+		});
+
+		it('refuses a value the requested type cannot hold', async () => {
+			const db = await orm();
+			const read = (expression: ReturnType<typeof cast>, js: string) =>
+				db
+					.selectExpression(expression.as('n', { js: js as 'number' }))
+					.execute();
+			await expect(
+				read(cast(literal('9007199254740992'), 'bigint'), 'number'),
+			).rejects.toThrow(/output "n".*js: ?'bigint'/s);
+			for (const value of ['9007199254740992', '-9007199254740992'])
+				await expect(
+					read(cast(literal(value), 'bigint'), 'number'),
+				).rejects.toMatchObject({
+					name: 'RangeError',
+					message: expect.stringMatching(/output "n".*js: ?'bigint'/s),
+					statementExecuted: true,
+				});
+			for (const value of [
+				'0.12345678901234567890',
+				'1152921504606846976',
+				'NaN',
+			])
+				await expect(read(numeric(value), 'number')).rejects.toMatchObject({
+					name: 'RangeError',
+					statementExecuted: true,
+				});
+		});
+
+		it('refuses an output whose type it does not read, with and without a row', async () => {
+			const db = await orm();
+			for (const id of [1, 0]) {
+				const rows = db.select('orders').where(eq('id', id));
+				for (const expression of [
+					exprRef('label').as('n', { js: 'number' }),
+					boolFn('starts_with', exprRef('label'), literal('a')).as('n', {
+						js: 'number',
+					}),
+				])
+					await expect(rows.columns([expression]).all()).rejects.toMatchObject({
+						message: expect.stringMatching(
+							/"n" has a js option.*applies to bigint and numeric outputs: remove it, or cast the expression/,
+						),
+						statementExecuted: true,
+					});
+				await expect(
+					rows.columns([exprRef('ratio').as('n', { js: 'bigint' })]).all(),
+				).rejects.toMatchObject({
+					message: expect.stringMatching(
+						/"n" is numeric, which js: 'bigint' cannot read\. Use js: 'string' or js: 'number', or cast the expression to bigint\.$/,
+					),
+					statementExecuted: true,
+				});
+			}
+		});
+
+		it('marks a refusal after a statement that ran', async () => {
+			const db = await orm();
+			const wide = db
+				.select('orders')
+				.columns(['id', exprRef('amount').as('n', { js: 'number' })]);
+			await expect(wide.where(eq('id', 1)).all()).rejects.toMatchObject({
+				name: 'RangeError',
+				statementExecuted: true,
+			});
+			await withPool({}, async (own, pool) => {
+				const submitted = observeSubmittedQueries(pool);
+				try {
+					const stream = own
+						.select('orders')
+						.columns([exprRef('label').as('n', { js: 'number' })])
+						.stream();
+					await expect(stream.next()).rejects.toMatchObject({
+						statementExecuted: true,
+					});
+					const texts = submitted.calls.map(([query]) =>
+						typeof query === 'string' ? query : (query as any).text,
+					);
+					expect(texts.filter((text) => /^FETCH /.test(text))).toHaveLength(1);
+				} finally {
+					submitted.stop();
+				}
+			});
+			// Only the row read ahead holds the value: rows 3, 2, then 1.
+			await expect(
+				wide.orderBy('id', 'desc').cursorPaginate({ limit: 2 }),
+			).rejects.toMatchObject({ name: 'RangeError', statementExecuted: true });
+		});
+	});
+
+	describe('js option through CTEs and unions', () => {
+		const counted = (db: any, js?: 'number' | 'string') =>
+			db.select('orders').columns([count().as('n', js ? { js } : undefined)]);
+
+		/** `left UNION ALL (right)`, which no builder method writes. */
+		const nested = (left: any, right: any): SetOperationIntent => ({
+			kind: 'setOperation',
+			op: 'union',
+			all: true,
+			left: left.buildIntent(),
+			right: right.kind === 'setOperation' ? right : right.buildIntent(),
+		});
+		const runUnion = async (intent: SetOperationIntent) => {
+			const adapter = createPgAdapter(await getTestPool(), {
+				model: readsSchema.model,
+				schemaName: READS,
+			});
+			return adapter.execute(
+				adapter.compileSetOperation(intent, readsSchema.model),
+			);
+		};
+
+		it('follows a CTE column at the root and under a join alias', async () => {
+			const db = await orm();
+			const cte = db.withCte('sums').as(
+				db
+					.select('orders')
+					.columns([
+						'customerId',
+						fn('sum', exprRef('quantity')).as('n', { js: 'number' }),
+					])
+					.groupBy(['customerId']),
+			);
+			await expect(
+				cte
+					.query((q: any) =>
+						q.select('sums').columns(['n']).orderBy('customerId'),
+					)
+					.all(),
+			).resolves.toStrictEqual([{ n: 5 }, { n: 4 }]);
+			await expect(
+				cte
+					.query((q: any) =>
+						q
+							.select('customers')
+							.join('sums', {
+								as: 's',
+								on: eq('customers.id', exprRef('s.customerId')),
+							})
+							.columns(['id', exprRef('s.n').as('units')])
+							.orderBy('id'),
+					)
+					.all(),
+			).resolves.toStrictEqual([
+				{ id: 1, units: 5 },
+				{ id: 2, units: 4 },
+			]);
+		});
+
+		it('ignores an option of a text CTE column that is not selected', async () => {
+			const db = await orm();
+			await expect(
+				db
+					.withCte('named')
+					.as(
+						db
+							.select('orders')
+							.columns(['id', exprRef('label').as('n', { js: 'number' })]),
+					)
+					.query((q: any) => q.select('named').columns(['id']).orderBy('id'))
+					.all(),
+			).resolves.toStrictEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+		});
+
+		it('reads every row of a union with the option of its first branch', async () => {
+			const db = await orm();
+			await expect(
+				counted(db, 'number').unionAll(counted(db)).all(),
+			).resolves.toStrictEqual([{ n: 3 }, { n: 3 }]);
+			await expect(
+				counted(db, 'number').unionAll(counted(db, 'number')).all(),
+			).resolves.toStrictEqual([{ n: 3 }, { n: 3 }]);
+			const fraction = db
+				.select('orders')
+				.columns([numeric('1.5').as('n', { js: 'number' })])
+				.where(eq('id', 1));
+			await expect(
+				counted(db, 'number').unionAll(fraction).all(),
+			).resolves.toStrictEqual([{ n: 3 }, { n: 1.5 }]);
+			await expect(
+				runUnion(
+					nested(
+						counted(db, 'number'),
+						nested(counted(db), counted(db, 'number')),
+					),
+				),
+			).resolves.toStrictEqual([{ n: 3 }, { n: 3 }, { n: 3 }]);
+		});
+
+		it('settles two declared number columns of different families', async () => {
+			const db = await orm();
+			const branches = (options?: { js: 'number' }) =>
+				db
+					.select('samples')
+					.columns([exprRef('asNumber').as('n', options)])
+					.unionAll(
+						db.select('samples').columns([exprRef('decimalNumber').as('n')]),
+					)
+					.all();
+			await expect(branches({ js: 'number' })).resolves.toStrictEqual([
+				{ n: 42 },
+				{ n: 1.5 },
+			]);
+			await expect(branches()).rejects.toThrow(
+				/align the set-operation branches/,
+			);
+			// The same two columns, one level further down.
+			const number = (field: string, options?: { js: 'number' }) =>
+				db.select('samples').columns([exprRef(field).as('n', options)]);
+			const inner = () => nested(number('asNumber'), number('decimalNumber'));
+			// The option on one output settles nothing for the output beside it.
+			const pair = (left: any, right: any) =>
+				db.select('samples').columns([left.as('n'), right.as('m')]);
+			await expect(
+				runUnion(
+					nested(
+						db
+							.select('samples')
+							.columns([
+								exprRef('plain').as('n', { js: 'number' }),
+								cast(literal(1), 'bigint').as('m'),
+							]),
+						nested(
+							pair(exprRef('plain'), exprRef('asNumber')),
+							pair(exprRef('plain'), exprRef('decimalNumber')),
+						),
+					),
+				),
+			).rejects.toThrow(/numeric result for "m".*align the set-operation/);
+			await expect(
+				runUnion(nested(number('plain', { js: 'number' }), inner())),
+			).resolves.toStrictEqual([{ n: 44 }, { n: 42 }, { n: 1.5 }]);
+			await expect(runUnion(nested(number('plain'), inner()))).rejects.toThrow(
+				/align the set-operation branches/,
+			);
+		});
+
+		it('settles a recursive CTE of different families where it is selected', async () => {
+			const db = await orm();
+			const chain = db.recursive('chain', {
+				base: db.select('samples').columns([exprRef('asNumber').as('n')]),
+				step: db.select('samples').columns([exprRef('decimalNumber').as('n')]),
+			});
+			await expect(
+				chain.columns([exprRef('n').as('n', { js: 'string' })]).all(),
+			).resolves.toStrictEqual([{ n: '42' }, { n: '1.5' }]);
+			await expect(chain.columns(['n']).all()).rejects.toThrow(
+				/align the set-operation branches/,
+			);
+		});
+
+		it('refuses an option the first branch does not have', async () => {
+			const db = await orm();
+			const late = /^Output "n" asks for js: .*first branch/s;
+			expect(() => counted(db).unionAll(counted(db, 'number')).dump()).toThrow(
+				late,
+			);
+			expect(() =>
+				counted(db, 'number').unionAll(counted(db, 'string')).dump(),
+			).toThrow(late);
+			await expect(
+				runUnion(
+					nested(counted(db), nested(counted(db), counted(db, 'number'))),
+				),
+			).rejects.toThrow(late);
+			expect(() =>
+				db
+					.recursive('chain', {
+						base: db
+							.select('orders')
+							.columns(['id', 'amount'])
+							.where(eq('id', 2)),
+						step: db
+							.select('chain')
+							.columns([
+								'id',
+								exprRef('chain.amount').as('amount', { js: 'number' }),
+							])
+							.where(eq('id', 0)),
+					})
+					.columns(['amount'])
+					.dump(),
+			).toThrow(/"?amount"?.*first branch/s);
+		});
+
+		it('refuses an option whose position a star leaves open', async () => {
+			const db = await orm();
+			const star = () => db.select('returned').columns(['*']);
+			const named = (js?: 'number') =>
+				db
+					.select('returned')
+					.columns([
+						'id',
+						cast(literal(8), 'bigint').as('n', js ? { js } : undefined),
+					]);
+			expect(() => star().unionAll(named('number')).dump()).toThrow(
+				/position of output "n", which has a js option, is open in a set operation because of a '\*'\. Name the columns/,
+			);
+			// After the last star, a position is known from the right.
+			const suffixed = (js?: 'number' | 'string') =>
+				db
+					.select('returned')
+					.columns([
+						'*',
+						cast(literal(8), 'bigint').as('n', js ? { js } : undefined),
+					])
+					.where(eq('id', 9));
+			await expect(
+				suffixed('number').unionAll(suffixed('number')).all(),
+			).resolves.toStrictEqual([
+				{ id: 9, undeclared: 8n, n: 8 },
+				{ id: 9, undeclared: 8n, n: 8 },
+			]);
+			expect(() =>
+				suffixed('number').unionAll(suffixed('string')).dump(),
+			).toThrow(/"n" asks for js: 'string' in a later branch/);
+			// The first branch governs its own position whatever follows it.
+			await expect(
+				named('number')
+					.where(eq('id', 9))
+					.unionAll(star().where(eq('id', 9)))
+					.all(),
+			).resolves.toStrictEqual([
+				{ id: 9, n: 8 },
+				{ id: 9, n: 8 },
+			]);
+		});
+
+		it('lets the first branch decide where a nested union would be ambiguous', async () => {
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE ${READS}.single (n bigint);
+				INSERT INTO ${READS}.single VALUES (9);
+			`);
+			const single = schema({
+				single: { n: { type: 'bigint', js: 'number' } },
+			});
+			const adapter = createPgAdapter(pool, {
+				model: single.model,
+				schemaName: READS,
+			});
+			const db = createOrm({ schema: single, adapter }) as any;
+			const run = (js?: 'string') =>
+				adapter.execute(
+					adapter.compileSetOperation(
+						nested(
+							db
+								.select('single')
+								.columns([exprRef('n').as('n', js ? { js } : undefined)]),
+							nested(
+								db.select('single').columns(['n']),
+								db.select('single').columns(['*']),
+							),
+						),
+						single.model,
+					),
+				);
+			try {
+				await expect(run('string')).resolves.toStrictEqual([
+					{ n: '9' },
+					{ n: '9' },
+					{ n: '9' },
+				]);
+				await expect(run()).rejects.toThrow(/the position of "n" is ambiguous/);
+			} finally {
+				await pool.query(`DROP TABLE ${READS}.single`);
+			}
+		});
+
+		it('keeps the option of a recursive anchor whose step selects a star', async () => {
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE ${READS}.single (n bigint);
+				INSERT INTO ${READS}.single VALUES (9);
+			`);
+			const db = createOrm({
+				schema: schema({ single: { n: 'bigint' } }),
+				adapter: createPgAdapter(pool, { schemaName: READS }),
+			}) as any;
+			const chain = () =>
+				db.recursive('chain', {
+					base: db
+						.select('single')
+						.columns([exprRef('n').as('n', { js: 'number' })]),
+					step: db.select('single').columns(['*']),
+				});
+			try {
+				await expect(chain().columns(['n']).all()).resolves.toStrictEqual([
+					{ n: 9 },
+					{ n: 9 },
+				]);
+				await expect(chain().all()).resolves.toStrictEqual([
+					{ n: 9 },
+					{ n: 9 },
+				]);
+				// The anchor's own star, with the option after it.
+				const starred = () =>
+					db.recursive('chain', {
+						base: db
+							.select('single')
+							.columns([
+								'*',
+								cast(literal(7), 'bigint').as('m', { js: 'number' }),
+							]),
+						step: db
+							.select('single')
+							.columns(['n', cast(literal(8), 'bigint').as('m')]),
+					});
+				await expect(starred().columns(['m']).all()).resolves.toStrictEqual([
+					{ m: 7 },
+					{ m: 8 },
+				]);
+				await expect(starred().all()).resolves.toStrictEqual([
+					{ n: 9n, m: 7 },
+					{ n: 9n, m: 8 },
+				]);
+			} finally {
+				await pool.query(`DROP TABLE ${READS}.single`);
+			}
+		});
+
+		it('reads both rows of a recursive CTE with the option of its anchor', async () => {
+			const db = await orm();
+			const chain = db.recursive('chain', {
+				base: db
+					.select('orders')
+					.columns(['id', exprRef('amount').as('amount', { js: 'number' })])
+					.where(eq('id', 2)),
+				step: db
+					.select('chain')
+					.columns([
+						op('+', exprRef('chain.id'), literal(1)).as('id'),
+						'amount',
+					])
+					.where(eq('id', 2)),
+			});
+			const rows = [
+				{ id: 2, amount: 5 },
+				{ id: 3, amount: 5 },
+			];
+			await expect(
+				chain.columns(['id', 'amount']).orderBy('id').all(),
+			).resolves.toStrictEqual(rows);
+			// Every column of the CTE, whose body names them.
+			await expect(chain.orderBy('id').all()).resolves.toStrictEqual(rows);
+		});
+
+		it('takes the option of a CTE column in a union as a declared read type', async () => {
+			const db = await orm();
+			// The option set on the body of `counted`, which NQL has no syntax for.
+			const read = async (
+				text: string,
+				options: Record<string, 'number' | 'string'> = { counted: 'number' },
+			) => {
+				const { ast, errors } = compileNql(text, readsSchema.model);
+				expect(errors).toEqual([]);
+				const bindings = structuredClone(ast!.bindings!);
+				for (const [name, body] of bindings)
+					for (const column of (body as any).select.columns)
+						column.js = options[name];
+				const adapter = createPgAdapter(await getTestPool(), {
+					model: readsSchema.model,
+					schemaName: READS,
+				});
+				return adapter.execute(
+					adapter.compile({ ...ast!, bindings }, { model: readsSchema.model }),
+				);
+			};
+			await expect(
+				read(`orders | select count(*) as n | bind counted
+orders | select count(*) as n | union all (counted | select n)`),
+			).resolves.toStrictEqual([{ n: 3n }, { n: 3n }]);
+			await expect(
+				read(`orders | select count(*) as n | bind counted
+counted | select n | union all (orders | select count(*) as n)`),
+			).resolves.toStrictEqual([{ n: 3n }, { n: 3n }]);
+			await expect(
+				read(`orders | select count(*) as n | bind counted
+counted | select n | union all (counted | select n)`),
+			).resolves.toStrictEqual([{ n: 3 }, { n: 3 }]);
+			await expect(
+				read(
+					`orders | select count(*) as n | bind counted
+orders | select count(*) as n | bind written
+counted | select n | union all (written | select n)`,
+					{ counted: 'number', written: 'string' },
+				),
+			).resolves.toStrictEqual([{ n: 3n }, { n: 3n }]);
+			await expect(
+				db
+					.recursive('chain', {
+						base: db
+							.select('orders')
+							.columns([
+								'id',
+								exprRef('amount').as('left', { js: 'number' }),
+								exprRef('amount').as('right'),
+							])
+							.where(eq('id', 2)),
+						step: db
+							.select('chain')
+							.columns([
+								op('+', exprRef('chain.id'), literal(1)).as('id'),
+								exprRef('chain.right').as('left'),
+								exprRef('chain.left').as('right'),
+							])
+							.where(eq('id', 2)),
+					})
+					.columns(['id', 'left', 'right'])
+					.orderBy('id')
+					.all(),
+			).resolves.toStrictEqual([
+				{ id: 2, left: 5, right: 5n },
+				{ id: 3, left: 5, right: 5n },
+			]);
+		});
+	});
+
+	describe('js option where it is not an output', () => {
+		it('is refused before anything is sent', async () => {
+			await withPool({}, async (db, pool) => {
+				const submitted = observeSubmittedQueries(pool);
+				try {
+					const counting = (options?: { js: 'number' }) =>
+						subquery('customers').count().asExpr('n', options);
+					const js = { js: 'number' } as const;
+					const cased = (options?: { js: 'number' }) =>
+						db.selectExpression(
+							caseWhen(gt(counting(options), 1), literal('many'))
+								.else(literal('few'))
+								.as('size'),
+						);
+					const places = [
+						(options?: typeof js) => cased(options).execute(),
+						(options?: typeof js) =>
+							db
+								.select('orders')
+								.columns(['id'])
+								.where(gt(counting(options), 1))
+								.all(),
+						(options?: typeof js) =>
+							db
+								.select('orders')
+								.columns(['id'])
+								.orderBy(counting(options))
+								.all(),
+						(options?: typeof js) => {
+							const selected = counting(options);
+							return db
+								.select('orders')
+								.columns(['id', selected])
+								.orderBy(selected)
+								.all();
+						},
+					];
+					const wholeRow = op(
+						'@@@',
+						exprRef('orders.*').as('n', js),
+						literal('a'),
+					);
+					const attempts = [
+						...places.map((place) => () => place(js)),
+						() =>
+							db
+								.select('orders')
+								.columns([wholeRow.as('match')])
+								.all(),
+						() => db.select('orders').columns(['id']).where(wholeRow).all(),
+						() =>
+							db
+								.selectExpression(
+									db
+										.select('orders')
+										.columns([exprRef('amount').as('n', js)])
+										.where(eq('id', 1))
+										.asExpr('v'),
+								)
+								.execute(),
+						() =>
+							db
+								.selectExpression(
+									db
+										.select('orders')
+										.columns([rowNumber().orderBy('id').as('n', js)])
+										.where(eq('id', 1))
+										.asExpr('v'),
+								)
+								.execute(),
+					];
+					for (const attempt of attempts)
+						await expect((async () => attempt())()).rejects.toThrow(
+							/'n' is (used inside another expression|selected inside a subquery).*not an output/,
+						);
+					expect(submitted.calls).toStrictEqual([]);
+					await expect(cased().execute()).resolves.toStrictEqual([
+						{ size: 'many' },
+					]);
+					expect(submitted.calls).toHaveLength(1);
+					for (const [index, place] of places.entries()) {
+						submitted.calls.length = 0;
+						await expect(place(), `place ${index}`).resolves.toBeDefined();
+						expect(submitted.calls).toHaveLength(1);
+					}
+					await expect(
+						db
+							.select('orders')
+							.columns(['id', exprRef('amount').as('n', { js: 'string' })])
+							.orderBy('n')
+							.limit(1)
+							.all(),
+					).resolves.toStrictEqual([{ id: 2, n: '5' }]);
+				} finally {
+					submitted.stop();
+				}
+			});
+		});
+
+		it.each(['param', 'literal'] as const)(
+			'refuses a %s with an option in a branch, a filter and an assigned value',
+			async (kind) => {
+				await withPool({}, async (db, pool) => {
+					const submitted = observeSubmittedQueries(pool);
+					try {
+						const value = (js: boolean): any => {
+							const bare: any = kind === 'param' ? param(5) : literal(5);
+							return js ? bare.as('n', { js: 'number' }) : bare;
+						};
+						const places: ((operand: any) => any)[] = [
+							(operand) =>
+								db
+									.select('orders')
+									.columns([
+										caseWhen(eq('id', 1), operand).else(literal(0)).as('v'),
+									]),
+							(operand) =>
+								db
+									.select('orders')
+									.columns([
+										caseWhen(eq('id', 1), literal(0)).else(operand).as('v'),
+									]),
+							(operand) =>
+								db.select('orders').columns(['id']).where(eq('id', operand)),
+							(operand) =>
+								db
+									.select('orders')
+									.columns(['id'])
+									.count('id', 'c')
+									.groupBy(['id'])
+									.having(gt('c', operand)),
+							(operand) =>
+								db
+									.update('orders')
+									.set({ amount: operand })
+									.where(eq('id', 99)),
+							// A list accepts no other expression than param() (#1064).
+							...(kind === 'param'
+								? [
+										(operand: any) =>
+											db
+												.select('orders')
+												.columns(['id'])
+												.where(inArray('id', [operand])),
+									]
+								: []),
+						];
+						for (const place of places) {
+							await expect(
+								(async () => place(value(true)).execute())(),
+							).rejects.toThrow(/'n' is used inside another expression/);
+						}
+						expect(submitted.calls).toStrictEqual([]);
+						for (const place of places) await place(value(false)).execute();
+						expect(submitted.calls).toHaveLength(places.length);
+					} finally {
+						submitted.stop();
+					}
+				});
+			},
+		);
+
+		it('refuses one alias with two read types and keeps equal ones as one output', async () => {
+			const db = await orm();
+			const twice = (left?: 'number' | 'string', right?: 'number') =>
+				db
+					.select('orders')
+					.columns([
+						exprRef('amount').as('n', left ? { js: left } : undefined),
+						exprRef('amount').as('n', right ? { js: right } : undefined),
+					])
+					.where(eq('id', 2))
+					.all();
+			await expect((async () => twice(undefined, 'number'))()).rejects.toThrow(
+				/conflicting public key 'n'/,
+			);
+			await expect((async () => twice('number'))()).rejects.toThrow(
+				/conflicting public key 'n'/,
+			);
+			await expect((async () => twice('string', 'number'))()).rejects.toThrow(
+				/conflicting public key 'n'/,
+			);
+			await expect(twice('number', 'number')).resolves.toStrictEqual([
+				{ n: 5 },
+			]);
+		});
 	});
 });

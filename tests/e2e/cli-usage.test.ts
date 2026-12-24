@@ -114,6 +114,203 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		}
 	});
 
+	it('uses the named schema, or public, whatever the search_path', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const database = testSchema();
+		const administrator = await getTestPool();
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		await administrator.query(
+			`CREATE DATABASE ${quoteIdent(database)} TEMPLATE template0`,
+		);
+		const url = new URL(databaseUrl);
+		url.pathname = `/${database}`;
+		const fixture = new Pool({ connectionString: url.toString() });
+		// PostgreSQL finds the tables of tenant_a first: no command may use them.
+		url.searchParams.set('options', '-c search_path=tenant_a,public');
+		const db = ['--db', url.toString()];
+		const run = (...args: string[]) => {
+			const { status, stdout, stderr } = execute(directory, args);
+			return { status, stdout, output: `${stdout}\n${stderr}` };
+		};
+		const relations = async (schema: string) =>
+			(
+				await fixture.query<{ name: string }>(
+					`SELECT c.relname AS name FROM pg_class c
+					 WHERE c.relnamespace = $1::regnamespace AND c.relkind IN ('r', 'i')
+					   AND c.relname NOT LIKE 'dbsp\\_ledger\\_%'
+					 ORDER BY c.relname COLLATE "C"`,
+					[schema],
+				)
+			).rows.map((row) => row.name);
+		try {
+			await fixture.query(`
+				CREATE SCHEMA tenant_a;
+				CREATE SCHEMA tenant_b;
+				CREATE TABLE tenant_a.departments (id integer PRIMARY KEY);
+				CREATE TABLE tenant_a.employees (id integer PRIMARY KEY, note text);
+			`);
+			await writeFile(
+				join(directory, 'dbsp.schema.ts'),
+				`import { ref, schema } from '@dbsp/core';
+export default schema({
+	departments: { id: { type: 'integer', primaryKey: true } },
+	employees: {
+		id: { type: 'integer', primaryKey: true },
+		name: { type: 'string', index: true },
+		department_id: ref('departments'),
+	},
+});
+`,
+			);
+
+			for (const [target, option] of [
+				['public', []],
+				['tenant_b', ['tenant_b']],
+			] as const) {
+				const named = option.flatMap((name) => ['--schema', name]);
+				const schemaName = option.flatMap((name) => ['--schema-name', name]);
+
+				const generated = run('generate', 'ddl', ...schemaName);
+				expect(generated.status, generated.output).toBe(0);
+				expect(generated.stdout.trimEnd()).toBe(
+					`CREATE TABLE "${target}"."departments" (
+  "id" INTEGER NOT NULL,
+  CONSTRAINT "pk_departments" PRIMARY KEY ("id")
+);
+
+CREATE TABLE "${target}"."employees" (
+  "id" INTEGER NOT NULL,
+  "name" VARCHAR(255) NOT NULL,
+  "department_id" INTEGER NOT NULL,
+  CONSTRAINT "pk_employees" PRIMARY KEY ("id")
+);
+
+ALTER TABLE "${target}"."employees" ADD CONSTRAINT "fk_employees_department_id" FOREIGN KEY ("department_id") REFERENCES "${target}"."departments" ("id");
+
+CREATE INDEX "idx_employees_name" ON "${target}"."employees" ("name");
+
+CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("department_id");`,
+				);
+
+				await runPgReinitializePreflight({
+					pool: fixture,
+					schemas: [target],
+					declarations: {
+						version: 1,
+						digest: `cli-schema-${target}`,
+						declarations: [],
+					},
+					writeAdoptionFile: async () => {},
+				});
+				// Nothing is there yet, although the other schemas have the tables.
+				const missing = run('verify', ...db, '--json', ...schemaName);
+				expect(missing.status, missing.output).toBe(1);
+				expect(JSON.parse(missing.stdout)).toMatchObject({
+					valid: false,
+					dbTables: [],
+				});
+
+				const migrate = [
+					'migrate',
+					'./dbsp.schema.ts',
+					...db,
+					'--format',
+					'json',
+				];
+				const applied = run(...migrate, ...named);
+				expect(applied.status, applied.output).toBe(0);
+				expect(JSON.parse(applied.stdout)).toMatchObject({
+					outcome: 'applied',
+					schema: target,
+				});
+				expect(await relations(target)).toEqual([
+					'departments',
+					'employees',
+					'idx_employees_department_id',
+					'idx_employees_name',
+					'pk_departments',
+					'pk_employees',
+				]);
+				expect(
+					(
+						await fixture.query(
+							`SELECT c.relnamespace::regnamespace::text AS schema, c.relname AS name
+							 FROM pg_constraint k JOIN pg_class c ON c.oid = k.confrelid
+							 WHERE k.contype = 'f' AND k.conrelid = $1::regclass`,
+							[`${target}.employees`],
+						)
+					).rows,
+				).toEqual([{ schema: target, name: 'departments' }]);
+				const again = run(...migrate, ...named);
+				expect(again.status, again.output).toBe(0);
+				expect(JSON.parse(again.stdout)).toMatchObject({ outcome: 'no-drift' });
+
+				const verified = run('verify', ...db, '--json', ...schemaName);
+				expect(verified.status, verified.output).toBe(0);
+				expect(JSON.parse(verified.stdout)).toMatchObject({
+					valid: true,
+					dbTables: ['departments', 'employees'],
+				});
+
+				const inspected = run(
+					'inspect',
+					'table:employees',
+					...db,
+					...named,
+					'--format',
+					'json',
+				);
+				expect(inspected.status, inspected.output).toBe(0);
+				const { rows } = await fixture.query<{ oid: string }>(
+					'SELECT $1::regclass::oid::text AS oid',
+					[`${target}.employees`],
+				);
+				expect(JSON.parse(inspected.stdout)).toMatchObject({
+					address: { schema: target, kind: 'table', name: 'employees' },
+					ledger: { scope: 'schema', schema: target },
+					projection: { ledger: { scope: 'schema', schema: target } },
+					live: {
+						kind: 'present',
+						catalogueIdentity: { value: { oid: rows[0]?.oid } },
+					},
+				});
+			}
+
+			// Each release ends the management of its own table only.
+			const release = ['release', 'table:employees', ...db, '--format', 'json'];
+			for (const [option, outcome] of [
+				[['--schema', 'tenant_b'], 'released'],
+				[['--schema', 'tenant_b'], 'release-refused'],
+				[[], 'released'],
+				[[], 'release-refused'],
+			] as const) {
+				const released = run(...release, ...option);
+				expect(JSON.parse(released.stdout), released.output).toMatchObject({
+					outcome,
+				});
+			}
+
+			expect(await relations('tenant_a')).toEqual([
+				'departments',
+				'departments_pkey',
+				'employees',
+				'employees_pkey',
+			]);
+			expect(
+				(
+					await fixture.query(
+						"SELECT to_regclass('tenant_a.dbsp_ledger_event') AS ledger",
+					)
+				).rows,
+			).toEqual([{ ledger: null }]);
+		} finally {
+			await fixture.end();
+			await administrator.query(`DROP DATABASE ${quoteIdent(database)}`);
+		}
+	}, 240_000);
+
 	it('executes every managed-workflow example as written', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');

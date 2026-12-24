@@ -78,8 +78,8 @@ describe('#982 multi-hop relation .join() on PostgreSQL', () => {
 			.orderBy('path')
 			.execute();
 		expect(rows).toEqual([
-			{ path: '/def.ts', n: '2' },
-			{ path: null, n: '2' },
+			{ path: '/def.ts', n: 2n },
+			{ path: null, n: 2n },
 		]);
 	});
 });

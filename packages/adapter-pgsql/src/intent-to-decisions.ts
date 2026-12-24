@@ -6,6 +6,7 @@
  */
 
 import type {
+	ColumnJsReadType,
 	OrderByIntent,
 	QueryIntent,
 	SelectIntent,
@@ -128,6 +129,8 @@ function convertSelect(
 			const expr = exprUnknown as Record<string, unknown>;
 			const kind =
 				typeof expr.kind === 'string' ? expr.kind : String(expr.kind);
+			const requestedJs = (expr as { readonly js?: ColumnJsReadType }).js;
+			const requested = requestedJs !== undefined && { requestedJs };
 			// Core resolves a CASE's conditions; the compiler reads the expression intent.
 			if (kind === 'case') {
 				decisions.push({
@@ -135,6 +138,7 @@ function convertSelect(
 					expressionIntent: expr,
 					table: rootTable,
 					...(typeof expr.as === 'string' && { alias: expr.as }),
+					...requested,
 				});
 				continue;
 			}
@@ -142,7 +146,11 @@ function convertSelect(
 			if (!handler) {
 				throw new UnknownSelectExpressionKindError(kind);
 			}
+			const first = decisions.length;
 			handler(expr, rootTable, decisions, applyFilterIntent);
+			if (requested)
+				for (let index = first; index < decisions.length; index++)
+					decisions[index] = { ...decisions[index]!, ...requested };
 		}
 
 		return decisions;
