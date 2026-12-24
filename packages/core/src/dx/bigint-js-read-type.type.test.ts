@@ -130,11 +130,30 @@ declare const maybeRelationNames:
 	| { as: 'editor'; inverse: { name: 'articles'; many: true } }
 	| undefined;
 declare const nullableOrText: { type: 'integer'; nullable: true } | 'text';
+declare const eitherStorage:
+	| { type: 'bigint'; js: 'number' }
+	| { type: 'decimal' };
+declare const unionType: { type: 'integer' | 'decimal' };
+declare const unionTypeJs: { type: 'bigint' | 'decimal'; js: 'number' };
+declare const textOrDecimal: { type: 'text' | 'decimal' };
+declare const optionalType: { type?: 'integer' };
+declare const optionalReferences: { references?: readonly ['code'] };
+declare const flag: boolean;
 
 function conditionalSchema() {
 	return schema({
 		users: { id: 'integer', name: 'text' },
-		accounts: { id: 'bigint' },
+		accounts: {
+			id: 'bigint',
+			code: { type: 'integer', unique: true },
+			amount: { type: 'decimal', unique: true },
+		},
+		ledgers: { number: { type: 'bigint', unique: true } },
+		bridges: { key: ref('accounts', optionalReferences) },
+		keyed: {
+			id: 'integer',
+			number: { type: 'bigint', primaryKey: flag },
+		},
 		posts: {
 			id: 'integer',
 			maybeNullable: ref('users', maybeNullable),
@@ -145,7 +164,22 @@ function conditionalSchema() {
 			refOptionalJs: ref('users', optionalJs),
 			refMaybeJs: ref('accounts', maybeJs),
 			refMaybeType: ref('accounts', maybeType),
-			editorId: ref('users', maybeRelationNames),
+			refTextOrDecimal: ref('users', textOrDecimal),
+			refOptionalType: ref('accounts', optionalType),
+			refOptionalReferences: ref('accounts', optionalReferences),
+			refEitherTarget: flag
+				? ref('ledgers', { references: ['number'] })
+				: ref('accounts', { references: ['amount'] }),
+			refThroughBridge: ref('bridges', { references: ['key'] }),
+			refMaybeKey: ref('keyed'),
+			reviewerId: ref('users', maybeRelationNames),
+			refNullable: ref('users', { nullable: true }),
+			columnNullable: { type: 'integer', nullable: true },
+			columnOptionalNullable: { type: 'integer', ...optionalNullable },
+			decimalEitherNullable: { type: 'decimal', ...eitherNullable },
+			columnEitherStorage: eitherStorage,
+			columnUnionType: unionType,
+			columnUnionTypeJs: unionTypeJs,
 			columnEitherNullable: { type: 'integer', ...eitherNullable },
 			columnEitherJs: eitherJs,
 			columnUnionJs: unionJs,
@@ -169,7 +203,20 @@ type ConditionalReads = {
 	refOptionalJs: bigint | number;
 	refMaybeJs: bigint | number;
 	refMaybeType: bigint | string;
-	editorId: number | string;
+	refTextOrDecimal: string;
+	refOptionalType: bigint | number;
+	refOptionalReferences: bigint | number | string;
+	refEitherTarget: bigint | string;
+	refThroughBridge: bigint | number | string;
+	refMaybeKey: bigint | number | string;
+	reviewerId: number | string;
+	refNullable: number | string | null;
+	columnNullable: number | null;
+	columnOptionalNullable: number | null;
+	decimalEitherNullable: string | null;
+	columnEitherStorage: number | string;
+	columnUnionType: number | string;
+	columnUnionTypeJs: number;
 	columnEitherNullable: number | null;
 	columnEitherJs: string | number;
 	columnUnionJs: string | number;
@@ -187,33 +234,67 @@ type _ConditionalTable = Expect<
 		ConditionalReads
 	>
 >;
+// A write accepts null only when every branch makes the column nullable.
 type _ConditionalNullInput = Expect<
 	Equal<
 		{
-			[K in keyof ConditionalReads]: null extends ConditionalInput[K]
-				? true
-				: false;
-		},
+			[K in keyof ConditionalInput]: null extends ConditionalInput[K]
+				? K
+				: never;
+		}[keyof ConditionalInput],
+		'refNullable' | 'columnNullable'
+	>
+>;
+// Exact decimals also accept a number on write, whichever branch applies.
+type _ConditionalDecimalInput = Expect<
+	Equal<
+		Pick<
+			Mutable<ConditionalInput>,
+			| 'decimalEitherNullable'
+			| 'columnUnionType'
+			| 'refEitherTarget'
+			| 'refTextOrDecimal'
+		>,
 		{
-			[K in keyof ConditionalReads]: null extends ConditionalReads[K]
-				? true
-				: false;
+			decimalEitherNullable: number | string;
+			columnUnionType: number | string;
+			refEitherTarget: bigint | number | string;
+			refTextOrDecimal: number | string;
 		}
 	>
 >;
+
+const relatedSchema = schema({
+	accounts: { id: 'bigint' },
+	posts: {
+		id: 'integer',
+		accountId: ref('accounts', eitherNullable),
+	},
+	replies: { id: 'integer', postId: ref('posts', { as: 'post' }) },
+});
+type RelatedPost = NonNullable<
+	(typeof relatedSchema)['tables']['replies']['post']['_type']
+>;
+type _RelatedRow = Expect<
+	Equal<
+		RelatedPost['accountId'],
+		(typeof relatedSchema)['tables']['posts']['accountId']['_type']
+	>
+>;
+type _RelatedRead = Expect<Equal<RelatedPost['accountId'], bigint | null>>;
 
 /** Compile-only: reads that one branch of the options makes wrong. */
 export function conditionalMisuse(
 	row: ConditionalRow,
 	tables: ConditionalSchema['tables'],
 ) {
-	// @ts-expect-error the column is null when the nullable branch applies
+	// @ts-expect-error the column may be null when the nullable branch applies
 	const id: string | number = row.maybeNullable;
 	// @ts-expect-error no branch reads a bigint
 	const big: bigint = row.refEitherJs;
-	// @ts-expect-error the relation is named 'editor' only when the options are given
+	// @ts-expect-error without the options, the relation is named 'reviewer'
 	tables.posts.editor;
-	// @ts-expect-error the inverse is named 'articles' only when the options are given
+	// @ts-expect-error without the options, the inverse has the default name
 	tables.users.articles;
 	return [id, big];
 }

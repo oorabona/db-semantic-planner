@@ -136,7 +136,7 @@ parentId: ref('categories', {
 | `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
 | `roles` | Required for self-referential tables: `{ parent, children }` |
 
-Options may be chosen at run time. The row type then covers every branch, and `orm.tables` lists no relation whose name depends on the branch:
+`nullable`, `js`, `type` and `references` may be chosen at run time. The row type then includes what each choice reads, and a write accepts `null` only when every choice makes the column nullable. When the relation name depends on the choice, the types of `orm.tables` do not list the relation; at run time, `orm.tables` has it under the chosen name.
 
 ```typescript
 import { ref, schema } from '@dbsp/core';
@@ -144,10 +144,11 @@ import { ref, schema } from '@dbsp/core';
 function buildSchema(options?: { nullable: true; as: 'editor' }) {
   return schema({
     users: { id: 'integer', name: 'text' },
-    posts: { id: 'integer', editorId: ref('users', options) },
+    posts: { id: 'integer', reviewerId: ref('users', options) },
   });
 }
-// The row type of posts.editorId includes null, whether options are given or not.
+// Rows: posts.reviewerId is number | string | null.
+// Relation: 'editor' with the options, 'reviewer' without them.
 ```
 
 The planner uses these relations to auto-resolve `.include()` calls and choose optimal join strategies.
