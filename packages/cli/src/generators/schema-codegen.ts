@@ -135,9 +135,13 @@ function emitDefault(d: unknown): string {
 }
 
 function stringRecord(value: object): string {
-	const entries = Object.entries(value).map(
-		([key, item]) => `[${singleQuoteEscape(key)}]: ${emitValue(key, item)}`,
-	);
+	const entries = Object.entries(value).map(([key, item]) => {
+		if (typeof item !== 'string')
+			throw new Error(
+				`[schema-codegen] Unrecognized value of ${key}: ${String(item)}`,
+			);
+		return `[${singleQuoteEscape(key)}]: ${singleQuoteEscape(item)}`;
+	});
 	return `{ ${entries.join(', ')} }`;
 }
 

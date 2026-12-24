@@ -69,6 +69,8 @@ export function schemaName(name: string, casing: DbCasing): string {
 /**
  * Whether `schema()` gives a primary key to the translated table, and its columns.
  * They are in database names, and their order may differ from the one of `schema()`.
+ * A foreign key counts even when the model does not have its column, which a role
+ * may not be allowed to read: `schema()` then gives no key.
  */
 export function translatedPrimaryKey(
 	table: TableIR,
