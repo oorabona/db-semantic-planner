@@ -38,7 +38,9 @@ function lostConnectionError(cause: Error): Error {
 }
 
 /** Watches a client just taken from a pool. */
-export function watchPgCheckout<Client extends object>(client: Client): Client {
+function watchPgCheckout<Client extends object>(client: Client): Client {
+	// The caller reports a pool that gives no client.
+	if (client == null) return client;
 	const emitter = client as {
 		on?: (event: 'error', listener: ErrorListener) => unknown;
 		removeListener?: (event: 'error', listener: ErrorListener) => unknown;
@@ -72,11 +74,16 @@ export function connectPgCheckout(
 	pool: Pool | { connect(): Promise<object> },
 ): Promise<object> {
 	if (!(pool instanceof pg.Pool)) return pool.connect().then(watchPgCheckout);
-	return new Promise((resolve, reject) => {
-		pool.connect((error, client) => {
+	return new Promise((deliver, reject) => {
+		const returned: unknown = pool.connect((error, client) => {
 			if (client === undefined) reject(error);
-			else resolve(watchPgCheckout(client));
+			else deliver(watchPgCheckout(client));
 		});
+		// A pool class of the application may give its client through a promise only.
+		if (returned instanceof Promise)
+			returned.then((client?: object) => {
+				if (client) deliver(watchPgCheckout(client));
+			}, reject);
 	});
 }
 
@@ -94,10 +101,9 @@ export function notePgCheckoutError(client: object, error: unknown): void {
 	if (checkout === undefined || !(error instanceof Error)) return;
 	const { code, severity } = error as { code?: unknown; severity?: unknown };
 	if (severity === 'FATAL' || severity === 'PANIC') {
-		// PostgreSQL's reason replaces a socket error that came first.
-		checkout.fatal ??= error;
-		if (checkout.lost?.cause !== checkout.fatal)
-			checkout.lost = lostConnectionError(checkout.fatal);
+		// A certain reason replaces a presumed one, or a socket error.
+		checkout.fatal = error;
+		checkout.lost = lostConnectionError(error);
 	} else if (
 		// PostgreSQL localizes severity, so only the driver's event confirms this.
 		severity !== 'ERROR' &&
@@ -105,6 +111,12 @@ export function notePgCheckoutError(client: object, error: unknown): void {
 		SESSION_ENDING_SQLSTATES.has(code)
 	)
 		checkout.fatal ??= error;
+}
+
+/** Why the pool must drop a client: its session ended, or probably did. */
+export function pgCheckoutEnding(client: object): Error | undefined {
+	const checkout = checkouts.get(client);
+	return checkout?.fatal ?? checkout?.lost;
 }
 
 /** Sends a statement on a client, unless its connection is known to be lost. */
@@ -124,10 +136,10 @@ export async function queryPgCheckout<Result>(
 
 /** Stops watching a client, before its release. Returns why the pool must drop it. */
 export function endPgCheckout(client: object): Error | undefined {
-	const checkout = checkouts.get(client);
+	const ending = pgCheckoutEnding(client);
+	checkouts.get(client)?.stopListening();
 	checkouts.delete(client);
-	checkout?.stopListening();
-	return checkout?.fatal ?? checkout?.lost;
+	return ending;
 }
 
 /** Stops watching a client and gives it back. A lost one leaves the pool. */

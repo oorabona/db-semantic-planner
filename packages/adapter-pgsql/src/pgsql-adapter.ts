@@ -9,6 +9,7 @@ import {
 	connectPgCheckout,
 	lostPgCheckout,
 	notePgCheckoutError,
+	queryPgCheckout,
 	releasePgCheckout,
 } from './pool-checkout.js';
 import { assertRelationalOutput } from './relational-output.js';
@@ -9849,7 +9850,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const client = await connectPgCheckout(executor);
 			let releaseError: Error | boolean | undefined;
 			try {
-				return await submitOnClient(client);
+				return await queryPgCheckout(client, () => submitOnClient(client));
 			} catch (error) {
 				releaseError = error instanceof Error ? error : true;
 				throw error;

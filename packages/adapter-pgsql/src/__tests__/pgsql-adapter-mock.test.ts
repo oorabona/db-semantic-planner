@@ -509,6 +509,37 @@ describe('PgAdapter.withPinnedConnection', () => {
 		},
 	);
 
+	it.each(['callback', 'promise'])(
+		'takes the client of a derived pool that answers with a %s',
+		async (answer) => {
+			const client = makeClient(async () => ({
+				rows: [{ n: 1 }],
+				rowCount: 1,
+				command: 'SELECT',
+			}));
+			class ApplicationPool extends Pool {
+				override connect(): Promise<PoolClient>;
+				override connect(
+					done: (error?: Error, client?: PoolClient) => void,
+				): void;
+				override async connect(
+					done?: (error?: Error, client?: PoolClient) => void,
+				): Promise<PoolClient | undefined> {
+					if (answer === 'promise') return client;
+					done?.(undefined, client);
+					return undefined;
+				}
+			}
+
+			await expect(
+				createPgAdapter(new ApplicationPool()).withPinnedConnection((pinned) =>
+					pinned.executeRaw('SELECT 1'),
+				),
+			).resolves.toEqual([{ n: 1 }]);
+			expect(client.release).toHaveBeenCalledTimes(1);
+		},
+	);
+
 	it('listens before the driver reads what follows the greeting', async () => {
 		const message = (type: string, body: Buffer) => {
 			const length = Buffer.alloc(4);

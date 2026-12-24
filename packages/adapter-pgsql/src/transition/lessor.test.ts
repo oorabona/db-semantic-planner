@@ -813,43 +813,46 @@ describe('withPgTransitionRunLock cleanup', () => {
 		});
 	});
 
-	it('keeps the result when the session ends during the unlock', async () => {
-		const ended = Object.assign(
-			new Error('terminating connection due to idle-session timeout'),
-			{ severity: 'FATAL', code: '57P05' },
-		);
-		const client = {
-			query: vi.fn(async (sql: string) => {
-				if (sql.includes('pg_try_advisory_lock'))
-					return { rows: [{ locked: true }] };
-				if (sql === 'SHOW client_encoding')
-					return { rows: [{ client_encoding: 'UTF8' }] };
-				if (sql.includes('FROM pg_catalog.pg_locks'))
-					return {
-						rows: [
-							{
-								run_lock_held: true,
-								session_user: 'dbsp',
-								current_user: 'dbsp',
-								standard_conforming_strings: 'on',
-								search_path: 'public',
-								client_encoding: 'UTF8',
-								time_zone: 'Etc/UTC',
-							},
-						],
-					};
-				if (sql.includes('pg_advisory_unlock')) throw ended;
-				return { rows: [] };
-			}),
-			release: vi.fn(),
-		};
-		const pool = { connect: vi.fn(async () => client) } as unknown as Pool;
+	it.each(['FATAL', 'FATALE'])(
+		'keeps the result when the session ends during the unlock: %s',
+		async (severity) => {
+			const ended = Object.assign(
+				new Error('terminating connection due to idle-session timeout'),
+				{ severity, code: '57P05' },
+			);
+			const client = {
+				query: vi.fn(async (sql: string) => {
+					if (sql.includes('pg_try_advisory_lock'))
+						return { rows: [{ locked: true }] };
+					if (sql === 'SHOW client_encoding')
+						return { rows: [{ client_encoding: 'UTF8' }] };
+					if (sql.includes('FROM pg_catalog.pg_locks'))
+						return {
+							rows: [
+								{
+									run_lock_held: true,
+									session_user: 'dbsp',
+									current_user: 'dbsp',
+									standard_conforming_strings: 'on',
+									search_path: 'public',
+									client_encoding: 'UTF8',
+									time_zone: 'Etc/UTC',
+								},
+							],
+						};
+					if (sql.includes('pg_advisory_unlock')) throw ended;
+					return { rows: [] };
+				}),
+				release: vi.fn(),
+			};
+			const pool = { connect: vi.fn(async () => client) } as unknown as Pool;
 
-		await expect(
-			withPgTransitionRunLock(pool, 'run:ended', async () => 'done'),
-		).resolves.toEqual({ kind: 'acquired', value: 'done' });
-		expect(client.release.mock.calls).toEqual([[ended]]);
-	});
+			await expect(
+				withPgTransitionRunLock(pool, 'run:ended', async () => 'done'),
+			).resolves.toEqual({ kind: 'acquired', value: 'done' });
+			expect(client.release.mock.calls).toEqual([[ended]]);
+		},
+	);
 
 	it('preserves the primary result and skips unlock after the locked backend dies', async () => {
 		const dead = Object.assign(

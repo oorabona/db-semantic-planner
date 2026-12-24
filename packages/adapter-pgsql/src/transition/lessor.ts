@@ -14,8 +14,8 @@ import {
 	connectPgCheckout,
 	endPgCheckout,
 	lostPgCheckout,
+	pgCheckoutEnding,
 	queryPgCheckout,
-	watchPgCheckout,
 } from '../pool-checkout.js';
 import { classifyPgWrite } from './database-writability.js';
 
@@ -113,7 +113,7 @@ export function createPgTransitionLessor(pool: Pool): TransitionLessor {
 export async function acquirePgTransitionClient(
 	pool: Pool,
 ): Promise<PgTransitionClientLease> {
-	const client = await pool.connect();
+	const client = await connectPgCheckout(pool);
 	// Capture the way to close this connection before reading the member that
 	// decides whether it must be closed, so a getter cannot remove the only
 	// cleanup left on the very path that needs it.
@@ -121,6 +121,7 @@ export async function acquirePgTransitionClient(
 	const release = readMember(client, 'release');
 	const query = readMember(client, 'query');
 	if (typeof release !== 'function' || typeof query !== 'function') {
+		if (client) endPgCheckout(client);
 		if (typeof release === 'function') {
 			const rejection = new Error(
 				'createPgTransitionLessor acquired a malformed pg lease without query(); ' +
@@ -148,7 +149,6 @@ export async function acquirePgTransitionClient(
 				'acquired lease could be returned. Pass a pg Pool.',
 		);
 	}
-	watchPgCheckout(client);
 	let released = false;
 	const releaseLease = (error?: unknown) => {
 		// The client of a second release may already serve another caller.
@@ -321,7 +321,7 @@ export async function withPgTransitionRunLock<T>(
 						'PostgreSQL transition run lock cleanup failed: pg_advisory_unlock did not confirm ownership',
 					);
 			} catch (error) {
-				if (!lostPgCheckout(client) && !isDeadPgConnectionError(error))
+				if (!pgCheckoutEnding(client) && !isDeadPgConnectionError(error))
 					cleanupFailure = new Error(
 						`PostgreSQL transition run lock cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
 					);
