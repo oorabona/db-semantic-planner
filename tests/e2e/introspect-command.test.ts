@@ -347,6 +347,113 @@ void dbSchema.tables.parents.child;
 		);
 	});
 
+	it('recreates the type of each foreign key column, and a chain of shared primary keys (#1743, #1530)', async () => {
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".departments (department_key uuid PRIMARY KEY, id integer UNIQUE NOT NULL);
+			CREATE TABLE "${source}".employees (
+				id integer PRIMARY KEY, department_id integer REFERENCES "${source}".departments (id)
+			);
+			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".middle (id integer PRIMARY KEY REFERENCES "${source}".parent);
+			CREATE TABLE "${source}".leaf (id integer PRIMARY KEY REFERENCES "${source}".middle);
+			CREATE TABLE "${source}".archives (id bigint PRIMARY KEY REFERENCES "${source}".departments (id));
+			CREATE TABLE "${source}".left_side (left_key integer PRIMARY KEY, id integer UNIQUE);
+			CREATE TABLE "${source}".right_side (
+				right_key integer PRIMARY KEY, id integer UNIQUE REFERENCES "${source}".left_side (id)
+			);
+			ALTER TABLE "${source}".left_side ADD FOREIGN KEY (id) REFERENCES "${source}".right_side (id);
+		`);
+		const loaded = await exportCatalog(source);
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			model: loaded.model,
+			schema: target,
+		});
+		for (const statement of generateDDL(desired)) await pool.query(statement);
+		const { rows } = await pool.query(
+			`SELECT conrelid::regclass::text AS source_table, format_type(atttypid, atttypmod) AS type,
+			        pg_get_constraintdef(c.oid) AS definition
+			 FROM pg_constraint c JOIN pg_attribute ON attrelid = conrelid AND attnum = conkey[1]
+			 WHERE connamespace = $1::regnamespace AND contype IN ('f', 'p') ORDER BY 1, contype`,
+			[target],
+		);
+		expect(rows).toEqual([
+			{
+				source_table: `${target}.archives`,
+				type: 'bigint',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.departments(id)`,
+			},
+			{
+				source_table: `${target}.archives`,
+				type: 'bigint',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.departments`,
+				type: 'uuid',
+				definition: 'PRIMARY KEY (department_key)',
+			},
+			{
+				source_table: `${target}.employees`,
+				type: 'integer',
+				definition: `FOREIGN KEY (department_id) REFERENCES ${target}.departments(id)`,
+			},
+			{
+				source_table: `${target}.employees`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.leaf`,
+				type: 'integer',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.middle(id)`,
+			},
+			{
+				source_table: `${target}.leaf`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.left_side`,
+				type: 'integer',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.right_side(id)`,
+			},
+			{
+				source_table: `${target}.left_side`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (left_key)',
+			},
+			{
+				source_table: `${target}.middle`,
+				type: 'integer',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.parent(id)`,
+			},
+			{
+				source_table: `${target}.middle`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.parent`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.right_side`,
+				type: 'integer',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.left_side(id)`,
+			},
+			{
+				source_table: `${target}.right_side`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (right_key)',
+			},
+		]);
+	});
+
 	it('requires the FK alias when two constraints use one column to reference different keys of the same table', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();
