@@ -165,8 +165,6 @@ jobs:
           pattern: coverage-e2e-*
           path: coverage/profiles
           merge-multiple: true
-      - name: Drop the converge shard's profile
-        run: rm -r coverage/profiles/e2e-converge
       - name: Merge the unit and E2E profiles
         run: node scripts/coverage-merge.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
