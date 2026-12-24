@@ -889,4 +889,54 @@ describe('#877 hierarchy shortcut execution', () => {
 			});
 		}
 	}
+
+	it.each([
+		['listAncestors', 'parent_tenant'],
+		['listDescendants', 'parent_tenant'],
+		['listAncestors', 'parent_tenant, parent_local'],
+		['listDescendants', 'parent_tenant, parent_local'],
+	] as const)(
+		'refuses %s through a composite self-reference with %s',
+		async (method, parentId) => {
+			const composite = schema(
+				{
+					nodes: {
+						tenant_id: 'integer',
+						local_id: 'integer',
+						parent_tenant: { type: 'integer', nullable: true },
+						parent_local: { type: 'integer', nullable: true },
+					},
+				},
+				{
+					nodes: {
+						foreignKeys: [
+							ref('nodes', {
+								name: 'nodes_parent_fk',
+								columns: ['parent_tenant', 'parent_local'],
+								references: ['tenant_id', 'local_id'],
+								as: 'parent',
+								inverse: 'children',
+							}),
+						],
+					},
+				},
+			);
+			const execute = vi.fn();
+			const fake = Object.create(
+				createPgCompileOnlyAdapter({ model: composite.model }),
+			) as ReturnType<typeof createPgCompileOnlyAdapter>;
+			Object.defineProperty(fake, 'connectionAvailability', {
+				value: { status: 'available' },
+			});
+			Object.defineProperty(fake, 'execute', { value: execute });
+			const orm = createOrm({ schema: composite, adapter: fake });
+			// Only that the call is refused with a message: which layer refuses a
+			// composite key is not part of the contract. nodeId names a column of
+			// the fixture, so the refusal is not about a missing one.
+			await expect(
+				orm[method]('nodes', 1, { parentId, nodeId: 'tenant_id' }),
+			).rejects.toThrow(/\S/);
+			expect(execute).not.toHaveBeenCalled();
+		},
+	);
 });
