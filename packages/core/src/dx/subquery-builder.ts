@@ -136,7 +136,7 @@ export class SubqueryBuilder {
 				fn,
 				`subquery('${this._from}') selects ${
 					selected === undefined ? 'an expression' : `'${selected}'`
-				} and aggregates '${field}', but an aggregate replaces the selection. Aggregate the selected column, or drop .select() to aggregate another column of '${this._from}'.`,
+				} and aggregates '${field}', but an aggregate replaces the selection. Drop .select() and aggregate a column of '${this._from}'.`,
 			);
 		const clone = this.clone();
 		clone._aggregate = { fn, field };

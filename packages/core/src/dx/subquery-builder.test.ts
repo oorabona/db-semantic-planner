@@ -706,17 +706,23 @@ describe('edge cases', () => {
 			() => subquery('scores').select(literal(0)).max('score'),
 			'an expression',
 		],
+		[
+			'max',
+			() =>
+				subquery('scores')
+					.select(new ExpressionRef({ kind: 'column', column: 'id' }))
+					.max('score'),
+			"'id'",
+		],
 	])(
 		'refuses %s of a column other than the selected one (#1475)',
 		(name, build, selected, field = 'score') => {
+			expect(build).toThrowError(InvalidOperationError);
 			expect(build).toThrowError(
-				Object.assign(
-					new InvalidOperationError(
-						name,
-						`subquery('scores') selects ${selected} and aggregates '${field}', but an aggregate replaces the selection. Aggregate the selected column, or drop .select() to aggregate another column of 'scores'.`,
-					),
-					{ code: 'DBSP_E005' },
-				),
+				expect.objectContaining({
+					code: 'DBSP_E005',
+					message: `Invalid ${name}: subquery('scores') selects ${selected} and aggregates '${field}', but an aggregate replaces the selection. Drop .select() and aggregate a column of 'scores'.`,
+				}),
 			);
 		},
 	);

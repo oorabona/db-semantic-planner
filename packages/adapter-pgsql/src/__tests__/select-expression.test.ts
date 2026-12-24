@@ -1597,16 +1597,15 @@ describe('subquery fields and selectExpression leaves (ADR 0011 delivery 6)', ()
 				'count',
 				'users.id',
 			],
-		] as const)
+		] as const) {
+			expect(build).toThrowError(InvalidOperationError);
 			expect(build).toThrowError(
-				Object.assign(
-					new InvalidOperationError(
-						method,
-						`subquery('posts') selects 'id' and aggregates '${aggregated}', but an aggregate replaces the selection. Aggregate the selected column, or drop .select() to aggregate another column of 'posts'.`,
-					),
-					{ code: 'DBSP_E005' },
-				),
+				expect.objectContaining({
+					code: 'DBSP_E005',
+					message: `Invalid ${method}: subquery('posts') selects 'id' and aggregates '${aggregated}', but an aggregate replaces the selection. Drop .select() and aggregate a column of 'posts'.`,
+				}),
 			);
+		}
 	});
 
 	it('AC14 selectExpression leaves: constants, subqueries and expressions; columns are refused', () => {
