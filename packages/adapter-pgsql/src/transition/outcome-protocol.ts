@@ -46,6 +46,7 @@ import {
 	withPinnedGeneratedPostconditionSession,
 } from '../ddl/generated-postcondition-verifier.js';
 import { DEFAULT_DDL_LOCK_TIMEOUT_MS } from '../ddl/lock-timeout.js';
+import { connectPgCheckout, releasePgCheckout } from '../pool-checkout.js';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
 import { classifyPgWrite } from './database-writability.js';
@@ -172,7 +173,7 @@ export async function withPgOutcomeSession<T>(
 	work: (session: TransitionJournalQueryable) => Promise<T>,
 ): Promise<T> {
 	if (!isPoolQueryable(executor)) return work(executor);
-	const session = await executor.connect();
+	const session = await connectPgCheckout(executor);
 	let failed = false;
 	let failure: unknown;
 	try {
@@ -182,7 +183,8 @@ export async function withPgOutcomeSession<T>(
 		failure = error;
 		throw error;
 	} finally {
-		session.release(
+		releasePgCheckout(
+			session,
 			compromisedPgOutcomeSessions.get(session) ??
 				(!failed || isConfirmedPgServerError(failure)
 					? undefined

@@ -150,7 +150,8 @@ attempts.
 
 dbsp calls `pool.query({ name, text, values })` directly for pooled executions;
 node-postgres owns checkout, query error handling, release, and backpressure. dbsp
-does not attach a client error listener. The application must still handle idle
+attaches a client error listener only while it holds a connection of the pool
+itself, for a transaction for example. The application must still handle idle
 pool-client failures with `pool.on('error', handler)` as node-postgres requires.
 Names are derived from a truncated SHA-256 digest of the complete SQL text in the
 reserved `dbsp_ps_` namespace. The same SQL therefore has the same name across

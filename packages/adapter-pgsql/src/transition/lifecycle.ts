@@ -52,6 +52,7 @@ import {
 } from '../physical-model/automatic-indexes.js';
 import type { PgPhysicalModel } from '../physical-model/index.js';
 import { resolvePgAutomaticIndexes } from '../physical-model/index.js';
+import { observedPgUniqueConstraintsByTable } from '../physical-model/observed-constraints.js';
 import { DBSP_META_SCHEMA, DBSP_TRANSITION_RUN_TABLE } from './constants.js';
 import {
 	createPgExecutionContract,
@@ -302,11 +303,14 @@ export async function planPgTransitionRun(
 		transitionIndexView(physical.model, automatic),
 		observedForeignKeyView(
 			physical.model,
-			transitionIndexView(
-				current,
-				[],
-				false,
-				inventory === undefined ? [] : automatic,
+			observedUniqueConstraintView(
+				transitionIndexView(
+					current,
+					[],
+					false,
+					inventory === undefined ? [] : automatic,
+				),
+				observedPgUniqueConstraintsByTable(current),
 			),
 			pgLiveForeignKeyFacts(current) ?? [],
 			schema,
@@ -392,6 +396,20 @@ export async function planPgTransitionRun(
 		run,
 		proofContext,
 	};
+}
+
+/** The live constraints in the field where the comparator reads the declared ones. */
+function observedUniqueConstraintView(
+	model: ModelIR,
+	observed: ReturnType<typeof observedPgUniqueConstraintsByTable>,
+): ModelIR {
+	const tables = new Map(model.tables);
+	for (const [key, table] of tables) {
+		const uniqueConstraints = observed.get(table.name);
+		if (uniqueConstraints !== undefined)
+			tables.set(key, { ...table, uniqueConstraints });
+	}
+	return { ...model, tables, getTable: (name) => tables.get(name) };
 }
 
 function transitionIndexView(

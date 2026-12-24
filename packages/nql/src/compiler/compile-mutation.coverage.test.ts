@@ -20,9 +20,18 @@ import type {
 	WhereComparisonIntent,
 	WhereInIntent,
 } from '@dbsp/types';
+import { EXPRESSION_BRAND } from '@dbsp/types';
+import { issuedValueMark } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
+import { NqlErrorCodes } from '../errors/types.js';
 import { compile } from '../index.js';
 import type { CompileResult } from './index.js';
+
+/** An assignment value that core compiles as SQL, not as a bound parameter. */
+function expectExpressionValue(value: unknown, intent: unknown): void {
+	expect(issuedValueMark(value, EXPRESSION_BRAND)).toBe(true);
+	expect((value as { intent: unknown }).intent).toEqual(intent);
+}
 
 type MutationWithWhere = UpdateIntent | DeleteIntent;
 
@@ -621,10 +630,11 @@ describe('compile-mutation: edge cases', () => {
 
 		const insert = result.mutation as InsertIntent;
 		expect(insert.values[0]!.name).toBe('click');
-		// now() in value context → special $fn object
-		expect(insert.values[0]!.created_at).toEqual({
-			$fn: 'now',
-			$args: [],
+		// #1815: now() compiles as an expression value, never as a bound object
+		expectExpressionValue(insert.values[0]!.created_at, {
+			kind: 'function',
+			name: 'now',
+			args: [],
 		});
 	});
 
@@ -634,9 +644,10 @@ describe('compile-mutation: edge cases', () => {
 		);
 
 		const update = result.mutation as UpdateIntent;
-		expect(update.set.updated_at).toEqual({
-			$fn: 'now',
-			$args: [],
+		expectExpressionValue(update.set.updated_at, {
+			kind: 'function',
+			name: 'now',
+			args: [],
 		});
 	});
 
@@ -726,6 +737,72 @@ describe('compile-mutation: RETURNING with alias', () => {
 		expect(result.errors[0]?.message).toMatch(
 			/Mutation RETURNING cannot mix `select \*` with explicit projection items/,
 		);
+	});
+
+	it('refuses a relation star in the select after a mutation (#1823)', () => {
+		const result = compile(
+			"insert into users set name = 'Alice' | select id, posts.*",
+			null,
+		);
+
+		expect(result.success).toBe(false);
+		expect(result.errors.map((e) => e.message)).toEqual([
+			"The select after a mutation can only return columns of the written table, not 'posts.*'. Read the relation in a separate query, before the mutation if the mutation deletes its rows.",
+		]);
+	});
+
+	it('names an unaliased expression after a mutation by its position (#1823)', () => {
+		const result = compile(
+			"update users set name = 'B' where id = 1 | select id, case when id = 1 then 'a' else 'b' end",
+			null,
+		);
+
+		expect(result.success).toBe(false);
+		expect(result.errors.map((e) => e.message)).toEqual([
+			"The select after a mutation can only return columns, and item 2 is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and read them in a following '<name> | select ...'.",
+		]);
+	});
+
+	it.each([
+		[
+			"update users set name = 'B' where id = 1 | select distinct *",
+			"The select after a mutation cannot be distinct: it returns every written row. Bind its rows with '| bind <name>' and read them in a following '<name> | select distinct ...'.",
+		],
+		[
+			"update users set name = 'B' where id = 1 | select id, posts.author.*",
+			"The select after a mutation can only return columns of the written table, not 'posts.author.*'. Read the relation in a separate query, before the mutation if the mutation deletes its rows.",
+		],
+		[
+			'delete from users where id = 1 | select posts.*',
+			"The select after a mutation can only return columns of the written table, not 'posts.*'. Read the relation in a separate query, before the mutation if the mutation deletes its rows.",
+		],
+		[
+			"update users set name = 'B' where id = 1 | select upper(name) as n | bind w\nw | select n",
+			"The select after a mutation can only return columns, and 'n' is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and read them in a following '<name> | select ...'.",
+		],
+		[
+			'users | select name | bind src\ninsert into users from src | select lower(name) as n',
+			"The select after a mutation can only return columns, and 'n' is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and read them in a following '<name> | select ...'.",
+		],
+		[
+			`update users set name = 'B' where id = 1 | select upper(name) as "say ""hi"""`,
+			`The select after a mutation can only return columns, and 'say "hi"' is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and read them in a following '<name> | select ...'.`,
+		],
+	])('refuses %s with its code and message (#1823)', (text, message) => {
+		const result = compile(text, null);
+
+		expect(result.success).toBe(false);
+		expect(result.errors.map((e) => [e.code, e.message])).toEqual([
+			[NqlErrorCodes.SEM_INVALID_SYNTAX, message],
+		]);
+	});
+
+	it('returns only the last select after a mutation, as a read does (#1823)', () => {
+		const result = compileNql(
+			"update users set name = 'B' where id = 1 | select distinct upper(name) as n, posts.* | select id",
+		);
+
+		expect((result.mutation as UpdateIntent).returning).toEqual(['id']);
 	});
 
 	it('rejects duplicate RETURNING output names', () => {
