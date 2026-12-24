@@ -3950,7 +3950,6 @@ describe('CASE expression enhancements', () => {
 		const orm = createOrm({
 			schema: testSchema,
 			adapter: createPgCompileOnlyAdapter({ model: testSchema.model }),
-			suppressDxWarnings: true,
 		});
 		const level = 'high';
 		const dump =
@@ -4641,7 +4640,6 @@ describe('typed function intent arguments (#1116)', () => {
 	const orm = createOrm({
 		schema: db,
 		adapter: createPgCompileOnlyAdapter({ model: db.model }),
-		suppressDxWarnings: true,
 	});
 	const T = orm.tables;
 	const tf = (name: string, args: readonly unknown[] | undefined) =>

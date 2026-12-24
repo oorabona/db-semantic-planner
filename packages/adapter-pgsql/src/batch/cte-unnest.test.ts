@@ -334,7 +334,6 @@ describe('SC-14b: a scalar body on a CTE is a nested select (#1040)', () => {
 		return createOrm({
 			schema: db,
 			adapter: createPgCompileOnlyAdapter({ model: db.model }),
-			suppressDxWarnings: true,
 		});
 	};
 	type Orm = ReturnType<typeof ormOf>;
@@ -900,17 +899,14 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 	const o = createOrm({
 		schema: plainDb,
 		adapter: createPgCompileOnlyAdapter({ model: plainDb.model }),
-		suppressDxWarnings: true,
 	});
 	const of = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter({ model: filteredDb.model }),
-		suppressDxWarnings: true,
 	});
 	const oc = createOrm({
 		schema: collisionDb,
 		adapter: createPgCompileOnlyAdapter({ model: collisionDb.model }),
-		suppressDxWarnings: true,
 	}).withSchema('t1');
 	type Out = { sql?: string; params?: readonly unknown[]; error?: string };
 	const result = (
@@ -1354,7 +1350,6 @@ describe('a query body CTE (#1190)', () => {
 				model: model.model,
 				...(dbCasing !== undefined && { dbCasing }),
 			}),
-			suppressDxWarnings: true,
 		});
 	const orm = ormOf(postsOnly);
 	const orm2 = ormOf(both);
@@ -1558,7 +1553,6 @@ describe('a query body CTE (#1190)', () => {
 		const o = createOrm({
 			schema: postsOnly,
 			adapter,
-			suppressDxWarnings: true,
 		});
 		const query = o
 			.withCte('raw')
@@ -1874,7 +1868,6 @@ describe('a query body CTE (#1190)', () => {
 				model: items.model,
 				dbCasing: 'snake_case',
 			}),
-			suppressDxWarnings: true,
 		});
 		const capture = new Error(
 			"Declared table 'postItems' emits as 'post_items', which is shadowed by bind or CTE 'post_items' in scope.",
@@ -1929,7 +1922,6 @@ describe('a query body CTE (#1190)', () => {
 		const foreign = createOrm({
 			schema: foreignSchema,
 			adapter: createPgCompileOnlyAdapter({ model: foreignSchema.model }),
-			suppressDxWarnings: true,
 		});
 		const reason = refusal(
 			'withCte',
@@ -1952,7 +1944,6 @@ describe('a query body CTE (#1190)', () => {
 		const sameModel = createOrm({
 			schema: postsOnly,
 			adapter: createPgCompileOnlyAdapter({ model: postsOnly.model }),
-			suppressDxWarnings: true,
 		});
 		const equalModel = ormOf(
 			schema(tables, undefined, {
@@ -2158,7 +2149,6 @@ describe('a chain ending with an insert (#1212)', () => {
 				model: model.model,
 				...(dbCasing !== undefined && { dbCasing }),
 			}),
-			suppressDxWarnings: true,
 		});
 	const orm = ormOf(plain);
 	const fOrm = ormOf(filtered);
@@ -2822,7 +2812,7 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 		},
 	});
 	const adapter = createPgCompileOnlyAdapter();
-	const orm = createOrm({ schema: db, adapter, suppressDxWarnings: true });
+	const orm = createOrm({ schema: db, adapter });
 	const unnestA = () =>
 		orm
 			.withCte('a')

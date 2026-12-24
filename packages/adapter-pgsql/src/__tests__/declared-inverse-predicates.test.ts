@@ -240,7 +240,6 @@ const namedDb = schema({
 const namedOrm = createOrm({
 	schema: namedDb,
 	adapter: createPgCompileOnlyAdapter({ model: namedDb.model }),
-	suppressDxWarnings: true,
 });
 const named = namedOrm.tables;
 const writingsExists = (where: string) =>

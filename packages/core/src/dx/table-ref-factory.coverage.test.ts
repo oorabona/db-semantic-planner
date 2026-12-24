@@ -72,7 +72,7 @@ describe('table-ref-factory coverage', () => {
 				expect(table[key][BRAND]).toBe(brand);
 				for (const orm of [
 					createOrm({ schema: db, adapter }),
-					createOrm({ schema: db, adapter, suppressDxWarnings: true }),
+					createOrm({ schema: db, adapter }),
 					createOrm({ model: db.model, adapter }),
 				]) {
 					const table = orm.tables[name];

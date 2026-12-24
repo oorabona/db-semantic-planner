@@ -545,7 +545,7 @@ describe('fluent compile cache', () => {
 		setLogger({ warn: log });
 		try {
 			template.mockImplementationOnce(() => {
-				emitWarning('template warning', 'runtime');
+				emitWarning('template warning');
 				throw new Error('template failure');
 			});
 			await point(orm, 1).all();
@@ -575,7 +575,7 @@ describe('fluent compile cache', () => {
 		setLogger({ warn: log });
 		try {
 			template.mockImplementationOnce((...args) => {
-				emitWarning('template warning', 'runtime');
+				emitWarning('template warning');
 				return normalTemplate(...args);
 			});
 			for (const value of [1, 2, 3]) await point(orm, value).all();
@@ -659,7 +659,7 @@ describe('fluent compile cache', () => {
 		const orm = createOrm({ adapter, schema: testSchema });
 		const compile = cacheCompile.getMockImplementation();
 		cacheCompile.mockImplementation((report) => {
-			if (report.intent.limit === 1) emitWarning('fresh warning', 'runtime');
+			if (report.intent.limit === 1) emitWarning('fresh warning');
 			return compile(report);
 		});
 		const noisy = (id) => point(orm, id).limit(1);

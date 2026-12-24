@@ -338,12 +338,10 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 	const plainOrm = createOrm({
 		schema: plainDb,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	const filteredOrm = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	const variants = [
 		{ name: 'plain', db: plainDb, orm: plainOrm, on: false },

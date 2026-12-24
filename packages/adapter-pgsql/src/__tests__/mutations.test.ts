@@ -103,7 +103,6 @@ describe('insert returning matchInput', () => {
 	const orm = createOrm({
 		schema: { ...database, model },
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	const enabled = { matchInput: true } as const;
 	const shortRows = [
@@ -2826,7 +2825,6 @@ describe('insert_select and upsert_select at the adapter (#1189)', () => {
 	const orm = createOrm({
 		schema: selectDb,
 		adapter,
-		suppressDxWarnings: true,
 	}) as any;
 	const bb = orm.batchValues(
 		[
@@ -3124,7 +3122,6 @@ describe('a chain insert_select at the adapter (#1212)', () => {
 	const orm = createOrm({
 		schema: chainDb,
 		adapter,
-		suppressDxWarnings: true,
 	}) as any;
 	const columns = ['id', 'score'];
 	const unnest = (

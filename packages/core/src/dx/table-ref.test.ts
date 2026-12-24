@@ -112,7 +112,6 @@ describe('declared relations on table maps', () => {
 		const suppressed = createOrm({
 			schema: db,
 			adapter,
-			suppressDxWarnings: true,
 		});
 		type CoreTables = typeof db.tables;
 		type OrmTables = typeof orm.tables;

@@ -1645,7 +1645,7 @@ function toCanonicalizerOptions(
 			if (options?.onWarning !== undefined) {
 				options.onWarning(warning.message);
 			} else if (onStructuredWarning === undefined) {
-				emitWarning(`Warning: ${warning.message}`, 'runtime');
+				emitWarning(`Warning: ${warning.message}`);
 			}
 		},
 	};

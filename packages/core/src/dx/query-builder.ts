@@ -844,7 +844,6 @@ export class QueryBuilderImpl<TResult = unknown>
 			emitWarning(
 				'[dbsp] Row-level lock (FOR UPDATE/SHARE) used outside a transaction. ' +
 					'Locks are only effective within a transaction.',
-				'runtime',
 			);
 		}
 

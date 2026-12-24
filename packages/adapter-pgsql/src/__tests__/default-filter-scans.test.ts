@@ -914,12 +914,10 @@ describe('selectExpression bodies and nested issued policies', () => {
 	const filtered = createOrm({
 		schema: filteredDb,
 		adapter,
-		suppressDxWarnings: true,
 	});
 	const plain = createOrm({
 		schema: plainDb,
 		adapter: createPgCompileOnlyAdapter({ model: plainDb.model }),
-		suppressDxWarnings: true,
 	});
 	const outer = filtered.withoutDefaultFilters();
 	const issuedPosts = () => filtered.select('posts');
@@ -1154,7 +1152,6 @@ describe('selectExpression bodies and nested issued policies', () => {
 		const docs = createOrm({
 			schema: docsDb,
 			adapter: createPgCompileOnlyAdapter({ model: docsDb.model }),
-			suppressDxWarnings: true,
 		});
 		let payload: Record<string, unknown> = { leaf: 1 };
 		for (let i = 0; i < 4000; i++) payload = { child: payload };
@@ -1256,7 +1253,6 @@ describe('dotted fields outside conditions under default filters (#891 slice 3)'
 		const joinedOrm = createOrm({
 			schema: joinedDb,
 			adapter: createPgCompileOnlyAdapter(),
-			suppressDxWarnings: true,
 		});
 		const result = joinedOrm
 			.select('posts')

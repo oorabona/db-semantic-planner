@@ -304,7 +304,6 @@ export {
 	unary,
 	unsafeAsPredicate,
 	type VacuumOptions,
-	type WarningCategory,
 	wAvg,
 	wCount,
 	wMax,

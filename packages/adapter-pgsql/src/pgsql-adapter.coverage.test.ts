@@ -2753,7 +2753,6 @@ describe('compile without a model', () => {
 		const orm = createOrm({
 			schema: db,
 			adapter: noModel,
-			suppressDxWarnings: true,
 		});
 		it.each<[string, () => { sql: string }, string]>([
 			[

@@ -56,7 +56,6 @@ const db = schema(tables);
 const orm = createOrm({
 	schema: db,
 	adapter: createPgCompileOnlyAdapter({ model: db.model }),
-	suppressDxWarnings: true,
 });
 const P = orm.tables.posts;
 const UNNEST = { batchThreshold: 0 } as const;
@@ -147,7 +146,6 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		const o = createOrm({
 			schema: filtered,
 			adapter: createPgCompileOnlyAdapter({ model: filtered.model }),
-			suppressDxWarnings: true,
 		});
 		expect(
 			dumped(
@@ -584,7 +582,6 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		const o = createOrm({
 			schema: typed,
 			adapter: createPgCompileOnlyAdapter({ model: typed.model }),
-			suppressDxWarnings: true,
 		});
 		const row = {
 			ts: null,
@@ -935,7 +932,6 @@ describe('builder values keep their filter policy (ADR 0011 delivery 5)', () => 
 	const fo = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter({ model: filteredDb.model }),
-		suppressDxWarnings: true,
 	});
 	const correlated = (o: typeof fo) =>
 		o
@@ -1067,7 +1063,6 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 	const fromOrm = createOrm({
 		schema: fromDb,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	// The runtime contract of `.from()`, exercised without row typing.
 	const o = fromOrm as any;
@@ -1293,7 +1288,6 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		const snake = createOrm({
 			schema: snakeDb,
 			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
-			suppressDxWarnings: true,
 		}) as typeof o;
 		const sb = snake.batchValues(
 			[[1], [7]],
@@ -1725,7 +1719,6 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		const plain = createOrm({
 			schema: fromDb,
 			adapter: bare,
-			suppressDxWarnings: true,
 		}) as any;
 		expect(() => plain.insert('archive').from(ab).dump()).toThrow(
 			'Invalid insert: from() is not supported by this adapter; it has no compileInsertSelect',
@@ -2134,7 +2127,6 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			orm: createOrm({
 				schema: fromDb,
 				adapter,
-				suppressDxWarnings: true,
 				...(hooks && { hooks }),
 			}) as any,
 			sent,

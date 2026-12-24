@@ -64,7 +64,6 @@ function ormFor(
 	return createOrm({
 		model,
 		adapter: createPgCompileOnlyAdapter({ model, ...adapterOptions }),
-		suppressDxWarnings: true,
 	});
 }
 

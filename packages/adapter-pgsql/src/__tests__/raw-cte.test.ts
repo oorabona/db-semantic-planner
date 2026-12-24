@@ -1333,7 +1333,6 @@ describe('raw CTE outer columns and orderBy leaves (ADR 0011 delivery 6)', () =>
 	const orm = createOrm({
 		schema: d6Db,
 		adapter: createPgCompileOnlyAdapter({ model: d6Db.model }),
-		suppressDxWarnings: true,
 	});
 	const base = orm
 		.select('posts')
@@ -1475,7 +1474,6 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 	const orm = createOrm({
 		schema: db,
 		adapter: createPgCompileOnlyAdapter({ model: db.model }),
-		suppressDxWarnings: true,
 	});
 	const off = orm.withoutDefaultFilters();
 	type Orm = typeof orm;
@@ -1517,7 +1515,6 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 		const connected = createOrm({
 			schema: db,
 			adapter: createPgAdapter(pool as never),
-			suppressDxWarnings: true,
 		});
 		await query(connected as unknown as Orm).all();
 		expect(calls).toHaveLength(1);
@@ -1586,7 +1583,6 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 		const other = createOrm({
 			schema: otherDb,
 			adapter: createPgCompileOnlyAdapter({ model: otherDb.model }),
-			suppressDxWarnings: true,
 		});
 		expect(
 			out(
@@ -1705,7 +1701,6 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 		const plain = createOrm({
 			schema: plainDb,
 			adapter: createPgCompileOnlyAdapter({ model: plainDb.model }),
-			suppressDxWarnings: true,
 		}) as unknown as Orm;
 		it.each(forms)('filters %s under the filtered ORM', (_name, build, sql) => {
 			expect(out(build(orm).dump())).toEqual([
@@ -1763,7 +1758,6 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 		const form = createOrm({
 			schema: ranged,
 			adapter: createPgCompileOnlyAdapter({ model: ranged.model }),
-			suppressDxWarnings: true,
 		});
 		expect(
 			out(
@@ -1845,7 +1839,6 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 		const filtered = createOrm({
 			schema: filteredDb,
 			adapter: createPgCompileOnlyAdapter({ model: filteredDb.model }),
-			suppressDxWarnings: true,
 		});
 		expect(
 			out(

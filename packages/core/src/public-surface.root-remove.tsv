@@ -190,6 +190,7 @@ Updateable	type	dx/mutation-builders.ts
 UpsertConflictAction	type	intent/mutation-intent.ts
 UpsertConflictTarget	type	intent/mutation-intent.ts
 ValidatedManagedStepManifestResult	type	transition/validation.ts
+WarningCategory	type	dx/logger.ts
 WhereFilter	type	dx/object-filter.ts
 WindowBuilder	value	dx/window-functions.ts
 WindowFunction	type	intent/expression-intent.ts
