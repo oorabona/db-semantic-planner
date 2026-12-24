@@ -376,6 +376,28 @@ export interface CheckConstraintIR {
 }
 
 /**
+ * A UNIQUE constraint over several columns. A single-column one is `ColumnIR.unique`.
+ */
+export interface UniqueConstraintIR {
+	/** Constraint name in database, used exactly as written: `dbCasing` never maps it. */
+	readonly name: string;
+
+	/** Key columns, in order. */
+	readonly columns: readonly string[];
+
+	/** Non-key columns (INCLUDE clause), in order. Absent when there is none. */
+	readonly include?: readonly string[];
+
+	/** NULLS NOT DISTINCT. Absent means false, as for the options below. */
+	readonly nullsNotDistinct?: boolean;
+
+	readonly deferrable?: boolean;
+
+	/** INITIALLY DEFERRED; `deferrable` is then true. */
+	readonly initiallyDeferred?: boolean;
+}
+
+/**
  * Row-Level Security policy definition.
  *
  * Models PostgreSQL's CREATE POLICY. Other dialects (Oracle VPD, MSSQL security predicates)
@@ -510,6 +532,12 @@ export interface TableIR {
 
 	/** CHECK constraints */
 	readonly checkConstraints?: readonly CheckConstraintIR[];
+
+	/**
+	 * Declared UNIQUE constraints over several columns. Absent when there is none,
+	 * and in an introspected model: a database's constraints are not declarations.
+	 */
+	readonly uniqueConstraints?: readonly UniqueConstraintIR[];
 
 	/**
 	 * Auto-generated pseudo-columns from self-referential FKs.

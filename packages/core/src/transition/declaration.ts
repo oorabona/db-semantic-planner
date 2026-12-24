@@ -303,6 +303,18 @@ export function declarationSetFromModel(
 				),
 			);
 		}
+		for (const [index, item] of (table.uniqueConstraints ?? []).entries()) {
+			declarations.push(
+				declaration(
+					context,
+					'constraint',
+					item.name,
+					{ kind: 'unique', ...item },
+					`${tablePath}.uniqueConstraints[${index}]`,
+					parent,
+				),
+			);
+		}
 	}
 	for (const [name, item] of [...(model.enums ?? new Map())].sort(([a], [b]) =>
 		a < b ? -1 : a > b ? 1 : 0,

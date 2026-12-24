@@ -41,6 +41,7 @@ import type {
 	RelationType,
 	TableIR,
 	TableReaddressDeclaration,
+	UniqueConstraintIR,
 } from '../model-ir.js';
 import { createPseudoColumnMetadata } from '../model-ir.js';
 import {
@@ -244,6 +245,22 @@ export interface SchemaIndexValidationInput {
 	readonly name?: string;
 }
 
+/** A UNIQUE constraint over several columns. A single column uses `unique: true` instead. */
+export interface SchemaUniqueConstraintOptions {
+	/** Constraint name in the database, used exactly as written: `dbCasing` does not map it. */
+	name: string;
+	/** Key columns, in order (two or more). */
+	columns: string[];
+	/** Non-key columns to include (INCLUDE clause). */
+	include?: string[];
+	/** Treat NULLs as equal (NULLS NOT DISTINCT). */
+	nullsNotDistinct?: boolean;
+	/** Allow the check to be deferred to the end of the transaction (DEFERRABLE). */
+	deferrable?: boolean;
+	/** Defer the check by default (INITIALLY DEFERRED). Makes the constraint deferrable. */
+	initiallyDeferred?: boolean;
+}
+
 export interface SchemaTableOptions {
 	/** Indexes for this table (simple, composite, partial, GIN, HNSW, BM25, etc.) */
 	indexes?: SchemaIndexOptions[];
@@ -253,6 +270,8 @@ export interface SchemaTableOptions {
 		/** CHECK expression. Column names in this physical SQL use database names after `dbCasing`; identifiers inside it are not rewritten. */
 		expression: string;
 	}>;
+	/** UNIQUE constraints over several columns of this table */
+	uniqueConstraints?: SchemaUniqueConstraintOptions[];
 	/** Composite foreign keys for this table (use ref() with columns/references) */
 	foreignKeys?: RefDefinition[];
 	/** Explicit rename or schema move for this desired table. */
@@ -1764,6 +1783,63 @@ function buildColumnIndexes(tableName: string, tableDef: TableDef): IndexIR[] {
 	return indexes;
 }
 
+/** Refuses a constraint that no PostgreSQL column set can satisfy, and writes the absent form of each unset option. */
+function buildUniqueConstraints(
+	tableName: string,
+	declared: readonly SchemaUniqueConstraintOptions[],
+	columns: readonly ColumnIR[],
+): UniqueConstraintIR[] {
+	const known = new Set(columns.map((column) => column.name));
+	const names = new Set<string>();
+	return declared.map((constraint) => {
+		const { name } = constraint;
+		const refuse = (message: string): never => {
+			throw new SchemaValidationError(
+				`UNIQUE constraint "${name}" on "${tableName}" ${message}`,
+				tableName,
+			);
+		};
+		if (!name) refuse('needs a name');
+		if (names.has(name)) refuse('is declared twice');
+		names.add(name);
+		if (constraint.columns.length < 2)
+			refuse(
+				"needs at least two columns; for one column, use the column option 'unique: true'",
+			);
+		for (const [option, listed] of [
+			['columns', constraint.columns],
+			['include', constraint.include ?? []],
+		] as const)
+			for (const column of listed)
+				if (!known.has(column))
+					refuse(`names unknown column "${column}" in '${option}'`);
+		const repeated = constraint.columns.find(
+			(column, index) => constraint.columns.indexOf(column) !== index,
+		);
+		if (repeated !== undefined)
+			refuse(`repeats column "${repeated}" in 'columns'`);
+		if (
+			constraint.initiallyDeferred === true &&
+			constraint.deferrable === false
+		)
+			refuse(
+				"cannot combine 'initiallyDeferred: true' with 'deferrable: false'",
+			);
+		return {
+			name,
+			columns: [...constraint.columns],
+			...(constraint.include?.length
+				? { include: [...constraint.include] }
+				: {}),
+			...(constraint.nullsNotDistinct ? { nullsNotDistinct: true } : {}),
+			...(constraint.deferrable || constraint.initiallyDeferred
+				? { deferrable: true }
+				: {}),
+			...(constraint.initiallyDeferred ? { initiallyDeferred: true } : {}),
+		};
+	});
+}
+
 /**
  * Processes table-level constraints (indexes, CHECK constraints, composite FKs).
  */
@@ -1889,6 +1965,11 @@ function buildTables(
 		const columnIndexes = buildColumnIndexes(tableName, tableDef);
 		const { extraIndexes, checkConstraints, extraForeignKeys } =
 			buildTableConstraints(tableName, tableConstraints);
+		const uniqueConstraints = buildUniqueConstraints(
+			tableName,
+			tableConstraints?.uniqueConstraints ?? [],
+			columns,
+		);
 
 		const table: TableIR = {
 			name: tableName,
@@ -1902,6 +1983,7 @@ function buildTables(
 			foreignKeys: [...foreignKeys, ...extraForeignKeys],
 			indexes: [...columnIndexes, ...extraIndexes],
 			...(checkConstraints.length > 0 ? { checkConstraints } : {}),
+			...(uniqueConstraints.length > 0 ? { uniqueConstraints } : {}),
 			...(pseudoColumns.length > 0 ? { pseudoColumns } : {}),
 		};
 		tables.push(table);
@@ -2938,6 +3020,9 @@ function buildManyToManyRelations(
 					(!i.method || i.method === 'btree'),
 			)
 			.map((i) => i.columns),
+		...(table.uniqueConstraints ?? [])
+			.filter((constraint) => !constraint.deferrable)
+			.map((constraint) => constraint.columns),
 		...table.columns.filter((c) => c.unique).map((c) => [c.name]),
 	];
 	const equal = (a: readonly string[], b: readonly string[]) =>

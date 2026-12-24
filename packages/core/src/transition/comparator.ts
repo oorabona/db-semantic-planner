@@ -22,6 +22,7 @@ import type {
 	TableIR,
 	TransitionCandidate,
 	TransitionRule,
+	UniqueConstraintIR,
 	UnknownTransitionRecognition,
 } from '@dbsp/types';
 import { checkDelta } from './check-delta.js';
@@ -274,6 +275,19 @@ function normalizeTable(
 			name: tableName,
 			columns,
 			...(checkConstraints !== undefined ? { checkConstraints } : {}),
+			...(table.uniqueConstraints
+				? {
+						uniqueConstraints: table.uniqueConstraints.map((constraint) => ({
+							...constraint,
+							columns: normalizeColumnList(constraint.columns, normalize),
+							...(constraint.include
+								? {
+										include: normalizeColumnList(constraint.include, normalize),
+									}
+								: {}),
+						})),
+					}
+				: {}),
 			...(table.primaryKey !== undefined
 				? { primaryKey: normalizeDefinedColumnRef(table.primaryKey, normalize) }
 				: {}),
@@ -1042,6 +1056,51 @@ function resourceForIndex(
 	};
 }
 
+function uniqueDefinition(constraint: UniqueConstraintIR): string {
+	return stableJson([
+		constraint.columns,
+		constraint.include ?? [],
+		constraint.nullsNotDistinct === true,
+		constraint.deferrable === true || constraint.initiallyDeferred === true,
+		constraint.initiallyDeferred === true,
+	]);
+}
+
+/**
+ * The declared UNIQUE constraints that the current tables do not have under the
+ * same name and definition. No rule adds one, so they are always unsupported.
+ * The check reads only the declared side: a constraint that the schema does not
+ * declare is not a difference.
+ */
+function unmetUniqueConstraints(
+	engine: string,
+	desired: ModelIR,
+	current: ModelIR,
+): ResourceAddress[] {
+	return [...desired.tables].flatMap(([key, table]) => {
+		const existing = new Map(
+			current
+				.getTable(key)
+				?.uniqueConstraints?.map((constraint) => [
+					constraint.name,
+					uniqueDefinition(constraint),
+				]),
+		);
+		return (table.uniqueConstraints ?? [])
+			.filter(
+				(constraint) =>
+					existing.get(constraint.name) !== uniqueDefinition(constraint),
+			)
+			.map((constraint) => ({
+				engine,
+				database: 'model',
+				kind: 'unique-constraint',
+				name: constraint.name,
+				qualifiedBy: [table.name],
+			}));
+	});
+}
+
 function resourceForEnum(
 	engine: string,
 	enumDef: EnumIR | undefined,
@@ -1131,12 +1190,16 @@ function makeFocusedModel(table: TableIR, column: ColumnIR): ModelIR {
 }
 
 function makeFocusedTableModel(table: TableIR): ModelIR {
-	const { checkConstraints: _checkConstraints, ...tableWithoutChecks } = table;
+	const {
+		checkConstraints: _checkConstraints,
+		uniqueConstraints: _uniqueConstraints,
+		...tableWithoutConstraints
+	} = table;
 	const tables = new Map<string, TableIR>([
 		[
 			table.name,
 			{
-				...tableWithoutChecks,
+				...tableWithoutConstraints,
 				columns: [],
 				indexes: [],
 				foreignKeys: [],
@@ -1391,13 +1454,20 @@ export function createComparator(registry: PackRegistry): Comparator {
 				'current',
 				desired,
 			);
-			if (stableJson(desiredComparison) === stableJson(currentComparison)) {
+			const unsupported = unmetUniqueConstraints(
+				engine,
+				desired,
+				currentForComparison,
+			);
+			if (
+				unsupported.length === 0 &&
+				stableJson(desiredComparison) === stableJson(currentComparison)
+			) {
 				return { kind: 'no-drift', claimedInvariant: noDriftProposition() };
 			}
 
 			const candidates: TransitionCandidate[] = [];
 			const unknownRecognitions: UnknownTransitionRecognition[] = [];
-			const unsupported: ResourceAddress[] = [];
 			const recognizedColumnFields = new Map<string, Set<ColumnFieldName>>();
 			const pendingColumnFields = new Map<string, Set<ColumnFieldName>>();
 			const recognizedTableKeys = new Set<string>();

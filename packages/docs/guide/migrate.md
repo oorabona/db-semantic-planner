@@ -132,7 +132,7 @@ to dbsp-owned plan rows are outside this contract.
 
 ## What converge applies
 
-- **New tables**, with the indexes, CHECK constraints and foreign keys declared on them, except that
+- **New tables**, with the indexes, CHECK constraints, UNIQUE constraints and foreign keys declared on them, except that
   [owned CHECKs and indexes](#owned-surfaces) are left to their assertion.
 - **New sequences.** A sequence is created under its physical name, the declared name mapped through
   `dbCasing` like a table's (`orderNumberSeq` becomes `order_number_seq` under `snake_case`). A raw
@@ -156,14 +156,16 @@ to dbsp-owned plan rows are outside this contract.
   [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables)).
 
 The supported changes to existing definitions are listed above. Converge does not add CHECK constraints
-to a table that already exists, and it refuses `replace` and `readdress`, except that
+or UNIQUE constraints over several columns to a table that already exists (`dbsp apply` adds the latter),
+and it refuses `replace` and `readdress`, except that
 an assert may change an [owned CHECK, index or column type](#owned-surfaces). Owned CHECKs and indexes
 on an existing table are left to that assert. It does not create enums or extensions: those the model
 uses must already exist, each extension in its declared schema. An enum's declared name is its physical PostgreSQL type name under every
 `dbCasing`, the name its columns' types refer to, so declare `mood_type` to match a live `mood_type`.
 
-- A foreign key needs its referenced columns covered by a primary key, a unique column or a declared
-  unique index that is neither partial nor on an expression. Between two tables the same call
+- A foreign key needs its referenced columns covered by a primary key, a unique column, a declared
+  UNIQUE constraint that is not deferrable, or a declared unique index that is neither partial nor on
+  an expression. Between two tables the same call
   creates, for an uncovered single-column referencing key, converge creates the model's automatic
   foreign-key index (enabled by default); a declared covering or single-column index suppresses it.
   A foreign key that involves a table that already exists follows
@@ -236,8 +238,8 @@ adopted or not managed by dbsp follows its own rules above.
 - **Admission.** A foreign key added to an existing table needs a name no constraint of that table
   already holds. The referenced table must be in the converge schema, declared, created by the call
   or managed, and not adopted by the same call (adopt it first with a model without the foreign key, then add the foreign key). The
-  referenced columns must be a primary key, a unique column or a declared unique index that is
-  neither partial nor on an expression. A single-column referencing key on an existing table needs a
+  referenced columns must be a primary key, a unique column, a declared UNIQUE constraint that is not
+  deferrable, or a declared unique index that is neither partial nor on an expression. A single-column referencing key on an existing table needs a
   declared index on that column (a primary key or unique column on it, a declared btree index with it
   as first column, without predicate or expression, or any declared single-column index on it): this
   is a declared-index rule, not a promise of an index usable before the addition. On a created table

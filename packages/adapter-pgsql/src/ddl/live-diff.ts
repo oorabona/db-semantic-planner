@@ -43,6 +43,7 @@ import {
 	PgPhysicalModelInputError,
 	recordedIndexSpellings,
 } from '../physical-model/index.js';
+import { observedPgConstraints } from '../physical-model/observed-constraints.js';
 import {
 	declaredSequenceNamesFromInventory,
 	LegacySequenceNameError,
@@ -953,6 +954,8 @@ async function compareLiveSchema(
 					compareCheckConstraints,
 			}),
 			liveForeignKeyFacts,
+			liveUniqueConstraints:
+				observedPgConstraints(rawDatabaseModel)?.unique ?? [],
 			...(options?.skipExistingFkIndexCreates === undefined
 				? {}
 				: { skipExistingFkIndexCreates: options.skipExistingFkIndexCreates }),

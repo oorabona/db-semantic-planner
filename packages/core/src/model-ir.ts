@@ -34,6 +34,7 @@ export type {
 	TableIR,
 	TableReaddressAddress,
 	TableReaddressDeclaration,
+	UniqueConstraintIR,
 } from '@dbsp/types';
 export type { PartitionIR, RequiredEnumLabelIR } from '@dbsp/types/internal';
 

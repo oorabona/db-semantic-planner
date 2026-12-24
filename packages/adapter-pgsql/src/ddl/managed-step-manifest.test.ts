@@ -1078,6 +1078,42 @@ describe('PostgreSQL generated managed-step manifest', () => {
 		});
 	});
 
+	it('records the columns and the deferral of an added UNIQUE constraint', () => {
+		expect(
+			generatedPostconditionForChange({
+				change: {
+					kind: 'add_unique_constraint',
+					table: 'orders',
+					destructive: false,
+					details: 'deferred constraint',
+					meta: {
+						uniqueConstraint: {
+							table: 'orders',
+							name: 'orders_pair',
+							columns: ['account_id', 'total'],
+							include: [],
+							nullsNotDistinct: false,
+							deferrable: true,
+							initiallyDeferred: true,
+						},
+					},
+				},
+				schema: 'public',
+			})?.value,
+		).toMatchObject({
+			declaration: {
+				kind: 'constraint',
+				constraint: {
+					type: 'u',
+					columns: ['account_id', 'total'],
+					deferrable: true,
+					initiallyDeferred: true,
+					enforced: true,
+				},
+			},
+		});
+	});
+
 	it('refuses non-boolean CHECK notValid and unused index opclass keys', () => {
 		expect(() =>
 			generatedPostconditionForChange({

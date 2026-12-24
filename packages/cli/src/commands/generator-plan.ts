@@ -303,6 +303,7 @@ function lostObject(change: SchemaDiff['changes'][number]): string {
 		meta?.index?.name ??
 		meta?.fk?.name ??
 		meta?.check?.name ??
+		meta?.uniqueConstraint?.name ??
 		meta?.policy?.name ??
 		(change.column !== undefined
 			? `on column ${change.column}`
@@ -390,6 +391,7 @@ function getGeneratorPhase(
 			return 8;
 		case 'alter_column_unique':
 		case 'add_primary_key':
+		case 'add_unique_constraint':
 			return 9;
 		case 'create_index':
 			return 10;
@@ -409,6 +411,7 @@ function getGeneratorPhase(
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 		case 'extension_schema_mismatch':
+		case 'unique_constraint_mismatch':
 			return 16;
 		case 'enable_rls':
 		case 'disable_rls':
@@ -722,6 +725,7 @@ export async function runGeneratorPlan(input: {
 						((change.kind === 'alter_column_nullable' &&
 							change.meta?.nullable === false) ||
 							change.kind === 'add_check_constraint' ||
+							change.kind === 'add_unique_constraint' ||
 							(change.kind === 'validate_constraint' &&
 								// Foreign-key validation on the adopted table is admission drift.
 								!(change.meta?.fk && adoptionMismatches.has(change.table))) ||
@@ -737,13 +741,14 @@ export async function runGeneratorPlan(input: {
 				return refuseAdoptionCombination(operation);
 			}
 		}
-		// A diagnostic change refuses the plan with its repair. A table under a reviewed replacement never
-		// carries a foreign-key one here: a diagnosed foreign key is declared, and its replacement was refused at planning.
+		// A diagnostic state refuses the plan with its details. A table under a reviewed replacement never
+		// carries a constraint one here: a diagnosed constraint is declared, and its replacement was refused at planning.
 		const blocking = executableDiff.changes.find(
 			(change) =>
 				change.kind === 'foreign_key_not_enforced' ||
 				change.kind === 'foreign_key_name_mismatch' ||
-				change.kind === 'extension_schema_mismatch',
+				change.kind === 'extension_schema_mismatch' ||
+				change.kind === 'unique_constraint_mismatch',
 		);
 		if (blocking)
 			throw new Error(`generator planning refuses ${blocking.details}`);
