@@ -182,17 +182,16 @@ describe('#888 recursive anchor', () => {
 	}
 	it('refuses an undeclared relation with the select WHERE message', () => {
 		const where = exists('missing');
-		let message = '';
-		try {
-			orm.select('users').where(where).dump();
-		} catch (error) {
-			if (!(error instanceof Error)) throw error;
-			message = error.message;
-		}
-		expect(message).toContain(
-			"no relation 'missing' is declared on table 'users'",
-		);
-		expect(() => recursive(where)).toThrow(new Error(message));
+		for (const run of [
+			() => orm.select('users').where(where).dump(),
+			() => recursive(where),
+		])
+			expect(run).toThrow(
+				expect.objectContaining({
+					message:
+						"exists('missing'): 'missing' is not a relation of table 'users'. Relations: 'posts'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+				}),
+			);
 	});
 	it('negates a supported comparison and binds its value', () => {
 		const result = recursive(not(eq('name', 'x')));

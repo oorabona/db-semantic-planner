@@ -2189,7 +2189,6 @@ function inferRelations(
 		relation: Omit<RelationIR, 'name'>;
 		names: ReadonlySet<string>;
 	}[] = [];
-	const keyOf = (table: string, name: string) => JSON.stringify([table, name]);
 	const holders = new Map<string, number>();
 	const seen = new Set<string>();
 
@@ -2205,6 +2204,14 @@ function inferRelations(
 			columns: fk.cols,
 			references: { table: fk.target, columns: fk.refs },
 		};
+		// Without its key, a relation is read on the primary key of the table.
+		const [referenced] = fk.refs;
+		const keyOptions =
+			fk.refs.length === 1 &&
+			referenced !== undefined &&
+			tables.get(fk.target)?.primaryKey !== referenced
+				? { referencedKeyShape: referenced }
+				: {};
 		const stem = fk.cols.map(deriveRelationName).join('_');
 		const add = (
 			direction: 'belongsTo' | 'inverse',
@@ -2214,20 +2221,21 @@ function inferRelations(
 			const belongsTo = direction === 'belongsTo';
 			const source = belongsTo ? fk.source : fk.target;
 			const columns = tables.get(source)?.columns;
-			const names = new Set([
+			// A dot separates relations in a path.
+			const [shortName = '', ...longerNames] = [
 				short,
-				...[
-					`${stem}_${other}`,
-					`${fk.cols.join('__')}_${other}_${fk.refs.join('__')}`,
-				]
-					// A dot separates relations in a path.
-					.map((name) => name.replaceAll('.', '_')),
-			]);
+				`${stem}_${other}`,
+				`${fk.cols.join('__')}_${other}_${fk.refs.join('__')}`,
+			].map((name) => name.replaceAll('.', '_'));
+			const names = new Set([shortName, ...longerNames]);
 			for (const name of names) {
-				const key = keyOf(source, name);
+				const key = `${source}.${name}`;
 				holders.set(key, (holders.get(key) ?? 0) + 1);
 				// The short name may be a column; the longer ones avoid them.
-				if (name !== short && columns?.some((column) => column.name === name))
+				if (
+					name !== shortName &&
+					columns?.some((column) => column.name === name)
+				)
 					holders.set(key, Number.POSITIVE_INFINITY);
 			}
 			inferred.push({
@@ -2236,7 +2244,7 @@ function inferRelations(
 					type: (belongsTo ? 'belongsTo' : 'hasMany') as RelationType,
 					source,
 					target: belongsTo ? fk.target : fk.source,
-					...buildRelationKeyFields(relationFk, direction),
+					...buildRelationKeyFields(relationFk, direction, keyOptions),
 					cardinality: belongsTo ? 'one' : 'many',
 					optionality: 'optional',
 					includeStrategy: 'auto',
@@ -2258,7 +2266,7 @@ function inferRelations(
 	const relations = new Map<string, RelationIR>();
 	for (const { fk, relation, names } of inferred) {
 		const name = [...names].find(
-			(candidate) => holders.get(keyOf(relation.source, candidate)) === 1,
+			(candidate) => holders.get(`${relation.source}.${candidate}`) === 1,
 		);
 		if (name === undefined) {
 			const quoted = [...names].map((candidate) => JSON.stringify(candidate));

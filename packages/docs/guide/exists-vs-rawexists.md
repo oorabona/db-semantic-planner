@@ -71,7 +71,7 @@ const __existsDb = schema({
   },
   files: {
     id: { type: 'integer', primaryKey: true },
-    communityId: ref('communities'),
+    communityId: ref('communities', { inverse: 'files' }),
     lastParsed: 'timestamp',
   },
 } as const);
@@ -105,7 +105,7 @@ import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
 const __rawExistsCorrelatedDb = schema({
   communities: { id: { type: 'integer', primaryKey: true }, createdAt: 'timestamp' },
-  files: { id: { type: 'integer', primaryKey: true }, communityId: ref('communities'), lastParsed: 'timestamp' },
+  files: { id: { type: 'integer', primaryKey: true }, communityId: ref('communities', { inverse: 'files' }), lastParsed: 'timestamp' },
 } as const);
 
 const __rawExistsCorrelatedOrm = createOrm({

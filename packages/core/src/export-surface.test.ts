@@ -34,7 +34,13 @@ const manifest = JSON.parse(
 );
 const names = (rows: Row[]) => rows.map((row) => row.name);
 const sorted = (values: Iterable<string>) => [...new Set(values)].sort();
-const excluded = new Set([...names(moved), ...names(removed)]);
+// The errors of the automatic relation choice, removed with it (#1688).
+const relationChoice = ['AmbiguousPlanError', 'AmbiguousRelationError'];
+const excluded = new Set([
+	...names(moved),
+	...names(removed),
+	...relationChoice,
+]);
 // Issue #929 adds a caller-visible read error and the shared CLI binding planner.
 const rootAdditions = ['InvalidJsonAggPayloadError', 'manyToMany'];
 // The leaf type of the expression constructors' public signatures (ADR 0011, #1045).
@@ -80,14 +86,12 @@ const internalAdditions = [
 // The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
 const internalTypeAdditions = ['PlanScope'];
 const rootNames = [
-	'AmbiguousIncludeError',
 	'NotYetSupportedError',
 	...names(before.root.declarations).filter((name) => !excluded.has(name)),
 	...rootAdditions,
 	...rootTypeAdditions,
 ];
 const rootRuntime = [
-	'AmbiguousIncludeError',
 	'NotYetSupportedError',
 	...before.root.runtime.filter((name) => !excluded.has(name)),
 	...rootAdditions,

@@ -47,7 +47,6 @@ const orm = createOrm({ schema: testSchema, adapter: createMockAdapter() });
 function makeBuilder(inTx: boolean) {
 	const ctx: QueryBuilderContext = {
 		model,
-		strictMode: false,
 		dialectCapabilities: POSTGRESQL_CAPABILITIES,
 		inTransaction: inTx,
 	};

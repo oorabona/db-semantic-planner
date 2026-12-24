@@ -1,5 +1,6 @@
 import { toColumnList } from './column-list.js';
 import type { RelationIR } from './model-ir.js';
+import { findDeclaredRelation } from './relation-name.js';
 
 /** Minimal declared relation contract, also usable by compiler schema facades. */
 export type DeclaredRelationPathRelation = Pick<RelationIR, 'name' | 'target'> &
@@ -111,11 +112,7 @@ export function resolveDeclaredRelationPath<
 	const hops: DeclaredRelationPathHop[] = [];
 	let currentTable = sourceTable;
 	for (const [segmentIndex, segment] of logicalSegments.entries()) {
-		const relation =
-			model.getRelation?.(`${currentTable}.${segment}`) ??
-			model
-				.getRelationsFrom(currentTable)
-				.find((candidate) => candidate.name === segment);
+		const relation = findDeclaredRelation(model, currentTable, segment);
 		if (!relation)
 			return {
 				ok: false,

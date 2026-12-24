@@ -256,7 +256,7 @@ parentId: ref('categories', {
 | `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
 | `roles` | Required for self-referential tables: `{ parent, children }` |
 
-The planner uses these relations to auto-resolve `.include()` calls and choose optimal join strategies.
+The planner uses these relations to resolve the names written in `.include()` calls and choose optimal join strategies.
 
 ---
 
@@ -319,7 +319,7 @@ The adapter's own `introspect()` returns the model without building a schema. Th
 
 ### Relation names of an introspected schema
 
-`getSchemaFromDb()` infers both directions of every foreign key declared between the tables it reads. The copy a partition inherits from its parent table is not one of them, and constraints that repeat a foreign key count once. A relation takes the first of these names that no other relation of its table could also take:
+`getSchemaFromDb()` infers both directions of every foreign key declared between the tables it reads. The copy a partition inherits from its parent table is not one of them, and constraints that repeat a foreign key, with its columns in the same order, count once. A relation takes the first of these names that no other relation of its table could also take:
 
 | Direction | Short name | Longer name | Full name |
 |-----------|------------|-------------|-----------|
@@ -333,7 +333,7 @@ The adapter's own `introspect()` returns the model without building a schema. Th
 | `assets.owner_id` to both `teams` and `vendors` | `owner_teams` and `owner_vendors` on `assets`, `assets` on each of the two |
 | `orders (tenant_id, buyer_id)` and `orders (tenant_id, seller_id)` to `members` | `tenant_buyer_members` and `tenant_seller_members` on `orders`, `tenant_buyer_orders` and `tenant_seller_orders` on `members` |
 
-When a table references itself, the longer `belongsTo` names end with `parent` instead of the table name. In the longer and full names a dot becomes an underscore, and a name that is a column of the table is not used. If all three names are taken, the relation is left out and the introspection result has a warning.
+When a table references itself, the longer `belongsTo` names end with `parent` instead of the table name. In every name a dot becomes an underscore, because `include()` reads a dot as a path. A longer or full name that is a column of the table is not used. If all three names are taken, the relation is left out and the introspection result has a warning.
 
 A foreign key added to the database can therefore change the name of an existing relation, and a query that uses the former name is refused. That name never moves to the new foreign key:
 
@@ -367,7 +367,9 @@ try {
     { id: 1, author_posts: [{ id: 10, author_id: 1, editor_id: 2 }] },
     { id: 2, author_posts: [] },
   ]);
-  await expect(after.select('users').include('posts').all()).rejects.toThrow();
+  await expect(after.select('users').include('posts').all()).rejects.toThrow(
+    "'posts' is not a relation of table 'users'. Relations to 'posts': 'author_posts', 'editor_posts'."
+  );
 } finally {
   await blogPool.query('DROP SCHEMA blog CASCADE');
   await blogPool.end();
@@ -412,7 +414,7 @@ The planner consumes the compiled model, while TypeScript keeps the literal tabl
 
 On each table, choose distinct declared relation names for foreign key aliases and inverses, self-reference roles, and many-to-many relations. The aliases and inverses of a table-level foreign key constraint claim names only when the constraint creates a navigable relation. `schema()` rejects empty names, names containing a dot, `*`, inherited `Object.prototype` names, and the ORM table helpers `truncate`, `vacuum`, `storageSize`, `alterColumn`, and `indexes`. It also rejects a declared name that conflicts with a column, another relation name, or a qualified relation key. Many-to-many declarations use own keys. In a JavaScript object literal, `__proto__: value` sets the prototype, while `['__proto__']: value` defines an own key that `schema()` rejects. Use `roles` by itself on a self-referencing column foreign key. Table-level foreign key constraints cannot declare `roles`.
 
-The table maps infer relations from string-keyed tables and columns in the schema type. Every possible type of the column must be a `ref()` declaring the same literal target, name, and cardinality. A literal `as` exposes `belongsTo`. An object `inverse` exposes `hasMany` for `many: true` and `hasOne` for `many: false`. Literal `parent` and `children` roles expose their direct relations. String inverses and derived names remain available through their existing runtime paths and string APIs. When `posts` has an author and an editor foreign key to `users`, pass the canonical names such as `exists('author')` and `include('editor')` to select the intended relationship.
+The table maps infer relations from string-keyed tables and columns in the schema type. Every possible type of the column must be a `ref()` declaring the same literal target, name, and cardinality. A literal `as` exposes `belongsTo`. An object `inverse` exposes `hasMany` for `many: true` and `hasOne` for `many: false`. Literal `parent` and `children` roles expose their direct relations. String inverses and derived names remain available at runtime and in the string APIs. The table maps hold no key for a table name that is not a relation name. When `posts` has an author and an editor foreign key to `users`, pass the canonical names such as `exists('author')` and `include('editor')` to select the intended relationship.
 
 `schema()` checks `many` against the foreign key's actual cardinality before publishing a table map. Table constraints use own enumerable string table names and reject the object form. Use `many: false` for an FK such as `userId: ref('users', { unique: true, inverse: { name: 'profile', many: false } })` and `many: true` for a regular author FK.
 
@@ -444,20 +446,6 @@ const narrow = q.columns(['id', 'name']);
 ```
 
 Without `as const`, TypeScript widens string literals to `string`, losing the column-level type information that makes `.columns()` narrowing work.
-
-### Strict mode
-
-Pass `strictMode: true` to `createOrm()` to enable additional runtime checks. In strict mode, referencing a column or table name that does not exist in the schema throws at query-build time rather than at SQL execution time:
-
-```typescript
-// doctest: skip — strict mode behavior
-const orm = createOrm({ schema: db, adapter, strictMode: true });
-
-// Throws at build time in strict mode: "Column 'nonexistent' does not exist on table 'users'"
-orm.select('users').where(eq('nonexistent', 'value'));
-```
-
-Strict mode is recommended for development and CI. You can disable it in production if you have validated all query paths in tests.
 
 ### Type safety across `withSchema()`
 

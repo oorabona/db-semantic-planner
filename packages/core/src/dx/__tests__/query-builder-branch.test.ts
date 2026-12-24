@@ -211,7 +211,7 @@ describe('QueryBuilderImpl.buildIntent branches', () => {
 	it('batchValuesSource → intent.batchValuesSource is set', () => {
 		// Build a QueryBuilderImpl with batchValuesSource directly
 		const builder = new QueryBuilderImpl(
-			{ model: testSchema.model, strictMode: false },
+			{ model: testSchema.model },
 			'users',
 			{},
 		);

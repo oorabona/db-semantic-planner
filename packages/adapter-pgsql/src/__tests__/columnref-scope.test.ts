@@ -2102,19 +2102,6 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 		);
 	});
 
-	it('AC11 / inverse-spelling (N1)', () => {
-		expectDump(
-			() =>
-				s
-					.select('posts')
-					.where(
-						exists('replies', { where: eq(sTables.posts.comments.body, 'x') }),
-					),
-			'SELECT posts.* FROM posts WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts.id = comments_exists_0.post_id AND comments_exists_0.body = $1)',
-			['x'],
-		);
-	});
-
 	it('AC11 / declared-spelling (N1c)', () => {
 		expectDump(
 			() =>
@@ -2860,22 +2847,6 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 		).toThrow(
 			new Error(
 				"ColumnRef 'published' resolves to a row outside this subquery body; in a function argument or FILTER there, SQL would evaluate the call in the enclosing query if it is an aggregate.",
-			),
-		);
-	});
-
-	it('R8 / ambiguous-inverse (E4)', () => {
-		expect(() =>
-			dumpOf(() =>
-				d
-					.select('users')
-					.where(
-						exists('writings', { where: eq(users.posts.published, true) }),
-					),
-			),
-		).toThrow(
-			new Error(
-				"exists('posts'): no relation 'posts' is declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 			),
 		);
 	});

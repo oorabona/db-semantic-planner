@@ -208,7 +208,9 @@ describe('2. fail-closed guard — declared multi-hop path does not throw', () =
 			);
 		expect(() =>
 			adapterLocal.compile(planReport(), { model: schemaWithAuditLog.model }),
-		).toThrow(/exists\('auditLog'\).*no relation 'auditLog'.*declared/i);
+		).toThrow(
+			"exists('auditLog'): 'auditLog' is not a relation of table 'users'.",
+		);
 	});
 });
 

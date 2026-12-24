@@ -239,7 +239,6 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			expect(typeof member(orm, 'update')).toBe('function');
 			expect(typeof member(orm, 'delete')).toBe('function');
 			expect(orm.withSchema).toBeDefined();
-			expect(typeof orm.strictMode).toBe('boolean');
 		});
 
 		it('introspects tables from database', async () => {
@@ -506,6 +505,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				);
 				CREATE TABLE rooms (id integer PRIMARY KEY, door_id integer REFERENCES vendors);
 				CREATE TABLE door (id integer PRIMARY KEY, room_id integer REFERENCES rooms);
+				CREATE TABLE "net.hosts" (id integer PRIMARY KEY, "rack.unit_id" integer REFERENCES teams);
 			`);
 			expect(await read()).toEqual({
 				relations: [
@@ -521,6 +521,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'employees.employees_employees hasMany employees (employees_id)',
 					'employees.employees_parent belongsTo employees (employees_id)',
 					'guardians.both_sides hasMany both_sides (id)',
+					'net.hosts.rack_unit belongsTo teams (rack.unit_id)',
 					'orders.tenant_customer_customers belongsTo customers (tenant_id,customer_id)',
 					'orders.tenant_region_code_regions belongsTo regions (tenant_id,region_code)',
 					'org.units.assets hasMany assets (owner_id)',
@@ -534,6 +535,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'staff.mentor belongsTo staff (mentor_id)',
 					'staff.mentor_staff hasMany staff (mentor_id)',
 					'teams.assets hasMany assets (owner_id)',
+					'teams.net_hosts hasMany net.hosts (rack.unit_id)',
 					'vendors.assets hasMany assets (owner_id)',
 					'vendors.rooms hasMany rooms (door_id)',
 				],
@@ -586,6 +588,9 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'posts.writer belongsTo users (writer_id)',
 					'users.posts hasMany posts (writer_id)',
 				],
+				refused: {
+					'users.posts': `include('posts'): 'posts' is not a relation of table 'users'. Relations to 'posts': 'editor_posts', 'writer_posts'.`,
+				},
 				after: [
 					'posts.editor belongsTo users (editor_id)',
 					'posts.writer belongsTo users (writer_id)',
@@ -601,6 +606,9 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'posts.writer belongsTo users (writer_id)',
 					'users.posts hasMany posts (writer_id)',
 				],
+				refused: {
+					'posts.writer': `include('writer'): 'writer' is not a relation of table 'posts'. Relations: 'writer_teams', 'writer_users'.`,
+				},
 				after: [
 					'posts.writer_teams belongsTo teams (writer_id)',
 					'posts.writer_users belongsTo users (writer_id)',
@@ -616,6 +624,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'posts.writer belongsTo users (writer_id)',
 					'users.posts hasMany posts (writer_id)',
 				],
+				refused: {
+					'posts.writer': `include('writer'): 'writer' is not a relation of table 'posts'. Relations: 'writer_id_users_code', 'writer_id_users_id'.`,
+					'users.posts': `include('posts'): 'posts' is not a relation of table 'users'. Relations to 'posts': 'writer_id_posts_code', 'writer_id_posts_id'.`,
+				},
 				after: [
 					'posts.writer_id_users_code belongsTo users (writer_id)',
 					'posts.writer_id_users_id belongsTo users (writer_id)',
@@ -631,6 +643,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'posts.writer belongsTo users (writer_id)',
 					'users.posts hasMany posts (writer_id)',
 				],
+				refused: {},
 				after: [
 					'posts.writer belongsTo users (writer_id)',
 					'users.posts hasMany posts (writer_id)',
@@ -648,6 +661,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'posts.writer belongsTo users (writer_id)',
 					'users.posts hasMany posts (writer_id)',
 				],
+				refused: {
+					'posts.tenant': `include('tenant'): 'tenant' is not a relation of table 'posts'. Relations: 'tenant_lead_members', 'tenant_team_members', 'writer'.`,
+					'members.posts': `include('posts'): 'posts' is not a relation of table 'members'. Relations to 'posts': 'tenant_lead_posts', 'tenant_team_posts'.`,
+				},
 				after: [
 					'members.tenant_lead_posts hasMany posts (tenant_id,lead_id)',
 					'members.tenant_team_posts hasMany posts (tenant_id,team_id)',
@@ -669,6 +686,9 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'users.editor_posts hasMany posts (editor_id)',
 					'users.writer_posts hasMany posts (writer_id)',
 				],
+				refused: {
+					'users.writer_posts': `include('writer_posts'): 'writer_posts' is not a relation of table 'users'. Write 'user_writer_posts', or name this relation 'writer_posts' in the schema with inverse.`,
+				},
 				after: [
 					'posts.editor belongsTo users (editor_id)',
 					'posts.writer belongsTo users (writer_id)',
@@ -678,9 +698,37 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'writer_posts.user belongsTo users (user_id)',
 				],
 			},
+			{
+				change: 'a second target for a column that another one resembles',
+				start:
+					'ALTER TABLE posts ADD COLUMN "ownerTeamId" integer CONSTRAINT x REFERENCES teams, ADD COLUMN owner_team_id integer CONSTRAINT y REFERENCES users',
+				addition:
+					'ALTER TABLE posts ADD CONSTRAINT a FOREIGN KEY ("ownerTeamId") REFERENCES posts',
+				before: [
+					'posts.ownerTeam belongsTo teams (ownerTeamId)',
+					'posts.owner_team belongsTo users (owner_team_id)',
+					'posts.writer belongsTo users (writer_id)',
+					'teams.posts hasMany posts (ownerTeamId)',
+					'users.owner_team_posts hasMany posts (owner_team_id)',
+					'users.writer_posts hasMany posts (writer_id)',
+				],
+				refused: {
+					'posts.ownerTeam': `include('ownerTeam'): 'ownerTeam' is not a relation of table 'posts'. Did you mean 'owner_team'?`,
+				},
+				after: [
+					'posts.ownerTeam_parent belongsTo posts (ownerTeamId)',
+					'posts.ownerTeam_teams belongsTo teams (ownerTeamId)',
+					'posts.owner_team belongsTo users (owner_team_id)',
+					'posts.posts hasMany posts (ownerTeamId)',
+					'posts.writer belongsTo users (writer_id)',
+					'teams.posts hasMany posts (ownerTeamId)',
+					'users.owner_team_posts hasMany posts (owner_team_id)',
+					'users.writer_posts hasMany posts (writer_id)',
+				],
+			},
 		])(
 			'never gives a name to another foreign key after $change (#1814)',
-			async ({ start, addition, before, after }) => {
+			async ({ start, addition, before, refused, after }) => {
 				await run(`
 				CREATE TABLE users (id integer PRIMARY KEY, code integer UNIQUE);
 				CREATE TABLE teams (id integer PRIMARY KEY);
@@ -695,8 +743,74 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				expect((await read()).relations).toEqual(before);
 				await run(addition);
 				expect(await read()).toEqual({ relations: after, warnings: [] });
+
+				const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
+				const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
+				const orm = createOrm({ schema, adapter });
+				for (const [address, message] of Object.entries(refused)) {
+					const [table = '', name = ''] = address.split('.');
+					await expect(
+						orm.select(table).include(name).all(),
+					).rejects.toMatchObject({ name: 'RelationNotFoundError', message });
+				}
 			},
 		);
+
+		it('joins the key that each foreign key references (#1750)', async () => {
+			await run(`
+				CREATE TABLE users (code integer PRIMARY KEY, id integer UNIQUE);
+				CREATE TABLE posts (
+					id integer PRIMARY KEY,
+					writer_id integer REFERENCES users (id) REFERENCES users (code)
+				);
+				CREATE TABLE notes (id integer PRIMARY KEY, reader_id integer REFERENCES users (id));
+				INSERT INTO users (code, id) VALUES (1, 2), (2, 1);
+				INSERT INTO posts VALUES (10, 1);
+				INSERT INTO notes VALUES (20, 1);
+			`);
+			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
+			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
+			const orm = createOrm({ schema, adapter });
+			const byId = { code: 2, id: 1 };
+			const byCode = { code: 1, id: 2 };
+			const post = { id: 10, writer_id: 1 };
+			const note = { id: 20, reader_id: 1 };
+
+			expect(
+				await orm
+					.select('posts')
+					.include('writer_id_users_id')
+					.include('writer_id_users_code')
+					.all(),
+			).toEqual([
+				{ ...post, writer_id_users_id: byId, writer_id_users_code: byCode },
+			]);
+			expect(await orm.select('notes').include('reader').all()).toEqual([
+				{ ...note, reader: byId },
+			]);
+			expect(
+				await orm
+					.select('users')
+					.include('writer_id_posts_id')
+					.include('writer_id_posts_code')
+					.include('notes')
+					.orderBy('code')
+					.all(),
+			).toEqual([
+				{
+					...byCode,
+					writer_id_posts_id: [],
+					writer_id_posts_code: [post],
+					notes: [],
+				},
+				{
+					...byId,
+					writer_id_posts_id: [post],
+					writer_id_posts_code: [],
+					notes: [note],
+				},
+			]);
+		});
 
 		it('refuses the former name and reads the rows of the new ones (#1814)', async () => {
 			await run(`
@@ -713,7 +827,6 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				createOrm({
 					schema: await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA }),
 					adapter,
-					strictMode: true,
 				});
 			const written = [
 				{ id: 10, editor_id: 2, writer_id: 1 },
@@ -730,10 +843,9 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				'ALTER TABLE posts ADD CONSTRAINT a FOREIGN KEY (editor_id) REFERENCES users',
 			);
 			const orm = await connect();
-			await expect(posts(orm, 'posts')).rejects.toMatchObject({
-				name: 'AmbiguousRelationError',
-				options: ['editor_posts', 'writer_posts'],
-			});
+			await expect(posts(orm, 'posts')).rejects.toThrow(
+				"include('posts'): 'posts' is not a relation of table 'users'.",
+			);
 			expect(await posts(orm, 'writer_posts')).toEqual([
 				{ id: 1, name: 'Ada', writer_posts: written },
 				{ id: 2, name: 'Grace', writer_posts: [] },

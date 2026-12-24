@@ -3447,7 +3447,9 @@ draft_posts | where id in (comments | select postId) | select id`.dump();
 				model: blogSchema.model,
 				schemaName: 'tenant_bound',
 			}),
-		).toThrow(/no relation 'fabricatedAuthor'.*table 'projected_posts'/);
+		).toThrow(
+			"some('fabricatedAuthor'): 'fabricatedAuthor' is not a relation of table 'projected_posts'.",
+		);
 	});
 
 	it('SEC-182: forged binding-final relation column metadata fails loud through adapter.compile', () => {
@@ -4635,7 +4637,7 @@ describe('typed function intent arguments (#1116)', () => {
 			title: 'text',
 			published: 'boolean',
 			score: 'integer',
-			user_id: ref('users', { as: 'author' }),
+			user_id: ref('users', { as: 'author', inverse: 'posts' }),
 		},
 	});
 	const orm = createOrm({

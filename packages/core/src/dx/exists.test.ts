@@ -27,7 +27,7 @@ const testSchema = schema({
 	posts: {
 		id: 'uuid',
 		title: 'string',
-		author: ref('users', { unique: true }),
+		author: ref('users', { unique: true, inverse: 'posts' }),
 	},
 });
 
@@ -311,12 +311,12 @@ describe('DX-CATA-1: .exists() and .existsDump()', () => {
 			posts: {
 				id: 'uuid',
 				title: 'string',
-				author: ref('users', { unique: true }),
+				author: ref('users', { unique: true, inverse: 'posts' }),
 			},
 			comments: {
 				id: 'uuid',
 				body: 'string',
-				post: ref('posts', { unique: true }),
+				post: ref('posts', { unique: true, inverse: 'comments' }),
 			},
 		});
 
@@ -431,7 +431,7 @@ describe('DX-CATA-1: .exists() and .existsDump()', () => {
 				.existsDump();
 
 			expect(dump.sql).toBe(
-				'SELECT EXISTS (SELECT 1 FROM users JOIN posts AS author_posts ON users.id = author_posts.author JOIN comments AS post_comments ON author_posts.id = post_comments.post WHERE users.active = $1 AND post_comments.body = $2 LIMIT 1) AS "exists"',
+				'SELECT EXISTS (SELECT 1 FROM users JOIN posts AS posts ON users.id = posts.author JOIN comments AS comments ON posts.id = comments.post WHERE users.active = $1 AND comments.body = $2 LIMIT 1) AS "exists"',
 			);
 			expect(dump.params).toEqual([true, 'flagged']);
 		});
@@ -647,7 +647,7 @@ describe('DX-CATA-1: .exists() and .existsDump()', () => {
 			// sql.equals: full SQL comparison — resolved-strategy 'join' must be
 			// kept and compiled identically to an explicit join:'inner' include.
 			expect(dump.sql).toBe(
-				'SELECT EXISTS (SELECT 1 FROM users JOIN posts AS author_posts ON users.id = author_posts.author WHERE author_posts.title = $1 LIMIT 1 OFFSET 1) AS "exists"',
+				'SELECT EXISTS (SELECT 1 FROM users JOIN posts AS posts ON users.id = posts.author WHERE posts.title = $1 LIMIT 1 OFFSET 1) AS "exists"',
 			);
 			expect(dump.params).toEqual(['x']);
 		});

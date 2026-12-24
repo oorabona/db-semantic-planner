@@ -15,9 +15,41 @@ const usersWithPosts = await orm.select('users').include('posts').dump();
 // [{ id: 1, name: 'Alice', posts: [{ id: 1, title: '...' }, ...] }]
 ```
 
-The relation name maps to the `inverse` or `as` name defined in your schema's `ref()` declaration.
+### Relation names
 
-Unknown relations are refused with the include path in both strict and lenient planning. Normalized-name collisions are always refused with an exported `AmbiguousIncludeError` carrying `candidates` and `includePath`; use the exact declared name or `via` to identify the relation. Compilation follows [Authored intent and execution authority](./observability.md#authored-intent-and-execution-authority).
+An include names a relation of the table by its exact name: the `as`, `inverse` or role name of your schema's `ref()` declaration, or the name `schema()` derives without one. The same rule applies to `exists()`, `some()`, a dotted condition such as `author.name`, a relation `.join()` and NQL. A target table name selects no relation, even when a single relation goes to that table, unless you declare a relation under that name.
+
+With `posts.userId: ref('users')` and no other option, the relations are `user` on `posts` and `user_posts` on `users`:
+
+```typescript
+const db = schema({
+  users: { id: { type: 'integer', primaryKey: true } },
+  posts: { id: { type: 'integer', primaryKey: true }, userId: ref('users') },
+} as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+orm.select('users').include('user_posts').dump();
+// A join on a table names the table, with its own condition:
+orm.select('users').join('posts', { as: 'p', on: eq('users.id', exprRef('p.userId')) }).dump();
+```
+
+`include('posts')` is refused at `plan()`, before SQL, and the message gives the name to write:
+
+> `include('posts'): 'posts' is not a relation of table 'users'. Write 'user_posts', or name this relation 'posts' in the schema with inverse.`
+
+Declare the name you want to write to make it a relation:
+
+```typescript
+const db = schema({
+  users: { id: { type: 'integer', primaryKey: true } },
+  posts: { id: { type: 'integer', primaryKey: true }, userId: ref('users', { inverse: 'posts' }) },
+} as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+orm.select('users').include('posts').dump();
+```
+
+The refusal is a `RelationNotFoundError` (`DBSP_E004`) with the fields `table`, `requested` and `available`. NQL reports the same sentence for `some()`, `none()` and `every()` as one of its compilation errors. When several relations go to the table you wrote, it lists them. Compilation follows [Authored intent and execution authority](./observability.md#authored-intent-and-execution-authority).
 
 ---
 
@@ -54,9 +86,9 @@ Each call is independent. Nested paths (like `posts.comments`) automatically tri
 
 ## Include with Options
 
-An include `where` is accepted only when the include compiles as a join, and it is added to the root `WHERE`. Other strategies refuse it at `plan()` with a `NotYetSupportedError` naming #892 (`include where in a json_agg include at include[0](posts) is not supported yet (#892).`). A field such as `file.path` names the root or a manual join whose alias is `file`. When `file` is instead the SQL alias of a join include, another include of the same relation name can have an alias with a suffix (`file_1`), and `file.path` names, in this order: this include when `file` is its key, the include of the `file` relation joined from the same parent, then those of each enclosing level, then the include with this alias. A typed path of one relation, such as `orm.tables.uses.file.path`, then names the include joined from `uses`: on the path from the root to this include or its children first, else in the first other branch that the query declares. When no alias is `file`, the name is read as a table name. A hand-written `{ kind: 'expression', expr }` intent reads the table name of this include as this include before any alias, unless it has an `operator` or has or inherits `qualifierScope: 'visible'`. Unqualified `exprRef()` targets the include range; unqualified `outerRef()` targets its immediate source range, and qualified outer references search ancestor scopes nearest first. Relation predicates (`exists`, `notExists`, `some`, `every`, `none`) anywhere inside it, including nested query bodies, are also refused with a `NotYetSupportedError` naming #892 (`relation predicate exists() in an include where at include[0](posts) is not supported yet (#892).`). A `rawExists()`, `rawNotExists()`, IN or scalar-comparison body inside it whose `WHERE` holds an `outerRef()` throws a `NotYetSupportedError` naming #1079.
+An include `where` is accepted only when the include compiles as a join, and it is added to the root `WHERE`. Other strategies refuse it at `plan()` with a `NotYetSupportedError` naming #892 (`include where in a json_agg include at include[0](posts) is not supported yet (#892).`). A field such as `file.path` names the root or a manual join whose alias is `file`. When `file` is instead the SQL alias of a join include, another include of the same relation name can have an alias with a suffix (`file_1`), and `file.path` names, in this order: this include when `file` is its key, the include of the `file` relation joined from the same parent, then those of each enclosing level, then the include with this alias. A typed path of one relation, such as `orm.tables.uses.file.path`, then names the include joined from `uses`: on the path from the root to this include or its children first, else in the one other branch that has it. When several other branches have it, the path is refused and the message names each of them, unless a relation `.join()` from the same table also reads that relation: the path then names the first of these branches. When no alias is `file`, `file.path` still names this include when `file` is its key, and otherwise a table. The typed path follows the same rule as above whatever the aliases are. It never reads an include or a relation `.join()` of another relation because its table or its alias is called `file`: when nothing in the query reads the relation, the path is refused. A hand-written `{ kind: 'expression', expr }` intent reads the table name of this include as this include before any alias, unless it has an `operator` or has or inherits `qualifierScope: 'visible'`. Unqualified `exprRef()` targets the include range; unqualified `outerRef()` targets its immediate source range, and qualified outer references search ancestor scopes nearest first. Relation predicates (`exists`, `notExists`, `some`, `every`, `none`) anywhere inside it, including nested query bodies, are also refused with a `NotYetSupportedError` naming #892 (`relation predicate exists() in an include where at include[0](posts) is not supported yet (#892).`). A `rawExists()`, `rawNotExists()`, IN or scalar-comparison body inside it whose `WHERE` holds an `outerRef()` throws a `NotYetSupportedError` naming #1079.
 
-Pass an options object as the second argument to filter, project, or disambiguate the include:
+Pass an options object as the second argument to filter or project the include:
 
 ```typescript
 // Keep posts by Alice
@@ -71,7 +103,7 @@ const usersSelected = await orm.select('users')
   })
   .dump();
 
-// Disambiguate when multiple relations point to the same table
+// `via` names the relation; the rows come under its name, `author`
 const posts = await orm.select('posts')
   .include('users', { via: 'author' })
   .dump();
@@ -106,7 +138,7 @@ Ordinary non-recursive CTE includes refuse any explicit `select` with the includ
 | `orderBy` | `readonly IncludeOrderByIntent[]` | Field-only total ordering: `json_agg` with or without limit, LATERAL with limit; JOIN and CTE refuse |
 | `where` | `WhereIntent` | Added to the root WHERE; join includes only |
 | `select` | `SelectSpec` | Related-table projection; see supported forms below |
-| `via` | `string` | Relation name hint when multiple FKs point to the same table |
+| `via` | `string` | The declared relation to load, in place of the include name |
 | `recursive` | `boolean` | Enable recursive CTE traversal (trees/hierarchies) |
 | `direction` | `'ancestors' \| 'descendants'` | Traversal direction — required when `recursive: true` |
 | `flat` | `boolean` | Return a flat array with a depth field instead of a tree |
@@ -216,7 +248,7 @@ and `lateral` limit rows per parent. Refusals identify the full nested include p
 
 Each modeled include column uses its explicit alias, or its declared model name when no alias is supplied. `dbCasing` affects SQL references, while known columns keep their public keys and read conversions. A local CTE that relays a physical `SELECT *` also exposes columns absent from the model: a nested `author.*` include keeps their PostgreSQL JSON keys and values, and `author.* | flat` keeps every returned position under `author.<server name>` with the driver's value. Fluent API inference declares only modeled columns; `orm.nql<T>` uses the caller's type. PostgreSQL JSON represents an undeclared bigint as a JSON number and an undeclared timestamp as text; use an explicit modeled selection when their read conversion matters.
 
-A relation uses the requested include name at every depth, or the `via` relation when a non-recursive include has one: `include('users', { via: 'author' })` returns `author`. For example, `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, even when the model resolves that child to a relation named `post_comments`.
+A non-recursive include returns its rows under the name of its relation at every depth: `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, and `include('users', { via: 'author' })` returns `author`. A recursive include keeps the written name, also with `via`.
 
 NQL's unaliased `relation.column` label is a default flat label, not an explicit alias. Flat SQL keeps that label; nested JSON uses the column's declared name. An explicit `as` supplies the public column key.
 
@@ -226,7 +258,7 @@ Compilation resolves statically known include keys before generating SQL. Exact 
 
 Scalar expression projections retain join include payloads. Expression projections containing a call in `NQL_SELECT_AGGREGATE_FUNCTIONS`, including nested calls, are aggregation. Join includes are refused when aggregation, `groupBy` or `DISTINCT` would drop their data; use `.join()` for relational columns, grouping or ordering.
 
-A repeated non-self-referential relation edge is refused in strict and lenient planning. Finite self-referential paths such as `parent.parent` plan; unbounded traversal uses a recursive include.
+A repeated non-self-referential relation edge is refused at `plan()`. Finite self-referential paths such as `parent.parent` plan; unbounded traversal uses a recursive include.
 
 Recursive includes cannot be nested under any include or contain nested includes. Grouped or aggregated roots, plain DISTINCT, set operations and row locks are refused by name. Traversed-node `defaultFilters` apply in the anchor and recursive step: filtered nodes and their subtrees are excluded. Junction-table filters remain refused until #787. Cycle protection uses a visited-key array, without a CYCLE clause. The maximum depth defaults to 100 or the recursive relation metadata.
 

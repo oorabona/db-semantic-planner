@@ -158,13 +158,7 @@ describe('createOrmInstance.from() with TableRef missing TABLE_META', () => {
 describe('createOrmInstance.withSchema without adapter', () => {
 	it('should not throw when called without adapter', () => {
 		// Call createOrmInstance directly since createOrm requires adapter
-		const orm = createOrmInstance(
-			testSchema.model,
-			false,
-			{},
-			undefined,
-			undefined,
-		);
+		const orm = createOrmInstance(testSchema.model, {}, undefined, undefined);
 		const scoped = orm.withSchema('my_schema');
 		expect(scoped).toBeDefined();
 	});
@@ -177,13 +171,7 @@ describe('createOrmInstance.withSchema without adapter', () => {
 describe('createOrmInstance.selectExpression without adapter', () => {
 	it('should throw when called without adapter', () => {
 		// Call createOrmInstance directly since createOrm requires adapter
-		const orm = createOrmInstance(
-			testSchema.model,
-			false,
-			{},
-			undefined,
-			undefined,
-		);
+		const orm = createOrmInstance(testSchema.model, {}, undefined, undefined);
 		const expr = exprRef('id');
 		expect(() =>
 			(
@@ -1083,7 +1071,6 @@ describe('buildIndexAPI.list() requires an adapter listIndexes()', () => {
 		// createOrmInstance accepts undefined adapter (unlike createOrm which requires it)
 		const orm = createOrmInstance(
 			testSchema.model,
-			false,
 			{},
 			undefined,
 			undefined,

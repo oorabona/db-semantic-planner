@@ -102,7 +102,7 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 			score: 'integer',
 			period: { type: 'daterange' },
 			span: { type: 'int4range' },
-			user_id: ref('users', { as: 'author' }),
+			user_id: ref('users', { as: 'author', inverse: 'posts' }),
 		},
 	});
 	const d6 = createOrm({

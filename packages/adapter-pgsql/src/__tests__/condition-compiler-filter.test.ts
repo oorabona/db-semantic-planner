@@ -49,7 +49,7 @@ const aggregate = (condition: WhereIntent) =>
 describe('condition compiler FILTER (#891, #296)', () => {
 	it("FILTER exists('typo') rejects the undeclared relation name without convention-FK fallback", () => {
 		const message =
-			"exists('typo'): no relation 'typo' is declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.";
+			"exists('typo'): 'typo' is not a relation of table 'users'. Relations: 'posts'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.";
 		expect(() => orm.select('users').where(exists('typo')).dump()).toThrow(
 			message,
 		);
@@ -58,7 +58,7 @@ describe('condition compiler FILTER (#891, #296)', () => {
 				.select('users')
 				.columns([aggregate(exists('typo')).as('n')])
 				.dump(),
-		).toThrow(new Error(message));
+		).toThrow(message);
 	});
 	it('FILTER rangeOverlaps on daterange emits CAST($1 AS daterange) and preserves parameter order', () => {
 		const result = orm
@@ -566,9 +566,7 @@ it('FILTER include refuses an undeclared model relation', () => {
 			])
 			.dump(),
 	).toThrow(
-		new Error(
-			"include('typo'): no relation 'typo' is declared on table 'posts'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
-		),
+		"include('typo'): 'typo' is not a relation of table 'posts'. Relations: 'author', 'category'.",
 	);
 });
 
@@ -618,9 +616,7 @@ describe('third review FILTER repairs', () => {
 				.columns([aggregate(notExists('typo')).as('n')])
 				.dump(),
 		).toThrow(
-			new Error(
-				"notExists('typo'): no relation 'typo' is declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
-			),
+			"notExists('typo'): 'typo' is not a relation of table 'users'. Relations: 'posts'. Use not(rawExists(orm.select(...))) with a projection-free body for a NOT EXISTS over an undeclared or uncorrelated subquery.",
 		);
 	});
 });
