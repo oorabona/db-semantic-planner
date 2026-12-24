@@ -1439,7 +1439,8 @@ async function alignIndexPredicateTexts(
 
 /**
  * Whether each desired predicate has a live index of its own, text for text.
- * A live index at a declared address is the one the comparison takes first.
+ * The comparison pairs equal indexes by address first, so a live index at a
+ * declared address with another text has to be read back before that.
  */
 function everyPredicateIsLive(
 	tableName: string,

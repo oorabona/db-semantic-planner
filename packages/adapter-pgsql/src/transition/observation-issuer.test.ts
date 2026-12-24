@@ -945,7 +945,9 @@ describe('PostgreSQL transition observation issuer', () => {
 		['its savepoint is restored', undefined],
 		[
 			'its savepoint cannot be restored',
-			Object.assign(new Error('connection lost'), { code: '08006' }),
+			Object.assign(new Error('rollback to savepoint failed'), {
+				code: 'XX000',
+			}),
 		],
 	])(
 		'reports a comparison cancelled while a text is read back when %s',
