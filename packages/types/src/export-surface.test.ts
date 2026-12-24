@@ -76,6 +76,8 @@ const rootNames = [
 	// The EXISTS filters over a structured subquery (#1730).
 	'WhereExistsSubqueryIntent',
 	'WhereNotExistsSubqueryIntent',
+	// The options of the adapter's optional explain() (#1818).
+	'ExplainReadOptions',
 	// The declared UNIQUE constraint over several columns (#1763).
 	'UniqueConstraintIR',
 ];

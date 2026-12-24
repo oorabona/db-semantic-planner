@@ -50,6 +50,8 @@ const rootTypeAdditions = [
 	'ReferenceLeaf',
 	'InferColumnValue',
 	'SetOperationOrderBySpec',
+	// The options of explain() (#1818).
+	'ExplainReadOptions',
 	// Declared multi-column UNIQUE constraints (#1763).
 	'SchemaUniqueConstraintOptions',
 ];
