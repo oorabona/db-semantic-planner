@@ -176,6 +176,4 @@ export interface ExecutionResult {
 	executionTimeMs: number;
 	/** Error message if execution failed */
 	error?: string;
-	/** Was result truncated? */
-	truncated?: boolean;
 }

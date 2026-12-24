@@ -10,6 +10,9 @@ import React from 'react';
 import { config } from '../config.js';
 import type { ExecutionResult } from './db-connection.js';
 
+/** Rows the interactive table shows. Exports and batch reports hold every row. */
+const MAX_DISPLAYED_ROWS = 100;
+
 /** Format a cell value for display */
 function formatValue(value: unknown): string {
 	if (value === null) return 'NULL';
@@ -54,13 +57,13 @@ export function ExecutionResultDisplay({
 		);
 	}
 
-	const { columns, rows, rowCount, executionTimeMs, truncated } = result;
+	const { columns, rows, rowCount, executionTimeMs } = result;
 
 	// Get table configuration
 	const tableConfig = config.getTable();
 
 	// Format data for @oclif/table
-	const formattedData = rows.map((row) => {
+	const formattedData = rows.slice(0, MAX_DISPLAYED_ROWS).map((row) => {
 		const formatted: Record<string, string> = {};
 		for (const col of columns) {
 			formatted[col] = formatValue(row[col]);
@@ -97,8 +100,11 @@ export function ExecutionResultDisplay({
 			<Text>{tableOutput}</Text>
 			<Text color="green">
 				{rowCount} row{rowCount !== 1 ? 's' : ''} ({executionTimeMs}ms)
-				{truncated && (
-					<Text color="yellow"> (truncated, showing first 100)</Text>
+				{rows.length > MAX_DISPLAYED_ROWS && (
+					<Text color="yellow">
+						{' '}
+						(truncated, showing first {MAX_DISPLAYED_ROWS})
+					</Text>
 				)}
 			</Text>
 		</Box>
