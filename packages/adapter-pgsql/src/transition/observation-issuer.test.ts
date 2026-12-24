@@ -161,6 +161,13 @@ describe('PostgreSQL transition observation issuer', () => {
 				]),
 			).rejects.toThrow(refusal);
 			await expect(
+				Reflect.apply(readPgObservationContextFromLessor, undefined, [
+					createTransitionLessor(acquire),
+					schema,
+					{ schema: 'tenant', table: 'users', column: 'id' },
+				]),
+			).rejects.toThrow(refusal);
+			await expect(
 				createPgObservationIssuer().readContext?.(
 					createTestTransitionSession({ query }),
 					context,
@@ -1360,7 +1367,7 @@ describe('PostgreSQL transition observation issuer', () => {
 			reported: ['context_schema'],
 		},
 	])(
-		'takes the schema from the observed object and reports the search path $reported (context schema $contextSchema)',
+		'takes the target from the observed object and scopes names to $reported (context schema $contextSchema, session path $resolved)',
 		async ({ contextSchema, resolved, shown, reported }) => {
 			const answers: readonly (readonly [string, Record<string, unknown>[]])[] =
 				[
@@ -1409,6 +1416,9 @@ describe('PostgreSQL transition observation issuer', () => {
 			);
 			expect(observed?.targetSchema).toBe('tenant');
 			expect(observed?.searchPath).toEqual(reported);
+			expect(observed?.sessionConfiguration.actual_search_path).toBe(
+				JSON.stringify(resolved),
+			);
 			expect(
 				query.mock.calls.find(([sql]) =>
 					sql.startsWith('SELECT n.nspname'),

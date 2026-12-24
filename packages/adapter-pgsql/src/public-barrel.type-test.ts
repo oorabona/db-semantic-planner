@@ -15,6 +15,8 @@ import type {
 	PgMigrateRefusal,
 	PgMigrateRefusalChange,
 	PgMigrateResult,
+} from '@dbsp/adapter-pgsql';
+import {
 	readPgObservationContextFromClient,
 	readPgObservationContextFromLessor,
 } from '@dbsp/adapter-pgsql';
@@ -102,6 +104,8 @@ function readWithoutTarget(
 	void readPgObservationContextFromClient(client);
 	// @ts-expect-error a context read needs its target schema
 	void readPgObservationContextFromLessor(lessor);
+	void readPgObservationContextFromClient(client, 'tenant');
+	void readPgObservationContextFromLessor(lessor, 'tenant');
 }
 void readWithoutTarget;
 

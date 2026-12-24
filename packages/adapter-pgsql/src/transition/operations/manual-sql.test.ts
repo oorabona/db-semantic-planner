@@ -15,6 +15,7 @@ import type {
 	TransitionRule,
 } from '@dbsp/types';
 import { describe, expect, it, vi } from 'vitest';
+import { createTestTransitionSession } from '../__fixtures__/transition-session.js';
 import {
 	ENGINE_VERSION_OBSERVATION,
 	MANUAL_SQL_OPERATION_KIND,
@@ -502,11 +503,17 @@ describe('ManualSql operation runtime', () => {
 	it.each([
 		['another search path', ['tenant']],
 		['an empty search path', []],
+		['no search path', undefined],
 	])(
 		'refuses a proof context with %s and no target schema before the database',
 		async (_case, searchPath) => {
-			const { targetSchema: _targetSchema, ...rest } = context;
-			const untargeted = { ...rest, searchPath };
+			const {
+				targetSchema: _targetSchema,
+				searchPath: _searchPath,
+				...rest
+			} = context;
+			const untargeted =
+				searchPath === undefined ? rest : { ...rest, searchPath };
 			const opaqueClient = { query: vi.fn() };
 			await expect(
 				createManualSqlOperationRuntime().observeContext?.(
@@ -520,6 +527,22 @@ describe('ManualSql operation runtime', () => {
 			expect(opaqueClient.query).not.toHaveBeenCalled();
 		},
 	);
+
+	it('reads the context of the target schema, not of the search path', async () => {
+		const query = vi.fn(async (sql: string, _params?: readonly unknown[]) => ({
+			rows: sql === 'SHOW client_encoding' ? [{ client_encoding: 'UTF8' }] : [],
+		}));
+		await expect(
+			createManualSqlOperationRuntime().observeContext?.(
+				{ opaqueClient: createTestTransitionSession({ query }) } as never,
+				operation(),
+				{ ...context, targetSchema: 'tenant', searchPath: ['reporting'] },
+			),
+		).rejects.toThrow('PostgreSQL target namespace could not be read');
+		expect(
+			query.mock.calls.find(([sql]) => sql.startsWith('SELECT n.nspname'))?.[1],
+		).toEqual([['tenant']]);
+	});
 
 	it('rejects multi-statement escape-hatch SQL while allowing embedded semicolons in literals and comments', () => {
 		expectStatementRejected(
