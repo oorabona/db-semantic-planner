@@ -206,7 +206,7 @@ function batchValuesBinding(
 }
 
 /** Root relations enter every SELECT scope before any JOIN/WHERE reference. */
-function sourceBinding(
+export function sourceBinding(
 	rootTable: string,
 	deps: AdapterCompilerDeps,
 ): ReturnType<typeof relationBinding> {
@@ -1528,9 +1528,9 @@ export function nestedSelectCompiler(
 				if (!named.has(name)) named.set(name, parentRoot);
 			}
 		const enclosingRanges = select.enclosing.map(
-			(scope) =>
+			(scope, level) =>
 				new StatementRanges(
-					scope.map((enclosing) => {
+					scope.map((enclosing, position) => {
 						// A range a condition opened (a relation hop, a reduced body)
 						// binds here.
 						const binding =
@@ -1541,8 +1541,11 @@ export function nestedSelectCompiler(
 								parent.scope,
 							);
 						enclosingBindings.set(enclosing.alias, binding);
+						const path = select.enclosingPaths[level]?.[position];
 						return {
-							written: [enclosing.alias],
+							...(path === undefined
+								? { written: [enclosing.alias] }
+								: { written: [], path, included: true as const }),
 							...named.get(enclosing.alias),
 							binding,
 							emittedAs: enclosing.alias,

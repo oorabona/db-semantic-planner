@@ -106,9 +106,9 @@ export class RelationRanges {
 				);
 	}
 
-	/** Whether an include joins the range: core then chose its alias. */
-	isIncluded(range: ResolvedRange): boolean {
-		return this.pathOf.has(range.id);
+	/** The path of the include that joins the range: core then chose its alias. */
+	includedAs(range: ResolvedRange): string | undefined {
+		return this.pathOf.get(range.id);
 	}
 
 	/** The range that the include of this path joins. */

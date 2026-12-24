@@ -343,6 +343,9 @@ export function planNestedSelect(
 		intent: report.executableIntent ?? report.intent,
 		decisions: report.decisions,
 		enclosing: scope.nested.enclosing,
+		enclosingPaths: scope.nested.enclosing.map((ranges, index) =>
+			ranges.map((range) => scope.nested.relations?.[index]?.includedAs(range)),
+		),
 	};
 }
 

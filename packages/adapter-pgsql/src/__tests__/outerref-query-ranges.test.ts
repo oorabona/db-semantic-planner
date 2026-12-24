@@ -1242,6 +1242,46 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		},
 	);
 
+	it('checks an array parameter written before the column that gives the type', () => {
+		const orm = snake(tables);
+		const first = (column: string) =>
+			caseWhen(eq('users.id', 2), param([1, null]))
+				.else(exprRef(column))
+				.as('v');
+		const dotted = orm
+			.withCte('e')
+			.as(
+				orm
+					.select('lists')
+					.columns(['id', exprRef('tags').as('category.tags')]),
+			)
+			.query((db) =>
+				db
+					.select('users')
+					.join('e', { on: eq('users.id', exprRef('e.id')) })
+					.columns([first('e.category.tags')]),
+			)
+			.dump();
+		expect(dotted.sql).toBe(
+			`WITH e AS (SELECT lists.id, tags AS "category.tags" FROM lists) SELECT CASE WHEN users.id = $1 THEN ${checked(2, 'case')} ELSE e."category.tags" END AS v FROM users JOIN e AS e ON users.id = e.id`,
+		);
+		const namesake = orm
+			.withCte('l')
+			.as(orm.select('pairs').columns(['id', exprRef('words').as('tags')]))
+			.query((db) =>
+				db
+					.select('users')
+					.join('lists', { as: 'l', on: eq('users.id', exprRef('l.id')) })
+					.columns([first('l.tags')]),
+			)
+			.dump();
+		expect(namesake.sql).toBe(
+			`WITH l AS (SELECT pairs.id, words AS tags FROM pairs) SELECT CASE WHEN users.id = $1 THEN ${checked(2, 'case')} ELSE l.tags END AS v FROM users JOIN lists AS l ON users.id = l.id`,
+		);
+		for (const { params } of [dotted, namesake])
+			expect(params).toEqual([2, [1, null]]);
+	});
+
 	it('takes no array type from a CASE whose branches may differ', () => {
 		const result = snake(tables)
 			.select('pairs')
@@ -1413,6 +1453,7 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			accounts: { id, scoreValue: int },
 			tags: { id, scoreValue: int },
 			others: { id, scoreValue: int },
+			userProfiles: { id, rootValue: int },
 		}),
 		adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
 	});
@@ -1428,6 +1469,7 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 				readonly proposes?: Readonly<Record<string, string>>;
 		  };
 
+	const WALK = { id: 'int4', scoreValue: 'int4' } as const;
 	const walkAs = (alias: string) => (q: Users) =>
 		q.join('walk', { as: alias, on: eq('users.id', exprRef(`${alias}.id`)) });
 	const accountsAs = (alias: string) => (q: Users) =>
@@ -1598,7 +1640,12 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 
 	/** `sql` receives the joins, the column, and the number of its first parameter;
 	 * the parameters of the joins come next, or before them with `joinsFirst`. */
-	const POSITIONS: Record<
+	const positionsOf = (
+		root: string,
+		emitted: string,
+		/** The root in the test of a CASE, a FILTER and a HAVING. */
+		held = emitted,
+	): Record<
 		string,
 		{
 			readonly build: (q: Users, name: string) => { dump(): unknown };
@@ -1606,88 +1653,98 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			readonly params?: readonly unknown[];
 			readonly joinsFirst?: true;
 		}
-	> = {
+	> => ({
 		projection: {
 			build: (q, r) => q.columns(['id', exprRef(r).as('x')]),
-			sql: (f, c) => `SELECT users.id, ${c} AS x FROM users${f}`,
+			sql: (f, c) => `SELECT ${emitted}.id, ${c} AS x FROM ${emitted}${f}`,
 		},
 		operator: {
 			build: (q, r) => q.columns(['id', op('+', exprRef(r), param(1)).as('x')]),
-			sql: (f, c, n) => `SELECT users.id, ${c} + $${n} AS x FROM users${f}`,
+			sql: (f, c, n) =>
+				`SELECT ${emitted}.id, ${c} + $${n} AS x FROM ${emitted}${f}`,
 			params: [1],
 		},
 		'function argument': {
 			build: (q, r) => q.columns(['id', fn('abs', exprRef(r)).as('x')]),
-			sql: (f, c) => `SELECT users.id, abs(${c}) AS x FROM users${f}`,
+			sql: (f, c) => `SELECT ${emitted}.id, abs(${c}) AS x FROM ${emitted}${f}`,
 		},
 		cast: {
 			build: (q, r) => q.columns(['id', cast(exprRef(r), 'text').as('x')]),
-			sql: (f, c) => `SELECT users.id, CAST(${c} AS text) AS x FROM users${f}`,
+			sql: (f, c) =>
+				`SELECT ${emitted}.id, CAST(${c} AS text) AS x FROM ${emitted}${f}`,
 		},
 		'CASE result': {
 			build: (q, r) =>
 				q.columns([
 					'id',
-					caseWhen(eq('users.id', 1), exprRef(r)).else(literal(0)).as('x'),
+					caseWhen(eq(`${root}.id`, 1), exprRef(r))
+						.else(literal(0))
+						.as('x'),
 				]),
 			sql: (f, c, n) =>
-				`SELECT users.id, CASE WHEN users.id = $${n} THEN ${c} ELSE 0 END AS x FROM users${f}`,
+				`SELECT ${emitted}.id, CASE WHEN ${held}.id = $${n} THEN ${c} ELSE 0 END AS x FROM ${emitted}${f}`,
 			params: [1],
 		},
 		'CASE ELSE': {
 			build: (q, r) =>
 				q.columns([
 					'id',
-					caseWhen(eq('users.id', 1), literal(0)).else(exprRef(r)).as('x'),
+					caseWhen(eq(`${root}.id`, 1), literal(0))
+						.else(exprRef(r))
+						.as('x'),
 				]),
 			sql: (f, c, n) =>
-				`SELECT users.id, CASE WHEN users.id = $${n} THEN 0 ELSE ${c} END AS x FROM users${f}`,
+				`SELECT ${emitted}.id, CASE WHEN ${held}.id = $${n} THEN 0 ELSE ${c} END AS x FROM ${emitted}${f}`,
 			params: [1],
 		},
 		'window argument': {
 			build: (q, r) => q.columns(['id', lag(r).orderBy('id').as('x')]),
 			sql: (f, c) =>
-				`SELECT users.id, lag(${c}) OVER (ORDER BY users.id ASC) AS x FROM users${f}`,
+				`SELECT ${emitted}.id, lag(${c}) OVER (ORDER BY ${emitted}.id ASC) AS x FROM ${emitted}${f}`,
 		},
 		'window ORDER BY': {
 			build: (q, r) => q.columns(['id', rowNumber().orderBy(r).as('x')]),
 			sql: (f, c) =>
-				`SELECT users.id, row_number() OVER (ORDER BY ${c} ASC) AS x FROM users${f}`,
+				`SELECT ${emitted}.id, row_number() OVER (ORDER BY ${c} ASC) AS x FROM ${emitted}${f}`,
 		},
 		'aggregate ORDER BY': {
 			build: (q, r) =>
 				q.columns([
-					fn('array_agg', exprRef('users.id'), aggOrderBy(r)).as('x'),
+					fn('array_agg', exprRef(`${root}.id`), aggOrderBy(r)).as('x'),
 				]),
 			sql: (f, c) =>
-				`SELECT array_agg(users.id ORDER BY ${c} ASC) AS x FROM users${f}`,
+				`SELECT array_agg(${emitted}.id ORDER BY ${c} ASC) AS x FROM ${emitted}${f}`,
 		},
 		'aggregate builder': {
 			build: (q, r) => q.max(r, 'x'),
-			sql: (f, c) => `SELECT max(${c}) AS x FROM users${f}`,
+			sql: (f, c) => `SELECT max(${c}) AS x FROM ${emitted}${f}`,
 		},
 		'window PARTITION BY': {
 			build: (q, r) =>
 				q.columns(['id', rowNumber().partitionBy(r).orderBy('id').as('x')]),
 			sql: (f, c) =>
-				`SELECT users.id, row_number() OVER (PARTITION BY ${c} ORDER BY users.id ASC) AS x FROM users${f}`,
+				`SELECT ${emitted}.id, row_number() OVER (PARTITION BY ${c} ORDER BY ${emitted}.id ASC) AS x FROM ${emitted}${f}`,
 		},
 		'ORDER BY expression': {
 			build: (q, r) => q.columns(['id']).orderBy(exprRef(r)),
-			sql: (f, c) => `SELECT users.id FROM users${f} ORDER BY ${c} ASC`,
+			sql: (f, c) =>
+				`SELECT ${emitted}.id FROM ${emitted}${f} ORDER BY ${c} ASC`,
 		},
 		'ORDER BY field': {
 			build: (q, r) => q.columns(['id']).orderBy(r),
-			sql: (f, c) => `SELECT users.id FROM users${f} ORDER BY ${c} ASC`,
+			sql: (f, c) =>
+				`SELECT ${emitted}.id FROM ${emitted}${f} ORDER BY ${c} ASC`,
 		},
 		'GROUP BY': {
 			build: (q, r) =>
-				q.columns([fn('count', exprRef('users.id')).as('x')]).groupBy([r]),
-			sql: (f, c) => `SELECT count(users.id) AS x FROM users${f} GROUP BY ${c}`,
+				q.columns([fn('count', exprRef(`${root}.id`)).as('x')]).groupBy([r]),
+			sql: (f, c) =>
+				`SELECT count(${emitted}.id) AS x FROM ${emitted}${f} GROUP BY ${c}`,
 		},
 		'DISTINCT ON': {
 			build: (q, r) => q.columns(['id']).distinctOn(r),
-			sql: (f, c) => `SELECT DISTINCT ON (${c}) users.id FROM users${f}`,
+			sql: (f, c) =>
+				`SELECT DISTINCT ON (${c}) ${emitted}.id FROM ${emitted}${f}`,
 		},
 		'CASE condition': {
 			build: (q, r) =>
@@ -1696,42 +1753,47 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 					caseWhen(eq(r, 7), literal('y')).else(literal('n')).as('x'),
 				]),
 			sql: (f, c, n) =>
-				`SELECT users.id, CASE WHEN ${c} = $${n} THEN 'y' ELSE 'n' END AS x FROM users${f}`,
+				`SELECT ${emitted}.id, CASE WHEN ${c} = $${n} THEN 'y' ELSE 'n' END AS x FROM ${emitted}${f}`,
 			params: [7],
 		},
 		'aggregate FILTER': {
 			build: (q, r) =>
-				q.columns([fn('count', exprRef('users.id')).filter(eq(r, 7)).as('x')]),
+				q.columns([
+					fn('count', exprRef(`${root}.id`))
+						.filter(eq(r, 7))
+						.as('x'),
+				]),
 			sql: (f, c, n) =>
-				`SELECT count(users.id) FILTER (WHERE ${c} = $${n}) AS x FROM users${f}`,
+				`SELECT count(${emitted}.id) FILTER (WHERE ${c} = $${n}) AS x FROM ${emitted}${f}`,
 			params: [7],
 		},
 		HAVING: {
 			build: (q, r) =>
 				q
-					.columns([fn('count', exprRef('users.id')).as('x')])
+					.columns([fn('count', exprRef(`${root}.id`)).as('x')])
 					.having(op('=', fn('max', exprRef(r)), param(7)).eq(true)),
 			sql: (f, c, n) =>
-				`SELECT count(users.id) AS x FROM users${f} HAVING (max(${c}) = $${n}) = $${n + 1}`,
+				`SELECT count(${emitted}.id) AS x FROM ${emitted}${f} HAVING (max(${c}) = $${n}) = $${n + 1}`,
 			params: [7, true],
 			joinsFirst: true,
 		},
 		'WHERE field': {
 			build: (q, r) => q.columns(['id']).where(eq(r, 7)),
-			sql: (f, c, n) => `SELECT users.id FROM users${f} WHERE ${c} = $${n}`,
+			sql: (f, c, n) =>
+				`SELECT ${emitted}.id FROM ${emitted}${f} WHERE ${c} = $${n}`,
 			params: [7],
 		},
 		'WHERE operand': {
 			build: (q, r) =>
-				q.columns(['id']).where(eq('users.rootValue', exprRef(r))),
+				q.columns(['id']).where(eq(`${root}.rootValue`, exprRef(r))),
 			sql: (f, c) =>
-				`SELECT users.id FROM users${f} WHERE users.root_value = ${c}`,
+				`SELECT ${emitted}.id FROM ${emitted}${f} WHERE ${emitted}.root_value = ${c}`,
 		},
 		'WHERE expression': {
 			build: (q, r) =>
 				q.columns(['id']).where(op('=', exprRef(r), param(7)).eq(true)),
 			sql: (f, c, n) =>
-				`SELECT users.id FROM users${f} WHERE (${c} = $${n}) = $${n + 1}`,
+				`SELECT ${emitted}.id FROM ${emitted}${f} WHERE (${c} = $${n}) = $${n + 1}`,
 			params: [7, true],
 		},
 		ON: {
@@ -1739,12 +1801,12 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 				q.columns(['id']).join('others', {
 					as: 'z',
 					on: and(
-						eq('z.id', exprRef('users.id')),
+						eq('z.id', exprRef(`${root}.id`)),
 						eq('z.scoreValue', exprRef(r)),
 					),
 				}),
 			sql: (f, c) =>
-				`SELECT users.id FROM users${f} JOIN others AS z ON z.id = users.id AND z.score_value = ${c}`,
+				`SELECT ${emitted}.id FROM ${emitted}${f} JOIN others AS z ON z.id = ${emitted}.id AND z.score_value = ${c}`,
 		},
 		'outer reference of a scalar body': {
 			build: (q, r) =>
@@ -1756,7 +1818,7 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 						.asExpr('x'),
 				]),
 			sql: (f, c) =>
-				`SELECT users.id, (SELECT others.id FROM others WHERE others.score_value = ${c}) AS x FROM users${f}`,
+				`SELECT ${emitted}.id, (SELECT others.id FROM others WHERE others.score_value = ${c}) AS x FROM ${emitted}${f}`,
 		},
 		'outer reference of an EXISTS body': {
 			build: (q, r) =>
@@ -1766,7 +1828,7 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 						rawExists(subquery('others').where(eq('scoreValue', outerRef(r)))),
 					),
 			sql: (f, c) =>
-				`SELECT users.id FROM users${f} WHERE EXISTS (SELECT 1 FROM others AS others_sq WHERE others_sq.score_value = ${c})`,
+				`SELECT ${emitted}.id FROM ${emitted}${f} WHERE EXISTS (SELECT 1 FROM others AS others_sq WHERE others_sq.score_value = ${c})`,
 		},
 		'outer reference of an IN body': {
 			build: (q, r) =>
@@ -1781,10 +1843,11 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			// The alias of the body is numbered after the joins.
 			sql: (f, c) => {
 				const body = `others_subq_${f.split(' JOIN ').length - 1}`;
-				return `SELECT users.id FROM users${f} WHERE users.id = ANY (SELECT ${body}.id FROM others AS ${body} WHERE ${body}.score_value = ${c})`;
+				return `SELECT ${emitted}.id FROM ${emitted}${f} WHERE ${emitted}.id = ANY (SELECT ${body}.id FROM others AS ${body} WHERE ${body}.score_value = ${c})`;
 			},
 		},
-	};
+	});
+	const POSITIONS = positionsOf('users', 'users');
 
 	/** The positions that no condition holds. */
 	const OUTSIDE_CONDITIONS = new Set([
@@ -1893,6 +1956,8 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 		// Each name of the message, written in the same call, reads its range.
 		for (const [proposed, column] of Object.entries(answer.proposes ?? {}))
 			expect(run(proposed)).toEqual(expected(column));
+		if (position === 'ON' && !today)
+			expect(run('z.scoreValue')).toEqual(expected('z.score_value'));
 		if (today) expect(() => matches(dump, answer, expected)).toThrow();
 	});
 
@@ -1906,6 +1971,49 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			const column = BARE.has(position) ? 'id' : 'users.id';
 			expect({ sql: dump.sql, params: dump.params }).toEqual({
 				sql: sql(' JOIN accounts AS a ON users.id = a.id', column, 1),
+				params,
+			});
+		},
+	);
+
+	// A CASE test, a FILTER and a HAVING still write its logical name (#1911).
+	const RENAMED = positionsOf(
+		'userProfiles',
+		'user_profiles',
+		'"userProfiles"',
+	);
+	it.each(Object.keys(RENAMED))(
+		'a root that dbCasing renames, by its name | %s',
+		(position) => {
+			const { build, sql, params = [] } = RENAMED[position]!;
+			const root = ranges.select('userProfiles') as unknown as Users;
+			const dump = (build(root, 'userProfiles.rootValue') as Users).dump();
+			const held = ['CASE condition', 'aggregate FILTER', 'HAVING'];
+			expect({ sql: dump.sql, params: dump.params }).toEqual({
+				sql: sql(
+					'',
+					`${held.includes(position) ? '"userProfiles"' : 'user_profiles'}.root_value`,
+					1,
+				),
+				params,
+			});
+		},
+	);
+
+	it.each(Object.keys(POSITIONS))(
+		'a table that dbCasing renames, joined without an alias | %s',
+		(position) => {
+			const { build, sql, params = [] } = POSITIONS[position]!;
+			const joined = users().join('userProfiles', {
+				on: eq('users.id', exprRef('userProfiles.id')),
+			}) as unknown as Users;
+			const dump = (build(joined, 'userProfiles.rootValue') as Users).dump();
+			expect({ sql: dump.sql, params: dump.params }).toEqual({
+				sql: sql(
+					' JOIN user_profiles AS "userProfiles" ON users.id = "userProfiles".id',
+					'"userProfiles".root_value',
+					1,
+				),
 				params,
 			});
 		},
@@ -2085,6 +2193,45 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 		expect(result.params).toEqual([[1], [99]]);
 	});
 
+	it('reads its own range before the one of an enclosing query that has the same alias', () => {
+		const result = ranges
+			.withCte('walk')
+			.fromUnnest({ id: [1], scoreValue: [99] }, WALK)
+			.query((q) =>
+				accountsAs('walk')(q.select('users') as Users).columns([
+					'id',
+					q
+						.select('walk')
+						.columns([exprRef('walk.scoreValue').as('v')])
+						.orderBy(exprRef('walk.scoreValue'))
+						.limit(1)
+						.asExpr('x'),
+				]),
+			)
+			.dump();
+		expect(result.sql).toBe(
+			'WITH walk AS (SELECT t.id AS id, t."scoreValue" AS "scoreValue" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "scoreValue") AS t) SELECT users.id, (SELECT walk_1."scoreValue" AS v FROM walk AS walk_1 ORDER BY walk_1."scoreValue" ASC LIMIT 1) AS x FROM users JOIN accounts AS walk ON users.id = walk.id',
+		);
+		expect(result.params).toEqual([[1], [99]]);
+	});
+
+	it('lists the ranges of the body and of every enclosing query in the refusal of a name', () => {
+		expect(() =>
+			accountsAs('a')(users())
+				.columns([
+					'id',
+					subquery('others')
+						.select(subquery('tags').select(exprRef('nope.scoreValue')))
+						.asExpr('x'),
+				])
+				.dump(),
+		).toThrow(
+			new Error(
+				"Qualifier 'nope' is not visible in this query. The query reads 'a', 'others', 'tags', 'users'.",
+			),
+		);
+	});
+
 	const BODY_PLACES: Record<
 		string,
 		{
@@ -2117,10 +2264,28 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 				`SELECT CASE WHEN others.id = $1 THEN ${c} ELSE 0 END AS v FROM others`,
 			params: [1],
 		},
+		'CASE ELSE': {
+			build: (q, r) =>
+				q.columns([caseWhen(eq('id', 1), literal(0)).else(exprRef(r)).as('v')]),
+			sql: (c) =>
+				`SELECT CASE WHEN others.id = $1 THEN 0 ELSE ${c} END AS v FROM others`,
+			params: [1],
+		},
+		'window argument': {
+			build: (q, r) => q.columns([lag(r).orderBy('id').as('v')]),
+			sql: (c) =>
+				`SELECT lag(${c}) OVER (ORDER BY others.id ASC) AS v FROM others`,
+		},
 		'window ORDER BY': {
 			build: (q, r) => q.columns([rowNumber().orderBy(r).as('v')]),
 			sql: (c) =>
 				`SELECT row_number() OVER (ORDER BY ${c} ASC) AS v FROM others`,
+		},
+		'window PARTITION BY': {
+			build: (q, r) =>
+				q.columns([rowNumber().partitionBy(r).orderBy('id').as('v')]),
+			sql: (c) =>
+				`SELECT row_number() OVER (PARTITION BY ${c} ORDER BY others.id ASC) AS v FROM others`,
 		},
 		'aggregate ORDER BY': {
 			build: (q, r) =>
@@ -2321,6 +2486,56 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 		]);
 	});
 
+	it('reads the target of a write in a scalar body by the name of its table', () => {
+		const orm = createOrm({
+			schema: schema({ userProfiles: { id, points: int }, tags: { id } }),
+			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+		});
+		const name = 'userProfiles.points';
+		for (const [body, sql] of [
+			[
+				subquery('tags').select(exprRef(name)),
+				'(SELECT user_profiles.points FROM tags)',
+			],
+			[
+				subquery('tags')
+					.select('id')
+					.where(eq('id', outerRef(name))),
+				'(SELECT tags.id FROM tags WHERE tags.id = user_profiles.points)',
+			],
+		] as const) {
+			expect(
+				orm
+					.update('userProfiles')
+					.set({ points: body as any })
+					.where(eq('id', 2))
+					.dump(),
+			).toMatchObject({
+				sql: `UPDATE user_profiles SET points = ${sql} WHERE user_profiles.id = $1`,
+				params: [2],
+			});
+			expect(
+				orm
+					.update('userProfiles')
+					.set({ points: 3 })
+					.where(eq('id', body as any))
+					.dump(),
+			).toMatchObject({
+				sql: `UPDATE user_profiles SET points = $1 WHERE user_profiles.id = ${sql}`,
+				params: [3],
+			});
+			expect(
+				orm
+					.delete('userProfiles')
+					.where(eq('id', body as any))
+					.dump(),
+			).toMatchObject({
+				sql: `DELETE FROM user_profiles WHERE user_profiles.id = ${sql}`,
+				params: [],
+			});
+		}
+	});
+
 	it('reads the target of an UPDATE and the source of an INSERT in a scalar body', () => {
 		expect(
 			people
@@ -2415,6 +2630,13 @@ describe('a relation path names the range its joins emit', () => {
 		ONE +
 		payload('buddy') +
 		presence(['buddy', 'buddy'], ['mentor_1', 'buddy.mentor']);
+	const SWAPPED =
+		' LEFT JOIN employees AS buddy ON employees.buddy_id = buddy.id LEFT JOIN employees AS mentor ON buddy.mentor_id = mentor.id LEFT JOIN employees AS manager ON employees.manager_id = manager.id LEFT JOIN employees AS mentor_1 ON manager.mentor_id = mentor_1.id';
+	const SWAPPED_ROW =
+		payload('buddy') +
+		presence(['buddy', 'buddy'], ['mentor', 'buddy.mentor']) +
+		payload('manager') +
+		presence(['manager', 'manager'], ['mentor_1', 'manager.mentor']);
 
 	/** The number that ends the alias of a body in WHERE, by the joins of the query. */
 	const bodyAlias = (from: string) =>
@@ -2651,10 +2873,21 @@ describe('a relation path names the range its joins emit', () => {
 			sql: sql(BOTH, TWO, 'mentor.points'),
 			params,
 		});
-		expect(build(both(), 'buddy.mentor.points').dump()).toMatchObject({
-			sql: sql(BOTH, TWO, 'mentor_1.points'),
-			params,
-		});
+		// The alias of the second branch is generated; it reads that branch too.
+		for (const name of ['buddy.mentor.points', 'mentor_1.points'])
+			expect(build(both(), name).dump()).toMatchObject({
+				sql: sql(BOTH, TWO, 'mentor_1.points'),
+				params,
+			});
+		// The branch included first has the short alias.
+		for (const [path, alias] of [
+			['buddy.mentor.points', 'mentor'],
+			['manager.mentor.points', 'mentor_1'],
+		] as const)
+			expect(build(swapped(), path).dump()).toMatchObject({
+				sql: sql(SWAPPED, SWAPPED_ROW, `${alias}.points`),
+				params,
+			});
 		for (const query of [both, swapped])
 			expect(() => build(query(), 'mentor.points').dump()).toThrow(
 				new Error(
@@ -2741,6 +2974,159 @@ describe('a relation path names the range its joins emit', () => {
 		])
 			for (const name of ['mentor.points', 'manager.mentor.points'])
 				expect(() => build(query(), name).dump()).toThrow(message(name));
+		expect(() => build(own(employees()), 'mentor.points').dump()).toThrow(
+			message('mentor.points').replace('(manager)', '(mentor)'),
+		);
+	});
+
+	it('a whole row without a star reads the include that its relation names', () => {
+		const read = (q: Employees) =>
+			q
+				.columns(['id', op('@@@', exprRef('mentor'), literal('x')).as('x')])
+				.dump();
+		expect(read(through('manager')(employees()))).toMatchObject({
+			sql: `SELECT employees.id, mentor.* @@@ 'x' AS x${ONE} FROM employees${MANAGER}`,
+			params: [],
+		});
+		for (const { query, from, presence, alias } of OWN)
+			expect(read(query())).toMatchObject({
+				sql: `SELECT employees.id, ${alias}.* @@@ 'x' AS x${presence} FROM employees${from}`,
+				params: [],
+			});
+		expect(() =>
+			read(through('buddy')(through('manager')(employees()))),
+		).toThrow(
+			new Error(
+				"Qualifier 'mentor' is joined by several includes. Write the path of one: 'buddy.mentor', 'manager.mentor'.",
+			),
+		);
+	});
+
+	it('sorts by the branch that a path names beside an output that has the path as its label', () => {
+		const labelled = () =>
+			through('buddy')(through('manager')(employees())).columns([
+				'id',
+				exprRef('points').as('manager.mentor.points'),
+			]);
+		const sorted = (column: string) => ({
+			sql: `SELECT employees.id, points AS "manager.mentor.points"${TWO} FROM employees${BOTH} ORDER BY ${column} ASC`,
+			params: [],
+		});
+		expect(
+			labelled().orderBy(exprRef('manager.mentor.points')).dump(),
+		).toMatchObject(sorted('mentor.points'));
+		expect(labelled().orderBy('manager.mentor.points').dump()).toMatchObject(
+			sorted('"manager.mentor.points"'),
+		);
+	});
+
+	it('lists in a refusal only names that read a range', () => {
+		const both = () => through('buddy')(through('manager')(employees()));
+		const read = (name: string) =>
+			both()
+				.columns(['id', exprRef(name).as('x')])
+				.dump().sql;
+		expect(() => read('nope.points')).toThrow(
+			new Error(
+				"Qualifier 'nope' is not visible in this query. The query reads 'buddy', 'employees', 'manager', 'manager.mentor', 'mentor_1'.",
+			),
+		);
+		for (const [name, alias] of [
+			['buddy', 'buddy'],
+			['manager', 'manager'],
+			['manager.mentor', 'mentor'],
+			['mentor_1', 'mentor_1'],
+		] as const)
+			expect(read(`${name}.points`)).toBe(
+				`SELECT employees.id, ${alias}.points AS x${TWO} FROM employees${BOTH}`,
+			);
+	});
+
+	it('outerRef() refuses the path of a manual join and writes the name on one line', () => {
+		const where = (q: Employees, name: string) =>
+			q
+				.columns(['id'])
+				.where(
+					rawExists(staff.select('tags').where(eq('score', outerRef(name)))),
+				)
+				.dump();
+		const joined = () =>
+			employees().join('manager.mentor', {
+				as: ['x', 'y'],
+			}) as unknown as Employees;
+		expect(() => where(joined(), 'manager.mentor.points')).toThrow(
+			new Error(
+				"outerRef qualifier 'manager' is not visible in an enclosing query.",
+			),
+		);
+		expect(() => where(employees(), 'no"\n\\pe.points')).toThrow(
+			new Error(
+				"outerRef qualifier 'no\"\\n\\\\pe' is not visible in an enclosing query.",
+			),
+		);
+	});
+
+	describe.each([
+		[
+			'outerRef()',
+			(name: string) =>
+				rawExists(staff.select('tags').where(eq('score', outerRef(name)))),
+			(range: string) =>
+				`EXISTS (SELECT 1 FROM tags AS tags_sq WHERE tags_sq.score = ${range}.points)`,
+			[],
+		],
+		[
+			'exprRef() in a scalar body',
+			(name: string) =>
+				gt(subquery('tags').select(exprRef(name)).asExpr('v') as any, 0),
+			(range: string) => `(SELECT ${range}.points FROM tags) > $1`,
+			[0],
+		],
+	] as const)('%s inside a relation predicate', (_form, body, BODY, params) => {
+		it('reads the path of the includes that the predicate declares', () => {
+			for (const name of ['mentor.points', 'manager.mentor.points'])
+				expect(
+					employees()
+						.columns(['id'])
+						.where(
+							exists('managerOf', {
+								include: {
+									manager: { join: 'inner' },
+									mentor: { join: 'inner' },
+								},
+								where: body(name),
+							}),
+						)
+						.dump(),
+				).toMatchObject({
+					sql: `SELECT employees.id FROM employees WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 JOIN employees AS manager ON employees_exists_0.manager_id = manager.id JOIN employees AS mentor ON manager.mentor_id = mentor.id WHERE employees.id = employees_exists_0.manager_id AND ${BODY('mentor')})`,
+					params,
+				});
+		});
+
+		it('reads a path of the outer query past a predicate that joins its first relation', () => {
+			const read = (name: string) =>
+				through('manager')(employees())
+					.columns(['id'])
+					.where(
+						exists('managerOf', {
+							include: { manager: { join: 'inner' } },
+							where: body(name),
+						}),
+					)
+					.dump();
+			const sql = (range: string) =>
+				`SELECT employees.id${ONE} FROM employees${MANAGER} WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_3 JOIN employees AS manager_1 ON employees_exists_3.manager_id = manager_1.id WHERE employees.id = employees_exists_3.manager_id AND ${BODY(range)})`;
+			expect(read('manager.mentor.points')).toMatchObject({
+				sql: sql('mentor'),
+				params,
+			});
+			// Without a longer path, the nearest `manager` answers.
+			expect(read('manager.points')).toMatchObject({
+				sql: sql('manager_1'),
+				params,
+			});
+		});
 	});
 
 	it.each([
@@ -2855,6 +3241,56 @@ describe('a relation path names the range its joins emit', () => {
 				});
 		});
 
+		it('where of another include: the name reads the joined table', () => {
+			for (const [where, sql, params] of [
+				[eq('mentor.points', 5), 'm.points = $1', [5]],
+				[eq('points', exprRef('mentor.points')), 'buddy.points = m.points', []],
+			] as const)
+				expect(
+					(
+						start().join('mentor', {
+							as: 'm',
+							on: eq('m.id', exprRef('employees.id')),
+						}) as unknown as Firm
+					)
+						.include('mentor', none)
+						.include('buddy', { ...none, where })
+						.dump(),
+				).toMatchObject({
+					sql: `SELECT employees.id, mentor_1.id AS __dbsp_presence_mentor, buddy.id AS __dbsp_presence_buddy FROM employees JOIN mentor AS m ON m.id = employees.id LEFT JOIN employees AS mentor_1 ON employees.mentor_id = mentor_1.id LEFT JOIN employees AS buddy ON employees.buddy_id = buddy.id WHERE ${sql}`,
+					params,
+				});
+		});
+
+		it('reads the joined table before the only branch that has its name, except in relationColumn()', () => {
+			const query = () =>
+				include('manager', 'manager.mentor').join('mentor', {
+					as: 'm',
+					on: eq('m.id', exprRef('employees.id')),
+				}) as unknown as Firm;
+			const from =
+				' JOIN mentor AS m ON m.id = employees.id LEFT JOIN employees AS manager ON employees.manager_id = manager.id LEFT JOIN employees AS mentor_1 ON manager.mentor_id = mentor_1.id';
+			const manager = `${payload('manager')}, manager.dept_id AS "manager.deptId"`;
+			const row =
+				manager +
+				presence(['manager', 'manager'], ['mentor_1', 'manager.mentor']);
+			for (const place of Object.keys(READS))
+				for (const [name, column] of [
+					['mentor.points', 'm.points'],
+					['manager.mentor.points', 'mentor_1.points'],
+				] as const)
+					expect(READS[place]!(query(), name).dump().sql).toBe(
+						SQL[place]!(row, from, column),
+					);
+			expect(
+				query()
+					.columns(['id', relationColumn('mentor', 'points', 'x')])
+					.dump().sql,
+			).toBe(
+				`SELECT employees.id, mentor_1.points AS x${row} FROM employees${from}`,
+			);
+		});
+
 		it('proposes the column of an include only where a name reads it', () => {
 			const missing =
 				"Declared column 'employees.rank' is absent from the physical model.";
@@ -2877,15 +3313,31 @@ describe('a relation path names the range its joins emit', () => {
 	});
 
 	it('NQL sorts by the branch that a path names', () => {
-		const sorted = (name: string) =>
+		const sorted = (
+			name: string,
+			columns = 'manager.mentor.*, buddy.mentor.*',
+		) =>
 			staff.nql(
 				Object.assign(
-					[
-						`employees | select id, manager.mentor.*, buddy.mentor.* | order by ${name} | flat`,
-					],
+					[`employees | select id, ${columns} | order by ${name} | flat`],
 					{ raw: [''] },
 				),
 			);
+		const ofManager = payload('mentor').replaceAll(
+			'"mentor.',
+			'"manager.mentor.',
+		);
+		const joins = MANAGER.replaceAll('LEFT JOIN', 'JOIN');
+		expect(sorted('mentor.points', 'manager.mentor.*').dump()).toMatchObject({
+			sql: `SELECT employees.id${ofManager} FROM employees${joins} ORDER BY mentor.points ASC`,
+			params: [],
+		});
+		expect(
+			sorted('mentor.points', 'manager.mentor.*, mentor.*').dump(),
+		).toMatchObject({
+			sql: `SELECT employees.id${ofManager}${payload('mentor_1').replaceAll('"mentor_1.', '"mentor.')} FROM employees${joins} JOIN employees AS mentor_1 ON employees.mentor_id = mentor_1.id ORDER BY mentor_1.points ASC`,
+			params: [],
+		});
 		for (const [name, alias] of [
 			['manager.mentor.points', 'mentor'],
 			['buddy.mentor.points', 'mentor_1'],

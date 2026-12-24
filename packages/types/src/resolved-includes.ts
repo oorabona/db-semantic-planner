@@ -234,4 +234,6 @@ export interface ResolvedNestedSelect {
 	 * unqualified outerRef() names the first range of the first scope.
 	 */
 	readonly enclosing: readonly (readonly ResolvedRange[])[];
+	/** The path of each of these ranges that an include joins, aligned with `enclosing`. */
+	readonly enclosingPaths: readonly (readonly (string | undefined)[])[];
 }

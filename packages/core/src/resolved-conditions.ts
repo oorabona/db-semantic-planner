@@ -59,7 +59,7 @@ import {
 	invisibleQualifierMessage,
 	PATH_IN_CASE_TEST,
 } from './range-refusals.js';
-import type { RelationRanges } from './relation-ranges.js';
+import { type RelationRange, RelationRanges } from './relation-ranges.js';
 import {
 	getRelationalReadPolicy,
 	registerOuterOperandModel,
@@ -789,7 +789,7 @@ export function resolveConditionContext(
 		const matched = scope.find((r) => r.alias === qualifier);
 		const relations = relationsIn(scope, outer);
 		const exact =
-			(relations && (!matched || relations.isIncluded(matched))
+			(relations && (!matched || relations.includedAs(matched) !== undefined)
 				? joinedRange(qualifier, relations, outer, matched !== undefined)
 				: undefined) ??
 			matched ??
@@ -840,15 +840,21 @@ export function resolveConditionContext(
 			if (parts.length > 1) {
 				const qualifier = parts.shift()!;
 				let found: ResolvedRange | undefined;
-				for (const scope of enclosing) {
-					const path = relationsIn(scope, true)?.split(name);
+				for (const [index, scope] of enclosing.entries()) {
+					let path = relationsIn(scope, true)?.split(name);
 					found = path?.range ?? matchQualifier(qualifier, scope, true);
+					// A table has no dotted column: the name is a path, joined further out.
+					if (!path && found?.source === 'declared' && parts.length > 1) {
+						for (const outer of enclosing.slice(index + 1))
+							path ??= relationsIn(outer, true)?.split(name);
+						found = path?.range ?? found;
+					}
 					if (path) parts.splice(0, parts.length, path.column);
 					if (found) break;
 				}
 				if (!found)
 					throw new Error(
-						`outerRef qualifier '${qualifier}' is not visible in an enclosing query.`,
+						`outerRef qualifier '${escapeDiagnosticText(qualifier)}' is not visible in an enclosing query.`,
 					);
 				range = found;
 			}
@@ -1287,6 +1293,7 @@ export function resolveConditionContext(
 			{ kind: 'relation' }
 		>['joins'][number][] = [];
 		const includeQualifiers = new Map<string, ResolvedRange>();
+		const included: RelationRange[] = [];
 		if ('include' in node && node.include) {
 			for (const [name, options] of Object.entries(node.include)) {
 				let includeSource = target;
@@ -1303,6 +1310,13 @@ export function resolveConditionContext(
 				);
 				allocator.reserve(range.alias);
 				includeQualifiers.set(name, range);
+				const before = included.find((prior) => prior.range === includeSource);
+				included.push({
+					source: includeSource,
+					relation: name,
+					range,
+					path: before ? `${before.path}.${name}` : name,
+				});
 				includes.push({
 					path: includePath,
 					source: includeSource,
@@ -1321,6 +1335,11 @@ export function resolveConditionContext(
 		}
 		const innerRanges = [target, ...includes.map((i) => i.range)];
 		writtenQualifiers.set(innerRanges, includeQualifiers);
+		if (included.length > 0)
+			relationsOf.set(
+				innerRanges,
+				new RelationRanges(target, included, [], [], () => undefined),
+			);
 		// A predicate rewritten from an inSubquery keeps the body's query root.
 		const token = mark(node, QUANTIFIER_SCOPE);
 		const relationFrame: OriginFrame =

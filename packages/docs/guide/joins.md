@@ -495,7 +495,7 @@ returns `category.title`, `eligible.category.title` reads that column. The quali
 4. the one range that reads the table or the CTE of that name.
 
 It is refused when several ranges match at the same step (`Qualifier 'accounts' is ambiguous between 'a', 'b'.`) and when
-none does (`Qualifier 'tags' is not visible in this query. The query reads 'a', 'employees'.`). Write one of the aliases
+none does (`Qualifier 'tags' is not visible in this query. The query reads 'a', 'employees'.`). Write one of the names
 that the message lists. When several includes join a relation of the same name, its bare name is refused and the message
 lists the paths: write `manager.mentor.points` or `buddy.mentor.points` instead of `mentor.points`.
 
@@ -523,16 +523,20 @@ given to its `.orderBy()`, `.groupBy()` or `.distinctOn()` reads the body only. 
 
 - `exprRef('users.score')` reads the query whose `FROM` has the name `users` itself, before a nearer one that reads the
   table under another alias, such as a relation predicate that joins `users` as `reviewer`.
-- `outerRef('users.score')` reads the nearest enclosing query that reads `users`, whatever its alias, and is refused when
-  that query reads it twice.
+- `outerRef('users.score')` reads the nearest enclosing query that reads `users`, whatever its alias. In that query it
+  reads the range called `users`, else the only one that reads the table; it is refused when two aliases read it and
+  neither is `users`.
 
-A name that an include joins follows one rule in both: `outerRef('mentor.points')` reads the `mentor` that the root
-includes, whatever the order of the includes, else the only branch that joins one, unless a joined table is itself called
-`mentor`: the name then reads that table. When several branches join one, the name is refused and the message lists the
-paths: write `outerRef('manager.mentor.points')`.
+A name that an include joins, the `include` of a relation predicate too, follows one rule in both: the nearest enclosing
+query that knows the name answers. In that query, `outerRef('mentor.points')` reads, in this order:
 
-`relationColumn('mentor', 'points', 'points')` and a whole row, `op('@@@', exprRef('mentor.*'), …)`, follow the same rule.
-Their paths are `relationColumn('manager.mentor', 'points', 'points')`, whose value is in the `manager.mentor` object of
+1. the `mentor` that the root includes, whatever the order of the includes;
+2. a joined table called `mentor`, under any alias;
+3. the only branch that joins a `mentor`. When several do, the name is refused and the message lists the paths: write
+   `outerRef('manager.mentor.points')`.
+
+A whole row, `op('@@@', exprRef('mentor.*'), …)`, follows the same rule. `relationColumn('mentor', 'points', 'points')`
+reads includes only, so a joined table called `mentor` does not count. Their paths are `relationColumn('manager.mentor', 'points', 'points')`, whose value is in the `manager.mentor` object of
 the row, and `exprRef('manager.mentor.*')`.
 
 ```typescript

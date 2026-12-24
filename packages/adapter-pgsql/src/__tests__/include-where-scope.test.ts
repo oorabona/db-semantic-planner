@@ -1543,6 +1543,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 			['an include', 'department'],
 			['a relation join', 'dep'],
 			['a join with on', 'department'],
+			['a join with on under another alias', 'dep'],
 		] as const)('reads %s from the root employees', (join, alias) => {
 			const query = {
 				'an include': (where: object) =>
@@ -1558,6 +1559,13 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 						.join('department', {
 							as: 'department',
 							on: eq('employees.departmentId', exprRef('department.id')),
+						})
+						.include('mate', { ...none, ...where }),
+				'a join with on under another alias': (where: object) =>
+					staff()
+						.join('department', {
+							as: 'dep',
+							on: eq('employees.departmentId', exprRef('dep.id')),
 						})
 						.include('mate', { ...none, ...where }),
 			}[join];

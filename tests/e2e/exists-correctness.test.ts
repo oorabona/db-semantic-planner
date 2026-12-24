@@ -28,9 +28,11 @@
 
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
+	aggOrderBy,
 	and,
 	batchValues,
 	caseWhen,
+	cast,
 	createOrm,
 	eq,
 	every,
@@ -41,6 +43,7 @@ import {
 	inArray,
 	inSubquery,
 	isNotNull,
+	lag,
 	like,
 	literal,
 	ModelIRImpl,
@@ -53,6 +56,7 @@ import {
 	rawExists,
 	ref,
 	relationColumn,
+	rowNumber,
 	schema,
 	some,
 	star,
@@ -1265,6 +1269,247 @@ it('reads the joined table, not the CTE of its name, from a table holding both s
 	}
 });
 
+it('reads in every position the table joined under the name of a CTE, and the CTE by its own name (#770, #1532)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE users (id integer PRIMARY KEY, root_value integer);
+			CREATE TEMP TABLE accounts (id integer PRIMARY KEY, score_value integer);
+			CREATE TEMP TABLE others (id integer PRIMARY KEY, score_value integer);
+			INSERT INTO users VALUES (1, 7), (2, 50), (3, 0);
+			INSERT INTO accounts VALUES (1, 7), (2, 9), (3, 7);
+			INSERT INTO others VALUES (1, 7), (2, 50);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				users: { id, rootValue: 'integer' },
+				accounts: { id, scoreValue: 'integer' },
+				others: { id, scoreValue: 'integer' },
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		// The table holds 7, 9, 7 for the users 1, 2, 3; the CTE 99, 50, 60.
+		const rows = async (
+			table: 'accounts' | 'walk',
+			alias: string,
+			build: (q: any) => any,
+		): Promise<{ id: number; x: unknown }[]> =>
+			orm
+				.withCte('walk')
+				.fromUnnest(
+					{ id: [1, 2, 3], scoreValue: [99, 50, 60] },
+					{ id: 'int4', scoreValue: 'int4' },
+				)
+				.query((db) =>
+					build(
+						db.select('users').join(table as 'accounts', {
+							as: alias,
+							on: eq('users.id', exprRef(`${alias}.id`)),
+						}),
+					),
+				)
+				.all();
+		const name = 'walk.scoreValue';
+		const value = exprRef(name);
+		const body = () =>
+			subquery('others').where(eq('scoreValue', outerRef(name)));
+		type Build = (q: any) => any;
+		const x =
+			(expression: unknown): Build =>
+			(q) =>
+				q.columns(['id', expression]).orderBy('id');
+		const kept =
+			(condition: unknown): Build =>
+			(q) =>
+				q.columns(['id']).where(condition).orderBy('id');
+		const count = () => fn('count', exprRef('users.id'));
+		const two = inArray('id', [1, 2]);
+		type Read = 'x' | 'id' | 'length';
+		const POSITIONS: [string, Read, Build, unknown, unknown][] = [
+			['projection', 'x', x(value.as('x')), [7, 9, 7], [99, 50, 60]],
+			[
+				'operator',
+				'x',
+				x(op('+', value, param(1)).as('x')),
+				[8, 10, 8],
+				[100, 51, 61],
+			],
+			[
+				'function argument',
+				'x',
+				x(fn('abs', value).as('x')),
+				[7, 9, 7],
+				[99, 50, 60],
+			],
+			[
+				'cast',
+				'x',
+				x(cast(value, 'text').as('x')),
+				['7', '9', '7'],
+				['99', '50', '60'],
+			],
+			[
+				'CASE result',
+				'x',
+				x(caseWhen(eq('users.id', 1), value).else(literal(0)).as('x')),
+				[7, 0, 0],
+				[99, 0, 0],
+			],
+			[
+				'CASE ELSE',
+				'x',
+				x(caseWhen(eq('users.id', 1), literal(0)).else(value).as('x')),
+				[0, 9, 7],
+				[0, 50, 60],
+			],
+			[
+				'window argument',
+				'x',
+				x(lag(name).orderBy('id').as('x')),
+				[null, 7, 9],
+				[null, 99, 50],
+			],
+			[
+				'window ORDER BY',
+				'x',
+				(q) => x(rowNumber().orderBy(name).as('x'))(q.where(two)),
+				['1', '2'],
+				['2', '1'],
+			],
+			[
+				'window PARTITION BY',
+				'x',
+				x(rowNumber().partitionBy(name).orderBy('id').as('x')),
+				['1', '1', '2'],
+				['1', '1', '1'],
+			],
+			[
+				'aggregate ORDER BY',
+				'x',
+				(q) =>
+					q
+						.where(two)
+						.columns([
+							fn('array_agg', exprRef('users.id'), aggOrderBy(name)).as('x'),
+						]),
+				[[1, 2]],
+				[[2, 1]],
+			],
+			['aggregate builder', 'x', (q) => q.max(name, 'x'), [9], [99]],
+			[
+				'ORDER BY expression',
+				'id',
+				(q) => q.columns(['id']).where(two).orderBy(value),
+				[1, 2],
+				[2, 1],
+			],
+			[
+				'ORDER BY field',
+				'id',
+				(q) => q.columns(['id']).where(two).orderBy(name),
+				[1, 2],
+				[2, 1],
+			],
+			[
+				'GROUP BY',
+				'length',
+				(q) => q.columns([count().as('x')]).groupBy([name]),
+				2,
+				3,
+			],
+			[
+				'DISTINCT ON',
+				'length',
+				(q) => q.columns(['id']).distinctOn(name),
+				2,
+				3,
+			],
+			[
+				'CASE condition',
+				'x',
+				x(caseWhen(eq(name, 7), literal(1)).else(literal(0)).as('x')),
+				[1, 0, 1],
+				[0, 0, 0],
+			],
+			[
+				'aggregate FILTER',
+				'x',
+				(q) => q.columns([count().filter(gt(name, 50)).as('x')]),
+				['0'],
+				['2'],
+			],
+			[
+				'HAVING',
+				'length',
+				(q) =>
+					q
+						.columns([count().as('x')])
+						.having(op('>', fn('max', value), param(50)).eq(true)),
+				0,
+				1,
+			],
+			['WHERE field', 'id', kept(eq(name, 7)), [1, 3], []],
+			['WHERE operand', 'id', kept(eq('users.rootValue', value)), [1], [2]],
+			[
+				'WHERE expression',
+				'id',
+				kept(op('=', value, param(50)).eq(true)),
+				[],
+				[2],
+			],
+			[
+				'ON',
+				'id',
+				(q) =>
+					q.columns(['id']).join('others', {
+						as: 'z',
+						on: and(eq('z.id', exprRef('users.id')), eq('z.scoreValue', value)),
+					}),
+				[1],
+				[2],
+			],
+			[
+				'outer reference of a scalar body',
+				'x',
+				x(body().select('id').asExpr('x')),
+				[1, null, 1],
+				[null, 2, null],
+			],
+			[
+				'outer reference of an EXISTS body',
+				'id',
+				kept(rawExists(body())),
+				[1, 3],
+				[2],
+			],
+			[
+				'outer reference of an IN body',
+				'id',
+				kept(inSubquery('id', body().select('id'))),
+				[1],
+				[2],
+			],
+		];
+		for (const [position, key, build, ofTable, ofCte] of POSITIONS)
+			for (const [table, alias, expected] of [
+				['accounts', 'walk', ofTable],
+				['walk', 'w', ofCte],
+			] as const) {
+				const result = await rows(table, alias, build);
+				expect(
+					key === 'length' ? result.length : result.map((row) => row[key]),
+					`${position}, ${table} joined as ${alias}`,
+				).toEqual(expected);
+			}
+	} finally {
+		client.release(true);
+	}
+});
+
 it('reads the range that a name finds, by its table, its CTE or its relation path (#770, #1439)', async () => {
 	const client = await (await getTestPool()).connect();
 	try {
@@ -1562,33 +1807,198 @@ it('reads the rows of the batch or the CTE a FROM names, beside a table of that 
 				.all(),
 		).resolves.toEqual([{ id: 6, parentId: 5 }]);
 
-		// The CTE and the table `batch` both give 60 for row 5; the joined batch gives 50.
+		// The CTE and the table `batch` both give 60 for row 5; the joined batch gives
+		// 50. The second schema declares no table of that name.
+		const alone = createOrm({
+			schema: schema({
+				staff: {
+					id,
+					parentId: ref('staff', {
+						nullable: true,
+						roles: { parent: 'parent', children: 'children' },
+					}),
+					score: 'integer',
+				},
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		}) as unknown as typeof orm;
+		const scored = () =>
+			subquery('staff')
+				.select('id')
+				.where(eq('score', outerRef('batch.camelValue')));
+		for (const declared of [orm, alone]) {
+			const read = (row: number, build: (q: any) => any) =>
+				declared
+					.withCte('batch')
+					.fromUnnest(
+						{ id: [row], camelValue: [60] },
+						{ id: 'int4', camelValue: 'int4' },
+					)
+					.query((db) =>
+						build(
+							db
+								.select('staff')
+								.join(
+									batchValues(
+										[[row], [50]],
+										['id', 'camelValue'],
+										['int4', 'int4'],
+										{ alias: 'batch' },
+									),
+									{ on: eq('staff.id', exprRef('batch.id')) },
+								),
+						),
+					)
+					.all();
+			await expect(
+				read(5, (q) => q.columns(['id', scored().asExpr('scored')])),
+			).resolves.toEqual([{ id: 5, scored: 5 }]);
+			await expect(
+				read(5, (q) => q.columns(['id']).where(eq('staff.id', scored()))),
+			).resolves.toEqual([{ id: 5 }]);
+			// The parent of 6 is 5.
+			await expect(
+				read(6, (q) =>
+					q
+						.columns(['id'])
+						.where(exists('parent', { where: eq('id', scored()) })),
+				),
+			).resolves.toEqual([{ id: 6 }]);
+		}
+
+		// The where of an include reads a CTE written with SELECT *, then a batch.
 		await expect(
 			orm
-				.withCte('batch')
-				.fromUnnest(
-					{ id: [5], camelValue: [60] },
-					{ id: 'int4', camelValue: 'int4' },
+				.withCte('star')
+				.as((db) => db.select('staff'))
+				.query((db) =>
+					db
+						.select('staff')
+						.columns(['id'])
+						.join('star' as never, {
+							as: 'star',
+							on: eq('staff.id', exprRef('star.id')),
+						})
+						.include('parent', { join: 'left', where: eq('star.score', 60) }),
+				)
+				.all(),
+		).resolves.toEqual([
+			{ id: 6, parent: { id: 5, parentId: null, score: 50 } },
+		]);
+		await expect(
+			orm
+				.select('staff')
+				.columns(['id'])
+				.join(
+					batchValues(
+						[
+							[5, 6],
+							[1, 9],
+						],
+						['id', 'otherValue'],
+						['int4', 'int4'],
+						{ alias: 'batch' },
+					),
+					{ on: eq('staff.id', exprRef('batch.id')) },
+				)
+				.include('parent', {
+					join: 'left',
+					where: eq('batch.otherValue', 9),
+				})
+				.all(),
+		).resolves.toEqual([
+			{ id: 6, parent: { id: 5, parentId: null, score: 50 } },
+		]);
+
+		// An array takes the type of the range that a name reads, not of the CTE
+		// that has its name: the filter returns its row, and the NULL arrives.
+		await client.query(`
+			CREATE DOMAIN pg_temp.tag_list AS text[];
+			CREATE TEMP TABLE lists (id integer PRIMARY KEY, tags integer[]);
+			CREATE TEMP TABLE pairs (id integer PRIMARY KEY, words text[]);
+			INSERT INTO lists VALUES (5, '{1,2}');
+			INSERT INTO pairs VALUES (5, '{a}');
+		`);
+		const arrays = createOrm({
+			schema: schema({
+				staff: { id },
+				lists: { id, tags: { type: 'integer', dbType: 'integer[]' } },
+				pairs: { id, words: { type: 'text', dbType: 'text[]' } },
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		for (const alias of ['batch', 'values_alias'])
+			await expect(
+				arrays
+					.withCte('batch')
+					.as(arrays.select('lists').columns(['id', 'tags']))
+					.withCte('picked')
+					.as(
+						arrays
+							.select('staff')
+							.join(
+								batchValues(
+									[[5], ['{blue,NULL}']],
+									['id', 'tags'],
+									['integer', 'tag_list'],
+									{ alias },
+								),
+								{ on: eq('staff.id', exprRef(`${alias}.id`)) },
+							)
+							.columns(['id', exprRef(`${alias}.tags`).as('tags')]),
+					)
+					.query((db) =>
+						db
+							.select('picked')
+							.columns(['id'])
+							.where(eq('tags', param(['blue', null]))),
+					)
+					.all(),
+				alias,
+			).resolves.toEqual([{ id: 5 }]);
+		const branches = (column: string) =>
+			[
+				caseWhen(eq('staff.id', 5), param([1, null]))
+					.else(exprRef(column))
+					.as('first'),
+				caseWhen(eq('staff.id', 6), exprRef(column))
+					.else(param([1, null]))
+					.as('last'),
+			] as const;
+		await expect(
+			arrays
+				.withCte('l')
+				.as(arrays.select('pairs').columns(['id', exprRef('words').as('tags')]))
+				.query((db) =>
+					db
+						.select('staff')
+						.join('lists', { as: 'l', on: eq('staff.id', exprRef('l.id')) })
+						.columns(['id', ...branches('l.tags')]),
+				)
+				.all(),
+		).resolves.toEqual([{ id: 5, first: [1, null], last: [1, null] }]);
+		await expect(
+			arrays
+				.withCte('e')
+				.as(
+					arrays
+						.select('lists')
+						.columns(['id', exprRef('tags').as('category.tags')]),
 				)
 				.query((db) =>
 					db
 						.select('staff')
-						.join(
-							batchValues([[5], [50]], ['id', 'camelValue'], ['int4', 'int4'], {
-								alias: 'batch',
-							}),
-							{ on: eq('staff.id', exprRef('batch.id')) },
-						)
-						.columns([
-							'id',
-							subquery('staff')
-								.select('id')
-								.where(eq('score', outerRef('batch.camelValue')))
-								.asExpr('scored'),
-						]),
+						.join('e', { on: eq('staff.id', exprRef('e.id')) })
+						.columns(['id', ...branches('e.category.tags')]),
 				)
 				.all(),
-		).resolves.toEqual([{ id: 5, scored: 5 }]);
+		).resolves.toEqual([{ id: 5, first: [1, null], last: [1, null] }]);
 
 		// `lateral` returns one row per child, `json_agg` one list per parent.
 		const topic = { topicId: 77, articleId: 4 };
@@ -1894,13 +2304,17 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 			readonly buddy?: Points | null;
 			readonly mentor?: Points | null;
 		};
-		const pointsOf = (row: Points): number | null =>
-			row.x ??
-			[row.manager, row.buddy, row.mentor]
-				.map((joined) => (joined ? pointsOf(joined) : null))
-				.find((x) => x !== null) ??
-			null;
-		const read = async (q: Employees, name: string) =>
+		/** The path and the value of every `x` in the row. */
+		const pointsIn = (row: Points, path = ''): [string, number][] => [
+			...(row.x === undefined || row.x === null
+				? []
+				: [[`${path}x`, row.x] as [string, number]]),
+			...(['manager', 'buddy', 'mentor'] as const).flatMap((key) => {
+				const joined = row[key];
+				return joined ? pointsIn(joined, `${path}${key}.`) : [];
+			}),
+		];
+		const read = async (q: Employees, name: string, at = `${name}.x`) =>
 			(
 				(await q
 					.columns([
@@ -1915,13 +2329,19 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 					.where(inArray('id', [1, 2, 7]))
 					.orderBy('employees.id')
 					.all()) as Points[]
-			).map((row) => [pointsOf(row), row.y, row.z]);
+			).map((row) => {
+				const found = pointsIn(row);
+				// The value is in one place, the object of the include it reads.
+				expect(found.map(([path]) => path)).toEqual(found.length ? [at] : []);
+				return [found[0]?.[1] ?? null, row.y, row.z];
+			});
 		const ofManager = [
 			[5, 5, 5],
 			[2, 2, 2],
 			[null, -1, -1],
 		];
-		await expect(read(manager(), 'mentor')).resolves.toEqual(ofManager);
+		// The short name of a nested include puts its column in the root's row.
+		await expect(read(manager(), 'mentor', 'x')).resolves.toEqual(ofManager);
 		for (const query of [both, swapped]) {
 			await expect(read(query(), 'manager.mentor')).resolves.toEqual(ofManager);
 			await expect(read(query(), 'buddy.mentor')).resolves.toEqual([
@@ -1949,15 +2369,16 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 						.where(inArray('id', [1, 2]))
 						.orderBy(path);
 				const first = await sorted().cursorPaginate({ limit: 1 });
+				expect(first.nextCursor).toEqual(expect.any(String));
 				const second = await sorted().cursorPaginate({
 					cursor: first.nextCursor,
 					limit: 1,
 				});
 				expect(
-					[...first.data, ...second.data].map(
-						(row) => (row as { id: number }).id,
+					[first, second].map(({ data }) =>
+						data.map((row) => (row as { id: number }).id),
 					),
-				).toEqual(expected);
+				).toEqual(expected.map((id) => [id]));
 			}
 
 		// The lead of north works in south, the lead of south in north.
@@ -1993,6 +2414,28 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 					),
 			),
 		).resolves.toEqual([1]);
+		// In an IN body too: only the department 1 has its id among the ranks.
+		await expect(
+			ids(
+				orm
+					.withCte('department')
+					.fromUnnest(
+						{ id: [1, 2], rank: [7, 1] },
+						{ id: 'int4', rank: 'int4' },
+					)
+					.query(
+						employees()
+							.columns(['id'])
+							.include('department', {
+								...none,
+								where: inSubquery(
+									'id',
+									subquery('department').select('rank' as never),
+								),
+							}),
+					),
+			),
+		).resolves.toEqual([2, 7]);
 	} finally {
 		client.release(true);
 	}
