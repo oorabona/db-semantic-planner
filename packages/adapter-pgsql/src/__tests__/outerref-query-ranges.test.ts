@@ -849,6 +849,350 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		},
 	);
 
+	// A CTE, a join alias or a batch alias may share one name; each reference
+	// reads the range its FROM emits, under the spelling that range returns.
+	const tables = {
+		users: { id, score: 'integer' },
+		accounts: { id, scoreValue: 'integer' },
+		posts: { id, authorId: ref('users', { as: 'author' }) },
+		scores: { id, score: 'integer' },
+		userNodes: {
+			id,
+			parentId: ref('userNodes', {
+				nullable: true,
+				roles: { parent: 'parent', children: 'children' },
+			}),
+		},
+		articles: { id },
+		articleTopics: {
+			topicId: id,
+			articleId: ref('articles', { as: 'article', inverse: 'topics' }),
+		},
+		lists: { id, tags: { type: 'integer', dbType: 'integer[]' } },
+		pairs: {
+			id,
+			numbers: { type: 'integer', dbType: 'integer[]' },
+			words: { type: 'text', dbType: 'text[]' },
+		},
+	} as const;
+	const named = (name: string) =>
+		snake(tables)
+			.withCte(name)
+			.fromUnnest(
+				{ id: [1], scoreValue: [5] },
+				{ id: 'int4', scoreValue: 'int4' },
+			);
+	const namedSql = (name: string) =>
+		`WITH ${name} AS (SELECT t.id AS id, t."scoreValue" AS "scoreValue" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "scoreValue") AS t) `;
+	const batchOf = (alias: string) =>
+		batchValues([[1], [20]], ['id', 'camelValue'], ['integer', 'integer'], {
+			alias,
+		});
+	const batchSql = (ids: string, values: string, alias: string) =>
+		`(SELECT pg_catalog.unnest(CAST(${ids} AS integer[])) AS id, pg_catalog.unnest(CAST(${values} AS integer[])) AS "camelValue") AS ${alias}`;
+	const oneId = () => batchValues([[1]], ['id'], ['integer']);
+	const topics = (strategy: 'json_agg' | 'lateral') =>
+		snake(tables)
+			.withCte('articleTopics')
+			.fromUnnest(
+				{ topicId: [77], articleId: [4] },
+				{ topicId: 'int4', articleId: 'int4' },
+			)
+			.query((db) =>
+				db
+					.select('articles')
+					.include('topics')
+					.withPlanOptions({ defaultIncludeStrategy: strategy }),
+			);
+	const topicsSql =
+		'WITH "articleTopics" AS (SELECT t."topicId" AS "topicId", t."articleId" AS "articleId" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS "topicId", pg_catalog.unnest(CAST($2 AS int4[])) AS "articleId") AS t) ';
+	it.each([
+		[
+			'a table joined under the name of a CTE, in WHERE (#1328)',
+			() =>
+				named('walk').query((db) =>
+					db
+						.select('users')
+						.columns(['id'])
+						.join('accounts', {
+							as: 'walk',
+							on: eq('users.id', exprRef('walk.id')),
+						})
+						.where(eq('walk.scoreValue', 7)),
+				),
+			`${namedSql('walk')}SELECT users.id FROM users JOIN accounts AS walk ON users.id = walk.id WHERE walk.score_value = $3`,
+			[[1], [5], 7],
+		],
+		[
+			'an include named like a CTE, in its WHERE (#1328)',
+			() =>
+				snake({
+					posts: { id, authorId: ref('accounts', { as: 'author' }) },
+					accounts: { id, scoreValue: 'integer' },
+				})
+					.withCte('author')
+					.fromUnnest(
+						{ id: [1], scoreValue: [5] },
+						{ id: 'int4', scoreValue: 'int4' },
+					)
+					.query((db) =>
+						db
+							.select('posts')
+							.columns(['id'])
+							.include('author', {
+								join: 'left',
+								where: op('=', exprRef('author.scoreValue'), param(7)).eq(true),
+							}),
+					),
+			`${namedSql('author')}SELECT posts.id, author.id AS "author.id", author.score_value AS "author.scoreValue", author.id AS __dbsp_presence_author FROM posts LEFT JOIN accounts AS author ON posts.author_id = author.id WHERE (author.score_value = $3) = $4`,
+			[[1], [5], 7, true],
+		],
+		[
+			'a batch root joined to a table (#1259)',
+			() =>
+				snake(tables)
+					.from(oneId())
+					.join('users', { as: 'u', on: eq('batch.id', exprRef('u.id')) }),
+			'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS batch JOIN users AS u ON batch.id = u.id',
+			[[1]],
+		],
+		[
+			'a batch root joined to a CTE (#1259)',
+			() => {
+				const orm = snake(tables);
+				return orm
+					.withCte('walk')
+					.fromUnnest(
+						{ id: [1], scoreValue: [5] },
+						{ id: 'int4', scoreValue: 'int4' },
+					)
+					.query(
+						orm.from(oneId()).join('walk' as never, {
+							as: 'w',
+							on: eq('batch.id', exprRef('w.id')),
+						}) as never,
+					);
+			},
+			`${namedSql('walk')}SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($3 AS integer[])) AS id) AS batch JOIN walk AS w ON batch.id = w.id`,
+			[[1], [5], [1]],
+		],
+		[
+			'a batch root joined to a second batch (#1259)',
+			() =>
+				snake(tables)
+					.from(oneId())
+					.join(batchOf('b'), { on: eq('batch.id', exprRef('b.id')) }),
+			`SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS batch JOIN ${batchSql('$2', '$3', 'b')} ON batch.id = b.id`,
+			[[1], [1], [20]],
+		],
+		[
+			'a relation joined from a batch root named like its target (#1577)',
+			() =>
+				snake(tables)
+					.from(
+						batchValues(
+							[[6], [5]],
+							['id', 'parentId'],
+							['integer', 'integer'],
+							{ alias: 'userNodes' },
+						),
+					)
+					.join('parent' as never),
+			'SELECT "userNodes".* FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS "parentId") AS "userNodes" JOIN user_nodes AS parent ON "userNodes"."parentId" = parent.id',
+			[[6], [5]],
+		],
+		[
+			'a json_agg include of a CTE (#1576)',
+			() => topics('json_agg'),
+			`${topicsSql}SELECT articles.*, COALESCE((SELECT json_agg(jsonb_build_object('topicId', __t__."topicId", 'articleId', __t__."articleId") ORDER BY __t__."topicId" ASC NULLS LAST) FROM "articleTopics" AS __t__ WHERE __t__."articleId" = articles.id), '[]'::json) AS topics_json FROM articles`,
+			[[77], [4]],
+		],
+		[
+			'a lateral include of a CTE (#1576)',
+			() => topics('lateral'),
+			`${topicsSql}SELECT articles.*, "articleTopics_lat_0"."topicId" AS "topics.topicId", "articleTopics_lat_0"."articleId" AS "topics.articleId", "articleTopics_lat_0".__dbsp_presence_topics AS __dbsp_presence_topics FROM articles LEFT JOIN LATERAL (SELECT "articleTopics_inner_0"."topicId", "articleTopics_inner_0"."articleId", "articleTopics_inner_0"."topicId" AS __dbsp_presence_topics FROM "articleTopics" AS "articleTopics_inner_0" WHERE "articleTopics_inner_0"."articleId" = articles.id) AS "articleTopics_lat_0" ON true`,
+			[[77], [4]],
+		],
+	] as const)('spells the columns of %s', (_name, build, sql, params) => {
+		const result = build().dump();
+		expect(result.sql).toBe(sql);
+		expect(result.params).toEqual(params);
+	});
+
+	const batchBody = () =>
+		subquery('scores').where(eq('score', outerRef('batch.camelValue')));
+	const nestedScore = () =>
+		snake(tables)
+			.select('scores')
+			.columns(['score'])
+			.where(eq('score', outerRef('batch.camelValue')));
+	it.each(
+		(
+			[
+				[
+					'projected',
+					(db: ReturnType<typeof snake>) =>
+						db
+							.select('users')
+							.join(batchOf('batch'), {
+								on: eq('users.id', exprRef('batch.id')),
+							})
+							.columns(['id', batchBody().select('id').asExpr('s')]),
+					`SELECT users.id, (SELECT scores.id FROM scores WHERE scores.score = batch."camelValue") AS s FROM users JOIN ${batchSql('$3', '$4', 'batch')} ON users.id = batch.id`,
+				],
+				[
+					'compared in WHERE',
+					(db: ReturnType<typeof snake>) =>
+						db
+							.select('users')
+							.columns(['id'])
+							.join(batchOf('batch'), {
+								on: eq('users.id', exprRef('batch.id')),
+							})
+							.where(eq('score', nestedScore())),
+					`SELECT users.id FROM users JOIN ${batchSql('$3', '$4', 'batch')} ON users.id = batch.id WHERE users.score = (SELECT scores.score FROM scores WHERE scores.score = batch."camelValue")`,
+				],
+				[
+					'compared under a relation filter',
+					(db: ReturnType<typeof snake>) =>
+						db
+							.select('posts')
+							.columns(['id'])
+							.join(batchOf('batch'), {
+								on: eq('posts.id', exprRef('batch.id')),
+							})
+							.where(exists('author', { where: eq('score', nestedScore()) })),
+					`SELECT posts.id FROM posts JOIN ${batchSql('$3', '$4', 'batch')} ON posts.id = batch.id WHERE EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts.author_id = users_exists_1.id AND users_exists_1.score = (SELECT scores.score FROM scores WHERE scores.score = batch."camelValue"))`,
+				],
+			] as const
+		).flatMap(([kind, read, sql]) =>
+			namesakes.map(([name, extra]) => [kind, name, read, extra, sql] as const),
+		),
+	)(
+		'reads a joined batch, not the CTE of its name, from a scalar body %s, with %s (#1417, #1503)',
+		(_kind, _name, read, extra, sql) => {
+			const result = snake({ ...tables, ...extra })
+				.withCte('batch')
+				.fromUnnest(
+					{ id: [1], scoreValue: [5] },
+					{ id: 'int4', scoreValue: 'int4' },
+				)
+				.query((db) => read(db as never))
+				.dump();
+			expect(result.sql).toBe(`${namedSql('batch')}${sql}`);
+			expect(result.params).toEqual([[1], [5], [1], [20]]);
+		},
+	);
+
+	// The check of the NULL elements of an array parameter, by the type of the column beside it.
+	const checked = (n: number, label: string) =>
+		`CASE WHEN CASE WHEN NOT ((CAST($${n} AS integer[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($${n} AS integer[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $${n} ELSE NULL END`;
+	const arrays = (column: string, value: readonly unknown[]) =>
+		[
+			op('=', exprRef(column), param(value)).as('same'),
+			caseWhen(eq('users.id', 2), exprRef(column))
+				.else(param(value))
+				.as('other'),
+		] as const;
+	it('checks an array parameter by the type of a dotted CTE output', () => {
+		const orm = snake(tables);
+		const result = orm
+			.withCte('e')
+			.as(
+				orm
+					.select('lists')
+					.columns(['id', exprRef('tags').as('category.tags')]),
+			)
+			.query((db) =>
+				db
+					.select('users')
+					.join('e', { on: eq('users.id', exprRef('e.id')) })
+					.columns(['id', ...arrays('e.category.tags', [1, null])])
+					.where(eq(exprRef('e.category.tags'), param([1, null]))),
+			)
+			.dump();
+		expect(result.sql).toBe(
+			`WITH e AS (SELECT lists.id, tags AS "category.tags" FROM lists) SELECT users.id, e."category.tags" = ${checked(1, 'operator')} AS same, CASE WHEN users.id = $2 THEN e."category.tags" ELSE ${checked(3, 'case')} END AS other FROM users JOIN e AS e ON users.id = e.id WHERE e."category.tags" = ${checked(4, 'comparison')}`,
+		);
+		expect(result.params).toEqual([[1, null], 2, [1, null], [1, null]]);
+	});
+
+	it('checks an array parameter by the type of a table joined under the name of a CTE', () => {
+		const orm = snake(tables);
+		const result = orm
+			.withCte('l')
+			.as(orm.select('pairs').columns(['id', exprRef('words').as('tags')]))
+			.query((db) =>
+				db
+					.select('users')
+					.join('lists', { as: 'l', on: eq('users.id', exprRef('l.id')) })
+					.columns(['id', ...arrays('l.tags', [1, null])])
+					.where(eq('l.tags', param([1, null]))),
+			)
+			.dump();
+		expect(result.sql).toBe(
+			`WITH l AS (SELECT pairs.id, words AS tags FROM pairs) SELECT users.id, l.tags = ${checked(1, 'operator')} AS same, CASE WHEN users.id = $2 THEN l.tags ELSE ${checked(3, 'case')} END AS other FROM users JOIN lists AS l ON users.id = l.id WHERE l.tags = ${checked(4, 'comparison')}`,
+		);
+		expect(result.params).toEqual([[1, null], 2, [1, null], [1, null]]);
+	});
+
+	it.each(['batch', 'other'])(
+		'gives a batch column projected by a CTE no type of an earlier CTE, under the alias %s (#1417)',
+		(alias) => {
+			const orm = snake(tables);
+			const result = orm
+				.withCte('batch')
+				.as(
+					orm
+						.select('lists')
+						.columns(['id', cast(exprRef('tags'), 'integer[]').as('tags')]),
+				)
+				.withCte('picked')
+				.as(
+					orm
+						.select('users')
+						.join(
+							batchValues(
+								[[1], ['{blue,NULL}']],
+								['id', 'tags'],
+								['integer', 'text[]'],
+								{ alias },
+							),
+							{ on: eq('users.id', exprRef(`${alias}.id`)) },
+						)
+						.columns(['id', exprRef(`${alias}.tags`).as('tags')]),
+				)
+				.query((db) =>
+					db.select('picked').where(eq('tags', param(['blue', null]))),
+				)
+				.dump();
+			expect(result.sql).toBe(
+				`WITH batch AS (SELECT lists.id, CAST(tags AS integer[]) AS tags FROM lists), picked AS (SELECT users.id, ${alias}.tags AS tags FROM users JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS tags) AS ${alias} ON users.id = ${alias}.id) SELECT picked.* FROM picked WHERE picked.tags = $3`,
+			);
+			expect(result.params).toEqual([[1], ['{blue,NULL}'], ['blue', null]]);
+		},
+	);
+
+	it('takes no array type from a CASE whose branches may differ', () => {
+		const result = snake(tables)
+			.select('pairs')
+			.columns([
+				caseWhen(eq('id', 1), exprRef('numbers'))
+					.when(eq('id', 2), exprRef('words'))
+					.else(param([1, null]))
+					.as('v'),
+				caseWhen(eq('id', 1), exprRef('numbers'))
+					.when(eq('id', 2), cast(exprRef('numbers'), 'bigint[]'))
+					.else(param([1, null]))
+					.as('w'),
+			])
+			.dump();
+		expect(result.sql).toBe(
+			'SELECT CASE WHEN pairs.id = $1 THEN numbers WHEN pairs.id = $2 THEN words ELSE $3 END AS v, CASE WHEN pairs.id = $4 THEN numbers WHEN pairs.id = $5 THEN CAST(numbers AS bigint[]) ELSE $6 END AS w FROM pairs',
+		);
+		expect(result.params).toEqual([1, 2, [1, null], 1, 2, [1, null]]);
+	});
+
 	// The batch alias is the name of the included table; its column keeps its own spelling.
 	const profiles = (where?: WhereIntent) => {
 		const orm = snake({
@@ -1309,17 +1653,6 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 		'ORDER BY expression',
 	];
 	const FIELD = ['ORDER BY field', 'GROUP BY', 'DISTINCT ON'];
-	const CONDITION = [
-		'CASE condition',
-		'aggregate FILTER',
-		'HAVING',
-		'WHERE field',
-		'WHERE operand',
-		'WHERE expression',
-		'outer reference of a scalar body',
-		'outer reference of an EXISTS body',
-		'outer reference of an IN body',
-	];
 	const known = (
 		reference: string,
 		positions: readonly string[],
@@ -1343,18 +1676,11 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			FIELD,
 			noAlias('"walk"."scoreValue"'),
 		),
-		...known('an alias spelled like a CTE', [...TEXT, ...FIELD, ...CONDITION], {
-			reads: 'walk."scoreValue"',
-		}),
 		...known(
 			"a table's own name under an alias",
 			FIELD,
 			noAlias('"accounts"."scoreValue"'),
 		),
-		...known('the alias of a batch', ['outer reference of a scalar body'], {
-			refused:
-				"Declared column 'b.scoreValue' is absent from the physical model.",
-		}),
 		...known('a dotted CTE output', FIELD, noAlias('"e.category"."title"')),
 		...known(
 			'a dotted CTE output',

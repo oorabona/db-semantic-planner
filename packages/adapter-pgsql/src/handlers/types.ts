@@ -28,10 +28,7 @@ import {
 import { isKnownNativeArrayType } from '../column-array-null-guard.js';
 import { arrayAssignmentBaseType, renderColumnDbType } from '../db-type.js';
 import type { DeclaredNameResolver } from '../declared-name-resolver.js';
-import type {
-	AliasColumnAuthority,
-	RelationTargetProjectionRegistry,
-} from '../relation-target-projection.js';
+import type { RelationTargetProjectionRegistry } from '../relation-target-projection.js';
 import {
 	identifierText,
 	queryLocal,
@@ -118,8 +115,6 @@ export interface CompilerContext {
 	readonly currentBinding?: RelationBinding;
 	/** Known projections for visible CTE/binding relation targets. */
 	readonly relationTargetProjections?: RelationTargetProjectionRegistry;
-	/** Lexically visible SQL aliases that expose a known CTE projection. */
-	readonly aliasColumnAuthorities?: AliasColumnAuthority;
 	/**
 	 * Optional callback to compile a QueryIntent into an AST Node (SubLink subselect).
 	 * Set by PlanCompiler when compiling selectCustomExpression — enables SubqueryExpressionIntent
@@ -145,8 +140,8 @@ export interface CompilerContext {
 	 * $1; the caller renumbers them into its own sequence.
 	 */
 	readonly compileNestedSelect?: NestedSelectCompiler;
-	/** In a nested select: the emitted qualifier of each enclosing root range, by its core alias. */
-	readonly enclosingQualifiers?: ReadonlyMap<string, string>;
+	/** In a nested select: each range of the enclosing queries and its own root, by core alias. */
+	readonly enclosingBindings?: ReadonlyMap<string, RelationBinding>;
 	/** In a nested select whose alias differs from its table: the core alias of its root range. */
 	readonly rootRangeAlias?: string;
 	/**
@@ -182,17 +177,38 @@ export interface CompilerContext {
  */
 export type ExpressionCompilerContext = Omit<CompilerContext, never>;
 
+/**
+ * A name as written, `qualifier.column` or `column`. The column keeps its own
+ * dots: a CTE can return an output named `category.title`.
+ */
+export function splitColumnName(name: string): {
+	readonly qualifier?: string;
+	readonly column: string;
+} {
+	const dot = name.indexOf('.');
+	return dot < 0
+		? { column: name }
+		: { qualifier: name.slice(0, dot), column: name.slice(dot + 1) };
+}
+
+/** The range a written name reads, and the column it names there. */
+function namedColumn(name: string, ctx: ExpressionCompilerContext) {
+	const { qualifier, column } = splitColumnName(name);
+	return {
+		column,
+		binding:
+			qualifier === undefined
+				? currentExpressionBinding(ctx)
+				: expressionRelationBinding(qualifier, ctx),
+	};
+}
+
 /** Native-array authority carried by a visible modeled or CTE column. */
 export function expressionNativeArrayType(
 	column: string,
 	ctx: ExpressionCompilerContext,
 ): string | undefined {
-	const dot = column.indexOf('.');
-	const binding =
-		dot < 0
-			? currentExpressionBinding(ctx)
-			: expressionRelationBinding(column.slice(0, dot), ctx);
-	const nameInBinding = dot < 0 ? column : column.slice(dot + 1);
+	const { binding, column: nameInBinding } = namedColumn(column, ctx);
 	const output =
 		binding.outputs?.get(queryLocal(nameInBinding)) ??
 		binding.outputsByLogicalKey?.get(nameInBinding);
@@ -225,12 +241,7 @@ export function expressionHasArrayFamily(
 	column: string,
 	ctx: ExpressionCompilerContext,
 ): boolean {
-	const dot = column.indexOf('.');
-	const binding =
-		dot < 0
-			? currentExpressionBinding(ctx)
-			: expressionRelationBinding(column.slice(0, dot), ctx);
-	const name = dot < 0 ? column : column.slice(dot + 1);
+	const { binding, column: name } = namedColumn(column, ctx);
 	const output =
 		binding.outputs?.get(queryLocal(name)) ??
 		binding.outputsByLogicalKey?.get(name);
@@ -376,40 +387,6 @@ function resolvedExpressionRelationBinding(
 	if (bound !== undefined) return bound;
 	const declaredBound = declaredRelationBindingFor(ctx.scope, qualifier);
 	if (declaredBound !== undefined) return declaredBound;
-	const aliasAuthority = ctx.aliasColumnAuthorities?.get(qualifier);
-	if (
-		(aliasAuthority?.logicalTable !== undefined ||
-			aliasAuthority?.target !== undefined) &&
-		aliasAuthority.outputs === undefined
-	) {
-		return relationBinding({
-			qualifier: identifier,
-			kind: 'declared-table',
-			logicalTable: aliasAuthority.logicalTable ?? aliasAuthority.target,
-		});
-	}
-	if (aliasAuthority?.outputs !== undefined) {
-		return relationBinding({
-			qualifier: identifier,
-			kind: 'join-alias',
-			...(aliasAuthority.openOutputs && { openOutputs: true }),
-			...(aliasAuthority.openPhysicalRow && { openPhysicalRow: true }),
-			...(aliasAuthority.hasUnnamed && { hasUnnamed: true }),
-			...(aliasAuthority.ambiguousOutputs && {
-				ambiguousOutputs: aliasAuthority.ambiguousOutputs,
-			}),
-			outputs: new Map(
-				[...aliasAuthority.outputs].map(([key, output]) => [
-					queryLocal(key),
-					{
-						...output,
-						outputKey: queryLocal(output.outputKey),
-						logicalKey: output.logicalKey,
-					},
-				]),
-			),
-		});
-	}
 	for (const [logicalTable, emittedAlias] of ctx.aliases ?? []) {
 		if (emittedAlias === qualifier) {
 			const relationTarget = ctx.model

@@ -9,8 +9,8 @@ import { nullConstNode } from '../../ast-helpers.js';
 import {
 	declaredRelationBindingFor,
 	type RelationBinding,
-	rangeTableBindingFor,
-	relationBinding,
+	rangeBinding,
+	rangeFor,
 	relationBindingFor,
 } from '../../binding-registry.js';
 import { normalizeParamIntent, unwrapParamIntent } from '../../param-intent.js';
@@ -134,18 +134,15 @@ export function resolveAddressedColumn(
 	operand: ResolvedColumnOperand,
 	ctx: CompilerContext,
 	correlationRelation?: string,
+	/** The operand's range, when an enclosing query already bound it. */
+	bound?: RelationBinding,
 ) {
 	const range = operand.range;
-	const source = rangeTableBindingFor(ctx.scope, queryLocal(range.table));
 	const binding =
-		relationBindingFor(ctx.scope, queryLocal(range.alias)) ??
-		(source && source.kind !== 'declared-table'
-			? { ...source, qualifier: queryLocal(range.alias) }
-			: relationBinding({
-					kind: 'declared-table',
-					logicalTable: range.table,
-					qualifier: queryLocal(range.alias),
-				}));
+		bound ??
+		rangeFor(ctx.scope, range.alias) ??
+		// A body inside a condition is not in the scope: it binds from its table.
+		rangeBinding(queryLocal(range.alias), range.table, ctx.scope);
 	if (correlationRelation !== undefined)
 		requireRelationTargetColumn(
 			resolveRelationTarget(queryLocal(range.table), ctx),

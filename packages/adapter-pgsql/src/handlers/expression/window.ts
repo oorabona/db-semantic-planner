@@ -27,6 +27,7 @@ import {
 	expressionHasArrayFamily,
 	expressionNativeArrayType,
 	expressionUserQualifiedColumnRef,
+	splitColumnName,
 } from '../types.js';
 import { bindParameter } from './param-value.js';
 
@@ -44,13 +45,10 @@ const WINDOW_FRAME_DEFAULT = 1034;
  * qualified by the current binding.
  */
 function windowColumnRef(name: string, ctx: ExpressionCompilerContext): Node {
-	const dotIdx = name.indexOf('.');
-	if (dotIdx === -1) return expressionColumnRef(name, ctx);
-	return expressionUserQualifiedColumnRef(
-		name.slice(dotIdx + 1),
-		name.slice(0, dotIdx),
-		ctx,
-	);
+	const { qualifier, column } = splitColumnName(name);
+	return qualifier === undefined
+		? expressionColumnRef(column, ctx)
+		: expressionUserQualifiedColumnRef(column, qualifier, ctx);
 }
 
 function isWindowOrderBy(

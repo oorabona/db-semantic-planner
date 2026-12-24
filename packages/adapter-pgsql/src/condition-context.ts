@@ -9,10 +9,7 @@ import type { FkColumnDerivation } from './assert-field.js';
 import type { QueryScope, RelationBinding } from './binding-registry.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import type { CompilerContext, CompilerState } from './handlers/types.js';
-import type {
-	AliasColumnAuthority,
-	RelationTargetProjectionRegistry,
-} from './relation-target-projection.js';
+import type { RelationTargetProjectionRegistry } from './relation-target-projection.js';
 export type WhereCompilerCtx = {
 	/** The condition is a root WHERE, subquery WHERE, HAVING or CASE WHEN of the current query. */
 	readonly directRootWhere?: boolean;
@@ -30,7 +27,6 @@ export type WhereCompilerCtx = {
 	/** Schema name for table qualification */
 	readonly schemaName?: string;
 	readonly relationTargetProjections?: RelationTargetProjectionRegistry;
-	readonly aliasColumnAuthorities?: AliasColumnAuthority;
 	/** Addressed authority for all declared relation and column references. */
 	readonly declaredNames?: DeclaredNameResolver;
 	readonly dbCasing?: DbCasing;
@@ -42,7 +38,7 @@ export type WhereCompilerCtx = {
 	>;
 	readonly compileExpressionSubquery?: CompilerContext['compileSubquery'];
 	readonly compileNestedSelect?: CompilerContext['compileNestedSelect'];
-	readonly enclosingQualifiers?: CompilerContext['enclosingQualifiers'];
+	readonly enclosingBindings?: CompilerContext['enclosingBindings'];
 	readonly rootRangeAlias?: CompilerContext['rootRangeAlias'];
 	/** Lexically visible relation bindings. */
 	readonly scope?: QueryScope;

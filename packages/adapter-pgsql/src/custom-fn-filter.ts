@@ -165,8 +165,8 @@ export function buildCustomFnFilter(
 		...(ctx.compileNestedSelect !== undefined && {
 			compileNestedSelect: ctx.compileNestedSelect,
 		}),
-		...(ctx.enclosingQualifiers !== undefined && {
-			enclosingQualifiers: ctx.enclosingQualifiers,
+		...(ctx.enclosingBindings !== undefined && {
+			enclosingBindings: ctx.enclosingBindings,
 		}),
 		...(ctx.rootRangeAlias !== undefined && {
 			rootRangeAlias: ctx.rootRangeAlias,
@@ -187,9 +187,6 @@ export function buildCustomFnFilter(
 		}),
 		...(ctx.relationTargetProjections !== undefined && {
 			relationTargetProjections: ctx.relationTargetProjections,
-		}),
-		...(ctx.aliasColumnAuthorities !== undefined && {
-			aliasColumnAuthorities: ctx.aliasColumnAuthorities,
 		}),
 		...(ctx.outerAlias !== undefined && { outerTable: ctx.outerAlias }),
 	});

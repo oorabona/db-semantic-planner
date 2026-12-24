@@ -15,7 +15,11 @@ import type {
 	ExpressionCompilerContext,
 	ExpressionHandler,
 } from '../types.js';
-import { expressionColumnRef, expressionQualifiedColumnRef } from '../types.js';
+import {
+	expressionColumnRef,
+	expressionQualifiedColumnRef,
+	splitColumnName,
+} from '../types.js';
 
 // Aggregate handlers for COUNT, SUM, AVG, MIN, MAX
 
@@ -56,17 +60,11 @@ function buildAggregate(
 		);
 	}
 
-	let colRef: Node;
-	if (column.includes('.')) {
-		const dotIdx = column.indexOf('.');
-		colRef = expressionQualifiedColumnRef(
-			column.slice(dotIdx + 1),
-			column.slice(0, dotIdx),
-			ctx,
-		);
-	} else {
-		colRef = expressionColumnRef(column, ctx);
-	}
+	const named = splitColumnName(column);
+	const colRef =
+		named.qualifier === undefined
+			? expressionColumnRef(column, ctx)
+			: expressionQualifiedColumnRef(named.column, named.qualifier, ctx);
 
 	return funcCall(funcName, [colRef], {
 		distinct,

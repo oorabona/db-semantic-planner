@@ -316,20 +316,23 @@ function address(
 	ctx: CompilerContext,
 	correlationRelation?: string,
 ) {
-	// A root over a batch/CTE source keeps that source's emitted qualifier. In a
-	// nested select, an outerRef names an enclosing range by its emitted qualifier.
+	// In a nested select, an outerRef reads a range that an enclosing query bound.
+	const enclosing =
+		operand.kind === 'outerRef'
+			? ctx.enclosingBindings?.get(operand.range.alias)
+			: undefined;
+	// A root over a batch/CTE source keeps that source's emitted qualifier.
 	const alias =
-		operand.kind === 'outerRef' && ctx.enclosingQualifiers !== undefined
-			? (ctx.enclosingQualifiers.get(operand.range.alias) ??
-				operand.range.alias)
-			: operand.range.table === ctx.rootTable &&
-					operand.range.alias === ctx.rootTable
-				? (ctx.currentAlias ?? operand.range.alias)
-				: operand.range.alias;
+		(operand.kind !== 'outerRef' || ctx.enclosingBindings === undefined) &&
+		operand.range.table === ctx.rootTable &&
+		operand.range.alias === ctx.rootTable
+			? (ctx.currentAlias ?? operand.range.alias)
+			: operand.range.alias;
 	return resolveAddressedColumn(
 		{ ...operand, range: { ...operand.range, alias } },
 		operandContext(operand, ctx),
 		correlationRelation,
+		enclosing,
 	);
 }
 function column(

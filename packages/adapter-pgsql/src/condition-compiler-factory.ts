@@ -230,8 +230,8 @@ export function createConditionCompiler(
 			...(ctx.compileNestedSelect !== undefined && {
 				compileNestedSelect: ctx.compileNestedSelect,
 			}),
-			...(ctx.enclosingQualifiers !== undefined && {
-				enclosingQualifiers: ctx.enclosingQualifiers,
+			...(ctx.enclosingBindings !== undefined && {
+				enclosingBindings: ctx.enclosingBindings,
 			}),
 			...(ctx.rootRangeAlias !== undefined && {
 				rootRangeAlias: ctx.rootRangeAlias,
@@ -253,9 +253,6 @@ export function createConditionCompiler(
 			dbCasing: ctx.dbCasing,
 			...(ctx.relationTargetProjections !== undefined && {
 				relationTargetProjections: ctx.relationTargetProjections,
-			}),
-			...(ctx.aliasColumnAuthorities !== undefined && {
-				aliasColumnAuthorities: ctx.aliasColumnAuthorities,
 			}),
 			...(ctx.model !== undefined && { model: ctx.model }),
 			...(ctx.outerTable !== undefined && { outerAlias: ctx.outerTable }),

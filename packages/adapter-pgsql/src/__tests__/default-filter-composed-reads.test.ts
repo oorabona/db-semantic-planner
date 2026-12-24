@@ -308,6 +308,26 @@ const USERS_ACTIVE_CTE =
 	'WITH users AS (SELECT t.id AS id, t.active AS active FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS bool[])) AS active) AS t)';
 
 describe('a name reads the visible CTE of that name', () => {
+	it('filters a table joined under the name of a CTE, by the column of the table', () => {
+		const { local } = shadowedCte();
+		expect(
+			dumped(
+				local
+					.withCte('picked')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.query(
+						local.select('posts').join('users', {
+							as: 'picked',
+							on: eq('authorId', exprRef('picked.id')),
+						}),
+					),
+			),
+		).toEqual({
+			sql: 'WITH picked AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.* FROM posts JOIN users AS picked ON posts."authorId" = picked.id AND picked.active = $2',
+			params: [[1], true],
+		});
+	});
+
 	it('does not filter an explicit join to a CTE-shadowed table', () => {
 		const { local, query } = shadowedCte();
 		expect(

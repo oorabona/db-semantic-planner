@@ -34,6 +34,7 @@ import {
 	eq,
 	every,
 	exists,
+	exprRef,
 	fn,
 	inSubquery,
 	isNotNull,
@@ -41,7 +42,10 @@ import {
 	ModelIRImpl,
 	not,
 	notExists,
+	op,
 	or,
+	outerRef,
+	param,
 	ref,
 	schema,
 	some,
@@ -1189,6 +1193,235 @@ describe('mutation WHERE with a quantifier or a dotted relation path touches exa
 			)
 			.toBe(false);
 	});
+});
+
+it('reads the joined table, not the CTE of its name, from a table holding both spellings (#1328)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE staff (id integer PRIMARY KEY, office_id integer);
+			CREATE TEMP TABLE offices (
+				id integer PRIMARY KEY,
+				desk_count integer,
+				"deskCount" integer
+			);
+			INSERT INTO staff VALUES (1, 1), (2, 2);
+			INSERT INTO offices VALUES (1, 8, 0), (2, 0, 8);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				staff: { id, officeId: ref('offices', { as: 'office' }) },
+				offices: { id, deskCount: 'integer' },
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		const under = (name: string) =>
+			orm
+				.withCte(name)
+				.fromUnnest(
+					{ id: [1], deskCount: [5] },
+					{ id: 'int4', deskCount: 'int4' },
+				);
+		await expect(
+			under('walk')
+				.query((db) =>
+					db
+						.select('staff')
+						.columns(['id'])
+						.join('offices', {
+							as: 'walk',
+							on: eq('staff.officeId', exprRef('walk.id')),
+						})
+						.where(eq('walk.deskCount', 8)),
+				)
+				.all(),
+		).resolves.toEqual([{ id: 1 }]);
+		await expect(
+			under('office')
+				.query((db) =>
+					db
+						.select('staff')
+						.columns(['id'])
+						.include('office', {
+							join: 'left',
+							where: op('=', exprRef('office.deskCount'), param(8)).eq(true),
+						}),
+				)
+				.all(),
+		).resolves.toEqual([{ id: 1, office: { id: 1, deskCount: 8 } }]);
+	} finally {
+		client.release(true);
+	}
+});
+
+it('reads the rows of the batch or the CTE a FROM names, beside a table of that name (#1259, #1417, #1576, #1577)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE staff (id integer PRIMARY KEY, parent_id integer, score integer);
+			CREATE TEMP TABLE batch (id integer PRIMARY KEY, camel_value integer);
+			CREATE TEMP TABLE articles (id integer PRIMARY KEY);
+			CREATE TEMP TABLE article_topics (topic_id integer PRIMARY KEY, article_id integer);
+			CREATE TEMP TABLE offices (id integer PRIMARY KEY, open boolean);
+			INSERT INTO staff VALUES (5, NULL, 50), (6, 5, 60);
+			INSERT INTO batch VALUES (5, 60);
+			INSERT INTO articles VALUES (4);
+			INSERT INTO article_topics VALUES (98, 4), (99, 4);
+			INSERT INTO offices VALUES (5, true), (6, false);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema(
+				{
+					staff: {
+						id,
+						parentId: ref('staff', {
+							nullable: true,
+							roles: { parent: 'parent', children: 'children' },
+						}),
+						score: 'integer',
+					},
+					batch: { id, camelValue: 'integer' },
+					articles: { id },
+					articleTopics: {
+						topicId: id,
+						articleId: ref('articles', { as: 'article', inverse: 'topics' }),
+					},
+					offices: { id, open: 'boolean' },
+				},
+				undefined,
+				{ defaultFilters: { offices: eq('open', true) } },
+			),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+			suppressDxWarnings: true,
+		});
+		const ids = () => batchValues([[6]], ['id'], ['integer']);
+		await expect(
+			orm
+				.from(ids())
+				.join('staff', { as: 's', on: eq('batch.id', exprRef('s.id')) })
+				.all(),
+		).resolves.toEqual([{ id: 6 }]);
+		await expect(
+			orm
+				.withCte('walk')
+				.fromUnnest({ id: [6, 7] }, { id: 'int4' })
+				.query(
+					orm.from(ids()).join('walk' as never, {
+						as: 'w',
+						on: eq('batch.id', exprRef('w.id')),
+					}) as never,
+				)
+				.all(),
+		).resolves.toEqual([{ id: 6 }]);
+		await expect(
+			orm
+				.from(ids())
+				.join(batchValues([[6, 7]], ['id'], ['integer'], { alias: 'b' }), {
+					on: eq('batch.id', exprRef('b.id')),
+				})
+				.all(),
+		).resolves.toEqual([{ id: 6 }]);
+		// Only the row whose parent is stored joins one.
+		await expect(
+			orm
+				.from(
+					batchValues(
+						[
+							[6, 5],
+							[5, 77],
+						],
+						['id', 'parentId'],
+						['integer', 'integer'],
+						{ alias: 'staff' },
+					),
+				)
+				.join('parent' as never)
+				.all(),
+		).resolves.toEqual([{ id: 6, parentId: 5 }]);
+
+		// The CTE and the table `batch` both give 60 for row 5; the joined batch gives 50.
+		await expect(
+			orm
+				.withCte('batch')
+				.fromUnnest(
+					{ id: [5], camelValue: [60] },
+					{ id: 'int4', camelValue: 'int4' },
+				)
+				.query((db) =>
+					db
+						.select('staff')
+						.join(
+							batchValues([[5], [50]], ['id', 'camelValue'], ['int4', 'int4'], {
+								alias: 'batch',
+							}),
+							{ on: eq('staff.id', exprRef('batch.id')) },
+						)
+						.columns([
+							'id',
+							subquery('staff')
+								.select('id')
+								.where(eq('score', outerRef('batch.camelValue')))
+								.asExpr('scored'),
+						]),
+				)
+				.all(),
+		).resolves.toEqual([{ id: 5, scored: 5 }]);
+
+		// `lateral` returns one row per child, `json_agg` one list per parent.
+		const topic = { topicId: 77, articleId: 4 };
+		for (const [strategy, topics] of [
+			['json_agg', [topic]],
+			['lateral', topic],
+		] as const)
+			await expect(
+				orm
+					.withCte('articleTopics')
+					.fromUnnest(
+						{ topicId: [77], articleId: [4] },
+						{ topicId: 'int4', articleId: 'int4' },
+					)
+					.query((db) =>
+						db
+							.select('articles')
+							.include('topics')
+							.withPlanOptions({ defaultIncludeStrategy: strategy }),
+					)
+					.all(),
+				strategy,
+			).resolves.toEqual([{ id: 4, topics }]);
+
+		// The default filter of `offices` follows the table, whatever its alias.
+		const open = (cte: string, table: string, as: string) =>
+			orm
+				.withCte(cte)
+				.fromUnnest({ id: [5, 6] }, { id: 'int4' })
+				.query((db) =>
+					db
+						.select('staff')
+						.columns(['id'])
+						.join(table as 'offices', {
+							as,
+							on: eq('staff.id', exprRef(`${as}.id`)),
+						})
+						.orderBy('id'),
+				)
+				.all();
+		await expect(open('walk', 'offices', 'walk')).resolves.toEqual([{ id: 5 }]);
+		await expect(open('offices', 'offices', 'o')).resolves.toEqual([
+			{ id: 5 },
+			{ id: 6 },
+		]);
+	} finally {
+		client.release(true);
+	}
 });
 
 it('keeps delete construction inert and reports a restrictive foreign key', async () => {

@@ -180,6 +180,56 @@ async function createFixtures(): Promise<void> {
 	`.execute(pool);
 }
 
+it('converts a dotted CTE output and a column of a table joined under the name of a CTE', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE items (id integer PRIMARY KEY, total bigint);
+			CREATE TEMP TABLE notes (id integer PRIMARY KEY, body text);
+			INSERT INTO items VALUES (1, 9007199254740993);
+			INSERT INTO notes VALUES (1, 'n');
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				items: { id, total: { type: 'bigint', js: 'bigint' } },
+				notes: { id, body: 'text' },
+			}),
+			adapter: createPgAdapter(client, { borrowedClient: true }),
+		});
+		await expect(
+			orm
+				.withCte('e')
+				.as(
+					orm
+						.select('items')
+						.columns(['id', exprRef('total').as('category.total')]),
+				)
+				.query((db) =>
+					db
+						.select('notes')
+						.join('e', { on: eq('notes.id', exprRef('e.id')) })
+						.columns([exprRef('e.category.total').as('v')]),
+				)
+				.all(),
+		).resolves.toStrictEqual([{ v: 9007199254740993n }]);
+		await expect(
+			orm
+				.withCte('i')
+				.as(orm.select('notes').columns(['id', exprRef('body').as('total')]))
+				.query((db) =>
+					db
+						.select('notes')
+						.join('items', { as: 'i', on: eq('notes.id', exprRef('i.id')) })
+						.columns([exprRef('i.total').as('v')]),
+				)
+				.all(),
+		).resolves.toStrictEqual([{ v: 9007199254740993n }]);
+	} finally {
+		client.release(true);
+	}
+});
+
 describe('#310 bigint js read type e2e', () => {
 	beforeAll(async () => {
 		await dropSchema(SCHEMA);

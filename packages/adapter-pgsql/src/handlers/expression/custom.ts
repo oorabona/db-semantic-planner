@@ -55,6 +55,7 @@ import {
 	expressionUnqualifiedColumnRef,
 	expressionUserQualifiedColumnRef,
 	expressionWholeRowRef,
+	splitColumnName,
 } from '../types.js';
 import { resolveCaseValue } from './case-value.js';
 import { numericLiteralNode } from './numeric-literal.js';
@@ -136,13 +137,10 @@ function expressionNamedColumnRef(
 	name: string,
 	ctx: ExpressionCompilerContext,
 ): Node {
-	const dotIdx = name.indexOf('.');
-	if (dotIdx === -1) return expressionUnqualifiedColumnRef(name, ctx);
-	return expressionUserQualifiedColumnRef(
-		name.slice(dotIdx + 1),
-		name.slice(0, dotIdx),
-		ctx,
-	);
+	const { qualifier, column } = splitColumnName(name);
+	return qualifier === undefined
+		? expressionUnqualifiedColumnRef(column, ctx)
+		: expressionUserQualifiedColumnRef(column, qualifier, ctx);
 }
 
 /**
@@ -474,14 +472,14 @@ export function compileExpressionIntent(
 			});
 			const nativeType = family
 				? undefined
-				: commonKnownArrayType(
+				: (commonKnownArrayType(
 						branchValues.map((value) => {
 							const column = branchColumn(value);
 							return column === undefined
 								? undefined
 								: expressionNativeArrayType(column, ctx);
 						}),
-					);
+					) ?? referencedArrayType(branchValues, ctx));
 			const pending: { node: Node; value: unknown }[] = [];
 			const guardedBranch = (node: Node): Node => {
 				if (family && 'ParamRef' in node)
@@ -550,6 +548,31 @@ export function compileExpressionIntent(
 			);
 		}
 	}
+}
+
+/**
+ * The one array type of the branches written with exprRef(). A branch whose
+ * type is unknown may widen the CASE, so it leaves the parameter to PostgreSQL.
+ */
+function referencedArrayType(
+	branches: readonly unknown[],
+	ctx: ExpressionCompilerContext,
+): string | undefined {
+	const types = new Set<string | undefined>();
+	for (const branch of branches as readonly (ExpressionIntent | undefined)[]) {
+		if (
+			branch === undefined ||
+			branch.kind === 'param' ||
+			(branch.kind === 'literal' && branch.value === null)
+		)
+			continue;
+		types.add(
+			branch.kind === 'ref'
+				? expressionNativeArrayType(branch.column, ctx)
+				: undefined,
+		);
+	}
+	return types.size === 1 ? [...types][0] : undefined;
 }
 
 /**
