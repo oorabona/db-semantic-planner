@@ -1556,6 +1556,61 @@ export class QueryBuilderImpl<TResult = unknown>
 		});
 	}
 
+	/**
+	 * @internal Count the rows of this read for `paginate()`: the query as
+	 * `all()` sends it, under the same hooks and default filters, wrapped by the
+	 * adapter in `count(*)`. Returns the rows the read gives back, after the
+	 * `afterQuery` hooks.
+	 */
+	async countRead(adapter: Adapter): Promise<unknown> {
+		const store = this.ctx.hookStore;
+		return isolateCompileWarnings(async () => {
+			if (store && hasHooks(store)) {
+				return withReentrancyGuard(store, (s) =>
+					runReadWithHooks<unknown>({
+						store: s,
+						table: this.from,
+						// Default filters apply after the hooks (INV-01).
+						rawIntent: this.buildIntent(false),
+						resultType: 'all',
+						schemaName: this.ctx.schemaName,
+						inTransaction: this.ctx.inTransaction,
+						onHookError: this.ctx.onHookError,
+						onObserverError: this.ctx.onObserverError,
+						startTime: Date.now(),
+						prepare: (hookedIntent) =>
+							this.prepareCount(
+								adapter,
+								this.applyDefaultFiltersToIntent(hookedIntent),
+							),
+					}),
+				);
+			}
+			return this.prepareCount(adapter, this.buildIntent()).execute();
+		});
+	}
+
+	private prepareCount(
+		adapter: Adapter,
+		filtered: QueryIntent,
+	): PreparedRead<unknown> {
+		const intent = paginationImpl.countIntent(filtered);
+		const planReport = this.planBuiltIntent(this.applyRelationHints(intent), {
+			...(this.ctx.dialectCapabilities && {
+				dialectCapabilities: this.ctx.dialectCapabilities,
+			}),
+			...this.ctx.planOptionsOverride,
+		});
+		const compiled = adapter.compile(planReport, this.compileOptions());
+		return {
+			intent,
+			compiled,
+			sql: compiled.sql,
+			parameters: compiled.parameters,
+			execute: () => executeCompiledQuery(adapter, compiled, 'paginate()'),
+		};
+	}
+
 	/** @internal Run a cursor read through the ordinary query hook lifecycle. */
 	async executeCursorRead(
 		adapter: Adapter,

@@ -2323,6 +2323,11 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 			() => manager().include('mentor', none) as Employees,
 			() =>
 				through('manager')(employees().include('mentor', none) as Employees),
+			// So it does when the row joins its mentor under another alias.
+			() =>
+				through('manager')(
+					employees().join('mentor', { as: 'm', type: 'left' }) as any,
+				),
 		];
 		for (const query of withOwn) {
 			await expect(test(query(), eq('mentor.points', 80))).resolves.toEqual([
@@ -2408,8 +2413,10 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 				[null, -1, -1],
 			]);
 		}
-		for (const query of withOwn)
-			await expect(read(query(), 'mentor')).resolves.toEqual([
+		for (const [index, query] of withOwn.entries())
+			await expect(
+				read(query(), 'mentor', index === 2 ? 'x' : 'mentor.x'),
+			).resolves.toEqual([
 				[null, -1, -1],
 				[null, -1, -1],
 				[80, 80, 80],
@@ -2453,6 +2460,44 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 								where,
 							}),
 						),
+				),
+			).resolves.toEqual([3]);
+
+		// It still does when the outer query joins another table under the name of
+		// the table that the predicate includes. Only 1 is in the south, led by 2.
+		await client.query(`
+			CREATE FUNCTION points_or(department, integer) RETURNS integer
+				LANGUAGE sql AS 'SELECT coalesce($1.lead_id, $2)';
+			CREATE OPERATOR @@@ (LEFTARG = department, RIGHTARG = integer, FUNCTION = points_or);
+		`);
+		for (const [read, above] of [
+			[op('@@@', exprRef('department.*'), literal(-1)), 1],
+			[exprRef('department.lead.points'), 15],
+		] as const)
+			await expect(
+				ids(
+					orm
+						.select('employees')
+						.join('employees', {
+							as: 'department',
+							on: eq('employees.id', exprRef('department.id')),
+						})
+						.columns(['id'])
+						.where(
+							exists('managerOf', {
+								include: {
+									department: { join: 'inner' },
+									lead: { join: 'inner' },
+								},
+								where: gt(
+									subquery('employees')
+										.select(read)
+										.where(eq('id', 5))
+										.asExpr('v') as any,
+									above,
+								),
+							}),
+						) as any,
 				),
 			).resolves.toEqual([3]);
 

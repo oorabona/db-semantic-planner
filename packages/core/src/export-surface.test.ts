@@ -108,6 +108,10 @@ const internalAdditions = [
 	// FK declaration and catalog provenance shared by the adapter and CLI.
 	'readForeignKeyName',
 	'recordForeignKeyName',
+	// The rules on foreign key attributes, shared by the adapter and CLI.
+	'describeForeignKeyProblem',
+	'foreignKeyAttributeProblem',
+	'statedForeignKeyAttributes',
 	// The words of a refused reference, shared by core and the adapter (#770).
 	'ambiguousQualifierMessage',
 	'elsewhereMessage',

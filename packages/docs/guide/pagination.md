@@ -115,6 +115,20 @@ while (true) {
 | `pagination.hasNextPage` | `boolean` | |
 | `pagination.hasPrevPage` | `boolean` | |
 
+### What the total counts
+
+`pagination.total` is the number of rows the builder's read returns without its page. The count is a second read of the same builder, without the page's `limit` and `offset`: it runs the `beforeQuery` hooks again, then the default filters, and is wrapped as `SELECT count(*) FROM (<the read>)`, so a `distinct()`, a `groupBy()`, an aggregate column, a join and an inner include count the rows they return.
+
+- The page replaces the query's own `limit()` and `offset()`, and the total ignores them. A `beforeQuery` hook sees the count's intent without them; a filter it adds only to reads that have a `limit` reaches the page and not the total, and a `limit` or `offset` it sets on the count applies to the count.
+- The count takes no row lock; the page keeps PostgreSQL's locking, which also locks the rows its `OFFSET` steps over. With `skipLocked()`, the page skips the rows other transactions lock, and the total still counts them.
+- The count leaves out the ordering keys that are columns. An ordering key that is an expression stays, since it can make the read one group, and the count then sorts too. Under `distinctOn()` the whole ordering stays, since it decides which row each key keeps.
+- The count keeps the selected columns, so a volatile function there, such as `nextval()`, can run for every counted row: a `nextval()` column advances its sequence for the page rows and again for the counted rows. Pass `withCount: false` for such a read.
+- The page and the total are two statements. Under `read committed`, a write that commits between them can make the total disagree with the page; run both in one snapshot with `orm.transaction((tx) => read(tx).paginate(...), { isolationLevel: 'repeatable read' })`.
+- An `afterQuery` hook receives the count read's rows, `[{ _count }]`. A hook that returns `undefined` keeps them; a hook that replaces them returns one row. The rows the last hook leaves must be one row with a whole, non-negative `_count`, which is the total; other rows are refused.
+- A `beforeQuery` hook that turns the count into an exists read is refused.
+- A total above `Number.MAX_SAFE_INTEGER` throws a `RangeError`.
+- The count runs only on an adapter that declares it counts reads; on another adapter, `paginate()` refuses before the page read and `withCount: false` still works.
+
 ::: tip Skip the COUNT for better performance
 The `COUNT(*)` can dominate query time on large tables. If your UI only needs hasNextPage/hasPrevPage (e.g. "load more" buttons rather than a numbered page navigator), pass `withCount: false`:
 
@@ -205,7 +219,7 @@ On PostgreSQL, the cursor never removes rows from the input of a window function
 - PostgreSQL may read every row of the query for each page. From the second page on, it may also evaluate the other projected expressions and included relations for rows outside the page, so a function such as `nextval()` can run for those rows too.
 - `.distinct()` with a window function is refused.
 
-`cursorPaginate()` needs an adapter that returns, beside each row, the database values that order the page. The `PgAdapter` released with this version of `@dbsp/core` does. An adapter that does not declare this support is refused with `InvalidOperationError` before any query: a result column can hold a converted value, and a cursor built from it could skip or repeat rows. Use `paginate()` there. If `PgAdapter` itself is refused, align the versions of the `@dbsp` packages and check that only one copy of `@dbsp/types` is installed.
+`cursorPaginate()` needs an adapter that returns, beside each row, the database values that order the page. The `PgAdapter` released with this version of `@dbsp/core` does. An adapter that does not declare this support is refused with `InvalidOperationError` before any query: a result column can hold a converted value, and a cursor built from it could skip or repeat rows. Use `paginate()` there, with `withCount: false` if the adapter does not count reads either. If `PgAdapter` itself is refused, align the versions of the `@dbsp` packages and check that only one copy of `@dbsp/types` is installed.
 
 On PostgreSQL, `cursorPaginate()` reads the ordered source values independently of the public columns. Bare and qualified column names and column references work when they identify the same source used by the sort. If a projection alias shadows the key, use `orderBy(exprRef('users.id'))` to name the source explicitly.
 

@@ -16,6 +16,7 @@ import {
 	compiledQueryFromProjection,
 	projectionlessCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
+import { enableCountReads } from '@dbsp/types/internal';
 import { describe, expect, it, vi } from 'vitest';
 import type { Adapter, Dump } from '../adapter.js';
 import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
@@ -137,6 +138,7 @@ function createSpyAdapter(executeResult: unknown[] = [], cacheFixture = false) {
 			execute: executeSpy,
 		};
 	}
+	enableCountReads(adapter);
 	return adapter;
 }
 
@@ -221,6 +223,29 @@ describe('fluent compile cache', () => {
 			state: 'bypassed',
 			reason: 'hooks',
 		});
+	});
+
+	it('compiles the paginate() count outside the cache and caches the page', async () => {
+		const { adapter, cacheCompile, template, bind } = createSpyAdapter(
+			[{ _count: 2n }],
+			true,
+		);
+		enableCountReads(adapter);
+		const orm = createOrm({ adapter, schema: testSchema });
+		for (const id of [1, 2, 3])
+			expect(
+				(await point(orm, id).paginate({ page: 1, perPage: 5 })).pagination
+					.total,
+			).toBe(2);
+		// The count is compiled on every call; the page compiles, then hits the
+		// cache (a cache verification run compiles it once more on the hit).
+		expect(
+			cacheCompile.mock.calls.filter(([report]) => report.intent.countWrap),
+		).toHaveLength(3);
+		expect(
+			template.mock.calls.map(([report]) => report.intent.countWrap),
+		).toEqual([undefined]);
+		expect(bind).toHaveBeenCalledTimes(1);
 	});
 
 	it('reports the effective first shape and its independent visit state', async () => {

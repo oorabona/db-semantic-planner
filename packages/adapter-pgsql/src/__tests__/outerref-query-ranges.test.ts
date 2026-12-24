@@ -2672,6 +2672,418 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 	});
 });
 
+describe('one name that several ranges of two queries have', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const points = 'integer' as const;
+	const self = (name: string) =>
+		ref('employees', {
+			roles: {
+				parent: name,
+				children: `${name}Of`,
+				ancestors: `${name}Up`,
+				descendants: `${name}Down`,
+			},
+		});
+	/** The relation `site` reads the table `site`, or a table of another name. */
+	const ormWith = (table: 'site' | 'places', hasSite: boolean) => {
+		const place = { id, points, leadId: ref('people', { as: 'lead' }) };
+		return createOrm({
+			schema: schema({
+				employees: {
+					id,
+					points,
+					managerId: self('manager'),
+					buddyId: self('buddy'),
+					siteId: ref(table, { as: 'site', inverse: 'crew' }),
+				},
+				...(hasSite && { site: { id, points, leadId: place.leadId } }),
+				...(table === 'places' && { places: place }),
+				people: { id, points },
+				accounts: { id, points },
+				tags: { id, points },
+			} as any),
+			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+		}) as any;
+	};
+	const table = ormWith('site', true);
+	const other = ormWith('places', true);
+	const bare = ormWith('places', false);
+	/** What is called `site` beside the relation, and the queries that read it. */
+	const MODELS: Record<string, (build: (db: any) => any) => any> = {
+		'its table': (build) => build(table),
+		'another table': (build) => build(other),
+		'a CTE': (build) =>
+			bare
+				.withCte('site')
+				.as(bare.select('accounts').columns(['id', 'points']))
+				.query(build),
+	};
+
+	const plain = { join: 'left', select: { type: 'fields', fields: [] } };
+	const joined = (name: string, as?: string) => (q: any) =>
+		q.join(name, {
+			...(as && { as }),
+			on: eq('employees.id', exprRef(`${as ?? name}.id`)),
+		});
+	const included = (path: string) => (q: any) => q.include(path, plain);
+	const OUTER: Record<string, readonly ((q: any) => any)[]> = {
+		nothing: [],
+		'accounts AS site': [joined('accounts', 'site')],
+		'join site': [joined('site')],
+		'join site AS x': [joined('site', 'x')],
+		'follow site': [(q) => q.join('site')],
+		'follow site AS x': [(q) => q.join('site', { as: 'x' })],
+		'include site': [included('site')],
+		'include site.lead': [included('site'), included('site.lead')],
+		'include manager.site': [included('manager'), included('manager.site')],
+		'include manager.site, site': [
+			included('manager'),
+			included('manager.site'),
+			included('site'),
+		],
+		'include manager.site, buddy.site': [
+			included('manager'),
+			included('manager.site'),
+			included('buddy'),
+			included('buddy.site'),
+		],
+		'follow site AS x, include site': [
+			(q) => q.join('site', { as: 'x' }),
+			included('site'),
+		],
+		'follow site AS x, follow site AS y': [
+			(q) => q.join('site', { as: 'x' }),
+			(q) => q.join('site', { as: 'y' }),
+		],
+		'follow site.lead AS x, y': [
+			(q) => q.join('site.lead', { as: ['x', 'y'] }),
+		],
+		'join site AS x, include site': [joined('site', 'x'), included('site')],
+		'join site AS x, accounts AS site': [
+			joined('site', 'x'),
+			joined('accounts', 'site'),
+		],
+		'follow site AS x, include manager.site': [
+			(q) => q.join('site', { as: 'x' }),
+			included('manager'),
+			included('manager.site'),
+		],
+	};
+
+	const inner = { join: 'inner' } as const;
+	const NEARER: Record<string, (db: any, condition: any) => any> = {
+		nothing: (_db, where) => where,
+		predicate: (_db, where) => exists('managerOf', { where }),
+		'predicate + site': (_db, where) =>
+			exists('managerOf', { include: { site: inner }, where } as any),
+		'predicate + site.lead': (_db, where) =>
+			exists('managerOf', {
+				include: { site: inner, lead: inner },
+				where,
+			} as any),
+		'FROM site': (db, where) => existsSubquery(db.select('site').where(where)),
+	};
+
+	const inBody = (value: any) =>
+		gt(subquery('tags').select(value).asExpr('v') as any, 0);
+	const FORMS: readonly ((db: any) => any)[] = [
+		() => inBody(fn('abs', exprRef('site.points'))),
+		(db) =>
+			existsSubquery(
+				db.select('tags').where(eq('id', outerRef('site.points'))),
+			),
+		() => inBody(op('@@@', exprRef('site.*'), literal('x'))),
+		() => inBody(fn('abs', exprRef('site.lead.points'))),
+		(db) =>
+			existsSubquery(
+				db.select('tags').where(eq('id', outerRef('site.lead.points'))),
+			),
+		() => inBody(op('@@@', exprRef('site.lead.*'), literal('x'))),
+	];
+	/** The only place of each statement that these forms write. */
+	const READ = /abs\((\w+)\.points\)|tags_sq\.id = (\w+)\.points|(\w+)\.\* @@@/;
+
+	/** How the statement reaches an alias: `root.manager.site`, `near.site`. */
+	const reached = (statement: string, alias: string): string => {
+		if (alias === 'employees') return 'root';
+		if (alias.startsWith('employees_exists_')) return 'near';
+		if (alias === 'site_sq') return 'body';
+		const from = new RegExp(`JOIN \\w+ AS ${alias} ON (\\w+)\\.(\\w+) = `).exec(
+			statement,
+		);
+		if (!from) throw new Error(`${alias} is not joined in ${statement}`);
+		const [, source, column] = from;
+		return column === 'id'
+			? `join ${alias}`
+			: `${reached(statement, source!)}.${column!.replace(/_id$/, '')}`;
+	};
+	const answer = (build: () => { dump(): { sql: string } }): string => {
+		let statement: string;
+		try {
+			statement = build().dump().sql;
+		} catch (error) {
+			const { message } = error as Error;
+			if (/is not visible/.test(message)) return '-';
+			if (/joined by several includes|is ambiguous/.test(message)) return '2';
+			if (/is absent from the physical|does not project/.test(message))
+				return 'no column';
+			throw error;
+		}
+		const read = READ.exec(statement);
+		if (!read) throw new Error(`no reference in ${statement}`);
+		return reached(statement, (read[1] ?? read[2] ?? read[3])!);
+	};
+
+	/**
+	 * What reads each form, in the order of FORMS: a column, `outerRef()`, the
+	 * whole row, then the same three for the path `site.lead`. `-`: no query knows
+	 * the name; `2`: several ranges have it; `no column`: the range found has none.
+	 */
+	type Reads = Record<string, Record<string, string>>;
+	const READS: Reads = {
+		nothing: {
+			nothing: '- | - | - | - | - | -',
+			predicate: '- | - | - | - | - | -',
+			'predicate + site':
+				'near.site | near.site | near.site | no column | no column | -',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'body | body | body | no column | no column | -',
+		},
+		'accounts AS site': {
+			nothing: 'join site | join site | join site | no column | no column | -',
+			predicate:
+				'join site | join site | join site | no column | no column | -',
+			'predicate + site':
+				'join site | near.site | join site | no column | no column | -',
+			'predicate + site.lead':
+				'join site | near.site | join site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'join site | body | body | no column | no column | -',
+		},
+		'join site': {
+			nothing: 'join site | join site | join site | no column | no column | -',
+			predicate:
+				'join site | join site | join site | no column | no column | -',
+			'predicate + site':
+				'join site | near.site | join site | no column | no column | -',
+			'predicate + site.lead':
+				'join site | near.site | join site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'join site | body | body | no column | no column | -',
+		},
+		'join site AS x': {
+			nothing: 'join x | join x | join x | no column | no column | -',
+			predicate: 'join x | join x | join x | no column | no column | -',
+			'predicate + site':
+				'near.site | near.site | near.site | no column | no column | -',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'body | body | body | no column | no column | -',
+		},
+		'follow site': {
+			nothing: 'root.site | root.site | root.site | no column | no column | -',
+			predicate:
+				'root.site | root.site | root.site | no column | no column | -',
+			'predicate + site':
+				'root.site | near.site | root.site | no column | no column | -',
+			'predicate + site.lead':
+				'root.site | near.site | root.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'root.site | body | body | no column | no column | -',
+		},
+		'follow site AS x': {
+			nothing: 'root.site | root.site | root.site | no column | no column | -',
+			predicate:
+				'root.site | root.site | root.site | no column | no column | -',
+			'predicate + site':
+				'near.site | near.site | near.site | no column | no column | -',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'body | body | body | no column | no column | -',
+		},
+		'include site': {
+			nothing: 'root.site | root.site | root.site | no column | no column | -',
+			predicate:
+				'root.site | root.site | root.site | no column | no column | -',
+			'predicate + site':
+				'near.site | near.site | near.site | no column | no column | -',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'root.site | body | body | no column | no column | -',
+		},
+		'include site.lead': {
+			nothing:
+				'root.site | root.site | root.site | root.site.lead | root.site.lead | root.site.lead',
+			predicate:
+				'root.site | root.site | root.site | root.site.lead | root.site.lead | root.site.lead',
+			'predicate + site':
+				'near.site | near.site | near.site | root.site.lead | root.site.lead | root.site.lead',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site':
+				'root.site | body | body | root.site.lead | root.site.lead | root.site.lead',
+		},
+		'include manager.site': {
+			nothing:
+				'root.manager.site | root.manager.site | root.manager.site | no column | no column | -',
+			predicate:
+				'root.manager.site | root.manager.site | root.manager.site | no column | no column | -',
+			'predicate + site':
+				'near.site | near.site | near.site | no column | no column | -',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site':
+				'root.manager.site | body | body | no column | no column | -',
+		},
+		'include manager.site, site': {
+			nothing: 'root.site | root.site | root.site | no column | no column | -',
+			predicate:
+				'root.site | root.site | root.site | no column | no column | -',
+			'predicate + site':
+				'near.site | near.site | near.site | no column | no column | -',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'root.site | body | body | no column | no column | -',
+		},
+		'include manager.site, buddy.site': {
+			nothing: '2 | 2 | 2 | 2 | 2 | -',
+			predicate: '2 | 2 | 2 | 2 | 2 | -',
+			'predicate + site':
+				'near.site | near.site | near.site | 2 | no column | -',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': '2 | body | body | 2 | no column | -',
+		},
+		'follow site AS x, include site': {
+			nothing: 'root.site | root.site | root.site | no column | no column | -',
+			predicate:
+				'root.site | root.site | root.site | no column | no column | -',
+			'predicate + site':
+				'near.site | near.site | near.site | no column | no column | -',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'root.site | body | body | no column | no column | -',
+		},
+		'follow site AS x, follow site AS y': {
+			nothing: '2 | 2 | 2 | 2 | 2 | -',
+			predicate: '2 | 2 | 2 | 2 | 2 | -',
+			'predicate + site':
+				'near.site | near.site | near.site | 2 | no column | -',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'body | body | body | 2 | no column | -',
+		},
+		'follow site.lead AS x, y': {
+			nothing:
+				'root.site | root.site | root.site | root.site.lead | root.site.lead | root.site.lead',
+			predicate:
+				'root.site | root.site | root.site | root.site.lead | root.site.lead | root.site.lead',
+			'predicate + site':
+				'near.site | near.site | near.site | root.site.lead | root.site.lead | root.site.lead',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site':
+				'body | body | body | root.site.lead | root.site.lead | root.site.lead',
+		},
+		'join site AS x, include site': {
+			nothing: 'root.site | root.site | root.site | no column | no column | -',
+			predicate:
+				'root.site | root.site | root.site | no column | no column | -',
+			'predicate + site':
+				'near.site | near.site | near.site | no column | no column | -',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'root.site | body | body | no column | no column | -',
+		},
+		'join site AS x, accounts AS site': {
+			nothing: 'join site | join site | join site | no column | no column | -',
+			predicate:
+				'join site | join site | join site | no column | no column | -',
+			'predicate + site':
+				'join site | near.site | join site | no column | no column | -',
+			'predicate + site.lead':
+				'join site | near.site | join site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'join site | body | body | no column | no column | -',
+		},
+		'follow site AS x, include manager.site': {
+			nothing: 'root.site | root.site | root.site | no column | no column | -',
+			predicate:
+				'root.site | root.site | root.site | no column | no column | -',
+			'predicate + site':
+				'near.site | near.site | near.site | no column | no column | -',
+			'predicate + site.lead':
+				'near.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			'FROM site': 'root.site | body | body | no column | no column | -',
+		},
+	};
+	/** Where the kind of range called `site` changes the answer. */
+	const EXCEPT: Record<string, Reads> = {
+		'its table': {
+			'accounts AS site': {
+				'predicate + site':
+					'join site | near.site | near.site | no column | no column | -',
+				'predicate + site.lead':
+					'join site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			},
+			'join site': {
+				'predicate + site':
+					'join site | near.site | near.site | no column | no column | -',
+				'predicate + site.lead':
+					'join site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			},
+			'follow site': {
+				'predicate + site':
+					'root.site | near.site | near.site | no column | no column | -',
+				'predicate + site.lead':
+					'root.site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			},
+			'join site AS x, accounts AS site': {
+				'predicate + site':
+					'join site | near.site | near.site | no column | no column | -',
+				'predicate + site.lead':
+					'join site | near.site | near.site | near.site.lead | near.site.lead | near.site.lead',
+			},
+		},
+		'a CTE': {
+			'join site': {
+				'predicate + site.lead':
+					'join site | near.site | join site | no column | near.site.lead | near.site.lead',
+			},
+			'include site.lead': {
+				'FROM site':
+					'root.site | body | body | root.site.lead | no column | root.site.lead',
+			},
+			'follow site AS x, follow site AS y': {
+				'FROM site': 'body | body | body | no column | no column | -',
+			},
+			'follow site.lead AS x, y': {
+				'FROM site':
+					'body | body | body | no column | no column | root.site.lead',
+			},
+		},
+	};
+
+	it.each(
+		Object.keys(MODELS).flatMap((model) =>
+			Object.keys(OUTER).map((outer) => [model, outer] as const),
+		),
+	)('site is %s, outer query: %s', (model, outer) => {
+		const reads = Object.fromEntries(
+			Object.entries(NEARER).map(([nearer, inside]) => [
+				nearer,
+				FORMS.map((form) =>
+					answer(() =>
+						MODELS[model]!((db) =>
+							OUTER[outer]!.reduce((q, step) => step(q), db.select('employees'))
+								.columns(['id'])
+								.where(inside(db, form(db))),
+						),
+					),
+				).join(' | '),
+			]),
+		);
+		expect(reads).toEqual({ ...READS[outer], ...EXCEPT[model]?.[outer] });
+	});
+});
+
 describe('a relation path names the range its joins emit', () => {
 	const id = { type: 'integer', primaryKey: true } as const;
 	const self = <const N extends string>(name: N) =>
@@ -3169,31 +3581,84 @@ describe('a relation path names the range its joins emit', () => {
 			);
 	});
 
-	it('outerRef() refuses the path of a manual join and writes the name on one line', () => {
-		const where = (q: Employees, name: string) =>
-			q
-				.columns(['id'])
-				.where(
-					existsSubquery(
-						staff.select('tags').where(eq('score', outerRef(name))),
-					),
-				)
-				.dump();
+	it('outerRef() and a CASE condition read the path of a manual join', () => {
 		const joined = () =>
 			employees().join('manager.mentor', {
 				as: ['x', 'y'],
 			}) as unknown as Employees;
-		expect(() => where(joined(), 'manager.mentor.points')).toThrow(
-			new Error(
-				"outerRef qualifier 'manager' is not visible in an enclosing query.",
-			),
+		const FROM =
+			'FROM employees JOIN employees AS x ON employees.manager_id = x.id JOIN employees AS y ON x.mentor_id = y.id';
+		expect(
+			joined()
+				.columns(['id'])
+				.where(
+					existsSubquery(
+						staff
+							.select('tags')
+							.where(eq('score', outerRef('manager.mentor.points'))),
+					),
+				)
+				.dump().sql,
+		).toBe(
+			`SELECT employees.id ${FROM} WHERE EXISTS (SELECT 1 FROM tags AS tags_sq WHERE tags_sq.score = y.points)`,
 		);
-		expect(() => where(employees(), 'no"\n\\pe.points')).toThrow(
+		expect(
+			joined()
+				.columns([
+					'id',
+					caseWhen(eq(exprRef('manager.mentor.points'), 1), literal('a')).as(
+						'x',
+					),
+				])
+				.dump().sql,
+		).toBe(
+			`SELECT employees.id, CASE WHEN y.points = $1 THEN 'a' END AS x ${FROM}`,
+		);
+	});
+
+	it('writes the name that a refusal of outerRef() quotes on one line', () => {
+		expect(() =>
+			employees()
+				.columns(['id'])
+				.where(
+					existsSubquery(
+						staff
+							.select('tags')
+							.where(eq('score', outerRef('no"\n\\pe.points'))),
+					),
+				)
+				.dump(),
+		).toThrow(
 			new Error(
 				"outerRef qualifier 'no\"\\n\\\\pe' is not visible in an enclosing query.",
 			),
 		);
 	});
+
+	it.each(['walk', 'walk.*'])(
+		'reads %s, a joined CTE under another alias, as the row of its alias',
+		(name) => {
+			const matches = op('@@@', exprRef(name), literal('x'));
+			expect(
+				staff
+					.withCte('walk')
+					.as(staff.select('tags').columns(['id', 'score']))
+					.query((db: any) =>
+						db
+							.select('employees')
+							.join('walk', {
+								as: 'w',
+								on: eq('employees.id', exprRef('w.id')),
+							})
+							.columns(['id', matches.as('x')])
+							.orderBy(matches),
+					)
+					.dump().sql,
+			).toBe(
+				"WITH walk AS (SELECT tags.id, tags.score FROM tags) SELECT employees.id, w.* @@@ 'x' AS x FROM employees JOIN walk AS w ON employees.id = w.id ORDER BY w.* @@@ 'x' ASC",
+			);
+		},
+	);
 
 	/** Under `site`, only `manager` declares `mentor`. */
 	const crews = createOrm({
@@ -3329,19 +3794,19 @@ describe('a relation path names the range its joins emit', () => {
 
 	it.each([
 		[
-			'a column',
+			'a column reads the alias of the join',
 			gt(subquery('tags').select(exprRef('lead.points')).asExpr('v') as any, 0),
 			'(SELECT lead.points FROM tags) > $1',
 			[0],
 		],
 		[
-			'a whole row',
+			'a whole row reads the alias of the join',
 			gt(subquery('tags').select(matches('lead.*')).asExpr('v') as any, 0),
 			"(SELECT lead.* @@@ 'x' FROM tags) > $1",
 			[0],
 		],
 		[
-			'outerRef(), which reads the nearest query',
+			'outerRef() reads the include',
 			existsSubquery(
 				crewSites.select('tags').where(eq('points', outerRef('lead.points'))),
 			),
@@ -3349,7 +3814,7 @@ describe('a relation path names the range its joins emit', () => {
 			[],
 		],
 	] as const)(
-		'keeps the alias of an outer join before a nearer include of that name: %s',
+		'an outer join and a nearer include have the name: %s',
 		(_form, body, BODY, params) => {
 			expect(
 				crewSites
@@ -3367,6 +3832,98 @@ describe('a relation path names the range its joins emit', () => {
 			});
 		},
 	);
+
+	const scalarOf = (expression: any) =>
+		gt(subquery('tags').select(expression).asExpr('v') as any, 0);
+	const tagsWhere = (name: string) =>
+		crewSites.select('tags').where(eq('points', outerRef(name)));
+	it.each([
+		[
+			'a whole row, when the include reads the table of that name',
+			scalarOf(op('@@@', exprRef('site.*'), literal('x'))),
+			"(SELECT site_1.* @@@ 'x' FROM tags) > $1",
+			[0],
+		],
+		[
+			'a whole row without .*, when the include reads the table of that name',
+			scalarOf(op('@@@', exprRef('site'), literal('x'))),
+			"(SELECT site_1.* @@@ 'x' FROM tags) > $1",
+			[0],
+		],
+		[
+			'a whole row by its path',
+			scalarOf(op('@@@', exprRef('site.lead.*'), literal('x'))),
+			"(SELECT lead.* @@@ 'x' FROM tags) > $1",
+			[0],
+		],
+		[
+			'a column by its path',
+			scalarOf(exprRef('site.lead.points')),
+			'(SELECT lead.points FROM tags) > $1',
+			[0],
+		],
+		[
+			'outerRef() by its path',
+			existsSubquery(tagsWhere('site.lead.points')),
+			'EXISTS (SELECT 1 FROM tags AS tags_sq WHERE tags_sq.points = lead.points)',
+			[],
+		],
+	] as const)(
+		'reads the include of a predicate under an outer range called like its first relation: %s',
+		(_form, body, BODY, params) => {
+			for (const [join, JOIN] of [
+				[{ as: 'site' }, 'accounts AS site'],
+				[undefined, 'site AS site'],
+			] as const)
+				expect(
+					crewSites
+						.select('employees')
+						.join(join ? 'accounts' : 'site', {
+							...join,
+							on: eq('employees.id', exprRef('site.id')),
+						} as any)
+						.columns(['id'])
+						.where(withLead(body))
+						.dump(),
+				).toMatchObject({
+					sql: `SELECT employees.id FROM employees JOIN ${JOIN} ON employees.id = site.id WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_1 JOIN site AS site_1 ON employees_exists_1.site_id = site_1.id JOIN employees AS lead ON site_1.lead_id = lead.id WHERE employees.id = employees_exists_1.manager_id AND ${BODY})`,
+					params,
+				});
+		},
+	);
+
+	it('checks an array argument of coalesce() by the columns it reads, not by a text that spells one', () => {
+		const items = createOrm({
+			schema: schema({
+				items: {
+					id,
+					title: 'text',
+					labels: { type: 'text', dbType: 'text[]' },
+				},
+			}),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const read = (output: string) =>
+			items
+				.withCte('e')
+				.as(
+					items
+						.select('items')
+						.columns(['title', exprRef('labels').as(output)]),
+				)
+				.query((db: any) =>
+					db
+						.select('e')
+						.columns([])
+						.coalesce(['title', param(['blue', null]), 'A . B'], 'v'),
+				)
+				.dump();
+		for (const output of ['A . B', 'A . C'])
+			expect(read(output)).toMatchObject({
+				sql: `WITH e AS (SELECT items.title, labels AS "${output}" FROM items) SELECT COALESCE(e.title, $1, $2) AS v FROM e`,
+				params: [['blue', null], 'A . B'],
+			});
+	});
 
 	it('reads the dotted output of a CTE in a body before the path of an outer include', () => {
 		expect(

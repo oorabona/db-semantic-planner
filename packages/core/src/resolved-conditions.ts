@@ -832,7 +832,7 @@ export function resolveConditionContext(
 	 * The range that a name declares when no alias that the caller wrote matches
 	 * it. An include that has it as alias may only share the name, and one that
 	 * declares it may have another alias, when a joined table has the name. In a
-	 * CASE test and in outerRef() the name is the path of an include of the root.
+	 * CASE test and in outerRef() the name is the path of an include or of a join.
 	 * In the condition of an include it is the key of that include; then, unless
 	 * a table has the name, a relation joined from its source, then from each
 	 * enclosing source.
@@ -847,12 +847,13 @@ export function resolveConditionContext(
 		const line = include?.line;
 		if (name === include?.publicKey) return line![0];
 		if (line && !isAlias) return undefined;
+		const subject = `${outer ? 'outerRef' : currentLabel()} qualifier`;
 		const declared = line
 			? relations.from(line.slice(1), name)
-			: relations.at(name);
+			: relations.onPath(name, subject);
 		if (!declared)
 			relations.assertOneBranch(
-				`${outer ? 'outerRef' : currentLabel()} qualifier`,
+				subject,
 				name,
 				line || outer ? '' : PATH_IN_CASE_TEST,
 			);
@@ -907,11 +908,11 @@ export function resolveConditionContext(
 			mode?.include && !outer && dot >= 0
 				? [name.slice(0, dot), name.slice(dot + 1)]
 				: name.split('.');
-		// The path of an include names the row it joins. Its own condition finds it
+		// A relation path names the row it joins. The condition of an include finds it
 		// below, after the names of the query.
 		const joined =
 			!mode?.include && !outer
-				? relationsIn(ranges, false)?.split(name)
+				? relationsIn(ranges, false)?.split(name, `${currentLabel()} qualifier`)
 				: undefined;
 		let range = current;
 		if (joined) {
@@ -923,9 +924,10 @@ export function resolveConditionContext(
 			range = enclosing[0]![0]!;
 			if (parts.length > 1) {
 				const qualifier = parts.shift()!;
+				const subject = 'outerRef qualifier';
 				let found: ResolvedRange | undefined;
 				for (const [index, scope] of enclosing.entries()) {
-					let path = relationsIn(scope, true)?.split(name);
+					let path = relationsIn(scope, true)?.split(name, subject);
 					found = path?.range ?? matchQualifier(qualifier, scope, true);
 					// A table has no dotted column: the name is a path, joined further out.
 					const isPath = (range: ResolvedRange, column: string) =>
@@ -934,7 +936,7 @@ export function resolveConditionContext(
 						path =
 							enclosing
 								.slice(index + 1)
-								.map((outer) => relationsIn(outer, true)?.split(name))
+								.map((outer) => relationsIn(outer, true)?.split(name, subject))
 								.find((next) => next && !isPath(next.range, next.column)) ??
 							path;
 						found = path?.range ?? found;

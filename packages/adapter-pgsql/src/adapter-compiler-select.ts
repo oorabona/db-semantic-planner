@@ -1084,6 +1084,7 @@ function buildSimplifiedPlanReport(
 		decisions: allDecisions,
 		...(schemaName ? { schema: schemaName } : {}),
 		...(plan.intent?.existsWrap ? { existsWrap: true } : {}),
+		...(plan.intent?.countWrap ? { countWrap: true } : {}),
 		...(plan.intent?.lock ? { lock: plan.intent.lock } : {}),
 		...batchValuesFromFields,
 	};
@@ -1430,6 +1431,9 @@ export function compileSelectEnvelope<T = unknown>(
 		}),
 		...(hydrationPlan ? { hydrationPlan } : {}),
 	});
+	// A count read returns its own `_count` only: no output of the inner read
+	// describes it, whatever its name.
+	if (simplifiedPlan.countWrap) return baseEnv;
 	return supplementOutputDescriptors(baseEnv, [
 		...buildJsonAggOutputDescriptors(
 			simplifiedPlan.decisions,

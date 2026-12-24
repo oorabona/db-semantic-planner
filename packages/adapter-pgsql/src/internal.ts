@@ -10,6 +10,7 @@ export {
 	type GenerateDDLOptions,
 	generateDDL,
 } from './ddl/ddl-generator.js';
+export { foreignKeyDifference } from './ddl/foreign-key-definition.js';
 export { provePgIndexDefinition } from './ddl/index-definition-proof.js';
 export {
 	type ComparePgDatabaseSchemaOptions,
@@ -37,6 +38,7 @@ export {
 	type CompareSchemataOptions,
 	collectReferencedKeyRemovalConflicts,
 	compareSchemata,
+	managedSchemaDiff,
 	needsDataMigration,
 } from './ddl/schema-diff.js';
 export {

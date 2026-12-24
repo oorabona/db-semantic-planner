@@ -28,7 +28,7 @@ test('adds up every run for each of two packages that ship the same text', () =>
 		mkdirSync(join(dir, path, '..'), { recursive: true });
 		writeFileSync(join(dir, path), text);
 	};
-	const collect = (root, ...filter) =>
+	const collect = (root, filter = [], env = {}) =>
 		execFileSync(
 			process.execPath,
 			[
@@ -39,7 +39,7 @@ test('adds up every run for each of two packages that ship the same text', () =>
 				'--coverage.provider=custom',
 				`--coverage.customProviderModule=${join(dir, 'scripts/coverage-provider.mjs')}`,
 			],
-			{ cwd: join(dir, root), stdio: 'pipe' },
+			{ cwd: join(dir, root), stdio: 'pipe', env: { ...process.env, ...env } },
 		);
 	try {
 		mkdirSync(join(dir, 'scripts'));
@@ -53,7 +53,8 @@ test('adds up every run for each of two packages that ship the same text', () =>
 			write(`packages/${name}/dist/index.js.map`, JSON.stringify({ sources: ['../src/same.ts'] }));
 		}
 		// Core's copy runs its first case. The adapter's runs its first case in its
-		// own tests, its second in core's and its third in the E2E suite only.
+		// own tests, its second in core's, its third in one E2E shard and its last
+		// return in the other.
 		write(
 			'packages/core/src/same.test.ts',
 			`import { expect, test } from 'vitest';
@@ -70,15 +71,23 @@ test('runs', () => { expect(pick(1)).toBe('one'); });
 `,
 		);
 		write(
-			'tests/e2e/same.test.ts',
+			'tests/e2e/three.test.ts',
 			`import { expect, test } from 'vitest';
 import { pick } from '../../packages/adapter-pgsql/src/same.js';
 test('runs', () => { expect(pick(3)).toBe('three'); });
 `,
 		);
+		write(
+			'tests/e2e/other.test.ts',
+			`import { expect, test } from 'vitest';
+import { pick } from '../../packages/adapter-pgsql/src/same.js';
+test('runs', () => { expect(pick(4)).toBe('other'); });
+`,
+		);
 		collect('packages/core');
 		collect('packages/adapter-pgsql');
-		collect('.', 'tests/e2e');
+		collect('.', ['tests/e2e/three'], { DBSP_COVERAGE_RUN: 'e2e-a' });
+		collect('.', ['tests/e2e/other'], { DBSP_COVERAGE_RUN: 'e2e-b' });
 		// The merge requires these runs; a copy of core's adds nothing.
 		for (const run of ['types', 'nql', 'cli', 'mcp-server']) {
 			cpSync(join(dir, 'coverage/profiles/core'), join(dir, 'coverage/profiles', run), { recursive: true });
@@ -90,10 +99,10 @@ test('runs', () => { expect(pick(3)).toBe('three'); });
 			lines: { covered: 5, total: 12 },
 			branches: { covered: 1, total: 6 },
 		});
-		// Only the last `return` is left.
+		// Each shard adds the case only it runs.
 		assert.deepEqual(measured['adapter-pgsql'], {
-			lines: { covered: 11, total: 12 },
-			branches: { covered: 5, total: 6 },
+			lines: { covered: 12, total: 12 },
+			branches: { covered: 6, total: 6 },
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

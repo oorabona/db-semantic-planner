@@ -32,6 +32,7 @@ import {
 	formatPgIndexRemovalPrecondition,
 	generateMigrationSQL as generateMigrationSQLForPhysicalDiff,
 	getPhase,
+	managedSchemaDiff,
 	modelForDeclaredAdoption,
 	needsDataMigration,
 	pgDeclaredAdoptionDeclaration,
@@ -572,12 +573,12 @@ export async function runGeneratorPlan(input: {
 			},
 		);
 		// An undeclared partition of a table that stays is reported, never changed.
-		const diff: SchemaDiff = {
+		const diff = managedSchemaDiff({
 			...compared,
 			changes: compared.changes.filter(
 				({ kind }) => kind !== 'undeclared_partition',
 			),
-		};
+		});
 		const declaredLifecycleWork = [...loaded.model.tables.values()].some(
 			(table) =>
 				table.adopt === true ||

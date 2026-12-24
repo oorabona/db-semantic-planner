@@ -27,7 +27,11 @@ import {
 	normalizeSequenceInteger,
 } from './generated-source-normalizers.js';
 import { formatSqlDefault } from './phases/utils.js';
-import type { ChangeKind, SchemaChange } from './schema-diff.js';
+import type {
+	ChangeKind,
+	LiveForeignKeyState,
+	SchemaChange,
+} from './schema-diff.js';
 
 type Address = DeclarableResourceAddress & {
 	readonly scope: 'schema' | 'database';
@@ -618,10 +622,11 @@ function constraintPostcondition(
 		},
 		onDelete: foreignKeyAction(fk.onDelete),
 		onUpdate: foreignKeyAction(fk.onUpdate),
-		deferrable: fk.deferred === true,
+		deferrable: fk.deferrable === true || fk.deferred === true,
 		initiallyDeferred: fk.deferred === true,
-		enforced: true,
-		notValid: fk.notValid === true,
+		enforced: fk.notEnforced !== true,
+		// PostgreSQL records a key it does not enforce as not validated.
+		notValid: fk.notValid === true || fk.notEnforced === true,
 	};
 }
 
@@ -904,6 +909,7 @@ export function assertDeclarableChangeKind(
 	| 'alter_column_auto_increment'
 	| 'foreign_key_not_enforced'
 	| 'foreign_key_name_mismatch'
+	| 'undeclared_temporal_foreign_key'
 	| 'partition_change'
 	| 'undeclared_partition'
 	| 'enum_value_removal'
@@ -913,6 +919,7 @@ export function assertDeclarableChangeKind(
 	switch (kind) {
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'undeclared_temporal_foreign_key':
 		case 'partition_change':
 		case 'undeclared_partition':
 		case 'enum_value_removal':
@@ -1083,11 +1090,11 @@ export function addressForChange(input: {
 			return constraint(fkName(requiredRecord(meta?.fk, change.kind)));
 		case 'validate_constraint': {
 			const target = validateConstraintTarget(change);
-			return constraint(
-				target.kind === 'check'
-					? text(target.check.name, change.kind)
-					: fkName(target.fk),
-			);
+			if (target.kind === 'check')
+				return constraint(text(target.check.name, change.kind));
+			// The key exists already: its catalogue name addresses it, in the SQL and in the ledger.
+			const live = meta?.live as LiveForeignKeyState | undefined;
+			return constraint(live?.name ?? fkName(target.fk));
 		}
 		case 'create_index':
 		case 'drop_index': {
@@ -1146,6 +1153,7 @@ export function addressForChange(input: {
 		case 'drop_policy':
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'undeclared_temporal_foreign_key':
 		case 'partition_change':
 		case 'undeclared_partition':
 		case 'enum_value_removal':

@@ -103,13 +103,16 @@ export const coalesceHandler: ExpressionHandler = {
 			argNodes.push(buildValueNode(defaultValue, ctx, state));
 			inputs.push(defaultValue);
 		}
-		const columns = inputs.map((value) => {
-			// As compiled above: a string is a column of the root, dots included.
+		const columns = inputs.map((value, index) => {
+			// A string is a column of the root, dots included, unless it was bound
+			// as a value above.
 			if (typeof value === 'string')
-				return {
-					name: value,
-					at: { binding: currentExpressionBinding(ctx), column: value },
-				};
+				return 'ParamRef' in argNodes[index]!
+					? undefined
+					: {
+							name: value,
+							at: { binding: currentExpressionBinding(ctx), column: value },
+						};
 			const name =
 				value &&
 				typeof value === 'object' &&

@@ -144,10 +144,12 @@ const internalRuntimeBrands = [
 const cursorReadExports = [
 	'cursorReadRequested',
 	'cursorSlotsOf',
+	'enableCountReads',
 	'enableCursorReads',
 	'recordCursorCells',
 	'recordCursorSlots',
 	'requestCursorRead',
+	'supportsCountReads',
 	'supportsCursorReads',
 	'takeCursorCells',
 ];

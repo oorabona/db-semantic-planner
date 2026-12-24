@@ -18,9 +18,15 @@ import {
 import type { ModelIR, TableIR } from '@dbsp/core';
 import {
 	readForeignKeyName,
+	statedForeignKeyAttributes,
 	validateSchemaIndexOptions,
 } from '@dbsp/core/internal';
-import type { ColumnIR, IndexIR, UniqueConstraintIR } from '@dbsp/types';
+import type {
+	ColumnIR,
+	ForeignKeyIR,
+	IndexIR,
+	UniqueConstraintIR,
+} from '@dbsp/types';
 import { redactDbUrl } from '../utils/db-utils.js';
 
 /**
@@ -146,6 +152,22 @@ function hasGeneratedSequence(
 	return column?.autoIncrement === true && column.default === undefined;
 }
 
+function foreignKeyAttributeOptions(
+	fk: ForeignKeyIR,
+	options: SchemaCodegenOptions,
+): readonly string[] {
+	const { match, onDeleteColumns, ...flags } = statedForeignKeyAttributes(fk);
+	return [
+		...(match === undefined ? [] : [`match: ${singleQuoteEscape(match)}`]),
+		...(onDeleteColumns === undefined
+			? []
+			: [
+					`onDeleteColumns: ${stringArrayLiteral(onDeleteColumns.map((column) => generatedName(column, options)))}`,
+				]),
+		...Object.keys(flags).map((flag) => `${flag}: true`),
+	];
+}
+
 /**
  * Generate column definition object code.
  */
@@ -157,7 +179,8 @@ interface ColumnForeignKey {
 	onDelete?: string;
 	onUpdate?: string;
 	name?: string;
-	deferred?: boolean;
+	/** The options of `ref()` for the attributes that are not at their default. */
+	attributes: readonly string[];
 	relationNames?: ForeignKeyRelationNames;
 }
 
@@ -236,7 +259,7 @@ function generateRefCode(
 	const refOptions: string[] = [];
 	if (fkInfo.name !== undefined)
 		refOptions.push(`name: ${singleQuoteEscape(fkInfo.name)}`);
-	if (fkInfo.deferred) refOptions.push('deferred: true');
+	refOptions.push(...fkInfo.attributes);
 	const names = fkInfo.relationNames;
 	if (names && 'local' in names) {
 		refOptions.push(`as: ${singleQuoteEscape(names.local)}`);
@@ -354,7 +377,7 @@ function generateTableCode(
 			const entry: ColumnForeignKey = {
 				table: fk.references.table,
 				...(fkName === undefined ? {} : { name: fkName }),
-				...(fk.deferred ? { deferred: true } : {}),
+				attributes: foreignKeyAttributeOptions(fk, options),
 				...(names ? { relationNames: names } : {}),
 			};
 
@@ -895,7 +918,7 @@ function generateTableConstraintCode(
 					...(fkName === undefined
 						? []
 						: [`name: ${singleQuoteEscape(fkName)}`]),
-					...(fk.deferred ? ['deferred: true'] : []),
+					...foreignKeyAttributeOptions(fk, options),
 					...(aliases && 'local' in aliases
 						? [
 								`as: ${singleQuoteEscape(aliases.local)}`,
@@ -926,17 +949,32 @@ function generateTableConstraintCode(
 	return `{\n${tableBlocks.join(',\n\n')}\n}`;
 }
 
+/** A schema cannot declare a temporal key; introspection warns about each one. */
+function withoutTemporalForeignKeys(model: ModelIR): ModelIR {
+	const tables = new Map(
+		[...model.tables].map(([name, table]) => [
+			name,
+			{
+				...table,
+				foreignKeys: table.foreignKeys.filter((fk) => fk.period !== true),
+			},
+		]),
+	);
+	return { ...model, tables, getTable: (name) => tables.get(name) };
+}
+
 /**
  * Generate a TypeScript schema file from ModelIR and return diagnostics.
  *
- * @param model - The ModelIR (or IntrospectedModelIR) to generate from
+ * @param source - The ModelIR (or IntrospectedModelIR) to generate from
  * @param options - Code generation options
  * @returns Generated source code and warnings
  */
 export function generateSchemaFileWithDiagnostics(
-	model: ModelIR,
+	source: ModelIR,
 	options: SchemaCodegenDiagnosticsOptions = {},
 ): SchemaCodegenResult {
+	const model = withoutTemporalForeignKeys(source);
 	const naming = getNamingPluginForDbCasing(options.dbCasing ?? 'preserve');
 	assertPgExportedForeignKeyNames(
 		[...model.tables.values()].map((table) =>

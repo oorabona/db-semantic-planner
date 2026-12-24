@@ -90,6 +90,7 @@ import {
 import {
 	type ConnectionAvailability,
 	cursorSlotsOf,
+	enableCountReads,
 	enableCursorReads,
 	getNqlBindingRefName,
 	getTrustedNqlRelationFilterFields,
@@ -4579,6 +4580,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			this.pool != null || (this.client != null && this.managedTransactions);
 
 		enableCursorReads(this);
+		enableCountReads(this);
 		// PostgreSQL capabilities — streaming requires a managed transaction.
 		this._capabilities = {
 			supportsReturning: true,

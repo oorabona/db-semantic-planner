@@ -53,6 +53,7 @@ import {
 	binaryExpr,
 	booleanConstNode,
 	coalesceExpr,
+	countStar,
 	emptyJsonArrayNode,
 	eqExpr,
 	funcCall,
@@ -474,6 +475,8 @@ export interface SimplifiedPlanReport {
 	readonly schema?: string;
 	/** If true, wrap result in SELECT EXISTS(SELECT 1 ...) AS "exists" */
 	readonly existsWrap?: boolean;
+	/** If true, wrap result in SELECT count(*) AS "_count" FROM (...) AS "_count_subq" */
+	readonly countWrap?: boolean;
 	/** Row-level lock (FOR UPDATE/SHARE/etc.) */
 	readonly lock?: import('@dbsp/types').LockIntent;
 	/**
@@ -1230,6 +1233,8 @@ export class PlanCompiler {
 		// Handle existsWrap: SELECT EXISTS(SELECT 1 ...) AS "exists"
 		if (plan.existsWrap) {
 			ast = this.wrapSelectInExists(ast);
+		} else if (plan.countWrap) {
+			ast = this.wrapSelectInCount(ast);
 		}
 
 		const sql = deparseQuoted(ast);
@@ -1238,7 +1243,8 @@ export class PlanCompiler {
 			sql,
 			parameters: this.state.parameters,
 			ast,
-			targetRecords: plan.existsWrap ? [] : this.emittedTargetRecords,
+			targetRecords:
+				plan.existsWrap || plan.countWrap ? [] : this.emittedTargetRecords,
 			...(this.cursorSlots !== undefined && { cursorSlots: this.cursorSlots }),
 			...(this.pageSource !== undefined && { pageSource: this.pageSource }),
 		};
@@ -3993,6 +3999,35 @@ export class PlanCompiler {
 	 * 2. Wrapping in SubLink with EXISTS_SUBLINK
 	 * 3. Creating outer SELECT with EXISTS result aliased as "exists"
 	 */
+	/**
+	 * `SELECT count(*) AS "_count" FROM (<inner>) AS "_count_subq"`. The inner
+	 * statement is kept whole: its target list decides the count under DISTINCT,
+	 * GROUP BY, a root aggregate or a set-returning function.
+	 */
+	private wrapSelectInCount(innerAst: Node): Node {
+		if (!(innerAst as SelectStmtNode).SelectStmt) {
+			throw new Error('countWrap requires a SelectStmt');
+		}
+		return selectStmt({
+			targetList: [
+				{
+					ResTarget: {
+						val: countStar(),
+						name: '_count',
+					},
+				},
+			],
+			from: [
+				{
+					RangeSubselect: {
+						subquery: innerAst,
+						alias: { aliasname: '_count_subq' },
+					},
+				},
+			],
+		});
+	}
+
 	private wrapSelectInExists(innerAst: Node): Node {
 		// Get the inner SelectStmt and modify its targetList to just `1`
 		const innerSelectNode = innerAst as SelectStmtNode;
