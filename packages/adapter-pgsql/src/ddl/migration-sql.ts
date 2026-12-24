@@ -991,14 +991,15 @@ function groupByPhase(changes: readonly SchemaChange[]): SchemaChange[][] {
 		enumTransitions(changes).length === 0
 	) {
 		const creations = getPhase('create_extension');
-		// A changed sequence can belong to a removed extension.
+		// A changed sequence can belong to a removed extension: it changes before the
+		// removal, and DOWN restores it after the extension.
 		[
 			phases[creations],
 			phases[COLUMN_CHANGE_PHASE],
 			phases[UNUSED_OBJECT_PHASE],
 		] = [
-			[...phases[COLUMN_CHANGE_PHASE]!, ...phases[UNUSED_OBJECT_PHASE]!],
-			[],
+			phases[COLUMN_CHANGE_PHASE]!,
+			phases[UNUSED_OBJECT_PHASE]!,
 			phases[creations]!,
 		];
 	}

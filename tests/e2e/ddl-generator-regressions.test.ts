@@ -1846,6 +1846,29 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 					'DROP EXTENSION "citext";',
 				]);
 				expect(await migrate(diff)).toBeUndefined();
+
+				const down = generatePhysicalDownSQL(diff);
+				expect(down).toEqual([
+					'CREATE EXTENSION IF NOT EXISTS "citext";',
+					at(
+						'ALTER SEQUENCE "$S"."numbers" START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 NO CYCLE;',
+					),
+				]);
+				// The script of an extension creates its sequences: citext has none.
+				expect(
+					await migrate(diff, () => [
+						at('SET LOCAL search_path = $S'),
+						down[0]!,
+						at('CREATE SEQUENCE $S.numbers INCREMENT BY 7'),
+						at('ALTER EXTENSION citext ADD SEQUENCE $S.numbers'),
+						down[1]!,
+					]),
+				).toBeUndefined();
+				expect(
+					await rows(
+						"SELECT increment_by::int AS step FROM pg_sequences WHERE schemaname = '$S'",
+					),
+				).toEqual([{ step: 1 }]);
 			});
 
 			it('says to use two migrations when a column change keeps the name taken', async () => {
