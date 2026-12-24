@@ -1041,6 +1041,77 @@ describe('generateSchemaFileWithDiagnostics', () => {
 			]);
 		});
 
+		it('warns table by table about UNIQUE constraints and indexes, then about names', () => {
+			const model = Object.assign(
+				makeCodegenModel([
+					{
+						name: 'accounts',
+						columns: [{ name: 'code', type: 'integer', nullable: true }],
+						foreignKeys: [],
+						indexes: [
+							{ name: 'by_double', columns: [], expressions: ['code * 2'] },
+						],
+					},
+					{
+						name: 'employees',
+						columns: [
+							{ name: 'Area', type: 'integer', nullable: true },
+							{ name: 'code', type: 'integer', nullable: true },
+							{
+								name: 'area_code',
+								type: 'integer',
+								nullable: true,
+								unique: true,
+							},
+						],
+						foreignKeys: [],
+						indexes: [
+							{ name: 'by_sum', columns: [], expressions: ['code + 1'] },
+						],
+					},
+				]),
+				{
+					uniqueConstraints: new Map([
+						[
+							'employees',
+							[
+								{
+									name: 'employees_area_code_key',
+									columns: ['Area', 'code'],
+								},
+								{ name: 'removed', columns: ['code', 'removed_column'] },
+								{
+									name: 'removed_include',
+									columns: ['code', 'area_code'],
+									include: ['removed_column'],
+								},
+								{
+									name: 'kept',
+									columns: ['code', 'area_code'],
+									include: ['Area'],
+								},
+							],
+						],
+					]),
+				},
+			);
+
+			const { code, warnings } = generateSchemaFileWithDiagnostics(model, {
+				dbCasing: 'snake_case',
+			});
+
+			expect(warnings).toEqual([
+				'Expression index "by_double" on table "accounts" cannot be represented in the schema. It may be reported as destructive drift; list it in externalIndexes to keep it.',
+				'UNIQUE constraint "employees_area_code_key" on table "employees" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". Rename it in the database and export again to keep it.',
+				'Expression index "by_sum" on table "employees" cannot be represented in the schema. It may be reported as destructive drift; list it in externalIndexes to keep it.',
+				'dbCasing "snake_case" does not give back these names, so a query cannot read them: column "Area" of table "employees" becomes "area". Export with --db-casing preserve to use them, or leave a table out with --exclude.',
+			]);
+			expect(code).not.toContain('removed');
+			expect(code).toContain(
+				"{ name: 'kept', columns: ['code', 'areaCode'], include: ['Area'] }",
+			);
+		});
+
 		it('returns model warnings through diagnostics and onWarning', () => {
 			const model = Object.assign(
 				schema({

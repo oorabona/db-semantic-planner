@@ -39,6 +39,7 @@ import type {
 	PartitionIR,
 	SequenceIR,
 	TableIR,
+	UniqueConstraintIR,
 } from './model-ir.js';
 import type { OutputDescriptor } from './output-provenance.js';
 import type { PlanReport, RecursivePlanReport } from './planner.js';
@@ -723,6 +724,14 @@ export interface IntrospectionResult extends ModelIR {
 	readonly warnings?: readonly string[];
 	/** Hierarchy patterns detected during introspection (adjacency-list / edge-table) */
 	readonly hierarchies?: readonly HierarchyIR[];
+	/**
+	 * The UNIQUE constraints over several columns that the database has, by table.
+	 * `TableIR.uniqueConstraints` holds declared ones, so it stays absent here.
+	 */
+	readonly uniqueConstraints?: ReadonlyMap<
+		string,
+		readonly UniqueConstraintIR[]
+	>;
 }
 
 /**

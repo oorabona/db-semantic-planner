@@ -2492,8 +2492,8 @@ describe('conditions holding or inside a query-local body resolve through core (
 				withRecent(usersOrm, (s) => s.columns(['id', body.asExpr('v')])),
 			),
 		).toEqual({
-			sql: `${RECENT} SELECT users.id, (SELECT COALESCE(count(*) FILTER (WHERE recent.id > $2), $3) AS n FROM recent WHERE recent.id = users.id) AS v FROM users`,
-			params: [[1, 2], 1, 0],
+			sql: `${RECENT} SELECT users.id, (SELECT COALESCE(count(*) FILTER (WHERE recent.id > $2), 0) AS n FROM recent WHERE recent.id = users.id) AS v FROM users`,
+			params: [[1, 2], 1],
 		});
 	});
 });

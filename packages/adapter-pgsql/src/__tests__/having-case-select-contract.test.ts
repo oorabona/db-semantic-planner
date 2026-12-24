@@ -1744,8 +1744,8 @@ describe('#891 slice 5c: every HAVING, CASE WHEN and FILTER root through core', 
 				o.nql`posts | select coalesce(case when score = 1 then 1 else 0 end, 0) as c`.dump(),
 			),
 		).toEqual({
-			sql: 'SELECT COALESCE(CASE WHEN posts.score = $1 THEN $2 ELSE $3 END, $4) AS c FROM posts',
-			params: [1, 1, 0, 0],
+			sql: 'SELECT COALESCE(CASE WHEN posts.score = $1 THEN 1 ELSE 0 END, 0) AS c FROM posts',
+			params: [1],
 		});
 	});
 

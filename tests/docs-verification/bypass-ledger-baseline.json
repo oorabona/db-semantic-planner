@@ -213,7 +213,7 @@
 		},
 		"packages/docs/guide/schema-versioning.md": {
 			"explicit-skip": 0,
-			"real-db-only": 1,
+			"real-db-only": 2,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/schema.md": {

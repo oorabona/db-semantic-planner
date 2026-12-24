@@ -436,6 +436,7 @@ declared column of that type:
 |---|---|---|
 | `bigint` | `bigint` | `count()`, `sum()` over an `integer` column |
 | `numeric` | string, the exact text | `avg()` over an `integer` column, `sum()` over a `bigint` column |
+| `bigint[]`, `numeric[]` | an array of these values | `array_agg()` over a `bigint` column: `[1n, 2n]` |
 | another type | what the driver returns | `max()` over an `integer` column: a `number` |
 
 `JSON.stringify()` refuses a `bigint`. To get another type for one output, write the aggregate in `.columns()` and set
