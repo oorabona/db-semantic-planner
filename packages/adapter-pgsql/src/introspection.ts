@@ -30,7 +30,11 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
-import type { HierarchyIR, PartitionIR } from '@dbsp/types/internal';
+import type {
+	HierarchyIR,
+	PartitionIR,
+	TableCatalogIR,
+} from '@dbsp/types/internal';
 import { buildRelationKeyFields } from '@dbsp/types/internal';
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { DEFAULT_PK_COLUMN } from './assert-field.js';
@@ -462,8 +466,13 @@ export async function readPgIndexInventory(
 
 interface RawPartition {
 	table_name: string;
-	strategy: string;
-	columns: string[];
+	/** Null for a table that is not partitioned. */
+	strategy: string | null;
+	columns: string[] | null;
+	partitioned?: boolean;
+	ancestor_schemas?: string[];
+	ancestor_names?: string[];
+	extension?: string | null;
 }
 
 /**
@@ -914,19 +923,36 @@ async function queryAllCatalogs(
 				[schema],
 			),
 		() =>
-			// 9. Partition configurations
+			// 9. Partition configuration, partition ancestors and owning extension of
+			// every table. `columns` is null when no partition key is a plain column.
 			pool.query<RawPartition>(
 				`SELECT
 			   c.relname AS table_name,
 			   p.partstrat AS strategy,
-			   array_agg(a.attname::text ORDER BY pk.n) AS columns
-			 FROM pg_partitioned_table p
-			 JOIN pg_class c ON c.oid = p.partrelid
+			   (SELECT array_agg(a.attname::pg_catalog.text ORDER BY pk.n)
+			      FROM unnest(p.partattrs) WITH ORDINALITY AS pk(attnum, n)
+			      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = pk.attnum) AS columns,
+			   c.relkind = 'p' AS partitioned,
+			   ancestor.schemas AS ancestor_schemas,
+			   ancestor.names AS ancestor_names,
+			   (SELECT e.extname::pg_catalog.text
+			      FROM pg_depend d
+			      JOIN pg_extension e ON e.oid = d.refobjid
+			     WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.objsubid = 0
+			       AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e') AS extension
+			 FROM pg_class c
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
-			 JOIN LATERAL unnest(p.partattrs) WITH ORDINALITY AS pk(attnum, n) ON true
-			 JOIN pg_attribute a ON a.attrelid = p.partrelid AND a.attnum = pk.attnum
+			 LEFT JOIN pg_partitioned_table p ON p.partrelid = c.oid
+			 CROSS JOIN LATERAL (
+			   SELECT coalesce(array_agg(an.nspname::pg_catalog.text ORDER BY t.n), '{}') AS schemas,
+			          coalesce(array_agg(ac.relname::pg_catalog.text ORDER BY t.n), '{}') AS names
+			     FROM pg_catalog.pg_partition_ancestors(c.oid) WITH ORDINALITY AS t(relid, n)
+			     JOIN pg_class ac ON ac.oid = t.relid
+			     JOIN pg_namespace an ON an.oid = ac.relnamespace
+			    WHERE t.relid <> c.oid
+			 ) ancestor
 			 WHERE n.nspname = $1
-			 GROUP BY c.relname, p.partstrat`,
+			   AND c.relkind IN ('r', 'p', 'v', 'f')`,
 				[schema],
 			),
 		() =>
@@ -935,7 +961,8 @@ async function queryAllCatalogs(
 				`SELECT e.extname AS name, n.nspname AS schema
 			 FROM pg_catalog.pg_extension e
 			 JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
-			 WHERE e.extname != 'plpgsql'`,
+			 WHERE e.extname != 'plpgsql'
+			 ORDER BY e.extname`,
 			),
 		() =>
 			// 11. Sequences not backed by SERIAL or IDENTITY columns
@@ -1174,6 +1201,7 @@ function buildPartitionMap(rows: RawPartition[]): Map<string, PartitionIR> {
 	};
 	const result = new Map<string, PartitionIR>();
 	for (const row of rows) {
+		if (row.strategy === null || row.columns === null) continue;
 		const strategy = strategyMap[row.strategy];
 		if (!strategy) continue; // Unknown strategy — skip
 		const columns: string[] = Array.isArray(row.columns)
@@ -1183,6 +1211,27 @@ function buildPartitionMap(rows: RawPartition[]): Map<string, PartitionIR> {
 					.split(',')
 					.filter(Boolean);
 		result.set(row.table_name, { strategy, columns });
+	}
+	return result;
+}
+
+function buildTableCatalogMap(
+	rows: readonly RawPartition[],
+	schema: string,
+): Map<string, TableCatalogIR> {
+	const result = new Map<string, TableCatalogIR>();
+	for (const row of rows) {
+		const { ancestor_schemas: schemas, ancestor_names: names } = row;
+		if (row.partitioned === undefined || !schemas || !names) continue;
+		result.set(row.table_name, {
+			schema,
+			partitioned: row.partitioned,
+			ancestors: names.map((name, index) => ({
+				schema: schemas[index]!,
+				name,
+			})),
+			...(row.extension ? { extension: row.extension } : {}),
+		});
 	}
 	return result;
 }
@@ -1622,6 +1671,7 @@ interface TableIRContext {
 	tableComments: Map<string, string>;
 	columnComments: Map<string, string>;
 	tablePartitions: Map<string, PartitionIR>;
+	tableCatalogs: Map<string, TableCatalogIR>;
 	tableRlsEnabled: Map<string, boolean>;
 	tablePolicies: Map<string, PolicyIR[]>;
 	tableLogicalIdentities: Map<string, LogicalIdentity>;
@@ -1794,6 +1844,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 	const checks = ctx.tableChecks.get(tableName);
 	const tableComment = ctx.tableComments.get(tableName);
 	const partitionConfig = ctx.tablePartitions.get(tableName);
+	const catalog = ctx.tableCatalogs.get(tableName);
 	const rlsEnabled = ctx.tableRlsEnabled.get(tableName) ?? false;
 	const policies = ctx.tablePolicies.get(tableName);
 	const tableLogicalIdentity = ctx.tableLogicalIdentities.get(tableName);
@@ -1810,6 +1861,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		...(checks && checks.length > 0 ? { checkConstraints: checks } : {}),
 		...(tableComment ? { comment: tableComment } : {}),
 		...(partitionConfig ? { partition: partitionConfig } : {}),
+		...(catalog ? { catalog } : {}),
 		...(rlsEnabled ? { rlsEnabled: true } : {}),
 		...(policies && policies.length > 0 ? { policies } : {}),
 	};
@@ -2089,6 +2141,7 @@ async function readIntrospectionCatalog(
 	const logicalIdentities = await queryLogicalIdentityCatalog(pool, schema);
 
 	const tablePartitions = buildPartitionMap(raw.partitions);
+	const tableCatalogs = buildTableCatalogMap(raw.partitions, schema);
 	const tableChecks = buildCheckMap(raw.checks);
 	const tableIndexes = buildIndexMap(raw.indexes);
 	const uniqueColumns = buildUniqueColumnMap(raw.uniqueColumns);
@@ -2136,6 +2189,7 @@ async function readIntrospectionCatalog(
 			tableComments,
 			columnComments,
 			tablePartitions,
+			tableCatalogs,
 			tableRlsEnabled,
 			tablePolicies,
 			tableLogicalIdentities,

@@ -57,9 +57,11 @@ import {
 	type CompareSchemataOptions,
 	collectExpressionSurfaces,
 	compareSchemata,
+	type EnumColumnTransition,
 	ExpressionCanonicalizationUnavailableError,
 	managedSchemaDiff,
 	misplacedExtensionDetails,
+	needsDataMigration,
 	type PartialIndexNameOccupant,
 	partialIndexAdditionNames,
 	type SchemaChange,
@@ -1004,6 +1006,7 @@ async function compareLiveSchema(
 		}
 		throw error;
 	}
+	diff = withDeclaredTransitionDefaults(diff, desiredModel);
 	assertNoRejectedIndexPredicates(
 		canonicalModels.indexPredicateOutcomes ?? [],
 		diff,
@@ -1597,6 +1600,39 @@ function assertNoExpressionKeyedIndexPredicateExclusionWithCreate(
 	);
 }
 
+/**
+ * A canonical default is written for the live column type. A column that leaves
+ * an enum takes its declared default instead, or it would still use the enum.
+ */
+function withDeclaredTransitionDefaults(
+	diff: SchemaDiff,
+	declared: ModelIR,
+): SchemaDiff {
+	return {
+		...diff,
+		changes: diff.changes.map((change) => {
+			const transitions = change.meta?.columnTransitions as
+				| readonly EnumColumnTransition[]
+				| undefined;
+			if (change.kind !== 'drop_enum' || !transitions?.length) return change;
+			return {
+				...change,
+				meta: {
+					...change.meta,
+					columnTransitions: transitions.map((transition) => ({
+						...transition,
+						column:
+							declared.tables
+								.get(transition.table)
+								?.columns.find(({ name }) => name === transition.column.name) ??
+							transition.column,
+					})),
+				},
+			};
+		}),
+	};
+}
+
 function assertNoRawIndexPredicateFallbackWithCreate(
 	diff: SchemaDiff,
 	options: ComparePgDatabaseSchemaOptions | undefined,
@@ -1625,16 +1661,25 @@ function hasEmittedPredicateBearingCreateIndex(
 				// They emit no index, and rendering a PERIOD one is refused.
 				change.kind !== 'alter_foreign_key' &&
 				change.kind !== 'add_foreign_key' &&
+				!needsDataMigration(change) &&
 				change.meta?.protectedIndexRemoval !== true &&
 				change.meta?.unsafePartitionIndexCreation !== true &&
 				change.meta?.lookupDependentColumnRemoval === undefined &&
 				change.meta?.lookupReplacementNameConflict !== true,
 		),
 	};
-	return [
-		...generateMigrationSQL(inspected, migrationOptions),
-		...generateDownSQL(inspected, migrationOptions),
-	].some((statement) =>
+	const render = (changes: readonly SchemaChange[]) => [
+		...generateMigrationSQL({ ...inspected, changes }, migrationOptions),
+		...generateDownSQL({ ...inspected, changes }, migrationOptions),
+	];
+	// The whole diff keeps its rendering refusals. Only index changes are read:
+	// another statement can carry the same words inside a name.
+	render(inspected.changes);
+	return render(
+		inspected.changes.filter(
+			({ kind }) => kind === 'create_index' || kind === 'drop_index',
+		),
+	).some((statement) =>
 		/\bCREATE\s+(?:UNIQUE\s+)?INDEX\b[\s\S]*\bWHERE\b/iu.test(statement),
 	);
 }

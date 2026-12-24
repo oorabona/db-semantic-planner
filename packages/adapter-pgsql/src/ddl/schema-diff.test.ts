@@ -4265,12 +4265,9 @@ describe('CHECK constraints', () => {
 // ENUM Types
 // ============================================================================
 
-function makeModelWithEnums(
-	tables: TableIR[],
-	enums: Map<string, { name: string; schema?: string; values: string[] }>,
-) {
+function makeModelWithEnums(tables: TableIR[], enums: Map<string, EnumIR>) {
 	const tableMap = new Map(tables.map((t) => [t.name, t]));
-	return new ModelIRImpl(tableMap, new Map(), enums as Map<string, EnumIR>);
+	return new ModelIRImpl(tableMap, new Map(), enums);
 }
 
 describe('ENUM types', () => {
@@ -4334,7 +4331,7 @@ describe('ENUM types', () => {
 				details: 'Drop enum "status"',
 				meta: {
 					enum: { name: 'status', values: ['active'] },
-					referencingColumns: [{ table: 'users', column: 'status' }],
+					columnTransitions: [],
 				},
 			},
 			{
@@ -4382,9 +4379,7 @@ describe('ENUM types', () => {
 				details: 'Drop enum "status"',
 				meta: {
 					enum: { name: 'status', schema: 'tenant_1', values: ['active'] },
-					referencingColumns: [
-						{ table: 'users', column: 'history', isArray: true },
-					],
+					columnTransitions: [],
 				},
 			},
 			{
@@ -4414,17 +4409,27 @@ describe('ENUM types', () => {
 		expect(changeKinds(diff.changes)).toEqual(['alter_enum_add_value']);
 	});
 
-	it('should flag removed enum value as destructive', () => {
-		const schema = makeModelWithEnums(
-			[],
-			new Map([['status', { name: 'status', values: ['active'] }]]),
+	it('reports the removed values of an enum in one change', () => {
+		const live: EnumIR = {
+			name: 'status',
+			values: ['active', 'inactive', 'banned'],
+		};
+		const diff = compareSchemata(
+			makeModelWithEnums(
+				[],
+				new Map([['status', { name: 'status', values: ['active'] }]]),
+			),
+			makeModelWithEnums([], new Map([['status', live]])),
 		);
-		const db = makeModelWithEnums(
-			[],
-			new Map([['status', { name: 'status', values: ['active', 'inactive'] }]]),
-		);
-		const diff = compareSchemata(schema, db);
-		expect(diff.changes.some((c) => c.destructive)).toBe(true);
+		expect(diff.changes).toEqual([
+			{
+				kind: 'enum_value_removal',
+				table: '',
+				destructive: true,
+				details: `Cannot remove 'inactive', 'banned' from enum "status": PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
+				meta: { enum: live, removedValues: ['inactive', 'banned'] },
+			},
+		]);
 	});
 
 	it('should detect no changes for identical enums', () => {
@@ -5278,103 +5283,180 @@ describe('Partitioning', () => {
 		};
 	}
 
+	const range: PartitionIR = { strategy: 'RANGE', columns: ['created_at'] };
+
 	it('should not flag identical partition config', () => {
-		const partition: PartitionIR = {
-			strategy: 'RANGE',
-			columns: ['created_at'],
-		};
-		const schema = makeModel([makePartitionedTable('events', partition)]);
-		const db = makeModel([makePartitionedTable('events', partition)]);
-		const diff = compareSchemata(schema, db);
-		const partitionChanges = diff.changes.filter(
-			(c) => c.meta?.isPartitionChange === true,
-		);
-		expect(partitionChanges).toHaveLength(0);
+		expect(
+			compareSchemata(
+				makeModel([makePartitionedTable('events', range)]),
+				makeModel([makePartitionedTable('events', { ...range })]),
+			).changes,
+		).toEqual([]);
 	});
 
-	it('should flag strategy change as destructive', () => {
-		const schema = makeModel([
-			makePartitionedTable('events', {
-				strategy: 'RANGE',
-				columns: ['created_at'],
-			}),
-		]);
-		const db = makeModel([
-			makePartitionedTable('events', {
-				strategy: 'LIST',
-				columns: ['created_at'],
-			}),
-		]);
-		const diff = compareSchemata(schema, db);
-		const partitionChange = diff.changes.find(
-			(c) => c.meta?.isPartitionChange === true,
-		);
-		expect(partitionChange).toBeDefined();
-		expect(partitionChange?.kind).toBe('drop_table');
-		expect(partitionChange?.destructive).toBe(true);
-		expect(partitionChange?.details).toContain('LIST');
-		expect(partitionChange?.details).toContain('RANGE');
-	});
+	it.each<[string, PartitionIR | undefined, PartitionIR | undefined, string]>([
+		[
+			'a changed strategy',
+			{ strategy: 'LIST', columns: ['created_at'] },
+			range,
+			'from LIST (created_at) to RANGE (created_at)',
+		],
+		[
+			'changed columns',
+			range,
+			{ strategy: 'RANGE', columns: ['updated_at', 'id'] },
+			'from RANGE (created_at) to RANGE (updated_at, id)',
+		],
+		[
+			'an added partitioning',
+			undefined,
+			range,
+			'from none to RANGE (created_at)',
+		],
+		[
+			'a removed partitioning',
+			{ strategy: 'HASH', columns: ['id'] },
+			undefined,
+			'from HASH (id) to none',
+		],
+	])(
+		'reports %s as a change that needs a data migration',
+		(_name, from, to, words) => {
+			expect(
+				compareSchemata(
+					makeModel([makePartitionedTable('events', to)]),
+					makeModel([makePartitionedTable('events', from)]),
+				).changes,
+			).toEqual([
+				{
+					kind: 'partition_change',
+					table: 'events',
+					destructive: true,
+					details: `Cannot change the partitioning of "events" ${words}: PostgreSQL cannot do it in place, and the rows would have to be copied to a new table`,
+					meta: { from, to },
+				},
+			]);
+		},
+	);
 
-	it('should flag column change as destructive', () => {
-		const schema = makeModel([
-			makePartitionedTable('events', {
-				strategy: 'RANGE',
-				columns: ['updated_at'],
-			}),
-		]);
-		const db = makeModel([
-			makePartitionedTable('events', {
-				strategy: 'RANGE',
-				columns: ['created_at'],
-			}),
-		]);
-		const diff = compareSchemata(schema, db);
-		const partitionChange = diff.changes.find(
-			(c) => c.meta?.isPartitionChange === true,
-		);
-		expect(partitionChange).toBeDefined();
-		expect(partitionChange?.destructive).toBe(true);
-	});
+	describe('undeclared partitions', () => {
+		const at = (schema: string, name: string) => ({ schema, name });
+		const live = (
+			name: string,
+			ancestors: readonly { schema: string; name: string }[],
+			partition?: PartitionIR,
+		): TableIR => ({
+			...makePartitionedTable(name, partition),
+			catalog: {
+				schema: 'app',
+				partitioned: partition !== undefined,
+				ancestors,
+			},
+		});
+		const events = live('events', [], range);
+		const left = (
+			name: string,
+			ancestor: { schema: string; name: string },
+		) => ({
+			kind: 'undeclared_partition',
+			table: name,
+			destructive: false,
+			details: `Leave undeclared table "${name}" in place: it is a partition of "${ancestor.schema}"."${ancestor.name}", which this diff does not remove`,
+			meta: { ancestor },
+		});
+		const dropped = (table: TableIR) => ({
+			kind: 'drop_table',
+			table: table.name,
+			destructive: true,
+			details: `Drop table "${table.name}"`,
+			meta: { catalog: table.catalog },
+		});
+		const child = live('events_2024', [at('app', 'events')]);
 
-	it('should flag adding partition to existing non-partitioned table as destructive', () => {
-		const schema = makeModel([
-			makePartitionedTable('events', {
-				strategy: 'RANGE',
-				columns: ['created_at'],
-			}),
-		]);
-		const db = makeModel([makePartitionedTable('events')]);
-		const diff = compareSchemata(schema, db);
-		const partitionChange = diff.changes.find(
-			(c) => c.meta?.isPartitionChange === true,
-		);
-		expect(partitionChange).toBeDefined();
-		expect(partitionChange?.kind).toBe('drop_table');
-		expect(partitionChange?.destructive).toBe(true);
-		expect(partitionChange?.details).toContain(
-			'Cannot add partition to existing table',
-		);
-	});
+		it('leaves a partition whose parent is declared', () => {
+			expect(
+				compareSchemata(
+					makeModel([makePartitionedTable('events', range)]),
+					makeModel([events, child]),
+				).changes,
+			).toEqual([left('events_2024', at('app', 'events'))]);
+		});
 
-	it('should flag removing partition as destructive', () => {
-		const schema = makeModel([makePartitionedTable('events')]);
-		const db = makeModel([
-			makePartitionedTable('events', {
-				strategy: 'HASH',
-				columns: ['id'],
-			}),
-		]);
-		const diff = compareSchemata(schema, db);
-		const partitionChange = diff.changes.find(
-			(c) => c.meta?.isPartitionChange === true,
-		);
-		expect(partitionChange).toBeDefined();
-		expect(partitionChange?.kind).toBe('drop_table');
-		expect(partitionChange?.destructive).toBe(true);
-		expect(partitionChange?.details).toContain(
-			'Cannot remove partition from existing table',
-		);
+		it('leaves every level under a declared root', () => {
+			const middle = live('events_eu', [at('app', 'events')], range);
+			const leaf = live('events_eu_1', [
+				at('app', 'events_eu'),
+				at('app', 'events'),
+			]);
+			expect(
+				compareSchemata(
+					makeModel([makePartitionedTable('events', range)]),
+					makeModel([events, middle, leaf]),
+				).changes,
+			).toEqual([
+				left('events_eu', at('app', 'events')),
+				left('events_eu_1', at('app', 'events')),
+			]);
+		});
+
+		it('leaves a partition below another schema, even under the name of a removed table', () => {
+			const homonym = live('archive', []);
+			const leaf = live('events_1', [at('other', 'archive')]);
+			expect(
+				compareSchemata(makeModel([]), makeModel([homonym, leaf])).changes,
+			).toEqual([dropped(homonym), left('events_1', at('other', 'archive'))]);
+		});
+
+		it('leaves a partition whose parent the comparison does not see', () => {
+			expect(
+				compareSchemata(makeModel([]), makeModel([child])).changes,
+			).toEqual([left('events_2024', at('app', 'events'))]);
+		});
+
+		it('leaves a partition of an external table', () => {
+			expect(
+				compareSchemata(makeModel([], ['events']), makeModel([events, child]))
+					.changes,
+			).toEqual([left('events_2024', at('app', 'events'))]);
+		});
+
+		it('leaves a partition whose parent is being re-addressed', () => {
+			const renamed: TableIR = {
+				...makePartitionedTable('occurrences', range),
+				readdress: { from: { name: 'events' }, to: { name: 'occurrences' } },
+			};
+			const diff = compareSchemata(
+				makeModel([renamed]),
+				makeModel([events, child]),
+			);
+			expect(diff.changes.map(({ kind, table }) => ({ kind, table }))).toEqual([
+				{ kind: 'readdress_table', table: 'occurrences' },
+				{ kind: 'undeclared_partition', table: 'events_2024' },
+			]);
+			const renameAlone = compareSchemata(
+				makeModel([renamed]),
+				makeModel([events]),
+			);
+			expect(renameAlone.changes).toHaveLength(1);
+			for (const [render, expected] of [
+				[generateMigrationSQL, []],
+				[
+					generateDownSQL,
+					[
+						'-- WARNING: Cannot reverse readdress_table "occurrences" without a new declared re-addressing',
+					],
+				],
+			] as const) {
+				expect(render(diff)).toEqual(expected);
+				expect(render(renameAlone)).toEqual(expected);
+			}
+		});
+
+		it('removes a tree none of whose tables is declared', () => {
+			expect(
+				compareSchemata(makeModel([]), makeModel([events, child])).changes,
+			).toEqual([dropped(events), dropped(child)]);
+		});
 	});
 });
 

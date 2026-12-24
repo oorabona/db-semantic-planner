@@ -31,6 +31,7 @@ export {
 	formatPgIndexRemovalPrecondition,
 	generateDownSQL,
 	generateMigrationSQL,
+	getPhase,
 	type MigrationSQLOptions,
 } from './ddl/migration-sql.js';
 export {
@@ -38,6 +39,7 @@ export {
 	collectReferencedKeyRemovalConflicts,
 	compareSchemata,
 	managedSchemaDiff,
+	needsDataMigration,
 } from './ddl/schema-diff.js';
 export {
 	assertPgExportedForeignKeyNames,

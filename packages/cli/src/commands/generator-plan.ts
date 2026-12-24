@@ -31,8 +31,10 @@ import {
 	createPgDeclaredAdoptionStep,
 	formatPgIndexRemovalPrecondition,
 	generateMigrationSQL as generateMigrationSQLForPhysicalDiff,
+	getPhase,
 	managedSchemaDiff,
 	modelForDeclaredAdoption,
+	needsDataMigration,
 	pgDeclaredAdoptionDeclaration,
 } from '@dbsp/adapter-pgsql/internal';
 import type { InProcessProvenPlan } from '@dbsp/core/internal';
@@ -354,74 +356,21 @@ function changeTargetsDeclaredTable(
 	]).has(change.kind);
 }
 
-/** Keep generator persistence in the same phase order as PostgreSQL migration SQL. */
-function getGeneratorPhase(
-	kind: SchemaDiff['changes'][number]['kind'],
-): number {
-	switch (kind) {
-		case 'drop_foreign_key':
-		case 'drop_check_constraint':
-			return 0;
-		case 'drop_index':
-			return 1;
-		case 'drop_column':
-			return 2;
-		case 'drop_primary_key':
-			return 3;
-		case 'drop_table':
-		case 'drop_enum':
-		case 'drop_extension':
-		case 'drop_sequence':
-			return 4;
-		case 'create_enum':
-		case 'create_extension':
-		case 'create_sequence':
-			return 5;
-		case 'create_table':
-		case 'readdress_table':
-			return 6;
-		case 'add_column':
-			return 7;
-		case 'alter_sequence':
-		case 'alter_column_type':
-		case 'alter_column_nullable':
-		case 'alter_column_default':
-		case 'alter_column_collation':
-		case 'alter_column_identity':
-		case 'alter_column_auto_increment':
-			return 8;
-		case 'alter_column_unique':
-		case 'add_primary_key':
-		case 'add_unique_constraint':
-			return 9;
-		case 'create_index':
-			return 10;
-		case 'add_foreign_key':
-			return 11;
-		case 'alter_foreign_key':
-			return 12;
-		case 'add_check_constraint':
-			return 13;
-		case 'alter_enum_add_value':
-			return 14;
-		case 'add_comment':
-		case 'drop_comment':
-			return 15;
-		case 'validate_constraint':
-			return 16;
-		case 'foreign_key_not_enforced':
-		case 'foreign_key_name_mismatch':
-		case 'undeclared_temporal_foreign_key':
-		case 'extension_schema_mismatch':
-		case 'unique_constraint_mismatch':
-			return 16;
-		case 'enable_rls':
-		case 'disable_rls':
-			return 17;
-		case 'create_policy':
-		case 'drop_policy':
-			return 18;
-	}
+/**
+ * Managed steps run in phase order, except for a removed enum. When its own step
+ * converts columns, it goes just before the column changes. Otherwise it goes
+ * before the creations, which can take its name.
+ */
+function stepOrder(change: SchemaDiff['changes'][number]): number {
+	if (change.meta?.lookupReplacement !== undefined)
+		return getPhase('create_index') + 0.5;
+	if (change.kind !== 'drop_enum') return getPhase(change.kind);
+	const conversions = change.meta?.columnTransitions as
+		| readonly unknown[]
+		| undefined;
+	return (
+		getPhase(conversions?.length ? 'alter_column_type' : 'create_enum') - 0.5
+	);
 }
 
 function requiredAdoptionIdentity(
@@ -623,7 +572,13 @@ export async function runGeneratorPlan(input: {
 				ignoreUnmanagedExtensions: true,
 			},
 		);
-		const diff = managedSchemaDiff(compared);
+		// An undeclared partition of a table that stays is reported, never changed.
+		const diff = managedSchemaDiff({
+			...compared,
+			changes: compared.changes.filter(
+				({ kind }) => kind !== 'undeclared_partition',
+			),
+		});
 		const declaredLifecycleWork = [...loaded.model.tables.values()].some(
 			(table) =>
 				table.adopt === true ||
@@ -744,14 +699,16 @@ export async function runGeneratorPlan(input: {
 				return refuseAdoptionCombination(operation);
 			}
 		}
-		// A diagnostic state refuses the plan with its details. A table under a reviewed replacement never
-		// carries a constraint one here: a diagnosed constraint is declared, and its replacement was refused at planning.
+		// A change only a data migration can make refuses the plan with its details, and
+		// so does a diagnostic state. A table under a reviewed replacement never carries
+		// one here: a diagnosed constraint is declared, and its replacement was refused at planning.
 		const blocking = executableDiff.changes.find(
 			(change) =>
 				change.kind === 'foreign_key_not_enforced' ||
 				change.kind === 'foreign_key_name_mismatch' ||
 				change.kind === 'extension_schema_mismatch' ||
-				change.kind === 'unique_constraint_mismatch',
+				change.kind === 'unique_constraint_mismatch' ||
+				needsDataMigration(change),
 		);
 		if (blocking)
 			throw new Error(`generator planning refuses ${blocking.details}`);
@@ -817,12 +774,8 @@ export async function runGeneratorPlan(input: {
 			automaticByTable.set(change.table, indexes);
 			return false;
 		});
-		const phase = (change: SchemaDiff['changes'][number]) =>
-			change.meta?.lookupReplacement === undefined
-				? getGeneratorPhase(change.kind)
-				: getGeneratorPhase('create_index') + 0.5;
 		const phaseOrderedChanges = [...standaloneChanges].sort(
-			(left, right) => phase(left) - phase(right),
+			(left, right) => stepOrder(left) - stepOrder(right),
 		);
 		const referencedKeyConflicts =
 			collectReferencedKeyRemovalConflicts(phaseOrderedChanges);
@@ -855,7 +808,7 @@ export async function runGeneratorPlan(input: {
 								includeDestructive: true,
 								schemaName: schema,
 								fkAutoIndex: physical.fkAutoIndex,
-								separateIndexReplacementSteps: true,
+								managedStep: true,
 							},
 						),
 			...(change.kind === 'readdress_table' && change.meta?.readdress

@@ -153,6 +153,7 @@ const internalNames = [
 	'CursorRead',
 	'CursorReadSlot',
 	'NqlBindingProducer',
+	'TableCatalogIR',
 	...cursorReadExports,
 	'convertDeclaredNumericReadValue',
 	...namingRuntime,

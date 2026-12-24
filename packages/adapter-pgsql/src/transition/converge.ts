@@ -53,6 +53,7 @@ import {
 import {
 	isLocalReference,
 	type LiveForeignKeyState,
+	needsDataMigration,
 	PgNamedForeignKeyPlanRefusal,
 	type SchemaDiffMatches,
 } from '../ddl/schema-diff.js';
@@ -3139,7 +3140,8 @@ export async function convergePgPhysical(
 				change.kind === 'foreign_key_not_enforced' ||
 				change.kind === 'foreign_key_name_mismatch' ||
 				change.kind === 'extension_schema_mismatch' ||
-				change.kind === 'unique_constraint_mismatch';
+				change.kind === 'unique_constraint_mismatch' ||
+				needsDataMigration(change);
 			const liveName = (change: SchemaChange) =>
 				String(
 					change.meta?.liveName ??
@@ -3629,7 +3631,7 @@ export async function convergePgPhysical(
 					includeDestructive: change.kind === 'drop_index',
 					schemaName: schema,
 					fkAutoIndex: physical.fkAutoIndex,
-					separateIndexReplacementSteps: true,
+					managedStep: true,
 				},
 			);
 			const step = createPgGeneratedManagedStep({

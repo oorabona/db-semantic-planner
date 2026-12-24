@@ -227,7 +227,7 @@ describe('createPgPhysicalModel', () => {
 			},
 		]);
 		expect(generateMigrationSQL(diff)).toEqual([
-			'DROP EXTENSION IF EXISTS "hstore" CASCADE;',
+			'DROP EXTENSION "hstore";',
 			'CREATE EXTENSION IF NOT EXISTS "plpgsql_check" WITH SCHEMA "public";',
 		]);
 		expect(
@@ -238,7 +238,7 @@ describe('createPgPhysicalModel', () => {
 					{ ignoreUnmanagedExtensions: false },
 				),
 			),
-		).toEqual(['DROP EXTENSION IF EXISTS "plpgsql_check" CASCADE;']);
+		).toEqual(['DROP EXTENSION "plpgsql_check";']);
 	});
 
 	it('ignores declared plpgsql while adding other managed extensions', () => {
@@ -1200,7 +1200,7 @@ describe('foreign key attributes of a hand-built model', () => {
 				model: model(extend([...withKey({}).model.tables.values()])),
 			});
 			expect(() => compareSchemata(desired, live)).toThrow(
-				`Named foreign key plan cannot remove ${object} with CASCADE`,
+				`Named foreign key plan cannot remove ${object}`,
 			);
 		},
 	);

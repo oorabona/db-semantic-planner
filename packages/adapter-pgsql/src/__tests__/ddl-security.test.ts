@@ -908,7 +908,7 @@ describe('SEC-005-migration: extension name injection via migration path (change
 
 	it('allows legitimate extension name in drop_extension (UP): pgcrypto', () => {
 		const sql = generateMigrationSQL(makeDropExtensionDiff('pgcrypto'), {});
-		expect(sql).toContain('DROP EXTENSION IF EXISTS "pgcrypto" CASCADE;');
+		expect(sql).toContain('DROP EXTENSION "pgcrypto";');
 	});
 
 	// -- DOWN: create_extension (reversal = DROP) ----------------------------
@@ -923,7 +923,7 @@ describe('SEC-005-migration: extension name injection via migration path (change
 
 	it('allows legitimate extension name in create_extension DOWN: uuid-ossp', () => {
 		const sql = generateDownSQL(makeCreateExtensionDiff('uuid-ossp'));
-		expect(sql).toContain('DROP EXTENSION IF EXISTS "uuid-ossp" CASCADE;');
+		expect(sql).toContain('DROP EXTENSION IF EXISTS "uuid-ossp";');
 	});
 
 	// -- DOWN: drop_extension (reversal = CREATE) ----------------------------

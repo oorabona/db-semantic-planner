@@ -132,7 +132,7 @@ describe('PostgreSQL generated managed-step manifest', () => {
 		expect(generateMigrationSQL(diff, { includeDestructive: true })).toEqual(
 			expect.arrayContaining([
 				'ALTER TABLE "public"."widgets" DROP CONSTRAINT IF EXISTS "widgets_catalog_unique";',
-				'ALTER TABLE "public"."widgets" DROP CONSTRAINT IF EXISTS "widgets_catalog_pkey" CASCADE;',
+				'ALTER TABLE "public"."widgets" DROP CONSTRAINT IF EXISTS "widgets_catalog_pkey";',
 				'ALTER TABLE "public"."children" DROP CONSTRAINT IF EXISTS "children_catalog_fk";',
 			]),
 		);

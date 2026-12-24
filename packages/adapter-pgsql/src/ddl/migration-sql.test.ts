@@ -23,6 +23,7 @@ import type {
 } from '@dbsp/types';
 import type { PartitionIR } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
+import { guardedDrop } from '../__tests__/helpers/guarded-drop.js';
 import {
 	createPgPhysicalModel,
 	type PgPhysicalModel,
@@ -42,6 +43,7 @@ import {
 } from './public-api.js';
 import {
 	compareSchemata,
+	DataMigrationRequiredError,
 	ReferencedKeyRemovalError,
 	type SchemaChange,
 	type SchemaDiff,
@@ -211,19 +213,41 @@ describe('generateMigrationSQL', () => {
 	});
 
 	describe('DROP TABLE', () => {
-		it('should generate DROP TABLE with CASCADE', () => {
-			const sql = generateMigrationSQL(
-				makeDiff([
-					{
-						kind: 'drop_table',
-						table: 'old_table',
-						destructive: true,
-						details: '',
-					},
-				]),
-			);
+		const drop = (
+			table: string,
+			catalog?: TableIR['catalog'],
+		): SchemaChange => ({
+			kind: 'drop_table',
+			table,
+			destructive: true,
+			details: '',
+			...(catalog === undefined ? {} : { meta: { catalog } }),
+		});
+		const ordinary = { schema: 'app', partitioned: false, ancestors: [] };
 
-			expect(sql).toEqual(['DROP TABLE IF EXISTS "old_table" CASCADE;']);
+		it('drops ordinary tables in one plain statement', () => {
+			expect(
+				generateMigrationSQL(
+					makeDiff([drop('old_child', ordinary), drop('old_parent', ordinary)]),
+					{ schemaName: 'app' },
+				),
+			).toEqual(['DROP TABLE "app"."old_child", "app"."old_parent";']);
+		});
+
+		it.each<[string, TableIR['catalog'] | undefined]>([
+			['is not known', undefined],
+			['is partitioned', { ...ordinary, partitioned: true }],
+			[
+				'is a partition',
+				{ ...ordinary, ancestors: [{ schema: 'app', name: 'events' }] },
+			],
+		])('guards every table of the statement when one %s', (_name, catalog) => {
+			expect(
+				generateMigrationSQL(
+					makeDiff([drop('plain', ordinary), drop('other', catalog)]),
+					{ schemaName: 'app' },
+				),
+			).toEqual([guardedDrop(`'"app"."plain"', '"app"."other"'`)]);
 		});
 	});
 
@@ -280,7 +304,7 @@ describe('generateMigrationSQL', () => {
 	});
 
 	describe('DROP COLUMN', () => {
-		it('should generate DROP COLUMN with CASCADE', () => {
+		it('should generate DROP COLUMN', () => {
 			const sql = generateMigrationSQL(
 				makeDiff([
 					{
@@ -293,9 +317,7 @@ describe('generateMigrationSQL', () => {
 				]),
 			);
 
-			expect(sql).toEqual([
-				'ALTER TABLE "users" DROP COLUMN "old_col" CASCADE;',
-			]);
+			expect(sql).toEqual(['ALTER TABLE "users" DROP COLUMN "old_col";']);
 		});
 	});
 
@@ -330,7 +352,7 @@ describe('generateMigrationSQL', () => {
 						column: 'name',
 						destructive: false,
 						details: '',
-						meta: { nullable: false },
+						meta: { nullable: false, oldNullable: true },
 					},
 				]),
 			);
@@ -509,7 +531,7 @@ describe('generateMigrationSQL', () => {
 			);
 
 			expect(sql[0]).toBe(
-				'ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "pk_users" CASCADE;',
+				'ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "pk_users";',
 			);
 		});
 	});
@@ -1613,7 +1635,7 @@ describe('generateDownSQL', () => {
 					details: '',
 					meta: { enum: { name: 'status', values: ['active'] } },
 				},
-				expectedSql: 'DROP TYPE IF EXISTS "status" CASCADE;',
+				expectedSql: 'DROP TYPE IF EXISTS "status";',
 			},
 			{
 				name: 'create_extension DOWN drops an extension',
@@ -1624,7 +1646,7 @@ describe('generateDownSQL', () => {
 					details: '',
 					meta: { extension: 'uuid-ossp', schema: 'public' },
 				},
-				expectedSql: 'DROP EXTENSION IF EXISTS "uuid-ossp" CASCADE;',
+				expectedSql: 'DROP EXTENSION IF EXISTS "uuid-ossp";',
 			},
 			{
 				name: 'create_sequence DOWN drops a sequence',
@@ -1635,7 +1657,7 @@ describe('generateDownSQL', () => {
 					details: '',
 					meta: { sequence: { name: 'order_seq' } },
 				},
-				expectedSql: 'DROP SEQUENCE IF EXISTS "order_seq" CASCADE;',
+				expectedSql: 'DROP SEQUENCE IF EXISTS "order_seq";',
 			},
 			{
 				name: 'enable_rls DOWN disables a security control',
@@ -1809,7 +1831,7 @@ describe('generateDownSQL', () => {
 			);
 
 			expect(sql).toHaveLength(1);
-			expect(sql[0]).toBe('DROP TABLE IF EXISTS "users" CASCADE;');
+			expect(sql[0]).toBe(guardedDrop(`'"users"'`));
 		});
 
 		it('SC-01: create_table → DROP TABLE with schema', () => {
@@ -1831,7 +1853,7 @@ describe('generateDownSQL', () => {
 			);
 
 			expect(sql).toHaveLength(1);
-			expect(sql[0]).toBe('DROP TABLE IF EXISTS "tenant_1"."users" CASCADE;');
+			expect(sql[0]).toBe(guardedDrop(`'"tenant_1"."users"'`));
 		});
 
 		it('SC-02: add_column → DROP COLUMN', () => {
@@ -1854,7 +1876,7 @@ describe('generateDownSQL', () => {
 			);
 
 			expect(sql).toHaveLength(1);
-			expect(sql[0]).toBe('ALTER TABLE "users" DROP COLUMN "email" CASCADE;');
+			expect(sql[0]).toBe('ALTER TABLE "users" DROP COLUMN "email";');
 		});
 
 		it('SC-03: alter_column_type with fromType → ALTER TYPE back', () => {
@@ -2046,7 +2068,7 @@ describe('generateDownSQL', () => {
 
 			expect(sql).toHaveLength(1);
 			expect(sql[0]).toBe(
-				'ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "pk_users" CASCADE;',
+				'ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "pk_users";',
 			);
 		});
 
@@ -2077,7 +2099,7 @@ describe('generateDownSQL', () => {
 			const down = generateDownMigrationSQL(diff);
 
 			expect(down.statements).toEqual([
-				'ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "pk_users" CASCADE;',
+				'ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "pk_users";',
 				'ALTER TABLE "users" ADD CONSTRAINT "pk_users" PRIMARY KEY ("id");',
 			]);
 		});
@@ -2103,7 +2125,7 @@ describe('generateDownSQL', () => {
 
 			expect(sql).toHaveLength(1);
 			expect(sql[0]).toBe(
-				'ALTER TABLE "orders" DROP CONSTRAINT IF EXISTS "fk_orders_user_id" CASCADE;',
+				'ALTER TABLE "orders" DROP CONSTRAINT IF EXISTS "fk_orders_user_id";',
 			);
 		});
 
@@ -2588,11 +2610,10 @@ describe('generateDownSQL', () => {
 				]),
 			);
 
-			// Reversed order: FK(11) → index(10) → PK(9) → alter(8) → column(7) → table(6)
 			expect(sql.length).toBe(5);
 			// FK DROP first
 			expect(sql[0]).toBe(
-				'ALTER TABLE "orders" DROP CONSTRAINT IF EXISTS "fk_orders_user_id" CASCADE;',
+				'ALTER TABLE "orders" DROP CONSTRAINT IF EXISTS "fk_orders_user_id";',
 			);
 			// Index DROP second
 			expect(sql[1]).toBe('DROP INDEX IF EXISTS "idx_orders_user_id";');
@@ -2601,7 +2622,7 @@ describe('generateDownSQL', () => {
 			// Column DROP fourth
 			expect(sql[3]).toContain('DROP COLUMN "notes"');
 			// Table DROP last
-			expect(sql[4]).toContain('DROP TABLE IF EXISTS "users"');
+			expect(sql[4]).toBe(guardedDrop(`'"users"'`));
 		});
 	});
 
@@ -2951,11 +2972,10 @@ describe('generateDownSQL', () => {
 				'ALTER TABLE "app"."children" ADD CONSTRAINT "fk_children_parent_external_id" FOREIGN KEY ("parent_external_id") REFERENCES "app"."parents" ("external_id");',
 			]);
 			expect(generateDownSQL(diff, { schemaName: 'app' })).toEqual([
-				'ALTER TABLE "app"."children" DROP CONSTRAINT IF EXISTS "fk_children_parent_external_id" CASCADE;',
+				'ALTER TABLE "app"."children" DROP CONSTRAINT IF EXISTS "fk_children_parent_external_id";',
 				'DROP INDEX IF EXISTS "app"."parents_external_id_unique";',
 				'DROP INDEX IF EXISTS "app"."idx_children_parent_external_id";',
-				'DROP TABLE IF EXISTS "app"."parents" CASCADE;',
-				'DROP TABLE IF EXISTS "app"."children" CASCADE;',
+				guardedDrop(`'"app"."parents"', '"app"."children"'`),
 			]);
 		});
 
@@ -3432,12 +3452,12 @@ describe('ENUM types', () => {
 
 		const sql = generateMigrationSQL(diff, { schemaName: 'ignored' });
 		expect(sql).toEqual([
-			'DROP TYPE "ignored"."status" CASCADE;',
+			'DROP TYPE "ignored"."status";',
 			'CREATE TYPE "ignored"."status" AS ENUM (\'active\', \'inactive\');',
 			'ALTER TYPE "ignored"."status" ADD VALUE IF NOT EXISTS \'pending\' AFTER \'inactive\';',
 		]);
 		expect(generateMigrationSQL(diff, { schemaName: 'public' })).toEqual([
-			'DROP TYPE "public"."status" CASCADE;',
+			'DROP TYPE "public"."status";',
 			'CREATE TYPE "public"."status" AS ENUM (\'active\', \'inactive\');',
 			'ALTER TYPE "public"."status" ADD VALUE IF NOT EXISTS \'pending\' AFTER \'inactive\';',
 		]);
@@ -3461,10 +3481,10 @@ describe('ENUM types', () => {
 		]);
 
 		expect(generateDownSQL(diff, { schemaName: 'tenant_1' })).toEqual([
-			'DROP TYPE IF EXISTS "tenant_1"."status" CASCADE;',
+			'DROP TYPE IF EXISTS "tenant_1"."status";',
 		]);
 		expect(generateDownSQL(diff, { schemaName: 'public' })).toEqual([
-			'DROP TYPE IF EXISTS "public"."status" CASCADE;',
+			'DROP TYPE IF EXISTS "public"."status";',
 		]);
 	});
 
@@ -3491,15 +3511,10 @@ describe('ENUM types', () => {
 		]);
 		const dropped = makeDiff([change('drop_enum')]);
 		expect(generateMigrationSQL(dropped)).toEqual([
-			'DROP TYPE "public"."status" CASCADE;',
+			'DROP TYPE "public"."status";',
 		]);
-		expect(
-			generateMigrationSQL(
-				makeDiff([change('drop_enum', { isValueRemoval: true })]),
-			),
-		).toEqual(['DROP TYPE IF EXISTS "public"."status" CASCADE;']);
 		expect(generateDownSQL(makeDiff([change('create_enum')]))).toEqual([
-			'DROP TYPE IF EXISTS "public"."status" CASCADE;',
+			'DROP TYPE IF EXISTS "public"."status";',
 		]);
 		expect(generateDownSQL(dropped)).toEqual([
 			`CREATE TYPE "public"."status" AS ENUM ('active', 'inactive');`,
@@ -3635,103 +3650,7 @@ describe('ENUM types', () => {
 			},
 		]);
 		const sql = generateMigrationSQL(diff);
-		expect(sql[0]).toBe('DROP TYPE "status" CASCADE;');
-	});
-
-	it('should emit ALTER TABLE ... TYPE text before DROP TYPE when columns reference the enum', () => {
-		const diff = makeDiff([
-			{
-				kind: 'drop_enum',
-				table: '',
-				destructive: true,
-				details: 'Drop enum "status"',
-				meta: {
-					enum: { name: 'status', values: ['active', 'inactive'] },
-					referencingColumns: [
-						{ table: 'users', column: 'status' },
-						{ table: 'orders', column: 'state' },
-					],
-				},
-			},
-		]);
-		const sql = generateMigrationSQL(diff);
-		// Single statement entry (joined with \n)
-		expect(sql).toHaveLength(1);
-		const lines = sql[0]!.split('\n');
-		expect(lines).toHaveLength(3);
-		expect(lines[0]).toBe(
-			'ALTER TABLE "users" ALTER COLUMN "status" TYPE text;',
-		);
-		expect(lines[1]).toBe(
-			'ALTER TABLE "orders" ALTER COLUMN "state" TYPE text;',
-		);
-		expect(lines[2]).toBe('DROP TYPE "status" CASCADE;');
-	});
-
-	it('should cast an array-typed referencing column to text[] with USING before DROP TYPE', () => {
-		const diff = makeDiff([
-			{
-				kind: 'drop_enum',
-				table: '',
-				destructive: true,
-				details: 'Drop enum "status"',
-				meta: {
-					enum: { name: 'status', values: ['active', 'inactive'] },
-					referencingColumns: [
-						{ table: 'users', column: 'status' },
-						{ table: 'users', column: 'history', isArray: true },
-					],
-				},
-			},
-		]);
-		const sql = generateMigrationSQL(diff);
-		const lines = sql[0]!.split('\n');
-		expect(lines).toHaveLength(3);
-		expect(lines[0]).toBe(
-			'ALTER TABLE "users" ALTER COLUMN "status" TYPE text;',
-		);
-		expect(lines[1]).toBe(
-			'ALTER TABLE "users" ALTER COLUMN "history" TYPE text[] USING "history"::text[];',
-		);
-		expect(lines[2]).toBe('DROP TYPE "status" CASCADE;');
-	});
-
-	it('should emit ALTER TABLE with schema prefix before DROP TYPE when schema is set', () => {
-		const diff = makeDiff([
-			{
-				kind: 'drop_enum',
-				table: '',
-				destructive: true,
-				details: 'Drop enum "status"',
-				meta: {
-					enum: { name: 'status', values: ['active'] },
-					referencingColumns: [{ table: 'users', column: 'status' }],
-				},
-			},
-		]);
-		const sql = generateMigrationSQL(diff, { schemaName: 'myschema' });
-		const lines = sql[0]!.split('\n');
-		expect(lines[0]).toBe(
-			'ALTER TABLE "myschema"."users" ALTER COLUMN "status" TYPE text;',
-		);
-		expect(lines[1]).toBe('DROP TYPE "myschema"."status" CASCADE;');
-	});
-
-	it('should emit plain DROP TYPE when referencingColumns is empty', () => {
-		const diff = makeDiff([
-			{
-				kind: 'drop_enum',
-				table: '',
-				destructive: true,
-				details: 'Drop enum "status"',
-				meta: {
-					enum: { name: 'status', values: ['active'] },
-					referencingColumns: [],
-				},
-			},
-		]);
-		const sql = generateMigrationSQL(diff);
-		expect(sql[0]).toBe('DROP TYPE "status" CASCADE;');
+		expect(sql[0]).toBe('DROP TYPE "status";');
 	});
 
 	it('should order create_enum BEFORE create_table', () => {
@@ -3790,28 +3709,40 @@ describe('ENUM types', () => {
 		expect(addValueIdx).toBeGreaterThan(indexIdx);
 	});
 
-	it('should order drop_enum BEFORE create_enum in same diff', () => {
-		const diff = makeDiff([
-			{
-				kind: 'create_enum',
-				table: '',
-				destructive: false,
-				details: '',
-				meta: { enum: { name: 'new_status', values: ['a'] } },
-			},
-			{
-				kind: 'drop_enum',
-				table: '',
-				destructive: true,
-				details: '',
-				meta: { enum: { name: 'old_status', values: ['x'] } },
-			},
+	it('removes an enum after the columns stop using it and before its name is taken', () => {
+		const status: ColumnIR = {
+			name: 'status',
+			type: 'string',
+			nullable: true,
+		};
+		const db = new ModelIRImpl(
+			new Map([
+				[
+					'orders',
+					makeTable('orders', [{ ...status, originalDbType: 'mood' }]),
+				],
+			]),
+			new Map(),
+			new Map([['mood', { name: 'mood', values: ['a'] }]]),
+		);
+		const declared = new ModelIRImpl(
+			new Map([
+				['orders', makeTable('orders', [status])],
+				['mood', makeTable('mood', [status])],
+			]),
+			new Map(),
+			new Map([['tone', { name: 'tone', values: ['b'] }]]),
+		);
+		expect(
+			generateMigrationSQL(compareSchemata(declared, db), {
+				schemaName: 'public',
+			}),
+		).toEqual([
+			`CREATE TYPE "public"."tone" AS ENUM ('b');`,
+			'ALTER TABLE "public"."orders" ALTER COLUMN "status" TYPE VARCHAR(255);',
+			'DROP TYPE "public"."mood";',
+			'CREATE TABLE "public"."mood" (\n  "status" VARCHAR(255)\n);',
 		]);
-		const sql = generateMigrationSQL(diff);
-		const dropIdx = sql.findIndex((s) => s.includes('DROP TYPE'));
-		const createIdx = sql.findIndex((s) => s.includes('CREATE TYPE'));
-		expect(dropIdx).toBeGreaterThanOrEqual(0);
-		expect(dropIdx).toBeLessThan(createIdx);
 	});
 
 	describe('DOWN SQL for ENUM types', () => {
@@ -3826,7 +3757,7 @@ describe('ENUM types', () => {
 				},
 			]);
 			const sql = generateDownSQL(diff);
-			expect(sql[0]).toBe('DROP TYPE IF EXISTS "status" CASCADE;');
+			expect(sql[0]).toBe('DROP TYPE IF EXISTS "status";');
 		});
 
 		it('drop_enum DOWN should recreate the type', () => {
@@ -3876,34 +3807,113 @@ describe('ENUM types', () => {
 			);
 		}
 
-		it('emits ALTER TABLE TYPE text before DROP TYPE when a DB column references the enum', () => {
-			// Schema has no enum "status" → DB still has it with a referencing column
-			const dbTable = makeTable('users', [
-				makeCol({ name: 'id', type: 'integer' }),
-				makeCol({ name: 'status', type: 'string', originalDbType: 'status' }),
+		const live = (
+			columns: readonly ColumnIR[],
+			catalog?: TableIR['catalog'],
+		): TableIR => ({
+			...makeTable('users', [...columns]),
+			...(catalog === undefined ? {} : { catalog }),
+		});
+		const mood = new Map<string, EnumIR>([
+			['mood', { name: 'mood', values: ['ok', 'sad'] }],
+		]);
+		const enumColumn = makeCol({
+			name: 'state',
+			type: 'string',
+			nullable: true,
+			originalDbType: 'mood',
+		});
+		const textColumn = makeCol({
+			name: 'state',
+			type: 'string',
+			nullable: true,
+			originalDbType: 'text',
+		});
+
+		it('leaves the column of a removed table alone', () => {
+			const diff = compareSchemata(
+				new ModelIRImpl(new Map(), new Map()),
+				makeModelWithEnumsAndTables(
+					[
+						live([enumColumn], {
+							schema: 'app',
+							partitioned: false,
+							ancestors: [],
+						}),
+					],
+					mood,
+				),
+			);
+			expect(generateMigrationSQL(diff, { schemaName: 'app' })).toEqual([
+				'DROP TABLE "app"."users";',
+				'DROP TYPE "app"."mood";',
 			]);
-			const schemaModel = new ModelIRImpl(new Map(), new Map());
-			const dbModel = makeModelWithEnumsAndTables(
-				[dbTable],
-				new Map<string, EnumIR>([
-					['status', { name: 'status', values: ['active', 'inactive'] }],
-				]),
+		});
+
+		it.each<{
+			name: string;
+			before: ColumnIR;
+			after: ColumnIR;
+			expected: readonly string[];
+		}>([
+			{
+				name: 'a scalar whose declared default stays',
+				before: { ...enumColumn, default: { sql: "'ok'::mood" } },
+				after: { ...textColumn, default: 'ok' },
+				expected: [
+					'ALTER TABLE ONLY "app"."users" ALTER COLUMN "state" DROP DEFAULT;',
+					'ALTER TABLE "app"."users" ALTER COLUMN "state" TYPE TEXT;',
+					`ALTER TABLE ONLY "app"."users" ALTER COLUMN "state" SET DEFAULT 'ok';`,
+				],
+			},
+			{
+				name: 'an array whose live default is not declared',
+				before: {
+					...enumColumn,
+					originalDbType: 'mood[]',
+					default: { sql: "'{ok}'::mood[]" },
+				},
+				after: { ...textColumn, originalDbType: 'text[]' },
+				expected: [
+					'ALTER TABLE ONLY "app"."users" ALTER COLUMN "state" DROP DEFAULT;',
+					'ALTER TABLE "app"."users" ALTER COLUMN "state" TYPE TEXT[];',
+				],
+			},
+			{
+				name: 'a type and a collation at once',
+				before: enumColumn,
+				after: { ...textColumn, collation: 'C' },
+				expected: [
+					'ALTER TABLE "app"."users" ALTER COLUMN "state" TYPE TEXT COLLATE "C";',
+				],
+			},
+		])('converts $name in one statement', ({ before, after, expected }) => {
+			const diff = compareSchemata(
+				makeModelWithEnumsAndTables([live([after])], new Map()),
+				makeModelWithEnumsAndTables([live([before])], mood),
 			);
+			expect(generateMigrationSQL(diff, { schemaName: 'app' })).toEqual([
+				...expected,
+				'DROP TYPE "app"."mood";',
+			]);
+		});
 
-			const diff = compareSchemata(schemaModel, dbModel);
-			const sql = generateMigrationSQL(diff);
-
-			const dropTypeIdx = sql.findIndex((s) => s.includes('DROP TYPE'));
-			expect(dropTypeIdx).toBeGreaterThanOrEqual(0);
-
-			// The DROP TYPE statement entry must contain an ALTER TABLE before it
-			const dropEntry = sql[dropTypeIdx]!;
-			const lines = dropEntry.split('\n');
-			expect(lines.length).toBeGreaterThan(1);
-			expect(lines[0]).toBe(
-				'ALTER TABLE "users" ALTER COLUMN "status" TYPE text;',
+		it('renders the default change when the enum removal is excluded', () => {
+			const diff = compareSchemata(
+				makeModelWithEnumsAndTables(
+					[live([{ ...textColumn, default: 'sad' }])],
+					new Map(),
+				),
+				makeModelWithEnumsAndTables([live([enumColumn])], mood),
 			);
-			expect(lines[lines.length - 1]).toBe('DROP TYPE "status" CASCADE;');
+			expect(
+				generateMigrationSQL(diff, {
+					schemaName: 'app',
+					includeDestructive: false,
+				}),
+			).toEqual([
+				`ALTER TABLE "app"."users" ALTER COLUMN "state" SET DEFAULT 'sad';`,
+			]);
 		});
 
 		it('emits plain DROP TYPE when no DB column references the enum', () => {
@@ -3924,8 +3934,133 @@ describe('ENUM types', () => {
 
 			const dropTypeIdx = sql.findIndex((s) => s.includes('DROP TYPE'));
 			expect(dropTypeIdx).toBeGreaterThanOrEqual(0);
-			expect(sql[dropTypeIdx]).toBe('DROP TYPE "old_status" CASCADE;');
+			expect(sql[dropTypeIdx]).toBe('DROP TYPE "old_status";');
 		});
+	});
+});
+
+describe('changes that need a data migration', () => {
+	const diagnostics: readonly SchemaChange[] = [
+		{
+			kind: 'partition_change',
+			table: 'events',
+			destructive: true,
+			details: 'Cannot change the partitioning of "events"',
+		},
+		{
+			kind: 'enum_value_removal',
+			table: '',
+			destructive: true,
+			details: 'Cannot remove a value from enum "mood"',
+		},
+	];
+	const others: readonly SchemaChange[] = [
+		{
+			kind: 'add_column',
+			table: 'orders',
+			column: 'note',
+			destructive: false,
+			details: '',
+			meta: { column: makeCol({ name: 'note', nullable: true }) },
+		},
+		{
+			kind: 'alter_column_nullable',
+			table: 'orders',
+			column: 'state',
+			destructive: false,
+			details: '',
+			meta: { nullable: false, oldNullable: true },
+		},
+	];
+
+	it.each(diagnostics.map((change) => [change.kind, change] as const))(
+		'refuses to render %s in either direction',
+		(_kind, change) => {
+			for (const render of [generateMigrationSQL, generateDownSQL]) {
+				let refusal: unknown;
+				try {
+					render(makeDiff([...others, change]));
+				} catch (error) {
+					refusal = error;
+				}
+				expect(refusal).toBeInstanceOf(DataMigrationRequiredError);
+				expect(refusal).toMatchObject({
+					changes: [change],
+					message: `${change.details}\nWrite this data migration by hand, or pass includeDestructive: false to render the rest of the diff without its removals.`,
+				});
+			}
+		},
+	);
+
+	it.each(diagnostics.map((change) => [change.kind, change] as const))(
+		'reports %s before the other refusals and whatever the dialect supports',
+		(_kind, change) => {
+			const column = makeCol({ name: 'id', type: 'integer' });
+			const diff = makeDiff([
+				{
+					kind: 'alter_column_auto_increment',
+					table: 'orders',
+					column: 'id',
+					destructive: true,
+					details: '',
+					meta: {
+						column: { ...column, autoIncrement: true },
+						fromColumn: column,
+						autoIncrement: true,
+						previousAutoIncrement: false,
+						transition: 'enable',
+					},
+				},
+				change,
+			]);
+			for (const render of [generateMigrationSQL, generateDownSQL]) {
+				expect(() => render(makeDiff([diff.changes[0]!]))).toThrow(
+					expect.objectContaining({
+						name: 'AutoIncrementTransitionUnsupportedError',
+					}),
+				);
+				for (const options of [
+					{},
+					{
+						dialectCapabilities: {
+							...POSTGRESQL_CAPABILITIES,
+							supportsDDLEnumTypes: false,
+						},
+					},
+				])
+					expect(() => render(diff, options)).toThrow(
+						DataMigrationRequiredError,
+					);
+			}
+		},
+	);
+
+	it.each(diagnostics.map((change) => [change.kind, change] as const))(
+		'renders the rest of a diff with %s when removals are excluded',
+		(_kind, change) => {
+			const diff = makeDiff([...others, change]);
+			const options = { includeDestructive: false };
+			expect(generateMigrationSQL(diff, options)).toEqual([
+				'ALTER TABLE "orders" ALTER COLUMN "state" SET NOT NULL;',
+				'ALTER TABLE "orders" ADD COLUMN "note" VARCHAR(255);',
+			]);
+			expect(generateDownSQL(diff, options)).toEqual([
+				'ALTER TABLE "orders" ALTER COLUMN "state" DROP NOT NULL;',
+			]);
+		},
+	);
+
+	it('renders nothing for a partition that stays', () => {
+		const diff = makeDiff([
+			{
+				kind: 'undeclared_partition',
+				table: 'events_2024',
+				destructive: false,
+				details: '',
+			},
+		]);
+		expect(generateMigrationSQL(diff)).toEqual([]);
+		expect(generateDownSQL(diff)).toEqual([]);
 	});
 });
 
@@ -4618,7 +4753,7 @@ describe('Extensions — migration SQL', () => {
 		);
 	});
 
-	it('should generate DROP EXTENSION IF EXISTS CASCADE', () => {
+	it('drops every removed extension in one statement', () => {
 		const diff = makeDiff([
 			{
 				kind: 'drop_extension',
@@ -4627,10 +4762,17 @@ describe('Extensions — migration SQL', () => {
 				details: 'Drop extension "uuid-ossp"',
 				meta: { extension: 'uuid-ossp', schema: 'public' },
 			},
+			{
+				kind: 'drop_extension',
+				table: '',
+				destructive: true,
+				details: 'Drop extension "hstore"',
+				meta: { extension: 'hstore' },
+			},
 		]);
-		const sql = generateMigrationSQL(diff);
-		expect(sql).toHaveLength(1);
-		expect(sql[0]).toBe('DROP EXTENSION IF EXISTS "uuid-ossp" CASCADE;');
+		expect(generateMigrationSQL(diff)).toEqual([
+			'DROP EXTENSION "uuid-ossp", "hstore";',
+		]);
 	});
 
 	it('should order create_extension before create_table (phase 5 vs 6)', () => {
@@ -4674,7 +4816,7 @@ describe('Extensions — migration SQL', () => {
 			},
 		]);
 		const sql = generateDownSQL(diff);
-		expect(sql[0]).toBe('DROP EXTENSION IF EXISTS "uuid-ossp" CASCADE;');
+		expect(sql[0]).toBe('DROP EXTENSION IF EXISTS "uuid-ossp";');
 	});
 
 	it('should generate DOWN SQL: drop_extension reverses to CREATE EXTENSION', () => {
@@ -4745,10 +4887,10 @@ describe('Extension schema — migration SQL', () => {
 			expect(() => generatePhysicalMigrationSQL(create)).toThrow(refusal);
 			expect(() => generatePhysicalDownSQL(drop)).toThrow(refusal);
 			expect(generatePhysicalMigrationSQL(drop)).toEqual([
-				'DROP EXTENSION IF EXISTS "hstore" CASCADE;',
+				'DROP EXTENSION "hstore";',
 			]);
 			expect(generatePhysicalDownSQL(create)).toEqual([
-				'DROP EXTENSION IF EXISTS "hstore" CASCADE;',
+				'DROP EXTENSION IF EXISTS "hstore";',
 			]);
 		},
 	);
@@ -4928,7 +5070,7 @@ describe('Sequences — migration SQL', () => {
 		expect(sql[0]).toBe('ALTER SEQUENCE "order_seq" CYCLE;');
 	});
 
-	it('should generate DROP SEQUENCE IF EXISTS CASCADE', () => {
+	it('should generate DROP SEQUENCE IF EXISTS', () => {
 		const seq: SequenceIR = { name: 'order_seq' };
 		const diff = makeDiff([
 			{
@@ -4940,7 +5082,7 @@ describe('Sequences — migration SQL', () => {
 			},
 		]);
 		const sql = generateMigrationSQL(diff);
-		expect(sql[0]).toBe('DROP SEQUENCE IF EXISTS "order_seq" CASCADE;');
+		expect(sql[0]).toBe('DROP SEQUENCE IF EXISTS "order_seq";');
 	});
 
 	it('should order create_sequence before create_table (phase 5 vs 6)', () => {
@@ -4985,7 +5127,7 @@ describe('Sequences — migration SQL', () => {
 			},
 		]);
 		const sql = generateDownSQL(diff);
-		expect(sql[0]).toBe('DROP SEQUENCE IF EXISTS "order_seq" CASCADE;');
+		expect(sql[0]).toBe('DROP SEQUENCE IF EXISTS "order_seq";');
 	});
 
 	it('should generate DOWN SQL: drop_sequence reverses to CREATE SEQUENCE', () => {

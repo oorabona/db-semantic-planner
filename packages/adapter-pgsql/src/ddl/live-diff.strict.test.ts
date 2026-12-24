@@ -1506,6 +1506,79 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 		).rejects.toBeInstanceOf(RawIndexPredicateFallbackError);
 	});
 
+	describe('beside a change that needs a data migration', () => {
+		const byId = { partition: { strategy: 'RANGE', columns: ['id'] } } as const;
+		const pending = {
+			name: 'jobs_pending',
+			columns: ['id'],
+			where: "status = 'pending'",
+		};
+		const compare = (
+			desired: Parameters<typeof makeModel>,
+			live: Parameters<typeof makeModel>,
+		) =>
+			comparePgDatabaseSchema(
+				makeAdapter(makeModel(...live), async () => {
+					throw tempTablePermissionDeniedError();
+				}),
+				makeModel(...desired),
+				{ dbCasing: 'snake_case', onWarning: vi.fn() },
+			);
+
+		it('returns the diff when neither direction creates a partial index', async () => {
+			const jobs = { name: 'jobs', indexes: [pending] };
+			const diff = await compare(
+				[[makeTable(jobs)]],
+				[[makeTable({ ...jobs, ...byId })]],
+			);
+			expect(diff.changes.map(({ kind }) => kind)).toEqual([
+				'partition_change',
+			]);
+		});
+
+		it('refuses a raw partial index that only DOWN creates', async () => {
+			await expect(
+				compare(
+					[[makeTable({ name: 'jobs' })]],
+					[[makeTable({ name: 'jobs', indexes: [pending], ...byId })]],
+				),
+			).rejects.toBeInstanceOf(RawIndexPredicateFallbackError);
+		});
+
+		it('refuses a raw partial index that uses a value the diff adds', async () => {
+			const jobs = (where: string) =>
+				makeTable({
+					name: 'jobs',
+					columns: [
+						makeCol('id'),
+						makeCol('status', { type: 'string', originalDbType: 'status' }),
+					],
+					indexes: [{ ...pending, where }],
+				});
+			await expect(
+				compare(
+					[
+						[jobs("status = 'pending'")],
+						[
+							{ name: 'status', values: ['active', 'pending'] },
+							{ name: 'shade', values: ['red'] },
+						],
+					],
+					[
+						[jobs("status = 'active'")],
+						[
+							{ name: 'status', values: ['active'] },
+							{ name: 'shade', values: ['red', 'blue'] },
+						],
+					],
+				),
+			).rejects.toMatchObject({
+				name: PartialIndexPredicateNewEnumValueError.name,
+				addedEnumValues: [{ enumName: 'status', value: 'pending' }],
+			});
+		});
+	});
+
 	it('allows a raw expression-keyed partial index when canonicalization is opted out', async () => {
 		const desired = makeModel([
 			makeTable({

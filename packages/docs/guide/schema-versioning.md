@@ -28,14 +28,157 @@ presentation; `apply <run-id>` executes only the recorded plan.
 For caller-owned SQL, use `generate ddl` as rendering output and execute it
 under the caller's own controls. It is not part of the managed apply protocol.
 
-For a whole-enum removal in the schema diff, `generateMigrationSQL` renders
-casts to `text` or `text[]` for recognized references in the compared schema,
-followed by a strict `DROP TYPE … CASCADE`. If execution reaches the drop at an
-empty address, PostgreSQL reports a missing type. Enum label-removal diagnostics
-still render `DROP TYPE IF EXISTS … CASCADE` (#1655). A guarded drop can skip a
-target removed by an earlier cascade when the statement's other references
-still resolve. Forward identity removal reports an error when the addressed
-column has no identity.
+## What migration SQL removes
+
+A generated `DROP` removes the object the plan names and what PostgreSQL treats as
+part of it, such as the indexes of a dropped column. The SQL of
+`generateMigrationSQL`, `generateDownSQL` and `generateDDL` contains no `DROP … CASCADE`.
+When PostgreSQL records that an object the plan does not remove depends on the
+removed one, it refuses the statement, usually with `2BP01`, and names that object,
+in whatever schema it is. Remove or change it first, then run the migration again.
+PostgreSQL does not record a name that only appears in the body of a function
+written as a string, as in PL/pgSQL: that function stays, and a call fails when it reaches that name.
+
+An index, materialized view, trigger or routine marked `DEPENDS ON EXTENSION` goes
+with its extension, unless an object that stays depends on it.
+
+Run the SQL in one transaction, so that a refusal leaves nothing half done:
+
+```typescript
+// doctest: real-db-only — runs the generated SQL
+import {
+  comparePgDatabaseSchema,
+  createPgAdapter,
+  createPgPhysicalModel,
+  generateMigrationSQL,
+} from '@dbsp/adapter-pgsql';
+import { schema } from '@dbsp/core';
+
+await pool.query(`
+  CREATE SCHEMA removal_guide;
+  CREATE SCHEMA removal_reports;
+  CREATE TABLE removal_guide.employees (id integer CONSTRAINT pk_employees PRIMARY KEY, badge integer);
+  CREATE VIEW removal_reports.badges AS SELECT badge FROM removal_guide.employees;
+`);
+
+const app = schema({ employees: { id: { type: 'integer', primaryKey: true } } });
+const diff = await comparePgDatabaseSchema(
+  createPgAdapter(pool),
+  createPgPhysicalModel({ mode: 'logical', model: app.model, schema: 'removal_guide' }),
+);
+const statements = generateMigrationSQL(diff);
+expect(statements).toEqual([
+  'ALTER TABLE "removal_guide"."employees" DROP COLUMN "badge";',
+]);
+
+async function migrate() {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const statement of statements) await client.query(statement);
+    await client.query('COMMIT');
+    return 'migrated';
+  } catch (error) {
+    await client.query('ROLLBACK');
+    return (error as { detail?: string }).detail;
+  } finally {
+    client.release();
+  }
+}
+
+expect(await migrate()).toBe(
+  'view removal_reports.badges depends on column badge of table removal_guide.employees',
+);
+
+await pool.query('DROP VIEW removal_reports.badges');
+expect(await migrate()).toBe('migrated');
+
+await pool.query(`
+  DROP TABLE removal_guide.employees;
+  DROP SCHEMA removal_guide, removal_reports;
+`);
+```
+
+This applies to newly rendered SQL. A plan that `dbsp apply` already recorded keeps
+its statements.
+
+- Forward removals name an object that must exist where the statement has no
+  `IF EXISTS`: an extension, an enum or an identity already gone is an error.
+- Removed tables go in one statement, and so do removed extensions, so two that
+  depend on each other can both go.
+- A table that belongs to a removed extension goes with the extension and has no
+  statement of its own.
+- When the diff also changes existing columns, removed enums, extensions and
+  sequences go after those changes, so after the new enums, extensions and
+  sequences are created. If a new one takes a name that a removed one still holds,
+  PostgreSQL refuses it, and the error's hint says to use two migrations: the
+  first frees the name, the second creates the new object and what uses it.
+- A policy that reads a removed column must be in the plan too. When the schema
+  does not declare `policies` for that table, dbsp does not compare them, and
+  PostgreSQL refuses the column.
+- `generateDDL({ includeDropStatements: true })` drops the tables it is about to
+  create, with their partitions.
+
+### Changes that need a data migration
+
+PostgreSQL cannot change the partitioning of a table in place, and has no
+statement that removes a value from an enum. The comparison reports them as
+`partition_change` and `enum_value_removal`. When the diff contains one,
+`generateMigrationSQL` and `generateDownSQL` throw `DataMigrationRequiredError`,
+with the changes in `changes`. Write that migration by hand, or pass
+`includeDestructive: false` to render the rest without its removals.
+`dbsp apply` and `migratePg` refuse them with the same reason, except that
+`dbsp apply` follows the directive of a table that the schema marks `adopt` or
+`replace`, and reports its outcome. `dbsp verify` reports
+them as `partition_mismatch` and `enum_value_mismatch`.
+
+### Partitions
+
+A partition is removed only when the plan removes all its ancestors too. A live
+partition that the schema does not declare, under a parent that stays, is left
+alone: the comparison reports `undeclared_partition`, which renders no SQL, and
+`dbsp verify` reports it with severity `info`.
+
+A removal that involves partitions locks the tables first. The role that runs it
+needs the right to lock them, for example as their owner: owning only the schema is
+not enough.
+
+A plan never detaches a partition. When it removes a parent and the schema still
+declares one of its partitions, or a partition is in another schema, the drop is
+refused and names it. To keep that partition, detach it, then compare again:
+
+```sql
+ALTER TABLE "hr"."events" DETACH PARTITION "hr"."events_2024";
+```
+
+PostgreSQL refuses the detach with `23503` while a foreign key that references the
+parent uses rows of the partition. Drop that foreign key first.
+
+A `DROP TABLE` that may concern a partition or a partitioned table is a `DO` block.
+It locks the tables, reads their partitions and ancestors, and either raises
+`2BP01` or drops them.
+
+### Enums
+
+Before it drops an enum, the migration converts each column that the schema
+declares and that still uses it: it drops the live default, converts the column
+once to its declared type and collation, then sets the declared default. A column
+of a table that the schema does not declare, or a column still declared with the
+enum, is not converted, and PostgreSQL then refuses to drop the type. The
+exception is a child table that inherits the column (`INHERITS`): PostgreSQL
+converts it with its parent.
+
+On a partitioned table, the conversion runs on the parent and reaches every
+partition, but it does not change the default of a partition. If a partition has a
+default of that enum, which it also has when it copied the parent's at creation,
+PostgreSQL refuses to drop the type and names the partition. Remove
+that default before the migration, and set the one you want afterwards:
+
+```sql
+ALTER TABLE "hr"."events_2024" ALTER COLUMN "status" DROP DEFAULT;
+```
+
+### Type names
 
 Generated DDL names the schema of every managed enum, and of every column type
 whose schema the model carries outside `pg_catalog`, `public` included. The
@@ -46,14 +189,43 @@ CREATE TYPE "public"."shade" AS ENUM ('red', 'blue');
 CREATE TABLE "public"."paints" (
   "color" "public".shade NOT NULL
 );
-DROP TYPE "public"."shade" CASCADE;
+DROP TYPE "public"."shade";
 ```
 
 A type name authored without a schema (`dbType: 'shade'`) is written as authored,
 and PostgreSQL resolves it through the `search_path`, even when the model also
 declares an enum of that name. The SQL carries no durable identity binding to the
-original comparison. `CASCADE` can remove dependent objects outside the compared
-schema.
+original comparison.
+
+### Undoing a migration
+
+`generateDownSQL(diff)` renders the statements that undo the migration of the same
+diff:
+
+```sql
+-- UP added the column "badge" and removed the enum "shade"
+ALTER TABLE "hr"."employees" DROP COLUMN "badge";
+CREATE TYPE "hr"."shade" AS ENUM ('red', 'blue');
+```
+
+**DOWN undoes an UP that succeeded, and the database model of the diff must
+describe the database.** If that model omits an extension that already exists, UP
+succeeds without creating it, and DOWN then removes the existing one. If it omits a
+table that already exists, UP fails: do not run DOWN, it could remove that table.
+
+DOWN does not restore everything:
+
+- The values of a removed column or table are lost.
+- After an enum removal, DOWN creates the type again, but the columns that used it
+  keep the type that UP gave them. They also keep the default, unless the diff
+  changes it: DOWN then sets the old one. DOWN fails when the diff also
+  changes the type of such a column explicitly (#1817).
+- A policy that reads a removed column cannot be created again, because DOWN does
+  not restore the column.
+- DOWN refuses to remove a table that has partitions the same DOWN does not remove,
+  or that is itself a partition of a table that stays.
+
+## Keys and foreign keys
 
 `plan` refuses a change that removes or replaces a unique index, a primary key
 or a column's unique constraint when a foreign key in the compared schema

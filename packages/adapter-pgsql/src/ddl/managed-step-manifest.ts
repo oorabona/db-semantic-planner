@@ -909,6 +909,9 @@ export function assertDeclarableChangeKind(
 	| 'foreign_key_not_enforced'
 	| 'foreign_key_name_mismatch'
 	| 'undeclared_temporal_foreign_key'
+	| 'partition_change'
+	| 'undeclared_partition'
+	| 'enum_value_removal'
 	| 'extension_schema_mismatch'
 	| 'unique_constraint_mismatch'
 > {
@@ -916,6 +919,9 @@ export function assertDeclarableChangeKind(
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 		case 'undeclared_temporal_foreign_key':
+		case 'partition_change':
+		case 'undeclared_partition':
+		case 'enum_value_removal':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
 			throw new Error(
@@ -1145,6 +1151,9 @@ export function addressForChange(input: {
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 		case 'undeclared_temporal_foreign_key':
+		case 'partition_change':
+		case 'undeclared_partition':
+		case 'enum_value_removal':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
 			throw new Error(
