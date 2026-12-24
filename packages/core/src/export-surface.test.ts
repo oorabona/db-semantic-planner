@@ -55,6 +55,8 @@ const rootTypeAdditions = [
 	'ManyToManyDefinition',
 	'ReferenceLeaf',
 	'InferColumnValue',
+	// What `.as()` and `.asExpr()` accept beside the alias (#1733).
+	'ExpressionReadOptions',
 	'SetOperationOrderBySpec',
 	// The options of explain() (#1818).
 	'ExplainReadOptions',
@@ -73,6 +75,8 @@ const internalAdditions = [
 	'isValueExpression',
 	'leafKind',
 	'copyDefaultFilters',
+	'assertNoOperandReadType',
+	'requireServerBoolean',
 	'copyDeclaredExtensions',
 	'compileNqlRead',
 	'createBindingFinalPlan',

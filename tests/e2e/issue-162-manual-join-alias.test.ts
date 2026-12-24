@@ -62,7 +62,7 @@ describe('FIX-162 manual .join() alias collisions', () => {
 		).toThrow(message);
 		await expect(query('alternate', '/alt.ts').execute()).resolves.toEqual([]);
 		await expect(query('alternate', '/use.ts').execute()).resolves.toEqual([
-			{ path: '/use.ts', n: '2' },
+			{ path: '/use.ts', n: 2n },
 		]);
 	});
 
@@ -90,7 +90,7 @@ describe('FIX-162 manual .join() alias collisions', () => {
 		await expect(ambiguous.execute()).rejects.toThrow(message);
 		await expect(
 			query(['definition', 'def_file'], 100).execute(),
-		).resolves.toEqual([{ definition_id: 100, n: '2' }]);
+		).resolves.toEqual([{ definition_id: 100, n: 2n }]);
 	});
 
 	it.each([

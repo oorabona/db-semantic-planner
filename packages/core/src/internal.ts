@@ -64,6 +64,7 @@ export {
 	enableCompileCacheVerification,
 	observeCompileCache,
 } from './dx/compile-cache-observation.js';
+export { assertNoOperandReadType } from './dx/expression-read-options.js';
 export {
 	countDistinctRelationPathsByName,
 	deriveRelationPathFromIntentPath,
@@ -145,6 +146,7 @@ export {
 	observeIncludeDecisions,
 	resolveReportIncludes,
 } from './resolved-includes.js';
+export { requireServerBoolean } from './server-boolean.js';
 export {
 	type AdmittedDestructiveOutcomeClaim,
 	admitDestructiveOutcomeClaim,

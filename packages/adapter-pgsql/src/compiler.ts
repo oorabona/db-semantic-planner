@@ -15,6 +15,8 @@ export { renumberParamRefsInAst };
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	type ColumnIR,
+	type ColumnJsReadType,
+	type ColumnReadFamily,
 	type DialectCapabilities,
 	type ExpressionIntent,
 	type IncludePayloadShape,
@@ -88,6 +90,7 @@ import {
 } from './column-array-null-guard.js';
 import { compileCondition } from './condition-compiler.js';
 import {
+	canonicalDbTypeParts,
 	catalogTypeFromDeclaration,
 	normalizeIdentifierForComparison,
 	renderColumnDbType,
@@ -99,7 +102,10 @@ import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import { declaredColumnName } from './declared-name-resolver.js';
 import { deparseQuoted } from './deparse.js';
 import { assertDialectCapability } from './dialect-capabilities.js';
-import { compileExpressionIntent } from './handlers/expression/custom.js';
+import {
+	compileExpressionIntent,
+	compileSelectedExpression,
+} from './handlers/expression/custom.js';
 import { bindParameter } from './handlers/expression/param-value.js';
 import { buildRecursiveScalarSubquery } from './handlers/expression/pseudo.js';
 import { genericWindowHandler } from './handlers/expression/window.js';
@@ -138,6 +144,7 @@ import { buildKeyCorrelation } from './handlers/where/exists.js';
 import { compileValue } from './handlers/where/utils.js';
 import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
+import { inheritedOutput } from './projection-envelope.js';
 import { modelColumnReadSource } from './read-policy.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import {
@@ -150,7 +157,12 @@ import {
 	resolveRelationTarget,
 } from './relation-target-projection.js';
 import { assertConditionRootRecorded } from './resolved-condition-roots.js';
-import type { ResultProjection } from './result-projection.js';
+import {
+	inheritedProjection,
+	type RequestedRead,
+	type ResultProjection,
+	writtenRead,
+} from './result-projection.js';
 import {
 	identifierText,
 	queryLocal,
@@ -490,6 +502,7 @@ export type CompiledTargetRecord = {
 		readonly agreedConversion?: CompiledColumnMetadata;
 		readonly numericCandidates?: readonly CompiledColumnMetadata[];
 		readonly everyCandidateIsString?: true;
+		readonly requestedRead?: RequestedRead;
 		readonly nativeArrayType?: string;
 		readonly arrayFamily?: true;
 	};
@@ -500,6 +513,54 @@ export type CompiledTargetRecord = {
 	readonly starOpen?: true;
 	readonly starHasUnnamed?: true;
 };
+
+/** The read type an output of a CTE asks for, to copy onto another output. */
+function requestedReadOf(
+	output: { readonly requestedRead?: RequestedRead } | undefined,
+): { readonly requestedRead?: RequestedRead } {
+	return output?.requestedRead === undefined
+		? {}
+		: { requestedRead: output.requestedRead };
+}
+
+/** Storage types that the driver's standard text parsers read as JavaScript numbers. */
+const DRIVER_NUMBER_STORAGE: ReadonlySet<string | undefined> = new Set([
+	undefined,
+	'smallint',
+	'integer',
+	'real',
+	'double precision',
+	// A quoted name keeps its quotes.
+	'"int2"',
+	'"int4"',
+	'"float4"',
+	'"float8"',
+]);
+
+/** How a field of `coalesce()` is read, whatever type PostgreSQL reports. */
+function fieldRead(
+	descriptor: NonNullable<CompiledTargetRecord['descriptor']>,
+): RequestedRead {
+	const { requestedRead, producerColumn } = descriptor;
+	if (requestedRead !== undefined) return requestedRead;
+	const handling = resolveOutputReadHandling(descriptor);
+	const storage =
+		producerColumn?.originalDbType === undefined
+			? undefined
+			: canonicalDbTypeParts(producerColumn.originalDbType).base;
+	const js =
+		descriptor.agreedConversion?.js ??
+		(handling.kind === 'scalarConvert'
+			? handling.js
+			: descriptor.everyCandidateIsString
+				? 'string'
+				: (producerColumn?.type === 'integer' ||
+							producerColumn?.type === 'number') &&
+						DRIVER_NUMBER_STORAGE.has(storage)
+					? 'number'
+					: undefined);
+	return js === undefined ? {} : { bigint: js, decimal: js };
+}
 
 function nestedIncludeSlots(
 	children: readonly IncludePayloadShape[],
@@ -2194,6 +2255,7 @@ export class PlanCompiler {
 				readonly agreedConversion?: CompiledColumnMetadata;
 				readonly numericCandidates?: readonly CompiledColumnMetadata[];
 				readonly everyCandidateIsString?: true;
+				readonly requestedRead?: RequestedRead;
 		  })
 		| undefined {
 		const outputKey = alias ?? emittedColumn;
@@ -2221,6 +2283,7 @@ export class PlanCompiler {
 				...(inherited.nativeArrayType !== undefined && {
 					nativeArrayType: inherited.nativeArrayType,
 				}),
+				...requestedReadOf(inherited),
 				...(inherited.arrayFamily && { arrayFamily: true }),
 			};
 		}
@@ -2241,7 +2304,83 @@ export class PlanCompiler {
 		};
 	}
 
+	/** The target's output, with the read type the selected expression asks for. */
 	private emittedTargetRecord(
+		decision: PlanDecision,
+		plan: SimplifiedPlanReport,
+		target: Node,
+	): CompiledTargetRecord {
+		const record = this.sourceTargetRecord(decision, plan, target);
+		const requestedRead =
+			decision.requestedJs !== undefined
+				? writtenRead(decision.requestedJs)
+				: decision.type === 'selectFunction' && decision.function === 'coalesce'
+					? this.coalesceRead(decision, plan, target)
+					: undefined;
+		if (requestedRead === undefined) return record;
+		if (record.descriptor === undefined) {
+			if (requestedRead.option === undefined) return record;
+			throw new Error(
+				`The js option '${decision.requestedJs}' needs a named output; give the expression an alias.`,
+			);
+		}
+		return { descriptor: { ...record.descriptor, requestedRead } };
+	}
+
+	/**
+	 * `coalesce()` returns a value of one of its fields' read types: the default
+	 * of the reported type when a field is read as that default is, else a
+	 * string, else a number.
+	 */
+	private coalesceRead(
+		decision: PlanDecision,
+		plan: SimplifiedPlanReport,
+		target: Node,
+	): RequestedRead {
+		const operands = (
+			target as {
+				ResTarget?: {
+					val?: {
+						CoalesceExpr?: {
+							args?: {
+								ColumnRef?: { fields?: { String?: { sval?: string } }[] };
+							}[];
+						};
+					};
+				};
+			}
+		).ResTarget?.val?.CoalesceExpr?.args;
+		const binding = emittedRange(
+			decision.table ?? plan.rootTable,
+			this.createHandlerContext(plan),
+		);
+		const reads = (decision.args ?? []).map((field, index) => {
+			const column = String(field);
+			const descriptor = this.emittedColumnDescriptor(
+				column,
+				binding,
+				undefined,
+				operands?.[index]?.ColumnRef?.fields?.at(-1)?.String?.sval ?? column,
+			);
+			return descriptor === undefined ? undefined : fieldRead(descriptor);
+		});
+		const choose = (family: ColumnReadFamily, preferred: ColumnJsReadType) => {
+			const types = reads.map((read) => read?.[family] ?? preferred);
+			return types.includes(preferred)
+				? preferred
+				: types.includes('string')
+					? 'string'
+					: types.includes('number')
+						? 'number'
+						: preferred;
+		};
+		return {
+			bigint: choose('bigint', 'bigint'),
+			decimal: choose('decimal', 'string'),
+		};
+	}
+
+	private sourceTargetRecord(
 		decision: PlanDecision,
 		plan: SimplifiedPlanReport,
 		target: Node,
@@ -2342,10 +2481,14 @@ export class PlanCompiler {
 			}
 			return {
 				...(source.resultProjection !== undefined && {
-					star: source.resultProjection,
+					star: inheritedProjection(source.resultProjection),
 				}),
 				...(source.projection.kind === 'known' && {
-					starOutputs: source.projection.outputs,
+					starOutputs: new Map(
+						[...source.projection.outputs].map(
+							([key, output]) => [key, inheritedOutput(output)] as const,
+						),
+					),
 					...(source.projection.hasUnnamed && {
 						starHasUnnamed: true as const,
 					}),
@@ -2757,6 +2900,9 @@ export class PlanCompiler {
 										...starColumns.map((column) => ({
 											name: column.physicalName,
 											key: `${shape.path}.${column.publicKey}`,
+											...requestedReadOf(
+												sourceTarget.outputs?.get(column.physicalName),
+											),
 											...(column.readHandling && {
 												conversion: {
 													table: column.readHandling.table,
@@ -2831,6 +2977,7 @@ export class PlanCompiler {
 										...(inherited.everyCandidateIsString && {
 											everyCandidateIsString: true as const,
 										}),
+										...requestedReadOf(inherited),
 									},
 								}
 							: physical !== undefined
@@ -3896,7 +4043,7 @@ export class PlanCompiler {
 		// createHandlerContext wires recursive expression hooks.
 		const ctx = this.createHandlerContext(plan, plan.rootTable);
 		const state = this.createHandlerState();
-		const node = compileExpressionIntent(exprIntent, ctx, state);
+		const node = compileSelectedExpression(exprIntent, ctx, state);
 		// parameters are shared by reference; only sync paramIndex
 		this.state.paramIndex = state.paramIndex;
 		return node;

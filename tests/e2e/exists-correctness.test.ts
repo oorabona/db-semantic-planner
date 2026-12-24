@@ -1302,7 +1302,7 @@ it('aggregates the join that the alias names, and refuses the name of a table jo
 		const totals = [];
 		for (const field of ['caller.weight', 'callee.weight'])
 			totals.push(await sum(field));
-		expect(totals).toEqual([[{ s: '20' }], [{ s: '3200' }]]);
+		expect(totals).toEqual([[{ s: 20n }], [{ s: 3200n }]]);
 		await expect((async () => sum('symbols.weight'))()).rejects.toThrow(
 			new Error("Qualifier 'symbols' is ambiguous between 'callee', 'caller'."),
 		);
@@ -1419,15 +1419,15 @@ it('reads in every position the table joined under the name of a CTE, and the CT
 				'window ORDER BY',
 				'x',
 				(q) => x(rowNumber().orderBy(name).as('x'))(q.where(two)),
-				['1', '2'],
-				['2', '1'],
+				[1n, 2n],
+				[2n, 1n],
 			],
 			[
 				'window PARTITION BY',
 				'x',
 				x(rowNumber().partitionBy(name).orderBy('id').as('x')),
-				['1', '1', '2'],
-				['1', '1', '1'],
+				[1n, 1n, 2n],
+				[1n, 1n, 1n],
 			],
 			[
 				'aggregate ORDER BY',
@@ -1481,8 +1481,8 @@ it('reads in every position the table joined under the name of a CTE, and the CT
 				'aggregate FILTER',
 				'x',
 				(q) => q.columns([count().filter(gt(name, 50)).as('x')]),
-				['0'],
-				['2'],
+				[0n],
+				[2n],
 			],
 			[
 				'HAVING',

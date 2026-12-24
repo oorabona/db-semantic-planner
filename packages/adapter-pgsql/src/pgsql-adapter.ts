@@ -1,6 +1,7 @@
 import {
 	copyDefaultFilters,
 	planInScope,
+	requireServerBoolean,
 	resolveFromlessExpression,
 	resolveReportIncludes,
 	validateRecursiveSetOperation,
@@ -44,6 +45,7 @@ import type {
 	AdapterStreamOptions,
 	BatchUpdateIntent,
 	ColumnIR,
+	ColumnJsReadType,
 	ColumnType,
 	CompiledNqlQuery,
 	CompiledQuery,
@@ -223,7 +225,6 @@ import {
 	introspectWithExecutor as introspectDb,
 } from './introspection.js';
 import {
-	binaryJsonText,
 	decodedJsonKind,
 	encodeReturnedArrayEvidence,
 	markJsonNullCells,
@@ -293,14 +294,14 @@ import {
 	type ResultSlot,
 	requireResultFields,
 	requireResultRowWidth,
-	requiresTextResultFormat,
 	resultJsonColumns,
 	statementProjectionFor,
+	writtenRead,
 } from './result-projection.js';
 
-type TextFieldParser = (value: string) => unknown;
 type DeferredFieldParser = (value: string | Buffer) => unknown;
-type ResultDecodingMode = boolean | 'cursor' | 'cursor-text';
+/** Leave a value as PostgreSQL sent it. */
+const asReceived = (value: string | Buffer): unknown => value;
 type NqlArrayCaptureSlot = {
 	readonly key: string;
 	readonly column: string;
@@ -458,43 +459,22 @@ function observeNqlArrayResult<T extends QueryResultRow>(
 					...(reason !== undefined && { reason }),
 				};
 }
-/** One entry per result position; only deferred numeric positions hold a parser. */
-const selectedNumericTextParsers = new WeakMap<
-	object,
-	readonly (TextFieldParser | undefined)[]
->();
-const cursorResultParsers = new WeakMap<
+/** The parser of each position of a result received unparsed. */
+const deferredResultParsers = new WeakMap<
 	object,
 	readonly DeferredFieldParser[]
 >();
 
-function restoreUnconvertedNumericFields(
-	result: QueryResult<unknown[]>,
-	slots: readonly BoundResultSlot[],
-	offset = 0,
-): void {
-	const parsers = selectedNumericTextParsers.get(result);
-	if (parsers === undefined) return;
-	for (const row of result.rows) {
-		for (const [index, slot] of slots.entries()) {
-			if (slot.conversion !== undefined) continue;
-			const fieldIndex = index + offset;
-			const parser = parsers[fieldIndex];
-			const value = row[fieldIndex];
-			if (typeof value === 'string' && parser !== undefined)
-				row[fieldIndex] = parser(value);
-		}
-	}
-}
-
-function restoreCursorParsedRow(
+/** Parse a row received unparsed, except the positions dbsp converts. */
+function parseDeferredRow(
 	row: unknown[],
 	slots: readonly BoundResultSlot[],
 	parsers: readonly DeferredFieldParser[],
+	offset = 0,
 ): void {
 	for (const [index, slot] of slots.entries()) {
 		if (slot.conversion !== undefined) continue;
-		const parser = parsers[index];
+		const parser = parsers[index + offset];
 		const value = row[index];
 		if (
 			(typeof value === 'string' || Buffer.isBuffer(value)) &&
@@ -572,7 +552,6 @@ import {
 
 type StreamRowMapper<T> = {
 	readonly positional?: true;
-	readonly textResults?: true;
 	readonly arrayInput?: readonly ArrayInputSite[];
 	readonly read: (result: QueryResult) => T[];
 };
@@ -791,7 +770,10 @@ type StatementExecutionOptions = {
 	/** Set only by execute()/executeWithMeta() for compiled parameterized SQL. */
 	readonly prepareEligible?: boolean;
 	readonly positional?: boolean;
-	readonly textResults?: ResultDecodingMode;
+	/** Ask for text results whatever the binary setting of the client. */
+	readonly textResults?: true;
+	/** Receive unparsed values, with the parser of each position beside them. */
+	readonly deferParsers?: true;
 	/** Return the text PostgreSQL sent, whatever parsers the application set. */
 	readonly serverText?: boolean;
 	readonly rawSqlStatement?: boolean;
@@ -5752,13 +5734,18 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const published = detachedPublishedParameters(
 			captureArrayInputSites(state.parameters, arrayInput),
 		);
+		const js = (expr as { readonly js?: ColumnJsReadType }).js;
+		const projection: ResultProjection | undefined =
+			js === undefined
+				? undefined
+				: { targets: [{ requestedRead: writtenRead(js) }] };
 		const compiled = compiledQueryFromProjection<T>({
 			sql,
 			parameters: published,
 			parameterSources: state.parameters,
 			columnMetadata: new Map(),
-			...(arrayInput !== undefined && {
-				resultProjection: encodeResultProjection(sql, undefined, arrayInput),
+			...((arrayInput !== undefined || projection !== undefined) && {
+				resultProjection: encodeResultProjection(sql, projection, arrayInput),
 			}),
 		});
 		rememberCompiledCapture(compiled, published);
@@ -6291,18 +6278,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			parameters,
 			{
 				positional: true,
+				textResults: true,
 				...(arrayInput !== undefined && { arrayInput }),
 				...(nqlArrayCapture !== undefined && { nqlArrayCapture }),
 				...(producer !== undefined && { markJsonNulls: true }),
-				...(cursorSlots !== undefined
-					? {
-							textResults: requiresTextResultFormat(projection)
-								? ('cursor-text' as const)
-								: ('cursor' as const),
-						}
-					: requiresTextResultFormat(projection)
-						? { textResults: true as const }
-						: {}),
+				// dbsp reads the private positions of these results itself.
+				...((cursorSlots !== undefined || matchInput !== undefined) && {
+					deferParsers: true as const,
+				}),
 				prepareEligible:
 					matchInput === undefined &&
 					!requiresUnnamedCompiledQuery(guardedQuery),
@@ -6369,17 +6352,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				return refuseNqlArrayCapture(nqlArrayCapture.producer, key);
 			return { key, typeOid: field.dataTypeID };
 		});
-		if (cursorSlots === undefined) {
+		const deferredParsers = deferredResultParsers.get(result);
+		const parseRow = (row: unknown[], offset = 0): void => {
+			if (deferredParsers === undefined) return;
 			try {
-				restoreUnconvertedNumericFields(
-					result,
-					slots,
-					matchInput === undefined ? 0 : 2,
-				);
+				parseDeferredRow(row, slots, deferredParsers, offset);
 			} catch (error) {
 				markCompletedStatementError(error);
 			}
-		}
+		};
 		// A checked batch update without RETURNING selects an empty list, one
 		// row per updated row: those rows carry no data, only the count.
 		let rows: readonly unknown[];
@@ -6395,13 +6376,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			for (const row of result.rows)
 				requireResultRowWidth(row, result.fields.length);
 			const aligned = decodeMatchInput(result.rows, matchInput);
-			rows = aligned.rows.map((row) =>
-				row === null ? null : materializeExecutedResultRow(row, slots),
-			);
+			rows = aligned.rows.map((row) => {
+				if (row === null) return null;
+				parseRow(row, 2);
+				return materializeExecutedResultRow(row, slots);
+			});
 			rowCount = aligned.rowCount;
 		} else {
-			const cursorParsers =
-				cursorSlots === undefined ? undefined : cursorResultParsers.get(result);
 			const jsonFields =
 				producer === undefined
 					? undefined
@@ -6440,13 +6421,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							return data;
 						}
 						requireResultRowWidth(row, result.fields.length);
-						if (cursorParsers !== undefined) {
-							try {
-								restoreCursorParsedRow(row, slots, cursorParsers);
-							} catch (error) {
-								markCompletedStatementError(error);
-							}
-						}
+						parseRow(row);
 						const data = materializeExecutedResultRow(
 							row.slice(0, cursorStart),
 							slots,
@@ -6523,13 +6498,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			{
 				positional: true,
 				...(arrayInput !== undefined && { arrayInput }),
-				...(requiresTextResultFormat(projection) && {
-					textResults: true as const,
-				}),
 				read: (result: QueryResult<unknown[]>) => {
 					const { fields, rows } = result;
 					const slots = bindResultProjection(projection, fields);
-					restoreUnconvertedNumericFields(result, slots);
 					const values = rows.map(
 						(row) => materializeExecutedResultRow(row, slots) as T,
 					);
@@ -6772,7 +6743,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					{
 						...(allowedScopeToken !== undefined && { allowedScopeToken }),
 						...(mapRows.positional && { positional: true }),
-						...(mapRows.textResults && { textResults: true }),
 					},
 				);
 				fetching = false;
@@ -7324,6 +7294,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		return this.withPinnedConnection(async (locked) => {
 			const pgLocked = locked as PgAdapter<DB>;
 			let acquired = false;
+			let grantUnknown = false;
 			let hasOriginalError = false;
 			let hasResult = false;
 			let originalError: unknown;
@@ -7335,7 +7306,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						lockKey.tryLockSql,
 						lockKey.parameters,
 					);
-					if (rows[0]?.acquired !== true) {
+					const answer: unknown = rows[0]?.acquired;
+					// PostgreSQL may have granted the lock: it is released below.
+					grantUnknown = typeof answer !== 'boolean';
+					if (!requireServerBoolean(answer, 'pg_try_advisory_lock')) {
 						result = { acquired: false };
 						hasResult = true;
 					} else {
@@ -7355,9 +7329,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				originalError = error;
 			}
 
-			if (acquired) {
+			if (acquired || grantUnknown) {
 				try {
-					await this.unlockAdvisoryLock(pgLocked, lockKey);
+					if (grantUnknown)
+						await pgLocked.executeRaw(lockKey.unlockSql, lockKey.parameters);
+					else await this.unlockAdvisoryLock(pgLocked, lockKey);
 				} catch (cleanupError) {
 					const lost = pgLocked.client && lostPgCheckout(pgLocked.client);
 					if (lost) {
@@ -7397,7 +7373,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			lockKey.unlockSql,
 			lockKey.parameters,
 		);
-		if (rows[0]?.unlocked !== true) {
+		if (!requireServerBoolean(rows[0]?.unlocked, 'pg_advisory_unlock')) {
 			throw new Error(
 				`pg_advisory_unlock returned false for ${lockKey.description}; the session did not hold the lock. Pool-owned connections are destroyed before reuse, but borrowed connections remain caller-owned.`,
 			);
@@ -9326,7 +9302,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			await this.executeQueryProtectingOpenTransaction<QueryResultRow>(
 				sql,
 				parameters,
-				{ rawSqlStatement: true },
+				{ rawSqlStatement: true, textResults: true },
 			);
 		return result.rows as T[];
 	}
@@ -9536,6 +9512,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				options.arrayInput,
 				options.nqlArrayCapture,
 				options.markJsonNulls,
+				options.deferParsers,
 				options.serverText,
 			);
 			if (client) {
@@ -9714,17 +9691,36 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		prepareEligible: boolean,
 		ownsSerializedClientForPreparedStatementReplay = false,
 		positional = false,
-		textResults: ResultDecodingMode = false,
+		textResults = false,
 		arrayInput?: ArrayInputCheck,
 		nqlArrayCapture?: NqlArrayCapture,
 		markJsonNulls = false,
+		deferParsers = false,
 		serverText = false,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],
 			name?: string,
 		): Promise<MaybeMultipleQueryResults<T>> => {
-			if (!positional && arrayInput === undefined) {
+			const poolOptions = isPoolClientLike(executor)
+				? undefined
+				: (executor.options as
+						| (Pool['options'] & { binary?: boolean })
+						| undefined);
+			// The physical client of a pool decides its format and its parsers.
+			const needsClient =
+				arrayInput !== undefined ||
+				nqlArrayCapture !== undefined ||
+				(poolOptions !== undefined &&
+					(positional ||
+						(textResults &&
+							(poolOptions.binary === true ||
+								pg.defaults.binary === true ||
+								poolOptions.Client !== undefined ||
+								poolOptions.onConnect !== undefined))));
+			const asksText = (client: Pool | PoolClient): boolean =>
+				textResults && (client as { binary?: boolean }).binary === true;
+			if (!positional && !needsClient && !asksText(executor)) {
 				if (name !== undefined)
 					return executor.query<T>({
 						name,
@@ -9742,46 +9738,23 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				...(values !== undefined && { values }),
 				...(serverText && { types: { getTypeParser: () => String } }),
 			};
-			const poolOptions = isPoolClientLike(executor)
-				? undefined
-				: (executor.options as Pool['options'] & {
-						binary?: boolean;
-						types?: { getTypeParser: typeof pg.types.getTypeParser };
-					});
-			// pg selects a parser for each position in its row description.
-			const numericTextParsers: (TextFieldParser | undefined)[] = [];
-			const cursorRead =
-				textResults === 'cursor' || textResults === 'cursor-text';
-			const cursorParsers: DeferredFieldParser[] | undefined = cursorRead
-				? []
-				: undefined;
-			const forceText = textResults === true || textResults === 'cursor-text';
-			if (textResults === true && poolOptions !== undefined) {
-				const selectedTypes = poolOptions.types ?? pg.types;
-				query.types = {
-					getTypeParser(oid, format) {
-						if (format === 'text' && (oid === 20 || oid === 1700)) {
-							numericTextParsers.push(selectedTypes.getTypeParser(oid, 'text'));
-							return (value: string) => value;
-						}
-						numericTextParsers.push(undefined);
-						return selectedTypes.getTypeParser(oid, format);
-					},
-				};
-			}
-			const submitOnClient = (client: PoolClient) => {
-				if (!serverText && typeof client.getTypeParser === 'function') {
+			const submitOnClient = async (
+				client: PoolClient,
+			): Promise<MaybeMultipleQueryResults<T>> => {
+				// pg selects a parser for each position in its row description.
+				const deferredParsers: DeferredFieldParser[] = [];
+				if (
+					positional &&
+					!serverText &&
+					typeof client.getTypeParser === 'function'
+				) {
 					query.types = {
 						getTypeParser(oid, format) {
-							if (
-								textResults === true &&
-								format === 'text' &&
-								(oid === 20 || oid === 1700)
-							) {
-								numericTextParsers.push(client.getTypeParser(oid, 'text'));
-								return (value: string) => value;
+							// dbsp converts int8 and numeric from their text, by position.
+							if (format === 'text' && (oid === 20 || oid === 1700)) {
+								if (deferParsers) deferredParsers.push(asReceived);
+								return asReceived;
 							}
-							if (textResults === true) numericTextParsers.push(undefined);
 							const parser = client.getTypeParser(oid, format);
 							// pg normalizes binary input to a Buffer in object mode.
 							// Give the same input to the selected client's parser.
@@ -9789,28 +9762,39 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								format === 'binary'
 									? (value) => parser(Buffer.from(value) as unknown as string)
 									: (value) => parser(String(value));
-							if (cursorParsers !== undefined) {
-								// pg selects a parser for each position in its row description.
-								cursorParsers.push(parse);
-								return (value: string) => value;
+							if (deferParsers) {
+								deferredParsers.push(parse);
+								return asReceived;
 							}
-							const marked = markJsonNulls && decodedJsonKind(oid) === 'json';
-							if (format === 'binary')
-								return marked
-									? markJsonNullCells(parse, (wire) =>
-											binaryJsonText(oid, wire),
-										)
-									: parse;
-							return marked ? markJsonNullCells(parser, String) : parser;
+							if (format === 'binary') return parse;
+							return markJsonNulls && decodedJsonKind(oid) === 'json'
+								? markJsonNullCells(parser, String)
+								: parser;
 						},
 					};
 				}
+				const complete = (
+					result: MaybeMultipleQueryResults<T>,
+				): MaybeMultipleQueryResults<T> => {
+					if (deferParsers && query.types !== undefined) {
+						const last = lastQueryResult(result);
+						// Earlier statements of one command also selected parsers.
+						deferredResultParsers.set(
+							last,
+							deferredParsers.slice(
+								deferredParsers.length - last.fields.length,
+							),
+						);
+					}
+					return result;
+				};
+				const forceText = asksText(client);
 				if (
-					!textResults &&
+					!forceText &&
 					arrayInput === undefined &&
 					nqlArrayCapture === undefined
 				)
-					return client.query<T>(query);
+					return complete(await client.query<T>(query));
 				return new Promise<MaybeMultipleQueryResults<T>>(
 					(completeQuery, reject) => {
 						const textQuery = new pg.Query<T>(query, (error, result) => {
@@ -9818,30 +9802,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								reject(error);
 								return;
 							}
-							if (cursorParsers !== undefined) {
-								cursorResultParsers.set(
-									lastQueryResult(result as MaybeMultipleQueryResults<T>),
-									cursorParsers,
-								);
-							} else if (textResults === true) {
-								const last = lastQueryResult(
-									result as MaybeMultipleQueryResults<T>,
-								);
-								// Earlier statements of one command also selected parsers.
-								selectedNumericTextParsers.set(
-									last,
-									numericTextParsers.slice(
-										numericTextParsers.length - last.fields.length,
-									),
-								);
-							}
 							const arrayRows = observedArrays?.();
 							if (arrayRows !== undefined)
 								capturedNqlArrayResults.set(
 									lastQueryResult(result as MaybeMultipleQueryResults<T>),
 									arrayRows,
 								);
-							completeQuery(result as MaybeMultipleQueryResults<T>);
+							completeQuery(complete(result as MaybeMultipleQueryResults<T>));
 						});
 						const observedArrays =
 							nqlArrayCapture === undefined
@@ -9873,17 +9840,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				);
 			};
 			if (isPoolClientLike(executor)) return submitOnClient(executor);
-			if (
-				arrayInput === undefined &&
-				nqlArrayCapture === undefined &&
-				poolOptions?.binary !== true &&
-				pg.defaults.binary !== true &&
-				poolOptions?.Client === undefined &&
-				poolOptions?.onConnect === undefined &&
-				(!textResults || poolOptions === undefined)
-			)
-				return executor.query<T>(query);
-			// Text conversion and binary pools need the chosen physical client's parser.
+			if (!needsClient) return executor.query<T>(query);
 			// Prepared-statement replay remains governed by the caller's ownership.
 			const client = await connectPgCheckout(executor);
 			let releaseError: Error | boolean | undefined;

@@ -83,12 +83,14 @@ export function decodeMatchInput(
 			throw new Error('returning({ matchInput }): invalid input ordinal');
 		if (aligned[position - 1] !== undefined)
 			throw new Error('returning({ matchInput }): repeated input ordinal');
-		if (typeof inserted !== 'boolean')
+		// PostgreSQL's own text when the result is received unparsed.
+		const present = inserted === true || inserted === 't';
+		if (!present && inserted !== false && inserted !== 'f')
 			throw new Error('returning({ matchInput }): invalid insert presence');
-		if (!inserted && !allowSkipped)
+		if (!present && !allowSkipped)
 			throw new Error('returning({ matchInput }): missing inserted row');
-		aligned[position - 1] = inserted ? row : null;
-		if (inserted) rowCount++;
+		aligned[position - 1] = present ? row : null;
+		if (present) rowCount++;
 	}
 	return { rows: aligned, rowCount };
 }

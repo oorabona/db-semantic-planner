@@ -51,6 +51,10 @@ import type {
 } from '../intent-ast.js';
 import { coerceReference, coerceValue, type ReferenceLeaf } from './coerce.js';
 import { InvalidOperationError } from './errors.js';
+import {
+	type ExpressionReadOptions,
+	namedExpression,
+} from './expression-read-options.js';
 import type { DistinctField } from './filters.js';
 import { isDistinctField as isDistinctFieldValue } from './filters.js';
 
@@ -112,14 +116,21 @@ export class ExpressionRef {
 	}
 
 	/**
-	 * Set an alias for this expression in SELECT.
+	 * Set an alias for this expression in SELECT, and optionally the JavaScript
+	 * type a `bigint` or `numeric` output is returned as.
 	 * Returns a new ExpressionRef — does not mutate.
+	 *
+	 * @example
+	 * fn('count', star()).as('n')                   // 3n
+	 * fn('count', star()).as('n', { js: 'number' }) // 3
 	 */
-	as<const TAlias extends string>(alias: TAlias): AliasedExpressionRef<TAlias> {
-		return new ExpressionRef({
-			...this.intent,
-			as: alias,
-		} as ExpressionIntent) as AliasedExpressionRef<TAlias>;
+	as<const TAlias extends string>(
+		alias: TAlias,
+		options?: ExpressionReadOptions,
+	): AliasedExpressionRef<TAlias> {
+		return new ExpressionRef(
+			namedExpression(this.intent, alias, options),
+		) as AliasedExpressionRef<TAlias>;
 	}
 
 	/** WHERE: expr = value */
@@ -241,12 +252,11 @@ class ExpressionPredicateRef extends ExpressionRef {
 
 	override as<const TAlias extends string>(
 		alias: TAlias,
+		options?: ExpressionReadOptions,
 	): PredicateExpressionRef & AliasedExprColumn<TAlias> {
-		return new ExpressionPredicateRef({
-			...this.intent,
-			as: alias,
-		} as StandaloneWhereExpressionIntent) as PredicateExpressionRef &
-			AliasedExprColumn<TAlias>;
+		return new ExpressionPredicateRef(
+			namedExpression(this.intent, alias, options),
+		) as PredicateExpressionRef & AliasedExprColumn<TAlias>;
 	}
 }
 
