@@ -3,9 +3,9 @@
  * Runs statements sequentially within a transaction.
  */
 import {
+	connectPgCheckout,
 	queryPgCheckout,
 	releasePgCheckout,
-	watchPgCheckout,
 } from '@dbsp/adapter-pgsql/internal';
 import type { Pool } from 'pg';
 import { getPool } from './connection-manager.js';
@@ -32,7 +32,7 @@ export async function handleSchemaApply(
 	}
 
 	const pool = getPoolFn(connectionId);
-	const client = watchPgCheckout(await pool.connect());
+	const client = await connectPgCheckout(pool);
 	const run = (sql: string) => queryPgCheckout(client, () => client.query(sql));
 	try {
 		await run('BEGIN');

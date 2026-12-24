@@ -6,10 +6,10 @@ import {
 	validateRecursiveSetOperation,
 } from '@dbsp/core/internal';
 import {
+	connectPgCheckout,
 	lostPgCheckout,
 	notePgCheckoutError,
 	releasePgCheckout,
-	watchPgCheckout,
 } from './pool-checkout.js';
 import { assertRelationalOutput } from './relational-output.js';
 /**
@@ -6561,7 +6561,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 
 			// Otherwise, acquire a client and create a transaction
 			const pool = adapter.requireConnection(operation) as Pool;
-			const client = watchPgCheckout(await pool.connect());
+			const client = await connectPgCheckout(pool);
 			let begun = false;
 			let committed = false;
 			let streamFailed = false;
@@ -7008,8 +7008,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							);
 						}
 					} catch (cleanupErr) {
-						const lost = lostPgCheckout(client);
-						if (lost) raise(streamError ?? lost);
 						if (streamError !== undefined) {
 							raise(
 								createCleanupFailureError(
@@ -7752,7 +7750,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 		return this.observeChildTransaction(
 			(async () => {
-				const client = watchPgCheckout(await pool.connect());
+				const client = await connectPgCheckout(pool);
 				let releaseError: Error | boolean | undefined;
 				try {
 					return await this.transactionWithClientTransaction(
@@ -8445,7 +8443,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		signal: AbortSignal | undefined,
 		createAbortError: () => Error,
 	): Promise<PoolClient> {
-		if (signal === undefined) return watchPgCheckout(await pool.connect());
+		if (signal === undefined) return await connectPgCheckout(pool);
 		return new Promise<PoolClient>((deliver, reject) => {
 			let abandoned = false;
 			const onAbort = (): void => {
@@ -8455,7 +8453,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			signal.addEventListener('abort', onAbort, { once: true });
 			void (async () => {
 				try {
-					const client = watchPgCheckout(await pool.connect());
+					const client = await connectPgCheckout(pool);
 					if (abandoned) this.releaseClient(client);
 					else deliver(client);
 				} catch (error) {
@@ -9534,7 +9532,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				this.poisonClientScope(
 					client,
 					allowedScopeToken,
-					new PgTransactionAbortedError(error),
+					new PgTransactionAbortedError(
+						// PostgreSQL's error stays the direct cause for the next calls.
+						lostPgCheckout(client)?.cause ?? error,
+					),
 				);
 			}
 		}
@@ -9845,7 +9846,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				return executor.query<T>(query);
 			// Text conversion and binary pools need the chosen physical client's parser.
 			// Prepared-statement replay remains governed by the caller's ownership.
-			const client = watchPgCheckout(await executor.connect());
+			const client = await connectPgCheckout(executor);
 			let releaseError: Error | boolean | undefined;
 			try {
 				return await submitOnClient(client);

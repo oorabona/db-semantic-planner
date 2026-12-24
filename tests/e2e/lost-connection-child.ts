@@ -5,11 +5,13 @@
  */
 import { setTimeout } from 'node:timers/promises';
 import {
+	acquirePgTransitionClient,
 	createPgAdapter,
 	createPgPhysicalModel,
 	migratePg,
 	type PgAdapter,
 	type PgApplicationStepTx,
+	withGeneratedPostconditionSession,
 	withPgTransitionRunLock,
 } from '@dbsp/adapter-pgsql';
 import { schema as defineSchema } from '@dbsp/core';
@@ -68,18 +70,18 @@ const threeRows = [
 ] satisfies Parameters<PgAdapter['streamRaw']>;
 const applicationFailure = new Error('application failure');
 
-/** Waits until PostgreSQL runs a statement of the client dbsp holds. */
-async function running(statement: string): Promise<void> {
+/** Waits until PostgreSQL runs `pg_sleep()` for the client dbsp holds. */
+async function sleeping(): Promise<void> {
 	const { processID } = clients.at(-1) as unknown as { processID: number };
 	for (let attempt = 0; attempt < 200; attempt++) {
 		const { rowCount } = await admin.query(
-			"SELECT FROM pg_catalog.pg_stat_activity WHERE pid = $1 AND state = 'active' AND query = $2",
-			[processID, statement],
+			"SELECT FROM pg_catalog.pg_stat_activity WHERE pid = $1 AND wait_event = 'PgSleep'",
+			[processID],
 		);
 		if (rowCount) return;
 		await setTimeout(50);
 	}
-	throw new Error(`PostgreSQL never ran ${statement}`);
+	throw new Error('PostgreSQL never ran the statement');
 }
 
 /** Fails when the caller is told before a callback that still works has ended. */
@@ -101,10 +103,11 @@ async function untilTheEnd(
 }
 /** Ends the backend while the statement of the callback is running. */
 async function loseDuring(statement: Promise<unknown>): Promise<unknown> {
-	const [, result] = await Promise.allSettled([
-		running(sleep).then(() => lose()),
+	const [losing, result] = await Promise.allSettled([
+		sleeping().then(() => lose()),
 		statement,
 	]);
+	if (losing.status === 'rejected') throw losing.reason;
 	if (result.status === 'rejected') throw result.reason;
 	return result.value;
 }
@@ -169,7 +172,7 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 					'INSERT INTO pg_temp.employees VALUES (1)',
 				])
 					await tx.executeRaw(sql);
-				losing = running('COMMIT').then(() => lose());
+				losing = sleeping().then(() => lose());
 			});
 		} finally {
 			await losing;
@@ -194,7 +197,12 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 			(work) =>
 				adapter.transaction(
 					async (tx) => {
-						await tx.transaction(() => lose()).catch(() => {});
+						await tx
+							.transaction(async () => {
+								await lose();
+								throw applicationFailure;
+							})
+							.catch(() => {});
 						await work();
 					},
 					{ transactionTimeoutMs: 20_000 },
@@ -276,11 +284,19 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 			}) as typeof client.query;
 			return (pinned as PgAdapter).introspect({ schema: target });
 		}),
-	'advisory lock': () =>
-		adapter.withAdvisoryLock(1789n, async (locked) => {
-			await locked.executeRaw('SELECT 1');
-			await lose();
+	'transaction, running fetch': () =>
+		adapter.transaction(async (tx) => {
+			const rows = (tx as PgAdapter).streamRaw(sleep);
+			await loseDuring(rows.next());
 		}),
+	'transaction, second call': () =>
+		adapter.transaction(async (tx) => {
+			await lose();
+			await tx.executeRaw('SELECT 1').catch(() => {});
+			return tx.executeRaw('SELECT 1');
+		}),
+	'advisory lock': () =>
+		untilTheEnd((work) => adapter.withAdvisoryLock(1789n, work)),
 	'advisory lock, error of the callback': () =>
 		adapter.withAdvisoryLock(1789n, async () => {
 			await lose();
@@ -290,6 +306,13 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 	'nested scratch scope': () =>
 		adapter.transaction((tx) =>
 			(tx as PgAdapter).withScratchScope(() => lose()),
+		),
+	'nested scratch scope, error of the callback': () =>
+		adapter.transaction((tx) =>
+			(tx as PgAdapter).withScratchScope(async () => {
+				await lose();
+				throw applicationFailure;
+			}),
 		),
 	stream: async () => {
 		for await (const _ of adapter.streamRaw(...threeRows)) await lose();
@@ -317,6 +340,20 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 		withPgTransitionRunLock(pool, 'run-1', async (target) => {
 			const { session } = await acquireExclusiveTransitionLease(target);
 			return planOperationSession(session).query(endsItsSession);
+		}),
+	'transition client, call after its session ended': async () => {
+		const lease = await acquirePgTransitionClient(pool);
+		try {
+			await lease.query(endsItsSession).catch(() => {});
+			return await lease.query('SELECT 1');
+		} finally {
+			await lease.release();
+		}
+	},
+	'postcondition check, next call': () =>
+		withGeneratedPostconditionSession(pool, async (session) => {
+			await lose();
+			return session.query('SELECT 1');
 		}),
 	'run lock, end': () =>
 		withPgTransitionRunLock(pool, 'run-1', async () => {

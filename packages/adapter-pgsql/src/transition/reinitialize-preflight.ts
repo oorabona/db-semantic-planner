@@ -9,7 +9,7 @@ import type {
 	ReinitializePreflightReport,
 	ReinitializePreflightScopeReport,
 } from '@dbsp/types/internal';
-import { endPgCheckout, watchPgCheckout } from '../pool-checkout.js';
+import { connectPgCheckout, endPgCheckout } from '../pool-checkout.js';
 import { validateIdentifier } from '../validate.js';
 import {
 	DBSP_LEDGER_EVENT_TABLE,
@@ -842,7 +842,7 @@ async function processScope(
 	lineageMismatchPolicy: LineageMismatchPolicy = 'archive',
 	discardClient = false,
 ): Promise<ConvergeInitializationScopeReport> {
-	const client = watchPgCheckout(await pool.connect());
+	const client = await connectPgCheckout(pool);
 	let begun = false;
 	let failed = false;
 	let releaseFailure: unknown;
@@ -1114,7 +1114,7 @@ async function runPgReinitializePreflightInternal(
 	const homes = homesFor(options.schemas);
 	// Initialization for migratePg owns these checkouts until disposal.
 	const discardClients = output === undefined;
-	const inspectionClient = watchPgCheckout(await options.pool.connect());
+	const inspectionClient = await connectPgCheckout(options.pool);
 	let inspections: readonly ReinitializePreflightScopeInspection[];
 	let inspectionBegun = false;
 	let failed = false;
@@ -1421,7 +1421,7 @@ async function readChainAddresses(
 	pool: PgReinitializePreflightPool,
 	homes: readonly LedgerHome[],
 ): Promise<ReadonlySet<string>> {
-	const client = watchPgCheckout(await pool.connect());
+	const client = await connectPgCheckout(pool);
 	let begun = false;
 	let failed = false;
 	let releaseFailure: unknown;

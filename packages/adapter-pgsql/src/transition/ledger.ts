@@ -11,7 +11,7 @@ import {
 	ledgerAddressKey,
 	ledgerAddressParentJson,
 } from '@dbsp/types/internal';
-import { releasePgCheckout, watchPgCheckout } from '../pool-checkout.js';
+import { connectPgCheckout, releasePgCheckout } from '../pool-checkout.js';
 import { validateIdentifier } from '../validate.js';
 import {
 	DBSP_LEDGER_EVENT_TABLE,
@@ -952,7 +952,7 @@ export async function readPgLedgerReservationsForPair(
 	// first: BEGIN and SAVEPOINT on Pool.query() can otherwise land on different
 	// PostgreSQL backends, which is indistinguishable from autocommit here.
 	if (isPoolQueryable(executor)) {
-		const session = watchPgCheckout(await executor.connect());
+		const session = await connectPgCheckout(executor);
 		let releaseError: Error | undefined;
 		try {
 			return await readPgLedgerReservationsForPairOwnTransaction(

@@ -15,12 +15,12 @@ import {
 	readPgLedgerReservationsForPair,
 	recoverPgOutcomeClaim,
 } from '@dbsp/adapter-pgsql/internal';
-import { schema } from '@dbsp/core';
+import { createOrm, schema } from '@dbsp/core';
 import { acquireExclusiveTransitionLease } from '@dbsp/core/internal';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { executeDdl } from '../../packages/cli/src/ddl-executor.js';
-import { createSchema, dropSchema } from './testkit/index.js';
+import { createSchema, dropSchema, getTestPool } from './testkit/index.js';
 
 const SCHEMA = 'lost_connection_e2e';
 const MIGRATED = 'lost_connection_migrated_e2e';
@@ -79,6 +79,8 @@ const own = 'the error of the callback';
 beforeAll(async () => {
 	await createSchema(SCHEMA);
 	await createSchema(MIGRATED);
+	const pool = await getTestPool();
+	await pool.query(`CREATE TABLE "${SCHEMA}".binary_employees (id integer)`);
 });
 afterAll(async () => {
 	await dropSchema(SCHEMA);
@@ -88,6 +90,16 @@ afterAll(async () => {
 describe('a connection lost while dbsp holds it', () => {
 	it.each([
 		['transaction, next call', [lostKilled, killed]],
+		[
+			'transaction, second call',
+			[
+				{
+					message:
+						'PostgreSQL transaction is aborted because a statement failed inside a dbsp-managed scope and that failure was caught. Roll back the surrounding transaction; the swallowed statement failure is the cause worth reporting.',
+				},
+				killed,
+			],
+		],
 		['transaction, end', [lostKilled, killed]],
 		['transaction, running statement', [killed]],
 		['transaction, running commit', [killed]],
@@ -105,6 +117,7 @@ describe('a connection lost while dbsp holds it', () => {
 		['pinned, stream, error of the callback', own],
 		['transaction, stream', [lostKilled, killed]],
 		['transaction, stream, early break', [lostKilled, killed]],
+		['transaction, running fetch', [killed]],
 		['pinned, introspection', [killed]],
 		[
 			'advisory lock',
@@ -118,12 +131,15 @@ describe('a connection lost while dbsp holds it', () => {
 		],
 		['advisory lock, error of the callback', own],
 		['nested scratch scope', [lostKilled, killed]],
+		['nested scratch scope, error of the callback', own],
 		['scratch scope', [lostKilled, killed]],
 		['stream', [lostKilled, killed]],
 		['stream, early break', [lostKilled, killed]],
 		['run lock, next call', [lostKilled, killed]],
 		['run lock, call after its session ended', [lostKilled, killed]],
 		['run lock, operation that ends the session', [killed]],
+		['transition client, call after its session ended', [lostKilled, killed]],
+		['postcondition check, next call', [lostKilled, killed]],
 		// An error the callback received is reported as the callback's.
 		[
 			'application step, next call',
@@ -210,7 +226,13 @@ describe('listeners on a client that keeps working', () => {
 				scratch.executeRaw('SELECT 1'),
 			),
 		'statement of a binary pool': (pool) =>
-			adapterOf(pool).executeRaw('SELECT 1'),
+			createOrm({
+				schema: schema({ binary_employees: { id: 'integer' } }),
+				adapter: createPgAdapter(pool),
+			})
+				.withSchema(SCHEMA)
+				.select('binary_employees')
+				.all(),
 		'introspection of the current schema': (pool) =>
 			adapterOf(pool).introspect(),
 		'introspection of a named schema': (pool) =>
@@ -270,8 +292,10 @@ describe('listeners on a client that keeps working', () => {
 			});
 			const clients: pg.PoolClient[] = [];
 			const listeners: number[] = [];
+			const ofTheApplication = () => {};
 			pool.on('connect', (client) => {
 				clients.push(client);
+				client.on('error', ofTheApplication);
 				const query = client.query;
 				client.query = function (this: unknown, ...args: unknown[]) {
 					listeners.push(client.listenerCount('error'));
@@ -281,10 +305,10 @@ describe('listeners on a client that keeps working', () => {
 			try {
 				await uses[use]?.(pool);
 				expect(listeners.length).toBeGreaterThan(0);
-				expect(listeners.filter((count) => count !== 1)).toEqual([]);
-				// Only the listener of the pool is left.
+				expect(listeners.filter((count) => count !== 2)).toEqual([]);
+				// The listeners of the pool and of the application are left.
 				expect(clients.map((client) => client.listenerCount('error'))).toEqual(
-					clients.map(() => 1),
+					clients.map(() => 2),
 				);
 			} finally {
 				await pool.end();

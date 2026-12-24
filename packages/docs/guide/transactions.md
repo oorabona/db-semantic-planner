@@ -73,13 +73,13 @@ When either session-ending limit expires, `transaction()` rejects with `PgTransa
 
 ## Losing the connection
 
-PostgreSQL can end a connection at any time: an administrator ends the session, the server restarts, or a limit configured on the server expires. On a connection from the pool, dbsp then rejects, and the connection leaves the pool. The `cause` of the error is the one PostgreSQL sent, for example with the code `57P01`. A statement that was running rejects with PostgreSQL's error itself.
+PostgreSQL can end a connection at any time: an administrator ends the session, the server restarts, or a limit configured on the server expires. The connection then leaves the pool, and what your call returns depends on the scope below. The `cause` of dbsp's error is the one PostgreSQL sent, for example with the code `57P01`, or the driver's error when PostgreSQL sent none. A statement that was running rejects with that error itself.
 
 - **`transaction()` and streams** reject, and PostgreSQL rolls the transaction back. If the connection is lost while the commit itself is running, the call rejects too, but the commit may have succeeded: check your data before you retry.
 - **`withPinnedConnection()`** rejects only if a statement runs or is sent after the loss. Otherwise it returns the callback's result, because each completed statement is already committed.
 - **`withAdvisoryLock()`** rejects even if every statement succeeded. PostgreSQL released the lock when the connection ended, so another session may have entered while your callback was still running. Work that was already committed stays committed.
 
-If the callback is doing other work at that moment, dbsp reports the loss at the callback's next statement, or when the callback ends. dbsp cannot stop your code, and rejecting earlier would let you retry while the first attempt is still running. The two session-ending limits of the previous section, set as options, reject without waiting for the callback.
+If the callback is doing other work at that moment, dbsp reports the loss at the callback's next statement. If there is none, the scopes that reject do so when the callback ends. dbsp cannot stop your code, and rejecting earlier would let you retry while the first attempt is still running. The two session-ending limits of the previous section, set as options, reject without waiting for the callback.
 
 After a loss during the commit, look for the result of the first attempt before you retry. Finding it proves that the commit succeeded. Not finding it proves nothing: PostgreSQL may still be finishing the first commit. So make the second attempt harmless too. Here the user's id is chosen before the transaction, and the insert does nothing if that id exists. The example ends its own session on the first attempt, before the commit:
 

@@ -221,6 +221,7 @@ describe('connect', () => {
 		mockPoolQuery.mockRejectedValueOnce(new Error('connection refused'));
 		await expect(connect(baseParams)).rejects.toThrow('connection refused');
 		expect(mockRelease).toHaveBeenCalled();
+		expect(mockEnd).toHaveBeenCalledTimes(1);
 	});
 
 	it('survives an idle connection PostgreSQL ends', async () => {

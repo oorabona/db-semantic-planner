@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { IntrospectedModelIR } from '@dbsp/adapter-pgsql';
 import { introspect } from '@dbsp/adapter-pgsql';
+import {
+	connectPgCheckout,
+	releasePgCheckout,
+} from '@dbsp/adapter-pgsql/internal';
 import { Pool } from 'pg';
 
 export type SslMode =
@@ -104,8 +108,7 @@ function buildPool(
 }
 
 async function establishPool(pool: Pool): Promise<void> {
-	const client = await pool.connect();
-	client.release();
+	releasePgCheckout(await connectPgCheckout(pool));
 }
 
 async function endAfterFailedConnection(pool: Pool): Promise<void> {

@@ -5,9 +5,9 @@
  */
 
 import {
+	connectPgCheckout,
 	queryPgCheckout,
 	releasePgCheckout,
-	watchPgCheckout,
 } from '@dbsp/adapter-pgsql/internal';
 import pg from 'pg';
 
@@ -191,7 +191,7 @@ export async function createDbConnection(
 					'Transaction already active. Use .commit or .rollback first.',
 				);
 			}
-			const client = watchPgCheckout(await pool.connect());
+			const client = await connectPgCheckout(pool);
 			txClient = client;
 			try {
 				await queryPgCheckout(client, () => client.query('BEGIN'));

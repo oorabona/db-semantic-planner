@@ -11,6 +11,7 @@ import type {
 } from '@dbsp/types';
 import type { Pool, PoolClient } from 'pg';
 import {
+	connectPgCheckout,
 	endPgCheckout,
 	lostPgCheckout,
 	queryPgCheckout,
@@ -187,7 +188,7 @@ export async function withPgTransitionRunLock<T>(
 	runId: string,
 	callback: (target: ExclusiveTransitionTarget) => Promise<T>,
 ): Promise<PgTransitionRunLockResult<T>> {
-	const client = watchPgCheckout(await pool.connect());
+	const client = await connectPgCheckout(pool);
 	const key = advisoryKey(runId);
 	let locked = false;
 	let bodyFailed = false;
@@ -320,7 +321,7 @@ export async function withPgTransitionRunLock<T>(
 						'PostgreSQL transition run lock cleanup failed: pg_advisory_unlock did not confirm ownership',
 					);
 			} catch (error) {
-				if (!isDeadPgConnectionError(error))
+				if (!lostPgCheckout(client) && !isDeadPgConnectionError(error))
 					cleanupFailure = new Error(
 						`PostgreSQL transition run lock cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
 					);

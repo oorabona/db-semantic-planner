@@ -8,6 +8,8 @@
  * watched here: its events belong to the application.
  */
 
+import pg, { type Pool, type PoolClient } from 'pg';
+
 type ErrorListener = (error: Error) => void;
 
 interface PgCheckout {
@@ -35,12 +37,15 @@ function lostConnectionError(cause: Error): Error {
 	);
 }
 
-/** Watches a client just taken from a pool. Release it with `releasePgCheckout()`. */
+/** Watches a client just taken from a pool. */
 export function watchPgCheckout<Client extends object>(client: Client): Client {
 	const emitter = client as {
 		on?: (event: 'error', listener: ErrorListener) => unknown;
 		removeListener?: (event: 'error', listener: ErrorListener) => unknown;
 	};
+	// The structural pools of the transition APIs need not be event emitters.
+	const listens =
+		emitter.on !== undefined && emitter.removeListener !== undefined;
 	checkouts.get(client)?.stopListening();
 	const checkout: PgCheckout = {
 		stopListening: () => emitter.removeListener?.('error', onError),
@@ -49,9 +54,30 @@ export function watchPgCheckout<Client extends object>(client: Client): Client {
 		checkout.lost ??= lostConnectionError(checkout.fatal ?? error);
 	};
 	checkouts.set(client, checkout);
-	// The structural pools of the transition APIs need not be event emitters.
-	emitter.on?.('error', onError);
+	if (listens) emitter.on?.('error', onError);
 	return client;
+}
+
+/**
+ * Takes a client from a pool and watches it. Release it with
+ * `releasePgCheckout()`. A server can send its greeting and the end of the
+ * session together: node-postgres handles both before a promise continues, so a
+ * pool of node-postgres gives its client through the callback.
+ */
+export function connectPgCheckout(pool: Pool): Promise<PoolClient>;
+export function connectPgCheckout<Client extends object>(pool: {
+	connect(): Promise<Client>;
+}): Promise<Client>;
+export function connectPgCheckout(
+	pool: Pool | { connect(): Promise<object> },
+): Promise<object> {
+	if (!(pool instanceof pg.Pool)) return pool.connect().then(watchPgCheckout);
+	return new Promise((resolve, reject) => {
+		pool.connect((error, client) => {
+			if (client === undefined) reject(error);
+			else resolve(watchPgCheckout(client));
+		});
+	});
 }
 
 /** The loss of a client dbsp took from a pool, or `undefined` while it works. */
@@ -68,8 +94,10 @@ export function notePgCheckoutError(client: object, error: unknown): void {
 	if (checkout === undefined || !(error instanceof Error)) return;
 	const { code, severity } = error as { code?: unknown; severity?: unknown };
 	if (severity === 'FATAL' || severity === 'PANIC') {
+		// PostgreSQL's reason replaces a socket error that came first.
 		checkout.fatal ??= error;
-		checkout.lost ??= lostConnectionError(error);
+		if (checkout.lost?.cause !== checkout.fatal)
+			checkout.lost = lostConnectionError(checkout.fatal);
 	} else if (
 		// PostgreSQL localizes severity, so only the driver's event confirms this.
 		severity !== 'ERROR' &&

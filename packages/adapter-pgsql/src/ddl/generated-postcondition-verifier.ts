@@ -6,9 +6,9 @@ import {
 	stripDbTypeSchema,
 } from '../db-type.js';
 import {
+	connectPgCheckout,
 	queryPgCheckout,
 	releasePgCheckout,
-	watchPgCheckout,
 } from '../pool-checkout.js';
 import {
 	applyPgGeneratedDdlSettings,
@@ -200,7 +200,7 @@ export async function withGeneratedPostconditionSession<T>(
 	work: (session: GeneratedPostconditionSession) => Promise<T>,
 	lockTimeoutMs?: number,
 ): Promise<T> {
-	const client = watchPgCheckout(await executor.connect());
+	const client = await connectPgCheckout(executor);
 	let result!: T;
 	let failed = false;
 	let failure: unknown;

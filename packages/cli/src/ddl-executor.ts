@@ -6,8 +6,8 @@
  */
 
 import {
+	connectPgCheckout,
 	releasePgCheckout,
-	watchPgCheckout,
 } from '@dbsp/adapter-pgsql/internal';
 import type { Pool, PoolClient } from 'pg';
 
@@ -50,7 +50,7 @@ export async function executeDdl(
 	let client: PoolClient | undefined;
 	let releaseError: unknown;
 	try {
-		client = watchPgCheckout(await pool.connect());
+		client = await connectPgCheckout(pool);
 		await client.query('BEGIN');
 
 		for (const stmt of statements) {
