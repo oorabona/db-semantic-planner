@@ -5,20 +5,20 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	fn,
 	inSubquery,
 	literal,
 	not,
+	notExistsSubquery,
 	or,
 	outerRef,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
 	star,
 	subquery,
 } from '@dbsp/core';
-import { rawNotExists } from '@dbsp/core/internal';
 import type { ModelIR, QueryIntent, WhereIntent } from '@dbsp/types';
 import { expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -45,7 +45,7 @@ const existenceBody = (from: string, where: WhereIntent) =>
 const dump = (body: WhereIntent) =>
 	orm
 		.select('users')
-		.where(rawExists(existenceBody('posts', body)))
+		.where(existsSubquery(existenceBody('posts', body)))
 		.dump();
 
 it('child alias exact SQL', () => {
@@ -95,12 +95,12 @@ it('validates the IN field list before the relation rewrite (#1174)', () => {
 it('keeps EXISTS modifier and placement refusals ahead of projection validation (#1141)', () => {
 	const select = { type: 'fields', fields: ['id'] } as const;
 	const unsupportedLimit = expect.objectContaining({
-		message: 'LIMIT in a rawExists subquery body is not supported yet (#1087).',
+		message: 'LIMIT in an EXISTS subquery body is not supported yet (#1087).',
 		construct: 'LIMIT',
-		position: 'rawExists subquery body',
+		position: 'EXISTS subquery body',
 		issue: 1087,
 	});
-	const limited = rawExists(
+	const limited = existsSubquery(
 		new SubqueryExpression({ type: 'select', from: 'posts', select, limit: 1 }),
 	);
 	expect(() => orm.select('users').where(limited).dump()).toThrow(
@@ -110,7 +110,7 @@ it('keeps EXISTS modifier and placement refusals ahead of projection validation 
 		[{ orderBy: [{ field: 'score', direction: 'asc' }] }, 'ORDER BY'],
 		[{ include: [{ relation: 'author' }] }, 'include'],
 	] as const) {
-		const body = rawExists(
+		const body = existsSubquery(
 			new SubqueryExpression({
 				type: 'select',
 				from: 'posts',
@@ -121,12 +121,12 @@ it('keeps EXISTS modifier and placement refusals ahead of projection validation 
 		expect(() => orm.select('users').where(body).dump()).toThrow(
 			expect.objectContaining({
 				construct,
-				position: 'rawExists subquery body',
+				position: 'EXISTS subquery body',
 				issue: 1087,
 			}),
 		);
 	}
-	const inner = rawExists(
+	const inner = existsSubquery(
 		new SubqueryExpression({ type: 'select', from: 'posts', limit: 1 }),
 	);
 	for (const outer of [
@@ -136,10 +136,10 @@ it('keeps EXISTS modifier and placement refusals ahead of projection validation 
 		expect(() =>
 			orm
 				.select('users')
-				.where(rawExists(outer.where(inner)))
+				.where(existsSubquery(outer.where(inner)))
 				.dump(),
 		).toThrow(unsupportedLimit);
-	const projected = rawExists(orm.select('posts').columns(['id']));
+	const projected = existsSubquery(orm.select('posts').columns(['id']));
 	expect(() => orm.select('users').where(projected).dump()).toThrow(
 		'An EXISTS or NOT EXISTS body cannot have an explicit projection.',
 	);
@@ -196,7 +196,7 @@ for (const shape of shapes)
 			.where(
 				and(
 					eq('score', 1),
-					rawExists(
+					existsSubquery(
 						existenceBody('posts', and(eq('score', 2), shape.wrap(scalar))),
 					),
 					eq('score', 4),
@@ -209,16 +209,16 @@ for (const shape of shapes)
 		expect(result.params).toEqual(shape.params);
 	});
 
-it('nested rawExists same table allocates a distinct alias', () => {
-	const result = dump(rawExists(existenceBody('posts', eq('score', 3))));
+it('nested existsSubquery same table allocates a distinct alias', () => {
+	const result = dump(existsSubquery(existenceBody('posts', eq('score', 3))));
 	expect(result.sql).toBe(
 		'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $1))',
 	);
 	expect(result.params).toEqual([3]);
 });
-it('nested rawExists distinct alias outcome', () => {
+it('nested existsSubquery distinct alias outcome', () => {
 	const result = dump(
-		rawExists(
+		existsSubquery(
 			existenceBody(
 				'comments',
 				and(eq('postId', outerRef('id')), eq('score', 3)),
@@ -271,7 +271,7 @@ for (const position of ['raw', 'scalar', 'in'] as const) {
 		const q = subquery('posts').select('id').where(condition);
 		const predicate: WhereIntent =
 			position === 'raw'
-				? rawExists(existenceBody('posts', condition))
+				? existsSubquery(existenceBody('posts', condition))
 				: position === 'in'
 					? inSubquery('id', q)
 					: {
@@ -325,9 +325,9 @@ for (const position of ['raw', 'scalar', 'in'] as const) {
 	});
 }
 
-for (const kind of ['rawExists', 'rawNotExists'] as const) {
+for (const kind of ['existsSubquery', 'notExistsSubquery'] as const) {
 	const predicate = (body: SubqueryExpression) => ({
-		...rawExists(body),
+		...existsSubquery(body),
 		kind,
 	});
 	it(`FILTER ${kind} body uses model array type`, () => {
@@ -340,7 +340,7 @@ for (const kind of ['rawExists', 'rawNotExists'] as const) {
 			])
 			.dump();
 		expect(result.sql).toBe(
-			`SELECT count(*) FILTER (WHERE ${kind === 'rawNotExists' ? 'NOT (' : ''}EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = ANY ($1))${kind === 'rawNotExists' ? ')' : ''}) AS n FROM users`,
+			`SELECT count(*) FILTER (WHERE ${kind === 'notExistsSubquery' ? 'NOT (' : ''}EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = ANY ($1))${kind === 'notExistsSubquery' ? ')' : ''}) AS n FROM users`,
 		);
 		expect(result.params).toEqual([[]]);
 	});
@@ -411,19 +411,19 @@ for (const sibling of [false, true]) {
 	});
 }
 
-it('rawExists sibling then nested same table has unique aliases and immediate outerRef', () => {
+it('existsSubquery sibling then nested same table has unique aliases and immediate outerRef', () => {
 	const result = orm
 		.select('users')
 		.where(
 			and(
-				rawExists(existenceBody('posts', eq('score', 0))),
-				rawExists(
+				existsSubquery(existenceBody('posts', eq('score', 0))),
+				existsSubquery(
 					existenceBody(
 						'posts',
 						and(
 							eq('score', 1),
 							eq('id', outerRef('id')),
-							rawExists(
+							existsSubquery(
 								existenceBody(
 									'posts',
 									and(eq('score', 2), eq('id', outerRef('id'))),
@@ -470,9 +470,9 @@ it('reads an authored body once however many EXISTS enclose it (#1492)', () => {
 			return undefined;
 		},
 	});
-	let where: WhereIntent = rawExists(existenceBody('posts', body));
+	let where: WhereIntent = existsSubquery(existenceBody('posts', body));
 	for (let level = 1; level < 25; level++)
-		where = rawExists(existenceBody('posts', and(eq('id', 1), where)));
+		where = existsSubquery(existenceBody('posts', and(eq('id', 1), where)));
 	expect(dump(where).params).toEqual(Array(24).fill(1));
 	expect(reads).toBe(1);
 });
@@ -482,7 +482,7 @@ it('compiles 400 nested EXISTS bodies (#1498)', () => {
 	let where: WhereIntent = eq('id', 400);
 	// dump() adds the outermost of the 400 bodies.
 	for (let level = 399; level > 0; level--)
-		where = and(eq('id', level), rawExists(existenceBody('posts', where)));
+		where = and(eq('id', level), existsSubquery(existenceBody('posts', where)));
 	const result = dump(where);
 	const bodies = Array.from({ length: 400 }, (_, level) => {
 		const alias = level === 0 ? 'posts_sq' : `posts_sq_${level}`;
@@ -531,10 +531,10 @@ it('names the modifier or the placement of an IN body before its star (#1497)', 
 
 it('qualified outerRef binds nearest enclosing same-table query at depth three', () => {
 	const result = dump(
-		rawExists(
+		existsSubquery(
 			existenceBody(
 				'posts',
-				rawExists(existenceBody('posts', eq('id', outerRef('posts.id')))),
+				existsSubquery(existenceBody('posts', eq('id', outerRef('posts.id')))),
 			),
 		),
 	);
@@ -557,7 +557,7 @@ for (const table of ['t'.repeat(63)]) {
 		const alias = `${prefix}_sq`;
 		const result = longOrm
 			.select(table)
-			.where(rawExists(existenceBody(table, eq('id', outerRef('id')))))
+			.where(existsSubquery(existenceBody(table, eq('id', outerRef('id')))))
 			.dump();
 		expect(new TextEncoder().encode(alias).length).toBe(63);
 		expect(result.sql).toBe(
@@ -619,25 +619,27 @@ const STAFF =
 it.each([
 	[
 		'EXISTS',
-		companyOrm.select('departments').where(rawExists(staff())),
+		companyOrm.select('departments').where(existsSubquery(staff())),
 		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF} AND employees_sq.active = $1)`,
 		[true],
 	],
 	[
 		'EXISTS, as an orm.select() body',
-		companyOrm.select('departments').where(rawExists(selectedStaff())),
+		companyOrm.select('departments').where(existsSubquery(selectedStaff())),
 		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF} AND employees_sq.active = $1)`,
 		[true],
 	],
 	[
-		'rawNotExists',
-		companyOrm.select('departments').where(rawNotExists(staff())),
+		'notExistsSubquery',
+		companyOrm.select('departments').where(notExistsSubquery(staff())),
 		`SELECT departments.* FROM departments WHERE NOT (EXISTS (${STAFF} AND employees_sq.active = $1))`,
 		[true],
 	],
 	[
-		'rawNotExists without a condition',
-		companyOrm.select('departments').where(rawNotExists(subquery('employees'))),
+		'notExistsSubquery without a condition',
+		companyOrm
+			.select('departments')
+			.where(notExistsSubquery(subquery('employees'))),
 		'SELECT departments.* FROM departments WHERE NOT (EXISTS (SELECT 1 FROM employees AS employees_sq WHERE employees_sq.active = $1))',
 		[true],
 	],
@@ -645,7 +647,7 @@ it.each([
 		'EXISTS with two conditions',
 		companyOrm
 			.select('departments')
-			.where(rawExists(staff().where(eq('id', 7)))),
+			.where(existsSubquery(staff().where(eq('id', 7)))),
 		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF} AND employees_sq.id = $1 AND employees_sq.active = $2)`,
 		[7, true],
 	],
@@ -658,7 +660,7 @@ it.each([
 			.query((cte) =>
 				cte
 					.select('departments')
-					.where(rawExists(subquery('recent').where(eq('id', 7)))),
+					.where(existsSubquery(subquery('recent').where(eq('id', 7)))),
 			),
 		'WITH recent AS (SELECT employees.id FROM hr.employees WHERE employees.active = $1) SELECT departments.* FROM hr.departments WHERE EXISTS (SELECT 1 FROM recent AS recent_sq WHERE recent_sq.id = $2)',
 		[true, 7],
@@ -666,11 +668,11 @@ it.each([
 	[
 		'a body that drops its default filters',
 		companyOrm.select('departments').where(
-			rawExists(
+			existsSubquery(
 				companyOrm
 					.withoutDefaultFilters()
 					.select('departments')
-					.where(rawExists(subquery('employees'))),
+					.where(existsSubquery(subquery('employees'))),
 			),
 		),
 		'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM departments AS departments_sq WHERE EXISTS (SELECT 1 FROM employees AS employees_sq))',
@@ -681,7 +683,7 @@ it.each([
 		companyOrm
 			.select('departments')
 			.columns([
-				caseWhen(rawExists(staff()), literal('yes'))
+				caseWhen(existsSubquery(staff()), literal('yes'))
 					.else(literal('no'))
 					.as('staffed'),
 			]),
@@ -690,13 +692,15 @@ it.each([
 	],
 	[
 		'a negated EXISTS',
-		companyOrm.select('departments').where(not(rawExists(staff()))),
+		companyOrm.select('departments').where(not(existsSubquery(staff()))),
 		`SELECT departments.* FROM departments WHERE NOT (EXISTS (${STAFF} AND employees_sq.active = $1))`,
 		[true],
 	],
 	[
 		'EXISTS without a condition',
-		companyOrm.select('departments').where(rawExists(subquery('employees'))),
+		companyOrm
+			.select('departments')
+			.where(existsSubquery(subquery('employees'))),
 		'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_sq WHERE employees_sq.active = $1)',
 		[true],
 	],
@@ -705,7 +709,7 @@ it.each([
 		companyOrm
 			.withoutDefaultFilters()
 			.select('departments')
-			.where(rawExists(staff())),
+			.where(existsSubquery(staff())),
 		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF})`,
 		[],
 	],
@@ -714,7 +718,7 @@ it.each([
 		companyOrm
 			.withoutDefaultFilters()
 			.select('departments')
-			.where(rawExists(subquery('employees'))),
+			.where(existsSubquery(subquery('employees'))),
 		'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_sq)',
 		[],
 	],
@@ -723,7 +727,7 @@ it.each([
 		companyOrm
 			.select('departments')
 			.withoutDefaultFilters()
-			.where(rawExists(staff())),
+			.where(existsSubquery(staff())),
 		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF})`,
 		[],
 	],
@@ -732,13 +736,16 @@ it.each([
 		companyOrm
 			.select('departments')
 			.withoutDefaultFilters()
-			.where(rawExists(selectedStaff())),
+			.where(existsSubquery(selectedStaff())),
 		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF} AND employees_sq.active = $1)`,
 		[true],
 	],
 	[
 		'a query in another schema',
-		companyOrm.withSchema('hr').select('departments').where(rawExists(staff())),
+		companyOrm
+			.withSchema('hr')
+			.select('departments')
+			.where(existsSubquery(staff())),
 		'SELECT departments.* FROM hr.departments WHERE EXISTS (SELECT 1 FROM hr.employees AS employees_sq WHERE employees_sq.department_id = departments.id AND employees_sq.active = $1)',
 		[true],
 	],
@@ -747,13 +754,13 @@ it.each([
 		companyOrm
 			.update('departments')
 			.set({ title: 'x' })
-			.where(rawExists(staff())),
+			.where(existsSubquery(staff())),
 		`UPDATE departments SET title = $1 WHERE EXISTS (${STAFF})`,
 		['x'],
 	],
 	[
 		'a DELETE, which applies no default filter',
-		companyOrm.delete('departments').where(rawExists(staff())),
+		companyOrm.delete('departments').where(existsSubquery(staff())),
 		`DELETE FROM departments WHERE EXISTS (${STAFF})`,
 		[],
 	],
@@ -771,7 +778,7 @@ it('still refuses a projected subquery() body of EXISTS and an unprojected one e
 		staff().select(fn('lower', 'title')),
 		staff().count(),
 	])
-		for (const predicate of [rawExists, rawNotExists]) {
+		for (const predicate of [existsSubquery, notExistsSubquery]) {
 			const query = companyOrm.select('departments').where(predicate(body));
 			expect(() => query.dump()).toThrow(
 				'An EXISTS or NOT EXISTS body cannot have an explicit projection.',
@@ -782,7 +789,7 @@ it('still refuses a projected subquery() body of EXISTS and an unprojected one e
 	expect(() => inSubquery('id', staff())).toThrow(unprojected);
 	expect(() => eq('id', staff())).toThrow(unprojected);
 	expect(() => eq(staff(), 1)).toThrow(unprojected);
-	expect(() => rawExists(staff().select(''))).toThrow(unprojected);
-	expect(() => rawNotExists(staff().select(''))).toThrow(unprojected);
+	expect(() => existsSubquery(staff().select(''))).toThrow(unprojected);
+	expect(() => notExistsSubquery(staff().select(''))).toThrow(unprojected);
 	expect(() => staff().build()).toThrow(unprojected);
 });

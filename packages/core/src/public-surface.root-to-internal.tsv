@@ -135,7 +135,6 @@ outcomeClaimEventId	value	transition/outcome-protocol.ts
 outcomeClaimId	value	transition/outcome-protocol.ts
 planOperationSession	value	transition/transition-lessor.ts
 projectLedgerChain	value	transition/lifecycle-interpreter.ts
-rawNotExists	value	dx/filters.ts
 requiresDatabase	value	assert/assertion-parser.ts
 resolveEnumSchemaForComparison	value	transition/enum-delta.ts
 resolveQueryIndex	value	assert/assertion-parser.ts

@@ -919,13 +919,15 @@ export function resolveConditionContext(
 		written = `${kind}('${segments.join('.')}')`,
 		model = modelFor(source),
 	) => {
+		const subqueryHelper =
+			kind === 'notExists' ? 'notExistsSubquery' : 'existsSubquery';
 		if (segments.length > 10)
 			throw new Error(
 				`Dotted relation path exceeds the maximum depth of 10 hops: "${segments.join('.')}…".`,
 			);
 		if (!model)
 			throw new Error(
-				`${kind}('${segments.join('.')}'): cannot resolve relation '${segments.join('.')}' — no model configured. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`,
+				`${kind}('${segments.join('.')}'): cannot resolve relation '${segments.join('.')}' — no model configured. Use ${subqueryHelper}(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`,
 			);
 		let table = source.table;
 		const names: string[] = [];
@@ -938,9 +940,9 @@ export function resolveConditionContext(
 					segment,
 					written,
 					written.startsWith('exists(')
-						? 'Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.'
+						? 'Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.'
 						: written.startsWith('notExists(')
-							? 'Use not(rawExists(orm.select(...))) with a projection-free body for a NOT EXISTS over an undeclared or uncorrelated subquery.'
+							? 'Use notExistsSubquery(orm.select(...)) with a projection-free body for a NOT EXISTS over an undeclared or uncorrelated subquery.'
 							: undefined,
 				);
 			if (rel.type === 'belongsToMany')
@@ -1040,7 +1042,7 @@ export function resolveConditionContext(
 			assertNoUnsupportedSubqueryModifiers(
 				query,
 				use === 'exists'
-					? 'rawExists'
+					? 'existsSubquery'
 					: use === 'in'
 						? 'IN'
 						: subqueryRefusal
@@ -1957,10 +1959,10 @@ export function resolveConditionContext(
 				};
 			case 'jsonExists':
 				return { kind: 'jsonExists', left: left(), key: parameter(node.key) };
-			case 'rawExists':
-			case 'rawNotExists':
+			case 'existsSubquery':
+			case 'notExistsSubquery':
 				if (subqueryRefusal || mode?.include) {
-					assertNoUnsupportedSubqueryModifiers(node.subquery, 'rawExists');
+					assertNoUnsupportedSubqueryModifiers(node.subquery, 'existsSubquery');
 					if (containsOuterReference(node.subquery.where))
 						throw new NotYetSupportedError(
 							`a correlated ${node.kind}() body`,
@@ -1971,7 +1973,7 @@ export function resolveConditionContext(
 				return {
 					kind: 'subquery',
 					use: 'exists',
-					negated: node.kind === 'rawNotExists',
+					negated: node.kind === 'notExistsSubquery',
 					body: body(node.subquery, 'exists', ranges, enclosing),
 				};
 			case 'subquery':

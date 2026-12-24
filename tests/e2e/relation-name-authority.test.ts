@@ -3,11 +3,11 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	not,
 	notExists,
 	type OrmInstance,
 	outerRef,
-	rawExists,
 	ref,
 	schema,
 } from '@dbsp/core';
@@ -309,7 +309,7 @@ describe('a relation name reads the rows of its own foreign key', () => {
 	// The `department` of the body is its workplace. The enclosing schema calls
 	// the home `department`, or declares no such relation.
 	describe.each([['home_id'], [undefined]])(
-		'a rawExists() body from another schema, `department` on %s outside',
+		'an existsSubquery() body from another schema, `department` on %s outside',
 		(outerKey) => {
 			const over = async (key?: string): Promise<any> => {
 				const department = (column: string) =>
@@ -342,7 +342,7 @@ describe('a relation name reads the rows of its own foreign key', () => {
 				'reads and writes the same row: %s',
 				async (_name, negated, hit, other) => {
 					const outer = await over(outerKey);
-					const body = rawExists(
+					const body = existsSubquery(
 						(await over('work_id'))
 							.select('jobs')
 							.where(eq('id', outerRef('id')))

@@ -9,9 +9,9 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	isNull,
 	notExists,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -499,7 +499,7 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 	});
 	const { posts } = plainOrm.tables;
 	const ambiguousBody = () =>
-		rawExists(
+		existsSubquery(
 			new SubqueryExpression({
 				type: 'select',
 				from: 'users',
@@ -513,7 +513,7 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 			}),
 		);
 	const unambiguousBody = () =>
-		rawExists(
+		existsSubquery(
 			new SubqueryExpression({
 				type: 'select',
 				from: 'posts',
@@ -724,18 +724,18 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 		}
 	});
 
-	it('AC2 batchset-issued-body-filter: an issued rawExists body keeps its builder filter in a batchSet guard', () => {
+	it('AC2 batchset-issued-body-filter: an issued existsSubquery body keeps its builder filter in a batchSet guard', () => {
 		for (const filtered of [false, true]) {
 			const { orm } = guardOrm(filtered);
 			const filter = filtered ? ' AND posts_sq."deletedAt" IS NULL' : '';
 			expect(
 				batchSet(
 					orm,
-					rawExists(
+					existsSubquery(
 						orm
 							.select('posts')
 							.where(eq('title', 't')) as unknown as Parameters<
-							typeof rawExists
+							typeof existsSubquery
 						>[0],
 					),
 				),
@@ -752,9 +752,9 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 			const filter = filtered ? ' AND posts_sq."deletedAt" IS NULL' : '';
 			const body = `EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1${filter})`;
 			const where = () =>
-				rawExists(
+				existsSubquery(
 					orm.select('posts').where(eq('title', 't')) as unknown as Parameters<
-						typeof rawExists
+						typeof existsSubquery
 					>[0],
 				);
 			expect(fromSource(adapter, 'insert', where())).toMatchObject({

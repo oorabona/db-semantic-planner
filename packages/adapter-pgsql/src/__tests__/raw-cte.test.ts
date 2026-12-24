@@ -11,6 +11,7 @@ import {
 	createOrm,
 	createRawCteBuilder,
 	eq,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -21,7 +22,6 @@ import {
 	param,
 	type RawCteQueryBuilder,
 	rangeOverlaps,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -1626,7 +1626,9 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 	describe('unissued subqueries in outer columns and orderBy', () => {
 		const exist = () =>
 			caseWhen(
-				rawExists(new SubqueryExpression({ type: 'select', from: 'users' })),
+				existsSubquery(
+					new SubqueryExpression({ type: 'select', from: 'users' }),
+				),
 				literal(1),
 			).else(literal(0));
 		// Each form reads the filtered table `users`: [build, SQL with `<f>` where
@@ -1685,7 +1687,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 					rc(o).columns([
 						fn('count', star())
 							.filter(
-								rawExists(
+								existsSubquery(
 									new SubqueryExpression({ type: 'select', from: 'users' }),
 								),
 							)
@@ -1732,7 +1734,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 							orm
 								.select('categories')
 								.where(
-									rawExists(
+									existsSubquery(
 										new SubqueryExpression({ type: 'select', from: 'users' }),
 									),
 								)
@@ -1774,7 +1776,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 							.select('tree' as never)
 							.columns(['id', 'score', 'span'])
 							.where(
-								rawExists(
+								existsSubquery(
 									new SubqueryExpression({
 										type: 'select',
 										from: 'posts',

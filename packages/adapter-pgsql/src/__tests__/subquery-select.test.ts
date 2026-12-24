@@ -17,6 +17,7 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -31,7 +32,6 @@ import {
 	planRecursive,
 	type QueryIntent,
 	raw,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -1038,13 +1038,13 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			} as QueryIntent);
 		const cond = () => fn('abs', grouped().asExpr('v')).gt(0);
 		const sqlOf = (d: { sql: string }) => d.sql;
-		it.each(configs)('COR1 rawExists (%s)', (name, o) => {
+		it.each(configs)('COR1 existsSubquery (%s)', (name, o) => {
 			expect(
 				sqlOf(
 					o
 						.select('users')
 						.where(
-							rawExists(
+							existsSubquery(
 								new SubqueryExpression({
 									type: 'select',
 									from: 'posts',
@@ -1169,10 +1169,10 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			name === 'filtered' ? ` AND ${q}."deletedAt" IS NULL` : '';
 		/** Each intermediate condition body, and the statement around the body SQL. */
 		const positions = {
-			rawExists: [
+			existsSubquery: [
 				(o: Orm, x: WhereIntent) =>
 					o.select('users').where(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'posts',
@@ -1317,9 +1317,9 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		/** Each condition body between the exists and the body, and its SQL around `c`. */
 		const positions = {
 			direct: [(_o: Orm, x: WhereIntent) => x, (c: string) => c],
-			rawExists: [
+			existsSubquery: [
 				(_o: Orm, x: WhereIntent) =>
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'comments',
@@ -2281,7 +2281,7 @@ describe('conditions holding or inside a query-local body resolve through core (
 			adapter: createPgCompileOnlyAdapter({ model: db.model }),
 		});
 		const issued = () =>
-			rawExists(
+			existsSubquery(
 				o
 					.withoutDefaultFilters()
 					.select('posts')
@@ -2289,7 +2289,7 @@ describe('conditions holding or inside a query-local body resolve through core (
 						gt(
 							subquery('recent')
 								.where(
-									rawExists(
+									existsSubquery(
 										new SubqueryExpression({ type: 'select', from: 'users' }),
 									),
 								)
@@ -2872,7 +2872,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					.dump(),
 			{
 				error:
-					"exists('posts'): 'posts' is not a relation of table 'recent'. Table 'recent' has no relation. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+					"exists('posts'): 'posts' is not a relation of table 'recent'. Table 'recent' has no relation. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 			},
 		],
 		[
@@ -3002,7 +3002,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					.columns([
 						subquery('users')
 							.where(
-								rawExists(
+								existsSubquery(
 									new SubqueryExpression({ type: 'select', from: 'users_1' }),
 								),
 							)

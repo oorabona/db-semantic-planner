@@ -96,6 +96,7 @@ export {
 	every,
 	// Relation
 	exists,
+	existsSubquery,
 	gt,
 	gte,
 	inArray,
@@ -118,12 +119,11 @@ export {
 	none,
 	not,
 	notExists,
+	notExistsSubquery,
 	or,
 	rank,
 	// Raw SQL escape hatch
 	raw,
-	rawExists,
-	rawNotExists,
 	// Relation column (select from joined table)
 	relationColumn,
 	rowNumber,

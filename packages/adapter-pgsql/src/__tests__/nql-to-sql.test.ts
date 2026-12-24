@@ -15,6 +15,7 @@ import {
 	ExpressionRef,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -33,7 +34,6 @@ import {
 	plan,
 	type QueryIntent,
 	raw,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -2012,7 +2012,7 @@ function blogCteToSQL(nql: string, schemaName?: string): string {
 }
 
 describe('CTE relation planning', () => {
-	it('keeps a schema-scoped binding as a query-local source in rawExists', () => {
+	it('keeps a schema-scoped binding as a query-local source in existsSubquery', () => {
 		const adapter = createPgCompileOnlyAdapter({
 			model: testSchema.model,
 			schemaName: 'tenant',
@@ -2032,7 +2032,7 @@ describe('CTE relation planning', () => {
 				type: 'select',
 				from: 'users',
 				select: { type: 'fields', fields: ['id'] },
-				where: rawExists(
+				where: existsSubquery(
 					new SubqueryExpression({ type: 'select', from: 'activeUsers' }),
 				),
 			},

@@ -13,7 +13,7 @@ const SCALAR_BODY_ISSUES: Readonly<Record<string, number>> = {
 };
 
 /**
- * Refuse the clauses a condition subquery body (rawExists, IN, scalar
+ * Refuse the clauses a condition subquery body (existsSubquery, IN, scalar
  * comparison) cannot carry. A construct with no meaning in the body is a
  * semantic refusal (a plain `Error`); a meaningful one whose path does not
  * exist yet is a `NotYetSupportedError` naming the first such construct.
@@ -23,10 +23,14 @@ const SCALAR_BODY_ISSUES: Readonly<Record<string, number>> = {
  */
 export function assertNoUnsupportedSubqueryModifiers(
 	subquery: QueryIntent,
-	context: 'IN' | 'scalar' | 'scalar-direct' | 'rawExists',
+	context: 'IN' | 'scalar' | 'scalar-direct' | 'existsSubquery',
 ): void {
 	const label =
-		context === 'IN' ? 'IN' : context === 'rawExists' ? 'rawExists' : 'scalar';
+		context === 'IN'
+			? 'IN'
+			: context === 'existsSubquery'
+				? 'EXISTS'
+				: 'scalar';
 	const notYet: string[] = [];
 	const semantic: string[] = [];
 
@@ -41,7 +45,7 @@ export function assertNoUnsupportedSubqueryModifiers(
 	if (subquery.include && subquery.include.length > 0) {
 		// An include joins and filters an existence test; in a body compared
 		// with a value, only a flat include (a join) has a reading.
-		if (label === 'rawExists') notYet.push('include');
+		if (label === 'EXISTS') notYet.push('include');
 		else if (subquery.include.every((include) => include.strategy === 'flat'))
 			notYet.push('flat include');
 		else semantic.push('include (relation hydration)');
@@ -53,14 +57,14 @@ export function assertNoUnsupportedSubqueryModifiers(
 	if (subquery.lock) notYet.push('lock');
 	if (subquery.batchValuesSource) notYet.push('batchValuesSource');
 
-	// rawExists and scalar-direct bodies carry neither LIMIT nor ORDER BY; the
+	// existsSubquery and scalar-direct bodies carry neither LIMIT nor ORDER BY; the
 	// scalar body contract retains LIMIT and field ORDER BY.
-	if (context === 'rawExists' || context === 'scalar-direct') {
+	if (context === 'existsSubquery' || context === 'scalar-direct') {
 		if (subquery.limit != null) notYet.push('LIMIT');
 	}
 
 	// Both field-based and expression-based ORDER BY are refused there.
-	if (context === 'rawExists' || context === 'scalar-direct') {
+	if (context === 'existsSubquery' || context === 'scalar-direct') {
 		if (subquery.orderBy && subquery.orderBy.length > 0) {
 			notYet.push('ORDER BY');
 		}
