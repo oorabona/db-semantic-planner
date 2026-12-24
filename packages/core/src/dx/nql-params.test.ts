@@ -1293,6 +1293,50 @@ with active_users as (users | select id, name) active_users | select id, name`.a
 		expect(execute).not.toHaveBeenCalled();
 	});
 
+	it('explain() refuses a program that writes before anything is sent', async () => {
+		const db = createMutationPipelineTestSchema();
+		const adapter = createPgCompileOnlyAdapter() as unknown as Adapter;
+		const execute = vi.fn();
+		const explain = vi.fn();
+		const transaction = vi.fn();
+		const beforeQuery = vi.fn();
+		const beforeMutation = vi.fn();
+		Object.assign(adapter, { execute, explain, transaction });
+		markExecutionAvailable(adapter);
+		const orm = createOrm({
+			schema: db,
+			adapter,
+			hooks: createHookManager()
+				.beforeQuery(beforeQuery)
+				.beforeMutation(beforeMutation),
+		});
+		const programs = [
+			orm.nql`insert into archivedUsers set name = ${'Ada'}`,
+			orm.nql`insert into archivedUsers set name = ${'Ada'} | select id`,
+			orm.nql`insert into archivedUsers set name = ${'Ada'} | select id | bind inserted
+inserted | select id`,
+			orm.nql`insert into archivedUsers set name = ${'Ada'} | select id | bind inserted
+with active_users as (users | select id, name) active_users | select id, name`,
+			orm.nql`users | select id, name | bind source
+insert into archivedUsers from source | select id, name`,
+		];
+		for (const program of programs) {
+			for (const options of [undefined, { analyze: true }]) {
+				await expect(program.explain(options)).rejects.toThrow(
+					'this NQL program writes data, and only reads are explained',
+				);
+			}
+		}
+		for (const call of [
+			execute,
+			explain,
+			transaction,
+			beforeQuery,
+			beforeMutation,
+		])
+			expect(call).not.toHaveBeenCalled();
+	});
+
 	it('refuses a CTE after a mutation binding in dump()', () => {
 		const db = createMutationPipelineTestSchema();
 		const orm = createOrm({

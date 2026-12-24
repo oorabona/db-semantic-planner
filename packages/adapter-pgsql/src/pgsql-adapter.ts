@@ -55,6 +55,7 @@ import type {
 	DialectCapabilities,
 	Dump,
 	DumpMeta,
+	ExplainReadOptions,
 	ExpressionIntent,
 	InsertFromIntent,
 	InsertIntent,
@@ -6201,6 +6202,34 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	async execute<T>(query: CompiledQuery<T>): Promise<T[]> {
 		const result = await this.executeWithMeta(query);
 		return result.rows as T[];
+	}
+
+	/**
+	 * Return PostgreSQL's plan of a compiled query, through the same client,
+	 * scope and parameter handling as `execute()`.
+	 */
+	async explain(
+		query: CompiledQuery,
+		options?: ExplainReadOptions,
+	): Promise<unknown> {
+		this.requireConnection('explain');
+		const guardedQuery = guardCompiledQuery(query, 'execute');
+		const sites = statementProjectionFor(guardedQuery)?.arrayInput;
+		const parameters = parametersForExecution(guardedQuery, sites);
+		const json = options?.format === 'json';
+		const prefix = `EXPLAIN (ANALYZE ${options?.analyze === true}, FORMAT ${json ? 'JSON' : 'TEXT'}) `;
+		const arrayInput = arrayInputCheck(sites, parameters, prefix.length);
+		const { rows } = await this.executeQueryProtectingOpenTransaction<
+			unknown[]
+		>(prefix + guardedQuery.sql, parameters, {
+			positional: true,
+			...(arrayInput !== undefined && { arrayInput }),
+		});
+		if (rows.length === 0) throw new Error('PostgreSQL returned no plan.');
+		if (!json) return rows.map(([line]) => line).join('\n');
+		// The application's own JSON parser may leave the text as it is.
+		const plan = rows[0]?.[0];
+		return typeof plan === 'string' ? JSON.parse(plan) : plan;
 	}
 
 	/**

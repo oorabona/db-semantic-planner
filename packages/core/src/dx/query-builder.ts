@@ -9,7 +9,10 @@ import {
 import {
 	type Adapter,
 	type Dump,
+	type ExplainRead,
+	type ExplainReadOptions,
 	executeCompiledQuery,
+	explainWith,
 	validateAdapterIdentifier,
 } from '../adapter.js';
 import {
@@ -1165,6 +1168,20 @@ export class QueryBuilderImpl<TResult = unknown>
 			: dump;
 	}
 
+	explain(
+		options?: ExplainReadOptions & { readonly format?: 'text' },
+	): Promise<string>;
+	explain(options: ExplainReadOptions): Promise<unknown>;
+	async explain(options?: ExplainReadOptions): Promise<unknown> {
+		const adapter = this.getConfiguredAdapter();
+		const explain = explainWith(adapter, options);
+		return isolateCompileWarnings(() =>
+			this.ctx.hookStore && hasHooks(this.ctx.hookStore)
+				? this.executeWithHooks(adapter, 'all', explain)
+				: explain(this.compileAll(adapter).query),
+		);
+	}
+
 	async exists(): Promise<boolean> {
 		const adapter = this.getConfiguredAdapter();
 
@@ -1608,12 +1625,13 @@ export class QueryBuilderImpl<TResult = unknown>
 	private async executeWithHooks<R>(
 		adapter: Adapter,
 		resultType: QueryResultType,
+		explain?: ExplainRead,
 	): Promise<R> {
 		const store = this.ctx.hookStore;
 		if (!store) throw new Error('executeWithHooks called without hookStore');
 		// INV-07: Re-entrancy guard — prevent infinite loops from hooks issuing queries
 		return withReentrancyGuard(store, (s) =>
-			this.executeWithHooksInner<R>(adapter, resultType, s),
+			this.executeWithHooksInner<R>(adapter, resultType, s, undefined, explain),
 		);
 	}
 
@@ -1622,6 +1640,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		resultType: QueryResultType,
 		store: HookStore,
 		page?: paginationImpl.CursorPageRead<TResult>,
+		explain?: ExplainRead,
 	): Promise<R> {
 		// Hooks see the raw intent; default filters apply after them (INV-01).
 		return runReadWithHooks<R, TResult>({
@@ -1633,6 +1652,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			inTransaction: this.ctx.inTransaction,
 			onHookError: this.ctx.onHookError,
 			onObserverError: this.ctx.onObserverError,
+			explain,
 			prepare: (hookedIntent) =>
 				this.prepareRead(
 					adapter,
@@ -1705,6 +1725,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		}
 		return {
 			intent,
+			compiled,
 			sql: compiled.sql,
 			parameters: compiled.parameters,
 			execute: async () => {

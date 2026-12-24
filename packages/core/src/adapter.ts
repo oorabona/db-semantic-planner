@@ -26,6 +26,7 @@ export type {
 	DumpMeta,
 	DumpSequenceStep,
 	ExecutingAdapter,
+	ExplainReadOptions,
 	IndexColumnDef,
 	IndexInfo,
 	IntrospectingAdapter,
@@ -52,6 +53,7 @@ import type {
 	CompiledQuery,
 	DecodedJsonColumns,
 	ExecutingAdapter,
+	ExplainReadOptions,
 	IntrospectingAdapter,
 	RawSqlAdapter,
 	StreamingAdapter,
@@ -126,6 +128,40 @@ export function executeCompiledQuery<T>(
 ): Promise<T[]> {
 	assertConnectionAvailable(adapter, operation);
 	return adapter.execute(query);
+}
+
+/** Sends one compiled read to the adapter's `explain()`. */
+export type ExplainRead = (query: CompiledQuery) => Promise<unknown>;
+
+/**
+ * The explain branch of the compiled-query execution funnel.
+ *
+ * It refuses what cannot be explained before a hook runs or a query compiles.
+ */
+export function explainWith(
+	adapter: Adapter,
+	options: ExplainReadOptions | undefined,
+): ExplainRead {
+	const operation = 'explain()';
+	assertConnectionAvailable(adapter, operation);
+	if (typeof adapter.explain !== 'function') {
+		throw new ExecutionError({
+			operation,
+			reason: 'this adapter does not implement explain',
+			fix: 'Use an adapter that implements explain.',
+		});
+	}
+	const format = options?.format ?? 'text';
+	if (format !== 'text' && format !== 'json') {
+		throw new ExecutionError({
+			operation,
+			reason: `the format ${JSON.stringify(format)} is unknown`,
+			fix: "Pass 'text' or 'json'.",
+		});
+	}
+	const request = { analyze: options?.analyze === true, format } as const;
+	const explain = adapter.explain.bind(adapter);
+	return async (query) => explain(query, request);
 }
 
 /**

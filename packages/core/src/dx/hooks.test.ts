@@ -3276,6 +3276,150 @@ describe('Statement read hooks', () => {
 		hooks: ReturnType<typeof createHookManager>,
 	) => createOrm({ schema: statementSchema, adapter, hooks });
 
+	const explaining = (log: string[], run?: () => unknown) => {
+		const adapter = statementAdapter('A', log);
+		const explain = vi.fn(async (query: { sql: string }) => {
+			log.push(`explain:${query.sql}`);
+			return run ? run() : 'the plan';
+		});
+		return Object.assign(adapter, { explain });
+	};
+
+	it('explain() runs beforeQuery and explains the replaced intent', async () => {
+		const log: string[] = [];
+		const adapter = explaining(log);
+		const compile = vi.spyOn(adapter, 'compile');
+		const orm = ormOf(
+			adapter,
+			recording(log).beforeQuery((ctx) => ({
+				...ctx,
+				intent: { ...ctx.intent, limit: 1 },
+			})),
+		);
+
+		await expect(orm.select('users').explain()).resolves.toBe('the plan');
+
+		expect(log).toEqual(['before:users:all', 'explain:A:select']);
+		expect(compile.mock.calls[0]?.[0]).toMatchObject({ intent: { limit: 1 } });
+		expect(adapter.explain).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ sql: 'A:select', parameters: [] }),
+			{ analyze: false, format: 'text' },
+		);
+	});
+
+	it('explain() of a set operation refuses a replaced intent', async () => {
+		const log: string[] = [];
+		const adapter = explaining(log);
+		const read = (hooks: ReturnType<typeof createHookManager>) => {
+			const orm = ormOf(adapter, hooks);
+			return orm
+				.select('users')
+				.columns(['id'])
+				.union(orm.select('users').columns(['id']))
+				.explain();
+		};
+		await expect(
+			read(
+				createHookManager().beforeQuery((ctx) => ({
+					...ctx,
+					intent: { ...ctx.intent, limit: 1 },
+				})),
+			),
+		).rejects.toThrow('beforeQuery cannot replace intent on a fixed');
+		expect(log).toEqual([]);
+
+		await expect(read(recording(log))).resolves.toBe('the plan');
+		expect(log).toEqual([
+			'before:users:all:fixed:setOperation',
+			'explain:A:setop',
+		]);
+	});
+
+	it('explain() goes on when onHookError says so', async () => {
+		const log: string[] = [];
+		const orm = createOrm({
+			schema: statementSchema,
+			adapter: explaining(log),
+			onHookError: () => 'continue',
+			hooks: createHookManager().beforeQuery(() => {
+				throw new Error('callback failed');
+			}),
+		});
+		await expect(orm.select('users').explain()).resolves.toBe('the plan');
+		expect(log).toEqual(['explain:A:select']);
+	});
+
+	it("explain() gives onError the read's own SQL", async () => {
+		const log: string[] = [];
+		const failure = new Error('no plan');
+		const onError = vi.fn();
+		const orm = ormOf(
+			explaining(log, () => {
+				throw failure;
+			}),
+			recording(log).onError(onError),
+		);
+		await expect(orm.select('users').explain()).rejects.toThrow('no plan');
+		expect(onError).toHaveBeenCalledTimes(1);
+		expect(onError.mock.calls[0]?.[0]).toMatchObject({
+			error: failure,
+			sql: 'A:select',
+		});
+		expect(log).toEqual(['before:users:all', 'explain:A:select']);
+	});
+
+	describe('explain() refusals', () => {
+		const reads = (orm: ReturnType<typeof ormOf>) => ({
+			select: orm.select('users'),
+			'set operation': orm
+				.select('users')
+				.columns(['id'])
+				.union(orm.select('users').columns(['id'])),
+			'table reference': orm.from(orm.tables.users),
+			NQL: orm.nql`users | select id`,
+		});
+		const kinds = [
+			'select',
+			'set operation',
+			'table reference',
+			'NQL',
+		] as const;
+
+		it.each(kinds)('names the missing capability (%s)', async (kind) => {
+			const log: string[] = [];
+			const orm = ormOf(statementAdapter('A', log), recording(log));
+			await expect(reads(orm)[kind].explain()).rejects.toThrow(
+				'this adapter does not implement explain',
+			);
+			expect(log).toEqual([]);
+		});
+
+		it.each(kinds)('refuses an unavailable connection (%s)', async (kind) => {
+			const log: string[] = [];
+			const adapter = Object.assign(explaining(log), {
+				connectionAvailability: {
+					status: 'unavailable',
+					reason: 'it only compiles',
+					fix: 'Use a pool.',
+				},
+			});
+			const orm = ormOf(adapter as unknown as Adapter, recording(log));
+			await expect(reads(orm)[kind].explain()).rejects.toThrow(
+				'it only compiles',
+			);
+			expect(log).toEqual([]);
+		});
+
+		it.each(kinds)('refuses an unknown format (%s)', async (kind) => {
+			const log: string[] = [];
+			const orm = ormOf(explaining(log), recording(log));
+			await expect(
+				reads(orm)[kind].explain({ format: 'yaml' as never }),
+			).rejects.toThrow('the format "yaml" is unknown');
+			expect(log).toEqual([]);
+		});
+	});
+
 	it('withCte', async () => {
 		const log: string[] = [];
 		const transport = [{ id: 1, user_posts_json: '[{"id":7}]' }];

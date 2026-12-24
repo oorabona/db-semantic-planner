@@ -14,7 +14,10 @@ import {
 	type CompiledQuery,
 	type Dump,
 	type DumpMeta,
+	type ExplainRead,
+	type ExplainReadOptions,
 	executeCompiledQuery,
+	explainWith,
 } from '../adapter.js';
 import type {
 	QueryIntent,
@@ -111,6 +114,15 @@ export interface SetOperationBuilder<TResult = unknown> {
 
 	/** Compile to SQL and return a Dump (no execution). Requires adapter. */
 	dump(): Dump;
+
+	/**
+	 * Ask the database for the plan of the read `.all()` would send. The read
+	 * runs only with `analyze: true`.
+	 */
+	explain(
+		options?: ExplainReadOptions & { readonly format?: 'text' },
+	): Promise<string>;
+	explain(options: ExplainReadOptions): Promise<unknown>;
 
 	/** Execute and return all rows. Requires adapter. */
 	all(): Promise<TResult[]>;
@@ -309,6 +321,15 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		};
 	}
 
+	explain(
+		options?: ExplainReadOptions & { readonly format?: 'text' },
+	): Promise<string>;
+	explain(options: ExplainReadOptions): Promise<unknown>;
+	async explain(options?: ExplainReadOptions): Promise<unknown> {
+		const explain = explainWith(this.requireAdapter(), options);
+		return this.read('all', explain);
+	}
+
 	async all(): Promise<TResult[]> {
 		return this.read('all');
 	}
@@ -318,7 +339,10 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		return rows[0];
 	}
 
-	private async read(resultType: QueryResultType): Promise<TResult[]> {
+	private async read(
+		resultType: QueryResultType,
+		explain?: ExplainRead,
+	): Promise<TResult[]> {
 		const adapter = this.requireAdapter();
 		const store = this.hooks?.hookStore;
 		const limitFirst =
@@ -334,6 +358,7 @@ export class SetOperationBuilderImpl<TResult = unknown>
 			rawIntent: leftmostOperand(this.intent),
 			resultType,
 			schemaName: this.schemaName,
+			explain,
 			compile: () => adapter.compileSetOperation<TResult>(intent, this.model),
 			execute: (compiled) =>
 				executeCompiledQuery(

@@ -589,31 +589,38 @@ while (true) {
 
 ### EXPLAIN for Optimization
 
-Use EXPLAIN to analyze query performance:
+Call `.explain()` where you would call `.all()`. It returns PostgreSQL's plan for that read, as text:
 
 ```typescript
 // doctest: real-db-only — requires a live PostgreSQL connection
-// Compile the query first, then EXPLAIN via raw SQL
-const dump = await orm.select('users').where(eq('active', true)).dump();
+const activeUsers = orm.select('users').where(eq('active', true));
 
-const explainResult = await pool.query(
-  `EXPLAIN (ANALYZE, FORMAT JSON) ${dump.sql}`,
-  dump.params,
-);
+// The planned read. Nothing is executed.
+const estimated: string = await activeUsers.explain();
+if (!estimated.includes('users')) throw new Error(estimated);
 
-// EXPLAIN (FORMAT JSON) returns one result row containing the plan tree.
-// "Actual Rows" is the count of rows the executor actually returned at the top node.
-const planTree = explainResult.rows[0]?.['QUERY PLAN']?.[0]?.Plan;
-const actualRows: number = planTree?.['Actual Rows'] ?? 0;
-const planText = JSON.stringify(planTree);
-if (planText.includes('Seq Scan') && actualRows > 10000) {
-  logger.warn('Sequential scan on large table', {
-    sql: dump.sql,
-    actualRows,
-    suggestion: 'Consider adding an index',
-  });
+// The measured read: `analyze: true` executes it.
+const measured: string = await activeUsers.explain({ analyze: true });
+if (!measured.includes('actual time=')) throw new Error(measured);
+
+// The plan as data, in the shape of EXPLAIN (FORMAT JSON).
+const [entry] = (await activeUsers.explain({
+  analyze: true,
+  format: 'json',
+})) as { Plan: { 'Node Type': string; 'Actual Rows': number } }[];
+if (entry === undefined) throw new Error('Expected a plan');
+
+if (entry.Plan['Node Type'] === 'Seq Scan' && entry.Plan['Actual Rows'] > 10000) {
+  logger.warn('Sequential scan on large table', { plan: entry.Plan });
 }
 ```
+
+The plan is for the statement and the parameters that `.all()` would send, on the same connection or transaction and in the same schema. `beforeQuery` hooks run, because they can change the read; no after-query hook runs, because there are no rows.
+
+- **`analyze: true` executes the read**, with its cost, its row locks and any function it calls.
+- **Reads only**: `select()` and `orm.from()` builders, their aggregates, set operations and NQL reads. An NQL program that writes is refused, with or without `analyze`.
+- **Prepared statements**: with [`preparedStatements`](#prepared-statements), PostgreSQL may execute `.all()` with a generic plan it keeps for any parameter values. `.explain()` always shows a plan made for these values.
+- **Adapters** can leave `explain` out. `.explain()` then rejects and says so.
 
 ### Performance Baselines
 

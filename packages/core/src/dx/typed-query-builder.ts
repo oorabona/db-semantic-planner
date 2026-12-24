@@ -9,7 +9,13 @@ import { EXPRESSION_BRAND } from '@dbsp/types';
  * @since DX-040
  */
 
-import { type Adapter, type Dump, executeCompiledQuery } from '../adapter.js';
+import {
+	type Adapter,
+	type Dump,
+	type ExplainReadOptions,
+	executeCompiledQuery,
+	explainWith,
+} from '../adapter.js';
 import type { QueryIntent, SelectIntent, WhereIntent } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanReport } from '../planner.js';
@@ -139,6 +145,15 @@ export interface FromBuilder<
 	 * Get SQL dump without executing.
 	 */
 	dump(meta?: DumpMetaInput): Dump;
+
+	/**
+	 * Ask the database for the plan of the read `.all()` would send. The read
+	 * runs only with `analyze: true`.
+	 */
+	explain(
+		options?: ExplainReadOptions & { readonly format?: 'text' },
+	): Promise<string>;
+	explain(options: ExplainReadOptions): Promise<unknown>;
 }
 
 // ============================================================================
@@ -382,12 +397,33 @@ class FromBuilderImpl<
 			);
 		}
 
-		const planReport = this.plan();
-		const compiled = this.adapter.compile<TResult>(planReport, {
+		return executeCompiledQuery(
+			this.adapter,
+			this.compileRead(this.adapter),
+			'typed all()',
+		);
+	}
+
+	private compileRead(adapter: Adapter) {
+		return adapter.compile<TResult>(this.plan(), {
 			model: this.model,
 			...(this.schemaName !== undefined && { schemaName: this.schemaName }),
 		});
-		return executeCompiledQuery(this.adapter, compiled, 'typed all()');
+	}
+
+	explain(
+		options?: ExplainReadOptions & { readonly format?: 'text' },
+	): Promise<string>;
+	explain(options: ExplainReadOptions): Promise<unknown>;
+	async explain(options?: ExplainReadOptions): Promise<unknown> {
+		if (!this.adapter) {
+			throw new InvalidOperationError(
+				'explain',
+				'Cannot explain query without adapter. Create ORM with an adapter to use explain().',
+			);
+		}
+		const explain = explainWith(this.adapter, options);
+		return explain(this.compileRead(this.adapter));
 	}
 
 	async first(): Promise<TResult | null> {
