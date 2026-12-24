@@ -237,7 +237,7 @@ DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
 		).toEqual([createEnum, createTable]);
 	});
 
-	it('keeps public custom scalar and array type output unqualified', async () => {
+	it('introspects public custom types by their bare name and generates them with their schema', async () => {
 		const adapter = await createPgsqlAdapterForSchema('public');
 		const publicModel = await adapter.introspect({
 			schema: 'public',
@@ -252,18 +252,57 @@ DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
 		expect(byName.get('state')).toBe(PUBLIC_ENUM_TYPE);
 		expect(byName.get('history')).toBe(`${PUBLIC_ENUM_TYPE}[]`);
 
-		const createEnum = `CREATE TYPE "${PUBLIC_ENUM_TYPE}" AS ENUM ('active', 'inactive');`;
-		const createTable = `CREATE TABLE "${PUBLIC_TABLE}" (
+		const createEnum = `CREATE TYPE "public"."${PUBLIC_ENUM_TYPE}" AS ENUM ('active', 'inactive');`;
+		const createTable = `CREATE TABLE "public"."${PUBLIC_TABLE}" (
   "id" INT4 NOT NULL,
-  "state" ${PUBLIC_ENUM_TYPE} NOT NULL,
-  "history" ${PUBLIC_ENUM_TYPE}[] NOT NULL,
+  "state" "public".${PUBLIC_ENUM_TYPE} NOT NULL,
+  "history" "public".${PUBLIC_ENUM_TYPE}[] NOT NULL,
   CONSTRAINT "pk_${PUBLIC_TABLE}" PRIMARY KEY ("id")
 );`;
+		expect(() => generateDDL(publicModel)).toThrow(
+			'generateDDL requires an explicit schemaName',
+		);
 		expect(
-			generateDDL(publicModel).filter(
+			generateDDL(publicModel, { schemaName: 'public' }).filter(
 				(stmt) => stmt === createEnum || stmt === createTable,
 			),
 		).toEqual([createEnum, createTable]);
+	});
+
+	it('inserts a batch into a public enum column named with or without its schema', async () => {
+		const pool = await getTestPool();
+		const target = 'dbsp_285_batch_target';
+		await pool.query(
+			`DROP TABLE IF EXISTS public.${target}; CREATE TABLE public.${target} (id integer PRIMARY KEY, state public.${PUBLIC_ENUM_TYPE} NOT NULL)`,
+		);
+		try {
+			const adapter = await createPgsqlAdapterForSchema('public');
+			const orm = createOrm({
+				schema: await getSchemaFromDb(adapter, {
+					schema: 'public',
+					tables: [target],
+				}),
+				adapter,
+			});
+			const batch = (id: number, type: string) =>
+				orm.batchValues([[id], ['active']], ['id', 'state'], ['integer', type]);
+			await orm.insert(target).from(batch(1, PUBLIC_ENUM_TYPE)).execute();
+			await orm
+				.upsert(target)
+				.from(batch(2, `public.${PUBLIC_ENUM_TYPE}`))
+				.onConflict(['id'])
+				.doNothing()
+				.execute();
+			expect(
+				(await pool.query(`SELECT id, state FROM public.${target} ORDER BY id`))
+					.rows,
+			).toEqual([
+				{ id: 1, state: 'active' },
+				{ id: 2, state: 'active' },
+			]);
+		} finally {
+			await pool.query(`DROP TABLE IF EXISTS public.${target}`);
+		}
 	});
 
 	it('uses the bounded column’s comparison context without truncating the parameter', async () => {

@@ -2869,7 +2869,6 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 
 	it('creates, retypes and drops public custom types behind homonyms on the search_path (#1664, #1680)', async () => {
 		const pool = await getTestPool();
-		const client = await pool.connect();
 		const shadow = `${SCHEMA}_type_shadow`;
 		const typedBy = (type: string): ModelIR =>
 			model(
@@ -2910,6 +2909,7 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 				)
 			).rows;
 		await createSchema(shadow);
+		const client = await pool.connect();
 		try {
 			await client.query(`
 				CREATE TYPE "${shadow}".p1664_shade AS ENUM ('blue');
@@ -2959,8 +2959,8 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 				).rows,
 			).toEqual([{ target: null, homonym: true }]);
 		} finally {
-			await client.query('RESET search_path');
-			client.release();
+			// Discarded, so its search_path cannot reach another test.
+			client.release(true);
 			await pool.query(
 				'DROP TABLE IF EXISTS public.p1664_paints; DROP TYPE IF EXISTS public.p1664_shade; DROP DOMAIN IF EXISTS public.p1664_tone;',
 			);

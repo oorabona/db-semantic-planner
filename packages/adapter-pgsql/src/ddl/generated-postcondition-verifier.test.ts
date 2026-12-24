@@ -388,13 +388,19 @@ describe('generated postcondition verifier', () => {
 			}),
 		).resolves.toMatchObject({ kind: 'table' });
 
-		for (const expected of ['mood', '"public".mood'])
+		// `format_type` qualifies the type when `public` is not on the search_path.
+		for (const [expected, reported] of [
+			['mood', 'mood'],
+			['mood', 'public.mood'],
+			['"public".mood', 'mood'],
+			['"public".mood', 'public.mood'],
+		] as const)
 			await expect(
 				verifyGeneratedTablePostcondition({
 					session: tableSession([
 						{
 							column_name: 'mood',
-							column_type: 'mood',
+							column_type: reported,
 							column_type_schema: 'public',
 							is_not_null: true,
 						},

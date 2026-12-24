@@ -2228,6 +2228,34 @@ describe('NQL bind CTE identifier injection defense', () => {
 		});
 	});
 
+	it('names the public schema of a source-table type in runtime binding casts', () => {
+		const bundle: CompiledNqlQuery = {
+			query: {
+				type: 'select',
+				from: 'ids',
+				select: { type: 'fields', fields: ['id'] },
+			},
+			runtimeBindings: new Map([
+				['ids', { columns: ['id'], rows: [{ id: 'active' }] }],
+			]),
+			mutationBindings: new Map([['ids', idsMutation]]),
+		};
+
+		const { error, params, sql } = withOriginalDbType(
+			'items',
+			'id',
+			'status',
+			() => tryCompileNqlBundle(bundle),
+			{ originalDbTypeSchema: 'public', originalDbTypeSchemaScope: 'target' },
+		);
+
+		expect({ error, params, sql }).toEqual({
+			error: undefined,
+			params: ['active'],
+			sql: 'WITH ids(id) AS (SELECT id FROM items WHERE false UNION ALL VALUES (CAST($1 AS "public".status))) SELECT ids.id FROM ids',
+		});
+	});
+
 	it('casts runtime binding VALUES params from shorthand source-table column types', () => {
 		const bundle: CompiledNqlQuery = {
 			query: {

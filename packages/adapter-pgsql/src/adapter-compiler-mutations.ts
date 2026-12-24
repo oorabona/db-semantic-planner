@@ -3394,8 +3394,12 @@ export function prepareBatchSelect(
 			fail(
 				`the batch column '${name}' has type ${batchDeclared}, but ${intent.table}.${name} is ${targetType.base}${targetType.modifier === undefined ? '' : `(${targetType.modifier})`}`,
 			);
-		if (batchType.base !== targetType.base || batchType.isArray)
-			throw mismatch();
+		// A batch may name a type of `public` without its schema: its own cast
+		// resolves the name, and PostgreSQL refuses another type's value.
+		const sameType =
+			batchType.base === targetType.base ||
+			`public.${batchType.base}` === targetType.base;
+		if (!sameType || batchType.isArray) throw mismatch();
 		// A declared length (a bare `char` or `bit` included, which means 1)
 		// would shorten a value before the target column checks it (#1280);
 		// refused before the widths are compared, so every width gets the advice.
