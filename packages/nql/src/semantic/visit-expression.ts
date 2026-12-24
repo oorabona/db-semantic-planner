@@ -8,6 +8,7 @@
 import type { CstNode, IToken } from 'chevrotain';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/index.js';
 import type { NqlWarning } from '../errors/types.js';
+import { numberText } from '../number-literal.js';
 import type {
 	NqlAnyExpression,
 	NqlBetweenExpression,
@@ -27,7 +28,13 @@ import type {
 	NqlSubquery,
 } from '../parser/ast.js';
 import type { CstContext, VisitFn } from './helpers.js';
-import { asCstNode, getImage, requireFirst, unreachable } from './helpers.js';
+import {
+	asCstNode,
+	getImage,
+	readWholeCount,
+	requireFirst,
+	unreachable,
+} from './helpers.js';
 
 // ============================================================
 // BOOLEAN EXPRESSIONS
@@ -352,7 +359,9 @@ export function visitJsonAccessExpr(
 	const path: string[] = [];
 	for (let i = 0; i < literals.length; i++) {
 		const lit = visit(asCstNode(literals[i]!));
-		if (lit && typeof lit === 'object' && 'value' in lit) {
+		if (lit?.type === 'number') {
+			path.push(numberText(lit.value));
+		} else if (lit && typeof lit === 'object' && 'value' in lit) {
 			path.push(String(lit.value));
 		} else {
 			path.push(String(lit));
@@ -638,7 +647,7 @@ export function visitPathExpr(ctx: CstContext, visit: VisitFn): NqlExpression {
 	}
 	let depthHint: number | undefined;
 	if (ctx.NumberLiteral) {
-		depthHint = Number.parseInt(getImage(ctx.NumberLiteral[0]!), 10);
+		depthHint = readWholeCount(ctx.NumberLiteral[0]!, 'a depth');
 	}
 	return depthHint !== undefined
 		? { type: 'path', segments, depthHint }

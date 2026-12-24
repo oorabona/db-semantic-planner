@@ -14,6 +14,7 @@ NQL (Natural Query Language) is a pipe-based query language that compiles to par
 - [Getting Started](#getting-started)
 - [Basic Queries](#basic-queries)
 - [Named Parameters and Template Binding](#named-parameters-and-template-binding)
+- [Number Literals](#number-literals)
 - [Filtering (WHERE)](#filtering-where)
 - [Sorting and Pagination](#sorting-and-pagination)
 - [Relations and Includes](#relations-and-includes)
@@ -219,13 +220,40 @@ Migration from earlier tag interpolation is behavior-compatible for strings, num
 
 ---
 
+## Number Literals
+
+A number is written as digits, optionally with a decimal part and a leading minus: `42`, `-10.5`. PostgreSQL receives the number you wrote, also when a JavaScript number cannot hold it, such as an integer above 9007199254740991 or a decimal with many digits:
+
+```typescript
+const byId = orm.nql`users | where id = 9007199254740993 | select id`.dump();
+
+if (byId.params.length !== 1 || byId.params[0] !== '9007199254740993') {
+  throw new Error('expected the written digits as the parameter');
+}
+
+const constant = orm.nql`users | select 9007199254740993 as n`.dump();
+
+if (!constant.sql.startsWith('SELECT 9007199254740993 AS n') || constant.params.length !== 0) {
+  throw new Error('expected the written digits in the SQL, and no parameter');
+}
+```
+
+- A number that JavaScript prints with the same value is sent as a JavaScript number: `1.50` is sent as `1.5`, `007` as `7`.
+- Any other number keeps its digits. On its own, as in `where id = …`, `in (…)`, `between`, or `set amount = …`, it is a parameter. Inside an expression, as in a `select`, arithmetic, a function argument, a `case` result, or the default of `lag` and `lead`, it is written into the SQL text, and PostgreSQL types it `bigint` or `numeric` from its digits.
+- A number inside an expression, whether selected, filtered on or assigned, can therefore appear in the SQL text. [Parameter redaction](../guide/production.md#logging-redaction) covers parameters, not that text: pass a sensitive number as a parameter (`:name` or `${value}`).
+- A function that takes text needs the digits of such a number quoted: `lower('9007199254740993')`. PostgreSQL refuses `lower(9007199254740993)`, because it has no `lower(bigint)`.
+- After `->` or `->>`, a number names the key made of its text: `meta->>007` reads the key `7`.
+- `limit`, `offset`, a depth such as `descendant[3].name`, and the offset of `lag` and `lead` take a whole number, at most 9007199254740991; a depth is at most 100. `limit 1.9` is refused; `limit 1.0` is `limit 1`.
+
+---
+
 ## Filtering (WHERE)
 
 ### Equality
 
 *Schema: ecommerce*
 
-Filter rows by exact match. Values are always parameterized (`$1`, `$2`, ...) — never interpolated into SQL.
+Filter rows by exact match. A literal compared with a column is sent as a parameter (`$1`, `$2`, ...).
 
 ```nql
 products | where active = true | limit 5

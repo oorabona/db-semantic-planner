@@ -143,8 +143,8 @@ describe('visit-expression: BETWEEN', () => {
 		expect(cond.expression.type).toBe('path');
 		expect(cond.low.type).toBe('number');
 		expect(cond.high.type).toBe('number');
-		if (cond.low.type === 'number') expect(cond.low.value).toBe(18);
-		if (cond.high.type === 'number') expect(cond.high.value).toBe(65);
+		if (cond.low.type === 'number') expect(cond.low.value).toBe('18');
+		if (cond.high.type === 'number') expect(cond.high.value).toBe('65');
 	});
 });
 

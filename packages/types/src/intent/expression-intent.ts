@@ -210,13 +210,22 @@ export interface ArithmeticExpressionIntent {
 }
 
 /**
+ * A number carried by its digits, for a value no JavaScript number holds
+ * (`9007199254740993`, `0.1234567890123456789`). The text is an optional
+ * minus, digits, and optionally a point followed by digits.
+ */
+export interface ExactNumber {
+	readonly exactNumber: string;
+}
+
+/**
  * Literal value expression: string, number, boolean, or null.
  * Used in CASE THEN/ELSE clauses for constant values.
  */
 export interface LiteralExpressionIntent {
 	readonly kind: 'literal';
-	/** The literal value */
-	readonly value: string | number | boolean | null;
+	/** The literal value; a string is a text constant, never a number. */
+	readonly value: string | number | boolean | null | ExactNumber;
 	/** Optional alias */
 	readonly as?: string | undefined;
 	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */

@@ -262,3 +262,485 @@ describe('NQL value expressions (#1815)', () => {
 		]);
 	});
 });
+
+describe('NQL number literals keep the value written (#1628)', () => {
+	const T = `${SCHEMA}.readings`;
+	const readings = schema({
+		readings: {
+			id: { type: 'integer', primaryKey: true },
+			amount: 'bigint',
+			price: 'decimal',
+			qty: { type: 'integer', nullable: true },
+			span: { type: 'string', dbType: 'int8range', nullable: true },
+			meta: { type: 'json', nullable: true },
+			note: { type: 'string', nullable: true },
+			parentId: {
+				type: 'integer',
+				nullable: true,
+				references: { table: 'readings', as: 'parent', reverse: 'children' },
+			},
+		},
+	});
+
+	async function readingsOrm() {
+		const adapter = createPgAdapter(await getTestPool());
+		return createOrm({ schema: readings, adapter }).withSchema(SCHEMA);
+	}
+
+	/** The stored values as PostgreSQL prints them. */
+	async function stored() {
+		const pool = await getTestPool();
+		const result = await pool.query(
+			`SELECT id, amount::text, price::text, meta::text FROM ${T} ORDER BY id`,
+		);
+		return result.rows;
+	}
+
+	const ROW_1 = {
+		id: 1,
+		amount: '9007199254740993',
+		price: '0.1234567890123456789',
+		meta: '{"7": "seven", "007": "padded", "code": 9007199254740993, "9007199254740993": "own"}',
+	};
+	const ROW_2 = {
+		id: 2,
+		amount: '9007199254740992',
+		price: '0.12345678901234568',
+		meta: '{"code": 9007199254740992}',
+	};
+	const ROW_3 = {
+		id: 3,
+		amount: '-9007199254740993',
+		price: '-0.1234567890123456789',
+		meta: null,
+	};
+	const ROW_4 = {
+		id: 4,
+		amount: '-9007199254740992',
+		price: '-0.12345678901234568',
+		meta: '"9007199254740993"',
+	};
+
+	beforeEach(async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE;
+			CREATE SCHEMA ${SCHEMA};
+			CREATE TABLE ${T} (
+				id integer PRIMARY KEY,
+				amount bigint,
+				price numeric,
+				qty integer,
+				span int8range,
+				meta jsonb,
+				note text,
+				parent_id integer
+			);
+			INSERT INTO ${T} (id, amount, price, qty, span, meta) VALUES
+				(1, 9007199254740993, 0.1234567890123456789, null, '[9007199254740993,9007199254740994)',
+					'{"7": "seven", "007": "padded", "9007199254740993": "own", "code": 9007199254740993}'),
+				(2, 9007199254740992, 0.12345678901234568, 7, '[9007199254740992,9007199254740993)',
+					'{"code": 9007199254740992}'),
+				(3, -9007199254740993, -0.1234567890123456789, 7, null, null),
+				(4, -9007199254740992, -0.12345678901234568, 7, null, '"9007199254740993"');
+		`);
+	});
+
+	afterAll(async () => {
+		const pool = await getTestPool();
+		await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
+		await closeTestDb();
+	});
+
+	it.each([
+		['amount = 9007199254740993', 'amount = $1', ['9007199254740993'], [1]],
+		['amount = 9007199254740993.0', 'amount = $1', ['9007199254740993'], [1]],
+		['amount = 009007199254740993', 'amount = $1', ['9007199254740993'], [1]],
+		[
+			'amount in (9007199254740993, 5)',
+			'amount = ANY ($1)',
+			[['9007199254740993', 5]],
+			[1],
+		],
+		[
+			'amount between 9007199254740993 and 9007199254740994',
+			'amount BETWEEN $1 AND $2',
+			['9007199254740993', '9007199254740994'],
+			[1],
+		],
+		['amount > 9007199254740992', 'amount > $1', ['9007199254740992'], [1]],
+		['amount > 9007199254740993', 'amount > $1', ['9007199254740993'], []],
+		['amount = -9007199254740993', 'amount = $1', ['-9007199254740993'], [3]],
+		[
+			'price = 0.1234567890123456789',
+			'price = $1',
+			['0.1234567890123456789'],
+			[1],
+		],
+		[
+			'price in (0.1234567890123456789)',
+			'price = ANY ($1)',
+			[['0.1234567890123456789']],
+			[1],
+		],
+		[
+			'price between 0.1234567890123456789 and 0.12345678901234567899',
+			'price BETWEEN $1 AND $2',
+			['0.1234567890123456789', '0.12345678901234567899'],
+			[1],
+		],
+		[
+			'price > 0.1234567890123456789',
+			'price > $1',
+			['0.1234567890123456789'],
+			[2],
+		],
+		[
+			'price > -0.1234567890123456789',
+			'price > $1',
+			['-0.1234567890123456789'],
+			[1, 2],
+		],
+	])('filters on %s', async (condition, where, params, ids) => {
+		const db = await readingsOrm();
+		const query = db.nql([
+			`readings | where ${condition} | order by id | select id`,
+		] as unknown as TemplateStringsArray);
+		expect(query.dump().sql).toBe(
+			`SELECT readings.id FROM ${T} WHERE readings.${where} ORDER BY readings.id ASC`,
+		);
+		expect(query.dump().params).toEqual(params);
+		expect(await query.all()).toEqual(ids.map((id) => ({ id })));
+	});
+
+	it('binds the written number in HAVING', async () => {
+		const db = await readingsOrm();
+		const query = db.nql`readings | group by id | where count(*) > 9007199254740993 | select id`;
+		expect(query.dump().sql).toBe(
+			`SELECT readings.id FROM ${T} GROUP BY readings.id HAVING count(*) > $1`,
+		);
+		expect(query.dump().params).toEqual(['9007199254740993']);
+		expect(await query.all()).toEqual([]);
+	});
+
+	it('finds the range that holds the number and keeps range bounds as written', async () => {
+		const db = await readingsOrm();
+		const contains = db.nql`readings | where span contains 9007199254740993 | select id`;
+		expect(contains.dump().params).toEqual(['9007199254740993']);
+		expect(await contains.all()).toEqual([{ id: 1 }]);
+
+		const overlaps = db.nql`readings | where span overlaps [1.50,2.50) | select id`;
+		expect(overlaps.dump().params).toEqual(['[1.50,2.50)']);
+	});
+
+	it('inserts, updates and deletes with the written values, neighbours untouched', async () => {
+		const db = await readingsOrm();
+		await db.nql`insert into readings set id = 5, amount = 9007199254740995, price = 0.1234567890123456788`.run();
+		expect(await stored()).toEqual([
+			ROW_1,
+			ROW_2,
+			ROW_3,
+			ROW_4,
+			{
+				id: 5,
+				amount: '9007199254740995',
+				price: '0.1234567890123456788',
+				meta: null,
+			},
+		]);
+
+		await db.nql`update readings set price = 0.9876543210987654321 where amount = 9007199254740993`.run();
+		expect(await stored()).toEqual([
+			{ ...ROW_1, price: '0.9876543210987654321' },
+			ROW_2,
+			ROW_3,
+			ROW_4,
+			{
+				id: 5,
+				amount: '9007199254740995',
+				price: '0.1234567890123456788',
+				meta: null,
+			},
+		]);
+
+		await db.nql`delete from readings where amount = 9007199254740993`.run();
+		expect((await stored()).map((row) => row.id)).toEqual([2, 3, 4, 5]);
+	});
+
+	it('upserts the written value on both branches', async () => {
+		const db = await readingsOrm();
+		const inserted = db.nql`upsert into readings on id set id = 6, amount = 9007199254740995`;
+		expect(inserted.dump().params).toEqual([
+			6,
+			'9007199254740995',
+			6,
+			'9007199254740995',
+		]);
+		await inserted.run();
+		await db.nql`upsert into readings on id set id = 2, amount = 9007199254740997`.run();
+		expect(await stored()).toEqual([
+			ROW_1,
+			{ ...ROW_2, amount: '9007199254740997' },
+			ROW_3,
+			ROW_4,
+			{ id: 6, amount: '9007199254740995', price: null, meta: null },
+		]);
+	});
+
+	it('stores and finds a JSON number, not the text of the same digits', async () => {
+		const db = await readingsOrm();
+		await db.nql`update readings set meta = 9007199254740993 where id = 3`.run();
+		expect((await stored())[2]).toEqual({ ...ROW_3, meta: '9007199254740993' });
+		const query = db.nql`readings | where meta @> 9007199254740993 | select id`;
+		expect(query.dump().sql).toBe(
+			`SELECT readings.id FROM ${T} WHERE readings.meta @> $1`,
+		);
+		expect(query.dump().params).toEqual(['9007199254740993']);
+		expect(await query.all()).toEqual([{ id: 3 }]);
+	});
+
+	it('writes the number as a constant in filtered and assigned arithmetic', async () => {
+		const db = await readingsOrm();
+		const filter = db.nql`readings | where amount = id * 9007199254740993 | select id`;
+		expect(filter.dump().sql).toBe(
+			`SELECT readings.id FROM ${T} WHERE readings.amount = (readings.id * 9007199254740993)`,
+		);
+		expect(filter.dump().params).toEqual([]);
+		expect(await filter.all()).toEqual([{ id: 1 }]);
+
+		const update = db.nql`update readings set amount = id * 9007199254740993 where id = 2`;
+		expect(update.dump().sql).toBe(
+			`UPDATE ${T} SET amount = readings.id * 9007199254740993 WHERE readings.id = $1`,
+		);
+		expect(update.dump().params).toEqual([2]);
+		await update.run();
+		expect((await stored())[1]).toEqual({
+			...ROW_2,
+			amount: '18014398509481986',
+		});
+	});
+
+	it('selects the number as a constant PostgreSQL types from its digits', async () => {
+		const db = await readingsOrm();
+		const query = db.nql`readings | where id = 1 | select 9007199254740993 as w, 0.1234567890123456789 as d, -9007199254740993 as nw, -0.1234567890123456789 as nd, 99999999999999999999 as big, -9223372036854775808 as low`;
+		expect(query.dump().sql).toBe(
+			`SELECT 9007199254740993 AS w, 0.1234567890123456789 AS d, -9007199254740993 AS nw, -0.1234567890123456789 AS nd, 99999999999999999999 AS big, -9223372036854775808 AS low FROM ${T} WHERE readings.id = $1`,
+		);
+		expect(query.dump().params).toEqual([1]);
+		expect(await query.all()).toEqual([
+			{
+				w: 9007199254740993n,
+				d: '0.1234567890123456789',
+				nw: -9007199254740993n,
+				nd: '-0.1234567890123456789',
+				big: '99999999999999999999',
+				low: -9223372036854775808n,
+			},
+		]);
+
+		const union = db.nql`readings | where id = 1 | select 9007199254740993 as n | union all (readings | where id = 1 | select 9007199254740995 as n)`;
+		expect(await union.all()).toEqual([
+			{ n: 9007199254740993n },
+			{ n: 9007199254740995n },
+		]);
+	});
+
+	it('computes with the number beside an integer column', async () => {
+		const db = await readingsOrm();
+		const query = db.nql`readings | where id in (1, 2) | order by id | select id + 9007199254740993 as sum, id - -9007199254740993 as difference, id + 0.1234567890123456789 as decimal, coalesce(qty, 9007199254740993) as whole, coalesce(qty, 0.1234567890123456789) as fraction`;
+		expect(query.dump().sql).toBe(
+			`SELECT readings.id + 9007199254740993 AS sum, readings.id - -9007199254740993 AS difference, readings.id + 0.1234567890123456789 AS decimal, COALESCE(readings.qty, 9007199254740993) AS whole, COALESCE(readings.qty, 0.1234567890123456789) AS fraction FROM ${T} WHERE readings.id = ANY ($1) ORDER BY readings.id ASC`,
+		);
+		expect(await query.all()).toEqual([
+			{
+				sum: 9007199254740994n,
+				difference: 9007199254740994n,
+				decimal: '1.1234567890123456789',
+				whole: 9007199254740993n,
+				fraction: '0.1234567890123456789',
+			},
+			{
+				sum: 9007199254740995n,
+				difference: 9007199254740995n,
+				decimal: '2.1234567890123456789',
+				whole: 7n,
+				fraction: '7',
+			},
+		]);
+	});
+
+	it('returns and compares the number in CASE', async () => {
+		const db = await readingsOrm();
+		const results = db.nql`readings | where id in (1, 2) | order by id | select case when id = 1 then 9007199254740993 else 0 end as whole, case when id = 1 then 0.1234567890123456789 else 0 end as fraction, coalesce(case when id = 1 then 9007199254740993 end, 0) as nested, coalesce(case when id = 1 then 0.1234567890123456789 end, 0) as nestedFraction`;
+		expect(results.dump().sql).toBe(
+			`SELECT CASE WHEN readings.id = $1 THEN 9007199254740993 ELSE 0 END AS whole, CASE WHEN readings.id = $2 THEN 0.1234567890123456789 ELSE 0 END AS fraction, COALESCE(CASE WHEN readings.id = $3 THEN 9007199254740993 END, $4) AS nested, COALESCE(CASE WHEN readings.id = $5 THEN 0.1234567890123456789 END, $6) AS "nestedFraction" FROM ${T} WHERE readings.id = ANY ($7) ORDER BY readings.id ASC`,
+		);
+		expect(await results.all()).toEqual([
+			{
+				whole: 9007199254740993n,
+				fraction: '0.1234567890123456789',
+				nested: 9007199254740993n,
+				nestedFraction: '0.1234567890123456789',
+			},
+			{ whole: 0n, fraction: '0', nested: 0n, nestedFraction: '0' },
+		]);
+
+		const when = db.nql`readings | where id in (1, 2) | order by id | select case amount when 9007199254740993 then 1 else 0 end as whole, case price when 0.1234567890123456789 then 1 else 0 end as fraction`;
+		expect(when.dump().params).toEqual([
+			'9007199254740993',
+			'0.1234567890123456789',
+			[1, 2],
+		]);
+		expect(await when.all()).toEqual([
+			{ whole: 1, fraction: 1 },
+			{ whole: 0, fraction: 0 },
+		]);
+	});
+
+	it('uses the number as the default of lag and lead', async () => {
+		const db = await readingsOrm();
+		const query = db.nql`readings | order by id | select lag(qty, 1, 9007199254740993) over (order by id) as before, lag(price, 1, -0.1234567890123456788) over (order by id) as price, coalesce(lead(qty, 1, 9007199254740993) over (order by id), 0) as after, coalesce(lead(qty, 1, 0.1234567890123456789) over (order by id), 0) as afterFraction`;
+		expect(query.dump().sql).toBe(
+			`SELECT lag(readings.qty, $1, 9007199254740993) OVER (ORDER BY readings.id ASC) AS before, lag(readings.price, $2, -0.1234567890123456788) OVER (ORDER BY readings.id ASC) AS price, COALESCE(lead(readings.qty, $3, 9007199254740993) OVER (ORDER BY readings.id ASC), $4) AS after, COALESCE(lead(readings.qty, $5, 0.1234567890123456789) OVER (ORDER BY readings.id ASC), $6) AS "afterFraction" FROM ${T} ORDER BY readings.id ASC`,
+		);
+		expect(query.dump().params).toEqual([1, 1, 1, 0, 1, 0]);
+		const rows = await query.all();
+		expect(rows[0]).toEqual({
+			before: 9007199254740993n,
+			price: '-0.1234567890123456788',
+			after: 7n,
+			afterFraction: '7',
+		});
+		expect(rows[3]).toEqual({
+			before: 7n,
+			price: '-0.1234567890123456789',
+			after: 9007199254740993n,
+			afterFraction: '0.1234567890123456789',
+		});
+	});
+
+	it('keeps the places of the parameters around the constant', async () => {
+		const db = await readingsOrm();
+		const query = db.nql`readings | where id = ${1} | select coalesce(${null}, case when id = ${1} then 9007199254740993 else id end, ${5}) as n, id + ${10} as after`;
+		expect(query.dump().sql).toBe(
+			`SELECT COALESCE($1, CASE WHEN readings.id = $2 THEN 9007199254740993 ELSE readings.id END, $3) AS n, readings.id + $4 AS after FROM ${T} WHERE readings.id = $5`,
+		);
+		expect(query.dump().params).toEqual([null, 1, 5, 10, 1]);
+		expect(await query.all()).toEqual([{ n: 9007199254740993n, after: 11 }]);
+	});
+
+	it('gives a text function a number, which PostgreSQL refuses, unless it is quoted', async () => {
+		const db = await readingsOrm();
+		const whole = db.nql`readings | select lower(9007199254740993) as n`;
+		expect(whole.dump().sql).toBe(
+			`SELECT lower(9007199254740993) AS n FROM ${T}`,
+		);
+		await expect(whole.all()).rejects.toMatchObject({
+			code: '42883',
+			message: 'function lower(bigint) does not exist',
+		});
+		await expect(
+			db.nql`readings | select lower(0.1234567890123456789) as n`.all(),
+		).rejects.toMatchObject({
+			code: '42883',
+			message: 'function lower(numeric) does not exist',
+		});
+		expect(
+			await db.nql`readings | where id = 1 | select lower('9007199254740993') as n`.all(),
+		).toEqual([{ n: '9007199254740993' }]);
+		const small = db.nql`readings | where id = 1 | select lower(42) as n`;
+		expect(small.dump().sql).toBe(
+			`SELECT lower($1) AS n FROM ${T} WHERE readings.id = $2`,
+		);
+		expect(small.dump().params).toEqual([42, 1]);
+		expect(await small.all()).toEqual([{ n: '42' }]);
+	});
+
+	it('names a JSON key by the text of the number and compares an extracted value with it', async () => {
+		const db = await readingsOrm();
+		const keys = db.nql`readings | where id = 1 | select meta->>007 as small, meta->>9007199254740993 as big`;
+		expect(keys.dump().params).toEqual(['7', '9007199254740993', 1]);
+		expect(await keys.all()).toEqual([{ small: 'seven', big: 'own' }]);
+
+		const value = db.nql`readings | where meta->>'code' = 9007199254740993 | select id`;
+		expect(value.dump().sql).toBe(
+			`SELECT readings.id FROM ${T} WHERE (readings.meta ->> $1) = $2`,
+		);
+		expect(value.dump().params).toEqual(['code', '9007199254740993']);
+		expect(await value.all()).toEqual([{ id: 1 }]);
+	});
+
+	it.each([
+		['5', '5', 5],
+		['10.5', '10.5', 10.5],
+		['0.1', '0.1', 0.1],
+		['0.0000001', '1e-7', 0.0000001],
+		['1.50', '1.5', 1.5],
+		['007', '7', 7],
+	])(
+		'keeps %s the JavaScript number it was',
+		async (written, constant, value) => {
+			const db = await readingsOrm();
+			const query = db.nql([
+				`readings | where price = ${written} | select ${written} as n, price * ${written} as m`,
+			] as unknown as TemplateStringsArray);
+			expect(query.dump().sql).toBe(
+				`SELECT ${constant} AS n, readings.price * $1 AS m FROM ${T} WHERE readings.price = $2`,
+			);
+			expect(query.dump().params).toEqual([value, value]);
+		},
+	);
+
+	it('keeps a number object the caller interpolates a bound value', async () => {
+		const db = await readingsOrm();
+		const document = { exactNumber: '9007199254740993' };
+		const filter = db.nql`readings | where meta @> ${document} | select id`;
+		expect(filter.dump().sql).toBe(
+			`SELECT readings.id FROM ${T} WHERE readings.meta @> $1`,
+		);
+		expect(filter.dump().params).toEqual([document]);
+		expect(await filter.all()).toEqual([]);
+		const argument = db.nql`readings | select coalesce(${{ kind: 'literal', value: document }}, ${null}) as n`;
+		expect(argument.dump().sql).toBe(`SELECT COALESCE($1, $2) AS n FROM ${T}`);
+		expect(argument.dump().params).toEqual([
+			{ kind: 'literal', value: document },
+			null,
+		]);
+	});
+
+	it.each([
+		'readings | limit 1.9',
+		'readings | offset 1.9',
+		'readings | select id, children.id | limit children 1.9',
+		'insert into readings from readings limit 1.9',
+		'upsert into readings on id from readings limit 1.9',
+		'readings | select id[1.9]',
+		'readings | select id, parentId | bind r\nr | select id, descendant[1.9].id as ids',
+	])('refuses the count in %s', async (text) => {
+		const db = await readingsOrm();
+		expect(() =>
+			db.nql([text] as unknown as TemplateStringsArray).dump(),
+		).toThrow(/must be a whole number from 0 to 9007199254740991, got 1\.9/);
+		expect(await stored()).toEqual([ROW_1, ROW_2, ROW_3, ROW_4]);
+	});
+
+	it('refuses an offset of lag and lead that is not a safe whole number', async () => {
+		const db = await readingsOrm();
+		for (const call of [
+			'lag(id, 1.00000000000000001)',
+			'lead(id, 1.00000000000000001)',
+			'lag(id, 9007199254740993)',
+		]) {
+			expect(() =>
+				db
+					.nql([
+						`readings | select ${call} over (order by id) as n`,
+					] as unknown as TemplateStringsArray)
+					.dump(),
+			).toThrow(/lag\/lead offset must resolve to a non-negative safe integer/);
+		}
+		expect(db.nql`readings | limit 1.0 | select id`.dump().sql).toBe(
+			`SELECT readings.id FROM ${T} LIMIT 1`,
+		);
+	});
+});

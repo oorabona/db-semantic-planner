@@ -351,7 +351,7 @@ describe('visit-mutation: assignment value types', () => {
 		if (stmt.mutation.type !== 'insert') return;
 		const val = stmt.mutation.rows[0]![0]!.value;
 		expect(val.type).toBe('number');
-		if (val.type === 'number') expect(val.value).toBe(42);
+		if (val.type === 'number') expect(val.value).toBe('42');
 	});
 
 	it('parses boolean value assignment', () => {

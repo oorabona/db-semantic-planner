@@ -5061,3 +5061,40 @@ describe('typed function intent arguments (#1116)', () => {
 		});
 	});
 });
+
+describe('exact number of an NQL function argument (#1628)', () => {
+	const items = schema({
+		items: { id: { type: 'integer', primaryKey: true } },
+	} as const);
+
+	/** SQL for a compiled intent whose digits a caller replaced afterwards. */
+	function compiledWith(exactNumber: string) {
+		const { ast } = compile(
+			'items | select coalesce(id, 9007199254740993) as m',
+			items.model,
+		);
+		const intent = ast as unknown as {
+			query: {
+				select: {
+					columns: { args: { value: { exactNumber: string } }[] }[];
+				};
+			};
+		};
+		intent.query.select.columns[0]!.args[1]!.value.exactNumber = exactNumber;
+		return createPgCompileOnlyAdapter({ model: items.model }).compile(
+			ast as never,
+			{ model: items.model },
+		).sql;
+	}
+
+	it('writes replaced digits only when they are a number', () => {
+		expect(compiledWith('-12.50')).toBe(
+			'SELECT COALESCE(items.id, -12.50) AS m FROM items',
+		);
+		for (const text of ['1); select 1', '1.', '+1.5', '1e3']) {
+			expect(() => compiledWith(text)).toThrow(
+				/an exact number must be written as digits/,
+			);
+		}
+	});
+});

@@ -8,10 +8,12 @@ import {
 	type AggregateFunction,
 	type AggregateWindowIntent,
 	EXPRESSION_BRAND,
+	type ExactNumber,
 	type ExpressionIntent,
 	isNqlSelectWindowFunctionAllowed,
 	isParamIntent,
 	isRankingWindowFunction,
+	type LiteralExpressionIntent,
 	NQL_SELECT_AGGREGATE_FUNCTIONS,
 	NQL_SELECT_JSON_FUNCTIONS,
 	NQL_SELECT_SCALAR_FUNCTIONS,
@@ -29,14 +31,18 @@ import {
 	NQL_EXPRESSION_IDENTITY,
 } from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
+import { lowerNumber, wholeCount } from '../number-literal.js';
 import type {
+	NqlBooleanLiteral,
 	NqlCaseExpression,
 	NqlComparisonExpression,
 	NqlExpression,
+	NqlNumberLiteral,
 	NqlPathExpression,
 	NqlSelectClause,
 	NqlSelectExpression,
 	NqlSelectItem,
+	NqlStringLiteral,
 	NqlUnaryExpression,
 	NqlWindowExpression,
 } from '../parser/ast.js';
@@ -70,7 +76,7 @@ function paramExpressionIntent(
 }
 
 function literalExpressionIntent(
-	value: string | number | boolean | null,
+	value: LiteralExpressionIntent['value'],
 	alias?: string,
 ): ExpressionIntent {
 	const intent: Record<string, unknown> = {
@@ -81,13 +87,20 @@ function literalExpressionIntent(
 	return intent as unknown as ExpressionIntent;
 }
 
+/** The value of a literal expression: a number is lowered from its digits. */
+function literalValue(
+	expr: NqlStringLiteral | NqlNumberLiteral | NqlBooleanLiteral,
+): LiteralExpressionIntent['value'] {
+	return expr.type === 'number' ? lowerNumber(expr.value) : expr.value;
+}
+
 function resolveLagLeadOffset(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 ): number {
 	if (expr.type === 'number') {
-		const resolved = resolveIntegerCount(expr.value, ctx, 'lag/lead offset');
-		return isParamIntent(resolved) ? resolved.value : resolved;
+		const offset = wholeCount(expr.value);
+		if (offset !== undefined) return offset;
 	}
 	if (expr.type === 'namedParam') {
 		const resolved = resolveIntegerCount(expr, ctx, 'lag/lead offset');
@@ -267,11 +280,11 @@ function expressionToSelectValue(
 	if (valueExpr.type === 'namedParam') {
 		return expressionToValue(valueExpr, ctx);
 	}
-	if (
-		valueExpr.type === 'string' ||
-		valueExpr.type === 'number' ||
-		valueExpr.type === 'boolean'
-	) {
+	if (valueExpr.type === 'number') {
+		const value = lowerNumber(valueExpr.value);
+		return typeof value === 'number' ? value : exactNumberOperand(value);
+	}
+	if (valueExpr.type === 'string' || valueExpr.type === 'boolean') {
 		return valueExpr.value;
 	}
 	if (valueExpr.type === 'null') {
@@ -284,6 +297,11 @@ function expressionToSelectValue(
 		compileExpressionToIntent(valueExpr, ctx, fns),
 		NQL_EXPRESSION_IDENTITY,
 	);
+}
+
+/** An exact number where an expression goes: a constant, never a parameter. */
+function exactNumberOperand(value: ExactNumber): unknown {
+	return issueValue(literalExpressionIntent(value), NQL_EXPRESSION_IDENTITY);
 }
 
 /**
@@ -329,7 +347,7 @@ function expressionToFunctionArg(
 		valueExpr.type === 'boolean'
 	) {
 		return issueValue(
-			literalExpressionIntent(valueExpr.value),
+			literalExpressionIntent(literalValue(valueExpr)),
 			NQL_EXPRESSION_IDENTITY,
 		);
 	}
@@ -466,7 +484,12 @@ function compileSelectExpression(
 				offset = resolveLagLeadOffset(windowExpr.args[1]!, ctx);
 			}
 			if (windowExpr.args.length > 2) {
-				defaultValue = expressionToValue(windowExpr.args[2]!, ctx);
+				const written = windowExpr.args[2]!;
+				const number = negatedNumberLiteral(written);
+				defaultValue =
+					typeof number === 'object'
+						? exactNumberOperand(number)
+						: expressionToValue(written, ctx);
 			}
 		}
 
@@ -582,6 +605,10 @@ function compileSelectExpression(
 	if (expr.type === 'unary') {
 		const unary = expr as NqlUnaryExpression;
 		if (unary.operator === '-') {
+			const number = negatedNumberLiteral(unary);
+			if (typeof number === 'object') {
+				return literalExpressionIntent(number, exprItem.alias);
+			}
 			return {
 				kind: 'arithmetic',
 				left: -1,
@@ -630,7 +657,7 @@ function compileSelectExpression(
 		if (expr.type === 'rangeLiteral' || expr.type === 'dateRange') {
 			return literalExpressionIntent(expr.value, exprItem.alias);
 		}
-		return literalExpressionIntent(expr.value, exprItem.alias);
+		return literalExpressionIntent(literalValue(expr), exprItem.alias);
 	}
 
 	/* v8 ignore start — defensive: all parser-produced SELECT expression types are handled above -- @preserve */
@@ -928,7 +955,7 @@ function compileExpressionToIntent(
 		if (expr.type === 'null') {
 			return literalExpressionIntent(null);
 		}
-		return literalExpressionIntent(expr.value);
+		return literalExpressionIntent(literalValue(expr));
 	}
 
 	// For other expressions, wrap and use compileSelectExpression
