@@ -117,6 +117,83 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		expect(JSON.parse(json.stdout)).toMatchObject({ error: refusal });
 	}, 120_000);
 
+	it('exports and reports every row of a table larger than the interactive display', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${quoteIdent(schema)}.employees AS SELECT i AS id FROM generate_series(1, 150) AS i`,
+		);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: { type: 'integer', primaryKey: true } } });\n",
+		);
+		const ids = Array.from({ length: 150 }, (_, i) => String(i + 1));
+		const read = `!SELECT id FROM ${quoteIdent(schema)}.employees ORDER BY id`;
+		const run = async (lines: string[], ...options: string[]) => {
+			await writeFile(join(directory, 'input.dbsp'), lines.join('\n'));
+			const result = execute(directory, [
+				'repl',
+				'--db',
+				databaseUrl,
+				'--input',
+				'input.dbsp',
+				...options,
+			]);
+			expect(result.status, result.stderr).toBe(0);
+			return result.stdout;
+		};
+
+		expect(await run([`.use ${schema}`, '.dump employees rows.csv'])).toContain(
+			'✅ Dumped 150 rows from employees to rows.csv',
+		);
+		const csv = await readFile(join(directory, 'rows.csv'), 'utf8');
+		expect(
+			csv
+				.trimEnd()
+				.split('\n')
+				.sort((a, b) => Number(a) - Number(b)),
+		).toEqual(expect.arrayContaining(['id', ...ids]));
+		expect(csv.trimEnd().split('\n')).toHaveLength(151);
+
+		// The second read goes through NQL.
+		const report = JSON.parse(
+			await run(
+				[`.use ${schema}`, read, 'employees | order by id'],
+				'--format',
+				'json',
+			),
+		);
+		const rows = ids.map((id) => ({ id: Number(id) }));
+		const reads = report.queries.filter(
+			({ rowCount }: { rowCount?: number }) => rowCount !== undefined,
+		);
+		expect(reads).toHaveLength(2);
+		for (const { rowCount, rows: reported, output } of reads) {
+			expect(rowCount).toBe(150);
+			expect(reported).toEqual(rows);
+			// The rows follow the text of the statement.
+			const start = output.search(/^\[$/m);
+			expect(JSON.parse(output.slice(start))).toEqual(rows);
+		}
+
+		for (const [mode, lines] of [
+			['csv', ['id', ...ids]],
+			['table', ['id', '---', ...ids]],
+		] as const) {
+			const shown = (await run([`.output ${mode}`, read]))
+				.split('\n')
+				.map((line) => line.trim());
+			const start = shown.indexOf('id');
+			expect(shown.slice(start, start + lines.length)).toEqual(lines);
+		}
+	}, 120_000);
+
 	it('keeps the existing CLI target when the session defaults to a different schema', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
