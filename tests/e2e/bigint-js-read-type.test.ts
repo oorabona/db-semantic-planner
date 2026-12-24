@@ -4388,7 +4388,6 @@ articles | select title, author.* | flat`.all();
 			const orm = createOrm({
 				model,
 				adapter: new OptionAdapter(pool, { model, schemaName: LOCAL }),
-				suppressDxWarnings: true,
 			}) as any;
 			return selection === 'author.*'
 				? orm.nql`with authors as (authors | select id, lower)
@@ -5027,7 +5026,6 @@ describe('read type of expression outputs (#1733)', () => {
 				model: readsSchema.model,
 				schemaName: READS,
 			}),
-			suppressDxWarnings: true,
 		});
 	const orm = async (): Promise<any> => ormOn(await getTestPool());
 	/** A pool whose parser lookup is `override`, or the standard one. */
@@ -5275,7 +5273,6 @@ describe('read type of expression outputs (#1733)', () => {
 						model: readsSchema.model,
 						schemaName: READS,
 					}),
-					suppressDxWarnings: true,
 					hooks: createHookManager().afterQuery(
 						<R>(_ctx: unknown, rows: R): R => {
 							seen.push(structuredClone(rows));
