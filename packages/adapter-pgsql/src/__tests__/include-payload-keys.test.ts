@@ -28,6 +28,7 @@ import {
 	createPgAdapter,
 	createPgCompileOnlyAdapter,
 } from '../pgsql-adapter.js';
+import { unreadIncludes } from './helpers/unread-includes.js';
 
 function payloadModel(toOne = false) {
 	return schema({
@@ -136,8 +137,8 @@ for (const strategy of ['json_agg', 'lateral', 'join'] as const)
 					populate(shapes![0]!, 'A');
 				}
 				const hydrator = new ResultHydrator(model, 'roots');
-				hydrator.hydrateJsonAggIncludes(rows, report, query);
-				hydrator.hydrateJoinIncludes(rows, report, query);
+				hydrator.hydrateJsonAggIncludes(rows, report, unreadIncludes(query));
+				hydrator.hydrateJoinIncludes(rows, report, unreadIncludes(query));
 				expect(rows).toEqual([
 					{ authors: strategy === 'json_agg' ? [author] : author },
 				]);
@@ -404,8 +405,8 @@ for (const strategy of ['json_agg', 'join'] as const)
 		const hydrator = new ResultHydrator(atomicModel, 'roots');
 		expect(() =>
 			strategy === 'json_agg'
-				? hydrator.hydrateJsonAggIncludes(rows, report, query)
-				: hydrator.hydrateJoinIncludes(rows, report, query),
+				? hydrator.hydrateJsonAggIncludes(rows, report, unreadIncludes(query))
+				: hydrator.hydrateJoinIncludes(rows, report, unreadIncludes(query)),
 		).toThrow(
 			new RangeError(
 				'Cannot convert PostgreSQL bigint column "children.bad" output key "bad" to number: outside Number.MAX_SAFE_INTEGER; use js:\'bigint\' or omit js.',
@@ -941,5 +942,121 @@ articles | select title, author.*`.dump(),
 			orm.nql`with authors as (authors | select id, lower(name))
 articles | select title, author.lower`.dump(),
 		).toThrow(/does not project 'lower'/);
+	});
+});
+
+describe('the text that carries a value of an included row', () => {
+	const db = schema({
+		shops: { id: { type: 'integer', primaryKey: true } },
+		sales: {
+			id: { type: 'integer', primaryKey: true },
+			shopId: ref('shops', { inverse: 'sales' }),
+			note: { type: 'string', dbType: 'text[]' },
+		},
+	});
+	const read = (cell: unknown) => {
+		const query = vi.fn().mockResolvedValue({
+			rows: [[1, [{ note: cell }]]],
+			rowCount: 1,
+			fields: [{ name: 'id' }, { name: 'sales_json' }],
+		});
+		const pool = { query, connect: vi.fn() } as unknown as Pool;
+		return createOrm({
+			schema: db,
+			adapter: createPgAdapter(pool, { model: db.model }),
+		})
+			.select('shops')
+			.include('sales', { select: { type: 'fields', fields: ['note'] } })
+			.all();
+	};
+	it.each([
+		['(1009,)', null],
+		['(25,"")', ''],
+		['(25,plain)', 'plain'],
+		['(25,"a ""b"" \\\\ (c), d")', 'a "b" \\ (c), d'],
+		['(25,"(1082,2026-01-02)")', '(1082,2026-01-02)'],
+	])('reads %s', async (cell, note) => {
+		expect(await read(cell)).toEqual([{ id: 1, sales: [{ note }] }]);
+	});
+	it.each([
+		'secret',
+		'(secret,x)',
+		'(25,secret',
+		'(25,se,cret)',
+		'(25,"secret)',
+		'(25,"se"cret")',
+		'(25,"secret\\")',
+		7,
+		null,
+	])('refuses %s and names the column without its content', async (cell) => {
+		await expect(read(cell)).rejects.toMatchObject({
+			message:
+				"PostgreSQL statement executed, but Include 'sales' returned column 'note' in an unexpected form.",
+			statementExecuted: true,
+		});
+	});
+	it('leaves a text that looks like a typed value', async () => {
+		const db = schema({
+			shops: { id: { type: 'integer', primaryKey: true } },
+			sales: {
+				id: { type: 'integer', primaryKey: true },
+				shopId: ref('shops', { inverse: 'sales' }),
+				label: 'text',
+				note: { type: 'string', dbType: 'text[]' },
+			},
+		});
+		const query = vi.fn().mockResolvedValue({
+			rows: [[1, [{ label: '(1082,2026-01-02)', note: '(1009,{plain})' }]]],
+			rowCount: 1,
+			fields: [{ name: 'id' }, { name: 'sales_json' }],
+		});
+		const pool = { query, connect: vi.fn() } as unknown as Pool;
+		const rows = await createOrm({
+			schema: db,
+			adapter: createPgAdapter(pool, { model: db.model }),
+		})
+			.select('shops')
+			.include('sales', {
+				select: { type: 'fields', fields: ['label', 'note'] },
+			})
+			.all();
+		expect(rows).toEqual([
+			{ id: 1, sales: [{ label: '(1082,2026-01-02)', note: ['plain'] }] },
+		]);
+	});
+	it('names the whole path of a nested include', async () => {
+		const nested = schema({
+			regions: { id: { type: 'integer', primaryKey: true } },
+			shops: {
+				id: { type: 'integer', primaryKey: true },
+				regionId: ref('regions', { inverse: 'shops' }),
+			},
+			sales: {
+				id: { type: 'integer', primaryKey: true },
+				shopId: ref('shops', { inverse: 'sales' }),
+				note: { type: 'string', dbType: 'text[]' },
+			},
+		});
+		const query = vi.fn().mockResolvedValue({
+			rows: [
+				[1, [{ id: 1, regionId: 1, sales: [{ id: 1, shopId: 1, note: 'x' }] }]],
+			],
+			rowCount: 1,
+			fields: [{ name: 'id' }, { name: 'shops_json' }],
+		});
+		const pool = { query, connect: vi.fn() } as unknown as Pool;
+		await expect(
+			createOrm({
+				schema: nested,
+				adapter: createPgAdapter(pool, { model: nested.model }),
+			})
+				.select('regions')
+				.include('shops')
+				.include('shops.sales')
+				.all(),
+		).rejects.toMatchObject({
+			message:
+				"PostgreSQL statement executed, but Include 'shops.sales' returned column 'note' in an unexpected form.",
+		});
 	});
 });

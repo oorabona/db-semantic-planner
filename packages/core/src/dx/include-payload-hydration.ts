@@ -8,8 +8,9 @@ function record(value: unknown): value is Record<string, unknown> {
 function readColumn(
 	value: unknown,
 	column: IncludePayloadShape['columns'][number],
+	shape: IncludePayloadShape,
 ): unknown {
-	const handling = column.readHandling;
+	const handling = shape.valuesRead ? undefined : column.readHandling;
 	return handling
 		? convertDeclaredNumericReadValue(value, handling, {
 				table: handling.table,
@@ -59,7 +60,7 @@ function readPayload(value: unknown, shape: IncludePayloadShape): unknown {
 			setValue(
 				converted,
 				column.publicKey,
-				readColumn(value[column.publicKey], column),
+				readColumn(value[column.publicKey], column, shape),
 			);
 	for (const child of shape.children)
 		if (Object.hasOwn(value, child.publicKey))
@@ -211,7 +212,7 @@ export function hydrateResolvedIncludes(
 			owned = true;
 			const raw = row[column.outputLabel];
 			if (raw !== null && raw !== undefined) present = true;
-			setValue(value, column.publicKey, readColumn(raw, column));
+			setValue(value, column.publicKey, readColumn(raw, column, shape));
 			deletions.add(column.outputLabel);
 		}
 		for (const child of shape.children) {

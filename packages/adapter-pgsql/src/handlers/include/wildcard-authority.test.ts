@@ -8,7 +8,6 @@ import { withRootRange } from '../../__tests__/helpers/test-context.js';
 import { identityNaming } from '../../naming-plugin.js';
 import type { CompilerContext, Decision, IncludeHandler } from '../types.js';
 import { createCompilerState } from '../types.js';
-import { cteIncludeHandler } from './cte.js';
 import { joinIncludeHandler } from './join.js';
 import { jsonAggIncludeHandler } from './json-agg.js';
 import { lateralIncludeHandler } from './lateral.js';
@@ -60,7 +59,6 @@ function decisionFor(
 }
 
 const handlers: readonly IncludeHandler[] = [
-	cteIncludeHandler,
 	joinIncludeHandler,
 	lateralIncludeHandler,
 	jsonAggIncludeHandler,

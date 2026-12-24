@@ -139,10 +139,10 @@ Include `select` support by strategy:
 |----------|------------------------|
 | `json_agg` | `fields` (including an empty list) and `all`; other forms, including `expressions` and `aggregate`, are refused |
 | `join` | To-one only: omitted `select`, `all`, or explicit fields; fields `['*']` are refused |
-| `cte` | Recursive includes support fields/all; ordinary CTE includes refuse explicit `select` |
+| `cte` | Recursive includes only: fields and all |
 | `lateral` | All columns only: omitted select, `all`, or fields `['*']` |
 
-A to-one join include with omitted `select` or `select: { type: 'all' }` returns every target column, enumerated with `"relation.column"` transport labels and declared public keys. Explicit field selection returns exactly those fields, with no unrequested primary key. A private presence marker distinguishes an existing row of null values from a missing row; hydration removes it. `hasMany` join includes are refused at planning and compilation, including join hints and defaults. Use `.join()`, NQL `| flat`, or a `json_agg`/`lateral` include instead.
+A to-one join include with omitted `select` or `select: { type: 'all' }` returns every target column, enumerated with `"relation.column"` transport labels and declared public keys. Explicit field selection returns exactly those fields, with no unrequested primary key. A private presence marker distinguishes an existing row of null values from a missing row; hydration removes it. `hasMany` join includes are refused at planning and compilation, including join hints and defaults. Use `.join()`, NQL `| flat`, or a `json_agg` include instead; a nested `lateral` include of a `hasMany` relation repeats the root row (#1987).
 
 A `belongsToMany` include of the query is refused in every strategy, including explicit strategies, hints and defaults. For a `tags` include, `plan()` throws:
 
@@ -151,7 +151,7 @@ A `belongsToMany` include of the query is refused in every strategy, including e
 The provisional refusal applies to the query's includes (any strategy, NQL relation columns and `| flat`), relation `.join()`, relation predicates and the includes of a relation predicate (`exists(..., { include })`).
 
 To-one join includes accept omitted `select`, `select: { type: 'all' }`, or `select: { type: 'fields', fields: [...] }` with plain column names and no `'*'`.
-Ordinary non-recursive CTE includes refuse any explicit `select` with the include path because they add no related targets to the outer `SELECT`.
+A non-recursive include refuses `cte`, whether a relation hint or `defaultIncludeStrategy` selects it: only a recursive include reads its relation through a CTE.
 
 ### Include Options Reference
 
@@ -213,7 +213,7 @@ For a chain `1 → 2 → 3`, querying node 1 with `include('children', { recursi
 
 `flat: true` returns an ordered array with `depth` and keeps the requested include name as the property. `includeDepth: true` also exposes depth in nested output. Selecting fields preserves that projection; hydration uses internal key columns to nest the list and removes unselected keys afterwards.
 
-Recursive includes support `via`, field/all `select`, `direction`, `flat`, `omitSelf`, `includeDepth` and positive integer `maxDepth`. They refuse `where`, `join`, nested `include`, and expression projections with messages naming the option. At the intent layer, `foreignKey`, `track.path`, custom `track.depth.as`, `limit` and `orderBy` are also refused. Ordinary non-recursive CTE includes retain their existing strategy.
+Recursive includes support `via`, field/all `select`, `direction`, `flat`, `omitSelf`, `includeDepth` and positive integer `maxDepth`. They refuse `where`, `join`, nested `include`, and expression projections with messages naming the option. At the intent layer, `foreignKey`, `track.path`, custom `track.depth.as`, `limit` and `orderBy` are also refused. A non-recursive include refuses `cte`, whether a relation hint or `defaultIncludeStrategy` selects it: only a recursive include reads its relation through a CTE.
 
 For schema setup with self-referential `ref()` and `roles`, see [Getting Started](./getting-started).
 
@@ -336,7 +336,7 @@ console.log(dump.plan?.decisions);
 
 If the planner emits a performance warning (e.g., potential N+1), it appears in `dump.plan?.warnings`.
 
-`defaultIncludeStrategy` applies only to non-recursive includes. Recursive includes always use `cte`; a recursive relation hint must be `auto` or `cte`. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
+`defaultIncludeStrategy` applies only to non-recursive includes. Recursive includes always use `cte`; a recursive relation hint must be `auto` or `cte`. A non-recursive include refuses `cte` when it is the strategy selected, from a relation hint or a default (an explicit `join` is selected first), except that an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node) refuses a `cte` hint and does not apply a `cte` default. The first relation step of an NQL read from a bound source (`p | select *, author.*`) is planned as `json_agg` whatever the relation hint. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
 
 Include options are honoured or refused at every depth. Limits must be non-negative
 safe integers. `json_agg` honours field-only `orderBy` with or without a limit;
@@ -347,8 +347,8 @@ before aggregation, independently at each nested depth. Omitted null placement u
 Lateral limits order rows inside the subquery before limiting each parent;
 lateral `orderBy` without a limit is refused because flat row order is not
 observable without root ordering. Join refuses `orderBy` and `limit`; remove an
-explicit join or use `json_agg` or lateral for per-parent limits. Ordinary and
-recursive CTE includes refuse `limit` and `orderBy`, including nested includes.
+explicit join or use `json_agg`, or `lateral` with flat output, for per-parent
+limits. Recursive CTE includes refuse `limit` and `orderBy`, including nested includes.
 Include ordering accepts fields only; runtime expressions are refused with the
 include path and option. `json_agg` builds wide field projections and child
 properties independently in chunks of at most 50 key/value pairs joined with
@@ -359,13 +359,33 @@ and `users | select id, posts.title | limit posts 5` retain their behaviour.
 
 Compilation follows [Authored intent and execution authority](./observability.md#authored-intent-and-execution-authority). Include options are validated during planning. Include `select` forms are checked against the resolved strategy:
 `json_agg` accepts fields or all columns, `lateral` accepts only all columns, `join` accepts all columns or plain fields for to-one relations,
-and ordinary non-recursive `cte` refuses explicit selection. Mixed wildcard lists such as `['*', 'id']`
+and `cte` serves recursive includes only. Mixed wildcard lists such as `['*', 'id']`
 are refused for every strategy; `['*']` is the all-columns form. Both `json_agg`
 and `lateral` limit rows per parent. Refusals identify the full nested include path.
 
 ## Include payload keys
 
 Each modeled include column uses its explicit alias, or its declared model name when no alias is supplied. `dbCasing` affects SQL references, while known columns keep their public keys and read conversions. A local CTE that relays a physical `SELECT *` also exposes columns absent from the model: a nested `author.*` include keeps their PostgreSQL JSON keys and values, and `author.* | flat` keeps every returned position under `author.<server name>` with the driver's value. Fluent API inference declares only modeled columns; `orm.nql<T>` uses the caller's type. PostgreSQL JSON represents an undeclared bigint as a JSON number and an undeclared timestamp as text; use an explicit modeled selection when their read conversion matters.
+
+### Values of included columns
+
+A declared column of an included row has the value that selecting the same column directly returns, at every depth, with `json_agg`, `lateral`, `join` and recursive includes. With the default parsers of the driver:
+
+| Column | Value in an included row |
+|---|---|
+| `date`, `timestamp` | `Date`; `Infinity` or `-Infinity` for an infinite one |
+| `bigint`, `decimal` | The type its `js` option asks for, or its default (`bigint`, exact text) |
+| `bytea` | `Buffer` |
+| Arrays, `interval`, `point` and other types | What the parser of the connection returns |
+
+`include()` and the NQL relation selections, the outputs of an included named query (`sum`, `count`, `max`), and every method that returns included rows follow this rule. `stream()` gives the read values in the transport field.
+
+Rows that travel as JSON (`json_agg` and recursive includes) keep the value that JSON holds in two cases:
+
+- A column declared `string`, `text`, `uuid`, `integer`, `boolean`, `json` or `jsonb` travels as plain JSON, unless its `dbType` names a type of another kind. `varchar` and `text` are of one kind, and `json` without a `dbType` is a `jsonb` column. A parser that your pool replaces for one of these types applies to a direct select and not to an included row. Declare the real type of the column in `dbType` when it differs, for example `{ type: 'json', dbType: 'json' }` for a native `json` column.
+- A column that the schema does not declare, when the include takes every column (`sales.*`) of a named query over `select *`. Name the column in the include, as in `sales.extra`, to read it like a selected one.
+
+In that same form, PostgreSQL turns the whole row into `jsonb`, declared columns included, so it refuses a native `json` document that holds `\u0000`. Name the columns in the include, or use `sales.* | flat`.
 
 A non-recursive include returns its rows under the name of its relation at every depth: `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, and `include('users', { via: 'author' })` returns `author`. A recursive include keeps the written name, also with `via`.
 

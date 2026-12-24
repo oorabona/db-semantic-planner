@@ -1,71 +1,14 @@
 [
   {
     "case": "orm/cte/1/direct/nested/single/all",
-    "sql": "WITH children_cte AS (SELECT children_inner_0.* FROM children AS children_inner_0) SELECT roots.* FROM roots LEFT JOIN children_cte AS children_ref_0 ON roots.id = children_ref_0.\"rootId\"",
+    "sql": null,
     "params": [],
-    "error": null,
-    "payloads": [
-      {
-        "path": "children",
-        "publicKey": "children",
-        "strategy": "cte",
-        "outputMode": "nested",
-        "table": "children",
-        "isToOne": true,
-        "outputLabel": "children_json",
-        "columns": [
-          {
-            "logicalName": "id",
-            "physicalName": "id",
-            "publicKey": "id",
-            "outputLabel": "children.id"
-          },
-          {
-            "logicalName": "tenant",
-            "physicalName": "tenant",
-            "publicKey": "tenant",
-            "outputLabel": "children.tenant"
-          },
-          {
-            "logicalName": "name",
-            "physicalName": "name",
-            "publicKey": "name",
-            "outputLabel": "children.name"
-          },
-          {
-            "logicalName": "amount",
-            "physicalName": "amount",
-            "publicKey": "amount",
-            "outputLabel": "children.amount",
-            "readHandling": {
-              "kind": "nestedTransform",
-              "table": "children",
-              "column": "amount",
-              "js": "number",
-              "readFamily": "bigint",
-              "outputKey": "amount"
-            }
-          },
-          {
-            "logicalName": "rootId",
-            "physicalName": "rootId",
-            "publicKey": "rootId",
-            "outputLabel": "children.rootId"
-          }
-        ],
-        "children": []
-      }
-    ],
-    "rows": [
-      {
-        "id": 1,
-        "children.id": 2,
-        "children.tenant": 2,
-        "children.name": "child",
-        "children.amount": "42",
-        "children.rootId": 2
-      }
-    ]
+    "error": {
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
+    },
+    "payloads": [],
+    "rows": []
   },
   {
     "case": "external/cte/1/direct/nested/single/all",
@@ -80,71 +23,14 @@
   },
   {
     "case": "nql/cte/1/direct/nested/single/all",
-    "sql": "WITH children_cte AS (SELECT children_inner_0.* FROM children AS children_inner_0) SELECT roots.id FROM roots LEFT JOIN children_cte AS children_ref_0 ON roots.id = children_ref_0.\"rootId\"",
+    "sql": null,
     "params": [],
-    "error": null,
-    "payloads": [
-      {
-        "path": "children",
-        "publicKey": "children",
-        "strategy": "cte",
-        "outputMode": "nested",
-        "table": "children",
-        "isToOne": true,
-        "outputLabel": "children_json",
-        "columns": [
-          {
-            "logicalName": "id",
-            "physicalName": "id",
-            "publicKey": "id",
-            "outputLabel": "children.id"
-          },
-          {
-            "logicalName": "tenant",
-            "physicalName": "tenant",
-            "publicKey": "tenant",
-            "outputLabel": "children.tenant"
-          },
-          {
-            "logicalName": "name",
-            "physicalName": "name",
-            "publicKey": "name",
-            "outputLabel": "children.name"
-          },
-          {
-            "logicalName": "amount",
-            "physicalName": "amount",
-            "publicKey": "amount",
-            "outputLabel": "children.amount",
-            "readHandling": {
-              "kind": "nestedTransform",
-              "table": "children",
-              "column": "amount",
-              "js": "number",
-              "readFamily": "bigint",
-              "outputKey": "amount"
-            }
-          },
-          {
-            "logicalName": "rootId",
-            "physicalName": "rootId",
-            "publicKey": "rootId",
-            "outputLabel": "children.rootId"
-          }
-        ],
-        "children": []
-      }
-    ],
-    "rows": [
-      {
-        "id": 1,
-        "children.id": 2,
-        "children.tenant": 2,
-        "children.name": "child",
-        "children.amount": "42",
-        "children.rootId": 2
-      }
-    ]
+    "error": {
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
+    },
+    "payloads": [],
+    "rows": []
   },
   {
     "case": "orm/cte/1/direct/nested/single/projection",
@@ -152,7 +38,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](children) select is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -163,7 +49,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](children) select is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -174,7 +60,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](children) select is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -185,7 +71,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](children) limit is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -196,7 +82,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](children) limit is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -207,7 +93,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](children) limit is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -217,8 +103,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](children) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -239,8 +125,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](children) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -250,8 +136,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](children) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -272,8 +158,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](children) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -283,8 +169,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](children) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -305,79 +191,22 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](children) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
   },
   {
     "case": "orm/cte/1/direct/nested/composite/all",
-    "sql": "WITH \"compositeChildren_cte\" AS (SELECT children_inner_0.* FROM children AS children_inner_0) SELECT roots.* FROM roots LEFT JOIN \"compositeChildren_cte\" AS \"compositeChildren_ref_0\" ON roots.id = \"compositeChildren_ref_0\".\"rootId\" AND roots.tenant = \"compositeChildren_ref_0\".tenant",
+    "sql": null,
     "params": [],
-    "error": null,
-    "payloads": [
-      {
-        "path": "compositeChildren",
-        "publicKey": "compositeChildren",
-        "strategy": "cte",
-        "outputMode": "nested",
-        "table": "children",
-        "isToOne": true,
-        "outputLabel": "compositeChildren_json",
-        "columns": [
-          {
-            "logicalName": "id",
-            "physicalName": "id",
-            "publicKey": "id",
-            "outputLabel": "compositeChildren.id"
-          },
-          {
-            "logicalName": "tenant",
-            "physicalName": "tenant",
-            "publicKey": "tenant",
-            "outputLabel": "compositeChildren.tenant"
-          },
-          {
-            "logicalName": "name",
-            "physicalName": "name",
-            "publicKey": "name",
-            "outputLabel": "compositeChildren.name"
-          },
-          {
-            "logicalName": "amount",
-            "physicalName": "amount",
-            "publicKey": "amount",
-            "outputLabel": "compositeChildren.amount",
-            "readHandling": {
-              "kind": "nestedTransform",
-              "table": "children",
-              "column": "amount",
-              "js": "number",
-              "readFamily": "bigint",
-              "outputKey": "amount"
-            }
-          },
-          {
-            "logicalName": "rootId",
-            "physicalName": "rootId",
-            "publicKey": "rootId",
-            "outputLabel": "compositeChildren.rootId"
-          }
-        ],
-        "children": []
-      }
-    ],
-    "rows": [
-      {
-        "id": 1,
-        "compositeChildren.id": 2,
-        "compositeChildren.tenant": 2,
-        "compositeChildren.name": "child",
-        "compositeChildren.amount": "42",
-        "compositeChildren.rootId": 2
-      }
-    ]
+    "error": {
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
+    },
+    "payloads": [],
+    "rows": []
   },
   {
     "case": "external/cte/1/direct/nested/composite/all",
@@ -392,71 +221,14 @@
   },
   {
     "case": "nql/cte/1/direct/nested/composite/all",
-    "sql": "WITH \"compositeChildren_cte\" AS (SELECT children_inner_0.* FROM children AS children_inner_0) SELECT roots.id FROM roots LEFT JOIN \"compositeChildren_cte\" AS \"compositeChildren_ref_0\" ON roots.id = \"compositeChildren_ref_0\".\"rootId\" AND roots.tenant = \"compositeChildren_ref_0\".tenant",
+    "sql": null,
     "params": [],
-    "error": null,
-    "payloads": [
-      {
-        "path": "compositeChildren",
-        "publicKey": "compositeChildren",
-        "strategy": "cte",
-        "outputMode": "nested",
-        "table": "children",
-        "isToOne": true,
-        "outputLabel": "compositeChildren_json",
-        "columns": [
-          {
-            "logicalName": "id",
-            "physicalName": "id",
-            "publicKey": "id",
-            "outputLabel": "compositeChildren.id"
-          },
-          {
-            "logicalName": "tenant",
-            "physicalName": "tenant",
-            "publicKey": "tenant",
-            "outputLabel": "compositeChildren.tenant"
-          },
-          {
-            "logicalName": "name",
-            "physicalName": "name",
-            "publicKey": "name",
-            "outputLabel": "compositeChildren.name"
-          },
-          {
-            "logicalName": "amount",
-            "physicalName": "amount",
-            "publicKey": "amount",
-            "outputLabel": "compositeChildren.amount",
-            "readHandling": {
-              "kind": "nestedTransform",
-              "table": "children",
-              "column": "amount",
-              "js": "number",
-              "readFamily": "bigint",
-              "outputKey": "amount"
-            }
-          },
-          {
-            "logicalName": "rootId",
-            "physicalName": "rootId",
-            "publicKey": "rootId",
-            "outputLabel": "compositeChildren.rootId"
-          }
-        ],
-        "children": []
-      }
-    ],
-    "rows": [
-      {
-        "id": 1,
-        "compositeChildren.id": 2,
-        "compositeChildren.tenant": 2,
-        "compositeChildren.name": "child",
-        "compositeChildren.amount": "42",
-        "compositeChildren.rootId": 2
-      }
-    ]
+    "error": {
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
+    },
+    "payloads": [],
+    "rows": []
   },
   {
     "case": "orm/cte/1/direct/nested/composite/projection",
@@ -464,7 +236,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) select is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -475,7 +247,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) select is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -486,7 +258,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) select is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []

@@ -1370,15 +1370,19 @@ function upAlterColumnUnique(
 			);
 }
 
+/** The name can come from the catalogue, so it is quoted as PostgreSQL holds it. */
+function primaryKeyConstraint(table: string, name: string | undefined): string {
+	return quoteCatalogIdentifier(name ?? pgPrimaryKeyName(table));
+}
+
 function upAddPrimaryKey(change: SchemaChange, schemaName?: string): string {
 	const columns = change.meta?.columns as string[];
 	const pkCols = columns.map((n) => quoteIdent(n, 'alias')).join(', ');
-	const name = requiredName(
+	const name = primaryKeyConstraint(
+		change.table,
 		change.meta?.name as string | undefined,
-		`primary key for ${change.table}`,
-		() => pgPrimaryKeyName(change.table),
 	);
-	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${quoteIdent(name, 'alias')} PRIMARY KEY (${pkCols});`;
+	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${name} PRIMARY KEY (${pkCols});`;
 }
 
 function liveForeignKey(change: SchemaChange): LiveForeignKeyState | undefined {
@@ -1680,14 +1684,7 @@ function changeToUpSQL(
 			return upAddPrimaryKey(change, schemaName);
 		case 'drop_primary_key':
 			// An earlier DROP COLUMN can remove the constraint through a key column.
-			return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${quoteIdent(
-				requiredName(
-					change.meta?.name as string | undefined,
-					`primary key for ${change.table}`,
-					() => pgPrimaryKeyName(change.table),
-				),
-				'alias',
-			)};`;
+			return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)};`;
 		case 'add_foreign_key': {
 			const fk = change.meta?.fk as ForeignKeyIR;
 			return fk ? generateAddFKSQL(change.table, fk, schemaName) : undefined;
@@ -1954,14 +1951,7 @@ function changeToDownSQL(
 		case 'add_primary_key': {
 			// A partial UP may leave the table without the new primary key.
 			return {
-				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${quoteIdent(
-					requiredName(
-						change.meta?.name as string | undefined,
-						`primary key for ${change.table}`,
-						() => pgPrimaryKeyName(change.table),
-					),
-					'alias',
-				)};`,
+				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)};`,
 				destructive: true,
 			};
 		}
@@ -1971,14 +1961,7 @@ function changeToDownSQL(
 			if (Array.isArray(columns) && columns.length > 0) {
 				const pkCols = columns.map((n) => quoteIdent(n, 'alias')).join(', ');
 				return {
-					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${quoteIdent(
-						requiredName(
-							change.meta?.name as string | undefined,
-							`primary key for ${change.table}`,
-							() => pgPrimaryKeyName(change.table),
-						),
-						'alias',
-					)} PRIMARY KEY (${pkCols});`,
+					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)} PRIMARY KEY (${pkCols});`,
 					// Allowlisted: re-adds the dropped primary-key constraint from metadata.
 					destructive: false,
 				};
@@ -2576,14 +2559,7 @@ function generateCreateTableSQL(table: TableIR, schemaName?: string): string {
 			.map((n) => quoteIdent(n, 'alias'))
 			.join(', ');
 		elements.push(
-			`CONSTRAINT ${quoteIdent(
-				requiredName(
-					table.primaryKeyName,
-					`primary key for ${table.name}`,
-					() => pgPrimaryKeyName(table.name),
-				),
-				'alias',
-			)} PRIMARY KEY (${pkCols})`,
+			`CONSTRAINT ${primaryKeyConstraint(table.name, table.primaryKeyName)} PRIMARY KEY (${pkCols})`,
 		);
 	}
 

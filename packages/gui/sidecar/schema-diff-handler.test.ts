@@ -177,7 +177,7 @@ describe('handleSchemaDiff', () => {
 				name: 'state',
 				outcome: 'unavailable',
 				message:
-					'Could not canonicalize one column default with PostgreSQL; falling back to verbatim raw comparison. Inspect the warning table and name fields for its identity. Reason: role app_writer rejected value classified-secret',
+					'Could not canonicalize the default of column "state" on table "jobs" with PostgreSQL; falling back to verbatim raw comparison. Reason: role app_writer rejected value classified-secret',
 				cause: new Error('role app_writer rejected value classified-secret'),
 				comparison: 'raw',
 			});

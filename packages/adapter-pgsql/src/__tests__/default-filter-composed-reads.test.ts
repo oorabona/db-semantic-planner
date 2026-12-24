@@ -89,11 +89,11 @@ describe('default filters in composed reads', () => {
 				flat: true,
 			});
 		expect(dumped(build(orm))).toEqual({
-			sql: 'SELECT nodes.*, COALESCE((WITH RECURSIVE children_walk AS (SELECT __n.id AS id, __n."parentId" AS "parentId", __n.hidden AS hidden, 1 AS __depth, array_remove(ARRAY[nodes.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n."parentId" AS text) AS __parent_text FROM nodes AS __n WHERE __n."parentId" = nodes.id AND __n.id IS DISTINCT FROM nodes.id AND __n.id IS NOT NULL AND __n.hidden IS NULL UNION ALL SELECT __n.id AS id, __n."parentId" AS "parentId", __n.hidden AS hidden, children_walk.__depth + 1 AS __depth, children_walk.__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n."parentId" AS text) AS __parent_text FROM children_walk JOIN nodes AS __n ON __n."parentId" = children_walk.id WHERE children_walk.__depth < 100 AND __n.id <> ALL (children_walk.__visited) AND __n.hidden IS NULL), children_output AS (SELECT children_walk.id, children_walk."parentId", children_walk.hidden, children_walk.__depth, children_walk.__visited, children_walk.__node_text, children_walk.__parent_text FROM children_walk UNION ALL SELECT nodes.id AS id, nodes."parentId" AS "parentId", nodes.hidden AS hidden, 0 AS __depth, array_remove(ARRAY[nodes.id], NULL) AS __visited, CAST(nodes.id AS text) AS __node_text, CAST(nodes."parentId" AS text) AS __parent_text) SELECT json_agg(json_build_object(\'id\', children_walk.id, \'parentId\', children_walk."parentId", \'hidden\', children_walk.hidden, \'__dbsp_node\', children_walk.__node_text, \'__dbsp_parent\', children_walk.__parent_text, \'__dbsp_depth\', children_walk.__depth) ORDER BY children_walk.__depth, children_walk.id) FROM children_output AS children_walk), \'[]\'::json) AS children_json FROM nodes WHERE nodes.hidden IS NULL',
+			sql: 'SELECT nodes.*, COALESCE((WITH RECURSIVE children_walk AS (SELECT __n.id AS id, __n."parentId" AS "parentId", __n.hidden AS hidden, 1 AS __depth, array_remove(ARRAY[nodes.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n."parentId" AS text) AS __parent_text FROM nodes AS __n WHERE __n."parentId" = nodes.id AND __n.id IS DISTINCT FROM nodes.id AND __n.id IS NOT NULL AND __n.hidden IS NULL UNION ALL SELECT __n.id AS id, __n."parentId" AS "parentId", __n.hidden AS hidden, children_walk.__depth + 1 AS __depth, children_walk.__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n."parentId" AS text) AS __parent_text FROM children_walk JOIN nodes AS __n ON __n."parentId" = children_walk.id WHERE children_walk.__depth < 100 AND __n.id <> ALL (children_walk.__visited) AND __n.hidden IS NULL), children_output AS (SELECT children_walk.id, children_walk."parentId", children_walk.hidden, children_walk.__depth, children_walk.__visited, children_walk.__node_text, children_walk.__parent_text FROM children_walk UNION ALL SELECT nodes.id AS id, nodes."parentId" AS "parentId", nodes.hidden AS hidden, 0 AS __depth, array_remove(ARRAY[nodes.id], NULL) AS __visited, CAST(nodes.id AS text) AS __node_text, CAST(nodes."parentId" AS text) AS __parent_text) SELECT json_agg(json_build_object(\'id\', children_walk.id, \'parentId\', children_walk."parentId", \'hidden\', CAST(ROW(CAST(pg_typeof(COALESCE(children_walk.hidden, NULL)) AS oid), children_walk.hidden) AS text), \'__dbsp_node\', children_walk.__node_text, \'__dbsp_parent\', children_walk.__parent_text, \'__dbsp_depth\', children_walk.__depth) ORDER BY children_walk.__depth, children_walk.id) FROM children_output AS children_walk), \'[]\'::json) AS children_json FROM nodes WHERE nodes.hidden IS NULL',
 			params: [],
 		});
 		expect(dumped(build(orm.withoutDefaultFilters()))).toEqual({
-			sql: 'SELECT nodes.*, COALESCE((WITH RECURSIVE children_walk AS (SELECT __n.id AS id, __n."parentId" AS "parentId", __n.hidden AS hidden, 1 AS __depth, array_remove(ARRAY[nodes.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n."parentId" AS text) AS __parent_text FROM nodes AS __n WHERE __n."parentId" = nodes.id AND __n.id IS DISTINCT FROM nodes.id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n."parentId" AS "parentId", __n.hidden AS hidden, children_walk.__depth + 1 AS __depth, children_walk.__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n."parentId" AS text) AS __parent_text FROM children_walk JOIN nodes AS __n ON __n."parentId" = children_walk.id WHERE children_walk.__depth < 100 AND __n.id <> ALL (children_walk.__visited)), children_output AS (SELECT children_walk.id, children_walk."parentId", children_walk.hidden, children_walk.__depth, children_walk.__visited, children_walk.__node_text, children_walk.__parent_text FROM children_walk UNION ALL SELECT nodes.id AS id, nodes."parentId" AS "parentId", nodes.hidden AS hidden, 0 AS __depth, array_remove(ARRAY[nodes.id], NULL) AS __visited, CAST(nodes.id AS text) AS __node_text, CAST(nodes."parentId" AS text) AS __parent_text) SELECT json_agg(json_build_object(\'id\', children_walk.id, \'parentId\', children_walk."parentId", \'hidden\', children_walk.hidden, \'__dbsp_node\', children_walk.__node_text, \'__dbsp_parent\', children_walk.__parent_text, \'__dbsp_depth\', children_walk.__depth) ORDER BY children_walk.__depth, children_walk.id) FROM children_output AS children_walk), \'[]\'::json) AS children_json FROM nodes',
+			sql: 'SELECT nodes.*, COALESCE((WITH RECURSIVE children_walk AS (SELECT __n.id AS id, __n."parentId" AS "parentId", __n.hidden AS hidden, 1 AS __depth, array_remove(ARRAY[nodes.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n."parentId" AS text) AS __parent_text FROM nodes AS __n WHERE __n."parentId" = nodes.id AND __n.id IS DISTINCT FROM nodes.id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n."parentId" AS "parentId", __n.hidden AS hidden, children_walk.__depth + 1 AS __depth, children_walk.__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n."parentId" AS text) AS __parent_text FROM children_walk JOIN nodes AS __n ON __n."parentId" = children_walk.id WHERE children_walk.__depth < 100 AND __n.id <> ALL (children_walk.__visited)), children_output AS (SELECT children_walk.id, children_walk."parentId", children_walk.hidden, children_walk.__depth, children_walk.__visited, children_walk.__node_text, children_walk.__parent_text FROM children_walk UNION ALL SELECT nodes.id AS id, nodes."parentId" AS "parentId", nodes.hidden AS hidden, 0 AS __depth, array_remove(ARRAY[nodes.id], NULL) AS __visited, CAST(nodes.id AS text) AS __node_text, CAST(nodes."parentId" AS text) AS __parent_text) SELECT json_agg(json_build_object(\'id\', children_walk.id, \'parentId\', children_walk."parentId", \'hidden\', CAST(ROW(CAST(pg_typeof(COALESCE(children_walk.hidden, NULL)) AS oid), children_walk.hidden) AS text), \'__dbsp_node\', children_walk.__node_text, \'__dbsp_parent\', children_walk.__parent_text, \'__dbsp_depth\', children_walk.__depth) ORDER BY children_walk.__depth, children_walk.id) FROM children_output AS children_walk), \'[]\'::json) AS children_json FROM nodes',
 			params: [],
 		});
 	});
@@ -370,7 +370,7 @@ describe('a name reads the visible CTE of that name', () => {
 				.include('author')
 				.withPlanOptions({ defaultIncludeStrategy: 'json_agg' });
 		const aggregate =
-			"COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts.\"authorId\"), '[]'::json) AS author_json";
+			"COALESCE((SELECT json_agg(jsonb_build_object('id', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.id, NULL)) AS oid), __t__.id) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts.\"authorId\"), '[]'::json) AS author_json";
 		expect(dumped(under(local)(body(local)))).toEqual({
 			sql: `${USERS_CTE} SELECT posts.*, ${aggregate} FROM posts`,
 			params: [[1]],
@@ -505,45 +505,37 @@ describe('a name reads the visible CTE of that name', () => {
 		});
 	});
 
-	it.each(['cte', 'lateral'] as const)(
-		'refuses a filtered %s include of the shadowed target until #1196',
-		(strategy) => {
-			const { local, under } = shadowedCte();
-			const refusal =
-				'a default-filtered include of a CTE-shadowed target with the cte or lateral strategy in an include is not supported yet (#1196).';
-			for (const o of [local, local.withSchema('probe')])
-				expect(() =>
-					under(
-						o,
-						true,
-					)(
-						o
-							.select('posts')
-							.include('author')
-							.withPlanOptions({ defaultIncludeStrategy: strategy }),
-					).dump(),
-				).toThrowError(refusal);
-		},
-	);
+	it('refuses a filtered lateral include of the shadowed target until #1196', () => {
+		const { local, under } = shadowedCte();
+		const refusal =
+			'a default-filtered include of a CTE-shadowed target with the lateral strategy in an include is not supported yet (#1196).';
+		for (const o of [local, local.withSchema('probe')])
+			expect(() =>
+				under(
+					o,
+					true,
+				)(
+					o
+						.select('posts')
+						.include('author')
+						.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+				).dump(),
+			).toThrowError(refusal);
+	});
 
 	it('uses the visible CTE for an opted-out lateral include of the shadowed target', () => {
 		const { local, under } = shadowedCte();
 		const off = local.withoutDefaultFilters().withSchema('probe');
-		const body = (strategy: 'cte' | 'lateral') =>
-			under(
-				off,
-				true,
-			)(
-				off
-					.select('posts')
-					.include('author')
-					.withPlanOptions({ defaultIncludeStrategy: strategy }),
-			);
-		expect(dumped(body('cte'))).toEqual({
-			sql: `${USERS_ACTIVE_CTE}, author_cte AS (SELECT users_inner_0.* FROM probe.users AS users_inner_0) SELECT posts.* FROM probe.posts LEFT JOIN author_cte AS author_ref_0 ON posts."authorId" = author_ref_0.id`,
-			params: [[1], [false]],
-		});
-		expect(dumped(body('lateral'))).toEqual({
+		const body = under(
+			off,
+			true,
+		)(
+			off
+				.select('posts')
+				.include('author')
+				.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+		);
+		expect(dumped(body)).toEqual({
 			sql: `${USERS_ACTIVE_CTE} SELECT posts.*, users_lat_0.id AS "author.id", users_lat_0.active AS "author.active", users_lat_0.__dbsp_presence_author AS __dbsp_presence_author FROM probe.posts LEFT JOIN LATERAL (SELECT users_inner_0.id, users_inner_0.active, users_inner_0.id AS __dbsp_presence_author FROM users AS users_inner_0 WHERE users_inner_0.id = posts."authorId") AS users_lat_0 ON true`,
 			params: [[1], [false]],
 		});
@@ -1129,6 +1121,13 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 								subquery('userProfiles').max('id').toWhereIntent('id', 'eq'),
 							),
 					),
+				lateralInclude: () =>
+					under(
+						o
+							.select('posts')
+							.include('profile')
+							.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+					),
 			};
 		};
 		it.each([
@@ -1173,6 +1172,20 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 				params,
 			});
 		});
+		it.each([
+			['without a schema, the CTE', '', ''],
+			['with a schema, the table', 'probe', 'probe.'],
+		] as const)(
+			'reads, through a lateral include %s (#1196)',
+			(_case, schemaName, prefix) => {
+				const o = schemaName ? base.withSchema(schemaName) : base;
+				const filter = filterOn('"userProfiles_inner_0"');
+				expect(dumped(forms(o).lateralInclude())).toEqual({
+					sql: `${CTE} SELECT posts.*, "userProfiles_lat_0".id AS "profile.id", "userProfiles_lat_0".active AS "profile.active", "userProfiles_lat_0".__dbsp_presence_profile AS __dbsp_presence_profile FROM ${prefix}posts LEFT JOIN LATERAL (SELECT "userProfiles_inner_0".id, "userProfiles_inner_0".active, "userProfiles_inner_0".id AS __dbsp_presence_profile FROM ${prefix}user_profiles AS "userProfiles_inner_0" WHERE "userProfiles_inner_0".id = posts.profile_id${filter ? ` AND ${filter}` : ''}) AS "userProfiles_lat_0" ON true`,
+					params,
+				});
+			},
+		);
 		it('keeps the refusal of a root and of a scalar projection, with and without a schema', () => {
 			for (const o of [base, base.withSchema('probe')]) {
 				const under = (body: ReturnType<typeof o.select>) =>
@@ -1252,7 +1265,7 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 					.query(local.select('nodes').include('parent')),
 			),
 		).toEqual({
-			sql: 'WITH nodes AS (SELECT t.id AS id, t."parentId" AS "parentId" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "parentId") AS t) SELECT nodes.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'parentId\', __t__."parentId") ORDER BY __t__.id ASC NULLS LAST) FROM nodes AS __t__ WHERE __t__.id = nodes."parentId"), \'[]\'::json) AS parent_json FROM nodes',
+			sql: 'WITH nodes AS (SELECT t.id AS id, t."parentId" AS "parentId" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "parentId") AS t) SELECT nodes.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.id, NULL)) AS oid), __t__.id) AS text), \'parentId\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."parentId", NULL)) AS oid), __t__."parentId") AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM nodes AS __t__ WHERE __t__.id = nodes."parentId"), \'[]\'::json) AS parent_json FROM nodes',
 			params: [[1], [1]],
 		});
 	});

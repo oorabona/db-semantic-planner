@@ -983,6 +983,21 @@ function resolvedRead(slot: BoundSlot, field: FieldDef): BoundSlot {
 	};
 }
 
+/** How a value whose type travels with it is read, as an output of that type. */
+export function slotRead(
+	slot: ResultSlot,
+	field: FieldDef,
+): {
+	readonly conversion: ReadConversion | undefined;
+	/** dbsp converts the text itself, without the driver's parser. */
+	readonly numeric: boolean;
+} {
+	return {
+		conversion: resolvedRead(describeSlot(slot, field), field).conversion,
+		numeric: numericFamily(field) !== undefined,
+	};
+}
+
 export function bindResultProjection(
 	projection: ResultProjection | undefined,
 	fields: readonly FieldDef[],
