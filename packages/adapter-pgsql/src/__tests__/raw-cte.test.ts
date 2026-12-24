@@ -619,13 +619,50 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 
 	it('RT4 refuses a grouping qualifier outside the CTE', () => {
 		expect(() => walk().columns(['id']).groupBy(['symbols.id']).dump()).toThrow(
-			'relation column "symbols"."id" has no emitted alias in this query',
+			new Error(
+				"Qualifier 'symbols' is not visible in this query. The query reads 'walk'.",
+			),
 		);
 		expectDump(
 			walk().columns(['id']).groupBy(['id']),
 			`${body} SELECT walk.id FROM walk GROUP BY walk.id`,
 		);
 	});
+
+	it.each([
+		[
+			'projection',
+			(q: RawCteQueryBuilder, r: string) => q.columns([exprRef(r).as('v')]),
+			'SELECT walk.depth AS v FROM walk',
+		],
+		[
+			'projected operator',
+			(q: RawCteQueryBuilder, r: string) =>
+				q.columns([op('+', exprRef(r), literal(1)).as('v')]),
+			'SELECT walk.depth + 1 AS v FROM walk',
+		],
+		[
+			'ORDER BY expression',
+			(q: RawCteQueryBuilder, r: string) =>
+				q.columns(['id']).orderBy(exprRef(r)),
+			'SELECT walk.id FROM walk ORDER BY walk.depth ASC',
+		],
+		[
+			'ORDER BY string',
+			(q: RawCteQueryBuilder, r: string) => q.columns(['id']).orderBy(r),
+			'SELECT walk.id FROM walk ORDER BY walk.depth ASC',
+		],
+	])(
+		'refuses in a %s a table that the outer query does not read (#1086)',
+		(_position, build, outer) => {
+			expect(() => build(walk(), 'calls.depth').dump()).toThrow(
+				new Error(
+					"Qualifier 'calls' is not visible in this query. The query reads 'walk'.",
+				),
+			);
+			expectDump(build(walk(), 'walk.depth'), `${body} ${outer}`);
+		},
+	);
 
 	it('RT4 emits an unknown DISTINCT ON key for an opaque projection', () => {
 		expectDump(

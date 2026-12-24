@@ -949,10 +949,9 @@ describe('a typed path in an include condition', () => {
 				orm.select('projects').include(first, nested).include(second, nested),
 			),
 		);
-		expect(error).toMatchObject({
-			name: 'InvalidOperationError',
-			message: `Invalid include where: the path from 'employees' to 'department' matches several includes: '${first}.department', '${second}.department'. None is on the path of the filtered include 'sponsor'.`,
-		});
+		expect(error.message).toBe(
+			"WHERE qualifier 'department' is joined by several includes. Write the path of one: 'owner.department', 'reviewer.department'. Their aliases are 'department', 'department_1'.",
+		);
 	});
 
 	it('names a repeated include once', () => {
@@ -965,11 +964,9 @@ describe('a typed path in an include condition', () => {
 					.include('reviewer', nested),
 			),
 		);
-		expect(error).toMatchObject({
-			message: expect.stringContaining(
-				"includes: 'owner.department', 'reviewer.department'.",
-			),
-		});
+		expect(error.message).toBe(
+			"WHERE qualifier 'department' is joined by several includes. Write the path of one: 'owner.department', 'reviewer.department'. Their aliases are 'department', 'department_1'.",
+		);
 	});
 
 	it('reads the only branch it matches', () => {
@@ -1033,12 +1030,11 @@ describe('a typed path in an include condition', () => {
 			);
 			expect(dump.params).toEqual(['Sales']);
 			expect(
-				errorOf(() => fromOffice(['owner', 'reviewer'], { where: typed })),
-			).toMatchObject({
-				name: 'InvalidOperationError',
-				message:
-					"Invalid include where: the path from 'employees' to 'department' matches several includes: 'owner.department', 'reviewer.department'. None is on the path of the filtered include 'sponsor'.",
-			});
+				errorOf(() => fromOffice(['owner', 'reviewer'], { where: typed }))
+					.message,
+			).toBe(
+				"WHERE qualifier 'department' is joined by several includes. Write the path of one: 'owner.department', 'reviewer.department'. Their aliases are 'department_1', 'department_2'.",
+			);
 		});
 
 		it.each([
@@ -1106,7 +1102,9 @@ describe('a typed path in an include condition', () => {
 							)
 							.dump(),
 					).message,
-				).toBe("WHERE qualifier 'department' is not visible in this query.");
+				).toBe(
+					"WHERE path 'department.name' starts at table 'employees', from which this query joins no 'department'. Include 'department' to read it.",
+				);
 		});
 
 		it.each([
@@ -1126,12 +1124,14 @@ describe('a typed path in an include condition', () => {
 					query.include('office', { ...left, where }).dump();
 				const projects = homonym.select('projects').columns(['id']);
 				expect(errorOf(() => office(projects)).message).toBe(
-					"WHERE qualifier 'department' is not visible in this query.",
+					"WHERE path 'department.name' starts at table 'employees', from which this query joins no 'department'. Include 'department' to read it.",
 				);
 				expect(
 					errorOf(() => office(projects.join('owner', { as: 'department' })))
 						.message,
-				).toBe("WHERE qualifier 'department' is not visible in this query.");
+				).toBe(
+					"WHERE path 'department.name' starts at table 'employees', from which this query joins no 'department'. Include 'department' to read it.",
+				);
 				const read = office(projects.include('owner', nested));
 				const test = 'department.name = $1';
 				const filters: Record<string, string> = {
@@ -1175,14 +1175,14 @@ describe('a typed path in an include condition', () => {
 					})
 					.dump();
 			expect(errorOf(() => read('employees')).message).toBe(
-				"WHERE qualifier 'department' is not visible in this query.",
+				"WHERE path 'department.name' starts at table 'employees', from which this query joins no 'department'. Include 'department' to read it.",
 			);
 			expect(tail(read('companies'))).toBe(
 				' FROM employees LEFT JOIN companies AS company ON employees.company_id = company.id LEFT JOIN department AS department ON company.dept_id = department.id WHERE department.name = $1',
 			);
 		});
 
-		it('reads the first branch beside a `.join()` of the same relation', () => {
+		it('is refused for two branches beside a `.join()` of the same relation', () => {
 			const self = (parent: string) =>
 				ref('employees', {
 					nullable: true,
@@ -1207,22 +1207,22 @@ describe('a typed path in an include condition', () => {
 					},
 				}),
 			);
-			const dump = staff
-				.select('employees')
-				.columns(['id'])
-				.join('department', { as: 'dep' })
-				.include('site', left)
-				.include('boss', nested)
-				.include('mentor', nested)
-				.include('buddy', {
-					...left,
-					where: eq(staff.tables.employees.department.name, 'Sales'),
-				})
-				.dump();
-			expect(tail(dump)).toBe(
-				' FROM employees JOIN departments AS dep ON employees.department_id = dep.id LEFT JOIN department AS site ON employees.site_id = site.id LEFT JOIN employees AS boss ON employees.boss_id = boss.id LEFT JOIN departments AS department_1 ON boss.department_id = department_1.id LEFT JOIN employees AS mentor ON employees.mentor_id = mentor.id LEFT JOIN departments AS department_2 ON mentor.department_id = department_2.id LEFT JOIN employees AS buddy ON employees.buddy_id = buddy.id WHERE department_1.name = $1',
+			const read = () =>
+				staff
+					.select('employees')
+					.columns(['id'])
+					.join('department', { as: 'dep' })
+					.include('site', left)
+					.include('boss', nested)
+					.include('mentor', nested)
+					.include('buddy', {
+						...left,
+						where: eq(staff.tables.employees.department.name, 'Sales'),
+					})
+					.dump();
+			expect(errorOf(read).message).toBe(
+				"WHERE qualifier 'department' is joined by several includes. Write the path of one: 'boss.department', 'mentor.department'. Their aliases are 'department_1', 'department_2'.",
 			);
-			expect(dump.params).toEqual(['Sales']);
 		});
 	});
 
@@ -1267,7 +1267,7 @@ describe('a typed path in an include condition', () => {
 		},
 	);
 
-	it('keeps its SQL when `.join()` also reads the relation', () => {
+	it('is refused for two branches, whatever `.join()` reads', () => {
 		const self = (parent: string) =>
 			ref('employees', {
 				nullable: true,
@@ -1302,15 +1302,10 @@ describe('a typed path in an include condition', () => {
 					where: eq(staff.tables.employees.department.name, 'Sales'),
 				})
 				.dump();
-		// A join on another relation changes nothing to the ambiguity.
-		expect(errorOf(() => joined('boss')).message).toContain(
-			"matches several includes: 'boss.department', 'mentor.department'.",
-		);
-		const { sql, params } = joined('department');
-		expect(params).toEqual(['Sales']);
-		expect(sql).toBe(
-			'SELECT employees.id, boss.id AS "boss.id", boss.department_id AS "boss.department_id", boss.boss_id AS "boss.boss_id", boss.mentor_id AS "boss.mentor_id", boss.buddy_id AS "boss.buddy_id", boss.id AS __dbsp_presence_boss, department.id AS "boss.department.id", department.name AS "boss.department.name", department.id AS "__dbsp_presence_boss.department", mentor.id AS "mentor.id", mentor.department_id AS "mentor.department_id", mentor.boss_id AS "mentor.boss_id", mentor.mentor_id AS "mentor.mentor_id", mentor.buddy_id AS "mentor.buddy_id", mentor.id AS __dbsp_presence_mentor, department_1.id AS "mentor.department.id", department_1.name AS "mentor.department.name", department_1.id AS "__dbsp_presence_mentor.department", buddy.id AS "buddy.id", buddy.department_id AS "buddy.department_id", buddy.boss_id AS "buddy.boss_id", buddy.mentor_id AS "buddy.mentor_id", buddy.buddy_id AS "buddy.buddy_id", buddy.id AS __dbsp_presence_buddy FROM employees JOIN departments AS dep ON employees.department_id = dep.id LEFT JOIN employees AS boss ON employees.boss_id = boss.id LEFT JOIN departments AS department ON boss.department_id = department.id LEFT JOIN employees AS mentor ON employees.mentor_id = mentor.id LEFT JOIN departments AS department_1 ON mentor.department_id = department_1.id LEFT JOIN employees AS buddy ON employees.buddy_id = buddy.id WHERE department.name = $1',
-		);
+		for (const relation of ['boss', 'department'])
+			expect(errorOf(() => joined(relation)).message).toBe(
+				"WHERE qualifier 'department' is joined by several includes. Write the path of one: 'boss.department', 'mentor.department'. Their aliases are 'department', 'department_1'.",
+			);
 	});
 });
 

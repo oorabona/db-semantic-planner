@@ -9,6 +9,13 @@ export interface PgObservedUniqueConstraint {
 	readonly nullsNotDistinct: boolean;
 	readonly deferrable: boolean;
 	readonly initiallyDeferred: boolean;
+	/** The constraint of the partitioned parent it is a copy of, which alone can remove it. */
+	readonly inheritedFrom?: {
+		/** Absent when the parent is in the schema of its partition. */
+		readonly schema?: string;
+		readonly table: string;
+		readonly name: string;
+	};
 }
 
 /** Catalogue constraints that a snapshot carries beside its tables. */
@@ -55,8 +62,16 @@ export const pgObservedConstraints = Symbol('PostgreSQL observed constraints');
 export function observedPgUniqueConstraintsByTable(
 	model: ModelIR,
 ): ReadonlyMap<string, readonly PgObservedUniqueConstraint[]> {
+	return groupPgUniqueConstraintsByTable(
+		observedPgConstraints(model)?.unique ?? [],
+	);
+}
+
+export function groupPgUniqueConstraintsByTable(
+	constraints: Iterable<PgObservedUniqueConstraint>,
+): ReadonlyMap<string, readonly PgObservedUniqueConstraint[]> {
 	const byTable = new Map<string, PgObservedUniqueConstraint[]>();
-	for (const constraint of observedPgConstraints(model)?.unique ?? []) {
+	for (const constraint of constraints) {
 		const group = byTable.get(constraint.table);
 		if (group === undefined) byTable.set(constraint.table, [constraint]);
 		else group.push(constraint);
@@ -108,6 +123,14 @@ export function physicalizeObservedPgConstraints(
 					table: map(constraint.table),
 					columns: Object.freeze(constraint.columns.map(map)),
 					include: Object.freeze(constraint.include.map(map)),
+					...(constraint.inheritedFrom === undefined
+						? {}
+						: {
+								inheritedFrom: Object.freeze({
+									...constraint.inheritedFrom,
+									table: map(constraint.inheritedFrom.table),
+								}),
+							}),
 				}),
 			),
 		),

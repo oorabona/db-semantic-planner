@@ -693,6 +693,7 @@ describe('removal effects closure', () => {
 	] as const)
 		it(`seeds ${kind} roots with ${catalogueClass}`, async () => {
 			const calls: (readonly unknown[] | undefined)[] = [];
+			const reaches: (readonly unknown[] | undefined)[] = [];
 			const columnRoot = {
 				...root,
 				kind,
@@ -703,7 +704,11 @@ describe('removal effects closure', () => {
 			};
 			const closure = await readPgRemovalEffectsClosure({
 				executor: {
-					query: async (_sql, params) => {
+					query: async (sql, params) => {
+						if (sql.includes('indisreplident')) {
+							reaches.push(params);
+							return { rows: [] };
+						}
 						calls.push(params);
 						return calls.length === 1
 							? {
@@ -728,6 +733,7 @@ describe('removal effects closure', () => {
 				kind === 'column' ? columnRoot.name : null,
 				kind === 'column',
 			]);
+			expect(reaches).toEqual(kind === 'constraint' ? [['43']] : []);
 			expect(closure.kind).toBe('all-contained-or-managed');
 		});
 });

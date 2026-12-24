@@ -346,7 +346,6 @@ mat | select id`);
 			runtimeBindings: new Map([['mat', { columns: ['id'], rows }]]),
 		});
 		const within = withRuntimeRows(31_999, [{ id: 8 }]);
-		expect(adapter.compile(within, options).parameters).toHaveLength(32_000);
 		const atLimit = adapter.compile(within, policy);
 		expect(atLimit.parameters).toHaveLength(32_001);
 		expect(atLimit.parameters.slice(0, 3)).toStrictEqual(['keep', 0, 1]);
@@ -360,19 +359,21 @@ mat | select id`);
 		).toThrow(
 			"Invalid upsert_from: upsert_from: the NQL statement's default filters exceed PostgreSQL limit 65535",
 		);
-		const empty = withRuntimeRows(32_001, []);
-		expect(adapter.compile(empty, options).parameters).toHaveLength(32_001);
-		expect(adapter.compile(empty, policy).parameters).toHaveLength(32_002);
+		expect(
+			adapter.compile(withRuntimeRows(32_001, []), policy).parameters,
+		).toHaveLength(32_002);
+		// The rows fill the limit here: they are refused before they are compiled.
+		const rows = Array.from({ length: 31_999 }, () => ({ id: 8 }));
 		for (const compileOptions of [options, policy]) {
 			expect(() =>
-				adapter.compile(withRuntimeRows(32_000, [{ id: 8 }]), compileOptions),
+				adapter.compile(withRuntimeRows(2, rows), compileOptions),
 			).toThrow(
-				/^NQL runtime binding 'mat' would materialize 1 VALUES parameters; limit is 32000\. Current parameter offset is 32000, which would make 32001 total parameters before compiling the final statement\.$/,
+				/^NQL runtime binding 'mat' would materialize 31999 VALUES parameters; limit is 32000\. Current parameter offset is 2, which would make 32001 total parameters before compiling the final statement\.$/,
 			);
 			expect(() =>
-				adapter.compile(withRuntimeRows(32_001, [{ id: 8 }]), compileOptions),
+				adapter.compile(withRuntimeRows(3, rows), compileOptions),
 			).toThrow(
-				/^NQL runtime binding 'mat' would materialize 1 VALUES parameters; limit is 32000\. Current parameter offset is 32001, which would make 32002 total parameters before compiling the final statement\.$/,
+				/^NQL runtime binding 'mat' would materialize 31999 VALUES parameters; limit is 32000\. Current parameter offset is 3, which would make 32002 total parameters before compiling the final statement\.$/,
 			);
 		}
 	});

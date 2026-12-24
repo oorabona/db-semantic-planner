@@ -4,6 +4,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { withRootRange } from '../../__tests__/helpers/test-context.js';
 import { identityNaming } from '../../naming-plugin.js';
 import type { CompilerContext, Decision, IncludeHandler } from '../types.js';
 import { createCompilerState } from '../types.js';
@@ -23,7 +24,7 @@ function visibleBindingContext(): CompilerContext {
 		['id', scalar('id')],
 		['title', scalar('title')],
 	]);
-	return {
+	return withRootRange({
 		naming: identityNaming,
 		rootTable: 'posts',
 		maxRecursiveDepth: 100,
@@ -36,7 +37,7 @@ function visibleBindingContext(): CompilerContext {
 				},
 			],
 		]),
-	} as unknown as CompilerContext;
+	}) as unknown as CompilerContext;
 }
 
 function decisionFor(

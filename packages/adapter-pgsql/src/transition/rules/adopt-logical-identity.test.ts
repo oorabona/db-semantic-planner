@@ -552,7 +552,7 @@ describe('logical identity adoption rule', () => {
 		expect(compare.kind).not.toBe('transitions');
 	});
 
-	it('adopts a table identity beside undeclared or satisfied UNIQUE constraints', () => {
+	it('adopts a table identity beside satisfied UNIQUE constraints only', () => {
 		const pair = { name: 'users_pair', columns: ['age', 'code'] };
 		const columns = ['age', 'code'].map((name) => ({
 			name,
@@ -580,7 +580,7 @@ describe('logical identity adoption rule', () => {
 		};
 		const adopted = ['postgresql.logical-identity.adopt'];
 		expect(answer({})).toEqual(adopted);
-		expect(answer({}, { uniqueConstraints: [pair] })).toEqual(adopted);
+		expect(answer({}, { uniqueConstraints: [pair] })).toBe('unsupported');
 		expect(
 			answer(
 				{ uniqueConstraints: [pair] },

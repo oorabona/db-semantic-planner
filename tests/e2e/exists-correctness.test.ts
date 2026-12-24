@@ -28,27 +28,42 @@
 
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
+	aggOrderBy,
 	and,
 	batchValues,
+	caseWhen,
+	cast,
 	createHookManager,
 	createOrm,
 	eq,
 	every,
 	exists,
+	existsSubquery,
+	exprRef,
 	fn,
+	gt,
+	inArray,
 	inSubquery,
 	isNotNull,
+	lag,
 	like,
+	literal,
 	ModelIRImpl,
 	not,
 	notExists,
+	op,
 	or,
+	outerRef,
+	param,
 	ref,
+	relationColumn,
+	rowNumber,
 	schema,
 	some,
 	star,
 	subquery,
 } from '@dbsp/core';
+import type { WhereIntent } from '@dbsp/types';
 import type { QueryConfig } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -1192,6 +1207,892 @@ describe('mutation WHERE with a quantifier or a dotted relation path touches exa
 	});
 });
 
+it('reads the joined table, not the CTE of its name, from a table holding both spellings (#1328)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE staff (id integer PRIMARY KEY, office_id integer);
+			CREATE TEMP TABLE offices (
+				id integer PRIMARY KEY,
+				desk_count integer,
+				"deskCount" integer
+			);
+			INSERT INTO staff VALUES (1, 1), (2, 2);
+			INSERT INTO offices VALUES (1, 8, 0), (2, 0, 8);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				staff: { id, officeId: ref('offices', { as: 'office' }) },
+				offices: { id, deskCount: 'integer' },
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		const under = (name: string) =>
+			orm
+				.withCte(name)
+				.fromUnnest(
+					{ id: [1], deskCount: [5] },
+					{ id: 'int4', deskCount: 'int4' },
+				);
+		await expect(
+			under('walk')
+				.query((db) =>
+					db
+						.select('staff')
+						.columns(['id'])
+						.join('offices', {
+							as: 'walk',
+							on: eq('staff.officeId', exprRef('walk.id')),
+						})
+						.where(eq('walk.deskCount', 8)),
+				)
+				.all(),
+		).resolves.toEqual([{ id: 1 }]);
+		await expect(
+			under('office')
+				.query((db) =>
+					db
+						.select('staff')
+						.columns(['id'])
+						.include('office', {
+							join: 'left',
+							where: op('=', exprRef('office.deskCount'), param(8)).eq(true),
+						}),
+				)
+				.all(),
+		).resolves.toEqual([{ id: 1, office: { id: 1, deskCount: 8 } }]);
+	} finally {
+		client.release(true);
+	}
+});
+
+it('aggregates the join that the alias names, and refuses the name of a table joined twice (#1924)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE symbols (id integer PRIMARY KEY, weight integer);
+			CREATE TEMP TABLE calls (
+				id integer PRIMARY KEY,
+				caller_id integer,
+				callee_id integer
+			);
+			INSERT INTO symbols VALUES (1, 10), (2, 200), (3, 3000);
+			INSERT INTO calls VALUES (1, 1, 2), (2, 1, 3);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				symbols: { id, weight: 'integer' },
+				calls: {
+					id,
+					callerId: ref('symbols', { as: 'caller', inverse: 'made' }),
+					calleeId: ref('symbols', { as: 'callee', inverse: 'received' }),
+				},
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		const sum = (field: string) =>
+			orm.select('calls').join('caller').join('callee').sum(field, 's').all();
+		const totals = [];
+		for (const field of ['caller.weight', 'callee.weight'])
+			totals.push(await sum(field));
+		expect(totals).toEqual([[{ s: 20n }], [{ s: 3200n }]]);
+		await expect((async () => sum('symbols.weight'))()).rejects.toThrow(
+			new Error("Qualifier 'symbols' is ambiguous between 'callee', 'caller'."),
+		);
+	} finally {
+		client.release(true);
+	}
+});
+
+it('reads in every position the table joined under the name of a CTE, and the CTE by its own name (#770, #1532)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE users (id integer PRIMARY KEY, root_value integer);
+			CREATE TEMP TABLE accounts (id integer PRIMARY KEY, score_value integer);
+			CREATE TEMP TABLE others (id integer PRIMARY KEY, score_value integer);
+			INSERT INTO users VALUES (1, 7), (2, 50), (3, 0);
+			INSERT INTO accounts VALUES (1, 7), (2, 9), (3, 7);
+			INSERT INTO others VALUES (1, 7), (2, 50);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				users: { id, rootValue: 'integer' },
+				accounts: { id, scoreValue: 'integer' },
+				others: { id, scoreValue: 'integer' },
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		// The table holds 7, 9, 7 for the users 1, 2, 3; the CTE 99, 50, 60.
+		const rows = async (
+			table: 'accounts' | 'walk',
+			alias: string,
+			build: (q: any) => any,
+		): Promise<{ id: number; x: unknown }[]> =>
+			orm
+				.withCte('walk')
+				.fromUnnest(
+					{ id: [1, 2, 3], scoreValue: [99, 50, 60] },
+					{ id: 'int4', scoreValue: 'int4' },
+				)
+				.query((db) =>
+					build(
+						db.select('users').join(table as 'accounts', {
+							as: alias,
+							on: eq('users.id', exprRef(`${alias}.id`)),
+						}),
+					),
+				)
+				.all();
+		const name = 'walk.scoreValue';
+		const value = exprRef(name);
+		const body = () =>
+			subquery('others').where(eq('scoreValue', outerRef(name)));
+		type Build = (q: any) => any;
+		const x =
+			(expression: unknown): Build =>
+			(q) =>
+				q.columns(['id', expression]).orderBy('id');
+		const kept =
+			(condition: unknown): Build =>
+			(q) =>
+				q.columns(['id']).where(condition).orderBy('id');
+		const count = () => fn('count', exprRef('users.id'));
+		const two = inArray('id', [1, 2]);
+		type Read = 'x' | 'id' | 'length';
+		const POSITIONS: [string, Read, Build, unknown, unknown][] = [
+			['projection', 'x', x(value.as('x')), [7, 9, 7], [99, 50, 60]],
+			[
+				'operator',
+				'x',
+				x(op('+', value, param(1)).as('x')),
+				[8, 10, 8],
+				[100, 51, 61],
+			],
+			[
+				'function argument',
+				'x',
+				x(fn('abs', value).as('x')),
+				[7, 9, 7],
+				[99, 50, 60],
+			],
+			[
+				'cast',
+				'x',
+				x(cast(value, 'text').as('x')),
+				['7', '9', '7'],
+				['99', '50', '60'],
+			],
+			[
+				'CASE result',
+				'x',
+				x(caseWhen(eq('users.id', 1), value).else(literal(0)).as('x')),
+				[7, 0, 0],
+				[99, 0, 0],
+			],
+			[
+				'CASE ELSE',
+				'x',
+				x(caseWhen(eq('users.id', 1), literal(0)).else(value).as('x')),
+				[0, 9, 7],
+				[0, 50, 60],
+			],
+			[
+				'window argument',
+				'x',
+				x(lag(name).orderBy('id').as('x')),
+				[null, 7, 9],
+				[null, 99, 50],
+			],
+			[
+				'window ORDER BY',
+				'x',
+				(q) => x(rowNumber().orderBy(name).as('x'))(q.where(two)),
+				[1n, 2n],
+				[2n, 1n],
+			],
+			[
+				'window PARTITION BY',
+				'x',
+				x(rowNumber().partitionBy(name).orderBy('id').as('x')),
+				[1n, 1n, 2n],
+				[1n, 1n, 1n],
+			],
+			[
+				'aggregate ORDER BY',
+				'x',
+				(q) =>
+					q
+						.where(two)
+						.columns([
+							fn('array_agg', exprRef('users.id'), aggOrderBy(name)).as('x'),
+						]),
+				[[1, 2]],
+				[[2, 1]],
+			],
+			['aggregate builder', 'x', (q) => q.max(name, 'x'), [9], [99]],
+			[
+				'ORDER BY expression',
+				'id',
+				(q) => q.columns(['id']).where(two).orderBy(value),
+				[1, 2],
+				[2, 1],
+			],
+			[
+				'ORDER BY field',
+				'id',
+				(q) => q.columns(['id']).where(two).orderBy(name),
+				[1, 2],
+				[2, 1],
+			],
+			[
+				'GROUP BY',
+				'length',
+				(q) => q.columns([count().as('x')]).groupBy([name]),
+				2,
+				3,
+			],
+			[
+				'DISTINCT ON',
+				'length',
+				(q) => q.columns(['id']).distinctOn(name),
+				2,
+				3,
+			],
+			[
+				'CASE condition',
+				'x',
+				x(caseWhen(eq(name, 7), literal(1)).else(literal(0)).as('x')),
+				[1, 0, 1],
+				[0, 0, 0],
+			],
+			[
+				'aggregate FILTER',
+				'x',
+				(q) => q.columns([count().filter(gt(name, 50)).as('x')]),
+				[0n],
+				[2n],
+			],
+			[
+				'HAVING',
+				'length',
+				(q) =>
+					q
+						.columns([count().as('x')])
+						.having(op('>', fn('max', value), param(50)).eq(true)),
+				0,
+				1,
+			],
+			['WHERE field', 'id', kept(eq(name, 7)), [1, 3], []],
+			['WHERE operand', 'id', kept(eq('users.rootValue', value)), [1], [2]],
+			[
+				'WHERE expression',
+				'id',
+				kept(op('=', value, param(50)).eq(true)),
+				[],
+				[2],
+			],
+			[
+				'ON',
+				'id',
+				(q) =>
+					q.columns(['id']).join('others', {
+						as: 'z',
+						on: and(eq('z.id', exprRef('users.id')), eq('z.scoreValue', value)),
+					}),
+				[1],
+				[2],
+			],
+			[
+				'outer reference of a scalar body',
+				'x',
+				x(body().select('id').asExpr('x')),
+				[1, null, 1],
+				[null, 2, null],
+			],
+			[
+				'outer reference of an EXISTS body',
+				'id',
+				kept(existsSubquery(body())),
+				[1, 3],
+				[2],
+			],
+			[
+				'outer reference of an IN body',
+				'id',
+				kept(inSubquery('id', body().select('id'))),
+				[1],
+				[2],
+			],
+		];
+		for (const [position, key, build, ofTable, ofCte] of POSITIONS)
+			for (const [table, alias, expected] of [
+				['accounts', 'walk', ofTable],
+				['walk', 'w', ofCte],
+			] as const) {
+				const result = await rows(table, alias, build);
+				expect(
+					key === 'length' ? result.length : result.map((row) => row[key]),
+					`${position}, ${table} joined as ${alias}`,
+				).toEqual(expected);
+			}
+	} finally {
+		client.release(true);
+	}
+});
+
+it('reads the range that a name finds, by its table, its CTE or its relation path (#770, #1439)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE employees (
+				id integer PRIMARY KEY,
+				points integer,
+				manager_id integer,
+				buddy_id integer,
+				mentor_id integer
+			);
+			INSERT INTO employees VALUES
+				(1, 10, 3, 4, NULL),
+				(2, 20, 4, 3, NULL),
+				(3, 30, NULL, NULL, 5),
+				(4, 40, NULL, NULL, 6),
+				(5, 1, NULL, NULL, NULL),
+				(6, 2, NULL, NULL, NULL);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const self = <const N extends string>(name: N) =>
+			ref('employees', {
+				roles: {
+					parent: name,
+					children: `${name}Of` as const,
+					ancestors: `${name}Up` as const,
+					descendants: `${name}Down` as const,
+				},
+			});
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id,
+					points: 'integer',
+					managerId: self('manager'),
+					buddyId: self('buddy'),
+					mentorId: self('mentor'),
+				},
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		// The CTE holds other points than the table, under the name of the CTE.
+		await expect(
+			orm
+				.withCte('bonus')
+				.fromUnnest(
+					{ id: [1, 2], pointValue: [7, 5] },
+					{ id: 'int4', pointValue: 'int4' },
+				)
+				.query((db) =>
+					db
+						.select('employees')
+						.join('bonus', {
+							as: 'b',
+							on: eq('employees.id', exprRef('b.id')),
+						})
+						.columns(['id', exprRef('bonus.pointValue').as('bonus')])
+						.orderBy('bonus.pointValue'),
+				)
+				.all(),
+		).resolves.toEqual([
+			{ id: 2, bonus: 5 },
+			{ id: 1, bonus: 7 },
+		]);
+		const none = {
+			join: 'left',
+			select: { type: 'fields', fields: ['id'] },
+		} as const;
+		const ids = async (path: string) =>
+			(
+				(await orm
+					.select('employees')
+					.columns(['id'])
+					.where(inArray('id', [1, 2]))
+					.include('manager', none)
+					.include('manager.mentor', none)
+					.include('buddy', none)
+					.include('buddy.mentor', none)
+					.orderBy(path)
+					.all()) as { id: number }[]
+			).map((row) => row.id);
+		// The manager of 1 has the mentor 5, whose points are 1; its buddy, 6.
+		await expect(ids('manager.mentor.points')).resolves.toEqual([1, 2]);
+		await expect(ids('buddy.mentor.points')).resolves.toEqual([2, 1]);
+	} finally {
+		client.release(true);
+	}
+});
+
+it('reads in a scalar body the query whose FROM has the name, however deep and whatever joins the table in between (#770)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		// Post 1 is by 1, reviewed by 3; post 2 is by 3, reviewed by 2.
+		await client.query(`
+			CREATE TEMP TABLE people (id integer PRIMARY KEY, score integer, boss_id integer);
+			INSERT INTO people VALUES (1, 10, 2), (2, 20, NULL), (3, 0, 1);
+			CREATE TEMP TABLE flags (id integer PRIMARY KEY);
+			INSERT INTO flags VALUES (1);
+			CREATE TEMP TABLE notes (
+				id integer PRIMARY KEY,
+				author_id integer,
+				reviewer_id integer,
+				editor_id integer
+			);
+			INSERT INTO notes VALUES (1, 1, 3, 2), (2, 3, 2, 1);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				people: {
+					id,
+					score: 'integer',
+					bossId: ref('people', {
+						roles: { parent: 'boss', children: 'team' },
+						nullable: true,
+					}),
+				},
+				flags: { id },
+				notes: {
+					id,
+					authorId: ref('people', { as: 'author', inverse: 'writings' }),
+					reviewerId: ref('people', { as: 'reviewer', inverse: 'reviews' }),
+					editorId: ref('people', { as: 'editor', inverse: 'edits' }),
+				},
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		for (const score of [exprRef('people.score'), orm.tables.people.score]) {
+			const body = () =>
+				subquery('flags')
+					.select(score as any)
+					.where(eq('id', 1));
+			const scored = gt(body().asExpr('v'), 0);
+			const ids = async (where: any) =>
+				(
+					(await orm
+						.select('people')
+						.columns(['id'])
+						.where(where)
+						.orderBy('id')
+						.all()) as { id: number }[]
+				).map((row) => row.id);
+			const inner = { join: 'inner' } as const;
+			// One level: 1 and 2 have points, 3 has none.
+			await expect(ids(scored)).resolves.toEqual([1, 2]);
+			// Two levels: of the authors 1 and 3, only 1 has points itself.
+			await expect(ids(exists('writings', { where: scored }))).resolves.toEqual(
+				[1],
+			);
+			// The level in between joins the table: 3 has none, its reviewer has.
+			await expect(
+				ids(
+					exists('writings', { include: { reviewer: inner }, where: scored }),
+				),
+			).resolves.toEqual([1]);
+			await expect(
+				ids(
+					exists('writings', {
+						include: { reviewer: inner, editor: inner },
+						where: scored,
+					}),
+				),
+			).resolves.toEqual([1]);
+			// Three levels, the nearest being the reviewer again.
+			await expect(
+				ids(
+					exists('writings', {
+						where: exists('reviewer', { where: scored }),
+					}),
+				),
+			).resolves.toEqual([1]);
+			// A self relation: 3 has none, its boss 1 has.
+			await expect(ids(exists('boss', { where: scored }))).resolves.toEqual([
+				1,
+			]);
+			// Two scalar bodies: the inner one reads the outer row, not person 2.
+			await expect(
+				orm
+					.select('people')
+					.columns([
+						'id',
+						orm
+							.select('people')
+							.columns([
+								op('+', exprRef('people.score'), body().asExpr('w')).as('v'),
+							])
+							.where(eq('id', 2))
+							.asExpr('total'),
+					])
+					.orderBy('id')
+					.all(),
+			).resolves.toEqual([
+				{ id: 1, total: 30 },
+				{ id: 2, total: 40 },
+				{ id: 3, total: 20 },
+			]);
+		}
+	} finally {
+		client.release(true);
+	}
+});
+
+it('reads the rows of the batch or the CTE a FROM names, beside a table of that name (#1259, #1417, #1576, #1577)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE staff (id integer PRIMARY KEY, parent_id integer, score integer);
+			CREATE TEMP TABLE batch (id integer PRIMARY KEY, camel_value integer);
+			CREATE TEMP TABLE articles (id integer PRIMARY KEY);
+			CREATE TEMP TABLE article_topics (topic_id integer PRIMARY KEY, article_id integer);
+			CREATE TEMP TABLE offices (id integer PRIMARY KEY, open boolean);
+			INSERT INTO staff VALUES (5, NULL, 50), (6, 5, 60);
+			INSERT INTO batch VALUES (5, 60);
+			INSERT INTO articles VALUES (4);
+			INSERT INTO article_topics VALUES (98, 4), (99, 4);
+			INSERT INTO offices VALUES (5, true), (6, false);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema(
+				{
+					staff: {
+						id,
+						parentId: ref('staff', {
+							nullable: true,
+							roles: { parent: 'parent', children: 'children' },
+						}),
+						score: 'integer',
+					},
+					batch: { id, camelValue: 'integer' },
+					articles: { id },
+					articleTopics: {
+						topicId: id,
+						articleId: ref('articles', { as: 'article', inverse: 'topics' }),
+					},
+					offices: { id, open: 'boolean' },
+				},
+				undefined,
+				{ defaultFilters: { offices: eq('open', true) } },
+			),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		const ids = () => batchValues([[6]], ['id'], ['integer']);
+		await expect(
+			orm
+				.from(ids())
+				.join('staff', { as: 's', on: eq('batch.id', exprRef('s.id')) })
+				.all(),
+		).resolves.toEqual([{ id: 6 }]);
+		await expect(
+			orm
+				.withCte('walk')
+				.fromUnnest({ id: [6, 7] }, { id: 'int4' })
+				.query(
+					orm.from(ids()).join('walk' as never, {
+						as: 'w',
+						on: eq('batch.id', exprRef('w.id')),
+					}) as never,
+				)
+				.all(),
+		).resolves.toEqual([{ id: 6 }]);
+		await expect(
+			orm
+				.from(ids())
+				.join(batchValues([[6, 7]], ['id'], ['integer'], { alias: 'b' }), {
+					on: eq('batch.id', exprRef('b.id')),
+				})
+				.all(),
+		).resolves.toEqual([{ id: 6 }]);
+		// Only the row whose parent is stored joins one.
+		await expect(
+			orm
+				.from(
+					batchValues(
+						[
+							[6, 5],
+							[5, 77],
+						],
+						['id', 'parentId'],
+						['integer', 'integer'],
+						{ alias: 'staff' },
+					),
+				)
+				.join('parent' as never)
+				.all(),
+		).resolves.toEqual([{ id: 6, parentId: 5 }]);
+
+		// The CTE and the table `batch` both give 60 for row 5; the joined batch gives
+		// 50. The second schema declares no table of that name.
+		const alone = createOrm({
+			schema: schema({
+				staff: {
+					id,
+					parentId: ref('staff', {
+						nullable: true,
+						roles: { parent: 'parent', children: 'children' },
+					}),
+					score: 'integer',
+				},
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		}) as unknown as typeof orm;
+		const scored = () =>
+			subquery('staff')
+				.select('id')
+				.where(eq('score', outerRef('batch.camelValue')));
+		for (const declared of [orm, alone]) {
+			const read = (row: number, build: (q: any) => any) =>
+				declared
+					.withCte('batch')
+					.fromUnnest(
+						{ id: [row], camelValue: [60] },
+						{ id: 'int4', camelValue: 'int4' },
+					)
+					.query((db) =>
+						build(
+							db
+								.select('staff')
+								.join(
+									batchValues(
+										[[row], [50]],
+										['id', 'camelValue'],
+										['int4', 'int4'],
+										{ alias: 'batch' },
+									),
+									{ on: eq('staff.id', exprRef('batch.id')) },
+								),
+						),
+					)
+					.all();
+			await expect(
+				read(5, (q) => q.columns(['id', scored().asExpr('scored')])),
+			).resolves.toEqual([{ id: 5, scored: 5 }]);
+			await expect(
+				read(5, (q) => q.columns(['id']).where(eq('staff.id', scored()))),
+			).resolves.toEqual([{ id: 5 }]);
+			// The parent of 6 is 5.
+			await expect(
+				read(6, (q) =>
+					q
+						.columns(['id'])
+						.where(exists('parent', { where: eq('id', scored()) })),
+				),
+			).resolves.toEqual([{ id: 6 }]);
+		}
+
+		// The where of an include reads a CTE written with SELECT *, then a batch.
+		await expect(
+			orm
+				.withCte('star')
+				.as((db) => db.select('staff'))
+				.query((db) =>
+					db
+						.select('staff')
+						.columns(['id'])
+						.join('star' as never, {
+							as: 'star',
+							on: eq('staff.id', exprRef('star.id')),
+						})
+						.include('parent', { join: 'left', where: eq('star.score', 60) }),
+				)
+				.all(),
+		).resolves.toEqual([
+			{ id: 6, parent: { id: 5, parentId: null, score: 50 } },
+		]);
+		await expect(
+			orm
+				.select('staff')
+				.columns(['id'])
+				.join(
+					batchValues(
+						[
+							[5, 6],
+							[1, 9],
+						],
+						['id', 'otherValue'],
+						['int4', 'int4'],
+						{ alias: 'batch' },
+					),
+					{ on: eq('staff.id', exprRef('batch.id')) },
+				)
+				.include('parent', {
+					join: 'left',
+					where: eq('batch.otherValue', 9),
+				})
+				.all(),
+		).resolves.toEqual([
+			{ id: 6, parent: { id: 5, parentId: null, score: 50 } },
+		]);
+
+		// An array takes the type of the range that a name reads, not of the CTE
+		// that has its name: the filter returns its row, and the NULL arrives.
+		await client.query(`
+			CREATE DOMAIN pg_temp.tag_list AS text[];
+			CREATE TEMP TABLE lists (id integer PRIMARY KEY, tags integer[]);
+			CREATE TEMP TABLE pairs (id integer PRIMARY KEY, words text[]);
+			INSERT INTO lists VALUES (5, '{1,2}');
+			INSERT INTO pairs VALUES (5, '{a}');
+		`);
+		const arrays = createOrm({
+			schema: schema({
+				staff: { id },
+				lists: { id, tags: { type: 'integer', dbType: 'integer[]' } },
+				pairs: { id, words: { type: 'text', dbType: 'text[]' } },
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		// The CTE called `batch` gives its own type to `tags`, by a cast too.
+		for (const tags of ['tags', cast(exprRef('tags'), 'integer[]').as('tags')])
+			for (const alias of ['batch', 'values_alias'])
+				await expect(
+					arrays
+						.withCte('batch')
+						.as(arrays.select('lists').columns(['id', tags as 'tags']))
+						.withCte('picked')
+						.as(
+							arrays
+								.select('staff')
+								.join(
+									batchValues(
+										[[5], ['{blue,NULL}']],
+										['id', 'tags'],
+										['integer', 'tag_list'],
+										{ alias },
+									),
+									{ on: eq('staff.id', exprRef(`${alias}.id`)) },
+								)
+								.columns(['id', exprRef(`${alias}.tags`).as('tags')]),
+						)
+						.query((db) =>
+							db
+								.select('picked')
+								.columns(['id'])
+								.where(eq('tags', param(['blue', null]))),
+						)
+						.all(),
+					alias,
+				).resolves.toEqual([{ id: 5 }]);
+		const branches = (column: string) =>
+			[
+				caseWhen(eq('staff.id', 5), param([1, null]))
+					.else(exprRef(column))
+					.as('first'),
+				caseWhen(eq('staff.id', 6), exprRef(column))
+					.else(param([1, null]))
+					.as('last'),
+			] as const;
+		await expect(
+			arrays
+				.withCte('l')
+				.as(arrays.select('pairs').columns(['id', exprRef('words').as('tags')]))
+				.query((db) =>
+					db
+						.select('staff')
+						.join('lists', { as: 'l', on: eq('staff.id', exprRef('l.id')) })
+						.columns(['id', ...branches('l.tags')]),
+				)
+				.all(),
+		).resolves.toEqual([{ id: 5, first: [1, null], last: [1, null] }]);
+		await expect(
+			arrays
+				.withCte('e')
+				.as(
+					arrays
+						.select('lists')
+						.columns(['id', exprRef('tags').as('category.tags')]),
+				)
+				.query((db) =>
+					db
+						.select('staff')
+						.join('e', { on: eq('staff.id', exprRef('e.id')) })
+						.columns(['id', ...branches('e.category.tags')]),
+				)
+				.all(),
+		).resolves.toEqual([{ id: 5, first: [1, null], last: [1, null] }]);
+
+		// `lateral` returns one row per child, `json_agg` one list per parent.
+		const topic = { topicId: 77, articleId: 4 };
+		for (const [strategy, topics] of [
+			['json_agg', [topic]],
+			['lateral', topic],
+		] as const)
+			await expect(
+				orm
+					.withCte('articleTopics')
+					.fromUnnest(
+						{ topicId: [77], articleId: [4] },
+						{ topicId: 'int4', articleId: 'int4' },
+					)
+					.query((db) =>
+						db
+							.select('articles')
+							.include('topics')
+							.withPlanOptions({ defaultIncludeStrategy: strategy }),
+					)
+					.all(),
+				strategy,
+			).resolves.toEqual([{ id: 4, topics }]);
+
+		// The default filter of `offices` follows the table, whatever its alias.
+		const open = (cte: string, table: string, as: string) =>
+			orm
+				.withCte(cte)
+				.fromUnnest({ id: [5, 6] }, { id: 'int4' })
+				.query((db) =>
+					db
+						.select('staff')
+						.columns(['id'])
+						.join(table as 'offices', {
+							as,
+							on: eq('staff.id', exprRef(`${as}.id`)),
+						})
+						.orderBy('id'),
+				)
+				.all();
+		await expect(open('walk', 'offices', 'walk')).resolves.toEqual([{ id: 5 }]);
+		await expect(open('offices', 'offices', 'o')).resolves.toEqual([
+			{ id: 5 },
+			{ id: 6 },
+		]);
+	} finally {
+		client.release(true);
+	}
+});
+
 it('keeps delete construction inert and reports a restrictive foreign key', async () => {
 	const client = await (await getTestPool()).connect();
 	const stages: unknown[] = [];
@@ -1261,6 +2162,457 @@ it('keeps delete construction inert and reports a restrictive foreign key', asyn
 // ---------------------------------------------------------------------------
 // #891 slice 3 — a dotted relation path in an aggregate FILTER, real rows
 // ---------------------------------------------------------------------------
+it('reads in a condition the row of the include that a path names (#1439, #1813)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE department (id integer PRIMARY KEY, name text, lead_id integer);
+			INSERT INTO department VALUES (1, 'north', 1), (2, 'south', 2);
+			CREATE TEMP TABLE employees (
+				id integer PRIMARY KEY,
+				points integer,
+				department_id integer,
+				manager_id integer,
+				buddy_id integer,
+				mentor_id integer
+			);
+			INSERT INTO employees VALUES
+				(1, 10, 2, 3, 4, NULL),
+				(2, 20, 1, 4, 3, NULL),
+				(7, 70, 1, 8, NULL, 8),
+				(3, 30, NULL, NULL, NULL, 5),
+				(4, 40, NULL, NULL, NULL, 6),
+				(8, 80, NULL, NULL, NULL, NULL),
+				(5, 5, NULL, NULL, NULL, NULL),
+				(6, 2, NULL, NULL, NULL, NULL);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const self = <const N extends string>(name: N) =>
+			ref('employees', {
+				nullable: true,
+				roles: {
+					parent: name,
+					children: `${name}Of` as const,
+					ancestors: `${name}Up` as const,
+					descendants: `${name}Down` as const,
+				},
+			});
+		const orm = createOrm({
+			schema: schema({
+				department: {
+					id,
+					name: 'string',
+					leadId: ref('employees', { as: 'lead', inverse: 'leads' }),
+				},
+				employees: {
+					id,
+					points: 'integer',
+					departmentId: ref('department', {
+						as: 'department',
+						inverse: 'members',
+						nullable: true,
+					}),
+					managerId: self('manager'),
+					buddyId: self('buddy'),
+					mentorId: self('mentor'),
+				},
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		const none = {
+			join: 'left',
+			select: { type: 'fields', fields: [] },
+		} as const;
+		const employees = () => orm.select('employees');
+		type Employees = ReturnType<typeof employees>;
+		const through = (branch: 'manager' | 'buddy') => (q: Employees) =>
+			q.include(branch, none).include(`${branch}.mentor`, none) as Employees;
+		const manager = () => through('manager')(employees());
+		const both = () => through('buddy')(manager());
+		const swapped = () => through('manager')(through('buddy')(employees()));
+		const ids = async (q: { all(): Promise<unknown> }) =>
+			((await q.all()) as { id: number }[]).map((row) => row.id).sort();
+
+		// Employee 1 has a manager whose mentor has 5 points and a buddy whose
+		// mentor has 2; employee 2 the reverse; the manager of 7 has no mentor.
+		for (const query of [both, swapped])
+			for (const [path, expected] of [
+				['manager.mentor.points', [1]],
+				['buddy.mentor.points', [2]],
+			] as const)
+				for (const where of [
+					eq(path, 5),
+					eq(exprRef(path), 5),
+					op(
+						'=',
+						caseWhen(eq(path, 5), literal(1)).else(literal(0)),
+						literal(1),
+					),
+				])
+					await expect(
+						ids(
+							query()
+								.columns(['id'])
+								.include('department', { ...none, where }),
+						),
+					).resolves.toEqual(expected);
+
+		const test = async (q: Employees, condition: WhereIntent) =>
+			(
+				(await q
+					.columns([
+						'id',
+						caseWhen(condition, literal(1)).else(literal(0)).as('x'),
+					])
+					.where(inArray('id', [1, 2, 7]))
+					.orderBy('employees.id')
+					.all()) as unknown as { x: number }[]
+			).map((row) => row.x);
+		for (const [condition, expected] of [
+			[(r: string) => eq(exprRef(r), 5), [1, 0, 0]],
+			[(r: string) => eq(exprRef(r), null), [0, 0, 1]],
+			[(r: string) => not(eq(exprRef(r), 5)), [0, 1, 0]],
+			[(r: string) => not(not(eq(exprRef(r), 5))), [1, 0, 0]],
+		] as const) {
+			await expect(
+				test(manager(), condition('mentor.points')),
+			).resolves.toEqual(expected);
+			await expect(
+				test(both(), condition('manager.mentor.points')),
+			).resolves.toEqual(expected);
+			await expect(
+				test(swapped(), condition('manager.mentor.points')),
+			).resolves.toEqual(expected);
+		}
+		await expect(
+			test(both(), eq(exprRef('buddy.mentor.points'), 5)),
+		).resolves.toEqual([0, 1, 0]);
+		// As a string, the path asks whether a mentor with 5 points exists: for 7
+		// none does, and not() is then true.
+		await expect(
+			test(both(), not(eq('manager.mentor.points', 5))),
+		).resolves.toEqual([0, 1, 1]);
+
+		// In a body, the path reads the same branch in both orders.
+		for (const query of [both, swapped])
+			for (const [path, expected] of [
+				['manager.mentor.points', [1]],
+				['buddy.mentor.points', [2]],
+			] as const)
+				await expect(
+					ids(
+						query()
+							.columns(['id'])
+							.where(
+								and(
+									inArray('id', [1, 2, 7]),
+									existsSubquery(
+										subquery('employees').where(
+											and(eq('id', 5), eq('points', outerRef(path))),
+										),
+									),
+								),
+							),
+					),
+				).resolves.toEqual(expected);
+		// The bare name reads the mentor of the row itself, in both orders.
+		const withOwn = [
+			() => manager().include('mentor', none) as Employees,
+			() =>
+				through('manager')(employees().include('mentor', none) as Employees),
+			// So it does when the row joins its mentor under another alias.
+			() =>
+				through('manager')(
+					employees().join('mentor', { as: 'm', type: 'left' }) as any,
+				),
+		];
+		for (const query of withOwn) {
+			await expect(test(query(), eq('mentor.points', 80))).resolves.toEqual([
+				0, 0, 1,
+			]);
+			await expect(
+				ids(
+					query()
+						.columns(['id'])
+						.where(
+							existsSubquery(
+								subquery('employees').where(
+									and(eq('id', 8), eq('id', outerRef('mentor.id'))),
+								),
+							),
+						),
+				),
+			).resolves.toEqual([7]);
+		}
+
+		// relationColumn() and a whole row name an include as the others do. The
+		// operator gives the points of the row, or the number when it has none.
+		await client.query(`
+			CREATE FUNCTION points_or(employees, integer) RETURNS integer
+				LANGUAGE sql AS 'SELECT coalesce($1.points, $2)';
+			CREATE OPERATOR @@@ (LEFTARG = employees, RIGHTARG = integer, FUNCTION = points_or);
+		`);
+		// A column that a path names is in the row of that include.
+		type Points = {
+			readonly x?: number;
+			readonly y?: number;
+			readonly z?: number;
+			readonly manager?: Points | null;
+			readonly buddy?: Points | null;
+			readonly mentor?: Points | null;
+		};
+		/** The path and the value of every `x` in the row, null included. */
+		const pointsIn = (row: Points, path = ''): [string, number | null][] => [
+			...('x' in row
+				? [[`${path}x`, row.x ?? null] as [string, number | null]]
+				: []),
+			...(['manager', 'buddy', 'mentor'] as const).flatMap((key) => {
+				const joined = row[key];
+				return joined ? pointsIn(joined, `${path}${key}.`) : [];
+			}),
+		];
+		const read = async (q: Employees, name: string, at = `${name}.x`) =>
+			(
+				(await q
+					.columns([
+						'id',
+						relationColumn(name, 'points', 'x'),
+						op('@@@', exprRef(`${name}.*`), literal(-1)).as('y'),
+						subquery('department')
+							.select(op('@@@', exprRef(`${name}.*`), literal(-1)))
+							.where(eq('id', 1))
+							.asExpr('z'),
+					])
+					.where(inArray('id', [1, 2, 7]))
+					.orderBy('employees.id')
+					.all()) as Points[]
+			).map((row) => {
+				const found = pointsIn(row);
+				// The value is in one place, the object of the include it reads.
+				// An include that joins no row is null and has no field.
+				expect(found.map(([path]) => path)).toEqual(
+					found.length > 0 || at === 'x' ? [at] : [],
+				);
+				return [found[0]?.[1] ?? null, row.y, row.z];
+			});
+		const ofManager = [
+			[5, 5, 5],
+			[2, 2, 2],
+			[null, -1, -1],
+		];
+		// The short name of a nested include puts its column in the root's row.
+		await expect(read(manager(), 'mentor', 'x')).resolves.toEqual(ofManager);
+		for (const query of [both, swapped]) {
+			await expect(read(query(), 'manager.mentor')).resolves.toEqual(ofManager);
+			await expect(read(query(), 'buddy.mentor')).resolves.toEqual([
+				[2, 2, 2],
+				[5, 5, 5],
+				[null, -1, -1],
+			]);
+		}
+		for (const [index, query] of withOwn.entries())
+			await expect(
+				read(query(), 'mentor', index === 2 ? 'x' : 'mentor.x'),
+			).resolves.toEqual([
+				[null, -1, -1],
+				[null, -1, -1],
+				[80, 80, 80],
+			]);
+
+		// In a predicate, a name reads the include of the predicate, not the one of
+		// the outer query. Only 1 has 3 as its manager and a lead with 20 points.
+		for (const where of [
+			gt(
+				subquery('employees')
+					.select(exprRef('lead.points'))
+					.where(eq('id', 5))
+					.asExpr('v') as any,
+				15,
+			),
+			gt(
+				subquery('employees')
+					.select(op('@@@', exprRef('lead.*'), literal(-1)))
+					.where(eq('id', 5))
+					.asExpr('v') as any,
+				15,
+			),
+			existsSubquery(
+				subquery('employees').where(
+					and(eq('id', 2), eq('points', outerRef('lead.points'))),
+				),
+			),
+		])
+			await expect(
+				ids(
+					employees()
+						.include('department', none)
+						.include('department.lead', none)
+						.columns(['id'])
+						.where(
+							exists('managerOf', {
+								include: {
+									department: { join: 'inner' },
+									lead: { join: 'inner' },
+								},
+								where,
+							}),
+						),
+				),
+			).resolves.toEqual([3]);
+
+		// It still does when the outer query joins another table under the name of
+		// the table that the predicate includes. Only 1 is in the south, led by 2.
+		await client.query(`
+			CREATE FUNCTION points_or(department, integer) RETURNS integer
+				LANGUAGE sql AS 'SELECT coalesce($1.lead_id, $2)';
+			CREATE OPERATOR @@@ (LEFTARG = department, RIGHTARG = integer, FUNCTION = points_or);
+		`);
+		for (const [read, above] of [
+			[op('@@@', exprRef('department.*'), literal(-1)), 1],
+			[exprRef('department.lead.points'), 15],
+		] as const)
+			await expect(
+				ids(
+					orm
+						.select('employees')
+						.join('employees', {
+							as: 'department',
+							on: eq('employees.id', exprRef('department.id')),
+						})
+						.columns(['id'])
+						.where(
+							exists('managerOf', {
+								include: {
+									department: { join: 'inner' },
+									lead: { join: 'inner' },
+								},
+								where: gt(
+									subquery('employees')
+										.select(read)
+										.where(eq('id', 5))
+										.asExpr('v') as any,
+									above,
+								),
+							}),
+						) as any,
+				),
+			).resolves.toEqual([3]);
+
+		// The bare name sorts by the only branch, or by the mentor of the row itself.
+		const pages = async (query: () => Employees, rows: number[]) => {
+			const sorted = () =>
+				query()
+					.columns(['id'])
+					.where(inArray('id', rows))
+					.orderBy('mentor.points');
+			const first = await sorted().cursorPaginate({ limit: 1 });
+			const second = await sorted().cursorPaginate({
+				cursor: first.nextCursor as string,
+				limit: 1,
+			});
+			return [first, second].map(({ data }) =>
+				data.map((row) => (row as { id: number }).id),
+			);
+		};
+		await expect(pages(manager, [1, 2])).resolves.toEqual([[2], [1]]);
+		await expect(
+			pages(() => through('buddy')(employees()), [1, 2]),
+		).resolves.toEqual([[1], [2]]);
+		for (const query of withOwn)
+			await expect(pages(query, [3, 4])).resolves.toEqual([[4], [3]]);
+		await expect(pages(both, [1, 2])).rejects.toThrow(
+			new Error(
+				"Qualifier 'mentor' is joined by several includes. Write the path of one: 'buddy.mentor', 'manager.mentor'.",
+			),
+		);
+
+		// The keys of a cursor sort by the branch that the path names.
+		for (const query of [both, swapped])
+			for (const [path, expected] of [
+				['manager.mentor.points', [2, 1]],
+				['buddy.mentor.points', [1, 2]],
+			] as const) {
+				const sorted = () =>
+					query()
+						.columns(['id'])
+						.where(inArray('id', [1, 2]))
+						.orderBy(path);
+				const first = await sorted().cursorPaginate({ limit: 1 });
+				expect(first.nextCursor).toEqual(expect.any(String));
+				const second = await sorted().cursorPaginate({
+					cursor: first.nextCursor,
+					limit: 1,
+				});
+				expect(
+					[first, second].map(({ data }) =>
+						data.map((row) => (row as { id: number }).id),
+					),
+				).toEqual(expected.map((id) => [id]));
+			}
+
+		// The lead of north works in south, the lead of south in north.
+		const leads = (where: WhereIntent) =>
+			ids(
+				orm
+					.select('department')
+					.columns(['id'])
+					.include('lead', {
+						...none,
+						include: [{ relation: 'department', ...none, where }],
+					}),
+			);
+		await expect(
+			leads(eq(orm.tables.employees.department.name, 'south')),
+		).resolves.toEqual([1]);
+		// The string names the root, which has that name.
+		await expect(leads(eq('department.name', 'south'))).resolves.toEqual([2]);
+
+		// The rows of the CTE answer, not those of the table of its name.
+		await expect(
+			ids(
+				orm
+					.withCte('department')
+					.fromUnnest(
+						{ id: [1, 2], rank: [7, 9] },
+						{ id: 'int4', rank: 'int4' },
+					)
+					.query(
+						employees()
+							.columns(['id'])
+							.include('department', { ...none, where: eq('rank', 9) }),
+					),
+			),
+		).resolves.toEqual([1]);
+		// In an IN body too: only the department 1 has its id among the ranks.
+		await expect(
+			ids(
+				orm
+					.withCte('department')
+					.fromUnnest(
+						{ id: [1, 2], rank: [7, 1] },
+						{ id: 'int4', rank: 'int4' },
+					)
+					.query(
+						employees()
+							.columns(['id'])
+							.include('department', {
+								...none,
+								where: inSubquery(
+									'id',
+									subquery('department').select('rank' as never),
+								),
+							}),
+					),
+			),
+		).resolves.toEqual([2, 7]);
+	} finally {
+		client.release(true);
+	}
+});
+
 describe('aggregate FILTER with a dotted relation path counts on real rows (#891 slice 3)', () => {
 	it("counts the users having a post titled like '%draft' (Alice and Carol)", async () => {
 		const adapter = await getTestAdapter();

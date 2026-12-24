@@ -2,33 +2,34 @@
 /**
  * Coverage tests for utils.ts WHERE handler utilities.
  *
- * Covers: buildColumnRef, buildParamRef, compileValue, compileValueOrFieldRef
+ * Covers: expressionNamedColumnRef, buildParamRef, compileValue, compileValueOrFieldRef
  * Focus: all utility function branches, parameter handling, FieldRef resolution.
  */
 
 import { describe, expect, it } from 'vitest';
+import { withRootRange } from '../../__tests__/helpers/test-context.js';
 import { identityNaming } from '../../naming-plugin.js';
 import type { CompilerContext } from '../types.js';
-import { createCompilerState } from '../types.js';
-import { buildColumnRef, compileValue } from './utils.js';
+import { createCompilerState, expressionNamedColumnRef } from '../types.js';
+import { compileValue } from './utils.js';
 
 function makeCtx(overrides: Partial<CompilerContext> = {}): CompilerContext {
-	return {
+	return withRootRange({
 		naming: identityNaming,
 		rootTable: 'posts',
 		maxRecursiveDepth: 100,
 		...overrides,
-	} as CompilerContext;
+	}) as CompilerContext;
 }
 
 // ============================================================================
-// buildColumnRef
+// expressionNamedColumnRef
 // ============================================================================
 
-describe('buildColumnRef', () => {
+describe('expressionNamedColumnRef', () => {
 	it('builds column ref using rootTable when no currentAlias', () => {
 		const ctx = makeCtx();
-		const node = buildColumnRef('title', ctx);
+		const node = expressionNamedColumnRef('title', ctx);
 
 		expect(node).toHaveProperty('ColumnRef');
 		expect(node.ColumnRef?.fields).toHaveLength(2);
@@ -38,7 +39,7 @@ describe('buildColumnRef', () => {
 
 	it('builds column ref using currentAlias when available', () => {
 		const ctx = makeCtx({ currentAlias: 'p' });
-		const node = buildColumnRef('title', ctx);
+		const node = expressionNamedColumnRef('title', ctx);
 
 		expect(node).toHaveProperty('ColumnRef');
 		expect(node.ColumnRef?.fields?.[0]?.String?.sval).toBe('p');
@@ -47,7 +48,7 @@ describe('buildColumnRef', () => {
 
 	it('does not include schema in column ref', () => {
 		const ctx = makeCtx({ schema: 'public' });
-		const node = buildColumnRef('title', ctx);
+		const node = expressionNamedColumnRef('title', ctx);
 
 		// Should only have table + column, no schema
 		expect(node.ColumnRef?.fields).toHaveLength(2);
@@ -60,7 +61,7 @@ describe('buildColumnRef', () => {
 				fromDatabase: (name) => name.toLowerCase(),
 			},
 		});
-		const node = buildColumnRef('title', ctx);
+		const node = expressionNamedColumnRef('title', ctx);
 
 		expect(node.ColumnRef?.fields?.[0]?.String?.sval).toBe('posts');
 		expect(node.ColumnRef?.fields?.[1]?.String?.sval).toBe('title');

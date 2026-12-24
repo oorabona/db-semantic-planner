@@ -30,6 +30,7 @@ const FROZEN_CHANGE_KIND_CLASSIFICATIONS: Readonly<
 	add_check_constraint: 'non-destructive',
 	add_unique_constraint: 'non-destructive',
 	drop_check_constraint: 'removal',
+	drop_unique_constraint: 'removal',
 	create_enum: 'non-destructive',
 	alter_enum_add_value: 'non-destructive',
 	drop_enum: 'removal',

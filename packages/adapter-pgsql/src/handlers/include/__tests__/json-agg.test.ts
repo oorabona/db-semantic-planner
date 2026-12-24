@@ -10,6 +10,7 @@ import type { ColumnIR, ModelIR, TableIR } from '@dbsp/types';
 import { deparseSync } from 'pgsql-deparser';
 import { parseSync } from 'pgsql-parser';
 import { describe, expect, it } from 'vitest';
+import { withRootRange } from '../../../__tests__/helpers/test-context.js';
 import { normalizeSQL } from '../../../ast-helpers.js';
 import { identityNaming } from '../../../naming-plugin.js';
 import { fromOutputDescriptors } from '../../../projection-envelope.js';
@@ -18,12 +19,12 @@ import { createCompilerState } from '../../types.js';
 import { jsonAggIncludeHandler } from '../json-agg.js';
 
 function makeCtx(rootTable: string, currentAlias?: string): CompilerContext {
-	return {
+	return withRootRange({
 		naming: identityNaming,
 		rootTable,
 		maxRecursiveDepth: 100,
 		...(currentAlias != null && { currentAlias }),
-	} as CompilerContext;
+	}) as CompilerContext;
 }
 
 function buildDecision(overrides: Partial<Decision> = {}): Decision {

@@ -22,9 +22,11 @@ import type {
 	ExpressionHandler,
 } from '../types.js';
 import {
+	currentExpressionBinding,
 	expressionColumnRef,
 	expressionHasArrayFamily,
 	expressionNativeArrayType,
+	namedColumn,
 } from '../types.js';
 import { bindParameter } from './param-value.js';
 
@@ -101,29 +103,46 @@ export const coalesceHandler: ExpressionHandler = {
 			argNodes.push(buildValueNode(defaultValue, ctx, state));
 			inputs.push(defaultValue);
 		}
-		const names = inputs.map((value) =>
-			typeof value === 'string'
-				? value
-				: value &&
-						typeof value === 'object' &&
-						(!ctx.compileNqlSelectExpression ||
-							issuedValueMark(value, NQL_EXPRESSION_IDENTITY) === true) &&
-						'column' in value &&
-						typeof value.column === 'string'
+		const columns = inputs.map((value, index) => {
+			// A string is a column of the root, dots included, unless it was bound
+			// as a value above.
+			if (typeof value === 'string')
+				return 'ParamRef' in argNodes[index]!
+					? undefined
+					: {
+							name: value,
+							at: { binding: currentExpressionBinding(ctx), column: value },
+						};
+			const name =
+				value &&
+				typeof value === 'object' &&
+				(!ctx.compileNqlSelectExpression ||
+					issuedValueMark(value, NQL_EXPRESSION_IDENTITY) === true) &&
+				'column' in value &&
+				typeof value.column === 'string'
 					? value.column
-					: undefined,
+					: undefined;
+			if (name === undefined) return undefined;
+			return {
+				name,
+				at: ctx.compileNqlSelectExpression
+					? namedColumn(name, ctx)
+					: { binding: currentExpressionBinding(ctx), column: name },
+			};
+		});
+		const ofArrayFamily = columns.map(
+			(column) =>
+				column !== undefined &&
+				expressionHasArrayFamily(column.name, ctx, column.at),
 		);
-		const familyIndex = names.findIndex(
-			(name) => name !== undefined && expressionHasArrayFamily(name, ctx),
+		const familyIndex = ofArrayFamily.indexOf(true);
+		const nativeTypes = columns.map((column) =>
+			column === undefined
+				? undefined
+				: expressionNativeArrayType(column.name, ctx, column.at),
 		);
-		const nativeTypes = names.map((name) =>
-			name === undefined ? undefined : expressionNativeArrayType(name, ctx),
-		);
-		const nativeType = names.some(
-			(name, index) =>
-				name !== undefined &&
-				expressionHasArrayFamily(name, ctx) &&
-				nativeTypes[index] === undefined,
+		const nativeType = ofArrayFamily.some(
+			(family, index) => family && nativeTypes[index] === undefined,
 		)
 			? undefined
 			: commonKnownArrayType(nativeTypes);

@@ -36,6 +36,7 @@ import {
 	createPgAdapter as createAdapter,
 	createPgCompileOnlyAdapter,
 } from '../pgsql-adapter.js';
+import { withRootRange } from './helpers/test-context.js';
 import { catalogFixturePool } from './introspection-catalog-fixture.js';
 import { withMockDriverRows } from './pg-driver-fixture.js';
 
@@ -1008,11 +1009,11 @@ describe('resolveCaseValue', () => {
 // ---------------------------------------------------------------------------
 
 describe('simpleCaseHandler.compile', () => {
-	const ctx = {
+	const ctx = withRootRange({
 		naming: identityNaming,
 		rootTable: 'tbl',
 		maxRecursiveDepth: 10,
-	};
+	});
 
 	it('throws when column is missing', () => {
 		expect(() =>

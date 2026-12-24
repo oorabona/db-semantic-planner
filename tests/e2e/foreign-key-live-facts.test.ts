@@ -938,7 +938,7 @@ async function handWritten(
 	const schema = quoteIdent(prepared.schema);
 	await sql(
 		prepared,
-		`CREATE TABLE ${schema}.fk_parent (id integer PRIMARY KEY, a integer, b integer, UNIQUE (a, b));
+		`CREATE TABLE ${schema}.fk_parent (id integer PRIMARY KEY, a integer, b integer, CONSTRAINT fk_parent_a_b_key UNIQUE (a, b));
 		 CREATE TABLE ${schema}.fk_room (id int4range, held daterange, CONSTRAINT fk_room_pair UNIQUE (id, held), CONSTRAINT fk_room_period UNIQUE (id, held WITHOUT OVERLAPS));
 		 CREATE TABLE ${schema}.fk_child (id integer PRIMARY KEY, parent_id integer, other_id integer, room int4range, held daterange${columns});
 		 CREATE INDEX fk_child_parent_id_index ON ${schema}.fk_child (parent_id);`,
@@ -958,6 +958,17 @@ const TEMPORAL =
 	'FOREIGN KEY (room, PERIOD held) REFERENCES $S.fk_room (id, PERIOD held)';
 const QUOTED = `billing 'link"x`;
 
+/** The table with the UNIQUE constraints of `handWritten`, which introspection does not put on it. */
+function withUniqueKeys(table: TableIR): TableIR {
+	const constraint = {
+		fk_parent: { name: 'fk_parent_a_b_key', columns: ['a', 'b'] },
+		fk_room: { name: 'fk_room_pair', columns: ['id', 'held'] },
+	}[table.name];
+	return constraint === undefined
+		? table
+		: { ...table, uniqueConstraints: [constraint] };
+}
+
 /** The comparison of the live schema with itself, `fk_child` declaring these foreign keys. */
 async function compared(
 	prepared: Prepared,
@@ -972,7 +983,7 @@ async function compared(
 			schema: prepared.schema,
 			model: modelOf(
 				[...live.tables.values()].map((table) => ({
-					...table,
+					...withUniqueKeys(table),
 					primaryKeyName: `${table.name}_pkey`,
 					foreignKeys:
 						table.name === 'fk_child'
@@ -1538,7 +1549,7 @@ describe('attributes of a live foreign key that change (#1255)', {
 				[...live.tables.values()].map((table) =>
 					table.name === 'fk_child'
 						? { ...table, foreignKeys: [key as ForeignKeyIR] }
-						: table,
+						: withUniqueKeys(table),
 				),
 			),
 		});
@@ -1651,7 +1662,7 @@ describe('attributes of a live foreign key that change (#1255)', {
 			const desired = physical(
 				modelOf(
 					[...live.tables.values()].map((table) => ({
-						...table,
+						...withUniqueKeys(table),
 						foreignKeys: table.foreignKeys.map(declare),
 					})),
 				),

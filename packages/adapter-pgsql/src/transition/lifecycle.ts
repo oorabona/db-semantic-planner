@@ -42,6 +42,10 @@ import {
 	withForeignKeyFacts,
 } from '../ddl/schema-diff.js';
 import {
+	desiredUniqueConstraints,
+	uniqueConstraintAddress,
+} from '../ddl/unique-constraint.js';
+import {
 	pgLiveForeignKeyFacts,
 	readPgIndexInventory,
 } from '../introspection.js';
@@ -53,7 +57,11 @@ import {
 } from '../physical-model/automatic-indexes.js';
 import type { PgPhysicalModel } from '../physical-model/index.js';
 import { resolvePgAutomaticIndexes } from '../physical-model/index.js';
-import { observedPgUniqueConstraintsByTable } from '../physical-model/observed-constraints.js';
+import {
+	groupPgUniqueConstraintsByTable,
+	observedPgConstraints,
+	type PgObservedUniqueConstraint,
+} from '../physical-model/observed-constraints.js';
 import {
 	createPgExecutionContract,
 	PgExecutionContractDerivationError,
@@ -301,18 +309,32 @@ export async function planPgTransitionRun(
 		withdrawnIndexNames: authored,
 		...(inventory === undefined ? {} : { observedIndexInventory: inventory }),
 	});
+	const wantedUniqueConstraints = desiredUniqueConstraints(
+		physical.model.tables.values(),
+		observedPgConstraints(physical.model)?.unique,
+	);
+	const wantedAddresses = new Set(
+		wantedUniqueConstraints.map(uniqueConstraintAddress),
+	);
 	const compare = createComparator(registry).compare(
-		transitionIndexView(physical.model, automatic),
+		uniqueConstraintView(
+			transitionIndexView(physical.model, automatic),
+			wantedUniqueConstraints,
+		),
 		observedForeignKeyView(
 			physical.model,
-			observedUniqueConstraintView(
+			uniqueConstraintView(
 				transitionIndexView(
 					current,
 					[],
 					false,
 					inventory === undefined ? [] : automatic,
 				),
-				observedPgUniqueConstraintsByTable(current),
+				(observedPgConstraints(current)?.unique ?? []).filter(
+					(constraint) =>
+						constraint.inheritedFrom === undefined ||
+						wantedAddresses.has(uniqueConstraintAddress(constraint)),
+				),
 			),
 			pgLiveForeignKeyFacts(current) ?? [],
 			schema,
@@ -400,14 +422,15 @@ export async function planPgTransitionRun(
 	};
 }
 
-/** The live constraints in the field where the comparator reads the declared ones. */
-function observedUniqueConstraintView(
+/** The model with these constraints in the field where the comparator reads them. */
+function uniqueConstraintView(
 	model: ModelIR,
-	observed: ReturnType<typeof observedPgUniqueConstraintsByTable>,
+	constraints: readonly PgObservedUniqueConstraint[],
 ): ModelIR {
+	const byTable = groupPgUniqueConstraintsByTable(constraints);
 	const tables = new Map(model.tables);
 	for (const [key, table] of tables) {
-		const uniqueConstraints = observed.get(table.name);
+		const uniqueConstraints = byTable.get(table.name);
 		if (uniqueConstraints !== undefined)
 			tables.set(key, { ...table, uniqueConstraints });
 	}

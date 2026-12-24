@@ -315,6 +315,9 @@ interface RawCompositeUnique {
 	nulls_not_distinct: boolean;
 	is_deferrable: boolean;
 	initially_deferred: boolean;
+	parent_schema: string | null;
+	parent_table: string | null;
+	parent_name: string | null;
 	period: boolean;
 }
 
@@ -768,15 +771,28 @@ async function queryAllCatalogs(
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period,
 			   c.confmatchtype = 'f' AS match_full,
-			   (SELECT pg_catalog.array_agg(listed_attr.attname::text ORDER BY listed.ord)
-			      FROM pg_catalog.jsonb_array_elements_text(
-			        CASE pg_catalog.jsonb_typeof(pg_catalog.to_jsonb(c) -> 'confdelsetcols')
-			          WHEN 'array' THEN pg_catalog.to_jsonb(c) -> 'confdelsetcols'
+			   -- PostgreSQL applies the list of the topmost key to every partition, and
+			   -- copies its column numbers without mapping them to the partition.
+			   (WITH RECURSIVE ancestry AS (
+			      SELECT c.conrelid, c.conparentid,
+			             pg_catalog.to_jsonb(c) -> 'confdelsetcols' AS columns
+			      UNION ALL
+			      SELECT up.conrelid, up.conparentid,
+			             pg_catalog.to_jsonb(up) -> 'confdelsetcols'
+			        FROM ancestry
+			        JOIN pg_constraint up ON up.oid = ancestry.conparentid
+			    )
+			    SELECT pg_catalog.array_agg(listed_attr.attname::text ORDER BY listed.ord)
+			      FROM ancestry
+			      CROSS JOIN LATERAL pg_catalog.jsonb_array_elements_text(
+			        CASE pg_catalog.jsonb_typeof(ancestry.columns)
+			          WHEN 'array' THEN ancestry.columns
 			        END
 			      ) WITH ORDINALITY AS listed(attnum, ord)
 			      LEFT JOIN pg_attribute listed_attr
-			        ON listed_attr.attrelid = c.conrelid
+			        ON listed_attr.attrelid = ancestry.conrelid
 			        AND listed_attr.attnum = listed.attnum::smallint
+			     WHERE ancestry.conparentid = 0
 			   ) AS delete_columns,
 			   parent.oid IS NOT NULL AS inherited
 			 FROM pg_constraint c
@@ -809,8 +825,10 @@ async function queryAllCatalogs(
 			//   - INCLUDE columns: indkey positions > indnkeyatts
 			//   - Expression index entries: attnum = 0 in indkey → pg_get_expr(indexprs)
 			//   - Per-column operator classes: pg_opclass join on indclass, non-default only
+			// MATERIALIZED: PostgreSQL would otherwise inline the description and
+			// compute it again for each relation of the outer join.
 			pool.query<RawIndexCatalogueRow>(
-				`WITH described AS (
+				`WITH described AS MATERIALIZED (
 			 SELECT
 			   i.relname AS index_name,
 			   t.relname AS table_name,
@@ -1098,11 +1116,19 @@ async function queryAllCatalogs(
 			   COALESCE((pg_catalog.to_jsonb(ix) ->> 'indnullsnotdistinct')::boolean, false) AS nulls_not_distinct,
 			   c.condeferrable AS is_deferrable,
 			   c.condeferred AS initially_deferred,
+			   parent_ns.nspname AS parent_schema,
+			   parent_rel.relname AS parent_table,
+			   parent.conname AS parent_name,
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period
 			 FROM pg_catalog.pg_constraint c
 			 JOIN pg_catalog.pg_class rel ON rel.oid = c.conrelid
 			 JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
 			 JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.conindid
+			 -- PostgreSQL 10 has no conparentid
+			 LEFT JOIN pg_catalog.pg_constraint parent
+			   ON parent.oid = (pg_catalog.to_jsonb(c) ->> 'conparentid')::oid
+			 LEFT JOIN pg_catalog.pg_class parent_rel ON parent_rel.oid = parent.conrelid
+			 LEFT JOIN pg_catalog.pg_namespace parent_ns ON parent_ns.oid = parent_rel.relnamespace
 			 WHERE c.contype = 'u'
 			   AND pg_catalog.array_length(c.conkey, 1) > 1
 			   AND ns.nspname = $1
@@ -2302,6 +2328,17 @@ async function readIntrospectionCatalog(
 					nullsNotDistinct: row.nulls_not_distinct,
 					deferrable: row.is_deferrable,
 					initiallyDeferred: row.initially_deferred,
+					...(row.parent_table === null || row.parent_name === null
+						? {}
+						: {
+								inheritedFrom: {
+									...(row.parent_schema === null || row.parent_schema === schema
+										? {}
+										: { schema: row.parent_schema }),
+									table: row.parent_table,
+									name: row.parent_name,
+								},
+							}),
 				})),
 		} satisfies PgObservedConstraints,
 		hierarchies,

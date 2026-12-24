@@ -5,6 +5,10 @@
  * Each handler transforms a specific decision type into PostgreSQL AST nodes.
  */
 
+import {
+	elsewhereMessage,
+	invisibleQualifierMessage,
+} from '@dbsp/core/internal';
 import type {
 	ColumnListInput,
 	DbCasing,
@@ -18,26 +22,23 @@ import type { FkColumnDerivation } from '../assert-field.js';
 import { sqlColumnRef, sqlColumnRefStar } from '../ast-helpers.js';
 import {
 	type BindingNameRegistry,
-	declaredRelationBindingFor,
 	type QueryScope,
 	type RelationBinding,
-	relationBinding,
-	relationBindingFor,
+	rangeFor,
 	requirePendingOutputName,
 } from '../binding-registry.js';
 import { isKnownNativeArrayType } from '../column-array-null-guard.js';
 import { arrayAssignmentBaseType, renderColumnDbType } from '../db-type.js';
 import type { DeclaredNameResolver } from '../declared-name-resolver.js';
-import type {
-	AliasColumnAuthority,
-	RelationTargetProjectionRegistry,
-} from '../relation-target-projection.js';
+import type { RelationTargetProjectionRegistry } from '../relation-target-projection.js';
 import {
 	identifierText,
+	MissingColumnError,
 	queryLocal,
 	resolveDeclaredIdentifier,
 	type SqlIdentifier,
 } from '../sql-identifier.js';
+import { StatementRanges } from '../statement-ranges.js';
 
 /** Built-in include strategies, shared by the runtime registry and public types. */
 export const INCLUDE_STRATEGIES = Object.freeze([
@@ -67,17 +68,14 @@ export interface CompilerContext {
 		ctx: CompilerContext,
 		state: CompilerState,
 	) => Node;
-	readonly compileSubqueryCondition?: (
-		intent: import('@dbsp/types').WhereIntent,
-		ctx: CompilerContext,
-		state: CompilerState,
-	) => Node;
 	readonly directRootWhere?: boolean;
 	/** Comparison type for an ANY operand on an explicit write-source range. */
 	readonly writeSourceAnyType?: (
 		operand: import('@dbsp/types').ResolvedColumnOperand,
 	) => 'pg_catalog.uuid' | 'deferred' | undefined;
 	readonly position?: import('../condition-context.js').ConditionPosition;
+	/** In the WHERE of the query, a CASE test there included: it reads no include. */
+	readonly inWhere?: true;
 	/** Addressed authority for model-backed identifiers. */
 	readonly declaredNames?: DeclaredNameResolver;
 	/** Casing policy applied when a model is unavailable. */
@@ -90,8 +88,6 @@ export interface CompilerContext {
 	readonly rootTable: string;
 	/** Current table alias (for JOINs) */
 	readonly currentAlias?: string;
-	/** Final relation path/name → SQL join alias map for relation-aware expression contexts */
-	readonly aliases?: ReadonlyMap<string, string>;
 	/** Maximum recursive depth (default: 100) */
 	readonly maxRecursiveDepth: number;
 	/** Optional callback for raw SQL audit trail */
@@ -107,9 +103,9 @@ export interface CompilerContext {
 	/** Query-local relation authority; bindings and their outputs never hit the model resolver. */
 	readonly scope?: QueryScope;
 	/** Enclosing query ranges, nearest query first; excludes the current query. */
-	readonly enclosingRanges?: readonly (readonly RelationBinding[])[];
-	/** Ranges emitted by the current query, separate from available CTE bindings. */
-	readonly queryRanges?: readonly RelationBinding[];
+	readonly enclosingRanges?: readonly StatementRanges[];
+	/** The ranges of the current statement: what a written name can read. */
+	readonly statementRanges?: StatementRanges;
 	/**
 	 * The binding that owns unqualified expression columns.  New callers provide
 	 * this directly; the string fields above remain only at pre-lot-4 compiler
@@ -118,8 +114,6 @@ export interface CompilerContext {
 	readonly currentBinding?: RelationBinding;
 	/** Known projections for visible CTE/binding relation targets. */
 	readonly relationTargetProjections?: RelationTargetProjectionRegistry;
-	/** Lexically visible SQL aliases that expose a known CTE projection. */
-	readonly aliasColumnAuthorities?: AliasColumnAuthority;
 	/**
 	 * Optional callback to compile a QueryIntent into an AST Node (SubLink subselect).
 	 * Set by PlanCompiler when compiling selectCustomExpression — enables SubqueryExpressionIntent
@@ -145,10 +139,8 @@ export interface CompilerContext {
 	 * $1; the caller renumbers them into its own sequence.
 	 */
 	readonly compileNestedSelect?: NestedSelectCompiler;
-	/** In a nested select: the emitted qualifier of each enclosing root range, by its core alias. */
-	readonly enclosingQualifiers?: ReadonlyMap<string, string>;
-	/** In a nested select whose alias differs from its table: the core alias of its root range. */
-	readonly rootRangeAlias?: string;
+	/** In a nested select: each range of the enclosing queries and its own root, by core alias. */
+	readonly enclosingBindings?: ReadonlyMap<string, RelationBinding>;
 	/**
 	 * Optional recursive compiler for NQL-origin SELECT expression values nested
 	 * inside handler arguments, such as coalesce(upper(name), :fallback) or
@@ -182,17 +174,28 @@ export interface CompilerContext {
  */
 export type ExpressionCompilerContext = Omit<CompilerContext, never>;
 
+/** A context that reads no range: a function called without a FROM. */
+const NO_RANGES = new StatementRanges([]);
+
+/** The range a written name reads, and the column it names there. */
+export function namedColumn(
+	name: string,
+	ctx: ExpressionCompilerContext,
+): { readonly binding: RelationBinding; readonly column: string } {
+	const { binding, column } = (ctx.statementRanges ?? NO_RANGES).read(
+		name,
+		ctx.enclosingRanges,
+	);
+	return { binding: binding ?? currentExpressionBinding(ctx), column };
+}
+
 /** Native-array authority carried by a visible modeled or CTE column. */
 export function expressionNativeArrayType(
 	column: string,
 	ctx: ExpressionCompilerContext,
+	/** Where the column was found, when its name is not one to resolve. */
+	{ binding, column: nameInBinding } = namedColumn(column, ctx),
 ): string | undefined {
-	const dot = column.indexOf('.');
-	const binding =
-		dot < 0
-			? currentExpressionBinding(ctx)
-			: expressionRelationBinding(column.slice(0, dot), ctx);
-	const nameInBinding = dot < 0 ? column : column.slice(dot + 1);
 	const output =
 		binding.outputs?.get(queryLocal(nameInBinding)) ??
 		binding.outputsByLogicalKey?.get(nameInBinding);
@@ -224,13 +227,8 @@ export function expressionNativeArrayType(
 export function expressionHasArrayFamily(
 	column: string,
 	ctx: ExpressionCompilerContext,
+	{ binding, column: name } = namedColumn(column, ctx),
 ): boolean {
-	const dot = column.indexOf('.');
-	const binding =
-		dot < 0
-			? currentExpressionBinding(ctx)
-			: expressionRelationBinding(column.slice(0, dot), ctx);
-	const name = dot < 0 ? column : column.slice(dot + 1);
 	const output =
 		binding.outputs?.get(queryLocal(name)) ??
 		binding.outputsByLogicalKey?.get(name);
@@ -246,7 +244,7 @@ export function currentExpressionBinding(
 	ctx: ExpressionCompilerContext,
 ): RelationBinding {
 	if (ctx.currentBinding !== undefined) return ctx.currentBinding;
-	return expressionRelationBinding(ctx.currentAlias ?? ctx.rootTable, ctx);
+	return emittedRange(ctx.currentAlias ?? ctx.rootTable, ctx);
 }
 
 /** Resolve one logical expression column through an authoritative binding. */
@@ -290,11 +288,68 @@ export function expressionColumnIdentifier(
 	}
 	if (output === undefined) {
 		if (binding.openOutputs) return queryLocal(column);
-		throw new Error(
+		throw new MissingColumnError(
 			`Local relation '${binding.qualifier}' does not project expression column '${column}'.`,
 		);
 	}
 	return output.outputKey;
+}
+
+/** Whether a range is known to return a column under this logical name. */
+function returnsColumn(
+	binding: RelationBinding,
+	column: string,
+	model: ModelIR | undefined,
+): boolean {
+	if (binding.kind === 'declared-table')
+		return (
+			model
+				?.getTable(binding.logicalTable!)
+				?.columns.some(({ name }) => name === column) ?? false
+		);
+	return (
+		!binding.ambiguousOutputs?.has(column) &&
+		(binding.outputs?.has(queryLocal(column)) ||
+			binding.outputsByLogicalKey?.has(column) ||
+			false)
+	);
+}
+
+/**
+ * {@link expressionColumnIdentifier}; when the root of a query lacks the
+ * column, the refusal also names other ranges of that query that return it.
+ */
+export function rangeColumnIdentifier(
+	column: string,
+	binding: RelationBinding,
+	ctx: ExpressionCompilerContext,
+): SqlIdentifier {
+	try {
+		return expressionColumnIdentifier(
+			column,
+			binding,
+			ctx.declaredNames,
+			ctx.dbCasing,
+		);
+	} catch (error) {
+		if (!(error instanceof MissingColumnError)) throw error;
+		const statement = [
+			ctx.statementRanges,
+			...(ctx.enclosingRanges ?? []),
+		].find((ranges) => ranges?.root?.binding === binding);
+		// A condition reads the includes in a CASE test only, and not in WHERE.
+		const names =
+			statement?.qualifiedNames(
+				column,
+				(other) => returnsColumn(other, column, ctx.model),
+				({ included }) =>
+					!included ||
+					(!ctx.inWhere &&
+						(ctx.position === undefined || ctx.position === 'case-when')),
+			) ?? [];
+		if (names.length === 0) throw error;
+		throw new MissingColumnError(error.message + elsewhereMessage(names));
+	}
 }
 
 /** Build an expression column reference without a transform-policy dependency. */
@@ -304,12 +359,7 @@ export function expressionColumnRef(
 	binding: RelationBinding = currentExpressionBinding(ctx),
 ): Node {
 	return expressionResolvedColumnRef(
-		expressionColumnIdentifier(
-			column,
-			binding,
-			ctx.declaredNames,
-			ctx.dbCasing,
-		),
+		rangeColumnIdentifier(column, binding, ctx),
 		binding,
 	);
 }
@@ -328,155 +378,53 @@ export function expressionUnqualifiedColumnRef(
 	ctx: ExpressionCompilerContext,
 	binding: RelationBinding = currentExpressionBinding(ctx),
 ): Node {
-	return sqlColumnRef(
-		expressionColumnIdentifier(
-			column,
-			binding,
-			ctx.declaredNames,
-			ctx.dbCasing,
-		),
-	);
+	return sqlColumnRef(rangeColumnIdentifier(column, binding, ctx));
 }
 
-/** Resolve a qualified relation from scope, retaining local spelling verbatim. */
-export function expressionRelationBinding(
-	qualifier: string,
+/** The range emitted under an alias that the compiler, not the caller, names. */
+export function emittedRange(
+	alias: string,
 	ctx: ExpressionCompilerContext,
 ): RelationBinding {
-	return (
-		resolvedExpressionRelationBinding(qualifier, ctx) ??
-		relationBinding({
-			qualifier: queryLocal(qualifier),
-			kind: 'declared-table',
-			logicalTable: qualifier,
-		})
-	);
+	const root = ctx.statementRanges?.root;
+	const range =
+		rangeFor(ctx.scope, alias) ??
+		(root?.written.includes(alias) || root?.binding.qualifier === alias
+			? root.binding
+			: undefined);
+	if (range === undefined)
+		throw new Error(`No range is emitted under the alias '${alias}'.`);
+	return range;
 }
 
-/**
- * The scope binding a qualifier names, or `undefined` when it names none. A
- * binding may be a visible source the query does not read (an unread CTE);
- * callers that need a read range check `queryRanges`.
- */
-function resolvedExpressionRelationBinding(
-	qualifier: string,
-	ctx: ExpressionCompilerContext,
-): RelationBinding | undefined {
-	const identifier = queryLocal(qualifier);
-	// A body emitted under an alias: its table's name names the body's own range.
-	if (
-		ctx.rootRangeAlias !== undefined &&
-		ctx.rootRangeAlias !== ctx.rootTable &&
-		qualifier === ctx.rootTable
-	) {
-		const own = relationBindingFor(ctx.scope, queryLocal(ctx.rootRangeAlias));
-		if (own !== undefined) return own;
-	}
-	const bound = relationBindingFor(ctx.scope, identifier);
-	if (bound !== undefined) return bound;
-	const declaredBound = declaredRelationBindingFor(ctx.scope, qualifier);
-	if (declaredBound !== undefined) return declaredBound;
-	const aliasAuthority = ctx.aliasColumnAuthorities?.get(qualifier);
-	if (
-		(aliasAuthority?.logicalTable !== undefined ||
-			aliasAuthority?.target !== undefined) &&
-		aliasAuthority.outputs === undefined
-	) {
-		return relationBinding({
-			qualifier: identifier,
-			kind: 'declared-table',
-			logicalTable: aliasAuthority.logicalTable ?? aliasAuthority.target,
-		});
-	}
-	if (aliasAuthority?.outputs !== undefined) {
-		return relationBinding({
-			qualifier: identifier,
-			kind: 'join-alias',
-			...(aliasAuthority.openOutputs && { openOutputs: true }),
-			...(aliasAuthority.openPhysicalRow && { openPhysicalRow: true }),
-			...(aliasAuthority.hasUnnamed && { hasUnnamed: true }),
-			...(aliasAuthority.ambiguousOutputs && {
-				ambiguousOutputs: aliasAuthority.ambiguousOutputs,
-			}),
-			outputs: new Map(
-				[...aliasAuthority.outputs].map(([key, output]) => [
-					queryLocal(key),
-					{
-						...output,
-						outputKey: queryLocal(output.outputKey),
-						logicalKey: output.logicalKey,
-					},
-				]),
-			),
-		});
-	}
-	for (const [logicalTable, emittedAlias] of ctx.aliases ?? []) {
-		if (emittedAlias === qualifier) {
-			const relationTarget = ctx.model
-				?.getRelationsFrom(ctx.rootTable)
-				.find((relation) => relation.name === logicalTable)?.target;
-			return relationBinding({
-				qualifier: identifier,
-				kind: 'declared-table',
-				logicalTable: relationTarget ?? logicalTable,
-			});
-		}
-	}
-	return undefined;
-}
-
-/** Build a qualified expression reference after resolving its relation binding. */
+/** Reference a column of the range emitted under a compiler-chosen alias. */
 export function expressionQualifiedColumnRef(
 	column: string,
-	qualifier: string,
+	alias: string,
 	ctx: ExpressionCompilerContext,
 ): Node {
-	const binding = expressionRelationBinding(qualifier, ctx);
+	return expressionColumnRef(column, ctx, emittedRange(alias, ctx));
+}
+
+/** Reference the column a caller named, `column` or `qualifier.column`. */
+export function expressionNamedColumnRef(
+	name: string,
+	ctx: ExpressionCompilerContext,
+): Node {
+	const { binding, column } = namedColumn(name, ctx);
 	return expressionColumnRef(column, ctx, binding);
 }
 
-/**
- * Compile a field the user wrote as `qualifier.column` (window arguments,
- * `ref()`, `aggOrderBy()`). A qualifier naming a scope binding, or the root's
- * logical table, resolves as {@link expressionQualifiedColumnRef} does; a table
- * name bound by more than one range of the scope is refused rather than bound to
- * whichever range was registered first.
- */
-export function expressionUserQualifiedColumnRef(
+/** Reference a column by the relation path or the alias that names its range. */
+export function expressionRelationColumnRef(
+	relation: string,
 	column: string,
-	qualifier: string,
 	ctx: ExpressionCompilerContext,
 ): Node {
-	assertQualifierNotAmbiguous(qualifier, ctx);
-	return expressionQualifiedColumnRef(column, qualifier, ctx);
-}
-
-/**
- * Refuse a table name bound by more than one range of the scope, unless it is
- * itself a range's name or the root's logical table.
- */
-function assertQualifierNotAmbiguous(
-	qualifier: string,
-	ctx: ExpressionCompilerContext,
-): void {
-	if (
-		relationBindingFor(ctx.scope, queryLocal(qualifier)) !== undefined ||
-		qualifier === ctx.rootTable
-	)
-		return;
-	const sameTable = [...(ctx.scope?.bindings.values() ?? [])].filter(
-		(binding) =>
-			binding.kind === 'declared-table' && binding.logicalTable === qualifier,
-	);
-	if (sameTable.length > 1) {
-		const aliases = sameTable
-			.map((binding) => `'${identifierText(binding.qualifier)}'`)
-			.sort()
-			.join(', ');
-		throw new Error(
-			`Qualifier '${qualifier}' is ambiguous between ${aliases}.`,
-		);
-	}
+	const binding = (ctx.statementRanges ?? NO_RANGES).relation(relation, column);
+	return column === '*'
+		? sqlColumnRefStar(binding.qualifier)
+		: expressionColumnRef(column, ctx, binding);
 }
 
 /**
@@ -496,37 +444,20 @@ export function expressionWholeRowRef(
 	// A range is addressed as `qualifier.*`, never by its bare name, which
 	// PostgreSQL would bind to a same-named column first (#1145). A name that
 	// is no range stays the bare reference the caller wrote.
-	assertQualifierNotAmbiguous(qualifier, ctx);
-	const resolved = resolvedExpressionRelationBinding(qualifier, ctx);
-	// A visible source the query does not read (an unread CTE) is no range.
-	const binding =
-		resolved !== undefined &&
-		ctx.queryRanges !== undefined &&
-		!ctx.queryRanges.some(
-			(range) =>
-				identifierText(range.qualifier) === identifierText(resolved.qualifier),
-		)
-			? undefined
-			: resolved;
-	// A range of an enclosing query, read by a correlated body, is a range too.
-	const enclosing =
-		binding === undefined
-			? (ctx.enclosingRanges ?? [])
-					.flat()
-					.find(
-						(range) =>
-							identifierText(range.qualifier) ===
-								identifierText(queryLocal(qualifier)) ||
-							(range.kind === 'declared-table' &&
-								range.logicalTable === qualifier),
-					)
-			: undefined;
-	if (enclosing !== undefined) return sqlColumnRefStar(enclosing.qualifier);
-	if (binding === undefined && explicitStar)
-		throw new Error(`Qualifier '${qualifier}' is not visible in this query.`);
-	return binding === undefined
-		? sqlColumnRef(queryLocal(qualifier))
-		: sqlColumnRefStar(binding.qualifier);
+	const own = ctx.statementRanges ?? NO_RANGES;
+	// A correlated body also reads the ranges of the enclosing queries.
+	const enclosing = ctx.enclosingRanges ?? [];
+	const range = own.wholeRow(qualifier, enclosing);
+	if (range) return sqlColumnRefStar(range.binding.qualifier);
+	if (explicitStar)
+		throw new Error(
+			invisibleQualifierMessage(
+				'Qualifier',
+				qualifier,
+				[own, ...enclosing].flatMap(({ names }) => names),
+			),
+		);
+	return sqlColumnRef(queryLocal(qualifier));
 }
 
 /** Build a qualified expression star from the current relation binding. */

@@ -2,7 +2,7 @@
  * Shared database utilities for CLI commands.
  *
  * E09: Extracted from verify.ts and introspect.ts to DRY up code.
- * E09b: Shared URL redaction for secure logging.
+ * E09b: Shared display of a connection.
  */
 
 /**
@@ -11,9 +11,17 @@
  *
  * @param connectionUrl - PostgreSQL connection URL
  * @returns Pool instance
- * @throws Error if pg is not installed
+ * @throws Error if pg is not installed, or if the text is an address without
+ * a slash after its scheme
  */
 export async function createDbConnection(connectionUrl: string) {
+	// The driver reads "host:5432/db" as the database "432/db". Only its own
+	// "socket:" scheme does without the slash.
+	if (/^\s*(?!socket:)[a-z][a-z\d+.-]*:(?!\/)/i.test(connectionUrl)) {
+		throw new Error(
+			'Invalid connection URL: must start with postgres:// or postgresql://',
+		);
+	}
 	let pg: typeof import('pg').default;
 	try {
 		const mod = await import('pg');
@@ -31,24 +39,33 @@ export async function createDbConnection(connectionUrl: string) {
 }
 
 /**
- * Redact password from a database connection URL for safe logging.
+ * The text that stands for a database connection on the screen and in
+ * generated files: its user, host, port and database, and nothing else.
  *
- * @param url - Database connection URL (e.g., postgres://user:pass@host/db)
- * @returns URL with password replaced by ***
+ * @param url - Database connection string, as the user gave it
+ * @returns The connection, or a fixed phrase when the text is not a
+ * PostgreSQL URL
  *
  * @example
- * redactDbUrl('postgres://user:secret@localhost/mydb')
- * // => 'postgres://user:***@localhost/mydb'
+ * redactDbUrl('postgres://user:secret@localhost:5432/mydb?sslmode=require')
+ * // => 'postgres://user@localhost:5432/mydb'
  */
 export function redactDbUrl(url: string): string {
+	const notShown = '(connection string not shown)';
+	// An "@" after the host part can mean that an unencoded "/", "?" or "#"
+	// ended it early, and then no part is what its name says.
+	if (!/^postgres(ql)?:\/\/[^/?#]*([/?#][^@]*)?$/i.test(url)) return notShown;
+	let parsed: URL;
 	try {
-		const u = new URL(url);
-		if (u.password) {
-			u.password = '***';
-		}
-		return u.toString();
+		parsed = new URL(url);
 	} catch {
-		// Fall back to regex for non-standard or malformed URLs
-		return url.replace(/:[^:@]+@/, ':***@');
+		return notShown;
 	}
+	// The driver prefers these parameters to the same parts of the URL.
+	const parameter = (name: string) =>
+		encodeURIComponent(parsed.searchParams.getAll(name).at(-1) ?? '');
+	const user = parameter('user') || parsed.username;
+	const host = parameter('host') || parsed.hostname;
+	const port = parameter('port') || parsed.port;
+	return `${parsed.protocol}//${user && `${user}@`}${host}${port && `:${port}`}${parsed.pathname}`;
 }

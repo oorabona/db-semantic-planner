@@ -2,6 +2,7 @@
  * #245 — index intent survives introspection -> codegen -> schema() round-trip.
  * #1531 — multi-column UNIQUE constraints survive introspection -> generateDDL.
  * #1763 — the comparison of declared multi-column UNIQUE constraints with a database.
+ * #1784 — the removal of those the schema does not declare.
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -1199,12 +1200,710 @@ describe('#1763 declared multi-column UNIQUE constraints against a database (rea
 		).toEqual([addition(DECLARED)]);
 	});
 
-	it('gives no change for a constraint the schema does not declare', async () => {
-		await createLive(['CONSTRAINT employees_pair UNIQUE (area, code)']);
-		expect(await changesOf(declare([]))).toEqual([]);
+	const removal = (clause: string, name = 'employees_pair') => ({
+		kind: 'drop_unique_constraint',
+		details: `Drop UNIQUE constraint "${name}": ${clause}`,
 	});
 
-	it('compares a declaration with a snapshot and with a declared model alike', async () => {
+	it('removes a constraint the schema does not declare, reversibly (#1784)', async () => {
+		const clause =
+			'UNIQUE NULLS NOT DISTINCT ("area", "code") INCLUDE ("note") DEFERRABLE INITIALLY DEFERRED';
+		const live =
+			'employees_pair | UNIQUE NULLS NOT DISTINCT (area, code) INCLUDE (note) DEFERRABLE INITIALLY DEFERRED';
+		await createLive([
+			`CONSTRAINT employees_pair ${clause}`,
+			'CONSTRAINT employees_kept UNIQUE (code, area)',
+		]);
+		const kept = { name: 'employees_kept', columns: ['code', 'area'] };
+		const diff = await compare(declare([kept]));
+		expect(diff.changes).toEqual([
+			{
+				...removal(clause),
+				table: 'employees',
+				destructive: true,
+				meta: {
+					uniqueConstraint: {
+						table: 'employees',
+						name: 'employees_pair',
+						columns: ['area', 'code'],
+						include: ['note'],
+						nullsNotDistinct: true,
+						deferrable: true,
+						initiallyDeferred: true,
+					},
+				},
+			},
+		]);
+		expect(diff.summary.constraints).toEqual({
+			added: 0,
+			dropped: 1,
+			altered: 0,
+		});
+		expect(generateMigrationSQL(diff, { includeDestructive: false })).toEqual(
+			[],
+		);
+		const up = generateMigrationSQL(diff);
+		expect(up).toEqual([
+			`ALTER TABLE ${TABLE} DROP CONSTRAINT IF EXISTS "employees_pair";`,
+		]);
+		expect(generateDownSQL(diff, { includeDestructive: false })).toEqual([]);
+		const down = generateDownSQL(diff);
+		expect(down).toEqual([
+			`ALTER TABLE ${TABLE} ADD CONSTRAINT "employees_pair" ${clause};`,
+		]);
+		const pool = await getTestPool();
+		for (const statement of up) await pool.query(statement);
+		expect(await definitions()).toEqual([
+			'employees_kept | UNIQUE (code, area)',
+		]);
+		expect(await changesOf(declare([kept]))).toEqual([]);
+		for (const statement of down) await pool.query(statement);
+		expect(await definitions()).toEqual([
+			'employees_kept | UNIQUE (code, area)',
+			live,
+		]);
+	});
+
+	it('removes only the constraints no declaration reports', async () => {
+		await createLive([
+			'CONSTRAINT employees_pair UNIQUE (code, area)',
+			'CONSTRAINT employees_old UNIQUE (id, code)',
+			'CONSTRAINT employees_extra UNIQUE (id, area)',
+		]);
+		expect(
+			await changesOf(
+				declare([PAIR, { name: 'employees_new', columns: ['id', 'code'] }]),
+			),
+		).toEqual([
+			mismatch(DECLARED, 'that name on UNIQUE ("code", "area")'),
+			mismatch(
+				'UNIQUE ("id", "code")',
+				'that definition under the name "employees_old"',
+				'employees_new',
+			),
+			removal('UNIQUE ("id", "area")', 'employees_extra'),
+		]);
+	});
+
+	it('removes every undeclared constraint of a table', async () => {
+		await createLive([
+			'CONSTRAINT employees_pair UNIQUE (area, code)',
+			'CONSTRAINT employees_extra UNIQUE (id, area)',
+		]);
+		expect(await changesOf(declare([]))).toEqual([
+			removal('UNIQUE ("id", "area")', 'employees_extra'),
+			removal(DECLARED),
+		]);
+	});
+
+	it('keeps the declared definition that another constraint holds while its name is taken', async () => {
+		await createLive([
+			'CONSTRAINT employees_pair UNIQUE (id, code)',
+			'CONSTRAINT employees_other UNIQUE (area, code)',
+		]);
+		expect(await changesOf(declare([PAIR]))).toEqual([
+			mismatch(DECLARED, 'that name on UNIQUE ("id", "code")'),
+		]);
+	});
+
+	it.each([
+		{ role: 'an included', clause: 'UNIQUE (area, code) INCLUDE (memo)' },
+		{ role: 'a key', clause: 'UNIQUE (area, memo)' },
+	])(
+		'says that a constraint cannot be added back once $role column is removed',
+		async ({ clause }) => {
+			await createLive([`CONSTRAINT employees_pair ${clause}`]);
+			const pool = await getTestPool();
+			const model = declare([]);
+			const employees = model.getTable('employees')!;
+			const tables = new Map([
+				[
+					'employees',
+					{
+						...employees,
+						columns: employees.columns.filter(({ name }) => name !== 'memo'),
+					},
+				],
+			]);
+			const diff = await compare(
+				Object.assign(Object.create(model) as typeof model, {
+					tables,
+					getTable: (name: string) => tables.get(name),
+				}),
+			);
+			for (const statement of generateMigrationSQL(diff))
+				await pool.query(statement);
+			expect(await definitions()).toEqual([]);
+			const down = generateDownSQL(diff);
+			expect(down).toContain(
+				'-- WARNING: Cannot reverse drop_unique_constraint "employees"."employees_pair" -- this migration also removes "memo"',
+			);
+			for (const statement of down) await pool.query(statement);
+			expect(await definitions()).toEqual([]);
+		},
+	);
+
+	it('gives its name to a constraint of another table', async () => {
+		await createLive(
+			['CONSTRAINT employees_pair UNIQUE (area, code)'],
+			`CREATE TABLE "${TARGET}".badges (id integer PRIMARY KEY, zone integer, number integer)`,
+		);
+		const column = { type: 'integer', nullable: true } as const;
+		const text = { type: 'text', nullable: true } as const;
+		const diff = await compare(
+			schema(
+				{
+					employees: {
+						id: { type: 'integer', primaryKey: true },
+						area: column,
+						code: column,
+						note: text,
+						memo: text,
+					},
+					badges: {
+						id: { type: 'integer', primaryKey: true },
+						zone: column,
+						number: column,
+					},
+				},
+				{
+					badges: {
+						uniqueConstraints: [
+							{ name: 'employees_pair', columns: ['zone', 'number'] },
+						],
+					},
+				},
+			).model as ReturnType<typeof declare>,
+		);
+		expect(generateMigrationSQL(diff, { includeDestructive: false })).toEqual(
+			[],
+		);
+		const up = generateMigrationSQL(diff);
+		expect(up).toEqual([
+			`ALTER TABLE ${TABLE} DROP CONSTRAINT IF EXISTS "employees_pair";`,
+			`ALTER TABLE "${TARGET}"."badges" ADD CONSTRAINT "employees_pair" UNIQUE ("zone", "number");`,
+		]);
+		const pool = await getTestPool();
+		for (const statement of up) await pool.query(statement);
+		expect(await definitions()).toEqual([
+			'employees_pair | UNIQUE (zone, number)',
+		]);
+	});
+
+	it('refuses to create a table under its name without the removal', async () => {
+		await createLive(['CONSTRAINT badges UNIQUE (area, code)']);
+		const diff = await compareWithBadges({
+			uniqueConstraints: [
+				{ name: 'employees_kept', columns: ['code', 'area'] },
+			],
+		});
+		expect(() =>
+			generateMigrationSQL(diff, { includeDestructive: false }),
+		).toThrow(
+			'Cannot reuse relation name badges in a non-destructive migration while the UNIQUE constraint of employees that it leaves in place holds it. Remove the constraint first, or render the destructive changes too.',
+		);
+		const pool = await getTestPool();
+		for (const statement of generateMigrationSQL(diff))
+			await pool.query(statement);
+		expect(await definitions()).toEqual([
+			'employees_kept | UNIQUE (code, area)',
+		]);
+	});
+
+	it.each([
+		{
+			index: 'unique index',
+			options: { unique: true },
+			rendered: 'UNIQUE INDEX',
+			where: '',
+		},
+		{
+			index: 'partial index',
+			options: { where: 'id > 0' },
+			rendered: 'INDEX',
+			where: ' WHERE (id > 0)',
+		},
+	])(
+		'gives its name to a declared $index',
+		async ({ options, rendered, where }) => {
+			await createLive(['CONSTRAINT employees_pair UNIQUE (area, code)']);
+			const model = declare([], {
+				indexes: [
+					{ name: 'employees_pair', columns: ['area', 'code'], ...options },
+				],
+			});
+			const diff = await compare(model);
+			// Without the removal, the name is still taken.
+			expect(generateMigrationSQL(diff, { includeDestructive: false })).toEqual(
+				[],
+			);
+			const up = generateMigrationSQL(diff);
+			expect(up).toEqual([
+				`ALTER TABLE ${TABLE} DROP CONSTRAINT IF EXISTS "employees_pair";`,
+				`CREATE ${rendered} "employees_pair" ON ${TABLE} ("area", "code")${where};`,
+			]);
+			const pool = await getTestPool();
+			for (const statement of up) await pool.query(statement);
+			expect(await definitions()).toEqual([]);
+			expect(await changesOf(model)).toEqual([]);
+		},
+	);
+
+	const compareWithBadges = async (
+		employeesOptions: NonNullable<
+			Parameters<typeof schema>[1]
+		>['employees'] = {},
+	) => {
+		const column = { type: 'integer', nullable: true } as const;
+		const text = { type: 'text', nullable: true } as const;
+		return comparePgDatabaseSchema(
+			await createPgsqlAdapterForSchema(TARGET),
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: schema(
+					{
+						employees: {
+							id: { type: 'integer', primaryKey: true },
+							area: column,
+							code: column,
+							note: text,
+							memo: text,
+						},
+						badges: {
+							id: { type: 'integer', primaryKey: true },
+							zone: column,
+							number: column,
+						},
+					},
+					{
+						employees: employeesOptions,
+						badges: {
+							foreignKeys: [
+								ref('employees', {
+									columns: ['zone', 'number'],
+									references: ['area', 'code'],
+								}),
+							],
+						},
+					},
+				).model,
+				schema: TARGET,
+			}),
+			{ ignoreUnmanagedExtensions: true },
+		);
+	};
+	const BADGES = `CREATE TABLE "${TARGET}".badges (id integer PRIMARY KEY, zone integer, number integer`;
+
+	it.each([
+		{
+			title: 'references those columns',
+			badges: `${BADGES}, CONSTRAINT fk_badges_zone_number FOREIGN KEY (zone, number) REFERENCES ${TABLE} (area, code))`,
+			kinds: ['drop_unique_constraint'],
+			planned: {},
+			refusal: /may depend on it.*drops the foreign key/,
+		},
+		{
+			title: 'that the same diff adds needs those columns',
+			badges: `${BADGES})`,
+			kinds: ['drop_unique_constraint', 'add_foreign_key'],
+			planned: { foreignKeyAdded: true },
+			refusal:
+				/Refusing to remove unique constraint "employees_pair" on "employees" \("area", "code"\): the new foreign key "badges"\("zone", "number"\) references these columns, and the schema gives them no other key that a foreign key can use\. Declare a primary key, or a unique index or constraint that is not deferrable, on these columns of "employees", or remove the foreign key from the schema\.$/,
+		},
+	])(
+		'refuses the SQL of a removal while a foreign key $title',
+		async ({ badges, kinds, planned, refusal }) => {
+			await createLive(
+				['CONSTRAINT employees_pair UNIQUE (area, code)'],
+				badges,
+			);
+			const diff = await compareWithBadges();
+			expect(diff.changes.map(({ kind }) => kind).sort()).toEqual(
+				[...kinds].sort(),
+			);
+			expect(
+				diff.changes.find(({ kind }) => kind === 'drop_unique_constraint')?.meta
+					?.referencedBy,
+			).toEqual([
+				{
+					keyKind: 'unique_constraint',
+					table: 'employees',
+					keyColumns: ['area', 'code'],
+					keyName: 'employees_pair',
+					referencingTable: 'badges',
+					foreignKeyColumns: ['zone', 'number'],
+					...planned,
+				},
+			]);
+			expect(() => generateMigrationSQL(diff)).toThrow(refusal);
+			expect(generateMigrationSQL(diff, { includeDestructive: false })).toEqual(
+				[],
+			);
+		},
+	);
+
+	const kept = { name: 'employees_kept', columns: ['code', 'area'] };
+	it.each([
+		{
+			key: 'constraint',
+			options: { uniqueConstraints: [kept] },
+			partial: [
+				`ALTER TABLE ${TABLE} ADD CONSTRAINT "employees_kept" UNIQUE ("code", "area");`,
+			],
+		},
+		{
+			key: 'unique index',
+			options: { indexes: [{ ...kept, unique: true }] },
+			partial: [
+				`CREATE UNIQUE INDEX "employees_kept" ON ${TABLE} ("code", "area");`,
+			],
+		},
+	])(
+		'removes the constraint when a new foreign key has another $key',
+		async ({ options, partial }) => {
+			await createLive(
+				['CONSTRAINT employees_pair UNIQUE (area, code)'],
+				`${BADGES})`,
+			);
+			const diff = await compareWithBadges(options);
+			// Added now, the foreign key could use the constraint to remove.
+			expect(generateMigrationSQL(diff, { includeDestructive: false })).toEqual(
+				partial,
+			);
+			const pool = await getTestPool();
+			for (const statement of generateMigrationSQL(diff))
+				await pool.query(statement);
+			expect(
+				(
+					await pool.query(
+						`SELECT conindid::regclass::text AS key FROM pg_constraint WHERE contype = 'f' AND conrelid = '"${TARGET}".badges'::regclass`,
+					)
+				).rows,
+			).toEqual([{ key: expect.stringMatching(/employees_kept$/) }]);
+			expect((await compareWithBadges(options)).changes).toEqual([]);
+		},
+	);
+
+	it.each([
+		{
+			key: 'a deferrable constraint',
+			live: [],
+			options: { uniqueConstraints: [{ ...kept, deferrable: true }] },
+		},
+		{
+			key: 'a partial index',
+			live: [],
+			options: { indexes: [{ ...kept, unique: true, where: 'id > 0' }] },
+		},
+		{
+			key: 'a constraint that the database has as deferrable',
+			live: ['CONSTRAINT employees_kept UNIQUE (code, area) DEFERRABLE'],
+			options: { uniqueConstraints: [kept] },
+		},
+		{
+			key: 'a constraint whose name the database gives to other columns',
+			live: ['CONSTRAINT employees_kept UNIQUE (id, code)'],
+			options: { uniqueConstraints: [kept] },
+		},
+	])(
+		'refuses the removal when a new foreign key only has $key',
+		async ({ live, options }) => {
+			await createLive(
+				['CONSTRAINT employees_pair UNIQUE (area, code)', ...live],
+				`${BADGES})`,
+			);
+			const diff = await compareWithBadges(options);
+			expect(() => generateMigrationSQL(diff)).toThrow(
+				/the new foreign key "badges"\("zone", "number"\)/,
+			);
+		},
+	);
+
+	it('removes the constraint when the key of a new foreign key only differs in its options', async () => {
+		await createLive(
+			[
+				'CONSTRAINT employees_pair UNIQUE (area, code)',
+				'CONSTRAINT employees_kept UNIQUE (code, area) INCLUDE (memo)',
+			],
+			`${BADGES})`,
+		);
+		const diff = await compareWithBadges({ uniqueConstraints: [kept] });
+		const pool = await getTestPool();
+		for (const statement of generateMigrationSQL(diff))
+			await pool.query(statement);
+		expect(await definitions()).toEqual([
+			'employees_kept | UNIQUE (code, area) INCLUDE (memo)',
+		]);
+	});
+
+	it('counts a primary key as the key of a new foreign key', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE "${TARGET}".seats (area integer, code integer, PRIMARY KEY (area, code), CONSTRAINT seats_pair UNIQUE (code, area));
+			 CREATE TABLE "${TARGET}".badges (id integer PRIMARY KEY, zone integer, number integer)`,
+		);
+		const column = { type: 'integer', nullable: true } as const;
+		const diff = await compare(
+			schema(
+				{
+					seats: {
+						area: { type: 'integer', primaryKey: true },
+						code: { type: 'integer', primaryKey: true },
+					},
+					badges: {
+						id: { type: 'integer', primaryKey: true },
+						zone: column,
+						number: column,
+					},
+				},
+				{
+					badges: {
+						foreignKeys: [
+							ref('seats', {
+								columns: ['zone', 'number'],
+								references: ['area', 'code'],
+							}),
+						],
+					},
+				},
+			).model as unknown as ReturnType<typeof declare>,
+		);
+		expect(generateMigrationSQL(diff, { includeDestructive: false })).toEqual(
+			[],
+		);
+		for (const statement of generateMigrationSQL(diff))
+			await pool.query(statement);
+		expect(await definitions()).toEqual([]);
+		expect(
+			(
+				await pool.query(
+					`SELECT conindid::regclass::text AS key FROM pg_constraint WHERE contype = 'f' AND conrelid = '"${TARGET}".badges'::regclass`,
+				)
+			).rows,
+		).toEqual([{ key: expect.stringMatching(/seats_pkey$/) }]);
+	});
+
+	describe('on a partitioned table', () => {
+		const EVENTS = `CREATE TABLE "${TARGET}".events (tenant integer, kind integer, CONSTRAINT events_pair UNIQUE (tenant, kind)) PARTITION BY LIST (tenant);
+			 CREATE TABLE "${TARGET}".events_1 PARTITION OF "${TARGET}".events FOR VALUES IN (1) PARTITION BY LIST (kind);
+			 CREATE TABLE "${TARGET}".events_1_a PARTITION OF "${TARGET}".events_1 FOR VALUES IN (1)`;
+		const compareEvents = async (
+			declared: Record<string, { name: string; columns: string[] }[]> = {},
+			keepObserved = false,
+		) => {
+			const adapter = await createPgsqlAdapterForSchema(TARGET);
+			const introspected = await adapter.introspect({ schema: TARGET });
+			const tables = new Map(
+				[...introspected.tables].map(([key, table]) => [
+					key,
+					declared[table.name] === undefined
+						? table
+						: { ...table, uniqueConstraints: declared[table.name]! },
+				]),
+			);
+			const observed = Object.getOwnPropertySymbols(introspected).find(
+				({ description }) => description === 'PostgreSQL observed constraints',
+			)!;
+			const desired = createPgPhysicalModel({
+				mode: 'physical',
+				model: {
+					...introspected,
+					tables,
+					getTable: (name: string) => tables.get(name),
+					extensions: [],
+					...(keepObserved ? {} : { [observed]: undefined }),
+				} as typeof introspected,
+				schema: TARGET,
+			});
+			return {
+				desired,
+				diff: () =>
+					comparePgDatabaseSchema(adapter, desired, {
+						ignoreUnmanagedExtensions: true,
+					}),
+			};
+		};
+
+		it('leaves the copies of a partition to the constraint of its parent', async () => {
+			const pool = await getTestPool();
+			await pool.query(EVENTS);
+			await pool.query(
+				`ALTER TABLE "${TARGET}".events_1 ADD CONSTRAINT events_1_own UNIQUE (kind, tenant)`,
+			);
+			const up = generateMigrationSQL(await (await compareEvents()).diff());
+			expect(up).toEqual([
+				`ALTER TABLE "${TARGET}"."events" DROP CONSTRAINT IF EXISTS "events_pair";`,
+				`ALTER TABLE "${TARGET}"."events_1" DROP CONSTRAINT IF EXISTS "events_1_own";`,
+			]);
+			for (const statement of up) await pool.query(statement);
+			expect(await definitions()).toEqual([]);
+		});
+
+		it.each([
+			{
+				same: 'name and definition',
+				other: false,
+				columns: ['tenant', 'kind'],
+			},
+			{ same: 'name', other: false, columns: ['kind', 'tenant'] },
+			{ same: 'definition', other: true, columns: ['tenant', 'kind'] },
+		])(
+			'keeps the constraint while a partition declares the $same of its copy',
+			async ({ other, columns }) => {
+				const pool = await getTestPool();
+				await pool.query(EVENTS);
+				const { rows } = await pool.query<{ conname: string }>(
+					`SELECT conname FROM pg_constraint WHERE conrelid = '"${TARGET}".events_1_a'::regclass AND contype = 'u'`,
+				);
+				const name = rows[0]!.conname;
+				const { diff } = await compareEvents({
+					events_1_a: [{ name: other ? 'events_other' : name, columns }],
+				});
+				const { changes } = await diff();
+				expect(
+					changes.map(({ kind, details }) => ({ kind, details })),
+				).toContainEqual({
+					kind: 'unique_constraint_mismatch',
+					details: `UNIQUE constraint "events_pair" on "events" is not declared, but partition "events_1_a" declares its copy "${name}": declare it on "events", or on neither`,
+				});
+				expect(changes.map(({ kind }) => kind)).not.toContain(
+					'drop_unique_constraint',
+				);
+			},
+		);
+
+		it('leaves the copy of a parent in another schema', async () => {
+			const pool = await getTestPool();
+			const parent = `${TARGET}_parent`;
+			await pool.query(
+				`CREATE SCHEMA "${parent}";
+				 CREATE TABLE "${parent}".events (tenant integer, kind integer, CONSTRAINT events_pair UNIQUE (tenant, kind)) PARTITION BY LIST (tenant);
+				 CREATE TABLE "${TARGET}".events_1 PARTITION OF "${parent}".events FOR VALUES IN (1)`,
+			);
+			try {
+				const { diff } = await compareEvents({}, true);
+				expect((await diff()).changes).toEqual([]);
+				expect((await (await compareEvents()).diff()).changes).toEqual([]);
+				await pool.query(
+					`ALTER TABLE "${parent}".events DROP CONSTRAINT events_pair`,
+				);
+				for (const statement of generateMigrationSQL(await diff()))
+					await pool.query(statement);
+				expect(await definitions()).toEqual([
+					expect.stringMatching(/ \| UNIQUE \(tenant, kind\)$/),
+				]);
+			} finally {
+				await pool.query(`DROP SCHEMA "${parent}" CASCADE`);
+			}
+		});
+
+		it('gives its own constraint to a partition that a snapshot recreates as a table', async () => {
+			const pool = await getTestPool();
+			await pool.query(EVENTS);
+			const { diff } = await compareEvents({}, true);
+			await pool.query(`DROP TABLE "${TARGET}".events`);
+			const added = (await diff()).changes.flatMap(
+				({ kind, table, details }) =>
+					kind === 'add_unique_constraint'
+						? [`${table} ${details.replace(/^[^:]*: /, '')}`]
+						: [],
+			);
+			expect(added.sort()).toEqual([
+				'events UNIQUE ("tenant", "kind")',
+				'events_1 UNIQUE ("tenant", "kind")',
+				'events_1_a UNIQUE ("tenant", "kind")',
+			]);
+		});
+
+		it('refuses the removal while a foreign key references a partition', async () => {
+			const pool = await getTestPool();
+			await pool.query(EVENTS);
+			await pool.query(
+				`CREATE TABLE "${TARGET}".notes (tenant integer, kind integer, FOREIGN KEY (tenant, kind) REFERENCES "${TARGET}".events_1_a (tenant, kind))`,
+			);
+			const diff = await (await compareEvents()).diff();
+			expect(() => generateMigrationSQL(diff)).toThrow(
+				/unique constraint "[^"]+" on "events_1_a" \("tenant", "kind"\): foreign key "notes"/,
+			);
+		});
+
+		it.each([
+			{ stays: true, title: 'removes one of two constraints' },
+			{ stays: false, title: 'refuses to remove the only constraint' },
+		])(
+			'$title when a new foreign key references a partition',
+			async ({ stays }) => {
+				const pool = await getTestPool();
+				await pool.query(EVENTS);
+				if (stays)
+					await pool.query(
+						`ALTER TABLE "${TARGET}".events ADD CONSTRAINT events_stays UNIQUE (kind, tenant)`,
+					);
+				await pool.query(
+					`CREATE TABLE "${TARGET}".notes (tenant integer, kind integer, FOREIGN KEY (tenant, kind) REFERENCES "${TARGET}".events_1_a (tenant, kind))`,
+				);
+				const { diff } = await compareEvents(
+					stays
+						? {
+								events: [{ name: 'events_stays', columns: ['kind', 'tenant'] }],
+							}
+						: {},
+				);
+				await pool.query(
+					`ALTER TABLE "${TARGET}".notes DROP CONSTRAINT notes_tenant_kind_fkey`,
+				);
+				const compared = await diff();
+				if (!stays) {
+					expect(() => generateMigrationSQL(compared)).toThrow(
+						/the new foreign key "notes"/,
+					);
+					return;
+				}
+				for (const statement of generateMigrationSQL(compared))
+					await pool.query(statement);
+				expect(await definitions()).toContain(
+					'events_stays | UNIQUE (kind, tenant)',
+				);
+				expect(await definitions()).toHaveLength(3);
+			},
+		);
+
+		it('adds a missing constraint of a snapshot to the parent alone', async () => {
+			const pool = await getTestPool();
+			await pool.query(EVENTS);
+			const { diff } = await compareEvents({}, true);
+			expect((await diff()).changes).toEqual([]);
+			await pool.query(
+				`ALTER TABLE "${TARGET}".events DROP CONSTRAINT events_pair`,
+			);
+			expect(generateMigrationSQL(await diff())).toEqual([
+				`ALTER TABLE "${TARGET}"."events" ADD CONSTRAINT "events_pair" UNIQUE ("tenant", "kind");`,
+			]);
+		});
+	});
+
+	it('keeps the constraints of a snapshot whose CHECK is compared too', async () => {
+		await createLive([
+			'CONSTRAINT employees_pair UNIQUE (area, code)',
+			"CONSTRAINT employees_note CHECK (note IN ('a', 'b'))",
+		]);
+		const adapter = await createPgsqlAdapterForSchema(TARGET);
+		const introspected = await adapter.introspect({ schema: TARGET });
+		const snapshot = createPgPhysicalModel({
+			mode: 'physical',
+			model: { ...introspected, extensions: [] },
+			schema: TARGET,
+		});
+		expect(
+			(
+				await comparePgDatabaseSchema(adapter, snapshot, {
+					ignoreUnmanagedExtensions: true,
+				})
+			).changes,
+		).toEqual([]);
+	});
+
+	it('compares a snapshot like the declarations it stands for', async () => {
 		await createLive(['CONSTRAINT employees_pair UNIQUE (area, code)']);
 		const adapter = await createPgsqlAdapterForSchema(TARGET);
 		const introspected = await adapter.introspect({ schema: TARGET });
@@ -1218,17 +1917,64 @@ describe('#1763 declared multi-column UNIQUE constraints against a database (rea
 		const kinds = (diff: ReturnType<typeof compareSchemata>) =>
 			diff.changes.map(({ kind }) => kind);
 		expect(kinds(compareSchemata(declared, snapshot))).toEqual([]);
-		expect(kinds(compareSchemata(declared, physical(declare([PAIR]))))).toEqual(
-			[],
-		);
+		expect(kinds(compareSchemata(declared, declared))).toEqual([]);
 		expect(kinds(compareSchemata(declared, missing))).toEqual([
 			'add_unique_constraint',
 		]);
-		// A snapshot declares nothing: as the desired side it asks for no constraint.
-		expect(snapshot.model.getTable('employees')?.uniqueConstraints).toBe(
-			undefined,
+		expect(kinds(compareSchemata(missing, snapshot))).toEqual([
+			'drop_unique_constraint',
+		]);
+		// As the desired side, a snapshot keeps its constraints, as generateDDL does.
+		expect(kinds(compareSchemata(snapshot, snapshot))).toEqual([]);
+		expect(kinds(compareSchemata(snapshot, missing))).toEqual([
+			'add_unique_constraint',
+		]);
+		const live = async () =>
+			(
+				await comparePgDatabaseSchema(adapter, snapshot, {
+					ignoreUnmanagedExtensions: true,
+				})
+			).changes.map(({ kind }) => kind);
+		expect(await live()).toEqual([]);
+		const pool = await getTestPool();
+		await pool.query(`ALTER TABLE ${TABLE} DROP CONSTRAINT employees_pair`);
+		expect(await live()).toEqual(['add_unique_constraint']);
+		await pool.query(`DROP TABLE ${TABLE}`);
+		expect(await live()).toEqual(['create_table', 'add_unique_constraint']);
+	});
+
+	it('prefers what a table declares to what the snapshot recorded', async () => {
+		await createLive(['CONSTRAINT employees_pair UNIQUE (area, code)']);
+		const adapter = await createPgsqlAdapterForSchema(TARGET);
+		const introspected = await adapter.introspect({ schema: TARGET });
+		const tables = new Map(
+			[...introspected.tables].map(([key, table]) => [
+				key,
+				{
+					...table,
+					uniqueConstraints: [{ ...PAIR, columns: ['code', 'area'] }],
+				},
+			]),
 		);
-		expect(kinds(compareSchemata(snapshot, missing))).toEqual([]);
+		const diff = await comparePgDatabaseSchema(
+			adapter,
+			createPgPhysicalModel({
+				mode: 'physical',
+				model: {
+					...introspected,
+					tables,
+					getTable: (name: string) => tables.get(name),
+					extensions: [],
+				} as typeof introspected,
+				schema: TARGET,
+			}),
+			{ ignoreUnmanagedExtensions: true },
+		);
+		expect(
+			diff.changes.map(({ kind, details }) => ({ kind, details })),
+		).toEqual([
+			mismatch('UNIQUE ("code", "area")', `that name on ${DECLARED}`),
+		]);
 	});
 
 	it('compares explicit empty and false options as absent ones', async () => {

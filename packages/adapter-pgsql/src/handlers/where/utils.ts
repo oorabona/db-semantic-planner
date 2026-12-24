@@ -7,11 +7,9 @@ import { isParamIntent, type ResolvedColumnOperand } from '@dbsp/types';
 import type { Node } from '@pgsql/types';
 import { nullConstNode } from '../../ast-helpers.js';
 import {
-	declaredRelationBindingFor,
 	type RelationBinding,
-	rangeTableBindingFor,
-	relationBinding,
-	relationBindingFor,
+	rangeBinding,
+	rangeFor,
 } from '../../binding-registry.js';
 import { normalizeParamIntent, unwrapParamIntent } from '../../param-intent.js';
 import { createParamRef, createTypeCastParamRef } from '../../param-ref.js';
@@ -22,12 +20,9 @@ import {
 import { queryLocal, type SqlIdentifier } from '../../sql-identifier.js';
 import type { CompilerContext, CompilerState } from '../types.js';
 import {
-	currentExpressionBinding,
-	expressionColumnIdentifier,
-	expressionColumnRef,
-	expressionQualifiedColumnRef,
 	expressionResolvedColumnRef,
 	isParamRef,
+	rangeColumnIdentifier,
 } from '../types.js';
 
 export { unwrapParamIntent } from '../../param-intent.js';
@@ -41,45 +36,6 @@ export function resolvedWhereColumnRef(
 	binding: RelationBinding,
 ): Node {
 	return expressionResolvedColumnRef(column, binding);
-}
-
-/** Resolve an addressed anchor binding without inventing an invisible range. */
-function anchorQualifiedBinding(
-	qualifier: string,
-	ctx: CompilerContext,
-): RelationBinding {
-	const binding =
-		relationBindingFor(ctx.scope, queryLocal(qualifier)) ??
-		declaredRelationBindingFor(ctx.scope, qualifier);
-	if (!binding)
-		throw new Error(
-			`start.where qualifier '${qualifier}' is not visible in the recursive anchor scope.`,
-		);
-	return binding;
-}
-
-/**
- * Build column reference from decision column, using current alias or root table.
- */
-export function buildColumnRef(column: string, ctx: CompilerContext): Node {
-	// Handle qualified names like 'alias.column' — split and use the explicit table qualifier.
-	// This is required when ref('alias.col') is used inside filter conditions (e.g. isNotNull).
-	// Without splitting, the full dotted string becomes a column name and the root table is
-	// prepended, producing "root"."alias.col" (3-part) instead of "alias"."col" (2-part).
-	if (column.includes('.')) {
-		const dotIndex = column.lastIndexOf('.');
-		const relation = column.substring(0, dotIndex);
-		const table = ctx.aliases?.get(relation) ?? relation;
-		const col = column.substring(dotIndex + 1);
-		if (ctx.position === 'recursive-anchor')
-			return expressionColumnRef(
-				col,
-				ctx,
-				anchorQualifiedBinding(relation, ctx),
-			);
-		return expressionQualifiedColumnRef(col, table, ctx);
-	}
-	return expressionColumnRef(column, ctx, currentExpressionBinding(ctx));
 }
 
 /**
@@ -134,18 +90,15 @@ export function resolveAddressedColumn(
 	operand: ResolvedColumnOperand,
 	ctx: CompilerContext,
 	correlationRelation?: string,
+	/** The operand's range, when an enclosing query already bound it. */
+	bound?: RelationBinding,
 ) {
 	const range = operand.range;
-	const source = rangeTableBindingFor(ctx.scope, queryLocal(range.table));
 	const binding =
-		relationBindingFor(ctx.scope, queryLocal(range.alias)) ??
-		(source && source.kind !== 'declared-table'
-			? { ...source, qualifier: queryLocal(range.alias) }
-			: relationBinding({
-					kind: 'declared-table',
-					logicalTable: range.table,
-					qualifier: queryLocal(range.alias),
-				}));
+		bound ??
+		rangeFor(ctx.scope, range.alias) ??
+		// A body inside a condition is not in the scope: it binds from its table.
+		rangeBinding(queryLocal(range.alias), range.table, ctx.scope);
 	if (correlationRelation !== undefined)
 		requireRelationTargetColumn(
 			resolveRelationTarget(queryLocal(range.table), ctx),
@@ -156,12 +109,7 @@ export function resolveAddressedColumn(
 	const identifier =
 		operand.column === '*'
 			? queryLocal('*')
-			: expressionColumnIdentifier(
-					operand.column,
-					binding,
-					ctx.declaredNames,
-					ctx.dbCasing,
-				);
+			: rangeColumnIdentifier(operand.column, binding, ctx);
 	return { binding, identifier };
 }
 
