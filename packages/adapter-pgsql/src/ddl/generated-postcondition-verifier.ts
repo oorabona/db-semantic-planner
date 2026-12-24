@@ -1777,6 +1777,13 @@ function columnDbTypesEqual(
 			? actual.type
 			: `${quoteTypeSchemaIdentifier(actual.typeSchema)}.${stripDbTypeSchema(actual.type)}`;
 	if (dbTypesEqual(catalogRendering, expected)) return true;
+	// A plan saved by an earlier release names a type of `public` without its
+	// schema; the catalog says that this is the type the column has.
+	if (
+		actual.typeSchema === 'public' &&
+		dbTypesEqual(stripDbTypeSchema(catalogRendering), expected)
+	)
+		return true;
 	// A legacy authored type has no structural schema identity in the v3 payload.
 	// Preserve its existing format_type comparison, including its search_path
 	// semantics, rather than guessing an identity that was never authored.

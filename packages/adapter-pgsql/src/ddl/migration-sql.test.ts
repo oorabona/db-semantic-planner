@@ -3470,6 +3470,108 @@ describe('ENUM types', () => {
 		]);
 	});
 
+	it('should name public from the metadata of enums and column types', () => {
+		const enumDef = {
+			name: 'status',
+			schema: 'public',
+			values: ['active', 'inactive'],
+		};
+		const change = (kind: SchemaChange['kind'], extra = {}): SchemaChange => ({
+			kind,
+			table: '',
+			destructive: kind === 'drop_enum',
+			details: kind,
+			meta: { enum: enumDef, ...extra },
+		});
+		const enums = makeDiff([
+			change('create_enum'),
+			change('alter_enum_add_value', { value: 'inactive', after: 'active' }),
+		]);
+		expect(generateMigrationSQL(enums)).toEqual([
+			`CREATE TYPE "public"."status" AS ENUM ('active', 'inactive');`,
+			`ALTER TYPE "public"."status" ADD VALUE IF NOT EXISTS 'inactive' AFTER 'active';`,
+		]);
+		const dropped = makeDiff([change('drop_enum')]);
+		expect(generateMigrationSQL(dropped)).toEqual([
+			'DROP TYPE "public"."status" CASCADE;',
+		]);
+		expect(
+			generateMigrationSQL(
+				makeDiff([change('drop_enum', { isValueRemoval: true })]),
+			),
+		).toEqual(['DROP TYPE IF EXISTS "public"."status" CASCADE;']);
+		expect(generateDownSQL(makeDiff([change('create_enum')]))).toEqual([
+			'DROP TYPE IF EXISTS "public"."status" CASCADE;',
+		]);
+		expect(generateDownSQL(dropped)).toEqual([
+			`CREATE TYPE "public"."status" AS ENUM ('active', 'inactive');`,
+		]);
+
+		const typed = (originalDbType: string, extra: Partial<ColumnIR> = {}) =>
+			makeCol({
+				name: 'state',
+				type: 'string',
+				originalDbType,
+				originalDbTypeSchema: 'public',
+				originalDbTypeSchemaScope: 'target',
+				...extra,
+			});
+		const options = { schemaName: 'public' };
+		const column = (
+			kind: SchemaChange['kind'],
+			meta: NonNullable<SchemaChange['meta']>,
+		) =>
+			makeDiff([
+				{
+					kind,
+					table: 'users',
+					column: 'state',
+					destructive: false,
+					details: kind,
+					meta,
+				},
+			]);
+		expect(
+			generateMigrationSQL(
+				column('create_table', {
+					table: makeTable('users', [typed('status')]),
+				}),
+				options,
+			),
+		).toEqual([
+			'CREATE TABLE "public"."users" (\n  "state" "public".status NOT NULL\n);',
+		]);
+		expect(
+			generateMigrationSQL(
+				column('add_column', { column: typed('status') }),
+				options,
+			),
+		).toEqual([
+			'ALTER TABLE "public"."users" ADD COLUMN "state" "public".status NOT NULL;',
+		]);
+		const retyped = column('alter_column_type', {
+			fromColumn: typed('status'),
+			column: typed('label'),
+		});
+		expect(generateMigrationSQL(retyped, options)).toEqual([
+			'ALTER TABLE "public"."users" ALTER COLUMN "state" TYPE "public".label;',
+		]);
+		expect(
+			generateMigrationSQL(
+				column('alter_column_collation', {
+					column: typed('label', { collation: 'C' }),
+					toCollation: 'C',
+				}),
+				options,
+			),
+		).toEqual([
+			'ALTER TABLE "public"."users" ALTER COLUMN "state" TYPE "public".label COLLATE "C";',
+		]);
+		expect(generateDownSQL(retyped, options)).toEqual([
+			'ALTER TABLE "public"."users" ALTER COLUMN "state" TYPE "public".status;',
+		]);
+	});
+
 	it('should escape single quotes in enum values', () => {
 		const diff = makeDiff([
 			{

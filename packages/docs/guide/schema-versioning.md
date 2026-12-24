@@ -37,8 +37,9 @@ target removed by an earlier cascade when the statement's other references
 still resolve. Forward identity removal reports an error when the addressed
 column has no identity.
 
-Generated DDL names the schema of every enum and custom column type it knows,
-`public` included, so the session's `search_path` does not choose the type:
+Generated DDL names the schema of every managed enum, and of every column type
+whose schema the model carries outside `pg_catalog`, `public` included. The
+session's `search_path` does not choose those types:
 
 ```sql
 CREATE TYPE "public"."shade" AS ENUM ('red', 'blue');
@@ -49,7 +50,8 @@ DROP TYPE "public"."shade" CASCADE;
 ```
 
 A type name authored without a schema (`dbType: 'shade'`) is written as authored,
-and PostgreSQL resolves it. The SQL carries no durable identity binding to the
+and PostgreSQL resolves it through the `search_path`, even when the model also
+declares an enum of that name. The SQL carries no durable identity binding to the
 original comparison. `CASCADE` can remove dependent objects outside the compared
 schema.
 

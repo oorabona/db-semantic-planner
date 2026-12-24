@@ -474,6 +474,40 @@ describe('compareSchemata', () => {
 			]);
 		});
 
+		it('names both schemas when homonymous types differ', () => {
+			const typedIn = (
+				originalDbTypeSchema: string,
+				originalDbTypeSchemaScope: 'absolute' | 'target',
+			) =>
+				makeModel([
+					makeTable({
+						name: 'users',
+						columns: [
+							makeCol({
+								name: 'c',
+								type: 'string',
+								originalDbType: 'status',
+								originalDbTypeSchema,
+								originalDbTypeSchemaScope,
+							}),
+						],
+					}),
+				]);
+
+			expect(
+				compareSchemata(
+					typedIn('public', 'target'),
+					typedIn('tenant_1', 'absolute'),
+				).changes.map(({ kind, details }) => ({ kind, details })),
+			).toEqual([
+				{
+					kind: 'alter_column_type',
+					details:
+						'Change type of "c" from "tenant_1".status to "public".status',
+				},
+			]);
+		});
+
 		it('detects quoted UDT case changes while accepting exact quoted matches', () => {
 			const cases = [
 				{ authored: '"Money"', introspected: '"money"' },
