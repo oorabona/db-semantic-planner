@@ -192,6 +192,65 @@ The planner uses these relations to auto-resolve `.include()` calls and choose o
 
 ---
 
+## Reading a schema from PostgreSQL
+
+`getSchemaFromDb()` builds the schema from the tables of an existing database, with their columns and foreign keys. Pass
+the result to `createOrm()`:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { createOrm, getSchemaFromDb } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const livePool = new Pool({ connectionString: process.env.DATABASE_URL });
+await livePool.query('CREATE SCHEMA hr');
+await livePool.query('CREATE TABLE hr.departments (id int PRIMARY KEY, name text)');
+await livePool.query('CREATE TABLE hr.employees (id int PRIMARY KEY, department_id int NOT NULL REFERENCES hr.departments)');
+await livePool.query('CREATE TABLE hr.audit_2025 (id int PRIMARY KEY)');
+await livePool.query('CREATE TABLE hr.audit_2026 (id int PRIMARY KEY)');
+
+try {
+  const liveAdapter = createPgAdapter(livePool);
+
+  // Every table of the PostgreSQL schema `hr`, except the audit tables
+  const liveDb = await getSchemaFromDb(liveAdapter, { schema: 'hr', exclude: ['audit_*'] });
+  expect([...liveDb.tableNames].sort()).toEqual(['departments', 'employees']);
+
+  const liveOrm = createOrm({ schema: liveDb, adapter: liveAdapter }).withSchema('hr');
+  await liveOrm.select('employees').include('department').all();
+
+  // Only the tables named here
+  const audits = await getSchemaFromDb(liveAdapter, { schema: 'hr', tables: ['audit_*'], exclude: ['*_2025'] });
+  expect([...audits.tableNames]).toEqual(['audit_2026']);
+} finally {
+  await livePool.query('DROP SCHEMA hr CASCADE');
+  await livePool.end();
+}
+```
+
+| Option | Effect |
+|--------|--------|
+| `schema` | The PostgreSQL schema to read. Defaults to the adapter's configured schema, then the current schema. |
+| `tables` | The tables to keep. Without it, or with an empty list, all of them. |
+| `exclude` | The tables to leave out, applied after `tables`. |
+
+`tables` and `exclude` take exact names and patterns:
+
+- `*` matches any sequence of characters: `audit_*`.
+- `?` matches one character, but only in a pattern that also contains `*`: `*_202?` matches `audit_2025`. Without a `*`,
+  the whole text is an exact name, so `audit_202?` matches no such table.
+- A name or pattern that matches nothing is not an error. When no table is kept, the schema is empty.
+
+A relation needs both of its tables: with `tables: ['employees']`, the relation to `departments` is absent. Table and
+column names are known only when the program runs, so TypeScript does not check them. To keep a typed schema in your
+code, write it with `schema()` or generate the file with `dbsp introspect`.
+
+The adapter's own `introspect()` returns the model without building a schema. There, the option to keep tables is named
+`include` instead of `tables`.
+
+---
+
 ## Type safety guarantees
 
 The schema you pass to `createOrm()` drives full TypeScript inference from schema definition to query result. Understanding how this inference works helps you avoid the subtle type loss patterns that defeat it.
