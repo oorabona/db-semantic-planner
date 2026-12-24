@@ -197,7 +197,11 @@ export class ExpressionRef {
 	 *          → count(DISTINCT id) FILTER (WHERE "active" = $1)  // in .columns()
 	 * @throws Error if called on any other expression kind
 	 */
-	filter(condition: WhereIntent): this {
+	filter(
+		condition: WhereIntent,
+	): this extends AliasedExprColumn<infer TAlias>
+		? AliasedExpressionRef<TAlias>
+		: ExpressionRef {
 		if (this.intent.kind !== 'customFn') {
 			throw new Error(
 				`filter() can only be used on function expressions created with fn(). Got kind: '${this.intent.kind}'`,
@@ -206,7 +210,7 @@ export class ExpressionRef {
 		return new ExpressionRef({
 			...this.intent,
 			filter: condition,
-		} as CustomFnExpressionIntent) as this;
+		} as CustomFnExpressionIntent) as never;
 	}
 }
 

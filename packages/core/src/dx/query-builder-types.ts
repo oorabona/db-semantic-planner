@@ -44,6 +44,7 @@ import type { ColumnRef } from './table-ref.js';
 import type {
 	AggregateOptions,
 	AliasedExprColumn,
+	CoalescedColumn,
 	ExpressionSpec,
 	IncludeOptionsWithRecursive,
 	OrderByRecord,
@@ -127,7 +128,8 @@ export interface QueryBuilder<
 	 *
 	 * `'*'`, an empty list or a name that is not a known column keeps every
 	 * column of the table. The keys of a list of unknown length, such as a
-	 * `string[]`, are optional. A second call replaces the first one.
+	 * `string[]`, are optional, and so are those of an entry or an alias chosen
+	 * among several. A second call replaces the first one.
 	 *
 	 * @param columns - Array of field names or expression specs
 	 * @returns A new QueryBuilder with the column selection applied
@@ -211,7 +213,7 @@ export interface QueryBuilder<
 		fields: readonly K[],
 		as: Alias,
 	): QueryBuilder<
-		TResult & { [P in Alias]: NonNullable<TSource['row'][K]> },
+		TResult & CoalescedColumn<TSource['row'], K, Alias>,
 		TInput,
 		TSource
 	>;

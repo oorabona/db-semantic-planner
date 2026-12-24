@@ -1,4 +1,4 @@
-import type { RowSource } from './types.js';
+import type { CoalescedColumn, RowSource } from './types.js';
 /* biome-ignore-all lint/style/noNonNullAssertion: Builder internals use non-null assertions on validated state */
 
 import type { Mutable } from '@dbsp/types/internal';
@@ -300,7 +300,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	coalesce<K extends keyof TResult & string, Alias extends string>(
 		fields: readonly K[],
 		as: Alias,
-	): QueryBuilder<TResult & { [P in Alias]: NonNullable<TResult[K]> }> {
+	): QueryBuilder<TResult & CoalescedColumn<TResult, K, Alias>> {
 		const builder = this.clone();
 
 		// Create CoalesceExpressionIntent
@@ -340,7 +340,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		// phantom TResult type parameter changes — invariant in QueryBuilder,
 		// hence the double cast.
 		return builder as unknown as QueryBuilder<
-			TResult & { [P in Alias]: NonNullable<TResult[K]> }
+			TResult & CoalescedColumn<TResult, K, Alias>
 		>;
 	}
 
