@@ -469,7 +469,7 @@ describe('M-1 regression: paginate() count wraps GROUP BY as subquery', () => {
 		).executeRaw = vi.fn(async (sql: string) => {
 			executeRawCallCount++;
 			countSql = sql;
-			return [{ _count: 3 }]; // 3 distinct groups
+			return [{ _count: '3' }]; // 3 distinct groups
 		});
 
 		const orm = createOrm({ adapter, schema: simpleSchema });
@@ -481,8 +481,10 @@ describe('M-1 regression: paginate() count wraps GROUP BY as subquery', () => {
 		// The count should be 3 (from the subquery-wrapped count), not the first group count
 		expect(result.pagination.total).toBe(3);
 		// The count SQL must wrap the base query as a subquery (not a plain GROUP BY count)
-		// Format: SELECT COUNT(*) AS "_count" FROM (base_sql) _count_subq
-		expect(countSql).toMatch(/^SELECT COUNT\(\*\) AS "_count" FROM \(/);
+		// Format: SELECT CAST(COUNT(*) AS text) AS "_count" FROM (base_sql) _count_subq
+		expect(countSql).toMatch(
+			/^SELECT CAST\(COUNT\(\*\) AS text\) AS "_count" FROM \(/,
+		);
 		expect(countSql).toMatch(/\) _count_subq$/);
 		expect(executeRawCallCount).toBe(1);
 	});

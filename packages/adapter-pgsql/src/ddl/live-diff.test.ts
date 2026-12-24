@@ -129,7 +129,7 @@ function makeTable(overrides: Partial<TableIR> & { name: string }): TableIR {
 
 function makeModel(
 	tables: readonly TableIR[],
-	extensions?: readonly string[],
+	extensions?: ModelIR['extensions'],
 ): ModelIR {
 	return new ModelIRImpl(
 		new Map(tables.map((table) => [table.name, table])),
@@ -256,6 +256,8 @@ class FakeLiveDiffClient {
 			return { rows: [{ schemas: ['public'] }], rowCount: 1 };
 		}
 
+		if (normalized.startsWith('SELECT pg_catalog.to_regclass($1) IS NOT NULL'))
+			return { rows: [{ present: false, readable: null }], rowCount: 1 };
 		if (normalized.startsWith('CREATE TEMP TABLE')) {
 			if (this.failCanonicalization) {
 				throw Object.assign(
@@ -1319,7 +1321,7 @@ describe('comparePgDatabaseSchema', () => {
 					],
 				}),
 			],
-			['pgcrypto'],
+			[{ name: 'pgcrypto', schema: 'public' }],
 		);
 		const dbModel = makeModel([makeTable({ name: 'jobs' })]);
 		const missingExtensionFunction = Object.assign(

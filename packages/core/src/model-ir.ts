@@ -16,6 +16,7 @@ export type {
 	ColumnJsReadType,
 	ColumnType,
 	EnumIR,
+	ExtensionIR,
 	ForeignKeyIR,
 	IncludeStrategy,
 	IndexIR,

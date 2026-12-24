@@ -128,7 +128,7 @@ type UserName = InferColumnValue<typeof db.tables.users.name>; // string
 
 A default `bigint` read is a JavaScript `bigint`, so `JSON.stringify` throws for a row containing it. Declare `js: 'string'` for serializable exact text, or `js: 'number'` when every value fits in JavaScript's safe integer range. An exact decimal declaration reads a string, including PostgreSQL's stored scale and special spellings. `js: 'string'` makes that choice explicit. `js: 'number'` rejects an inexact value, such as `0.1`, instead of rounding it. A returned decimal string can be passed directly to a numeric write or filter; numeric inputs remain accepted.
 
-For floating storage, declare `{ type: 'decimal', dbType: 'real' }` or `dbType: 'double precision'` to keep ordinary `number` reads. Explicit `js` modes are unavailable for floating storage. A widened `dbType` whose exact or floating storage is unknown has a `string | number` read type. On a binary-configured PostgreSQL client, a compiled query with a scalar result position requiring a bigint or exact decimal conversion requests text results for the whole statement; other positions use their text parsers. Values protected inside SQL-built JSON use text casts within that JSON and do not by themselves change the transport format of the whole statement. Raw queries keep the client's configured format.
+For floating storage, declare `{ type: 'decimal', dbType: 'real' }` or `dbType: 'double precision'` to keep ordinary `number` reads. Explicit `js` modes are unavailable for floating storage. A widened `dbType` whose exact or floating storage is unknown has a `string | number` read type. An expression, an aggregate or a column the schema does not declare is read by the type PostgreSQL returns, with the same defaults: see [The type of an aggregate in JavaScript](../guide/queries#the-type-of-an-aggregate-in-javascript). How a connection's own parsers take part is described in [Result formats and type parsers](../guide/production#result-formats-and-type-parsers).
 
 ### Without a Database (Compile-Only)
 
@@ -1237,6 +1237,7 @@ SELECT EXISTS(SELECT 1 FROM users WHERE users.active = $1) AS "exists"
 - Strips `include` (related data not needed)
 - Preserves `where`, `groupBy`, `having`, `offset`
 - Sets internal `limit: 1` for optimization
+- Throws when the connection's boolean parser returns a value that is not a boolean, instead of answering `false`
 
 **Debugging:** Use `existsDump()` to inspect the generated intent without executing:
 

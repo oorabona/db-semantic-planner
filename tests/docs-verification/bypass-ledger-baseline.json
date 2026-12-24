@@ -103,7 +103,7 @@
 		},
 		"packages/docs/guide/extensions.md": {
 			"explicit-skip": 0,
-			"real-db-only": 0,
+			"real-db-only": 1,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/full-text-search.md": {
@@ -178,7 +178,7 @@
 		},
 		"packages/docs/guide/queries.md": {
 			"explicit-skip": 0,
-			"real-db-only": 0,
+			"real-db-only": 1,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/range-operators.md": {

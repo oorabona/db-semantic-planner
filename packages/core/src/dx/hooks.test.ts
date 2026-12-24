@@ -4572,6 +4572,16 @@ describe('onError stages', () => {
 		]);
 	});
 
+	it('reports an exists() answer that is not a boolean', async () => {
+		const { exists, errors } = setup({ rows: [{ exists: 't' }] });
+		await expect(exists()).rejects.toThrow(
+			'the database returned a boolean and the driver gave a value of type string,',
+		);
+		expect(errors.map(stage)).toStrictEqual([
+			{ phase: 'execute', sql: SELECT },
+		]);
+	});
+
 	it('gives the boolean of exists() to the after hooks and returns theirs', async () => {
 		const seen: unknown[] = [];
 		const { exists } = setup({

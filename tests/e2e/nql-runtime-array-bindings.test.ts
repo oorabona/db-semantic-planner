@@ -1600,7 +1600,7 @@ saved | where scalar is null | select id`.all(),
 		{ format: 'text', binary: false },
 		{ format: 'binary', binary: true },
 	])(
-		'replays a JSON null that a configured $format decoder gives as null or undefined (#1633)',
+		'replays a JSON null that a configured decoder gives as null or undefined on a $format pool (#1633)',
 		async ({ format, binary }) => {
 			const selected = vi.fn();
 			const options: NonNullable<ConstructorParameters<typeof Pool>[0]> & {
@@ -1615,14 +1615,11 @@ saved | where scalar is null | select id`.all(),
 						const text = Number(oid) === 25;
 						if (
 							(!jsonb && !text && Number(oid) !== 114) ||
-							requested !== format
+							requested !== 'text'
 						)
 							return types.getTypeParser(oid, requested);
 						selected(Number(oid));
-						return (wire: Buffer | string) => {
-							const cell = binary
-								? Buffer.from(wire as string).toString('utf8', jsonb ? 1 : 0)
-								: String(wire);
+						return (cell: string) => {
 							if (text) return cell === 'null' ? null : cell;
 							const value = JSON.parse(cell);
 							if (value === null) {
@@ -1870,7 +1867,6 @@ insert into copied from saved | select id`,
 				[
 					`SELECT source.id, source.tags FROM ${scope}.source ORDER BY source.id ASC`,
 					[],
-					expect.any(Function),
 				],
 			]);
 			expect(sent.mock.calls[0]?.[0]).not.toBeInstanceOf(Query);
@@ -2059,11 +2055,9 @@ insert into distinct_copy from saved | select amounts`.all();
 		}
 	});
 
-	it('preserves a binary array result through its private text cell', async () => {
+	it('reads an array of a binary pool with its text parser and keeps its private text cell', async () => {
 		const selected = vi.fn();
-		const parser = vi.fn((value: Buffer | string) => [
-			Buffer.from(value).subarray(24).toString('utf8'),
-		]);
+		const parser = vi.fn((_value: string) => ['abc']);
 		const options: NonNullable<ConstructorParameters<typeof Pool>[0]> & {
 			binary: boolean;
 		} = {
@@ -2072,7 +2066,7 @@ insert into distinct_copy from saved | select amounts`.all();
 			binary: true,
 			types: {
 				getTypeParser(oid, format) {
-					if (Number(oid) === 1009 && format === 'binary') {
+					if (Number(oid) === 1009 && format === 'text') {
 						selected();
 						return parser;
 					}
@@ -2123,11 +2117,10 @@ insert into copied from saved | select id`.all();
 				true,
 			);
 			expect(selected).toHaveBeenCalledTimes(2);
-			const binaryCell = Buffer.from(
-				'000000010000000000000019000000010000000000000003616263',
-				'hex',
-			);
-			expect(parser.mock.calls).toStrictEqual([[binaryCell], [binaryCell]]);
+			expect(parser.mock.calls).toStrictEqual([
+				['[0:0]={abc}'],
+				['[0:0]={abc}'],
+			]);
 			expect(
 				(
 					await pool.query(
