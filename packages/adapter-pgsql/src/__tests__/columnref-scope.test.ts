@@ -759,7 +759,7 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 				{
 					some: 'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.post_id AND comments_exists_1.body = $1))',
 					every:
-						'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.post_id AND NOT (comments_exists_1.body = $1))))',
+						'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.post_id AND (NOT (comments_exists_1.body = $1) OR NOT (comments_exists_1.body IS DISTINCT FROM NULL)))))',
 					none: 'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.post_id AND comments_exists_1.body = $1)))',
 				}[mode],
 			);
@@ -1246,7 +1246,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 					.where(
 						every(users.writings, () => eq(users.writings.published, true)),
 					),
-			'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND NOT (posts_exists_0.published = $1)))',
+			'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND (NOT (posts_exists_0.published = $1) OR NOT (posts_exists_0.published IS DISTINCT FROM NULL))))',
 			[true],
 		);
 	});
@@ -3302,7 +3302,7 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 		[
 			'A4: every() negates the condition',
 			() => all(every(e.allReports, (r: Any) => eq(r.name, 'x'))),
-			'SELECT employees.* FROM employees WHERE NOT (EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS DISTINCT FROM NULL AND NOT (employees_exists_0.name = $1) UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS DISTINCT FROM NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id))',
+			'SELECT employees.* FROM employees WHERE NOT (EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS DISTINCT FROM NULL AND (NOT (employees_exists_0.name = $1) OR NOT (employees_exists_0.name IS DISTINCT FROM NULL)) UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS DISTINCT FROM NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id))',
 			['x'],
 			['recursive-set'],
 		],
