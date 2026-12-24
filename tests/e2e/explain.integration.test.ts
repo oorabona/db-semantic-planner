@@ -290,6 +290,21 @@ describe('explain() on the builders', () => {
 		return rows[0].n as number;
 	};
 
+	/** The last statement a read gives the driver, without an EXPLAIN prefix. */
+	const submitted = async (read: () => Promise<unknown>) => {
+		const query = vi.spyOn(pg.Client.prototype, 'query');
+		try {
+			await read();
+			const calls = query.mock.calls as unknown as [
+				{ text: string; values: unknown[] },
+			][];
+			const [{ text, values }] = calls.at(-1) ?? [{ text: '', values: [] }];
+			return { text: text.replace(/^EXPLAIN \([^)]*\) /, ''), values };
+		} finally {
+			query.mockRestore();
+		}
+	};
+
 	beforeAll(async () => {
 		const pool = await getTestPool();
 		await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE;
@@ -327,6 +342,9 @@ describe('explain() on the builders', () => {
 		expect(direct.rows.length).toBeGreaterThan(1);
 		expect(plan).toBe(expected);
 		await expect(read.explain({ format: 'text' })).resolves.toBe(expected);
+		const sent = await submitted(() => read.explain());
+		expect(sent).toEqual(await submitted(() => read.all()));
+		expect(sent.values).toEqual(['Ada']);
 	});
 
 	it.each([
@@ -387,6 +405,7 @@ describe('explain() on the builders', () => {
 		await orm.select('counted').explain();
 		await orm.select('counted').explain({ format: 'json' });
 		await orm.transaction((tx) => tx.select('counted').explain());
+		await orm.select('counted').explain({ analyze: false });
 		// JavaScript callers can pass any truthy value.
 		await orm.select('counted').explain({ analyze: 'false' as never });
 		expect(await callsMade()).toBe(start);
@@ -430,6 +449,73 @@ describe('explain() on the builders', () => {
 		await expect(
 			read.explain({ analyze: true, format: 'json' }),
 		).resolves.toMatchObject([{ Plan: { 'Actual Rows': 1 } }]);
+		const sent = await submitted(() => read.all());
+		expect(sent.values).toEqual([['x', null]]);
+		await expect(submitted(() => read.explain())).resolves.toEqual(sent);
+	});
+
+	it('explains on a client of the application, with its prepared statements', async () => {
+		const wrap = (value: string) => ({ wrapped: value });
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			types: {
+				getTypeParser: ((oid: number, format?: 'text') =>
+					oid === 25 || oid === 114
+						? wrap
+						: pg.types.getTypeParser(
+								oid,
+								format,
+							)) as typeof pg.types.getTypeParser,
+			},
+		});
+		const client = await pool.connect();
+		try {
+			await client.query(`CREATE TEMP TABLE employees (id int, name text, tags text[]);
+				INSERT INTO employees VALUES (1, 'Ada', '{}');
+				SET plan_cache_mode = force_generic_plan`);
+			const orm = createOrm({
+				schema: staff,
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					preparedStatements: true,
+				}),
+			});
+			const read = orm
+				.select('employees')
+				.columns(['name'])
+				.where(eq('name', 'Ada'));
+			const rows = [{ name: { wrapped: 'Ada' } }];
+
+			// A statement is prepared from its second use.
+			await read.all();
+			await expect(read.all()).resolves.toEqual(rows);
+			const prepared = await client.query(
+				'SELECT generic_plans::int AS n FROM pg_prepared_statements',
+			);
+			expect(prepared.rows).toEqual([{ n: 1 }]);
+			// A generic plan would show $1.
+			await expect(read.explain()).resolves.toContain("(name = 'Ada'::text)");
+			await expect(read.explain({ format: 'json' })).resolves.toMatchObject([
+				{ Plan: { 'Relation Name': 'employees' } },
+			]);
+			await expect(read.all()).resolves.toEqual(rows);
+		} finally {
+			client.release(true);
+			await pool.end();
+		}
+	});
+
+	it('refuses an unknown format given to the adapter itself', async () => {
+		const adapter = await getTestAdapter();
+		const start = await callsMade();
+		const query = {
+			sql: `SELECT n FROM ${SCHEMA}.counted`,
+			parameters: [],
+		} as unknown as CompiledQuery;
+		await expect(
+			adapter.explain?.(query, { analyze: true, format: 'yaml' as never }),
+		).rejects.toThrow('the format is unknown');
+		expect(await callsMade()).toBe(start);
 	});
 
 	it('keeps the check all() makes on the cells of an array', async () => {
@@ -555,7 +641,7 @@ found | select id`,
 							await pool.query(
 								`SELECT count(*)::int AS n FROM pg_stat_activity
 								WHERE state = 'active' AND pid = $1
-								AND query LIKE 'EXPLAIN (ANALYZE%${SCHEMA}.slow%'`,
+								AND query LIKE 'EXPLAIN %${SCHEMA}.slow%'`,
 								[backend],
 							)
 						).rows[0].n,

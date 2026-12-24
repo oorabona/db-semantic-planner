@@ -6215,11 +6215,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		options?: ExplainReadOptions,
 	): Promise<unknown> {
 		this.requireConnection('explain');
+		const { analyze, format = 'text' } = options ?? {};
+		if (format !== 'text' && format !== 'json')
+			throw new Error("explain: the format is unknown. Pass 'text' or 'json'.");
 		const guardedQuery = guardCompiledQuery(query, 'execute');
 		const sites = statementProjectionFor(guardedQuery)?.arrayInput;
 		const parameters = parametersForExecution(guardedQuery, sites);
-		const json = options?.format === 'json';
-		const prefix = `EXPLAIN (ANALYZE ${options?.analyze === true}, FORMAT ${json ? 'JSON' : 'TEXT'}) `;
+		const json = format === 'json';
+		const prefix = `EXPLAIN (ANALYZE ${analyze === true}, FORMAT ${json ? 'JSON' : 'TEXT'}) `;
 		const arrayInput = arrayInputCheck(sites, parameters, prefix.length);
 		const { rows } = await this.executeQueryProtectingOpenTransaction<string[]>(
 			prefix + guardedQuery.sql,

@@ -3330,6 +3330,14 @@ describe('Statement read hooks', () => {
 				})),
 			),
 		).rejects.toThrow('beforeQuery cannot replace intent on a fixed');
+		await expect(
+			read(
+				createHookManager().beforeQuery((ctx) => ({
+					...ctx,
+					...(ctx.statement && { statement: { ...ctx.statement } }),
+				})),
+			),
+		).rejects.toThrow('beforeQuery cannot replace statement on a fixed');
 		expect(log).toEqual([]);
 
 		await expect(read(recording(log))).resolves.toBe('the plan');
@@ -3430,11 +3438,17 @@ describe('Statement read hooks', () => {
 				},
 			}) as unknown as Adapter;
 
+		/** Also records onError, which a refusal does not call. */
+		const watching = (log: string[]) =>
+			recording(log).onError(() => {
+				log.push('onError');
+			});
+
 		it.each(kinds)('names the missing capability (%s)', async (kind) => {
 			const log: string[] = [];
 			const orm = ormOf(
 				transactional(statementAdapter('A', log), log),
-				recording(log),
+				watching(log),
 			);
 			const refusal = reads(orm)[kind].explain();
 			await expect(refusal).rejects.toBeInstanceOf(ExecutionError);
@@ -3455,7 +3469,7 @@ describe('Statement read hooks', () => {
 			});
 			const orm = ormOf(
 				transactional(adapter as unknown as Adapter, log),
-				recording(log),
+				watching(log),
 			);
 			await expect(reads(orm)[kind].explain()).rejects.toThrow(
 				'it only compiles',
@@ -3478,7 +3492,7 @@ describe('Statement read hooks', () => {
 
 		it('refuses a null format', async () => {
 			const log: string[] = [];
-			const orm = ormOf(explaining(log), recording(log));
+			const orm = ormOf(transactional(explaining(log), log), watching(log));
 			await expect(
 				orm.select('users').explain(JSON.parse('{"format":null}')),
 			).rejects.toThrow('the format is unknown');
@@ -3487,7 +3501,7 @@ describe('Statement read hooks', () => {
 
 		it.each(kinds)('refuses an unknown format (%s)', async (kind) => {
 			const log: string[] = [];
-			const orm = ormOf(transactional(explaining(log), log), recording(log));
+			const orm = ormOf(transactional(explaining(log), log), watching(log));
 			await expect(
 				reads(orm)[kind].explain({ format: 'yaml' as never }),
 			).rejects.toThrow('the format is unknown');

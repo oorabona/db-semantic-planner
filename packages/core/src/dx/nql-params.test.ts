@@ -20,6 +20,7 @@ import { eq } from './filters.js';
 import {
 	createHookManager,
 	type ErrorHookContext,
+	getHookStore,
 	type MutationHookContext,
 	type QueryHookContext,
 } from './hooks.js';
@@ -1320,6 +1321,7 @@ with active_users as (users | select id, name) active_users | select id, name`.a
 			orm.nql`users | select id, name | bind found
 found | select id`,
 			orm.nql`with found as (users | select id, name) found | select id`,
+			orm.nql`users | select id | union (users | select id)`,
 		])
 			await expect(fixed.explain()).rejects.toThrow(
 				'beforeQuery cannot replace intent on a fixed',
@@ -1329,8 +1331,16 @@ found | select id`,
 
 	it('explain() refuses an NQL tag without an adapter', async () => {
 		const db = createParamTestSchema();
-		const nql = createNqlTag(db.definition, db.model);
+		const hook = vi.fn();
+		const nql = createNqlTag(
+			db.definition,
+			db.model,
+			undefined,
+			undefined,
+			getHookStore(createHookManager().beforeQuery(hook).onError(hook)),
+		);
 		await expect(nql`users | select id`.explain()).rejects.toThrow(/adapter/);
+		expect(hook).not.toHaveBeenCalled();
 	});
 
 	it('explain() refuses a program that writes before anything is sent', async () => {
@@ -1341,14 +1351,23 @@ found | select id`,
 		const transaction = vi.fn();
 		const beforeQuery = vi.fn();
 		const beforeMutation = vi.fn();
-		Object.assign(adapter, { execute, explain, transaction });
+		const onError = vi.fn();
+		Object.assign(adapter, {
+			execute,
+			explain,
+			transaction,
+		});
+		Object.defineProperty(adapter, 'capabilities', {
+			value: { ...adapter.capabilities, supportsTransactions: true },
+		});
 		markExecutionAvailable(adapter);
 		const orm = createOrm({
 			schema: db,
 			adapter,
 			hooks: createHookManager()
 				.beforeQuery(beforeQuery)
-				.beforeMutation(beforeMutation),
+				.beforeMutation(beforeMutation)
+				.onError(onError),
 		});
 		const programs = [
 			orm.nql`insert into archivedUsers set name = ${'Ada'}`,
@@ -1373,6 +1392,7 @@ insert into archivedUsers from source | select id, name`,
 			transaction,
 			beforeQuery,
 			beforeMutation,
+			onError,
 		])
 			expect(call).not.toHaveBeenCalled();
 	});
