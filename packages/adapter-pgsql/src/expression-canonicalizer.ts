@@ -1323,7 +1323,11 @@ async function canonicalizeIndexPredicates(
 					reason: rejection.reason,
 				};
 				outcomes.push(outcome);
-				reportIndexPredicateCanonicalizationFailure(outcome, options);
+				reportIndexPredicateCanonicalizationFailure(
+					outcome,
+					options,
+					rejection,
+				);
 			}
 		}
 		return { desired, database, indexPredicateOutcomes: outcomes };
@@ -2703,7 +2707,9 @@ function createCheckCanonicalizationNameScope(): CheckCanonicalizationNameScope 
 
 /** Name one object for a reader who only gets the text of a warning. */
 function namedOnTable(kind: string, name: string, table: string): string {
-	return `${kind} "${escapeDiagnosticText(name)}" on table "${escapeDiagnosticText(table)}"`;
+	const quoted = (text: string) =>
+		`"${escapeDiagnosticText(text).replaceAll('"', '""')}"`;
+	return `${kind} ${quoted(name)} on table ${quoted(table)}`;
 }
 
 function reportCanonicalizationFailure(
@@ -2812,15 +2818,26 @@ function reportIndexPredicateCanonicalizationFailure(
 		{ readonly status: 'unavailable' | 'rejected' }
 	>,
 	options: CanonicalizeExpressionSurfacesOptions | undefined,
+	/** The refused predicate that left this one unread. */
+	refusedFirst?: { readonly index: string; readonly table: string },
 ): void {
 	const refused = options?.requireCanonicalization === true;
+	const predicate = namedOnTable(
+		'the predicate of index',
+		outcome.index,
+		outcome.table,
+	);
 	const message =
-		`Could not canonicalize ${namedOnTable('the predicate of index', outcome.index, outcome.table)} with PostgreSQL; ` +
+		(refusedFirst === undefined
+			? `Could not canonicalize ${predicate} with PostgreSQL; `
+			: `Did not canonicalize ${predicate} because PostgreSQL refused ${namedOnTable('the predicate of index', refusedFirst.index, refusedFirst.table)}; `) +
 		(outcome.status === 'rejected'
 			? 'the live migration is refused. '
 			: refused
 				? 'strict canonicalization refused raw comparison. '
-				: 'the live comparison restarts from both raw models. ') +
+				: outcome.unavailableCause === 'expression-keyed'
+					? 'falling back to raw comparison for this predicate. '
+					: 'the live comparison restarts from both raw models. ') +
 		`Reason: ${errorMessage(outcome.reason)}`;
 	const warning: IndexPredicateCanonicalizationWarning = {
 		table: outcome.table,

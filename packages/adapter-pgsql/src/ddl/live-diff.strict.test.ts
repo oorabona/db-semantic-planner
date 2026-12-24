@@ -775,9 +775,7 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 			'alter_column_default',
 		]);
 		expect(onWarning).toHaveBeenCalledWith(
-			expect.stringContaining(
-				'Could not canonicalize the default of column "state" on table "users"',
-			),
+			'Could not canonicalize the default of column "state" on table "users" with PostgreSQL; falling back to verbatim raw comparison. Reason: permission denied to create temporary tables in database "dbsp_test"',
 		);
 	});
 
