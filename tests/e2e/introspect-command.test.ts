@@ -366,14 +366,14 @@ void dbSchema.tables.parents.child;
 		expect(() => orm.select('pair').include('parent').plan()).toThrow(
 			expect.objectContaining({
 				name: 'RelationNotFoundError',
-				available: expect.arrayContaining(['key_ref', 'key_ref2']),
+				available: ['pair_by_code', 'pair_by_id'],
 			}),
 		);
-		expect(await orm.select('pair').include('key_ref').execute()).toEqual([
-			{ id: 1, key: 1, key_ref: { id: 2, code: 1 } },
+		expect(await orm.select('pair').include('pair_by_code').execute()).toEqual([
+			{ id: 1, key: 1, pair_by_code: { id: 2, code: 1 } },
 		]);
-		expect(await orm.select('pair').include('key_ref2').execute()).toEqual([
-			{ id: 1, key: 1, key_ref2: { id: 1, code: 2 } },
+		expect(await orm.select('pair').include('pair_by_id').execute()).toEqual([
+			{ id: 1, key: 1, pair_by_id: { id: 1, code: 2 } },
 		]);
 	});
 
@@ -447,7 +447,7 @@ void dbSchema.tables.parents.child;
 		]);
 	});
 
-	it('preserves hierarchy names when a second FK would claim the children alias', async () => {
+	it('gives the children name to neither of two foreign keys that could take it (#1898)', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();
 		await pool.query(`
@@ -467,16 +467,16 @@ void dbSchema.tables.parents.child;
 			await orm
 				.select('nodes')
 				.where(eq('id', 1))
-				.include('children')
-				.include('children_ref')
+				.include('children_nodes')
+				.include('children_owner')
 				.execute(),
 		).toEqual([
 			{
 				id: 1,
 				parent_id: null,
 				children_id: 7,
-				children: [{ id: 2, parent_id: 1, children_id: null }],
-				children_ref: { id: 7 },
+				children_nodes: [{ id: 2, parent_id: 1, children_id: null }],
+				children_owner: { id: 7 },
 			},
 		]);
 	});
@@ -562,7 +562,7 @@ void dbSchema.tables.parents.child;
 		},
 	);
 
-	it('keeps an existing FK alias when repairing a dotted alias (#1695)', async () => {
+	it('gives a name to neither of two foreign keys when one repairs a dotted alias to it (#1898)', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();
 		await pool.query(`
@@ -576,23 +576,26 @@ void dbSchema.tables.parents.child;
 		`);
 		const { model, output } = await exportCatalog(source);
 		const { dbSchema } = await import(pathToFileURL(output).href);
-		expect(model.getRelation('posts.part_owner')).toMatchObject({
-			foreignKey: 'part_owner_id',
-			target: 'suppliers',
-		});
-		expect(dbSchema.tables.posts.part_owner[RELATION_META]).toEqual({
-			target: 'suppliers',
-			type: 'belongsTo',
-		});
-		const repaired = model
-			.getRelationsFrom('posts')
-			.find(({ foreignKey }) => foreignKey === 'part.owner_id');
-		if (!repaired) throw new Error('Expected the repaired client relation');
-		expect(repaired.name).not.toContain('.');
-		expect(dbSchema.tables.posts[repaired.name][RELATION_META]).toEqual({
-			target: 'clients',
-			type: 'belongsTo',
-		});
+		expect(
+			model
+				.getRelationsFrom('posts')
+				.map(({ name, foreignKey, target }) => ({ name, foreignKey, target })),
+		).toEqual([
+			{
+				name: 'part_owner_clients',
+				foreignKey: 'part.owner_id',
+				target: 'clients',
+			},
+			{
+				name: 'part_owner_suppliers',
+				foreignKey: 'part_owner_id',
+				target: 'suppliers',
+			},
+		]);
+		for (const target of ['clients', 'suppliers'])
+			expect(
+				dbSchema.tables.posts[`part_owner_${target}`][RELATION_META],
+			).toEqual({ target, type: 'belongsTo' });
 	});
 
 	it('keeps a valid hierarchy role when reserving a table shortcut (#1695)', async () => {
@@ -720,7 +723,7 @@ void dbSchema.tables.parents.child;
 		});
 	});
 
-	it('reserves the derived inverse of an alias-less composite self-reference', async () => {
+	it('names a composite self-reference beside foreign keys that could take its names (#1898)', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();
 		await pool.query(`
@@ -739,31 +742,24 @@ void dbSchema.tables.parents.child;
 		`);
 		const { model, output } = await exportCatalog(source);
 		const { dbSchema } = await import(pathToFileURL(output).href);
-		expect(model.getRelation('nodes.nodes')).toMatchObject({
-			foreignKey: ['parent_id', 'parent_region'],
-			target: 'nodes',
-			type: 'hasMany',
-		});
-		expect(dbSchema.tables.nodes.nodes[RELATION_META]).toEqual({
-			target: 'nodes',
-			type: 'hasMany',
-		});
-		expect(model.getRelation('nodes.parent')).toMatchObject({
-			foreignKey: ['parent_id', 'parent_region'],
-			target: 'nodes',
-			type: 'belongsTo',
-		});
-		for (const column of ['nodes_id', 'parentId']) {
-			const owner = model
+		const names = Object.fromEntries(
+			model
 				.getRelationsFrom('nodes')
-				.find(({ foreignKey }) => foreignKey === column);
-			if (!owner) throw new Error(`Expected the exported FK on ${column}`);
-			expect(owner).toMatchObject({ target: 'owners', type: 'belongsTo' });
-			expect(dbSchema.tables.nodes[owner.name][RELATION_META]).toEqual({
-				target: 'owners',
-				type: 'belongsTo',
-			});
-		}
+				.map(({ name, type, foreignKey }) => [
+					name,
+					`${type} ${[foreignKey].flat().join(',')}`,
+				]),
+		);
+		expect(names).toEqual({
+			nodes_owners: 'belongsTo nodes_id',
+			parent_owners: 'belongsTo parentId',
+			parent_parent_region: 'belongsTo parent_id,parent_region',
+			parent_parent_region_nodes_ref: 'hasMany parent_id,parent_region',
+		});
+		for (const name of Object.keys(names))
+			expect(dbSchema.tables.nodes[name][RELATION_META].type).toBe(
+				names[name]?.split(' ')[0],
+			);
 	});
 
 	it('preserves the historical composite navigation alongside an unnamed singleton', async () => {
@@ -814,6 +810,138 @@ void dbSchema.tables.parents.child;
 				parent: { id: 1, tenant_id: 7, label: 'tenant' },
 			},
 		]);
+	});
+
+	describe('relation names after another foreign key is added (#1898)', () => {
+		const names = async (source: string) => {
+			const { model } = await exportCatalog(source);
+			return Object.fromEntries(
+				[...model.relations.values()].map(
+					({ name, source: table, type, foreignKey }) => [
+						`${table}.${name}`,
+						`${type} ${[foreignKey].flat().join(',')}`,
+					],
+				),
+			);
+		};
+
+		it.each([
+			{
+				title: 'a composite key with the same first column',
+				tables: `
+					CREATE TABLE $S.members (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
+					CREATE TABLE $S.orders (id integer PRIMARY KEY, tenant_id integer, buyer_id integer, seller_id integer,
+						CONSTRAINT z_buyer FOREIGN KEY (tenant_id, buyer_id) REFERENCES $S.members)`,
+				added: `ALTER TABLE $S.orders ADD CONSTRAINT a_seller FOREIGN KEY (tenant_id, seller_id) REFERENCES $S.members`,
+				before: {
+					'orders.tenant': 'belongsTo tenant_id,buyer_id',
+					'members.tenant_orders': 'hasMany tenant_id,buyer_id',
+				},
+				after: {
+					'orders.tenant_buyer': 'belongsTo tenant_id,buyer_id',
+					'members.tenant_buyer_orders': 'hasMany tenant_id,buyer_id',
+					'orders.tenant_seller': 'belongsTo tenant_id,seller_id',
+					'members.tenant_seller_orders': 'hasMany tenant_id,seller_id',
+				},
+			},
+			{
+				title: 'a key on the same column',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY, code integer UNIQUE);
+					CREATE TABLE $S.things (id integer PRIMARY KEY, owner_id integer,
+						CONSTRAINT z_id FOREIGN KEY (owner_id) REFERENCES $S.owners (id))`,
+				added: `ALTER TABLE $S.things ADD CONSTRAINT a_code FOREIGN KEY (owner_id) REFERENCES $S.owners (code)`,
+				before: {
+					'things.owner': 'belongsTo owner_id',
+					'owners.owner_things': 'hasMany owner_id',
+				},
+				after: {
+					'things.z_id': 'belongsTo owner_id',
+					'owners.z_id_things': 'hasMany owner_id',
+					'things.a_code': 'belongsTo owner_id',
+					'owners.a_code_things': 'hasMany owner_id',
+				},
+			},
+			{
+				title: 'a key whose column has the name that avoids a column',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.things (id integer PRIMARY KEY, owner integer CONSTRAINT z_owner REFERENCES $S.owners, owner_ref_id integer)`,
+				added: `ALTER TABLE $S.things ADD CONSTRAINT a_ref FOREIGN KEY (owner_ref_id) REFERENCES $S.owners`,
+				before: {
+					'things.owner_ref': 'belongsTo owner',
+					'owners.owner_things': 'hasMany owner',
+				},
+				after: {
+					'things.owner_owners': 'belongsTo owner',
+					'owners.owner_things': 'hasMany owner',
+					'things.owner_ref_ref': 'belongsTo owner_ref_id',
+					'owners.owner_ref_things': 'hasMany owner_ref_id',
+				},
+			},
+			{
+				title: 'a key of the table to itself',
+				tables: `
+					CREATE TABLE $S.regions (parent_id integer, area integer, PRIMARY KEY (parent_id, area));
+					CREATE TABLE $S.nodes (id integer PRIMARY KEY, parent_id integer, area integer,
+						CONSTRAINT a_region FOREIGN KEY (parent_id, area) REFERENCES $S.regions)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT z_self FOREIGN KEY (parent_id) REFERENCES $S.nodes`,
+				before: {
+					'nodes.parent': 'belongsTo parent_id,area',
+					'regions.parent_nodes': 'hasMany parent_id,area',
+				},
+				after: {
+					'nodes.parent_area': 'belongsTo parent_id,area',
+					'regions.parent_nodes': 'hasMany parent_id,area',
+					'nodes.parent_nodes': 'belongsTo parent_id',
+					'nodes.children': 'hasMany parent_id',
+					'nodes.ancestors': 'hasMany parent_id',
+					'nodes.descendants': 'hasMany parent_id',
+				},
+			},
+			{
+				title: 'a composite key of the table to itself',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.nodes (id integer, area integer, nodes_id integer CONSTRAINT z_owner REFERENCES $S.owners,
+						up_id integer, up_area integer, PRIMARY KEY (id, area))`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT a_up FOREIGN KEY (up_id, up_area) REFERENCES $S.nodes`,
+				before: {
+					'nodes.nodes': 'belongsTo nodes_id',
+					'owners.nodes_nodes': 'hasMany nodes_id',
+				},
+				after: {
+					'nodes.nodes_owners': 'belongsTo nodes_id',
+					'owners.nodes_nodes': 'hasMany nodes_id',
+					'nodes.up': 'belongsTo up_id,up_area',
+					'nodes.up_up_area_nodes_ref': 'hasMany up_id,up_area',
+				},
+			},
+		])(
+			'never gives a name to $title',
+			async ({ tables, added, before, after }) => {
+				const source = await emptySchema();
+				const pool = await getTestPool();
+				await pool.query(tables.replaceAll('$S', `"${source}"`));
+				expect(await names(source)).toEqual(before);
+				await pool.query(added.replaceAll('$S', `"${source}"`));
+				expect(await names(source)).toEqual(after);
+			},
+		);
+
+		it('does not depend on the names of the constraints', async () => {
+			const exported = async (first: string, second: string) => {
+				const source = await emptySchema();
+				await (await getTestPool()).query(`
+					CREATE TABLE "${source}".members (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
+					CREATE TABLE "${source}".orders (id integer PRIMARY KEY, tenant_id integer, buyer_id integer, seller_id integer,
+						CONSTRAINT ${first} FOREIGN KEY (tenant_id, buyer_id) REFERENCES "${source}".members,
+						CONSTRAINT ${second} FOREIGN KEY (tenant_id, seller_id) REFERENCES "${source}".members);
+				`);
+				return names(source);
+			};
+			expect(await exported('a', 'b')).toEqual(await exported('b', 'a'));
+		});
 	});
 
 	it('keeps canonical navigations when two foreign keys target the same table (#1368)', async () => {
@@ -964,9 +1092,13 @@ void dbSchema.tables.parents.child;
 			},
 		]);
 		expect(model.getRelationsFrom('parent_with_owner')).toMatchObject([
-			{ name: 'owner_registrations_ref', type: 'belongsTo', target: 'owners' },
 			{
-				name: 'owner_registrations_ref2',
+				name: 'owner_registrations_owners',
+				type: 'belongsTo',
+				target: 'owners',
+			},
+			{
+				name: 'registrations_owner_id_fkey_registrations',
 				type: 'hasMany',
 				target: 'registrations',
 			},
@@ -974,15 +1106,18 @@ void dbSchema.tables.parents.child;
 		expect(
 			await orm
 				.select('parent_with_owner')
-				.include('owner_registrations_ref')
-				.include('owner_registrations_ref2')
+				.include('owner_registrations_owners')
+				.include('registrations_owner_id_fkey_registrations')
 				.execute(),
 		).toEqual([
 			{
 				id: 5,
 				owner_registrations: 4,
-				owner_registrations_ref: { id: 4 },
-				owner_registrations_ref2: [{ owner_id: 5 }, { owner_id: 5 }],
+				owner_registrations_owners: { id: 4 },
+				registrations_owner_id_fkey_registrations: [
+					{ owner_id: 5 },
+					{ owner_id: 5 },
+				],
 			},
 		]);
 		const expectedForeignKeys = [
@@ -1446,7 +1581,7 @@ void dbSchema.tables.parents.child;
 		expect(loaded.definition.nodes).toMatchObject({
 			parent_id: {
 				target: 'nodes',
-				options: { roles: { parent: 'parent', children: 'children' } },
+				options: { roles: { parent: 'parent_nodes', children: 'children' } },
 			},
 		});
 		expect(loaded.model.getTable('nodes')?.foreignKeys).toEqual([
