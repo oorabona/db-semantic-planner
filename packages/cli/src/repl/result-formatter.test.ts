@@ -33,9 +33,16 @@ describe('ExecutionResultDisplay', () => {
 			columns: ['code'],
 			rowCount: 101,
 		});
+		expect(output).toContain('row-1.');
 		expect(output).toContain('row-100.');
 		expect(output).not.toContain('row-101.');
 		expect(output).toContain('101 rows (5ms) (truncated, showing first 100)');
+	});
+
+	it('says so when only the first 100 rows were kept', () => {
+		expect(
+			display({ rows: rowsOf(100), columns: ['code'], rowCount: 150 }),
+		).toContain('150 rows (5ms) (truncated, showing first 100)');
 	});
 
 	it('shows a result of 100 rows whole', () => {
@@ -44,6 +51,7 @@ describe('ExecutionResultDisplay', () => {
 			columns: ['code'],
 			rowCount: 100,
 		});
+		expect(output).toContain('row-1.');
 		expect(output).toContain('row-100.');
 		expect(output).toContain('100 rows (5ms)');
 		expect(output).not.toContain('truncated');

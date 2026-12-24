@@ -234,24 +234,40 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			csv
 				.trimEnd()
 				.split('\n')
-				.slice(1)
 				.sort((a, b) => Number(a) - Number(b)),
-		).toEqual(ids);
+		).toEqual(expect.arrayContaining(['id', ...ids]));
+		expect(csv.trimEnd().split('\n')).toHaveLength(151);
 
-		const report = JSON.parse(await run([read], '--format', 'json'));
-		expect(report.queries[0].rowCount).toBe(150);
-		expect(
-			report.queries[0].rows.map(({ id }: { id: number }) => String(id)),
-		).toEqual(ids);
+		// The second read goes through NQL.
+		const report = JSON.parse(
+			await run(
+				[`.use ${schema}`, read, 'employees | order by id'],
+				'--format',
+				'json',
+			),
+		);
+		const rows = ids.map((id) => ({ id: Number(id) }));
+		const reads = report.queries.filter(
+			({ rowCount }: { rowCount?: number }) => rowCount !== undefined,
+		);
+		expect(reads).toHaveLength(2);
+		for (const { rowCount, rows: reported, output } of reads) {
+			expect(rowCount).toBe(150);
+			expect(reported).toEqual(rows);
+			// The rows follow the text of the statement.
+			const start = output.search(/^\[$/m);
+			expect(JSON.parse(output.slice(start))).toEqual(rows);
+		}
 
-		for (const mode of ['csv', 'table']) {
-			const shown = await run([`.output ${mode}`, read]);
-			expect(
-				shown
-					.split('\n')
-					.map((line) => line.trim())
-					.filter((line) => /^\d+$/.test(line)),
-			).toEqual(ids);
+		for (const [mode, lines] of [
+			['csv', ['id', ...ids]],
+			['table', ['id', '---', ...ids]],
+		] as const) {
+			const shown = (await run([`.output ${mode}`, read]))
+				.split('\n')
+				.map((line) => line.trim());
+			const start = shown.indexOf('id');
+			expect(shown.slice(start, start + lines.length)).toEqual(lines);
 		}
 	}, 120_000);
 

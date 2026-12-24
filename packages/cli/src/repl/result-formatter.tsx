@@ -10,8 +10,8 @@ import React from 'react';
 import { config } from '../config.js';
 import type { ExecutionResult } from './db-connection.js';
 
-/** Rows the interactive table shows. Exports and batch reports hold every row. */
-const MAX_DISPLAYED_ROWS = 100;
+/** Rows the interactive table shows. This limit does not apply to exports and batch reports. */
+export const MAX_DISPLAYED_ROWS = 100;
 
 /** Format a cell value for display */
 function formatValue(value: unknown): string {
@@ -119,7 +119,7 @@ export function ExecutionResultDisplay({
 			<Text>{tableOutput}</Text>
 			<Text color="green">
 				{rowCount} row{rowCount !== 1 ? 's' : ''} ({executionTimeMs}ms)
-				{rows.length > MAX_DISPLAYED_ROWS && (
+				{rowCount > MAX_DISPLAYED_ROWS && (
 					<Text color="yellow">
 						{' '}
 						(truncated, showing first {MAX_DISPLAYED_ROWS})
