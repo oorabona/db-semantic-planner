@@ -3,7 +3,7 @@
  * returns, whatever strategy carries the row.
  */
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
-import { createOrm, ref, schema } from '@dbsp/core';
+import { createOrm, eq, ref, schema } from '@dbsp/core';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { closeTestDb, getTestPool } from './testkit/index.js';
@@ -16,6 +16,7 @@ const AWKWARD = 'a"b\\c,(d)\n';
 const TYPES = {
 	date: ['date', 'date', `'2026-01-02'`, new Date(2026, 0, 2)],
 	date_inf: ['date', 'date', `'infinity'`, Number.POSITIVE_INFINITY],
+	date_past: ['date', 'date', `'-infinity'`, Number.NEGATIVE_INFINITY],
 	ts: [
 		'timestamp',
 		'timestamp',
@@ -23,6 +24,7 @@ const TYPES = {
 		new Date(2026, 0, 2, 3, 4, 5, 123),
 	],
 	ts_inf: ['timestamp', 'timestamp', `'-infinity'`, Number.NEGATIVE_INFINITY],
+	ts_future: ['timestamp', 'timestamp', `'infinity'`, Number.POSITIVE_INFINITY],
 	tstz: [
 		'timestamptz',
 		'timestamp',
@@ -35,6 +37,12 @@ const TYPES = {
 		`'infinity'`,
 		Number.POSITIVE_INFINITY,
 	],
+	tstz_past: [
+		'timestamptz',
+		'timestamp',
+		`'-infinity'`,
+		Number.NEGATIVE_INFINITY,
+	],
 	time: ['time', 'time', `'03:04:05.5'`, '03:04:05.5'],
 	big: ['bigint', 'bigint', `${WIDE}`, WIDE],
 	big_num: ['bigint', { type: 'bigint', js: 'number' }, '42', 42],
@@ -42,6 +50,12 @@ const TYPES = {
 	num: [
 		'numeric',
 		'decimal',
+		'0.12345678901234567890',
+		'0.12345678901234567890',
+	],
+	num_str: [
+		'numeric',
+		{ type: 'decimal', js: 'string' },
 		'0.12345678901234567890',
 		'0.12345678901234567890',
 	],
@@ -111,6 +125,36 @@ const TYPES = {
 		`'(1.5,2)'`,
 		{ x: 1.5, y: 2 },
 	],
+	span: [
+		'interval',
+		{ type: 'string', dbType: 'interval' },
+		`'1 day 02:00'`,
+		{ days: 1, hours: 2 },
+	],
+	bigs: [
+		'bigint[]',
+		{ type: 'string', dbType: 'bigint[]' },
+		`'{${WIDE},NULL}'`,
+		[`${WIDE}`, null],
+	],
+	instants: [
+		'timestamptz[]',
+		{ type: 'timestamp', dbType: 'timestamptz[]' },
+		`'{2026-01-02 03:04:05+02}'`,
+		[new Date('2026-01-02T01:04:05.000Z')],
+	],
+	moods: [
+		`${SCOPE}.mood[]`,
+		{ type: 'string', dbType: 'mood[]' },
+		`ARRAY['']::${SCOPE}.mood[]`,
+		'{""}',
+	],
+	pair: [
+		`${SCOPE}.pair`,
+		{ type: 'string', dbType: 'pair' },
+		`ROW(1, 'a b')::${SCOPE}.pair`,
+		'(1,"a b")',
+	],
 	domain_day: [
 		`${SCOPE}.day`,
 		{ type: 'date', dbType: 'day' },
@@ -158,6 +202,8 @@ const typed = (row: Row | undefined): Row =>
 	Object.fromEntries(NAMES.map((name) => [name, row?.[name]]));
 const byId = (rows: readonly Row[], wanted: number): Row | undefined =>
 	rows.find((row) => row.id === wanted);
+const descendants = (row: Row): Row[] =>
+	row.reports.flatMap((child: Row) => [child, ...descendants(child)]);
 const ormOn = (pool: pg.Pool) =>
 	createOrm({
 		schema: db,
@@ -176,6 +222,7 @@ beforeAll(async () => {
 		CREATE SCHEMA ${SCOPE};
 		CREATE TYPE ${SCOPE}.mood AS ENUM (E'a"b\\\\c,(d)\\n', '', U&'a\\00A0b');
 		CREATE DOMAIN ${SCOPE}.day AS date;
+		CREATE TYPE ${SCOPE}.pair AS (n integer, label text);
 		CREATE TABLE ${SCOPE}.tops (id integer PRIMARY KEY, ${columns});
 		CREATE TABLE ${SCOPE}.mids (
 			id integer PRIMARY KEY, "topId" integer REFERENCES ${SCOPE}.tops,
@@ -186,7 +233,8 @@ beforeAll(async () => {
 		);
 		INSERT INTO ${SCOPE}.tops VALUES (1, ${values}), (2, ${nulls});
 		INSERT INTO ${SCOPE}.mids VALUES
-			(1, 1, NULL, ${values}), (2, 2, 1, ${nulls}), (3, 2, 1, ${values});
+			(1, 1, NULL, ${values}), (2, 2, 1, ${nulls}), (3, 2, 1, ${values}),
+			(4, 2, 3, ${values}), (5, 2, 3, ${nulls});
 		INSERT INTO ${SCOPE}.leaves VALUES (1, 1, ${values}), (2, 2, ${nulls});
 		CREATE TABLE ${SCOPE}.shops (id integer PRIMARY KEY, opened date);
 		CREATE TABLE ${SCOPE}.sales (
@@ -313,10 +361,9 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 				})
 				.orderBy('id')
 				.all();
-			const reports = flat
-				? rows[0].reports
-				: rows[0].reports.flatMap((row: Row) => [row, ...row.reports]);
+			const reports = flat ? rows[0].reports : descendants(rows[0]);
 			check(byId(reports, 3), byId(reports, 2));
+			check(byId(reports, 4), byId(reports, 5));
 		},
 	);
 });
@@ -356,12 +403,27 @@ describe('included rows by entry point', () => {
 		const rows: Row[] = [];
 		for await (const row of (await read()).stream({ chunkSize: 1 }))
 			rows.push(row);
-		expect(rows[0]).toEqual({
-			id: 1,
-			opened: new Date(2026, 0, 2),
-			sales_json: sales,
-		});
-		expect(rows).toHaveLength(2);
+		expect(rows).toEqual([
+			{ id: 1, opened: new Date(2026, 0, 2), sales_json: sales },
+			{
+				id: 2,
+				opened: null,
+				sales_json: [
+					{
+						id: 3,
+						shopId: 2,
+						amount: 2n,
+						at: new Date('2026-01-04T03:04:05.000Z'),
+					},
+					{
+						id: 4,
+						shopId: 2,
+						amount: 3n,
+						at: new Date('2026-01-05T03:04:05.000Z'),
+					},
+				],
+			},
+		]);
 	});
 
 	it('keeps the order and the limit of rows ordered by a date', async () => {
@@ -388,30 +450,20 @@ describe('included rows by entry point', () => {
 
 	it('reads the aggregates of an included named query', async () => {
 		const orm = ormOn(await getTestPool());
+		const totals = {
+			id: 2,
+			shopId: 1,
+			total: '9007199254740994',
+			latest: new Date('2026-01-03T03:04:05.000Z'),
+			n: 2n,
+		};
 		expect(
-			await orm.nql`sales | group by id, shopId | select id, shopId, sum(amount) as total, max(at) as latest, count(*) as n | bind sales
+			await orm.nql`sales | where shopId = 1 | group by shopId | select max(id) as id, shopId, sum(amount) as total, max(at) as latest, count(*) as n`.all(),
+		).toEqual([totals]);
+		expect(
+			await orm.nql`sales | group by shopId | select max(id) as id, shopId, sum(amount) as total, max(at) as latest, count(*) as n | bind sales
 shops | where id = 1 | select id, sales.*`.all(),
-		).toEqual([
-			{
-				id: 1,
-				sales: [
-					{
-						id: 1,
-						shopId: 1,
-						total: `${WIDE}`,
-						latest: sales[0]?.at,
-						n: 1n,
-					},
-					{
-						id: 2,
-						shopId: 1,
-						total: '1',
-						latest: sales[1]?.at,
-						n: 1n,
-					},
-				],
-			},
-		]);
+		).toEqual([{ id: 1, sales: [totals] }]);
 	});
 
 	it('leaves an undeclared column of an open named query as its JSON value', async () => {
@@ -453,6 +505,7 @@ describe('the client that runs the statement', () => {
 					.select('sales')
 					.include('shop', { select: { type: 'fields', fields: ['opened'] } })
 					.columns(['id'])
+					.where(eq('id', 1))
 					.first();
 			expect(await read()).toEqual({
 				id: 1,
@@ -463,6 +516,38 @@ describe('the client that runs the statement', () => {
 				shop: { opened: 'later:2026-01-02' },
 			});
 		} finally {
+			await pool.end();
+		}
+	});
+
+	it('decides the parser among the clients of one pool', async () => {
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 2,
+		});
+		const held: pg.PoolClient[] = [];
+		try {
+			const query = ormOn(pool)
+				.select('sales')
+				.include('shop', { select: { type: 'fields', fields: ['opened'] } })
+				.columns(['id'])
+				.where(eq('id', 1));
+			const first = await pool.connect();
+			const second = await pool.connect();
+			held.push(first, second);
+			first.setTypeParser(1082, 'text', (value) => `first:${value}`);
+			second.setTypeParser(1082, 'text', (value) => `second:${value}`);
+			held.pop()?.release();
+			expect(await query.all()).toEqual([
+				{ id: 1, shop: { opened: 'second:2026-01-02' } },
+			]);
+			held.push(await pool.connect());
+			held.shift()?.release();
+			expect(await query.all()).toEqual([
+				{ id: 1, shop: { opened: 'first:2026-01-02' } },
+			]);
+		} finally {
+			for (const client of held) client.release();
 			await pool.end();
 		}
 	});
@@ -480,6 +565,7 @@ describe('the client that runs the statement', () => {
 					.select('sales')
 					.include('shop', { select: { type: 'fields', fields: ['opened'] } })
 					.columns(['id'])
+					.where(eq('id', 1))
 					.first(),
 			).toEqual({ id: 1, shop: { opened: new Date(2026, 0, 2) } });
 		} finally {

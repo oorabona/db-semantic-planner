@@ -382,8 +382,8 @@ A declared column of an included row has the value that selecting the same colum
 
 Two cases keep the value that JSON holds:
 
-- A column declared `string`, `text`, `uuid`, `integer`, `boolean` or `jsonb`, whose type in the database is the one that declaration creates, travels as plain JSON. A parser that your pool replaces for one of these types applies to a direct select and not to an included row. Declare the real type of the column in `dbType` when it differs, for example `{ type: 'json', dbType: 'json' }` for a native `json` column.
-- A column that the schema does not declare, relayed by a named query over `select *`.
+- A column declared `string`, `text`, `uuid`, `integer`, `boolean`, `json` or `jsonb` travels as plain JSON, unless its `dbType` names a type of another kind. `varchar` and `text` are of one kind, and `json` without a `dbType` is a `jsonb` column. A parser that your pool replaces for one of these types applies to a direct select and not to an included row. Declare the real type of the column in `dbType` when it differs, for example `{ type: 'json', dbType: 'json' }` for a native `json` column.
+- A column that the schema does not declare, relayed by a named query over `select *`. PostgreSQL turns the rows of such a query into `jsonb`, so it refuses a native `json` document that holds `\u0000`: name the columns in the query to read it.
 
 A non-recursive include returns its rows under the name of its relation at every depth: `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, and `include('users', { via: 'author' })` returns `author`. A recursive include keeps the written name, also with `via`.
 

@@ -995,4 +995,39 @@ describe('the text that carries a value of an included row', () => {
 			statementExecuted: true,
 		});
 	});
+	it('names the whole path of a nested include', async () => {
+		const nested = schema({
+			regions: { id: { type: 'integer', primaryKey: true } },
+			shops: {
+				id: { type: 'integer', primaryKey: true },
+				regionId: ref('regions', { inverse: 'shops' }),
+			},
+			sales: {
+				id: { type: 'integer', primaryKey: true },
+				shopId: ref('shops', { inverse: 'sales' }),
+				note: { type: 'string', dbType: 'text[]' },
+			},
+		});
+		const query = vi.fn().mockResolvedValue({
+			rows: [
+				[1, [{ id: 1, regionId: 1, sales: [{ id: 1, shopId: 1, note: 'x' }] }]],
+			],
+			rowCount: 1,
+			fields: [{ name: 'id' }, { name: 'shops_json' }],
+		});
+		const pool = { query, connect: vi.fn() } as unknown as Pool;
+		await expect(
+			createOrm({
+				schema: nested,
+				adapter: createPgAdapter(pool, { model: nested.model }),
+			})
+				.select('regions')
+				.include('shops')
+				.include('shops.sales')
+				.all(),
+		).rejects.toMatchObject({
+			message:
+				"PostgreSQL statement executed, but Include 'shops.sales' returned column 'note' in an unexpected form.",
+		});
+	});
 });

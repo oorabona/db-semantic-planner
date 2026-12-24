@@ -66,7 +66,7 @@ Pass the compiled query to `hydrateJoinIncludes(rows, report, compiled)` or
 values or strings. To-one payloads become an object or `null`; to-many JSON
 payloads become arrays.
 
-The PostgreSQL adapter reads the values of included rows before it returns them, so hydration only places them. Inside the JSON of an include, a column whose JSON value differs from the value of a direct select travels as text that holds its type and its value:
+The PostgreSQL adapter reads the values of included rows before it returns them, so hydration only places them. Inside the JSON of an include, a declared `bigint` or `decimal` can travel as its exact text alone. Another column whose JSON value differs from the value of a direct select travels as text that holds its type and its value:
 
 ```sql
 jsonb_build_object('id', __t__.id, 'day', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.day, NULL)) AS oid), __t__.day) AS text))
