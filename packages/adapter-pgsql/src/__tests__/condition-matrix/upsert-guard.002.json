@@ -456,7 +456,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "leaf",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $4)",
 			"params": [1, 43, 47, 53],
@@ -464,7 +464,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "and",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $4) AND users.score = $5",
 			"params": [1, 43, 47, 53, 13],
@@ -472,7 +472,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "or",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $4) OR users.score = $5",
 			"params": [1, 43, 47, 53, 13],
@@ -480,7 +480,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "not",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $4))",
 			"params": [1, 43, 47, 53],
@@ -488,7 +488,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "two-level",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $5)) OR users.score = $6)",
 			"params": [1, 43, 47, 13, 53, 17],
@@ -496,7 +496,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "leaf",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $4 ESCAPE $5)",
 			"params": [1, 43, 47, "c!_%", "!"],
@@ -504,7 +504,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "and",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $4 ESCAPE $5) AND users.score = $6",
 			"params": [1, 43, 47, "c!_%", "!", 13],
@@ -512,7 +512,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "or",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $4 ESCAPE $5) OR users.score = $6",
 			"params": [1, 43, 47, "c!_%", "!", 13],
@@ -520,7 +520,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "not",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $4 ESCAPE $5))",
 			"params": [1, 43, 47, "c!_%", "!"],
@@ -528,7 +528,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "two-level",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $5 ESCAPE $6)) OR users.score = $7)",
 			"params": [1, 43, 47, 13, "c!_%", "!", 17],
@@ -536,7 +536,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "leaf",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($4, $5, '[)'))",
 			"params": [1, 43, 47, "2026-01-01", "2026-02-01"],
@@ -544,7 +544,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "and",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($4, $5, '[)')) AND users.score = $6",
 			"params": [1, 43, 47, "2026-01-01", "2026-02-01", 13],
@@ -552,7 +552,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "or",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($4, $5, '[)')) OR users.score = $6",
 			"params": [1, 43, 47, "2026-01-01", "2026-02-01", 13],
@@ -560,7 +560,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "not",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($4, $5, '[)')))",
 			"params": [1, 43, 47, "2026-01-01", "2026-02-01"],
@@ -568,7 +568,7 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "two-level",
 			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($5, $6, '[)'))) OR users.score = $7)",
 			"params": [1, 43, 47, 13, "2026-01-01", "2026-02-01", 17],
@@ -616,43 +616,43 @@
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "leaf",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an EXISTS subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "and",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an EXISTS subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "or",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an EXISTS subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "not",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an EXISTS subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "upsert-guard",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "two-level",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an EXISTS subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "upsert-guard",

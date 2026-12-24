@@ -3,13 +3,13 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	fn,
 	inSubquery,
 	not,
 	notExists,
 	outerRef,
 	rangeOverlaps,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -49,7 +49,7 @@ const aggregate = (condition: WhereIntent) =>
 describe('condition compiler FILTER (#891, #296)', () => {
 	it("FILTER exists('typo') rejects the undeclared relation name without convention-FK fallback", () => {
 		const message =
-			"exists('typo'): no relation 'typo' is declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.";
+			"exists('typo'): no relation 'typo' is declared on table 'users'. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.";
 		expect(() => orm.select('users').where(exists('typo')).dump()).toThrow(
 			message,
 		);
@@ -112,7 +112,7 @@ describe('condition compiler FILTER (#891, #296)', () => {
 		);
 		expect(result.params).toEqual([7]);
 	});
-	it('scalar, IN and raw EXISTS FILTER bodies keep aliases and share the predicate allocator', () => {
+	it('scalar, IN and EXISTS subquery FILTER bodies keep aliases and share the predicate allocator', () => {
 		const scalar: WhereIntent = {
 			kind: 'subquery',
 			field: 'score',
@@ -127,7 +127,7 @@ describe('condition compiler FILTER (#891, #296)', () => {
 		const condition = and(
 			scalar,
 			inSubquery('id', subquery('posts').select('id').where(eq('score', 6))),
-			rawExists(
+			existsSubquery(
 				new SubqueryExpression({
 					type: 'select',
 					from: 'posts',
@@ -166,8 +166,8 @@ describe('condition compiler FILTER (#891, #296)', () => {
 			'posts.id = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0 WHERE posts_subq_0.score = $1)',
 		],
 		[
-			'rawExists',
-			rawExists(
+			'existsSubquery',
+			existsSubquery(
 				new SubqueryExpression({
 					type: 'select',
 					from: 'posts',
@@ -177,9 +177,9 @@ describe('condition compiler FILTER (#891, #296)', () => {
 			'EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)',
 		],
 		[
-			'rawNotExists',
+			'notExistsSubquery',
 			{
-				kind: 'rawNotExists',
+				kind: 'notExistsSubquery',
 				subquery: { type: 'select', from: 'posts', where: eq('score', 5) },
 			} as WhereIntent,
 			'NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1))',
@@ -488,12 +488,12 @@ it('multi-hop FILTER relationFilter refuses an outerRef qualified by a hop', () 
 	).toThrow("outerRef qualifier 'posts' is not visible in an enclosing query.");
 });
 
-it('FILTER compiles a correlated rawExists body with outerRef bound to the root', () => {
+it('FILTER compiles a correlated existsSubquery body with outerRef bound to the root', () => {
 	const result = orm
 		.select('users')
 		.columns([
 			aggregate(
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'posts',
@@ -567,7 +567,7 @@ it('FILTER include refuses an undeclared model relation', () => {
 			.dump(),
 	).toThrow(
 		new Error(
-			"include('typo'): no relation 'typo' is declared on table 'posts'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+			"include('typo'): no relation 'typo' is declared on table 'posts'. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 		),
 	);
 });
@@ -619,7 +619,7 @@ describe('third review FILTER repairs', () => {
 				.dump(),
 		).toThrow(
 			new Error(
-				"notExists('typo'): no relation 'typo' is declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+				"notExists('typo'): no relation 'typo' is declared on table 'users'. Use notExistsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 			),
 		);
 	});

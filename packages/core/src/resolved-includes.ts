@@ -96,8 +96,8 @@ function absorbsBody(node: Record<string, unknown>): boolean {
 			'exists',
 			'notExists',
 			'relationFilter',
-			'rawExists',
-			'rawNotExists',
+			'existsSubquery',
+			'notExistsSubquery',
 		].includes(String(node.kind)) ||
 		((node.kind === 'subquery' || node.kind === 'in') &&
 			(node.subquery !== undefined || node.query !== undefined))
@@ -1225,8 +1225,8 @@ export function resolveReportIncludes(
 				'exists',
 				'notExists',
 				'relationFilter',
-				'rawExists',
-				'rawNotExists',
+				'existsSubquery',
+				'notExistsSubquery',
 			].includes(String(node.kind)) ||
 			(node.kind === 'subquery' && node.subquery) ||
 			(node.kind === 'in' && node.subquery) ||

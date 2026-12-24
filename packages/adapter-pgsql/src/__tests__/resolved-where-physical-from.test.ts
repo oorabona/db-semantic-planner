@@ -2,9 +2,9 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	fn,
 	inSubquery,
-	rawExists,
 	ref,
 	schema,
 	subquery,
@@ -38,8 +38,8 @@ const body = subquery('fooBar').select('id');
 const existsBody = orm.select('fooBar');
 for (const [name, predicate, tail] of [
 	[
-		'raw EXISTS',
-		rawExists(existsBody),
+		'EXISTS subquery',
+		existsSubquery(existsBody),
 		'EXISTS (SELECT 1 FROM foo_bar AS "fooBar_sq")',
 	],
 	[
@@ -120,7 +120,7 @@ it('physical subquery FROM retains the configured schema under an outer alias', 
 		.withSchema('tenant')
 		.select('a')
 		.join('other', { as: 'fooBar', on: eq('a.id', 1) })
-		.where(rawExists(orm.withSchema('tenant').select('fooBar')))
+		.where(existsSubquery(orm.withSchema('tenant').select('fooBar')))
 		.dump();
 	expect(result.sql).toBe(
 		'SELECT a.* FROM tenant.a JOIN tenant.other AS "fooBar" ON a.id = $1 WHERE EXISTS (SELECT 1 FROM tenant.foo_bar AS "fooBar_sq")',

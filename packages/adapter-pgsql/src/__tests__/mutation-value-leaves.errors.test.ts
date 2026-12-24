@@ -34,7 +34,6 @@ const db = schema({
 const orm = createOrm({
 	schema: db,
 	adapter: createPgCompileOnlyAdapter({ model: db.model }),
-	suppressDxWarnings: true,
 });
 const P = orm.tables.posts;
 

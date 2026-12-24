@@ -3,6 +3,7 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	fullTextSearch,
@@ -14,7 +15,6 @@ import {
 	op,
 	outerRef,
 	param,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -54,17 +54,17 @@ const existsBody = (correlated: boolean) =>
 describe('include where subquery bodies', () => {
 	for (const [name, predicate, refusal] of [
 		[
-			'rawExists',
-			(correlated: boolean) => rawExists(existsBody(correlated)),
-			correlatedRefusal('a correlated rawExists() body'),
+			'existsSubquery',
+			(correlated: boolean) => existsSubquery(existsBody(correlated)),
+			correlatedRefusal('a correlated existsSubquery() body'),
 		],
 		[
-			'rawNotExists',
+			'notExistsSubquery',
 			(correlated: boolean) => ({
-				kind: 'rawNotExists' as const,
+				kind: 'notExistsSubquery' as const,
 				subquery: existsBody(correlated).toIntent(),
 			}),
-			correlatedRefusal('a correlated rawNotExists() body'),
+			correlatedRefusal('a correlated notExistsSubquery() body'),
 		],
 		[
 			'inSubquery',
@@ -97,12 +97,12 @@ describe('include where subquery bodies', () => {
 			expect(query.dump().sql).toContain('audit');
 		});
 	}
-	it('preserves exact SQL and bindings for an uncorrelated rawExists body', () => {
+	it('preserves exact SQL and bindings for an uncorrelated existsSubquery body', () => {
 		const result = orm
 			.select('posts')
 			.include('author', {
 				join: 'left',
-				where: rawExists(
+				where: existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'audit',
@@ -118,7 +118,7 @@ describe('include where subquery bodies', () => {
 	});
 
 	it('preserves correlation precedence when refusing a projected EXISTS in include where', () => {
-		for (const kind of ['rawExists', 'rawNotExists'] as const) {
+		for (const kind of ['existsSubquery', 'notExistsSubquery'] as const) {
 			for (const correlated of [false, true]) {
 				const subquery = body(correlated).build().toIntent();
 				const selected = orm
@@ -262,7 +262,7 @@ describe('include where and join ON not-yet refusals', () => {
 					.select('posts')
 					.join('users', {
 						as: 'u',
-						on: rawExists(
+						on: existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'audit',
@@ -274,7 +274,7 @@ describe('include where and join ON not-yet refusals', () => {
 					.dump(),
 			).toThrow(
 				new NotYetSupportedError(
-					'a correlated rawExists() body',
+					'a correlated existsSubquery() body',
 					'join ON condition',
 					1079,
 				),
