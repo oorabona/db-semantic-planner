@@ -426,6 +426,13 @@ describe('Expression Primitives', () => {
 			expect(() => ref('col').as('n', { js: 'date' } as never)).toThrow(
 				"output 'n' has an invalid `js` value 'date'; expected 'bigint' | 'number' | 'string'",
 			);
+			expect(
+				ref('col').as('n', { js: undefined } as never).intent,
+			).toStrictEqual({ kind: 'ref', column: 'col', as: 'n' });
+			for (const options of [null, 'number'])
+				expect(() => ref('col').as('n', options as never)).toThrow(
+					"the options of output 'n' must be an object such as { js: 'number' }",
+				);
 		});
 
 		it('.as() should not mutate original', () => {
