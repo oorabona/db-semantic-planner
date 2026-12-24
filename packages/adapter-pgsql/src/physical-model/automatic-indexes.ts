@@ -34,6 +34,8 @@ export interface PgIndexInventory {
 	readonly partitionLookupKeys: ReadonlySet<string>;
 	/** Unattached indexes that back no constraint on ordinary tables outside a partition hierarchy. */
 	readonly standaloneIndexNames?: ReadonlySet<string>;
+	/** Indexes of a partition that are part of an index of its parent. */
+	readonly attachedIndexNames?: ReadonlySet<string>;
 }
 
 export const pgIndexInventory = Symbol('PostgreSQL index inventory');

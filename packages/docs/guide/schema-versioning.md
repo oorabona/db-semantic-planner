@@ -139,6 +139,16 @@ partition that the schema does not declare, under a parent that stays, is left
 alone: the comparison reports `undeclared_partition`, which renders no SQL, and
 `dbsp verify` reports it with severity `info`.
 
+PostgreSQL carries most changes of a partitioned table to its partitions: columns,
+types, indexes and constraints. When the schema declares the same change on a table
+and on its partition, the plan has it once, on the parent. A change that the
+partition declares differently stays in the plan, and PostgreSQL refuses it when a
+partition cannot differ, as for a type.
+
+A column default belongs to each table. When the schema declares a partition of a
+table, a new default of the table is set with `ALTER TABLE ONLY`, and each partition
+keeps the default it has until the schema declares another one for it.
+
 A removal that involves partitions locks the tables first. The role that runs it
 needs the right to lock them, for example as their owner: owning only the schema is
 not enough.

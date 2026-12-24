@@ -718,11 +718,21 @@ export function compareSchemata(
 		});
 	}
 
-	if (namedLogicalPlan) assertNamedForeignKeyPlan(changes);
+	const plannedChanges = withoutCarriedChanges(
+		changes,
+		schema,
+		dbTables,
+		options?.schema,
+		namespace?.attachedIndexNames,
+	);
+
+	if (namedLogicalPlan) assertNamedForeignKeyPlan(plannedChanges);
 
 	// Partial creations can contend with a retained lookup on another table.
-	const partialAdditions = new Set(partialIndexAdditionNames(changes).values());
-	const selectedChanges = changes.filter((change) => {
+	const partialAdditions = new Set(
+		partialIndexAdditionNames(plannedChanges).values(),
+	);
+	const selectedChanges = plannedChanges.filter((change) => {
 		if (
 			change.kind !== 'drop_index' ||
 			change.meta?.protectsAutomaticIndexAddress !== true
@@ -1093,6 +1103,185 @@ function formatConstraintName(check: CheckConstraintIR): string {
 // ============================================================================
 // Column Comparison
 // ============================================================================
+
+/**
+ * What PostgreSQL does to every partition when it changes the parent, or undefined
+ * for a change that it does not carry.
+ */
+function carriedChange(
+	change: SchemaChange,
+	comparedSchema: string | undefined,
+): string | undefined {
+	const { kind, column, meta } = change;
+	const value = (...parts: unknown[]) =>
+		JSON.stringify([kind, column, ...parts.map((part) => part ?? null)]);
+	const definition = meta?.column as ColumnIR | undefined;
+	switch (kind) {
+		case 'drop_column':
+			return value();
+		case 'add_column':
+			return (
+				definition &&
+				value(
+					renderColumnDbType(definition),
+					definition.collation,
+					definition.nullable,
+					normalizeDefault(definition.default),
+					definition.identity,
+					definition.unique === true,
+				)
+			);
+		case 'alter_column_type':
+			return (
+				definition &&
+				value(renderColumnDbType(definition), definition.collation)
+			);
+		case 'alter_column_collation':
+			return value(definition?.collation);
+		case 'alter_column_nullable':
+			return value(meta?.nullable);
+		case 'alter_column_unique':
+			return value(meta?.unique);
+		case 'add_primary_key':
+		case 'drop_primary_key':
+			return value(meta?.columns);
+		case 'add_check_constraint':
+		case 'drop_check_constraint': {
+			const check = meta?.check as CheckConstraintIR | undefined;
+			return check && value(check.name, check.expression);
+		}
+		case 'add_foreign_key':
+			return value(carriedForeignKey(meta?.fk as ForeignKeyIR, comparedSchema));
+		default:
+			return undefined;
+	}
+}
+
+function carriedForeignKey(
+	fk: ForeignKeyIR,
+	comparedSchema: string | undefined,
+): string {
+	return JSON.stringify([
+		fkKey(fk, comparedSchema),
+		fk.onDelete ?? 'NO ACTION',
+		fk.onUpdate ?? 'NO ACTION',
+		fk.deferred ?? false,
+	]);
+}
+
+/**
+ * Leaves out what a partition repeats of its parent. PostgreSQL refuses most of
+ * these repeats, and runs the others twice.
+ */
+function withoutCarriedChanges(
+	changes: readonly SchemaChange[],
+	schema: ModelIR,
+	dbTables: ReadonlyMap<string, TableIR>,
+	comparedSchema: string | undefined,
+	attachedIndexes: ReadonlySet<string> | undefined,
+): readonly SchemaChange[] {
+	const carried = new Map<string, Set<string>>();
+	const parents = new Set(
+		[...dbTables.values()].flatMap(({ catalog }) =>
+			(catalog?.ancestors ?? []).map(({ name }) => name),
+		),
+	);
+	for (const name of parents) {
+		const declared = schema.tables.get(name);
+		if (declared === undefined) continue;
+		const keys = new Set<string>();
+		// The introspection leaves out the foreign keys that a partition inherits, so
+		// the declared ones count even without a change of the parent.
+		for (const fk of declared.foreignKeys)
+			keys.add(
+				JSON.stringify([
+					'add_foreign_key',
+					null,
+					carriedForeignKey(fk, comparedSchema),
+				]),
+			);
+		carried.set(name, keys);
+	}
+	for (const change of changes) {
+		const key = carriedChange(change, comparedSchema);
+		if (key !== undefined) carried.get(change.table)?.add(key);
+	}
+	const indexKeys = (table: TableIR | undefined) =>
+		new Set((table?.indexes ?? []).map(indexComparisonKey));
+	const plansIndex = (
+		kind: 'create_index' | 'drop_index',
+		table: string,
+		key: string,
+	) =>
+		changes.some((change) => {
+			if (change.kind !== kind || change.table !== table) return false;
+			const index = indexForChange(change);
+			return index !== undefined && indexComparisonKey(index) === key;
+		});
+	const isCarriedIndex = (
+		change: SchemaChange,
+		index: IndexIR,
+		parent: string,
+	): boolean => {
+		const key = indexComparisonKey(index);
+		const { table } = change;
+		if (change.kind === 'drop_index')
+			// PostgreSQL carries the removal of a part of the parent's index only. A part
+			// that the parent keeps can stay when the partition declares an equal index.
+			return (
+				index.name !== undefined &&
+				attachedIndexes?.has(index.name) === true &&
+				(plansIndex('drop_index', parent, key) ||
+					indexKeys(schema.tables.get(table)).has(key) ||
+					plansIndex('create_index', table, key))
+			);
+		// The parent's index takes an equal index that the partition already has, so
+		// another one that the partition declares is still to create.
+		return (
+			(change.meta?.automaticForeignKeyIndex === true ||
+				!indexKeys(dbTables.get(table)).has(key)) &&
+			(plansIndex('create_index', parent, key) ||
+				(indexKeys(dbTables.get(parent)).has(key) &&
+					!plansIndex('drop_index', parent, key)))
+		);
+	};
+	const kept = changes.filter((change) => {
+		const catalog = dbTables.get(change.table)?.catalog;
+		if (catalog === undefined || catalog.ancestors.length === 0) return true;
+		const parents = catalog.ancestors.filter(
+			({ schema: parentSchema, name }) =>
+				parentSchema === catalog.schema && carried.has(name),
+		);
+		if (change.kind === 'create_index' || change.kind === 'drop_index') {
+			const index = indexForChange(change);
+			return (
+				index === undefined ||
+				!parents.some(({ name }) => isCarriedIndex(change, index, name))
+			);
+		}
+		const key = carriedChange(change, comparedSchema);
+		return (
+			key === undefined ||
+			!parents.some(({ name }) => carried.get(name)?.has(key))
+		);
+	});
+	// The default of a column belongs to each table: PostgreSQL would overwrite the
+	// one that a declared partition has of its own.
+	const withDeclaredPartitions = new Set(
+		[...schema.tables.keys()].flatMap((name) => {
+			const catalog = dbTables.get(name)?.catalog;
+			return (catalog?.ancestors ?? []).flatMap((ancestor) =>
+				ancestor.schema === catalog?.schema ? [ancestor.name] : [],
+			);
+		}),
+	);
+	return kept.map((change) =>
+		change.kind === 'alter_column_default' &&
+		withDeclaredPartitions.has(change.table)
+			? { ...change, meta: { ...change.meta, withoutPartitions: true } }
+			: change,
+	);
+}
 
 function compareColumns(
 	schema: TableIR,
@@ -1964,11 +2153,15 @@ function compareIndexes(
 			bucket.items.push(unmatched);
 		}
 	}
+	// PostgreSQL keeps the part of a parent's index, so it is the last one removed.
+	const ownIndex = ({ name }: IndexIR) =>
+		Number(name === undefined || !namespace?.attachedIndexNames?.has(name));
 	for (const bucket of unmatchedDbIndexesByKey.values())
 		bucket.items.sort(
 			(left, right) =>
+				ownIndex(left.index) - ownIndex(right.index) ||
 				Number(isManagedIndex(schema.name, left.index)) -
-				Number(isManagedIndex(schema.name, right.index)),
+					Number(isManagedIndex(schema.name, right.index)),
 		);
 	const pendingCreates: PendingIndexCreate[] = [];
 

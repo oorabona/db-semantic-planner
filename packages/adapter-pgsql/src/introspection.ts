@@ -332,6 +332,7 @@ type RawIndexOccupant = {
 	tablespace: string;
 	automatic: boolean;
 	standalone: boolean;
+	attached: boolean;
 	restorable: boolean;
 	dependency_columns: string[];
 	partition_lookup_columns: string[];
@@ -401,7 +402,7 @@ const indexInventoryQuery = (oneIndex = false) => `
 		SELECT name, oid, table_name, table_oid, definition, predicate, indpred::text AS predicate_tree, key_column, tablespace,
 		       COALESCE(simple AND NOT indisunique AND indpred IS NULL
 		           AND reloptions IS NULL, false) AS automatic,
-		       ordinary_table AND NOT attached AND NOT constrained AS standalone,
+		       ordinary_table AND NOT attached AND NOT constrained AS standalone, attached,
 		       COALESCE(simple AND relkind = 'i' AND NOT indisreplident
 		           AND NOT attached AND NOT constrained, false) AS restorable,
 		       dependency_columns, partition_lookup_columns
@@ -416,12 +417,14 @@ function buildIndexInventory(
 	const indexes = new Map<string, PgIndexFact>();
 	const partitionLookupKeys = new Set<string>();
 	const standaloneIndexNames = new Set<string>();
+	const attachedIndexNames = new Set<string>();
 	for (const row of rows) {
 		names.add(row.name);
 		for (const column of row.partition_lookup_columns)
 			partitionLookupKeys.add(pgIndexAddressKey(row.name, column));
 		if (!row.table_name || !row.table_oid || !row.definition) continue;
 		if (row.standalone === true) standaloneIndexNames.add(row.name);
+		if (row.attached === true) attachedIndexNames.add(row.name);
 		indexes.set(row.name, {
 			schema,
 			table: row.table_name,
@@ -440,7 +443,14 @@ function buildIndexInventory(
 			dependencyColumns: row.dependency_columns,
 		});
 	}
-	return { schema, names, indexes, partitionLookupKeys, standaloneIndexNames };
+	return {
+		schema,
+		names,
+		indexes,
+		partitionLookupKeys,
+		standaloneIndexNames,
+		attachedIndexNames,
+	};
 }
 
 /** Observe namespace occupants and deciding removal facts on a leased session. */

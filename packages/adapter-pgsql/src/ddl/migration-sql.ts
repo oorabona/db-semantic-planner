@@ -1238,6 +1238,10 @@ function upAlterColumnNullable(
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} ${action};`;
 }
 
+function onlyWithoutPartitions({ meta }: SchemaChange): 'ONLY ' | '' {
+	return meta?.withoutPartitions === true ? 'ONLY ' : '';
+}
+
 function upAlterColumnDefault(
 	change: SchemaChange,
 	schemaName?: string,
@@ -1605,7 +1609,11 @@ function changeToUpSQL(
 		case 'alter_column_nullable':
 			return upAlterColumnNullable(change, schemaName);
 		case 'alter_column_default':
-			return upAlterColumnDefault(change, schemaName);
+			return upAlterColumnDefault(
+				change,
+				schemaName,
+				onlyWithoutPartitions(change),
+			);
 		case 'alter_column_unique':
 			return upAlterColumnUnique(change, schemaName);
 		case 'add_primary_key':
@@ -1833,13 +1841,13 @@ function changeToDownSQL(
 			}
 			if (oldDefault === null) {
 				return {
-					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} DROP DEFAULT;`,
+					sql: `ALTER TABLE ${onlyWithoutPartitions(change)}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} DROP DEFAULT;`,
 					// Allowlisted: restores the recorded prior state of "no default".
 					destructive: false,
 				};
 			}
 			return {
-				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(oldDefault)};`,
+				sql: `ALTER TABLE ${onlyWithoutPartitions(change)}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(oldDefault)};`,
 				// Allowlisted: restores the recorded prior default value.
 				destructive: false,
 			};
