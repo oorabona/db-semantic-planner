@@ -2271,7 +2271,7 @@ function inferRelations(
 		if (name === undefined) {
 			const quoted = [...names].map((candidate) => JSON.stringify(candidate));
 			warnings.push(
-				`The ${relation.type} relation of foreign key ${JSON.stringify(fk.name)} from table ${JSON.stringify(fk.source)} to table ${JSON.stringify(fk.target)} is left out of the model: ${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)} are also names of other relations or columns of ${JSON.stringify(relation.source)}`,
+				`The ${relation.type} relation of foreign key ${JSON.stringify(fk.name)} from table ${JSON.stringify(fk.source)} to table ${JSON.stringify(fk.target)} is left out of the model: other relations of ${JSON.stringify(relation.source)} could also take the names ${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)}, or its columns have them`,
 			);
 			continue;
 		}
@@ -2287,6 +2287,8 @@ function inferRelations(
  * - any other name is kept
  */
 function deriveRelationName(fkColumn: string): string {
+	// Without its suffix, a column named _id or Id would give an empty name.
+	if (fkColumn === '_id' || fkColumn === 'Id') return fkColumn;
 	if (fkColumn.endsWith('_id')) {
 		return fkColumn.slice(0, -3);
 	}

@@ -323,7 +323,7 @@ The adapter's own `introspect()` returns the model without building a schema. Th
 
 | Direction | Short name | Longer name | Full name |
 |-----------|------------|-------------|-----------|
-| `belongsTo` | first column, without `_id` or `Id` | all columns, then the referenced table | the same with the exact columns, then the referenced columns |
+| `belongsTo` | first column, without a final `_id` or `Id` | all columns, then the referenced table | the same with the exact columns, then the referenced columns |
 | `hasMany` | referencing table | all columns, then the referencing table | the same with the exact columns, then the referenced columns |
 
 | Foreign keys | Relations |

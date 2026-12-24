@@ -559,23 +559,149 @@ describe('Auto-Introspection (ARCH-006)', () => {
 
 		it('leaves out, with a warning, a relation whose every name is taken', async () => {
 			await run(`
-				CREATE TABLE teams (id integer PRIMARY KEY);
+				CREATE TABLE teams (
+					id integer PRIMARY KEY, owner_assets text, owner_id_assets_id text, keeper_assets text
+				);
 				CREATE TABLE vendors (id integer PRIMARY KEY);
 				CREATE TABLE assets (
 					id integer PRIMARY KEY, owner_teams text, owner_id_teams_id text,
-					owner_id integer CONSTRAINT "to teams" REFERENCES teams REFERENCES vendors
+					owner_id integer CONSTRAINT "to teams" REFERENCES teams REFERENCES vendors,
+					keeper_id integer REFERENCES teams
 				);
 			`);
 			expect(await read()).toEqual({
 				relations: [
+					'assets.keeper belongsTo teams (keeper_id)',
 					'assets.owner_vendors belongsTo vendors (owner_id)',
-					'teams.assets hasMany assets (owner_id)',
+					'teams.keeper_id_assets_id hasMany assets (keeper_id)',
 					'vendors.assets hasMany assets (owner_id)',
 				],
 				warnings: [
-					'The belongsTo relation of foreign key "to teams" from table "assets" to table "teams" is left out of the model: "owner", "owner_teams" and "owner_id_teams_id" are also names of other relations or columns of "assets"',
+					'The belongsTo relation of foreign key "to teams" from table "assets" to table "teams" is left out of the model: other relations of "assets" could also take the names "owner", "owner_teams" and "owner_id_teams_id", or its columns have them',
+					'The hasMany relation of foreign key "to teams" from table "assets" to table "teams" is left out of the model: other relations of "teams" could also take the names "assets", "owner_assets" and "owner_id_assets_id", or its columns have them',
 				],
 			});
+		});
+
+		it('names the relations of tables and columns with a dot, and of a column _id (#1814)', async () => {
+			await run(`
+				CREATE TABLE users (id integer PRIMARY KEY, main_writer_blog_posts text);
+				CREATE TABLE teams (id integer PRIMARY KEY);
+				CREATE TABLE "blog.posts" (
+					id integer PRIMARY KEY,
+					"main.writer_id" integer REFERENCES users,
+					editor_id integer REFERENCES users,
+					main_writer_id integer REFERENCES teams,
+					"rack.floor.unit_id" integer REFERENCES teams,
+					_id integer REFERENCES teams
+				);
+			`);
+			expect(await read()).toEqual({
+				relations: [
+					'blog.posts._id belongsTo teams (_id)',
+					'blog.posts.editor belongsTo users (editor_id)',
+					'blog.posts.main_writer_teams belongsTo teams (main_writer_id)',
+					'blog.posts.main_writer_users belongsTo users (main.writer_id)',
+					'blog.posts.rack_floor_unit belongsTo teams (rack.floor.unit_id)',
+					'teams._id_blog_posts hasMany blog.posts (_id)',
+					'teams.main_writer_blog_posts hasMany blog.posts (main_writer_id)',
+					'teams.rack_floor_unit_blog_posts hasMany blog.posts (rack.floor.unit_id)',
+					'users.editor_blog_posts hasMany blog.posts (editor_id)',
+					// users.main_writer_blog_posts is a column.
+					'users.main_writer_id_blog_posts_id hasMany blog.posts (main.writer_id)',
+				],
+				warnings: [],
+			});
+		});
+
+		it('joins the column pairs of each composite foreign key (#1814)', async () => {
+			await run(`
+				CREATE TABLE members (
+					tenant_id integer, id integer, alt integer,
+					PRIMARY KEY (tenant_id, id), UNIQUE (tenant_id, alt), UNIQUE (id, tenant_id)
+				);
+				CREATE TABLE posts (
+					id integer PRIMARY KEY, tenant_id integer, writer_id integer,
+					FOREIGN KEY (tenant_id, writer_id) REFERENCES members (tenant_id, id),
+					FOREIGN KEY (tenant_id, writer_id) REFERENCES members (tenant_id, id),
+					FOREIGN KEY (tenant_id, writer_id) REFERENCES members (tenant_id, alt),
+					FOREIGN KEY (tenant_id, writer_id) REFERENCES members (id, tenant_id),
+					FOREIGN KEY (writer_id, tenant_id) REFERENCES members (tenant_id, id)
+				);
+				INSERT INTO members (tenant_id, id, alt) VALUES (1, 2, 5), (1, 3, 2), (2, 1, 7);
+				INSERT INTO posts VALUES (10, 1, 2);
+			`);
+			expect(await read()).toEqual({
+				relations: [
+					'members.tenant_id__writer_id_posts_id__tenant_id hasMany posts (tenant_id,writer_id)',
+					'members.tenant_id__writer_id_posts_tenant_id__alt hasMany posts (tenant_id,writer_id)',
+					'members.tenant_id__writer_id_posts_tenant_id__id hasMany posts (tenant_id,writer_id)',
+					'members.writer_tenant_posts hasMany posts (writer_id,tenant_id)',
+					'posts.tenant_id__writer_id_members_id__tenant_id belongsTo members (tenant_id,writer_id)',
+					'posts.tenant_id__writer_id_members_tenant_id__alt belongsTo members (tenant_id,writer_id)',
+					'posts.tenant_id__writer_id_members_tenant_id__id belongsTo members (tenant_id,writer_id)',
+					'posts.writer belongsTo members (writer_id,tenant_id)',
+				],
+				warnings: [],
+			});
+
+			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
+			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
+			const orm = createOrm({ schema, adapter });
+			const byId = { tenant_id: 1, id: 2, alt: 5 };
+			const byAlt = { tenant_id: 1, id: 3, alt: 2 };
+			const swapped = { tenant_id: 2, id: 1, alt: 7 };
+			const post = { id: 10, tenant_id: 1, writer_id: 2 };
+
+			expect(
+				await orm
+					.select('posts')
+					.include('tenant_id__writer_id_members_tenant_id__id')
+					.include('tenant_id__writer_id_members_tenant_id__alt')
+					.include('tenant_id__writer_id_members_id__tenant_id')
+					.include('writer')
+					.all(),
+			).toEqual([
+				{
+					...post,
+					tenant_id__writer_id_members_tenant_id__id: byId,
+					tenant_id__writer_id_members_tenant_id__alt: byAlt,
+					tenant_id__writer_id_members_id__tenant_id: swapped,
+					writer: swapped,
+				},
+			]);
+			expect(
+				await orm
+					.select('members')
+					.include('tenant_id__writer_id_posts_tenant_id__id')
+					.include('tenant_id__writer_id_posts_tenant_id__alt')
+					.include('tenant_id__writer_id_posts_id__tenant_id')
+					.include('writer_tenant_posts')
+					.orderBy('alt')
+					.all(),
+			).toEqual([
+				{
+					...byAlt,
+					tenant_id__writer_id_posts_tenant_id__id: [],
+					tenant_id__writer_id_posts_tenant_id__alt: [post],
+					tenant_id__writer_id_posts_id__tenant_id: [],
+					writer_tenant_posts: [],
+				},
+				{
+					...byId,
+					tenant_id__writer_id_posts_tenant_id__id: [post],
+					tenant_id__writer_id_posts_tenant_id__alt: [],
+					tenant_id__writer_id_posts_id__tenant_id: [],
+					writer_tenant_posts: [],
+				},
+				{
+					...swapped,
+					tenant_id__writer_id_posts_tenant_id__id: [],
+					tenant_id__writer_id_posts_tenant_id__alt: [],
+					tenant_id__writer_id_posts_id__tenant_id: [post],
+					writer_tenant_posts: [post],
+				},
+			]);
 		});
 
 		// Each addition has a constraint name that sorts before the existing one.
