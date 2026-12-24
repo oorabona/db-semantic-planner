@@ -448,19 +448,37 @@ function hierarchyRoles(column: string) {
 	return { parent, children: parent === 'parent' ? 'children' : `${parent}s` };
 }
 
+/** A name that depends on this foreign key only, for when the others are taken. */
+function lastName(
+	name: string,
+	table: string,
+	constraint: string,
+	side: string,
+): string {
+	const identity = JSON.stringify([table, constraint, side]);
+	return `${name}_${createHash('sha256').update(identity).digest('hex').slice(0, 8)}`;
+}
+
 function roleNames(
 	role: 'parent' | 'children',
 	column: string,
-	{ table }: { readonly table: string },
-	constraint: string | undefined,
+	source: { readonly name: string; readonly table: string },
+	constraint = column,
 ): readonly string[] {
 	const name = hierarchyRoles(column)[role];
+	const constraintName = `${wordOf(constraint)}_${role}`;
 	return [
 		name,
 		`${name}_ref`,
-		`${name}_${table}`,
-		`${constraint ?? column}_${role}`,
-	];
+		`${name}_${source.table}`,
+		constraintName,
+		lastName(constraintName, source.name, constraint, role),
+	].map(relationName);
+}
+
+/** join() refuses other characters, which a constraint name may have. */
+function wordOf(constraint: string): string {
+	return constraint.replace(/[^\w$]/g, '_');
 }
 
 /** A dot separates relations in a path. */
@@ -468,8 +486,8 @@ function relationName(name: string): string {
 	return name.replaceAll('.', '_') || 'relation';
 }
 
-/** Names that `as` and `inverse` refuse and that `roles` accepts. */
-const NO_ALIAS: ReadonlySet<string> = new Set(['prototype', '_type']);
+/** Names that the export gives to the roles of a hierarchy only. */
+const ROLES_ONLY: ReadonlySet<string> = new Set(['prototype', '_type']);
 
 type ForeignKeyRelationNames =
 	| { local: string; inverse: string }
@@ -487,13 +505,13 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 	type Claim = {
 		names: ReadonlySet<string>;
 		reserved: ReadonlySet<string>;
-		identity: string;
 		assign: (name: string) => void;
 	};
 	const scopes = new Map(
 		[...model.tables.values()].map((table) => [
 			table.name,
 			{
+				name: table.name,
 				table: generatedName(table.name, options),
 				reserved: new Set([
 					'*',
@@ -518,13 +536,11 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 		scope: Scope,
 		names: readonly string[],
 		reserved: ReadonlySet<string>,
-		identity: readonly string[],
 		assign: (name: string) => void,
 	) =>
 		scope.claims.push({
-			names: new Set(names.map(relationName)),
+			names: new Set(names),
 			reserved,
-			identity: JSON.stringify(identity),
 			assign,
 		});
 	const names = new Map<
@@ -559,7 +575,6 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 						source,
 						roleNames(role, column, source, constraint),
 						new Set(),
-						[table.name, constraint ?? column, role],
 						(chosen) => {
 							roles[role] = chosen;
 						},
@@ -571,27 +586,25 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 				// the other keys: it had them when it was alone.
 				for (const role of ['parent', 'children'] as const)
 					for (const name of roleNames(role, column, source, constraint))
-						source.reserved.add(relationName(name));
+						source.reserved.add(name);
 			} else if (constraint) {
 				const aliases = { local: '', inverse: '' };
 				names.set(fk, aliases);
+				const word = wordOf(constraint);
 				const local = [
 					base,
 					`${base}_ref`,
 					stem,
 					`${stem}_ref`,
 					`${stem}_${target.table}`,
-					constraint,
-				].filter((name) => !NO_ALIAS.has(name));
-				claim(
-					source,
-					local,
-					source.shortcuts,
-					[table.name, constraint, 'local'],
-					(chosen) => {
-						aliases.local = chosen;
-					},
-				);
+					word,
+					lastName(word, table.name, constraint, 'local'),
+				]
+					.map(relationName)
+					.filter((name) => !ROLES_ONLY.has(name));
+				claim(source, local, source.shortcuts, (chosen) => {
+					aliases.local = chosen;
+				});
 				// Without aliases, core names the inverse of a composite key to its own
 				// table after the table.
 				const inverse = self ? source.table : `${base}_${source.table}`;
@@ -602,10 +615,15 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 						`${inverse}_ref`,
 						`${stem}_${source.table}`,
 						`${stem}_${source.table}_ref`,
-						`${constraint}_${source.table}`,
-					],
+						`${word}_${source.table}`,
+						lastName(
+							`${word}_${source.table}`,
+							table.name,
+							constraint,
+							'inverse',
+						),
+					].map(relationName),
 					target.shortcuts,
-					[table.name, constraint, 'inverse'],
 					(chosen) => {
 						aliases.inverse = chosen;
 					},
@@ -629,23 +647,30 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 			target.shortcuts.add(source.table);
 		}
 	}
-	for (const { reserved: taken, claims } of scopes.values()) {
+	for (const { name: table, reserved: taken, claims } of scopes.values()) {
 		const holders = new Map<string, number>();
 		for (const { names: possible } of claims)
 			for (const name of possible)
 				holders.set(name, (holders.get(name) ?? 0) + 1);
-		for (const { names: possible, reserved, identity, assign } of claims) {
-			const candidates = [...possible];
-			assign(
-				candidates.find(
-					(candidate) =>
-						holders.get(candidate) === 1 &&
-						!taken.has(candidate) &&
-						!reserved.has(candidate),
-				) ??
-					// A number would depend on the other foreign keys.
-					`${candidates.at(-1)}_${createHash('sha256').update(identity).digest('hex').slice(0, 8)}`,
+		// Exports before this rule numbered a name that was taken: owner_ref2. Such a
+		// name must not reach another foreign key when the schema is exported again.
+		const wasNumbered = (name: string) => {
+			const base = /^(.*)_ref\d+$/.exec(name)?.[1];
+			return base !== undefined && holders.has(base);
+		};
+		for (const { names: possible, reserved, assign } of claims) {
+			const name = [...possible].find(
+				(candidate) =>
+					holders.get(candidate) === 1 &&
+					!taken.has(candidate) &&
+					!reserved.has(candidate) &&
+					!wasNumbered(candidate),
 			);
+			if (name === undefined)
+				throw new Error(
+					`No relation name is left on table ${JSON.stringify(table)} for one of its foreign keys. Every name it could have is a column or a name of another foreign key: ${[...possible].join(', ')}. Rename the constraint or the column that has the last one.`,
+				);
+			assign(name);
 		}
 	}
 	return names;

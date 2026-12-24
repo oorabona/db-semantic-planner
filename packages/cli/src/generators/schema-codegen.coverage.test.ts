@@ -96,6 +96,80 @@ describe('generateSchemaFileWithDiagnostics — coverage', () => {
 	// multi-column FK
 	// -----------------------------------------------------------------------
 	describe('multi-column foreign keys', () => {
+		it('keeps the names of a composite key without a constraint name from other foreign keys', () => {
+			const integer = (name: string) => ({
+				name,
+				type: 'integer' as const,
+				nullable: false,
+			});
+			const tables = new Map<string, TableIR>(
+				[
+					{
+						name: 'kinds',
+						columns: [integer('id')],
+						primaryKey: 'id',
+						foreignKeys: [],
+						indexes: [],
+					},
+					{
+						name: 'orders',
+						columns: [
+							integer('orderId'),
+							integer('lineId'),
+							integer('items_id'),
+						],
+						primaryKey: ['orderId', 'lineId'],
+						foreignKeys: [
+							{
+								name: 'z_items',
+								columns: ['items_id'],
+								references: { table: 'kinds', columns: ['id'] },
+							},
+						],
+						indexes: [],
+					},
+					{
+						name: 'items',
+						columns: [
+							integer('id'),
+							integer('orderId'),
+							integer('lineId'),
+							integer('order_id'),
+						],
+						primaryKey: 'id',
+						foreignKeys: [
+							{
+								columns: ['orderId', 'lineId'],
+								references: {
+									table: 'orders',
+									columns: ['orderId', 'lineId'],
+								},
+							},
+							{
+								name: 'z_order',
+								columns: ['order_id'],
+								references: { table: 'kinds', columns: ['id'] },
+							},
+						],
+						indexes: [],
+					},
+				].map((table) => [table.name, table]),
+			);
+			const result = generateSchemaCode({
+				tables,
+				relations: new Map(),
+				getTable: (n) => tables.get(n),
+				getRelation: () => undefined,
+				getRelationsFrom: () => [],
+				getRelationsTo: () => [],
+				isAmbiguous: () => ({ ambiguous: false, options: [] }),
+			});
+			expect(result.match(/\bas: '\w+'/g)).toEqual([
+				"as: 'items_ref'",
+				"as: 'order_ref'",
+			]);
+		});
+
 		it('emits loadable table-level ref() constraints for composite relations', async () => {
 			const tables = new Map<string, TableIR>([
 				[

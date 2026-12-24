@@ -98,7 +98,8 @@ its first column and its table: `author_id` in `posts` gives `author`, and `auth
 on the other table. When another foreign key could take the same name, neither gets it.
 Both take another one, built from all the columns, the table or the constraint name. So
 when you export again after adding a foreign key, a name can disappear from the file, but
-it does not move to another foreign key.
+it does not move to another foreign key. In the rare case where no name is left, `introspect`
+writes no file and lists the names that are taken.
 
 A file written by `introspect --db-casing preserve` keeps the database's column
 names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.
