@@ -405,6 +405,7 @@ function isChangeSupported(
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'drop_unique_constraint':
 			return true;
 		case 'add_comment':
 		case 'drop_comment':
@@ -878,6 +879,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 		case 'drop_policy':
 		case 'drop_foreign_key':
 		case 'drop_check_constraint':
+		case 'drop_unique_constraint':
 			return 0;
 		case 'drop_index':
 			return 1;
@@ -1662,6 +1664,10 @@ function changeToUpSQL(
 			const constraint = uniqueConstraintForChange(change);
 			return constraint && addUniqueConstraintSQL(constraint, schemaName);
 		}
+		case 'drop_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return constraint && dropUniqueConstraintSQL(constraint, schemaName);
+		}
 		case 'validate_constraint':
 			return upValidateConstraint(change, schemaName);
 		case 'foreign_key_not_enforced':
@@ -2057,6 +2063,14 @@ function changeToDownSQL(
 			return {
 				sql: constraint && dropUniqueConstraintSQL(constraint, schemaName),
 				destructive: true,
+			};
+		}
+		case 'drop_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return {
+				sql: constraint && addUniqueConstraintSQL(constraint, schemaName),
+				// Allowlisted: re-adds the dropped constraint from metadata.
+				destructive: false,
 			};
 		}
 

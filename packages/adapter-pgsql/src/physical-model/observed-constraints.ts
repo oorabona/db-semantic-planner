@@ -10,6 +10,8 @@ export interface PgObservedUniqueConstraint {
 	readonly nullsNotDistinct: boolean;
 	readonly deferrable: boolean;
 	readonly initiallyDeferred: boolean;
+	/** Copied from the constraint of a partitioned parent, which alone can remove it. */
+	readonly inherited?: true;
 }
 
 /** A `PERIOD` foreign key, which `ForeignKeyIR` cannot tell from an ordinary one. */

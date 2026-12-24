@@ -211,7 +211,7 @@ DOWN does not restore everything:
 ## Keys and foreign keys
 
 `plan` refuses a change that removes or replaces a unique index, a primary key
-or a column's unique constraint when a foreign key in the compared schema
+or a unique constraint when a foreign key in the compared schema
 references the same columns, and so does `generateMigrationSQL` with
 `includeDestructive`. dbsp does not know which key backs that foreign key (#319):
 drop it, change the key and recreate it in a reviewed manual migration, then

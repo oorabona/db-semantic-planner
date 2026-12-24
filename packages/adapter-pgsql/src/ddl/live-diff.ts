@@ -927,6 +927,8 @@ export async function comparePgDatabaseSchema(
 			liveForeignKeyFacts,
 			liveUniqueConstraints:
 				observedPgConstraints(rawDatabaseModel)?.unique ?? [],
+			desiredUniqueConstraints:
+				observedPgConstraints(desiredModel)?.unique ?? [],
 			...(options?.skipExistingFkIndexCreates === undefined
 				? {}
 				: { skipExistingFkIndexCreates: options.skipExistingFkIndexCreates }),

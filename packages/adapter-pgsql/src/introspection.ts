@@ -311,6 +311,7 @@ interface RawCompositeUnique {
 	nulls_not_distinct: boolean;
 	is_deferrable: boolean;
 	initially_deferred: boolean;
+	inherited: boolean;
 	period: boolean;
 }
 
@@ -1069,6 +1070,7 @@ async function queryAllCatalogs(
 			   COALESCE((pg_catalog.to_jsonb(ix) ->> 'indnullsnotdistinct')::boolean, false) AS nulls_not_distinct,
 			   c.condeferrable AS is_deferrable,
 			   c.condeferred AS initially_deferred,
+			   c.coninhcount > 0 AS inherited,
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period
 			 FROM pg_catalog.pg_constraint c
 			 JOIN pg_catalog.pg_class rel ON rel.oid = c.conrelid
@@ -2202,6 +2204,7 @@ async function readIntrospectionCatalog(
 					nullsNotDistinct: row.nulls_not_distinct,
 					deferrable: row.is_deferrable,
 					initiallyDeferred: row.initially_deferred,
+					...(row.inherited ? { inherited: true as const } : {}),
 				})),
 			temporalForeignKeys: foreignKeyFacts
 				.filter((fact) => fact.period)

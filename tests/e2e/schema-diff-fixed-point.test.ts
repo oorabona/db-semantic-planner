@@ -2158,11 +2158,12 @@ export default { ...schema({}), model: new ModelIRImpl(
 			'column with a unique constraint',
 			'id integer NOT NULL, legacy integer, CONSTRAINT by_tag UNIQUE (id, legacy)',
 			'by_tag',
+			'ALTER TABLE "schema_diff_fixed_point_797"."old" DROP CONSTRAINT IF EXISTS "by_tag";',
 			'ALTER TABLE "schema_diff_fixed_point_797"."old" DROP COLUMN "legacy";',
 		],
 	])(
 		'reuses an index name after dropping its %s',
-		async (_label, ddl, name, drop) => {
+		async (_label, ddl, name, ...drops) => {
 			const old = table('old', [column('id', 'integer')]);
 			const posts = table('posts', [column('id', 'integer')]);
 			await apply(model([posts]));
@@ -2175,7 +2176,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 			const diff = await changes(desired);
 			const statements = generateMigrationSQL(diff, { schemaName: SCHEMA });
 			expect(statements).toEqual([
-				drop,
+				...drops,
 				`CREATE INDEX "${name}" ON "${SCHEMA}"."posts" ("id") WHERE (id > 0);`,
 			]);
 			expect(

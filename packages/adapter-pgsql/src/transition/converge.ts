@@ -3123,11 +3123,13 @@ export async function convergePgPhysical(
 				),
 		);
 		if (rejected.length > 0) {
-			// A diagnostic state prints its own details, before the other refused kinds.
+			// A diagnostic state prints its own details, before the other refused kinds, and
+			// so does an undeclared UNIQUE constraint: its name says what to declare.
 			const isDiagnostic = (change: SchemaChange) =>
 				change.kind === 'foreign_key_not_enforced' ||
 				change.kind === 'foreign_key_name_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
+				change.kind === 'drop_unique_constraint' ||
 				needsDataMigration(change);
 			const sortKey = (change: SchemaChange) =>
 				`${change.table}\u0000${String(change.meta?.liveName)}`;

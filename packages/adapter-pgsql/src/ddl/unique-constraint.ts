@@ -59,9 +59,12 @@ export function uniqueConstraintIndexSpec(
 }
 
 export type UniqueConstraintChange = {
-	readonly kind: 'add_unique_constraint' | 'unique_constraint_mismatch';
+	readonly kind:
+		| 'add_unique_constraint'
+		| 'drop_unique_constraint'
+		| 'unique_constraint_mismatch';
 	readonly table: string;
-	readonly destructive: false;
+	readonly destructive: boolean;
 	readonly details: string;
 	readonly meta: { readonly uniqueConstraint: PgObservedUniqueConstraint };
 };
@@ -74,7 +77,7 @@ function change(
 	return {
 		kind,
 		table: constraint.table,
-		destructive: false,
+		destructive: kind === 'drop_unique_constraint',
 		details,
 		meta: { uniqueConstraint: constraint },
 	};
@@ -101,18 +104,52 @@ export function addUniqueConstraintChange(
 	);
 }
 
+function dropUniqueConstraintChange(
+	constraint: PgObservedUniqueConstraint,
+): UniqueConstraintChange {
+	return change(
+		'drop_unique_constraint',
+		constraint,
+		`Drop UNIQUE constraint ${quoteForMessage(constraint.name)}: ${uniqueConstraintClause(constraint)}`,
+	);
+}
+
 /**
- * The declared constraints of a table against the database's. `missing` holds
- * those that no database constraint has the name or the definition of.
+ * The constraints a model wants: those its tables declare, and those a snapshot
+ * carries beside its tables. A partition gets its copies from its parent.
+ */
+export function desiredUniqueConstraints(
+	tables: Iterable<TableIR>,
+	observed: readonly PgObservedUniqueConstraint[] = [],
+): readonly PgObservedUniqueConstraint[] {
+	const declared = [...tables].flatMap(declaredPgUniqueConstraints);
+	return [
+		...declared,
+		...observed.filter(
+			(constraint) =>
+				!constraint.inherited &&
+				!declared.some(
+					({ table, name }) =>
+						table === constraint.table && name === constraint.name,
+				),
+		),
+	];
+}
+
+/**
+ * The desired constraints of a table against the database's. `missing` holds
+ * those that no database constraint has the name or the definition of, and
+ * `undeclared` the removal of each database constraint that no desired one has
+ * the name or the definition of.
  */
 export function compareUniqueConstraints(
-	table: TableIR,
+	declared: readonly PgObservedUniqueConstraint[],
 	live: readonly PgObservedUniqueConstraint[],
 ): {
 	readonly mismatches: readonly UniqueConstraintChange[];
 	readonly missing: readonly PgObservedUniqueConstraint[];
+	readonly undeclared: readonly UniqueConstraintChange[];
 } {
-	const declared = declaredPgUniqueConstraints(table);
 	const liveByName = new Map(live.map((item) => [item.name, item]));
 	const satisfied = new Set(
 		declared.flatMap((constraint) => {
@@ -125,9 +162,11 @@ export function compareUniqueConstraints(
 	);
 	const mismatches: UniqueConstraintChange[] = [];
 	const missing: PgObservedUniqueConstraint[] = [];
+	const reported = new Set(satisfied);
 	for (const constraint of declared) {
 		const namesake = liveByName.get(constraint.name);
 		if (namesake !== undefined) {
+			reported.add(namesake);
 			if (!satisfied.has(namesake))
 				mismatches.push(
 					mismatch(
@@ -142,15 +181,23 @@ export function compareUniqueConstraints(
 			(item) => !satisfied.has(item) && uniqueConstraintClause(item) === clause,
 		);
 		if (twin === undefined) missing.push(constraint);
-		else
+		else {
+			reported.add(twin);
 			mismatches.push(
 				mismatch(
 					constraint,
 					`that definition under the name ${quoteForMessage(twin.name)}`,
 				),
 			);
+		}
 	}
-	return { mismatches, missing };
+	return {
+		mismatches,
+		missing,
+		undeclared: live
+			.filter((item) => !item.inherited && !reported.has(item))
+			.map(dropUniqueConstraintChange),
+	};
 }
 
 /** Whether an index has the constraint's key columns, in any order: PostgreSQL lets an index repeat one. */

@@ -157,6 +157,7 @@ to dbsp-owned plan rows are outside this contract.
 
 The supported changes to existing definitions are listed above. Converge does not add CHECK constraints
 or UNIQUE constraints over several columns to a table that already exists (`dbsp apply` adds the latter),
+it refuses a table with such a UNIQUE constraint that the model does not declare (`dbsp apply` removes it),
 and it refuses `replace` and `readdress`, except that
 an assert may change an [owned CHECK, index or column type](#owned-surfaces). Owned CHECKs and indexes
 on an existing table are left to that assert. It does not create enums or extensions: those the model

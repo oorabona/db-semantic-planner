@@ -2324,6 +2324,92 @@ void dbSchema.tables.parents.child;
 			]);
 		}, 120_000);
 
+		it('removes a constraint the schema does not declare with apply (#1784)', async () => {
+			const fixture = await managed(employees(constraint()));
+			expect(await definitions(fixture.schema)).toEqual([
+				'employees_pair | UNIQUE (area, code)',
+			]);
+			const undeclared = employees('');
+			const verified = await run(fixture, 'verify', undeclared, '--json');
+			expect(verified.status).toBe(0);
+			expect(JSON.parse(verified.stdout).issues).toEqual([
+				expect.objectContaining({
+					type: 'missing_unique_in_schema',
+					severity: 'info',
+					message:
+						'Drop UNIQUE constraint "employees_pair": UNIQUE ("area", "code")',
+				}),
+			]);
+			const refused = await run(
+				fixture,
+				'apply',
+				undeclared,
+				'--format',
+				'json',
+			);
+			const refusal = JSON.parse(refused.stdout);
+			expect(refusal).toMatchObject({
+				outcome: 'destructive-authority-refused',
+			});
+			expect(await definitions(fixture.schema)).toEqual([
+				'employees_pair | UNIQUE (area, code)',
+			]);
+			const applied = await run(
+				fixture,
+				'apply',
+				undeclared,
+				'--accept',
+				`destructive-plan-accepted:${refusal.planDigest}`,
+				'--format',
+				'json',
+			);
+			expect(JSON.parse(applied.stdout)).toMatchObject({
+				outcome: 'completed',
+			});
+			expect(applied.status).toBe(0);
+			expect(await definitions(fixture.schema)).toEqual([]);
+			expect(await isManaged(fixture, 'constraint', 'employees_pair')).toBe(
+				false,
+			);
+			const again = await run(fixture, 'apply', undeclared, '--format', 'json');
+			expect(JSON.parse(again.stdout)).toMatchObject({
+				outcome: 'not-executable',
+				plan: { proveKind: 'no-drift' },
+			});
+
+			// Added by hand, the constraint is not one that dbsp manages.
+			await fixture.pool.query(
+				`ALTER TABLE "${fixture.schema}".employees ADD CONSTRAINT employees_hand UNIQUE (code, area)`,
+			);
+			const planned = await run(
+				fixture,
+				'apply',
+				undeclared,
+				'--format',
+				'json',
+			);
+			const unmanaged = await run(
+				fixture,
+				'apply',
+				undeclared,
+				'--accept',
+				`destructive-plan-accepted:${JSON.parse(planned.stdout).planDigest}`,
+				'--format',
+				'json',
+			);
+			expect(JSON.parse(unmanaged.stdout)).toMatchObject({
+				outcome: 'destructive-authority-refused',
+				apply: {
+					result: {
+						refusal: { withheldAuthority: 'destructive ownership authority' },
+					},
+				},
+			});
+			expect(await definitions(fixture.schema)).toEqual([
+				'employees_hand | UNIQUE (code, area)',
+			]);
+		}, 120_000);
+
 		it('adds a missing constraint that is the only change with apply', async () => {
 			const fixture = await managed();
 			const source = employees(
@@ -2637,6 +2723,7 @@ void dbSchema.tables.parents.child;
 				{
 					title: 'there under another name',
 					live: ['CONSTRAINT employees_other UNIQUE (area, code)'],
+					named: ['employees_pair', 'employees_other'],
 				},
 				{
 					title: 'different by its INCLUDE members',
@@ -2666,30 +2753,38 @@ void dbSchema.tables.parents.child;
 					],
 					declared: { deferrable: true },
 				},
-			] as { title: string; live: string[]; declared?: object }[])(
+			] as {
+				title: string;
+				live: string[];
+				declared?: object;
+				named?: string[];
+			}[])(
 				'stores no plan and names the constraint when the only difference is that it is $title',
-				async ({ live, declared }) => {
+				async ({ live, declared, named = ['employees_pair'] }) => {
 					const { fixture, plan, storedRuns } = await planFixture(...live);
 					await fixture.pool.query(
 						`ALTER TYPE "${fixture.schema}".mood ADD VALUE 'calm'`,
 					);
-					expect(await plan()).toMatchObject({
-						compareKind: 'no-drift',
-						persisted: false,
-					});
+					if (live.length === 0)
+						expect(await plan()).toMatchObject({
+							compareKind: 'no-drift',
+							persisted: false,
+						});
 					const answer = await plan([{ ...pair, ...declared }]);
 					expect(answer).toMatchObject({
 						status: 1,
 						persisted: false,
 						decision: 'blocked',
 					});
-					expect(namedIn(answer.reasons)).toEqual(NAMED);
+					expect(namedIn(answer.reasons)).toEqual(
+						named.map((name) => ({ ...NAMED[0], name })),
+					);
 					expect(await storedRuns()).toBe(0);
 				},
 				120_000,
 			);
 
-			it('plans the same with an undeclared or a satisfied constraint', async () => {
+			it('plans the same with a satisfied constraint', async () => {
 				const bare = await planFixture();
 				const reference = await bare.plan();
 				expect(reference).toMatchObject({
@@ -2701,13 +2796,6 @@ void dbSchema.tables.parents.child;
 				expect(await bare.storedRuns()).toBe(1);
 
 				const live = await planFixture(PAIR);
-				const undeclared = await live.plan();
-				expect(comparable(undeclared)).toEqual(comparable(reference));
-				expect(undeclared.declarations).toEqual(reference.declarations);
-				expect(await live.stored(undeclared.runId)).toEqual({
-					operations: reference.operations,
-					declarations: undeclared.declarations,
-				});
 				const satisfied = await live.plan([pair]);
 				expect(comparable(satisfied)).toEqual(comparable(reference));
 				const isPair = ({ address }: { address: { name: string } }) =>
@@ -2756,22 +2844,34 @@ void dbSchema.tables.parents.child;
 			}, 120_000);
 
 			it.each([
-				{ title: 'missing', live: [], tableExists: true },
+				{ title: 'missing', live: [], tableExists: true, declared: [pair] },
 				{
 					title: 'different',
 					live: ['CONSTRAINT employees_pair UNIQUE (code, area)'],
 					tableExists: true,
+					declared: [pair],
 				},
-				{ title: 'declared on an absent table', live: [], tableExists: false },
+				{
+					title: 'declared on an absent table',
+					live: [],
+					tableExists: false,
+					declared: [pair],
+				},
+				{
+					title: 'not declared',
+					live: [PAIR],
+					tableExists: true,
+					declared: undefined,
+				},
 			])(
 				'stores no plan and names a constraint that is $title',
-				async ({ live, tableExists }) => {
+				async ({ live, tableExists, declared }) => {
 					const { fixture, plan, storedRuns } = await planFixture(...live);
 					if (!tableExists)
 						await fixture.pool.query(
 							`DROP TABLE "${fixture.schema}".employees`,
 						);
-					const answer = await plan([pair]);
+					const answer = await plan(declared);
 					expect(answer).toMatchObject({
 						status: 1,
 						persisted: false,

@@ -19713,14 +19713,37 @@ describe('PostgreSQL schema migration', () => {
 						mode: 'check',
 					}),
 				).resolves.toEqual({ kind: 'no-drift' });
-				// The same database under a schema that declares neither.
-				await expect(
-					migrate(model([employees(undefined)]), {
-						schema: target,
-						mode: 'check',
-					}),
-				).resolves.toEqual({ kind: 'no-drift' });
 			});
+
+			it.each(['check', 'apply'] as const)(
+				'refuses to %s a model that does not declare one the table has (#1784)',
+				async (mode) => {
+					const target = await created([employees([pair])]);
+					const refused = await refusalOf(
+						migrate(model([employees(undefined)]), { schema: target, mode }),
+					);
+					expect({
+						refusal: refused.refusal,
+						detail: refused.detail,
+						changes: refused.changes,
+					}).toEqual({
+						refusal: 'unsupported-change',
+						detail:
+							'converge refuses Drop UNIQUE constraint "employees_pair": UNIQUE ("area", "code")',
+						changes: [
+							{
+								kind: 'drop_unique_constraint',
+								table: 'employees',
+								details:
+									'Drop UNIQUE constraint "employees_pair": UNIQUE ("area", "code")',
+							},
+						],
+					});
+					expect(await uniques(target)).toEqual([
+						'employees_pair | UNIQUE (area, code)',
+					]);
+				},
+			);
 
 			it('refuses to add or change one on an existing table', async () => {
 				const target = await created([employees(undefined)]);

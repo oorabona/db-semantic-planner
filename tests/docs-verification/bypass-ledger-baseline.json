@@ -213,7 +213,7 @@
 		},
 		"packages/docs/guide/schema.md": {
 			"explicit-skip": 5,
-			"real-db-only": 1,
+			"real-db-only": 2,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/set-operations.md": {

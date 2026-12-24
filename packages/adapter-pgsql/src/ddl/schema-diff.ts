@@ -76,6 +76,8 @@ import {
 import {
 	addUniqueConstraintChange,
 	compareUniqueConstraints,
+	desiredUniqueConstraints,
+	uniqueConstraintForChange,
 	uniqueIndexHolds,
 	uniqueIndexMismatch,
 } from './unique-constraint.js';
@@ -119,6 +121,7 @@ export type ChangeKind =
 	| 'drop_check_constraint'
 	// UNIQUE constraints over several columns; the mismatch is diagnostic-only
 	| 'add_unique_constraint'
+	| 'drop_unique_constraint'
 	| 'unique_constraint_mismatch'
 	// ENUM types
 	| 'create_enum'
@@ -257,6 +260,8 @@ export interface CompareSchemataOptions {
 	 * The live UNIQUE constraints over several columns, when `db` is a copy that lost those of its introspection.
 	 */
 	readonly liveUniqueConstraints?: readonly PgObservedUniqueConstraint[];
+	/** The same for `schema`, when it is a copy of an introspected model. */
+	readonly desiredUniqueConstraints?: readonly PgObservedUniqueConstraint[];
 	/** Internal callers must already pass physical names; this value is ignored. */
 	dbCasing?: DbCasing;
 	/** Authored standalone-sequence names retained by the physical-model boundary. */
@@ -313,7 +318,8 @@ export class ExpressionCanonicalizationUnavailableError extends Error {
 export type ReferencedKeyKind =
 	| 'unique_index'
 	| 'primary_key'
-	| 'column_unique';
+	| 'column_unique'
+	| 'unique_constraint';
 
 export interface ReferencedKeyRemovalConflict {
 	readonly keyKind: ReferencedKeyKind;
@@ -512,6 +518,15 @@ export function compareSchemata(
 		(constraint) => constraint.table,
 	);
 
+	const desiredUniqueByTable = groupFacts(
+		desiredUniqueConstraints(
+			schema.tables.values(),
+			options?.desiredUniqueConstraints ??
+				observedPgConstraints(schema)?.unique,
+		),
+		(constraint) => constraint.table,
+	);
+
 	// 1. Tables that exist in schema but not in DB → create_table
 	for (const [name, schemaTable] of schemaTables) {
 		const readdress = declaredReaddresses.get(name);
@@ -609,7 +624,7 @@ export function compareSchemata(
 				});
 			}
 			changes.push(
-				...declaredPgUniqueConstraints(schemaTable).map(
+				...(desiredUniqueByTable.get(name) ?? []).map(
 					addUniqueConstraintChange,
 				),
 			);
@@ -689,10 +704,13 @@ export function compareSchemata(
 			namedLogicalPlan,
 		);
 		const uniqueConstraints = compareUniqueConstraints(
-			schemaTable,
+			desiredUniqueByTable.get(name) ?? [],
 			liveUniqueByTable.get(name) ?? [],
 		);
-		changes.push(...uniqueConstraints.mismatches);
+		changes.push(
+			...uniqueConstraints.mismatches,
+			...uniqueConstraints.undeclared,
+		);
 		compareIndexes(
 			schemaTable,
 			dbTable,
@@ -904,6 +922,9 @@ export function annotatePartialIndexNameConflicts(
 			typeof change.meta.constraintName === 'string'
 		) {
 			releases.set(change.meta.constraintName, change);
+		} else if (change.kind === 'drop_unique_constraint') {
+			const constraint = uniqueConstraintForChange(change);
+			if (constraint) releases.set(constraint.name, change);
 		}
 	}
 	return changes.map((change) => {
@@ -1004,6 +1025,18 @@ function referencedKeyRemovalForChange(
 				};
 	}
 
+	if (change.kind === 'drop_unique_constraint') {
+		const constraint = uniqueConstraintForChange(change);
+		return constraint === undefined
+			? undefined
+			: {
+					keyKind: 'unique_constraint',
+					table: change.table,
+					keyColumns: constraint.columns,
+					keyName: constraint.name,
+				};
+	}
+
 	return undefined;
 }
 
@@ -1033,6 +1066,7 @@ function formatReferencedKeyRemovalConflict(
 		unique_index: 'unique index',
 		primary_key: 'primary key',
 		column_unique: 'unique constraint',
+		unique_constraint: 'unique constraint',
 	}[conflict.keyKind];
 	const namedKey =
 		conflict.keyName === undefined
@@ -3057,6 +3091,7 @@ function buildSummary(changes: readonly SchemaChange[]): DiffSummary {
 			case 'drop_primary_key':
 			case 'drop_foreign_key':
 			case 'drop_check_constraint':
+			case 'drop_unique_constraint':
 				constraints.dropped++;
 				break;
 			case 'alter_foreign_key':
