@@ -36,6 +36,7 @@ import {
 	pgUniqueConstraintName,
 } from '../physical-model/index.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
+import { sqlStringLiteral } from '../sql-string-literal.js';
 import {
 	assertString,
 	escapeDiagnosticText,
@@ -1213,7 +1214,7 @@ function upCreateEnum(
 	const values = enumDef.values
 		.map((v) => {
 			validateEnumLabel(v, 'enum value');
-			return `'${v.replace(/'/g, "''")}'`;
+			return sqlStringLiteral(v);
 		})
 		.join(', ');
 	return `CREATE TYPE ${enumName} AS ENUM (${values});`;
@@ -1231,9 +1232,8 @@ function upAlterEnumAddValue(
 	const enumName = qualifyEnumType(enumDef, schemaName);
 	validateEnumLabel(value, 'enum value');
 	if (after !== undefined) validateEnumLabel(after, 'enum AFTER position');
-	const escaped = value.replace(/'/g, "''");
-	const position = after ? ` AFTER '${after.replace(/'/g, "''")}'` : '';
-	return `ALTER TYPE ${enumName} ADD VALUE IF NOT EXISTS '${escaped}'${position};`;
+	const position = after ? ` AFTER ${sqlStringLiteral(after)}` : '';
+	return `ALTER TYPE ${enumName} ADD VALUE IF NOT EXISTS ${sqlStringLiteral(value)}${position};`;
 }
 
 function upDropEnum(
@@ -1308,11 +1308,11 @@ function upAddComment(change: SchemaChange, schemaName?: string): string {
 	const comment = change.meta?.comment as string;
 	const target = change.meta?.target as string;
 	assertString(comment, 'migration comment');
-	const escaped = comment.replace(/'/g, "''");
+	const literal = sqlStringLiteral(comment);
 	if (target === 'table') {
-		return `COMMENT ON TABLE ${qualifyTable(change.table, schemaName)} IS '${escaped}';`;
+		return `COMMENT ON TABLE ${qualifyTable(change.table, schemaName)} IS ${literal};`;
 	}
-	return `COMMENT ON COLUMN ${qualifyTable(change.table, schemaName)}.${quoteIdent(change.column!, 'alias')} IS '${escaped}';`;
+	return `COMMENT ON COLUMN ${qualifyTable(change.table, schemaName)}.${quoteIdent(change.column!, 'alias')} IS ${literal};`;
 }
 
 function upSequenceName(
@@ -1811,7 +1811,7 @@ function changeToDownSQL(
 			const values = enumDef.values
 				.map((v) => {
 					validateEnumLabel(v, 'enum value');
-					return `'${v.replace(/'/g, "''")}'`;
+					return sqlStringLiteral(v);
 				})
 				.join(', ');
 			return {
@@ -1895,16 +1895,16 @@ function changeToDownSQL(
 			if (previousComment !== undefined && previousComment !== null) {
 				assertString(previousComment, 'previous migration comment');
 				if (previousComment.length > 0) {
-					const escaped = previousComment.replace(/'/g, "''");
+					const literal = sqlStringLiteral(previousComment);
 					if (target === 'table') {
 						return {
-							sql: `COMMENT ON TABLE ${qualifyTable(change.table, schemaName)} IS '${escaped}';`,
+							sql: `COMMENT ON TABLE ${qualifyTable(change.table, schemaName)} IS ${literal};`,
 							// Allowlisted: restores the recorded prior table comment.
 							destructive: false,
 						};
 					}
 					return {
-						sql: `COMMENT ON COLUMN ${qualifyTable(change.table, schemaName)}.${quoteIdent(change.column!, 'alias')} IS '${escaped}';`,
+						sql: `COMMENT ON COLUMN ${qualifyTable(change.table, schemaName)}.${quoteIdent(change.column!, 'alias')} IS ${literal};`,
 						// Allowlisted: restores the recorded prior column comment.
 						destructive: false,
 					};
@@ -1930,17 +1930,17 @@ function changeToDownSQL(
 			// warning path rather than throwing in assertString.
 			if (comment !== undefined && comment !== null) {
 				assertString(comment, 'migration comment');
-				const escaped = comment.replace(/'/g, "''");
+				const literal = sqlStringLiteral(comment);
 				if (target === 'table') {
 					return {
-						sql: `COMMENT ON TABLE ${qualifyTable(change.table, schemaName)} IS '${escaped}';`,
+						sql: `COMMENT ON TABLE ${qualifyTable(change.table, schemaName)} IS ${literal};`,
 						// Allowlisted: re-adds the dropped table comment from metadata.
 						destructive: false,
 					};
 				}
 				if (target === 'column') {
 					return {
-						sql: `COMMENT ON COLUMN ${qualifyTable(change.table, schemaName)}.${quoteIdent(change.column!, 'alias')} IS '${escaped}';`,
+						sql: `COMMENT ON COLUMN ${qualifyTable(change.table, schemaName)}.${quoteIdent(change.column!, 'alias')} IS ${literal};`,
 						// Allowlisted: re-adds the dropped column comment from metadata.
 						destructive: false,
 					};
