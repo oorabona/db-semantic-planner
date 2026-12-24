@@ -59,6 +59,7 @@ export type DriftType =
 	// UNIQUE constraints over several columns
 	| 'missing_unique_constraint'
 	| 'unique_constraint_mismatch'
+	| 'missing_unique_in_schema'
 	// ENUM types
 	| 'missing_enum_in_db'
 	| 'missing_enum_in_schema'
@@ -149,6 +150,10 @@ const CHANGE_TO_DRIFT: Record<
 	add_unique_constraint: {
 		type: 'missing_unique_constraint',
 		severity: 'error',
+	},
+	drop_unique_constraint: {
+		type: 'missing_unique_in_schema',
+		severity: 'info',
 	},
 	unique_constraint_mismatch: {
 		type: 'unique_constraint_mismatch',
@@ -305,6 +310,7 @@ const RAW_CATALOGUE_TEXT: ReadonlySet<DriftIssue['type']> = new Set([
 	'extension_schema_mismatch',
 	'missing_unique_constraint',
 	'unique_constraint_mismatch',
+	'missing_unique_in_schema',
 	'enum_value_mismatch',
 	'partition_mismatch',
 	'undeclared_partition',

@@ -200,6 +200,48 @@ expect(recreated.slice(2)).toEqual([
 ]);
 ```
 
+Declare every such constraint the database has. The comparison plans the removal of one the schema does not declare, as
+it does for a CHECK constraint, and it is a destructive change:
+
+```typescript
+// doctest: real-db-only — compares a schema with a database
+import {
+  comparePgDatabaseSchema,
+  createPgAdapter,
+  createPgPhysicalModel,
+  generateMigrationSQL,
+} from '@dbsp/adapter-pgsql';
+import { schema } from '@dbsp/core';
+
+await pool.query(`
+  CREATE SCHEMA unique_guide;
+  CREATE TABLE unique_guide.employees (area integer NOT NULL, badge integer NOT NULL,
+    CONSTRAINT employees_area_badge UNIQUE (area, badge));
+`);
+
+const planned = async (uniqueConstraints: { name: string; columns: string[] }[]) =>
+  generateMigrationSQL(
+    await comparePgDatabaseSchema(
+      createPgAdapter(pool),
+      createPgPhysicalModel({
+        mode: 'logical',
+        model: schema(
+          { employees: { area: 'integer', badge: 'integer' } },
+          { employees: { uniqueConstraints } },
+        ).model,
+        schema: 'unique_guide',
+      }),
+    ),
+  );
+
+expect(await planned([{ name: 'employees_area_badge', columns: ['area', 'badge'] }])).toEqual([]);
+expect(await planned([])).toEqual([
+  'ALTER TABLE "unique_guide"."employees" DROP CONSTRAINT IF EXISTS "employees_area_badge";',
+]);
+
+await pool.query('DROP SCHEMA unique_guide CASCADE');
+```
+
 `dbsp introspect` leaves a constraint out, with a warning, when its name is the one that dbsp computes for the UNIQUE
 constraint of a column: `employees_area_code_key` on a table `employees` whose column `area_code` is unique. A schema
 that declares both is refused. Rename the constraint in the database and export again to keep it.
@@ -213,8 +255,9 @@ that names both sides and plans nothing:
 
 Change the declaration or the database yourself.
 
-A constraint that the database has and the schema does not declare is not reported, so removing a
-declaration does not remove the constraint ([#1784](https://github.com/oorabona/db-semantic-planner/issues/1784)).
+A partition has a copy of each constraint of its parent, and `dbsp introspect` writes both. To remove the constraint,
+remove both declarations: while the schema declares the copy, the comparison reports it and does not plan the removal.
+`dbsp apply` does not remove the constraint of a table that has partitions: use the SQL of `generateMigrationSQL`.
 
 ## Relations
 

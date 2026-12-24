@@ -1067,35 +1067,35 @@ function uniqueDefinition(constraint: UniqueConstraintIR): string {
 }
 
 /**
- * The declared UNIQUE constraints that the current tables do not have under the
- * same name and definition. No rule adds one, so they are always unsupported.
- * The check reads only the declared side: a constraint that the schema does not
- * declare is not a difference.
+ * The UNIQUE constraints that a declared table does not have, under one name and
+ * definition, on both sides. No rule adds or removes one, so they are always
+ * unsupported.
  */
 function unmetUniqueConstraints(
 	engine: string,
 	desired: ModelIR,
 	current: ModelIR,
 ): ResourceAddress[] {
-	return [...desired.tables].flatMap(([key, table]) => {
-		const existing = new Map(
-			current
-				.getTable(key)
-				?.uniqueConstraints?.map((constraint) => [
-					constraint.name,
-					uniqueDefinition(constraint),
-				]),
+	const definitions = (table: TableIR | undefined) =>
+		new Map(
+			table?.uniqueConstraints?.map((constraint) => [
+				constraint.name,
+				uniqueDefinition(constraint),
+			]),
 		);
-		return (table.uniqueConstraints ?? [])
-			.filter(
-				(constraint) =>
-					existing.get(constraint.name) !== uniqueDefinition(constraint),
-			)
-			.map((constraint) => ({
+	return [...desired.tables].flatMap(([key, table]) => {
+		const existing = current.getTable(key);
+		if (existing === undefined && table.uniqueConstraints === undefined)
+			return [];
+		const wanted = definitions(table);
+		const live = definitions(existing);
+		return [...new Set([...wanted.keys(), ...live.keys()])]
+			.filter((name) => wanted.get(name) !== live.get(name))
+			.map((name) => ({
 				engine,
 				database: 'model',
 				kind: 'unique-constraint',
-				name: constraint.name,
+				name,
 				qualifiedBy: [table.name],
 			}));
 	});

@@ -315,6 +315,9 @@ interface RawCompositeUnique {
 	nulls_not_distinct: boolean;
 	is_deferrable: boolean;
 	initially_deferred: boolean;
+	parent_schema: string | null;
+	parent_table: string | null;
+	parent_name: string | null;
 	period: boolean;
 }
 
@@ -1098,11 +1101,19 @@ async function queryAllCatalogs(
 			   COALESCE((pg_catalog.to_jsonb(ix) ->> 'indnullsnotdistinct')::boolean, false) AS nulls_not_distinct,
 			   c.condeferrable AS is_deferrable,
 			   c.condeferred AS initially_deferred,
+			   parent_ns.nspname AS parent_schema,
+			   parent_rel.relname AS parent_table,
+			   parent.conname AS parent_name,
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period
 			 FROM pg_catalog.pg_constraint c
 			 JOIN pg_catalog.pg_class rel ON rel.oid = c.conrelid
 			 JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
 			 JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.conindid
+			 -- PostgreSQL 10 has no conparentid
+			 LEFT JOIN pg_catalog.pg_constraint parent
+			   ON parent.oid = (pg_catalog.to_jsonb(c) ->> 'conparentid')::oid
+			 LEFT JOIN pg_catalog.pg_class parent_rel ON parent_rel.oid = parent.conrelid
+			 LEFT JOIN pg_catalog.pg_namespace parent_ns ON parent_ns.oid = parent_rel.relnamespace
 			 WHERE c.contype = 'u'
 			   AND pg_catalog.array_length(c.conkey, 1) > 1
 			   AND ns.nspname = $1
@@ -2302,6 +2313,17 @@ async function readIntrospectionCatalog(
 					nullsNotDistinct: row.nulls_not_distinct,
 					deferrable: row.is_deferrable,
 					initiallyDeferred: row.initially_deferred,
+					...(row.parent_table === null || row.parent_name === null
+						? {}
+						: {
+								inheritedFrom: {
+									...(row.parent_schema === null || row.parent_schema === schema
+										? {}
+										: { schema: row.parent_schema }),
+									table: row.parent_table,
+									name: row.parent_name,
+								},
+							}),
 				})),
 		} satisfies PgObservedConstraints,
 		hierarchies,

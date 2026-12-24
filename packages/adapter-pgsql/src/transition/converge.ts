@@ -3141,6 +3141,7 @@ export async function convergePgPhysical(
 				change.kind === 'foreign_key_name_mismatch' ||
 				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
+				change.kind === 'drop_unique_constraint' ||
 				needsDataMigration(change);
 			const liveName = (change: SchemaChange) =>
 				String(

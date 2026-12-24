@@ -2107,6 +2107,38 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				},
 			);
 
+			it('takes one that is not enforced for the same declaration only', async (context) => {
+				const [version] = (await rows(
+					"SELECT current_setting('server_version_num')::int AS number",
+				)) as { number: number }[];
+				if (version!.number < 180000) context.skip();
+				await inherited('NOT ENFORCED');
+				expect(
+					summary(await compare(trees(fk({ notEnforced: true })))),
+				).toEqual([]);
+
+				const tables = trees(fk());
+				const diff = await compare(tables);
+				const reported = { kind: 'foreign_key_not_enforced', table: 'p' };
+				expect(summary(diff)).toEqual(
+					expect.arrayContaining([
+						{ kind: 'add_foreign_key', table: 'l' },
+						reported,
+					]),
+				);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(
+					await rows(
+						"SELECT conrelid::regclass::text AS name, conenforced AS enforced FROM pg_constraint WHERE contype = 'f' AND connamespace = '$S'::regnamespace ORDER BY 1, 2",
+					),
+				).toEqual([
+					{ name: `${target}.l`, enforced: false },
+					{ name: `${target}.l`, enforced: true },
+					{ name: `${target}.p`, enforced: false },
+				]);
+				expect(summary(await compare(tables))).toEqual([reported]);
+			});
+
 			it('validates it when only the partition declares it valid', async (context) => {
 				const [version] = (await rows(
 					"SELECT current_setting('server_version_num')::int AS number",

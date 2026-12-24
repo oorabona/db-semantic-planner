@@ -165,7 +165,9 @@ the partition. Identity columns are compared table by table.
 
 When the parent loses an index or a constraint that a partition has only through it, and
 the schema still declares it on the partition, the next comparison plans it there. A
-foreign key is planned at once.
+foreign key is planned at once. A
+[`UNIQUE` constraint over several columns](/guide/schema#unique-constraints-over-several-columns)
+stays on the parent instead, and the comparison reports it, until no partition declares it.
 
 A removal that involves partitions locks the tables first. The role that runs it
 needs the right to lock them, for example as their owner: owning only the schema is
@@ -256,7 +258,7 @@ DOWN does not restore everything:
 ## Keys and foreign keys
 
 `plan` refuses a change that removes or replaces a unique index, a primary key
-or a column's unique constraint when a foreign key in the compared schema
+or a unique constraint when a foreign key in the compared schema
 references the same columns, and so does `generateMigrationSQL` with
 `includeDestructive`. dbsp does not know which key backs that foreign key (#319):
 drop it, change the key and recreate it in a reviewed manual migration, then

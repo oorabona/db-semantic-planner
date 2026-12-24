@@ -73,8 +73,17 @@ transition planning; commands do not remap declared names themselves.
 `apply` adds a [UNIQUE constraint over several columns](/guide/schema#unique-constraints-over-several-columns)
 that a managed table lacks, before the foreign keys that need it, and refuses one
 that differs from the database. `plan` stores no plan while such a constraint is
-missing or different, and names it. `verify` reports both as errors
+missing, different or not declared, and names it. `verify` reports the first two as errors
 (`missing_unique_constraint`, `unique_constraint_mismatch`).
+
+`apply` removes such a constraint when the schema does not declare it: this is a
+destructive change of the presented plan, to accept with
+`--accept destructive-plan-accepted:<digest>`. It refuses to remove one that dbsp
+does not manage, such as a constraint added by hand, one that partitions have a copy of,
+and one that is the replica identity of its table. `verify` reports it as information
+(`missing_unique_in_schema`). Before the first `apply` on an existing database,
+write the schema with `dbsp introspect`, or add the constraints you want to keep to
+`uniqueConstraints`.
 
 A file written by `introspect --db-casing preserve` keeps the database's column
 names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.

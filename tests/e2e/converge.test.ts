@@ -10708,6 +10708,74 @@ describe('PostgreSQL schema migration', () => {
 		}
 	});
 
+	it('plans from the UNIQUE constraints of a snapshot and of a partitioned parent', async () => {
+		const pool = await getTestPool();
+		const source = `${schema}_unique_plan`;
+		await createSchema(source);
+		try {
+			await pool.query(
+				`CREATE TABLE "${source}".t (area integer, code integer, CONSTRAINT t_pair UNIQUE (area, code)) PARTITION BY LIST (area);
+				 CREATE TABLE "${source}".t_1 PARTITION OF "${source}".t FOR VALUES IN (1)`,
+			);
+			const fresh = await createPgAdapter(pool).introspect({ schema: source });
+			const copy = (
+				await pool.query<{ conname: string }>(
+					`SELECT conname FROM pg_constraint WHERE conrelid = '"${source}".t_1'::regclass`,
+				)
+			).rows[0]!.conname;
+			const declaring = (names: Record<string, string>) =>
+				model(
+					[...fresh.tables.values()].map((item) => ({
+						...item,
+						...(names[item.name] === undefined
+							? {}
+							: {
+									uniqueConstraints: [
+										{ name: names[item.name]!, columns: ['area', 'code'] },
+									],
+								}),
+					})),
+				);
+			const plan = async (target: ModelIR) =>
+				(
+					await planPgTransitionRun(
+						createPgPhysicalModel({
+							mode: 'physical',
+							model: target,
+							schema: source,
+						}),
+						(client, name) =>
+							createPgAdapter(client as unknown as pg.PoolClient, {
+								borrowedClient: true,
+							}).introspect(name === undefined ? {} : { schema: name }),
+						pool,
+						{ persist: false },
+					)
+				).compare.kind;
+			const recorded = Object.getOwnPropertySymbols(fresh).find(
+				({ description }) => description === 'PostgreSQL observed constraints',
+			)!;
+			const snapshot = Object.assign(declaring({}), {
+				[recorded]: (fresh as unknown as Record<symbol, unknown>)[recorded],
+			});
+			expect({
+				snapshot: await plan(snapshot),
+				parent: await plan(declaring({ t: 't_pair' })),
+				both: await plan(declaring({ t: 't_pair', t_1: copy })),
+				neither: await plan(declaring({})),
+			}).toEqual({
+				snapshot: 'no-drift',
+				parent: 'no-drift',
+				both: 'no-drift',
+				neither: 'unsupported',
+			});
+			await pool.query(`ALTER TABLE "${source}".t DROP CONSTRAINT t_pair`);
+			expect(await plan(snapshot)).toBe('unsupported');
+		} finally {
+			await dropSchema(source);
+		}
+	});
+
 	it('converges a nullable native column from an introspected model', async () => {
 		const pool = await getTestPool();
 		const source = `${schema}_catalogue_add`;
@@ -20116,14 +20184,37 @@ describe('PostgreSQL schema migration', () => {
 						mode: 'check',
 					}),
 				).resolves.toEqual({ kind: 'no-drift' });
-				// The same database under a schema that declares neither.
-				await expect(
-					migrate(model([employees(undefined)]), {
-						schema: target,
-						mode: 'check',
-					}),
-				).resolves.toEqual({ kind: 'no-drift' });
 			});
+
+			it.each(['check', 'apply'] as const)(
+				'refuses to %s a model that does not declare one the table has (#1784)',
+				async (mode) => {
+					const target = await created([employees([pair])]);
+					const refused = await refusalOf(
+						migrate(model([employees(undefined)]), { schema: target, mode }),
+					);
+					expect({
+						refusal: refused.refusal,
+						detail: refused.detail,
+						changes: refused.changes,
+					}).toEqual({
+						refusal: 'unsupported-change',
+						detail:
+							'converge refuses Drop UNIQUE constraint "employees_pair": UNIQUE ("area", "code")',
+						changes: [
+							{
+								kind: 'drop_unique_constraint',
+								table: 'employees',
+								details:
+									'Drop UNIQUE constraint "employees_pair": UNIQUE ("area", "code")',
+							},
+						],
+					});
+					expect(await uniques(target)).toEqual([
+						'employees_pair | UNIQUE (area, code)',
+					]);
+				},
+			);
 
 			it('refuses to add or change one on an existing table', async () => {
 				const target = await created([employees(undefined)]);
@@ -20291,7 +20382,8 @@ describe('PostgreSQL schema migration', () => {
 				await pool.query(`
 					CREATE TABLE "${target}".parents (id integer PRIMARY KEY, a integer, b integer);
 					CREATE UNIQUE INDEX parents_pair ON "${target}".parents (a, b);
-					CREATE TABLE "${target}".rooms (id int4range, held daterange, UNIQUE (id, held), UNIQUE (id, held WITHOUT OVERLAPS));
+					CREATE TABLE "${target}".rooms (id int4range, held daterange, UNIQUE (id, held WITHOUT OVERLAPS));
+					CREATE UNIQUE INDEX rooms_pair ON "${target}".rooms (id, held);
 					CREATE TABLE "${target}".children (id integer PRIMARY KEY, parent_id integer, other_id integer, room int4range, held daterange);
 					CREATE INDEX children_parent_id ON "${target}".children (parent_id);
 					CREATE INDEX children_other_id ON "${target}".children (other_id);
