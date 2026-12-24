@@ -9,9 +9,10 @@ PostgreSQL DDL APIs take a `PgPhysicalModel`, created once with
 same value to `generateDDL`, `compareSchemata`, and live comparison; an
 introspected model is wrapped with `mode: 'physical'` and is never mapped again.
 
-From an introspected model, `generateDDL` also recreates the UNIQUE constraints
-over several columns, under their own names, before the foreign keys. It leaves
-out a constraint when the model lacks its table or one of its columns. It throws
+`generateDDL` creates the UNIQUE constraints over several columns that the model
+[declares](/guide/schema#unique-constraints-over-several-columns), under their own
+names, before the foreign keys. From an introspected model, it recreates those of
+the database. It leaves out a recreated constraint when the model lacks its table or one of its columns. It throws
 when the generated DDL gives a constraint's name to another table, index or primary key.
 It also throws when a table of the model has a temporal foreign key (`PERIOD`),
 which it cannot recreate. If you remove that key and keep an ordinary one from the

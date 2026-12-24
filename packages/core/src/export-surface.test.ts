@@ -44,6 +44,8 @@ const rootTypeAdditions = [
 	'ReferenceLeaf',
 	'InferColumnValue',
 	'SetOperationOrderBySpec',
+	// Declared multi-column UNIQUE constraints (#1763).
+	'SchemaUniqueConstraintOptions',
 ];
 const internalAdditions = [
 	// The mutation value rule's leaf and resolver (ADR 0011 delivery 4).

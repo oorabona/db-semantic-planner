@@ -26,6 +26,7 @@ generated/
 
 # Test coverage
 coverage/
+!.github/coverage/
 
 # IDE
 .idea/
