@@ -2540,6 +2540,47 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 			]);
 		});
 
+		it('repairs an enum that an earlier release left out of order (#1831)', async () => {
+			// What an earlier release left: 'red' appended after the labels it preceded.
+			await executeDdl(
+				[
+					"CREATE TYPE $S.shade AS ENUM ('blue', 'green', 'red')",
+					'CREATE TABLE $S.paint (id integer, color $S.shade)',
+					"INSERT INTO $S.paint VALUES (1, 'red'), (2, 'green')",
+				].map(at),
+			);
+			const paint = [
+				table('paint', [
+					integer('id'),
+					text('color', { originalDbType: 'shade' }),
+				]),
+			];
+			const declared = { enums: shade('red', 'blue', 'green') };
+			const refusal = await migrate(await compare(paint, declared));
+			expect(refusal).toMatchObject({ name: 'DataMigrationRequiredError' });
+			expect((refusal as Error).message).toBe(
+				`Cannot reorder enum "shade" from ('blue', 'green', 'red') to ('red', 'blue', 'green'): PostgreSQL has no statement for it. Create a type with the declared order, convert each column that uses "shade" to it with USING column::text::new_type, drop "shade" and rename the new type\nWrite this data migration by hand, or pass includeDestructive: false to render the rest of the diff without its removals.`,
+			);
+			await executeDdl(
+				[
+					"CREATE TYPE $S.shade_ordered AS ENUM ('red', 'blue', 'green')",
+					'ALTER TABLE $S.paint ALTER COLUMN color TYPE $S.shade_ordered USING color::text::$S.shade_ordered',
+					'DROP TYPE $S.shade',
+					'ALTER TYPE $S.shade_ordered RENAME TO shade',
+				].map(at),
+			);
+			expect(await labels()).toEqual([{ labels: '{red,blue,green}' }]);
+			expect(
+				await rows(
+					'SELECT id, color::text AS label FROM $S.paint ORDER BY color',
+				),
+			).toEqual([
+				{ id: 1, label: 'red' },
+				{ id: 2, label: 'green' },
+			]);
+			expect((await compare(paint, declared)).changes).toEqual([]);
+		});
+
 		it('refuses a reorder that also adds a label (#1831)', async () => {
 			await executeDdl(
 				["CREATE TYPE $S.shade AS ENUM ('red', 'blue')"].map(at),

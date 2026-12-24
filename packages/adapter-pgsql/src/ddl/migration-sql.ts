@@ -1560,7 +1560,7 @@ function upAlterEnumAddValue(
 	const value = change.meta?.value as string;
 	const after = change.meta?.after as string | undefined;
 	const before = change.meta?.before as string | undefined;
-	if (!enumDef || typeof value !== 'string') return undefined;
+	if (!enumDef || value === undefined) return undefined;
 	// Enum identifiers are safely quoted; enum labels are validated against control-char injection
 	const enumName = qualifyEnumType(enumDef, schemaName);
 	validateEnumLabel(value, 'enum value');

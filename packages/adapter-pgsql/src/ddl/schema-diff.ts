@@ -3239,7 +3239,7 @@ function compareEnums(
 					kind: 'enum_value_order',
 					table: '',
 					destructive: true,
-					details: `Cannot reorder enum "${name}" from (${dbOrder.map((value) => `'${value}'`).join(', ')}) to (${declaredOrder.map((value) => `'${value}'`).join(', ')}): PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
+					details: `Cannot reorder enum "${name}" from (${dbOrder.map((value) => `'${value}'`).join(', ')}) to (${declaredOrder.map((value) => `'${value}'`).join(', ')}): PostgreSQL has no statement for it. Create a type with the declared order, convert each column that uses "${name}" to it with USING column::text::new_type, drop "${name}" and rename the new type`,
 					meta: { enum: dbEnum, declaredOrder, dbOrder },
 				});
 			}
