@@ -491,9 +491,13 @@ describe('E2E-004: Strategy Matrix', () => {
 		});
 	});
 
-	describe('Section I: every include strategy returns the relation', () => {
+	describe('Section I: non-recursive include results and cte refusals', () => {
 		const CTE_REFUSAL = (path: string) =>
-			`Invalid include: Include ${path} cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.`;
+			`Invalid include: Include ${path} cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default.`;
+		const chosen = (query: {
+			plan(): { decisions: readonly { type: string; choice?: unknown }[] };
+		}) =>
+			query.plan().decisions.find((d) => d.type === 'include-strategy')?.choice;
 		const ALICE = {
 			id: 1,
 			name: 'Alice Johnson',
@@ -525,18 +529,23 @@ describe('E2E-004: Strategy Matrix', () => {
 			}).withSchema(SCHEMA);
 		}
 
-		it.each(['join', 'lateral', 'json_agg', 'auto'] as const)(
+		it.each([
+			['join', 'join'],
+			['lateral', 'lateral'],
+			['json_agg', 'json_agg'],
+			['auto', 'json_agg'],
+		] as const)(
 			'returns the author of each post with %s',
-			async (strategy) => {
+			async (strategy, physical) => {
 				const orm = await blogOrm();
-				const posts = await orm
+				const query = orm
 					.select('posts')
 					.withPlanOptions({ defaultIncludeStrategy: strategy })
 					.columns(['id'])
 					.include('author')
-					.orderBy('id')
-					.all();
-				expect(posts).toEqual(authorsOfPosts);
+					.orderBy('id');
+				expect(chosen(query)).toBe(physical);
+				expect(await query.all()).toEqual(authorsOfPosts);
 			},
 		);
 
@@ -544,7 +553,7 @@ describe('E2E-004: Strategy Matrix', () => {
 			'returns the posts of each author with %s',
 			async (strategy) => {
 				const orm = await blogOrm();
-				const authors = await orm
+				const query = orm
 					.select('authors')
 					.withPlanOptions({ defaultIncludeStrategy: strategy })
 					.columns(['id'])
@@ -552,9 +561,9 @@ describe('E2E-004: Strategy Matrix', () => {
 						select: { type: 'fields', fields: ['id'] },
 						orderBy: [{ field: 'id', direction: 'asc' }],
 					})
-					.orderBy('id')
-					.all();
-				expect(authors).toEqual(postsOfAuthors);
+					.orderBy('id');
+				expect(chosen(query)).toBe('json_agg');
+				expect(await query.all()).toEqual(postsOfAuthors);
 			},
 		);
 
@@ -595,7 +604,7 @@ describe('E2E-004: Strategy Matrix', () => {
 				adapter: await getTestAdapter(),
 			});
 			expect(() => orm.select('posts').include('user').plan()).toThrow(
-				CTE_REFUSAL('include[0](user)'),
+				"Invalid include: Include include[0](user) cannot use 'cte', the includeStrategy hint of relation 'user': only a recursive include reads its relation through a CTE. Change that hint.",
 			);
 		});
 	});

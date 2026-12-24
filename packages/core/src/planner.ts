@@ -1443,10 +1443,14 @@ function processInclude(
 	const includeStrategy = resolution.strategy;
 	const optionPath = `${intentPath}(${fullPath})`;
 	// An ordinary CTE include joins its target and projects none of it (#1776).
+	// The message names the setting to change, not a replacement strategy:
+	// which one this include accepts depends on its options and the dialect.
 	if (includeStrategy === 'cte' && !isRecursiveInclude)
 		throw new InvalidOperationError(
 			'include',
-			`Include ${optionPath} cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.`,
+			resolution.source === 'relation hint'
+				? `Include ${optionPath} cannot use 'cte', the includeStrategy hint of relation '${relation.name}': only a recursive include reads its relation through a CTE. Change that hint.`
+				: `Include ${optionPath} cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default.`,
 		);
 
 	validateIncludeOptions(include, includeStrategy, intentPath, fullPath);
@@ -1960,6 +1964,13 @@ function getAlternativeStrategies(
 		)
 			return false;
 		if (include.join !== undefined && s !== 'join') return false;
+		// A nested lateral include of a to-many relation repeats the root row (#1987).
+		if (
+			s === 'lateral' &&
+			include.strategy !== 'flat' &&
+			isToManyInclude(relation)
+		)
+			return false;
 		if (include.where && s !== 'join') return false;
 		if (
 			(include.limit != null || include.orderBy !== undefined) &&

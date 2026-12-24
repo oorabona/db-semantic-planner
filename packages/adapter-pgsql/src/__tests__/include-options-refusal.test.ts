@@ -98,11 +98,17 @@ describe('include option refusals', () => {
 				}),
 			"Invalid include: Include include[0](posts) select must select all columns with 'lateral' strategy",
 		));
-	it('refuses cte on an include that is not recursive (#1776)', () =>
-		exactError(
-			() => compile({ relation: 'posts', limit: 1 }, 'cte'),
-			"Invalid include: Include include[0](posts) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.",
-		));
+	it.each([
+		['limit', { limit: 1 }],
+		['orderBy', { orderBy: [{ field: 'id', direction: 'asc' as const }] }],
+	] as const)(
+		'refuses cte with %s on an include that is not recursive (#1776)',
+		(_option, options) =>
+			exactError(
+				() => compile({ relation: 'posts', ...options }, 'cte'),
+				"Invalid include: Include include[0](posts) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default.",
+			),
+	);
 	it('refuses runtime expression order', () =>
 		exactError(
 			() =>

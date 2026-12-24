@@ -343,7 +343,7 @@ it('alternatives exclude every refused join data strategy', () => {
 			.include('posts')
 			.plan()
 			.decisions.find((d) => d.type === 'include-strategy')?.alternatives,
-	).toEqual(['lateral']);
+	).toEqual([]);
 });
 it('presence collision checks use physical snake case root outputs', () => {
 	const collisionModel = schema({

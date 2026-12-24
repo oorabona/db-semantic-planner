@@ -1216,6 +1216,7 @@ describe('#900 flat strategy precedence', () => {
 		expect(decision.reasoning).toBe(
 			'Relation users.posts (hasOne, cardinality: one) - using json_agg selected by nested output',
 		);
+		expect(decision.alternatives).toEqual(['join', 'lateral']);
 	});
 	it('flat alternatives respect dialect capabilities', () => {
 		const decision = resolve('auto', 'auto', {}, NO_CTE_CAPS).decisions.find(

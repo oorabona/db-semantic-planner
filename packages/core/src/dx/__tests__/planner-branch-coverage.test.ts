@@ -24,6 +24,7 @@ import {
 import type { QueryIntent } from '../../index.js';
 import { ModelIRImpl } from '../../model-impl.js';
 import { plan } from '../../planner.js';
+import { InvalidOperationError } from '../errors.js';
 import { ref, schema } from '../schema.js';
 
 /**
@@ -825,7 +826,55 @@ describe('planner: cte default on an ordinary include', () => {
 				defaultIncludeStrategy: 'cte',
 			}),
 		).toThrow(
-			"Invalid include: Include include[0](author) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.",
+			"Invalid include: Include include[0](author) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default.",
+		);
+	});
+
+	const refusal = (run: () => unknown, message: string) => {
+		expect(run).toThrow(InvalidOperationError);
+		expect(run).toThrow(new InvalidOperationError('include', message));
+	};
+
+	const nested: QueryIntent = {
+		type: 'select',
+		from: 'comments',
+		include: [
+			{ relation: 'post', join: 'left', include: [{ relation: 'author' }] },
+		],
+	};
+
+	it('refuses a cte default on a child include under a join parent', () => {
+		refusal(
+			() =>
+				plan(nested, simpleSchema, {
+					dialectCapabilities: POSTGRESQL_CAPABILITIES,
+					defaultIncludeStrategy: 'cte',
+				}),
+			"Include include[0].include[0](post.author) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default.",
+		);
+	});
+
+	it('refuses the cte hint of a child relation under a join parent', () => {
+		const hinted = schema({
+			users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				authorId: ref('users', { as: 'author', inverse: 'posts' }),
+			},
+			comments: {
+				id: { type: 'integer', primaryKey: true },
+				postId: ref('posts', { as: 'post', inverse: 'comments' }),
+			},
+		});
+		const relation = hinted.model.getRelation('posts.author');
+		if (!relation) throw new Error('Missing posts.author relation');
+		Object.assign(relation, { includeStrategy: 'cte' });
+		refusal(
+			() =>
+				plan(nested, hinted.model, {
+					dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				}),
+			"Include include[0].include[0](post.author) cannot use 'cte', the includeStrategy hint of relation 'author': only a recursive include reads its relation through a CTE. Change that hint.",
 		);
 	});
 });

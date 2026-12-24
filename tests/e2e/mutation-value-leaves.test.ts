@@ -20541,6 +20541,67 @@ copied | select id`;
 		});
 		afterEach(async () => fixture.end());
 
+		it.each(['final read', 'write source'] as const)(
+			'refuses an ordinary cte include in the %s of a composed write (#1776)',
+			async (place) => {
+				const definition = schema(tables);
+				const relation = definition.model.getRelation('posts.author');
+				if (relation === undefined)
+					throw new Error('Expected the author relation');
+				Object.assign(relation, { includeStrategy: 'cte' });
+				const adapter = createPgAdapter(fixture, { model: definition.model });
+				const read = (
+					from: string,
+					include: boolean,
+					fields = ['id', 'score'],
+				): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields },
+					...(include ? { include: [{ relation: 'author' }] } : {}),
+				});
+				const source = read('posts', place === 'write source');
+				const bundle: CompiledNqlQuery = {
+					bindings: new Map([['written', read('narrow', false)]]),
+					mutationBindings: new Map([
+						[
+							'written',
+							{
+								type: 'insert_from',
+								table: 'narrow',
+								source: 'observed',
+								sourceQuery: source,
+								columns: ['id', 'score'],
+								returning: ['id'],
+							},
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'walk',
+								base: read('users', false, ['id']),
+								step: read('walk', false, ['id']),
+								unionAll: false,
+							},
+						],
+						query: read('posts', place === 'final read'),
+					},
+				};
+				expect(() => adapter.compile(bundle)).toThrow(
+					new InvalidOperationError(
+						'include',
+						"Include include[0](author) cannot use 'cte', the includeStrategy hint of relation 'author': only a recursive include reads its relation through a CTE. Change that hint.",
+					),
+				);
+				expect(
+					(await fixture.query('SELECT count(*)::int AS n FROM narrow')).rows,
+				).toStrictEqual([{ n: 0 }]);
+			},
+		);
+
 		const fixtureOrm = (
 			defaultFilters: Record<string, WhereIntent> = {},
 			hooks?: ReturnType<typeof createHookManager>,

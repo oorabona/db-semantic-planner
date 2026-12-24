@@ -671,7 +671,7 @@ describe('planner coverage', () => {
 		).toThrow(UnsupportedStrategyError);
 	});
 
-	it('should provide alternatives based on dialect capabilities', () => {
+	it('lists no alternative to json_agg for a nested to-many include (#1987)', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'users',
@@ -690,8 +690,8 @@ describe('planner coverage', () => {
 		const includeDecision = report.decisions.find(
 			(d) => d.type === 'include-strategy',
 		);
-		expect(includeDecision?.alternatives).toBeDefined();
-		expect(includeDecision?.alternatives?.length).toBeGreaterThan(0);
+		expect(includeDecision?.choice).toBe('json_agg');
+		expect(includeDecision?.alternatives).toEqual([]);
 	});
 
 	it('should handle alternatives without capabilities', () => {

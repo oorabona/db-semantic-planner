@@ -142,7 +142,7 @@ Include `select` support by strategy:
 | `cte` | Recursive includes only: fields and all |
 | `lateral` | All columns only: omitted select, `all`, or fields `['*']` |
 
-A to-one join include with omitted `select` or `select: { type: 'all' }` returns every target column, enumerated with `"relation.column"` transport labels and declared public keys. Explicit field selection returns exactly those fields, with no unrequested primary key. A private presence marker distinguishes an existing row of null values from a missing row; hydration removes it. `hasMany` join includes are refused at planning and compilation, including join hints and defaults. Use `.join()`, NQL `| flat`, or a `json_agg`/`lateral` include instead.
+A to-one join include with omitted `select` or `select: { type: 'all' }` returns every target column, enumerated with `"relation.column"` transport labels and declared public keys. Explicit field selection returns exactly those fields, with no unrequested primary key. A private presence marker distinguishes an existing row of null values from a missing row; hydration removes it. `hasMany` join includes are refused at planning and compilation, including join hints and defaults. Use `.join()`, NQL `| flat`, or a `json_agg` include instead; a nested `lateral` include of a `hasMany` relation repeats the root row (#1987).
 
 A `belongsToMany` include of the query is refused in every strategy, including explicit strategies, hints and defaults. For a `tags` include, `plan()` throws:
 
@@ -336,7 +336,7 @@ console.log(dump.plan?.decisions);
 
 If the planner emits a performance warning (e.g., potential N+1), it appears in `dump.plan?.warnings`.
 
-`defaultIncludeStrategy` applies only to non-recursive includes. Recursive includes always use `cte`; a recursive relation hint must be `auto` or `cte`. A non-recursive include refuses a `cte` hint or default. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
+`defaultIncludeStrategy` applies only to non-recursive includes. Recursive includes always use `cte`; a recursive relation hint must be `auto` or `cte`. A non-recursive include with nested output refuses a `cte` hint or default; flat output refuses a `cte` hint and does not apply a `cte` default. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
 
 Include options are honoured or refused at every depth. Limits must be non-negative
 safe integers. `json_agg` honours field-only `orderBy` with or without a limit;
@@ -347,8 +347,8 @@ before aggregation, independently at each nested depth. Omitted null placement u
 Lateral limits order rows inside the subquery before limiting each parent;
 lateral `orderBy` without a limit is refused because flat row order is not
 observable without root ordering. Join refuses `orderBy` and `limit`; remove an
-explicit join or use `json_agg` or lateral for per-parent limits. Ordinary and
-recursive CTE includes refuse `limit` and `orderBy`, including nested includes.
+explicit join or use `json_agg`, or `lateral` with flat output, for per-parent
+limits. Recursive CTE includes refuse `limit` and `orderBy`, including nested includes.
 Include ordering accepts fields only; runtime expressions are refused with the
 include path and option. `json_agg` builds wide field projections and child
 properties independently in chunks of at most 50 key/value pairs joined with

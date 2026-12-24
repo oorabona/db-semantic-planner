@@ -20,7 +20,7 @@ describe('cteIncludeHandler errors', () => {
 		} as CompilerContext;
 		const decision = {
 			type: 'includeStrategy',
-			relation: 'posts',
+			relation: 'articles',
 			targetTable: 'posts',
 			sourceColumn: 'id',
 			targetColumn: 'user_id',
@@ -29,7 +29,7 @@ describe('cteIncludeHandler errors', () => {
 		expect(() =>
 			cteIncludeHandler.compile(decision, ctx, createCompilerState()),
 		).toThrow(
-			"Include 'posts' cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation.",
+			"Include 'articles' cannot use 'cte': only a recursive include reads its relation through a CTE.",
 		);
 	});
 });

@@ -875,7 +875,7 @@ The byte charge covers retained SQL, shape keys, read metadata and parameter pos
 
 ### Include Strategy Selection
 
-For non-recursive includes, the planner resolves explicit `include.join`, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then query shape. Explicit join refuses conflicting `json_agg`, `lateral`, or `cte` hints; a default only fills the gap. A `cte` hint or default on a non-recursive include is refused.
+For non-recursive includes, the planner resolves explicit `include.join`, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then query shape. Explicit join refuses conflicting `json_agg`, `lateral`, or `cte` hints; a default only fills the gap. A non-recursive include with nested output refuses `cte` from a relation hint or a default; flat output refuses a `cte` hint and does not apply a `cte` default.
 
 | Output shape | Automatic strategy | When |
 |--------------|--------------------|------|

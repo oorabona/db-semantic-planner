@@ -819,8 +819,9 @@ export function resolveReportIncludes(
 							'local',
 						)
 					: targetRange);
-			// Lateral reads the declared table, while a target the scope
-			// classifies as local takes no filter: refuse the pair (#1196).
+			// A lateral include of a target the scope classifies as local reads
+			// that CTE, which takes no default filter: refuse the pair while the
+			// declared table has one in force (#1196).
 			if (
 				!recursion &&
 				strategy === 'lateral' &&

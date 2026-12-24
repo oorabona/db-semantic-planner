@@ -5,7 +5,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](children) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation."
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -110,7 +110,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](children) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation."
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -215,7 +215,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -317,7 +317,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -383,7 +383,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -529,7 +529,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -634,7 +634,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -739,7 +739,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg, or join or lateral for a to-one relation."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
