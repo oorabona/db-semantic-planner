@@ -1,3 +1,4 @@
+import { isDate } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	escapeDiagnosticText,
@@ -1587,11 +1588,12 @@ const comparisonNames = new Set(['=', '<>', '<', '<=', '>', '>=', 'BETWEEN']);
 /**
  * Whether the driver sends a parameter as something other than NULL. An object
  * can choose its own text, and the placeholder of a reusable statement stands
- * for any value, so neither answers yes.
+ * for any value, so neither answers yes. A date is what the driver takes for
+ * one: it does not ask an object that only inherits from `Date`.
  */
 function sentAsValue(value: unknown): boolean {
 	return (
-		value instanceof Date ||
+		isDate(value) ||
 		(value !== null &&
 			!['object', 'function', 'undefined'].includes(typeof value))
 	);
@@ -1628,8 +1630,9 @@ function comparedColumns(node: Node, state: CompilerState): Node[] | undefined {
 
 /**
  * True for each row where a compiled condition is not `value`, a NULL included.
- * A comparison stays outside of any test, so that an index of its column can
- * find the rows. PostgreSQL has statistics for `IS NOT TRUE`, and none for a
+ * A comparison stays outside of any test, so that PostgreSQL can use an index of
+ * its column when the opposite comparison is one that the index serves, such as
+ * `<` for `>=`. PostgreSQL has statistics for `IS NOT TRUE`, and none for a
  * condition inside `COALESCE`.
  */
 function except(value: boolean, node: Node, state: CompilerState): Node {

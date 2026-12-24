@@ -7,7 +7,7 @@
  * sends nothing.
  */
 
-import { createOrm, eq, every, param, ref, schema } from '@dbsp/core';
+import { createOrm, eq, every, exprRef, param, ref, schema } from '@dbsp/core';
 import type pg from 'pg';
 import { Pool } from 'pg';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
@@ -939,6 +939,13 @@ describe('every() and a condition that is NULL (#1875)', () => {
 		["every(members, name = 'x' or id = 300)", [202, 203]],
 		["every(members, name = 'x' or name is null)", [200, 202, 203, 204]],
 		['every(members, name is null)', [202, 204]],
+		// A member without a name that has another id is enough for "not both",
+		// and not for "neither".
+		[
+			"every(members, not (name = 'x' and id = 999))",
+			[200, 201, 202, 203, 204],
+		],
+		["every(members, not (name = 'x' or id = 999))", [201, 202]],
 		["not every(members, name = 'x')", [200, 201, 204]],
 		["none(members, name = 'x')", [201, 202, 204]],
 	])('%s', async (condition, expected) => {
@@ -1008,6 +1015,11 @@ describe('every() and a condition that is NULL (#1875)', () => {
 		['not name = $', [202]],
 		["name = $ or name = 'x'", [202, 203]],
 		['name = $ and id > 0', [202]],
+		// One bound is enough to answer no, and never enough to answer yes.
+		['id between $ and 301', [202]],
+		['not (id between $ and 301)', [202, 203, 204]],
+		['id between 303 and $', [202]],
+		['not (id between 303 and $)', [200, 201, 202]],
 	])('a NULL value given by the caller: %s', async (condition, expected) => {
 		const [before, after] =
 			`teams | where every(members, ${condition}) | select id`.split('$');
@@ -1020,11 +1032,13 @@ describe('every() and a condition that is NULL (#1875)', () => {
 	});
 
 	it.each([
-		['a value first', ['x', null]],
-		['NULL first', [null, 'x']],
+		['the builder', 'a value first', ['x', null]],
+		['the builder', 'NULL first', [null, 'x']],
+		['NQL', 'a value first', ['x', null]],
+		['NQL', 'NULL first', [null, 'x']],
 	])(
-		'reads a value and NULL in turn with prepared statements: %s',
-		async (_order, turn) => {
+		'%s reads a value and NULL in turn with prepared statements: %s',
+		async (entry, _order, turn) => {
 			// One connection, so that a statement prepared for one form would be
 			// there for the other.
 			const pool = await getTestPool();
@@ -1040,27 +1054,26 @@ describe('every() and a condition that is NULL (#1875)', () => {
 						orm.tables.teams,
 						'members',
 					);
-				const reads = (value: string | null) => [
-					orm
-						.select('teams')
-						.columns(['id'])
-						.where(every(members, (m) => eq(m.name!, param(value)))),
-					orm.nql`teams | where every(members, name = ${value}) | select id`,
-				];
-				for (const value of [...turn, ...turn, ...turn, ...turn])
-					for (const read of reads(value)) {
-						expect(read.dump()).toMatchObject({
-							sql: `SELECT teams.id FROM ${SCHEMA}.teams WHERE NOT (EXISTS (SELECT 1 FROM ${SCHEMA}.members AS members_exists_0 WHERE teams.id = members_exists_0.team_id AND ${
-								value === null
-									? '(members_exists_0.name = $1) IS NOT TRUE'
-									: '(NOT (members_exists_0.name = $1) OR NOT (members_exists_0.name IS DISTINCT FROM NULL))'
-							}))`,
-							params: [value],
-						});
-						expect(byId(await read.all())).toEqual(
-							value === null ? [{ id: 202 }] : [{ id: 202 }, { id: 203 }],
-						);
-					}
+				for (const value of [...turn, ...turn, ...turn, ...turn]) {
+					const read =
+						entry === 'NQL'
+							? orm.nql`teams | where every(members, name = ${value}) | select id`
+							: orm
+									.select('teams')
+									.columns(['id'])
+									.where(every(members, (m) => eq(m.name!, param(value))));
+					expect(read.dump()).toMatchObject({
+						sql: `SELECT teams.id FROM ${SCHEMA}.teams WHERE NOT (EXISTS (SELECT 1 FROM ${SCHEMA}.members AS members_exists_0 WHERE teams.id = members_exists_0.team_id AND ${
+							value === null
+								? '(members_exists_0.name = $1) IS NOT TRUE'
+								: '(NOT (members_exists_0.name = $1) OR NOT (members_exists_0.name IS DISTINCT FROM NULL))'
+						}))`,
+						params: [value],
+					});
+					expect(byId(await read.all())).toEqual(
+						value === null ? [{ id: 202 }] : [{ id: 202 }, { id: 203 }],
+					);
+				}
 				const { rows } = await single.query(
 					"SELECT statement LIKE '%IS NOT TRUE%' AS guarded, count(*)::int AS n FROM pg_prepared_statements WHERE name LIKE 'dbsp_ps_%' GROUP BY 1 ORDER BY 1",
 				);
@@ -1073,6 +1086,69 @@ describe('every() and a condition that is NULL (#1875)', () => {
 			}
 		},
 	);
+
+	it('a row value whose fields are all NULL is a value', async () => {
+		// Member 300 holds two equal row values without a field, member 301 no
+		// row value in `b`.
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TYPE ${SCHEMA}.period AS (low integer, high integer);
+			ALTER TABLE ${SCHEMA}.members ADD COLUMN a ${SCHEMA}.period, ADD COLUMN b ${SCHEMA}.period;
+			UPDATE ${SCHEMA}.members SET a = ROW(NULL, NULL)::${SCHEMA}.period, b = ROW(NULL, NULL)::${SCHEMA}.period;
+			UPDATE ${SCHEMA}.members SET b = NULL WHERE id = 301;
+		`);
+		const periods = schema({
+			teams: { id: { type: 'integer', primaryKey: true } },
+			members: {
+				id: { type: 'integer', primaryKey: true },
+				team_id: ref('teams', { as: 'team', inverse: 'members' }),
+				a: 'text',
+				b: 'text',
+			},
+		});
+		const orm = createOrm({
+			schema: periods,
+			adapter: createPgAdapter(pool),
+		}).withSchema(SCHEMA);
+		const query = orm
+			.select('teams')
+			.columns(['id'])
+			.where(
+				every(
+					/* Exercise the existing string-inverse navigation. */ Reflect.get(
+						orm.tables.teams,
+						'members',
+					),
+					() => eq('a', exprRef('b')),
+				),
+			);
+		expect(query.dump().sql).toBe(
+			`SELECT teams.id FROM ${SCHEMA}.teams WHERE NOT (EXISTS (SELECT 1 FROM ${SCHEMA}.members AS members_exists_0 WHERE teams.id = members_exists_0.team_id AND (NOT (members_exists_0.a = members_exists_0.b) OR NOT (members_exists_0.a IS DISTINCT FROM NULL) OR NOT (members_exists_0.b IS DISTINCT FROM NULL))))`,
+		);
+		expect(byId(await query.all())).toEqual([
+			{ id: 200 },
+			{ id: 202 },
+			{ id: 203 },
+			{ id: 204 },
+		]);
+	});
+
+	it('finds the member that does not match with the index of its column', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			INSERT INTO ${SCHEMA}.members SELECT n, 203, 'n' || n FROM generate_series(1000, 20000) AS n;
+			CREATE INDEX members_name ON ${SCHEMA}.members (name);
+			ANALYZE ${SCHEMA}.teams, ${SCHEMA}.members;
+		`);
+		const read = (await scoped())
+			.nql`teams | where every(members, name != ${'n1234'}) | select id`;
+		expect(byId(await read.all())).toEqual([{ id: 201 }, { id: 202 }]);
+		const plan = String(await read.explain());
+		expect(plan.match(/Index Cond: .*/g)).toEqual([
+			"Index Cond: (name = 'n1234'::text)",
+			'Index Cond: (name IS NULL)',
+		]);
+	});
 
 	it('the builder gives the same rows', async () => {
 		const orm = await scoped();

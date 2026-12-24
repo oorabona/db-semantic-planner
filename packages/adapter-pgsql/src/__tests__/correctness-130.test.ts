@@ -411,6 +411,11 @@ describe('every() counts a NULL condition as a counterexample (#1875)', () => {
 			`(${p('published')} = $1) IS NOT TRUE`,
 		],
 		[
+			'an undefined parameter',
+			eq('published', param(undefined)),
+			`(${p('published')} = $1) IS NOT TRUE`,
+		],
+		[
 			'a parameter without a value beside one with a value',
 			and(eq('published', param(null)), eq('id', 1)),
 			`((${p('published')} = $1) IS NOT TRUE OR NOT (${p('id')} = $2) OR ${noValue('id')})`,
@@ -418,6 +423,16 @@ describe('every() counts a NULL condition as a counterexample (#1875)', () => {
 		[
 			'an object that chooses the text it is sent as',
 			eq('title', { toPostgres: () => null }),
+			`(${p('title')} = $1) IS NOT TRUE`,
+		],
+		[
+			'an object that inherits from Date and chooses its text',
+			eq(
+				'title',
+				Object.assign(Object.create(Date.prototype), {
+					toPostgres: () => null,
+				}),
+			),
 			`(${p('title')} = $1) IS NOT TRUE`,
 		],
 		[

@@ -837,10 +837,11 @@ function scoped<T extends object>(intent: T, field: unknown): T {
  * In root SELECT WHERE the relationFilter path and keys resolve at plan();
  * unqualified filter fields bind to the target range.
  *
- * The related records are those the query reads: a read applies the target's
- * default filter unless it opts out, a mutation's WHERE applies none. One for
- * which the condition is NULL does not match it, so its parent is left out.
- * A parent without related records is kept.
+ * The related records are those the query reads. A read of a table applies its
+ * default filter unless it opts out; a read of a CTE applies none. A relation
+ * in the WHERE of a mutation applies none either, but a read given to that
+ * WHERE keeps its own. A record for which the condition is NULL does not match
+ * it, so its parent is left out. A parent without related records is kept.
  *
  * @param relation - RelationRef from schema (e.g., users.posts)
  * @param filter - Callback that receives relation and returns a filter condition
@@ -852,7 +853,7 @@ function scoped<T extends object>(intent: T, field: unknown): T {
  * orm.from(users)
  *   .where(every(users.posts, p => eq(p.published, true)))
  *
- * // SQL: ... WHERE NOT EXISTS (
+ * // Same rows as: ... WHERE NOT EXISTS (
  * //   SELECT 1 FROM posts WHERE posts.author_id = users.id AND (posts.published = true) IS NOT TRUE
  * // )
  * ```
