@@ -543,6 +543,7 @@ import {
 	declaredTable,
 	identifierText,
 	queryLocal,
+	resolveDeclaredIdentifier,
 	type SqlIdentifier,
 } from './sql-identifier.js';
 import {
@@ -561,8 +562,8 @@ import {
 } from './transaction-timeouts.js';
 import { validateIdentifier } from './validate.js';
 import {
-	declaredTableNamed,
 	disambiguateNqlWriteSources,
+	tableRead,
 } from './write-source-names.js';
 import {
 	isCatalogUuidColumn,
@@ -5063,13 +5064,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			...(bundle.runtimeBindings?.keys() ?? []),
 			...(bundle.mutationBindings?.keys() ?? []),
 		]);
-		const retainReadScope = (
-			read: QueryIntent,
-			position: number,
-			physical = false,
-		): void => {
+		const retainReadScope = (read: QueryIntent, position: number): void => {
 			for (const name of legacyReadSources(read, model))
-				retainBinding(name, position, physical);
+				retainBinding(name, position);
 			const select = read.select;
 			const aggregates =
 				select?.type === 'aggregate'
@@ -5095,24 +5092,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			}
 		};
 		const legacyVisited = new Set<string>();
-		// The bindings that a write reads by name alone: their tables are physical.
-		const physicalReads = new Set<string>();
-		const retainBinding = (
-			name: string,
-			before: number,
-			physical = false,
-		): void => {
+		const retainBinding = (name: string, before: number): void => {
 			const position = bindingPositions.get(name);
 			if (position === undefined || position >= before) return;
 			referencedBeforeLeaf.add(name);
 			if (capturedBindings.has(name)) return;
-			if (legacyVisited.has(name) && (!physical || physicalReads.has(name)))
-				return;
-			if (physical) physicalReads.add(name);
+			if (legacyVisited.has(name)) return;
 			legacyVisited.add(name);
 			const read = bundle.bindings?.get(name);
-			if (read !== undefined)
-				retainReadScope(read, position, physical || finalNames.has(name));
+			if (read !== undefined) retainReadScope(read, position);
 		};
 		for (const [position, name] of orderedBindings.entries()) {
 			const mutation = bundle.runtimeBindings?.has(name)
@@ -5135,16 +5123,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						mutation.source,
 						model,
 					)) {
-						retainBinding(name, position, true);
+						retainBinding(name, position);
 					}
 				}
 				if (mutation.sourceKind !== 'declared')
-					retainBinding(
-						mutation.source,
-						position,
-						mutation.sourceKind === undefined &&
-							mutation.sourceQuery === undefined,
-					);
+					retainBinding(mutation.source, position);
 				if (
 					mutation.sourceKind === undefined &&
 					mutation.sourceQuery !== undefined &&
@@ -5419,22 +5402,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				bindingProjections.get(queryIntent.from)?.sourceTypeUnresolved
 					? { ...compiled, sourceTypeUnresolved: true }
 					: compiled;
-			const body = requireStatementAst(compiled, `NQL binding '${name}'`);
-			const hidden =
-				rawCteNames.size > 0 &&
-				physicalReads.has(name) &&
-				!shadowedBindings.has(name)
-					? declaredTableNamed(body, finalNames)
-					: undefined;
-			if (hidden !== undefined)
-				throw new InvalidOperationError(
-					'NQL write source',
-					`The read binding '${name}' uses the physical table '${hidden}' with a recursive CTE namesake. Give the CTE a distinct name.`,
-				);
 			ctes.push(
 				commonTableExpression(
 					cteName,
-					shiftParameters(body, parameters.length),
+					shiftParameters(
+						requireStatementAst(compiled, `NQL binding '${name}'`),
+						parameters.length,
+					),
 				),
 			);
 			parameters.push(...compiled.parameters);
@@ -5499,6 +5473,53 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingProjections,
 			writeSources,
 		);
+		const boundWrites = bindingNamesInOrder.map((name) =>
+			bundle.runtimeBindings?.has(name)
+				? undefined
+				: bundle.mutationBindings?.get(name),
+		);
+		// Under WITH RECURSIVE the final CTEs hide a table of their name from every
+		// binding. Only a write whose source has its own query may read the CTE.
+		if (
+			resolvedLocalProjections === undefined &&
+			rawCteNames.size > 0 &&
+			boundWrites.some(
+				(write) =>
+					write !== undefined &&
+					!(
+						(write.type === 'insert_from' || write.type === 'upsert_from') &&
+						write.sourceKind === undefined &&
+						write.sourceQuery !== undefined &&
+						write.where === undefined
+					),
+			)
+		) {
+			const tables = new Set(
+				[...model.tables.keys()]
+					.map((table) =>
+						identifierText(
+							resolveDeclaredIdentifier(
+								deps.declaredNames,
+								deps.dbCasing ?? 'preserve',
+								{ kind: 'table', table },
+							),
+						),
+					)
+					.filter((table) => finalNames.has(table)),
+			);
+			for (const [position, name] of bindingNamesInOrder.entries()) {
+				// The CTE gets a private name for these reads.
+				const type = boundWrites[position]?.type;
+				if (type === 'insert_from' || type === 'upsert_from') continue;
+				const table = tableRead(ctes[position], tables);
+				if (table !== undefined)
+					throw new InvalidOperationError(
+						'NQL write source',
+						`The ${type ?? 'read'} binding '${name}' uses the physical table '${table}' with a recursive CTE namesake. Give the CTE a distinct name.`,
+					);
+			}
+		}
+
 		if (
 			resolvedLocalProjections === undefined &&
 			rawCteNames.size > 0 &&

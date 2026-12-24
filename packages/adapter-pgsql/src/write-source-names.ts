@@ -38,23 +38,18 @@ function statementFields(node: Node | undefined): StatementFields | undefined {
 		: undefined;
 }
 
-/** The first of these names that the statement reads as a table without a schema. */
-export function declaredTableNamed(
+/** The first of these tables that the statement names without a schema. */
+export function tableRead(
 	node: unknown,
-	names: ReadonlySet<string>,
+	tables: ReadonlySet<string>,
 ): string | undefined {
 	if (node === null || typeof node !== 'object') return undefined;
 	const range = (node as { RangeVar?: RangeVar }).RangeVar;
-	if (range !== undefined)
-		return isDeclaredRangeVar(range) &&
-			!range.schemaname &&
-			range.relname !== undefined &&
-			names.has(range.relname)
-			? range.relname
-			: undefined;
+	if (range?.relname !== undefined && !range.schemaname)
+		return tables.has(range.relname) ? range.relname : undefined;
 	for (const child of Object.values(node)) {
-		const found = declaredTableNamed(child, names);
-		if (found !== undefined) return found;
+		const table = tableRead(child, tables);
+		if (table !== undefined) return table;
 	}
 	return undefined;
 }

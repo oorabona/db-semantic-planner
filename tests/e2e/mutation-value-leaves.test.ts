@@ -61,6 +61,7 @@ import {
 import type {
 	CompiledNqlQuery,
 	ModelIR,
+	MutationIntent,
 	QueryIntent,
 	WhereIntent,
 } from '@dbsp/types';
@@ -22036,6 +22037,29 @@ second | select id, score`,
 						},
 					],
 				],
+				'joined table': [
+					[
+						'observed',
+						{
+							...fields('posts'),
+							joins: [
+								{
+									type: 'inner',
+									table: 'dep',
+									alias: 'joined',
+									on: eq('joined.id', exprRef('posts.id')),
+								},
+							],
+							select: {
+								type: 'expressions',
+								columns: [
+									exprRef('joined.id').as('id').intent,
+									exprRef('joined.score').as('score').intent,
+								],
+							},
+						},
+					],
+				],
 			} satisfies Record<string, readonly (readonly [string, QueryIntent])[]>;
 
 			beforeEach(async () => {
@@ -22065,6 +22089,216 @@ second | select id, score`,
 				},
 			);
 
+			const target = {
+				table: 'narrow',
+				columns: ['id', 'score'],
+				returning: ['id', 'score'],
+			} as const;
+			const upsert = { ...target, ...writes.upsert } as const;
+			const named = { ...upsert, source: 'observed' } as const;
+			const observed = ['observed', fields('dep')] as const;
+			const inObserved = inSubquery('id', subquery('observed').select('id'));
+			const simple = {
+				kind: 'simpleCte',
+				name: 'dep',
+				query: { ...fields('posts'), where: eq('id', 2) },
+			} as const;
+			const statement = (
+				mutations: Record<string, MutationIntent>,
+				bindings: readonly (readonly [string, QueryIntent])[],
+				options: {
+					readonly later?: readonly (readonly [string, QueryIntent])[];
+					readonly ctes?: NonNullable<CompiledNqlQuery['cteQuery']>['ctes'];
+					readonly read?: string;
+				} = {},
+			): CompiledNqlQuery => ({
+				bindings: new Map([
+					...bindings,
+					...Object.keys(mutations).map(
+						(name) => [name, fields('narrow')] as const,
+					),
+					...(options.later ?? []),
+				]),
+				mutationBindings: new Map(Object.entries(mutations)),
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: options.ctes ?? [recursive('dep')],
+					query: fields(options.read ?? 'written'),
+				},
+			});
+
+			it.each([
+				{
+					form: 'an update that reads the binding',
+					reader: "read binding 'observed'",
+					refused: statement(
+						{
+							written: {
+								type: 'update',
+								table: 'narrow',
+								set: { score: 99 },
+								where: inObserved,
+								returning: ['id', 'score'],
+							},
+						},
+						[observed],
+					),
+				},
+				{
+					form: 'a delete whose condition names the table',
+					reader: "delete binding 'written'",
+					refused: statement(
+						{
+							written: {
+								type: 'delete',
+								table: 'narrow',
+								where: inSubquery('id', subquery('dep').select('id')),
+								returning: ['id', 'score'],
+							},
+						},
+						[],
+					),
+				},
+				{
+					form: 'a write with a condition beside its source query',
+					reader: "read binding 'observed'",
+					refused: statement(
+						{
+							written: {
+								...upsert,
+								source: 'posts',
+								sourceQuery: fields('posts'),
+								where: inObserved,
+							},
+						},
+						[observed],
+					),
+				},
+				{
+					form: 'a write that follows one with a source query',
+					reader: "read binding 'observed'",
+					refused: statement(
+						{
+							first: { ...named, sourceQuery: fields('observed') },
+							written: named,
+						},
+						[observed],
+					),
+				},
+				{
+					form: 'a write whose declared source has a query',
+					reader: "read binding 'observed'",
+					refused: statement(
+						{
+							written: {
+								...upsert,
+								source: 'posts',
+								sourceKind: 'declared',
+								sourceQuery: fields('posts'),
+							},
+						},
+						[observed],
+					),
+				},
+				{
+					form: 'a write from a binding that comes after it',
+					reader: "read binding 'observed'",
+					refused: statement({ written: named }, [], { later: [observed] }),
+				},
+				{
+					form: 'a write that does not read the binding',
+					reader: "read binding 'observed'",
+					refused: statement({ written: { ...upsert, source: 'posts' } }, [
+						observed,
+					]),
+				},
+				{
+					form: 'a write from a binding that also has the name of the table',
+					reader: "read binding 'dep'",
+					refused: statement({ written: { ...upsert, source: 'dep' } }, [
+						['dep', fields('dep')],
+					]),
+				},
+				{
+					form: 'a CTE that does not recurse, beside one that does',
+					reader: "read binding 'observed'",
+					refused: statement({ written: named }, [observed], {
+						ctes: [simple, recursive('walk')],
+					}),
+				},
+			])('refuses $form', async ({ reader, refused }) => {
+				const adapter = createPgAdapter(fixture, { model });
+				await fixture.query('INSERT INTO narrow VALUES (2, 20), (3, 30)');
+				expect(() => adapter.compile(refused)).toThrow(
+					`Invalid NQL write source: The ${reader} uses the physical table 'dep' with a recursive CTE namesake. Give the CTE a distinct name.`,
+				);
+				expect(
+					(await fixture.query('SELECT id, score FROM narrow ORDER BY id'))
+						.rows,
+				).toStrictEqual([
+					{ id: 2, score: 20 },
+					{ id: 3, score: 30 },
+				]);
+			});
+
+			it('refuses a CTE that has the SQL name of the table', () => {
+				const adapter = createPgAdapter(fixture, {
+					model: schema({ ...tables, sourceRows: tables.narrow }).model,
+					dbCasing: 'snake_case',
+				});
+				expect(() =>
+					adapter.compile(
+						statement(
+							{ written: named },
+							[['observed', fields('sourceRows')]],
+							{ ctes: [recursive('source_rows')] },
+						),
+					),
+				).toThrow(
+					"Invalid NQL write source: The read binding 'observed' uses the physical table 'source_rows' with a recursive CTE namesake. Give the CTE a distinct name.",
+				);
+			});
+
+			it.each([
+				{
+					form: 'copies the row of the table when the final WITH does not recurse',
+					compiled: statement({ written: named }, [observed], {
+						ctes: [simple],
+					}),
+					sql: 'WITH observed AS (SELECT dep.id, dep.score FROM dep), written AS (INSERT INTO narrow (id, score) SELECT observed.id AS id, observed.score AS score FROM observed ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING narrow.id AS id, narrow.score AS score), dep AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1) SELECT written.id, written.score FROM written',
+					returned: [{ id: 3, score: 73 }],
+					rows: [{ id: 3, score: 73 }],
+				},
+				{
+					form: 'copies the row of the table when the write names it',
+					compiled: statement({ written: { ...upsert, source: 'dep' } }, []),
+					sql: 'WITH RECURSIVE written AS (INSERT INTO narrow (id, score) SELECT dep.id AS id, dep.score AS score FROM dep ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING narrow.id AS id, narrow.score AS score), __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1 UNION SELECT __dbsp_write_source_1.id, __dbsp_write_source_1.score FROM __dbsp_write_source_1) SELECT written.id, written.score FROM written',
+					returned: [{ id: 3, score: 73 }],
+					rows: [{ id: 3, score: 73 }],
+				},
+				{
+					form: 'reads the CTE when the bundle writes nothing',
+					compiled: statement({}, [observed], { read: 'observed' }),
+					sql: 'WITH RECURSIVE observed AS (SELECT dep.id, dep.score FROM dep), dep AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1 UNION SELECT dep.id, dep.score FROM dep) SELECT observed.id, observed.score FROM observed',
+					returned: [{ id: 2, score: 1 }],
+					rows: [],
+				},
+			])('$form', async (expected) => {
+				const adapter = createPgAdapter(fixture, { model });
+				const compiled = adapter.compile<{ id: number; score: number }>(
+					expected.compiled,
+				);
+				expect
+					.soft([compiled.sql, compiled.parameters])
+					.toStrictEqual([expected.sql, [2]]);
+				expect(await adapter.execute(compiled)).toStrictEqual(
+					expected.returned,
+				);
+				expect(
+					(await fixture.query('SELECT id, score FROM narrow')).rows,
+				).toStrictEqual(expected.rows);
+			});
+
 			it.each([
 				{
 					form: 'the CTE has another name',
@@ -22072,6 +22306,7 @@ second | select id, score`,
 					bindings: reads.source,
 					ctes: ['walk'],
 					options: undefined,
+					parameters: [2],
 					sql: 'WITH RECURSIVE observed AS (SELECT dep.id, dep.score FROM dep), written AS (INSERT INTO narrow (id, score) SELECT observed.id AS id, observed.score AS score FROM observed RETURNING narrow.id AS id, narrow.score AS score), walk AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1 UNION SELECT walk.id, walk.score FROM walk) SELECT written.id, written.score FROM written',
 				},
 				{
@@ -22080,6 +22315,7 @@ second | select id, score`,
 					bindings: reads.source,
 					ctes: ['dep'],
 					options: { schemaName: 'pg_temp' },
+					parameters: [2],
 					sql: 'WITH RECURSIVE observed AS (SELECT dep.id, dep.score FROM pg_temp.dep), written AS (INSERT INTO pg_temp.narrow (id, score) SELECT observed.id AS id, observed.score AS score FROM observed RETURNING narrow.id AS id, narrow.score AS score), dep AS (SELECT posts.id, posts.score FROM pg_temp.posts WHERE posts.id = $1 UNION SELECT dep.id, dep.score FROM dep) SELECT written.id, written.score FROM written',
 				},
 				{
@@ -22091,17 +22327,20 @@ second | select id, score`,
 					] as const,
 					ctes: ['peer', 'dep'],
 					options: { schemaName: 'pg_temp' },
+					parameters: [2, 2],
 					sql: 'WITH RECURSIVE relay AS (SELECT dep.id, dep.score FROM pg_temp.dep), __dbsp_write_source_1 AS (SELECT relay.id, relay.score FROM relay), written AS (INSERT INTO pg_temp.narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id, narrow.score AS score), peer AS (SELECT posts.id, posts.score FROM pg_temp.posts WHERE posts.id = $1 UNION SELECT peer.id, peer.score FROM peer), dep AS (SELECT posts.id, posts.score FROM pg_temp.posts WHERE posts.id = $2 UNION SELECT dep.id, dep.score FROM dep) SELECT written.id, written.score FROM written',
 				},
 			])(
 				'copies the row of the table when $form',
-				async ({ source, bindings, ctes, options, sql }) => {
+				async ({ source, bindings, ctes, options, sql, parameters }) => {
 					const adapter = createPgAdapter(fixture, { model });
 					const compiled = adapter.compile(
 						bundle(writes.insert, source, bindings, ctes),
 						options,
 					);
-					expect.soft(compiled.sql).toBe(sql);
+					expect
+						.soft([compiled.sql, compiled.parameters])
+						.toStrictEqual([sql, parameters]);
 					await adapter.execute(compiled);
 					expect(
 						(await fixture.query('SELECT id, score FROM narrow')).rows,
