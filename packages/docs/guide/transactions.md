@@ -71,6 +71,60 @@ Pass the limits in the second argument to `orm.transaction()`. The adapter appli
 
 When either session-ending limit expires, `transaction()` rejects with `PgTransactionSessionTimeoutError` from `@dbsp/adapter-pgsql`. Its `timeout` identifies the PostgreSQL setting, and `cause` retains the PostgreSQL error. PostgreSQL ends the connection and rolls back the physical transaction.
 
+## PostgreSQL settings for one transaction
+
+`setTransactionParameters()` from `@dbsp/adapter-pgsql` sets PostgreSQL parameters for the current transaction only. The values last as long as with `SET LOCAL`. Give it the `tx` of the callback:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { setTransactionParameters } from '@dbsp/adapter-pgsql';
+
+const readWorkMem = async (on: Pick<typeof orm, 'sql'>) => {
+  const [row] = await on.sql<{ work_mem: string }>('SHOW work_mem').all();
+  if (!row) throw new Error('SHOW returns one row');
+  return row.work_mem;
+};
+
+await orm.withPinnedConnection(async (pinned) => {
+  const before = await readWorkMem(pinned);
+  const wanted = before === '64MB' ? '32MB' : '64MB';
+
+  const inside = await pinned.transaction(async (tx) => {
+    await setTransactionParameters(tx, { work_mem: wanted });
+    // The queries of `tx` now run with this setting.
+    return readWorkMem(tx);
+  });
+
+  const after = await readWorkMem(pinned);
+  if (inside !== wanted || after !== before) {
+    throw new Error('the setting should hold inside the transaction only');
+  }
+});
+```
+
+Names and values are sent as bound parameters, in one statement. Values are strings, numbers or booleans. The call rejects with `PgTransactionOptionsError`, before it sends anything, outside a transaction or for any other kind of value. It is meant for the `tx` of `orm.transaction()`, not for a client you lent to dbsp, even with `managedTransactions: true`.
+
+- **How long it holds.** Until the transaction ends. A nested transaction that rolls back restores the previous value. One that succeeds passes its value on to the parent, except for a time limit the nested transaction received in its own options.
+- **What can remain.** The value goes away, but something PostgreSQL did with it can stay on the connection. For example, a temporary table sizes the session's buffers from `temp_buffers`, `seed` changes the next `random()` values, and a dotted name the session did not know before can read as an empty string instead of being unknown.
+- **Order.** PostgreSQL applies the parameters of one call in no specified order. When one depends on another, use two calls.
+- **Snapshot.** The call sends a query, unless it is refused or has no parameter. As the first query of a `repeatable read` or `serializable` transaction, it fixes the snapshot, so later queries do not see what others commit after it. `SET LOCAL` does not do that.
+- **Extensions.** Parameters such as pgvector's `hnsw.ef_search` can be set before the extension's library is loaded in the session. PostgreSQL then accepts a misspelled name or an invalid value. When the library loads, PostgreSQL ignores an invalid value with a warning, and the previous valid value or the default applies. It also removes an unknown name with a warning, if the extension reserves its prefix. An unknown name without a dot is rejected at once.
+- **Isolation level and access mode.** Choose them with the `isolationLevel` and `readOnly` options when dbsp opens the transaction. PostgreSQL refuses to change `transaction_isolation` or `transaction_deferrable` here, or to turn `transaction_read_only` off.
+- **Time limits.** Setting `lock_timeout` or `statement_timeout` this way changes PostgreSQL's value only. The options of `orm.transaction()` decide which expired limits dbsp reports with its own errors.
+
+Three parameters are refused:
+
+- `client_encoding`, because the driver always writes UTF-8.
+- `transaction_timeout` and `idle_in_transaction_session_timeout`, because their expiry ends the session. Use the options of `orm.transaction()`, so that dbsp handles it: `transactionTimeoutMs` on the outermost call, and `idleInTransactionTimeoutMs`.
+
+::: warning Settings that change what you read or write
+- `DateStyle`: keep an ISO style, such as `ISO, DMY`. With another style, the driver's default parsers can return `null` for dates and timestamps.
+- `IntervalStyle`: with `iso_8601`, the driver's default parser returns an interval as an empty object.
+- `array_nulls`: with `off`, PostgreSQL reads a `NULL` in an array sent as text as the word `NULL`. See [Mutations](./mutations).
+- `search_path`: it also decides which tables, types, functions and operators PostgreSQL finds when dbsp writes them without a schema, such as pgvector's `<=>`. To choose the schema of your tables, use `orm.withSchema()`.
+- `standard_conforming_strings`: PostgreSQL reads the text you write in `tx.sql()` and `raw()` with the value you chose.
+:::
+
 ## Aborting with a signal
 
 PostgreSQL applies these limits once dbsp has set them inside the transaction, so none of them covers the wait for a connection. To give up on a call before its commit starts, including that wait, pass an `AbortSignal` as `signal`, for example `AbortSignal.timeout(5000)`. It is accepted on a top-level transaction whose connection comes from the pool.
