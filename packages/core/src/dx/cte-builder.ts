@@ -102,8 +102,8 @@ type CteTableInput<DB, Inputs, K extends keyof DB> = K extends keyof Inputs
 type CteRow<Rows, K extends string> = K extends keyof Rows ? Rows[K] : unknown;
 /**
  * The columns of a CTE, by name. `unknown` when the type cannot list them: a
- * star beside other entries, an output that only PostgreSQL names, or a row
- * type written by hand.
+ * star beside other entries, an alias in a variable, or a row type written by
+ * hand. An output without an alias has no name to read.
  */
 type CteOutputs<TRow, S extends RowSource> = 0 extends 1 & S['projection']
 	? TRow
@@ -116,11 +116,13 @@ type CteOutputs<TRow, S extends RowSource> = 0 extends 1 & S['projection']
 		: S['projection'] extends 'star'
 			? unknown
 			: KnownOutputs<TRow, S>;
-type KnownOutputs<TRow, S extends RowSource> = string extends S['outputs']
-	? unknown
-	: [S['names']] extends [keyof S['row']]
+type KnownOutputs<TRow, S extends RowSource> = [
+	Extract<S['aggregates'], { readonly unnamed: true }>,
+] extends [never]
+	? [S['names']] extends [keyof S['row']]
 		? TRow
-		: unknown;
+		: unknown
+	: unknown;
 /** What a join may read: the tables, and each CTE by the row of its body. */
 type CteJoinable<DB, Names extends string, Rows> = Omit<DB, Names> & {
 	[K in Names]: K extends keyof Rows ? Rows[K] : unknown;

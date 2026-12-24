@@ -13,6 +13,7 @@ import {
 	aggOrderBy,
 	arrayAgg,
 	createOrm,
+	type ExpressionRef,
 	exprRef,
 	fn,
 	literal,
@@ -144,7 +145,7 @@ describe('fn() with aggOrderBy — SQL output', () => {
 		schema: sqlDb,
 		adapter: createPgCompileOnlyAdapter({ model: sqlDb.model }),
 	});
-	const names = (expr: ReturnType<typeof fn>) =>
+	const names = (expr: ExpressionRef) =>
 		sqlOrm
 			.select('symbols')
 			.columns([expr.as('names')])

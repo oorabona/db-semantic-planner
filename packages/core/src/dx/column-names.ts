@@ -104,11 +104,13 @@ export type RootRanges<A extends string, TRow> = string extends A
 	: Open<TRow> extends true
 		? unknown
 		: RangeMap<A, TRow> & RangeMap<'?', TRow>;
-export type OuterName<N extends string> = string extends N
-	? { readonly '?.?': string }
-	: N extends `${string}.${string}`
-		? { readonly [K in N]: K }
-		: { readonly [K in N as `?.${K}`]: `?.${K}` };
+export type OuterName<N extends string> = unknown extends N
+	? never
+	: string extends N
+		? { readonly '?.?': string }
+		: N extends `${string}.${string}`
+			? { readonly [K in N]: K }
+			: { readonly [K in N as `?.${K}`]: `?.${K}` };
 /** The names of every declared table, as `RangeMap` gives those of one: built once per schema. */
 export type AllNames<TDb> = unknown extends TDb
 	? any
@@ -124,8 +126,8 @@ export type AllNames<TDb> = unknown extends TDb
 							| `${K}.*`
 							| `${K}.${string}.${string}`;
 			};
-type InTable<T extends string, N extends string> = string extends T
-	? never
+type InTable<T extends string, N extends string> = unknown extends N
+	? any
 	: string extends N
 		? // A name in a variable: refused where the columns of the table are known.
 			{ readonly [K in `${T}.?`]: string }
@@ -144,15 +146,13 @@ export type InBody<T extends string, L> = L extends string
 	? InTable<T, L>
 	: InTable<T, BareOf<L>> | OfTable<T, QualifiedOf<L>> | BodyOf<L>;
 /** An `outerRef()` without qualifier in a nested body reads the table of this one. */
-type OfTable<T extends string, Q> = string extends T
-	? Q
-	: Q extends unknown
-		? {
-				readonly [K in keyof Q as K extends `?.${infer N}`
-					? `${T}.${N}`
-					: K]: Q[K] extends `?.${infer N}` ? `${T}.${N}` : Q[K];
-			}
-		: never;
+type OfTable<T extends string, Q> = Q extends unknown
+	? {
+			readonly [K in keyof Q as K extends `?.${infer N}`
+				? `${T}.${N}`
+				: K]: Q[K] extends `?.${infer N}` ? `${T}.${N}` : Q[K];
+		}
+	: never;
 
 /** A name given directly to a clause: itself when accepted, else the names to choose from. */
 export type NameArg<

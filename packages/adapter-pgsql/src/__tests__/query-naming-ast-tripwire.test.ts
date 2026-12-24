@@ -13,6 +13,7 @@ import {
 	outerRef,
 	plan,
 	planRecursive,
+	RelationNotFoundError,
 	ref,
 	schema,
 	subquery,
@@ -23,7 +24,7 @@ import { describe, expect, it } from 'vitest';
 import { emittedBindName } from '../binding-registry.js';
 import type { InsertConfig } from '../mutations/mutation-compiler.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
-import { queryLocal } from '../sql-identifier.js';
+import { MissingColumnError, queryLocal } from '../sql-identifier.js';
 
 const sourceRoot = fileURLToPath(new URL('..', import.meta.url));
 /** Catches static imports from paths ending `/naming-plugin.js` or `/naming.js`; property or string-element calls named `resolve`, `model`, `toDatabase`, or `toModel` (except `Promise.resolve()`); and bare identifier calls with those same four literal names. It does not resolve aliases and is not semantic proof. */
@@ -634,16 +635,63 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 		});
 
 		it.each([
-			['groupBy', () => joined().columns(['id']).groupBy(['x.name'])],
-			['where', () => joined().where(eq('x.name', 1))],
+			[
+				'groupBy',
+				() => joined().columns(['id']).groupBy(['x.name']),
+				"Qualifier 'x' is not visible in this query. The query reads 'c', 'orders'.",
+			],
+			[
+				'where',
+				() => joined().where(eq('x.name', 1)),
+				"condition 'x.name': 'x' is not a relation of table 'orders'. Its only relation is 'customer' (customerId -> customers).",
+			],
+			[
+				'an expression',
+				() => joined().columns([exprRef('x.total').as('v')]),
+				"Qualifier 'x' is not visible in this query. The query reads 'c', 'orders'.",
+			],
 		] as const)(
 			'reports an unknown qualifier of %s as a qualifier',
-			(_, query) => {
-				const text = message(() => query().dump());
-				expect(text).toMatch(/"x"|'x'/);
-				expect(text).not.toMatch(/has no column/);
+			(_, query, expected) => {
+				expect(message(() => query().dump())).toBe(expected);
 			},
 		);
+
+		it('adds the qualified name when a joined table has the column', () => {
+			expect(message(() => joined().orderBy(exprRef('name')).dump())).toBe(
+				"Table 'orders' has no column 'name'. The query reads it as 'c.name'.",
+			);
+		});
+
+		it('reads the nearest query for an unqualified outerRef() two bodies deep', () => {
+			const nested = (name: string) =>
+				orders()
+					.columns(['id'])
+					.where(
+						existsSubquery(
+							subquery('customers').where(
+								existsSubquery(
+									subquery('orders').where(eq('id', outerRef(name))),
+								),
+							),
+						),
+					)
+					.dump().sql;
+			expect(nested('id')).toBe(
+				'SELECT orders.id FROM orders WHERE EXISTS (SELECT 1 FROM customers AS customers_sq WHERE EXISTS (SELECT 1 FROM orders AS orders_sq WHERE orders_sq.id = customers_sq.id))',
+			);
+			expect(message(() => nested('total'))).toBe(
+				"Table 'customers' has no column 'total'.",
+			);
+		});
+
+		it('prefers the alias of an aggregate to the joined column of its name', () => {
+			expect(
+				joined().sum('total', 'c.name').having(gt('c.name', 1)).dump().sql,
+			).toBe(
+				'SELECT sum(orders.total) AS "c.name" FROM orders JOIN customers AS c ON orders."customerId" = c.id HAVING sum(orders.total) > $1',
+			);
+		});
 
 		it('keeps the sentence of an unknown qualifier in an aggregate', () => {
 			expect(message(() => joined().sum('x.total').dump())).toBe(
@@ -658,20 +706,22 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 				try {
 					run();
 				} catch (error) {
-					return (error as Error).name;
+					return (error as Error).constructor;
 				}
 				return 'not refused';
 			};
-			expect(name(() => orders().where(eq('nope', 1)).dump())).toBe('Error');
+			expect(name(() => orders().where(eq('nope', 1)).dump())).toBe(
+				MissingColumnError,
+			);
 			expect(
 				name(() =>
 					paid()
 						.query((q) => q.select('paid').where(wrong('nope')))
 						.dump(),
 				),
-			).toBe('Error');
+			).toBe(MissingColumnError);
 			expect(name(() => joined().where(eq('x.name', 1)).dump())).toBe(
-				'RelationNotFoundError',
+				RelationNotFoundError,
 			);
 		});
 
@@ -752,6 +802,31 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 						.dump(),
 				),
 			).toBe(ORDERS);
+		});
+
+		it('refuses in doUpdate a column that only the batch returns', () => {
+			const batch = batchValues([[1], [5]], ['id', 'total'], ['int4', 'int4'], {
+				alias: 'v',
+				ordinality: true,
+			});
+			const from = orm
+				.upsert('orders')
+				.from(batch, { columns: ['id', 'total'] })
+				.where(gt('ord', 0))
+				.onConflict(['id']);
+			expect(from.doNothing().dump().sql).toBe(
+				'INSERT INTO orders (id, total) SELECT v.id, v.total FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS total, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS int4[])), pg_catalog.cardinality(CAST($2 AS int4[])))) AS g ORDER BY g)) AS ord) AS v WHERE v.ord > $3 ON CONFLICT (id) DO NOTHING',
+			);
+			expect(
+				message(() => from.doUpdate({ total: 1 }, gt('ord', 0)).dump()),
+			).toBe("Table 'orders' has no column 'ord'.");
+		});
+
+		it('leaves out of the SQL the projection that count() drops', () => {
+			const dropped = subquery('customers').select('nope').count();
+			expect(orders().where(eq('id', dropped)).dump().sql).toBe(
+				'SELECT orders.* FROM orders WHERE orders.id = (SELECT count(*) FROM customers)',
+			);
 		});
 
 		it('shows a control character escaped, on one line', () => {

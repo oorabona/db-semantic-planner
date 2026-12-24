@@ -252,6 +252,11 @@ type OutputOf<E> = E extends { readonly __alias: infer A }
 			: E extends ColumnRef<string, infer C, unknown>
 				? C
 				: string;
+type UnknownAlias<E> = E extends { readonly __alias: infer A }
+	? string extends A
+		? true
+		: false
+	: false;
 /** The names the aggregates give, which `columns()` keeps. */
 type AggregateNames<A> =
 	Any<A> extends true
@@ -503,7 +508,13 @@ export interface QueryBuilder<
 		Listed<
 			TSource,
 			OutputOf<T[number]>,
-			T extends readonly [] ? 'none' : '*' extends T[number] ? 'star' : 'some'
+			T extends readonly []
+				? 'none'
+				: '*' extends T[number]
+					? 'star'
+					: true extends UnknownAlias<T[number]>
+						? 'star'
+						: 'some'
 		>
 	>;
 
@@ -781,13 +792,9 @@ export interface QueryBuilder<
 	 *   .execute();
 	 * ```
 	 */
-	having<O = never>(
-		condition: NoInfer<WhereIntent & OrderReads<TSource>> & OuterNames<O>,
-	): QueryBuilder<
-		TResult,
-		TInput,
-		With<TSource, never, TSource['ranges'], TSource['outer'] | O>
-	>;
+	having(
+		condition: NoInfer<WhereIntent & OrderReads<TSource>>,
+	): QueryBuilder<TResult, TInput, TSource>;
 
 	/**
 	 * Apply SELECT DISTINCT to deduplicate result rows.

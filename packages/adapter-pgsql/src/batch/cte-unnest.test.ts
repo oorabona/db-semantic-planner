@@ -2968,6 +2968,7 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 				.as(lowerBody(orm))
 				.withCte('relay')
 				.as((q) => q.select('b'))
+				// @ts-expect-error the call has no name in the CTE
 				.query((q) => q.select('relay').columns(['lower']))
 				.dump(),
 		).toThrow("CTE 'relay' does not project column 'lower'.");
@@ -2981,9 +2982,9 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 				.query((q) =>
 					q
 						.select('posts')
-						// @ts-expect-error the call has no name in the CTE
 						.join('b', {
 							as: 'x',
+							// @ts-expect-error the call has no name in the CTE
 							on: and(
 								eq('posts.authorId', exprRef('x.id')),
 								eq('x.lower', 'ada'),

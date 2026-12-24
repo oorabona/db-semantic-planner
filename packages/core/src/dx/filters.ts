@@ -411,7 +411,7 @@ export function inArray(
  */
 export type SubqueryArgument =
 	| QueryBuilder<unknown, any, any>
-	| SubqueryBuilder<any, any, any, any>
+	| SubqueryBuilder<any, any, any>
 	| SubqueryExpression<any, any>;
 
 function subqueryBody(query: unknown, helper: string): QueryIntent {

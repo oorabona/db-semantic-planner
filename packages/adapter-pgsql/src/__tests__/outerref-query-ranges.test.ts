@@ -3280,7 +3280,7 @@ describe('a relation path names the range its joins emit', () => {
 		],
 		[
 			'outerRef()',
-			(name: string) =>
+			(name: any) =>
 				existsSubquery(
 					crewSites.select('site').where(eq('points', outerRef(name))),
 				),
@@ -3290,7 +3290,7 @@ describe('a relation path names the range its joins emit', () => {
 		],
 		[
 			'outerRef() under two bodies',
-			(name: string) =>
+			(name: any) =>
 				existsSubquery(
 					crewSites
 						.select('site')
