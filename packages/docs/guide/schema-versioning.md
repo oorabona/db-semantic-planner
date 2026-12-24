@@ -125,8 +125,10 @@ PostgreSQL cannot change the partitioning of a table in place, and has no
 statement that removes a value from an enum or moves one. The comparison reports
 them as `partition_change`, `enum_value_removal` and `enum_value_order`, the last
 when the labels that the database and the schema both hold are in another order.
-A new label goes where the schema declares it: after the label before it, or
-before the first existing one. When the diff contains one of these changes,
+In the SQL of `generateMigrationSQL`, a new label goes after the label that the
+schema declares before it, and a first label before the first declared label the
+database has; while the labels the database has are in another order, that place
+follows their order in the database. When the diff contains one of these changes,
 `generateMigrationSQL` and `generateDownSQL` throw `DataMigrationRequiredError`,
 with the changes in `changes`. Write that migration by hand, or pass
 `includeDestructive: false` to render the rest without its removals; the other
@@ -139,26 +141,34 @@ them as `partition_mismatch` and `enum_value_mismatch`.
 ### An enum whose labels are in another order
 
 An enum created before this check could have its labels in another order than the declared one: a label declared
-first was added last. The comparison reports `enum_value_order`, and the message names the type, the order in the
-database and the declared order. `generateMigrationSQL` throws on it; until the repair, `includeDestructive: false`
-renders the rest of the diff. To repair it, create a type with the declared order, convert each column that uses the
-type, drop the old type and rename the new one. Write the conversion for every column that uses the type, in one
-transaction. An index on the column is rebuilt by the conversion; a default that names a label is dropped before it
-and set again after it:
+first was added last. The comparison reports `enum_value_order`, and the message names the type and the order of the labels
+that the database and the schema both hold, in each of them; a label added or removed by the same diff is not in
+those lists. `generateMigrationSQL` throws on it; until the repair, `includeDestructive: false` renders the rest of
+the diff. To repair it, in one transaction:
+
+- create a type with every declared label, in the declared order;
+- give it the owner and the privileges of the old type: a new type has the default privileges, so a `REVOKE` on the
+  old one does not carry over;
+- remove what names a label of the old type on the columns that use it: a default, a `CHECK`, the predicate of a
+  partial index, a view;
+- convert each column that uses the type with `USING column::text::new_type`;
+- drop the old type, rename the new one, and create again what you removed.
+
+An index on the column itself is rebuilt by the conversion. The example has a default and such an index:
 
 ```typescript
 // doctest: real-db-only — changes a type in the database
 import { Pool } from 'pg';
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-await pool.query(`
-  CREATE SCHEMA enum_repair;
-  CREATE TYPE enum_repair.level AS ENUM ('medium', 'high', 'low');
-  CREATE TABLE enum_repair.tasks (id integer, priority enum_repair.level DEFAULT 'medium');
-  CREATE INDEX tasks_priority ON enum_repair.tasks (priority);
-  INSERT INTO enum_repair.tasks VALUES (1, 'low'), (2, 'high');
-`);
 try {
+  await pool.query(`
+    CREATE SCHEMA enum_repair;
+    CREATE TYPE enum_repair.level AS ENUM ('medium', 'high', 'low');
+    CREATE TABLE enum_repair.tasks (id integer, priority enum_repair.level DEFAULT 'medium');
+    CREATE INDEX tasks_priority ON enum_repair.tasks (priority);
+    INSERT INTO enum_repair.tasks VALUES (1, 'low'), (2, 'high');
+  `);
   await pool.query(`
     BEGIN;
     CREATE TYPE enum_repair.level_ordered AS ENUM ('low', 'medium', 'high');
@@ -170,8 +180,17 @@ try {
     ALTER TYPE enum_repair.level_ordered RENAME TO level;
     COMMIT;
   `);
-  const { rows } = await pool.query('SELECT id FROM enum_repair.tasks ORDER BY priority');
-  expect(rows).toEqual([{ id: 1 }, { id: 2 }]);
+  const { rows: [labels] } = await pool.query(
+    'SELECT enum_range(NULL::enum_repair.level)::text AS labels',
+  );
+  expect(labels).toEqual({ labels: '{low,medium,high}' });
+  const { rows } = await pool.query(
+    'SELECT id, priority::text AS label FROM enum_repair.tasks ORDER BY priority',
+  );
+  expect(rows).toEqual([
+    { id: 1, label: 'low' },
+    { id: 2, label: 'high' },
+  ]);
   const { rows: [added] } = await pool.query(
     'INSERT INTO enum_repair.tasks (id) VALUES (3) RETURNING priority::text AS priority',
   );
@@ -183,13 +202,17 @@ try {
     { indexdef: 'CREATE INDEX tasks_priority ON enum_repair.tasks USING btree (priority)' },
   ]);
 } finally {
-  await pool.query('DROP SCHEMA enum_repair CASCADE');
-  await pool.end();
+  try {
+    await pool.query('DROP SCHEMA IF EXISTS enum_repair CASCADE');
+  } finally {
+    await pool.end();
+  }
 }
 ```
 
-Without the `DROP DEFAULT`, PostgreSQL refuses the conversion: the default cannot be cast automatically. A `CHECK` that
-names a label of the old type is refused the same way: drop it before the conversion and create it again after it.
+Without the `DROP DEFAULT`, PostgreSQL refuses the conversion: the default cannot be cast automatically. A `CHECK` or
+an index predicate that names a label of the old type is refused the same way, and a view that reads the column stops
+the conversion.
 
 ### Partitions
 

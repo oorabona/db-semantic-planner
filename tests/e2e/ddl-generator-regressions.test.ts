@@ -2559,7 +2559,7 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 			const refusal = await migrate(await compare(paint, declared));
 			expect(refusal).toMatchObject({ name: 'DataMigrationRequiredError' });
 			expect((refusal as Error).message).toBe(
-				`Cannot reorder enum "shade" from ('blue', 'green', 'red') to ('red', 'blue', 'green'): PostgreSQL has no statement for it. Create a type with the declared order, convert each column that uses "shade" to it with USING column::text::new_type, drop "shade" and rename the new type\nWrite this data migration by hand, or pass includeDestructive: false to render the rest of the diff without its removals.`,
+				`Cannot reorder enum "shade": the labels that the database and the schema both hold are in the order ('blue', 'green', 'red') in the database and ('red', 'blue', 'green') in the schema, and PostgreSQL has no statement that moves a label. Create a type with the declared labels in their order and the owner and privileges of "shade", remove what names a label of "shade" on the columns that use it (a default, a CHECK, an index predicate, a view), convert each of those columns to the new type with USING column::text::new_type, drop "shade", rename the new type and create again what you removed\nWrite this data migration by hand, or pass includeDestructive: false to render the rest of the diff without its removals.`,
 			);
 			await executeDdl(
 				[
@@ -2601,6 +2601,26 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				name: 'DataMigrationRequiredError',
 			});
 			expect(await labels()).toEqual([{ labels: '{red,blue}' }]);
+		});
+
+		it('refuses a reorder and a removal together, naming both (#1831)', async () => {
+			await executeDdl(
+				["CREATE TYPE $S.shade AS ENUM ('red', 'old', 'blue')"].map(at),
+			);
+			const diff = await compare([], { enums: shade('blue', 'red') });
+			expect(diff.changes).toMatchObject([
+				{
+					kind: 'enum_value_order',
+					meta: { declaredOrder: ['blue', 'red'], dbOrder: ['red', 'blue'] },
+				},
+				{ kind: 'enum_value_removal', meta: { removedValues: ['old'] } },
+			]);
+			expect(diff.changes).toHaveLength(2);
+			expect(await migrate(diff)).toMatchObject({
+				name: 'DataMigrationRequiredError',
+				changes: [{ kind: 'enum_value_order' }, { kind: 'enum_value_removal' }],
+			});
+			expect(await labels()).toEqual([{ labels: '{red,old,blue}' }]);
 		});
 
 		it('refuses to remove an enum used in another schema (#1658)', async () => {

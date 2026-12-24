@@ -273,6 +273,7 @@ describe('verify command live diff integration', () => {
 
 	it.each([
 		'enum_value_removal',
+		'enum_value_order',
 		'partition_change',
 		'undeclared_partition',
 	] as const)(

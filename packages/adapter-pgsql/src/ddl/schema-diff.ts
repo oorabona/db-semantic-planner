@@ -3200,16 +3200,18 @@ function compareEnums(
 		} else {
 			// Exists in both → check for new values
 			const dbEnum = dbEnums.get(name)!;
+			const dbLabels = new Set(dbEnum.values);
+			const declaredLabels = new Set(enumDef.values);
 			// Find values in schema that are not in DB → add. A value goes after the
 			// declared one before it, which exists or is added first; the first value
 			// goes before the first declared value the database has.
 			for (let i = 0; i < enumDef.values.length; i++) {
 				const val = enumDef.values[i]!;
-				if (!dbEnum.values.includes(val)) {
+				if (!dbLabels.has(val)) {
 					const prevVal = i > 0 ? enumDef.values[i - 1] : undefined;
 					const nextVal =
 						prevVal === undefined
-							? enumDef.values.find((value) => dbEnum.values.includes(value))
+							? enumDef.values.find((value) => dbLabels.has(value))
 							: undefined;
 					const position =
 						prevVal !== undefined
@@ -3229,22 +3231,22 @@ function compareEnums(
 			// PostgreSQL sorts and compares an enum by the order of its labels, and
 			// has no statement that moves an existing label.
 			const declaredOrder = enumDef.values.filter((value) =>
-				dbEnum.values.includes(value),
+				dbLabels.has(value),
 			);
 			const dbOrder = dbEnum.values.filter((value) =>
-				enumDef.values.includes(value),
+				declaredLabels.has(value),
 			);
 			if (declaredOrder.some((value, index) => dbOrder[index] !== value)) {
 				changes.push({
 					kind: 'enum_value_order',
 					table: '',
 					destructive: true,
-					details: `Cannot reorder enum "${name}" from (${dbOrder.map((value) => `'${value}'`).join(', ')}) to (${declaredOrder.map((value) => `'${value}'`).join(', ')}): PostgreSQL has no statement for it. Create a type with the declared order, convert each column that uses "${name}" to it with USING column::text::new_type, drop "${name}" and rename the new type`,
+					details: `Cannot reorder enum "${name}": the labels that the database and the schema both hold are in the order (${dbOrder.map((value) => `'${value}'`).join(', ')}) in the database and (${declaredOrder.map((value) => `'${value}'`).join(', ')}) in the schema, and PostgreSQL has no statement that moves a label. Create a type with the declared labels in their order and the owner and privileges of "${name}", remove what names a label of "${name}" on the columns that use it (a default, a CHECK, an index predicate, a view), convert each of those columns to the new type with USING column::text::new_type, drop "${name}", rename the new type and create again what you removed`,
 					meta: { enum: dbEnum, declaredOrder, dbOrder },
 				});
 			}
 			const removedValues = dbEnum.values.filter(
-				(value) => !enumDef.values.includes(value),
+				(value) => !declaredLabels.has(value),
 			);
 			if (removedValues.length > 0) {
 				changes.push({

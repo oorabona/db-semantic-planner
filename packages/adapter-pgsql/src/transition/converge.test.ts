@@ -3308,6 +3308,30 @@ describe('migratePgInternal refusal boundary', () => {
 		);
 	});
 
+	it.each(['partition_change', 'enum_value_removal', 'enum_value_order'])(
+		'refuses %s with the details of the change',
+		async (kind) => {
+			mocks.compare.mockResolvedValue({
+				changes: [
+					{
+						kind,
+						table: '',
+						destructive: true,
+						details: 'Cannot make this change in place',
+					},
+				],
+			});
+			await expect(
+				migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
+			).rejects.toMatchObject({
+				name: 'PgMigrateRefusalError',
+				refusal: 'unsupported-change',
+				detail: 'converge refuses Cannot make this change in place',
+			});
+			expect(mocks.execute).not.toHaveBeenCalled();
+		},
+	);
+
 	it('plans only DROP NOT NULL for an existing column becoming nullable', async () => {
 		const delta = {
 			...change('alter_column_nullable', {

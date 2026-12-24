@@ -4492,6 +4492,136 @@ describe('ENUM types', () => {
 		]);
 	});
 
+	describe('label order and position (#1831, #1846)', () => {
+		const compareEnum = (declared: string[], live: string[]) => {
+			const declaredEnum: EnumIR = { name: 'status', values: declared };
+			const liveEnum: EnumIR = { name: 'status', values: live };
+			return {
+				declaredEnum,
+				liveEnum,
+				diff: compareSchemata(
+					makeModelWithEnums([], new Map([['status', declaredEnum]])),
+					makeModelWithEnums([], new Map([['status', liveEnum]])),
+				),
+			};
+		};
+		const reorder = (dbOrder: string, declaredOrder: string) =>
+			`Cannot reorder enum "status": the labels that the database and the schema both hold are in the order (${dbOrder}) in the database and (${declaredOrder}) in the schema, and PostgreSQL has no statement that moves a label. Create a type with the declared labels in their order and the owner and privileges of "status", remove what names a label of "status" on the columns that use it (a default, a CHECK, an index predicate, a view), convert each of those columns to the new type with USING column::text::new_type, drop "status", rename the new type and create again what you removed`;
+
+		it('reports labels held in another order as one destructive change that counts nothing', () => {
+			const { liveEnum, diff } = compareEnum(['blue', 'red'], ['red', 'blue']);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'enum_value_order',
+					table: '',
+					destructive: true,
+					details: reorder("'red', 'blue'", "'blue', 'red'"),
+					meta: {
+						enum: liveEnum,
+						declaredOrder: ['blue', 'red'],
+						dbOrder: ['red', 'blue'],
+					},
+				},
+			]);
+			expect(diff.hasDestructive).toBe(true);
+			expect(diff.summary).toEqual({
+				tables: { added: 0, dropped: 0 },
+				columns: { added: 0, dropped: 0, altered: 0 },
+				indexes: { added: 0, dropped: 0 },
+				constraints: { added: 0, dropped: 0, altered: 0 },
+			});
+		});
+
+		it('reports only the removal when the first label is removed and the others keep their order', () => {
+			const { liveEnum, diff } = compareEnum(
+				['red', 'blue'],
+				['old', 'red', 'blue'],
+			);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'enum_value_removal',
+					table: '',
+					destructive: true,
+					details: `Cannot remove 'old' from enum "status": PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
+					meta: { enum: liveEnum, removedValues: ['old'] },
+				},
+			]);
+		});
+
+		it('reports both the order and the removal when a removed label sits between labels held in another order', () => {
+			const { liveEnum, diff } = compareEnum(
+				['blue', 'red'],
+				['red', 'old', 'blue'],
+			);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'enum_value_order',
+					table: '',
+					destructive: true,
+					details: reorder("'red', 'blue'", "'blue', 'red'"),
+					meta: {
+						enum: liveEnum,
+						declaredOrder: ['blue', 'red'],
+						dbOrder: ['red', 'blue'],
+					},
+				},
+				{
+					kind: 'enum_value_removal',
+					table: '',
+					destructive: true,
+					details: `Cannot remove 'old' from enum "status": PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
+					meta: { enum: liveEnum, removedValues: ['old'] },
+				},
+			]);
+		});
+
+		it('adds a first label before an existing empty label', () => {
+			const { declaredEnum, diff } = compareEnum(['a', '', 'b'], ['', 'b']);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'alter_enum_add_value',
+					table: '',
+					destructive: false,
+					details: `Add value 'a' to enum "status" before ''`,
+					meta: { enum: declaredEnum, value: 'a', before: '' },
+				},
+			]);
+		});
+
+		it('adds a label after an existing empty label', () => {
+			const { declaredEnum, diff } = compareEnum(['', 'b'], ['']);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'alter_enum_add_value',
+					table: '',
+					destructive: false,
+					details: `Add value 'b' to enum "status" after ''`,
+					meta: { enum: declaredEnum, value: 'b', after: '' },
+				},
+			]);
+		});
+
+		it('adds a first label without a position when the database holds no declared label', () => {
+			const { declaredEnum, liveEnum, diff } = compareEnum(['a'], ['x']);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'alter_enum_add_value',
+					table: '',
+					destructive: false,
+					details: `Add value 'a' to enum "status"`,
+					meta: { enum: declaredEnum, value: 'a' },
+				},
+				{
+					kind: 'enum_value_removal',
+					table: '',
+					destructive: true,
+					details: `Cannot remove 'x' from enum "status": PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
+					meta: { enum: liveEnum, removedValues: ['x'] },
+				},
+			]);
+		});
+	});
+
 	it('should detect no changes for identical enums', () => {
 		const schema = makeModelWithEnums(
 			[],
