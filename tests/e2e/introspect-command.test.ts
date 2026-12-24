@@ -31,6 +31,12 @@ import {
 } from '../../packages/core/src/dx/symbols.js';
 import { CliFixtures, executeCli } from './testkit/cli.js';
 import {
+	COMPOSITE_FOREIGN_KEY_CASES,
+	createForeignKeySource,
+	readForeignKeys,
+	SINGLE_COLUMN_FOREIGN_KEY_CASES,
+} from './testkit/foreign-key-attributes.js';
+import {
 	createBlogSchema,
 	createPgsqlAdapterForSchema,
 	createSchema,
@@ -1379,6 +1385,162 @@ void dbSchema.tables.parents.child;
 			compareSchemata(sameSchema, observed, { ignoreUnmanagedExtensions: true })
 				.changes,
 		).toEqual([]);
+	});
+
+	describe('foreign key attributes', () => {
+		async function copyInto(
+			target: string,
+			model: Parameters<typeof createPgPhysicalModel>[0]['model'],
+			dbCasing?: 'snake_case',
+		) {
+			const pool = await getTestPool();
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model,
+				schema: target,
+				...(dbCasing ? { dbCasing } : {}),
+			});
+			for (const statement of generateDDL(physical))
+				await pool.query(statement);
+		}
+
+		it.each([
+			...COMPOSITE_FOREIGN_KEY_CASES,
+			...SINGLE_COLUMN_FOREIGN_KEY_CASES,
+		])('copies $title through the exported file (#319)', async (key) => {
+			const source = await emptySchema();
+			const target = await emptySchema();
+			const pool = await getTestPool();
+			await createForeignKeySource(pool, source, key);
+			const expected = {
+				table: 'child',
+				name: 'k',
+				definition: key.definition,
+			};
+			expect(await readForeignKeys(pool, source)).toEqual([
+				{ ...expected, references: source },
+			]);
+
+			const { model } = await exportCatalog(source);
+			await copyInto(target, model);
+
+			expect(await readForeignKeys(pool, target)).toEqual([
+				{ ...expected, references: target },
+			]);
+		});
+
+		it.each([
+			...COMPOSITE_FOREIGN_KEY_CASES,
+			...SINGLE_COLUMN_FOREIGN_KEY_CASES,
+		])(
+			'finds no change between the exported file and its source: $title (#319)',
+			async (key) => {
+				const source = await emptySchema();
+				await createForeignKeySource(await getTestPool(), source, key);
+				const { model } = await exportCatalog(source);
+				const diff = await comparePgDatabaseSchema(
+					await createPgsqlAdapterForSchema(source),
+					createPgPhysicalModel({
+						mode: 'logical',
+						model,
+						schema: source,
+						fkAutoIndex: false,
+					}),
+					{ ignoreUnmanagedExtensions: true },
+				);
+				expect(diff.changes).toEqual([]);
+			},
+		);
+
+		it.each(SINGLE_COLUMN_FOREIGN_KEY_CASES)(
+			'copies $title through the definition of getSchemaFromDb (#319)',
+			async (key) => {
+				const source = await emptySchema();
+				const target = await emptySchema();
+				const pool = await getTestPool();
+				await createForeignKeySource(pool, source, key);
+				const introspected = await getSchemaFromDb(
+					await createPgsqlAdapterForSchema(source),
+					{ schema: source },
+				);
+				await copyInto(
+					target,
+					schema(introspected.definition, introspected.constraints).model,
+				);
+				expect(await readForeignKeys(pool, target)).toEqual([
+					{
+						table: 'child',
+						name: 'k',
+						definition: key.definition,
+						references: target,
+					},
+				]);
+			},
+		);
+
+		it('maps a listed column by dbCasing (#319)', async () => {
+			const source = await emptySchema();
+			const target = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE "${source}".areas (
+					region_code integer, area_code integer,
+					PRIMARY KEY (region_code, area_code)
+				);
+				CREATE TABLE "${source}".sites (
+					id integer PRIMARY KEY, region_code integer, area_code integer,
+					CONSTRAINT site_area FOREIGN KEY (region_code, area_code)
+						REFERENCES "${source}".areas ON DELETE SET NULL (area_code)
+				);
+			`);
+			const { model, output } = await exportCatalog(source, 'snake_case');
+			expect(await readFile(output, 'utf8')).toContain(
+				"onDeleteColumns: ['areaCode']",
+			);
+			await copyInto(target, model, 'snake_case');
+			expect(await readForeignKeys(pool, target)).toEqual([
+				{
+					table: 'sites',
+					name: 'site_area',
+					definition:
+						'FOREIGN KEY (region_code, area_code) REFERENCES areas(region_code, area_code) ON DELETE SET NULL (area_code)',
+					references: target,
+				},
+			]);
+		});
+
+		async function copyWithParent(clauses: string) {
+			const key = COMPOSITE_FOREIGN_KEY_CASES.find(
+				(candidate) => candidate.clauses === clauses,
+			);
+			if (!key) throw new Error(`no case for ${clauses}`);
+			const source = await emptySchema();
+			const target = await emptySchema();
+			const pool = await getTestPool();
+			await createForeignKeySource(pool, source, key);
+			await copyInto(target, (await exportCatalog(source)).model);
+			await pool.query(`INSERT INTO "${target}".p VALUES (1, 2)`);
+			return { pool, target };
+		}
+
+		it('refuses a partly null key in the copy of MATCH FULL (#319)', async () => {
+			const { pool, target } = await copyWithParent('MATCH FULL');
+			await expect(
+				pool.query(
+					`INSERT INTO "${target}".child (id, a, b) VALUES (1, 1, NULL)`,
+				),
+			).rejects.toMatchObject({ code: '23503', constraint: 'k' });
+		});
+
+		it('clears only the listed column in the copy of a SET NULL list (#319)', async () => {
+			const { pool, target } = await copyWithParent('ON DELETE SET NULL (b)');
+			await pool.query(
+				`INSERT INTO "${target}".child (id, a, b) VALUES (1, 1, 2)`,
+			);
+			await pool.query(`DELETE FROM "${target}".p`);
+			const { rows } = await pool.query(`SELECT a, b FROM "${target}".child`);
+			expect(rows).toEqual([{ a: 1, b: null }]);
+		});
 	});
 
 	it('refuses exported named FK replacement before rendering SQL and preserves the CHECK', async () => {

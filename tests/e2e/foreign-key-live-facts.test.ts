@@ -10,6 +10,7 @@ import {
 	comparePgDatabaseSchema,
 	createPgAdapter,
 	createPgPhysicalModel,
+	generateDDL,
 	generateDownSQL,
 	generateMigrationSQL as renderMigrationSQL,
 } from '@dbsp/adapter-pgsql';
@@ -28,6 +29,13 @@ import {
 import { parsePostgresUrl } from '../../packages/gui/sidecar/profile-resolver.js';
 import { handleSchemaDiff } from '../../packages/gui/sidecar/schema-diff-handler.js';
 import { CliFixtures, executeCli, quoteIdent } from './testkit/cli.js';
+import {
+	COMPOSITE_FOREIGN_KEY_CASES,
+	createForeignKeySource,
+	readForeignKeys,
+	SINGLE_COLUMN_FOREIGN_KEY_CASES,
+} from './testkit/foreign-key-attributes.js';
+import { createSchema, getTestPool } from './testkit/index.js';
 
 vi.mock('@dbsp/adapter-pgsql/internal', async (importOriginal) => {
 	const actual =
@@ -1270,6 +1278,37 @@ describe('dbsp apply on a removed or changed foreign key', {
 					)
 				).rows,
 			).toEqual([]);
+		},
+	);
+
+	it.each([...COMPOSITE_FOREIGN_KEY_CASES, ...SINGLE_COLUMN_FOREIGN_KEY_CASES])(
+		'copies $title through generateDDL of a snapshot (#319)',
+		async (key) => {
+			const pool = await getTestPool();
+			const source = fixtures.schemaName();
+			const target = fixtures.schemaName();
+			await createSchema(source);
+			await createSchema(target);
+			await createForeignKeySource(pool, source, key);
+			const snapshot = await createPgAdapter(pool).introspect({
+				schema: source,
+			});
+			const statements = generateDDL(
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: snapshot,
+					schema: target,
+				}),
+			);
+			for (const statement of statements) await pool.query(statement);
+			expect(await readForeignKeys(pool, target)).toEqual([
+				{
+					table: 'child',
+					name: 'k',
+					definition: key.definition,
+					references: target,
+				},
+			]);
 		},
 	);
 });
