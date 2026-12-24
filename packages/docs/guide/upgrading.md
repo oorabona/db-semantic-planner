@@ -1,0 +1,640 @@
+---
+title: Upgrading to the next major
+---
+
+# Upgrading to the next major
+
+This page is for code written against `@dbsp/core` 11.2 and `@dbsp/adapter-pgsql` 13.2, the published releases,
+that moves to the next major. Read it in order:
+
+1. [What gives another answer without an error](#what-gives-another-answer-without-an-error): nothing else will
+   warn you about these.
+2. [What to check in the database before the upgrade](#what-to-check-in-the-database-before-the-upgrade).
+3. [What stops with an error or no longer compiles](#what-stops-with-an-error-or-no-longer-compiles): the compiler, a
+   test or the first run tells you.
+4. [The order to follow](#the-order-to-follow).
+
+Each change below names the pull request that made it; its description has the full detail.
+
+## What gives another answer without an error
+
+Each of these changes keeps your code compiling and running. A query returns other rows or other values, a write
+reaches other rows, or a hook sees another phase. Each example runs against PostgreSQL; the "before" column is what
+the published release returns for the same code.
+
+### Counts and other `bigint` outputs are `bigint` values
+
+An expression, an aggregate or a column the schema does not declare is read by the type PostgreSQL reports for it
+([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)). A `count(*)` was the string `'3'`; it is now
+`3n`. `sum()` over an `integer` column is a `bigint` too. A `numeric` output, such as `avg()`, is its exact text.
+
+```typescript
+// doctest: real-db-only — reads real rows
+import { createOrm, exprRef, fn, schema, star } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_counts;
+  CREATE TABLE upgrade_counts.employees (id int PRIMARY KEY, name text NOT NULL, salary int NOT NULL);
+  INSERT INTO upgrade_counts.employees VALUES (1, 'Ada', 5000), (2, 'Bob', 4000), (3, 'Cid', 4000);
+`);
+try {
+  const orm = createOrm({
+    schema: schema({
+      employees: { id: { type: 'integer', primaryKey: true }, name: 'text', salary: 'integer' },
+    }),
+    adapter: createPgAdapter(pool),
+  }).withSchema('upgrade_counts');
+
+  const rows = await orm
+    .select('employees')
+    .columns([
+      fn('count', star()).as('n'),
+      fn('sum', exprRef('salary')).as('total'),
+      fn('avg', exprRef('salary')).as('mean'),
+    ])
+    .all();
+  expect(rows).toEqual([{ n: 3n, total: 13000n, mean: '4333.3333333333333333' }]);
+  expect(await orm.select('employees').count('id', 'n').all()).toEqual([{ n: 3n }]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_counts CASCADE');
+  await pool.end();
+}
+```
+
+| | `n` | `total` | `mean` |
+|---|---|---|---|
+| Before | `'3'` | `'13000'` | `'4333.3333333333333333'` |
+| Now | `3n` | `13000n` | `'4333.3333333333333333'` |
+
+What the code around it then does:
+
+| Code | Before | Now |
+|---|---|---|
+| `row.n === '3'` | `true` | `false`, without an error |
+| `row.n + 1` | `'31'` | throws `TypeError: Cannot mix BigInt and other types` |
+| `JSON.stringify(rows)` | `'[{"n":"3"}]'` | throws `TypeError: Do not know how to serialize a BigInt` |
+
+The pool's own `int8` and `numeric` parsers (`pg.types.setTypeParser`) are no longer called for a compiled query;
+`orm.sql()` still uses them. To keep a type, ask for it where the output is named:
+`fn('count', star()).as('n', { js: 'number' })` gives `3`, and `{ js: 'string' }` gives `'3'`. A column read
+through `*` must be named to carry the option.
+
+**Find it:** every `count`, `sum`, `avg`, `min` and `max`, as a builder method (`.count(`), through `fn(` or in NQL;
+`.asExpr(`; columns read through `*` that the schema does not declare; and the code that compares, adds or
+serializes what they return.
+
+### A typed path in the `where` of an include reads the include of its relation
+
+In the `where` of an include, a typed path such as `orm.tables.employees.department.name` reads an include of its
+relation before a join written with `on`
+([#1866](https://github.com/oorabona/db-semantic-planner/pull/1866)). Below, `department` is also the name of a view on
+`departments`, joined by hand as `d`; the relation `employees.department` reads the table `departments`.
+
+```typescript
+// doctest: real-db-only — reads real rows
+import { createOrm, eq, exprRef, ref, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_paths;
+  CREATE TABLE upgrade_paths.departments (id int PRIMARY KEY, name text NOT NULL);
+  INSERT INTO upgrade_paths.departments VALUES (1, 'Research'), (2, 'Sales');
+  CREATE VIEW upgrade_paths.department AS SELECT id, name FROM upgrade_paths.departments;
+  CREATE TABLE upgrade_paths.employees (
+    id int PRIMARY KEY, name text NOT NULL,
+    department_id int NOT NULL REFERENCES upgrade_paths.departments,
+    boss_id int REFERENCES upgrade_paths.employees,
+    buddy_id int REFERENCES upgrade_paths.employees
+  );
+  INSERT INTO upgrade_paths.employees VALUES (1, 'Ada', 1, NULL, NULL), (2, 'Bob', 2, 1, NULL), (3, 'Cid', 1, 2, NULL);
+`);
+try {
+  const self = (parent: string) =>
+    ref('employees', {
+      nullable: true,
+      roles: { parent, children: `${parent}_of`, ancestors: `${parent}_up`, descendants: `${parent}_down` },
+    });
+  const orm = createOrm({
+    schema: schema({
+      department: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+      departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+      employees: {
+        id: { type: 'integer', primaryKey: true },
+        name: 'text',
+        department_id: ref('departments', { as: 'department' }),
+        boss_id: self('boss'),
+        buddy_id: self('buddy'),
+      },
+    }),
+    adapter: createPgAdapter(pool),
+  }).withSchema('upgrade_paths');
+
+  const names = async (field: Parameters<typeof eq>[0]) =>
+    (
+      await orm
+        .select('employees')
+        .columns(['name'])
+        .join('department', { as: 'd', on: eq('employees.department_id', exprRef('d.id')) })
+        .include('boss', { join: 'left', include: [{ relation: 'department', join: 'left' }] })
+        .include('buddy', { join: 'left', where: eq(field, 'Sales') })
+        .all()
+    ).map((row) => row.name);
+
+  expect(await names(orm.tables.employees.department.name)).toEqual(['Cid']);
+  expect(await names('d.name')).toEqual(['Bob']);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_paths CASCADE');
+  await pool.end();
+}
+```
+
+| Employee | Department | Boss |
+|---|---|---|
+| Ada | Research | |
+| Bob | Sales | Ada |
+| Cid | Research | Bob |
+
+| `where` of the include | Filter before | Rows before | Filter now | Rows now |
+|---|---|---|---|---|
+| `eq(orm.tables.employees.department.name, 'Sales')` | `d.name = $1`: the employee's department | Bob | `department_1.name = $1`: the boss's department | Cid |
+| `eq('d.name', 'Sales')` | `d.name = $1` | Bob | `d.name = $1` | Bob |
+
+Before, the path read `d` because its table has the name of the relation. Now it reads the only include of
+`employees.department`, the one under `boss`. To filter on the employee's own department, name the join.
+
+**Find it:** typed paths (`orm.tables.…`) in the `where` of an `include()` of a query that also has a `.join()`
+written with `on`, or several includes of the same relation. Compare `.dump().sql` before and after the upgrade.
+
+### A condition on a recursive role reads every level
+
+A condition on an `ancestors` or `descendants` role tests every row the hierarchy reaches, in reads and in writes,
+instead of the first level ([#1861](https://github.com/oorabona/db-semantic-planner/pull/1861)). Ada (1) manages
+Bob (2), and Bob manages Carol (3):
+
+```typescript
+// doctest: real-db-only — reads and writes real rows
+import { createOrm, eq, exists, ref, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_levels;
+  CREATE TABLE upgrade_levels.employees (
+    id int PRIMARY KEY, name text NOT NULL, flagged boolean NOT NULL DEFAULT false,
+    "managerId" int REFERENCES upgrade_levels.employees
+  );
+  INSERT INTO upgrade_levels.employees (id, name, "managerId") VALUES (1, 'Ada', NULL), (2, 'Bob', 1), (3, 'Carol', 2);
+`);
+try {
+  const orm = createOrm({
+    schema: schema({
+      employees: {
+        id: { type: 'integer', primaryKey: true },
+        name: 'text',
+        flagged: 'boolean',
+        managerId: ref('employees', {
+          nullable: true,
+          roles: { parent: 'manager', children: 'reports', ancestors: 'allManagers', descendants: 'allReports' },
+        }),
+      },
+    }),
+    adapter: createPgAdapter(pool),
+  }).withSchema('upgrade_levels');
+  const managesCarol = exists('allReports', { where: eq('name', 'Carol') });
+
+  const read = await orm.select('employees').where(managesCarol).orderBy('id').all();
+  expect(read.map((row) => row.name)).toEqual(['Ada', 'Bob']);
+
+  await orm.update('employees').set({ flagged: true }).where(managesCarol).execute();
+  const flagged = await orm.select('employees').where(eq('flagged', true)).orderBy('id').all();
+  expect(flagged.map((row) => row.name)).toEqual(['Ada', 'Bob']);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_levels CASCADE');
+  await pool.end();
+}
+```
+
+| Statement | Before | Now |
+|---|---|---|
+| `select('employees').where(exists('allReports', { where: eq('name', 'Carol') }))` | Bob | Ada, Bob |
+| `update('employees').set({ flagged: true })` with the same condition | updates Bob | updates Ada and Bob |
+| `exists('reports', { where: eq('name', 'Carol') })` | Bob | Bob |
+
+The same holds for `notExists`, `some`, `every`, `none`, a dotted column such as `eq('allReports.name', …)` and NQL
+conditions. To keep one level, name the direct role: `reports` or `manager`.
+
+**Find it:** the names your schema gives in `roles: { ancestors: …, descendants: … }`, and every condition,
+`update()` and `delete()` that uses them.
+
+### `onError` receives the stage that failed
+
+`onError` receives the stage that failed, and runs for more failures
+([#1872](https://github.com/oorabona/db-semantic-planner/pull/1872)). A hook that tells a database failure by its
+phase stops seeing it:
+
+```typescript
+// doctest: real-db-only — needs failures from a live PostgreSQL connection
+import { createHookManager, createOrm, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_phases;
+  CREATE TABLE upgrade_phases.employees (id int PRIMARY KEY, name text NOT NULL);
+  INSERT INTO upgrade_phases.employees VALUES (1, 'Ada');
+`);
+try {
+  const seen: { phase: string; code: unknown }[] = [];
+  const orm = createOrm({
+    schema: schema({
+      employees: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+      missing: { id: { type: 'integer', primaryKey: true } },
+    }),
+    adapter: createPgAdapter(pool),
+    hooks: createHookManager().onError((ctx) => {
+      seen.push({ phase: ctx.phase, code: (ctx.error as { code?: unknown }).code });
+      return undefined;
+    }),
+  }).withSchema('upgrade_phases');
+
+  await orm.select('missing').all().catch(() => undefined);
+  await orm.select('missing').exists().catch(() => undefined);
+  await orm.insert('employees').values({ id: 1, name: 'Ada' }).execute().catch(() => undefined);
+  expect(seen).toEqual([
+    { phase: 'execute', code: '42P01' },
+    { phase: 'execute', code: '42P01' },
+    { phase: 'execute', code: '23505' },
+  ]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_phases CASCADE');
+  await pool.end();
+}
+```
+
+| Failure | Phase before | Phase now |
+|---|---|---|
+| a read the server refuses (`42P01`) | `afterQuery` | `execute` |
+| `exists()` the server refuses | hook not called | `execute` |
+| a duplicate key on insert (`23505`) | `beforeMutation`, without `sql` | `execute`, with `sql` |
+| planning or compiling a read | hook not called | `prepare` |
+| planning or compiling a mutation | `beforeMutation` | `prepare` |
+| adding the included relations to the rows | hook not called | `hydrate` |
+| an `afterMutation` hook that throws | `beforeMutation`, without `sql` | `afterMutation`, with `sql` |
+
+`HookPhase` has three more members, `prepare`, `execute` and `hydrate`; an exhaustive `switch` over it no longer
+compiles until it handles them. [Which stage failed](./observability.md#which-stage-failed) has the whole table.
+
+**Find it:** `onError(` hooks that read `ctx.phase`, and alerting or retry code downstream of them.
+
+### A number written in NQL keeps its digits
+
+An NQL number literal that JavaScript cannot hold exactly is no longer rounded
+([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)). `where id = 9007199254740993` looked for
+`9007199254740992`, and could read, update or delete the neighbouring row.
+
+```typescript
+// doctest: real-db-only — reads and writes real rows
+import { createOrm, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_digits;
+  CREATE TABLE upgrade_digits.employees (id bigint PRIMARY KEY, name text NOT NULL, badge text);
+  INSERT INTO upgrade_digits.employees VALUES (9007199254740992, 'Ada', NULL), (9007199254740993, 'Bob', NULL);
+`);
+try {
+  const orm = createOrm({
+    schema: schema({
+      employees: { id: { type: 'bigint', primaryKey: true }, name: 'text', badge: { type: 'text', nullable: true } },
+    }),
+    adapter: createPgAdapter(pool),
+  }).withSchema('upgrade_digits');
+
+  const read = orm.nql`employees | where id = 9007199254740993 | select name`;
+  expect(read.dump().params).toEqual(['9007199254740993']);
+  expect(await read.all()).toEqual([{ name: 'Bob' }]);
+
+  await orm.nql`update employees set badge = 'x' where id = 9007199254740993`.run();
+  expect(await orm.select('employees').columns(['name', 'badge']).orderBy('id').all()).toEqual([
+    { name: 'Ada', badge: null },
+    { name: 'Bob', badge: 'x' },
+  ]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_digits CASCADE');
+  await pool.end();
+}
+```
+
+| NQL | Before | Now |
+|---|---|---|
+| `employees \| where id = 9007199254740993` | parameter `9007199254740992`: Ada | parameter `'9007199254740993'`: Bob |
+| `update employees set badge = 'x' where id = 9007199254740993` | updates Ada | updates Bob |
+| `select 9007199254740993 as n` | `SELECT 9007199254740992 AS n` | `SELECT 9007199254740993 AS n` |
+| `meta->>9007199254740993` | reads the key `9007199254740992` | reads the key `9007199254740993` |
+
+A whole number up to 9007199254740991, and a decimal that JavaScript prints with the same value, compile as before.
+
+**Find it:** numbers of more than 15 significant digits written in NQL text, in filters, assignments, `select`
+expressions and JSON keys.
+
+### `listAncestors()` and `listDescendants()` follow the `parentId` you give
+
+The two shortcuts followed the first self-reference declared on the table, whatever `parentId` said
+([#1891](https://github.com/oorabona/db-semantic-planner/pull/1891)). On a table with two hierarchies, the one you
+name is now the one you get:
+
+```typescript
+// doctest: real-db-only — reads real rows
+import { createOrm, ref, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_hierarchies;
+  CREATE TABLE upgrade_hierarchies.employees (
+    id int PRIMARY KEY, name text NOT NULL,
+    manager_id int REFERENCES upgrade_hierarchies.employees,
+    mentor_id int REFERENCES upgrade_hierarchies.employees
+  );
+  INSERT INTO upgrade_hierarchies.employees VALUES (1, 'Ada', NULL, NULL), (2, 'Bob', 1, NULL), (3, 'Cid', 2, 1);
+`);
+try {
+  const orm = createOrm({
+    schema: schema({
+      employees: {
+        id: { type: 'integer', primaryKey: true },
+        name: 'text',
+        manager_id: ref('employees', {
+          nullable: true,
+          roles: { parent: 'manager', children: 'reports', ancestors: 'managers', descendants: 'allReports' },
+        }),
+        mentor_id: ref('employees', {
+          nullable: true,
+          roles: { parent: 'mentor', children: 'mentees', ancestors: 'mentors', descendants: 'allMentees' },
+        }),
+      },
+    }),
+    adapter: createPgAdapter(pool),
+  }).withSchema('upgrade_hierarchies');
+
+  const ancestors = async (parentId: string) =>
+    (await orm.listAncestors('employees', 3, { parentId, nodeId: 'id' })).map((row) => row.name);
+  expect(await ancestors('mentor_id')).toEqual(['Ada']);
+  expect(await ancestors('manager_id')).toEqual(['Bob', 'Ada']);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_hierarchies CASCADE');
+  await pool.end();
+}
+```
+
+| Ancestors of Cid | Before | Now |
+|---|---|---|
+| `parentId: 'mentor_id'` | Bob, Ada: the managers | Ada |
+| `parentId: 'manager_id'` | Bob, Ada | Bob, Ada |
+| `parentId: 'mentorId'` | Bob, Ada | refused; the message lists `'manager_id', 'mentor_id'` |
+
+**Find it:** `listAncestors(` and `listDescendants(` on a table with more than one self-reference.
+
+### An `existsSubquery()` body built by another ORM follows its own schema
+
+An `existsSubquery()` body (`rawExists()` before) can be built by an ORM whose schema is not the one of the
+enclosing query. An `include` inside an `exists()` of that body took its foreign key from the enclosing schema; it now
+follows the schema of the body ([#1866](https://github.com/oorabona/db-semantic-planner/pull/1866)). **An `UPDATE` or
+`DELETE` of this form can reach other rows.** Here `department` is `home_id` in the enclosing schema and `work_id` in
+the body's:
+
+```typescript
+// doctest: real-db-only — writes real rows
+import { createOrm, eq, exists, existsSubquery, outerRef, ref, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_bodies;
+  CREATE TABLE upgrade_bodies.departments (id int PRIMARY KEY, name text NOT NULL);
+  INSERT INTO upgrade_bodies.departments VALUES (1, 'Sales'), (2, 'Legal');
+  CREATE TABLE upgrade_bodies.employees (id int PRIMARY KEY, name text NOT NULL, home_id int NOT NULL, work_id int NOT NULL);
+  INSERT INTO upgrade_bodies.employees VALUES (1, 'Ada', 1, 2), (2, 'Bob', 2, 1);
+  CREATE TABLE upgrade_bodies.jobs (id int PRIMARY KEY, employee_id int NOT NULL);
+  INSERT INTO upgrade_bodies.jobs VALUES (10, 1), (20, 2);
+`);
+try {
+  const tables = (department: 'home_id' | 'work_id') => ({
+    departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+    employees: {
+      id: { type: 'integer', primaryKey: true },
+      name: 'text',
+      home_id: department === 'home_id' ? ref('departments', { as: 'department' }) : 'integer',
+      work_id: department === 'work_id' ? ref('departments', { as: 'department' }) : 'integer',
+    },
+    jobs: { id: { type: 'integer', primaryKey: true }, employee_id: ref('employees', { as: 'employee' }) },
+  });
+  const home = createOrm({ schema: schema(tables('home_id')), adapter: createPgAdapter(pool) }).withSchema('upgrade_bodies');
+  const work = createOrm({ schema: schema(tables('work_id')), adapter: createPgAdapter(pool) }).withSchema('upgrade_bodies');
+
+  const worksInSales = work
+    .select('jobs')
+    .where(eq('id', outerRef('id')))
+    .where(exists('employee', { include: { department: { join: 'inner' } }, where: eq('department.name', 'Sales') }));
+  await home.delete('jobs').where(existsSubquery(worksInSales)).execute();
+
+  const left = await pool.query('SELECT id FROM upgrade_bodies.jobs ORDER BY id');
+  expect(left.rows).toEqual([{ id: 10 }]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_bodies CASCADE');
+  await pool.end();
+}
+```
+
+| Employee of the job | Before | Now |
+|---|---|---|
+| Ada: lives in Sales, works in Legal (job 10) | deleted | kept |
+| Bob: lives in Legal, works in Sales (job 20) | kept | deleted |
+
+**Find it:** `rawExists(` and `rawNotExists(` (now `existsSubquery()` and `notExistsSubquery()`) whose body comes
+from another `createOrm()`, above all in `update()` and `delete()`.
+
+### A nested NQL quantifier over a binding follows the table it reached
+
+A relation quantifier nested in another one looks its relation up on the table the enclosing quantifier reached
+([#1870](https://github.com/oorabona/db-semantic-planner/pull/1870)). From a binding, the inner level applied the
+binding's key again, and joined the reached table on an ordinary column with the same name. When the reached table
+also declares a relation with the inner name, a write now reaches other rows. Below, `teams.boss_id` is the relation
+`boss` to `employees`; `employees` also has an ordinary column `boss_id`, and its own relation `boss` reads
+`coach_id`:
+
+```typescript
+// doctest: real-db-only — writes real rows
+import { createOrm, ref, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_bindings;
+  CREATE TABLE upgrade_bindings.coaches (id int PRIMARY KEY);
+  INSERT INTO upgrade_bindings.coaches VALUES (1), (5);
+  CREATE TABLE upgrade_bindings.employees (id int PRIMARY KEY, boss_id int, coach_id int REFERENCES upgrade_bindings.coaches);
+  INSERT INTO upgrade_bindings.employees VALUES (1, NULL, NULL), (2, 1, 5);
+  CREATE TABLE upgrade_bindings.teams (id int PRIMARY KEY, boss_id int REFERENCES upgrade_bindings.employees);
+  INSERT INTO upgrade_bindings.teams VALUES (10, 2);
+  CREATE TABLE upgrade_bindings.logs (id int PRIMARY KEY);
+`);
+try {
+  const orm = createOrm({
+    schema: schema({
+      coaches: { id: { type: 'integer', primaryKey: true } },
+      employees: {
+        id: { type: 'integer', primaryKey: true },
+        boss_id: { type: 'integer', nullable: true },
+        coach_id: ref('coaches', { as: 'boss', inverse: 'coached', nullable: true }),
+      },
+      teams: { id: { type: 'integer', primaryKey: true }, boss_id: ref('employees', { as: 'boss', inverse: 'teams' }) },
+      logs: { id: { type: 'integer', primaryKey: true } },
+    }),
+    adapter: createPgAdapter(pool),
+  }).withSchema('upgrade_bindings');
+
+  const logsLeftAfterDeleting = async (coach: number) => {
+    await pool.query('TRUNCATE upgrade_bindings.logs; INSERT INTO upgrade_bindings.logs VALUES (10), (11)');
+    const program = `teams | select id, boss_id | bind t
+delete from logs where id in (t | where some(boss, some(boss, id = ${coach})) | select id)`;
+    await orm.nql([program] as unknown as TemplateStringsArray).all();
+    return (await pool.query('SELECT id FROM upgrade_bindings.logs ORDER BY id')).rows.map((row) => row.id);
+  };
+  expect(await logsLeftAfterDeleting(5)).toEqual([11]);
+  expect(await logsLeftAfterDeleting(1)).toEqual([10, 11]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_bindings CASCADE');
+  await pool.end();
+}
+```
+
+Team 10's boss is employee 2, whose coach is 5 and whose ordinary `boss_id` is 1:
+
+| Coach in the program | Before | Now |
+|---|---|---|
+| 5 | deletes nothing | deletes log 10 |
+| 1 | deletes log 10 | deletes nothing |
+
+The same programs written from `teams` instead of the binding already gave the new answer. A nested level whose name
+the reached table does not declare is now refused, instead of joining on that column.
+
+**Find it:** NQL programs with `bind` whose binding is the source of a nested `some`, `none` or `every`, above all in
+`update` and `delete`.
+
+<!-- Add a change of this kind as a level-3 heading here: what changes, a runnable example, before and after, "Find it". -->
+
+## What to check in the database before the upgrade
+
+These changes compare the database with the schema more strictly. Run `dbsp verify` against each database with the
+next major before you apply a plan.
+
+### A UNIQUE constraint over several columns that the schema does not declare
+
+`comparePgDatabaseSchema` now reports a UNIQUE constraint over several columns that the database has and the schema
+does not declare, as a destructive `drop_unique_constraint`
+([#1928](https://github.com/oorabona/db-semantic-planner/pull/1928)). `migratePg` refuses it by name, `dbsp plan`
+blocks on it, and `dbsp apply` removes one that dbsp manages. Declare the constraint in `uniqueConstraints` to keep
+it; `dbsp introspect` writes these declarations.
+
+**Find it:** in the database, list the constraints and compare them with the `uniqueConstraints` of your schema:
+
+```sql
+SELECT conrelid::regclass AS table_name, conname
+FROM pg_constraint
+WHERE contype = 'u' AND cardinality(conkey) > 1;
+```
+
+### Extensions are declared with their schema
+
+An extension is declared with its schema: `{ name: 'vector', schema: 'public' }` instead of `'vector'`
+([#1867](https://github.com/oorabona/db-semantic-planner/pull/1867)). Use the schema where it is installed. Every
+generated creation writes `WITH SCHEMA`, and `migratePg` and `dbsp verify` report an extension installed in another
+schema.
+
+**Find it:** `extensions:` in your schema, against where the database installed each one:
+
+```sql
+SELECT extname, extnamespace::regnamespace AS schema_name FROM pg_extension;
+```
+
+### A removal no longer cascades
+
+Generated migration SQL used `DROP … CASCADE`, and could remove views, foreign keys and columns that the plan did not
+name ([#1868](https://github.com/oorabona/db-semantic-planner/pull/1868)). A removal now removes the object it names
+and what PostgreSQL treats as part of it; PostgreSQL refuses the rest with `2BP01` and names the dependent object.
+Before you apply a plan that removes a column, a table or a type, remove or change the views and foreign keys that
+depend on it.
+
+<!-- Add a check of this kind as a level-3 heading here. -->
+
+## What stops with an error or no longer compiles
+
+<!-- One row per change, in the table of its package. -->
+
+### `@dbsp/core`
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A relation is named by its declared name ([#1866](https://github.com/oorabona/db-semantic-planner/pull/1866)) | a table name or a camelCase form was accepted | refused; the message lists the relations of the table | relation names in `include(`, `join(`, `exists(` and dotted paths |
+| `strictMode`, `withStrictMode`, `disambiguate` and the ambiguous relation errors ([#1866](https://github.com/oorabona/db-semantic-planner/pull/1866)) | options, methods and errors | removed; use `via` or the name of the relation | those names |
+| `.join()` on a recursive role ([#1899](https://github.com/oorabona/db-semantic-planner/pull/1899)) | joined the first level only | refused; for the same rows, `join('reports', { as: 'allReports' })`; for the hierarchy, `orm.recursive()` or `include()` | `.join(` with an `ancestors` or `descendants` name |
+| A depth in an NQL condition on a recursive role ([#1861](https://github.com/oorabona/db-semantic-planner/pull/1861)) | dropped without a word | refused: `allReports[3].name` becomes `allReports.name` | `[` after a role name in NQL |
+| A grouped query with a condition on a recursive role ([#1861](https://github.com/oorabona/db-semantic-planner/pull/1861)) | ran | refused by PostgreSQL unless the group covers the columns the condition reads from the starting row | `groupBy(` beside such a condition |
+| `rawExists`, `rawNotExists` ([#1806](https://github.com/oorabona/db-semantic-planner/pull/1806)) | `rawExists(q)` | `existsSubquery(q)`, `notExistsSubquery(q)`; the intent kinds and `WhereRawExistsIntent` are renamed alike | `rawExists`, `rawNotExists`, `WhereRaw` |
+| An aggregate of `subquery()` after `.select()` ([#1822](https://github.com/oorabona/db-semantic-planner/pull/1822)) | `.select('id').max('score')` compiled `max(score)` | throws `DBSP_E005`; write `.max('score')` | `subquery(` with `.select(` and an aggregate |
+| `cursorPaginate()` with an adapter that does not return the ordering values ([#1848](https://github.com/oorabona/db-semantic-planner/pull/1848)) | read the public column of the last row | throws `InvalidOperationError`; use the adapter released with it, or `paginate()` | `cursorPaginate(` |
+| `parentId` of `listAncestors()` and `listDescendants()` ([#1891](https://github.com/oorabona/db-semantic-planner/pull/1891)) | a wrong or missing `parentId` was ignored | throws `InvalidOperationError` listing the accepted columns | `parentId:` |
+| `HookPhase` ([#1872](https://github.com/oorabona/db-semantic-planner/pull/1872)) | no `prepare`, `execute`, `hydrate` | an exhaustive `switch` does not compile | `HookPhase`, `ctx.phase` |
+| Warning controls ([#1827](https://github.com/oorabona/db-semantic-planner/pull/1827)) | `suppressDxWarnings`, `DBSP_SUPPRESS_DX_WARNINGS`, `WarningCategory` | removed; `emitWarning()` takes only the message | those names |
+| Row types of `.columns()` ([#1843](https://github.com/oorabona/db-semantic-planner/pull/1843)) | every column of the table | one key per entry; a column of another table can be `null`; no type arguments on `.columns()` and `.coalesce()` | `.columns<`, reads of columns that are not selected |
+| `time` columns ([#1918](https://github.com/oorabona/db-semantic-planner/pull/1918)) | typed `Date` | typed `string`; write `'12:34:56'` | columns of type `time` |
+| Foreign keys ([#1918](https://github.com/oorabona/db-semantic-planner/pull/1918), [#1810](https://github.com/oorabona/db-semantic-planner/pull/1810)) | typed `number \| string` | typed as the column they reference, for example `bigint` or `boolean` | `ref(` to a key that is not an integer |
+| Column options chosen at run time ([#1810](https://github.com/oorabona/db-semantic-planner/pull/1810)) | typed with one choice | typed with every choice, `null` included | `nullable`, `js`, `type` or `references` that are not literals |
+| `js: 'number'` on a value it cannot hold exactly ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | no such option | throws `RangeError` | `js: 'number'` |
+
+### `@dbsp/nql`
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| `limit`, `offset`, a depth and the offset of `lag` and `lead` ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | `limit 1.9` read as `limit 1` | refused when not whole or above 9007199254740991 | those keywords followed by a decimal |
+| A function that takes text, given a large number ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | the text of a rounded number | refused by PostgreSQL; quote it: `lower('9007199254740993')` | large numbers in function arguments |
+| A nested quantifier named by a table ([#1870](https://github.com/oorabona/db-semantic-planner/pull/1870)) | `some(teams, some(members, …))` compiled when the query's table declared `members` | refused; write the relation's name, `some(teams, some(roster, …))` | nested `some`, `none`, `every` |
+| `NqlNumberLiteral.value` ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | `number` | `string`, the text written | code that walks the NQL tree |
+
+### `@dbsp/adapter-pgsql`
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| Relation names read from the database ([#1755](https://github.com/oorabona/db-semantic-planner/pull/1755)) | `posts` on `users`, for one of `posts.author_id` and `posts.editor_id` | `author_posts` and `editor_posts`; a former name is refused and the message lists the relations | introspected models with two foreign keys to one table |
+| `compileUpdate()`, `compileDelete()`, `compile()` of a mutation without `where` ([#1841](https://github.com/oorabona/db-semantic-planner/pull/1841)) | wrote the whole table | throws `UnsafeOperationError`; add the `where`, or `allowAll: true` | direct calls to the adapter's compile methods |
+| `indexes.drop()` ([#1907](https://github.com/oorabona/db-semantic-planner/pull/1907)) | passed the name into the SQL | refuses an index of another table and a name that designates two indexes; an absent index is an `InvalidOperationError` | `indexes.drop(`, `ddl.dropIndex(` |
+| `listIndexes()` and `dropIndex()` of an adapter you implement ([#1907](https://github.com/oorabona/db-semantic-planner/pull/1907)) | `{ name, definition, … }`, `generateDropIndex()` | `{ id, name, definition, … }`, `dropIndex()` | your adapter |
+| EXPLAIN helpers ([#1908](https://github.com/oorabona/db-semantic-planner/pull/1908)) | `buildExplain`, `parseExplainJson` and their kin | removed; call `.explain()` on the read | those names |
+| Generated SQL names the schema of `public` types ([#1836](https://github.com/oorabona/db-semantic-planner/pull/1836)) | `"shade"` | `"public"."shade"`; update stored SQL snapshots | snapshots of generated SQL |
+| A changed partitioning and a removed enum value ([#1868](https://github.com/oorabona/db-semantic-planner/pull/1868)) | `drop_table` with `isPartitionChange`, `drop_enum` with `isValueRemoval` | `partition_change`, `enum_value_removal`; `generateMigrationSQL()` throws `DataMigrationRequiredError` | those kinds |
+| Extensions ([#1867](https://github.com/oorabona/db-semantic-planner/pull/1867)) | `'vector'` | `{ name: 'vector', schema: 'public' }`; `ModelIR.extensions` holds these objects | `extensions:` |
+| Ledger writes ([#1890](https://github.com/oorabona/db-semantic-planner/pull/1890)) | `appendTransitionAuthorization()` took an executor | it takes the run from `openPgTransitionJournalRun()`; a run ID alone is refused when that run has no event | `appendTransitionAuthorization(`, `writeCompletionJournal(` |
+| Observation contexts ([#1808](https://github.com/oorabona/db-semantic-planner/pull/1808)) | an omitted schema meant `public` | the `schema` argument is required | `readPgObservationContextFrom` |
+| Pools with `binary: true` ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | binary results | text results for compiled queries and `orm.sql()` | `binary: true` |
+
+## The order to follow
+
+1. Upgrade every `@dbsp/*` package at once, so that one copy of `@dbsp/types` is loaded.
+2. Run the type check. It finds the renamed and removed names, the row types of `.columns()`, `time` columns, foreign
+   keys and `HookPhase`.
+3. Run your tests, and compare the SQL of the queries that matter with `.dump()` against the published release, above
+   all for the cases of [the first part](#what-gives-another-answer-without-an-error).
+4. Run `dbsp verify` against each database before you apply a plan, and act on what it reports.

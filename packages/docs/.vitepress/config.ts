@@ -156,6 +156,7 @@ export default withMermaid(
 					{
 						text: 'Migration',
 						items: [
+							{ text: 'Upgrading to the next major', link: '/guide/upgrading' },
 							{ text: 'From Prisma', link: '/guide/migrating-from-prisma' },
 							{ text: 'From Drizzle', link: '/guide/migrating-from-drizzle' },
 							{ text: 'From Kysely', link: '/guide/migrating-from-kysely' },
