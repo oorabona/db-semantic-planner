@@ -17,6 +17,7 @@ import {
 	op,
 	outerRef,
 	param,
+	raw,
 	rawExists,
 	ref,
 	relationColumn,
@@ -24,6 +25,7 @@ import {
 	SubqueryExpression,
 	schema,
 	some,
+	sql,
 	subquery,
 } from '@dbsp/core';
 import { rawNotExists } from '@dbsp/core/internal';
@@ -2484,6 +2486,66 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			'WITH opaque AS (SELECT posts.* FROM posts) SELECT users.id, (SELECT num AS s FROM opaque LIMIT 1) AS v FROM users',
 			'WITH opaque AS (SELECT posts.* FROM posts) SELECT users.id, (SELECT score AS s FROM opaque LIMIT 1) AS v FROM users',
 		]);
+	});
+
+	it('sends the names that PostgreSQL knows and the query does not declare', () => {
+		const orm = createOrm({
+			schema: schema({ userProfiles: { id, points: int }, tags: { id } }),
+			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+		});
+		// A fragment is sent as written: EXCLUDED, a system column.
+		expect(
+			orm
+				.upsert('userProfiles')
+				.values({ id: 1, points: 2 })
+				.onConflict(['id'])
+				.doUpdate({ points: sql('excluded.points + 1') as any })
+				.dump(),
+		).toMatchObject({
+			sql: 'INSERT INTO user_profiles (id, points) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET points = excluded.points + 1',
+			params: [1, 2],
+		});
+		expect(
+			orm
+				.select('userProfiles')
+				.columns(['id', raw('user_profiles.ctid', 'place')])
+				.dump(),
+		).toMatchObject({
+			sql: 'SELECT user_profiles.id, user_profiles.ctid AS place FROM user_profiles',
+			params: [],
+		});
+		// The root answers to the name that the SQL gives its table.
+		const emitted = exprRef('user_profiles.points');
+		const profiles = () => orm.select('userProfiles');
+		for (const [query, sql] of [
+			[
+				profiles().columns([emitted.as('x')]),
+				'SELECT user_profiles.points AS x FROM user_profiles',
+			],
+			[
+				profiles().columns([fn('abs', emitted).as('x')]),
+				'SELECT abs(user_profiles.points) AS x FROM user_profiles',
+			],
+			[
+				profiles().columns(['id']).orderBy(emitted),
+				'SELECT user_profiles.id FROM user_profiles ORDER BY user_profiles.points ASC',
+			],
+			[
+				orm
+					.select('tags')
+					.columns([subquery('userProfiles').select(emitted).asExpr('x')]),
+				'SELECT (SELECT user_profiles.points FROM user_profiles) AS x FROM tags',
+			],
+			[
+				orm
+					.select('tags')
+					.columns([
+						subquery('userProfiles').max('user_profiles.points').asExpr('x'),
+					]),
+				'SELECT (SELECT max(user_profiles.points) FROM user_profiles) AS x FROM tags',
+			],
+		] as const)
+			expect(query.dump()).toMatchObject({ sql, params: [] });
 	});
 
 	it('reads the target of a write in a scalar body by the name of its table', () => {
