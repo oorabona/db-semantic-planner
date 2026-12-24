@@ -60,6 +60,7 @@ import { uniqueConstraintForChange } from '../ddl/unique-constraint.js';
 import {
 	createPgPhysicalModel,
 	type PgPhysicalModel,
+	PgPhysicalModelInputError,
 } from '../physical-model/index.js';
 import { declaredPgUniqueConstraints } from '../physical-model/observed-constraints.js';
 import { connectPgCheckout, releasePgCheckout } from '../pool-checkout.js';
@@ -408,6 +409,11 @@ export type PgMigrateCheckResult =
 			readonly steps: readonly PgMigratePlannedStep[];
 			readonly ledgerMaintenance?: PgMigrateCheckLedgerMaintenance;
 	  };
+
+/** The physical target of a logical model. There is no default schema. */
+export interface MigratePgInternalTarget {
+	readonly schema: string;
+}
 
 export interface MigratePgInternalBaseOptions {
 	readonly schema?: string;
@@ -2341,7 +2347,8 @@ function validateConvergeOptions(
 }
 
 function rejectApplicationStepsOnDollarUserSchema(
-	options: MigratePgInternalOptions | MigratePgInternalCheckOptions,
+	options: (MigratePgInternalOptions | MigratePgInternalCheckOptions) &
+		MigratePgInternalTarget,
 ): void {
 	if (options.schema !== '$user') return;
 	let applicationSteps: readonly PgMigrateApplicationStep[];
@@ -2662,23 +2669,26 @@ export function physicalConvergeOptions(
 export function migratePgInternal(
 	pool: Pool,
 	model: ModelIR,
-	options?: MigratePgInternalOptions,
+	options: MigratePgInternalOptions & MigratePgInternalTarget,
 ): Promise<PgMigrateResult>;
 export function migratePgInternal(
 	pool: Pool,
 	model: ModelIR,
-	options: MigratePgInternalCheckOptions,
+	options: MigratePgInternalCheckOptions & MigratePgInternalTarget,
 ): Promise<PgMigrateCheckResult>;
 export async function migratePgInternal(
 	pool: Pool,
 	model: ModelIR,
-	options: MigratePgInternalOptions | MigratePgInternalCheckOptions = {},
+	options: (MigratePgInternalOptions | MigratePgInternalCheckOptions) &
+		MigratePgInternalTarget,
 ): Promise<PgMigrateResult | PgMigrateCheckResult> {
+	if (typeof options?.schema !== 'string' || options.schema.length === 0)
+		throw new PgPhysicalModelInputError('schema');
 	rejectApplicationStepsOnDollarUserSchema(options);
 	const physical = createPgPhysicalModel({
 		mode: 'logical',
 		model,
-		schema: options.schema ?? 'public',
+		schema: options.schema,
 		dbCasing: options.dbCasing ?? 'preserve',
 		fkAutoIndex: options.fkAutoIndex ?? true,
 	});

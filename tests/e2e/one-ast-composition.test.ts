@@ -18,6 +18,7 @@ import {
 	ExpressionRef,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -35,7 +36,6 @@ import {
 	planRecursive,
 	type QueryHookContext,
 	rangeOverlaps,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -125,7 +125,7 @@ it('keeps the issuing composite type through an NQL binding (#1441)', async () =
 			.select('pm_widgets')
 			.columns(['id'])
 			.where(
-				rawExists(
+				existsSubquery(
 					consumer
 						.select('pm_bound' as never)
 						.where(eq('pair', param('(7,1.4)'))),
@@ -713,14 +713,17 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			const read = () =>
 				orm.select('p05_targets').columns(['id']).orderBy('id');
 			const positive = read().where(
-				rawExists(orm.select('p05_scores').where(eq('score', 10))),
+				existsSubquery(orm.select('p05_scores').where(eq('score', 10))),
 			);
 			const absent = {
 				type: 'select',
 				from: 'p05_scores',
 				where: eq('score', -1),
 			} as const;
-			const negative = read().where({ kind: 'rawNotExists', subquery: absent });
+			const negative = read().where({
+				kind: 'notExistsSubquery',
+				subquery: absent,
+			});
 			expect(positive.dump()).toMatchObject({
 				sql: 'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE EXISTS (SELECT 1 FROM one_ast_composition_e2e.p05_scores AS p05_scores_sq WHERE p05_scores_sq.score = $1) ORDER BY p05_targets.id ASC',
 				params: [10],
@@ -741,14 +744,14 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			]);
 			await expect(
 				read()
-					.where(rawExists(orm.select('p05_scores').where(absent.where)))
+					.where(existsSubquery(orm.select('p05_scores').where(absent.where)))
 					.all(),
 			).resolves.toEqual([]);
 		});
 
 		it('reads the rows an unprojected subquery() body matches (#1734)', async () => {
 			const orm = await readOrm();
-			const scored = rawExists(
+			const scored = existsSubquery(
 				subquery('p05_scores').where(
 					eq('score', outerRef('p05_targets.score')),
 				),
@@ -775,13 +778,13 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				const empty = orm.select('p05_scores').where(eq('score', 20));
 				const read = () =>
 					orm.select('p05_targets').columns(['id']).orderBy('id');
-				const input = rawExists(empty);
+				const input = existsSubquery(empty);
 				const projected = (negated: boolean) =>
 					orm
 						.withCte('counted')
 						.as(empty.count())
 						.query((db) => {
-							const output = rawExists(db.select('counted'));
+							const output = existsSubquery(db.select('counted'));
 							return db
 								.select('p05_targets')
 								.columns(['id'])
@@ -811,7 +814,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 
 				const guide = await readFile(
 					new URL(
-						'../../packages/docs/guide/exists-vs-rawexists.md',
+						'../../packages/docs/guide/exists-vs-exists-subquery.md',
 						import.meta.url,
 					),
 					'utf8',
@@ -922,8 +925,8 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							.columns(['score'])
 							.where(negated ? or() : eq('score', 20));
 						const where = negated
-							? not(rawExists(projected))
-							: rawExists(projected);
+							? not(existsSubquery(projected))
+							: existsSubquery(projected);
 						const onlyFirst = and(eq('id', 1), where);
 						for (const write of [
 							() =>
@@ -1003,11 +1006,14 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 									source().columns(['*']),
 								];
 					for (const projected of projections) {
-						const predicate = rawExists(projected);
+						const predicate = existsSubquery(projected);
 						for (const where of [
 							predicate,
 							not(predicate),
-							{ kind: 'rawNotExists', subquery: predicate.subquery } as const,
+							{
+								kind: 'notExistsSubquery',
+								subquery: predicate.subquery,
+							} as const,
 						]) {
 							const read = orm.select('p05_targets').where(where);
 							await expect(read.all()).rejects.toThrow(diagnostic);
@@ -1019,7 +1025,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							orm
 								.update('p05_targets')
 								.set({ score: 99 })
-								.where(rawExists(source().count()))
+								.where(existsSubquery(source().count()))
 								.returning(['id'])
 								.execute(),
 						).rejects.toThrow(diagnostic);
@@ -1077,13 +1083,13 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			try {
 				const adapter = createPgAdapter(client, { borrowedClient: true });
 				const issuer = createOrm({ schema: model, adapter }).withSchema(SCHEMA);
-				const projected = rawExists(
+				const projected = existsSubquery(
 					issuer.select('p05_scores').columns(['score']).where(eq('score', 20)),
 				);
-				const noMatch = rawExists(
+				const noMatch = existsSubquery(
 					issuer.select('p05_scores').where(eq('score', -1)),
 				);
-				const match = rawExists(
+				const match = existsSubquery(
 					issuer
 						.select('p05_scores')
 						.where(
@@ -1152,7 +1158,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				});
 
 				submitted.mockClear();
-				const applicable = rawExists(
+				const applicable = existsSubquery(
 					issuer.select('p05_scores').where(eq('score', 20)),
 				);
 				replacement = applicable;
@@ -1251,7 +1257,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			const source = createOrm({ schema: labels, adapter: compileOnly() });
 			const body = source.select('widgets').where(eq('id', -1));
 			expect(() =>
-				target.select('widgets').where(rawExists(body)).dump(),
+				target.select('widgets').where(existsSubquery(body)).dump(),
 			).toThrow(/schema scope/);
 		});
 
@@ -1271,7 +1277,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					}),
 				});
 			const condition = (source: typeof root) =>
-				rawExists(source.select('categories').where(eq('id', 1)));
+				existsSubquery(source.select('categories').where(eq('id', 1)));
 			const query = scoped
 				.select('widgets')
 				.columns(['id'])
@@ -1445,7 +1451,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				.select('range_widgets')
 				.columns(['id'])
 				.where(eq('id', 8))
-				.where(rawExists(body));
+				.where(existsSubquery(body));
 			await expect(query.all()).rejects.toThrow(
 				"'period' has no declared type",
 			);
@@ -1471,7 +1477,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							? createOrm({ schema: labels, adapter })
 									.withSchema(SCHEMA)
 									.select('widgets')
-									.where(rawExists(missing))
+									.where(existsSubquery(missing))
 							: createOrm({ schema: schema({ widgets: { id } }), adapter })
 									.withSchema(SCHEMA)
 									.select('widgets')
@@ -1705,10 +1711,10 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			async (compatible) => {
 				await withBorrowed(async (client, adapter) => {
 					const issuer = createOrm({ schema: labels, adapter: compileOnly() });
-					const unqualified = rawExists(
+					const unqualified = existsSubquery(
 						issuer.select('widgets').where(eq('id', -1)),
 					);
-					const matching = rawExists(
+					const matching = existsSubquery(
 						issuer.withSchema(SCHEMA).select('widgets').where(eq('id', 8)),
 					);
 					const hook = vi.fn((context: QueryHookContext) => ({
@@ -1779,7 +1785,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					.select('widgets')
 					.columns(['id'])
 					.where(eq('id', 8))
-					.where(rawExists(body))
+					.where(existsSubquery(body))
 					.all();
 				expect(rows).toStrictEqual(shallow ? [{ id: 8 }] : []);
 				expect(hook).toHaveBeenCalledTimes(1);
@@ -3692,7 +3698,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				const query = target
 					.select('widgets')
 					.columns(['id'])
-					.where(rawExists(body));
+					.where(existsSubquery(body));
 				expect(query.dump()).toMatchObject({
 					sql: 'SELECT widgets.id FROM widgets WHERE EXISTS (SELECT 1 FROM categories AS categories_sq WHERE categories_sq.id = $1)',
 					params: [91],

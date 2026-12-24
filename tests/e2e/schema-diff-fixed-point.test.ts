@@ -1741,7 +1741,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 			},
 		);
 
-		it('R6 qualifies the default public catalogue even behind a shadow index', async () => {
+		it('R6 qualifies an explicit public target even behind a shadow index', async () => {
 			const pool = await getTestPool();
 			const client = await pool.connect();
 			const shadow = `${SCHEMA}_public_shadow`;
@@ -1778,7 +1778,9 @@ export default { ...schema({}), model: new ModelIRImpl(
 					CREATE INDEX p01_default_surplus ON "${shadow}".shadow (id);
 					SET search_path = "${shadow}", public;
 				`);
-				const diff = await comparePgDatabaseSchema(adapter, declared);
+				const diff = await comparePgDatabaseSchema(adapter, declared, {
+					schema: 'public',
+				});
 				const intended = {
 					...diff,
 					changes: diff.changes.filter((change) => change.table === child.name),

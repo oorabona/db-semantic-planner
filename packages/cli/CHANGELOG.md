@@ -1,5 +1,28 @@
 # Changelog
 
+## [8.1.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v8.0.2...cli-v8.1.0) (2026-12-24)
+
+
+### Features
+
+* **core:** Declare UNIQUE constraints over several columns ([#1804](https://github.com/oorabona/db-semantic-planner/issues/1804)) ([cf28501](https://github.com/oorabona/db-semantic-planner/commit/cf285018399d50f48c68df4a3fca1939a32f96ea)), closes [#1763](https://github.com/oorabona/db-semantic-planner/issues/1763)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Address live foreign keys by their catalogue name ([#1791](https://github.com/oorabona/db-semantic-planner/issues/1791)) ([1a097ac](https://github.com/oorabona/db-semantic-planner/commit/1a097acf58e4e653a475830e99b883dafaf66f28)), closes [#1247](https://github.com/oorabona/db-semantic-planner/issues/1247) [#1435](https://github.com/oorabona/db-semantic-planner/issues/1435) [#1528](https://github.com/oorabona/db-semantic-planner/issues/1528) [#1749](https://github.com/oorabona/db-semantic-planner/issues/1749)
+* **adapter-pgsql:** Survive the loss of a connection taken from a pool ([#1801](https://github.com/oorabona/db-semantic-planner/issues/1801)) ([a1a29a7](https://github.com/oorabona/db-semantic-planner/commit/a1a29a7bcd30cca82c7b9399c4ac9d4271980983)), closes [#1789](https://github.com/oorabona/db-semantic-planner/issues/1789) [#1573](https://github.com/oorabona/db-semantic-planner/issues/1573)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 13.2.0
+    * @dbsp/core bumped to 11.2.0
+    * @dbsp/nql bumped to 5.0.2
+    * @dbsp/types bumped to 10.2.0
+
 ## [8.0.2](https://github.com/oorabona/db-semantic-planner/compare/cli-v8.0.1...cli-v8.0.2) (2026-12-23)
 
 

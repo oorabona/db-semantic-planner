@@ -277,6 +277,8 @@ pipeBeforeQueryHooks	value	dx/hook-utils.ts
 pipeOnErrorHooks	value	dx/hook-utils.ts
 preflightStagedComposition	value	transition/staging.ts
 projectCompareToSingleCandidate	value	transition/staging.ts
+rawExists	value	dx/filters.ts
+rawNotExists	value	dx/filters.ts
 registerDialect	value	dialects/index.ts
 resourceIsWithin	value	transition/resource-scope.ts
 schemaToModelIR	value	dx/schema.ts
