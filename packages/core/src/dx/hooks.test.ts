@@ -4131,7 +4131,7 @@ describe('onError stages', () => {
 
 			await expect(run()).rejects.toBe(failure);
 
-			expect(errors.map(stage)).toEqual([{ phase: 'prepare' }]);
+			expect(errors.map(stage)).toStrictEqual([{ phase: 'prepare' }]);
 			expect(errors[0]?.error).toBe(failure);
 			expect(log).toEqual(['before', 'compile', 'onError']);
 		},
@@ -4233,7 +4233,7 @@ describe('onError stages', () => {
 
 			await expect(run()).rejects.toBe(failure);
 
-			expect(errors.map(stage)).toEqual([{ phase: 'execute', sql }]);
+			expect(errors.map(stage)).toStrictEqual([{ phase: 'execute', sql }]);
 			expect(errors[0]?.error).toBe(failure);
 			expect(log).toEqual(['before', 'compile', 'execute', 'onError']);
 		},
@@ -4259,10 +4259,12 @@ describe('onError stages', () => {
 			await expect(before.orm.select('users')[kind]()).rejects.toBe(thrown);
 			await expect(after.orm.select('users')[kind]()).rejects.toBe(thrown);
 
-			expect(before.errors.map(stage)).toEqual([{ phase: 'beforeQuery' }]);
+			expect(before.errors.map(stage)).toStrictEqual([
+				{ phase: 'beforeQuery' },
+			]);
 			expect(before.errors[0]?.intent).not.toHaveProperty('where');
 			expect(before.log).toEqual(['before', 'onError']);
-			expect(after.errors.map(stage)).toEqual([
+			expect(after.errors.map(stage)).toStrictEqual([
 				{ phase: 'afterQuery', sql: SELECT },
 			]);
 		},
@@ -4291,13 +4293,17 @@ describe('onError stages', () => {
 			hooks: (manager) => manager.beforeMutation(fail(thrown)),
 		});
 		await expect(throwing.insert()).rejects.toBe(thrown);
-		expect(throwing.errors.map(stage)).toEqual([{ phase: 'beforeMutation' }]);
+		expect(throwing.errors.map(stage)).toStrictEqual([
+			{ phase: 'beforeMutation' },
+		]);
 
 		const refusedReturn = (manager: ReturnType<typeof createHookManager>) =>
 			manager.beforeMutation((ctx) => ({ ...ctx, schemaName: 'elsewhere' }));
 		const refused = setup({ hooks: refusedReturn });
 		await expect(refused.insert()).rejects.toThrow('schemaName');
-		expect(refused.errors.map(stage)).toEqual([{ phase: 'beforeMutation' }]);
+		expect(refused.errors.map(stage)).toStrictEqual([
+			{ phase: 'beforeMutation' },
+		]);
 		expect(refused.log).toEqual(['before', 'onError']);
 
 		const continued = setup({
@@ -4315,7 +4321,7 @@ describe('onError stages', () => {
 			hooks: (manager) => manager.afterMutation(fail(thrown)),
 		});
 		await expect(insert()).rejects.toBe(thrown);
-		expect(errors.map(stage)).toEqual([
+		expect(errors.map(stage)).toStrictEqual([
 			{ phase: 'afterMutation', sql: INSERT },
 		]);
 		expect(log).toEqual(['before', 'compile', 'execute', 'onError']);
@@ -4341,12 +4347,12 @@ describe('onError stages', () => {
 						await inside[kind](tx as never);
 					}),
 				).rejects.toBe(failure);
-				expect(inside.errors.map(stage)).toEqual([
+				expect(inside.errors.map(stage)).toStrictEqual([
 					{ ...expected, inTransaction: true },
 				]);
 				const outside = setup(options);
 				await expect(outside[kind]()).rejects.toBe(failure);
-				expect(outside.errors.map(stage)).toEqual([expected]);
+				expect(outside.errors.map(stage)).toStrictEqual([expected]);
 			}
 		},
 	);
@@ -4367,7 +4373,7 @@ describe('onError stages', () => {
 				}),
 		});
 		await Promise.allSettled([exists(), insert()]);
-		expect(errors.map(stage)).toEqual([
+		expect(errors.map(stage)).toStrictEqual([
 			{ phase: 'execute', sql: INSERT },
 			{ phase: 'execute', sql: SELECT },
 		]);

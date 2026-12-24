@@ -403,7 +403,7 @@ describe('Transactions', () => {
 
 			expect(outside).toMatchObject({ code: '23505' });
 			expect(inside).toMatchObject({ code: '23505' });
-			expect(errors.map(stage)).toEqual([
+			expect(errors.map(stage)).toStrictEqual([
 				['execute', insert, 'absent'],
 				['execute', insert, true],
 			]);
@@ -424,7 +424,7 @@ describe('Transactions', () => {
 				orm.delete('raw_statements').where(eq('id', 1)).execute(),
 			).rejects.toBe(failure);
 
-			expect(errors.map(stage)).toEqual([
+			expect(errors.map(stage)).toStrictEqual([
 				[
 					'afterMutation',
 					`DELETE FROM ${SCHEMA}.raw_statements WHERE raw_statements.id = $1`,
@@ -449,7 +449,7 @@ describe('Transactions', () => {
 			);
 			const exists = `SELECT EXISTS (SELECT 1 FROM ${SCHEMA}.missing_entries LIMIT 1) AS "exists"`;
 			expect(outside).toMatchObject({ code: '42P01' });
-			expect(errors.map(stage)).toEqual([
+			expect(errors.map(stage)).toStrictEqual([
 				['execute', exists, 'absent'],
 				['execute', exists, true],
 			]);
