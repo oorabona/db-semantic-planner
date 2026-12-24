@@ -3347,7 +3347,7 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 				o
 					.select('employees')
 					.columns(['id'])
-					.join('allReports')
+					.join('reports', { as: 'allReports' })
 					.where(eq('allReports.id', 3)),
 			'SELECT employees.id FROM employees JOIN employees AS "allReports" ON employees.id = "allReports".manager_id WHERE "allReports".id = $1',
 			[3],
@@ -3828,7 +3828,7 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 				o
 					.select('employees')
 					.columns(['id'])
-					.join('allReports')
+					.join('reports', { as: 'allReports' })
 					.where(eq(e.allReports.id, 3)),
 			'SELECT employees.id FROM employees JOIN employees AS "allReports" ON employees.id = "allReports".manager_id WHERE "allReports".id = $1',
 			[3],
