@@ -41,11 +41,8 @@ import type {
 	NqlUpsert,
 	NqlUpsertFrom,
 } from '../parser/ast.js';
-import {
-	expressionToField,
-	expressionToValue,
-	resolveIntegerCount,
-} from './expression-utils.js';
+import { expressionToOperand } from './compile-select.js';
+import { expressionToField, resolveIntegerCount } from './expression-utils.js';
 import type {
 	CompilerContext,
 	CompilerFns,
@@ -57,8 +54,9 @@ function assignMutationValue(
 	column: string,
 	value: NqlExpression,
 	ctx: CompilerContext,
+	fns: CompilerFns,
 ): void {
-	target[column] = expressionToValue(value, ctx);
+	target[column] = expressionToOperand(value, ctx, fns);
 }
 
 export function collectPredicateBindings(
@@ -268,7 +266,7 @@ function compileMutation(
 ): MutationIntent {
 	switch (mutation.type) {
 		case 'insert':
-			return compileInsert(mutation, ctx);
+			return compileInsert(mutation, ctx, fns);
 		case 'insert_from':
 			return compileInsertFrom(mutation, ctx, fns, bindings);
 		case 'update':
@@ -282,14 +280,24 @@ function compileMutation(
 	}
 }
 
-function compileInsert(insert: NqlInsert, ctx: CompilerContext): InsertIntent {
+function compileInsert(
+	insert: NqlInsert,
+	ctx: CompilerContext,
+	fns: CompilerFns,
+): InsertIntent {
 	ctx.validator?.validateTable(insert.table);
 
 	const values = insert.rows.map((row) => {
 		const rowValues: Record<string, unknown> = {};
 		for (const assignment of row) {
 			ctx.validator?.validateColumn(insert.table, assignment.column);
-			assignMutationValue(rowValues, assignment.column, assignment.value, ctx);
+			assignMutationValue(
+				rowValues,
+				assignment.column,
+				assignment.value,
+				ctx,
+				fns,
+			);
 		}
 		return rowValues;
 	});
@@ -356,7 +364,7 @@ function compileUpdate(
 	const set: Record<string, unknown> = {};
 	for (const assignment of update.assignments) {
 		ctx.validator?.validateColumn(update.table, assignment.column);
-		assignMutationValue(set, assignment.column, assignment.value, ctx);
+		assignMutationValue(set, assignment.column, assignment.value, ctx, fns);
 	}
 
 	if (update.where) {
@@ -428,7 +436,7 @@ function compileUpsert(
 	const values: Record<string, unknown> = {};
 	for (const assignment of upsert.assignments) {
 		ctx.validator?.validateColumn(upsert.table, assignment.column);
-		assignMutationValue(values, assignment.column, assignment.value, ctx);
+		assignMutationValue(values, assignment.column, assignment.value, ctx, fns);
 	}
 
 	for (const col of upsert.conflictColumns) {
