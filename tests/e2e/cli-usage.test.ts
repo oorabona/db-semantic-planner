@@ -194,6 +194,61 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		}
 	}, 120_000);
 
+	it('reports the value of every column in CSV and in a table', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: 'integer' } });\n",
+		);
+		const read = `!SELECT TIMESTAMPTZ '2026-01-02 03:04:05Z' AS hired_at, 'infinity'::timestamptz AS left_at, '\\x00ff'::bytea AS badge, INTERVAL '1 day 2 hours' AS leave, POINT(1, 2) AS desk, ARRAY[1, 2] AS teams, 'gold' AS attributes_tier, '{"tier": 1}'::jsonb AS attributes`;
+		await writeFile(
+			join(directory, 'input.dbsp'),
+			`.output csv\n${read}\n.output table\n${read}\n`,
+		);
+		const result = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--input',
+			'input.dbsp',
+		]);
+		expect(result.status, result.stderr).toBe(0);
+		const lines = result.stdout.split('\n');
+		const csv = lines.indexOf(
+			'hired_at,left_at,badge,leave,teams,attributes_tier,attributes,desk_x,desk_y',
+		);
+		expect(lines[csv + 1]).toBe(
+			'2026-01-02T03:04:05.000Z,Infinity,\\x00ff,2 hours 1 days,"[1,2]",gold,"{""tier"":1}",1,2',
+		);
+		const cells = (line = '') => line.split('|').map((cell) => cell.trim());
+		const table = lines.findIndex((line) => line.startsWith('hired_at '));
+		expect(cells(lines[table])).toEqual([
+			'hired_at',
+			'left_at',
+			'badge',
+			'leave',
+			'teams',
+			'attributes_tier',
+			'attributes',
+			'desk_x',
+			'desk_y',
+		]);
+		expect(cells(lines[table + 2])).toEqual([
+			'2026-01-02T03:04:05.000Z',
+			'Infinity',
+			'\\x00ff',
+			'2 hours 1 days',
+			'[1,2]',
+			'gold',
+			'{"tier":1}',
+			'1',
+			'2',
+		]);
+	}, 60_000);
+
 	it('keeps the existing CLI target when the session defaults to a different schema', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');

@@ -7,6 +7,8 @@
  * - csv: CSV export format (same flattening as table)
  */
 
+import { escapeCsvField } from './csv.js';
+
 export type OutputMode = 'json' | 'table' | 'csv';
 
 /**
@@ -49,7 +51,7 @@ function formatAsTable(
 	}
 
 	// Flatten nested objects and get all columns
-	const flattenedRows = rows.map((row) => flattenObject(row));
+	const flattenedRows = flattenRows(rows);
 	const allColumns = getAllColumns(flattenedRows, columns);
 
 	// Calculate column widths
@@ -89,48 +91,98 @@ function formatAsCsv(
 	}
 
 	// Flatten nested objects and get all columns
-	const flattenedRows = rows.map((row) => flattenObject(row));
+	const flattenedRows = flattenRows(rows);
 	const allColumns = getAllColumns(flattenedRows, columns);
 
 	// Header row
-	const header = allColumns.map((col) => escapeCsvValue(col)).join(',');
+	const header = allColumns.map((col) => escapeCsvField(col)).join(',');
 
 	// Data rows
 	const dataRows = flattenedRows.map((row) =>
-		allColumns.map((col) => escapeCsvValue(formatValue(row[col]))).join(','),
+		allColumns.map((col) => escapeCsvField(formatValue(row[col]))).join(','),
 	);
 
 	return [header, ...dataRows].join('\n');
 }
 
+/** Whether the value is a JSON object, not an object that stands for one value. */
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== 'object' || value === null) return false;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
+}
+
+/** Replace the values that JSON cannot write, or writes as their inner parts. */
+function toJsonValue(value: unknown): unknown {
+	if (typeof value === 'number' && !Number.isFinite(value)) {
+		return String(value);
+	}
+	if (typeof value !== 'object' || value === null) return value;
+	if (Array.isArray(value)) return value.map(toJsonValue);
+	if (value instanceof Date) return value.toISOString();
+	if (Buffer.isBuffer(value)) return `\\x${value.toString('hex')}`;
+	// The driver gives this method to its own values, such as an interval.
+	if ('toPostgres' in value && typeof value.toPostgres === 'function') {
+		return value.toPostgres();
+	}
+	return value;
+}
+
 /**
- * Flatten a nested object into a single-level object
+ * Flatten the value of a column into named cells.
  * Uses underscore convention: { a: { b: 1 } } → { "a_b": 1 }
  */
-function flattenObject(
-	obj: Record<string, unknown>,
-	prefix = '',
-): Record<string, unknown> {
-	const result: Record<string, unknown> = {};
+function flattenValue(name: string, value: unknown): [string, unknown][] {
+	if (isJsonObject(value) && Object.keys(value).length > 0) {
+		return Object.entries(value).flatMap(([key, nested]) =>
+			flattenValue(`${name}_${key}`, nested),
+		);
+	}
+	return [[name, toCell(value)]];
+}
 
-	for (const [key, value] of Object.entries(obj)) {
-		const newKey = prefix ? `${prefix}_${key}` : key;
+/** A value that fills one cell. */
+function toCell(value: unknown): unknown {
+	const json = toJsonValue(value);
+	return typeof json === 'object' && json !== null
+		? JSON.stringify(json)
+		: json;
+}
 
-		if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-			// Recursively flatten nested objects
-			Object.assign(
-				result,
-				flattenObject(value as Record<string, unknown>, newKey),
-			);
-		} else if (Array.isArray(value)) {
-			// For arrays, JSON stringify them
-			result[newKey] = JSON.stringify(value);
-		} else {
-			result[newKey] = value;
+/**
+ * Flatten the nested objects of each row.
+ * A column stays whole, as JSON, when one of its flattened names is already taken.
+ */
+function flattenRows(
+	rows: Record<string, unknown>[],
+): Record<string, unknown>[] {
+	const owners = new Map<string, string>();
+	for (const row of rows) {
+		for (const column of Object.keys(row)) owners.set(column, column);
+	}
+	const whole = new Set<string>();
+	for (const row of rows) {
+		for (const [column, value] of Object.entries(row)) {
+			const names = flattenValue(column, value).map(([name]) => name);
+			if (
+				new Set(names).size < names.length ||
+				names.some((name) => (owners.get(name) ?? column) !== column)
+			) {
+				whole.add(column);
+				continue;
+			}
+			for (const name of names) owners.set(name, column);
 		}
 	}
-
-	return result;
+	return rows.map((row) =>
+		Object.fromEntries(
+			Object.entries(row).flatMap(([column, value]) =>
+				whole.has(column)
+					? [[column, toCell(value)]]
+					: flattenValue(column, value),
+			),
+		),
+	);
 }
 
 /**
@@ -171,15 +223,4 @@ function formatValue(value: unknown): string {
 		return value;
 	}
 	return String(value);
-}
-
-/**
- * Escape a value for CSV output
- */
-function escapeCsvValue(value: string): string {
-	// If value contains comma, newline, or quote, wrap in quotes
-	if (value.includes(',') || value.includes('\n') || value.includes('"')) {
-		return `"${value.replace(/"/g, '""')}"`;
-	}
-	return value;
 }

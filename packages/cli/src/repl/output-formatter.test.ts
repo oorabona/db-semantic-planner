@@ -30,6 +30,78 @@ describe('formatOutput', () => {
 		]);
 	});
 
+	it.each([
+		[
+			'a date',
+			new Date('2026-01-02T03:04:05.678Z'),
+			'2026-01-02T03:04:05.678Z',
+		],
+		['an infinite date', Infinity, 'Infinity'],
+		['bytea', Buffer.from([0, 255]), '\\x00ff'],
+		[
+			'an array of dates',
+			[new Date('2026-01-02T00:00:00Z'), -Infinity],
+			'["2026-01-02T00:00:00.000Z","-Infinity"]',
+		],
+		['an array of bytea', [Buffer.from([0, 255])], '["\\\\x00ff"]'],
+		['an empty JSON object', {}, '{}'],
+	])('writes %s in one cell', (_name, value, text) => {
+		const rows = [{ id: 1, value }];
+		expect(
+			formatOutput(rows, ['id', 'value'], 'table')
+				.split('\n')
+				.map((line) => line.trimEnd()),
+		).toEqual([
+			'id | value',
+			`---+-${'-'.repeat(Math.max(5, text.length))}`,
+			`1  | ${text}`,
+		]);
+	});
+
+	it.each([
+		[
+			'another column',
+			{ attributes_tier: 'gold', attributes: { tier: 1 } },
+			'attributes_tier,attributes',
+			'gold,"{""tier"":1}"',
+		],
+		[
+			'another object',
+			{ a: { b_c: 1 }, a_b: { c: 2 } },
+			'a_b,a_b_c',
+			'"{""c"":2}",1',
+		],
+		[
+			'a key of the same object',
+			{ a: { b: { c: 1 }, b_c: 2 } },
+			'a',
+			'"{""b"":{""c"":1},""b_c"":2}"',
+		],
+	])(
+		'keeps an object whole when a flattened name is that of %s',
+		(_name, row, header, line) => {
+			expect(formatOutput([row], Object.keys(row), 'csv')).toBe(
+				`${header}\n${line}`,
+			);
+		},
+	);
+
+	it('keeps an object whole in every row when one row has a name already taken', () => {
+		const rows = [
+			{ a: { x: 1 }, a_b: 0 },
+			{ a: { b: 2 }, a_b: 0 },
+		];
+		expect(formatOutput(rows, ['a', 'a_b'], 'csv')).toBe(
+			'a,a_b\n"{""x"":1}",0\n"{""b"":2}",0',
+		);
+	});
+
+	it('quotes a carriage return in CSV', () => {
+		expect(formatOutput([{ text: 'one\rtwo' }], ['text'], 'csv')).toBe(
+			'text\n"one\rtwo"',
+		);
+	});
+
 	describe('json mode', () => {
 		it('should format rows as nested JSON', () => {
 			// Arrange
