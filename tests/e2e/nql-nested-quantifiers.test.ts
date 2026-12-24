@@ -7,8 +7,9 @@
  * sends nothing.
  */
 
-import { createOrm, eq, every, ref, schema } from '@dbsp/core';
+import { createOrm, eq, every, param, ref, schema } from '@dbsp/core';
 import type pg from 'pg';
+import { Pool } from 'pg';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import { closeTestDb, getTestPool } from './testkit/index.js';
@@ -434,7 +435,7 @@ const CASES: readonly Case[] = [
 	{
 		label: 'R-T21 every inside, read',
 		nql: "departments | where some(teams, every(members, name = 'x')) | select id",
-		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND (members_exists_1.name = $1) IS NOT TRUE)))',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND (NOT (members_exists_1.name = $1) OR NOT (members_exists_1.name IS DISTINCT FROM NULL)))))',
 		params: ['x'],
 		rows: [{ id: 100 }],
 		after:
@@ -982,6 +983,97 @@ describe('every() and a condition that is NULL (#1875)', () => {
 		expect(rows.map((row) => row.id)).toEqual([300, 301, 302, 304]);
 	});
 
+	it('a read of a named query leaves out a post whose author has no name', async () => {
+		await (await getTestPool()).query(
+			`UPDATE ${SCHEMA}.users SET name = NULL WHERE id = (SELECT writer_id FROM ${SCHEMA}.posts WHERE id = 10)`,
+		);
+		const p = 'posts | select id, writer_id | bind p\n';
+		expect(
+			await run(`${p}p | where every(author, name = 'u3') | select id`),
+		).toEqual([11]);
+		expect(
+			await run(
+				`${p}delete from logs where id in (p | where every(author, name = 'u3') | select id) | select id`,
+			),
+		).toEqual([11]);
+		const { rows } = await (await getTestPool()).query(
+			`SELECT id FROM ${SCHEMA}.logs`,
+		);
+		expect(rows).toEqual([{ id: 10 }]);
+	});
+
+	it.each([
+		['name = $', [202]],
+		['name != $', [202]],
+		['not name = $', [202]],
+		["name = $ or name = 'x'", [202, 203]],
+		['name = $ and id > 0', [202]],
+	])('a NULL value given by the caller: %s', async (condition, expected) => {
+		const [before, after] =
+			`teams | where every(members, ${condition}) | select id`.split('$');
+		const rows = await (await scoped())
+			.nql([before, after] as unknown as TemplateStringsArray, null)
+			.all();
+		expect(byId(rows).map((row) => (row as { id: number }).id)).toEqual(
+			expected,
+		);
+	});
+
+	it.each([
+		['a value first', ['x', null]],
+		['NULL first', [null, 'x']],
+	])(
+		'reads a value and NULL in turn with prepared statements: %s',
+		async (_order, turn) => {
+			// One connection, so that a statement prepared for one form would be
+			// there for the other.
+			const pool = await getTestPool();
+			const single = new Pool({ ...pool.options, max: 1 });
+			try {
+				const orm = createOrm({
+					schema: definition,
+					adapter: createPgAdapter(single, { preparedStatements: true }),
+					compileCache: true,
+				}).withSchema(SCHEMA);
+				const members =
+					/* Exercise the existing string-inverse navigation. */ Reflect.get(
+						orm.tables.teams,
+						'members',
+					);
+				const reads = (value: string | null) => [
+					orm
+						.select('teams')
+						.columns(['id'])
+						.where(every(members, (m) => eq(m.name!, param(value)))),
+					orm.nql`teams | where every(members, name = ${value}) | select id`,
+				];
+				for (const value of [...turn, ...turn, ...turn, ...turn])
+					for (const read of reads(value)) {
+						expect(read.dump()).toMatchObject({
+							sql: `SELECT teams.id FROM ${SCHEMA}.teams WHERE NOT (EXISTS (SELECT 1 FROM ${SCHEMA}.members AS members_exists_0 WHERE teams.id = members_exists_0.team_id AND ${
+								value === null
+									? '(members_exists_0.name = $1) IS NOT TRUE'
+									: '(NOT (members_exists_0.name = $1) OR NOT (members_exists_0.name IS DISTINCT FROM NULL))'
+							}))`,
+							params: [value],
+						});
+						expect(byId(await read.all())).toEqual(
+							value === null ? [{ id: 202 }] : [{ id: 202 }, { id: 203 }],
+						);
+					}
+				const { rows } = await single.query(
+					"SELECT statement LIKE '%IS NOT TRUE%' AS guarded, count(*)::int AS n FROM pg_prepared_statements WHERE name LIKE 'dbsp_ps_%' GROUP BY 1 ORDER BY 1",
+				);
+				expect(rows).toEqual([
+					{ guarded: false, n: 1 },
+					{ guarded: true, n: 1 },
+				]);
+			} finally {
+				await single.end();
+			}
+		},
+	);
+
 	it('the builder gives the same rows', async () => {
 		const orm = await scoped();
 		const query = orm
@@ -997,7 +1089,7 @@ describe('every() and a condition that is NULL (#1875)', () => {
 				),
 			);
 		expect(query.dump().sql).toBe(
-			`SELECT teams.id FROM ${SCHEMA}.teams WHERE NOT (EXISTS (SELECT 1 FROM ${SCHEMA}.members AS members_exists_0 WHERE teams.id = members_exists_0.team_id AND (members_exists_0.name = $1) IS NOT TRUE))`,
+			`SELECT teams.id FROM ${SCHEMA}.teams WHERE NOT (EXISTS (SELECT 1 FROM ${SCHEMA}.members AS members_exists_0 WHERE teams.id = members_exists_0.team_id AND (NOT (members_exists_0.name = $1) OR NOT (members_exists_0.name IS DISTINCT FROM NULL))))`,
 		);
 		expect(byId(await query.all())).toEqual([{ id: 202 }, { id: 203 }]);
 	});

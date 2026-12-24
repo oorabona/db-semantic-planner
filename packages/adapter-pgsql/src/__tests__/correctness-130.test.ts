@@ -16,22 +16,28 @@
 
 import {
 	and,
+	boolFn,
 	createOrm,
 	eq,
 	every,
 	exists,
+	exprRef,
+	gt,
 	inArray,
 	isDistinctFrom,
 	isNotNull,
 	isNull,
+	literal,
 	neq,
 	not,
 	or,
 	outerRef,
 	POSTGRESQL_CAPABILITIES,
+	param,
 	plan,
 	ref,
 	schema,
+	unsafeAsPredicate,
 } from '@dbsp/core';
 import type { Node } from '@pgsql/types';
 import { deparseSync } from 'pgsql-deparser';
@@ -302,15 +308,7 @@ describe('SCHEMA-SCOPING: nested exists — inner FROM must be schema-qualified'
 // ============================================================================
 // EVERY-QUANTIFIER CONSISTENCY (PR #130 correctness suite)
 //
-// The `every` quantifier must compile to
-// NOT EXISTS(path WHERE cond IS NOT TRUE) on
-// ALL three paths:
-//   1. Direct compile-where path (the WHERE lowering / handleRelationFilterIntent)
-//   2. Intent-to-decisions path (the WHERE lowering → everyHandler)
-//   3. Nested multi-hop path (enrichExistsStubsInConditions)
-//
-// Invariant: every(cond) = NOT EXISTS(path WHERE cond IS NOT TRUE),
-//            with NOT (cond) for a condition that is never NULL
+// Invariant: every(cond) = NOT EXISTS(path WHERE cond is false or NULL)
 //            every(vacuous) = TRUE   — never a bare NOT EXISTS
 // ============================================================================
 
@@ -324,6 +322,7 @@ const everySchema = schema({
 	posts: {
 		id: { type: 'integer', primaryKey: true },
 		published: { type: 'boolean' },
+		title: { type: 'text' },
 		author_id: ref('users', { as: 'author', inverse: 'posts' }),
 	},
 	comments: {
@@ -353,8 +352,14 @@ describe('every() counts a NULL condition as a counterexample (#1875)', () => {
 		typeof every
 	>[0];
 	const p = (column: string) => `posts_exists_0.${column}`;
+	const noValue = (column: string) =>
+		`NOT (${p(column)} IS DISTINCT FROM NULL)`;
 	it.each([
-		['eq', eq('published', true), `(${p('published')} = $1) IS NOT TRUE`],
+		[
+			'eq',
+			eq('published', true),
+			`(NOT (${p('published')} = $1) OR ${noValue('published')})`,
+		],
 		['eq null', eq('published', null), `NOT (${p('published')} IS NULL)`],
 		['neq null', neq('published', null), `NOT (${p('published')} IS NOT NULL)`],
 		['is null', isNull('published'), `NOT (${p('published')} IS NULL)`],
@@ -368,12 +373,12 @@ describe('every() counts a NULL condition as a counterexample (#1875)', () => {
 		[
 			'not, of eq',
 			not(eq('published', true)),
-			`(NOT (${p('published')} = $1)) IS NOT TRUE`,
+			`(${p('published')} = $1 OR ${noValue('published')})`,
 		],
 		[
 			'not, of not, of eq',
 			not(not(eq('published', true))),
-			`(NOT (NOT (${p('published')} = $1))) IS NOT TRUE`,
+			`(NOT (${p('published')} = $1) OR ${noValue('published')})`,
 		],
 		[
 			'not, of is null',
@@ -393,7 +398,42 @@ describe('every() counts a NULL condition as a counterexample (#1875)', () => {
 		[
 			'is null or eq',
 			or(isNull('published'), eq('published', true)),
-			`(${p('published')} IS NULL OR ${p('published')} = $1) IS NOT TRUE`,
+			`NOT (${p('published')} IS NULL) AND (NOT (${p('published')} = $1) OR ${noValue('published')})`,
+		],
+		[
+			'eq and gt',
+			and(eq('published', true), gt('id', 1)),
+			`(NOT (${p('published')} = $1) OR ${noValue('published')} OR NOT (${p('id')} > $2) OR ${noValue('id')})`,
+		],
+		[
+			'a parameter without a value',
+			eq('published', param(null)),
+			`(${p('published')} = $1) IS NOT TRUE`,
+		],
+		[
+			'a parameter without a value beside one with a value',
+			and(eq('published', param(null)), eq('id', 1)),
+			`((${p('published')} = $1) IS NOT TRUE OR NOT (${p('id')} = $2) OR ${noValue('id')})`,
+		],
+		[
+			'an object that chooses the text it is sent as',
+			eq('title', { toPostgres: () => null }),
+			`(${p('title')} = $1) IS NOT TRUE`,
+		],
+		[
+			'a date',
+			gt('title', new Date(0)),
+			`(NOT (${p('title')} > $1) OR ${noValue('title')})`,
+		],
+		[
+			'a NULL constant',
+			and(unsafeAsPredicate(literal(null))),
+			'(NULL) IS NOT TRUE',
+		],
+		[
+			'a function',
+			and(boolFn('starts_with', exprRef('title'), literal('a'))),
+			`(starts_with(${p('title')}, 'a')) IS NOT TRUE`,
 		],
 	])('%s', (_name, condition, sql) => {
 		expect(
@@ -404,6 +444,15 @@ describe('every() counts a NULL condition as a counterexample (#1875)', () => {
 				.dump().sql,
 		).toBe(
 			`SELECT users.id FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND ${sql}))`,
+		);
+	});
+
+	it('between', () => {
+		expect(
+			orm.nql`users | where every(posts, id between ${1} and ${5}) | select id`.dump()
+				.sql,
+		).toBe(
+			`SELECT users.id FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND (NOT (${p('id')} BETWEEN $1 AND $2) OR ${noValue('id')})))`,
 		);
 	});
 });

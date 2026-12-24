@@ -837,8 +837,9 @@ function scoped<T extends object>(intent: T, field: unknown): T {
  * In root SELECT WHERE the relationFilter path and keys resolve at plan();
  * unqualified filter fields bind to the target range.
  *
- * The related records are those the target's default filter lets through. One
- * for which the condition is NULL does not match it, so its parent is left out.
+ * The related records are those the query reads: a read applies the target's
+ * default filter unless it opts out, a mutation's WHERE applies none. One for
+ * which the condition is NULL does not match it, so its parent is left out.
  * A parent without related records is kept.
  *
  * @param relation - RelationRef from schema (e.g., users.posts)
