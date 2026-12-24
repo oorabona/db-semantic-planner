@@ -96,6 +96,126 @@ const db = schema({
 
 Use `{ type: 'text', nullable: true }` for nullable columns.
 
+## Unique constraints over several columns
+
+For one column, use `unique: true`. For several, declare the constraint in the table options, the second argument of
+`schema()`. Here an employee is identified by an area and a badge number, and each access log refers to that pair:
+
+```typescript
+// doctest: typecheck
+import { ref, schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+
+const accessDb = schema(
+  {
+    employees: {
+      id: { type: 'integer', primaryKey: true },
+      area: 'integer',
+      badge: 'integer',
+      note: { type: 'text', nullable: true },
+    },
+    accessLogs: {
+      id: { type: 'integer', primaryKey: true },
+      area: 'integer',
+      badge: 'integer',
+    },
+  },
+  {
+    employees: {
+      uniqueConstraints: [
+        { name: 'employees_area_badge', columns: ['area', 'badge'], include: ['note'] },
+      ],
+    },
+    accessLogs: {
+      foreignKeys: [
+        ref('employees', { columns: ['area', 'badge'], references: ['area', 'badge'] }),
+      ],
+    },
+  },
+);
+
+const statements = generateDDL(
+  createPgPhysicalModel({ mode: 'logical', model: accessDb.model, schema: 'hr', dbCasing: 'snake_case' }),
+);
+
+// The constraint comes after the tables and before the foreign key that needs it
+expect(statements.slice(2)).toEqual([
+  'ALTER TABLE "hr"."employees" ADD CONSTRAINT "employees_area_badge" UNIQUE ("area", "badge") INCLUDE ("note");',
+  'ALTER TABLE "hr"."access_logs" ADD CONSTRAINT "fk_access_logs_area_badge" FOREIGN KEY ("area", "badge") REFERENCES "hr"."employees" ("area", "badge");',
+]);
+```
+
+| Option | Description |
+|--------|-------------|
+| `name` | Required. The constraint's name in the database, exactly as written: `dbCasing` does not map it. PostgreSQL keeps at most 63 bytes, and a longer name is refused |
+| `columns` | Two or more columns, in key order |
+| `include` | Non-key columns stored with the key (`INCLUDE`) |
+| `nullsNotDistinct` | Treat NULLs as equal (`NULLS NOT DISTINCT`) |
+| `deferrable` | Let a transaction defer the check (`DEFERRABLE`) |
+| `initiallyDeferred` | Defer the check by default (`INITIALLY DEFERRED`); makes the constraint deferrable |
+
+A foreign key can reference the columns of such a constraint, unless it is deferrable.
+
+`dbsp introspect` writes these options for the constraints it finds. Run on the database created above, it gives this
+schema, which creates the same two constraints again. It names the foreign key and its relations, and the file exports it
+as `dbSchema`:
+
+```typescript
+import { ref, schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+
+const dbSchema = schema({
+  accessLogs: {
+    id: { type: 'integer', primaryKey: true },
+    area: 'integer',
+    badge: 'integer',
+  },
+
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    area: 'integer',
+    badge: 'integer',
+    note: { type: 'text', nullable: true },
+  }
+}, {
+  accessLogs: {
+    foreignKeys: [
+      ref('employees', { name: 'fk_access_logs_area_badge', as: 'area_ref', inverse: 'area_accessLogs', columns: ['area', 'badge'], references: ['area', 'badge'] })
+    ]
+  },
+
+  employees: {
+    uniqueConstraints: [
+      { name: 'employees_area_badge', columns: ['area', 'badge'], include: ['note'] }
+    ]
+  }
+});
+
+const recreated = generateDDL(
+  createPgPhysicalModel({ mode: 'logical', model: dbSchema.model, schema: 'hr', dbCasing: 'snake_case' }),
+);
+expect(recreated.slice(2)).toEqual([
+  'ALTER TABLE "hr"."employees" ADD CONSTRAINT "employees_area_badge" UNIQUE ("area", "badge") INCLUDE ("note");',
+  'ALTER TABLE "hr"."access_logs" ADD CONSTRAINT "fk_access_logs_area_badge" FOREIGN KEY ("area", "badge") REFERENCES "hr"."employees" ("area", "badge");',
+]);
+```
+
+`dbsp introspect` leaves a constraint out, with a warning, when its name is the one that dbsp computes for the UNIQUE
+constraint of a column: `employees_area_code_key` on a table `employees` whose column `area_code` is unique. A schema
+that declares both is refused. Rename the constraint in the database and export again to keep it.
+
+A declared constraint that the database lacks is a change to apply. In three cases it is instead reported as a mismatch
+that names both sides and plans nothing:
+
+- the database has a constraint of that name with another definition;
+- it has the same definition under another name, on a constraint that no other declaration already matches;
+- it only has a unique index on these columns, which no index declared in the schema uses or names.
+
+Change the declaration or the database yourself.
+
+A constraint that the database has and the schema does not declare is not reported, so removing a
+declaration does not remove the constraint ([#1784](https://github.com/oorabona/db-semantic-planner/issues/1784)).
+
 ## Relations
 
 Use `ref()` to define foreign key relationships. The planner auto-infers `belongsTo` (N:1) and `hasMany` (1:N) directions from FK placement.

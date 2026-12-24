@@ -28,6 +28,7 @@ const FROZEN_CHANGE_KIND_CLASSIFICATIONS: Readonly<
 	create_index: 'non-destructive',
 	drop_index: 'removal',
 	add_check_constraint: 'non-destructive',
+	add_unique_constraint: 'non-destructive',
 	drop_check_constraint: 'removal',
 	create_enum: 'non-destructive',
 	alter_enum_add_value: 'non-destructive',
@@ -47,6 +48,7 @@ const FROZEN_CHANGE_KIND_CLASSIFICATIONS: Readonly<
 	drop_policy: 'refuses',
 	foreign_key_not_enforced: 'refuses',
 	foreign_key_name_mismatch: 'refuses',
+	unique_constraint_mismatch: 'refuses',
 };
 
 describe('generated mutation destructive classification', () => {
