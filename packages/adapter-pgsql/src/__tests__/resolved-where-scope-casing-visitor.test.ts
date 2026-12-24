@@ -4,12 +4,12 @@ import {
 	eq,
 	every,
 	exists,
+	existsSubquery,
 	none,
 	notExists,
 	outerRef,
 	POSTGRESQL_CAPABILITIES,
 	plan,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -89,7 +89,7 @@ const cases: [string, WhereIntent, string][] = [
 	[
 		'nested',
 		exists('posts', {
-			where: rawExists(
+			where: existsSubquery(
 				new SubqueryExpression({
 					type: 'select',
 					from: 'foo',
@@ -117,7 +117,7 @@ for (const dbCasing of ['snake_case', 'camelCase', 'preserve'] as const)
 			{
 				type: 'select',
 				from: 'fooSq',
-				where: rawExists(
+				where: existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'foo',
@@ -168,11 +168,11 @@ for (const qualifier of ['users.id', 'peer.id', 'profile.id'])
 			.include('profile', { join: 'left' })
 			.where(
 				exists('posts', {
-					where: rawExists(
+					where: existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'foo',
-							where: rawExists(
+							where: existsSubquery(
 								new SubqueryExpression({
 									type: 'select',
 									from: 'profiles',

@@ -303,11 +303,7 @@ class FakeJournalExecutor implements TransitionJournalQueryable {
 				params;
 			if (this.refuseIntentWrite && sql.endsWith('RETURNING 1 AS inserted'))
 				return { rows: [] };
-			if (!this.runs.has(String(runId))) {
-				throw new Error(
-					'insert or update on table "dbsp_transition_journal" violates foreign key constraint',
-				);
-			}
+			if (!this.runs.has(String(runId))) return { rows: [] };
 			const seq =
 				this.events.filter((entry) => entry.run_id === runId).length + 1;
 			this.events.push({
@@ -320,15 +316,17 @@ class FakeJournalExecutor implements TransitionJournalQueryable {
 				recorded_at: '2026-07-17T00:00:01.000Z',
 				record: JSON.parse(String(record)) as unknown,
 			});
-			return {
-				rows: sql.endsWith('RETURNING 1 AS inserted') ? [{ inserted: 1 }] : [],
-			};
+			return { rows: [{ inserted: 1 }] };
 		}
 		if (sql.includes('INSERT INTO "dbsp_meta"."dbsp_transition_authorization"'))
 			return {
-				rows: this.events.some((event) => event.run_id === params[0])
-					? []
-					: [{ run_id: params[0] }],
+				rows: [
+					{
+						outcome: this.events.some((event) => event.run_id === params[0])
+							? 'attempted'
+							: 'stored',
+					},
+				],
 			};
 		if (sql.includes('FROM "dbsp_meta"."dbsp_transition_authorization"')) {
 			return {
@@ -568,7 +566,7 @@ describe('transition journal primitive', () => {
 		});
 
 		await expect(
-			appendTransitionAuthorization(executor, {
+			appendTransitionAuthorization(journalRun, {
 				runId: metadata.runId,
 				policy: [],
 				grants: [],
@@ -662,6 +660,29 @@ describe('transition journal primitive', () => {
 			stepId: 'step:mock',
 			operation,
 		});
+		expect(loaded.events.slice(1).map((event) => event.record)).toEqual([
+			{
+				runId: 'run:journal',
+				stepId: 'step:mock',
+				committedWithDdl: true,
+				recordedAt: '2026-07-17T00:00:00.200Z',
+			},
+			{
+				intent,
+				outcome: 'completed',
+				transactionalCompletion: {
+					runId: 'run:journal',
+					stepId: 'step:mock',
+					committedWithDdl: true,
+					recordedAt: '2026-07-17T00:00:00.200Z',
+				},
+				observedOutcome: {
+					stepId: 'step:mock',
+					observations: [],
+					recordedAt: '2026-07-17T00:00:00.300Z',
+				},
+			},
+		]);
 		expect(
 			executor.sql.some((sql) =>
 				sql.includes('CREATE SCHEMA IF NOT EXISTS "dbsp_meta"'),
@@ -1115,6 +1136,70 @@ describe('transition journal primitive', () => {
 		},
 	);
 
+	it.each([
+		['AlterColumnSetNotNull', createAlterColumnSetNotNullOperationRuntime],
+		['AlterTableAddCheck', createAlterTableAddCheckOperationRuntime],
+		['AlterTypeAddValue', createAlterTypeAddValueOperationRuntime],
+		['AttachLogicalIdentity', createAttachLogicalIdentityOperationRuntime],
+		[
+			'CreateUniqueIndexConcurrently',
+			createCreateUniqueIndexConcurrentlyOperationRuntime,
+		],
+		['ManualSql', createManualSqlOperationRuntime],
+	] as const)(
+		'refuses a completion of another run in the %s runtime',
+		async (_kind, create) => {
+			const executor = new FakeJournalExecutor();
+			const metadata = run();
+			await persistRun(executor, metadata);
+			const client = createTestTransitionSession({
+				query: (sql, params) =>
+					executor.query(sql, params as readonly unknown[]),
+			});
+			const complete = (runGiven: TransitionRunMetadata) =>
+				create().writeCompletionJournal(
+					{ opaqueClient: client },
+					operation,
+					{
+						runId: metadata.runId,
+						stepId: 'step:mock',
+						committedWithDdl: true,
+						recordedAt: '2026-07-17T00:00:00.200Z',
+					},
+					runGiven,
+				);
+			await expect(
+				complete({ ...metadata, targetContextDigest: 'another-context' }),
+			).rejects.toThrow(
+				'dbsp transition run run:journal already exists with different metadata',
+			);
+			expect(executor.events).toEqual([]);
+			await complete(metadata);
+			expect(executor.events).toMatchObject([{ event: 'completion', seq: 1 }]);
+		},
+	);
+
+	it('refuses a completion given the metadata of another run before any statement', async () => {
+		const executor = new FakeJournalExecutor();
+		const metadata = run();
+		await persistRun(executor, metadata);
+		const sent = executor.sql.length;
+		await expect(
+			appendCompletionJournal(
+				executor,
+				operation,
+				{
+					runId: metadata.runId,
+					stepId: 'step:mock',
+					committedWithDdl: true,
+					recordedAt: '2026-07-17T00:00:00.200Z',
+				},
+				{ ...metadata, runId: 'run:other' },
+			),
+		).rejects.toThrow('durable transition journal completion run id mismatch');
+		expect(executor.sql).toHaveLength(sent);
+	});
+
 	it('reports a zero-row intent write as stale when record metadata is equivalent', async () => {
 		const executor = new FakeJournalExecutor();
 		const metadata = run();
@@ -1285,6 +1370,7 @@ describe('transition journal primitive', () => {
 		await expect(appendObservedJournal(executor, journal)).rejects.toThrow(
 			/durable transition observed journal intent run id mismatch/,
 		);
+		expect(executor.sql).toEqual([]);
 	});
 
 	it('fails closed when a preexisting journal table is missing constraints', async () => {

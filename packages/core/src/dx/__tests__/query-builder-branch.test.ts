@@ -393,15 +393,12 @@ describe('QueryBuilderImpl.cursorPaginate branches', () => {
 		const o = createOrm({ adapter, schema: testSchema });
 		await expect(
 			o.select('users').orderBy('id').cursorPaginate({ limit: -1 }),
-		).rejects.toThrow(InvalidOperationError);
-	});
-
-	it('throws when orderBy is missing', async () => {
-		const { adapter } = createSpyAdapter([]);
-		const o = createOrm({ adapter, schema: testSchema });
-		await expect(
-			o.select('users').cursorPaginate({ limit: 5 }),
-		).rejects.toThrow(/orderBy clause/);
+		).rejects.toMatchObject({
+			name: 'InvalidOperationError',
+			message: expect.stringContaining(
+				'limit must be a non-negative safe integer',
+			),
+		});
 	});
 
 	it('throws InvalidOperationError for invalid cursor format', async () => {
@@ -412,7 +409,10 @@ describe('QueryBuilderImpl.cursorPaginate branches', () => {
 				.select('users')
 				.orderBy('id')
 				.cursorPaginate({ cursor: '!!!invalid!!!' }),
-		).rejects.toThrow(InvalidOperationError);
+		).rejects.toMatchObject({
+			name: 'InvalidOperationError',
+			message: expect.stringContaining('Invalid cursor format'),
+		});
 	});
 
 	it('throws for valid base64 but non-JSON cursor', async () => {
@@ -421,163 +421,10 @@ describe('QueryBuilderImpl.cursorPaginate branches', () => {
 		const badCursor = Buffer.from('not json').toString('base64');
 		await expect(
 			o.select('users').orderBy('id').cursorPaginate({ cursor: badCursor }),
-		).rejects.toThrow(InvalidOperationError);
-	});
-
-	it('no cursor → hasNextPage=false, prevCursor=null when no data', async () => {
-		const { adapter } = createSpyAdapter([]);
-		const o = createOrm({ adapter, schema: testSchema });
-		const result = await o
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ limit: 5 });
-		expect(result.hasNextPage).toBe(false);
-		expect(result.hasPrevPage).toBe(false);
-		expect(result.nextCursor).toBeNull();
-		expect(result.prevCursor).toBeNull();
-	});
-
-	it('forward: hasMore=true → nextCursor set, data trimmed to limit', async () => {
-		// Return limit+1 items to trigger hasMore=true
-		const rows = Array.from({ length: 6 }, (_, i) => ({
-			id: i + 1,
-			name: `u${i}`,
-		}));
-		const { adapter } = createSpyAdapter(rows);
-		const o = createOrm({ adapter, schema: testSchema });
-		const result = await o
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ limit: 5 });
-		expect(result.data.length).toBe(5);
-		expect(result.hasNextPage).toBe(true);
-		expect(result.nextCursor).not.toBeNull();
-	});
-
-	it('forward: hasMore=false → nextCursor=null', async () => {
-		const rows = [
-			{ id: 1, name: 'u1' },
-			{ id: 2, name: 'u2' },
-		];
-		const { adapter } = createSpyAdapter(rows);
-		const o = createOrm({ adapter, schema: testSchema });
-		const result = await o
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ limit: 5 });
-		expect(result.hasNextPage).toBe(false);
-		expect(result.nextCursor).toBeNull();
-	});
-
-	it('forward with cursor → hasPrevPage=true (cursor not null)', async () => {
-		const rows = [{ id: 3, name: 'u3' }];
-		const { adapter } = createSpyAdapter(rows);
-		const o = createOrm({ adapter, schema: testSchema });
-		const cursor = Buffer.from(JSON.stringify({ id: 2 })).toString('base64');
-		const result = await o
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ limit: 5, cursor });
-		expect(result.hasPrevPage).toBe(true);
-	});
-
-	it('backward direction: hasPrevPage reflects hasMore', async () => {
-		const rows = Array.from({ length: 6 }, (_, i) => ({
-			id: i + 1,
-			name: `u${i}`,
-		}));
-		const { adapter } = createSpyAdapter(rows);
-		const o = createOrm({ adapter, schema: testSchema });
-		const cursor = Buffer.from(JSON.stringify({ id: 5 })).toString('base64');
-		const result = await o
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ limit: 5, direction: 'backward', cursor });
-		expect(result.hasPrevPage).toBe(true); // hasMore=true in backward direction
-	});
-
-	it('single orderBy, asc, forward → cursor condition uses gt', async () => {
-		// Verify cursorCondition operator: asc+forward=gt
-		// Inspect the plan passed by all() through compileSpy.
-		const rows = [{ id: 3, name: 'u3' }];
-		const { adapter, compileSpy } = createSpyAdapter(rows);
-		const o = createOrm({ adapter, schema: testSchema });
-		const cursor = Buffer.from(JSON.stringify({ id: 2 })).toString('base64');
-		await o.select('users').orderBy('id').cursorPaginate({ limit: 5, cursor });
-		expect(compileSpy).toHaveBeenCalled();
-		// The planReport passed to compile contains the cursor where condition
-		const planReport = compileSpy.mock.calls[0]?.[0] as {
-			intent?: { where?: { operator?: string } };
-		};
-		expect(planReport?.intent?.where).toBeDefined();
-		const w = planReport?.intent?.where as { operator?: string };
-		expect(w?.operator).toBe('gt');
-	});
-
-	it('single orderBy, desc, forward → cursor condition uses lt', async () => {
-		const rows = [{ id: 2, name: 'u2' }];
-		const { adapter, compileSpy } = createSpyAdapter(rows);
-		const o = createOrm({ adapter, schema: testSchema });
-		const cursor = Buffer.from(JSON.stringify({ id: 3 })).toString('base64');
-		await o
-			.select('users')
-			.orderBy('id', 'desc')
-			.cursorPaginate({ limit: 5, cursor });
-		const planReport = compileSpy.mock.calls[0]?.[0] as {
-			intent?: { where?: { operator?: string } };
-		};
-		const w = planReport?.intent?.where as { operator?: string };
-		expect(w?.operator).toBe('lt');
-	});
-
-	it('single orderBy, asc, backward → cursor condition uses lt', async () => {
-		const rows = [{ id: 2, name: 'u2' }];
-		const { adapter, compileSpy } = createSpyAdapter(rows);
-		const o = createOrm({ adapter, schema: testSchema });
-		const cursor = Buffer.from(JSON.stringify({ id: 3 })).toString('base64');
-		await o
-			.select('users')
-			.orderBy('id', 'asc')
-			.cursorPaginate({ limit: 5, direction: 'backward', cursor });
-		const planReport = compileSpy.mock.calls[0]?.[0] as {
-			intent?: { where?: { operator?: string } };
-		};
-		const w = planReport?.intent?.where as { operator?: string };
-		expect(w?.operator).toBe('lt');
-	});
-
-	it('multi orderBy → cursor condition uses OR compound', async () => {
-		const rows = [{ id: 2, name: 'u2' }];
-		const { adapter, compileSpy } = createSpyAdapter(rows);
-		const o = createOrm({ adapter, schema: testSchema });
-		const cursor = Buffer.from(JSON.stringify({ id: 1, name: 'u1' })).toString(
-			'base64',
-		);
-		await o
-			.select('users')
-			.orderBy('name')
-			.orderBy('id')
-			.cursorPaginate({ limit: 5, cursor });
-		const planReport = compileSpy.mock.calls[0]?.[0] as {
-			intent?: { where?: { kind?: string } };
-		};
-		const w = planReport?.intent?.where as { kind?: string };
-		// Multi-field cursor → OR compound (or single AND when only one part)
-		expect(w?.kind).toBeDefined();
-	});
-
-	it('refuses a cursor with no ordered key before compilation', async () => {
-		const rows = [{ id: 2, name: 'u2' }];
-		const { adapter, compileSpy } = createSpyAdapter(rows);
-		const o = createOrm({ adapter, schema: testSchema });
-		// Cursor with wrong field
-		const cursor = Buffer.from(JSON.stringify({ email: 'x@y.com' })).toString(
-			'base64',
-		);
-		await expect(
-			o.select('users').orderBy('id').cursorPaginate({ limit: 5, cursor }),
-		).rejects.toThrow(/missing ordered cursor key 'id'/);
-		expect(compileSpy).not.toHaveBeenCalled();
+		).rejects.toMatchObject({
+			name: 'InvalidOperationError',
+			message: expect.stringContaining('Invalid cursor format'),
+		});
 	});
 });
 

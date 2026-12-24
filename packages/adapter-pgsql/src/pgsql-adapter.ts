@@ -55,6 +55,7 @@ import type {
 	DialectCapabilities,
 	Dump,
 	DumpMeta,
+	ExplainReadOptions,
 	ExpressionIntent,
 	InsertFromIntent,
 	InsertIntent,
@@ -791,6 +792,8 @@ type StatementExecutionOptions = {
 	readonly prepareEligible?: boolean;
 	readonly positional?: boolean;
 	readonly textResults?: ResultDecodingMode;
+	/** Return the text PostgreSQL sent, whatever parsers the application set. */
+	readonly serverText?: boolean;
 	readonly rawSqlStatement?: boolean;
 	readonly arrayInput?: ArrayInputCheck;
 	readonly nqlArrayCapture?: NqlArrayCapture;
@@ -2311,8 +2314,8 @@ function* legacyPredicateSources(
 			yield* legacyPredicateSources(where.condition, source, model);
 			break;
 		case 'in':
-		case 'rawExists':
-		case 'rawNotExists':
+		case 'existsSubquery':
+		case 'notExistsSubquery':
 		case 'subquery':
 			if (where.subquery) yield* legacyReadSources(where.subquery, model);
 			break;
@@ -6204,6 +6207,38 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	}
 
 	/**
+	 * Return PostgreSQL's plan of a compiled query, through the same pool,
+	 * client or transaction and parameter handling as `execute()`.
+	 */
+	async explain(
+		query: CompiledQuery,
+		options?: ExplainReadOptions,
+	): Promise<unknown> {
+		this.requireConnection('explain');
+		const { analyze, format = 'text' } = options ?? {};
+		if (format !== 'text' && format !== 'json')
+			throw new Error("explain: the format is unknown. Pass 'text' or 'json'.");
+		const guardedQuery = guardCompiledQuery(query, 'execute');
+		const sites = statementProjectionFor(guardedQuery)?.arrayInput;
+		const parameters = parametersForExecution(guardedQuery, sites);
+		const json = format === 'json';
+		const prefix = `EXPLAIN (ANALYZE ${analyze === true}, FORMAT ${json ? 'JSON' : 'TEXT'}) `;
+		const arrayInput = arrayInputCheck(sites, parameters, prefix.length);
+		const { rows } = await this.executeQueryProtectingOpenTransaction<string[]>(
+			prefix + guardedQuery.sql,
+			parameters,
+			{
+				positional: true,
+				serverText: true,
+				...(arrayInput !== undefined && { arrayInput }),
+			},
+		);
+		if (rows.length === 0) throw new Error('PostgreSQL returned no plan.');
+		const plan = rows.map(([line]) => line).join('\n');
+		return json ? JSON.parse(plan) : plan;
+	}
+
+	/**
 	 * Execute a query and return rows plus PostgreSQL result metadata.
 	 * Map the returned positions to the public keys of the compiled result.
 	 */
@@ -9501,6 +9536,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				options.arrayInput,
 				options.nqlArrayCapture,
 				options.markJsonNulls,
+				options.serverText,
 			);
 			if (client) {
 				const session = transactionSessions.get(client);
@@ -9682,6 +9718,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		arrayInput?: ArrayInputCheck,
 		nqlArrayCapture?: NqlArrayCapture,
 		markJsonNulls = false,
+		serverText = false,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],
@@ -9703,6 +9740,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				...(positional && { rowMode: 'array' as const }),
 				...(name !== undefined && { name }),
 				...(values !== undefined && { values }),
+				...(serverText && { types: { getTypeParser: () => String } }),
 			};
 			const poolOptions = isPoolClientLike(executor)
 				? undefined
@@ -9732,7 +9770,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				};
 			}
 			const submitOnClient = (client: PoolClient) => {
-				if (typeof client.getTypeParser === 'function') {
+				if (!serverText && typeof client.getTypeParser === 'function') {
 					query.types = {
 						getTypeParser(oid, format) {
 							if (

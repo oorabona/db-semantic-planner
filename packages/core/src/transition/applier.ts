@@ -1731,6 +1731,7 @@ export function createApplier(
 								executionClient,
 								entry.step.operation,
 								completion,
+								run,
 							);
 							completedInSegment.push({
 								step: entry.step,
@@ -1862,6 +1863,7 @@ export function createApplier(
 							executionClient,
 							entry.step.operation,
 							completion,
+							run,
 						);
 						const journal: StepJournal = {
 							intent: entry.intent,

@@ -75,12 +75,10 @@ export const rawHandler: ExpressionHandler = {
 		// Audit trail callback (opt-in)
 		ctx.onRawSQL?.(sql);
 
-		// Log warning in development (category: 'runtime' — not affected by
-		// DBSP_SUPPRESS_DX_WARNINGS or per-instance suppressDxWarnings; #159)
+		// Log warning in development
 		if (process.env.NODE_ENV !== 'production') {
 			emitWarning(
 				`[adapter-pgsql] ⚠️ Raw SQL expression used: ${sql.slice(0, 50)}${sql.length > 50 ? '...' : ''}`,
-				'runtime',
 			);
 		}
 
