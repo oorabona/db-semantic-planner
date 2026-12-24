@@ -270,7 +270,9 @@ comparison must describe the database, the names of its foreign keys included.
   reports one that no declaration matches, on a table the schema declares, as
   `undeclared_temporal_foreign_key`, without SQL, and never plans its removal; removing its table or its columns
   removes it. To remove its columns and what they reference, run two migrations, its own columns first:
-  in one, PostgreSQL can refuse the order of the statements. When a declaration matches it and no
+  in one, PostgreSQL can refuse the order of the statements with the error `2BP01`,
+  `cannot drop table … because other objects depend on it` or
+  `cannot drop column … of table … because other objects depend on it`. When a declaration matches it and no
   ordinary foreign key, both renderers throw.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a
   reviewed manual migration for it.
