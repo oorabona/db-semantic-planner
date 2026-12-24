@@ -269,16 +269,16 @@ describe('default filters on physical read scans', () => {
 		const filtered = build(orm).dump();
 		const unfiltered = build(orm).withoutDefaultFilters().dump();
 		expect({ sql: filtered.sql, params: filtered.params }).toEqual({
-			sql: 'SELECT users.* FROM users WHERE users."deletedAt" IS NULL AND NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND posts_exists_0."deletedAt" IS NULL AND NOT (posts_exists_0.title = $1)))',
+			sql: 'SELECT users.* FROM users WHERE users."deletedAt" IS NULL AND NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND posts_exists_0."deletedAt" IS NULL AND (NOT (posts_exists_0.title = $1) OR NOT (posts_exists_0.title IS DISTINCT FROM NULL))))',
 			params: ['x'],
 		});
 		expect({ sql: unfiltered.sql, params: unfiltered.params }).toEqual({
-			sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND NOT (posts_exists_0.title = $1)))',
+			sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND (NOT (posts_exists_0.title = $1) OR NOT (posts_exists_0.title IS DISTINCT FROM NULL))))',
 			params: ['x'],
 		});
 		const view = build(orm.withoutDefaultFilters()).dump();
 		expect({ sql: view.sql, params: view.params }).toEqual({
-			sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND NOT (posts_exists_0.title = $1)))',
+			sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND (NOT (posts_exists_0.title = $1) OR NOT (posts_exists_0.title IS DISTINCT FROM NULL))))',
 			params: ['x'],
 		});
 	});
@@ -696,12 +696,12 @@ describe('default filters at every relation hop', () => {
 			});
 		const filtered = build(orm).dump();
 		expect({ sql: filtered.sql, params: filtered.params }).toEqual({
-			sql: 'SELECT users.* FROM users WHERE users."deletedAt" IS NULL AND NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND posts_exists_0."deletedAt" IS NULL AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1."postId" AND comments_exists_1."deletedAt" IS NULL AND NOT (comments_exists_1.id = $1))))',
+			sql: 'SELECT users.* FROM users WHERE users."deletedAt" IS NULL AND NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND posts_exists_0."deletedAt" IS NULL AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1."postId" AND comments_exists_1."deletedAt" IS NULL AND (NOT (comments_exists_1.id = $1) OR NOT (comments_exists_1.id IS DISTINCT FROM NULL)))))',
 			params: [3],
 		});
 		const unfiltered = build(orm).withoutDefaultFilters().dump();
 		expect({ sql: unfiltered.sql, params: unfiltered.params }).toEqual({
-			sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1."postId" AND NOT (comments_exists_1.id = $1))))',
+			sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1."postId" AND (NOT (comments_exists_1.id = $1) OR NOT (comments_exists_1.id IS DISTINCT FROM NULL)))))',
 			params: [3],
 		});
 	});

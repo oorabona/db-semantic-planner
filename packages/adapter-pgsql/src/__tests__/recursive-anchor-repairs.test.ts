@@ -233,7 +233,7 @@ describe('#891 recursive anchor review repairs', () => {
 				),
 				() => escaped,
 			),
-			postsSql('NOT (posts_exists_0.name LIKE $1 ESCAPE $2)', true),
+			postsSql('(posts_exists_0.name LIKE $1 ESCAPE $2) IS NOT TRUE', true),
 			['a!%', '!'],
 		],
 	] as const) {
