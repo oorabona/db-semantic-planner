@@ -20382,8 +20382,9 @@ describe('PostgreSQL schema migration', () => {
 				await pool.query(`
 					CREATE TABLE "${target}".parents (id integer PRIMARY KEY, a integer, b integer);
 					CREATE UNIQUE INDEX parents_pair ON "${target}".parents (a, b);
-					CREATE TABLE "${target}".rooms (id int4range, held daterange, UNIQUE (id, held WITHOUT OVERLAPS));
+					CREATE TABLE "${target}".rooms (id int4range, held daterange);
 					CREATE UNIQUE INDEX rooms_pair ON "${target}".rooms (id, held);
+					ALTER TABLE "${target}".rooms ADD UNIQUE (id, held WITHOUT OVERLAPS);
 					CREATE TABLE "${target}".children (id integer PRIMARY KEY, parent_id integer, other_id integer, room int4range, held daterange);
 					CREATE INDEX children_parent_id ON "${target}".children (parent_id);
 					CREATE INDEX children_other_id ON "${target}".children (other_id);
