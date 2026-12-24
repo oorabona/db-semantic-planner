@@ -139,9 +139,12 @@ them as `partition_mismatch` and `enum_value_mismatch`.
 ### An enum whose labels are in another order
 
 An enum created before this check could have its labels in another order than the declared one: a label declared
-first was added last. The comparison reports `enum_value_order`, and the message names the type and both orders. To
-repair it, create a type with the declared order, convert each column that uses the type, drop the old type and rename
-the new one. Write the conversion for every column that uses the type, in one transaction:
+first was added last. The comparison reports `enum_value_order`, and the message names the type, the order in the
+database and the declared order. `generateMigrationSQL` throws on it; until the repair, `includeDestructive: false`
+renders the rest of the diff. To repair it, create a type with the declared order, convert each column that uses the
+type, drop the old type and rename the new one. Write the conversion for every column that uses the type, in one
+transaction. An index on the column is rebuilt by the conversion; a default that names a label is dropped before it
+and set again after it:
 
 ```typescript
 // doctest: real-db-only — changes a type in the database
@@ -151,29 +154,42 @@ const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 await pool.query(`
   CREATE SCHEMA enum_repair;
   CREATE TYPE enum_repair.level AS ENUM ('medium', 'high', 'low');
-  CREATE TABLE enum_repair.tasks (id integer, priority enum_repair.level);
+  CREATE TABLE enum_repair.tasks (id integer, priority enum_repair.level DEFAULT 'medium');
+  CREATE INDEX tasks_priority ON enum_repair.tasks (priority);
   INSERT INTO enum_repair.tasks VALUES (1, 'low'), (2, 'high');
 `);
 try {
   await pool.query(`
     BEGIN;
     CREATE TYPE enum_repair.level_ordered AS ENUM ('low', 'medium', 'high');
+    ALTER TABLE enum_repair.tasks ALTER COLUMN priority DROP DEFAULT;
     ALTER TABLE enum_repair.tasks
       ALTER COLUMN priority TYPE enum_repair.level_ordered USING priority::text::enum_repair.level_ordered;
+    ALTER TABLE enum_repair.tasks ALTER COLUMN priority SET DEFAULT 'medium';
     DROP TYPE enum_repair.level;
     ALTER TYPE enum_repair.level_ordered RENAME TO level;
     COMMIT;
   `);
   const { rows } = await pool.query('SELECT id FROM enum_repair.tasks ORDER BY priority');
   expect(rows).toEqual([{ id: 1 }, { id: 2 }]);
+  const { rows: [added] } = await pool.query(
+    'INSERT INTO enum_repair.tasks (id) VALUES (3) RETURNING priority::text AS priority',
+  );
+  expect(added).toEqual({ priority: 'medium' });
+  const { rows: indexes } = await pool.query(
+    "SELECT indexdef FROM pg_catalog.pg_indexes WHERE schemaname = 'enum_repair'",
+  );
+  expect(indexes).toEqual([
+    { indexdef: 'CREATE INDEX tasks_priority ON enum_repair.tasks USING btree (priority)' },
+  ]);
 } finally {
   await pool.query('DROP SCHEMA enum_repair CASCADE');
   await pool.end();
 }
 ```
 
-A column default or a `CHECK` that names a label of the old type must be dropped before the conversion and created again
-after it.
+Without the `DROP DEFAULT`, PostgreSQL refuses the conversion: the default cannot be cast automatically. A `CHECK` that
+names a label of the old type is refused the same way: drop it before the conversion and create it again after it.
 
 ### Partitions
 
