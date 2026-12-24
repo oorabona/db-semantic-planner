@@ -187,16 +187,21 @@ The row type follows the entries. A column keeps its type, an expression with an
 column that is not selected is not in the row:
 
 ```typescript
-import { fn, star } from '@dbsp/core';
+import { count, min } from '@dbsp/core';
 
-const query = orm.select('posts').columns(['title', fn('count', star()).as('n')]).groupBy(['title']);
+const query = orm
+  .select('posts')
+  .columns(['title', count().as('n'), min('createdAt').as('first')])
+  .groupBy(['title']);
 
 query.dump().sql;
-// SQL: SELECT posts.title, count(*) AS n FROM posts GROUP BY posts.title
-// rows: { title: string; n: unknown }[]
+// SQL: SELECT posts.title, count(*) AS n, min(posts."createdAt") AS first FROM posts GROUP BY posts.title
+// rows: { title: string; n: bigint; first: unknown }[]
 ```
 
-An expression is typed `unknown`: check or convert its value before you use it. An expression without an alias adds
+`count()` is typed `bigint`, and `sum()`, `avg()`, `min()` and `max()` are typed `unknown`; with `.as(alias, { js })`,
+each of these five is typed as `js` names, and the four that are `null` over no rows add `| null`. Any other expression,
+`fn()` included, is typed `unknown` with or without `js`: check or convert its value before you use it. An expression without an alias adds
 nothing to the row type, because the database chooses its name. `['*']` and `[]` keep every column of the
 table; write `'*'`, not `star()`. An entry chosen at run time, such as `flag ? 'title' : 'id'`, makes both keys optional. An alias
 held in a `string` variable adds nothing to the row type. A column of another table can be `null`. When the list is a `string[]` built at run time, TypeScript cannot
@@ -365,6 +370,58 @@ orm.select('users').max('createdAt', 'latestSignup').dump();
 To add a count of related rows to each row of another table, see
 [Counting: aggregate or scalar subquery](./subqueries#counting-aggregate-or-scalar-subquery).
 
+### Aggregates as expressions
+
+`count()`, `sum()`, `avg()`, `min()` and `max()` are also exported as expressions, for `.columns()`, `.having()`,
+`.orderBy()` and `cast()`. `count()` counts rows, and `count('email')` counts the rows whose email is not null:
+
+```typescript
+import { count, distinct, eq } from '@dbsp/core';
+
+const { sql, params } = orm
+  .select('posts')
+  .columns([
+    'authorId',
+    count().as('postCount'),
+    count(distinct('title')).as('titles'),
+    count().filter(eq('published', true)).as('published'),
+  ])
+  .groupBy(['authorId'])
+  .having(count().gt(1))
+  .orderBy(count(), 'desc')
+  .dump();
+expect(sql).toBe(
+  'SELECT posts."authorId", count(*) AS "postCount", count(DISTINCT posts.title) AS titles, ' +
+    'count(*) FILTER (WHERE posts.published = $1) AS published FROM posts GROUP BY posts."authorId" ' +
+    'HAVING count(*) > $2 ORDER BY count(*) DESC',
+);
+expect(params).toEqual([true, 1]);
+```
+
+A helper resolves its column in the range it names, as the builder's methods do. After a join where both tables have
+an `id`, `count('id')` is `count(posts.id)`; a bare `exprRef('id')` in `fn('count', …)` stays `count(id)`, which
+PostgreSQL refuses as ambiguous:
+
+```typescript
+import { count, exprRef, fn } from '@dbsp/core';
+
+expect(orm.select('posts').join('author').columns([count('id').as('n')]).dump().sql).toBe(
+  'SELECT count(posts.id) AS n FROM posts JOIN users AS author ON posts."authorId" = author.id',
+);
+expect(orm.select('posts').join('author').columns([fn('count', exprRef('id')).as('n')]).dump().sql).toBe(
+  'SELECT count(id) AS n FROM posts JOIN users AS author ON posts."authorId" = author.id',
+);
+```
+
+The field is a column name, `alias.column` for a joined range, or a `ColumnRef`. Name a range joined through more
+than one relation by its emitted alias, such as `author_team.name` after `.join('author.team')`, and a table joined
+more than once by the alias of the join you mean (#1924). A `ColumnRef` reached through a relation, such as
+`orm.tables.posts.author.name`, needs that relation joined under its own name: after `.join('author', { as: 'writer' })`
+it may be refused or read another join, so write `writer.name` (#1939). `count('*')` is
+`count()`. An empty field, `distinct('*')` and `count(star())` are refused when the helper is called, and
+`count(star())` does not compile. `js` is set on the selected output only, as for any expression: in `.having()` and
+`.orderBy()` it is refused.
+
 ### The type of an aggregate in JavaScript
 
 An aggregate, like any other expression, is read by the type PostgreSQL returns for it, with the same default as a
@@ -380,27 +437,27 @@ declared column of that type:
 `js` beside its alias, to `'bigint'`, `'number'` or `'string'`:
 
 ```typescript
-import { exprRef, fn, star } from '@dbsp/core';
+import { avg, count } from '@dbsp/core';
 
 const { sql } = orm.select('posts')
   .columns([
-    fn('count', star()).as('total'),
-    fn('count', star()).as('postCount', { js: 'number' }),
-    fn('avg', exprRef('id')).as('meanId', { js: 'string' }),
+    count().as('total'),
+    count().as('postCount', { js: 'number' }),
+    avg('id').as('meanId', { js: 'string' }),
   ])
   .dump();
-expect(sql).toBe('SELECT count(*) AS total, count(*) AS "postCount", avg(id) AS "meanId" FROM posts');
+expect(sql).toBe('SELECT count(*) AS total, count(*) AS "postCount", avg(posts.id) AS "meanId" FROM posts');
 ```
 
-The option changes no SQL. In the row type, an `fn()` entry stays `unknown`, with or without `js`, because dbsp does
-not know what the function returns; give it a type where you read the rows, for example
-`(await query.all()) as { total: bigint }[]`.
+The option changes no SQL. In the row type, `total` is a `bigint`, `postCount` a `number` and `meanId` a
+`string | null`. An `fn()` entry stays `unknown`, with or without `js`, because dbsp does not know what the function
+returns; give it a type where you read the rows, for example `(await query.all()) as { total: bigint }[]`.
 
 This example runs against PostgreSQL:
 
 ```typescript
 // doctest: real-db-only — reads real rows
-import { createOrm, fn, schema, star } from '@dbsp/core';
+import { count, createOrm, schema } from '@dbsp/core';
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import { Pool } from 'pg';
 
@@ -415,12 +472,12 @@ try {
     adapter: createPgAdapter(countPool),
   }).withSchema('counting');
 
-  const byDefault = await counting.select('employees').columns([fn('count', star()).as('n')]).all();
+  const byDefault = await counting.select('employees').columns([count().as('n')]).all();
   expect(byDefault).toEqual([{ n: 3n }]);
 
   const asNumber = await counting
     .select('employees')
-    .columns([fn('count', star()).as('n', { js: 'number' })])
+    .columns([count().as('n', { js: 'number' })])
     .all();
   expect(asNumber).toEqual([{ n: 3 }]);
   expect(JSON.stringify(asNumber)).toBe('[{"n":3}]');
@@ -481,14 +538,14 @@ object and `sql()` are refused with an `InvalidOperationError`, except that `cou
 `{ field?, as? }` options. `min()` and `max()` take no `distinct()`, and `count({ field, distinct: true })` with a
 `ColumnRef` field is refused: write `count(distinct(field))`.
 
-`count()`, `sum()`, `avg()`, `min()` and `max()` throw an `InvalidOperationError` beside an expression
-projection from `.columns()` or `.coalesce()`. Put the aggregate in `.columns()` instead:
+The builder methods `.count()`, `.sum()`, `.avg()`, `.min()` and `.max()` throw an `InvalidOperationError` beside an
+expression projection from `.columns()` or `.coalesce()`. Put the aggregate in `.columns()` instead:
 
 ```typescript
-import { exprRef, fn, star } from '@dbsp/core';
+import { count, exprRef } from '@dbsp/core';
 
 orm.select('posts')
-  .columns([exprRef('authorId').as('author'), fn('count', star()).as('postCount')])
+  .columns([exprRef('authorId').as('author'), count().as('postCount')])
   .groupBy(['authorId'])
   .dump();
 // SQL: SELECT "authorId" AS author, count(*) AS "postCount" FROM posts GROUP BY posts."authorId"

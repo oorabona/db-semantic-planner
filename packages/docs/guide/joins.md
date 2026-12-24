@@ -390,7 +390,7 @@ previous one (the root for the first) on every key pair the model declares, so c
 nothing more:
 
 ```typescript
-import { createOrm, eq, exprRef, fn, ref, relationColumn, schema } from '@dbsp/core';
+import { count, createOrm, eq, ref, relationColumn, schema } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
 const __pathDb = schema({
@@ -402,7 +402,7 @@ const orm = createOrm({ schema: __pathDb, adapter: createPgCompileOnlyAdapter() 
 
 const byFile = orm.select('calls')
   .join('callee.file', { type: 'left' })
-  .columns([relationColumn('callee.file', 'path', 'file'), fn('count', exprRef('calls.id')).as('n')])
+  .columns([relationColumn('callee.file', 'path', 'file'), count('id').as('n')])
   .where(eq('callee_file.project_id', 7))
   .groupBy(['callee.file.path'])
   .dump();
@@ -492,7 +492,7 @@ default filter, and its columns are the CTE's: a column the CTE does not project
 
 In a SELECT's WHERE, a qualified field starts at a visible range when its first segment names the root table or alias, or a manual join alias. Middle segments traverse declared relations and the last segment names the column. Otherwise the whole dotted path starts at the root as a relation path. For example, `.join('caller').where(eq('caller.name', 'Ada'))` filters the joined `caller` range directly; `caller.posts.title` traverses `posts` from that range. Unqualified fields inside a relation predicate bind to its target.
 
-The same rule applies to CASE WHEN and aggregate FILTER conditions, with or without default filters: `fn('count', star()).filter(eq('posts.title', 'x'))` compiles to the `EXISTS` the WHERE produces.
+The same rule applies to CASE WHEN and aggregate FILTER conditions, with or without default filters: `count().filter(eq('posts.title', 'x'))` compiles to the `EXISTS` the WHERE produces.
 
 HAVING follows the same rule. In HAVING, CASE WHEN and aggregate FILTER, a bare column inside an expression operand binds the root range, as in WHERE: `fn('length', exprRef('name'))` compiles to `length(posts.name)`.
 

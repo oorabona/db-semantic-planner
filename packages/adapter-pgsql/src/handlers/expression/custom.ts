@@ -8,6 +8,7 @@
 import { assertNoOperandReadType, validateTypeName } from '@dbsp/core/internal';
 import type {
 	AggOrderByArg,
+	AggregateExpressionIntent,
 	ArrayExpressionIntent,
 	CastExpressionIntent,
 	CustomFnExpressionIntent,
@@ -56,6 +57,7 @@ import {
 	expressionUserQualifiedColumnRef,
 	expressionWholeRowRef,
 } from '../types.js';
+import { buildAggregate } from './aggregate.js';
 import { resolveCaseValue } from './case-value.js';
 import {
 	exactNumberNode,
@@ -266,6 +268,40 @@ export function compileSelectedExpression(
 				...(orderByNodes ? { orderBy: orderByNodes } : {}),
 				...(filterNode ? { filter: filterNode } : {}),
 			});
+		}
+
+		case 'aggregate': {
+			// An aggregate expression used as an operand (orderBy(), cast(), an
+			// argument of another expression): the same rendering as in the
+			// select list.
+			const i = intent as AggregateExpressionIntent;
+			// The renderer takes one field: an extra argument would be dropped.
+			if (i.extraArgs !== undefined && i.extraArgs.length > 0) {
+				throw new Error(
+					`${escapeDiagnosticText(i.function)}() with extra arguments is not supported as an operand; its arguments would be dropped.`,
+				);
+			}
+			if (i.filter && !ctx.compileCustomFnFilter) {
+				throw new Error(
+					`${escapeDiagnosticText(i.function)}().filter() (FILTER (WHERE ...)) is not supported in this compilation context.`,
+				);
+			}
+			const filterNode = i.filter
+				? ctx.compileCustomFnFilter?.(i.filter, ctx as CompilerContext, state)
+				: undefined;
+			if (i.filter && filterNode === undefined) {
+				throw new Error(
+					`${escapeDiagnosticText(i.function)}().filter(): the FILTER (WHERE ...) compiler produced no filter node; ` +
+						'the filter would be silently dropped.',
+				);
+			}
+			return buildAggregate(
+				i.function,
+				i.field,
+				i.distinct === true,
+				ctx,
+				filterNode,
+			);
 		}
 
 		case 'ref': {

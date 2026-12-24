@@ -112,10 +112,7 @@
 			}
 		},
 		{
-			"includes": [
-				"packages/core/src/dx/functions.ts",
-				"packages/core/src/dx/typed-query-builder.ts"
-			],
+			"includes": ["packages/core/src/dx/typed-query-builder.ts"],
 			"linter": {
 				"rules": {
 					"suspicious": {
