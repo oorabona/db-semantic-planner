@@ -96,6 +96,126 @@ const db = schema({
 
 Use `{ type: 'text', nullable: true }` for nullable columns.
 
+## Unique constraints over several columns
+
+For one column, use `unique: true`. For several, declare the constraint in the table options, the second argument of
+`schema()`. Here an employee is identified by an area and a badge number, and each access log refers to that pair:
+
+```typescript
+// doctest: typecheck
+import { ref, schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+
+const accessDb = schema(
+  {
+    employees: {
+      id: { type: 'integer', primaryKey: true },
+      area: 'integer',
+      badge: 'integer',
+      note: { type: 'text', nullable: true },
+    },
+    accessLogs: {
+      id: { type: 'integer', primaryKey: true },
+      area: 'integer',
+      badge: 'integer',
+    },
+  },
+  {
+    employees: {
+      uniqueConstraints: [
+        { name: 'employees_area_badge', columns: ['area', 'badge'], include: ['note'] },
+      ],
+    },
+    accessLogs: {
+      foreignKeys: [
+        ref('employees', { columns: ['area', 'badge'], references: ['area', 'badge'] }),
+      ],
+    },
+  },
+);
+
+const statements = generateDDL(
+  createPgPhysicalModel({ mode: 'logical', model: accessDb.model, schema: 'hr', dbCasing: 'snake_case' }),
+);
+
+// The constraint comes after the tables and before the foreign key that needs it
+expect(statements.slice(2)).toEqual([
+  'ALTER TABLE "hr"."employees" ADD CONSTRAINT "employees_area_badge" UNIQUE ("area", "badge") INCLUDE ("note");',
+  'ALTER TABLE "hr"."access_logs" ADD CONSTRAINT "fk_access_logs_area_badge" FOREIGN KEY ("area", "badge") REFERENCES "hr"."employees" ("area", "badge");',
+]);
+```
+
+| Option | Description |
+|--------|-------------|
+| `name` | Required. The constraint's name in the database, exactly as written: `dbCasing` does not map it. PostgreSQL keeps at most 63 bytes, and a longer name is refused |
+| `columns` | Two or more columns, in key order |
+| `include` | Non-key columns stored with the key (`INCLUDE`) |
+| `nullsNotDistinct` | Treat NULLs as equal (`NULLS NOT DISTINCT`) |
+| `deferrable` | Let a transaction defer the check (`DEFERRABLE`) |
+| `initiallyDeferred` | Defer the check by default (`INITIALLY DEFERRED`); makes the constraint deferrable |
+
+A foreign key can reference the columns of such a constraint, unless it is deferrable.
+
+`dbsp introspect` writes these options for the constraints it finds. Run on the database created above, it gives this
+schema, which creates the same two constraints again. It names the foreign key and its relations, and the file exports it
+as `dbSchema`:
+
+```typescript
+import { ref, schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+
+const dbSchema = schema({
+  accessLogs: {
+    id: { type: 'integer', primaryKey: true },
+    area: 'integer',
+    badge: 'integer',
+  },
+
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    area: 'integer',
+    badge: 'integer',
+    note: { type: 'text', nullable: true },
+  }
+}, {
+  accessLogs: {
+    foreignKeys: [
+      ref('employees', { name: 'fk_access_logs_area_badge', as: 'area_ref', inverse: 'area_accessLogs', columns: ['area', 'badge'], references: ['area', 'badge'] })
+    ]
+  },
+
+  employees: {
+    uniqueConstraints: [
+      { name: 'employees_area_badge', columns: ['area', 'badge'], include: ['note'] }
+    ]
+  }
+});
+
+const recreated = generateDDL(
+  createPgPhysicalModel({ mode: 'logical', model: dbSchema.model, schema: 'hr', dbCasing: 'snake_case' }),
+);
+expect(recreated.slice(2)).toEqual([
+  'ALTER TABLE "hr"."employees" ADD CONSTRAINT "employees_area_badge" UNIQUE ("area", "badge") INCLUDE ("note");',
+  'ALTER TABLE "hr"."access_logs" ADD CONSTRAINT "fk_access_logs_area_badge" FOREIGN KEY ("area", "badge") REFERENCES "hr"."employees" ("area", "badge");',
+]);
+```
+
+`dbsp introspect` leaves a constraint out, with a warning, when its name is the one that dbsp computes for the UNIQUE
+constraint of a column: `employees_area_code_key` on a table `employees` whose column `area_code` is unique. A schema
+that declares both is refused. Rename the constraint in the database and export again to keep it.
+
+A declared constraint that the database lacks is a change to apply. In three cases it is instead reported as a mismatch
+that names both sides and plans nothing:
+
+- the database has a constraint of that name with another definition;
+- it has the same definition under another name, on a constraint that no other declaration already matches;
+- it only has a unique index on these columns, which no index declared in the schema uses or names.
+
+Change the declaration or the database yourself.
+
+A constraint that the database has and the schema does not declare is not reported, so removing a
+declaration does not remove the constraint ([#1784](https://github.com/oorabona/db-semantic-planner/issues/1784)).
+
 ## Relations
 
 Use `ref()` to define foreign key relationships. The planner auto-infers `belongsTo` (N:1) and `hasMany` (1:N) directions from FK placement.
@@ -140,6 +260,124 @@ The planner uses these relations to auto-resolve `.include()` calls and choose o
 
 ---
 
+## Reading a schema from PostgreSQL
+
+`getSchemaFromDb()` builds the schema from the tables of an existing database, with their columns and foreign keys. Pass
+the result to `createOrm()`:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { createOrm, getSchemaFromDb } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const livePool = new Pool({ connectionString: process.env.DATABASE_URL });
+await livePool.query('CREATE SCHEMA hr');
+await livePool.query('CREATE TABLE hr.departments (id int PRIMARY KEY, name text)');
+await livePool.query('CREATE TABLE hr.employees (id int PRIMARY KEY, department_id int NOT NULL REFERENCES hr.departments)');
+await livePool.query('CREATE TABLE hr.audit_2025 (id int PRIMARY KEY)');
+await livePool.query('CREATE TABLE hr.audit_2026 (id int PRIMARY KEY)');
+
+try {
+  const liveAdapter = createPgAdapter(livePool);
+
+  // Every table of the PostgreSQL schema `hr`, except the audit tables
+  const liveDb = await getSchemaFromDb(liveAdapter, { schema: 'hr', exclude: ['audit_*'] });
+  expect([...liveDb.tableNames].sort()).toEqual(['departments', 'employees']);
+
+  const liveOrm = createOrm({ schema: liveDb, adapter: liveAdapter }).withSchema('hr');
+  await liveOrm.select('employees').include('department').all();
+
+  // Only the tables named here
+  const audits = await getSchemaFromDb(liveAdapter, { schema: 'hr', tables: ['audit_*'], exclude: ['*_2025'] });
+  expect([...audits.tableNames]).toEqual(['audit_2026']);
+} finally {
+  await livePool.query('DROP SCHEMA hr CASCADE');
+  await livePool.end();
+}
+```
+
+| Option | Effect |
+|--------|--------|
+| `schema` | The PostgreSQL schema to read. Defaults to the adapter's configured schema, then the current schema. |
+| `tables` | The tables to keep. Without it, or with an empty list, all of them. |
+| `exclude` | The tables to leave out, applied after `tables`. |
+
+`tables` and `exclude` take exact names and patterns:
+
+- `*` matches any sequence of characters: `audit_*`.
+- `?` matches one character, but only in a pattern that also contains `*`: `*_202?` matches `audit_2025`. Without a `*`,
+  the whole text is an exact name, so `audit_202?` matches no such table.
+- A name or pattern that matches nothing is not an error. When no table is kept, the schema is empty.
+
+A relation needs both of its tables: with `tables: ['employees']`, the relation to `departments` is absent. Table and
+column names are known only when the program runs, so TypeScript does not check them. To keep a typed schema in your
+code, write it with `schema()` or generate the file with `dbsp introspect`.
+
+The adapter's own `introspect()` returns the model without building a schema. There, the option to keep tables is named
+`include` instead of `tables`.
+
+### Relation names of an introspected schema
+
+`getSchemaFromDb()` infers both directions of every foreign key declared between the tables it reads. The copy a partition inherits from its parent table is not one of them, and constraints that repeat a foreign key count once. A relation takes the first of these names that no other relation of its table could also take:
+
+| Direction | Short name | Longer name | Full name |
+|-----------|------------|-------------|-----------|
+| `belongsTo` | first column, without `_id` or `Id` | all columns, then the referenced table | the same with the exact columns, then the referenced columns |
+| `hasMany` | referencing table | all columns, then the referencing table | the same with the exact columns, then the referenced columns |
+
+| Foreign keys | Relations |
+|--------------|-----------|
+| `posts.author_id` to `users` | `author` on `posts`, `posts` on `users` |
+| `posts.author_id` and `posts.editor_id` to `users` | `author` and `editor` on `posts`, `author_posts` and `editor_posts` on `users` |
+| `assets.owner_id` to both `teams` and `vendors` | `owner_teams` and `owner_vendors` on `assets`, `assets` on each of the two |
+| `orders (tenant_id, buyer_id)` and `orders (tenant_id, seller_id)` to `members` | `tenant_buyer_members` and `tenant_seller_members` on `orders`, `tenant_buyer_orders` and `tenant_seller_orders` on `members` |
+
+When a table references itself, the longer `belongsTo` names end with `parent` instead of the table name. In the longer and full names a dot becomes an underscore, and a name that is a column of the table is not used. If all three names are taken, the relation is left out and the introspection result has a warning.
+
+A foreign key added to the database can therefore change the name of an existing relation, and a query that uses the former name is refused. That name never moves to the new foreign key:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { createOrm, getSchemaFromDb } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const blogPool = new Pool({ connectionString: process.env.DATABASE_URL });
+await blogPool.query('CREATE SCHEMA blog');
+await blogPool.query('CREATE TABLE blog.users (id int PRIMARY KEY)');
+await blogPool.query('CREATE TABLE blog.posts (id int PRIMARY KEY, author_id int REFERENCES blog.users, editor_id int)');
+await blogPool.query('INSERT INTO blog.users VALUES (1), (2)');
+await blogPool.query('INSERT INTO blog.posts VALUES (10, 1, 2)');
+
+try {
+  const blogAdapter = createPgAdapter(blogPool);
+  const readBlog = async () =>
+    createOrm({ schema: await getSchemaFromDb(blogAdapter, { schema: 'blog' }), adapter: blogAdapter }).withSchema('blog');
+
+  const before = await readBlog();
+  await before.select('users').include('posts').all();
+
+  await blogPool.query('ALTER TABLE blog.posts ADD FOREIGN KEY (editor_id) REFERENCES blog.users');
+
+  // `posts` could now mean two foreign keys: each relation has its longer name
+  const after = await readBlog();
+  const users = await after.select('users').include('author_posts').orderBy('id').all();
+  expect(users).toEqual([
+    { id: 1, author_posts: [{ id: 10, author_id: 1, editor_id: 2 }] },
+    { id: 2, author_posts: [] },
+  ]);
+  await expect(after.select('users').include('posts').all()).rejects.toThrow();
+} finally {
+  await blogPool.query('DROP SCHEMA blog CASCADE');
+  await blogPool.end();
+}
+```
+
+To choose the names, declare the schema with `ref()` and its `as` and `inverse` options.
+
+---
+
 ## Type safety guarantees
 
 The schema you pass to `createOrm()` drives full TypeScript inference from schema definition to query result. Understanding how this inference works helps you avoid the subtle type loss patterns that defeat it.
@@ -177,8 +415,6 @@ On each table, choose distinct declared relation names for foreign key aliases a
 The table maps infer relations from string-keyed tables and columns in the schema type. Every possible type of the column must be a `ref()` declaring the same literal target, name, and cardinality. A literal `as` exposes `belongsTo`. An object `inverse` exposes `hasMany` for `many: true` and `hasOne` for `many: false`. Literal `parent` and `children` roles expose their direct relations. String inverses and derived names remain available through their existing runtime paths and string APIs. When `posts` has an author and an editor foreign key to `users`, pass the canonical names such as `exists('author')` and `include('editor')` to select the intended relationship.
 
 `schema()` checks `many` against the foreign key's actual cardinality before publishing a table map. Table constraints use own enumerable string table names and reject the object form. Use `many: false` for an FK such as `userId: ref('users', { unique: true, inverse: { name: 'profile', many: false } })` and `many: true` for a regular author FK.
-
-`getSchemaFromDb()` infers both directions of every foreign key declared between the tables it reads; the copy a partition inherits from its parent table is not one of them. The `belongsTo` relation takes the first foreign key column without its `_id` or `Id` suffix, and the `hasMany` relation takes the name of the referencing table. When several foreign keys derive one name, the first in the order of constraint name, then referencing table, keeps it. The others become `<name>_<target table>` for `belongsTo` and `<belongsTo name>_<referencing table>` for `hasMany`: with `posts.author_id` and `posts.editor_id` both referencing `users`, `users` has `posts` for the author and `editor_posts` for the editor. In these longer names a dot becomes an underscore, and a number from 2 follows when a column, a referenced table or another relation already has the name. When two relations of a table target the same table, `include()` and `exists()` need the relation name instead of the table name.
 
 Table-map types follow the schema definition's static type. Keep the literal table and column definitions available to inference. A type argument, annotation, `Pick`, or cast that describes a different schema is a claim made by the caller.
 

@@ -1,5 +1,8 @@
 import { ModelIRImpl, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
-import { EnumNameMapKeyMismatchError } from '@dbsp/core/internal';
+import {
+	EnumNameMapKeyMismatchError,
+	recordForeignKeyName,
+} from '@dbsp/core/internal';
 import type {
 	ColumnIR,
 	DialectCapabilities,
@@ -14,6 +17,8 @@ import { describe, expect, it } from 'vitest';
 import {
 	compareSchemata as comparePhysicalSchemata,
 	createPgPhysicalModel,
+	generateDDL,
+	generateMigrationSQL as generatePublicMigrationSQL,
 } from '../index.js';
 import {
 	SequenceNameCollisionError,
@@ -5591,7 +5596,11 @@ describe('live foreign-key facts and matches', () => {
 	const fact = (
 		table: string,
 		name: string,
-		state: { notValid?: boolean; notEnforced?: boolean } = {},
+		state: {
+			notValid?: boolean;
+			notEnforced?: boolean;
+			period?: boolean;
+		} = {},
 	): LiveForeignKeyFact => ({
 		table,
 		name,
@@ -5599,6 +5608,7 @@ describe('live foreign-key facts and matches', () => {
 		references: { table: 'parent', columns: ['id'] },
 		notValid: state.notValid ?? false,
 		notEnforced: state.notEnforced ?? false,
+		...(state.period === undefined ? {} : { period: state.period }),
 	});
 
 	it('binds each table its own fact for one key, so only the NOT VALID one plans a validation', () => {
@@ -5651,12 +5661,13 @@ describe('live foreign-key facts and matches', () => {
 			schema: 'app',
 			liveForeignKeyFacts: [
 				fact('child', 'a_fk'),
-				fact('child', 'z_fk', { notValid: true }),
+				fact('child', 'z_fk', { notValid: true, period: true }),
 			],
 		});
 		expect(diff.matches?.foreignKeys.map((pair) => pair.liveFacts)).toEqual([
-			fact('child', 'z_fk', { notValid: true }),
+			fact('child', 'z_fk', { notValid: true, period: true }),
 		]);
+		expect(diff.matches?.foreignKeys[0]?.liveFacts?.period).toBe(true);
 		expect(
 			withoutAutomaticCreations(diff.changes).map((change) => change.kind),
 		).toEqual(['validate_constraint']);
@@ -5668,6 +5679,77 @@ describe('live foreign-key facts and matches', () => {
 		).toThrow(
 			'live schema comparison has no catalogue facts for foreign key parent_id on child',
 		);
+
+		// Recorded names bind each fact, whatever the order the facts come in.
+		const complete = (name: string, notValid: boolean) => ({
+			...fact('child', name, { notValid }),
+			period: false,
+			deferrable: false,
+			initiallyDeferred: false,
+			matchFull: false,
+			deleteColumnList: false,
+		});
+		const recorded = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: ['a_fk', 'z_fk'].map((name) =>
+					recordForeignKeyName(toParent(), { name, source: 'catalog' }),
+				),
+			}),
+		]);
+		const undeclared = makeModel([
+			parent,
+			makeTable({ name: 'child', columns: childColumns }),
+		]);
+		const removal = compareSchemata(undeclared, recorded, {
+			schema: 'app',
+			liveForeignKeyFacts: [complete('z_fk', true), complete('a_fk', false)],
+		});
+		expect(generateMigrationSQL(removal)).toEqual([
+			'ALTER TABLE "child" DROP CONSTRAINT IF EXISTS "a_fk";',
+			'ALTER TABLE "child" DROP CONSTRAINT IF EXISTS "z_fk";',
+		]);
+		expect(generateDownSQL(removal)).toEqual([
+			'ALTER TABLE "child" ADD CONSTRAINT "a_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id");',
+			'ALTER TABLE "child" ADD CONSTRAINT "z_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id") NOT VALID;',
+		]);
+		// A recorded name comes before a name the model merely states.
+		const stated = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [
+					toParent({ name: 'z_fk', onUpdate: 'CASCADE' }),
+					recordForeignKeyName(toParent(), { name: 'z_fk', source: 'catalog' }),
+				],
+			}),
+		]);
+		expect(
+			generateDownSQL(
+				compareSchemata(undeclared, stated, {
+					schema: 'app',
+					liveForeignKeyFacts: [
+						complete('a_fk', false),
+						complete('z_fk', true),
+					],
+				}),
+			),
+		).toEqual([
+			'ALTER TABLE "child" ADD CONSTRAINT "a_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id") ON UPDATE CASCADE;',
+			'ALTER TABLE "child" ADD CONSTRAINT "z_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id") NOT VALID;',
+		]);
+		for (const only of ['a_fk', 'z_fk'])
+			expect(() =>
+				compareSchemata(undeclared, recorded, {
+					schema: 'app',
+					liveForeignKeyFacts: [complete(only, false)],
+				}),
+			).toThrow(
+				'live schema comparison has no catalogue facts for foreign key parent_id on child',
+			);
 	});
 
 	it('does not match a composite declaration with a single column whose name holds the separators', () => {
@@ -5981,4 +6063,142 @@ describe('live foreign-key facts and matches', () => {
 			}),
 		).toThrow(message);
 	});
+});
+
+describe('declared multi-column UNIQUE constraints (#1763)', () => {
+	const physicalWith = (
+		constraints: TableIR['uniqueConstraints'],
+		mode: 'logical' | 'physical' = 'logical',
+	) =>
+		createPgPhysicalModel({
+			mode,
+			schema: 'app',
+			model: makeModel([
+				makeTable({
+					name: 'employees',
+					columns: [
+						makeCol({ name: 'area' }),
+						makeCol({ name: 'code' }),
+						makeCol({ name: 'note' }),
+					],
+					...(constraints ? { uniqueConstraints: constraints } : {}),
+				}),
+			]),
+			...(mode === 'logical' ? { dbCasing: 'snake_case' as const } : {}),
+		} as Parameters<typeof createPgPhysicalModel>[0]);
+	const named = (name: string) => [{ name, columns: ['area', 'code'] }];
+
+	it.each(['logical', 'physical'] as const)(
+		'accepts a %s name of 63 bytes and refuses what PostgreSQL would change',
+		(mode) => {
+			const longest = `${'é'.repeat(31)}a`;
+			expect(
+				physicalWith(named(longest), mode).model.getTable('employees')
+					?.uniqueConstraints,
+			).toEqual(named(longest));
+			const tooLong = 'é'.repeat(32);
+			expect(() => physicalWith(named(tooLong), mode)).toThrow(
+				`UNIQUE constraint "${tooLong}" on table "employees" has a name longer than 63 bytes`,
+			);
+			expect(() => physicalWith(named('a\0b'), mode)).toThrow(
+				'UNIQUE constraint "a\\u0000b" on table "employees" has a name that PostgreSQL cannot store',
+			);
+			expect(() => physicalWith(named('a\ud800'), mode)).toThrow(
+				'UNIQUE constraint "a\\ud800" on table "employees" has a name that PostgreSQL cannot store',
+			);
+		},
+	);
+
+	it.each([
+		{
+			owner: 'CHECK employees.PairKey',
+			taken: 'pair_key',
+			table: {
+				checkConstraints: [{ name: 'PairKey', expression: 'area > 0' }],
+			},
+		},
+		{
+			owner: 'primary key employees',
+			taken: 'pk_employees',
+			table: { primaryKey: 'area' },
+		},
+		{
+			owner: 'foreign key employees.area to boss.id',
+			taken: 'fk_employees_area',
+			table: {
+				foreignKeys: [
+					{ columns: ['area'], references: { table: 'boss', columns: ['id'] } },
+				],
+			},
+		},
+	] satisfies { owner: string; taken: string; table: Partial<TableIR> }[])(
+		'refuses the name that $owner has in the database',
+		({ owner, taken, table }) => {
+			expect(() =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					schema: 'app',
+					dbCasing: 'snake_case',
+					model: makeModel([
+						makeTable({ name: 'boss', columns: [makeCol({ name: 'id' })] }),
+						makeTable({
+							name: 'employees',
+							columns: [makeCol({ name: 'area' }), makeCol({ name: 'code' })],
+							...table,
+							uniqueConstraints: named(taken),
+						}),
+					]),
+				}),
+			).toThrow(
+				`PostgreSQL physical name collision in constraint schema "app" table "employees": "${taken}" is claimed by ${owner} and UNIQUE constraint employees.${taken}. Remove the declaration of UNIQUE constraint "${taken}", or rename it in the database and in the schema`,
+			);
+		},
+	);
+
+	it.each([
+		{
+			capability: 'supportsDDLIndexInclude',
+			option: { include: ['note'] },
+			feature: 'INCLUDE',
+			clause: '("area", "code") INCLUDE ("note")',
+		},
+		{
+			capability: 'supportsDDLIndexNullsNotDistinct',
+			option: { nullsNotDistinct: true },
+			feature: 'NULLS NOT DISTINCT',
+			clause: 'NULLS NOT DISTINCT ("area", "code")',
+		},
+	])(
+		'refuses $feature for a target without it, in fresh and in migration SQL',
+		({ capability, option, feature, clause }) => {
+			const declared = physicalWith([
+				{ ...named('employees_pair')[0]!, ...option },
+			]);
+			const diff = comparePhysicalSchemata(declared, physicalWith(undefined));
+			const statement = `ALTER TABLE "app"."employees" ADD CONSTRAINT "employees_pair" UNIQUE ${clause};`;
+			const supported = {
+				...POSTGRESQL_CAPABILITIES,
+				supportsDDLIndexInclude: true,
+				supportsDDLIndexNullsNotDistinct: true,
+			};
+			expect(
+				generatePublicMigrationSQL(diff, {
+					dialectCapabilities: supported,
+				}),
+			).toEqual([statement]);
+			expect(
+				generateDDL(declared, { dialectCapabilities: supported }).at(-1),
+			).toBe(statement);
+			const missing = { ...supported, [capability]: false };
+			const refusal = `index \`employees_pair\`: ${feature} is not enabled in the supplied dialect capabilities`;
+			expect(() =>
+				generatePublicMigrationSQL(diff, {
+					dialectCapabilities: missing,
+				}),
+			).toThrow(refusal);
+			expect(() =>
+				generateDDL(declared, { dialectCapabilities: missing }),
+			).toThrow(refusal);
+		},
+	);
 });

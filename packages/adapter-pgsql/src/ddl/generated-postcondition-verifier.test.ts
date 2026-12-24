@@ -289,6 +289,13 @@ function tableSession(
 	});
 }
 
+// The canned query scripts below prove the proof's own reads; restoring the
+// session settings around scratch DDL is proved on a real server.
+vi.mock('../transition/generated-ddl-settings.js', () => ({
+	readPgGeneratedDdlSettings: async () => ({}),
+	applyPgGeneratedDdlSettings: async () => undefined,
+}));
+
 describe('generated postcondition verifier', () => {
 	it('compares user-defined column types by their catalog namespace while preserving format_type in projections', async () => {
 		for (const example of [

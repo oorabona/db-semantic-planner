@@ -313,6 +313,57 @@ describe('default filters on physical read scans', () => {
 		}
 	});
 
+	it('keeps an authored occurrence of a volatile default in a direct root plan (#1514)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query('BEGIN');
+			await client.query(`
+				CREATE TABLE default_filter_scans_e2e.scores (id integer PRIMARY KEY, score integer);
+				INSERT INTO default_filter_scans_e2e.scores VALUES (1, 1);
+			`);
+			const shared = eq('score', fn('round', fn('random')));
+			const { model } = schema({
+				scores: {
+					id: { type: 'integer', primaryKey: true },
+					score: 'integer',
+				},
+			});
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const read = async (where?: WhereIntent) => {
+				const report = plan(
+					{
+						type: 'select',
+						from: 'scores',
+						select: { type: 'fields', fields: ['id'] },
+						...(where && { where }),
+					},
+					model,
+					{ defaultFilters: { scores: shared } },
+				);
+				const compiled = adapter.compile<{ id: number }>(report, {
+					model,
+					schemaName: SCHEMA,
+				});
+				await client.query('SELECT setseed(0.42)');
+				return { sql: compiled.sql, rows: await adapter.execute(compiled) };
+			};
+			expect(await read()).toEqual({
+				sql: 'SELECT scores.id FROM default_filter_scans_e2e.scores WHERE scores.score = round(random())',
+				rows: [{ id: 1 }],
+			});
+			expect(await read(shared)).toEqual({
+				sql: 'SELECT scores.id FROM default_filter_scans_e2e.scores WHERE scores.score = round(random()) AND scores.score = round(random())',
+				rows: [],
+			});
+		} finally {
+			try {
+				await client.query('ROLLBACK');
+			} finally {
+				client.release();
+			}
+		}
+	});
+
 	it('filters a relation read whose target table names a binding the final statement does not emit (#1194)', async () => {
 		const orm = await makeOrm();
 		// User 4 is already visible: the update changes nothing. Its result is bound as `users` and the

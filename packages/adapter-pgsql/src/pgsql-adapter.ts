@@ -5,6 +5,13 @@ import {
 	resolveReportIncludes,
 	validateRecursiveSetOperation,
 } from '@dbsp/core/internal';
+import {
+	connectPgCheckout,
+	lostPgCheckout,
+	notePgCheckoutError,
+	queryPgCheckout,
+	releasePgCheckout,
+} from './pool-checkout.js';
 import { assertRelationalOutput } from './relational-output.js';
 /**
  * PgAdapter - Implements the Adapter interface for PostgreSQL using native pg driver.
@@ -88,6 +95,7 @@ import {
 	issueValue,
 	markPlannedReport,
 	NQL_BINDING_ARRAY_CELLS,
+	NQL_BINDING_JSON_NULLS,
 	NQL_BINDING_PRODUCER,
 	NQL_BINDING_SUBMITTED_SQL,
 	type NqlBindingProducer,
@@ -214,11 +222,15 @@ import {
 	introspectWithExecutor as introspectDb,
 } from './introspection.js';
 import {
+	binaryJsonText,
+	decodedJsonKind,
 	encodeReturnedArrayEvidence,
+	markJsonNullCells,
 	nqlArrayTypeCatalog,
 	type ReturnedArrayCell,
 	type ReturnedArrayEvidence,
 	rebindReturnedCell,
+	takeJsonNullCells,
 	verifyReturnedArray,
 } from './json-array-cells.js';
 import {
@@ -259,6 +271,7 @@ import {
 	outputKeyMapFor,
 	type ProjectionEnvelope,
 	preserveOneToOne,
+	privateCursorWidth,
 	projectNamedFields,
 } from './projection-envelope.js';
 import { modelColumnReadSource } from './read-policy.js';
@@ -444,9 +457,10 @@ function observeNqlArrayResult<T extends QueryResultRow>(
 					...(reason !== undefined && { reason }),
 				};
 }
+/** One entry per result position; only deferred numeric positions hold a parser. */
 const selectedNumericTextParsers = new WeakMap<
 	object,
-	ReadonlyMap<number, TextFieldParser>
+	readonly (TextFieldParser | undefined)[]
 >();
 const cursorResultParsers = new WeakMap<
 	object,
@@ -464,9 +478,7 @@ function restoreUnconvertedNumericFields(
 		for (const [index, slot] of slots.entries()) {
 			if (slot.conversion !== undefined) continue;
 			const fieldIndex = index + offset;
-			const oid = result.fields[fieldIndex]!.dataTypeID;
-			if (oid !== 20 && oid !== 1700) continue;
-			const parser = parsers.get(oid);
+			const parser = parsers[fieldIndex];
 			const value = row[fieldIndex];
 			if (typeof value === 'string' && parser !== undefined)
 				row[fieldIndex] = parser(value);
@@ -616,7 +628,7 @@ const TRANSACTION_ABORT_SIGNAL_MESSAGE =
 	'transaction aborted via AbortSignal before it committed';
 
 const PINNED_CONNECTION_ABORT_SIGNAL_MESSAGE =
-	'pinned connection aborted via AbortSignal before the callback completed';
+	'pinned connection aborted via AbortSignal before the call completed';
 
 const BORROWED_TRANSACTION_ABORT_SIGNAL_MESSAGE =
 	'AbortSignal is only supported for a pool-owned top-level transaction; it cannot be used with a borrowed or nested transaction because dbsp does not own that connection.';
@@ -624,6 +636,8 @@ const BORROWED_TRANSACTION_ABORT_SIGNAL_MESSAGE =
 const BORROWED_PINNED_CONNECTION_ABORT_SIGNAL_MESSAGE =
 	'AbortSignal is only supported for a pool-owned withPinnedConnection(); it cannot be used with a borrowed or nested pinned connection because dbsp does not own that connection.';
 
+const ADVISORY_LOCK_LOST_MESSAGE =
+	'The connection was lost before PostgreSQL confirmed the release of the advisory lock. Another session may have taken the lock while the callback was running. Work that was already committed stays committed.';
 const ADVISORY_LOCK_CLEANUP_OWNERSHIP_MESSAGE =
 	'the session may still hold the advisory lock; pool-owned connections are destroyed to free it, but borrowed connections remain caller-owned and must not be returned to a pool while they may still hold the lock';
 
@@ -780,6 +794,8 @@ type StatementExecutionOptions = {
 	readonly rawSqlStatement?: boolean;
 	readonly arrayInput?: ArrayInputCheck;
 	readonly nqlArrayCapture?: NqlArrayCapture;
+	/** Tell a JSON null from SQL NULL in the rows of a consumed NQL binding. */
+	readonly markJsonNulls?: boolean;
 };
 
 type ClientTransactionSuccessAction = 'commit' | 'rollback';
@@ -874,8 +890,8 @@ export class PgTransactionAbortedError extends Error {
 
 /**
  * Raised when a pool-owned top-level transaction is aborted through
- * `TransactionOptions.signal`. If the signal aborts while `pool.connect()` is
- * still pending, dbsp honors it only after a client is acquired.
+ * `TransactionOptions.signal`, including while it waits for a pool client. A
+ * client that arrives after the abort returns to the pool unused.
  */
 export class PgTransactionAbortSignalError extends Error {
 	readonly dbspTransactionAbortSignal = true;
@@ -886,6 +902,11 @@ export class PgTransactionAbortSignalError extends Error {
 	}
 }
 
+/**
+ * Raised when a pool-owned `withPinnedConnection()` or `withAdvisoryLock()` is
+ * aborted through its `signal`, including while it waits for a pool client. A
+ * client that arrives after the abort returns to the pool unused.
+ */
 export class PgPinnedConnectionAbortSignalError extends Error {
 	readonly dbspPinnedConnectionAbortSignal = true;
 
@@ -2158,6 +2179,9 @@ function findNqlBindingRefMarker(
 	for (let i = 0; i < value.length; i++) {
 		const descriptor = Object.getOwnPropertyDescriptor(value, i);
 		if (!descriptor || !('value' in descriptor)) continue;
+		// Only an object can hold a marker: build no path for a scalar.
+		if (descriptor.value === null || typeof descriptor.value !== 'object')
+			continue;
 		const found = findNqlBindingRefMarker(
 			descriptor.value,
 			`${path}[${i}]`,
@@ -3602,63 +3626,80 @@ function runtimeBindingCteNode(
 		issuedValueMark(binding, NQL_BINDING_PRODUCER) !== undefined;
 	const arrayTypes = new Map<number, ReturnedArrayCell>();
 	let nextParam = parameterOffset + 1;
-	const valuesLists: Node[] = binding.rows.map((row) => ({
-		List: {
-			items: binding.columns.map((column, columnIndex) => {
-				const pgType = rowTypes[columnIndex];
-				const value = row[column];
-				if (
-					hasProducer &&
-					pgType !== undefined &&
-					isKnownNativeArrayType(pgType)
-				) {
-					const cells = issuedValueMark(row, NQL_BINDING_ARRAY_CELLS) as
-						| ReadonlyMap<string, ReturnedArrayCell>
-						| undefined;
-					const cell = cells?.get(column);
-					const prior = arrayTypes.get(columnIndex);
+	const valuesLists: Node[] = binding.rows.map((row) => {
+		const jsonNulls = hasProducer
+			? (issuedValueMark(row, NQL_BINDING_JSON_NULLS) as
+					| ReadonlyMap<string, string>
+					| undefined)
+			: undefined;
+		return {
+			List: {
+				items: binding.columns.map((column, columnIndex) => {
+					const pgType = rowTypes[columnIndex];
+					const value = row[column];
 					if (
-						cell === undefined ||
-						(prior !== undefined &&
-							(prior.typeOid !== cell.typeOid ||
-								prior.widening?.replayOid !== cell.widening?.replayOid ||
-								prior.widening?.sourceSchema !== cell.widening?.sourceSchema ||
-								prior.widening?.sourceType !== cell.widening?.sourceType))
+						hasProducer &&
+						pgType !== undefined &&
+						isKnownNativeArrayType(pgType)
 					) {
-						throw new InvalidOperationError(
-							`NQL binding ${name}.${column}`,
-							'PostgreSQL array text evidence is missing or inconsistent',
+						const cells = issuedValueMark(row, NQL_BINDING_ARRAY_CELLS) as
+							| ReadonlyMap<string, ReturnedArrayCell>
+							| undefined;
+						const cell = cells?.get(column);
+						const prior = arrayTypes.get(columnIndex);
+						if (
+							cell === undefined ||
+							(prior !== undefined &&
+								(prior.typeOid !== cell.typeOid ||
+									prior.widening?.replayOid !== cell.widening?.replayOid ||
+									prior.widening?.sourceSchema !==
+										cell.widening?.sourceSchema ||
+									prior.widening?.sourceType !== cell.widening?.sourceType))
+						) {
+							throw new InvalidOperationError(
+								`NQL binding ${name}.${column}`,
+								'PostgreSQL array text evidence is missing or inconsistent',
+							);
+						}
+						arrayTypes.set(columnIndex, cell);
+						parameters.push(
+							JSON.stringify([
+								cell.textBase64,
+								cell.binaryBase64,
+								cell.encoding,
+							]),
 						);
+						return typeCast(createParamRef(nextParam++), 'pg_catalog.text');
 					}
-					arrayTypes.set(columnIndex, cell);
-					parameters.push(
-						JSON.stringify([cell.textBase64, cell.binaryBase64, cell.encoding]),
+					// The driver decoded a returned JSON cell into its JSON value; it
+					// goes back as JSON text, or the driver would send an array as a
+					// PostgreSQL array (#1171, #1181). This reads the values pg's default
+					// json/jsonb parsers return.
+					const rebound = rebindReturnedCell(
+						binding.decodedJsonColumns === undefined
+							? 'unreported'
+							: Object.hasOwn(binding.decodedJsonColumns, column)
+								? binding.decodedJsonColumns[column]
+								: undefined,
+						pgType,
+						value,
+						jsonNulls?.get(column),
 					);
-					return typeCast(createParamRef(nextParam++), 'pg_catalog.text');
-				}
-				// The driver decoded a returned JSON cell into its JSON value; it
-				// goes back as JSON text, or the driver would send an array as a
-				// PostgreSQL array (#1171, #1181). This reads the values pg's default
-				// json/jsonb parsers return.
-				const rebound = rebindReturnedCell(
-					binding.decodedJsonColumns === undefined
-						? 'unreported'
-						: Object.hasOwn(binding.decodedJsonColumns, column)
-							? binding.decodedJsonColumns[column]
-							: undefined,
-					pgType,
-					value,
-				);
-				parameters.push(rebound);
-				const paramRef = createParamRef(nextParam++);
-				if (pgType === undefined) return paramRef;
-				const cast = runtimeBindingCast(paramRef, pgType);
-				return isKnownNativeArrayType(pgType)
-					? guardTypedArrayValue(rebound, cast, `NQL binding ${name}.${column}`)
-					: cast;
-			}),
-		},
-	}));
+					parameters.push(rebound);
+					const paramRef = createParamRef(nextParam++);
+					if (pgType === undefined) return paramRef;
+					const cast = runtimeBindingCast(paramRef, pgType);
+					return isKnownNativeArrayType(pgType)
+						? guardTypedArrayValue(
+								rebound,
+								cast,
+								`NQL binding ${name}.${column}`,
+							)
+						: cast;
+				}),
+			},
+		};
+	});
 	return {
 		cte: commonTableExpression(
 			cteName,
@@ -6217,6 +6258,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				positional: true,
 				...(arrayInput !== undefined && { arrayInput }),
 				...(nqlArrayCapture !== undefined && { nqlArrayCapture }),
+				...(producer !== undefined && { markJsonNulls: true }),
 				...(cursorSlots !== undefined
 					? {
 							textResults: requiresTextResultFormat(projection)
@@ -6238,7 +6280,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const cursorStart =
 			cursorSlots === undefined
 				? result.fields.length
-				: result.fields.length - cursorSlots.length;
+				: result.fields.length - privateCursorWidth(cursorSlots);
 		if (
 			cursorSlots?.some(
 				(slot, index) =>
@@ -6325,11 +6367,25 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		} else {
 			const cursorParsers =
 				cursorSlots === undefined ? undefined : cursorResultParsers.get(result);
+			const jsonFields =
+				producer === undefined
+					? undefined
+					: slots.flatMap(({ key }, index) =>
+							decodedJsonKind(fields[index]?.dataTypeID ?? 0) === 'json'
+								? [{ index, key }]
+								: [],
+						);
 			rows = returnsRowsWithoutData(guardedQuery)
 				? []
 				: result.rows.map((row, index) => {
 						if (cursorSlots === undefined) {
+							const jsonNulls =
+								jsonFields === undefined
+									? undefined
+									: takeJsonNullCells(row, jsonFields);
 							const data = materializeExecutedResultRow(row, slots);
+							if (jsonNulls !== undefined)
+								issueValue(data, NQL_BINDING_JSON_NULLS, jsonNulls);
 							if (arraySlots !== undefined && arrayRows !== undefined) {
 								const cells = new Map<string, ReturnedArrayCell>();
 								for (const [
@@ -6360,7 +6416,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							row.slice(0, cursorStart),
 							slots,
 						);
-						recordCursorCells(data, row.slice(cursorStart));
+						recordCursorCells(
+							data,
+							row.slice(cursorStart, cursorStart + cursorSlots.length),
+						);
 						return data;
 					});
 		}
@@ -6503,7 +6562,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 
 			// Otherwise, acquire a client and create a transaction
 			const pool = adapter.requireConnection(operation) as Pool;
-			const client = await pool.connect();
+			const client = await connectPgCheckout(pool);
 			let begun = false;
 			let committed = false;
 			let streamFailed = false;
@@ -6583,6 +6642,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						);
 					} catch (rollbackErr) {
 						releaseError = rollbackErr instanceof Error ? rollbackErr : true;
+						if (lostPgCheckout(client)) throw transactionError;
 						throw createCleanupFailureError(
 							'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream failed',
 							transactionError,
@@ -6609,10 +6669,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						);
 					} catch (rollbackErr) {
 						releaseError = rollbackErr instanceof Error ? rollbackErr : true;
-						cleanupErrorToThrow = createCleanupOnlyError(
-							'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream was closed early',
-							rollbackErr,
-						);
+						cleanupErrorToThrow =
+							lostPgCheckout(client) ??
+							createCleanupOnlyError(
+								'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream was closed early',
+								rollbackErr,
+							);
 					}
 				}
 				releaseScope?.();
@@ -6708,13 +6770,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				try {
 					await recoverFromFetchFailure();
 				} catch (cleanupErr) {
-					raise(
-						createCleanupFailureError(
-							'PostgreSQL stream cleanup failed: rollback failed after FETCH failed',
-							streamError,
-							cleanupErr,
-						),
-					);
+					// PostgreSQL rolled back when the session ended.
+					if (!lostPgCheckout(client))
+						raise(
+							createCleanupFailureError(
+								'PostgreSQL stream cleanup failed: rollback failed after FETCH failed',
+								streamError,
+								cleanupErr,
+							),
+						);
 				}
 			} else if (!scope?.streamRecoveryStarted) {
 				try {
@@ -6728,6 +6792,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						},
 					);
 				} catch (cleanupErr) {
+					const lost = lostPgCheckout(client);
+					if (lost) raise(streamError ?? lost);
 					if (streamError !== undefined) {
 						raise(addCleanupErrorToOriginal(streamError, cleanupErr));
 					}
@@ -7039,6 +7105,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				try {
 					await this.rollbackTransactionIfOpen(client, scopeToken, scopeState);
 				} catch (rollbackErr) {
+					if (lostPgCheckout(client)) throw transactionError;
 					throw createCleanupFailureError(
 						'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream failed',
 						transactionError,
@@ -7058,10 +7125,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				try {
 					await this.rollbackTransactionIfOpen(client, scopeToken, scopeState);
 				} catch (rollbackErr) {
-					cleanupErrorToThrow = createCleanupOnlyError(
-						'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream was closed early',
-						rollbackErr,
-					);
+					cleanupErrorToThrow =
+						lostPgCheckout(client) ??
+						createCleanupOnlyError(
+							'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream was closed early',
+							rollbackErr,
+						);
 				}
 			}
 			releaseScope?.();
@@ -7255,6 +7324,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				try {
 					await this.unlockAdvisoryLock(pgLocked, lockKey);
 				} catch (cleanupError) {
+					const lost = pgLocked.client && lostPgCheckout(pgLocked.client);
+					if (lost) {
+						if (hasOriginalError) throw originalError;
+						// Another session may have held the lock while the callback ran.
+						throw new Error(ADVISORY_LOCK_LOST_MESSAGE, { cause: lost.cause });
+					}
 					if (hasOriginalError) {
 						throw createCleanupFailureError(
 							`PostgreSQL advisory lock cleanup failed: pg_advisory_unlock failed after the advisory lock body failed; ${ADVISORY_LOCK_CLEANUP_OWNERSHIP_MESSAGE}`,
@@ -7338,7 +7413,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (signal?.aborted) {
 				throw new PgPinnedConnectionAbortSignalError();
 			}
-			const client = await pool.connect();
+			const client = await this.connectUnlessAborted(
+				pool,
+				signal,
+				() => new PgPinnedConnectionAbortSignalError(),
+			);
 			let released = false;
 			const releaseOnce = (reason?: Error | boolean): void => {
 				if (released) return;
@@ -7350,7 +7429,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					? undefined
 					: new PgPinnedConnectionAbortSignalError();
 			if (signal?.aborted) {
-				releaseOnce(abortErr);
+				releaseOnce();
 				throw abortErr;
 			}
 
@@ -7441,6 +7520,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			this.closeScopeAndAssertChildren(scopeState);
 			await this.drainScopeWork(scopeState);
 			this.throwIfScopePoisoned(scopeState);
+			// No check for a lost connection: completed statements are committed,
+			// and a rejection would invite the caller to run them again.
 			return result;
 		} catch (error) {
 			let pinnedError = error;
@@ -7557,9 +7638,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				if (signal?.aborted) {
 					throw new PgTransactionAbortSignalError();
 				}
-				// Abort during pool.connect() is honored after acquisition; we do not
-				// race pool.connect() itself.
-				const client = await pool.connect();
+				const client = await this.connectUnlessAborted(
+					pool,
+					signal,
+					() => new PgTransactionAbortSignalError(),
+				);
 				let released = false;
 				const releaseOnce = (reason?: Error | boolean): void => {
 					if (released) return;
@@ -7571,7 +7654,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						? undefined
 						: new PgTransactionAbortSignalError();
 				if (signal?.aborted) {
-					releaseOnce(abortErr);
+					releaseOnce();
 					throw abortErr;
 				}
 				let commitStarted = false;
@@ -7668,7 +7751,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 		return this.observeChildTransaction(
 			(async () => {
-				const client = await pool.connect();
+				const client = await connectPgCheckout(pool);
 				let releaseError: Error | boolean | undefined;
 				try {
 					return await this.transactionWithClientTransaction(
@@ -7968,8 +8051,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					}
 					await this.drainScopeChildren(scopeState);
 					if (
-						isRawSqlTransactionControlError(transactionError) &&
-						isSavepointUnavailableError(cleanupErr)
+						lostPgCheckout(client) ||
+						(isRawSqlTransactionControlError(transactionError) &&
+							isSavepointUnavailableError(cleanupErr))
 					) {
 						scopeFailure = { error: transactionError };
 						throw transactionError;
@@ -8005,10 +8089,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							{ ignoreNoActiveTransaction: false },
 						);
 					} catch (rollbackErr) {
-						const cleanupFailure = createCleanupOnlyError(
-							'PostgreSQL scratch scope cleanup failed: ROLLBACK TO SAVEPOINT failed after the scratch body returned',
-							rollbackErr,
-						);
+						const cleanupFailure =
+							lostPgCheckout(client) ??
+							createCleanupOnlyError(
+								'PostgreSQL scratch scope cleanup failed: ROLLBACK TO SAVEPOINT failed after the scratch body returned',
+								rollbackErr,
+							);
 						scopeFailure = { error: cleanupFailure };
 						throw cleanupFailure;
 					}
@@ -8254,6 +8340,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						false,
 					);
 				} catch (rollbackErr) {
+					const lost = lostPgCheckout(client);
+					if (lost) {
+						scopeFailure = { error: lost };
+						throw lost;
+					}
 					const cleanupFailure = createCleanupOnlyError(
 						'PostgreSQL scratch scope cleanup failed: ROLLBACK failed after the scratch body returned',
 						rollbackErr,
@@ -8305,6 +8396,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						scopeFailure = { error: expired };
 						throw expired;
 					}
+					// PostgreSQL rolled back when the session ended.
+					if (lostPgCheckout(client)) {
+						scopeFailure = { error: transactionError };
+						await this.drainScopeChildren(scopeState);
+						throw transactionError;
+					}
 					const cleanupFailure = createCleanupFailureError(
 						'PostgreSQL transaction cleanup failed: ROLLBACK failed after the transaction body failed',
 						transactionError,
@@ -8338,6 +8435,39 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 	}
 
+	/**
+	 * Wait for a pool client until the signal aborts. pg cannot withdraw a waiting
+	 * `connect()`, so a client that arrives after the abort goes back unused.
+	 */
+	private async connectUnlessAborted(
+		pool: Pool,
+		signal: AbortSignal | undefined,
+		createAbortError: () => Error,
+	): Promise<PoolClient> {
+		if (signal === undefined) return await connectPgCheckout(pool);
+		return new Promise<PoolClient>((deliver, reject) => {
+			let abandoned = false;
+			const onAbort = (): void => {
+				abandoned = true;
+				reject(createAbortError());
+			};
+			signal.addEventListener('abort', onAbort, { once: true });
+			void (async () => {
+				try {
+					const client = await connectPgCheckout(pool);
+					if (abandoned) this.releaseClient(client);
+					else deliver(client);
+				} catch (error) {
+					// After an abort the promise is already settled: a late connection
+					// failure has no caller left to report to.
+					reject(error);
+				} finally {
+					signal.removeEventListener('abort', onAbort);
+				}
+			})();
+		});
+	}
+
 	private releaseClient(client: PoolClient, error?: Error | boolean): void {
 		error ??= transactionSessions.get(client)?.failure;
 		if (
@@ -8345,12 +8475,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			!hasPreparedStatementQuarantine(client) &&
 			!rawClientExposures.has(client)
 		) {
-			client.release();
+			releasePgCheckout(client);
 			return;
 		}
 		// A quarantined or externally aliased physical client must not return to
 		// the pool as healthy.
-		client.release(
+		releasePgCheckout(
+			client,
 			error ?? new Error('dbsp released an externally exposed pool client'),
 		);
 	}
@@ -8436,7 +8567,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const session = transactionSessions.get(client);
 		const interruption = session?.failure ?? session?.recoveryFailure;
 		if (interruption) return interruption;
-		if (!session?.deadlineScope) return undefined;
+		// A lost connection has no deadline left to preserve, and rejecting the
+		// outer transaction here would not wait for its callback.
+		if (!session?.deadlineScope || lostPgCheckout(client)) return undefined;
 		const failure = new PgTransactionAbortedError(
 			new Error(
 				'PostgreSQL transaction_timeout could not be preserved during savepoint recovery',
@@ -8626,7 +8759,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		scopeState: DbspScopeState,
 		releaseErr: unknown,
 		cleanupAction: string,
-	): Promise<Error> {
+	): Promise<unknown> {
+		if (lostPgCheckout(client)) return releaseErr;
 		try {
 			await this.rollbackSavepoint(
 				client,
@@ -9354,6 +9488,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		let pendingError: unknown;
 		let result: QueryResult<T> | undefined;
 		try {
+			const lost = client && lostPgCheckout(client);
+			if (lost) throw lost;
 			const rawResult = await this.issueConnectionQuery<T>(
 				executor,
 				sql,
@@ -9364,6 +9500,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				options.textResults ?? false,
 				options.arrayInput,
 				options.nqlArrayCapture,
+				options.markJsonNulls,
 			);
 			if (client) {
 				const session = transactionSessions.get(client);
@@ -9384,7 +9521,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			result = lastQueryResult(rawResult);
 		} catch (error) {
 			pendingError = error;
-			if (client) notePgTransactionQueryError(client, error);
+			if (client) {
+				notePgCheckoutError(client, error);
+				notePgTransactionQueryError(client, error);
+			}
 			if (
 				client &&
 				options.inspectTransactionControl !== false &&
@@ -9393,7 +9533,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				this.poisonClientScope(
 					client,
 					allowedScopeToken,
-					new PgTransactionAbortedError(error),
+					new PgTransactionAbortedError(
+						// PostgreSQL's error stays the direct cause for the next calls.
+						lostPgCheckout(client)?.cause ?? error,
+					),
 				);
 			}
 		}
@@ -9472,8 +9615,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				);
 			} catch (cleanupErr) {
 				if (
-					isRawSqlTransactionControlError(error) &&
-					isSavepointUnavailableError(cleanupErr)
+					lostPgCheckout(client) ||
+					(isRawSqlTransactionControlError(error) &&
+						isSavepointUnavailableError(cleanupErr))
 				) {
 					throw error;
 				}
@@ -9537,6 +9681,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		textResults: ResultDecodingMode = false,
 		arrayInput?: ArrayInputCheck,
 		nqlArrayCapture?: NqlArrayCapture,
+		markJsonNulls = false,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],
@@ -9565,7 +9710,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						binary?: boolean;
 						types?: { getTypeParser: typeof pg.types.getTypeParser };
 					});
-			const numericTextParsers = new Map<number, TextFieldParser>();
+			// pg selects a parser for each position in its row description.
+			const numericTextParsers: (TextFieldParser | undefined)[] = [];
 			const cursorRead =
 				textResults === 'cursor' || textResults === 'cursor-text';
 			const cursorParsers: DeferredFieldParser[] | undefined = cursorRead
@@ -9577,12 +9723,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				query.types = {
 					getTypeParser(oid, format) {
 						if (format === 'text' && (oid === 20 || oid === 1700)) {
-							numericTextParsers.set(
-								oid,
-								selectedTypes.getTypeParser(oid, 'text'),
-							);
+							numericTextParsers.push(selectedTypes.getTypeParser(oid, 'text'));
 							return (value: string) => value;
 						}
+						numericTextParsers.push(undefined);
 						return selectedTypes.getTypeParser(oid, format);
 					},
 				};
@@ -9596,9 +9740,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								format === 'text' &&
 								(oid === 20 || oid === 1700)
 							) {
-								numericTextParsers.set(oid, client.getTypeParser(oid, 'text'));
+								numericTextParsers.push(client.getTypeParser(oid, 'text'));
 								return (value: string) => value;
 							}
+							if (textResults === true) numericTextParsers.push(undefined);
 							const parser = client.getTypeParser(oid, format);
 							// pg normalizes binary input to a Buffer in object mode.
 							// Give the same input to the selected client's parser.
@@ -9611,7 +9756,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								cursorParsers.push(parse);
 								return (value: string) => value;
 							}
-							return format === 'binary' ? parse : parser;
+							const marked = markJsonNulls && decodedJsonKind(oid) === 'json';
+							if (format === 'binary')
+								return marked
+									? markJsonNullCells(parse, (wire) =>
+											binaryJsonText(oid, wire),
+										)
+									: parse;
+							return marked ? markJsonNullCells(parser, String) : parser;
 						},
 					};
 				}
@@ -9634,9 +9786,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									cursorParsers,
 								);
 							} else if (textResults === true) {
+								const last = lastQueryResult(
+									result as MaybeMultipleQueryResults<T>,
+								);
+								// Earlier statements of one command also selected parsers.
 								selectedNumericTextParsers.set(
-									lastQueryResult(result as MaybeMultipleQueryResults<T>),
-									numericTextParsers,
+									last,
+									numericTextParsers.slice(
+										numericTextParsers.length - last.fields.length,
+									),
 								);
 							}
 							const arrayRows = observedArrays?.();
@@ -9689,20 +9847,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				return executor.query<T>(query);
 			// Text conversion and binary pools need the chosen physical client's parser.
 			// Prepared-statement replay remains governed by the caller's ownership.
-			const client = await executor.connect();
-			// While checked out, pg rejects the active query and emits a client
-			// error on transport failure. A normal pool.query handles that event.
-			const onTransportError = () => {};
-			client.on('error', onTransportError);
+			const client = await connectPgCheckout(executor);
 			let releaseError: Error | boolean | undefined;
 			try {
-				return await submitOnClient(client);
+				return await queryPgCheckout(client, () => submitOnClient(client));
 			} catch (error) {
 				releaseError = error instanceof Error ? error : true;
 				throw error;
 			} finally {
-				client.removeListener('error', onTransportError);
-				client.release(releaseError);
+				releasePgCheckout(client, releaseError);
 			}
 		};
 		if (

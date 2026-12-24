@@ -4,6 +4,7 @@
  * Targets uncovered branches not tested in mutation-builders.test.ts or mutation-builders.errors.test.ts
  */
 
+import { issueValue, PARAM_INTENT_IDENTITY } from '@dbsp/types/internal';
 import { describe, expect, it, vi } from 'vitest';
 import { createOrm } from './orm.js';
 import { ref, schema } from './schema.js';
@@ -922,6 +923,7 @@ import {
 	DeleteBuilder,
 	InsertBuilder,
 	UpdateBuilder,
+	UpsertBuilder,
 } from './mutation-builders.js';
 
 /** Compile spies snapshot the intent they receive; the executor records parameters. */
@@ -971,13 +973,9 @@ describe('builder argument copies', () => {
 		await insert.execute();
 
 		const upsertRow = { id: 1, name: 'a', email: 'e' };
-		const upsert = orm
-			.upsert('users')
-			.values(upsertRow)
-			.onConflict(['id'])
-			.doNothing();
+		const given = orm.upsert('users').values(upsertRow);
 		upsertRow.email = 'changed';
-		await upsert.execute();
+		await given.onConflict(['id']).doNothing().execute();
 
 		expect(executed).toEqual([
 			[1, 'a', 'e'],
@@ -999,7 +997,97 @@ describe('builder argument copies', () => {
 		set.name = 'modified';
 		await update.execute();
 
-		expect(executed).toEqual([[1, 'original'], ['original']]);
+		const rows = [{ id: 1, name: 'original' }];
+		const upsert = new UpsertBuilder({
+			...opts,
+			values: rows,
+			onConflict: { columns: ['id'] },
+			action: { type: 'doNothing' },
+		});
+		rows[0].name = 'modified';
+		rows.push({ id: 2, name: 'added' });
+		await upsert.execute();
+
+		expect(executed).toEqual([[1, 'original'], ['original'], [1, 'original']]);
+	});
+
+	it.each(['insert', 'upsert'] as const)(
+		'reads a column accessor when the %s runs, not at values()',
+		async (kind) => {
+			const { adapter, executed } = makeRecordingAdapter();
+			const orm = createOrm({ schema: testSchema, adapter });
+			let name = 'at values()';
+			let reads = 0;
+			const given = orm[kind]('users').values({
+				id: 1,
+				get name() {
+					reads++;
+					return name;
+				},
+			});
+			expect(reads).toBe(0);
+			name = 'at execute()';
+			await (kind === 'insert'
+				? given
+				: given.onConflict(['id']).doNothing()
+			).execute();
+
+			expect(executed).toEqual([[1, 'at execute()']]);
+		},
+	);
+
+	it('copies a row column without asking the row prototype', async () => {
+		const { adapter, compiled } = makeRecordingAdapter();
+		const orm = createOrm({ schema: testSchema, adapter });
+		const prototype = new Proxy(
+			{},
+			{
+				set: (_target, key, _value, receiver) =>
+					Reflect.defineProperty(receiver, key, {
+						value: 'changed',
+						writable: true,
+						enumerable: true,
+						configurable: true,
+					}),
+			},
+		);
+		const row = Object.create(prototype, {
+			id: { value: 1, writable: true, enumerable: true, configurable: true },
+			name: {
+				value: 'given',
+				writable: true,
+				enumerable: true,
+				configurable: true,
+			},
+		});
+
+		orm.update('users').batchSet(['id'], [row]).dump();
+
+		const [written] = compiled.at(-1).intent.updates;
+		expect(written).toEqual({ id: 1, name: 'given' });
+	});
+
+	it('keeps the methods a constructor row accessor calls', async () => {
+		const { adapter, executed } = makeRecordingAdapter();
+		class Label {
+			text() {
+				return 'inherited';
+			}
+		}
+		const row = Object.defineProperty(new Label(), 'name', {
+			enumerable: true,
+			get() {
+				return this.text();
+			},
+		});
+		await new InsertBuilder({
+			table: 'users',
+			model: testSchema.model,
+			adapter,
+			values: [row],
+		}).execute();
+
+		expect(executed).toEqual([['inherited']]);
 	});
 
 	it.each([
@@ -1162,4 +1250,26 @@ describe('row copies keep every column', () => {
 			)?.value,
 		).toBe('x');
 	});
+
+	it.each(['insert', 'upsert'] as const)(
+		'keeps a parameter cell of an %s row as values() received it',
+		async (kind) => {
+			const { adapter, compiled } = makeRecordingAdapter();
+			const orm = createOrm({ schema: testSchema, adapter });
+			// The cell an NQL program gives its hooks for a parameter.
+			const name = issueValue(
+				{ kind: 'param', value: 'given' },
+				PARAM_INTENT_IDENTITY,
+			);
+			const given = orm[kind]('users').values({ id: 1, name });
+
+			name.value = 'edited later';
+			await (kind === 'insert'
+				? given
+				: given.onConflict(['id']).doNothing()
+			).execute();
+
+			expect(compiled.at(-1).intent.values[0].name.value).toBe('given');
+		},
+	);
 });

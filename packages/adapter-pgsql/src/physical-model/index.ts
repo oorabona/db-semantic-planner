@@ -37,6 +37,11 @@ import {
 	type PgIndexInventory,
 	pgIndexInventory,
 } from './automatic-indexes.js';
+import {
+	assertPgUniqueConstraintName,
+	pgObservedConstraints,
+	physicalizeObservedPgConstraints,
+} from './observed-constraints.js';
 
 export type PgPhysicalModelInput =
 	| {
@@ -79,13 +84,17 @@ export interface PgPhysicalNameCollision {
 }
 
 export class PgPhysicalNameCollisionError extends Error {
-	constructor(public readonly collision: PgPhysicalNameCollision) {
+	constructor(
+		public readonly collision: PgPhysicalNameCollision,
+		remedy?: string,
+	) {
 		const scope = collision.table
 			? ` schema "${collision.schema}" table "${collision.table}"`
 			: ` schema "${collision.schema}"`;
 		super(
 			`PostgreSQL physical name collision in ${collision.namespace}${scope}: ` +
-				`"${collision.physicalName}" is claimed by ${collision.first.logicalOrigin} and ${collision.second.logicalOrigin}`,
+				`"${collision.physicalName}" is claimed by ${collision.first.logicalOrigin} and ${collision.second.logicalOrigin}` +
+				(remedy === undefined ? '' : `. ${remedy}`),
 		);
 		this.name = 'PgPhysicalNameCollisionError';
 	}
@@ -354,6 +363,37 @@ export function assertPgExportedForeignKeyNames(
 	}
 }
 
+/** The introspected foreign keys whose catalogue name no other constraint of the modelled table claims. */
+function availableCatalogueForeignKeyNames(
+	table: TableIR,
+	physicalTable: string,
+	isClaimed: (constraint: string) => boolean,
+	name: (value: string) => string,
+): ReadonlySet<ForeignKeyIR> {
+	const derived = (fk: ForeignKeyIR) =>
+		pgForeignKeyName(physicalTable, fk.columns.map(name));
+	const taken = new Set(
+		(table.checkConstraints ?? []).map((check) => name(check.name)),
+	);
+	const kept = new Map<ForeignKeyIR, string>();
+	for (const fk of table.foreignKeys) {
+		const recorded = readForeignKeyName(fk);
+		if (recorded?.source === 'catalog') kept.set(fk, recorded.name);
+		else taken.add(recorded?.name ?? derived(fk));
+	}
+	// A foreign key that gives up its name takes its derived one, which another may hold.
+	for (let changed = true; changed; ) {
+		changed = false;
+		for (const [fk, recorded] of kept) {
+			if (!taken.has(recorded) && !isClaimed(recorded)) continue;
+			kept.delete(fk);
+			taken.add(derived(fk));
+			changed = true;
+		}
+	}
+	return new Set(kept.keys());
+}
+
 function foreignKeyClaim(table: string, fk: ForeignKeyIR): string {
 	return `foreign key ${table}.${fk.columns.join(',')} to ${fk.references.table}.${fk.references.columns.join(',')}`;
 }
@@ -393,7 +433,13 @@ export function createPgPhysicalModel(
 	const fkAutoIndex = input.fkAutoIndex ?? true;
 	const entries: PhysicalNameEntry[] = [];
 	const claims = new ClaimCollector();
-	const explicitlyNamedFks = new Map<string, Set<string>>();
+	/** The constraint names declared as the database's, by table: the renderers quote any of them. */
+	const catalogueConstraintNames = new Map<string, Set<string>>();
+	const keepCatalogueName = (table: string, constraint: string) => {
+		const names = catalogueConstraintNames.get(table) ?? new Set<string>();
+		names.add(constraint);
+		catalogueConstraintNames.set(table, names);
+	};
 	const tableNames = new Map<string, string>();
 	for (const table of input.model.tables.values())
 		tableNames.set(table.name, name(table.name));
@@ -530,18 +576,26 @@ export function createPgPhysicalModel(
 			);
 		}
 
+		const catalogueNames = physical
+			? availableCatalogueForeignKeyNames(
+					table,
+					physicalTable,
+					(constraint) =>
+						claims.has('constraint', tableSchema, physicalTable, constraint),
+					name,
+				)
+			: undefined;
 		const foreignKeys = table.foreignKeys.map((foreignKey) => {
 			const nameMetadata = readForeignKeyName(foreignKey);
 			const explicit =
-				physical && nameMetadata?.source === 'declaration'
+				physical &&
+				(nameMetadata?.source === 'declaration' ||
+					catalogueNames?.has(foreignKey))
 					? nameMetadata
 					: undefined;
 			if (explicit !== undefined) {
 				quoteCatalogIdentifier(explicit.name);
-				const scope =
-					explicitlyNamedFks.get(physicalTable) ?? new Set<string>();
-				scope.add(explicit.name);
-				explicitlyNamedFks.set(physicalTable, scope);
+				keepCatalogueName(physicalTable, explicit.name);
 			}
 			const columnsForFk = foreignKey.columns.map(
 				(column) => columnNames.get(column) ?? name(column),
@@ -628,6 +682,39 @@ export function createPgPhysicalModel(
 			);
 			return Object.freeze({ ...cloneRecord(check), name: physicalCheck });
 		});
+		// The name is the database's as written.
+		const uniqueConstraints = table.uniqueConstraints?.map((constraint) => {
+			assertPgUniqueConstraintName(table.name, constraint.name);
+			keepCatalogueName(physicalTable, constraint.name);
+			claims.add(
+				'constraint',
+				tableSchema,
+				physicalTable,
+				constraint.name,
+				`UNIQUE constraint ${table.name}.${constraint.name}`,
+				`Remove the declaration of UNIQUE constraint "${constraint.name}", or rename it in the database and in the schema`,
+			);
+			entries.push(
+				entry(
+					'constraint',
+					tableSchema,
+					table.name,
+					constraint.name,
+					constraint.name,
+				),
+			);
+			const physicalColumns = (names: readonly string[]) =>
+				Object.freeze(
+					names.map((column) => columnNames.get(column) ?? name(column)),
+				);
+			return Object.freeze({
+				...constraint,
+				columns: physicalColumns(constraint.columns),
+				...(constraint.include === undefined
+					? {}
+					: { include: physicalColumns(constraint.include) }),
+			});
+		});
 		const policies = table.policies?.map((policy) => {
 			const physicalPolicy = name(policy.name);
 			entries.push(
@@ -695,6 +782,9 @@ export function createPgPhysicalModel(
 			...(checkConstraints === undefined
 				? {}
 				: { checkConstraints: Object.freeze(checkConstraints) }),
+			...(uniqueConstraints === undefined
+				? {}
+				: { uniqueConstraints: Object.freeze(uniqueConstraints) }),
 			...(policies === undefined ? {} : { policies: Object.freeze(policies) }),
 			...(partition === undefined ? {} : { partition }),
 			...(readdress === undefined ? {} : { readdress }),
@@ -818,7 +908,7 @@ export function createPgPhysicalModel(
 			if (
 				claim.namespace === 'constraint' &&
 				claim.table !== undefined &&
-				explicitlyNamedFks.get(claim.table)?.has(claim.physicalName)
+				catalogueConstraintNames.get(claim.table)?.has(claim.physicalName)
 			)
 				continue;
 			validateIdentifier(claim.physicalName, 'alias');
@@ -858,6 +948,7 @@ const tableFields = {
 	foreignKeys: 'map',
 	indexes: 'map',
 	checkConstraints: 'map',
+	uniqueConstraints: 'map',
 	pseudoColumns: 'map',
 	comment: 'preserve',
 	partition: 'map',
@@ -1086,12 +1177,19 @@ function createModel(
 	// Match introspection and keep an implicit-only declaration unmanaged.
 	const extensions = model.extensions?.filter((name) => name !== 'plpgsql');
 	const indexInventory = observedPgIndexes(model);
-	const copied: ModelIR & { [pgIndexInventory]?: typeof indexInventory } = {
+	const constraints = physicalizeObservedPgConstraints(model, map);
+	const copied: ModelIR & {
+		[pgIndexInventory]?: typeof indexInventory;
+		[pgObservedConstraints]?: typeof constraints;
+	} = {
 		tables: readonlyTables,
 		relations: readonlyRelations,
 		...(indexInventory === undefined
 			? {}
 			: { [pgIndexInventory]: indexInventory }),
+		...(constraints === undefined
+			? {}
+			: { [pgObservedConstraints]: constraints }),
 		...(extensions === undefined ||
 		(extensions.length === 0 && model.extensions?.length !== 0)
 			? {}
@@ -1257,15 +1355,33 @@ function entry(
 			};
 }
 
+function claimKey(
+	namespace: PgPhysicalNamespace,
+	schema: string,
+	table: string | undefined,
+	physicalName: string,
+): string {
+	return `${namespace}\u0000${schema}\u0000${table ?? ''}\u0000${physicalName}`;
+}
+
 class ClaimCollector {
 	readonly values: PgPhysicalNameClaim[] = [];
 	#seen = new Map<string, PgPhysicalNameClaim>();
+	has(
+		namespace: PgPhysicalNamespace,
+		schema: string,
+		table: string | undefined,
+		physicalName: string,
+	): boolean {
+		return this.#seen.has(claimKey(namespace, schema, table, physicalName));
+	}
 	add(
 		namespace: PgPhysicalNamespace,
 		schema: string,
 		table: string | undefined,
 		physicalName: string,
 		logicalOrigin: string,
+		remedy?: string,
 	): void {
 		const claim = Object.freeze({
 			namespace,
@@ -1274,17 +1390,20 @@ class ClaimCollector {
 			physicalName,
 			logicalOrigin,
 		});
-		const key = `${namespace}\u0000${schema}\u0000${table ?? ''}\u0000${physicalName}`;
+		const key = claimKey(namespace, schema, table, physicalName);
 		const first = this.#seen.get(key);
 		if (first)
-			throw new PgPhysicalNameCollisionError({
-				namespace,
-				schema,
-				...(table === undefined ? {} : { table }),
-				physicalName,
-				first,
-				second: claim,
-			});
+			throw new PgPhysicalNameCollisionError(
+				{
+					namespace,
+					schema,
+					...(table === undefined ? {} : { table }),
+					physicalName,
+					first,
+					second: claim,
+				},
+				remedy,
+			);
 		this.#seen.set(key, claim);
 		this.values.push(claim);
 	}

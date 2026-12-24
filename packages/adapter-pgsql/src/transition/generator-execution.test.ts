@@ -54,6 +54,13 @@ vi.mock('../ddl/generated-postcondition-reader.js', async (importOriginal) => {
 	};
 });
 
+// The canned query scripts below answer the proof's own reads; restoring the
+// session settings around scratch DDL is proved on a real server.
+vi.mock('./generated-ddl-settings.js', () => ({
+	readPgGeneratedDdlSettings: async () => ({}),
+	applyPgGeneratedDdlSettings: async () => undefined,
+}));
+
 vi.mock('./adoption.js', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('./adoption.js')>();
 	return {
@@ -831,12 +838,71 @@ describe('generator execution fixture shim', () => {
 			1,
 			executor,
 			expect.objectContaining({ stepKey: 'adoption:0' }),
+			{},
 		);
 		expect(verifier).toHaveBeenNthCalledWith(
 			2,
 			executor,
 			expect.objectContaining({ stepKey: 'adoption:0' }),
 		);
+	});
+
+	it('shares a catalogue read between adoption checks only before the first claim', async () => {
+		preflightPgDeclaredAdoption.mockImplementation(async (input) => {
+			await input.shapeMatches(input.executor);
+			return { outcome: 'ready' };
+		});
+		executePgDeclaredAdoption.mockImplementation(async (input) => {
+			await input.shapeMatches(input.executor);
+			await input.shapeMatches(input.executor);
+			return { outcome: 'completed' };
+		});
+		const executor = {
+			query: vi.fn().mockResolvedValue({ rows: [{ database_id: 'app' }] }),
+			release: vi.fn(),
+		};
+		const calls: { step: string; catalogRead: unknown }[] = [];
+		const run = () =>
+			executeGeneratorPlan({
+				pool: executor,
+				run: {} as never,
+				plan: {
+					steps: [
+						declaredAdoptionStep('adoption:0', 0),
+						declaredAdoptionStep('adoption:1', 1),
+					],
+				},
+				planDigest: 'reviewed-plan',
+				schema: 'tenant',
+				runId: 'reviewed-run',
+				recordAttempt: async () => undefined,
+				verifyDeclaredAdoptionShape: async (_executor, step, catalogRead) => {
+					calls.push({ step: step.stepKey, catalogRead });
+					return true;
+				},
+			});
+		await expect(run()).resolves.toEqual({ outcome: 'completed' });
+		expect(calls.map(({ step }) => step)).toEqual([
+			'adoption:0',
+			'adoption:1',
+			'adoption:0',
+			'adoption:0',
+			'adoption:1',
+			'adoption:1',
+		]);
+		const shared = calls[0]?.catalogRead;
+		expect(shared).toBeDefined();
+		expect(calls[1]?.catalogRead).toBe(shared);
+		expect(calls.slice(2).map(({ catalogRead }) => catalogRead)).toEqual([
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+		]);
+
+		await expect(run()).resolves.toEqual({ outcome: 'completed' });
+		expect(calls[6]?.catalogRead).toBeDefined();
+		expect(calls[6]?.catalogRead).not.toBe(shared);
 	});
 
 	it('returns adoption-refused when the supplied locked verifier refuses', async () => {

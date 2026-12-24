@@ -19,7 +19,7 @@ import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions } from '../planner.js';
 import type { BatchValuesOptions, BatchValuesRef } from './batch-values.js';
 import type { ReferenceLeaf } from './coerce.js';
-import type { CteBuilder } from './cte-builder.js';
+import type { CteBuilder, CteOptions } from './cte-builder.js';
 import type {
 	DeleteBuilder,
 	InsertBuilder,
@@ -324,7 +324,7 @@ type OrmRelationRef<
 			Readonly<
 				Omit<
 					RowToColumnRefs<Target, DB[Target], InputFor<DB, Inputs, Target>>,
-					'_type' | '*'
+					'*'
 				>
 			>
 		>
@@ -793,10 +793,14 @@ export interface OrmInstance<
 	 * the chain with `.query(outer)`.
 	 *
 	 * @param name - The CTE name
+	 * @param options - with the PostgreSQL adapter of the same release,
+	 *   `materialized: true` emits `AS MATERIALIZED` and `false` emits
+	 *   `AS NOT MATERIALIZED`; omitted, PostgreSQL decides
 	 * @returns The chain's first link
 	 */
 	withCte<Name extends string>(
 		name: Name,
+		options?: CteOptions,
 	): CteBuilder<DB, never, false, Name, Inputs>;
 
 	/**

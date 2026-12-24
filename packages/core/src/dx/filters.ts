@@ -369,13 +369,19 @@ export type SubqueryArgument =
 	| SubqueryExpression;
 
 function subqueryBody(query: unknown, helper: string): QueryIntent {
-	const subquery = toSubqueryExpression(query, helper);
+	const projected = helper === 'inSubquery';
+	const subquery = toSubqueryExpression(
+		query,
+		helper,
+		undefined,
+		projected ? 'build' : 'buildExistsBody',
+	);
 	if (subquery === undefined)
 		throw new InvalidOperationError(
 			helper,
-			helper === 'inSubquery'
+			projected
 				? 'expected orm.select(...), subquery(table) or a SubqueryExpression'
-				: 'expected a projection-free orm.select(...) or SubqueryExpression',
+				: 'expected a projection-free orm.select(...), subquery(table) or SubqueryExpression',
 		);
 	return subquery.intent;
 }
@@ -627,9 +633,10 @@ export function notExists(
  * EXISTS with an arbitrary subquery (not FK-resolved).
  *
  * Use when the subquery does not follow a declared schema relation.
- * Pass a projection-free `orm.select(...)` builder or `SubqueryExpression`.
- * A fluent builder keeps its own filter policy. To test rows produced by a
- * projection, use a separate source and query it with a projection-free body.
+ * Pass a projection-free `orm.select(...)` builder, `subquery(table)` builder or
+ * `SubqueryExpression`. An `orm.select(...)` body keeps its own filter policy; a
+ * `subquery(table)` body inherits the enclosing filters. To test rows produced by
+ * a projection, use a separate source and query it with a projection-free body.
  *
  * Root SELECT WHERE resolves body ranges and supported options at plan();
  * unsupported modifiers refuse with the existing compilation message.
@@ -637,7 +644,7 @@ export function notExists(
  * CASE WHEN, aggregate FILTER and SELECT-expression subquery WHERE bodies, including
  * expressions nested in `op(...)`.
  *
- * @param sq - A projection-free select query
+ * @param sq - A projection-free body
  *
  * @example
  * // EXISTS (SELECT 1 FROM audit_log WHERE audit_log.entity_type = 'login')
@@ -656,9 +663,10 @@ export function rawExists(sq: SubqueryArgument): WhereRawExistsIntent {
  * NOT EXISTS with an arbitrary subquery (not FK-resolved).
  *
  * Use when the subquery does not follow a declared schema relation.
- * Pass a projection-free `orm.select(...)` builder or `SubqueryExpression`.
- * A fluent builder keeps its own filter policy. To test rows produced by a
- * projection, use a separate source and query it with a projection-free body.
+ * Pass a projection-free `orm.select(...)` builder, `subquery(table)` builder or
+ * `SubqueryExpression`. An `orm.select(...)` body keeps its own filter policy; a
+ * `subquery(table)` body inherits the enclosing filters. To test rows produced by
+ * a projection, use a separate source and query it with a projection-free body.
  *
  * Root SELECT WHERE resolves body ranges and supported options at plan();
  * unsupported modifiers refuse with the existing compilation message.
@@ -666,7 +674,7 @@ export function rawExists(sq: SubqueryArgument): WhereRawExistsIntent {
  * CASE WHEN, aggregate FILTER and SELECT-expression subquery WHERE bodies, including
  * expressions nested in `op(...)`.
  *
- * @param sq - A projection-free select query
+ * @param sq - A projection-free body
  *
  * @example
  * // NOT EXISTS (SELECT 1 FROM bans WHERE bans.reason = 'spam')

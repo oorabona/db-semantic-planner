@@ -156,32 +156,36 @@ while (true) {
     // process user
   }
 
-  if (!result.hasNextPage) break;
+  if (result.nextCursor === null) break;
   cursor = result.nextCursor;
 }
 ```
 
-**Options** (`CursorPaginateOptions` — `pagination-types.ts:88`):
+**Options** (`CursorPaginateOptions` — `pagination-types.ts:92`):
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `cursor` | `string \| null` | `null` | Cursor from previous page; `null` fetches the first page |
+| `cursor` | `string \| null` | `null` | Cursor from another page of the same query; `null` starts from the first row, or from the last one with `direction: 'backward'` |
 | `limit` | `number` | `20` | Rows per page |
 | `direction` | `'forward' \| 'backward'` | `'forward'` | Pagination direction |
 
-**Result** (`CursorPaginatedResult<T>` — `pagination-types.ts:113`):
+**Result** (`CursorPaginatedResult<T>` — `pagination-types.ts:118`):
 
 | Field | Type | Note |
 |-------|------|------|
 | `data` | `T[]` | Current page rows |
-| `nextCursor` | `string \| null` | Pass as `cursor` on the next call; `null` means no more pages |
-| `prevCursor` | `string \| null` | Pass as `cursor` with `direction: 'backward'` |
-| `hasNextPage` | `boolean` | |
-| `hasPrevPage` | `boolean` | |
+| `nextCursor` | `string \| null` | Pass as `cursor` with `direction: 'forward'` (the default) to read the following page; `null` when `hasNextPage` is false |
+| `prevCursor` | `string \| null` | Pass as `cursor` with `direction: 'backward'` to read the preceding page; `null` when `hasPrevPage` is false |
+| `hasNextPage` | `boolean` | More rows after this page |
+| `hasPrevPage` | `boolean` | More rows before this page |
+
+Both cursors and both flags follow the query's order, whichever `direction` the page was read in. The query looks one row ahead in the direction it reads. On the other side, the flag is true whenever a `cursor` was given, so that page can turn out empty if its rows changed in the meantime.
+
+A page that read no row has no cursor, even when a flag is true. On PostgreSQL, cursors and flags are computed before `afterQuery` hooks run, so a hook that removes rows does not change them.
 
 **Why prefer over offset pagination:**
 
-- **No OFFSET cost** — `OFFSET 100000` forces PostgreSQL to scan and discard 100,000 rows before returning any results. Cursor pagination never does this.
+- **No OFFSET cost** — `OFFSET 100000` forces PostgreSQL to scan and discard 100,000 rows before returning any results. Cursor pagination sends no `OFFSET`; a window function in the projection can still make it read many rows (see below).
 - **Stable on a static result** — an order that uniquely identifies each row visits every row in that result. With concurrent inserts, a resume starts beyond the saved boundary. A row inserted on the side already visited can be missed.
 - **Encoded bookmark** — pass it back unchanged. The recipient can decode the ordered values, including values omitted from the result projection. Those values can also appear in query hook parameters.
 
@@ -194,6 +198,12 @@ Duplicate values in the orderBy column can cause rows to be skipped at page boun
 orm.select('users').orderBy('createdAt', 'desc').orderBy('id', 'desc').cursorPaginate({ limit: 20 });
 ```
 :::
+
+On PostgreSQL, the cursor never removes rows from the input of a window function in the projection, so `rowNumber()` continues from one page to the next instead of restarting. Three points to know:
+
+- Give the window an order without ties, for example `rowNumber().orderBy('score').orderBy('id')`. PostgreSQL may number tied rows differently from one page to the next.
+- PostgreSQL may read every row of the query for each page. From the second page on, it may also evaluate the other projected expressions and included relations for rows outside the page, so a function such as `nextval()` can run for those rows too.
+- `.distinct()` with a window function is refused.
 
 On PostgreSQL, `cursorPaginate()` reads the ordered source values independently of the public columns. Bare and qualified column names and column references work when they identify the same source used by the sort. If a projection alias shadows the key, use `orderBy(exprRef('users.id'))` to name the source explicitly.
 

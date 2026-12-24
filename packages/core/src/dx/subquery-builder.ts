@@ -227,6 +227,30 @@ export class SubqueryBuilder {
 	}
 
 	/**
+	 * @internal The body of an EXISTS, which tests rows and needs no projection.
+	 * A body given a projection goes through `build()`: an empty one is refused
+	 * there, any other when the predicate is resolved.
+	 */
+	buildExistsBody(): SubqueryExpression {
+		if (
+			this._select !== undefined ||
+			this._selectExpression !== undefined ||
+			this._aggregate !== undefined
+		)
+			return this.build();
+		return new SubqueryExpression(
+			issueValue(
+				{
+					type: 'select',
+					from: this._from,
+					...(this._where && { where: this._where }),
+				} satisfies QueryIntent,
+				RAW_SUBQUERY_WHERE,
+			),
+		);
+	}
+
+	/**
 	 * Get the intent for debugging/inspection.
 	 */
 	dump(): QueryIntent {

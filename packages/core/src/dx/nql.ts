@@ -1,4 +1,8 @@
-import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
+import {
+	copyDefaultFilters,
+	getDefaultFilter,
+	injectDefaultFilter,
+} from '../default-filter-map.js';
 import {
 	validateRecursiveIncludeStrategy,
 	validateRecursiveSetOperation,
@@ -2605,6 +2609,8 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		compiledIntent: Extract<CompiledNqlIntent, { kind: 'query' }>,
 	): QueryIntent {
 		const intent = compiledIntent.intent;
+		// Without hooks nothing reads the reported intent.
+		if (this.hookStore === undefined) return intent;
 		// A root that is a binding has no default filter of its own.
 		if (
 			!this.defaultFilters ||
@@ -2613,9 +2619,10 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			return intent;
 		const filter = getDefaultFilter(this.defaultFilters, intent.from);
 		if (!filter) return intent;
+		const injected = injectDefaultFilter(filter);
 		return {
 			...intent,
-			where: intent.where ? and(filter, intent.where) : filter,
+			where: intent.where ? and(injected, intent.where) : injected,
 		};
 	}
 

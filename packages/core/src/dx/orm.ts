@@ -20,7 +20,6 @@ import {
 	type HookManager,
 	type ObserverErrorHandler,
 } from './hooks.js';
-import type { WarningCategory } from './logger.js';
 import { stageModelSnapshots } from './model-snapshot.js';
 import { negotiateFeatures } from './negotiate-features.js';
 import { createOrmInstance } from './orm-instance.js';
@@ -163,9 +162,8 @@ export interface SimplifiedOrmOptions<
 		| FeatureBehaviorConfig;
 
 	/**
-	 * Suppress `'dx'` warnings (e.g. reserved-word column access) for this
-	 * ORM instance (#159). Union'd with the `DBSP_SUPPRESS_DX_WARNINGS` env
-	 * gate — a warning is suppressed if EITHER applies.
+	 * Suppress `'dx'` warnings for this ORM instance (#159). dbsp emits none
+	 * today, so the option currently has no effect.
 	 *
 	 * Deliberately DX-only (not `WarningCategory[]`): `'runtime'` warnings
 	 * (raw-SQL usage) are emitted by the adapter's compiler, which has no
@@ -182,27 +180,15 @@ export interface SimplifiedOrmOptions<
 	readonly suppressDxWarnings?: boolean;
 }
 
-const snapshotTables = new WeakMap<
-	ModelIR,
-	{ normal?: object; suppressed?: object }
->();
+const snapshotTables = new WeakMap<ModelIR, object>();
 
-function tablesForSnapshot(
-	model: ModelIR,
-	suppressWarnings: readonly WarningCategory[] | undefined,
-): object {
-	const slot = suppressWarnings ? 'suppressed' : 'normal';
+function tablesForSnapshot(model: ModelIR): object {
 	let tables = snapshotTables.get(model);
 	if (!tables) {
-		tables = {};
+		tables = createTablesProxy(model, [...model.tables.keys()]);
 		snapshotTables.set(model, tables);
 	}
-	tables[slot] ??= createTablesProxy(
-		model,
-		[...model.tables.keys()],
-		suppressWarnings ? { suppressWarnings } : undefined,
-	);
-	return tables[slot];
+	return tables;
 }
 
 /**
@@ -282,16 +268,9 @@ export function createOrm<T extends SchemaDefinition>(
 		onHookError,
 		onObserverError,
 		unsupportedFeatures,
-		suppressDxWarnings,
 		compileCache,
 	} = options;
 	const cacheLimits = compileCacheLimits(compileCache);
-
-	// Derive the internal, general-shaped suppress list from the DX-only
-	// public option (#159 finding 2 — 'runtime' would be a silent no-op here
-	// since raw-SQL warnings have no per-ORM-instance context).
-	const suppressWarnings: readonly WarningCategory[] | undefined =
-		suppressDxWarnings ? ['dx'] : undefined;
 
 	// ARCH-006: Either schema or model is required
 	// Schema provides full type inference; model is simpler for introspection/tests
@@ -362,18 +341,13 @@ export function createOrm<T extends SchemaDefinition>(
 
 		// DX-040-SURFACE: Build tables proxy for type-safe table access
 		// Use schema's pre-built proxy if available, otherwise build from model.
-		// When suppressWarnings is set, always rebuild via createTablesProxy so
-		// per-instance suppression reaches createTableRef even when a pre-built
-		// schema.tables proxy exists (#159) — reusing schemaObj.tables verbatim
-		// would silently ignore the option.
 		const tablesProxy: object = compiler
-			? tablesForSnapshot(model, suppressWarnings)
-			: schemaObj && 'tables' in schemaObj && !suppressWarnings
+			? tablesForSnapshot(model)
+			: schemaObj && 'tables' in schemaObj
 				? (schemaObj.tables as object)
 				: createTablesProxy(
 						model,
 						model.tables ? [...model.tables.keys()] : [],
-						suppressWarnings ? { suppressWarnings } : undefined,
 					);
 
 		// Create ORM instance with ModelIR

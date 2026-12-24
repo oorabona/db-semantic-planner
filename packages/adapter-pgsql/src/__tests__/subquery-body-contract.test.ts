@@ -1,11 +1,13 @@
 import {
 	and,
 	any,
+	caseWhen,
 	createOrm,
 	eq,
 	exists,
 	fn,
 	inSubquery,
+	literal,
 	not,
 	or,
 	outerRef,
@@ -16,6 +18,7 @@ import {
 	star,
 	subquery,
 } from '@dbsp/core';
+import { rawNotExists } from '@dbsp/core/internal';
 import type { ModelIR, QueryIntent, WhereIntent } from '@dbsp/types';
 import { expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -457,6 +460,75 @@ it('canonical subquery body avoids repeated recursive validation', () => {
 	expect(reads).toBe(1);
 });
 
+it('reads an authored body once however many EXISTS enclose it (#1492)', () => {
+	let reads = 0;
+	const body = exists('comments');
+	Object.defineProperty(body, 'recursive', {
+		enumerable: true,
+		get: () => {
+			reads++;
+			return undefined;
+		},
+	});
+	let where: WhereIntent = rawExists(existenceBody('posts', body));
+	for (let level = 1; level < 25; level++)
+		where = rawExists(existenceBody('posts', and(eq('id', 1), where)));
+	expect(dump(where).params).toEqual(Array(24).fill(1));
+	expect(reads).toBe(1);
+});
+
+it('compiles 400 nested EXISTS bodies (#1498)', () => {
+	// The deepest body compares with 400, the outermost with 1.
+	let where: WhereIntent = eq('id', 400);
+	// dump() adds the outermost of the 400 bodies.
+	for (let level = 399; level > 0; level--)
+		where = and(eq('id', level), rawExists(existenceBody('posts', where)));
+	const result = dump(where);
+	const bodies = Array.from({ length: 400 }, (_, level) => {
+		const alias = level === 0 ? 'posts_sq' : `posts_sq_${level}`;
+		return `EXISTS (SELECT 1 FROM posts AS ${alias} WHERE ${alias}.id = $${level + 1}`;
+	});
+	expect(result.sql).toBe(
+		`SELECT users.* FROM users WHERE ${bodies.join(' AND ')}${')'.repeat(400)}`,
+	);
+	expect(result.params).toEqual(Array.from({ length: 400 }, (_, i) => i + 1));
+});
+
+it('names the modifier or the placement of an IN body before its star (#1497)', () => {
+	expect(() =>
+		orm
+			.select('users')
+			.where(
+				inSubquery('id', orm.select('posts').columns(['*']).groupBy(['id'])),
+			)
+			.dump(),
+	).toThrow('GROUP BY in an IN subquery body is not supported yet (#1087).');
+	expect(() =>
+		orm
+			.select('posts')
+			.include('author', {
+				join: 'left',
+				where: inSubquery(
+					'id',
+					subquery('comments')
+						.select('*')
+						.where(eq('score', outerRef('score'))),
+				),
+			})
+			.dump(),
+	).toThrow(
+		'a correlated IN subquery body in an include where is not supported yet (#1079).',
+	);
+	expect(() =>
+		orm
+			.select('users')
+			.where(inSubquery('id', orm.select('posts').columns(['*'])))
+			.dump(),
+	).toThrow(
+		"IN subquery with a '*' field (IN subquery must project exactly one named column) is not supported.",
+	);
+});
+
 it('qualified outerRef binds nearest enclosing same-table query at depth three', () => {
 	const result = dump(
 		rawExists(
@@ -517,4 +589,200 @@ it('handler subquery aliases fit 63 bytes across siblings', () => {
 		`SELECT ${table}.* FROM ${table} WHERE ${table}.id = ANY (SELECT ${first}.id FROM ${table} AS ${first} WHERE ${first}.id = ${table}.id) AND ${table}.id = ANY (SELECT ${second}.id FROM ${table} AS ${second} WHERE ${second}.id = ${table}.id)`,
 	);
 	expect(result.params).toEqual([]);
+});
+
+const company = schema(
+	{
+		departments: { id: { type: 'integer', primaryKey: true }, title: 'text' },
+		employees: {
+			id: { type: 'integer', primaryKey: true },
+			department_id: 'integer',
+			active: 'boolean',
+		},
+	},
+	undefined,
+	{ defaultFilters: { employees: eq('active', true) } },
+);
+const companyOrm = createOrm({
+	schema: company,
+	adapter: createPgCompileOnlyAdapter({ model: company.model }),
+});
+const staff = () =>
+	subquery('employees').where(eq('department_id', outerRef('departments.id')));
+const selectedStaff = () =>
+	companyOrm
+		.select('employees')
+		.where(eq('department_id', outerRef('departments.id')));
+const STAFF =
+	'SELECT 1 FROM employees AS employees_sq WHERE employees_sq.department_id = departments.id';
+
+it.each([
+	[
+		'EXISTS',
+		companyOrm.select('departments').where(rawExists(staff())),
+		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF} AND employees_sq.active = $1)`,
+		[true],
+	],
+	[
+		'EXISTS, as an orm.select() body',
+		companyOrm.select('departments').where(rawExists(selectedStaff())),
+		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF} AND employees_sq.active = $1)`,
+		[true],
+	],
+	[
+		'rawNotExists',
+		companyOrm.select('departments').where(rawNotExists(staff())),
+		`SELECT departments.* FROM departments WHERE NOT (EXISTS (${STAFF} AND employees_sq.active = $1))`,
+		[true],
+	],
+	[
+		'rawNotExists without a condition',
+		companyOrm.select('departments').where(rawNotExists(subquery('employees'))),
+		'SELECT departments.* FROM departments WHERE NOT (EXISTS (SELECT 1 FROM employees AS employees_sq WHERE employees_sq.active = $1))',
+		[true],
+	],
+	[
+		'EXISTS with two conditions',
+		companyOrm
+			.select('departments')
+			.where(rawExists(staff().where(eq('id', 7)))),
+		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF} AND employees_sq.id = $1 AND employees_sq.active = $2)`,
+		[7, true],
+	],
+	[
+		'EXISTS over a CTE',
+		companyOrm
+			.withSchema('hr')
+			.withCte('recent')
+			.as(companyOrm.withSchema('hr').select('employees').columns(['id']))
+			.query((cte) =>
+				cte
+					.select('departments')
+					.where(rawExists(subquery('recent').where(eq('id', 7)))),
+			),
+		'WITH recent AS (SELECT employees.id FROM hr.employees WHERE employees.active = $1) SELECT departments.* FROM hr.departments WHERE EXISTS (SELECT 1 FROM recent AS recent_sq WHERE recent_sq.id = $2)',
+		[true, 7],
+	],
+	[
+		'a body that drops its default filters',
+		companyOrm.select('departments').where(
+			rawExists(
+				companyOrm
+					.withoutDefaultFilters()
+					.select('departments')
+					.where(rawExists(subquery('employees'))),
+			),
+		),
+		'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM departments AS departments_sq WHERE EXISTS (SELECT 1 FROM employees AS employees_sq))',
+		[],
+	],
+	[
+		'a CASE condition',
+		companyOrm
+			.select('departments')
+			.columns([
+				caseWhen(rawExists(staff()), literal('yes'))
+					.else(literal('no'))
+					.as('staffed'),
+			]),
+		`SELECT CASE WHEN EXISTS (${STAFF} AND employees_sq.active = $1) THEN 'yes' ELSE 'no' END AS staffed FROM departments`,
+		[true],
+	],
+	[
+		'a negated EXISTS',
+		companyOrm.select('departments').where(not(rawExists(staff()))),
+		`SELECT departments.* FROM departments WHERE NOT (EXISTS (${STAFF} AND employees_sq.active = $1))`,
+		[true],
+	],
+	[
+		'EXISTS without a condition',
+		companyOrm.select('departments').where(rawExists(subquery('employees'))),
+		'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_sq WHERE employees_sq.active = $1)',
+		[true],
+	],
+	[
+		'a query without default filters',
+		companyOrm
+			.withoutDefaultFilters()
+			.select('departments')
+			.where(rawExists(staff())),
+		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF})`,
+		[],
+	],
+	[
+		'EXISTS without a condition or a default filter',
+		companyOrm
+			.withoutDefaultFilters()
+			.select('departments')
+			.where(rawExists(subquery('employees'))),
+		'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_sq)',
+		[],
+	],
+	[
+		'an outer query that drops its default filters',
+		companyOrm
+			.select('departments')
+			.withoutDefaultFilters()
+			.where(rawExists(staff())),
+		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF})`,
+		[],
+	],
+	[
+		'an outer query that drops its default filters, unlike an orm.select() body',
+		companyOrm
+			.select('departments')
+			.withoutDefaultFilters()
+			.where(rawExists(selectedStaff())),
+		`SELECT departments.* FROM departments WHERE EXISTS (${STAFF} AND employees_sq.active = $1)`,
+		[true],
+	],
+	[
+		'a query in another schema',
+		companyOrm.withSchema('hr').select('departments').where(rawExists(staff())),
+		'SELECT departments.* FROM hr.departments WHERE EXISTS (SELECT 1 FROM hr.employees AS employees_sq WHERE employees_sq.department_id = departments.id AND employees_sq.active = $1)',
+		[true],
+	],
+	[
+		'an UPDATE, which applies no default filter',
+		companyOrm
+			.update('departments')
+			.set({ title: 'x' })
+			.where(rawExists(staff())),
+		`UPDATE departments SET title = $1 WHERE EXISTS (${STAFF})`,
+		['x'],
+	],
+	[
+		'a DELETE, which applies no default filter',
+		companyOrm.delete('departments').where(rawExists(staff())),
+		`DELETE FROM departments WHERE EXISTS (${STAFF})`,
+		[],
+	],
+] as const)(
+	'compiles a body without a projection in %s (#1734)',
+	(_, query, sql, params) => {
+		const result = query.dump();
+		expect([result.sql, result.params]).toStrictEqual([sql, params]);
+	},
+);
+
+it('still refuses a projected subquery() body of EXISTS and an unprojected one elsewhere (#1734)', () => {
+	for (const body of [
+		staff().select('id'),
+		staff().select(fn('lower', 'title')),
+		staff().count(),
+	])
+		for (const predicate of [rawExists, rawNotExists]) {
+			const query = companyOrm.select('departments').where(predicate(body));
+			expect(() => query.dump()).toThrow(
+				'An EXISTS or NOT EXISTS body cannot have an explicit projection.',
+			);
+		}
+	const unprojected =
+		'Subquery must have either select() or an aggregate function';
+	expect(() => inSubquery('id', staff())).toThrow(unprojected);
+	expect(() => eq('id', staff())).toThrow(unprojected);
+	expect(() => eq(staff(), 1)).toThrow(unprojected);
+	expect(() => rawExists(staff().select(''))).toThrow(unprojected);
+	expect(() => rawNotExists(staff().select(''))).toThrow(unprojected);
+	expect(() => staff().build()).toThrow(unprojected);
 });

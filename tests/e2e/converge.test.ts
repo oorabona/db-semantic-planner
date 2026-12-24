@@ -5,7 +5,9 @@ import {
 	comparePgDatabaseSchema as comparePhysicalDatabaseSchema,
 	createPgAdapter,
 	createPgGeneratedManagedStep,
+	createPgObservationIssuer,
 	createPgPhysicalModel,
+	createPgTransitionLessor,
 	createPgTransitionRunPersister,
 	DBSP_LEDGER_MARKER_TABLE,
 	generateDDL,
@@ -17,6 +19,7 @@ import {
 	PG_LEDGER_SHAPE_VERSION,
 	type PgApplicationStepTx,
 	readPgLedgerAddressChain,
+	readPgObservationContextFromLessor,
 	reconcilePgTransitionRun,
 	releasePgManagedAddress,
 	withPgTransitionRunLock,
@@ -24,9 +27,11 @@ import {
 import {
 	appendPgLedgerClaim,
 	comparePgDatabaseSchema,
+	comparePgDeclaredAdoptionSchema,
 	executeGeneratorPlan,
 	lockPgJournalRun,
 	migratePgInternal,
+	modelForDeclaredAdoption,
 	PgMigrateRefusalError,
 	planPgTransitionRun,
 	provePgIndexDefinition,
@@ -48,6 +53,7 @@ import {
 } from '@dbsp/core/internal';
 import type {
 	EnumIR,
+	JsonValue,
 	LedgerAddress,
 	ModelIR,
 	PhysicalOperation,
@@ -2292,6 +2298,733 @@ describe('PostgreSQL schema migration', () => {
 				}
 			}
 		});
+
+		/**
+		 * Runs `work` on a one-connection pool with its own values for the four
+		 * settings, none of them the server's default. The trigger reports the
+		 * value it finds, then changes the session at every matching command,
+		 * scratch tables included.
+		 */
+		async function withSettingTrigger<T>(
+			input: {
+				readonly tags: readonly string[];
+				readonly setting: string;
+				readonly value: string;
+				/** Only a statement matching this regular expression counts. */
+				readonly statement?: string;
+			},
+			work: (session: {
+				readonly pool: pg.Pool;
+				readonly triggerSql: readonly [string, string];
+				/** `<tag> <object identity> under <value found>`, in firing order. */
+				readonly fired: readonly string[];
+				readonly storedExpressions: () => Promise<readonly unknown[]>;
+			}) => Promise<T>,
+		): Promise<T> {
+			const event = `${schema}_setting_event`;
+			const handler = `public."${schema}_change_setting"`;
+			const fired: string[] = [];
+			const pool = new pg.Pool({
+				connectionString: removalUrl,
+				max: 1,
+				options: `-c TimeZone=Asia/Tokyo -c DateStyle=ISO,DMY -c IntervalStyle=sql_standard -c search_path=${schema}_configured,public`,
+			});
+			pool.on('connect', (client) => {
+				client.on('notice', ({ message }) => {
+					if (message?.startsWith('setting ')) fired.push(message.slice(8));
+				});
+			});
+			try {
+				return await work({
+					pool,
+					fired,
+					triggerSql: [
+						`
+							CREATE FUNCTION ${handler}() RETURNS event_trigger
+							LANGUAGE plpgsql AS $$ BEGIN
+								IF current_query() !~ '${input.statement ?? ''}' THEN RETURN; END IF;
+								RAISE NOTICE 'setting % % under %', TG_TAG,
+									(SELECT min(command.object_identity) FROM pg_event_trigger_ddl_commands() command WHERE TG_TAG LIKE '% ' || upper(command.object_type)),
+									current_setting('${input.setting}');
+								PERFORM set_config('${input.setting}', '${input.value}', false),
+									set_config('application_name', 'set_by_trigger', false);
+							END $$`,
+						`CREATE EVENT TRIGGER "${event}" ON ddl_command_end
+							WHEN TAG IN (${input.tags.map((tag) => `'${tag}'`).join(', ')})
+							EXECUTE FUNCTION ${handler}()`,
+					],
+					storedExpressions: async () =>
+						(
+							await pool.query(
+								`SELECT relation.relname AS "table",
+								        (SELECT string_agg(attribute.attname || ' = ' || pg_get_expr(stored.adbin, stored.adrelid), '; ' ORDER BY attribute.attnum)
+								           FROM pg_attrdef stored
+								           JOIN pg_attribute attribute ON attribute.attrelid = stored.adrelid AND attribute.attnum = stored.adnum
+								          WHERE stored.adrelid = relation.oid) AS defaults,
+								        (SELECT string_agg(pg_get_expr(item.conbin, item.conrelid), '; ')
+								           FROM pg_constraint item WHERE item.conrelid = relation.oid AND item.contype = 'c') AS checks,
+								        (SELECT string_agg(pg_get_expr(item.indpred, item.indrelid), '; ')
+								           FROM pg_index item WHERE item.indrelid = relation.oid AND item.indpred IS NOT NULL) AS predicates
+								   FROM pg_class relation
+								  WHERE relation.relnamespace = $1::regnamespace AND relation.relkind = 'r' AND relation.relname LIKE 'setting_%'
+								  ORDER BY 1`,
+								[schema],
+							)
+						).rows,
+				});
+			} finally {
+				try {
+					await removalPool.query(`
+						DROP EVENT TRIGGER IF EXISTS "${event}";
+						DROP FUNCTION IF EXISTS ${handler}();`);
+				} finally {
+					await pool.end();
+				}
+			}
+		}
+
+		const settingCases = [
+			{
+				setting: 'TimeZone',
+				value: 'Pacific/Honolulu',
+				column: { type: 'timestamp' },
+				authored: "TIMESTAMPTZ '2026-03-01 02:00:00'",
+				literal: '2026-03-01 02:00:00',
+				stored: "'2026-03-01 02:00:00+09'::timestamp with time zone",
+			},
+			{
+				setting: 'DateStyle',
+				value: 'SQL, MDY',
+				column: { type: 'date' },
+				authored: "DATE '02/03/2026'",
+				literal: '02/03/2026',
+				stored: "'2026-03-02'::date",
+			},
+			{
+				setting: 'IntervalStyle',
+				value: 'postgres',
+				column: { type: 'string', originalDbType: 'interval' },
+				authored: "INTERVAL '-1 day 02:00:00'",
+				literal: '-1 day 02:00:00',
+				stored: "'-1 2:00:00'::interval",
+			},
+			{
+				setting: 'search_path',
+				value: 'public',
+				column: { type: 'integer' },
+				authored: 'setting_pick()',
+				stored: 'setting_pick()',
+			},
+		] as readonly {
+			readonly setting: string;
+			readonly value: string;
+			readonly column: Pick<
+				TableIR['columns'][number],
+				'type' | 'originalDbType'
+			>;
+			readonly authored: string;
+			/** `migratePg` adds a column to a managed table with a literal default only. */
+			readonly literal?: string;
+			readonly stored: string;
+		}[];
+
+		it.each(
+			settingCases.flatMap((row) => [
+				// Installed by a step, the trigger spares the comparison's own scratch tables.
+				{ ...row, installed: 'after the comparison (#1612)' as const },
+				{ ...row, installed: 'before the call (#1745)' as const },
+			]),
+		)(
+			'creates defaults, checks and partial indexes under the configured $setting when a trigger changes it at every statement, installed $installed',
+			async ({ setting, value, column, authored, stored, installed }) => {
+				const configured = `"${schema}_configured"`;
+				const names = ['a', 'b'].map(
+					(suffix) => `setting_${suffix}_${setting.toLowerCase()}`,
+				);
+				await removalPool.query(`
+				CREATE SCHEMA ${configured};
+				CREATE FUNCTION ${configured}.setting_pick() RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT 1';
+				CREATE FUNCTION public.setting_pick() RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT 2';`);
+				try {
+					await withSettingTrigger(
+						{
+							tags: ['CREATE TABLE', 'CREATE INDEX', 'ALTER TABLE'],
+							setting,
+							value,
+						},
+						async ({ pool, triggerSql, fired, storedExpressions }) => {
+							const early = installed === 'before the call (#1745)';
+							if (early) for (const sql of triggerSql) await pool.query(sql);
+							const declared = physical(
+								names.map((name) => ({
+									...table(name, false),
+									columns: [
+										{ name: 'id', type: 'integer', nullable: false },
+										{
+											name: 'chosen',
+											...column,
+											nullable: true,
+											default: { sql: authored },
+										},
+									],
+									checkConstraints: [
+										{
+											name: `${name}_check`,
+											expression: `chosen <> ${authored}`,
+										},
+									],
+									indexes: [
+										{
+											name: `${name}_partial`,
+											columns: ['id'],
+											unique: false,
+											where: `chosen <> ${authored}`,
+										},
+									],
+								})),
+							);
+							await expect(
+								migratePg(pool, {
+									physical: declared,
+									...(early
+										? {}
+										: {
+												steps: [
+													beforeDdl(
+														`setting-trigger-${setting}`,
+														...triggerSql,
+													),
+												],
+											}),
+								}),
+							).resolves.toMatchObject({ kind: 'applied' });
+							const expression = `(chosen <> ${stored})`;
+							expect(await storedExpressions()).toStrictEqual(
+								names.map((name) => ({
+									table: name,
+									defaults: `chosen = ${stored}`,
+									checks: expression,
+									predicates: expression,
+								})),
+							);
+							await expect(
+								migratePg(pool, { physical: declared }),
+							).resolves.toMatchObject({ kind: 'no-drift' });
+							expect(
+								new Set(
+									fired
+										.filter((line) => line.includes('pg_temp'))
+										.map((line) => line.split(' pg_temp')[0]),
+								),
+							).toStrictEqual(
+								new Set(['CREATE TABLE', 'CREATE INDEX', 'ALTER TABLE']),
+							);
+						},
+					);
+				} finally {
+					await removalPool.query(`
+					DROP TABLE IF EXISTS ${names.map((name) => `"${schema}"."${name}"`).join(', ')};
+					DROP FUNCTION public.setting_pick();
+					DROP SCHEMA ${configured} CASCADE;`);
+				}
+			},
+		);
+
+		it('proves existing indexes and expressions under the configured time zone when a trigger changes it on scratch tables (#1745)', async () => {
+			const authored = "TIMESTAMPTZ '2026-03-01 02:00:00'";
+			const stored = "'2026-03-01 02:00:00+09'::timestamp with time zone";
+			const name = 'setting_adopted';
+			try {
+				await withSettingTrigger(
+					{
+						tags: ['CREATE TABLE', 'CREATE INDEX', 'ALTER TABLE'],
+						setting: 'TimeZone',
+						value: 'Pacific/Honolulu',
+					},
+					async ({ pool, triggerSql }) => {
+						await pool.query(`
+							CREATE TABLE "${schema}"."${name}" (
+								"id" integer NOT NULL PRIMARY KEY,
+								"at" timestamptz DEFAULT ${authored},
+								CONSTRAINT "${name}_check" CHECK (at >= ${authored})
+							);
+							CREATE INDEX "${name}_partial" ON "${schema}"."${name}" ("id") WHERE at >= ${authored};`);
+						for (const sql of triggerSql) await pool.query(sql);
+						const issuer = createPgObservationIssuer();
+						const context = await readPgObservationContextFromLessor(
+							createPgTransitionLessor(pool),
+							schema,
+						);
+						const observe = async (detail: Record<string, JsonValue>) => {
+							const client = await pool.connect();
+							try {
+								return await issuer.execute(
+									{
+										kind: 'postgresql.expression.deparse',
+										scope: [],
+										detail: { schema, table: name, ...detail },
+									},
+									client as unknown as Parameters<typeof issuer.execute>[1],
+									context,
+								);
+							} finally {
+								client.release();
+							}
+						};
+						expect(
+							await observe({
+								surface: 'column-default',
+								category: 'scalar',
+								column: 'at',
+								left: { kind: 'portable', ast: '2026-03-01 02:00:00' },
+								right: { sql: stored },
+							}),
+						).toMatchObject({
+							result: { value: { desiredCanonical: stored } },
+						});
+						expect(
+							await observe({
+								surface: 'table-check',
+								category: 'predicate',
+								constraint: `${name}_check`,
+								expression: `at >= ${authored}`,
+							}),
+						).toMatchObject({
+							result: {
+								value: {
+									desiredCanonical: `CHECK ((at >= ${stored}))`,
+								},
+							},
+						});
+						expect(
+							await observe({
+								surface: 'index-predicate',
+								category: 'predicate',
+								index: `${name}_partial`,
+								expression: `at >= ${authored}`,
+							}),
+						).toMatchObject({
+							result: { value: { desiredCanonical: `(at >= ${stored})` } },
+						});
+						await expect(
+							migratePg(
+								pool,
+								{
+									physical: physical([
+										{
+											...table(name, false),
+											columns: [
+												{ name: 'id', type: 'integer', nullable: false },
+												{
+													name: 'at',
+													type: 'timestamp',
+													nullable: true,
+													default: { sql: authored },
+												},
+											],
+											checkConstraints: [
+												{
+													name: `${name}_check`,
+													expression: `at >= ${authored}`,
+												},
+											],
+											indexes: [
+												{
+													name: `${name}_partial`,
+													columns: ['id'],
+													unique: false,
+													where: `at >= ${authored}`,
+												},
+											],
+										},
+									]),
+								},
+								{ initialize: 'adopt-existing' },
+							),
+						).resolves.toMatchObject({
+							applied: ['adopt_table', 'adopt_index'],
+						});
+					},
+				);
+			} finally {
+				await removalPool.query(`DROP TABLE IF EXISTS "${schema}"."${name}"`);
+			}
+		});
+
+		it('puts the configured time zone back before each generated statement and for its transaction only (#1612)', async () => {
+			const session: unknown[] = [];
+			try {
+				await withSettingTrigger(
+					{
+						tags: ['CREATE TABLE', 'CREATE INDEX'],
+						setting: 'TimeZone',
+						value: 'Pacific/Honolulu',
+					},
+					async ({ pool, triggerSql, fired, storedExpressions }) => {
+						for (const sql of triggerSql) await pool.query(sql);
+						await expect(
+							migratePg(pool, {
+								physical: physical([
+									{
+										...table('setting_parent', false),
+										columns: [
+											{ name: 'id', type: 'integer', nullable: false },
+											{
+												name: 'at',
+												type: 'timestamp',
+												nullable: true,
+												default: { sql: "TIMESTAMPTZ '2026-03-01 02:00:00'" },
+											},
+										],
+										primaryKey: ['id'],
+									},
+									{
+										...table('setting_child', false),
+										columns: [
+											{ name: 'id', type: 'integer', nullable: false },
+											{ name: 'parent_id', type: 'integer', nullable: true },
+										],
+										foreignKeys: [
+											{
+												columns: ['parent_id'],
+												references: {
+													table: 'setting_parent',
+													columns: ['id'],
+												},
+											},
+										],
+									},
+								]),
+								steps: [
+									beforeDdl(
+										'setting-before',
+										`CREATE TABLE "${schema}".created_by_step (x integer)`,
+									),
+									{
+										kind: 'once',
+										id: 'setting-after',
+										digest: 'v1',
+										phase: 'after-generated-ddl',
+										apply: async (tx) => {
+											session.push(
+												...(
+													await tx.query(
+														`SELECT current_setting('TimeZone') AS timezone, current_setting('application_name') AS application`,
+													)
+												).rows,
+											);
+										},
+									},
+								],
+							}),
+						).resolves.toMatchObject({ kind: 'applied' });
+						expect(
+							fired.filter((line) => /setting_(parent|child)/.test(line)),
+						).toStrictEqual([
+							`CREATE TABLE ${schema}.setting_parent under Asia/Tokyo`,
+							`CREATE TABLE ${schema}.setting_child under Asia/Tokyo`,
+							`CREATE INDEX ${schema}.idx_setting_child_parent_id under Asia/Tokyo`,
+						]);
+						expect(session).toStrictEqual([
+							{ timezone: 'Pacific/Honolulu', application: 'set_by_trigger' },
+						]);
+						expect(await storedExpressions()).toStrictEqual([
+							{
+								table: 'setting_child',
+								defaults: null,
+								checks: null,
+								predicates: null,
+							},
+							{
+								table: 'setting_parent',
+								defaults:
+									"at = '2026-03-01 02:00:00+09'::timestamp with time zone",
+								checks: null,
+								predicates: null,
+							},
+						]);
+					},
+				);
+			} finally {
+				await removalPool.query(
+					`DROP TABLE IF EXISTS "${schema}".setting_child, "${schema}".setting_parent, "${schema}".created_by_step`,
+				);
+			}
+		});
+
+		it.each(settingCases)(
+			'adds columns and a partial index to a managed table under the configured $setting when a trigger changes it at every statement (#1612)',
+			async ({ setting, value, column, authored, literal, stored }) => {
+				const configured = `"${schema}_configured"`;
+				const initial: TableIR = {
+					...table('setting_added', false),
+					columns: [{ name: 'id', type: 'integer', nullable: false }],
+				};
+				const desired: TableIR = {
+					...initial,
+					columns: [
+						...initial.columns,
+						{ name: 'a_count', type: 'integer', nullable: false, default: 0 },
+						{
+							name: 'chosen',
+							...column,
+							...(literal === undefined
+								? { nullable: true }
+								: { nullable: false, default: literal }),
+						},
+					],
+					indexes: [
+						{
+							name: 'setting_added_partial',
+							columns: ['id'],
+							unique: false,
+							where: `chosen <> ${authored}`,
+						},
+					],
+				};
+				await removalPool.query(`
+				CREATE SCHEMA ${configured};
+				CREATE FUNCTION ${configured}.setting_pick() RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT 1';
+				CREATE FUNCTION public.setting_pick() RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT 2';`);
+				try {
+					await withSettingTrigger(
+						{ tags: ['ALTER TABLE', 'CREATE INDEX'], setting, value },
+						async ({ pool, triggerSql, fired, storedExpressions }) => {
+							await migratePg(pool, { physical: physical([initial]) });
+							const { found } = (
+								await pool.query(
+									`SELECT current_setting('${setting}') AS found`,
+								)
+							).rows[0];
+							for (const sql of triggerSql) await pool.query(sql);
+							await expect(
+								migratePg(pool, {
+									physical: physical([desired]),
+									existingTableIndexes: 'build-in-transaction',
+								}),
+							).resolves.toStrictEqual({
+								kind: 'applied',
+								applied: ['add_column', 'add_column', 'create_index'],
+							});
+							expect(await storedExpressions()).toStrictEqual([
+								{
+									table: 'setting_added',
+									defaults:
+										literal === undefined
+											? 'a_count = 0'
+											: `a_count = 0; chosen = ${stored}`,
+									checks: null,
+									predicates: `(chosen <> ${stored})`,
+								},
+							]);
+							expect(
+								fired.filter((line) =>
+									line.includes(` ${schema}.setting_added`),
+								),
+							).toStrictEqual([
+								`ALTER TABLE ${schema}.setting_added under ${found}`,
+								`ALTER TABLE ${schema}.setting_added under ${found}`,
+								`CREATE INDEX ${schema}.setting_added_partial under ${found}`,
+							]);
+						},
+					);
+				} finally {
+					await removalPool.query(`
+					DROP TABLE IF EXISTS "${schema}".setting_added;
+					DROP FUNCTION public.setting_pick();
+					DROP SCHEMA ${configured} CASCADE;`);
+				}
+			},
+		);
+
+		it.each([
+			{ statement: 'ALTER TABLE .* DROP COLUMN "other"', kind: 'drop_column' },
+			{ statement: 'ALTER TABLE .* ADD COLUMN "another"', kind: 'add_column' },
+			{
+				statement: 'ALTER TABLE .* "other" TYPE ',
+				kind: 'alter_column_type',
+			},
+			{
+				statement: 'ALTER TABLE .* "other" SET NOT NULL',
+				kind: 'alter_column_nullable',
+			},
+			{
+				statement: 'ALTER TABLE .* "other" DROP NOT NULL',
+				kind: 'alter_column_nullable',
+			},
+			{ statement: 'CREATE TYPE .*"setting_enum"', kind: 'create_enum' },
+			{
+				statement: 'CREATE SEQUENCE .*"setting_sequence"',
+				kind: 'create_sequence',
+			},
+		])(
+			'compares expressions under the configured time zone when only $statement on scratch objects fires the trigger (#1745)',
+			async ({ statement, kind }) => {
+				const authored = "TIMESTAMPTZ '2026-03-01 02:00:00'";
+				const name = 'setting_shaped';
+				const other = {
+					name: 'other',
+					type: 'integer',
+					nullable: true,
+				} as const;
+				const reshaped: TableIR['columns'] =
+					kind === 'drop_column'
+						? []
+						: [
+								{
+									...other,
+									...(kind === 'alter_column_type' ? { type: 'bigint' } : {}),
+									nullable: !statement.includes('SET NOT NULL'),
+								},
+								...(kind === 'add_column'
+									? [{ ...other, name: 'another' }]
+									: []),
+							];
+				const tag = statement.split(' ').slice(0, 2).join(' ');
+				try {
+					await withSettingTrigger(
+						{
+							tags: [tag],
+							setting: 'TimeZone',
+							value: 'Pacific/Honolulu',
+							statement,
+						},
+						async ({ pool, triggerSql, fired }) => {
+							await pool.query(`
+								CREATE TABLE "${schema}"."${name}" (
+									"id" integer NOT NULL PRIMARY KEY,
+									"at" timestamptz DEFAULT ${authored},
+									"other" integer ${statement.includes('DROP NOT NULL') ? 'NOT NULL' : ''},
+									CONSTRAINT "${name}_check" CHECK (at >= ${authored})
+								);
+								CREATE INDEX "${name}_partial" ON "${schema}"."${name}" ("id") WHERE at >= ${authored};`);
+							for (const sql of triggerSql) await pool.query(sql);
+							const diff = await comparePhysicalDatabaseSchema(
+								createPgAdapter(pool),
+								createPgPhysicalModel({
+									mode: 'physical',
+									schema,
+									model: model(
+										[
+											{
+												...table(name, false),
+												columns: [
+													{ name: 'id', type: 'integer', nullable: false },
+													{
+														name: 'at',
+														type: 'timestamp',
+														originalDbType: 'timestamptz',
+														nullable: true,
+														default: { sql: authored },
+													},
+													...reshaped,
+												],
+												checkConstraints: [
+													{
+														name: `${name}_check`,
+														expression: `at >= ${authored}`,
+													},
+												],
+												indexes: [
+													{
+														name: `${name}_partial`,
+														columns: ['id'],
+														unique: false,
+														where: `at >= ${authored}`,
+													},
+												],
+											},
+										],
+										kind === 'create_sequence'
+											? [{ name: 'setting_sequence' }]
+											: [],
+										kind === 'create_enum'
+											? [{ name: 'setting_enum', values: ['a'] }]
+											: [],
+									),
+								}),
+							);
+							expect(
+								diff.changes
+									.filter(
+										(change) =>
+											change.table === name ||
+											/setting_(enum|sequence)/.test(JSON.stringify(change)),
+									)
+									.map((change) => change.kind),
+							).toStrictEqual([kind]);
+							expect(
+								new Set(fired.map((line) => line.split(' under ')[1])),
+							).toStrictEqual(new Set(['Asia/Tokyo']));
+						},
+					);
+				} finally {
+					await removalPool.query(`DROP TABLE IF EXISTS "${schema}"."${name}"`);
+				}
+			},
+		);
+
+		it.each(['CREATE TABLE', 'ALTER TABLE'])(
+			'reports an owned CHECK healthy under the configured time zone when a trigger changes it at %s on the scratch table (#1745)',
+			async (tag) => {
+				const authored = "TIMESTAMPTZ '2026-03-01 02:00:00'";
+				const name = 'setting_owned';
+				const checkName = `${name}_check`;
+				const observed: unknown[] = [];
+				const repair = vi.fn(async () => {});
+				try {
+					await withSettingTrigger(
+						{
+							tags: [tag],
+							setting: 'TimeZone',
+							value: 'Pacific/Honolulu',
+						},
+						async ({ pool, triggerSql, fired }) => {
+							const desired = physical([
+								{
+									...table(name, false),
+									columns: [
+										{ name: 'id', type: 'integer', nullable: false },
+										{ name: 'at', type: 'timestamp', nullable: true },
+									],
+									checkConstraints: [
+										{ name: checkName, expression: `at >= ${authored}` },
+									],
+								},
+							]);
+							await migratePg(pool, { physical: desired });
+							for (const sql of triggerSql) await pool.query(sql);
+							await migratePg(pool, {
+								physical: desired,
+								steps: [
+									{
+										kind: 'assert',
+										id: 'setting-owned',
+										digest: 'v1',
+										phase: 'after-generated-ddl',
+										owns: { checks: [{ table: name, name: checkName }] },
+										inspect: async (_tx, owned = emptyOwnedCheckInspection) => {
+											observed.push(owned.checks[0]?.state);
+											return owned.checks[0]?.state === 'healthy'
+												? 'healthy'
+												: 'unhealthy';
+										},
+										apply: repair,
+									},
+								],
+							});
+							expect(new Set(observed)).toStrictEqual(new Set(['healthy']));
+							expect(repair).not.toHaveBeenCalled();
+							expect(
+								fired.some((line) => line.includes('dbsp_owned_check_')),
+							).toBe(true);
+						},
+					);
+				} finally {
+					await removalPool.query(`DROP TABLE IF EXISTS "${schema}"."${name}"`);
+				}
+			},
+		);
 
 		it.each([
 			['migration comparison (#1609)', false],
@@ -7147,6 +7880,240 @@ describe('PostgreSQL schema migration', () => {
 				applied: [],
 			},
 		);
+	});
+
+	it('reads the catalogue once for all pre-claim adoption checks and twice more per table', async () => {
+		const pool = await getTestPool();
+		const names = ['read_once_a', 'read_once_b', 'read_once_c'];
+		for (const name of names)
+			await pool.query(
+				`CREATE TABLE "${schema}"."${name}" ("id" integer PRIMARY KEY, "nickname" varchar)`,
+			);
+		const original = pg.Client.prototype.query;
+		const inventoryReads: { text: string; values: unknown[] }[] = [];
+		const query = vi
+			.spyOn(pg.Client.prototype, 'query')
+			.mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+				const text =
+					typeof args[0] === 'string'
+						? args[0]
+						: (args[0] as { text?: string } | undefined)?.text;
+				if (text?.includes('partition_lookup_columns') === true)
+					inventoryReads.push({
+						text,
+						values: (args[1] as unknown[] | undefined) ?? [],
+					});
+				return Reflect.apply(original, this, args);
+			} as typeof original);
+		try {
+			await expect(
+				migratePgInternal(
+					pool,
+					model(names.map((name) => ({ ...table(name), adopt: true }))),
+					{ schema },
+				),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_table', 'adopt_table', 'adopt_table'],
+			});
+		} finally {
+			query.mockRestore();
+		}
+		// One to plan, one before the first claim, then two for each table.
+		expect(inventoryReads).toHaveLength(8);
+
+		// Whether an index backs a constraint is decided from one constraint scan.
+		const explained = await pool.query(
+			`EXPLAIN (ANALYZE, FORMAT JSON) ${inventoryReads[0]!.text}`,
+			inventoryReads[0]!.values,
+		);
+		type PlanNode = {
+			readonly 'Relation Name'?: string;
+			readonly Alias?: string;
+			readonly 'Actual Loops': number;
+			readonly Plans?: readonly PlanNode[];
+		};
+		const constraintScans: number[] = [];
+		const visit = (node: PlanNode): void => {
+			if (
+				node['Relation Name'] === 'pg_constraint' &&
+				/^k(_\d+)?$/.test(node.Alias ?? '')
+			)
+				constraintScans.push(node['Actual Loops']);
+			for (const child of node.Plans ?? []) visit(child);
+		};
+		visit(explained.rows[0]['QUERY PLAN'][0].Plan);
+		expect(constraintScans).toEqual([1]);
+	});
+
+	it.each([
+		[
+			'table',
+			'late_drift_b',
+			(target: string) =>
+				`ALTER TABLE "${target}"."late_drift_b" ADD COLUMN "extra" integer`,
+		],
+		[
+			'sequence',
+			'late_drift_sequence',
+			(target: string) =>
+				`ALTER SEQUENCE "${target}"."late_drift_sequence" INCREMENT BY 7`,
+		],
+	] as const)(
+		'adopts nothing when a later %s changes after planning',
+		async (_kind, changed, change) => {
+			const target = `converge_late_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+			const pool = await getTestPool();
+			await createSchema(target);
+			const original = pg.Client.prototype.query;
+			let executionStarts = 0;
+			let query: { mockRestore(): void } | undefined;
+			try {
+				for (const name of ['late_drift_a', 'late_drift_b'])
+					await pool.query(
+						`CREATE TABLE "${target}"."${name}" ("id" integer PRIMARY KEY, "nickname" varchar)`,
+					);
+				await pool.query(`CREATE SEQUENCE "${target}"."late_drift_sequence"`);
+				query = vi
+					.spyOn(pg.Client.prototype, 'query')
+					.mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+						// Planning reads the database name once; the second read starts execution.
+						if (
+							args[0] === 'SELECT current_database() AS database_id' &&
+							++executionStarts === 2
+						)
+							return pool
+								.query(change(target))
+								.then(() => Reflect.apply(original, this, args));
+						return Reflect.apply(original, this, args);
+					} as typeof original);
+				await expect(
+					migratePg(
+						pool,
+						{
+							physical: createPgPhysicalModel({
+								mode: 'logical',
+								model: model(
+									[table('late_drift_a'), table('late_drift_b')],
+									[{ name: 'late_drift_sequence' }],
+								),
+								schema: target,
+							}),
+						},
+						{ initialize: 'adopt-existing' },
+					),
+				).rejects.toMatchObject({
+					refusal: 'adoption-refused',
+					message: expect.stringContaining(changed),
+				});
+				expect(executionStarts).toBe(2);
+				query.mockRestore();
+				query = undefined;
+				await expect(
+					pool.query(
+						`SELECT count(*)::int AS count FROM "${target}"."dbsp_ledger_event" WHERE event_kind IN ('adopt-intent', 'adopt')`,
+					),
+				).resolves.toMatchObject({ rows: [{ count: 0 }] });
+			} finally {
+				query?.mockRestore();
+				await dropSchema(target);
+			}
+		},
+	);
+
+	it('finds the same adoption differences from a shared catalogue read', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${schema}"."shared_parent" (
+				"id" integer PRIMARY KEY, "nickname" varchar DEFAULT 'none',
+				CONSTRAINT "shared_parent_id_check" CHECK ("id" > 0)
+			);
+			CREATE TABLE "${schema}"."shared_child" (
+				"id" integer PRIMARY KEY,
+				"parent_id" integer NOT NULL REFERENCES "${schema}"."shared_parent"("id")
+			);
+			CREATE INDEX "shared_child_parent_partial"
+				ON "${schema}"."shared_child" ("parent_id") WHERE "parent_id" > 0;
+			CREATE TABLE "${schema}"."shared_drift" ("id" integer PRIMARY KEY)`);
+		const tables: readonly TableIR[] = [
+			{
+				...table('shared_parent'),
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{
+						name: 'nickname',
+						type: 'string',
+						nullable: true,
+						default: 'none',
+					},
+				],
+				checkConstraints: [
+					{ name: 'shared_parent_id_check', expression: '"id" > 0' },
+				],
+			},
+			{
+				...table('shared_child', false),
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{ name: 'parent_id', type: 'integer', nullable: false },
+				],
+				foreignKeys: [
+					{
+						columns: ['parent_id'],
+						references: { table: 'shared_parent', columns: ['id'] },
+					},
+				],
+				indexes: [
+					{
+						name: 'shared_child_parent_partial',
+						columns: ['parent_id'],
+						where: '"parent_id" > 0',
+					},
+				],
+			},
+			table('shared_drift'),
+		];
+		const client = await pool.connect();
+		try {
+			const compare = async (
+				declared: TableIR,
+				catalogRead?: Parameters<
+					typeof comparePgDeclaredAdoptionSchema
+				>[0]['catalogRead'],
+			) =>
+				(
+					await comparePgDeclaredAdoptionSchema({
+						executor: client,
+						model: modelForDeclaredAdoption(declared),
+						schema,
+						dbCasing: 'preserve',
+						...(catalogRead === undefined ? {} : { catalogRead }),
+					})
+				).changes;
+			const separate = new Map<string, unknown>();
+			for (const declared of tables)
+				separate.set(declared.name, await compare(declared));
+			expect(separate.get('shared_parent')).toEqual([]);
+			expect(separate.get('shared_child')).toEqual([]);
+			expect(separate.get('shared_drift')).toMatchObject([
+				{
+					kind: 'add_column',
+					table: 'shared_drift',
+					column: 'nickname',
+					destructive: false,
+				},
+			]);
+			for (const order of [tables, [...tables].reverse()]) {
+				const catalogRead = {};
+				// Twice, so a comparison that altered the shared read would show.
+				for (const declared of [...order, ...order])
+					expect(await compare(declared, catalogRead), declared.name).toEqual(
+						separate.get(declared.name),
+					);
+			}
+		} finally {
+			client.release();
+		}
 	});
 
 	it('refuses a dropped and recreated managed declared adoption during planning', async () => {
@@ -18503,5 +19470,629 @@ describe('PostgreSQL schema migration', () => {
 				}),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
+
+		describe('declared multi-column UNIQUE constraints (#1763)', () => {
+			const pair = {
+				name: 'employees_pair',
+				columns: ['area', 'code'],
+			} as const;
+			const employees = (
+				uniqueConstraints: TableIR['uniqueConstraints'],
+				extra: Partial<TableIR> = {},
+			): TableIR => ({
+				name: 'employees',
+				columns: [
+					intColumn('area'),
+					intColumn('code'),
+					intColumn('note', true),
+				],
+				primaryKey: ['area', 'code'],
+				foreignKeys: [],
+				indexes: [],
+				...(uniqueConstraints ? { uniqueConstraints } : {}),
+				...extra,
+			});
+			/** A table whose foreign key needs the unique key (code, area). */
+			const badges: TableIR = {
+				name: 'badges',
+				columns: [
+					intColumn('id'),
+					intColumn('code', true),
+					intColumn('badge_area', true),
+				],
+				primaryKey: 'id',
+				foreignKeys: [
+					{
+						columns: ['code', 'badge_area'],
+						references: { table: 'staff', columns: ['code', 'area'] },
+					},
+				],
+				indexes: [{ name: 'badges_code', columns: ['code', 'badge_area'] }],
+			};
+			const staff = (
+				uniqueConstraints: TableIR['uniqueConstraints'],
+			): TableIR => ({
+				name: 'staff',
+				columns: [intColumn('id'), intColumn('area'), intColumn('code')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+				...(uniqueConstraints ? { uniqueConstraints } : {}),
+			});
+			const staffKey = { name: 'staff_key', columns: ['code', 'area'] };
+
+			const migrate = async (
+				desired: ModelIR,
+				{ schema: target, ...options }: MigratePgOptions & { schema: string },
+			) =>
+				migratePg(
+					await getTestPool(),
+					{
+						physical: createPgPhysicalModel({
+							mode: 'logical',
+							model: desired,
+							schema: target,
+						}),
+					},
+					options,
+				);
+			async function created(tables: readonly TableIR[]) {
+				const target = await indexSchema();
+				await expect(
+					migrate(model(tables), { schema: target, initialize: 'pristine' }),
+				).resolves.toMatchObject({ kind: 'applied' });
+				return target;
+			}
+
+			async function badgeKeys(target: string) {
+				const pool = await getTestPool();
+				return (
+					await pool.query<{ name: string; definition: string }>(
+						`SELECT conname AS name, replace(pg_get_constraintdef(oid), $1 || '.', '') AS definition FROM pg_constraint
+						  WHERE conrelid = ($1 || '.badges')::regclass AND contype = 'f'`,
+						[target],
+					)
+				).rows.map(({ name, definition }) => `${name} | ${definition}`);
+			}
+			const BADGE_KEY =
+				'fk_badges_code_badge_area | FOREIGN KEY (code, badge_area) REFERENCES staff(code, area)';
+
+			async function uniques(target: string) {
+				const pool = await getTestPool();
+				return (
+					await pool.query<{ name: string; definition: string }>(
+						`SELECT conname AS name, pg_get_constraintdef(oid) AS definition FROM pg_constraint
+						  WHERE connamespace = $1::regnamespace AND contype = 'u' AND conrelid::regclass::text NOT LIKE '%dbsp\\_%'
+						  ORDER BY conname`,
+						[target],
+					)
+				).rows.map(({ name, definition }) => `${name} | ${definition}`);
+			}
+
+			it('creates them with their table, one of them on the primary-key columns', async () => {
+				const tables = [
+					employees([
+						pair,
+						{
+							name: 'Employees "note"',
+							columns: ['note', 'area'],
+							include: ['code'],
+							nullsNotDistinct: true,
+							initiallyDeferred: true,
+						},
+					]),
+				];
+				const target = await created(tables);
+				expect(await uniques(target)).toEqual([
+					'Employees "note" | UNIQUE NULLS NOT DISTINCT (note, area) INCLUDE (code) DEFERRABLE INITIALLY DEFERRED',
+					'employees_pair | UNIQUE (area, code)',
+				]);
+				await expect(
+					projectsManaged(target, 'constraint', 'employees_pair', 'employees'),
+				).resolves.toBe(true);
+				await expect(
+					migrate(model(tables), {
+						schema: target,
+						mode: 'check',
+					}),
+				).resolves.toEqual({ kind: 'no-drift' });
+				// The same database under a schema that declares neither.
+				await expect(
+					migrate(model([employees(undefined)]), {
+						schema: target,
+						mode: 'check',
+					}),
+				).resolves.toEqual({ kind: 'no-drift' });
+			});
+
+			it('refuses to add or change one on an existing table', async () => {
+				const target = await created([employees(undefined)]);
+				const pool = await getTestPool();
+				await expect(
+					migrate(model([employees([pair])]), {
+						schema: target,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: 'converge refuses change add_unique_constraint',
+				});
+				expect(await uniques(target)).toEqual([]);
+				await pool.query(
+					`ALTER TABLE "${target}".employees ADD CONSTRAINT employees_pair UNIQUE (code, area)`,
+				);
+				const refused = await refusalOf(
+					migrate(model([employees([pair])]), {
+						schema: target,
+					}),
+				);
+				expect(refused.refusal).toBe('unsupported-change');
+				expect(refused.detail).toContain(
+					'UNIQUE constraint "employees_pair" on "employees" is declared as UNIQUE ("area", "code"); the database has that name on UNIQUE ("code", "area")',
+				);
+				expect(await uniques(target)).toEqual([
+					'employees_pair | UNIQUE (code, area)',
+				]);
+			});
+
+			it('refuses to adopt a table that lacks one', async () => {
+				const target = await created([staff(undefined)]);
+				const pool = await getTestPool();
+				await pool.query(
+					`CREATE TABLE "${target}".employees (area integer NOT NULL, code integer NOT NULL, note integer, CONSTRAINT pk_employees PRIMARY KEY (area, code))`,
+				);
+				const refused = await refusalOf(
+					migrate(
+						model([staff(undefined), employees([pair], { adopt: true })]),
+						{ schema: target },
+					),
+				);
+				expect(refused).toMatchObject({
+					refusal: 'adoption-refused',
+					changes: [{ kind: 'add_unique_constraint', table: 'employees' }],
+				});
+				await expect(
+					projectsManaged(target, 'table', 'employees'),
+				).resolves.toBe(false);
+				expect(await uniques(target)).toEqual([]);
+				await expect(
+					migrate(
+						model([staff(undefined), employees(undefined, { adopt: true })]),
+						{ schema: target },
+					),
+				).resolves.toMatchObject({ kind: 'applied' });
+			});
+
+			const withBadges = (
+				key: TableIR['uniqueConstraints'],
+				...others: readonly TableIR[]
+			) => model([...others, staff(key), badges]);
+
+			it('makes a new foreign key depend on the step that adds its key', async () => {
+				const target = await created([parentTable()]);
+				const desired = withBadges([staffKey], parentTable());
+				const planned = plannedSteps(
+					await migrate(desired, {
+						schema: target,
+						mode: 'check',
+					}),
+				);
+				const key = planned.find(
+					({ kind }) => kind === 'add_unique_constraint',
+				);
+				const fk = planned.find(({ kind }) => kind === 'add_foreign_key');
+				expect(key).toBeDefined();
+				expect(fk?.dependencyOrder).toContain(key?.stepKey);
+				await expect(
+					migrate(desired, { schema: target }),
+				).resolves.toMatchObject({ kind: 'applied' });
+				expect(await uniques(target)).toEqual([
+					'staff_key | UNIQUE (code, area)',
+				]);
+				expect(await badgeKeys(target)).toEqual([BADGE_KEY]);
+			});
+
+			it('needs no step for a key that is already there', async () => {
+				const target = await created([staff([staffKey])]);
+				const steps = plannedSteps(
+					await migrate(withBadges([staffKey]), {
+						schema: target,
+						mode: 'check',
+					}),
+				);
+				expect(steps.map(({ kind }) => kind)).not.toContain(
+					'add_unique_constraint',
+				);
+				const byKey = new Map(
+					steps.map(({ stepKey, kind }) => [stepKey, kind]),
+				);
+				expect(
+					steps
+						.filter(({ kind }) => kind === 'add_foreign_key')
+						.map(({ dependencyOrder }) =>
+							dependencyOrder.map((stepKey) => byKey.get(stepKey)),
+						),
+				).toEqual([['create_table']]);
+				await expect(
+					migrate(withBadges([staffKey]), { schema: target }),
+				).resolves.toMatchObject({ kind: 'applied' });
+				expect(await badgeKeys(target)).toEqual([BADGE_KEY]);
+			});
+
+			it('refuses a foreign key whose only key is deferrable', async () => {
+				const deferrable = [{ ...staffKey, deferrable: true }];
+				const detail =
+					'converge refuses fresh foreign key fk_badges_code_badge_area: referenced columns staff(code, area) have no declared qualifying unique key';
+				await expect(
+					migrate(withBadges(deferrable), {
+						schema: await indexSchema(),
+						initialize: 'pristine',
+					}),
+				).rejects.toMatchObject({ detail });
+				await expect(
+					migrate(withBadges(deferrable), {
+						schema: await created([staff(deferrable)]),
+					}),
+				).rejects.toMatchObject({ detail });
+			});
+		});
+	});
+
+	describe('foreign keys in transition planning', () => {
+		type ForeignKey = TableIR['foreignKeys'][number];
+		const toParents = (overrides: Partial<ForeignKey> = {}): ForeignKey => ({
+			columns: ['parent_id'],
+			references: { table: 'parents', columns: ['id'] },
+			...overrides,
+		});
+		const pair = (
+			columns: string[],
+			references: string[],
+			name = 'manual_fk',
+		): ForeignKey => ({
+			columns,
+			name,
+			references: { table: 'parents', columns: references },
+		});
+		const COMPOSITE =
+			'FOREIGN KEY (parent_id, other_id) REFERENCES $S.parents (a, b)';
+		const TO_PARENTS = 'FOREIGN KEY (parent_id) REFERENCES $S.parents (id)';
+
+		/** Plans the live schema against itself, `children` declaring these foreign keys. */
+		async function planned(
+			constraints: readonly string[],
+			foreignKeys: readonly ForeignKey[],
+			reread: (live: ModelIR) => ModelIR = (live) => live,
+			mode: 'physical' | 'logical' = 'physical',
+		) {
+			const pool = await getTestPool();
+			const target = `${schema}_fk_plan`;
+			await createSchema(target);
+			try {
+				await pool.query(`
+					CREATE TABLE "${target}".parents (id integer PRIMARY KEY, a integer, b integer);
+					CREATE UNIQUE INDEX parents_pair ON "${target}".parents (a, b);
+					CREATE TABLE "${target}".rooms (id int4range, held daterange, PRIMARY KEY (id, held WITHOUT OVERLAPS));
+					CREATE TABLE "${target}".children (id integer PRIMARY KEY, parent_id integer, other_id integer, room int4range, held daterange);
+					CREATE INDEX children_parent_id ON "${target}".children (parent_id);
+					CREATE INDEX children_other_id ON "${target}".children (other_id);
+				`);
+				for (const constraint of constraints)
+					await pool.query(
+						`ALTER TABLE "${target}".children ADD CONSTRAINT ${constraint.replaceAll('$S', `"${target}"`)}`,
+					);
+				const live = await createPgAdapter(pool).introspect({ schema: target });
+				const { kind, compare } = await planPgTransitionRun(
+					createPgPhysicalModel({
+						mode,
+						schema: target,
+						model: Object.assign(
+							model(
+								[...live.tables.values()].map((item) => ({
+									...item,
+									primaryKeyName: `${item.name}_pkey`,
+									foreignKeys: item.name === 'children' ? foreignKeys : [],
+								})),
+							),
+							{ relations: live.relations },
+						),
+					}),
+					async (client) =>
+						reread(
+							await createPgAdapter(client as unknown as pg.PoolClient, {
+								borrowedClient: true,
+							}).introspect({ schema: target }),
+						),
+					pool,
+					{ persist: false },
+				);
+				return { kind, compare: compare.kind };
+			} finally {
+				await dropSchema(target);
+			}
+		}
+
+		const noDrift = { kind: 'no-drift', compare: 'no-drift' };
+		const unsupported = { kind: 'blocked', compare: 'unsupported' };
+
+		it.each<[string, string[], ForeignKey[]]>([
+			[
+				'declared in the reverse of name order',
+				[
+					`a_fk ${TO_PARENTS}`,
+					'b_fk FOREIGN KEY (other_id) REFERENCES $S.parents (id)',
+				],
+				[
+					toParents({ columns: ['other_id'], name: 'b_fk' }),
+					toParents({ name: 'a_fk' }),
+				],
+			],
+			[
+				'two keys of one shape in the reverse of name order',
+				[`a_fk ${TO_PARENTS}`, `b_fk ${TO_PARENTS}`],
+				[toParents({ name: 'b_fk' }), toParents({ name: 'a_fk' })],
+			],
+			[
+				'declared notValid false',
+				[`manual_fk ${TO_PARENTS}`],
+				[toParents({ name: 'manual_fk', notValid: false })],
+			],
+			[
+				'declared deferred false',
+				[`manual_fk ${TO_PARENTS}`],
+				[toParents({ name: 'manual_fk', deferred: false })],
+			],
+			[
+				'one unnamed before a named one of the same shape',
+				[`a_fk ${TO_PARENTS} ON DELETE CASCADE`, `z_fk ${TO_PARENTS}`],
+				[toParents(), toParents({ name: 'a_fk', onDelete: 'CASCADE' })],
+			],
+			[
+				'declared NO ACTION',
+				[`manual_fk ${TO_PARENTS}`],
+				[
+					toParents({
+						name: 'manual_fk',
+						onDelete: 'NO ACTION',
+						onUpdate: 'NO ACTION',
+					}),
+				],
+			],
+		])(
+			'plans no change for foreign keys whose live names match (#1435): %s',
+			async (_label, constraints, declared) => {
+				expect(await planned(constraints, declared)).toEqual(noDrift);
+			},
+		);
+
+		it('plans no change for foreign keys whose live names match (#1435): named with ref', async () => {
+			const declared = defineSchema({
+				parents: { id: { type: 'integer', primaryKey: true } },
+				children: { parent_id: ref('parents', { name: 'manual_fk' }) },
+			}).model.getTable('children')?.foreignKeys;
+			expect(
+				await planned(
+					[`manual_fk ${TO_PARENTS}`],
+					declared ?? [],
+					undefined,
+					'logical',
+				),
+			).toEqual(noDrift);
+		});
+
+		it('reports exchanged actions when a reader states the names in another order than the facts', async () => {
+			const reversed = (live: ModelIR) => {
+				const facts: { table: string; name: string }[] = Reflect.get(
+					live,
+					'foreignKeyFacts',
+				);
+				return Object.assign(
+					model(
+						[...live.tables.values()].map((item) => {
+							const named = facts.filter(({ table }) => table === item.name);
+							return {
+								...item,
+								foreignKeys: item.foreignKeys
+									.map((key, index) => ({ ...key, name: named[index]?.name }))
+									.reverse() as ForeignKey[],
+							};
+						}),
+					),
+					{ relations: live.relations, foreignKeyFacts: facts },
+				);
+			};
+			const live = [
+				`a_fk ${TO_PARENTS} ON DELETE CASCADE`,
+				`z_fk ${TO_PARENTS}`,
+			];
+			const a = toParents({ name: 'a_fk' });
+			const z = toParents({ name: 'z_fk' });
+			expect(
+				await planned(live, [{ ...a, onDelete: 'CASCADE' }, z], reversed),
+			).toEqual(noDrift);
+			expect(
+				await planned(live, [a, { ...z, onDelete: 'CASCADE' }], reversed),
+			).toEqual(unsupported);
+		});
+
+		/** A reader that states the constraint names itself, with or without the facts. */
+		const naming = (keepFacts: boolean) => (live: ModelIR) =>
+			Object.assign(
+				model(
+					[...live.tables.values()].map((item) => ({
+						...item,
+						foreignKeys: item.foreignKeys.map((key) => ({
+							...key,
+							name: 'manual_fk',
+						})),
+					})),
+				),
+				{ relations: live.relations },
+				keepFacts
+					? { foreignKeyFacts: Reflect.get(live, 'foreignKeyFacts') }
+					: {},
+			);
+
+		it.each<
+			[
+				string,
+				string,
+				ForeignKey,
+				typeof noDrift,
+				((live: ModelIR) => ModelIR)?,
+			]
+		>([
+			[
+				'a different live name',
+				`manual_fk ${TO_PARENTS}`,
+				toParents({ name: 'declared_fk' }),
+				unsupported,
+			],
+			[
+				'an unnamed declaration',
+				`manual_fk ${TO_PARENTS}`,
+				toParents(),
+				noDrift,
+			],
+			[
+				'a reader without facts',
+				`manual_fk ${TO_PARENTS}`,
+				toParents({ name: 'manual_fk' }),
+				noDrift,
+				naming(false),
+			],
+			[
+				'NOT VALID declared valid',
+				`manual_fk ${TO_PARENTS} NOT VALID`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+			],
+			[
+				'NOT VALID declared notValid false',
+				`manual_fk ${TO_PARENTS} NOT VALID`,
+				toParents({ name: 'manual_fk', notValid: false }),
+				unsupported,
+			],
+			[
+				'ON DELETE CASCADE declared NO ACTION',
+				`manual_fk ${TO_PARENTS} ON DELETE CASCADE`,
+				toParents({ name: 'manual_fk', onDelete: 'NO ACTION' }),
+				unsupported,
+			],
+			[
+				'ON UPDATE CASCADE declared NO ACTION',
+				`manual_fk ${TO_PARENTS} ON UPDATE CASCADE`,
+				toParents({ name: 'manual_fk', onUpdate: 'NO ACTION' }),
+				unsupported,
+			],
+			[
+				'NOT ENFORCED',
+				`manual_fk ${TO_PARENTS} NOT ENFORCED`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+			],
+			[
+				'NOT ENFORCED declared NOT VALID',
+				`manual_fk ${TO_PARENTS} NOT ENFORCED`,
+				toParents({ name: 'manual_fk', notValid: true }),
+				unsupported,
+			],
+			[
+				'DEFERRABLE INITIALLY IMMEDIATE',
+				`manual_fk ${TO_PARENTS} DEFERRABLE INITIALLY IMMEDIATE`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+			],
+			[
+				'MATCH FULL',
+				`manual_fk ${COMPOSITE} MATCH FULL`,
+				pair(['parent_id', 'other_id'], ['a', 'b']),
+				unsupported,
+			],
+			[
+				'a delete action naming its columns',
+				`manual_fk ${COMPOSITE} ON DELETE SET NULL (other_id)`,
+				{
+					...pair(['parent_id', 'other_id'], ['a', 'b']),
+					onDelete: 'SET NULL',
+				},
+				unsupported,
+			],
+			[
+				'PERIOD',
+				'manual_fk FOREIGN KEY (room, PERIOD held) REFERENCES $S.rooms (id, PERIOD held)',
+				{
+					name: 'manual_fk',
+					columns: ['room', 'held'],
+					references: { table: 'rooms', columns: ['id', 'held'] },
+				},
+				unsupported,
+			],
+			[
+				'NOT VALID on both sides',
+				`manual_fk ${TO_PARENTS} NOT VALID`,
+				toParents({ name: 'manual_fk', notValid: true }),
+				noDrift,
+			],
+			[
+				'column pairs in another order',
+				`manual_fk ${COMPOSITE}`,
+				pair(['other_id', 'parent_id'], ['b', 'a']),
+				unsupported,
+			],
+			[
+				'a reader stating the name and NOT VALID, declared valid',
+				`manual_fk ${TO_PARENTS} NOT VALID`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name: DEFERRABLE INITIALLY IMMEDIATE',
+				`manual_fk ${TO_PARENTS} DEFERRABLE INITIALLY IMMEDIATE`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name: MATCH FULL',
+				`manual_fk ${COMPOSITE} MATCH FULL`,
+				pair(['parent_id', 'other_id'], ['a', 'b']),
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name: a delete action naming its columns',
+				`manual_fk ${COMPOSITE} ON DELETE SET NULL (other_id)`,
+				{
+					...pair(['parent_id', 'other_id'], ['a', 'b']),
+					onDelete: 'SET NULL',
+				},
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name: PERIOD',
+				'manual_fk FOREIGN KEY (room, PERIOD held) REFERENCES $S.rooms (id, PERIOD held)',
+				{
+					name: 'manual_fk',
+					columns: ['room', 'held'],
+					references: { table: 'rooms', columns: ['id', 'held'] },
+				},
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name of a NOT ENFORCED key',
+				`manual_fk ${TO_PARENTS} NOT ENFORCED`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+				naming(true),
+			],
+		])(
+			'keeps the other foreign-key answers of transition planning: %s',
+			async (_label, constraint, declared, answer, reread) => {
+				expect(await planned([constraint], [declared], reread)).toEqual(answer);
+			},
+		);
 	});
 });

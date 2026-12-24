@@ -1,5 +1,35 @@
 # Changelog
 
+## [11.1.0](https://github.com/oorabona/db-semantic-planner/compare/core-v11.0.0...core-v11.1.0) (2026-12-23)
+
+
+### Features
+
+* **core:** Accept a subquery() body in rawExists ([#1772](https://github.com/oorabona/db-semantic-planner/issues/1772)) ([2a14449](https://github.com/oorabona/db-semantic-planner/commit/2a14449756ea63fbf7bd7c40d96bcfd0a21cfff2)), closes [#1734](https://github.com/oorabona/db-semantic-planner/issues/1734)
+* **core:** Choose whether a CTE is materialized ([#1760](https://github.com/oorabona/db-semantic-planner/issues/1760)) ([526815f](https://github.com/oorabona/db-semantic-planner/commit/526815f2c9935ace01da9fb00314dfddf1ea459a)), closes [#1735](https://github.com/oorabona/db-semantic-planner/issues/1735)
+
+
+### Bug Fixes
+
+* **core:** Align backward page cursors with navigation flags ([#1766](https://github.com/oorabona/db-semantic-planner/issues/1766)) ([3c0aa26](https://github.com/oorabona/db-semantic-planner/commit/3c0aa2615add448b12ff9f598e69f71d1fc5a8fd)), closes [#1599](https://github.com/oorabona/db-semantic-planner/issues/1599)
+* **core:** Keep an authored condition equal to the default filter ([#1739](https://github.com/oorabona/db-semantic-planner/issues/1739)) ([26f96e9](https://github.com/oorabona/db-semantic-planner/commit/26f96e92da5aa3bc7bb4a014cea2e66436ccbbef)), closes [#1514](https://github.com/oorabona/db-semantic-planner/issues/1514)
+* **core:** Keep an include key on its include in an include filter ([#1775](https://github.com/oorabona/db-semantic-planner/issues/1775)) ([19c679b](https://github.com/oorabona/db-semantic-planner/commit/19c679bd1eb3094ef4fe20197c5e9e9fd07b5803)), closes [#1593](https://github.com/oorabona/db-semantic-planner/issues/1593)
+* **core:** Keep NOT IN when the outer key can be NULL ([#1758](https://github.com/oorabona/db-semantic-planner/issues/1758)) ([c252679](https://github.com/oorabona/db-semantic-planner/commit/c252679cea03cc6a11920428a7429fcd719ea66e)), closes [#1562](https://github.com/oorabona/db-semantic-planner/issues/1562) [#1578](https://github.com/oorabona/db-semantic-planner/issues/1578)
+* **core:** Return a declared column before a member of its table ref ([#1779](https://github.com/oorabona/db-semantic-planner/issues/1779)) ([1191b80](https://github.com/oorabona/db-semantic-planner/commit/1191b803b086d0cb6871f3d9fab5f3e87dfa2ae2)), closes [#1703](https://github.com/oorabona/db-semantic-planner/issues/1703) [#1707](https://github.com/oorabona/db-semantic-planner/issues/1707) [#1728](https://github.com/oorabona/db-semantic-planner/issues/1728) [#1699](https://github.com/oorabona/db-semantic-planner/issues/1699)
+
+
+### Performance Improvements
+
+* **core:** Prepare bulk insert rows with fewer copies ([#1769](https://github.com/oorabona/db-semantic-planner/issues/1769)) ([5594a3b](https://github.com/oorabona/db-semantic-planner/commit/5594a3bd6535e6a6b05ab30d2007cfb314f296b3)), closes [#1314](https://github.com/oorabona/db-semantic-planner/issues/1314)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/nql bumped to 5.0.1
+    * @dbsp/types bumped to 10.1.0
+
 ## [11.0.0](https://github.com/oorabona/db-semantic-planner/compare/core-v10.0.0...core-v11.0.0) (2026-12-19)
 
 

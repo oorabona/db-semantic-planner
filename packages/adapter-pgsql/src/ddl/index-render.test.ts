@@ -297,6 +297,27 @@ describe('CREATE INDEX pre-refactor goldens', () => {
 		);
 	});
 
+	it('writes a storage parameter holding a backslash as an escape constant', () => {
+		expect(
+			generateCreateIndex(
+				'papers',
+				{
+					name: 'idx_papers_search',
+					columns: ['id', 'title'],
+					unique: false,
+					method: 'bm25',
+					with: {
+						key_field: 'id',
+						text_fields: '{"title":{"tokenizer":{"pattern":"\\\\w+"}}}',
+					},
+				},
+				'app',
+			),
+		).toBe(
+			'CREATE INDEX "idx_papers_search" ON "app"."papers" USING bm25 ("id", "title") WITH (key_field = id, text_fields = E\'{"title":{"tokenizer":{"pattern":"\\\\\\\\w+"}}}\');',
+		);
+	});
+
 	it('captures migration create_index maximal index SQL byte-for-byte', () => {
 		expect(
 			generateMigrationSQL(createIndexDiff(), { schemaName: 'app' }),

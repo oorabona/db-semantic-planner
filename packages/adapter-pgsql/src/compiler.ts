@@ -483,6 +483,8 @@ export interface CompiledResult {
 	readonly ast: Node;
 	readonly targetRecords: readonly CompiledTargetRecord[];
 	readonly cursorSlots?: readonly CursorReadSlot[];
+	/** The subquery whose rows a cursor page selects, when `ast` wraps one. */
+	readonly pageSource?: Node;
 }
 
 export type CompiledTargetRecord = {
@@ -640,6 +642,23 @@ function cursorTransport(
 	return undefined;
 }
 
+/**
+ * Whether an expression of this query level holds a window function. Raw SQL is
+ * not parsed: `OVER` followed by `(` or a comment, anywhere in it, counts as one.
+ */
+function hasWindow(value: unknown): boolean {
+	if (value === null || typeof value !== 'object') return false;
+	if (Array.isArray(value)) return value.some(hasWindow);
+	return Object.entries(value).some(
+		([kind, node]) =>
+			(kind === 'FuncCall' &&
+				(node as { over?: unknown }).over !== undefined) ||
+			(kind === 'RawSQL' &&
+				/\bover\s*(?:\(|\/\*|--)/i.test((node as { sql: string }).sql)) ||
+			(kind !== 'SubLink' && hasWindow(node)),
+	);
+}
+
 function cursorSeek(
 	keys: readonly CursorOrder[],
 	boundary: NonNullable<CursorRead['boundary']>,
@@ -712,6 +731,8 @@ function maxParamRefNumber(value: unknown): number {
 // ============================================================================
 // Compiler
 // ============================================================================
+
+const CURSOR_PAGE = queryLocal('__dbsp_page');
 
 export interface CompilerOptions {
 	readonly declaredNames?: DeclaredNameResolver;
@@ -790,6 +811,7 @@ export class PlanCompiler {
 	/** Projection labels are query-local and take precedence in bare ORDER BY. */
 	private projectionAliases: ReadonlySet<string> = new Set();
 	private cursorSlots: readonly CursorReadSlot[] | undefined;
+	private pageSource: Node | undefined;
 	/**
 	 * Tracks all join aliases in use for the current query.
 	 * Entries are stored in query-local alias space, exactly as written.
@@ -1152,6 +1174,7 @@ export class PlanCompiler {
 		this.joinAliasMap = new Map();
 		this.visibleSqlQualifiers = new Map();
 		this.cursorSlots = undefined;
+		this.pageSource = undefined;
 		this.emittedRangeQualifiers = new Set();
 		this.usedJoinAliases = new Set();
 		this.aliasColumnAuthorities = new Map();
@@ -1172,6 +1195,7 @@ export class PlanCompiler {
 			ast,
 			targetRecords: plan.existsWrap ? [] : this.emittedTargetRecords,
 			...(this.cursorSlots !== undefined && { cursorSlots: this.cursorSlots }),
+			...(this.pageSource !== undefined && { pageSource: this.pageSource }),
 		};
 	}
 
@@ -3691,7 +3715,7 @@ export class PlanCompiler {
 		targets: Node[],
 		groupBy: readonly Node[],
 		distinct: boolean | Node[],
-	): { order: Node[]; seek: Node | undefined } {
+	): { order: Node[]; seek: Node | undefined; overWindow: boolean } {
 		if (decisions.length === 0 || plan.existsWrap)
 			throw new InvalidOperationError(
 				'cursorPaginate',
@@ -3750,11 +3774,28 @@ export class PlanCompiler {
 			);
 		}
 
+		// PostgreSQL evaluates windows after WHERE. The seek must therefore apply
+		// outside the query that computes them, on sort keys it projects.
+		const overWindow = read.boundary !== null && hasWindow(targets);
 		if (targets.length === 0) targets.push(sqlResTarget(sqlColumnRefStar()));
 		for (const key of keys)
 			targets.push(sqlResTarget(key.transport, queryLocal(key.slot.output)));
+		if (overWindow) {
+			// A public column of the same name would make the outer reference ambiguous.
+			const written = JSON.stringify(targets);
+			for (const [index, key] of keys.entries()) {
+				let sortOutput = `__dbsp_sort_${index}`;
+				while (written.includes(sortOutput)) sortOutput += '_';
+				const output = queryLocal(sortOutput);
+				targets.push(sqlResTarget(key.sortColumn, output));
+				key.slot = { ...key.slot, sortOutput };
+				key.column = sqlColumnRef(output, CURSOR_PAGE);
+				key.sortColumn = key.column;
+			}
+		}
 		this.cursorSlots = keys.map(({ slot }) => slot);
 		return {
+			overWindow,
 			order: keys.map(({ sortColumn, asc, nullsFirst }) =>
 				sortBy(sortColumn, asc ? 'ASC' : 'DESC', nullsFirst ? 'FIRST' : 'LAST'),
 			),
@@ -3924,6 +3965,7 @@ export class PlanCompiler {
 				)
 			: undefined;
 
+		let windowSeek: Node | undefined;
 		if (plan.cursorRead !== undefined) {
 			const page = this.compileCursorPage(
 				plan,
@@ -3934,7 +3976,8 @@ export class PlanCompiler {
 				distinct,
 			);
 			orderBy.push(...page.order);
-			if (page.seek !== undefined)
+			if (page.overWindow) windowSeek = page.seek;
+			else if (page.seek !== undefined)
 				where = where ? andExpr(where, page.seek) : page.seek;
 		} else {
 			for (const decision of orderByDecisions) {
@@ -3953,6 +3996,35 @@ export class PlanCompiler {
 		this.emittedTargetRecords = targetList.map(
 			(target) => this.targetRecordByNode.get(target) ?? {},
 		);
+		if (windowSeek !== undefined) {
+			this.pageSource = this.buildSelectStmt(
+				targetList,
+				from,
+				where,
+				[],
+				groupBy,
+				having,
+				undefined,
+				undefined,
+				distinct,
+				plan,
+			);
+			return selectStmt({
+				targetList: [sqlResTarget(sqlColumnRefStar(CURSOR_PAGE))],
+				from: [
+					{
+						RangeSubselect: {
+							subquery: this.pageSource,
+							alias: { aliasname: identifierText(CURSOR_PAGE) },
+						},
+					},
+				],
+				where: windowSeek,
+				orderBy,
+				...(limit !== undefined && { limit }),
+				...(offset !== undefined && { offset }),
+			});
+		}
 		return this.buildSelectStmt(
 			targetList,
 			from,

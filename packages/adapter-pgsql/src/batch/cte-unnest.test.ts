@@ -3109,3 +3109,287 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 		);
 	});
 });
+
+describe('the materialized option of a CTE (#1735)', () => {
+	const model = schema({
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			title: 'text',
+		},
+		archive: {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			title: 'text',
+		},
+	} as const);
+	const orm = createOrm({
+		schema: model,
+		adapter: createPgCompileOnlyAdapter({ model: model.model }),
+	});
+	const body = (score: number) =>
+		orm.select('posts').columns(['id', 'title']).where(eq('score', score));
+	const BODY = (n: number) =>
+		`(SELECT posts.id, posts.title FROM posts WHERE posts.score = $${n})`;
+	const choices = (dump: { intent: { ctes: readonly object[] } }) =>
+		dump.intent.ctes.map((cte) =>
+			Object.hasOwn(cte, 'materialized')
+				? (cte as { materialized?: unknown }).materialized
+				: 'absent',
+		);
+
+	it('emits AS MATERIALIZED for true', () => {
+		const dump = orm
+			.withCte('s', { materialized: true })
+			.as(body(1))
+			.query((db) => db.select('s').columns(['id']))
+			.dump();
+		expect([dump.sql, dump.params]).toStrictEqual([
+			`WITH s AS MATERIALIZED ${BODY(1)} SELECT s.id FROM s`,
+			[1],
+		]);
+		expect(choices(dump)).toStrictEqual([true]);
+	});
+
+	it('emits AS NOT MATERIALIZED for false', () => {
+		const dump = orm
+			.withCte('s', { materialized: false })
+			.as(body(1))
+			.query((db) =>
+				db
+					.select('s')
+					.join('s', { as: 'b', on: eq('s.id', exprRef('b.id')) })
+					.columns(['id']),
+			)
+			.dump();
+		expect([dump.sql, dump.params]).toStrictEqual([
+			`WITH s AS NOT MATERIALIZED ${BODY(1)} SELECT s.id FROM s JOIN s AS b ON s.id = b.id`,
+			[1],
+		]);
+		expect(choices(dump)).toStrictEqual([false]);
+	});
+
+	it.each([
+		[true, 'MATERIALIZED'],
+		[false, 'NOT MATERIALIZED'],
+	])(
+		'applies %j to an unnest CTE, with and without an index',
+		(materialized, keyword) => {
+			const source = orm
+				.withCte('u', { materialized })
+				.fromUnnest({ id: [7] }, { id: 'int4' });
+			const plain = source.query((db) => db.select('u').columns(['id'])).dump();
+			expect([plain.sql, plain.params]).toStrictEqual([
+				`WITH u AS ${keyword} (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT u.id FROM u`,
+				[[7]],
+			]);
+			expect(choices(plain)).toStrictEqual([materialized]);
+			const indexed = source
+				.withIndex('idx')
+				.query((db) => db.select('u'))
+				.dump();
+			expect([indexed.sql, indexed.params]).toStrictEqual([
+				`WITH u AS ${keyword} (SELECT t.id AS id, t.ordinality - 1 AS idx FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS int4[])))) AS ordinality) AS t) SELECT u.* FROM u`,
+				[[7]],
+			]);
+			expect(choices(indexed)).toStrictEqual([materialized]);
+		},
+	);
+
+	it('gives each CTE the choice its own call read', () => {
+		const options = { materialized: true };
+		const second = orm
+			.withCte('a')
+			.as(body(1))
+			.withCte('b', options)
+			.as(body(2));
+		options.materialized = false;
+		const dump = second
+			.withCte('c', options)
+			.as(body(3))
+			.withCte('d')
+			.as(body(4))
+			.query((db) => db.select('c').columns(['id']).where(eq('title', 't')))
+			.dump();
+		expect([dump.sql, dump.params]).toStrictEqual([
+			`WITH a AS ${BODY(1)}, b AS MATERIALIZED ${BODY(2)}, c AS NOT MATERIALIZED ${BODY(3)}, d AS ${BODY(4)} SELECT c.id FROM c WHERE c.title = $5`,
+			[1, 2, 3, 4, 't'],
+		]);
+		expect(choices(dump)).toStrictEqual(['absent', true, false, 'absent']);
+	});
+
+	it.each([
+		[true, false, 'MATERIALIZED '],
+		[false, true, 'NOT MATERIALIZED '],
+		[undefined, true, ''],
+	])(
+		'reads the option once, before withCte returns: %j, then %j',
+		(value, later, keyword) => {
+			const counted = () => {
+				let reads = 0;
+				return {
+					reads: () => reads,
+					options: {
+						get materialized() {
+							reads += 1;
+							return reads === 1 ? value : later;
+						},
+					},
+				};
+			};
+			const first = counted();
+			const second = counted();
+			const link = orm.withCte('a', first.options);
+			expect(first.reads()).toBe(1);
+			const next = link.as(body(1)).withCte('b', second.options);
+			expect(second.reads()).toBe(1);
+			const { sql, params } = next
+				.as(body(2))
+				.query((db) => db.select('b').columns(['id']))
+				.dump();
+			expect([sql, params]).toStrictEqual([
+				`WITH a AS ${keyword}${BODY(1)}, b AS ${keyword}${BODY(2)} SELECT b.id FROM b`,
+				[1, 2],
+			]);
+			expect([first.reads(), second.reads()]).toStrictEqual([1, 1]);
+		},
+	);
+
+	it.each([
+		['no options object', undefined],
+		['an empty object', {}],
+		['an undefined choice', { materialized: undefined }],
+	])('changes nothing for %s', (_, options) => {
+		const dump = orm
+			.withCte('u', options)
+			.fromUnnest({ id: [7] }, { id: 'int4' })
+			.withCte('s', options)
+			.as(body(1))
+			.query((db) => db.select('s').columns(['id']))
+			.dump();
+		expect([dump.sql, dump.params]).toStrictEqual([
+			`WITH u AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t), s AS ${BODY(2)} SELECT s.id FROM s`,
+			[[7], 1],
+		]);
+		expect(choices(dump)).toStrictEqual(['absent', 'absent']);
+	});
+
+	it.each([
+		[true, 'MATERIALIZED'],
+		[false, 'NOT MATERIALIZED'],
+	])(
+		'is kept by a chain that ends with an insert or an upsert: %j',
+		(materialized, keyword) => {
+			const insert = orm
+				.withCte('s', { materialized })
+				.as(body(1))
+				.query((db) =>
+					db.insert('archive').from('s', { columns: ['id', 'title'] }),
+				)
+				.dump();
+			expect([insert.sql, insert.params]).toStrictEqual([
+				`INSERT INTO archive (id, title) WITH s AS ${keyword} ${BODY(1)} SELECT s.id, s.title FROM s`,
+				[1],
+			]);
+			const upsert = orm
+				.withCte('u', { materialized })
+				.fromUnnest({ id: [7] }, { id: 'int4' })
+				.query((db) =>
+					db
+						.upsert('archive')
+						.from('u', { columns: ['id'] })
+						.onConflict(['id'])
+						.doUpdate({ score: 9 }),
+				)
+				.dump();
+			expect([upsert.sql, upsert.params]).toStrictEqual([
+				`INSERT INTO archive (id) WITH u AS ${keyword} (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT u.id FROM u ON CONFLICT (id) DO UPDATE SET score = $2`,
+				[[7], 9],
+			]);
+		},
+	);
+
+	it.each([
+		[true, 'MATERIALIZED', 'NOT MATERIALIZED'],
+		[false, 'NOT MATERIALIZED', 'MATERIALIZED'],
+	])(
+		'is kept beside a recursive CTE, by both compiler entry points: %j',
+		(unnested, first, last) => {
+			const adapter = createPgCompileOnlyAdapter({ model: model.model });
+			const scan = (from: string) =>
+				({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields: ['id'] },
+				}) as const;
+			const cteQuery = {
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'unnestCte',
+						name: 'u',
+						columns: { id: [7] },
+						types: { id: 'int4' },
+						materialized: unnested,
+					},
+					{
+						kind: 'rawCte',
+						name: 'tree',
+						base: scan('posts'),
+						step: scan('tree'),
+						unionAll: true,
+					},
+					{
+						kind: 'simpleCte',
+						name: 's',
+						query: {
+							...scan('posts'),
+							where: {
+								kind: 'comparison',
+								field: 'score',
+								operator: 'eq',
+								value: 3,
+							},
+						},
+						materialized: !unnested,
+					},
+				],
+				query: scan('s'),
+			} as const;
+			for (const compiled of [
+				adapter.compileCteQuery(cteQuery),
+				adapter.compile({ cteQuery }),
+			])
+				expect([compiled.sql, compiled.parameters]).toStrictEqual([
+					`WITH RECURSIVE u AS ${first} (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t), tree AS (SELECT posts.id FROM posts UNION ALL SELECT tree.id FROM tree), s AS ${last} (SELECT posts.id FROM posts WHERE posts.score = $2) SELECT s.id FROM s`,
+					[[7], 3],
+				]);
+		},
+	);
+
+	it.each(['yes', null, 0, 1])('refuses %j', (materialized) => {
+		const options = { materialized } as never;
+		const link = orm.withCte('a').as(body(1));
+		for (const call of [
+			() => orm.withCte('s', options),
+			() => link.withCte('s', options),
+		]) {
+			let refusal: unknown;
+			try {
+				call();
+			} catch (error) {
+				refusal = error;
+			}
+			expect(refusal).toBeInstanceOf(InvalidOperationError);
+			expect((refusal as Error).message).toContain('materialized');
+		}
+	});
+
+	it('refuses a string at compile time', () => {
+		const link = orm.withCte('a').as(body(1));
+		// @ts-expect-error materialized is a boolean
+		expect(() => orm.withCte('s', { materialized: 'yes' })).toThrow();
+		// @ts-expect-error materialized is a boolean
+		expect(() => link.withCte('s', { materialized: 'yes' })).toThrow();
+	});
+});

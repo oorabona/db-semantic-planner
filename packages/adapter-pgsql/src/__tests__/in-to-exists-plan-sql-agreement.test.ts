@@ -13,6 +13,8 @@
 
 import {
 	and,
+	batchValues,
+	createOrm,
 	eq,
 	inSubquery,
 	not,
@@ -254,6 +256,106 @@ describe('NOT IN→NOT EXISTS: SQL uses NOT EXISTS for non-nullable FK', () => {
 		// The inner child is POSITIVE EXISTS (in-intent not-flag=false, form='exists').
 		// The outer NOT wraps it: NOT(EXISTS(...)).  Assert no double-negation.
 		expect(sql).not.toMatch(/not\s*\(\s*not/i);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Suite: NOT IN needs the outer key non-null as well (#1562, #1578)
+// ---------------------------------------------------------------------------
+describe('NOT IN: the outer key must be declared non-null', () => {
+	const read = (nullable: boolean) => {
+		const db = schema(
+			{
+				owners: { id: { type: 'integer', unique: true, nullable } },
+				pets: {
+					id: { type: 'integer', primaryKey: true },
+					ownerId: ref('owners', { as: 'owner', inverse: 'pets' }),
+				},
+			},
+			undefined,
+			{ defaultPkColumnName: null },
+		);
+		const adapter = createPgCompileOnlyAdapter({ model: db.model });
+		return createOrm({ schema: db, adapter });
+	};
+	const absent = not(inSubquery('id', subquery('pets').select('ownerId')));
+
+	it('keeps NOT IN for a nullable key and rewrites a non-null one', () => {
+		const sqlOf = (nullable: boolean) =>
+			read(nullable).select('owners').columns(['id']).where(absent).dump().sql;
+		expect(sqlOf(true)).toBe(
+			'SELECT owners.id FROM owners WHERE NOT (owners.id = ANY (SELECT pets_subq_0."ownerId" FROM pets AS pets_subq_0))',
+		);
+		expect(sqlOf(false)).toBe(
+			'SELECT owners.id FROM owners WHERE NOT (EXISTS (SELECT 1 FROM pets AS pets_exists_0 WHERE owners.id = pets_exists_0."ownerId"))',
+		);
+	});
+
+	it('rewrites NOT IN over a non-null key with a custom inferred name', () => {
+		const db = schema(
+			{
+				shelves: { shelf_key: { type: 'integer', unique: true } },
+				books: {
+					id: 'integer',
+					shelfId: ref('shelves', {
+						references: ['shelf_key'],
+						as: 'shelf',
+						inverse: 'books',
+					}),
+				},
+			},
+			undefined,
+			{ defaultPkColumnName: 'shelf_key' },
+		);
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgCompileOnlyAdapter({ model: db.model }),
+		});
+		expect(
+			orm
+				.select('shelves')
+				.columns(['shelf_key'])
+				.where(
+					not(inSubquery('shelf_key', subquery('books').select('shelfId'))),
+				)
+				.dump().sql,
+		).toBe(
+			'SELECT shelves.shelf_key FROM shelves WHERE NOT (EXISTS (SELECT 1 FROM books AS books_exists_0 WHERE shelves.shelf_key = books_exists_0."shelfId"))',
+		);
+	});
+
+	it.each([true, false])(
+		'rewrites a double negation and keeps both negations (nullable key: %s)',
+		(nullable) => {
+			const twice = not({
+				...inSubquery('id', subquery('pets').select('ownerId')),
+				not: true,
+			});
+			expect(
+				read(nullable).select('owners').columns(['id']).where(twice).dump().sql,
+			).toBe(
+				'SELECT owners.id FROM owners WHERE NOT (NOT (EXISTS (SELECT 1 FROM pets AS pets_exists_0 WHERE owners.id = pets_exists_0."ownerId")))',
+			);
+		},
+	);
+
+	it('keeps NOT IN for a batch named like a table with a non-null key', () => {
+		const rows = batchValues([[1, 2]], ['id'], ['integer'], {
+			alias: 'owners',
+		});
+		const orm = read(false);
+		expect(orm.from(rows).where(absent).dump().sql).toBe(
+			'SELECT owners.* FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS owners WHERE NOT (owners.id = ANY (SELECT pets_subq_0."ownerId" FROM pets AS pets_subq_0))',
+		);
+		// Membership itself is the same with either form.
+		expect(
+			orm
+				.from(rows)
+				.where(inSubquery('id', subquery('pets').select('ownerId')))
+				.dump().sql,
+		).toBe(
+			'SELECT owners.* FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS owners WHERE EXISTS (SELECT 1 FROM pets AS pets_exists_0 WHERE owners.id = pets_exists_0."ownerId")',
+		);
 	});
 });
 

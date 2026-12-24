@@ -8,14 +8,18 @@
  * The old async path (createOrm({ adapter })) was removed in ARCH-006.
  */
 
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import {
+	createPgAdapter,
+	createPgPhysicalModel,
+	generateDDL,
+} from '@dbsp/adapter-pgsql';
 import {
 	createOrm,
 	schema as declareSchema,
 	getSchemaFromDb,
 	isRef,
 } from '@dbsp/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
 	createBlogSchema,
@@ -139,6 +143,85 @@ describe('Auto-Introspection (ARCH-006)', () => {
 						columns: ['id'],
 						references: { table: 'guardians', columns: ['id'] },
 					},
+				]);
+			} finally {
+				await dropSchema(scope);
+			}
+		});
+
+		it('queries an introspected schema with two foreign keys on one column (#1749)', async () => {
+			const scope = 'introspection_shared_fk_column';
+			await createSchema(scope);
+			try {
+				const pool = await getTestPool();
+				await pool.query(`
+					CREATE TABLE "${scope}".parents (id integer PRIMARY KEY);
+					CREATE TABLE "${scope}".guardians (id integer PRIMARY KEY);
+					CREATE TABLE "${scope}".both_sides (
+						id integer PRIMARY KEY REFERENCES "${scope}".parents,
+						CONSTRAINT "guardian 'link""x" FOREIGN KEY (id) REFERENCES "${scope}".guardians
+					);
+				`);
+				const adapter = createPgAdapter(pool);
+				const schema = await getSchemaFromDb(adapter, { schema: scope });
+				const orm = createOrm({ schema, adapter }).withSchema(scope);
+				expect(orm.select('parents').dump().sql).toBe(
+					`SELECT parents.* FROM ${scope}.parents`,
+				);
+				expect(orm.select('both_sides').dump().sql).toBe(
+					`SELECT both_sides.* FROM ${scope}.both_sides`,
+				);
+				await expect(orm.select('both_sides').all()).resolves.toEqual([]);
+				expect(
+					generateDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							schema: scope,
+							model: schema.model,
+						}),
+					).filter((statement) => statement.includes('FOREIGN KEY')),
+				).toEqual([
+					`ALTER TABLE "${scope}"."both_sides" ADD CONSTRAINT "both_sides_id_fkey" FOREIGN KEY ("id") REFERENCES "${scope}"."parents" ("id");`,
+					`ALTER TABLE "${scope}"."both_sides" ADD CONSTRAINT "guardian 'link""x" FOREIGN KEY ("id") REFERENCES "${scope}"."guardians" ("id");`,
+				]);
+			} finally {
+				await dropSchema(scope);
+			}
+		});
+
+		it('queries an introspected schema whose foreign key holds the derived primary-key name (#1749)', async () => {
+			const scope = 'introspection_pk_named_fk';
+			await createSchema(scope);
+			try {
+				const pool = await getTestPool();
+				await pool.query(`
+					CREATE TABLE "${scope}".parent (id integer PRIMARY KEY);
+					CREATE TABLE "${scope}".child (
+						id integer PRIMARY KEY,
+						parent_id integer CONSTRAINT pk_child REFERENCES "${scope}".parent
+					);
+				`);
+				const adapter = createPgAdapter(pool);
+				const schema = await getSchemaFromDb(adapter, { schema: scope });
+				const orm = createOrm({ schema, adapter }).withSchema(scope);
+				expect(orm.select('child').dump().sql).toBe(
+					`SELECT child.* FROM ${scope}.child`,
+				);
+				expect(
+					generateDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							schema: scope,
+							model: schema.model,
+						}),
+					).filter(
+						(statement) =>
+							statement.includes('FOREIGN KEY') ||
+							statement.includes('"pk_child"'),
+					),
+				).toEqual([
+					`CREATE TABLE "${scope}"."child" (\n  "id" INT4 NOT NULL,\n  "parent_id" INT4,\n  CONSTRAINT "pk_child" PRIMARY KEY ("id")\n);`,
+					`ALTER TABLE "${scope}"."child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "${scope}"."parent" ("id");`,
 				]);
 			} finally {
 				await dropSchema(scope);
@@ -360,184 +443,383 @@ describe('Auto-Introspection (ARCH-006)', () => {
 	describe('relation names', () => {
 		const NAMES_SCHEMA = 'introspection_relation_names';
 
-		beforeAll(async () => {
+		beforeEach(async () => {
 			await dropSchema(NAMES_SCHEMA);
 			await createSchema(NAMES_SCHEMA);
-			await (await getTestPool()).query(`
-				SET search_path TO ${NAMES_SCHEMA};
-				CREATE TABLE parents (id integer PRIMARY KEY);
-				CREATE TABLE guardians (id integer PRIMARY KEY);
-				CREATE TABLE both_sides (
-					id integer PRIMARY KEY
-						CONSTRAINT both_1 REFERENCES parents
-						CONSTRAINT both_2 REFERENCES guardians
-				);
-				CREATE TABLE employees (
-					id integer PRIMARY KEY,
-					employees_id integer CONSTRAINT employees_1 REFERENCES employees
-				);
-				CREATE TABLE users (id integer PRIMARY KEY, code integer UNIQUE, name text);
-				CREATE TABLE posts (
-					id integer PRIMARY KEY,
-					editor_code integer CONSTRAINT posts_2 REFERENCES users (code),
-					author_id integer CONSTRAINT posts_1 REFERENCES users
-				);
-				CREATE TABLE customers (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
-				CREATE TABLE regions (
-					tenant_id integer, id integer, code integer,
-					PRIMARY KEY (tenant_id, id), UNIQUE (tenant_id, code)
-				);
-				CREATE TABLE tenant_regions (id integer PRIMARY KEY);
-				CREATE TABLE orders (
-					id integer PRIMARY KEY, tenant_id integer, customer_id integer, region_code integer,
-					CONSTRAINT orders_1 FOREIGN KEY (tenant_id, customer_id) REFERENCES customers,
-					CONSTRAINT orders_2 FOREIGN KEY (tenant_id, region_code) REFERENCES regions (tenant_id, code)
-				);
-				CREATE TABLE teams (id integer PRIMARY KEY);
-				CREATE TABLE "org.units" (id integer PRIMARY KEY);
-				CREATE TABLE crews (id integer PRIMARY KEY);
-				CREATE TABLE vendors (id integer PRIMARY KEY, owner_vendors_3_assets text);
-				CREATE TABLE people (
-					id integer PRIMARY KEY,
-					assets_id integer CONSTRAINT assets_1 REFERENCES vendors
-				);
-				CREATE TABLE owner_vendors (id integer PRIMARY KEY);
-				CREATE TABLE assets (
-					id integer PRIMARY KEY, owner_teams text,
-					owner_id integer
-						CONSTRAINT assets_1 REFERENCES people
-						CONSTRAINT assets_2 REFERENCES teams
-						CONSTRAINT assets_3 REFERENCES vendors
-						CONSTRAINT assets_4 REFERENCES vendors
-						CONSTRAINT assets_5 REFERENCES "org.units",
-					supplier_id integer CONSTRAINT assets_6 REFERENCES owner_vendors,
-					owner_teams_2_id integer CONSTRAINT assets_7 REFERENCES crews
-				);
-				INSERT INTO customers VALUES (7, 3);
-				INSERT INTO regions VALUES (7, 3, 4), (7, 4, 3), (8, 3, 4);
-				INSERT INTO orders VALUES (1, 7, 3, 4), (2, 7, 3, NULL);
-				INSERT INTO users VALUES (1, 2, 'Ada'), (2, 1, 'Grace');
-				INSERT INTO posts (id, author_id, editor_code) VALUES (10, 1, 1), (11, 1, 2);
-				RESET search_path;
-			`);
 		});
 
 		afterAll(async () => {
 			await dropSchema(NAMES_SCHEMA);
 		});
 
-		it('gives both directions of every foreign key a relation of its own (#1523)', async () => {
+		async function run(sql: string) {
+			const pool = await getTestPool();
+			await pool.query(
+				`SET search_path TO ${NAMES_SCHEMA}; ${sql}; RESET search_path;`,
+			);
+		}
+
+		async function read(include?: string[]) {
 			const model = await createPgAdapter(await getTestPool()).introspect({
 				schema: NAMES_SCHEMA,
+				...(include ? { include } : {}),
 			});
-			const inventory = [...model.relations.entries()].map(
-				([key, { type, source, name, target, foreignKey }]) => {
+			const relations = [...model.relations.entries()]
+				.map(([key, { type, source, name, target, foreignKey }]) => {
 					expect(key).toBe(`${source}.${name}`);
 					return `${key} ${type} ${target} (${foreignKey})`;
-				},
-			);
-			expect(inventory).toEqual([
-				'assets.owner belongsTo people (owner_id)',
-				'people.assets hasMany assets (owner_id)',
-				'vendors.people hasMany people (assets_id)',
-				'teams.assets hasMany assets (owner_id)',
+				})
+				.sort();
+			return { relations, warnings: model.warnings };
+		}
+
+		it('names both directions of every foreign key (#1523)', async () => {
+			await run(`
+				CREATE TABLE parents (id integer PRIMARY KEY);
+				CREATE TABLE guardians (id integer PRIMARY KEY);
+				CREATE TABLE both_sides (
+					id integer PRIMARY KEY REFERENCES parents REFERENCES guardians
+				);
+				CREATE TABLE employees (
+					id integer PRIMARY KEY, employees_id integer REFERENCES employees
+				);
+				CREATE TABLE staff (
+					id integer PRIMARY KEY,
+					manager_id integer REFERENCES staff,
+					mentor_id integer REFERENCES staff
+				);
+				CREATE TABLE customers (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
+				CREATE TABLE regions (tenant_id integer, code integer, PRIMARY KEY (tenant_id, code));
+				CREATE TABLE orders (
+					id integer PRIMARY KEY, tenant_id integer, customer_id integer, region_code integer,
+					FOREIGN KEY (tenant_id, customer_id) REFERENCES customers,
+					FOREIGN KEY (tenant_id, region_code) REFERENCES regions
+				);
+				CREATE TABLE teams (id integer PRIMARY KEY);
+				CREATE TABLE "org.units" (id integer PRIMARY KEY);
+				CREATE TABLE vendors (id integer PRIMARY KEY);
+				CREATE TABLE assets (
+					id integer PRIMARY KEY, owner_teams text,
+					owner_id integer REFERENCES teams REFERENCES "org.units"
+						CONSTRAINT vendor_1 REFERENCES vendors
+						CONSTRAINT vendor_2 REFERENCES vendors
+				);
+				CREATE TABLE rooms (id integer PRIMARY KEY, door_id integer REFERENCES vendors);
+				CREATE TABLE door (id integer PRIMARY KEY, room_id integer REFERENCES rooms);
+			`);
+			expect(await read()).toEqual({
+				relations: [
+					// assets.owner_teams is a column.
+					'assets.owner_id_teams_id belongsTo teams (owner_id)',
+					'assets.owner_org_units belongsTo org.units (owner_id)',
+					// The two constraints to vendors are one relation.
+					'assets.owner_vendors belongsTo vendors (owner_id)',
+					'both_sides.id_guardians belongsTo guardians (id)',
+					'both_sides.id_parents belongsTo parents (id)',
+					'customers.orders hasMany orders (tenant_id,customer_id)',
+					'door.room belongsTo rooms (room_id)',
+					'employees.employees_employees hasMany employees (employees_id)',
+					'employees.employees_parent belongsTo employees (employees_id)',
+					'guardians.both_sides hasMany both_sides (id)',
+					'orders.tenant_customer_customers belongsTo customers (tenant_id,customer_id)',
+					'orders.tenant_region_code_regions belongsTo regions (tenant_id,region_code)',
+					'org.units.assets hasMany assets (owner_id)',
+					'parents.both_sides hasMany both_sides (id)',
+					'regions.orders hasMany orders (tenant_id,region_code)',
+					// door is the column door_id and the referencing table door.
+					'rooms.door_vendors belongsTo vendors (door_id)',
+					'rooms.room_door hasMany door (room_id)',
+					'staff.manager belongsTo staff (manager_id)',
+					'staff.manager_staff hasMany staff (manager_id)',
+					'staff.mentor belongsTo staff (mentor_id)',
+					'staff.mentor_staff hasMany staff (mentor_id)',
+					'teams.assets hasMany assets (owner_id)',
+					'vendors.assets hasMany assets (owner_id)',
+					'vendors.rooms hasMany rooms (door_id)',
+				],
+				warnings: [],
+			});
+		});
+
+		it('derives the names from the foreign keys between the tables it reads', async () => {
+			await run(`
+				CREATE TABLE teams (id integer PRIMARY KEY);
+				CREATE TABLE vendors (id integer PRIMARY KEY);
+				CREATE TABLE assets (
+					id integer PRIMARY KEY, owner_id integer REFERENCES teams REFERENCES vendors
+				);
+			`);
+			expect((await read(['assets', 'vendors'])).relations).toEqual([
+				'assets.owner belongsTo vendors (owner_id)',
 				'vendors.assets hasMany assets (owner_id)',
-				'org.units.assets hasMany assets (owner_id)',
-				'assets.supplier belongsTo owner_vendors (supplier_id)',
-				'owner_vendors.assets hasMany assets (supplier_id)',
-				'assets.owner_teams_2 belongsTo crews (owner_teams_2_id)',
-				'crews.assets hasMany assets (owner_teams_2_id)',
-				'both_sides.id belongsTo parents (id)',
-				'parents.both_sides hasMany both_sides (id)',
-				'guardians.both_sides hasMany both_sides (id)',
-				'employees.employees belongsTo employees (employees_id)',
-				'orders.tenant belongsTo customers (tenant_id,customer_id)',
-				'customers.orders hasMany orders (tenant_id,customer_id)',
-				'regions.orders hasMany orders (tenant_id,region_code)',
-				'posts.author belongsTo users (author_id)',
-				'users.posts hasMany posts (author_id)',
-				'posts.editor_code belongsTo users (editor_code)',
-				// Both constraints named assets_1 derive people.assets: the one on assets comes first.
-				'people.assets_vendors belongsTo vendors (assets_id)',
-				// owner_teams is a column and owner_teams_2 the name of a later relation.
-				'assets.owner_teams_3 belongsTo teams (owner_id)',
-				// owner_vendors is a table assets references.
-				'assets.owner_vendors_2 belongsTo vendors (owner_id)',
-				'assets.owner_vendors_3 belongsTo vendors (owner_id)',
-				// owner_vendors_3_assets is a column of vendors.
-				'vendors.owner_vendors_3_assets_2 hasMany assets (owner_id)',
-				'assets.owner_org_units belongsTo org.units (owner_id)',
-				'both_sides.id_guardians belongsTo guardians (id)',
-				'employees.employees_employees hasMany employees (employees_id)',
-				'orders.tenant_regions belongsTo regions (tenant_id,region_code)',
-				'users.editor_code_posts hasMany posts (editor_code)',
 			]);
 		});
 
-		it('reserves only the names of the tables it reads', async () => {
-			const model = await createPgAdapter(await getTestPool()).introspect({
-				schema: NAMES_SCHEMA,
-				include: ['assets', 'vendors'],
+		it('leaves out, with a warning, a relation whose every name is taken', async () => {
+			await run(`
+				CREATE TABLE teams (id integer PRIMARY KEY);
+				CREATE TABLE vendors (id integer PRIMARY KEY);
+				CREATE TABLE assets (
+					id integer PRIMARY KEY, owner_teams text, owner_id_teams_id text,
+					owner_id integer CONSTRAINT "to teams" REFERENCES teams REFERENCES vendors
+				);
+			`);
+			expect(await read()).toEqual({
+				relations: [
+					'assets.owner_vendors belongsTo vendors (owner_id)',
+					'teams.assets hasMany assets (owner_id)',
+					'vendors.assets hasMany assets (owner_id)',
+				],
+				warnings: [
+					'The belongsTo relation of foreign key "to teams" from table "assets" to table "teams" is left out of the model: "owner", "owner_teams" and "owner_id_teams_id" are also names of other relations or columns of "assets"',
+				],
 			});
-			expect([...model.relations.keys()]).toEqual([
-				'assets.owner',
-				'vendors.assets',
-				'assets.owner_vendors',
-				'vendors.owner_vendors_assets',
-			]);
 		});
 
-		it('navigates the relations whose derived name was taken', async () => {
+		// Each addition has a constraint name that sorts before the existing one.
+		it.each([
+			{
+				change: 'a second foreign key between two tables',
+				addition:
+					'ALTER TABLE posts ADD CONSTRAINT a FOREIGN KEY (editor_id) REFERENCES users',
+				before: [
+					'posts.writer belongsTo users (writer_id)',
+					'users.posts hasMany posts (writer_id)',
+				],
+				after: [
+					'posts.editor belongsTo users (editor_id)',
+					'posts.writer belongsTo users (writer_id)',
+					'users.editor_posts hasMany posts (editor_id)',
+					'users.writer_posts hasMany posts (writer_id)',
+				],
+			},
+			{
+				change: 'a second target for one column',
+				addition:
+					'ALTER TABLE posts ADD CONSTRAINT a FOREIGN KEY (writer_id) REFERENCES teams',
+				before: [
+					'posts.writer belongsTo users (writer_id)',
+					'users.posts hasMany posts (writer_id)',
+				],
+				after: [
+					'posts.writer_teams belongsTo teams (writer_id)',
+					'posts.writer_users belongsTo users (writer_id)',
+					'teams.posts hasMany posts (writer_id)',
+					'users.posts hasMany posts (writer_id)',
+				],
+			},
+			{
+				change: 'the same columns referencing another key',
+				addition:
+					'ALTER TABLE posts ADD CONSTRAINT a FOREIGN KEY (writer_id) REFERENCES users (code)',
+				before: [
+					'posts.writer belongsTo users (writer_id)',
+					'users.posts hasMany posts (writer_id)',
+				],
+				after: [
+					'posts.writer_id_users_code belongsTo users (writer_id)',
+					'posts.writer_id_users_id belongsTo users (writer_id)',
+					'users.writer_id_posts_code hasMany posts (writer_id)',
+					'users.writer_id_posts_id hasMany posts (writer_id)',
+				],
+			},
+			{
+				change: 'a constraint that repeats a foreign key',
+				addition:
+					'ALTER TABLE posts ADD CONSTRAINT a FOREIGN KEY (writer_id) REFERENCES users',
+				before: [
+					'posts.writer belongsTo users (writer_id)',
+					'users.posts hasMany posts (writer_id)',
+				],
+				after: [
+					'posts.writer belongsTo users (writer_id)',
+					'users.posts hasMany posts (writer_id)',
+				],
+			},
+			{
+				change: 'a composite key with the same first column',
+				start:
+					'ALTER TABLE posts ADD CONSTRAINT y FOREIGN KEY (tenant_id, team_id) REFERENCES members',
+				addition:
+					'ALTER TABLE posts ADD CONSTRAINT a FOREIGN KEY (tenant_id, lead_id) REFERENCES members',
+				before: [
+					'members.posts hasMany posts (tenant_id,team_id)',
+					'posts.tenant belongsTo members (tenant_id,team_id)',
+					'posts.writer belongsTo users (writer_id)',
+					'users.posts hasMany posts (writer_id)',
+				],
+				after: [
+					'members.tenant_lead_posts hasMany posts (tenant_id,lead_id)',
+					'members.tenant_team_posts hasMany posts (tenant_id,team_id)',
+					'posts.tenant_lead_members belongsTo members (tenant_id,lead_id)',
+					'posts.tenant_team_members belongsTo members (tenant_id,team_id)',
+					'posts.writer belongsTo users (writer_id)',
+					'users.posts hasMany posts (writer_id)',
+				],
+			},
+			{
+				change: 'a table named like the longer name of a relation',
+				start:
+					'ALTER TABLE posts ADD CONSTRAINT y FOREIGN KEY (editor_id) REFERENCES users',
+				addition:
+					'CREATE TABLE writer_posts (id integer PRIMARY KEY, user_id integer CONSTRAINT a REFERENCES users)',
+				before: [
+					'posts.editor belongsTo users (editor_id)',
+					'posts.writer belongsTo users (writer_id)',
+					'users.editor_posts hasMany posts (editor_id)',
+					'users.writer_posts hasMany posts (writer_id)',
+				],
+				after: [
+					'posts.editor belongsTo users (editor_id)',
+					'posts.writer belongsTo users (writer_id)',
+					'users.editor_posts hasMany posts (editor_id)',
+					'users.user_writer_posts hasMany writer_posts (user_id)',
+					'users.writer_id_posts_id hasMany posts (writer_id)',
+					'writer_posts.user belongsTo users (user_id)',
+				],
+			},
+		])(
+			'never gives a name to another foreign key after $change (#1814)',
+			async ({ start, addition, before, after }) => {
+				await run(`
+				CREATE TABLE users (id integer PRIMARY KEY, code integer UNIQUE);
+				CREATE TABLE teams (id integer PRIMARY KEY);
+				CREATE TABLE members (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
+				CREATE TABLE posts (
+					id integer PRIMARY KEY, editor_id integer,
+					tenant_id integer, team_id integer, lead_id integer,
+					writer_id integer CONSTRAINT z REFERENCES users
+				);
+				${start ?? ''}
+			`);
+				expect((await read()).relations).toEqual(before);
+				await run(addition);
+				expect(await read()).toEqual({ relations: after, warnings: [] });
+			},
+		);
+
+		it('refuses the former name and reads the rows of the new ones (#1814)', async () => {
+			await run(`
+				CREATE TABLE users (id integer PRIMARY KEY, name text);
+				CREATE TABLE posts (
+					id integer PRIMARY KEY, editor_id integer,
+					writer_id integer CONSTRAINT z REFERENCES users
+				);
+				INSERT INTO users VALUES (1, 'Ada'), (2, 'Grace');
+				INSERT INTO posts (id, writer_id, editor_id) VALUES (10, 1, 2), (11, 1, NULL);
+			`);
 			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
-			const schema = await getSchemaFromDb(adapter, {
-				schema: NAMES_SCHEMA,
-				tables: ['users', 'posts', 'customers', 'regions', 'orders'],
-			});
-			const orm = createOrm({ schema, adapter });
+			const connect = async () =>
+				createOrm({
+					schema: await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA }),
+					adapter,
+					strictMode: true,
+				});
+			const written = [
+				{ id: 10, editor_id: 2, writer_id: 1 },
+				{ id: 11, editor_id: null, writer_id: 1 },
+			];
+			const posts = (orm: Awaited<ReturnType<typeof connect>>, name: string) =>
+				orm.select('users').include(name).orderBy('id').all();
 
-			expect(
-				await orm
-					.select('orders')
-					.include('tenant_regions')
-					.orderBy('id')
-					.all(),
-			).toEqual([
-				{
-					id: 1,
-					tenant_id: 7,
-					customer_id: 3,
-					region_code: 4,
-					tenant_regions: { tenant_id: 7, id: 3, code: 4 },
-				},
-				{
-					id: 2,
-					tenant_id: 7,
-					customer_id: 3,
-					region_code: null,
-					tenant_regions: null,
-				},
+			expect(await posts(await connect(), 'posts')).toEqual([
+				{ id: 1, name: 'Ada', posts: written },
+				{ id: 2, name: 'Grace', posts: [] },
 			]);
-			expect(
-				await orm
-					.select('users')
-					.include('editor_code_posts')
-					.orderBy('id')
-					.all(),
-			).toEqual([
-				{
-					id: 1,
-					code: 2,
-					name: 'Ada',
-					editor_code_posts: [{ id: 11, author_id: 1, editor_code: 2 }],
-				},
-				{
-					id: 2,
-					code: 1,
-					name: 'Grace',
-					editor_code_posts: [{ id: 10, author_id: 1, editor_code: 1 }],
-				},
+			await run(
+				'ALTER TABLE posts ADD CONSTRAINT a FOREIGN KEY (editor_id) REFERENCES users',
+			);
+			const orm = await connect();
+			await expect(posts(orm, 'posts')).rejects.toMatchObject({
+				name: 'AmbiguousRelationError',
+				options: ['editor_posts', 'writer_posts'],
+			});
+			expect(await posts(orm, 'writer_posts')).toEqual([
+				{ id: 1, name: 'Ada', writer_posts: written },
+				{ id: 2, name: 'Grace', writer_posts: [] },
+			]);
+			expect(await posts(orm, 'editor_posts')).toEqual([
+				{ id: 1, name: 'Ada', editor_posts: [] },
+				{ id: 2, name: 'Grace', editor_posts: [written[0]] },
 			]);
 		});
+	});
+
+	describe('table patterns', () => {
+		const GLOB_SCHEMA = 'introspection_table_patterns';
+		const LITERAL = String.raw`a.b+c^d$e{1}f(g)|h[i]j\k`;
+		const TABLES = [
+			LITERAL,
+			`${LITERAL}_old`,
+			'log?',
+			'log1',
+			'log_a',
+			'log1_a',
+			'log\n_a',
+			'log\u{1F4C1}_a',
+			'log12_a',
+			'log12_archive',
+			'tenant.v1_data',
+			'tenant.v1_eu_data',
+			'tenant.v1_eu_data_archive',
+			'tenant-v1_data',
+			'tenantXv1_data',
+			'Tenant.v1_data',
+			'old_tenant.v1_data',
+			String.raw`tenant\archive`,
+		];
+
+		beforeAll(async () => {
+			await dropSchema(GLOB_SCHEMA);
+			await createSchema(GLOB_SCHEMA);
+			await (await getTestPool()).query(
+				TABLES.map(
+					(table) => `CREATE TABLE ${GLOB_SCHEMA}."${table}" (id integer);`,
+				).join('\n'),
+			);
+		});
+
+		afterAll(async () => {
+			await dropSchema(GLOB_SCHEMA);
+		});
+
+		it.each([
+			[
+				'tenant.v1*',
+				['tenant.v1_data', 'tenant.v1_eu_data', 'tenant.v1_eu_data_archive'],
+			],
+			['tenant.v1*_data', ['tenant.v1_data', 'tenant.v1_eu_data']],
+			['tenant*.v1_data', ['tenant.v1_data']],
+			['tenant-v1*', ['tenant-v1_data']],
+			['tenant.v1*_data_*', ['tenant.v1_eu_data_archive']],
+			[String.raw`tenant\*`, [String.raw`tenant\archive`]],
+			[`${LITERAL}*`, [LITERAL, `${LITERAL}_old`]],
+			['log?_*', ['log1_a']],
+			['log*_?', ['log_a', 'log1_a', 'log\u{1F4C1}_a', 'log12_a']],
+			['log??_*', ['log\u{1F4C1}_a', 'log12_a', 'log12_archive']],
+			['log?', ['log?']],
+			['*_a', ['log_a', 'log1_a', 'log\u{1F4C1}_a', 'log12_a']],
+			['tenant.v1_data', ['tenant.v1_data']],
+		])(
+			'selects and excludes tables with %s (#1548)',
+			async (pattern, matches) => {
+				const adapter = createPgAdapter(await getTestPool());
+				const read = async (filter: {
+					include?: string[];
+					exclude?: string[];
+				}) =>
+					[
+						...(
+							await adapter.introspect({ schema: GLOB_SCHEMA, ...filter })
+						).tables.keys(),
+					].sort();
+
+				expect(await read({ include: [pattern] })).toEqual([...matches].sort());
+				expect(await read({ exclude: [pattern] })).toEqual(
+					TABLES.filter((table) => !matches.includes(table)).sort(),
+				);
+			},
+		);
 	});
 
 	describe('live foreign-key facts', () => {

@@ -200,7 +200,7 @@ describe('Logger', () => {
 		});
 
 		describe('return value — the dedup-poisoning fix contract', () => {
-			// Callers that dedup (the reserved-word warning) rely on this return
+			// Callers that dedup rely on this return
 			// value to decide whether to consume their dedup slot. If emitWarning
 			// reported "emitted" for a suppressed call, a suppressed access would
 			// permanently poison the dedup for every later, non-suppressed caller.

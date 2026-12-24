@@ -2,8 +2,9 @@
  * DDL Phase: Constraints
  *
  * Generates ALTER TABLE ADD CONSTRAINT statements for:
- * 1. Foreign keys (always included — no capability flag, FKs are core SQL)
- * 2. Check constraints (guarded by supportsDDLCheckConstraints)
+ * 1. Multi-column UNIQUE constraints, declared or of an introspected snapshot
+ * 2. Foreign keys (always included — no capability flag, FKs are core SQL)
+ * 3. Check constraints (guarded by supportsDDLCheckConstraints)
  *
  * Runs after CREATE TABLE to handle circular FK dependencies.
  *
@@ -19,6 +20,7 @@ import { isEngineCanonicalCheck } from '../../expression-provenance.js';
 import { validateCheckExpression } from '../../validate.js';
 import { generateAlterTableAddFK } from '../ddl-generator.js';
 import { escapeCanonicalSqlLiterals } from '../rendered-sql.js';
+import { addUniqueConstraintSQL } from '../unique-constraint.js';
 import { type PhaseContext, sup } from './types.js';
 import {
 	qualifyTableIdent as qualifyTable,
@@ -26,7 +28,7 @@ import {
 } from './utils.js';
 
 /**
- * Generate ALTER TABLE ADD CONSTRAINT statements for foreign keys and check constraints.
+ * Generate ALTER TABLE ADD CONSTRAINT statements for UNIQUE, foreign key and check constraints.
  *
  * @param ctx - Phase context
  * @returns Array of DDL statements
@@ -34,6 +36,11 @@ import {
 export function generateConstraintsPhase(ctx: PhaseContext): string[] {
 	const { tables, schemaName, caps } = ctx;
 	const statements: string[] = [];
+
+	// A foreign key can reference one of these keys, so they come first.
+	for (const constraint of ctx.uniqueConstraints ?? []) {
+		statements.push(addUniqueConstraintSQL(constraint, schemaName));
+	}
 
 	// FK constraints (two-pass approach: tables first, then FKs to handle circularity)
 	for (const table of tables) {

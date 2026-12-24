@@ -19,7 +19,12 @@ import type { BatchValuesOptions, BatchValuesRef } from './batch-values.js';
 import { batchValues } from './batch-values.js';
 import { coerceReference, type ReferenceLeaf } from './coerce.js';
 import type { OrmCompilation } from './compile-cache.js';
-import { CteBuilder, withCteSourceModel } from './cte-builder.js';
+import {
+	CteBuilder,
+	type CteOptions,
+	readCteMaterialized,
+	withCteSourceModel,
+} from './cte-builder.js';
 import { ExecutionError, InvalidOperationError } from './errors.js';
 import { eq } from './filters.js';
 import {
@@ -1133,6 +1138,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 
 		withCte<Name extends string>(
 			name: Name,
+			options?: CteOptions,
 		): CteBuilder<DB, never, false, Name> {
 			return setReadHooks(
 				withCteSourceModel(
@@ -1153,6 +1159,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 								return new UpsertBuilder({ table, ...mutationOpts, cteChain });
 							},
 						},
+						readCteMaterialized(options),
 					),
 					compilation?.sourceModel,
 				),

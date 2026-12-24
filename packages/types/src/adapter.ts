@@ -226,10 +226,12 @@ export interface TransactionOptions extends TransactionBeginOptions {
 	readonly idleInTransactionTimeoutMs?: number;
 	/** PostgreSQL 17+ physical transaction limit in milliseconds, starting when set. Expiry ends the session. */
 	readonly transactionTimeoutMs?: number;
+	/** Rejects the transaction when it aborts before the commit starts, including while it waits for a pool connection. */
 	readonly signal?: AbortSignal;
 }
 
 export interface PinnedConnectionOptions {
+	/** Rejects the call when it aborts before the callback completes, including while it waits for a pool connection. */
 	readonly signal?: AbortSignal;
 }
 
@@ -686,7 +688,7 @@ export interface IntrospectionOptions {
 	readonly schema?: string;
 	/** Tables to include (default: all). Applied before exclude. */
 	readonly include?: readonly string[];
-	/** Tables to exclude (glob patterns: * matches any chars) */
+	/** Tables to exclude, as names or as patterns the adapter describes. */
 	readonly exclude?: readonly string[];
 }
 

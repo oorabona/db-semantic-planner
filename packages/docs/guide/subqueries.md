@@ -99,6 +99,54 @@ expression column: `subquery('posts').select(fn('lower', exprRef('title')))` giv
 posts …)`, `.select(orm.tables.users.name)` reads the enclosing query's column. An expression column serves the
 scalar positions (`.asExpr()`, a comparison operand); `inSubquery` takes a field only and refuses it.
 
+### Counting: aggregate or scalar subquery
+
+Both forms count employees per department, and they return different rows:
+
+- `fn('count', star())` is an aggregate over the query's own rows. With `.groupBy()`, the result has one row per
+  group instead of one row per employee.
+- `subquery('employees').count()` counts the rows of another source. The result keeps one row per department, and
+  the count is one more column.
+
+```typescript
+import { schema, createOrm, ref, subquery, outerRef, eq, fn, star } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({
+  departments: { id: 'integer', name: 'string' },
+  employees: { id: 'integer', departmentId: ref('departments') },
+} as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+// Aggregate: one row per departmentId found in employees
+orm.select('employees')
+  .columns(['departmentId', fn('count', star()).as('headcount')])
+  .groupBy(['departmentId'])
+  .dump();
+// SQL: SELECT employees."departmentId", count(*) AS headcount
+//      FROM employees GROUP BY employees."departmentId"
+
+// Scalar subquery: one row per department
+orm.select('departments')
+  .columns([
+    'id',
+    'name',
+    subquery('employees')
+      .where(eq('departmentId', outerRef('id')))
+      .count()
+      .asExpr('headcount'),
+  ])
+  .dump();
+// SQL: SELECT departments.id, departments.name,
+//        (SELECT count(*) FROM employees WHERE employees."departmentId" = departments.id) AS headcount
+//      FROM departments
+```
+
+A department without employees is absent from the first result, because no row of `employees` names it. It is
+present in the second, with a count of `0`. Use the aggregate to summarize the rows you are reading, and the scalar
+subquery to add a count to rows you want to keep. Without the `outerRef()` condition, every department gets the count
+of all employees.
+
 ---
 
 ## Pattern: EXISTS with the `exists()` builder
@@ -239,8 +287,69 @@ orm
   // SQL: INSERT INTO posts (id, "authorId") WITH recent AS (SELECT posts.id, posts."authorId" FROM posts
   //        WHERE posts.score = $1 AND posts."authorId" = $2) SELECT recent.id, recent."authorId" FROM recent
   ```
-- PostgreSQL inlines a CTE that is read once and has no side effects, so the outer query's conditions can reach
-  its body; a CTE read more than once stays an optimisation fence.
+
+### Keep a CTE apart, or let PostgreSQL merge it
+
+By default PostgreSQL can merge a CTE that is read once into the query that reads it, which may let the outer
+conditions reach its body, and computes a CTE that is read several times once, apart. A body with a volatile function
+or a row lock always stays apart. The `materialized` option of `withCte` changes the default for the CTE it names:
+
+```typescript
+import { createOrm, eq, exprRef, schema } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const company = schema({
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    name: 'text',
+    departmentId: 'integer',
+  },
+});
+const orm = createOrm({ schema: company, adapter: createPgCompileOnlyAdapter() });
+
+// Find the department's employees first, then sort them.
+orm
+  .withCte('team', { materialized: true })
+  .as(orm.select('employees').columns(['id', 'name']).where(eq('departmentId', 7)))
+  .query((db) => db.select('team').columns(['id', 'name']).orderBy('id', 'desc').limit(10))
+  .dump();
+// SQL: WITH team AS MATERIALIZED (SELECT employees.id, employees.name FROM employees
+//        WHERE employees."departmentId" = $1)
+//      SELECT team.id, team.name FROM team ORDER BY team.id DESC LIMIT 10
+
+// Employees who have the name of employee 5, that employee included: one read can use an index on id,
+// the other an index on name.
+orm
+  .withCte('staff', { materialized: false })
+  .as(orm.select('employees').columns(['id', 'name']))
+  .query((db) =>
+    db
+      .select('staff')
+      .join('staff', { as: 'namesake', on: eq('staff.name', exprRef('namesake.name')) })
+      .columns(['id', 'name'])
+      .where(eq('namesake.id', 5)),
+  )
+  .dump();
+// SQL: WITH staff AS NOT MATERIALIZED (SELECT employees.id, employees.name FROM employees)
+//      SELECT staff.id, staff.name FROM staff JOIN staff AS namesake ON staff.name = namesake.name
+//      WHERE namesake.id = $1
+```
+
+- **`materialized: true`** emits `AS MATERIALIZED`: a CTE that is read is planned on its own, without the conditions,
+  order and limit of the query that reads it. Use it when merging leads PostgreSQL to a worse plan. In the first
+  query above, it may otherwise walk the primary key backwards until it has met ten employees of the department:
+  on PostgreSQL 18 with 500,000 employees and an index on `departmentId`, where the 2,000 of department 7 have the
+  lowest ids, the merged query read about 4,000 buffers and the materialized one 15.
+- **`materialized: false`** emits `AS NOT MATERIALIZED`: PostgreSQL may merge the CTE into each query that reads it. Use
+  it when the CTE is read several times and each read is selective, so that each can use an index: on the same
+  employees, with an index on `name`, the second query read about 2,700 buffers by default and 17 with the option. A merged
+  CTE may be computed once per read, which costs more when its body is expensive and the reads are not selective.
+- **Omitted**, PostgreSQL decides. Compare the plans with `EXPLAIN (ANALYZE, BUFFERS)` on your data before choosing.
+
+The option belongs to one CTE: each `withCte` of a chain takes its own. Whatever the choice, PostgreSQL does not run a
+SELECT CTE that nothing reads. The choice would have no effect on a recursive CTE,
+which PostgreSQL never merges, so `orm.recursive()` does not take it. The option needs the `@dbsp/adapter-pgsql` of
+the same release as `@dbsp/core`.
 
 ## Common pitfalls
 
@@ -290,7 +399,7 @@ EXISTS and NOT EXISTS accept a projection-free body. An explicit projection rais
 With a model, a scalar subquery used as a value — in `.columns()`, `.orderBy()`, a HAVING operand, a WHERE expression, or inside `fn`, `op`, CASE or FILTER — is planned as a nested select by the same resolver as a root query, inside its enclosing query:
 
 - Its GROUP BY, HAVING, DISTINCT, DISTINCT ON, ORDER BY, LIMIT, OFFSET, expression projections and lock compile as they do at the root, and its SQL is the root SQL of the same query apart from its alias and the `outerRef()` correlation.
-- Its default filter applies once, first in its WHERE, as at the root. A query builder passed directly, or its `.asExpr(alias)`, keeps its own filter policy: `orm.select(...)` carries its ORM's default filters, `orm.withoutDefaultFilters().select(...)` carries none, whatever the enclosing query uses. A `subquery(table)` builder has no policy of its own and reads the filters in force where it is planned; in a mutation WHERE, a body without its own policy is not filtered. Predicate subqueries keep these filter policies too. For EXISTS and NOT EXISTS, pass a projection-free `orm.select(...)` or a projection-free query wrapped in `SubqueryExpression`. IN accepts a body that projects one named field.
+- Its default filter applies once, first in its WHERE, as at the root. A query builder passed directly, or its `.asExpr(alias)`, keeps its own filter policy: `orm.select(...)` carries its ORM's default filters, `orm.withoutDefaultFilters().select(...)` carries none, whatever the enclosing query uses. A `subquery(table)` builder has no policy of its own and reads the filters in force where it is planned; in a mutation WHERE, a body without its own policy is not filtered. Predicate subqueries keep these filter policies too. For EXISTS and NOT EXISTS, pass a projection-free `orm.select(...)`, a projection-free `subquery(table)` or a projection-free query wrapped in `SubqueryExpression`. IN accepts a body that projects one named field.
 - A body issued by an ORM builder uses that builder's declared table, column and relation names. For PostgreSQL, the builder and the enclosing statement must have the same effective schema scope and adapter naming convention, including the default `dbCasing`. Use `withSchema()` on both when you need explicit qualification. Two unqualified builders use the executing connection's search path. A body issued by a builder without a PostgreSQL adapter uses the enclosing statement's naming convention.
 - Its alias is its table name when no range of the statement uses that name, otherwise `<table>_1`, `<table>_2`…, skipping every name a FROM can read: a model table, an NQL binding or a CTE (cut to 63 bytes).
 - Its plan warnings, raw SQL included, follow the enclosing query's own warnings in that query's `PlanReport.warnings`. A body in a mutation WHERE or in a recursive `start.where` has no such report, so its warnings are not surfaced.

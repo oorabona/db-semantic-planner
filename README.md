@@ -63,6 +63,8 @@ See the [full comparison](https://oorabona.github.io/db-semantic-planner/compari
 
 ### Install
 
+dbsp supports Node.js 22 and later; `@dbsp/cli` needs 22.12, the minimum of one of its dependencies. On the 26 line, use 26.15.1 or later: earlier releases have a [critical vulnerability in `JSON.parse`](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability). CI runs every suite on Node.js 26, and the unit and end-to-end suites on Node.js 22 as well.
+
 dbsp supports PostgreSQL 15 through 18. The catalogue test matrix covers each supported major.
 
 ```bash
@@ -234,18 +236,15 @@ const dump = orm.select('users').where(eq('active', true))
 // dump.meta?.correlationId === requestId
 ```
 
-**Silencing DX Warnings** — The reserved-word column-access hint (`'dx'`) warns once per process. Using a `raw()` expression emits a `'runtime'` warning on each non-production compile. Silence `'dx'` per ORM instance or with an environment variable.
+**Silencing warnings** — Using a `raw()` expression emits a warning on each non-production compile. Replace the logger to silence or redirect it:
 
 ```typescript
-const orm2 = createOrm({ schema: db, adapter, suppressDxWarnings: true });
+import { setLogger, silentLogger } from '@dbsp/core';
+
+setLogger(silentLogger);
 ```
 
-```bash
-# Or globally, for the whole process (e.g. in CI or a REPL):
-DBSP_SUPPRESS_DX_WARNINGS=1 node app.js
-```
-
-See [Production: Observability & Logging](https://oorabona.github.io/db-semantic-planner/guide/production#observability--logging) for `setLogger()`/`silentLogger` and the full suppression precedence.
+See [Production: Observability & Logging](https://oorabona.github.io/db-semantic-planner/guide/production#observability--logging) for the warning categories and what silences each.
 
 ---
 

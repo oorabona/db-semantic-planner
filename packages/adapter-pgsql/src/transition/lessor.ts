@@ -10,6 +10,13 @@ import type {
 	TransitionQueryClient,
 } from '@dbsp/types';
 import type { Pool, PoolClient } from 'pg';
+import {
+	connectPgCheckout,
+	endPgCheckout,
+	lostPgCheckout,
+	pgCheckoutEnding,
+	queryPgCheckout,
+} from '../pool-checkout.js';
 import { classifyPgWrite } from './database-writability.js';
 
 export type PgTransitionRunLockResult<T> =
@@ -106,7 +113,7 @@ export function createPgTransitionLessor(pool: Pool): TransitionLessor {
 export async function acquirePgTransitionClient(
 	pool: Pool,
 ): Promise<PgTransitionClientLease> {
-	const client = await pool.connect();
+	const client = await connectPgCheckout(pool);
 	// Capture the way to close this connection before reading the member that
 	// decides whether it must be closed, so a getter cannot remove the only
 	// cleanup left on the very path that needs it.
@@ -114,6 +121,7 @@ export async function acquirePgTransitionClient(
 	const release = readMember(client, 'release');
 	const query = readMember(client, 'query');
 	if (typeof release !== 'function' || typeof query !== 'function') {
+		if (client) endPgCheckout(client);
 		if (typeof release === 'function') {
 			const rejection = new Error(
 				'createPgTransitionLessor acquired a malformed pg lease without query(); ' +
@@ -141,16 +149,22 @@ export async function acquirePgTransitionClient(
 				'acquired lease could be returned. Pass a pg Pool.',
 		);
 	}
+	let released = false;
+	const releaseLease = (error?: unknown) => {
+		// The client of a second release may already serve another caller.
+		const lost = released ? undefined : endPgCheckout(client);
+		released = true;
+		return release.call(client, error || lost);
+	};
+	const send = (sql: string, params?: unknown) =>
+		queryPgCheckout<{
+			readonly rows: readonly Record<string, unknown>[];
+		}>(client, () => query.call(client, sql, params));
 	try {
-		await configurePgUtf8({
-			query: (sql, params) => query.call(client, sql, params),
-		});
+		await configurePgUtf8({ query: send });
 	} catch (error) {
 		try {
-			release.call(
-				client,
-				error instanceof Error ? error : new Error(String(error)),
-			);
+			releaseLease(error instanceof Error ? error : new Error(String(error)));
 		} catch {
 			// The UTF-8 acquisition failure remains the useful result.
 		}
@@ -158,8 +172,8 @@ export async function acquirePgTransitionClient(
 	}
 	return Object.freeze({
 		client,
-		query: (sql: string, params?: unknown) => query.call(client, sql, params),
-		release: (error?: unknown) => release.call(client, error),
+		query: send,
+		release: releaseLease,
 	});
 }
 
@@ -174,7 +188,7 @@ export async function withPgTransitionRunLock<T>(
 	runId: string,
 	callback: (target: ExclusiveTransitionTarget) => Promise<T>,
 ): Promise<PgTransitionRunLockResult<T>> {
-	const client = await pool.connect();
+	const client = await connectPgCheckout(pool);
 	const key = advisoryKey(runId);
 	let locked = false;
 	let bodyFailed = false;
@@ -195,9 +209,9 @@ export async function withPgTransitionRunLock<T>(
 	const query = async (sql: string, params?: unknown) => {
 		refuseAfterLeaseReleaseFailure();
 		try {
-			return (await client.query(sql, params as never)) as {
-				readonly rows: readonly Record<string, unknown>[];
-			};
+			return (await queryPgCheckout(client, () =>
+				client.query(sql, params as never),
+			)) as { readonly rows: readonly Record<string, unknown>[] };
 		} catch (error) {
 			if (isDeadPgConnectionError(error))
 				deadConnectionFailure = asError(error);
@@ -247,6 +261,8 @@ export async function withPgTransitionRunLock<T>(
 					try {
 						await assertDurablePlanOperationInvariants(query, key, invariants);
 					} catch (error) {
+						// The check cannot run either: report why the operation failed.
+						if (queryFailure && lostPgCheckout(client)) throw queryFailure;
 						planOperationViolatedInvariant = true;
 						throw error;
 					}
@@ -305,7 +321,7 @@ export async function withPgTransitionRunLock<T>(
 						'PostgreSQL transition run lock cleanup failed: pg_advisory_unlock did not confirm ownership',
 					);
 			} catch (error) {
-				if (!isDeadPgConnectionError(error))
+				if (!pgCheckoutEnding(client) && !isDeadPgConnectionError(error))
 					cleanupFailure = new Error(
 						`PostgreSQL transition run lock cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
 					);
@@ -317,6 +333,7 @@ export async function withPgTransitionRunLock<T>(
 		// destroys a client when release receives a truthy error, which is the only
 		// safe cleanup because PostgreSQL releases session locks on disconnect.
 		try {
+			const lost = endPgCheckout(client);
 			const returned = client.release(
 				leaseReleaseFailure ??
 					cleanupFailure ??
@@ -330,7 +347,7 @@ export async function withPgTransitionRunLock<T>(
 						? new Error(
 								'PostgreSQL transition plan operation violated the exclusive session invariants',
 							)
-						: undefined),
+						: lost),
 			);
 			void Promise.resolve(returned).catch(() => undefined);
 		} catch {

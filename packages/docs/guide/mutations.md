@@ -323,6 +323,9 @@ accepted. The text of a `sql()` marker is not analysed.
 `excluded` (the row proposed by an upsert) is not visible to expressions: write `sql('excluded.price')`, or call
 `doUpdate()` without arguments to set every non-conflict column from it.
 
+In a string constant of a `sql()` fragment, a backslash is an ordinary character: `sql("concat('C:\\temp', '')")`
+stores `C:\temp` whether PostgreSQL's `standard_conforming_strings` is on or off.
+
 Plain objects in assignments bind whole, including `{ kind: 'param', value }`
 and `{ kind: 'ref', column, outer: true }`. Use `param(value)` to specify a
 parameter or `outerRef(column)` to refer to an enclosing query. Only a

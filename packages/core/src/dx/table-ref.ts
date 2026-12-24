@@ -216,7 +216,8 @@ interface RelationRefBase<
 	readonly [BRAND]: 'RelationRef';
 
 	/**
-	 * Phantom type for the related records.
+	 * Phantom type for the related records. A target column named `_type` is
+	 * also its ColumnRef.
 	 * @internal Used for result type inference with include().
 	 */
 	readonly _type: TTargetType;

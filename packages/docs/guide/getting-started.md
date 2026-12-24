@@ -114,7 +114,7 @@ const db = schema({
 `ref()` declares a foreign-key relation. The planner auto-infers `belongsTo` (N:1) and `hasMany` (1:N) directions from FK placement. `nullable: true` in a column definition makes the column optional — the TypeScript type becomes `T | null`.
 
 ::: info Schema from database
-Already have a database? Use `dbsp introspect` to generate the schema from your existing tables. See the [CLI guide](/guide/production) for details.
+Already have a database? Use `dbsp introspect` to generate the schema file from your existing tables, or read it when the program starts with [`getSchemaFromDb()`](/guide/schema#reading-a-schema-from-postgresql).
 :::
 
 ---

@@ -12,6 +12,7 @@ vi.mock('pg', () => {
 	class MockPool {
 		query = mockQuery;
 		end = mockEnd;
+		on = vi.fn();
 		connect = mockConnect;
 	}
 	return { default: { Pool: MockPool } };

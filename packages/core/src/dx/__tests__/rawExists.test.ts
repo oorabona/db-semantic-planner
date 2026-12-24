@@ -10,7 +10,7 @@ import { createMockAdapter } from '../test-utils.js';
 const NOT_A_SUBQUERY =
 	'this builder is not a subquery; use orm.select(...), subquery(table) or a SubqueryExpression';
 const EXPECTED_SUBQUERY =
-	'expected a projection-free orm.select(...) or SubqueryExpression';
+	'expected a projection-free orm.select(...), subquery(table) or SubqueryExpression';
 const sessionsIntent: QueryIntent = {
 	type: 'select',
 	from: 'sessions',
@@ -43,6 +43,23 @@ describe('rawExists', () => {
 	it('takes a SubqueryExpression as its body, unchanged (ADR 0011 delivery 5)', () => {
 		const sq = new SubqueryExpression(sessionsIntent);
 		expect(rawExists(sq).subquery).toBe(sessionsIntent);
+	});
+
+	it('takes a subquery() body without a projection (#1734)', () => {
+		const body = subquery('bans').where(eq('userId', 1));
+		const intent = {
+			type: 'select',
+			from: 'bans',
+			where: { kind: 'comparison', field: 'userId', operator: 'eq', value: 1 },
+		};
+		expect(rawExists(body)).toStrictEqual({
+			kind: 'rawExists',
+			subquery: intent,
+		});
+		expect(rawNotExists(body)).toStrictEqual({
+			kind: 'rawNotExists',
+			subquery: intent,
+		});
 	});
 
 	it('R2 refuses a mutation builder by name (ADR 0011 delivery 5)', () => {

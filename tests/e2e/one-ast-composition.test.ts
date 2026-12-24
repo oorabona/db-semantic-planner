@@ -746,6 +746,21 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			).resolves.toEqual([]);
 		});
 
+		it('reads the rows an unprojected subquery() body matches (#1734)', async () => {
+			const orm = await readOrm();
+			const scored = rawExists(
+				subquery('p05_scores').where(
+					eq('score', outerRef('p05_targets.score')),
+				),
+			);
+			const read = () =>
+				orm.select('p05_targets').columns(['id']).orderBy('id');
+			expect({
+				exists: await read().where(scored).all(),
+				absent: await read().where(not(scored)).all(),
+			}).toStrictEqual({ exists: [{ id: 1 }, { id: 2 }], absent: [{ id: 3 }] });
+		});
+
 		it('distinguishes filtered input and COUNT output in both EXISTS polarities', async () => {
 			await withRollback(async (client) => {
 				await client.query(`
@@ -955,7 +970,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					const query = vi.spyOn(client, 'query');
 					const source = () => orm.select('p05_scores').where(or());
 					const diagnostic =
-						'An EXISTS or NOT EXISTS body cannot have an explicit projection. Use a projection-free orm.select(...) or SubqueryExpression to test source rows with the same filters. To test rows produced by the projection, put it in a separate source and use a projection-free body to read it. Verify the matched rows before writing.';
+						'An EXISTS or NOT EXISTS body cannot have an explicit projection. Remove the projection to test source rows with the same filters. To test rows produced by the projection, put it in a separate source and use a projection-free body to read it. Verify the matched rows before writing.';
 					const projections =
 						issue === '#1010'
 							? [
@@ -1770,6 +1785,104 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				expect(hook).toHaveBeenCalledTimes(1);
 			},
 		);
+
+		it('lets a CTE choose whether PostgreSQL keeps it apart (#1735)', async () => {
+			await withBorrowed(async (client, adapter) => {
+				const orm = createOrm({
+					schema: schema({ nodes: { id, parent_id: 'integer' } }),
+					adapter,
+				}).withSchema(SCHEMA);
+				const run = async (reads: 1 | 2, materialized?: boolean) => {
+					const query = orm
+						.withCte('picked', { materialized })
+						.as(orm.select('nodes').columns(['id', 'parent_id']))
+						.query((db) => {
+							const once = db
+								.select('picked')
+								.columns(['id', 'parent_id'])
+								.where(gte('id', 5))
+								.orderBy('id');
+							return reads === 1
+								? once
+								: once.join('picked', {
+										as: 'again',
+										on: eq('picked.id', exprRef('again.id')),
+									});
+						});
+					const submitted = vi.spyOn(client, 'query');
+					let statement: { text: string; values: unknown[] };
+					try {
+						expect(await query.all()).toStrictEqual([
+							{ id: 5, parent_id: 4 },
+							{ id: 6, parent_id: 5 },
+						]);
+						const statements = submitted.mock.calls
+							.map(([config]) => config as unknown as typeof statement)
+							.filter(({ text }) => text?.startsWith('WITH picked AS '));
+						expect(statements).toHaveLength(1);
+						statement = statements[0] as typeof statement;
+					} finally {
+						submitted.mockRestore();
+					}
+					const { rows } = await client.query(
+						`EXPLAIN (FORMAT JSON) ${statement.text}`,
+						statement.values,
+					);
+					const keptApart = (node: {
+						'Node Type': string;
+						'CTE Name'?: string;
+						Plans?: never[];
+					}): boolean =>
+						(node['Node Type'] === 'CTE Scan' &&
+							node['CTE Name'] === 'picked') ||
+						(node.Plans ?? []).some(keptApart);
+					return keptApart(rows[0]['QUERY PLAN'][0].Plan);
+				};
+				expect({
+					onceDefault: await run(1),
+					onceKept: await run(1, true),
+					twiceDefault: await run(2),
+					twiceMerged: await run(2, false),
+				}).toStrictEqual({
+					onceDefault: false,
+					onceKept: true,
+					twiceDefault: true,
+					twiceMerged: false,
+				});
+			});
+		});
+
+		it('executes an INSERT that ends a chain with the choice of its CTE (#1735)', async () => {
+			await withBorrowed(async (client, adapter) => {
+				const orm = createOrm({
+					schema: schema({ widgets: { id }, widget_archive: { id } }),
+					adapter,
+				}).withSchema(SCHEMA);
+				const submitted = vi.spyOn(client, 'query');
+				try {
+					expect(
+						await orm
+							.withCte('candidate', { materialized: true })
+							.as(orm.select('widgets').columns(['id']).where(eq('id', 8)))
+							.query((db) =>
+								db
+									.insert('widget_archive')
+									.from('candidate', { columns: ['id'] })
+									.returning(['id']),
+							)
+							.execute(),
+					).toStrictEqual([{ id: 8 }]);
+					expect(submitted).toHaveBeenCalledWith(
+						expect.objectContaining({
+							text: `INSERT INTO ${SCHEMA}.widget_archive (id) WITH candidate AS MATERIALIZED (SELECT widgets.id FROM ${SCHEMA}.widgets WHERE widgets.id = $1) SELECT candidate.id FROM candidate RETURNING widget_archive.id AS id`,
+							values: [8],
+						}),
+					);
+				} finally {
+					submitted.mockRestore();
+				}
+			});
+		});
 
 		it.each([false, true])(
 			'checks the CTE body of a chain that closes with an INSERT (matching scope: %s)',

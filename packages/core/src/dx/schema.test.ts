@@ -6,10 +6,9 @@ import { REF_BRAND } from '@dbsp/types';
  * Structure: AAA (Arrange-Act-Assert) for unit tests.
  */
 
-import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { inArray, like } from './filters.js';
 import { avg, lower, sum, upper } from './functions.js';
-import { resetLogger } from './logger.js';
 import { createOrm } from './orm.js';
 import type {
 	InferDB,
@@ -18,6 +17,7 @@ import type {
 	RefOptions,
 	SchemaConstraints,
 	SchemaDefinition,
+	SchemaTableOptions,
 } from './schema.js';
 import {
 	isRef,
@@ -2842,14 +2842,7 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 		});
 	});
 
-	describe('JS reserved words handling (H-03, ERR-05)', () => {
-		// #159: reserved-word warning dedup is now module-level (once per
-		// process), not per-schema()/createTableRef() call. Reset before each
-		// test so these tests stay isolated from each other.
-		beforeEach(() => {
-			resetLogger();
-		});
-
+	describe('JS reserved words as column names', () => {
 		it('should return ColumnRef for reserved word column names', () => {
 			// Arrange - Use 'delete' as it's a JS keyword but not an object property
 			const s = schema({
@@ -2865,51 +2858,6 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 			// Assert - Should still work and return ColumnRef
 			expect(deleteCol[BRAND]).toBe('ColumnRef');
 			expect(deleteCol[COLUMN_META]).toBe('delete');
-		});
-
-		it('should log warning for reserved word column access', () => {
-			// Arrange
-			const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-			const s = schema({
-				users: {
-					id: 'integer',
-					delete: 'string',
-				},
-			});
-
-			// Act - Access reserved word column
-			s.tables.users.delete;
-
-			// Assert - Warning should be logged
-			expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('delete'));
-			expect(warnSpy).toHaveBeenCalledWith(
-				expect.stringContaining('reserved word'),
-			);
-
-			// Cleanup
-			warnSpy.mockRestore();
-		});
-
-		it('should only warn once per reserved word column', () => {
-			// Arrange
-			const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-			const s = schema({
-				users: {
-					id: 'integer',
-					delete: 'string',
-				},
-			});
-
-			// Act - Access same reserved word multiple times
-			s.tables.users.delete;
-			s.tables.users.delete;
-			s.tables.users.delete;
-
-			// Assert - Warning should only be logged once
-			expect(warnSpy).toHaveBeenCalledTimes(1);
-
-			// Cleanup
-			warnSpy.mockRestore();
 		});
 	});
 
@@ -3343,6 +3291,144 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 					},
 				),
 			).toThrow(SchemaValidationError);
+		});
+	});
+
+	describe('UNIQUE constraints over several columns', () => {
+		const columns = {
+			id: { type: 'integer', primaryKey: true },
+			area: 'integer',
+			code: 'integer',
+			badge: 'integer',
+		} as const;
+		const declare = (
+			...uniqueConstraints: NonNullable<SchemaTableOptions['uniqueConstraints']>
+		) =>
+			schema(
+				{ employees: columns },
+				{ employees: { uniqueConstraints } },
+			).model.getTable('employees')?.uniqueConstraints;
+
+		it('keeps the name, the column order and the options that are set', () => {
+			expect(
+				declare(
+					{ name: 'My "pair', columns: ['code', 'area'] },
+					{
+						name: 'full',
+						columns: ['area', 'code'],
+						include: ['badge', 'id'],
+						nullsNotDistinct: true,
+						deferrable: true,
+						initiallyDeferred: true,
+					},
+				),
+			).toEqual([
+				{ name: 'My "pair', columns: ['code', 'area'] },
+				{
+					name: 'full',
+					columns: ['area', 'code'],
+					include: ['badge', 'id'],
+					nullsNotDistinct: true,
+					deferrable: true,
+					initiallyDeferred: true,
+				},
+			]);
+		});
+
+		it('writes a false or empty option as absent, and no field without a constraint', () => {
+			expect(
+				declare({
+					name: 'pair',
+					columns: ['area', 'code'],
+					include: [],
+					nullsNotDistinct: false,
+					deferrable: false,
+					initiallyDeferred: false,
+				}),
+			).toStrictEqual([{ name: 'pair', columns: ['area', 'code'] }]);
+			expect(
+				'uniqueConstraints' in
+					(schema(
+						{ employees: columns },
+						{ employees: { uniqueConstraints: [] } },
+					).model.getTable('employees') ?? {}),
+			).toBe(false);
+		});
+
+		it('reads initiallyDeferred alone as deferrable', () => {
+			expect(
+				declare({
+					name: 'pair',
+					columns: ['area', 'code'],
+					initiallyDeferred: true,
+				}),
+			).toStrictEqual([
+				{
+					name: 'pair',
+					columns: ['area', 'code'],
+					deferrable: true,
+					initiallyDeferred: true,
+				},
+			]);
+		});
+
+		it.each<
+			[string, NonNullable<SchemaTableOptions['uniqueConstraints']>, string]
+		>([
+			[
+				'a single column',
+				[{ name: 'pair', columns: ['area'] }],
+				`UNIQUE constraint "pair" on "employees" needs at least two columns; for one column, use the column option 'unique: true'`,
+			],
+			[
+				'an unknown key column',
+				[{ name: 'pair', columns: ['area', 'nope'] }],
+				`UNIQUE constraint "pair" on "employees" names unknown column "nope" in 'columns'`,
+			],
+			[
+				'an unknown included column',
+				[{ name: 'pair', columns: ['area', 'code'], include: ['nope'] }],
+				`UNIQUE constraint "pair" on "employees" names unknown column "nope" in 'include'`,
+			],
+			[
+				'a repeated column',
+				[{ name: 'pair', columns: ['area', 'code', 'area'] }],
+				`UNIQUE constraint "pair" on "employees" repeats column "area" in 'columns'`,
+			],
+			[
+				'a repeated name',
+				[
+					{ name: 'pair', columns: ['area', 'code'] },
+					{ name: 'pair', columns: ['code', 'badge'] },
+				],
+				`UNIQUE constraint "pair" on "employees" is declared twice`,
+			],
+			[
+				'an empty name',
+				[{ name: '', columns: ['area', 'code'] }],
+				`UNIQUE constraint "" on "employees" needs a name`,
+			],
+			[
+				'initiallyDeferred beside deferrable: false',
+				[
+					{
+						name: 'pair',
+						columns: ['area', 'code'],
+						deferrable: false,
+						initiallyDeferred: true,
+					},
+				],
+				`UNIQUE constraint "pair" on "employees" cannot combine 'initiallyDeferred: true' with 'deferrable: false'`,
+			],
+		])('refuses %s', (_case, constraints, message) => {
+			let error: unknown;
+			try {
+				declare(...constraints);
+			} catch (caught) {
+				error = caught;
+			}
+			expect(error).toBeInstanceOf(SchemaValidationError);
+			expect((error as Error).message).toBe(message);
 		});
 	});
 

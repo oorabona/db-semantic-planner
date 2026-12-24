@@ -20,7 +20,10 @@ export type CursorReadSlot = {
 	readonly key: string;
 	readonly output: string;
 	readonly encoding: 'scalar' | 'boolean' | 'integer' | 'bigint' | 'float';
+	/** Name of the extra private column that sorts the page, when it needs one. */
+	readonly sortOutput?: string;
 };
+
 export type CursorRead = {
 	readonly boundary: Readonly<Record<string, CursorCell>> | null;
 	readonly backward: boolean;
@@ -91,9 +94,6 @@ export function takeCursorCells(row: unknown): readonly unknown[] | undefined {
 export const NQL_BINDING_PRODUCER = Symbol.for(
 	'dbsp:brand:nql-binding-producer:v1',
 );
-export const NQL_BINDING_ARRAY_CELLS = Symbol.for(
-	'dbsp:brand:nql-binding-array-cells:v1',
-);
 export const NQL_BINDING_SUBMITTED_SQL = Symbol.for(
 	'dbsp:brand:nql-binding-submitted-sql:v1',
 );
@@ -132,6 +132,8 @@ export {
 	isIssuedValue,
 	issuedValueMark,
 	issueValue,
+	NQL_BINDING_ARRAY_CELLS,
+	NQL_BINDING_JSON_NULLS,
 	NQL_EXPRESSION_IDENTITY,
 	OUTER_REF_BRAND,
 	PARAM_EXPRESSION_IDENTITY,

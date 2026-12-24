@@ -50,6 +50,15 @@ import {
 } from './physical-model/automatic-indexes.js';
 import { makeObjectName } from './physical-model/index.js';
 import {
+	type PgObservedConstraints,
+	pgObservedConstraints,
+} from './physical-model/observed-constraints.js';
+import {
+	connectPgCheckout,
+	queryPgCheckout,
+	releasePgCheckout,
+} from './pool-checkout.js';
+import {
 	DBSP_META_SCHEMA,
 	isDbspLedgerInfrastructureTable,
 } from './transition/constants.js';
@@ -76,9 +85,13 @@ export interface SchemaScopeOptions {
 export interface IntrospectionOptions extends SchemaScopeOptions {
 	/** Catalog schema name. Defaults to the adapter's configured schema, then the current schema. */
 	readonly schema?: string;
-	/** Tables to exclude (glob patterns: * matches any chars) */
+	/**
+	 * Tables to exclude. In a pattern containing `*`, `*` and `?` match what `.*` and
+	 * `.` match in a JavaScript regular expression without flags, and every other
+	 * character stands for itself. A pattern without `*` is an exact name.
+	 */
 	readonly exclude?: readonly string[];
-	/** Tables to include (default: all). Applied before exclude. */
+	/** Tables to include, with the same patterns (default: all). Applied before exclude. */
 	readonly include?: readonly string[];
 }
 
@@ -168,6 +181,9 @@ interface RawForeignKey {
 	initially_deferred: string;
 	not_valid: boolean;
 	enforced: boolean;
+	period: boolean;
+	match_full: boolean;
+	delete_column_list: boolean;
 }
 
 /** Catalogue facts of a live foreign key, kept off the IR (`notEnforced` is read where the server has `conenforced`). */
@@ -182,6 +198,14 @@ export interface PgLiveForeignKeyFact {
 	};
 	readonly notValid: boolean;
 	readonly notEnforced: boolean;
+	/** Whether the key is temporal (`PERIOD`). Introspection always states it. */
+	readonly period?: boolean;
+	/** Introspection always states the four facts below. */
+	readonly deferrable?: boolean;
+	readonly initiallyDeferred?: boolean;
+	readonly matchFull?: boolean;
+	/** Whether the delete action names its columns, as in `ON DELETE SET NULL (column)`. */
+	readonly deleteColumnList?: boolean;
 }
 
 /** The foreign-key facts the catalogue read that produced this model returned, if any. */
@@ -208,6 +232,11 @@ function liveForeignKeyFacts(
 			refs: string[];
 			notValid: boolean;
 			notEnforced: boolean;
+			period: boolean;
+			deferrable: boolean;
+			initiallyDeferred: boolean;
+			matchFull: boolean;
+			deleteColumnList: boolean;
 		}
 	>();
 	for (const row of rows) {
@@ -227,6 +256,11 @@ function liveForeignKeyFacts(
 			refs: [row.target_column],
 			notValid: row.not_valid === true,
 			notEnforced: row.enforced === false,
+			period: row.period === true,
+			deferrable: row.is_deferrable === 'YES',
+			initiallyDeferred: row.initially_deferred === 'YES',
+			matchFull: row.match_full === true,
+			deleteColumnList: row.delete_column_list === true,
 		});
 	}
 	return [...byConstraint.values()].map((entry) => ({
@@ -240,6 +274,11 @@ function liveForeignKeyFacts(
 		},
 		notValid: entry.notValid,
 		notEnforced: entry.notEnforced,
+		period: entry.period,
+		deferrable: entry.deferrable,
+		initiallyDeferred: entry.initiallyDeferred,
+		matchFull: entry.matchFull,
+		deleteColumnList: entry.deleteColumnList,
 	}));
 }
 
@@ -258,6 +297,17 @@ interface RawIndex {
 	method: string;
 	predicate: string | null;
 	reloptions: string[] | null;
+}
+
+interface RawCompositeUnique {
+	table_name: string;
+	constraint_name: string;
+	columns: string[];
+	include_columns: string[];
+	nulls_not_distinct: boolean;
+	is_deferrable: boolean;
+	initially_deferred: boolean;
+	period: boolean;
 }
 
 interface RawUniqueColumn {
@@ -329,7 +379,9 @@ const indexInventoryQuery = (oneIndex = false) => `
 			             AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits linked WHERE linked.inhrelid = child.indexrelid)
 			       ) ELSE ARRAY[]::text[] END AS partition_lookup_columns,
 			       EXISTS (SELECT FROM pg_catalog.pg_inherits h WHERE h.inhrelid = c.oid) AS attached,
-			       EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conindid = c.oid) AS constrained
+			       -- conindid has no index: IN lets PostgreSQL hash pg_constraint once
+			       -- instead of scanning it for every relation.
+			       c.oid IN (SELECT k.conindid FROM pg_catalog.pg_constraint k) AS constrained
 			FROM pg_catalog.pg_class c
 			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 			JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database()
@@ -511,6 +563,7 @@ interface CatalogResults {
 	indexes: RawIndex[];
 	indexInventory: PgIndexInventory;
 	uniqueColumns: RawUniqueColumn[];
+	compositeUniques: RawCompositeUnique[];
 	enums: Array<{ name: string; schema: string; values: string[] }>;
 	comments: Array<{
 		table_name: string;
@@ -547,10 +600,11 @@ interface CatalogResults {
 }
 
 /**
- * Run all 14 catalog queries in parallel.
+ * Run the catalog queries, in parallel unless the connection reads sequentially.
  * Order matches the coverage test mock sequence: tables and columns, pks, fks, indexes,
  * unique columns, enums, comments, checks, partitions, extensions (no schema
- * param), sequences, rls state, policies, formatted column types.
+ * param), sequences, rls state, policies, formatted column types, multi-column
+ * unique constraints.
  */
 async function queryAllCatalogs(
 	pool: CatalogQueryExecutor,
@@ -687,7 +741,10 @@ async function queryAllCatalogs(
 			   CASE WHEN c.condeferrable THEN 'YES' ELSE 'NO' END AS is_deferrable,
 			   CASE WHEN c.condeferred THEN 'YES' ELSE 'NO' END AS initially_deferred,
 			   NOT c.convalidated AS not_valid,
-			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced
+			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
+			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period,
+			   c.confmatchtype = 'f' AS match_full,
+			   (pg_catalog.to_jsonb(c) ->> 'confdelsetcols') IS NOT NULL AS delete_column_list
 			 FROM pg_constraint c
 			 JOIN pg_class source_rel ON source_rel.oid = c.conrelid
 			 JOIN pg_namespace source_ns ON source_ns.oid = source_rel.relnamespace
@@ -703,7 +760,7 @@ async function queryAllCatalogs(
 			 WHERE c.contype = 'f'
 			   AND c.conparentid = 0
 			   AND source_ns.nspname = $1
-			 ORDER BY c.conname, source_rel.relname, cols.ord`,
+			 ORDER BY c.conname, cols.ord`,
 				[schema],
 			),
 		() =>
@@ -966,6 +1023,36 @@ async function queryAllCatalogs(
 			   )`,
 				[schema],
 			),
+		() =>
+			// 15. Multi-column UNIQUE constraints, which no IR field carries
+			pool.query<RawCompositeUnique>(
+				`SELECT rel.relname AS table_name, c.conname AS constraint_name,
+			   ARRAY(
+			     SELECT a.attname::text
+			     FROM pg_catalog.unnest(ix.indkey) WITH ORDINALITY AS k(attnum, n)
+			     JOIN pg_catalog.pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+			     WHERE k.n <= ix.indnkeyatts ORDER BY k.n
+			   ) AS columns,
+			   ARRAY(
+			     SELECT a.attname::text
+			     FROM pg_catalog.unnest(ix.indkey) WITH ORDINALITY AS k(attnum, n)
+			     JOIN pg_catalog.pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+			     WHERE k.n > ix.indnkeyatts ORDER BY k.n
+			   ) AS include_columns,
+			   COALESCE((pg_catalog.to_jsonb(ix) ->> 'indnullsnotdistinct')::boolean, false) AS nulls_not_distinct,
+			   c.condeferrable AS is_deferrable,
+			   c.condeferred AS initially_deferred,
+			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period
+			 FROM pg_catalog.pg_constraint c
+			 JOIN pg_catalog.pg_class rel ON rel.oid = c.conrelid
+			 JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
+			 JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.conindid
+			 WHERE c.contype = 'u'
+			   AND pg_catalog.array_length(c.conkey, 1) > 1
+			   AND ns.nspname = $1
+			 ORDER BY rel.relname, c.conname`,
+				[schema],
+			),
 	] as const;
 
 	const results = pool.sequentialCatalogReads
@@ -992,6 +1079,7 @@ async function queryAllCatalogs(
 		rlsResult,
 		policiesResult,
 		formattedColumnTypesResult,
+		compositeUniquesResult,
 	] = results as [
 		QueryResult<RawRelationColumn>,
 		QueryResult<RawPrimaryKey>,
@@ -1031,6 +1119,7 @@ async function queryAllCatalogs(
 			with_check_expr: string | null;
 		}>,
 		QueryResult<RawFormattedColumnType>,
+		QueryResult<RawCompositeUnique>,
 	];
 
 	return {
@@ -1050,6 +1139,7 @@ async function queryAllCatalogs(
 			indexesResult.rows.flatMap((row) => row.namespace_occupant ?? []),
 		),
 		uniqueColumns: uniqueColumnsResult.rows,
+		compositeUniques: compositeUniquesResult.rows,
 		enums: enumsResult.rows,
 		comments: commentsResult.rows,
 		checks: checksResult.rows,
@@ -1786,9 +1876,11 @@ function ownedCatalogExecutor(
 			sql: string,
 			parameters?: readonly unknown[],
 		) =>
-			parameters === undefined
-				? source.query<T>(sql)
-				: source.query<T>(sql, [...parameters]),
+			queryPgCheckout(source, () =>
+				parameters === undefined
+					? source.query<T>(sql)
+					: source.query<T>(sql, [...parameters]),
+			),
 		sequentialCatalogReads,
 	};
 }
@@ -1865,24 +1957,23 @@ async function readOwnedCurrentSchema(
 	pool: Pool,
 	read: (executor: CatalogQueryExecutor) => Promise<IntrospectedModelIR>,
 ): Promise<IntrospectedModelIR> {
-	const client = await pool.connect();
-	return guardCatalogTransport(client, async () => {
-		let releaseError: Error | true | undefined;
-		try {
-			// A transaction-mode pooler can reassign even a checked-out client
-			// between autocommit statements.
-			await client.query('BEGIN READ ONLY');
-			const model = await read(ownedCatalogExecutor(client, true));
-			await client.query('ROLLBACK');
-			return model;
-		} catch (error) {
-			// Discard the checkout if the transaction or its cleanup failed.
-			releaseError = error instanceof Error ? error : true;
-			throw error;
-		} finally {
-			client.release(releaseError);
-		}
-	});
+	const client = await connectPgCheckout(pool);
+	let releaseError: Error | true | undefined;
+	try {
+		// A transaction-mode pooler can reassign even a checked-out client
+		// between autocommit statements.
+		const executor = ownedCatalogExecutor(client, true);
+		await executor.query('BEGIN READ ONLY');
+		const model = await read(executor);
+		await executor.query('ROLLBACK');
+		return model;
+	} catch (error) {
+		// Discard the checkout if the transaction or its cleanup failed.
+		releaseError = error instanceof Error ? error : true;
+		throw error;
+	} finally {
+		releasePgCheckout(client, releaseError);
+	}
 }
 
 /**
@@ -2004,9 +2095,17 @@ async function readIntrospectionCatalog(
 		tables.set(tableName, table);
 	}
 
+	for (const unique of raw.compositeUniques) {
+		if (unique.period && tables.has(unique.table_name)) {
+			warnings.push(
+				`UNIQUE constraint ${JSON.stringify(unique.constraint_name)} on table ${JSON.stringify(unique.table_name)} uses WITHOUT OVERLAPS, which generateDDL does not recreate`,
+			);
+		}
+	}
+
 	const extensions: string[] = raw.extensions.map((r) => r.name);
 	const sequenceMap = buildSequenceMap(raw.sequences);
-	const relations = inferRelations(fksByConstraint, tables, schema);
+	const relations = inferRelations(fksByConstraint, tables, schema, warnings);
 	const hierarchies = detectHierarchies(
 		tables,
 		fksByConstraint,
@@ -2033,10 +2132,33 @@ async function readIntrospectionCatalog(
 		externalTables,
 	);
 
+	const foreignKeyFacts = liveForeignKeyFacts(raw.fks, schema);
 	return Object.assign(modelIR, {
 		// Beside the IR, as an own enumerable field, so a spread of the result keeps it.
-		foreignKeyFacts: liveForeignKeyFacts(raw.fks, schema),
+		foreignKeyFacts,
 		[pgIndexInventory]: raw.indexInventory,
+		[pgObservedConstraints]: {
+			unique: raw.compositeUniques
+				.filter((row) => !row.period)
+				.map((row) => ({
+					table: row.table_name,
+					name: row.constraint_name,
+					columns: row.columns,
+					include: row.include_columns,
+					nullsNotDistinct: row.nulls_not_distinct,
+					deferrable: row.is_deferrable,
+					initiallyDeferred: row.initially_deferred,
+				})),
+			temporalForeignKeys: foreignKeyFacts
+				.filter((fact) => fact.period)
+				.map(({ table, name, columns, references }) => ({
+					table,
+					catalogTable: table,
+					name,
+					columns,
+					references,
+				})),
+		} satisfies PgObservedConstraints,
 		hierarchies,
 		introspectedAt: new Date(),
 		warnings,
@@ -2051,101 +2173,112 @@ async function readIntrospectionCatalog(
  * Infer bidirectional relations from FK constraints.
  * Each FK produces: belongsTo (source → target) + hasMany (target → source).
  *
- * The first relation that derives a name keeps it. The others come after all of
- * those, as `<name>_<target>` for a belongsTo and `<belongsTo name>_<source>` for
- * a hasMany, numbered from 2 when that is taken too.
+ * Every relation has a list of possible names, built from its own foreign key. It
+ * takes the first one that no other relation of the table has in its list. So a
+ * foreign key added later can take a name away from a relation, and never gives
+ * that name to another one.
  */
 function inferRelations(
 	fksByConstraint: Map<string, FKEntry>,
 	tables: ReadonlyMap<string, TableIR>,
 	schema: string,
+	warnings: string[],
 ): Map<string, RelationIR> {
-	const relations = new Map<string, RelationIR>();
-	const inferred: { belongsTo: RelationIR; hasMany: RelationIR }[] = [];
-	// A table name also finds the relations that target it, so an added name
-	// avoids it.
-	const targets = new Set<string>();
+	const inferred: {
+		fk: FKEntry;
+		relation: Omit<RelationIR, 'name'>;
+		names: ReadonlySet<string>;
+	}[] = [];
+	const keyOf = (table: string, name: string) => JSON.stringify([table, name]);
+	const holders = new Map<string, number>();
+	const seen = new Set<string>();
 
 	for (const [, fk] of fksByConstraint) {
 		if (fk.targetSchema !== undefined && fk.targetSchema !== schema) continue;
 		if (!tables.has(fk.source) || !tables.has(fk.target)) continue;
+		// Constraints that repeat a foreign key are one relation.
+		const identity = JSON.stringify([fk.source, fk.cols, fk.target, fk.refs]);
+		if (seen.has(identity)) continue;
+		seen.add(identity);
 
-		// Derive relation name from FK column
-		// author_id → author (belongsTo)
-		// category_id → category (belongsTo)
-		const belongsToName = deriveRelationName(fk.cols[0]!, fk.target);
 		const relationFk = {
 			columns: fk.cols,
 			references: { table: fk.target, columns: fk.refs },
 		};
-
-		// belongsTo: source (FK owner) → target
-		const belongsTo: RelationIR = {
-			name: belongsToName,
-			type: 'belongsTo' as RelationType,
-			source: fk.source,
-			target: fk.target,
-			...buildRelationKeyFields(relationFk, 'belongsTo'),
-			cardinality: 'one',
-			optionality: 'optional',
-			includeStrategy: 'auto',
-			joinDefault: 'auto',
+		const stem = fk.cols.map(deriveRelationName).join('_');
+		const add = (
+			direction: 'belongsTo' | 'inverse',
+			short: string,
+			other: string,
+		) => {
+			const belongsTo = direction === 'belongsTo';
+			const source = belongsTo ? fk.source : fk.target;
+			const columns = tables.get(source)?.columns;
+			const names = new Set([
+				short,
+				...[
+					`${stem}_${other}`,
+					`${fk.cols.join('__')}_${other}_${fk.refs.join('__')}`,
+				]
+					// A dot separates relations in a path.
+					.map((name) => name.replaceAll('.', '_')),
+			]);
+			for (const name of names) {
+				const key = keyOf(source, name);
+				holders.set(key, (holders.get(key) ?? 0) + 1);
+				// The short name may be a column; the longer ones avoid them.
+				if (name !== short && columns?.some((column) => column.name === name))
+					holders.set(key, Number.POSITIVE_INFINITY);
+			}
+			inferred.push({
+				fk,
+				relation: {
+					type: (belongsTo ? 'belongsTo' : 'hasMany') as RelationType,
+					source,
+					target: belongsTo ? fk.target : fk.source,
+					...buildRelationKeyFields(relationFk, direction),
+					cardinality: belongsTo ? 'one' : 'many',
+					optionality: 'optional',
+					includeStrategy: 'auto',
+					joinDefault: 'auto',
+				},
+				names,
+			});
 		};
-
-		// hasMany: target → source (FK owner)
-		// users.posts (users hasMany posts)
-		const hasManyName = fk.source; // Use source table name for hasMany
-		const hasMany: RelationIR = {
-			name: hasManyName,
-			type: 'hasMany' as RelationType,
-			source: fk.target,
-			target: fk.source,
-			...buildRelationKeyFields(relationFk, 'inverse'),
-			cardinality: 'many',
-			optionality: 'optional',
-			includeStrategy: 'auto',
-			joinDefault: 'auto',
-		};
-
-		for (const relation of [belongsTo, hasMany]) {
-			targets.add(`${relation.source}.${relation.target}`);
-			const key = `${relation.source}.${relation.name}`;
-			if (!relations.has(key)) relations.set(key, relation);
-		}
-		inferred.push({ belongsTo, hasMany });
+		// author_id → author, or author_users
+		add(
+			'belongsTo',
+			deriveRelationName(fk.cols[0]!),
+			fk.source === fk.target ? 'parent' : fk.target,
+		);
+		// users.posts, or author_posts
+		add('inverse', fk.source, fk.source);
 	}
 
-	const nameOf = (relation: RelationIR, base: string): string => {
-		if (relations.get(`${relation.source}.${relation.name}`) === relation)
-			return relation.name;
-		// A dot separates relations in a path.
-		const stem = base.replaceAll('.', '_');
-		const columns = tables.get(relation.source)?.columns;
-		for (let attempt = 1; ; attempt++) {
-			const name = attempt === 1 ? stem : `${stem}_${attempt}`;
-			const key = `${relation.source}.${name}`;
-			if (relations.has(key) || targets.has(key)) continue;
-			if (columns?.some((column) => column.name === name)) continue;
-			relations.set(key, { ...relation, name });
-			return name;
+	const relations = new Map<string, RelationIR>();
+	for (const { fk, relation, names } of inferred) {
+		const name = [...names].find(
+			(candidate) => holders.get(keyOf(relation.source, candidate)) === 1,
+		);
+		if (name === undefined) {
+			const quoted = [...names].map((candidate) => JSON.stringify(candidate));
+			warnings.push(
+				`The ${relation.type} relation of foreign key ${JSON.stringify(fk.name)} from table ${JSON.stringify(fk.source)} to table ${JSON.stringify(fk.target)} is left out of the model: ${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)} are also names of other relations or columns of ${JSON.stringify(relation.source)}`,
+			);
+			continue;
 		}
-	};
-	for (const { belongsTo, hasMany } of inferred) {
-		const local = nameOf(belongsTo, `${belongsTo.name}_${belongsTo.target}`);
-		nameOf(hasMany, `${local}_${hasMany.target}`);
+		relations.set(`${relation.source}.${name}`, { name, ...relation });
 	}
-
 	return relations;
 }
 
 /**
  * Derive a relation name from a FK column name.
  * - author_id → author
- * - category_id → category
- * - parent_id → parent
- * - If no _id suffix, use target table (singular)
+ * - authorId → author
+ * - any other name is kept
  */
-function deriveRelationName(fkColumn: string, _targetTable: string): string {
+function deriveRelationName(fkColumn: string): string {
 	if (fkColumn.endsWith('_id')) {
 		return fkColumn.slice(0, -3);
 	}
@@ -2358,11 +2491,12 @@ function isTableInIntrospectionScope(
 	return true;
 }
 
-/** Simple glob matching (supports * wildcard) */
+/** Match one table name against a pattern, as `IntrospectionOptions.exclude` describes. */
 function matchGlob(pattern: string, value: string): boolean {
 	if (!pattern.includes('*')) return pattern === value;
-	const regex = new RegExp(
-		`^${pattern.replace(/\*/g, '.*').replace(/\?/g, '.')}$`,
-	);
-	return regex.test(value);
+	const source = pattern
+		.replace(/[\\^$.+()[\]{}|]/g, '\\$&')
+		.replace(/\*/g, '.*')
+		.replace(/\?/g, '.');
+	return new RegExp(`^${source}$`).test(value);
 }

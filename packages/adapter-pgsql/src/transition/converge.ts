@@ -35,6 +35,7 @@ import {
 import {
 	comparePgDeclaredAdoptionSchema,
 	modelForDeclaredAdoption,
+	type PgAdoptionCatalogRead,
 	pgsqlSurfaceKey,
 	resolvePgsqlDeclaredIndexName,
 } from '../ddl/live-diff.js';
@@ -55,10 +56,13 @@ import {
 	type SchemaDiffMatches,
 } from '../ddl/schema-diff.js';
 import { mapColumnType } from '../ddl/type-mapping.js';
+import { uniqueConstraintForChange } from '../ddl/unique-constraint.js';
 import {
 	createPgPhysicalModel,
 	type PgPhysicalModel,
 } from '../physical-model/index.js';
+import { declaredPgUniqueConstraints } from '../physical-model/observed-constraints.js';
+import { connectPgCheckout, releasePgCheckout } from '../pool-checkout.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import { escapeDiagnosticText } from '../validate.js';
 import {
@@ -94,6 +98,7 @@ import {
 	removalKey,
 } from './converge-index-plan.js';
 import { classifyPgDatabaseWritability } from './database-writability.js';
+import { readPgGeneratedDdlSettings } from './generated-ddl-settings.js';
 import { executeGeneratorPlan } from './generator-execution.js';
 import { readTransitionRunIdsForExecutionIds } from './journal.js';
 import {
@@ -996,6 +1001,7 @@ async function compareConvergeMaskedSchema(input: {
 	readonly declaredSequenceNames: ReadonlyMap<string, string>;
 	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
+	readonly catalogRead?: PgAdoptionCatalogRead;
 }) {
 	try {
 		return await comparePgDeclaredAdoptionSchema({
@@ -1015,6 +1021,9 @@ async function compareConvergeMaskedSchema(input: {
 			...(input.withdrawnIndexNames === undefined
 				? {}
 				: { withdrawnIndexNames: input.withdrawnIndexNames }),
+			...(input.catalogRead === undefined
+				? {}
+				: { catalogRead: input.catalogRead }),
 		});
 	} catch (error) {
 		if (error instanceof PgNamedForeignKeyPlanRefusal)
@@ -1170,6 +1179,7 @@ function additiveChange(
 	if (
 		change.kind !== 'create_index' &&
 		change.kind !== 'add_check_constraint' &&
+		change.kind !== 'add_unique_constraint' &&
 		change.kind !== 'add_foreign_key'
 	)
 		return false;
@@ -1186,7 +1196,11 @@ function additiveChange(
 			existingTableIndexes ||
 			createdTableAddresses.has(canonicalJsonDigest(parent))
 		);
-	if (change.kind === 'add_check_constraint' && parent)
+	if (
+		(change.kind === 'add_check_constraint' ||
+			change.kind === 'add_unique_constraint') &&
+		parent
+	)
 		return createdTableAddresses.has(canonicalJsonDigest(parent));
 	// Decided by assertExistingTableAdmissions.
 	if (change.kind === 'add_foreign_key' && parent)
@@ -1416,7 +1430,9 @@ async function assertOwnedChange(
 	const address = step.address;
 	if (!address) throw new Error(`converge step ${step.stepKey} has no address`);
 	const parent = parentAddress(address);
-	const requiresCreatedParent = change.kind === 'add_check_constraint';
+	const requiresCreatedParent =
+		change.kind === 'add_check_constraint' ||
+		change.kind === 'add_unique_constraint';
 	let parentTerminal: LedgerChainMember | undefined;
 	if (
 		parent &&
@@ -1685,8 +1701,9 @@ function isUnnamedExpressionOnlyIndex(change: SchemaChange): boolean {
 
 /**
  * PostgreSQL only accepts a fresh FK to an inline PK, an inline single-column
- * UNIQUE, or a declared non-partial, column-only unique index. TableIR has no
- * table-level unique-constraint representation to admit here.
+ * UNIQUE, a declared non-deferrable UNIQUE constraint, or a declared
+ * non-partial, column-only unique index. The result maps a foreign key to the
+ * change that creates its key, when the call creates it apart from the table.
  */
 function assertFreshForeignKeysReferenceUniqueKeys(
 	changes: readonly SchemaChange[],
@@ -1695,25 +1712,36 @@ function assertFreshForeignKeysReferenceUniqueKeys(
 	model: ModelIR,
 ): ReadonlyMap<SchemaChange, SchemaChange> {
 	const createdTables = new Map<string, SchemaChange>();
-	const qualifyingIndexesByReferencedKey = new Map<string, SchemaChange>();
+	const keyChangesByReferencedKey = new Map<string, SchemaChange>();
+	const addedConstraints = new Set<string>();
 	for (const change of changes) {
 		if (change.kind === 'create_table') {
 			const address = generatedAddress(change, database, schema);
 			createdTables.set(canonicalJsonDigest(address), change);
 			continue;
 		}
-		if (change.kind !== 'create_index') continue;
-		const index = indexForChange(change);
-		if (
-			index?.unique !== true ||
-			index.where !== undefined ||
-			(index.expressions !== undefined && index.expressions.length > 0)
-		)
-			continue;
+		let columns: readonly string[];
+		if (change.kind === 'add_unique_constraint') {
+			const constraint = uniqueConstraintForChange(change);
+			if (!constraint) continue;
+			addedConstraints.add(`${change.table}\u0000${constraint.name}`);
+			if (constraint.deferrable) continue;
+			columns = constraint.columns;
+		} else {
+			if (change.kind !== 'create_index') continue;
+			const index = indexForChange(change);
+			if (
+				index?.unique !== true ||
+				index.where !== undefined ||
+				(index.expressions !== undefined && index.expressions.length > 0)
+			)
+				continue;
+			columns = index.columns;
+		}
 		const parent = parentAddress(generatedAddress(change, database, schema));
 		if (!parent) continue;
-		const key = referencedUniqueKey(parent, index.columns);
-		if (key !== undefined) qualifyingIndexesByReferencedKey.set(key, change);
+		const key = referencedUniqueKey(parent, columns);
+		if (key !== undefined) keyChangesByReferencedKey.set(key, change);
 	}
 	const builtIndexes = new Set(
 		changes.flatMap((change) =>
@@ -1722,7 +1750,7 @@ function assertFreshForeignKeysReferenceUniqueKeys(
 				: [],
 		),
 	);
-	const qualifyingIndexes = new Map<SchemaChange, SchemaChange>();
+	const keyChanges = new Map<SchemaChange, SchemaChange>();
 	for (const change of changes) {
 		if (change.kind !== 'add_foreign_key') continue;
 		const foreignKey = foreignKeyForChange(change);
@@ -1753,22 +1781,26 @@ function assertFreshForeignKeysReferenceUniqueKeys(
 			)
 		)
 			continue;
+		if (
+			!referencedTable &&
+			declaredPgUniqueConstraints(referencedShape).some(
+				(constraint) =>
+					!constraint.deferrable &&
+					!addedConstraints.has(`${referenced.name}\u0000${constraint.name}`) &&
+					sameColumnSet(constraint.columns, foreignKey.references.columns),
+			)
+		)
+			continue;
 		const referencedKey = referencedUniqueKey(
 			referenced,
 			foreignKey.references.columns,
 		);
-		const indexChange =
+		const keyChange =
 			referencedKey === undefined
 				? undefined
-				: qualifyingIndexesByReferencedKey.get(referencedKey);
-		if (
-			indexChange &&
-			isQualifyingUniqueIndex(
-				indexForChange(indexChange),
-				foreignKey.references.columns,
-			)
-		) {
-			qualifyingIndexes.set(change, indexChange);
+				: keyChangesByReferencedKey.get(referencedKey);
+		if (keyChange) {
+			keyChanges.set(change, keyChange);
 			continue;
 		}
 		const fkName =
@@ -1779,7 +1811,7 @@ function assertFreshForeignKeysReferenceUniqueKeys(
 			`converge refuses fresh foreign key ${fkName}: referenced columns ${referenced.name}(${foreignKey.references.columns.join(', ')}) have no declared qualifying unique key`,
 		);
 	}
-	return qualifyingIndexes;
+	return keyChanges;
 }
 
 type RelationFacts = Readonly<{ relkind: string; relispartition: boolean }>;
@@ -2746,7 +2778,7 @@ export async function convergePgPhysical(
 		declaredSequenceNamesFromInventory(physical.inventory);
 	const declaredSequences = assertDeclaredSequenceNamesPreserved(model);
 	if (!check && initialization !== 'never') {
-		const initializationClient = await pool.connect();
+		const initializationClient = await connectPgCheckout(pool);
 		let initializationCurrency: PgLedgerScopeCurrency | undefined;
 		let initializationError: unknown;
 		try {
@@ -2758,7 +2790,8 @@ export async function convergePgPhysical(
 			initializationError = error;
 			throw error;
 		} finally {
-			initializationClient.release(
+			releasePgCheckout(
+				initializationClient,
 				initializationError instanceof Error
 					? initializationError
 					: new Error('converge discarded its initialization client'),
@@ -2783,7 +2816,7 @@ export async function convergePgPhysical(
 			if (preflightFailure) throw preflightFailure;
 		}
 	}
-	const client = await pool.connect();
+	const client = await connectPgCheckout(pool);
 	let destroyReason:
 		| 'converge could not determine ledger lock acquisition'
 		| 'converge could not confirm ledger lock release'
@@ -2805,6 +2838,8 @@ export async function convergePgPhysical(
 			);
 		locked = true;
 		lockedConvergeClients.add(client);
+		// Read before this client sends any DDL: an event trigger can change them.
+		const generatedDdlSettings = await readPgGeneratedDdlSettings(client);
 		try {
 			await ensurePgLedgerStorageVersion(client);
 		} catch (error) {
@@ -3087,10 +3122,11 @@ export async function convergePgPhysical(
 				),
 		);
 		if (rejected.length > 0) {
-			// A blocking foreign-key state prints its own repair, before the other refused kinds.
+			// A diagnostic state prints its own details, before the other refused kinds.
 			const isDiagnostic = (change: SchemaChange) =>
 				change.kind === 'foreign_key_not_enforced' ||
-				change.kind === 'foreign_key_name_mismatch';
+				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'unique_constraint_mismatch';
 			const sortKey = (change: SchemaChange) =>
 				`${change.table}\u0000${String(change.meta?.liveName)}`;
 			const diagnostics = rejected
@@ -3171,7 +3207,7 @@ export async function convergePgPhysical(
 			diff.changes,
 			schema,
 		);
-		const fkUniqueIndexes = new Map(
+		const fkKeyChanges = new Map(
 			assertFreshForeignKeysReferenceUniqueKeys(
 				diff.changes,
 				database,
@@ -3341,8 +3377,8 @@ export async function convergePgPhysical(
 				meta: { fk },
 			};
 			additionOf.set(validation, addition);
-			const uniqueIndex = fkUniqueIndexes.get(change);
-			if (uniqueIndex) fkUniqueIndexes.set(addition, uniqueIndex);
+			const keyChange = fkKeyChanges.get(change);
+			if (keyChange) fkKeyChanges.set(addition, keyChange);
 			return [addition, validation];
 		});
 		const replacementOf = new Map(
@@ -3395,7 +3431,7 @@ export async function convergePgPhysical(
 		const moved = new Set<SchemaChange>();
 		for (const change of unmovedChanges) {
 			if (!atomicCreationChanges.has(change)) continue;
-			const indexChange = fkUniqueIndexes.get(change);
+			const indexChange = fkKeyChanges.get(change);
 			if (!indexChange || atomicCreationChanges.has(indexChange)) continue;
 			moved.add(indexChange);
 			const index = indexForChange(indexChange);
@@ -3455,7 +3491,7 @@ export async function convergePgPhysical(
 		}
 		const generatedOffset = adoptionSteps.length + indexAdoptionSteps.length;
 		const createTableStepKeys = new Map<string, string>();
-		const createIndexStepKeys = new Map<SchemaChange, string>();
+		const keyStepKeys = new Map<SchemaChange, string>();
 		const additionStepKeys = new Map<SchemaChange, string>();
 		for (const [order, change] of orderedChanges.entries()) {
 			const stepOrder = generatedOffset + order;
@@ -3466,8 +3502,11 @@ export async function convergePgPhysical(
 					`converge:${stepOrder}`,
 				);
 			}
-			if (change.kind === 'create_index')
-				createIndexStepKeys.set(change, `converge:${stepOrder}`);
+			if (
+				change.kind === 'create_index' ||
+				change.kind === 'add_unique_constraint'
+			)
+				keyStepKeys.set(change, `converge:${stepOrder}`);
 			if (change.kind === 'add_foreign_key')
 				additionStepKeys.set(change, `converge:${stepOrder}`);
 		}
@@ -3484,6 +3523,7 @@ export async function convergePgPhysical(
 				parent &&
 				(change.kind === 'create_index' ||
 					change.kind === 'add_check_constraint' ||
+					change.kind === 'add_unique_constraint' ||
 					change.kind === 'add_foreign_key' ||
 					change.kind === 'add_column')
 			) {
@@ -3504,14 +3544,14 @@ export async function convergePgPhysical(
 					referenced &&
 					createTableStepKeys.get(canonicalJsonDigest(referenced));
 				if (dependency) dependencies.add(dependency);
-				const indexChange = fkUniqueIndexes.get(change);
-				if (indexChange) {
-					const indexDependency = createIndexStepKeys.get(indexChange);
-					if (!indexDependency)
+				const keyChange = fkKeyChanges.get(change);
+				if (keyChange) {
+					const keyDependency = keyStepKeys.get(keyChange);
+					if (!keyDependency)
 						throw new Error(
-							'converge admitted add_foreign_key without its qualifying unique index step',
+							'converge admitted add_foreign_key without the step of its unique key',
 						);
-					dependencies.add(indexDependency);
+					dependencies.add(keyDependency);
 				}
 			}
 			const addition = additionOf.get(change);
@@ -3524,7 +3564,7 @@ export async function convergePgPhysical(
 			const removal = indexPlan.removals.get(change);
 			const replacement = replacementOf.get(change);
 			if (replacement !== undefined) {
-				const key = createIndexStepKeys.get(replacement);
+				const key = keyStepKeys.get(replacement);
 				if (key === undefined)
 					throw new Error(
 						'converge planned a lookup removal without its replacement',
@@ -3804,6 +3844,7 @@ export async function convergePgPhysical(
 							),
 					}
 				: {}),
+			generatedDdlSettings,
 			...(late.entries.length > 0 ? { reportAdoptionPartial: true } : {}),
 			recordAttempt: async () => undefined,
 			// D4: a plan holding index removals accepts its own destructive steps.
@@ -3829,7 +3870,7 @@ export async function convergePgPhysical(
 					]),
 				),
 			}),
-			verifyDeclaredAdoptionShape: async (executor, step) => {
+			verifyDeclaredAdoptionShape: async (executor, step, catalogRead) => {
 				if (executor !== client)
 					throw new Error(
 						'converge adoption verifier received an unexpected executor',
@@ -3857,6 +3898,7 @@ export async function convergePgPhysical(
 					externalIndexes,
 					declaredSequenceNames,
 					...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
+					...(catalogRead === undefined ? {} : { catalogRead }),
 				});
 				return !compared.changes.some(
 					(change) => change.table === address.name,
@@ -3994,7 +4036,8 @@ export async function convergePgPhysical(
 		if (applicationStepCallbackRan && destroyReason === undefined)
 			destroyReason =
 				'converge application step callback may have changed session state';
-		client.release(
+		releasePgCheckout(
+			client,
 			compromised ??
 				new Error(destroyReason ?? 'converge discarded its migration client'),
 		);

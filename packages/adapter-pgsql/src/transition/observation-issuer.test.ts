@@ -985,7 +985,10 @@ describe('PostgreSQL transition observation issuer', () => {
 		expect(firstSavepoint).toBeGreaterThan(0);
 		expect(queries[firstSavepoint + 1]).toBe('BEGIN');
 		expect(queries[firstSavepoint + 2]).toMatch(/^SAVEPOINT /u);
-		expect(queries[firstSavepoint + 3]).toMatch(/^CREATE TEMP TABLE /u);
+		expect(queries[firstSavepoint + 3]).toBe(
+			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger",
+		);
+		expect(queries[firstSavepoint + 4]).toMatch(/^CREATE TEMP TABLE /u);
 		expect(queries).toContain('ROLLBACK');
 	});
 

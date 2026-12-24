@@ -882,6 +882,130 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 		}
 	});
 
+	it.each([
+		{
+			storage: 'bigint',
+			oid: 20,
+			declared: { type: 'bigint', js: 'bigint' },
+			converted: 21n,
+			next: 24n,
+		},
+		{
+			storage: 'numeric',
+			oid: 1700,
+			declared: { type: 'decimal', js: 'number' },
+			converted: 21,
+			next: 24,
+		},
+	] as const)(
+		'restores the parser selected for each $storage result position (#1622)',
+		async ({ storage, oid, declared, converted, next }) => {
+			let selections = 0;
+			const pool = new pg.Pool({
+				connectionString: process.env.DATABASE_URL,
+				max: 1,
+				types: {
+					getTypeParser: ((requested: number, format: 'text') => {
+						if (requested !== oid)
+							return pg.types.getTypeParser(requested, format);
+						const selection = ++selections;
+						return (value: string) => `${selection}:${value}`;
+					}) as typeof pg.types.getTypeParser,
+				},
+			});
+			try {
+				await pool.query(`
+					CREATE TEMP TABLE position_parsers (
+						id integer PRIMARY KEY,
+						declared ${storage}, "left" ${storage}, "right" ${storage}
+					);
+					INSERT INTO position_parsers VALUES (1, 21, -22, -23), (2, 24, NULL, -26);
+				`);
+				const orm = createOrm({
+					schema: schema({
+						position_parsers: {
+							id: { type: 'integer', primaryKey: true },
+							declared,
+							left: declared,
+							right: declared,
+						},
+					}),
+					adapter: createPgAdapter(pool),
+				});
+				const expressions = [
+					fn('abs', exprRef('left')).as('leftAbs'),
+					fn('abs', exprRef('right')).as('rightAbs'),
+				] as const;
+				const mixed = orm
+					.select('position_parsers')
+					.columns(['id', 'declared', ...expressions])
+					.orderBy('id');
+				await expect(mixed.all()).resolves.toStrictEqual([
+					{ id: 1, declared: converted, leftAbs: '2:22', rightAbs: '3:23' },
+					{ id: 2, declared: next, leftAbs: null, rightAbs: '3:26' },
+				]);
+				selections = 0;
+				const streamed: unknown[] = [];
+				for await (const row of mixed.stream({ chunkSize: 1 }))
+					streamed.push(row);
+				expect(streamed).toStrictEqual([
+					{ id: 1, declared: converted, leftAbs: '2:22', rightAbs: '3:23' },
+					{ id: 2, declared: next, leftAbs: null, rightAbs: '6:26' },
+				]);
+				selections = 0;
+				await expect(
+					orm
+						.select('position_parsers')
+						.columns([...expressions])
+						.where(eq('id', 1))
+						.all(),
+				).resolves.toStrictEqual([{ leftAbs: '1:22', rightAbs: '2:23' }]);
+			} finally {
+				await pool.end();
+			}
+		},
+	);
+
+	it('restores numeric parsers past the matchInput prefix (#1622)', async () => {
+		let selections = 0;
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+			types: {
+				getTypeParser: ((requested: number, format: 'text') => {
+					if (requested !== 1700)
+						return pg.types.getTypeParser(requested, format);
+					const selection = ++selections;
+					return (value: string) => `${selection}:${value}`;
+				}) as typeof pg.types.getTypeParser,
+			},
+		});
+		try {
+			await pool.query(
+				'CREATE TEMP TABLE matched_parsers (id serial PRIMARY KEY, amount numeric, peer numeric)',
+			);
+			const orm = createOrm({
+				schema: schema({
+					matched_parsers: {
+						id: { type: 'integer', primaryKey: true, autoIncrement: true },
+						amount: { type: 'decimal', js: 'number' },
+						peer: { type: 'text', dbType: 'numeric' },
+					},
+				}),
+				adapter: createPgAdapter(pool),
+			});
+			await expect(
+				orm
+					.insert('matched_parsers')
+					.values([{ amount: 21, peer: '22' }])
+					.returning(['amount', 'peer'], { matchInput: true })
+					.execute(),
+			).resolves.toStrictEqual([{ amount: 21, peer: '2:22' }]);
+		} finally {
+			await pool.end();
+		}
+	});
+
 	it('releases a failed text transport after the first described row (#351)', async () => {
 		const binaryConfig = {
 			connectionString: process.env.DATABASE_URL,
@@ -954,8 +1078,18 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 		const client = await (await getTestPool()).connect();
 		const originalGetTypeParser = client.getTypeParser;
 		let rejectPeer = false;
+		let selections: number | undefined;
 		client.getTypeParser = ((oid, format) => {
 			if (oid === 20) throw new Error('unused int8 parser requested');
+			if (selections !== undefined && oid === 1700) {
+				const selection = ++selections;
+				return ((value: string) =>
+					selection === 3
+						? Number(value)
+						: `${selection}:${value}`) as ReturnType<
+					typeof originalGetTypeParser
+				>;
+			}
 			if (rejectPeer && oid === 1700)
 				return (() => {
 					throw new Error('numeric peer rejected');
@@ -987,6 +1121,35 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 			await expect(adapter.execute(compiled)).resolves.toStrictEqual([
 				{ amount: '0.125', peer: '2.5' },
 			]);
+			selections = 0;
+			const commands = `SELECT 99::numeric, 100::integer; SELECT 88::integer, 89::integer; ${statement}, 3.5::numeric AS other`;
+			await expect(
+				adapter.execute(
+					compiledQueryFromProjection({
+						sql: commands,
+						parameters: [],
+						columnMetadata: new Map(),
+						resultProjection: encodeResultProjection(commands, {
+							targets: [
+								{
+									name: 'amount',
+									conversion: {
+										table: 'numbers',
+										column: 'amount',
+										js: 'string',
+										readFamily: 'decimal',
+									},
+								},
+								{ name: 'peer' },
+								{ name: 'other' },
+							],
+						}),
+					}),
+				),
+			).resolves.toStrictEqual([
+				{ amount: '0.125', peer: 2.5, other: '4:3.5' },
+			]);
+			selections = undefined;
 			rejectPeer = true;
 			await expect(adapter.execute(compiled)).rejects.toMatchObject({
 				message: expect.stringContaining('numeric peer rejected'),

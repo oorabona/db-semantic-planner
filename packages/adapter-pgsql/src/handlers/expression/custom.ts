@@ -293,7 +293,7 @@ export function compileExpressionIntent(
 
 		case 'literal': {
 			// Literal values are emitted as escaped SQL constants — string values
-			// have single quotes doubled (via quoteString() in the deparser),
+			// are quoted by sqlStringLiteral() in the deparser,
 			// integers/booleans as typed constants — NOT bound $N parameters.
 			// They are therefore safe for developer-controlled literal constants;
 			// callers MUST use the 'param' case for any user-supplied data.

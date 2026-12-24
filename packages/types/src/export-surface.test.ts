@@ -73,6 +73,8 @@ const rootNames = [
 	// The batch-sourced insert and upsert intents (#1189).
 	'InsertSelectIntent',
 	'UpsertSelectIntent',
+	// The declared UNIQUE constraint over several columns (#1763).
+	'UniqueConstraintIR',
 ];
 const rootRuntime = [
 	'RangeAllocator',
@@ -107,6 +109,7 @@ const internalRuntimeBrands = [
 	'FIELD_REF_INTENT_IDENTITY',
 	'FLUENT_BATCH_ROW_IDENTITY',
 	'NQL_BINDING_ARRAY_CELLS',
+	'NQL_BINDING_JSON_NULLS',
 	'NQL_BINDING_PRODUCER',
 	'NQL_BINDING_SUBMITTED_SQL',
 	'NQL_EXPRESSION_IDENTITY',

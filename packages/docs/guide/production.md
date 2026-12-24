@@ -150,7 +150,8 @@ attempts.
 
 dbsp calls `pool.query({ name, text, values })` directly for pooled executions;
 node-postgres owns checkout, query error handling, release, and backpressure. dbsp
-does not attach a client error listener. The application must still handle idle
+attaches a client error listener only while it holds a connection of the pool
+itself, for a transaction for example. The application must still handle idle
 pool-client failures with `pool.on('error', handler)` as node-postgres requires.
 Names are derived from a truncated SHA-256 digest of the complete SQL text in the
 reserved `dbsp_ps_` namespace. The same SQL therefore has the same name across
@@ -508,30 +509,11 @@ const users = await orm.select('users')
 }
 ```
 
-### Silencing DX Warnings
+### Silencing Warnings
 
-DX warnings (reserved-word column access, raw SQL usage, etc.) carry a `WarningCategory`:
+A `raw()` expression emits a warning on each compile outside production (`NODE_ENV=production`). The `suppressDxWarnings` option has no effect. The `DBSP_SUPPRESS_DX_WARNINGS` variable silences none of dbsp's own warnings.
 
-| Category | Examples | Dedup | Suppressible via |
-|----------|----------|-------|-------------------|
-| `'dx'` | Reserved-word column access | Once per process (keyed by table + column) | `DBSP_SUPPRESS_DX_WARNINGS` env var, per-instance `suppressDxWarnings` |
-| `'runtime'` | Raw SQL expression usage | **Not deduped** — fires on every non-production compile | `NODE_ENV` gate (adapter-side), global logger only — not env/per-instance suppressible |
-
-Only the reserved-word `'dx'` hint is deduped; it is emitted **once per process**, not once per `createOrm()` call. Raw-SQL `'runtime'` warnings have no dedup and fire on every non-production compile of a `raw()` expression.
-
-Suppress `'dx'` warnings for a single ORM instance:
-
-```typescript
-const quietOrm = createOrm({ schema: db, adapter, suppressDxWarnings: true });
-```
-
-Suppress `'dx'` warnings process-wide via environment variable:
-
-```bash
-DBSP_SUPPRESS_DX_WARNINGS=1 node app.js
-```
-
-Replace the logger entirely — silences every warning routed through the dbsp logger (both `'dx'` and `'runtime'`), at the sink. (A few internal unsupported-feature diagnostics call `console.warn` directly and are not affected.)
+Replace the logger to silence or redirect every warning routed through the dbsp logger. (A few internal unsupported-feature diagnostics call `console.warn` directly and are not affected.)
 
 ```typescript
 // doctest: skip — routes warnings to the application's own myLogger, which the example does not define
@@ -540,15 +522,11 @@ import { setLogger, silentLogger } from '@dbsp/core';
 // Silence all logger-routed dbsp warnings (e.g. in tests)
 setLogger(silentLogger);
 
-// Or route to your own logging framework. Logger.warn is 1-arg only —
-// WarningCategory drives suppression internally and is never passed to
-// the sink, so a rest-arg/pino-style wrapper never sees an extra token.
+// Or route to your own logging framework. Logger.warn receives the message only.
 setLogger({
   warn: (message) => myLogger.warn(message, '[dbsp]'),
 });
 ```
-
-Suppression precedence (a warning is silenced if ANY apply): the env gate (`'dx'` only) → the per-instance `suppressDxWarnings` option → the global logger being `silentLogger`. With none of these set, warnings behave exactly as before. A suppressed reserved-word warning does NOT consume its dedup slot — a later, non-suppressed ORM instance in the same process still warns.
 
 ### Metrics to Track
 

@@ -356,6 +356,7 @@ describe('introspect', () => {
 				[],
 				[],
 				[],
+				[],
 				[{ exists: true }],
 				[carrierShape],
 				[{ invalid_marker_rows: '0' }],
@@ -402,6 +403,7 @@ describe('introspect', () => {
 		const pool = createMockPool([
 			[usersPostsColumns[0]!],
 			[{ table_name: 'users', column_name: 'id' }],
+			[],
 			[],
 			[],
 			[],
@@ -1115,6 +1117,7 @@ describe('introspect', () => {
 			['tenant_1'], // RLS state
 			['tenant_1'], // Policies
 			['tenant_1'], // Formatted column types
+			['tenant_1'], // Multi-column unique constraints
 			['"dbsp_meta"."dbsp_logical_identity"'], // Logical-identity carrier
 		]);
 		const uniqueConstraintQuery = mockQuery.mock.calls.find((call) =>
