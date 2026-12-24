@@ -24,6 +24,7 @@ the published release returns for the same code.
 
 | You are concerned if your code… | Search for | Read |
 |---|---|---|
+| compares a relation path such as `'department.name'` with `ref()`, `exprRef()`, `outerRef()` or a typed column | a dotted first argument beside `ref(`, `exprRef(`, `outerRef(` | [the right side of a condition](#the-right-side-of-a-condition-is-read-from-the-row-it-is-written-on) |
 | reads a count, a sum or another `bigint` or `numeric` output | `count`, `sum`, `avg`, `fn(`, `.asExpr(`, NQL aggregates | [bigint outputs](#counts-and-other-bigint-outputs-are-bigint-values) |
 | filters, updates or deletes on an `ancestors` or `descendants` role | the role names in `roles: { ancestors, descendants }` | [recursive roles](#a-condition-on-a-recursive-role-reads-every-level) |
 | writes numbers of more than 15 digits in NQL text | long numbers in NQL | [NQL numbers](#a-number-written-in-nql-keeps-its-digits) |
@@ -40,6 +41,88 @@ the published release returns for the same code.
 | writes a decimal number inside an NQL expression | `/ 7.0`, `round(`, decimals in NQL `select`, `set`, `where` | [numbers in NQL expressions](#a-number-inside-an-nql-expression-is-a-constant-typed-from-its-digits) |
 
 <!-- One row per change below, in the same order: the most common uses first, then the writes that reach other rows. -->
+
+### The right side of a condition is read from the row it is written on
+
+When the left side of a condition is a relation path, its right side was read from the related row. It is now read
+from the row the condition is written on, like beside a plain column
+([#2030](https://github.com/oorabona/db-semantic-planner/pull/2030)): `ref()` is the row the condition is written
+on, and `outerRef()` is always the query around it. A plain value on the right is not concerned.
+
+| Condition | Read before | Read now | To keep the old meaning |
+|---|---|---|---|
+| `eq('department.name', ref('name'))`, also with `exprRef()` | the department | the employee | `exists('department', { where: eq('name', ref('name')) })` |
+| inside `exists('owner_badges', …)`: `eq('owner.name', outerRef('name'))` | the badge | the employee | `ref('name')` |
+| in the `on` of a join: `eq('department.name', outerRef('name'))` | the first table | the joined row | `ref('name')` |
+| `inSubquery('department.name', …)` with `outerRef('name')` in the subquery | the department | the employee | `exists('department', { where: inSubquery('name', …) })` |
+
+```typescript
+// doctest: real-db-only — reads real rows
+import { createOrm, eq, exists, outerRef, ref, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_right;
+  CREATE TABLE upgrade_right.departments (id int PRIMARY KEY, name text NOT NULL);
+  INSERT INTO upgrade_right.departments VALUES (1, 'Research'), (2, 'Sales');
+  CREATE TABLE upgrade_right.employees (
+    id int PRIMARY KEY, name text NOT NULL,
+    department_id int NOT NULL REFERENCES upgrade_right.departments
+  );
+  INSERT INTO upgrade_right.employees VALUES (1, 'Sales', 2), (2, 'Bob', 1);
+  CREATE TABLE upgrade_right.badges (
+    id int PRIMARY KEY, name text NOT NULL,
+    owner_id int NOT NULL REFERENCES upgrade_right.employees
+  );
+  INSERT INTO upgrade_right.badges VALUES (1, 'Bob', 2), (2, 'Gold', 1);
+`);
+try {
+  const orm = createOrm({
+    schema: schema({
+      departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+      employees: {
+        id: { type: 'integer', primaryKey: true },
+        name: 'text',
+        department_id: ref('departments', { as: 'department' }),
+      },
+      badges: {
+        id: { type: 'integer', primaryKey: true },
+        name: 'text',
+        owner_id: ref('employees', { as: 'owner' }),
+      },
+    }),
+    adapter: createPgAdapter(pool),
+  }).withSchema('upgrade_right');
+  const employees = () => orm.select('employees').columns(['name']).orderBy('id');
+  const names = async (query: ReturnType<typeof employees>) =>
+    (await query.all()).map((row) => row.name);
+
+  // The department named like the employee: only the employee named Sales, in Sales.
+  expect(await names(employees().where(eq('department.name', ref('name'))))).toEqual(['Sales']);
+  // The old meaning: the department compared with itself.
+  expect(
+    await names(employees().where(exists('department', { where: eq('name', ref('name')) }))),
+  ).toEqual(['Sales', 'Bob']);
+  // Inside the exists, outerRef() is the employee and ref() the badge: Bob holds a badge named Bob.
+  expect(
+    await names(employees().where(exists('owner_badges', { where: eq('owner.name', outerRef('name')) }))),
+  ).toEqual(['Sales', 'Bob']);
+  expect(
+    await names(employees().where(exists('owner_badges', { where: eq('owner.name', ref('name')) }))),
+  ).toEqual(['Bob']);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_right CASCADE');
+  await pool.end();
+}
+```
+
+The full table, with typed columns and the two NQL conditions concerned, is in
+[#2030](https://github.com/oorabona/db-semantic-planner/pull/2030).
+
+**Find it:** a condition whose first argument has a dot after a relation name (`'department.name'`) and whose second
+argument has `ref(`, `exprRef(`, `outerRef(` or a typed column, directly or inside a subquery or a `caseWhen(`.
 
 ### Counts and other `bigint` outputs are `bigint` values
 
@@ -1217,6 +1300,7 @@ For temporal keys: `pg_get_constraintdef(oid) LIKE '%PERIOD%'` with `contype = '
 | An `afterQuery` hook that replaces the rows of the `paginate()` count ([#1956](https://github.com/oorabona/db-semantic-planner/pull/1956)) | no check | they must be one row with a whole non-negative `_count`, else `paginate()` throws | `afterQuery` hooks that replace rows |
 | A `beforeQuery` hook that turns the `paginate()` count into an exists read ([#1956](https://github.com/oorabona/db-semantic-planner/pull/1956)) | no check | refused | hooks that set `existsWrap` |
 | `js: 'number'` on a value it cannot hold exactly ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | no such option | throws `RangeError` | `js: 'number'` |
+| `outerRef()` beside a relation path ([#2030](https://github.com/oorabona/db-semantic-planner/pull/2030)) | read the related row | with no query around it: `outerRef() requires an enclosing query range.`, write `ref()`; `outerRef('profile.id')` where `profile` is only included: `outerRef qualifier 'profile' is not visible in an enclosing query.`, write `exists('posts', { where: eq('id', outerRef('profile.id')) })`; a typed column of a table around the body: `WHERE qualifier '…' is not visible in this query.`, as beside a plain column | `outerRef(` beside a dotted first argument |
 | An include that is not recursive, with the `cte` strategy from a relation hint or from `defaultIncludeStrategy` ([#1989](https://github.com/oorabona/db-semantic-planner/pull/1989)) | rows without the relation, a to-many root row repeated per related row; an NQL composed write wrote them as such | throws `InvalidOperationError` at planning, in a builder read, an NQL read, and the final read or source of an NQL composed write, which writes nothing; the message names the hint or the default to change. Remove it: `json_agg` is the default; `join` or `lateral` only for a to-one relation, since a nested `lateral` to-many include repeats the root row ([#1987](https://github.com/oorabona/db-semantic-planner/issues/1987)); a recursive include keeps `cte`. `ResolvedIncludeNode.cteRange` is removed | `includeStrategy: 'cte'`, `defaultIncludeStrategy: 'cte'` |
 
 ### `@dbsp/nql`
