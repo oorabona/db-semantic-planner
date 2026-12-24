@@ -2262,6 +2262,70 @@ export default { ...schema({}), model: new ModelIRImpl(
 		},
 	);
 
+	it('refuses a ledger whose privilege the boolean parser hides (#1733)', async () => {
+		const old = table('old', [column('id', 'integer')], { primaryKey: 'id' });
+		const posts = (linked: boolean) =>
+			table('posts', [column('id', 'integer'), column('oldId', 'integer')], {
+				indexes: [{ name: 'by_old', columns: ['oldId'] }],
+				...(linked && {
+					foreignKeys: [
+						{
+							columns: ['oldId'],
+							references: { table: 'old', columns: ['id'] },
+						},
+					],
+				}),
+			});
+		await apply(model([old, posts(true)]));
+		const role = 'schema_diff_reader_1733';
+		const owner = await getTestPool();
+		await owner.query(
+			`CREATE TABLE "${SCHEMA}"."dbsp_ledger_event" (event_id integer);
+			 CREATE ROLE ${role};
+			 GRANT USAGE, CREATE ON SCHEMA "${SCHEMA}" TO ${role};
+			 ALTER TABLE "${SCHEMA}"."old" OWNER TO ${role};
+			 ALTER TABLE "${SCHEMA}"."posts" OWNER TO ${role};
+			 -- Another test file of the same database may have created it.
+			 DO $$ BEGIN
+			   IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
+			     GRANT USAGE ON SCHEMA dbsp_meta TO ${role};
+			     GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO ${role};
+			   END IF;
+			 END $$`,
+		);
+		const compare = async (parse?: (value: string) => unknown) => {
+			const reader = new Pool({
+				connectionString: process.env.DATABASE_URL!,
+				options: `-c role=${role}`,
+				types: {
+					getTypeParser: ((oid: number, format?: 'text') =>
+						oid === 16 && parse
+							? parse
+							: types.getTypeParser(oid, format)) as typeof types.getTypeParser,
+				},
+			});
+			try {
+				return await comparePgDatabaseSchema(
+					createPgAdapter(reader),
+					model([old, posts(false)]),
+					{ schema: SCHEMA, ignoreUnmanagedExtensions: true },
+				);
+			} finally {
+				await reader.end();
+			}
+		};
+		try {
+			await expect(compare()).resolves.toBeDefined();
+			await expect(
+				compare((value) => (value === 't' ? true : value)),
+			).rejects.toThrow(
+				/reading the index ledger: the database returned a boolean and the driver gave a value of type string/,
+			);
+		} finally {
+			await owner.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+		}
+	});
+
 	it('refuses an index name held by an attached partition index', async () => {
 		const pool = await getTestPool();
 		await pool.query(

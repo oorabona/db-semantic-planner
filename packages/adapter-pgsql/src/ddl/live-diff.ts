@@ -368,7 +368,11 @@ export async function lookupIndexHistory(
 			present.rows[0]?.present,
 			'reading the index ledger',
 		) ||
-		(model === undefined && present.rows[0]?.readable !== true)
+		(model === undefined &&
+			!requireServerBoolean(
+				present.rows[0]?.readable,
+				'reading the index ledger',
+			))
 	)
 		return { managed, authored };
 	const history = await executor.query(
