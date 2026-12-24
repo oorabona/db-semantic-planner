@@ -20,7 +20,7 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
 
 ### Prerequisites
 
-- Node.js 22 or later
+- Node.js 26, the version in `.nvmrc` (the [README](README.md#install) gives the range the packages support)
 - pnpm 9 or later (`npm install -g pnpm`)
 - Docker or Podman (only required for E2E tests that run against a real PostgreSQL instance)
 
@@ -322,6 +322,12 @@ E2E tests use [Testcontainers](https://testcontainers.com/) to spin up a real Po
 ```bash
 export TESTCONTAINERS_RYUK_DISABLED=true
 ```
+
+### Coverage check
+
+The `e2e` CI job merges the coverage of the E2E suite and of the unit tests of the four API packages, the CLI and the MCP server for `types`, `nql`, `core` and `adapter-pgsql`, and prints one row per package in the job summary. Code run by a child process or by the GUI and docs tests adds no coverage, nor does a module whose executed text the collector cannot find, such as a TypeScript source loaded through `tsx`. A shipped source that no collected run loads fails the job by name. The job fails when a package's line or branch fraction is below `.github/coverage/monocart-baseline.json` on `main`. Add tests for the lines your change leaves uncovered: `coverage-report.json` in the job's `coverage-measured` artifact lists them per source.
+
+To raise the baseline, copy `measured.json` from the same artifact over that file. If two runs of the same code disagree, find the source that differs in their `coverage-report.json` files. When a test reaches it only by timing, cover it with a deterministic test first. A pull request that lowers it fails; a maintainer who accepts a loss, for example after deleting well-covered code, commits the new counts and merges past the check.
 
 ### What tests to write
 

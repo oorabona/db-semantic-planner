@@ -1,19 +1,32 @@
 import {
+	aggOrderBy,
+	and,
+	batchValues,
+	caseWhen,
+	cast,
 	createOrm,
 	eq,
 	exists,
+	exprRef,
+	fn,
 	inSubquery,
+	lag,
+	literal,
+	op,
 	outerRef,
+	param,
 	rawExists,
 	ref,
+	rowNumber,
 	SubqueryExpression,
 	schema,
+	some,
 	subquery,
 } from '@dbsp/core';
 import { rawNotExists } from '@dbsp/core/internal';
-import type { CompileOptions, PlanReport } from '@dbsp/types';
+import type { CompileOptions, PlanReport, WhereIntent } from '@dbsp/types';
 import { createPhysicalNameInventory } from '@dbsp/types/internal';
-import { expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { compileSelect } from '../adapter-compiler-select.js';
 import { defaultFkDerivation } from '../assert-field.js';
 import { createDeclaredNameResolver } from '../declared-name-resolver.js';
@@ -492,4 +505,912 @@ it('a root-named outerRef binds the outer root in a self-join (#991)', () => {
 	).toBe(
 		'SELECT nodes.* FROM nodes JOIN nodes AS parent ON nodes."parentId" = parent.id WHERE EXISTS (SELECT 1 FROM nodes AS nodes_sq WHERE nodes_sq.id = nodes.id)',
 	);
+});
+
+describe('a reference reads the range its FROM emits, whatever else has the same name', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const snake = (definition: Parameters<typeof schema>[0]) =>
+		createOrm({
+			schema: schema(definition),
+			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+		});
+	const batchCte =
+		'WITH batch AS (SELECT t.id AS id, t."camelValue" AS "camelValue" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "camelValue") AS t) ';
+	// The CTE and a declared table are both named `batch`; the CTE is joined as `j`.
+	const aliasedCte = () => {
+		const orm = snake({
+			users: { id, score: 'integer' },
+			posts: { id, score: 'integer' },
+			batch: { id, camelValue: 'integer' },
+		});
+		const read = orm
+			.withCte('batch')
+			.fromUnnest(
+				{ id: [1], camelValue: [20] },
+				{ id: 'int4', camelValue: 'int4' },
+			);
+		const capture = orm
+			.select('posts')
+			.columns(['score'])
+			.where(eq('score', outerRef('j.camelValue')));
+		return { read, capture };
+	};
+
+	it('projects a CTE column through its alias beside a declared namesake (#1235)', () => {
+		const { read } = aliasedCte();
+		const result = read
+			.query((db) =>
+				db
+					.select('users')
+					.join('batch', { as: 'j', on: eq('users.id', exprRef('j.id')) })
+					.columns([exprRef('j.camelValue').as('seen')]),
+			)
+			.dump();
+		expect(result.sql).toBe(
+			`${batchCte}SELECT j."camelValue" AS seen FROM users JOIN batch AS j ON users.id = j.id`,
+		);
+		expect(result.params).toEqual([[1], [20]]);
+	});
+
+	it('correlates EXISTS to a CTE column through its alias beside a declared namesake (#1235)', () => {
+		const { read } = aliasedCte();
+		const result = read
+			.query((db) =>
+				db
+					.select('users')
+					.join('batch', { as: 'j', on: eq('users.id', exprRef('j.id')) })
+					.columns(['id'])
+					.where(
+						rawExists(
+							subquery('posts').where(eq('score', outerRef('j.camelValue'))),
+						),
+					),
+			)
+			.dump();
+		expect(result.sql).toBe(
+			`${batchCte}SELECT users.id FROM users JOIN batch AS j ON users.id = j.id WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = j."camelValue")`,
+		);
+		expect(result.params).toEqual([[1], [20]]);
+	});
+
+	it('correlates a nested SELECT to a CTE column through its alias beside a declared namesake (#1527)', () => {
+		const { read, capture } = aliasedCte();
+		const result = read
+			.query((db) =>
+				db
+					.select('users')
+					.join('batch', { as: 'j', on: eq('users.id', exprRef('j.id')) })
+					.columns(['id'])
+					.where(eq('score', capture)),
+			)
+			.dump();
+		expect(result.sql).toBe(
+			`${batchCte}SELECT users.id FROM users JOIN batch AS j ON users.id = j.id WHERE users.score = (SELECT posts.score FROM posts WHERE posts.score = j."camelValue")`,
+		);
+		expect(result.params).toEqual([[1], [20]]);
+	});
+
+	it('binds a qualified field of an IN body in ON to the body, not to a later join (#1486)', () => {
+		const orm = snake({ users: { id }, others: { id } });
+		const result = orm
+			.select('others')
+			.columns(['id'])
+			.join('users', {
+				as: 'u',
+				on: and(
+					eq('others.id', exprRef('u.id')),
+					inSubquery(
+						'u.id',
+						subquery('users').select('id').where(eq('users.id', 1)),
+					),
+				),
+			})
+			.join('users', { on: eq('u.id', exprRef('users.id')) })
+			.dump();
+		expect(result.sql).toBe(
+			'SELECT others.id FROM others JOIN users AS u ON others.id = u.id AND u.id = ANY (SELECT users_subq_0.id FROM users AS users_subq_0 WHERE users_subq_0.id = $1) JOIN users AS users ON u.id = users.id',
+		);
+		expect(result.params).toEqual([1]);
+	});
+
+	const groups = () =>
+		createOrm({
+			schema: schema({
+				accountGroups: {
+					id,
+					score: 'integer',
+					values: { type: 'integer', dbType: 'integer[]' },
+				},
+				flags: {
+					id,
+					score: 'integer',
+					scoreValue: 'integer',
+					groupId: ref('accountGroups', {
+						as: 'group',
+						inverse: { name: 'flags', many: true },
+					}),
+				},
+				scores: { id, score: 'integer' },
+			}),
+			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+		});
+	it.each([
+		[
+			'EXISTS',
+			'SELECT account_groups.id FROM account_groups WHERE EXISTS (SELECT 1 FROM scores AS scores_sq WHERE EXISTS (SELECT 1 FROM flags AS flags_exists_0 WHERE account_groups.id = flags_exists_0.group_id AND flags_exists_0.score = $1))',
+		],
+		[
+			'IN',
+			'SELECT account_groups.id FROM account_groups WHERE account_groups.score = ANY (SELECT scores_subq_0.score FROM scores AS scores_subq_0 WHERE EXISTS (SELECT 1 FROM flags AS flags_exists_1 WHERE account_groups.id = flags_exists_1.group_id AND flags_exists_1.score = $1))',
+		],
+	])(
+		'correlates a typed quantifier in an %s body to the emitted enclosing table (#1488)',
+		(kind, sql) => {
+			const orm = groups();
+			const flagged = some(orm.tables.accountGroups.flags, (flag) =>
+				eq(flag.score, 7),
+			);
+			const body = orm.select('scores').where(flagged);
+			const result = orm
+				.select('accountGroups')
+				.columns(['id'])
+				.where(
+					kind === 'IN'
+						? inSubquery('score', body.columns(['score']))
+						: rawExists(body),
+				)
+				.dump();
+			expect(result.sql).toBe(sql);
+			expect(result.params).toEqual([7]);
+		},
+	);
+
+	it('reads a join alias spelled like a CTE from an IN body in ON (#1489)', () => {
+		const result = groups()
+			.withCte('q')
+			.fromUnnest(
+				{ id: [1], scoreValue: [9] },
+				{ id: 'int4', scoreValue: 'int4' },
+			)
+			.query((db) =>
+				db
+					.select('accountGroups')
+					.columns(['id'])
+					.join('flags', {
+						as: 'q',
+						on: and(
+							eq('accountGroups.id', exprRef('q.id')),
+							inSubquery(
+								'accountGroups.score',
+								subquery('scores')
+									.select('score')
+									.where(
+										and(eq('score', outerRef('q.scoreValue')), eq('id', 1)),
+									),
+							),
+						),
+					}),
+			)
+			.dump();
+		expect(result.sql).toBe(
+			'WITH q AS (SELECT t.id AS id, t."scoreValue" AS "scoreValue" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "scoreValue") AS t) SELECT account_groups.id FROM account_groups JOIN flags AS q ON account_groups.id = q.id AND account_groups.score = ANY (SELECT scores_subq_0.score FROM scores AS scores_subq_0 WHERE scores_subq_0.score = q.score_value AND scores_subq_0.id = $3)',
+		);
+		expect(result.params).toEqual([[1], [9], 1]);
+	});
+
+	it('compares an array column with an ARRAY_AGG body (#1490)', () => {
+		const body = new SubqueryExpression({
+			type: 'select',
+			from: 'scores',
+			where: eq('id', 1),
+			select: {
+				type: 'aggregate',
+				aggregates: [{ function: 'array_agg', field: 'score' }],
+			},
+		});
+		const result = groups()
+			.select('accountGroups')
+			.columns(['id'])
+			.where(body.toWhereIntent('values', 'eq'))
+			.dump();
+		expect(result.sql).toBe(
+			'SELECT account_groups.id FROM account_groups WHERE account_groups.values = (SELECT array_agg(scores_subq_0.score) FROM scores AS scores_subq_0 WHERE scores_subq_0.id = $1)',
+		);
+		expect(result.params).toEqual([1]);
+	});
+
+	it.each([
+		[
+			'a sort',
+			inSubquery(
+				'id',
+				new SubqueryExpression({
+					type: 'select',
+					from: 'eligible',
+					select: { type: 'fields', fields: ['id'] },
+					orderBy: [
+						{
+							field: 'eligible.category.title',
+							direction: 'desc',
+							nulls: 'last',
+						},
+					],
+					limit: 1,
+				}),
+			),
+			'items.id = ANY (SELECT eligible_subq_0.id FROM eligible AS eligible_subq_0 ORDER BY eligible_subq_0."category.title" DESC NULLS LAST LIMIT 1)',
+		],
+		[
+			'an aggregate',
+			new SubqueryExpression({
+				type: 'select',
+				from: 'eligible',
+				select: {
+					type: 'aggregate',
+					aggregates: [{ function: 'max', field: 'eligible.category.title' }],
+				},
+			}).toWhereIntent('title', 'eq'),
+			'items.title = (SELECT max(eligible_subq_0."category.title") FROM eligible AS eligible_subq_0)',
+		],
+	])(
+		'keeps a dotted CTE output as one column in %s of a predicate body (#1491)',
+		(_name, where, condition) => {
+			const result = snake({ items: { id, title: 'text' } })
+				.withCte('eligible')
+				.as((db) =>
+					db
+						.select('items')
+						.columns(['id', exprRef('items.title').as('category.title')]),
+				)
+				.query((db) => db.select('items').columns(['id']).where(where))
+				.dump();
+			expect(result.sql).toBe(
+				`WITH eligible AS (SELECT items.id, items.title AS "category.title" FROM items) SELECT items.id FROM items WHERE ${condition}`,
+			);
+			expect(result.params).toEqual([]);
+		},
+	);
+
+	it('names the emitted parent in a correlated include filter (#1496)', () => {
+		const result = snake({
+			parentThings: {
+				id,
+				someFlag: 'integer',
+				childId: ref('childThings', { as: 'child' }),
+			},
+			childThings: { id, someFlag: 'integer' },
+		})
+			.select('parentThings')
+			.columns(['id'])
+			.include('child', {
+				join: 'left',
+				where: eq('someFlag', outerRef('someFlag')),
+			})
+			.dump();
+		expect(result.sql).toBe(
+			'SELECT parent_things.id, child.id AS "child.id", child.some_flag AS "child.someFlag", child.id AS __dbsp_presence_child FROM parent_things LEFT JOIN child_things AS child ON parent_things.child_id = child.id WHERE child.some_flag = parent_things.some_flag',
+		);
+		expect(result.params).toEqual([]);
+	});
+
+	const rankBody = () =>
+		subquery('scores').where(eq('rank', outerRef('batch.camelValue')));
+	const batchBodies = [
+		[
+			'an EXISTS',
+			() => rawExists(rankBody()),
+			'EXISTS (SELECT 1 FROM scores AS scores_sq WHERE scores_sq.rank = batch."camelValue")',
+		],
+		[
+			'an IN',
+			() => inSubquery('rank', rankBody().select('rank')),
+			'users_exists_1.rank = ANY (SELECT scores_subq_2.rank FROM scores AS scores_subq_2 WHERE scores_subq_2.rank = batch."camelValue")',
+		],
+	] as const;
+	const namesakes = [
+		['no declared namesake', {}],
+		['a declared namesake', { batch: { id, camelValue: 'integer' } }],
+	] as const;
+	it.each(
+		batchBodies.flatMap(([kind, where, sql]) =>
+			namesakes.map(
+				([name, extra]) => [kind, name, where, extra, sql] as const,
+			),
+		),
+	)(
+		'reads a joined batch from %s body under a relation filter, with %s (#1503)',
+		(_kind, _name, where, extra, bodySql) => {
+			const orm = snake({
+				users: { id, rank: 'integer' },
+				posts: { id, authorId: ref('users', { as: 'author' }) },
+				scores: { id, rank: 'integer' },
+				...extra,
+			});
+			const result = orm
+				.select('posts')
+				.columns(['id'])
+				.join(
+					batchValues(
+						[[1], [20]],
+						['id', 'camelValue'],
+						['integer', 'integer'],
+						{
+							alias: 'batch',
+						},
+					),
+					{ on: eq('posts.id', exprRef('batch.id')) },
+				)
+				.where(exists('author', { where: where() }))
+				.dump();
+			expect(result.sql).toBe(
+				`SELECT posts.id FROM posts JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS "camelValue") AS batch ON posts.id = batch.id WHERE EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts.author_id = users_exists_1.id AND ${bodySql})`,
+			);
+			expect(result.params).toEqual([[1], [20]]);
+		},
+	);
+
+	// The batch alias is the name of the included table; its column keeps its own spelling.
+	const profiles = (where?: WhereIntent) => {
+		const orm = snake({
+			userProfiles: {
+				id,
+				score: 'integer',
+				authorId: ref('authors', { as: 'writer' }),
+			},
+			authors: { id, camelValue: 'integer' },
+			posts: { id, score: 'integer' },
+		});
+		const read = orm
+			.select('userProfiles')
+			.columns(['id'])
+			.include('writer', { join: 'left', ...(where && { where }) })
+			.join(
+				batchValues([[1], [30]], ['id', 'camelValue'], ['integer', 'integer'], {
+					alias: 'authors',
+				}),
+				{ on: eq('userProfiles.id', exprRef('authors.id')) },
+			);
+		const capture = eq('score', outerRef('writer.camelValue'));
+		return { orm, read, capture };
+	};
+	const profilesSql = (ids: string, values: string) =>
+		`SELECT user_profiles.id, writer.id AS "writer.id", writer.camel_value AS "writer.camelValue", writer.id AS __dbsp_presence_writer FROM user_profiles JOIN (SELECT pg_catalog.unnest(CAST(${ids} AS integer[])) AS id, pg_catalog.unnest(CAST(${values} AS integer[])) AS "camelValue") AS authors ON user_profiles.id = authors.id LEFT JOIN authors AS writer ON user_profiles.author_id = writer.id WHERE `;
+	it.each([
+		[
+			'a nested SELECT',
+			() => {
+				const { orm, read, capture } = profiles();
+				return read.where(
+					eq('score', orm.select('posts').columns(['score']).where(capture)),
+				);
+			},
+			`${profilesSql('$1', '$2')}user_profiles.score = (SELECT posts.score FROM posts WHERE posts.score = writer.camel_value)`,
+			[[1], [30]],
+		],
+		[
+			'EXISTS',
+			() => {
+				const { read, capture } = profiles();
+				return read.where(rawExists(subquery('posts').where(capture)));
+			},
+			`${profilesSql('$1', '$2')}EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = writer.camel_value)`,
+			[[1], [30]],
+		],
+		[
+			'the include filter',
+			() => profiles(eq('camelValue', 20)).read,
+			`${profilesSql('$2', '$3')}writer.camel_value = $1`,
+			[20, [1], [30]],
+		],
+	])(
+		'reads an included table beside a batch alias of the same name in %s (#1529)',
+		(_name, build, sql, params) => {
+			const result = build().dump();
+			expect(result.sql).toBe(sql);
+			expect(result.params).toEqual(params);
+		},
+	);
+
+	const blog = () =>
+		snake({
+			users: { id, score: 'integer' },
+			posts: {
+				id,
+				userId: ref('users', { as: 'author', inverse: 'posts' }),
+			},
+			tags: { id, postId: ref('posts', { as: 'post' }) },
+		});
+	const missingKey =
+		"Relation 'posts' target 'posts' resolves to the CTE 'posts', which does not project 'userId' (join key). Available: id";
+	it.each([
+		...(['cte', 'lateral'] as const).map(
+			(strategy) =>
+				[
+					`the join key of a ${strategy} include`,
+					() =>
+						blog()
+							.withCte('posts')
+							.fromUnnest({ id: [1] }, { id: 'int4' })
+							.query((db) =>
+								db
+									.select('users')
+									.include('posts')
+									.withPlanOptions({ defaultIncludeStrategy: strategy }),
+							),
+					missingKey,
+				] as const,
+		),
+		[
+			'a filter on an include of an EXISTS',
+			() =>
+				blog()
+					.withCte('users')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.query((db) =>
+						db.select('tags').where(
+							exists('post', {
+								include: { author: { join: 'inner' } },
+								where: eq('author.score', 1),
+							}),
+						),
+					),
+			"Local relation 'author' does not project expression column 'score'.",
+		],
+		[
+			'the result of a nested CASE',
+			() =>
+				blog()
+					.withCte('few')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.query((db) =>
+						db
+							.select('users')
+							.join('few', { as: 'f', on: eq('users.id', exprRef('f.id')) })
+							.columns([
+								caseWhen(
+									eq('id', 1),
+									caseWhen(eq('id', 1), exprRef('f.score')).else(literal(0)),
+								)
+									.else(literal(0))
+									.as('n'),
+							]),
+					),
+			"Local relation 'f' does not project expression column 'score'.",
+		],
+	] as const)(
+		'refuses a column its CTE does not return in %s (#770)',
+		(_name, build, message) => {
+			expect(() => build().dump()).toThrow(message);
+		},
+	);
+});
+
+/**
+ * Conditions are resolved by the core, the other positions by the adapter. The
+ * same reference must name the same range on both sides: each reference has one
+ * expected answer for the twenty-five positions below, and KNOWN lists every one
+ * that gives another answer, with what it gives.
+ */
+describe('one reference in twenty-five positions of a SELECT', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const int = 'integer' as const;
+	const ranges = createOrm({
+		schema: schema({
+			users: { id, rootValue: int },
+			accounts: { id, scoreValue: int },
+			tags: { id, scoreValue: int },
+			others: { id, scoreValue: int },
+		}),
+		adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+	});
+	const users = () => ranges.select('users');
+	type Users = ReturnType<typeof users>;
+	type Answer = { readonly reads: string } | { readonly refused: string };
+
+	const walkAs = (alias: string) => (q: Users) =>
+		q.join('walk', { as: alias, on: eq('users.id', exprRef(`${alias}.id`)) });
+	const accountsAs = (alias: string) => (q: Users) =>
+		q.join('accounts', {
+			as: alias,
+			on: eq('users.id', exprRef(`${alias}.id`)),
+		});
+	const W = ' JOIN walk AS w ON users.id = w.id';
+
+	const REFERENCES: Record<
+		string,
+		{
+			readonly name: string;
+			readonly join: (q: Users) => Users;
+			/** `n` is the number of its first parameter. */
+			readonly from: (n: number) => string;
+			readonly params?: readonly unknown[];
+			readonly answer: Answer;
+		}
+	> = {
+		'an exact alias': {
+			name: 'w.scoreValue',
+			join: walkAs('w'),
+			from: () => W,
+			answer: { reads: 'w."scoreValue"' },
+		},
+		"a CTE's own name": {
+			name: 'walk.scoreValue',
+			join: walkAs('w'),
+			from: () => W,
+			answer: { reads: 'w."scoreValue"' },
+		},
+		"a CTE's own name, joined twice": {
+			name: 'walk.scoreValue',
+			join: (q) => walkAs('v')(walkAs('w')(q)),
+			from: () => `${W} JOIN walk AS v ON users.id = v.id`,
+			answer: { refused: "'walk' is ambiguous between 'v', 'w'" },
+		},
+		'an alias spelled like a CTE': {
+			name: 'walk.scoreValue',
+			join: accountsAs('walk'),
+			from: () => ' JOIN accounts AS walk ON users.id = walk.id',
+			answer: { reads: 'walk.score_value' },
+		},
+		"a table's own name under an alias": {
+			name: 'accounts.scoreValue',
+			join: accountsAs('a'),
+			from: () => ' JOIN accounts AS a ON users.id = a.id',
+			answer: { reads: 'a.score_value' },
+		},
+		'the alias of a batch': {
+			name: 'b.scoreValue',
+			join: (q) =>
+				q.join(
+					batchValues(
+						[[2], [19]],
+						['id', 'scoreValue'],
+						['integer', 'integer'],
+						{ alias: 'b' },
+					),
+					{ on: eq('users.id', exprRef('b.id')) },
+				),
+			from: (n) =>
+				` JOIN (SELECT pg_catalog.unnest(CAST($${n} AS integer[])) AS id, pg_catalog.unnest(CAST($${n + 1} AS integer[])) AS "scoreValue") AS b ON users.id = b.id`,
+			params: [[2], [19]],
+			answer: { reads: 'b."scoreValue"' },
+		},
+		'a dotted CTE output': {
+			name: 'e.category.title',
+			join: (q) =>
+				q.join('eligible', { as: 'e', on: eq('users.id', exprRef('e.id')) }),
+			from: () => ' JOIN eligible AS e ON users.id = e.id',
+			answer: { reads: 'e."category.title"' },
+		},
+		'a table nobody reads': {
+			name: 'tags.scoreValue',
+			join: walkAs('w'),
+			from: () => W,
+			answer: { refused: 'tags' },
+		},
+		'a CTE nobody reads': {
+			name: 'walk.scoreValue',
+			join: accountsAs('a'),
+			from: () => ' JOIN accounts AS a ON users.id = a.id',
+			answer: { refused: 'walk' },
+		},
+		'an undeclared name': {
+			name: 'nope.scoreValue',
+			join: walkAs('w'),
+			from: () => W,
+			answer: { refused: 'nope' },
+		},
+		'an unqualified name that only a join returns': {
+			name: 'scoreValue',
+			join: walkAs('w'),
+			from: () => W,
+			answer: { refused: 'users.scoreValue' },
+		},
+	};
+
+	/** `sql` receives the joins, the column, and the number of its first parameter;
+	 * the parameters of the joins come next, or before them with `joinsFirst`. */
+	const POSITIONS: Record<
+		string,
+		{
+			readonly build: (q: Users, name: string) => { dump(): unknown };
+			readonly sql: (from: string, column: string, n: number) => string;
+			readonly params?: readonly unknown[];
+			readonly joinsFirst?: true;
+		}
+	> = {
+		projection: {
+			build: (q, r) => q.columns(['id', exprRef(r).as('x')]),
+			sql: (f, c) => `SELECT users.id, ${c} AS x FROM users${f}`,
+		},
+		operator: {
+			build: (q, r) => q.columns(['id', op('+', exprRef(r), param(1)).as('x')]),
+			sql: (f, c, n) => `SELECT users.id, ${c} + $${n} AS x FROM users${f}`,
+			params: [1],
+		},
+		'function argument': {
+			build: (q, r) => q.columns(['id', fn('abs', exprRef(r)).as('x')]),
+			sql: (f, c) => `SELECT users.id, abs(${c}) AS x FROM users${f}`,
+		},
+		cast: {
+			build: (q, r) => q.columns(['id', cast(exprRef(r), 'text').as('x')]),
+			sql: (f, c) => `SELECT users.id, CAST(${c} AS text) AS x FROM users${f}`,
+		},
+		'CASE result': {
+			build: (q, r) =>
+				q.columns([
+					'id',
+					caseWhen(eq('users.id', 1), exprRef(r)).else(literal(0)).as('x'),
+				]),
+			sql: (f, c, n) =>
+				`SELECT users.id, CASE WHEN users.id = $${n} THEN ${c} ELSE 0 END AS x FROM users${f}`,
+			params: [1],
+		},
+		'CASE ELSE': {
+			build: (q, r) =>
+				q.columns([
+					'id',
+					caseWhen(eq('users.id', 1), literal(0)).else(exprRef(r)).as('x'),
+				]),
+			sql: (f, c, n) =>
+				`SELECT users.id, CASE WHEN users.id = $${n} THEN 0 ELSE ${c} END AS x FROM users${f}`,
+			params: [1],
+		},
+		'window argument': {
+			build: (q, r) => q.columns(['id', lag(r).orderBy('id').as('x')]),
+			sql: (f, c) =>
+				`SELECT users.id, lag(${c}) OVER (ORDER BY users.id ASC) AS x FROM users${f}`,
+		},
+		'window ORDER BY': {
+			build: (q, r) => q.columns(['id', rowNumber().orderBy(r).as('x')]),
+			sql: (f, c) =>
+				`SELECT users.id, row_number() OVER (ORDER BY ${c} ASC) AS x FROM users${f}`,
+		},
+		'aggregate ORDER BY': {
+			build: (q, r) =>
+				q.columns([
+					fn('array_agg', exprRef('users.id'), aggOrderBy(r)).as('x'),
+				]),
+			sql: (f, c) =>
+				`SELECT array_agg(users.id ORDER BY ${c} ASC) AS x FROM users${f}`,
+		},
+		'aggregate builder': {
+			build: (q, r) => q.max(r, 'x'),
+			sql: (f, c) => `SELECT max(${c}) AS x FROM users${f}`,
+		},
+		'window PARTITION BY': {
+			build: (q, r) =>
+				q.columns(['id', rowNumber().partitionBy(r).orderBy('id').as('x')]),
+			sql: (f, c) =>
+				`SELECT users.id, row_number() OVER (PARTITION BY ${c} ORDER BY users.id ASC) AS x FROM users${f}`,
+		},
+		'ORDER BY expression': {
+			build: (q, r) => q.columns(['id']).orderBy(exprRef(r)),
+			sql: (f, c) => `SELECT users.id FROM users${f} ORDER BY ${c} ASC`,
+		},
+		'ORDER BY field': {
+			build: (q, r) => q.columns(['id']).orderBy(r),
+			sql: (f, c) => `SELECT users.id FROM users${f} ORDER BY ${c} ASC`,
+		},
+		'GROUP BY': {
+			build: (q, r) =>
+				q.columns([fn('count', exprRef('users.id')).as('x')]).groupBy([r]),
+			sql: (f, c) => `SELECT count(users.id) AS x FROM users${f} GROUP BY ${c}`,
+		},
+		'DISTINCT ON': {
+			build: (q, r) => q.columns(['id']).distinctOn(r),
+			sql: (f, c) => `SELECT DISTINCT ON (${c}) users.id FROM users${f}`,
+		},
+		'CASE condition': {
+			build: (q, r) =>
+				q.columns([
+					'id',
+					caseWhen(eq(r, 7), literal('y')).else(literal('n')).as('x'),
+				]),
+			sql: (f, c, n) =>
+				`SELECT users.id, CASE WHEN ${c} = $${n} THEN 'y' ELSE 'n' END AS x FROM users${f}`,
+			params: [7],
+		},
+		'aggregate FILTER': {
+			build: (q, r) =>
+				q.columns([fn('count', exprRef('users.id')).filter(eq(r, 7)).as('x')]),
+			sql: (f, c, n) =>
+				`SELECT count(users.id) FILTER (WHERE ${c} = $${n}) AS x FROM users${f}`,
+			params: [7],
+		},
+		HAVING: {
+			build: (q, r) =>
+				q
+					.columns([fn('count', exprRef('users.id')).as('x')])
+					.having(op('=', fn('max', exprRef(r)), param(7)).eq(true)),
+			sql: (f, c, n) =>
+				`SELECT count(users.id) AS x FROM users${f} HAVING (max(${c}) = $${n}) = $${n + 1}`,
+			params: [7, true],
+			joinsFirst: true,
+		},
+		'WHERE field': {
+			build: (q, r) => q.columns(['id']).where(eq(r, 7)),
+			sql: (f, c, n) => `SELECT users.id FROM users${f} WHERE ${c} = $${n}`,
+			params: [7],
+		},
+		'WHERE operand': {
+			build: (q, r) =>
+				q.columns(['id']).where(eq('users.rootValue', exprRef(r))),
+			sql: (f, c) =>
+				`SELECT users.id FROM users${f} WHERE users.root_value = ${c}`,
+		},
+		'WHERE expression': {
+			build: (q, r) =>
+				q.columns(['id']).where(op('=', exprRef(r), param(7)).eq(true)),
+			sql: (f, c, n) =>
+				`SELECT users.id FROM users${f} WHERE (${c} = $${n}) = $${n + 1}`,
+			params: [7, true],
+		},
+		ON: {
+			build: (q, r) =>
+				q.columns(['id']).join('others', {
+					as: 'o',
+					on: and(
+						eq('o.id', exprRef('users.id')),
+						eq('o.scoreValue', exprRef(r)),
+					),
+				}),
+			sql: (f, c) =>
+				`SELECT users.id FROM users${f} JOIN others AS o ON o.id = users.id AND o.score_value = ${c}`,
+		},
+		'outer reference of a scalar body': {
+			build: (q, r) =>
+				q.columns([
+					'id',
+					subquery('others')
+						.select('id')
+						.where(eq('scoreValue', outerRef(r)))
+						.asExpr('x'),
+				]),
+			sql: (f, c) =>
+				`SELECT users.id, (SELECT others.id FROM others WHERE others.score_value = ${c}) AS x FROM users${f}`,
+		},
+		'outer reference of an EXISTS body': {
+			build: (q, r) =>
+				q
+					.columns(['id'])
+					.where(
+						rawExists(subquery('others').where(eq('scoreValue', outerRef(r)))),
+					),
+			sql: (f, c) =>
+				`SELECT users.id FROM users${f} WHERE EXISTS (SELECT 1 FROM others AS others_sq WHERE others_sq.score_value = ${c})`,
+		},
+		'outer reference of an IN body': {
+			build: (q, r) =>
+				q.columns(['id']).where(
+					inSubquery(
+						'id',
+						subquery('others')
+							.select('id')
+							.where(eq('scoreValue', outerRef(r))),
+					),
+				),
+			sql: (f, c) =>
+				`SELECT users.id FROM users${f} WHERE users.id = ANY (SELECT others_subq_1.id FROM others AS others_subq_1 WHERE others_subq_1.score_value = ${c})`,
+		},
+	};
+
+	const TEXT = [
+		'projection',
+		'operator',
+		'function argument',
+		'cast',
+		'CASE result',
+		'CASE ELSE',
+		'window argument',
+		'window ORDER BY',
+		'window PARTITION BY',
+		'aggregate ORDER BY',
+		'aggregate builder',
+		'ORDER BY expression',
+	];
+	const FIELD = ['ORDER BY field', 'GROUP BY', 'DISTINCT ON'];
+	const CONDITION = [
+		'CASE condition',
+		'aggregate FILTER',
+		'HAVING',
+		'WHERE field',
+		'WHERE operand',
+		'WHERE expression',
+		'outer reference of a scalar body',
+		'outer reference of an EXISTS body',
+		'outer reference of an IN body',
+	];
+	const known = (
+		reference: string,
+		positions: readonly string[],
+		answer: Answer,
+	) =>
+		positions.map(
+			(position) => [`${reference} | ${position}`, answer] as const,
+		);
+	const noAlias = (column: string) => ({
+		refused: `relation column ${column} has no emitted alias in this query`,
+	});
+	/** Remove a line when its position gives the expected answer. */
+	const KNOWN = new Map<string, Answer>([
+		...known("a CTE's own name", TEXT, { reads: 'walk."scoreValue"' }),
+		...known("a CTE's own name", FIELD, noAlias('"walk"."scoreValue"')),
+		...known("a CTE's own name, joined twice", TEXT, {
+			reads: 'walk."scoreValue"',
+		}),
+		...known(
+			"a CTE's own name, joined twice",
+			FIELD,
+			noAlias('"walk"."scoreValue"'),
+		),
+		...known('an alias spelled like a CTE', [...TEXT, ...FIELD, ...CONDITION], {
+			reads: 'walk."scoreValue"',
+		}),
+		...known(
+			"a table's own name under an alias",
+			FIELD,
+			noAlias('"accounts"."scoreValue"'),
+		),
+		...known('the alias of a batch', ['outer reference of a scalar body'], {
+			refused:
+				"Declared column 'b.scoreValue' is absent from the physical model.",
+		}),
+		...known('a dotted CTE output', FIELD, noAlias('"e.category"."title"')),
+		...known(
+			'a dotted CTE output',
+			['CASE condition', 'aggregate FILTER', 'WHERE field'],
+			{
+				refused:
+					"exists('category'): no relation 'category' is declared on table 'eligible'.",
+			},
+		),
+		...known('a table nobody reads', TEXT, { reads: 'tags.score_value' }),
+		...known('a CTE nobody reads', TEXT, { reads: 'walk."scoreValue"' }),
+	]);
+
+	const matches = (
+		dump: () => { sql: string; params: readonly unknown[] },
+		answer: Answer,
+		expected: (column: string) => { sql: string; params: readonly unknown[] },
+	) => {
+		if ('refused' in answer) expect(dump).toThrow(answer.refused);
+		else expect(dump()).toEqual(expected(answer.reads));
+	};
+
+	it.each(
+		Object.keys(REFERENCES).flatMap((reference) =>
+			Object.keys(POSITIONS).map((position) => [reference, position] as const),
+		),
+	)('%s | %s', (reference, position) => {
+		const { name, join, from, params = [], answer } = REFERENCES[reference]!;
+		const { build, sql, params: own = [], joinsFirst } = POSITIONS[position]!;
+		const dump = () => {
+			const { sql, params } = ranges
+				.withCte('walk')
+				.fromUnnest(
+					{ id: [1], scoreValue: [7] },
+					{ id: 'int4', scoreValue: 'int4' },
+				)
+				.withCte('eligible')
+				.as((q) =>
+					q
+						.select('accounts')
+						.columns(['id', exprRef('scoreValue').as('category.title')]),
+				)
+				.query((q) => build(join(q.select('users')), name) as Users)
+				.dump();
+			return { sql, params };
+		};
+		const expected = (column: string) => ({
+			sql: `WITH walk AS (SELECT t.id AS id, t."scoreValue" AS "scoreValue" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "scoreValue") AS t), eligible AS (SELECT accounts.id, score_value AS "category.title" FROM accounts) ${sql(from(3 + (joinsFirst ? 0 : own.length)), column, 3 + (joinsFirst ? params.length : 0))}`,
+			params: [
+				[1],
+				[7],
+				...(joinsFirst ? [...params, ...own] : [...own, ...params]),
+			],
+		});
+		const today = KNOWN.get(`${reference} | ${position}`);
+		matches(dump, today ?? answer, expected);
+		if (today) expect(() => matches(dump, answer, expected)).toThrow();
+	});
 });

@@ -38,13 +38,14 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: pnpm
           registry-url: "https://registry.npmjs.org"
-      # OIDC tokenless ("trusted") publishing requires npm >= 11.5.1; Node 22
-      # ships npm 10.x, which can sign provenance but cannot authenticate the
-      # registry PUT via OIDC, so the publish would fail with a 404.
-      # Pinned to 11.18.0 (NOT @latest): npm 12.0.0 regressed --provenance with
+      # OIDC tokenless ("trusted") publishing requires npm >= 11.5.1; an older
+      # one can sign provenance but cannot authenticate the registry PUT via
+      # OIDC, so the publish would fail with a 404.
+      # Pinned to 11.18.0 (NOT @latest, nor the one Node.js bundles, which moves
+      # with every Node.js release): npm 12.0.0 regressed --provenance with
       # "Cannot find module 'sigstore'", which silently broke publishing from the
       # 1.11.0 release onward. Bump deliberately after verifying provenance works.
       - run: npm install -g npm@11.18.0

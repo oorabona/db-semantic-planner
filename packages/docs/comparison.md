@@ -99,7 +99,7 @@ This document compares db-semantic-planner with all major Node.js database tools
 |---------|:-----:|:------:|:-------:|:-------:|:------:|:----:|:---------:|:--------:|:---------:|:------:|:-------:|:----------:|:--------:|:-------:|:-------:|:------:|
 | Plan inspection | ✅ | ❌ | ❌ | ❌ | ⚠️ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | SQL preview | ✅ | ✅ | ✅ | ✅ | ⚠️ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| EXPLAIN | ✅ | ❌ | ❌ | ❌ | ⚠️ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| EXPLAIN | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ⚠️ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Decision reasoning | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Param redaction | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Correlation IDs | ✅ | ❌ | ❌ | ❌ | ⚠️ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
@@ -202,7 +202,7 @@ This document compares db-semantic-planner with all major Node.js database tools
 | **Adapter-Agnostic** | Same query API regardless of the underlying adapter implementation |
 | **N+1 Prevention** | Planner automatically chooses optimal strategy |
 | **Window Functions** | First-class builder API, not raw SQL |
-| **EXPLAIN Integration** | Built-in query plan analysis |
+| **EXPLAIN Integration** | `.explain()` returns PostgreSQL's plan of a read |
 
 ### What We Don't Do (By Design)
 

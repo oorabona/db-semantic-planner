@@ -4,6 +4,11 @@
  * Manages PostgreSQL connection for REPL execution mode.
  */
 
+import {
+	connectPgCheckout,
+	queryPgCheckout,
+	releasePgCheckout,
+} from '@dbsp/adapter-pgsql/internal';
 import pg from 'pg';
 
 const { Pool } = pg;
@@ -70,6 +75,10 @@ export async function createDbConnection(
 		idleTimeoutMillis: 30000,
 	});
 
+	// The pool drops an idle client whose connection is lost. The next query
+	// opens another one.
+	pool.on('error', () => {});
+
 	// Test connection
 	try {
 		await pool.query('SELECT 1');
@@ -93,9 +102,10 @@ export async function createDbConnection(
 			throw new Error('No active transaction. Use .begin first.');
 		}
 		try {
-			await txClient.query(sql);
+			const client = txClient;
+			await queryPgCheckout(client, () => client.query(sql));
 		} finally {
-			txClient.release();
+			releasePgCheckout(txClient);
 			txClient = null;
 		}
 	}
@@ -111,7 +121,9 @@ export async function createDbConnection(
 		const target = txClient ?? pool;
 
 		try {
-			const poolResult = await target.query(query, [...params]);
+			const poolResult = await queryPgCheckout(target, () =>
+				target.query(query, [...params]),
+			);
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);
 
@@ -157,12 +169,13 @@ export async function createDbConnection(
 
 		async close(): Promise<void> {
 			if (txClient) {
+				const client = txClient;
 				try {
-					await txClient.query('ROLLBACK');
+					await queryPgCheckout(client, () => client.query('ROLLBACK'));
 				} catch {
 					// Best-effort rollback on close
 				}
-				txClient.release();
+				releasePgCheckout(txClient);
 				txClient = null;
 			}
 			await pool.end();
@@ -178,12 +191,13 @@ export async function createDbConnection(
 					'Transaction already active. Use .commit or .rollback first.',
 				);
 			}
-			txClient = await pool.connect();
+			const client = await connectPgCheckout(pool);
+			txClient = client;
 			try {
-				await txClient.query('BEGIN');
+				await queryPgCheckout(client, () => client.query('BEGIN'));
 			} catch (err) {
 				// M4: release client on BEGIN failure to avoid pool deadlock (max: 1)
-				txClient.release();
+				releasePgCheckout(txClient);
 				txClient = null;
 				throw err;
 			}
