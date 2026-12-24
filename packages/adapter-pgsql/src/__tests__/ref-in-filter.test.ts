@@ -1,12 +1,6 @@
 /**
- * REF-IN-FILTER: regression tests for buildColumnRef with dotted column names.
- *
- * Bug: ref('alias.col') inside filter(isNotNull(...)) produced "root"."alias.col"
- * (3-part, wrong) instead of "alias"."col" (2-part, correct) because buildColumnRef
- * did not split dotted column names before passing them to columnRef().
- *
- * Fix: buildColumnRef() now splits on '.' and uses the left part as the table qualifier
- * and the right part as the column name, bypassing root table alias substitution.
+ * REF-IN-FILTER: a dotted column name inside filter(isNotNull(ref('alias.col')))
+ * reads the column of the range it names, not a column of the root.
  */
 
 import { createOrm, isNotNull, isNull, ref, schema } from '@dbsp/core';
@@ -43,7 +37,7 @@ const orm = createOrm({
 // REF-IN-FILTER: dotted column names in WHERE / filter conditions
 // ============================================================================
 
-describe('REF-IN-FILTER: buildColumnRef splits dotted column names', () => {
+describe('REF-IN-FILTER: a dotted column name reads the range it names', () => {
 	it('ref("alias.col") in isNotNull filter produces "alias"."col", not "root"."alias.col"', () => {
 		// Primary regression: ref('def_variable_uses.id') inside isNotNull()
 		// previously emitted "variable_defs"."def_variable_uses.id" (3-part, wrong).

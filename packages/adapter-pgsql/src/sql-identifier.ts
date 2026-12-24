@@ -32,16 +32,21 @@ export function declaredTable(
 	return required(resolver.table(logicalTable), `table '${logicalTable}'`);
 }
 
+/** The range a reference names does not return the column it names. */
+export class MissingColumnError extends Error {}
+
 /** Resolve a declared logical column address through the physical inventory. */
 export function declaredColumn(
 	resolver: DeclaredNameResolver,
 	logicalTable: string,
 	logicalColumn: string,
 ): SqlIdentifier {
-	return required(
-		resolver.column(logicalTable, logicalColumn),
-		`column '${logicalTable}.${logicalColumn}'`,
-	);
+	const physical = resolver.column(logicalTable, logicalColumn);
+	if (physical === undefined)
+		throw new MissingColumnError(
+			`Declared column '${logicalTable}.${logicalColumn}' is absent from the physical model.`,
+		);
+	return identifier(physical);
 }
 
 /** Resolve a declared logical constraint address through the physical inventory. */

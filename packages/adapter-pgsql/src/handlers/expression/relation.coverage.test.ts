@@ -6,6 +6,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { withRootRange } from '../../__tests__/helpers/test-context.js';
 import { identityNaming } from '../../naming-plugin.js';
 import { createCompilerState } from '../types.js';
 import {
@@ -16,22 +17,24 @@ import {
 	relationStarHandler,
 } from './relation.js';
 
-function makeCtx(overrides = {}) {
-	return {
-		naming: identityNaming,
-		rootTable: 'posts',
-		maxRecursiveDepth: 100,
-		...overrides,
-	};
+function makeCtx(overrides = {}, joined = {}) {
+	return withRootRange(
+		{
+			naming: identityNaming,
+			rootTable: 'posts',
+			maxRecursiveDepth: 100,
+			...overrides,
+		},
+		joined,
+	);
 }
 
 describe('relationStarHandler — coverage', () => {
 	it('compiles relation.* with alias from state', () => {
 		const state = createCompilerState();
-		state.aliases.set('author', 'a0');
 		const node = relationStarHandler.compile(
 			{ type: 'relationStar', relation: 'author' },
-			makeCtx(),
+			makeCtx({}, { author: 'a0' }),
 			state,
 		);
 		expect(node).toHaveProperty('ColumnRef');
@@ -76,10 +79,9 @@ describe('relationStarHandler — coverage', () => {
 describe('relationColumnHandler — coverage', () => {
 	it('compiles relation.column with alias lookup', () => {
 		const state = createCompilerState();
-		state.aliases.set('author', 'a0');
 		const node = relationColumnHandler.compile(
 			{ type: 'relationColumn', relation: 'author', column: 'name' },
-			makeCtx(),
+			makeCtx({}, { author: 'a0' }),
 			state,
 		);
 		expect(node).toHaveProperty('ColumnRef');
@@ -87,10 +89,9 @@ describe('relationColumnHandler — coverage', () => {
 
 	it('compiles relation.* (wildcard) via columnRefStar', () => {
 		const state = createCompilerState();
-		state.aliases.set('author', 'author');
 		const node = relationColumnHandler.compile(
 			{ type: 'relationColumn', relation: 'author', column: '*' },
-			makeCtx(),
+			makeCtx({}, { author: 'author' }),
 			state,
 		);
 		expect(node).toHaveProperty('ColumnRef');
@@ -138,14 +139,13 @@ describe('relationColumnHandler — coverage', () => {
 describe('relationColumnsHandler — coverage', () => {
 	it('compiles first column from columns array', () => {
 		const state = createCompilerState();
-		state.aliases.set('author', 'author');
 		const node = relationColumnsHandler.compile(
 			{
 				type: 'relationColumns',
 				relation: 'author',
 				columns: ['name', 'email'],
 			},
-			makeCtx(),
+			makeCtx({}, { author: 'author' }),
 			state,
 		);
 		expect(node).toHaveProperty('ColumnRef');
@@ -153,7 +153,6 @@ describe('relationColumnsHandler — coverage', () => {
 
 	it('compiles with alias → ResTarget', () => {
 		const state = createCompilerState();
-		state.aliases.set('author', 'author');
 		const node = relationColumnsHandler.compile(
 			{
 				type: 'expandColumns',
@@ -161,7 +160,7 @@ describe('relationColumnsHandler — coverage', () => {
 				columns: ['name'],
 				alias: 'author_name',
 			},
-			makeCtx(),
+			makeCtx({}, { author: 'author' }),
 			state,
 		);
 		expect(node).toHaveProperty('ResTarget');
@@ -222,7 +221,6 @@ describe('relationColumnsHandler — coverage', () => {
 describe('relationAliasHandler — coverage', () => {
 	it('compiles relation.column AS alias → ResTarget', () => {
 		const state = createCompilerState();
-		state.aliases.set('author', 'author');
 		const node = relationAliasHandler.compile(
 			{
 				type: 'relationAlias',
@@ -230,7 +228,7 @@ describe('relationAliasHandler — coverage', () => {
 				column: 'name',
 				alias: 'author_name',
 			},
-			makeCtx(),
+			makeCtx({}, { author: 'author' }),
 			state,
 		);
 		expect(node).toHaveProperty('ResTarget');
@@ -239,10 +237,9 @@ describe('relationAliasHandler — coverage', () => {
 
 	it('compiles without alias → bare ColumnRef', () => {
 		const state = createCompilerState();
-		state.aliases.set('author', 'author');
 		const node = relationAliasHandler.compile(
 			{ type: 'relationAlias', relation: 'author', column: 'name' },
-			makeCtx(),
+			makeCtx({}, { author: 'author' }),
 			state,
 		);
 		expect(node).toHaveProperty('ColumnRef');
@@ -292,14 +289,13 @@ describe('relationAliasHandler — coverage', () => {
 describe('prefixedRelationColumnHandler — coverage', () => {
 	it('compiles relation.column with prefixed alias', () => {
 		const state = createCompilerState();
-		state.aliases.set('author', 'author');
 		const node = prefixedRelationColumnHandler.compile(
 			{
 				type: 'prefixedRelationColumn',
 				relation: 'author',
 				column: 'name',
 			},
-			makeCtx(),
+			makeCtx({}, { author: 'author' }),
 			state,
 		);
 		expect(node).toHaveProperty('ResTarget');
@@ -308,14 +304,13 @@ describe('prefixedRelationColumnHandler — coverage', () => {
 
 	it('uses alias from state', () => {
 		const state = createCompilerState();
-		state.aliases.set('author', 'a0');
 		const node = prefixedRelationColumnHandler.compile(
 			{
 				type: 'prefixedRelCol',
 				relation: 'author',
 				column: 'email',
 			},
-			makeCtx(),
+			makeCtx({}, { author: 'a0' }),
 			state,
 		);
 		expect(node).toHaveProperty('ResTarget');

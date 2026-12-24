@@ -5,6 +5,7 @@
 import {
 	and,
 	cast,
+	count,
 	createOrm,
 	eq,
 	exprRef,
@@ -15,6 +16,7 @@ import {
 	param,
 	schema,
 	star,
+	sum,
 } from '@dbsp/core';
 import type { WhereIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
@@ -207,5 +209,63 @@ describe('#251 fn().filter() in expression positions', () => {
 		expect(() =>
 			compileExpressionIntent(intent, ctx, createCompilerState()),
 		).toThrow(/produced no filter node/);
+	});
+});
+
+describe('FILTER on an aggregate helper used as an operand (#1920)', () => {
+	it('keeps FILTER in orderBy and cast', () => {
+		const dump = buildOrm()
+			.select('tool_metrics')
+			.columns([
+				'team_id',
+				cast(count().filter(gt('total', 100)), 'integer').as('large'),
+			])
+			.groupBy(['team_id'])
+			.orderBy(sum('total').filter(gt('total', 10)), 'desc')
+			.dump();
+		expect(dump.sql).toBe(
+			'SELECT tool_metrics.team_id, CAST(count(*) FILTER (WHERE tool_metrics.total > $1) AS integer) AS large FROM tool_metrics GROUP BY tool_metrics.team_id ORDER BY sum(tool_metrics.total) FILTER (WHERE tool_metrics.total > $2) DESC',
+		);
+		expect(dump.params).toEqual([100, 10]);
+	});
+
+	const constantFilter = {
+		kind: 'expression',
+		expr: literal(1).intent,
+		operator: 'eq',
+		value: 1,
+	} satisfies WhereIntent;
+
+	it('throws instead of dropping FILTER when the context lacks a filter compiler', () => {
+		const ctx: CompilerContext = {
+			rootTable: 'tool_metrics',
+			maxRecursiveDepth: 100,
+		};
+		expect(() =>
+			compileExpressionIntent(
+				sum('total').filter(constantFilter).intent,
+				ctx,
+				createCompilerState(),
+			),
+		).toThrow(
+			'sum().filter() (FILTER (WHERE ...)) is not supported in this compilation context.',
+		);
+	});
+
+	it('fails loud when the filter hook returns undefined for a present filter', () => {
+		const ctx: CompilerContext = {
+			rootTable: 'tool_metrics',
+			maxRecursiveDepth: 100,
+			compileCustomFnFilter: () => undefined,
+		};
+		expect(() =>
+			compileExpressionIntent(
+				count().filter(constantFilter).intent,
+				ctx,
+				createCompilerState(),
+			),
+		).toThrow(
+			'count().filter(): the FILTER (WHERE ...) compiler produced no filter node; the filter would be silently dropped.',
+		);
 	});
 });

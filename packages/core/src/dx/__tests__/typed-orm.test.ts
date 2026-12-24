@@ -16,6 +16,7 @@ import type {
 	WhereExpressionIntent,
 } from '../../intent-ast.js';
 import { normalizeSQL } from '../../sql-utils.js';
+import { avg, count, max, min, sum } from '../aggregates.js';
 import { caseWhen } from '../case-when-builder.js';
 import {
 	ref as expressionRef,
@@ -1308,6 +1309,107 @@ describe('row type of columns()', () => {
 			orders.columns([ordersTable.total.as('note')]),
 		);
 		expectTypeOf<Row<typeof reused>>().toEqualTypeOf<{ note: number }>();
+	});
+
+	it('types count() as bigint and the other aggregates unknown without js (#1920)', () => {
+		const query = orders
+			.columns([
+				'note',
+				count().as('n'),
+				count('note').filter(eq('id', 1)).as('notes'),
+				count(distinct('total')).as('totals').filter(eq('id', 1)),
+				count().as('asNumber', { js: 'number' }),
+				sum('total').as('s'),
+				sum(ordersTable.total).as('sNumber', { js: 'number' }),
+				avg(distinct('total')).as('a', { js: 'string' }),
+				min('total').as('lo'),
+				max(ordersTable.total).as('hi', { js: 'bigint' }),
+				count(),
+			])
+			.groupBy(['note']);
+		expect(query.dump().sql).toBe(
+			'SELECT orders.note, count(*) AS n, count(orders.note) FILTER (WHERE orders.id = $1) AS notes, count(DISTINCT orders.total) FILTER (WHERE orders.id = $2) AS totals, count(*) AS "asNumber", sum(orders.total) AS s, sum(orders.total) AS "sNumber", avg(DISTINCT orders.total) AS a, min(orders.total) AS lo, max(orders.total) AS hi, count(*) FROM orders GROUP BY orders.note',
+		);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			note: string | null;
+			n: bigint;
+			notes: bigint;
+			totals: bigint;
+			asNumber: number;
+			s: unknown;
+			sNumber: number | null;
+			a: string | null;
+			lo: unknown;
+			hi: bigint | null;
+		}>();
+		expect(() =>
+			// @ts-expect-error count(*) is written count()
+			count(star()),
+		).toThrow('Invalid count: count(*) is written count()');
+		expect(() =>
+			// @ts-expect-error min() and max() take no distinct()
+			min(distinct('total')),
+		).toThrow();
+	});
+
+	it('types the helpers with each js value not covered above, in both chaining orders (#1920)', () => {
+		const query = orders.columns([
+			count().as('c'),
+			count().as('cBigint', { js: 'bigint' }),
+			count().as('cString', { js: 'string' }),
+			sum('total').as('sBigint', { js: 'bigint' }),
+			sum('total').as('sString', { js: 'string' }),
+			avg('total').as('a'),
+			avg('total').as('aBigint', { js: 'bigint' }),
+			avg('total').as('aNumber', { js: 'number' }),
+			min('total').as('loBigint', { js: 'bigint' }),
+			min('total').as('loNumber', { js: 'number' }),
+			min('total').as('loString', { js: 'string' }),
+			max('total').as('hi'),
+			max('total').as('hiNumber', { js: 'number' }),
+			max('total').as('hiString', { js: 'string' }),
+			sum('total').filter(eq('id', 1)).as('filteredFirst', { js: 'number' }),
+			sum('total').as('namedFirst', { js: 'number' }).filter(eq('id', 1)),
+		]);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			c: bigint;
+			cBigint: bigint;
+			cString: string;
+			sBigint: bigint | null;
+			sString: string | null;
+			a: unknown;
+			aBigint: bigint | null;
+			aNumber: number | null;
+			loBigint: bigint | null;
+			loNumber: number | null;
+			loString: string | null;
+			hi: unknown;
+			hiNumber: number | null;
+			hiString: string | null;
+			filteredFirst: number | null;
+			namedFirst: number | null;
+		}>();
+		// @ts-expect-error max() takes no distinct()
+		expect(() => max(distinct('total'))).toThrow(
+			'Invalid max: a plain object is not a column; use a column name or a ColumnRef',
+		);
+	});
+
+	it('types a js option that may be absent as either read (#1920)', () => {
+		const optional: { readonly js?: 'number' } = {};
+		const flag = Math.random() > 2;
+		const query = orders.columns([
+			count().as('optional', optional),
+			count().as('conditional', flag ? { js: 'number' } : undefined),
+			count().as('empty', {}),
+			sum('id').as('emptySum', {}),
+		]);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			optional: bigint | number;
+			conditional: bigint | number;
+			empty: bigint;
+			emptySum: unknown;
+		}>();
 	});
 
 	it('leaves a query without a row type unknown', () => {

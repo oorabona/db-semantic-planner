@@ -5,18 +5,19 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { withRootRange } from '../../__tests__/helpers/test-context.js';
 import { includeHandlerFixture } from '../../__tests__/include-handler-fixture.js';
 import { identityNaming } from '../../naming-plugin.js';
 import { createCompilerState } from '../types.js';
 import { joinIncludeHandler } from './join.js';
 
 function makeCtx(overrides = {}) {
-	return {
+	return withRootRange({
 		naming: identityNaming,
 		rootTable: 'posts',
 		maxRecursiveDepth: 100,
 		...overrides,
-	};
+	});
 }
 
 describe('joinIncludeHandler — coverage', () => {

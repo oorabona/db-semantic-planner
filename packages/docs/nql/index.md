@@ -1798,7 +1798,7 @@ For a declared source within the bind limit, NQL bundle compilation conjoins the
 
 When calling the adapter directly, pass the complete NQL bundle for a write that depends on a binding. A mutation extracted from its bundle can use a standalone source query, provided the rest of the mutation can also be compiled without the original bindings. A missing required binding, including one used only in the condition, is refused before SQL runs.
 
-When composing a direct bundle with a final `WITH`, give a CTE a distinct name if its namesake would make the source or a dependency ambiguous. Compilation refuses these collisions before the write. When a recursive write reads a later binding whose full output is still unknown, alias every projected expression or provide an explicit column list.
+When composing a direct bundle with a final `WITH`, give each CTE a name that no binding and no table of the model has. The CTEs of a recursive final `WITH` are visible to every earlier binding and write, so one that has the name of a table hides that table when no schema qualifies it. The write can then store, update or delete the wrong rows without an error. Compilation refuses only some of these collisions. When a recursive write reads a later binding whose full output is still unknown, alias every projected expression or provide an explicit column list.
 
 If the source filter takes an otherwise admissible statement over PostgreSQL's 65,535 bind parameters, compilation refuses it. A statement that already exceeds that limit can retain its original SQL and parameters in `.dump()` for compatibility.
 

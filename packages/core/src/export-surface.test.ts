@@ -48,6 +48,12 @@ const rootAdditions = [
 	// The EXISTS filters over a structured subquery (#1730, #1140).
 	'existsSubquery',
 	'notExistsSubquery',
+	// count(), sum(), avg(), min() and max() as typed expressions (#1920).
+	'avg',
+	'count',
+	'max',
+	'min',
+	'sum',
 ];
 // The leaf type of the expression constructors' public signatures (ADR 0011, #1045).
 const rootTypeAdditions = [
@@ -62,6 +68,9 @@ const rootTypeAdditions = [
 	'ExplainReadOptions',
 	// Declared multi-column UNIQUE constraints (#1763).
 	'SchemaUniqueConstraintOptions',
+	// The field an aggregate helper reads and the expression type (#1920).
+	'AggregateField',
+	'AggregateExpressionRef',
 ];
 const internalAdditions = [
 	// The mutation value rule's leaf and resolver (ADR 0011 delivery 4).
@@ -99,6 +108,11 @@ const internalAdditions = [
 	'describeForeignKeyProblem',
 	'foreignKeyAttributeProblem',
 	'statedForeignKeyAttributes',
+	// The words of a refused reference, shared by core and the adapter (#770).
+	'ambiguousQualifierMessage',
+	'elsewhereMessage',
+	'invisibleQualifierMessage',
+	'severalBranchesMessage',
 ];
 // The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
 const internalTypeAdditions = ['PlanScope'];

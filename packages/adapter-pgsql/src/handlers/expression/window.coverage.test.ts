@@ -8,6 +8,7 @@
 
 import { param } from '@dbsp/core';
 import { describe, expect, it } from 'vitest';
+import { withRootRange } from '../../__tests__/helpers/test-context.js';
 import { identityNaming } from '../../naming-plugin.js';
 import type { CompilerContext, Decision } from '../types.js';
 import { createCompilerState } from '../types.js';
@@ -24,12 +25,12 @@ import {
 } from './window.js';
 
 function makeCtx(overrides: Partial<CompilerContext> = {}): CompilerContext {
-	return {
+	return withRootRange({
 		naming: identityNaming,
 		rootTable: 'test_table',
 		maxRecursiveDepth: 100,
 		...overrides,
-	} as CompilerContext;
+	}) as CompilerContext;
 }
 
 // ============================================================================

@@ -7,8 +7,8 @@ import { REF_BRAND } from '@dbsp/types';
  */
 
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { avg, sum } from './aggregates.js';
 import { inArray, like } from './filters.js';
-import { avg, lower, sum, upper } from './functions.js';
 import { createOrm } from './orm.js';
 import type {
 	InferDB,
@@ -589,10 +589,6 @@ describe('bigint js schema validation', () => {
 		inArray(orm.tables.amounts.exact, [0.125]);
 		// @ts-expect-error A decimal reads as text but remains numeric in SQL.
 		like(orm.tables.amounts.exact, '1%');
-		// @ts-expect-error LOWER requires a SQL text operand.
-		lower(orm.tables.amounts.exact);
-		// @ts-expect-error UPPER requires a SQL text operand.
-		upper(orm.tables.amounts.exact);
 		sum(orm.tables.amounts.exact);
 		const legacyRef = orm.tables.amounts.floating as ColumnRef<
 			'amounts',

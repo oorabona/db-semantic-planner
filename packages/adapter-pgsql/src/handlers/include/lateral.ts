@@ -22,10 +22,9 @@ import {
 	sqlRangeVar,
 	sqlResTarget,
 } from '../../ast-helpers.js';
-import { queryScope, relationBinding } from '../../binding-registry.js';
+import { rangeBinding, withRanges } from '../../binding-registry.js';
 import {
-	bindAliasAuthority,
-	queryScopeForBindingProjections,
+	contextScope,
 	requireRelationTargetColumns,
 	resolveRelationTarget,
 } from '../../relation-target-projection.js';
@@ -54,11 +53,7 @@ function buildLateralTargets(
 	ctx: CompilerContext,
 	localTarget = false,
 ): Node[] {
-	if (
-		columns &&
-		columns.length > 0 &&
-		!(columns.length === 1 && columns[0] === '*')
-	) {
+	if (columns && columns.length > 0 && !columns.includes('*')) {
 		return columns.map((col) =>
 			sqlResTarget(
 				localTarget
@@ -256,44 +251,13 @@ function compileLateralCascade(
 		decision.resolvedInclude?.outputRange.alias ??
 		`${targetTable}_lat_${existingAliases}`;
 	state.aliases.set(`lateral_${targetTable}_${existingAliases}`, lateralAlias);
-	const aliasColumnAuthorities = bindAliasAuthority(
-		bindAliasAuthority(
-			ctx.aliasColumnAuthorities,
-			queryLocal(innerAlias),
-			target,
-		),
-		queryLocal(lateralAlias),
-		target,
-	);
+	const parentScope = contextScope(ctx);
 	const scopedCtx: CompilerContext = {
 		...ctx,
-		aliasColumnAuthorities,
-		scope: queryScope(
-			[
-				...((
-					ctx.scope ??
-					queryScopeForBindingProjections(
-						ctx.bindingNames,
-						ctx.relationTargetProjections,
-					)
-				)?.bindings.values() ?? []),
-				relationBinding({
-					qualifier: queryLocal(innerAlias),
-					kind: 'declared-table',
-					logicalTable: targetTable,
-				}),
-				relationBinding({
-					qualifier: queryLocal(lateralAlias),
-					kind: 'declared-table',
-					logicalTable: targetTable,
-				}),
-			],
-			ctx.scope ??
-				queryScopeForBindingProjections(
-					ctx.bindingNames,
-					ctx.relationTargetProjections,
-				),
-		),
+		scope: withRanges(parentScope, [
+			rangeBinding(queryLocal(innerAlias), targetTable, parentScope),
+			rangeBinding(queryLocal(lateralAlias), targetTable, parentScope),
+		]),
 	};
 
 	// Build the LATERAL subquery
