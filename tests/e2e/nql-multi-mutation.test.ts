@@ -491,6 +491,56 @@ b | select total`.all();
 		expect(Number(persisted.rows[0]?.count)).toBe(Number(rows[0]?.total) + 1);
 	});
 
+	it('filters on a count(*) bound before a mutation with its bigint value (#1733)', async () => {
+		const pool = await getTestPool();
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ schema: blogSchema, adapter }).withSchema(SCHEMA);
+		await sql`
+			INSERT INTO ${sql.ref(SCHEMA)}.posts (id, title, content, author_id, published)
+			VALUES
+				(${9810}, ${'counted'}, ${'a'}, ${1}, ${true}),
+				(${9811}, ${'counted'}, ${'b'}, ${1}, ${true}),
+				(${9812}, ${'counted'}, ${'c'}, ${1}, ${true})
+		`.execute(pool);
+		const submitted: unknown[] = [];
+		const onAcquire = (client: { query: unknown }) => {
+			const original = client.query as (...args: unknown[]) => unknown;
+			client.query = (...args: unknown[]) => {
+				submitted.push(args);
+				return original.apply(client, args);
+			};
+			restore.push(() => {
+				client.query = original;
+			});
+		};
+		const restore: (() => void)[] = [];
+		pool.on('acquire', onAcquire);
+		try {
+			const rows =
+				await orm.nql`posts | where title = ${'counted'} | select count(*) as total | bind b
+insert into posts set id = ${9813}, title = ${'counted'}, content = ${'d'}, authorId = ${1}, published = ${true} | select id | bind created
+b | where total = 3 | select total`.all();
+			expect(rows).toStrictEqual([{ total: 3n }]);
+			const snapshot = submitted
+				.map(
+					(args) =>
+						(args as unknown[])[0] as { text?: string; values?: unknown[] },
+				)
+				.filter((query) => query.text?.startsWith('WITH b'));
+			expect(
+				snapshot.map(({ text, values }) => ({ text, values })),
+			).toStrictEqual([
+				{
+					text: 'WITH b(total) AS (SELECT NULL::bigint AS total WHERE false UNION ALL VALUES (CAST($1 AS bigint))) SELECT b.total FROM b WHERE b.total = $2',
+					values: [3n, 3],
+				},
+			]);
+		} finally {
+			pool.off('acquire', onAcquire);
+			for (const undo of restore) undo();
+		}
+	});
+
 	it('keeps a sum(...) aggregate read binding fail-loud across a mutation (#213 S6)', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ schema: blogSchema, adapter }).withSchema(SCHEMA);

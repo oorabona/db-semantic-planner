@@ -2789,12 +2789,12 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			{
 				layout: 'unnest producer',
 				params: [[11]],
-				rows: [{ valueKey: 11, rowIndex: '0' }],
+				rows: [{ valueKey: 11, rowIndex: 0n }],
 			},
 			{
 				layout: 'aggregate alias (#1467)',
 				params: [],
-				rows: [{ valueKey: '1' }],
+				rows: [{ valueKey: 1n }],
 			},
 			{
 				layout: 'retained duplicate alias (#1467)',

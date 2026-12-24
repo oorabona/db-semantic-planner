@@ -3,6 +3,7 @@ import { emitWarning } from '@dbsp/core';
 import {
 	assertDeclaredEnumMapIdentity,
 	defaultIndexName,
+	requireServerBoolean,
 } from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
@@ -363,7 +364,10 @@ export async function lookupIndexHistory(
 		[ledger],
 	);
 	if (
-		present.rows[0]?.present !== true ||
+		!requireServerBoolean(
+			present.rows[0]?.present,
+			'reading the index ledger',
+		) ||
 		(model === undefined && present.rows[0]?.readable !== true)
 	)
 		return { managed, authored };
@@ -439,8 +443,10 @@ export async function lookupIndexHistory(
 		if (typeof row.index_name !== 'string') continue;
 		const key = pgIndexAddressKey(row.table_name, row.index_name);
 		managed.add(key);
-		if (row.authored === true) authored.add(key);
-		if (row.active_automatic === true) activeAutomatic.add(key);
+		if (requireServerBoolean(row.authored, 'reading the index ledger'))
+			authored.add(key);
+		if (requireServerBoolean(row.active_automatic, 'reading the index ledger'))
+			activeAutomatic.add(key);
 	}
 	for (const key of activeAutomatic) authored.delete(key);
 	return { managed, authored };
@@ -1011,6 +1017,8 @@ export async function comparePgDatabaseSchema(
 			  WHERE ns.nspname = $1 AND index_relation.relname = ANY($2::text[])`,
 			[options?.schema ?? 'public', [...new Set(partialAdditions.values())]],
 		);
+		for (const { blocksDropIndex } of indexes)
+			requireServerBoolean(blocksDropIndex, 'comparing partial indexes');
 		const changes = annotatePartialIndexNameConflicts(
 			diff.changes,
 			dbModelForCompare.tables,

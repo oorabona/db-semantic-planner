@@ -65,6 +65,7 @@ import type {
 import type { LedgerReservationRow } from '@dbsp/types/internal';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { renderOwnedTableChecksInScratchScope } from '../../packages/adapter-pgsql/src/expression-canonicalizer.js';
 import {
 	closeTestDb,
 	createSchema,
@@ -12652,6 +12653,54 @@ describe('PostgreSQL schema migration', () => {
 		).resolves.toMatchObject({ kind: 'applied' });
 		expect(observed).toContain('unrenderable');
 		expect(observed).toContain('healthy');
+	});
+
+	it('refuses to read owned CHECK state through a replaced boolean parser (#1733)', async () => {
+		const name = `owned_boolean_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+		await (await getTestPool()).query(
+			`CREATE TABLE "${schema}"."${name}" (score integer NOT NULL);
+			 ALTER TABLE "${schema}"."${name}" ADD CONSTRAINT "${name}_check" CHECK (score > 0) NOT VALID`,
+		);
+		const read = async (parse?: (value: string) => unknown) => {
+			const pool = new pg.Pool({
+				connectionString: process.env.DATABASE_URL,
+				types: {
+					getTypeParser: ((oid: number, format?: 'text') =>
+						oid === 16 && parse
+							? parse
+							: pg.types.getTypeParser(
+									oid,
+									format,
+								)) as typeof pg.types.getTypeParser,
+				},
+			});
+			try {
+				return await createPgAdapter(pool).withScratchScope((scope) =>
+					renderOwnedTableChecksInScratchScope(scope as never, {
+						schema,
+						physicalTable: name,
+						checks: [
+							{ physicalName: `${name}_check`, expression: 'score > 0' },
+						],
+						tempPrefix: name,
+					}),
+				);
+			} finally {
+				await pool.end();
+			}
+		};
+		await expect(read()).resolves.toEqual([
+			{ physicalName: `${name}_check`, state: 'unvalidated' },
+		]);
+		// 0 and 1, then a parser that keeps the text of false, which is truthy.
+		await expect(read((value) => (value === 't' ? 1 : 0))).rejects.toThrow(
+			/reading the table checks: the database returned a boolean and the driver gave a value of type number/,
+		);
+		await expect(
+			read((value) => (value === 't' ? true : value)),
+		).rejects.toThrow(
+			/reading the table checks: the database returned a boolean and the driver gave a value of type string/,
+		);
 	});
 
 	it('keeps same-named owned CHECK state with the table that owns it', async () => {

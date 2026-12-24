@@ -323,6 +323,19 @@ describe('Existence checks', () => {
 		expect(result).toBe(false);
 	});
 
+	it('should refuse an exists() answer that is not a boolean', async () => {
+		const adapter = createMockAdapter();
+		adapter.compile = vi.fn(() => ({
+			sql: 'SELECT EXISTS(SELECT 1 FROM users LIMIT 1)',
+			parameters: [],
+		}));
+		adapter.execute = vi.fn(() => Promise.resolve([{ exists: 1 }]));
+		const orm = createTypedOrm(testSchema.model, adapter);
+		await expect(orm.from(testSchema.tables.users).exists()).rejects.toThrow(
+			'the database returned a boolean and the driver gave a value of type number',
+		);
+	});
+
 	it('should generate existsDump() with existsWrap and limit=1', () => {
 		// Arrange
 		const adapter = createMockAdapter();

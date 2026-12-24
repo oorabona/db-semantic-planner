@@ -346,6 +346,70 @@ orm.select('users').max('createdAt', 'latestSignup').dump();
 To add a count of related rows to each row of another table, see
 [Counting: aggregate or scalar subquery](./subqueries#counting-aggregate-or-scalar-subquery).
 
+### The type of an aggregate in JavaScript
+
+An aggregate, like any other expression, is read by the type PostgreSQL returns for it, with the same default as a
+declared column of that type:
+
+| PostgreSQL returns | JavaScript value | For example |
+|---|---|---|
+| `bigint` | `bigint` | `count()`, `sum()` over an `integer` column |
+| `numeric` | string, the exact text | `avg()` over an `integer` column, `sum()` over a `bigint` column |
+| another type | what the driver returns | `max()` over an `integer` column: a `number` |
+
+`JSON.stringify()` refuses a `bigint`. To get another type for one output, write the aggregate in `.columns()` and set
+`js` beside its alias, to `'bigint'`, `'number'` or `'string'`:
+
+```typescript
+import { exprRef, fn, star } from '@dbsp/core';
+
+orm.select('posts')
+  .columns([
+    fn('count', star()).as('total'),
+    fn('count', star()).as('postCount', { js: 'number' }),
+    fn('avg', exprRef('id')).as('meanId', { js: 'string' }),
+  ])
+  .dump();
+// SQL: SELECT count(*) AS total, count(*) AS "postCount", avg(id) AS "meanId" FROM posts
+```
+
+The option changes no SQL. This example runs against PostgreSQL:
+
+```typescript
+// doctest: real-db-only — reads real rows
+import { createOrm, fn, schema, star } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const countPool = new Pool({ connectionString: process.env.DATABASE_URL });
+await countPool.query('CREATE SCHEMA counting');
+await countPool.query('CREATE TABLE counting.employees (id int PRIMARY KEY)');
+await countPool.query('INSERT INTO counting.employees VALUES (1), (2), (3)');
+
+try {
+  const counting = createOrm({
+    schema: schema({ employees: { id: { type: 'integer', primaryKey: true } } }),
+    adapter: createPgAdapter(countPool),
+  }).withSchema('counting');
+
+  const byDefault = await counting.select('employees').columns([fn('count', star()).as('n')]).all();
+  expect(byDefault).toEqual([{ n: 3n }]);
+
+  const asNumber = await counting
+    .select('employees')
+    .columns([fn('count', star()).as('n', { js: 'number' })])
+    .all();
+  expect(asNumber).toEqual([{ n: 3 }]);
+  expect(JSON.stringify(asNumber)).toBe('[{"n":3}]');
+} finally {
+  await countPool.query('DROP SCHEMA counting CASCADE');
+  await countPool.end();
+}
+```
+
+[Expression primitives](./expression-primitives#the-type-of-an-expression-in-javascript) lists what the option accepts
+and refuses.
+
 ### GROUP BY and HAVING
 
 ```typescript

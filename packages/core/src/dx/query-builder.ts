@@ -44,6 +44,7 @@ import {
 	registerRelationalReadPolicy,
 	type SourceClassifier,
 } from '../relational-read-plans.js';
+import { requireServerBoolean } from '../server-boolean.js';
 import type { BatchValuesRef } from './batch-values.js';
 import { isBatchValuesRef } from './batch-values.js';
 import {
@@ -65,6 +66,7 @@ import {
 	NotFoundError,
 } from './errors.js';
 import { buildExistsIntent } from './exists-intent.js';
+import type { ExpressionReadOptions } from './expression-read-options.js';
 import type { PredicateRef } from './expressions.js';
 import {
 	and,
@@ -1203,7 +1205,11 @@ export class QueryBuilderImpl<TResult = unknown>
 		const compiled = adapter.compile(planReport, compileOptions);
 		const rows = await executeCompiledQuery(adapter, compiled, 'exists()');
 		return (
-			rows.length > 0 && (rows[0] as Record<string, unknown>).exists === true
+			rows.length > 0 &&
+			requireServerBoolean(
+				(rows[0] as Record<string, unknown>).exists,
+				'exists()',
+			)
 		);
 	}
 
@@ -1274,7 +1280,11 @@ export class QueryBuilderImpl<TResult = unknown>
 		const compiled = adapter.compile(planReport, compileOptions);
 		const rows = await executeCompiledQuery(adapter, compiled, 'exists()');
 		const result =
-			rows.length > 0 && (rows[0] as Record<string, unknown>).exists === true;
+			rows.length > 0 &&
+			requireServerBoolean(
+				(rows[0] as Record<string, unknown>).exists,
+				'exists()',
+			);
 
 		// afterQuery with boolean result
 		const afterCtx: QueryHookContext = {
@@ -1430,6 +1440,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	 * none after `withoutDefaultFilters()`.
 	 *
 	 * @param alias - Column alias for the result
+	 * @param options - `js`: the type a `bigint` or `numeric` output is returned as
 	 *
 	 * @example
 	 * orm.select('users').columns([
@@ -1437,11 +1448,12 @@ export class QueryBuilderImpl<TResult = unknown>
 	 *   orm.select('posts').where(eq('user_id', outerRef('id'))).count({ as: 'n' }).asExpr('postCount'),
 	 * ])
 	 */
-	asExpr(alias: string): ExpressionSpec {
+	asExpr(alias: string, options?: ExpressionReadOptions): ExpressionSpec {
 		// A select builder always converts: toSubqueryExpression never returns
 		// undefined for it.
 		return (toSubqueryExpression(this, 'asExpr') as SubqueryExpression).asExpr(
 			alias,
+			options,
 		);
 	}
 

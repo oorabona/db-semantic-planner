@@ -455,8 +455,9 @@ export async function paginate<TResult>(
 			const basePlan = baseBuilder.plan();
 			const baseCompiled = adapter.compile(basePlan, compileOptions);
 
-			const wrapSql = `SELECT COUNT(*) AS "_count" FROM (${baseCompiled.sql}) _count_subq`;
-			const wrapResult = await adapter.executeRaw<{ _count: string | number }>(
+			// As text, the total does not depend on the driver's bigint parser.
+			const wrapSql = `SELECT CAST(COUNT(*) AS text) AS "_count" FROM (${baseCompiled.sql}) _count_subq`;
+			const wrapResult = await adapter.executeRaw<{ _count: string }>(
 				wrapSql,
 				baseCompiled.parameters,
 			);

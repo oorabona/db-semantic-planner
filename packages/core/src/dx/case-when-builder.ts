@@ -5,6 +5,7 @@ import type {
 } from '@dbsp/types';
 import { issueValue } from '@dbsp/types/internal';
 import { coerceReference, type ReferenceLeaf } from './coerce.js';
+import type { ExpressionReadOptions } from './expression-read-options.js';
 import { ExpressionRef } from './expressions.js';
 import { BRAND } from './symbols.js';
 
@@ -54,8 +55,8 @@ export class CaseBuilder {
 		return new ExpressionRef(intent as ExpressionIntent);
 	}
 
-	as(alias: string): ExpressionRef {
-		return this.toExpr().as(alias);
+	as(alias: string, options?: ExpressionReadOptions): ExpressionRef {
+		return this.toExpr().as(alias, options);
 	}
 
 	toExpr(): ExpressionRef {

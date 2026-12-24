@@ -57,6 +57,8 @@ const internalAdditions = [
 	'isValueExpression',
 	'leafKind',
 	'copyDefaultFilters',
+	'assertNoOperandReadType',
+	'requireServerBoolean',
 	'compileNqlRead',
 	'createBindingFinalPlan',
 	'getRelationalReadPlan',

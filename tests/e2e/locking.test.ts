@@ -242,6 +242,52 @@ describe('E15 — Row-level locking', () => {
 		}
 	});
 
+	it('withAdvisoryLock releases a lock whose grant the boolean parser hides (#1733)', async () => {
+		const key = 341_001_733n;
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+			types: {
+				getTypeParser: ((oid: number, format?: 'text') =>
+					oid === 16
+						? (value: string) => (value === 't' ? 1 : 0)
+						: pg.types.getTypeParser(
+								oid,
+								format,
+							)) as typeof pg.types.getTypeParser,
+			},
+		});
+		const client = await pool.connect();
+		try {
+			const callback = vi.fn();
+			await expect(
+				createPgAdapter(client, { borrowedClient: true }).withAdvisoryLock(
+					key,
+					callback,
+					{ wait: 'try' },
+				),
+			).rejects.toThrow(
+				/the database returned a boolean and the driver gave a value of type number/,
+			);
+			expect(callback).not.toHaveBeenCalled();
+			// The session that failed is still open: only a release frees the lock.
+			const contender = await (await getTestPool()).connect();
+			try {
+				const lock = await contender.query<{ locked: boolean }>(
+					'SELECT pg_try_advisory_lock($1) AS locked',
+					[key],
+				);
+				expect(lock.rows).toEqual([{ locked: true }]);
+				await contender.query('SELECT pg_advisory_unlock($1)', [key]);
+			} finally {
+				contender.release();
+			}
+		} finally {
+			client.release();
+			await pool.end();
+		}
+	});
+
 	it('FOR SHARE executes without error', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ model: jobSchema.model, adapter });

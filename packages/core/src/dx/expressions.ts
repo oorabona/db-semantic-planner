@@ -50,6 +50,10 @@ import type {
 } from '../intent-ast.js';
 import { coerceReference, coerceValue, type ReferenceLeaf } from './coerce.js';
 import { InvalidOperationError } from './errors.js';
+import {
+	type ExpressionReadOptions,
+	namedExpression,
+} from './expression-read-options.js';
 import type { DistinctField } from './filters.js';
 import { isDistinctField as isDistinctFieldValue } from './filters.js';
 
@@ -111,14 +115,16 @@ export class ExpressionRef {
 	}
 
 	/**
-	 * Set an alias for this expression in SELECT.
+	 * Set an alias for this expression in SELECT, and optionally the JavaScript
+	 * type a `bigint` or `numeric` output is returned as.
 	 * Returns a new ExpressionRef — does not mutate.
+	 *
+	 * @example
+	 * fn('count', star()).as('n')                   // 3n
+	 * fn('count', star()).as('n', { js: 'number' }) // 3
 	 */
-	as(alias: string): ExpressionRef {
-		return new ExpressionRef({
-			...this.intent,
-			as: alias,
-		} as ExpressionIntent);
+	as(alias: string, options?: ExpressionReadOptions): ExpressionRef {
+		return new ExpressionRef(namedExpression(this.intent, alias, options));
 	}
 
 	/** WHERE: expr = value */
@@ -232,11 +238,13 @@ class ExpressionPredicateRef extends ExpressionRef {
 		Object.freeze(this);
 	}
 
-	override as(alias: string): PredicateExpressionRef {
-		return new ExpressionPredicateRef({
-			...this.intent,
-			as: alias,
-		} as StandaloneWhereExpressionIntent);
+	override as(
+		alias: string,
+		options?: ExpressionReadOptions,
+	): PredicateExpressionRef {
+		return new ExpressionPredicateRef(
+			namedExpression(this.intent, alias, options),
+		);
 	}
 }
 

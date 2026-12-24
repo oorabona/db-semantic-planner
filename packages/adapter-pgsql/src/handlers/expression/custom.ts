@@ -5,7 +5,7 @@
  * Core function: compileExpressionIntent — recursive dispatcher used by SELECT, WHERE, ORDER BY.
  */
 
-import { validateTypeName } from '@dbsp/core/internal';
+import { assertNoOperandReadType, validateTypeName } from '@dbsp/core/internal';
 import type {
 	AggOrderByArg,
 	ArrayExpressionIntent,
@@ -149,9 +149,20 @@ function expressionNamedColumnRef(
  * Recursively compile an ExpressionIntent into a PostgreSQL AST Node.
  *
  * Handles all custom expression kinds: customOp, customFn, ref, param, cast, literal, unary.
- * This function is shared by SELECT, WHERE, and ORDER BY compilation paths.
+ * This function is shared by SELECT operands, WHERE, and ORDER BY compilation
+ * paths. None of them is an output, so a read type there is refused.
  */
 export function compileExpressionIntent(
+	intent: ExpressionIntent,
+	ctx: ExpressionCompilerContext,
+	state: CompilerState,
+): Node {
+	assertNoOperandReadType(intent);
+	return compileSelectedExpression(intent, ctx, state);
+}
+
+/** Compile an expression whose value is an output: its `js` read type applies. */
+export function compileSelectedExpression(
 	intent: ExpressionIntent,
 	ctx: ExpressionCompilerContext,
 	state: CompilerState,

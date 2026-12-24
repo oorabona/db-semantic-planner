@@ -528,7 +528,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 							return (value: string) => {
 								const id = Number(parse(value));
 								parsedIds.push(id);
-								return id * (format === 'binary' ? 3 : 2);
+								return id * 2;
 							};
 						if (oid === 25) {
 							const field = ++textFields;
@@ -554,21 +554,13 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 					.columns(['id', 'title', exprRef('title').as('label')])
 					.where(lte('id', 4))
 					.orderBy('id');
-				expect(await read.all()).toEqual(
-					binary
-						? [
-								{ id: 3, title: '1:a', label: '2:a' },
-								{ id: 6, title: '1:b', label: '2:b' },
-								{ id: 9, title: null, label: null },
-								{ id: 12, title: null, label: null },
-							]
-						: [
-								{ id: 2, title: '1:a', label: '2:a' },
-								{ id: 4, title: '1:b', label: '2:b' },
-								{ id: 6, title: null, label: null },
-								{ id: 8, title: null, label: null },
-							],
-				);
+				// A `binary: true` pool answers in text too: the same text parsers run.
+				expect(await read.all()).toEqual([
+					{ id: 2, title: '1:a', label: '2:a' },
+					{ id: 4, title: '1:b', label: '2:b' },
+					{ id: 6, title: null, label: null },
+					{ id: 8, title: null, label: null },
+				]);
 				expect(query).toHaveBeenCalledTimes(1);
 				expect(parsedIds).toEqual([1, 2, 3, 4]);
 				expect(parsedText).toEqual([
@@ -582,9 +574,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				textFields = 0;
 				query.mockClear();
 				const first = await read.cursorPaginate({ limit: 1 });
-				expect(first.data).toEqual([
-					{ id: binary ? 3 : 2, title: '1:a', label: '2:a' },
-				]);
+				expect(first.data).toEqual([{ id: 2, title: '1:a', label: '2:a' }]);
 				expect(first.nextCursor).toBe(token({ id: 1 }));
 				expect(query).toHaveBeenCalledTimes(1);
 				expect(parsedIds.filter((value) => value === 1)).toEqual([1]);
@@ -601,9 +591,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 					limit: 1,
 					cursor: first.nextCursor,
 				});
-				expect(second.data).toEqual([
-					{ id: binary ? 6 : 4, title: '1:b', label: '2:b' },
-				]);
+				expect(second.data).toEqual([{ id: 4, title: '1:b', label: '2:b' }]);
 				expect(query).toHaveBeenCalledTimes(1);
 				expect(parsedIds.filter((value) => value === 2)).toEqual([2]);
 				expect(parsedText).toEqual([
@@ -950,10 +938,10 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				.orderBy('id');
 			const complete = await read.all();
 			expect(complete).toEqual([
-				{ id: 1, rank: '1' },
-				{ id: 2, rank: '2' },
-				{ id: 3, rank: '3' },
-				{ id: 4, rank: '4' },
+				{ id: 1, rank: 1n },
+				{ id: 2, rank: 2n },
+				{ id: 3, rank: 3n },
+				{ id: 4, rank: 4n },
 			]);
 			submitted.length = 0;
 
@@ -1033,9 +1021,9 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				cursor: first.nextCursor,
 			});
 			expect([...first.data, ...last.data]).toEqual([
-				{ title: 'a', rank: '1' },
-				{ title: 'b', rank: '2' },
-				{ title: null, rank: '3' },
+				{ title: 'a', rank: 1n },
+				{ title: 'b', rank: 2n },
+				{ title: null, rank: 3n },
 			]);
 		});
 
@@ -1056,8 +1044,8 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				limit: 1,
 				cursor: first.nextCursor,
 			});
-			expect(first.data).toEqual([{ title: 'b', rank: '1', n: '2' }]);
-			expect(last.data).toEqual([{ title: null, rank: '2', n: '2' }]);
+			expect(first.data).toEqual([{ title: 'b', rank: 1n, n: 2n }]);
+			expect(last.data).toEqual([{ title: null, rank: 2n, n: 2n }]);
 		});
 
 		it('compares a floating sort key as a number', async () => {
@@ -1067,10 +1055,10 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				.columns(['id', rowNumber().orderBy('id').as('rank')])
 				.orderBy('rating');
 			let page = await read.cursorPaginate({ limit: 1 });
-			expect(page.data).toEqual([{ id: 1, rank: '1' }]);
+			expect(page.data).toEqual([{ id: 1, rank: 1n }]);
 			for (const id of [2, 4, 3, 5]) {
 				page = await read.cursorPaginate({ limit: 1, cursor: page.nextCursor });
-				expect(page.data).toEqual([{ id, rank: String(id) }]);
+				expect(page.data).toEqual([{ id, rank: BigInt(id) }]);
 			}
 			expect(page.nextCursor).toBeNull();
 		});
@@ -1089,12 +1077,12 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				cursor: first.nextCursor,
 			});
 			expect(first.data).toEqual([
-				{ id: 1, rank: '1' },
-				{ id: 5, rank: '5' },
+				{ id: 1, rank: 1n },
+				{ id: 5, rank: 5n },
 			]);
 			expect(second.data).toEqual([
-				{ id: 2, rank: '2' },
-				{ id: 3, rank: '3' },
+				{ id: 2, rank: 2n },
+				{ id: 3, rank: 3n },
 			]);
 		});
 
@@ -1108,7 +1096,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			expect(
 				(await read.cursorPaginate({ limit: 4, cursor: first.nextCursor }))
 					.data,
-			).toEqual([{ id: 5, __dbsp_sort_0: '5' }]);
+			).toEqual([{ id: 5, __dbsp_sort_0: 5n }]);
 		});
 
 		it('numbers rows within their partition', async () => {
@@ -1124,7 +1112,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			expect(
 				(await read.cursorPaginate({ limit: 4, cursor: first.nextCursor }))
 					.data,
-			).toEqual([{ id: 5, rank: '2' }]);
+			).toEqual([{ id: 5, rank: 2n }]);
 		});
 
 		it.each([
@@ -1142,7 +1130,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			expect(
 				(await read.cursorPaginate({ limit: 4, cursor: first.nextCursor }))
 					.data,
-			).toEqual([{ id: 5, rank: '5' }]);
+			).toEqual([{ id: 5, rank: 5n }]);
 		});
 
 		it('keeps a scalar subquery beside a window', async () => {
@@ -1159,7 +1147,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			expect(
 				(await read.cursorPaginate({ limit: 4, cursor: first.nextCursor }))
 					.data,
-			).toEqual([{ id: 5, rank: '5', authors: '4' }]);
+			).toEqual([{ id: 5, rank: 5n, authors: 4n }]);
 		});
 
 		it("keeps the plain query for abs(score) and the raw text 'over'", async () => {
@@ -1199,7 +1187,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				cursor: first.nextCursor,
 			});
 			expect(last.data).toMatchObject([
-				{ id: 2, rank: '2', children: [{ id: 2, children: [{ id: 4 }] }] },
+				{ id: 2, rank: 2n, children: [{ id: 2, children: [{ id: 4 }] }] },
 			]);
 			expect([...first.data, ...last.data]).toEqual(complete);
 		});
@@ -1222,7 +1210,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			expect(last.data[0]).toMatchObject({
 				id: 4,
 				score: 40,
-				rank: '4',
+				rank: 4n,
 				author: { id: 4, label: 'b' },
 			});
 		});
@@ -1536,7 +1524,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		const a = await grouped.cursorPaginate({ limit: 1 });
 		expect(
 			(await grouped.cursorPaginate({ limit: 1, cursor: a.nextCursor })).data,
-		).toEqual([{ title: 'b', n: '2' }]);
+		).toEqual([{ title: 'b', n: 2n }]);
 		const direct = db
 			.select('posts')
 			.columns(['title'])

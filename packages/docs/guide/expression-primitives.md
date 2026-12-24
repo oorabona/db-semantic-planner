@@ -237,6 +237,43 @@ op('<=>', exprRef('embedding'), cast(param(queryVec), 'vector')).as('distance')
 // → embedding <=> CAST($1 AS vector) AS distance
 ```
 
+#### The type of an expression in JavaScript
+
+PostgreSQL decides the type of an expression, and dbsp reads the value by the type PostgreSQL reports: a `bigint` as a
+JavaScript `bigint`, a `numeric` as its exact text, and any other type as the driver returns it. A column declared with
+its own `js` keeps that reading wherever it is selected as is.
+
+`.as(alias, { js })` chooses another type for one output:
+
+```typescript
+import { exprRef, fn, op, param, star } from '@dbsp/core';
+
+orm.select('posts')
+  .columns([
+    fn('count', star()).as('postCount', { js: 'number' }),
+    fn('sum', op('*', exprRef('id'), param(2))).as('total', { js: 'string' }),
+  ])
+  .dump();
+// SQL: SELECT count(*) AS "postCount", sum(id * $1) AS total FROM posts
+```
+
+| `js` | `bigint` output | `numeric` output |
+|---|---|---|
+| `'bigint'` | a `bigint` | refused |
+| `'number'` | a `number`; a value outside the safe integer range throws a `RangeError` | a `number`; a value it cannot hold exactly throws a `RangeError` |
+| `'string'` | the exact text | the exact text |
+
+- **Serialization.** `JSON.stringify()` refuses a `bigint`. Use `js: 'number'` or `js: 'string'` for an output you
+  serialize.
+- **Other types.** The option applies to `bigint` and `numeric` outputs. On an output of another type, the read throws
+  an error that names it. Remove the option, or cast the expression.
+- **Every alias.** `caseWhen(…).as()`, the `.as()` of a window function and `.asExpr()` take the same option.
+- **Outputs only.** An option on an operand, in a filter or in an ordering is refused before the query is sent. Set it
+  on the expression you select.
+- **CTEs and unions.** The option follows a column out of a CTE. In a union, set it on the first branch: it governs
+  every row.
+- **Columns of `*`.** Name the column to give it an option: `exprRef('amount').as('amount', { js: 'number' })`.
+
 ### Comparison methods — use in `.where()`
 
 ```typescript

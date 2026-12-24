@@ -40,7 +40,7 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
-import { Pool } from 'pg';
+import { Pool, types } from 'pg';
 import {
 	afterAll,
 	beforeAll,
@@ -2200,6 +2200,67 @@ export default { ...schema({}), model: new ModelIRImpl(
 			'Cannot add partial index by_tag on posts: an index of that name already exists; give the new partial index a distinct name',
 		);
 	});
+
+	it.each([{ ledger: false }, { ledger: true }])(
+		'refuses to compare through a replaced boolean parser (ledger=$ledger, #1733)',
+		async ({ ledger }) => {
+			const old = table('old', [column('id', 'integer')], {
+				primaryKey: 'id',
+				...(!ledger && { indexes: [{ name: 'by_tag', columns: ['id'] }] }),
+			});
+			const posts = table(
+				'posts',
+				[column('id', 'integer'), column('oldId', 'integer')],
+				{
+					...(ledger
+						? {
+								foreignKeys: [
+									{
+										columns: ['oldId'],
+										references: { table: 'old', columns: ['id'] },
+									},
+								],
+							}
+						: {}),
+				},
+			);
+			await apply(model([old, posts]));
+			const desired = ledger
+				? model([old, posts])
+				: model([
+						{ ...old, indexes: [] },
+						{
+							...posts,
+							indexes: [{ name: 'by_tag', columns: ['id'], where: 'id > 0' }],
+						},
+					]);
+			const compare = (pool: Pool) =>
+				comparePgDatabaseSchema(createPgAdapter(pool), desired, {
+					schema: SCHEMA,
+					ignoreUnmanagedExtensions: true,
+					respectIndexLedger: ledger,
+				});
+			await expect(compare(await getTestPool())).resolves.toBeDefined();
+			const replaced = new Pool({
+				connectionString: process.env.DATABASE_URL!,
+				types: {
+					getTypeParser: ((oid: number, format?: 'text') =>
+						oid === 16
+							? (value: string) => (value === 't' ? 1 : 0)
+							: types.getTypeParser(oid, format)) as typeof types.getTypeParser,
+				},
+			});
+			try {
+				await expect(compare(replaced)).rejects.toThrow(
+					ledger
+						? /reading the index ledger: the database returned a boolean/
+						: /comparing partial indexes: the database returned a boolean/,
+				);
+			} finally {
+				await replaced.end();
+			}
+		},
+	);
 
 	it('refuses an index name held by an attached partition index', async () => {
 		const pool = await getTestPool();

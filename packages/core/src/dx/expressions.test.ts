@@ -412,6 +412,22 @@ describe('Expression Primitives', () => {
 			);
 		});
 
+		it('.as() keeps the read type of the output and refuses another value', () => {
+			expect(ref('col').as('n', { js: 'number' }).intent).toStrictEqual({
+				kind: 'ref',
+				column: 'col',
+				as: 'n',
+				js: 'number',
+			});
+			// Naming the output again replaces the name and the read type.
+			expect(ref('col').as('n', { js: 'number' }).as('m').intent).toStrictEqual(
+				{ kind: 'ref', column: 'col', as: 'm' },
+			);
+			expect(() => ref('col').as('n', { js: 'date' } as never)).toThrow(
+				"output 'n' has an invalid `js` value 'date'; expected 'bigint' | 'number' | 'string'",
+			);
+		});
+
 		it('.as() should not mutate original', () => {
 			const r = ref('col');
 			r.as('alias');

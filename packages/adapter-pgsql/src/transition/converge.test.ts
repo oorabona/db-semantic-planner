@@ -73,7 +73,9 @@ const mocks = vi.hoisted(() => {
 					executeRaw: async (sql: string) =>
 						sql.includes("current_setting('search_path')")
 							? [{ search_path: 'public' }]
-							: [],
+							: sql.includes('IS NOT NULL AS exists')
+								? [{ exists: false }]
+								: [],
 					transaction: async (inner: (value: unknown) => Promise<unknown>) =>
 						inner(scope),
 				};

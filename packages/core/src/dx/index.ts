@@ -45,6 +45,7 @@ export {
 	TableNotFoundError,
 	UnsafeOperationError,
 } from './errors.js';
+export type { ExpressionReadOptions } from './expression-read-options.js';
 // Expression primitives (EXT-001)
 export {
 	aggOrderBy,
