@@ -26,7 +26,7 @@ const adapter = createPgCompileOnlyAdapter({ model });
 const orm = createOrm({ model, adapter });
 it('907 item 1 duplicate wildcard keeps exact SQL shape and hydrated rows', () => {
 	for (const strategy of ['json_agg', 'lateral'] as const) {
-		for (const path of ['calls', 'calls.users']) {
+		for (const path of ['calls', 'calls.user']) {
 			const base = orm
 				.select('users')
 				.withPlanOptions({ defaultIncludeStrategy: strategy })
@@ -50,7 +50,7 @@ it('907 item 1 duplicate wildcard keeps exact SQL shape and hydrated rows', () =
 									id: 2,
 									userId: 1,
 									amount: '42',
-									...(path.includes('.') && { users: [{ id: 1 }] }),
+									...(path.includes('.') && { user: [{ id: 1 }] }),
 								},
 							],
 						}
@@ -60,8 +60,8 @@ it('907 item 1 duplicate wildcard keeps exact SQL shape and hydrated rows', () =
 							'calls.userId': 1,
 							'calls.amount': '42',
 							...(path.includes('.') && {
-								'calls.users.id': 1,
-								'__dbsp_presence_calls.users': 1,
+								'calls.user.id': 1,
+								'__dbsp_presence_calls.user': 1,
 							}),
 						};
 			const hydrate = (query: typeof single) => {
@@ -75,7 +75,7 @@ it('907 item 1 duplicate wildcard keeps exact SQL shape and hydrated rows', () =
 				id: 2,
 				userId: 1,
 				amount: 42n,
-				...(path.includes('.') && { users: { id: 1 } }),
+				...(path.includes('.') && { user: { id: 1 } }),
 			};
 			expect(hydrate(single)).toEqual([
 				{ calls: strategy === 'json_agg' ? [expectedCall] : expectedCall },

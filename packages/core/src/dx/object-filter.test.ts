@@ -16,7 +16,7 @@ import type {
 import { caseWhen } from './case-when-builder.js';
 import { InvalidOperationError } from './errors.js';
 import { ref as exprRef, fn, literal } from './expressions.js';
-import { and, eq, exists, isNull, rawExists, sql } from './filters.js';
+import { and, eq, exists, existsSubquery, isNull, sql } from './filters.js';
 import {
 	type FilterOperators,
 	isWhereIntent,
@@ -458,7 +458,9 @@ describe('object filter values and isWhereIntent (ADR 0011 delivery 2)', () => {
 		expect(isWhereIntent(eq('title', 'x'))).toBe(true);
 		expect(isWhereIntent(and(eq('title', 'x'), eq('score', 1)))).toBe(true);
 		expect(isWhereIntent(exists('posts'))).toBe(true);
-		expect(isWhereIntent(rawExists(subquery('posts').select('id')))).toBe(true);
+		expect(isWhereIntent(existsSubquery(subquery('posts').select('id')))).toBe(
+			true,
+		);
 		expect(isWhereIntent(exprRef('score').eq(1))).toBe(true);
 		expect(filterDb.defaultFilters?.posts).toEqual(isNull('deletedAt'));
 	});

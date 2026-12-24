@@ -18,6 +18,7 @@ function makeRelation(
 		optionality: 'optional',
 		includeStrategy: 'auto',
 		joinDefault: 'auto',
+		foreignKey: 'parent_id',
 		...overrides,
 	};
 }
@@ -80,7 +81,9 @@ describe('extractRecursiveField', () => {
 describe('findSelfRefRelation', () => {
 	it('returns null when getRelationsFrom returns empty array', () => {
 		const model = makeMockModel([]);
-		expect(findSelfRefRelation(model, 'categories', 'ancestors')).toBeNull();
+		expect(
+			findSelfRefRelation(model, 'categories', 'ancestors', 'parent_id'),
+		).toBeNull();
 	});
 
 	it('returns null when all relations are non-self-referential', () => {
@@ -98,7 +101,9 @@ describe('findSelfRefRelation', () => {
 				type: 'hasMany',
 			}),
 		]);
-		expect(findSelfRefRelation(model, 'posts', 'ancestors')).toBeNull();
+		expect(
+			findSelfRefRelation(model, 'posts', 'ancestors', 'parent_id'),
+		).toBeNull();
 	});
 
 	it('returns belongsTo self-ref relation for ancestors direction', () => {
@@ -110,9 +115,10 @@ describe('findSelfRefRelation', () => {
 				type: 'belongsTo',
 			}),
 		]);
-		expect(findSelfRefRelation(model, 'categories', 'ancestors')).toEqual({
-			name: 'parent',
-			type: 'belongsTo',
+		expect(
+			findSelfRefRelation(model, 'categories', 'ancestors', 'parent_id'),
+		).toEqual({
+			relation: { name: 'parent', type: 'belongsTo' },
 		});
 	});
 
@@ -125,9 +131,10 @@ describe('findSelfRefRelation', () => {
 				type: 'hasOne',
 			}),
 		]);
-		expect(findSelfRefRelation(model, 'employees', 'ancestors')).toEqual({
-			name: 'manager',
-			type: 'hasOne',
+		expect(
+			findSelfRefRelation(model, 'employees', 'ancestors', 'parent_id'),
+		).toEqual({
+			relation: { name: 'manager', type: 'hasOne' },
 		});
 	});
 
@@ -140,9 +147,10 @@ describe('findSelfRefRelation', () => {
 				type: 'hasMany',
 			}),
 		]);
-		expect(findSelfRefRelation(model, 'categories', 'descendants')).toEqual({
-			name: 'children',
-			type: 'hasMany',
+		expect(
+			findSelfRefRelation(model, 'categories', 'descendants', 'parent_id'),
+		).toEqual({
+			relation: { name: 'children', type: 'hasMany' },
 		});
 	});
 
@@ -155,7 +163,9 @@ describe('findSelfRefRelation', () => {
 				type: 'hasMany',
 			}),
 		]);
-		expect(findSelfRefRelation(model, 'categories', 'ancestors')).toBeNull();
+		expect(
+			findSelfRefRelation(model, 'categories', 'ancestors', 'parent_id'),
+		).toBeNull();
 	});
 
 	it('ignores belongsTo self-ref when looking for descendants', () => {
@@ -167,10 +177,12 @@ describe('findSelfRefRelation', () => {
 				type: 'belongsTo',
 			}),
 		]);
-		expect(findSelfRefRelation(model, 'categories', 'descendants')).toBeNull();
+		expect(
+			findSelfRefRelation(model, 'categories', 'descendants', 'parent_id'),
+		).toBeNull();
 	});
 
-	it('returns first matching self-ref relation when multiple exist', () => {
+	it('selects the self-ref relation whose foreign key is parentId', () => {
 		const model = makeMockModel([
 			makeRelation({
 				name: 'nonSelf',
@@ -189,12 +201,134 @@ describe('findSelfRefRelation', () => {
 				source: 'categories',
 				target: 'categories',
 				type: 'hasOne',
+				foreignKey: 'supervisor_id',
 			}),
 		]);
-		// Should return the first matching one (parent, belongsTo)
-		expect(findSelfRefRelation(model, 'categories', 'ancestors')).toEqual({
-			name: 'parent',
-			type: 'belongsTo',
+		expect(
+			findSelfRefRelation(model, 'categories', 'ancestors', 'supervisor_id'),
+		).toEqual({ relation: { name: 'supervisor', type: 'hasOne' } });
+		expect(
+			findSelfRefRelation(model, 'categories', 'ancestors', 'parentId'),
+		).toEqual({
+			refusal:
+				"parentId is not a parent column of table 'categories' for ancestor traversal; write one of 'parent_id', 'supervisor_id'",
+		});
+		expect(
+			findSelfRefRelation(model, 'categories', 'ancestors', undefined),
+		).toEqual({
+			refusal:
+				"parentId is required; write one of 'parent_id', 'supervisor_id'",
+		});
+	});
+
+	it('keeps the first relation declared on the same column', () => {
+		const model = makeMockModel([
+			makeRelation({
+				name: 'children',
+				source: 'categories',
+				target: 'categories',
+				type: 'hasMany',
+			}),
+			makeRelation({
+				name: 'descendants',
+				source: 'categories',
+				target: 'categories',
+				type: 'hasMany',
+			}),
+		]);
+		expect(
+			findSelfRefRelation(model, 'categories', 'descendants', 'parent_id'),
+		).toEqual({ relation: { name: 'children', type: 'hasMany' } });
+	});
+
+	it('matches a single-column key stored as an array and never offers a composite one', () => {
+		const model = makeMockModel([
+			makeRelation({
+				name: 'scopedParent',
+				source: 'nodes',
+				target: 'nodes',
+				type: 'belongsTo',
+				foreignKey: ['tenant_id', 'local_parent_id'],
+			}),
+			makeRelation({
+				name: 'parent',
+				source: 'nodes',
+				target: 'nodes',
+				type: 'belongsTo',
+				foreignKey: ['parent_id'],
+			}),
+		]);
+		expect(
+			findSelfRefRelation(model, 'nodes', 'ancestors', 'parent_id'),
+		).toEqual({
+			relation: { name: 'parent', type: 'belongsTo' },
+		});
+		expect(
+			findSelfRefRelation(
+				model,
+				'nodes',
+				'ancestors',
+				'tenant_id, local_parent_id',
+			),
+		).toEqual({
+			refusal:
+				"parentId is not a parent column of table 'nodes' for ancestor traversal; write 'parent_id'",
+		});
+	});
+
+	it('takes the first relation declared when two share the column', () => {
+		const model = makeMockModel([
+			makeRelation({
+				name: 'byId',
+				source: 'employees',
+				target: 'employees',
+				type: 'belongsTo',
+				foreignKey: 'manager_id',
+				targetKey: ['id'],
+			}),
+			makeRelation({
+				name: 'byCode',
+				source: 'employees',
+				target: 'employees',
+				type: 'belongsTo',
+				foreignKey: 'manager_id',
+				targetKey: ['code'],
+			}),
+		]);
+		expect(
+			findSelfRefRelation(model, 'employees', 'ancestors', 'manager_id'),
+		).toEqual({ relation: { name: 'byId', type: 'belongsTo' } });
+	});
+
+	it('offers only columns with a relation in the direction asked', () => {
+		const model = makeMockModel([
+			makeRelation({
+				name: 'buddy',
+				source: 'employees',
+				target: 'employees',
+				type: 'belongsTo',
+				foreignKey: 'buddy_id',
+			}),
+			makeRelation({
+				name: 'buddyOf',
+				source: 'employees',
+				target: 'employees',
+				type: 'hasOne',
+				foreignKey: 'buddy_id',
+			}),
+			makeRelation({
+				name: 'reports',
+				source: 'employees',
+				target: 'employees',
+				type: 'hasMany',
+				foreignKey: 'manager_id',
+			}),
+		]);
+		expect(
+			findSelfRefRelation(model, 'employees', 'descendants', 'buddy_id'),
+		).toEqual({
+			refusal:
+				"parentId is not a parent column of table 'employees' for descendant traversal; write 'manager_id'",
 		});
 	});
 
@@ -207,7 +341,11 @@ describe('findSelfRefRelation', () => {
 				type: 'belongsToMany',
 			}),
 		]);
-		expect(findSelfRefRelation(model, 'items', 'ancestors')).toBeNull();
-		expect(findSelfRefRelation(model, 'items', 'descendants')).toBeNull();
+		expect(
+			findSelfRefRelation(model, 'items', 'ancestors', 'parent_id'),
+		).toBeNull();
+		expect(
+			findSelfRefRelation(model, 'items', 'descendants', 'parent_id'),
+		).toBeNull();
 	});
 });

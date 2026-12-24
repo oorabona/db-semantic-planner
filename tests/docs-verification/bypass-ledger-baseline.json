@@ -91,7 +91,7 @@
 			"real-db-only": 0,
 			"heuristic-fragment": 0
 		},
-		"packages/docs/guide/exists-vs-rawexists.md": {
+		"packages/docs/guide/exists-vs-exists-subquery.md": {
 			"explicit-skip": 0,
 			"real-db-only": 0,
 			"heuristic-fragment": 0
@@ -173,7 +173,7 @@
 		},
 		"packages/docs/guide/production.md": {
 			"explicit-skip": 10,
-			"real-db-only": 4,
+			"real-db-only": 5,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/queries.md": {
@@ -212,7 +212,7 @@
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/schema.md": {
-			"explicit-skip": 5,
+			"explicit-skip": 4,
 			"real-db-only": 1,
 			"heuristic-fragment": 0
 		},

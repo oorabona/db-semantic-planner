@@ -32,9 +32,7 @@ import type {
 	CommonTableExpr,
 	CTECycleClause,
 	DeclareCursorStmt,
-	DefElem,
 	DeleteStmt,
-	ExplainStmt,
 	FetchStmt,
 	Float,
 	FuncCall,
@@ -87,8 +85,6 @@ export function deparse(node: Node): string {
 			return deparseUpdateStmt(inner as UpdateStmt);
 		case 'DeleteStmt':
 			return deparseDeleteStmt(inner as DeleteStmt);
-		case 'ExplainStmt':
-			return deparseExplainStmt(inner as ExplainStmt);
 		case 'ColumnRef':
 			return deparseColumnRef(inner as ColumnRef);
 		case 'RangeVar':
@@ -165,8 +161,6 @@ export function deparse(node: Node): string {
 			return deparseDeclareCursorStmt(inner as DeclareCursorStmt);
 		case 'FetchStmt':
 			return deparseFetchStmt(inner as FetchStmt);
-		case 'DefElem':
-			return deparseDefElem(inner as DefElem);
 		case 'IndexElem':
 			return deparseIndexElem(inner as IndexElem);
 		case 'RangeFunction':
@@ -1463,50 +1457,6 @@ function deparseLockingClause(node: LockingClause): string {
 	if (waitPolicy) parts.push(waitPolicy);
 
 	return parts.join(' ');
-}
-
-// ---------------------------------------------------------------------------
-// ExplainStmt
-// ---------------------------------------------------------------------------
-
-function deparseExplainStmt(node: ExplainStmt): string {
-	const parts: string[] = ['EXPLAIN'];
-
-	const opts = node.options ?? [];
-	if (opts.length > 0) {
-		const optStr = opts.map(nodeToStr).join(', ');
-		parts.push(`(${optStr})`);
-	}
-
-	if (node.query) {
-		parts.push(deparse(node.query));
-	}
-
-	return parts.join(' ');
-}
-
-// ---------------------------------------------------------------------------
-// DefElem (used in EXPLAIN options)
-// ---------------------------------------------------------------------------
-
-function deparseDefElem(node: DefElem): string {
-	const rec = node as unknown as Record<string, unknown>;
-	const defname = String(rec.defname ?? '');
-	const name = defname.toUpperCase();
-	const arg = rec.arg as Node | undefined;
-
-	if (arg) {
-		const argRec = arg as Record<string, unknown>;
-		const argKey = Object.keys(argRec)[0]!;
-		if (argKey === 'String') {
-			const sval = String(
-				(argRec[argKey] as Record<string, unknown>).sval ?? '',
-			);
-			return `${name} ${sval.toUpperCase()}`;
-		}
-		return `${name} ${deparse(arg)}`;
-	}
-	return name;
 }
 
 // ---------------------------------------------------------------------------

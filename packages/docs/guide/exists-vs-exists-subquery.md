@@ -1,17 +1,19 @@
 ---
-title: exists() vs rawExists()
+title: exists() vs existsSubquery()
 ---
 
-# How to choose between exists() and rawExists()
+# How to choose between exists() and existsSubquery()
 
-`exists()` and `rawExists()` both compile to SQL `EXISTS (SELECT ...)` but they
-differ fundamentally in *where the schema knowledge comes from*.
+`exists()` and `existsSubquery()` both compile to SQL `EXISTS (SELECT ...)` but they
+differ fundamentally in *where the schema knowledge comes from*. The body of `existsSubquery()`
+is a structured subquery built with the query builder, not raw SQL: it follows the same quoting
+and parameter rules as any other query. `notExists()` and `notExistsSubquery()` are the negated forms.
 
 - **`exists('relation', { where })`** — the planner looks up the declared FK relation,
   auto-emits the join predicate, and weaves in your extra `where` conditions. This is
   the safe, type-guided path when the FK is declared in the schema.
 
-- **`rawExists(orm.select(...))`** — you supply the source and its filters. Leave the body without an explicit projection. Unsupported body modifiers are refused at `plan()` on the root SELECT WHERE route. Mutations and the other direct routes refuse them at compilation. Inner table
+- **`existsSubquery(orm.select(...))`** — you supply the source and its filters. Leave the body without an explicit projection. Unsupported body modifiers are refused at `plan()` on the root SELECT WHERE route. Mutations and the other direct routes refuse them at compilation. Inner table
   aliases are generated distinctly within PostgreSQL’s 63-byte limit. The wrapper
   does not correlate its target with the parent. Relation predicates inside the
   body still resolve declared keys and model casts. Use this form for
@@ -21,7 +23,7 @@ differ fundamentally in *where the schema knowledge comes from*.
   `orm.withoutDefaultFilters().select(...)` body stays unfiltered. A projection-free
   `SubqueryExpression` is also accepted.
 
-- **`rawExists(subquery('table').where(...))`** — the same body without an ORM instance. It has no model, schema
+- **`existsSubquery(subquery('table').where(...))`** — the same body without an ORM instance. It has no model, schema
   scope or default filters of its own and takes those in force where the predicate is placed. Placed directly in the
   `WHERE` of an `UPDATE` or `DELETE`, it gets no default filter, while an `orm.select()` body keeps those of its ORM.
 
@@ -33,9 +35,9 @@ Use this table to decide which API to reach for:
 |-----------|-----------------|
 | Target table has a `ref()` FK to the source | `exists('relation', { where })` |
 | Cross-column comparison across FK tables (`f.lastParsed > c.createdAt`) | `exists('relation', { where: gt(..., outerRef(...)) })` |
-| Target table has **no FK** to the source (polymorphic, ad-hoc) | `rawExists(orm.select(...))` |
+| Target table has **no FK** to the source (polymorphic, ad-hoc) | `existsSubquery(orm.select(...))` |
 | The existence test must use the rows produced by a projection | Name the projected query as a source and read it with a projection-free body |
-| You want to correlate with `outerRef()` **and** there is no FK | `rawExists(orm.select(...).where(...))` |
+| You want to correlate with `outerRef()` **and** there is no FK | `existsSubquery(orm.select(...).where(...))` |
 
 ## Cheat sheet
 
@@ -43,9 +45,9 @@ Use this table to decide which API to reach for:
 |----------|-----|--------|
 | FK-declared relation, simple existence check | `exists('files')` | Works |
 | FK-declared relation + cross-column `where` | `exists('files', { where: gt('lastParsed', outerRef('createdAt')) })` | Works |
-| FK-declared relation + `rawExists` + `outerRef` | `rawExists(orm.select('files').where(gt(..., outerRef(...))))` | Works in query WHERE |
-| No FK (polymorphic), plain filter | `rawExists(orm.select('auditLog').where(eq('entityType', 'login')))` | Works |
-| No FK + `outerRef` correlation inside `rawExists` | `rawExists(orm.select('t').where(eq('col', outerRef(...))))` | Works in query WHERE |
+| FK-declared relation + `existsSubquery` + `outerRef` | `existsSubquery(orm.select('files').where(gt(..., outerRef(...))))` | Works in query WHERE |
+| No FK (polymorphic), plain filter | `existsSubquery(orm.select('auditLog').where(eq('entityType', 'login')))` | Works |
+| No FK + `outerRef` correlation inside `existsSubquery` | `existsSubquery(orm.select('t').where(eq('col', outerRef(...))))` | Works in query WHERE |
 | No FK + `exists('table', { where })` | `exists('auditLog', { where: ... })` from unrelated table | Refuses undeclared relation at `plan()` |
 
 ---
@@ -71,7 +73,7 @@ const __existsDb = schema({
   },
   files: {
     id: { type: 'integer', primaryKey: true },
-    communityId: ref('communities'),
+    communityId: ref('communities', { inverse: 'files' }),
     lastParsed: 'timestamp',
   },
 } as const);
@@ -95,27 +97,27 @@ Key observations:
 - `outerRef('createdAt')` resolves to the outer table alias (`communities."createdAt"`).
 - No bound parameters — both sides of `>` are column references, not values.
 
-### Explicit correlation with rawExists()
+### Explicit correlation with existsSubquery()
 
 A subquery body in query WHERE resolves `outerRef()` against its immediately enclosing query when unqualified. Qualified references search enclosing queries nearest first: in each query, a written include key wins, then an exact emitted qualifier; otherwise the logical table must have exactly one range in that query. Multiple ranges are refused as ambiguous, naming their aliases:
 
 ```typescript
-import { createOrm, rawExists, gt, outerRef, ref, schema } from '@dbsp/core';
+import { createOrm, existsSubquery, gt, outerRef, ref, schema } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
-const __rawExistsCorrelatedDb = schema({
+const __existsSubqueryCorrelatedDb = schema({
   communities: { id: { type: 'integer', primaryKey: true }, createdAt: 'timestamp' },
-  files: { id: { type: 'integer', primaryKey: true }, communityId: ref('communities'), lastParsed: 'timestamp' },
+  files: { id: { type: 'integer', primaryKey: true }, communityId: ref('communities', { inverse: 'files' }), lastParsed: 'timestamp' },
 } as const);
 
-const __rawExistsCorrelatedOrm = createOrm({
-  schema: __rawExistsCorrelatedDb,
+const __existsSubqueryCorrelatedOrm = createOrm({
+  schema: __existsSubqueryCorrelatedDb,
   adapter: createPgCompileOnlyAdapter(),
 });
 
-__rawExistsCorrelatedOrm
+__existsSubqueryCorrelatedOrm
   .select('communities')
-  .where(rawExists(__rawExistsCorrelatedOrm.select('files').where(gt('lastParsed', outerRef('createdAt')))))
+  .where(existsSubquery(__existsSubqueryCorrelatedOrm.select('files').where(gt('lastParsed', outerRef('createdAt')))))
   .dump();
 ```
 
@@ -135,26 +137,26 @@ SELECT communities.* FROM communities WHERE EXISTS (SELECT 1 FROM files AS files
 table uses a polymorphic pattern (`entityType` + `entityId`) with no `ref()` to
 `users`, so `exists()` cannot resolve the relation.
 
-`rawExists(orm.select(...))` lets you build the subquery
+`existsSubquery(orm.select(...))` lets you build the subquery
 with the filter you want:
 
 ```typescript
-import { createOrm, rawExists, eq, schema } from '@dbsp/core';
+import { createOrm, existsSubquery, eq, schema } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
-const __rawExistsDb = schema({
+const __existsSubqueryDb = schema({
   users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
   auditLog: { id: { type: 'integer', primaryKey: true }, entityType: 'text', entityId: 'integer' },
 } as const);
 
-const __rawExistsOrm = createOrm({
-  schema: __rawExistsDb,
+const __existsSubqueryOrm = createOrm({
+  schema: __existsSubqueryDb,
   adapter: createPgCompileOnlyAdapter(),
 });
 
-const dump = (__rawExistsOrm as any)
+const dump = (__existsSubqueryOrm as any)
   .select('users')
-  .where(rawExists(__rawExistsOrm.select('auditLog').where(eq('entityType', 'login'))))
+  .where(existsSubquery(__existsSubqueryOrm.select('auditLog').where(eq('entityType', 'login'))))
   .dump();
 
 // SQL produced:
@@ -166,13 +168,35 @@ const dump = (__rawExistsOrm as any)
 // params: ["login"]
 ```
 
+`notExistsSubquery()` takes the same bodies and keeps the rows without a match:
+
+```typescript
+import { createOrm, notExistsSubquery, eq, outerRef, schema } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const orm = createOrm({
+  schema: schema({
+    users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+    auditLog: { id: { type: 'integer', primaryKey: true }, entityType: 'text', entityId: 'integer' },
+  } as const),
+  adapter: createPgCompileOnlyAdapter(),
+});
+
+const withoutEntry = orm
+  .select('users')
+  .where(notExistsSubquery(orm.select('auditLog').where(eq('entityId', outerRef('id')))))
+  .dump();
+
+expect(withoutEntry.sql).toBe('SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM "auditLog" AS "auditLog_sq" WHERE "auditLog_sq"."entityId" = users.id))');
+```
+
 ### The same table without an ORM instance
 
 `subquery('auditLog')` builds the body from the table name alone. `outerRef('id')` ties each audit entry to the user being
 tested, so this query keeps the users who have at least one entry of their own:
 
 ```typescript
-import { and, createOrm, eq, outerRef, rawExists, schema, subquery } from '@dbsp/core';
+import { and, createOrm, eq, existsSubquery, outerRef, schema, subquery } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
 const auditDb = schema({
@@ -184,7 +208,7 @@ const auditOrm = createOrm({ schema: auditDb, adapter: createPgCompileOnlyAdapte
 const audited = auditOrm
   .select('users')
   .where(
-    rawExists(
+    existsSubquery(
       subquery('auditLog').where(and(eq('entityType', 'user'), eq('entityId', outerRef('id')))),
     ),
   )
@@ -196,18 +220,18 @@ expect(audited.params).toEqual(['user']);
 
 ### Undeclared relations refuse during planning
 
-`exists('auditLog', { where: ... })` requires a declared relation from the source table. Without it, `plan()` refuses and suggests a projection-free `rawExists(orm.select(...))` body. `.dump()` reports the same refusal before SQL emission. A declared relation also needs declared foreign keys. Use the explicit subquery above for the polymorphic case.
+`exists('auditLog', { where: ... })` requires a declared relation from the source table. Without it, `plan()` refuses and suggests a projection-free `existsSubquery(orm.select(...))` body. `.dump()` reports the same refusal before SQL emission. A declared relation also needs declared foreign keys. Use the explicit subquery above for the polymorphic case.
 
 ## Migrate a projected existence body
 
 Remove the projection to test for source rows that satisfy the same filters. To test rows produced by the projection, put that projection in a separate source and query it with a projection-free body. Both choices apply to `EXISTS` and `NOT EXISTS`. Verify the matched rows before using either in an `UPDATE` or `DELETE`.
 
-Replace an old `rawExists(subquery('scores').select('id').where(filter))` with `rawExists(subquery('scores').where(filter))`, which keeps the same default-filter policy, or with `rawExists(orm.select('scores').where(filter))`, using an ORM with the original default-filter policy. You can also pass a `SubqueryExpression` whose intent omits `select`.
+Replace an old `existsSubquery(subquery('scores').select('id').where(filter))` with `existsSubquery(subquery('scores').where(filter))`, which keeps the same default-filter policy, or with `existsSubquery(orm.select('scores').where(filter))`, using an ORM with the original default-filter policy. You can also pass a `SubqueryExpression` whose intent omits `select`.
 
 For example, suppose no visible row has a score of 20. The filtered source is empty, while `.count()` on that source produces one row with a count of zero. Testing the filtered source makes `EXISTS` false and `NOT EXISTS` true. Testing the count's output reverses both results.
 
 ```typescript
-import { createOrm, eq, not, rawExists, schema } from '@dbsp/core';
+import { createOrm, eq, not, existsSubquery, schema } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
 const migrationOrm = createOrm({
@@ -222,9 +246,9 @@ const migrationOrm = createOrm({
   adapter: createPgCompileOnlyAdapter(),
 });
 const source = migrationOrm.select('scores').where(eq('score', 20));
-const filteredRows = migrationOrm.select('targets').where(not(rawExists(source)));
+const filteredRows = migrationOrm.select('targets').where(not(existsSubquery(source)));
 const countRows = migrationOrm.withCte('counted').as(source.count())
-  .query((db) => db.select('targets').where(rawExists(db.select('counted'))));
+  .query((db) => db.select('targets').where(existsSubquery(db.select('counted'))));
 
 const filtered = filteredRows.dump();
 if (
@@ -266,15 +290,15 @@ Keep the previous default-filter policy when issuing the replacement body. Use `
 
 ### Correlation scope
 
-Query WHERE subquery bodies support `outerRef()` for scalar comparisons, `inSubquery()` and `rawExists()`. Nested same-table `rawExists()` bodies compile with distinct generated aliases and share parameter numbering. Unqualified `outerRef()` binds to the immediately enclosing query; qualified `outerRef('posts.id')` searches enclosing queries nearest first. In each query, a written include key wins, then an exact emitted qualifier; otherwise a logical-table match requires exactly one range of that table in that query. Multiple ranges are refused as ambiguous, naming their aliases; no match in any enclosing query is refused as not visible. A manual `.join()` qualifier repeating an emitted range (root, implicit or explicit alias) is refused; the root logical name is also reserved. Generated subquery aliases are reallocated. Root WHERE resolves correlation even alongside dotted relation paths; see [WHERE qualifiers](./joins#where-qualifiers-and-planning). Direct outer references in join include `where` search its immediate source and then ancestor scopes. Correlated bodies in `rawExists`, `rawNotExists`, `inSubquery`, and scalar comparisons inside include `where` retain their legacy refusals at `plan()`; uncorrelated bodies remain supported.
+Query WHERE subquery bodies support `outerRef()` for scalar comparisons, `inSubquery()` and `existsSubquery()`. Nested same-table `existsSubquery()` bodies compile with distinct generated aliases and share parameter numbering. Unqualified `outerRef()` binds to the immediately enclosing query; qualified `outerRef('posts.id')` searches enclosing queries nearest first. In each query, a written include key wins, then an exact emitted qualifier; otherwise a logical-table match requires exactly one range of that table in that query. Multiple ranges are refused as ambiguous, naming their aliases; no match in any enclosing query is refused as not visible. A manual `.join()` qualifier repeating an emitted range (root, implicit or explicit alias) is refused; the root logical name is also reserved. Generated subquery aliases are reallocated. Root WHERE resolves correlation even alongside dotted relation paths; see [WHERE qualifiers](./joins#where-qualifiers-and-planning). Direct outer references in join include `where` search its immediate source and then ancestor scopes. Correlated bodies in `existsSubquery`, `notExistsSubquery`, `inSubquery`, and scalar comparisons inside include `where` retain their legacy refusals at `plan()`; uncorrelated bodies remain supported.
 
 ### Relation predicate limits
 
-Undeclared relations, missing declared keys, many-to-many traversal and recursive relation predicates refuse at `plan()`. `exists()` can join declared relations through its `include` option; arbitrary subquery joins and HAVING remain unsupported.
+Undeclared relations, missing declared keys, many-to-many traversal and the `recursive` option refuse at `plan()`. A condition on an `ancestors` or `descendants` role reads every level; see [Conditions on a Hierarchy](./includes.md#conditions-on-a-hierarchy). `exists()` can join declared relations through its `include` option; arbitrary subquery joins remain unsupported.
 
 ### JOIN-inside-subquery and HAVING-aggregate-inside-subquery
 
-`rawExists()` does not support arbitrary joins or HAVING inside its body. For those patterns, use raw SQL via the adapter's escape
+`existsSubquery()` does not support arbitrary joins or HAVING inside its body. For those patterns, use raw SQL via the adapter's escape
 hatch or restructure the query as a lateral join.
 
 ---

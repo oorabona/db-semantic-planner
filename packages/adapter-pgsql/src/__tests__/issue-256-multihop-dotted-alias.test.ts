@@ -154,7 +154,9 @@ describe('issue #256: multi-hop dotted WHERE relation paths', () => {
 				.where(eq('definition.typo.name', 'x'))
 				.columns(['id'])
 				.dump(),
-		).toThrow(/no relation 'typo' is declared on table 'definitions'/);
+		).toThrow(
+			"condition 'definition.typo.name': 'typo' is not a relation of table 'definitions'.",
+		);
 	});
 
 	it('rejects a dotted relation path deeper than the maximum hop depth', () => {

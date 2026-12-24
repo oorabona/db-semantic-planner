@@ -290,6 +290,24 @@ update posts set authorId = ${999999} where id in (new_post) | select id`.all(),
 		expect(persisted.rows).toEqual([{ count: '0' }]);
 	});
 
+	it('keeps no row of a program in which a later write names no relation', async () => {
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ schema: blogSchema, adapter }).withSchema(SCHEMA);
+
+		await expect(
+			orm.nql`insert into posts set id = ${9102}, title = ${'NQL rollback'}, content = ${'should not persist'}, authorId = ${1}, published = ${false} | select id | bind new_post
+delete from posts where missing.name = ${'A'}`.run(),
+		).rejects.toThrow("'missing' is not a relation of table 'posts'.");
+
+		const pool = await getTestPool();
+		const persisted = await sql<{ count: string }>`
+			SELECT count(*)::text AS count
+			FROM ${sql.ref(SCHEMA)}.posts
+			WHERE id = ${9102}
+		`.execute(pool);
+		expect(persisted.rows).toEqual([{ count: '0' }]);
+	});
+
 	it('snapshots a transitive read-bind chained from another read-bind across a mutation (#213 S2)', async () => {
 		const pool = await getTestPool();
 		await sql`

@@ -1276,14 +1276,14 @@ function compileQueryInternal(
 			);
 		}
 		for (const [relation, limitCount] of includeLimits) {
-			const rootRelation = relation.split('.')[0]!;
-			const targetInclude = allIncludes.find(
-				(inc) => inc.relation === rootRelation,
-			);
-			if (!targetInclude) {
-				throw new Error(
-					`limit for relation '${relation}' specified but '${rootRelation}' is not included in the query`,
-				);
+			let level: readonly IncludeIntent[] = allIncludes;
+			for (const segment of relation.split('.')) {
+				const included = level.find((inc) => inc.relation === segment);
+				if (!included)
+					throw new Error(
+						`limit for relation '${relation}' specified but '${segment}' is not included in the query`,
+					);
+				level = included.include ?? [];
 			}
 			applyIncludeLimit(allIncludes, relation, limitCount);
 		}

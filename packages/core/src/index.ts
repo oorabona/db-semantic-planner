@@ -99,7 +99,7 @@ export {
 // Semantic Planner
 // ============================================================================
 
-export { AmbiguousIncludeError, NotYetSupportedError } from '@dbsp/types';
+export { NotYetSupportedError } from '@dbsp/types';
 export type {
 	PlanDecision,
 	PlanOptions,
@@ -107,7 +107,6 @@ export type {
 	PlanWarning,
 } from './planner.js';
 export {
-	AmbiguousPlanError,
 	plan,
 	planRecursive,
 } from './planner.js';
@@ -146,6 +145,7 @@ export type {
 	DbCasing,
 	Dump,
 	ExecutingAdapter,
+	ExplainReadOptions,
 	IntrospectingAdapter,
 	RawSqlAdapter,
 	StreamingAdapter,
@@ -163,7 +163,6 @@ export {
 	type AfterQueryObserver,
 	type AggregateOptions,
 	type AlterColumnOptions,
-	AmbiguousRelationError,
 	aggOrderBy,
 	and,
 	any,
@@ -206,6 +205,7 @@ export {
 	eq,
 	every,
 	exists,
+	existsSubquery,
 	exprRef,
 	extractPseudoColumnKeywords,
 	type FullTextSearchField,
@@ -246,6 +246,7 @@ export {
 	none,
 	not,
 	notExists,
+	notExistsSubquery,
 	nqlRaw,
 	type OnErrorHook,
 	type OrmInstance,
@@ -274,7 +275,6 @@ export {
 	rangeOverlaps,
 	rank,
 	raw,
-	rawExists,
 	relationColumn,
 	resetLogger,
 	rowNumber,
@@ -305,7 +305,6 @@ export {
 	unary,
 	unsafeAsPredicate,
 	type VacuumOptions,
-	type WarningCategory,
 	wAvg,
 	wCount,
 	wMax,

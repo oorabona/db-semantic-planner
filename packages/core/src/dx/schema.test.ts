@@ -2181,9 +2181,10 @@ describe('ModelIR integration', () => {
 		});
 		expect(deep.model.getTable('level13')?.columns[0]?.type).toBe('bigint');
 		type DeepRead = typeof deep.tables.level13.key._type;
+		expectTypeOf<DeepRead>().toEqualTypeOf<unknown>();
 		expectTypeOf<
-			bigint extends DeepRead ? true : false
-		>().toEqualTypeOf<true>();
+			typeof deep.tables.level12.key._type
+		>().toEqualTypeOf<bigint>();
 	});
 });
 
@@ -2767,12 +2768,11 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 				users: { id: 'integer', name: 'string' },
 				posts: {
 					id: 'integer',
-					authorId: ref('users'),
+					authorId: ref('users', { inverse: 'posts' }),
 				},
 			});
 
 			// Act - hasMany inverse relation (users -> posts)
-			// posts table has authorId ref to users, so users has inverse 'posts' relation
 			const postsRelation =
 				/* A derived relation is reachable at runtime. */ Reflect.get(
 					s.tables.users,

@@ -282,7 +282,7 @@ describe('handleSchemaDiff', () => {
 		]);
 	});
 
-	it('leaves SQL unqualified for a public connection schema', async () => {
+	it('targets the public schema of the connection', async () => {
 		givenLoadedSchema();
 		vi.mocked(getConnectionInfo).mockReturnValue({
 			database: 'app',
@@ -295,11 +295,13 @@ describe('handleSchemaDiff', () => {
 		vi.mocked(generateMigrationSQL).mockReturnValue([]);
 		vi.mocked(generateDownSQL).mockReturnValue([]);
 
+		const compare = comparisonReturning(diffWithChanges);
 		await handleSchemaDiff(
 			{ connectionId: 'test-conn', schemaPath: '/project' },
-			comparisonReturning(diffWithChanges),
+			compare,
 		);
 
+		expect(compare.mock.calls[0]?.[1]).toMatchObject({ schema: 'public' });
 		expect(generateMigrationSQL).toHaveBeenCalledWith(
 			physicalDiff(diffWithChanges),
 			{

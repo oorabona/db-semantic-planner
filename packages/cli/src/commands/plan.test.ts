@@ -161,6 +161,17 @@ function dependencies(compare: CompareOutcome, prove: unknown) {
 	};
 }
 
+function readContextWithoutSchema(
+	deps: PlanDeps,
+	pool: Parameters<PlanDeps['readContext']>[0],
+) {
+	// @ts-expect-error a context read needs its target schema
+	void deps.readContext(pool);
+	// @ts-expect-error an optional setting is not a target schema
+	void deps.readContext(pool, undefined);
+}
+void readContextWithoutSchema;
+
 async function run(
 	compare: CompareOutcome,
 	prove: unknown,

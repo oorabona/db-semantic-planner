@@ -770,6 +770,7 @@ function compileRelationFilter(
 				ctx.validator.resolveRelationPathTarget(
 					sourceTable,
 					relFilter.relation,
+					`${relFilter.mode}('${relFilter.relation.join('.')}')`,
 				);
 		}
 		where = compileExpression(

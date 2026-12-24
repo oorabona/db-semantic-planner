@@ -8,20 +8,6 @@
  * - Structured logging
  */
 
-/**
- * Category of a DX warning, used internally by {@link emitWarning} to decide
- * environment and per-call suppression (#159). The category is NEVER passed to the
- * logger sink (see {@link Logger.warn}) — it only drives the suppression
- * decision inside `emitWarning`.
- *
- * - `'dx'`: developer-experience warnings. dbsp emits none itself.
- *   Suppressible via `DBSP_SUPPRESS_DX_WARNINGS`.
- * - `'runtime'`: operational warnings (e.g. raw SQL usage). Suppressible via
- *   its own gate (e.g. `NODE_ENV`) plus the global logger, but NOT via
- *   `DBSP_SUPPRESS_DX_WARNINGS` or per-instance `suppressDxWarnings`.
- */
-export type WarningCategory = 'dx' | 'runtime';
-
 interface WarningObservation {
 	attempts: number;
 	readonly silent: boolean;
@@ -64,11 +50,8 @@ export interface Logger {
 	 * Used for: raw SQL warnings, deprecation notices.
 	 *
 	 * @param message - The warning message text (stable across versions —
-	 *   downstream consumers may parse it). This is the ONLY argument the
-	 *   sink ever receives — {@link WarningCategory} is internal to
-	 *   {@link emitWarning}'s suppression decision and is never forwarded
-	 *   here, so a `{ warn: console.warn }` or rest-arg/pino-style wrapper
-	 *   never sees an unexpected extra token.
+	 *   downstream consumers may parse it). This is the only argument the
+	 *   sink ever receives.
 	 */
 	warn(message: string): void;
 }
@@ -133,76 +116,20 @@ export function resetLogger(): void {
 }
 
 /**
- * Options for {@link emitWarning}.
+ * Send a warning to the global logger.
+ *
+ * Nothing is sent when the global logger is the exported `silentLogger`. It is
+ * compared by reference, so a custom logger that does nothing is still called.
+ *
+ * @returns `true` when the logger received the message, `false` otherwise. A
+ *   caller that reports a warning only once records it as reported when this
+ *   returns `true`.
  */
-export interface EmitWarningOptions {
-	/**
-	 * Categories to suppress for this call site. Union'd with the env gate: a
-	 * warning is suppressed if EITHER applies.
-	 */
-	readonly suppress?: readonly WarningCategory[];
-}
-
-/**
- * Parse a boolean-ish environment variable value.
- *
- * `undefined`, `''`, `'0'`, and `'false'` (case-insensitive) are treated as
- * disabled; every other value (including `'1'`, `'true'`, `'yes'`, or any
- * other non-empty string) is treated as enabled. This avoids the common
- * `if (process.env.FLAG)` bug where `FLAG=0` or `FLAG=false` are truthy
- * strings and therefore incorrectly enable the flag.
- */
-function isEnvFlagEnabled(value: string | undefined): boolean {
-	if (value === undefined) {
-		return false;
-	}
-	const normalized = value.trim().toLowerCase();
-	return normalized !== '' && normalized !== '0' && normalized !== 'false';
-}
-
-/**
- * Central warning emission helper (#159).
- *
- * Suppression precedence (a warning is suppressed if ANY of the following hold):
- * 1. `category === 'dx'` AND `DBSP_SUPPRESS_DX_WARNINGS` is enabled per
- *    {@link isEnvFlagEnabled} (read per-call, matching this repo's `NODE_ENV`
- *    gate convention; `'0'`/`'false'` do NOT enable it).
- * 2. `options.suppress` includes `category`.
- * 3. The global logger is the exported `silentLogger` singleton (an explicit
- *    global silence — checked by reference, not behavior, so a custom no-op
- *    logger does NOT trigger this branch).
- *
- * Default (no env var, no `suppress` option, non-silent logger) → nothing is
- * suppressed; the message reaches `getLogger().warn(...)`.
- *
- * The category is used ONLY for this suppression decision — it is NEVER
- * passed to `getLogger().warn(...)`, which receives just the message (see
- * {@link Logger.warn}).
- *
- * @returns `true` when the warning was actually emitted, `false` when
- *   suppressed. Callers that dedup MUST
- *   only record the dedup key when this returns `true` — recording it
- *   unconditionally would let a suppressed call permanently "poison" the
- *   dedup slot for every later, non-suppressed caller in the same process.
- */
-export function emitWarning(
-	message: string,
-	category: WarningCategory,
-	options?: EmitWarningOptions,
-): boolean {
+export function emitWarning(message: string): boolean {
 	const observation = warningState[warningKey];
 	if (observation) {
 		observation.attempts++;
 		if (observation.silent) return false;
-	}
-	if (
-		category === 'dx' &&
-		isEnvFlagEnabled(process.env.DBSP_SUPPRESS_DX_WARNINGS)
-	) {
-		return false;
-	}
-	if (options?.suppress?.includes(category)) {
-		return false;
 	}
 	const logger = getLogger();
 	if (logger === silentLogger) {

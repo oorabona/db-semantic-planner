@@ -7,6 +7,7 @@ import {
 	validateRecursiveIncludeStrategy,
 	validateRecursiveSetOperation,
 } from '../planner.js';
+import { recursivePredicateDecisions } from '../recursive-predicates.js';
 import {
 	observeIncludeDecisions,
 	resolveReportIncludes,
@@ -69,8 +70,11 @@ import {
 	type Dump,
 	type DumpMeta,
 	type DumpSequenceStep,
+	type ExplainRead,
+	type ExplainReadOptions,
 	executeCompiledQuery,
 	executeCompiledQueryWithMeta,
+	explainWith,
 	type NqlRuntimeBinding,
 	supportsTransactions,
 } from '../adapter.js';
@@ -130,6 +134,14 @@ export interface NqlBuilder<T> {
 	plan(): PlanReport;
 	/** Get full dump. Mutations return MutationDump without a plan. */
 	dump(meta?: DumpMetaInput): Dump | MutationDump;
+	/**
+	 * Ask the database for the plan of the read `.all()` would send. The read
+	 * runs only with `analyze: true`. A program that writes is refused.
+	 */
+	explain(
+		options?: ExplainReadOptions & { readonly format?: 'text' },
+	): Promise<string>;
+	explain(options?: ExplainReadOptions): Promise<unknown>;
 }
 
 /**
@@ -251,9 +263,9 @@ function findBindingFinalRelationFilter(
 		case 'exists':
 		case 'notExists':
 			return where.relation;
-		case 'rawExists':
-		case 'rawNotExists':
-			return 'raw EXISTS';
+		case 'existsSubquery':
+		case 'notExistsSubquery':
+			return 'EXISTS subquery';
 		default:
 			return undefined;
 	}
@@ -772,10 +784,17 @@ export function createBindingFinalPlan(
 		skipRootDefaultFilter: true,
 		classifySource: localSources(bundle),
 	});
+	let filterIndex = 0;
 	return markPlannedReport({
 		rootTable: intent.from,
 		execution: resolution.execution,
-		decisions: observeIncludeDecisions(decisions),
+		decisions: [
+			...observeIncludeDecisions(decisions),
+			...recursivePredicateDecisions(
+				resolution.recursivePredicates,
+				() => `binding-filter-${filterIndex++}`,
+			),
+		],
 		warnings: [],
 		ctes: [],
 		intent,
@@ -2159,6 +2178,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 										? submitted
 										: compiled.sql;
 								},
+								compiled,
 								parameters: compiled.parameters,
 								execute: async () => {
 									// executeWithMeta() also reports which columns were decoded
@@ -2223,6 +2243,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 							);
 							return {
 								intent,
+								compiled,
 								sql: compiled.sql,
 								parameters: compiled.parameters,
 								execute: () => txAdapter.execute(compiled),
@@ -2437,9 +2458,20 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		return this.executeRead(true, 'all');
 	}
 
+	explain(
+		options?: ExplainReadOptions & { readonly format?: 'text' },
+	): Promise<string>;
+	explain(options?: ExplainReadOptions): Promise<unknown>;
+	async explain(options?: ExplainReadOptions): Promise<unknown> {
+		return this.executeRead(true, 'all', (adapter) =>
+			explainWith(adapter, options),
+		);
+	}
+
 	private async executeRead(
 		hydrateRows: boolean,
 		resultType: QueryResultType,
+		explainer?: (adapter: Adapter<unknown>) => ExplainRead,
 	): Promise<T[]> {
 		const compiledIntent = this.compile();
 		const adapter = this.adapter;
@@ -2452,6 +2484,18 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			);
 		}
 
+		if (
+			explainer &&
+			(compiledIntent.kind === 'mutation' ||
+				hasExecutableNqlProgramSequence(compiledIntent.bundle))
+		) {
+			throw new ExecutionError({
+				operation: 'explain()',
+				reason: 'this NQL program writes data, and only reads are explained',
+				fix: 'Explain the reads of the program on their own.',
+			});
+		}
+		const explain = explainer?.(adapter);
 		if (
 			compiledIntent.kind === 'unplannedRead' &&
 			hasExecutableNqlProgramSequence(compiledIntent.bundle)
@@ -2484,6 +2528,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					);
 					return {
 						intent: outer,
+						compiled,
 						sql: compiled.sql,
 						parameters: compiled.parameters,
 						execute: () =>
@@ -2496,6 +2541,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					};
 				},
 				{ statement },
+				explain,
 			)) as T[];
 		}
 		if (compiledIntent.kind === 'mutation') {
@@ -2529,6 +2575,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					hydrateRows,
 				),
 			withBindings ? { kind: 'NQL read with bindings' } : undefined,
+			explain,
 		)) as T[];
 	}
 
@@ -2542,10 +2589,12 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		inTransaction: boolean | undefined,
 		prepare: (intent: QueryIntent) => PreparedRead<TRow>,
 		fixed?: FixedRead,
+		explain?: ExplainRead,
 	): Promise<TRow[]> {
 		const store = this.hookStore;
 		if (store === undefined || !hasHooks(store)) {
 			const prepared = prepare(rawIntent);
+			if (explain) return explain(prepared.compiled) as Promise<TRow[]>;
 			const rows = await prepared.execute();
 			await prepared.finish?.(rows);
 			return rows;
@@ -2561,6 +2610,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				inTransaction,
 				onHookError: this.onHookError,
 				onObserverError: this.onObserverError,
+				explain,
 				prepare,
 			}),
 		);
@@ -2591,6 +2641,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				: adapter.compile<T>(planReport, this.nqlBundleCompileOptions());
 		return {
 			intent: this.filteredRootIntent(compiledIntent),
+			compiled,
 			sql: compiled.sql,
 			parameters: compiled.parameters,
 			execute: () => executeCompiledQuery(adapter, compiled, 'nql().all()'),

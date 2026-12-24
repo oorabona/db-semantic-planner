@@ -104,7 +104,7 @@ const db = schema({
   comments: {
     id: { type: 'uuid', primaryKey: true },
     text: 'string',
-    postId: ref('posts', { onDelete: 'CASCADE' }),
+    postId: ref('posts', { onDelete: 'CASCADE', inverse: 'comments' }),
     authorId: ref('users'),
     createdAt: { type: 'timestamp', default: 'now()' },
   },

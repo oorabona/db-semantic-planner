@@ -4,6 +4,7 @@ import {
 	eq,
 	every,
 	exists,
+	existsSubquery,
 	fn,
 	gt,
 	inSubquery,
@@ -12,7 +13,6 @@ import {
 	notExists,
 	or,
 	planRecursive,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -133,11 +133,11 @@ add('scalar inner where', () =>
 		} as WhereIntent)
 		.dump(),
 );
-add('raw exists inner where', () =>
+add('exists subquery inner where', () =>
 	orm
 		.select('users')
 		.where(
-			rawExists(
+			existsSubquery(
 				new SubqueryExpression({ type: 'select', from: 'posts', where: or() }),
 			),
 		)
@@ -298,7 +298,7 @@ const expected: Record<string, { sql: string; params: readonly unknown[] }> = {
 		sql: 'SELECT users.* FROM users WHERE users.id = (SELECT posts_subq_0.id FROM posts AS posts_subq_0 WHERE false)',
 		params: [],
 	},
-	'raw exists inner where': {
+	'exists subquery inner where': {
 		sql: 'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE false)',
 		params: [],
 	},

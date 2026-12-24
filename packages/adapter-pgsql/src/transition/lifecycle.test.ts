@@ -45,6 +45,9 @@ vi.mock('./outcome-protocol.js', async (importOriginal) => ({
 
 import { applyPgTransitionRun } from './lifecycle.js';
 
+const { appendTransitionAuthorization } =
+	await vi.importActual<typeof import('./journal.js')>('./journal.js');
+
 type DurableApplyInput = Parameters<
 	ReturnType<typeof createApplier>['applyDurable']
 >[0];
@@ -66,6 +69,36 @@ function run(runId = 'run:lifecycle'): TransitionRunMetadata {
 		startedAt: '2026-09-18T00:00:00.000Z',
 	};
 }
+
+const storedRun = {
+	run_id: 'run:lifecycle',
+	plan_digest: 'plan-digest',
+	target_context_digest: 'target-context-digest',
+	database_id: 'database-id',
+	core_version: '0.3.0',
+	replayability: 'replayable',
+	started_at: '2026-09-18T00:00:00.000Z',
+	started_at_epoch: '1789689600.000000',
+	plan_run_id: 'run:lifecycle',
+	bound_run_id: 'run:lifecycle',
+};
+
+/** What an authorization does, in order. */
+const steps: string[] = [];
+const written: unknown[][] = [];
+/** The session inside the transaction; no statement may use the outer one. */
+const transactionSession = {
+	query: async (sql: string, params: unknown[]) => {
+		if (sql.includes('INSERT INTO')) {
+			steps.push('append');
+			written.push(params);
+			return { rows: [{ outcome: 'stored' }] };
+		}
+		const opening = sql.includes('plan_run_id');
+		steps.push(opening ? 'open' : 'lock');
+		return { rows: [opening ? storedRun : {}] };
+	},
+};
 
 function journal(
 	metadata: TransitionRunMetadata,
@@ -123,10 +156,13 @@ describe('applyPgTransitionRun authorization lifecycle', () => {
 			kind: 'acquired' as const,
 			value: await work({} as never),
 		}));
-		mocks.session.query.mockResolvedValue({ rows: [{}] });
-		mocks.transaction.mockImplementation(async (session, work) =>
-			work(session),
-		);
+		mocks.appendAuthorization.mockImplementation(appendTransitionAuthorization);
+		steps.length = 0;
+		mocks.transaction.mockImplementation(async (_session, work) => {
+			steps.push('begin');
+			await work(transactionSession);
+			steps.push('commit');
+		});
 	});
 
 	it('refuses a record for a different run before core execution', async () => {
@@ -157,8 +193,14 @@ describe('applyPgTransitionRun authorization lifecycle', () => {
 		const selected = authorization(metadata.runId, 'selected');
 		mocks.readJournal
 			.mockResolvedValueOnce(journal(metadata))
-			.mockResolvedValueOnce(journal(metadata, [appendedBetweenReads]));
+			.mockImplementationOnce(async (session) => {
+				expect(session).toBe(transactionSession);
+				steps.push('read');
+				return journal(metadata, [appendedBetweenReads]);
+			});
+		written.length = 0;
 		const authorize = vi.fn(async ({ current }) => {
+			steps.push('authorize');
 			expect(current.authorizations).toEqual([appendedBetweenReads]);
 			return selected;
 		});
@@ -180,9 +222,55 @@ describe('applyPgTransitionRun authorization lifecycle', () => {
 			plan,
 			current: journal(metadata, [appendedBetweenReads]),
 		});
-		expect(mocks.appendAuthorization).toHaveBeenCalledWith(
-			mocks.session,
+		expect(mocks.appendAuthorization).toHaveBeenCalledExactlyOnceWith(
+			expect.anything(),
 			selected,
 		);
+		expect(steps).toEqual([
+			'begin',
+			'lock',
+			'open',
+			'read',
+			'authorize',
+			'append',
+			'commit',
+		]);
+		expect(mocks.session.query).not.toHaveBeenCalled();
+		expect(written).toEqual([
+			[
+				'run:lifecycle',
+				'[]',
+				'[]',
+				'selected',
+				'operator',
+				'2026-09-18T00:00:01.000Z',
+				'plan-digest',
+				'target-context-digest',
+				'database-id',
+				'0.3.0',
+				'replayable',
+				'1789689600.000000',
+			],
+		]);
+	});
+
+	it('stores nothing when the approval is already recorded', async () => {
+		const metadata = run();
+		const recorded = authorization(metadata.runId, 'recorded');
+		mocks.readJournal.mockResolvedValue(journal(metadata, [recorded]));
+
+		const result = await applyPgTransitionRun(
+			{} as never,
+			metadata.runId,
+			policy,
+			metadata.planDigest,
+			{ authorize: async () => authorization(metadata.runId, 'recorded') },
+		);
+
+		expect(result).toMatchObject({
+			kind: 'settled',
+			result: { durableOutcome: 'completed' },
+		});
+		expect(steps).toEqual(['begin', 'lock', 'open', 'commit']);
 	});
 });

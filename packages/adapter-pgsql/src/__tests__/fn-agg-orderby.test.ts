@@ -302,7 +302,6 @@ describe('exprRef() and aggOrderBy() — a table joined twice', () => {
 	const orm = createOrm({
 		schema: db,
 		adapter: createPgCompileOnlyAdapter({ model: db.model }),
-		suppressDxWarnings: true,
 	});
 	const AMBIGUOUS =
 		"Qualifier 'symbols' is ambiguous between 'callee', 'caller'.";

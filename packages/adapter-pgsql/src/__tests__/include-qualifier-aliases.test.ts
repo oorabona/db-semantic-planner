@@ -3,10 +3,10 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	isNull,
 	notExists,
 	outerRef,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -72,7 +72,7 @@ it('nested outerRef binds the nearest renamed include by its written qualifier',
 		.where(
 			exists('target', {
 				include: { callerFile: { join: 'left' } },
-				where: rawExists(
+				where: existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'files',
@@ -130,7 +130,7 @@ it('a written include key wins over the target emitted alias for columns and nes
 				include: { targets_exists_0: { join: 'left' } },
 				where: and(
 					isNull('targets_exists_0.id'),
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'files',
