@@ -79,7 +79,67 @@ PostgreSQL can end a connection at any time: an administrator ends the session, 
 - **`withPinnedConnection()`** rejects only if a statement runs or is sent after the loss. Otherwise it returns the callback's result, because each completed statement is already committed.
 - **`withAdvisoryLock()`** rejects even if every statement succeeded. PostgreSQL released the lock when the connection ended, so another session may have entered while your callback was still running. Work that was already committed stays committed.
 
-If the callback is doing other work at that moment, dbsp reports the loss at the callback's next statement, or when the callback ends. dbsp cannot stop your code, and rejecting earlier would let you retry while the first attempt is still running. The limits of the previous section, set as options, reject without waiting for the callback.
+If the callback is doing other work at that moment, dbsp reports the loss at the callback's next statement, or when the callback ends. dbsp cannot stop your code, and rejecting earlier would let you retry while the first attempt is still running. The two session-ending limits of the previous section, set as options, reject without waiting for the callback.
+
+To retry safely, look for the result of the first attempt before the second one. Here the user's id is chosen before the transaction, so the check knows what to look for. The example ends its own session on the first attempt, as an administrator could:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { eq } from '@dbsp/core';
+
+// PostgreSQL's code is on the error, or on its cause.
+const pgCode = (error: unknown): unknown => {
+  const { code, cause } = error as {
+    code?: unknown;
+    cause?: { code?: unknown };
+  };
+  return cause?.code ?? code;
+};
+
+const id = crypto.randomUUID();
+let attempts = 0;
+
+const saveUser = () =>
+  orm.transaction(async (tx) => {
+    attempts++;
+    await tx
+      .into(tx.tables.users)
+      .values({
+        id,
+        name: 'Ada',
+        email: `${id}@example.com`,
+        createdAt: new Date(),
+        active: true,
+      })
+      .execute();
+    if (attempts === 1) {
+      // Only to show the loss: another connection ends this one.
+      const [session] = await tx
+        .sql<{ pid: number }>('SELECT pg_catalog.pg_backend_pid() AS pid')
+        .all();
+      await orm
+        .sql('SELECT pg_catalog.pg_terminate_backend($1)', [session?.pid])
+        .all();
+    }
+  });
+
+const isSaved = async () =>
+  (await orm.select('users').where(eq('id', id)).all()).length === 1;
+
+try {
+  await saveUser();
+} catch (error) {
+  if (pgCode(error) !== '57P01') throw error;
+  // The commit may have succeeded before the connection was lost.
+  if (!(await isSaved())) await saveUser();
+}
+
+if (attempts !== 2 || !(await isSaved())) {
+  throw new Error('the second attempt should save the user');
+}
+```
+
+`57P01` is the code when an administrator ends the session or the server shuts down. A connection cut by the network gives another code, or none.
 
 A client you lent to dbsp stays yours: listen to its `error` event, because Node ends the process when nobody does. For the idle connections of your pool, use `pool.on('error', handler)`.
 
