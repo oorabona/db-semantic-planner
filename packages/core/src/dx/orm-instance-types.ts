@@ -386,21 +386,24 @@ export interface OrmInstance<
 	 * @since DX-040-SURFACE
 	 */
 	readonly tables: {
-		[K in keyof DB & string]: TSchema extends SchemaDefinition
-			? WithTableDDL<
-					TableRef<
+		// biome-ignore lint/suspicious/noExplicitAny: a helper typed `OrmInstance<any>` takes every ORM.
+		[K in keyof DB & string]: 0 extends 1 & DB
+			? any
+			: TSchema extends SchemaDefinition
+				? WithTableDDL<
+						TableRef<
+							K,
+							RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
+							OrmTableRelations<DB, Inputs, K, TSchema>
+						>
+					>
+				: TableRef<
 						K,
 						RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
-						OrmTableRelations<DB, Inputs, K, TSchema>
-					>
-				>
-			: TableRef<
-					K,
-					RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
-					// biome-ignore lint/suspicious/noExplicitAny: Model-only ORMs retain the untyped relation map.
-					any
-				> &
-					TableDDL;
+						// biome-ignore lint/suspicious/noExplicitAny: Model-only ORMs retain the untyped relation map.
+						any
+					> &
+						TableDDL;
 	};
 
 	/**

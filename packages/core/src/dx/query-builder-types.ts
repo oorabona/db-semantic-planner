@@ -91,8 +91,8 @@ export interface CheckedCondition<
 
 /** The row with an aggregate: alone when nothing else is selected. */
 type Aggregates<A, V = unknown> = [Extract<A, Perhaps>] extends [never]
-	? { readonly [K in A & string]: V }
-	: { readonly [K in A & string]: V } & {
+	? { readonly [K in Extract<A, string>]: V }
+	: { readonly [K in Extract<A, string>]: V } & {
 			readonly [K in PerhapsName<A>]?: V;
 		};
 /** A key the row may lack: a name chosen among several, or one of a list of unknown length. */
@@ -164,7 +164,7 @@ type GroupRow<TResult, TSource extends RowSource, G> = unknown extends TResult
 			: TResult;
 type Kept<TResult, A> = Pick<
 	TResult,
-	Extract<(A & string) | PerhapsName<A>, keyof TResult>
+	Extract<Extract<A, string> | PerhapsName<A>, keyof TResult>
 >;
 /** `columns()` replaces what was projected and keeps the aggregates. */
 type ColumnsRow<
