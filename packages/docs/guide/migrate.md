@@ -597,12 +597,13 @@ The comparison sends more queries when:
   expression at a time. The warning `Could not canonicalize …` names the table and the CHECK, column
   or index to correct.
 - **The role may not create temporary tables.** Nothing is sent together, and the warnings and
-  refusals are the usual ones.
+  refusals are the usual ones. The same holds for a session with `standard_conforming_strings` off
+  when the database has a partial index and the model declares none.
 - **There is work to do.** Differences, objects without a ledger record and application steps have
   queries of their own. The first check of a schema you adopt is therefore slower than the next ones.
 
 If PostgreSQL stops the comparison for another reason, such as a timeout or a cancellation, the call
-fails at once. The error says how many expressions were sent together, not which one was running.
+fails at once. The error says how many expressions it was about to read, not which one was running.
 
 An event trigger sees this work. `TimeZone`, `DateStyle`, `IntervalStyle`, `search_path` and
 `standard_conforming_strings` are put back after each statement on a temporary table. A trigger that

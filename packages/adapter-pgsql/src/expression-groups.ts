@@ -86,7 +86,7 @@ export class ExpressionGroupError extends Error {
 		cause: unknown,
 	) {
 		super(
-			`PostgreSQL stopped the comparison of expressions (${phase}, ${expressions} expression(s) sent together). ` +
+			`PostgreSQL stopped the comparison of expressions (${phase}, ${expressions} expression(s) to read). ` +
 				`Reason: ${cause instanceof Error ? cause.message : String(cause)}`,
 			{ cause },
 		);
@@ -285,10 +285,13 @@ export class ExpressionGroups {
 		});
 		if (!accepted) return;
 		const found = new Map<number, string | undefined>();
+		// The application may have its own parser for integers.
 		for (const { position, text } of rows)
 			found.set(
-				position,
-				found.has(position) || typeof text !== 'string' ? undefined : text,
+				Number(position),
+				found.has(Number(position)) || typeof text !== 'string'
+					? undefined
+					: text,
 			);
 		let position = 0;
 		for (const request of requests) {

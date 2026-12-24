@@ -1729,6 +1729,8 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 		const create = async (model: ModelIR) =>
 			executeDdl(pool, generateDDL(model, { schemaName: SCHEMA }));
 
+		type Matching = (sql: string, parameters: readonly unknown[]) => boolean;
+
 		interface Session {
 			readonly client: pg.PoolClient;
 			readonly adapter: ReturnType<typeof createPgAdapter>;
@@ -1736,7 +1738,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			readonly sent: string[];
 			readonly notices: string[];
 			/** Have PostgreSQL answer matching queries with this SQLSTATE. */
-			refuse(matching: (sql: string) => boolean, code: string): void;
+			refuse(matching: Matching, code: string): void;
 		}
 
 		async function onSession<T>(
@@ -1747,8 +1749,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			const client = await own.connect();
 			const sent: string[] = [];
 			const notices: string[] = [];
-			const refused: { matching: (sql: string) => boolean; code: string }[] =
-				[];
+			const refused: { matching: Matching; code: string }[] = [];
 			client.on('notice', ({ message }) => notices.push(message ?? ''));
 			const query = client.query.bind(client) as (
 				...args: unknown[]
@@ -1756,8 +1757,15 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			client.query = ((...args: unknown[]) => {
 				const first = args[0] as string | { readonly text: string };
 				const sql = typeof first === 'string' ? first : first.text;
+				const parameters = (
+					Array.isArray(args[1])
+						? args[1]
+						: ((first as { values?: unknown[] }).values ?? [])
+				) as readonly unknown[];
 				sent.push(sql);
-				const refusal = refused.find(({ matching }) => matching(sql));
+				const refusal = refused.find(({ matching }) =>
+					matching(sql, parameters),
+				);
 				return refusal === undefined
 					? query(...args)
 					: query(
@@ -2351,7 +2359,10 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				});
 				await create(desired);
 				session.refuse(
-					(sql) => isGroupedRead(sql) || /pg_get_expr\(ix\.indpred/u.test(sql),
+					(sql, [relation]) =>
+						isGroupedRead(sql) ||
+						(sql.startsWith('SELECT pg_catalog.pg_get_expr(ix.indpred') &&
+							String(relation).includes(SCHEMA)),
 					'42501',
 				);
 				const result = await bothWays(session, desired, {
@@ -2379,7 +2390,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					session.refuse(holdsSeveralStatements, code);
 					const result = await outcome(session.adapter, desired());
 					expect(result.error?.message).toBe(
-						`PostgreSQL stopped the comparison of expressions (declared texts, 3 expression(s) sent together). Reason: refused with ${code}`,
+						`PostgreSQL stopped the comparison of expressions (declared texts, 3 expression(s) to read). Reason: refused with ${code}`,
 					);
 					expect(session.sent.filter(isScratch)).toHaveLength(1);
 				}),
@@ -2489,6 +2500,24 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 							.at(-1),
 					).toBe("SET LOCAL standard_conforming_strings TO 'on'");
 				});
+			}));
+
+		it('renders a live predicate under the setting of the session', () =>
+			onSession(async (session) => {
+				const model = modelOf({
+					orders: {},
+					items: { checks: { items_check: 'amount > 0' } },
+				});
+				await create(model);
+				await pool.query(
+					`CREATE INDEX orders_index ON "${SCHEMA}".orders (id) WHERE status ~ '\\d'`,
+				);
+				await session.client.query('SET standard_conforming_strings = off');
+				const result = await bothWays(session, model);
+				expect(kinds(result)).toEqual(['drop_index']);
+				expect(JSON.stringify(result.changes)).toContain(
+					JSON.stringify(String.raw`'\\d'`).slice(1, -1),
+				);
 			}));
 
 		itGrouped('writes a changed backslash as PostgreSQL stores it', () =>

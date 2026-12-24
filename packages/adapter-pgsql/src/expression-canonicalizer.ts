@@ -966,20 +966,31 @@ async function askExpressionsTogether(
 	if (scope.sendGroupedText === undefined) return undefined;
 	const facts = await scope.scratchFacts();
 	if (!facts.mayCreateTemp) return undefined;
+	// Without a declared predicate, a live one is read under the session's own
+	// `standard_conforming_strings`, which a grouped text would change first.
+	if (
+		!facts.standardConformingStrings &&
+		targets.desiredPredicates.length === 0 &&
+		targets.databasePredicates.length > 0
+	)
+		return undefined;
 	const silent = { ...options, onWarning: () => {} };
 	const desiredPredicates = targets.desiredPredicates.map((target, index) => ({
 		target,
 		unit: desiredPredicateUnit(target, index, silent),
 	}));
-	// Without a declared predicate, a live one is read under the session's own
-	// `standard_conforming_strings`, which a grouped text would change first.
-	const databasePredicates =
-		desiredPredicates.length > 0 || facts.standardConformingStrings
-			? targets.databasePredicates.map((target) => ({
-					target,
-					unit: databasePredicateUnit(target, silent),
-				}))
-			: [];
+	const databasePredicates = targets.databasePredicates.map((target) => ({
+		target,
+		unit: databasePredicateUnit(target, silent),
+	}));
+	const desiredByModelKey = groupBy(
+		desiredPredicates,
+		({ target }) => target.modelKey,
+	);
+	const databaseByTable = groupBy(
+		databasePredicates,
+		({ target }) => target.tableName,
+	);
 	const units: ExpressionUnit<unknown>[] = [
 		...desiredPredicates.map(({ unit }) => unit),
 		...databasePredicates.map(({ unit }) => unit),
@@ -988,15 +999,17 @@ async function askExpressionsTogether(
 				table: target.dbTableName,
 				run: async (tx, tempPrefix) => {
 					const desired = new Map<IndexIR, EngineCanonicalExpression>();
-					for (const { target: own, unit } of desiredPredicates)
-						if (own.modelKey === target.modelKey)
-							desired.set(
-								own.index,
-								await tx.aside((scope) => unit.run(scope, tempPrefix)),
-							);
+					for (const { target: own, unit } of desiredByModelKey.get(
+						target.modelKey,
+					) ?? [])
+						desired.set(
+							own.index,
+							await tx.aside((scope) => unit.run(scope, tempPrefix)),
+						);
 					const live = new Map<IndexIR, EngineCanonicalExpression>();
-					for (const { target: own, unit } of databasePredicates) {
-						if (own.tableName !== target.dbTableName) continue;
+					for (const { target: own, unit } of databaseByTable.get(
+						target.dbTableName,
+					) ?? []) {
 						const text = await tx.aside((scope) => unit.run(scope, tempPrefix));
 						if (text !== undefined) live.set(own.index, text);
 					}
@@ -1036,6 +1049,19 @@ async function askExpressionsTogether(
 		isExpressionGroupRefusal,
 	);
 	await groups.prepare(units);
+	return groups;
+}
+
+function groupBy<T>(
+	items: readonly T[],
+	keyOf: (item: T) => string,
+): ReadonlyMap<string, readonly T[]> {
+	const groups = new Map<string, T[]>();
+	for (const item of items) {
+		const own = groups.get(keyOf(item));
+		if (own === undefined) groups.set(keyOf(item), [item]);
+		else own.push(item);
+	}
 	return groups;
 }
 
