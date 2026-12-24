@@ -163,6 +163,91 @@ For schema setup with self-referential `ref()` and `roles`, see [Getting Started
 
 ---
 
+## Conditions on a Hierarchy
+
+A condition on the `ancestors` or `descendants` role of a self-reference reads every level, in every place that accepts a relation condition: `exists()`, `notExists()`, `some()`, `every()`, `none()`, a dotted column, and the same conditions in NQL, `UPDATE` and `DELETE`.
+
+```typescript
+import { createOrm, eq, exists, ref, schema } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    name: 'text',
+    managerId: ref('employees', {
+      nullable: true,
+      roles: {
+        parent: 'manager',
+        children: 'reports',
+        ancestors: 'allManagers',
+        descendants: 'allReports',
+      },
+    }),
+  },
+} as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+// Everyone who has Carol below them, at any level
+orm.select('employees').where(exists('allReports', { where: eq('name', 'Carol') })).dump();
+```
+
+With Ada (1) managing Bob (2), and Bob managing Carol (3):
+
+| Condition | Rows |
+|-----------|------|
+| `exists('allReports', { where: eq('name', 'Carol') })` | Ada, Bob |
+| `exists('reports', { where: eq('name', 'Carol') })` | Bob |
+| `exists('allManagers', { where: eq('name', 'Ada') })` | Bob, Carol |
+| `exists('manager', { where: eq('name', 'Ada') })` | Bob |
+
+- **No bound.** `maxDepth` bounds a recursive include, not a condition: a condition reads the whole hierarchy. The `{ recursive: … }` option of `exists()` and `notExists()` is refused, and so is a depth written in an NQL condition (`allReports[3].name = 'Carol'`). For one level, name the direct role (`reports`, `manager`).
+- **Cycles.** The query ends on a cycle, and no row is its own ancestor or descendant.
+- **Default filters** apply at every level: a row they reject also hides the rows that are only reached through it.
+- **NULL keys.** A row whose referenced key is NULL is not reached.
+- **A column named like a role.** When a table has a column called `ancestors` or `descendants`, name the role yourself (`roles: { …, ancestors: 'allManagers' }`), so that each name says which one is read.
+- **Changing values.** PostgreSQL promises no number of evaluations for a `WHERE` condition, so a condition whose value changes between evaluations, such as one calling `random()`, has no promised answer.
+- **Key types.** The recursive query needs a referenced key that PostgreSQL can hash. With a `varbit` key, PostgreSQL refuses it: `could not implement recursive UNION`. `exists('allReports')` without a condition still works.
+
+### Which query is written
+
+The plan names the form in one more `filter-strategy` decision per recursive role. It depends on the condition alone:
+
+| Choice | When | Query |
+|--------|------|-------|
+| `one-level` | Nothing is tested on the reached row: `exists('allReports')` | A plain `EXISTS` on the first level |
+| `recursive-set` | The condition compares columns of the reached row, or of rows related to it, with values | One recursive query from the rows that match, shared by all starting rows |
+| `recursive-per-row` | The condition reads a row outside it (`outerRef()`), or holds a function call, raw SQL, a subquery or a joined relation | One recursive query from each starting row |
+
+Which one is faster depends on how many rows match and how many are tested. Measured on PostgreSQL 18.7 with a tree of 10,000 rows and 8 children per parent, on a busy machine (best of three runs, so compare the figures with each other):
+
+| Case | `recursive-set` | `recursive-per-row` |
+|------|-----------------|---------------------|
+| Every row tested, one leaf matches | 6 ms | 403 ms |
+| The same, without an index on the parent column | 4 ms | 8.6 s |
+| Every row tested, half the rows match | 47 ms | 220 ms |
+| One row tested, half the rows match | 41 ms | 4 ms |
+
+A deep chain costs more than a tree: on a chain of 5,000 rows with every row tested, one matching leaf took 76 ms with `recursive-set` and 30 s with `recursive-per-row` (a single run), and half the rows matching took 9 s with `recursive-set`. Index the self-referencing foreign key, and narrow the starting rows with another condition when you can.
+
+### Grouped queries
+
+In `HAVING`, and in the `SELECT` or `ORDER BY` of a grouped query, the condition reads the referenced key and the link column of the starting row, so group by both; the primary key of the table is enough alone. Otherwise PostgreSQL refuses the query: `subquery uses ungrouped column … from outer query`. For a computation over the matching rows only, put the condition in `where`; this changes what an aggregate counts. For the first level only, use the direct role, such as `exists('manager')`.
+
+### Concurrent changes
+
+An `UPDATE` or `DELETE` reads the hierarchy as it was when the statement began. Under `READ COMMITTED`:
+
+- A change of a row in between, committed while the statement runs, is not seen: the statement acts as if it had run before that change.
+- The `recursive-per-row` form can write a row whose own parent another transaction has just changed.
+
+To avoid both, use one of these:
+
+- `SERIALIZABLE`, running the whole transaction again when a statement or the `COMMIT` fails with SQLSTATE `40001`. Rows given by `RETURNING` before a failed `COMMIT` were not written.
+- `LOCK TABLE … IN SHARE ROW EXCLUSIVE MODE` as the first statement of the transaction, on the table that holds the hierarchy, which may not be the table written.
+
+---
+
 ## How the Planner Chooses a Strategy
 
 Nested includes keep their parent's resolved strategy; mixed strategies and includes nested under a CTE are refused (#894).

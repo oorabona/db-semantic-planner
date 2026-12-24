@@ -1405,3 +1405,59 @@ describe('visit-expression P1-6: some() with as alias', () => {
 		}
 	});
 });
+
+// ============================================================
+// DEPTH IN A CONDITION
+// ============================================================
+
+describe('visit-expression: a depth in a condition is refused (#1706)', () => {
+	const refusal = (path: string, written: string) =>
+		`A depth is not supported in a condition: write '${path}' instead of '${written}'. A condition on a recursive relation reads every level.`;
+	it.each([
+		['comparison', "descendant[3].name = 'A'", 'name'],
+		['right operand', "'A' = descendant[3].name", 'name'],
+		['like', "descendant[3].name like 'A%'", 'name'],
+		['in', 'descendant[3].id in (1, 2)', 'id'],
+		['is null', 'descendant[3].name is null', 'name'],
+		['between', 'descendant[3].id between 1 and 2', 'id'],
+		['function argument', "lower(descendant[3].name) = 'a'", 'name'],
+	])('%s', (_name, condition, column) => {
+		const message = refusal(`descendant.${column}`, `descendant[3].${column}`);
+		for (const query of [
+			`employees | where ${condition}`,
+			`employees | where id = 1 and (id = 2 or not (${condition}))`,
+			`employees | select id, case when ${condition} then 1 else 0 end as f`,
+			`update employees set name = 'x' where ${condition}`,
+			`delete from employees where ${condition}`,
+		])
+			expect(() => parseNql(query)).toThrow(message);
+	});
+
+	it.each(['some', 'every', 'none'])('%s()', (quantifier) => {
+		for (const relation of ['descendant', 'manager'])
+			expect(() =>
+				parseNql(`employees | where ${quantifier}(${relation}[3], id = 3)`),
+			).toThrow(refusal(relation, `${relation}[3]`));
+	});
+
+	it('all()', () => {
+		expect(() =>
+			parseNql('employees | where all descendant[3].id = 3'),
+		).toThrow(refusal('descendant.id', 'descendant[3].id'));
+	});
+
+	it('a direct relation', () => {
+		expect(() => parseNql("employees | where manager[2].name = 'A'")).toThrow(
+			refusal('manager.name', 'manager[2].name'),
+		);
+	});
+
+	it('the same path without a depth, and a selected depth, still parse', () => {
+		expect(() =>
+			parseNql("employees | where descendant.name = 'A'"),
+		).not.toThrow();
+		expect(() =>
+			parseNql('employees | select id, descendant[3].name'),
+		).not.toThrow();
+	});
+});

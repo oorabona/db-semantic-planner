@@ -140,6 +140,43 @@ export type ResolvedSubqueryBody =
 			readonly limit?: number | ResolvedParameter;
 	  };
 
+/**
+ * How a hop over a recursive role reads every level of the hierarchy.
+ *
+ * - `one-level`: nothing is tested on the reached row, so its first level
+ *   answers and there is no recursive query.
+ * - `recursive-set`: one recursive query, the same for every starting row,
+ *   starts from the rows that meet the condition and follows the links back.
+ * - `recursive-per-row`: the recursive query starts from the starting row and
+ *   carries whether each row it reaches meets the condition.
+ *
+ * `down` reaches the rows whose link names the starting row's key, `up` the
+ * rows whose key the starting row's link names. `reason` says why this form.
+ */
+export type ResolvedRecursion = {
+	readonly direction: 'up' | 'down';
+	readonly reason: string;
+} & (
+	| { readonly form: 'one-level' }
+	| {
+			readonly form: 'recursive-set';
+			/** The recursive query itself. */
+			readonly walk: ResolvedRange;
+			/** The read of the table at every level after the first. */
+			readonly step: ResolvedStep;
+	  }
+	| {
+			readonly form: 'recursive-per-row';
+			readonly walk: ResolvedRange;
+			/** One row standing for the reached row, to which the joins attach. */
+			readonly joinBase?: ResolvedRange;
+	  }
+);
+export interface ResolvedStep {
+	readonly range: ResolvedRange;
+	readonly defaultFilter?: ResolvedCondition;
+}
+
 export interface ResolvedRelationPredicate {
 	readonly kind: 'relation';
 	readonly quantifier: 'some' | 'every' | 'none';
@@ -149,6 +186,8 @@ export interface ResolvedRelationPredicate {
 		from: ResolvedRange;
 		to: ResolvedRange;
 		defaultFilter?: ResolvedCondition;
+		/** Present when the hop's relation is a recursive role. */
+		recursion?: ResolvedRecursion;
 	}[];
 	readonly target: ResolvedRange;
 	readonly joins: readonly {
@@ -157,6 +196,17 @@ export interface ResolvedRelationPredicate {
 		range: ResolvedRange;
 		type: 'inner' | 'left';
 		defaultFilter?: ResolvedCondition;
+		/**
+		 * Present when the joined relation is a recursive role: a walk from the
+		 * source row, whose links lead to the joined rows.
+		 */
+		recursion?: {
+			readonly direction: 'up' | 'down';
+			readonly reason: string;
+			readonly form: 'recursive-per-row';
+			readonly walk: ResolvedRange;
+			readonly step: ResolvedStep;
+		};
 	}[];
 	readonly predicate?: ResolvedCondition;
 	readonly vacuous: boolean;

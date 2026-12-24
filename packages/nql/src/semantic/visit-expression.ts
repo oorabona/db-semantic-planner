@@ -74,6 +74,32 @@ export function visitNotExpr(ctx: CstContext, visit: VisitFn): NqlExpression {
 	return expr;
 }
 
+/**
+ * Refuse a depth written in a condition (`descendant[3].name = 'A'`): a
+ * condition reads every level of a recursive relation, one level of another.
+ * A subquery is not searched: its own conditions are visited on their own.
+ */
+function refuseConditionDepth(node: unknown): void {
+	if (node === null || typeof node !== 'object') return;
+	if (Array.isArray(node)) {
+		for (const item of node) refuseConditionDepth(item);
+		return;
+	}
+	const expr = node as Partial<NqlPathExpression> & { type?: string };
+	if (expr.type === 'subquery') return;
+	if (expr.type === 'path') {
+		if (expr.depthHint === undefined) return;
+		const [first, ...rest] = expr.segments!;
+		const path = [first, ...rest].join('.');
+		const written = [`${first}[${expr.depthHint}]`, ...rest].join('.');
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			`A depth is not supported in a condition: write '${path}' instead of '${written}'. A condition on a recursive relation reads every level.`,
+		);
+	}
+	for (const child of Object.values(node)) refuseConditionDepth(child);
+}
+
 export function visitPrimaryCond(
 	ctx: CstContext,
 	visit: VisitFn,
@@ -91,6 +117,12 @@ export function visitPrimaryCond(
 		return visit(asCstNode(ctx.allRelationFilter[0]!));
 	}
 
+	const leaf = visitLeafCondition(ctx, visit);
+	refuseConditionDepth(leaf);
+	return leaf;
+}
+
+function visitLeafCondition(ctx: CstContext, visit: VisitFn): NqlExpression {
 	requireFirst(ctx, 'expression', 'PrimaryCond missing expression');
 	const left = visit(asCstNode(ctx.expression[0]!));
 
@@ -583,6 +615,7 @@ export function visitCaseExpr(
 		const expressions = bodyCtx.expression ?? [];
 		const whenCount = bodyCtx.When?.length ?? 0;
 		subject = visit(asCstNode(expressions[0]!));
+		refuseConditionDepth(subject);
 		for (let i = 0; i < whenCount; i++) {
 			whenClauses.push({
 				condition: visit(asCstNode(expressions[1 + i * 2]!)),
@@ -692,6 +725,7 @@ export function visitQuantifiedRelationFilter(
 
 	requireFirst(ctx, 'pathExpr', 'quantifiedRelationFilter missing pathExpr');
 	const pathExpr = visit(asCstNode(ctx.pathExpr[0]!)) as NqlPathExpression;
+	refuseConditionDepth(pathExpr);
 	const relation = pathExpr.segments;
 
 	if (ctx.booleanExpr) {
@@ -730,6 +764,7 @@ export function visitAllRelationFilter(
 ): NqlRelationFilterExpression {
 	requireFirst(ctx, 'pathExpr', 'allRelationFilter missing pathExpr');
 	const pathExpr = visit(asCstNode(ctx.pathExpr[0]!)) as NqlPathExpression;
+	refuseConditionDepth(pathExpr);
 	const segments = pathExpr.segments;
 
 	/* v8 ignore start — defensive: grammar requires relation.column path (at least 2 segments) -- @preserve */

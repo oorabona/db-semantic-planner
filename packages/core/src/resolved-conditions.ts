@@ -17,6 +17,7 @@ import {
 	type ResolvedParameter,
 	type ResolvedProjection,
 	type ResolvedRange,
+	type ResolvedRelationPredicate,
 	type ResolvedRhs,
 	type ResolvedSubqueryBody,
 	type WhereIntent,
@@ -54,6 +55,7 @@ import {
 } from './dx/symbols.js';
 import { containsOriginRefs } from './path-ref-scan.js';
 import { planNestedSelect } from './planner.js';
+import { recursionForm } from './recursive-predicates.js';
 import {
 	getRelationalReadPolicy,
 	registerOuterOperandModel,
@@ -1128,6 +1130,43 @@ export function resolveConditionContext(
 			{ use: U }
 		>;
 	}
+	/** The direction of the recursive role a hop of a path reads, if it reads one. */
+	const recursiveDirection = (
+		path: ResolvedRelationPredicate['path'],
+		index: number,
+	): 'up' | 'down' | undefined => {
+		const hop = path.hops[index]!;
+		return hop.fromTable === hop.toTable
+			? path.relations[hop.segmentIndex]?.recursive?.direction
+			: undefined;
+	};
+	/** The recursive query's own name: never a source, table or alias in scope. */
+	const walkRange = (reached: ResolvedRange, scope: string): ResolvedRange => {
+		let alias = generated(reached.alias, '_walk');
+		for (
+			let suffix = 1;
+			allocator.hasReserved(alias) || mode?.classifySource?.(alias) === 'local';
+			suffix++
+		)
+			alias = generated(reached.alias, `_walk_${suffix}`);
+		const walk = allocator.allocate(reached.table, alias, scope, 'local');
+		allocator.reserve(walk.alias);
+		return walk;
+	};
+	const stepRead = (
+		reached: ResolvedRange,
+		scope: string,
+		model: ModelIR | undefined,
+	): { range: ResolvedRange; defaultFilter?: ResolvedCondition } => {
+		const range = allocator.allocate(
+			reached.table,
+			generated(reached.alias, '_step'),
+			scope,
+		);
+		allocator.reserve(range.alias);
+		const defaultFilter = resolveScanDefaultFilter(activeFilters, range, model);
+		return { range, ...(defaultFilter && { defaultFilter }) };
+	};
 	const relation = (
 		node: WhereIntent,
 		source: ResolvedRange,
@@ -1148,6 +1187,8 @@ export function resolveConditionContext(
 			throw new Error(
 				`${currentLabel()} ${node.kind}('${segments.join('.')}'): recursive relation predicates are not supported inside ${currentLabel()}.`,
 			);
+		// Taken before the inner condition resolves, so an outer role comes first.
+		const recursiveIndex = allocator.recursivePredicates.length;
 		const path = trusted
 			? {
 					ok: true as const,
@@ -1200,10 +1241,7 @@ export function resolveConditionContext(
 			return result;
 		});
 		const target = from;
-		const includes: Extract<
-			ResolvedCondition,
-			{ kind: 'relation' }
-		>['joins'][number][] = [];
+		const includes: ResolvedRelationPredicate['joins'][number][] = [];
 		const includeQualifiers = new Map<string, ResolvedRange>();
 		if ('include' in node && node.include) {
 			for (const [name, options] of Object.entries(node.include)) {
@@ -1221,6 +1259,7 @@ export function resolveConditionContext(
 				);
 				allocator.reserve(range.alias);
 				includeQualifiers.set(name, range);
+				const direction = recursiveDirection(includePath, 0);
 				includes.push({
 					path: includePath,
 					source: includeSource,
@@ -1234,6 +1273,16 @@ export function resolveConditionContext(
 						);
 						return defaultFilter ? { defaultFilter } : {};
 					})(),
+					...(direction && {
+						recursion: {
+							direction,
+							form: 'recursive-per-row' as const,
+							reason:
+								'the condition joins its rows, so a recursive query runs from each row it is joined to',
+							walk: walkRange(range, subqueryScope),
+							step: stepRead(range, subqueryScope, model),
+						},
+					}),
 				});
 			}
 		}
@@ -1261,31 +1310,77 @@ export function resolveConditionContext(
 						hops: hopRanges.map((hop) => hop.to),
 						...(typeof token === 'object' && token !== null && { token }),
 					};
-		return inFrame(relationFrame, () => ({
+		const predicate =
+			vacuous || !(nested || dotted)
+				? undefined
+				: inFrame(relationFrame, () => {
+						const outer = [enclosingScope(ranges), ...enclosing];
+						return dotted
+							? visit(dotted.node, target, innerRanges, outer, dotted.field)
+							: visit(nested!, target, innerRanges, outer);
+					});
+		const resolved: ResolvedRelationPredicate = {
 			kind: 'relation',
 			path,
 			quantifier,
 			source,
-			hops: hopRanges,
+			hops: hopRanges.map((hop, index) => {
+				const direction = recursiveDirection(path, index);
+				if (!direction || vacuous) return hop;
+				const later = hopRanges.slice(index + 1);
+				const joined = later.length === 0 && includes.length > 0;
+				const { form, reason } = recursionForm(hop, {
+					later,
+					joins: includes,
+					predicate,
+				});
+				if (form === 'one-level')
+					return { ...hop, recursion: { direction, form, reason } };
+				const walk = walkRange(hop.to, subqueryScope);
+				if (form === 'recursive-set')
+					return {
+						...hop,
+						recursion: {
+							direction,
+							form,
+							reason,
+							walk,
+							step: stepRead(hop.to, subqueryScope, model),
+						},
+					};
+				const joinBase =
+					joined &&
+					allocator.allocate(
+						hop.to.table,
+						generated(hop.to.alias, '_row'),
+						subqueryScope,
+						'local',
+					);
+				if (joinBase) allocator.reserve(joinBase.alias);
+				return {
+					...hop,
+					recursion: {
+						direction,
+						form,
+						reason,
+						walk,
+						...(joinBase && { joinBase }),
+					},
+				};
+			}),
 			target,
 			vacuous,
 			joins: includes,
-			...(!vacuous &&
-				(nested || dotted) && {
-					predicate: dotted
-						? visit(
-								dotted.node,
-								target,
-								innerRanges,
-								[enclosingScope(ranges), ...enclosing],
-								dotted.field,
-							)
-						: visit(nested!, target, innerRanges, [
-								enclosingScope(ranges),
-								...enclosing,
-							]),
-				}),
-		}));
+			...(predicate && { predicate }),
+		};
+		// A vacuous `every` is the constant true: it reads no role.
+		if (
+			!vacuous &&
+			(resolved.hops.some((hop) => hop.recursion) ||
+				resolved.joins.some((join) => join.recursion))
+		)
+			allocator.recursivePredicates.splice(recursiveIndex, 0, resolved);
+		return resolved;
 	};
 	/** HAVING's own level: not inside an aggregate FILTER or an absorbed body. */
 	const aliasActive = (ranges: readonly ResolvedRange[]): boolean =>

@@ -80,7 +80,7 @@ Common decision types:
 | Type | Description |
 |------|-------------|
 | `include-strategy` | Which SQL strategy was chosen for an `.include()` call |
-| `filter-strategy` | Relation predicates use `exists`, with no alternatives |
+| `filter-strategy` | `exists` for a relation predicate, with no alternatives; a condition on a recursive role adds one decision, `one-level`, `recursive-set` or `recursive-per-row` ([which query is written](./includes.md#which-query-is-written)) |
 | `cte-extraction` | Whether a subquery was lifted into a CTE |
 | `join-type` | INNER vs LEFT JOIN for a relation |
 
