@@ -76,6 +76,14 @@ that differs from the database. `plan` stores no plan while such a constraint is
 missing or different, and names it. `verify` reports both as errors
 (`missing_unique_constraint`, `unique_constraint_mismatch`).
 
+By default, `introspect` writes `user_name` as `userName`, and `dbCasing: 'snake_case'`
+gives `user_name` back. Some database names do not come back: `"userName"` also
+becomes `user_name`, `"Accounts"` becomes `accounts`, and `account_i_d` becomes
+`account_id`. When the new name belongs to another column of the table, or to
+another table, view or sequence of the schema, exported or not, `introspect` writes
+no file and names both. Otherwise it writes the file and warns, because a query that
+uses such a name fails. Export with `--db-casing preserve` to use these names.
+
 A file written by `introspect --db-casing preserve` keeps the database's column
 names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.
 

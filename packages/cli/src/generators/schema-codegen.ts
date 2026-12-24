@@ -58,6 +58,8 @@ export interface SchemaCodegenOptions {
 	 * @default 'preserve'
 	 */
 	readonly dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
+	/** The relations of the database schema, exported or not. */
+	readonly relationNames?: readonly string[];
 }
 
 export type SchemaCodegenDiagnosticsOptions = SchemaCodegenOptions;
@@ -954,6 +956,69 @@ function generateTableConstraintCode(
 	return `{\n${tableBlocks.join(',\n\n')}\n}`;
 }
 
+/**
+ * Refuse a name that dbCasing turns into the name of something else, and return
+ * a warning for the names that it turns into a name the database does not have.
+ */
+function dbCasingWarnings(
+	model: ModelIR,
+	options: SchemaCodegenOptions,
+	databaseName: (name: string) => string,
+): string[] {
+	const refused: string[] = [];
+	const lost: string[] = [];
+	const check = (
+		names: readonly string[],
+		describe: (name: string) => string,
+		kind: string,
+		others: ReadonlySet<string>,
+	) => {
+		const owners = new Map<string, string>();
+		// The names that dbCasing gives back own them.
+		for (const name of names)
+			if (databaseName(name) === name) owners.set(name, name);
+		for (const name of names) {
+			const becomes = databaseName(name);
+			if (becomes === name) continue;
+			const change = `${describe(name)} becomes ${JSON.stringify(becomes)}`;
+			const owner = owners.get(becomes);
+			if (owner !== undefined)
+				refused.push(`${change}, like ${kind} ${JSON.stringify(owner)}`);
+			else if (others.has(becomes))
+				refused.push(`${change}, the name of another relation of the schema`);
+			else {
+				owners.set(becomes, name);
+				lost.push(change);
+			}
+		}
+	};
+	const tables = [...model.tables.values()];
+	check(
+		tables.map(({ name }) => name),
+		(name) => `table ${JSON.stringify(name)}`,
+		'table',
+		new Set(options.relationNames),
+	);
+	for (const table of tables)
+		check(
+			table.columns.map(({ name }) => name),
+			(name) =>
+				`column ${JSON.stringify(name)} of table ${JSON.stringify(table.name)}`,
+			'column',
+			new Set(),
+		);
+	const casing = `dbCasing ${JSON.stringify(options.dbCasing)}`;
+	if (refused.length > 0)
+		throw new Error(
+			`${casing} gives two names of the database one name: ${refused.join('; ')}. Export with --db-casing preserve, or rename one of them in the database.`,
+		);
+	return lost.length === 0
+		? []
+		: [
+				`${casing} does not give back these names, and a query that uses one fails: ${lost.join('; ')}. Export with --db-casing preserve to use them, or leave a table out with --exclude.`,
+			];
+}
+
 /** A schema cannot declare a temporal key; introspection warns about each one. */
 function withoutTemporalForeignKeys(model: ModelIR): ModelIR {
 	const tables = new Map(
@@ -981,14 +1046,21 @@ export function generateSchemaFileWithDiagnostics(
 ): SchemaCodegenResult {
 	const model = withoutTemporalForeignKeys(source);
 	const naming = getNamingPluginForDbCasing(options.dbCasing ?? 'preserve');
+	const databaseName = (name: string) =>
+		naming.toDatabase(generatedName(name, options));
+	const casingWarnings = dbCasingWarnings(model, options, databaseName);
 	assertPgExportedForeignKeyNames(
 		[...model.tables.values()].map((table) =>
 			withGeneratedPrimaryKey(table, options),
 		),
 		options.schemaName ?? 'public',
-		(name) => naming.toDatabase(generatedName(name, options)),
+		databaseName,
 	);
-	const warnings = [...modelWarnings(model), ...schemaCodegenWarnings(model)];
+	const warnings = [
+		...modelWarnings(model),
+		...schemaCodegenWarnings(model),
+		...casingWarnings,
+	];
 	for (const warning of warnings) {
 		options.onWarning?.(warning);
 	}

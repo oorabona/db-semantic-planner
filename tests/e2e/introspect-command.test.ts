@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
 	comparePgDatabaseSchema,
 	compareSchemata,
+	createPgAdapter,
 	createPgPhysicalModel,
 	generateDDL,
 	generateDownSQL,
@@ -1045,6 +1046,139 @@ void dbSchema.tables.parents.child;
 			[related.map((table) => `${source}.${table}`)],
 		);
 		expect(catalog).toEqual(expectedForeignKeys);
+	});
+
+	describe('names that dbCasing does not give back (#1520)', () => {
+		async function introspectInto(
+			source: string,
+			options: readonly string[] = [],
+		) {
+			const directory = await mkdtemp(
+				join(repositoryRoot, '.dbsp-introspect-command-'),
+			);
+			directories.push(directory);
+			const output = join(directory, 'dbsp.schema.ts');
+			await writeFile(output, 'previous export');
+			const result = executeCli(directory, [
+				'introspect',
+				'--db',
+				process.env.DATABASE_URL as string,
+				'--schema-name',
+				source,
+				'--out',
+				output,
+				...options,
+			]);
+			return { result, output, written: await readFile(output, 'utf8') };
+		}
+
+		it.each([
+			{
+				title: 'two columns that take one name',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, account_i_d integer, account_id integer)`,
+				options: [],
+				names:
+					'column "account_i_d" of table "plain" becomes "account_id", like column "account_id"',
+			},
+			{
+				title: 'two columns that take a name the table does not have',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "accountId" integer, account_i_d integer)`,
+				options: [],
+				names:
+					'column "account_i_d" of table "plain" becomes "account_id", like column "accountId"',
+			},
+			{
+				title: 'two columns written with one model name',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "userName" text, user_name text)`,
+				options: [],
+				names:
+					'column "userName" of table "plain" becomes "user_name", like column "user_name"',
+			},
+			{
+				title: 'two exported tables',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE TABLE "${schema}".accounts (id integer PRIMARY KEY)`,
+				options: [],
+				names: 'table "Accounts" becomes "accounts", like table "accounts"',
+			},
+			{
+				title: 'a table left out of the export',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE TABLE "${schema}".accounts (id integer PRIMARY KEY)`,
+				options: ['--include', 'Accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a view left out of the export',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE VIEW "${schema}".accounts AS SELECT 1 AS id`,
+				options: ['--exclude', 'accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a materialized view',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE MATERIALIZED VIEW "${schema}".accounts AS SELECT 1 AS id`,
+				options: ['--exclude', 'accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+		])(
+			'refuses $title before it writes the file',
+			async ({ ddl, options, names }) => {
+				const source = await emptySchema();
+				await (await getTestPool()).query(ddl(source));
+				const { result, written } = await introspectInto(source, options);
+				expect(result.status).toBe(1);
+				expect(written).toBe('previous export');
+				expect(result.stderr.trim()).toBe(
+					`❌ dbCasing "snake_case" gives two names of the database one name: ${names}. Export with --db-casing preserve, or rename one of them in the database.`,
+				);
+				const kept = await introspectInto(source, [
+					...options,
+					'--db-casing',
+					'preserve',
+				]);
+				expect(kept.result.status).toBe(0);
+				expect(kept.written).toContain('export const dbSchema');
+				expect(kept.result.stdout).not.toContain('does not give back');
+			},
+		);
+
+		it('warns about names that become names the database does not have', async () => {
+			const source = await emptySchema();
+			const other = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE "${source}".lone (id integer PRIMARY KEY, "userName" text, line_1 text);
+				CREATE TABLE "${source}"."Accounts" (id integer PRIMARY KEY);
+				CREATE TABLE "${other}".accounts (id integer PRIMARY KEY);
+				INSERT INTO "${source}".lone VALUES (1, 'u', 'l');
+			`);
+			const { result, output } = await introspectInto(source);
+			expect(result.status).toBe(0);
+			expect(
+				result.stdout.split('\n').filter((line) => line.includes('dbCasing')),
+			).toEqual([
+				'   ⚠️  dbCasing "snake_case" does not give back these names, and a query that uses one fails: table "Accounts" becomes "accounts"; column "userName" of table "lone" becomes "user_name". Export with --db-casing preserve to use them, or leave a table out with --exclude.',
+			]);
+			const { model } = await loadSchema(output);
+			const orm = createOrm({
+				model,
+				adapter: createPgAdapter(pool, { dbCasing: 'snake_case' }),
+			}).withSchema(source);
+			expect(await orm.select('lone').columns(['id', 'line_1']).all()).toEqual([
+				{ id: 1, line_1: 'l' },
+			]);
+			await expect(
+				orm.select('lone').columns(['userName']).all(),
+			).rejects.toThrow('column lone.user_name does not exist');
+		});
 	});
 
 	it('keeps the table that a foreign key references in another schema (#1522)', async () => {

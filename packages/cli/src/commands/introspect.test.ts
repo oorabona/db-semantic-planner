@@ -71,7 +71,10 @@ describe('introspect command warnings', () => {
 		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
 		mocks.poolEnd.mockResolvedValue(undefined);
 		mocks.createDbConnection.mockResolvedValue({
-			pool: { end: mocks.poolEnd },
+			pool: {
+				end: mocks.poolEnd,
+				query: vi.fn().mockResolvedValue({ rows: [] }),
+			},
 		});
 		mocks.introspect.mockResolvedValue(makeIntrospectedModel());
 
