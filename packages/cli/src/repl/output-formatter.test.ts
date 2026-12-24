@@ -13,6 +13,23 @@ describe('formatOutput', () => {
 		);
 	});
 
+	it('aligns a table on the longest header or value of each column', () => {
+		const rows = [
+			{ identifier: 1, name: 'Al' },
+			{ identifier: 2, name: 'Alexandra' },
+		];
+		expect(
+			formatOutput(rows, ['identifier', 'name'], 'table')
+				.split('\n')
+				.map((line) => line.trimEnd()),
+		).toEqual([
+			'identifier | name',
+			'-----------+----------',
+			'1          | Al',
+			'2          | Alexandra',
+		]);
+	});
+
 	describe('json mode', () => {
 		it('should format rows as nested JSON', () => {
 			// Arrange
