@@ -1269,6 +1269,48 @@ it('reads the joined table, not the CTE of its name, from a table holding both s
 	}
 });
 
+it('aggregates the join that the alias names, and refuses the name of a table joined twice (#1924)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE symbols (id integer PRIMARY KEY, weight integer);
+			CREATE TEMP TABLE calls (
+				id integer PRIMARY KEY,
+				caller_id integer,
+				callee_id integer
+			);
+			INSERT INTO symbols VALUES (1, 10), (2, 200), (3, 3000);
+			INSERT INTO calls VALUES (1, 1, 2), (2, 1, 3);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				symbols: { id, weight: 'integer' },
+				calls: {
+					id,
+					callerId: ref('symbols', { as: 'caller', inverse: 'made' }),
+					calleeId: ref('symbols', { as: 'callee', inverse: 'received' }),
+				},
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		const sum = (field: string) =>
+			orm.select('calls').join('caller').join('callee').sum(field, 's').all();
+		const totals = [];
+		for (const field of ['caller.weight', 'callee.weight'])
+			totals.push((await sum(field)).map(({ s }) => Number(s)));
+		expect(totals).toEqual([[20], [3200]]);
+		await expect((async () => sum('symbols.weight'))()).rejects.toThrow(
+			new Error("Qualifier 'symbols' is ambiguous between 'callee', 'caller'."),
+		);
+	} finally {
+		client.release(true);
+	}
+});
+
 it('reads in every position the table joined under the name of a CTE, and the CTE by its own name (#770, #1532)', async () => {
 	const client = await (await getTestPool()).connect();
 	try {

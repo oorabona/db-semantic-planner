@@ -1479,6 +1479,8 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			as: alias,
 			on: eq('users.id', exprRef(`${alias}.id`)),
 		});
+	const tagsAs = (alias: string) => (q: Users) =>
+		q.join('tags', { as: alias, on: eq('users.id', exprRef(`${alias}.id`)) });
 	const W = ' JOIN walk AS w ON users.id = w.id';
 	const batchAsB = (q: Users) =>
 		q.join(
@@ -1520,6 +1522,16 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			answer: {
 				refused: "'walk' is ambiguous between 'v', 'w'",
 				message: "Qualifier 'walk' is ambiguous between 'v', 'w'.",
+			},
+		},
+		'the name of a table joined twice (#1924)': {
+			name: 'tags.scoreValue',
+			join: (q) => tagsAs('v')(tagsAs('w')(q)),
+			from: () =>
+				' JOIN tags AS w ON users.id = w.id JOIN tags AS v ON users.id = v.id',
+			answer: {
+				refused: "'tags' is ambiguous between 'v', 'w'",
+				message: "Qualifier 'tags' is ambiguous between 'v', 'w'.",
 			},
 		},
 		'an alias spelled like a CTE': {
