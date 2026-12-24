@@ -280,16 +280,20 @@ try {
 
 | Failure | Phase before | Phase now |
 |---|---|---|
-| a read the server refuses (`42P01`) | `afterQuery` | `execute` |
-| `exists()` the server refuses | hook not called | `execute` |
-| a duplicate key on insert (`23505`) | `beforeMutation`, without `sql` | `execute`, with `sql` |
-| planning or compiling a read | hook not called | `prepare` |
-| planning or compiling a mutation | `beforeMutation` | `prepare` |
+| a read, a set operation, an NQL read or `explain()` the server refuses (`42P01`) | `afterQuery` | `execute`, with `sql` |
+| `exists()` the server refuses, or whose answer is not a boolean | hook not called | `execute` |
+| a duplicate key (`23505`) or a foreign key refused | `beforeMutation`, without `sql` | `execute`, with `sql` |
+| planning or compiling a read | hook not called | `prepare`, without `sql` |
+| planning or compiling a mutation | `beforeMutation` | `prepare`, without `sql` |
 | adding the included relations to the rows | hook not called | `hydrate` |
 | an `afterMutation` hook that throws | `beforeMutation`, without `sql` | `afterMutation`, with `sql` |
+| a `beforeQuery`, `beforeMutation` or `afterQuery` hook that throws | its own phase | unchanged |
 
 `HookPhase` has three more members, `prepare`, `execute` and `hydrate`; an exhaustive `switch` over it no longer
-compiles until it handles them. [Which stage failed](./observability.md#which-stage-failed) has the whole table.
+compiles until it handles them. `inTransaction` is now also set for `exists()` and mutations; `stream()` keeps its own
+rules. [Which stage failed](./observability.md#which-stage-failed) has the whole table.
+
+A hook that looks for `afterQuery` or `beforeMutation` to find a database failure now looks for `execute`.
 
 **Find it:** `onError(` hooks that read `ctx.phase`, and alerting or retry code downstream of them.
 
@@ -339,11 +343,13 @@ try {
 | `employees \| where id = 9007199254740993` | parameter `9007199254740992`: Ada | parameter `'9007199254740993'`: Bob |
 | `update employees set badge = 'x' where id = 9007199254740993` | updates Ada | updates Bob |
 | `select 9007199254740993 as n` | `SELECT 9007199254740992 AS n` | `SELECT 9007199254740993 AS n` |
+| `where price = 0.1234567890123456789` | parameter `0.12345678901234568`: another row | parameter `'0.1234567890123456789'` |
 | `meta->>9007199254740993` | reads the key `9007199254740992` | reads the key `9007199254740993` |
 
 A whole number up to 9007199254740991, and a decimal that JavaScript prints with the same value, compile as before.
+A decimal with more digits than JavaScript keeps was rounded the same way.
 
-**Find it:** numbers of more than 15 significant digits written in NQL text, in filters, assignments, `select`
+**Find it:** numbers of more than 15 significant digits, whole or decimal, written in NQL text, in filters, assignments, `select`
 expressions and JSON keys.
 
 ### `listAncestors()` and `listDescendants()` follow the `parentId` you give
@@ -609,10 +615,10 @@ depend on it.
 
 | Change | Before | Now | Find it |
 |---|---|---|---|
-| `limit`, `offset`, a depth and the offset of `lag` and `lead` ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | `limit 1.9` read as `limit 1` | refused when not whole or above 9007199254740991 | those keywords followed by a decimal |
+| `limit`, `offset`, a depth and the offset of `lag` and `lead` ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | `limit 1.9` read as `limit 1` | refused when not whole or above 9007199254740991; `limit 1.0` still works | those keywords followed by a decimal |
 | A function that takes text, given a large number ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | the text of a rounded number | refused by PostgreSQL; quote it: `lower('9007199254740993')` | large numbers in function arguments |
 | A nested quantifier named by a table ([#1870](https://github.com/oorabona/db-semantic-planner/pull/1870)) | `some(teams, some(members, …))` compiled when the query's table declared `members` | refused; write the relation's name, `some(teams, some(roster, …))` | nested `some`, `none`, `every` |
-| `NqlNumberLiteral.value` ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | `number` | `string`, the text written | code that walks the NQL tree |
+| `NqlNumberLiteral.value` ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | `number` | `string`, the text written; `LiteralExpressionIntent.value` can also be `{ exactNumber: '…' }` | code that walks the NQL tree or the intents |
 
 ### `@dbsp/adapter-pgsql`
 
