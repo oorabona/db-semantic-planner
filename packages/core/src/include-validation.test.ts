@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { POSTGRESQL_CAPABILITIES } from './dialects/index.js';
 import { ref, schema } from './dx/schema.js';
-import { AmbiguousPlanError, plan } from './planner.js';
+import { plan } from './planner.js';
 
 const model = schema({
 	users: { id: { type: 'integer', primaryKey: true } },
@@ -67,7 +67,7 @@ describe('include validation regressions', () => {
 					collisionModel,
 					{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
 				),
-			'Ambiguous include relation "fooBAr" from table "comments" at "posts.comments.fooBAr". Use the exact relation name or "via" to specify one of: foo_b_ar, foo_bAr',
+			"include('posts.comments.fooBAr'): 'fooBAr' is not a relation of table 'comments'. Did you mean 'foo_b_ar' or 'foo_bAr'?",
 		);
 	});
 
@@ -78,7 +78,7 @@ describe('include validation regressions', () => {
 					{ type: 'select', from: 'users', include: [{ relation: 'fooBAr' }] },
 					model,
 				),
-			'Ambiguous include relation "fooBAr" from table "users" at "fooBAr". Use the exact relation name or "via" to specify one of: foo_b_ar, foo_bAr',
+			"include('fooBAr'): 'fooBAr' is not a relation of table 'users'. Did you mean 'foo_b_ar' or 'foo_bAr'?",
 		);
 	});
 	it('refuses unknown nested order fields before checking total order', () => {
@@ -107,7 +107,7 @@ describe('include validation regressions', () => {
 			'Include posts.comments orderBy field "missing" is not a column of target table "comments"',
 		);
 	});
-	it('names the full three-level path and preserves ambiguity details', () => {
+	it('names the full three-level path and the relations to that table', () => {
 		const error = exactError(
 			() =>
 				plan(
@@ -129,13 +129,12 @@ describe('include validation regressions', () => {
 					model,
 					{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
 				),
-			'Ambiguous relation from "comments" to "profiles" at "posts.comments.profiles". Use "via" to specify one of: author, editor',
+			"include('posts.comments.profiles'): 'profiles' is not a relation of table 'comments'. Relations to 'profiles': 'author', 'editor'.",
 		);
-		expect(error).toBeInstanceOf(AmbiguousPlanError);
 		expect(error).toMatchObject({
-			sourceTable: 'comments',
-			targetTable: 'profiles',
-			options: ['author', 'editor'],
+			table: 'comments',
+			requested: 'profiles',
+			available: ['post', 'author', 'editor'],
 		});
 	});
 });

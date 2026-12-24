@@ -83,13 +83,13 @@ for (const [name, value] of [
 	});
 	it(`to-one ${name} has no related object`, () => {
 		expect(
-			compiled('children', 'roots').hydrate([{ root_json: value }]),
-		).toEqual([{ roots: null }]);
+			compiled('children', 'root').hydrate([{ root_json: value }]),
+		).toEqual([{ root: null }]);
 	});
 }
 it.each([
 	['roots', 'children', 'children_json'],
-	['children', 'roots', 'root_json'],
+	['children', 'root', 'root_json'],
 ] as const)('malformed JSON throws for %s.%s', (from, relation, label) => {
 	expect(() => compiled(from, relation).hydrate([{ [label]: '{' }])).toThrow(
 		`Invalid JSON in json_agg payload '${relation}'.`,
@@ -97,8 +97,8 @@ it.each([
 });
 it('a to-one singleton collection becomes its related object', () => {
 	expect(
-		compiled('children', 'roots').hydrate([{ root_json: [{ id: 1 }] }]),
-	).toEqual([{ roots: { id: 1 } }]);
+		compiled('children', 'root').hydrate([{ root_json: [{ id: 1 }] }]),
+	).toEqual([{ root: { id: 1 } }]);
 });
 it('JSON text retains exact related rows', () => {
 	expect(
@@ -217,10 +217,10 @@ it('non-included child payloads and unowned scalar fields retain their values', 
 });
 it('nested to-one collections unwrap under the requested child key', () => {
 	expect(
-		compiled('roots', 'children.roots').hydrate([
-			{ children_json: [{ id: 2, roots: [{ id: 1 }] }] },
+		compiled('roots', 'children.root').hydrate([
+			{ children_json: [{ id: 2, root: [{ id: 1 }] }] },
 		]),
-	).toEqual([{ children: [{ id: 2, roots: { id: 1 } }] }]);
+	).toEqual([{ children: [{ id: 2, root: { id: 1 } }] }]);
 });
 it('scalar payloads retain their values', () => {
 	expect(compiled('roots', 'children').hydrate([{ children_json: 7 }])).toEqual(

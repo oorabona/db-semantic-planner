@@ -448,7 +448,6 @@ export function wrapTablesProxyWithDDL(
  */
 export function createOrmInstance<DB = Record<string, unknown>>(
 	model: ModelIR,
-	strictMode: boolean,
 	relationHints: RelationHints,
 	adapter?: Adapter<DB>,
 	schemaName?: string,
@@ -526,7 +525,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 	// Context bag for QueryBuilderImpl — eliminates the 12-param positional constructor
 	const queryCtx: QueryBuilderContext = {
 		model,
-		strictMode,
 		...(adapter !== undefined ? { adapter: adapter as Adapter<unknown> } : {}),
 		...(schemaName !== undefined ? { schemaName } : {}),
 		...(dialectCapabilities !== undefined ? { dialectCapabilities } : {}),
@@ -552,7 +550,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		withoutDefaultFilters(): OrmInstanceInternal<DB> {
 			return createOrmInstance(
 				model,
-				strictMode,
 				relationHints,
 				adapter,
 				schemaName,
@@ -568,7 +565,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				compilation,
 			);
 		},
-		strictMode,
 		// Reflect the REAL transaction state of the backing adapter so callers can
 		// enforce a top-level precondition. This is authoritative even when the ORM
 		// was handed an adapter ALREADY inside a caller-owned transaction (e.g. a
@@ -649,7 +645,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			const scopedAdapter = adapter?.withSchema(schemaName);
 			return createOrmInstance(
 				model,
-				strictMode,
 				relationHints,
 				scopedAdapter as Adapter<DB> | undefined,
 				schemaName,
@@ -1002,7 +997,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 					// Create a transaction-scoped ORM instance with inTransaction=true
 					const txOrm = createOrmInstance<DB>(
 						model,
-						strictMode,
 						relationHints,
 						txAdapter as Adapter<DB>,
 						schemaName,
@@ -1051,7 +1045,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				return adapter.withPinnedConnection(async (pinnedAdapter) => {
 					const pinnedOrm = createOrmInstance<DB>(
 						model,
-						strictMode,
 						relationHints,
 						pinnedAdapter as Adapter<DB>,
 						schemaName,

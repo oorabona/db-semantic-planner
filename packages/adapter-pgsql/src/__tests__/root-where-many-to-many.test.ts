@@ -6,10 +6,13 @@ import {
 	exists,
 	fn,
 	literal,
+	manyToMany,
 	not,
 	notExists,
 	or,
+	ref,
 	schema,
+	some,
 } from '@dbsp/core';
 import type { ModelIR, RelationIR, WhereIntent } from '@dbsp/types';
 import { NotYetSupportedError } from '@dbsp/types';
@@ -146,4 +149,78 @@ it('types the many-to-many refusal in HAVING, CASE WHEN, FILTER and mutation WHE
 	expect(() =>
 		orm.update('posts').set({ id: 2 }).where(exists('tags')).dump(),
 	).toThrowError(refusal('WHERE'));
+});
+
+const id = { type: 'integer', primaryKey: true } as const;
+const homonym = schema(
+	{
+		users: { id },
+		posts: { id, userId: ref('users', { as: 'user', inverse: 'posts' }) },
+		comments: { id, postId: ref('posts', { as: 'post', inverse: 'comments' }) },
+		tags: { id, postId: ref('posts', { as: 'post', inverse: 'tags' }) },
+		labels: { id },
+		commentLabels: {
+			commentId: ref('comments', { as: 'comment', inverse: 'links' }),
+			labelId: ref('labels', { as: 'label', inverse: 'links' }),
+		},
+	},
+	undefined,
+	{
+		relations: {
+			comments: {
+				tags: manyToMany('labels', {
+					through: 'commentLabels',
+					sourceForeignKey: ['commentId'],
+					targetForeignKey: ['labelId'],
+					inverse: 'comments',
+				}),
+			},
+		},
+	},
+);
+
+it('reads the relation core resolved when another table declares its name many-to-many', () => {
+	const db = createOrm({
+		schema: homonym,
+		adapter: createPgCompileOnlyAdapter(),
+	});
+	// biome-ignore lint/suspicious/noExplicitAny: inverse relations are not typed on the table ref
+	const users = db.tables.users as any;
+	// The innermost relation is the tags of the enclosing post, not of the comment.
+	// biome-ignore lint/suspicious/noExplicitAny: see above
+	const condition = some(users.posts, (p: any) =>
+		// biome-ignore lint/suspicious/noExplicitAny: see above
+		some(p.comments, () => some(p.tags, (t: any) => eq(t.id, 1))),
+	);
+	const { sql, params } = db
+		.select('users')
+		.columns(['id'])
+		.groupBy(['id'])
+		.having(condition)
+		.dump();
+	expect(sql).toBe(
+		'SELECT users.id FROM users GROUP BY users.id HAVING EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."userId" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1."postId" AND EXISTS (SELECT 1 FROM tags AS tags_exists_2 WHERE posts_exists_0.id = tags_exists_2."postId" AND tags_exists_2.id = $1)))',
+	);
+	expect(params).toEqual([1]);
+});
+
+it('still refuses a many-to-many relation in the same HAVING position', () => {
+	const db = createOrm({
+		schema: homonym,
+		adapter: createPgCompileOnlyAdapter(),
+	});
+	expect(() =>
+		db
+			.select('users')
+			.columns(['id'])
+			.groupBy(['id'])
+			.having(exists('posts.comments.tags'))
+			.dump(),
+	).toThrow(
+		new NotYetSupportedError(
+			"many-to-many traversal exists('posts.comments.tags')",
+			'HAVING condition',
+			787,
+		),
+	);
 });

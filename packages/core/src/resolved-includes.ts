@@ -19,6 +19,7 @@ import {
 import {
 	belongsToManyTraversalRefusal,
 	FIELD_REF_INTENT_IDENTITY,
+	findDeclaredRelation,
 	getTrustedNqlRelationFilterFields,
 	inheritValueMarks,
 	isFieldRef,
@@ -27,7 +28,6 @@ import {
 	OUTER_REF_BRAND,
 	resolveDeclaredRelationKeys,
 	resolveDeclaredRelationPath,
-	resolveIncludeRelationName,
 } from '@dbsp/types/internal';
 import { singularize } from './conventions.js';
 import {
@@ -38,6 +38,7 @@ import {
 	refuseTypedFunctionObjects,
 	refuseTypedFunctionOriginRef,
 } from './dx/coerce.js';
+import { InvalidOperationError, unknownRelationError } from './dx/errors.js';
 import { relationJoinHops } from './dx/relation-join-path.js';
 import { RAW_SUBQUERY_WHERE } from './dx/symbols.js';
 import { isBoundPayload } from './intent-payload.js';
@@ -493,22 +494,16 @@ export function resolveReportIncludes(
 				`join('${relationPath}'): relation-mode join requires a model for FK resolution.`,
 			);
 		const { segments, aliases } = relationJoinHops(relationPath, alias);
-		const notFound = (segmentIndex: number, table: string): Error => {
-			const available = model
-				.getRelationsFrom(table)
-				.map((r) => r.name)
-				.join(', ');
-			return new Error(
-				segmentIndex === 0
-					? `join('${relationPath}'): relation not found on table '${table}'. Available: ${available}`
-					: `join('${relationPath}'): relation '${segments[segmentIndex]}' not found on table '${table}'. Available: ${available}`,
+		const notFound = (segmentIndex: number, table: string): Error =>
+			unknownRelationError(
+				model,
+				table,
+				segments[segmentIndex]!,
+				`join('${relationPath}')`,
 			);
-		};
 		let table = intent.from;
 		for (const [segmentIndex, segment] of segments.entries()) {
-			const relation = model
-				.getRelationsFrom(table)
-				.find((r) => r.name === segment);
+			const relation = findDeclaredRelation(model, table, segment);
 			if (!relation) throw notFound(segmentIndex, table);
 			if (relation.type === 'belongsToMany')
 				throw belongsToManyTraversalRefusal(
@@ -623,7 +618,10 @@ export function resolveReportIncludes(
 	);
 	/** The source of each joined include range, and the relations joined from it. */
 	const includeSources = new Map<string, ResolvedRange>();
-	const joinedRelations = new Map<ResolvedRange, Map<string, ResolvedRange>>();
+	const joinedRelations = new Map<
+		ResolvedRange,
+		Map<string, { range: ResolvedRange; path: string }[]>
+	>();
 	const predicates = new Map<
 		string,
 		{
@@ -649,13 +647,7 @@ export function resolveReportIncludes(
 			const context = decision?.context;
 			const name = context?.relation ?? include.via ?? include.relation;
 			const relation =
-				model &&
-				(model.getRelation(`${sourceRange.table}.${name}`) ??
-					resolveIncludeRelationName(
-						model,
-						sourceRange.table,
-						include.via ?? include.relation,
-					));
+				model && findDeclaredRelation(model, sourceRange.table, name);
 			const targetTable = relation?.target ?? context?.target;
 			if (!targetTable)
 				throw new Error(`Include ${intentPath} has no resolved target`);
@@ -838,9 +830,14 @@ export function resolveReportIncludes(
 			if (strategy === 'join') {
 				includeSources.set(targetRange.id, sourceRange);
 				const joined =
-					joinedRelations.get(sourceRange) ?? new Map<string, ResolvedRange>();
+					joinedRelations.get(sourceRange) ??
+					new Map<string, { range: ResolvedRange; path: string }[]>();
 				joinedRelations.set(sourceRange, joined);
-				if (!joined.has(name)) joined.set(name, targetRange);
+				const targets = joined.get(name) ?? [];
+				joined.set(name, targets);
+				// The same path written twice reads one range.
+				if (!targets.some(({ range }) => range.id === targetRange.id))
+					targets.push({ range: targetRange, path: relationPath });
 			}
 			if (include.where)
 				predicates.set(intentPath, {
@@ -934,25 +931,55 @@ export function resolveReportIncludes(
 	const aliasState = {
 		count: joins.length + new Set(includeRanges.map((range) => range.id)).size,
 	};
+	const joinReads = (
+		{ path }: ResolvedJoin,
+		table: string,
+		relation: string,
+	): boolean =>
+		path?.logicalSegments.at(-1) === relation &&
+		path.relations.at(-1)?.source === table;
+	/** Whether `.join()` also reads `relation` from `table`: its own rule, not this one. */
+	const joinsRelation = (table: string, relation: string): boolean =>
+		joins.some((join) => joinReads(join, table, relation));
+	/** The root and a join written on a table have no relation: they keep their rule. */
+	const readByPath = (
+		range: ResolvedRange,
+		qualifier: string,
+		fromTable: string,
+	): boolean => {
+		const source = includeSources.get(range.id);
+		if (source)
+			return (
+				source.table === fromTable &&
+				joinedRelations
+					.get(source)
+					?.get(qualifier)
+					?.some((target) => target.range.id === range.id) === true
+			);
+		const join = joins.find((j) => j.range.id === range.id);
+		return !join?.path || joinReads(join, fromTable, qualifier);
+	};
 	/**
-	 * The join include that a qualifier declares for a predicate of `node`, when
-	 * it matches the alias of an include: aliases are generated, so that include
-	 * may only share the name. Text names the include itself by its key, then the
-	 * relations joined from its source, then from each enclosing source. A typed
-	 * path names the relation joined from the table it starts at: the outermost
-	 * range of that table from the root to this include, else the first one in
-	 * another branch. An authored alias (the root, a manual join) keeps its range.
+	 * The join include that a qualifier declares for a predicate of `node`.
+	 * Aliases are generated, so the include whose alias matches may only share the
+	 * name. Text names the include itself by its key; when an include has that
+	 * alias, it then names the relations joined from its source, then from each
+	 * enclosing source. A typed path names, under any alias, the relation joined
+	 * from the table it starts at: the outermost range of that table from the root
+	 * to this include, else the only one in another branch; several are refused.
+	 * An authored alias (the root, a manual join) keeps its range.
 	 */
 	const declaredInclude =
 		(node: ResolvedIncludeNode) =>
 		(
 			qualifier: string,
-			matched: ResolvedRange,
+			matched: ResolvedRange | undefined,
 			fromTable: string | undefined,
 		): ResolvedRange | undefined => {
-			if (!includeSources.has(matched.id)) return undefined;
+			if (matched && !includeSources.has(matched.id)) return undefined;
 			const typed = fromTable !== undefined;
 			if (!typed && qualifier === node.publicKey) return node.targetRange;
+			if (!typed && !matched) return undefined;
 			let outermost: ResolvedRange | undefined;
 			for (
 				let source: ResolvedRange | undefined = typed
@@ -961,15 +988,20 @@ export function resolveReportIncludes(
 				source;
 				source = includeSources.get(source.id)
 			) {
-				const target = joinedRelations.get(source)?.get(qualifier);
+				const target = joinedRelations.get(source)?.get(qualifier)?.[0]?.range;
 				if (target && !typed) return target;
 				if (target && source.table === fromTable) outermost = target;
 			}
 			if (outermost || !typed) return outermost;
-			for (const [source, targets] of joinedRelations)
-				if (source.table === fromTable && targets.has(qualifier))
-					return targets.get(qualifier);
-			return undefined;
+			const elsewhere = [...joinedRelations].flatMap(([source, targets]) =>
+				source.table === fromTable ? (targets.get(qualifier) ?? []) : [],
+			);
+			if (elsewhere.length > 1 && !joinsRelation(fromTable, qualifier))
+				throw new InvalidOperationError(
+					'include where',
+					`the path from '${escapeDiagnosticText(fromTable)}' to '${escapeDiagnosticText(qualifier)}' matches several includes: ${elsewhere.map(({ path }) => `'${escapeDiagnosticText(path)}'`).join(', ')}. None is on the path of the filtered include '${escapeDiagnosticText(node.relationPath)}'.`,
+				);
+			return elsewhere[0]?.range;
 		};
 	const resolvePredicates = (
 		nodes: readonly ResolvedIncludeNode[],
@@ -1027,6 +1059,7 @@ export function resolveReportIncludes(
 							{
 								include: true,
 								declaredInclude: declaredInclude(node),
+								readByPath,
 								defaultFilters: options.defaultFilters,
 								outerQualifiers: predicate.qualifiers,
 								aliasState,

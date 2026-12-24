@@ -1352,7 +1352,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				if (key === 'posts.author') {
 					return ['posts.title', { ...relation, name: 'title' }];
 				}
-				if (key === 'authors.author_posts') {
+				if (key === 'authors.posts') {
 					return ['authors.title_posts', { ...relation, name: 'title_posts' }];
 				}
 				return [key, relation];

@@ -9,8 +9,6 @@
  * - determineJoinType: forceJoinType, joinDefault hint, required vs optional,
  *   optional+filter
  * - extractCTEs: threshold, json_agg skip, CTE already exists skip
- * - disambiguateRelation: ancestors/descendants virtual, via hint, disambiguate
- *   option, missing via hint → AmbiguousPlanError
  * - determineIncludeStrategy: UnsupportedStrategyError for lateral/json_agg/cte
  * - plan: enableCTEs=false, batchValuesSource skip root validation,
  *   ambiguousDecision in metadata
@@ -25,7 +23,7 @@ import {
 } from '../../dialects/index.js';
 import type { QueryIntent } from '../../index.js';
 import { ModelIRImpl } from '../../model-impl.js';
-import { AmbiguousPlanError, plan } from '../../planner.js';
+import { plan } from '../../planner.js';
 import { ref, schema } from '../schema.js';
 
 /**
@@ -290,7 +288,7 @@ describe('planner: processInclude unknown relation', () => {
 			include: [{ relation: 'nonExistentRelation' }],
 		};
 		expect(() => plan(intent, simpleSchema)).toThrow(
-			'Invalid include: Unknown relation "nonExistentRelation" from table "users" at "nonExistentRelation"',
+			"include('nonExistentRelation'): 'nonExistentRelation' is not a relation of table 'users'.",
 		);
 	});
 
@@ -301,7 +299,7 @@ describe('planner: processInclude unknown relation', () => {
 			include: [{ relation: 'ghosts' }],
 		};
 		expect(() => plan(intent, simpleSchema)).toThrow(
-			'Invalid include: Unknown relation "ghosts" from table "users" at "ghosts"',
+			"include('ghosts'): 'ghosts' is not a relation of table 'users'.",
 		);
 	});
 });
@@ -320,10 +318,7 @@ describe('planner: processInclude via hint', () => {
 		const report = plan(intent, ambiguousSchema, {
 			dialectCapabilities: SQLITE_CAPABILITIES,
 		});
-		const ambiguous = report.warnings.find(
-			(w) => w.code === 'AMBIGUOUS_RELATION',
-		);
-		expect(ambiguous).toBeUndefined();
+		expect(report.warnings).toEqual([]);
 		const includeDecision = report.decisions.find(
 			(d) =>
 				d.type === 'include-strategy' && d.context.intentPath === 'include[0]',
@@ -333,62 +328,11 @@ describe('planner: processInclude via hint', () => {
 });
 
 // ============================================================================
-// AmbiguousPlanError
-// ============================================================================
-
-describe('planner: AmbiguousPlanError', () => {
-	it('throws AmbiguousPlanError for ambiguous relation without via or disambiguate', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'tasks',
-			include: [{ relation: 'users' }],
-		};
-		expect(() => plan(intent, ambiguousSchema)).toThrow(AmbiguousPlanError);
-	});
-
-	it('AmbiguousPlanError.sourceTable, .targetTable, .options are set', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'tasks',
-			include: [{ relation: 'users' }],
-		};
-		try {
-			plan(intent, ambiguousSchema);
-			expect.fail('Should have thrown');
-		} catch (err) {
-			expect(err).toBeInstanceOf(AmbiguousPlanError);
-			const e = err as AmbiguousPlanError;
-			expect(e.sourceTable).toBe('tasks');
-			expect(e.targetTable).toBe('users');
-			expect(e.options.length).toBeGreaterThan(0);
-		}
-	});
-
-	it('disambiguate option resolves without throwing', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'tasks',
-			include: [{ relation: 'users' }],
-		};
-		const report = plan(intent, ambiguousSchema, {
-			disambiguate: { 'tasks.users': 'createdBy' },
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
-		expect(
-			report.warnings.find((w) => w.code === 'AMBIGUOUS_RELATION'),
-		).toBeUndefined();
-		expect(
-			report.decisions.find((d) => d.type === 'include-strategy'),
-		).toBeDefined();
-	});
-});
-
-// ============================================================================
 // Virtual ancestors/descendants
 // ============================================================================
 
 describe('planner: virtual ancestors/descendants relations', () => {
-	it('resolves "ancestors" on self-referential table without AMBIGUOUS_RELATION warning', () => {
+	it('resolves "ancestors" on self-referential table without a warning', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'categories',
@@ -397,15 +341,13 @@ describe('planner: virtual ancestors/descendants relations', () => {
 		const report = plan(intent, selfRefSchema, {
 			dialectCapabilities: POSTGRESQL_CAPABILITIES,
 		});
-		expect(
-			report.warnings.find((w) => w.code === 'AMBIGUOUS_RELATION'),
-		).toBeUndefined();
+		expect(report.warnings).toEqual([]);
 		expect(
 			report.decisions.find((d) => d.type === 'include-strategy'),
 		).toBeDefined();
 	});
 
-	it('resolves "descendants" on self-referential table without AMBIGUOUS_RELATION warning', () => {
+	it('resolves "descendants" on self-referential table without a warning', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'categories',
@@ -414,9 +356,7 @@ describe('planner: virtual ancestors/descendants relations', () => {
 		const report = plan(intent, selfRefSchema, {
 			dialectCapabilities: POSTGRESQL_CAPABILITIES,
 		});
-		expect(
-			report.warnings.find((w) => w.code === 'AMBIGUOUS_RELATION'),
-		).toBeUndefined();
+		expect(report.warnings).toEqual([]);
 		expect(
 			report.decisions.find((d) => d.type === 'include-strategy'),
 		).toBeDefined();
@@ -429,7 +369,7 @@ describe('planner: virtual ancestors/descendants relations', () => {
 			include: [{ relation: 'ancestors' }],
 		};
 		expect(() => plan(intent, simpleSchema)).toThrow(
-			'Invalid include: Unknown relation "ancestors" from table "users" at "ancestors"',
+			"include('ancestors'): 'ancestors' is not a relation of table 'users'.",
 		);
 	});
 });
