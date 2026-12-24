@@ -2340,6 +2340,81 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		},
 	);
 
+	describe('a stored plan replayed after another one (#556)', () => {
+		async function apply(schema: string, index: string, yes: boolean) {
+			const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`
+				import { schema } from '@dbsp/core';
+				export default schema(
+					{ employees: { id: { type: 'integer', primaryKey: true }, area: 'text', code: 'text' } },
+					${index === '' ? '{}' : `{ employees: { indexes: [{ name: 'employees_lookup', columns: ['${index}'] }] } }`},
+				);
+			`,
+			);
+			const pool = await getTestPool();
+			return runNoArgumentApply(
+				{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes },
+				async () => yes,
+				(runId, options) => runApply(runId, options, pool),
+			);
+		}
+
+		it('completes a stored plan whose creation another plan made the same way', async () => {
+			const { schema } = await fixture();
+			const pool = await getTestPool();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			expect(planA.outcome).toBe('confirmation-required');
+			expect((await apply(schema, 'area', true)).outcome).toBe('completed');
+			await expect(
+				runApply(
+					planA.runId!,
+					{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+					pool,
+				),
+			).resolves.toMatchObject({ outcome: 'completed' });
+		});
+
+		it('does not report a creation that another plan made at its address', async () => {
+			const { schema } = await fixture();
+			const pool = await getTestPool();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			expect(planA.outcome).toBe('confirmation-required');
+			expect((await apply(schema, 'code', true)).outcome).toBe('completed');
+
+			const replayed = await runApply(
+				planA.runId!,
+				{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+				pool,
+			);
+			expect(replayed).toMatchObject({
+				outcome: 'execution-failed',
+				result: {
+					outcome: 'execution-failed',
+					detail: expect.stringMatching(
+						/^creation claim \S+ refuses occupied live address employees_lookup$/,
+					),
+				},
+			});
+			expect(
+				(
+					await pool.query(
+						`SELECT pg_get_indexdef(to_regclass($1)) AS definition`,
+						[`${quote(schema)}.employees_lookup`],
+					)
+				).rows,
+			).toEqual([
+				{
+					definition: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (code)`,
+				},
+			]);
+		});
+	});
+
 	describe('ledger writes for a run that is gone', () => {
 		const replacement = { targetContextDigest: 'replacement-context' };
 

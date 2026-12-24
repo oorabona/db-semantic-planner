@@ -35,7 +35,9 @@ import {
 } from '../ddl/generated-postcondition-reader.js';
 import {
 	type GeneratedPostconditionSession,
+	isStructuralMismatchFailure,
 	withGeneratedPostconditionSession,
+	withPinnedGeneratedPostconditionSession,
 } from '../ddl/generated-postcondition-verifier.js';
 import {
 	comparePgDeclaredAdoptionSchema,
@@ -363,12 +365,18 @@ async function managed(
  * A generator document is re-evaluated against live state on every delivery.
  * Once a creation claim has already reached its managed terminal state, its
  * address being present is evidence of that earlier delivery, not permission to
- * send its fixed bundle again. An unmanaged occupant still follows the normal
- * vacancy refusal path.
+ * send its fixed bundle again. The live object must also be the one this step
+ * creates: another plan can have created a different object at the same
+ * address. An unmanaged or different occupant follows the normal vacancy
+ * refusal path.
  */
 async function alreadyAppliedCreation(
 	executor: LedgerQueryable,
 	address: LedgerAddress,
+	step: NormalizedManagedStep,
+	prove: <T>(
+		work: (session: GeneratedPostconditionSession) => Promise<T>,
+	) => Promise<T>,
 ): Promise<boolean> {
 	const live = await readPgCatalogueIdentity(executor, address);
 	if (!live?.catalogueIdentity) return false;
@@ -379,12 +387,22 @@ async function alreadyAppliedCreation(
 	);
 	const projection = projectLedgerChain(chain);
 	const recorded = chain.terminalMember?.catalogueIdentity;
-	return (
-		projection.kind === 'projected-ledger-chain' &&
-		projection.stableState === 'managed' &&
-		recorded !== undefined &&
-		isDeepStrictEqual(recorded, live.catalogueIdentity)
-	);
+	if (
+		projection.kind !== 'projected-ledger-chain' ||
+		projection.stableState !== 'managed' ||
+		recorded === undefined ||
+		!isDeepStrictEqual(recorded, live.catalogueIdentity)
+	)
+		return false;
+	try {
+		await prove((session) =>
+			readGeneratedPostcondition(session, step, address),
+		);
+		return true;
+	} catch (error) {
+		if (isStructuralMismatchFailure(error)) return false;
+		throw error;
+	}
 }
 
 function observed(address: LedgerAddress): LedgerPayload {
@@ -720,7 +738,9 @@ export async function executeGeneratorPlan(input: {
 						);
 					if (
 						step.requiresVacancy &&
-						(await alreadyAppliedCreation(session, address))
+						(await alreadyAppliedCreation(session, address, step, (work) =>
+							withPinnedGeneratedPostconditionSession(session, work),
+						))
 					)
 						continue;
 					const { request } = buildCreationOutcome(
@@ -1504,7 +1524,11 @@ export async function executeGeneratorPlan(input: {
 			if (
 				step.classification === 'non-destructive' &&
 				step.requiresVacancy &&
-				(await alreadyAppliedCreation(input.pool, address))
+				(await alreadyAppliedCreation(input.pool, address, step, (work) =>
+					withPgOutcomeSession(input.pool, (session) =>
+						withPinnedGeneratedPostconditionSession(session, work),
+					),
+				))
 			) {
 				completedStepKeys.push(step.stepKey);
 				continue;

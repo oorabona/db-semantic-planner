@@ -1169,7 +1169,8 @@ function structuralMismatchField(
 	);
 }
 
-function isStructuralMismatchFailure(error: unknown): boolean {
+/** Whether a postcondition failed because the catalogue holds another structure. */
+export function isStructuralMismatchFailure(error: unknown): boolean {
 	return (
 		error !== null &&
 		(typeof error === 'object' || typeof error === 'function') &&
