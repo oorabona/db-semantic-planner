@@ -296,6 +296,7 @@ describe('bigint js column metadata provenance', () => {
 				type: 'update',
 				table: 'events',
 				set: { sequence: 2n },
+				allowAll: true,
 				returning: ['*'],
 			},
 			{ model: testSchema.model },
