@@ -94,8 +94,9 @@ Aggregate methods available on `SubqueryBuilder`:
 Each aggregate field is a column name or a `ColumnRef` (`subquery('posts').max(orm.tables.posts.score)`); an
 expression there is refused as not yet supported (#1072), and `count(null)` is refused.
 
-An aggregate needs no `.select()`. After one, it takes the selected column, as in `.select('price').max('price')`;
-another column, as in `.select('id').max('price')`, is refused. `.count()` without a field counts the rows, whatever they select.
+An aggregate needs no `.select()`. After a `.select()` of one column, it takes that column under the same name, as in
+`.select('price').max('price')`; another name, as in `.select('id').max('price')`, or a computed selection is refused.
+`.select('*')` leaves the choice to the aggregate, and `.count()` or `.count('*')` counts the rows, whatever they select.
 
 `.select(x)` takes a column name or a `ColumnRef` of the subquery's table as a field, and any other leaf as an
 expression column: `subquery('posts').select(fn('lower', exprRef('title')))` gives `(SELECT lower(title) FROM

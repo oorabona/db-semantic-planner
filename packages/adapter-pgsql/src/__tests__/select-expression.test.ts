@@ -15,6 +15,7 @@ import {
 	boolFn,
 	caseWhen,
 	cast,
+	col,
 	createOrm,
 	distinct,
 	ExpressionRef,
@@ -1567,6 +1568,34 @@ describe('subquery fields and selectExpression leaves (ADR 0011 delivery 6)', ()
 			'SELECT users.id FROM users WHERE users.id = (SELECT max(posts.user_id) FROM posts)',
 			[],
 		]);
+	});
+
+	it('aggregates a selected ColumnRef, and refuses the same name of another table (#1475)', () => {
+		expect(
+			out(column(subquery('posts').select(posts.score).max(posts.score), 'n')),
+		).toEqual([
+			'SELECT users.id, (SELECT max(posts.score) FROM posts) AS n FROM users',
+			[],
+		]);
+		for (const selected of [col('score', 'points'), star()])
+			expect(
+				out(column(subquery('posts').select(selected).max('score'), 'n')),
+			).toEqual([
+				'SELECT users.id, (SELECT max(posts.score) FROM posts) AS n FROM users',
+				[],
+			]);
+		expect(() =>
+			subquery('posts').select(col('id', 'score')).max('score'),
+		).toThrowError(
+			new Error(
+				"subquery('posts') selects 'id' and aggregates 'score': an aggregate replaces the selection. Write .max('score') without .select().",
+			),
+		);
+		expect(() => subquery('posts').select('id').count(users.id)).toThrowError(
+			new Error(
+				"subquery('posts') selects 'id' and aggregates 'users.id': an aggregate replaces the selection. Write .count('users.id') without .select().",
+			),
+		);
 	});
 
 	it('AC14 selectExpression leaves: constants, subqueries and expressions; columns are refused', () => {

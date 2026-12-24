@@ -124,11 +124,7 @@ export class SubqueryBuilder {
 	 */
 	private aggregate(fn: AggregateFn, input: unknown): SubqueryExpression {
 		const field = coerceColumnName(input, fn, 'aggregate field', this._from);
-		const selected =
-			this._select ??
-			(this._selectExpression?.kind === 'ref'
-				? this._selectExpression.column
-				: undefined);
+		const selected = this._select ?? this.selectedColumn();
 		const replaced =
 			(selected !== undefined || this._selectExpression !== undefined) &&
 			selected !== '*' &&
@@ -143,6 +139,15 @@ export class SubqueryBuilder {
 		const clone = this.clone();
 		clone._aggregate = { fn, field };
 		return clone.build();
+	}
+
+	/** The column an expression selection names; undefined when it computes one. */
+	private selectedColumn(): string | undefined {
+		const expression = this._selectExpression;
+		if (expression?.kind === 'star') return '*';
+		return expression?.kind === 'ref' || expression?.kind === 'columnAlias'
+			? expression.column
+			: undefined;
 	}
 
 	/** A column of this table, without the table's name in front. */

@@ -675,6 +675,25 @@ describe('edge cases', () => {
 			() => subquery('scores').select(exprRef('users.score')).max('score'),
 			"'users.score'",
 		],
+		[
+			'max',
+			() => subquery('scores').select(exprRef('id')).max('score'),
+			"'id'",
+		],
+		[
+			'max',
+			() =>
+				subquery('scores')
+					.select('id')
+					.where({
+						kind: 'comparison',
+						field: 'userId',
+						operator: 'eq',
+						value: outerRef('id'),
+					})
+					.max('score'),
+			"'id'",
+		],
 	])(
 		'refuses %s of a column other than the selected one (#1475)',
 		(name, build, selected) => {
@@ -697,17 +716,58 @@ describe('edge cases', () => {
 			() => subquery('scores').select(exprRef('score')).max('score'),
 		],
 		['a star', () => subquery('scores').select('*').max('score')],
-	])('aggregates a column selected by %s (#1475)', (_name, build) => {
+		[
+			'its name, and aggregated by its qualified name',
+			() => subquery('scores').select('score').max('scores.score'),
+			'scores.score',
+		],
+	])(
+		'aggregates a column selected by %s (#1475)',
+		(_name, build, field = 'score') => {
+			expect(build().intent.select).toEqual({
+				type: 'aggregate',
+				aggregates: [{ function: 'max', field }],
+			});
+		},
+	);
+
+	it.each([
+		[
+			'count() after a column',
+			() => subquery('scores').select('id').count(),
+			'*',
+		],
+		[
+			"count('*') after a column",
+			() => subquery('scores').select('id').count('*'),
+			'*',
+		],
+		[
+			'count() after an expression',
+			() =>
+				subquery('scores')
+					.select(fn('abs', exprRef('score')))
+					.count(),
+			'*',
+		],
+		[
+			'count of the selected column',
+			() => subquery('scores').select('id').count('id'),
+			'id',
+		],
+	])('accepts %s (#1475)', (_name, build, field) => {
 		expect(build().intent.select).toEqual({
 			type: 'aggregate',
-			aggregates: [{ function: 'max', field: 'score' }],
+			aggregates: [{ function: 'count', field }],
 		});
 	});
 
-	it('counts the rows of a subquery that selects a column (#1475)', () => {
-		expect(subquery('scores').select('id').count().intent.select).toEqual({
-			type: 'aggregate',
-			aggregates: [{ function: 'count', field: '*' }],
+	it('keeps the selection of a builder that an aggregate was read from', () => {
+		const base = subquery('sales').select('amount');
+		base.sum('amount');
+		expect(base.build().intent.select).toEqual({
+			type: 'fields',
+			fields: ['amount'],
 		});
 	});
 });
