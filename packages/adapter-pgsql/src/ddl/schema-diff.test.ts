@@ -4800,6 +4800,68 @@ describe('Extensions', () => {
 		expect(kinds).toContain('drop_extension'); // hstore to drop
 	});
 
+	it.each([
+		['public.int4', 'int4', []],
+		['public.serial4', 'int4', ['alter_column_type']],
+		['public.integer', 'int4', ['alter_column_type']],
+		['public."uuid"[]', 'uuid[]', []],
+		['public."nchar"', '"nchar"', []],
+		['nchar', '"nchar"', ['alter_column_type']],
+		['uuid', 'uuid', ['alter_column_type']],
+		['public."Status"', '"Status"', []],
+		['public.status', '"Status"', ['alter_column_type']],
+		['public.vector(3)', 'vector(4)', ['alter_column_type']],
+		['public.amount( 3 , 2 )', 'amount(3,2)', []],
+	] as const)(
+		'compares %s with the type %s of public by its name',
+		(declared, live, kinds) => {
+			const model = (column: Partial<ColumnIR>) =>
+				makeModel([
+					makeTable({
+						name: 'users',
+						columns: [makeCol({ name: 'value', type: 'string', ...column })],
+					}),
+				]);
+
+			expect(
+				compareSchemata(
+					model({ originalDbType: declared }),
+					model({
+						originalDbType: live,
+						originalDbTypeSchema: 'public',
+						originalDbTypeSchemaScope: 'target',
+					}),
+				).changes.map(({ kind }) => kind),
+			).toEqual(kinds);
+		},
+	);
+
+	it.each([
+		['absent', {}],
+		['empty', { extensions: [] }],
+	])('follows ignoreUnmanagedExtensions when the list is %s', (_, declared) => {
+		const desired = Object.assign(makeModel([]), declared);
+		const live = Object.assign(makeModel([]), {
+			extensions: [{ name: 'hstore', schema: 'tenant' }],
+		});
+		expect(
+			compareSchemata(desired, live, { ignoreUnmanagedExtensions: true })
+				.changes,
+		).toEqual([]);
+		expect(
+			compareSchemata(desired, live, { ignoreUnmanagedExtensions: false })
+				.changes,
+		).toEqual([
+			{
+				kind: 'drop_extension',
+				table: '',
+				destructive: true,
+				details: 'Drop extension "hstore"',
+				meta: { extension: 'hstore', schema: 'tenant' },
+			},
+		]);
+	});
+
 	it('reports one difference without SQL for an extension in another schema', () => {
 		const withSchema = (schema: string) =>
 			new ModelIRImpl(new Map(), new Map(), undefined, [

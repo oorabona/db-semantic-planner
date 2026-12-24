@@ -147,6 +147,9 @@ describe('createPgPhysicalModel', () => {
 		'refuses a hand-built model with %s',
 		(_, extensions, message) => {
 			expect(() => physicalExtensions(extensions)).toThrow(message);
+			expect(() => physicalExtensions(extensions)).toThrow(
+				/\. Declare it with the schema it is installed in: \{ name: "hstore", schema: 'public' \}$/,
+			);
 		},
 	);
 

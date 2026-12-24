@@ -40,7 +40,7 @@ CREATE EXTENSION IF NOT EXISTS "vector" WITH SCHEMA "public";
 
 - **The schema is yours to choose.** dbsp has no default for it, uses the name as written (`dbCasing` does not map
   it) and never replaces it with the target schema. For an extension that is already installed, declare the schema it
-  is in: `SELECT extname, nspname FROM pg_extension JOIN pg_namespace n ON n.oid = extnamespace`.
+  is in: `SELECT extname, nspname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace`.
 - **The schema must exist.** dbsp renders no `CREATE SCHEMA` for an extension: create it first (example below).
 - **Column types are resolved through the `search_path`.** `vector(768)` above carries no schema, so the roles that
   run the DDL and the queries need the extension's schema on their `search_path`, with the right to use it. `public`
@@ -61,8 +61,12 @@ const search = schema({}, undefined, undefined, {
 });
 const physical = createPgPhysicalModel({ mode: 'logical', model: search.model, schema: 'public' });
 
+const [install] = generateDDL(physical);
+if (install !== 'CREATE EXTENSION IF NOT EXISTS "pg_search" WITH SCHEMA "paradedb";') {
+  throw new Error(`unexpected statement: ${install}`);
+}
 await pool.query('CREATE SCHEMA IF NOT EXISTS paradedb');
-for (const statement of generateDDL(physical)) await pool.query(statement);
+await pool.query(install);
 ```
 
 ### Extensions in a comparison

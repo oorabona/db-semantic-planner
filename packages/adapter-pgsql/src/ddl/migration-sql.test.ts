@@ -4708,22 +4708,29 @@ describe('Extension schema — migration SQL', () => {
 		details: '',
 		meta: schema === undefined ? { extension } : { extension, schema },
 	});
+	const publicDiff = (changes: SchemaChange[]) => ({
+		...makeDiff(changes),
+		physical: createPgPhysicalModel({
+			mode: 'logical',
+			model: new ModelIRImpl(new Map(), new Map()),
+			schema: 'app',
+		}),
+	});
 	const refusal =
 		/^Cannot write CREATE EXTENSION "hstore": .*compare the database again$/;
 
 	it.each([
-		['create_extension', generateMigrationSQL],
-		['drop_extension', generateDownSQL],
+		['create_extension', generatePhysicalMigrationSQL],
+		['drop_extension', generatePhysicalDownSQL],
 	] as const)(
 		'%s keeps the change order and quotes the schema',
 		(kind, render) => {
 			expect(
 				render(
-					makeDiff([
+					publicDiff([
 						extensionChange(kind, 'bad"; DROP SCHEMA x'),
 						extensionChange(kind, '€'.repeat(21), 'cube'),
 					]),
-					{ schemaName: 'app' },
 				),
 			).toEqual([
 				'CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "bad""; DROP SCHEMA x";',
@@ -4735,32 +4742,33 @@ describe('Extension schema — migration SQL', () => {
 	it.each([undefined, '', 7, 'a\0b', 'a'.repeat(64), `${'€'.repeat(21)}a`])(
 		'refuses only the creation when the schema is %j',
 		(schema) => {
-			const create = makeDiff([extensionChange('create_extension', schema)]);
-			const drop = makeDiff([extensionChange('drop_extension', schema)]);
-			const options = { schemaName: 'app' };
-			expect(() => generateMigrationSQL(create, options)).toThrow(refusal);
-			expect(() => generateDownSQL(drop, options)).toThrow(refusal);
-			expect(generateMigrationSQL(drop, options)).toEqual([
+			const create = publicDiff([extensionChange('create_extension', schema)]);
+			const drop = publicDiff([extensionChange('drop_extension', schema)]);
+			expect(() => generatePhysicalMigrationSQL(create)).toThrow(refusal);
+			expect(() => generatePhysicalDownSQL(drop)).toThrow(refusal);
+			expect(generatePhysicalMigrationSQL(drop)).toEqual([
 				'DROP EXTENSION IF EXISTS "hstore" CASCADE;',
 			]);
-			expect(generateDownSQL(create, options)).toEqual([
+			expect(generatePhysicalDownSQL(create)).toEqual([
 				'DROP EXTENSION IF EXISTS "hstore" CASCADE;',
 			]);
 		},
 	);
 
 	it('does not check a change the public filters leave out', () => {
-		const create = makeDiff([extensionChange('create_extension', undefined)]);
-		const drop = makeDiff([extensionChange('drop_extension', undefined)]);
+		const create = publicDiff([extensionChange('create_extension', undefined)]);
+		const drop = publicDiff([extensionChange('drop_extension', undefined)]);
 		const off = {
 			dialectCapabilities: {
 				...POSTGRESQL_CAPABILITIES,
 				supportsDDLExtensions: false,
 			},
 		};
-		expect(generateDownSQL(drop, { includeDestructive: false })).toEqual([]);
-		expect(generateMigrationSQL(create, off)).toEqual([]);
-		expect(generateDownSQL(drop, off)).toEqual([]);
+		expect(
+			generatePhysicalDownSQL(drop, { includeDestructive: false }),
+		).toEqual([]);
+		expect(generatePhysicalMigrationSQL(create, off)).toEqual([]);
+		expect(generatePhysicalDownSQL(drop, off)).toEqual([]);
 	});
 });
 

@@ -3436,6 +3436,9 @@ describe('declared extensions', () => {
 		(_, extensions, message) => {
 			expect(() => withExtensions(extensions)).toThrow(SchemaValidationError);
 			expect(() => withExtensions(extensions)).toThrow(message);
+			expect(() => withExtensions(extensions)).toThrow(
+				/\. Declare it with the schema it is installed in: \{ name: "hstore", schema: 'public' \}$/,
+			);
 		},
 	);
 

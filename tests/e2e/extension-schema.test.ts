@@ -12,8 +12,8 @@ import {
 	generateDDL,
 	generateDownSQL,
 	generateMigrationSQL,
+	migratePg,
 } from '@dbsp/adapter-pgsql';
-import { migratePgInternal } from '@dbsp/adapter-pgsql/internal';
 import { schema } from '@dbsp/core';
 import type { DbCasing, ExtensionIR } from '@dbsp/types';
 import pg from 'pg';
@@ -113,7 +113,10 @@ describe('installation schema of an extension (#1681)', () => {
 		);
 		const adapter = createPgAdapter(pool);
 		const desired = declare(
-			[{ name: 'hstore', schema: 'extHome' }],
+			[
+				{ name: 'hstore', schema: 'extHome' },
+				{ name: 'citext', schema: 'extHome' },
+			],
 			'app',
 			'snake_case',
 		);
@@ -122,9 +125,11 @@ describe('installation schema of an extension (#1681)', () => {
 		);
 		expect(statements).toEqual([
 			'CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "extHome";',
+			'CREATE EXTENSION IF NOT EXISTS "citext" WITH SCHEMA "extHome";',
 		]);
 		await run(pool, statements);
 		expect(await installed(pool)).toEqual([
+			{ name: 'citext', schema: 'extHome' },
 			{ name: 'hstore', schema: 'extHome' },
 		]);
 		expect((await comparePgDatabaseSchema(adapter, desired)).changes).toEqual(
@@ -374,10 +379,11 @@ export default schema(${tables}, undefined, undefined, { extensions: ${extension
 		const { pool, url, write, cli } = await project(
 			'CREATE SCHEMA app; CREATE SCHEMA tenant; CREATE SCHEMA "Shared-Ext"; CREATE EXTENSION hstore WITH SCHEMA tenant',
 		);
-		await migratePgInternal(pool, schema({}).model, {
-			schema: 'app',
-			initialize: 'pristine',
-		});
+		await migratePg(
+			pool,
+			{ physical: declare([]) },
+			{ initialize: 'pristine' },
+		);
 		const declared = "[{ name: 'hstore', schema: 'Shared-Ext' }]";
 		const withTable = await write('dbsp.schema.ts', declared, USERS);
 		const alone = await write('alone.ts', declared);
@@ -423,10 +429,12 @@ export default schema(${tables}, undefined, undefined, { extensions: ${extension
 			url,
 			'--schema',
 			'app',
+			'--yes',
 			'--format',
 			'json',
 		);
 		expect(applied.status, applied.output).not.toBe(0);
+		expect(applied.json()).toMatchObject({ outcome: 'apply-failed' });
 		expect(JSON.stringify(applied.json())).toContain(
 			JSON.stringify(RENDERED_MISMATCH).slice(1, -1),
 		);
@@ -439,10 +447,17 @@ export default schema(${tables}, undefined, undefined, { extensions: ${extension
 			{ extensions: [{ name: 'hstore', schema: 'Shared-Ext' }] },
 		);
 		await expect(
-			migratePgInternal(pool, users.model, {
-				schema: 'app',
-				initialize: 'pristine',
-			}),
+			migratePg(
+				pool,
+				{
+					physical: createPgPhysicalModel({
+						mode: 'logical',
+						model: users.model,
+						schema: 'app',
+					}),
+				},
+				{ initialize: 'pristine' },
+			),
 		).rejects.toMatchObject({
 			message: expect.stringContaining(`converge refuses ${RENDERED_MISMATCH}`),
 		});
@@ -465,17 +480,27 @@ export default schema(${tables}, undefined, undefined, { extensions: ${extension
 			proveKind: 'blocked',
 		});
 		await unchanged();
+
+		await pool.query(
+			'CREATE SCHEMA "ten\nant"; ALTER EXTENSION hstore SET SCHEMA "ten\nant"',
+		);
+		const terminal = cli('verify', '--db', url, '--schema-name', 'app');
+		expect(terminal.status, terminal.output).toBe(1);
+		expect(terminal.output).toContain(
+			'it is installed in schema "ten\\nant", not "Shared-Ext"',
+		);
 	});
 
 	it('saves plans that name their own schema, and the next comparison reports the loser', async () => {
 		const { pool, url, write, cli } = await project(
-			'CREATE SCHEMA managed; CREATE SCHEMA tenant',
+			'CREATE SCHEMA app; CREATE SCHEMA managed; CREATE SCHEMA tenant',
+		);
+		await migratePg(
+			pool,
+			{ physical: declare([]) },
+			{ initialize: 'pristine' },
 		);
 		const save = async (target: string) => {
-			await migratePgInternal(pool, schema({}).model, {
-				schema: target,
-				initialize: 'pristine',
-			});
 			const file = await write(
 				`${target}.ts`,
 				`[{ name: 'hstore', schema: '${target}' }, { name: 'citext', schema: '${target}' }]`,
@@ -487,7 +512,7 @@ export default schema(${tables}, undefined, undefined, { extensions: ${extension
 				'--db',
 				url,
 				'--schema',
-				target,
+				'app',
 				'--format',
 				'json',
 			).json() as { runId: string; planDigest: string };

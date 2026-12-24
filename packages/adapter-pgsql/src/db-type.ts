@@ -278,6 +278,10 @@ function canonicalTypeName(typeName: string): string {
 function canonicalizeDbType(type: string): string {
 	const split = splitDbType(type);
 	const canonicalBase = canonicalTypeName(split.base);
+	return `${canonicalBase}${canonicalTypeSuffix(split)}`;
+}
+
+function canonicalTypeSuffix(split: ReturnType<typeof splitDbType>): string {
 	// Normalize whitespace only AROUND the comma so numeric(10, 2) canonicalizes
 	// equal to numeric(10,2) (format_type emits no spaces; authored DSL may) —
 	// without collapsing space WITHIN a token, so a malformed varchar(1 20) does
@@ -288,7 +292,7 @@ function canonicalizeDbType(type: string): string {
 			: `(${split.modifier.replace(/\s*,\s*/g, ',').trim()})`;
 	const arraySuffix = split.isArray ? '[]' : '';
 
-	return `${canonicalBase}${modifier}${arraySuffix}`;
+	return `${modifier}${arraySuffix}`;
 }
 
 /**
@@ -920,23 +924,43 @@ export function columnDbTypeSchemaIdentity(col: ColumnIR): string | undefined {
 }
 
 /**
- * True when a declared type and the live type of the column are in different
- * schemas. The live column gives its schema from the catalog, so a declaration
- * that names the target schema is the same address as one that leaves it out.
+ * True when a declared type and the live type of a column differ. The live
+ * column gives its schema from the catalog, so a declaration that names the
+ * target schema is the same address as one that leaves it out.
  */
-export function columnDbTypeSchemasDiffer(
-	declared: ColumnIR,
-	live: ColumnIR,
+export function columnDbTypesDiffer(
+	declared: ColumnIR & { readonly originalDbType: string },
+	live: ColumnIR & { readonly originalDbType: string },
 ): boolean {
-	const declaredIdentity = columnDbTypeSchemaIdentity(declared);
-	const liveIdentity = columnDbTypeSchemaIdentity(live);
-	if (declaredIdentity === undefined || liveIdentity === undefined)
-		return false;
-	if (declaredIdentity === liveIdentity) return false;
-	return !(
-		liveIdentity === 'target' &&
-		declaredIdentity === `absolute:${live.originalDbTypeSchema}`
+	const declaredSchema = columnDbTypeSchemaIdentity(declared);
+	const liveSchema = columnDbTypeSchemaIdentity(live);
+	if (declaredSchema !== undefined && liveSchema !== undefined) {
+		if (
+			declaredSchema !== liveSchema &&
+			!(
+				liveSchema === 'target' &&
+				declaredSchema === `absolute:${live.originalDbTypeSchema}`
+			)
+		)
+			return true;
+		// In a schema of its own, a type is known by its name: `int4` and
+		// `serial4` there are two types, and quotes only keep the case.
+		if (liveSchema !== 'builtin')
+			return (
+				customTypeName(declared.originalDbType) !==
+				customTypeName(live.originalDbType)
+			);
+	}
+	return !dbTypesEqual(
+		stripDbTypeSchema(declared.originalDbType),
+		stripDbTypeSchema(live.originalDbType),
 	);
+}
+
+function customTypeName(type: string): string {
+	const split = splitDbType(type);
+	const name = splitQualifiedIdentifier(split.base)?.name ?? split.base;
+	return `${JSON.stringify(normalizeIdentifierForComparison(name))}${canonicalTypeSuffix(split)}`;
 }
 
 /**

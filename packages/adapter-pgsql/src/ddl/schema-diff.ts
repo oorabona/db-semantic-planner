@@ -30,7 +30,7 @@ import { assertNoCheckConstraintNameCollisions } from '../check-constraint-name.
 import { splitCheckConstraintState } from '../check-expression.js';
 import {
 	columnDbTypeSchemaIdentity,
-	columnDbTypeSchemasDiffer,
+	columnDbTypesDiffer,
 	dbTypesEqual,
 	enumReferenceKind,
 	renderColumnDbType,
@@ -1133,11 +1133,10 @@ function compareColumnDetails(
 		schemaOriginalDbType !== undefined && dbOriginalDbType !== undefined;
 	const physicalTypesDiffer =
 		bothCarryOriginalDbType &&
-		(!dbTypesEqual(
-			stripDbTypeSchema(schemaOriginalDbType),
-			stripDbTypeSchema(dbOriginalDbType),
-		) ||
-			columnDbTypeSchemasDiffer(schema, db));
+		columnDbTypesDiffer(
+			{ ...schema, originalDbType: schemaOriginalDbType },
+			{ ...db, originalDbType: dbOriginalDbType },
+		);
 	const emittedTypeMatchesLiveOriginalDbType =
 		schemaOriginalDbType === undefined &&
 		dbOriginalDbType !== undefined &&

@@ -19,11 +19,7 @@ import {
 	renderCheckConstraintClause,
 	stripNotValidSuffix,
 } from './check-expression.js';
-import {
-	columnDbTypeSchemasDiffer,
-	dbTypesEqual,
-	stripDbTypeSchema,
-} from './db-type.js';
+import { columnDbTypesDiffer } from './db-type.js';
 import { generateColumnDef } from './ddl/ddl-generator.js';
 import { generateEnumTypesPhase } from './ddl/phases/enum-types.js';
 import { generateSequencesPhase } from './ddl/phases/sequences.js';
@@ -2249,11 +2245,9 @@ function scratchColumnTypeChanged(
 		desired.originalDbType !== undefined &&
 		database.originalDbType !== undefined
 	) {
-		return (
-			!dbTypesEqual(
-				stripDbTypeSchema(desired.originalDbType),
-				stripDbTypeSchema(database.originalDbType),
-			) || columnDbTypeSchemasDiffer(desired, database)
+		return columnDbTypesDiffer(
+			{ ...desired, originalDbType: desired.originalDbType },
+			{ ...database, originalDbType: database.originalDbType },
 		);
 	}
 	return !scratchTypesEquivalent(desired.type, database.type);

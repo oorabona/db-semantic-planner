@@ -9,6 +9,7 @@
 
 import type { ModelIR, TableIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
+import { generateDDL } from '../ddl/ddl-generator.js';
 import { generateCommentsPhase } from '../ddl/phases/comments.js';
 import { generateConstraintsPhase } from '../ddl/phases/constraints.js';
 import { generateDropStatementsPhase } from '../ddl/phases/drop-statements.js';
@@ -121,6 +122,9 @@ describe('generateExtensionsPhase', () => {
 			});
 			expect(() => generateExtensionsPhase(ctx)).toThrow(
 				/^Cannot write CREATE EXTENSION "hstore": .*compare the database again$/,
+			);
+			expect(() => generateDDL(ctx.schema, { schemaName: 'app' })).toThrow(
+				/^Extension "hstore" (needs a schema: |has a schema name longer than 63 bytes)/,
 			);
 		},
 	);

@@ -919,8 +919,7 @@ async function queryAllCatalogs(
 				`SELECT e.extname AS name, n.nspname AS schema
 			 FROM pg_catalog.pg_extension e
 			 JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
-			 WHERE e.extname != 'plpgsql'
-			 ORDER BY e.extname`,
+			 WHERE e.extname != 'plpgsql'`,
 			),
 		() =>
 			// 11. Sequences not backed by SERIAL or IDENTITY columns
