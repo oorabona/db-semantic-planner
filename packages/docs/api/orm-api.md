@@ -113,7 +113,7 @@ Column types map to TypeScript types:
 | `'bigint'` | `bigint` | Default read; `js: 'string'` reads text and `js: 'number'` reads only safe integers. |
 | `'decimal'` | `string` | Exact `numeric`/`decimal` text by default; `js: 'number'` accepts only an exactly representable value that a JavaScript SQL parameter can preserve. |
 | `'boolean'` | `boolean` | |
-| `'date'`, `'timestamp'` | `Date` | Selected as a column of the query, `infinity` or `-infinity` is read as the number `Infinity` or `-Infinity`; the type does not say so. |
+| `'date'`, `'timestamp'` | `Date` | Selected as a column of the query, `infinity` or `-infinity` is read as the number `Infinity` or `-Infinity` with the default text results of `pg`; the type does not say so. |
 | `'time'` | `string` | For example `'12:34:56'`. |
 | `'json'`, `'jsonb'` | `unknown` | |
 | `{ type: T, nullable: true }` | `T \| null` | |

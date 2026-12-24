@@ -279,8 +279,30 @@ describe('#310 bigint js read type e2e', () => {
 			},
 		]);
 		const { shifts } = orm.tables;
-		const byText = orm.select('shifts').where(eq(shifts.day, '2026-01-02'));
-		await expect(byText.all()).resolves.toHaveLength(1);
+		const on = (day: string) =>
+			orm.select('shifts').where(eq(shifts.day, day)).all();
+		await expect(on('2026-01-02')).resolves.toEqual(rows);
+		await expect(on('2026-01-03')).resolves.toEqual([]);
+	});
+
+	it('reads an infinite date as a number (#1834)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.validity (id integer PRIMARY KEY, day date, at timestamptz);
+			INSERT INTO ${SCHEMA}.validity VALUES
+				(1, 'infinity', 'infinity'), (2, '-infinity', '-infinity');
+		`);
+		const db = schema({
+			validity: { id: 'integer', day: 'date', at: 'timestamp' },
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		await expect(orm.select('validity').orderBy('id').all()).resolves.toEqual([
+			{ id: 1, day: Infinity, at: Infinity },
+			{ id: 2, day: -Infinity, at: -Infinity },
+		]);
 	});
 
 	it('reads a declared bigint as bigint without a js option (#350)', async () => {

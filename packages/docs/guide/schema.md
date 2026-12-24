@@ -261,7 +261,7 @@ orm.select('shifts').columns(['day', 'endsAt']).dump().sql;
 // rows: { day: Date; endsAt: string }[]
 ```
 
-If a date or timestamp column can hold `infinity`, check the value before you call a `Date` method: selected as a column of the query, PostgreSQL's `infinity` is read as the number `Infinity`.
+If a date or timestamp column can hold `infinity`, check the value before you call a `Date` method: selected as a column of the query, PostgreSQL's `infinity` is read as the number `Infinity` with the default text results of `pg`.
 
 ### ref() Options
 

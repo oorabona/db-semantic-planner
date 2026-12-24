@@ -372,6 +372,7 @@ export async function conditionalCalls(adapter: Adapter) {
 	return row;
 }
 
+declare const startsByName: readonly string[];
 const readTypesSchema = () =>
 	schema({
 		slots: {
@@ -387,7 +388,12 @@ const readTypesSchema = () =>
 		shifts: {
 			id: 'integer',
 			endsAt: 'time',
-			day: ref('slots', { references: ['day'], as: 'a', inverse: 'ia' }),
+			day: ref('slots', {
+				references: ['day'],
+				unique: true,
+				as: 'a',
+				inverse: 'ia',
+			}),
 			at: ref('slots', {
 				references: ['at'],
 				nullable: true,
@@ -399,9 +405,9 @@ const readTypesSchema = () =>
 				as: 'c',
 				inverse: 'ic',
 			}),
-			starts: ref('slots', { references: ['starts'], as: 'd', inverse: 'id' }),
+			starts: ref('slots', { references: ['starts'], as: 'd', inverse: 'ij' }),
 			typed: ref('slots', {
-				references: ['starts'],
+				references: startsByName,
 				type: 'time',
 				as: 'e',
 				inverse: 'ie',
@@ -473,12 +479,18 @@ type _ShiftInput = Expect<
 
 /** Compile-only: the public calls use the same read and write types. */
 export function readTypeCalls(adapter: Adapter) {
-	const orm = createOrm({ schema: readTypesSchema(), adapter });
+	const db = readTypesSchema();
+	const orm = createOrm({ schema: db, adapter });
 	const shifts = orm.insert('shifts');
 	const columns = orm.tables.shifts;
 	shifts.values({ endsAt: '12:34:56', day: new Date(0), open: true });
 	shifts.values({ day: '2026-01-02', open: 'true', details: '{"a":1}' });
 	orm.select('shifts').where({ endsAt: '12:34:56', day: new Date(0) });
+	orm.select('shifts').where({ day: '2026-01-02', open: 'true' });
+	shifts.values({ day: 1, at: 1, starts: 1, open: 1, details: 1 });
+	eq(db.tables.shifts.day, '2026-01-02');
+	eq(db.tables.shifts.open, 'true');
+	eq(columns.updated, '2026-01-02');
 	eq(columns.day, new Date(0));
 	eq(columns.day, '2026-01-02');
 	eq(columns.open, 'true');
@@ -490,11 +502,29 @@ export function readTypeCalls(adapter: Adapter) {
 	orm.select('shifts').where({ endsAt: new Date(0) });
 	// @ts-expect-error a time column is compared with its text
 	eq(columns.endsAt, new Date(0));
+	// @ts-expect-error a foreign key to a time column takes no Date
+	shifts.values({ starts: new Date(0) });
+	// @ts-expect-error a JSON value is given as its text
+	shifts.values({ details: [1, 2] });
 	// @ts-expect-error a date column takes no boolean
 	shifts.values({ day: true });
 	// @ts-expect-error null would be an SQL NULL, not a JSON null
 	shifts.values({ details: null });
+	return {
+		rows: orm.select('shifts').all(),
+		projected: orm.select('shifts').columns(['day', 'endsAt']).all(),
+	};
 }
+type ReadCalls = ReturnType<typeof readTypeCalls>;
+type _ShiftQueryRow = Expect<
+	Equal<Mutable<Awaited<ReadCalls['rows']>[number]>, ShiftReads>
+>;
+type _ShiftProjectedRow = Expect<
+	Equal<
+		Mutable<Awaited<ReadCalls['projected']>[number]>,
+		{ day: Date; endsAt: string }
+	>
+>;
 
 /** Compile-only: a write accepts a bigint when one choice stores a bigint. */
 export function conditionalBigintWrites(adapter: Adapter) {
