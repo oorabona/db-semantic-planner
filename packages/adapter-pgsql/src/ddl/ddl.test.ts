@@ -1082,7 +1082,7 @@ describe('DDL Generator', () => {
 	});
 
 	describe('DROP TABLE', () => {
-		it('should generate DROP TABLE IF EXISTS with CASCADE', () => {
+		it('should generate DROP TABLE IF EXISTS', () => {
 			const schema = {
 				tables: new Map([
 					[
@@ -1108,7 +1108,7 @@ describe('DDL Generator', () => {
 
 			const ddl = generateDDL(schema, { includeDropStatements: true });
 
-			expect(ddl[0]).toBe('DROP TABLE IF EXISTS "users" CASCADE;');
+			expect(ddl[0]).toBe('DROP TABLE IF EXISTS "users";');
 		});
 
 		it('should drop tables in reverse order', () => {
@@ -1160,15 +1160,7 @@ describe('DDL Generator', () => {
 
 			const ddl = generateDDL(schema, { includeDropStatements: true });
 
-			// Should drop posts before users (reverse order)
-			const postsDropIndex = ddl.findIndex((stmt) =>
-				stmt.includes('DROP TABLE IF EXISTS "posts"'),
-			);
-			const usersDropIndex = ddl.findIndex((stmt) =>
-				stmt.includes('DROP TABLE IF EXISTS "users"'),
-			);
-
-			expect(postsDropIndex).toBeLessThan(usersDropIndex);
+			expect(ddl[0]).toBe('DROP TABLE IF EXISTS "posts", "users";');
 		});
 	});
 

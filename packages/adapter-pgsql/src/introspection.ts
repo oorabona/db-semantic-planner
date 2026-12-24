@@ -30,7 +30,11 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
-import type { HierarchyIR, PartitionIR } from '@dbsp/types/internal';
+import type {
+	HierarchyIR,
+	PartitionIR,
+	TableCatalogIR,
+} from '@dbsp/types/internal';
 import { buildRelationKeyFields } from '@dbsp/types/internal';
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { DEFAULT_PK_COLUMN } from './assert-field.js';
@@ -460,8 +464,13 @@ export async function readPgIndexInventory(
 
 interface RawPartition {
 	table_name: string;
-	strategy: string;
-	columns: string[];
+	/** Null for a table that is not partitioned. */
+	strategy: string | null;
+	columns: string[] | null;
+	partitioned?: boolean;
+	ancestor_schemas?: string[];
+	ancestor_names?: string[];
+	extension?: string | null;
 }
 
 /**
@@ -903,19 +912,36 @@ async function queryAllCatalogs(
 				[schema],
 			),
 		() =>
-			// 9. Partition configurations
+			// 9. Partition configuration, partition ancestors and owning extension of
+			// every table. `columns` is null when no partition key is a plain column.
 			pool.query<RawPartition>(
 				`SELECT
 			   c.relname AS table_name,
 			   p.partstrat AS strategy,
-			   array_agg(a.attname::text ORDER BY pk.n) AS columns
-			 FROM pg_partitioned_table p
-			 JOIN pg_class c ON c.oid = p.partrelid
+			   (SELECT array_agg(a.attname::pg_catalog.text ORDER BY pk.n)
+			      FROM unnest(p.partattrs) WITH ORDINALITY AS pk(attnum, n)
+			      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = pk.attnum) AS columns,
+			   c.relkind = 'p' AS partitioned,
+			   ancestor.schemas AS ancestor_schemas,
+			   ancestor.names AS ancestor_names,
+			   (SELECT e.extname::pg_catalog.text
+			      FROM pg_depend d
+			      JOIN pg_extension e ON e.oid = d.refobjid
+			     WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.objsubid = 0
+			       AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e') AS extension
+			 FROM pg_class c
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
-			 JOIN LATERAL unnest(p.partattrs) WITH ORDINALITY AS pk(attnum, n) ON true
-			 JOIN pg_attribute a ON a.attrelid = p.partrelid AND a.attnum = pk.attnum
+			 LEFT JOIN pg_partitioned_table p ON p.partrelid = c.oid
+			 CROSS JOIN LATERAL (
+			   SELECT coalesce(array_agg(an.nspname::pg_catalog.text ORDER BY t.n), '{}') AS schemas,
+			          coalesce(array_agg(ac.relname::pg_catalog.text ORDER BY t.n), '{}') AS names
+			     FROM pg_catalog.pg_partition_ancestors(c.oid) WITH ORDINALITY AS t(relid, n)
+			     JOIN pg_class ac ON ac.oid = t.relid
+			     JOIN pg_namespace an ON an.oid = ac.relnamespace
+			    WHERE t.relid <> c.oid
+			 ) ancestor
 			 WHERE n.nspname = $1
-			 GROUP BY c.relname, p.partstrat`,
+			   AND c.relkind IN ('r', 'p', 'v', 'f')`,
 				[schema],
 			),
 		() =>
@@ -924,7 +950,8 @@ async function queryAllCatalogs(
 				`SELECT e.extname AS name, n.nspname AS schema
 			 FROM pg_catalog.pg_extension e
 			 JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
-			 WHERE e.extname != 'plpgsql'`,
+			 WHERE e.extname != 'plpgsql'
+			 ORDER BY e.extname`,
 			),
 		() =>
 			// 11. Sequences not backed by SERIAL or IDENTITY columns
@@ -1163,6 +1190,7 @@ function buildPartitionMap(rows: RawPartition[]): Map<string, PartitionIR> {
 	};
 	const result = new Map<string, PartitionIR>();
 	for (const row of rows) {
+		if (row.strategy === null || row.columns === null) continue;
 		const strategy = strategyMap[row.strategy];
 		if (!strategy) continue; // Unknown strategy — skip
 		const columns: string[] = Array.isArray(row.columns)
@@ -1172,6 +1200,27 @@ function buildPartitionMap(rows: RawPartition[]): Map<string, PartitionIR> {
 					.split(',')
 					.filter(Boolean);
 		result.set(row.table_name, { strategy, columns });
+	}
+	return result;
+}
+
+function buildTableCatalogMap(
+	rows: readonly RawPartition[],
+	schema: string,
+): Map<string, TableCatalogIR> {
+	const result = new Map<string, TableCatalogIR>();
+	for (const row of rows) {
+		const { ancestor_schemas: schemas, ancestor_names: names } = row;
+		if (row.partitioned === undefined || !schemas || !names) continue;
+		result.set(row.table_name, {
+			schema,
+			partitioned: row.partitioned,
+			ancestors: names.map((name, index) => ({
+				schema: schemas[index]!,
+				name,
+			})),
+			...(row.extension ? { extension: row.extension } : {}),
+		});
 	}
 	return result;
 }
@@ -1576,6 +1625,7 @@ interface TableIRContext {
 	tableComments: Map<string, string>;
 	columnComments: Map<string, string>;
 	tablePartitions: Map<string, PartitionIR>;
+	tableCatalogs: Map<string, TableCatalogIR>;
 	tableRlsEnabled: Map<string, boolean>;
 	tablePolicies: Map<string, PolicyIR[]>;
 	tableLogicalIdentities: Map<string, LogicalIdentity>;
@@ -1744,6 +1794,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 	const checks = ctx.tableChecks.get(tableName);
 	const tableComment = ctx.tableComments.get(tableName);
 	const partitionConfig = ctx.tablePartitions.get(tableName);
+	const catalog = ctx.tableCatalogs.get(tableName);
 	const rlsEnabled = ctx.tableRlsEnabled.get(tableName) ?? false;
 	const policies = ctx.tablePolicies.get(tableName);
 	const tableLogicalIdentity = ctx.tableLogicalIdentities.get(tableName);
@@ -1760,6 +1811,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		...(checks && checks.length > 0 ? { checkConstraints: checks } : {}),
 		...(tableComment ? { comment: tableComment } : {}),
 		...(partitionConfig ? { partition: partitionConfig } : {}),
+		...(catalog ? { catalog } : {}),
 		...(rlsEnabled ? { rlsEnabled: true } : {}),
 		...(policies && policies.length > 0 ? { policies } : {}),
 	};
@@ -2039,6 +2091,7 @@ async function readIntrospectionCatalog(
 	const logicalIdentities = await queryLogicalIdentityCatalog(pool, schema);
 
 	const tablePartitions = buildPartitionMap(raw.partitions);
+	const tableCatalogs = buildTableCatalogMap(raw.partitions, schema);
 	const tableChecks = buildCheckMap(raw.checks);
 	const tableIndexes = buildIndexMap(raw.indexes);
 	const uniqueColumns = buildUniqueColumnMap(raw.uniqueColumns);
@@ -2086,6 +2139,7 @@ async function readIntrospectionCatalog(
 			tableComments,
 			columnComments,
 			tablePartitions,
+			tableCatalogs,
 			tableRlsEnabled,
 			tablePolicies,
 			tableLogicalIdentities,
@@ -2106,7 +2160,7 @@ async function readIntrospectionCatalog(
 	}
 
 	const sequenceMap = buildSequenceMap(raw.sequences);
-	const relations = inferRelations(fksByConstraint, tableNames, schema);
+	const relations = inferRelations(fksByConstraint, tables, schema, warnings);
 	const hierarchies = detectHierarchies(
 		tables,
 		fksByConstraint,
@@ -2173,74 +2227,123 @@ async function readIntrospectionCatalog(
 /**
  * Infer bidirectional relations from FK constraints.
  * Each FK produces: belongsTo (source → target) + hasMany (target → source).
+ *
+ * Every relation has a list of possible names, built from its own foreign key. It
+ * takes the first one that no other relation of the table has in its list. So a
+ * foreign key added later can take a name away from a relation, and never gives
+ * that name to another one.
  */
 function inferRelations(
 	fksByConstraint: Map<string, FKEntry>,
-	filteredTables: string[],
+	tables: ReadonlyMap<string, TableIR>,
 	schema: string,
+	warnings: string[],
 ): Map<string, RelationIR> {
-	const relations = new Map<string, RelationIR>();
-	const filteredSet = new Set(filteredTables);
+	const inferred: {
+		fk: FKEntry;
+		relation: Omit<RelationIR, 'name'>;
+		names: ReadonlySet<string>;
+	}[] = [];
+	const holders = new Map<string, number>();
+	const seen = new Set<string>();
 
 	for (const [, fk] of fksByConstraint) {
 		if (fk.targetSchema !== undefined && fk.targetSchema !== schema) continue;
-		if (!filteredSet.has(fk.source) || !filteredSet.has(fk.target)) continue;
+		if (!tables.has(fk.source) || !tables.has(fk.target)) continue;
+		// Constraints that repeat a foreign key are one relation.
+		const identity = JSON.stringify([fk.source, fk.cols, fk.target, fk.refs]);
+		if (seen.has(identity)) continue;
+		seen.add(identity);
 
-		// Derive relation name from FK column
-		// author_id → author (belongsTo)
-		// category_id → category (belongsTo)
-		const belongsToName = deriveRelationName(fk.cols[0]!, fk.target);
 		const relationFk = {
 			columns: fk.cols,
 			references: { table: fk.target, columns: fk.refs },
 		};
-
-		// belongsTo: source (FK owner) → target
-		const belongsToKey = `${fk.source}.${belongsToName}`;
-		if (!relations.has(belongsToKey)) {
-			relations.set(belongsToKey, {
-				name: belongsToName,
-				type: 'belongsTo' as RelationType,
-				source: fk.source,
-				target: fk.target,
-				...buildRelationKeyFields(relationFk, 'belongsTo'),
-				cardinality: 'one',
-				optionality: 'optional',
-				includeStrategy: 'auto',
-				joinDefault: 'auto',
+		// Without its key, a relation is read on the primary key of the table.
+		const [referenced] = fk.refs;
+		const keyOptions =
+			fk.refs.length === 1 &&
+			referenced !== undefined &&
+			tables.get(fk.target)?.primaryKey !== referenced
+				? { referencedKeyShape: referenced }
+				: {};
+		const stem = fk.cols.map(deriveRelationName).join('_');
+		const add = (
+			direction: 'belongsTo' | 'inverse',
+			short: string,
+			other: string,
+		) => {
+			const belongsTo = direction === 'belongsTo';
+			const source = belongsTo ? fk.source : fk.target;
+			const columns = tables.get(source)?.columns;
+			// A dot separates relations in a path.
+			const [shortName = '', ...longerNames] = [
+				short,
+				`${stem}_${other}`,
+				`${fk.cols.join('__')}_${other}_${fk.refs.join('__')}`,
+			].map((name) => name.replaceAll('.', '_'));
+			const names = new Set([shortName, ...longerNames]);
+			for (const name of names) {
+				const key = `${source}.${name}`;
+				holders.set(key, (holders.get(key) ?? 0) + 1);
+				// The short name may be a column; the longer ones avoid them.
+				if (
+					name !== shortName &&
+					columns?.some((column) => column.name === name)
+				)
+					holders.set(key, Number.POSITIVE_INFINITY);
+			}
+			inferred.push({
+				fk,
+				relation: {
+					type: (belongsTo ? 'belongsTo' : 'hasMany') as RelationType,
+					source,
+					target: belongsTo ? fk.target : fk.source,
+					...buildRelationKeyFields(relationFk, direction, keyOptions),
+					cardinality: belongsTo ? 'one' : 'many',
+					optionality: 'optional',
+					includeStrategy: 'auto',
+					joinDefault: 'auto',
+				},
+				names,
 			});
-		}
-
-		// hasMany: target → source (FK owner)
-		// users.posts (users hasMany posts)
-		const hasManyName = fk.source; // Use source table name for hasMany
-		const hasManyKey = `${fk.target}.${hasManyName}`;
-		if (!relations.has(hasManyKey)) {
-			relations.set(hasManyKey, {
-				name: hasManyName,
-				type: 'hasMany' as RelationType,
-				source: fk.target,
-				target: fk.source,
-				...buildRelationKeyFields(relationFk, 'inverse'),
-				cardinality: 'many',
-				optionality: 'optional',
-				includeStrategy: 'auto',
-				joinDefault: 'auto',
-			});
-		}
+		};
+		// author_id → author, or author_users
+		add(
+			'belongsTo',
+			deriveRelationName(fk.cols[0]!),
+			fk.source === fk.target ? 'parent' : fk.target,
+		);
+		// users.posts, or author_posts
+		add('inverse', fk.source, fk.source);
 	}
 
+	const relations = new Map<string, RelationIR>();
+	for (const { fk, relation, names } of inferred) {
+		const name = [...names].find(
+			(candidate) => holders.get(`${relation.source}.${candidate}`) === 1,
+		);
+		if (name === undefined) {
+			const quoted = [...names].map((candidate) => JSON.stringify(candidate));
+			warnings.push(
+				`The ${relation.type} relation of foreign key ${JSON.stringify(fk.name)} from table ${JSON.stringify(fk.source)} to table ${JSON.stringify(fk.target)} is left out of the model: other relations of ${JSON.stringify(relation.source)} could also take the names ${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)}, or its columns have them`,
+			);
+			continue;
+		}
+		relations.set(`${relation.source}.${name}`, { name, ...relation });
+	}
 	return relations;
 }
 
 /**
  * Derive a relation name from a FK column name.
  * - author_id → author
- * - category_id → category
- * - parent_id → parent
- * - If no _id suffix, use target table (singular)
+ * - authorId → author
+ * - any other name is kept
  */
-function deriveRelationName(fkColumn: string, _targetTable: string): string {
+function deriveRelationName(fkColumn: string): string {
+	// Without its suffix, a column named _id or Id would give an empty name.
+	if (fkColumn === '_id' || fkColumn === 'Id') return fkColumn;
 	if (fkColumn.endsWith('_id')) {
 		return fkColumn.slice(0, -3);
 	}

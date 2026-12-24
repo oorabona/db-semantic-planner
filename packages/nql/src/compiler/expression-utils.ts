@@ -20,6 +20,12 @@ import {
 	PARAM_INTENT_IDENTITY,
 } from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
+import {
+	boundNumber,
+	type LoweredNumber,
+	lowerNumber,
+	numberText,
+} from '../number-literal.js';
 import type {
 	NqlBinaryExpression,
 	NqlExpression,
@@ -636,11 +642,18 @@ export function refuseValueExpression(
  * The number a chain of unary minus signs over a number literal stands for
  * (`-5`, `-(-2)`), or undefined when the chain ends on anything else.
  */
-export function negatedNumberLiteral(expr: NqlExpression): number | undefined {
-	if (expr.type === 'number') return expr.value;
-	if (expr.type !== 'unary' || expr.operator !== '-') return undefined;
-	const operand = negatedNumberLiteral(expr.operand);
-	return operand === undefined ? undefined : -operand;
+export function negatedNumberLiteral(
+	expr: NqlExpression,
+): LoweredNumber | undefined {
+	let negative = false;
+	let operand = expr;
+	while (operand.type === 'unary' && operand.operator === '-') {
+		negative = !negative;
+		operand = operand.operand;
+	}
+	return operand.type === 'number'
+		? lowerNumber(operand.value, negative)
+		: undefined;
 }
 
 /**
@@ -668,7 +681,7 @@ export function expressionToValue(
 		case 'string':
 			return expr.value;
 		case 'number':
-			return expr.value;
+			return boundNumber(lowerNumber(expr.value));
 		case 'boolean':
 			return expr.value;
 		case 'null':
@@ -698,7 +711,7 @@ export function expressionToValue(
 			// A negative number literal (-5) is a value; any other unary is an
 			// expression.
 			const negated = negatedNumberLiteral(expr);
-			if (negated !== undefined) return negated;
+			if (negated !== undefined) return boundNumber(negated);
 			return refuseValueExpression(expr, position);
 		}
 		case 'rangeLiteral': {
@@ -749,7 +762,7 @@ export function expressionToSql(expr: NqlExpression): string {
 		case 'string':
 			return `'${expr.value.replace(/'/g, "''")}'`;
 		case 'number':
-			return String(expr.value);
+			return numberText(expr.value);
 		case 'boolean':
 			return expr.value ? 'true' : 'false';
 		case 'null':
@@ -788,7 +801,7 @@ export function expressionToRangeValue(expr: NqlExpression): string {
 	}
 	// For scalar values (e.g., `contains 25`), convert to string
 	if (expr.type === 'number') {
-		return String(expr.value);
+		return numberText(expr.value);
 	}
 	if (expr.type === 'string') {
 		return expr.value;

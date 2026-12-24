@@ -428,7 +428,7 @@ describe('Column Validation', () => {
 				{
 					code: 'ERR-SEM-007',
 					message:
-						"some('orders'): 'orders' is not a relation of table 'orders'. Relations: 'user', 'products'.",
+						"some('orders'): 'orders' is not a relation of table 'orders'. One of its relations may be meant: 'user' (users), 'products' (products).",
 				},
 			]);
 		});

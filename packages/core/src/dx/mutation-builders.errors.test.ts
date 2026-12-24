@@ -21,7 +21,7 @@ import {
 } from './errors.js';
 import { literal } from './expressions.js';
 import { eq } from './filters.js';
-import { createHookManager } from './hooks.js';
+import { createHookManager, type ErrorHookContext } from './hooks.js';
 import {
 	DeleteBuilder,
 	InsertBuilder,
@@ -60,7 +60,11 @@ const orm = createOrm({
 }) as unknown as OrmInstanceInternal;
 
 describe('returning matchInput adapter requirements', () => {
-	function setup(supportsMatchInput: boolean, withMeta: boolean) {
+	function setup(
+		supportsMatchInput: boolean,
+		withMeta: boolean,
+		hooks = createHookManager(),
+	) {
 		const base = createMockAdapter();
 		const { executeWithMeta, ...adapter } = base;
 		const execute = vi.fn(async () => []);
@@ -72,6 +76,7 @@ describe('returning matchInput adapter requirements', () => {
 		);
 		const db = createOrm({
 			schema: testSchema,
+			hooks,
 			adapter: {
 				...adapter,
 				capabilities: {
@@ -89,6 +94,7 @@ describe('returning matchInput adapter requirements', () => {
 		return {
 			compileInsert,
 			execute,
+			plain: db.insert('users').values(rows),
 			insert: db.insert('users').values(rows).returning(['id'], options),
 			upsert: db
 				.upsert('users')
@@ -131,6 +137,59 @@ describe('returning matchInput adapter requirements', () => {
 		expect(upsert.dump().sql).toBe('SELECT 1 AS id');
 		await expect(upsert.execute()).rejects.toThrow(`Invalid upsert: ${reason}`);
 		expect(execute).not.toHaveBeenCalled();
+	});
+
+	it('reports a refusal made after compiling as prepare, without SQL', async () => {
+		const before = vi.fn(() => undefined);
+		const onError = vi.fn((_ctx: ErrorHookContext) => undefined);
+		const { insert, compileInsert, execute } = setup(
+			true,
+			false,
+			createHookManager().beforeMutation(before).onError(onError),
+		);
+
+		const refusal = await insert.execute().catch((error: unknown) => error);
+
+		expect(refusal).toMatchObject({
+			message: expect.stringContaining(
+				'Invalid insert: returning({ matchInput }) needs an adapter that implements executeWithMeta()',
+			),
+		});
+		expect(before).toHaveBeenCalledOnce();
+		expect(compileInsert).toHaveBeenCalledOnce();
+		expect(onError).toHaveBeenCalledOnce();
+		expect(compileInsert).toHaveBeenCalledAfter(before);
+		expect(onError).toHaveBeenCalledAfter(compileInsert);
+		const receipt = onError.mock.calls[0]?.[0];
+		expect(receipt?.phase).toBe('prepare');
+		expect(receipt).not.toHaveProperty('sql');
+		expect(receipt?.error).toBe(refusal);
+		expect(execute).not.toHaveBeenCalled();
+	});
+
+	it('refuses affectedRows() before any hook', async () => {
+		const called = vi.fn();
+		const hooks = createHookManager()
+			.beforeMutation(() => {
+				called();
+				return undefined;
+			})
+			.observeAfterMutation(called)
+			.afterMutation((_ctx, rows) => {
+				called();
+				return rows;
+			})
+			.onError(() => {
+				called();
+				return undefined;
+			});
+		await expect(
+			setup(true, true, hooks).insert.affectedRows(),
+		).rejects.toThrow('needs execute(); affectedRows() is unavailable');
+		await expect(
+			setup(true, false, hooks).plain.affectedRows(),
+		).rejects.toThrow('it does not implement executeWithMeta');
+		expect(called).not.toHaveBeenCalled();
 	});
 });
 

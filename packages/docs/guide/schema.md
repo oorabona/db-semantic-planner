@@ -351,6 +351,67 @@ code, write it with `schema()` or generate the file with `dbsp introspect`.
 The adapter's own `introspect()` returns the model without building a schema. There, the option to keep tables is named
 `include` instead of `tables`.
 
+### Relation names of an introspected schema
+
+`getSchemaFromDb()` infers both directions of every foreign key declared between the tables it reads. The copy a partition inherits from its parent table is not one of them, and constraints that repeat a foreign key, with its columns in the same order, count once. A relation takes the first of these names that no other relation of its table could also take:
+
+| Direction | Short name | Longer name | Full name |
+|-----------|------------|-------------|-----------|
+| `belongsTo` | first column, without a final `_id` or `Id`, unless that is its whole name | all columns, then the referenced table | the same with the exact columns, then the referenced columns |
+| `hasMany` | referencing table | all columns, then the referencing table | the same with the exact columns, then the referenced columns |
+
+| Foreign keys | Relations |
+|--------------|-----------|
+| `posts.author_id` to `users` | `author` on `posts`, `posts` on `users` |
+| `posts.author_id` and `posts.editor_id` to `users` | `author` and `editor` on `posts`, `author_posts` and `editor_posts` on `users` |
+| `assets.owner_id` to both `teams` and `vendors` | `owner_teams` and `owner_vendors` on `assets`, `assets` on each of the two |
+| `orders (tenant_id, buyer_id)` and `orders (tenant_id, seller_id)` to `members` | `tenant_buyer_members` and `tenant_seller_members` on `orders`, `tenant_buyer_orders` and `tenant_seller_orders` on `members` |
+
+When a table references itself, the longer `belongsTo` names end with `parent` instead of the table name. In every name a dot becomes an underscore, because `include()` reads a dot as a path. A longer or full name that is a column of the table is not used. If all three names are taken, the relation is left out and the introspection result has a warning.
+
+A foreign key added to the database can therefore change the name of an existing relation, and a query that uses the former name is refused. That name never moves to the new foreign key:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { createOrm, getSchemaFromDb } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const blogPool = new Pool({ connectionString: process.env.DATABASE_URL });
+await blogPool.query('CREATE SCHEMA blog');
+await blogPool.query('CREATE TABLE blog.users (id int PRIMARY KEY)');
+await blogPool.query('CREATE TABLE blog.posts (id int PRIMARY KEY, author_id int REFERENCES blog.users, editor_id int)');
+await blogPool.query('INSERT INTO blog.users VALUES (1), (2)');
+await blogPool.query('INSERT INTO blog.posts VALUES (10, 1, 2)');
+
+try {
+  const blogAdapter = createPgAdapter(blogPool);
+  const readBlog = async () =>
+    createOrm({ schema: await getSchemaFromDb(blogAdapter, { schema: 'blog' }), adapter: blogAdapter }).withSchema('blog');
+
+  const before = await readBlog();
+  await before.select('users').include('posts').all();
+
+  await blogPool.query('ALTER TABLE blog.posts ADD FOREIGN KEY (editor_id) REFERENCES blog.users');
+
+  // `posts` could now mean two foreign keys: each relation has its longer name
+  const after = await readBlog();
+  const users = await after.select('users').include('author_posts').orderBy('id').all();
+  expect(users).toEqual([
+    { id: 1, author_posts: [{ id: 10, author_id: 1, editor_id: 2 }] },
+    { id: 2, author_posts: [] },
+  ]);
+  await expect(after.select('users').include('posts').all()).rejects.toThrow(
+    "'posts' is not a relation of table 'users'. One of its relations may be meant: 'author_posts' (posts.author_id), 'editor_posts' (posts.editor_id)."
+  );
+} finally {
+  await blogPool.query('DROP SCHEMA blog CASCADE');
+  await blogPool.end();
+}
+```
+
+To choose the names, declare the schema with `ref()` and its `as` and `inverse` options.
+
 ---
 
 ## Type safety guarantees

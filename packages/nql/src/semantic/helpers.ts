@@ -6,6 +6,7 @@
 
 import type { CstNode, IToken } from 'chevrotain';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/index.js';
+import { wholeCount } from '../number-literal.js';
 
 /** CST context type — values are arrays of CstNode or IToken */
 export type CstContext = Record<string, (CstNode | IToken)[] | undefined>;
@@ -40,6 +41,26 @@ export function getImage(value: CstNode | IToken): string {
 	}
 	/* v8 ignore stop -- @preserve */
 	return (value as IToken).image;
+}
+
+/**
+ * Read a count written in digits (`limit`, `offset`, a depth). It is checked
+ * on what was written, before any conversion could round it.
+ */
+export function readWholeCount(token: IToken, label: string): number {
+	const count = wholeCount(token.image);
+	if (count === undefined) {
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			`${label} must be a whole number from 0 to ${Number.MAX_SAFE_INTEGER}, got ${token.image}`,
+			{
+				line: token.startLine ?? 1,
+				column: token.startColumn ?? 1,
+				offset: token.startOffset,
+			},
+		);
+	}
+	return count;
 }
 
 /** Guard: require a context field to be present, return first element */

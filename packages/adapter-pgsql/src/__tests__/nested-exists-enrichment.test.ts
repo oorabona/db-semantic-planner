@@ -467,7 +467,7 @@ describe('nested multi-hop fail-closed for undeclared hops', () => {
 		expect(() =>
 			adapter.compile(planReport(), { model: testSchema.model }),
 		).toThrow(
-			"some('comments.undeclared'): 'undeclared' is not a relation of table 'comments'. Relations: 'post'.",
+			"some('comments.undeclared'): 'undeclared' is not a relation of table 'comments'. Its only relation is 'post' (post_id -> posts).",
 		);
 	});
 

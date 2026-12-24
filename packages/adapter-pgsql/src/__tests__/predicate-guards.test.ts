@@ -189,7 +189,7 @@ describe('#888 recursive anchor', () => {
 			expect(run).toThrow(
 				expect.objectContaining({
 					message:
-						"exists('missing'): 'missing' is not a relation of table 'users'. Relations: 'posts'. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+						"exists('missing'): 'missing' is not a relation of table 'users'. Its only relation is 'posts' (posts.authorId). Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 				}),
 			);
 	});

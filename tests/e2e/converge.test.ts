@@ -40,6 +40,7 @@ import {
 import {
 	createOrm,
 	schema as defineSchema,
+	ModelIRImpl,
 	ref,
 	resetLogger,
 	setLogger,
@@ -64,7 +65,16 @@ import type {
 } from '@dbsp/types';
 import type { LedgerReservationRow } from '@dbsp/types/internal';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from 'vitest';
 import { renderOwnedTableChecksInScratchScope } from '../../packages/adapter-pgsql/src/expression-canonicalizer.js';
 import {
 	closeTestDb,
@@ -709,6 +719,112 @@ describe('PostgreSQL schema migration', () => {
 			}
 		},
 	);
+
+	describe('tables PostgreSQL holds together', () => {
+		const target = `keeps_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+		beforeEach(() => createSchema(target));
+		afterEach(() => dropSchema(target));
+
+		const program = (
+			fields: Partial<TableIR>,
+			column: Partial<TableIR['columns'][number]> = {},
+			enums: { name: string; values: string[] }[] = [],
+		) => ({
+			physical: createPgPhysicalModel({
+				mode: 'logical',
+				schema: target,
+				model: new ModelIRImpl(
+					new Map([
+						[
+							'orders',
+							{
+								name: 'orders',
+								columns: [
+									{ name: 'id', type: 'integer', nullable: true },
+									...(enums.length === 0
+										? []
+										: [
+												{
+													name: 'shade',
+													type: 'string',
+													nullable: true,
+													...column,
+												} as const,
+											]),
+								],
+								foreignKeys: [],
+								indexes: [],
+								...fields,
+							},
+						],
+					]),
+					new Map(),
+					new Map(enums.map((item) => [item.name, item])),
+				),
+			}),
+		});
+		const byId = { partition: { strategy: 'RANGE', columns: ['id'] } } as const;
+
+		it('keeps an undeclared partition of a declared parent (#1800)', async () => {
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE ${target}.orders (id integer) PARTITION BY RANGE (id);
+				CREATE TABLE ${target}.leaf PARTITION OF ${target}.orders FOR VALUES FROM (0) TO (10);
+				INSERT INTO ${target}.orders VALUES (1)
+			`);
+			await expect(
+				migratePg(pool, program({ ...byId, adopt: true }), {
+					initialize: 'adopt-existing',
+				}),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_table'] });
+			await expect(
+				migratePg(pool, program({ ...byId, adopt: true })),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+			const { rows } = await pool.query(
+				`SELECT tableoid::regclass::text AS leaf, id FROM ${target}.orders`,
+			);
+			expect(rows).toEqual([{ leaf: `${target}.leaf`, id: 1 }]);
+		});
+
+		it.each([
+			{
+				name: 'a changed partition configuration',
+				before: (pool: pg.Pool) =>
+					migratePg(pool, program({}), { initialize: 'pristine' }),
+				changed: () => program(byId),
+				initialize: false as const,
+				details:
+					'converge refuses Cannot change the partitioning of "orders" from none to RANGE (id): PostgreSQL cannot do it in place, and the rows would have to be copied to a new table',
+			},
+			{
+				name: 'a removed enum value',
+				before: (pool: pg.Pool) =>
+					pool.query(`CREATE TYPE ${target}.shade AS ENUM ('red', 'blue');
+						CREATE TABLE ${target}.orders (id integer, shade ${target}.shade)`),
+				initialize: 'adopt-existing' as const,
+				changed: () =>
+					program({ adopt: true }, { originalDbType: 'shade' }, [
+						{ name: 'shade', values: ['red'] },
+					]),
+				details: `converge refuses Cannot remove 'blue' from enum "shade": PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
+			},
+		])(
+			'refuses $name with its reason',
+			async ({ before, initialize, changed, details }) => {
+				const pool = await getTestPool();
+				await before(pool);
+				await pool.query(`INSERT INTO ${target}.orders (id) VALUES (1)`);
+				await expect(
+					migratePg(pool, changed(), initialize ? { initialize } : {}),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					message: details,
+				});
+				const { rows } = await pool.query(`SELECT id FROM ${target}.orders`);
+				expect(rows).toEqual([{ id: 1 }]);
+			},
+		);
+	});
 
 	beforeAll(async () => {
 		await createSchema(schema);
@@ -9051,7 +9167,8 @@ describe('PostgreSQL schema migration', () => {
 			),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
-			detail: expect.stringContaining('drop_enum'),
+			detail:
+				'converge refuses Cannot remove \'busy\' from enum "declared_mood": PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one',
 		});
 	});
 

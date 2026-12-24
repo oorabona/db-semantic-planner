@@ -83,6 +83,7 @@ export {
 } from './public-api.js';
 export {
 	type ChangeKind,
+	DataMigrationRequiredError,
 	type DiffSummary,
 	ExpressionCanonicalizationUnavailableError,
 	type LiveForeignKeyFact,
