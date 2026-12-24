@@ -406,6 +406,11 @@ type SqlOfType<Type> = Type extends 'missing' | 'unresolved'
 			? MapColumnTypeToTS<Type>
 			: never;
 
+/** One part per type: `unknown` from one choice must not hide the others. */
+type NumericSqlOfType<Type> = Type extends unknown
+	? Extract<SqlOfType<Type>, number | bigint>
+	: never;
+
 export type InferRefSqlTypeFromSchema<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
@@ -427,7 +432,7 @@ export type InferRefInputFromSchema<
 			: NonNullable<unknown>
 		:
 				| InferRefNonNullReadType<S, R>
-				| Extract<InferRefSqlTypeFromSchema<S, R>, number | bigint>;
+				| NumericSqlOfType<ResolveRef<S, R['target'], R['options'], []>>;
 
 /** The read type of a column, one part per branch of its declaration. */
 type InferColumnReadType<

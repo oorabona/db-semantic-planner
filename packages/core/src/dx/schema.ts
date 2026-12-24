@@ -624,7 +624,7 @@ type ColumnInputOfType<
 		}
 		? number
 		: number | string
-	: ColumnReadOfType<Type, C>;
+	: ColumnReadOfType<Type, C> | (Type extends 'bigint' ? bigint : never);
 
 type InferColumnInput<C extends ColumnDef> =
 	| (C extends unknown ? ColumnInputOfType<ExtractColumnType<C>, C> : never)

@@ -319,7 +319,7 @@ type _ConditionalValueInput = Expect<
 		>,
 		{
 			columnUnionType: number | string;
-			columnEitherStorage: number | string;
+			columnEitherStorage: bigint | number | string;
 			columnAlwaysNullable: number | string | null;
 			columnNullableOrText: number | string;
 			decimalEitherNullable: number | string;
@@ -368,6 +368,37 @@ export async function conditionalCalls(adapter: Adapter) {
 	// @ts-expect-error no choice makes the column nullable
 	posts.values({ refUnknownColumn: null });
 	return row;
+}
+
+/** Compile-only: a write accepts a bigint when one choice stores a bigint. */
+export function conditionalBigintWrites(adapter: Adapter) {
+	const s = schema({
+		targets: { id: 'bigint', span: { type: 'int4range', unique: true } },
+		others: { id: 'integer', other: { type: 'bigint', unique: true } },
+		samples: {
+			id: 'integer',
+			amount: { type: 'bigint', js: flag ? 'number' : 'string' },
+			targetId: ref(
+				'targets',
+				flag ? { references: ['id'], js: 'string' } : { references: ['span'] },
+			),
+			otherId: ref(
+				flag ? 'targets' : 'others',
+				flag
+					? { references: ['id'], js: 'number' }
+					: { references: ['other'], js: 'string' },
+			),
+		},
+	});
+	const orm = createOrm({ schema: s, adapter });
+	const samples = orm.insert('samples');
+	samples.values({ amount: 1n });
+	samples.values({ targetId: 1n });
+	samples.values({ otherId: 1n });
+	orm.update('samples').set({ amount: 1n, targetId: 1n, otherId: 1n });
+	orm.select('samples').where({ amount: 1n, targetId: 1n, otherId: 1n });
+	// @ts-expect-error no choice accepts a boolean
+	samples.values({ targetId: true });
 }
 
 /** Compile-only: reads that one choice makes wrong. */
