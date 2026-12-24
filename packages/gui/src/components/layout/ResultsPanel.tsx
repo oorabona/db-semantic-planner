@@ -7,6 +7,7 @@ import { DataTable } from '@/components/results/DataTable';
 import { EmptyState } from '@/components/results/EmptyState';
 import { HistoryPanel } from '@/components/results/HistoryPanel';
 import { LogPanel } from '@/components/results/LogPanel';
+import { PageOrderNotice } from '@/components/results/PageOrderNotice';
 import { PlanInspector } from '@/components/results/PlanInspector';
 import { ResultsTabs } from '@/components/results/ResultsTabs';
 import { SchemaDiffView } from '@/components/results/SchemaDiffView';
@@ -128,6 +129,7 @@ export function ResultsPanel() {
 				)}
 			</div>
 
+			<PageOrderNotice />
 			<StatusBar />
 		</div>
 	);
