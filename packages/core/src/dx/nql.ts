@@ -251,9 +251,9 @@ function findBindingFinalRelationFilter(
 		case 'exists':
 		case 'notExists':
 			return where.relation;
-		case 'rawExists':
-		case 'rawNotExists':
-			return 'raw EXISTS';
+		case 'existsSubquery':
+		case 'notExistsSubquery':
+			return 'EXISTS subquery';
 		default:
 			return undefined;
 	}

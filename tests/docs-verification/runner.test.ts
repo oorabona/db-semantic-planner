@@ -97,7 +97,7 @@ test('type-checked blocks require a declared inverse for literal table-map acces
 
 test('hoisted imports retain local runtime bindings and filter matching ambient names', async () => {
 	const source =
-		"import * as core from '@dbsp/core';\nimport { rawExists as exists } from '@dbsp/core';\nthrow new Error(exists === core.rawExists ? 'ok' : 'wrong');";
+		"import * as core from '@dbsp/core';\nimport { existsSubquery as exists } from '@dbsp/core';\nthrow new Error(exists === core.existsSubquery ? 'ok' : 'wrong');";
 	const cleaned = cleanBlockSource(source, 'alias.md', 1, true);
 	const module = renderBlockModule(cleaned.body, cleaned.imports, false);
 	assert.match(module, /^import \* as core from '@dbsp\/core';$/m);

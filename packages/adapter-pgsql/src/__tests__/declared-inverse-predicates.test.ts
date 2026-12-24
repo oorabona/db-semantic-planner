@@ -208,7 +208,7 @@ it('retains the exact refusal for a truly undeclared relation', () => {
 			.dump(),
 	).toThrow(
 		new Error(
-			"relationFilter('missing'): no relation 'missing' declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.",
+			"relationFilter('missing'): no relation 'missing' declared on table 'users'. Use existsSubquery(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.",
 		),
 	);
 });

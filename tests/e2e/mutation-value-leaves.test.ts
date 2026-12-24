@@ -22,6 +22,7 @@ import {
 	createOrm,
 	ExpressionRef,
 	eq,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -45,7 +46,6 @@ import {
 	rangeContains,
 	rangeOverlaps,
 	raw,
-	rawExists,
 	sql as rawSql,
 	ref,
 	SubqueryExpression,
@@ -23950,7 +23950,7 @@ upsert into archive on id from posts`.dump();
 					action: {
 						type: 'doUpdate',
 						set: { score: rawSql('9') },
-						where: rawExists(
+						where: existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'posts',
@@ -25300,7 +25300,7 @@ insert into shadow_sink from picked`.run();
 						type: 'insert_from',
 						table: 'matching_sink',
 						source: 'source_rows',
-						where: rawExists(
+						where: existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'matching_seed',
@@ -27821,7 +27821,7 @@ describe('from(): a vector batch (#1189)', () => {
 				.upsert('embeddings')
 				.from(batch)
 				.where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'symbols',
@@ -27988,7 +27988,7 @@ describe('from(): a CTE source (#1212)', () => {
 						.onConflict(['id'])
 						.doUpdate(
 							{ score: 9 },
-							rawExists(
+							existsSubquery(
 								new SubqueryExpression({ type: 'select', from: 'posts' }),
 							),
 						),
@@ -28957,7 +28957,7 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 			)
 			.where(
 				not(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 't',

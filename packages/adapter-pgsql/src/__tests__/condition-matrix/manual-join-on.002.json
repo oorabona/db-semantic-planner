@@ -426,7 +426,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "leaf",
 			"sql": null,
 			"params": null,
@@ -434,7 +434,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "and",
 			"sql": null,
 			"params": null,
@@ -442,7 +442,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "or",
 			"sql": null,
 			"params": null,
@@ -450,7 +450,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "not",
 			"sql": null,
 			"params": null,
@@ -458,7 +458,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "two-level",
 			"sql": null,
 			"params": null,
@@ -466,7 +466,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "leaf",
 			"sql": null,
 			"params": null,
@@ -474,7 +474,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "and",
 			"sql": null,
 			"params": null,
@@ -482,7 +482,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "or",
 			"sql": null,
 			"params": null,
@@ -490,7 +490,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "not",
 			"sql": null,
 			"params": null,
@@ -498,7 +498,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "two-level",
 			"sql": null,
 			"params": null,
@@ -506,7 +506,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "leaf",
 			"sql": null,
 			"params": null,
@@ -514,7 +514,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "and",
 			"sql": null,
 			"params": null,
@@ -522,7 +522,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "or",
 			"sql": null,
 			"params": null,
@@ -530,7 +530,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "not",
 			"sql": null,
 			"params": null,
@@ -538,7 +538,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "two-level",
 			"sql": null,
 			"params": null,
@@ -586,43 +586,43 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "leaf",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an existsSubquery subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "and",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an existsSubquery subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "or",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an existsSubquery subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "not",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an existsSubquery subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "two-level",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an existsSubquery subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "manual-join-on",

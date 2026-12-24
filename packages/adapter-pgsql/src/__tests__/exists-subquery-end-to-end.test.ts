@@ -1,8 +1,8 @@
 /**
- * End-to-end regression tests for rawExists / rawNotExists through the
+ * End-to-end regression tests for existsSubquery / notExistsSubquery through the
  * full SELECT pipeline: DX API → planner → intent-to-decisions → compiler → SQL.
  *
- * L103 regression lock: before the fix, rawExists/rawNotExists were silently
+ * L103 regression lock: before the fix, existsSubquery/notExistsSubquery were silently
  * dropped in the WHERE lowering (default: return null). These tests MUST
  * fail on main (no WHERE clause produced) and pass after the fix.
  *
@@ -14,13 +14,13 @@ import {
 	and,
 	createOrm,
 	eq,
+	existsSubquery,
+	notExistsSubquery,
 	or,
 	outerRef,
-	rawExists,
 	SubqueryExpression,
 	schema,
 } from '@dbsp/core';
-import { rawNotExists } from '@dbsp/core/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -55,19 +55,21 @@ function ws(sql: string): string {
 // Tests
 // ---------------------------------------------------------------------------
 
-describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', () => {
+describe('existsSubquery / notExistsSubquery — SELECT pipeline (L103 regression lock)', () => {
 	/**
 	 * 1. Proof scenario from Observable Success.
 	 *
 	 * BEFORE fix: dump.sql === 'SELECT * FROM "communities"' — no WHERE clause.
 	 * AFTER fix:  dump.sql contains WHERE EXISTS (SELECT ...).
 	 */
-	it('rawExists emits WHERE EXISTS clause (proof — fails on main)', () => {
+	it('existsSubquery emits WHERE EXISTS clause (proof — fails on main)', () => {
 		const orm = buildOrm();
 		const dump = (orm as any)
 			.select('communities')
 			.where(
-				rawExists(new SubqueryExpression({ type: 'select', from: 'files' })),
+				existsSubquery(
+					new SubqueryExpression({ type: 'select', from: 'files' }),
+				),
 			)
 			.dump();
 
@@ -81,14 +83,16 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 	});
 
 	/**
-	 * 2. rawNotExists emits WHERE NOT EXISTS clause.
+	 * 2. notExistsSubquery emits WHERE NOT EXISTS clause.
 	 */
-	it('rawNotExists emits WHERE NOT EXISTS clause', () => {
+	it('notExistsSubquery emits WHERE NOT EXISTS clause', () => {
 		const orm = buildOrm();
 		const dump = (orm as any)
 			.select('communities')
 			.where(
-				rawNotExists(new SubqueryExpression({ type: 'select', from: 'files' })),
+				notExistsSubquery(
+					new SubqueryExpression({ type: 'select', from: 'files' }),
+				),
 			)
 			.dump();
 
@@ -100,14 +104,14 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 		expect(sql).toContain('files');
 	});
 
-	/** Explicit rawExists correlation resolves against the enclosing query. */
-	it('rawExists with outerRef keeps outer qualifier', () => {
+	/** Explicit existsSubquery correlation resolves against the enclosing query. */
+	it('existsSubquery with outerRef keeps outer qualifier', () => {
 		const orm = buildOrm();
 		expect(
 			(orm as any)
 				.select('communities')
 				.where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'files',
@@ -122,17 +126,19 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 	});
 
 	/**
-	 * 4. rawExists combined with another WHERE filter via and() — both conditions
+	 * 4. existsSubquery combined with another WHERE filter via and() — both conditions
 	 *    must appear in the SQL.
 	 */
-	it('rawExists combined with and() produces both conditions in SQL', () => {
+	it('existsSubquery combined with and() produces both conditions in SQL', () => {
 		const orm = buildOrm();
 		const dump = (orm as any)
 			.select('communities')
 			.where(
 				and(
 					eq('name', 'acme'),
-					rawExists(new SubqueryExpression({ type: 'select', from: 'files' })),
+					existsSubquery(
+						new SubqueryExpression({ type: 'select', from: 'files' }),
+					),
 				),
 			)
 			.dump();
@@ -147,17 +153,19 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 	});
 
 	/**
-	 * 5. rawExists with subquery that has no WHERE — empty subquery does not crash
+	 * 5. existsSubquery with subquery that has no WHERE — empty subquery does not crash
 	 *    and emits EXISTS (SELECT ... FROM ...).
 	 */
-	it('rawExists with no-WHERE subquery does not crash and emits EXISTS', () => {
+	it('existsSubquery with no-WHERE subquery does not crash and emits EXISTS', () => {
 		const orm = buildOrm();
 
 		expect(() => {
 			const dump = (orm as any)
 				.select('communities')
 				.where(
-					rawExists(new SubqueryExpression({ type: 'select', from: 'files' })),
+					existsSubquery(
+						new SubqueryExpression({ type: 'select', from: 'files' }),
+					),
 				)
 				.dump();
 
@@ -168,14 +176,14 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 	});
 
 	/**
-	 * 6. rawExists with inner WHERE parameter — parameter propagates correctly.
+	 * 6. existsSubquery with inner WHERE parameter — parameter propagates correctly.
 	 */
-	it('rawExists with parameterized inner WHERE propagates parameters', () => {
+	it('existsSubquery with parameterized inner WHERE propagates parameters', () => {
 		const orm = buildOrm();
 		const dump = (orm as any)
 			.select('communities')
 			.where(
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'files',
@@ -193,17 +201,19 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 	});
 
 	/**
-	 * 7. rawExists inside or() — exercises convertLogicalGroup recursion path.
+	 * 7. existsSubquery inside or() — exercises convertLogicalGroup recursion path.
 	 *    Locks the regression that OR routing also walks through the WHERE lowering.
 	 */
-	it('rawExists in or() group propagates EXISTS to SQL', () => {
+	it('existsSubquery in or() group propagates EXISTS to SQL', () => {
 		const orm = buildOrm();
 		const dump = (orm as any)
 			.select('communities')
 			.where(
 				or(
 					eq('id', 1),
-					rawExists(new SubqueryExpression({ type: 'select', from: 'files' })),
+					existsSubquery(
+						new SubqueryExpression({ type: 'select', from: 'files' }),
+					),
 				),
 			)
 			.dump();
@@ -217,16 +227,16 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 	});
 
 	/** Query WHERE subquery bodies retain their own scope and outer correlation. */
-	it('nested rawExists on the same table allocates unique aliases', () => {
+	it('nested existsSubquery on the same table allocates unique aliases', () => {
 		const orm = buildOrm();
 		const result = (orm as any)
 			.select('communities')
 			.where(
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'files',
-						where: rawExists(
+						where: existsSubquery(
 							new SubqueryExpression({ type: 'select', from: 'files' }),
 						),
 					}),

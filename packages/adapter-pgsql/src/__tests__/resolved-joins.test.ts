@@ -278,8 +278,8 @@ describe('ON planning contract (#891)', () => {
 		const values = batchValues([[1]], ['id'], ['integer'], { alias: 'v' });
 		for (const condition of [
 			on,
-			{ kind: 'rawExists', subquery: on.subquery },
-			{ kind: 'rawNotExists', subquery: on.subquery },
+			{ kind: 'existsSubquery', subquery: on.subquery },
+			{ kind: 'notExistsSubquery', subquery: on.subquery },
 		] as const) {
 			expect
 				.soft(() =>
@@ -352,9 +352,9 @@ it('a later alias refuses even when it names a declared root relation', () => {
 	).toThrow("WHERE qualifier 'caller' is not visible in this query.");
 });
 
-it('rawExists modifier refusals happen during ON planning', () => {
+it('existsSubquery modifier refusals happen during ON planning', () => {
 	const on = {
-		kind: 'rawExists' as const,
+		kind: 'existsSubquery' as const,
 		subquery: {
 			type: 'select' as const,
 			from: 'users',
@@ -368,7 +368,7 @@ it('rawExists modifier refusals happen during ON planning', () => {
 		orm.select('calls').join(values, { on }),
 	]) {
 		expect(() => query.plan()).toThrow(
-			new NotYetSupportedError('LIMIT', 'rawExists subquery body', 1087),
+			new NotYetSupportedError('LIMIT', 'existsSubquery subquery body', 1087),
 		);
 	}
 });
@@ -391,12 +391,12 @@ it('table ON sees root, self, every prior alias and its outerRef target', () => 
 	);
 });
 
-it('rawExists refuses an outerRef-only correlation in ON as not yet', () => {
+it('existsSubquery refuses an outerRef-only correlation in ON as not yet', () => {
 	for (const [value, error] of [
 		[
 			outerRef('id'),
 			new NotYetSupportedError(
-				'a correlated rawExists() body',
+				'a correlated existsSubquery() body',
 				'join ON condition',
 				1079,
 			),
@@ -407,7 +407,7 @@ it('rawExists refuses an outerRef-only correlation in ON as not yet', () => {
 		],
 	] as const) {
 		const on = {
-			kind: 'rawExists' as const,
+			kind: 'existsSubquery' as const,
 			subquery: {
 				type: 'select' as const,
 				from: 'users',

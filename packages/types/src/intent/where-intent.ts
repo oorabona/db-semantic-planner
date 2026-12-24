@@ -343,29 +343,29 @@ export interface WhereNotExistsIntent {
 }
 
 /**
- * Raw EXISTS subquery filter using an arbitrary QueryIntent.
+ * EXISTS filter over a structured subquery, built from any QueryIntent.
  * Unlike WhereExistsIntent (which uses FK-resolved relation names),
  * this wraps a fully-specified subquery for correlated EXISTS checks.
  *
  * @example
  * // EXISTS (SELECT 1 FROM symbols WHERE symbols.id = calls.symbol_id AND ...)
- * exists(subquery('symbols').where(eq('id', ref('calls.symbol_id'))))
+ * existsSubquery(subquery('symbols').where(eq('id', outerRef('calls.symbol_id'))))
  */
-export interface WhereRawExistsIntent {
-	readonly kind: 'rawExists';
+export interface WhereExistsSubqueryIntent {
+	readonly kind: 'existsSubquery';
 	/** The subquery producing rows for the EXISTS check */
 	readonly subquery: QueryIntent;
 }
 
 /**
- * Raw NOT EXISTS subquery filter using an arbitrary QueryIntent.
+ * NOT EXISTS filter over a structured subquery, built from any QueryIntent.
  *
  * @example
  * // NOT EXISTS (SELECT 1 FROM symbols WHERE ...)
- * notExists(subquery('symbols').where(...))
+ * notExistsSubquery(subquery('symbols').where(...))
  */
-export interface WhereRawNotExistsIntent {
-	readonly kind: 'rawNotExists';
+export interface WhereNotExistsSubqueryIntent {
+	readonly kind: 'notExistsSubquery';
 	/** The subquery producing rows for the NOT EXISTS check */
 	readonly subquery: QueryIntent;
 }
@@ -540,8 +540,8 @@ export type WhereIntent =
 	| WhereNotIntent
 	| WhereExistsIntent
 	| WhereNotExistsIntent
-	| WhereRawExistsIntent
-	| WhereRawNotExistsIntent
+	| WhereExistsSubqueryIntent
+	| WhereNotExistsSubqueryIntent
 	| WhereRelationFilterIntent
 	| WhereSubqueryIntent
 	| WhereJsonContainsIntent

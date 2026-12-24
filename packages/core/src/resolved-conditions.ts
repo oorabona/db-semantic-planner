@@ -830,7 +830,7 @@ export function resolveConditionContext(
 			);
 		if (!model)
 			throw new Error(
-				`${kind}('${segments.join('.')}'): cannot resolve relation '${segments.join('.')}' — no model configured. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`,
+				`${kind}('${segments.join('.')}'): cannot resolve relation '${segments.join('.')}' — no model configured. Use existsSubquery(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`,
 			);
 		let table = source.table;
 		const names: string[] = [];
@@ -847,9 +847,9 @@ export function resolveConditionContext(
 				throw new Error(
 					kind === 'relationFilter'
 						? segments.length === 1
-							? `relationFilter('${segment}'): no relation '${segment}' declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
-							: `relationFilter(${JSON.stringify(segments)}): no relation '${segment}' declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
-						: `${kind}('${segments.join('.')}'): no relation '${segment}' is declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`,
+							? `relationFilter('${segment}'): no relation '${segment}' declared on table '${table}'. Use existsSubquery(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
+							: `relationFilter(${JSON.stringify(segments)}): no relation '${segment}' declared on table '${table}'. Use existsSubquery(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
+						: `${kind}('${segments.join('.')}'): no relation '${segment}' is declared on table '${table}'. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`,
 				);
 			if (rel.type === 'belongsToMany')
 				throw new NotYetSupportedError(
@@ -948,7 +948,7 @@ export function resolveConditionContext(
 			assertNoUnsupportedSubqueryModifiers(
 				query,
 				use === 'exists'
-					? 'rawExists'
+					? 'existsSubquery'
 					: use === 'in'
 						? 'IN'
 						: subqueryRefusal
@@ -1848,10 +1848,10 @@ export function resolveConditionContext(
 				};
 			case 'jsonExists':
 				return { kind: 'jsonExists', left: left(), key: parameter(node.key) };
-			case 'rawExists':
-			case 'rawNotExists':
+			case 'existsSubquery':
+			case 'notExistsSubquery':
 				if (subqueryRefusal || mode?.include) {
-					assertNoUnsupportedSubqueryModifiers(node.subquery, 'rawExists');
+					assertNoUnsupportedSubqueryModifiers(node.subquery, 'existsSubquery');
 					if (containsOuterReference(node.subquery.where))
 						throw new NotYetSupportedError(
 							`a correlated ${node.kind}() body`,
@@ -1862,7 +1862,7 @@ export function resolveConditionContext(
 				return {
 					kind: 'subquery',
 					use: 'exists',
-					negated: node.kind === 'rawNotExists',
+					negated: node.kind === 'notExistsSubquery',
 					body: body(node.subquery, 'exists', ranges, enclosing),
 				};
 			case 'subquery':

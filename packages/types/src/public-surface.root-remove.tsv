@@ -101,6 +101,8 @@ TransitionJournalEventRecord	type	transition/plan.ts
 TransitionQueryResult	type	transition/contracts.ts
 UnknownCoverage	type	transition/fingerprint.ts
 UnresolvableExpression	type	transition/expression.ts
+WhereRawExistsIntent	type	intent/where-intent.ts
+WhereRawNotExistsIntent	type	intent/where-intent.ts
 WindowOrderBy	type	intent/expression-intent.ts
 isAdjacencyTraversal	value	intent/type-guards.ts
 isCoalesceExpression	value	intent/type-guards.ts

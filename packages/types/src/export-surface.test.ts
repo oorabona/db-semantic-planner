@@ -73,6 +73,9 @@ const rootNames = [
 	// The batch-sourced insert and upsert intents (#1189).
 	'InsertSelectIntent',
 	'UpsertSelectIntent',
+	// The EXISTS filters over a structured subquery (#1730).
+	'WhereExistsSubqueryIntent',
+	'WhereNotExistsSubqueryIntent',
 ];
 const rootRuntime = [
 	'RangeAllocator',
