@@ -1,3 +1,4 @@
+import { isDate } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	escapeDiagnosticText,
@@ -1522,8 +1523,9 @@ function compileResolvedConditionUnchecked(
 		case 'relation': {
 			if (tree.vacuous) return booleanConstNode(true);
 			let predicate = tree.predicate && visit(tree.predicate);
+			// A row for which the condition is NULL does not satisfy it.
 			if (predicate && tree.quantifier === 'every')
-				predicate = notExpr(predicate);
+				predicate = except(true, predicate, state);
 			for (let i = tree.hops.length - 1; i >= 0; i--) {
 				const hop = tree.hops[i]!;
 				const link = {
@@ -1584,6 +1586,99 @@ interface RelationLink {
 	readonly relation: string;
 }
 type VisitCondition = (condition: ResolvedCondition) => Node;
+
+/**
+ * Whether PostgreSQL never gives NULL for a compiled condition. `NOT` is then
+ * enough to negate it, and the planner still reads through it: a partial index
+ * can match it, and `NOT (EXISTS …)` can become an anti join.
+ */
+function neverNull(node: Node): boolean {
+	if ('BoolExpr' in node) return (node.BoolExpr.args ?? []).every(neverNull);
+	if ('A_Expr' in node) return node.A_Expr.kind === 'AEXPR_DISTINCT';
+	if ('SubLink' in node) return node.SubLink.subLinkType === 'EXISTS_SUBLINK';
+	if ('A_Const' in node) return node.A_Const.boolval !== undefined;
+	return 'NullTest' in node;
+}
+
+/** The comparisons that give NULL only for a NULL operand. */
+const comparisonNames = new Set(['=', '<>', '<', '<=', '>', '>=', 'BETWEEN']);
+
+/**
+ * Whether the driver sends a parameter as something other than NULL. An object
+ * can choose its own text, and the placeholder of a reusable statement stands
+ * for any value, so neither answers yes. A date is what the driver takes for
+ * one: it does not ask an object that only inherits from `Date`.
+ */
+function sentAsValue(value: unknown): boolean {
+	return (
+		isDate(value) ||
+		(value !== null &&
+			!['object', 'function', 'undefined'].includes(typeof value))
+	);
+}
+
+/** The columns of such a comparison, when its other operands are not NULL. */
+function comparedColumns(node: Node, state: CompilerState): Node[] | undefined {
+	if (!('A_Expr' in node)) return undefined;
+	const { kind, name, lexpr, rexpr } = node.A_Expr;
+	const operator = name?.length === 1 ? name[0] : undefined;
+	if (
+		(kind !== 'AEXPR_OP' && kind !== 'AEXPR_BETWEEN') ||
+		!operator ||
+		!('String' in operator) ||
+		!comparisonNames.has(operator.String.sval ?? '')
+	)
+		return undefined;
+	const columns: Node[] = [];
+	const operands = [
+		lexpr,
+		...(rexpr && 'List' in rexpr ? (rexpr.List.items ?? []) : [rexpr]),
+	];
+	for (const operand of operands) {
+		if (!operand) return undefined;
+		if ('ColumnRef' in operand) columns.push(operand);
+		else if (
+			!('ParamRef' in operand) ||
+			!sentAsValue(state.parameters[operand.ParamRef.number! - 1])
+		)
+			return undefined;
+	}
+	return columns;
+}
+
+/**
+ * True for each row where a compiled condition is not `value`, a NULL included.
+ * A comparison stays outside of any test, so that PostgreSQL can use an index of
+ * its column when the opposite comparison is one that the index serves, such as
+ * `<` for `>=`. PostgreSQL has statistics for `IS NOT TRUE`, and none for a
+ * condition inside `COALESCE`.
+ */
+function except(value: boolean, node: Node, state: CompilerState): Node {
+	if (neverNull(node)) return value ? notExpr(node) : node;
+	if ('BoolExpr' in node) {
+		const { boolop, args = [] } = node.BoolExpr;
+		if (boolop === 'NOT_EXPR') return except(!value, args[0]!, state);
+		const parts = args.map((arg) => except(value, arg, state));
+		return (boolop === 'AND_EXPR') === value
+			? orExpr(...parts)
+			: andExpr(...parts);
+	}
+	const columns = comparedColumns(node, state);
+	if (columns)
+		return orExpr(
+			value ? notExpr(node) : node,
+			// `IS NULL` is also true for a composite value whose fields are all NULL.
+			...columns.map((column) =>
+				notExpr(distinctExpr(column, nullConstNode())),
+			),
+		);
+	return {
+		BooleanTest: {
+			arg: node,
+			booltesttype: value ? 'IS_NOT_TRUE' : 'IS_NOT_FALSE',
+		},
+	};
+}
 
 const allOf = (nodes: readonly Node[]): Node =>
 	nodes.length === 1 ? nodes[0]! : andExpr(...nodes);

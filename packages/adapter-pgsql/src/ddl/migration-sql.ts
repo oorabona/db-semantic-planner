@@ -396,6 +396,7 @@ function isChangeSupported(
 		case 'create_enum':
 		case 'drop_enum':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 		case 'alter_enum_add_value':
 			return caps.supportsDDLEnumTypes === true;
 		case 'create_extension':
@@ -970,6 +971,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 		case 'partition_change':
 		case 'undeclared_partition':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
 			return 17;
@@ -1370,15 +1372,19 @@ function upAlterColumnUnique(
 			);
 }
 
+/** The name can come from the catalogue, so it is quoted as PostgreSQL holds it. */
+function primaryKeyConstraint(table: string, name: string | undefined): string {
+	return quoteCatalogIdentifier(name ?? pgPrimaryKeyName(table));
+}
+
 function upAddPrimaryKey(change: SchemaChange, schemaName?: string): string {
 	const columns = change.meta?.columns as string[];
 	const pkCols = columns.map((n) => quoteIdent(n, 'alias')).join(', ');
-	const name = requiredName(
+	const name = primaryKeyConstraint(
+		change.table,
 		change.meta?.name as string | undefined,
-		`primary key for ${change.table}`,
-		() => pgPrimaryKeyName(change.table),
 	);
-	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${quoteIdent(name, 'alias')} PRIMARY KEY (${pkCols});`;
+	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${name} PRIMARY KEY (${pkCols});`;
 }
 
 function liveForeignKey(change: SchemaChange): LiveForeignKeyState | undefined {
@@ -1557,12 +1563,19 @@ function upAlterEnumAddValue(
 	const enumDef = change.meta?.enum as EnumIR;
 	const value = change.meta?.value as string;
 	const after = change.meta?.after as string | undefined;
-	if (!enumDef || !value) return undefined;
+	const before = change.meta?.before as string | undefined;
+	if (!enumDef || value === undefined) return undefined;
 	// Enum identifiers are safely quoted; enum labels are validated against control-char injection
 	const enumName = qualifyEnumType(enumDef, schemaName);
 	validateEnumLabel(value, 'enum value');
 	if (after !== undefined) validateEnumLabel(after, 'enum AFTER position');
-	const position = after ? ` AFTER ${sqlStringLiteral(after)}` : '';
+	if (before !== undefined) validateEnumLabel(before, 'enum BEFORE position');
+	const position =
+		after !== undefined
+			? ` AFTER ${sqlStringLiteral(after)}`
+			: before !== undefined
+				? ` BEFORE ${sqlStringLiteral(before)}`
+				: '';
 	return `ALTER TYPE ${enumName} ADD VALUE IF NOT EXISTS ${sqlStringLiteral(value)}${position};`;
 }
 
@@ -1657,6 +1670,7 @@ function changeToUpSQL(
 			return `DROP TABLE IF EXISTS ${qualifyTable(change.table, schemaName)};`;
 		case 'partition_change':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 			throw new DataMigrationRequiredError([change]);
 		case 'undeclared_partition':
 			return undefined;
@@ -1680,14 +1694,7 @@ function changeToUpSQL(
 			return upAddPrimaryKey(change, schemaName);
 		case 'drop_primary_key':
 			// An earlier DROP COLUMN can remove the constraint through a key column.
-			return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${quoteIdent(
-				requiredName(
-					change.meta?.name as string | undefined,
-					`primary key for ${change.table}`,
-					() => pgPrimaryKeyName(change.table),
-				),
-				'alias',
-			)};`;
+			return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)};`;
 		case 'add_foreign_key': {
 			const fk = change.meta?.fk as ForeignKeyIR;
 			return fk ? generateAddFKSQL(change.table, fk, schemaName) : undefined;
@@ -1831,6 +1838,7 @@ function changeToDownSQL(
 
 		case 'partition_change':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 			throw new DataMigrationRequiredError([change]);
 		case 'undeclared_partition':
 			return { sql: undefined, destructive: false };
@@ -1954,14 +1962,7 @@ function changeToDownSQL(
 		case 'add_primary_key': {
 			// A partial UP may leave the table without the new primary key.
 			return {
-				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${quoteIdent(
-					requiredName(
-						change.meta?.name as string | undefined,
-						`primary key for ${change.table}`,
-						() => pgPrimaryKeyName(change.table),
-					),
-					'alias',
-				)};`,
+				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)};`,
 				destructive: true,
 			};
 		}
@@ -1971,14 +1972,7 @@ function changeToDownSQL(
 			if (Array.isArray(columns) && columns.length > 0) {
 				const pkCols = columns.map((n) => quoteIdent(n, 'alias')).join(', ');
 				return {
-					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${quoteIdent(
-						requiredName(
-							change.meta?.name as string | undefined,
-							`primary key for ${change.table}`,
-							() => pgPrimaryKeyName(change.table),
-						),
-						'alias',
-					)} PRIMARY KEY (${pkCols});`,
+					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)} PRIMARY KEY (${pkCols});`,
 					// Allowlisted: re-adds the dropped primary-key constraint from metadata.
 					destructive: false,
 				};
@@ -2576,14 +2570,7 @@ function generateCreateTableSQL(table: TableIR, schemaName?: string): string {
 			.map((n) => quoteIdent(n, 'alias'))
 			.join(', ');
 		elements.push(
-			`CONSTRAINT ${quoteIdent(
-				requiredName(
-					table.primaryKeyName,
-					`primary key for ${table.name}`,
-					() => pgPrimaryKeyName(table.name),
-				),
-				'alias',
-			)} PRIMARY KEY (${pkCols})`,
+			`CONSTRAINT ${primaryKeyConstraint(table.name, table.primaryKeyName)} PRIMARY KEY (${pkCols})`,
 		);
 	}
 

@@ -104,6 +104,9 @@ its statements.
 
 - Forward removals name an object that must exist where the statement has no
   `IF EXISTS`: an extension, an enum or an identity already gone is an error.
+- A primary key is removed under the name it has in the database, such as
+  `employees_pkey` when PostgreSQL named it. One that dbsp adds to a table is `pk_<table>`,
+  shortened when it exceeds 63 bytes. PostgreSQL names the ones it creates on partitions.
 - Removed tables go in one statement, and so do removed extensions, so two that
   depend on each other can both go.
 - A table that belongs to a removed extension goes with the extension and has no
@@ -122,8 +125,13 @@ its statements.
 ### Changes that need a data migration
 
 PostgreSQL cannot change the partitioning of a table in place, and has no
-statement that removes a value from an enum. The comparison reports them as
-`partition_change` and `enum_value_removal`. When the diff contains one,
+statement that removes a value from an enum or moves one. The comparison reports
+them as `partition_change`, `enum_value_removal` and `enum_value_order`, the last
+when the labels that the database and the schema both hold are in another order.
+In the SQL of `generateMigrationSQL`, a new label goes after the label that the
+schema declares before it, and a first label before the first declared label the
+database has; while the labels the database has are in another order, that place
+follows their order in the database. When the diff contains one of these changes,
 `generateMigrationSQL` and `generateDownSQL` throw `DataMigrationRequiredError`,
 with the changes in `changes`. Write that migration by hand, or pass
 `includeDestructive: false` to render the rest without its removals; the other
@@ -132,6 +140,89 @@ refusals, such as that of a temporal foreign key, still apply.
 `dbsp apply` follows the directive of a table that the schema marks `adopt` or
 `replace`, and reports its outcome. `dbsp verify` reports
 them as `partition_mismatch` and `enum_value_mismatch`.
+
+### An enum whose labels are in another order
+
+An enum created before this check could have its labels in another order than the declared one: a label declared
+first was added last. The comparison reports `enum_value_order`, and the message names the type and the order of the labels
+that the database and the schema both hold, in each of them; a label added or removed by the same diff is not in
+those lists. `generateMigrationSQL` throws on it; until the repair, `includeDestructive: false` renders the rest of
+the diff. The repair is a data migration that replaces the type: create a type with every declared label in the
+declared order, convert each column that uses the old type to it, drop the old type and rename the new one. The
+example does it in one transaction, for a column with a default and an index; the index is rebuilt by the conversion,
+and the default is dropped before it and set again after it:
+
+```typescript
+// doctest: real-db-only — changes a type in the database, in a transaction it rolls back
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const client = await pool.connect();
+try {
+  await client.query('BEGIN');
+  await client.query(`
+    CREATE SCHEMA enum_repair;
+    CREATE TYPE enum_repair.level AS ENUM ('medium', 'high', 'low');
+    CREATE TABLE enum_repair.tasks (id integer, priority enum_repair.level DEFAULT 'medium');
+    CREATE INDEX tasks_priority ON enum_repair.tasks (priority);
+    INSERT INTO enum_repair.tasks VALUES (1, 'low'), (2, 'high');
+  `);
+  // The repair.
+  await client.query(`
+    CREATE TYPE enum_repair.level_ordered AS ENUM ('low', 'medium', 'high');
+    ALTER TABLE enum_repair.tasks ALTER COLUMN priority DROP DEFAULT;
+    ALTER TABLE enum_repair.tasks
+      ALTER COLUMN priority TYPE enum_repair.level_ordered USING priority::text::enum_repair.level_ordered;
+    ALTER TABLE enum_repair.tasks ALTER COLUMN priority SET DEFAULT 'medium';
+    DROP TYPE enum_repair.level;
+    ALTER TYPE enum_repair.level_ordered RENAME TO level;
+  `);
+  const { rows: [labels] } = await client.query(
+    'SELECT enum_range(NULL::enum_repair.level)::text AS labels',
+  );
+  expect(labels).toEqual({ labels: '{low,medium,high}' });
+  const { rows } = await client.query(
+    'SELECT id, priority::text AS label FROM enum_repair.tasks ORDER BY priority',
+  );
+  expect(rows).toEqual([
+    { id: 1, label: 'low' },
+    { id: 2, label: 'high' },
+  ]);
+  const { rows: [added] } = await client.query(
+    'INSERT INTO enum_repair.tasks (id) VALUES (3) RETURNING priority::text AS priority',
+  );
+  expect(added).toEqual({ priority: 'medium' });
+  const { rows: indexes } = await client.query(
+    "SELECT indexdef FROM pg_catalog.pg_indexes WHERE schemaname = 'enum_repair'",
+  );
+  expect(indexes).toEqual([
+    { indexdef: 'CREATE INDEX tasks_priority ON enum_repair.tasks USING btree (priority)' },
+  ]);
+} finally {
+  try {
+    await client.query('ROLLBACK');
+    const { rows: [left] } = await client.query(
+      "SELECT to_regnamespace('enum_repair') IS NULL AS rolled_back",
+    );
+    expect(left).toEqual({ rolled_back: true });
+  } finally {
+    client.release();
+    await pool.end();
+  }
+}
+```
+
+The example covers that case only. Each of these needs its own steps, and the list is not complete:
+
+- a new type has the default privileges: give it the owner and privileges of the old one;
+- PostgreSQL refuses the conversion while a default, a `CHECK` or the predicate of a partial index names a label of
+  the old type, and while a view reads the column;
+- a column of an array of the type needs a cast to the new array type, not to the new type;
+- a column in a partition key cannot change type in place;
+- a label that the schema no longer declares and that rows still hold has no place in the new type: decide what
+  those rows become before the conversion.
+
+The conversion rewrites the table under an `ACCESS EXCLUSIVE` lock.
 
 ### Partitions
 
@@ -153,6 +244,13 @@ changes together:
   them to those of the parent, and removes them from the parent first. A foreign key that
   a partition adds comes after its parent's when the two differ, or when it takes the
   name of one that the parent replaces.
+- **Primary key left out on a partition.** A partition can have its primary key through
+  an ancestor in its partition tree. Declared without a key, it is no
+  difference while the table that owns the key is declared in the same schema and keeps it. When
+  that table removes or replaces its key, the plan also names the partition's, so
+  that DOWN restores it under its name; a partition that the schema does not declare gets a
+  name from PostgreSQL. Adoption compares one table at a time, so there the partition must
+  declare its key.
 - **Default.** A default belongs to each table. The one of the parent is set with
   `ALTER TABLE ONLY`, and each partition keeps its own until the schema declares another.
   A partition that the schema does not declare then keeps its old default too: a row

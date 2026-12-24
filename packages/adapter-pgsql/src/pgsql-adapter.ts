@@ -491,13 +491,47 @@ function parseDeferredRow(
 	}
 }
 
+/**
+ * An array of numbers as JSON texts. PostgreSQL quotes no element of such an
+ * array, and writes the bounds first when they do not start at 1.
+ */
+function arrayTextAsJson(value: string | Buffer): string {
+	return String(value)
+		.replace(/^.*=/, '')
+		.replace(/[^{},]+/g, (item) => (item === 'NULL' ? 'null' : `"${item}"`))
+		.replaceAll('{', '[')
+		.replaceAll('}', ']');
+}
+
+/** Read a `numeric[]` with the exact text of each element. */
+function readNumericArray(value: string | Buffer): unknown {
+	return JSON.parse(arrayTextAsJson(value));
+}
+
+/** Read an `int8[]` with a `bigint` for each element, like an `int8` column. */
+function readInt8Array(value: string | Buffer): unknown {
+	return JSON.parse(arrayTextAsJson(value), (_key, item) =>
+		typeof item === 'string' ? BigInt(item) : item,
+	);
+}
+
+/** The arrays that dbsp reads itself, by type OID. */
+const exactArrayReaders: ReadonlyMap<
+	number,
+	(value: string | Buffer) => unknown
+> = new Map([
+	[1016, readInt8Array],
+	[1231, readNumericArray],
+]);
+
 /** The text parsers of a client, or the driver's when it has none of its own. */
 function textParserOf(client: object): TextParserOf {
 	const own = client as Partial<Pick<PoolClient, 'getTypeParser'>>;
 	return (oid) =>
-		typeof own.getTypeParser === 'function'
+		exactArrayReaders.get(oid) ??
+		(typeof own.getTypeParser === 'function'
 			? own.getTypeParser(oid, 'text')
-			: pg.types.getTypeParser(oid, 'text');
+			: pg.types.getTypeParser(oid, 'text'));
 }
 
 /** Why the included values of a result could not be read. */
@@ -5212,19 +5246,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			...bindingNamesInOrder,
 			...localCteNames,
 		]);
-		const plannedLeaf = bundle.cteQuery?.ctes.some(
-			({ kind }) => kind === 'rawCte',
-		)
-			? getRelationalReadPolicy(bundle.cteQuery.query)?.planIn?.(
-					sourceClassifier(recursiveSourceNames, undefined),
-				)
-			: undefined;
-		const generatedCteNames = new Set(
-			plannedLeaf?.execution?.includes.flatMap((include) =>
-				include.cteRange === undefined ? [] : [include.cteRange.alias],
-			) ?? [],
-		);
-		for (const name of generatedCteNames) recursiveSourceNames.add(name);
 		const bindingNames =
 			bindingNamesInOrder.length > 0 ? new Set(bindingNamesInOrder) : undefined;
 		const bindingProjections = new Map<string, ProjectionEnvelope>(
@@ -5300,7 +5321,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const query = forwardReads.get(name);
 			if (query === undefined) return;
 			if (
-				(rawCteNames.has(query.from) || generatedCteNames.has(query.from)) &&
+				rawCteNames.has(query.from) &&
 				!resolvedLocalProjections?.has(query.from)
 			)
 				return;
@@ -5461,8 +5482,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingRequiresUnnamed ||= compiled.requiresUnnamedExecution === true;
 			assertRelationalOutput(compiled.hydrationPlan, 'Relational bodies');
 			const bindingProjection: ProjectionEnvelope =
-				((rawCteNames.has(queryIntent.from) ||
-					generatedCteNames.has(queryIntent.from)) &&
+				(rawCteNames.has(queryIntent.from) &&
 					!resolvedLocalProjections?.has(queryIntent.from)) ||
 				bindingProjections.get(queryIntent.from)?.sourceTypeUnresolved
 					? { ...compiled, sourceTypeUnresolved: true }
@@ -9819,6 +9839,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							// dbsp converts int8 and numeric from their text, by position.
 							if (format === 'text' && (oid === 20 || oid === 1700)) {
 								if (deferParsers) deferredParsers.push(asReceived);
+								return asReceived;
+							}
+							const readArray =
+								format === 'text' ? exactArrayReaders.get(oid) : undefined;
+							if (readArray !== undefined) {
+								if (!deferParsers) return readArray;
+								deferredParsers.push(readArray);
 								return asReceived;
 							}
 							const parser = client.getTypeParser(oid, format);

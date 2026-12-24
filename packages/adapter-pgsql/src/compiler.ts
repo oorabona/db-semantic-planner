@@ -110,6 +110,7 @@ import {
 import {
 	exactNumberNode,
 	isExactNumber,
+	numericLiteralNode,
 } from './handlers/expression/numeric-literal.js';
 import { bindParameter } from './handlers/expression/param-value.js';
 import { buildRecursiveScalarSubquery } from './handlers/expression/pseudo.js';
@@ -1994,8 +1995,9 @@ export class PlanCompiler {
 					if (!('value' in record)) {
 						throw new Error('NQL literal expression requires a value');
 					}
-					return isExactNumber(record.value)
-						? exactNumberNode(record.value)
+					if (isExactNumber(record.value)) return exactNumberNode(record.value);
+					return typeof record.value === 'number'
+						? numericLiteralNode(record.value)
 						: compileValue(record.value, state);
 
 				case 'function': {

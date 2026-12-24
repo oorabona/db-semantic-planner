@@ -8,7 +8,6 @@ import {
 	type AggregateFunction,
 	type AggregateWindowIntent,
 	EXPRESSION_BRAND,
-	type ExactNumber,
 	type ExpressionIntent,
 	isNqlSelectWindowFunctionAllowed,
 	isParamIntent,
@@ -31,7 +30,12 @@ import {
 	NQL_EXPRESSION_IDENTITY,
 } from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
-import { lowerNumber, wholeCount } from '../number-literal.js';
+import {
+	constantNumber,
+	type LoweredNumber,
+	lowerNumber,
+	wholeCount,
+} from '../number-literal.js';
 import type {
 	NqlBooleanLiteral,
 	NqlCaseExpression,
@@ -91,7 +95,7 @@ function literalExpressionIntent(
 function literalValue(
 	expr: NqlStringLiteral | NqlNumberLiteral | NqlBooleanLiteral,
 ): LiteralExpressionIntent['value'] {
-	return expr.type === 'number' ? lowerNumber(expr.value) : expr.value;
+	return expr.type === 'number' ? constantNumber(expr.value) : expr.value;
 }
 
 function resolveLagLeadOffset(
@@ -283,7 +287,7 @@ function expressionToSelectValue(
 	}
 	if (valueExpr.type === 'number') {
 		const value = lowerNumber(valueExpr.value);
-		return typeof value === 'number' ? value : exactNumberOperand(value);
+		return typeof value === 'number' ? value : numberOperand(value);
 	}
 	if (valueExpr.type === 'string' || valueExpr.type === 'boolean') {
 		return valueExpr.value;
@@ -300,15 +304,20 @@ function expressionToSelectValue(
 	);
 }
 
-/** An exact number where an expression goes: a constant, never a parameter. */
-function exactNumberOperand(value: ExactNumber): unknown {
+/**
+ * A number where an expression goes: a constant, never a parameter.
+ * PostgreSQL gives a parameter the type of its neighbours, and a constant the
+ * type its digits have.
+ */
+function numberOperand(value: LoweredNumber): unknown {
 	return issueValue(literalExpressionIntent(value), NQL_EXPRESSION_IDENTITY);
 }
 
 /**
  * Lower an operand of an arithmetic intent. The intent reads a plain string
- * operand as a column, so a string literal is passed as a literal intent: in
- * `salary + 'bonus'`, `'bonus'` is text, never the column `bonus`.
+ * operand as a column and binds a plain number, so both literals are passed as
+ * literal intents: in `salary + 'bonus'`, `'bonus'` is text, never the column
+ * `bonus`, and in `salary * 1.1`, `1.1` is a numeric constant.
  */
 function arithmeticOperand(
 	operand: NqlExpression,
@@ -317,6 +326,8 @@ function arithmeticOperand(
 ): unknown {
 	const field = expressionToValidatedField(operand, ctx);
 	if (field) return field;
+	const number = negatedNumberLiteral(operand, constantNumber);
+	if (number !== undefined) return numberOperand(number);
 	if (operand.type === 'string') {
 		return issueValue(
 			literalExpressionIntent(operand.value),
@@ -486,10 +497,10 @@ function compileSelectExpression(
 			}
 			if (windowExpr.args.length > 2) {
 				const written = windowExpr.args[2]!;
-				const number = negatedNumberLiteral(written);
+				const number = negatedNumberLiteral(written, constantNumber);
 				defaultValue =
-					typeof number === 'object'
-						? exactNumberOperand(number)
+					number !== undefined
+						? numberOperand(number)
 						: expressionToValue(written, ctx);
 			}
 		}
@@ -606,8 +617,8 @@ function compileSelectExpression(
 	if (expr.type === 'unary') {
 		const unary = expr as NqlUnaryExpression;
 		if (unary.operator === '-') {
-			const number = negatedNumberLiteral(unary);
-			if (typeof number === 'object') {
+			const number = negatedNumberLiteral(unary, constantNumber);
+			if (number !== undefined) {
 				return literalExpressionIntent(number, exprItem.alias);
 			}
 			return {
