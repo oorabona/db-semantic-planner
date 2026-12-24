@@ -24,7 +24,13 @@ import {
 	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl, schema } from '@dbsp/core';
-import type { ColumnIR, EnumIR, SequenceIR, TableIR } from '@dbsp/types';
+import type {
+	ColumnIR,
+	EnumIR,
+	ModelIR,
+	SequenceIR,
+	TableIR,
+} from '@dbsp/types';
 import {
 	afterAll,
 	afterEach,
@@ -82,7 +88,7 @@ describe('#484 generated DROP guards', () => {
 	async function compare(
 		tables: readonly TableIR[] = [],
 		enums?: Map<string, EnumIR>,
-		extensions?: readonly string[],
+		extensions?: ModelIR['extensions'],
 		sequences?: Map<string, SequenceIR>,
 	) {
 		const physical = createPgPhysicalModel({
@@ -183,7 +189,7 @@ describe('#484 generated DROP guards', () => {
 		const diff = await compare(
 			[],
 			enumModel,
-			['dbsp_484_unapplied_ext'],
+			[{ name: 'dbsp_484_unapplied_ext', schema: 'public' }],
 			new Map([['unapplied_seq', { name: 'unapplied_seq' }]]),
 		);
 		const down = generatePhysicalDownSQL(diff, { includeDestructive: true });
@@ -877,7 +883,7 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 		tables: readonly TableIR[],
 		fields: {
 			enums?: Map<string, EnumIR>;
-			extensions?: readonly string[];
+			extensions?: ModelIR['extensions'];
 			sequences?: Map<string, SequenceIR>;
 			externalTables?: Iterable<string>;
 		} = {},
@@ -1520,10 +1526,12 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 	describe('order of a plan that removes dependents too', () => {
 		/** Every installed extension, so that only the one a test adds is removed. */
 		async function installed(...removed: readonly string[]) {
-			const found = await rows('SELECT extname AS name FROM pg_extension');
-			return (found as { name: string }[])
-				.map(({ name }) => name)
-				.filter((name) => !removed.includes(name));
+			const found = await rows(
+				'SELECT extname AS name, extnamespace::regnamespace::text AS schema FROM pg_extension',
+			);
+			return (found as { name: string; schema: string }[]).filter(
+				({ name }) => !removed.includes(name),
+			);
 		}
 		const all = { ignoreUnmanagedExtensions: false };
 		const orNull = (default_: string | undefined) =>
@@ -1716,7 +1724,12 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 						table('kept', [integer('id'), { ...place, default: '(1,2)' }]),
 						table('created', [place]),
 					],
-					{ extensions: ['cube', 'earthdistance'] },
+					{
+						extensions: ['cube', 'earthdistance'].map((name) => ({
+							name,
+							schema: 'public',
+						})),
+					},
 				);
 				expect(generatePhysicalDownSQL(diff)).toEqual([
 					at('ALTER TABLE "$S"."kept" DROP COLUMN "place";'),
@@ -1814,12 +1827,7 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 					"SELECT typtype::text AS kind FROM pg_type WHERE oid = '$S.citext'::regtype";
 				expect(await migrate(diff)).toBeUndefined();
 				expect(await rows(kind)).toEqual([{ kind: 'e' }]);
-				expect(
-					await migrate(diff, (plan) => [
-						at('SET LOCAL search_path = $S'),
-						...generatePhysicalDownSQL(plan),
-					]),
-				).toBeUndefined();
+				expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
 				expect(await rows(kind)).toEqual([{ kind: 'b' }]);
 			});
 
@@ -1849,7 +1857,7 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 
 				const down = generatePhysicalDownSQL(diff);
 				expect(down).toEqual([
-					'CREATE EXTENSION IF NOT EXISTS "citext";',
+					at('CREATE EXTENSION IF NOT EXISTS "citext" WITH SCHEMA "$S";'),
 					at(
 						'ALTER SEQUENCE "$S"."numbers" START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 NO CYCLE;',
 					),
@@ -1857,7 +1865,6 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				// The script of an extension creates its sequences: citext has none.
 				expect(
 					await migrate(diff, () => [
-						at('SET LOCAL search_path = $S'),
 						down[0]!,
 						at('CREATE SEQUENCE $S.numbers INCREMENT BY 7'),
 						at('ALTER EXTENSION citext ADD SEQUENCE $S.numbers'),
@@ -2570,54 +2577,58 @@ END $$;`),
 			expect(await rows(types)).toEqual([{ schema: other }]);
 		});
 
-		it('is the type of a column that the same UP adds, with the label it adds', async () => {
-			await executeDdl([
-				`CREATE TYPE public.${shade} AS ENUM ('red')`,
-				`CREATE TABLE public.${shade}_t (id integer)`,
-			]);
-			const side = (values: string[], columns: ColumnIR[]) =>
-				createPgPhysicalModel({
-					mode: 'physical',
-					schema: 'public',
-					model: new ModelIRImpl(
-						new Map([[`${shade}_t`, table(`${shade}_t`, columns)]]),
-						new Map(),
-						new Map([[shade, { name: shade, values, schema: 'public' }]]),
-					),
-				});
-			try {
-				const refusal = await migrate(
-					comparePhysicalSchemata(
-						side(
-							['red', 'blue'],
-							[
-								integer('id'),
-								{
-									name: 'c',
-									type: 'string',
-									nullable: true,
-									originalDbType: shade,
-									originalDbTypeSchema: 'public',
-								},
-							],
-						),
-						side(['red'], [integer('id')]),
-					),
-					shadowed(generatePhysicalMigrationSQL),
-				);
-				expect(
-					await rows(
-						`SELECT n.nspname AS schema, (SELECT array_agg(enumlabel::text ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = t.oid) AS labels, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.${shade}_t') AND attname = 'c' AND atttypid = t.oid) AS used FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typname = '${shade}' ORDER BY 1`,
-					),
-				).toEqual([
-					{ schema: other, labels: ['own'], used: false },
-					{ schema: 'public', labels: ['red', 'blue'], used: true },
+		it.each(['absolute', 'target'] as const)(
+			'is the type of a column that the same UP adds, with the label it adds (%s)',
+			async (scope) => {
+				await executeDdl([
+					`CREATE TYPE public.${shade} AS ENUM ('red')`,
+					`CREATE TABLE public.${shade}_t (id integer)`,
 				]);
-				expect(refusal).toBeUndefined();
-			} finally {
-				await executeDdl([`DROP TABLE public.${shade}_t`]);
-			}
-		});
+				const side = (values: string[], columns: ColumnIR[]) =>
+					createPgPhysicalModel({
+						mode: 'physical',
+						schema: 'public',
+						model: new ModelIRImpl(
+							new Map([[`${shade}_t`, table(`${shade}_t`, columns)]]),
+							new Map(),
+							new Map([[shade, { name: shade, values, schema: 'public' }]]),
+						),
+					});
+				try {
+					const refusal = await migrate(
+						comparePhysicalSchemata(
+							side(
+								['red', 'blue'],
+								[
+									integer('id'),
+									{
+										name: 'c',
+										type: 'string',
+										nullable: true,
+										originalDbType: shade,
+										originalDbTypeSchema: 'public',
+										originalDbTypeSchemaScope: scope,
+									},
+								],
+							),
+							side(['red'], [integer('id')]),
+						),
+						shadowed(generatePhysicalMigrationSQL),
+					);
+					expect(
+						await rows(
+							`SELECT n.nspname AS schema, (SELECT array_agg(enumlabel::text ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = t.oid) AS labels, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.${shade}_t') AND attname = 'c' AND atttypid = t.oid) AS used FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typname = '${shade}' ORDER BY 1`,
+						),
+					).toEqual([
+						{ schema: other, labels: ['own'], used: false },
+						{ schema: 'public', labels: ['red', 'blue'], used: true },
+					]);
+					expect(refusal).toBeUndefined();
+				} finally {
+					await executeDdl([`DROP TABLE public.${shade}_t`]);
+				}
+			},
+		);
 	});
 
 	describe('dependents of a removed object', () => {

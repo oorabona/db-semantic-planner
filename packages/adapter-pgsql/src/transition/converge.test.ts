@@ -73,7 +73,9 @@ const mocks = vi.hoisted(() => {
 					executeRaw: async (sql: string) =>
 						sql.includes("current_setting('search_path')")
 							? [{ search_path: 'public' }]
-							: [],
+							: sql.includes('IS NOT NULL AS exists')
+								? [{ exists: false }]
+								: [],
 					transaction: async (inner: (value: unknown) => Promise<unknown>) =>
 						inner(scope),
 				};
@@ -259,6 +261,7 @@ import {
 	convergePgPhysical,
 	type MigratePgInternalCheckOptions,
 	type MigratePgInternalOptions,
+	type MigratePgInternalTarget,
 	migratePgInternal,
 	type PgMigrateCheckResult,
 	PgMigrateRefusalError,
@@ -663,8 +666,14 @@ async function expectRefusal(
 	);
 	const convergence =
 		options?.mode === 'check'
-			? migratePgInternal(poolFor(testClient), emptyModel(), options)
-			: migratePgInternal(poolFor(testClient), emptyModel(), options);
+			? migratePgInternal(poolFor(testClient), emptyModel(), {
+					schema: 'public',
+					...options,
+				})
+			: migratePgInternal(poolFor(testClient), emptyModel(), {
+					schema: 'public',
+					...options,
+				});
 	await expect(convergence).rejects.toMatchObject({
 		name: 'PgMigrateRefusalError',
 		refusal,
@@ -726,7 +735,7 @@ async function expectAdmittedAddColumn(
 	} as never);
 
 	await expect(
-		migratePgInternal(poolFor(testClient), emptyModel()),
+		migratePgInternal(poolFor(testClient), emptyModel(), { schema: 'public' }),
 	).resolves.toEqual({
 		kind: 'applied',
 		applied: ['add_column'],
@@ -763,9 +772,28 @@ afterEach(() => {
 });
 
 describe('migratePgInternal refusal boundary', () => {
+	it.each([[], [{}], [{ schema: undefined }], [{ schema: '' }]])(
+		'refuses a logical model without a target schema before connecting: %j',
+		async (...options: readonly unknown[]) => {
+			const pool = poolFor();
+			await expect(
+				Reflect.apply(migratePgInternal, undefined, [
+					pool,
+					emptyModel(),
+					...options,
+				]),
+			).rejects.toThrow('PgPhysicalModel schema must be a non-empty string.');
+			expect(pool.connect).not.toHaveBeenCalled();
+		},
+	);
+
 	it('selects its result overload from the converge mode', async () => {
-		const applyOptions: MigratePgInternalOptions = { mode: 'apply' };
-		const checkOptions: MigratePgInternalCheckOptions = { mode: 'check' };
+		const applyOptions: MigratePgInternalOptions & MigratePgInternalTarget = {
+			schema: 'public',
+			mode: 'apply',
+		};
+		const checkOptions: MigratePgInternalCheckOptions &
+			MigratePgInternalTarget = { schema: 'public', mode: 'check' };
 		mocks.compare.mockResolvedValue({ changes: [] });
 		const applyResult: Promise<PgMigrateResult> = migratePgInternal(
 			poolFor(),
@@ -810,7 +838,11 @@ describe('migratePgInternal refusal boundary', () => {
 		async ({ mode, model }) => {
 			const pool = poolFor();
 			const error = await Promise.resolve(
-				Reflect.apply(migratePgInternal, undefined, [pool, model, { mode }]),
+				Reflect.apply(migratePgInternal, undefined, [
+					pool,
+					model,
+					{ schema: 'public', mode },
+				]),
 			).catch((caught: unknown) => caught);
 
 			expect(error).toBeInstanceOf(PgMigrateRefusalError);
@@ -834,7 +866,7 @@ describe('migratePgInternal refusal boundary', () => {
 			Reflect.apply(migratePgInternal, undefined, [
 				pool,
 				invalidModel,
-				{ mode: 'preview' },
+				{ schema: 'public', mode: 'preview' },
 			]),
 		).catch((caught: unknown) => caught);
 
@@ -919,6 +951,7 @@ describe('migratePgInternal refusal boundary', () => {
 					},
 				]),
 				{
+					schema: 'public',
 					steps: [
 						{
 							kind: 'assert',
@@ -990,6 +1023,7 @@ describe('migratePgInternal refusal boundary', () => {
 					},
 				]),
 				{
+					schema: 'public',
 					steps: [
 						{
 							kind: 'assert',
@@ -1019,6 +1053,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mockManagedObjectsWithUnmanagedApplicationSteps();
 		const originalError = new Error('callback rejected');
 		const error = await migratePgInternal(poolFor(), emptyModel(), {
+			schema: 'public',
 			steps: [
 				{
 					kind: 'assert',
@@ -1098,6 +1133,7 @@ describe('migratePgInternal refusal boundary', () => {
 					},
 				]),
 				{
+					schema: 'public',
 					steps: [
 						{
 							kind: 'assert',
@@ -1145,7 +1181,7 @@ describe('migratePgInternal refusal boundary', () => {
 			Reflect.apply(migratePgInternal, undefined, [
 				pool,
 				emptyModel(),
-				{ steps: [step] },
+				{ schema: 'public', steps: [step] },
 			]),
 		).rejects.toMatchObject({
 			refusal: 'invalid-options',
@@ -1184,7 +1220,7 @@ describe('migratePgInternal refusal boundary', () => {
 			Reflect.apply(migratePgInternal, undefined, [
 				pool,
 				emptyModel(),
-				{ steps: [step] },
+				{ schema: 'public', steps: [step] },
 			]),
 		).rejects.toMatchObject({ refusal: 'invalid-options' });
 		expect(pool.connect).not.toHaveBeenCalled();
@@ -1375,7 +1411,7 @@ describe('migratePgInternal refusal boundary', () => {
 				Reflect.apply(migratePgInternal, undefined, [
 					pool,
 					model,
-					{ steps: [step] },
+					{ schema: 'public', steps: [step] },
 				]),
 			).rejects.toMatchObject({
 				refusal: 'invalid-options',
@@ -1410,6 +1446,7 @@ describe('migratePgInternal refusal boundary', () => {
 					pool,
 					modelWithTable('projects'),
 					{
+						schema: 'public',
 						steps: [
 							{
 								kind: 'assert',
@@ -1441,6 +1478,7 @@ describe('migratePgInternal refusal boundary', () => {
 		]);
 		await expect(
 			migratePgInternal(pool, model, {
+				schema: 'public',
 				steps: [
 					{
 						kind: 'assert',
@@ -1578,6 +1616,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mockManagedObjectsWithUnmanagedApplicationSteps();
 		await expect(
 			migratePgInternal(pool, declared, {
+				schema: 'public',
 				steps: [
 					{
 						kind: 'assert',
@@ -1633,6 +1672,7 @@ describe('migratePgInternal refusal boundary', () => {
 						},
 					]),
 					{
+						schema: 'public',
 						steps: [
 							{
 								kind: 'assert',
@@ -1677,6 +1717,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.introspect.mockResolvedValue(declared);
 		mockManagedObjectsWithUnmanagedApplicationSteps();
 		const result = await migratePgInternal(poolFor(), declared, {
+			schema: 'public',
 			mode: 'check',
 			steps: [
 				{
@@ -1764,6 +1805,7 @@ describe('migratePgInternal refusal boundary', () => {
 			poolFor(),
 			declared,
 			{
+				schema: 'public',
 				mode: 'check',
 				steps: [
 					{
@@ -1807,6 +1849,7 @@ describe('migratePgInternal refusal boundary', () => {
 
 		await expect(
 			migratePgInternal(poolFor(), emptyModel(), {
+				schema: 'public',
 				mode: 'check',
 				steps: [
 					{
@@ -1838,6 +1881,7 @@ describe('migratePgInternal refusal boundary', () => {
 		const callbackClient = client();
 		await expect(
 			migratePgInternal(poolFor(callbackClient), emptyModel(), {
+				schema: 'public',
 				mode: 'check',
 				steps: [
 					{
@@ -1860,7 +1904,9 @@ describe('migratePgInternal refusal boundary', () => {
 
 		const untouchedClient = client();
 		await expect(
-			migratePgInternal(poolFor(untouchedClient), emptyModel()),
+			migratePgInternal(poolFor(untouchedClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).resolves.toMatchObject({ kind: 'no-drift' });
 		expect(untouchedClient.release).toHaveBeenCalledWith(
 			new Error('converge discarded its migration client'),
@@ -1875,7 +1921,7 @@ describe('migratePgInternal refusal boundary', () => {
 				Reflect.apply(migratePgInternal, undefined, [
 					pool,
 					emptyModel(),
-					{ initialize },
+					{ schema: 'public', initialize },
 				]),
 			).catch((caught: unknown) => caught);
 
@@ -1895,7 +1941,7 @@ describe('migratePgInternal refusal boundary', () => {
 				Reflect.apply(migratePgInternal, undefined, [
 					pool,
 					emptyModel(),
-					{ existingTableIndexes },
+					{ schema: 'public', existingTableIndexes },
 				]),
 			).catch((caught: unknown) => caught);
 
@@ -1929,7 +1975,10 @@ describe('migratePgInternal refusal boundary', () => {
 		} as never);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel(), { initialize: 'pristine' }),
+			migratePgInternal(poolFor(), emptyModel(), {
+				schema: 'public',
+				initialize: 'pristine',
+			}),
 		).rejects.toMatchObject({
 			refusal: 'initialization-refused',
 			initialization: {
@@ -1970,7 +2019,10 @@ describe('migratePgInternal refusal boundary', () => {
 		} as never);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel(), { initialize: 'pristine' }),
+			migratePgInternal(poolFor(), emptyModel(), {
+				schema: 'public',
+				initialize: 'pristine',
+			}),
 		).rejects.toMatchObject({
 			refusal: 'initialization-refused',
 			initialization: {
@@ -2002,7 +2054,10 @@ describe('migratePgInternal refusal boundary', () => {
 		} as never);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel(), { initialize: 'pristine' }),
+			migratePgInternal(poolFor(), emptyModel(), {
+				schema: 'public',
+				initialize: 'pristine',
+			}),
 		).rejects.toMatchObject({ refusal: 'busy', detail: 'locked' });
 	});
 
@@ -2012,7 +2067,10 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.preflight.mockRejectedValue(rejected);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel(), { initialize: 'pristine' }),
+			migratePgInternal(poolFor(), emptyModel(), {
+				schema: 'public',
+				initialize: 'pristine',
+			}),
 		).rejects.toBe(rejected);
 	});
 
@@ -2021,6 +2079,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 		await expect(
 			migratePgInternal(poolFor(), emptyModel(), {
+				schema: 'public',
 				mode: 'check',
 				initialize: 'pristine',
 			}),
@@ -2032,13 +2091,19 @@ describe('migratePgInternal refusal boundary', () => {
 			reason: 'marker',
 		} as never);
 		await expect(
-			migratePgInternal(poolFor(), emptyModel(), { initialize: 'pristine' }),
+			migratePgInternal(poolFor(), emptyModel(), {
+				schema: 'public',
+				initialize: 'pristine',
+			}),
 		).rejects.toMatchObject({ refusal: 'incompatible-ledger' });
 		expect(mocks.preflight).not.toHaveBeenCalled();
 
 		mocks.currency.mockResolvedValue({ kind: 'absent' });
 		await expect(
-			migratePgInternal(poolFor(), emptyModel(), { initialize: 'never' }),
+			migratePgInternal(poolFor(), emptyModel(), {
+				schema: 'public',
+				initialize: 'never',
+			}),
 		).rejects.toMatchObject({ refusal: 'ledger-absent' });
 		expect(mocks.preflight).not.toHaveBeenCalled();
 	});
@@ -2088,7 +2153,7 @@ describe('migratePgInternal refusal boundary', () => {
 		const checked = await migratePgInternal(
 			poolFor(checkedClient),
 			modelWithTables([adopted, created]),
-			{ mode: 'check' },
+			{ schema: 'public', mode: 'check' },
 		);
 
 		expect(mocks.execute).not.toHaveBeenCalled();
@@ -2116,7 +2181,9 @@ describe('migratePgInternal refusal boundary', () => {
 			return { outcome: 'completed' };
 		});
 		await expect(
-			migratePgInternal(poolFor(), modelWithTables([adopted, created])),
+			migratePgInternal(poolFor(), modelWithTables([adopted, created]), {
+				schema: 'public',
+			}),
 		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['adopt_table', 'create_table', 'create_index'],
@@ -2216,7 +2283,9 @@ describe('migratePgInternal refusal boundary', () => {
 		} as unknown as PoolClient;
 
 		await expect(
-			migratePgInternal(poolFor(partitionedOther), modelWithTables([users])),
+			migratePgInternal(poolFor(partitionedOther), modelWithTables([users]), {
+				schema: 'public',
+			}),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail:
@@ -2284,7 +2353,9 @@ describe('migratePgInternal refusal boundary', () => {
 		} as unknown as PoolClient;
 
 		await expect(
-			migratePgInternal(poolFor(leafClient), modelWithTables([leaf, parent])),
+			migratePgInternal(poolFor(leafClient), modelWithTables([leaf, parent]), {
+				schema: 'public',
+			}),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail:
@@ -2327,7 +2398,7 @@ describe('migratePgInternal refusal boundary', () => {
 		const checked = await migratePgInternal(
 			poolFor(),
 			modelWithTables([parent, users]),
-			{ mode: 'check' },
+			{ schema: 'public', mode: 'check' },
 		);
 		let applyInput: Parameters<typeof executeGeneratorPlan>[0] | undefined;
 		mocks.execute.mockImplementation(async (input) => {
@@ -2335,7 +2406,9 @@ describe('migratePgInternal refusal boundary', () => {
 			return { outcome: 'completed' };
 		});
 		await expect(
-			migratePgInternal(poolFor(), modelWithTables([parent, users])),
+			migratePgInternal(poolFor(), modelWithTables([parent, users]), {
+				schema: 'public',
+			}),
 		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['add_foreign_key', 'validate_constraint'],
@@ -2395,7 +2468,9 @@ describe('migratePgInternal refusal boundary', () => {
 				indexes: [],
 			},
 		]);
-		await expect(migratePgInternal(poolFor(), desired)).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), desired, { schema: 'public' }),
+		).rejects.toMatchObject({
 			refusal: 'adoption-refused',
 			changes: [expect.objectContaining({ kind: 'add_column' })],
 		});
@@ -2426,10 +2501,14 @@ describe('migratePgInternal refusal boundary', () => {
 			},
 		]);
 		await expect(
-			migratePgInternal(poolFor(testClient), desired, { initialize: 'never' }),
+			migratePgInternal(poolFor(testClient), desired, {
+				schema: 'public',
+				initialize: 'never',
+			}),
 		).rejects.toMatchObject({ refusal: 'concurrent-drift' });
 		await expect(
 			migratePgInternal(poolFor(testClient), desired, {
+				schema: 'public',
 				initialize: 'adopt-existing',
 			}),
 		).rejects.toMatchObject({ refusal: 'concurrent-drift' });
@@ -2469,7 +2548,9 @@ describe('migratePgInternal refusal boundary', () => {
 		);
 
 		await expect(
-			migratePgInternal(poolFor(), modelWithTables([table])),
+			migratePgInternal(poolFor(), modelWithTables([table]), {
+				schema: 'public',
+			}),
 		).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
 		expect(mocks.execute).toHaveBeenCalledTimes(1);
 	});
@@ -2481,10 +2562,14 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 
 		await expect(
-			migratePgInternal(poolFor(), {
-				...emptyModel(),
-				sequences: new Map([[sequence.name, sequence]]),
-			}),
+			migratePgInternal(
+				poolFor(),
+				{
+					...emptyModel(),
+					sequences: new Map([[sequence.name, sequence]]),
+				},
+				{ schema: 'public' },
+			),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		expect(mocks.sequenceShape).not.toHaveBeenCalled();
 		expect(mocks.execute).not.toHaveBeenCalled();
@@ -2501,10 +2586,14 @@ describe('migratePgInternal refusal boundary', () => {
 			],
 		});
 		await expect(
-			migratePgInternal(poolFor(), {
-				...emptyModel(),
-				sequences: new Map([[sequence.name, sequence]]),
-			}),
+			migratePgInternal(
+				poolFor(),
+				{
+					...emptyModel(),
+					sequences: new Map([[sequence.name, sequence]]),
+				},
+				{ schema: 'public' },
+			),
 		).rejects.toMatchObject({ refusal: 'unsupported-change' });
 		expect(mocks.sequenceShape).not.toHaveBeenCalled();
 		expect(mocks.execute).not.toHaveBeenCalled();
@@ -2603,7 +2692,7 @@ describe('migratePgInternal refusal boundary', () => {
 		]);
 
 		await expect(
-			migratePgInternal(poolFor(testClient), desired),
+			migratePgInternal(poolFor(testClient), desired, { schema: 'public' }),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining('replace for legacy_replace'),
@@ -2629,7 +2718,9 @@ describe('migratePgInternal refusal boundary', () => {
 			},
 		]);
 
-		await expect(migratePgInternal(poolFor(), desired)).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), desired, { schema: 'public' }),
+		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining('readdress for legacy_readdress'),
 		});
@@ -2670,7 +2761,9 @@ describe('migratePgInternal refusal boundary', () => {
 			return { outcome: 'completed' };
 		});
 
-		await expect(migratePgInternal(poolFor(), desired)).resolves.toEqual({
+		await expect(
+			migratePgInternal(poolFor(), desired, { schema: 'public' }),
+		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['adopt_table', 'adopt_table'],
 		});
@@ -2682,7 +2775,9 @@ describe('migratePgInternal refusal boundary', () => {
 	it('continues unchanged when its ledger home has no live reservation', async () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 
-		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
+		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -2697,7 +2792,7 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).rejects.toMatchObject({
 			refusal: 'database-read-only',
 			detail: 'target session is read-only',
@@ -2712,9 +2807,9 @@ describe('migratePgInternal refusal boundary', () => {
 			detail: 'PostgreSQL writability could not be read',
 		});
 
-		const error = await migratePgInternal(poolFor(), emptyModel()).catch(
-			(caught: unknown) => caught,
-		);
+		const error = await migratePgInternal(poolFor(), emptyModel(), {
+			schema: 'public',
+		}).catch((caught: unknown) => caught);
 		expect(error).toBeInstanceOf(Error);
 		expect(error).not.toBeInstanceOf(PgMigrateRefusalError);
 		expect((error as Error).message).toBe(
@@ -2727,7 +2822,9 @@ describe('migratePgInternal refusal boundary', () => {
 	it('returns no-drift after a writable matching comparison', async () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 
-		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
+		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -2795,7 +2892,9 @@ describe('migratePgInternal refusal boundary', () => {
 			new Map([['execution:open', ['run:recover']]]),
 		);
 
-		const refusal = migratePgInternal(poolFor(testClient), emptyModel());
+		const refusal = migratePgInternal(poolFor(testClient), emptyModel(), {
+			schema: 'public',
+		});
 		await expect(refusal).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: ['run:recover'],
@@ -2847,7 +2946,9 @@ describe('migratePgInternal refusal boundary', () => {
 		);
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: ['run:free'],
@@ -2886,7 +2987,9 @@ describe('migratePgInternal refusal boundary', () => {
 		);
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: ['run:recover'],
@@ -2917,7 +3020,9 @@ describe('migratePgInternal refusal boundary', () => {
 		);
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).rejects.toThrow('predecessor lock acquisition is indeterminate');
 		expect(testClient.release).toHaveBeenCalledWith(expect.any(Error));
 		expect(
@@ -2942,7 +3047,9 @@ describe('migratePgInternal refusal boundary', () => {
 		]);
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: [],
@@ -2967,7 +3074,9 @@ describe('migratePgInternal refusal boundary', () => {
 			Object.assign(new Error('lookup failed'), { code: '42501' }),
 		);
 
-		const refusal = migratePgInternal(poolFor(), emptyModel());
+		const refusal = migratePgInternal(poolFor(), emptyModel(), {
+			schema: 'public',
+		});
 		await expect(refusal).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: [],
@@ -2991,7 +3100,7 @@ describe('migratePgInternal refusal boundary', () => {
 		);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: [],
@@ -3022,10 +3131,9 @@ describe('migratePgInternal refusal boundary', () => {
 		]);
 		mocks.runIds.mockResolvedValue(new Map([['execution:mapped', [runId]]]));
 
-		const error = await migratePgInternal(
-			poolFor(testClient),
-			emptyModel(),
-		).catch((caught: unknown) => caught);
+		const error = await migratePgInternal(poolFor(testClient), emptyModel(), {
+			schema: 'public',
+		}).catch((caught: unknown) => caught);
 		expect(error).toBeInstanceOf(PgMigrateRefusalError);
 		const refusal = error as PgMigrateRefusalError;
 		expect(refusal).toMatchObject({
@@ -3050,7 +3158,9 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.runIds.mockRejectedValue(failure);
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).rejects.toBe(failure);
 		expect(testClient.release).toHaveBeenCalledWith(expect.any(Error));
 	});
@@ -3059,7 +3169,9 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.introspect.mockResolvedValue(modelWithSequences(['live_sequence']));
 		compareIntrospectedSchema();
 
-		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
+		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -3077,7 +3189,9 @@ describe('migratePgInternal refusal boundary', () => {
 			},
 		);
 
-		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
+		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -3092,7 +3206,9 @@ describe('migratePgInternal refusal boundary', () => {
 		);
 
 		await expect(
-			migratePgInternal(poolFor(), modelWithSequences(['declared_sequence'])),
+			migratePgInternal(poolFor(), modelWithSequences(['declared_sequence']), {
+				schema: 'public',
+			}),
 		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['create_sequence'],
@@ -3104,7 +3220,9 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.introspect.mockResolvedValue(modelWithSequences(['live_sequence']));
 		compareIntrospectedSchema();
 
-		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
+		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -3115,7 +3233,9 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.currency.mockResolvedValue({ kind: 'absent' });
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).rejects.toMatchObject({
 			refusal: 'ledger-absent',
 		});
@@ -3138,7 +3258,7 @@ describe('migratePgInternal refusal boundary', () => {
 		} as never);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).rejects.toMatchObject({
 			refusal: 'incompatible-ledger',
 			detail: expect.stringContaining('lineage'),
@@ -3150,7 +3270,9 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.lock.mockResolvedValue({ kind: 'busy' });
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).rejects.toMatchObject({
 			refusal: 'busy',
 		});
@@ -3166,7 +3288,9 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.lock.mockRejectedValue(new Error('ledger lock response lost'));
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).rejects.toThrow('ledger lock response lost');
 		expect(testClient.release).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -3211,7 +3335,9 @@ describe('migratePgInternal refusal boundary', () => {
 				indexes: [],
 			},
 		]);
-		await expect(migratePgInternal(poolFor(), desired)).resolves.toEqual({
+		await expect(
+			migratePgInternal(poolFor(), desired, { schema: 'public' }),
+		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['alter_column_nullable'],
 		});
@@ -3353,7 +3479,9 @@ describe('migratePgInternal refusal boundary', () => {
 
 		let thrown: unknown;
 		try {
-			await migratePgInternal(poolFor(testClient), emptyModel());
+			await migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			});
 		} catch (error) {
 			thrown = error;
 		}
@@ -3542,7 +3670,7 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 		});
@@ -3566,7 +3694,7 @@ describe('migratePgInternal refusal boundary', () => {
 			],
 		});
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 		});
@@ -3608,7 +3736,9 @@ describe('migratePgInternal refusal boundary', () => {
 		mockManagedObjects();
 
 		await expect(
-			migratePgInternal(poolFor(), modelWithTables([users, newTable])),
+			migratePgInternal(poolFor(), modelWithTables([users, newTable]), {
+				schema: 'public',
+			}),
 		).resolves.toMatchObject({ kind: 'applied' });
 		const executionInput = mocks.execute.mock.calls[0]?.[0] as {
 			readonly atomicCreationGroup?: readonly string[];
@@ -3662,7 +3792,9 @@ describe('migratePgInternal refusal boundary', () => {
 		mockManagedObjects();
 
 		await expect(
-			migratePgInternal(poolFor(), modelWithTables([users, newTable])),
+			migratePgInternal(poolFor(), modelWithTables([users, newTable]), {
+				schema: 'public',
+			}),
 		).resolves.toMatchObject({ kind: 'applied' });
 		const executionInput = mocks.execute.mock.calls[0]?.[0] as {
 			readonly atomicCreationGroup?: readonly string[];
@@ -3708,6 +3840,7 @@ describe('migratePgInternal refusal boundary', () => {
 
 		await expect(
 			migratePgInternal(poolFor(), modelWithTables([users, newTable]), {
+				schema: 'public',
 				fkAutoIndex: false,
 			}),
 		).rejects.toMatchObject({
@@ -3752,7 +3885,9 @@ describe('migratePgInternal refusal boundary', () => {
 		mockManagedObjects();
 
 		await expect(
-			migratePgInternal(poolFor(), modelWithTables([owners, users])),
+			migratePgInternal(poolFor(), modelWithTables([owners, users]), {
+				schema: 'public',
+			}),
 		).resolves.toMatchObject({ kind: 'applied' });
 		const executionInput = mocks.execute.mock.calls[0]?.[0] as {
 			readonly atomicCreationGroup?: readonly string[];
@@ -3810,6 +3945,7 @@ describe('migratePgInternal refusal boundary', () => {
 			migratePgInternal(
 				poolFor(clientWithIndexFacts(['idx_users_email'])),
 				desired,
+				{ schema: 'public' },
 			),
 		).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
 		const removal = mocks.execute.mock.calls[0]![0];
@@ -3827,7 +3963,9 @@ describe('migratePgInternal refusal boundary', () => {
 			],
 		});
 		await expect(
-			migratePgInternal(poolFor(clientWithIndexFacts([])), desired),
+			migratePgInternal(poolFor(clientWithIndexFacts([])), desired, {
+				schema: 'public',
+			}),
 		).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
 		expect(mocks.execute.mock.calls[0]![0].approval).toBeUndefined();
 	});
@@ -3851,9 +3989,7 @@ describe('migratePgInternal refusal boundary', () => {
 			migratePgInternal(
 				poolFor(clientWithIndexFacts(['idx_users_email'])),
 				desired,
-				{
-					mode: 'check',
-				},
+				{ schema: 'public', mode: 'check' },
 			),
 		).resolves.toMatchObject({
 			kind: 'would-apply',
@@ -3880,7 +4016,9 @@ describe('migratePgInternal refusal boundary', () => {
 				},
 			],
 		});
-		const refused = migratePgInternal(poolFor(), emptyModel());
+		const refused = migratePgInternal(poolFor(), emptyModel(), {
+			schema: 'public',
+		});
 		await expect(refused).rejects.toMatchObject({
 			refusal: 'unmanaged-object',
 			changes: [
@@ -3906,13 +4044,16 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 		mocks.compare.mockResolvedValue({ changes: [externalDrop] });
 
-		await expect(migratePgInternal(poolFor(), desired)).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), desired, { schema: 'public' }),
+		).rejects.toMatchObject({
 			refusal: 'unmanaged-object',
 		});
 
 		mockManagedObjects();
 		await expect(
 			migratePgInternal(poolFor(), desired, {
+				schema: 'public',
 				externalIndexes: [{ table: 'users', name: 'idx_users_external' }],
 			}),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
@@ -3939,6 +4080,7 @@ describe('migratePgInternal refusal boundary', () => {
 
 		await expect(
 			migratePgInternal(poolFor(), desired, {
+				schema: 'public',
 				externalIndexes: [{ table: 'users', name: 'idx_users_external' }],
 			}),
 		).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
@@ -3965,6 +4107,7 @@ describe('migratePgInternal refusal boundary', () => {
 
 		await expect(
 			migratePgInternal(poolFor(), desired, {
+				schema: 'public',
 				externalIndexes: [{ table: 'users', name: 'idx_users_external' }],
 			}),
 		).rejects.toMatchObject({
@@ -3993,7 +4136,7 @@ describe('migratePgInternal refusal boundary', () => {
 			const pool = poolFor(testClient);
 
 			await expect(
-				migratePgInternal(pool, desired, { externalIndexes }),
+				migratePgInternal(pool, desired, { schema: 'public', externalIndexes }),
 			).rejects.toMatchObject({
 				refusal: 'invalid-options',
 				detail: expect.stringContaining('externalIndexes[0]'),
@@ -4019,6 +4162,7 @@ describe('migratePgInternal refusal boundary', () => {
 
 		await expect(
 			migratePgInternal(pool, desired, {
+				schema: 'public',
 				externalIndexes: [{ table: 'users', name: 'idx_shared' }],
 			}),
 		).rejects.toMatchObject({ refusal: 'invalid-options' });
@@ -4036,6 +4180,7 @@ describe('migratePgInternal refusal boundary', () => {
 
 		await expect(
 			migratePgInternal(pool, desired, {
+				schema: 'public',
 				externalIndexes: [
 					{ table: 'users', name: 'x' },
 					{ table: 'orders', name: 'x' },
@@ -4067,6 +4212,7 @@ describe('migratePgInternal refusal boundary', () => {
 
 			await expect(
 				migratePgInternal(pool, modelWithTable('users'), {
+					schema: 'public',
 					externalIndexes: externalIndexes as never,
 				}),
 			).rejects.toMatchObject({ refusal: 'invalid-options' });
@@ -4082,6 +4228,7 @@ describe('migratePgInternal refusal boundary', () => {
 
 		await expect(
 			migratePgInternal(poolFor(), modelWithTable('users'), {
+				schema: 'public',
 				externalIndexes: [{ table: 'users', name: 'idx_users_absent' }],
 			}),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
@@ -4102,6 +4249,7 @@ describe('migratePgInternal refusal boundary', () => {
 
 		await expect(
 			migratePgInternal(poolFor(), modelWithTable('userProfiles'), {
+				schema: 'public',
 				dbCasing: 'snake_case',
 				externalIndexes: [
 					{ table: 'userProfiles', name: 'idx_user_profiles_external' },
@@ -4116,7 +4264,10 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel(), { fkAutoIndex: false }),
+			migratePgInternal(poolFor(), emptyModel(), {
+				schema: 'public',
+				fkAutoIndex: false,
+			}),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
@@ -4180,7 +4331,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 		});
@@ -4210,7 +4361,7 @@ describe('migratePgInternal refusal boundary', () => {
 			mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
 			await expect(
-				migratePgInternal(poolFor(), emptyModel()),
+				migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 			).resolves.toMatchObject({
 				kind: 'applied',
 			});
@@ -4232,7 +4383,10 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel(), { fkAutoIndex: false }),
+			migratePgInternal(poolFor(), emptyModel(), {
+				schema: 'public',
+				fkAutoIndex: false,
+			}),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
@@ -4248,7 +4402,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 		});
@@ -4271,7 +4425,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 		});
@@ -4309,6 +4463,7 @@ describe('migratePgInternal refusal boundary', () => {
 
 		await expect(
 			migratePgInternal(poolFor(), modelWithSequences(['orderNumber']), {
+				schema: 'public',
 				dbCasing: 'snake_case',
 			}),
 		).resolves.toMatchObject({ kind: 'applied' });
@@ -4327,7 +4482,10 @@ describe('migratePgInternal refusal boundary', () => {
 			};
 
 			await expect(
-				migratePgInternal(poolFor(), model, { dbCasing: 'snake_case' }),
+				migratePgInternal(poolFor(), model, {
+					schema: 'public',
+					dbCasing: 'snake_case',
+				}),
 			).rejects.toBeInstanceOf(SequenceNameMapKeyMismatchError);
 			expect(mocks.compare).not.toHaveBeenCalled();
 		},
@@ -4339,9 +4497,9 @@ describe('migratePgInternal refusal boundary', () => {
 			sequences: new Map([['order_sequence', { name: 'actual_sequence' }]]),
 		};
 
-		await expect(migratePgInternal(poolFor(), model)).rejects.toBeInstanceOf(
-			SequenceNameMapKeyMismatchError,
-		);
+		await expect(
+			migratePgInternal(poolFor(), model, { schema: 'public' }),
+		).rejects.toBeInstanceOf(SequenceNameMapKeyMismatchError);
 		expect(mocks.compare).not.toHaveBeenCalled();
 	});
 
@@ -4360,7 +4518,10 @@ describe('migratePgInternal refusal boundary', () => {
 			mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
 			await expect(
-				migratePgInternal(poolFor(), modelWithSequences([name]), { dbCasing }),
+				migratePgInternal(poolFor(), modelWithSequences([name]), {
+					schema: 'public',
+					dbCasing,
+				}),
 			).resolves.toMatchObject({ kind: 'applied' });
 		},
 	);
@@ -4392,7 +4553,9 @@ describe('migratePgInternal refusal boundary', () => {
 		);
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-server',
 			detail: expect.stringContaining('140000'),
@@ -4417,7 +4580,10 @@ describe('migratePgInternal refusal boundary', () => {
 			catalogueIdentity: { value: { oid: '1' } },
 		});
 		await expect(
-			migratePgInternal(poolFor(), model, { dbCasing: 'snake_case' }),
+			migratePgInternal(poolFor(), model, {
+				schema: 'public',
+				dbCasing: 'snake_case',
+			}),
 		).rejects.toBeInstanceOf(PgMigrateRefusalError);
 		expect(mocks.identity.mock.calls[0]?.[1]).toMatchObject({
 			name: 'user_profile',
@@ -4454,7 +4620,7 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).rejects.toMatchObject({
 			refusal: 'unmanaged-parent',
 		});
@@ -4475,7 +4641,9 @@ describe('migratePgInternal refusal boundary', () => {
 	it('returns no-drift only after ownership inspection', async () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 		mocks.identity.mockResolvedValue(undefined);
-		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
+		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -4520,7 +4688,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.identity.mockResolvedValue(undefined);
 
 		await expect(
-			migratePgInternal(poolFor(testClient), model),
+			migratePgInternal(poolFor(testClient), model, { schema: 'public' }),
 		).rejects.toMatchObject({
 			refusal: 'concurrent-drift',
 			detail: expect.stringContaining('users'),
@@ -4544,7 +4712,9 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 		mocks.identity.mockResolvedValue(undefined);
 
-		await expect(migratePgInternal(poolFor(), model)).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), model, { schema: 'public' }),
+		).rejects.toMatchObject({
 			refusal: 'concurrent-drift',
 			detail: expect.stringContaining('missing_sequence'),
 		});
@@ -4607,7 +4777,10 @@ describe('migratePgInternal refusal boundary', () => {
 		} as never);
 
 		await expect(
-			migratePgInternal(poolFor(), model, { dbCasing: 'snake_case' }),
+			migratePgInternal(poolFor(), model, {
+				schema: 'public',
+				dbCasing: 'snake_case',
+			}),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		expect(mocks.introspect).toHaveBeenCalledWith({
 			schema: 'public',
@@ -4624,7 +4797,9 @@ describe('migratePgInternal refusal boundary', () => {
 			},
 		);
 
-		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
+		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -4657,7 +4832,9 @@ describe('migratePgInternal refusal boundary', () => {
 			}),
 		);
 
-		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
+		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['create_table', 'create_table', 'create_table'],
 		});
@@ -4746,7 +4923,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 		});
@@ -4844,7 +5021,9 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes });
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
-		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
+		).resolves.toEqual({
 			kind: 'applied',
 			applied: [
 				'create_table',
@@ -4886,7 +5065,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 		});
@@ -4905,7 +5084,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 		});
@@ -4965,7 +5144,7 @@ describe('migratePgInternal refusal boundary', () => {
 			});
 
 			await expect(
-				migratePgInternal(poolFor(), emptyModel()),
+				migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 			});
@@ -4996,7 +5175,7 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining('users'),
@@ -5034,7 +5213,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 		});
@@ -5062,7 +5241,9 @@ describe('migratePgInternal refusal boundary', () => {
 			],
 		});
 
-		await expect(migratePgInternal(poolFor(), emptyModel())).rejects.toThrow(
+		await expect(
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
+		).rejects.toThrow(
 			'generator planning refuses add_check_constraint: missing typed check',
 		);
 		expect(mocks.execute).not.toHaveBeenCalled();
@@ -5150,7 +5331,7 @@ describe('migratePgInternal refusal boundary', () => {
 			mocks.compare.mockResolvedValue({ changes });
 
 			await expect(
-				migratePgInternal(poolFor(), emptyModel()),
+				migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: expect.stringContaining('fk_child_table_parent_external_id'),
@@ -5229,7 +5410,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 		});
@@ -5250,7 +5431,9 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).resolves.toEqual({
 			kind: 'partially-applied',
 			detail: 'second step failed',
@@ -5268,7 +5451,9 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.unlock.mockResolvedValue(false);
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		expect(testClient.release).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -5290,7 +5475,9 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).resolves.toEqual({
 			kind: 'transport-ambiguous',
 			detail: 'terminal commit acknowledgement was lost',
@@ -5315,7 +5502,7 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).rejects.toMatchObject({
 			refusal: 'execution-refused',
 			detail: 'claim needs reconciliation',
@@ -5335,7 +5522,9 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
+			}),
 		).rejects.toMatchObject({
 			refusal: 'execution-refused',
 			detail: 'the executor detail',
@@ -5354,7 +5543,9 @@ describe('migratePgInternal refusal boundary', () => {
 				stepFor(input),
 		);
 		await expect(
-			migratePgInternal(poolFor(), modelWithSequences(['declared_sequence'])),
+			migratePgInternal(poolFor(), modelWithSequences(['declared_sequence']), {
+				schema: 'public',
+			}),
 		).resolves.toMatchObject({
 			kind: 'applied',
 		});
@@ -5384,7 +5575,7 @@ describe('migratePgInternal refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [addColumn, createTable] });
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 		});
@@ -5422,6 +5613,7 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 		await expect(
 			migratePgInternal(poolFor(testClient), emptyModel(), {
+				schema: 'public',
 				mode: 'check',
 				steps: [
 					{

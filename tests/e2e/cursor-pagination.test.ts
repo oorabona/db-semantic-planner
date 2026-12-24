@@ -58,6 +58,7 @@ const model = schema({
 	authors: { id, label: 'text' },
 	snapshots: { id, payload: 'jsonb' },
 	shadow: { id, label: 'text' },
+	tasks: { id, done: { type: 'boolean', nullable: true } },
 	nodes: {
 		id,
 		parentId: ref('nodes', {
@@ -98,6 +99,8 @@ beforeAll(async () => {
 		CREATE TABLE snapshots (id integer PRIMARY KEY, payload jsonb NOT NULL);
 		CREATE TABLE shadow (id integer PRIMARY KEY, label text, __dbsp_cursor_0 integer);
 		INSERT INTO shadow VALUES (1, 'a', 1111), (2, 'b', 2222);
+		CREATE TABLE tasks (id integer PRIMARY KEY, done boolean);
+		INSERT INTO tasks VALUES (1, true), (2, false), (3, NULL), (4, true), (5, false);
 		CREATE FUNCTION __dbsp_cursor_0() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 9';
 		CREATE TABLE nodes (id integer PRIMARY KEY, parent_id integer REFERENCES nodes(id));
 		CREATE TABLE posts (
@@ -554,21 +557,13 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 					.columns(['id', 'title', exprRef('title').as('label')])
 					.where(lte('id', 4))
 					.orderBy('id');
-				expect(await read.all()).toEqual(
-					binary
-						? [
-								{ id: 3, title: '1:a', label: '2:a' },
-								{ id: 6, title: '1:b', label: '2:b' },
-								{ id: 9, title: null, label: null },
-								{ id: 12, title: null, label: null },
-							]
-						: [
-								{ id: 2, title: '1:a', label: '2:a' },
-								{ id: 4, title: '1:b', label: '2:b' },
-								{ id: 6, title: null, label: null },
-								{ id: 8, title: null, label: null },
-							],
-				);
+				// A `binary: true` pool answers in text too: the same text parsers run.
+				expect(await read.all()).toEqual([
+					{ id: 2, title: '1:a', label: '2:a' },
+					{ id: 4, title: '1:b', label: '2:b' },
+					{ id: 6, title: null, label: null },
+					{ id: 8, title: null, label: null },
+				]);
 				expect(query).toHaveBeenCalledTimes(1);
 				expect(parsedIds).toEqual([1, 2, 3, 4]);
 				expect(parsedText).toEqual([
@@ -582,9 +577,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				textFields = 0;
 				query.mockClear();
 				const first = await read.cursorPaginate({ limit: 1 });
-				expect(first.data).toEqual([
-					{ id: binary ? 3 : 2, title: '1:a', label: '2:a' },
-				]);
+				expect(first.data).toEqual([{ id: 2, title: '1:a', label: '2:a' }]);
 				expect(first.nextCursor).toBe(token({ id: 1 }));
 				expect(query).toHaveBeenCalledTimes(1);
 				expect(parsedIds.filter((value) => value === 1)).toEqual([1]);
@@ -601,9 +594,9 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 					limit: 1,
 					cursor: first.nextCursor,
 				});
-				expect(second.data).toEqual([
-					{ id: binary ? 6 : 4, title: '1:b', label: '2:b' },
-				]);
+				expect(second.data).toEqual([{ id: 4, title: '1:b', label: '2:b' }]);
+				expect(second.nextCursor).toBe(token({ id: 2 }));
+				expect(second.prevCursor).toBe(token({ id: 2 }));
 				expect(query).toHaveBeenCalledTimes(1);
 				expect(parsedIds.filter((value) => value === 2)).toEqual([2]);
 				expect(parsedText).toEqual([
@@ -950,10 +943,10 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				.orderBy('id');
 			const complete = await read.all();
 			expect(complete).toEqual([
-				{ id: 1, rank: '1' },
-				{ id: 2, rank: '2' },
-				{ id: 3, rank: '3' },
-				{ id: 4, rank: '4' },
+				{ id: 1, rank: 1n },
+				{ id: 2, rank: 2n },
+				{ id: 3, rank: 3n },
+				{ id: 4, rank: 4n },
 			]);
 			submitted.length = 0;
 
@@ -1033,9 +1026,9 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				cursor: first.nextCursor,
 			});
 			expect([...first.data, ...last.data]).toEqual([
-				{ title: 'a', rank: '1' },
-				{ title: 'b', rank: '2' },
-				{ title: null, rank: '3' },
+				{ title: 'a', rank: 1n },
+				{ title: 'b', rank: 2n },
+				{ title: null, rank: 3n },
 			]);
 		});
 
@@ -1056,8 +1049,8 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				limit: 1,
 				cursor: first.nextCursor,
 			});
-			expect(first.data).toEqual([{ title: 'b', rank: '1', n: '2' }]);
-			expect(last.data).toEqual([{ title: null, rank: '2', n: '2' }]);
+			expect(first.data).toEqual([{ title: 'b', rank: 1n, n: 2n }]);
+			expect(last.data).toEqual([{ title: null, rank: 2n, n: 2n }]);
 		});
 
 		it('compares a floating sort key as a number', async () => {
@@ -1067,10 +1060,10 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				.columns(['id', rowNumber().orderBy('id').as('rank')])
 				.orderBy('rating');
 			let page = await read.cursorPaginate({ limit: 1 });
-			expect(page.data).toEqual([{ id: 1, rank: '1' }]);
+			expect(page.data).toEqual([{ id: 1, rank: 1n }]);
 			for (const id of [2, 4, 3, 5]) {
 				page = await read.cursorPaginate({ limit: 1, cursor: page.nextCursor });
-				expect(page.data).toEqual([{ id, rank: String(id) }]);
+				expect(page.data).toEqual([{ id, rank: BigInt(id) }]);
 			}
 			expect(page.nextCursor).toBeNull();
 		});
@@ -1089,12 +1082,12 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				cursor: first.nextCursor,
 			});
 			expect(first.data).toEqual([
-				{ id: 1, rank: '1' },
-				{ id: 5, rank: '5' },
+				{ id: 1, rank: 1n },
+				{ id: 5, rank: 5n },
 			]);
 			expect(second.data).toEqual([
-				{ id: 2, rank: '2' },
-				{ id: 3, rank: '3' },
+				{ id: 2, rank: 2n },
+				{ id: 3, rank: 3n },
 			]);
 		});
 
@@ -1108,7 +1101,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			expect(
 				(await read.cursorPaginate({ limit: 4, cursor: first.nextCursor }))
 					.data,
-			).toEqual([{ id: 5, __dbsp_sort_0: '5' }]);
+			).toEqual([{ id: 5, __dbsp_sort_0: 5n }]);
 		});
 
 		it('numbers rows within their partition', async () => {
@@ -1124,7 +1117,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			expect(
 				(await read.cursorPaginate({ limit: 4, cursor: first.nextCursor }))
 					.data,
-			).toEqual([{ id: 5, rank: '2' }]);
+			).toEqual([{ id: 5, rank: 2n }]);
 		});
 
 		it.each([
@@ -1142,7 +1135,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			expect(
 				(await read.cursorPaginate({ limit: 4, cursor: first.nextCursor }))
 					.data,
-			).toEqual([{ id: 5, rank: '5' }]);
+			).toEqual([{ id: 5, rank: 5n }]);
 		});
 
 		it('keeps a scalar subquery beside a window', async () => {
@@ -1159,7 +1152,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			expect(
 				(await read.cursorPaginate({ limit: 4, cursor: first.nextCursor }))
 					.data,
-			).toEqual([{ id: 5, rank: '5', authors: '4' }]);
+			).toEqual([{ id: 5, rank: 5n, authors: 4n }]);
 		});
 
 		it("keeps the plain query for abs(score) and the raw text 'over'", async () => {
@@ -1199,7 +1192,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				cursor: first.nextCursor,
 			});
 			expect(last.data).toMatchObject([
-				{ id: 2, rank: '2', children: [{ id: 2, children: [{ id: 4 }] }] },
+				{ id: 2, rank: 2n, children: [{ id: 2, children: [{ id: 4 }] }] },
 			]);
 			expect([...first.data, ...last.data]).toEqual(complete);
 		});
@@ -1222,7 +1215,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			expect(last.data[0]).toMatchObject({
 				id: 4,
 				score: 40,
-				rank: '4',
+				rank: 4n,
 				author: { id: 4, label: 'b' },
 			});
 		});
@@ -1349,7 +1342,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				if (key === 'posts.author') {
 					return ['posts.title', { ...relation, name: 'title' }];
 				}
-				if (key === 'authors.author_posts') {
+				if (key === 'authors.posts') {
 					return ['authors.title_posts', { ...relation, name: 'title_posts' }];
 				}
 				return [key, relation];
@@ -1451,6 +1444,52 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		expect(second.nextCursor).toBeNull();
 	});
 
+	it('resumes from a boolean key, true, false or NULL', async () => {
+		const db = await orm();
+		const read = db
+			.select('tasks')
+			.columns(['id'])
+			.orderBy('done')
+			.orderBy('id');
+		const positions = [
+			{ done: false, id: 2 },
+			{ done: false, id: 5 },
+			{ done: true, id: 1 },
+			{ done: true, id: 4 },
+		];
+		let cursor: string | null = null;
+		for (const position of positions) {
+			const page = await read.cursorPaginate({ limit: 1, cursor });
+			expect(page.data).toEqual([{ id: position.id }]);
+			expect(page.nextCursor).toBe(token(position));
+			cursor = page.nextCursor;
+		}
+		const last = await read.cursorPaginate({ limit: 1, cursor });
+		expect(last.data).toEqual([{ id: 3 }]);
+		expect(last.nextCursor).toBeNull();
+		expect(last.prevCursor).toBe(token({ done: null, id: 3 }));
+	});
+
+	it('counts the groups of the scoped schema for offset pages', async () => {
+		const db = await orm();
+		const read = db
+			.select('tasks')
+			.columns(['id'])
+			.groupBy(['id'])
+			.orderBy('id');
+		expect(await read.paginate({ page: 2, perPage: 3 })).toEqual({
+			data: [{ id: 4 }, { id: 5 }],
+			pagination: {
+				page: 2,
+				perPage: 3,
+				total: 5,
+				totalPages: 2,
+				hasNextPage: false,
+				hasPrevPage: true,
+			},
+		});
+	});
+
 	it('keeps a PostgreSQL floating value exact at lower output precision', async () => {
 		const db = await orm();
 		await db.transaction(async (tx) => {
@@ -1534,9 +1573,10 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			.count('id', 'n')
 			.orderBy('title');
 		const a = await grouped.cursorPaginate({ limit: 1 });
+		expect(a.data).toEqual([{ title: 'a', n: 1n }]);
 		expect(
 			(await grouped.cursorPaginate({ limit: 1, cursor: a.nextCursor })).data,
-		).toEqual([{ title: 'b', n: '2' }]);
+		).toEqual([{ title: 'b', n: 2n }]);
 		const direct = db
 			.select('posts')
 			.columns(['title'])
@@ -1658,6 +1698,19 @@ describe.each([false, true])(
 			});
 			expect(submitted[0]?.sql).toMatch(/LIMIT 0$/);
 		});
+
+		it.each([-1, 1.5, Number.NaN])(
+			'refuses the cap %s of a hook before dispatch',
+			async (cap) => {
+				const db = await orm(limitHooks(cap, 0, bound));
+				await expect(
+					db.select('posts').orderBy('id').cursorPaginate({ limit: 2 }),
+				).rejects.toThrow(
+					'SQL LIMIT and OFFSET must be non-negative safe integers',
+				);
+				expect(submitted).toEqual([]);
+			},
+		);
 
 		it('refuses a positive cap below the required lookahead before dispatch', async () => {
 			const db = await orm(limitHooks(2, 0, bound));

@@ -78,9 +78,22 @@ describe('declared relation column final target', () => {
 		const result = compile('posts | select author.missing.path', schema);
 		expect(result.success).toBe(false);
 		expect(result.errors[0]?.message).toBe(
-			"Relation 'missing' is not declared on table 'users'.",
+			"'author.missing.path': 'missing' is not a relation of table 'users'. Relations: 'file'.",
 		);
 	});
+});
+it('refuses an undeclared name in a quantifier, and leaves a dotted condition to the ORM', () => {
+	expect(compile('posts | where some(users, id = 1)', schema)).toMatchObject({
+		success: false,
+		errors: [
+			{
+				code: 'ERR-SEM-007',
+				message:
+					"some('users'): 'users' is not a relation of table 'posts'. Write 'author', or name this relation 'users' in the schema with as.",
+			},
+		],
+	});
+	expect(compile('posts | where users.id = 1', schema).success).toBe(true);
 });
 it('validates many-to-many leaves against the final target', () => {
 	const relation = {

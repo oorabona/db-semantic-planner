@@ -3,9 +3,19 @@
  * Covers FIND-016 through FIND-020.
  */
 
-import type { PinnedConnectionOptions } from '@dbsp/types';
+import type {
+	CompiledQuery,
+	PinnedConnectionOptions,
+	QueryIntent,
+} from '@dbsp/types';
+import {
+	enableCursorReads,
+	recordCursorCells,
+	recordCursorSlots,
+} from '@dbsp/types/internal';
 import { describe, expect, it, vi } from 'vitest';
 import type { Adapter, Dump, TransactionOptions } from '../adapter.js';
+import { InvalidOperationError } from './errors.js';
 import { createHookManager } from './hooks.js';
 import { createOrm } from './orm.js';
 import { ref, schema } from './schema.js';
@@ -69,60 +79,58 @@ function createSpyAdapter(executeResult: unknown[] = []) {
 	return adapter;
 }
 
-describe('FIND-016: exists() respects lenient-mode ambiguity resolution', () => {
-	it('all() auto-resolves ambiguous relation in lenient mode', () => {
-		const orm = createOrm({
-			adapter: createSpyAdapter(),
-			schema: ambiguousSchema,
-			strictMode: false,
-		});
-		expect(() => orm.select('users').include('posts').plan()).not.toThrow();
+/** A spy adapter that returns the ordering value of each row beside the row. */
+function createCursorAdapter(
+	rows: readonly { id: number }[],
+	convert = (id: number) => id,
+) {
+	const adapter = createSpyAdapter();
+	vi.mocked(adapter.compile).mockImplementation(() => {
+		const query = {
+			sql: 'SELECT * FROM "users"',
+			parameters: [],
+		} as unknown as CompiledQuery;
+		recordCursorSlots(query, [
+			{ key: 'id', output: 'id', encoding: 'integer' },
+		]);
+		return query;
 	});
-	it('exists() auto-resolves in lenient mode (REGRESSION GATE)', async () => {
-		const orm = createOrm({
+	vi.mocked(adapter.execute).mockImplementation(async () =>
+		rows.map(({ id }) => {
+			const row = { id: convert(id) };
+			recordCursorCells(row, [String(id)]);
+			return row as never;
+		}),
+	);
+	enableCursorReads(adapter);
+	return adapter;
+}
+
+describe('FIND-016: exists() plans its intent as plan() does', () => {
+	it('exists() and existsDump() refuse a name that no relation bears', async () => {
+		const query = createOrm({
 			adapter: createSpyAdapter([{ exists: true }]),
 			schema: ambiguousSchema,
-			strictMode: false,
-		});
-		await expect(orm.select('users').include('posts').exists()).resolves.toBe(
-			true,
-		);
+		})
+			.select('users')
+			.include('posts');
+		const refusal =
+			"include('posts'): 'posts' is not a relation of table 'users'.";
+		expect(() => query.existsDump()).toThrow(refusal);
+		await expect(query.exists()).rejects.toThrow(refusal);
 	});
-	it('existsDump() does not throw in lenient mode (REGRESSION GATE)', () => {
-		const orm = createOrm({
-			adapter: createSpyAdapter(),
-			schema: ambiguousSchema,
-			strictMode: false,
-		});
-		expect(() =>
-			orm.select('users').include('posts').existsDump(),
-		).not.toThrow();
-	});
-	it('existsDump() returns a Dump (planWithAmbiguityHandling smoke test)', () => {
-		// existsDump() uses planWithAmbiguityHandling — verify it produces a Dump
-		// without throwing. The plan field is the adapter's mock object.
+	it('existsDump() returns a Dump', () => {
+		// The plan field is the adapter's mock object.
 		const adapter = createSpyAdapter();
 		const orm = createOrm({
 			adapter,
 			schema: ambiguousSchema,
-			strictMode: false,
 		});
 		const dump = orm.select('users').existsDump();
 		expect(dump).toBeDefined();
 		expect(typeof dump.sql).toBe('string');
 		// plan field present (mock returns {})
 		expect(dump.plan).toBeDefined();
-	});
-	it('exists() resolves for a simple (non-include) query in strict mode', async () => {
-		// exists() strips includes before planning, so include-based ambiguity
-		// is never presented to the planner from this path. A basic exists() in
-		// strict mode must still work.
-		const orm = createOrm({
-			adapter: createSpyAdapter([{ exists: true }]),
-			schema: ambiguousSchema,
-			strictMode: true,
-		});
-		await expect(orm.select('users').exists()).resolves.toBe(true);
 	});
 });
 
@@ -461,7 +469,7 @@ describe('M-1 regression: paginate() count wraps GROUP BY as subquery', () => {
 		).executeRaw = vi.fn(async (sql: string) => {
 			executeRawCallCount++;
 			countSql = sql;
-			return [{ _count: 3 }]; // 3 distinct groups
+			return [{ _count: '3' }]; // 3 distinct groups
 		});
 
 		const orm = createOrm({ adapter, schema: simpleSchema });
@@ -473,8 +481,10 @@ describe('M-1 regression: paginate() count wraps GROUP BY as subquery', () => {
 		// The count should be 3 (from the subquery-wrapped count), not the first group count
 		expect(result.pagination.total).toBe(3);
 		// The count SQL must wrap the base query as a subquery (not a plain GROUP BY count)
-		// Format: SELECT COUNT(*) AS "_count" FROM (base_sql) _count_subq
-		expect(countSql).toMatch(/^SELECT COUNT\(\*\) AS "_count" FROM \(/);
+		// Format: SELECT CAST(COUNT(*) AS text) AS "_count" FROM (base_sql) _count_subq
+		expect(countSql).toMatch(
+			/^SELECT CAST\(COUNT\(\*\) AS text\) AS "_count" FROM \(/,
+		);
 		expect(countSql).toMatch(/\) _count_subq$/);
 		expect(executeRawCallCount).toBe(1);
 	});
@@ -483,7 +493,7 @@ describe('M-1 regression: paginate() count wraps GROUP BY as subquery', () => {
 describe('FIND-019: cursorPaginate buildCursor with field-based orderBy', () => {
 	it('string orderBy field encoded in cursor (positive path)', async () => {
 		const rows = [{ id: 11 }, { id: 12 }];
-		const adapter = createSpyAdapter(rows);
+		const adapter = createCursorAdapter(rows);
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const cursor = Buffer.from(JSON.stringify({ id: 10 }), 'utf-8').toString(
 			'base64',
@@ -493,15 +503,12 @@ describe('FIND-019: cursorPaginate buildCursor with field-based orderBy', () => 
 			.orderBy('id')
 			.cursorPaginate({ cursor, limit: 2, direction: 'forward' });
 		expect(result.data).toHaveLength(2);
-		if (result.prevCursor) {
-			const decoded = JSON.parse(
-				Buffer.from(result.prevCursor, 'base64').toString('utf-8'),
-			);
-			expect(decoded).toHaveProperty('id');
-		}
+		expect(result.prevCursor).toBe(
+			Buffer.from('{"id":11}', 'utf-8').toString('base64'),
+		);
 	});
 	it('empty result set: no cursor built, no throw', async () => {
-		const adapter = createSpyAdapter([]);
+		const adapter = createCursorAdapter([]);
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const result = await orm
 			.select('users')
@@ -511,10 +518,69 @@ describe('FIND-019: cursorPaginate buildCursor with field-based orderBy', () => 
 		expect(result.nextCursor).toBeNull();
 		expect(result.prevCursor).toBeNull();
 	});
+	it('builds the cursor from the database value when the result column is converted', async () => {
+		const adapter = createCursorAdapter([{ id: 1 }, { id: 2 }], (id) => id * 2);
+		const orm = createOrm({ adapter, schema: simpleSchema });
+		const page = await orm
+			.select('users')
+			.orderBy('id')
+			.cursorPaginate({ limit: 1 });
+		expect(page.data).toEqual([{ id: 2 }]);
+		expect(page.nextCursor).toBe(
+			Buffer.from('{"id":1}', 'utf-8').toString('base64'),
+		);
+	});
+	it('refuses a page without orderBy before compiling it', async () => {
+		const adapter = createCursorAdapter([]);
+		const orm = createOrm({ adapter, schema: simpleSchema });
+		const error = await orm
+			.select('users')
+			.cursorPaginate({ limit: 5 })
+			.catch((e) => e);
+		expect(error).toBeInstanceOf(InvalidOperationError);
+		expect(error.message).toBe(
+			'Invalid cursorPaginate: Cursor pagination requires an orderBy clause on a row query',
+		);
+		expect(adapter.compile).not.toHaveBeenCalled();
+	});
+	it('uses the orderBy that a beforeQuery hook adds', async () => {
+		const adapter = createCursorAdapter([{ id: 1 }, { id: 2 }]);
+		const hooks = createHookManager().beforeQuery((ctx) => ({
+			...ctx,
+			intent: {
+				...ctx.intent,
+				orderBy: [{ field: 'id', direction: 'asc' }],
+			} as QueryIntent,
+		}));
+		const page = await createOrm({ adapter, schema: simpleSchema, hooks })
+			.select('users')
+			.cursorPaginate({ limit: 1 });
+		expect(page.data).toEqual([{ id: 1 }]);
+		expect(page.nextCursor).toBe(
+			Buffer.from('{"id":1}', 'utf-8').toString('base64'),
+		);
+	});
+	it('refuses a page whose orderBy a beforeQuery hook removes', async () => {
+		const adapter = createCursorAdapter([]);
+		const hooks = createHookManager().beforeQuery((ctx) => {
+			const { orderBy: _, ...intent } = ctx.intent as QueryIntent;
+			return { ...ctx, intent };
+		});
+		const error = await createOrm({ adapter, schema: simpleSchema, hooks })
+			.select('users')
+			.orderBy('id')
+			.cursorPaginate({ limit: 5 })
+			.catch((e) => e);
+		expect(error).toBeInstanceOf(InvalidOperationError);
+		expect(error.message).toBe(
+			'Invalid cursorPaginate: Cursor pagination requires an orderBy clause on a row query',
+		);
+		expect(adapter.compile).not.toHaveBeenCalled();
+	});
 	it('L-3: limit=0 returns empty page without throwing (hasNextPage=true when rows exist)', async () => {
 		// DB returns 1 row (limit+1 = 0+1 = 1) — the "extra" row proves there IS a next page.
 		// The caller gets data=[], hasNextPage=true.
-		const adapter = createSpyAdapter([{ id: 1 }]);
+		const adapter = createCursorAdapter([{ id: 1 }]);
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const result = await orm
 			.select('users')
@@ -524,7 +590,7 @@ describe('FIND-019: cursorPaginate buildCursor with field-based orderBy', () => 
 		expect(result.hasNextPage).toBe(true);
 	});
 	it('L-3: limit=0 with empty DB returns empty page with hasNextPage=false', async () => {
-		const adapter = createSpyAdapter([]);
+		const adapter = createCursorAdapter([]);
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const result = await orm
 			.select('users')
@@ -538,7 +604,7 @@ describe('FIND-019: cursorPaginate buildCursor with field-based orderBy', () => 
 describe('FIND-020: backward cursor inverts ORDER BY and reverses result', () => {
 	it('backward+asc: reversed to ASC for caller (REGRESSION GATE)', async () => {
 		const dbRows = [{ id: 49 }, { id: 48 }, { id: 47 }, { id: 46 }, { id: 45 }];
-		const adapter = createSpyAdapter(dbRows);
+		const adapter = createCursorAdapter(dbRows);
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const cursor = Buffer.from(JSON.stringify({ id: 50 }), 'utf-8').toString(
 			'base64',
@@ -553,7 +619,7 @@ describe('FIND-020: backward cursor inverts ORDER BY and reverses result', () =>
 	});
 	it('backward+desc: reversed to DESC for caller', async () => {
 		const dbRows = [{ id: 51 }, { id: 52 }, { id: 53 }, { id: 54 }, { id: 55 }];
-		const adapter = createSpyAdapter(dbRows);
+		const adapter = createCursorAdapter(dbRows);
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const cursor = Buffer.from(JSON.stringify({ id: 50 }), 'utf-8').toString(
 			'base64',
@@ -574,7 +640,7 @@ describe('FIND-020: backward cursor inverts ORDER BY and reverses result', () =>
 			{ id: 45 },
 			{ id: 44 },
 		];
-		const adapter = createSpyAdapter(dbRows);
+		const adapter = createCursorAdapter(dbRows);
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const cursor = Buffer.from(JSON.stringify({ id: 50 }), 'utf-8').toString(
 			'base64',
@@ -590,7 +656,7 @@ describe('FIND-020: backward cursor inverts ORDER BY and reverses result', () =>
 	});
 	it('forward cursor: rows unchanged (control)', async () => {
 		const rows = [{ id: 51 }, { id: 52 }, { id: 53 }];
-		const adapter = createSpyAdapter(rows);
+		const adapter = createCursorAdapter(rows);
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const cursor = Buffer.from(JSON.stringify({ id: 50 }), 'utf-8').toString(
 			'base64',
@@ -613,7 +679,7 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 		// prevCursor MUST encode row 46 (lowest/backward-most).
 		// The pre-fix bug had these two swapped.
 		const dbRows = [{ id: 49 }, { id: 48 }, { id: 47 }, { id: 46 }, { id: 45 }]; // 5 rows for limit=4
-		const adapter = createSpyAdapter(dbRows);
+		const adapter = createCursorAdapter(dbRows);
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const cursor50 = Buffer.from(JSON.stringify({ id: 50 }), 'utf-8').toString(
 			'base64',
@@ -645,7 +711,7 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 		// Secondary regression gate: after the swap fix, nextCursor must always encode
 		// a value >= prevCursor for ASC sort. If they are swapped, nextDecoded.id < prevDecoded.id.
 		const dbRows = [{ id: 44 }, { id: 43 }, { id: 42 }, { id: 41 }, { id: 40 }]; // 5 rows for limit=4
-		const adapter = createSpyAdapter(dbRows);
+		const adapter = createCursorAdapter(dbRows);
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const cursor45 = Buffer.from(JSON.stringify({ id: 45 }), 'utf-8').toString(
 			'base64',
@@ -849,7 +915,7 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 		'$direction, $page: cursors and flags agree',
 		async ({ direction, limit, rows, cursor, expected }) => {
 			const orm = createOrm({
-				adapter: createSpyAdapter(rows.map((id) => ({ id }))),
+				adapter: createCursorAdapter(rows.map((id) => ({ id }))),
 				schema: simpleSchema,
 			});
 
@@ -866,10 +932,10 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 		},
 	);
 
-	it('forward-then-backward round-trip: prevCursor from forward page encodes first row', async () => {
+	it('prevCursor from a forward page encodes its first row', async () => {
 		// Forward page: data=[51,52,53], hasMore=true (extra row 54 present)
 		const forwardDbRows = [{ id: 51 }, { id: 52 }, { id: 53 }, { id: 54 }]; // 4 rows for limit=3
-		const adapter = createSpyAdapter(forwardDbRows);
+		const adapter = createCursorAdapter(forwardDbRows);
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const cursor50 = Buffer.from(JSON.stringify({ id: 50 }), 'utf-8').toString(
 			'base64',

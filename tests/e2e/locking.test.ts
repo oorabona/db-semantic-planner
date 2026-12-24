@@ -242,6 +242,72 @@ describe('E15 — Row-level locking', () => {
 		}
 	});
 
+	it('withAdvisoryLock releases a lock whose grant the boolean parser hides (#1733)', async () => {
+		const key = 341_001_733n;
+		const received: string[] = [];
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+			types: {
+				getTypeParser: ((oid: number, format?: 'text') =>
+					oid === 16
+						? (value: string) => {
+								received.push(value);
+								return value === 't' ? 1 : 0;
+							}
+						: pg.types.getTypeParser(
+								oid,
+								format,
+							)) as typeof pg.types.getTypeParser,
+			},
+		});
+		const client = await pool.connect();
+		const session = async () =>
+			(await client.query('SELECT pg_backend_pid() AS pid')).rows;
+		try {
+			const before = await session();
+			// Another lock of the same session, which the refusal must not free.
+			const kept = 341_001_734n;
+			await client.query('SELECT pg_advisory_lock($1)', [kept]);
+			const callback = vi.fn();
+			await expect(
+				createPgAdapter(client, { borrowedClient: true }).withAdvisoryLock(
+					key,
+					callback,
+					{ wait: 'try' },
+				),
+			).rejects.toThrow(
+				/the database returned a boolean and the driver gave a value of type number/,
+			);
+			expect(callback).not.toHaveBeenCalled();
+			// The session that failed is still open: only an unlock frees the lock.
+			expect(received[0]).toBe('t');
+			expect(await session()).toEqual(before);
+			const contender = await (await getTestPool()).connect();
+			try {
+				const lock = await contender.query<{ locked: boolean }>(
+					'SELECT pg_try_advisory_lock($1) AS locked',
+					[key],
+				);
+				expect(lock.rows).toEqual([{ locked: true }]);
+				const other = await contender.query<{ locked: boolean }>(
+					'SELECT pg_try_advisory_lock($1) AS locked',
+					[kept],
+				);
+				expect(other.rows).toEqual([{ locked: false }]);
+			} finally {
+				try {
+					await contender.query('SELECT pg_advisory_unlock_all()');
+				} finally {
+					contender.release();
+				}
+			}
+		} finally {
+			client.release();
+			await pool.end();
+		}
+	});
+
 	it('FOR SHARE executes without error', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ model: jobSchema.model, adapter });
@@ -417,7 +483,6 @@ describe('E15 — Row-level locking', () => {
 							model: jobSchema.model,
 							borrowedClient: true,
 						}),
-						suppressDxWarnings: true,
 					});
 					const orm = scoped ? base.withSchema(SCHEMA) : base;
 					await reader.query('BEGIN');

@@ -69,6 +69,7 @@ export type DriftType =
 	| 'comment_mismatch'
 	// Extensions & Sequences
 	| 'missing_extension'
+	| 'extension_schema_mismatch'
 	| 'missing_sequence'
 	| 'sequence_mismatch'
 	// Constraints
@@ -172,6 +173,10 @@ const CHANGE_TO_DRIFT: Record<
 	// Extensions & Sequences
 	create_extension: { type: 'missing_extension', severity: 'error' },
 	drop_extension: { type: 'missing_extension', severity: 'info' },
+	extension_schema_mismatch: {
+		type: 'extension_schema_mismatch',
+		severity: 'error',
+	},
 	create_sequence: { type: 'missing_sequence', severity: 'warning' },
 	alter_sequence: { type: 'sequence_mismatch', severity: 'warning' },
 	drop_sequence: { type: 'missing_sequence', severity: 'info' },
@@ -280,6 +285,7 @@ export function verifyFromDiff(
 const RAW_CATALOGUE_TEXT: ReadonlySet<DriftIssue['type']> = new Set([
 	'fk_not_enforced',
 	'fk_name_mismatch',
+	'extension_schema_mismatch',
 	'missing_unique_constraint',
 	'unique_constraint_mismatch',
 	'missing_unique_in_schema',

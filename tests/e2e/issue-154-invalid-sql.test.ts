@@ -263,11 +263,11 @@ describe('FIX-154 invalid SQL regressions', () => {
 
 		const rows = (await query.execute()) as Array<{
 			targetId: number;
-			count: string;
+			count: bigint;
 		}>;
 		expect(rows).toEqual([
-			{ targetId: 500, count: '2' },
-			{ targetId: 600, count: '1' },
+			{ targetId: 500, count: 2n },
+			{ targetId: 600, count: 1n },
 		]);
 	});
 });

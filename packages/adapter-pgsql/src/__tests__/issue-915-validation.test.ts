@@ -47,15 +47,13 @@ describe('#915 include validation', () => {
 			),
 		).toEqual({ columns: ['title'], fallback: false });
 	});
-	it('refuses circular includes in strict and lenient planning', () => {
-		for (const strictMode of [true, false]) {
-			const orm = createOrm({ model, adapter, strictMode });
-			expect(() =>
-				asExternalReport(
-					orm.select('users').include('posts.author.posts').plan(),
-				),
-			).toThrowError('Invalid include: Circular include detected: users.posts');
-		}
+	it('refuses circular includes', () => {
+		const orm = createOrm({ model, adapter });
+		expect(() =>
+			asExternalReport(
+				orm.select('users').include('posts.author.posts').plan(),
+			),
+		).toThrowError('Invalid include: Circular include detected: users.posts');
 	});
 	it('refuses recorded non-unique ordering on a modeled keyless target', () => {
 		const keyless = new Proxy(model, {

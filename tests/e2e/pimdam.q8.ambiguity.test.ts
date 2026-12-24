@@ -17,13 +17,7 @@
  * - Products have author_id → author, reviewer_id → reviewer relations to users
  */
 
-import {
-	AmbiguousRelationError,
-	and,
-	createOrm,
-	eq,
-	type RelationHints,
-} from '@dbsp/core';
+import { and, createOrm, eq, type RelationHints } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -511,180 +505,35 @@ describe('Q8: Ambiguity via/role', () => {
 		});
 	});
 
-	describe('Q8-07: Strict mode ambiguity errors (E2E-002 Q8-03)', () => {
-		/**
-		 * Tests strict mode behavior with real PostgreSQL database.
-		 * In strict mode, ambiguous relations must be resolved explicitly.
-		 *
-		 * Schema ambiguity:
-		 * - products.author_id → users (author relation)
-		 * - products.reviewer_id → users (reviewer relation)
-		 *
-		 * When querying from products and including 'users', the ORM cannot
-		 * determine which relation to use. In strict mode, this throws.
-		 */
-
-		it('should throw AmbiguousRelationError in strict mode when including users without via hint', async () => {
+	describe('Q8-07: a table name is not a relation name (E2E-002 Q8-03)', () => {
+		it('refuses the table name and names both relations to it', async () => {
 			const adapter = await getTestAdapter();
-			const orm = createOrm({
-				model: pimdamExtendedModel,
-				adapter,
-				strictMode: true,
-			});
-
-			// products has both author and reviewer relations to users
-			expect(() => {
-				orm.withSchema(SCHEMA).select('products').include('users').plan();
-			}).toThrow(AmbiguousRelationError);
-		});
-
-		it('should include sourceTable in AmbiguousRelationError', async () => {
-			const adapter = await getTestAdapter();
-			const orm = createOrm({
-				model: pimdamExtendedModel,
-				adapter,
-				strictMode: true,
-			});
-
-			try {
-				orm.withSchema(SCHEMA).select('products').include('users').plan();
-				expect.fail('Should have thrown AmbiguousRelationError');
-			} catch (error) {
-				expect(error).toBeInstanceOf(AmbiguousRelationError);
-				expect((error as AmbiguousRelationError).sourceTable).toBe('products');
-			}
-		});
-
-		it('should include targetTable in AmbiguousRelationError', async () => {
-			const adapter = await getTestAdapter();
-			const orm = createOrm({
-				model: pimdamExtendedModel,
-				adapter,
-				strictMode: true,
-			});
-
-			try {
-				orm.withSchema(SCHEMA).select('products').include('users').plan();
-				expect.fail('Should have thrown AmbiguousRelationError');
-			} catch (error) {
-				expect(error).toBeInstanceOf(AmbiguousRelationError);
-				expect((error as AmbiguousRelationError).targetTable).toBe('users');
-			}
-		});
-
-		it('should provide available relation options in error', async () => {
-			const adapter = await getTestAdapter();
-			const orm = createOrm({
-				model: pimdamExtendedModel,
-				adapter,
-				strictMode: true,
-			});
-
-			try {
-				orm.withSchema(SCHEMA).select('products').include('users').plan();
-				expect.fail('Should have thrown AmbiguousRelationError');
-			} catch (error) {
-				expect(error).toBeInstanceOf(AmbiguousRelationError);
-				const options = (error as AmbiguousRelationError).options;
-				// Should contain both author and reviewer relation names
-				expect(options).toContain('author');
-				expect(options).toContain('reviewer');
-			}
-		});
-
-		it('should provide helpful error message with disambiguation hint', async () => {
-			const adapter = await getTestAdapter();
-			const orm = createOrm({
-				model: pimdamExtendedModel,
-				adapter,
-				strictMode: true,
-			});
-
-			try {
-				orm.withSchema(SCHEMA).select('products').include('users').plan();
-				expect.fail('Should have thrown AmbiguousRelationError');
-			} catch (error) {
-				expect(error).toBeInstanceOf(AmbiguousRelationError);
-				const err = error as AmbiguousRelationError;
-				// Message is generic (information-leak-safe). Disambiguation
-				// detail lives in structured fields: sourceTable / targetTable
-				// / options — callers build the "via" hint from those.
-				expect(err.message).toBe('Ambiguous relation');
-				expect(err.sourceTable).toBe('products');
-				expect(err.targetTable).toBe('users');
-				expect(err.options.length).toBeGreaterThan(0);
-			}
-		});
-
-		it('should not throw when via hint resolves ambiguity', async () => {
-			const adapter = await getTestAdapter();
-			const orm = createOrm({
-				model: pimdamExtendedModel,
-				adapter,
-				strictMode: true,
-			});
-
-			// Using via: 'author' resolves the ambiguity
-			expect(() => {
-				orm
-					.withSchema(SCHEMA)
-					.select('products')
-					.include('users', { via: 'author' })
-					.plan();
-			}).not.toThrow();
-
-			// Using via: 'reviewer' also resolves it
-			expect(() => {
-				orm
-					.withSchema(SCHEMA)
-					.select('products')
-					.include('users', { via: 'reviewer' })
-					.plan();
-			}).not.toThrow();
-		});
-
-		it('should work in lenient mode (default) with warning instead of error', async () => {
-			const adapter = await getTestAdapter();
-			const orm = createOrm({
-				model: pimdamExtendedModel,
-				adapter,
-				strictMode: false, // Default/lenient mode
-			});
-
-			// Should not throw
-			const planReport = orm
-				.withSchema(SCHEMA)
-				.select('products')
-				.include('users')
-				.plan();
-
-			// Should have ambiguity warning
-			const ambiguityWarning = planReport.warnings.find(
-				(w) => w.code === 'AMBIGUOUS_RELATION',
+			const orm = createOrm({ model: pimdamExtendedModel, adapter });
+			expect(() =>
+				orm.withSchema(SCHEMA).select('products').include('users').plan(),
+			).toThrow(
+				"include('users'): 'users' is not a relation of table 'products'. Relations to 'users': 'author', 'reviewer'.",
 			);
-			expect(ambiguityWarning).toBeDefined();
 		});
 
-		it('should execute query successfully when ambiguity is resolved with via hint', async () => {
+		it.each([
+			['author', 'Alice Author'],
+			['reviewer', 'Bob Reviewer'],
+		] as const)('reads the rows of via: %s', async (via, name) => {
 			const adapter = await getTestAdapter();
-			const orm = createOrm({
-				model: pimdamExtendedModel,
-				adapter,
-				strictMode: true,
-			});
-
-			// Execute real query with resolved ambiguity
+			const orm = createOrm({ model: pimdamExtendedModel, adapter });
 			const products = await orm
 				.withSchema(SCHEMA)
 				.select('products')
 				.where(eq('sku', 'WIDGET-001'))
-				.include('users', { via: 'author' })
-				.columns(['id', 'sku'])
+				.include('users', { via })
 				.execute();
-
-			const results = products as { sku: string }[];
-			expect(results.length).toBe(1);
-			expect(results[0]!.sku).toBe('WIDGET-001');
+			expect(products).toEqual([
+				expect.objectContaining({
+					sku: 'WIDGET-001',
+					[via]: expect.objectContaining({ name }),
+				}),
+			]);
 		});
 	});
 });

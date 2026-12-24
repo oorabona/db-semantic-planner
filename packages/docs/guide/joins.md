@@ -425,7 +425,8 @@ if (
   match, and the columns of the missing hops are `NULL`.
 - **Relation paths.** Each hop answers to its relation path, so `relationColumn('callee.file', …)`,
   `groupBy(['callee.file.path'])`, `orderBy('callee.file.path')` and `distinctOn('callee.file.path')`
-  reach the joined range. The same path joined twice under different aliases is ambiguous and refused.
+  reach the joined range. When the same path is joined twice under different aliases, use the
+  alias to say which row is meant.
 - **Conditions.** There is no `on` in relation mode. Filter a hop through its alias in `.where()`
   (`eq('callee_file.project_id', 7)`), which binds the joined range. A dotted relation path in
   `.where()` (`eq('callee.file.path', …)`) follows the WHERE rule below: it traverses from the
@@ -437,7 +438,14 @@ if (
   qualified by the hop alias. An include's `where` already compiled into the root WHERE, never into
   the ON.
 - **Refused.** An unknown relation at any hop (named with its table), a many-to-many relation at any
-  hop (#787), a relation without declared keys, and an alias list in table or values mode.
+  hop (#787), a relation without declared keys, and an alias list in table or values mode. So is an
+  `ancestors` or `descendants` role at any hop, because a join reads one level. When the model names
+  the direct role, the message gives the call that joins that level through it, with the same join
+  type and aliases: `.join('reports', { as: 'allReports' })`. Name the columns of the joined rows by
+  these aliases: `allReports.name` stays as it is, and after `.join('head.allReports')` is rewritten,
+  `orderBy('head.allReports.name')` becomes `orderBy('head_allReports.name')`. To read the
+  hierarchy, use [`orm.recursive()`](./recursive-cte.md), or a [recursive include](./includes.md) of
+  a role of the root table where the query accepts one.
 
 ## Key Files
 
@@ -494,16 +502,16 @@ A qualifier binds the range it names first: a join alias, or the root, whose nam
 
 A typed column ref compiles as its qualified name: `orm.tables.files.id` as `files.id`, and a ref reached through a relation, `orm.tables.symbols.file.path`, as the relation path `file.path`. Both then follow the rules above, so after `.join('file')` they filter the joined row. Inside `every()`, `some()` and `none()`, the callback's own columns (`c.label`) bind to the related row.
 
-Inside a body — a relation predicate (`exists()`, `notExists()`), a quantifier callback, or a subquery body (`rawExists`, `inSubquery`, a scalar subquery) — a typed ref reached through a relation, a callback column and a quantifier over a relation taken from a table or a callback parameter are read from the range they came from, not from the body's row:
+Inside a body — a relation predicate (`exists()`, `notExists()`), a quantifier callback, or a subquery body (`existsSubquery`, `inSubquery`, a scalar subquery) — a typed ref reached through a relation, a callback column and a quantifier over a relation taken from a table or a callback parameter are read from the range they came from, not from the body's row:
 
-- A TableRef names the root of the innermost query (the statement, or a `subquery('t')` body) that has a range of its table, otherwise that table's only range in scope; when several ranges of the table are in scope the ref is refused. So `exists('parent', { where: eq(orm.tables.nodes.parent.label, 'x') })` reads the parent's label, as the same ref does at the top level, while inside `rawExists(orm.select('nodes')…)` the TableRef names that subquery's row, as an unaliased `FROM nodes` would.
+- A TableRef names the root of the innermost query (the statement, or a `subquery('t')` body) that has a range of its table, otherwise that table's only range in scope; when several ranges of the table are in scope the ref is refused. So `exists('parent', { where: eq(orm.tables.nodes.parent.label, 'x') })` reads the parent's label, as the same ref does at the top level, while inside `existsSubquery(orm.select('nodes')…)` the TableRef names that subquery's row, as an unaliased `FROM nodes` would.
 - A path binds the relation predicates and quantifiers around it that follow it from that range, including a leading part of a multi-hop predicate's path. With `inverse: { name: 'writings', many: true }` on the author foreign key, `every(users.writings, () => eq(users.writings.published, true))` means every post is published. The rest of the path is a relation predicate from there. With the declared `parent` role, `exists('children', { where: eq(orm.tables.nodes.parent.label, 'x') })` keeps the children whose root's parent is labelled `x`. Joins and includes are not bound from a body; the path is traversed instead, and its hops use the default filters in force in that body.
 - A callback column such as `c.label` is read from the callback's row at any depth. Used outside its callback, it is refused. Inside an ORM relation callback, use string relation predicates such as `exists('parent', { where: eq('label', 'x') })` to traverse another relationship from that row.
 - Inside a function argument or an aggregate FILTER of a subquery body, a ref read from a row outside that body is refused, because SQL would evaluate an aggregate there in the enclosing query. A typed function expression (`{ kind: 'function' }`, the form NQL emits) takes NQL's argument forms: an expression object given directly as one of its arguments (an `ExpressionRef`, a `ColumnRef`, a subquery or builder, `ref()`, `outerRef()`, `sql()`) is refused, and so is a ref that would be read from its origin; an array or plain-object argument is data, bound or refused whole as before; build the call with `fn(name, ...args)` instead. A top-level relation-path ref there keeps today's handling.
 
 A typed column of the body's own table without a relation path still names the body's row (`exists('parent', { where: eq(orm.tables.nodes.label, 'x') })` filters `nodes_exists_0.label`), so inside `exists('children')` `eq(orm.tables.nodes.label, a)` reads the child while `eq(orm.tables.nodes.parent.label, b)` reads the root's parent (#1114). The string forms keep their own meanings: a bare column names the body's own row, and a dotted string first names a visible range by its first segment, otherwise it starts a relation path from the body's row. At the top level a typed ref keeps the rules above. Window `partitionBy`/`orderBy` refs keep their qualification rule, inside bodies too.
 
-`plan()` resolves the optimized root WHERE into `execution.where`, including relation paths, declared keys and subquery ranges. Compilation uses that tree; expression references render with their range qualifier. Undeclared relations, missing declared foreign keys, many-to-many traversal and recursive relation predicates are refused during planning.
+`plan()` resolves the optimized root WHERE into `execution.where`, including relation paths, declared keys and subquery ranges. Compilation uses that tree; expression references render with their range qualifier. Undeclared relations, missing declared foreign keys, many-to-many traversal and the `recursive` option of `exists()` and `notExists()` are refused during planning. A condition on an `ancestors` or `descendants` role reads every level; see [Conditions on a Hierarchy](./includes.md#conditions-on-a-hierarchy).
 
 ### ON visibility and planning
 

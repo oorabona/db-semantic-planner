@@ -5,12 +5,15 @@ import { unlink, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import {
 	appendIntentJournal,
+	appendTransitionAuthorization,
 	classifyGeneratedMutation,
 	classifyRemovalEffectsClosure,
+	createAlterColumnSetNotNullOperationRuntime,
 	createPgGeneratedManagedStep,
 	createPgTransitionRunPersister,
 	DBSP_LEDGER_EVENT_TABLE,
 	DBSP_LEDGER_MARKER_TABLE,
+	DBSP_TRANSITION_AUTHORIZATION_TABLE,
 	DBSP_TRANSITION_JOURNAL_TABLE,
 	DBSP_TRANSITION_RUN_PLAN_TABLE,
 	DBSP_TRANSITION_RUN_TABLE,
@@ -19,6 +22,7 @@ import {
 	readPgCatalogueIdentity,
 	readPgLedgerAddressChain,
 	readPgRemovalEffectsClosure,
+	readTransitionJournal,
 	runPgReinitializePreflight,
 } from '@dbsp/adapter-pgsql';
 import {
@@ -40,11 +44,14 @@ import type {
 	NormalizedManagedStep,
 	ProvenPlanShape,
 	ProvenPlanStep,
+	StepJournal,
+	TransactionalCompletionRecord,
 	TransitionRunMetadata,
 } from '@dbsp/types';
 import type {
 	CascadeCoveredOutcomeClaimPlan,
 	LedgerReservationRow,
+	TransitionRunAuthorization,
 } from '@dbsp/types/internal';
 import pg from 'pg';
 import {
@@ -185,11 +192,225 @@ function persistedIntentFixture(databaseId: string) {
 	return { run, record };
 }
 
+const authorizationTable = `dbsp_meta.${DBSP_TRANSITION_AUTHORIZATION_TABLE}`;
+
+type StoredRun = ReturnType<typeof persistedIntentFixture>;
+type LedgerExecutor = Parameters<typeof openPgTransitionJournalRun>[0];
+type LedgerWrite = (
+	executor: LedgerExecutor,
+	stored: StoredRun,
+) => Promise<void>;
+
+/** What can become of a run between its opening and a write. */
+const runChanges: readonly {
+	readonly name: string;
+	readonly change?: Partial<TransitionRunMetadata>;
+	readonly replacementPlan?: ProvenPlanShape;
+	readonly planChange?: 'delete' | 'rebind';
+}[] = [
+	{ name: 'context', change: { targetContextDigest: 'replacement-context' } },
+	{ name: 'database', change: { databaseId: 'replacement-database' } },
+	{ name: 'core version', change: { coreVersion: 'replacement-version' } },
+	{
+		name: 'replayability',
+		change: { replayability: 'non-replayable-generator-removal' as const },
+	},
+	{
+		name: 'start microseconds',
+		change: { startedAt: '2026-12-19T00:00:00.123457Z' },
+	},
+	{
+		name: 'plan digest',
+		replacementPlan: {
+			...intentPlan,
+			segments: [
+				{
+					segmentId: 'replacement',
+					stepIds: [],
+					transaction: 'joins-current' as const,
+					commitBoundaryBefore: false,
+					commitBoundaryAfter: false,
+				},
+			],
+		},
+	},
+	{ name: 'plan deletion', planChange: 'delete' },
+	{ name: 'plan rebinding', planChange: 'rebind' },
+];
+
+function completionOf({ record }: StoredRun): TransactionalCompletionRecord {
+	return {
+		runId: String(record.runId),
+		stepId: record.stepId,
+		committedWithDdl: true,
+		recordedAt: '2026-12-19T00:00:01.000Z',
+	};
+}
+
+function observationOf({ record }: StoredRun, withRun: boolean): StepJournal {
+	const { run, ...intent } = record;
+	return {
+		intent: withRun && run ? { ...intent, run } : intent,
+		outcome: 'guard-failed',
+		observedOutcome: {
+			stepId: record.stepId,
+			observations: [],
+			recordedAt: '2026-12-19T00:00:02.000Z',
+		},
+		recovery: [],
+	};
+}
+
+function authorizationOf(
+	run: TransitionRunMetadata,
+): TransitionRunAuthorization {
+	return {
+		runId: run.runId,
+		policy: [{ class: 'user-blast-radius' }],
+		grants: [{ assumptionId: 'assumption', grant: 0 }],
+		digest: 'approval',
+		actor: 'operator',
+		authorizedAt: '2026-12-19T00:00:03.000Z',
+	};
+}
+
+const journalRuntime = createAlterColumnSetNotNullOperationRuntime();
+const asExecutionClient = (executor: LedgerExecutor) =>
+	({
+		opaqueClient: executor,
+		markClientCompromised() {},
+	}) as unknown as Parameters<typeof journalRuntime.writeCompletionJournal>[0];
+const writeCompletion: LedgerWrite = (executor, stored) =>
+	journalRuntime.writeCompletionJournal(
+		asExecutionClient(executor),
+		stored.record.operation,
+		completionOf(stored),
+		stored.run,
+	);
+const writeObservation: LedgerWrite = (executor, stored) =>
+	journalRuntime.writeObservedJournal(
+		asExecutionClient(executor),
+		observationOf(stored, true),
+	);
+const writeCompletionById: LedgerWrite = (executor, stored) =>
+	journalRuntime.writeCompletionJournal(
+		asExecutionClient(executor),
+		stored.record.operation,
+		completionOf(stored),
+	);
+const writeObservationById: LedgerWrite = (executor, stored) =>
+	journalRuntime.writeObservedJournal(
+		asExecutionClient(executor),
+		observationOf(stored, false),
+	);
+const writeAuthorization: LedgerWrite = async (executor, { run }) =>
+	appendTransitionAuthorization(
+		await openPgTransitionJournalRun(executor, run.runId),
+		authorizationOf(run),
+	);
+
+const runChanged = (runId: string) =>
+	`dbsp transition run ${runId} no longer matches the opened journal run and bound plan`;
+const idUnproven = (event: string) => (runId: string) =>
+	`dbsp transition run ${runId} no longer has a run row, a proven plan and an earlier step event under this ID; pass the run metadata with the ${event} record`;
+const runMissing = () => 'dbsp transition run metadata was not persisted';
+const idMissing = (runId: string) =>
+	`dbsp transition run ${runId} was not persisted`;
+
+const eventWrites = [
+	{
+		name: 'completion with run',
+		event: 'completion',
+		write: writeCompletion,
+		byId: false,
+		changed: runChanged,
+		missing: runMissing,
+	},
+	{
+		name: 'observation with run',
+		event: 'observed',
+		write: writeObservation,
+		byId: false,
+		changed: runChanged,
+		missing: runMissing,
+	},
+	{
+		name: 'completion, ID only',
+		event: 'completion',
+		write: writeCompletionById,
+		byId: true,
+		changed: idUnproven('completion'),
+		missing: idMissing,
+	},
+	{
+		name: 'observation, ID only',
+		event: 'observed',
+		write: writeObservationById,
+		byId: true,
+		changed: idUnproven('observed'),
+		missing: idMissing,
+	},
+] as const;
+
+/** Runs `interrupt` once, just before the ledger row is sent through `client`. */
+function interruptedExecutor(
+	client: pg.PoolClient,
+	interrupt: () => Promise<void>,
+) {
+	const state = { interrupted: false };
+	const executor: LedgerExecutor = {
+		async query(sql, parameters = []) {
+			if (
+				!state.interrupted &&
+				[
+					DBSP_TRANSITION_JOURNAL_TABLE,
+					DBSP_TRANSITION_AUTHORIZATION_TABLE,
+				].some((table) => sql.includes(`INSERT INTO "dbsp_meta"."${table}"`))
+			) {
+				state.interrupted = true;
+				await interrupt();
+			}
+			return client.query(sql, [...parameters]);
+		},
+	};
+	return { executor, state };
+}
+
+/** The events of a run and the context of the run that holds them, as another connection reads them. */
+async function storedEvents(runId: string) {
+	const result = await (await getTestPool()).query(
+		`SELECT j.event, j.seq, r.target_context_digest AS context
+		 FROM ${intentJournalTable} j JOIN dbsp_meta.dbsp_transition_run r USING (run_id)
+		 WHERE run_id = $1 ORDER BY seq`,
+		[runId],
+	);
+	return result.rows;
+}
+
+async function storedAuthorizations(runId: string) {
+	const result = await (await getTestPool()).query(
+		`SELECT seq, policy, grants, digest FROM ${authorizationTable} WHERE run_id = $1 ORDER BY seq`,
+		[runId],
+	);
+	return result.rows;
+}
+
+async function appendIntent(
+	executor: LedgerExecutor,
+	record: DurableIntentRecord,
+): Promise<void> {
+	await appendIntentJournal(
+		await openPgTransitionJournalRun(executor, String(record.runId)),
+		record,
+	);
+}
+
 async function removeIntentFixtures(): Promise<void> {
 	if (intentFixtureRunIds.size === 0) return;
 	const pool = await getTestPool();
 	const ids = [...intentFixtureRunIds];
 	for (const table of [
+		DBSP_TRANSITION_AUTHORIZATION_TABLE,
 		DBSP_TRANSITION_JOURNAL_TABLE,
 		DBSP_TRANSITION_RUN_PLAN_TABLE,
 		DBSP_TRANSITION_RUN_TABLE,
@@ -2021,36 +2242,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		}
 	});
 
-	it.each([
-		{ name: 'context', change: { targetContextDigest: 'replacement-context' } },
-		{ name: 'database', change: { databaseId: 'replacement-database' } },
-		{ name: 'core version', change: { coreVersion: 'replacement-version' } },
-		{
-			name: 'replayability',
-			change: { replayability: 'non-replayable-generator-removal' as const },
-		},
-		{
-			name: 'start microseconds',
-			change: { startedAt: '2026-12-19T00:00:00.123457Z' },
-		},
-		{
-			name: 'plan digest',
-			replacementPlan: {
-				...intentPlan,
-				segments: [
-					{
-						segmentId: 'replacement',
-						stepIds: [],
-						transaction: 'joins-current' as const,
-						commitBoundaryBefore: false,
-						commitBoundaryAfter: false,
-					},
-				],
-			},
-		},
-		{ name: 'plan deletion', planChange: 'delete' },
-		{ name: 'plan rebinding', planChange: 'rebind' },
-	])(
+	it.each(runChanges)(
 		'refuses an intent when $name changes before the writing statement',
 		async (scenario) => {
 			const { database: databaseId } = await fixture();
@@ -2147,6 +2339,585 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			}
 		},
 	);
+
+	describe('ledger writes for a run that is gone', () => {
+		const replacement = { targetContextDigest: 'replacement-context' };
+
+		/** An original run holding an intent, in a transaction that `client` can still roll back. */
+		async function openOriginal(client: pg.PoolClient): Promise<StoredRun> {
+			const { database: databaseId } = await fixture();
+			const stored = persistedIntentFixture(databaseId);
+			await createPgTransitionRunPersister(await getTestPool()).persist(
+				persistedIntentFixture(databaseId).run,
+				intentPlan,
+			);
+			await client.query('BEGIN');
+			await createPgTransitionRunPersister(client).persist(
+				stored.run,
+				intentPlan,
+			);
+			await appendIntent(client, stored.record);
+			return stored;
+		}
+
+		async function onClient(
+			work: (client: pg.PoolClient, pool: pg.Pool) => Promise<void>,
+		): Promise<void> {
+			const pool = await getTestPool();
+			const client = await pool.connect();
+			try {
+				await work(client, pool);
+			} finally {
+				await client.query('ROLLBACK').finally(() => client.release());
+			}
+		}
+
+		it.each(eventWrites)(
+			'refuses a $name when a run without events took its ID',
+			async ({ write, changed }) =>
+				onClient(async (client, pool) => {
+					const stored = await openOriginal(client);
+					const { runId } = stored.run;
+					const { executor, state } = interruptedExecutor(client, async () => {
+						await client.query('ROLLBACK');
+						await createPgTransitionRunPersister(pool).persist(
+							{ ...stored.run, ...replacement },
+							intentPlan,
+						);
+					});
+					await expect(write(executor, stored)).rejects.toThrow(
+						new Error(changed(runId)),
+					);
+					expect(state.interrupted).toBe(true);
+					expect(await storedEvents(runId)).toEqual([]);
+				}),
+		);
+
+		it.each(eventWrites)(
+			'keeps the documented bound of a $name when the replacement has its own intent',
+			async ({ write, event, byId, changed }) =>
+				onClient(async (client, pool) => {
+					const stored = await openOriginal(client);
+					const { runId } = stored.run;
+					const { executor, state } = interruptedExecutor(client, async () => {
+						await client.query('ROLLBACK');
+						const run = { ...stored.run, ...replacement };
+						await createPgTransitionRunPersister(pool).persist(run, intentPlan);
+						await appendIntent(pool, { ...stored.record, run });
+					});
+					const intent = {
+						event: 'intent',
+						seq: '1',
+						context: 'replacement-context',
+					};
+					if (byId) {
+						await write(executor, stored);
+						expect(await storedEvents(runId)).toEqual([
+							intent,
+							{ event, seq: '2', context: 'replacement-context' },
+						]);
+					} else {
+						await expect(write(executor, stored)).rejects.toThrow(
+							new Error(changed(runId)),
+						);
+						expect(await storedEvents(runId)).toEqual([intent]);
+					}
+					expect(state.interrupted).toBe(true);
+				}),
+		);
+
+		it.each(eventWrites)(
+			'refuses a $name for a removed run without aborting the open transaction',
+			async ({ write, changed, missing }) =>
+				onClient(async (client) => {
+					const stored = await openOriginal(client);
+					const { runId } = stored.run;
+					const { executor, state } = interruptedExecutor(client, async () => {
+						await client.query('ROLLBACK');
+						await client.query('BEGIN; SAVEPOINT opened');
+					});
+					const refusal: unknown = await write(executor, stored).catch(
+						(error: unknown) => error,
+					);
+					expect(refusal).toEqual(new Error(changed(runId)));
+					expect(refusal).not.toHaveProperty('code');
+					expect(state.interrupted).toBe(true);
+					await expect(
+						client.query('SELECT 1 AS answer'),
+					).resolves.toMatchObject({ rows: [{ answer: 1 }] });
+					await expect(write(client, stored)).rejects.toThrow(
+						new Error(missing(runId)),
+					);
+					// Fails if a refusal ended the caller's transaction.
+					await client.query('RELEASE SAVEPOINT opened');
+					await client.query('COMMIT');
+					expect(await storedEvents(runId)).toEqual([]);
+				}),
+		);
+
+		it.each(eventWrites)(
+			'writes a $name after the intent of its run',
+			async ({ write, event, byId }) =>
+				onClient(async (client, pool) => {
+					const stored = await openOriginal(client);
+					await client.query('COMMIT');
+					await write(client, stored);
+					const { runId } = stored.run;
+					const rows = await pool.query(
+						`SELECT event, seq, step_id, operation_ref, record FROM ${intentJournalTable} WHERE run_id = $1 AND seq > 1`,
+						[runId],
+					);
+					const intent = {
+						runId,
+						stepId: 'native-intent',
+						operation: stored.record.operation,
+						recordedAt: '2026-12-19T00:00:00.123456Z',
+					};
+					expect(rows.rows).toEqual([
+						{
+							event,
+							seq: '2',
+							step_id: 'native-intent',
+							operation_ref: 'postgresql:native-intent-fixture',
+							record:
+								event === 'completion'
+									? {
+											runId,
+											stepId: 'native-intent',
+											committedWithDdl: true,
+											recordedAt: '2026-12-19T00:00:01.000Z',
+										}
+									: {
+											intent: byId ? intent : { ...intent, run: stored.run },
+											outcome: 'guard-failed',
+											observedOutcome: {
+												stepId: 'native-intent',
+												observations: [],
+												recordedAt: '2026-12-19T00:00:02.000Z',
+											},
+											recovery: [],
+										},
+						},
+					]);
+				}),
+		);
+
+		it('accepts a completion after an identical replay of its run', async () =>
+			onClient(async (client, pool) => {
+				const stored = await openOriginal(client);
+				const { executor, state } = interruptedExecutor(client, async () => {
+					await client.query('ROLLBACK');
+					await createPgTransitionRunPersister(pool).persist(
+						stored.run,
+						intentPlan,
+					);
+				});
+				await writeCompletion(executor, stored);
+				expect(state.interrupted).toBe(true);
+				expect(await storedEvents(stored.run.runId)).toEqual([
+					{ event: 'completion', seq: '1', context: 'native-intent-fixture' },
+				]);
+			}));
+
+		it('accepts the metadata read back from a run stored with microseconds', async () =>
+			onClient(async (client, pool) => {
+				const stored = await openOriginal(client);
+				await client.query('COMMIT');
+				const { run } = await readTransitionJournal(pool, stored.run.runId, {
+					ensure: false,
+				});
+				expect(run.startedAt).toBe('2026-12-19T00:00:00.123Z');
+				const readBack = { run, record: { ...stored.record, run } };
+				await writeCompletion(client, readBack);
+				await writeObservation(client, readBack);
+				expect(
+					(await storedEvents(run.runId)).map(({ event }) => event),
+				).toEqual(['intent', 'completion', 'observed']);
+			}));
+
+		it('removes a completion with the transaction that wrote it', async () =>
+			onClient(async (client) => {
+				const stored = await openOriginal(client);
+				await client.query('COMMIT');
+				await client.query('BEGIN');
+				await writeCompletion(client, stored);
+				await expect(
+					client.query(
+						`SELECT event FROM ${intentJournalTable} WHERE run_id = $1 ORDER BY seq`,
+						[stored.run.runId],
+					),
+				).resolves.toMatchObject({
+					rows: [{ event: 'intent' }, { event: 'completion' }],
+				});
+				await client.query('ROLLBACK');
+				expect(
+					(await storedEvents(stored.run.runId)).map(({ event }) => event),
+				).toEqual(['intent']);
+			}));
+
+		it('writes by ID under column grants that hide every other column', async () =>
+			onClient(async (client, pool) => {
+				const stored = await openOriginal(client);
+				await client.query('COMMIT');
+				const roleName = `dbsp_event_${randomUUID().replaceAll('-', '')}`;
+				const role = quote(roleName);
+				const byId = eventWrites.filter((candidate) => candidate.byId);
+				await pool.query(`CREATE ROLE ${role} NOLOGIN`);
+				try {
+					await pool.query(`
+						GRANT USAGE ON SCHEMA dbsp_meta TO ${role};
+						GRANT SELECT (run_id), UPDATE (run_id) ON dbsp_meta.dbsp_transition_run TO ${role};
+						GRANT SELECT (run_id) ON dbsp_meta.dbsp_transition_run_plan TO ${role};
+						GRANT SELECT (run_id, seq), INSERT ON ${intentJournalTable} TO ${role};
+					`);
+					await client.query(`SET ROLE ${role}`);
+					for (const { write } of byId) await write(client, stored);
+					await client.query('RESET ROLE');
+					expect(
+						(await storedEvents(stored.run.runId)).map(({ event }) => event),
+					).toEqual(['intent', 'completion', 'observed']);
+					// With the run, a role that cannot read its metadata is refused.
+					await client.query(`SET ROLE ${role}`);
+					for (const write of [writeCompletion, writeObservation])
+						await expect(write(client, stored)).rejects.toMatchObject({
+							code: '42501',
+						});
+					await client.query('RESET ROLE');
+					expect(await storedEvents(stored.run.runId)).toHaveLength(3);
+					for (const { event, write } of byId) {
+						await client.query('BEGIN');
+						await client.query(`
+							ALTER TABLE ${intentJournalTable} ENABLE ROW LEVEL SECURITY;
+							CREATE POLICY ${quote(`${roleName}_visible`)} ON ${intentJournalTable}
+								FOR SELECT TO ${role} USING (seq < 4);
+							CREATE POLICY ${quote(`${roleName}_append`)} ON ${intentJournalTable}
+								FOR INSERT TO ${role} WITH CHECK (true);
+							SET LOCAL ROLE ${role};
+						`);
+						await write(client, stored);
+						await expect(
+							client.query(
+								`SELECT max(seq) AS seq FROM ${intentJournalTable} WHERE run_id = $1`,
+								[stored.run.runId],
+							),
+						).resolves.toMatchObject({ rows: [{ seq: '3' }] });
+						await client.query('RESET ROLE');
+						await expect(
+							client.query(
+								`SELECT event FROM ${intentJournalTable} WHERE run_id = $1 AND seq = 4`,
+								[stored.run.runId],
+							),
+						).resolves.toMatchObject({ rows: [{ event }] });
+						await client.query('ROLLBACK');
+					}
+				} finally {
+					await client.query('ROLLBACK; RESET ROLE');
+					await pool.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+				}
+			}));
+
+		it('appends with the privileges the guide lists', async () =>
+			onClient(async (client, pool) => {
+				const { database: databaseId } = await fixture();
+				const stored = persistedIntentFixture(databaseId);
+				await createPgTransitionRunPersister(pool).persist(
+					stored.run,
+					intentPlan,
+				);
+				const role = quote(`dbsp_append_${randomUUID().replaceAll('-', '')}`);
+				await pool.query(`CREATE ROLE ${role} NOLOGIN`);
+				try {
+					await pool.query(`
+						GRANT USAGE ON SCHEMA dbsp_meta TO ${role};
+						GRANT UPDATE (run_id), SELECT (run_id, plan_digest, target_context_digest,
+							database_id, core_version, replayability, started_at)
+							ON dbsp_meta.dbsp_transition_run TO ${role};
+						GRANT SELECT (run_id, bound_run_id) ON dbsp_meta.dbsp_transition_run_plan TO ${role};
+						GRANT SELECT (run_id) ON ${intentJournalTable} TO ${role};
+						GRANT SELECT (run_id, seq), INSERT ON ${authorizationTable} TO ${role};
+					`);
+					await client.query(`SET ROLE ${role}`);
+					await writeAuthorization(client, stored);
+					await client.query('RESET ROLE');
+					expect(await storedAuthorizations(stored.run.runId)).toHaveLength(1);
+					await pool.query(`
+						REVOKE ALL ON ${authorizationTable} FROM ${role};
+						GRANT SELECT (run_id, seq), INSERT ON ${intentJournalTable} TO ${role};
+					`);
+					await client.query(`SET ROLE ${role}`);
+					await appendIntent(client, stored.record);
+					await writeCompletion(client, stored);
+					await writeObservation(client, stored);
+					await client.query('RESET ROLE');
+					expect(
+						(await storedEvents(stored.run.runId)).map(({ event }) => event),
+					).toEqual(['intent', 'completion', 'observed']);
+				} finally {
+					await client.query('RESET ROLE');
+					await pool.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+				}
+			}));
+
+		it.each(eventWrites)(
+			'requires an earlier event of the run from a $name only when the run is not given',
+			async ({ write, event, byId, changed }) =>
+				onClient(async (client, pool) => {
+					const other = await openOriginal(client);
+					await client.query('COMMIT');
+					const stored = persistedIntentFixture(other.run.databaseId);
+					const { runId } = stored.run;
+					await createPgTransitionRunPersister(pool).persist(
+						stored.run,
+						intentPlan,
+					);
+					expect(await storedEvents(other.run.runId)).toHaveLength(1);
+					if (byId) {
+						await expect(write(client, stored)).rejects.toThrow(
+							new Error(changed(runId)),
+						);
+						expect(await storedEvents(runId)).toEqual([]);
+					} else {
+						await write(client, stored);
+						expect(await storedEvents(runId)).toEqual([
+							{ event, seq: '1', context: 'native-intent-fixture' },
+						]);
+					}
+				}),
+		);
+
+		it.each(
+			[
+				{ kind: 'completion', write: writeCompletion },
+				{ kind: 'observation', write: writeObservation },
+				{ kind: 'authorization', write: writeAuthorization },
+			].flatMap((kind) =>
+				runChanges.map((scenario) => ({
+					...kind,
+					scenario,
+					name: scenario.name,
+				})),
+			),
+		)(
+			'refuses a $kind when $name changes before the writing statement',
+			async ({ write, scenario }) =>
+				onClient(async (client, pool) => {
+					const { database: databaseId } = await fixture();
+					const stored = persistedIntentFixture(databaseId);
+					const { run } = stored;
+					const persister = createPgTransitionRunPersister(pool);
+					const { planChange } = scenario;
+					if (planChange === undefined) {
+						await client.query('BEGIN');
+						await createPgTransitionRunPersister(client).persist(
+							run,
+							intentPlan,
+						);
+					} else {
+						await persister.persist(run, intentPlan);
+					}
+					const { executor, state } = interruptedExecutor(client, async () => {
+						if (planChange === undefined) {
+							await client.query('ROLLBACK');
+							const plan = scenario.replacementPlan ?? intentPlan;
+							await persister.persist(
+								{
+									...run,
+									...scenario.change,
+									planDigest: transitionPlanDigest(plan),
+								},
+								plan,
+							);
+							return;
+						}
+						const changedPlan = await pool.query(
+							planChange === 'delete'
+								? 'DELETE FROM dbsp_meta.dbsp_transition_run_plan WHERE run_id = $1'
+								: "UPDATE dbsp_meta.dbsp_transition_run_plan SET bound_run_id = 'replacement-binding' WHERE run_id = $1",
+							[run.runId],
+						);
+						expect(changedPlan.rowCount).toBe(1);
+					});
+					await expect(write(executor, stored)).rejects.toThrow(
+						new Error(runChanged(run.runId)),
+					);
+					expect(state.interrupted).toBe(true);
+					expect(await storedEvents(run.runId)).toEqual([]);
+					expect(await storedAuthorizations(run.runId)).toEqual([]);
+				}),
+		);
+
+		it.each(eventWrites.filter(({ byId }) => byId))(
+			'refuses a $name when the plan is deleted before the writing statement',
+			async ({ write, changed }) =>
+				onClient(async (client, pool) => {
+					const stored = await openOriginal(client);
+					const { runId } = stored.run;
+					await client.query('COMMIT');
+					const { executor, state } = interruptedExecutor(client, async () => {
+						await pool.query(
+							'DELETE FROM dbsp_meta.dbsp_transition_run_plan WHERE run_id = $1',
+							[runId],
+						);
+					});
+					await expect(write(executor, stored)).rejects.toThrow(
+						new Error(changed(runId)),
+					);
+					expect(state.interrupted).toBe(true);
+					expect((await storedEvents(runId)).map(({ event }) => event)).toEqual(
+						['intent'],
+					);
+				}),
+		);
+
+		it.each(eventWrites.filter(({ byId }) => !byId))(
+			'refuses a $name when another run held the ID before the append began',
+			async ({ write }) =>
+				onClient(async (client, pool) => {
+					const { database: databaseId } = await fixture();
+					const stored = persistedIntentFixture(databaseId);
+					await createPgTransitionRunPersister(pool).persist(
+						{ ...stored.run, ...replacement },
+						intentPlan,
+					);
+					await expect(write(client, stored)).rejects.toThrow(
+						new Error(
+							`dbsp transition run ${stored.run.runId} already exists with different metadata`,
+						),
+					);
+					expect(await storedEvents(stored.run.runId)).toEqual([]);
+				}),
+		);
+
+		it.each(['removed', 'replaced', 'replaced by a run with an event'])(
+			'refuses the authorization of a run that was %s',
+			async (change) =>
+				onClient(async (client, pool) => {
+					const { database: databaseId } = await fixture();
+					const stored = persistedIntentFixture(databaseId);
+					await client.query('BEGIN');
+					await createPgTransitionRunPersister(client).persist(
+						stored.run,
+						intentPlan,
+					);
+					const { executor, state } = interruptedExecutor(client, async () => {
+						await client.query('ROLLBACK');
+						if (change === 'removed') return;
+						const run = { ...stored.run, ...replacement };
+						await createPgTransitionRunPersister(pool).persist(run, intentPlan);
+						if (change !== 'replaced')
+							await appendIntent(pool, { ...stored.record, run });
+					});
+					await expect(writeAuthorization(executor, stored)).rejects.toThrow(
+						new Error(runChanged(stored.run.runId)),
+					);
+					expect(state.interrupted).toBe(true);
+					expect(await storedAuthorizations(stored.run.runId)).toEqual([]);
+				}),
+		);
+
+		it.each([
+			{
+				name: 'an intent',
+				write: (async (executor, { record }) =>
+					appendIntent(executor, record)) satisfies LedgerWrite,
+			},
+			{ name: 'a completion', write: writeCompletion },
+			{ name: 'an observation', write: writeObservation },
+		])('authorizes a run repeatedly until it has $name', async ({ write }) =>
+			onClient(async (client, pool) => {
+				const { database: databaseId } = await fixture();
+				const stored = persistedIntentFixture(databaseId);
+				const { runId } = stored.run;
+				await createPgTransitionRunPersister(pool).persist(
+					stored.run,
+					intentPlan,
+				);
+				const other = persistedIntentFixture(databaseId);
+				await createPgTransitionRunPersister(pool).persist(
+					other.run,
+					intentPlan,
+				);
+				await appendIntent(pool, other.record);
+				await writeAuthorization(client, stored);
+				await writeAuthorization(client, stored);
+				const approval = {
+					policy: [{ class: 'user-blast-radius' }],
+					grants: [{ assumptionId: 'assumption', grant: 0 }],
+					digest: 'approval',
+				};
+				const twice = [
+					{ seq: '1', ...approval },
+					{ seq: '2', ...approval },
+				];
+				expect(await storedAuthorizations(runId)).toEqual(twice);
+				await write(client, stored);
+				await expect(writeAuthorization(client, stored)).rejects.toThrow(
+					new Error(
+						`dbsp transition run ${runId} already has step-attempt events and cannot be authorized`,
+					),
+				);
+				expect(await storedAuthorizations(runId)).toEqual(twice);
+			}),
+		);
+
+		it('refuses an authorization when its run gets an event after the opening', async () =>
+			onClient(async (client, pool) => {
+				const { database: databaseId } = await fixture();
+				const stored = persistedIntentFixture(databaseId);
+				const { runId } = stored.run;
+				await createPgTransitionRunPersister(pool).persist(
+					stored.run,
+					intentPlan,
+				);
+				const { executor, state } = interruptedExecutor(client, () =>
+					appendIntent(pool, stored.record),
+				);
+				await expect(writeAuthorization(executor, stored)).rejects.toThrow(
+					new Error(
+						`dbsp transition run ${runId} already has step-attempt events and cannot be authorized`,
+					),
+				);
+				expect(state.interrupted).toBe(true);
+				expect(await storedAuthorizations(runId)).toEqual([]);
+			}));
+
+		it('refuses an authorization that does not name the opened run before any statement', async () =>
+			onClient(async (client, pool) => {
+				const { database: databaseId } = await fixture();
+				const opened = persistedIntentFixture(databaseId);
+				const named = persistedIntentFixture(databaseId);
+				for (const { run } of [opened, named])
+					await createPgTransitionRunPersister(pool).persist(run, intentPlan);
+				const handle = await openPgTransitionJournalRun(
+					client,
+					opened.run.runId,
+				);
+				const sent = vi.spyOn(client, 'query');
+				try {
+					await expect(
+						appendTransitionAuthorization(handle, authorizationOf(named.run)),
+					).rejects.toThrow(
+						new Error('dbsp transition authorization run id mismatch'),
+					);
+					await expect(
+						appendTransitionAuthorization(
+							// @ts-expect-error A copy of the handle is not the opened run.
+							{ ...handle },
+							authorizationOf(opened.run),
+						),
+					).rejects.toThrow(
+						new Error(
+							'dbsp transition journal authorization requires an opened run',
+						),
+					);
+					expect(sent).not.toHaveBeenCalled();
+				} finally {
+					sent.mockRestore();
+				}
+				expect(await storedAuthorizations(opened.run.runId)).toEqual([]);
+				expect(await storedAuthorizations(named.run.runId)).toEqual([]);
+			}));
+	});
 
 	it('SC-68 / OBL-GEN-ATTEMPT1 mutation: killing a generator after its durable reservation leaves both recorded retries discoverable by run id', async () => {
 		const { schema, database: databaseId } = await fixture();

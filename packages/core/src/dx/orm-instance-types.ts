@@ -1,3 +1,4 @@
+import type { RowSource } from './types.js';
 /**
  * @fileoverview ORM instance and configuration type definitions.
  *
@@ -84,7 +85,6 @@ export type OrmOptions<DB = unknown> =
  * Base options shared by all ORM option variants.
  */
 interface OrmOptionsBase<DB = unknown> {
-	readonly strictMode?: boolean;
 	readonly relationHints?: RelationHints;
 	readonly adapter?: Adapter<DB>;
 
@@ -248,13 +248,20 @@ type RowToColumnRefs<TTable extends string, TRow, TInputRow> = {
 			? unknown extends TInputRow[K]
 				? TRow[K]
 				: number extends TInputRow[K]
-					? number
+					? number | TextBesideRead<TRow[K], TInputRow[K]>
 					: bigint extends TInputRow[K]
 						? bigint
 						: TRow[K]
 			: TRow[K]
 	>;
 };
+
+/** `string` when the column is written as text but read as something else. */
+type TextBesideRead<Read, Input> = string extends Input
+	? [Extract<Read, string>] extends [never]
+		? string
+		: never
+	: never;
 
 type InputRowForRef<TTable, Inputs> = TTable extends {
 	readonly [TABLE_META]: infer Name;
@@ -349,6 +356,9 @@ type OrmTableRelations<
 
 type WithTableDDL<Table> = Omit<Table, keyof TableDDL> & TableDDL;
 
+type TableNameOf<TTable> =
+	TTable extends TableRef<infer TName, any, any> ? TName : string;
+
 export interface OrmInstance<
 	DB = Record<string, unknown>,
 	Inputs = DB,
@@ -407,7 +417,7 @@ export interface OrmInstance<
 	 */
 	select<K extends keyof DB & string, TResult = DB[K]>(
 		from: K,
-	): QueryBuilder<TResult, InputFor<DB, Inputs, K>>;
+	): QueryBuilder<TResult, InputFor<DB, Inputs, K>, RowSource<K, TResult>>;
 
 	/** Start a type-safe INSERT operation from a schema table name. */
 	insert<K extends keyof DB & string>(
@@ -450,7 +460,11 @@ export interface OrmInstance<
 	// biome-ignore lint/suspicious/noExplicitAny: polymorphic constraint — TTable is inferred by callers; TableRef generics are statically erased in this overload signature
 	from<TTable extends TableRef<any, any, any>>(
 		table: TTable,
-	): QueryBuilder<InferTableRow<TTable>, InputRowForRef<TTable, Inputs>>;
+	): QueryBuilder<
+		InferTableRow<TTable>,
+		InputRowForRef<TTable, Inputs>,
+		RowSource<TableNameOf<TTable>, InferTableRow<TTable>>
+	>;
 
 	/**
 	 * Start a SELECT query from a BatchValuesRef source (unnest-backed virtual table).
@@ -564,11 +578,6 @@ export interface OrmInstance<
 		never,
 		InputRowForRef<TTable, Inputs>
 	>;
-
-	/**
-	 * The strict mode setting for this ORM instance.
-	 */
-	readonly strictMode: boolean;
 
 	/**
 	 * Whether the connection backing this ORM instance is inside a transaction.
@@ -943,5 +952,5 @@ export interface OrmInstanceInternal<DB = Record<string, unknown>>
 	 */
 	select<K extends keyof DB & string, TResult = DB[K]>(
 		from: K,
-	): QueryBuilder<TResult, DB[K]>;
+	): QueryBuilder<TResult, DB[K], RowSource<K, TResult>>;
 }

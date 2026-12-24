@@ -75,6 +75,7 @@ import {
 	it,
 	vi,
 } from 'vitest';
+import { renderOwnedTableChecksInScratchScope } from '../../packages/adapter-pgsql/src/expression-canonicalizer.js';
 import {
 	closeTestDb,
 	createSchema,
@@ -12837,6 +12838,128 @@ describe('PostgreSQL schema migration', () => {
 		).resolves.toMatchObject({ kind: 'applied' });
 		expect(observed).toContain('unrenderable');
 		expect(observed).toContain('healthy');
+	});
+
+	it('refuses to read owned CHECK state through a replaced boolean parser (#1733)', async () => {
+		const name = `owned_boolean_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+		await (await getTestPool()).query(
+			`CREATE TABLE "${schema}"."${name}" (score integer NOT NULL);
+			 ALTER TABLE "${schema}"."${name}" ADD CONSTRAINT "${name}_check" CHECK (score > 0) NOT VALID`,
+		);
+		const read = async (parse?: (value: string) => unknown) => {
+			const pool = new pg.Pool({
+				connectionString: process.env.DATABASE_URL,
+				types: {
+					getTypeParser: ((oid: number, format?: 'text') =>
+						oid === 16 && parse
+							? parse
+							: pg.types.getTypeParser(
+									oid,
+									format,
+								)) as typeof pg.types.getTypeParser,
+				},
+			});
+			try {
+				return await createPgAdapter(pool).withScratchScope((scope) =>
+					renderOwnedTableChecksInScratchScope(scope as never, {
+						schema,
+						physicalTable: name,
+						checks: [
+							{ physicalName: `${name}_check`, expression: 'score > 0' },
+						],
+						tempPrefix: name,
+					}),
+				);
+			} finally {
+				await pool.end();
+			}
+		};
+		await expect(read()).resolves.toEqual([
+			{ physicalName: `${name}_check`, state: 'unvalidated' },
+		]);
+		// 0 and 1, then a parser that keeps the text of false, which is truthy.
+		await expect(read((value) => (value === 't' ? 1 : 0))).rejects.toThrow(
+			/reading the table checks: the database returned a boolean and the driver gave a value of type number/,
+		);
+		await expect(
+			read((value) => (value === 't' ? true : value)),
+		).rejects.toThrow(
+			/reading the table checks: the database returned a boolean and the driver gave a value of type string/,
+		);
+		await expect(read((value) => (value === 't' ? true : 0))).rejects.toThrow(
+			/reading the table checks: the database returned a boolean and the driver gave a value of type number/,
+		);
+
+		// Through a migration, with one answer misread at a time.
+		const inspect = vi.fn(async () => 'healthy' as const);
+		const migrate = async () =>
+			migratePgInternal(
+				await getTestPool(),
+				model([
+					{
+						...table(name, false),
+						columns: [{ name: 'score', type: 'integer', nullable: false }],
+						primaryKey: 'score',
+						adopt: true,
+						checkConstraints: [
+							{ name: `${name}_check`, expression: 'score > 0' },
+						],
+					},
+				]),
+				{
+					schema,
+					steps: [
+						{
+							kind: 'assert' as const,
+							id: `${name}-assert`,
+							digest: 'v1',
+							phase: 'after-generated-ddl' as const,
+							owns: { checks: [{ table: name, name: `${name}_check` }] },
+							inspect,
+							apply: async () => {},
+						},
+					],
+				},
+			);
+		await (await getTestPool()).query(
+			`ALTER TABLE "${schema}"."${name}" ADD PRIMARY KEY (score)`,
+		);
+		const original = pg.Client.prototype.query;
+		for (const [column, parse, type] of [
+			[
+				'to_regclass($1::pg_catalog.text) IS NOT NULL AS exists',
+				(value: string) => (value === 't' ? 1 : 0),
+				'number',
+			],
+			[
+				'c.convalidated AS validated',
+				(value: string) => (value === 't' ? 1 : 0),
+				'number',
+			],
+			['c.convalidated AS validated', (value: string) => value, 'string'],
+		] as const) {
+			const query = vi
+				.spyOn(pg.Client.prototype, 'query')
+				.mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+					if (typeof args[0] === 'string' && args[0].includes(column))
+						args[0] = {
+							text: args[0],
+							types: {
+								getTypeParser: (oid: number, format?: 'text') =>
+									oid === 16 ? parse : pg.types.getTypeParser(oid, format),
+							},
+						};
+					return Reflect.apply(original, this, args);
+				} as typeof original);
+			try {
+				await expect(migrate(), column).rejects.toThrow(
+					`reading the table checks: the database returned a boolean and the driver gave a value of type ${type}`,
+				);
+			} finally {
+				query.mockRestore();
+			}
+		}
+		expect(inspect).not.toHaveBeenCalled();
 	});
 
 	it('keeps same-named owned CHECK state with the table that owns it', async () => {

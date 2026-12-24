@@ -708,6 +708,8 @@ describe('converge application steps', () => {
 				if (text === 'ROLLBACK') client._txStatus = 'I';
 				if (text.includes("current_setting('search_path')"))
 					return { rows: [{ search_path: 'public' }] };
+				if (text.includes('IS NOT NULL AS exists'))
+					return { rows: [{ exists: false }] };
 				return { rows: [] };
 			});
 			await expect(
@@ -840,6 +842,8 @@ describe('converge application steps', () => {
 			if (text === 'ROLLBACK') client._txStatus = 'I';
 			if (text.includes("current_setting('search_path')"))
 				return { rows: [{ search_path: 'public' }] };
+			if (text.includes('IS NOT NULL AS exists'))
+				return { rows: [{ exists: false }] };
 			if (text.includes('FROM pg_catalog.pg_constraint c')) return { rows: [] };
 			return { rows: [] };
 		});

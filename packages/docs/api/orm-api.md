@@ -113,8 +113,8 @@ Column types map to TypeScript types:
 | `'bigint'` | `bigint` | Default read; `js: 'string'` reads text and `js: 'number'` reads only safe integers. |
 | `'decimal'` | `string` | Exact `numeric`/`decimal` text by default; `js: 'number'` accepts only an exactly representable value that a JavaScript SQL parameter can preserve. |
 | `'boolean'` | `boolean` | |
-| `'date'`, `'timestamp'` | `Date` | |
-| `'time'` | `string` | |
+| `'date'`, `'timestamp'` | `Date` | Selected as a column of the query, `infinity` or `-infinity` is read as the number `Infinity` or `-Infinity` with the default text results of `pg`; the type does not say so. |
+| `'time'` | `string` | For example `'12:34:56'`. |
 | `'json'`, `'jsonb'` | `unknown` | |
 | `{ type: T, nullable: true }` | `T \| null` | |
 
@@ -128,7 +128,7 @@ type UserName = InferColumnValue<typeof db.tables.users.name>; // string
 
 A default `bigint` read is a JavaScript `bigint`, so `JSON.stringify` throws for a row containing it. Declare `js: 'string'` for serializable exact text, or `js: 'number'` when every value fits in JavaScript's safe integer range. An exact decimal declaration reads a string, including PostgreSQL's stored scale and special spellings. `js: 'string'` makes that choice explicit. `js: 'number'` rejects an inexact value, such as `0.1`, instead of rounding it. A returned decimal string can be passed directly to a numeric write or filter; numeric inputs remain accepted.
 
-For floating storage, declare `{ type: 'decimal', dbType: 'real' }` or `dbType: 'double precision'` to keep ordinary `number` reads. Explicit `js` modes are unavailable for floating storage. A widened `dbType` whose exact or floating storage is unknown has a `string | number` read type. On a binary-configured PostgreSQL client, a compiled query with a scalar result position requiring a bigint or exact decimal conversion requests text results for the whole statement; other positions use their text parsers. Values protected inside SQL-built JSON use text casts within that JSON and do not by themselves change the transport format of the whole statement. Raw queries keep the client's configured format.
+For floating storage, declare `{ type: 'decimal', dbType: 'real' }` or `dbType: 'double precision'` to keep ordinary `number` reads. Explicit `js` modes are unavailable for floating storage. A widened `dbType` whose exact or floating storage is unknown has a `string | number` read type. An expression, an aggregate or a column the schema does not declare is read by the type PostgreSQL returns, with the same defaults: see [The type of an aggregate in JavaScript](../guide/queries#the-type-of-an-aggregate-in-javascript). How a connection's own parsers take part is described in [Result formats and type parsers](../guide/production#result-formats-and-type-parsers).
 
 ### Without a Database (Compile-Only)
 
@@ -431,7 +431,6 @@ When the ORM can capture both the model and the adapter's compiler, `createOrm` 
 | `schema` | `Schema` | - | From `schema()` (preferred) |
 | `model` | `ModelIR` | - | Direct ModelIR (alternative to schema) |
 | `adapter` | `Adapter` | - | Database adapter; use a connectionless PgAdapter for compile-only work |
-| `strictMode` | `boolean` | `false` | Throw on ambiguous relations |
 | `compileCache` | `boolean` or limits object | `true` | Reuse compiled fluent reads. See [Compiled read cache](/guide/production#compiled-read-cache). |
 | `maxDepth` | `number` | `10` | Max recursive depth |
 | `maxTableHops` | `number` | `5` | Max relation hops |
@@ -578,12 +577,12 @@ const distinctNames = await orm.select('users').columns(['name']).distinct().all
 
 ### `distinctOn()` — PostgreSQL DISTINCT ON
 
-Use `distinctOn()` for PostgreSQL's `DISTINCT ON (...)`. Plain columns and relation-qualified columns are both supported. Relation paths such as `users.email` are resolved through the planner's final relation alias, so alias bumps from joins/includes do not point at the wrong table.
+Use `distinctOn()` for PostgreSQL's `DISTINCT ON (...)`. Plain columns and relation-qualified columns are both supported. Relation paths such as `author.email` are resolved through the planner's final relation alias, so alias bumps from joins/includes do not point at the wrong table.
 
 ```typescript
 const latestPostByAuthor = orm.select('posts')
-  .include('users', { join: 'inner' })
-  .distinctOn('users.email')
+  .include('author', { join: 'inner' })
+  .distinctOn('author.email')
   .columns(['id', 'title'])
   .dump();
 
@@ -862,13 +861,12 @@ orm.select('products')
 
 ```typescript
 // doctest: skip — exec-only operation; requires a real PostgreSQL connection (products table not in default preamble schema)
-import { subquery, outerRef } from '@dbsp/core';
+import { eq, gt, outerRef, subquery } from '@dbsp/core';
 
 // Correlated subquery: products with above-average price in their category
 orm.select('products')
   .where(gt('price',
     subquery('products')
-      .select('avgPrice')
       .where(eq('categoryId', outerRef('categoryId')))
       .avg('price')
   ))
@@ -895,14 +893,14 @@ Use a subquery as a computed column in SELECT.
 
 ```typescript
 // doctest: skip — exec-only (uses `await orm.select(...).all()`); see compile-only `.asExpr()` example near the bottom of this file for a runnable variant
-import { subquery, eq } from '@dbsp/core';
+import { eq, outerRef, subquery } from '@dbsp/core';
 
 // Count posts per user as a computed column
 const users = await orm.select('users')
   .columns([
     'id',
     'name',
-    subquery('posts').count().where(eq('authorId', outerRef('id'))).asExpr('post_count')
+    subquery('posts').where(eq('authorId', outerRef('id'))).count().asExpr('post_count')
   ])
   .all();
 // SQL: SELECT id, name, (SELECT count(*) FROM posts WHERE author_id = users.id) AS post_count FROM users
@@ -1005,7 +1003,6 @@ orm.select('users').include('posts', {
   join: 'inner',
   where: eq('published', true),                          // root WHERE predicate on a join include
   select: { type: 'fields', fields: ['title', 'slug'] }, // select specific columns
-  via: 'authoredPosts',                                  // disambiguate relation
 })
 ```
 
@@ -1014,7 +1011,7 @@ orm.select('users').include('posts', {
 | `join` | `'inner' \| 'left'` | Join type |
 | `where` | `WhereIntent` | Added to the root WHERE; join includes only, other strategies throw `NotYetSupportedError` (#892) |
 | `select` | `SelectSpec` | Select specific columns |
-| `via` | `string` | Disambiguate multiple relations to same table |
+| `via` | `string` | The declared relation to load, in place of the include name |
 | `recursive` | `boolean` | Enable recursive CTE traversal |
 | `direction` | `'ancestors' \| 'descendants'` | Traversal direction (required when recursive) |
 | `flat` | `boolean` | Flat array output with depth field |
@@ -1240,6 +1237,7 @@ SELECT EXISTS(SELECT 1 FROM users WHERE users.active = $1) AS "exists"
 - Strips `include` (related data not needed)
 - Preserves `where`, `groupBy`, `having`, `offset`
 - Sets internal `limit: 1` for optimization
+- Throws when the connection's boolean parser returns a value that is not a boolean, instead of answering `false`
 
 **Debugging:** Use `existsDump()` to inspect the generated intent without executing:
 
@@ -1358,10 +1356,9 @@ All errors have a `code` property for programmatic handling and a `name` propert
 |-------|------|------|
 | `ExecutionError` | `DBSP_E001` | Executing without adapter configured |
 | `NotFoundError` | `DBSP_E002` | `firstOrThrow()` / `byIdOrThrow()` finds nothing |
-| `AmbiguousRelationError` | `DBSP_E003` | Strict mode + ambiguous relation |
-| `RelationNotFoundError` | `DBSP_E004` | Requested relation doesn't exist |
+| `RelationNotFoundError` | `DBSP_E004` | The table declares no relation of that name; the message names the relations to write |
 | `InvalidOperationError` | `DBSP_E005` | Malformed operation |
-| `UnsafeOperationError` | `DBSP_E006` | `update()`/`delete()` without WHERE |
+| `UnsafeOperationError` | `DBSP_E006` | `update()`/`delete()` without WHERE, or an update/delete intent given to `PgAdapter` with neither `where` nor `allowAll: true` |
 | `TableNotFoundError` | `DBSP_E007` | Table not in schema |
 | `ColumnNotFoundError` | `DBSP_E008` | Column not on table |
 
@@ -1380,22 +1377,6 @@ try {
     console.log(`Did you mean: ${error.suggestion}`);
   }
 }
-```
-
-### Strict Mode
-
-Strict mode throws `AmbiguousRelationError` when a relation is ambiguous (e.g., two FKs to the same table):
-
-```typescript
-const orm = createOrm({ schema: db, adapter, strictMode: true });
-
-// Throws AmbiguousRelationError — use withRelationHint() to disambiguate
-orm.select('posts').include('users')
-
-// Fix: specify which relation
-orm.select('posts').include('users', { via: 'author' })
-// Or per-query strict mode:
-orm.select('posts').withStrictMode(false).include('users')
 ```
 
 ---
@@ -1420,6 +1401,8 @@ Interpolated values are bound as SQL parameters. NQL tag mutations support `.dum
 
 ### Hierarchy Shortcuts
 
+`parentId` names the self-referencing foreign key to follow, as the column is declared in the schema (`managerId`, not `manager_id`, when the schema says `managerId`). A table with several self-references, such as a manager and a mentor, lists the hierarchy of the column given. `parentId` must be one of the single-column self-referencing foreign keys with a relation in the direction asked; a missing `parentId`, or one that is none of them, is refused with an `InvalidOperationError` that lists them. The traversal can still be refused afterwards, for example on a table with its own `depth` column (#1896).
+
 ```typescript
 // doctest: skip — exec-only operation; listAncestors/listDescendants require a real PostgreSQL connection and an employees table not in default preamble
 // List all ancestors of node (flat array)
@@ -1439,11 +1422,8 @@ const descendants = await orm.listDescendants('employees', 1, {
 ### Query Configuration
 
 ```typescript
-// Override strict mode per query
-orm.select('posts').withStrictMode(true)
-
-// Disambiguate relation
-orm.select('posts').withRelationHint('users', 'author')
+// An include written `writer` loads the relation `author`
+orm.select('posts').withRelationHint('writer', 'author').include('writer')
 
 // Override plan options
 orm.select('users').withPlanOptions({ preferredStrategy: 'json_agg' })
@@ -1659,7 +1639,7 @@ The `AdapterLogger` interface is exported from `@dbsp/core` — use any logger t
 
 Each include column uses its explicit alias, or its declared model name when no alias is supplied. Physical database names never become payload keys: `dbCasing` affects SQL references only. This includes aliases that happen to equal a physical name and bigint read conversions, which run under the public key.
 
-A relation uses the requested include name at every depth. For example, `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, even when the model resolves that child to a relation named `post_comments`.
+A non-recursive include returns its rows under the relation's own name at every depth; a recursive one keeps the name you wrote. For example, `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`. The name is one that the table declares, or that `schema()` derives: see [Relation names](../guide/includes.md#relation-names).
 
 NQL's unaliased `relation.column` label is a default flat label, not an explicit alias. Flat SQL keeps that label; nested JSON uses the column's declared name. An explicit `as` supplies the public column key.
 

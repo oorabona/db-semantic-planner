@@ -77,6 +77,40 @@ write the schema with `dbsp introspect`, or add the constraints you want to keep
 A file written by `introspect --db-casing preserve` keeps the database's column
 names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.
 
+## Which schema the commands use
+
+The URL given to `--db` names a server, a database and a user, not a schema.
+PostgreSQL finds a name written without a schema through the session's
+`search_path`. dbsp does not follow it: a command works in the schema its option
+names, or in `public`.
+
+With PostgreSQL's default `search_path`, psql and dbsp both work in `public`, and
+there is nothing to set. That default is `"$user", public`: if a schema bears the
+name of the role, psql uses that schema first, and dbsp still uses `public`.
+
+The two differ when a role has its own `search_path`:
+
+```sql
+ALTER ROLE app SET search_path = tenant_a, public;
+```
+
+| Run as `app` | Where `employees` is created |
+| --- | --- |
+| `CREATE TABLE employees (…)` in psql | `tenant_a` |
+| `dbsp migrate ./schema.ts --db "$DATABASE_URL"` | `public` |
+| `dbsp migrate ./schema.ts --db "$DATABASE_URL" --schema tenant_a` | `tenant_a` |
+
+The option does not have the same name everywhere:
+
+| Command | Option for the database schema |
+| --- | --- |
+| `migrate`, `inspect`, `release`, `plan`, `apply` without a run id | `--schema <name>` |
+| `verify`, `generate ddl`, `introspect` | `--schema-name <name>` |
+
+For `verify` and `generate ddl`, `-s, --schema <path>` is the schema file.
+`preflight --reinitialize` has no default: name each schema with `--scope`.
+`apply <run-id>` uses the schema of the recorded plan.
+
 ## Startup convergence
 
 ```bash

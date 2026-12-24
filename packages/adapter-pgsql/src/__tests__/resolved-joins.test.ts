@@ -66,7 +66,7 @@ describe('resolved joins authority', () => {
 		expect
 			.soft(() => orm.select('calls').join('missing').plan())
 			.toThrow(
-				"join('missing'): relation not found on table 'calls'. Available: caller",
+				"join('missing'): 'missing' is not a relation of table 'calls'. Relations: 'caller'.",
 			);
 		const m = schema(
 			{
@@ -278,8 +278,8 @@ describe('ON planning contract (#891)', () => {
 		const values = batchValues([[1]], ['id'], ['integer'], { alias: 'v' });
 		for (const condition of [
 			on,
-			{ kind: 'rawExists', subquery: on.subquery },
-			{ kind: 'rawNotExists', subquery: on.subquery },
+			{ kind: 'existsSubquery', subquery: on.subquery },
+			{ kind: 'notExistsSubquery', subquery: on.subquery },
 		] as const) {
 			expect
 				.soft(() =>
@@ -352,9 +352,9 @@ it('a later alias refuses even when it names a declared root relation', () => {
 	).toThrow("WHERE qualifier 'caller' is not visible in this query.");
 });
 
-it('rawExists modifier refusals happen during ON planning', () => {
+it('existsSubquery modifier refusals happen during ON planning', () => {
 	const on = {
-		kind: 'rawExists' as const,
+		kind: 'existsSubquery' as const,
 		subquery: {
 			type: 'select' as const,
 			from: 'users',
@@ -368,7 +368,7 @@ it('rawExists modifier refusals happen during ON planning', () => {
 		orm.select('calls').join(values, { on }),
 	]) {
 		expect(() => query.plan()).toThrow(
-			new NotYetSupportedError('LIMIT', 'rawExists subquery body', 1087),
+			new NotYetSupportedError('LIMIT', 'EXISTS subquery body', 1087),
 		);
 	}
 });
@@ -391,12 +391,12 @@ it('table ON sees root, self, every prior alias and its outerRef target', () => 
 	);
 });
 
-it('rawExists refuses an outerRef-only correlation in ON as not yet', () => {
+it('existsSubquery refuses an outerRef-only correlation in ON as not yet', () => {
 	for (const [value, error] of [
 		[
 			outerRef('id'),
 			new NotYetSupportedError(
-				'a correlated rawExists() body',
+				'a correlated existsSubquery() body',
 				'join ON condition',
 				1079,
 			),
@@ -407,7 +407,7 @@ it('rawExists refuses an outerRef-only correlation in ON as not yet', () => {
 		],
 	] as const) {
 		const on = {
-			kind: 'rawExists' as const,
+			kind: 'existsSubquery' as const,
 			subquery: {
 				type: 'select' as const,
 				from: 'users',
@@ -668,6 +668,189 @@ describe('#982: multi-hop relation joins', () => {
 				787,
 			),
 		);
+	});
+
+	describe('a recursive role is refused, naming the direct role (#1812)', () => {
+		const m = schema({
+			departments: {
+				id: { type: 'integer', primaryKey: true },
+				head_id: ref('employees', { as: 'head', inverse: 'headed' }),
+			},
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				manager_id: ref('employees', {
+					nullable: true,
+					roles: {
+						parent: 'manager',
+						children: 'reports',
+						ancestors: 'chain',
+						descendants: 'allReports',
+					},
+				}),
+			},
+		});
+		const o = createOrm({
+			schema: m,
+			adapter: createPgCompileOnlyAdapter({ model: m.model }),
+		});
+		const employees = () => o.select('employees').columns(['id']);
+		const refusal = (path: string, role: string, call: string) =>
+			`join('${path}'): '${role}' is a recursive role, and a join reads one level. To join that level, write ${call} and name the columns of the joined rows by alias. To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.`;
+		const down = refusal(
+			'allReports',
+			'allReports',
+			"join('reports', { as: 'allReports' })",
+		);
+
+		it.each([
+			['descendants', () => employees().join('allReports'), down],
+			[
+				'ancestors, left and aliased',
+				() => employees().join('chain', { type: 'left', as: 'c' }),
+				refusal('chain', 'chain', "join('manager', { type: 'left', as: 'c' })"),
+			],
+			[
+				'a table reference',
+				() => o.from(o.tables.employees).join('allReports'),
+				down,
+			],
+			[
+				'the last hop of a path',
+				() => o.select('departments').join('head.allReports'),
+				refusal(
+					'head.allReports',
+					'allReports',
+					"join('head.reports', { as: ['head', 'head_allReports'] })",
+				),
+			],
+			[
+				'a hop in the middle of a left path, with one alias',
+				() =>
+					o
+						.select('departments')
+						.join('head.allReports.manager', { type: 'left', as: 'd' }),
+				refusal(
+					'head.allReports.manager',
+					'allReports',
+					"join('head.reports.manager', { type: 'left', as: ['head', 'head_allReports', 'd'] })",
+				),
+			],
+			[
+				'two recursive hops',
+				() => employees().join('allReports.chain'),
+				refusal(
+					'allReports.chain',
+					'allReports',
+					"join('reports.manager', { as: ['allReports', 'allReports_chain'] })",
+				),
+			],
+			[
+				'the body of a CTE',
+				() =>
+					o
+						.withCte('below')
+						.as(employees().join('allReports'))
+						.query((q) => q.select('below')),
+				down,
+			],
+			[
+				'an operand of a union',
+				() => employees().union(employees().join('allReports')),
+				down,
+			],
+		])('%s', (_name, query, message) => {
+			expect(() => query().dump()).toThrow(new Error(message));
+		});
+
+		it('a role whose model names no direct role is refused without naming one', () => {
+			const own = (relation: RelationIR): RelationIR =>
+				relation.name === 'allReports'
+					? {
+							...relation,
+							recursive: {
+								direction: 'down',
+								maxDepth: 10,
+								through: 'allReports',
+							},
+						}
+					: relation;
+			const model = new Proxy(m.model, {
+				get(target, property) {
+					if (property === 'getRelationsFrom')
+						return (table: string) => target.getRelationsFrom(table).map(own);
+					if (property === 'getRelation')
+						return (name: string) => {
+							const relation = target.getRelation(name);
+							return relation && own(relation);
+						};
+					const member = Reflect.get(target, property);
+					return typeof member === 'function' ? member.bind(target) : member;
+				},
+			});
+			const direct = createOrm({
+				model,
+				adapter: createPgCompileOnlyAdapter({ model }),
+			});
+			expect(() =>
+				direct.select('employees').join('allReports').dump(),
+			).toThrow(
+				new Error(
+					"join('allReports'): 'allReports' is a recursive role, and a join reads one level. To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.",
+				),
+			);
+		});
+
+		it('the call a refusal gives keeps the join type and the row each alias reads', () => {
+			const cases = [
+				[
+					employees()
+						.join('manager', { type: 'left', as: 'c' })
+						.where(eq('c.id', 3)),
+					'SELECT employees.id FROM employees LEFT JOIN employees AS c ON employees.manager_id = c.id WHERE c.id = $1',
+				],
+				[
+					employees()
+						.join('reports.manager', {
+							as: ['allReports', 'allReports_chain'],
+						})
+						.where(eq('allReports.id', 3)),
+					'SELECT employees.id FROM employees JOIN employees AS "allReports" ON employees.id = "allReports".manager_id JOIN employees AS "allReports_chain" ON "allReports".manager_id = "allReports_chain".id WHERE "allReports".id = $1',
+				],
+				[
+					o
+						.select('departments')
+						.join('head.reports.manager', {
+							type: 'left',
+							as: ['head', 'head_allReports', 'd'],
+						})
+						.columns([relationColumn('head_allReports', 'id', 'report')])
+						.where(eq('d.id', 3))
+						.orderBy('head_allReports.id'),
+					'SELECT "head_allReports".id AS report FROM departments LEFT JOIN employees AS head ON departments.head_id = head.id LEFT JOIN employees AS "head_allReports" ON head.id = "head_allReports".manager_id LEFT JOIN employees AS d ON "head_allReports".manager_id = d.id WHERE d.id = $1 ORDER BY "head_allReports".id ASC',
+				],
+			] as const;
+			for (const [query, sql] of cases) {
+				const dump = query.dump();
+				expect(dump.sql).toBe(sql);
+				expect(dump.params).toEqual([3]);
+			}
+		});
+
+		it('the direct role and a table joined under the name of the role compile', () => {
+			const sql =
+				'SELECT employees.id FROM employees JOIN employees AS "allReports" ON employees.id = "allReports".manager_id';
+			for (const query of [
+				employees().join('reports', { as: 'allReports' }),
+				employees().join('employees', {
+					as: 'allReports',
+					on: eq('employees.id', exprRef('allReports.manager_id')),
+				}),
+			]) {
+				const dump = query.dump();
+				expect(dump.sql).toBe(sql);
+				expect(dump.params).toEqual([]);
+			}
+		});
 	});
 
 	it('a hop without declared keys is refused by the key resolver', () => {

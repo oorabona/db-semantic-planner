@@ -1,8 +1,9 @@
 import type { ColumnJsReadType } from './model-ir.js';
 
 export interface BigintJsReadConversionContext {
-	readonly table: string;
-	readonly column: string;
+	/** The declared column read; absent for the output of an expression. */
+	readonly table?: string;
+	readonly column?: string;
 	readonly outputKey: string;
 	/** Declared reads require exact text; raw opt-ins keep their parser value. */
 	readonly strictString?: boolean;
@@ -29,6 +30,12 @@ function formatValue(value: unknown): string {
 	}
 }
 
+function readSubject(ctx: BigintJsReadConversionContext): string {
+	return ctx.column === undefined
+		? `output "${ctx.outputKey}"`
+		: `column "${ctx.table}.${ctx.column}" output key "${ctx.outputKey}"`;
+}
+
 function conversionError(
 	value: unknown,
 	target: ColumnJsReadType,
@@ -36,7 +43,7 @@ function conversionError(
 	reason: string,
 ): RangeError {
 	return new RangeError(
-		`Cannot convert PostgreSQL bigint column "${ctx.table}.${ctx.column}" output key "${ctx.outputKey}"${ctx.includeValue === false ? '' : ` value ${formatValue(value)}`} to ${target}: ${reason}.`,
+		`Cannot convert PostgreSQL bigint ${readSubject(ctx)}${ctx.includeValue === false ? '' : ` value ${formatValue(value)}`} to ${target}: ${reason}.`,
 	);
 }
 
@@ -110,7 +117,7 @@ export function convertBigintJsReadValue(
 		}
 		default:
 			throw new Error(
-				`Invalid bigint js read type '${String(js)}' for PostgreSQL bigint column "${ctx.table}.${ctx.column}".`,
+				`Invalid bigint js read type '${String(js)}' for PostgreSQL bigint ${readSubject(ctx)}.`,
 			);
 	}
 }

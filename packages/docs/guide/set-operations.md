@@ -28,6 +28,29 @@ All six operators are defined in `packages/core/src/dx/set-operation-builder.ts`
 
 All six return a `SetOperationBuilder<TResult>` which supports `.orderBy()`, `.limit()`, `.offset()`, `.all()`, `.first()`, and `.dump()`. You can chain further set operations on the result (e.g. `q1.union(q2).intersect(q3)`).
 
+**The columns are combined by position, not by name.** The rows take the column names of the first query. TypeScript
+does not refuse queries with different columns: the values of the combined rows are then typed `unknown`. PostgreSQL
+refuses a different number of columns, or types it cannot combine. Neither sees two columns of the same type in the
+wrong order:
+
+```typescript
+import { schema, createOrm } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({
+  users: { id: 'integer', firstName: 'string', lastName: 'string' },
+} as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+const people = orm.select('users').columns(['firstName', 'lastName']);
+const swapped = orm.select('users').columns(['lastName', 'firstName']);
+
+people.unionAll(swapped).dump().sql;
+// Accepted, and no error at run time: the last names of the second query are returned as firstName.
+```
+
+List the columns of every query in the same order.
+
 ---
 
 ## Pattern: merging two filtered slices
@@ -201,6 +224,10 @@ Set operation results have no `plan` in their `Dump` (it is `undefined`). Guard 
 ### `js` read types across branches
 
 Declared `bigint` and exact `decimal` columns keep their read types when every branch establishes a compatible column at the same position. A default bigint and an explicit `js: 'bigint'` agree and return JavaScript `bigint` values. Compatible lossless string declarations return PostgreSQL's exact text, including a `bigint`/`decimal` union whose returned type is `numeric`. A `bigint` `js: 'number'` branch combined with a `decimal` `js: 'number'` branch is refused when PostgreSQL returns `numeric` or promotes the result to a floating type: the two number policies differ. Align the branches' declarations or cast both projected values to a common type. The check uses the returned type and also applies when the result has no rows. A branch without established producer metadata does not gain a conversion from another branch's column name.
+
+When the branches ask for different read types and PostgreSQL returns `bigint` or `numeric`, every row is read with the default of that type: a JavaScript `bigint`, or the exact text of the `numeric`.
+
+An expression can carry its own read type: `.as('n', { js: 'number' })`. Put the option on the first branch, whose output it then governs in every row. An option written on a later branch only, or that differs from the first branch's, is refused. A CTE column that carries an option counts as a column declared with that type: when the branches disagree, every row is read with the default.
 
 An unaliased computed expression occupies one position and uses the server's result label in the first branch. If a branch expands a `*` and the result description cannot establish a position's public key or conversion, select or alias the affected fields explicitly.
 

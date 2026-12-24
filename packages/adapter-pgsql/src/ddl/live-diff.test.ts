@@ -10,6 +10,7 @@ import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import {
 	assertNoRepeatedExpressionSurfaceDrift,
 	CheckConstraintNewEnumValueError,
+	type ComparePgDatabaseSchemaOptions,
 	comparePgDeclaredAdoptionSchema,
 	comparePgDatabaseSchema as comparePgsqlDatabaseSchemaForPhysicalModel,
 	IndexPredicateCanonicalizationError,
@@ -19,16 +20,22 @@ import {
 import type { SchemaDiff } from './schema-diff.js';
 
 function comparePgDatabaseSchema(
-	...args: Parameters<typeof comparePgsqlDatabaseSchemaForPhysicalModel>
+	adapter: Parameters<typeof comparePgsqlDatabaseSchemaForPhysicalModel>[0],
+	desired: ModelIR,
+	options: Partial<ComparePgDatabaseSchemaOptions> = {},
 ) {
-	const [adapter, desired, options] = args;
-	if (options?.dbCasing === undefined)
-		return comparePgsqlDatabaseSchemaForPhysicalModel(...args);
-	const { dbCasing, ...physicalOptions } = options;
+	const { dbCasing, ...rest } = options;
+	const physicalOptions = { schema: 'public', ...rest };
+	if (dbCasing === undefined)
+		return comparePgsqlDatabaseSchemaForPhysicalModel(
+			adapter,
+			desired,
+			physicalOptions,
+		);
 	const physical = createPgPhysicalModel({
 		mode: 'logical',
 		model: desired,
-		schema: options.schema ?? 'public',
+		schema: physicalOptions.schema,
 		dbCasing,
 	});
 	return comparePgsqlDatabaseSchemaForPhysicalModel(adapter, physical.model, {
@@ -122,7 +129,7 @@ function makeTable(overrides: Partial<TableIR> & { name: string }): TableIR {
 
 function makeModel(
 	tables: readonly TableIR[],
-	extensions?: readonly string[],
+	extensions?: ModelIR['extensions'],
 ): ModelIR {
 	return new ModelIRImpl(
 		new Map(tables.map((table) => [table.name, table])),
@@ -249,6 +256,8 @@ class FakeLiveDiffClient {
 			return { rows: [{ schemas: ['public'] }], rowCount: 1 };
 		}
 
+		if (normalized.startsWith('SELECT pg_catalog.to_regclass($1) IS NOT NULL'))
+			return { rows: [{ present: false, readable: null }], rowCount: 1 };
 		if (normalized.startsWith('CREATE TEMP TABLE')) {
 			if (this.failCanonicalization) {
 				throw Object.assign(
@@ -581,7 +590,41 @@ describe('assertNoRepeatedExpressionSurfaceDrift', () => {
 });
 
 describe('comparePgDatabaseSchema', () => {
-	it('keeps the public comparison target when the adapter has another default', async () => {
+	it.each([
+		['no options', []],
+		['no schema', [{ canonicalizeExpressions: false }]],
+		['an empty schema', [{ schema: '', canonicalizeExpressions: false }]],
+	])(
+		'refuses a comparison with %s before introspection',
+		async (_case, options) => {
+			const introspect = vi.fn(async () => makeModel([]));
+			await expect(
+				Reflect.apply(comparePgsqlDatabaseSchemaForPhysicalModel, undefined, [
+					{ introspect } as unknown as PgAdapter,
+					makeModel([]),
+					...options,
+				]),
+			).rejects.toThrow('PgPhysicalModel schema must be a non-empty string.');
+			expect(introspect).not.toHaveBeenCalled();
+		},
+	);
+
+	it('names the target schema when two declared tables share a physical name', async () => {
+		const introspect = vi.fn(async () => makeModel([]));
+		await expect(
+			comparePgsqlDatabaseSchemaForPhysicalModel(
+				{ introspect } as unknown as PgAdapter,
+				makeModel([
+					makeTable({ name: 'orderLines' }),
+					makeTable({ name: 'order_lines' }),
+				]),
+				{ schema: 'tenant', dbCasing: 'snake_case' },
+			),
+		).rejects.toThrow(/ schema "tenant": "order_lines" is claimed by /);
+		expect(introspect).not.toHaveBeenCalled();
+	});
+
+	it('compares the explicit public schema when the adapter has another default', async () => {
 		const desired = makeModel([makeTable({ name: 'public_table' })]);
 		const tenant = makeModel([makeTable({ name: 'tenant_table' })]);
 		const introspect = vi.fn(async (options?: { schema?: string }) =>
@@ -1278,7 +1321,7 @@ describe('comparePgDatabaseSchema', () => {
 					],
 				}),
 			],
-			['pgcrypto'],
+			[{ name: 'pgcrypto', schema: 'public' }],
 		);
 		const dbModel = makeModel([makeTable({ name: 'jobs' })]);
 		const missingExtensionFunction = Object.assign(

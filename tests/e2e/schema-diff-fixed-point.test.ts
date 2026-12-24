@@ -40,7 +40,7 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
-import { Pool } from 'pg';
+import { Client, Pool, types } from 'pg';
 import {
 	afterAll,
 	beforeAll,
@@ -49,6 +49,7 @@ import {
 	expect,
 	it,
 	onTestFinished,
+	vi,
 } from 'vitest';
 import { readPgIndexInventory } from '../../packages/adapter-pgsql/src/introspection.js';
 import {
@@ -145,6 +146,10 @@ function fkCoverageModel(prefix: string): ModelIR {
 	]);
 }
 
+/** The statement without the advice comment that precedes a DROP. */
+const executableSql = (statement: string): string =>
+	statement.replace(/^-- Before dropping [^\n]*\n/u, '');
+
 describe('#797 schema-diff fixed points (real PG)', () => {
 	let adapter: Awaited<ReturnType<typeof createPgsqlAdapterForSchema>>;
 
@@ -213,8 +218,6 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			});
 		const lookupName = 'idx_children_parent_id';
 		const qualified = (name: string) => `"${SCHEMA}"."${name}"`;
-		const executableSql = (statement: string) =>
-			statement.replace(/^-- Before dropping [^\n]*\n/u, '');
 		const comparePhysical = (input: PgPhysicalModel) =>
 			comparePhysicalDatabase(adapter, input, {
 				ignoreUnmanagedExtensions: true,
@@ -1740,7 +1743,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 			},
 		);
 
-		it('R6 qualifies the default public catalogue even behind a shadow index', async () => {
+		it('R6 qualifies an explicit public target even behind a shadow index', async () => {
 			const pool = await getTestPool();
 			const client = await pool.connect();
 			const shadow = `${SCHEMA}_public_shadow`;
@@ -1777,7 +1780,9 @@ export default { ...schema({}), model: new ModelIRImpl(
 					CREATE INDEX p01_default_surplus ON "${shadow}".shadow (id);
 					SET search_path = "${shadow}", public;
 				`);
-				const diff = await comparePgDatabaseSchema(adapter, declared);
+				const diff = await comparePgDatabaseSchema(adapter, declared, {
+					schema: 'public',
+				});
 				const intended = {
 					...diff,
 					changes: diff.changes.filter((change) => change.table === child.name),
@@ -2210,6 +2215,221 @@ export default { ...schema({}), model: new ModelIRImpl(
 		expect(() => generateMigrationSQL(diff, { schemaName: SCHEMA })).toThrow(
 			'Cannot add partial index by_tag on posts: an index of that name already exists; give the new partial index a distinct name',
 		);
+	});
+
+	it.each([
+		{ ledger: false, occupant: 'index' },
+		{ ledger: false, occupant: 'constraint' },
+		{ ledger: true, occupant: 'none' },
+	])(
+		'refuses to compare through a replaced boolean parser (ledger=$ledger, occupant=$occupant, #1733)',
+		async ({ ledger, occupant }) => {
+			const old = table('old', [column('id', 'integer')], {
+				primaryKey: 'id',
+				...(occupant === 'index' && {
+					indexes: [{ name: 'by_tag', columns: ['id'] }],
+				}),
+			});
+			const posts = table(
+				'posts',
+				[column('id', 'integer'), column('oldId', 'integer')],
+				{
+					...(ledger
+						? {
+								foreignKeys: [
+									{
+										columns: ['oldId'],
+										references: { table: 'old', columns: ['id'] },
+									},
+								],
+							}
+						: {}),
+				},
+			);
+			await apply(model([old, posts]));
+			const pool = await getTestPool();
+			if (occupant === 'constraint')
+				await pool.query(
+					`ALTER TABLE "${SCHEMA}"."old" ADD CONSTRAINT by_tag EXCLUDE USING gist (int4range(id, id + 1) WITH &&)`,
+				);
+			// The answer about the ledger is false: it does not exist.
+			const { rows } = await pool.query(
+				`SELECT to_regclass('"${SCHEMA}"."dbsp_ledger_event"') IS NULL AS absent`,
+			);
+			expect(rows).toEqual([{ absent: true }]);
+			const desired = ledger
+				? model([old, posts])
+				: model([
+						{ ...old, indexes: [] },
+						{
+							...posts,
+							indexes: [{ name: 'by_tag', columns: ['id'], where: 'id > 0' }],
+						},
+					]);
+			const compare = (pool: Pool) =>
+				comparePgDatabaseSchema(createPgAdapter(pool), desired, {
+					schema: SCHEMA,
+					ignoreUnmanagedExtensions: true,
+					respectIndexLedger: ledger,
+				});
+			await expect(compare(pool)).resolves.toBeDefined();
+			const replaced = new Pool({
+				connectionString: process.env.DATABASE_URL!,
+				types: {
+					getTypeParser: ((oid: number, format?: 'text') =>
+						oid === 16
+							? (value: string) => (value === 't' ? 1 : 0)
+							: types.getTypeParser(oid, format)) as typeof types.getTypeParser,
+				},
+			});
+			try {
+				await expect(compare(replaced)).rejects.toThrow(
+					ledger
+						? /reading the index ledger: the database returned a boolean/
+						: /comparing partial indexes: the database returned a boolean/,
+				);
+			} finally {
+				await replaced.end();
+			}
+		},
+	);
+
+	it('refuses a ledger whose privilege the boolean parser hides (#1733)', async () => {
+		const old = table('old', [column('id', 'integer')], { primaryKey: 'id' });
+		const posts = (linked: boolean) =>
+			table('posts', [column('id', 'integer'), column('oldId', 'integer')], {
+				indexes: [{ name: 'by_old', columns: ['oldId'] }],
+				...(linked && {
+					foreignKeys: [
+						{
+							columns: ['oldId'],
+							references: { table: 'old', columns: ['id'] },
+						},
+					],
+				}),
+			});
+		await apply(model([old, posts(true)]));
+		const role = `schema_diff_reader_${randomUUID().slice(0, 8)}`;
+		const owner = await getTestPool();
+		await owner.query(
+			`CREATE TABLE "${SCHEMA}"."dbsp_ledger_event" (event_id integer);
+			 CREATE ROLE ${role};
+			 GRANT USAGE, CREATE ON SCHEMA "${SCHEMA}" TO ${role};
+			 ALTER TABLE "${SCHEMA}"."old" OWNER TO ${role};
+			 ALTER TABLE "${SCHEMA}"."posts" OWNER TO ${role};
+			 -- Another test file of the same database may have created it.
+			 DO $$ BEGIN
+			   IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
+			     GRANT USAGE ON SCHEMA dbsp_meta TO ${role};
+			     GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO ${role};
+			   END IF;
+			 END $$`,
+		);
+		const compare = async (parse?: (value: string) => unknown) => {
+			const reader = new Pool({
+				connectionString: process.env.DATABASE_URL!,
+				options: `-c role=${role}`,
+				types: {
+					getTypeParser: ((oid: number, format?: 'text') =>
+						oid === 16 && parse
+							? parse
+							: types.getTypeParser(oid, format)) as typeof types.getTypeParser,
+				},
+			});
+			try {
+				return await comparePgDatabaseSchema(
+					createPgAdapter(reader),
+					model([old, posts(false)]),
+					{ schema: SCHEMA, ignoreUnmanagedExtensions: true },
+				);
+			} finally {
+				await reader.end();
+			}
+		};
+		try {
+			await expect(compare()).resolves.toBeDefined();
+			await expect(
+				compare((value) => (value === 't' ? true : value)),
+			).rejects.toThrow(
+				/reading the index ledger: the database returned a boolean and the driver gave a value of type string/,
+			);
+			await expect(
+				compare((value) => (value === 't' ? 1 : false)),
+			).rejects.toThrow(
+				/reading the index ledger: the database returned a boolean and the driver gave a value of type number/,
+			);
+		} finally {
+			await owner.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+		}
+	});
+
+	it('refuses each boolean of a ledger row that is not one (#1733)', async () => {
+		const desired = model([
+			table('old', [column('id', 'integer')], { primaryKey: 'id' }),
+			table('posts', [column('id', 'integer'), column('oldId', 'integer')], {
+				primaryKey: 'id',
+				indexes: [{ name: 'by_old', columns: ['oldId'] }],
+				foreignKeys: [
+					{
+						columns: ['oldId'],
+						references: { table: 'old', columns: ['id'] },
+					},
+				],
+			}),
+		]);
+		const pool = await getTestPool();
+		await migratePgInternal(pool, desired, {
+			schema: SCHEMA,
+			initialize: 'pristine',
+		});
+		const adapter = createPgAdapter(pool);
+		const compare = () =>
+			comparePgDatabaseSchema(adapter, desired, {
+				schema: SCHEMA,
+				ignoreUnmanagedExtensions: true,
+				respectIndexLedger: true,
+			});
+		await expect(compare()).resolves.toBeDefined();
+		const original = Client.prototype.query;
+		// The ledger exists, and this role can read it: the second boolean. Then its
+		// history gives two: whether the index is authored, and whether it is an
+		// active automatic one.
+		for (const [answer, misread] of [
+			['AS readable', 2],
+			['AS active_automatic', 1],
+			['AS active_automatic', 2],
+		] as const) {
+			let rows = 0;
+			const query = vi
+				.spyOn(Client.prototype, 'query')
+				.mockImplementation(function (this: Client, ...args: unknown[]) {
+					if (typeof args[0] === 'string' && args[0].includes(answer)) {
+						let position = 0;
+						args[0] = {
+							text: args[0],
+							types: {
+								getTypeParser: (oid: number, format?: 'text') => {
+									if (oid !== 16 || ++position !== misread)
+										return types.getTypeParser(oid, format);
+									return (value: string) => {
+										rows += 1;
+										return value === 't' ? 1 : 0;
+									};
+								},
+							},
+						};
+					}
+					return Reflect.apply(original, this, args);
+				} as typeof original);
+			try {
+				await expect(compare()).rejects.toThrow(
+					/reading the index ledger: the database returned a boolean and the driver gave a value of type number/,
+				);
+			} finally {
+				query.mockRestore();
+			}
+			expect(rows).toBeGreaterThan(0);
+		}
 	});
 
 	it('refuses an index name held by an attached partition index', async () => {
@@ -2708,7 +2928,14 @@ export default { ...schema({}), model: new ModelIRImpl(
 			await scopedAdapter.introspect({ schema: target }),
 		);
 		const declaration = (extensions: string[]) =>
-			physical(new ModelIRImpl(new Map(), new Map(), undefined, extensions));
+			physical(
+				new ModelIRImpl(
+					new Map(),
+					new Map(),
+					undefined,
+					extensions.map((name) => ({ name, schema: 'public' })),
+				),
+			);
 		const compare = async (
 			desired: PgPhysicalModel,
 			options?: CompareSchemataOptions,
@@ -2731,7 +2958,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 					{
 						kind: 'drop_extension',
 						destructive: true,
-						meta: { extension: 'pg_trgm' },
+						meta: { extension: 'pg_trgm', schema: 'public' },
 					},
 				],
 			});
@@ -2746,12 +2973,12 @@ export default { ...schema({}), model: new ModelIRImpl(
 					table: '',
 					destructive: false,
 					details: 'Create extension "hstore"',
-					meta: { extension: 'hstore' },
+					meta: { extension: 'hstore', schema: 'public' },
 				},
 			]);
 			expect(diff.hasDestructive).toBe(false);
 			expect(generatePhysicalMigrationSQL(diff)).toEqual([
-				'CREATE EXTENSION IF NOT EXISTS "hstore";',
+				'CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "public";',
 			]);
 		}
 		for (const diff of await compare(declaration(['hstore']), {
@@ -2773,7 +3000,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 			await writeFile(
 				schemaFile,
 				`import { schema } from '@dbsp/core';
-export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(extensions)} });`,
+export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(extensions.map((name) => ({ name, schema: 'public' })))} });`,
 			);
 			return executeCli(directory, [
 				'verify',
@@ -2872,6 +3099,107 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 		expect(
 			(await changes(desired)).changes.map((change) => change.kind),
 		).toEqual(['create_index', 'drop_index']);
+	});
+
+	it('creates, retypes and drops public custom types behind homonyms on the search_path (#1664, #1680)', async () => {
+		const pool = await getTestPool();
+		const shadow = `${SCHEMA}_type_shadow`;
+		const typedBy = (type: string): ModelIR =>
+			model(
+				[
+					table('p1664_paints', [
+						column('color', 'string', {
+							originalDbType: type,
+							originalDbTypeSchema: 'public',
+							originalDbTypeSchemaScope: 'target',
+						}),
+					]),
+				],
+				[{ name: 'p1664_shade', schema: 'public', values: ['red'] }],
+			);
+		// `public` also holds the objects of other files: keep this test's own.
+		const migration = async (desired: ModelIR): Promise<readonly string[]> => {
+			const diff = await comparePgDatabaseSchema(adapter, desired, {
+				schema: 'public',
+			});
+			return generateMigrationSQL(
+				{
+					...diff,
+					changes: diff.changes.filter((change) =>
+						JSON.stringify([change.table, change.details]).includes('p1664_'),
+					),
+				},
+				{ schemaName: 'public' },
+			);
+		};
+		const columnType = async () =>
+			(
+				await client.query(
+					`SELECT n.nspname || '.' || t.typname AS type
+					 FROM pg_attribute a
+					 JOIN pg_type t ON t.oid = a.atttypid
+					 JOIN pg_namespace n ON n.oid = t.typnamespace
+					 WHERE a.attrelid = 'public.p1664_paints'::regclass AND a.attname = 'color'`,
+				)
+			).rows;
+		await createSchema(shadow);
+		const client = await pool.connect();
+		try {
+			await client.query(`
+				CREATE TYPE "${shadow}".p1664_shade AS ENUM ('blue');
+				CREATE DOMAIN "${shadow}".p1664_tone AS text;
+				CREATE DOMAIN public.p1664_tone AS text;
+				SET search_path = "${shadow}", public;
+			`);
+			const created = generatePhysicalDDL(
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: typedBy('p1664_shade'),
+					schema: 'public',
+				}),
+			);
+			expect(created).toEqual([
+				`CREATE TYPE "public"."p1664_shade" AS ENUM ('red');`,
+				'CREATE TABLE "public"."p1664_paints" (\n  "color" "public".p1664_shade NOT NULL\n);',
+			]);
+			for (const statement of created) await client.query(statement);
+			await client.query(
+				`INSERT INTO public.p1664_paints (color) VALUES ('red')`,
+			);
+			expect(await columnType()).toEqual([{ type: 'public.p1664_shade' }]);
+
+			const retyped = await migration(typedBy('p1664_tone'));
+			expect(retyped.map(executableSql)).toEqual([
+				'ALTER TABLE "public"."p1664_paints" ALTER COLUMN "color" TYPE "public".p1664_tone;',
+			]);
+			for (const statement of retyped) await client.query(statement);
+			expect(await columnType()).toEqual([{ type: 'public.p1664_tone' }]);
+			expect(await migration(typedBy('p1664_tone'))).toEqual([]);
+
+			const dropped = await migration(
+				model([...typedBy('p1664_tone').tables.values()]),
+			);
+			expect(dropped.map(executableSql)).toEqual([
+				'DROP TYPE "public"."p1664_shade";',
+			]);
+			for (const statement of dropped) await client.query(statement);
+			expect(
+				(
+					await client.query(
+						`SELECT to_regtype('public.p1664_shade')::text AS target,
+						        to_regtype($1) IS NOT NULL AS homonym`,
+						[`"${shadow}".p1664_shade`],
+					)
+				).rows,
+			).toEqual([{ target: null, homonym: true }]);
+		} finally {
+			// Discarded, so its search_path cannot reach another test.
+			client.release(true);
+			await pool.query(
+				'DROP TABLE IF EXISTS public.p1664_paints; DROP TYPE IF EXISTS public.p1664_shade; DROP DOMAIN IF EXISTS public.p1664_tone;',
+			);
+			await dropSchema(shadow);
+		}
 	});
 
 	it('preserves separators in enum labels', async () => {

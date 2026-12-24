@@ -26,7 +26,7 @@ const schedulingSchema = schema({
 	},
 	roomBookings: {
 		id: { type: 'integer', primaryKey: true },
-		roomId: ref('rooms'),
+		roomId: ref('rooms', { inverse: 'roomBookings' }),
 		bookedBy: 'string',
 		bookingPeriod: 'daterange', // PostgreSQL daterange
 		purpose: { type: 'string', nullable: true },

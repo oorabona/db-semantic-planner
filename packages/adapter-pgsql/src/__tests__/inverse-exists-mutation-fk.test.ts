@@ -9,9 +9,9 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	isNull,
 	notExists,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -499,7 +499,7 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 	});
 	const { posts } = plainOrm.tables;
 	const ambiguousBody = () =>
-		rawExists(
+		existsSubquery(
 			new SubqueryExpression({
 				type: 'select',
 				from: 'users',
@@ -513,7 +513,7 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 			}),
 		);
 	const unambiguousBody = () =>
-		rawExists(
+		existsSubquery(
 			new SubqueryExpression({
 				type: 'select',
 				from: 'posts',
@@ -650,7 +650,7 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 		const adapter = createPgCompileOnlyAdapter({ model: db.model });
 		return {
 			adapter,
-			orm: createOrm({ schema: db, adapter, suppressDxWarnings: true }),
+			orm: createOrm({ schema: db, adapter }),
 		};
 	};
 	const quantifierBody = () =>
@@ -698,7 +698,7 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 	const nestedExists =
 		'EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.user_id AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.post_id AND true))';
 	const noRelation = (relation: string, table: string) =>
-		`exists('${relation}'): no relation '${relation}' is declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`;
+		`'${relation}' is not a relation of table '${table}'.`;
 
 	it.each([false, true])(
 		'AC1 batchset-quantifier-body: a quantifier inside a batchSet guard exists() body compiles (filtered: %s)',
@@ -724,18 +724,18 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 		}
 	});
 
-	it('AC2 batchset-issued-body-filter: an issued rawExists body keeps its builder filter in a batchSet guard', () => {
+	it('AC2 batchset-issued-body-filter: an issued existsSubquery body keeps its builder filter in a batchSet guard', () => {
 		for (const filtered of [false, true]) {
 			const { orm } = guardOrm(filtered);
 			const filter = filtered ? ' AND posts_sq."deletedAt" IS NULL' : '';
 			expect(
 				batchSet(
 					orm,
-					rawExists(
+					existsSubquery(
 						orm
 							.select('posts')
 							.where(eq('title', 't')) as unknown as Parameters<
-							typeof rawExists
+							typeof existsSubquery
 						>[0],
 					),
 				),
@@ -752,9 +752,9 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 			const filter = filtered ? ' AND posts_sq."deletedAt" IS NULL' : '';
 			const body = `EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1${filter})`;
 			const where = () =>
-				rawExists(
+				existsSubquery(
 					orm.select('posts').where(eq('title', 't')) as unknown as Parameters<
-						typeof rawExists
+						typeof existsSubquery
 					>[0],
 				);
 			expect(fromSource(adapter, 'insert', where())).toMatchObject({
@@ -784,7 +784,7 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 			},
 		} as const);
 		const adapter = createPgCompileOnlyAdapter({ model: db.model });
-		const orm = createOrm({ schema: db, adapter, suppressDxWarnings: true });
+		const orm = createOrm({ schema: db, adapter });
 		const recursive = () =>
 			exists('children', {
 				recursive: { direction: 'down', through: 'children' },
@@ -848,7 +848,7 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 			},
 		});
 		const adapter = createPgCompileOnlyAdapter({ model });
-		const orm = createOrm({ model, adapter, suppressDxWarnings: true });
+		const orm = createOrm({ model, adapter });
 		const refusal =
 			"many-to-many traversal exists('roles') in a WHERE condition is not supported yet (#787).";
 		expect(() =>
@@ -926,7 +926,7 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 			},
 		} as const);
 		const adapter = createPgCompileOnlyAdapter({ model: db.model });
-		const orm = createOrm({ schema: db, adapter, suppressDxWarnings: true });
+		const orm = createOrm({ schema: db, adapter });
 		const cte =
 			'WITH __dbsp_write_source_1 AS (SELECT "blogPosts".id, "blogPosts".title FROM "blogPosts" WHERE "blogPosts".published = $1)';
 		// The plain column refers to the same binding as the write source.
@@ -1001,7 +1001,7 @@ upsert into archivedPosts on id from subset where title = 'x'`.dump(),
 			model: db.model,
 			dbCasing: 'snake_case',
 		});
-		const orm = createOrm({ schema: db, adapter, suppressDxWarnings: true });
+		const orm = createOrm({ schema: db, adapter });
 		expect(
 			orm
 				.update('userAccounts')

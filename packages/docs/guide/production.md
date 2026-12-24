@@ -70,6 +70,23 @@ const orm = createOrm({
 });
 ```
 
+### Result formats and type parsers
+
+- **Text results.** Queries built with the ORM, NQL and `orm.sql()` ask PostgreSQL for text results, even on a pool
+  created with `binary: true`. Parsers registered for the binary format are not called. The exception is raw SQL that
+  opens a binary cursor itself.
+- **`int8` and `numeric`.** Compiled queries ignore the pool's parsers for these two types:
+  [dbsp reads them itself](./queries#the-type-of-an-aggregate-in-javascript). `orm.sql()` uses the pool's parsers,
+  except for the outputs you name in its options.
+- **Other types.** The pool's text parsers apply.
+- **Booleans.** Keep the driver's standard boolean parser on a pool or client you give to dbsp. dbsp reads booleans to
+  answer `.exists()`, to take an advisory lock and to compare a schema. When a parser returns
+  another type of value, these calls throw an error that contains
+  `the database returned a boolean and the driver gave a value of type`. A parser that returns the wrong boolean is not
+  detected.
+- **`client_encoding`.** It must be `UTF8`, the driver's default. The driver reads and writes UTF-8 only, so another
+  setting corrupts text that is not ASCII.
+
 ### Pool Sizing Guidelines
 
 | Workload | `max` | `min` | Notes |
@@ -148,10 +165,10 @@ fingerprint/name state remains proportional to `maxStatements` even when query t
 large. Pending reservation state is additionally proportional to concurrently in-flight named
 attempts.
 
-dbsp calls `pool.query({ name, text, values })` directly for pooled executions;
-node-postgres owns checkout, query error handling, release, and backpressure. dbsp
-attaches a client error listener only while it holds a connection of the pool
-itself, for a transaction for example. The application must still handle idle
+For a compiled query, dbsp takes a connection from the pool, calls
+`client.query({ name, text, values, … })` on it and releases it, so that it can use that
+connection's own parsers. While dbsp holds a connection, it attaches a client error
+listener to it. The application must still handle idle
 pool-client failures with `pool.on('error', handler)` as node-postgres requires.
 Names are derived from a truncated SHA-256 digest of the complete SQL text in the
 reserved `dbsp_ps_` namespace. The same SQL therefore has the same name across
@@ -402,9 +419,9 @@ try {
         // Schema mismatch
         logger.error('Table not found', { table: error.table });
         break;
-      case ErrorCode.AMBIGUOUS_RELATION:
-        // Schema needs explicit relation
-        logger.error('Ambiguous relation', { details: error.message });
+      case ErrorCode.RELATION_NOT_FOUND:
+        // The message names the relations of the table
+        logger.error('Relation not found', { details: error.message });
         break;
       case ErrorCode.EXECUTION_ERROR:
         // Database error
@@ -511,7 +528,7 @@ const users = await orm.select('users')
 
 ### Silencing Warnings
 
-A `raw()` expression emits a warning on each compile outside production (`NODE_ENV=production`). The `suppressDxWarnings` option has no effect. The `DBSP_SUPPRESS_DX_WARNINGS` variable silences none of dbsp's own warnings.
+A `raw()` expression emits a warning on each compile outside production (`NODE_ENV=production`).
 
 Replace the logger to silence or redirect every warning routed through the dbsp logger. (A few internal unsupported-feature diagnostics call `console.warn` directly and are not affected.)
 
@@ -536,7 +553,7 @@ setLogger({
 | Query count | Queries per second | Anomaly detection |
 | Error rate | Failed queries | > 1% |
 | Pool utilization | `waiting / max` | > 80% |
-| Plan warnings | Ambiguous relations | Any |
+| Plan warnings | Entries of `plan.warnings`, such as an include deeper than `maxIncludeDepth` | Any |
 
 ---
 

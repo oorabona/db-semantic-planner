@@ -1,10 +1,4 @@
-import {
-	createOrm,
-	POSTGRESQL_CAPABILITIES,
-	plan,
-	ref,
-	schema,
-} from '@dbsp/core';
+import { POSTGRESQL_CAPABILITIES, plan, ref, schema } from '@dbsp/core';
 import type { IncludeIntent, PlanReport } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { compileSelect } from '../adapter-compiler-select.js';
@@ -31,7 +25,7 @@ function planned(extra: Partial<IncludeIntent> = {}) {
 		{
 			type: 'select',
 			from: 'variable_defs',
-			include: [{ relation: 'enclosingSymbol', join: 'left', ...extra }],
+			include: [{ relation: 'enclosing_symbol', join: 'left', ...extra }],
 		},
 		model,
 		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
@@ -42,48 +36,48 @@ describe('#911 fallback includes are planned and validated', () => {
 	for (const [extra, message] of [
 		[
 			{ select: { type: 'fields', fields: ['*', 'name'] } },
-			"Include enclosingSymbol select cannot mix '*' with other fields",
+			"Include enclosing_symbol select cannot mix '*' with other fields",
 		],
 		[
 			{ limit: 2 },
-			"Invalid include: Include include[0](enclosingSymbol) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, lateral).",
+			"Invalid include: Include include[0](enclosing_symbol) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, lateral).",
 		],
 		[
 			{ orderBy: [{ field: 'name', direction: 'asc' }] },
-			"Invalid include: Include include[0](enclosingSymbol) orderBy is not supported by 'join' strategy.",
+			"Invalid include: Include include[0](enclosing_symbol) orderBy is not supported by 'join' strategy.",
 		],
 		[
 			{ select: { type: 'expressions', columns: [] } },
-			"Invalid include: Include include[0](enclosingSymbol) select is not supported by 'join' strategy. Received select form: expressions.",
+			"Invalid include: Include include[0](enclosing_symbol) select is not supported by 'join' strategy. Received select form: expressions.",
 		],
 		[
 			{ select: { type: 'fields' } },
-			'Include enclosingSymbol select fields must be an array',
+			'Include enclosing_symbol select fields must be an array',
 		],
 		[
-			{ include: [{ relation: 'sourceFile', join: 'left', limit: 1 }] },
-			"Invalid include: Include include[0].include[0](enclosingSymbol.sourceFile) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, lateral).",
+			{ include: [{ relation: 'source_file', join: 'left', limit: 1 }] },
+			"Invalid include: Include include[0].include[0](enclosing_symbol.source_file) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, lateral).",
 		],
 		[
 			{
 				relation: 'display',
-				via: 'enclosingSymbol',
+				via: 'enclosing_symbol',
 				select: { type: 'fields', fields: ['*', 'name'] },
 			},
-			"Include enclosingSymbol select cannot mix '*' with other fields",
+			"Include enclosing_symbol select cannot mix '*' with other fields",
 		],
 		[
 			{
-				via: 'enclosingSymbol',
+				via: 'enclosing_symbol',
 				include: [
 					{
 						relation: 'displayFile',
-						via: 'sourceFile',
+						via: 'source_file',
 						select: { type: 'fields' },
 					},
 				],
 			},
-			'Include enclosingSymbol.sourceFile select fields must be an array',
+			'Include enclosing_symbol.source_file select fields must be an array',
 		],
 	] as const) {
 		it(`refuses ${JSON.stringify(extra)} during planning`, () => {
@@ -95,10 +89,10 @@ describe('#911 fallback includes are planned and validated', () => {
 			}
 		});
 	}
-	it('plans both camelCase hops, compiles their joins, and needs no synthesis', () => {
+	it('plans both hops, compiles their joins, and needs no synthesis', () => {
 		const report = planned({
 			select: { type: 'fields', fields: ['name'] },
-			include: [{ relation: 'sourceFile', join: 'left' }],
+			include: [{ relation: 'source_file', join: 'left' }],
 		});
 		expect(
 			[
@@ -140,34 +134,8 @@ const precedenceModel = schema({
 	billingProfile: { id: { type: 'integer', primaryKey: true } },
 }).model;
 
-describe('#911 relation resolution precedence', () => {
-	it('keeps target-table precedence through the authored ORM reproduction', () => {
-		const orm = createOrm({
-			model: precedenceModel,
-			adapter: createPgCompileOnlyAdapter(),
-		});
-		const query = orm.select('accounts').include('billingProfile');
-		expect(
-			query
-				.plan()
-				.execution!.includes.map((node) => [
-					node.relationName,
-					node.targetRange.table,
-					node.strategy,
-				]),
-		).toEqual([['public_link', 'billingProfile', 'json_agg']]);
-		expect(query.dump().sql).toBe(
-			"SELECT accounts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM \"billingProfile\" AS __t__ WHERE __t__.id = accounts.public_id), '[]'::json) AS public_link_json FROM accounts",
-		);
-	});
-
+describe('#911 relation beside a table of a similar name', () => {
 	for (const [name, relation, target, plannedSql] of [
-		[
-			'billingProfile',
-			'public_link',
-			'billingProfile',
-			'SELECT accounts.*, public_link.id AS "billingProfile.id", public_link.id AS "__dbsp_presence_billingProfile" FROM accounts LEFT JOIN "billingProfile" AS public_link ON accounts.public_id = public_link.id',
-		],
 		[
 			'billing_profile',
 			'billing_profile',
@@ -175,10 +143,10 @@ describe('#911 relation resolution precedence', () => {
 			'SELECT accounts.*, billing_profile.id AS "billing_profile.id", billing_profile.id AS __dbsp_presence_billing_profile FROM accounts LEFT JOIN secrets AS billing_profile ON accounts.secret_id = billing_profile.id',
 		],
 		[
-			'publicLink',
+			'public_link',
 			'public_link',
 			'billingProfile',
-			'SELECT accounts.*, public_link.id AS "publicLink.id", public_link.id AS "__dbsp_presence_publicLink" FROM accounts LEFT JOIN "billingProfile" AS public_link ON accounts.public_id = public_link.id',
+			'SELECT accounts.*, public_link.id AS "public_link.id", public_link.id AS __dbsp_presence_public_link FROM accounts LEFT JOIN "billingProfile" AS public_link ON accounts.public_id = public_link.id',
 		],
 	] as const) {
 		it(`resolves ${name} in planner and refuses external synthesis`, () => {
@@ -222,7 +190,7 @@ describe('#911 relation resolution precedence', () => {
 					...report.intent,
 					include: [
 						{
-							relation: 'enclosingSymbol',
+							relation: 'enclosing_symbol',
 							join: 'left',
 							select: { type: 'fields' },
 						},

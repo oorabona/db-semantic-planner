@@ -9,6 +9,7 @@ import { REF_BRAND } from '@dbsp/types';
  * @since DX-040
  */
 
+import type { JsonValue } from './schema.js';
 import type {
 	ColumnRef,
 	RelationRef,
@@ -90,6 +91,7 @@ interface RefOptionsShape {
 	nullable?: boolean;
 	unique?: boolean;
 	js?: ColumnJsReadType;
+	references?: readonly string[];
 	onDelete?: string;
 	onUpdate?: string;
 	roles?: unknown;
@@ -118,10 +120,39 @@ type ExtractColumnType<C> = C extends SchemaColumnType
 		? T
 		: never;
 
-/**
- * Check if a column is nullable.
- */
-type IsNullable<C> = C extends { readonly nullable: true } ? true : false;
+/** What an option can hold over every branch; `undefined` when it may be absent. */
+type Held<Options, Key extends PropertyKey> = Options extends unknown
+	? Key extends keyof Options
+		? [Options[Key]] extends [never]
+			? undefined
+			: Options[Key]
+		: undefined
+	: never;
+
+/** `null` when a branch of the options can make the column nullable. */
+export type NullOf<Options> =
+	true extends Held<Options, 'nullable'> ? null : never;
+
+/** `null` when every branch of the options makes the column nullable. */
+export type NullInputOf<Options> = [Options] extends [
+	{ readonly nullable: true },
+]
+	? null
+	: never;
+
+type JsReadType<Js, Default> = Js extends 'number'
+	? number
+	: Js extends 'bigint'
+		? bigint
+		: Js extends 'string'
+			? string
+			: Default;
+
+/** The read type of each `js` the options can hold; `Default` when absent. */
+export type JsReadOr<Options, Default> = JsReadType<
+	Held<Options, 'js'>,
+	Default
+>;
 
 type TrimDbType<S extends string> = S extends ` ${infer Rest}`
 	? TrimDbType<Rest>
@@ -190,8 +221,8 @@ export type DecimalColumnReadType<C> = C extends { readonly js: 'number' }
  * Map schema column types to TypeScript types.
  */
 type MapColumnTypeToTS<T extends SchemaColumnType> =
-	// String types
-	T extends 'string' | 'text' | 'uuid'
+	// String types; PostgreSQL's `time` has no date, so it is read as text
+	T extends 'string' | 'text' | 'uuid' | 'time'
 		? string
 		: // Numeric types
 			T extends 'number' | 'integer' | 'decimal'
@@ -203,7 +234,7 @@ type MapColumnTypeToTS<T extends SchemaColumnType> =
 					T extends 'boolean'
 					? boolean
 					: // Date/time types
-						T extends 'date' | 'time' | 'datetime' | 'timestamp'
+						T extends 'date' | 'datetime' | 'timestamp'
 						? Date
 						: // JSON types
 							T extends 'json' | 'jsonb'
@@ -220,190 +251,230 @@ type MapColumnTypeToTS<T extends SchemaColumnType> =
 								: // Fallback
 									unknown;
 
-/**
- * Infer the non-null TypeScript type for a column definition.
- */
-type InferColumnNonNullTSType<C extends ColumnDef> =
-	ExtractColumnType<C> extends 'bigint'
-		? C extends { readonly js: 'number' }
-			? number
-			: C extends { readonly js: 'bigint' }
-				? bigint
-				: C extends { readonly js: 'string' }
-					? string
-					: MapColumnTypeToTS<ExtractColumnType<C>>
-		: ExtractColumnType<C> extends 'decimal'
-			? DecimalColumnReadType<C>
-			: MapColumnTypeToTS<ExtractColumnType<C>>;
+type ColumnReadOfType<Type, C> = Type extends 'bigint'
+	? JsReadOr<C, bigint>
+	: Type extends 'decimal'
+		? DecimalColumnReadType<C>
+		: Type extends SchemaColumnType
+			? MapColumnTypeToTS<Type>
+			: never;
 
-/**
- * Infer the non-null TypeScript type for a ref-backed FK column.
- */
-type InferRefColumnNonNullTSType<R extends RefDefinition> = R extends {
-	readonly options: { readonly js: 'number' };
-}
-	? number
-	: R extends { readonly options: { readonly js: 'bigint' } }
-		? bigint
-		: R extends { readonly options: { readonly js: 'string' } }
-			? string
-			: R extends {
-						readonly options: {
-							readonly type: infer T extends SchemaColumnType;
-						};
-					}
-				? T extends 'decimal'
-					? string
-					: MapColumnTypeToTS<T>
-				: number | string;
-
-/**
- * Infer the TypeScript type for a column or ref-backed FK definition.
- */
-type InferColumnTSType<C> = C extends RefDefinition
-	? C extends { readonly options: { readonly nullable: true } }
-		? InferRefColumnNonNullTSType<C> | null
-		: InferRefColumnNonNullTSType<C>
-	: C extends ColumnDef
-		? IsNullable<C> extends true
-			? InferColumnNonNullTSType<C> | null
-			: InferColumnNonNullTSType<C>
-		: never;
-
-type UnknownNumericRead = unknown;
-
-type ReferencedColumnName<R extends RefDefinition> = R['options'] extends {
-	readonly references: readonly string[];
-}
-	? R['options'] extends {
-			readonly references: readonly [infer Name extends string];
-		}
-		? string extends Name
-			? never
-			: Name
-		: never
-	: 'id';
-
-type LogicalReadOfType<T extends SchemaColumnType> = T extends 'bigint'
-	? bigint
-	: T extends 'decimal'
-		? string
-		: number | string;
-
-type ExplicitPrimaryKeyName<T extends TableDef> = {
-	[K in keyof T]: T[K] extends ColumnDef & { readonly primaryKey: true }
-		? K
-		: never;
+/** Columns whose `primaryKey` is, or may be, true. */
+type PossibleKeyName<T extends TableDef> = {
+	[K in keyof T]-?: true extends Held<T[K], 'primaryKey'> ? K : never;
 }[keyof T];
 
-type InitialTargetColumnName<
-	S extends SchemaDefinition,
-	R extends RefDefinition,
-> = R['target'] extends keyof S
-	? R['options'] extends { readonly references: readonly string[] }
-		? ReferencedColumnName<R>
-		: [ExplicitPrimaryKeyName<S[R['target']]>] extends [never]
-			? 'id'
-			: ExplicitPrimaryKeyName<S[R['target']]>
-	: never;
+type CertainKeyName<T extends TableDef> = {
+	[K in keyof T]-?: T[K] extends { readonly primaryKey: true } ? K : never;
+}[keyof T];
 
-type TargetLogicalRead<
+type KeyName<T extends TableDef> =
+	| PossibleKeyName<T>
+	| ([CertainKeyName<T>] extends [never] ? 'id' : never);
+
+/**
+ * The logical types a declaration can take, one per choice: 'missing' when the
+ * target is not in the schema, 'unresolved' when the declaration does not say
+ * which column it references.
+ */
+type ResolveColumn<
 	S extends SchemaDefinition,
 	C,
-	Depth extends readonly unknown[] = [],
-> = Depth['length'] extends 12
-	? UnknownNumericRead
-	: C extends ColumnDef
-		? LogicalReadOfType<ExtractColumnType<C>>
-		: C extends RefDefinition
-			? C['options'] extends { readonly type: infer T extends SchemaColumnType }
-				? LogicalReadOfType<T>
-				: C['target'] extends keyof S
-					? [ReferencedColumnName<C>] extends [never]
-						? UnknownNumericRead
-						: ReferencedColumnName<C> extends keyof S[C['target']]
-							? TargetLogicalRead<
-									S,
-									S[C['target']][ReferencedColumnName<C>],
-									[...Depth, unknown]
-								>
-							: number | string
-					: number | string
-			: number | string;
+	Depth extends readonly unknown[],
+> = Depth['length'] extends 13
+	? 'unresolved'
+	: C extends RefDefinition
+		? ResolveRef<S, C['target'], C['options'], Depth>
+		: ExtractColumnType<C>;
 
-type KnownRefTargetRead<
+type ResolveInTable<
 	S extends SchemaDefinition,
-	R extends RefDefinition,
-> = R['target'] extends keyof S
-	? [InitialTargetColumnName<S, R>] extends [never]
-		? UnknownNumericRead
-		: InitialTargetColumnName<S, R> extends keyof S[R['target']]
-			? TargetLogicalRead<S, S[R['target']][InitialTargetColumnName<S, R>]>
-			: number | string
-	: number | string;
+	Table,
+	References,
+	Depth extends readonly unknown[],
+> = Table extends TableDef
+	? References extends readonly string[]
+		? References extends readonly [infer Name extends string]
+			? string extends Name
+				? 'unresolved'
+				: ResolveNamed<S, Table, Name, Depth>
+			: 'unresolved'
+		: ResolveNamed<
+				S,
+				Table,
+				Depth['length'] extends 0 ? KeyName<Table> : 'id',
+				Depth
+			>
+	: never;
+
+type ResolveNamed<
+	S extends SchemaDefinition,
+	Table extends TableDef,
+	Name,
+	Depth extends readonly unknown[],
+> = Name extends keyof Table
+	? ResolveColumn<S, Table[Name], [...Depth, unknown]>
+	: 'missing';
+
+type ResolveTarget<
+	S extends SchemaDefinition,
+	Target,
+	References,
+	Depth extends readonly unknown[],
+> = Target extends keyof S
+	? ResolveInTable<S, S[Target], References, Depth>
+	: 'missing';
+
+type ResolveDeclared<
+	S extends SchemaDefinition,
+	Target,
+	Declared,
+	References,
+	Depth extends readonly unknown[],
+> = Declared extends SchemaColumnType
+	? Declared
+	: ResolveTarget<S, Target, References, Depth>;
+
+type ResolveRef<
+	S extends SchemaDefinition,
+	Target,
+	Options,
+	Depth extends readonly unknown[],
+> = Options extends unknown
+	? ResolveDeclared<
+			S,
+			Target,
+			Held<Options, 'type'>,
+			Held<Options, 'references'>,
+			Depth
+		>
+	: never;
+
+type TargetReadOfType<Type, Json> = Type extends 'bigint'
+	? bigint
+	: Type extends 'decimal'
+		? string
+		: Type extends 'unresolved'
+			? unknown
+			: Type extends 'json' | 'jsonb'
+				? Json
+				: Type extends 'boolean' | 'date' | 'datetime' | 'timestamp' | 'time'
+					? MapColumnTypeToTS<Type>
+					: number | string;
+
+/** PostgreSQL also takes a boolean, a date or a time as text. */
+type TextInputOfType<Type> = Type extends
+	| 'boolean'
+	| 'date'
+	| 'datetime'
+	| 'timestamp'
+	| 'time'
+	? number | string
+	: never;
+
+/** The read type of a ref option `type`; `Default` when it may be absent. */
+type DeclaredReadOr<Declared, Default> = Declared extends 'decimal'
+	? string
+	: Declared extends SchemaColumnType
+		? MapColumnTypeToTS<Declared>
+		: Default;
+
+/** The read type of a ref whose schema is not known. */
+export type InferRefOptionsReadType<Options> = Options extends unknown
+	? JsReadOr<Options, DeclaredReadOr<Held<Options, 'type'>, number | string>>
+	: never;
+
+type ReadOfRefOptions<
+	S extends SchemaDefinition,
+	Target,
+	Options,
+	Json,
+> = Options extends unknown
+	? JsReadOr<
+			Options,
+			DeclaredReadOr<
+				Held<Options, 'type'>,
+				TargetReadOfType<
+					ResolveTarget<S, Target, Held<Options, 'references'>, []>,
+					Json
+				>
+			>
+		>
+	: never;
 
 /** Resolve only the source's logical type; a target's js mode is not inherited. */
+type InferRefNonNullReadType<
+	S extends SchemaDefinition,
+	R extends RefDefinition,
+	Json = JsonValue,
+> = R extends RefDefinition
+	? ReadOfRefOptions<S, R['target'], R['options'], Json>
+	: never;
+
 export type InferRefReadTypeFromSchema<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
-> = R['options'] extends
-	| { readonly js: ColumnJsReadType }
-	| { readonly type: SchemaColumnType }
-	? InferColumnTSType<R>
-	: R['options'] extends { readonly nullable: true }
-		? KnownRefTargetRead<S, R> | null
-		: KnownRefTargetRead<S, R>;
+> = InferRefNonNullReadType<S, R> | NullOf<R['options']>;
 
-type InferColumnSqlType<C> = C extends RefDefinition
-	? C['options'] extends { readonly type: 'decimal' }
-		? number
-		: InferColumnTSType<C>
-	: C extends ColumnDef
-		? ExtractColumnType<C> extends 'decimal'
-			? number
-			: InferColumnTSType<C>
-		: never;
-
-type LogicalSqlType<T extends SchemaColumnType> = T extends 'decimal'
-	? number
-	: MapColumnTypeToTS<T>;
-
-type TargetSqlType<
-	S extends SchemaDefinition,
-	C,
-	Depth extends readonly unknown[] = [],
-> = Depth['length'] extends 12
+type SqlOfType<Type> = Type extends 'missing' | 'unresolved'
 	? unknown
-	: C extends ColumnDef
-		? LogicalSqlType<ExtractColumnType<C>>
-		: C extends RefDefinition
-			? C['options'] extends { readonly type: infer T extends SchemaColumnType }
-				? LogicalSqlType<T>
-				: C['target'] extends keyof S
-					? [ReferencedColumnName<C>] extends [never]
-						? unknown
-						: ReferencedColumnName<C> extends keyof S[C['target']]
-							? TargetSqlType<
-									S,
-									S[C['target']][ReferencedColumnName<C>],
-									[...Depth, unknown]
-								>
-							: unknown
-					: unknown
-			: unknown;
+	: Type extends 'decimal'
+		? number
+		: Type extends SchemaColumnType
+			? MapColumnTypeToTS<Type>
+			: never;
+
+/** One part per type: `unknown` from one choice must not hide the others. */
+type NumericSqlOfType<Type> = Type extends unknown
+	? Extract<SqlOfType<Type>, number | bigint>
+	: never;
 
 export type InferRefSqlTypeFromSchema<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
-> = R['options'] extends { readonly type: infer T extends SchemaColumnType }
-	? LogicalSqlType<T>
-	: R['target'] extends keyof S
-		? [InitialTargetColumnName<S, R>] extends [never]
+> = R extends RefDefinition
+	?
+			| SqlOfType<ResolveRef<S, R['target'], R['options'], []>>
+			| TextInputOfType<ResolveRef<S, R['target'], R['options'], []>>
+	: never;
+
+/**
+ * What a write to a ref accepts, `null` apart: the values of every choice. When
+ * only some choices leave the column unknown, any value except `null`. A ref
+ * to a JSON column takes a number or JSON text; JSON's `null` is the text `'null'`.
+ */
+export type InferRefInputFromSchema<
+	S extends SchemaDefinition,
+	R extends RefDefinition,
+> =
+	unknown extends InferRefNonNullReadType<S, R, number | string>
+		? [ResolveRef<S, R['target'], R['options'], []>] extends ['unresolved']
 			? unknown
-			: InitialTargetColumnName<S, R> extends keyof S[R['target']]
-				? TargetSqlType<S, S[R['target']][InitialTargetColumnName<S, R>]>
-				: unknown
-		: unknown;
+			: NonNullable<unknown>
+		:
+				| InferRefNonNullReadType<S, R, number | string>
+				| NumericSqlOfType<ResolveRef<S, R['target'], R['options'], []>>
+				| TextInputOfType<ResolveRef<S, R['target'], R['options'], []>>;
+
+/** The read type of a column, one part per branch of its declaration. */
+type InferColumnReadType<
+	S extends SchemaDefinition,
+	C,
+> = C extends RefDefinition
+	? InferRefReadTypeFromSchema<S, C>
+	: C extends ColumnDef
+		? ColumnReadOfType<ExtractColumnType<C>, C> | NullOf<C>
+		: never;
+
+type ColumnSqlOfType<Type, C> = Type extends 'decimal'
+	? number
+	: ColumnReadOfType<Type, C> | NullOf<C>;
+
+type InferColumnSqlType<S extends SchemaDefinition, C> = C extends RefDefinition
+	? InferRefSqlTypeFromSchema<S, C>
+	: C extends ColumnDef
+		? ColumnSqlOfType<ExtractColumnType<C>, C>
+		: never;
 
 /**
  * Extract user-visible column definitions, including ref-backed FK columns.
@@ -426,12 +497,8 @@ type BuildColumnRefs<
 		? ColumnRef<
 				TName,
 				K,
-				TTable[K] extends RefDefinition
-					? InferRefReadTypeFromSchema<TSchema, TTable[K]>
-					: InferColumnTSType<TTable[K]>,
-				TTable[K] extends RefDefinition
-					? InferRefSqlTypeFromSchema<TSchema, TTable[K]>
-					: InferColumnSqlType<TTable[K]>
+				InferColumnReadType<TSchema, TTable[K]>,
+				InferColumnSqlType<TSchema, TTable[K]>
 			>
 		: never;
 };
@@ -439,10 +506,10 @@ type BuildColumnRefs<
 /**
  * Infer the row type for a table (used for relation target types).
  */
-type InferRowType<TTable extends TableDef> = {
+type InferRowType<TSchema extends SchemaDefinition, TTable extends TableDef> = {
 	[K in keyof ExtractColumns<TTable> as K extends string
 		? K
-		: never]: InferColumnTSType<TTable[K]>;
+		: never]: InferColumnReadType<TSchema, TTable[K]>;
 };
 
 type IsUnion<T, Whole = T> = T extends unknown
@@ -556,9 +623,12 @@ type BuildDeclaredRelations<
 		TSchema
 	> as Relation['name']]: RelationRef<
 		Relation['target'],
-		RelatedRows<InferRowType<TSchema[Relation['target']]>, Relation['kind']>,
+		RelatedRows<
+			InferRowType<TSchema, TSchema[Relation['target']]>,
+			Relation['kind']
+		>,
 		Relation['kind'],
-		InferRowType<TSchema[Relation['target']]>
+		InferRowType<TSchema, TSchema[Relation['target']]>
 	>;
 };
 

@@ -4,6 +4,7 @@ import {
 	issueValue,
 	PARAM_EXPRESSION_IDENTITY,
 } from '@dbsp/types/internal';
+import type { AliasedExprColumn } from './types.js';
 /**
  * @module expressions
  * Dialect-agnostic expression primitives for custom operators, functions, and type casts.
@@ -50,6 +51,10 @@ import type {
 } from '../intent-ast.js';
 import { coerceReference, coerceValue, type ReferenceLeaf } from './coerce.js';
 import { InvalidOperationError } from './errors.js';
+import {
+	type ExpressionReadOptions,
+	namedExpression,
+} from './expression-read-options.js';
 import type { DistinctField } from './filters.js';
 import { isDistinctField as isDistinctFieldValue } from './filters.js';
 
@@ -111,14 +116,21 @@ export class ExpressionRef {
 	}
 
 	/**
-	 * Set an alias for this expression in SELECT.
+	 * Set an alias for this expression in SELECT, and optionally the JavaScript
+	 * type a `bigint` or `numeric` output is returned as.
 	 * Returns a new ExpressionRef — does not mutate.
+	 *
+	 * @example
+	 * fn('count', star()).as('n')                   // 3n
+	 * fn('count', star()).as('n', { js: 'number' }) // 3
 	 */
-	as(alias: string): ExpressionRef {
-		return new ExpressionRef({
-			...this.intent,
-			as: alias,
-		} as ExpressionIntent);
+	as<const TAlias extends string>(
+		alias: TAlias,
+		options?: ExpressionReadOptions,
+	): AliasedExpressionRef<TAlias> {
+		return new ExpressionRef(
+			namedExpression(this.intent, alias, options),
+		) as AliasedExpressionRef<TAlias>;
 	}
 
 	/** WHERE: expr = value */
@@ -187,12 +199,8 @@ export class ExpressionRef {
 	 * produced by `fn(aggName, distinct(field))` (still customFn kind).
 	 * Returns a new ExpressionRef — does not mutate.
 	 *
-	 * NOTE: the FILTER clause is only emitted when the expression is used in
-	 * column position (`.columns([...])`) — the adapter patches it in at that
-	 * one SELECT-list branch (compiler.ts). Using `.filter()` inside
-	 * `.orderBy()`, `.having()`, `cast()`, or any other nested context compiles
-	 * successfully but silently drops the FILTER clause (tracked separately,
-	 * not specific to DISTINCT).
+	 * The clause is written wherever the expression is used: in `.columns()`,
+	 * `.orderBy()`, `.having()` and inside `cast()`.
 	 *
 	 * @example fn('array_agg', ref('name')).filter(eq('active', true))
 	 *          → array_agg("name") FILTER (WHERE "active" = $1)   // in .columns()
@@ -200,7 +208,11 @@ export class ExpressionRef {
 	 *          → count(DISTINCT id) FILTER (WHERE "active" = $1)  // in .columns()
 	 * @throws Error if called on any other expression kind
 	 */
-	filter(condition: WhereIntent): ExpressionRef {
+	filter(
+		condition: WhereIntent,
+	): this extends AliasedExprColumn<infer TAlias, infer TValue>
+		? AliasedExpressionRef<TAlias, TValue>
+		: ExpressionRef {
 		if (this.intent.kind !== 'customFn') {
 			throw new Error(
 				`filter() can only be used on function expressions created with fn(). Got kind: '${this.intent.kind}'`,
@@ -209,9 +221,15 @@ export class ExpressionRef {
 		return new ExpressionRef({
 			...this.intent,
 			filter: condition,
-		} as CustomFnExpressionIntent);
+		} as CustomFnExpressionIntent) as never;
 	}
 }
+
+/** An `ExpressionRef` with a name, which `columns()` adds to the row type. */
+export type AliasedExpressionRef<
+	TAlias extends string,
+	TValue = unknown,
+> = ExpressionRef & AliasedExprColumn<TAlias, TValue>;
 
 /** Marker used to identify an invalid predicate from a different core copy. */
 export const PREDICATE_REF_DISCRIMINATOR = 'dbsp.predicate.v1' as const;
@@ -232,11 +250,13 @@ class ExpressionPredicateRef extends ExpressionRef {
 		Object.freeze(this);
 	}
 
-	override as(alias: string): PredicateExpressionRef {
-		return new ExpressionPredicateRef({
-			...this.intent,
-			as: alias,
-		} as StandaloneWhereExpressionIntent);
+	override as<const TAlias extends string>(
+		alias: TAlias,
+		options?: ExpressionReadOptions,
+	): PredicateExpressionRef & AliasedExprColumn<TAlias> {
+		return new ExpressionPredicateRef(
+			namedExpression(this.intent, alias, options),
+		) as PredicateExpressionRef & AliasedExprColumn<TAlias>;
 	}
 }
 

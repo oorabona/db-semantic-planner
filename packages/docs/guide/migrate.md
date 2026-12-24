@@ -120,15 +120,54 @@ When you supply a checked-out client to an API that accepts one, you own its lif
 The adapter leaves that client with you. Event triggers may have changed its session,
 so check or clean up that state before reusing the client.
 
-## Appending a journal intent
+## Appending journal events
 
 After persisting the run and its plan, call `openPgTransitionJournalRun(executor, runId)`
 from `@dbsp/adapter-pgsql`, then pass the handle to `appendIntentJournal`. The handle
-uses the opening executor. If you checked out a client, append before releasing it.
+uses the opening executor. If you checked out a client, wait for each append to finish
+before releasing it.
 
 The bound plan must be visible in the writing statement's PostgreSQL snapshot.
 A Repeatable Read transaction can use an earlier snapshot. Concurrent manual edits
 to dbsp-owned plan rows are outside this contract.
+
+A completion or an observation is appended by the runtime of its operation, such as
+`createManualSqlOperationRuntime()`. `client` is the `TransitionExecutionClient` that `apply` hands
+to the runtime, not a client of your pool. Give the metadata of the run, as `readTransitionJournal`
+returns them:
+
+- `writeCompletionJournal(client, operation, record, run)`
+- `writeObservedJournal(client, journal)`, with the run in `journal.intent.run`
+
+The write is then refused when the stored metadata differ, or when the plan is no longer bound to
+the run. The stored start time is compared to the millisecond with the one you give, then to the
+microsecond with the one read when the append opened the run. A replacement that passes this
+comparison is not told apart from your run.
+
+Without the run, the event is appended by run ID alone. The write requires that the run holding this
+ID has a plan and an earlier event visible to the writing statement. It does not prove that this run
+is the one you executed: if that one was rolled back and another run with the same ID already has an
+event, yours is written on the other run. Pass the run to add the comparison above.
+
+To authorize a run, open it, read what you approve, then call
+`appendTransitionAuthorization(handle, record)` with that same handle. Opening the run again means
+approving it again. The authorization is refused when the stored metadata differ from those opened, when the plan is no longer bound to the
+run, or when the writing statement sees an event of the run. The start time is compared to the
+microsecond here. The statement does not see an event that a row policy hides, or one committed
+after its snapshot: a write waiting for another transaction can miss the event that transaction
+commits, and so can a Repeatable Read transaction. `applyPgTransitionRun` locks the run before it
+reads.
+
+A role that appends needs `USAGE` on the schema `dbsp_meta` and these privileges:
+
+| Table | By run ID alone | With the run, and for an intent | Authorization |
+|---|---|---|---|
+| `dbsp_transition_run` | `SELECT` and `UPDATE` on `run_id` | also `SELECT` on `plan_digest`, `target_context_digest`, `database_id`, `core_version`, `replayability`, `started_at` | as with the run |
+| `dbsp_transition_run_plan` | `SELECT` on `run_id` | also `SELECT` on `bound_run_id` | as with the run |
+| `dbsp_transition_journal` | `INSERT`, `SELECT` on `run_id` and `seq` | the same | `SELECT` on `run_id` |
+| `dbsp_transition_authorization` | none | none | `INSERT`, `SELECT` on `run_id` and `seq` |
+
+`UPDATE` is what PostgreSQL asks for to lock the row of the run; the append does not change it.
 
 ## What converge applies
 
@@ -161,7 +200,7 @@ it refuses a table with such a UNIQUE constraint that the model does not declare
 and it refuses `replace` and `readdress`, except that
 an assert may change an [owned CHECK, index or column type](#owned-surfaces). Owned CHECKs and indexes
 on an existing table are left to that assert. It does not create enums or extensions: those the model
-uses must already exist. An enum's declared name is its physical PostgreSQL type name under every
+uses must already exist, each extension in its declared schema. An enum's declared name is its physical PostgreSQL type name under every
 `dbCasing`, the name its columns' types refer to, so declare `mood_type` to match a live `mood_type`.
 
 - A foreign key needs its referenced columns covered by a primary key, a unique column, a declared
@@ -707,7 +746,7 @@ refusal, or a `partially-applied` or `transport-ambiguous` result.
 | `database-read-only` | The target refuses writes (a standby, or a session whose transactions are read-only); converge checks this before comparing and writes nothing, even when the model already matches. A target that becomes read-only after that check and before converge's first write is reported `execution-refused`, with the reason in `detail`; after earlier steps committed, the result is `partially-applied`. |
 | `busy` | Another converge call or transition writer holds the schema's ledger lock, or every open claim belongs to a run still executing. Retry after a delay. |
 | `recovery-required` | Earlier runs left open claims. Reconcile each run in `runIds` with `reconcilePgTransitionRun(pool, runId)` (the pool must allow two connections) or `dbsp reconcile --db <database> <run-id>`; `busyRunIds` lists runs still executing. `executionIds` lists claims no readable journal run explains; no public operation resolves a claim by execution id, so they need the ledger owner. Call converge again once no claim is open. |
-| `unsupported-change` | The model asks for a change converge does not apply, including the removal of an index converge does not drop (see [Index records and removals](#index-records-and-removals)), the validation of a CHECK constraint (`converge refuses change validate_constraint`), and what [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables) refuses. A declared index whose live index is not valid or not ready, on a table converge manages, refuses the whole call before any step, in check and apply: one `converge refuses invalid index <index> on <table>: …` entry per index, sorted by table then index name and joined by `; `, naming its repair (for a standalone index, `DROP INDEX` once no build, reindex or concurrent drop of it is in progress, then run `migratePg` with `mode: 'apply'` and `program.existingTableIndexes` set to `'build-in-transaction'` to rebuild it, or `REINDEX INDEX` for one declared on an expression, which converge does not rebuild on an existing table; for an index attached to a partitioned index, `REINDEX INDEX` then `ALTER INDEX … ATTACH PARTITION`; for a partitioned index, a valid attached index on every partition). One such index blocks every other change of the call until it is repaired. An index the comparison read not valid that is gone when converge reads it again is reported as gone or replaced: call `migratePg` again. On a table declared `adopt: true` the difference in a foreign key refuses the adoption. For a declared index refused for a hidden definition difference, recreate the index as declared. A live foreign key that is `NOT ENFORCED`, or that converge would alter or validate while it carries another name than its declared one, is refused with its repair: one `converge refuses foreign key <live name> on <table>: …` entry per constraint, sorted by table then live constraint name and joined by `; `, ending with the statement to run (`ALTER TABLE … ALTER CONSTRAINT … ENFORCED` once no row breaks the constraint, or `ALTER TABLE … RENAME CONSTRAINT … TO …` back to the declared name); other refused changes follow as `converge refuses change <kinds>`. The statement in `detail` is exact; the CLI's text output escapes backslashes and line breaks. `dbsp verify` reports these two states as `fk_not_enforced` and `fk_name_mismatch` errors and `dbsp apply` refuses them; on a table declared `replace: true` it refuses the replacement itself, which would re-create the table without its foreign keys. Otherwise plan it with `dbsp plan` and `dbsp apply`, or change the model. |
+| `unsupported-change` | The model asks for a change converge does not apply, including the removal of an index converge does not drop (see [Index records and removals](#index-records-and-removals)), the validation of a CHECK constraint (`converge refuses change validate_constraint`), and what [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables) refuses. A declared index whose live index is not valid or not ready, on a table converge manages, refuses the whole call before any step, in check and apply: one `converge refuses invalid index <index> on <table>: …` entry per index, sorted by table then index name and joined by `; `, naming its repair (for a standalone index, `DROP INDEX` once no build, reindex or concurrent drop of it is in progress, then run `migratePg` with `mode: 'apply'` and `program.existingTableIndexes` set to `'build-in-transaction'` to rebuild it, or `REINDEX INDEX` for one declared on an expression, which converge does not rebuild on an existing table; for an index attached to a partitioned index, `REINDEX INDEX` then `ALTER INDEX … ATTACH PARTITION`; for a partitioned index, a valid attached index on every partition). One such index blocks every other change of the call until it is repaired. An index the comparison read not valid that is gone when converge reads it again is reported as gone or replaced: call `migratePg` again. On a table declared `adopt: true` the difference in a foreign key refuses the adoption. For a declared index refused for a hidden definition difference, recreate the index as declared. A live foreign key that is `NOT ENFORCED`, or that converge would alter or validate while it carries another name than its declared one, is refused with its repair: one `converge refuses foreign key <live name> on <table>: …` entry per constraint, sorted by table then live constraint name and joined by `; `, ending with the statement to run (`ALTER TABLE … ALTER CONSTRAINT … ENFORCED` once no row breaks the constraint, or `ALTER TABLE … RENAME CONSTRAINT … TO …` back to the declared name); an extension installed in another schema than the declared one is refused in the same way, with both schemas (see [Extensions in a comparison](./extensions#extensions-in-a-comparison)); other refused changes follow as `converge refuses change <kinds>`. The statement in `detail` is exact; the CLI's text output escapes backslashes and line breaks. `dbsp verify` reports these two states as `fk_not_enforced` and `fk_name_mismatch` errors and `dbsp apply` refuses them; on a table declared `replace: true` it refuses the replacement itself, which would re-create the table without its foreign keys. Otherwise plan it with `dbsp plan` and `dbsp apply`, or change the model. |
 | `unmanaged-object` | A live object at an address converge would manage is not managed by dbsp: an existing table or sequence, an object created while converge was running, an index whose removal converge cannot prove it manages, or a `NOT VALID` foreign key to validate that dbsp does not manage under that name (`converge refuses validate_constraint <name> on <table>: dbsp does not manage a constraint of that name`). `dbsp migrate` exits 75 for it. |
 | `unmanaged-parent` | A change targets a table dbsp does not manage. |
 | `concurrent-drift` | A declared object disappeared while converge was planning. |

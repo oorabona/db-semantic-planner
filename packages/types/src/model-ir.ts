@@ -331,6 +331,12 @@ export interface SequenceIR {
 	readonly schema?: string;
 }
 
+/** A database extension and the schema it is installed in, both as written in the database. */
+export interface ExtensionIR {
+	readonly name: string;
+	readonly schema: string;
+}
+
 export interface EnumIR {
 	/**
 	 * Raw PostgreSQL catalog type name (`pg_type.typname`): no identifier
@@ -702,8 +708,8 @@ export interface ModelIR {
 	 */
 	readonly enums?: ReadonlyMap<string, EnumIR>;
 
-	/** Extension names to ensure (CREATE EXTENSION IF NOT EXISTS) */
-	readonly extensions?: readonly string[];
+	/** Extensions to ensure (CREATE EXTENSION IF NOT EXISTS … WITH SCHEMA …) */
+	readonly extensions?: readonly ExtensionIR[];
 
 	/** Sequence definitions */
 	readonly sequences?: ReadonlyMap<string, SequenceIR>;

@@ -345,6 +345,7 @@ function changeTargetsDeclaredTable(
 	return !new Set([
 		'create_extension',
 		'drop_extension',
+		'extension_schema_mismatch',
 		'create_enum',
 		'drop_enum',
 		'alter_enum_add_value',
@@ -704,6 +705,7 @@ export async function runGeneratorPlan(input: {
 			(change) =>
 				change.kind === 'foreign_key_not_enforced' ||
 				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
 				needsDataMigration(change),
 		);

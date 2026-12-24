@@ -95,8 +95,8 @@ execution errors.
 
 ### How a not-yet refusal is materialised
 
-1. **A typed error in `@dbsp/types`.** `NotYetSupportedError` lives beside `AmbiguousIncludeError`
-   (`packages/types/src/include-errors.ts`), the one package that core, nql and the adapter may all import under
+1. **A typed error in `@dbsp/types`.** `NotYetSupportedError` lives in
+   `packages/types/src/include-errors.ts`, the one package that core, nql and the adapter may all import under
    ARCH-001. It is exported from the package root.
    - Its fields are `construct` (for example `'lock'`), `position` (for example `'scalar subquery body'`) and `issue`, a
      number the constructor requires.

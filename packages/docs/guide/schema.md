@@ -90,7 +90,7 @@ const db = schema({
 | `'boolean'` | `boolean` | |
 | `'timestamp'` | `timestamptz` | |
 | `'date'` | `date` | |
-| `'time'` | `time` | |
+| `'time'` | `time` | Read and written as text, for example `'12:34:56'`. |
 | `'json'` | `jsonb` | Set `dbType: 'pg_catalog.json'` to create a `json` column. |
 | `'jsonb'` | `jsonb` | |
 
@@ -287,6 +287,25 @@ parentId: ref('categories', {
 }),
 ```
 
+A foreign key to a boolean, date, time or JSON column is read with the type of that column, unless its own options set `type` or `js`. To write one that references a JSON column, pass the JSON text, for example `JSON.stringify(value)`. Here `shifts.day` is a `Date` and `shifts.endsAt` a `string`:
+
+```typescript
+import { createOrm, ref, schema } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const planning = schema({
+  days: { id: 'integer', day: { type: 'date', unique: true } },
+  shifts: { id: 'integer', endsAt: 'time', day: ref('days', { references: ['day'] }) },
+});
+const orm = createOrm({ schema: planning, adapter: createPgCompileOnlyAdapter() });
+
+orm.select('shifts').columns(['day', 'endsAt']).dump().sql;
+// SQL: SELECT shifts.day, shifts."endsAt" FROM shifts
+// rows: { day: Date; endsAt: string }[]
+```
+
+If a date or timestamp column can hold `infinity`, check the value before you call a `Date` method: selected as a column of the query, PostgreSQL's `infinity` is read as the number `Infinity` with the default text results of `pg`.
+
 ### ref() Options
 
 | Option | Description |
@@ -297,9 +316,24 @@ parentId: ref('categories', {
 | `onUpdate` | Same options as `onDelete` |
 | `as` | Custom name for this relation direction |
 | `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
-| `roles` | Required for self-referential tables: `{ parent, children }` |
+| `roles` | Required for self-referential tables: `{ parent, children }`, plus optional names for `ancestors` and `descendants` |
 
-The planner uses these relations to auto-resolve `.include()` calls and choose optimal join strategies.
+`nullable`, `js`, `type` and `references` may be chosen at run time. The row type then includes what each choice reads. A write accepts the values of every choice, because the types do not know which one runs. It accepts `null` only when every choice makes the column nullable, with two exceptions. The type of a JSON column always includes `null`. When the types know neither the column that `references` names nor a `type` or `js` option, the type is `unknown` and accepts anything. When the relation name depends on the choice, the types of `orm.tables` do not list the relation; at run time, `orm.tables` has it under the chosen name.
+
+```typescript
+import { ref, schema } from '@dbsp/core';
+
+function buildSchema(options?: { nullable: true; as: 'editor' }) {
+  return schema({
+    users: { id: 'integer', name: 'text' },
+    posts: { id: 'integer', reviewerId: ref('users', options) },
+  });
+}
+// Rows: posts.reviewerId is number | string | null.
+// Relation: 'editor' with the options, 'reviewer' without them.
+```
+
+The planner uses these relations to resolve the names written in `.include()` calls and choose optimal join strategies.
 
 ---
 
@@ -396,7 +430,7 @@ The planner consumes the compiled model, while TypeScript keeps the literal tabl
 
 On each table, choose distinct declared relation names for foreign key aliases and inverses, self-reference roles, and many-to-many relations. The aliases and inverses of a table-level foreign key constraint claim names only when the constraint creates a navigable relation. `schema()` rejects empty names, names containing a dot, `*`, inherited `Object.prototype` names, and the ORM table helpers `truncate`, `vacuum`, `storageSize`, `alterColumn`, and `indexes`. It also rejects a declared name that conflicts with a column, another relation name, or a qualified relation key. Many-to-many declarations use own keys. In a JavaScript object literal, `__proto__: value` sets the prototype, while `['__proto__']: value` defines an own key that `schema()` rejects. Use `roles` by itself on a self-referencing column foreign key. Table-level foreign key constraints cannot declare `roles`.
 
-The table maps infer relations from string-keyed tables and columns in the schema type. Every possible type of the column must be a `ref()` declaring the same literal target, name, and cardinality. A literal `as` exposes `belongsTo`. An object `inverse` exposes `hasMany` for `many: true` and `hasOne` for `many: false`. Literal `parent` and `children` roles expose their direct relations. String inverses and derived names remain available through their existing runtime paths and string APIs. When `posts` has an author and an editor foreign key to `users`, pass the canonical names such as `exists('author')` and `include('editor')` to select the intended relationship.
+The table maps infer relations from string-keyed tables and columns in the schema type. Every possible type of the column must be a `ref()` declaring the same literal target, name, and cardinality. A literal `as` exposes `belongsTo`. An object `inverse` exposes `hasMany` for `many: true` and `hasOne` for `many: false`. Literal `parent` and `children` roles expose their direct relations. String inverses and derived names remain available at runtime and in the string APIs. The table maps hold no key for a table name that is not a relation name. When `posts` has an author and an editor foreign key to `users`, pass the canonical names such as `exists('author')` and `include('editor')` to select the intended relationship.
 
 `schema()` checks `many` against the foreign key's actual cardinality before publishing a table map. Table constraints use own enumerable string table names and reject the object form. Use `many: false` for an FK such as `userId: ref('users', { unique: true, inverse: { name: 'profile', many: false } })` and `many: true` for a regular author FK.
 
@@ -428,20 +462,6 @@ const narrow = q.columns(['id', 'name']);
 ```
 
 Without `as const`, TypeScript widens string literals to `string`, losing the column-level type information that makes `.columns()` narrowing work.
-
-### Strict mode
-
-Pass `strictMode: true` to `createOrm()` to enable additional runtime checks. In strict mode, referencing a column or table name that does not exist in the schema throws at query-build time rather than at SQL execution time:
-
-```typescript
-// doctest: skip — strict mode behavior
-const orm = createOrm({ schema: db, adapter, strictMode: true });
-
-// Throws at build time in strict mode: "Column 'nonexistent' does not exist on table 'users'"
-orm.select('users').where(eq('nonexistent', 'value'));
-```
-
-Strict mode is recommended for development and CI. You can disable it in production if you have validated all query paths in tests.
 
 ### Type safety across `withSchema()`
 

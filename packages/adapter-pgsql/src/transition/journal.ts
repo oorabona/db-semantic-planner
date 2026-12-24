@@ -617,6 +617,37 @@ function assertJournalRunMetadata(
 	}
 }
 
+/** Holds while the locked row is the opened run, to the microsecond, and its plan is bound to it. */
+function openedRunPredicate(first: number): string {
+	return (
+		` AND r.plan_digest = $${first} AND r.target_context_digest = $${first + 1}` +
+		` AND r.database_id = $${first + 2} AND r.core_version = $${first + 3}` +
+		` AND r.replayability = $${first + 4} AND EXTRACT(EPOCH FROM r.started_at) = $${first + 5}::numeric` +
+		` AND EXISTS (SELECT 1 FROM ${transitionRunPlanTable()} p` +
+		' WHERE p.run_id = r.run_id AND p.bound_run_id = r.run_id)'
+	);
+}
+
+function openedRunParameters({
+	run,
+	startedAtEpoch,
+}: JournalRunSnapshot): readonly unknown[] {
+	return [
+		run.planDigest,
+		run.targetContextDigest,
+		run.databaseId,
+		run.coreVersion,
+		run.replayability,
+		startedAtEpoch,
+	];
+}
+
+function openedRunChanged(runId: string): Error {
+	return new Error(
+		`dbsp transition run ${runId} no longer matches the opened journal run and bound plan`,
+	);
+}
+
 async function appendJournalEvent(params: {
 	readonly executor: TransitionJournalQueryable;
 	readonly event: TransitionJournalEventName;
@@ -627,17 +658,16 @@ async function appendJournalEvent(params: {
 		| DurableIntentRecord
 		| TransactionalCompletionRecord
 		| StepJournal;
-	readonly intentSnapshot?: JournalRunSnapshot;
+	/** The opened run the write is for; absent when the caller gave only its ID. */
+	readonly openedRun?: JournalRunSnapshot;
 }): Promise<void> {
-	const snapshot = params.intentSnapshot;
+	const openedRun = params.openedRun;
 	const runPredicate =
-		snapshot === undefined
-			? ''
-			: ' AND r.plan_digest = $7 AND r.target_context_digest = $8' +
-				' AND r.database_id = $9 AND r.core_version = $10' +
-				' AND r.replayability = $11 AND EXTRACT(EPOCH FROM r.started_at) = $12::numeric' +
-				` AND EXISTS (SELECT 1 FROM ${transitionRunPlanTable()} p` +
-				' WHERE p.run_id = r.run_id AND p.bound_run_id = r.run_id)';
+		openedRun === undefined
+			? // Reads run_id only: callers may hold no other column of these tables.
+				` AND EXISTS (SELECT 1 FROM ${transitionRunPlanTable()} p WHERE p.run_id = r.run_id)` +
+				` AND EXISTS (SELECT 1 FROM ${transitionJournalTable()} e WHERE e.run_id = r.run_id)`
+			: openedRunPredicate(7);
 	// A constant receipt does not subject the inserted row to SELECT policies.
 	const result = await params.executor.query(
 		`WITH run_lock AS MATERIALIZED (` +
@@ -649,10 +679,7 @@ async function appendJournalEvent(params: {
 			`) INSERT INTO ${transitionJournalTable()} ` +
 			'(run_id, seq, event, step_id, operation_ref, operation_kind, record) ' +
 			'SELECT $1, next_seq.seq, $2, $3, $4, $5::jsonb, $6::jsonb ' +
-			'FROM next_seq' +
-			(snapshot === undefined
-				? ''
-				: ' WHERE EXISTS (SELECT 1 FROM run_lock) RETURNING 1 AS inserted'),
+			'FROM next_seq WHERE EXISTS (SELECT 1 FROM run_lock) RETURNING 1 AS inserted',
 		[
 			params.runId,
 			params.event,
@@ -660,22 +687,15 @@ async function appendJournalEvent(params: {
 			params.operation.ref,
 			JSON.stringify(params.operation.operationKind),
 			JSON.stringify(params.record),
-			...(snapshot === undefined
-				? []
-				: [
-						snapshot.run.planDigest,
-						snapshot.run.targetContextDigest,
-						snapshot.run.databaseId,
-						snapshot.run.coreVersion,
-						snapshot.run.replayability,
-						snapshot.startedAtEpoch,
-					]),
+			...(openedRun === undefined ? [] : openedRunParameters(openedRun)),
 		],
 	);
-	if (snapshot !== undefined && result.rows.length === 0)
-		throw new Error(
-			`dbsp transition run ${params.runId} no longer matches the opened journal run and bound plan`,
-		);
+	if (result.rows.length === 0)
+		throw openedRun === undefined
+			? new Error(
+					`dbsp transition run ${params.runId} no longer has a run row, a proven plan and an earlier step event under this ID; pass the run metadata with the ${params.event} record`,
+				)
+			: openedRunChanged(params.runId);
 }
 
 /**
@@ -877,9 +897,7 @@ export async function appendIntentJournal(
 	record: DurableIntentRecord,
 ): Promise<void> {
 	const run = requireRun(record);
-	const snapshot = journalRunSnapshots.get(handle);
-	if (snapshot === undefined)
-		throw new Error('dbsp transition journal intent requires an opened run');
+	const snapshot = requireOpenedRun(handle, 'intent');
 	if (run.runId !== snapshot.run.runId)
 		throw new Error('durable transition journal intent run id mismatch');
 	assertJournalRunMetadata(snapshot.run, run);
@@ -890,8 +908,28 @@ export async function appendIntentJournal(
 		stepId: record.stepId,
 		operation: record.operation,
 		record,
-		intentSnapshot: snapshot,
+		openedRun: snapshot,
 	});
+}
+
+/** Open the run a caller already holds, and refuse a stored run that is another one. */
+export async function openSuppliedTransitionJournalRun(
+	executor: TransitionJournalQueryable,
+	run: TransitionRunMetadata,
+): Promise<PgTransitionJournalRun> {
+	const handle = await openPgTransitionJournalRun(executor, run.runId);
+	assertJournalRunMetadata(requireOpenedRun(handle, 'run').run, run);
+	return handle;
+}
+
+function requireOpenedRun(
+	handle: PgTransitionJournalRun,
+	write: string,
+): JournalRunSnapshot {
+	const opened = journalRunSnapshots.get(handle);
+	if (opened === undefined)
+		throw new Error(`dbsp transition journal ${write} requires an opened run`);
+	return opened;
 }
 
 /** Write an intent from a PostgreSQL operation runtime's existing session. */
@@ -906,63 +944,121 @@ export async function writePgTransitionIntent(
 	await appendIntentJournal(handle, record);
 }
 
+/**
+ * Append a step completion.
+ *
+ * With `run`, the metadata of the run the step belongs to, the write is refused
+ * when the stored metadata differ or the plan is no longer bound to the run. The
+ * stored start time is compared to the millisecond with the one you give, then to
+ * the microsecond with the one read when the append opened the run.
+ *
+ * Without it, the run ID is all the write proves: it requires a run, a plan and
+ * an earlier step event visible to the statement under that ID. When a
+ * rolled-back run was replaced by another run with the same ID that already has
+ * an event, the completion is written on the replacement. Pass `run` to add
+ * the comparison above.
+ */
 export async function appendCompletionJournal(
 	executor: TransitionJournalQueryable,
 	operation: PhysicalOperation,
 	record: TransactionalCompletionRecord,
+	run?: TransitionRunMetadata,
 ): Promise<void> {
-	await ensurePersistedRun(executor, runIdFromRecord('completion', record));
+	const runId = runIdFromRecord('completion', record);
+	if (run !== undefined && run.runId !== runId)
+		throw new Error('durable transition journal completion run id mismatch');
+	const openedRun = await openRunForWrite(executor, runId, run);
 	await appendJournalEvent({
 		executor,
 		event: 'completion',
-		runId: runIdFromRecord('completion', record),
+		runId,
 		stepId: record.stepId,
 		operation,
 		record,
+		...(openedRun && { openedRun }),
 	});
 }
 
+/**
+ * Append what was observed of a step.
+ *
+ * With `journal.intent.run`, the write is refused when the stored metadata
+ * differ or the plan is no longer bound to the run. The stored start time is
+ * compared to the millisecond with the one you give, then to the microsecond with
+ * the one read when the append opened the run.
+ *
+ * Without it, the run ID is all the write proves: it requires a run, a plan and
+ * an earlier step event visible to the statement under that ID. When a
+ * rolled-back run was replaced by another run with the same ID that already has
+ * an event, the observation is written on the replacement. Set `intent.run` to
+ * add the comparison above.
+ */
 export async function appendObservedJournal(
 	executor: TransitionJournalQueryable,
 	journal: StepJournal,
 ): Promise<void> {
-	if (journal.intent.run) {
-		if (
-			journal.intent.runId !== undefined &&
-			journal.intent.run.runId !== journal.intent.runId
-		) {
-			throw new Error(
-				'durable transition observed journal intent run id mismatch',
-			);
-		}
-		await ensureRun(executor, journal.intent.run);
-	} else {
-		await ensurePersistedRun(executor, runIdFromRecord('observed', journal));
-	}
+	const { run } = journal.intent;
+	if (
+		run &&
+		journal.intent.runId !== undefined &&
+		run.runId !== journal.intent.runId
+	)
+		throw new Error(
+			'durable transition observed journal intent run id mismatch',
+		);
+	const runId = runIdFromRecord('observed', journal);
+	const openedRun = await openRunForWrite(executor, runId, run);
 	await appendJournalEvent({
 		executor,
 		event: 'observed',
-		runId: runIdFromRecord('observed', journal),
+		runId,
 		stepId: journal.intent.stepId,
 		operation: journal.intent.operation,
 		record: journal,
+		...(openedRun && { openedRun }),
 	});
 }
 
-/** Append-only run approval, intentionally separate from step attempts. */
-export async function appendTransitionAuthorization(
+async function openRunForWrite(
 	executor: TransitionJournalQueryable,
+	runId: string,
+	run: TransitionRunMetadata | undefined,
+): Promise<JournalRunSnapshot | undefined> {
+	if (run)
+		return requireOpenedRun(
+			await openSuppliedTransitionJournalRun(executor, run),
+			'run',
+		);
+	await ensurePersistedRun(executor, runId);
+	return undefined;
+}
+
+/**
+ * Append-only run approval, intentionally separate from step attempts.
+ *
+ * It approves the run `handle` opened, on the executor that opened it: open the
+ * run, read what is to be approved, then append with that handle. The write is
+ * refused when the stored metadata, start time included to the microsecond,
+ * differ from those opened, when the plan is no longer bound to the run, or when
+ * the writing statement sees a step event of the run. An event that the snapshot
+ * or a row policy hides does not refuse the write.
+ */
+export async function appendTransitionAuthorization(
+	handle: PgTransitionJournalRun,
 	record: TransitionRunAuthorization,
 ): Promise<void> {
-	await ensurePersistedRun(executor, record.runId);
-	const inserted = await executor.query(
+	const opened = requireOpenedRun(handle, 'authorization');
+	if (record.runId !== opened.run.runId)
+		throw new Error('dbsp transition authorization run id mismatch');
+	const result = await opened.executor.query(
 		`WITH run_lock AS MATERIALIZED (` +
-			`SELECT r.run_id FROM ${transitionRunTable()} r WHERE r.run_id = $1 FOR UPDATE` +
-			`), no_step_events AS (` +
-			`SELECT run_id FROM run_lock WHERE NOT EXISTS (SELECT 1 FROM ${transitionJournalTable()} j WHERE j.run_id = $1)` +
-			`), next_seq AS (SELECT COALESCE(max(seq), 0) + 1 AS seq FROM ${transitionAuthorizationTable()} WHERE run_id = $1) ` +
+			`SELECT r.run_id FROM ${transitionRunTable()} r WHERE r.run_id = $1${openedRunPredicate(7)} FOR UPDATE` +
+			`), next_seq AS (SELECT COALESCE(max(seq), 0) + 1 AS seq FROM ${transitionAuthorizationTable()} WHERE run_id = $1` +
+			`), stored AS (` +
 			`INSERT INTO ${transitionAuthorizationTable()} (run_id, seq, policy, grants, digest, actor, authorized_at) ` +
-			'SELECT run_id, (SELECT seq FROM next_seq), $2::jsonb, $3::jsonb, $4, $5, $6::timestamptz FROM no_step_events RETURNING run_id',
+			'SELECT run_id, (SELECT seq FROM next_seq), $2::jsonb, $3::jsonb, $4, $5, $6::timestamptz FROM run_lock ' +
+			`WHERE NOT EXISTS (SELECT 1 FROM ${transitionJournalTable()} j WHERE j.run_id = $1) RETURNING 1` +
+			`) SELECT CASE WHEN EXISTS (SELECT 1 FROM stored) THEN 'stored' ELSE 'attempted' END AS outcome FROM run_lock`,
 		[
 			record.runId,
 			JSON.stringify(record.policy),
@@ -970,13 +1066,15 @@ export async function appendTransitionAuthorization(
 			record.digest,
 			record.actor,
 			record.authorizedAt,
+			...openedRunParameters(opened),
 		],
 	);
-	if (!inserted.rows[0]) {
+	const outcome = result.rows[0]?.outcome;
+	if (outcome === undefined) throw openedRunChanged(record.runId);
+	if (outcome !== 'stored')
 		throw new Error(
 			`dbsp transition run ${record.runId} already has step-attempt events and cannot be authorized`,
 		);
-	}
 }
 
 function runMetadataFromRow(

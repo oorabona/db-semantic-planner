@@ -22,6 +22,7 @@ import {
 	createOrm,
 	ExpressionRef,
 	eq,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -45,7 +46,6 @@ import {
 	rangeContains,
 	rangeOverlaps,
 	raw,
-	rawExists,
 	sql as rawSql,
 	ref,
 	SubqueryExpression,
@@ -65,7 +65,7 @@ import type {
 	WhereIntent,
 } from '@dbsp/types';
 import { rebuildCompiledQuery } from '@dbsp/types/adapter-sdk';
-import { type Connection, Pool, type PoolClient, types } from 'pg';
+import { Client, type Connection, Pool, type PoolClient, types } from 'pg';
 import {
 	afterAll,
 	afterEach,
@@ -119,7 +119,6 @@ function p08Orm(client: PoolClient) {
 	return createOrm({
 		schema: p08Model,
 		adapter: createPgAdapter(client, { borrowedClient: true }),
-		suppressDxWarnings: true,
 	});
 }
 
@@ -1805,7 +1804,7 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 				]);
 			await expect
 				.soft(grouped.all())
-				.resolves.toStrictEqual([{ amount: '0.1', n: '2' }]);
+				.resolves.toStrictEqual([{ amount: '0.1', n: 2n }]);
 			const ids = orm.select('probe_items').columns(['id']).orderBy('id');
 			await expect
 				.soft(ids.where(inArray('id', [])).all())
@@ -2626,7 +2625,7 @@ insert into probe_destination from snapshot | select id`;
 			const projection =
 				'SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.int2[])) AS small, pg_catalog.unnest(CAST($3 AS pg_catalog.int8[])) AS large';
 			const params = [[1], [31000], [3000000000]];
-			const rows = [{ id: 1, small: 31000, large: '3000000000' }];
+			const rows = [{ id: 1, small: 31000, large: 3000000000n }];
 			for (const [query, sql, expected] of [
 				[
 					orm
@@ -3813,7 +3812,6 @@ insert into probe_destination from snapshot | select id`;
 			const orm = createOrm({
 				schema: definition,
 				adapter: createPgAdapter(client, { borrowedClient: true }),
-				suppressDxWarnings: true,
 			});
 			const expression = caseWhen(eq('id', 1), cast(exprRef('v'), 'int4[]'))
 				.else(cast(exprRef('w'), 'numeric[]'))
@@ -5839,7 +5837,6 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 				compiledBeforeMutation.sql,
 				[['a', 'b'], 1],
 			]);
-			expect(statementCalls(sends.mock.calls)[0]?.[2]).toBeTypeOf('function');
 			expect(
 				(
 					await pool.query(
@@ -6477,14 +6474,14 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 						});
 					} else {
 						expect(await query.all()).toStrictEqual([
-							{ id: 1, label: 'a', ordinal: '0' },
-							{ id: 2, label: null, ordinal: '1' },
-							{ id: 3, label: 'NULL', ordinal: '2' },
+							{ id: 1, label: 'a', ordinal: 0n },
+							{ id: 2, label: null, ordinal: 1n },
+							{ id: 3, label: 'NULL', ordinal: 2n },
 						]);
 						expect(await prefixed.all()).toStrictEqual([
-							{ id: 1, label: 'a', ordinal: '0' },
-							{ id: 2, label: null, ordinal: '1' },
-							{ id: 3, label: 'NULL', ordinal: '2' },
+							{ id: 1, label: 'a', ordinal: 0n },
+							{ id: 2, label: null, ordinal: 1n },
+							{ id: 3, label: 'NULL', ordinal: 2n },
 						]);
 					}
 				}
@@ -7799,7 +7796,6 @@ const makeOrm = (pool: Awaited<ReturnType<typeof getTestPool>>) =>
 	createOrm({
 		schema: db,
 		adapter: createPgAdapter(pool, { model: db.model, schemaName: SCHEMA }),
-		suppressDxWarnings: true,
 	});
 
 describe('JSON text in column-array writes (#1344 and #1293)', () => {
@@ -7848,7 +7844,6 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 				model: definition.model,
 				schemaName: scope,
 			}),
-			suppressDxWarnings: true,
 		});
 	}
 
@@ -13847,7 +13842,8 @@ describe('matchInput', () => {
 					.execute(),
 			).resolves.toStrictEqual([null, { id: null }]);
 			expect(counts).toEqual([1]);
-			expect(seen.sort()).toEqual(['1', '2']);
+			// The caller's int8 parser is not asked for a compiled statement.
+			expect(seen).toEqual([]);
 			expect(await query(`SELECT k, n FROM ${scope}.t ORDER BY k`)).toEqual([
 				{ k: 'fresh', n: 1 },
 				{ k: 'old', n: 9 },
@@ -18950,9 +18946,9 @@ update posts set score = ${25} where id in (added) | select score`;
 					)
 					.orderBy('ord');
 				await expect(padded.all()).resolves.toEqual([
-					{ label: 'x', id: 1, ord: '1' },
-					{ label: null, id: 2, ord: '2' },
-					{ label: null, id: 3, ord: '3' },
+					{ label: 'x', id: 1, ord: 1n },
+					{ label: null, id: 2, ord: 2n },
+					{ label: null, id: 3, ord: 3n },
 				]);
 				const explicit = db
 					.from(
@@ -19058,9 +19054,9 @@ update posts set score = ${25} where id in (added) | select score`;
 					).toEqual([]);
 				} else {
 					await expect(explicit.all()).resolves.toEqual([
-						{ id: 1, label: 'a', ord: '1' },
-						{ id: 2, label: null, ord: '2' },
-						{ id: 3, label: null, ord: '3' },
+						{ id: 1, label: 'a', ord: 1n },
+						{ id: 2, label: null, ord: 2n },
+						{ id: 3, label: null, ord: 3n },
 					]);
 					await raw.execute();
 					expect(
@@ -20057,7 +20053,6 @@ update posts set score = ${25} where id in (added) | select score`;
 					model: db.model,
 					schemaName: SCHEMA,
 				}),
-				suppressDxWarnings: true,
 			});
 			await insert('ev2', [{ id: 1 }, { id: 2 }]);
 			const ts = new Date('2024-01-01T12:00:00Z');
@@ -20217,7 +20212,6 @@ src | select dom`.all(),
 				hookedReads.push(ctx.table);
 				return rows;
 			}),
-			suppressDxWarnings: true,
 		});
 		await query(`TRUNCATE ${SCHEMA}.jd`);
 		await query(`INSERT INTO ${SCHEMA}.jd (id, dom) VALUES (1, '[1,2]')`);
@@ -23950,7 +23944,7 @@ upsert into archive on id from posts`.dump();
 					action: {
 						type: 'doUpdate',
 						set: { score: rawSql('9') },
-						where: rawExists(
+						where: existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'posts',
@@ -25300,7 +25294,7 @@ insert into shadow_sink from picked`.run();
 						type: 'insert_from',
 						table: 'matching_sink',
 						source: 'source_rows',
-						where: rawExists(
+						where: existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'matching_seed',
@@ -26782,7 +26776,6 @@ describe('NQL projection identifiers before SQL submission', () => {
 				schema: projectionSchema,
 				adapter,
 				hooks,
-				suppressDxWarnings: true,
 			});
 			const spy = vi.spyOn(client, 'query');
 			try {
@@ -27059,7 +27052,6 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 		createOrm({
 			schema: dmDb,
 			adapter: createPgAdapter(p, { model: dmDb.model, schemaName: DM_SCHEMA }),
-			suppressDxWarnings: true,
 		});
 	const q = async (text: string) => (await pool.query(text)).rows;
 	const table = (name: string) =>
@@ -27214,7 +27206,7 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 						.set({ k: 9 });
 				const returningStar = update().returning(['*'] as never);
 				const starSql = returningStar.dump().sql;
-				const submissions = vi.spyOn(pool, 'query');
+				const submissions = vi.spyOn(Client.prototype, 'query');
 				try {
 					await expect(returningStar.execute()).rejects.toThrow(
 						/statement executed.*duplicate public key "k"/,
@@ -27318,7 +27310,6 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 				schemaName: DM_SCHEMA,
 				dbCasing: 'snake_case',
 			}),
-			suppressDxWarnings: true,
 		});
 		const casedRefusal = await refusal(() =>
 			cased
@@ -27790,7 +27781,6 @@ describe('from(): a vector batch (#1189)', () => {
 				model: vectorDb.model,
 				schemaName: BATCH_SCHEMA,
 			}),
-			suppressDxWarnings: true,
 		});
 	});
 
@@ -27821,7 +27811,7 @@ describe('from(): a vector batch (#1189)', () => {
 				.upsert('embeddings')
 				.from(batch)
 				.where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'symbols',
@@ -27926,7 +27916,6 @@ describe('from(): a CTE source (#1212)', () => {
 				model: filteredDb.model,
 				schemaName: CTE_SCHEMA,
 			}),
-			suppressDxWarnings: true,
 		}) as any;
 		await pool.query(
 			`INSERT INTO ${CTE_SCHEMA}.posts VALUES (1, 0, 't'), (2, 1, 't'), (3, 0, 'u')`,
@@ -27973,7 +27962,6 @@ describe('from(): a CTE source (#1212)', () => {
 					model: plainDb.model,
 					borrowedClient: true,
 				}),
-				suppressDxWarnings: true,
 			}) as any;
 			const upsert = orm
 				.withCte('posts')
@@ -27988,7 +27976,7 @@ describe('from(): a CTE source (#1212)', () => {
 						.onConflict(['id'])
 						.doUpdate(
 							{ score: 9 },
-							rawExists(
+							existsSubquery(
 								new SubqueryExpression({ type: 'select', from: 'posts' }),
 							),
 						),
@@ -28058,7 +28046,6 @@ describe('a composite batch column (#1225)', () => {
 		orm = createOrm({
 			schema: rDb,
 			adapter: createPgAdapter(pool, { model: rDb.model, schemaName: R }),
-			suppressDxWarnings: true,
 		});
 	});
 
@@ -28077,8 +28064,8 @@ describe('a composite batch column (#1225)', () => {
 			{ pair: '(9,9)', id: 2 },
 		]);
 		expect(await orm.from(pairs(true)).orderBy('batch.ord').all()).toEqual([
-			{ pair: '(7,8)', id: 1, ord: '1' },
-			{ pair: '(9,9)', id: 2, ord: '2' },
+			{ pair: '(7,8)', id: 1, ord: 1n },
+			{ pair: '(9,9)', id: 2, ord: 2n },
 		]);
 		const nullable = batchValues(
 			[
@@ -28090,8 +28077,8 @@ describe('a composite batch column (#1225)', () => {
 			{ ordinality: true },
 		);
 		expect(await orm.from(nullable).orderBy('batch.ord').all()).toEqual([
-			{ pair: '(7,8)', id: 1, ord: '1' },
-			{ pair: null, id: 2, ord: '2' },
+			{ pair: '(7,8)', id: 1, ord: 1n },
+			{ pair: null, id: 2, ord: 2n },
 		]);
 	});
 
@@ -28126,10 +28113,10 @@ describe('a composite batch column (#1225)', () => {
 					await expect(read.all()).rejects.toMatchObject({ code: '22P02' });
 				else
 					expect(await read.all()).toStrictEqual([
-						{ pairs: '(7,8)', id: 1, ord: '1' },
-						{ pairs: null, id: 2, ord: '2' },
-						{ pairs: null, id: null, ord: '3' },
-						{ pairs: '(11,12)', id: null, ord: '4' },
+						{ pairs: '(7,8)', id: 1, ord: 1n },
+						{ pairs: null, id: 2, ord: 2n },
+						{ pairs: null, id: null, ord: 3n },
+						{ pairs: '(11,12)', id: null, ord: 4n },
 					]);
 			}
 		} finally {
@@ -28316,9 +28303,9 @@ describe('a composite batch column (#1225)', () => {
 			{ ordinality: true },
 		);
 		expect(await orm.from(batch).orderBy('batch.ord').all()).toEqual([
-			{ id: 1, v: 10, ord: '1' },
-			{ id: null, v: 20, ord: '2' },
-			{ id: null, v: 30, ord: '3' },
+			{ id: 1, v: 10, ord: 1n },
+			{ id: null, v: 20, ord: 2n },
+			{ id: null, v: 30, ord: 3n },
 		]);
 	});
 
@@ -28351,7 +28338,6 @@ describe('a composite batch column (#1225)', () => {
 					model: rDb.model,
 					borrowedClient: true,
 				}),
-				suppressDxWarnings: true,
 			}) as any;
 			expect(
 				await pinned
@@ -28513,7 +28499,6 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				model: typmodDb.model,
 				schemaName: TYPMOD_SCHEMA,
 			}),
-			suppressDxWarnings: true,
 		});
 	});
 
@@ -28748,7 +28733,6 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				borrowedClient: true,
 				preparedStatements: true,
 			}),
-			suppressDxWarnings: true,
 		});
 	}
 
@@ -28957,7 +28941,7 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 			)
 			.where(
 				not(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 't',

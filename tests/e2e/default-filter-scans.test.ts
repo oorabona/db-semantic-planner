@@ -8,6 +8,7 @@ import {
 	eq,
 	every,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -21,7 +22,6 @@ import {
 	planRecursive,
 	type QueryIntent,
 	type RecursiveIntent,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -397,12 +397,12 @@ p | select *, author.*`.all();
 		const count = subquery('posts').count().asExpr('n');
 		const rows = await orm.selectExpression(count).execute();
 		expect(rows).toHaveLength(1);
-		expect(Object.values(rows[0] as object)).toEqual(['2']);
+		expect(Object.values(rows[0] as object)).toEqual([2n]);
 		const unfiltered = await orm
 			.withoutDefaultFilters()
 			.selectExpression(count)
 			.execute();
-		expect(Object.values(unfiltered[0] as object)).toEqual(['4']);
+		expect(Object.values(unfiltered[0] as object)).toEqual([4n]);
 	});
 	it('applies default filters to CASE and FILTER bodies of selectExpression', async () => {
 		const orm = await makeOrm();
@@ -421,7 +421,7 @@ p | select *, author.*`.all();
 		expect(
 			await value(
 				flag(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'posts',
@@ -431,19 +431,19 @@ p | select *, author.*`.all();
 				),
 			),
 		).toEqual([0]);
-		expect(await value(subquery('posts').count().asExpr('n'))).toEqual(['2']);
+		expect(await value(subquery('posts').count().asExpr('n'))).toEqual([2n]);
 		// A FROM-less aggregate aggregates its one implicit row.
 		expect(
 			await value(
 				fn('count', star())
 					.filter(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({ type: 'select', from: 'posts' }),
 						),
 					)
 					.as('n'),
 			),
-		).toEqual(['1']);
+		).toEqual([1n]);
 	});
 	it('preserves a left-joined parent when its author is filtered out', async () => {
 		const orm = await makeOrm();
@@ -560,7 +560,12 @@ describe('scalar subquery bodies select the rows a hand-written query selects (#
 			{ id: 3, v: '1' },
 			{ id: 4, v: null },
 		]);
-		expect(await rowsOf(orm, grouped(orm))).toEqual(expected);
+		expect(await rowsOf(orm, grouped(orm))).toEqual([
+			{ id: 1, v: 2n },
+			{ id: 2, v: 1n },
+			{ id: 3, v: 1n },
+			{ id: 4, v: null },
+		]);
 	});
 
 	it('AC8 e2e-offset: the n-th item of each parent', async () => {
@@ -590,7 +595,11 @@ describe('scalar subquery bodies select the rows a hand-written query selects (#
 			{ id: 3, v: null },
 			{ id: 4, v: null },
 		]);
-		expect(await rowsOf(orm, grouped(orm))).toEqual(expected);
+		expect(await rowsOf(orm, grouped(orm))).toEqual([
+			{ id: 1, v: 1n },
+			{ id: 3, v: null },
+			{ id: 4, v: null },
+		]);
 	});
 });
 
@@ -626,7 +635,7 @@ describe('HAVING, CASE WHEN and FILTER roots select the rows a hand-written quer
 					.columns([fn('count', star()).filter(longName()).as('n')])
 					.all(),
 			),
-		).toEqual([{ n: '1' }]);
+		).toEqual([{ n: 1n }]);
 		expect(
 			await plain(
 				await joined().columns(['id']).groupBy(['id']).having(longName()).all(),
@@ -790,17 +799,17 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 				exists('group', { include: { owner: { join: 'inner' } } }),
 		},
 		{
-			name: 'C1 target-table synonym',
+			name: 'C1 exists() on a relation',
 			model: scoped,
 			bodyTable: 'entries',
-			condition: () => exists('users'),
+			condition: () => exists('owner'),
 		},
 		{
 			name: 'S1 some() over an enclosing range',
 			model: postsFiltered,
 			bodyTable: 'users',
 			condition: (o) =>
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'categories',
@@ -1007,7 +1016,7 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 							.select('users')
 							.columns(['id'])
 							.where(
-								rawExists(
+								existsSubquery(
 									new SubqueryExpression({
 										type: 'select',
 										from: 'posts',
@@ -1028,7 +1037,7 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 							step: o.select('users').columns(['id']).where(lt('id', 0)),
 						})
 						.where(
-							rawExists(
+							existsSubquery(
 								new SubqueryExpression({
 									type: 'select',
 									from: 'posts',
@@ -1177,8 +1186,8 @@ describe('a query body CTE (#1190) returns the filtered rows', () => {
 		// Visible posts by id: 1, 2, 4, 5, 6 (post 3 is filtered, post 7 is past
 		// the limit), written by users 1 and 2.
 		expect(sorted(await statement(filtered))).toEqual([
-			{ authorId: 1, n: '5' },
-			{ authorId: 2, n: '5' },
+			{ authorId: 1, n: 5n },
+			{ authorId: 2, n: 5n },
 		]);
 		// Unfiltered, the first five posts are 1 to 5, written by users 1, 2, 3.
 		expect(
@@ -1186,9 +1195,9 @@ describe('a query body CTE (#1190) returns the filtered rows', () => {
 				await statement(filtered.withoutDefaultFilters() as typeof filtered),
 			),
 		).toEqual([
-			{ authorId: 1, n: '5' },
-			{ authorId: 2, n: '5' },
-			{ authorId: 3, n: '5' },
+			{ authorId: 1, n: 5n },
+			{ authorId: 2, n: 5n },
+			{ authorId: 3, n: 5n },
 		]);
 	});
 });
