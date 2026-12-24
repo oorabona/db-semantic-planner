@@ -1079,7 +1079,7 @@ void dbSchema.tables.parents.child;
 					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, account_i_d integer, account_id integer)`,
 				options: [],
 				names:
-					'column "account_i_d" of table "plain" becomes "account_id", like column "account_id"',
+					'column "account_i_d" of table "plain" becomes "account_id", the name of another column',
 			},
 			{
 				title: 'two columns that take a name the table does not have',
@@ -1095,14 +1095,15 @@ void dbSchema.tables.parents.child;
 					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "userName" text, user_name text)`,
 				options: [],
 				names:
-					'column "userName" of table "plain" becomes "user_name", like column "user_name"',
+					'column "userName" of table "plain" becomes "user_name", the name of another column',
 			},
 			{
 				title: 'two exported tables',
 				ddl: (schema: string) =>
 					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE TABLE "${schema}".accounts (id integer PRIMARY KEY)`,
 				options: [],
-				names: 'table "Accounts" becomes "accounts", like table "accounts"',
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
 			},
 			{
 				title: 'a table left out of the export',
@@ -1124,6 +1125,54 @@ void dbSchema.tables.parents.child;
 				title: 'a materialized view',
 				ddl: (schema: string) =>
 					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE MATERIALIZED VIEW "${schema}".accounts AS SELECT 1 AS id`,
+				options: ['--exclude', 'accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a column that takes the name of one that changes too',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, _score integer, __score integer)`,
+				options: [],
+				names:
+					'column "__score" of table "plain" becomes "_score", the name of another column',
+			},
+			{
+				title: 'a column whose new name is cut to 63 bytes',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaBC" integer, aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_b integer)`,
+				options: [],
+				names:
+					'column "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaBC" of table "plain" becomes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_b", the name of another column',
+			},
+			{
+				title: 'two tables that take a name the schema does not have',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."accountId" (id integer PRIMARY KEY); CREATE TABLE "${schema}".account_i_d (id integer PRIMARY KEY)`,
+				options: [],
+				names:
+					'table "account_i_d" becomes "account_id", like table "accountId"',
+			},
+			{
+				title: 'a partitioned table',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE TABLE "${schema}".accounts (id integer) PARTITION BY RANGE (id)`,
+				options: ['--exclude', 'accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a sequence',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE SEQUENCE "${schema}".accounts`,
+				options: ['--exclude', 'accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a foreign table',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE EXTENSION IF NOT EXISTS file_fdw; CREATE SERVER "${schema}" FOREIGN DATA WRAPPER file_fdw; CREATE FOREIGN TABLE "${schema}".accounts (id integer) SERVER "${schema}" OPTIONS (filename '/dev/null')`,
 				options: ['--exclude', 'accounts'],
 				names:
 					'table "Accounts" becomes "accounts", the name of another relation of the schema',
@@ -1150,22 +1199,58 @@ void dbSchema.tables.parents.child;
 			},
 		);
 
+		it.each(['preserve', 'camelCase'])(
+			'keeps both columns and the foreign key of one with %s',
+			async (casing) => {
+				const source = await emptySchema();
+				await (await getTestPool()).query(`
+				CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+				CREATE TABLE "${source}".child (
+					id integer PRIMARY KEY, "parentId" integer,
+					parent_id integer REFERENCES "${source}".parent
+				);
+			`);
+				const { result, output } = await introspectInto(source, [
+					'--db-casing',
+					casing,
+				]);
+				expect(result.status).toBe(0);
+				expect(result.stdout).not.toContain('does not give back');
+				const { model } = await loadSchema(output);
+				const child = model.getTable('child');
+				expect(child?.columns.map(({ name }) => name)).toEqual([
+					'id',
+					'parentId',
+					'parent_id',
+				]);
+				expect(child?.foreignKeys.map(({ columns }) => columns)).toEqual([
+					['parent_id'],
+				]);
+			},
+		);
+
 		it('warns about names that become names the database does not have', async () => {
 			const source = await emptySchema();
 			const other = await emptySchema();
 			const pool = await getTestPool();
 			await pool.query(`
 				CREATE TABLE "${source}".lone (id integer PRIMARY KEY, "userName" text, line_1 text);
+				CREATE TABLE "${source}".other (id integer PRIMARY KEY, user_name text);
 				CREATE TABLE "${source}"."Accounts" (id integer PRIMARY KEY);
+				CREATE TABLE "${source}".hidden (line integer);
+				CREATE INDEX accounts ON "${source}".hidden (line);
 				CREATE TABLE "${other}".accounts (id integer PRIMARY KEY);
 				INSERT INTO "${source}".lone VALUES (1, 'u', 'l');
 			`);
-			const { result, output } = await introspectInto(source);
+			const { result, output } = await introspectInto(source, [
+				'--exclude',
+				'hidden',
+			]);
 			expect(result.status).toBe(0);
 			expect(
 				result.stdout.split('\n').filter((line) => line.includes('dbCasing')),
 			).toEqual([
-				'   ⚠️  dbCasing "snake_case" does not give back these names, and a query that uses one fails: table "Accounts" becomes "accounts"; column "userName" of table "lone" becomes "user_name". Export with --db-casing preserve to use them, or leave a table out with --exclude.',
+				'   ⚠️  dbCasing "snake_case" does not give back these names, so a query cannot read them: table "Accounts" becomes "accounts"; column "userName" of table "lone" becomes "user_name". Export with --db-casing preserve to use them, or leave a table out with --exclude.',
 			]);
 			const { model } = await loadSchema(output);
 			const orm = createOrm({
@@ -1189,12 +1274,12 @@ void dbSchema.tables.parents.child;
 		await pool.query(`
 			CREATE TABLE "${external}"."Accounts" ("AccountID" integer PRIMARY KEY);
 			CREATE TABLE "${external}".accounts (account_id integer PRIMARY KEY);
-			CREATE TABLE "${external}".user_accounts (tenant_id integer, account_id integer, PRIMARY KEY (tenant_id, account_id));
+			CREATE TABLE "${external}".user_accounts ("TenantID" integer, account_id integer, PRIMARY KEY ("TenantID", account_id));
 			CREATE TABLE "${source}".accounts (id integer PRIMARY KEY);
 			CREATE TABLE "${source}".external_child (
 				id integer PRIMARY KEY, tenant_id integer, account_id integer,
 				CONSTRAINT quoted_fk FOREIGN KEY (account_id) REFERENCES "${external}"."Accounts" ("AccountID"),
-				CONSTRAINT composite_fk FOREIGN KEY (tenant_id, account_id) REFERENCES "${external}".user_accounts (tenant_id, account_id),
+				CONSTRAINT composite_fk FOREIGN KEY (tenant_id, account_id) REFERENCES "${external}".user_accounts ("TenantID", account_id),
 				CONSTRAINT local_fk FOREIGN KEY (account_id) REFERENCES "${source}".accounts (id)
 			);
 		`);
@@ -1216,7 +1301,7 @@ void dbSchema.tables.parents.child;
 				{
 					schema: external,
 					table: 'user_accounts',
-					columns: ['tenant_id', 'account_id'],
+					columns: ['TenantID', 'account_id'],
 				},
 				{ table: 'accounts', columns: ['id'] },
 			]),
@@ -1235,7 +1320,7 @@ void dbSchema.tables.parents.child;
 			{
 				conname: 'composite_fk',
 				referenced: `${external}.user_accounts`,
-				definition: `FOREIGN KEY (tenant_id, account_id) REFERENCES ${external}.user_accounts(tenant_id, account_id)`,
+				definition: `FOREIGN KEY (tenant_id, account_id) REFERENCES ${external}.user_accounts("TenantID", account_id)`,
 			},
 			{
 				conname: 'local_fk',

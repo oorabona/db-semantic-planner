@@ -14,6 +14,7 @@ import {
 	assertPgExportedForeignKeyNames,
 	observedPgUniqueConstraintsByTable,
 	pgUniqueConstraintName,
+	truncatePgIdentifier,
 } from '@dbsp/adapter-pgsql/internal';
 import type { ModelIR, TableIR } from '@dbsp/core';
 import {
@@ -408,11 +409,10 @@ function generateTableCode(
 				entry.onUpdate = fk.onUpdate;
 			}
 
-			// Store under both snake_case and camelCase keys so fkMap.get(col.name) works
-			// regardless of naming convention
+			// A model may name the column of the key in camelCase
 			fkMap.set(localCol, entry);
 			const camelCol = snakeToCamelCase(localCol);
-			if (camelCol !== localCol) {
+			if (!table.columns.some(({ name }) => name === localCol)) {
 				fkMap.set(camelCol, entry);
 			}
 		}
@@ -971,42 +971,44 @@ function dbCasingWarnings(
 		names: readonly string[],
 		describe: (name: string) => string,
 		kind: string,
-		others: ReadonlySet<string>,
+		taken: ReadonlySet<string>,
+		owner: string,
 	) => {
-		const owners = new Map<string, string>();
-		// The names that dbCasing gives back own them.
-		for (const name of names)
-			if (databaseName(name) === name) owners.set(name, name);
+		const claims = new Map<string, string>();
 		for (const name of names) {
 			const becomes = databaseName(name);
 			if (becomes === name) continue;
 			const change = `${describe(name)} becomes ${JSON.stringify(becomes)}`;
-			const owner = owners.get(becomes);
-			if (owner !== undefined)
-				refused.push(`${change}, like ${kind} ${JSON.stringify(owner)}`);
-			else if (others.has(becomes))
-				refused.push(`${change}, the name of another relation of the schema`);
+			const other = claims.get(becomes);
+			if (taken.has(becomes)) refused.push(`${change}, the name of ${owner}`);
+			else if (other !== undefined)
+				refused.push(`${change}, like ${kind} ${JSON.stringify(other)}`);
 			else {
-				owners.set(becomes, name);
+				claims.set(becomes, name);
 				lost.push(change);
 			}
 		}
 	};
 	const tables = [...model.tables.values()];
+	const tableNames = tables.map(({ name }) => name);
 	check(
-		tables.map(({ name }) => name),
+		tableNames,
 		(name) => `table ${JSON.stringify(name)}`,
 		'table',
-		new Set(options.relationNames),
+		new Set([...tableNames, ...(options.relationNames ?? [])]),
+		'another relation of the schema',
 	);
-	for (const table of tables)
+	for (const table of tables) {
+		const columns = table.columns.map(({ name }) => name);
 		check(
-			table.columns.map(({ name }) => name),
+			columns,
 			(name) =>
 				`column ${JSON.stringify(name)} of table ${JSON.stringify(table.name)}`,
 			'column',
-			new Set(),
+			new Set(columns),
+			'another column',
 		);
+	}
 	const casing = `dbCasing ${JSON.stringify(options.dbCasing)}`;
 	if (refused.length > 0)
 		throw new Error(
@@ -1015,7 +1017,7 @@ function dbCasingWarnings(
 	return lost.length === 0
 		? []
 		: [
-				`${casing} does not give back these names, and a query that uses one fails: ${lost.join('; ')}. Export with --db-casing preserve to use them, or leave a table out with --exclude.`,
+				`${casing} does not give back these names, so a query cannot read them: ${lost.join('; ')}. Export with --db-casing preserve to use them, or leave a table out with --exclude.`,
 			];
 }
 
@@ -1047,7 +1049,7 @@ export function generateSchemaFileWithDiagnostics(
 	const model = withoutTemporalForeignKeys(source);
 	const naming = getNamingPluginForDbCasing(options.dbCasing ?? 'preserve');
 	const databaseName = (name: string) =>
-		naming.toDatabase(generatedName(name, options));
+		truncatePgIdentifier(naming.toDatabase(generatedName(name, options)));
 	const casingWarnings = dbCasingWarnings(model, options, databaseName);
 	assertPgExportedForeignKeyNames(
 		[...model.tables.values()].map((table) =>

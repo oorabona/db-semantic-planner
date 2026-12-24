@@ -3180,6 +3180,36 @@ describe('compareSchemata', () => {
 			]);
 		});
 
+		it('should diff a target in another schema whose column needs the casing (#1522)', () => {
+			const model = (table: string, column: string, target: string) =>
+				makeModel([
+					makeTable({
+						name: table,
+						columns: [makeCol({ name: column, type: 'uuid' })],
+						foreignKeys: [
+							{
+								columns: [column],
+								references: {
+									schema: 'auth',
+									table: 'users',
+									columns: [target],
+								},
+							},
+						],
+					}),
+				]);
+
+			const diff = compareSnakeCase(
+				model('apiTokens', 'userId', 'AccountID'),
+				model('api_tokens', 'user_id', 'account_id'),
+			);
+
+			expect(diff.changes.map(({ kind }) => kind).sort()).toEqual([
+				'add_foreign_key',
+				'drop_foreign_key',
+			]);
+		});
+
 		it('should diff when only referenced physical schema casing differs', () => {
 			const schema = makeModel([
 				makeTable({

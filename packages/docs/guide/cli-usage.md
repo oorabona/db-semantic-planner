@@ -81,8 +81,8 @@ gives `user_name` back. Some database names do not come back: `"userName"` also
 becomes `user_name`, `"Accounts"` becomes `accounts`, and `account_i_d` becomes
 `account_id`. When the new name belongs to another column of the table, or to
 another table, view or sequence of the schema, exported or not, `introspect` writes
-no file and names both. Otherwise it writes the file and warns, because a query that
-uses such a name fails. Export with `--db-casing preserve` to use these names.
+no file and names both. Otherwise it writes the file and warns, because a query
+cannot read such a table or column. Export with `--db-casing preserve` to use these names.
 
 A file written by `introspect --db-casing preserve` keeps the database's column
 names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.

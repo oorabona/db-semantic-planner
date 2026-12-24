@@ -90,12 +90,15 @@ export const introspectCommand = new Command('introspect')
 					});
 
 					// Every relation a query could read, exported or not
-					const relations = await pool.query<{ relname: string }>(
-						`SELECT relname FROM pg_catalog.pg_class
+					const relations =
+						options.dbCasing === 'snake_case'
+							? await pool.query<{ relname: string }>(
+									`SELECT relname FROM pg_catalog.pg_class
 						WHERE relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $1)
 							AND relkind IN ('r', 'p', 'v', 'm', 'f', 'S')`,
-						[options.schemaName],
-					);
+									[options.schemaName],
+								)
+							: undefined;
 
 					// Report what we found
 					const tableCount = model.tables.size;
@@ -113,7 +116,9 @@ export const introspectCommand = new Command('introspect')
 						introspectedAt: model.introspectedAt,
 						schemaName: options.schemaName,
 						dbCasing: options.dbCasing,
-						relationNames: relations.rows.map(({ relname }) => relname),
+						...(relations && {
+							relationNames: relations.rows.map(({ relname }) => relname),
+						}),
 					};
 
 					const generated = generateSchemaFileWithDiagnostics(
