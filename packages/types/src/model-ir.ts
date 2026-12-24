@@ -472,6 +472,8 @@ export interface TableCatalogIR {
 	readonly extension?: string;
 	/** Foreign keys that a partition has only through an ancestor's, when a declaration can state them. */
 	readonly inheritedForeignKeys?: readonly ForeignKeyIR[];
+	/** Whether the primary key of this partition is the one of its parent. */
+	readonly inheritedPrimaryKey?: true;
 }
 
 /**

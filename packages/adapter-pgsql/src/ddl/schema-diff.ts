@@ -1522,6 +1522,33 @@ function withInheritedForeignKey(
 }
 
 /**
+ * Whether the change removes from a partition a primary key that it keeps through
+ * its parent. PostgreSQL refuses that removal, and the parent's declaration is enough.
+ */
+function keepsInheritedPrimaryKey(
+	change: SchemaChange,
+	catalog: TableCatalogIR | undefined,
+	changesOf: (table: string) => readonly SchemaChange[],
+): boolean {
+	if (
+		change.kind !== 'drop_primary_key' ||
+		catalog?.inheritedPrimaryKey !== true
+	)
+		return false;
+	const changes = (table: string, kind: SchemaChange['kind']) =>
+		changesOf(table).some((other) => other.kind === kind);
+	return (
+		!changes(change.table, 'add_primary_key') &&
+		!catalog.ancestors.some(
+			({ schema, name }) =>
+				schema === catalog.schema &&
+				changes(name, 'drop_primary_key') &&
+				!changes(name, 'add_primary_key'),
+		)
+	);
+}
+
+/**
  * Plan the changes of a declared partitioned table and its declared partitions
  * together. A partition has the columns of its parent, so their structure changes
  * on the parent only. Any other change stays on both, in the order that
@@ -1563,7 +1590,11 @@ function planPartitionTrees(
 			changesOf,
 			comparedSchema,
 		);
-		if (change === undefined) return [];
+		if (
+			change === undefined ||
+			keepsInheritedPrimaryKey(change, catalog, changesOf)
+		)
+			return [];
 		const ancestors = ancestorsOf.get(change.table);
 		if (ancestors === undefined && !parents.has(change.table)) return [change];
 		if (

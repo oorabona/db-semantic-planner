@@ -2701,6 +2701,137 @@ export default { ...schema({}), model: new ModelIRImpl(
 		});
 	});
 
+	it.each([
+		['named by PostgreSQL', 'PRIMARY KEY (id)', 'employees_pkey'],
+		[
+			'named by hand',
+			'CONSTRAINT "Staff ""key""" PRIMARY KEY (id)',
+			'Staff "key"',
+		],
+		[
+			'named by dbsp',
+			'CONSTRAINT pk_employees PRIMARY KEY (id)',
+			'pk_employees',
+		],
+	])(
+		'removes and replaces the primary key %s (#1847)',
+		async (_label, key, name) => {
+			const pool = await getTestPool();
+			const quoted = `"${name.replaceAll('"', '""')}"`;
+			const employees = `"${SCHEMA}"."employees"`;
+			const columns = [column('id', 'integer'), column('badge', 'integer')];
+			const primaryKeys = async () =>
+				(
+					await pool.query(
+						`SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND contype = 'p'`,
+						[employees],
+					)
+				).rows;
+			await pool.query(
+				`CREATE TABLE ${employees} (id integer NOT NULL, badge integer NOT NULL, ${key})`,
+			);
+			const original = [{ conname: name, definition: 'PRIMARY KEY (id)' }];
+			expect(await primaryKeys()).toEqual(original);
+
+			const copy = generatePhysicalDDL(
+				createPgPhysicalModel({
+					mode: 'physical',
+					model: await adapter.introspect({ schema: SCHEMA }),
+					schema: SCHEMA,
+				}),
+			);
+			await pool.query(`DROP TABLE ${employees}`);
+			for (const statement of copy) await pool.query(statement);
+			expect(await primaryKeys()).toEqual(original);
+
+			const removed = model([table('employees', columns)]);
+			const removal = await changes(removed);
+			const up = generateMigrationSQL(removal, { schemaName: SCHEMA });
+			expect(up).toEqual([
+				`ALTER TABLE ${employees} DROP CONSTRAINT IF EXISTS ${quoted};`,
+			]);
+			const down = generateDownSQL(removal, { schemaName: SCHEMA });
+			expect(down).toEqual([
+				`ALTER TABLE ${employees} ADD CONSTRAINT ${quoted} PRIMARY KEY ("id");`,
+			]);
+			for (const statement of up) await pool.query(statement);
+			expect(await primaryKeys()).toEqual([]);
+			expect((await changes(removed)).changes).toEqual([]);
+			for (const statement of down) await pool.query(statement);
+			expect(await primaryKeys()).toEqual(original);
+
+			const replaced = model([
+				table('employees', columns, { primaryKey: 'badge' }),
+			]);
+			const replacement = generateMigrationSQL(await changes(replaced), {
+				schemaName: SCHEMA,
+			});
+			expect(replacement).toEqual([
+				`ALTER TABLE ${employees} DROP CONSTRAINT IF EXISTS ${quoted};`,
+				`ALTER TABLE ${employees} ADD CONSTRAINT "pk_employees" PRIMARY KEY ("badge");`,
+			]);
+			for (const statement of replacement) await pool.query(statement);
+			expect(await primaryKeys()).toEqual([
+				{ conname: 'pk_employees', definition: 'PRIMARY KEY (badge)' },
+			]);
+			expect((await changes(replaced)).changes).toEqual([]);
+		},
+	);
+
+	it.each([
+		['keeps', ['year', 'id'], [], ['year', 'id']],
+		[
+			'replaces',
+			['year'],
+			[
+				`ALTER TABLE "${SCHEMA}"."orders" DROP CONSTRAINT IF EXISTS "orders_pkey";`,
+				`ALTER TABLE "${SCHEMA}"."orders" ADD CONSTRAINT "pk_orders" PRIMARY KEY ("year");`,
+			],
+			['year'],
+		],
+		[
+			'removes',
+			undefined,
+			[
+				`ALTER TABLE "${SCHEMA}"."orders" DROP CONSTRAINT IF EXISTS "orders_pkey";`,
+				`ALTER TABLE "${SCHEMA}"."orders_2024" DROP CONSTRAINT IF EXISTS "orders_2024_pkey";`,
+			],
+			undefined,
+		],
+	])(
+		'leaves the primary key of a partition to a parent that %s its own (#1847)',
+		async (_label, primaryKey, expected, left) => {
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL, id integer NOT NULL, PRIMARY KEY (year, id)) PARTITION BY RANGE (year);
+				 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" FOR VALUES FROM (2024) TO (2025)`,
+			);
+			const columns = [column('year', 'integer'), column('id', 'integer')];
+			const desired = model([
+				table('orders', columns, {
+					partition: { strategy: 'RANGE', columns: ['year'] },
+					...(primaryKey === undefined ? {} : { primaryKey }),
+				}),
+				table('orders_2024', columns),
+			]);
+			const up = generateMigrationSQL(await changes(desired), {
+				schemaName: SCHEMA,
+			});
+			expect(up).toEqual(expected);
+			for (const statement of up) await pool.query(statement);
+			expect((await changes(desired)).changes).toEqual([]);
+			const { rows } = await pool.query(
+				`SELECT conrelid::regclass::text AS "table", pg_get_constraintdef(oid) AS definition FROM pg_catalog.pg_constraint WHERE connamespace = $1::regnamespace AND contype = 'p' ORDER BY 1`,
+				[SCHEMA],
+			);
+			expect(rows.map(({ definition }) => definition)).toEqual(
+				left === undefined
+					? []
+					: Array(2).fill(`PRIMARY KEY (${left.join(', ')})`),
+			);
+		},
+	);
+
 	it('annotates then refuses rendering a primary-key replacement under a live foreign key', async () => {
 		const pool = await getTestPool();
 		await pool.query(

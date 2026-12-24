@@ -104,6 +104,8 @@ its statements.
 
 - Forward removals name an object that must exist where the statement has no
   `IF EXISTS`: an extension, an enum or an identity already gone is an error.
+- A primary key is removed under the name it has in the database, such as
+  `employees_pkey` when PostgreSQL named it. One that dbsp adds is `pk_<table>`.
 - Removed tables go in one statement, and so do removed extensions, so two that
   depend on each other can both go.
 - A table that belongs to a removed extension goes with the extension and has no
@@ -153,6 +155,8 @@ changes together:
   them to those of the parent, and removes them from the parent first. A foreign key that
   a partition adds comes after its parent's when the two differ, or when it takes the
   name of one that the parent replaces.
+- **Primary key left out on a partition.** Declare it on the parent: its partitions have
+  it too, and a declaration of the partition without one is not a difference.
 - **Default.** A default belongs to each table. The one of the parent is set with
   `ALTER TABLE ONLY`, and each partition keeps its own until the schema declares another.
   A partition that the schema does not declare then keeps its old default too: a row

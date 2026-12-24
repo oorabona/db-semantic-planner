@@ -567,19 +567,16 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			`CREATE TABLE $s.employees (id integer CONSTRAINT employees_pkey PRIMARY KEY, area integer, code integer, CONSTRAINT pk_employees UNIQUE (area, code))`,
 		);
 		const model = await introspectSource();
-		const physical = createPgPhysicalModel({
-			mode: 'physical',
-			model,
-			schema: COPY,
-		});
-		expect(() => generateDDL(physical)).toThrow(
+		const employees = {
+			...model.tables.get('employees')!,
+			primaryKeyName: 'pk_employees',
+		};
+		(model.tables as Map<string, unknown>).set('employees', employees);
+		expect(() => render(model)).toThrow(
 			'UNIQUE constraint "pk_employees" on table "employees" has the name of another table or index in the generated DDL',
 		);
-		const { primaryKey: _, ...employees } = model.tables.get('employees')!;
-		(model.tables as Map<string, unknown>).set('employees', {
-			...employees,
-			primaryKeyName: 'pk_employees',
-		});
+		const { primaryKey: _, ...withoutKey } = employees;
+		(model.tables as Map<string, unknown>).set('employees', withoutKey);
 		await apply(render(model));
 		expect(await constraints(COPY, 'u')).toEqual([
 			'employees | pk_employees | UNIQUE (area, code)',
