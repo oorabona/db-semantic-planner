@@ -5330,6 +5330,33 @@ describe('read type of expression outputs (#1733)', () => {
 			).resolves.toStrictEqual([totalsRow]);
 		});
 
+		it('reads the arrays of an expression like one value, without the parsers of the pool', async () => {
+			const collected = [
+				arrayAgg('amount').as('amounts'),
+				arrayAgg('ratio').as('ratios'),
+			];
+			const options = parsers((oid) => {
+				if (oid === 1016 || oid === 1231)
+					throw new Error(`parser of type ${oid} requested`);
+				return undefined;
+			});
+			await withPool(options, async (db) => {
+				await expect(
+					db.select('orders').columns(collected).all(),
+				).resolves.toStrictEqual([
+					{ amounts: [LARGE, 5n, 7n], ratios: ['1.5', '2.25', '0.25'] },
+				]);
+				await expect(
+					db
+						.select('orders')
+						.columns([arrayAgg('amount').as('n', { js: 'number' })])
+						.all(),
+				).rejects.toThrow(
+					'output "n" has a js option and its type is neither bigint nor numeric',
+				);
+			});
+		});
+
 		it('names the output or the column whose decimal a number cannot hold', async () => {
 			const db = await orm();
 			const pool = await getTestPool();
@@ -5479,15 +5506,12 @@ describe('read type of expression outputs (#1733)', () => {
 			).resolves.toStrictEqual([{ n: LARGE }]);
 		});
 
-		it('leaves an array of bigint and orm.sql() to the driver', async () => {
+		it('leaves orm.sql() to the driver', async () => {
 			const db = await orm();
-			await expect(
-				db
-					.select('orders')
-					.columns([arrayAgg('amount').as('amounts')])
-					.where(eq('customerId', 2))
-					.all(),
-			).resolves.toStrictEqual([{ amounts: ['7'] }]);
+			const arrays = `SELECT array_agg(id::bigint) AS ids FROM ${READS}.orders WHERE id > $1`;
+			await expect(db.sql(arrays, [2]).all()).resolves.toStrictEqual([
+				{ ids: ['3'] },
+			]);
 			const text = `SELECT count(*) AS n FROM ${READS}.orders WHERE id > $1`;
 			await expect(db.sql(text, [0]).all()).resolves.toStrictEqual([
 				{ n: '3' },

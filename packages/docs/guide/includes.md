@@ -376,6 +376,7 @@ A declared column of an included row has the value that selecting the same colum
 | `date`, `timestamp` | `Date`; `Infinity` or `-Infinity` for an infinite one |
 | `bigint`, `decimal` | The type its `js` option asks for, or its default (`bigint`, exact text) |
 | `bytea` | `Buffer` |
+| `bigint[]` | An array with a `bigint` for each element |
 | `numeric[]` | An array with the exact text of each element |
 | Other arrays, `interval`, `point` and other types | What the parser of the connection returns |
 

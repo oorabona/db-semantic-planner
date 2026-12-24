@@ -75,7 +75,7 @@ const orm = createOrm({
 - **Text results.** Queries built with the ORM, NQL and `orm.sql()` ask PostgreSQL for text results, even on a pool
   created with `binary: true`. Parsers registered for the binary format are not called. The exception is raw SQL that
   opens a binary cursor itself.
-- **`int8`, `numeric` and `numeric[]`.** Compiled queries ignore the pool's parsers for these types:
+- **`int8`, `numeric`, `int8[]` and `numeric[]`.** Compiled queries ignore the pool's parsers for these types:
   [dbsp reads them itself](./queries#the-type-of-an-aggregate-in-javascript). `orm.sql()` uses the pool's parsers,
   except for the outputs you name in its options.
 - **Other types.** The pool's text parsers apply.
