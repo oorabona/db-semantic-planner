@@ -2764,12 +2764,11 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 				users: { id: 'integer', name: 'string' },
 				posts: {
 					id: 'integer',
-					authorId: ref('users'),
+					authorId: ref('users', { inverse: 'posts' }),
 				},
 			});
 
 			// Act - hasMany inverse relation (users -> posts)
-			// posts table has authorId ref to users, so users has inverse 'posts' relation
 			const postsRelation =
 				/* A derived relation is reachable at runtime. */ Reflect.get(
 					s.tables.users,
@@ -3512,5 +3511,110 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 				.columns.find((c) => c.name === 'value')!;
 			expect(col.originalDbType).toBe('numeric(10,2)');
 		});
+	});
+});
+
+describe('declared extensions', () => {
+	const euro = '€'.repeat(21); // 63 bytes in 21 characters
+	const invalid: readonly (readonly [string, readonly unknown[], RegExp])[] = [
+		[
+			'a bare name',
+			['hstore'],
+			/^Extension "hstore" needs a schema: a non-empty string without a NUL character\. .*\{ name: "hstore", schema: 'public' \}$/,
+		],
+		[
+			'a missing entry',
+			[null],
+			/^Extension without a name needs a non-empty name\. /,
+		],
+		[
+			'an empty name',
+			[{ name: '', schema: 'public' }],
+			/^Extension "" needs a non-empty name\. /,
+		],
+		['an empty schema', [{ name: 'hstore', schema: '' }], /needs a schema/],
+		[
+			'a schema that is not a string',
+			[{ name: 'hstore', schema: 7 }],
+			/needs a schema/,
+		],
+		[
+			'a schema holding NUL',
+			[{ name: 'hstore', schema: 'a\0b' }],
+			/needs a schema/,
+		],
+		[
+			'one name in two schemas',
+			[
+				{ name: 'hstore', schema: 'managed' },
+				{ name: 'hstore', schema: 'tenant' },
+			],
+			/is declared in two schemas, "managed" and "tenant"\. /,
+		],
+		[
+			'a schema of 64 bytes',
+			[{ name: 'hstore', schema: 'a'.repeat(64) }],
+			/longer than 63 bytes/,
+		],
+		[
+			'a schema of 64 bytes in 22 characters',
+			[{ name: 'hstore', schema: `${euro}a` }],
+			/longer than 63 bytes/,
+		],
+	];
+
+	const withExtensions = (extensions: readonly unknown[]) =>
+		schema({}, undefined, undefined, { extensions: extensions as never });
+
+	it.each(invalid)(
+		'refuses %s and shows the form to write',
+		(_, extensions, message) => {
+			expect(() => withExtensions(extensions)).toThrow(SchemaValidationError);
+			expect(() => withExtensions(extensions)).toThrow(message);
+			expect(() => withExtensions(extensions)).toThrow(
+				/\. Declare it with the schema it is installed in: \{ name: "hstore", schema: 'public' \}$/,
+			);
+		},
+	);
+
+	it('accepts a schema of 63 bytes and keeps it as written', () => {
+		expect(
+			withExtensions([
+				{ name: 'hstore', schema: 'a'.repeat(63) },
+				{ name: 'cube', schema: euro },
+				{ name: 'vector', schema: 'Shared "Ext"' },
+			]).model.extensions,
+		).toEqual([
+			{ name: 'hstore', schema: 'a'.repeat(63) },
+			{ name: 'cube', schema: euro },
+			{ name: 'vector', schema: 'Shared "Ext"' },
+		]);
+	});
+
+	it('keeps one frozen copy per extension and leaves the input to its caller', () => {
+		const declared = { name: 'hstore', schema: 'managed' };
+		const extras = {
+			extensions: [declared, { name: 'hstore', schema: 'managed' }],
+		};
+		const list = extras.extensions;
+		const db = schema({}, undefined, undefined, extras);
+		expect(extras.extensions).toBe(list);
+		expect(list).toEqual([
+			{ name: 'hstore', schema: 'managed' },
+			{ name: 'hstore', schema: 'managed' },
+		]);
+		declared.schema = 'tenant';
+		extras.extensions.push({ name: 'cube', schema: 'public' });
+
+		expect(db.model.extensions).toEqual([
+			{ name: 'hstore', schema: 'managed' },
+		]);
+		expect(Object.isFrozen(db.model.extensions)).toBe(true);
+		expect(Object.isFrozen(db.model.extensions?.[0])).toBe(true);
+		expect(db.extras).toBe(extras);
+	});
+
+	it('gives a model without the list for an empty declaration', () => {
+		expect(withExtensions([]).model.extensions).toBeUndefined();
 	});
 });

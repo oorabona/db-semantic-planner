@@ -1848,47 +1848,53 @@ describe('NQL bind CTE identifier injection defense', () => {
 		});
 	});
 
-	it('preserves absolute schema scope carried by typed binding columnTypes', () => {
-		const bundle: CompiledNqlQuery = {
-			query: {
-				type: 'select',
-				from: 'names',
-				select: {
-					type: 'fields',
-					fields: ['label'],
+	it.each([
+		['shared_types', 'absolute', 'tenantOne'],
+		['public', 'target', 'public'],
+	] as const)(
+		'names schema %s with %s scope from typed binding columnTypes',
+		(typeSchema, scope, schemaName) => {
+			const bundle: CompiledNqlQuery = {
+				query: {
+					type: 'select',
+					from: 'names',
+					select: {
+						type: 'fields',
+						fields: ['label'],
+					},
 				},
-			},
-			runtimeBindings: new Map([
-				[
-					'names',
-					{
-						columns: ['label'],
-						rows: [{ label: 'ok' }],
-						columnTypes: {
-							label: {
-								kind: 'column',
-								type: 'string',
-								originalDbType: 'status',
-								originalDbTypeSchema: 'shared_types',
-								originalDbTypeSchemaScope: 'absolute',
+				runtimeBindings: new Map([
+					[
+						'names',
+						{
+							columns: ['label'],
+							rows: [{ label: 'ok' }],
+							columnTypes: {
+								label: {
+									kind: 'column',
+									type: 'string',
+									originalDbType: 'status',
+									originalDbTypeSchema: typeSchema,
+									originalDbTypeSchemaScope: scope,
+								},
 							},
 						},
-					},
-				],
-			]),
-		};
+					],
+				]),
+			};
 
-		const { error, params, sql } = tryCompileNqlBundle(bundle, {
-			schemaName: 'tenantOne',
-			dbCasing: 'snake_case',
-		});
+			const { error, params, sql } = tryCompileNqlBundle(bundle, {
+				schemaName,
+				dbCasing: 'snake_case',
+			});
 
-		expect({ error, params, sql }).toEqual({
-			error: undefined,
-			params: ['ok'],
-			sql: 'WITH names(label) AS (SELECT NULL::"shared_types".status AS label WHERE false UNION ALL VALUES (CAST($1 AS "shared_types".status))) SELECT names.label FROM names',
-		});
-	});
+			expect({ error, params, sql }).toEqual({
+				error: undefined,
+				params: ['ok'],
+				sql: `WITH names(label) AS (SELECT NULL::"${typeSchema}".status AS label WHERE false UNION ALL VALUES (CAST($1 AS "${typeSchema}".status))) SELECT names.label FROM names`,
+			});
+		},
+	);
 
 	it('rejects a hostile originalDbType carried via columnTypes before SQL emission (typed anchor surface, #213)', () => {
 		const payload = 'integer); DROP TABLE users; --';
@@ -2225,6 +2231,34 @@ describe('NQL bind CTE identifier injection defense', () => {
 			error: undefined,
 			params: ['active'],
 			sql: 'WITH ids(id) AS (SELECT id FROM "tenantOne".items WHERE false UNION ALL VALUES (CAST($1 AS "tenantOne".status))) SELECT ids.id FROM ids',
+		});
+	});
+
+	it('names the public schema of a source-table type in runtime binding casts', () => {
+		const bundle: CompiledNqlQuery = {
+			query: {
+				type: 'select',
+				from: 'ids',
+				select: { type: 'fields', fields: ['id'] },
+			},
+			runtimeBindings: new Map([
+				['ids', { columns: ['id'], rows: [{ id: 'active' }] }],
+			]),
+			mutationBindings: new Map([['ids', idsMutation]]),
+		};
+
+		const { error, params, sql } = withOriginalDbType(
+			'items',
+			'id',
+			'status',
+			() => tryCompileNqlBundle(bundle),
+			{ originalDbTypeSchema: 'public', originalDbTypeSchemaScope: 'target' },
+		);
+
+		expect({ error, params, sql }).toEqual({
+			error: undefined,
+			params: ['active'],
+			sql: 'WITH ids(id) AS (SELECT id FROM items WHERE false UNION ALL VALUES (CAST($1 AS "public".status))) SELECT ids.id FROM ids',
 		});
 	});
 

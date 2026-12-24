@@ -5281,7 +5281,7 @@ describe('PgAdapter.indexExists — false branch', () => {
 		await adapter.indexExists('my_idx', 'tbl');
 
 		const call = (pool.query as ReturnType<typeof vi.fn>).mock.calls[0];
-		expect(call![1]).toEqual(['my_idx', 'tbl', 'tenant_7']);
+		expect(call![1]).toEqual([['my_idx'], 'tbl', 'tenant_7']);
 	});
 
 	it('resolves the schema search_path-aware in-query when no adapter/explicit schema', async () => {
@@ -5292,7 +5292,7 @@ describe('PgAdapter.indexExists — false branch', () => {
 
 		// No schema passed (null); resolved in the query, not hard-coded 'public'.
 		const [sql, params] = catalogCall(pool);
-		expect(params).toEqual(['my_idx', 'tbl', null]);
+		expect(params).toEqual([['my_idx'], 'tbl', null]);
 		expect(sql).toContain('to_regclass');
 	});
 });
@@ -6413,7 +6413,7 @@ describe('PgAdapter.listIndexes — schema fallback', () => {
 		});
 		const query = vi.fn(async (input: MockQueryInput) => {
 			const sql = queryText(input);
-			if (sql.includes('FROM pg_indexes')) throw pgError;
+			if (sql.includes('FROM pg_catalog.pg_indexes')) throw pgError;
 			return { rows: [], rowCount: 0 } satisfies MockQueryResult;
 		});
 		const client = { query, release: vi.fn() } as unknown as PoolClient;
@@ -6430,7 +6430,7 @@ describe('PgAdapter.listIndexes — schema fallback', () => {
 		).toBeUndefined();
 		expect(queryCalls(query)).toEqual([
 			expect.stringMatching(/^SAVEPOINT dbsp_savepoint_/),
-			expect.stringContaining('FROM pg_indexes'),
+			expect.stringContaining('FROM pg_catalog.pg_indexes'),
 			expect.stringMatching(/^ROLLBACK TO SAVEPOINT dbsp_savepoint_/),
 			expect.stringMatching(/^RELEASE SAVEPOINT dbsp_savepoint_/),
 		]);

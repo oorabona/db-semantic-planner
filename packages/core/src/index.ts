@@ -99,7 +99,7 @@ export {
 // Semantic Planner
 // ============================================================================
 
-export { AmbiguousIncludeError, NotYetSupportedError } from '@dbsp/types';
+export { NotYetSupportedError } from '@dbsp/types';
 export type {
 	PlanDecision,
 	PlanOptions,
@@ -107,7 +107,6 @@ export type {
 	PlanWarning,
 } from './planner.js';
 export {
-	AmbiguousPlanError,
 	plan,
 	planRecursive,
 } from './planner.js';
@@ -166,7 +165,6 @@ export {
 	type AggregateField,
 	type AggregateOptions,
 	type AlterColumnOptions,
-	AmbiguousRelationError,
 	aggOrderBy,
 	and,
 	any,

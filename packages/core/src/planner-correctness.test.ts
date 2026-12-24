@@ -22,10 +22,8 @@ import {
 } from './dialects/index.js';
 import { InvalidOperationError } from './dx/errors.js';
 import { eq, inSubquery, not } from './dx/filters.js';
-import { createOrm } from './dx/index.js';
 import { ref, schema } from './dx/schema.js';
 import { subquery } from './dx/subquery-builder.js';
-import { createMockAdapter } from './dx/test-utils.js';
 import type { QueryIntent } from './index.js';
 import {
 	plan,
@@ -335,107 +333,6 @@ describe('FIND-014: include.limit with join strategy throws InvalidOperationErro
 // ============================================================================
 // FIND-015 — Lenient ambiguity resolution is alphabetically deterministic
 // ============================================================================
-
-describe('FIND-015: Lenient ambiguity resolution is alphabetically deterministic', () => {
-	/**
-	 * Schema with two relations from users → posts:
-	 * - zebraPosts (definition order: first)
-	 * - authoredPosts (definition order: second)
-	 *
-	 * Alphabetical order: authoredPosts < zebraPosts → authoredPosts must be chosen
-	 * regardless of which was defined first.
-	 */
-	const schemaZebraFirst = schema({
-		users: {
-			id: { type: 'integer', primaryKey: true },
-			name: 'string',
-		},
-		posts: {
-			id: { type: 'integer', primaryKey: true },
-			zebraId: ref('users', { as: 'zebra', inverse: 'zebraPosts' }),
-			authorId: ref('users', { as: 'author', inverse: 'authoredPosts' }),
-			title: 'string',
-		},
-	});
-
-	/**
-	 * Same logical schema with reversed definition order:
-	 * - authoredPosts (definition order: first)
-	 * - zebraPosts (definition order: second)
-	 */
-	const schemaAuthorFirst = schema({
-		users: {
-			id: { type: 'integer', primaryKey: true },
-			name: 'string',
-		},
-		posts_af: {
-			id: { type: 'integer', primaryKey: true },
-			authorId: ref('users', { as: 'author', inverse: 'authoredPosts_af' }),
-			zebraId: ref('users', { as: 'zebra', inverse: 'zebraPosts_af' }),
-			title: 'string',
-		},
-	});
-
-	it('lenient mode picks alphabetically first relation when zebra is defined first', () => {
-		// Regression gate: before FIND-015, options[0] was schema-order-dependent.
-		// After fix: always alphabetically first regardless of definition order.
-		const orm = createOrm({
-			adapter: createMockAdapter(),
-			schema: schemaZebraFirst,
-			strictMode: false,
-		});
-		const planReport = orm.select('users').include('posts').plan();
-
-		const warning = planReport.warnings.find(
-			(w) => w.code === 'AMBIGUOUS_RELATION',
-		);
-		expect(warning).toBeDefined();
-		// authoredPosts < zebraPosts alphabetically → must be chosen
-		expect(warning?.message).toContain('authoredPosts');
-		expect(warning?.message).not.toMatch(
-			/^.*zebra.*was automatically resolved/,
-		);
-	});
-
-	it('lenient mode picks same relation when definition order is reversed', () => {
-		// Core determinism test: reversing definition order must not change the result.
-		const orm = createOrm({
-			adapter: createMockAdapter(),
-			schema: schemaAuthorFirst,
-			strictMode: false,
-		});
-		const planReport = orm.select('users').include('posts_af').plan();
-
-		const warning = planReport.warnings.find(
-			(w) => w.code === 'AMBIGUOUS_RELATION',
-		);
-		expect(warning).toBeDefined();
-		expect(warning?.message).toContain('authoredPosts_af');
-	});
-
-	it('strict mode still throws when multiple relations match (no silent auto-resolve)', () => {
-		const orm = createOrm({
-			adapter: createMockAdapter(),
-			schema: schemaZebraFirst,
-			strictMode: true,
-		});
-		expect(() => orm.select('users').include('posts').plan()).toThrow();
-	});
-
-	it('warning message documents the alphabetical tie-break', () => {
-		const orm = createOrm({
-			adapter: createMockAdapter(),
-			schema: schemaZebraFirst,
-			strictMode: false,
-		});
-		const planReport = orm.select('users').include('posts').plan();
-		const warning = planReport.warnings.find(
-			(w) => w.code === 'AMBIGUOUS_RELATION',
-		);
-		// The message should mention alphabetical tie-break (documents the contract)
-		expect(warning?.message).toMatch(/alphabetical/i);
-	});
-});
 
 // ============================================================================
 // FIND-130 (item 1) — IN→EXISTS optimization must align report.intent with

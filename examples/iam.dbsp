@@ -126,4 +126,4 @@ users | where active = true | select id | bind activeUsers
 # =============================================================================
 # Per-include LIMIT nested (dotted path — forces LATERAL on all ancestors)
 # =============================================================================
-users | select *, userRoles.* | limit userRoles.role 1
+users | select *, userRoles.*, userRoles.role.* | limit userRoles.role 1

@@ -16,12 +16,12 @@ import { ref, schema } from '@dbsp/core';
  * - posts
  * - comments
  *
- * Relations (auto-inferred from ref()):
+ * Relations (declared with ref()):
  * - companies.company_authors (hasMany)
  * - authors.company (belongsTo)
- * - authors.author_posts (hasMany)
+ * - authors.posts (hasMany)
  * - posts.author (belongsTo)
- * - posts.post_comments (hasMany)
+ * - posts.comments (hasMany)
  * - comments.post (belongsTo)
  */
 export const blogSchema = schema({
@@ -39,13 +39,13 @@ export const blogSchema = schema({
 		id: { type: 'integer', primaryKey: true, dbType: 'integer' },
 		title: 'string',
 		content: 'string',
-		authorId: ref('authors'),
+		authorId: ref('authors', { inverse: 'posts' }),
 		published: 'boolean',
 		createdAt: 'timestamp',
 	},
 	comments: {
 		id: { type: 'integer', primaryKey: true, dbType: 'integer' },
-		postId: ref('posts'),
+		postId: ref('posts', { inverse: 'comments' }),
 		authorName: 'string',
 		content: 'string',
 		createdAt: 'timestamp',

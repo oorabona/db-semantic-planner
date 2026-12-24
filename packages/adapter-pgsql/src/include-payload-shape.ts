@@ -1,8 +1,10 @@
 import type {
+	IncludeIntent,
 	IncludePayloadShape,
 	ModelIR,
 	PlanReport,
 	QueryIntent,
+	ResolvedIncludeNode,
 } from '@dbsp/types';
 import { resolveOutputReadHandling, toColumnList } from '@dbsp/types';
 import {
@@ -31,21 +33,50 @@ import {
 
 type PayloadOwner = string | { identity: string; description: string };
 
+/** The node of the authored intent that `path` (`include[0].include[1]`) names. */
+export function planningNodeAtPath(intent: unknown, path: string): unknown {
+	let node = intent;
+	for (const key of path.replaceAll('[', '.').replaceAll(']', '').split('.')) {
+		if (!node || typeof node !== 'object')
+			throw new Error(`Missing planned expression at ${path}`);
+		node = (node as Record<string, unknown>)[key];
+	}
+	return node;
+}
+
+/**
+ * How to free a key that an include and a column's own name both claim. The key
+ * of a recursive include is the name the caller wrote, so another one frees it.
+ * With `via`, written or from a hint, renaming the relation does not free it.
+ */
+function publicKeyAdvice(recursive: boolean, via: boolean): string {
+	if (recursive && via)
+		return " Choose another key for this include, with `via` set to the relation's current name.";
+	const rename =
+		' Give the relation another name in the schema (roles, as or inverse).';
+	return recursive
+		? `${rename} Or choose another key for this include, with \`via\` set to the relation's current name.`
+		: rename;
+}
+
 /** One ownership check for each public object; identical requests collapse. */
 export function claimPayloadKey(
 	owners: Map<string, PayloadOwner>,
 	path: string,
 	key: string,
 	owner: PayloadOwner,
+	/** How to free the key, when an include asks for it and a column owns it. */
+	advice?: () => string,
 ): boolean {
 	const previous = owners.get(key);
+	const previousIdentity =
+		typeof previous === 'string' ? previous : previous?.identity;
 	if (
 		previous !== undefined &&
-		(typeof previous === 'string' ? previous : previous.identity) !==
-			(typeof owner === 'string' ? owner : owner.identity)
+		previousIdentity !== (typeof owner === 'string' ? owner : owner.identity)
 	)
 		throw new Error(
-			`Include payload '${path}' has conflicting public key '${key}' (${typeof previous === 'string' ? previous : previous.description} and ${typeof owner === 'string' ? owner : owner.description}).`,
+			`Include payload '${path}' has conflicting public key '${key}' (${typeof previous === 'string' ? previous : previous.description} and ${typeof owner === 'string' ? owner : owner.description}).${advice && previousIdentity === `column:${key}` ? advice() : ''}`,
 		);
 	owners.set(key, owner);
 	return previous === undefined;
@@ -81,6 +112,14 @@ export function resolveIncludePayloadShapes(
 	) => readonly { key: string; owner: PayloadOwner }[],
 	emittedRootLabels: () => ReadonlySet<string>,
 ): readonly IncludePayloadShape[] {
+	const adviceFor = (node: ResolvedIncludeNode | undefined) =>
+		node &&
+		(() =>
+			publicKeyAdvice(
+				node.recursion !== undefined,
+				(planningNodeAtPath(plan.intent, node.intentPath) as IncludeIntent)
+					.via !== undefined,
+			));
 	const transportLabels = new Map<string, string>();
 	const usedLabels = new Set<string>();
 	const transportLabel = (label: string): string => {
@@ -401,6 +440,7 @@ export function resolveIncludePayloadShapes(
 					path,
 					shape.publicKey,
 					`relation:${child.targetTable}:${childPath}`,
+					adviceFor(child.resolvedInclude),
 				)
 			)
 				children.push(shape);
@@ -440,7 +480,13 @@ export function resolveIncludePayloadShapes(
 				!owners.has(publicKey)
 			)
 				claimPayloadKey(owners, path, publicKey, `column:${publicKey}`);
-			claimPayloadKey(owners, path, publicKey, `relation:${path}`);
+			claimPayloadKey(
+				owners,
+				path,
+				publicKey,
+				`relation:${path}`,
+				adviceFor(d.resolvedInclude),
+			);
 			const opts = d.resolvedInclude?.recursion;
 			if (!opts)
 				throw new Error(
@@ -559,7 +605,13 @@ export function resolveIncludePayloadShapes(
 			shape.columns.length > 0 ||
 			shape.children.length > 0,
 	)) {
-		claimPayloadKey(owners, '$', shape.publicKey, `relation:${shape.path}`);
+		claimPayloadKey(
+			owners,
+			'$',
+			shape.publicKey,
+			`relation:${shape.path}`,
+			adviceFor(byPath.get(shape.path)?.resolvedInclude),
+		);
 		const claimLabels = (payload: IncludePayloadShape): void => {
 			if (payload.strategy === 'json_agg' || payload.strategy === 'cte')
 				claimPayloadKey(

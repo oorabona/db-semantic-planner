@@ -343,13 +343,16 @@ export function declarationSetFromModel(
 			),
 		);
 	}
-	for (const name of [...(model.extensions ?? [])].sort()) {
+	const extensions = [...(model.extensions ?? [])].sort((left, right) =>
+		left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+	);
+	for (const { name, schema } of extensions) {
 		declarations.push(
 			declaration(
 				context,
 				'extension',
 				name,
-				{ name },
+				{ name, schema },
 				`schema.extensions[${JSON.stringify(name)}]`,
 			),
 		);

@@ -38,7 +38,6 @@ export {
 } from './cte-builder.js';
 // Errors
 export {
-	AmbiguousRelationError,
 	ColumnNotFoundError,
 	// Error codes for programmatic handling
 	ErrorCode,

@@ -503,7 +503,7 @@ Inside a body — a relation predicate (`exists()`, `notExists()`), a quantifier
 
 A typed column of the body's own table without a relation path still names the body's row (`exists('parent', { where: eq(orm.tables.nodes.label, 'x') })` filters `nodes_exists_0.label`), so inside `exists('children')` `eq(orm.tables.nodes.label, a)` reads the child while `eq(orm.tables.nodes.parent.label, b)` reads the root's parent (#1114). The string forms keep their own meanings: a bare column names the body's own row, and a dotted string first names a visible range by its first segment, otherwise it starts a relation path from the body's row. At the top level a typed ref keeps the rules above. Window `partitionBy`/`orderBy` refs keep their qualification rule, inside bodies too.
 
-`plan()` resolves the optimized root WHERE into `execution.where`, including relation paths, declared keys and subquery ranges. Compilation uses that tree; expression references render with their range qualifier. Undeclared relations, missing declared foreign keys, many-to-many traversal and recursive relation predicates are refused during planning.
+`plan()` resolves the optimized root WHERE into `execution.where`, including relation paths, declared keys and subquery ranges. Compilation uses that tree; expression references render with their range qualifier. Undeclared relations, missing declared foreign keys, many-to-many traversal and the `recursive` option of `exists()` and `notExists()` are refused during planning. A condition on an `ancestors` or `descendants` role reads every level; see [Conditions on a Hierarchy](./includes.md#conditions-on-a-hierarchy).
 
 ### ON visibility and planning
 
