@@ -688,6 +688,8 @@ __orm.select('users').where(every(__db.tables.users.posts, (p) => eq(p.published
 __orm.select('users').where(none(__db.tables.users.posts, (p) => eq(p.published, false)))
 ```
 
+`every()` keeps a row when the condition is true for each related row, and when there is no related row. A related row for which the condition is NULL, such as one whose compared column is NULL, does not meet it. To accept those rows, say so: `or(eq(p.published, true), isNull(p.published))`.
+
 `some()`, `every()`, and `none()` infer the callback columns from the relation. Drop explicit type arguments and let the relation supply those types. For a hand-annotated `RelationRef`, the callback may omit extra columns outside the target column map. Declare the column in the schema and pass the inferred table-map relation. When a generic wrapper forwards a separately typed predicate, give the wrapper parameter the concrete relation type, such as `typeof __db.tables.users.posts`, or write the predicate inline.
 
 ### Range Operators (PostgreSQL)

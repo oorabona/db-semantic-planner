@@ -180,7 +180,7 @@
 			"position": "case-when",
 			"kind": "every",
 			"shape": "leaf",
-			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1))) THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $1, false)))) THEN 11 ELSE 22 END AS label FROM users",
 			"params": [61],
 			"error": null
 		},
@@ -188,7 +188,7 @@
 			"position": "case-when",
 			"kind": "every",
 			"shape": "and",
-			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1))) AND users.score = $2 THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $1, false)))) AND users.score = $2 THEN 11 ELSE 22 END AS label FROM users",
 			"params": [61, 13],
 			"error": null
 		},
@@ -196,7 +196,7 @@
 			"position": "case-when",
 			"kind": "every",
 			"shape": "or",
-			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1))) OR users.score = $2 THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $1, false)))) OR users.score = $2 THEN 11 ELSE 22 END AS label FROM users",
 			"params": [61, 13],
 			"error": null
 		},
@@ -204,7 +204,7 @@
 			"position": "case-when",
 			"kind": "every",
 			"shape": "not",
-			"sql": "SELECT CASE WHEN NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1)))) THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $1, false))))) THEN 11 ELSE 22 END AS label FROM users",
 			"params": [61],
 			"error": null
 		},
@@ -212,7 +212,7 @@
 			"position": "case-when",
 			"kind": "every",
 			"shape": "two-level",
-			"sql": "SELECT CASE WHEN users.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $2)))) OR users.score = $3) THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN users.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $2, false))))) OR users.score = $3) THEN 11 ELSE 22 END AS label FROM users",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -460,7 +460,7 @@
 			"position": "case-when",
 			"kind": "every-custom-authorities",
 			"shape": "leaf",
-			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1))) THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $1, false)))) THEN 11 ELSE 22 END AS label FROM users",
 			"params": [61],
 			"error": null
 		},
@@ -468,7 +468,7 @@
 			"position": "case-when",
 			"kind": "every-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1))) AND users.score = $2 THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $1, false)))) AND users.score = $2 THEN 11 ELSE 22 END AS label FROM users",
 			"params": [61, 13],
 			"error": null
 		},
@@ -476,7 +476,7 @@
 			"position": "case-when",
 			"kind": "every-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1))) OR users.score = $2 THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $1, false)))) OR users.score = $2 THEN 11 ELSE 22 END AS label FROM users",
 			"params": [61, 13],
 			"error": null
 		},
@@ -484,7 +484,7 @@
 			"position": "case-when",
 			"kind": "every-custom-authorities",
 			"shape": "not",
-			"sql": "SELECT CASE WHEN NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1)))) THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $1, false))))) THEN 11 ELSE 22 END AS label FROM users",
 			"params": [61],
 			"error": null
 		},
@@ -492,7 +492,7 @@
 			"position": "case-when",
 			"kind": "every-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT CASE WHEN users.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $2)))) OR users.score = $3) THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN users.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $2, false))))) OR users.score = $3) THEN 11 ELSE 22 END AS label FROM users",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -660,7 +660,7 @@
 			"position": "case-when",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "leaf",
-			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1))) THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $1, false)))) THEN 11 ELSE 22 END AS label FROM users",
 			"params": [61],
 			"error": null
 		},
@@ -668,7 +668,7 @@
 			"position": "case-when",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "and",
-			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1))) AND users.score = $2 THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $1, false)))) AND users.score = $2 THEN 11 ELSE 22 END AS label FROM users",
 			"params": [61, 13],
 			"error": null
 		},
@@ -676,7 +676,7 @@
 			"position": "case-when",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "or",
-			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1))) OR users.score = $2 THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $1, false)))) OR users.score = $2 THEN 11 ELSE 22 END AS label FROM users",
 			"params": [61, 13],
 			"error": null
 		},
@@ -684,7 +684,7 @@
 			"position": "case-when",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "not",
-			"sql": "SELECT CASE WHEN NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1)))) THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $1, false))))) THEN 11 ELSE 22 END AS label FROM users",
 			"params": [61],
 			"error": null
 		},
@@ -692,7 +692,7 @@
 			"position": "case-when",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "two-level",
-			"sql": "SELECT CASE WHEN users.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $2)))) OR users.score = $3) THEN 11 ELSE 22 END AS label FROM users",
+			"sql": "SELECT CASE WHEN users.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (COALESCE(posts_exists_0.score = $2, false))))) OR users.score = $3) THEN 11 ELSE 22 END AS label FROM users",
 			"params": [13, 61, 17],
 			"error": null
 		},

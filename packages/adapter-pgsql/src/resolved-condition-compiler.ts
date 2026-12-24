@@ -25,6 +25,7 @@ import {
 	andExpr,
 	binaryExpr,
 	booleanConstNode,
+	coalesceExpr,
 	distinctExpr,
 	funcCall,
 	integerNode,
@@ -1385,8 +1386,13 @@ function compileResolvedConditionUnchecked(
 		case 'relation': {
 			if (tree.vacuous) return booleanConstNode(true);
 			let predicate = tree.predicate && visit(tree.predicate);
+			// A row for which the condition is NULL does not satisfy it.
 			if (predicate && tree.quantifier === 'every')
-				predicate = notExpr(predicate);
+				predicate = notExpr(
+					neverNull(tree.predicate!)
+						? predicate
+						: coalesceExpr([predicate, booleanConstNode(false)]),
+				);
 			for (let i = tree.hops.length - 1; i >= 0; i--) {
 				const hop = tree.hops[i]!;
 				const link = {
@@ -1447,6 +1453,18 @@ interface RelationLink {
 	readonly relation: string;
 }
 type VisitCondition = (condition: ResolvedCondition) => Node;
+
+/**
+ * Whether a condition is always TRUE or FALSE. `NOT` is then enough, and
+ * PostgreSQL plans `NOT (EXISTS …)` as an anti join.
+ */
+const neverNull = (tree: ResolvedCondition): boolean =>
+	tree.kind === 'relation' ||
+	tree.kind === 'null' ||
+	(tree.kind === 'subquery' && tree.use === 'exists') ||
+	(tree.kind === 'not' && neverNull(tree.condition)) ||
+	((tree.kind === 'and' || tree.kind === 'or') &&
+		tree.conditions.every(neverNull));
 
 const allOf = (nodes: readonly Node[]): Node =>
 	nodes.length === 1 ? nodes[0]! : andExpr(...nodes);

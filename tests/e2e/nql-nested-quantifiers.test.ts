@@ -7,7 +7,7 @@
  * sends nothing.
  */
 
-import { createOrm, ref, schema } from '@dbsp/core';
+import { createOrm, eq, every, ref, schema } from '@dbsp/core';
 import type pg from 'pg';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
@@ -434,7 +434,7 @@ const CASES: readonly Case[] = [
 	{
 		label: 'R-T21 every inside, read',
 		nql: "departments | where some(teams, every(members, name = 'x')) | select id",
-		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND NOT (members_exists_1.name = $1))))',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND NOT (COALESCE(members_exists_1.name = $1, false)))))',
 		params: ['x'],
 		rows: [{ id: 100 }],
 		after:
@@ -908,4 +908,83 @@ update users set writer_id = 9 where id in (p | where some(author, some(author, 
 			).toBe(users);
 		},
 	);
+});
+
+describe('every() and a condition that is NULL (#1875)', () => {
+	// Team 200 has a member without a name beside 'x', team 202 has no member,
+	// team 203 has only 'x'.
+	beforeEach(async () => {
+		const pool = await getTestPool();
+		await pool.query(SETUP);
+		await pool.query(`
+			INSERT INTO ${SCHEMA}.departments VALUES (102, 'd3');
+			INSERT INTO ${SCHEMA}.teams VALUES (202, 102, 't3'), (203, 102, 't4');
+			INSERT INTO ${SCHEMA}.members VALUES (302, 200, NULL), (303, 203, 'x');
+		`);
+	});
+
+	const scoped = async () =>
+		createOrm({
+			schema: definition,
+			adapter: createPgAdapter(await getTestPool()),
+		}).withSchema(SCHEMA);
+	const run = async (program: string) =>
+		byId(
+			await (await scoped())
+				.nql([program] as unknown as TemplateStringsArray)
+				.all(),
+		).map((row) => (row as { id: number }).id);
+
+	it.each([
+		["every(members, name = 'x')", [202, 203]],
+		["every(members).name = 'x'", [202, 203]],
+		["all members.name = 'x'", [202, 203]],
+		["every(members as m, m.name = 'x')", [202, 203]],
+		["every(members, not name = 'y')", [202, 203]],
+		["every(members, name = 'x' and id > 0)", [202, 203]],
+		["every(members, name = 'x' or id = 302)", [200, 202, 203]],
+		['every(members, name is null)', [202]],
+		["not every(members, name = 'x')", [200, 201]],
+		["none(members, name = 'x')", [201, 202]],
+	])('%s', async (condition, expected) => {
+		expect(await run(`teams | where ${condition} | select id`)).toEqual(
+			expected,
+		);
+	});
+
+	it('leaves out a department whose team has a member without a name', async () => {
+		expect(
+			await run(
+				"departments | where every(teams, every(members, name = 'x')) | select id",
+			),
+		).toEqual([102]);
+	});
+
+	it('updates only the teams whose members all match', async () => {
+		expect(
+			await run(
+				"update teams set name = 'z' where every(members, name = 'x') | select id",
+			),
+		).toEqual([202, 203]);
+	});
+
+	it('the builder gives the same rows', async () => {
+		const orm = await scoped();
+		const query = orm
+			.select('teams')
+			.columns(['id'])
+			.where(
+				every(
+					/* Exercise the existing string-inverse navigation. */ Reflect.get(
+						orm.tables.teams,
+						'members',
+					),
+					(m) => eq(m.name!, 'x'),
+				),
+			);
+		expect(query.dump().sql).toBe(
+			`SELECT teams.id FROM ${SCHEMA}.teams WHERE NOT (EXISTS (SELECT 1 FROM ${SCHEMA}.members AS members_exists_0 WHERE teams.id = members_exists_0.team_id AND NOT (COALESCE(members_exists_0.name = $1, false))))`,
+		);
+		expect(byId(await query.all())).toEqual([{ id: 202 }, { id: 203 }]);
+	});
 });
