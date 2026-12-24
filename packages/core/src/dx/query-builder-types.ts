@@ -9,7 +9,7 @@
  * @since R01
  */
 
-import type { Dump, DumpMeta } from '../adapter.js';
+import type { Dump, DumpMeta, ExplainReadOptions } from '../adapter.js';
 
 /**
  * Caller-supplied subset of DumpMeta accepted by `.dump(meta?)`.
@@ -851,6 +851,25 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	 * ```
 	 */
 	dump(meta?: DumpMetaInput): Dump;
+
+	/**
+	 * Ask the database for the plan of the read `.all()` would send: same pool,
+	 * client or transaction, schema, parameters and `beforeQuery` hooks.
+	 *
+	 * The read runs only with `analyze: true`. The plan is text by default;
+	 * `format: 'json'` returns it as data, in the database's own shape.
+	 *
+	 * @throws {ExecutionError} If the adapter cannot explain a read
+	 *
+	 * @example
+	 * ```typescript
+	 * const plan = await orm.select('employees').where(eq('managerId', 3)).explain();
+	 * ```
+	 */
+	explain(
+		options?: ExplainReadOptions & { readonly format?: 'text' },
+	): Promise<string>;
+	explain(options?: ExplainReadOptions): Promise<unknown>;
 
 	/**
 	 * Check whether any matching rows exist.
