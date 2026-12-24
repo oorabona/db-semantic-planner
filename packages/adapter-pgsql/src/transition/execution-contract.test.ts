@@ -25,6 +25,7 @@ import {
 	evaluatePgExecutionContract,
 	forcePgUtf8Session,
 	pgOperationEngineFloor,
+	preparePgExecutionSession,
 	preparePgRecoveryAdmission,
 	validatePgExecutionContractDerivation,
 } from './execution-contract.js';
@@ -651,5 +652,85 @@ describe('PostgreSQL execution contract evaluator', () => {
 		expect(query.mock.calls.map(([sql]) => sql)).not.toContainEqual(
 			expect.stringContaining('has_schema_privilege'),
 		);
+	});
+
+	it('prepares the execution context for the schema of the contract', async () => {
+		const plan = {
+			steps: [
+				{
+					stepId: 'step:check',
+					operation: {
+						ref: 'check',
+						operationKind: ALTER_TABLE_ADD_CHECK_OPERATION_KIND,
+						payload: { schema: 'tenant', table: 'users' },
+					},
+				},
+			],
+		} as unknown as ProvenPlanShape;
+		const tenantContract = createPgExecutionContract(
+			plan,
+			{
+				systemIdentifier: 'system-1',
+				databaseOid: '5',
+				namespaces: [{ name: 'tenant', oid: '2201' }],
+			},
+			{ search_path: 'public', client_encoding: 'UTF8', TimeZone: 'UTC' },
+		);
+		const answers: readonly (readonly [string, Record<string, unknown>[]])[] = [
+			[
+				'pg_is_in_recovery()',
+				[
+					{
+						in_recovery: false,
+						default_transaction_read_only: 'off',
+						transaction_read_only: 'off',
+					},
+				],
+			],
+			['pg_control_system', [{ system_identifier: 'system-1' }]],
+			['has_schema_privilege', [{ holds: true }]],
+			['pg_has_role', [{ holds: true }]],
+			['SELECT d.oid::text', [{ database_oid: '5' }]],
+			[
+				"SELECT current_setting('search_path')",
+				[{ search_path: 'public', client_encoding: 'UTF8', timezone: 'UTC' }],
+			],
+			['SHOW client_encoding', [{ client_encoding: 'UTF8' }]],
+			["SET client_encoding TO 'UTF8'", []],
+			["SET standard_conforming_strings TO 'on'", []],
+			['SHOW server_version_num', [{ server_version_num: '180000' }]],
+			['current_database() AS database_id', [{ database_id: 'db' }]],
+			['current_user AS current_user', [{ current_user: 'owner' }]],
+			['current_schemas(false)', [{ search_path: ['public'] }]],
+			['SHOW search_path', [{ search_path: 'public' }]],
+			[
+				'SHOW standard_conforming_strings',
+				[{ standard_conforming_strings: 'on' }],
+			],
+			['pg_extension', []],
+			['datlocprovider', [{}]],
+		];
+		const query = vi.fn(async (sql: string, params?: readonly unknown[]) => {
+			if (sql.startsWith('SELECT n.nspname'))
+				return {
+					rows: [
+						{ name: 'public', oid: '2200' },
+						{ name: 'tenant', oid: '2201' },
+					].filter(({ name }) =>
+						(params?.[0] as string[] | undefined)?.includes(name),
+					),
+				};
+			const answer = answers.find(([part]) => sql.includes(part));
+			if (answer === undefined) throw new Error(`unexpected query ${sql}`);
+			return { rows: answer[1] };
+		});
+
+		await expect(
+			preparePgExecutionSession(
+				{ query } as unknown as TransitionSessionClient,
+				tenantContract,
+				plan,
+			),
+		).resolves.toMatchObject({ ok: true, context: { targetSchema: 'tenant' } });
 	});
 });

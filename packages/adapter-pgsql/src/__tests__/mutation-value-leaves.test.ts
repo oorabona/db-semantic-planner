@@ -11,6 +11,7 @@ import {
 	createHookManager,
 	createOrm,
 	eq,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -20,7 +21,6 @@ import {
 	op,
 	outerRef,
 	param,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -56,7 +56,6 @@ const db = schema(tables);
 const orm = createOrm({
 	schema: db,
 	adapter: createPgCompileOnlyAdapter({ model: db.model }),
-	suppressDxWarnings: true,
 });
 const P = orm.tables.posts;
 const UNNEST = { batchThreshold: 0 } as const;
@@ -147,7 +146,6 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		const o = createOrm({
 			schema: filtered,
 			adapter: createPgCompileOnlyAdapter({ model: filtered.model }),
-			suppressDxWarnings: true,
 		});
 		expect(
 			dumped(
@@ -584,7 +582,6 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		const o = createOrm({
 			schema: typed,
 			adapter: createPgCompileOnlyAdapter({ model: typed.model }),
-			suppressDxWarnings: true,
 		});
 		const row = {
 			ts: null,
@@ -935,7 +932,6 @@ describe('builder values keep their filter policy (ADR 0011 delivery 5)', () => 
 	const fo = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter({ model: filteredDb.model }),
-		suppressDxWarnings: true,
 	});
 	const correlated = (o: typeof fo) =>
 		o
@@ -1067,7 +1063,6 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 	const fromOrm = createOrm({
 		schema: fromDb,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	// The runtime contract of `.from()`, exercised without row typing.
 	const o = fromOrm as any;
@@ -1105,7 +1100,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		'(SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS score, pg_catalog.unnest(CAST($3 AS text[])) AS title) AS batch';
 	const BODY = `SELECT batch.id, batch.score, batch.title FROM ${B}`;
 	const symbolExists = () =>
-		rawExists(
+		existsSubquery(
 			new SubqueryExpression({
 				type: 'select',
 				from: 'symbols',
@@ -1214,7 +1209,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 	it('from(): reads a condition subquery under its default filter', () => {
 		const ib = o.batchValues([[1, 2]], ['id'], ['integer']);
 		const condition = () =>
-			rawExists(
+			existsSubquery(
 				new SubqueryExpression({
 					type: 'select',
 					from: 'posts',
@@ -1293,7 +1288,6 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		const snake = createOrm({
 			schema: snakeDb,
 			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
-			suppressDxWarnings: true,
 		}) as typeof o;
 		const sb = snake.batchValues(
 			[[1], [7]],
@@ -1434,7 +1428,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			.onConflict(['id'])
 			.doUpdate(
 				{ score: 9 },
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'posts',
@@ -1450,7 +1444,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			.onConflict(['id'])
 			.doUpdate(
 				{ score: 9 },
-				rawExists(o.select('posts').where(eq('score', 1))),
+				existsSubquery(o.select('posts').where(eq('score', 1))),
 			)
 			.dump();
 		expect([issued.sql, issued.params]).toEqual([
@@ -1725,7 +1719,6 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		const plain = createOrm({
 			schema: fromDb,
 			adapter: bare,
-			suppressDxWarnings: true,
 		}) as any;
 		expect(() => plain.insert('archive').from(ab).dump()).toThrow(
 			'Invalid insert: from() is not supported by this adapter; it has no compileInsertSelect',
@@ -2065,6 +2058,60 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		);
 	});
 
+	it('gives a bare batch type the public type of its column', () => {
+		const typed = schema({
+			typed: {
+				id: 'integer',
+				v: { type: 'string', dbType: 'public.vector(3)' },
+				flag: { type: 'string', dbType: 'public.bit' },
+				shape: { type: 'string', dbType: 'public.box' },
+				doc: { type: 'string', dbType: 'public.jsonb' },
+				raw: { type: 'string', dbType: 'public.bytea' },
+				other: { type: 'string', dbType: 'tenant.status' },
+			},
+		});
+		const db = createOrm({
+			schema: typed,
+			adapter: createPgCompileOnlyAdapter({ model: typed.model }),
+		});
+		const dump = (column: string, type: string, cell: unknown = 'x') =>
+			db
+				.insert('typed')
+				.from(db.batchValues([[1], [cell]], ['id', column], ['integer', type]))
+				.dump();
+		const cast = (column: string, type: string) =>
+			`INSERT INTO typed (id, ${column}) SELECT batch.id, batch.${column} FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS ${type}[])) AS ${column}) AS batch`;
+		for (const [column, type, written] of [
+			['v', 'vector', 'public.vector'],
+			['v', 'VECTOR', 'public.vector'],
+			['v', 'vector(3)', 'public.vector(3)'],
+			['flag', 'bit', 'public.bit'],
+			['shape', 'box', 'public.box'],
+			['doc', 'jsonb', 'public.jsonb'],
+		] as const)
+			expect(dump(column, type).sql, type).toBe(cast(column, written));
+		for (const [column, type, target] of [
+			['v', 'vector(4)', 'public.vector(3)'],
+			['flag', 'pg_catalog.bit', 'public.bit'],
+			['shape', 'pg_catalog.box', 'public.box'],
+			['other', 'status', 'tenant.status'],
+		] as const)
+			expect(() => dump(column, type), type).toThrow(
+				`Invalid insert: the batch column '${column}' has type ${type}, but typed.${column} is ${target}`,
+			);
+		// The cells are checked for the custom type, not its built-in homonym.
+		expect(() => dump('doc', 'jsonb', ['a'])).toThrow(
+			"the batch column 'doc' holds an array cell; unnest would flatten it, give one value per row",
+		);
+		expect(() => dump('raw', 'bytea', Buffer.from('a'))).toThrow(
+			"the batch column 'raw' holds a binary cell outside a bytea column",
+		);
+		for (const quoted of ['"status"', '"public".status'])
+			expect(() => db.batchValues([['x']], ['doc'], [quoted])).toThrow(
+				`batchValues: invalid type name '${quoted}'`,
+			);
+	});
+
 	it('sends nothing for a refused declared length, one statement for an unbounded one (#1280)', async () => {
 		const { orm: recorded, sent } = recordingOrm();
 		const write = (type: string) =>
@@ -2134,7 +2181,6 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			orm: createOrm({
 				schema: fromDb,
 				adapter,
-				suppressDxWarnings: true,
 				...(hooks && { hooks }),
 			}) as any,
 			sent,

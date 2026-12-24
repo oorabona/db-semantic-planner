@@ -402,9 +402,9 @@ try {
         // Schema mismatch
         logger.error('Table not found', { table: error.table });
         break;
-      case ErrorCode.AMBIGUOUS_RELATION:
-        // Schema needs explicit relation
-        logger.error('Ambiguous relation', { details: error.message });
+      case ErrorCode.RELATION_NOT_FOUND:
+        // The message names the relations of the table
+        logger.error('Relation not found', { details: error.message });
         break;
       case ErrorCode.EXECUTION_ERROR:
         // Database error
@@ -511,7 +511,7 @@ const users = await orm.select('users')
 
 ### Silencing Warnings
 
-A `raw()` expression emits a warning on each compile outside production (`NODE_ENV=production`). The `suppressDxWarnings` option has no effect. The `DBSP_SUPPRESS_DX_WARNINGS` variable silences none of dbsp's own warnings.
+A `raw()` expression emits a warning on each compile outside production (`NODE_ENV=production`).
 
 Replace the logger to silence or redirect every warning routed through the dbsp logger. (A few internal unsupported-feature diagnostics call `console.warn` directly and are not affected.)
 
@@ -536,7 +536,7 @@ setLogger({
 | Query count | Queries per second | Anomaly detection |
 | Error rate | Failed queries | > 1% |
 | Pool utilization | `waiting / max` | > 80% |
-| Plan warnings | Ambiguous relations | Any |
+| Plan warnings | Entries of `plan.warnings`, such as an include deeper than `maxIncludeDepth` | Any |
 
 ---
 
@@ -589,31 +589,48 @@ while (true) {
 
 ### EXPLAIN for Optimization
 
-Use EXPLAIN to analyze query performance:
+Call `.explain()` where you would call `.all()`. It returns PostgreSQL's plan for that read, as text:
 
 ```typescript
 // doctest: real-db-only — requires a live PostgreSQL connection
-// Compile the query first, then EXPLAIN via raw SQL
-const dump = await orm.select('users').where(eq('active', true)).dump();
+const activeUsers = orm.select('users').where(eq('active', true));
 
-const explainResult = await pool.query(
-  `EXPLAIN (ANALYZE, FORMAT JSON) ${dump.sql}`,
-  dump.params,
-);
+// PostgreSQL plans the read without executing it.
+const estimated: string = await activeUsers.explain();
+if (estimated === '') throw new Error('Expected a plan');
 
-// EXPLAIN (FORMAT JSON) returns one result row containing the plan tree.
-// "Actual Rows" is the count of rows the executor actually returned at the top node.
-const planTree = explainResult.rows[0]?.['QUERY PLAN']?.[0]?.Plan;
-const actualRows: number = planTree?.['Actual Rows'] ?? 0;
-const planText = JSON.stringify(planTree);
-if (planText.includes('Seq Scan') && actualRows > 10000) {
+// The measured read: `analyze: true` executes it.
+const measured: string = await activeUsers.explain({ analyze: true });
+if (!measured.includes('actual time=')) throw new Error('Expected measured times');
+```
+
+Before you compare these times with those of `.all()`: with [`preparedStatements`](#prepared-statements), PostgreSQL may execute `.all()` with a generic plan, which it reuses for any parameter values. `.explain()` always shows a plan made for the values of this read.
+
+With `format: 'json'` the plan is data, in the shape of `EXPLAIN (FORMAT JSON)`:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+const [entry] = (await orm
+  .select('users')
+  .where(eq('active', true))
+  .explain({ analyze: true, format: 'json' })) as {
+  Plan: { 'Node Type': string; 'Actual Rows': number };
+}[];
+if (entry === undefined) throw new Error('Expected a plan');
+
+if (entry.Plan['Node Type'] === 'Seq Scan' && entry.Plan['Actual Rows'] > 10000) {
+  // The plan can contain parameter values: log only what you need from it.
   logger.warn('Sequential scan on large table', {
-    sql: dump.sql,
-    actualRows,
-    suggestion: 'Consider adding an index',
+    rows: entry.Plan['Actual Rows'],
   });
 }
 ```
+
+The plan is for the statement and the parameters that `.all()` would send, in the same transaction and schema. With a pool and no transaction, each call takes a connection from the pool, as for any read. `beforeQuery` hooks run, because they can change the read. No after-query hook runs, because there are no rows.
+
+- **`analyze: true` executes the read**, with its cost, its row locks and any function it calls. If you abort its transaction while the read runs, the call fails, but by default PostgreSQL runs the read to its end and keeps the locks until then. Bound a long read with `statementTimeoutMs`: see [Aborting with a signal](/guide/transactions#aborting-with-a-signal).
+- **Reads only**: `select()` and `orm.from()` builders and their aggregates, set operations and NQL reads. An NQL program that writes is refused, with or without `analyze`.
+- **Adapters** can leave `explain` out. `.explain()` then rejects and says so.
 
 ### Performance Baselines
 

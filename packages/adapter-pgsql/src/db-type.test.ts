@@ -210,7 +210,7 @@ describe('db-type utilities', () => {
 				),
 			},
 			{
-				label: 'target public stays bare',
+				label: 'target public qualifies',
 				dbType: renderColumnDbType({
 					name: 'state',
 					type: 'string',
@@ -297,7 +297,7 @@ describe('db-type utilities', () => {
 				dbType: '"tenant_1".status',
 			},
 			{ label: 'absolute public qualifies', dbType: '"public".status' },
-			{ label: 'target public stays bare', dbType: 'status' },
+			{ label: 'target public qualifies', dbType: '"public".status' },
 			{ label: 'built-in stays verbatim', dbType: 'numeric(10,2)' },
 			{
 				label: 'array and modifier are preserved',
@@ -616,6 +616,37 @@ describe('db-type utilities', () => {
 			},
 		]);
 	});
+
+	it.each([
+		['"public".status', 'public.status', true],
+		['"public"."status"', 'public.status', true],
+		['public.status', 'PUBLIC.Status', true],
+		['"status"', 'status', true],
+		['"tenant_1"."status"(3)[]', 'tenant_1.status(3)[]', true],
+		['"public"."Status"', 'public.status', false],
+		['"Public".status', 'public.status', false],
+		['"a.b".status', 'a.b', false],
+		['"char"', 'char', false],
+		['"text"', 'text', false],
+		['"nchar"', 'nchar', false],
+		['"dec"', 'dec', false],
+		['"decimal"', 'decimal', false],
+		['"int"', 'int', false],
+		['"real"', 'real', false],
+		['"float"', 'float', false],
+		['"serial"', 'serial', false],
+		['"bigserial"', 'bigserial', false],
+		['"varchar"', 'varchar', false],
+		['"bit"', 'bit', false],
+		['"interval"', 'interval', false],
+		['"timestamp"', 'timestamp', false],
+	])(
+		'compares %s with %s as PostgreSQL reads the names',
+		(left, right, equal) => {
+			expect(dbTypesEqual(left, right)).toBe(equal);
+			expect(dbTypesEqual(right, left)).toBe(equal);
+		},
+	);
 
 	it('compares canonical aliases while preserving modifiers', () => {
 		const comparisons = [

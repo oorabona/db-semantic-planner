@@ -53,6 +53,9 @@ export type DriftType =
 	// CHECK constraints
 	| 'missing_check_in_db'
 	| 'missing_check_in_schema'
+	// UNIQUE constraints over several columns
+	| 'missing_unique_constraint'
+	| 'unique_constraint_mismatch'
 	// ENUM types
 	| 'missing_enum_in_db'
 	| 'missing_enum_in_schema'
@@ -65,6 +68,7 @@ export type DriftType =
 	| 'comment_mismatch'
 	// Extensions & Sequences
 	| 'missing_extension'
+	| 'extension_schema_mismatch'
 	| 'missing_sequence'
 	| 'sequence_mismatch'
 	// Constraints
@@ -137,6 +141,15 @@ const CHANGE_TO_DRIFT: Record<
 	// CHECK constraints
 	add_check_constraint: { type: 'missing_check_in_db', severity: 'warning' },
 	drop_check_constraint: { type: 'missing_check_in_schema', severity: 'info' },
+	// UNIQUE constraints over several columns
+	add_unique_constraint: {
+		type: 'missing_unique_constraint',
+		severity: 'error',
+	},
+	unique_constraint_mismatch: {
+		type: 'unique_constraint_mismatch',
+		severity: 'error',
+	},
 	// ENUM types
 	create_enum: { type: 'missing_enum_in_db', severity: 'error' },
 	alter_enum_add_value: { type: 'enum_value_mismatch', severity: 'warning' },
@@ -155,6 +168,10 @@ const CHANGE_TO_DRIFT: Record<
 	// Extensions & Sequences
 	create_extension: { type: 'missing_extension', severity: 'error' },
 	drop_extension: { type: 'missing_extension', severity: 'info' },
+	extension_schema_mismatch: {
+		type: 'extension_schema_mismatch',
+		severity: 'error',
+	},
 	create_sequence: { type: 'missing_sequence', severity: 'warning' },
 	alter_sequence: { type: 'sequence_mismatch', severity: 'warning' },
 	drop_sequence: { type: 'missing_sequence', severity: 'info' },
@@ -263,6 +280,9 @@ export function verifyFromDiff(
 const RAW_CATALOGUE_TEXT: ReadonlySet<DriftIssue['type']> = new Set([
 	'fk_not_enforced',
 	'fk_name_mismatch',
+	'extension_schema_mismatch',
+	'missing_unique_constraint',
+	'unique_constraint_mismatch',
 	'enum_value_mismatch',
 	'partition_mismatch',
 	'undeclared_partition',

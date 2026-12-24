@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { applyPgTransitionRun } from '@dbsp/adapter-pgsql/internal';
 import type { ModelIR } from '@dbsp/core';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { runApply } from '../../packages/cli/src/commands/apply.js';
@@ -11,19 +13,43 @@ function quoteIdent(value: string): string {
 	return `"${value.replaceAll('"', '""')}"`;
 }
 
-function enumModel(values: readonly string[]): ModelIR {
+function enumModel(values: readonly string[], name = 'moodType'): ModelIR {
 	return {
 		tables: new Map(),
 		relations: new Map(),
-		enums: new Map([
-			['moodType', { name: 'moodType', schema: schemaName, values }],
-		]),
+		enums: new Map([[name, { name, schema: schemaName, values }]]),
 		getTable: () => undefined,
 		getRelation: () => undefined,
 		getRelationsFrom: () => [],
 		getRelationsTo: () => [],
 		isAmbiguous: () => ({ ambiguous: false, options: [] }),
 	};
+}
+
+/** Plans the addition of the label `calm`. */
+function planCalm(
+	pool: Awaited<ReturnType<typeof getTestPool>>,
+	name?: string,
+) {
+	return runPlan(
+		{
+			db: 'postgres://testcontainer/not-used',
+			schemaFile: 'unused-by-e2e-fixture.ts',
+			schema: schemaName,
+		},
+		{
+			createDbConnection: async () => ({
+				pool,
+				release: () => Promise.resolve(),
+			}),
+			loadSchema: async () => ({
+				model: enumModel(['happy', 'sad', 'calm'], name),
+				definition: {},
+				tableNames: [],
+				dbCasing: 'snake_case',
+			}),
+		},
+	);
 }
 
 describe('dbsp apply: enum-add-value', () => {
@@ -69,25 +95,7 @@ describe('dbsp apply: enum-add-value', () => {
 		await pool.query(
 			`CREATE TYPE ${quoteIdent(schemaName)}.${quoteIdent('moodType')} AS ENUM ('happy', 'sad')`,
 		);
-		const planned = await runPlan(
-			{
-				db: 'postgres://testcontainer/not-used',
-				schemaFile: 'unused-by-e2e-fixture.ts',
-				schema: schemaName,
-			},
-			{
-				createDbConnection: async () => ({
-					pool,
-					release: () => Promise.resolve(),
-				}),
-				loadSchema: async () => ({
-					model: enumModel(['happy', 'sad', 'calm']),
-					definition: {},
-					tableNames: [],
-					dbCasing: 'snake_case',
-				}),
-			},
-		);
+		const planned = await planCalm(pool);
 		expect(planned.runId).toBeTruthy();
 		runId = planned.runId!;
 
@@ -150,5 +158,62 @@ describe('dbsp apply: enum-add-value', () => {
 		expect(new Date(audit.authorized_at).getTime()).toBeLessThanOrEqual(
 			new Date(audit.first_step_at).getTime(),
 		);
+	});
+
+	it('holds the lock of the run while its approval is decided', async () => {
+		const pool = await getTestPool();
+		// Its own type: the ledger keeps the identity of one that was dropped.
+		const typeName = `mood_${randomUUID().slice(0, 8)}`;
+		await pool.query(
+			`CREATE TYPE ${quoteIdent(schemaName)}.${quoteIdent(typeName)} AS ENUM ('happy', 'sad')`,
+		);
+		const planned = await planCalm(pool, typeName);
+		runId = planned.runId!;
+		const lock =
+			'SELECT run_id FROM dbsp_meta.dbsp_transition_run WHERE run_id = $1 FOR UPDATE NOWAIT';
+		const approval = {
+			policy: [{ class: 'user-blast-radius' }],
+			grants: [{ assumptionId: 'assumption', grant: 0 }],
+			digest: 'approval',
+			actor: 'operator',
+		};
+		const attempts: unknown[] = [];
+
+		const applied = await applyPgTransitionRun(
+			pool,
+			runId,
+			{
+				accepts: planned.plan!.assumptions.map(({ class: name }) => ({
+					class: name,
+				})),
+			},
+			planned.planDigest!,
+			{
+				authorize: async ({ run }) => {
+					attempts.push(
+						await pool.query(lock, [run.runId]).then(
+							() => 'locked by another session',
+							(error: { code?: string }) => error.code,
+						),
+					);
+					return {
+						runId: run.runId,
+						...approval,
+						authorizedAt: '2026-12-19T00:00:03.000Z',
+					};
+				},
+			},
+		);
+
+		expect(attempts).toEqual(['55P03']);
+		expect(applied).toMatchObject({
+			kind: 'settled',
+			result: { durableOutcome: 'completed' },
+		});
+		const stored = await pool.query(
+			'SELECT policy, grants, digest, actor FROM dbsp_meta.dbsp_transition_authorization WHERE run_id = $1',
+			[runId],
+		);
+		expect(stored.rows).toEqual([approval]);
 	});
 });

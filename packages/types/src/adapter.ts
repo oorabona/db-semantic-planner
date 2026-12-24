@@ -662,11 +662,31 @@ export interface ExecutingAdapter extends BaseAdapter {
 		readonly decodedJsonColumns?: DecodedJsonColumns;
 	}>;
 
+	/**
+	 * Return the database's plan of a compiled read, when the adapter supports
+	 * it: a string for `'text'`, data in the database's own shape for `'json'`.
+	 *
+	 * The query runs only with `analyze: true`. As with `execute()`, the caller
+	 * answers for what the query does; the builders send reads only.
+	 */
+	explain?(
+		query: CompiledQuery,
+		options?: ExplainReadOptions,
+	): Promise<unknown>;
+
 	/** Execute a query and return the first result or null. */
 	executeOne<T>(query: CompiledQuery<T>): Promise<T | null>;
 
 	/** Execute a query and return the first result or throw. */
 	executeOneOrThrow<T>(query: CompiledQuery<T>): Promise<T>;
+}
+
+/** What to ask of the database's plan. */
+export interface ExplainReadOptions {
+	/** Run the read and report what was measured. Off by default. */
+	readonly analyze?: boolean;
+	/** `'text'` (default) for reading, `'json'` for the plan as data. */
+	readonly format?: 'text' | 'json';
 }
 
 /**
@@ -862,6 +882,8 @@ export type AlterColumnOptions = {
 
 /** Index metadata returned by listIndexes(). */
 export type IndexInfo = {
+	/** What the database identifies this index by. A recreated index has another one. */
+	readonly id: string;
 	readonly name: string;
 	readonly definition: string;
 	readonly unique: boolean;
@@ -919,13 +941,21 @@ export interface TableDDLGeneratorAdapter {
 	): string;
 
 	/**
-	 * Generate SQL for DROP INDEX.
+	 * Drop one index of `schemaName`, or one index of `table` in that schema.
+	 *
+	 * A string designates the live index of that exact name or the index that the
+	 * model declares under it. An entry that `listIndexes()` returned designates
+	 * the index of that `id` only, and is refused when that live index is on another
+	 * table or in another schema. The adapter reads the live indexes first and
+	 * refuses, before it removes anything, when the target designates two indexes,
+	 * or none and `ifExists` is not set.
 	 */
-	generateDropIndex?(
-		name: string,
+	dropIndex?(
+		target: string | IndexInfo,
 		schemaName: string,
 		options?: DropIndexOptions,
-	): string;
+		table?: string,
+	): Promise<void>;
 
 	/**
 	 * List all indexes on a table, with optional name pattern filter.
@@ -937,7 +967,8 @@ export interface TableDDLGeneratorAdapter {
 	): Promise<IndexInfo[]>;
 
 	/**
-	 * Check whether an index with the given name exists on a table.
+	 * Check whether the table has an index that the name designates, with the
+	 * same matching as `dropIndex()`.
 	 */
 	indexExists?(name: string, table: string, schema?: string): Promise<boolean>;
 

@@ -19,11 +19,7 @@ import {
 	renderCheckConstraintClause,
 	stripNotValidSuffix,
 } from './check-expression.js';
-import {
-	columnDbTypeSchemaIdentity,
-	dbTypesEqual,
-	stripDbTypeSchema,
-} from './db-type.js';
+import { columnDbTypesDiffer } from './db-type.js';
 import { generateColumnDef } from './ddl/ddl-generator.js';
 import { generateEnumTypesPhase } from './ddl/phases/enum-types.js';
 import { generateSequencesPhase } from './ddl/phases/sequences.js';
@@ -2245,20 +2241,13 @@ function scratchColumnTypeChanged(
 	desired: TableIR['columns'][number],
 	database: TableIR['columns'][number],
 ): boolean {
-	const desiredIdentity = columnDbTypeSchemaIdentity(desired);
-	const databaseIdentity = columnDbTypeSchemaIdentity(database);
 	if (
 		desired.originalDbType !== undefined &&
 		database.originalDbType !== undefined
 	) {
-		return (
-			!dbTypesEqual(
-				stripDbTypeSchema(desired.originalDbType),
-				stripDbTypeSchema(database.originalDbType),
-			) ||
-			(desiredIdentity !== undefined &&
-				databaseIdentity !== undefined &&
-				desiredIdentity !== databaseIdentity)
+		return columnDbTypesDiffer(
+			{ ...desired, originalDbType: desired.originalDbType },
+			{ ...database, originalDbType: database.originalDbType },
 		);
 	}
 	return !scratchTypesEquivalent(desired.type, database.type);
@@ -2479,7 +2468,7 @@ function reportConstraintCanonicalizationFailure(
 	if (onWarning) {
 		onWarning(warning);
 	} else {
-		emitWarning(`Warning: ${message}`, 'runtime');
+		emitWarning(`Warning: ${message}`);
 	}
 }
 
@@ -2507,7 +2496,7 @@ function reportColumnDefaultCanonicalizationFailure(
 	if (options?.onWarning) {
 		options.onWarning(warning);
 	} else {
-		emitWarning(`Warning: ${message}`, 'runtime');
+		emitWarning(`Warning: ${message}`);
 	}
 }
 
@@ -2543,7 +2532,7 @@ function reportUnavailableColumnDefault(
 	if (options?.onWarning) {
 		options.onWarning(warning);
 	} else {
-		emitWarning(`Warning: ${message}`, 'runtime');
+		emitWarning(`Warning: ${message}`);
 	}
 }
 
@@ -2577,7 +2566,7 @@ function reportIndexPredicateCanonicalizationFailure(
 	if (options?.onWarning) {
 		options.onWarning(warning);
 	} else {
-		emitWarning(`Warning: ${message}`, 'runtime');
+		emitWarning(`Warning: ${message}`);
 	}
 }
 

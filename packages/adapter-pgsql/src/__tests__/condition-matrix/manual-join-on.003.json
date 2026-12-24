@@ -18,7 +18,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "leaf",
 			"sql": null,
 			"params": null,
@@ -26,7 +26,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "and",
 			"sql": null,
 			"params": null,
@@ -34,7 +34,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "or",
 			"sql": null,
 			"params": null,
@@ -42,7 +42,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "not",
 			"sql": null,
 			"params": null,
@@ -50,7 +50,7 @@
 		},
 		{
 			"position": "manual-join-on",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "two-level",
 			"sql": null,
 			"params": null,

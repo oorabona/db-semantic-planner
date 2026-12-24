@@ -303,6 +303,18 @@ export function declarationSetFromModel(
 				),
 			);
 		}
+		for (const [index, item] of (table.uniqueConstraints ?? []).entries()) {
+			declarations.push(
+				declaration(
+					context,
+					'constraint',
+					item.name,
+					{ kind: 'unique', ...item },
+					`${tablePath}.uniqueConstraints[${index}]`,
+					parent,
+				),
+			);
+		}
 	}
 	for (const [name, item] of [...(model.enums ?? new Map())].sort(([a], [b]) =>
 		a < b ? -1 : a > b ? 1 : 0,
@@ -331,13 +343,16 @@ export function declarationSetFromModel(
 			),
 		);
 	}
-	for (const name of [...(model.extensions ?? [])].sort()) {
+	const extensions = [...(model.extensions ?? [])].sort((left, right) =>
+		left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+	);
+	for (const { name, schema } of extensions) {
 		declarations.push(
 			declaration(
 				context,
 				'extension',
 				name,
-				{ name },
+				{ name, schema },
 				`schema.extensions[${JSON.stringify(name)}]`,
 			),
 		);

@@ -13,6 +13,7 @@ import type {
 	ResourceSelector,
 	StepJournal,
 	TransactionalCompletionRecord,
+	TransitionRunMetadata,
 	TransitionSessionClient,
 } from '@dbsp/types';
 import type {
@@ -837,9 +838,13 @@ export function createManualSqlOperationRuntime() {
 			_operation: PhysicalOperation,
 			proofContext: ObservationContext,
 		) {
+			if (!proofContext.targetSchema)
+				throw new Error(
+					'ManualSql execution requires a proof context with a target schema; read the context for the schema the SQL targets',
+				);
 			return readPgObservationContextFromClient(
 				client.opaqueClient,
-				proofContext.targetSchema ?? proofContext.searchPath?.[0] ?? 'public',
+				proofContext.targetSchema,
 			);
 		},
 		async observeOperation(
@@ -874,8 +879,14 @@ export function createManualSqlOperationRuntime() {
 			client: TransitionExecutionClient,
 			operation: PhysicalOperation,
 			record: TransactionalCompletionRecord,
+			run?: TransitionRunMetadata,
 		) {
-			await appendCompletionJournal(clientQuery(client), operation, record);
+			await appendCompletionJournal(
+				clientQuery(client),
+				operation,
+				record,
+				run,
+			);
 		},
 		async commit(client: TransitionExecutionClient) {
 			await clientQuery(client).query('COMMIT');

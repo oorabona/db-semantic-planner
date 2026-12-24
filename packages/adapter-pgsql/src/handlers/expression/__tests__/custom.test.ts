@@ -41,7 +41,7 @@ const db = schema({
 	},
 });
 const adapter = createPgCompileOnlyAdapter({ model: db.model });
-const orm = createOrm({ schema: db, adapter, suppressDxWarnings: true });
+const orm = createOrm({ schema: db, adapter });
 
 type Expr = ReturnType<typeof exprRef>;
 

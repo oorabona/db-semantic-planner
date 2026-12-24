@@ -691,6 +691,16 @@ describe('managed ledger storage', () => {
 		);
 	});
 
+	it.each([
+		['an error', new Error('Connection terminated')],
+		['no reason', undefined],
+	])('reports a query rejected with %s as unverifiable', async (_, reason) => {
+		const query = vi.fn(async () => Promise.reject(reason));
+		await expect(
+			classifyPgLedgerPhysicalShape({ query }, target),
+		).resolves.toEqual({ kind: 'unverifiable', cause: 'unknown' });
+	});
+
 	it('generates a deterministic specification manifest', () => {
 		expect(JSON.stringify(generatePgLedgerExpectedManifest())).toBe(
 			JSON.stringify(generatePgLedgerExpectedManifest()),

@@ -158,13 +158,7 @@ describe('createOrmInstance.from() with TableRef missing TABLE_META', () => {
 describe('createOrmInstance.withSchema without adapter', () => {
 	it('should not throw when called without adapter', () => {
 		// Call createOrmInstance directly since createOrm requires adapter
-		const orm = createOrmInstance(
-			testSchema.model,
-			false,
-			{},
-			undefined,
-			undefined,
-		);
+		const orm = createOrmInstance(testSchema.model, {}, undefined, undefined);
 		const scoped = orm.withSchema('my_schema');
 		expect(scoped).toBeDefined();
 	});
@@ -177,13 +171,7 @@ describe('createOrmInstance.withSchema without adapter', () => {
 describe('createOrmInstance.selectExpression without adapter', () => {
 	it('should throw when called without adapter', () => {
 		// Call createOrmInstance directly since createOrm requires adapter
-		const orm = createOrmInstance(
-			testSchema.model,
-			false,
-			{},
-			undefined,
-			undefined,
-		);
+		const orm = createOrmInstance(testSchema.model, {}, undefined, undefined);
 		const expr = exprRef('id');
 		expect(() =>
 			(
@@ -471,6 +459,17 @@ describe('QueryBuilderImpl.buildPkCondition', () => {
 		await expect(
 			orm.select('users').byId({} as Record<string, unknown>),
 		).rejects.toThrow('empty');
+	});
+
+	it('byId with a column outside the primary key → refuses before executing', async () => {
+		const execute = (
+			adapter as unknown as { execute: ReturnType<typeof vi.fn> }
+		).execute;
+		execute.mockClear();
+		await expect(
+			orm.select('users').byId({ id: 1, name: 'Alice' }),
+		).rejects.toThrow('Unknown primary key column: name');
+		expect(execute).not.toHaveBeenCalled();
 	});
 
 	it('byId with multi-field composite → builds AND condition without throwing', async () => {
@@ -1083,7 +1082,6 @@ describe('buildIndexAPI.list() requires an adapter listIndexes()', () => {
 		// createOrmInstance accepts undefined adapter (unlike createOrm which requires it)
 		const orm = createOrmInstance(
 			testSchema.model,
-			false,
 			{},
 			undefined,
 			undefined,

@@ -17,6 +17,7 @@ import type {
 	RefOptions,
 	SchemaConstraints,
 	SchemaDefinition,
+	SchemaTableOptions,
 } from './schema.js';
 import {
 	isRef,
@@ -2180,9 +2181,10 @@ describe('ModelIR integration', () => {
 		});
 		expect(deep.model.getTable('level13')?.columns[0]?.type).toBe('bigint');
 		type DeepRead = typeof deep.tables.level13.key._type;
+		expectTypeOf<DeepRead>().toEqualTypeOf<unknown>();
 		expectTypeOf<
-			bigint extends DeepRead ? true : false
-		>().toEqualTypeOf<true>();
+			typeof deep.tables.level12.key._type
+		>().toEqualTypeOf<bigint>();
 	});
 });
 
@@ -2766,12 +2768,11 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 				users: { id: 'integer', name: 'string' },
 				posts: {
 					id: 'integer',
-					authorId: ref('users'),
+					authorId: ref('users', { inverse: 'posts' }),
 				},
 			});
 
 			// Act - hasMany inverse relation (users -> posts)
-			// posts table has authorId ref to users, so users has inverse 'posts' relation
 			const postsRelation =
 				/* A derived relation is reachable at runtime. */ Reflect.get(
 					s.tables.users,
@@ -3293,6 +3294,144 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 		});
 	});
 
+	describe('UNIQUE constraints over several columns', () => {
+		const columns = {
+			id: { type: 'integer', primaryKey: true },
+			area: 'integer',
+			code: 'integer',
+			badge: 'integer',
+		} as const;
+		const declare = (
+			...uniqueConstraints: NonNullable<SchemaTableOptions['uniqueConstraints']>
+		) =>
+			schema(
+				{ employees: columns },
+				{ employees: { uniqueConstraints } },
+			).model.getTable('employees')?.uniqueConstraints;
+
+		it('keeps the name, the column order and the options that are set', () => {
+			expect(
+				declare(
+					{ name: 'My "pair', columns: ['code', 'area'] },
+					{
+						name: 'full',
+						columns: ['area', 'code'],
+						include: ['badge', 'id'],
+						nullsNotDistinct: true,
+						deferrable: true,
+						initiallyDeferred: true,
+					},
+				),
+			).toEqual([
+				{ name: 'My "pair', columns: ['code', 'area'] },
+				{
+					name: 'full',
+					columns: ['area', 'code'],
+					include: ['badge', 'id'],
+					nullsNotDistinct: true,
+					deferrable: true,
+					initiallyDeferred: true,
+				},
+			]);
+		});
+
+		it('writes a false or empty option as absent, and no field without a constraint', () => {
+			expect(
+				declare({
+					name: 'pair',
+					columns: ['area', 'code'],
+					include: [],
+					nullsNotDistinct: false,
+					deferrable: false,
+					initiallyDeferred: false,
+				}),
+			).toStrictEqual([{ name: 'pair', columns: ['area', 'code'] }]);
+			expect(
+				'uniqueConstraints' in
+					(schema(
+						{ employees: columns },
+						{ employees: { uniqueConstraints: [] } },
+					).model.getTable('employees') ?? {}),
+			).toBe(false);
+		});
+
+		it('reads initiallyDeferred alone as deferrable', () => {
+			expect(
+				declare({
+					name: 'pair',
+					columns: ['area', 'code'],
+					initiallyDeferred: true,
+				}),
+			).toStrictEqual([
+				{
+					name: 'pair',
+					columns: ['area', 'code'],
+					deferrable: true,
+					initiallyDeferred: true,
+				},
+			]);
+		});
+
+		it.each<
+			[string, NonNullable<SchemaTableOptions['uniqueConstraints']>, string]
+		>([
+			[
+				'a single column',
+				[{ name: 'pair', columns: ['area'] }],
+				`UNIQUE constraint "pair" on "employees" needs at least two columns; for one column, use the column option 'unique: true'`,
+			],
+			[
+				'an unknown key column',
+				[{ name: 'pair', columns: ['area', 'nope'] }],
+				`UNIQUE constraint "pair" on "employees" names unknown column "nope" in 'columns'`,
+			],
+			[
+				'an unknown included column',
+				[{ name: 'pair', columns: ['area', 'code'], include: ['nope'] }],
+				`UNIQUE constraint "pair" on "employees" names unknown column "nope" in 'include'`,
+			],
+			[
+				'a repeated column',
+				[{ name: 'pair', columns: ['area', 'code', 'area'] }],
+				`UNIQUE constraint "pair" on "employees" repeats column "area" in 'columns'`,
+			],
+			[
+				'a repeated name',
+				[
+					{ name: 'pair', columns: ['area', 'code'] },
+					{ name: 'pair', columns: ['code', 'badge'] },
+				],
+				`UNIQUE constraint "pair" on "employees" is declared twice`,
+			],
+			[
+				'an empty name',
+				[{ name: '', columns: ['area', 'code'] }],
+				`UNIQUE constraint "" on "employees" needs a name`,
+			],
+			[
+				'initiallyDeferred beside deferrable: false',
+				[
+					{
+						name: 'pair',
+						columns: ['area', 'code'],
+						deferrable: false,
+						initiallyDeferred: true,
+					},
+				],
+				`UNIQUE constraint "pair" on "employees" cannot combine 'initiallyDeferred: true' with 'deferrable: false'`,
+			],
+		])('refuses %s', (_case, constraints, message) => {
+			let error: unknown;
+			try {
+				declare(...constraints);
+			} catch (caught) {
+				error = caught;
+			}
+			expect(error).toBeInstanceOf(SchemaValidationError);
+			expect((error as Error).message).toBe(message);
+		});
+	});
+
 	describe('dbType escape hatch', () => {
 		it('propagates dbType to originalDbType in ColumnIR', () => {
 			const db = schema({
@@ -3376,5 +3515,110 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 				.columns.find((c) => c.name === 'value')!;
 			expect(col.originalDbType).toBe('numeric(10,2)');
 		});
+	});
+});
+
+describe('declared extensions', () => {
+	const euro = '€'.repeat(21); // 63 bytes in 21 characters
+	const invalid: readonly (readonly [string, readonly unknown[], RegExp])[] = [
+		[
+			'a bare name',
+			['hstore'],
+			/^Extension "hstore" needs a schema: a non-empty string without a NUL character\. .*\{ name: "hstore", schema: 'public' \}$/,
+		],
+		[
+			'a missing entry',
+			[null],
+			/^Extension without a name needs a non-empty name\. /,
+		],
+		[
+			'an empty name',
+			[{ name: '', schema: 'public' }],
+			/^Extension "" needs a non-empty name\. /,
+		],
+		['an empty schema', [{ name: 'hstore', schema: '' }], /needs a schema/],
+		[
+			'a schema that is not a string',
+			[{ name: 'hstore', schema: 7 }],
+			/needs a schema/,
+		],
+		[
+			'a schema holding NUL',
+			[{ name: 'hstore', schema: 'a\0b' }],
+			/needs a schema/,
+		],
+		[
+			'one name in two schemas',
+			[
+				{ name: 'hstore', schema: 'managed' },
+				{ name: 'hstore', schema: 'tenant' },
+			],
+			/is declared in two schemas, "managed" and "tenant"\. /,
+		],
+		[
+			'a schema of 64 bytes',
+			[{ name: 'hstore', schema: 'a'.repeat(64) }],
+			/longer than 63 bytes/,
+		],
+		[
+			'a schema of 64 bytes in 22 characters',
+			[{ name: 'hstore', schema: `${euro}a` }],
+			/longer than 63 bytes/,
+		],
+	];
+
+	const withExtensions = (extensions: readonly unknown[]) =>
+		schema({}, undefined, undefined, { extensions: extensions as never });
+
+	it.each(invalid)(
+		'refuses %s and shows the form to write',
+		(_, extensions, message) => {
+			expect(() => withExtensions(extensions)).toThrow(SchemaValidationError);
+			expect(() => withExtensions(extensions)).toThrow(message);
+			expect(() => withExtensions(extensions)).toThrow(
+				/\. Declare it with the schema it is installed in: \{ name: "hstore", schema: 'public' \}$/,
+			);
+		},
+	);
+
+	it('accepts a schema of 63 bytes and keeps it as written', () => {
+		expect(
+			withExtensions([
+				{ name: 'hstore', schema: 'a'.repeat(63) },
+				{ name: 'cube', schema: euro },
+				{ name: 'vector', schema: 'Shared "Ext"' },
+			]).model.extensions,
+		).toEqual([
+			{ name: 'hstore', schema: 'a'.repeat(63) },
+			{ name: 'cube', schema: euro },
+			{ name: 'vector', schema: 'Shared "Ext"' },
+		]);
+	});
+
+	it('keeps one frozen copy per extension and leaves the input to its caller', () => {
+		const declared = { name: 'hstore', schema: 'managed' };
+		const extras = {
+			extensions: [declared, { name: 'hstore', schema: 'managed' }],
+		};
+		const list = extras.extensions;
+		const db = schema({}, undefined, undefined, extras);
+		expect(extras.extensions).toBe(list);
+		expect(list).toEqual([
+			{ name: 'hstore', schema: 'managed' },
+			{ name: 'hstore', schema: 'managed' },
+		]);
+		declared.schema = 'tenant';
+		extras.extensions.push({ name: 'cube', schema: 'public' });
+
+		expect(db.model.extensions).toEqual([
+			{ name: 'hstore', schema: 'managed' },
+		]);
+		expect(Object.isFrozen(db.model.extensions)).toBe(true);
+		expect(Object.isFrozen(db.model.extensions?.[0])).toBe(true);
+		expect(db.extras).toBe(extras);
+	});
+
+	it('gives a model without the list for an empty declaration', () => {
+		expect(withExtensions([]).model.extensions).toBeUndefined();
 	});
 });

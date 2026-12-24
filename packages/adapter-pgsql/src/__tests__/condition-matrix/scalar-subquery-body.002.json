@@ -426,7 +426,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "leaf",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1))",
 			"params": [53],
@@ -434,7 +434,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "and",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1) AND posts_subq_0.score = $2)",
 			"params": [53, 13],
@@ -442,7 +442,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "or",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1) OR posts_subq_0.score = $2)",
 			"params": [53, 13],
@@ -450,7 +450,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "not",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)))",
 			"params": [53],
@@ -458,7 +458,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists",
+			"kind": "existsSubquery",
 			"shape": "two-level",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE posts_subq_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2)) OR posts_subq_0.score = $3))",
 			"params": [13, 53, 17],
@@ -466,7 +466,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "leaf",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $1 ESCAPE $2))",
 			"params": ["c!_%", "!"],
@@ -474,7 +474,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "and",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $1 ESCAPE $2) AND posts_subq_0.score = $3)",
 			"params": ["c!_%", "!", 13],
@@ -482,7 +482,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "or",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $1 ESCAPE $2) OR posts_subq_0.score = $3)",
 			"params": ["c!_%", "!", 13],
@@ -490,7 +490,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "not",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $1 ESCAPE $2)))",
 			"params": ["c!_%", "!"],
@@ -498,7 +498,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-like-escape",
+			"kind": "existsSubquery-like-escape",
 			"shape": "two-level",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE posts_subq_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $2 ESCAPE $3)) OR posts_subq_0.score = $4))",
 			"params": [13, "c!_%", "!", 17],
@@ -506,7 +506,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "leaf",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($1, $2, '[)')))",
 			"params": ["2026-01-01", "2026-02-01"],
@@ -514,7 +514,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "and",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($1, $2, '[)')) AND posts_subq_0.score = $3)",
 			"params": ["2026-01-01", "2026-02-01", 13],
@@ -522,7 +522,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "or",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($1, $2, '[)')) OR posts_subq_0.score = $3)",
 			"params": ["2026-01-01", "2026-02-01", 13],
@@ -530,7 +530,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "not",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($1, $2, '[)'))))",
 			"params": ["2026-01-01", "2026-02-01"],
@@ -538,7 +538,7 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-range",
+			"kind": "existsSubquery-range",
 			"shape": "two-level",
 			"sql": "SELECT users.* FROM users WHERE users.score = (SELECT posts_subq_0.score FROM posts AS posts_subq_0 WHERE posts_subq_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($2, $3, '[)'))) OR posts_subq_0.score = $4))",
 			"params": [13, "2026-01-01", "2026-02-01", 17],
@@ -586,43 +586,43 @@
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "leaf",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an EXISTS subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "and",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an EXISTS subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "or",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an EXISTS subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "not",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an EXISTS subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "scalar-subquery-body",
-			"kind": "rawExists-order-limit",
+			"kind": "existsSubquery-order-limit",
 			"shape": "two-level",
 			"sql": null,
 			"params": null,
-			"error": "LIMIT in a rawExists subquery body is not supported yet (#1087)."
+			"error": "LIMIT in an EXISTS subquery body is not supported yet (#1087)."
 		},
 		{
 			"position": "scalar-subquery-body",

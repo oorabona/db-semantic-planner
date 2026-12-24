@@ -3,7 +3,7 @@
  *
  * `generateDDL` / `generateMigrationSQL` / `generateDownSQL` throw iff the SQL
  * they are about to return would be internally schema-inconsistent: custom
- * types or managed enums would be qualified with a non-default schema while
+ * types or managed enums would be qualified with their schema, `public` included, while
  * table SQL stays unqualified. Omitting `schemaName` has always meant "target
  * the session's current_schema"; the guard only closes the case where generated
  * type SQL points somewhere else.
@@ -81,19 +81,14 @@ export const MIGRATION_SCHEMA_SCOPE_SUBJECT: SchemaScopeSubject = {
 	artifact: 'migration',
 };
 
-/** Default-visible namespaces — objects there need no qualification. */
+/** `pg_catalog` is always searched, so its objects say nothing about the target. */
 function isScopedSchema(schema: unknown): schema is string {
-	return (
-		typeof schema === 'string' &&
-		schema !== '' &&
-		schema !== 'public' &&
-		schema !== 'pg_catalog'
-	);
+	return typeof schema === 'string' && schema !== '' && schema !== 'pg_catalog';
 }
 
 /**
  * A column proves the model is schema-scoped ONLY when its type is TARGET-scoped
- * (it moves with the model) AND lives in a non-default schema. `absolute` types
+ * (it moves with the model) AND lives outside `pg_catalog`. `absolute` types
  * are external dependencies — they say nothing about where the model's own
  * objects belong.
  */

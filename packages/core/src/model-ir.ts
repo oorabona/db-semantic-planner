@@ -16,6 +16,7 @@ export type {
 	ColumnJsReadType,
 	ColumnType,
 	EnumIR,
+	ExtensionIR,
 	ForeignKeyIR,
 	IncludeStrategy,
 	IndexIR,
@@ -33,6 +34,7 @@ export type {
 	TableIR,
 	TableReaddressAddress,
 	TableReaddressDeclaration,
+	UniqueConstraintIR,
 } from '@dbsp/types';
 export type { PartitionIR, RequiredEnumLabelIR } from '@dbsp/types/internal';
 

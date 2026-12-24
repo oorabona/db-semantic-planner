@@ -8,6 +8,7 @@ import {
 	eq,
 	every,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -21,7 +22,6 @@ import {
 	planRecursive,
 	type QueryIntent,
 	type RecursiveIntent,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -421,7 +421,7 @@ p | select *, author.*`.all();
 		expect(
 			await value(
 				flag(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'posts',
@@ -437,7 +437,7 @@ p | select *, author.*`.all();
 			await value(
 				fn('count', star())
 					.filter(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({ type: 'select', from: 'posts' }),
 						),
 					)
@@ -790,17 +790,17 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 				exists('group', { include: { owner: { join: 'inner' } } }),
 		},
 		{
-			name: 'C1 target-table synonym',
+			name: 'C1 exists() on a relation',
 			model: scoped,
 			bodyTable: 'entries',
-			condition: () => exists('users'),
+			condition: () => exists('owner'),
 		},
 		{
 			name: 'S1 some() over an enclosing range',
 			model: postsFiltered,
 			bodyTable: 'users',
 			condition: (o) =>
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'categories',
@@ -1007,7 +1007,7 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 							.select('users')
 							.columns(['id'])
 							.where(
-								rawExists(
+								existsSubquery(
 									new SubqueryExpression({
 										type: 'select',
 										from: 'posts',
@@ -1028,7 +1028,7 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 							step: o.select('users').columns(['id']).where(lt('id', 0)),
 						})
 						.where(
-							rawExists(
+							existsSubquery(
 								new SubqueryExpression({
 									type: 'select',
 									from: 'posts',

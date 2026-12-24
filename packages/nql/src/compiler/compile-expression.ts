@@ -763,6 +763,7 @@ function compileRelationFilter(
 				ctx.validator.resolveRelationPathTarget(
 					ctx.currentFromTable,
 					relFilter.relation,
+					`${relFilter.mode}('${relFilter.relation.join('.')}')`,
 				);
 		}
 	}

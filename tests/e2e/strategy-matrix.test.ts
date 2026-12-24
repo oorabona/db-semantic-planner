@@ -171,8 +171,8 @@ describe('E2E-004: Strategy Matrix', () => {
 				const dump = query.dump();
 
 				// Then: planner decides strategy: 'json_agg'
-				// ARCH-005: inverse relation from authorId: ref('authors') → 'author_posts'
-				const decision = getIncludeStrategyDecision(dump.plan!, 'author_posts');
+				// ARCH-005: inverse relation from authorId: ref('authors', { inverse: 'posts' })
+				const decision = getIncludeStrategyDecision(dump.plan!, 'posts');
 				expect(decision).toBeDefined();
 				expect(decision?.choice).toBe('json_agg');
 
@@ -253,11 +253,8 @@ describe('E2E-004: Strategy Matrix', () => {
 				const dump = query.dump();
 
 				// Then: strategy is json_agg
-				// ARCH-005: inverse relation from postId: ref('posts') → 'post_comments'
-				const decision = getIncludeStrategyDecision(
-					dump.plan!,
-					'post_comments',
-				);
+				// ARCH-005: inverse relation from postId: ref('posts', { inverse: 'comments' })
+				const decision = getIncludeStrategyDecision(dump.plan!, 'comments');
 				expect(decision).toBeDefined();
 				expect(decision?.choice).toBe('json_agg');
 			});
@@ -322,8 +319,8 @@ describe('E2E-004: Strategy Matrix', () => {
 				const dump = query.dump();
 
 				// Uses lateral instead of the automatic json_agg due to planner option.
-				// ARCH-005: inverse relation name is 'author_posts'
-				const decision = getIncludeStrategyDecision(dump.plan!, 'author_posts');
+				// ARCH-005: inverse relation name is 'posts'
+				const decision = getIncludeStrategyDecision(dump.plan!, 'posts');
 				expect(decision).toBeDefined();
 				expect(decision?.choice).toBe('lateral');
 			});

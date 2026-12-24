@@ -61,6 +61,7 @@ import {
 	type IndexRenderSpec,
 	renderCreateIndex,
 } from './index-render.js';
+import { renderCreateExtension } from './phases/extensions.js';
 import {
 	formatSqlDefault,
 	qualifyEnumType,
@@ -92,6 +93,12 @@ import {
 	MIGRATION_SCHEMA_SCOPE_SUBJECT,
 } from './schema-scope.js';
 import { mapColumnType, mapOnDeleteAction } from './type-mapping.js';
+import {
+	addUniqueConstraintSQL,
+	dropUniqueConstraintSQL,
+	uniqueConstraintForChange,
+	uniqueConstraintIndexSpec,
+} from './unique-constraint.js';
 
 // ── Helpers ─────────────────────────────────────────────────────
 
@@ -399,7 +406,10 @@ function isChangeSupported(
 			return isValidateConstraintSupported(change, caps);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'unique_constraint_mismatch':
 			return true;
+		case 'extension_schema_mismatch':
+			return caps.supportsDDLExtensions === true;
 		case 'add_comment':
 		case 'drop_comment':
 			return caps.supportsDDLComments === true;
@@ -694,6 +704,10 @@ function claimedRelationNames(
 				? [requiredPhysicalIndexName(index, change.table, schemaName)]
 				: [];
 		}
+		case 'add_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return constraint ? [constraint.name] : [];
+		}
 		case 'add_primary_key':
 			return [
 				(change.meta?.name as string | undefined) ??
@@ -786,7 +800,17 @@ export function generateMigrationSQL(
 			? (buildCreateIndexSpec(change, schemaName) ?? [])
 			: [],
 	);
-	assertCreateIndexesSupported(createIndexSpecs, indexContext);
+	const uniqueConstraintSpecs = changes.flatMap((change) => {
+		const constraint =
+			change.kind === 'add_unique_constraint'
+				? uniqueConstraintForChange(change)
+				: undefined;
+		return constraint ? [uniqueConstraintIndexSpec(constraint)] : [];
+	});
+	assertCreateIndexesSupported(
+		[...createIndexSpecs, ...uniqueConstraintSpecs],
+		indexContext,
+	);
 	const paired = options?.managedStep
 		? new Map<SchemaChange, SchemaChange[]>()
 		: indexReplacementPairs(changes);
@@ -894,6 +918,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 			return 9;
 		case 'alter_column_unique':
 		case 'add_primary_key':
+		case 'add_unique_constraint':
 			return 10;
 		case 'create_index':
 			return 11;
@@ -917,6 +942,8 @@ export function getPhase(kind: SchemaChange['kind']): number {
 		case 'partition_change':
 		case 'undeclared_partition':
 		case 'enum_value_removal':
+		case 'extension_schema_mismatch':
+		case 'unique_constraint_mismatch':
 			return 17;
 		case 'enable_rls':
 		case 'disable_rls':
@@ -996,14 +1023,15 @@ function groupByPhase(changes: readonly SchemaChange[]): SchemaChange[][] {
 		enumTransitions(changes).length === 0
 	) {
 		const creations = getPhase('create_extension');
-		// A changed sequence can belong to a removed extension.
+		// A changed sequence can belong to a removed extension: it changes before the
+		// removal, and DOWN restores it after the extension.
 		[
 			phases[creations],
 			phases[COLUMN_CHANGE_PHASE],
 			phases[UNUSED_OBJECT_PHASE],
 		] = [
-			[...phases[COLUMN_CHANGE_PHASE]!, ...phases[UNUSED_OBJECT_PHASE]!],
-			[],
+			phases[COLUMN_CHANGE_PHASE]!,
+			phases[UNUSED_OBJECT_PHASE]!,
 			phases[creations]!,
 		];
 	}
@@ -1647,10 +1675,16 @@ function changeToUpSQL(
 			return upDropIndex(change, schemaName, indexContext);
 		case 'add_check_constraint':
 			return upAddCheckConstraint(change, schemaName);
+		case 'add_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return constraint && addUniqueConstraintSQL(constraint, schemaName);
+		}
 		case 'validate_constraint':
 			return upValidateConstraint(change, schemaName);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'extension_schema_mismatch':
+		case 'unique_constraint_mismatch':
 			// Diagnostic only: the repair is the operator's, no SQL is rendered.
 			return undefined;
 		case 'drop_check_constraint': {
@@ -1688,7 +1722,7 @@ function changeToUpSQL(
 		case 'create_extension': {
 			const ext = change.meta?.extension as string;
 			if (ext == null) return undefined;
-			return `CREATE EXTENSION IF NOT EXISTS ${quoteExtensionName(ext)};`;
+			return renderCreateExtension(ext, change.meta?.schema);
 		}
 		case 'drop_extension': {
 			const ext = change.meta?.extension as string;
@@ -2036,6 +2070,14 @@ function changeToDownSQL(
 			};
 		}
 
+		case 'add_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return {
+				sql: constraint && dropUniqueConstraintSQL(constraint, schemaName),
+				destructive: true,
+			};
+		}
+
 		case 'drop_check_constraint': {
 			const check = change.meta?.check as CheckConstraintIR | undefined;
 			if (!check) return { sql: undefined, destructive: true };
@@ -2249,7 +2291,7 @@ function changeToDownSQL(
 			const ext = change.meta?.extension as string;
 			if (ext == null) return { sql: undefined, destructive: true };
 			return {
-				sql: `CREATE EXTENSION IF NOT EXISTS ${quoteExtensionName(ext)};`,
+				sql: renderCreateExtension(ext, change.meta?.schema),
 				// Allowlisted: re-creates the dropped extension from metadata.
 				destructive: false,
 			};
@@ -2303,6 +2345,8 @@ function changeToDownSQL(
 
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'extension_schema_mismatch':
+		case 'unique_constraint_mismatch':
 			return { sql: undefined, destructive: false };
 		case 'validate_constraint':
 			// DOWN: VALIDATE CONSTRAINT cannot be reversed in PostgreSQL

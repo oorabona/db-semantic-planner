@@ -226,7 +226,7 @@ describe('owned CHECK rendering', () => {
 function makeModel(
 	tables: readonly TableIR[],
 	enums?: readonly EnumIR[],
-	extensions?: readonly string[],
+	extensions?: ModelIR['extensions'],
 	sequences?: readonly SequenceIR[],
 ): ModelIR {
 	return new ModelIRImpl(
@@ -1726,6 +1726,38 @@ describe('canonicalizeCheckConstraints', () => {
 		]);
 	});
 
+	it('sends a CHECK fallback warning to the core logger without a callback', async () => {
+		const client = new FakePgClient();
+		client.failOnSql = /^CREATE TEMP TABLE/u;
+		client.failOnSqlError = Object.assign(
+			new Error('permission denied to create temporary tables'),
+			{ code: '42501' },
+		);
+		const desired = makeModel([
+			makeTable({
+				name: 'users',
+				columns: [makeCol('id'), makeCol('age')],
+				checkConstraints: [{ name: 'users_age_check', expression: 'age > 0' }],
+			}),
+		]);
+		const warning = vi.fn();
+		setLogger({ warn: warning });
+		try {
+			await canonicalizeWithScratch(
+				adapterForPool(new FakePgPool(client)),
+				physicalSnakeCase(desired),
+				makeModel([makeTable({ name: 'users' })]),
+			);
+		} finally {
+			resetLogger();
+		}
+		expect(warning.mock.calls).toEqual([
+			[
+				'Warning: Could not canonicalize one CHECK constraint with PostgreSQL; falling back to best-effort raw string comparison. Inspect the warning table and constraint fields for its identity. Reason: permission denied to create temporary tables',
+			],
+		]);
+	});
+
 	it('falls back only for CHECKs whose scratch column type is unavailable', async () => {
 		const client = new FakePgClient();
 		client.failOnSql = /ADD COLUMN "status" missing_status/u;
@@ -2485,7 +2517,7 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 				}),
 			],
 			undefined,
-			['pgcrypto'],
+			[{ name: 'pgcrypto', schema: 'public' }],
 		);
 		const database = makeModel([makeTable({ name: 'jobs' })]);
 		const onWarning = vi.fn();

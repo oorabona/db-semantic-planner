@@ -35,9 +35,13 @@ export type ListIndexOptions = {
 
 export type TableIndexes = {
 	create(options: CreateIndexOptions): Promise<void>;
-	drop(name: string, options?: DropIndexOptions): Promise<void>;
+	/**
+	 * Drop an index of this table, given its declared name, its database name, or
+	 * an entry returned by `list()`.
+	 */
+	drop(index: string | IndexInfo, options?: DropIndexOptions): Promise<void>;
 	list(options?: ListIndexOptions): Promise<IndexInfo[]>;
-	/** Check whether an index with the given name exists on this table. */
+	/** Check whether this table has an index of that declared or database name. */
 	exists(name: string): Promise<boolean>;
 };
 

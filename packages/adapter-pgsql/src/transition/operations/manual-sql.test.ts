@@ -15,6 +15,7 @@ import type {
 	TransitionRule,
 } from '@dbsp/types';
 import { describe, expect, it, vi } from 'vitest';
+import { createTestTransitionSession } from '../__fixtures__/transition-session.js';
 import {
 	ENGINE_VERSION_OBSERVATION,
 	MANUAL_SQL_OPERATION_KIND,
@@ -499,6 +500,62 @@ async function prove(manualOperation: PhysicalOperation) {
 }
 
 describe('ManualSql operation runtime', () => {
+	it.each([
+		['another search path', ['tenant']],
+		['an empty search path', []],
+		['no search path', undefined],
+	])(
+		'refuses a proof context with %s and no target schema before the database',
+		async (_case, searchPath) => {
+			const {
+				targetSchema: _targetSchema,
+				searchPath: _searchPath,
+				...rest
+			} = context;
+			const untargeted =
+				searchPath === undefined ? rest : { ...rest, searchPath };
+			const opaqueClient = { query: vi.fn() };
+			await expect(
+				createManualSqlOperationRuntime().observeContext?.(
+					{ opaqueClient } as never,
+					operation(),
+					untargeted,
+				),
+			).rejects.toThrow(
+				'ManualSql execution requires a proof context with a target schema; read the context for the schema the SQL targets',
+			);
+			expect(opaqueClient.query).not.toHaveBeenCalled();
+		},
+	);
+
+	it('reads the context of the target schema, not of the search path', async () => {
+		const answers: readonly (readonly [string, Record<string, unknown>])[] = [
+			['pg_control_system', { system_identifier: 'system-1' }],
+			['SELECT d.oid::text', { database_oid: '5' }],
+			['SELECT n.nspname', { name: 'tenant', oid: '2200' }],
+			[
+				"SELECT current_setting('search_path')",
+				{ search_path: 'reporting', client_encoding: 'UTF8', timezone: 'UTC' },
+			],
+			['SHOW client_encoding', { client_encoding: 'UTF8' }],
+			['current_schemas(false)', { search_path: ['reporting'] }],
+		];
+		const query = vi.fn(async (sql: string, _params?: readonly unknown[]) => {
+			const answer = answers.find(([part]) => sql.includes(part));
+			return { rows: answer === undefined ? [] : [answer[1]] };
+		});
+		const observed = await createManualSqlOperationRuntime().observeContext?.(
+			{ opaqueClient: createTestTransitionSession({ query }) } as never,
+			operation(),
+			{ ...context, targetSchema: 'tenant', searchPath: ['reporting'] },
+		);
+		expect(observed?.targetSchema).toBe('tenant');
+		expect(observed?.searchPath).toEqual(['tenant']);
+		expect(
+			query.mock.calls.find(([sql]) => sql.startsWith('SELECT n.nspname'))?.[1],
+		).toEqual([['tenant']]);
+	});
+
 	it('rejects multi-statement escape-hatch SQL while allowing embedded semicolons in literals and comments', () => {
 		expectStatementRejected(
 			'ALTER TABLE "tenant"."users" ADD COLUMN "x" text; DROP TABLE "tenant"."users"',

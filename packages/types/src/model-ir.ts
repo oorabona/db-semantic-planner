@@ -331,6 +331,12 @@ export interface SequenceIR {
 	readonly schema?: string;
 }
 
+/** A database extension and the schema it is installed in, both as written in the database. */
+export interface ExtensionIR {
+	readonly name: string;
+	readonly schema: string;
+}
+
 export interface EnumIR {
 	/**
 	 * Raw PostgreSQL catalog type name (`pg_type.typname`): no identifier
@@ -367,6 +373,28 @@ export interface CheckConstraintIR {
 
 	/** Authored transition metadata: enum labels this CHECK references and requires visible before proof/apply. */
 	readonly requiresEnumLabels?: readonly RequiredEnumLabelIR[];
+}
+
+/**
+ * A UNIQUE constraint over several columns. A single-column one is `ColumnIR.unique`.
+ */
+export interface UniqueConstraintIR {
+	/** Constraint name in database, used exactly as written: `dbCasing` never maps it. */
+	readonly name: string;
+
+	/** Key columns, in order. */
+	readonly columns: readonly string[];
+
+	/** Non-key columns (INCLUDE clause), in order. Absent when there is none. */
+	readonly include?: readonly string[];
+
+	/** NULLS NOT DISTINCT. Absent means false, as for the options below. */
+	readonly nullsNotDistinct?: boolean;
+
+	readonly deferrable?: boolean;
+
+	/** INITIALLY DEFERRED; `deferrable` is then true. */
+	readonly initiallyDeferred?: boolean;
 }
 
 /**
@@ -523,6 +551,12 @@ export interface TableIR {
 	readonly checkConstraints?: readonly CheckConstraintIR[];
 
 	/**
+	 * Declared UNIQUE constraints over several columns. Absent when there is none,
+	 * and in an introspected model: a database's constraints are not declarations.
+	 */
+	readonly uniqueConstraints?: readonly UniqueConstraintIR[];
+
+	/**
 	 * Auto-generated pseudo-columns from self-referential FKs.
 	 * Each self-ref FK generates: parent/child roles + ascendant/descendant keywords.
 	 * For multi-FK tables, roles are scoped (e.g., manager.ascendant).
@@ -676,8 +710,8 @@ export interface ModelIR {
 	 */
 	readonly enums?: ReadonlyMap<string, EnumIR>;
 
-	/** Extension names to ensure (CREATE EXTENSION IF NOT EXISTS) */
-	readonly extensions?: readonly string[];
+	/** Extensions to ensure (CREATE EXTENSION IF NOT EXISTS … WITH SCHEMA …) */
+	readonly extensions?: readonly ExtensionIR[];
 
 	/** Sequence definitions */
 	readonly sequences?: ReadonlyMap<string, SequenceIR>;

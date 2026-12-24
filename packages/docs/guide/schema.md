@@ -96,6 +96,126 @@ const db = schema({
 
 Use `{ type: 'text', nullable: true }` for nullable columns.
 
+## Unique constraints over several columns
+
+For one column, use `unique: true`. For several, declare the constraint in the table options, the second argument of
+`schema()`. Here an employee is identified by an area and a badge number, and each access log refers to that pair:
+
+```typescript
+// doctest: typecheck
+import { ref, schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+
+const accessDb = schema(
+  {
+    employees: {
+      id: { type: 'integer', primaryKey: true },
+      area: 'integer',
+      badge: 'integer',
+      note: { type: 'text', nullable: true },
+    },
+    accessLogs: {
+      id: { type: 'integer', primaryKey: true },
+      area: 'integer',
+      badge: 'integer',
+    },
+  },
+  {
+    employees: {
+      uniqueConstraints: [
+        { name: 'employees_area_badge', columns: ['area', 'badge'], include: ['note'] },
+      ],
+    },
+    accessLogs: {
+      foreignKeys: [
+        ref('employees', { columns: ['area', 'badge'], references: ['area', 'badge'] }),
+      ],
+    },
+  },
+);
+
+const statements = generateDDL(
+  createPgPhysicalModel({ mode: 'logical', model: accessDb.model, schema: 'hr', dbCasing: 'snake_case' }),
+);
+
+// The constraint comes after the tables and before the foreign key that needs it
+expect(statements.slice(2)).toEqual([
+  'ALTER TABLE "hr"."employees" ADD CONSTRAINT "employees_area_badge" UNIQUE ("area", "badge") INCLUDE ("note");',
+  'ALTER TABLE "hr"."access_logs" ADD CONSTRAINT "fk_access_logs_area_badge" FOREIGN KEY ("area", "badge") REFERENCES "hr"."employees" ("area", "badge");',
+]);
+```
+
+| Option | Description |
+|--------|-------------|
+| `name` | Required. The constraint's name in the database, exactly as written: `dbCasing` does not map it. PostgreSQL keeps at most 63 bytes, and a longer name is refused |
+| `columns` | Two or more columns, in key order |
+| `include` | Non-key columns stored with the key (`INCLUDE`) |
+| `nullsNotDistinct` | Treat NULLs as equal (`NULLS NOT DISTINCT`) |
+| `deferrable` | Let a transaction defer the check (`DEFERRABLE`) |
+| `initiallyDeferred` | Defer the check by default (`INITIALLY DEFERRED`); makes the constraint deferrable |
+
+A foreign key can reference the columns of such a constraint, unless it is deferrable.
+
+`dbsp introspect` writes these options for the constraints it finds. Run on the database created above, it gives this
+schema, which creates the same two constraints again. It names the foreign key and its relations, and the file exports it
+as `dbSchema`:
+
+```typescript
+import { ref, schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+
+const dbSchema = schema({
+  accessLogs: {
+    id: { type: 'integer', primaryKey: true },
+    area: 'integer',
+    badge: 'integer',
+  },
+
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    area: 'integer',
+    badge: 'integer',
+    note: { type: 'text', nullable: true },
+  }
+}, {
+  accessLogs: {
+    foreignKeys: [
+      ref('employees', { name: 'fk_access_logs_area_badge', as: 'area_ref', inverse: 'area_accessLogs', columns: ['area', 'badge'], references: ['area', 'badge'] })
+    ]
+  },
+
+  employees: {
+    uniqueConstraints: [
+      { name: 'employees_area_badge', columns: ['area', 'badge'], include: ['note'] }
+    ]
+  }
+});
+
+const recreated = generateDDL(
+  createPgPhysicalModel({ mode: 'logical', model: dbSchema.model, schema: 'hr', dbCasing: 'snake_case' }),
+);
+expect(recreated.slice(2)).toEqual([
+  'ALTER TABLE "hr"."employees" ADD CONSTRAINT "employees_area_badge" UNIQUE ("area", "badge") INCLUDE ("note");',
+  'ALTER TABLE "hr"."access_logs" ADD CONSTRAINT "fk_access_logs_area_badge" FOREIGN KEY ("area", "badge") REFERENCES "hr"."employees" ("area", "badge");',
+]);
+```
+
+`dbsp introspect` leaves a constraint out, with a warning, when its name is the one that dbsp computes for the UNIQUE
+constraint of a column: `employees_area_code_key` on a table `employees` whose column `area_code` is unique. A schema
+that declares both is refused. Rename the constraint in the database and export again to keep it.
+
+A declared constraint that the database lacks is a change to apply. In three cases it is instead reported as a mismatch
+that names both sides and plans nothing:
+
+- the database has a constraint of that name with another definition;
+- it has the same definition under another name, on a constraint that no other declaration already matches;
+- it only has a unique index on these columns, which no index declared in the schema uses or names.
+
+Change the declaration or the database yourself.
+
+A constraint that the database has and the schema does not declare is not reported, so removing a
+declaration does not remove the constraint ([#1784](https://github.com/oorabona/db-semantic-planner/issues/1784)).
+
 ## Relations
 
 Use `ref()` to define foreign key relationships. The planner auto-infers `belongsTo` (N:1) and `hasMany` (1:N) directions from FK placement.
@@ -134,9 +254,24 @@ parentId: ref('categories', {
 | `onUpdate` | Same options as `onDelete` |
 | `as` | Custom name for this relation direction |
 | `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
-| `roles` | Required for self-referential tables: `{ parent, children }` |
+| `roles` | Required for self-referential tables: `{ parent, children }`, plus optional names for `ancestors` and `descendants` |
 
-The planner uses these relations to auto-resolve `.include()` calls and choose optimal join strategies.
+`nullable`, `js`, `type` and `references` may be chosen at run time. The row type then includes what each choice reads. A write accepts the values of every choice, because the types do not know which one runs. It accepts `null` only when every choice makes the column nullable, with two exceptions. The type of a JSON column always includes `null`. When the types know neither the column that `references` names nor a `type` or `js` option, the type is `unknown` and accepts anything. When the relation name depends on the choice, the types of `orm.tables` do not list the relation; at run time, `orm.tables` has it under the chosen name.
+
+```typescript
+import { ref, schema } from '@dbsp/core';
+
+function buildSchema(options?: { nullable: true; as: 'editor' }) {
+  return schema({
+    users: { id: 'integer', name: 'text' },
+    posts: { id: 'integer', reviewerId: ref('users', options) },
+  });
+}
+// Rows: posts.reviewerId is number | string | null.
+// Relation: 'editor' with the options, 'reviewer' without them.
+```
+
+The planner uses these relations to resolve the names written in `.include()` calls and choose optimal join strategies.
 
 ---
 
@@ -233,7 +368,7 @@ The planner consumes the compiled model, while TypeScript keeps the literal tabl
 
 On each table, choose distinct declared relation names for foreign key aliases and inverses, self-reference roles, and many-to-many relations. The aliases and inverses of a table-level foreign key constraint claim names only when the constraint creates a navigable relation. `schema()` rejects empty names, names containing a dot, `*`, inherited `Object.prototype` names, and the ORM table helpers `truncate`, `vacuum`, `storageSize`, `alterColumn`, and `indexes`. It also rejects a declared name that conflicts with a column, another relation name, or a qualified relation key. Many-to-many declarations use own keys. In a JavaScript object literal, `__proto__: value` sets the prototype, while `['__proto__']: value` defines an own key that `schema()` rejects. Use `roles` by itself on a self-referencing column foreign key. Table-level foreign key constraints cannot declare `roles`.
 
-The table maps infer relations from string-keyed tables and columns in the schema type. Every possible type of the column must be a `ref()` declaring the same literal target, name, and cardinality. A literal `as` exposes `belongsTo`. An object `inverse` exposes `hasMany` for `many: true` and `hasOne` for `many: false`. Literal `parent` and `children` roles expose their direct relations. String inverses and derived names remain available through their existing runtime paths and string APIs. When `posts` has an author and an editor foreign key to `users`, pass the canonical names such as `exists('author')` and `include('editor')` to select the intended relationship.
+The table maps infer relations from string-keyed tables and columns in the schema type. Every possible type of the column must be a `ref()` declaring the same literal target, name, and cardinality. A literal `as` exposes `belongsTo`. An object `inverse` exposes `hasMany` for `many: true` and `hasOne` for `many: false`. Literal `parent` and `children` roles expose their direct relations. String inverses and derived names remain available at runtime and in the string APIs. The table maps hold no key for a table name that is not a relation name. When `posts` has an author and an editor foreign key to `users`, pass the canonical names such as `exists('author')` and `include('editor')` to select the intended relationship.
 
 `schema()` checks `many` against the foreign key's actual cardinality before publishing a table map. Table constraints use own enumerable string table names and reject the object form. Use `many: false` for an FK such as `userId: ref('users', { unique: true, inverse: { name: 'profile', many: false } })` and `many: true` for a regular author FK.
 
@@ -265,20 +400,6 @@ const narrow = q.columns(['id', 'name']);
 ```
 
 Without `as const`, TypeScript widens string literals to `string`, losing the column-level type information that makes `.columns()` narrowing work.
-
-### Strict mode
-
-Pass `strictMode: true` to `createOrm()` to enable additional runtime checks. In strict mode, referencing a column or table name that does not exist in the schema throws at query-build time rather than at SQL execution time:
-
-```typescript
-// doctest: skip — strict mode behavior
-const orm = createOrm({ schema: db, adapter, strictMode: true });
-
-// Throws at build time in strict mode: "Column 'nonexistent' does not exist on table 'users'"
-orm.select('users').where(eq('nonexistent', 'value'));
-```
-
-Strict mode is recommended for development and CI. You can disable it in production if you have validated all query paths in tests.
 
 ### Type safety across `withSchema()`
 

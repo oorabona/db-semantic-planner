@@ -40,8 +40,10 @@ import {
 import {
 	createPgPhysicalModel,
 	type PgPhysicalModel,
+	PgPhysicalModelInputError,
 	recordedIndexSpellings,
 } from '../physical-model/index.js';
+import { observedPgConstraints } from '../physical-model/observed-constraints.js';
 import {
 	declaredSequenceNamesFromInventory,
 	LegacySequenceNameError,
@@ -56,6 +58,7 @@ import {
 	compareSchemata,
 	type EnumColumnTransition,
 	ExpressionCanonicalizationUnavailableError,
+	misplacedExtensionDetails,
 	needsDataMigration,
 	type PartialIndexNameOccupant,
 	partialIndexAdditionNames,
@@ -66,8 +69,8 @@ import {
 export interface ComparePgDatabaseSchemaOptions
 	extends CompareSchemataOptions,
 		SchemaScopeOptions {
-	/** Catalog schema to compare (default: 'public'). */
-	readonly schema?: string;
+	/** Catalog schema to compare. */
+	readonly schema: string;
 	/** Include durable index authorship when planning managed execution. */
 	readonly respectIndexLedger?: boolean;
 	/**
@@ -766,8 +769,36 @@ export class IndexPredicateCanonicalizationError extends Error {
 export async function comparePgDatabaseSchema(
 	adapter: PgAdapter,
 	desired: ModelIR,
-	options?: ComparePgDatabaseSchemaOptions,
+	options: ComparePgDatabaseSchemaOptions,
 ): Promise<SchemaDiff> {
+	let live: ModelIR | undefined;
+	try {
+		return await compareLiveSchema(adapter, desired, options, (model) => {
+			live = model;
+		});
+	} catch (error) {
+		// No diff carries the misplaced extensions now, so the error lists them:
+		// an expression that names the declared schema of one is a possible cause.
+		if (live !== undefined && error instanceof Error) {
+			const misplaced = misplacedExtensionDetails(desired, live);
+			if (misplaced.length > 0) {
+				error.message += `\nThis comparison also found extensions outside their declared schema. SQL that names the schema of an extension must name the one it is installed in.`;
+				for (const details of misplaced)
+					error.message += `\n${escapeDiagnosticText(details)}`;
+			}
+		}
+		throw error;
+	}
+}
+
+async function compareLiveSchema(
+	adapter: PgAdapter,
+	desired: ModelIR,
+	options: ComparePgDatabaseSchemaOptions,
+	onIntrospected: (model: ModelIR) => void,
+): Promise<SchemaDiff> {
+	if (typeof options?.schema !== 'string' || options.schema.length === 0)
+		throw new PgPhysicalModelInputError('schema');
 	const physicalDesired =
 		options?.physicalIndexModel ??
 		(options?.dbCasing === undefined
@@ -775,7 +806,7 @@ export async function comparePgDatabaseSchema(
 			: createPgPhysicalModel({
 					mode: 'logical',
 					model: desired,
-					schema: options.schema ?? 'public',
+					schema: options.schema,
 					dbCasing: options.dbCasing,
 				}));
 	const desiredModel =
@@ -790,6 +821,7 @@ export async function comparePgDatabaseSchema(
 	const rawDatabaseModel = await adapter.introspect(
 		toIntrospectionOptions(options),
 	);
+	onIntrospected(rawDatabaseModel);
 	const observedIndexInventory = observedPgIndexes(rawDatabaseModel);
 	const observedLookupKeys = new Set<string>();
 	for (const fact of observedIndexInventory?.indexes.values() ?? []) {
@@ -824,7 +856,7 @@ export async function comparePgDatabaseSchema(
 				),
 			}),
 		},
-		options?.schema ?? 'public',
+		options.schema,
 		options?.respectIndexLedger ? desiredModel : undefined,
 		retiringLookupTables,
 	);
@@ -840,7 +872,7 @@ export async function comparePgDatabaseSchema(
 			throw new LegacySequenceNameError(
 				authoredName,
 				physicalName,
-				options?.schema ?? 'public',
+				options.schema,
 			);
 	}
 	// Introspection is already in PostgreSQL spelling.  Route it through the
@@ -851,7 +883,7 @@ export async function comparePgDatabaseSchema(
 			: createPgPhysicalModel({
 					mode: 'physical',
 					model: rawDatabaseModel,
-					schema: options?.schema ?? 'public',
+					schema: options.schema,
 				}).model;
 	const compareCheckConstraints = supportsDDLCheckConstraints(options);
 	const useCanonicalizer = options?.canonicalizeExpressions ?? true;
@@ -924,6 +956,8 @@ export async function comparePgDatabaseSchema(
 					compareCheckConstraints,
 			}),
 			liveForeignKeyFacts,
+			liveUniqueConstraints:
+				observedPgConstraints(rawDatabaseModel)?.unique ?? [],
 			...(options?.skipExistingFkIndexCreates === undefined
 				? {}
 				: { skipExistingFkIndexCreates: options.skipExistingFkIndexCreates }),
@@ -959,7 +993,7 @@ export async function comparePgDatabaseSchema(
 			throw new LegacySequenceNameError(
 				error.authoredName,
 				error.databaseName,
-				options?.schema ?? 'public',
+				options.schema,
 			);
 		}
 		throw error;
@@ -1012,7 +1046,7 @@ export async function comparePgDatabaseSchema(
 			   JOIN pg_catalog.pg_index index_meta ON index_meta.indexrelid = index_relation.oid
 			   JOIN pg_catalog.pg_class owner ON owner.oid = index_meta.indrelid
 			  WHERE ns.nspname = $1 AND index_relation.relname = ANY($2::text[])`,
-			[options?.schema ?? 'public', [...new Set(partialAdditions.values())]],
+			[options.schema, [...new Set(partialAdditions.values())]],
 		);
 		const changes = annotatePartialIndexNameConflicts(
 			diff.changes,
@@ -1658,9 +1692,9 @@ function formatEnumName(enumDef: EnumIR): string {
 }
 
 function toIntrospectionOptions(
-	options: ComparePgDatabaseSchemaOptions | undefined,
+	options: ComparePgDatabaseSchemaOptions,
 ): IntrospectionOptions {
-	return { schema: options?.schema ?? 'public' };
+	return { schema: options.schema };
 }
 
 function supportsDDLCheckConstraints(
@@ -1692,7 +1726,7 @@ function toCanonicalizerOptions(
 			if (options?.onWarning !== undefined) {
 				options.onWarning(warning.message);
 			} else if (onStructuredWarning === undefined) {
-				emitWarning(`Warning: ${warning.message}`, 'runtime');
+				emitWarning(`Warning: ${warning.message}`);
 			}
 		},
 	};

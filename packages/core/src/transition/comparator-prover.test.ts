@@ -150,7 +150,7 @@ function modelFromTables(
 	modelTables: readonly TableIR[],
 	externalTables: Iterable<string> = [],
 	extras: {
-		readonly extensions?: readonly string[];
+		readonly extensions?: ModelIR['extensions'];
 		readonly sequences?: ReadonlyMap<string, SequenceIR>;
 	} = {},
 ): ModelIR {
@@ -236,7 +236,7 @@ function modelFromTablesWithOptionalCollections(
 		readonly relations?: ReadonlyMap<string, RelationIR>;
 		readonly omitRelations?: boolean;
 		readonly enums?: ReadonlyMap<string, EnumIR>;
-		readonly extensions?: readonly string[];
+		readonly extensions?: ModelIR['extensions'];
 		readonly sequences?: ReadonlyMap<string, SequenceIR>;
 	} = {},
 ): ModelIR {
@@ -1740,7 +1740,13 @@ describe('createComparator', () => {
 		const compare = createComparator(registry()).compare(
 			modelFromTables([]),
 			modelFromTables([], [], {
-				extensions: ['pg_ivm', 'citus', 'timescaledb', 'postgis', 'vector'],
+				extensions: [
+					{ name: 'pg_ivm', schema: 'public' },
+					{ name: 'citus', schema: 'public' },
+					{ name: 'timescaledb', schema: 'public' },
+					{ name: 'postgis', schema: 'public' },
+					{ name: 'vector', schema: 'public' },
+				],
 			}),
 		);
 
@@ -1750,7 +1756,9 @@ describe('createComparator', () => {
 	it('surfaces current extensions when desired explicitly manages an empty extension set', () => {
 		const compare = createComparator(registry()).compare(
 			modelFromTables([], [], { extensions: [] }),
-			modelFromTables([], [], { extensions: ['vector'] }),
+			modelFromTables([], [], {
+				extensions: [{ name: 'vector', schema: 'public' }],
+			}),
 		);
 
 		expect(compare.kind).toBe('unsupported');
@@ -1758,8 +1766,15 @@ describe('createComparator', () => {
 
 	it('ignores current extensions outside the desired managed extension set', () => {
 		const compare = createComparator(registry()).compare(
-			modelFromTables([], [], { extensions: ['vector'] }),
-			modelFromTables([], [], { extensions: ['citus', 'vector'] }),
+			modelFromTables([], [], {
+				extensions: [{ name: 'vector', schema: 'public' }],
+			}),
+			modelFromTables([], [], {
+				extensions: [
+					{ name: 'citus', schema: 'public' },
+					{ name: 'vector', schema: 'public' },
+				],
+			}),
 		);
 
 		expect(compare.kind).toBe('no-drift');
@@ -1767,11 +1782,44 @@ describe('createComparator', () => {
 
 	it('surfaces a missing desired extension as unsupported drift', () => {
 		const compare = createComparator(registry()).compare(
-			modelFromTables([], [], { extensions: ['vector'] }),
+			modelFromTables([], [], {
+				extensions: [{ name: 'vector', schema: 'public' }],
+			}),
 			modelFromTables([], [], { extensions: [] }),
 		);
 
 		expect(compare.kind).toBe('unsupported');
+	});
+
+	it('surfaces an extension installed in another schema as unsupported drift', () => {
+		const compare = createComparator(registry()).compare(
+			modelFromTables([], [], {
+				extensions: [{ name: 'vector', schema: 'public' }],
+			}),
+			modelFromTables([], [], {
+				extensions: [{ name: 'vector', schema: 'tenant' }],
+			}),
+		);
+
+		expect(compare.kind).toBe('unsupported');
+	});
+
+	it('refuses an enum addition once an extension is in another schema', () => {
+		const withExtension = (
+			values: readonly string[],
+			schema: string,
+		): ModelIR => ({
+			...modelFromEnums([enumDef(values)]),
+			extensions: [{ name: 'vector', schema }],
+		});
+		const compare = (installed: string) =>
+			createComparator(registry({ rules: [enumRule()] })).compare(
+				withExtension(['active', 'pending'], 'public'),
+				withExtension(['active'], installed),
+			).kind;
+
+		expect(compare('public')).toBe('transitions');
+		expect(compare('tenant')).toBe('unsupported');
 	});
 
 	it('ignores current sequences when desired declares no managed sequences', () => {
@@ -1834,7 +1882,7 @@ describe('createComparator', () => {
 				{
 					relations: relationMap([relation('posts')]),
 					enums: new Map(),
-					extensions: ['vector'],
+					extensions: [{ name: 'vector', schema: 'public' }],
 					sequences: sequenceMap([]),
 				},
 			),

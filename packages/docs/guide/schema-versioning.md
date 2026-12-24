@@ -206,7 +206,24 @@ that default before the migration, and set the one you want afterwards:
 ALTER TABLE "hr"."events_2024" ALTER COLUMN "status" DROP DEFAULT;
 ```
 
-Enum names in the SQL carry their schema, `public` included.
+### Type names
+
+Generated DDL names the schema of every managed enum, and of every column type
+whose schema the model carries outside `pg_catalog`, `public` included. The
+session's `search_path` does not choose those types:
+
+```sql
+CREATE TYPE "public"."shade" AS ENUM ('red', 'blue');
+CREATE TABLE "public"."paints" (
+  "color" "public".shade NOT NULL
+);
+DROP TYPE "public"."shade";
+```
+
+A type name authored without a schema (`dbType: 'shade'`) is written as authored,
+and PostgreSQL resolves it through the `search_path`, even when the model also
+declares an enum of that name. The SQL carries no durable identity binding to the
+original comparison.
 
 ### Undoing a migration
 

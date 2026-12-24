@@ -1,9 +1,9 @@
 import {
 	createOrm,
+	existsSubquery,
 	fn,
 	like,
 	rangeOverlaps,
-	rawExists,
 	SubqueryExpression,
 	schema,
 	star,
@@ -24,13 +24,13 @@ const orm = createOrm({
 	adapter: createPgCompileOnlyAdapter({ model: db.model }),
 });
 
-it('keeps LIKE ESCAPE inside raw EXISTS inside a HAVING aggregate FILTER', () => {
+it('keeps LIKE ESCAPE inside an EXISTS subquery inside a HAVING aggregate FILTER', () => {
 	const result = orm
 		.select('users')
 		.having(
 			fn('count', star())
 				.filter(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'posts',
@@ -47,13 +47,13 @@ it('keeps LIKE ESCAPE inside raw EXISTS inside a HAVING aggregate FILTER', () =>
 	expect(result.params).toEqual(['c!_%', '!', 0]);
 });
 
-it('compiles a range inside raw EXISTS inside a HAVING aggregate FILTER', () => {
+it('compiles a range inside an EXISTS subquery inside a HAVING aggregate FILTER', () => {
 	const result = orm
 		.select('users')
 		.having(
 			fn('count', star())
 				.filter(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'posts',

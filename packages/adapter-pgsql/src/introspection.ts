@@ -18,6 +18,7 @@ import type {
 	ColumnIR,
 	ColumnType,
 	EnumIR,
+	ExtensionIR,
 	ForeignKeyIR,
 	IndexIR,
 	LogicalIdentity,
@@ -598,7 +599,7 @@ interface CatalogResults {
 		raw_table: string;
 	}>;
 	partitions: RawPartition[];
-	extensions: Array<{ name: string }>;
+	extensions: ExtensionIR[];
 	sequences: Array<{
 		name: string;
 		start_value: unknown;
@@ -961,11 +962,12 @@ async function queryAllCatalogs(
 			),
 		() =>
 			// 10. Installed extensions (no schema param — queries globally; skip plpgsql)
-			pool.query<{ name: string }>(
-				`SELECT extname AS name
-			 FROM pg_extension
-			 WHERE extname != 'plpgsql'
-			 ORDER BY extname`,
+			pool.query<ExtensionIR>(
+				`SELECT e.extname AS name, n.nspname AS schema
+			 FROM pg_catalog.pg_extension e
+			 JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+			 WHERE e.extname != 'plpgsql'
+			 ORDER BY e.extname`,
 			),
 		() =>
 			// 11. Sequences not backed by SERIAL or IDENTITY columns
@@ -1142,7 +1144,7 @@ async function queryAllCatalogs(
 			raw_table: string;
 		}>,
 		QueryResult<RawPartition>,
-		QueryResult<{ name: string }>,
+		QueryResult<ExtensionIR>,
 		QueryResult<{
 			name: string;
 			start_value: unknown;
@@ -2221,7 +2223,6 @@ async function readIntrospectionCatalog(
 		}
 	}
 
-	const extensions: string[] = raw.extensions.map((r) => r.name);
 	const sequenceMap = buildSequenceMap(raw.sequences);
 	const relations = inferRelations(fksByConstraint, tableNames, schema);
 	const hierarchies = detectHierarchies(
@@ -2245,7 +2246,7 @@ async function readIntrospectionCatalog(
 		tables,
 		relations,
 		enumMap,
-		extensions,
+		raw.extensions,
 		sequenceMap,
 		externalTables,
 	);
