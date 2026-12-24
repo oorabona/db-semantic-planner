@@ -163,6 +163,7 @@ const CHANGE_TO_DRIFT: Record<
 	create_enum: { type: 'missing_enum_in_db', severity: 'error' },
 	alter_enum_add_value: { type: 'enum_value_mismatch', severity: 'warning' },
 	enum_value_removal: { type: 'enum_value_mismatch', severity: 'warning' },
+	enum_value_order: { type: 'enum_value_mismatch', severity: 'warning' },
 	drop_enum: { type: 'missing_enum_in_schema', severity: 'warning' },
 	// Column enhancements
 	alter_column_collation: { type: 'collation_mismatch', severity: 'warning' },

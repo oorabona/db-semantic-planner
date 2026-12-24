@@ -255,6 +255,7 @@ describe('verify command live diff integration', () => {
 	it.each([
 		['partition_change', 'partition_mismatch', 'warning'],
 		['enum_value_removal', 'enum_value_mismatch', 'warning'],
+		['enum_value_order', 'enum_value_mismatch', 'warning'],
 		['undeclared_partition', 'undeclared_partition', 'info'],
 	] as const)('reports %s and exits 0', async (kind, type, severity) => {
 		mockComparePgsqlDatabaseSchema.mockResolvedValue(

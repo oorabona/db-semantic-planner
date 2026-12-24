@@ -138,8 +138,9 @@ export type ChangeKind =
 	| 'create_enum'
 	| 'alter_enum_add_value'
 	| 'drop_enum'
-	// Diagnostic-only: needs a data migration, refuses to render
+	// Diagnostic-only: need a data migration, refuse to render
 	| 'enum_value_removal'
+	| 'enum_value_order'
 	// Column enhancements
 	| 'alter_column_collation'
 	| 'alter_column_identity'
@@ -357,7 +358,11 @@ export class ReferencedKeyRemovalError extends Error {
 
 /** Whether a change can only be made by a data migration the caller writes. */
 export function needsDataMigration({ kind }: SchemaChange): boolean {
-	return kind === 'partition_change' || kind === 'enum_value_removal';
+	return (
+		kind === 'partition_change' ||
+		kind === 'enum_value_removal' ||
+		kind === 'enum_value_order'
+	);
 }
 
 /**
@@ -3195,19 +3200,48 @@ function compareEnums(
 		} else {
 			// Exists in both → check for new values
 			const dbEnum = dbEnums.get(name)!;
-			// Find values in schema that are not in DB → add
+			// Find values in schema that are not in DB → add. A value goes after the
+			// declared one before it, which exists or is added first; the first value
+			// goes before the first declared value the database has.
 			for (let i = 0; i < enumDef.values.length; i++) {
 				const val = enumDef.values[i]!;
 				if (!dbEnum.values.includes(val)) {
 					const prevVal = i > 0 ? enumDef.values[i - 1] : undefined;
+					const nextVal =
+						prevVal === undefined
+							? enumDef.values.find((value) => dbEnum.values.includes(value))
+							: undefined;
+					const position =
+						prevVal !== undefined
+							? { after: prevVal }
+							: nextVal !== undefined
+								? { before: nextVal }
+								: {};
 					changes.push({
 						kind: 'alter_enum_add_value',
 						table: '',
 						destructive: false,
-						details: `Add value '${val}' to enum "${name}"${prevVal ? ` after '${prevVal}'` : ''}`,
-						meta: { enum: enumDef, value: val, after: prevVal },
+						details: `Add value '${val}' to enum "${name}"${prevVal !== undefined ? ` after '${prevVal}'` : nextVal !== undefined ? ` before '${nextVal}'` : ''}`,
+						meta: { enum: enumDef, value: val, ...position },
 					});
 				}
+			}
+			// PostgreSQL sorts and compares an enum by the order of its labels, and
+			// has no statement that moves an existing label.
+			const declaredOrder = enumDef.values.filter((value) =>
+				dbEnum.values.includes(value),
+			);
+			const dbOrder = dbEnum.values.filter((value) =>
+				enumDef.values.includes(value),
+			);
+			if (declaredOrder.some((value, index) => dbOrder[index] !== value)) {
+				changes.push({
+					kind: 'enum_value_order',
+					table: '',
+					destructive: true,
+					details: `Cannot reorder enum "${name}" from (${dbOrder.map((value) => `'${value}'`).join(', ')}) to (${declaredOrder.map((value) => `'${value}'`).join(', ')}): PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
+					meta: { enum: dbEnum, declaredOrder, dbOrder },
+				});
 			}
 			const removedValues = dbEnum.values.filter(
 				(value) => !enumDef.values.includes(value),
@@ -3668,6 +3702,7 @@ function buildSummary(changes: readonly SchemaChange[]): DiffSummary {
 			case 'alter_enum_add_value':
 			case 'drop_enum':
 			case 'enum_value_removal':
+			case 'enum_value_order':
 				// ENUM changes are schema-level; not counted in table/column/index summaries
 				break;
 			case 'alter_column_collation':

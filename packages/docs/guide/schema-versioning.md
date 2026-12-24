@@ -122,8 +122,11 @@ its statements.
 ### Changes that need a data migration
 
 PostgreSQL cannot change the partitioning of a table in place, and has no
-statement that removes a value from an enum. The comparison reports them as
-`partition_change` and `enum_value_removal`. When the diff contains one,
+statement that removes a value from an enum or moves one. The comparison reports
+them as `partition_change`, `enum_value_removal` and `enum_value_order`, the last
+when the labels that the database and the schema both hold are in another order.
+A new label goes where the schema declares it: after the label before it, or
+before the first existing one. When the diff contains one of these changes,
 `generateMigrationSQL` and `generateDownSQL` throw `DataMigrationRequiredError`,
 with the changes in `changes`. Write that migration by hand, or pass
 `includeDestructive: false` to render the rest without its removals; the other

@@ -2465,6 +2465,103 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 			expect(refusal).toMatchObject({ name: 'DataMigrationRequiredError' });
 		});
 
+		const labels = async () =>
+			rows('SELECT enum_range(NULL::$S.shade)::text AS labels');
+
+		it('adds a label before the first existing one (#1831)', async () => {
+			await executeDdl(
+				["CREATE TYPE $S.shade AS ENUM ('blue', 'green')"].map(at),
+			);
+			const diff = await compare([], { enums: shade('red', 'blue', 'green') });
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				at(
+					`ALTER TYPE "$S"."shade" ADD VALUE IF NOT EXISTS 'red' BEFORE 'blue';`,
+				),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+			expect(await labels()).toEqual([{ labels: '{red,blue,green}' }]);
+			expect(
+				(await compare([], { enums: shade('red', 'blue', 'green') })).changes,
+			).toEqual([]);
+		});
+
+		it('adds several labels before the first existing one, in order (#1831)', async () => {
+			await executeDdl(["CREATE TYPE $S.shade AS ENUM ('green')"].map(at));
+			const diff = await compare([], { enums: shade('red', 'blue', 'green') });
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				at(
+					`ALTER TYPE "$S"."shade" ADD VALUE IF NOT EXISTS 'red' BEFORE 'green';`,
+				),
+				at(
+					`ALTER TYPE "$S"."shade" ADD VALUE IF NOT EXISTS 'blue' AFTER 'red';`,
+				),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+			expect(await labels()).toEqual([{ labels: '{red,blue,green}' }]);
+		});
+
+		it('adds an empty label, and the label after it (#1846)', async () => {
+			await executeDdl(["CREATE TYPE $S.shade AS ENUM ('red')"].map(at));
+			const diff = await compare([], { enums: shade('red', '', 'blue') });
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				at(`ALTER TYPE "$S"."shade" ADD VALUE IF NOT EXISTS '' AFTER 'red';`),
+				at(`ALTER TYPE "$S"."shade" ADD VALUE IF NOT EXISTS 'blue' AFTER '';`),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+			expect(await labels()).toEqual([{ labels: '{red,"",blue}' }]);
+		});
+
+		it('refuses labels the database holds in another order (#1831)', async () => {
+			await executeDdl(
+				[
+					"CREATE TYPE $S.shade AS ENUM ('red', 'blue')",
+					'CREATE TABLE $S.paint (color $S.shade)',
+					"INSERT INTO $S.paint VALUES ('red')",
+				].map(at),
+			);
+			const diff = await compare(
+				[table('paint', [text('color', { originalDbType: 'shade' })])],
+				{ enums: shade('blue', 'red') },
+			);
+			expect(diff.changes).toMatchObject([
+				{
+					kind: 'enum_value_order',
+					destructive: true,
+					meta: { declaredOrder: ['blue', 'red'], dbOrder: ['red', 'blue'] },
+				},
+			]);
+			expect(diff.changes).toHaveLength(1);
+			expect(await migrate(diff)).toMatchObject({
+				name: 'DataMigrationRequiredError',
+			});
+			expect(await labels()).toEqual([{ labels: '{red,blue}' }]);
+			expect(await rows('SELECT to_jsonb(p) AS row FROM $S.paint p')).toEqual([
+				{ row: { color: 'red' } },
+			]);
+		});
+
+		it('refuses a reorder that also adds a label (#1831)', async () => {
+			await executeDdl(
+				["CREATE TYPE $S.shade AS ENUM ('red', 'blue')"].map(at),
+			);
+			const diff = await compare([], { enums: shade('blue', 'green', 'red') });
+			expect(diff.changes).toMatchObject([
+				{
+					kind: 'alter_enum_add_value',
+					meta: { value: 'green', after: 'blue' },
+				},
+				{
+					kind: 'enum_value_order',
+					meta: { declaredOrder: ['blue', 'red'], dbOrder: ['red', 'blue'] },
+				},
+			]);
+			expect(diff.changes).toHaveLength(2);
+			expect(await migrate(diff)).toMatchObject({
+				name: 'DataMigrationRequiredError',
+			});
+			expect(await labels()).toEqual([{ labels: '{red,blue}' }]);
+		});
+
 		it('refuses to remove an enum used in another schema (#1658)', async () => {
 			await executeDdl(
 				[

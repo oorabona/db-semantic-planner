@@ -53,6 +53,7 @@ const FROZEN_CHANGE_KIND_CLASSIFICATIONS: Readonly<
 	partition_change: 'refuses',
 	undeclared_partition: 'refuses',
 	enum_value_removal: 'refuses',
+	enum_value_order: 'refuses',
 	extension_schema_mismatch: 'refuses',
 	unique_constraint_mismatch: 'refuses',
 };
