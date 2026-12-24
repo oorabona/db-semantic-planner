@@ -10255,7 +10255,27 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	}
 
 	/**
-	 * Check whether an index with the given name exists on a table.
+	 * The physical names a caller's index name can designate: the index declared
+	 * under it, on `table` or else anywhere in the model, and the exact name.
+	 */
+	private indexNameCandidates(
+		name: string,
+		schema: string | undefined,
+		table: string | undefined,
+	): { readonly declared?: string; readonly names: readonly string[] } {
+		const names = this.helperDeclaredNames(schema);
+		const declared =
+			table === undefined
+				? names?.uniqueIndex(name)
+				: names?.index(table, name);
+		return declared === undefined
+			? { names: [identifierText(catalogName(name))] }
+			: { declared, names: [...new Set([name, declared])] };
+	}
+
+	/**
+	 * Check whether the table has an index that the name designates: the index of
+	 * that exact name, or the one declared under it.
 	 *
 	 * @param name - Index name
 	 * @param table - Table name
@@ -10267,18 +10287,73 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		schema?: string,
 	): Promise<boolean> {
 		this.requireConnection('indexExists');
-		const names = this.helperDeclaredNames(schema);
-		const physicalName =
-			names?.index(table, name) ?? identifierText(catalogName(name));
+		const { names } = this.indexNameCandidates(name, schema, table);
 		const physicalTable = this.helperTableName(table, schema);
 		const result = await this.executeQueryProtectingOpenTransaction<{
 			exists: boolean;
 		}>(
-			'SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = $1 AND tablename = $2 ' +
+			'SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = ANY ($1::text[]) AND tablename = $2 ' +
 				`AND schemaname = COALESCE($3, ${RESOLVE_TABLE_SCHEMA_SQL('$2')})) AS exists`,
-			[physicalName, physicalTable, this.explicitSchema(schema) ?? null],
+			[names, physicalTable, this.explicitSchema(schema) ?? null],
 		);
 		return result.rows[0]?.exists ?? false;
+	}
+
+	/**
+	 * Drop the one live index that `target` designates.
+	 * Implements TableDDLGeneratorAdapter.dropIndex.
+	 */
+	async dropIndex(
+		target: string | IndexInfo,
+		schemaName: string,
+		options?: DropIndexOptions,
+		table?: string,
+	): Promise<void> {
+		this.requireConnection('dropIndex');
+		const { declared, names } =
+			typeof target === 'string'
+				? this.indexNameCandidates(target, schemaName, table)
+				: { declared: undefined, names: [target.name] };
+		const physicalTable =
+			table === undefined ? undefined : this.helperTableName(table, schemaName);
+		const { rows } = await this.executeQueryProtectingOpenTransaction<{
+			indexname: string;
+			tablename: string;
+		}>(
+			'SELECT indexname, tablename FROM pg_indexes ' +
+				'WHERE schemaname = $1 AND indexname = ANY ($2::text[]) ORDER BY indexname',
+			[schemaName, names],
+		);
+		const matches = rows.filter(
+			(row) => physicalTable === undefined || row.tablename === physicalTable,
+		);
+		const [match] = matches;
+		if (match === undefined) {
+			if (options?.ifExists) return;
+			const scope =
+				physicalTable === undefined
+					? `schema "${schemaName}"`
+					: `table "${schemaName}"."${physicalTable}"`;
+			const elsewhere = rows.map(
+				(row) =>
+					` Table "${schemaName}"."${row.tablename}" holds the index "${row.indexname}".`,
+			);
+			throw new InvalidOperationError(
+				'dropIndex',
+				`${scope} has no index ${names.map((name) => `"${name}"`).join(' or ')}.${elsewhere.join('')} Nothing was removed.`,
+			);
+		}
+		if (matches.length > 1) {
+			const on = (name: string | undefined) =>
+				`"${name}" on table "${matches.find((row) => row.indexname === name)?.tablename}"`;
+			throw new InvalidOperationError(
+				'dropIndex',
+				`"${names[0]}" designates two indexes of schema "${schemaName}": ${on(names[0])}, which has that exact name, and ${on(declared)}, which the schema declares under it. Nothing was removed. Pass the entry that indexes.list() returns to indexes.drop().`,
+			);
+		}
+		await this.executeDDL(
+			generateDropIndexSQL(match.indexname, schemaName, options),
+		);
 	}
 
 	/**
@@ -10415,37 +10490,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					this.dialectCapabilities,
 				),
 			},
-		);
-	}
-
-	/**
-	 * Generate SQL for DROP INDEX.
-	 * Implements TableDDLGeneratorAdapter.generateDropIndex.
-	 */
-	generateDropIndex(
-		name: string,
-		schemaName: string,
-		options?: DropIndexOptions,
-	): string {
-		const names = this.helperDeclaredNames(schemaName);
-		return generateDropIndexSQL(
-			names?.uniqueIndex(name) ?? identifierText(catalogName(name)),
-			schemaName ?? this.schemaName,
-			options,
-		);
-	}
-
-	generateTableDropIndex(
-		table: string,
-		name: string,
-		schemaName: string,
-		options?: DropIndexOptions,
-	): string {
-		const names = this.helperDeclaredNames(schemaName);
-		return generateDropIndexSQL(
-			names?.index(table, name) ?? identifierText(catalogName(name)),
-			schemaName ?? this.schemaName,
-			options,
 		);
 	}
 

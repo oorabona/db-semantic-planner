@@ -50,7 +50,16 @@ describe('#762 physical names through public ORM helpers', () => {
 		);
 		const pool = {
 			query: vi.fn(async (sql: string) => ({
-				rows: sql.includes('SELECT EXISTS') ? [{ exists: true }] : [],
+				rows: sql.includes('SELECT EXISTS')
+					? [{ exists: true }]
+					: sql.includes('SELECT indexname, tablename')
+						? [
+								{
+									indexname: 'user_profiles_display_name_idx',
+									tablename: 'user_profiles',
+								},
+							]
+						: [],
 			})),
 		} as unknown as Pool;
 		const adapter = createPgAdapter(pool, {
@@ -82,12 +91,12 @@ describe('#762 physical names through public ORM helpers', () => {
 		);
 		expect(calls[2]![1]).toEqual(['user_profiles', 'public']);
 		expect(calls[3]![1]).toEqual([
-			'user_profiles_display_name_idx',
+			['userProfilesDisplayNameIdx', 'user_profiles_display_name_idx'],
 			'user_profiles',
 			'public',
 		]);
 		expect(calls[4]![1]).toEqual([
-			'runtime_managed_idx',
+			['runtime_managed_idx'],
 			'user_profiles',
 			'public',
 		]);
@@ -209,7 +218,7 @@ describe('PgAdapter.indexExists()', () => {
 		const [sql, params] = catalogCall(pool);
 		expect(sql).toContain('pg_indexes');
 		expect(sql).toContain('EXISTS');
-		expect(params).toEqual(['idx_users_email', 'users', null]);
+		expect(params).toEqual([['idx_users_email'], 'users', null]);
 	});
 
 	it('returns false when index does not exist', async () => {
@@ -224,7 +233,7 @@ describe('PgAdapter.indexExists()', () => {
 		await adapter.indexExists('idx_foo', 'users', 'tenant_42');
 
 		const [, params] = catalogCall(pool);
-		expect(params).toEqual(['idx_foo', 'users', 'tenant_42']);
+		expect(params).toEqual([['idx_foo'], 'users', 'tenant_42']);
 	});
 
 	it('falls back to adapter schemaName when schema arg omitted', async () => {

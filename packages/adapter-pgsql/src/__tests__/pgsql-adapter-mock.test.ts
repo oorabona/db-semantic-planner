@@ -5281,7 +5281,7 @@ describe('PgAdapter.indexExists — false branch', () => {
 		await adapter.indexExists('my_idx', 'tbl');
 
 		const call = (pool.query as ReturnType<typeof vi.fn>).mock.calls[0];
-		expect(call![1]).toEqual(['my_idx', 'tbl', 'tenant_7']);
+		expect(call![1]).toEqual([['my_idx'], 'tbl', 'tenant_7']);
 	});
 
 	it('resolves the schema search_path-aware in-query when no adapter/explicit schema', async () => {
@@ -5292,7 +5292,7 @@ describe('PgAdapter.indexExists — false branch', () => {
 
 		// No schema passed (null); resolved in the query, not hard-coded 'public'.
 		const [sql, params] = catalogCall(pool);
-		expect(params).toEqual(['my_idx', 'tbl', null]);
+		expect(params).toEqual([['my_idx'], 'tbl', null]);
 		expect(sql).toContain('to_regclass');
 	});
 });

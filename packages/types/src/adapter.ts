@@ -919,13 +919,20 @@ export interface TableDDLGeneratorAdapter {
 	): string;
 
 	/**
-	 * Generate SQL for DROP INDEX.
+	 * Drop one index of `schemaName`, or one index of `table` in that schema.
+	 *
+	 * A string designates the live index of that exact name or the index that the
+	 * model declares under it. An entry that `listIndexes()` returned designates
+	 * the index of that exact name only. The adapter reads the live indexes first
+	 * and refuses, before it removes anything, when the target designates two
+	 * indexes, or none and `ifExists` is not set.
 	 */
-	generateDropIndex?(
-		name: string,
+	dropIndex?(
+		target: string | IndexInfo,
 		schemaName: string,
 		options?: DropIndexOptions,
-	): string;
+		table?: string,
+	): Promise<void>;
 
 	/**
 	 * List all indexes on a table, with optional name pattern filter.
@@ -937,7 +944,8 @@ export interface TableDDLGeneratorAdapter {
 	): Promise<IndexInfo[]>;
 
 	/**
-	 * Check whether an index with the given name exists on a table.
+	 * Check whether the table has an index that the name designates, with the
+	 * same matching as `dropIndex()`.
 	 */
 	indexExists?(name: string, table: string, schema?: string): Promise<boolean>;
 

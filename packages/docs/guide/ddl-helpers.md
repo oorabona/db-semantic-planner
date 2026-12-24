@@ -15,11 +15,21 @@ override.
 
 Helper arguments use the names declared by your schema. With PostgreSQL
 `dbCasing: 'snake_case'`, for example, `orm.tables.userProfiles` and
-`alterColumn('displayName', ...)` address `user_profiles.display_name`. A
-table-scoped index name is resolved when it is declared on that table; an
-undeclared index name is treated as an already-physical catalog name (useful
-for runtime-managed indexes). `orm.ddl.dropIndex()` resolves a declared name
-only when it is unique in the schema and otherwise also uses it as given.
+`alterColumn('displayName', ...)` address `user_profiles.display_name`.
+`indexes.create()` gives a declared index its database name and uses any other
+name as given.
+
+`indexes.drop()`, `indexes.exists()` and `orm.ddl.dropIndex()` read the live
+indexes first. The table helpers look at the indexes of their table, and
+`orm.ddl.dropIndex()` at those of the schema. A name designates the index of
+that exact name, or the index that your schema declares under it:
+
+- when only one of the two exists, `drop()` removes it;
+- when both exist and differ, `drop()` refuses, names both and removes nothing.
+  Pass the entry that `indexes.list()` returns: it designates that exact index;
+- when neither exists, `drop()` throws, or does nothing with `ifExists: true`.
+  `indexes.drop()` never removes an index of another table: the error names the
+  table that holds it.
 
 ## API
 
@@ -63,7 +73,7 @@ orm.tables.users.alterColumn(column, options)
 orm.tables.users.indexes.create(options)   // options: CreateIndexOptions → Promise<void>
 
 // Drop an index
-orm.tables.users.indexes.drop(name, options)  // name: string, options?: DropIndexOptions → Promise<void>
+orm.tables.users.indexes.drop(index, options)  // index: string | IndexInfo, options?: DropIndexOptions → Promise<void>
 
 // List indexes on the table
 orm.tables.users.indexes.list(options)
@@ -286,6 +296,6 @@ console.log(`embeddings table: ${(size / 1024 / 1024).toFixed(1)} MB`)
 - **`expression` in `CreateIndexOptions` is raw SQL** — it is not parameterized, and identifiers inside it are not rewritten. Use database column names after `dbCasing`; wrap non-function expression keys in their own parentheses as PostgreSQL requires.
 - **`using` and SQL-form `setDefault` in `AlterColumnOptions` are raw SQL** — `using`, `setDefault: { sql }` and a `setDefault` string ending in `()` are emitted as SQL, not parameterized. Write them in code; never build them from request data.
 - **`storageSize()` uses `pg_total_relation_size`** — this includes the table heap, indexes, and TOAST storage. For heap-only size use `pg_relation_size`.
-- **The adapter generates SQL for these DDL helpers.** Truncate, vacuum, alter-column and either index-drop helper require the corresponding adapter generator. Table-scoped drop prefers `generateTableDropIndex()` before `generateDropIndex()`; the global shortcut uses `generateDropIndex()`. PostgreSQL wrappers forward the `'execute'` argument when delegating `generateCreateIndex()` from an executing helper.
+- **The adapter generates SQL for these DDL helpers.** Truncate, vacuum and alter-column require the corresponding adapter generator. Both index-drop helpers require the adapter's `dropIndex()`, which reads the live indexes before it removes one. PostgreSQL wrappers forward the `'execute'` argument when delegating `generateCreateIndex()` from an executing helper.
 - **Adapter-backed identifier checks use the adapter's diagnostic.** PostgreSQL reports `InvalidIdentifierError` with the authored name and its role.
 - **`alterColumn` with `setNotNull: true`** triggers a full table scan in PostgreSQL to validate the constraint. On large tables, prefer adding a CHECK constraint first and then promoting it.

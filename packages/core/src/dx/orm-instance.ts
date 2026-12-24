@@ -236,38 +236,26 @@ function buildIndexAPI(
 			await a.executeDDL?.(sql);
 		},
 
-		async drop(name: string, options?: DropIndexOptions): Promise<void> {
+		async drop(
+			index: string | IndexInfo,
+			options?: DropIndexOptions,
+		): Promise<void> {
 			const a = requireAdapter();
 			if (options?.concurrently) {
 				assertOutsideTransaction(a, 'dropIndex', 'DROP INDEX CONCURRENTLY');
 			}
-			const ddlSchemaName = resolveDDLSchemaName(schemaName, a);
-			const sanitizedOptions = sanitizeDropIndexOptions(options);
-			const scopedDropGenerator = a as Adapter<unknown> & {
-				generateTableDropIndex?: (
-					table: string,
-					name: string,
-					schema: string,
-					options?: DropIndexOptions,
-				) => string;
-			};
-			let sql: string;
-			if (scopedDropGenerator.generateTableDropIndex) {
-				sql = scopedDropGenerator.generateTableDropIndex(
-					tableName,
-					name,
-					ddlSchemaName,
-					sanitizedOptions,
-				);
-			} else if (a.generateDropIndex) {
-				sql = a.generateDropIndex(name, ddlSchemaName, sanitizedOptions);
-			} else {
+			if (!a.dropIndex) {
 				throw new InvalidOperationError(
 					'indexes.drop',
-					'indexes.drop() requires an adapter that implements generateDropIndex().',
+					'indexes.drop() requires an adapter that implements dropIndex().',
 				);
 			}
-			await a.executeDDL?.(sql);
+			await a.dropIndex(
+				index,
+				resolveDDLSchemaName(schemaName, a),
+				sanitizeDropIndexOptions(options),
+				tableName,
+			);
 		},
 
 		async list(options?: { namePattern?: string }): Promise<IndexInfo[]> {
@@ -1216,19 +1204,17 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				// FIND-003: Validate index name and schema before building SQL
 				validateAdapterIdentifier(adapter, name, 'index');
 				const ddlSchemaName = resolveDDLSchemaName(schemaName, adapter);
-				const sanitizedOptions = sanitizeDropIndexOptions(options);
-				if (!adapter.generateDropIndex) {
+				if (!adapter.dropIndex) {
 					throw new InvalidOperationError(
 						'ddl.dropIndex',
-						'ddl.dropIndex() requires an adapter that implements generateDropIndex().',
+						'ddl.dropIndex() requires an adapter that implements dropIndex().',
 					);
 				}
-				const sql = adapter.generateDropIndex(
+				await adapter.dropIndex(
 					name,
 					ddlSchemaName,
-					sanitizedOptions,
+					sanitizeDropIndexOptions(options),
 				);
-				await adapter.executeDDL(sql);
 			},
 		},
 	};
