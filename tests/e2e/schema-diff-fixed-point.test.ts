@@ -2785,8 +2785,8 @@ export default { ...schema({}), model: new ModelIRImpl(
 			['year'],
 			[
 				`ALTER TABLE "${SCHEMA}"."orders" DROP CONSTRAINT IF EXISTS "orders_pkey";`,
-				`ALTER TABLE "${SCHEMA}"."orders_2024" DROP CONSTRAINT IF EXISTS "orders_2024_pkey";`,
-				`ALTER TABLE "${SCHEMA}"."orders_2024_q1" DROP CONSTRAINT IF EXISTS "orders_2024_q1_pkey";`,
+				`ALTER TABLE "${SCHEMA}"."orders_2024" DROP CONSTRAINT IF EXISTS "key of 2024";`,
+				`ALTER TABLE "${SCHEMA}"."orders_2024_q1" DROP CONSTRAINT IF EXISTS "key of q1";`,
 				`ALTER TABLE "${SCHEMA}"."orders" ADD CONSTRAINT "pk_orders" PRIMARY KEY ("year");`,
 			],
 			['year'],
@@ -2796,8 +2796,8 @@ export default { ...schema({}), model: new ModelIRImpl(
 			undefined,
 			[
 				`ALTER TABLE "${SCHEMA}"."orders" DROP CONSTRAINT IF EXISTS "orders_pkey";`,
-				`ALTER TABLE "${SCHEMA}"."orders_2024" DROP CONSTRAINT IF EXISTS "orders_2024_pkey";`,
-				`ALTER TABLE "${SCHEMA}"."orders_2024_q1" DROP CONSTRAINT IF EXISTS "orders_2024_q1_pkey";`,
+				`ALTER TABLE "${SCHEMA}"."orders_2024" DROP CONSTRAINT IF EXISTS "key of 2024";`,
+				`ALTER TABLE "${SCHEMA}"."orders_2024_q1" DROP CONSTRAINT IF EXISTS "key of q1";`,
 			],
 			undefined,
 		],
@@ -2808,7 +2808,9 @@ export default { ...schema({}), model: new ModelIRImpl(
 			await pool.query(
 				`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL, id integer NOT NULL, PRIMARY KEY (year, id)) PARTITION BY RANGE (year);
 				 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" FOR VALUES FROM (2024) TO (2025) PARTITION BY RANGE (year);
-				 CREATE TABLE "${SCHEMA}"."orders_2024_q1" PARTITION OF "${SCHEMA}"."orders_2024" FOR VALUES FROM (2024) TO (2025)`,
+				 CREATE TABLE "${SCHEMA}"."orders_2024_q1" PARTITION OF "${SCHEMA}"."orders_2024" FOR VALUES FROM (2024) TO (2025);
+				 ALTER TABLE "${SCHEMA}"."orders_2024" RENAME CONSTRAINT "orders_2024_pkey" TO "key of 2024";
+				 ALTER TABLE "${SCHEMA}"."orders_2024_q1" RENAME CONSTRAINT "orders_2024_q1_pkey" TO "key of q1"`,
 			);
 			const keys = async () =>
 				(
@@ -2846,23 +2848,59 @@ export default { ...schema({}), model: new ModelIRImpl(
 		},
 	);
 
-	it('reports the primary key of a partition whose parent is not compared (#1847)', async () => {
+	it('reports the primary key of a partition whose owner is not declared (#1847)', async () => {
 		const pool = await getTestPool();
 		await pool.query(
-			`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL, PRIMARY KEY (year)) PARTITION BY RANGE (year);
-			 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" FOR VALUES FROM (2024) TO (2025)`,
+			`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL) PARTITION BY RANGE (year);
+			 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" (PRIMARY KEY (year)) FOR VALUES FROM (2024) TO (2025) PARTITION BY RANGE (year);
+			 CREATE TABLE "${SCHEMA}"."orders_2024_q1" PARTITION OF "${SCHEMA}"."orders_2024" FOR VALUES FROM (2024) TO (2025)`,
 		);
-		await expect(
-			migratePgInternal(
-				pool,
-				model([table('orders_2024', [column('year', 'integer')])]),
-				{ schema: SCHEMA, initialize: 'adopt-existing' },
-			),
-		).rejects.toMatchObject({
-			refusal: 'adoption-refused',
-			changes: [{ kind: 'drop_primary_key', table: 'orders_2024' }],
-		});
+		const columns = [column('year', 'integer')];
+		const diff = await changes(
+			model([
+				table('orders', columns, {
+					partition: { strategy: 'RANGE', columns: ['year'] },
+				}),
+				table('orders_2024_q1', columns),
+			]),
+		);
+		expect(
+			diff.changes.filter(({ kind }) => kind === 'drop_primary_key'),
+		).toMatchObject([{ table: 'orders_2024_q1' }]);
 	});
+
+	it.each(['check', 'apply'] as const)(
+		'refuses to adopt a partition declared without its primary key, in %s mode (#1847)',
+		async (mode) => {
+			const pool = await getTestPool();
+			const columns = [column('year', 'integer')];
+			await migratePgInternal(pool, model([table('customers', columns)]), {
+				schema: SCHEMA,
+				initialize: 'pristine',
+			});
+			await pool.query(
+				`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL, PRIMARY KEY (year)) PARTITION BY RANGE (year);
+				 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" FOR VALUES FROM (2024) TO (2025)`,
+			);
+			await expect(
+				migratePgInternal(
+					pool,
+					model([
+						table('customers', columns),
+						table('orders', columns, {
+							primaryKey: 'year',
+							partition: { strategy: 'RANGE', columns: ['year'] },
+						}),
+						table('orders_2024', columns),
+					]),
+					{ schema: SCHEMA, initialize: 'adopt-existing', mode },
+				),
+			).rejects.toMatchObject({
+				refusal: 'adoption-refused',
+				changes: [{ kind: 'drop_primary_key', table: 'orders_2024' }],
+			});
+		},
+	);
 
 	it('annotates then refuses rendering a primary-key replacement under a live foreign key', async () => {
 		const pool = await getTestPool();

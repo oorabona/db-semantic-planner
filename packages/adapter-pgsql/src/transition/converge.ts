@@ -2976,9 +2976,6 @@ export async function convergePgPhysical(
 					: !standingAdoptionRelations.tables.has(physicalName)
 			)
 				continue;
-			const adoptionChanges = diff.changes.filter(
-				(change) => change.table === physicalName,
-			);
 			const address = {
 				scope: 'schema' as const,
 				engine: 'postgresql',
@@ -2995,6 +2992,24 @@ export async function convergePgPhysical(
 					[],
 					`declared adoption for ${physicalName} refuses ledger admission`,
 				);
+			// The adoption compares the table alone, so a partition declared without its
+			// primary key cannot rely there on the declaration of its parent.
+			const alone =
+				table.primaryKey === undefined
+					? await compareConvergeMaskedSchema({
+							executor: client,
+							physical,
+							model: modelForDeclaredAdoption(table),
+							externalIndexes,
+							declaredSequenceNames,
+							...(ownershipMask === undefined
+								? {}
+								: { ownership: ownershipMask }),
+						})
+					: diff;
+			const adoptionChanges = alone.changes.filter(
+				(change) => change.table === physicalName,
+			);
 			if (adoptionChanges.length > 0)
 				throw refusal(
 					'adoption-refused',

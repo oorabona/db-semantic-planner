@@ -1523,8 +1523,9 @@ function withInheritedForeignKey(
 
 /**
  * Whether a partition declared without its primary key keeps the one of its parent.
- * PostgreSQL refuses to remove it, and the declaration of the parent is enough. When an
- * ancestor loses its key, the partition's goes with it and the removal records its name.
+ * PostgreSQL refuses to remove it, and the declaration of the table that owns the key
+ * is enough. When that table loses its key, the partition's goes with it and the
+ * removal records its name.
  */
 function keepsInheritedPrimaryKey(
 	table: string,
@@ -1534,18 +1535,19 @@ function keepsInheritedPrimaryKey(
 ): boolean {
 	const catalog = dbTables.get(table)?.catalog;
 	if (catalog?.inheritedPrimaryKey !== true) return false;
-	const ancestors = catalog.ancestors.filter(
+	const has = (name: string, kind: ChangeKind) =>
+		changesOf(name).some((change) => change.kind === kind);
+	const owner = catalog.ancestors.find(
 		(ancestor) =>
-			ancestor.schema === catalog.schema && schema.tables.has(ancestor.name),
+			ancestor.schema !== catalog.schema ||
+			dbTables.get(ancestor.name)?.catalog?.inheritedPrimaryKey !== true,
 	);
 	return (
-		ancestors.length > 0 &&
-		!changesOf(table).some(({ kind }) => kind === 'add_primary_key') &&
-		ancestors.every(
-			({ name }) =>
-				!changesOf(name).some(({ kind }) => kind === 'drop_primary_key') ||
-				keepsInheritedPrimaryKey(name, schema, dbTables, changesOf),
-		)
+		owner !== undefined &&
+		owner.schema === catalog.schema &&
+		schema.tables.has(owner.name) &&
+		!has(owner.name, 'drop_primary_key') &&
+		!has(table, 'add_primary_key')
 	);
 }
 
