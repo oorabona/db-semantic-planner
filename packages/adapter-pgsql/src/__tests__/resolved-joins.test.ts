@@ -694,15 +694,16 @@ describe('#982: multi-hop relation joins', () => {
 			adapter: createPgCompileOnlyAdapter({ model: m.model }),
 		});
 		const employees = () => o.select('employees').columns(['id']);
-		const down =
-			"join('allReports'): 'allReports' is a recursive role, and a join reads one level. For one level, write join('reports'); to read the hierarchy, use include('allReports') or orm.recursive().";
+		const refusal = (path: string, role: string, direct: string, as: string) =>
+			`join('${path}'): '${role}' is a recursive role, and a join reads one level. For that level, join its direct role '${direct}' under the same alias, '${as}'. To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.`;
+		const down = refusal('allReports', 'allReports', 'reports', 'allReports');
 
 		it.each([
 			['descendants', () => employees().join('allReports'), down],
 			[
 				'ancestors, left and aliased',
 				() => employees().join('chain', { type: 'left', as: 'c' }),
-				"join('chain'): 'chain' is a recursive role, and a join reads one level. For one level, write join('manager'); to read the hierarchy, use include('chain') or orm.recursive().",
+				refusal('chain', 'chain', 'manager', 'c'),
 			],
 			[
 				'a table reference',
@@ -712,12 +713,12 @@ describe('#982: multi-hop relation joins', () => {
 			[
 				'the last hop of a path',
 				() => o.select('departments').join('head.allReports'),
-				"join('head.allReports'): 'allReports' is a recursive role, and a join reads one level. For one level, write join('head.reports'); to read the hierarchy, use orm.recursive().",
+				refusal('head.allReports', 'allReports', 'reports', 'head_allReports'),
 			],
 			[
-				'several hops of a path',
+				'the first of two recursive hops',
 				() => employees().join('allReports.chain'),
-				"join('allReports.chain'): 'allReports' is a recursive role, and a join reads one level. For one level, write join('reports.manager'); to read the hierarchy, use orm.recursive().",
+				refusal('allReports.chain', 'allReports', 'reports', 'allReports'),
 			],
 			[
 				'the body of a CTE',
@@ -735,6 +736,39 @@ describe('#982: multi-hop relation joins', () => {
 			],
 		])('%s', (_name, query, message) => {
 			expect(() => query().dump()).toThrow(new Error(message));
+		});
+
+		it('a role whose model names no direct role is refused without naming one', () => {
+			const own = (relation: RelationIR): RelationIR =>
+				relation.name === 'allReports'
+					? {
+							...relation,
+							recursive: {
+								direction: 'down',
+								maxDepth: 10,
+								through: 'allReports',
+							},
+						}
+					: relation;
+			const model = new Proxy(m.model, {
+				get(target, property) {
+					if (property === 'getRelationsFrom')
+						return (table: string) => target.getRelationsFrom(table).map(own);
+					const member = Reflect.get(target, property);
+					return typeof member === 'function' ? member.bind(target) : member;
+				},
+			});
+			const direct = createOrm({
+				model,
+				adapter: createPgCompileOnlyAdapter({ model }),
+			});
+			expect(() =>
+				direct.select('employees').join('allReports').dump(),
+			).toThrow(
+				new Error(
+					"join('allReports'): 'allReports' is a recursive role, and a join reads one level. To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.",
+				),
+			);
 		});
 
 		it('the direct role and a table joined under the name of the role compile', () => {

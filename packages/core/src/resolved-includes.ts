@@ -502,7 +502,6 @@ export function resolveReportIncludes(
 				`join('${relationPath}')`,
 			);
 		let table = intent.from;
-		const direct: string[] = [];
 		for (const [segmentIndex, segment] of segments.entries()) {
 			const relation = findDeclaredRelation(model, table, segment);
 			if (!relation) throw notFound(segmentIndex, table);
@@ -511,14 +510,14 @@ export function resolveReportIncludes(
 					`${table}.${relation.name}`,
 					'join',
 				);
-			direct.push(relation.recursive?.through ?? segment);
+			if (relation.recursive) {
+				const { through } = relation.recursive;
+				throw new Error(
+					`join('${relationPath}'): '${segment}' is a recursive role, and a join reads one level.${through === segment ? '' : ` For that level, join its direct role '${escapeDiagnosticText(through)}' under the same alias, '${aliases[segmentIndex]}'.`} To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.`,
+				);
+			}
 			table = relation.target;
 		}
-		const recursive = segments.find((segment, k) => segment !== direct[k]);
-		if (recursive !== undefined)
-			throw new Error(
-				`join('${relationPath}'): '${recursive}' is a recursive role, and a join reads one level. For one level, write join('${direct.join('.')}'); to read the hierarchy, use ${segments.length === 1 ? `include('${recursive}') or ` : ''}orm.recursive().`,
-			);
 		const resolved = resolveDeclaredRelationPath(model, intent.from, segments);
 		if (!resolved.ok)
 			throw notFound(resolved.segmentIndex, resolved.sourceTable);
