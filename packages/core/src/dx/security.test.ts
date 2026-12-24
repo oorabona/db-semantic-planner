@@ -46,7 +46,7 @@ const testSchema = schema({
 });
 
 describe('identifier validation without an adapter', () => {
-	const orm = createOrmInstance(testSchema.model, false, {});
+	const orm = createOrmInstance(testSchema.model, {});
 	const invalidName = 'bad name';
 	const invalidTable = /table name contains invalid characters/;
 	const invalidAlias = /alias name contains invalid characters/;
@@ -99,7 +99,7 @@ describe('audit-commit-1 security', () => {
 	// ==========================================================================
 
 	it('FIND-002: withSchema rejects injection string even without adapter', () => {
-		const orm = createOrmInstance(testSchema.model, false, {});
+		const orm = createOrmInstance(testSchema.model, {});
 		const injectionPayload = "public'; DROP TABLE users; --";
 
 		expect(() => orm.withSchema(injectionPayload)).toThrow(

@@ -216,7 +216,7 @@ and `users | select id, posts.title | limit posts 5` retain their behaviour.
 
 Each include column uses its explicit alias, or its declared model name when no alias is supplied. Physical database names never become payload keys: `dbCasing` affects SQL references only. This includes aliases that happen to equal a physical name and bigint read conversions, which run under the public key.
 
-A relation uses the requested include name at every depth. For example, `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, even when the model resolves that child to a relation named `post_comments`.
+A non-recursive include returns its rows under the relation's own name at every depth; a recursive one keeps the name you wrote. For example, `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`. The name is one that the table declares, or that `schema()` derives: see [Relation names](./includes.md#relation-names).
 
 NQL's unaliased `relation.column` label is a default flat label, not an explicit alias. Flat SQL uses that label subject to the transport byte limit; nested JSON uses the column's declared name. The compiled shape records the emitted flat label. An explicit `as` supplies the public column key.
 

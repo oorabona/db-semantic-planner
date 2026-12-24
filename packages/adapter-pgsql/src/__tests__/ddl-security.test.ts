@@ -698,7 +698,9 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			tables: new Map(),
 			enums: new Map(),
 			sequences: new Map(),
-			extensions: ['pgcrypto"; DROP TABLE users --'],
+			extensions: [
+				{ name: 'pgcrypto"; DROP TABLE users --', schema: 'public' },
+			],
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
@@ -713,7 +715,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			tables: new Map(),
 			enums: new Map(),
 			sequences: new Map(),
-			extensions: ['bad ext; DROP TABLE users'],
+			extensions: [{ name: 'bad ext; DROP TABLE users', schema: 'public' }],
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
@@ -728,7 +730,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			tables: new Map(),
 			enums: new Map(),
 			sequences: new Map(),
-			extensions: ['pgcrypto'],
+			extensions: [{ name: 'pgcrypto', schema: 'public' }],
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
@@ -743,7 +745,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			tables: new Map(),
 			enums: new Map(),
 			sequences: new Map(),
-			extensions: ['pg_trgm'],
+			extensions: [{ name: 'pg_trgm', schema: 'public' }],
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
@@ -758,7 +760,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			tables: new Map(),
 			enums: new Map(),
 			sequences: new Map(),
-			extensions: ['vector'],
+			extensions: [{ name: 'vector', schema: 'public' }],
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
@@ -773,7 +775,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			tables: new Map(),
 			enums: new Map(),
 			sequences: new Map(),
-			extensions: ['uuid-ossp'],
+			extensions: [{ name: 'uuid-ossp', schema: 'public' }],
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
@@ -788,12 +790,14 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			tables: new Map(),
 			enums: new Map(),
 			sequences: new Map(),
-			extensions: ['uuid-ossp'],
+			extensions: [{ name: 'uuid-ossp', schema: 'public' }],
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
 		const ddl = generateDDL(model, { dialectCapabilities: buildCaps() });
-		expect(ddl).toContain('CREATE EXTENSION IF NOT EXISTS "uuid-ossp";');
+		expect(ddl).toContain(
+			'CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA "public";',
+		);
 	});
 
 	it('allows legitimate extension name: postgis-raster (hyphenated)', async () => {
@@ -802,7 +806,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			tables: new Map(),
 			enums: new Map(),
 			sequences: new Map(),
-			extensions: ['postgis-raster'],
+			extensions: [{ name: 'postgis-raster', schema: 'public' }],
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
@@ -826,7 +830,7 @@ describe('SEC-005-migration: extension name injection via migration path (change
 			table: '',
 			destructive: false,
 			details: '',
-			meta: { extension },
+			meta: { extension, schema: 'public' },
 		};
 		return {
 			changes: [change],
@@ -846,7 +850,7 @@ describe('SEC-005-migration: extension name injection via migration path (change
 			table: '',
 			destructive: true,
 			details: '',
-			meta: { extension },
+			meta: { extension, schema: 'public' },
 		};
 		return {
 			changes: [change],
@@ -879,12 +883,16 @@ describe('SEC-005-migration: extension name injection via migration path (change
 
 	it('allows legitimate extension name in create_extension (UP): uuid-ossp', () => {
 		const sql = generateMigrationSQL(makeCreateExtensionDiff('uuid-ossp'), {});
-		expect(sql).toContain('CREATE EXTENSION IF NOT EXISTS "uuid-ossp";');
+		expect(sql).toContain(
+			'CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA "public";',
+		);
 	});
 
 	it('allows legitimate extension name in create_extension (UP): pgcrypto', () => {
 		const sql = generateMigrationSQL(makeCreateExtensionDiff('pgcrypto'), {});
-		expect(sql).toContain('CREATE EXTENSION IF NOT EXISTS "pgcrypto";');
+		expect(sql).toContain(
+			'CREATE EXTENSION IF NOT EXISTS "pgcrypto" WITH SCHEMA "public";',
+		);
 	});
 
 	// -- UP: drop_extension --------------------------------------------------
@@ -928,7 +936,9 @@ describe('SEC-005-migration: extension name injection via migration path (change
 
 	it('allows legitimate extension name in drop_extension DOWN: pgcrypto', () => {
 		const sql = generateDownSQL(makeDropExtensionDiff('pgcrypto'));
-		expect(sql).toContain('CREATE EXTENSION IF NOT EXISTS "pgcrypto";');
+		expect(sql).toContain(
+			'CREATE EXTENSION IF NOT EXISTS "pgcrypto" WITH SCHEMA "public";',
+		);
 	});
 
 	// -- Empty-string regression (M-1 / M-2): empty '' must reach validateExtensionName ---

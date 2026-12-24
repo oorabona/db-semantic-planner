@@ -2103,7 +2103,7 @@ describe('Extensions and sequences in DDL', () => {
 			]),
 			new Map(),
 			undefined,
-			['uuid-ossp'],
+			[{ name: 'uuid-ossp', schema: 'public' }],
 		);
 		const stmts = generateDDL(model);
 		const extIdx = stmts.findIndex((s) => s.includes('CREATE EXTENSION'));
@@ -2114,12 +2114,16 @@ describe('Extensions and sequences in DDL', () => {
 
 	it('should emit correct CREATE EXTENSION statement', () => {
 		const model = new ModelIRImpl(new Map(), new Map(), undefined, [
-			'pgcrypto',
-			'uuid-ossp',
+			{ name: 'pgcrypto', schema: 'public' },
+			{ name: 'uuid-ossp', schema: 'public' },
 		]);
 		const stmts = generateDDL(model);
-		expect(stmts).toContain('CREATE EXTENSION IF NOT EXISTS "pgcrypto";');
-		expect(stmts).toContain('CREATE EXTENSION IF NOT EXISTS "uuid-ossp";');
+		expect(stmts).toContain(
+			'CREATE EXTENSION IF NOT EXISTS "pgcrypto" WITH SCHEMA "public";',
+		);
+		expect(stmts).toContain(
+			'CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA "public";',
+		);
 	});
 
 	it('should emit CREATE SEQUENCE before tables', () => {
@@ -2201,7 +2205,7 @@ describe('Extensions and sequences in DDL', () => {
 			]),
 			new Map(),
 			undefined,
-			['uuid-ossp'],
+			[{ name: 'uuid-ossp', schema: 'public' }],
 			new Map([['order_seq', seq]]),
 		);
 		const stmts = generateDDL(model);
@@ -2327,7 +2331,7 @@ describe('DDL Generation with Capabilities (CAPS-003)', () => {
 			new Map([['orders', table]]),
 			new Map(),
 			new Map([['status', { name: 'status', values: ['active', 'inactive'] }]]),
-			['uuid-ossp'],
+			[{ name: 'uuid-ossp', schema: 'public' }],
 			new Map([
 				['order_seq', { name: 'order_seq', startWith: 1, incrementBy: 1 }],
 			]),

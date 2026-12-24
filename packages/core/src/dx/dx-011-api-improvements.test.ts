@@ -202,11 +202,10 @@ describe('DX-011: API Improvements', () => {
 				const ormStrict = createOrm({
 					adapter: createMockAdapter(),
 					schema: testSchema,
-					strictMode: true,
 				});
 				const query = ormStrict.select('users').include('authoredPosts');
 
-				// Should NOT throw AmbiguousRelationError because 'authoredPosts' is exact relation name
+				// Accepted because 'authoredPosts' is exact relation name
 				expect(() => query.plan()).not.toThrow();
 			});
 		});

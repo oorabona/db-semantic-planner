@@ -14,6 +14,7 @@ import {
 	createPgAdapter,
 	createPgPhysicalModel,
 	generateMigrationSQL as generatePhysicalMigrationSQL,
+	migratePg,
 } from '@dbsp/adapter-pgsql';
 import {
 	compareSchemata,
@@ -28,6 +29,7 @@ import {
 	rangeOverlaps,
 	schema,
 } from '@dbsp/core';
+import type { ExtensionIR } from '@dbsp/types';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -437,6 +439,67 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 		).toHaveLength(0);
 	});
 
+	it.each([
+		'dbsp_type_home.shade',
+		'"dbsp_type_home"."shade"',
+		'public.dbsp_type_shade',
+		'"public".dbsp_type_shade',
+	])('creates and keeps a column declared %s', async (dbType) => {
+		const target = 'dbsp_type_home';
+		const pool = await getTestPool();
+		const dropPublicType = () =>
+			pool.query('DROP DOMAIN IF EXISTS public.dbsp_type_shade CASCADE');
+		await dropSchema(target);
+		await dropPublicType();
+		await createSchema(target);
+		try {
+			await pool.query(`CREATE DOMAIN ${target}.shade AS text`);
+			await pool.query('CREATE DOMAIN public.dbsp_type_shade AS text');
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema: target,
+				model: schema({
+					paint: {
+						id: { type: 'integer', primaryKey: true },
+						tint: { type: 'string', dbType },
+					},
+				}).model,
+			});
+			const migrate = async () =>
+				(
+					await migratePg(
+						pool,
+						{ physical },
+						{ mode: 'apply', initialize: 'pristine' },
+					)
+				).kind;
+			expect(await migrate()).toBe('applied');
+			expect(await migrate()).toBe('no-drift');
+			const adapter = await createPgsqlAdapterForSchema(target);
+			const compare = async () =>
+				generatePhysicalMigrationSQL(
+					await comparePgDatabaseSchema(adapter, physical, {}),
+				);
+			expect(await compare()).toEqual([]);
+
+			// A type of the same name in another schema is still a change.
+			await pool.query(`DROP SCHEMA IF EXISTS ${TENANT_SCHEMA}_types CASCADE`);
+			await pool.query(`CREATE SCHEMA ${TENANT_SCHEMA}_types`);
+			const name = dbType.includes('public') ? 'dbsp_type_shade' : 'shade';
+			await pool.query(`CREATE DOMAIN ${TENANT_SCHEMA}_types.${name} AS text`);
+			await pool.query(
+				`ALTER TABLE ${target}.paint ALTER COLUMN tint TYPE ${TENANT_SCHEMA}_types.${name}`,
+			);
+			expect(await compare()).toEqual([
+				`ALTER TABLE "dbsp_type_home"."paint" ALTER COLUMN "tint" TYPE ${dbType};`,
+			]);
+		} finally {
+			await dropSchema(`${TENANT_SCHEMA}_types`);
+			await dropSchema(target);
+			await dropPublicType();
+		}
+	});
+
 	it('converges with or without a declaration of the implicit plpgsql extension', async () => {
 		const target = 'dbsp_implicit_plpgsql';
 		await createSchema(target);
@@ -451,7 +514,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 			expect(before).toEqual([{ oid: expect.any(Number), extname: 'plpgsql' }]);
 			const otherExtensions =
 				(await adapter.introspect({ schema: target })).extensions ?? [];
-			const desired = (extensions: string[]) =>
+			const desired = (extensions: readonly ExtensionIR[]) =>
 				createPgPhysicalModel({
 					mode: 'logical',
 					schema: target,
@@ -462,9 +525,12 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 						{ extensions },
 					).model,
 				});
-			const compare = (extensions: string[]) =>
+			const compare = (extensions: readonly ExtensionIR[]) =>
 				comparePgDatabaseSchema(adapter, desired(extensions));
-			const declared = [...otherExtensions, 'plpgsql'];
+			const declared = [
+				...otherExtensions,
+				{ name: 'plpgsql', schema: 'pg_catalog' },
+			];
 			const statements = generatePhysicalMigrationSQL(await compare(declared));
 			expect(statements).toEqual([
 				'CREATE TABLE "dbsp_implicit_plpgsql"."widgets" (\n  "id" INTEGER NOT NULL,\n  CONSTRAINT "pk_widgets" PRIMARY KEY ("id")\n);',

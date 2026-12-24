@@ -3137,10 +3137,11 @@ export async function convergePgPhysical(
 			const isDiagnostic = (change: SchemaChange) =>
 				change.kind === 'foreign_key_not_enforced' ||
 				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
 				needsDataMigration(change);
 			const sortKey = (change: SchemaChange) =>
-				`${change.table}\u0000${String(change.meta?.liveName)}`;
+				`${change.table}\u0000${String(change.meta?.liveName ?? change.meta?.extension)}`;
 			const diagnostics = rejected
 				.filter(isDiagnostic)
 				.sort((left, right) =>

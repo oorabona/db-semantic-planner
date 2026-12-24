@@ -9,6 +9,85 @@ This guide shows how to use the pgvector and ParadeDB extension helpers that shi
 PostgreSQL installs `plpgsql` by default. dbsp leaves it unmanaged and ignores it
 when it appears in a schema's extension list.
 
+## Declaring an extension
+
+An extension is declared with the schema it is installed in, the one `CREATE EXTENSION ... WITH SCHEMA` names. Most
+extensions put their types, functions and operators there; some also use schemas of their own:
+
+```typescript
+// doctest: typecheck
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+import { schema } from '@dbsp/core';
+
+const db = schema(
+  { documents: { id: 'integer', embedding: { type: 'text', dbType: 'vector(768)' } } },
+  undefined,
+  undefined,
+  { extensions: [{ name: 'vector', schema: 'public' }] },
+);
+const statements = generateDDL(
+  createPgPhysicalModel({ mode: 'logical', model: db.model, schema: 'app' }),
+);
+if (statements[0] !== 'CREATE EXTENSION IF NOT EXISTS "vector" WITH SCHEMA "public";') {
+  throw new Error(`unexpected statement: ${statements[0]}`);
+}
+```
+
+`generateDDL` gives, before the statement of the table:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS "vector" WITH SCHEMA "public";
+```
+
+- **The schema is yours to choose.** dbsp has no default for it, uses the name as written (`dbCasing` does not map
+  it) and never replaces it with the target schema. For an extension that is already installed, declare the schema it
+  is in: `SELECT extname, nspname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace`.
+- **The schema must exist.** dbsp renders no `CREATE SCHEMA` for an extension: create it first (example below).
+- **Column types are resolved through the `search_path`.** `vector(768)` above carries no schema, so the roles that
+  run the DDL and the queries need the extension's schema on their `search_path`, with the right to use it. `public`
+  usually is; it must come before any schema that holds another type of the same name. When such a homonym exists,
+  write the schema in the column type: `dbType: 'public.vector(768)'`.
+- **Extensions are created in the declared order.** Put a required extension (`cube`) before the one that needs it
+  (`earthdistance`).
+
+Some extensions accept one schema only. ParadeDB's `pg_search` goes into `paradedb`, which has to be created first:
+
+```typescript
+// doctest: real-db-only — installs an extension that a stock PostgreSQL does not have
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+import { schema } from '@dbsp/core';
+
+const search = schema({}, undefined, undefined, {
+  extensions: [{ name: 'pg_search', schema: 'paradedb' }],
+});
+const physical = createPgPhysicalModel({ mode: 'logical', model: search.model, schema: 'public' });
+
+const [install] = generateDDL(physical);
+if (install !== 'CREATE EXTENSION IF NOT EXISTS "pg_search" WITH SCHEMA "paradedb";') {
+  throw new Error(`unexpected statement: ${install}`);
+}
+await pool.query('CREATE SCHEMA IF NOT EXISTS paradedb');
+await pool.query(install);
+```
+
+### Extensions in a comparison
+
+`comparePgDatabaseSchema` compares the declared schema with the installed one. The changes carry both the name and the
+schema of the extension:
+
+| `kind` | `meta` | SQL |
+|--------|--------|-----|
+| `create_extension` | `{ extension: 'hstore', schema: 'managed' }`: the declared schema | `CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "managed";` |
+| `drop_extension` (only with `ignoreUnmanagedExtensions: false`) | `{ extension: 'hstore', schema: 'managed' }`: the schema read before the removal | `DROP EXTENSION "hstore";`. PostgreSQL refuses it while something that the plan does not remove uses the extension. `generateDownSQL` gives the `CREATE EXTENSION` above |
+| `extension_schema_mismatch` | `{ extension: 'hstore', schema: 'managed', installedSchema: 'tenant' }` | none |
+
+Writing the `CREATE EXTENSION` of a change that carries no schema is refused: compare the database again.
+
+`extension_schema_mismatch` means that the extension is installed in another schema than the declared one. dbsp does not
+move it, because moving it changes names that other schemas use. Either run
+`ALTER EXTENSION "hstore" SET SCHEMA "managed"`, or declare the schema it is installed in, since some extensions cannot
+be moved. Until then `dbsp verify` reports an error, and `dbsp plan`, `dbsp apply --schema-file` and `migratePg` refuse.
+
 ## When
 
 Use extensions when you need PostgreSQL-native capabilities beyond standard SQL:

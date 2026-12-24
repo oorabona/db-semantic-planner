@@ -97,7 +97,7 @@ describe('existsSubquery / notExistsSubquery — SELECT pipeline', () => {
 		expect(() =>
 			(orm as any).select('communities').where(notExists('files')).dump(),
 		).toThrow(
-			"notExists('files'): no relation 'files' is declared on table 'communities'. Use notExistsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+			"notExists('files'): 'files' is not a relation of table 'communities'. Table 'communities' has no relation. Use notExistsSubquery(orm.select(...)) with a projection-free body for a NOT EXISTS over an undeclared or uncorrelated subquery.",
 		);
 	});
 

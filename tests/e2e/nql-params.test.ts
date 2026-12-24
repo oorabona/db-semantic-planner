@@ -402,7 +402,7 @@ projected_posts
 			| select id
 			| bind projected_authors
 projected_authors
-			| select id, author_posts.title as titles
+			| select id, posts.title as titles
 			| order by id`;
 		const dump = readNqlDump(query);
 		const rows = await query.all();
@@ -450,7 +450,7 @@ projected_authors
 			| select id
 			| bind projected_authors
 projected_authors
-			| select id, author_posts.content as contents`.all();
+			| select id, posts.content as contents`.all();
 
 		// Duplicate content ordering is intentional: deterministic identity/PK ordering
 		// is deferred to #192 increment 2 (include hydration), so this loose array
@@ -476,11 +476,11 @@ projected_authors
 		const orm = createOrm({ schema: blogSchema, adapter, hooks }).withSchema(
 			SCHEMA,
 		);
-		await orm.nql`authors | where id = ${1} | select id, author_posts.*`.all();
-		await orm.nql`authors | where id = ${1} | select id, author_posts.*`.run();
+		await orm.nql`authors | where id = ${1} | select id, posts.*`.all();
+		await orm.nql`authors | where id = ${1} | select id, posts.*`.run();
 		expect(keys).toEqual([
-			['author_posts', 'id'],
-			['author_posts_json', 'id'],
+			['id', 'posts'],
+			['id', 'posts_json'],
 		]);
 		// The same rows: hydrated for all(), raw transport for run().
 		const posts = [
@@ -510,8 +510,8 @@ projected_authors
 			},
 		];
 		expect(seen).toEqual([
-			{ id: 1, author_posts: posts },
-			{ id: 1, author_posts_json: posts },
+			{ id: 1, posts: posts },
+			{ id: 1, posts_json: posts },
 		]);
 	});
 
@@ -529,27 +529,25 @@ projected_authors
 		const query = orm.nql<{
 			id: number;
 			name: string;
-			author_posts: Array<{ id: number; title: string; authorId: number }>;
+			posts: Array<{ id: number; title: string; authorId: number }>;
 		}>`authors
 			| where id = ${1} or id = ${emptyAuthorId}
 			| select id, name
 			| bind projected_authors
 projected_authors
-			| select *, author_posts.*
+			| select *, posts.*
 			| order by id`;
 		const dump = readNqlDump(query);
 		const rows = await query.all();
 
 		expect(dump.sql).toBe(
-			"WITH projected_authors AS (SELECT authors.id, authors.name FROM nql_params_e2e.authors WHERE authors.id = $1 OR authors.id = $2) SELECT projected_authors.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'content', __t__.content, 'authorId', __t__.author_id, 'published', __t__.published, 'createdAt', __t__.created_at) ORDER BY __t__.id ASC NULLS LAST) FROM nql_params_e2e.posts AS __t__ WHERE __t__.author_id = projected_authors.id), '[]'::json) AS author_posts_json FROM projected_authors ORDER BY projected_authors.id ASC",
+			"WITH projected_authors AS (SELECT authors.id, authors.name FROM nql_params_e2e.authors WHERE authors.id = $1 OR authors.id = $2) SELECT projected_authors.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'content', __t__.content, 'authorId', __t__.author_id, 'published', __t__.published, 'createdAt', __t__.created_at) ORDER BY __t__.id ASC NULLS LAST) FROM nql_params_e2e.posts AS __t__ WHERE __t__.author_id = projected_authors.id), '[]'::json) AS posts_json FROM projected_authors ORDER BY projected_authors.id ASC",
 		);
 		const alice = rows.find((row) => row.id === 1);
-		expect(alice?.author_posts).toHaveLength(3);
-		expect(alice?.author_posts.map((post) => post.id)).toEqual([1, 2, 4]);
-		expect(rows.find((row) => row.id === emptyAuthorId)?.author_posts).toEqual(
-			[],
-		);
-		expect(rows[0]).not.toHaveProperty('author_posts_json');
+		expect(alice?.posts).toHaveLength(3);
+		expect(alice?.posts.map((post) => post.id)).toEqual([1, 2, 4]);
+		expect(rows.find((row) => row.id === emptyAuthorId)?.posts).toEqual([]);
+		expect(rows[0]).not.toHaveProperty('posts_json');
 	});
 
 	it('executes binding-final multi-level hasMany includes as nested arrays', async () => {
@@ -573,23 +571,23 @@ projected_authors
 		const query = orm.nql<{
 			id: number;
 			name: string;
-			author_posts: Array<{
+			posts: Array<{
 				id: number;
 				title: string;
 				authorId: number;
-				post_comments: Array<{ id: number; postId: number; content: string }>;
+				comments: Array<{ id: number; postId: number; content: string }>;
 			}>;
 		}>`authors
 			| where id = ${1} or id = ${emptyAuthorId}
 			| select id, name
 			| bind projected_authors
 projected_authors
-			| select *, author_posts.post_comments.*`;
+			| select *, posts.comments.*`;
 		const dump = readNqlDump(query);
 		const rows = await query.all();
 
 		expect(dump.sql).toBe(
-			"WITH projected_authors AS (SELECT authors.id, authors.name FROM nql_params_e2e.authors WHERE authors.id = $1 OR authors.id = $2) SELECT projected_authors.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'content', __t__.content, 'authorId', __t__.author_id, 'published', __t__.published, 'createdAt', __t__.created_at) || jsonb_build_object('post_comments', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'postId', __t1__.post_id, 'authorName', __t1__.author_name, 'content', __t1__.content, 'createdAt', __t1__.created_at) ORDER BY __t1__.id ASC NULLS LAST) FROM nql_params_e2e.comments AS __t1__ WHERE __t1__.post_id = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM nql_params_e2e.posts AS __t__ WHERE __t__.author_id = projected_authors.id), '[]'::json) AS author_posts_json FROM projected_authors",
+			"WITH projected_authors AS (SELECT authors.id, authors.name FROM nql_params_e2e.authors WHERE authors.id = $1 OR authors.id = $2) SELECT projected_authors.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'content', __t__.content, 'authorId', __t__.author_id, 'published', __t__.published, 'createdAt', __t__.created_at) || jsonb_build_object('comments', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'postId', __t1__.post_id, 'authorName', __t1__.author_name, 'content', __t1__.content, 'createdAt', __t1__.created_at) ORDER BY __t1__.id ASC NULLS LAST) FROM nql_params_e2e.comments AS __t1__ WHERE __t1__.post_id = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM nql_params_e2e.posts AS __t__ WHERE __t__.author_id = projected_authors.id), '[]'::json) AS posts_json FROM projected_authors",
 		);
 		if (dump.plan === undefined) throw new Error('Expected a query plan');
 		expect(
@@ -597,19 +595,17 @@ projected_authors
 		).toEqual(['include[0]', 'include[0].include[0]']);
 
 		const alice = rows.find((row) => row.id === 1);
-		expect(alice?.author_posts).toEqual(expect.any(Array));
-		const postOne = alice?.author_posts.find((post) => post.id === 1);
-		expect(postOne?.post_comments.map((comment) => comment.id)).toEqual([
+		expect(alice?.posts).toEqual(expect.any(Array));
+		const postOne = alice?.posts.find((post) => post.id === 1);
+		expect(postOne?.comments.map((comment) => comment.id)).toEqual([
 			1, 2, 3, 9,
 		]);
-		const noCommentPost = alice?.author_posts.find(
+		const noCommentPost = alice?.posts.find(
 			(post) => post.id === noCommentPostId,
 		);
-		expect(noCommentPost?.post_comments).toEqual([]);
-		expect(rows.find((row) => row.id === emptyAuthorId)?.author_posts).toEqual(
-			[],
-		);
-		expect(rows[0]).not.toHaveProperty('author_posts_json');
+		expect(noCommentPost?.comments).toEqual([]);
+		expect(rows.find((row) => row.id === emptyAuthorId)?.posts).toEqual([]);
+		expect(rows[0]).not.toHaveProperty('posts_json');
 	});
 
 	it('executes binding-final belongsTo includes as nested objects and nulls', async () => {

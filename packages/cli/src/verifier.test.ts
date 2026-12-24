@@ -879,3 +879,31 @@ describe('formatVerifyResult', () => {
 		expect(output).toContain('1 warning(s)');
 	});
 });
+
+describe('extension installed in another schema', () => {
+	it('reports an error of its own type and escapes its terminal text', () => {
+		const withSchema = (schema: string): ModelIR => ({
+			...makeModel([]),
+			extensions: [{ name: 'hstore', schema }],
+		});
+		const result = verifyFromDiff(
+			compareSchemata(withSchema('managed'), withSchema('ten\nant')),
+			[],
+			[],
+		);
+
+		expect(result.valid).toBe(false);
+		expect(result.issues).toEqual([
+			{
+				severity: 'error',
+				type: 'extension_schema_mismatch',
+				table: '',
+				message:
+					'extension "hstore": it is installed in schema "ten\nant", not "managed"; move it with ALTER EXTENSION "hstore" SET SCHEMA "managed", or declare it in schema "ten\nant" (some extensions cannot be moved)',
+			},
+		]);
+		expect(formatVerifyResult(result)).toContain(
+			'installed in schema "ten\\nant", not "managed"',
+		);
+	});
+});
