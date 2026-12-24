@@ -80,6 +80,7 @@ import {
 	isManagedIndex,
 	type LiveForeignKeyState,
 	needsDataMigration,
+	orderPartitionTrees,
 	ReferencedKeyRemovalError,
 	type SchemaChange,
 	type SchemaDiff,
@@ -2386,7 +2387,10 @@ export function generateDownMigrationSQL(
 	// DOWN mirrors UP's filter first: rollback may only reverse changes the
 	// forward migration actually applied. It still applies its own rollback-side
 	// destructiveness filter below.
-	const changes = changesAppliedByUp(diff, options);
+	const changes = orderPartitionTrees(
+		changesAppliedByUp(diff, options),
+		'down',
+	);
 	const indexContext = indexContextFromOptions(options);
 
 	const phases = groupByPhase(changes);

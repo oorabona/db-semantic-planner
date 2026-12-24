@@ -237,6 +237,9 @@ export function allocatePgAutomaticIndexes(
 			lookups.get(pgIndexAddressKey(table.name, column)) ?? []
 		).flatMap((name) => {
 			if (reserved.has(name)) return [];
+			// PostgreSQL named the part of a parent's index, and keeps it.
+			if (options.facts?.attachedIndexNames?.has(name))
+				return [{ name, priority: 0, ordinal: 0 }];
 			const physical = nameOrdinal(physicalStem, name);
 			const legacy = nameOrdinal(logicalStem, name);
 			if (physical !== undefined)
