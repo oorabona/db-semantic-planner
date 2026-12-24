@@ -303,6 +303,8 @@ describe('a number inside an NQL expression is a constant PostgreSQL types (#183
 		['round(salary / -7.0, 2)', 'round(employees.salary / -7.0, 2)', '-14.29'],
 		['salary / 7', 'employees.salary / 7', 14],
 		['5.0', '5.0', '5.0'],
+		['-7.0', '-7.0', '-7.0'],
+		['007.50', '7.50', '7.50'],
 		// The scale of a constant is part of its value.
 		['salary * 1.50', 'employees.salary * 1.50', '150.00'],
 		['round(7.0, 2)', 'round(7.0, 2)', '7.00'],
@@ -351,6 +353,11 @@ describe('a number inside an NQL expression is a constant PostgreSQL types (#183
 			'COALESCE(lead(employees.salary, $1, 0.50) OVER (ORDER BY employees.id ASC), 0)',
 			'0.50',
 		],
+		[
+			'coalesce(lead(salary, 1, 0) over (order by id), 99)',
+			'COALESCE(lead(employees.salary, $1, 0) OVER (ORDER BY employees.id ASC), 99)',
+			0,
+		],
 	])('takes the default in %s as written', async (written, constant, value) => {
 		const db = await orm();
 		const query = db.nql([
@@ -364,15 +371,33 @@ describe('a number inside an NQL expression is a constant PostgreSQL types (#183
 	});
 
 	it.each([
-		['coalesce(name, 0)', "coalesce(name, '0')", '0'],
+		[
+			'coalesce(name, 0)',
+			"coalesce(name, '0')",
+			{
+				sql: `SELECT COALESCE(employees.name, 0) AS n FROM ${SCHEMA}.employees`,
+				params: [],
+			},
+			{
+				code: '42804',
+				message: 'COALESCE types text and integer cannot be matched',
+			},
+		],
 		[
 			'lag(name, 1, 0) over (order by id)',
 			"lag(name, 1, '0') over (order by id)",
-			'0',
+			{
+				sql: `SELECT lag(employees.name, $1, 0) OVER (ORDER BY employees.id ASC) AS n FROM ${SCHEMA}.employees`,
+				params: [1],
+			},
+			{
+				code: '42883',
+				message: 'function lag(text, unknown, integer) does not exist',
+			},
 		],
 	])(
 		'takes the digits of %s quoted beside text',
-		async (bare, quoted, value) => {
+		async (bare, quoted, statement, refusal) => {
 			await (await getTestPool()).query(
 				`UPDATE ${SCHEMA}.employees SET name = NULL`,
 			);
@@ -381,10 +406,35 @@ describe('a number inside an NQL expression is a constant PostgreSQL types (#183
 				db.nql([
 					`employees | select ${text} as n`,
 				] as unknown as TemplateStringsArray);
-			await expect(query(bare).all()).rejects.toBeInstanceOf(Error);
-			expect(await query(quoted).all()).toEqual([{ n: value }]);
+			expect(query(bare).dump()).toMatchObject(statement);
+			await expect(query(bare).all()).rejects.toMatchObject(refusal);
+			expect(await query(quoted).all()).toEqual([{ n: '0' }]);
 		},
 	);
+
+	it('types an interpolated number from the other operand', async () => {
+		const db = await orm();
+		const seven = 7;
+		const integer = db.nql`employees | select salary / ${seven} as n`;
+		expect(integer.dump()).toMatchObject({
+			sql: `SELECT employees.salary / $1 AS n FROM ${SCHEMA}.employees`,
+			params: [7],
+		});
+		expect(await integer.all()).toEqual([{ n: 14 }]);
+		const factor = 1.5;
+		await expect(
+			db.nql`employees | select salary * ${factor} as n`.all(),
+		).rejects.toMatchObject({
+			code: '22P02',
+			message: 'invalid input syntax for type integer: "1.5"',
+		});
+		const numeric = db.nql`employees | select salary * (0.0 + ${factor}) as n`;
+		expect(numeric.dump()).toMatchObject({
+			sql: `SELECT employees.salary * (0.0 + $1) AS n FROM ${SCHEMA}.employees`,
+			params: [1.5],
+		});
+		expect(await numeric.all()).toEqual([{ n: '150.0' }]);
+	});
 
 	it('assigns and compares with a decimal in arithmetic', async () => {
 		const db = await orm();
