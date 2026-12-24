@@ -14,6 +14,7 @@ import {
 	eq,
 	every,
 	exists,
+	existsSubquery,
 	fn,
 	gt,
 	InvalidOperationError,
@@ -29,7 +30,6 @@ import {
 	notExists,
 	param,
 	raw,
-	rawExists,
 	ref,
 	resetLogger,
 	rowNumber,
@@ -771,12 +771,12 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 		},
 	);
 
-	it('AC44 unambiguous-body-kept rawExists and HAVING', () => {
+	it('AC44 unambiguous-body-kept existsSubquery and HAVING', () => {
 		expect(
 			writingsOrm
 				.select('users')
 				.where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'posts',
@@ -823,7 +823,7 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 			writingsOrm
 				.select('comments')
 				.where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'users',
@@ -943,7 +943,7 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 	});
 
 	it('AC45 having-builder-body-kept', () => {
-		const body = rawExists(
+		const body = existsSubquery(
 			// An issued builder body is accepted at runtime; its type lacks the
 			// SubqueryBuilder shape (#994).
 			plainOrm
@@ -1338,11 +1338,11 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 		);
 	});
 
-	it('AC4 / rawExists (A5)', () => {
+	it('AC4 / existsSubquery (A5)', () => {
 		expectDump(
 			() =>
 				b.select('nodes').where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'nodes',
@@ -1384,7 +1384,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 		expectDump(
 			() =>
 				d.select('users').where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'comments',
@@ -1402,7 +1402,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			() =>
 				d.select('users').where(
 					exists('writings', {
-						where: rawExists(
+						where: existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'comments',
@@ -1416,11 +1416,11 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 		);
 	});
 
-	it('AC4 / rawNotExists (Q1)', () => {
+	it('AC4 / notExistsSubquery (Q1)', () => {
 		expectDump(
 			() =>
 				b.select('nodes').where({
-					kind: 'rawNotExists',
+					kind: 'notExistsSubquery',
 					subquery: { type: 'select', from: 'nodes', where: L() },
 				}),
 			'SELECT nodes.* FROM nodes WHERE NOT (EXISTS (SELECT 1 FROM nodes AS nodes_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes_sq.parent_id = nodes_exists_0.id AND nodes_exists_0.label = $1)))',
@@ -1537,7 +1537,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 		);
 	});
 
-	it('AC4 / local-rawExists (E26)', () => {
+	it('AC4 / local-existsSubquery (E26)', () => {
 		expectDump(
 			() =>
 				d
@@ -1545,7 +1545,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 					.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 					.query(
 						d.select('posts').where(
-							rawExists(
+							existsSubquery(
 								new SubqueryExpression({
 									type: 'select',
 									from: 'recent',
@@ -1933,7 +1933,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 		expectDump(
 			() =>
 				d.select('users').where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'posts',
@@ -1984,7 +1984,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 		expectDump(
 			() =>
 				b.select('nodes').where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'nodes',
@@ -2038,7 +2038,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			() =>
 				b.select('nodes').where(
 					some(nodes.children, (k: Any) =>
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'nodes',
@@ -2073,7 +2073,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 				b.select('nodes').where(
 					and(
 						exists('children', { where: leaf }),
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'nodes',
@@ -2354,7 +2354,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 				df
 					.select('users')
 					.where(
-						rawExists(
+						existsSubquery(
 							df.select('comments').where(eq(U.writings.published, true)),
 						),
 					),
@@ -2369,7 +2369,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 				df
 					.select('users')
 					.where(
-						rawExists(
+						existsSubquery(
 							df
 								.select('comments')
 								.withoutDefaultFilters()
@@ -2875,7 +2875,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			),
 		).toThrow(
 			new Error(
-				"exists('posts'): no relation 'posts' is declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+				"exists('posts'): no relation 'posts' is declared on table 'users'. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 			),
 		);
 	});
@@ -2978,7 +2978,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			() =>
 				bi.select('nodes').include('parent', {
 					join: 'left',
-					where: rawExists(
+					where: existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'items',
