@@ -965,6 +965,8 @@ async function compareLiveSchema(
 			liveForeignKeyFacts,
 			liveUniqueConstraints:
 				observedPgConstraints(rawDatabaseModel)?.unique ?? [],
+			desiredUniqueConstraints:
+				observedPgConstraints(desiredModel)?.unique ?? [],
 			...(options?.skipExistingFkIndexCreates === undefined
 				? {}
 				: { skipExistingFkIndexCreates: options.skipExistingFkIndexCreates }),

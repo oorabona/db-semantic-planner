@@ -851,6 +851,7 @@ function generatedPostconditionForChangeUnchecked(input: {
 		change.kind === 'drop_foreign_key' ||
 		change.kind === 'drop_index' ||
 		change.kind === 'drop_check_constraint' ||
+		change.kind === 'drop_unique_constraint' ||
 		change.kind === 'drop_enum' ||
 		change.kind === 'drop_extension' ||
 		change.kind === 'drop_sequence' ||
@@ -952,6 +953,7 @@ export function assertDeclarableChangeKind(
 		case 'add_check_constraint':
 		case 'drop_check_constraint':
 		case 'add_unique_constraint':
+		case 'drop_unique_constraint':
 		case 'create_enum':
 		case 'alter_enum_add_value':
 		case 'drop_enum':
@@ -1105,6 +1107,7 @@ export function addressForChange(input: {
 		case 'drop_check_constraint':
 			return constraint(nestedName(meta, 'check', change.kind));
 		case 'add_unique_constraint':
+		case 'drop_unique_constraint':
 			return constraint(nestedName(meta, 'uniqueConstraint', change.kind));
 		case 'create_enum':
 		case 'alter_enum_add_value':

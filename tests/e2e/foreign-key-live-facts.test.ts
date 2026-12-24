@@ -848,7 +848,7 @@ async function handWritten(
 	const schema = quoteIdent(prepared.schema);
 	await sql(
 		prepared,
-		`CREATE TABLE ${schema}.fk_parent (id integer PRIMARY KEY, a integer, b integer, UNIQUE (a, b));
+		`CREATE TABLE ${schema}.fk_parent (id integer PRIMARY KEY, a integer, b integer, CONSTRAINT fk_parent_a_b_key UNIQUE (a, b));
 		 CREATE TABLE ${schema}.fk_room (id int4range, held daterange, PRIMARY KEY (id, held WITHOUT OVERLAPS));
 		 CREATE TABLE ${schema}.fk_child (id integer PRIMARY KEY, parent_id integer, other_id integer, room int4range, held daterange${columns});
 		 CREATE INDEX fk_child_parent_id_index ON ${schema}.fk_child (parent_id);`,
@@ -888,6 +888,13 @@ async function compared(
 						table.name === 'fk_child'
 							? declare(table.foreignKeys)
 							: table.foreignKeys,
+					...(table.name === 'fk_parent'
+						? {
+								uniqueConstraints: [
+									{ name: 'fk_parent_a_b_key', columns: ['a', 'b'] },
+								],
+							}
+						: {}),
 				})),
 			),
 		}),

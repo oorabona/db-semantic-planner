@@ -77,6 +77,11 @@ import {
 import {
 	addUniqueConstraintChange,
 	compareUniqueConstraints,
+	declaredCopyMismatch,
+	desiredUniqueConstraints,
+	uniqueConstraintAddress,
+	uniqueConstraintCopies,
+	uniqueConstraintForChange,
 	uniqueIndexHolds,
 	uniqueIndexMismatch,
 } from './unique-constraint.js';
@@ -120,6 +125,7 @@ export type ChangeKind =
 	| 'drop_check_constraint'
 	// UNIQUE constraints over several columns; the mismatch is diagnostic-only
 	| 'add_unique_constraint'
+	| 'drop_unique_constraint'
 	| 'unique_constraint_mismatch'
 	// ENUM types
 	| 'create_enum'
@@ -260,6 +266,8 @@ export interface CompareSchemataOptions {
 	 * The live UNIQUE constraints over several columns, when `db` is a copy that lost those of its introspection.
 	 */
 	readonly liveUniqueConstraints?: readonly PgObservedUniqueConstraint[];
+	/** The same for `schema`, when it is a copy of an introspected model. */
+	readonly desiredUniqueConstraints?: readonly PgObservedUniqueConstraint[];
 	/** Internal callers must already pass physical names; this value is ignored. */
 	dbCasing?: DbCasing;
 	/** Authored standalone-sequence names retained by the physical-model boundary. */
@@ -316,7 +324,8 @@ export class ExpressionCanonicalizationUnavailableError extends Error {
 export type ReferencedKeyKind =
 	| 'unique_index'
 	| 'primary_key'
-	| 'column_unique';
+	| 'column_unique'
+	| 'unique_constraint';
 
 export interface ReferencedKeyRemovalConflict {
 	readonly keyKind: ReferencedKeyKind;
@@ -325,6 +334,8 @@ export interface ReferencedKeyRemovalConflict {
 	readonly keyName?: string;
 	readonly referencingTable: string;
 	readonly foreignKeyColumns: readonly string[];
+	/** The foreign key is not in the database: the same diff adds it. */
+	readonly foreignKeyAdded?: true;
 }
 
 /**
@@ -515,6 +526,19 @@ export function compareSchemata(
 		(constraint) => constraint.table,
 	);
 
+	const desiredUniqueByTable = groupFacts(
+		desiredUniqueConstraints(
+			schema.tables.values(),
+			options?.desiredUniqueConstraints ??
+				observedPgConstraints(schema)?.unique,
+			(table) => dbTables.has(table),
+		),
+		(constraint) => constraint.table,
+	);
+	const copiesOf = uniqueConstraintCopies(
+		[...liveUniqueByTable.values()].flat(),
+	);
+
 	// 1. Tables that exist in schema but not in DB → create_table
 	for (const [name, schemaTable] of schemaTables) {
 		const readdress = declaredReaddresses.get(name);
@@ -612,7 +636,7 @@ export function compareSchemata(
 				});
 			}
 			changes.push(
-				...declaredPgUniqueConstraints(schemaTable).map(
+				...(desiredUniqueByTable.get(name) ?? []).map(
 					addUniqueConstraintChange,
 				),
 			);
@@ -692,10 +716,22 @@ export function compareSchemata(
 			namedLogicalPlan,
 		);
 		const uniqueConstraints = compareUniqueConstraints(
-			schemaTable,
+			desiredUniqueByTable.get(name) ?? [],
 			liveUniqueByTable.get(name) ?? [],
 		);
-		changes.push(...uniqueConstraints.mismatches);
+		changes.push(
+			...uniqueConstraints.mismatches,
+			...uniqueConstraints.undeclared.map((removal) => {
+				const { uniqueConstraint } = removal.meta;
+				return (
+					declaredCopyMismatch(
+						uniqueConstraint,
+						copiesOf(uniqueConstraint),
+						(table) => desiredUniqueByTable.get(table) ?? [],
+					) ?? removal
+				);
+			}),
+		);
 		compareIndexes(
 			schemaTable,
 			dbTable,
@@ -787,8 +823,38 @@ export function compareSchemata(
 		...change,
 		destructive: change.destructive,
 	}));
+	const uniqueOf = (kind: ChangeKind) =>
+		classifiedChanges.flatMap((change) => {
+			const constraint =
+				change.kind === kind ? uniqueConstraintForChange(change) : undefined;
+			return constraint ? [constraint] : [];
+		});
+	const added = uniqueOf('add_unique_constraint');
+	const dropped = new Set(
+		uniqueOf('drop_unique_constraint')
+			.flatMap((constraint) => [constraint, ...copiesOf(constraint)])
+			.map(uniqueConstraintAddress),
+	);
+	// The constraints of a table once the changes ran: a mismatch changes nothing.
+	const uniqueAfter = (table: string) => [
+		...(liveUniqueByTable.get(table) ?? []).filter(
+			(constraint) => !dropped.has(uniqueConstraintAddress(constraint)),
+		),
+		...added.filter((constraint) => constraint.table === table),
+	];
 	const annotatedChanges = annotateLookupDependentColumnRemovals(
-		annotateReferencedKeyRemovals(classifiedChanges, db, options?.schema),
+		annotateReferencedKeyRemovals(
+			annotateUniqueConstraintRemovals(classifiedChanges),
+			db,
+			options?.schema,
+			copiesOf,
+			(table, columns) =>
+				uniqueAfter(table).some(
+					(constraint) =>
+						!constraint.deferrable &&
+						sameColumnSet(constraint.columns, columns),
+				) || hasKeyOn(schemaTables.get(table), columns),
+		),
 	);
 	return {
 		changes: annotatePartialIndexNameConflicts(annotatedChanges, dbTables),
@@ -916,6 +982,9 @@ export function annotatePartialIndexNameConflicts(
 			typeof change.meta.constraintName === 'string'
 		) {
 			releases.set(change.meta.constraintName, change);
+		} else if (change.kind === 'drop_unique_constraint') {
+			const constraint = uniqueConstraintForChange(change);
+			if (constraint) releases.set(constraint.name, change);
 		}
 	}
 	return changes.map((change) => {
@@ -935,37 +1004,147 @@ export function annotatePartialIndexNameConflicts(
 	});
 }
 
+/** Whether the table has a primary key or a unique index that a foreign key can reference. */
+function hasKeyOn(
+	table: TableIR | undefined,
+	columns: readonly string[],
+): boolean {
+	if (table === undefined) return false;
+	const { primaryKey } = table;
+	return (
+		(primaryKey !== undefined &&
+			sameColumnSet(
+				typeof primaryKey === 'string' ? [primaryKey] : primaryKey,
+				columns,
+			)) ||
+		table.indexes.some((index) => isQualifyingUniqueIndex(index, columns))
+	);
+}
+
+/**
+ * What depends on the removal of a UNIQUE constraint: a creation that takes its
+ * name exists only if the removal runs, and the constraint cannot be added back
+ * once one of its columns is removed too.
+ */
+function annotateUniqueConstraintRemovals(
+	changes: readonly SchemaChange[],
+): readonly SchemaChange[] {
+	const released = new Set<string>();
+	const droppedColumns = new Map<string, Set<string>>();
+	for (const change of changes) {
+		if (change.kind === 'drop_unique_constraint') {
+			const constraint = uniqueConstraintForChange(change);
+			if (constraint) released.add(constraint.name);
+		} else if (change.kind === 'drop_column' && change.column !== undefined) {
+			const columns = droppedColumns.get(change.table) ?? new Set();
+			droppedColumns.set(change.table, columns.add(change.column));
+		}
+	}
+	if (released.size === 0) return changes;
+	return changes.map((change) => {
+		if (change.kind === 'drop_unique_constraint') {
+			const constraint = uniqueConstraintForChange(change);
+			const lost = [
+				...(constraint?.columns ?? []),
+				...(constraint?.include ?? []),
+			].filter((column) => droppedColumns.get(change.table)?.has(column));
+			return lost.length === 0
+				? change
+				: { ...change, meta: { ...change.meta, droppedColumns: lost } };
+		}
+		const index =
+			change.kind === 'create_index' ? indexForChange(change) : undefined;
+		const name =
+			index === undefined
+				? change.kind === 'add_unique_constraint'
+					? uniqueConstraintForChange(change)?.name
+					: undefined
+				: indexReplacementKey(change.table, index);
+		return name !== undefined && released.has(name)
+			? { ...change, destructive: true }
+			: change;
+	});
+}
+
 function annotateReferencedKeyRemovals(
 	changes: readonly SchemaChange[],
 	db: ModelIR,
-	comparedSchema = 'public',
+	comparedSchema: string | undefined,
+	copiesOf: ReturnType<typeof uniqueConstraintCopies>,
+	keepsKey: (table: string, columns: readonly string[]) => boolean,
 ): readonly SchemaChange[] {
-	return changes.map((change) => {
+	const addedForeignKeys = changes.flatMap((change) => {
+		const fk = change.meta?.fk as ForeignKeyIR | undefined;
+		return fk !== undefined &&
+			(change.kind === 'add_foreign_key' || change.kind === 'alter_foreign_key')
+			? [{ change, table: change.table, fk }]
+			: [];
+	});
+	const afterRemoval = new Set<SchemaChange>();
+	const annotated = changes.map((change) => {
 		const removal = referencedKeyRemovalForChange(change);
 		if (removal === undefined) return change;
 
 		const conflicts: ReferencedKeyRemovalConflict[] = [];
+		const constraint =
+			change.kind === 'drop_unique_constraint'
+				? uniqueConstraintForChange(change)
+				: undefined;
+		const removals = [
+			removal,
+			...(constraint === undefined ? [] : copiesOf(constraint)).map((copy) => ({
+				...removal,
+				table: copy.table,
+				keyName: copy.name,
+			})),
+		];
+		const removedKeyOf = (foreignKey: ForeignKeyIR) =>
+			isLocalReference(foreignKey.references, comparedSchema)
+				? removals.find(
+						({ table, keyColumns }) =>
+							foreignKey.references.table === table &&
+							sameColumnSet(foreignKey.references.columns, keyColumns),
+					)
+				: undefined;
 		for (const referencingTable of db.tables.values()) {
 			for (const foreignKey of referencingTable.foreignKeys) {
-				if (
-					foreignKey.references.table !== removal.table ||
-					!isLocalReference(foreignKey.references, comparedSchema) ||
-					!sameColumnSet(foreignKey.references.columns, removal.keyColumns)
-				)
-					continue;
+				const removed = removedKeyOf(foreignKey);
+				if (removed === undefined) continue;
 				conflicts.push({
-					...removal,
+					...removed,
 					referencingTable: referencingTable.name,
 					foreignKeyColumns: foreignKey.columns,
 				});
 			}
 		}
+		// A foreign key this diff adds needs the key too, unless another one stays.
+		const referenced = conflicts.length > 0;
+		if (constraint !== undefined)
+			for (const { change: addition, table, fk } of addedForeignKeys) {
+				const removed = removedKeyOf(fk);
+				if (removed === undefined) continue;
+				afterRemoval.add(addition);
+				if (referenced || keepsKey(removed.table, fk.references.columns))
+					continue;
+				conflicts.push({
+					...removed,
+					referencingTable: table,
+					foreignKeyColumns: fk.columns,
+					foreignKeyAdded: true,
+				});
+			}
 		if (conflicts.length === 0) return change;
 		return {
 			...change,
 			meta: { ...change.meta, referencedBy: conflicts },
 		};
 	});
+	// Added before the removal, such a foreign key could use the removed key.
+	return afterRemoval.size === 0
+		? annotated
+		: annotated.map((change) =>
+				afterRemoval.has(change) ? { ...change, destructive: true } : change,
+			);
 }
 
 type ReferencedKeyRemoval = Omit<
@@ -1016,6 +1195,18 @@ function referencedKeyRemovalForChange(
 				};
 	}
 
+	if (change.kind === 'drop_unique_constraint') {
+		const constraint = uniqueConstraintForChange(change);
+		return constraint === undefined
+			? undefined
+			: {
+					keyKind: 'unique_constraint',
+					table: change.table,
+					keyColumns: constraint.columns,
+					keyName: constraint.name,
+				};
+	}
+
 	return undefined;
 }
 
@@ -1045,11 +1236,20 @@ function formatReferencedKeyRemovalConflict(
 		unique_index: 'unique index',
 		primary_key: 'primary key',
 		column_unique: 'unique constraint',
+		unique_constraint: 'unique constraint',
 	}[conflict.keyKind];
 	const namedKey =
 		conflict.keyName === undefined
 			? key
 			: `${key} ${formatDiagnosticIdentifier(conflict.keyName)}`;
+	if (conflict.foreignKeyAdded)
+		return (
+			`Refusing to remove ${namedKey} on ${formatDiagnosticIdentifier(conflict.table)} ` +
+			`${formatDiagnosticColumns(conflict.keyColumns)}: the new foreign key ` +
+			`${formatDiagnosticIdentifier(conflict.referencingTable)}${formatDiagnosticColumns(conflict.foreignKeyColumns)} ` +
+			'references these columns, and the schema gives them no other key that a foreign key can use. ' +
+			`Declare a primary key, or a unique index or constraint that is not deferrable, on these columns of ${formatDiagnosticIdentifier(conflict.table)}, or remove the foreign key from the schema.`
+		);
 	return (
 		`Refusing to remove or replace ${namedKey} on ${formatDiagnosticIdentifier(conflict.table)} ` +
 		`${formatDiagnosticColumns(conflict.keyColumns)}: foreign key ` +
@@ -1380,6 +1580,7 @@ function partitionedObjectEffect({
 		case 'drop_primary_key':
 		case 'drop_check_constraint':
 		case 'drop_foreign_key':
+		case 'drop_unique_constraint':
 			return 'remove';
 		case 'alter_column_nullable':
 			return meta?.nullable === true ? 'remove' : 'add';
@@ -3379,6 +3580,7 @@ function buildSummary(changes: readonly SchemaChange[]): DiffSummary {
 			case 'drop_primary_key':
 			case 'drop_foreign_key':
 			case 'drop_check_constraint':
+			case 'drop_unique_constraint':
 				constraints.dropped++;
 				break;
 			case 'alter_foreign_key':

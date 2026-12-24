@@ -1114,6 +1114,31 @@ describe('PostgreSQL generated managed-step manifest', () => {
 		});
 	});
 
+	it('records that a removed UNIQUE constraint is absent', () => {
+		expect(
+			generatedPostconditionForChange({
+				change: {
+					kind: 'drop_unique_constraint',
+					table: 'orders',
+					destructive: true,
+					details: 'removed constraint',
+					meta: {
+						uniqueConstraint: {
+							table: 'orders',
+							name: 'orders_pair',
+							columns: ['account_id', 'total'],
+							include: [],
+							nullsNotDistinct: false,
+							deferrable: false,
+							initiallyDeferred: false,
+						},
+					},
+				},
+				schema: 'public',
+			})?.value,
+		).toMatchObject({ declaration: { kind: 'absent' } });
+	});
+
 	it('refuses non-boolean CHECK notValid and unused index opclass keys', () => {
 		expect(() =>
 			generatedPostconditionForChange({

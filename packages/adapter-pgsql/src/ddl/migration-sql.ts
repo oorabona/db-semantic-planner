@@ -407,6 +407,7 @@ function isChangeSupported(
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'drop_unique_constraint':
 			return true;
 		case 'extension_schema_mismatch':
 			return caps.supportsDDLExtensions === true;
@@ -654,8 +655,17 @@ function assertNoRetainedLookupAddressReuse(
 	projected: readonly SchemaChange[],
 	schemaName: string | undefined,
 ): void {
-	const retained = new Set<string>();
+	const retained = new Map<string, string>();
 	for (const change of allChanges) {
+		if (change.kind === 'drop_unique_constraint') {
+			const constraint = uniqueConstraintForChange(change);
+			if (constraint)
+				retained.set(
+					constraint.name,
+					`the UNIQUE constraint of ${escapeDiagnosticText(change.table)} that it leaves in place holds it. Remove the constraint first, or render the destructive changes too.`,
+				);
+			continue;
+		}
 		const lookup = change.meta?.retiredAutomaticLookup as
 			| { readonly schema?: string }
 			| undefined;
@@ -667,7 +677,10 @@ function assertNoRetainedLookupAddressReuse(
 				lookup.schema === undefined ||
 				lookup.schema === schemaName)
 		)
-			retained.add(index.name);
+			retained.set(
+				index.name,
+				'a retained foreign-key lookup holds it. Submit the foreign-key retirement and name reuse separately.',
+			);
 	}
 	if (retained.size === 0) return;
 	for (const change of projected) {
@@ -676,7 +689,7 @@ function assertNoRetainedLookupAddressReuse(
 			.find((claim) => retained.has(claim));
 		if (name !== undefined)
 			throw new Error(
-				`Cannot reuse relation name ${escapeDiagnosticText(name)} in a non-destructive migration while a retained foreign-key lookup holds it. Submit the foreign-key retirement and name reuse separately.`,
+				`Cannot reuse relation name ${escapeDiagnosticText(name)} in a non-destructive migration while ${retained.get(name)}`,
 			);
 	}
 }
@@ -884,6 +897,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 		case 'drop_policy':
 		case 'drop_foreign_key':
 		case 'drop_check_constraint':
+		case 'drop_unique_constraint':
 			return 0;
 		case 'drop_index':
 			return 1;
@@ -1679,6 +1693,10 @@ function changeToUpSQL(
 			const constraint = uniqueConstraintForChange(change);
 			return constraint && addUniqueConstraintSQL(constraint, schemaName);
 		}
+		case 'drop_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return constraint && dropUniqueConstraintSQL(constraint, schemaName);
+		}
 		case 'validate_constraint':
 			return upValidateConstraint(change, schemaName);
 		case 'foreign_key_not_enforced':
@@ -2075,6 +2093,20 @@ function changeToDownSQL(
 			return {
 				sql: constraint && dropUniqueConstraintSQL(constraint, schemaName),
 				destructive: true,
+			};
+		}
+		case 'drop_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			const lost = change.meta?.droppedColumns;
+			if (constraint && Array.isArray(lost))
+				return {
+					sql: `-- WARNING: Cannot reverse drop_unique_constraint "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(constraint.name)}" -- this migration also removes ${lost.map((column) => `"${sanitizeCommentText(String(column))}"`).join(', ')}`,
+					destructive: true,
+				};
+			return {
+				sql: constraint && addUniqueConstraintSQL(constraint, schemaName),
+				// Allowlisted: re-adds the dropped constraint from metadata.
+				destructive: false,
 			};
 		}
 
