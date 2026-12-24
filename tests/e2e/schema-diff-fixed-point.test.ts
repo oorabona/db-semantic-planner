@@ -804,12 +804,10 @@ export default { ...schema({}), model: new ModelIRImpl(
 					}),
 				);
 				const modelDiff = await changes(requested);
-				const expected = [
-					dropping
-						? `DROP INDEX IF EXISTS ${qualified('root_lookup')};`
-						: createParent,
-					`CREATE INDEX "by_parent" ON ${qualified(leaf)} ("parent_id");`,
-				];
+				const createLeaf = `CREATE INDEX "by_parent" ON ${qualified(leaf)} ("parent_id");`;
+				const expected = dropping
+					? [`DROP INDEX IF EXISTS ${qualified('root_lookup')};`, createLeaf]
+					: [createLeaf, createParent];
 				const leafIndexes = [
 					{
 						name: 'by_parent',
