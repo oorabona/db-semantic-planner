@@ -368,7 +368,7 @@ try {
     { id: 2, author_posts: [] },
   ]);
   await expect(after.select('users').include('posts').all()).rejects.toThrow(
-    "'posts' is not a relation of table 'users'. Relations to 'posts': 'author_posts', 'editor_posts'."
+    "'posts' is not a relation of table 'users'. One of its relations may be meant: 'author_posts' (posts.author_id), 'editor_posts' (posts.editor_id)."
   );
 } finally {
   await blogPool.query('DROP SCHEMA blog CASCADE');

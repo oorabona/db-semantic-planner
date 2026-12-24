@@ -66,7 +66,7 @@ describe('resolved joins authority', () => {
 		expect
 			.soft(() => orm.select('calls').join('missing').plan())
 			.toThrow(
-				"join('missing'): 'missing' is not a relation of table 'calls'. Relations: 'caller'.",
+				"join('missing'): 'missing' is not a relation of table 'calls'. Relations: 'caller' (callerId -> users).",
 			);
 		const m = schema(
 			{

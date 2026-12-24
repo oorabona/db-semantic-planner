@@ -715,7 +715,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'users.posts hasMany posts (writer_id)',
 				],
 				refused: {
-					'users.posts': `include('posts'): 'posts' is not a relation of table 'users'. Relations to 'posts': 'editor_posts', 'writer_posts'.`,
+					'users.posts': `include('posts'): 'posts' is not a relation of table 'users'. One of its relations may be meant: 'editor_posts' (posts.editor_id), 'writer_posts' (posts.writer_id).`,
 				},
 				after: [
 					'posts.editor belongsTo users (editor_id)',
@@ -733,7 +733,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'users.posts hasMany posts (writer_id)',
 				],
 				refused: {
-					'posts.writer': `include('writer'): 'writer' is not a relation of table 'posts'. Relations: 'writer_teams', 'writer_users'.`,
+					'posts.writer': `include('writer'): 'writer' is not a relation of table 'posts'. Relations: 'writer_teams' (writer_id -> teams), 'writer_users' (writer_id -> users).`,
 				},
 				after: [
 					'posts.writer_teams belongsTo teams (writer_id)',
@@ -751,8 +751,8 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'users.posts hasMany posts (writer_id)',
 				],
 				refused: {
-					'posts.writer': `include('writer'): 'writer' is not a relation of table 'posts'. Relations: 'writer_id_users_code', 'writer_id_users_id'.`,
-					'users.posts': `include('posts'): 'posts' is not a relation of table 'users'. Relations to 'posts': 'writer_id_posts_code', 'writer_id_posts_id'.`,
+					'posts.writer': `include('writer'): 'writer' is not a relation of table 'posts'. Relations: 'writer_id_users_code' (writer_id -> users), 'writer_id_users_id' (writer_id -> users).`,
+					'users.posts': `include('posts'): 'posts' is not a relation of table 'users'. One of its relations may be meant: 'writer_id_posts_code' (posts.writer_id), 'writer_id_posts_id' (posts.writer_id).`,
 				},
 				after: [
 					'posts.writer_id_users_code belongsTo users (writer_id)',
@@ -788,8 +788,8 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'users.posts hasMany posts (writer_id)',
 				],
 				refused: {
-					'posts.tenant': `include('tenant'): 'tenant' is not a relation of table 'posts'. Relations: 'tenant_lead_members', 'tenant_team_members', 'writer'.`,
-					'members.posts': `include('posts'): 'posts' is not a relation of table 'members'. Relations to 'posts': 'tenant_lead_posts', 'tenant_team_posts'.`,
+					'posts.tenant': `include('tenant'): 'tenant' is not a relation of table 'posts'. Relations: 'tenant_lead_members' (tenant_id+lead_id -> members), 'tenant_team_members' (tenant_id+team_id -> members), 'writer' (writer_id -> users).`,
+					'members.posts': `include('posts'): 'posts' is not a relation of table 'members'. One of its relations may be meant: 'tenant_lead_posts' (posts.tenant_id+lead_id), 'tenant_team_posts' (posts.tenant_id+team_id).`,
 				},
 				after: [
 					'members.tenant_lead_posts hasMany posts (tenant_id,lead_id)',
@@ -813,7 +813,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'users.writer_posts hasMany posts (writer_id)',
 				],
 				refused: {
-					'users.writer_posts': `include('writer_posts'): 'writer_posts' is not a relation of table 'users'. Write 'user_writer_posts', or name this relation 'writer_posts' in the schema with inverse.`,
+					'users.writer_posts': `include('writer_posts'): 'writer_posts' is not a relation of table 'users'. One of its relations may be meant: 'user_writer_posts' (writer_posts.user_id), 'editor_posts' (posts.editor_id), 'writer_id_posts_id' (posts.writer_id).`,
 				},
 				after: [
 					'posts.editor belongsTo users (editor_id)',
@@ -839,7 +839,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'users.writer_posts hasMany posts (writer_id)',
 				],
 				refused: {
-					'posts.ownerTeam': `include('ownerTeam'): 'ownerTeam' is not a relation of table 'posts'. Did you mean 'owner_team'?`,
+					'posts.ownerTeam': `include('ownerTeam'): 'ownerTeam' is not a relation of table 'posts'. One of its relations may be meant: 'owner_team' (owner_team_id -> users), 'ownerTeam_parent' (ownerTeamId -> posts), 'posts' (posts.ownerTeamId), 'ownerTeam_teams' (ownerTeamId -> teams), 'writer' (writer_id -> users).`,
 				},
 				after: [
 					'posts.ownerTeam_parent belongsTo posts (ownerTeamId)',
@@ -936,6 +936,71 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					notes: [note],
 				},
 			]);
+		});
+
+		it('proposes names that read the table and column given with them (#1814)', async () => {
+			await run(`
+				CREATE TABLE teams (id integer PRIMARY KEY);
+				CREATE TABLE users (id integer PRIMARY KEY);
+				CREATE TABLE posts (
+					id integer PRIMARY KEY,
+					writer_id integer REFERENCES users,
+					editor_id integer REFERENCES users,
+					"ownerTeamId" integer REFERENCES teams REFERENCES posts,
+					owner_team_id integer REFERENCES users
+				);
+				CREATE TABLE writer_posts (id integer PRIMARY KEY, user_id integer REFERENCES users);
+				INSERT INTO teams VALUES (10);
+				INSERT INTO users VALUES (1), (2), (3);
+				INSERT INTO posts VALUES (10, 1, 2, 10, 3);
+				INSERT INTO writer_posts VALUES (20, 1);
+			`);
+			const adapter = createPgAdapter(await getTestPool(), {
+				schemaName: NAMES_SCHEMA,
+			});
+			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
+			const orm = createOrm({ schema, adapter });
+			/** What each proposed name reads for the first row of the table. */
+			async function proposed(table: string, name: string) {
+				const query = orm.select(table).orderBy('id');
+				const { message } = await query
+					.include(name)
+					.all()
+					.then(
+						() => expect.unreachable('the former name is refused'),
+						(error: Error) => error,
+					);
+				const read: Record<string, unknown> = {};
+				for (const [text, relation = ''] of message
+					.split('may be meant: ')[1]
+					?.matchAll(/'([^']+)' \([^)]+\)/g) ?? []) {
+					const [row] = await query.include(relation).all();
+					read[text] = (row as Record<string, unknown>)[relation];
+				}
+				return read;
+			}
+			const post = {
+				id: 10,
+				writer_id: 1,
+				editor_id: 2,
+				ownerTeamId: 10,
+				owner_team_id: 3,
+			};
+
+			expect(await proposed('users', 'writer_posts')).toEqual({
+				"'user_writer_posts' (writer_posts.user_id)": [{ id: 20, user_id: 1 }],
+				"'editor_posts' (posts.editor_id)": [],
+				"'owner_team_posts' (posts.owner_team_id)": [],
+				"'writer_id_posts_id' (posts.writer_id)": [post],
+			});
+			expect(await proposed('posts', 'ownerTeam')).toEqual({
+				"'owner_team' (owner_team_id -> users)": { id: 3 },
+				"'editor' (editor_id -> users)": { id: 2 },
+				"'ownerTeam_parent' (ownerTeamId -> posts)": post,
+				"'ownerTeam_teams' (ownerTeamId -> teams)": { id: 10 },
+				"'posts' (posts.ownerTeamId)": [post],
+				"'writer' (writer_id -> users)": { id: 1 },
+			});
 		});
 
 		it('refuses the former name and reads the rows of the new ones (#1814)', async () => {
