@@ -48,6 +48,8 @@ const user2 = await orm.select('users')
   .dump();
 ```
 
+With a typed schema, a name that is not a column of the table is a compile error. See [Column names](./column-names.md) for what the compiler checks and what is checked when the SQL is built.
+
 `all()` returns `Promise<T[]>`. `first()` returns `Promise<T | undefined>`. `firstOrThrow()` throws `NotFoundError` when no row matches.
 
 ---
@@ -361,6 +363,9 @@ orm.select('posts').count(distinct('authorId'), 'authors').dump();
 orm.select('users').max('createdAt', 'latestSignup').dump();
 // SQL: SELECT max(users."createdAt") AS "latestSignup" FROM users
 ```
+
+Give the alias as a literal. With an alias that may be absent, the type of the row is wrong: see
+[The row of an aggregate](./column-names.md#the-row-of-an-aggregate).
 
 To add a count of related rows to each row of another table, see
 [Counting: aggregate or scalar subquery](./subqueries#counting-aggregate-or-scalar-subquery).

@@ -356,9 +356,9 @@ export interface QueryBuilder<
 	 * - an expression without an alias adds no key: the database names it.
 	 *
 	 * `'*'` or an empty list selects every column of the table. A name that is
-	 * not one of its columns compiles, and the query is refused. The keys of a list of unknown length, such as a
-	 * `string[]`, are optional, and so are those of an entry or an alias chosen
-	 * among several. A second call replaces the first one.
+	 * not one of its columns does not compile. The keys of a list of unknown
+	 * length are optional, and so are those of an entry or an alias chosen among
+	 * several. A second call replaces the first one.
 	 *
 	 * @param columns - Array of field names or expression specs
 	 * @returns A new QueryBuilder with the column selection applied
