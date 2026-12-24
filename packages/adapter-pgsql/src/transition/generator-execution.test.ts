@@ -29,6 +29,13 @@ const executePgDeclaredAdoption = vi.hoisted(() => vi.fn());
 const executePgPersistedTableReaddress = vi.hoisted(() => vi.fn());
 const readGeneratedPostconditionMock = vi.hoisted(() => vi.fn());
 const readGeneratedPostconditionReadBackMock = vi.hoisted(() => vi.fn());
+const replayReads = vi.hoisted(() => ({
+	catalogue: undefined as undefined | ((...args: unknown[]) => unknown),
+	chain: undefined as undefined | ((...args: unknown[]) => unknown),
+	projection: undefined as undefined | ((...args: unknown[]) => unknown),
+	pinned: undefined as undefined | ((...args: unknown[]) => unknown),
+	divergent: new WeakSet<object>(),
+}));
 const generatedPostconditionReaderDelegates = vi.hoisted(() => ({
 	reader:
 		undefined as unknown as typeof import('../ddl/generated-postcondition-reader.js').readGeneratedPostcondition,
@@ -56,6 +63,70 @@ vi.mock('../ddl/generated-postcondition-reader.js', async (importOriginal) => {
 
 // The canned query scripts below answer the proof's own reads; restoring the
 // session settings around scratch DDL is proved on a real server.
+vi.mock('./catalogue-identity.js', async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import('./catalogue-identity.js')>();
+	return {
+		...actual,
+		readPgCatalogueIdentity: (...args: unknown[]) =>
+			replayReads.catalogue
+				? replayReads.catalogue(...args)
+				: (actual.readPgCatalogueIdentity as (...a: unknown[]) => unknown)(
+						...args,
+					),
+	};
+});
+
+vi.mock('./chain-reader.js', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('./chain-reader.js')>();
+	return {
+		...actual,
+		readPgLedgerAddressChain: (...args: unknown[]) =>
+			replayReads.chain
+				? replayReads.chain(...args)
+				: (actual.readPgLedgerAddressChain as (...a: unknown[]) => unknown)(
+						...args,
+					),
+	};
+});
+
+vi.mock('@dbsp/core/internal', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('@dbsp/core/internal')>();
+	return {
+		...actual,
+		projectLedgerChain: (...args: unknown[]) =>
+			replayReads.projection
+				? replayReads.projection(...args)
+				: (actual.projectLedgerChain as (...a: unknown[]) => unknown)(...args),
+	};
+});
+
+vi.mock(
+	'../ddl/generated-postcondition-verifier.js',
+	async (importOriginal) => {
+		const actual =
+			await importOriginal<
+				typeof import('../ddl/generated-postcondition-verifier.js')
+			>();
+		return {
+			...actual,
+			isStructuralMismatchFailure: (error: unknown) =>
+				(typeof error === 'object' &&
+					error !== null &&
+					replayReads.divergent.has(error)) ||
+				actual.isStructuralMismatchFailure(error),
+			withPinnedGeneratedPostconditionSession: (...args: unknown[]) =>
+				replayReads.pinned
+					? replayReads.pinned(...args)
+					: (
+							actual.withPinnedGeneratedPostconditionSession as (
+								...a: unknown[]
+							) => unknown
+						)(...args),
+		};
+	},
+);
+
 vi.mock('./generated-ddl-settings.js', () => ({
 	readPgGeneratedDdlSettings: async () => ({}),
 	applyPgGeneratedDdlSettings: async () => undefined,
@@ -91,6 +162,10 @@ vi.mock('./readdress.js', async (importOriginal) => {
 });
 
 beforeEach(() => {
+	replayReads.catalogue = undefined;
+	replayReads.chain = undefined;
+	replayReads.projection = undefined;
+	replayReads.pinned = undefined;
 	readGeneratedPostconditionMock.mockReset();
 	readGeneratedPostconditionReadBackMock.mockReset();
 	readGeneratedPostconditionMock.mockImplementation(
@@ -1974,6 +2049,121 @@ describe('generator execution fixture shim', () => {
 		expect(executePgAdmittedOperation).toHaveBeenCalledTimes(3);
 		for (const [, input] of executePgAdmittedOperation.mock.calls)
 			expect(input.operation.request.transactionOpen).toBe(true);
+	});
+
+	describe('a creation another plan already made (#556)', () => {
+		const recorded = { format: 2, oid: 41 };
+
+		function replayStep(stepKey: string, order: number): NormalizedManagedStep {
+			const step = atomicStep(stepKey, order);
+			return {
+				...step,
+				requiresVacancy: true,
+				address: { ...dataDestructiveStep.address!, name: stepKey },
+			};
+		}
+
+		/** `made` is the step whose object another plan already created and recorded. */
+		function madeBy(made: string, executor: ReturnType<typeof atomicExecutor>) {
+			const sessions: unknown[] = [];
+			replayReads.catalogue = async (_executor, address) =>
+				(address as { name: string }).name === made
+					? { ...(address as object), catalogueIdentity: recorded }
+					: undefined;
+			replayReads.chain = async () => ({
+				terminalMember: { catalogueIdentity: recorded },
+			});
+			replayReads.projection = () => ({
+				kind: 'projected-ledger-chain',
+				stableState: 'managed',
+			});
+			replayReads.pinned = async (session, work) => {
+				sessions.push(session);
+				return (work as (pinned: unknown) => Promise<unknown>)({
+					pinnedOn: session,
+				});
+			};
+			void executor;
+			return sessions;
+		}
+
+		it('keeps a matching member and executes the next one', async () => {
+			const executor = atomicExecutor();
+			const sessions = madeBy('atomic:0', executor);
+			readGeneratedPostconditionMock.mockResolvedValue(undefined);
+			executePgAdmittedOperation.mockResolvedValue({
+				kind: 'executed-outcome-claim',
+			});
+
+			await expect(
+				executeGeneratorPlan(
+					atomicInput(executor, [
+						replayStep('atomic:0', 0),
+						replayStep('atomic:1', 1),
+					]),
+				),
+			).resolves.toEqual({ outcome: 'completed' });
+			expect(
+				executePgAdmittedOperation.mock.calls.map(
+					([, input]) => input.operation.request.plan.plannedClaimKey,
+				),
+			).toEqual(['atomic:1:root']);
+			expect(sessions).toHaveLength(1);
+			expect(executor.query.mock.calls.map(([sql]) => sql)).toContain('COMMIT');
+		});
+
+		it('refuses a member that differs and rolls back the member before it', async () => {
+			const executor = atomicExecutor();
+			madeBy('atomic:1', executor);
+			const mismatch = new Error('index definition differs');
+			replayReads.divergent.add(mismatch);
+			readGeneratedPostconditionMock.mockRejectedValue(mismatch);
+			executePgAdmittedOperation.mockResolvedValue({
+				kind: 'executed-outcome-claim',
+			});
+
+			const result = await executeGeneratorPlan(
+				atomicInput(executor, [
+					replayStep('atomic:0', 0),
+					replayStep('atomic:1', 1),
+				]),
+			);
+			expect(result).toEqual(
+				expect.objectContaining({
+					outcome: 'execution-failed',
+					detail: expect.stringMatching(
+						/^creation claim \S+ refuses occupied live address atomic:1$/,
+					),
+				}),
+			);
+			expect(executePgAdmittedOperation).toHaveBeenCalledTimes(1);
+			const statements = executor.query.mock.calls.map(([sql]) => sql);
+			expect(statements).toContain('ROLLBACK');
+			expect(statements).not.toContain('COMMIT');
+		});
+
+		it('reports a failed proof read as it is, not as an occupied address', async () => {
+			const executor = atomicExecutor();
+			madeBy('atomic:0', executor);
+			readGeneratedPostconditionMock.mockRejectedValue(
+				new Error('terminating connection due to administrator command'),
+			);
+
+			await expect(
+				executeGeneratorPlan(
+					atomicInput(executor, [
+						replayStep('atomic:0', 0),
+						replayStep('atomic:1', 1),
+					]),
+				),
+			).resolves.toEqual(
+				expect.objectContaining({
+					outcome: 'execution-failed',
+					detail: 'terminating connection due to administrator command',
+				}),
+			);
+			expect(executePgAdmittedOperation).not.toHaveBeenCalled();
+		});
 	});
 
 	it('rolls back every atomic member when a member refuses', async () => {

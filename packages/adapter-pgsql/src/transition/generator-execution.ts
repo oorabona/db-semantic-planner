@@ -365,10 +365,12 @@ async function managed(
  * A generator document is re-evaluated against live state on every delivery.
  * Once a creation claim has already reached its managed terminal state, its
  * address being present is evidence of that earlier delivery, not permission to
- * send its fixed bundle again. The live object must also be the one this step
- * creates: another plan can have created a different object at the same
- * address. An unmanaged or different occupant follows the normal vacancy
- * refusal path.
+ * send its fixed bundle again. The replay checks the identity the ledger
+ * recorded and the facts this step's postcondition reads; a kind whose
+ * postcondition reads only its identity is accepted on that identity. A
+ * managed occupant those facts refuse is `divergent`: the step refuses it
+ * before opening a claim, so the ledger keeps the identity of the object in
+ * place. Any other occupant is `unproven` and follows the vacancy refusal.
  */
 async function alreadyAppliedCreation(
 	executor: LedgerQueryable,
@@ -377,9 +379,9 @@ async function alreadyAppliedCreation(
 	prove: <T>(
 		work: (session: GeneratedPostconditionSession) => Promise<T>,
 	) => Promise<T>,
-): Promise<boolean> {
+): Promise<'applied' | 'divergent' | 'unproven'> {
 	const live = await readPgCatalogueIdentity(executor, address);
-	if (!live?.catalogueIdentity) return false;
+	if (!live?.catalogueIdentity) return 'unproven';
 	const chain = await readPgLedgerAddressChain(
 		executor,
 		home(address),
@@ -393,16 +395,20 @@ async function alreadyAppliedCreation(
 		recorded === undefined ||
 		!isDeepStrictEqual(recorded, live.catalogueIdentity)
 	)
-		return false;
+		return 'unproven';
 	try {
 		await prove((session) =>
 			readGeneratedPostcondition(session, step, address),
 		);
-		return true;
+		return 'applied';
 	} catch (error) {
-		if (isStructuralMismatchFailure(error)) return false;
+		if (isStructuralMismatchFailure(error)) return 'divergent';
 		throw error;
 	}
+}
+
+function occupiedRefusal(claimId: string, address: LedgerAddress): string {
+	return `creation claim ${claimId} refuses occupied live address ${address.name}`;
 }
 
 function observed(address: LedgerAddress): LedgerPayload {
@@ -703,7 +709,7 @@ export async function executeGeneratorPlan(input: {
 					(await readPgCatalogueIdentity(executor, address))
 						? {
 								kind: 'occupied' as const,
-								reason: `creation claim ${claim.claimId} refuses occupied live address ${address.name}`,
+								reason: occupiedRefusal(claim.claimId, address),
 							}
 						: { kind: 'vacant' as const },
 			},
@@ -736,13 +742,22 @@ export async function executeGeneratorPlan(input: {
 						return fail(
 							`managed step ${step.stepKey} has no planned claim key`,
 						);
-					if (
-						step.requiresVacancy &&
-						(await alreadyAppliedCreation(session, address, step, (work) =>
-							withPinnedGeneratedPostconditionSession(session, work),
-						))
-					)
-						continue;
+					if (step.requiresVacancy) {
+						const replay = await alreadyAppliedCreation(
+							session,
+							address,
+							step,
+							(work) => withPinnedGeneratedPostconditionSession(session, work),
+						);
+						if (replay === 'applied') continue;
+						if (replay === 'divergent')
+							return fail(
+								occupiedRefusal(
+									outcomeClaimId(executionId, plannedClaimKey, address),
+									address,
+								),
+							);
+					}
 					const { request } = buildCreationOutcome(
 						step,
 						address,
@@ -1521,17 +1536,27 @@ export async function executeGeneratorPlan(input: {
 					outcome: 'execution-failed',
 					detail: `managed step ${step.stepKey} has no planned claim key`,
 				};
-			if (
-				step.classification === 'non-destructive' &&
-				step.requiresVacancy &&
-				(await alreadyAppliedCreation(input.pool, address, step, (work) =>
-					withPgOutcomeSession(input.pool, (session) =>
-						withPinnedGeneratedPostconditionSession(session, work),
-					),
-				))
-			) {
-				completedStepKeys.push(step.stepKey);
-				continue;
+			if (step.classification === 'non-destructive' && step.requiresVacancy) {
+				const replay = await alreadyAppliedCreation(
+					input.pool,
+					address,
+					step,
+					(work) =>
+						withPgOutcomeSession(input.pool, (session) =>
+							withPinnedGeneratedPostconditionSession(session, work),
+						),
+				);
+				if (replay === 'applied') {
+					completedStepKeys.push(step.stepKey);
+					continue;
+				}
+				if (replay === 'divergent')
+					return partial(
+						occupiedRefusal(
+							outcomeClaimId(executionId, plannedClaimKey, address),
+							address,
+						),
+					);
 			}
 			if (step.classification === 'non-destructive') {
 				const { request } = buildCreationOutcome(

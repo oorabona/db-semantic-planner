@@ -2341,7 +2341,17 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 	);
 
 	describe('a stored plan replayed after another one (#556)', () => {
-		async function apply(schema: string, index: string, yes: boolean) {
+		async function apply(
+			schema: string,
+			index: string | readonly (readonly [string, string])[],
+			yes: boolean,
+		) {
+			const indexes =
+				typeof index === 'string'
+					? index === ''
+						? []
+						: [['employees_lookup', index] as const]
+					: index;
 			const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
 			schemaFiles.push(path);
 			await writeFile(
@@ -2350,7 +2360,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				import { schema } from '@dbsp/core';
 				export default schema(
 					{ employees: { id: { type: 'integer', primaryKey: true }, area: 'text', code: 'text' } },
-					${index === '' ? '{}' : `{ employees: { indexes: [{ name: 'employees_lookup', columns: ['${index}'] }] } }`},
+					${indexes.length === 0 ? '{}' : `{ employees: { indexes: [${indexes.map(([name, column]) => `{ name: '${name}', columns: ['${column}'] }`).join(', ')}] } }`},
 				);
 			`,
 			);
@@ -2412,6 +2422,106 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					definition: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (code)`,
 				},
 			]);
+		});
+
+		async function replay(planA: { runId?: string; planDigest?: string }) {
+			return runApply(
+				planA.runId!,
+				{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+				await getTestPool(),
+			);
+		}
+
+		async function definitions(schema: string) {
+			return (
+				await (
+					await getTestPool()
+				).query(
+					`SELECT indexname, indexdef FROM pg_indexes
+					 WHERE schemaname = $1 AND tablename = 'employees' AND indexname <> 'pk_employees'
+					 ORDER BY indexname`,
+					[schema],
+				)
+			).rows;
+		}
+
+		const occupied = (index: string) => ({
+			outcome: 'execution-failed',
+			result: {
+				outcome: 'execution-failed',
+				detail: expect.stringMatching(
+					new RegExp(
+						`^creation claim \\S+ refuses occupied live address ${index}$`,
+					),
+				),
+			},
+		});
+
+		it('still completes a plan that matches after another plan was refused', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			const planC = await apply(schema, 'code', false);
+			expect((await apply(schema, 'code', true)).outcome).toBe('completed');
+
+			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
+			expect(await replay(planC)).toMatchObject({ outcome: 'completed' });
+			expect(await definitions(schema)).toEqual([
+				{
+					indexname: 'employees_lookup',
+					indexdef: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (code)`,
+				},
+			]);
+		});
+
+		it('creates the next index of a plan whose first index another plan made', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(
+				schema,
+				[
+					['employees_lookup', 'area'],
+					['employees_code', 'code'],
+				],
+				false,
+			);
+			expect((await apply(schema, 'area', true)).outcome).toBe('completed');
+
+			expect(await replay(planA)).toMatchObject({ outcome: 'completed' });
+			expect(await definitions(schema)).toEqual([
+				{
+					indexname: 'employees_code',
+					indexdef: `CREATE INDEX employees_code ON ${schema}.employees USING btree (code)`,
+				},
+				{
+					indexname: 'employees_lookup',
+					indexdef: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (area)`,
+				},
+			]);
+		});
+
+		it('refuses an identical index that no plan created', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			await (await getTestPool()).query(
+				`CREATE INDEX employees_lookup ON ${quote(schema)}.employees (area)`,
+			);
+
+			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
+		});
+
+		it('refuses an identical index that replaced the one a plan created', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			expect((await apply(schema, 'area', true)).outcome).toBe('completed');
+			await (await getTestPool()).query(
+				`DROP INDEX ${quote(schema)}.employees_lookup;
+				 CREATE INDEX employees_lookup ON ${quote(schema)}.employees (area)`,
+			);
+
+			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
 		});
 	});
 
