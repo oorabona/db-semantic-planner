@@ -38,6 +38,27 @@ describe('ConversationManager', () => {
 		expect(entry.events[1]).toEqual({ type: 'error', message: 'oops' });
 	});
 
+	it('keeps the first 100 rows of a result and its count', () => {
+		const manager = new ConversationManager();
+		const entry = manager.addEntry('test');
+		const rows = Array.from({ length: 101 }, (_, i) => ({ id: i + 1 }));
+
+		manager.appendEvent(entry.id, {
+			type: 'execution-result',
+			result: { rows, columns: ['id'], rowCount: 101, executionTimeMs: 5 },
+			query: { sql: 'SELECT 1', params: [] },
+		} as never);
+
+		const [event] = entry.events;
+		if (event?.type !== 'execution-result') throw new Error('no result');
+		expect(event.result.rowCount).toBe(101);
+		expect(event.result.rows).toHaveLength(100);
+		expect(event.result.rows[0]).toEqual({ id: 1 });
+		expect(event.result.rows[99]).toEqual({ id: 100 });
+		// The panel and a batch report read the same result: it stays whole.
+		expect(rows).toHaveLength(101);
+	});
+
 	it('ignores appending to non-existent entry', () => {
 		const manager = new ConversationManager();
 		manager.appendEvent(999, { type: 'info', message: 'orphan' });
