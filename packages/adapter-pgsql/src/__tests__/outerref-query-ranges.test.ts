@@ -9,6 +9,7 @@ import {
 	exists,
 	exprRef,
 	fn,
+	gt,
 	inSubquery,
 	lag,
 	literal,
@@ -1349,7 +1350,15 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 	});
 	const users = () => ranges.select('users');
 	type Users = ReturnType<typeof users>;
-	type Answer = { readonly reads: string } | { readonly refused: string };
+	type Answer =
+		| { readonly reads: string }
+		| {
+				readonly refused: string;
+				/** The whole message, in the positions a condition does not hold. */
+				readonly message?: string;
+				/** By each name that the message proposes, the column it reads. */
+				readonly proposes?: Readonly<Record<string, string>>;
+		  };
 
 	const walkAs = (alias: string) => (q: Users) =>
 		q.join('walk', { as: alias, on: eq('users.id', exprRef(`${alias}.id`)) });
@@ -1359,6 +1368,15 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			on: eq('users.id', exprRef(`${alias}.id`)),
 		});
 	const W = ' JOIN walk AS w ON users.id = w.id';
+	const batchAsB = (q: Users) =>
+		q.join(
+			batchValues([[2], [19]], ['id', 'scoreValue'], ['integer', 'integer'], {
+				alias: 'b',
+			}),
+			{ on: eq('users.id', exprRef('b.id')) },
+		);
+	const batchFrom = (n: number) =>
+		` JOIN (SELECT pg_catalog.unnest(CAST($${n} AS integer[])) AS id, pg_catalog.unnest(CAST($${n + 1} AS integer[])) AS "scoreValue") AS b ON users.id = b.id`;
 
 	const REFERENCES: Record<
 		string,
@@ -1387,12 +1405,21 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			name: 'walk.scoreValue',
 			join: (q) => walkAs('v')(walkAs('w')(q)),
 			from: () => `${W} JOIN walk AS v ON users.id = v.id`,
-			answer: { refused: "'walk' is ambiguous between 'v', 'w'" },
+			answer: {
+				refused: "'walk' is ambiguous between 'v', 'w'",
+				message: "Qualifier 'walk' is ambiguous between 'v', 'w'.",
+			},
 		},
 		'an alias spelled like a CTE': {
 			name: 'walk.scoreValue',
 			join: accountsAs('walk'),
 			from: () => ' JOIN accounts AS walk ON users.id = walk.id',
+			answer: { reads: 'walk.score_value' },
+		},
+		'an alias spelled like a CTE that another alias reads': {
+			name: 'walk.scoreValue',
+			join: (q) => accountsAs('walk')(walkAs('w')(q)),
+			from: () => `${W} JOIN accounts AS walk ON users.id = walk.id`,
 			answer: { reads: 'walk.score_value' },
 		},
 		"a table's own name under an alias": {
@@ -1403,18 +1430,8 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 		},
 		'the alias of a batch': {
 			name: 'b.scoreValue',
-			join: (q) =>
-				q.join(
-					batchValues(
-						[[2], [19]],
-						['id', 'scoreValue'],
-						['integer', 'integer'],
-						{ alias: 'b' },
-					),
-					{ on: eq('users.id', exprRef('b.id')) },
-				),
-			from: (n) =>
-				` JOIN (SELECT pg_catalog.unnest(CAST($${n} AS integer[])) AS id, pg_catalog.unnest(CAST($${n + 1} AS integer[])) AS "scoreValue") AS b ON users.id = b.id`,
+			join: batchAsB,
+			from: batchFrom,
 			params: [[2], [19]],
 			answer: { reads: 'b."scoreValue"' },
 		},
@@ -1429,25 +1446,85 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			name: 'tags.scoreValue',
 			join: walkAs('w'),
 			from: () => W,
-			answer: { refused: 'tags' },
+			answer: {
+				refused: 'tags',
+				message:
+					"Qualifier 'tags' is not visible in this query. The query reads 'users', 'w'.",
+			},
 		},
 		'a CTE nobody reads': {
 			name: 'walk.scoreValue',
 			join: accountsAs('a'),
 			from: () => ' JOIN accounts AS a ON users.id = a.id',
-			answer: { refused: 'walk' },
+			answer: {
+				refused: 'walk',
+				message:
+					"Qualifier 'walk' is not visible in this query. The query reads 'a', 'users'.",
+			},
 		},
 		'an undeclared name': {
 			name: 'nope.scoreValue',
 			join: walkAs('w'),
 			from: () => W,
-			answer: { refused: 'nope' },
+			answer: {
+				refused: 'nope',
+				message:
+					"Qualifier 'nope' is not visible in this query. The query reads 'users', 'w'.",
+			},
 		},
-		'an unqualified name that only a join returns': {
+		'an unqualified name that only a CTE returns': {
 			name: 'scoreValue',
 			join: walkAs('w'),
 			from: () => W,
-			answer: { refused: 'users.scoreValue' },
+			answer: {
+				refused: 'users.scoreValue',
+				message:
+					"Declared column 'users.scoreValue' is absent from the physical model. The query reads it as 'w.scoreValue'.",
+				proposes: {
+					'w.scoreValue': 'w."scoreValue"',
+				},
+			},
+		},
+		'an unqualified name that only a table returns': {
+			name: 'scoreValue',
+			join: accountsAs('a'),
+			from: () => ' JOIN accounts AS a ON users.id = a.id',
+			answer: {
+				refused: 'users.scoreValue',
+				message:
+					"Declared column 'users.scoreValue' is absent from the physical model. The query reads it as 'a.scoreValue'.",
+				proposes: {
+					'a.scoreValue': 'a.score_value',
+				},
+			},
+		},
+		'an unqualified name that only a batch returns': {
+			name: 'scoreValue',
+			join: batchAsB,
+			from: batchFrom,
+			params: [[2], [19]],
+			answer: {
+				refused: 'users.scoreValue',
+				message:
+					"Declared column 'users.scoreValue' is absent from the physical model. The query reads it as 'b.scoreValue'.",
+				proposes: {
+					'b.scoreValue': 'b."scoreValue"',
+				},
+			},
+		},
+		'an unqualified name that two joins return': {
+			name: 'scoreValue',
+			join: (q) => walkAs('w')(accountsAs('a')(q)),
+			from: () => ` JOIN accounts AS a ON users.id = a.id${W}`,
+			answer: {
+				refused: 'users.scoreValue',
+				message:
+					"Declared column 'users.scoreValue' is absent from the physical model. The query reads it as 'a.scoreValue', 'w.scoreValue'.",
+				proposes: {
+					'a.scoreValue': 'a.score_value',
+					'w.scoreValue': 'w."scoreValue"',
+				},
+			},
 		},
 	};
 
@@ -1592,14 +1669,14 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 		ON: {
 			build: (q, r) =>
 				q.columns(['id']).join('others', {
-					as: 'o',
+					as: 'z',
 					on: and(
-						eq('o.id', exprRef('users.id')),
-						eq('o.scoreValue', exprRef(r)),
+						eq('z.id', exprRef('users.id')),
+						eq('z.scoreValue', exprRef(r)),
 					),
 				}),
 			sql: (f, c) =>
-				`SELECT users.id FROM users${f} JOIN others AS o ON o.id = users.id AND o.score_value = ${c}`,
+				`SELECT users.id FROM users${f} JOIN others AS z ON z.id = users.id AND z.score_value = ${c}`,
 		},
 		'outer reference of a scalar body': {
 			build: (q, r) =>
@@ -1633,12 +1710,16 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 							.where(eq('scoreValue', outerRef(r))),
 					),
 				),
-			sql: (f, c) =>
-				`SELECT users.id FROM users${f} WHERE users.id = ANY (SELECT others_subq_1.id FROM others AS others_subq_1 WHERE others_subq_1.score_value = ${c})`,
+			// The alias of the body is numbered after the joins.
+			sql: (f, c) => {
+				const body = `others_subq_${f.split(' JOIN ').length - 1}`;
+				return `SELECT users.id FROM users${f} WHERE users.id = ANY (SELECT ${body}.id FROM others AS ${body} WHERE ${body}.score_value = ${c})`;
+			},
 		},
 	};
 
-	const TEXT = [
+	/** The positions that no condition holds. */
+	const OUTSIDE_CONDITIONS = new Set([
 		'projection',
 		'operator',
 		'function argument',
@@ -1651,8 +1732,22 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 		'aggregate ORDER BY',
 		'aggregate builder',
 		'ORDER BY expression',
-	];
-	const FIELD = ['ORDER BY field', 'GROUP BY', 'DISTINCT ON'];
+		'ORDER BY field',
+		'GROUP BY',
+		'DISTINCT ON',
+	]);
+	/** The positions that write a name the root returns without a qualifier. */
+	const BARE = new Set([
+		'projection',
+		'operator',
+		'function argument',
+		'cast',
+		'CASE result',
+		'CASE ELSE',
+		'aggregate ORDER BY',
+		'ORDER BY expression',
+		'DISTINCT ON',
+	]);
 	const known = (
 		reference: string,
 		positions: readonly string[],
@@ -1661,27 +1756,8 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 		positions.map(
 			(position) => [`${reference} | ${position}`, answer] as const,
 		);
-	const noAlias = (column: string) => ({
-		refused: `relation column ${column} has no emitted alias in this query`,
-	});
 	/** Remove a line when its position gives the expected answer. */
 	const KNOWN = new Map<string, Answer>([
-		...known("a CTE's own name", TEXT, { reads: 'walk."scoreValue"' }),
-		...known("a CTE's own name", FIELD, noAlias('"walk"."scoreValue"')),
-		...known("a CTE's own name, joined twice", TEXT, {
-			reads: 'walk."scoreValue"',
-		}),
-		...known(
-			"a CTE's own name, joined twice",
-			FIELD,
-			noAlias('"walk"."scoreValue"'),
-		),
-		...known(
-			"a table's own name under an alias",
-			FIELD,
-			noAlias('"accounts"."scoreValue"'),
-		),
-		...known('a dotted CTE output', FIELD, noAlias('"e.category"."title"')),
 		...known(
 			'a dotted CTE output',
 			['CASE condition', 'aggregate FILTER', 'WHERE field'],
@@ -1690,8 +1766,6 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 					"exists('category'): no relation 'category' is declared on table 'eligible'.",
 			},
 		),
-		...known('a table nobody reads', TEXT, { reads: 'tags.score_value' }),
-		...known('a CTE nobody reads', TEXT, { reads: 'walk."scoreValue"' }),
 	]);
 
 	const matches = (
@@ -1710,7 +1784,7 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 	)('%s | %s', (reference, position) => {
 		const { name, join, from, params = [], answer } = REFERENCES[reference]!;
 		const { build, sql, params: own = [], joinsFirst } = POSITIONS[position]!;
-		const dump = () => {
+		const run = (written: string) => {
 			const { sql, params } = ranges
 				.withCte('walk')
 				.fromUnnest(
@@ -1723,10 +1797,11 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 						.select('accounts')
 						.columns(['id', exprRef('scoreValue').as('category.title')]),
 				)
-				.query((q) => build(join(q.select('users')), name) as Users)
+				.query((q) => build(join(q.select('users')), written) as Users)
 				.dump();
 			return { sql, params };
 		};
+		const dump = () => run(name);
 		const expected = (column: string) => ({
 			sql: `WITH walk AS (SELECT t.id AS id, t."scoreValue" AS "scoreValue" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "scoreValue") AS t), eligible AS (SELECT accounts.id, score_value AS "category.title" FROM accounts) ${sql(from(3 + (joinsFirst ? 0 : own.length)), column, 3 + (joinsFirst ? params.length : 0))}`,
 			params: [
@@ -1737,6 +1812,587 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 		});
 		const today = KNOWN.get(`${reference} | ${position}`);
 		matches(dump, today ?? answer, expected);
+		if (!('message' in answer)) return;
+		if (OUTSIDE_CONDITIONS.has(position) || answer.proposes)
+			expect(dump).toThrow(
+				new Error(
+					position === 'ON'
+						? // The range that the ON joins returns the name too.
+							answer.message.replace(/\.$/, ", 'z.scoreValue'.")
+						: answer.message,
+				),
+			);
+		// Each name of the message, written in the same call, reads its range.
+		for (const [proposed, column] of Object.entries(answer.proposes ?? {}))
+			expect(run(proposed)).toEqual(expected(column));
 		if (today) expect(() => matches(dump, answer, expected)).toThrow();
+	});
+
+	it.each(Object.keys(POSITIONS))(
+		'a name that the root and a join both return | %s',
+		(position) => {
+			const { build, sql, params = [] } = POSITIONS[position]!;
+			const dump = (build(accountsAs('a')(users()), 'id') as Users).dump();
+			// A position that no condition holds writes the bare name today, except
+			// the ones that name a column of the root as such.
+			const column = BARE.has(position) ? 'id' : 'users.id';
+			expect({ sql: dump.sql, params: dump.params }).toEqual({
+				sql: sql(' JOIN accounts AS a ON users.id = a.id', column, 1),
+				params,
+			});
+		},
+	);
+
+	it('does not propose in an ON a range that a later join adds', () => {
+		const missing =
+			"Declared column 'users.scoreValue' is absent from the physical model.";
+		const joined = (as: string, on: string) => (q: Users) =>
+			q.join('others', {
+				as,
+				on: and(
+					eq(`${as}.id`, exprRef('users.id')),
+					eq(`${as}.id`, exprRef(on)),
+				),
+			});
+		// The ON of `o` sees `users` and `o`, not `a`.
+		expect(() =>
+			accountsAs('a')(joined('o', 'scoreValue')(users())).dump(),
+		).toThrow(new Error(`${missing} The query reads it as 'o.scoreValue'.`));
+		expect(() =>
+			joined('o', 'scoreValue')(accountsAs('a')(users())).dump(),
+		).toThrow(
+			new Error(
+				`${missing} The query reads it as 'a.scoreValue', 'o.scoreValue'.`,
+			),
+		);
+	});
+
+	it('sorts by the joined column beside an output that has its name as a label', () => {
+		const labelled = () =>
+			accountsAs('a')(users()).columns([
+				'id',
+				exprRef('rootValue').as('a.scoreValue'),
+			]);
+		expect(labelled().orderBy(exprRef('a.scoreValue')).dump()).toMatchObject({
+			sql: 'SELECT users.id, root_value AS "a.scoreValue" FROM users JOIN accounts AS a ON users.id = a.id ORDER BY a.score_value ASC',
+			params: [],
+		});
+		// Written as a field, the name is the label.
+		expect(labelled().orderBy('a.scoreValue').dump()).toMatchObject({
+			sql: 'SELECT users.id, root_value AS "a.scoreValue" FROM users JOIN accounts AS a ON users.id = a.id ORDER BY "a.scoreValue" ASC',
+			params: [],
+		});
+	});
+
+	it('sorts by an output whose name a join also returns', () => {
+		expect(
+			accountsAs('a')(users())
+				.columns(['id', fn('abs', exprRef('rootValue')).as('scoreValue')])
+				.orderBy('scoreValue')
+				.dump(),
+		).toMatchObject({
+			sql: 'SELECT users.id, abs(root_value) AS "scoreValue" FROM users JOIN accounts AS a ON users.id = a.id ORDER BY "scoreValue" ASC',
+			params: [],
+		});
+	});
+
+	it('leaves to PostgreSQL a name that a root written with SELECT * may return', () => {
+		// The join returns the name; the outputs of `star` are not all known.
+		const read = (build: (q: Users) => Users) =>
+			ranges
+				.withCte('star')
+				.as((q) => q.select('users'))
+				.query((q) =>
+					build(
+						q.select('star').join('accounts', {
+							as: 'a',
+							on: eq('star.id', exprRef('a.id')),
+						}) as unknown as Users,
+					),
+				)
+				.dump().sql;
+		const from = 'FROM star JOIN accounts AS a ON star.id = a.id';
+		expect(
+			read((q) => q.columns([exprRef('scoreValue').as('x')]) as Users),
+		).toBe(
+			`WITH star AS (SELECT users.* FROM users) SELECT "scoreValue" AS x ${from}`,
+		);
+		expect(
+			read(
+				(q) =>
+					q
+						.columns([fn('count', exprRef('star.id')).as('x')])
+						.groupBy(['scoreValue']) as Users,
+			),
+		).toBe(
+			`WITH star AS (SELECT users.* FROM users) SELECT count(star.id) AS x ${from} GROUP BY star."scoreValue"`,
+		);
+	});
+
+	it.each([
+		['a table nobody reads', 'tags.scoreValue', 'tags'],
+		['a CTE nobody reads', 'eligible.id', 'eligible'],
+		['an undeclared name', 'nope.scoreValue', 'nope'],
+	])('refuses in the aggregate of a subquery %s', (_, column, qualifier) => {
+		expect(() =>
+			ranges
+				.withCte('eligible')
+				.as((q) => q.select('accounts').columns(['id']))
+				.query((q) =>
+					q
+						.select('users')
+						.columns(['id', subquery('others').max(column).asExpr('x')]),
+				)
+				.dump(),
+		).toThrow(
+			new Error(
+				`Qualifier '${qualifier}' is not visible in this query. The query reads 'others', 'users'.`,
+			),
+		);
+	});
+
+	it('reads a column of the enclosing query in the aggregate of a subquery', () => {
+		expect(
+			users()
+				.columns([
+					'id',
+					subquery('accounts').max('users.rootValue').asExpr('x'),
+				])
+				.dump(),
+		).toMatchObject({
+			sql: 'SELECT users.id, (SELECT max(users.root_value) FROM accounts) AS x FROM users',
+			params: [],
+		});
+	});
+
+	it('reads in the projection and the sort of a scalar body the range they name', () => {
+		const result = ranges
+			.withCte('walk')
+			.fromUnnest(
+				{ id: [1], scoreValue: [99] },
+				{ id: 'int4', scoreValue: 'int4' },
+			)
+			.query((q) =>
+				accountsAs('walk')(q.select('users') as Users).columns([
+					'id',
+					q
+						.select('others')
+						.columns([
+							op(
+								'+',
+								exprRef('others.scoreValue'),
+								exprRef('walk.scoreValue'),
+							).as('v'),
+						])
+						.orderBy(exprRef('walk.scoreValue'))
+						.orderBy(exprRef('others.scoreValue'))
+						.limit(1)
+						.asExpr('x'),
+				]),
+			)
+			.dump();
+		expect(result.sql).toBe(
+			'WITH walk AS (SELECT t.id AS id, t."scoreValue" AS "scoreValue" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "scoreValue") AS t) SELECT users.id, (SELECT others.score_value + walk.score_value AS v FROM others ORDER BY walk.score_value ASC, others.score_value ASC LIMIT 1) AS x FROM users JOIN accounts AS walk ON users.id = walk.id',
+		);
+		expect(result.params).toEqual([[1], [99]]);
+	});
+
+	const BODY_PLACES: Record<
+		string,
+		{
+			readonly build: (q: any, name: string) => any;
+			readonly sql: (column: string) => string;
+			readonly params?: readonly unknown[];
+		}
+	> = {
+		projection: {
+			build: (q, r) => q.columns([exprRef(r).as('v')]),
+			sql: (c) => `SELECT ${c} AS v FROM others`,
+		},
+		operator: {
+			build: (q, r) => q.columns([op('+', exprRef(r), param(1)).as('v')]),
+			sql: (c) => `SELECT ${c} + $1 AS v FROM others`,
+			params: [1],
+		},
+		'function argument': {
+			build: (q, r) => q.columns([fn('abs', exprRef(r)).as('v')]),
+			sql: (c) => `SELECT abs(${c}) AS v FROM others`,
+		},
+		cast: {
+			build: (q, r) => q.columns([cast(exprRef(r), 'integer').as('v')]),
+			sql: (c) => `SELECT CAST(${c} AS integer) AS v FROM others`,
+		},
+		'CASE result': {
+			build: (q, r) =>
+				q.columns([caseWhen(eq('id', 1), exprRef(r)).else(literal(0)).as('v')]),
+			sql: (c) =>
+				`SELECT CASE WHEN others.id = $1 THEN ${c} ELSE 0 END AS v FROM others`,
+			params: [1],
+		},
+		'window ORDER BY': {
+			build: (q, r) => q.columns([rowNumber().orderBy(r).as('v')]),
+			sql: (c) =>
+				`SELECT row_number() OVER (ORDER BY ${c} ASC) AS v FROM others`,
+		},
+		'aggregate ORDER BY': {
+			build: (q, r) =>
+				q.columns([fn('min', exprRef('others.id'), aggOrderBy(r)).as('v')]),
+			sql: (c) => `SELECT min(others.id ORDER BY ${c} ASC) AS v FROM others`,
+		},
+		'ORDER BY expression': {
+			build: (q, r) => q.columns(['id']).orderBy(exprRef(r)),
+			sql: (c) => `SELECT others.id FROM others ORDER BY ${c} ASC`,
+		},
+	};
+	it.each(Object.keys(BODY_PLACES))(
+		'reads a column of the enclosing query in a scalar body | %s',
+		(place) => {
+			const { build, sql, params = [] } = BODY_PLACES[place]!;
+			const body = (name: string) => build(ranges.select('others'), name);
+			const from = 'FROM users JOIN accounts AS a ON users.id = a.id';
+			for (const [name, column] of [
+				['users.rootValue', 'users.root_value'],
+				['a.scoreValue', 'a.score_value'],
+				['accounts.scoreValue', 'a.score_value'],
+			] as const) {
+				expect(
+					accountsAs('a')(users())
+						.columns(['id', body(name).asExpr('x')])
+						.dump(),
+				).toMatchObject({
+					sql: `SELECT users.id, (${sql(column)}) AS x ${from}`,
+					params,
+				});
+				expect(
+					accountsAs('a')(users())
+						.columns(['id'])
+						.where(eq('users.id', body(name)))
+						.dump(),
+				).toMatchObject({
+					sql: `SELECT users.id ${from} WHERE users.id = (${sql(column)})`,
+					params,
+				});
+			}
+			expect(() =>
+				accountsAs('a')(users())
+					.columns(['id', body('tags.scoreValue').asExpr('x')])
+					.dump(),
+			).toThrow(
+				new Error(
+					"Qualifier 'tags' is not visible in this query. The query reads 'a', 'others', 'users'.",
+				),
+			);
+		},
+	);
+
+	const people = createOrm({
+		schema: schema({
+			users: { id, score: int },
+			tags: { id },
+			posts: {
+				id,
+				num: int,
+				authorId: ref('users', { as: 'author', inverse: 'writings' }),
+				reviewerId: ref('users', { as: 'reviewer', inverse: 'reviews' }),
+				editorId: ref('users', { as: 'editor', inverse: 'edits' }),
+			},
+		}),
+		adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+	});
+	const inTags = (value: any) =>
+		subquery('tags').select(value).where(eq('id', 1));
+	it.each([
+		['no join', [], ''],
+		[
+			'one join of its table',
+			['reviewer'],
+			' JOIN users AS reviewer ON posts_exists_0.reviewer_id = reviewer.id',
+		],
+		[
+			'two joins of its table',
+			['reviewer', 'editor'],
+			' JOIN users AS reviewer ON posts_exists_0.reviewer_id = reviewer.id JOIN users AS editor ON posts_exists_0.editor_id = editor.id',
+		],
+	] as const)(
+		'reads the enclosing query whose FROM has the name before a nearer one with %s',
+		(_name, joined, from) => {
+			for (const value of [exprRef('users.score'), people.tables.users.score])
+				for (const [where, sql, params] of [
+					[
+						gt(inTags(value).asExpr('v'), 0),
+						'(SELECT users.score FROM tags WHERE tags.id = $1) > $2',
+						[1, 0],
+					],
+					[
+						gt('id', inTags(value)),
+						'posts_exists_0.id > (SELECT users.score FROM tags WHERE tags.id = $1)',
+						[1],
+					],
+				] as const)
+					expect(
+						people
+							.select('users')
+							.columns(['id'])
+							.where(
+								exists('writings', {
+									...(joined.length > 0 && {
+										include: Object.fromEntries(
+											joined.map((name) => [name, { join: 'inner' }]),
+										),
+									}),
+									where,
+								} as any),
+							)
+							.dump(),
+					).toMatchObject({
+						sql: `SELECT users.id FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0${from} WHERE users.id = posts_exists_0.author_id AND ${sql})`,
+						params,
+					});
+		},
+	);
+
+	it('refuses a whole row named by a table that an enclosing query joins twice', () => {
+		const inner = { join: 'inner' } as const;
+		const read = (include: any) =>
+			people
+				.select('users')
+				.columns(['id'])
+				.where(
+					exists('writings', {
+						include,
+						where: gt(
+							inTags(op('@@@', exprRef('users'), param('x'))).asExpr('v'),
+							0,
+						),
+					}),
+				)
+				.dump().sql;
+		expect(read({ reviewer: inner })).toBe(
+			'SELECT users.id FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 JOIN users AS reviewer ON posts_exists_0.reviewer_id = reviewer.id WHERE users.id = posts_exists_0.author_id AND (SELECT reviewer.* @@@ $1 FROM tags WHERE tags.id = $2) > $3)',
+		);
+		expect(() => read({ reviewer: inner, editor: inner })).toThrow(
+			new Error("Qualifier 'users' is ambiguous between 'editor', 'reviewer'."),
+		);
+	});
+
+	it('reads the nearest of two enclosing queries that read the table under an alias', () => {
+		const result = people
+			.select('users')
+			.join('posts', { as: 'p', on: eq('users.id', exprRef('p.id')) })
+			.columns(['id'])
+			.where(
+				exists('writings', {
+					where: gt(inTags(exprRef('posts.num')).asExpr('v'), 0),
+				}),
+			)
+			.dump();
+		expect(result).toMatchObject({
+			sql: 'SELECT users.id FROM users JOIN posts AS p ON users.id = p.id WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_1 WHERE users.id = posts_exists_1.author_id AND (SELECT posts_exists_1.num FROM tags WHERE tags.id = $1) > $2)',
+			params: [1, 0],
+		});
+	});
+
+	it('reads its own range, then the outer FROM of that name, through two scalar bodies', () => {
+		const inner = ranges
+			.select('others')
+			.columns([op('+', exprRef('a.id'), exprRef('users.rootValue')).as('v')]);
+		const middle = ranges
+			.select('users')
+			.columns([
+				op('+', exprRef('users.rootValue'), inner.asExpr('w')).as('v'),
+			]);
+		expect(
+			accountsAs('a')(users())
+				.columns(['id', middle.asExpr('x')])
+				.dump().sql,
+		).toBe(
+			'SELECT users.id, (SELECT users_1.root_value + (SELECT a.id + users.root_value AS v FROM others) AS v FROM users AS users_1) AS x FROM users JOIN accounts AS a ON users.id = a.id',
+		);
+	});
+
+	it('leaves to PostgreSQL an unqualified name over an open CTE in a scalar body', () => {
+		const read = (name: string) =>
+			people
+				.withCte('opaque')
+				.as((db) => db.select('posts'))
+				.query((db) =>
+					db.select('users').columns([
+						'id',
+						db
+							.select('opaque')
+							.columns([exprRef(name).as('s')])
+							.limit(1)
+							.asExpr('v'),
+					]),
+				)
+				.dump().sql;
+		// `num` is a column of the CTE, `score` of the enclosing table only.
+		expect([read('num'), read('score')]).toEqual([
+			'WITH opaque AS (SELECT posts.* FROM posts) SELECT users.id, (SELECT num AS s FROM opaque LIMIT 1) AS v FROM users',
+			'WITH opaque AS (SELECT posts.* FROM posts) SELECT users.id, (SELECT score AS s FROM opaque LIMIT 1) AS v FROM users',
+		]);
+	});
+
+	it('reads the target of an UPDATE and the source of an INSERT in a scalar body', () => {
+		expect(
+			people
+				.update('users')
+				.set({ score: inTags(exprRef('users.score')) as any })
+				.where(eq('users.id', 2))
+				.dump(),
+		).toMatchObject({
+			sql: 'UPDATE users SET score = (SELECT users.score FROM tags WHERE tags.id = $1) WHERE users.id = $2',
+			params: [1, 2],
+		});
+		const model = schema({
+			users: { id, score: int },
+			archives: { id, score: int },
+			tags: { id },
+		}).model;
+		const insert = createPgCompileOnlyAdapter({
+			dbCasing: 'snake_case',
+		}).compileInsertFrom(
+			{
+				type: 'insert_from',
+				table: 'archives',
+				source: 'users',
+				where: gt(inTags(exprRef('users.score')).asExpr('v'), 0),
+			} as any,
+			{ model },
+		);
+		expect({ sql: insert.sql, params: insert.parameters }).toEqual({
+			sql: 'INSERT INTO archives SELECT * FROM users WHERE (SELECT users.score FROM tags WHERE tags.id = $1) > $2',
+			params: [1, 0],
+		});
+	});
+});
+
+describe('a relation path names the range its joins emit', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const self = <const N extends string>(name: N) =>
+		ref('employees', {
+			roles: {
+				parent: name,
+				children: `${name}Of` as const,
+				ancestors: `${name}Up` as const,
+				descendants: `${name}Down` as const,
+			},
+		});
+	const staff = createOrm({
+		schema: schema({
+			employees: {
+				id,
+				points: 'integer',
+				managerId: self('manager'),
+				buddyId: self('buddy'),
+				mentorId: self('mentor'),
+			},
+		}),
+		adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+	});
+	const none = {
+		join: 'left',
+		select: { type: 'fields', fields: [] },
+	} as const;
+	const employees = () => staff.select('employees');
+	type Employees = ReturnType<typeof employees>;
+	const through = (branch: 'manager' | 'buddy') => (q: Employees) =>
+		q.include(branch, none).include(`${branch}.mentor`, none) as Employees;
+	const MANAGER =
+		' LEFT JOIN employees AS manager ON employees.manager_id = manager.id LEFT JOIN employees AS mentor ON manager.mentor_id = mentor.id';
+	const BOTH = `${MANAGER} LEFT JOIN employees AS buddy ON employees.buddy_id = buddy.id LEFT JOIN employees AS mentor_1 ON buddy.mentor_id = mentor_1.id`;
+	const payload = (branch: string) =>
+		[
+			['id', 'id'],
+			['points', 'points'],
+			['manager_id', 'managerId'],
+			['buddy_id', 'buddyId'],
+			['mentor_id', 'mentorId'],
+		]
+			.map(([column, key]) => `, ${branch}.${column} AS "${branch}.${key}"`)
+			.join('');
+	const presence = (...ranges: [string, string][]) =>
+		ranges
+			.map(([alias, path]) =>
+				path.includes('.')
+					? `, ${alias}.id AS "__dbsp_presence_${path}"`
+					: `, ${alias}.id AS __dbsp_presence_${path}`,
+			)
+			.join('');
+	const ONE =
+		payload('manager') +
+		presence(['manager', 'manager'], ['mentor', 'manager.mentor']);
+	const TWO =
+		ONE +
+		payload('buddy') +
+		presence(['buddy', 'buddy'], ['mentor_1', 'buddy.mentor']);
+
+	const PLACES: Record<
+		string,
+		{
+			readonly build: (q: Employees, name: string) => { dump(): unknown };
+			readonly sql: (from: string, presence: string, column: string) => string;
+		}
+	> = {
+		projection: {
+			build: (q, r) => q.columns(['id', exprRef(r).as('x')]),
+			sql: (f, p, c) => `SELECT employees.id, ${c} AS x${p} FROM employees${f}`,
+		},
+		'ORDER BY expression': {
+			build: (q, r) => q.columns(['id']).orderBy(exprRef(r)),
+			sql: (f, p, c) =>
+				`SELECT employees.id${p} FROM employees${f} ORDER BY ${c} ASC`,
+		},
+		'ORDER BY field': {
+			build: (q, r) => q.columns(['id']).orderBy(r),
+			sql: (f, p, c) =>
+				`SELECT employees.id${p} FROM employees${f} ORDER BY ${c} ASC`,
+		},
+	};
+
+	it.each(Object.keys(PLACES))('%s: one branch', (place) => {
+		const { build, sql } = PLACES[place]!;
+		for (const name of ['mentor.points', 'manager.mentor.points'])
+			expect(build(through('manager')(employees()), name).dump()).toMatchObject(
+				{
+					sql: sql(MANAGER, ONE, 'mentor.points'),
+					params: [],
+				},
+			);
+	});
+
+	it.each(Object.keys(PLACES))('%s: two branches', (place) => {
+		const { build, sql } = PLACES[place]!;
+		const both = () => through('buddy')(through('manager')(employees()));
+		// The path says which branch; the short name does not.
+		expect(build(both(), 'manager.mentor.points').dump()).toMatchObject({
+			sql: sql(BOTH, TWO, 'mentor.points'),
+			params: [],
+		});
+		expect(build(both(), 'buddy.mentor.points').dump()).toMatchObject({
+			sql: sql(BOTH, TWO, 'mentor_1.points'),
+			params: [],
+		});
+		expect(() => build(both(), 'mentor.points').dump()).toThrow(
+			new Error(
+				"Qualifier 'mentor' is joined by several includes. Write the path of one: 'buddy.mentor', 'manager.mentor'.",
+			),
+		);
+	});
+
+	it('refuses a typed path that two branches join, in ORDER BY', () => {
+		const typed = (q: Employees) =>
+			q.columns(['id']).orderBy(staff.tables.employees.mentor.points);
+		expect(typed(through('manager')(employees())).dump()).toMatchObject({
+			sql: `SELECT employees.id${ONE} FROM employees${MANAGER} ORDER BY mentor.points ASC`,
+			params: [],
+		});
+		expect(() =>
+			typed(through('buddy')(through('manager')(employees()))).dump(),
+		).toThrow(
+			new Error(
+				"Qualifier 'mentor' is joined by several includes. Write the path of one: 'buddy.mentor', 'manager.mentor'.",
+			),
+		);
 	});
 });

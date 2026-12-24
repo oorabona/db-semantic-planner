@@ -34,14 +34,12 @@ import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import { andExpr, sqlRangeVar } from './ast-helpers.js';
 import {
 	assertDeclaredTableNameable,
-	declaredRelationBindingFor,
 	type RelationBinding,
 	rangeBinding,
-	rangeFor,
 	relationBinding,
+	rootBinding,
 	sourceBindingFor,
 	sourceClassifier,
-	tableBindingFor,
 	withRanges,
 } from './binding-registry.js';
 import { guardColumnArrayNulls } from './column-array-null-guard.js';
@@ -91,7 +89,12 @@ import {
 	withIssuedReadDeps,
 	withReadModel,
 } from './resolved-condition-compiler.js';
-import { queryLocal, resolveDeclaredIdentifier } from './sql-identifier.js';
+import {
+	identifierText,
+	queryLocal,
+	resolveDeclaredIdentifier,
+} from './sql-identifier.js';
+import { type StatementRange, StatementRanges } from './statement-ranges.js';
 import { stableJson } from './transition/stable-json.js';
 import { unnestRange } from './unnest-range.js';
 
@@ -203,32 +206,15 @@ function batchValuesBinding(
 }
 
 /** Root relations enter every SELECT scope before any JOIN/WHERE reference. */
-function sourceBinding(
+export function sourceBinding(
 	rootTable: string,
 	deps: AdapterCompilerDeps,
 ): ReturnType<typeof relationBinding> {
-	const existing =
-		tableBindingFor(deps.scope, queryLocal(rootTable)) ??
-		declaredRelationBindingFor(deps.scope, rootTable);
-	if (existing !== undefined) return existing;
-	return relationBinding({
-		qualifier: resolveDeclaredIdentifier(
-			deps.declaredNames,
-			deps.dbCasing ?? 'preserve',
-			{ kind: 'table', table: rootTable },
-		),
-		kind: 'declared-table',
-		logicalTable: rootTable,
-	});
-}
-
-function _hasSourceBinding(
-	rootTable: string,
-	deps: AdapterCompilerDeps,
-): boolean {
-	return (
-		tableBindingFor(deps.scope, queryLocal(rootTable)) !== undefined ||
-		declaredRelationBindingFor(deps.scope, rootTable) !== undefined
+	return rootBinding(rootTable, deps.scope, () =>
+		resolveDeclaredIdentifier(deps.declaredNames, deps.dbCasing ?? 'preserve', {
+			kind: 'table',
+			table: rootTable,
+		}),
 	);
 }
 
@@ -375,21 +361,25 @@ function compileJoinIntents(
 	const results: PlanDecision[] = [];
 	// One local scope grows in execution order; each ON sees itself and prior joins.
 	let joinScope = withRanges(deps.scope, [rootBinding]);
+	const visible: StatementRange[] = [
+		{ binding: rootBinding, written: [rootTable] },
+	];
 	for (const join of execution.joins) {
 		const range = join.range;
-		if (join.kind === 'values') {
-			const bv = joins[join.intentIndex]?.batchValues;
-			if (!bv) throw new Error(`Join ${join.intentPath} has no values payload`);
-			joinScope = withRanges(joinScope, [batchValuesBinding(range.alias, bv)]);
-		} else {
-			joinScope = withRanges(joinScope, [
-				rangeBinding(queryLocal(range.alias), range.table, deps.scope),
-			]);
-		}
+		const bv =
+			join.kind === 'values' ? joins[join.intentIndex]?.batchValues : undefined;
+		if (join.kind === 'values' && !bv)
+			throw new Error(`Join ${join.intentPath} has no values payload`);
+		const binding = bv
+			? batchValuesBinding(range.alias, bv)
+			: rangeBinding(queryLocal(range.alias), range.table, deps.scope);
+		joinScope = withRanges(joinScope, [binding]);
+		visible.push({ binding, written: [range.alias] });
 		const onContext: CompilerContext = {
 			rootTable,
 			currentAlias: rootBinding.qualifier,
 			scope: joinScope,
+			statementRanges: new StatementRanges([...visible]),
 			...(schemaName !== undefined && { schema: schemaName }),
 			dbCasing: deps.dbCasing ?? 'preserve',
 			...(deps.declaredNames !== undefined && {
@@ -1521,26 +1511,44 @@ export function nestedSelectCompiler(
 		const enclosingBindings = new Map(parent.enclosingBindings ?? []);
 		for (const [alias, bound] of parent.scope?.ranges ?? [])
 			enclosingBindings.set(alias, bound);
-		const parentRoot = parent.rootRangeAlias ?? parent.rootTable;
-		enclosingBindings.set(
-			parentRoot,
-			rangeFor(parent.scope, parent.currentAlias ?? parentRoot) ??
-				declaredRelationBindingFor(parent.scope, parent.rootTable) ??
-				rangeBinding(queryLocal(parentRoot), parent.rootTable, parent.scope),
-		);
-		// A range a condition opened (a relation hop, a reduced body) binds here.
-		const enclosingRanges = select.enclosing.map((scope) =>
-			scope.map((enclosing) => {
-				const bound =
-					enclosingBindings.get(enclosing.alias) ??
-					rangeBinding(
-						queryLocal(enclosing.alias),
-						enclosing.table,
-						parent.scope,
-					);
-				enclosingBindings.set(enclosing.alias, bound);
-				return bound;
-			}),
+		// The names the caller gave the ranges of the enclosing statements.
+		const named = new Map<string, StatementRange>();
+		for (const statement of [
+			...(parent.enclosingRanges ?? []),
+			...(parent.statementRanges ? [parent.statementRanges] : []),
+		])
+			for (const known of statement.ranges)
+				named.set(identifierText(known.binding.qualifier), known);
+		// Core calls the root of the parent by its alias, or by its table.
+		const parentRoot = parent.statementRanges?.root;
+		if (parentRoot)
+			for (const name of parentRoot.written) {
+				if (!enclosingBindings.has(name))
+					enclosingBindings.set(name, parentRoot.binding);
+				if (!named.has(name)) named.set(name, parentRoot);
+			}
+		const enclosingRanges = select.enclosing.map(
+			(scope) =>
+				new StatementRanges(
+					scope.map((enclosing) => {
+						// A range a condition opened (a relation hop, a reduced body)
+						// binds here.
+						const binding =
+							enclosingBindings.get(enclosing.alias) ??
+							rangeBinding(
+								queryLocal(enclosing.alias),
+								enclosing.table,
+								parent.scope,
+							);
+						enclosingBindings.set(enclosing.alias, binding);
+						return {
+							written: [enclosing.alias],
+							...named.get(enclosing.alias),
+							binding,
+							emittedAs: enclosing.alias,
+						};
+					}),
+				),
 		);
 		// The body's own root, which a condition body inside it may correlate to.
 		enclosingBindings.set(

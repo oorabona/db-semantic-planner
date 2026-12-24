@@ -8,6 +8,7 @@ import { includeHandlerFixture } from '../../../__tests__/include-handler-fixtur
 
 import { deparseSync } from 'pgsql-deparser';
 import { describe, expect, it } from 'vitest';
+import { withRootRange } from '../../../__tests__/helpers/test-context.js';
 import { normalizeSQL } from '../../../ast-helpers.js';
 import { identityNaming } from '../../../naming-plugin.js';
 import type { CompilerContext, Decision } from '../../types.js';
@@ -19,13 +20,13 @@ function makeCtx(
 	currentAlias?: string,
 	schema?: string,
 ): CompilerContext {
-	return {
+	return withRootRange({
 		naming: identityNaming,
 		rootTable,
 		maxRecursiveDepth: 100,
 		...(currentAlias != null && { currentAlias }),
 		...(schema != null && { schema }),
-	} as CompilerContext;
+	}) as CompilerContext;
 }
 
 function buildDecision(overrides: Partial<Decision> = {}): Decision {

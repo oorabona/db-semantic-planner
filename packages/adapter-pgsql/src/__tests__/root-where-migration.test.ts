@@ -67,7 +67,6 @@ const orm = createOrm({
 const ctx = (): ConditionCompilerCtx => ({
 	logicalSourceTable: 'users',
 	emittedAlias: 'users',
-	visibleAliases: new Map(),
 	position: 'where',
 	model: db.model,
 	paramState: createCompilerState(),

@@ -26,6 +26,8 @@ import {
 } from '../handlers/types.js';
 import { CamelCaseNamingPlugin } from '../naming-plugin.js';
 import { queryLocal } from '../sql-identifier.js';
+import { StatementRanges } from '../statement-ranges.js';
+import { withRootRange } from './helpers/test-context.js';
 
 describe('Pseudo-Column Handlers', () => {
 	const naming = new CamelCaseNamingPlugin();
@@ -36,10 +38,10 @@ describe('Pseudo-Column Handlers', () => {
 	const declaredNames = createDeclaredNameResolver(
 		getCachedPgPhysicalModel(pseudoModel, 'public', 'snake_case'),
 	);
-	const baseCtx: CompilerContext = {
+	const baseCtx: CompilerContext = withRootRange({
 		rootTable: 'employees',
 		maxRecursiveDepth: 100,
-	};
+	});
 
 	describe('pseudoColumnHandler', () => {
 		it('should be registered for correct types', () => {
@@ -176,9 +178,8 @@ describe('Pseudo-Column Handlers', () => {
 					fkColumn: 'authorId',
 				},
 				{
-					...baseCtx,
-					rootTable: 'posts',
-					currentAlias: 'posts',
+					...withRootRange({ rootTable: 'posts', currentAlias: 'posts' }),
+					maxRecursiveDepth: 100,
 					schema: 'tenant_42',
 					bindingNames: new Set(['authors']),
 					declaredNames,
@@ -226,18 +227,18 @@ describe('Pseudo-Column Handlers', () => {
 					} as any,
 				],
 			]);
+			const root = relationBinding({
+				qualifier: activeCategories,
+				kind: 'cte-bind',
+				outputs,
+			});
 			const ctx: CompilerContext = {
 				...baseCtx,
 				rootTable: 'activeCategories',
 				currentAlias: 'activeCategories',
 				declaredNames,
-				scope: queryScope([
-					relationBinding({
-						qualifier: activeCategories,
-						kind: 'cte-bind',
-						outputs,
-					}),
-				]),
+				scope: queryScope([root]),
+				statementRanges: StatementRanges.of([root]),
 			};
 			const decisions = [
 				[
@@ -345,10 +346,10 @@ describe('Pseudo-Column Handlers', () => {
 
 describe('Relation Expression Handlers', () => {
 	const naming = new CamelCaseNamingPlugin();
-	const baseCtx: CompilerContext = {
+	const baseCtx: CompilerContext = withRootRange({
 		rootTable: 'posts',
 		maxRecursiveDepth: 100,
-	};
+	});
 
 	describe('relationStarHandler', () => {
 		it('should be registered for correct types', () => {
@@ -358,7 +359,6 @@ describe('Relation Expression Handlers', () => {
 
 		it('should compile relation.* to qualified star', () => {
 			const state = createCompilerState();
-			state.aliases.set('author', 'author_0');
 
 			const decision = {
 				type: 'relationStar',
@@ -367,7 +367,7 @@ describe('Relation Expression Handlers', () => {
 
 			const result = relationStarHandler.compile(
 				decision,
-				baseCtx,
+				withRootRange(baseCtx, { author: 'author_0' }),
 				state,
 			) as any;
 
@@ -397,7 +397,6 @@ describe('Relation Expression Handlers', () => {
 
 		it('should compile relation.column to qualified column ref', () => {
 			const state = createCompilerState();
-			state.aliases.set('author', 'users_1');
 
 			const decision = {
 				type: 'relationColumn',
@@ -407,7 +406,7 @@ describe('Relation Expression Handlers', () => {
 
 			const result = relationColumnHandler.compile(
 				decision,
-				baseCtx,
+				withRootRange(baseCtx, { author: 'users_1' }),
 				state,
 			) as any;
 
@@ -422,7 +421,6 @@ describe('Relation Expression Handlers', () => {
 	describe('relationAliasHandler', () => {
 		it('should compile relation column with output alias', () => {
 			const state = createCompilerState();
-			state.aliases.set('author', 'users_0');
 
 			const decision = {
 				type: 'relationAlias',
@@ -433,7 +431,7 @@ describe('Relation Expression Handlers', () => {
 
 			const result = relationAliasHandler.compile(
 				decision,
-				baseCtx,
+				withRootRange(baseCtx, { author: 'users_0' }),
 				state,
 			) as any;
 
@@ -447,7 +445,6 @@ describe('Relation Expression Handlers', () => {
 	describe('prefixedRelationColumnHandler', () => {
 		it('should compile with automatic prefixed alias', () => {
 			const state = createCompilerState();
-			state.aliases.set('category', 'categories_0');
 
 			const decision = {
 				type: 'prefixedRelationColumn',
@@ -457,7 +454,7 @@ describe('Relation Expression Handlers', () => {
 
 			const result = prefixedRelationColumnHandler.compile(
 				decision,
-				baseCtx,
+				withRootRange(baseCtx, { category: 'categories_0' }),
 				state,
 			) as any;
 

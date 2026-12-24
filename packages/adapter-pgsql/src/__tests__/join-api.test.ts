@@ -10,6 +10,7 @@
  */
 
 import {
+	aggOrderBy,
 	and,
 	createOrm,
 	eq,
@@ -435,6 +436,65 @@ describe('#982: multi-hop relation join', () => {
 		expect(ws(dump.sql)).toEqual(
 			`SELECT DISTINCT ON (cf.path) calls.* FROM calls ${C} ${CF} ORDER BY cf.path ASC`,
 		);
+	});
+
+	it('multi-hop relation join — a projection and aggOrderBy() by relation path', () => {
+		const joined = () =>
+			buildOrm()
+				.select('calls')
+				.join('callee.file', { as: ['c', 'cf'] });
+		expect(
+			joined()
+				.columns([exprRef('callee.file.path').as('p')])
+				.dump(),
+		).toMatchObject({
+			sql: `SELECT cf.path AS p FROM calls ${C} ${CF}`,
+			params: [],
+		});
+		expect(
+			joined()
+				.columns([
+					fn(
+						'array_agg',
+						exprRef('calls.id'),
+						aggOrderBy('callee.file.path'),
+					).as('ids'),
+				])
+				.dump(),
+		).toMatchObject({
+			sql: `SELECT array_agg(calls.id ORDER BY cf.path ASC) AS ids FROM calls ${C} ${CF}`,
+			params: [],
+		});
+	});
+
+	it('multi-hop relation join — a path joined twice is ambiguous, each alias is not', () => {
+		const twice = () =>
+			buildOrm()
+				.select('calls')
+				.join('callee.file', { as: ['c1', 'f1'] })
+				.join('callee.file', { as: ['c2', 'f2'] });
+		const FROM =
+			'FROM calls JOIN symbols AS c1 ON calls.callee_id = c1.id JOIN files AS f1 ON c1.file_id = f1.id JOIN symbols AS c2 ON calls.callee_id = c2.id JOIN files AS f2 ON c2.file_id = f2.id';
+		const refused = new Error(
+			"Qualifier 'callee.file' is ambiguous between 'f1', 'f2'.",
+		);
+		const path = exprRef('callee.file.path');
+		expect(() =>
+			twice()
+				.columns([path.as('p')])
+				.dump(),
+		).toThrow(refused);
+		expect(() => twice().orderBy(path).dump()).toThrow(refused);
+		expect(() => twice().orderBy('callee.file.path').dump()).toThrow(refused);
+		expect(
+			twice()
+				.columns([exprRef('f1.path').as('a'), exprRef('f2.path').as('b')])
+				.orderBy('f2.path')
+				.dump(),
+		).toMatchObject({
+			sql: `SELECT f1.path AS a, f2.path AS b ${FROM} ORDER BY f2.path ASC`,
+			params: [],
+		});
 	});
 
 	it('multi-hop relation join — HAVING binds a hop alias', () => {

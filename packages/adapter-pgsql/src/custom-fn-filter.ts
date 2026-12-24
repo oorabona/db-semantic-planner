@@ -146,12 +146,13 @@ export function buildCustomFnFilter(
 	const filterNode = conditionCompiler(filterIntent, {
 		logicalSourceTable: ctx.rootTable,
 		emittedAlias: ctx.currentAlias ?? ctx.rootTable,
-		visibleAliases: new Map(ctx.aliases ?? state.aliases),
 		position: 'filter',
 		...(ctx.resolvedConditions && {
 			resolvedConditions: ctx.resolvedConditions,
 		}),
-		...(ctx.queryRanges !== undefined && { queryRanges: ctx.queryRanges }),
+		...(ctx.statementRanges !== undefined && {
+			statementRanges: ctx.statementRanges,
+		}),
 		...(ctx.enclosingRanges !== undefined && {
 			enclosingRanges: ctx.enclosingRanges,
 		}),
@@ -167,9 +168,6 @@ export function buildCustomFnFilter(
 		}),
 		...(ctx.enclosingBindings !== undefined && {
 			enclosingBindings: ctx.enclosingBindings,
-		}),
-		...(ctx.rootRangeAlias !== undefined && {
-			rootRangeAlias: ctx.rootRangeAlias,
 		}),
 		paramState: state,
 		...(ctx.model !== undefined && { model: ctx.model }),

@@ -36,6 +36,8 @@ import {
 	exists,
 	exprRef,
 	fn,
+	gt,
+	inArray,
 	inSubquery,
 	isNotNull,
 	like,
@@ -1253,6 +1255,214 @@ it('reads the joined table, not the CTE of its name, from a table holding both s
 				)
 				.all(),
 		).resolves.toEqual([{ id: 1, office: { id: 1, deskCount: 8 } }]);
+	} finally {
+		client.release(true);
+	}
+});
+
+it('reads the range that a name finds, by its table, its CTE or its relation path (#770, #1439)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE employees (
+				id integer PRIMARY KEY,
+				points integer,
+				manager_id integer,
+				buddy_id integer,
+				mentor_id integer
+			);
+			INSERT INTO employees VALUES
+				(1, 10, 3, 4, NULL),
+				(2, 20, 4, 3, NULL),
+				(3, 30, NULL, NULL, 5),
+				(4, 40, NULL, NULL, 6),
+				(5, 1, NULL, NULL, NULL),
+				(6, 2, NULL, NULL, NULL);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const self = <const N extends string>(name: N) =>
+			ref('employees', {
+				roles: {
+					parent: name,
+					children: `${name}Of` as const,
+					ancestors: `${name}Up` as const,
+					descendants: `${name}Down` as const,
+				},
+			});
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id,
+					points: 'integer',
+					managerId: self('manager'),
+					buddyId: self('buddy'),
+					mentorId: self('mentor'),
+				},
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		// The CTE holds other points than the table, under the name of the CTE.
+		await expect(
+			orm
+				.withCte('bonus')
+				.fromUnnest(
+					{ id: [1, 2], pointValue: [7, 5] },
+					{ id: 'int4', pointValue: 'int4' },
+				)
+				.query((db) =>
+					db
+						.select('employees')
+						.join('bonus', {
+							as: 'b',
+							on: eq('employees.id', exprRef('b.id')),
+						})
+						.columns(['id', exprRef('bonus.pointValue').as('bonus')])
+						.orderBy('bonus.pointValue'),
+				)
+				.all(),
+		).resolves.toEqual([
+			{ id: 2, bonus: 5 },
+			{ id: 1, bonus: 7 },
+		]);
+		const none = {
+			join: 'left',
+			select: { type: 'fields', fields: ['id'] },
+		} as const;
+		const ids = async (path: string) =>
+			(
+				(await orm
+					.select('employees')
+					.columns(['id'])
+					.where(inArray('id', [1, 2]))
+					.include('manager', none)
+					.include('manager.mentor', none)
+					.include('buddy', none)
+					.include('buddy.mentor', none)
+					.orderBy(path)
+					.all()) as { id: number }[]
+			).map((row) => row.id);
+		// The manager of 1 has the mentor 5, whose points are 1; its buddy, 6.
+		await expect(ids('manager.mentor.points')).resolves.toEqual([1, 2]);
+		await expect(ids('buddy.mentor.points')).resolves.toEqual([2, 1]);
+	} finally {
+		client.release(true);
+	}
+});
+
+it('reads in a scalar body the query whose FROM has the name, however deep and whatever joins the table in between (#770)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		// Post 1 is by 1, reviewed by 3; post 2 is by 3, reviewed by 2.
+		await client.query(`
+			CREATE TEMP TABLE people (id integer PRIMARY KEY, score integer, boss_id integer);
+			INSERT INTO people VALUES (1, 10, 2), (2, 20, NULL), (3, 0, 1);
+			CREATE TEMP TABLE flags (id integer PRIMARY KEY);
+			INSERT INTO flags VALUES (1);
+			CREATE TEMP TABLE notes (
+				id integer PRIMARY KEY,
+				author_id integer,
+				reviewer_id integer,
+				editor_id integer
+			);
+			INSERT INTO notes VALUES (1, 1, 3, 2), (2, 3, 2, 1);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				people: {
+					id,
+					score: 'integer',
+					bossId: ref('people', {
+						roles: { parent: 'boss', children: 'team' },
+						nullable: true,
+					}),
+				},
+				flags: { id },
+				notes: {
+					id,
+					authorId: ref('people', { as: 'author', inverse: 'writings' }),
+					reviewerId: ref('people', { as: 'reviewer', inverse: 'reviews' }),
+					editorId: ref('people', { as: 'editor', inverse: 'edits' }),
+				},
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		for (const score of [exprRef('people.score'), orm.tables.people.score]) {
+			const body = () =>
+				subquery('flags')
+					.select(score as any)
+					.where(eq('id', 1));
+			const scored = gt(body().asExpr('v'), 0);
+			const ids = async (where: any) =>
+				(
+					(await orm
+						.select('people')
+						.columns(['id'])
+						.where(where)
+						.orderBy('id')
+						.all()) as { id: number }[]
+				).map((row) => row.id);
+			const inner = { join: 'inner' } as const;
+			// One level: 1 and 2 have points, 3 has none.
+			await expect(ids(scored)).resolves.toEqual([1, 2]);
+			// Two levels: of the authors 1 and 3, only 1 has points itself.
+			await expect(ids(exists('writings', { where: scored }))).resolves.toEqual(
+				[1],
+			);
+			// The level in between joins the table: 3 has none, its reviewer has.
+			await expect(
+				ids(
+					exists('writings', { include: { reviewer: inner }, where: scored }),
+				),
+			).resolves.toEqual([1]);
+			await expect(
+				ids(
+					exists('writings', {
+						include: { reviewer: inner, editor: inner },
+						where: scored,
+					}),
+				),
+			).resolves.toEqual([1]);
+			// Three levels, the nearest being the reviewer again.
+			await expect(
+				ids(
+					exists('writings', {
+						where: exists('reviewer', { where: scored }),
+					}),
+				),
+			).resolves.toEqual([1]);
+			// A self relation: 3 has none, its boss 1 has.
+			await expect(ids(exists('boss', { where: scored }))).resolves.toEqual([
+				1,
+			]);
+			// Two scalar bodies: the inner one reads the outer row, not person 2.
+			await expect(
+				orm
+					.select('people')
+					.columns([
+						'id',
+						orm
+							.select('people')
+							.columns([
+								op('+', exprRef('people.score'), body().asExpr('w')).as('v'),
+							])
+							.where(eq('id', 2))
+							.asExpr('total'),
+					])
+					.orderBy('id')
+					.all(),
+			).resolves.toEqual([
+				{ id: 1, total: 30 },
+				{ id: 2, total: 40 },
+				{ id: 3, total: 20 },
+			]);
+		}
 	} finally {
 		client.release(true);
 	}

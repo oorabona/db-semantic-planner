@@ -480,6 +480,74 @@ default filter, and its columns are the CTE's: a column the CTE does not project
   `batchValues` root, do not make this check yet and read the CTE (#1196).
   As the root of a query or of a scalar projection it is refused with or without a schema.
 
+## Names in columns, sorts and groups
+
+The expressions of `.columns()` (operators, function arguments, casts, `CASE` results, windows, aggregates and their
+`ORDER BY`), `.orderBy()`, `.groupBy()` and `.distinctOn()` read a column written `column` or `qualifier.column`.
+
+**The qualifier** is the longest leading part of the name that is an alias of the query or the path of a joined relation
+or include, otherwise the text before the first dot. The rest is one column name, dots included: when a CTE `eligible`
+returns `category.title`, `eligible.category.title` reads that column. The qualifier names, in this order:
+
+1. the alias written in `.join()`, or the root;
+2. the relation path of a join or an include (`manager.mentor`);
+3. the alias chosen for an include;
+4. the one range that reads the table or the CTE of that name.
+
+It is refused when several ranges match at the same step (`Qualifier 'accounts' is ambiguous between 'a', 'b'.`) and when
+none does (`Qualifier 'tags' is not visible in this query. The query reads 'a', 'employees'.`). Write one of the aliases
+that the message lists. When several includes join a relation of the same name, its bare name is refused and the message
+lists the paths: write `manager.mentor.points` or `buddy.mentor.points` instead of `mentor.points`.
+
+**Without a qualifier**, a name reads the root, or in `.orderBy()` the output of that name. When the root does not have
+the column and a join returns it, the message gives the qualified name:
+`Declared column 'employees.score' is absent from the physical model. The query reads it as 'a.score'.` Write that name
+in the call of the position:
+
+| Position | Call |
+|----------|------|
+| `.columns()` | `exprRef('a.score').as('score')` (a plain string names a column of the root) |
+| operator, function argument, `cast()`, `CASE` result | `exprRef('a.score')` |
+| `.orderBy()` | `exprRef('a.score')`; the string `'a.score'` sorts by the output of that name when there is one |
+| `.groupBy()`, `.distinctOn()`, `partitionBy()`, window `orderBy()`, `aggOrderBy()`, `.max()` and the other aggregates | `'a.score'` |
+| `WHERE`, `HAVING`, `FILTER` and `CASE` conditions, `ON` | `'a.score'` as the field, `exprRef('a.score')` as an operand |
+| a subquery body, for a column of the enclosing query | `outerRef('a.score')` in its conditions; in the expressions of a scalar body, `exprRef('a.score')` |
+
+The expressions of a scalar subquery body look a qualified name up in the body, then in the enclosing queries. A string
+given to its `.orderBy()`, `.groupBy()` or `.distinctOn()` reads the body only. When `users` appears at two enclosing levels:
+
+- `exprRef('users.score')` reads the query whose `FROM` has the name `users` itself, before a nearer one that reads the
+  table under another alias, such as a relation predicate that joins `users` as `reviewer`.
+- `outerRef('users.score')` reads the nearest enclosing query that reads `users`, whatever its alias, and is refused when
+  that query reads it twice.
+
+```typescript
+import { createOrm, eq, exprRef, schema } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const __namesDb = schema({
+  employees: { id: 'integer', name: 'string' },
+  accounts: { id: 'integer', score: 'integer' },
+} as const);
+const orm = createOrm({ schema: __namesDb, adapter: createPgCompileOnlyAdapter() });
+
+const byScore = orm.select('employees')
+  .join('accounts', { as: 'a', on: eq('employees.id', exprRef('a.id')) })
+  .columns(['name', exprRef('a.score').as('score')])
+  .orderBy(exprRef('accounts.score'), 'desc')
+  .dump();
+
+if (
+  byScore.sql !==
+  'SELECT employees.name, a.score AS score FROM employees JOIN accounts AS a ON employees.id = a.id ORDER BY a.score DESC'
+) {
+  throw new Error('a table name did not read the range that joins the table');
+}
+```
+
+In a condition, a column whose own name holds a dot is written as an operand, because a dotted field is a relation path:
+`eq(exprRef('eligible.category.title'), 'x')`, not `eq('eligible.category.title', 'x')`.
+
 ## WHERE qualifiers and planning
 
 In a SELECT's WHERE, a qualified field starts at a visible range when its first segment names the root table or alias, or a manual join alias. Middle segments traverse declared relations and the last segment names the column. Otherwise the whole dotted path starts at the root as a relation path. For example, `.join('caller').where(eq('caller.name', 'Ada'))` filters the joined `caller` range directly; `caller.posts.title` traverses `posts` from that range. Unqualified fields inside a relation predicate bind to its target.

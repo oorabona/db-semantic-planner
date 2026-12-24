@@ -619,7 +619,9 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 
 	it('RT4 refuses a grouping qualifier outside the CTE', () => {
 		expect(() => walk().columns(['id']).groupBy(['symbols.id']).dump()).toThrow(
-			'relation column "symbols"."id" has no emitted alias in this query',
+			new Error(
+				"Qualifier 'symbols' is not visible in this query. The query reads 'walk'.",
+			),
 		);
 		expectDump(
 			walk().columns(['id']).groupBy(['id']),

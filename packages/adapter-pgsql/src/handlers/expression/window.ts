@@ -23,11 +23,9 @@ import type {
 	ExpressionHandler,
 } from '../types.js';
 import {
-	expressionColumnRef,
 	expressionHasArrayFamily,
+	expressionNamedColumnRef,
 	expressionNativeArrayType,
-	expressionUserQualifiedColumnRef,
-	splitColumnName,
 } from '../types.js';
 import { bindParameter } from './param-value.js';
 
@@ -38,18 +36,6 @@ import { bindParameter } from './param-value.js';
  * See: src/include/nodes/parsenodes.h in PostgreSQL source
  */
 const WINDOW_FRAME_DEFAULT = 1034;
-
-/**
- * Compile a window field: `qualifier.column` resolves the qualifier through
- * the scope (root table, join alias or relation join alias); a bare name is
- * qualified by the current binding.
- */
-function windowColumnRef(name: string, ctx: ExpressionCompilerContext): Node {
-	const { qualifier, column } = splitColumnName(name);
-	return qualifier === undefined
-		? expressionColumnRef(column, ctx)
-		: expressionUserQualifiedColumnRef(column, qualifier, ctx);
-}
 
 function isWindowOrderBy(
 	orderBy: Decision['orderBy'],
@@ -74,7 +60,7 @@ function buildSortBy(
 	direction: 'ASC' | 'DESC' | undefined,
 	ctx: ExpressionCompilerContext,
 ): Node {
-	const colRef = windowColumnRef(column, ctx);
+	const colRef = expressionNamedColumnRef(column, ctx);
 
 	const sortBy: SortBy = {
 		node: colRef,
@@ -106,7 +92,7 @@ function buildWindowDef(
 	// PARTITION BY
 	if (partition && partition.length > 0) {
 		windowDef.partitionClause = partition.map((col) =>
-			windowColumnRef(col, ctx),
+			expressionNamedColumnRef(col, ctx),
 		);
 	}
 
@@ -222,7 +208,7 @@ function createLagLeadHandler(
 				throw new Error(`${upperName} requires a column`);
 			}
 
-			const colRef = windowColumnRef(column, ctx);
+			const colRef = expressionNamedColumnRef(column, ctx);
 
 			const args: Node[] = [colRef];
 
@@ -287,7 +273,7 @@ function createColumnWindowHandler(
 				throw new Error(`${upperName} requires a column`);
 			}
 
-			const colRef = windowColumnRef(column, ctx);
+			const colRef = expressionNamedColumnRef(column, ctx);
 
 			return buildWindowFunction(funcName, [colRef], decision, ctx);
 		},
@@ -345,7 +331,7 @@ export const genericWindowHandler: ExpressionHandler = {
 
 		// Add column if specified
 		if (decision.column) {
-			args.push(windowColumnRef(decision.column, ctx));
+			args.push(expressionNamedColumnRef(decision.column, ctx));
 		}
 
 		// Add other args (e.g., offset for lag/lead)

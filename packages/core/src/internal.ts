@@ -126,6 +126,12 @@ export {
 	validateResolvedIncludeStrategy,
 } from './planner.js';
 export {
+	ambiguousQualifierMessage,
+	elsewhereMessage,
+	invisibleQualifierMessage,
+	severalBranchesMessage,
+} from './range-refusals.js';
+export {
 	getOuterOperandModel,
 	getRelationalReadPlan,
 	getRelationalReadPolicy,

@@ -1,0 +1,272 @@
+/**
+ * The ranges the FROM of one statement emits, and the one rule by which a name
+ * the caller wrote finds one of them.
+ */
+import {
+	ambiguousQualifierMessage,
+	invisibleQualifierMessage,
+	severalBranchesMessage,
+} from '@dbsp/core/internal';
+import type { RelationBinding } from './binding-registry.js';
+import { identifierText } from './sql-identifier.js';
+
+export interface StatementRange {
+	readonly binding: RelationBinding;
+	/** Names the caller gave it. An include has none: core chose its alias. */
+	readonly written: readonly string[];
+	/** The relation path that a join or an include follows to it. */
+	readonly path?: string;
+	readonly included?: true;
+	/** In an enclosing query: its alias in that FROM, or its table without one. */
+	readonly emittedAs?: string;
+}
+
+const aliasOf = (range: StatementRange): string =>
+	identifierText(range.binding.qualifier);
+
+/** The table, or the query-local source, that the range reads. */
+const readName = (range: StatementRange): string =>
+	range.binding.logicalTable ?? range.binding.reads ?? aliasOf(range);
+
+/** What a refusal calls the range: a name the caller can write. */
+const shownName = (range: StatementRange): string =>
+	range.written[0] ?? aliasOf(range);
+
+/** The relation of an include, without the path to it. */
+const relationName = (path: string): string =>
+	path.slice(path.lastIndexOf('.') + 1);
+
+function push<T>(index: Map<string, T[]>, key: string, value: T): void {
+	const entries = index.get(key);
+	if (entries) entries.push(value);
+	else index.set(key, [value]);
+}
+
+function indexRanges(ranges: readonly StatementRange[]) {
+	const written = new Map<string, StatementRange>();
+	const generated = new Map<string, StatementRange>();
+	const paths = new Map<string, StatementRange[]>();
+	const includes = new Map<string, StatementRange[]>();
+	const reads = new Map<string, StatementRange[]>();
+	for (const range of ranges)
+		(range.included ? generated : written).set(aliasOf(range), range);
+	for (const range of ranges) {
+		// An alias keeps its range when it is also the logical name of the root.
+		for (const name of range.written)
+			if (!written.has(name)) written.set(name, range);
+		if (range.path !== undefined) {
+			push(paths, range.path, range);
+			if (range.included) push(includes, relationName(range.path), range);
+		}
+		push(reads, readName(range), range);
+	}
+	return { written, generated, paths, includes, reads };
+}
+
+export class StatementRanges {
+	private built: ReturnType<typeof indexRanges> | undefined;
+
+	constructor(
+		/** In FROM order; the root, when there is one, comes first. */
+		readonly ranges: readonly StatementRange[],
+		readonly root: StatementRange | undefined = ranges[0],
+	) {}
+
+	/** Ranges known only by their alias, the root first. */
+	static of(bindings: readonly RelationBinding[]): StatementRanges {
+		return new StatementRanges(
+			bindings.map((binding) => ({
+				binding,
+				written: [
+					binding.logicalTable !== undefined && binding === bindings[0]
+						? binding.logicalTable
+						: identifierText(binding.qualifier),
+				],
+			})),
+		);
+	}
+
+	private get index() {
+		this.built ??= indexRanges(this.ranges);
+		return this.built;
+	}
+
+	/** The names a refusal lists. */
+	get names(): readonly string[] {
+		return this.ranges.map(shownName);
+	}
+
+	/**
+	 * Cut a written name into its qualifier and its column. The qualifier is the
+	 * longest leading part that is an alias or a relation path, else the text
+	 * before the first dot; the column keeps its own dots.
+	 */
+	split(name: string): {
+		readonly qualifier?: string;
+		readonly column: string;
+	} {
+		const first = name.indexOf('.');
+		if (first < 0) return { column: name };
+		const { written, generated, paths } = this.index;
+		let dot = name.lastIndexOf('.');
+		while (dot > first) {
+			const part = name.slice(0, dot);
+			if (written.has(part) || paths.has(part) || generated.has(part)) break;
+			dot = name.lastIndexOf('.', dot - 1);
+		}
+		return { qualifier: name.slice(0, dot), column: name.slice(dot + 1) };
+	}
+
+	/**
+	 * The range a written qualifier names: the alias the caller wrote, the
+	 * relation path, the alias core chose for an include, then the one range that
+	 * reads the table or the CTE of that name.
+	 */
+	find(qualifier: string): StatementRange | undefined {
+		const { written, generated, paths, includes, reads } = this.index;
+		const alias = written.get(qualifier);
+		if (alias) return alias;
+		const joined = paths.get(qualifier);
+		// The alias of one of the ranges a path joins still names that range.
+		if (joined)
+			return this.only(
+				qualifier,
+				joined.filter((range) => aliasOf(range) === qualifier),
+				joined,
+			);
+		const branches = includes.get(qualifier);
+		if (branches && branches.length > 1)
+			throw new Error(
+				severalBranchesMessage(
+					'Qualifier',
+					qualifier,
+					branches.map((range) => range.path!),
+				),
+			);
+		return (
+			generated.get(qualifier) ??
+			this.only(qualifier, [], reads.get(qualifier) ?? [])
+		);
+	}
+
+	private only(
+		qualifier: string,
+		preferred: readonly StatementRange[],
+		ranges: readonly StatementRange[],
+	): StatementRange | undefined {
+		if (preferred.length === 1) return preferred[0];
+		if (ranges.length > 1)
+			throw new Error(
+				ambiguousQualifierMessage(
+					'Qualifier',
+					qualifier,
+					ranges.map(shownName),
+				),
+			);
+		return ranges[0];
+	}
+
+	/**
+	 * The range and the column a written name reads, or a refusal. Of the
+	 * enclosing queries, one whose FROM has that very name comes before one that
+	 * reads the table of that name under another alias, as in SQL.
+	 */
+	read(
+		name: string,
+		/** The ranges of the enclosing queries, where the position reads them. */
+		enclosing: readonly StatementRanges[] = [],
+	): {
+		readonly binding: RelationBinding | undefined;
+		readonly column: string;
+	} {
+		const statements = [this, ...enclosing];
+		const own = this.split(name);
+		if (own.qualifier === undefined)
+			return { binding: undefined, column: own.column };
+		const local = this.find(own.qualifier);
+		if (local) return { binding: local.binding, column: own.column };
+		for (const lookup of [
+			(statement: StatementRanges, qualifier: string) =>
+				statement.ranges.find(({ emittedAs }) => emittedAs === qualifier),
+			(statement: StatementRanges, qualifier: string) =>
+				statement.find(qualifier),
+		])
+			for (const statement of enclosing) {
+				const { qualifier, column } = statement.split(name);
+				const range = lookup(statement, qualifier!);
+				if (range) return { binding: range.binding, column };
+			}
+		throw new Error(
+			invisibleQualifierMessage('Qualifier', own.qualifier, [
+				...new Set(statements.flatMap(({ names }) => names)),
+			]),
+		);
+	}
+
+	/**
+	 * The range that a whole-row operand (`alias` or `alias.*`) names: an alias
+	 * of the statement, else the one declared table of that name.
+	 */
+	wholeRow(qualifier: string): StatementRange | undefined {
+		const { written, generated, reads } = this.index;
+		return (
+			written.get(qualifier) ??
+			generated.get(qualifier) ??
+			this.only(
+				qualifier,
+				[],
+				(reads.get(qualifier) ?? []).filter(
+					({ binding }) => binding.kind === 'declared-table',
+				),
+			)
+		);
+	}
+
+	/**
+	 * The range `relationColumn()` names: a relation path or the alias of a
+	 * joined range, never the root.
+	 */
+	relation(relation: string, column: string): RelationBinding {
+		const subject = `relation column ${JSON.stringify(relation)}.${JSON.stringify(column)}`;
+		const joined = this.index.paths.get(relation) ?? [];
+		if (joined.length > 1) {
+			const [first, second] = [
+				...joined.filter((range) => !range.included),
+				...joined.filter((range) => range.included),
+			].map((range) => JSON.stringify(aliasOf(range)));
+			throw new Error(
+				`${subject} is ambiguous between emitted aliases ${first} and ${second}`,
+			);
+		}
+		const range =
+			joined[0] ??
+			this.ranges.find(
+				(candidate) =>
+					candidate !== this.root && aliasOf(candidate) === relation,
+			);
+		if (range === undefined)
+			throw new Error(`${subject} has no emitted alias in this query`);
+		return range.binding;
+	}
+
+	/** The name by which the caller reads `column` in each other range that returns it. */
+	qualifiedNames(
+		column: string,
+		returns: (binding: RelationBinding) => boolean,
+		visible: (range: StatementRange) => boolean = () => true,
+	): readonly string[] {
+		return this.ranges.flatMap((range) => {
+			if (range === this.root || !visible(range) || !returns(range.binding))
+				return [];
+			// The alias of an include may be the bare name of a relation that
+			// several includes join; its path is not, unless a join follows it too.
+			const name =
+				range.included &&
+				range.path !== undefined &&
+				this.index.paths.get(range.path)?.length === 1
+					? range.path
+					: shownName(range);
+			return [`${name}.${column}`];
+		});
+	}
+}
