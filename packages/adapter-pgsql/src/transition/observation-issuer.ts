@@ -31,6 +31,8 @@ import {
 	canonicalizeIndexPredicate,
 	deparseIndexPredicate,
 	type PgsqlCanonicalizationScope,
+	renderedExpressionsAgree,
+	rereadIndexPredicateWith,
 } from '../expression-canonicalizer.js';
 import { validateCheckExpression } from '../validate.js';
 import { stampedClaim, stampedClaimForRequest } from './claim-stamping.js';
@@ -1190,12 +1192,15 @@ async function observeIndexPredicateDeparse(
 		}
 		const scope = observationScratchScope(executor);
 		const relation = `${quoteIdent(target.schema, 'schema')}.${quoteIdent(target.table, 'table')}`;
-		const desiredCanonical = await canonicalizeIndexPredicate(scope, {
+		const scratch = {
 			table: target.table,
-			predicate: request.detail.expression,
 			likeTable: relation,
 			tempPrefix,
 			options: { schemaName: target.schema },
+		};
+		const renderedDesired = await canonicalizeIndexPredicate(scope, {
+			...scratch,
+			predicate: request.detail.expression,
 		});
 		const catalogCanonical = await deparseIndexPredicate(
 			scope,
@@ -1203,6 +1208,15 @@ async function observeIndexPredicateDeparse(
 			target.index,
 			{ schemaName: target.schema },
 		);
+		const desiredCanonical =
+			catalogCanonical !== undefined &&
+			(await renderedExpressionsAgree(
+				renderedDesired,
+				catalogCanonical,
+				rereadIndexPredicateWith(scope, scratch),
+			))
+				? catalogCanonical
+				: renderedDesired;
 		observation = evidenceObservation({
 			request: normalizedRequest,
 			context,
@@ -1301,11 +1315,30 @@ async function observeTableCheckDeparse(
 			`ALTER TABLE ${quoteIdent(tempTable, 'table')} ` +
 				`ADD CONSTRAINT ${quoteIdent(target.constraint, 'alias')} ${desiredClause}`,
 		);
-		const desiredCanonical = await readTempCheckCanonical(
+		const renderedDesired = await readTempCheckCanonical(
 			executor,
 			tempTable,
 			target.constraint,
 		);
+		const rereadCheck = async (clause: string): Promise<string> => {
+			const table = quoteIdent(tempTable, 'table');
+			const constraint = quoteIdent(target.constraint, 'alias');
+			await scope.executeScratchDdl(
+				`ALTER TABLE ${table} DROP CONSTRAINT ${constraint}, ADD CONSTRAINT ${constraint} ${clause}`,
+			);
+			return (
+				await readTempCheckCanonical(executor, tempTable, target.constraint)
+			).expression;
+		};
+		const desiredCanonical =
+			catalogCanonical !== undefined &&
+			(await renderedExpressionsAgree(
+				renderedDesired.expression,
+				catalogCanonical.expression,
+				rereadCheck,
+			))
+				? catalogCanonical
+				: renderedDesired;
 		const equivalentToCatalog =
 			catalogCanonical === undefined
 				? undefined

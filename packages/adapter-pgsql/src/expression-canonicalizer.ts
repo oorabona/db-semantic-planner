@@ -32,6 +32,7 @@ import {
 	quoteCollation,
 	quoteIdent,
 } from './ddl/phases/utils.js';
+import { indexComparisonKey } from './ddl/schema-diff.js';
 import { mapColumnType } from './ddl/type-mapping.js';
 import {
 	type EngineCanonicalExpression,
@@ -1249,6 +1250,21 @@ async function canonicalizeIndexPredicates(
 	>();
 	const outcomes: IndexPredicateCanonicalizationOutcome[] = [];
 	const names = createCheckCanonicalizationNameScope();
+	const desiredRequest = (
+		target: DesiredIndexPredicateTarget,
+		targetIndex: number,
+	): Omit<IndexPredicateRequest, 'predicate'> => ({
+		table: target.dbTableName,
+		columns: target.modelTable.columns,
+		...(target.dbTable === undefined
+			? {}
+			: {
+					desiredTable: target.modelTable,
+					databaseTable: target.dbTable,
+				}),
+		tempPrefix: `${names.tempPrefix}_predicate_${targetIndex}`,
+		...(options === undefined ? {} : { options }),
+	});
 	for (
 		let targetIndex = 0;
 		targetIndex < desiredTargets.length;
@@ -1257,21 +1273,12 @@ async function canonicalizeIndexPredicates(
 		const target = desiredTargets[targetIndex]!;
 		const indexName = indexPredicateName(target.index);
 		try {
-			const canonical = await adapter.transaction(async (tx) => {
-				return canonicalizeIndexPredicate(tx, {
-					table: target.dbTableName,
+			const canonical = await adapter.transaction((tx) =>
+				canonicalizeIndexPredicate(tx, {
+					...desiredRequest(target, targetIndex),
 					predicate: target.predicate,
-					columns: target.modelTable.columns,
-					...(target.dbTable === undefined
-						? {}
-						: {
-								desiredTable: target.modelTable,
-								databaseTable: target.dbTable,
-							}),
-					tempPrefix: `${names.tempPrefix}_predicate_${targetIndex}`,
-					...(options === undefined ? {} : { options }),
-				});
-			});
+				}),
+			);
 			setCanonicalIndexPredicate(
 				desiredPredicates,
 				target.modelKey,
@@ -1352,6 +1359,41 @@ async function canonicalizeIndexPredicates(
 		});
 	}
 
+	for (const [targetIndex, target] of desiredTargets.entries()) {
+		const canonical = desiredPredicates.get(target.modelKey)?.get(target.index);
+		if (canonical === undefined) continue;
+		const live = databasePredicates.get(target.dbTableName);
+		const rereadDesired = rereadIndexPredicateWith(
+			adapter,
+			desiredRequest(target, targetIndex),
+		);
+		const rereadLive = rereadIndexPredicateWith(adapter, {
+			table: target.dbTableName,
+			likeTable: qualifiedRelationName(target.dbTableName, options),
+			tempPrefix: `${names.tempPrefix}_live_${targetIndex}`,
+			...(options === undefined ? {} : { options }),
+		});
+		for (const index of liveIndexCandidates(target.index, live)) {
+			const livePredicate = live!.get(index)!;
+			if (
+				await renderedExpressionsAgree(
+					canonical,
+					livePredicate,
+					rereadDesired,
+					rereadLive,
+				)
+			) {
+				setCanonicalIndexPredicate(
+					desiredPredicates,
+					target.modelKey,
+					target.index,
+					livePredicate,
+				);
+				break;
+			}
+		}
+	}
+
 	return {
 		desired: cloneModelWithCanonicalIndexPredicates(desired, desiredPredicates),
 		database: cloneModelWithCanonicalIndexPredicates(
@@ -1362,34 +1404,180 @@ async function canonicalizeIndexPredicates(
 	};
 }
 
+/**
+ * The live partial indexes that the comparison would pair with this one if
+ * their predicates agreed, the index of the same name first.
+ */
+function liveIndexCandidates(
+	desired: IndexIR,
+	live: ReadonlyMap<IndexIR, EngineCanonicalExpression> | undefined,
+): IndexIR[] {
+	const { where: _where, ...rest } = desired;
+	const key = indexComparisonKey(rest);
+	return [...(live?.keys() ?? [])]
+		.filter((index) => {
+			const { where: _liveWhere, ...liveRest } = index;
+			return indexComparisonKey(liveRest) === key;
+		})
+		.sort(
+			(left, right) =>
+				Number(right.name === desired.name) -
+				Number(left.name === desired.name),
+		);
+}
+
+/**
+ * Whether two texts PostgreSQL rendered stand for the same stored expression.
+ *
+ * PostgreSQL can render an expression as a text that it renders differently
+ * once it has read that text back: a varchar compared with a list keeps one
+ * array cast at the first reading and gets one cast per element at the next.
+ * A database holds either text, depending on how its object was created. So
+ * texts that differ still agree when one reads back as the other, or when both
+ * read back as the same text.
+ */
+export async function renderedExpressionsAgree(
+	left: string,
+	right: string,
+	rereadLeft: RereadExpression,
+	rereadRight: RereadExpression = rereadLeft,
+): Promise<boolean> {
+	if (left === right) return true;
+	const leftAgain = (await rereadLeft(left)) ?? left;
+	if (leftAgain === right) return true;
+	const rightAgain = (await rereadRight(right)) ?? right;
+	return rightAgain === left || rightAgain === leftAgain;
+}
+
+/** Renders a text read back by PostgreSQL; undefined when it refuses the text. */
+type RereadExpression = (text: string) => Promise<string | undefined>;
+
+/** Reads one text back in its own savepoint, so a refusal leaves no trace. */
+async function rereadInSavepoint(
+	adapter: PgsqlCanonicalizationScope,
+	statement: ExpressionStatement,
+	read: (adapter: PgsqlCanonicalizationScope) => Promise<string | undefined>,
+): Promise<string | undefined> {
+	try {
+		return await adapter.transaction(read);
+	} catch (error) {
+		if (isSemanticExpressionRejection(error, statement)) return undefined;
+		throw error;
+	}
+}
+
+function rereadCheckOn(
+	adapter: PgsqlCanonicalizationScope,
+	tempTableName: string,
+): RereadExpression {
+	return (text) =>
+		rereadInSavepoint(adapter, 'add_check_constraint', async (tx) => {
+			const name = `_dbsp_reread_${randomUUID().slice(0, 8)}`;
+			try {
+				await tx.executeScratchDdl(
+					`ALTER TABLE ${quoteIdent(tempTableName, 'table')} ADD CONSTRAINT ${quoteIdent(name, 'alias')} ${text}`,
+				);
+			} catch (error) {
+				throw markExpressionRejection(error, 'add_check_constraint') ?? error;
+			}
+			const checks = await deparseWithCatalogSearchPath(tx, (scope) =>
+				deparseDatabaseChecks(scope, tempTableName, [name]),
+			);
+			return checks.get(name);
+		});
+}
+
+function rereadDefaultOn(
+	adapter: PgsqlCanonicalizationScope,
+	tempTableName: string,
+	columnName: string,
+): RereadExpression {
+	return (text) =>
+		rereadInSavepoint(adapter, 'alter_column_set_default', async (tx) => {
+			try {
+				await tx.executeScratchDdl(
+					`ALTER TABLE ${quoteIdent(tempTableName, 'table')} ALTER COLUMN ${quoteIdent(columnName, 'column')} SET DEFAULT ${text}`,
+				);
+			} catch (error) {
+				throw (
+					markExpressionRejection(error, 'alter_column_set_default') ?? error
+				);
+			}
+			const defaults = await deparseWithCatalogSearchPath(tx, (scope) =>
+				deparseColumnDefaults(scope, tempTableName, columnName, undefined),
+			);
+			return defaults.desired;
+		});
+}
+
+/** Each reading builds its own scratch relation, as the first one does. */
+export function rereadIndexPredicateWith(
+	adapter: PgsqlCanonicalizationScope,
+	request: Omit<IndexPredicateRequest, 'predicate'>,
+): RereadExpression {
+	let reads = 0;
+	return (predicate) =>
+		rereadInSavepoint(adapter, 'create_partial_index', (tx) =>
+			renderIndexPredicate(tx, {
+				...request,
+				predicate,
+				tempPrefix: `${request.tempPrefix}_r${reads++}`,
+			}),
+		);
+}
+
+/** The live relation's own columns, without the changes the migration makes. */
+async function createLiveScratchRelation(
+	adapter: PgsqlCanonicalizationScope,
+	tempTableName: string,
+	liveRelation: string,
+): Promise<void> {
+	await adapter.executeScratchDdl(
+		`CREATE TEMP TABLE ${quoteIdent(tempTableName, 'table')} (LIKE ${liveRelation}) ON COMMIT DROP`,
+	);
+}
+
+interface IndexPredicateRequest {
+	readonly table: string;
+	readonly predicate: string;
+	readonly columns?: readonly TableIR['columns'][number][];
+	/** Live columns used only to enrich incomplete desired column metadata. */
+	readonly databaseColumns?: readonly TableIR['columns'][number][];
+	/** Existing relation whose column context is faithful for evidence use. */
+	readonly likeTable?: string;
+	/** Desired and live tables used to project the migration's column changes. */
+	readonly desiredTable?: TableIR;
+	readonly databaseTable?: TableIR;
+	readonly tempPrefix: string;
+	readonly options?: CanonicalizationOptions;
+}
+
 /** Adapter-level predicate round trip shared by live comparison and evidence. */
 export async function canonicalizeIndexPredicate(
 	adapter: PgsqlCanonicalizationScope,
-	request: {
-		readonly table: string;
-		readonly predicate: string;
-		readonly columns?: readonly TableIR['columns'][number][];
-		/** Live columns used only to enrich incomplete desired column metadata. */
-		readonly databaseColumns?: readonly TableIR['columns'][number][];
-		/** Existing relation whose column context is faithful for evidence use. */
-		readonly likeTable?: string;
-		/** Desired and live tables used to project the migration's column changes. */
-		readonly desiredTable?: TableIR;
-		readonly databaseTable?: TableIR;
-		readonly tempPrefix: string;
-		readonly options?: CanonicalizationOptions;
-	},
+	request: IndexPredicateRequest,
 ): Promise<EngineCanonicalExpression> {
-	const requestedPredicate = request.predicate;
-	if (requestedPredicate === undefined) {
+	if (request.predicate === undefined) {
 		throw new Error(
 			'Index predicate canonicalization requires a non-empty WHERE predicate.',
 		);
 	}
 	validateCheckExpression(
-		requestedPredicate,
+		request.predicate,
 		'canonicalized index WHERE predicate',
 	);
+	return renderIndexPredicate(adapter, request);
+}
+
+/**
+ * Renders a predicate that was validated, or that PostgreSQL rendered itself:
+ * its own text may hold a backslash in an ordinary string, which an authored
+ * predicate may not.
+ */
+async function renderIndexPredicate(
+	adapter: PgsqlCanonicalizationScope,
+	request: IndexPredicateRequest,
+): Promise<EngineCanonicalExpression> {
 	await adapter.executeRaw("SET LOCAL standard_conforming_strings TO 'on'");
 	const tempTableName = `${request.tempPrefix}_table`;
 	const tempIndexName = `${request.tempPrefix}_index`;
@@ -1443,7 +1631,7 @@ export async function canonicalizeIndexPredicate(
 	try {
 		await adapter.executeScratchDdl(
 			`CREATE INDEX ${quoteIdent(tempIndexName, 'alias')} ON ${tempTable} ` +
-				`((1)) WHERE ${requestedPredicate}`,
+				`((1)) WHERE ${request.predicate}`,
 		);
 	} catch (error) {
 		throw (
@@ -1559,20 +1747,25 @@ async function renderOwnedTableChecks(
 		}
 	}
 
-	return request.checks.map((check) => {
-		const liveCheck = live.checks.get(check.physicalName);
-		if (liveCheck === undefined)
-			return { physicalName: check.physicalName, state: 'absent' };
-		const declared = declaredByPhysicalName.get(check.physicalName);
-		if (declared === undefined)
-			return { physicalName: check.physicalName, state: 'unrenderable' };
-		if (declared !== stripNotValidSuffix(liveCheck.expression))
-			return { physicalName: check.physicalName, state: 'definition-mismatch' };
-		return {
-			physicalName: check.physicalName,
-			state: liveCheck.validated ? 'healthy' : 'unvalidated',
-		};
-	});
+	const rendered: RenderedOwnedTableCheck[] = [];
+	for (const { physicalName } of request.checks) {
+		const liveCheck = live.checks.get(physicalName);
+		const declared = declaredByPhysicalName.get(physicalName);
+		let state: RenderedOwnedTableCheck['state'];
+		if (liveCheck === undefined) state = 'absent';
+		else if (declared === undefined) state = 'unrenderable';
+		else if (
+			!(await renderedExpressionsAgree(
+				declared,
+				stripNotValidSuffix(liveCheck.expression),
+				rereadCheckOn(adapter, tempTableName),
+			))
+		)
+			state = 'definition-mismatch';
+		else state = liveCheck.validated ? 'healthy' : 'unvalidated';
+		rendered.push({ physicalName, state });
+	}
+	return rendered;
 }
 
 async function deparseOwnedTableChecks(
@@ -1814,11 +2007,29 @@ async function canonicalizeColumnDefault(
 			reason: outcome.reason,
 		};
 	}
+	let desired = defaults.desired;
+	if (defaults.database !== undefined && defaults.database !== desired) {
+		const liveTableName = `${tempTableName}_live`;
+		await createLiveScratchRelation(
+			adapter,
+			liveTableName,
+			qualifiedRelationName(target.dbTableName, options),
+		);
+		if (
+			await renderedExpressionsAgree(
+				desired,
+				defaults.database,
+				rereadDefaultOn(adapter, tempTableName, databaseColumnName),
+				rereadDefaultOn(adapter, liveTableName, databaseColumnName),
+			)
+		)
+			desired = defaults.database;
+	}
 	return {
 		side: 'desired',
 		modelColumnName: column.name,
 		databaseColumnName,
-		desired: defaults.desired,
+		desired,
 		...(defaults.database === undefined ? {} : { database: defaults.database }),
 		status: 'canonicalised',
 	};
@@ -2085,6 +2296,36 @@ async function canonicalizeTableChecks(
 				expression: engineCanonicalExpression(stripNotValidSuffix(expression)),
 			});
 		}
+	}
+
+	const liveTableName = `${tempTableName}_live`;
+	let liveTableCreated = false;
+	for (const i of tempConstraintNamesByIndex.keys()) {
+		const check = canonicalChecks[i]!;
+		const live = canonicalDatabaseChecks.find(
+			(candidate) => candidate.name === target.dbCheckNames[i],
+		);
+		if (live === undefined || live.expression === check.expression) continue;
+		if (!liveTableCreated) {
+			await createLiveScratchRelation(
+				adapter,
+				liveTableName,
+				qualifiedRelationName(target.dbTableName, options),
+			);
+			liveTableCreated = true;
+		}
+		if (
+			await renderedExpressionsAgree(
+				check.expression,
+				live.expression,
+				rereadCheckOn(adapter, tempTableName),
+				rereadCheckOn(adapter, liveTableName),
+			)
+		)
+			canonicalChecks[i] = markEngineCanonicalCheck({
+				...check,
+				expression: live.expression,
+			});
 	}
 
 	return { desired: canonicalChecks, database: canonicalDatabaseChecks };

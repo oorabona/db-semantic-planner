@@ -11,6 +11,8 @@ import { join } from 'node:path';
 import {
 	CheckConstraintNewEnumValueError,
 	createPgAdapter,
+	createPgPhysicalModel,
+	migratePg,
 } from '@dbsp/adapter-pgsql';
 import {
 	comparePgDatabaseSchema,
@@ -18,7 +20,7 @@ import {
 	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl, schema } from '@dbsp/core';
-import type { ColumnIR, TableIR } from '@dbsp/types';
+import type { ColumnIR, ModelIR, TableIR } from '@dbsp/types';
 import pg from 'pg';
 import {
 	afterAll,
@@ -490,6 +492,138 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 
 		expect(first.changes).toEqual([]);
 		expect(second.changes).toEqual([]);
+	});
+
+	describe('text that PostgreSQL changes when it reads it a second time (#1951)', () => {
+		const authored = "status IN ('open', 'closed')";
+		const once =
+			"((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[]))";
+		const twice =
+			"((status)::text = ANY (ARRAY[('open'::character varying)::text, ('closed'::character varying)::text]))";
+		const flagAuthored = "('a'::varchar IN ('a', 'b'))";
+		const flagOnce =
+			"(('a'::character varying)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]))";
+		const flagTwice =
+			"(('a'::character varying)::text = ANY (ARRAY[('a'::character varying)::text, ('b'::character varying)::text]))";
+
+		function orders(
+			condition: string,
+			flag: string,
+			indexName: string | undefined = 'orders_open_index',
+		): ModelIR {
+			return new ModelIRImpl(
+				new Map([
+					[
+						'orders',
+						{
+							name: 'orders',
+							columns: [
+								{ name: 'id', type: 'integer', nullable: false },
+								{ name: 'status', type: 'string', nullable: false },
+								{
+									name: 'flag',
+									type: 'boolean',
+									nullable: false,
+									default: { sql: flag },
+								},
+							],
+							primaryKey: 'id',
+							foreignKeys: [],
+							indexes: [
+								{
+									...(indexName === undefined ? {} : { name: indexName }),
+									columns: ['id'],
+									where: condition,
+								},
+							],
+							checkConstraints: [
+								{ name: 'orders_status_check', expression: condition },
+							],
+						},
+					],
+				]),
+				new Map(),
+			);
+		}
+
+		async function createOrders(
+			condition: string,
+			flag: string,
+		): Promise<void> {
+			await pool.query(`
+				CREATE TABLE ${quoteIdent(SCHEMA)}.orders (
+					id integer CONSTRAINT pk_orders PRIMARY KEY,
+					status varchar(255) NOT NULL CONSTRAINT orders_status_check CHECK (${condition}),
+					flag boolean NOT NULL DEFAULT ${flag}
+				);
+				CREATE INDEX orders_open_index ON ${quoteIdent(SCHEMA)}.orders (id) WHERE ${condition}
+			`);
+		}
+
+		const compare = (desired: ModelIR) =>
+			comparePgDatabaseSchema(adapter, desired, {
+				schema: SCHEMA,
+				ignoreUnmanagedExtensions: true,
+			});
+
+		it('migratePg accepts the CHECK, partial index and default it has just created', async () => {
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model: orders(authored, flagAuthored),
+				schema: SCHEMA,
+			});
+			const applied = await migratePg(
+				pool,
+				{ physical },
+				{ mode: 'apply', initialize: 'pristine' },
+			);
+			expect(applied.kind).toBe('applied');
+			const { rows } = await pool.query(
+				'SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid = $1::regclass AND contype = $2',
+				[`${SCHEMA}.orders`, 'c'],
+			);
+			expect(rows).toEqual([{ definition: `CHECK (${twice})` }]);
+
+			const checked = await migratePg(pool, { physical }, { mode: 'check' });
+			expect(checked.kind).toBe('no-drift');
+		});
+
+		it.each([
+			['authored', authored, flagAuthored, 'read once', authored, flagAuthored],
+			['authored', authored, flagAuthored, 'read twice', once, flagOnce],
+			['read once', once, flagOnce, 'read once', authored, flagAuthored],
+			['read twice', twice, flagTwice, 'read once', authored, flagAuthored],
+			['read twice', twice, flagTwice, 'read twice', once, flagOnce],
+		])(
+			'finds no difference between a declaration %s and a database that holds the text %s',
+			async (_declared, condition, flag, _stored, live, liveFlag) => {
+				await createOrders(live, liveFlag);
+				expect((await compare(orders(condition, flag))).changes).toEqual([]);
+			},
+		);
+
+		it('pairs an index declared without a name by its columns', async () => {
+			await createOrders(once, flagOnce);
+			const desired = orders(authored, flagAuthored, undefined);
+			expect((await compare(desired)).changes).toEqual([]);
+		});
+
+		it('still reports a changed list on each kind of expression', async () => {
+			await createOrders(once, flagOnce);
+			const desired = orders(
+				"status IN ('open', 'archived')",
+				"('a'::varchar IN ('a', 'c'))",
+			);
+			expect(
+				(await compare(desired)).changes.map((change) => change.kind).sort(),
+			).toEqual([
+				'add_check_constraint',
+				'alter_column_default',
+				'create_index',
+				'drop_check_constraint',
+				'drop_index',
+			]);
+		});
 	});
 
 	it('canonicalizes column defaults through pg_attrdef on the migration session path', async () => {

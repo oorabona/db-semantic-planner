@@ -3074,6 +3074,7 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 
 	it('keeps a real canonical predicate change as an index replacement', async () => {
 		const client = new FakePgClient();
+		client.canonicalPredicateFromCreateIndex = true;
 		client.canonicalPredicates.set(
 			'"public"."jobs".idx_jobs_active',
 			"((state)::text = 'inactive'::text)",
