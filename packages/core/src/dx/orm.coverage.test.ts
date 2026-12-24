@@ -4,7 +4,8 @@
  * Targets uncovered branches not tested in existing test files
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
 import { isNull } from './filters.js';
 import { createHookManager } from './hooks.js';
 import { createOrm } from './orm.js';
@@ -96,6 +97,20 @@ describe('Naming convention validation', () => {
 		expect(orm).toBeDefined();
 	});
 
+	it('refuses a schema whose casing is not the one of the adapter', () => {
+		const adapter = createMockAdapter({ dbCasing: 'camelCase' });
+		// As getSchemaFromDb returns it.
+		const snakeSchema = { ...testSchema, dbCasing: 'snake_case' };
+
+		expect(() => createOrm({ schema: snakeSchema, adapter })).toThrow(
+			expect.objectContaining({
+				name: 'NamingConventionMismatchError',
+				schemaCasing: 'snake_case',
+				adapterCasing: 'camelCase',
+			}),
+		);
+	});
+
 	it('should not throw when schema has no dbCasing', () => {
 		// Arrange
 		const adapter = createMockAdapter();
@@ -129,6 +144,56 @@ describe('Naming convention validation', () => {
 // ============================================================================
 
 describe('dialectCapabilities', () => {
+	describe('a feature the adapter does not support', () => {
+		const adapter = createMockAdapter({
+			dialectCapabilities: {
+				...POSTGRESQL_CAPABILITIES,
+				supportsDDLExtensions: false,
+			},
+		});
+		const model = {
+			...testSchema.model,
+			extensions: ['vector', 'pg_trgm'],
+			getTable: (name: string) => testSchema.model.getTable(name),
+		};
+
+		it.each([
+			[
+				undefined,
+				[
+					[
+						'[dbsp] Unsupported feature "extension" on adapter "postgresql" for "vector"',
+					],
+					[
+						'[dbsp] Unsupported feature "extension" on adapter "postgresql" for "pg_trgm"',
+					],
+				],
+			],
+			['ignore', []],
+		])(
+			'prints one warning per use with unsupportedFeatures: %s',
+			(unsupportedFeatures, printed) => {
+				const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+				try {
+					createOrm({
+						model,
+						adapter,
+						...(unsupportedFeatures && { unsupportedFeatures }),
+					});
+					expect(warn.mock.calls).toEqual(printed);
+				} finally {
+					warn.mockRestore();
+				}
+			},
+		);
+
+		it('refuses the model with unsupportedFeatures: error', () => {
+			expect(() =>
+				createOrm({ model, adapter, unsupportedFeatures: 'error' }),
+			).toThrow(expect.objectContaining({ name: 'UnsupportedFeatureError' }));
+		});
+	});
+
 	it('should use adapter dialectCapabilities when available', () => {
 		// Arrange
 		const adapter = createMockAdapter();

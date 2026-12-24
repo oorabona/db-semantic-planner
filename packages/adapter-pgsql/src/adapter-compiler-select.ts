@@ -1589,7 +1589,7 @@ export function nestedSelectCompiler(
 		);
 		// Core binds every outerRef of the body itself (WHERE, and each HAVING,
 		// CASE WHEN or FILTER condition that holds one). These scopes, core's,
-		// serve the reduced condition bodies below it (rawExists, IN); a binding
+		// serve the reduced condition bodies below it (existsSubquery, IN); a binding
 		// the parent already established is reused.
 		const known = [
 			...(parent.queryRanges ?? []),

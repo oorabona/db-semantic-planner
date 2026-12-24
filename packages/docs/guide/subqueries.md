@@ -5,7 +5,7 @@ description: IN subqueries, scalar subqueries in SELECT, and correlated EXISTS p
 
 # Subqueries
 
-A subquery is a query nested inside another query. `@dbsp/core` provides three ways to embed subqueries: as an `IN` list via `inSubquery()`, as a scalar expression in SELECT via `.asExpr()`, and as an existence check via `exists()` / `rawExists()`. Knowing which to pick avoids both correctness bugs and unnecessary performance costs.
+A subquery is a query nested inside another query. `@dbsp/core` provides three ways to embed subqueries: as an `IN` list via `inSubquery()`, as a scalar expression in SELECT via `.asExpr()`, and as an existence check via `exists()` / `existsSubquery()`. Knowing which to pick avoids both correctness bugs and unnecessary performance costs.
 
 ## Why this matters
 
@@ -94,6 +94,10 @@ Aggregate methods available on `SubqueryBuilder`:
 Each aggregate field is a column name or a `ColumnRef` (`subquery('posts').max(orm.tables.posts.score)`); an
 expression there is refused as not yet supported (#1072), and `count(null)` is refused.
 
+An aggregate needs no `.select()`. After a `.select()` of one column, it takes that column under the same name, as in
+`.select('price').max('price')`; another name, as in `.select('id').max('price')`, or a computed selection is refused.
+`.select('*')` leaves the choice to the aggregate, and `.count()` or `.count('*')` counts the rows, whatever they select.
+
 `.select(x)` takes a column name or a `ColumnRef` of the subquery's table as a field, and any other leaf as an
 expression column: `subquery('posts').select(fn('lower', exprRef('title')))` gives `(SELECT lower(title) FROM
 posts …)`, `.select(orm.tables.users.name)` reads the enclosing query's column. An expression column serves the
@@ -154,7 +158,7 @@ of all employees.
 Use `exists()` for an existence check correlated to the outer query via FK:
 
 ```typescript
-// doctest: skip — exists() is documented in detail in the exists-vs-rawexists guide
+// doctest: skip — exists() is documented in detail in the exists-vs-exists-subquery guide
 import { schema, createOrm, exists, eq } from '@dbsp/core';
 
 // Find all users who have at least one published post
@@ -166,7 +170,7 @@ orm.select('users')
 // )
 ```
 
-The correlation predicate (`author_id = users.id`) is resolved automatically from the FK defined in the schema. See [exists() vs rawExists()](./exists-vs-rawexists) for the full decision tree.
+The correlation predicate (`author_id = users.id`) is resolved automatically from the FK defined in the schema. See [exists() vs existsSubquery()](./exists-vs-exists-subquery) for the full decision tree.
 
 ---
 
@@ -197,7 +201,7 @@ orm.select('products')
 
 Source: `packages/core/src/dx/subquery-builder.ts:288` — `outerRef(column)` returns a `SubqueryRefIntent`.
 
-Query WHERE scalar comparisons and `inSubquery()` compile the body with its own alias and resolve unqualified `outerRef()` to the immediately enclosing query and qualified references by searching enclosing queries nearest first: in each query, a written include key wins, then an exact emitted qualifier; otherwise a logical table must have exactly one range in that query, with multiple ranges refused as ambiguous and their aliases named. `rawExists()` and `rawNotExists()` use the same body compiler; correlated bodies compile in query WHERE, recursive `start.where` anchors, CASE WHEN and aggregate FILTER. Root WHERE bodies, including those combined with dotted relation paths, resolve during `plan()`; see [WHERE qualifiers](./joins#where-qualifiers-and-planning). Join include `where` resolves during `plan()` with the include as its current range and its immediate source followed by ancestor scopes for outer references. All levels share one parameter sequence. SELECT-expression subquery bodies use this canonical route too, with their own emitted alias.
+Query WHERE scalar comparisons and `inSubquery()` compile the body with its own alias and resolve unqualified `outerRef()` to the immediately enclosing query and qualified references by searching enclosing queries nearest first: in each query, a written include key wins, then an exact emitted qualifier; otherwise a logical table must have exactly one range in that query, with multiple ranges refused as ambiguous and their aliases named. `existsSubquery()` and `notExistsSubquery()` use the same body compiler; correlated bodies compile in query WHERE, recursive `start.where` anchors, CASE WHEN and aggregate FILTER. Root WHERE bodies, including those combined with dotted relation paths, resolve during `plan()`; see [WHERE qualifiers](./joins#where-qualifiers-and-planning). Join include `where` resolves during `plan()` with the include as its current range and its immediate source followed by ancestor scopes for outer references. All levels share one parameter sequence. SELECT-expression subquery bodies use this canonical route too, with their own emitted alias.
 
 ---
 
@@ -381,7 +385,7 @@ A `SubqueryBuilder` or `SubqueryExpression` has no `.all()` or `.execute()` meth
 
 ## See also
 
-- [exists() vs rawExists()](./exists-vs-rawexists) — detailed guide on correlated existence checks
+- [exists() vs existsSubquery()](./exists-vs-exists-subquery) — detailed guide on correlated existence checks
 - [Set Operations](./set-operations) — UNION, INTERSECT, EXCEPT
 - [Joins](./joins) — explicit JOIN alternatives to subqueries
 - [Expression Primitives](./expression-primitives) — raw operator composition for unsupported subquery patterns
@@ -392,7 +396,7 @@ Bodies reached from the root WHERE carry their own resolved ranges and share the
 
 An IN body requires exactly one nonempty named field. A scalar-comparison body accepts one named field or one supported aggregate with a named operand. COUNT accepts `*` or an omitted operand without DISTINCT. Qualified named operands are supported. Both bodies keep supported field ordering, including NULLS FIRST and NULLS LAST, and bind a LIMIT parameter as a number. For computed projections, use the [scalar expression form](#scalar-subqueries-used-as-expressions).
 
-EXISTS and NOT EXISTS accept a projection-free body. An explicit projection raises a plain error with the [migration choices](./exists-vs-rawexists#migrate-a-projected-existence-body). Restrictions on ORDER BY, LIMIT and includes in these bodies still apply before projection validation.
+EXISTS and NOT EXISTS accept a projection-free body. An explicit projection raises a plain error with the [migration choices](./exists-vs-exists-subquery#migrate-a-projected-existence-body). Restrictions on ORDER BY, LIMIT and includes in these bodies still apply before projection validation.
 
 ### Scalar subqueries used as expressions
 

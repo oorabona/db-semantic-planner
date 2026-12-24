@@ -189,7 +189,7 @@ describe('#888 recursive anchor', () => {
 			expect(run).toThrow(
 				expect.objectContaining({
 					message:
-						"exists('missing'): 'missing' is not a relation of table 'users'. Its only relation is 'posts' (posts.authorId). Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+						"exists('missing'): 'missing' is not a relation of table 'users'. Its only relation is 'posts' (posts.authorId). Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 				}),
 			);
 	});
@@ -313,8 +313,8 @@ for (const predicate of [
 			{ kind: 'subquery', field: 'id', operator: 'eq', subquery: body },
 		],
 		['IN', { kind: 'in', field: 'id', subquery: body }],
-		['rawExists', { kind: 'rawExists', subquery: body }],
-		['rawNotExists', { kind: 'rawNotExists', subquery: body }],
+		['existsSubquery', { kind: 'existsSubquery', subquery: body }],
+		['notExistsSubquery', { kind: 'notExistsSubquery', subquery: body }],
 		[
 			'expression',
 			{
@@ -346,8 +346,11 @@ for (const predicate of [
 		[
 			'deep query',
 			{
-				kind: 'rawExists',
-				subquery: { ...body, where: { kind: 'rawNotExists', subquery: body } },
+				kind: 'existsSubquery',
+				subquery: {
+					...body,
+					where: { kind: 'notExistsSubquery', subquery: body },
+				},
 			},
 		],
 	] as const) {

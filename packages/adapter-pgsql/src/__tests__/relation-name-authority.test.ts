@@ -10,6 +10,7 @@ import {
 	eq,
 	every,
 	exists,
+	existsSubquery,
 	literal,
 	manyToMany,
 	none,
@@ -17,7 +18,6 @@ import {
 	notExists,
 	plan,
 	RelationNotFoundError,
-	rawExists,
 	ref,
 	schema,
 	some,
@@ -86,9 +86,9 @@ function errorOf(run: () => unknown): Error & Record<string, unknown> {
 }
 
 const EXISTS_ADVICE =
-	' Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.';
+	' Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.';
 const NOT_EXISTS_ADVICE =
-	' Use not(rawExists(orm.select(...))) with a projection-free body for a NOT EXISTS over an undeclared or uncorrelated subquery.';
+	' Use notExistsSubquery(orm.select(...)) with a projection-free body for a NOT EXISTS over an undeclared or uncorrelated subquery.';
 
 /** A table and its relation to `at`, to write a name one hop further. */
 const parents: Record<string, [string, string]> = {
@@ -1511,19 +1511,23 @@ describe('a key of a predicate include', () => {
 			);
 		for (const key of ['home_id', 'none'])
 			expect(
-				ormOf(tables(key)).select('departments').where(rawExists(second)).dump()
-					.sql,
+				ormOf(tables(key))
+					.select('departments')
+					.where(existsSubquery(second))
+					.dump().sql,
 			).toBe(
 				'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM teams AS teams_sq WHERE EXISTS (SELECT 1 FROM tasks AS tasks_exists_0 JOIN employees AS owner ON tasks_exists_0.owner_id = owner.id JOIN departments AS department ON owner.work_id = department.id WHERE teams_sq.task_id = tasks_exists_0.id AND department.name = $1))',
 			);
 		const outer = ormOf(tables('home_id'));
 		expect(
-			outer.delete('departments').where(rawExists(body)).dump(),
+			outer.delete('departments').where(existsSubquery(body)).dump(),
 		).toMatchObject({
 			sql: 'DELETE FROM departments WHERE EXISTS (SELECT 1 FROM tasks AS tasks_sq WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 JOIN departments AS department ON employees_exists_0.work_id = department.id WHERE tasks_sq.owner_id = employees_exists_0.id AND department.name = $1))',
 			params: ['Sales'],
 		});
-		expect(outer.select('departments').where(rawExists(body)).dump().sql).toBe(
+		expect(
+			outer.select('departments').where(existsSubquery(body)).dump().sql,
+		).toBe(
 			'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM tasks AS tasks_sq WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 JOIN departments AS department ON employees_exists_0.work_id = department.id WHERE tasks_sq.owner_id = employees_exists_0.id AND department.name = $1))',
 		);
 	});

@@ -5,7 +5,6 @@ import {
 	isPgDatabaseReadOnlyError,
 	preparePgRecoveryAdmission,
 	readPgLedgerScopeCurrency,
-	readPgObservationContextFromLessor,
 	readTransitionJournal,
 	withPgTransitionRunLock,
 } from '@dbsp/adapter-pgsql';
@@ -404,7 +403,11 @@ export async function runRecover(
 					{ persist: async () => undefined },
 				).resume(
 					loaded.journal,
-					(leasedTarget) => readPgObservationContextFromLessor(leasedTarget),
+					// Recovery admission below reads the context of the planned schema.
+					() =>
+						Promise.reject(
+							new Error('recovery reads its context through admission'),
+						),
 					authorization?.policy,
 					target,
 					async (leasedTarget, contract) => {

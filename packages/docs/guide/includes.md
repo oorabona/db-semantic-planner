@@ -88,7 +88,7 @@ Each call is independent. Nested paths (like `posts.comments`) automatically tri
 
 ## Include with Options
 
-An include `where` is accepted only when the include compiles as a join, and it is added to the root `WHERE`. Other strategies refuse it at `plan()` with a `NotYetSupportedError` naming #892 (`include where in a json_agg include at include[0](posts) is not supported yet (#892).`). A field such as `file.path` names the root or a manual join whose alias is `file`. When `file` is instead the SQL alias of a join include, another include of the same relation name can have an alias with a suffix (`file_1`), and `file.path` names, in this order: this include when `file` is its key, the include of the `file` relation joined from the same parent, then those of each enclosing level, then the include with this alias. A typed path of one relation, such as `orm.tables.uses.file.path`, then names the include joined from `uses`: on the path from the root to this include or its children first, else in the one other branch that has it. When several other branches have it, the path is refused and the message names each of them, unless a relation `.join()` from the same table also reads that relation: the path then names the first of these branches. When no alias is `file`, `file.path` still names this include when `file` is its key, and otherwise a table. The typed path follows the same rule as above whatever the aliases are. It never reads an include or a relation `.join()` of another relation because its table or its alias is called `file`: when nothing in the query reads the relation, the path is refused. An include of the relation is read before a join written with `on`. A hand-written `{ kind: 'expression', expr }` intent reads the table name of this include as this include before any alias, unless it has an `operator` or has or inherits `qualifierScope: 'visible'`. A typed path inside it keeps the rule above. Unqualified `exprRef()` targets the include range; unqualified `outerRef()` targets its immediate source range, and qualified outer references search ancestor scopes nearest first. Relation predicates (`exists`, `notExists`, `some`, `every`, `none`) anywhere inside it, including nested query bodies, are also refused with a `NotYetSupportedError` naming #892 (`relation predicate exists() in an include where at include[0](posts) is not supported yet (#892).`). A `rawExists()`, `rawNotExists()`, IN or scalar-comparison body inside it whose `WHERE` holds an `outerRef()` throws a `NotYetSupportedError` naming #1079.
+An include `where` is accepted only when the include compiles as a join, and it is added to the root `WHERE`. Other strategies refuse it at `plan()` with a `NotYetSupportedError` naming #892 (`include where in a json_agg include at include[0](posts) is not supported yet (#892).`). A field such as `file.path` names the root or a manual join whose alias is `file`. When `file` is instead the SQL alias of a join include, another include of the same relation name can have an alias with a suffix (`file_1`), and `file.path` names, in this order: this include when `file` is its key, the include of the `file` relation joined from the same parent, then those of each enclosing level, then the include with this alias. A typed path of one relation, such as `orm.tables.uses.file.path`, then names the include joined from `uses`: on the path from the root to this include or its children first, else in the one other branch that has it. When several other branches have it, the path is refused and the message names each of them, unless a relation `.join()` from the same table also reads that relation: the path then names the first of these branches. When no alias is `file`, `file.path` still names this include when `file` is its key, and otherwise a table. The typed path follows the same rule as above whatever the aliases are. It never reads an include or a relation `.join()` of another relation because its table or its alias is called `file`: when nothing in the query reads the relation, the path is refused. An include of the relation is read before a join written with `on`. A hand-written `{ kind: 'expression', expr }` intent reads the table name of this include as this include before any alias, unless it has an `operator` or has or inherits `qualifierScope: 'visible'`. A typed path inside it keeps the rule above. Unqualified `exprRef()` targets the include range; unqualified `outerRef()` targets its immediate source range, and qualified outer references search ancestor scopes nearest first. Relation predicates (`exists`, `notExists`, `some`, `every`, `none`) anywhere inside it, including nested query bodies, are also refused with a `NotYetSupportedError` naming #892 (`relation predicate exists() in an include where at include[0](posts) is not supported yet (#892).`). An `existsSubquery()`, `notExistsSubquery()`, IN or scalar-comparison body inside it whose `WHERE` holds an `outerRef()` throws a `NotYetSupportedError` naming #1079.
 
 Pass an options object as the second argument to filter or project the include:
 
@@ -194,6 +194,101 @@ For a chain `1 → 2 → 3`, querying node 1 with `include('children', { recursi
 Recursive includes support `via`, field/all `select`, `direction`, `flat`, `omitSelf`, `includeDepth` and positive integer `maxDepth`. They refuse `where`, `join`, nested `include`, and expression projections with messages naming the option. At the intent layer, `foreignKey`, `track.path`, custom `track.depth.as`, `limit` and `orderBy` are also refused. Ordinary non-recursive CTE includes retain their existing strategy.
 
 For schema setup with self-referential `ref()` and `roles`, see [Getting Started](./getting-started).
+
+---
+
+## Conditions on a Hierarchy
+
+A condition on the `ancestors` or `descendants` role of a self-reference reads every level, in every place that accepts a relation condition: `exists()`, `notExists()`, `some()`, `every()`, `none()`, a dotted column, and the same conditions in NQL, `UPDATE` and `DELETE`.
+
+```typescript
+import { createOrm, eq, exists, ref, schema } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    name: 'text',
+    managerId: ref('employees', {
+      nullable: true,
+      roles: {
+        parent: 'manager',
+        children: 'reports',
+        ancestors: 'allManagers',
+        descendants: 'allReports',
+      },
+    }),
+  },
+} as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+// Everyone who has Carol below them, at any level
+orm.select('employees').where(exists('allReports', { where: eq('name', 'Carol') })).dump();
+```
+
+With Ada (1) managing Bob (2), and Bob managing Carol (3):
+
+| Condition | Rows |
+|-----------|------|
+| `exists('allReports', { where: eq('name', 'Carol') })` | Ada, Bob |
+| `exists('reports', { where: eq('name', 'Carol') })` | Bob |
+| `exists('allManagers', { where: eq('name', 'Ada') })` | Bob, Carol |
+| `exists('manager', { where: eq('name', 'Ada') })` | Bob |
+
+- **No bound.** `maxDepth` bounds a recursive include, not a condition: a condition reads the whole hierarchy. The `{ recursive: … }` option of `exists()` and `notExists()` is refused, and so is a depth written in an NQL condition (`allReports[3].name = 'Carol'`). For one level, name the direct role (`reports`, `manager`).
+- **Cycles.** The query ends on a cycle, and no row is its own ancestor or descendant.
+- **Default filters**, where the query applies them, apply at every level: a row they reject also hides the rows that are only reached through it. The `where` of a direct `UPDATE` or `DELETE` applies none, so it reaches those rows; see [EXISTS bodies](./exists-vs-exists-subquery.md).
+- **NULL keys.** A row whose referenced key is NULL is not reached.
+- **A column named like a role.** When a table has a column called `ancestors` or `descendants`, name the role yourself (`roles: { …, ancestors: 'allManagers' }`), so that each name says which one is read.
+- **Changing values.** PostgreSQL promises no number of evaluations for a `WHERE` condition, so a condition whose value changes between evaluations, such as one calling `random()`, has no promised answer.
+- **Key types.** The recursive query needs a referenced key that PostgreSQL can hash. With a `varbit` key, PostgreSQL refuses it: `could not implement recursive UNION`. `exists('allReports')` without a condition still works.
+
+### Which query is written
+
+The plan names the form in one more `filter-strategy` decision per recursive role; for an NQL query with bindings, it covers the final query only. It depends on the condition and on the default filter of the tables it reads, so a filter that calls a function gives `recursive-per-row` for a condition that would otherwise get `recursive-set`:
+
+| Choice | When | Query |
+|--------|------|-------|
+| `one-level` | Nothing is tested on the reached row: `exists('allReports')` | A plain `EXISTS` on the first level |
+| `recursive-set` | The condition compares columns of the reached row, or of rows related to it, with values or with each other | One recursive query from the rows that match, shared by all starting rows |
+| `recursive-per-row` | Every other condition: it reads a row outside it (`outerRef()`), or holds a function call, a cast, an operator written with `op()`, a value read inside JSON, raw SQL, a subquery, a joined relation, or a range built from two bounds | One recursive query from each starting row |
+
+Which one is faster depends on how many rows match and how many are tested. Measured on PostgreSQL 18.7 with a tree of 10,000 rows and 8 children per parent, on a busy machine (best of three runs, so compare the figures with each other):
+
+| Case | `recursive-set` | `recursive-per-row` |
+|------|-----------------|---------------------|
+| Every row tested, one leaf matches | 6 ms | 403 ms |
+| The same, without an index on the parent column | 4 ms | 8.6 s |
+| Every row tested, half the rows match | 47 ms | 220 ms |
+| One row tested, half the rows match | 41 ms | 4 ms |
+
+A deep chain costs more than a tree: on a chain of 5,000 rows with every row tested, one matching leaf took 76 ms with `recursive-set` and 30 s with `recursive-per-row` (a single run), and half the rows matching took 9 s with `recursive-set`. Index the self-referencing foreign key, and narrow the starting rows with another condition when you can.
+
+### Grouped queries
+
+A condition evaluated for a whole group, in `HAVING` or in the `SELECT` or `ORDER BY` of a grouped query, reads columns of the starting row, and the group must determine each of them:
+
+- going down (`allReports`), the referenced key;
+- going up (`allManagers`), the referenced key and the link column;
+- any other column the condition itself reads with `outerRef()`.
+
+Group by these columns. Grouping by the primary key of a table covers every column of that table, but not those of a CTE or of a joined table. Otherwise PostgreSQL refuses the query: `subquery uses ungrouped column … from outer query`. A condition inside the argument or the `FILTER` of an aggregate is evaluated for each input row, so this rule does not apply to it.
+
+For a computation over the matching rows only, put the condition in `where`; this changes what an aggregate counts. For the first level only, use the direct role, such as `exists('manager')`; a row that is its own parent then matches itself.
+
+### Concurrent changes
+
+An `UPDATE` or `DELETE` walks the hierarchy of its snapshot, taken when the statement begins under `READ COMMITTED`, and at the first query of the transaction under the two stricter levels. What happens when another transaction commits a change of the hierarchy while the statement runs:
+
+| Isolation level | It changed a row in between | It changed the row being written |
+|-----------------|-----------------------------|----------------------------------|
+| `READ COMMITTED` | Not seen | PostgreSQL tests the condition again with the new version of that row and the old version of the others; the `recursive-per-row` form can write the row although it no longer matches |
+| `REPEATABLE READ` | Not seen | SQLSTATE `40001` |
+| `SERIALIZABLE` | Not seen, or `40001` when PostgreSQL detects a possible conflict between the two transactions | SQLSTATE `40001` |
+
+After a `40001`, from a statement or from the `COMMIT`, run the whole transaction again. Rows given by `RETURNING` before a failed `COMMIT` were not written.
+
+To act on the latest hierarchy and keep it unchanged until the transaction ends, run `LOCK TABLE … IN SHARE ROW EXCLUSIVE MODE` as the first statement of the transaction, on the table that holds the hierarchy, which may not be the table written. The role needs more than `SELECT` on that table, such as `UPDATE` or `DELETE`.
 
 ---
 

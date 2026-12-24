@@ -2476,11 +2476,37 @@ export async function executePgObservationFromLessor(
  */
 export async function readPgObservationContextFromClient(
 	target: TransitionSessionClient,
-	schema?: string,
+	schema: string,
 	observationTarget?: ObservationTarget | EnumObservationTarget,
 	expectedTargetIdentity?: ObservationContext['postgresqlTargetIdentity'],
 ): Promise<ObservationContext> {
-	const targetSchema = observationTarget?.schema ?? schema ?? 'public';
+	assertContextSchema(schema);
+	return readPgObservationContext(
+		target,
+		schema,
+		observationTarget,
+		expectedTargetIdentity,
+	);
+}
+
+function assertContextSchema(
+	schema: string | undefined,
+): asserts schema is string {
+	if (typeof schema !== 'string' || schema.length === 0)
+		throw new Error(
+			'PostgreSQL observation context requires an explicit target schema; pass the schema the transition targets, such as "public"',
+		);
+}
+
+/** The issuer can learn the schema from the observed object instead of the context. */
+async function readPgObservationContext(
+	target: TransitionSessionClient,
+	schema: string | undefined,
+	observationTarget?: ObservationTarget | EnumObservationTarget,
+	expectedTargetIdentity?: ObservationContext['postgresqlTargetIdentity'],
+): Promise<ObservationContext> {
+	const targetSchema = observationTarget?.schema ?? schema;
+	assertContextSchema(targetSchema);
 	const targetIdentity = await readPgExecutionTargetFromClient(target, [
 		targetSchema,
 	]);
@@ -2506,12 +2532,13 @@ export async function readPgObservationContextFromClient(
 /** Acquire one lease, read context, then release that lease. */
 export async function readPgObservationContextFromLessor(
 	lessor: TransitionLessor | ExclusiveTransitionTarget,
-	schema?: string,
+	schema: string,
 	observationTarget?: ObservationTarget | EnumObservationTarget,
 	expectedTargetIdentity?: ObservationContext['postgresqlTargetIdentity'],
 ): Promise<ObservationContext> {
 	if (!isTransitionLessor(lessor) && !isExclusiveTransitionTarget(lessor))
 		throw new Error(TRANSITION_LESSOR_REJECTION);
+	assertContextSchema(schema);
 	const lease = await acquireTransitionTargetLease(lessor);
 	let releaseFailure: TransitionLeaseFailure | undefined;
 	try {
@@ -2606,8 +2633,7 @@ async function readPgObservationContextFromQueryable(
 		privileges: privilegeFacts,
 		effectiveRole: String(role.rows[0]?.current_user ?? 'unknown'),
 		...(targetSchema ? { targetSchema } : {}),
-		searchPath:
-			configuredSearchPath.length > 0 ? configuredSearchPath : ['public'],
+		searchPath: configuredSearchPath,
 		sessionConfiguration: {
 			search_path: String(searchPathSetting.rows[0]?.search_path ?? ''),
 			standard_conforming_strings: String(
@@ -2629,7 +2655,7 @@ export function createPgObservationIssuer(): ObservationIssuer {
 		artifact: PG_INTROSPECTION_ARTIFACT,
 		mergeObservationPrivileges: mergePgObservationPrivileges,
 		async readContext(target, context, requests) {
-			return readPgObservationContextFromClient(
+			return readPgObservationContext(
 				target,
 				explicitSchemaFromContext(context),
 				targetFromRequests(requests, context),

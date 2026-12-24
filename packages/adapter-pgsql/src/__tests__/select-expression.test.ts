@@ -15,15 +15,18 @@ import {
 	boolFn,
 	caseWhen,
 	cast,
+	col,
 	createOrm,
 	distinct,
 	ExpressionRef,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
 	gte,
+	InvalidOperationError,
 	inArray,
 	inSubquery,
 	isDistinctFrom,
@@ -35,10 +38,10 @@ import {
 	manyToMany,
 	NotYetSupportedError,
 	namedArg,
+	notExistsSubquery,
 	op,
 	outerRef,
 	param,
-	rawExists,
 	ref,
 	rowNumber,
 	SubqueryExpression,
@@ -53,7 +56,6 @@ import {
 	wMin,
 	wSum,
 } from '@dbsp/core';
-import { rawNotExists } from '@dbsp/core/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -188,7 +190,6 @@ describe('expression-constructor leaves in the SELECT list (ADR 0011)', () => {
 	const orm = createOrm({
 		schema: leafDb,
 		adapter: createPgCompileOnlyAdapter({ model: leafDb.model }),
-		suppressDxWarnings: true,
 	});
 	const posts = orm.tables.posts;
 	const select = (expr: { as(alias: string): unknown }) =>
@@ -413,7 +414,6 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 	const orm = createOrm({
 		schema: filterDb,
 		adapter: createPgCompileOnlyAdapter({ model: filterDb.model }),
-		suppressDxWarnings: true,
 	});
 	const posts = orm.tables.posts;
 	const users = orm.tables.users;
@@ -867,7 +867,6 @@ describe('correlated subquery on the right of a comparison (ADR 0011 delivery 2)
 	const orm = createOrm({
 		schema: productDb,
 		adapter: createPgCompileOnlyAdapter({ model: productDb.model }),
-		suppressDxWarnings: true,
 	});
 	const average = () =>
 		subquery('products')
@@ -913,7 +912,6 @@ describe('ordering, grouping, aggregate and window leaves (ADR 0011 delivery 3)'
 	const orm = createOrm({
 		schema: d3Db,
 		adapter: createPgCompileOnlyAdapter({ model: d3Db.model }),
-		suppressDxWarnings: true,
 	});
 	const posts = orm.tables.posts;
 	const users = orm.tables.users;
@@ -1407,7 +1405,6 @@ describe('subquery fields and selectExpression leaves (ADR 0011 delivery 6)', ()
 	const orm = createOrm({
 		schema: d6Db,
 		adapter: createPgCompileOnlyAdapter({ model: d6Db.model }),
-		suppressDxWarnings: true,
 	});
 	const posts = orm.tables.posts;
 	const users = orm.tables.users;
@@ -1567,6 +1564,43 @@ describe('subquery fields and selectExpression leaves (ADR 0011 delivery 6)', ()
 			'SELECT users.id FROM users WHERE users.id = (SELECT max(posts.user_id) FROM posts)',
 			[],
 		]);
+	});
+
+	it('aggregates a selected ColumnRef, and refuses the same name of another table (#1475)', () => {
+		expect(
+			out(column(subquery('posts').select(posts.score).max(posts.score), 'n')),
+		).toEqual([
+			'SELECT users.id, (SELECT max(posts.score) FROM posts) AS n FROM users',
+			[],
+		]);
+		for (const selected of [col('score', 'points'), star()])
+			expect(
+				out(column(subquery('posts').select(selected).max('score'), 'n')),
+			).toEqual([
+				'SELECT users.id, (SELECT max(posts.score) FROM posts) AS n FROM users',
+				[],
+			]);
+		for (const [build, method, aggregated] of [
+			[
+				() => subquery('posts').select(col('id', 'score')).max('score'),
+				'max',
+				'score',
+			],
+			[() => subquery('posts').select('id').max(posts.score), 'max', 'score'],
+			[
+				() => subquery('posts').select('id').count(users.id),
+				'count',
+				'users.id',
+			],
+		] as const) {
+			expect(build).toThrowError(InvalidOperationError);
+			expect(build).toThrowError(
+				expect.objectContaining({
+					code: 'DBSP_E005',
+					message: `Invalid ${method}: subquery('posts') selects 'id' and aggregates '${aggregated}', but an aggregate replaces the selection. Drop .select() and aggregate a column of 'posts'.`,
+				}),
+			);
+		}
 	});
 
 	it('AC14 selectExpression leaves: constants, subqueries and expressions; columns are refused', () => {
@@ -1759,7 +1793,6 @@ describe('subquery leaves (ADR 0011 delivery 5)', () => {
 	const o = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter({ model: filteredDb.model }),
-		suppressDxWarnings: true,
 	});
 	const sqlOf = (dump: { sql: string; params: readonly unknown[] }) => [
 		dump.sql,
@@ -1959,24 +1992,26 @@ describe('subquery leaves (ADR 0011 delivery 5)', () => {
 		]);
 	});
 
-	it('AC6 rawExists SubqueryExpression: a SubqueryExpression is an EXISTS body', () => {
+	it('AC6 existsSubquery SubqueryExpression: a SubqueryExpression is an EXISTS body', () => {
 		const body = new SubqueryExpression({
 			type: 'select',
 			from: 'posts',
 			where: eq('user_id', outerRef('id')),
 		});
-		expect(sqlOf(users().where(rawExists(body)).dump())).toEqual([
+		expect(sqlOf(users().where(existsSubquery(body)).dump())).toEqual([
 			`SELECT users.* ${ROOT} AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.user_id = users.id AND posts_sq."deletedAt" IS NULL)`,
 			[],
 		]);
 	});
 
-	it('AC6 rawExists own builder unchanged', () => {
+	it('AC6 existsSubquery own builder unchanged', () => {
 		expect(
 			sqlOf(
 				users()
 					.where(
-						rawExists(o.select('posts').where(eq('user_id', outerRef('id')))),
+						existsSubquery(
+							o.select('posts').where(eq('user_id', outerRef('id'))),
+						),
 					)
 					.dump(),
 			),
@@ -1986,24 +2021,24 @@ describe('subquery leaves (ADR 0011 delivery 5)', () => {
 		]);
 	});
 
-	it('AC6 rawNotExists SubqueryExpression: a SubqueryExpression is a NOT EXISTS body', () => {
+	it('AC6 notExistsSubquery SubqueryExpression: a SubqueryExpression is a NOT EXISTS body', () => {
 		const body = new SubqueryExpression({
 			type: 'select',
 			from: 'posts',
 			where: eq('user_id', outerRef('id')),
 		});
-		expect(sqlOf(users().where(rawNotExists(body)).dump())).toEqual([
+		expect(sqlOf(users().where(notExistsSubquery(body)).dump())).toEqual([
 			`SELECT users.* ${ROOT} AND NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.user_id = users.id AND posts_sq."deletedAt" IS NULL))`,
 			[],
 		]);
 	});
 
-	it('AC6 rawNotExists opt-out builder: the NOT EXISTS body has no filter', () => {
+	it('AC6 notExistsSubquery opt-out builder: the NOT EXISTS body has no filter', () => {
 		expect(
 			sqlOf(
 				users()
 					.where(
-						rawNotExists(
+						notExistsSubquery(
 							o
 								.withoutDefaultFilters()
 								.select('posts')
@@ -2217,7 +2252,6 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 	const orm = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter({ model: filteredDb.model }),
-		suppressDxWarnings: true,
 	});
 	const posts = orm.tables.posts;
 	const sel = (expr: unknown) => {
@@ -2320,7 +2354,7 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 		expect(
 			sel(
 				cw(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'posts',
@@ -2334,7 +2368,7 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 			['x', 0],
 		]);
 		expect(
-			sel(cw(rawExists(orm.select('posts').where(eq('title', 'x'))))),
+			sel(cw(existsSubquery(orm.select('posts').where(eq('title', 'x'))))),
 		).toEqual([
 			'SELECT CASE WHEN EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1 AND posts_sq.score = $2) THEN 1 ELSE 0 END AS f',
 			['x', 0],
@@ -2347,7 +2381,7 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 			sel(
 				fn('count', star())
 					.filter(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({ type: 'select', from: 'posts' }),
 						),
 					)
@@ -2372,7 +2406,7 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 				fn(
 					'coalesce',
 					fn('count', star()).filter(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({ type: 'select', from: 'posts' }),
 						),
 					),
@@ -2388,7 +2422,7 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 		expect(
 			sel(
 				cw(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'users',
@@ -2405,7 +2439,7 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 		expect(
 			sel(
 				cw(
-					rawExists(
+					existsSubquery(
 						orm.select('posts').withoutDefaultFilters().where(eq('title', 'x')),
 					),
 				),
@@ -2464,7 +2498,6 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 		const emptyOrm = createOrm({
 			schema: emptyDb,
 			adapter: createPgCompileOnlyAdapter({ model: emptyDb.model }),
-			suppressDxWarnings: true,
 		});
 		expect(() =>
 			emptyOrm.selectExpression(
@@ -2524,7 +2557,7 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 					.select('users')
 					.columns(['id'])
 					.where(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'posts',
@@ -2546,7 +2579,9 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 			.withSchema('t1')
 			.selectExpression(
 				cw(
-					rawExists(new SubqueryExpression({ type: 'select', from: 'posts' })),
+					existsSubquery(
+						new SubqueryExpression({ type: 'select', from: 'posts' }),
+					),
 				),
 			);
 		expect([scoped.sql, scoped.parameters]).toEqual([
@@ -2579,7 +2614,6 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 				model: plainDb.model,
 				dbCasing: 'snake_case',
 			}),
-			suppressDxWarnings: true,
 		});
 		const body = subquery('posts').select('authorId').where(eq('authorId', 1));
 		const existsBody = new SubqueryExpression({
@@ -2587,7 +2621,7 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 			from: 'posts',
 			where: eq('authorId', 1),
 		});
-		const predicate = snake.selectExpression(cw(rawExists(existsBody)));
+		const predicate = snake.selectExpression(cw(existsSubquery(existsBody)));
 		expect([predicate.sql, predicate.parameters]).toEqual([
 			'SELECT CASE WHEN EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.author_id = $1) THEN 1 ELSE 0 END AS f',
 			[1],

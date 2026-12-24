@@ -7,15 +7,16 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	inSubquery,
 	lag,
 	literal,
+	notExistsSubquery,
 	op,
 	outerRef,
 	param,
-	rawExists,
 	ref,
 	rowNumber,
 	SubqueryExpression,
@@ -23,7 +24,6 @@ import {
 	some,
 	subquery,
 } from '@dbsp/core';
-import { rawNotExists } from '@dbsp/core/internal';
 import type { CompileOptions, PlanReport, WhereIntent } from '@dbsp/types';
 import { createPhysicalNameInventory } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
@@ -59,7 +59,7 @@ const orm = createOrm({
 	adapter: createPgCompileOnlyAdapter({ model: db.model }),
 });
 const body = (q: string) =>
-	rawExists(
+	existsSubquery(
 		new SubqueryExpression({
 			type: 'select',
 			from: 'comments',
@@ -219,7 +219,7 @@ it('root, unqualified, nearest enclosing and missing qualifiers retain their con
 		.select('calls')
 		.join('symbols', { as: 'caller', on })
 		.where(
-			rawExists(
+			existsSubquery(
 				new SubqueryExpression({
 					type: 'select',
 					from: 'symbols',
@@ -320,7 +320,7 @@ it('emitted aliases survive public relation-path ambiguity and deeper bodies', (
 		query.where(body('caller_one.id')).dump(),
 		query
 			.where(
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'posts',
@@ -374,7 +374,11 @@ it('a relation predicate retains its own root range for a nested qualified body'
 	`);
 });
 
-for (const kind of ['rawExists', 'rawNotExists', 'inSubquery'] as const) {
+for (const kind of [
+	'existsSubquery',
+	'notExistsSubquery',
+	'inSubquery',
+] as const) {
 	it(`nested relation predicates push the nearest range for ${kind}`, () => {
 		const where = eq('id', outerRef('nodes.id'));
 		const existsBody = new SubqueryExpression({
@@ -383,10 +387,10 @@ for (const kind of ['rawExists', 'rawNotExists', 'inSubquery'] as const) {
 			where,
 		});
 		const condition =
-			kind === 'rawExists'
-				? rawExists(existsBody)
-				: kind === 'rawNotExists'
-					? rawNotExists(existsBody)
+			kind === 'existsSubquery'
+				? existsSubquery(existsBody)
+				: kind === 'notExistsSubquery'
+					? notExistsSubquery(existsBody)
 					: inSubquery('id', subquery('nodes').select('id').where(where));
 		const result = orm
 			.select('nodes')
@@ -395,9 +399,9 @@ for (const kind of ['rawExists', 'rawNotExists', 'inSubquery'] as const) {
 			)
 			.dump();
 		const bodySql =
-			kind === 'rawExists'
+			kind === 'existsSubquery'
 				? 'EXISTS (SELECT 1 FROM nodes AS nodes_sq WHERE nodes_sq.id = nodes_exists_1.id)'
-				: kind === 'rawNotExists'
+				: kind === 'notExistsSubquery'
 					? 'NOT (EXISTS (SELECT 1 FROM nodes AS nodes_sq WHERE nodes_sq.id = nodes_exists_1.id))'
 					: 'nodes_exists_1.id = ANY (SELECT nodes_subq_2.id FROM nodes AS nodes_subq_2 WHERE nodes_subq_2.id = nodes_exists_1.id)';
 		expect(result.sql).toBe(
@@ -426,7 +430,7 @@ const includeOrm = createOrm({
 	schema: includeDb,
 	adapter: createPgCompileOnlyAdapter({ model: includeDb.model }),
 });
-const includeBody = rawExists(
+const includeBody = existsSubquery(
 	new SubqueryExpression({
 		type: 'select',
 		from: 'comments',
@@ -493,7 +497,7 @@ it('a root-named outerRef binds the outer root in a self-join (#991)', () => {
 			.select('nodes')
 			.join('parent')
 			.where(
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'nodes',
@@ -561,7 +565,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 					.join('batch', { as: 'j', on: eq('users.id', exprRef('j.id')) })
 					.columns(['id'])
 					.where(
-						rawExists(
+						existsSubquery(
 							subquery('posts').where(eq('score', outerRef('j.camelValue'))),
 						),
 					),
@@ -657,7 +661,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 				.where(
 					kind === 'IN'
 						? inSubquery('score', body.columns(['score']))
-						: rawExists(body),
+						: existsSubquery(body),
 				)
 				.dump();
 			expect(result.sql).toBe(sql);
@@ -798,7 +802,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 	const batchBodies = [
 		[
 			'an EXISTS',
-			() => rawExists(rankBody()),
+			() => existsSubquery(rankBody()),
 			'EXISTS (SELECT 1 FROM scores AS scores_sq WHERE scores_sq.rank = batch."camelValue")',
 		],
 		[
@@ -891,7 +895,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 			'EXISTS',
 			() => {
 				const { read, capture } = profiles();
-				return read.where(rawExists(subquery('posts').where(capture)));
+				return read.where(existsSubquery(subquery('posts').where(capture)));
 			},
 			`${profilesSql('$1', '$2')}EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = writer.camel_value)`,
 			[[1], [30]],
@@ -1274,7 +1278,9 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 				q
 					.columns(['id'])
 					.where(
-						rawExists(subquery('others').where(eq('scoreValue', outerRef(r)))),
+						existsSubquery(
+							subquery('others').where(eq('scoreValue', outerRef(r))),
+						),
 					),
 			sql: (f, c) =>
 				`SELECT users.id FROM users${f} WHERE EXISTS (SELECT 1 FROM others AS others_sq WHERE others_sq.score_value = ${c})`,

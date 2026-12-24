@@ -1,5 +1,5 @@
 /**
- * TNR (Test-Name-and-Regression) comparison: exists() vs rawExists()
+ * TNR (Test-Name-and-Regression) comparison: exists() vs existsSubquery()
  *
  * Documents and locks the SQL each API produces today, including boundary
  * behaviors (thrown errors, silently-dropped filters) that should fail loudly
@@ -11,15 +11,15 @@
  *     → exists('files', { where: gt('lastParsed', outerRef('createdAt')) })
  *       compiles to a correctly correlated subquery (FK auto-emitted, outerRef
  *       walks the outer query alias).
- *     → rawExists(subquery('files').select('id').where(gt(..., outerRef(...))))
+ *     → existsSubquery(subquery('files').where(gt(..., outerRef(...))))
  *       compiles with explicit correlation to the enclosing query.
  *
  *   Case 2: Undeclared relation (polymorphic table, no FK)
  *     → exists('auditLog', { where: eq('entityType', 'login') }) from 'users'
  *       throws with a clear error — relation not declared on users.
- *       rawExists(subquery(...)) is the correct tool here.
- *     → rawExists(subquery('auditLog').select('id').where(eq('entityType', 'login')))
- *       produces correct EXISTS SQL — rawExists is the right tool here.
+ *       existsSubquery(subquery(...)) is the correct tool here.
+ *     → existsSubquery(subquery('auditLog').where(eq('entityType', 'login')))
+ *       produces correct EXISTS SQL — existsSubquery is the right tool here.
  *
  * These tests are the regression lock.
  */
@@ -28,10 +28,10 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	gt,
 	outerRef,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -85,7 +85,7 @@ function ws(sql: string): string {
 // Case 1: Cross-column comparison with FK declared (a downstream consumer's query)
 // ---------------------------------------------------------------------------
 
-describe('exists() vs rawExists() — API comparison TNR', () => {
+describe('exists() vs existsSubquery() — API comparison TNR', () => {
 	describe('case 1: cross-column comparison with FK declared (consumer-style)', () => {
 		/**
 		 * exists('files', { where: gt('lastParsed', outerRef('createdAt')) })
@@ -133,14 +133,14 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 		});
 
 		/** Query WHERE subquery bodies retain their own scope and outer correlation. */
-		it('rawExists outerRef keeps the enclosing qualifier', () => {
+		it('existsSubquery outerRef keeps the enclosing qualifier', () => {
 			const orm = buildOrm();
 
 			expect(
 				(orm as any)
 					.select('communities')
 					.where(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'files',
@@ -169,7 +169,7 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 		 * convention-derived FK), which would produce silently wrong SQL.
 		 *
 		 * This is the fail-closed contract: exists() requires a declared FK relation.
-		 * Use rawExists(orm.select(...)) with a projection-free body for polymorphic or ad-hoc join targets.
+		 * Use existsSubquery(orm.select(...)) with a projection-free body for polymorphic or ad-hoc join targets.
 		 */
 		it('exists() on undeclared relation THROWS with a clear error', () => {
 			const orm = buildOrm();
@@ -185,7 +185,7 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 		});
 
 		/**
-		 * rawExists() is the correct escape hatch when no FK relation is declared.
+		 * existsSubquery() is the correct escape hatch when no FK relation is declared.
 		 *
 		 * Expected SQL (ground truth, probed 2026-04-29):
 		 *   SELECT users.* FROM users
@@ -195,12 +195,12 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 		 *   )
 		 *   params: ["login"]
 		 */
-		it('rawExists() is the correct escape hatch for undeclared relations', () => {
+		it('existsSubquery() is the correct escape hatch for undeclared relations', () => {
 			const orm = buildOrm();
 			const dump = (orm as any)
 				.select('users')
 				.where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'auditLog',
@@ -248,14 +248,12 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 			expect(sql).toContain('communityId');
 		});
 
-		it('rawExists() on an arbitrary subquery is unaffected by the fail-closed check', () => {
-			// rawExists uses operator 'rawExists', not 'exists' — collectExistsStubs
-			// skips it so the fail-closed guard never fires.
+		it('existsSubquery() on an arbitrary subquery is unaffected by the fail-closed check', () => {
 			const orm = buildOrm();
 			const dump = (orm as any)
 				.select('users')
 				.where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'auditLog',
@@ -274,25 +272,25 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 			expect(() =>
 				(orm as any).select('users').where(exists('auditLog')).dump(),
 			).toThrow(
-				"exists('auditLog'): 'auditLog' is not a relation of table 'users'. Table 'users' has no relation. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+				"exists('auditLog'): 'auditLog' is not a relation of table 'users'. Table 'users' has no relation. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 			);
 		});
 	});
 
 	// ---------------------------------------------------------------------------
-	// DEFECT-1 regression lock: rawExists with inner ref() must NOT be rejected
+	// DEFECT-1 regression lock: existsSubquery with inner ref() must NOT be rejected
 	// ---------------------------------------------------------------------------
 	// Previously, `containsOuterRef()` used `isSubqueryRef()` (only checks
 	// `kind === 'ref'`) which matched BOTH outerRef() nodes AND RefExpressionIntent
-	// nodes (produced by the expression builder's `ref()`).  A rawExists subquery
+	// nodes (produced by the expression builder's `ref()`).  An existsSubquery subquery
 	// using `ref('a').gt(ref('b'))` to compare two inner columns was falsely
 	// rejected with "correlated subqueries not supported".
 	//
 	// Fix: `outerRef()` now stamps `outer: true`; `containsOuterRef()` checks for
 	// that marker.  `ref()` does not set `outer`, so it is never caught.
-	describe('case 4: DEFECT-1 — rawExists with inner ref() is NOT a correlated subquery', () => {
-		it('rawExists with ref().gt(ref()) comparing inner columns compiles without throwing', () => {
-			// rawExists(subquery('files').where(exprRef('id').gt(0)))
+	describe('case 4: DEFECT-1 — existsSubquery with inner ref() is NOT a correlated subquery', () => {
+		it('existsSubquery with ref().gt(ref()) comparing inner columns compiles without throwing', () => {
+			// existsSubquery(subquery('files').where(exprRef('id').gt(0)))
 			// exprRef('id') creates a RefExpressionIntent { kind: 'ref', column: 'id' }
 			// which has the SAME shape as outerRef() MINUS the `outer:true` marker.
 			// Without the fix this was falsely rejected as "correlated subquery".
@@ -301,7 +299,7 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 				(orm as any)
 					.select('communities')
 					.where(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'files',
@@ -313,12 +311,12 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 			).not.toThrow();
 		});
 
-		it('rawExists with exprRef(col).gt(value) produces valid SQL with EXISTS', () => {
+		it('existsSubquery with exprRef(col).gt(value) produces valid SQL with EXISTS', () => {
 			const orm = buildOrm();
 			const dump = (orm as any)
 				.select('communities')
 				.where(
-					rawExists(
+					existsSubquery(
 						new SubqueryExpression({
 							type: 'select',
 							from: 'files',
@@ -334,13 +332,13 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 			expect(dump.params).toEqual([0]);
 		});
 
-		it('rawExists outerRef keeps the enclosing qualifier', () => {
+		it('existsSubquery outerRef keeps the enclosing qualifier', () => {
 			const orm = buildOrm();
 			expect(
 				(orm as any)
 					.select('communities')
 					.where(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'files',

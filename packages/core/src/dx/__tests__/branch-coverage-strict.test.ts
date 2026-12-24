@@ -461,6 +461,17 @@ describe('QueryBuilderImpl.buildPkCondition', () => {
 		).rejects.toThrow('empty');
 	});
 
+	it('byId with a column outside the primary key → refuses before executing', async () => {
+		const execute = (
+			adapter as unknown as { execute: ReturnType<typeof vi.fn> }
+		).execute;
+		execute.mockClear();
+		await expect(
+			orm.select('users').byId({ id: 1, name: 'Alice' }),
+		).rejects.toThrow('Unknown primary key column: name');
+		expect(execute).not.toHaveBeenCalled();
+	});
+
 	it('byId with multi-field composite → builds AND condition without throwing', async () => {
 		// Composite PK: both tenantId and userId are declared as primaryKey in schema.
 		// FIND-009: buildPkCondition validates keys against schema-defined PK columns.

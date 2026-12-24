@@ -818,12 +818,11 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 		tags: { id: { type: 'integer', primaryKey: true }, label: 'text' },
 	});
 	const adapter = createPgCompileOnlyAdapter();
-	const orm: any = createOrm({ schema: db, adapter, suppressDxWarnings: true });
+	const orm: any = createOrm({ schema: db, adapter });
 	const snake = createPgCompileOnlyAdapter({ dbCasing: 'snake_case' });
 	const snakeOrm: any = createOrm({
 		schema: db,
 		adapter: snake,
-		suppressDxWarnings: true,
 	});
 	const calls = (
 		v: boolean,

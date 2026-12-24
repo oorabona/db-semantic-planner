@@ -280,7 +280,12 @@ describe('audit-commit-1 security', () => {
 				.select('users')
 				.orderBy('id')
 				.cursorPaginate({ limit: 10, cursor: arrayCursor }),
-		).rejects.toThrow(InvalidOperationError);
+		).rejects.toMatchObject({
+			name: 'InvalidOperationError',
+			message: expect.stringContaining(
+				'Invalid cursor: must decode to an object',
+			),
+		});
 	});
 
 	it('FIND-004: cursorPaginate rejects base64 of JSON string', async () => {
@@ -294,7 +299,12 @@ describe('audit-commit-1 security', () => {
 				.select('users')
 				.orderBy('id')
 				.cursorPaginate({ limit: 10, cursor: stringCursor }),
-		).rejects.toThrow(InvalidOperationError);
+		).rejects.toMatchObject({
+			name: 'InvalidOperationError',
+			message: expect.stringContaining(
+				'Invalid cursor: must decode to an object',
+			),
+		});
 	});
 
 	it('FIND-004: cursorPaginate rejects base64 of JSON null', async () => {
@@ -306,7 +316,12 @@ describe('audit-commit-1 security', () => {
 				.select('users')
 				.orderBy('id')
 				.cursorPaginate({ limit: 10, cursor: nullCursor }),
-		).rejects.toThrow(InvalidOperationError);
+		).rejects.toMatchObject({
+			name: 'InvalidOperationError',
+			message: expect.stringContaining(
+				'Invalid cursor: must decode to an object',
+			),
+		});
 	});
 
 	// ==========================================================================

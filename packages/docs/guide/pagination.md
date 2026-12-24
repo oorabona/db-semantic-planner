@@ -205,6 +205,8 @@ On PostgreSQL, the cursor never removes rows from the input of a window function
 - PostgreSQL may read every row of the query for each page. From the second page on, it may also evaluate the other projected expressions and included relations for rows outside the page, so a function such as `nextval()` can run for those rows too.
 - `.distinct()` with a window function is refused.
 
+`cursorPaginate()` needs an adapter that returns, beside each row, the database values that order the page. The `PgAdapter` released with this version of `@dbsp/core` does. An adapter that does not declare this support is refused with `InvalidOperationError` before any query: a result column can hold a converted value, and a cursor built from it could skip or repeat rows. Use `paginate()` there. If `PgAdapter` itself is refused, align the versions of the `@dbsp` packages and check that only one copy of `@dbsp/types` is installed.
+
 On PostgreSQL, `cursorPaginate()` reads the ordered source values independently of the public columns. Bare and qualified column names and column references work when they identify the same source used by the sort. If a projection alias shadows the key, use `orderBy(exprRef('users.id'))` to name the source explicitly.
 
 The resume honors each key's NULL placement in both directions. Use declared scalar columns with exact comparison values, such as text, integers, decimals, floating-point values, UUIDs and timestamps. Restart pagination if an earlier cursor captured the wrong column or lost precision. Computed sorts, positive offsets and `DISTINCT ON` are refused before PostgreSQL executes the page.

@@ -3,6 +3,7 @@ import {
 	caseWhen,
 	createOrm,
 	eq,
+	existsSubquery,
 	exprRef,
 	fn,
 	fullTextSearch,
@@ -14,7 +15,6 @@ import {
 	POSTGRESQL_CAPABILITIES,
 	type PredicateExpressionRef,
 	param,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -638,7 +638,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 					.include('file', {
 						join: 'left',
 						select: id,
-						where: rawExists(
+						where: existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'files',

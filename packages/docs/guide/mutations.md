@@ -709,7 +709,7 @@ assignment rule, which drops excess trailing spaces and rejects values
 that exceed the length.
 
 ```typescript
-import { createOrm, eq, outerRef, rawExists, schema } from '@dbsp/core';
+import { createOrm, eq, outerRef, existsSubquery, schema } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
 const db = schema({
@@ -732,7 +732,7 @@ const batch = vectors.batchValues(
 // Upsert the batch rows whose symbol exists, on the composite key, returning the keys.
 const { sql } = vectors.upsert('embeddings')
   .from(batch)
-  .where(rawExists(vectors.withoutDefaultFilters().select('symbols').where(eq('id', outerRef('batch.symbol_id')))))
+  .where(existsSubquery(vectors.withoutDefaultFilters().select('symbols').where(eq('id', outerRef('batch.symbol_id')))))
   .onConflict(['symbol_id', 'model', 'chunk_index'])
   .doUpdate()
   .returning(['symbol_id'])
@@ -746,7 +746,7 @@ if (
 }
 ```
 
-For projected bodies in existing code, choose the [existence test you intend](./exists-vs-rawexists#migrate-a-projected-existence-body) and verify the affected rows before running the write.
+For projected bodies in existing code, choose the [existence test you intend](./exists-vs-exists-subquery#migrate-a-projected-existence-body) and verify the affected rows before running the write.
 
 - **The source is a batch, or inside a `withCte` chain a CTE name of the chain, with `{ columns }`.** A table name, a table ref or a query passed to `.from()` is refused: a table or a query is not an insert source; name a query with `withCte(name).as(query)`. `.values()` and `.from()` cannot both be given.
 - **Columns.** The inserted columns are the batch's columns (plus `ord` with `{ ordinality: true }`), or the `columns` option of `.from(batch, { columns })`, in the order the INSERT lists them. A batch holds only the inserted columns, and each batch column's declared type matches its target column's type: aliases are equal (`integer`, `int4`, `pg_catalog.int4`), and a modifier, when the batch gives one, must be the target's (`vector` and `vector(3)` fit a `vector(3)` column, `vector(4)` does not). A bare `char` or `bit` means width 1, so it does not fit a `char(5)` or `bit(4)` column. A custom type is declared as the model renders it (schema-qualified when the model qualifies it). A target column of an array type is refused.
@@ -828,9 +828,37 @@ an ordinary update.
 | `orm.delete()` | Requires `.where()` — throws `UnsafeOperationError` without it |
 | `orm.updateAll()` | No WHERE required — explicit opt-in for full-table update |
 | `orm.deleteAll()` | No WHERE required — explicit opt-in for full-table delete |
+| Update or delete intent given to `PgAdapter` | Requires `where`, or `allowAll: true` to write every row — throws `UnsafeOperationError` otherwise |
 | `values()` / `doUpdate()` / `set()` | Column keys and value types are checked; INSERT requiredness remains database-enforced until default/serial metadata is modeled |
 
 These rules prevent silent data loss from forgotten filter conditions.
+
+`PgAdapter` applies the same rule to an intent compiled without the builders. An intent that names an undeclared table or column can get that error first:
+
+```typescript
+import { schema, UnsafeOperationError } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const blog = schema({
+  posts: { id: { type: 'integer', primaryKey: true }, title: 'string' },
+});
+const adapter = createPgCompileOnlyAdapter({ model: blog.model });
+
+let refused = false;
+try {
+  adapter.compileDelete({ type: 'delete', table: 'posts' });
+} catch (error) {
+  refused = error instanceof UnsafeOperationError;
+}
+if (!refused) throw new Error('A delete without where was compiled');
+
+const everyRow = adapter.compileDelete({
+  type: 'delete',
+  table: 'posts',
+  allowAll: true,
+});
+if (everyRow.sql !== 'DELETE FROM posts') throw new Error(everyRow.sql);
+```
 
 ---
 

@@ -7,6 +7,7 @@ import {
 	ExpressionRef,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	fullTextSearch,
@@ -22,7 +23,6 @@ import {
 	param,
 	plan,
 	rangeOverlaps,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -593,12 +593,10 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 	const plain = createOrm({
 		schema: plainDb,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	const filtered = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	const orms = [
 		['plain', plain],
@@ -1217,7 +1215,6 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 			const o = createOrm({
 				schema: schema(tables, undefined, { defaultFilters: { users: c } }),
 				adapter: createPgCompileOnlyAdapter(),
-				suppressDxWarnings: true,
 			});
 			const expected = {
 				sql: 'SELECT users.* FROM users WHERE users.id = $1 GROUP BY users.id HAVING users.id = $2',
@@ -1368,9 +1365,9 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 
 	it("AC18 an exempted HAVING node keeps its issued body's filter under an opted-out outer ORM", () => {
 		const body = (
-			rawExists(
+			existsSubquery(
 				filtered.select('posts').columns(['authorId']) as unknown as Parameters<
-					typeof rawExists
+					typeof existsSubquery
 				>[0],
 			) as { subquery: QueryIntent }
 		).subquery;
@@ -1420,7 +1417,6 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 		const editedOrm = createOrm({
 			schema: editedDb,
 			adapter: createPgCompileOnlyAdapter(),
-			suppressDxWarnings: true,
 		});
 		const joined = () =>
 			editedOrm.select('posts').join('author').join('editor');
@@ -1564,7 +1560,6 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 			const o = createOrm({
 				schema: db,
 				adapter: createPgCompileOnlyAdapter(),
-				suppressDxWarnings: true,
 			});
 			const c = eq('author.name', 'x');
 			const filter = (alias: string) =>
@@ -1575,7 +1570,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 					.columns(['id', caseWhen(c, literal(1)).else(literal(0)).as('f')])
 					.groupBy(['id'])
 					.having(
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'posts',
@@ -2273,7 +2268,6 @@ describe('@@@ in HAVING (#1084)', () => {
 	const o = createOrm({
 		schema: db,
 		adapter: createPgCompileOnlyAdapter({ model: db.model }),
-		suppressDxWarnings: true,
 	});
 	it('@@@ follows the HAVING aggregate-alias precedence', () => {
 		const having = (operator: string) =>

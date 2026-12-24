@@ -11,7 +11,7 @@
  *     previously convention-compiled an undeclared inner relation; now throws.
  *
  * (3) outerRef rejection on the direct compile-where path (the WHERE lowering /
- *     handleRawExistsIntent).  The decisions path already rejected this; the direct
+ *     handleExistsSubqueryIntent).  The decisions path already rejected this; the direct
  *     path now matches.
  */
 
@@ -20,11 +20,11 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	or,
 	outerRef,
 	POSTGRESQL_CAPABILITIES,
 	plan,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -209,13 +209,13 @@ describe('nested exists — fail-closed for undeclared inner relation', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Defect 3 — rawExists + outerRef on the direct the WHERE lowering path
+// Defect 3 — existsSubquery + outerRef on the direct the WHERE lowering path
 // ---------------------------------------------------------------------------
 
-describe('rawExists + outerRef on the ORM path', () => {
-	it('rawExists + outerRef on ORM path keeps outer qualifier', () => {
+describe('existsSubquery + outerRef on the ORM path', () => {
+	it('existsSubquery + outerRef on ORM path keeps outer qualifier', () => {
 		const orm = buildOrm();
-		const correlated = rawExists(
+		const correlated = existsSubquery(
 			new SubqueryExpression({
 				type: 'select',
 				from: 'posts',
