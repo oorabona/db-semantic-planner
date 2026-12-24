@@ -1,4 +1,5 @@
 import {
+	aggOrderBy,
 	and,
 	batchValues,
 	caseWhen,
@@ -9,6 +10,7 @@ import {
 	exprRef,
 	fn,
 	inSubquery,
+	lag,
 	literal,
 	op,
 	outerRef,
@@ -986,10 +988,10 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 /**
  * Conditions are resolved by the core, the other positions by the adapter. The
  * same reference must name the same range on both sides: each reference has one
- * expected answer for the twenty positions, and KNOWN lists every position that
- * gives another one, with what it gives.
+ * expected answer for the twenty-five positions below, and KNOWN lists every one
+ * that gives another answer, with what it gives.
  */
-describe('one reference in the twenty positions of a SELECT', () => {
+describe('one reference in twenty-five positions of a SELECT', () => {
 	const id = { type: 'integer', primaryKey: true } as const;
 	const int = 'integer' as const;
 	const ranges = createOrm({
@@ -1060,7 +1062,7 @@ describe('one reference in the twenty positions of a SELECT', () => {
 			join: (q) =>
 				q.join(
 					batchValues(
-						[[1], [7]],
+						[[2], [19]],
 						['id', 'scoreValue'],
 						['integer', 'integer'],
 						{ alias: 'b' },
@@ -1069,7 +1071,7 @@ describe('one reference in the twenty positions of a SELECT', () => {
 				),
 			from: (n) =>
 				` JOIN (SELECT pg_catalog.unnest(CAST($${n} AS integer[])) AS id, pg_catalog.unnest(CAST($${n + 1} AS integer[])) AS "scoreValue") AS b ON users.id = b.id`,
-			params: [[1], [7]],
+			params: [[2], [19]],
 			answer: { reads: 'b."scoreValue"' },
 		},
 		'a dotted CTE output': {
@@ -1084,6 +1086,12 @@ describe('one reference in the twenty positions of a SELECT', () => {
 			join: walkAs('w'),
 			from: () => W,
 			answer: { refused: 'tags' },
+		},
+		'a CTE nobody reads': {
+			name: 'walk.scoreValue',
+			join: accountsAs('a'),
+			from: () => ' JOIN accounts AS a ON users.id = a.id',
+			answer: { refused: 'walk' },
 		},
 		'an undeclared name': {
 			name: 'nope.scoreValue',
@@ -1137,7 +1145,39 @@ describe('one reference in the twenty positions of a SELECT', () => {
 				`SELECT users.id, CASE WHEN users.id = $${n} THEN ${c} ELSE 0 END AS x FROM users${f}`,
 			params: [1],
 		},
-		window: {
+		'CASE ELSE': {
+			build: (q, r) =>
+				q.columns([
+					'id',
+					caseWhen(eq('users.id', 1), literal(0)).else(exprRef(r)).as('x'),
+				]),
+			sql: (f, c, n) =>
+				`SELECT users.id, CASE WHEN users.id = $${n} THEN 0 ELSE ${c} END AS x FROM users${f}`,
+			params: [1],
+		},
+		'window argument': {
+			build: (q, r) => q.columns(['id', lag(r).orderBy('id').as('x')]),
+			sql: (f, c) =>
+				`SELECT users.id, lag(${c}) OVER (ORDER BY users.id ASC) AS x FROM users${f}`,
+		},
+		'window ORDER BY': {
+			build: (q, r) => q.columns(['id', rowNumber().orderBy(r).as('x')]),
+			sql: (f, c) =>
+				`SELECT users.id, row_number() OVER (ORDER BY ${c} ASC) AS x FROM users${f}`,
+		},
+		'aggregate ORDER BY': {
+			build: (q, r) =>
+				q.columns([
+					fn('array_agg', exprRef('users.id'), aggOrderBy(r)).as('x'),
+				]),
+			sql: (f, c) =>
+				`SELECT array_agg(users.id ORDER BY ${c} ASC) AS x FROM users${f}`,
+		},
+		'aggregate builder': {
+			build: (q, r) => q.max(r, 'x'),
+			sql: (f, c) => `SELECT max(${c}) AS x FROM users${f}`,
+		},
+		'window PARTITION BY': {
 			build: (q, r) =>
 				q.columns(['id', rowNumber().partitionBy(r).orderBy('id').as('x')]),
 			sql: (f, c) =>
@@ -1260,10 +1300,26 @@ describe('one reference in the twenty positions of a SELECT', () => {
 		'function argument',
 		'cast',
 		'CASE result',
-		'window',
+		'CASE ELSE',
+		'window argument',
+		'window ORDER BY',
+		'window PARTITION BY',
+		'aggregate ORDER BY',
+		'aggregate builder',
 		'ORDER BY expression',
 	];
 	const FIELD = ['ORDER BY field', 'GROUP BY', 'DISTINCT ON'];
+	const CONDITION = [
+		'CASE condition',
+		'aggregate FILTER',
+		'HAVING',
+		'WHERE field',
+		'WHERE operand',
+		'WHERE expression',
+		'outer reference of a scalar body',
+		'outer reference of an EXISTS body',
+		'outer reference of an IN body',
+	];
 	const known = (
 		reference: string,
 		positions: readonly string[],
@@ -1287,11 +1343,9 @@ describe('one reference in the twenty positions of a SELECT', () => {
 			FIELD,
 			noAlias('"walk"."scoreValue"'),
 		),
-		...known(
-			'an alias spelled like a CTE',
-			Object.keys(POSITIONS).filter((position) => position !== 'ON'),
-			{ reads: 'walk."scoreValue"' },
-		),
+		...known('an alias spelled like a CTE', [...TEXT, ...FIELD, ...CONDITION], {
+			reads: 'walk."scoreValue"',
+		}),
 		...known(
 			"a table's own name under an alias",
 			FIELD,
@@ -1311,6 +1365,7 @@ describe('one reference in the twenty positions of a SELECT', () => {
 			},
 		),
 		...known('a table nobody reads', TEXT, { reads: 'tags.score_value' }),
+		...known('a CTE nobody reads', TEXT, { reads: 'walk."scoreValue"' }),
 	]);
 
 	const matches = (
