@@ -6893,6 +6893,42 @@ counted | select n | union all (written | select n)`,
 				rows: [{ n: 0, s: null, a: null, lo: null, hi: null }],
 			},
 			{
+				label: 'two equal aggregates, one named, read as one value',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns([countRows(), countRows().as('count')])
+						.orderBy('count'),
+				sql: `SELECT count(*) AS count FROM ${READS}.ledger ORDER BY count ASC`,
+				params: [],
+				rows: [{ count: 5n }],
+			},
+			{
+				label: 'ordered by the alias of an aggregate read through js',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns(['buyer', countRows().as('n', { js: 'number' })])
+						.groupBy(['buyer'])
+						.orderBy('n', 'desc'),
+				sql: `SELECT ledger.buyer, count(*) AS n FROM ${READS}.ledger GROUP BY ledger.buyer ORDER BY n DESC`,
+				params: [],
+				rows: [
+					{ buyer: 1, n: 3 },
+					{ buyer: 2, n: 2 },
+				],
+			},
+			{
+				label: 'an option without js keeps the default read',
+				query: (db) =>
+					db
+						.select('ledger')
+						.columns([countRows().as('n', {}), sum('total').as('s', {})]),
+				sql: `SELECT count(*) AS n, sum(ledger.total) AS s FROM ${READS}.ledger`,
+				params: [],
+				rows: [{ n: 5n, s: '49.50' }],
+			},
+			{
 				label: 'an explicit join alias',
 				query: (db) =>
 					db

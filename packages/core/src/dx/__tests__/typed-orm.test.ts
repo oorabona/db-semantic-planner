@@ -1402,11 +1402,13 @@ describe('row type of columns()', () => {
 			count().as('optional', optional),
 			count().as('conditional', flag ? { js: 'number' } : undefined),
 			count().as('empty', {}),
+			sum('id').as('emptySum', {}),
 		]);
 		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
 			optional: bigint | number;
 			conditional: bigint | number;
 			empty: bigint;
+			emptySum: unknown;
 		}>();
 	});
 

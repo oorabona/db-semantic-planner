@@ -417,7 +417,7 @@ The field is a column name, `alias.column` for a joined range, or a `ColumnRef`.
 than one relation by its emitted alias, such as `author_team.name` after `.join('author.team')`, and a table joined
 more than once by the alias of the join you mean (#1924). A `ColumnRef` reached through a relation, such as
 `orm.tables.posts.author.name`, needs that relation joined under its own name: after `.join('author', { as: 'writer' })`
-it is refused, and `writer.name` is the field to write (#1939). `count('*')` is
+it may be refused or read another join, so write `writer.name` (#1939). `count('*')` is
 `count()`. An empty field, `distinct('*')` and `count(star())` are refused when the helper is called, and
 `count(star())` does not compile. `js` is set on the selected output only, as for any expression: in `.having()` and
 `.orderBy()` it is refused.
