@@ -925,9 +925,10 @@ export interface TableDDLGeneratorAdapter {
 	 *
 	 * A string designates the live index of that exact name or the index that the
 	 * model declares under it. An entry that `listIndexes()` returned designates
-	 * the index of that `id` only, and is refused outside its table or schema. The
-	 * adapter reads the live indexes first and refuses, before it removes anything,
-	 * when the target designates two indexes, or none and `ifExists` is not set.
+	 * the index of that `id` only, and is refused when that live index is on another
+	 * table or in another schema. The adapter reads the live indexes first and
+	 * refuses, before it removes anything, when the target designates two indexes,
+	 * or none and `ifExists` is not set.
 	 */
 	dropIndex?(
 		target: string | IndexInfo,

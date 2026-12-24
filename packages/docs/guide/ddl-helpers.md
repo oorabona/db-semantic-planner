@@ -27,8 +27,9 @@ that exact name, or the index that your schema declares under it:
 - when only one of the two exists, `drop()` removes it;
 - when both exist and differ, `drop()` refuses, names both and removes nothing.
   Pass the entry that `indexes.list()` returns: it designates that exact index.
-  An entry of another table or schema is refused. When the listed index is gone,
-  even if a new one has its name, the entry designates nothing;
+  When that index is on another table or in another schema, `drop()` refuses. When
+  it is gone, wherever it was, the entry designates nothing, even if a new index
+  has its name;
 - when neither exists, `drop()` throws, or does nothing with `ifExists: true`.
   `indexes.drop()` never picks an index of another table: the error names the
   table that holds it.

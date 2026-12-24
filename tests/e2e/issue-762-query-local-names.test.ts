@@ -382,10 +382,10 @@ describe('Issue #762 — query-local names', () => {
 				`Invalid dropIndex: schema "${INDEX_SCHEMA}" has no index "missing".`,
 			);
 			for (const refused of [
-				widget.indexes.drop('missing'),
-				orm.ddl.dropIndex('missing'),
+				() => widget.indexes.drop('missing'),
+				() => orm.ddl.dropIndex('missing'),
 			])
-				await expect(refused).rejects.toBeInstanceOf(InvalidOperationError);
+				await expect(refused()).rejects.toBeInstanceOf(InvalidOperationError);
 			await widget.indexes.drop('missing', { ifExists: true });
 			await orm.ddl.dropIndex('missing', { ifExists: true });
 			expect(await live()).toEqual(['widget.kept']);
@@ -486,7 +486,7 @@ describe('Issue #762 — query-local names', () => {
 			}
 			const [listed] = await widget.indexes.list();
 			await pool.query(`DROP INDEX "${INDEX_SCHEMA}".same`);
-			await pool.query(`CREATE INDEX same ON "${INDEX_SCHEMA}".widget (title)`);
+			await pool.query(`CREATE INDEX same ON "${INDEX_SCHEMA}".widget (id)`);
 			await expect(widget.indexes.drop(listed!)).rejects.toThrow(
 				'Invalid dropIndex: the listed index "same" no longer exists. Nothing was removed.',
 			);
