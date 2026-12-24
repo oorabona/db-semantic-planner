@@ -1566,7 +1566,7 @@ Range bound values that look like dates or times are recognised by the NQL lexer
 
 *Schema: ecommerce*
 
-Insert a row using `set col = val` syntax. A number or a quoted text on its own is sent as a parameter; [Number Literals](#number-literals) says when a number inside an expression is written into the SQL text. The trailing `!` is a safety guard required for mutations without a WHERE clause — it prevents accidental execution.
+Insert a row using `set col = val` syntax. A number or a quoted text on its own is sent as a parameter; [Number Literals](#number-literals) says when a number inside an expression is written into the SQL text. In the REPL, a trailing `!` runs the write; without it, the REPL shows the SQL and runs nothing. `orm.nql` does not accept the `!`.
 
 ```nql
 insert into categories set name = 'Accessories', slug = 'accessories'!
@@ -1633,7 +1633,7 @@ PostgreSQL types the expression and checks it against the column, as it would fo
 
 ### DELETE
 
-Remove rows matching a condition. Like all mutations, the `!` suffix is required as a confirmation guard.
+Remove rows matching a condition. As for every write, the REPL runs it only with a trailing `!`.
 
 ```nql
 delete from orders where status = 'cancelled'!

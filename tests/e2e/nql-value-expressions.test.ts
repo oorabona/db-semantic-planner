@@ -699,7 +699,7 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		expect(await query.all()).toEqual([{ n: 9007199254740993n, after: 11 }]);
 	});
 
-	it('gives a text function a number, which PostgreSQL refuses, unless it is quoted', async () => {
+	it('writes an exact number as a constant in lower(), which PostgreSQL refuses, and binds a quoted or small one', async () => {
 		const db = await readingsOrm();
 		const whole = db.nql`readings | select lower(9007199254740993) as n`;
 		expect(whole.dump()).toMatchObject({
@@ -733,7 +733,10 @@ describe('NQL number literals keep the value written (#1628)', () => {
 	it('names a JSON key by the text of the number and compares an extracted value with it', async () => {
 		const db = await readingsOrm();
 		const keys = db.nql`readings | where id = 1 | select meta->>007 as small, meta->>9007199254740993 as big`;
-		expect(keys.dump().params).toEqual(['7', '9007199254740993', 1]);
+		expect(keys.dump()).toMatchObject({
+			sql: `SELECT readings.meta ->> $1 AS small, readings.meta ->> $2 AS big FROM ${T} WHERE readings.id = $3`,
+			params: ['7', '9007199254740993', 1],
+		});
 		expect(await keys.all()).toEqual([{ small: 'seven', big: 'own' }]);
 
 		const json = db.nql`readings | where id = 1 | select meta->9007199254740993 as n`;
@@ -788,27 +791,32 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		},
 	);
 
-	it('keeps a number object the caller interpolates a bound value', async () => {
-		const db = await readingsOrm();
-		const document = { exactNumber: '9007199254740993' };
-		const filter = db.nql`readings | where meta @> ${document} | select id`;
-		expect(filter.dump().sql).toBe(
-			`SELECT readings.id FROM ${T} WHERE readings.meta @> $1`,
-		);
-		expect(filter.dump().params).toEqual([document]);
-		expect(await filter.all()).toEqual([]);
-		const direct = db.nql`readings | select coalesce(${document}, ${null}) as n`;
-		expect(direct.dump()).toMatchObject({
-			sql: `SELECT COALESCE($1, $2) AS n FROM ${T}`,
-			params: [document, null],
-		});
-		const argument = db.nql`readings | select coalesce(${{ kind: 'literal', value: document }}, ${null}) as n`;
-		expect(argument.dump().sql).toBe(`SELECT COALESCE($1, $2) AS n FROM ${T}`);
-		expect(argument.dump().params).toEqual([
-			{ kind: 'literal', value: document },
-			null,
-		]);
-	});
+	// The second object holds no valid number: it is data all the same.
+	it.each([{ exactNumber: '9007199254740993' }, { exactNumber: '1.' }])(
+		'keeps the object $exactNumber the caller interpolates a bound value',
+		async (document) => {
+			const db = await readingsOrm();
+			const filter = db.nql`readings | where meta @> ${document} | select id`;
+			expect(filter.dump().sql).toBe(
+				`SELECT readings.id FROM ${T} WHERE readings.meta @> $1`,
+			);
+			expect(filter.dump().params).toEqual([document]);
+			expect(await filter.all()).toEqual([]);
+			const direct = db.nql`readings | select coalesce(${document}, ${null}) as n`;
+			expect(direct.dump()).toMatchObject({
+				sql: `SELECT COALESCE($1, $2) AS n FROM ${T}`,
+				params: [document, null],
+			});
+			const argument = db.nql`readings | select coalesce(${{ kind: 'literal', value: document }}, ${null}) as n`;
+			expect(argument.dump().sql).toBe(
+				`SELECT COALESCE($1, $2) AS n FROM ${T}`,
+			);
+			expect(argument.dump().params).toEqual([
+				{ kind: 'literal', value: document },
+				null,
+			]);
+		},
+	);
 
 	it.each([
 		'readings | limit 1.9',
