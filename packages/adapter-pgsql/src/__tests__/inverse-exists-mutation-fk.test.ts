@@ -455,6 +455,29 @@ describe('a relation-path ColumnRef in a mutation WHERE body (#991)', () => {
 			'INSERT INTO nodes_archive (id, name) SELECT nodes.id AS id, nodes.name AS name FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 JOIN nodes AS parent ON nodes_exists_0.parent_id = parent.id WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes.parent_id = nodes_exists_1.id AND nodes_exists_1.name = $1)) ON CONFLICT (id) DO UPDATE SET name = excluded.name',
 			['x'],
 		],
+		[
+			'AC5 mutation-update',
+			(adapter: Compiler) =>
+				adapter.compileUpdate({
+					type: 'update',
+					table: 'nodes',
+					set: { name: 'archived' },
+					where: typedWhere(),
+				} as never),
+			'UPDATE nodes SET name = $1 WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 JOIN nodes AS parent ON nodes_exists_0.parent_id = parent.id WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes.parent_id = nodes_exists_1.id AND nodes_exists_1.name = $2))',
+			['archived', 'x'],
+		],
+		[
+			'AC5 mutation-delete',
+			(adapter: Compiler) =>
+				adapter.compileDelete({
+					type: 'delete',
+					table: 'nodes',
+					where: typedWhere(),
+				} as never),
+			'DELETE FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 JOIN nodes AS parent ON nodes_exists_0.parent_id = parent.id WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes.parent_id = nodes_exists_1.id AND nodes_exists_1.name = $1))',
+			['x'],
+		],
 	] as const)(
 		'%s resolves the typed path from the root',
 		(_name, compile, sql, parameters) => {
