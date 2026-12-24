@@ -484,6 +484,7 @@ export function resolveReportIncludes(
 	const resolveRelationJoinHops = (
 		relationPath: string,
 		alias: string | readonly string[] | undefined,
+		type: 'inner' | 'left',
 	): {
 		readonly table: string;
 		readonly alias: string;
@@ -502,6 +503,10 @@ export function resolveReportIncludes(
 				`join('${relationPath}')`,
 			);
 		let table = intent.from;
+		let refused: string | undefined;
+		/** The same path with each recursive role replaced by its direct role. */
+		const direct: string[] = [];
+		let hasDirect = true;
 		for (const [segmentIndex, segment] of segments.entries()) {
 			const relation = findDeclaredRelation(model, table, segment);
 			if (!relation) throw notFound(segmentIndex, table);
@@ -510,7 +515,18 @@ export function resolveReportIncludes(
 					`${table}.${relation.name}`,
 					'join',
 				);
+			if (relation.recursive) refused ??= segment;
+			direct.push(relation.recursive?.through ?? segment);
+			if (relation.recursive?.through === segment) hasDirect = false;
 			table = relation.target;
+		}
+		if (refused !== undefined) {
+			const names = aliases.map((name) => `'${name}'`);
+			const as = names.length === 1 ? names[0] : `[${names.join(', ')}]`;
+			const call = `join('${escapeDiagnosticText(direct.join('.'))}', { ${type === 'left' ? "type: 'left', " : ''}as: ${as} })`;
+			throw new Error(
+				`join('${relationPath}'): '${refused}' is a recursive role, and a join reads one level.${hasDirect ? ` To join that level, write ${call} and name the columns of the joined rows by alias.` : ''} To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.`,
+			);
 		}
 		const resolved = resolveDeclaredRelationPath(model, intent.from, segments);
 		if (!resolved.ok)
@@ -541,7 +557,7 @@ export function resolveReportIncludes(
 		(join, intentIndex) => {
 			const hops =
 				join.relation !== undefined
-					? resolveRelationJoinHops(join.relation, join.alias)
+					? resolveRelationJoinHops(join.relation, join.alias, join.type)
 					: (() => {
 							const alias =
 								join.alias ?? join.batchValues?.alias ?? join.table!;

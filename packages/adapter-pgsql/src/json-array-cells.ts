@@ -256,12 +256,6 @@ export function markJsonNullCells<TWire>(
 	};
 }
 
-/** The JSON text of a binary json or jsonb cell; jsonb starts with a version byte. */
-export function binaryJsonText(typeOid: number, wire: Buffer | string): string {
-	const bytes = Buffer.from(wire as string);
-	return bytes.toString('utf8', typeOid === 3802 ? 1 : 0);
-}
-
 /** Give marked cells back as decoded and return their JSON text by column. */
 export function takeJsonNullCells(
 	row: unknown[],

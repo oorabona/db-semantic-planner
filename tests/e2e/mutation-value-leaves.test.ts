@@ -65,7 +65,7 @@ import type {
 	WhereIntent,
 } from '@dbsp/types';
 import { rebuildCompiledQuery } from '@dbsp/types/adapter-sdk';
-import { type Connection, Pool, type PoolClient, types } from 'pg';
+import { Client, type Connection, Pool, type PoolClient, types } from 'pg';
 import {
 	afterAll,
 	afterEach,
@@ -1804,7 +1804,7 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 				]);
 			await expect
 				.soft(grouped.all())
-				.resolves.toStrictEqual([{ amount: '0.1', n: '2' }]);
+				.resolves.toStrictEqual([{ amount: '0.1', n: 2n }]);
 			const ids = orm.select('probe_items').columns(['id']).orderBy('id');
 			await expect
 				.soft(ids.where(inArray('id', [])).all())
@@ -2625,7 +2625,7 @@ insert into probe_destination from snapshot | select id`;
 			const projection =
 				'SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.int2[])) AS small, pg_catalog.unnest(CAST($3 AS pg_catalog.int8[])) AS large';
 			const params = [[1], [31000], [3000000000]];
-			const rows = [{ id: 1, small: 31000, large: '3000000000' }];
+			const rows = [{ id: 1, small: 31000, large: 3000000000n }];
 			for (const [query, sql, expected] of [
 				[
 					orm
@@ -5837,7 +5837,6 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 				compiledBeforeMutation.sql,
 				[['a', 'b'], 1],
 			]);
-			expect(statementCalls(sends.mock.calls)[0]?.[2]).toBeTypeOf('function');
 			expect(
 				(
 					await pool.query(
@@ -6475,14 +6474,14 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 						});
 					} else {
 						expect(await query.all()).toStrictEqual([
-							{ id: 1, label: 'a', ordinal: '0' },
-							{ id: 2, label: null, ordinal: '1' },
-							{ id: 3, label: 'NULL', ordinal: '2' },
+							{ id: 1, label: 'a', ordinal: 0n },
+							{ id: 2, label: null, ordinal: 1n },
+							{ id: 3, label: 'NULL', ordinal: 2n },
 						]);
 						expect(await prefixed.all()).toStrictEqual([
-							{ id: 1, label: 'a', ordinal: '0' },
-							{ id: 2, label: null, ordinal: '1' },
-							{ id: 3, label: 'NULL', ordinal: '2' },
+							{ id: 1, label: 'a', ordinal: 0n },
+							{ id: 2, label: null, ordinal: 1n },
+							{ id: 3, label: 'NULL', ordinal: 2n },
 						]);
 					}
 				}
@@ -13843,7 +13842,8 @@ describe('matchInput', () => {
 					.execute(),
 			).resolves.toStrictEqual([null, { id: null }]);
 			expect(counts).toEqual([1]);
-			expect(seen.sort()).toEqual(['1', '2']);
+			// The caller's int8 parser is not asked for a compiled statement.
+			expect(seen).toEqual([]);
 			expect(await query(`SELECT k, n FROM ${scope}.t ORDER BY k`)).toEqual([
 				{ k: 'fresh', n: 1 },
 				{ k: 'old', n: 9 },
@@ -18946,9 +18946,9 @@ update posts set score = ${25} where id in (added) | select score`;
 					)
 					.orderBy('ord');
 				await expect(padded.all()).resolves.toEqual([
-					{ label: 'x', id: 1, ord: '1' },
-					{ label: null, id: 2, ord: '2' },
-					{ label: null, id: 3, ord: '3' },
+					{ label: 'x', id: 1, ord: 1n },
+					{ label: null, id: 2, ord: 2n },
+					{ label: null, id: 3, ord: 3n },
 				]);
 				const explicit = db
 					.from(
@@ -19054,9 +19054,9 @@ update posts set score = ${25} where id in (added) | select score`;
 					).toEqual([]);
 				} else {
 					await expect(explicit.all()).resolves.toEqual([
-						{ id: 1, label: 'a', ord: '1' },
-						{ id: 2, label: null, ord: '2' },
-						{ id: 3, label: null, ord: '3' },
+						{ id: 1, label: 'a', ord: 1n },
+						{ id: 2, label: null, ord: 2n },
+						{ id: 3, label: null, ord: 3n },
 					]);
 					await raw.execute();
 					expect(
@@ -27206,7 +27206,7 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 						.set({ k: 9 });
 				const returningStar = update().returning(['*'] as never);
 				const starSql = returningStar.dump().sql;
-				const submissions = vi.spyOn(pool, 'query');
+				const submissions = vi.spyOn(Client.prototype, 'query');
 				try {
 					await expect(returningStar.execute()).rejects.toThrow(
 						/statement executed.*duplicate public key "k"/,
@@ -28064,8 +28064,8 @@ describe('a composite batch column (#1225)', () => {
 			{ pair: '(9,9)', id: 2 },
 		]);
 		expect(await orm.from(pairs(true)).orderBy('batch.ord').all()).toEqual([
-			{ pair: '(7,8)', id: 1, ord: '1' },
-			{ pair: '(9,9)', id: 2, ord: '2' },
+			{ pair: '(7,8)', id: 1, ord: 1n },
+			{ pair: '(9,9)', id: 2, ord: 2n },
 		]);
 		const nullable = batchValues(
 			[
@@ -28077,8 +28077,8 @@ describe('a composite batch column (#1225)', () => {
 			{ ordinality: true },
 		);
 		expect(await orm.from(nullable).orderBy('batch.ord').all()).toEqual([
-			{ pair: '(7,8)', id: 1, ord: '1' },
-			{ pair: null, id: 2, ord: '2' },
+			{ pair: '(7,8)', id: 1, ord: 1n },
+			{ pair: null, id: 2, ord: 2n },
 		]);
 	});
 
@@ -28113,10 +28113,10 @@ describe('a composite batch column (#1225)', () => {
 					await expect(read.all()).rejects.toMatchObject({ code: '22P02' });
 				else
 					expect(await read.all()).toStrictEqual([
-						{ pairs: '(7,8)', id: 1, ord: '1' },
-						{ pairs: null, id: 2, ord: '2' },
-						{ pairs: null, id: null, ord: '3' },
-						{ pairs: '(11,12)', id: null, ord: '4' },
+						{ pairs: '(7,8)', id: 1, ord: 1n },
+						{ pairs: null, id: 2, ord: 2n },
+						{ pairs: null, id: null, ord: 3n },
+						{ pairs: '(11,12)', id: null, ord: 4n },
 					]);
 			}
 		} finally {
@@ -28303,9 +28303,9 @@ describe('a composite batch column (#1225)', () => {
 			{ ordinality: true },
 		);
 		expect(await orm.from(batch).orderBy('batch.ord').all()).toEqual([
-			{ id: 1, v: 10, ord: '1' },
-			{ id: null, v: 20, ord: '2' },
-			{ id: null, v: 30, ord: '3' },
+			{ id: 1, v: 10, ord: 1n },
+			{ id: null, v: 20, ord: 2n },
+			{ id: null, v: 30, ord: 3n },
 		]);
 	});
 

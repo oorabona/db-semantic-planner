@@ -3,9 +3,11 @@
  * ModelIR implementation with Map-based storage and helper methods.
  */
 
+import { copyDeclaredExtensions } from './extension-declaration.js';
 import type {
 	AmbiguityCheckResult,
 	EnumIR,
+	ExtensionIR,
 	LogicalIdentity,
 	LogicalIdentityCarrier,
 	ModelIR,
@@ -48,7 +50,7 @@ export class ModelIRImpl implements ModelIR {
 	readonly externalTables: ReadonlySet<string>;
 	readonly relations: ReadonlyMap<string, RelationIR>;
 	readonly enums?: ReadonlyMap<string, EnumIR>;
-	readonly extensions?: readonly string[];
+	readonly extensions?: readonly ExtensionIR[];
 	readonly sequences?: ReadonlyMap<string, SequenceIR>;
 
 	// Pre-computed indexes for efficient lookups
@@ -65,7 +67,7 @@ export class ModelIRImpl implements ModelIR {
 		tables: Map<string, TableIR>,
 		relations: Map<string, RelationIR>,
 		enums?: Map<string, EnumIR>,
-		extensions?: readonly string[],
+		extensions?: readonly ExtensionIR[],
 		sequences?: Map<string, SequenceIR>,
 		externalTables?: Iterable<string>,
 	) {
@@ -85,7 +87,7 @@ export class ModelIRImpl implements ModelIR {
 			this.enums = Object.freeze(new Map(enums)) as ReadonlyMap<string, EnumIR>;
 		}
 		if (extensions && extensions.length > 0) {
-			this.extensions = Object.freeze([...extensions]) as readonly string[];
+			this.extensions = copyDeclaredExtensions(extensions);
 		}
 		if (sequences) {
 			this.sequences = Object.freeze(new Map(sequences)) as ReadonlyMap<

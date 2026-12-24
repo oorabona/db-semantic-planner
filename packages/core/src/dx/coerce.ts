@@ -46,6 +46,7 @@ import { forEachTypedFunctionArgs } from '../path-ref-scan.js';
 import type { CaseBuilder } from './case-when-builder.js';
 import { getColumnName, isRelationPathColumn } from './column-utils.js';
 import { InvalidOperationError } from './errors.js';
+import { assertNoOperandReadType } from './expression-read-options.js';
 import { ExpressionRef } from './expressions.js';
 import { isSqlRaw } from './filters.js';
 import type { QueryBuilder } from './query-builder-types.js';
@@ -587,7 +588,9 @@ export function paramWrapperValue(
 	if (issuedValueMark(leaf, PARAM_INTENT_IDENTITY) === true)
 		return { value: (leaf as { value: unknown }).value };
 	if (!isParamExpression(leaf)) return undefined;
-	return { value: (leaf as { intent: { value: unknown } }).intent.value };
+	const { intent } = leaf as { intent: ParamExpressionIntent };
+	assertNoOperandReadType(intent);
+	return { value: intent.value };
 }
 
 function coerceUncarriedValue(

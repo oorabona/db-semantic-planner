@@ -16,7 +16,7 @@ function enumModel(values: readonly string[]): ModelIR {
 	return {
 		tables: new Map(),
 		relations: new Map(),
-		extensions: ['plpgsql'],
+		extensions: [{ name: 'plpgsql', schema: 'public' }],
 		enums: new Map([
 			['moodType', { name: 'moodType', schema: schemaName, values }],
 		]),
@@ -125,12 +125,17 @@ describe('dbsp plan: enum-add-value', () => {
 		await fixture.pool.query(
 			`CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA ${target}`,
 		);
+		// Another test of the shared database can have installed it elsewhere.
+		const installed = await fixture.pool.query<{ schema: string }>(
+			"SELECT extnamespace::regnamespace::text AS schema FROM pg_catalog.pg_extension WHERE extname = 'pg_trgm'",
+		);
+		const extensionSchema = installed.rows[0]?.schema;
 		const planWithExtensions = async (extensions: string[]) => {
 			await writeFile(
 				fixture.schemaFile,
 				`
 				import { schema } from '@dbsp/core';
-				const desired = schema({}, undefined, undefined, { extensions: ${JSON.stringify(extensions)} });
+				const desired = schema({}, undefined, undefined, { extensions: ${JSON.stringify(extensions.map((name) => ({ name, schema: extensionSchema })))} });
 				const enums = new Map([['mood', {
 					name: 'mood', schema: ${JSON.stringify(fixture.schema)}, values: ['happy', 'sad', 'calm'],
 				}]]);

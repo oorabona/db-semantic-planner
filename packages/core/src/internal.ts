@@ -64,6 +64,7 @@ export {
 	enableCompileCacheVerification,
 	observeCompileCache,
 } from './dx/compile-cache-observation.js';
+export { assertNoOperandReadType } from './dx/expression-read-options.js';
 export {
 	countDistinctRelationPathsByName,
 	deriveRelationPathFromIntentPath,
@@ -80,6 +81,7 @@ export {
 } from './dx/mutation-capture.js';
 export { compileNqlRead, createBindingFinalPlan } from './dx/nql.js';
 export { type RefDefinition, validateSchemaIndexOptions } from './dx/schema.js';
+export { copyDeclaredExtensions } from './extension-declaration.js';
 export {
 	readForeignKeyName,
 	recordForeignKeyName,
@@ -138,6 +140,7 @@ export {
 	observeIncludeDecisions,
 	resolveReportIncludes,
 } from './resolved-includes.js';
+export { requireServerBoolean } from './server-boolean.js';
 export {
 	type AdmittedDestructiveOutcomeClaim,
 	admitDestructiveOutcomeClaim,

@@ -3,7 +3,10 @@
  */
 import { randomUUID } from 'node:crypto';
 import { emitWarning, ModelIRImpl } from '@dbsp/core';
-import { assertDeclaredEnumMapIdentity } from '@dbsp/core/internal';
+import {
+	assertDeclaredEnumMapIdentity,
+	requireServerBoolean,
+} from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
 	DialectCapabilities,
@@ -19,11 +22,7 @@ import {
 	renderCheckConstraintClause,
 	stripNotValidSuffix,
 } from './check-expression.js';
-import {
-	columnDbTypeSchemaIdentity,
-	dbTypesEqual,
-	stripDbTypeSchema,
-} from './db-type.js';
+import { columnDbTypesDiffer } from './db-type.js';
 import { generateColumnDef } from './ddl/ddl-generator.js';
 import { generateEnumTypesPhase } from './ddl/phases/enum-types.js';
 import { generateSequencesPhase } from './ddl/phases/sequences.js';
@@ -1595,7 +1594,8 @@ async function deparseOwnedTableChecks(
 		'SELECT pg_catalog.to_regclass($1::pg_catalog.text) IS NOT NULL AS exists',
 		[relationName],
 	);
-	if (relation[0]?.exists !== true) return { exists: false, checks: new Map() };
+	if (!requireServerBoolean(relation[0]?.exists, 'reading the table checks'))
+		return { exists: false, checks: new Map() };
 	const rows = await deparseWithCatalogSearchPath(adapter, (tx) =>
 		tx.executeRaw<{
 			name: string;
@@ -1619,7 +1619,10 @@ async function deparseOwnedTableChecks(
 				row.name,
 				{
 					expression: stripNotValidSuffix(row.expression),
-					validated: row.validated,
+					validated: requireServerBoolean(
+						row.validated,
+						'reading the table checks',
+					),
 				},
 			]),
 		),
@@ -2245,20 +2248,13 @@ function scratchColumnTypeChanged(
 	desired: TableIR['columns'][number],
 	database: TableIR['columns'][number],
 ): boolean {
-	const desiredIdentity = columnDbTypeSchemaIdentity(desired);
-	const databaseIdentity = columnDbTypeSchemaIdentity(database);
 	if (
 		desired.originalDbType !== undefined &&
 		database.originalDbType !== undefined
 	) {
-		return (
-			!dbTypesEqual(
-				stripDbTypeSchema(desired.originalDbType),
-				stripDbTypeSchema(database.originalDbType),
-			) ||
-			(desiredIdentity !== undefined &&
-				databaseIdentity !== undefined &&
-				desiredIdentity !== databaseIdentity)
+		return columnDbTypesDiffer(
+			{ ...desired, originalDbType: desired.originalDbType },
+			{ ...database, originalDbType: database.originalDbType },
 		);
 	}
 	return !scratchTypesEquivalent(desired.type, database.type);

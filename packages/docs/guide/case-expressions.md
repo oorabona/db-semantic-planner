@@ -23,7 +23,7 @@ caseWhen(condition: WhereIntent, result: CaseValue): CaseBuilder
   .when(condition: WhereIntent, result: CaseValue): CaseBuilder  // chain additional WHEN clauses
   .else(result: CaseValue): ExpressionRef                        // CASE … ELSE … END
   .toExpr(): ExpressionRef                                       // CASE … END, without ELSE
-  .as(alias: string): ExpressionRef                              // CASE … END AS alias, without ELSE
+  .as(alias: string, options?: { js }): ExpressionRef            // CASE … END AS alias, without ELSE
 ```
 
 A condition is a `WhereIntent`, built with the filter helpers: `eq()`, `gt()`, `gte()`, `and()`,

@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
-import type { CompiledQuery } from '@dbsp/types';
+import type {
+	ColumnJsReadType,
+	ColumnReadFamily,
+	CompiledQuery,
+} from '@dbsp/types';
 import {
 	type CompiledColumnMetadata,
 	convertDeclaredNumericReadValue,
@@ -9,6 +13,21 @@ import { truncateIdentifier } from './column-metadata.js';
 import { decodedJsonKind } from './json-array-cells.js';
 import { type ArrayInputSite, isArrayInputSite } from './native-array-input.js';
 
+/**
+ * The read type an output asks for, by the type PostgreSQL reports for it. A
+ * family without an entry gets the default of the reported type.
+ */
+export type RequestedRead = {
+	readonly bigint?: ColumnJsReadType;
+	readonly decimal?: ColumnJsReadType;
+	/**
+	 * Set when a `js` option asks for it: `written` on this output, `inherited`
+	 * by a query that selects the output of a CTE. Absent for `coalesce()`,
+	 * which follows its fields.
+	 */
+	readonly option?: 'written' | 'inherited';
+};
+
 export type ResultSlot = {
 	/** Identifier already emitted by the compiler, for compile-time inspection. */
 	readonly name?: string;
@@ -16,6 +35,8 @@ export type ResultSlot = {
 	readonly conversion?: CompiledColumnMetadata;
 	readonly numericCandidates?: readonly CompiledColumnMetadata[];
 	readonly everyCandidateIsString?: true;
+	/** Replaces `conversion` for this output. */
+	readonly requestedRead?: RequestedRead;
 };
 
 /** A star with declarations within its range and a server-determined width. */
@@ -48,70 +69,21 @@ export type ResultTarget = ResultSlot | ResultRange;
 
 export type ResultProjection =
 	| { readonly targets: readonly ResultTarget[] }
-	| { readonly branches: readonly ResultProjection[] };
+	| {
+			readonly branches: readonly ResultProjection[];
+			/** The body of a CTE: its written options are inherited outside it. */
+			readonly inherited?: true;
+	  };
 
 export function sameReadConversion(
-	left: CompiledColumnMetadata | undefined,
-	right: CompiledColumnMetadata | undefined,
+	left: ReadConversion | undefined,
+	right: ReadConversion | undefined,
 ): boolean {
 	return (
 		left?.js === right?.js &&
 		(left === undefined ? undefined : (left.readFamily ?? 'bigint')) ===
 			(right === undefined ? undefined : (right.readFamily ?? 'bigint'))
 	);
-}
-
-export function requiresTextResultFormat(
-	projection: ResultProjection | undefined,
-): boolean {
-	if (projection === undefined) return false;
-	if ('branches' in projection) {
-		const leaves = fixedLeafSlots(projection);
-		if (leaves === undefined)
-			return projection.branches.some(requiresTextResultFormat);
-		const width = leaves[0]?.length ?? 0;
-		return Array.from({ length: width }, (_, index) => {
-			const slots = leaves.map((leaf) => leaf[index]!);
-			const first = slots[0]?.conversion;
-			return (
-				(first !== undefined &&
-					slots.every((slot) => sameReadConversion(slot.conversion, first))) ||
-				slots.every((slot) => slot.conversion?.js === 'string') ||
-				slots.every(
-					(slot) =>
-						slot.conversion?.js === 'string' ||
-						(slot.everyCandidateIsString === true &&
-							(slot.numericCandidates?.length ?? 0) > 0),
-				)
-			);
-		}).some(Boolean);
-	}
-	return projection.targets.some((target) =>
-		'range' in target
-			? target.range.some(
-					(slot) =>
-						slot.conversion !== undefined ||
-						(slot.everyCandidateIsString === true &&
-							(slot.numericCandidates?.length ?? 0) > 0),
-				)
-			: target.conversion !== undefined ||
-				(target.everyCandidateIsString === true &&
-					(target.numericCandidates?.length ?? 0) > 0),
-	);
-}
-
-function fixedLeafSlots(
-	projection: ResultProjection,
-): readonly (readonly ResultSlot[])[] | undefined {
-	if ('targets' in projection)
-		return projection.targets.every((target) => !('range' in target))
-			? [projection.targets as readonly ResultSlot[]]
-			: undefined;
-	const leaves = projection.branches.map(fixedLeafSlots);
-	if (leaves.some((branch) => branch === undefined)) return undefined;
-	const all = leaves.flatMap((branch) => branch!);
-	const width = all[0]?.length;
-	return all.every((branch) => branch.length === width) ? all : undefined;
 }
 
 /** A compiler-owned output sequence whose positions need no server expansion. */
@@ -131,6 +103,19 @@ export function fixedResultSlots(
 	)
 		return undefined;
 	return left.map((target, index) => {
+		if (target.requestedRead?.option === 'written')
+			return projection.inherited ? inheritedSlot(target) : target;
+		if (
+			target.requestedRead !== undefined ||
+			right.some((branch) => branch?.[index]?.requestedRead !== undefined)
+		) {
+			const { conversion: _declared, ...slot } = target;
+			const requestedRead = mergedRequest([
+				target,
+				...right.map((branch) => branch![index]!),
+			]);
+			return { ...slot, requestedRead };
+		}
 		const { conversion, ...slot } = target;
 		return conversion === undefined ||
 			right.every((branch) =>
@@ -139,6 +124,148 @@ export function fixedResultSlots(
 			? target
 			: slot;
 	});
+}
+
+const NUMERIC_FAMILIES = ['bigint', 'decimal'] as const;
+const DEFAULT_READ = { bigint: 'bigint', decimal: 'string' } as const;
+
+type Read = {
+	readonly conversion?: ReadConversion | undefined;
+	readonly requestedRead?: RequestedRead;
+	readonly everyCandidateIsString?: true;
+};
+
+/** How `read` returns a value of `family`; undefined when it declares another. */
+function effectiveRead(
+	read: Read,
+	family: ColumnReadFamily,
+): ColumnJsReadType | undefined {
+	if (read.requestedRead !== undefined)
+		return read.requestedRead[family] ?? DEFAULT_READ[family];
+	if (read.everyCandidateIsString) return 'string';
+	const { conversion } = read;
+	if (conversion === undefined) return DEFAULT_READ[family];
+	return (conversion.readFamily ?? 'bigint') === family ||
+		conversion.js === 'string'
+		? conversion.js
+		: undefined;
+}
+
+/**
+ * What the branches of a set operation ask for together, when the first one
+ * has no option of its own: each family they agree on, the default elsewhere.
+ */
+export function mergedRequest(reads: readonly Read[]): RequestedRead {
+	const [first, ...others] = reads;
+	const agreed: { bigint?: ColumnJsReadType; decimal?: ColumnJsReadType } = {};
+	for (const family of NUMERIC_FAMILIES) {
+		const js = first && effectiveRead(first, family);
+		if (
+			js !== undefined &&
+			others.every((other) => effectiveRead(other, family) === js)
+		)
+			agreed[family] = js;
+	}
+	return {
+		...agreed,
+		...(agreed.bigint !== undefined &&
+			agreed.decimal !== undefined &&
+			reads.every((read) => read.requestedRead?.option !== undefined) && {
+				option: 'inherited' as const,
+			}),
+	};
+}
+
+/** The `js` option of a selected expression, whatever type it returns. */
+export function writtenRead(js: ColumnJsReadType): RequestedRead {
+	return { bigint: js, decimal: js, option: 'written' };
+}
+
+/** An option set inside a CTE is a declared read type outside it. */
+export function inheritedRequest(request: RequestedRead): RequestedRead {
+	return request.option === 'written'
+		? { ...request, option: 'inherited' }
+		: request;
+}
+
+function inheritedSlot<T extends ResultSlot>(slot: T): T {
+	return slot.requestedRead?.option === 'written'
+		? { ...slot, requestedRead: inheritedRequest(slot.requestedRead) }
+		: slot;
+}
+
+/** The projection of a CTE body as the queries that read the CTE see it. */
+export function inheritedProjection(
+	projection: ResultProjection,
+): ResultProjection {
+	if ('branches' in projection) return { ...projection, inherited: true };
+	return {
+		targets: projection.targets.map((target) =>
+			'range' in target
+				? { ...target, range: target.range.map(inheritedSlot) }
+				: inheritedSlot(target),
+		),
+	};
+}
+
+/**
+ * The first SELECT of a set operation governs the read type of each position.
+ * An option written in a later one is refused unless it repeats the first's.
+ */
+export function assertSetOperationOptions(
+	projection: ResultProjection | undefined,
+): void {
+	if (projection === undefined || 'targets' in projection) return;
+	const leaves = (item: ResultProjection): (readonly ResultTarget[])[] =>
+		'targets' in item
+			? [item.targets]
+			: item.inherited
+				? [fixedResultSlots(item) ?? [{ range: [] }]]
+				: item.branches.flatMap(leaves);
+	const [first = [], ...later] = leaves(projection);
+	// A position is known from the left before the first `*` of a branch, and
+	// from the right after its last one.
+	const stars = (targets: readonly ResultTarget[]) => {
+		const open = targets.map((target) => 'range' in target);
+		const start = open.indexOf(true);
+		return {
+			start: start === -1 ? targets.length : start,
+			end: open.lastIndexOf(true),
+		};
+	};
+	const governed = stars(first);
+	for (const leaf of later) {
+		const own = stars(leaf);
+		for (const [index, target] of leaf.entries()) {
+			if ('range' in target || target.requestedRead?.option !== 'written')
+				continue;
+			const output = JSON.stringify(target.key ?? target.name);
+			const fromEnd = first.length - (leaf.length - index);
+			const position =
+				index < own.start && (index < governed.start || governed.end === -1)
+					? index
+					: fromEnd >= 0 && index > own.end && fromEnd > governed.end
+						? fromEnd
+						: undefined;
+			if (position === undefined)
+				throw new Error(
+					`The position of output ${output}, which has a js option, is open in a set operation because of a '*'. Name the columns of every branch.`,
+				);
+			const governing = first[position];
+			// PostgreSQL refuses branches of different widths.
+			if (governing === undefined || 'range' in governing) continue;
+			const asked = target.requestedRead.bigint;
+			const request = governing.requestedRead;
+			if (request?.option === 'written' && request.bigint === asked) continue;
+			throw new Error(
+				`Output ${output} asks for js: '${asked}' in a later branch of a set operation, but the first branch ${
+					request?.option === 'written'
+						? `asks for js: '${request.bigint}'`
+						: 'has no js option'
+				} there. Put the option on the first branch, which decides for every branch, or remove it.`,
+			);
+		}
+	}
 }
 
 function statementDigest(sql: string): string {
@@ -177,12 +304,32 @@ function isReadConversion(conversion: unknown): boolean {
 	);
 }
 
+const READ_TYPES: readonly unknown[] = [
+	undefined,
+	'bigint',
+	'number',
+	'string',
+];
+
+function isRequestedRead(value: unknown): boolean {
+	return (
+		value === undefined ||
+		(isRecord(value) &&
+			READ_TYPES.includes(value.bigint) &&
+			READ_TYPES.includes(value.decimal) &&
+			(value.option === undefined ||
+				value.option === 'written' ||
+				value.option === 'inherited'))
+	);
+}
+
 function isSlot(value: unknown): value is ResultSlot {
 	if (!isRecord(value) || 'range' in value) return false;
 	if (value.name !== undefined && typeof value.name !== 'string') return false;
 	if (value.key !== undefined && typeof value.key !== 'string') return false;
 	return (
 		isReadConversion(value.conversion) &&
+		isRequestedRead(value.requestedRead) &&
 		(value.numericCandidates === undefined ||
 			(Array.isArray(value.numericCandidates) &&
 				value.numericCandidates.every((candidate) =>
@@ -247,6 +394,7 @@ function isProjection(value: unknown): value is ResultProjection {
 		value.targets === undefined &&
 		Array.isArray(value.branches) &&
 		value.branches.length > 0 &&
+		(value.inherited === undefined || value.inherited === true) &&
 		value.branches.every(isProjection)
 	);
 }
@@ -301,9 +449,22 @@ export function arrayInputSitesFor(
 	return statementProjectionFor(query)?.arrayInput;
 }
 
+/** A declared column's conversion, or the same one without a column. */
+type ReadConversion = Pick<CompiledColumnMetadata, 'js' | 'readFamily'> &
+	Partial<Pick<CompiledColumnMetadata, 'table' | 'column'>>;
+
+function numericFamily(field: FieldDef): ColumnReadFamily | undefined {
+	return field.dataTypeID === 20
+		? 'bigint'
+		: field.dataTypeID === 1700
+			? 'decimal'
+			: undefined;
+}
+
 export type BoundResultSlot = {
 	readonly key: string;
-	readonly conversion: CompiledColumnMetadata | undefined;
+	readonly conversion: ReadConversion | undefined;
+	readonly requestedRead?: RequestedRead;
 	/** Candidate number policies retained through nested positional merges. */
 	readonly numberFamilies?: readonly ('bigint' | 'decimal')[];
 	readonly nestedRange?: {
@@ -326,22 +487,14 @@ function describeSlot(
 	for (const candidate of candidates)
 		if (candidate.js === 'number')
 			numberFamilies.add(candidate.readFamily ?? 'bigint');
-	if (
-		(field.dataTypeID === 1700 ||
-			field.dataTypeID === 700 ||
-			field.dataTypeID === 701) &&
-		numberFamilies.has('bigint') &&
-		numberFamilies.has('decimal')
-	)
-		throw layoutError(
-			`numeric result for ${JSON.stringify(field.name)} has incompatible bigint and decimal number conversions; align the set-operation branches or cast both projected values to a common type`,
-		);
-	const fieldFamily =
-		field.dataTypeID === 1700
-			? 'decimal'
-			: field.dataTypeID === 20
-				? 'bigint'
-				: undefined;
+	if (slot?.requestedRead !== undefined)
+		return {
+			key: slot.key ?? field.name,
+			conversion: undefined,
+			requestedRead: slot.requestedRead,
+			...(numberFamilies.size > 0 && { numberFamilies: [...numberFamilies] }),
+		};
+	const fieldFamily = numericFamily(field);
 	const stringConversion =
 		slot?.everyCandidateIsString && fieldFamily !== undefined
 			? candidates.find(
@@ -386,12 +539,21 @@ function describeRangeSlot(
 		: described;
 }
 
+function sameBoundRead(left: BoundSlot, right: BoundSlot): boolean {
+	return (
+		sameReadConversion(left.conversion, right.conversion) &&
+		left.requestedRead?.bigint === right.requestedRead?.bigint &&
+		left.requestedRead?.decimal === right.requestedRead?.decimal &&
+		left.requestedRead?.option === right.requestedRead?.option
+	);
+}
+
 function addAlternative(alternatives: BoundSlot[], slot: BoundSlot): void {
 	if (
 		!alternatives.some(
 			(previous) =>
 				previous.key === slot.key &&
-				sameReadConversion(previous.conversion, slot.conversion) &&
+				sameBoundRead(previous, slot) &&
 				previous.nestedRange?.publicPrefix === slot.nestedRange?.publicPrefix &&
 				previous.nestedRange?.nestedPublicKey ===
 					slot.nestedRange?.nestedPublicKey,
@@ -575,10 +737,21 @@ function associateTargets(
 		if ('range' in target) {
 			const declared = new Map(target.range.map((slot) => [slot.name, slot]));
 			const modes = new Map(
-				target.range.map(({ conversion }) => [
-					JSON.stringify([conversion?.js, conversion?.readFamily]),
-					conversion,
-				]),
+				target.range.map(({ conversion, requestedRead }) => {
+					// Only a declared read type or an option makes a position open:
+					// what a coalesce() asks for gives way to the default.
+					const request =
+						requestedRead?.option === undefined ? undefined : requestedRead;
+					return [
+						JSON.stringify([
+							conversion?.js,
+							conversion?.readFamily,
+							request?.bigint,
+							request?.decimal,
+						]),
+						{ conversion, ...(request && { requestedRead: request }) },
+					];
+				}),
 			);
 			let canStart = false;
 			const canEnd = Array<boolean>(fields.length + 1).fill(false);
@@ -599,8 +772,8 @@ function associateTargets(
 				} else {
 					// The description of a set operation supplies the left names only.
 					addAlternative(possible[index]!, describeSlot(undefined, field));
-					for (const conversion of modes.values())
-						addAlternative(possible[index]!, { key: field.name, conversion });
+					for (const read of modes.values())
+						addAlternative(possible[index]!, { key: field.name, ...read });
 				}
 			}
 		} else {
@@ -628,6 +801,7 @@ function associateProjection(
 	projection: ResultProjection,
 	fields: readonly FieldDef[],
 	suppliesNames: boolean,
+	governed: readonly boolean[] = [],
 ): BoundSlot[][] {
 	if ('targets' in projection)
 		return associateTargets(projection.targets, fields, suppliesNames);
@@ -635,23 +809,32 @@ function associateProjection(
 	const [first, ...others] = projection.branches;
 	if (first === undefined)
 		throw layoutError('the set operation has no first branch');
-	const left = associateProjection(first, fields, suppliesNames);
-	const right = others.map((branch) =>
-		associateProjection(branch, fields, false),
+	const left = associateProjection(first, fields, suppliesNames, governed);
+	// The first branch's own option decides for every branch, a nested set
+	// operation included.
+	const decided = left.map(
+		(choices, index) =>
+			governed[index] === true ||
+			choices.some((choice) => choice.requestedRead?.option === 'written'),
 	);
-	return left.map((choices, index) => {
+	const right = others.map((branch) =>
+		associateProjection(branch, fields, false, decided),
+	);
+	const merged = left.map((choices, index) => {
+		if (decided[index]) return choices;
 		const branches = [choices, ...right.map((branch) => branch[index] ?? [])];
 		if (
-			choices.some((choice) => choice.conversion !== undefined) &&
+			choices.some(
+				(choice) =>
+					choice.conversion !== undefined ||
+					choice.requestedRead?.option !== undefined,
+			) &&
 			[20, 700, 701, 1700].includes(fields[index]!.dataTypeID) &&
 			right.some((branch) => {
 				const alternatives = branch[index] ?? [];
 				return (
 					alternatives.length > 1 &&
-					alternatives.some(
-						(slot) =>
-							!sameReadConversion(slot.conversion, alternatives[0]?.conversion),
-					)
+					alternatives.some((slot) => !sameBoundRead(slot, alternatives[0]!))
 				);
 			})
 		)
@@ -670,22 +853,26 @@ function associateProjection(
 					numberFamilies.add(choice.conversion.readFamily ?? 'bigint');
 			}
 		}
+		const retainedFamilies = [...numberFamilies];
 		if (
-			(fields[index]?.dataTypeID === 1700 ||
-				fields[index]?.dataTypeID === 700 ||
-				fields[index]?.dataTypeID === 701) &&
-			numberFamilies.has('bigint') &&
-			numberFamilies.has('decimal')
-		)
-			throw layoutError(
-				`numeric result for ${JSON.stringify(fields[index]!.name)} has incompatible bigint and decimal number conversions; align the set-operation branches or cast both projected values to a common type`,
-			);
-		const fieldFamily =
-			fields[index]?.dataTypeID === 1700
-				? 'decimal'
-				: fields[index]?.dataTypeID === 20
-					? 'bigint'
-					: undefined;
+			branches.some((branch) =>
+				branch.some((slot) => slot.requestedRead !== undefined),
+			)
+		) {
+			const merged: BoundSlot[] = [];
+			for (const choice of choices)
+				addAlternative(merged, {
+					...choice,
+					conversion: undefined,
+					requestedRead: mergedRequest([
+						choice,
+						...right.flatMap((branch) => branch[index]!),
+					]),
+					numberFamilies: retainedFamilies,
+				});
+			return merged;
+		}
+		const fieldFamily = numericFamily(fields[index]!);
 		const sharedString =
 			fieldFamily !== undefined &&
 			branches.every(
@@ -702,7 +889,6 @@ function associateProjection(
 					)?.conversion
 			: undefined;
 		const merged: BoundSlot[] = [];
-		const retainedFamilies = [...numberFamilies];
 		for (const choice of choices) {
 			const conversion = stringConversion ?? choice.conversion;
 			if (stringConversion !== undefined) {
@@ -740,6 +926,61 @@ function associateProjection(
 		}
 		return merged;
 	});
+	return projection.inherited
+		? merged.map((choices) =>
+				choices.map((choice) =>
+					choice.requestedRead === undefined
+						? choice
+						: {
+								...choice,
+								requestedRead: inheritedRequest(choice.requestedRead),
+							},
+				),
+			)
+		: merged;
+}
+
+function optionError(message: string): Error {
+	return Object.defineProperty(
+		new Error(`PostgreSQL statement executed, but ${message}`),
+		'statementExecuted',
+		{ value: true, enumerable: true },
+	);
+}
+
+/** The conversion of an output, from its read type and its reported type. */
+function resolvedRead(slot: BoundSlot, field: FieldDef): BoundSlot {
+	const { requestedRead, ...bound } = slot;
+	const family = numericFamily(field);
+	// Checked here, once the first branch of the whole operation is known: its
+	// own option decides whatever the other branches declare.
+	if (
+		requestedRead?.option !== 'written' &&
+		[700, 701, 1700].includes(field.dataTypeID) &&
+		slot.numberFamilies?.includes('bigint') &&
+		slot.numberFamilies.includes('decimal')
+	)
+		throw layoutError(
+			`numeric result for ${JSON.stringify(field.name)} has incompatible bigint and decimal number conversions; align the set-operation branches or cast both projected values to a common type`,
+		);
+	if (requestedRead?.option !== undefined) {
+		if (family === undefined)
+			throw optionError(
+				`output ${JSON.stringify(slot.key)} has a js option and its type is neither bigint nor numeric. The option applies to bigint and numeric outputs: remove it, or cast the expression to one of them.`,
+			);
+		if (family === 'decimal' && requestedRead.decimal === 'bigint')
+			throw optionError(
+				`output ${JSON.stringify(slot.key)} is numeric, which js: 'bigint' cannot read. Use js: 'string' or js: 'number', or cast the expression to bigint.`,
+			);
+	}
+	if (bound.conversion !== undefined || family === undefined) return bound;
+	return {
+		...bound,
+		conversion: {
+			js: requestedRead?.[family] ?? DEFAULT_READ[family],
+			readFamily: family,
+		},
+	};
 }
 
 export function bindResultProjection(
@@ -761,7 +1002,7 @@ export function bindResultProjection(
 		if (seen.has(slot.key))
 			throw layoutError(`duplicate public key ${JSON.stringify(slot.key)}`);
 		seen.add(slot.key);
-		return slot;
+		return resolvedRead(slot, fields[index]!);
 	});
 }
 
@@ -776,8 +1017,10 @@ export function materializeResultRow(
 			conversion === undefined
 				? row[index]
 				: convertDeclaredNumericReadValue(row[index], conversion, {
-						table: conversion.table,
-						column: conversion.column,
+						...(conversion.table !== undefined && { table: conversion.table }),
+						...(conversion.column !== undefined && {
+							column: conversion.column,
+						}),
 						outputKey: key,
 					}),
 		]),

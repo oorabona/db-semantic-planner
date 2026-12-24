@@ -199,6 +199,57 @@ describe('bigint js read conversion rules', () => {
 		).toThrow(/decimal text exceeds PostgreSQL numeric bounds/);
 	});
 
+	it.each([
+		['number', 1.5, 'expected exact decimal text from the driver'],
+		['string', 1.5, 'expected exact decimal text from the driver'],
+		[
+			'number',
+			'1'.repeat(150001),
+			'decimal text exceeds PostgreSQL numeric bounds',
+		],
+	] as const)(
+		'names the requested js:%s when it refuses a decimal value',
+		(js, value, reason) => {
+			expect(() =>
+				convertDeclaredNumericReadValue(
+					value,
+					{ js, readFamily: 'decimal' },
+					ctx,
+				),
+			).toThrow(
+				new RangeError(
+					`Cannot convert decimal column "events.sequence" output key "sequence" to ${js}: ${reason}.`,
+				),
+			);
+		},
+	);
+
+	it('refuses js:bigint on a decimal value', () => {
+		expect(() =>
+			convertDeclaredNumericReadValue(
+				'1',
+				{ js: 'bigint', readFamily: 'decimal' },
+				{ outputKey: 'n' },
+			),
+		).toThrow(
+			new RangeError(
+				`Cannot convert decimal output "n" to number: js:'bigint' is invalid for decimal.`,
+			),
+		);
+	});
+
+	it('names a bigint value outside the range of js:number', () => {
+		expect(() =>
+			convertBigintJsReadValue(9007199254740993n, 'number', {
+				outputKey: 'n',
+			}),
+		).toThrow(
+			new RangeError(
+				`Cannot convert PostgreSQL bigint output "n" value 9007199254740993n to number: outside Number.MAX_SAFE_INTEGER; use js:'bigint' or omit js.`,
+			),
+		);
+	});
+
 	it('converts js:bigint values and preserves nullish values', () => {
 		expect(convertBigintJsReadValue(null, 'bigint', ctx)).toBeNull();
 		expect(convertBigintJsReadValue(undefined, 'bigint', ctx)).toBeUndefined();

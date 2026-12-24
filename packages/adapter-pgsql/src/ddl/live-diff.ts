@@ -3,6 +3,7 @@ import { emitWarning } from '@dbsp/core';
 import {
 	assertDeclaredEnumMapIdentity,
 	defaultIndexName,
+	requireServerBoolean,
 } from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
@@ -57,6 +58,7 @@ import {
 	collectExpressionSurfaces,
 	compareSchemata,
 	ExpressionCanonicalizationUnavailableError,
+	misplacedExtensionDetails,
 	type PartialIndexNameOccupant,
 	partialIndexAdditionNames,
 	type SchemaChange,
@@ -365,10 +367,14 @@ export async function lookupIndexHistory(
 		[ledger],
 	);
 	if (
-		present.rows[0]?.present !== true ||
-		(model === undefined && present.rows[0]?.readable !== true)
+		!requireServerBoolean(present.rows[0]?.present, 'reading the index ledger')
 	)
 		return { managed, authored };
+	const readable = requireServerBoolean(
+		present.rows[0]?.readable,
+		'reading the index ledger',
+	);
+	if (model === undefined && !readable) return { managed, authored };
 	const history = await executor.query(
 		`WITH successful AS (
 		  SELECT claim.*
@@ -441,8 +447,10 @@ export async function lookupIndexHistory(
 		if (typeof row.index_name !== 'string') continue;
 		const key = pgIndexAddressKey(row.table_name, row.index_name);
 		managed.add(key);
-		if (row.authored === true) authored.add(key);
-		if (row.active_automatic === true) activeAutomatic.add(key);
+		if (requireServerBoolean(row.authored, 'reading the index ledger'))
+			authored.add(key);
+		if (requireServerBoolean(row.active_automatic, 'reading the index ledger'))
+			activeAutomatic.add(key);
 	}
 	for (const key of activeAutomatic) authored.delete(key);
 	return { managed, authored };
@@ -768,6 +776,32 @@ export async function comparePgDatabaseSchema(
 	desired: ModelIR,
 	options: ComparePgDatabaseSchemaOptions,
 ): Promise<SchemaDiff> {
+	let live: ModelIR | undefined;
+	try {
+		return await compareLiveSchema(adapter, desired, options, (model) => {
+			live = model;
+		});
+	} catch (error) {
+		// No diff carries the misplaced extensions now, so the error lists them:
+		// an expression that names the declared schema of one is a possible cause.
+		if (live !== undefined && error instanceof Error) {
+			const misplaced = misplacedExtensionDetails(desired, live);
+			if (misplaced.length > 0) {
+				error.message += `\nThis comparison also found extensions outside their declared schema. SQL that names the schema of an extension must name the one it is installed in.`;
+				for (const details of misplaced)
+					error.message += `\n${escapeDiagnosticText(details)}`;
+			}
+		}
+		throw error;
+	}
+}
+
+async function compareLiveSchema(
+	adapter: PgAdapter,
+	desired: ModelIR,
+	options: ComparePgDatabaseSchemaOptions,
+	onIntrospected: (model: ModelIR) => void,
+): Promise<SchemaDiff> {
 	if (typeof options?.schema !== 'string' || options.schema.length === 0)
 		throw new PgPhysicalModelInputError('schema');
 	const physicalDesired =
@@ -792,6 +826,7 @@ export async function comparePgDatabaseSchema(
 	const rawDatabaseModel = await adapter.introspect(
 		toIntrospectionOptions(options),
 	);
+	onIntrospected(rawDatabaseModel);
 	const observedIndexInventory = observedPgIndexes(rawDatabaseModel);
 	const observedLookupKeys = new Set<string>();
 	for (const fact of observedIndexInventory?.indexes.values() ?? []) {
@@ -1017,6 +1052,8 @@ export async function comparePgDatabaseSchema(
 			  WHERE ns.nspname = $1 AND index_relation.relname = ANY($2::text[])`,
 			[options.schema, [...new Set(partialAdditions.values())]],
 		);
+		for (const { blocksDropIndex } of indexes)
+			requireServerBoolean(blocksDropIndex, 'comparing partial indexes');
 		const changes = annotatePartialIndexNameConflicts(
 			diff.changes,
 			dbModelForCompare.tables,
