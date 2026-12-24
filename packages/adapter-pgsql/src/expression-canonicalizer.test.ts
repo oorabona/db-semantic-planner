@@ -226,7 +226,7 @@ describe('owned CHECK rendering', () => {
 function makeModel(
 	tables: readonly TableIR[],
 	enums?: readonly EnumIR[],
-	extensions?: readonly string[],
+	extensions?: ModelIR['extensions'],
 	sequences?: readonly SequenceIR[],
 ): ModelIR {
 	return new ModelIRImpl(
@@ -2517,7 +2517,7 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 				}),
 			],
 			undefined,
-			['pgcrypto'],
+			[{ name: 'pgcrypto', schema: 'public' }],
 		);
 		const database = makeModel([makeTable({ name: 'jobs' })]);
 		const onWarning = vi.fn();

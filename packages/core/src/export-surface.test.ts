@@ -77,6 +77,7 @@ const internalAdditions = [
 	'copyDefaultFilters',
 	'assertNoOperandReadType',
 	'requireServerBoolean',
+	'copyDeclaredExtensions',
 	'compileNqlRead',
 	'createBindingFinalPlan',
 	'getRelationalReadPlan',

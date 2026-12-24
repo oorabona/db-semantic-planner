@@ -129,7 +129,7 @@ function makeTable(overrides: Partial<TableIR> & { name: string }): TableIR {
 
 function makeModel(
 	tables: readonly TableIR[],
-	extensions?: readonly string[],
+	extensions?: ModelIR['extensions'],
 ): ModelIR {
 	return new ModelIRImpl(
 		new Map(tables.map((table) => [table.name, table])),
@@ -1321,7 +1321,7 @@ describe('comparePgDatabaseSchema', () => {
 					],
 				}),
 			],
-			['pgcrypto'],
+			[{ name: 'pgcrypto', schema: 'public' }],
 		);
 		const dbModel = makeModel([makeTable({ name: 'jobs' })]);
 		const missingExtensionFunction = Object.assign(
