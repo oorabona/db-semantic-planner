@@ -20,9 +20,11 @@ import { expressionColumnRef, expressionQualifiedColumnRef } from '../types.js';
 // Aggregate handlers for COUNT, SUM, AVG, MIN, MAX
 
 /**
- * Build an aggregate function call
+ * Build an aggregate function call: the one rendering of `count`, `sum`,
+ * `avg`, `min` and `max`, whether the builder's method or the expression
+ * helper of the same name asked for it.
  */
-function buildAggregate(
+export function buildAggregate(
 	funcName: string,
 	column: string | undefined,
 	distinct: boolean,

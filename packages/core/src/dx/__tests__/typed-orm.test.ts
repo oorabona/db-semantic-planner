@@ -16,6 +16,7 @@ import type {
 	WhereExpressionIntent,
 } from '../../intent-ast.js';
 import { normalizeSQL } from '../../sql-utils.js';
+import { avg, count, max, min, sum } from '../aggregates.js';
 import { caseWhen } from '../case-when-builder.js';
 import {
 	ref as expressionRef,
@@ -23,6 +24,7 @@ import {
 	literal,
 	op,
 	param,
+	star,
 } from '../expressions.js';
 import {
 	coalesce,
@@ -1292,6 +1294,47 @@ describe('row type of columns()', () => {
 			orders.columns([ordersTable.total.as('note')]),
 		);
 		expectTypeOf<Row<typeof reused>>().toEqualTypeOf<{ note: number }>();
+	});
+
+	it('types count() as bigint and the other aggregates unknown without js (#1920)', () => {
+		const query = orders
+			.columns([
+				'note',
+				count().as('n'),
+				count('note').filter(eq('id', 1)).as('notes'),
+				count(distinct('total')).as('totals').filter(eq('id', 1)),
+				count().as('asNumber', { js: 'number' }),
+				sum('total').as('s'),
+				sum(ordersTable.total).as('sNumber', { js: 'number' }),
+				avg(distinct('total')).as('a', { js: 'string' }),
+				min('total').as('lo'),
+				max(ordersTable.total).as('hi', { js: 'bigint' }),
+				count(),
+			])
+			.groupBy(['note']);
+		expect(query.dump().sql).toBe(
+			'SELECT orders.note, count(*) AS n, count(orders.note) FILTER (WHERE orders.id = $1) AS notes, count(DISTINCT orders.total) FILTER (WHERE orders.id = $2) AS totals, count(*) AS "asNumber", sum(orders.total) AS s, sum(orders.total) AS "sNumber", avg(DISTINCT orders.total) AS a, min(orders.total) AS lo, max(orders.total) AS hi, count(*) FROM orders GROUP BY orders.note',
+		);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			note: string | null;
+			n: bigint;
+			notes: bigint;
+			totals: bigint;
+			asNumber: number;
+			s: unknown;
+			sNumber: number | null;
+			a: string | null;
+			lo: unknown;
+			hi: bigint | null;
+		}>();
+		expect(() =>
+			// @ts-expect-error count(*) is written count()
+			count(star()),
+		).toThrow('Invalid count: count(*) is written count()');
+		expect(() =>
+			// @ts-expect-error min() and max() take no distinct()
+			min(distinct('total')),
+		).toThrow();
 	});
 
 	it('leaves a query without a row type unknown', () => {

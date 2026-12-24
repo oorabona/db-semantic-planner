@@ -107,13 +107,13 @@ scalar positions (`.asExpr()`, a comparison operand); `inSubquery` takes a field
 
 Both forms count employees per department, and they return different rows:
 
-- `fn('count', star())` is an aggregate over the query's own rows. With `.groupBy()`, the result has one row per
+- `count()` is an aggregate over the query's own rows. With `.groupBy()`, the result has one row per
   group instead of one row per employee.
 - `subquery('employees').count()` counts the rows of another source. The result keeps one row per department, and
   the count is one more column.
 
 ```typescript
-import { schema, createOrm, ref, subquery, outerRef, eq, fn, star } from '@dbsp/core';
+import { schema, count, createOrm, ref, subquery, outerRef, eq } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
 const db = schema({
@@ -124,7 +124,7 @@ const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
 
 // Aggregate: one row per departmentId found in employees
 orm.select('employees')
-  .columns(['departmentId', fn('count', star()).as('headcount')])
+  .columns(['departmentId', count().as('headcount')])
   .groupBy(['departmentId'])
   .dump();
 // SQL: SELECT employees."departmentId", count(*) AS headcount

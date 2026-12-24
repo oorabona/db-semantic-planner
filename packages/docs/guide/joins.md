@@ -390,7 +390,7 @@ previous one (the root for the first) on every key pair the model declares, so c
 nothing more:
 
 ```typescript
-import { createOrm, eq, exprRef, fn, ref, relationColumn, schema } from '@dbsp/core';
+import { count, createOrm, eq, ref, relationColumn, schema } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
 const __pathDb = schema({
@@ -402,7 +402,7 @@ const orm = createOrm({ schema: __pathDb, adapter: createPgCompileOnlyAdapter() 
 
 const byFile = orm.select('calls')
   .join('callee.file', { type: 'left' })
-  .columns([relationColumn('callee.file', 'path', 'file'), fn('count', exprRef('calls.id')).as('n')])
+  .columns([relationColumn('callee.file', 'path', 'file'), count('id').as('n')])
   .where(eq('callee_file.project_id', 7))
   .groupBy(['callee.file.path'])
   .dump();

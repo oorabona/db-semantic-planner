@@ -42,6 +42,13 @@ const rootAdditions = [
 	// The EXISTS filters over a structured subquery (#1730, #1140).
 	'existsSubquery',
 	'notExistsSubquery',
+	// count(), sum(), avg(), min() and max() as typed expressions (#1920).
+	'AggregateExpressionRef',
+	'avg',
+	'count',
+	'max',
+	'min',
+	'sum',
 ];
 // The leaf type of the expression constructors' public signatures (ADR 0011, #1045).
 const rootTypeAdditions = [
@@ -56,6 +63,8 @@ const rootTypeAdditions = [
 	'ExplainReadOptions',
 	// Declared multi-column UNIQUE constraints (#1763).
 	'SchemaUniqueConstraintOptions',
+	// The field an aggregate helper reads (#1920).
+	'AggregateField',
 ];
 const internalAdditions = [
 	// The mutation value rule's leaf and resolver (ADR 0011 delivery 4).

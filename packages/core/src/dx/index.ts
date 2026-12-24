@@ -3,6 +3,16 @@
  * Developer Experience enhancements - strict mode, disambiguation, type-safe queries.
  */
 
+// Aggregate expressions (#1920)
+export {
+	AggregateExpressionRef,
+	type AggregateField,
+	avg,
+	count,
+	max,
+	min,
+	sum,
+} from './aggregates.js';
 // BatchValues (FR-3)
 export {
 	type BatchValuesOptions,

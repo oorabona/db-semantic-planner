@@ -8,6 +8,7 @@
 import { assertNoOperandReadType, validateTypeName } from '@dbsp/core/internal';
 import type {
 	AggOrderByArg,
+	AggregateExpressionIntent,
 	ArrayExpressionIntent,
 	CastExpressionIntent,
 	CustomFnExpressionIntent,
@@ -56,6 +57,7 @@ import {
 	expressionUserQualifiedColumnRef,
 	expressionWholeRowRef,
 } from '../types.js';
+import { buildAggregate } from './aggregate.js';
 import { resolveCaseValue } from './case-value.js';
 import { numericLiteralNode } from './numeric-literal.js';
 
@@ -262,6 +264,33 @@ export function compileSelectedExpression(
 				...(orderByNodes ? { orderBy: orderByNodes } : {}),
 				...(filterNode ? { filter: filterNode } : {}),
 			});
+		}
+
+		case 'aggregate': {
+			// count(), sum(), avg(), min() and max() used as an operand of
+			// orderBy() or cast(): the same rendering as in the select list.
+			const i = intent as AggregateExpressionIntent;
+			if (i.filter && !ctx.compileCustomFnFilter) {
+				throw new Error(
+					`${escapeDiagnosticText(i.function)}().filter() (FILTER (WHERE ...)) is not supported in this compilation context.`,
+				);
+			}
+			const filterNode = i.filter
+				? ctx.compileCustomFnFilter?.(i.filter, ctx as CompilerContext, state)
+				: undefined;
+			if (i.filter && filterNode === undefined) {
+				throw new Error(
+					`${escapeDiagnosticText(i.function)}().filter(): the FILTER (WHERE ...) compiler produced no filter node; ` +
+						'the filter would be silently dropped.',
+				);
+			}
+			return buildAggregate(
+				i.function,
+				i.field,
+				i.distinct === true,
+				ctx,
+				filterNode,
+			);
 		}
 
 		case 'ref': {
