@@ -150,8 +150,8 @@ const TYPES = {
 	amounts: [
 		'numeric[]',
 		{ type: 'decimal', dbType: 'numeric[]' },
-		`'{1234567890.12345678901,NULL,NaN,-0.50}'`,
-		['1234567890.12345678901', null, 'NaN', '-0.50'],
+		`'{1234567890.12345678901,NULL,NaN,-Infinity,-0.50}'`,
+		['1234567890.12345678901', null, 'NaN', '-Infinity', '-0.50'],
 	],
 	amounts_grid: [
 		'numeric[]',
@@ -200,6 +200,13 @@ const id = { type: 'integer', primaryKey: true } as const;
 const declared = Object.fromEntries(
 	NAMES.map((name) => [name, TYPES[name][1]]),
 ) as unknown as Record<string, 'text'>;
+const arrays = {
+	ids: { type: 'bigint', dbType: 'int8[]' },
+	rates: { type: 'decimal', dbType: 'numeric[]' },
+} as const;
+const ARRAY_COLUMNS = `ids bigint[] DEFAULT '[0:0]={${WIDE}}',
+	rates numeric[] DEFAULT '{1234567890.12345678901,NULL}'`;
+const ARRAY_VALUES = { ids: [WIDE], rates: ['1234567890.12345678901', null] };
 const db = schema({
 	tops: { id, ...declared },
 	mids: {
@@ -216,12 +223,13 @@ const db = schema({
 		midId: ref('mids', { as: 'mid', inverse: 'leaves' }),
 		...declared,
 	},
-	shops: { id, opened: 'date' },
+	shops: { id, opened: 'date', ...arrays },
 	sales: {
 		id,
 		shopId: ref('shops', { as: 'shop', inverse: 'sales' }),
 		amount: 'bigint',
 		at: 'timestamp',
+		...arrays,
 	},
 });
 
@@ -264,10 +272,10 @@ beforeAll(async () => {
 			(1, 1, NULL, ${values}), (2, 2, 1, ${nulls}), (3, 2, 1, ${values}),
 			(4, 2, 3, ${values}), (5, 2, 3, ${nulls});
 		INSERT INTO ${SCOPE}.leaves VALUES (1, 1, ${values}), (2, 2, ${nulls});
-		CREATE TABLE ${SCOPE}.shops (id integer PRIMARY KEY, opened date);
+		CREATE TABLE ${SCOPE}.shops (id integer PRIMARY KEY, opened date, ${ARRAY_COLUMNS});
 		CREATE TABLE ${SCOPE}.sales (
 			id integer PRIMARY KEY, "shopId" integer REFERENCES ${SCOPE}.shops,
-			amount bigint, at timestamptz, extra date
+			amount bigint, at timestamptz, extra date, ${ARRAY_COLUMNS}
 		);
 		INSERT INTO ${SCOPE}.shops VALUES (1, '2026-01-02'), (2, NULL);
 		INSERT INTO ${SCOPE}.sales VALUES
@@ -290,10 +298,14 @@ const pools: readonly [string, pg.PoolConfig & { binary?: boolean }][] = [
 		'a pool that leaves JSON as text',
 		{
 			types: {
-				getTypeParser: ((oid: number, format: 'text') =>
-					oid === 114 || oid === 3802
+				getTypeParser: ((oid: number, format: 'text') => {
+					// dbsp reads int8[] and numeric[] without the pool.
+					if (oid === 1016 || oid === 1231)
+						throw new Error(`parser of type ${oid} requested`);
+					return oid === 114 || oid === 3802
 						? (value: string) => value
-						: pg.types.getTypeParser(oid, format)) as never,
+						: pg.types.getTypeParser(oid, format);
+				}) as never,
 			},
 		},
 	],
@@ -420,10 +432,22 @@ describe('included rows by entry point', () => {
 			shopId: 1,
 			amount: WIDE,
 			at: new Date('2026-01-02T03:04:05.000Z'),
+			...ARRAY_VALUES,
 		},
-		{ id: 2, shopId: 1, amount: 2n, at: new Date('2026-01-03T03:04:05.000Z') },
+		{
+			id: 2,
+			shopId: 1,
+			amount: 2n,
+			at: new Date('2026-01-03T03:04:05.000Z'),
+			...ARRAY_VALUES,
+		},
 	];
-	const shop = { id: 1, opened: new Date(2026, 0, 2), sales };
+	const shop = {
+		id: 1,
+		opened: new Date(2026, 0, 2),
+		...ARRAY_VALUES,
+		sales,
+	};
 	const read = async () =>
 		ormOn(await getTestPool())
 			.select('shops')
@@ -440,7 +464,7 @@ describe('included rows by entry point', () => {
 		expect((await query.cursorPaginate({ limit: 1 })).data).toEqual([shop]);
 		expect(
 			await ormOn(await getTestPool())
-				.nql`shops | where id = 1 | select id, opened, sales.*`.all(),
+				.nql`shops | where id = 1 | select id, opened, ids, rates, sales.*`.all(),
 		).toEqual([shop]);
 	});
 
@@ -449,22 +473,30 @@ describe('included rows by entry point', () => {
 		for await (const row of (await read()).stream({ chunkSize: 1 }))
 			rows.push(row);
 		expect(rows).toEqual([
-			{ id: 1, opened: new Date(2026, 0, 2), sales_json: sales },
+			{
+				id: 1,
+				opened: new Date(2026, 0, 2),
+				...ARRAY_VALUES,
+				sales_json: sales,
+			},
 			{
 				id: 2,
 				opened: null,
+				...ARRAY_VALUES,
 				sales_json: [
 					{
 						id: 3,
 						shopId: 2,
 						amount: 2n,
 						at: new Date('2026-01-04T03:04:05.000Z'),
+						...ARRAY_VALUES,
 					},
 					{
 						id: 4,
 						shopId: 2,
 						amount: 3n,
 						at: new Date('2026-01-05T03:04:05.000Z'),
+						...ARRAY_VALUES,
 					},
 				],
 			},
@@ -488,6 +520,7 @@ describe('included rows by entry point', () => {
 					shopId: 2,
 					amount: 3n,
 					at: new Date('2026-01-05T03:04:05.000Z'),
+					...ARRAY_VALUES,
 				},
 			],
 		]);
@@ -524,7 +557,9 @@ shops | where id = 1 | select id, sales.moved, sales.at`.all(),
 		expect(
 			await orm.nql`shops | bind shops
 sales | where id = 1 | select id, shop.*`.all(),
-		).toEqual([{ id: 1, shop: { id: 1, opened: new Date(2026, 0, 2) } }]);
+		).toEqual([
+			{ id: 1, shop: { id: 1, opened: new Date(2026, 0, 2), ...ARRAY_VALUES } },
+		]);
 	});
 });
 
