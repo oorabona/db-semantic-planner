@@ -86,7 +86,7 @@ export class ExpressionGroupError extends Error {
 		cause: unknown,
 	) {
 		super(
-			`PostgreSQL stopped the comparison of expressions (${phase}, ${expressions} expression(s) to read). ` +
+			`PostgreSQL stopped the comparison of expressions (${phase}, ${expressions} expression text(s) to read). ` +
 				`Reason: ${cause instanceof Error ? cause.message : String(cause)}`,
 			{ cause },
 		);

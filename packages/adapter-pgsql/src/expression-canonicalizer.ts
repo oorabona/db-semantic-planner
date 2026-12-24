@@ -1076,12 +1076,11 @@ function isExpressionGroupRefusal(error: unknown): boolean {
 		isScratchRelationSetupUnavailableError(error) &&
 		errorChain(error).every((item) => {
 			const code = pgErrorCode(item);
-			return (
-				code === undefined ||
-				code.startsWith('22') ||
-				code.startsWith('42') ||
-				isTempTableUnavailableErrorItem(item)
-			);
+			return code === undefined
+				? nestedErrors(item).length > 0 || isTempTableUnavailableErrorItem(item)
+				: code.startsWith('22') ||
+						code.startsWith('42') ||
+						isTempTableUnavailableErrorItem(item);
 		})
 	);
 }

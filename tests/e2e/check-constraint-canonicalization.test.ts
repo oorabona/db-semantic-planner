@@ -1819,16 +1819,29 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					error as Error & Record<string, unknown>;
 				const rejected = (
 					rest.rejectedPredicates as
-						| readonly { side: string; table: string; index: string }[]
+						| readonly {
+								side: string;
+								table: string;
+								index: string;
+								reason?: unknown;
+						  }[]
 						| undefined
-				)?.map((one) => [one.side, one.table, one.index]);
+				)?.map((one) => [
+					one.side,
+					one.table,
+					one.index,
+					(one.reason as Error | undefined)?.message,
+				]);
 				const causes: string[] = [];
+				const codes: unknown[] = [];
 				for (
 					let at = rest.cause ?? (error as Error).cause;
 					at instanceof Error;
 					at = at.cause
-				)
+				) {
 					causes.push(at.message);
+					codes.push((at as { code?: unknown }).code);
+				}
 				return {
 					warnings,
 					error: {
@@ -1839,6 +1852,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 						column,
 						rejected,
 						causes,
+						codes,
 					},
 				};
 			}
@@ -2019,14 +2033,19 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 									'CHECK constraint "orders_0_check" on table "orders_0"',
 								),
 							]);
-							return [result.sent.length, result.sentAlone.length] as const;
+							// How often the settings are put back depends on the database: some
+							// extensions come with event triggers.
+							const count = (sent: readonly string[]) =>
+								sent.filter((sql) => !sql.includes("set_config('TimeZone'"))
+									.length;
+							return [count(result.sent), count(result.sentAlone)] as const;
 						});
 					};
 					const [one, oneAlone] = await measure(1);
 					const [two, twoAlone] = await measure(2);
 					const [twelve, twelveAlone] = await measure(12);
-					// Exact numbers depend on the event triggers of the database.
-					expect(one - oneAlone).toBeLessThanOrEqual(8);
+					expect([oneAlone, twoAlone, twelveAlone]).toEqual([46, 94, 304]);
+					expect([one, two, twelve]).toEqual([51, 76, 116]);
 					expect(two).toBeLessThan(twoAlone);
 					expect(twelve).toBeLessThan(twelveAlone);
 					expect(twelve - two).toBeLessThanOrEqual(40);
@@ -2109,9 +2128,15 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					defaults: { amount: '1 + 1', status: "'a' || 'b'" },
 					predicates: { b_index: 'amount > 2', a_index: 'amount > 1' },
 				};
-				expect(
-					kinds(await bothWays(session, modelOf({ orders: reversed }))),
-				).toEqual([]);
+				const { tables } = modelOf({ orders: reversed });
+				const orders = tables.get('orders')!;
+				const otherOrder = new ModelIRImpl(
+					new Map([
+						['orders', { ...orders, columns: [...orders.columns].reverse() }],
+					]),
+					new Map(),
+				);
+				expect(kinds(await bothWays(session, otherOrder))).toEqual([]);
 				const exchanged = await bothWays(
 					session,
 					modelOf({ orders: input('amount > 4', 'amount > 3') }),
@@ -2247,6 +2272,18 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					table: 'items',
 					constraints: ['items_check'],
 				});
+				const check = await bothWays(
+					session,
+					inputs('1', 'missing_check(amount)'),
+					strict,
+				);
+				expect(check.error).toMatchObject({
+					name: 'CheckConstraintCanonicalizationError',
+					message:
+						'Could not canonicalize 1 CHECK constraint expression(s). Inspect the table and constraints fields for their identities.',
+					table: 'items',
+					constraints: ['items_check'],
+				});
 				const one = await bothWays(
 					session,
 					inputs('missing_default()', 'amount > 0'),
@@ -2290,9 +2327,24 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				expect(result.error).toMatchObject({
 					name: 'IndexPredicateCanonicalizationError',
 					rejected: [
-						['desired', 'items', 'items_index'],
-						['database', 'items', 'items_index'],
-						['database', 'orders', 'orders_index'],
+						[
+							'desired',
+							'items',
+							'items_index',
+							'PostgreSQL rejected expression while executing create_partial_index',
+						],
+						[
+							'database',
+							'items',
+							'items_index',
+							'PostgreSQL rejected expression while executing create_partial_index',
+						],
+						[
+							'database',
+							'orders',
+							'orders_index',
+							'PostgreSQL rejected expression while executing create_partial_index',
+						],
 					],
 				});
 			}));
@@ -2318,6 +2370,10 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				const result = await bothWays(session, withEnum, {
 					ignoreUnmanagedTables: true,
 				} as CompareOptions);
+				if (process.env[SENT_ALONE] !== '1')
+					expect(result.sent.find(holdsSeveralStatements)).toMatch(
+						/item_state = 'new'[\s\S]*missing_function\(amount\)/u,
+					);
 				expect(kinds(result)).toEqual([
 					'add_check_constraint',
 					'add_check_constraint',
@@ -2386,28 +2442,31 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				}),
 		);
 
-		it('reports a refused read of a live predicate', () =>
-			onSession(async (session) => {
-				const desired = modelOf({
-					orders: { predicates: { orders_index: 'amount > 0' } },
-					items: { predicates: { items_index: 'amount > 0' } },
-				});
-				await create(desired);
-				session.refuse(isGroupedRead, '42501');
-				session.refuse(
-					(sql, [relation]) =>
-						sql.startsWith('SELECT pg_catalog.pg_get_expr(ix.indpred') &&
-						String(relation).includes(SCHEMA),
-					'42704',
-				);
-				const result = await bothWays(session, desired, {
-					requireExpressionCanonicalization: true,
-				});
-				expect(result.error).toMatchObject({
-					name: 'error',
-					message: 'refused with 42704',
-				});
-			}));
+		it.each(['42501', '42704'])(
+			'reports a read of a live predicate refused with %s',
+			(code) =>
+				onSession(async (session) => {
+					const desired = modelOf({
+						orders: { predicates: { orders_index: 'amount > 0' } },
+						items: { predicates: { items_index: 'amount > 0' } },
+					});
+					await create(desired);
+					session.refuse(isGroupedRead, '42501');
+					session.refuse(
+						(sql, [relation]) =>
+							sql.startsWith('SELECT pg_catalog.pg_get_expr(ix.indpred') &&
+							String(relation).includes(SCHEMA),
+						code,
+					);
+					const result = await bothWays(session, desired, {
+						requireExpressionCanonicalization: true,
+					});
+					expect(result.error).toMatchObject({
+						name: 'error',
+						message: `refused with ${code}`,
+					});
+				}),
+		);
 
 		describe('when PostgreSQL stops the text', () => {
 			const desired = (list = authored) =>
@@ -2448,8 +2507,9 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 						session.refuse(text, code);
 						const result = await outcome(session.adapter, desired());
 						expect(result.error).toMatchObject({
-							message: `PostgreSQL stopped the comparison of expressions (${phase}, ${expressions} expression(s) to read). Reason: refused with ${code}`,
+							message: `PostgreSQL stopped the comparison of expressions (${phase}, ${expressions} expression text(s) to read). Reason: refused with ${code}`,
 							causes: [`refused with ${code}`],
+							codes: [code],
 						});
 						const after = sentAfter(session.sent, text);
 						expect(after.filter((sql) => !isCleanup(sql))).toEqual([]);
@@ -2479,7 +2539,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 						const result = await outcome(session.adapter, desired());
 						expect(result.error?.name).toBe('ExpressionGroupError');
 						expect(result.error?.message).toContain(
-							`(${phase}, ${expressions} expression(s) to read)`,
+							`(${phase}, ${expressions} expression text(s) to read)`,
 						);
 					}),
 			);
@@ -2500,6 +2560,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 							'PostgreSQL transaction cleanup failed: savepoint cleanup failed after the transaction body failed; the caller transaction may now be in an unknown state: current transaction is aborted, commands ignored until end of transaction block. The original failure is available as cause.',
 							'refused with 42601',
 						],
+						codes: [undefined, '42601'],
 					});
 					expect(
 						sentAfter(session.sent, holdsSeveralStatements).filter(
@@ -2653,6 +2714,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					CREATE TYPE old_mood AS ENUM ('old');
 					CREATE SEQUENCE kept_numbers INCREMENT 1;
 					CREATE SEQUENCE old_numbers;
+					CREATE FUNCTION is_open(integer) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT $1 > 0';
 					CREATE TABLE customers (id integer CONSTRAINT pk_customers PRIMARY KEY, other text NOT NULL, note integer NOT NULL);
 					CREATE TABLE orders (
 						id integer NOT NULL,
@@ -2661,11 +2723,10 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 						flag boolean NOT NULL DEFAULT ('a'::varchar IN ('a', 'b')),
 						removed integer,
 						CONSTRAINT orders_old_fkey FOREIGN KEY (removed) REFERENCES customers (id),
-						CONSTRAINT orders_live_check CHECK (status IN ('open', 'closed')),
+						CONSTRAINT orders_live_check CHECK (is_open(id)),
 						CONSTRAINT orders_changed_check CHECK (amount > 0)
 					);
 					ALTER TABLE orders ADD CONSTRAINT orders_loose_check CHECK (amount > 5) NOT VALID;
-					CREATE FUNCTION is_open(integer) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT $1 > 0';
 					CREATE INDEX orders_live_index ON orders (id) WHERE is_open(id);
 					CREATE INDEX orders_changed_index ON orders (id) WHERE amount > 0;
 					COMMENT ON TABLE customers IS 'before';
@@ -2743,7 +2804,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					'(amount > 0)',
 					`${SCHEMA}.is_open(id)`,
 					'CHECK ((amount > 0))',
-					"CHECK (((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[])))",
+					'CHECK (is_open(id))',
 				]);
 				expect(listed).toEqual([
 					"alter_enum_add_value : Add value 'glad' to enum \"mood\" after 'calm'",
@@ -2827,6 +2888,8 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					});
 					expect(strict.error).toMatchObject({
 						name: 'CheckConstraintCanonicalizationError',
+						message:
+							'Could not canonicalize 1 CHECK constraint expression(s). Inspect the table and constraints fields for their identities.',
 						table: 'orders',
 						constraints: ['orders_check'],
 					});
@@ -2851,7 +2914,9 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				session.client.query = (async (sql: string, ...rest: unknown[]) => {
 					const result = await query(sql, ...rest);
 					return Array.isArray(result) && holdsSeveralStatements(sql)
-						? [...result.slice(1), { ...result[0], command: 'COMMIT' }]
+						? result.map((one, at) =>
+								at === 1 ? { ...one, command: 'COMMIT' } : one,
+							)
 						: result;
 				}) as typeof session.client.query;
 				const { error } = await outcome(session.adapter, desired);
@@ -2912,7 +2977,10 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				modelOf({
 					orders: {
 						checks: { orders_check: check },
-						predicates: { orders_index: check },
+						predicates: {
+							orders_index: check,
+							orders_amount_index: 'amount > 0',
+						},
 					},
 					items: { checks: { items_check: check } },
 				});
@@ -2960,6 +3028,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				).toEqual([
 					['adopt_table', 'orders'],
 					['adopt_table', 'items'],
+					['adopt_index', 'orders_amount_index'],
 				]);
 				sent.length = 0;
 				await check();
@@ -2973,6 +3042,21 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				expect(sent.slice(planned).some(isScratch)).toBe(true);
 				expect(sent.slice(planned).some(holdsSeveralStatements)).toBe(false);
 				expect(sent.filter(holdsSeveralStatements)).toHaveLength(planning);
+
+				// An older ledger has no record of the index: a check says it is adopted.
+				const events = `"${SCHEMA}".dbsp_ledger_event`;
+				await pool.query(`
+					ALTER TABLE ${events} DISABLE TRIGGER dbsp_ledger_event_immutable;
+					DELETE FROM ${events}
+					 WHERE address_kind = 'index' AND address_name = 'orders_amount_index';
+					ALTER TABLE ${events} ENABLE TRIGGER dbsp_ledger_event_immutable`);
+				const missing = await check();
+				expect(await sentAlone(check)).toEqual(missing);
+				expect(
+					missing.kind === 'would-apply'
+						? missing.steps.map((step) => [step.kind, step.address?.name])
+						: missing,
+				).toEqual([['adopt_index', 'orders_amount_index']]);
 			} finally {
 				await own.end();
 			}

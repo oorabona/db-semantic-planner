@@ -602,7 +602,7 @@ async function compareDeclaredAdoptionSchema(
 			return Reflect.get(target, property, receiver);
 		},
 	});
-	const compared = await comparePgDatabaseSchema(
+	const compared = await comparePgDatabaseSchemaGrouped(
 		declarationScopedAdapter,
 		desired,
 		{
@@ -796,7 +796,15 @@ export async function comparePgDatabaseSchema(
 	adapter: PgAdapter,
 	desired: ModelIR,
 	options: ComparePgDatabaseSchemaOptions,
-	groupExpressions = true,
+): Promise<SchemaDiff> {
+	return comparePgDatabaseSchemaGrouped(adapter, desired, options, true);
+}
+
+async function comparePgDatabaseSchemaGrouped(
+	adapter: PgAdapter,
+	desired: ModelIR,
+	options: ComparePgDatabaseSchemaOptions,
+	groupExpressions: boolean,
 ): Promise<SchemaDiff> {
 	let live: ModelIR | undefined;
 	try {

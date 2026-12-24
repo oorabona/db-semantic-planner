@@ -2161,9 +2161,9 @@ function hasErrorCause(error: unknown, target: unknown): boolean {
 	while (pending.length > 0) {
 		const item = pending.pop();
 		if (item === target) return true;
-		if (!(item instanceof Error) || seen.has(item)) continue;
+		if (typeof item !== 'object' || item === null || seen.has(item)) continue;
 		seen.add(item);
-		pending.push(item.cause);
+		pending.push((item as { readonly cause?: unknown }).cause);
 		if (item instanceof AggregateError) pending.push(...item.errors);
 	}
 	return false;
