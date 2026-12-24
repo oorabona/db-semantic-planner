@@ -1695,7 +1695,7 @@ function buildColumnsForTable(
  *   3. FK columns (composite PK for junction tables — applies regardless of option)
  *   4. No primary key
  */
-function inferPrimaryKey(
+export function inferPrimaryKey(
 	primaryKey: string[],
 	foreignKeys: ForeignKeyIR[],
 	columns: ColumnIR[],

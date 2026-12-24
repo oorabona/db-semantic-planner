@@ -2121,23 +2121,34 @@ void dbSchema.tables.parents.child;
 	});
 
 	it.each([
-		['the declared PK', 'PRIMARY KEY', 'pk_child', 'primary key child'],
-		['the inferred PK', '', 'pk_child', 'primary key child'],
+		[
+			'the declared PK',
+			'id integer PRIMARY KEY',
+			'pk_child',
+			'primary key child',
+		],
+		['the PK inferred from id', 'id integer', 'pk_child', 'primary key child'],
+		[
+			'the PK inferred from a foreign key',
+			'badge integer',
+			'pk_child',
+			'primary key child',
+		],
 		[
 			'the declared UNIQUE',
-			'PRIMARY KEY',
+			'id integer PRIMARY KEY',
 			'child_code_key',
 			'column-UNIQUE child.code',
 		],
 	] as const)(
 		'leaves the output intact when an exported FK claims the address of %s',
-		async (_label, primaryKey, constraintName, otherClaim) => {
+		async (_label, firstColumn, constraintName, otherClaim) => {
 			const source = await emptySchema();
 			const pool = await getTestPool();
 			await pool.query(`
 			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
 			CREATE TABLE "${source}".child (
-				id integer ${primaryKey}, parent_id integer, code integer,
+				${firstColumn}, parent_id integer, code integer,
 				CONSTRAINT actual_code_unique UNIQUE (code),
 				CONSTRAINT ${constraintName} FOREIGN KEY (parent_id) REFERENCES "${source}".parent(id)
 			);
@@ -2180,6 +2191,21 @@ void dbSchema.tables.parents.child;
 			}
 		},
 	);
+
+	it('exports a table-level foreign key named like a primary key that is not inferred', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parent (area integer, code integer, PRIMARY KEY (area, code));
+			CREATE TABLE "${source}".child (
+				area integer, code integer,
+				CONSTRAINT pk_child FOREIGN KEY (area, code) REFERENCES "${source}".parent (area, code)
+			);
+		`);
+		const child = (await exportCatalog(source)).model.getTable('child');
+		expect(child?.primaryKey).toBeUndefined();
+		expect(child?.foreignKeys.map(({ name }) => name)).toEqual(['pk_child']);
+	});
 
 	it('validates UTF-8 byte length and refuses conflicting explicit and allocated FK addresses', async () => {
 		const target = await emptySchema();

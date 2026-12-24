@@ -897,7 +897,7 @@ describe('NQL Compiler - Bug Fixes', () => {
 		if (col.kind === 'arithmetic') {
 			expect(col.operator).toBe('-');
 			expect(col.left).toBe('price');
-			expect(col.right).toBe(1);
+			expect(col.right).toEqual({ kind: 'literal', value: 1 });
 		}
 	});
 
@@ -1132,7 +1132,7 @@ describe('NQL Compiler - Window lag/lead offset/default (E13d)', () => {
 		expect(expr).toBeDefined();
 		expect(expr.function).toBe('lead');
 		expect(expr.offset).toBe(1);
-		expect(expr.defaultValue).toBe(0);
+		expect(expr.defaultValue).toEqual({ kind: 'literal', value: 0 });
 	});
 
 	it('lag without offset produces no offset field', () => {
