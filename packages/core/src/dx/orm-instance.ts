@@ -240,19 +240,22 @@ function buildIndexAPI(
 			index: string | IndexInfo,
 			options?: DropIndexOptions,
 		): Promise<void> {
-			const a = requireAdapter();
-			if (options?.concurrently) {
-				assertOutsideTransaction(a, 'dropIndex', 'DROP INDEX CONCURRENTLY');
-			}
-			if (!a.dropIndex) {
+			if (!adapter?.dropIndex) {
 				throw new InvalidOperationError(
 					'indexes.drop',
 					'indexes.drop() requires an adapter that implements dropIndex().',
 				);
 			}
-			await a.dropIndex(
+			if (options?.concurrently) {
+				assertOutsideTransaction(
+					adapter,
+					'dropIndex',
+					'DROP INDEX CONCURRENTLY',
+				);
+			}
+			await adapter.dropIndex(
 				index,
-				resolveDDLSchemaName(schemaName, a),
+				resolveDDLSchemaName(schemaName, adapter),
 				sanitizeDropIndexOptions(options),
 				tableName,
 			);
@@ -1184,10 +1187,10 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			 * @param options - Optional DROP INDEX options
 			 */
 			async dropIndex(name: string, options?: DropIndexOptions): Promise<void> {
-				if (!adapter?.executeDDL) {
+				if (!adapter?.dropIndex) {
 					throw new InvalidOperationError(
 						'ddl.dropIndex',
-						'executeDDL() requires an adapter that supports DDL execution.',
+						'ddl.dropIndex() requires an adapter that implements dropIndex().',
 					);
 				}
 				// The table-scoped `.indexes.drop()` refuses this; so must the global
@@ -1204,12 +1207,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				// FIND-003: Validate index name and schema before building SQL
 				validateAdapterIdentifier(adapter, name, 'index');
 				const ddlSchemaName = resolveDDLSchemaName(schemaName, adapter);
-				if (!adapter.dropIndex) {
-					throw new InvalidOperationError(
-						'ddl.dropIndex',
-						'ddl.dropIndex() requires an adapter that implements dropIndex().',
-					);
-				}
 				await adapter.dropIndex(
 					name,
 					ddlSchemaName,

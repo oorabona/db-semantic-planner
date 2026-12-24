@@ -10234,7 +10234,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			this.explicitSchema(schema) ?? null,
 		];
 		let sql =
-			'SELECT indexname, indexdef FROM pg_indexes ' +
+			'SELECT indexname, indexdef FROM pg_catalog.pg_indexes ' +
 			`WHERE tablename = $1 AND schemaname = COALESCE($2, ${RESOLVE_TABLE_SCHEMA_SQL('$1')})`;
 		if (options?.namePattern) {
 			sql += ' AND indexname LIKE $3';
@@ -10255,22 +10255,33 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	}
 
 	/**
-	 * The physical names a caller's index name can designate: the index declared
-	 * under it, on `table` or else anywhere in the model, and the exact name.
+	 * What a caller's index name can designate: the index of that exact name, and
+	 * the one declared under it, on `table` or else anywhere in the model.
 	 */
 	private indexNameCandidates(
 		name: string,
 		schema: string | undefined,
 		table: string | undefined,
-	): { readonly declared?: string; readonly names: readonly string[] } {
+	): {
+		readonly exact: string;
+		readonly declared?: { readonly name: string; readonly table: string };
+	} {
 		const names = this.helperDeclaredNames(schema);
-		const declared =
-			table === undefined
-				? names?.uniqueIndex(name)
-				: names?.index(table, name);
-		return declared === undefined
-			? { names: [identifierText(catalogName(name))] }
-			: { declared, names: [...new Set([name, declared])] };
+		if (table === undefined) {
+			const declared = names?.uniqueIndex(name);
+			if (declared !== undefined) return { exact: name, declared };
+		} else {
+			const declared = names?.index(table, name);
+			if (declared !== undefined)
+				return {
+					exact: name,
+					declared: {
+						name: declared,
+						table: this.helperTableName(table, schema),
+					},
+				};
+		}
+		return { exact: identifierText(catalogName(name)) };
 	}
 
 	/**
@@ -10287,14 +10298,18 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		schema?: string,
 	): Promise<boolean> {
 		this.requireConnection('indexExists');
-		const { names } = this.indexNameCandidates(name, schema, table);
+		const { exact, declared } = this.indexNameCandidates(name, schema, table);
 		const physicalTable = this.helperTableName(table, schema);
 		const result = await this.executeQueryProtectingOpenTransaction<{
 			exists: boolean;
 		}>(
-			'SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = ANY ($1::text[]) AND tablename = $2 ' +
+			'SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_indexes WHERE indexname = ANY ($1::text[]) AND tablename = $2 ' +
 				`AND schemaname = COALESCE($3, ${RESOLVE_TABLE_SCHEMA_SQL('$2')})) AS exists`,
-			[names, physicalTable, this.explicitSchema(schema) ?? null],
+			[
+				[...new Set([exact, declared?.name ?? exact])],
+				physicalTable,
+				this.explicitSchema(schema) ?? null,
+			],
 		);
 		return result.rows[0]?.exists ?? false;
 	}
@@ -10310,37 +10325,43 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		table?: string,
 	): Promise<void> {
 		this.requireConnection('dropIndex');
-		const { declared, names } =
+		const { exact, declared } =
 			typeof target === 'string'
 				? this.indexNameCandidates(target, schemaName, table)
-				: { declared: undefined, names: [target.name] };
+				: { exact: target.name, declared: undefined };
 		const physicalTable =
 			table === undefined ? undefined : this.helperTableName(table, schemaName);
 		const { rows } = await this.executeQueryProtectingOpenTransaction<{
 			indexname: string;
 			tablename: string;
+			indexdef: string;
 		}>(
-			'SELECT indexname, tablename FROM pg_indexes ' +
-				'WHERE schemaname = $1 AND indexname = ANY ($2::text[]) ORDER BY indexname',
-			[schemaName, names],
+			'SELECT indexname, tablename, indexdef FROM pg_catalog.pg_indexes ' +
+				// pg_temp is the session's alias of a schema with another name.
+				"WHERE schemaname = CASE WHEN $1 = 'pg_temp' THEN (SELECT nspname FROM pg_catalog.pg_namespace WHERE oid = pg_catalog.pg_my_temp_schema()) ELSE $1 END " +
+				'AND indexname = ANY ($2::text[]) ORDER BY indexname',
+			[schemaName, [...new Set([exact, declared?.name ?? exact])]],
 		);
-		const matches = rows.filter(
-			(row) => physicalTable === undefined || row.tablename === physicalTable,
+		const matches = rows.filter((row) =>
+			physicalTable === undefined
+				? row.indexname === exact || row.tablename === declared?.table
+				: row.tablename === physicalTable,
 		);
 		const [match] = matches;
 		if (match === undefined) {
 			if (options?.ifExists) return;
-			const scope =
+			const other = declared !== undefined && declared.name !== exact;
+			const missing =
 				physicalTable === undefined
-					? `schema "${schemaName}"`
-					: `table "${schemaName}"."${physicalTable}"`;
+					? `schema "${schemaName}" has no index "${exact}"${other ? `, nor "${declared.name}" on table "${declared.table}"` : ''}.`
+					: `table "${schemaName}"."${physicalTable}" has no index "${exact}"${other ? ` or "${declared.name}"` : ''}.`;
 			const elsewhere = rows.map(
 				(row) =>
 					` Table "${schemaName}"."${row.tablename}" holds the index "${row.indexname}".`,
 			);
 			throw new InvalidOperationError(
 				'dropIndex',
-				`${scope} has no index ${names.map((name) => `"${name}"`).join(' or ')}.${elsewhere.join('')} Nothing was removed.`,
+				`${missing}${elsewhere.join('')} Nothing was removed.`,
 			);
 		}
 		if (matches.length > 1) {
@@ -10348,9 +10369,16 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				`"${name}" on table "${matches.find((row) => row.indexname === name)?.tablename}"`;
 			throw new InvalidOperationError(
 				'dropIndex',
-				`"${names[0]}" designates two indexes of schema "${schemaName}": ${on(names[0])}, which has that exact name, and ${on(declared)}, which the schema declares under it. Nothing was removed. Pass the entry that indexes.list() returns to indexes.drop().`,
+				`"${exact}" designates two indexes of schema "${schemaName}": ${on(exact)}, which has that exact name, and ${on(declared?.name)}, which the schema declares under it. Nothing was removed. Pass the entry that indexes.list() returns to indexes.drop().`,
 			);
 		}
+		// The definition names the table and its schema, so an entry of another
+		// scope, or of an index replaced since, does not designate this one.
+		if (typeof target !== 'string' && target.definition !== match.indexdef)
+			throw new InvalidOperationError(
+				'dropIndex',
+				`the index "${exact}" of table "${schemaName}"."${match.tablename}" is not the listed one: it is ${match.indexdef}, and the entry is ${target.definition}. Nothing was removed. List the indexes of this table again.`,
+			);
 		await this.executeDDL(
 			generateDropIndexSQL(match.indexname, schemaName, options),
 		);

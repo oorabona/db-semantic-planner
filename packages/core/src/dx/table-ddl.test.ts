@@ -592,6 +592,11 @@ describe('orm.tables.X.indexes.drop()', () => {
 	it('refuses an adapter without dropIndex()', async () => {
 		const { adapter, executeDDL } = makeDDLAdapter();
 		Reflect.deleteProperty(adapter, 'dropIndex');
+		Reflect.deleteProperty(adapter, 'inTransaction');
+		await expect(
+			getIndexes(adapter).drop('idx_users_email', { concurrently: true }),
+		).rejects.toThrow('that implements dropIndex()');
+		Reflect.deleteProperty(adapter, 'executeDDL');
 		await expect(getIndexes(adapter).drop('idx_users_email')).rejects.toThrow(
 			'indexes.drop() requires an adapter that implements dropIndex()',
 		);
@@ -771,7 +776,7 @@ describe('orm.ddl.dropIndex()', () => {
 		expect(executeDDL).not.toHaveBeenCalled();
 	});
 
-	it('throws when adapter has no executeDDL', async () => {
+	it('names dropIndex() when there is no adapter', async () => {
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
 			false,
@@ -780,7 +785,7 @@ describe('orm.ddl.dropIndex()', () => {
 			undefined,
 		);
 		await expect(orm.ddl.dropIndex('idx_foo')).rejects.toThrow(
-			'executeDDL() requires an adapter',
+			'ddl.dropIndex() requires an adapter that implements dropIndex()',
 		);
 	});
 

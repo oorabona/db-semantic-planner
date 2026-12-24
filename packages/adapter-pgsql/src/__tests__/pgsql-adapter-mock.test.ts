@@ -6413,7 +6413,7 @@ describe('PgAdapter.listIndexes — schema fallback', () => {
 		});
 		const query = vi.fn(async (input: MockQueryInput) => {
 			const sql = queryText(input);
-			if (sql.includes('FROM pg_indexes')) throw pgError;
+			if (sql.includes('FROM pg_catalog.pg_indexes')) throw pgError;
 			return { rows: [], rowCount: 0 } satisfies MockQueryResult;
 		});
 		const client = { query, release: vi.fn() } as unknown as PoolClient;
@@ -6430,7 +6430,7 @@ describe('PgAdapter.listIndexes — schema fallback', () => {
 		).toBeUndefined();
 		expect(queryCalls(query)).toEqual([
 			expect.stringMatching(/^SAVEPOINT dbsp_savepoint_/),
-			expect.stringContaining('FROM pg_indexes'),
+			expect.stringContaining('FROM pg_catalog.pg_indexes'),
 			expect.stringMatching(/^ROLLBACK TO SAVEPOINT dbsp_savepoint_/),
 			expect.stringMatching(/^RELEASE SAVEPOINT dbsp_savepoint_/),
 		]);

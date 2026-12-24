@@ -419,8 +419,8 @@ describe('adapter identifier admission for mutation targets', () => {
 // ---------------------------------------------------------------------------
 
 describe('createOrmInstance — ddl.dropIndex branches', () => {
-	it('should throw InvalidOperationError when ddl.dropIndex is called with adapter that has no executeDDL', async () => {
-		// ormWithMock uses createMockAdapter which has no executeDDL
+	it('should throw InvalidOperationError when ddl.dropIndex is called with adapter that has no dropIndex', async () => {
+		// ormWithMock uses createMockAdapter which has no dropIndex
 		await expect(() => ormWithMock.ddl.dropIndex('my_idx')).rejects.toThrow(
 			InvalidOperationError,
 		);

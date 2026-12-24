@@ -26,10 +26,16 @@ that exact name, or the index that your schema declares under it:
 
 - when only one of the two exists, `drop()` removes it;
 - when both exist and differ, `drop()` refuses, names both and removes nothing.
-  Pass the entry that `indexes.list()` returns: it designates that exact index;
+  Pass the entry that `indexes.list()` returns: it designates that exact index.
+  An entry of another table or schema is refused, and so is the entry of an index
+  replaced since by one with another definition;
 - when neither exists, `drop()` throws, or does nothing with `ifExists: true`.
-  `indexes.drop()` never removes an index of another table: the error names the
+  `indexes.drop()` never picks an index of another table: the error names the
   table that holds it.
+
+PostgreSQL removes the indexes attached to an index of a partitioned table with
+it, on every partition. `orm.ddl.dropIndex()` accepts plain identifiers only; use
+`indexes.drop()` for an index whose database name has spaces or quotes.
 
 ## API
 
