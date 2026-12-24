@@ -2120,6 +2120,21 @@ function resolvePgAdvisoryLockKey(
 	);
 }
 
+/** Whether `target` is already among the causes of `error`. */
+function hasErrorCause(error: unknown, target: unknown): boolean {
+	const seen = new Set<unknown>();
+	const pending: unknown[] = [error];
+	while (pending.length > 0) {
+		const item = pending.pop();
+		if (item === target) return true;
+		if (!(item instanceof Error) || seen.has(item)) continue;
+		seen.add(item);
+		pending.push(item.cause);
+		if (item instanceof AggregateError) pending.push(...item.errors);
+	}
+	return false;
+}
+
 function isRawSqlTransactionControlError(error: unknown): boolean {
 	return (
 		typeof error === 'object' &&
@@ -9146,7 +9161,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const poison = scopeState?.poisoned;
 		if (poison === undefined || poison.error === error) return error;
 		if (poison.origin === 'cleanup') {
-			if (error instanceof Error && !Object.hasOwn(error, 'cause')) {
+			if (
+				error instanceof Error &&
+				!Object.hasOwn(error, 'cause') &&
+				!hasErrorCause(poison.error, error)
+			) {
 				Object.defineProperty(error, 'cause', {
 					value: poison.error,
 					configurable: true,
@@ -9157,10 +9176,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		if (!isRawSqlTransactionControlError(poison.error)) {
 			return error;
 		}
-		Object.defineProperty(poison.error, 'cause', {
-			value: error,
-			configurable: true,
-		});
+		// The caller may have wrapped this very error: a loop would never end.
+		if (!hasErrorCause(error, poison.error))
+			Object.defineProperty(poison.error, 'cause', {
+				value: error,
+				configurable: true,
+			});
 		return poison.error;
 	}
 

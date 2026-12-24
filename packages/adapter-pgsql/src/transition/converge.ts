@@ -1011,7 +1011,7 @@ async function compareConvergeMaskedSchema(input: {
 	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
 	readonly catalogRead?: PgAdoptionCatalogRead;
-	/** Set while planning only: once a step has started, nothing is grouped. */
+	/** Set for the plan of the whole model only: nothing else is grouped. */
 	readonly planning?: true;
 }) {
 	const compare =
@@ -3009,7 +3009,6 @@ export async function convergePgPhysical(
 					? await compareConvergeMaskedSchema({
 							executor: client,
 							catalogRead: plannedCatalogRead,
-							planning: true,
 							physical,
 							model: modelForDeclaredAdoption(table),
 							externalIndexes,

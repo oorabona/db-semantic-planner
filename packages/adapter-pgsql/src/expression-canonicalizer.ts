@@ -230,17 +230,20 @@ type RawScratchScope = {
 function bindCanonicalizationScope(
 	adapter: RawScratchScope,
 	runScratchDdl: PgScratchDdlRunner,
+	strings: { pinned?: 'on' } = {},
 ): PgsqlCanonicalizationScope {
 	const scope: PgsqlCanonicalizationScope = {
 		executeRaw: (sql, parameters) => adapter.executeRaw(sql, parameters),
-		executeScratchDdl: (sql) => runScratchDdl(rawExecutor(adapter), sql),
+		executeScratchDdl: (sql) =>
+			runScratchDdl(rawExecutor(adapter), sql, strings.pinned),
 		transaction: <T>(fn: (scope: PgsqlCanonicalizationScope) => Promise<T>) =>
 			adapter.transaction((tx) =>
-				fn(bindCanonicalizationScope(tx, runScratchDdl)),
+				fn(bindCanonicalizationScope(tx, runScratchDdl, strings)),
 			),
 		readRendered: ({ sql, parameters }) => adapter.executeRaw(sql, parameters),
 		pinSettings: async () => {
 			await adapter.executeRaw("SET LOCAL standard_conforming_strings TO 'on'");
+			strings.pinned = 'on';
 		},
 		underCatalogPath: <T>(
 			fn: (scope: PgsqlCanonicalizationScope) => Promise<T>,
@@ -1067,9 +1070,19 @@ function groupBy<T>(
 
 /** Whether the steps, sent one by one, can still tell what PostgreSQL refused. */
 function isExpressionGroupRefusal(error: unknown): boolean {
+	if (hasOnlyExpressionSqlStateErrors(error)) return true;
+	// A failure of another class beside the refusal, such as a cancellation, stays one.
 	return (
-		hasOnlyExpressionSqlStateErrors(error) ||
-		isScratchRelationSetupUnavailableError(error)
+		isScratchRelationSetupUnavailableError(error) &&
+		errorChain(error).every((item) => {
+			const code = pgErrorCode(item);
+			return (
+				code === undefined ||
+				code.startsWith('22') ||
+				code.startsWith('42') ||
+				isTempTableUnavailableErrorItem(item)
+			);
+		})
 	);
 }
 
@@ -1759,15 +1772,27 @@ export async function renderedChecksAgree(
 	right: RenderedExpression,
 ): Promise<boolean> {
 	if (left.text === right.text) return true;
-	const leftClause = CHECK_CLAUSE.exec(left.text);
-	const rightClause = CHECK_CLAUSE.exec(right.text);
-	if (leftClause === null || rightClause === null) return false;
-	if (leftClause[2] !== rightClause[2]) return false;
+	const conditions = checkConditions(left.text, right.text);
+	if (conditions === undefined) return false;
 	return renderedExpressionsAgree(
 		adapter,
-		{ ...left, text: leftClause[1]! },
-		{ ...right, text: rightClause[1]! },
+		{ ...left, text: conditions[0] },
+		{ ...right, text: conditions[1] },
 	);
+}
+
+/** The conditions of two CHECK clauses; undefined when their options differ. */
+function checkConditions(
+	left: string,
+	right: string,
+): readonly [string, string] | undefined {
+	const leftClause = CHECK_CLAUSE.exec(left);
+	const rightClause = CHECK_CLAUSE.exec(right);
+	return leftClause === null ||
+		rightClause === null ||
+		leftClause[2] !== rightClause[2]
+		? undefined
+		: [leftClause[1]!, rightClause[1]!];
 }
 
 const CHECK_CLAUSE = /^CHECK (\(.*\))( NO INHERIT)?$/su;
@@ -2672,7 +2697,9 @@ async function canonicalizeTableChecks(
 		);
 		return live === undefined ||
 			!isEngineCanonicalCheck(live) ||
-			live.expression === canonicalChecks[i]!.expression
+			live.expression === canonicalChecks[i]!.expression ||
+			checkConditions(canonicalChecks[i]!.expression, live.expression) ===
+				undefined
 			? []
 			: [{ i, live: live.expression }];
 	});

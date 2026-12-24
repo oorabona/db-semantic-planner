@@ -43,11 +43,17 @@ export async function readPgGeneratedDdlSettings(
 export async function applyPgGeneratedDdlSettings(
 	executor: TransitionJournalQueryable,
 	settings: PgGeneratedDdlSettings,
+	conformingStrings?: 'on' | 'off',
 ): Promise<void> {
-	await executor.query(
-		"SELECT pg_catalog.set_config('TimeZone', $1, true), pg_catalog.set_config('DateStyle', $2, true), pg_catalog.set_config('IntervalStyle', $3, true), pg_catalog.set_config('search_path', $4, true)",
-		GENERATED_DDL_SETTINGS.map((name) => settings[name]),
-	);
+	const sql =
+		"SELECT pg_catalog.set_config('TimeZone', $1, true), pg_catalog.set_config('DateStyle', $2, true), pg_catalog.set_config('IntervalStyle', $3, true), pg_catalog.set_config('search_path', $4, true)";
+	const values = GENERATED_DDL_SETTINGS.map((name) => settings[name]);
+	if (conformingStrings === undefined) await executor.query(sql, values);
+	else
+		await executor.query(
+			`${sql}, pg_catalog.set_config('standard_conforming_strings', $5, true)`,
+			[...values, conformingStrings],
+		);
 }
 
 /** What one transaction finds before its first scratch statement. */
@@ -60,9 +66,17 @@ export interface PgScratchFacts {
 	readonly settings: PgGeneratedDdlSettings | undefined;
 }
 
-/** Run one scratch statement; under an event trigger, put the DDL settings back after it. */
+/**
+ * Run one scratch statement. Under an event trigger, put back after it the DDL
+ * settings and `standard_conforming_strings`, which decides how PostgreSQL
+ * writes a backslash: to `on` when the caller has set it so, else as found.
+ */
 export interface PgScratchDdlRunner {
-	(executor: TransitionJournalQueryable, sql: string): Promise<void>;
+	(
+		executor: TransitionJournalQueryable,
+		sql: string,
+		conformingStrings?: 'on',
+	): Promise<void>;
 	/** Read, once, what the transaction finds. */
 	facts(executor: TransitionJournalQueryable): Promise<PgScratchFacts>;
 }
@@ -80,11 +94,19 @@ export function pgScratchDdlRunner(): PgScratchDdlRunner {
 		return found;
 	};
 	return Object.assign(
-		async (executor: TransitionJournalQueryable, sql: string) => {
-			const { settings } = await facts(executor);
+		async (
+			executor: TransitionJournalQueryable,
+			sql: string,
+			conformingStrings?: 'on',
+		) => {
+			const { settings, standardConformingStrings } = await facts(executor);
 			await executor.query(sql);
 			if (settings !== undefined)
-				await applyPgGeneratedDdlSettings(executor, settings);
+				await applyPgGeneratedDdlSettings(
+					executor,
+					settings,
+					conformingStrings ?? (standardConformingStrings ? 'on' : 'off'),
+				);
 		},
 		{ facts },
 	);

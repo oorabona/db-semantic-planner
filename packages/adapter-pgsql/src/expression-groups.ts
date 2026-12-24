@@ -99,7 +99,7 @@ export class ExpressionGroupError extends Error {
  * That happens when an authored default leaves a quote open and a later one
  * closes it: PostgreSQL accepts the text, but the statements between are lost.
  */
-const GROUPED_READ = `SELECT wanted.position::integer AS position, rendered.text
+const GROUPED_READ = `SELECT wanted.position::pg_catalog.text AS position, rendered.text
    FROM ROWS FROM (
           pg_catalog.unnest($1::pg_catalog.text[]),
           pg_catalog.unnest($2::pg_catalog.text[]),
@@ -215,7 +215,10 @@ export class ExpressionGroups {
 				if (byTable.size === 1 || !(await this.sendText(own, phase)))
 					refused.add(table);
 		// The steps of a refused table ask PostgreSQL for all their texts anyway.
-		await this.read(requests.filter(({ table }) => !refused.has(table)));
+		await this.read(
+			requests.filter(({ table }) => !refused.has(table)),
+			first ? 'reading' : phase,
+		);
 	}
 
 	/** Send the scratch statements in one text; false when PostgreSQL refuses it. */
@@ -270,11 +273,14 @@ export class ExpressionGroups {
 		return lines.join(';\n');
 	}
 
-	private async read(requests: readonly GroupRequest[]): Promise<void> {
+	private async read(
+		requests: readonly GroupRequest[],
+		phase: ExpressionGroupError['phase'],
+	): Promise<void> {
 		if (requests.length === 0) return;
 		const texts = requests.flatMap(({ read }) => read.texts);
-		let rows: readonly { position: number; text: string | null }[] = [];
-		const accepted = await this.attempt('reading', requests, async () => {
+		let rows: readonly { position: string; text: string | null }[] = [];
+		const accepted = await this.attempt(phase, requests, async () => {
 			rows = await this.host.underCatalogPath((tx) =>
 				tx.executeRaw(GROUPED_READ, [
 					texts.map(({ kind }) => kind),
@@ -285,7 +291,6 @@ export class ExpressionGroups {
 		});
 		if (!accepted) return;
 		const found = new Map<number, string | undefined>();
-		// The application may have its own parser for integers.
 		for (const { position, text } of rows)
 			found.set(
 				Number(position),

@@ -388,6 +388,29 @@ describe('@dbsp/adapter-pgsql public API', () => {
 		).rejects.toBeInstanceOf(PgRawSqlTransactionControlError);
 	});
 
+	it('keeps a finite list of causes when the caller wraps the refusal', async () => {
+		const client = makeClient(async (sql: string) => ({
+			rows: [],
+			rowCount: 0,
+			command: sql === 'SAVEPOINT s' ? 'SAVEPOINT' : 'SELECT',
+		}));
+		const adapter = new PgAdapter(makePool({ rows: [] }, client));
+
+		const error = await adapter
+			.transaction(async (tx) => {
+				try {
+					await (tx as unknown as PgAdapter).executeRaw('SAVEPOINT s');
+				} catch (cause) {
+					throw new Error('the step failed', { cause });
+				}
+			})
+			.catch((caught: unknown) => caught);
+
+		expect(error).toBeInstanceOf(PgRawSqlTransactionControlError);
+		const { cause } = error as Error;
+		expect(cause).toMatchObject({ command: 'SAVEPOINT' });
+	});
+
 	it('throws the aborted-commit error the entry point publishes', async () => {
 		const client = makeClient(async (sql: string) =>
 			sql === 'COMMIT'

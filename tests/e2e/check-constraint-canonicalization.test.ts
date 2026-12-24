@@ -19,7 +19,7 @@ import {
 	generateDDL,
 	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql/internal';
-import { ModelIRImpl, schema } from '@dbsp/core';
+import { ModelIRImpl, resetLogger, schema, setLogger } from '@dbsp/core';
 import type { ColumnIR, ModelIR, TableIR } from '@dbsp/types';
 import pg from 'pg';
 import {
@@ -1873,6 +1873,14 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			};
 		}
 
+		/** Every expression was sent in these texts, and none of them alone. */
+		function expectTexts(sent: readonly string[], texts: number) {
+			if (process.env[SENT_ALONE] === '1') return;
+			expect(sent.filter(isScratch).map(holdsSeveralStatements)).toEqual(
+				Array.from({ length: texts }, () => true),
+			);
+		}
+
 		const kinds = (result: {
 			readonly changes?: readonly { kind: string }[];
 		}) => result.changes?.map(({ kind }) => kind).sort();
@@ -2041,10 +2049,14 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				const same = await bothWays(session, inputs(text, text));
 				expect(same).toMatchObject({ changes: [], warnings: [] });
 				const changed = await bothWays(session, inputs(text, "status <> 'y'"));
+				const check = (value: string) => ({
+					check: { expression: `CHECK ((status <> '${value}'::text))` },
+				});
 				expect(changed.changes).toMatchObject([
-					{ kind: 'drop_check_constraint', table: 'items' },
-					{ kind: 'add_check_constraint', table: 'items' },
+					{ kind: 'drop_check_constraint', table: 'items', meta: check('x') },
+					{ kind: 'add_check_constraint', table: 'items', meta: check('y') },
 				]);
+				expectTexts(same.sent, 1);
 			}));
 
 		it('reads a live CHECK again at the next comparison', () =>
@@ -2079,10 +2091,9 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					items: { checks: { items_check: 'amount > 0' } },
 				});
 				await create(desired);
-				expect(await bothWays(session, desired)).toMatchObject({
-					changes: [],
-					warnings: [],
-				});
+				const result = await bothWays(session, desired);
+				expect(result).toMatchObject({ changes: [], warnings: [] });
+				expectTexts(result.sent, 1);
 			}));
 
 		it('matches expressions by name, not by order', () =>
@@ -2117,15 +2128,24 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 
 		it('pairs two indexes whose predicates were exchanged', () =>
 			onSession(async (session) => {
-				const input = (first: string, second: string) =>
+				const input = (first: string, second: string, option: string) =>
 					modelOf({
 						orders: { predicates: { a_index: first, b_index: second } },
-						items: { predicates: { items_index: 'amount > 0' } },
+						items: {
+							predicates: { items_index: 'amount > 0' },
+							checks: { items_check: `CHECK (amount > 0)${option}` },
+						},
 					});
-				await create(input('amount > 1', 'amount > 2'));
+				await create(input('amount > 1', 'amount > 2', ' NO INHERIT'));
 				const result = await bothWays(
 					session,
-					input('amount > 2', 'amount > 1'),
+					input('amount > 2', 'amount > 1', ''),
+				);
+				expect(result.changes?.map(({ kind, table }) => [kind, table])).toEqual(
+					[
+						['drop_check_constraint', 'items'],
+						['add_check_constraint', 'items'],
+					],
 				);
 				expect(
 					result.matches?.indexes.map(({ declared, live }) => [
@@ -2137,8 +2157,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					['b_index', 'a_index'],
 					['items_index', 'items_index'],
 				]);
-				if (process.env[SENT_ALONE] !== '1')
-					expect(result.sent.filter(isScratch)).toHaveLength(2);
+				expectTexts(result.sent, 2);
 			}));
 
 		it('reports only the text that no second reading makes equal', () =>
@@ -2151,6 +2170,12 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 						items: { checks: { items_check: once } },
 					}),
 				);
+				const refused: string[] = [];
+				session.refuse((sql) => {
+					const reads = /CREATE TEMP VIEW[^;]*amount > 2/u.test(sql);
+					if (reads) refused.push(sql);
+					return reads;
+				}, '42601');
 				const result = await bothWays(
 					session,
 					modelOf({
@@ -2164,27 +2189,32 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					'drop_check_constraint: Drop CHECK constraint "b_check" (expression changed)',
 					'add_check_constraint: Add CHECK constraint "b_check" CHECK ((amount > 2))',
 				]);
+				expect(refused.some((sql) => !holdsSeveralStatements(sql))).toBe(true);
 			}));
 
 		it('names the refused CHECK and leaves the transaction of the caller usable', () =>
 			onSession(async (session) => {
-				const inputs = (check: string) =>
+				const inputs = (check: string, last: string) =>
 					modelOf({
 						orders: { checks: { orders_check: once } },
 						items: { checks: { items_check: check } },
-						parts: { checks: { parts_check: 'amount > 0' } },
+						parts: { checks: { parts_check: last } },
 					});
-				await create(inputs('amount > 0'));
+				await create(inputs('amount > 0', 'amount > 0'));
 				const { client } = session;
 				await client.query(`SET search_path = ${SCHEMA}, public`);
 				await client.query('BEGIN');
 				await client.query('CREATE TEMP TABLE kept (id integer)');
-				const desired = inputs('missing_function(amount) > 0');
+				const desired = inputs('missing_function(amount) > 0', 'amount > 1');
 				const result = await bothWays(session, desired);
-				expect(kinds(result)).toEqual([
-					'add_check_constraint',
-					'drop_check_constraint',
-				]);
+				expect(result.changes?.map(({ kind, table }) => [kind, table])).toEqual(
+					[
+						['drop_check_constraint', 'items'],
+						['add_check_constraint', 'items'],
+						['drop_check_constraint', 'parts'],
+						['add_check_constraint', 'parts'],
+					],
+				);
 				expect(result.warnings).toEqual([
 					'Could not canonicalize CHECK constraint "items_check" on table "items" with PostgreSQL; falling back to best-effort raw string comparison. Reason: function missing_function(integer) does not exist',
 				]);
@@ -2344,6 +2374,11 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 						}),
 					);
 					expect(result.sent.some(isGroupedRead)).toBe(true);
+					const alone = (sql: string) =>
+						!isGroupedRead(sql) && /pg_get_(constraintdef|viewdef)/u.test(sql);
+					expect(result.sent.filter(alone)).toEqual(
+						result.sentAlone.filter(alone),
+					);
 					expect(kinds(result)).toEqual([
 						'add_check_constraint',
 						'drop_check_constraint',
@@ -2358,42 +2393,95 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					items: { predicates: { items_index: 'amount > 0' } },
 				});
 				await create(desired);
+				session.refuse(isGroupedRead, '42501');
 				session.refuse(
 					(sql, [relation]) =>
-						isGroupedRead(sql) ||
-						(sql.startsWith('SELECT pg_catalog.pg_get_expr(ix.indpred') &&
-							String(relation).includes(SCHEMA)),
-					'42501',
+						sql.startsWith('SELECT pg_catalog.pg_get_expr(ix.indpred') &&
+						String(relation).includes(SCHEMA),
+					'42704',
 				);
 				const result = await bothWays(session, desired, {
 					requireExpressionCanonicalization: true,
 				});
 				expect(result.error).toMatchObject({
 					name: 'error',
-					message: 'refused with 42501',
+					message: 'refused with 42704',
 				});
 			}));
 
 		describe('when PostgreSQL stops the text', () => {
-			const desired = () =>
+			const desired = (list = authored) =>
 				modelOf({
-					orders: { checks: { a_check: 'amount > 0', b_check: 'amount > 1' } },
+					orders: { checks: { a_check: list, b_check: 'amount > 1' } },
 					items: { checks: { items_check: 'amount > 0' } },
 				});
+			/** What the connection sends once PostgreSQL refused this text. */
+			const sentAfter = (
+				sent: readonly string[],
+				refused: (sql: string) => boolean,
+			) => sent.slice(sent.findIndex(refused) + 1);
+			const isCleanup = (sql: string) =>
+				/^(ROLLBACK|RELEASE SAVEPOINT)/u.test(sql);
+			const createsViews = (sql: string) => sql.includes('CREATE TEMP VIEW');
 
 			itGrouped.each([
-				['a lock timeout', '55P03'],
-				['a cancellation', '57014'],
-			])('reports %s and sends nothing more', (_name, code) =>
-				onSession(async (session) => {
-					await create(desired());
-					session.refuse(holdsSeveralStatements, code);
-					const result = await outcome(session.adapter, desired());
-					expect(result.error?.message).toBe(
-						`PostgreSQL stopped the comparison of expressions (declared texts, 3 expression(s) to read). Reason: refused with ${code}`,
-					);
-					expect(session.sent.filter(isScratch)).toHaveLength(1);
-				}),
+				[
+					'a lock timeout',
+					'55P03',
+					'declared texts',
+					3,
+					holdsSeveralStatements,
+				],
+				[
+					'a cancellation',
+					'57014',
+					'declared texts',
+					3,
+					holdsSeveralStatements,
+				],
+				['a cancellation', '57014', 'reading back', 2, createsViews],
+			] as const)(
+				'reports %s (%s) while %s and sends nothing more',
+				(_name, code, phase, expressions, text) =>
+					onSession(async (session) => {
+						await create(desired(once));
+						session.refuse(text, code);
+						const result = await outcome(session.adapter, desired());
+						expect(result.error).toMatchObject({
+							message: `PostgreSQL stopped the comparison of expressions (${phase}, ${expressions} expression(s) to read). Reason: refused with ${code}`,
+							causes: [`refused with ${code}`],
+						});
+						const after = sentAfter(session.sent, text);
+						expect(after.filter((sql) => !isCleanup(sql))).toEqual([]);
+						expect(after.length).toBeGreaterThan(0);
+					}),
+			);
+
+			itGrouped.each([
+				['reading', 6, 0],
+				['reading back', 2, 1],
+			] as const)(
+				'reports a cancellation after a refused read while %s',
+				(phase, expressions, earlierReads) =>
+					onSession(async (session) => {
+						await create(desired(once));
+						const reads = () => session.sent.filter(isGroupedRead).length;
+						session.refuse(
+							(sql) => isGroupedRead(sql) && reads() > earlierReads,
+							'42501',
+						);
+						session.refuse(
+							(sql) =>
+								reads() > earlierReads &&
+								sql.includes("set_config('search_path'"),
+							'57014',
+						);
+						const result = await outcome(session.adapter, desired());
+						expect(result.error?.name).toBe('ExpressionGroupError');
+						expect(result.error?.message).toContain(
+							`(${phase}, ${expressions} expression(s) to read)`,
+						);
+					}),
 			);
 
 			itGrouped('reports a failed rollback with its first error', () =>
@@ -2413,7 +2501,11 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 							'refused with 42601',
 						],
 					});
-					expect(session.sent.filter(isScratch)).toHaveLength(1);
+					expect(
+						sentAfter(session.sent, holdsSeveralStatements).filter(
+							(sql) => !isCleanup(sql),
+						),
+					).toEqual([]);
 				}),
 			);
 		});
@@ -2460,46 +2552,61 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					expect(new Set(notices)).toEqual(
 						new Set(['fired ddl_command_end', 'fired sql_drop']),
 					);
-					if (process.env[SENT_ALONE] !== '1')
-						expect(result.sent.filter(isScratch)).toHaveLength(2);
+					expectTexts(result.sent, 2);
 				});
 			}));
 
 		it('reads a backslash the same way under any session setting', () =>
 			onSession(async (session) => {
-				const { client, sent } = session;
+				const { client } = session;
 				const inputs = (list: string, changed: string) =>
 					modelOf({
 						orders: {
-							checks: { orders_check: `status ~ $$\\d+$$ OR ${list}` },
+							checks: {
+								orders_check: `status ~ $$\\d+$$ OR ${list}`,
+								orders_path_check: 'positive(amount)',
+							},
 						},
 						items: { checks: { items_check: list, items_code_check: changed } },
 					});
-				await create(inputs(once, 'status ~ $$\\d+$$'));
-				await client.query("SET application_name = 'dbsp_1950'");
-				await client.query("SELECT set_config('search_path', $1, false)", [
-					`"odd'name\\here", ${SCHEMA}`,
-				]);
-				await client.query('SET standard_conforming_strings = off');
-				await withSettingTriggers(async () => {
-					const before = (await client.query(FOUR_SETTINGS)).rows;
-					const result = await bothWays(
-						session,
-						inputs(authored, 'status ~ $$\\d+$$'),
-					);
-					expect(result).toMatchObject({ changes: [], warnings: [] });
-					expect((await client.query(FOUR_SETTINGS)).rows).toEqual(before);
-					if (process.env[SENT_ALONE] === '1') return;
-					const view = sent.findIndex((sql) =>
-						sql.includes('CREATE TEMP VIEW'),
-					);
-					expect(
-						sent
-							.slice(0, view)
-							.filter((sql) => !sql.startsWith('SAVEPOINT'))
-							.at(-1),
-					).toBe("SET LOCAL standard_conforming_strings TO 'on'");
-				});
+				await pool.query(`DROP SCHEMA IF EXISTS "odd'name\\here" CASCADE`);
+				await client.query(`CREATE SCHEMA "odd'name\\here"`);
+				try {
+					await client.query(`CREATE FUNCTION "odd'name\\here".positive(integer)
+					RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT $1 > 0'`);
+					await client.query("SELECT set_config('search_path', $1, false)", [
+						`"odd'name\\here", ${SCHEMA}`,
+					]);
+					for (const sql of generateDDL(inputs(once, 'status ~ $$\\d+$$'), {
+						schemaName: SCHEMA,
+					}))
+						await client.query(sql);
+					await client.query("SET application_name = 'dbsp_1950'");
+					await client.query('SET standard_conforming_strings = off');
+					await withSettingTriggers(async () => {
+						const before = (await client.query(FOUR_SETTINGS)).rows;
+						const result = await bothWays(
+							session,
+							inputs(authored, 'status ~ $$\\d+$$'),
+						);
+						expect(result).toMatchObject({ changes: [], warnings: [] });
+						expect((await client.query(FOUR_SETTINGS)).rows).toEqual(before);
+						expectTexts(result.sent, 2);
+						if (process.env[SENT_ALONE] === '1') return;
+						const view = result.sent.findIndex((sql) =>
+							sql.includes('CREATE TEMP VIEW'),
+						);
+						expect(view).toBeGreaterThan(0);
+						expect(
+							result.sent
+								.slice(0, view)
+								.filter((sql) => !sql.startsWith('SAVEPOINT'))
+								.at(-1),
+						).toBe("SET LOCAL standard_conforming_strings TO 'on'");
+					});
+				} finally {
+					await pool.query(`DROP SCHEMA "odd'name\\here" CASCADE`);
+				}
 			}));
 
 		it('renders a live predicate under the setting of the session', () =>
@@ -2520,7 +2627,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				);
 			}));
 
-		itGrouped('writes a changed backslash as PostgreSQL stores it', () =>
+		it('writes a changed backslash as PostgreSQL stores it', () =>
 			onSession(async (session) => {
 				const inputs = (code: string) =>
 					modelOf({
@@ -2530,17 +2637,13 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				await create(inputs('status ~ $$\\d+$$'));
 				await session.client.query("SET application_name = 'dbsp_1950'");
 				await withSettingTriggers(async () => {
-					const result = await outcome(
-						session.adapter,
-						inputs('status ~ $$\\d$$'),
-					);
+					const result = await bothWays(session, inputs('status ~ $$\\d$$'));
 					expect(result.changes?.map(({ details }) => details)).toEqual([
 						'Drop CHECK constraint "items_check" (expression changed)',
 						`Add CHECK constraint "items_check" CHECK (((status)::text ~ '\\d'::text))`,
 					]);
 				});
-			}),
-		);
+			}));
 
 		it('reports every kind of difference, live-only texts included', () =>
 			onSession(async (session) => {
@@ -2735,6 +2838,75 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			}
 		});
 
+		itGrouped('refuses a text that ended the transaction', () =>
+			onSession(async (session) => {
+				const desired = modelOf({
+					orders: { checks: { orders_check: 'amount > 0' } },
+				});
+				await create(desired);
+				const query = session.client.query.bind(session.client) as (
+					sql: string,
+					...rest: unknown[]
+				) => Promise<unknown>;
+				session.client.query = (async (sql: string, ...rest: unknown[]) => {
+					const result = await query(sql, ...rest);
+					return Array.isArray(result) && holdsSeveralStatements(sql)
+						? [...result.slice(1), { ...result[0], command: 'COMMIT' }]
+						: result;
+				}) as typeof session.client.query;
+				const { error } = await outcome(session.adapter, desired);
+				expect([error?.message, ...(error?.causes ?? [])].join()).toContain(
+					'COMMIT',
+				);
+			}),
+		);
+
+		it('refuses a check of several tables with the usual warnings', async () => {
+			const physicalOf = (status: string, amount: string) =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: modelOf({
+						orders: { checks: { orders_check: amount } },
+						items: { checks: { items_check: status } },
+						parts: { checks: { parts_check: amount } },
+					}),
+					schema: SCHEMA,
+				});
+			await migratePg(
+				pool,
+				{ physical: physicalOf(authored, 'amount > 0') },
+				{ mode: 'apply', initialize: 'pristine' },
+			);
+			const check = async () => {
+				const warn = vi.fn();
+				setLogger({ warn });
+				try {
+					const refused = await migratePg(
+						pool,
+						{ physical: physicalOf('missing(status)', 'missing(amount)') },
+						{ mode: 'check' },
+					).catch((error: Error) => error.message);
+					return { refused, warnings: warn.mock.calls.map(([text]) => text) };
+				} finally {
+					resetLogger();
+				}
+			};
+			const together = await check();
+			expect(together).toEqual({
+				refused:
+					'converge refuses change drop_check_constraint, add_check_constraint, drop_check_constraint, add_check_constraint, drop_check_constraint, add_check_constraint',
+				warnings: [
+					['orders', 'integer'],
+					['items', 'character varying'],
+					['parts', 'integer'],
+				].map(
+					([table, type]) =>
+						`Warning: Could not canonicalize CHECK constraint "${table}_check" on table "${table}" with PostgreSQL; falling back to best-effort raw string comparison. Reason: function missing(${type}) does not exist`,
+				),
+			});
+			expect(await sentAlone(check)).toEqual(together);
+		});
+
 		it('checks an adoption one statement at a time once the plan is made', async () => {
 			const list = (check: string) =>
 				modelOf({
@@ -2790,12 +2962,17 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					['adopt_table', 'items'],
 				]);
 				sent.length = 0;
+				await check();
+				const planning = sent.filter(holdsSeveralStatements).length;
+				if (process.env[SENT_ALONE] !== '1') expect(planning).toBe(2);
+				sent.length = 0;
 				const applied = await migratePg(own, { physical }, { mode: 'apply' });
 				expect(applied.kind).toBe('applied');
 				const planned = sent.findIndex((sql) => /INSERT INTO/u.test(sql));
 				expect(planned).toBeGreaterThan(0);
 				expect(sent.slice(planned).some(isScratch)).toBe(true);
 				expect(sent.slice(planned).some(holdsSeveralStatements)).toBe(false);
+				expect(sent.filter(holdsSeveralStatements)).toHaveLength(planning);
 			} finally {
 				await own.end();
 			}
