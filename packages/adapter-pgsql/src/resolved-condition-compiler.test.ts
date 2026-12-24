@@ -26,7 +26,6 @@ describe("a condition without core's resolution is refused (#1105)", () => {
 			compileCondition(eq('id', 4), {
 				logicalSourceTable: 'users',
 				emittedAlias: 'users',
-				visibleAliases: new Map(),
 				position,
 				paramState: createCompilerState(),
 				model: db.model,

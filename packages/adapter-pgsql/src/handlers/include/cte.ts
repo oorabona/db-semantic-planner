@@ -16,11 +16,14 @@ import {
 	sqlRangeVar,
 	sqlResTarget,
 } from '../../ast-helpers.js';
-import { queryScope, relationBinding } from '../../binding-registry.js';
+import {
+	rangeBinding,
+	relationBinding,
+	withRanges,
+} from '../../binding-registry.js';
 import { compileRecursiveInclude } from '../../recursive/include-compiler.js';
 import {
-	bindAliasAuthority,
-	queryScopeForBindingProjections,
+	contextScope,
 	requireRelationTargetColumns,
 	resolveRelationTarget,
 } from '../../relation-target-projection.js';
@@ -215,39 +218,18 @@ export const cteIncludeHandler: IncludeHandler = {
 			decision.resolvedInclude?.outputRange.alias ??
 			`${relation}_ref_${existingAliases}`;
 		state.aliases.set(`cte_${targetTable}`, cteName);
-		const aliasColumnAuthorities = bindAliasAuthority(
-			bindAliasAuthority(
-				ctx.aliasColumnAuthorities,
-				queryLocal(innerAlias),
-				target,
-			),
-			queryLocal(cteAlias),
-			target,
-		);
+		const parentScope = contextScope(ctx);
 		const scopedCtx: CompilerContext = {
 			...ctx,
-			aliasColumnAuthorities,
-			scope: queryScope(
-				[
-					...((
-						ctx.scope ??
-						queryScopeForBindingProjections(
-							ctx.bindingNames,
-							ctx.relationTargetProjections,
-						)
-					)?.bindings.values() ?? []),
-					relationBinding({
-						qualifier: queryLocal(innerAlias),
-						kind: 'declared-table',
-						logicalTable: targetTable,
-					}),
-				],
-				ctx.scope ??
-					queryScopeForBindingProjections(
-						ctx.bindingNames,
-						ctx.relationTargetProjections,
-					),
-			),
+			scope: withRanges(parentScope, [
+				// This strategy always reads the declared table (#1196).
+				relationBinding({
+					qualifier: queryLocal(innerAlias),
+					kind: 'declared-table',
+					logicalTable: targetTable,
+				}),
+				rangeBinding(queryLocal(cteAlias), targetTable, parentScope),
+			]),
 		};
 
 		const outerAlias = ctx.currentAlias ?? ctx.rootTable;

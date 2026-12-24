@@ -5,17 +5,18 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { withRootRange } from '../../__tests__/helpers/test-context.js';
 import { identityNaming } from '../../naming-plugin.js';
 import { createCompilerState } from '../types.js';
 import { jsonExtractHandler, jsonPathExtractHandler } from './json.js';
 
 function makeCtx(overrides = {}) {
-	return {
+	return withRootRange({
 		naming: identityNaming,
 		rootTable: 'users',
 		maxRecursiveDepth: 100,
 		...overrides,
-	};
+	});
 }
 
 describe('jsonExtractHandler — coverage', () => {

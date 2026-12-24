@@ -1682,7 +1682,9 @@ describe('subquery fields and selectExpression leaves (ADR 0011 delivery 6)', ()
 			1072,
 		);
 		expect(() => column(subquery('posts').count(posts.author.id), 'n')).toThrow(
-			"Declared column 'author.id' is absent from the physical model.",
+			new Error(
+				"Qualifier 'author' is not visible in this query. The query reads 'posts', 'users'.",
+			),
 		);
 		// A select builder is a scalar subquery here (ADR 0011 delivery 5): a star
 		// builder is refused by the arity check at dump, any other builder by name.

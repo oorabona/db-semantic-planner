@@ -206,6 +206,81 @@ async function createFixtures(): Promise<void> {
 	`.execute(pool);
 }
 
+it('converts a dotted CTE output and a column of a table joined under the name of a CTE', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE items (id integer PRIMARY KEY, total bigint);
+			CREATE TEMP TABLE notes (id integer PRIMARY KEY, body text);
+			CREATE TEMP TABLE prices (id integer PRIMARY KEY, total bigint);
+			INSERT INTO items VALUES (1, 9007199254740993);
+			INSERT INTO prices VALUES (1, 5);
+			INSERT INTO notes VALUES (1, 'n');
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				// Not the read type of an undeclared bigint.
+				items: { id, total: { type: 'bigint', js: 'string' } },
+				prices: { id, total: { type: 'bigint', js: 'number' } },
+				notes: { id, body: 'text' },
+			}),
+			adapter: createPgAdapter(client, { borrowedClient: true }),
+		});
+		const dotted = (query: (db: any) => any) =>
+			orm
+				.withCte('e')
+				.as(
+					orm
+						.select('items')
+						.columns(['id', exprRef('total').as('category.total')]),
+				)
+				.query(query)
+				.all();
+		for (const query of [
+			(db: any) => db.select('e'),
+			(db: any) =>
+				db.select('e').join('prices', {
+					as: 'category',
+					on: eq('e.id', exprRef('category.id')),
+				}),
+		])
+			await expect(
+				dotted((db) => query(db).columns([]).coalesce(['category.total'], 'v')),
+			).resolves.toStrictEqual([{ v: '9007199254740993' }]);
+		await expect(
+			orm
+				.withCte('e')
+				.as(
+					orm
+						.select('items')
+						.columns(['id', exprRef('total').as('category.total')]),
+				)
+				.query((db) =>
+					db
+						.select('notes')
+						.join('e', { on: eq('notes.id', exprRef('e.id')) })
+						.columns([exprRef('e.category.total').as('v')]),
+				)
+				.all(),
+		).resolves.toStrictEqual([{ v: '9007199254740993' }]);
+		await expect(
+			orm
+				.withCte('i')
+				.as(orm.select('notes').columns(['id', exprRef('body').as('total')]))
+				.query((db) =>
+					db
+						.select('notes')
+						.join('items', { as: 'i', on: eq('notes.id', exprRef('i.id')) })
+						.columns([exprRef('i.total').as('v')]),
+				)
+				.all(),
+		).resolves.toStrictEqual([{ v: '9007199254740993' }]);
+	} finally {
+		client.release(true);
+	}
+});
+
 describe('#310 bigint js read type e2e', () => {
 	beforeAll(async () => {
 		await dropSchema(SCHEMA);

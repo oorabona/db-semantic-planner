@@ -146,12 +146,13 @@ export function buildCustomFnFilter(
 	const filterNode = conditionCompiler(filterIntent, {
 		logicalSourceTable: ctx.rootTable,
 		emittedAlias: ctx.currentAlias ?? ctx.rootTable,
-		visibleAliases: new Map(ctx.aliases ?? state.aliases),
 		position: 'filter',
 		...(ctx.resolvedConditions && {
 			resolvedConditions: ctx.resolvedConditions,
 		}),
-		...(ctx.queryRanges !== undefined && { queryRanges: ctx.queryRanges }),
+		...(ctx.statementRanges !== undefined && {
+			statementRanges: ctx.statementRanges,
+		}),
 		...(ctx.enclosingRanges !== undefined && {
 			enclosingRanges: ctx.enclosingRanges,
 		}),
@@ -165,11 +166,8 @@ export function buildCustomFnFilter(
 		...(ctx.compileNestedSelect !== undefined && {
 			compileNestedSelect: ctx.compileNestedSelect,
 		}),
-		...(ctx.enclosingQualifiers !== undefined && {
-			enclosingQualifiers: ctx.enclosingQualifiers,
-		}),
-		...(ctx.rootRangeAlias !== undefined && {
-			rootRangeAlias: ctx.rootRangeAlias,
+		...(ctx.enclosingBindings !== undefined && {
+			enclosingBindings: ctx.enclosingBindings,
 		}),
 		paramState: state,
 		...(ctx.model !== undefined && { model: ctx.model }),
@@ -187,9 +185,6 @@ export function buildCustomFnFilter(
 		}),
 		...(ctx.relationTargetProjections !== undefined && {
 			relationTargetProjections: ctx.relationTargetProjections,
-		}),
-		...(ctx.aliasColumnAuthorities !== undefined && {
-			aliasColumnAuthorities: ctx.aliasColumnAuthorities,
 		}),
 		...(ctx.outerAlias !== undefined && { outerTable: ctx.outerAlias }),
 	});

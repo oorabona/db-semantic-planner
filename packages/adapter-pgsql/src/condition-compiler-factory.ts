@@ -155,34 +155,15 @@ export function createConditionCompiler(
 						...ctx,
 						logicalSourceTable: child.rootTable,
 						emittedAlias: child.currentAlias ?? child.rootTable,
-						visibleAliases: new Map(child.aliases),
 						position: 'case-when',
 						paramState: state,
 					}),
 			}),
-			compileSubqueryCondition: (intent, child, state) => {
-				return compileCondition(intent, {
-					...ctx,
-					logicalSourceTable: child.rootTable,
-					emittedAlias: child.currentAlias ?? child.rootTable,
-					visibleAliases: new Map(),
-					position: 'subquery',
-					queryRanges: child.currentBinding ? [child.currentBinding] : [],
-					enclosingRanges: [
-						ctx.queryRanges ?? Array.from(ctx.scope?.bindings.values() ?? []),
-						...(ctx.enclosingRanges ?? []),
-					],
-					outerTable: ctx.currentAlias ?? ctx.rootTable,
-					...(child.currentBinding !== undefined && {
-						currentBinding: child.currentBinding,
-					}),
-					...(child.scope !== undefined && { scope: child.scope }),
-					paramState: state,
-				});
-			},
 			rootTable: ctx.rootTable,
 			enclosingRanges: ctx.enclosingRanges,
-			queryRanges: ctx.queryRanges,
+			...(ctx.statementRanges !== undefined && {
+				statementRanges: ctx.statementRanges,
+			}),
 			position: ctx.position,
 			...(ctx.directRootWhere !== undefined && {
 				directRootWhere: ctx.directRootWhere,
@@ -195,11 +176,8 @@ export function createConditionCompiler(
 			...(ctx.compileNestedSelect !== undefined && {
 				compileNestedSelect: ctx.compileNestedSelect,
 			}),
-			...(ctx.enclosingQualifiers !== undefined && {
-				enclosingQualifiers: ctx.enclosingQualifiers,
-			}),
-			...(ctx.rootRangeAlias !== undefined && {
-				rootRangeAlias: ctx.rootRangeAlias,
+			...(ctx.enclosingBindings !== undefined && {
+				enclosingBindings: ctx.enclosingBindings,
 			}),
 			...(ctx.resolvedConditions && {
 				resolvedConditions: ctx.resolvedConditions,
@@ -219,18 +197,10 @@ export function createConditionCompiler(
 			...(ctx.relationTargetProjections !== undefined && {
 				relationTargetProjections: ctx.relationTargetProjections,
 			}),
-			...(ctx.aliasColumnAuthorities !== undefined && {
-				aliasColumnAuthorities: ctx.aliasColumnAuthorities,
-			}),
 			...(ctx.model !== undefined && { model: ctx.model }),
 			...(ctx.outerTable !== undefined && { outerAlias: ctx.outerTable }),
 			compileCustomFnFilter: (intent, handlerCtx, state) =>
-				buildCustomFnFilter(
-					intent,
-					{ ...handlerCtx, aliases: ctx.aliases },
-					state,
-					compileCondition,
-				),
+				buildCustomFnFilter(intent, handlerCtx, state, compileCondition),
 		} as CompilerContext;
 	}
 
@@ -262,7 +232,6 @@ export function createConditionCompiler(
 				ctx.position,
 			),
 			currentAlias: ctx.emittedAlias,
-			aliases: ctx.visibleAliases,
 		};
 		return compileResolvedCondition(
 			resolved,

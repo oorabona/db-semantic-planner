@@ -39,7 +39,6 @@ import {
 } from '../../column-array-null-guard.js';
 import { arrayAssignmentBaseType } from '../../db-type.js';
 import { createParamRef } from '../../param-ref.js';
-import { resolveVisibleRelationAlias } from '../../relation-alias.js';
 import { escapeDiagnosticText, validateIdentifier } from '../../validate.js';
 import type {
 	CompilerContext,
@@ -51,10 +50,10 @@ import type {
 import {
 	expressionColumnRef,
 	expressionHasArrayFamily,
+	expressionNamedColumnRef,
 	expressionNativeArrayType,
-	expressionQualifiedColumnRef,
+	expressionRelationColumnRef,
 	expressionUnqualifiedColumnRef,
-	expressionUserQualifiedColumnRef,
 	expressionWholeRowRef,
 } from '../types.js';
 import { buildAggregate } from './aggregate.js';
@@ -135,20 +134,13 @@ export function assertSafeOperator(
 }
 
 /**
- * Compile a column name as `ref()` and `aggOrderBy()` spell it: `qualifier.column`
- * resolves the qualifier through the scope; a bare name stays bare.
+ * Compile a column name as `ref()` and `aggOrderBy()` spell it: a name without
+ * a dot stays bare.
  */
-function expressionNamedColumnRef(
-	name: string,
-	ctx: ExpressionCompilerContext,
-): Node {
-	const dotIdx = name.indexOf('.');
-	if (dotIdx === -1) return expressionUnqualifiedColumnRef(name, ctx);
-	return expressionUserQualifiedColumnRef(
-		name.slice(dotIdx + 1),
-		name.slice(0, dotIdx),
-		ctx,
-	);
+function writtenColumnRef(name: string, ctx: ExpressionCompilerContext): Node {
+	return name.includes('.')
+		? expressionNamedColumnRef(name, ctx)
+		: expressionUnqualifiedColumnRef(name, ctx);
 }
 
 /**
@@ -198,6 +190,9 @@ export function compileSelectedExpression(
 						? expressionWholeRowRef(leftColumn.slice(0, -2), ctx, true)
 						: compileExpressionIntent(i.left, ctx, state);
 			const rightNode = compileExpressionIntent(i.right, ctx, state);
+			const wholeRow =
+				leftColumn !== undefined &&
+				(!leftColumn.includes('.') || leftColumn.endsWith('.*'));
 			const operandType = (operand: ExpressionIntent) =>
 				operand.kind === 'ref'
 					? expressionNativeArrayType(operand.column, ctx)
@@ -205,7 +200,7 @@ export function compileSelectedExpression(
 						? arrayAssignmentBaseType(operand.typeName)
 						: undefined;
 			const nativeType = commonKnownArrayType([
-				operandType(i.left),
+				wholeRow ? undefined : operandType(i.left),
 				operandType(i.right),
 			]);
 			const guardOperand = (node: Node): Node =>
@@ -245,7 +240,7 @@ export function compileSelectedExpression(
 			const orderByNodes =
 				i.aggOrderBy && i.aggOrderBy.length > 0
 					? i.aggOrderBy.map((ob: AggOrderByArg) => {
-							const colNode = expressionNamedColumnRef(ob.field, ctx);
+							const colNode = writtenColumnRef(ob.field, ctx);
 							return sortBy(colNode, ob.direction === 'desc' ? 'DESC' : 'ASC');
 						})
 					: undefined;
@@ -306,7 +301,7 @@ export function compileSelectedExpression(
 
 		case 'ref': {
 			const i = intent as RefExpressionIntent;
-			return expressionNamedColumnRef(i.column, ctx);
+			return writtenColumnRef(i.column, ctx);
 		}
 
 		case 'param': {
@@ -483,12 +478,7 @@ export function compileSelectedExpression(
 				column: string;
 				as: string;
 			};
-			const alias = resolveVisibleRelationAlias(
-				rc.relation,
-				rc.column,
-				state.aliases,
-			);
-			return expressionQualifiedColumnRef(rc.column, alias, ctx);
+			return expressionRelationColumnRef(rc.relation, rc.column, ctx);
 		}
 
 		case 'case': {
@@ -527,14 +517,14 @@ export function compileSelectedExpression(
 			});
 			const nativeType = family
 				? undefined
-				: commonKnownArrayType(
+				: (commonKnownArrayType(
 						branchValues.map((value) => {
 							const column = branchColumn(value);
 							return column === undefined
 								? undefined
 								: expressionNativeArrayType(column, ctx);
 						}),
-					);
+					) ?? referencedArrayType(branchValues, ctx));
 			const pending: { node: Node; value: unknown }[] = [];
 			const guardedBranch = (node: Node): Node => {
 				if (family && 'ParamRef' in node)
@@ -603,6 +593,31 @@ export function compileSelectedExpression(
 			);
 		}
 	}
+}
+
+/**
+ * The one array type of the branches written with exprRef(). A branch whose
+ * type is unknown may widen the CASE, so it leaves the parameter to PostgreSQL.
+ */
+function referencedArrayType(
+	branches: readonly unknown[],
+	ctx: ExpressionCompilerContext,
+): string | undefined {
+	const types = new Set<string | undefined>();
+	for (const branch of branches as readonly (ExpressionIntent | undefined)[]) {
+		if (
+			branch === undefined ||
+			branch.kind === 'param' ||
+			(branch.kind === 'literal' && branch.value === null)
+		)
+			continue;
+		types.add(
+			branch.kind === 'ref'
+				? expressionNativeArrayType(branch.column, ctx)
+				: undefined,
+		);
+	}
+	return types.size === 1 ? [...types][0] : undefined;
 }
 
 /**
