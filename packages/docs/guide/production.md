@@ -602,12 +602,20 @@ if (!estimated.includes('users')) throw new Error(estimated);
 // The measured read: `analyze: true` executes it.
 const measured: string = await activeUsers.explain({ analyze: true });
 if (!measured.includes('actual time=')) throw new Error(measured);
+```
 
-// The plan as data, in the shape of EXPLAIN (FORMAT JSON).
-const [entry] = (await activeUsers.explain({
-  analyze: true,
-  format: 'json',
-})) as { Plan: { 'Node Type': string; 'Actual Rows': number } }[];
+Before you compare these times with those of `.all()`: with [`preparedStatements`](#prepared-statements), PostgreSQL may execute `.all()` with a generic plan, which it reuses for any parameter values. `.explain()` always shows a plan made for the values of this read.
+
+With `format: 'json'` the plan is data, in the shape of `EXPLAIN (FORMAT JSON)`:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+const [entry] = (await orm
+  .select('users')
+  .where(eq('active', true))
+  .explain({ analyze: true, format: 'json' })) as {
+  Plan: { 'Node Type': string; 'Actual Rows': number };
+}[];
 if (entry === undefined) throw new Error('Expected a plan');
 
 if (entry.Plan['Node Type'] === 'Seq Scan' && entry.Plan['Actual Rows'] > 10000) {
@@ -615,11 +623,10 @@ if (entry.Plan['Node Type'] === 'Seq Scan' && entry.Plan['Actual Rows'] > 10000)
 }
 ```
 
-The plan is for the statement and the parameters that `.all()` would send, on the same connection or transaction and in the same schema. `beforeQuery` hooks run, because they can change the read; no after-query hook runs, because there are no rows.
+The plan is for the statement and the parameters that `.all()` would send, on the same connection or transaction and in the same schema. Where `.all()` runs the query hooks, `beforeQuery` runs here too, because it can change the read. No after-query hook runs, because there are no rows.
 
 - **`analyze: true` executes the read**, with its cost, its row locks and any function it calls.
-- **Reads only**: `select()` and `orm.from()` builders, their aggregates, set operations and NQL reads. An NQL program that writes is refused, with or without `analyze`.
-- **Prepared statements**: with [`preparedStatements`](#prepared-statements), PostgreSQL may execute `.all()` with a generic plan it keeps for any parameter values. `.explain()` always shows a plan made for these values.
+- **Reads only**: `select()` builders and their aggregates, `orm.from()` builders, set operations and NQL reads. An NQL program that writes is refused, with or without `analyze`.
 - **Adapters** can leave `explain` out. `.explain()` then rejects and says so.
 
 ### Performance Baselines

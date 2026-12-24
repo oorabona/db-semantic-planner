@@ -397,6 +397,34 @@ describe('explain() on the builders', () => {
 		);
 	});
 
+	it('keeps the check all() makes on the cells of an array', async () => {
+		const orm = ormOver(await getTestAdapter());
+		const run = (
+			terminal: (read: {
+				all(): Promise<unknown>;
+				explain(options: { analyze: true }): Promise<unknown>;
+			}) => Promise<unknown>,
+		) =>
+			orm.transaction(async (tx) => {
+				await tx.sql('SET LOCAL array_nulls = off').execute();
+				return terminal(
+					tx
+						.select('employees')
+						.columns([
+							fn('array_cat', exprRef('tags'), param(['x', null])).as('all'),
+						]),
+				);
+			});
+		const refusal = {
+			code: '22P02',
+			message: expect.stringContaining('array_cat: SQL NULL'),
+		};
+		await expect(run((read) => read.all())).rejects.toMatchObject(refusal);
+		await expect(
+			run((read) => read.explain({ analyze: true })),
+		).rejects.toMatchObject(refusal);
+	});
+
 	it('explains the statement and parameters that all() sends', async () => {
 		const adapter = await getTestAdapter();
 		const orm = ormOver(adapter);
