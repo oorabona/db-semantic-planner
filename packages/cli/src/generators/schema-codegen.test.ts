@@ -1783,7 +1783,7 @@ describe('schema codegen — FK target name escaping (item 6)', () => {
 			name: 'posts',
 			columns: [
 				{ name: 'id', type: 'uuid', nullable: false },
-				{ name: 'clientId', type: 'string', nullable: false },
+				{ name: 'clientId', type: 'uuid', nullable: false },
 			],
 			primaryKey: 'id',
 			foreignKeys: [

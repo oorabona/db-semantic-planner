@@ -1672,7 +1672,7 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 			() => where({ kind: 'in', field: 'data', values: [param([1, 2])] }),
 			[[1, 2]],
 		],
-		['ANY element', () => where(any('data', [param([1, 2])])), [[[1, 2]]]],
+		['ANY element', () => where(any('data', [param([1, 2])])), [['[1,2]']]],
 		[
 			'manual ANY whole list',
 			() =>

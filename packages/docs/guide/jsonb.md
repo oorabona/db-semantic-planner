@@ -79,6 +79,40 @@ orm.select('profiles')
 
 ---
 
+## Pattern: compare the whole document
+
+When you compare a column that the schema declares `jsonb` with a value, the value is read as a write reads it. An array or an object is one JSON document, and a string is the text of a document. This holds for `eq`, `neq`, `gt` and the other comparisons, `isDistinctFrom`, `inArray` and `any`, and for `=`, `<>`, `<`, `>` and `= ANY` in NQL:
+
+```typescript
+import { schema, createOrm, eq, inArray } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({ profiles: { id: 'integer', userId: 'integer', data: 'jsonb' } } as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+// Rows whose document is [1, 2]
+orm.select('profiles').where(eq('data', [1, 2])).dump();
+// SQL: SELECT profiles.* FROM profiles WHERE profiles.data = $1
+// params: ['[1,2]']
+
+// Rows whose document is [1, 2] or [3]
+orm.select('profiles').where(inArray('data', [[1, 2], [3]])).dump();
+// SQL: SELECT profiles.* FROM profiles WHERE profiles.data = ANY ($1)
+// params: [['[1,2]', '[3]']]
+```
+
+`eq('data', '[1,2]')` also finds the document `[1, 2]`. To find the JSON string `x`, pass its JSON text: `eq('data', JSON.stringify('x'))`.
+
+In the object form of a filter, an object whose keys all start with `$` is a set of operators. Write `{ data: { $eq: { $ref: 'x' } } }` to find the document `{"$ref": "x"}`.
+
+Some forms send an array as a PostgreSQL array: `op()`, `cast(param([1, 2]), 'jsonb')` as the value, and a comparison with a column of `batchValues()`. Pass the JSON text of the array there, for example `op('=', exprRef('data'), param(JSON.stringify([1, 2])))`. In `inArray` and `$in`, a list that holds one `param()` alone takes its array as the whole list: write `inArray('data', [[1, 2]])` or `{ data: { $in: [[1, 2]] } }`.
+
+PostgreSQL has no equality on a native `json` column, so declare the column `jsonb` to compare its document.
+
+When the `dbType` of the column is a domain, dbsp cannot tell a domain over `jsonb` from a domain over `jsonb[]`. `eq` then sends an array as a PostgreSQL array: pass `JSON.stringify([1, 2])` to compare a document. `inArray` and `any` send documents.
+
+---
+
 ## Pattern: containment check (`@>`)
 
 Find all profiles with a specific role embedded in the document:
