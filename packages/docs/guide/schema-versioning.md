@@ -157,7 +157,7 @@ changes together:
   a partition adds comes after its parent's when the two differ, or when it takes the
   name of one that the parent replaces.
 - **Primary key left out on a partition.** A partition can have its primary key through
-  another table: its parent, or the parent of that one. Declared without a key, it is no
+  an ancestor in its partition tree. Declared without a key, it is no
   difference while the table that owns the key is declared in the same schema and keeps it. When
   that table removes or replaces its key, the plan also names the partition's, so
   that DOWN restores it under its name; a partition that the schema does not declare gets a
