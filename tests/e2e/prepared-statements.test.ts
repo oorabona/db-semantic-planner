@@ -373,7 +373,7 @@ describe('adapter prepared statements', () => {
 		}
 	});
 
-	it('preserves the binary parser of the selected client on named submission and reuse', async () => {
+	it('keeps the text parser of the selected client on named submission and reuse of a binary pool', async () => {
 		const options = {
 			connectionString: process.env.DATABASE_URL,
 			max: 1,
@@ -402,14 +402,14 @@ describe('adapter prepared statements', () => {
 			);
 			await expect(
 				adapter.execute(firstNamedWithSelectedParser),
-			).resolves.toEqual([{ value: 27 }]);
+			).resolves.toEqual([{ value: 17 }]);
 			await expect(
 				adapter.execute(firstNamedWithSelectedParser),
-			).resolves.toEqual([{ value: 27 }]);
+			).resolves.toEqual([{ value: 17 }]);
 			await expect(
 				adapter.execute(firstNamedWithSelectedParser),
-			).resolves.toEqual([{ value: 27 }]);
-			await expect(adapter.execute(query)).resolves.toEqual([{ value: 37 }]);
+			).resolves.toEqual([{ value: 17 }]);
+			await expect(adapter.execute(query)).resolves.toEqual([{ value: 27 }]);
 			await expect(
 				adapter.execute(compiled('SELECT 17::int4 AS value', [])),
 			).resolves.toEqual([{ value: 27 }]);
@@ -422,62 +422,47 @@ describe('adapter prepared statements', () => {
 				expect(selected).toBe(client);
 				for (let execution = 0; execution < 3; execution++)
 					await expect(borrowed.execute(query)).resolves.toEqual([
-						{ value: 37 },
+						{ value: 27 },
 					]);
 			} finally {
 				selected.release();
 			}
-			const submissions = querySpy.mock.calls.flatMap((args) => {
-				const input: unknown = args[0];
-				return typeof input === 'object' &&
-					input !== null &&
-					'text' in input &&
-					input.text === text
-					? [input]
-					: [];
-			});
+			// Asking a binary client for text takes a `pg.Query` with its own format.
+			const submissionsOf = (statement: string) =>
+				querySpy.mock.calls.flatMap((args) => {
+					const input = args[0] as unknown as {
+						text?: string;
+						name?: string;
+						values?: unknown[];
+						binary?: boolean;
+						_rowMode?: string;
+					};
+					return input.text === statement
+						? [
+								{
+									name: input.name,
+									values: input.values,
+									binary: input.binary,
+									rowMode: input._rowMode,
+								},
+							]
+						: [];
+				});
 			const selectedSql = firstNamedWithSelectedParser.sql;
-			const selectedSubmissions = querySpy.mock.calls.flatMap((args) => {
-				const input: unknown = args[0];
-				return typeof input === 'object' &&
-					input !== null &&
-					'text' in input &&
-					input.text === selectedSql
-					? [input]
-					: [];
+			const sent = (value: number, name?: string) => ({
+				name,
+				values: [value],
+				binary: false,
+				rowMode: 'array',
 			});
-			expect(selectedSubmissions).toEqual([
-				expect.objectContaining({
-					text: selectedSql,
-					values: [7],
-					rowMode: 'array',
-				}),
-				expect.objectContaining({
-					name: preparedName(selectedSql),
-					text: selectedSql,
-					values: [7],
-					rowMode: 'array',
-				}),
-				expect.objectContaining({
-					name: preparedName(selectedSql),
-					text: selectedSql,
-					values: [7],
-					rowMode: 'array',
-				}),
+			expect(submissionsOf(selectedSql)).toEqual([
+				sent(7),
+				sent(7, preparedName(selectedSql)),
+				sent(7, preparedName(selectedSql)),
 			]);
-			expect(selectedSubmissions[0]).not.toHaveProperty('name');
-			const unnamed = expect.objectContaining({
-				text,
-				values: [17],
-				rowMode: 'array',
-			});
-			const named = expect.objectContaining({
-				name: preparedName(text),
-				text,
-				values: [17],
-				rowMode: 'array',
-			});
-			expect(submissions).toEqual([
+			const unnamed = sent(17);
+			const named = sent(17, preparedName(text));
+			expect(submissionsOf(text)).toEqual([
 				unnamed,
 				named,
 				named,
@@ -486,8 +471,6 @@ describe('adapter prepared statements', () => {
 				named,
 				named,
 			]);
-			expect(submissions[0]).not.toHaveProperty('name');
-			expect(submissions[4]).not.toHaveProperty('name');
 		} finally {
 			querySpy.mockRestore();
 			await pool.end();

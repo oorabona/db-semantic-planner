@@ -3,6 +3,7 @@ import { emitWarning } from '@dbsp/core';
 import {
 	assertDeclaredEnumMapIdentity,
 	defaultIndexName,
+	requireServerBoolean,
 } from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
@@ -367,10 +368,14 @@ export async function lookupIndexHistory(
 		[ledger],
 	);
 	if (
-		present.rows[0]?.present !== true ||
-		(model === undefined && present.rows[0]?.readable !== true)
+		!requireServerBoolean(present.rows[0]?.present, 'reading the index ledger')
 	)
 		return { managed, authored };
+	const readable = requireServerBoolean(
+		present.rows[0]?.readable,
+		'reading the index ledger',
+	);
+	if (model === undefined && !readable) return { managed, authored };
 	const history = await executor.query(
 		`WITH successful AS (
 		  SELECT claim.*
@@ -443,8 +448,10 @@ export async function lookupIndexHistory(
 		if (typeof row.index_name !== 'string') continue;
 		const key = pgIndexAddressKey(row.table_name, row.index_name);
 		managed.add(key);
-		if (row.authored === true) authored.add(key);
-		if (row.active_automatic === true) activeAutomatic.add(key);
+		if (requireServerBoolean(row.authored, 'reading the index ledger'))
+			authored.add(key);
+		if (requireServerBoolean(row.active_automatic, 'reading the index ledger'))
+			activeAutomatic.add(key);
 	}
 	for (const key of activeAutomatic) authored.delete(key);
 	return { managed, authored };
@@ -1046,6 +1053,8 @@ async function compareLiveSchema(
 			  WHERE ns.nspname = $1 AND index_relation.relname = ANY($2::text[])`,
 			[options.schema, [...new Set(partialAdditions.values())]],
 		);
+		for (const { blocksDropIndex } of indexes)
+			requireServerBoolean(blocksDropIndex, 'comparing partial indexes');
 		const changes = annotatePartialIndexNameConflicts(
 			diff.changes,
 			dbModelForCompare.tables,

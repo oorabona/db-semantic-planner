@@ -55,6 +55,10 @@ import {
 	RelationNotFoundError,
 	unknownRelationError,
 } from './dx/errors.js';
+import {
+	assertNoBodyReadType,
+	assertNoOperandReadType,
+} from './dx/expression-read-options.js';
 import { validateLimit } from './dx/limit-validation.js';
 import {
 	CALLBACK_SCOPE,
@@ -308,7 +312,11 @@ export function resolveFromlessExpression(
 ): ResolvedExpression {
 	const allocator = new RangeAllocator();
 	const root = allocator.bind('', '');
-	const where = { kind: 'expression', expr: input } as WhereIntent;
+	// The expression is the statement's only output: the adapter applies its `js`.
+	const { js: _outputReadType, ...expr } = input as ExpressionIntent & {
+		readonly js?: unknown;
+	};
+	const where = { kind: 'expression', expr } as WhereIntent;
 	const resolved = resolveConditionContext(
 		where,
 		root,
@@ -991,6 +999,7 @@ export function resolveConditionContext(
 			throw new Error(
 				"compileExpressionIntent: 'subquery' expression kind requires ctx.compileSubquery to be set. Use asExpr() in .columns(), .orderBy(), HAVING, CASE values or conditions, and FILTER conditions with a query compilation context.",
 			);
+		assertNoBodyReadType(query);
 		const issued = getRelationalReadPolicy(query);
 		const bodyModel = issued?.model ?? modelFor();
 		if (!bodyModel) {
@@ -1040,6 +1049,7 @@ export function resolveConditionContext(
 		enclosing: readonly (readonly ResolvedRange[])[],
 		isExpressionBody = false,
 	): Extract<ResolvedSubqueryBody, { use: U }> {
+		assertNoBodyReadType(query);
 		if (!isExpressionBody)
 			assertNoUnsupportedSubqueryModifiers(
 				query,
@@ -1545,6 +1555,7 @@ export function resolveConditionContext(
 		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
 	): ResolvedExpression => {
+		assertNoOperandReadType(input);
 		const operand = (name: string, outer = false) =>
 			column(name, current, ranges, enclosing, outer);
 		const ref = (name: string): ResolvedExpression => ({
@@ -1645,6 +1656,7 @@ export function resolveConditionContext(
 						// HAVING aggregate alias names its aggregate first, as for every
 						// other operator. The alias is resolved once.
 						((): ResolvedExpression => {
+							assertNoOperandReadType(input.left);
 							if (input.operator !== '@@@' || input.left.kind !== 'ref')
 								return expr(input.left);
 							const name = input.left.column;

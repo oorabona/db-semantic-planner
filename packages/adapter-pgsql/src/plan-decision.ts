@@ -14,6 +14,8 @@ export interface PlanDecision {
 	readonly table?: string;
 	readonly column?: string;
 	readonly alias?: string;
+	/** The `js` option of the selected expression. */
+	readonly requestedJs?: import('@dbsp/types').ColumnJsReadType;
 	readonly field?: string;
 	readonly operator?: string;
 	readonly value?: unknown;

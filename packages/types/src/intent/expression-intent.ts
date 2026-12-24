@@ -3,6 +3,7 @@
  * Expression intent types for computed/derived values in SELECT.
  */
 
+import type { ColumnJsReadType } from '../model-ir.js';
 import type { QueryIntent } from './query-intent.js';
 import type { AggregateFunction } from './select-intent.js';
 import type { WhereIntent } from './where-intent.js';
@@ -188,6 +189,8 @@ export interface SubqueryExpressionIntent {
 	readonly query: QueryIntent;
 	/** Alias for result column */
 	readonly as?: string | undefined;
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 /**
@@ -216,6 +219,8 @@ export interface LiteralExpressionIntent {
 	readonly value: string | number | boolean | null;
 	/** Optional alias */
 	readonly as?: string | undefined;
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 /**
@@ -247,6 +252,8 @@ export interface CaseExpressionIntent {
 	readonly else?: ExpressionIntent | undefined;
 	/** Alias for result column */
 	readonly as?: string | undefined;
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 // ============================================================================
@@ -330,6 +337,8 @@ export interface CustomOpExpressionIntent {
 	readonly left: ExpressionIntent;
 	readonly right: ExpressionIntent;
 	readonly as?: string;
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 /** Custom function call (e.g., paradedb.score) */
@@ -352,12 +361,16 @@ export interface CustomFnExpressionIntent {
 	readonly filter?: WhereIntent | undefined;
 	/** ORDER BY clause for ordered aggregates (e.g. array_agg(x ORDER BY y)) */
 	readonly aggOrderBy?: readonly AggOrderByArg[] | undefined;
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 /** Column reference in custom expressions */
 export interface RefExpressionIntent {
 	readonly kind: 'ref';
 	readonly column: string;
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 /**
@@ -375,6 +388,8 @@ export interface ParamExpressionIntent {
 	readonly value: unknown;
 	/** Optional alias when used as a SELECT expression. */
 	readonly as?: string | undefined;
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 /** @public */
@@ -395,6 +410,8 @@ export interface CastExpressionIntent {
 	readonly kind: 'cast';
 	readonly expr: ExpressionIntent;
 	readonly typeName: string;
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 /** Named argument in a function call: name => value */
@@ -414,6 +431,8 @@ export interface ArrayExpressionIntent {
 	readonly kind: 'array';
 	readonly elements: readonly ExpressionIntent[];
 	readonly as?: string;
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 /** Unary operator expression (e.g., NOT, -, ~) */
@@ -422,6 +441,8 @@ export interface UnaryExpressionIntent {
 	readonly operator: string;
 	readonly operand: ExpressionIntent;
 	readonly as?: string;
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 /**
@@ -549,6 +570,8 @@ export interface RankingWindowIntent {
 		readonly partitionBy?: readonly string[] | undefined;
 		readonly orderBy?: readonly WindowOrderBy[] | undefined;
 	};
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 /**
@@ -583,6 +606,8 @@ export interface AggregateWindowIntent {
 		readonly partitionBy?: readonly string[] | undefined;
 		readonly orderBy?: readonly WindowOrderBy[] | undefined;
 	};
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 /**
@@ -607,6 +632,8 @@ export interface OffsetWindowIntent {
 		readonly partitionBy?: readonly string[] | undefined;
 		readonly orderBy?: readonly WindowOrderBy[] | undefined;
 	};
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
 }
 
 /**
