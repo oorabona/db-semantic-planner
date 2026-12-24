@@ -2033,11 +2033,15 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 									'CHECK constraint "orders_0_check" on table "orders_0"',
 								),
 							]);
-							// How often the settings are put back depends on the database: some
-							// extensions come with event triggers.
+							// The queries that only read or put back the settings are sent under an
+							// event trigger, and some extensions come with one.
 							const count = (sent: readonly string[]) =>
-								sent.filter((sql) => !sql.includes("set_config('TimeZone'"))
-									.length;
+								sent.filter(
+									(sql) =>
+										!/^SELECT pg_catalog\.(set_config|current_setting)\('TimeZone'/u.test(
+											sql,
+										),
+								).length;
 							return [count(result.sent), count(result.sentAlone)] as const;
 						});
 					};
