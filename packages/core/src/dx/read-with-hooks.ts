@@ -3,8 +3,8 @@
  *
  * beforeQuery (may change the intent) → prepare from the returned intent →
  * execute → finish (hydration) → observeAfterQuery → afterQuery (may change
- * the result). onError runs for a beforeQuery failure, an execution failure
- * and an afterQuery failure.
+ * the result). onError runs once for an error that leaves any of these stages,
+ * and `phase` names the stage.
  *
  * A fixed read is compiled from its source into several parts (a CTE or
  * set-operation statement, an NQL read with bindings, an NQL program step).
@@ -21,6 +21,7 @@ import type {
 } from '../intent-ast.js';
 import {
 	type HookErrorHandler,
+	type HookPhase,
 	type HookStore,
 	hasHooks,
 	normalizeHookError,
@@ -49,6 +50,8 @@ export type PreparedRead<TRow> = {
 	readonly execute: () => Promise<TRow[]>;
 	/** Work on the executed rows before afterQuery (hydration). */
 	readonly finish?: (rows: TRow[]) => Promise<void> | void;
+	/** The value the after hooks receive, when it is not the row list. */
+	readonly result?: (rows: TRow[]) => unknown;
 };
 
 export type FixedRead =
@@ -84,6 +87,8 @@ export type ReadWithHooksOptions<TRow> = {
 	 * changes the source (`from` or `batchValuesSource`) of a mutable NQL read.
 	 */
 	readonly keepSource?: boolean;
+	/** When the read started, if its intent was built after that. */
+	readonly startTime?: number;
 	/** Plan and compile the read from the intent the hooks returned. */
 	readonly prepare: (intent: QueryIntent) => PreparedRead<TRow>;
 };
@@ -92,7 +97,7 @@ export async function runReadWithHooks<R, TRow = unknown>(
 	options: ReadWithHooksOptions<TRow>,
 ): Promise<R> {
 	const { store, table, rawIntent, resultType } = options;
-	const startTime = Date.now();
+	const startTime = options.startTime ?? Date.now();
 
 	const fixed = options.fixed;
 	const beforeCtx: QueryHookContext = {
@@ -159,99 +164,75 @@ export async function runReadWithHooks<R, TRow = unknown>(
 				}
 			: undefined;
 
-	let afterHookCtx: QueryHookContext;
+	let phase: HookPhase = 'beforeQuery';
+	let intent = rawIntent;
+	let prepared: PreparedRead<TRow> | undefined;
 	try {
-		afterHookCtx = await runBeforeQueryHooks(
+		const afterHookCtx = await runBeforeQueryHooks(
 			store.beforeQuery,
 			beforeCtx,
 			options.onHookError,
 			accept,
 		);
-	} catch (error) {
-		if (store.onError.length > 0) {
-			throw await runOnErrorHooks(store.onError, {
-				table,
-				operation: 'select',
-				...(options.inTransaction && { inTransaction: true }),
-				error: normalizeHookError(error),
-				intent: rawIntent,
-				phase: 'beforeQuery',
-			});
-		}
-		throw error;
-	}
 
-	const prepared = options.prepare(afterHookCtx.intent);
-	const { intent } = prepared;
+		phase = 'prepare';
+		intent = afterHookCtx.intent;
+		prepared = options.prepare(intent);
+		intent = prepared.intent;
 
-	let rows: TRow[];
-	try {
-		rows = await prepared.execute();
-	} catch (error) {
-		if (store.onError.length > 0) {
-			throw await runOnErrorHooks(store.onError, {
-				table,
-				operation: 'select',
-				...(options.inTransaction && { inTransaction: true }),
-				error: normalizeHookError(error),
-				intent,
-				phase: 'afterQuery',
-				sql: prepared.sql,
-			});
-		}
-		throw error;
-	}
-	// Hydration errors are not routed to onError, as before.
-	await prepared.finish?.(rows);
+		phase = 'execute';
+		const rows = await prepared.execute();
 
-	const afterCtx: QueryHookContext = {
-		table: intent.from,
-		operation: 'select',
-		intent,
-		resultType,
-		...(fixed !== undefined && { fixed: true }),
-		...(fixed?.statement !== undefined && { statement: fixed.statement }),
-		sql: prepared.sql,
-		parameters: prepared.parameters,
-		duration: Date.now() - startTime,
-		...(options.schemaName !== undefined && {
-			schemaName: options.schemaName,
-		}),
-		...(options.inTransaction !== undefined && {
-			inTransaction: options.inTransaction,
-		}),
-		...(afterHookCtx.correlationId !== undefined && {
-			correlationId: afterHookCtx.correlationId,
-		}),
-	};
+		phase = 'hydrate';
+		await prepared.finish?.(rows);
 
-	try {
+		phase = 'afterQuery';
+		const result = prepared.result ? prepared.result(rows) : rows;
+		const afterCtx: QueryHookContext = {
+			table: intent.from,
+			operation: 'select',
+			intent,
+			resultType,
+			...(fixed !== undefined && { fixed: true }),
+			...(fixed?.statement !== undefined && { statement: fixed.statement }),
+			sql: prepared.sql,
+			parameters: prepared.parameters,
+			duration: Date.now() - startTime,
+			...(options.schemaName !== undefined && {
+				schemaName: options.schemaName,
+			}),
+			...(options.inTransaction !== undefined && {
+				inTransaction: options.inTransaction,
+			}),
+			...(afterHookCtx.correlationId !== undefined && {
+				correlationId: afterHookCtx.correlationId,
+			}),
+		};
 		await runAfterQueryObservers(
 			store.afterQueryObservers,
 			afterCtx,
-			rows,
+			result,
 			options.onObserverError,
 		);
-		// The caller's R is the row list unless afterQuery hooks reshape it.
+		// The caller's R is that result unless afterQuery hooks reshape it.
 		return await runAfterQueryHooks(
 			store.afterQuery,
 			afterCtx,
-			rows as unknown as R,
+			result as unknown as R,
 			options.onHookError,
 		);
 	} catch (error) {
-		if (store.onError.length > 0) {
-			throw await runOnErrorHooks(store.onError, {
-				table,
-				operation: 'select',
-				...(options.inTransaction && { inTransaction: true }),
-				error: normalizeHookError(error),
-				intent,
-				phase: 'afterQuery',
-				sql: prepared.sql,
-			});
-		}
-		throw error;
+		if (store.onError.length === 0) throw error;
+		throw await runOnErrorHooks(store.onError, {
+			table,
+			operation: 'select',
+			...(options.inTransaction && { inTransaction: true }),
+			error: normalizeHookError(error),
+			intent,
+			phase,
+			// Read now: an adapter can record the text it executed.
+			...(prepared !== undefined && { sql: prepared.sql }),
+		});
 	}
 }
 

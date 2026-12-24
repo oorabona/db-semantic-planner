@@ -979,4 +979,41 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 		) as { id: number };
 		expect(prevDecoded.id).toBe(51);
 	});
+
+	it('reports an ordering value it cannot read as a failed execution of the page', async () => {
+		const adapter = createCursorAdapter([{ id: 1 }]);
+		vi.mocked(adapter.execute).mockImplementation(async () => {
+			const row = { id: 1 };
+			recordCursorCells(row, ['not an integer']);
+			return [row as never];
+		});
+		const stages: unknown[] = [];
+		const orm = createOrm({
+			adapter,
+			schema: simpleSchema,
+			hooks: createHookManager()
+				.afterQuery((_ctx, rows) => {
+					stages.push('afterQuery hook');
+					return rows;
+				})
+				.onError((ctx) => {
+					stages.push([ctx.phase, ctx.sql, ctx.error]);
+					return undefined;
+				}),
+		});
+
+		const error = await orm
+			.select('users')
+			.orderBy('id', 'asc')
+			.cursorPaginate({ limit: 1 })
+			.catch((thrown: unknown) => thrown);
+
+		expect(error).toMatchObject({
+			message: expect.stringContaining(
+				"Missing or invalid projected cursor value for 'id'",
+			),
+		});
+		expect(adapter.execute).toHaveBeenCalledOnce();
+		expect(stages).toEqual([['execute', 'SELECT * FROM "users"', error]]);
+	});
 });

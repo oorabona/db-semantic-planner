@@ -846,7 +846,7 @@ saved | select id`.all(),
 			).toBe(false);
 			expect(readErrors).toStrictEqual([
 				[
-					'afterQuery',
+					'execute',
 					`SELECT source.id, source.weight, source.tags FROM ${scope}.source ORDER BY source.weight ASC, source.id ASC LIMIT 2 FOR UPDATE`,
 				],
 			]);
@@ -1044,7 +1044,7 @@ saved | select id`.all();
 				resetWire();
 				await expect(saved()).rejects.toMatchObject({ code: '22P02' });
 				expect(errors.splice(0)).toStrictEqual([
-					[parsed()[2], '22P02', undefined, 'afterQuery'],
+					[parsed()[2], '22P02', undefined, 'execute'],
 				]);
 				await pool.query('SET array_nulls TO on');
 				parse.mockClear();
@@ -1053,8 +1053,14 @@ saved | select id`.all();
 update audit set label = 'touched' where id = 1 | select id | bind written
 saved | select id`.all(),
 				).rejects.toMatchObject({ code: '42P01' });
-				const [failedSql, code, position] = errors.splice(0)[0]!;
-				expect([failedSql, code]).toStrictEqual([parsed()[0], '42P01']);
+				const missingErrors = errors.splice(0);
+				expect(missingErrors).toHaveLength(1);
+				const [failedSql, code, position, phase] = missingErrors[0]!;
+				expect([failedSql, code, phase]).toStrictEqual([
+					parsed()[0],
+					'42P01',
+					'execute',
+				]);
 				expect(failedSql?.slice(Number(position) - 1)).toMatch(
 					new RegExp(`^${scope}\\.missing\\b`),
 				);
@@ -1071,7 +1077,7 @@ saved | select id`.all(),
 				expect(bind.mock.calls[0]?.[0]?.values).toStrictEqual([]);
 				expect(parsed()[1]).toContain('pg_catalog.pg_type');
 				expect(errors.splice(0)).toStrictEqual([
-					[parsed()[1], '08P01', undefined, 'afterQuery'],
+					[parsed()[1], '08P01', undefined, 'execute'],
 				]);
 				parse.mockClear();
 				const rejectedTypeList = vi.fn((row: { fields: (string | null)[] }) => {
@@ -1082,7 +1088,7 @@ saved | select id`.all(),
 					await expect(saved()).rejects.toThrow();
 					expect(rejectedTypeList).toHaveBeenCalledTimes(1);
 					expect(errors.splice(0)).toStrictEqual([
-						[parsed()[0], undefined, undefined, 'afterQuery'],
+						[parsed()[0], undefined, undefined, 'execute'],
 					]);
 					expect(parsed()).toHaveLength(2);
 				} finally {
@@ -1102,7 +1108,7 @@ saved | select id`.all(),
 				expect(parsed()).toHaveLength(3);
 				expect(parsed()[2]).toContain(guardedInput);
 				expect(errors.splice(0)).toStrictEqual([
-					[parsed()[0], undefined, undefined, 'afterQuery'],
+					[parsed()[0], undefined, undefined, 'execute'],
 				]);
 				resetWire();
 				failTransformation = true;
@@ -1119,7 +1125,7 @@ saved | select id`.all(),
 				expect(frameCounts()).toStrictEqual([3, 2, 3, 2]);
 				expect(completed).toStrictEqual(['SELECT 1']);
 				expect(errors.splice(0)).toStrictEqual([
-					[compiled.sql, '22P02', undefined, 'afterQuery'],
+					[compiled.sql, '22P02', undefined, 'execute'],
 				]);
 			} finally {
 				connection.removeListener('commandComplete', onComplete);
@@ -2358,7 +2364,12 @@ insert into copied from saved | select id`.all(),
 				});
 				const failures: unknown[] = [];
 				const hooks = createHookManager().onError((context) => {
-					failures.push([context.operation, context.phase, context.sql]);
+					failures.push([
+						context.operation,
+						context.phase,
+						context.sql,
+						context.inTransaction,
+					]);
 				});
 				const db = createOrm({
 					schema: model,
@@ -2417,17 +2428,19 @@ insert into copied from saved | select id`;
 					);
 					expect(modified).toHaveBeenCalledTimes(1);
 					expect(described).toHaveBeenCalledTimes(missing === 'field' ? 1 : 0);
-					if (missing === 'field') {
-						const executed = sent.mock.calls
-							.map(([statement]) => submittedSql(statement))
-							.find((sql) => sql?.includes('__dbsp_binding_cells'));
-						expect(executed).toBeDefined();
-						expect(failures[0]).toStrictEqual([
-							'select',
-							'afterQuery',
+					// The private column is in the text sent, not in the compiled one.
+					const executed = sent.mock.calls
+						.map(([statement]) => submittedSql(statement))
+						.find((sql) => sql?.includes('__dbsp_binding_cells'));
+					expect(executed).toBeDefined();
+					expect(failures).toStrictEqual([
+						[
+							missing === 'field' ? 'select' : 'update',
+							'execute',
 							executed,
-						]);
-					}
+							true,
+						],
+					]);
 				} finally {
 					sent.mockRestore();
 					connection.removeListener('rowDescription', removeField);

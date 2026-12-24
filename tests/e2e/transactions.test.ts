@@ -14,11 +14,23 @@ import {
 import {
 	createHookManager,
 	createOrm,
+	eq,
 	literal,
+	type OnErrorHook,
 	type OrmInstance,
+	schema,
 } from '@dbsp/core';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from 'vitest';
 import {
 	blogSchema,
 	closeTestDb,
@@ -328,6 +340,122 @@ describe('Transactions', () => {
 				'This PostgreSQL transaction adapter belongs to a transaction that has ended.',
 			);
 		expect((await pool.query(selectRaw, [11])).rows).toEqual([]);
+	});
+
+	describe('stages reported to onError', () => {
+		const entries = schema({
+			raw_statements: {
+				id: { type: 'integer', primaryKey: true },
+				title: 'string',
+			},
+			missing_entries: { id: { type: 'integer', primaryKey: true } },
+		});
+		const setup = async (hooks = createHookManager()) => {
+			const errors: ErrorReceipt[] = [];
+			const orm = createOrm({
+				schema: entries,
+				adapter: createPgAdapter(await getTestPool()),
+				hooks: hooks.onError((ctx) => {
+					errors.push(ctx);
+					return undefined;
+				}),
+			}).withSchema(SCHEMA);
+			return { orm, errors };
+		};
+		type ErrorReceipt = Parameters<OnErrorHook>[0];
+		const stage = (ctx: ErrorReceipt) => [
+			ctx.phase,
+			ctx.sql,
+			'inTransaction' in ctx ? ctx.inTransaction : 'absent',
+		];
+		const caught = (promise: Promise<unknown>) =>
+			promise.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+
+		beforeEach(async () => {
+			await (await getTestPool()).query(
+				`TRUNCATE ${rawTable}; INSERT INTO ${rawTable} VALUES (1, 'kept')`,
+			);
+		});
+		afterEach(async () => {
+			await (await getTestPool()).query(`TRUNCATE ${rawTable}`);
+		});
+
+		it('reports a duplicate key as a failed execution, in and out of a transaction', async () => {
+			const { orm, errors } = await setup();
+			const insert = `INSERT INTO ${SCHEMA}.raw_statements (id, title) VALUES ($1, $2)`;
+			const write = (target: Pick<typeof orm, 'insert'>) =>
+				target
+					.insert('raw_statements')
+					.values({ id: 1, title: 'duplicate' })
+					.execute();
+
+			const outside = await caught(write(orm));
+			let inside: unknown;
+			await caught(
+				orm.transaction(async (tx) => {
+					inside = await caught(write(tx));
+					throw inside;
+				}),
+			);
+
+			expect(outside).toMatchObject({ code: '23505' });
+			expect(inside).toMatchObject({ code: '23505' });
+			expect(errors.map(stage)).toEqual([
+				['execute', insert, 'absent'],
+				['execute', insert, true],
+			]);
+			expect(errors[0]?.error).toBe(outside);
+			expect(errors[1]?.error).toBe(inside);
+			expect(errors[0]).toMatchObject({ schemaName: SCHEMA });
+		});
+
+		it('reports an afterMutation hook that throws after a delete that was stored', async () => {
+			const failure = new Error('after hook failed');
+			const { orm, errors } = await setup(
+				createHookManager().afterMutation(() => {
+					throw failure;
+				}),
+			);
+
+			await expect(
+				orm.delete('raw_statements').where(eq('id', 1)).execute(),
+			).rejects.toBe(failure);
+
+			expect(errors.map(stage)).toEqual([
+				[
+					'afterMutation',
+					`DELETE FROM ${SCHEMA}.raw_statements WHERE raw_statements.id = $1`,
+					'absent',
+				],
+			]);
+			const { rows } = await (await getTestPool()).query(
+				`SELECT id FROM ${rawTable}`,
+			);
+			expect(rows).toEqual([]);
+		});
+
+		it('reports the server error of exists(), in and out of a transaction', async () => {
+			const { orm, errors } = await setup();
+			const outside = await caught(orm.select('missing_entries').exists());
+			let inside: unknown;
+			await caught(
+				orm.transaction(async (tx) => {
+					inside = await caught(tx.select('missing_entries').exists());
+					throw inside;
+				}),
+			);
+			const exists = `SELECT EXISTS (SELECT 1 FROM ${SCHEMA}.missing_entries LIMIT 1) AS "exists"`;
+			expect(outside).toMatchObject({ code: '42P01' });
+			expect(errors.map(stage)).toEqual([
+				['execute', exists, 'absent'],
+				['execute', exists, true],
+			]);
+			expect(errors[0]?.error).toBe(outside);
+			expect(errors[1]?.error).toBe(inside);
+		});
 	});
 
 	describe('Basic transaction', () => {

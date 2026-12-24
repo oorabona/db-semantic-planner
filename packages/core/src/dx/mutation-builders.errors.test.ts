@@ -21,7 +21,7 @@ import {
 } from './errors.js';
 import { literal } from './expressions.js';
 import { eq } from './filters.js';
-import { createHookManager } from './hooks.js';
+import { createHookManager, type ErrorHookContext } from './hooks.js';
 import {
 	DeleteBuilder,
 	InsertBuilder,
@@ -60,7 +60,11 @@ const orm = createOrm({
 }) as unknown as OrmInstanceInternal;
 
 describe('returning matchInput adapter requirements', () => {
-	function setup(supportsMatchInput: boolean, withMeta: boolean) {
+	function setup(
+		supportsMatchInput: boolean,
+		withMeta: boolean,
+		hooks = createHookManager(),
+	) {
 		const base = createMockAdapter();
 		const { executeWithMeta, ...adapter } = base;
 		const execute = vi.fn(async () => []);
@@ -72,6 +76,7 @@ describe('returning matchInput adapter requirements', () => {
 		);
 		const db = createOrm({
 			schema: testSchema,
+			hooks,
 			adapter: {
 				...adapter,
 				capabilities: {
@@ -89,6 +94,7 @@ describe('returning matchInput adapter requirements', () => {
 		return {
 			compileInsert,
 			execute,
+			plain: db.insert('users').values(rows),
 			insert: db.insert('users').values(rows).returning(['id'], options),
 			upsert: db
 				.upsert('users')
@@ -131,6 +137,54 @@ describe('returning matchInput adapter requirements', () => {
 		expect(upsert.dump().sql).toBe('SELECT 1 AS id');
 		await expect(upsert.execute()).rejects.toThrow(`Invalid upsert: ${reason}`);
 		expect(execute).not.toHaveBeenCalled();
+	});
+
+	it('reports a refusal made after compiling as prepare, without SQL', async () => {
+		const log: string[] = [];
+		const errors: ErrorHookContext[] = [];
+		const { insert, compileInsert, execute } = setup(
+			true,
+			false,
+			createHookManager()
+				.beforeMutation(() => {
+					log.push('before');
+					return undefined;
+				})
+				.onError((ctx) => {
+					log.push(`onError after ${compileInsert.mock.calls.length} compile`);
+					errors.push(ctx);
+					return undefined;
+				}),
+		);
+
+		await expect(insert.execute()).rejects.toThrow(
+			'Invalid insert: returning({ matchInput }) needs an adapter that implements executeWithMeta()',
+		);
+
+		expect(log).toEqual(['before', 'onError after 1 compile']);
+		expect(errors.map((ctx) => ctx.phase)).toEqual(['prepare']);
+		expect(errors[0]).not.toHaveProperty('sql');
+		expect(execute).not.toHaveBeenCalled();
+	});
+
+	it('refuses affectedRows() before any hook', async () => {
+		const called = vi.fn();
+		const hooks = createHookManager()
+			.beforeMutation(() => {
+				called();
+				return undefined;
+			})
+			.onError(() => {
+				called();
+				return undefined;
+			});
+		await expect(
+			setup(true, true, hooks).insert.affectedRows(),
+		).rejects.toThrow('needs execute(); affectedRows() is unavailable');
+		await expect(
+			setup(true, false, hooks).plain.affectedRows(),
+		).rejects.toThrow('it does not implement executeWithMeta');
+		expect(called).not.toHaveBeenCalled();
 	});
 });
 

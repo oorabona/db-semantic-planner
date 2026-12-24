@@ -123,11 +123,23 @@ export type MutationHookContext<T = unknown> = {
 	readonly affectedRows?: number;
 };
 
-/** Hook phase identifier */
+/**
+ * The stage of a statement an error left.
+ *
+ * - `beforeQuery`, `beforeMutation`: a before hook, or the check of the context
+ *   it returned
+ * - `prepare`: planning or compiling the statement
+ * - `execute`: running it, or reading the rows it returned
+ * - `hydrate`: adding the included relations to the rows of a read
+ * - `afterQuery`, `afterMutation`: an after hook; the statement had completed
+ */
 export type HookPhase =
 	| 'beforeQuery'
-	| 'afterQuery'
 	| 'beforeMutation'
+	| 'prepare'
+	| 'execute'
+	| 'hydrate'
+	| 'afterQuery'
 	| 'afterMutation';
 
 /**
@@ -139,6 +151,10 @@ export type ErrorHookContext = {
 	readonly error: Error;
 	readonly intent: QueryIntent | MutationIntent;
 	readonly phase: HookPhase;
+	/**
+	 * The SQL of the statement, from `execute` on; absent before. It can hold
+	 * values written into the text with `literal()` or `sql()`.
+	 */
 	readonly sql?: string;
 	readonly inTransaction?: boolean;
 };

@@ -135,7 +135,7 @@ describe('connectionless execution refusal', () => {
 		);
 	});
 
-	it('NQL: refuses before any query hook', async () => {
+	it('NQL: refuses before any hook', async () => {
 		const calls: string[] = [];
 		const adapter = createPgCompileOnlyAdapter({ model: db.model });
 		const execute = vi.spyOn(adapter, 'execute');
@@ -154,6 +154,10 @@ describe('connectionless execution refusal', () => {
 					calls.push('afterQuery');
 					return rows;
 				})
+				.beforeMutation(() => {
+					calls.push('beforeMutation');
+					return undefined;
+				})
 				.onError((ctx) => {
 					calls.push('onError');
 					return ctx.error;
@@ -162,8 +166,57 @@ describe('connectionless execution refusal', () => {
 		await expect(orm.nql`users | select id`.all()).rejects.toThrow(
 			ormConnectionlessMessage('nql().all()'),
 		);
+		await expect(
+			orm.nql`insert into users set name = ${'Ada'}`.run(),
+		).rejects.toThrow(ormConnectionlessMessage('nql().all()'));
 		expect(calls).toEqual([]);
 		expect(execute).not.toHaveBeenCalled();
+	});
+
+	it('NQL program: refuses an adapter without transactions before any hook', async () => {
+		const called = vi.fn();
+		const adapter = createPgCompileOnlyAdapter({ model: db.model });
+		const orm = createOrm({
+			schema: db,
+			adapter: Object.defineProperties(adapter, {
+				transaction: { value: undefined },
+				connectionAvailability: { value: { status: 'available' } },
+			}),
+			hooks: createHookManager()
+				.beforeQuery(called)
+				.beforeMutation(called)
+				.onError(called),
+		});
+		await expect(
+			orm.nql`insert into users set name = ${'Ada'} | select id | bind added
+added | select id`.all(),
+		).rejects.toThrow(
+			'NQL programs with mutation bindings require adapter transaction support',
+		);
+		expect(called).not.toHaveBeenCalled();
+	});
+
+	it('fluent read: reports the refusal to onError as a failed execution', async () => {
+		const stages: unknown[] = [];
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgCompileOnlyAdapter({ model: db.model }),
+			hooks: createHookManager().onError((ctx) => {
+				stages.push([ctx.phase, ctx.sql, ctx.error]);
+				return undefined;
+			}),
+		});
+		const refusal = await orm
+			.select('users')
+			.columns(['id'])
+			.all()
+			.catch((error: unknown) => error);
+		expect(refusal).toMatchObject({
+			message: ormConnectionlessMessage('all()'),
+		});
+		expect(stages).toEqual([
+			['execute', 'SELECT users.id FROM users', refusal],
+		]);
 	});
 
 	it('exists(): refuses uniformly through the execution funnel', async () => {

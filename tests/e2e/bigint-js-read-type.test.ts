@@ -1431,6 +1431,7 @@ saved | select amount`.all(),
 				},
 			});
 			const errors: Error[] = [];
+			const stages: unknown[] = [];
 			const successes: unknown[] = [];
 			let replaceError = false;
 			const hooks = createHookManager()
@@ -1440,7 +1441,7 @@ saved | select amount`.all(),
 				})
 				.onError((context) => {
 					errors.push(context.error);
-					expect(context.phase).toBe('beforeMutation');
+					stages.push([context.phase, context.sql]);
 					return replaceError
 						? new Error('replacement after executed write')
 						: undefined;
@@ -1500,6 +1501,12 @@ saved | select amount`.all(),
 			expect(
 				errors.every((error) => error.message.includes('statement executed')),
 			).toBe(true);
+			expect(stages).toEqual(
+				Array.from({ length: 4 }, () => [
+					'execute',
+					`INSERT INTO ${SCHEMA}.decimal_returning (id, amount) VALUES ($1, $2) RETURNING decimal_returning.amount AS amount`,
+				]),
+			);
 			expect(successes).toEqual([]);
 			expect(await readStored()).toStrictEqual([
 				{ id: 1, amount: '0.1' },

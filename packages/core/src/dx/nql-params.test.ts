@@ -725,8 +725,8 @@ describe('NQL mutation hook lifecycle', () => {
 		const db = createParamTestSchema();
 		const base = createPgCompileOnlyAdapter() as unknown as Adapter;
 		const transformed = new Error('transformed NQL mutation error');
-		let errorTable: string | undefined;
-		let errorOperation: string | undefined;
+		const failure = new Error('adapter failed');
+		const errors: ErrorHookContext[] = [];
 		const adapter: Adapter = {
 			...base,
 			compile<T = unknown>(
@@ -737,12 +737,11 @@ describe('NQL mutation hook lifecycle', () => {
 				return withParameters<T>(compiled, compiled.parameters);
 			},
 			executeWithMeta: async () => {
-				throw new Error('adapter failed');
+				throw failure;
 			},
 		};
 		const hooks = createHookManager().onError((ctx) => {
-			errorTable = ctx.table;
-			errorOperation = ctx.operation;
+			errors.push(ctx);
 			return transformed;
 		});
 		const orm = createOrm({
@@ -754,8 +753,95 @@ describe('NQL mutation hook lifecycle', () => {
 		await expect(
 			orm.nql<unknown>`insert into users set name = ${'Alice'}`.run(),
 		).rejects.toThrow('transformed NQL mutation error');
-		expect(errorTable).toBe('users');
-		expect(errorOperation).toBe('insert');
+		expect(errors).toEqual([
+			expect.objectContaining({
+				table: 'users',
+				operation: 'insert',
+				phase: 'execute',
+				sql: 'INSERT INTO users (name) VALUES ($1)',
+				error: failure,
+			}),
+		]);
+	});
+
+	it('names the stage of an NQL mutation that fails around its execution', async () => {
+		const compileFailure = new Error('compile failed');
+		const hookFailure = new Error('hook failed');
+		const readFailure = new Error('list unreadable');
+		const insert =
+			'INSERT INTO users (name) VALUES ($1) RETURNING users.id AS id';
+		const run = async (
+			hooks: ReturnType<typeof createHookManager>,
+			compileFails = false,
+		) => {
+			const base = createPgCompileOnlyAdapter() as unknown as Adapter;
+			const executeWithMeta = vi.fn(async () => ({
+				rows: [{ id: 1 }],
+				rowCount: 1,
+			}));
+			const errors: ErrorHookContext[] = [];
+			const orm = createOrm({
+				schema: createParamTestSchema(),
+				adapter: {
+					...base,
+					compile: ((input, options) => {
+						if (compileFails) throw compileFailure;
+						return base.compile(input, options);
+					}) as Adapter['compile'],
+					executeWithMeta,
+				} as unknown as Adapter,
+				hooks: hooks.onError((ctx) => {
+					errors.push(ctx);
+					return undefined;
+				}),
+			});
+			const outcome =
+				await orm.nql`insert into users set name = ${'Ada'} | select id`
+					.all()
+					.catch((error: unknown) => error);
+			return {
+				outcome,
+				executions: executeWithMeta.mock.calls.length,
+				errors: errors.map((ctx) => [
+					ctx.phase,
+					'sql' in ctx ? ctx.sql : 'no sql member',
+					ctx.error,
+				]),
+			};
+		};
+
+		expect(await run(createHookManager(), true)).toEqual({
+			outcome: compileFailure,
+			executions: 0,
+			errors: [['prepare', 'no sql member', compileFailure]],
+		});
+		expect(
+			await run(
+				createHookManager().afterMutation(() => {
+					throw hookFailure;
+				}),
+			),
+		).toEqual({
+			outcome: hookFailure,
+			executions: 1,
+			errors: [['afterMutation', insert, hookFailure]],
+		});
+		// The statement's result is built from the list the hook returned.
+		expect(
+			await run(
+				createHookManager().afterMutation((_ctx, rows) => {
+					const unreadable = [...(rows as readonly unknown[])];
+					unreadable[Symbol.iterator] = () => {
+						throw readFailure;
+					};
+					return unreadable as typeof rows;
+				}),
+			),
+		).toEqual({
+			outcome: readFailure,
+			executions: 1,
+			errors: [['afterMutation', insert, readFailure]],
+		});
 	});
 });
 
@@ -1948,13 +2034,13 @@ active_users | select id, name`.all();
 		]);
 		expect(seen).toEqual([
 			'beforeQuery:undefined:before failed',
-			'afterQuery:"SELECT users.id FROM users":connection lost',
+			'execute:"SELECT users.id FROM users":connection lost',
 			'afterQuery:"SELECT users.id FROM users":after failed',
-			'afterQuery:"SELECT users.id FROM users":connection lost',
+			'execute:"SELECT users.id FROM users":connection lost',
 		]);
 	});
 
-	it('does not route a compile failure', async () => {
+	it('routes a compile failure to onError as prepare, without SQL', async () => {
 		const db = createParamTestSchema();
 		const { adapter, log } = recorder();
 		const failure = new Error('compile failed');
@@ -1965,11 +2051,18 @@ active_users | select id, name`.all();
 		const orm = createOrm({
 			schema: db,
 			adapter,
-			hooks: createHookManager().onError(onError),
+			hooks: createHookManager()
+				.beforeQuery(() => {
+					log.push('before');
+				})
+				.onError(onError),
 		});
 		await expect(orm.nql`users | select id`.all()).rejects.toBe(failure);
-		expect(onError).not.toHaveBeenCalled();
-		expect(log).toEqual([]);
+		expect(onError).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ phase: 'prepare', error: failure }),
+		);
+		expect(onError.mock.calls[0]?.[0]).not.toHaveProperty('sql');
+		expect(log).toEqual(['before']);
 	});
 
 	it('runs no hook for plan and dump', async () => {
