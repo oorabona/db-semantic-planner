@@ -163,15 +163,15 @@ describe('schema-scoped DDL guard', () => {
 		]);
 	});
 
-	it('does not throw for public managed enums', () => {
-		const model = makeModel(
-			[],
-			[{ name: 'status', schema: 'public', values: ['active'] }],
-		);
+	it('qualifies public managed enums and counts them as scope once tables follow', () => {
+		const status = { name: 'status', schema: 'public', values: ['active'] };
 
-		expect(generateDDL(model)).toEqual([
-			`CREATE TYPE "status" AS ENUM ('active');`,
+		expect(generateDDL(makeModel([], [status]))).toEqual([
+			`CREATE TYPE "public"."status" AS ENUM ('active');`,
 		]);
+		expect(() =>
+			generateDDL(makeModel([makeTable([])], [status])),
+		).toThrowError(expectedModelMessage(['public']));
 	});
 
 	it('does not count scoped enum DDL when enum types are capability-filtered', () => {

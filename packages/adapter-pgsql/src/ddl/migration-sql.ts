@@ -61,6 +61,7 @@ import {
 } from './index-render.js';
 import {
 	formatSqlDefault,
+	qualifyEnumType,
 	quoteCollation,
 	quoteExtensionName,
 	quoteIdent,
@@ -109,18 +110,6 @@ function qualifyTable(table: string, schemaName?: string): string {
 	return schemaName
 		? `${quoteIdent(schemaName, 'schema')}.${quoteIdent(table, 'table')}`
 		: quoteIdent(table, 'table');
-}
-
-function qualifyEnumType(enumDef: EnumIR, schemaName?: string): string {
-	const effectiveSchema = schemaName ?? enumDef.schema;
-	if (
-		effectiveSchema &&
-		effectiveSchema !== 'public' &&
-		effectiveSchema !== 'pg_catalog'
-	) {
-		return `${quoteIdent(effectiveSchema, 'alias')}.${quoteIdent(enumDef.name, 'alias')}`;
-	}
-	return quoteIdent(enumDef.name, 'alias');
 }
 
 function buildDoBlock(body: string): string {

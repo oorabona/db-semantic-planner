@@ -3425,6 +3425,11 @@ describe('ENUM types', () => {
 			'CREATE TYPE "ignored"."status" AS ENUM (\'active\', \'inactive\');',
 			'ALTER TYPE "ignored"."status" ADD VALUE IF NOT EXISTS \'pending\' AFTER \'inactive\';',
 		]);
+		expect(generateMigrationSQL(diff, { schemaName: 'public' })).toEqual([
+			'DROP TYPE "public"."status" CASCADE;',
+			'CREATE TYPE "public"."status" AS ENUM (\'active\', \'inactive\');',
+			'ALTER TYPE "public"."status" ADD VALUE IF NOT EXISTS \'pending\' AFTER \'inactive\';',
+		]);
 	});
 
 	it('should use explicit schemaName for enum DOWN SQL', () => {
@@ -3446,6 +3451,9 @@ describe('ENUM types', () => {
 
 		expect(generateDownSQL(diff, { schemaName: 'tenant_1' })).toEqual([
 			'DROP TYPE IF EXISTS "tenant_1"."status" CASCADE;',
+		]);
+		expect(generateDownSQL(diff, { schemaName: 'public' })).toEqual([
+			'DROP TYPE IF EXISTS "public"."status" CASCADE;',
 		]);
 	});
 

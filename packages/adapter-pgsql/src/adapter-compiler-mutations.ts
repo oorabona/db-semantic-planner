@@ -684,11 +684,7 @@ function getColumnTypes(
 			const authored = columnIR.originalDbType?.trim();
 			const renderedType =
 				authored !== undefined && authored !== ''
-					? validateDbType(
-							renderColumnDbType(columnIR, targetSchema, {
-								qualifyTargetPublic: true,
-							}),
-						)
+					? validateDbType(renderColumnDbType(columnIR, targetSchema))
 					: columnIR.type;
 			const transportType = splitDbType(renderedType).isArray
 				? arrayAssignmentBaseType(renderedType)
@@ -3066,9 +3062,7 @@ function compileMatchInput(
 			return refuse(
 				`cannot be used when a row sets the generated column '${column}', which OVERRIDING SYSTEM VALUE would let through`,
 			);
-		const rendered = renderColumnDbType(modelColumn, deps.schemaName, {
-			qualifyTargetPublic: true,
-		});
+		const rendered = renderColumnDbType(modelColumn, deps.schemaName);
 		const catalogType = modelColumn.originalPgCatalogTypeName;
 		const hasDeclaredType = !!modelColumn.originalDbType?.trim();
 		let declared = rendered;

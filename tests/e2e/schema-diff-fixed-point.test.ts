@@ -145,6 +145,10 @@ function fkCoverageModel(prefix: string): ModelIR {
 	]);
 }
 
+/** The statement without the advice comment that precedes a DROP. */
+const executableSql = (statement: string): string =>
+	statement.replace(/^-- Before dropping [^\n]*\n/u, '');
+
 describe('#797 schema-diff fixed points (real PG)', () => {
 	let adapter: Awaited<ReturnType<typeof createPgsqlAdapterForSchema>>;
 
@@ -213,8 +217,6 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			});
 		const lookupName = 'idx_children_parent_id';
 		const qualified = (name: string) => `"${SCHEMA}"."${name}"`;
-		const executableSql = (statement: string) =>
-			statement.replace(/^-- Before dropping [^\n]*\n/u, '');
 		const comparePhysical = (input: PgPhysicalModel) =>
 			comparePhysicalDatabase(adapter, input, {
 				ignoreUnmanagedExtensions: true,
@@ -2863,6 +2865,107 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 		expect(
 			(await changes(desired)).changes.map((change) => change.kind),
 		).toEqual(['create_index', 'drop_index']);
+	});
+
+	it('creates, retypes and drops public custom types behind homonyms on the search_path (#1664, #1680)', async () => {
+		const pool = await getTestPool();
+		const client = await pool.connect();
+		const shadow = `${SCHEMA}_type_shadow`;
+		const typedBy = (type: string): ModelIR =>
+			model(
+				[
+					table('p1664_paints', [
+						column('color', 'string', {
+							originalDbType: type,
+							originalDbTypeSchema: 'public',
+							originalDbTypeSchemaScope: 'target',
+						}),
+					]),
+				],
+				[{ name: 'p1664_shade', schema: 'public', values: ['red'] }],
+			);
+		// `public` also holds the objects of other files: keep this test's own.
+		const migration = async (desired: ModelIR): Promise<readonly string[]> => {
+			const diff = await comparePgDatabaseSchema(adapter, desired, {
+				schema: 'public',
+			});
+			return generateMigrationSQL(
+				{
+					...diff,
+					changes: diff.changes.filter((change) =>
+						JSON.stringify([change.table, change.details]).includes('p1664_'),
+					),
+				},
+				{ schemaName: 'public' },
+			);
+		};
+		const columnType = async () =>
+			(
+				await client.query(
+					`SELECT n.nspname || '.' || t.typname AS type
+					 FROM pg_attribute a
+					 JOIN pg_type t ON t.oid = a.atttypid
+					 JOIN pg_namespace n ON n.oid = t.typnamespace
+					 WHERE a.attrelid = 'public.p1664_paints'::regclass AND a.attname = 'color'`,
+				)
+			).rows;
+		await createSchema(shadow);
+		try {
+			await client.query(`
+				CREATE TYPE "${shadow}".p1664_shade AS ENUM ('blue');
+				CREATE DOMAIN "${shadow}".p1664_tone AS text;
+				CREATE DOMAIN public.p1664_tone AS text;
+				SET search_path = "${shadow}", public;
+			`);
+			const created = generatePhysicalDDL(
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: typedBy('p1664_shade'),
+					schema: 'public',
+				}),
+			);
+			expect(created).toEqual([
+				`CREATE TYPE "public"."p1664_shade" AS ENUM ('red');`,
+				'CREATE TABLE "public"."p1664_paints" (\n  "color" "public".p1664_shade NOT NULL\n);',
+			]);
+			for (const statement of created) await client.query(statement);
+			await client.query(
+				`INSERT INTO public.p1664_paints (color) VALUES ('red')`,
+			);
+			expect(await columnType()).toEqual([{ type: 'public.p1664_shade' }]);
+
+			const retyped = await migration(typedBy('p1664_tone'));
+			expect(retyped.map(executableSql)).toEqual([
+				'ALTER TABLE "public"."p1664_paints" ALTER COLUMN "color" TYPE "public".p1664_tone;',
+			]);
+			for (const statement of retyped) await client.query(statement);
+			expect(await columnType()).toEqual([{ type: 'public.p1664_tone' }]);
+			expect(await migration(typedBy('p1664_tone'))).toEqual([]);
+
+			const dropped = await migration(
+				model([...typedBy('p1664_tone').tables.values()]),
+			);
+			expect(dropped.map(executableSql)).toEqual([
+				'DROP TYPE "public"."p1664_shade" CASCADE;',
+			]);
+			for (const statement of dropped) await client.query(statement);
+			expect(
+				(
+					await client.query(
+						`SELECT to_regtype('public.p1664_shade')::text AS target,
+						        to_regtype($1) IS NOT NULL AS homonym`,
+						[`"${shadow}".p1664_shade`],
+					)
+				).rows,
+			).toEqual([{ target: null, homonym: true }]);
+		} finally {
+			await client.query('RESET search_path');
+			client.release();
+			await pool.query(
+				'DROP TABLE IF EXISTS public.p1664_paints; DROP TYPE IF EXISTS public.p1664_shade; DROP DOMAIN IF EXISTS public.p1664_tone;',
+			);
+			await dropSchema(shadow);
+		}
 	});
 
 	it('preserves separators in enum labels', async () => {
