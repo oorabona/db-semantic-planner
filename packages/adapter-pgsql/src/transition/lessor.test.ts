@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import {
 	acquireExclusiveTransitionLease,
 	markTransitionClientCompromised,
@@ -7,6 +8,7 @@ import { Client, Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import { evaluatePgExecutionContract } from './execution-contract.js';
 import {
+	acquirePgTransitionClient,
 	createPgTransitionLessor,
 	isDeadPgConnectionError,
 	withPgTransitionRunLock,
@@ -811,6 +813,47 @@ describe('withPgTransitionRunLock cleanup', () => {
 		});
 	});
 
+	it.each(['FATAL', 'FATALE'])(
+		'keeps the result when the session ends during the unlock: %s',
+		async (severity) => {
+			const ended = Object.assign(
+				new Error('terminating connection due to idle-session timeout'),
+				{ severity, code: '57P05' },
+			);
+			const client = {
+				query: vi.fn(async (sql: string) => {
+					if (sql.includes('pg_try_advisory_lock'))
+						return { rows: [{ locked: true }] };
+					if (sql === 'SHOW client_encoding')
+						return { rows: [{ client_encoding: 'UTF8' }] };
+					if (sql.includes('FROM pg_catalog.pg_locks'))
+						return {
+							rows: [
+								{
+									run_lock_held: true,
+									session_user: 'dbsp',
+									current_user: 'dbsp',
+									standard_conforming_strings: 'on',
+									search_path: 'public',
+									client_encoding: 'UTF8',
+									time_zone: 'Etc/UTC',
+								},
+							],
+						};
+					if (sql.includes('pg_advisory_unlock')) throw ended;
+					return { rows: [] };
+				}),
+				release: vi.fn(),
+			};
+			const pool = { connect: vi.fn(async () => client) } as unknown as Pool;
+
+			await expect(
+				withPgTransitionRunLock(pool, 'run:ended', async () => 'done'),
+			).resolves.toEqual({ kind: 'acquired', value: 'done' });
+			expect(client.release.mock.calls).toEqual([[ended]]);
+		},
+	);
+
 	it('preserves the primary result and skips unlock after the locked backend dies', async () => {
 		const dead = Object.assign(
 			new Error(
@@ -1213,5 +1256,43 @@ describe('withPgTransitionRunLock statement origin', () => {
 
 		expect(client.query).not.toHaveBeenCalledWith('SELECT 1', undefined);
 		expect(client.release).toHaveBeenCalledWith(expect.any(Error));
+	});
+});
+
+describe('acquirePgTransitionClient on a server that translates its replies', () => {
+	it('refuses statements only once the driver confirms the loss', async () => {
+		const reply = Object.assign(new Error('session terminée'), {
+			severity: 'FATALE',
+			code: '57P01',
+		});
+		let replied = false;
+		const client = Object.assign(new EventEmitter(), {
+			query: vi.fn(async (sql: string) => {
+				if (sql === 'SELECT ended' && !replied) {
+					replied = true;
+					throw reply;
+				}
+				if (sql === 'SHOW client_encoding')
+					return { rows: [{ client_encoding: 'UTF8' }] };
+				return { rows: [{ n: 1 }] };
+			}),
+			release: vi.fn(),
+		});
+		const lease = await acquirePgTransitionClient({
+			connect: async () => client,
+		} as unknown as Pool);
+
+		await expect(lease.query('SELECT ended')).rejects.toBe(reply);
+		await expect(lease.query('SELECT 1')).resolves.toMatchObject({
+			rows: [{ n: 1 }],
+		});
+		client.emit('error', new Error('Connection terminated unexpectedly'));
+		await expect(lease.query('SELECT 1')).rejects.toMatchObject({
+			message:
+				'PostgreSQL connection lost while dbsp held it: session terminée',
+			cause: reply,
+		});
+		await lease.release();
+		expect(client.release.mock.calls).toEqual([[reply]]);
 	});
 });

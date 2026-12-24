@@ -41,9 +41,9 @@ A table declared `replace: true` is replaced by a reviewed `DROP TABLE` then
 presented plan. The replacement keeps nothing the declaration does not hold,
 such as grants or objects dbsp does not declare. When `apply` plans a
 replacement, it refuses it if the declared table also carries foreign keys,
-indexes, CHECK constraints, comments, row-level security or policies, which
-that `CREATE TABLE` does not create, and names each one: remove
-`replace: true` and let the plan change the table (to re-create it, drop the
+indexes, CHECK constraints, UNIQUE constraints over several columns, comments,
+row-level security or policies, which that `CREATE TABLE` does not create, and
+names each one: remove `replace: true` and let the plan change the table (to re-create it, drop the
 table first). It also refuses a replacement whose columns `dbCasing` renames,
 and one of a table another declared table has a foreign key to, since
 `DROP TABLE` would break it. `apply` does not create comments, row-level
@@ -58,6 +58,15 @@ For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and
 the target schema. The resulting physical names are used for declarations and
 transition planning; commands do not remap declared names themselves.
+
+`apply` adds a [UNIQUE constraint over several columns](/guide/schema#unique-constraints-over-several-columns)
+that a managed table lacks, before the foreign keys that need it, and refuses one
+that differs from the database. `plan` stores no plan while such a constraint is
+missing or different, and names it. `verify` reports both as errors
+(`missing_unique_constraint`, `unique_constraint_mismatch`).
+
+A file written by `introspect --db-casing preserve` keeps the database's column
+names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.
 
 ## Startup convergence
 

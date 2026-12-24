@@ -36,6 +36,7 @@ import {
 	pgUniqueConstraintName,
 } from '../physical-model/index.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
+import { sqlStringLiteral } from '../sql-string-literal.js';
 import {
 	assertString,
 	escapeDiagnosticText,
@@ -86,6 +87,12 @@ import {
 	MIGRATION_SCHEMA_SCOPE_SUBJECT,
 } from './schema-scope.js';
 import { mapColumnType, mapOnDeleteAction } from './type-mapping.js';
+import {
+	addUniqueConstraintSQL,
+	dropUniqueConstraintSQL,
+	uniqueConstraintForChange,
+	uniqueConstraintIndexSpec,
+} from './unique-constraint.js';
 
 // ── Helpers ─────────────────────────────────────────────────────
 
@@ -389,6 +396,7 @@ function isChangeSupported(
 			return isValidateConstraintSupported(change, caps);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'unique_constraint_mismatch':
 			return true;
 		case 'add_comment':
 		case 'drop_comment':
@@ -672,6 +680,10 @@ function claimedRelationNames(
 				? [requiredPhysicalIndexName(index, change.table, schemaName)]
 				: [];
 		}
+		case 'add_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return constraint ? [constraint.name] : [];
+		}
 		case 'add_primary_key':
 			return [
 				(change.meta?.name as string | undefined) ??
@@ -753,7 +765,7 @@ function buildCreateIndexSpec(
  * 6.  CREATE tables
  * 7.  ADD columns
  * 8.  ALTER columns (type, nullable, default)
- * 9.  ADD primary keys / column UNIQUE constraints
+ * 9.  ADD primary keys / UNIQUE constraints
  * 10. ADD FK constraints (must add after referenced tables exist)
  * 11. ALTER FK (drop + re-add)
  * 12. CREATE indexes
@@ -777,7 +789,17 @@ export function generateMigrationSQL(
 			? (buildCreateIndexSpec(change, schemaName) ?? [])
 			: [],
 	);
-	assertCreateIndexesSupported(createIndexSpecs, indexContext);
+	const uniqueConstraintSpecs = changes.flatMap((change) => {
+		const constraint =
+			change.kind === 'add_unique_constraint'
+				? uniqueConstraintForChange(change)
+				: undefined;
+		return constraint ? [uniqueConstraintIndexSpec(constraint)] : [];
+	});
+	assertCreateIndexesSupported(
+		[...createIndexSpecs, ...uniqueConstraintSpecs],
+		indexContext,
+	);
 	const paired = options?.separateIndexReplacementSteps
 		? new Map<SchemaChange, SchemaChange[]>()
 		: indexReplacementPairs(changes);
@@ -794,7 +816,7 @@ export function generateMigrationSQL(
 		[], // 6: create table
 		[], // 7: add column
 		[], // 8: alter column
-		[], // 9: add PK / column UNIQUE constraint
+		[], // 9: add PK / UNIQUE constraint
 		[], // 10: create index
 		[], // 11: add FK
 		[], // 12: alter FK (drop + re-add)
@@ -888,6 +910,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 			return 8;
 		case 'alter_column_unique':
 		case 'add_primary_key':
+		case 'add_unique_constraint':
 			return 9;
 		case 'create_index':
 			return 10;
@@ -907,6 +930,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 			return 16;
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'unique_constraint_mismatch':
 			return 16;
 		case 'enable_rls':
 		case 'disable_rls':
@@ -1202,7 +1226,7 @@ function upCreateEnum(
 	const values = enumDef.values
 		.map((v) => {
 			validateEnumLabel(v, 'enum value');
-			return `'${v.replace(/'/g, "''")}'`;
+			return sqlStringLiteral(v);
 		})
 		.join(', ');
 	return `CREATE TYPE ${enumName} AS ENUM (${values});`;
@@ -1220,9 +1244,8 @@ function upAlterEnumAddValue(
 	const enumName = qualifyEnumType(enumDef, schemaName);
 	validateEnumLabel(value, 'enum value');
 	if (after !== undefined) validateEnumLabel(after, 'enum AFTER position');
-	const escaped = value.replace(/'/g, "''");
-	const position = after ? ` AFTER '${after.replace(/'/g, "''")}'` : '';
-	return `ALTER TYPE ${enumName} ADD VALUE IF NOT EXISTS '${escaped}'${position};`;
+	const position = after ? ` AFTER ${sqlStringLiteral(after)}` : '';
+	return `ALTER TYPE ${enumName} ADD VALUE IF NOT EXISTS ${sqlStringLiteral(value)}${position};`;
 }
 
 function upDropEnum(
@@ -1297,11 +1320,11 @@ function upAddComment(change: SchemaChange, schemaName?: string): string {
 	const comment = change.meta?.comment as string;
 	const target = change.meta?.target as string;
 	assertString(comment, 'migration comment');
-	const escaped = comment.replace(/'/g, "''");
+	const literal = sqlStringLiteral(comment);
 	if (target === 'table') {
-		return `COMMENT ON TABLE ${qualifyTable(change.table, schemaName)} IS '${escaped}';`;
+		return `COMMENT ON TABLE ${qualifyTable(change.table, schemaName)} IS ${literal};`;
 	}
-	return `COMMENT ON COLUMN ${qualifyTable(change.table, schemaName)}.${quoteIdent(change.column!, 'alias')} IS '${escaped}';`;
+	return `COMMENT ON COLUMN ${qualifyTable(change.table, schemaName)}.${quoteIdent(change.column!, 'alias')} IS ${literal};`;
 }
 
 function upSequenceName(
@@ -1373,10 +1396,15 @@ function changeToUpSQL(
 			return upDropIndex(change, schemaName, indexContext);
 		case 'add_check_constraint':
 			return upAddCheckConstraint(change, schemaName);
+		case 'add_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return constraint && addUniqueConstraintSQL(constraint, schemaName);
+		}
 		case 'validate_constraint':
 			return upValidateConstraint(change, schemaName);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'unique_constraint_mismatch':
 			// Diagnostic only: the repair is the operator's, no SQL is rendered.
 			return undefined;
 		case 'drop_check_constraint': {
@@ -1753,6 +1781,14 @@ function changeToDownSQL(
 			};
 		}
 
+		case 'add_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return {
+				sql: constraint && dropUniqueConstraintSQL(constraint, schemaName),
+				destructive: true,
+			};
+		}
+
 		case 'drop_check_constraint': {
 			const check = change.meta?.check as CheckConstraintIR | undefined;
 			if (!check) return { sql: undefined, destructive: true };
@@ -1800,7 +1836,7 @@ function changeToDownSQL(
 			const values = enumDef.values
 				.map((v) => {
 					validateEnumLabel(v, 'enum value');
-					return `'${v.replace(/'/g, "''")}'`;
+					return sqlStringLiteral(v);
 				})
 				.join(', ');
 			return {
@@ -1884,16 +1920,16 @@ function changeToDownSQL(
 			if (previousComment !== undefined && previousComment !== null) {
 				assertString(previousComment, 'previous migration comment');
 				if (previousComment.length > 0) {
-					const escaped = previousComment.replace(/'/g, "''");
+					const literal = sqlStringLiteral(previousComment);
 					if (target === 'table') {
 						return {
-							sql: `COMMENT ON TABLE ${qualifyTable(change.table, schemaName)} IS '${escaped}';`,
+							sql: `COMMENT ON TABLE ${qualifyTable(change.table, schemaName)} IS ${literal};`,
 							// Allowlisted: restores the recorded prior table comment.
 							destructive: false,
 						};
 					}
 					return {
-						sql: `COMMENT ON COLUMN ${qualifyTable(change.table, schemaName)}.${quoteIdent(change.column!, 'alias')} IS '${escaped}';`,
+						sql: `COMMENT ON COLUMN ${qualifyTable(change.table, schemaName)}.${quoteIdent(change.column!, 'alias')} IS ${literal};`,
 						// Allowlisted: restores the recorded prior column comment.
 						destructive: false,
 					};
@@ -1919,17 +1955,17 @@ function changeToDownSQL(
 			// warning path rather than throwing in assertString.
 			if (comment !== undefined && comment !== null) {
 				assertString(comment, 'migration comment');
-				const escaped = comment.replace(/'/g, "''");
+				const literal = sqlStringLiteral(comment);
 				if (target === 'table') {
 					return {
-						sql: `COMMENT ON TABLE ${qualifyTable(change.table, schemaName)} IS '${escaped}';`,
+						sql: `COMMENT ON TABLE ${qualifyTable(change.table, schemaName)} IS ${literal};`,
 						// Allowlisted: re-adds the dropped table comment from metadata.
 						destructive: false,
 					};
 				}
 				if (target === 'column') {
 					return {
-						sql: `COMMENT ON COLUMN ${qualifyTable(change.table, schemaName)}.${quoteIdent(change.column!, 'alias')} IS '${escaped}';`,
+						sql: `COMMENT ON COLUMN ${qualifyTable(change.table, schemaName)}.${quoteIdent(change.column!, 'alias')} IS ${literal};`,
 						// Allowlisted: re-adds the dropped column comment from metadata.
 						destructive: false,
 					};
@@ -2020,6 +2056,7 @@ function changeToDownSQL(
 
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'unique_constraint_mismatch':
 			return { sql: undefined, destructive: false };
 		case 'validate_constraint':
 			// DOWN: VALIDATE CONSTRAINT cannot be reversed in PostgreSQL
@@ -2114,7 +2151,7 @@ export function generateDownMigrationSQL(
 		[], // 6: create table
 		[], // 7: add column
 		[], // 8: alter column
-		[], // 9: add PK / column UNIQUE constraint
+		[], // 9: add PK / UNIQUE constraint
 		[], // 10: create index
 		[], // 11: add FK
 		[], // 12: alter FK (drop + re-add)

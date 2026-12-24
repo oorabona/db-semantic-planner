@@ -19470,6 +19470,271 @@ describe('PostgreSQL schema migration', () => {
 				}),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
+
+		describe('declared multi-column UNIQUE constraints (#1763)', () => {
+			const pair = {
+				name: 'employees_pair',
+				columns: ['area', 'code'],
+			} as const;
+			const employees = (
+				uniqueConstraints: TableIR['uniqueConstraints'],
+				extra: Partial<TableIR> = {},
+			): TableIR => ({
+				name: 'employees',
+				columns: [
+					intColumn('area'),
+					intColumn('code'),
+					intColumn('note', true),
+				],
+				primaryKey: ['area', 'code'],
+				foreignKeys: [],
+				indexes: [],
+				...(uniqueConstraints ? { uniqueConstraints } : {}),
+				...extra,
+			});
+			/** A table whose foreign key needs the unique key (code, area). */
+			const badges: TableIR = {
+				name: 'badges',
+				columns: [
+					intColumn('id'),
+					intColumn('code', true),
+					intColumn('badge_area', true),
+				],
+				primaryKey: 'id',
+				foreignKeys: [
+					{
+						columns: ['code', 'badge_area'],
+						references: { table: 'staff', columns: ['code', 'area'] },
+					},
+				],
+				indexes: [{ name: 'badges_code', columns: ['code', 'badge_area'] }],
+			};
+			const staff = (
+				uniqueConstraints: TableIR['uniqueConstraints'],
+			): TableIR => ({
+				name: 'staff',
+				columns: [intColumn('id'), intColumn('area'), intColumn('code')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+				...(uniqueConstraints ? { uniqueConstraints } : {}),
+			});
+			const staffKey = { name: 'staff_key', columns: ['code', 'area'] };
+
+			const migrate = async (
+				desired: ModelIR,
+				{ schema: target, ...options }: MigratePgOptions & { schema: string },
+			) =>
+				migratePg(
+					await getTestPool(),
+					{
+						physical: createPgPhysicalModel({
+							mode: 'logical',
+							model: desired,
+							schema: target,
+						}),
+					},
+					options,
+				);
+			async function created(tables: readonly TableIR[]) {
+				const target = await indexSchema();
+				await expect(
+					migrate(model(tables), { schema: target, initialize: 'pristine' }),
+				).resolves.toMatchObject({ kind: 'applied' });
+				return target;
+			}
+
+			async function badgeKeys(target: string) {
+				const pool = await getTestPool();
+				return (
+					await pool.query<{ name: string; definition: string }>(
+						`SELECT conname AS name, replace(pg_get_constraintdef(oid), $1 || '.', '') AS definition FROM pg_constraint
+						  WHERE conrelid = ($1 || '.badges')::regclass AND contype = 'f'`,
+						[target],
+					)
+				).rows.map(({ name, definition }) => `${name} | ${definition}`);
+			}
+			const BADGE_KEY =
+				'fk_badges_code_badge_area | FOREIGN KEY (code, badge_area) REFERENCES staff(code, area)';
+
+			async function uniques(target: string) {
+				const pool = await getTestPool();
+				return (
+					await pool.query<{ name: string; definition: string }>(
+						`SELECT conname AS name, pg_get_constraintdef(oid) AS definition FROM pg_constraint
+						  WHERE connamespace = $1::regnamespace AND contype = 'u' AND conrelid::regclass::text NOT LIKE '%dbsp\\_%'
+						  ORDER BY conname`,
+						[target],
+					)
+				).rows.map(({ name, definition }) => `${name} | ${definition}`);
+			}
+
+			it('creates them with their table, one of them on the primary-key columns', async () => {
+				const tables = [
+					employees([
+						pair,
+						{
+							name: 'Employees "note"',
+							columns: ['note', 'area'],
+							include: ['code'],
+							nullsNotDistinct: true,
+							initiallyDeferred: true,
+						},
+					]),
+				];
+				const target = await created(tables);
+				expect(await uniques(target)).toEqual([
+					'Employees "note" | UNIQUE NULLS NOT DISTINCT (note, area) INCLUDE (code) DEFERRABLE INITIALLY DEFERRED',
+					'employees_pair | UNIQUE (area, code)',
+				]);
+				await expect(
+					projectsManaged(target, 'constraint', 'employees_pair', 'employees'),
+				).resolves.toBe(true);
+				await expect(
+					migrate(model(tables), {
+						schema: target,
+						mode: 'check',
+					}),
+				).resolves.toEqual({ kind: 'no-drift' });
+				// The same database under a schema that declares neither.
+				await expect(
+					migrate(model([employees(undefined)]), {
+						schema: target,
+						mode: 'check',
+					}),
+				).resolves.toEqual({ kind: 'no-drift' });
+			});
+
+			it('refuses to add or change one on an existing table', async () => {
+				const target = await created([employees(undefined)]);
+				const pool = await getTestPool();
+				await expect(
+					migrate(model([employees([pair])]), {
+						schema: target,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: 'converge refuses change add_unique_constraint',
+				});
+				expect(await uniques(target)).toEqual([]);
+				await pool.query(
+					`ALTER TABLE "${target}".employees ADD CONSTRAINT employees_pair UNIQUE (code, area)`,
+				);
+				const refused = await refusalOf(
+					migrate(model([employees([pair])]), {
+						schema: target,
+					}),
+				);
+				expect(refused.refusal).toBe('unsupported-change');
+				expect(refused.detail).toContain(
+					'UNIQUE constraint "employees_pair" on "employees" is declared as UNIQUE ("area", "code"); the database has that name on UNIQUE ("code", "area")',
+				);
+				expect(await uniques(target)).toEqual([
+					'employees_pair | UNIQUE (code, area)',
+				]);
+			});
+
+			it('refuses to adopt a table that lacks one', async () => {
+				const target = await created([staff(undefined)]);
+				const pool = await getTestPool();
+				await pool.query(
+					`CREATE TABLE "${target}".employees (area integer NOT NULL, code integer NOT NULL, note integer, CONSTRAINT pk_employees PRIMARY KEY (area, code))`,
+				);
+				const refused = await refusalOf(
+					migrate(
+						model([staff(undefined), employees([pair], { adopt: true })]),
+						{ schema: target },
+					),
+				);
+				expect(refused).toMatchObject({
+					refusal: 'adoption-refused',
+					changes: [{ kind: 'add_unique_constraint', table: 'employees' }],
+				});
+				await expect(
+					projectsManaged(target, 'table', 'employees'),
+				).resolves.toBe(false);
+				expect(await uniques(target)).toEqual([]);
+				await expect(
+					migrate(
+						model([staff(undefined), employees(undefined, { adopt: true })]),
+						{ schema: target },
+					),
+				).resolves.toMatchObject({ kind: 'applied' });
+			});
+
+			const withBadges = (
+				key: TableIR['uniqueConstraints'],
+				...others: readonly TableIR[]
+			) => model([...others, staff(key), badges]);
+
+			it('makes a new foreign key depend on the step that adds its key', async () => {
+				const target = await created([parentTable()]);
+				const desired = withBadges([staffKey], parentTable());
+				const planned = plannedSteps(
+					await migrate(desired, {
+						schema: target,
+						mode: 'check',
+					}),
+				);
+				const key = planned.find(
+					({ kind }) => kind === 'add_unique_constraint',
+				);
+				const fk = planned.find(({ kind }) => kind === 'add_foreign_key');
+				expect(key).toBeDefined();
+				expect(fk?.dependencyOrder).toContain(key?.stepKey);
+				await expect(
+					migrate(desired, { schema: target }),
+				).resolves.toMatchObject({ kind: 'applied' });
+				expect(await uniques(target)).toEqual([
+					'staff_key | UNIQUE (code, area)',
+				]);
+				expect(await badgeKeys(target)).toEqual([BADGE_KEY]);
+			});
+
+			it('needs no step for a key that is already there', async () => {
+				const target = await created([staff([staffKey])]);
+				const steps = plannedSteps(
+					await migrate(withBadges([staffKey]), {
+						schema: target,
+						mode: 'check',
+					}),
+				);
+				expect(steps.map(({ kind }) => kind)).not.toContain(
+					'add_unique_constraint',
+				);
+				const byKey = new Map(
+					steps.map(({ stepKey, kind }) => [stepKey, kind]),
+				);
+				expect(
+					steps
+						.filter(({ kind }) => kind === 'add_foreign_key')
+						.map(({ dependencyOrder }) =>
+							dependencyOrder.map((stepKey) => byKey.get(stepKey)),
+						),
+				).toEqual([['create_table']]);
+				await expect(
+					migrate(withBadges([staffKey]), { schema: target }),
+				).resolves.toMatchObject({ kind: 'applied' });
+				expect(await badgeKeys(target)).toEqual([BADGE_KEY]);
+			});
+
+			it('refuses a foreign key whose only key is deferrable', async () => {
+				const deferrable = [{ ...staffKey, deferrable: true }];
+				const detail =
+					'converge refuses fresh foreign key fk_badges_code_badge_area: referenced columns staff(code, area) have no declared qualifying unique key';
+				await expect(
+					migrate(withBadges(deferrable), {
+						schema: await indexSchema(),
+						initialize: 'pristine',
+					}),
+				).rejects.toMatchObject({ detail });
+				await expect(
+					migrate(withBadges(deferrable), {
+						schema: await created([staff(deferrable)]),
+					}),
+				).rejects.toMatchObject({ detail });
+			});
+		});
 	});
 
 	describe('foreign keys in transition planning', () => {
