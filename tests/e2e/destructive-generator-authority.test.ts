@@ -2062,7 +2062,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					const { runId } = stored.run;
 					const { executor, state } = interruptedExecutor(client, async () => {
 						await client.query('ROLLBACK');
-						await client.query('BEGIN');
+						await client.query('BEGIN; SAVEPOINT opened');
 					});
 					const refusal: unknown = await write(executor, stored).catch(
 						(error: unknown) => error,
@@ -2076,6 +2076,8 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					await expect(write(client, stored)).rejects.toThrow(
 						new Error(missing(runId)),
 					);
+					// Fails if a refusal ended the caller's transaction.
+					await client.query('RELEASE SAVEPOINT opened');
 					await client.query('COMMIT');
 					expect(await storedEvents(runId)).toEqual([]);
 				}),
@@ -2406,6 +2408,12 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					stored.run,
 					intentPlan,
 				);
+				const other = persistedIntentFixture(databaseId);
+				await createPgTransitionRunPersister(pool).persist(
+					other.run,
+					intentPlan,
+				);
+				await appendIntent(pool, other.record);
 				await writeAuthorization(client, stored);
 				await writeAuthorization(client, stored);
 				const twice = [
@@ -2422,6 +2430,27 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				expect(await storedAuthorizations(runId)).toEqual(twice);
 			}),
 		);
+
+		it('refuses an authorization when its run gets an event after the opening', async () =>
+			onClient(async (client, pool) => {
+				const { database: databaseId } = await fixture();
+				const stored = persistedIntentFixture(databaseId);
+				const { runId } = stored.run;
+				await createPgTransitionRunPersister(pool).persist(
+					stored.run,
+					intentPlan,
+				);
+				const { executor, state } = interruptedExecutor(client, () =>
+					appendIntent(pool, stored.record),
+				);
+				await expect(writeAuthorization(executor, stored)).rejects.toThrow(
+					new Error(
+						`dbsp transition run ${runId} already has step-attempt events and cannot be authorized`,
+					),
+				);
+				expect(state.interrupted).toBe(true);
+				expect(await storedAuthorizations(runId)).toEqual([]);
+			}));
 
 		it('refuses an authorization that does not name the opened run before any statement', async () =>
 			onClient(async (client, pool) => {

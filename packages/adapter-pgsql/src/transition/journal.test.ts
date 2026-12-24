@@ -660,6 +660,29 @@ describe('transition journal primitive', () => {
 			stepId: 'step:mock',
 			operation,
 		});
+		expect(loaded.events.slice(1).map((event) => event.record)).toEqual([
+			{
+				runId: 'run:journal',
+				stepId: 'step:mock',
+				committedWithDdl: true,
+				recordedAt: '2026-07-17T00:00:00.200Z',
+			},
+			{
+				intent,
+				outcome: 'completed',
+				transactionalCompletion: {
+					runId: 'run:journal',
+					stepId: 'step:mock',
+					committedWithDdl: true,
+					recordedAt: '2026-07-17T00:00:00.200Z',
+				},
+				observedOutcome: {
+					stepId: 'step:mock',
+					observations: [],
+					recordedAt: '2026-07-17T00:00:00.300Z',
+				},
+			},
+		]);
 		expect(
 			executor.sql.some((sql) =>
 				sql.includes('CREATE SCHEMA IF NOT EXISTS "dbsp_meta"'),

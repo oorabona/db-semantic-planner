@@ -253,9 +253,9 @@ export interface OperationRuntime extends RegisteredOperationSemantics {
 	): Promise<string | undefined>;
 	/**
 	 * `run` is the run being executed. Core always passes it, so that a runtime
-	 * can refuse a completion whose stored run was replaced under the same ID.
+	 * can refuse a completion when the stored metadata of that ID differ.
 	 * A direct caller that omits it states only `record.runId`, which cannot tell
-	 * such a replacement from the original: pass the run to refuse it.
+	 * a run that took this ID from the original: pass the run to refuse it.
 	 */
 	writeCompletionJournal(
 		client: TransitionExecutionClient,

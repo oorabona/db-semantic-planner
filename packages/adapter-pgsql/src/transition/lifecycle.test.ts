@@ -83,6 +83,23 @@ const storedRun = {
 	bound_run_id: 'run:lifecycle',
 };
 
+/** What an authorization does, in order. */
+const steps: string[] = [];
+const written: unknown[][] = [];
+/** The session inside the transaction; no statement may use the outer one. */
+const transactionSession = {
+	query: async (sql: string, params: unknown[]) => {
+		if (sql.includes('INSERT INTO')) {
+			steps.push('append');
+			written.push(params);
+			return { rows: [{ outcome: 'stored' }] };
+		}
+		const opening = sql.includes('plan_run_id');
+		steps.push(opening ? 'open' : 'lock');
+		return { rows: [opening ? storedRun : {}] };
+	},
+};
+
 function journal(
 	metadata: TransitionRunMetadata,
 	authorizations: readonly TransitionRunAuthorization[] = [],
@@ -140,18 +157,12 @@ describe('applyPgTransitionRun authorization lifecycle', () => {
 			value: await work({} as never),
 		}));
 		mocks.appendAuthorization.mockImplementation(appendTransitionAuthorization);
-		mocks.session.query.mockImplementation(async (sql: string) => ({
-			rows: [
-				sql.includes(' AS plan_run_id,')
-					? storedRun
-					: sql.includes('INSERT INTO')
-						? { outcome: 'stored' }
-						: {},
-			],
-		}));
-		mocks.transaction.mockImplementation(async (session, work) =>
-			work(session),
-		);
+		steps.length = 0;
+		mocks.transaction.mockImplementation(async (_session, work) => {
+			steps.push('begin');
+			await work(transactionSession);
+			steps.push('commit');
+		});
 	});
 
 	it('refuses a record for a different run before core execution', async () => {
@@ -182,8 +193,14 @@ describe('applyPgTransitionRun authorization lifecycle', () => {
 		const selected = authorization(metadata.runId, 'selected');
 		mocks.readJournal
 			.mockResolvedValueOnce(journal(metadata))
-			.mockResolvedValueOnce(journal(metadata, [appendedBetweenReads]));
+			.mockImplementationOnce(async (session) => {
+				expect(session).toBe(transactionSession);
+				steps.push('read');
+				return journal(metadata, [appendedBetweenReads]);
+			});
+		written.length = 0;
 		const authorize = vi.fn(async ({ current }) => {
+			steps.push('authorize');
 			expect(current.authorizations).toEqual([appendedBetweenReads]);
 			return selected;
 		});
@@ -209,26 +226,51 @@ describe('applyPgTransitionRun authorization lifecycle', () => {
 			expect.anything(),
 			selected,
 		);
-		const statements: unknown[][] = mocks.session.query.mock.calls;
-		expect(
-			statements.map(
-				([sql]) =>
-					/FOR UPDATE$|AS plan_run_id|INSERT INTO/.exec(String(sql))?.[0],
-			),
-		).toEqual(['FOR UPDATE', 'AS plan_run_id', 'INSERT INTO']);
-		expect(statements[2]?.[1]).toEqual([
-			'run:lifecycle',
-			'[]',
-			'[]',
-			'selected',
-			'operator',
-			'2026-09-18T00:00:01.000Z',
-			'plan-digest',
-			'target-context-digest',
-			'database-id',
-			'0.3.0',
-			'replayable',
-			'1789689600.000000',
+		expect(steps).toEqual([
+			'begin',
+			'lock',
+			'open',
+			'read',
+			'authorize',
+			'append',
+			'commit',
 		]);
+		expect(mocks.session.query).not.toHaveBeenCalled();
+		expect(written).toEqual([
+			[
+				'run:lifecycle',
+				'[]',
+				'[]',
+				'selected',
+				'operator',
+				'2026-09-18T00:00:01.000Z',
+				'plan-digest',
+				'target-context-digest',
+				'database-id',
+				'0.3.0',
+				'replayable',
+				'1789689600.000000',
+			],
+		]);
+	});
+
+	it('stores nothing when the approval is already recorded', async () => {
+		const metadata = run();
+		const recorded = authorization(metadata.runId, 'recorded');
+		mocks.readJournal.mockResolvedValue(journal(metadata, [recorded]));
+
+		const result = await applyPgTransitionRun(
+			{} as never,
+			metadata.runId,
+			policy,
+			metadata.planDigest,
+			{ authorize: async () => authorization(metadata.runId, 'recorded') },
+		);
+
+		expect(result).toMatchObject({
+			kind: 'settled',
+			result: { durableOutcome: 'completed' },
+		});
+		expect(steps).toEqual(['begin', 'lock', 'open', 'commit']);
 	});
 });

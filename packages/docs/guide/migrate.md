@@ -138,20 +138,24 @@ returns them:
 - `writeCompletionJournal(client, operation, record, run)`
 - `writeObservedJournal(client, journal)`, with the run in `journal.intent.run`
 
-The write is then refused when the stored run is another one, or when its plan is no longer bound
-to it. The role needs `SELECT` on the metadata columns of `dbsp_transition_run` and on `run_id`
-and `bound_run_id` of `dbsp_transition_run_plan`, as for an intent.
+The write is then refused when the stored metadata differ, or when the plan is no longer bound to
+the run. The start time you give is compared to the millisecond, so a run stored again with the same
+metadata is accepted. The role needs `SELECT` on the metadata columns of `dbsp_transition_run` and
+on `run_id` and `bound_run_id` of `dbsp_transition_run_plan`, as for an intent.
 
 Without the run, the event is appended by run ID alone. That needs only `SELECT` on `run_id` of
-both tables, and requires that the run holding this ID has a plan and an earlier event. It does not
-prove that this run is the one you executed: if that one was rolled back and another run with the
-same ID already has an event, yours is written on the other run. Pass the run to refuse it.
+both tables, and requires that the run holding this ID has a plan and an earlier event visible to
+the writing statement. It does not prove that this run is the one you executed: if that one was
+rolled back and another run with the same ID already has an event, yours is written on the other
+run. Pass the run to refuse it.
 
 To authorize a run, open it, read what you approve, then call
 `appendTransitionAuthorization(handle, record)` with that same handle. Opening the run again means
 approving it again. The authorization is refused when the run changed since it was opened, or when
-it already has an event. A Repeatable Read transaction can miss an event committed after its
-snapshot.
+the writing statement sees an event of the run. It does not see an event that a row policy hides, or
+one committed after its snapshot: a write waiting for another transaction can miss the event that
+transaction commits, and so can a Repeatable Read transaction. `applyPgTransitionRun` locks the run
+before it reads.
 
 ## What converge applies
 

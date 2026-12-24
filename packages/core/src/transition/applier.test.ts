@@ -15,6 +15,7 @@ import type {
 	SemanticArtifactRef,
 	StepJournal,
 	TransitionLessor,
+	TransitionRunMetadata,
 } from '@dbsp/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestTransitionLessor } from './__fixtures__/transition-lessor.js';
@@ -3562,6 +3563,7 @@ describe('createApplier', () => {
 				},
 			},
 		);
+		const persist = vi.fn(async (_run: TransitionRunMetadata) => undefined);
 		const registry = createPackRegistry([
 			{
 				rules: [],
@@ -3573,7 +3575,7 @@ describe('createApplier', () => {
 			},
 		]);
 
-		const result = await createApplier(registry, persister).apply(
+		const result = await createApplier(registry, { persist }).apply(
 			{ plan: plan(), assessment: assessment() },
 			acceptsOperationPolicy(),
 			executionTarget(),
@@ -3589,6 +3591,9 @@ describe('createApplier', () => {
 		);
 		expect(result.journals[0]?.outcome).toBe('unknown-step-result');
 		expect(observed[0]?.outcome).toBe('unknown-step-result');
+		// The first event of its run: only its metadata lets the ledger accept it.
+		expect(persist).toHaveBeenCalledOnce();
+		expect(observed[0]?.intent.run).toEqual(persist.mock.calls[0]?.[0]);
 		expect(rt.writeIntentJournal).not.toHaveBeenCalled();
 		expect(executeOperation).not.toHaveBeenCalled();
 	});
