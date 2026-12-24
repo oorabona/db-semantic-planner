@@ -43,6 +43,7 @@ const brandExports = [
 ];
 const rootNames = [
 	'ColumnReadFamily',
+	'ExactNumber',
 	'ResolvedCast',
 	'ResolvedColumnOperand',
 	// A HAVING alias's aggregate as a condition's left operand (#1005).

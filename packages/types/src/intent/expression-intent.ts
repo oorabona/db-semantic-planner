@@ -210,8 +210,9 @@ export interface ArithmeticExpressionIntent {
 }
 
 /**
- * A number carried by its digits, for a value no JavaScript number holds
- * (`9007199254740993`, `0.1234567890123456789`). The text is an optional
+ * A number carried by its digits, for a value a JavaScript number could round:
+ * a whole number outside the safe range (`9007199254740993`), or a decimal it
+ * prints differently (`0.1234567890123456789`). The text is an optional
  * minus, digits, and optionally a point followed by digits.
  */
 export interface ExactNumber {

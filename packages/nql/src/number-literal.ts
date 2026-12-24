@@ -1,7 +1,7 @@
 /**
  * @module number-literal
- * What a number written in NQL becomes: the JavaScript number that holds its
- * value, or its own digits when no JavaScript number does.
+ * What a number written in NQL becomes: a JavaScript number, or its own digits
+ * when a JavaScript number could round it.
  */
 
 import type { ExactNumber } from '@dbsp/types';

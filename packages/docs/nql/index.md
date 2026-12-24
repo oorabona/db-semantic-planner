@@ -222,7 +222,7 @@ Migration from earlier tag interpolation is behavior-compatible for strings, num
 
 ## Number Literals
 
-A number is written as digits, optionally with a decimal part and a leading minus: `42`, `-10.5`. PostgreSQL receives the number you wrote, also when a JavaScript number cannot hold it, such as an integer above 9007199254740991 or a decimal with many digits:
+A number is written as digits, optionally with a decimal part and a leading minus: `42`, `-10.5`. PostgreSQL receives the number you wrote, also when a JavaScript number could round it, such as an integer above 9007199254740991 or a decimal with many digits:
 
 ```typescript
 const byId = orm.nql`users | where id = 9007199254740993 | select id`.dump();
@@ -238,7 +238,7 @@ if (!constant.sql.startsWith('SELECT 9007199254740993 AS n') || constant.params.
 }
 ```
 
-- A number that JavaScript prints with the same value is sent as a JavaScript number: `1.50` is sent as `1.5`, `007` as `7`.
+- A whole number up to 9007199254740991 (`Number.MAX_SAFE_INTEGER`), and a decimal that JavaScript prints with the same value, are sent as a JavaScript number: `007` is sent as `7`, `1.50` as `1.5`.
 - Any other number keeps its digits. On its own, as in `where id = …`, `in (…)`, `between`, or `set amount = …`, it is a parameter. Inside an expression, as in a `select`, arithmetic, a function argument, a `case` result, or the default of `lag` and `lead`, it is written into the SQL text, and PostgreSQL types it `bigint` or `numeric` from its digits.
 - A number inside an expression, whether selected, filtered on or assigned, can therefore appear in the SQL text. [Parameter redaction](../guide/production.md#logging-redaction) covers parameters, not that text: pass a sensitive number as a parameter (`:name` or `${value}`).
 - A function that takes text needs the digits of such a number quoted: `lower('9007199254740993')`. PostgreSQL refuses `lower(9007199254740993)`, because it has no `lower(bigint)`.
