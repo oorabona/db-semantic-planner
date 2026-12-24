@@ -97,6 +97,12 @@ const TYPES = {
 		`'a"b\\c,(d)' || chr(10)`,
 		AWKWARD,
 	],
+	mood_wide: [
+		`${SCOPE}.mood`,
+		{ type: 'string', dbType: 'mood' },
+		`U&'a\\00A0b'`,
+		'a\u00a0b',
+	],
 	mood_empty: [`${SCOPE}.mood`, { type: 'string', dbType: 'mood' }, `''`, ''],
 	padded: ['char(5)', { type: 'string', dbType: 'char(5)' }, `'ab'`, 'ab   '],
 	point: [
@@ -168,7 +174,7 @@ beforeAll(async () => {
 	await pool.query(`
 		DROP SCHEMA IF EXISTS ${SCOPE} CASCADE;
 		CREATE SCHEMA ${SCOPE};
-		CREATE TYPE ${SCOPE}.mood AS ENUM (E'a"b\\\\c,(d)\\n', '');
+		CREATE TYPE ${SCOPE}.mood AS ENUM (E'a"b\\\\c,(d)\\n', '', U&'a\\00A0b');
 		CREATE DOMAIN ${SCOPE}.day AS date;
 		CREATE TABLE ${SCOPE}.tops (id integer PRIMARY KEY, ${columns});
 		CREATE TABLE ${SCOPE}.mids (
@@ -456,6 +462,26 @@ describe('the client that runs the statement', () => {
 				id: 1,
 				shop: { opened: 'later:2026-01-02' },
 			});
+		} finally {
+			await pool.end();
+		}
+	});
+
+	it('can freeze the JSON that its parser returns', async () => {
+		const freeze = (_key: string, value: unknown) => Object.freeze(value);
+		const pool = clientPool();
+		try {
+			const client = await pool.connect();
+			for (const oid of [114, 3802])
+				client.setTypeParser(oid, 'text', (text) => JSON.parse(text, freeze));
+			client.release();
+			expect(
+				await ormOn(pool)
+					.select('sales')
+					.include('shop', { select: { type: 'fields', fields: ['opened'] } })
+					.columns(['id'])
+					.first(),
+			).toEqual({ id: 1, shop: { opened: new Date(2026, 0, 2) } });
 		} finally {
 			await pool.end();
 		}

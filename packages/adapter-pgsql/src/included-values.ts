@@ -83,7 +83,8 @@ function splitTypedCell(
 	const field = (cell as string).slice(head[0].length, -1);
 	if (field === '') return { typeOid, text: null };
 	if (!field.startsWith('"')) {
-		if (/["\\(),\s]/.test(field)) throw malformed(column, shape);
+		// PostgreSQL quotes ASCII white space, and no other.
+		if (/["\\(), \t-\r]/.test(field)) throw malformed(column, shape);
 		return { typeOid, text: field };
 	}
 	if (field.length < 2 || !field.endsWith('"')) throw malformed(column, shape);
@@ -110,26 +111,29 @@ function hasReads(shape: IncludePayloadShape): boolean {
 	);
 }
 
+/** The parser of a client can keep or freeze what it returns: copy it. */
 function readItem(
 	item: unknown,
 	shape: IncludePayloadShape,
 	read: ReadColumn,
-): void {
+): unknown {
 	// An open row travels as [row, overlay]; the overlay holds the known columns.
-	const row =
+	if (
 		Array.isArray(item) &&
 		item.length === 2 &&
 		isRecord(item[0]) &&
 		isRecord(item[1])
-			? item[1]
-			: item;
-	if (!isRecord(row)) return;
+	)
+		return [item[0], readItem(item[1], shape, read)];
+	if (!isRecord(item)) return item;
+	const row = { ...item };
 	for (const column of shape.columns)
 		if (Object.hasOwn(row, column.publicKey))
 			row[column.publicKey] = read(row[column.publicKey], column, shape);
 	for (const child of shape.children)
 		if (hasReads(child) && Object.hasOwn(row, child.publicKey))
 			row[child.publicKey] = readPayload(row[child.publicKey], child, read);
+	return row;
 }
 
 function readPayload(
@@ -146,10 +150,9 @@ function readPayload(
 			return payload;
 		}
 	}
-	if (Array.isArray(value))
-		for (const item of value) readItem(item, shape, read);
-	else readItem(value, shape, read);
-	return value;
+	return Array.isArray(value)
+		? value.map((item) => readItem(item, shape, read))
+		: readItem(value, shape, read);
 }
 
 /** The includes whose rows travel as JSON and hold values to read. */
