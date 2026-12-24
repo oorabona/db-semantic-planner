@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { IntrospectedModelIR } from '@dbsp/adapter-pgsql';
 import { introspect } from '@dbsp/adapter-pgsql';
+import {
+	connectPgCheckout,
+	releasePgCheckout,
+} from '@dbsp/adapter-pgsql/internal';
 import { Pool } from 'pg';
 
 export type SslMode =
@@ -86,7 +90,7 @@ function buildPool(
 	params: PoolOpenParams,
 	ssl: ReturnType<typeof sslConfig>,
 ): Pool {
-	return new Pool({
+	const pool = new Pool({
 		host: params.host,
 		port: params.port,
 		database: params.database,
@@ -97,11 +101,14 @@ function buildPool(
 		connectionTimeoutMillis: 10_000,
 		...(params.options === undefined ? {} : { options: params.options }),
 	});
+	// The pool drops an idle client whose connection is lost. The next query
+	// opens another one.
+	pool.on('error', () => {});
+	return pool;
 }
 
 async function establishPool(pool: Pool): Promise<void> {
-	const client = await pool.connect();
-	client.release();
+	releasePgCheckout(await connectPgCheckout(pool));
 }
 
 async function endAfterFailedConnection(pool: Pool): Promise<void> {
@@ -161,12 +168,7 @@ export async function connect(params: ConnectParams): Promise<{
 
 	try {
 		// Test the connection after the helper has established its transport.
-		const client = await pool.connect();
-		try {
-			await client.query('SELECT 1');
-		} finally {
-			client.release();
-		}
+		await pool.query('SELECT 1');
 	} catch (error) {
 		await endAfterFailedConnection(pool);
 		throw error;

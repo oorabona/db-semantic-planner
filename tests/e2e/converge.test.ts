@@ -19470,5 +19470,629 @@ describe('PostgreSQL schema migration', () => {
 				}),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
+
+		describe('declared multi-column UNIQUE constraints (#1763)', () => {
+			const pair = {
+				name: 'employees_pair',
+				columns: ['area', 'code'],
+			} as const;
+			const employees = (
+				uniqueConstraints: TableIR['uniqueConstraints'],
+				extra: Partial<TableIR> = {},
+			): TableIR => ({
+				name: 'employees',
+				columns: [
+					intColumn('area'),
+					intColumn('code'),
+					intColumn('note', true),
+				],
+				primaryKey: ['area', 'code'],
+				foreignKeys: [],
+				indexes: [],
+				...(uniqueConstraints ? { uniqueConstraints } : {}),
+				...extra,
+			});
+			/** A table whose foreign key needs the unique key (code, area). */
+			const badges: TableIR = {
+				name: 'badges',
+				columns: [
+					intColumn('id'),
+					intColumn('code', true),
+					intColumn('badge_area', true),
+				],
+				primaryKey: 'id',
+				foreignKeys: [
+					{
+						columns: ['code', 'badge_area'],
+						references: { table: 'staff', columns: ['code', 'area'] },
+					},
+				],
+				indexes: [{ name: 'badges_code', columns: ['code', 'badge_area'] }],
+			};
+			const staff = (
+				uniqueConstraints: TableIR['uniqueConstraints'],
+			): TableIR => ({
+				name: 'staff',
+				columns: [intColumn('id'), intColumn('area'), intColumn('code')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+				...(uniqueConstraints ? { uniqueConstraints } : {}),
+			});
+			const staffKey = { name: 'staff_key', columns: ['code', 'area'] };
+
+			const migrate = async (
+				desired: ModelIR,
+				{ schema: target, ...options }: MigratePgOptions & { schema: string },
+			) =>
+				migratePg(
+					await getTestPool(),
+					{
+						physical: createPgPhysicalModel({
+							mode: 'logical',
+							model: desired,
+							schema: target,
+						}),
+					},
+					options,
+				);
+			async function created(tables: readonly TableIR[]) {
+				const target = await indexSchema();
+				await expect(
+					migrate(model(tables), { schema: target, initialize: 'pristine' }),
+				).resolves.toMatchObject({ kind: 'applied' });
+				return target;
+			}
+
+			async function badgeKeys(target: string) {
+				const pool = await getTestPool();
+				return (
+					await pool.query<{ name: string; definition: string }>(
+						`SELECT conname AS name, replace(pg_get_constraintdef(oid), $1 || '.', '') AS definition FROM pg_constraint
+						  WHERE conrelid = ($1 || '.badges')::regclass AND contype = 'f'`,
+						[target],
+					)
+				).rows.map(({ name, definition }) => `${name} | ${definition}`);
+			}
+			const BADGE_KEY =
+				'fk_badges_code_badge_area | FOREIGN KEY (code, badge_area) REFERENCES staff(code, area)';
+
+			async function uniques(target: string) {
+				const pool = await getTestPool();
+				return (
+					await pool.query<{ name: string; definition: string }>(
+						`SELECT conname AS name, pg_get_constraintdef(oid) AS definition FROM pg_constraint
+						  WHERE connamespace = $1::regnamespace AND contype = 'u' AND conrelid::regclass::text NOT LIKE '%dbsp\\_%'
+						  ORDER BY conname`,
+						[target],
+					)
+				).rows.map(({ name, definition }) => `${name} | ${definition}`);
+			}
+
+			it('creates them with their table, one of them on the primary-key columns', async () => {
+				const tables = [
+					employees([
+						pair,
+						{
+							name: 'Employees "note"',
+							columns: ['note', 'area'],
+							include: ['code'],
+							nullsNotDistinct: true,
+							initiallyDeferred: true,
+						},
+					]),
+				];
+				const target = await created(tables);
+				expect(await uniques(target)).toEqual([
+					'Employees "note" | UNIQUE NULLS NOT DISTINCT (note, area) INCLUDE (code) DEFERRABLE INITIALLY DEFERRED',
+					'employees_pair | UNIQUE (area, code)',
+				]);
+				await expect(
+					projectsManaged(target, 'constraint', 'employees_pair', 'employees'),
+				).resolves.toBe(true);
+				await expect(
+					migrate(model(tables), {
+						schema: target,
+						mode: 'check',
+					}),
+				).resolves.toEqual({ kind: 'no-drift' });
+				// The same database under a schema that declares neither.
+				await expect(
+					migrate(model([employees(undefined)]), {
+						schema: target,
+						mode: 'check',
+					}),
+				).resolves.toEqual({ kind: 'no-drift' });
+			});
+
+			it('refuses to add or change one on an existing table', async () => {
+				const target = await created([employees(undefined)]);
+				const pool = await getTestPool();
+				await expect(
+					migrate(model([employees([pair])]), {
+						schema: target,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: 'converge refuses change add_unique_constraint',
+				});
+				expect(await uniques(target)).toEqual([]);
+				await pool.query(
+					`ALTER TABLE "${target}".employees ADD CONSTRAINT employees_pair UNIQUE (code, area)`,
+				);
+				const refused = await refusalOf(
+					migrate(model([employees([pair])]), {
+						schema: target,
+					}),
+				);
+				expect(refused.refusal).toBe('unsupported-change');
+				expect(refused.detail).toContain(
+					'UNIQUE constraint "employees_pair" on "employees" is declared as UNIQUE ("area", "code"); the database has that name on UNIQUE ("code", "area")',
+				);
+				expect(await uniques(target)).toEqual([
+					'employees_pair | UNIQUE (code, area)',
+				]);
+			});
+
+			it('refuses to adopt a table that lacks one', async () => {
+				const target = await created([staff(undefined)]);
+				const pool = await getTestPool();
+				await pool.query(
+					`CREATE TABLE "${target}".employees (area integer NOT NULL, code integer NOT NULL, note integer, CONSTRAINT pk_employees PRIMARY KEY (area, code))`,
+				);
+				const refused = await refusalOf(
+					migrate(
+						model([staff(undefined), employees([pair], { adopt: true })]),
+						{ schema: target },
+					),
+				);
+				expect(refused).toMatchObject({
+					refusal: 'adoption-refused',
+					changes: [{ kind: 'add_unique_constraint', table: 'employees' }],
+				});
+				await expect(
+					projectsManaged(target, 'table', 'employees'),
+				).resolves.toBe(false);
+				expect(await uniques(target)).toEqual([]);
+				await expect(
+					migrate(
+						model([staff(undefined), employees(undefined, { adopt: true })]),
+						{ schema: target },
+					),
+				).resolves.toMatchObject({ kind: 'applied' });
+			});
+
+			const withBadges = (
+				key: TableIR['uniqueConstraints'],
+				...others: readonly TableIR[]
+			) => model([...others, staff(key), badges]);
+
+			it('makes a new foreign key depend on the step that adds its key', async () => {
+				const target = await created([parentTable()]);
+				const desired = withBadges([staffKey], parentTable());
+				const planned = plannedSteps(
+					await migrate(desired, {
+						schema: target,
+						mode: 'check',
+					}),
+				);
+				const key = planned.find(
+					({ kind }) => kind === 'add_unique_constraint',
+				);
+				const fk = planned.find(({ kind }) => kind === 'add_foreign_key');
+				expect(key).toBeDefined();
+				expect(fk?.dependencyOrder).toContain(key?.stepKey);
+				await expect(
+					migrate(desired, { schema: target }),
+				).resolves.toMatchObject({ kind: 'applied' });
+				expect(await uniques(target)).toEqual([
+					'staff_key | UNIQUE (code, area)',
+				]);
+				expect(await badgeKeys(target)).toEqual([BADGE_KEY]);
+			});
+
+			it('needs no step for a key that is already there', async () => {
+				const target = await created([staff([staffKey])]);
+				const steps = plannedSteps(
+					await migrate(withBadges([staffKey]), {
+						schema: target,
+						mode: 'check',
+					}),
+				);
+				expect(steps.map(({ kind }) => kind)).not.toContain(
+					'add_unique_constraint',
+				);
+				const byKey = new Map(
+					steps.map(({ stepKey, kind }) => [stepKey, kind]),
+				);
+				expect(
+					steps
+						.filter(({ kind }) => kind === 'add_foreign_key')
+						.map(({ dependencyOrder }) =>
+							dependencyOrder.map((stepKey) => byKey.get(stepKey)),
+						),
+				).toEqual([['create_table']]);
+				await expect(
+					migrate(withBadges([staffKey]), { schema: target }),
+				).resolves.toMatchObject({ kind: 'applied' });
+				expect(await badgeKeys(target)).toEqual([BADGE_KEY]);
+			});
+
+			it('refuses a foreign key whose only key is deferrable', async () => {
+				const deferrable = [{ ...staffKey, deferrable: true }];
+				const detail =
+					'converge refuses fresh foreign key fk_badges_code_badge_area: referenced columns staff(code, area) have no declared qualifying unique key';
+				await expect(
+					migrate(withBadges(deferrable), {
+						schema: await indexSchema(),
+						initialize: 'pristine',
+					}),
+				).rejects.toMatchObject({ detail });
+				await expect(
+					migrate(withBadges(deferrable), {
+						schema: await created([staff(deferrable)]),
+					}),
+				).rejects.toMatchObject({ detail });
+			});
+		});
+	});
+
+	describe('foreign keys in transition planning', () => {
+		type ForeignKey = TableIR['foreignKeys'][number];
+		const toParents = (overrides: Partial<ForeignKey> = {}): ForeignKey => ({
+			columns: ['parent_id'],
+			references: { table: 'parents', columns: ['id'] },
+			...overrides,
+		});
+		const pair = (
+			columns: string[],
+			references: string[],
+			name = 'manual_fk',
+		): ForeignKey => ({
+			columns,
+			name,
+			references: { table: 'parents', columns: references },
+		});
+		const COMPOSITE =
+			'FOREIGN KEY (parent_id, other_id) REFERENCES $S.parents (a, b)';
+		const TO_PARENTS = 'FOREIGN KEY (parent_id) REFERENCES $S.parents (id)';
+
+		/** Plans the live schema against itself, `children` declaring these foreign keys. */
+		async function planned(
+			constraints: readonly string[],
+			foreignKeys: readonly ForeignKey[],
+			reread: (live: ModelIR) => ModelIR = (live) => live,
+			mode: 'physical' | 'logical' = 'physical',
+		) {
+			const pool = await getTestPool();
+			const target = `${schema}_fk_plan`;
+			await createSchema(target);
+			try {
+				await pool.query(`
+					CREATE TABLE "${target}".parents (id integer PRIMARY KEY, a integer, b integer);
+					CREATE UNIQUE INDEX parents_pair ON "${target}".parents (a, b);
+					CREATE TABLE "${target}".rooms (id int4range, held daterange, PRIMARY KEY (id, held WITHOUT OVERLAPS));
+					CREATE TABLE "${target}".children (id integer PRIMARY KEY, parent_id integer, other_id integer, room int4range, held daterange);
+					CREATE INDEX children_parent_id ON "${target}".children (parent_id);
+					CREATE INDEX children_other_id ON "${target}".children (other_id);
+				`);
+				for (const constraint of constraints)
+					await pool.query(
+						`ALTER TABLE "${target}".children ADD CONSTRAINT ${constraint.replaceAll('$S', `"${target}"`)}`,
+					);
+				const live = await createPgAdapter(pool).introspect({ schema: target });
+				const { kind, compare } = await planPgTransitionRun(
+					createPgPhysicalModel({
+						mode,
+						schema: target,
+						model: Object.assign(
+							model(
+								[...live.tables.values()].map((item) => ({
+									...item,
+									primaryKeyName: `${item.name}_pkey`,
+									foreignKeys: item.name === 'children' ? foreignKeys : [],
+								})),
+							),
+							{ relations: live.relations },
+						),
+					}),
+					async (client) =>
+						reread(
+							await createPgAdapter(client as unknown as pg.PoolClient, {
+								borrowedClient: true,
+							}).introspect({ schema: target }),
+						),
+					pool,
+					{ persist: false },
+				);
+				return { kind, compare: compare.kind };
+			} finally {
+				await dropSchema(target);
+			}
+		}
+
+		const noDrift = { kind: 'no-drift', compare: 'no-drift' };
+		const unsupported = { kind: 'blocked', compare: 'unsupported' };
+
+		it.each<[string, string[], ForeignKey[]]>([
+			[
+				'declared in the reverse of name order',
+				[
+					`a_fk ${TO_PARENTS}`,
+					'b_fk FOREIGN KEY (other_id) REFERENCES $S.parents (id)',
+				],
+				[
+					toParents({ columns: ['other_id'], name: 'b_fk' }),
+					toParents({ name: 'a_fk' }),
+				],
+			],
+			[
+				'two keys of one shape in the reverse of name order',
+				[`a_fk ${TO_PARENTS}`, `b_fk ${TO_PARENTS}`],
+				[toParents({ name: 'b_fk' }), toParents({ name: 'a_fk' })],
+			],
+			[
+				'declared notValid false',
+				[`manual_fk ${TO_PARENTS}`],
+				[toParents({ name: 'manual_fk', notValid: false })],
+			],
+			[
+				'declared deferred false',
+				[`manual_fk ${TO_PARENTS}`],
+				[toParents({ name: 'manual_fk', deferred: false })],
+			],
+			[
+				'one unnamed before a named one of the same shape',
+				[`a_fk ${TO_PARENTS} ON DELETE CASCADE`, `z_fk ${TO_PARENTS}`],
+				[toParents(), toParents({ name: 'a_fk', onDelete: 'CASCADE' })],
+			],
+			[
+				'declared NO ACTION',
+				[`manual_fk ${TO_PARENTS}`],
+				[
+					toParents({
+						name: 'manual_fk',
+						onDelete: 'NO ACTION',
+						onUpdate: 'NO ACTION',
+					}),
+				],
+			],
+		])(
+			'plans no change for foreign keys whose live names match (#1435): %s',
+			async (_label, constraints, declared) => {
+				expect(await planned(constraints, declared)).toEqual(noDrift);
+			},
+		);
+
+		it('plans no change for foreign keys whose live names match (#1435): named with ref', async () => {
+			const declared = defineSchema({
+				parents: { id: { type: 'integer', primaryKey: true } },
+				children: { parent_id: ref('parents', { name: 'manual_fk' }) },
+			}).model.getTable('children')?.foreignKeys;
+			expect(
+				await planned(
+					[`manual_fk ${TO_PARENTS}`],
+					declared ?? [],
+					undefined,
+					'logical',
+				),
+			).toEqual(noDrift);
+		});
+
+		it('reports exchanged actions when a reader states the names in another order than the facts', async () => {
+			const reversed = (live: ModelIR) => {
+				const facts: { table: string; name: string }[] = Reflect.get(
+					live,
+					'foreignKeyFacts',
+				);
+				return Object.assign(
+					model(
+						[...live.tables.values()].map((item) => {
+							const named = facts.filter(({ table }) => table === item.name);
+							return {
+								...item,
+								foreignKeys: item.foreignKeys
+									.map((key, index) => ({ ...key, name: named[index]?.name }))
+									.reverse() as ForeignKey[],
+							};
+						}),
+					),
+					{ relations: live.relations, foreignKeyFacts: facts },
+				);
+			};
+			const live = [
+				`a_fk ${TO_PARENTS} ON DELETE CASCADE`,
+				`z_fk ${TO_PARENTS}`,
+			];
+			const a = toParents({ name: 'a_fk' });
+			const z = toParents({ name: 'z_fk' });
+			expect(
+				await planned(live, [{ ...a, onDelete: 'CASCADE' }, z], reversed),
+			).toEqual(noDrift);
+			expect(
+				await planned(live, [a, { ...z, onDelete: 'CASCADE' }], reversed),
+			).toEqual(unsupported);
+		});
+
+		/** A reader that states the constraint names itself, with or without the facts. */
+		const naming = (keepFacts: boolean) => (live: ModelIR) =>
+			Object.assign(
+				model(
+					[...live.tables.values()].map((item) => ({
+						...item,
+						foreignKeys: item.foreignKeys.map((key) => ({
+							...key,
+							name: 'manual_fk',
+						})),
+					})),
+				),
+				{ relations: live.relations },
+				keepFacts
+					? { foreignKeyFacts: Reflect.get(live, 'foreignKeyFacts') }
+					: {},
+			);
+
+		it.each<
+			[
+				string,
+				string,
+				ForeignKey,
+				typeof noDrift,
+				((live: ModelIR) => ModelIR)?,
+			]
+		>([
+			[
+				'a different live name',
+				`manual_fk ${TO_PARENTS}`,
+				toParents({ name: 'declared_fk' }),
+				unsupported,
+			],
+			[
+				'an unnamed declaration',
+				`manual_fk ${TO_PARENTS}`,
+				toParents(),
+				noDrift,
+			],
+			[
+				'a reader without facts',
+				`manual_fk ${TO_PARENTS}`,
+				toParents({ name: 'manual_fk' }),
+				noDrift,
+				naming(false),
+			],
+			[
+				'NOT VALID declared valid',
+				`manual_fk ${TO_PARENTS} NOT VALID`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+			],
+			[
+				'NOT VALID declared notValid false',
+				`manual_fk ${TO_PARENTS} NOT VALID`,
+				toParents({ name: 'manual_fk', notValid: false }),
+				unsupported,
+			],
+			[
+				'ON DELETE CASCADE declared NO ACTION',
+				`manual_fk ${TO_PARENTS} ON DELETE CASCADE`,
+				toParents({ name: 'manual_fk', onDelete: 'NO ACTION' }),
+				unsupported,
+			],
+			[
+				'ON UPDATE CASCADE declared NO ACTION',
+				`manual_fk ${TO_PARENTS} ON UPDATE CASCADE`,
+				toParents({ name: 'manual_fk', onUpdate: 'NO ACTION' }),
+				unsupported,
+			],
+			[
+				'NOT ENFORCED',
+				`manual_fk ${TO_PARENTS} NOT ENFORCED`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+			],
+			[
+				'NOT ENFORCED declared NOT VALID',
+				`manual_fk ${TO_PARENTS} NOT ENFORCED`,
+				toParents({ name: 'manual_fk', notValid: true }),
+				unsupported,
+			],
+			[
+				'DEFERRABLE INITIALLY IMMEDIATE',
+				`manual_fk ${TO_PARENTS} DEFERRABLE INITIALLY IMMEDIATE`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+			],
+			[
+				'MATCH FULL',
+				`manual_fk ${COMPOSITE} MATCH FULL`,
+				pair(['parent_id', 'other_id'], ['a', 'b']),
+				unsupported,
+			],
+			[
+				'a delete action naming its columns',
+				`manual_fk ${COMPOSITE} ON DELETE SET NULL (other_id)`,
+				{
+					...pair(['parent_id', 'other_id'], ['a', 'b']),
+					onDelete: 'SET NULL',
+				},
+				unsupported,
+			],
+			[
+				'PERIOD',
+				'manual_fk FOREIGN KEY (room, PERIOD held) REFERENCES $S.rooms (id, PERIOD held)',
+				{
+					name: 'manual_fk',
+					columns: ['room', 'held'],
+					references: { table: 'rooms', columns: ['id', 'held'] },
+				},
+				unsupported,
+			],
+			[
+				'NOT VALID on both sides',
+				`manual_fk ${TO_PARENTS} NOT VALID`,
+				toParents({ name: 'manual_fk', notValid: true }),
+				noDrift,
+			],
+			[
+				'column pairs in another order',
+				`manual_fk ${COMPOSITE}`,
+				pair(['other_id', 'parent_id'], ['b', 'a']),
+				unsupported,
+			],
+			[
+				'a reader stating the name and NOT VALID, declared valid',
+				`manual_fk ${TO_PARENTS} NOT VALID`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name: DEFERRABLE INITIALLY IMMEDIATE',
+				`manual_fk ${TO_PARENTS} DEFERRABLE INITIALLY IMMEDIATE`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name: MATCH FULL',
+				`manual_fk ${COMPOSITE} MATCH FULL`,
+				pair(['parent_id', 'other_id'], ['a', 'b']),
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name: a delete action naming its columns',
+				`manual_fk ${COMPOSITE} ON DELETE SET NULL (other_id)`,
+				{
+					...pair(['parent_id', 'other_id'], ['a', 'b']),
+					onDelete: 'SET NULL',
+				},
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name: PERIOD',
+				'manual_fk FOREIGN KEY (room, PERIOD held) REFERENCES $S.rooms (id, PERIOD held)',
+				{
+					name: 'manual_fk',
+					columns: ['room', 'held'],
+					references: { table: 'rooms', columns: ['id', 'held'] },
+				},
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name of a NOT ENFORCED key',
+				`manual_fk ${TO_PARENTS} NOT ENFORCED`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+				naming(true),
+			],
+		])(
+			'keeps the other foreign-key answers of transition planning: %s',
+			async (_label, constraint, declared, answer, reread) => {
+				expect(await planned([constraint], [declared], reread)).toEqual(answer);
+			},
+		);
 	});
 });
