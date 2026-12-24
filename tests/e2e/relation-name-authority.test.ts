@@ -1,0 +1,196 @@
+import { randomUUID } from 'node:crypto';
+import {
+	createOrm,
+	eq,
+	exists,
+	type OrmInstance,
+	ref,
+	schema,
+} from '@dbsp/core';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { dropSchema, getTestAdapter, getTestPool } from './testkit/index.js';
+
+const SCHEMA = `relation_names_${randomUUID().replaceAll('-', '')}`;
+const id = { type: 'integer', primaryKey: true } as const;
+const db = schema({
+	departments: { id, name: 'text' },
+	employees: {
+		id,
+		name: 'text',
+		department_id: ref('departments', { as: 'department', inverse: 'staff' }),
+		boss_id: ref('employees', {
+			nullable: true,
+			roles: {
+				parent: 'boss',
+				children: 'reports',
+				ancestors: 'allBosses',
+				descendants: 'allReports',
+			},
+		}),
+	},
+	projects: {
+		id,
+		owner_id: ref('employees', { as: 'owner', inverse: 'owned' }),
+		reviewer_id: ref('employees', { as: 'reviewer', inverse: 'reviewed' }),
+		sponsor_id: ref('employees', { as: 'sponsor', inverse: 'sponsored' }),
+	},
+	tasks: { id, project_id: ref('projects', { as: 'project' }) },
+});
+const inner = { join: 'inner' } as const;
+const left = { join: 'left' } as const;
+
+/** Untyped: refused names and roles have no static type. */
+let orm: any;
+
+describe('a relation name reads the rows of its own foreign key', () => {
+	beforeAll(async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE SCHEMA "${SCHEMA}";
+			SET search_path = "${SCHEMA}";
+			CREATE TABLE departments (id int PRIMARY KEY, name text);
+			CREATE TABLE employees (
+				id int PRIMARY KEY, name text,
+				department_id int REFERENCES departments,
+				boss_id int REFERENCES employees
+			);
+			CREATE TABLE projects (
+				id int PRIMARY KEY,
+				owner_id int REFERENCES employees,
+				reviewer_id int REFERENCES employees,
+				sponsor_id int REFERENCES employees
+			);
+			CREATE TABLE tasks (id int PRIMARY KEY, project_id int REFERENCES projects);
+			INSERT INTO departments VALUES (1, 'Sales'), (2, 'Legal');
+			INSERT INTO employees VALUES (1, 'Ann', 1, NULL), (2, 'Bob', 2, 1), (3, 'Cid', 2, 2);
+			INSERT INTO projects VALUES (1, 1, 2, 3), (2, 2, 1, 3);
+			INSERT INTO tasks VALUES (10, 1), (20, 2);
+			RESET search_path;
+		`);
+		const adapter = await getTestAdapter();
+		orm = (createOrm({ schema: db, adapter }) as OrmInstance).withSchema(
+			SCHEMA,
+		);
+	});
+
+	afterAll(async () => {
+		await dropSchema(SCHEMA);
+	});
+
+	it.each([
+		['owner', 'Ann'],
+		['reviewer', 'Bob'],
+	])('through `via` and a hint: %s', async (relation, name) => {
+		const project = () => orm.select('projects').where(eq('id', 1));
+		const [byVia] = await project()
+			.include('employees', { via: relation })
+			.all();
+		expect(byVia[relation]).toMatchObject({ name });
+		expect(byVia).not.toHaveProperty('employees');
+		const [byHint] = await project()
+			.withRelationHint('employees', relation)
+			.include('employees')
+			.all();
+		expect(byHint).toEqual(byVia);
+	});
+
+	it('keeps the keys of a nested include', async () => {
+		expect(
+			await orm
+				.select('tasks')
+				.where(eq('id', 10))
+				.include('project.owner.department')
+				.all(),
+		).toMatchObject([
+			{ id: 10, project: { id: 1, owner: { department: { name: 'Sales' } } } },
+		]);
+	});
+
+	it('walks a hierarchy under its custom role name', async () => {
+		const walk = (relation: string, options: object) =>
+			orm
+				.select('employees')
+				.columns(['id'])
+				.where(eq('id', 1))
+				.include(relation, {
+					recursive: true,
+					direction: 'descendants',
+					omitSelf: true,
+					...options,
+				})
+				.all();
+		expect(await walk('allReports', {})).toMatchObject([
+			{ id: 1, allReports: [{ id: 2, allReports: [{ id: 3 }] }] },
+		]);
+		await expect(walk('descendants', {})).rejects.toThrow(
+			"include('descendants'): 'descendants' is not a relation of table 'employees'.",
+		);
+	});
+
+	it.each([
+		['owner', 10],
+		['reviewer', 20],
+	])(
+		'starts a predicate include from the one that declares it: %s',
+		async (relation, task) => {
+			const tasks = (include: Record<string, typeof inner>) =>
+				orm
+					.select('tasks')
+					.columns(['id'])
+					.where(
+						exists('project', {
+							include,
+							where: eq('department.name', 'Sales'),
+						}),
+					)
+					.all();
+			expect(await tasks({ [relation]: inner, department: inner })).toEqual([
+				{ id: task },
+			]);
+			await expect(
+				tasks({ owner: inner, reviewer: inner, department: inner }),
+			).rejects.toThrow(
+				"'department' is a relation of 'owner' and of 'reviewer'",
+			);
+		},
+	);
+
+	it('filters by the one branch a typed path matches, and refuses two', async () => {
+		const read = (...branches: string[]) =>
+			branches
+				.reduce(
+					(query, relation) =>
+						query.include(relation, {
+							...left,
+							include: [{ relation: 'department', ...left }],
+						}),
+					orm.select('projects').columns(['id']),
+				)
+				.include('sponsor', {
+					...left,
+					where: eq(orm.tables.employees.department.name, 'Sales'),
+				})
+				.all();
+		expect(await read('owner')).toMatchObject([{ id: 1 }]);
+		expect(await read('reviewer')).toMatchObject([{ id: 2 }]);
+		await expect(read('owner', 'reviewer')).rejects.toThrow(
+			"matches several includes: 'owner.department', 'reviewer.department'",
+		);
+	});
+
+	it('sends no write whose condition names no relation', async () => {
+		await expect(
+			orm
+				.update('tasks')
+				.set({ project_id: 2 })
+				.where(exists('projects'))
+				.execute(),
+		).rejects.toThrow(
+			"exists('projects'): 'projects' is not a relation of table 'tasks'.",
+		);
+		expect(await orm.select('tasks').orderBy('id').all()).toEqual([
+			{ id: 10, project_id: 1 },
+			{ id: 20, project_id: 2 },
+		]);
+	});
+});

@@ -698,7 +698,7 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 	const nestedExists =
 		'EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.user_id AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.post_id AND true))';
 	const noRelation = (relation: string, table: string) =>
-		`exists('${relation}'): no relation '${relation}' is declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`;
+		`'${relation}' is not a relation of table '${table}'.`;
 
 	it.each([false, true])(
 		'AC1 batchset-quantifier-body: a quantifier inside a batchSet guard exists() body compiles (filtered: %s)',

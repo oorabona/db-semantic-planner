@@ -479,7 +479,7 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 			'SELECT posts.id FROM posts WHERE posts.title = $1',
 			['x'],
 		]);
-		expect(sqlOf(where(eq(users.name, 1 as never)))).toEqual([
+		expect(sqlOf(where(eq(posts.author.name, 1 as never)))).toEqual([
 			'SELECT posts.id FROM posts WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.user_id = users_exists_0.id AND users_exists_0.name = $1)',
 			[1],
 		]);

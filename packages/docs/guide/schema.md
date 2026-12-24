@@ -136,7 +136,7 @@ parentId: ref('categories', {
 | `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
 | `roles` | Required for self-referential tables: `{ parent, children }` |
 
-The planner uses these relations to auto-resolve `.include()` calls and choose optimal join strategies.
+The planner uses these relations to resolve the names written in `.include()` calls and choose optimal join strategies.
 
 ---
 
@@ -233,7 +233,7 @@ The planner consumes the compiled model, while TypeScript keeps the literal tabl
 
 On each table, choose distinct declared relation names for foreign key aliases and inverses, self-reference roles, and many-to-many relations. The aliases and inverses of a table-level foreign key constraint claim names only when the constraint creates a navigable relation. `schema()` rejects empty names, names containing a dot, `*`, inherited `Object.prototype` names, and the ORM table helpers `truncate`, `vacuum`, `storageSize`, `alterColumn`, and `indexes`. It also rejects a declared name that conflicts with a column, another relation name, or a qualified relation key. Many-to-many declarations use own keys. In a JavaScript object literal, `__proto__: value` sets the prototype, while `['__proto__']: value` defines an own key that `schema()` rejects. Use `roles` by itself on a self-referencing column foreign key. Table-level foreign key constraints cannot declare `roles`.
 
-The table maps infer relations from string-keyed tables and columns in the schema type. Every possible type of the column must be a `ref()` declaring the same literal target, name, and cardinality. A literal `as` exposes `belongsTo`. An object `inverse` exposes `hasMany` for `many: true` and `hasOne` for `many: false`. Literal `parent` and `children` roles expose their direct relations. String inverses and derived names remain available through their existing runtime paths and string APIs. When `posts` has an author and an editor foreign key to `users`, pass the canonical names such as `exists('author')` and `include('editor')` to select the intended relationship.
+The table maps infer relations from string-keyed tables and columns in the schema type. Every possible type of the column must be a `ref()` declaring the same literal target, name, and cardinality. A literal `as` exposes `belongsTo`. An object `inverse` exposes `hasMany` for `many: true` and `hasOne` for `many: false`. Literal `parent` and `children` roles expose their direct relations. String inverses and derived names remain available at runtime and in the string APIs. The table maps hold no key for a table name that is not a relation name. When `posts` has an author and an editor foreign key to `users`, pass the canonical names such as `exists('author')` and `include('editor')` to select the intended relationship.
 
 `schema()` checks `many` against the foreign key's actual cardinality before publishing a table map. Table constraints use own enumerable string table names and reject the object form. Use `many: false` for an FK such as `userId: ref('users', { unique: true, inverse: { name: 'profile', many: false } })` and `many: true` for a regular author FK.
 
@@ -265,20 +265,6 @@ const narrow = q.columns(['id', 'name']);
 ```
 
 Without `as const`, TypeScript widens string literals to `string`, losing the column-level type information that makes `.columns()` narrowing work.
-
-### Strict mode
-
-Pass `strictMode: true` to `createOrm()` to enable additional runtime checks. In strict mode, referencing a column or table name that does not exist in the schema throws at query-build time rather than at SQL execution time:
-
-```typescript
-// doctest: skip — strict mode behavior
-const orm = createOrm({ schema: db, adapter, strictMode: true });
-
-// Throws at build time in strict mode: "Column 'nonexistent' does not exist on table 'users'"
-orm.select('users').where(eq('nonexistent', 'value'));
-```
-
-Strict mode is recommended for development and CI. You can disable it in production if you have validated all query paths in tests.
 
 ### Type safety across `withSchema()`
 

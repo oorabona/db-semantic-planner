@@ -78,11 +78,11 @@ it.each([
 	],
 	[
 		exists('authored'),
-		"exists('authored'): no relation 'authored' is declared on table 'posts'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+		"exists('authored'): 'authored' is not a relation of table 'posts'. Table 'posts' has no relation. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 	],
 	[
 		isNull('author.deletedAt'),
-		"exists('author'): no relation 'author' is declared on table 'posts'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+		"condition 'author.deletedAt': 'author' is not a relation of table 'posts'. Table 'posts' has no relation.",
 	],
 	[
 		rawExists(new SubqueryExpression({ type: 'select', from: 'posts' })),

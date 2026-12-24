@@ -2872,7 +2872,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					.dump(),
 			{
 				error:
-					"exists('posts'): no relation 'posts' is declared on table 'recent'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+					"exists('posts'): 'posts' is not a relation of table 'recent'. Table 'recent' has no relation. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 			},
 		],
 		[

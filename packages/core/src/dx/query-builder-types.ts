@@ -661,28 +661,11 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	): QueryBuilder<TResult, TInput>;
 
 	/**
-	 * Override the ORM-level strict mode for this query.
+	 * Set a relation hint for this query: an include written with this name and
+	 * without `via` uses the given relation.
 	 *
-	 * @param strict - true for strict mode, false for lenient mode
-	 * @returns A new QueryBuilder with the strict mode override
-	 *
-	 * @example
-	 * ```typescript
-	 * // ORM is lenient by default, but this query is strict
-	 * orm.select('users')
-	 *   .withStrictMode(true)
-	 *   .include('posts')
-	 *   .plan();  // Throws if 'posts' is ambiguous
-	 * ```
-	 */
-	withStrictMode(strict: boolean): QueryBuilder<TResult, TInput>;
-
-	/**
-	 * Set a relation hint for this query.
-	 * When including the target table, use the specified relation.
-	 *
-	 * @param target - The target table name
-	 * @param relation - The relation name to use
+	 * @param target - The name written in `include()`
+	 * @param relation - The declared relation to use
 	 * @returns A new QueryBuilder with the hint added
 	 *
 	 * @example
@@ -820,11 +803,8 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	/**
 	 * Generate the execution plan for this query.
 	 *
-	 * In strict mode, throws `AmbiguousRelationError` if ambiguous relations are detected.
-	 * In lenient mode, resolves ambiguity using first relation and adds warning to plan.
-	 *
 	 * @returns The plan report with decisions, warnings, and query intent
-	 * @throws {AmbiguousRelationError} In strict mode when relation is ambiguous
+	 * @throws {RelationNotFoundError} When a name is not a relation of its table
 	 */
 	plan(): PlanReport;
 

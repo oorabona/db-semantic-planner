@@ -515,9 +515,7 @@ describe('#891 recursive anchor review repairs', () => {
 	}
 	it('EDGE1 invisible qualifier refused', () => {
 		expect(() => compile(any('invisible.score', []))).toThrow(
-			new Error(
-				"exists('invisible'): no relation 'invisible' is declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
-			),
+			"condition 'invisible.score': 'invisible' is not a relation of table 'users'. Relations: 'posts'.",
 		);
 	});
 	function namedOuter(alias: string) {
@@ -873,9 +871,7 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 		});
 		it(`R1 undeclared-relation ${label}: planRecursive alone refuses`, () => {
 			expect(() => plan(db, exists('nope'))).toThrow(
-				new Error(
-					"exists('nope'): no relation 'nope' is declared on table 'categories'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
-				),
+				"exists('nope'): 'nope' is not a relation of table 'categories'. Relations: 'parent', 'children', 'ancestors', 'descendants', 'posts'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 			);
 		});
 	}

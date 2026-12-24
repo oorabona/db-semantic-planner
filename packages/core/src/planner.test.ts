@@ -8,7 +8,6 @@ import type { QueryIntent } from './index.js';
 import type { RecursiveIntent } from './intent-ast.js';
 import type { ModelIR } from './model-ir.js';
 import {
-	AmbiguousPlanError,
 	plan,
 	planRecursive,
 	RecursiveShapeMismatchError,
@@ -642,36 +641,6 @@ describe('Semantic Planner', () => {
 	// ============================================================================
 
 	describe('Q3: Ambiguity detection', () => {
-		it('should throw AmbiguousPlanError when multiple relations exist to same target', () => {
-			const intent: QueryIntent = {
-				type: 'select',
-				from: 'users',
-				include: [{ relation: 'posts' }], // Ambiguous: createdPosts or editedPosts?
-			};
-
-			expect(() => plan(intent, q3Schema)).toThrow(AmbiguousPlanError);
-		});
-
-		it('should return options in error', () => {
-			const intent: QueryIntent = {
-				type: 'select',
-				from: 'users',
-				include: [{ relation: 'posts' }],
-			};
-
-			try {
-				plan(intent, q3Schema);
-				expect.fail('Should have thrown AmbiguousPlanError');
-			} catch (e) {
-				expect(e).toBeInstanceOf(AmbiguousPlanError);
-				const error = e as AmbiguousPlanError;
-				expect(error.sourceTable).toBe('users');
-				expect(error.targetTable).toBe('posts');
-				expect(error.options).toContain('createdPosts');
-				expect(error.options).toContain('editedPosts');
-			}
-		});
-
 		it('should resolve with via hint', () => {
 			const intent: QueryIntent = {
 				type: 'select',
@@ -680,20 +649,6 @@ describe('Semantic Planner', () => {
 			};
 
 			const report = plan(intent, q3Schema);
-			expect(report.metadata.isAmbiguous).toBe(false);
-		});
-
-		it('should resolve with disambiguate option', () => {
-			const intent: QueryIntent = {
-				type: 'select',
-				from: 'users',
-				include: [{ strategy: 'flat', relation: 'posts' }],
-			};
-
-			const report = plan(intent, q3Schema, {
-				disambiguate: { 'users.posts': 'editedPosts' },
-			});
-
 			expect(report.metadata.isAmbiguous).toBe(false);
 		});
 

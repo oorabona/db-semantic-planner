@@ -35,6 +35,8 @@ const manifest = JSON.parse(
 const names = (rows: Row[]) => rows.map((row) => row.name);
 const sorted = (values: Iterable<string>) => [...new Set(values)].sort();
 const excluded = new Set([...names(moved), ...names(removed)]);
+// Replaced by `findDeclaredRelation` (#1688).
+const replaced = ['resolveIncludeRelationName'];
 const brandExports = [
 	'EXPRESSION_BRAND',
 	'PREDICATE_BRAND',
@@ -56,7 +58,6 @@ const rootNames = [
 	'ResolvedSubqueryBody',
 	'ResolvedRelationPredicate',
 	'ResolvedCondition',
-	'AmbiguousIncludeError',
 	'NotYetSupportedError',
 	'ResolvedNestedSelect',
 	...brandExports,
@@ -76,7 +77,6 @@ const rootNames = [
 ];
 const rootRuntime = [
 	'RangeAllocator',
-	'AmbiguousIncludeError',
 	'NotYetSupportedError',
 	...brandExports,
 	...before.root.runtime.filter((name) => !excluded.has(name)),
@@ -85,6 +85,13 @@ const rootRuntime = [
 const joinIncludeExports = [
 	'belongsToManyTraversalRefusal',
 	'dropsJoinIncludeData',
+];
+// The one lookup of a relation name, and its refusal (#1688).
+const relationNameExports = [
+	'describeUnknownRelation',
+	'escapeDiagnosticText',
+	'findDeclaredRelation',
+	'listRelationNames',
 ];
 // The resolved relation path contract (#787, #891 step 5).
 const relationPathTypes = ['ResolvedRelationPath'];
@@ -144,11 +151,14 @@ const internalNames = [
 	'NamingPlugin',
 	'resolveDeclaredRelationKeys',
 	...joinIncludeExports,
+	...relationNameExports,
 	...resolvedIncludeExports,
 	...relationPathTypes,
 	...rootNames,
 	...names(before.internal.declarations).filter(
-		(name) => !names(before.root.declarations).includes(name),
+		(name) =>
+			!names(before.root.declarations).includes(name) &&
+			!replaced.includes(name),
 	),
 	...names(moved),
 ];
@@ -162,10 +172,11 @@ const internalRuntime = [
 	...internalRuntimeBrands,
 	'resolveDeclaredRelationKeys',
 	...joinIncludeExports,
+	...relationNameExports,
 	...resolvedIncludeExports,
 	...rootRuntime,
 	...before.internal.runtime.filter(
-		(name) => !before.root.runtime.includes(name),
+		(name) => !before.root.runtime.includes(name) && !replaced.includes(name),
 	),
 	...movedRuntime,
 ];

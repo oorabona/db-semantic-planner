@@ -144,7 +144,7 @@ it('every empty and validates the relation then yields true', () => {
 			.select('users')
 			.where({ ...predicate, relation: 'typo' })
 			.dump(),
-	).toThrow(/no relation/);
+	).toThrow("every('typo'): 'typo' is not a relation of table 'users'.");
 });
 for (const predicate of [exists, notExists]) {
 	it(`refuses root ${predicate.name} recursive options`, () => {
@@ -502,7 +502,7 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 	it('R1 refuses an undeclared relation with the root resolver message', () => {
 		for (const compile of [update, remove]) {
 			expect(() => compile(exists('nope'))).toThrow(
-				"exists('nope'): no relation 'nope' is declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+				"exists('nope'): 'nope' is not a relation of table 'users'.",
 			);
 		}
 	});
@@ -1476,7 +1476,7 @@ u | select id, case when name = 'x' then 1 else 0 end as flag`.dump() as {
 
 	it('R1 a qualifier naming no visible range and no relation is refused in CASE WHEN and FILTER', () => {
 		const message = (name: string) =>
-			`exists('${name}'): no relation '${name}' is declared on table 'categories'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`;
+			`condition '${name}.name': '${name}' is not a relation of table 'categories'.`;
 		for (const o of [plain, filtered])
 			for (const name of ['users', 'nope']) {
 				const c = () => eq(`${name}.name`, 'x');
@@ -1501,7 +1501,7 @@ u | select id, case when name = 'x' then 1 else 0 end as flag`.dump() as {
 		for (const o of [plain, filtered])
 			for (const name of ['users', 'nope'])
 				expect(() => having(o, eq(`${name}.title`, 'x'))).toThrow(
-					`exists('${name}'): no relation '${name}' is declared on table 'categories'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`,
+					`condition '${name}.title': '${name}' is not a relation of table 'categories'.`,
 				);
 	});
 });

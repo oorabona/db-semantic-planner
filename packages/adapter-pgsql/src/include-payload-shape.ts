@@ -3,6 +3,7 @@ import type {
 	ModelIR,
 	PlanReport,
 	QueryIntent,
+	ResolvedIncludeNode,
 } from '@dbsp/types';
 import { resolveOutputReadHandling, toColumnList } from '@dbsp/types';
 import {
@@ -31,21 +32,50 @@ import {
 
 type PayloadOwner = string | { identity: string; description: string };
 
+/**
+ * How to free a key that an include and a column's own name both claim. The key
+ * of a recursive include is the name the caller wrote, so another one frees it;
+ * the relation's name is what to change only when it is the key.
+ */
+function publicKeyAdvice({
+	publicKey,
+	relationName,
+	recursion,
+}: Pick<
+	ResolvedIncludeNode,
+	'publicKey' | 'relationName' | 'recursion'
+>): string {
+	const rename =
+		' Give the relation another name in the schema (roles, as or inverse).';
+	if (!recursion) return rename;
+	const otherKey =
+		'hoose another key for this include and keep its other options.';
+	return publicKey === relationName
+		? `${rename} Or c${otherKey}`
+		: ` C${otherKey}`;
+}
+
 /** One ownership check for each public object; identical requests collapse. */
 export function claimPayloadKey(
 	owners: Map<string, PayloadOwner>,
 	path: string,
 	key: string,
 	owner: PayloadOwner,
+	/** The include that asks for the key, when a column can own it already. */
+	include?: Pick<
+		ResolvedIncludeNode,
+		'publicKey' | 'relationName' | 'recursion'
+	>,
 ): boolean {
 	const previous = owners.get(key);
+	const previousIdentity =
+		typeof previous === 'string' ? previous : previous?.identity;
 	if (
 		previous !== undefined &&
-		(typeof previous === 'string' ? previous : previous.identity) !==
-			(typeof owner === 'string' ? owner : owner.identity)
+		previousIdentity !== (typeof owner === 'string' ? owner : owner.identity)
 	)
 		throw new Error(
-			`Include payload '${path}' has conflicting public key '${key}' (${typeof previous === 'string' ? previous : previous.description} and ${typeof owner === 'string' ? owner : owner.description}).`,
+			`Include payload '${path}' has conflicting public key '${key}' (${typeof previous === 'string' ? previous : previous.description} and ${typeof owner === 'string' ? owner : owner.description}).${include && previousIdentity === `column:${key}` ? publicKeyAdvice(include) : ''}`,
 		);
 	owners.set(key, owner);
 	return previous === undefined;
@@ -399,6 +429,7 @@ export function resolveIncludePayloadShapes(
 					path,
 					shape.publicKey,
 					`relation:${child.targetTable}:${childPath}`,
+					child.resolvedInclude,
 				)
 			)
 				children.push(shape);
@@ -438,7 +469,13 @@ export function resolveIncludePayloadShapes(
 				!owners.has(publicKey)
 			)
 				claimPayloadKey(owners, path, publicKey, `column:${publicKey}`);
-			claimPayloadKey(owners, path, publicKey, `relation:${path}`);
+			claimPayloadKey(
+				owners,
+				path,
+				publicKey,
+				`relation:${path}`,
+				d.resolvedInclude,
+			);
 			const opts = d.resolvedInclude?.recursion;
 			if (!opts)
 				throw new Error(
@@ -557,7 +594,13 @@ export function resolveIncludePayloadShapes(
 			shape.columns.length > 0 ||
 			shape.children.length > 0,
 	)) {
-		claimPayloadKey(owners, '$', shape.publicKey, `relation:${shape.path}`);
+		claimPayloadKey(
+			owners,
+			'$',
+			shape.publicKey,
+			`relation:${shape.path}`,
+			byPath.get(shape.path)?.resolvedInclude,
+		);
 		const claimLabels = (payload: IncludePayloadShape): void => {
 			if (payload.strategy === 'json_agg' || payload.strategy === 'cte')
 				claimPayloadKey(

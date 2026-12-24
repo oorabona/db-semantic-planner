@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-	AmbiguousRelationError,
 	ColumnNotFoundError,
 	ErrorCode,
 	Errors,
@@ -12,73 +11,6 @@ import {
 	TableNotFoundError,
 	UnsafeOperationError,
 } from './errors.js';
-
-describe('AmbiguousRelationError', () => {
-	it('creates error with correct properties', () => {
-		const error = new AmbiguousRelationError('users', 'posts', [
-			'authoredPosts',
-			'reviewedPosts',
-		]);
-
-		expect(error.sourceTable).toBe('users');
-		expect(error.targetTable).toBe('posts');
-		expect(error.options).toEqual(['authoredPosts', 'reviewedPosts']);
-	});
-
-	it('has name set to AmbiguousRelationError', () => {
-		const error = new AmbiguousRelationError('users', 'posts', ['rel1']);
-		expect(error.name).toBe('AmbiguousRelationError');
-	});
-
-	it('has generic .message and publicMessage for info-leak safety', () => {
-		const error = new AmbiguousRelationError('users', 'posts', [
-			'authoredPosts',
-			'reviewedPosts',
-		]);
-
-		// .message and .publicMessage are both the short generic form (no schema enumeration)
-		expect(error.message).toBe('Ambiguous relation');
-		expect(error.publicMessage).toBe('Ambiguous relation');
-	});
-
-	it('exposes structured fields for disambiguation guidance', () => {
-		const error = new AmbiguousRelationError('users', 'posts', [
-			'authoredPosts',
-			'reviewedPosts',
-		]);
-
-		// Callers use structured fields rather than parsing .message
-		expect(error.sourceTable).toBe('users');
-		expect(error.targetTable).toBe('posts');
-		expect(error.options).toEqual(['authoredPosts', 'reviewedPosts']);
-	});
-
-	it('works with instanceof check', () => {
-		const error = new AmbiguousRelationError('users', 'posts', ['rel1']);
-
-		expect(error instanceof AmbiguousRelationError).toBe(true);
-		expect(error instanceof Error).toBe(true);
-	});
-
-	it('options array is readonly', () => {
-		const options = ['authoredPosts', 'reviewedPosts'];
-		const error = new AmbiguousRelationError('users', 'posts', options);
-
-		// The options should be a readonly array
-		expect(error.options).toEqual(options);
-		// TypeScript ensures readonly - runtime check that it's the same reference
-		expect(error.options).toBe(options);
-	});
-
-	it('handles single option gracefully', () => {
-		const error = new AmbiguousRelationError('users', 'posts', [
-			'singleRelation',
-		]);
-
-		expect(error.message).toBe('Ambiguous relation');
-		expect(error.options).toEqual(['singleRelation']);
-	});
-});
 
 describe('ExecutionError', () => {
 	it('creates error with operation, reason, and fix', () => {
@@ -515,16 +447,6 @@ describe('Errors factory', () => {
 			expect(error).toBeInstanceOf(NotFoundError);
 			expect(error.code).toBe(ErrorCode.NOT_FOUND);
 			expect(error.table).toBe('users');
-		});
-
-		it('creates AmbiguousRelationError with code', () => {
-			const error = Errors.ambiguousRelation('users', 'posts', [
-				'authoredPosts',
-				'reviewedPosts',
-			]);
-			expect(error).toBeInstanceOf(AmbiguousRelationError);
-			expect(error.code).toBe(ErrorCode.AMBIGUOUS_RELATION);
-			expect(error.options).toEqual(['authoredPosts', 'reviewedPosts']);
 		});
 
 		it('creates RelationNotFoundError with code', () => {

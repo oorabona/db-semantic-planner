@@ -8,7 +8,6 @@
  * - paginate: page < 1, perPage < 1
  * - cursorPaginate: limit < 1, missing orderBy, invalid cursor
  * - getConfiguredAdapter: no adapter → ExecutionError
- * - handleAmbiguity: strict mode → AmbiguousRelationError
  * - Hook error chains: beforeQuery throws → onError fires
  */
 
@@ -17,7 +16,6 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Adapter, Dump } from '../adapter.js';
 import { caseWhen } from './case-when-builder.js';
 import {
-	AmbiguousRelationError,
 	ExecutionError,
 	InvalidOperationError,
 	NotFoundError,
@@ -329,75 +327,21 @@ describe('cursorPaginate — error paths', () => {
 describe('getConfiguredAdapter — error paths', () => {
 	it('should throw ExecutionError when all() called without adapter', async () => {
 		// Construct a QueryBuilderImpl directly without adapter
-		const builder = new QueryBuilderImpl(
-			{ model: testSchema.model, strictMode: false },
-			'users',
-		);
+		const builder = new QueryBuilderImpl({ model: testSchema.model }, 'users');
 
 		await expect(builder.all()).rejects.toThrow(ExecutionError);
 	});
 
 	it('should include "Adapter not configured" in error message', async () => {
-		const builder = new QueryBuilderImpl(
-			{ model: testSchema.model, strictMode: false },
-			'users',
-		);
+		const builder = new QueryBuilderImpl({ model: testSchema.model }, 'users');
 
 		await expect(builder.all()).rejects.toThrow(/Adapter not configured/);
 	});
 
 	it('should throw ExecutionError on first() without adapter', async () => {
-		const builder = new QueryBuilderImpl(
-			{ model: testSchema.model, strictMode: false },
-			'users',
-		);
+		const builder = new QueryBuilderImpl({ model: testSchema.model }, 'users');
 
 		await expect(builder.first()).rejects.toThrow(ExecutionError);
-	});
-});
-
-// ============================================================================
-// handleAmbiguity — strict mode AmbiguousRelationError
-// ============================================================================
-
-describe('handleAmbiguity — strict mode', () => {
-	// Create schema with ambiguous relations (multiple FKs to same table)
-	const ambiguousSchema = schema({
-		users: {
-			id: { type: 'integer', primaryKey: true },
-			name: 'string',
-		},
-		messages: {
-			id: { type: 'integer', primaryKey: true },
-			text: 'string',
-			senderId: ref('users', { as: 'sender', inverse: 'sentMessages' }),
-			receiverId: ref('users', { as: 'receiver', inverse: 'receivedMessages' }),
-		},
-	});
-
-	it('should throw AmbiguousRelationError in strict mode for ambiguous include', () => {
-		const strictOrm = createOrm({
-			adapter: createMockAdapter(),
-			schema: ambiguousSchema,
-			strictMode: true,
-		});
-
-		expect(() => strictOrm.select('messages').include('users').plan()).toThrow(
-			AmbiguousRelationError,
-		);
-	});
-
-	it('should not throw in lenient mode for ambiguous include (adds warning)', () => {
-		const lenientOrm = createOrm({
-			adapter: createMockAdapter(),
-			schema: ambiguousSchema,
-			strictMode: false,
-		});
-
-		const planReport = lenientOrm.select('messages').include('users').plan();
-		// In lenient mode, it should resolve automatically and add a warning
-		expect(planReport.warnings.length).toBeGreaterThan(0);
-		expect(planReport.warnings[0]?.code).toBe('AMBIGUOUS_RELATION');
 	});
 });
 

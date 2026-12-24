@@ -189,10 +189,8 @@ describe('#888 recursive anchor', () => {
 			if (!(error instanceof Error)) throw error;
 			message = error.message;
 		}
-		expect(message).toContain(
-			"no relation 'missing' is declared on table 'users'",
-		);
-		expect(() => recursive(where)).toThrow(new Error(message));
+		expect(message).toContain("'missing' is not a relation of table 'users'.");
+		expect(() => recursive(where)).toThrow(message);
 	});
 	it('negates a supported comparison and binds its value', () => {
 		const result = recursive(not(eq('name', 'x')));

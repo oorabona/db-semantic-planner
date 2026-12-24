@@ -57,7 +57,7 @@ const testSchema = schema({
 	},
 	files: {
 		id: { type: 'integer', primaryKey: true },
-		communityId: ref('communities'),
+		communityId: ref('communities', { inverse: 'files' }),
 		lastParsed: 'timestamp',
 	},
 	users: {
@@ -180,7 +180,7 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 					.where(exists('auditLog', { where: eq('entityType', 'login') }))
 					.dump(),
 			).toThrow(
-				/exists\('auditLog'\).*no relation 'auditLog'.*declared on table 'users'/i,
+				"exists('auditLog'): 'auditLog' is not a relation of table 'users'.",
 			);
 		});
 
@@ -274,8 +274,7 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 			expect(() =>
 				(orm as any).select('users').where(exists('auditLog')).dump(),
 			).toThrow(
-				"exists('auditLog'): no relation 'auditLog' is declared on table 'users'. " +
-					'Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.',
+				"exists('auditLog'): 'auditLog' is not a relation of table 'users'. Table 'users' has no relation. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 			);
 		});
 	});

@@ -69,60 +69,31 @@ function createSpyAdapter(executeResult: unknown[] = []) {
 	return adapter;
 }
 
-describe('FIND-016: exists() respects lenient-mode ambiguity resolution', () => {
-	it('all() auto-resolves ambiguous relation in lenient mode', () => {
-		const orm = createOrm({
-			adapter: createSpyAdapter(),
-			schema: ambiguousSchema,
-			strictMode: false,
-		});
-		expect(() => orm.select('users').include('posts').plan()).not.toThrow();
-	});
-	it('exists() auto-resolves in lenient mode (REGRESSION GATE)', async () => {
-		const orm = createOrm({
+describe('FIND-016: exists() plans its intent as plan() does', () => {
+	it('exists() and existsDump() refuse a name that no relation bears', async () => {
+		const query = createOrm({
 			adapter: createSpyAdapter([{ exists: true }]),
 			schema: ambiguousSchema,
-			strictMode: false,
-		});
-		await expect(orm.select('users').include('posts').exists()).resolves.toBe(
-			true,
-		);
+		})
+			.select('users')
+			.include('posts');
+		const refusal =
+			"include('posts'): 'posts' is not a relation of table 'users'.";
+		expect(() => query.existsDump()).toThrow(refusal);
+		await expect(query.exists()).rejects.toThrow(refusal);
 	});
-	it('existsDump() does not throw in lenient mode (REGRESSION GATE)', () => {
-		const orm = createOrm({
-			adapter: createSpyAdapter(),
-			schema: ambiguousSchema,
-			strictMode: false,
-		});
-		expect(() =>
-			orm.select('users').include('posts').existsDump(),
-		).not.toThrow();
-	});
-	it('existsDump() returns a Dump (planWithAmbiguityHandling smoke test)', () => {
-		// existsDump() uses planWithAmbiguityHandling — verify it produces a Dump
-		// without throwing. The plan field is the adapter's mock object.
+	it('existsDump() returns a Dump', () => {
+		// The plan field is the adapter's mock object.
 		const adapter = createSpyAdapter();
 		const orm = createOrm({
 			adapter,
 			schema: ambiguousSchema,
-			strictMode: false,
 		});
 		const dump = orm.select('users').existsDump();
 		expect(dump).toBeDefined();
 		expect(typeof dump.sql).toBe('string');
 		// plan field present (mock returns {})
 		expect(dump.plan).toBeDefined();
-	});
-	it('exists() resolves for a simple (non-include) query in strict mode', async () => {
-		// exists() strips includes before planning, so include-based ambiguity
-		// is never presented to the planner from this path. A basic exists() in
-		// strict mode must still work.
-		const orm = createOrm({
-			adapter: createSpyAdapter([{ exists: true }]),
-			schema: ambiguousSchema,
-			strictMode: true,
-		});
-		await expect(orm.select('users').exists()).resolves.toBe(true);
 	});
 });
 

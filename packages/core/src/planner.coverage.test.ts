@@ -322,7 +322,7 @@ describe('planner coverage', () => {
 		};
 
 		expect(() => plan(intent, testSchema)).toThrow(
-			'Invalid include: Unknown relation "nonexistent_relation" from table "users" at "nonexistent_relation"',
+			"include('nonexistent_relation'): 'nonexistent_relation' is not a relation of table 'users'.",
 		);
 	});
 
