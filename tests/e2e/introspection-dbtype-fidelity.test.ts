@@ -331,6 +331,21 @@ DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
 				expect(() => upsert(9, types).dump()).toThrow(refusal);
 			}
 			await insert(1, bare).execute();
+			await orm
+				.insert(target)
+				.from(
+					orm.batchValues(
+						[
+							[5, 6],
+							['active', 'inactive'],
+							['kept', 'left'],
+						],
+						['id', 'state', 'code'],
+						['integer', ...bare],
+					),
+				)
+				.where(eq('code', 'kept'))
+				.execute();
 			await upsert(2, bare).execute();
 			await insert(3, qualified).execute();
 			await upsert(4, qualified).execute();
@@ -342,10 +357,10 @@ DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
 					)
 				).rows,
 			).toEqual(
-				[1, 2, 3, 4].map((id) => ({
+				[1, 2, 3, 4, 5].map((id) => ({
 					id,
 					state: 'active',
-					code: 'long',
+					code: id === 5 ? 'kept' : 'long',
 				})),
 			);
 		} finally {
