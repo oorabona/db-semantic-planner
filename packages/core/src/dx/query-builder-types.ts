@@ -435,7 +435,13 @@ type CheckedEntry<TSource extends RowSource> = string extends TSource['names']
 export interface QueryBuilder<
 	TResult = unknown,
 	TInput = TResult,
-	TSource extends RowSource = RowSource<string, TResult>,
+	/**
+	 * `out`: a query that reads more may stand for one that reads less. Without
+	 * it, passing a query to a function compares every method, for each query.
+	 * The compiler cannot prove it through the conditional types of the methods.
+	 * Not `expect-error`, which would fail in a program whose compiler can.
+	 * @ts-ignore */
+	out TSource extends RowSource = RowSource<string, TResult>,
 > extends BodyReads<TSource['outer']> {
 	/**
 	 * Include a related entity in the query results.
@@ -632,9 +638,9 @@ export interface QueryBuilder<
 			| ColumnRef<string, string, unknown>;
 		readonly as?: A;
 	}): QueryBuilder<
-		AggregateRow<TResult, TSource, Key<A>, bigint>,
+		AggregateRow<TResult, TSource, Key<NoInfer<A>>, bigint>,
 		TInput,
-		Aggregated<TSource, A>
+		Aggregated<TSource, NoInfer<A>>
 	>;
 	count<const F extends string, const A extends string = 'count'>(
 		field:
@@ -645,9 +651,9 @@ export interface QueryBuilder<
 			| (DistinctField & Reads<TSource['names'], TSource['ranges']>),
 		as?: A,
 	): QueryBuilder<
-		AggregateRow<TResult, TSource, Key<A>, bigint>,
+		AggregateRow<TResult, TSource, Key<NoInfer<A>>, bigint>,
 		TInput,
-		Aggregated<TSource, A>
+		Aggregated<TSource, NoInfer<A>>
 	>;
 
 	/**
@@ -672,9 +678,9 @@ export interface QueryBuilder<
 			| (DistinctField & Reads<TSource['names'], TSource['ranges']>),
 		as?: A,
 	): QueryBuilder<
-		AggregateRow<TResult, TSource, Key<A>>,
+		AggregateRow<TResult, TSource, Key<NoInfer<A>>>,
 		TInput,
-		Aggregated<TSource, A>
+		Aggregated<TSource, NoInfer<A>>
 	>;
 
 	/**
@@ -693,9 +699,9 @@ export interface QueryBuilder<
 			| (DistinctField & Reads<TSource['names'], TSource['ranges']>),
 		as?: A,
 	): QueryBuilder<
-		AggregateRow<TResult, TSource, Key<A>>,
+		AggregateRow<TResult, TSource, Key<NoInfer<A>>>,
 		TInput,
-		Aggregated<TSource, A>
+		Aggregated<TSource, NoInfer<A>>
 	>;
 
 	/**
@@ -712,9 +718,9 @@ export interface QueryBuilder<
 			| ColumnRef<string, string, unknown>,
 		as?: A,
 	): QueryBuilder<
-		AggregateRow<TResult, TSource, Key<A>>,
+		AggregateRow<TResult, TSource, Key<NoInfer<A>>>,
 		TInput,
-		Aggregated<TSource, A>
+		Aggregated<TSource, NoInfer<A>>
 	>;
 
 	/**
@@ -731,9 +737,9 @@ export interface QueryBuilder<
 			| ColumnRef<string, string, unknown>,
 		as?: A,
 	): QueryBuilder<
-		AggregateRow<TResult, TSource, Key<A>>,
+		AggregateRow<TResult, TSource, Key<NoInfer<A>>>,
 		TInput,
-		Aggregated<TSource, A>
+		Aggregated<TSource, NoInfer<A>>
 	>;
 
 	/**

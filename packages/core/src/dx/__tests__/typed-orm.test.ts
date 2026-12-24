@@ -2189,6 +2189,7 @@ describe('column names of a typed query (#1729)', () => {
 		const object = <T>(x: AnyQueryBuilder<T>) => x.where({ id: 1 });
 		const any2 = (x: AnyQueryBuilder<{ id: number }>) => x;
 		const instance = (x: OrmInstance<any>) => x.select('employees');
+		const d2 = db.select('departments');
 		compiled(() => {
 			for (const x of [q, d]) {
 				inferred(x);
@@ -2207,6 +2208,12 @@ describe('column names of a typed query (#1729)', () => {
 			any2(q.count());
 			// @ts-expect-error the row of count() has no id
 			withId(q.count());
+			// @ts-expect-error no column of the table is left in the row
+			inferred(q.count());
+			// @ts-expect-error another table
+			exact(d2);
+			// @ts-expect-error a projection of the table
+			exact(q.columns(['id']));
 			instance(db);
 			// @ts-expect-error not a key of the row
 			(x: QueryBuilder<Employee>) => x.where({ nope: 1 });
@@ -2217,6 +2224,17 @@ describe('column names of a typed query (#1729)', () => {
 		// `{}` has the shape only when the key may be missing.
 		type IdOf<Q> = Pick<RowOf<Q>, 'id' & keyof RowOf<Q>>;
 		type MaybeId = { readonly id?: number };
+		// The parameter does not change the name of the aggregate.
+		const grouped = () => inferred(q.groupBy(['id']).count());
+		expectTypeOf<RowOf<ReturnType<typeof grouped>>>().toEqualTypeOf<{
+			readonly id: number;
+			readonly count: bigint;
+		}>();
+		const kept = () => any1(q.groupBy(['id']).count());
+		expectTypeOf<RowOf<ReturnType<typeof kept>>>().toEqualTypeOf<{
+			readonly id: number;
+			readonly count: bigint;
+		}>();
 		expectTypeOf<IdOf<ReturnType<typeof counted>>>().toEqualTypeOf<MaybeId>();
 		expectTypeOf<IdOf<ReturnType<typeof merged>>>().toEqualTypeOf<MaybeId>();
 	});

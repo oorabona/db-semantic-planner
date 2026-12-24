@@ -111,7 +111,7 @@ An editor proposes the column names in the clauses that take the name itself, su
 
 ## Passing a query to a function
 
-A parameter typed `QueryBuilder<T>` takes a query whose row has the columns of its table: filtered, joined, ordered or grouped. An aggregate or an expression gives the row new names; take `AnyQueryBuilder<T>` for those.
+A parameter typed `QueryBuilder<T>` takes a query whose row has the columns of its table: filtered, joined, ordered or grouped. It refuses a query whose row has no column of the table, such as `count()` alone; take `AnyQueryBuilder<T>` for any query.
 
 ```typescript
 // doctest: typecheck
@@ -149,7 +149,7 @@ These calls compiled when a query accepted any string. Most messages name the ca
 | `having` on an alias spelled with the name of a range of the query: `sum('total', 'c.x')`, when `c` has no column `x` | an alias without the dot |
 | `const f = cond ? and : or; f(a, b)`. Message: `This expression is not callable. Each member of the union type … has signatures, but none of those signatures are compatible with each other.` | `cond ? and(a, b) : or(a, b)` |
 | `(cond ? q : q.join(…)).count()`, and `.columns()` or `.join()` there. Same message | `let r = q; if (cond) r = q.join(…);` then `r.count()` |
-| a query with an aggregate or an expression, passed to a function that takes `QueryBuilder<T>`. Message: `Argument of type 'QueryBuilder<{ readonly n: bigint; }, …>' is not assignable to parameter of type 'QueryBuilder<…>'`, ending with `Type 'WhereFilter<{ readonly n: bigint; }>' is not assignable to type …` | the parameter is `AnyQueryBuilder<T>` |
+| a query whose row has no column of the table, such as `count()` alone, passed to a function that takes `QueryBuilder<T>`. Message: `Argument of type 'QueryBuilder<{ readonly n: bigint; }, …>' is not assignable to parameter of type 'QueryBuilder<…>'`, ending with `Type 'WhereFilter<{ readonly n: bigint; }>' is not assignable to type …` | the parameter is `AnyQueryBuilder<T>` |
 | a parameter typed `ReturnType<typeof orm.select>` | `AnyQueryBuilder` |
 | a parameter typed `ReturnType<typeof subquery>` | `SubqueryBuilder` |
 | a parameter typed `ReturnType<typeof fn>`, whose expression is passed to a query | `ExpressionRef` |

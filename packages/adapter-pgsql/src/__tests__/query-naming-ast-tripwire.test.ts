@@ -8,6 +8,7 @@ import {
 	exists,
 	existsSubquery,
 	exprRef,
+	fn,
 	gt,
 	ModelIRImpl,
 	outerRef,
@@ -583,6 +584,25 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 
 		it.each([
 			['where', () => orders().where(eq('nope', 1)), ORDERS],
+			[
+				'where, for the name of the table itself',
+				() => orders().where(eq('orders', 1)),
+				"Table 'orders' has no column 'orders'.",
+			],
+			[
+				'an empty groupBy name with an aggregate',
+				() => orders().groupBy(['']).count(),
+				"Table 'orders' has no column ''.",
+			],
+			[
+				'having, for the alias of an expression',
+				() =>
+					orders()
+						.columns([fn('abs', exprRef('total')).as('x')])
+						.groupBy(['total'])
+						.having(gt('x', 1)),
+				"Table 'orders' has no column 'x'.",
+			],
 			['orderBy', () => orders().orderBy('nope'), ORDERS],
 			['groupBy', () => orders().columns(['id']).groupBy(['nope']), ORDERS],
 			['having', () => orders().count().having(eq('nope', 1)), ORDERS],

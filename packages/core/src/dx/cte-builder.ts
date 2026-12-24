@@ -208,6 +208,15 @@ export interface CteClosingScope<
 	>;
 }
 
+/**
+ * A query builder that reads rows, known by a method only it has. Comparing
+ * the whole `QueryBuilder` for each CTE costs a program several times the memory.
+ */
+type SelectQuery<TRow = unknown> = {
+	include(relation: string): unknown;
+	all(): Promise<TRow[]>;
+};
+
 /** The chain's scope as a closing callback types it. */
 type ClosingScopeOf<
 	DB,
@@ -505,10 +514,7 @@ export class CteBuilder<
 	 * `db.upsert(table)` reading a CTE of the chain with `from(name, { columns })`
 	 * (#1212); `query()` then returns that builder.
 	 */
-	query<TResult>(
-		// biome-ignore lint/suspicious/noExplicitAny: a projection leaves the filter type apart from the row type
-		selectBuilder: QueryBuilder<TResult, any, any>,
-	): CteQueryBuilder<TResult>;
+	query<TResult>(selectBuilder: SelectQuery<TResult>): CteQueryBuilder<TResult>;
 	/**
 	 * Close the chain with an insert or upsert reading one of its CTEs
 	 * (#1212): the callback's `db.insert(table).from(name, { columns })` or
@@ -525,11 +531,10 @@ export class CteBuilder<
 	query<TResult = unknown>(
 		callback: (
 			db: ClosingScopeOf<DB, Names, Current, Dynamic, Inputs, Rows>,
-		) => QueryBuilder<unknown>,
+		) => SelectQuery,
 	): CteQueryBuilder<TResult>;
 	query<TResult = unknown>(
-		// biome-ignore lint/suspicious/noExplicitAny: a projection leaves the filter type apart from the row type
-		outer: QueryBuilder<TResult, any, any> | ((db: never) => unknown),
+		outer: SelectQuery<TResult> | ((db: never) => unknown),
 	): unknown {
 		const declarations = this.declarations();
 		let builder: QueryBuilderImpl<unknown>;
