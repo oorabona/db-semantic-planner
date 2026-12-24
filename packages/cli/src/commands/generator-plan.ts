@@ -342,6 +342,7 @@ function changeTargetsDeclaredTable(
 	return !new Set([
 		'create_extension',
 		'drop_extension',
+		'extension_schema_mismatch',
 		'create_enum',
 		'drop_enum',
 		'alter_enum_add_value',
@@ -407,6 +408,7 @@ function getGeneratorPhase(
 			return 16;
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'extension_schema_mismatch':
 			return 16;
 		case 'enable_rls':
 		case 'disable_rls':
@@ -735,12 +737,13 @@ export async function runGeneratorPlan(input: {
 				return refuseAdoptionCombination(operation);
 			}
 		}
-		// A blocking foreign-key state refuses the plan with its repair. A table under a reviewed replacement never
-		// carries one here: a diagnosed foreign key is declared, and its replacement was refused at planning.
+		// A diagnostic change refuses the plan with its repair. A table under a reviewed replacement never
+		// carries a foreign-key one here: a diagnosed foreign key is declared, and its replacement was refused at planning.
 		const blocking = executableDiff.changes.find(
 			(change) =>
 				change.kind === 'foreign_key_not_enforced' ||
-				change.kind === 'foreign_key_name_mismatch',
+				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'extension_schema_mismatch',
 		);
 		if (blocking)
 			throw new Error(`generator planning refuses ${blocking.details}`);

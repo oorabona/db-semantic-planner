@@ -1,4 +1,8 @@
-import { readForeignKeyName, recordForeignKeyName } from '@dbsp/core/internal';
+import {
+	copyDeclaredExtensions,
+	readForeignKeyName,
+	recordForeignKeyName,
+} from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
 	ColumnIR,
@@ -1130,7 +1134,11 @@ function createModel(
 	const readonlyTables = readOnlyMap(tables);
 	const readonlyRelations = readOnlyMap(relations);
 	// Match introspection and keep an implicit-only declaration unmanaged.
-	const extensions = model.extensions?.filter((name) => name !== 'plpgsql');
+	const extensions =
+		model.extensions &&
+		copyDeclaredExtensions(model.extensions).filter(
+			({ name }) => name !== 'plpgsql',
+		);
 	const indexInventory = observedPgIndexes(model);
 	const constraints = physicalizeObservedPgConstraints(model, map);
 	const copied: ModelIR & {

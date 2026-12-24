@@ -16,7 +16,7 @@ function enumModel(values: readonly string[]): ModelIR {
 	return {
 		tables: new Map(),
 		relations: new Map(),
-		extensions: ['plpgsql'],
+		extensions: [{ name: 'plpgsql', schema: 'public' }],
 		enums: new Map([
 			['moodType', { name: 'moodType', schema: schemaName, values }],
 		]),
@@ -130,7 +130,7 @@ describe('dbsp plan: enum-add-value', () => {
 				fixture.schemaFile,
 				`
 				import { schema } from '@dbsp/core';
-				const desired = schema({}, undefined, undefined, { extensions: ${JSON.stringify(extensions)} });
+				const desired = schema({}, undefined, undefined, { extensions: ${JSON.stringify(extensions.map((name) => ({ name, schema: fixture.schema })))} });
 				const enums = new Map([['mood', {
 					name: 'mood', schema: ${JSON.stringify(fixture.schema)}, values: ['happy', 'sad', 'calm'],
 				}]]);

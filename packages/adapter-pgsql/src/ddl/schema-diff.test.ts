@@ -4685,7 +4685,12 @@ describe('Column enhancements', () => {
 // ============================================================================
 
 function makeModelWithExtensions(extensions: string[]) {
-	return new ModelIRImpl(new Map(), new Map(), undefined, extensions);
+	return new ModelIRImpl(
+		new Map(),
+		new Map(),
+		undefined,
+		extensions.map((name) => ({ name, schema: 'public' })),
+	);
 }
 
 describe('Extensions', () => {
@@ -4730,6 +4735,53 @@ describe('Extensions', () => {
 		const kinds = changeKinds(diff.changes);
 		expect(kinds).toContain('create_extension'); // uuid-ossp to add
 		expect(kinds).toContain('drop_extension'); // hstore to drop
+	});
+
+	it('reports one difference without SQL for an extension in another schema', () => {
+		const withSchema = (schema: string) =>
+			new ModelIRImpl(new Map(), new Map(), undefined, [
+				{ name: 'hstore', schema },
+			]);
+		const diff = compareSchemata(
+			withSchema('Shared "Ext"'),
+			withSchema('tenant'),
+			{ ignoreUnmanagedExtensions: false },
+		);
+		expect(diff.changes).toEqual([
+			{
+				kind: 'extension_schema_mismatch',
+				table: '',
+				destructive: false,
+				details:
+					'extension "hstore": it is installed in schema "tenant", not "Shared ""Ext"""; move it with ALTER EXTENSION "hstore" SET SCHEMA "Shared ""Ext""", or declare it in schema "tenant" (some extensions cannot be moved)',
+				meta: {
+					extension: 'hstore',
+					schema: 'Shared "Ext"',
+					installedSchema: 'tenant',
+				},
+			},
+		]);
+		expect(diff.hasDestructive).toBe(false);
+		expect(generateMigrationSQL(diff)).toEqual([]);
+		expect(generateDownSQL(diff)).toEqual([]);
+	});
+
+	it('creates missing extensions in the declared order', () => {
+		const diff = compareSchemata(
+			new ModelIRImpl(new Map(), new Map(), undefined, [
+				{ name: 'hstore', schema: 'managed' },
+				{ name: 'cube', schema: 'public' },
+			]),
+			makeModel([]),
+		);
+		expect(diff.changes.map((change) => change.meta)).toEqual([
+			{ extension: 'hstore', schema: 'managed' },
+			{ extension: 'cube', schema: 'public' },
+		]);
+		expect(generateMigrationSQL(diff)).toEqual([
+			'CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "managed";',
+			'CREATE EXTENSION IF NOT EXISTS "cube" WITH SCHEMA "public";',
+		]);
 	});
 
 	describe('ignoreUnmanagedExtensions', () => {

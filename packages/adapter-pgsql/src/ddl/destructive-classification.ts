@@ -61,7 +61,8 @@ export function classifyGeneratedMutation(
 		kind === 'add_comment' ||
 		kind === 'drop_comment' ||
 		kind === 'foreign_key_not_enforced' ||
-		kind === 'foreign_key_name_mismatch'
+		kind === 'foreign_key_name_mismatch' ||
+		kind === 'extension_schema_mismatch'
 	)
 		throw new Error(
 			`generator planning refuses ${kind}: non-declarable changes have no execution classification`,

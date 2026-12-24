@@ -77,17 +77,59 @@ describe('generateExtensionsPhase', () => {
 
 	it('generates CREATE EXTENSION for each extension', () => {
 		const ctx = makeCtx({
-			schema: makeModel({ extensions: ['pgvector', 'pg_trgm'] }),
+			schema: makeModel({
+				extensions: [
+					{ name: 'pgvector', schema: 'public' },
+					{ name: 'pg_trgm', schema: 'public' },
+				],
+			}),
 		});
 		const stmts = generateExtensionsPhase(ctx);
 		expect(stmts).toHaveLength(2);
-		expect(stmts[0]).toBe('CREATE EXTENSION IF NOT EXISTS "pgvector";');
-		expect(stmts[1]).toBe('CREATE EXTENSION IF NOT EXISTS "pg_trgm";');
+		expect(stmts[0]).toBe(
+			'CREATE EXTENSION IF NOT EXISTS "pgvector" WITH SCHEMA "public";',
+		);
+		expect(stmts[1]).toBe(
+			'CREATE EXTENSION IF NOT EXISTS "pg_trgm" WITH SCHEMA "public";',
+		);
 	});
+
+	it('keeps the declared order and doubles the quotes of a schema name', () => {
+		const ctx = makeCtx({
+			schema: makeModel({
+				extensions: [
+					{ name: 'hstore', schema: 'managed' },
+					{ name: 'cube', schema: 'bad"; DROP SCHEMA x' },
+				],
+			}),
+			schemaName: 'app',
+		});
+		expect(generateExtensionsPhase(ctx)).toEqual([
+			'CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "managed";',
+			'CREATE EXTENSION IF NOT EXISTS "cube" WITH SCHEMA "bad""; DROP SCHEMA x";',
+		]);
+	});
+
+	it.each([undefined, '', 7, 'a\0b', 'a'.repeat(64), `${'€'.repeat(21)}a`])(
+		'refuses to write a creation in the schema %j',
+		(schema) => {
+			const ctx = makeCtx({
+				schema: makeModel({
+					extensions: [{ name: 'hstore', schema }] as never,
+				}),
+				schemaName: 'app',
+			});
+			expect(() => generateExtensionsPhase(ctx)).toThrow(
+				/^Cannot write CREATE EXTENSION "hstore": .*compare the database again$/,
+			);
+		},
+	);
 
 	it('returns empty when supportsDDLExtensions=false', () => {
 		const ctx = makeCtx({
-			schema: makeModel({ extensions: ['pgvector'] }),
+			schema: makeModel({
+				extensions: [{ name: 'pgvector', schema: 'public' }],
+			}),
 			caps: { supportsDDLExtensions: false } as never,
 		});
 		expect(generateExtensionsPhase(ctx)).toEqual([]);

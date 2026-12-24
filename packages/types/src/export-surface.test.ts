@@ -42,6 +42,8 @@ const brandExports = [
 	'brandValue',
 ];
 const rootNames = [
+	// An extension with its installation schema (#1681).
+	'ExtensionIR',
 	'ColumnReadFamily',
 	'ResolvedCast',
 	'ResolvedColumnOperand',

@@ -892,10 +892,12 @@ export function assertDeclarableChangeKind(
 	| 'alter_column_auto_increment'
 	| 'foreign_key_not_enforced'
 	| 'foreign_key_name_mismatch'
+	| 'extension_schema_mismatch'
 > {
 	switch (kind) {
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'extension_schema_mismatch':
 			throw new Error(
 				`generator planning refuses ${kind}: it is diagnostic-only and non-declarable`,
 			);
@@ -1119,6 +1121,7 @@ export function addressForChange(input: {
 		case 'drop_policy':
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'extension_schema_mismatch':
 			throw new Error(
 				`generator planning refuses ${change.kind}: it is diagnostic-only and non-declarable`,
 			);

@@ -59,6 +59,7 @@ import {
 	type IndexRenderSpec,
 	renderCreateIndex,
 } from './index-render.js';
+import { renderCreateExtension } from './phases/extensions.js';
 import {
 	formatSqlDefault,
 	qualifyEnumType,
@@ -390,6 +391,8 @@ function isChangeSupported(
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 			return true;
+		case 'extension_schema_mismatch':
+			return caps.supportsDDLExtensions === true;
 		case 'add_comment':
 		case 'drop_comment':
 			return caps.supportsDDLComments === true;
@@ -907,6 +910,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 			return 16;
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'extension_schema_mismatch':
 			return 16;
 		case 'enable_rls':
 		case 'disable_rls':
@@ -1377,6 +1381,7 @@ function changeToUpSQL(
 			return upValidateConstraint(change, schemaName);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'extension_schema_mismatch':
 			// Diagnostic only: the repair is the operator's, no SQL is rendered.
 			return undefined;
 		case 'drop_check_constraint': {
@@ -1414,7 +1419,7 @@ function changeToUpSQL(
 		case 'create_extension': {
 			const ext = change.meta?.extension as string;
 			if (ext == null) return undefined;
-			return `CREATE EXTENSION IF NOT EXISTS ${quoteExtensionName(ext)};`;
+			return renderCreateExtension(ext, change.meta?.schema);
 		}
 		case 'drop_extension': {
 			const ext = change.meta?.extension as string;
@@ -1966,7 +1971,7 @@ function changeToDownSQL(
 			const ext = change.meta?.extension as string;
 			if (ext == null) return { sql: undefined, destructive: true };
 			return {
-				sql: `CREATE EXTENSION IF NOT EXISTS ${quoteExtensionName(ext)};`,
+				sql: renderCreateExtension(ext, change.meta?.schema),
 				// Allowlisted: re-creates the dropped extension from metadata.
 				destructive: false,
 			};
@@ -2020,6 +2025,7 @@ function changeToDownSQL(
 
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'extension_schema_mismatch':
 			return { sql: undefined, destructive: false };
 		case 'validate_constraint':
 			// DOWN: VALIDATE CONSTRAINT cannot be reversed in PostgreSQL

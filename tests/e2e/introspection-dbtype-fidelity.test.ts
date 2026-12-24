@@ -26,6 +26,7 @@ import {
 	ModelIRImpl,
 	schema,
 } from '@dbsp/core';
+import type { ExtensionIR } from '@dbsp/types';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -303,7 +304,7 @@ DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
 			expect(before).toEqual([{ oid: expect.any(Number), extname: 'plpgsql' }]);
 			const otherExtensions =
 				(await adapter.introspect({ schema: target })).extensions ?? [];
-			const desired = (extensions: string[]) =>
+			const desired = (extensions: readonly ExtensionIR[]) =>
 				createPgPhysicalModel({
 					mode: 'logical',
 					schema: target,
@@ -314,9 +315,12 @@ DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
 						{ extensions },
 					).model,
 				});
-			const compare = (extensions: string[]) =>
+			const compare = (extensions: readonly ExtensionIR[]) =>
 				comparePgDatabaseSchema(adapter, desired(extensions));
-			const declared = [...otherExtensions, 'plpgsql'];
+			const declared = [
+				...otherExtensions,
+				{ name: 'plpgsql', schema: 'pg_catalog' },
+			];
 			const statements = generatePhysicalMigrationSQL(await compare(declared));
 			expect(statements).toEqual([
 				'CREATE TABLE "dbsp_implicit_plpgsql"."widgets" (\n  "id" INTEGER NOT NULL,\n  CONSTRAINT "pk_widgets" PRIMARY KEY ("id")\n);',

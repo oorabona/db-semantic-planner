@@ -115,6 +115,8 @@ export type ChangeKind =
 	// Extensions
 	| 'create_extension'
 	| 'drop_extension'
+	// Diagnostic only: installed in another schema than the declared one
+	| 'extension_schema_mismatch'
 	// Sequences
 	| 'create_sequence'
 	| 'alter_sequence'
@@ -2613,30 +2615,48 @@ function compareExtensions(
 	changes: SchemaChange[],
 	opts: { ignoreUnmanaged: boolean },
 ): void {
-	const schemaExts = new Set(schema.extensions ?? []);
-	const dbExts = new Set(db.extensions ?? []);
+	const schemaExts = new Map(
+		(schema.extensions ?? []).map((ext) => [ext.name, ext.schema]),
+	);
+	const dbExts = new Map(
+		(db.extensions ?? []).map((ext) => [ext.name, ext.schema]),
+	);
+	const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
 
-	for (const ext of schemaExts) {
-		if (!dbExts.has(ext)) {
+	for (const [ext, declared] of schemaExts) {
+		const installed = dbExts.get(ext);
+		if (installed === undefined) {
 			changes.push({
 				kind: 'create_extension',
 				table: '',
 				destructive: false,
 				details: `Create extension "${ext}"`,
-				meta: { extension: ext },
+				meta: { extension: ext, schema: declared },
+			});
+		} else if (installed !== declared) {
+			changes.push({
+				kind: 'extension_schema_mismatch',
+				table: '',
+				destructive: false,
+				details: `extension ${quote(ext)}: it is installed in schema ${quote(installed)}, not ${quote(declared)}; move it with ALTER EXTENSION ${quote(ext)} SET SCHEMA ${quote(declared)}, or declare it in schema ${quote(installed)} (some extensions cannot be moved)`,
+				meta: {
+					extension: ext,
+					schema: declared,
+					installedSchema: installed,
+				},
 			});
 		}
 	}
 
 	if (!opts.ignoreUnmanaged) {
-		for (const ext of dbExts) {
+		for (const [ext, installed] of dbExts) {
 			if (!schemaExts.has(ext)) {
 				changes.push({
 					kind: 'drop_extension',
 					table: '',
 					destructive: true,
 					details: `Drop extension "${ext}"`,
-					meta: { extension: ext },
+					meta: { extension: ext, schema: installed },
 				});
 			}
 		}
@@ -2940,6 +2960,7 @@ function buildSummary(changes: readonly SchemaChange[]): DiffSummary {
 			case 'drop_comment':
 			case 'create_extension':
 			case 'drop_extension':
+			case 'extension_schema_mismatch':
 			case 'create_sequence':
 			case 'alter_sequence':
 			case 'drop_sequence':

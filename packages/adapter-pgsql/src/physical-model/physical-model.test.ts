@@ -77,9 +77,101 @@ describe('createPgPhysicalModel', () => {
 			schema: 'app',
 			model: {
 				...model([]),
-				...(extensions === undefined ? {} : { extensions }),
+				...(extensions === undefined
+					? {}
+					: {
+							extensions: extensions.map((name) => ({
+								name,
+								schema: 'public',
+							})),
+						}),
 			},
 		});
+
+	const euro = '€'.repeat(21); // 63 bytes in 21 characters
+	const invalid: readonly (readonly [string, readonly unknown[], RegExp])[] = [
+		[
+			'a bare name',
+			['hstore'],
+			/^Extension "hstore" needs a schema: a non-empty string without a NUL character\. .*\{ name: "hstore", schema: 'public' \}$/,
+		],
+		[
+			'a missing entry',
+			[null],
+			/^Extension without a name needs a non-empty name\. /,
+		],
+		[
+			'an empty name',
+			[{ name: '', schema: 'public' }],
+			/^Extension "" needs a non-empty name\. /,
+		],
+		['an empty schema', [{ name: 'hstore', schema: '' }], /needs a schema/],
+		[
+			'a schema that is not a string',
+			[{ name: 'hstore', schema: 7 }],
+			/needs a schema/,
+		],
+		[
+			'a schema holding NUL',
+			[{ name: 'hstore', schema: 'a\0b' }],
+			/needs a schema/,
+		],
+		[
+			'one name in two schemas',
+			[
+				{ name: 'hstore', schema: 'managed' },
+				{ name: 'hstore', schema: 'tenant' },
+			],
+			/is declared in two schemas, "managed" and "tenant"\. /,
+		],
+		[
+			'a schema of 64 bytes',
+			[{ name: 'hstore', schema: 'a'.repeat(64) }],
+			/longer than 63 bytes/,
+		],
+		[
+			'a schema of 64 bytes in 22 characters',
+			[{ name: 'hstore', schema: `${euro}a` }],
+			/longer than 63 bytes/,
+		],
+	];
+	const physicalExtensions = (extensions: readonly unknown[]) =>
+		createPgPhysicalModel({
+			mode: 'logical',
+			schema: 'app',
+			dbCasing: 'snake_case',
+			model: { ...model([]), extensions: extensions as never },
+		});
+
+	it.each(invalid)(
+		'refuses a hand-built model with %s',
+		(_, extensions, message) => {
+			expect(() => physicalExtensions(extensions)).toThrow(message);
+		},
+	);
+
+	it('keeps one frozen copy per extension, its schema as written', () => {
+		const declared = { name: 'hstore', schema: 'extHome' };
+		const extensions = [
+			declared,
+			{ name: 'hstore', schema: 'extHome' },
+			{ name: 'cube', schema: euro },
+		];
+		const physical = physicalExtensions(extensions);
+		declared.schema = 'tenant';
+		extensions.pop();
+
+		expect(physical.model.extensions).toEqual([
+			{ name: 'hstore', schema: 'extHome' },
+			{ name: 'cube', schema: euro },
+		]);
+		expect(Object.isFrozen(physical.model.extensions)).toBe(true);
+		expect(Object.isFrozen(physical.model.extensions?.[0])).toBe(true);
+		expect(generateDDL(physical)).toEqual([
+			'CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "extHome";',
+			`CREATE EXTENSION IF NOT EXISTS "cube" WITH SCHEMA "${euro}";`,
+		]);
+	});
 
 	it('leaves a plpgsql-only declaration unmanaged', () => {
 		const declared = withExtensions(['plpgsql'], 'logical');
@@ -103,19 +195,19 @@ describe('createPgPhysicalModel', () => {
 				table: '',
 				destructive: false,
 				details: 'Create extension "plpgsql_check"',
-				meta: { extension: 'plpgsql_check' },
+				meta: { extension: 'plpgsql_check', schema: 'public' },
 			},
 			{
 				kind: 'drop_extension',
 				table: '',
 				destructive: true,
 				details: 'Drop extension "hstore"',
-				meta: { extension: 'hstore' },
+				meta: { extension: 'hstore', schema: 'public' },
 			},
 		]);
 		expect(generateMigrationSQL(diff)).toEqual([
 			'DROP EXTENSION IF EXISTS "hstore" CASCADE;',
-			'CREATE EXTENSION IF NOT EXISTS "plpgsql_check";',
+			'CREATE EXTENSION IF NOT EXISTS "plpgsql_check" WITH SCHEMA "public";',
 		]);
 		expect(
 			generateMigrationSQL(
@@ -137,7 +229,9 @@ describe('createPgPhysicalModel', () => {
 					{ ignoreUnmanagedExtensions: true },
 				),
 			),
-		).toEqual(['CREATE EXTENSION IF NOT EXISTS "pgcrypto";']);
+		).toEqual([
+			'CREATE EXTENSION IF NOT EXISTS "pgcrypto" WITH SCHEMA "public";',
+		]);
 	});
 
 	it('supplies physical names to core declaration binding', () => {

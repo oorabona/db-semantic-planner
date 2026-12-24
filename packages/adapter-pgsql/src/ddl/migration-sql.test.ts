@@ -8,7 +8,7 @@
  * - Destructive change filtering
  */
 
-import { ModelIRImpl } from '@dbsp/core';
+import { ModelIRImpl, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 import { recordForeignKeyName } from '@dbsp/core/internal';
 import type {
 	ColumnIR,
@@ -1624,7 +1624,7 @@ describe('generateDownSQL', () => {
 					table: '',
 					destructive: false,
 					details: '',
-					meta: { extension: 'uuid-ossp' },
+					meta: { extension: 'uuid-ossp', schema: 'public' },
 				},
 				expectedSql: 'DROP EXTENSION IF EXISTS "uuid-ossp" CASCADE;',
 			},
@@ -4508,12 +4508,14 @@ describe('Extensions — migration SQL', () => {
 				table: '',
 				destructive: false,
 				details: 'Create extension "uuid-ossp"',
-				meta: { extension: 'uuid-ossp' },
+				meta: { extension: 'uuid-ossp', schema: 'public' },
 			},
 		]);
 		const sql = generateMigrationSQL(diff);
 		expect(sql).toHaveLength(1);
-		expect(sql[0]).toBe('CREATE EXTENSION IF NOT EXISTS "uuid-ossp";');
+		expect(sql[0]).toBe(
+			'CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA "public";',
+		);
 	});
 
 	it('should generate DROP EXTENSION IF EXISTS CASCADE', () => {
@@ -4523,7 +4525,7 @@ describe('Extensions — migration SQL', () => {
 				table: '',
 				destructive: true,
 				details: 'Drop extension "uuid-ossp"',
-				meta: { extension: 'uuid-ossp' },
+				meta: { extension: 'uuid-ossp', schema: 'public' },
 			},
 		]);
 		const sql = generateMigrationSQL(diff);
@@ -4552,7 +4554,7 @@ describe('Extensions — migration SQL', () => {
 				table: '',
 				destructive: false,
 				details: 'Create extension',
-				meta: { extension: 'pgcrypto' },
+				meta: { extension: 'pgcrypto', schema: 'public' },
 			},
 		]);
 		const sql = generateMigrationSQL(diff);
@@ -4568,7 +4570,7 @@ describe('Extensions — migration SQL', () => {
 				table: '',
 				destructive: false,
 				details: '',
-				meta: { extension: 'uuid-ossp' },
+				meta: { extension: 'uuid-ossp', schema: 'public' },
 			},
 		]);
 		const sql = generateDownSQL(diff);
@@ -4582,11 +4584,81 @@ describe('Extensions — migration SQL', () => {
 				table: '',
 				destructive: true,
 				details: '',
-				meta: { extension: 'uuid-ossp' },
+				meta: { extension: 'uuid-ossp', schema: 'public' },
 			},
 		]);
 		const sql = generateDownSQL(diff);
-		expect(sql[0]).toBe('CREATE EXTENSION IF NOT EXISTS "uuid-ossp";');
+		expect(sql[0]).toBe(
+			'CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA "public";',
+		);
+	});
+});
+
+describe('Extension schema — migration SQL', () => {
+	const extensionChange = (
+		kind: 'create_extension' | 'drop_extension',
+		schema: unknown,
+		extension = 'hstore',
+	): SchemaChange => ({
+		kind,
+		table: '',
+		destructive: kind === 'drop_extension',
+		details: '',
+		meta: schema === undefined ? { extension } : { extension, schema },
+	});
+	const refusal =
+		/^Cannot write CREATE EXTENSION "hstore": .*compare the database again$/;
+
+	it.each([
+		['create_extension', generateMigrationSQL],
+		['drop_extension', generateDownSQL],
+	] as const)(
+		'%s keeps the change order and quotes the schema',
+		(kind, render) => {
+			expect(
+				render(
+					makeDiff([
+						extensionChange(kind, 'bad"; DROP SCHEMA x'),
+						extensionChange(kind, '€'.repeat(21), 'cube'),
+					]),
+					{ schemaName: 'app' },
+				),
+			).toEqual([
+				'CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "bad""; DROP SCHEMA x";',
+				`CREATE EXTENSION IF NOT EXISTS "cube" WITH SCHEMA "${'€'.repeat(21)}";`,
+			]);
+		},
+	);
+
+	it.each([undefined, '', 7, 'a\0b', 'a'.repeat(64), `${'€'.repeat(21)}a`])(
+		'refuses only the creation when the schema is %j',
+		(schema) => {
+			const create = makeDiff([extensionChange('create_extension', schema)]);
+			const drop = makeDiff([extensionChange('drop_extension', schema)]);
+			const options = { schemaName: 'app' };
+			expect(() => generateMigrationSQL(create, options)).toThrow(refusal);
+			expect(() => generateDownSQL(drop, options)).toThrow(refusal);
+			expect(generateMigrationSQL(drop, options)).toEqual([
+				'DROP EXTENSION IF EXISTS "hstore" CASCADE;',
+			]);
+			expect(generateDownSQL(create, options)).toEqual([
+				'DROP EXTENSION IF EXISTS "hstore" CASCADE;',
+			]);
+		},
+	);
+
+	it('does not check a change the public filters leave out', () => {
+		const create = makeDiff([extensionChange('create_extension', undefined)]);
+		const drop = makeDiff([extensionChange('drop_extension', undefined)]);
+		const off = {
+			dialectCapabilities: {
+				...POSTGRESQL_CAPABILITIES,
+				supportsDDLExtensions: false,
+			},
+		};
+		expect(generateDownSQL(drop, { includeDestructive: false })).toEqual([]);
+		expect(generateMigrationSQL(create, off)).toEqual([]);
+		expect(generateDownSQL(drop, off)).toEqual([]);
 	});
 });
 

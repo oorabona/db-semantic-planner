@@ -2701,7 +2701,14 @@ export default { ...schema({}), model: new ModelIRImpl(
 			await scopedAdapter.introspect({ schema: target }),
 		);
 		const declaration = (extensions: string[]) =>
-			physical(new ModelIRImpl(new Map(), new Map(), undefined, extensions));
+			physical(
+				new ModelIRImpl(
+					new Map(),
+					new Map(),
+					undefined,
+					extensions.map((name) => ({ name, schema: 'public' })),
+				),
+			);
 		const compare = async (
 			desired: PgPhysicalModel,
 			options?: CompareSchemataOptions,
@@ -2724,7 +2731,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 					{
 						kind: 'drop_extension',
 						destructive: true,
-						meta: { extension: 'pg_trgm' },
+						meta: { extension: 'pg_trgm', schema: 'public' },
 					},
 				],
 			});
@@ -2739,12 +2746,12 @@ export default { ...schema({}), model: new ModelIRImpl(
 					table: '',
 					destructive: false,
 					details: 'Create extension "hstore"',
-					meta: { extension: 'hstore' },
+					meta: { extension: 'hstore', schema: 'public' },
 				},
 			]);
 			expect(diff.hasDestructive).toBe(false);
 			expect(generatePhysicalMigrationSQL(diff)).toEqual([
-				'CREATE EXTENSION IF NOT EXISTS "hstore";',
+				'CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "public";',
 			]);
 		}
 		for (const diff of await compare(declaration(['hstore']), {
@@ -2766,7 +2773,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 			await writeFile(
 				schemaFile,
 				`import { schema } from '@dbsp/core';
-export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(extensions)} });`,
+export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(extensions.map((name) => ({ name, schema: 'public' })))} });`,
 			);
 			return executeCli(directory, [
 				'verify',

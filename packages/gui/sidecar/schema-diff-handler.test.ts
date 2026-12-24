@@ -532,6 +532,47 @@ describe('handleSchemaDiff', () => {
 		]);
 	});
 
+	it('lists an extension installed in another schema beside the other statements', async () => {
+		const actual = await vi.importActual<typeof import('@dbsp/adapter-pgsql')>(
+			'@dbsp/adapter-pgsql',
+		);
+		vi.mocked(generateMigrationSQL).mockImplementation(
+			actual.generateMigrationSQL,
+		);
+		vi.mocked(generateDownSQL).mockImplementation(actual.generateDownSQL);
+		givenLoadedSchema();
+		const mismatch = {
+			kind: 'extension_schema_mismatch',
+			table: '',
+			destructive: false,
+			details: 'extension "hstore": it is installed in schema "tenant"',
+			meta: {
+				extension: 'hstore',
+				schema: 'managed',
+				installedSchema: 'tenant',
+			},
+		} as const;
+		const creation = {
+			kind: 'create_extension',
+			table: '',
+			destructive: false,
+			details: 'Create extension "citext"',
+			meta: { extension: 'citext', schema: 'managed' },
+		} as const;
+
+		const result = await handleSchemaDiff(
+			{ connectionId: 'test-conn', schemaPath: '/project' },
+			comparisonReturning({ ...emptyDiff, changes: [mismatch, creation] }),
+		);
+		expect(result.changes).toEqual([mismatch, creation]);
+		expect(result.upSQL).toEqual([
+			'CREATE EXTENSION IF NOT EXISTS "citext" WITH SCHEMA "managed";',
+		]);
+		expect(result.downSQL).toEqual([
+			'DROP EXTENSION IF EXISTS "citext" CASCADE;',
+		]);
+	});
+
 	it('does not generate SQL for an empty diff', async () => {
 		givenLoadedSchema();
 

@@ -63,6 +63,7 @@ export type DriftType =
 	| 'comment_mismatch'
 	// Extensions & Sequences
 	| 'missing_extension'
+	| 'extension_schema_mismatch'
 	| 'missing_sequence'
 	| 'sequence_mismatch'
 	// Constraints
@@ -150,6 +151,10 @@ const CHANGE_TO_DRIFT: Record<
 	// Extensions & Sequences
 	create_extension: { type: 'missing_extension', severity: 'error' },
 	drop_extension: { type: 'missing_extension', severity: 'info' },
+	extension_schema_mismatch: {
+		type: 'extension_schema_mismatch',
+		severity: 'error',
+	},
 	create_sequence: { type: 'missing_sequence', severity: 'warning' },
 	alter_sequence: { type: 'sequence_mismatch', severity: 'warning' },
 	drop_sequence: { type: 'missing_sequence', severity: 'info' },
@@ -254,9 +259,11 @@ export function verifyFromDiff(
 /**
  * Format verification result for CLI output.
  */
-/** The two foreign-key diagnostics carry raw catalogue names in their repair: their text form is escaped. */
+/** The foreign-key and extension diagnostics carry raw catalogue names in their repair: their text form is escaped. */
 function issueText(issue: DriftIssue): string {
-	return issue.type === 'fk_not_enforced' || issue.type === 'fk_name_mismatch'
+	return issue.type === 'fk_not_enforced' ||
+		issue.type === 'fk_name_mismatch' ||
+		issue.type === 'extension_schema_mismatch'
 		? escapeDiagnosticText(issue.message)
 		: issue.message;
 }

@@ -227,6 +227,7 @@ export type {
 	ColumnReadFamily,
 	ColumnType,
 	EnumIR,
+	ExtensionIR,
 	ForeignKeyIR,
 	IncludeStrategy,
 	IndexIR,

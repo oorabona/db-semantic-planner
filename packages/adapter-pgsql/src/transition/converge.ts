@@ -3105,12 +3105,13 @@ export async function convergePgPhysical(
 				),
 		);
 		if (rejected.length > 0) {
-			// A blocking foreign-key state prints its own repair, before the other refused kinds.
+			// A diagnostic change prints its own repair, before the other refused kinds.
 			const isDiagnostic = (change: SchemaChange) =>
 				change.kind === 'foreign_key_not_enforced' ||
-				change.kind === 'foreign_key_name_mismatch';
+				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'extension_schema_mismatch';
 			const sortKey = (change: SchemaChange) =>
-				`${change.table}\u0000${String(change.meta?.liveName)}`;
+				`${change.table}\u0000${String(change.meta?.liveName ?? change.meta?.extension)}`;
 			const diagnostics = rejected
 				.filter(isDiagnostic)
 				.sort((left, right) =>

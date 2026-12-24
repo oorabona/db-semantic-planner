@@ -5,6 +5,7 @@ import type {
 	CompareOutcome,
 	EnumIR,
 	EquivalenceContext,
+	ExtensionIR,
 	ForeignKeyIR,
 	IndexIR,
 	LogicalIdentity,
@@ -127,7 +128,7 @@ type ManagedModelCollections = {
 type ModelLevelCollectionsComparison = {
 	readonly relations: unknown;
 	readonly enums: unknown;
-	readonly extensions: readonly string[];
+	readonly extensions: readonly (readonly [name: string, schema: string])[];
 	readonly sequences: unknown;
 };
 
@@ -561,7 +562,7 @@ function managedMapPolicy<T>(
 }
 
 function managedListPolicy(
-	items: readonly string[] | undefined,
+	items: readonly ExtensionIR[] | undefined,
 ): ManagedCollectionPolicy {
 	if (items === undefined) {
 		return { managed: false };
@@ -569,7 +570,7 @@ function managedListPolicy(
 	if (items.length === 0) {
 		return { managed: true };
 	}
-	return { managed: true, keys: new Set(items) };
+	return { managed: true, keys: new Set(items.map(({ name }) => name)) };
 }
 
 function managedRelationPolicy(
@@ -623,16 +624,18 @@ function projectManagedMapEntries<T>(
 		.map(([name, value]) => [name, valueForEntry(name, value)] as const);
 }
 
-function extensionNamesForComparison(
-	extensions: readonly string[] | undefined,
+function extensionsForComparison(
+	extensions: readonly ExtensionIR[] | undefined,
 	policy: ManagedCollectionPolicy,
-): readonly string[] {
+): readonly (readonly [name: string, schema: string])[] {
 	if (!policy.managed) {
 		return [];
 	}
-	return [...new Set(extensions ?? [])]
-		.filter((extension) => isManagedCollectionKey(policy, extension))
-		.sort((left, right) => left.localeCompare(right));
+	return [
+		...new Map((extensions ?? []).map(({ name, schema }) => [name, schema])),
+	]
+		.filter(([name]) => isManagedCollectionKey(policy, name))
+		.sort(([left], [right]) => left.localeCompare(right));
 }
 
 function modelLevelCollectionsForComparison(
@@ -653,7 +656,7 @@ function modelLevelCollectionsForComparison(
 			managedCollections.enums,
 			options.enumValueForComparison,
 		),
-		extensions: extensionNamesForComparison(
+		extensions: extensionsForComparison(
 			model.extensions,
 			managedCollections.extensions,
 		),
