@@ -64,6 +64,12 @@ export {
 // Schema DSL (User-facing API)
 // ============================================================================
 
+// The values of columns whose dbType is an interval, a point or a circle
+export type {
+	CircleValue,
+	IntervalValue,
+	PointValue,
+} from './dx/db-type-read-type.js';
 // ARCH-005: Unified Schema API
 export {
 	type ColumnDef,

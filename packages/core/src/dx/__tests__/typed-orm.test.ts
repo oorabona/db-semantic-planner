@@ -39,12 +39,7 @@ import {
 } from '../filters.js';
 import { createOrm } from '../orm.js';
 import type { QueryBuilder } from '../query-builder-types.js';
-import {
-	type InferredRangeValue,
-	type JsonValue,
-	ref,
-	schema,
-} from '../schema.js';
+import { type JsonValue, ref, schema } from '../schema.js';
 import { outerRef, subquery } from '../subquery-builder.js';
 import type {
 	ColumnRef,
@@ -140,9 +135,7 @@ describe('InferColumnValue', () => {
 		expectTypeOf<
 			InferColumnValue<typeof items.meta>
 		>().toEqualTypeOf<JsonValue>();
-		expectTypeOf<InferColumnValue<typeof items.span>>().toEqualTypeOf<
-			InferredRangeValue<number>
-		>();
+		expectTypeOf<InferColumnValue<typeof items.span>>().toEqualTypeOf<string>();
 	});
 
 	it('is never for a non-ColumnRef', () => {

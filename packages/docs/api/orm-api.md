@@ -128,7 +128,7 @@ type UserName = InferColumnValue<typeof db.tables.users.name>; // string
 
 A default `bigint` read is a JavaScript `bigint`, so `JSON.stringify` throws for a row containing it. Declare `js: 'string'` for serializable exact text, or `js: 'number'` when every value fits in JavaScript's safe integer range. An exact decimal declaration reads a string, including PostgreSQL's stored scale and special spellings. `js: 'string'` makes that choice explicit. `js: 'number'` rejects an inexact value, such as `0.1`, instead of rounding it. A returned decimal string can be passed directly to a numeric write or filter; numeric inputs remain accepted.
 
-For floating storage, declare `{ type: 'decimal', dbType: 'real' }` or `dbType: 'double precision'` to keep ordinary `number` reads. Explicit `js` modes are unavailable for floating storage. A widened `dbType` whose exact or floating storage is unknown has a `string | number` read type. An expression, an aggregate or a column the schema does not declare is read by the type PostgreSQL returns, with the same defaults: see [The type of an aggregate in JavaScript](../guide/queries#the-type-of-an-aggregate-in-javascript). How a connection's own parsers take part is described in [Result formats and type parsers](../guide/production#result-formats-and-type-parsers).
+For floating storage, declare `{ type: 'decimal', dbType: 'real' }` or `dbType: 'double precision'` to keep ordinary `number` reads. Explicit `js` modes are unavailable for floating storage. Other values of `dbType` give the type too: see [The type that a `dbType` gives](../guide/schema#the-type-that-a-dbtype-gives). A widened `dbType` whose exact or floating storage is unknown has a `string | number` read type. An expression, an aggregate or a column the schema does not declare is read by the type PostgreSQL returns, with the same defaults: see [The type of an aggregate in JavaScript](../guide/queries#the-type-of-an-aggregate-in-javascript). How a connection's own parsers take part is described in [Result formats and type parsers](../guide/production#result-formats-and-type-parsers).
 
 ### Without a Database (Compile-Only)
 
@@ -190,9 +190,9 @@ const db = schema({
 | `'json'` | `JSON` | `unknown` |
 | `'jsonb'` | `JSONB` | `unknown` |
 | `'uuid'` | `UUID` | `string` |
-| `'daterange'` | `DATERANGE` | `[Date, Date]` |
-| `'tstzrange'` | `TSTZRANGE` | `[Date, Date]` |
-| `'int4range'` | `INT4RANGE` | `[number, number]` |
+| `'daterange'` | `DATERANGE` | `string`, for example `'[2026-01-01,2026-02-01)'` |
+| `'tstzrange'` | `TSTZRANGE` | `string` |
+| `'int4range'` | `INT4RANGE` | `string` |
 
 ### Column Options
 

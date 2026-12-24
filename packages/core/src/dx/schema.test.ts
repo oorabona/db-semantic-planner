@@ -12,7 +12,6 @@ import { inArray, like } from './filters.js';
 import { createOrm } from './orm.js';
 import type {
 	InferDB,
-	InferredRangeValue,
 	JsonValue,
 	RefOptions,
 	SchemaConstraints,
@@ -2350,19 +2349,11 @@ describe('Type Inference (ARCH-006)', () => {
 			expectTypeOf<TestRow['jsonCol']>().toEqualTypeOf<JsonValue>();
 			expectTypeOf<TestRow['jsonbCol']>().toEqualTypeOf<JsonValue>();
 
-			// PostgreSQL range types → InferredRangeValue<T>
-			expectTypeOf<TestRow['dateRangeCol']>().toEqualTypeOf<
-				InferredRangeValue<Date>
-			>();
-			expectTypeOf<TestRow['tsRangeCol']>().toEqualTypeOf<
-				InferredRangeValue<Date>
-			>();
-			expectTypeOf<TestRow['int4RangeCol']>().toEqualTypeOf<
-				InferredRangeValue<number>
-			>();
-			expectTypeOf<TestRow['numRangeCol']>().toEqualTypeOf<
-				InferredRangeValue<number>
-			>();
+			// PostgreSQL range types → their text
+			expectTypeOf<TestRow['dateRangeCol']>().toEqualTypeOf<string>();
+			expectTypeOf<TestRow['tsRangeCol']>().toEqualTypeOf<string>();
+			expectTypeOf<TestRow['int4RangeCol']>().toEqualTypeOf<string>();
+			expectTypeOf<TestRow['numRangeCol']>().toEqualTypeOf<string>();
 
 			// Runtime assertion
 			const orm = createOrm({

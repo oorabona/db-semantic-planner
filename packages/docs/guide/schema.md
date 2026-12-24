@@ -96,6 +96,61 @@ const db = schema({
 
 Use `{ type: 'text', nullable: true }` for nullable columns.
 
+### The type that a `dbType` gives
+
+A `dbType` that dbsp knows decides the TypeScript type of the column, whatever its `type` says:
+
+| `dbType` | Read as |
+|----------|---------|
+| `smallint`, `integer`, `oid`, `real`, `double precision`, the `serial` types up to `serial4` | `number` |
+| `bigint`, `bigserial` | `bigint` |
+| `numeric` | `string` |
+| `boolean` | `boolean` |
+| `date`, `timestamp`, `timestamptz` | `Date` |
+| `json`, `jsonb` | the JSON value |
+| `bytea` | `Uint8Array` |
+| `interval` | an object with the parts that are not zero, such as `{ days: 1 }`, and a `toPostgres()` method |
+| `point`, `circle` | `{ x, y }`, `{ x, y, radius }` |
+| an array of these types (except `circle`), of a text type, `uuid`, `money`, `time`, `timetz`, `inet`, `cidr`, `macaddr` or `numrange` | an array whose elements can be `null` |
+
+In an array, a `bigint` element is read as a `string`, and a `numeric` element as a `number` that can lose digits. `cast(exprRef('prices'), 'text[]').as('prices')` reads the exact texts.
+
+```typescript
+import { createOrm, schema } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const library = schema({
+  books: {
+    id: { type: 'integer', dbType: 'int8' },
+    tags: { type: 'text', dbType: 'text[]' },
+    loan: { type: 'string', dbType: 'interval' },
+  },
+});
+const orm = createOrm({ schema: library, adapter: createPgCompileOnlyAdapter() });
+
+orm.select('books').columns(['id', 'tags']).dump().sql;
+// SQL: SELECT books.id, books.tags FROM books
+// rows: { id: bigint; tags: (string | null)[] }[]
+```
+
+These spellings name the same type: the aliases of PostgreSQL (`int8` and `bigint`, `varchar` and `character varying`), upper or lower case, a length or a precision (`numeric(10, 2)`, `timestamp(3) with time zone`), the prefix `pg_catalog.`, and `[]` at the end.
+
+The column keeps the type that `type` gives when dbsp does not know the `dbType`: an enum, a domain, a type of an extension, a type in another schema, an array with two pairs of brackets. For those, choose the `type` that matches the value you read. A column without a `dbType` is typed by its `type` alone, even when the column in PostgreSQL has another type.
+
+**With your own parsers.** When you register a parser for a type, the value is what it returns, and dbsp does not know its type. Widen the `dbType` to keep the type that `type` gives:
+
+```typescript
+import { schema } from '@dbsp/core';
+
+// The pool has a parser that returns the text of a timestamptz.
+const audit = schema({
+  events: { id: 'integer', at: { type: 'string', dbType: 'timestamptz' as string } },
+});
+// rows: { id: number; at: string }[]
+```
+
+A `bigint` or `numeric` column does not use the pool's parsers. Declare it with `type: 'bigint'` or `type: 'decimal'` and choose its value with `js`. See [Result formats and type parsers](./production#result-formats-and-type-parsers).
+
 ## Unique constraints over several columns
 
 For one column, use `unique: true`. For several, declare the constraint in the table options, the second argument of

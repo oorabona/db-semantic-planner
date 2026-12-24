@@ -1,0 +1,376 @@
+import { and, createOrm, eq, type JsonValue, ref, schema } from '@dbsp/core';
+import {
+	afterAll,
+	beforeAll,
+	describe,
+	expect,
+	expectTypeOf,
+	it,
+} from 'vitest';
+import type {
+	CircleValue,
+	DbTypeArrayElements,
+	DbTypeReadType,
+	DbTypeValues,
+	IntervalValue,
+	PointValue,
+} from '../../packages/core/src/dx/db-type-read-type.js';
+import {
+	closeTestDb,
+	createSchema,
+	dropSchema,
+	getTestAdapter,
+	getTestPool,
+} from './testkit/index.js';
+
+const SCHEMA = 'db_type_read_types';
+
+type Kinds = {
+	number: number;
+	bigint: bigint;
+	string: string;
+	boolean: boolean;
+	Date: Date;
+	bytes: Uint8Array;
+	interval: IntervalValue;
+	circle: CircleValue;
+	point: PointValue;
+	json: JsonValue;
+};
+type Same<A, B> =
+	(<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+		? true
+		: false;
+/** The kind whose type is exactly the one of the map. */
+type KindOf<T> = {
+	[K in keyof Kinds]: Same<T, Kinds[K]> extends true ? K : never;
+}[keyof Kinds];
+type Sample<T> = readonly [literal: string, kind: KindOf<T>];
+
+// A name missing here, or a kind that is not the type of the map, does not compile.
+const VALUES: { readonly [N in keyof DbTypeValues]: Sample<DbTypeValues[N]> } =
+	{
+		smallint: ['7', 'number'],
+		int2: ['7', 'number'],
+		integer: ['7', 'number'],
+		int: ['7', 'number'],
+		int4: ['7', 'number'],
+		smallserial: ['7', 'number'],
+		serial2: ['7', 'number'],
+		serial: ['7', 'number'],
+		serial4: ['7', 'number'],
+		oid: ['7', 'number'],
+		real: ['1.5', 'number'],
+		float4: ['1.5', 'number'],
+		float: ['1.5', 'number'],
+		float8: ['1.5', 'number'],
+		'double precision': ['1.5', 'number'],
+		bigint: ['7', 'bigint'],
+		int8: ['7', 'bigint'],
+		bigserial: ['7', 'bigint'],
+		serial8: ['7', 'bigint'],
+		numeric: ['1.50', 'string'],
+		decimal: ['1.50', 'string'],
+		boolean: ['t', 'boolean'],
+		bool: ['t', 'boolean'],
+		date: ['2026-01-02', 'Date'],
+		timestamp: ['2026-01-02 03:04:05', 'Date'],
+		timestamptz: ['2026-01-02 03:04:05+00', 'Date'],
+		'timestamp without time zone': ['2026-01-02 03:04:05', 'Date'],
+		'timestamp with time zone': ['2026-01-02 03:04:05+00', 'Date'],
+		interval: ['1 day', 'interval'],
+		json: ['{"a":1}', 'json'],
+		jsonb: ['{"a":1}', 'json'],
+		bytea: ['\\xdeadbeef', 'bytes'],
+		point: ['(1,2)', 'point'],
+		circle: ['<(1,2),3>', 'circle'],
+	};
+const ELEMENTS: {
+	readonly [N in keyof DbTypeArrayElements]: Sample<DbTypeArrayElements[N]>;
+} = {
+	smallint: ['7', 'number'],
+	int2: ['7', 'number'],
+	integer: ['7', 'number'],
+	int: ['7', 'number'],
+	int4: ['7', 'number'],
+	oid: ['7', 'number'],
+	real: ['1.5', 'number'],
+	float4: ['1.5', 'number'],
+	float: ['1.5', 'number'],
+	float8: ['1.5', 'number'],
+	'double precision': ['1.5', 'number'],
+	bigint: ['7', 'string'],
+	int8: ['7', 'string'],
+	numeric: ['1.5', 'number'],
+	decimal: ['1.5', 'number'],
+	boolean: ['t', 'boolean'],
+	bool: ['t', 'boolean'],
+	date: ['2026-01-02', 'Date'],
+	timestamp: ['2026-01-02 03:04:05', 'Date'],
+	timestamptz: ['2026-01-02 03:04:05+00', 'Date'],
+	'timestamp without time zone': ['2026-01-02 03:04:05', 'Date'],
+	'timestamp with time zone': ['2026-01-02 03:04:05+00', 'Date'],
+	interval: ['1 day', 'interval'],
+	json: ['{"a":1}', 'json'],
+	jsonb: ['{"a":1}', 'json'],
+	bytea: ['\\xdeadbeef', 'bytes'],
+	point: ['(1,2)', 'point'],
+	text: ['a', 'string'],
+	varchar: ['a', 'string'],
+	'character varying': ['a', 'string'],
+	char: ['a', 'string'],
+	character: ['a', 'string'],
+	bpchar: ['a', 'string'],
+	uuid: ['11111111-1111-1111-1111-111111111111', 'string'],
+	money: ['3.25', 'string'],
+	inet: ['10.0.0.1', 'string'],
+	cidr: ['10.0.0.0/8', 'string'],
+	macaddr: ['08:00:2b:01:02:03', 'string'],
+	time: ['03:04:05', 'string'],
+	timetz: ['03:04:05+00', 'string'],
+	'time without time zone': ['03:04:05', 'string'],
+	'time with time zone': ['03:04:05+00', 'string'],
+	numrange: ['[1,3)', 'string'],
+	regproc: ['now', 'string'],
+};
+
+const TYPES = [
+	'string',
+	'text',
+	'uuid',
+	'number',
+	'integer',
+	'decimal',
+	'bigint',
+	'boolean',
+	'date',
+	'time',
+	'datetime',
+	'timestamp',
+	'json',
+	'jsonb',
+	'daterange',
+	'tsrange',
+	'tstzrange',
+	'int4range',
+	'int8range',
+	'numrange',
+] as const;
+
+const columns = [
+	...Object.entries(VALUES).map(([dbType, [literal, kind]], i) => ({
+		name: `v${i}`,
+		dbType,
+		literal,
+		kind: kind as string,
+	})),
+	...Object.entries(ELEMENTS).map(([element, [literal, kind]], i) => ({
+		name: `a${i}`,
+		dbType: `${element}[]`,
+		literal: `{${JSON.stringify(literal)},NULL}`,
+		kind: `${kind}[]`,
+	})),
+];
+
+function kindOf(value: unknown): string {
+	if (Array.isArray(value)) {
+		const kinds = new Set(value.filter((v) => v !== null).map(kindOf));
+		return `${[...kinds].join('|')}[]`;
+	}
+	if (value instanceof Date) return 'Date';
+	if (value instanceof Uint8Array) return 'bytes';
+	if (value === null || typeof value !== 'object') return typeof value;
+	if ('toPostgres' in value && 'days' in value) return 'interval';
+	const keys = Object.keys(value).join();
+	return { 'x,y': 'point', 'x,y,radius': 'circle', a: 'json' }[keys] ?? keys;
+}
+
+describe('the type a dbType gives and the value read (#1921, #1922)', () => {
+	beforeAll(async () => {
+		await createSchema(SCHEMA);
+		const pool = await getTestPool();
+		await pool.query(`CREATE TABLE ${SCHEMA}.owners (id int PRIMARY KEY)`);
+		await pool.query(`INSERT INTO ${SCHEMA}.owners VALUES (1)`);
+		await pool.query(
+			`CREATE TABLE ${SCHEMA}.samples (owner_id int, ${columns.map(({ name, dbType }) => `${name} ${dbType}`).join(', ')})`,
+		);
+		await pool.query(
+			`INSERT INTO ${SCHEMA}.samples VALUES (1, ${columns.map(({ literal }) => `'${literal}'`).join(', ')})`,
+		);
+	});
+	afterAll(async () => {
+		await dropSchema(SCHEMA);
+		await closeTestDb();
+	});
+
+	it.each(TYPES)('reads every known dbType declared %s', async (type) => {
+		const db = schema({
+			owners: { id: { type: 'integer', primaryKey: true } },
+			samples: {
+				ownerId: ref('owners', { as: 'owner', inverse: 'samples' }),
+				...Object.fromEntries(
+					columns.map(({ name, dbType }) => [name, { type, dbType }]),
+				),
+			},
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const expected = Object.fromEntries(
+			columns.map(({ dbType, kind }) => [dbType, kind]),
+		);
+		const read = (row: Record<string, unknown>) =>
+			Object.fromEntries(
+				columns.map(({ name, dbType }) => [dbType, kindOf(row[name])]),
+			);
+		const [direct] = await orm.select('samples').all();
+		expect(read(direct as Record<string, unknown>)).toEqual(expected);
+		const [owner] = await orm.select('owners').include('samples').all();
+		const [included] = (owner as unknown as { samples: unknown[] }).samples;
+		expect(read(included as Record<string, unknown>)).toEqual(expected);
+	});
+
+	it('reads every other type of PostgreSQL as its text', async () => {
+		const pool = await getTestPool();
+		const known = columns
+			.filter(({ dbType }) => !/serial/.test(dbType))
+			.map(({ dbType }) => dbType);
+		const { rows } = await pool.query<{ oid: number; name: string }>(
+			`SELECT oid::int4 AS oid, typname AS name FROM pg_type
+			WHERE typnamespace = 'pg_catalog'::regnamespace AND typtype IN ('b', 'r', 'm')
+			AND oid <> ALL (SELECT to_regtype(n)::oid FROM unnest($1::text[]) AS n)`,
+			[known],
+		);
+		expect(rows.map(({ name }) => name)).toContain('tsvector');
+		const client = await pool.connect();
+		try {
+			const parsed = rows.filter(
+				({ oid }) => client.getTypeParser(oid, 'text')('{1}') !== '{1}',
+			);
+			expect(parsed).toEqual([]);
+		} finally {
+			client.release();
+		}
+	});
+
+	it('types a row by the dbType of its columns', () => {
+		type Read<D extends string> = DbTypeReadType<D, 'unknown'>;
+		// Spellings of one name.
+		expectTypeOf<Read<'INT8'>>().toEqualTypeOf<bigint>();
+		expectTypeOf<Read<' pg_catalog.int8 '>>().toEqualTypeOf<bigint>();
+		expectTypeOf<Read<'"int8"'>>().toEqualTypeOf<bigint>();
+		expectTypeOf<Read<'"pg_catalog"."int8"'>>().toEqualTypeOf<bigint>();
+		expectTypeOf<Read<'numeric(10, 2)'>>().toEqualTypeOf<string>();
+		expectTypeOf<Read<'double  precision'>>().toEqualTypeOf<number>();
+		expectTypeOf<Read<'timestamp(3) with time zone'>>().toEqualTypeOf<Date>();
+		expectTypeOf<Read<'interval day to second(3)'>>().toEqualTypeOf<
+			Read<'interval'>
+		>();
+		expectTypeOf<Read<'character varying(20)[]'>>().toEqualTypeOf<
+			(string | null)[]
+		>();
+		expectTypeOf<Read<'pg_catalog.int4 []'>>().toEqualTypeOf<
+			(number | null)[]
+		>();
+		// Names that dbsp does not know, and a type that is not literal.
+		expectTypeOf<Read<'varchar(20)'>>().toEqualTypeOf<'unknown'>();
+		expectTypeOf<Read<'vector(768)'>>().toEqualTypeOf<'unknown'>();
+		expectTypeOf<Read<'app.int8'>>().toEqualTypeOf<'unknown'>();
+		expectTypeOf<Read<'mood[]'>>().toEqualTypeOf<'unknown'>();
+		expectTypeOf<Read<'int4[][]'>>().toEqualTypeOf<'unknown'>();
+		expectTypeOf<Read<string>>().toEqualTypeOf<'unknown'>();
+	});
+
+	it('writes back what it reads, and the text of each type', async () => {
+		const db = schema({
+			samples: {
+				ownerId: { type: 'integer', primaryKey: true },
+				v19: { type: 'integer', dbType: 'numeric' },
+				v16: { type: 'integer', dbType: 'int8' },
+				v28: { type: 'string', dbType: 'interval' },
+				a27: { type: 'text', dbType: 'text[]' },
+				a42: { type: 'text', dbType: 'numrange[]' },
+			},
+		} as const);
+		const orm = createOrm({
+			schema: db,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const written = ['ownerId', 'v16', 'v19', 'v28', 'a27', 'a42'] as const;
+		const [row] = await orm
+			.select('samples')
+			.columns([...written])
+			.where({ ownerId: 1 })
+			.all();
+		if (row === undefined) throw new Error('the sample row is missing');
+		expectTypeOf(row.v16).toEqualTypeOf<bigint>();
+		expectTypeOf(row.v19).toEqualTypeOf<string>();
+		expectTypeOf(row.v28).toEqualTypeOf<IntervalValue>();
+		expectTypeOf(row.a27).toEqualTypeOf<(string | null)[]>();
+		await orm
+			.insert('samples')
+			.values({ ...row, ownerId: 2 })
+			.execute();
+		await orm
+			.insert('samples')
+			.values({
+				...row,
+				ownerId: 3,
+				v16: 7,
+				v19: 2,
+				v28: '1 day',
+				a27: '{a,NULL}',
+			})
+			.execute();
+		const samples = orm.tables.samples;
+		// @ts-expect-error PostgreSQL does not read the JSON of a plain object
+		orm.insert('samples').values({ ownerId: 4, v28: { days: 1 } });
+		const rows = await orm
+			.from(samples)
+			.columns([...written])
+			.where(and(eq(samples.v16, 7n), eq(samples.a27, ['a', null])))
+			.orderBy('ownerId')
+			.all();
+		expect(rows.map(({ ownerId }) => ownerId)).toEqual([1, 2, 3]);
+		expect(rows[1]).toEqual({ ...row, ownerId: 2 });
+		const text = await orm
+			.from(samples)
+			.columns([...written])
+			.where(
+				and(
+					eq(samples.v16, 7),
+					eq(samples.a27, '{a,NULL}'),
+					eq(samples.v28, '1 day'),
+				),
+			)
+			.orderBy('ownerId')
+			.all();
+		expect(text.map(({ ownerId }) => ownerId)).toEqual([1, 2, 3]);
+	});
+
+	it('types a reference by the dbType of the key', () => {
+		const db = schema({
+			big: { id: { type: 'integer', dbType: 'int8', primaryKey: true } },
+			exact: { id: { type: 'integer', dbType: 'numeric', primaryKey: true } },
+			small: { id: { type: 'bigint', dbType: 'int4', primaryKey: true } },
+			links: { big: ref('big'), exact: ref('exact'), small: ref('small') },
+		} as const);
+		const { links } = db.tables;
+		expectTypeOf(links.big._type).toEqualTypeOf<bigint>();
+		expectTypeOf(links.exact._type).toEqualTypeOf<string>();
+		expectTypeOf(links.small._type).toEqualTypeOf<number | string>();
+	});
+
+	it('keeps the type written when the dbType is widened', () => {
+		// A pool with its own parser for interval returns another value.
+		const db = schema({
+			t: {
+				id: 'integer',
+				iv: { type: 'string', dbType: 'interval' as string },
+			},
+		} as const);
+		type Row = (typeof db.tables.t.iv)['_type'];
+		expectTypeOf<Row>().toEqualTypeOf<string>();
+	});
+});

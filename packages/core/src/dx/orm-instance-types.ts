@@ -248,10 +248,13 @@ type RowToColumnRefs<TTable extends string, TRow, TInputRow> = {
 			? unknown extends TInputRow[K]
 				? TRow[K]
 				: number extends TInputRow[K]
-					? number | TextBesideRead<TRow[K], TInputRow[K]>
+					?
+							| number
+							| Extract<TRow[K], bigint>
+							| TextBesideRead<TRow[K], TInputRow[K]>
 					: bigint extends TInputRow[K]
 						? bigint
-						: TRow[K]
+						: TRow[K] | TextBesideRead<TRow[K], TInputRow[K]>
 			: TRow[K]
 	>;
 };
