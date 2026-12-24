@@ -125,7 +125,7 @@ it('an included relation is not an enclosing query of the root condition', () =>
 				.include('profile', { join: 'left' })
 				.where(eq(left, outerRef('profile.id')))
 				.dump(),
-		).toThrow('outerRef() requires an enclosing query range.');
+		).toThrow(/^outerRef\(\) requires an enclosing query range\.$/);
 });
 for (const dbCasing of ['snake_case', 'camelCase', 'preserve'] as const)
 	it(`physical collision ${dbCasing}`, () => {
@@ -535,6 +535,40 @@ describe('the right side beside a relation path', () => {
 			'SELECT employees.id FROM employees JOIN employees AS manager ON employees.manager_id = manager.id WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees.department_id = departments_exists_1.id AND departments_exists_1.name = manager.name)',
 		],
 		[
+			'the same beside a column',
+			() =>
+				orm
+					.select('employees')
+					.columns(['id'])
+					.join('manager')
+					.where(eq('nick', exprRef('manager.name'))),
+			'SELECT employees.id FROM employees JOIN employees AS manager ON employees.manager_id = manager.id WHERE employees.nick = manager.name',
+		],
+		[
+			'ref() to a column that only the tested row has',
+			() => select().where(eq('department.name', ref('nick'))),
+			`SELECT employees.id FROM employees WHERE ${ofEmployee('employees.nick')}`,
+		],
+		[
+			'exprRef() to a column that only the tested row has',
+			() => select().where(eq('department.name', exprRef('nick'))),
+			`SELECT employees.id FROM employees WHERE ${ofEmployee('employees.nick')}`,
+		],
+		[
+			'outerRef() to a joined row of the enclosing query',
+			() =>
+				orm
+					.select('employees')
+					.columns(['id'])
+					.join('manager')
+					.where(
+						exists('badges', {
+							where: eq('owner.name', outerRef('manager.name')),
+						}),
+					),
+			'SELECT employees.id FROM employees JOIN employees AS manager ON employees.manager_id = manager.id WHERE EXISTS (SELECT 1 FROM badges AS badges_exists_1 WHERE employees.id = badges_exists_1.employee_id AND EXISTS (SELECT 1 FROM employees AS employees_exists_2 WHERE badges_exists_1.employee_id = employees_exists_2.id AND employees_exists_2.name = manager.name))',
+		],
+		[
 			'the body of a relation condition',
 			() =>
 				orm
@@ -609,6 +643,19 @@ describe('the right side beside a relation path', () => {
 						),
 					),
 			'SELECT employees.id FROM employees WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_0 WHERE employees.department_id = departments_exists_0.id AND departments_exists_0.name = ANY (SELECT badges_subq_1.name FROM badges AS badges_subq_1 WHERE badges_subq_1.employee_id = employees.id))',
+		],
+		[
+			'the subquery of an IN beside a column',
+			() =>
+				select().where(
+					inSubquery(
+						'nick',
+						subquery('badges')
+							.select('name')
+							.where(eq('employee_id', outerRef('id'))),
+					),
+				),
+			'SELECT employees.id FROM employees WHERE employees.nick = ANY (SELECT badges_subq_0.name FROM badges AS badges_subq_0 WHERE badges_subq_0.employee_id = employees.id)',
 		],
 		[
 			'a typed path in the subquery of an IN: another related row than the left one',
@@ -716,6 +763,32 @@ describe('the right side beside a relation path', () => {
 		);
 	});
 
+	// PostgreSQL refuses count(*) in the EXISTS; the text stays the aggregate's own.
+	it('writes the alias of count(*) beside a path as it is', () => {
+		expect(
+			orm
+				.select('employees')
+				.columns(['department_id'])
+				.groupBy(['department_id'])
+				.count('*', 'total')
+				.having(eq('department.id', exprRef('total')))
+				.dump().sql,
+		).toBe(
+			`SELECT employees.department_id, count(*) AS total FROM employees GROUP BY employees.department_id HAVING ${ofEmployee('count(*)', 'id')}`,
+		);
+	});
+
+	it('refuses outerRef() to the row of the body, by its name', () => {
+		for (const left of ['name', 'owner.name'])
+			expect(() =>
+				select()
+					.where(exists('badges', { where: eq(left, outerRef('badges.name')) }))
+					.dump(),
+			).toThrow(
+				/^outerRef qualifier 'badges' is not visible in an enclosing query\.$/,
+			);
+	});
+
 	it.each([
 		['exprRef()', exprRef('manager.name')],
 		['ref()', ref('manager.name')],
@@ -744,6 +817,10 @@ describe('the right side beside a relation path', () => {
 				.decisions.filter((d) => d.type === 'filter-strategy')
 				.map((d) => d.choice);
 		expect(forms('ada')).toEqual(['recursive-set']);
-		expect(forms(ref('name'))).toEqual(['recursive-per-row']);
+		for (const right of [ref('name'), exprRef('name')])
+			expect(forms(right)).toEqual(['recursive-per-row']);
+		expect(() => forms(outerRef('name'))).toThrow(
+			/^outerRef\(\) requires an enclosing query range\.$/,
+		);
 	});
 });

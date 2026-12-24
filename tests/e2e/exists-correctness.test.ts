@@ -2734,7 +2734,9 @@ it('the right side beside a relation path reads the row the condition is written
 
 		// The department has the name of the employee.
 		const named = eq('department.name', ref('name'));
-		expect(await found('employees', named)).toEqual([1]);
+		const forms = [named, eq('department.name', exprRef('name'))];
+		for (const form of forms)
+			expect(await found('employees', form)).toEqual([1]);
 		// A manager, at any level, has the name of the employee.
 		expect(
 			await found('employees', eq('allManagers.name', ref('name'))),
@@ -2815,6 +2817,21 @@ it('the right side beside a relation path reads the row the condition is written
 			11, 11, 13, 13,
 		]);
 		expect(await joined(eq('owner.name', outerRef('name')))).toEqual([12, 13]);
+		// The same with a list of values: the employee, or the joined value.
+		const listed = (on: WhereIntent) =>
+			ids(
+				orm
+					.select('employees')
+					.columns(['id'])
+					.join(
+						batchValues([['ada', 'bob']], ['name'], ['text'], { alias: 'v' }),
+						{ on },
+					),
+			);
+		for (const form of forms) expect(await listed(form)).toEqual([1, 1]);
+		expect(await listed(eq('department.name', outerRef('name')))).toEqual([
+			1, 2, 3,
+		]);
 		// A joined row is named beside a path as beside a column.
 		expect(
 			await ids(
@@ -2851,37 +2868,50 @@ it('the right side beside a relation path reads the row the condition is written
 				await client.query('SELECT id, name FROM employees ORDER BY id')
 			).rows.map((row) => `${row.id} ${row.name}`);
 		await client.query('SAVEPOINT seeded');
-		await orm.update('employees').set({ name: 'hit' }).where(named).execute();
-		expect(await names()).toEqual([
-			'1 hit',
-			'2 bob',
-			'3 south',
-			'4 bob',
-			'5 ada',
-		]);
+		// PostgreSQL takes a count(*) for one of the EXISTS.
+		await expect(
+			orm
+				.select('employees')
+				.columns(['department_id'])
+				.groupBy(['department_id'])
+				.count('*', 'total')
+				.having(eq('department.id', exprRef('total')))
+				.all(),
+		).rejects.toThrow('aggregate functions are not allowed in WHERE');
 		await client.query('ROLLBACK TO seeded');
-		await orm
-			.upsert('employees')
-			.values([
-				{ id: 1, name: 'new', department_id: 1 },
-				{ id: 2, name: 'new', department_id: 1 },
-			])
-			.onConflict(['id'])
-			.doUpdate({ name: 'hit' }, named)
-			.execute();
-		expect(await names()).toEqual([
-			'1 hit',
-			'2 bob',
-			'3 south',
-			'4 bob',
-			'5 ada',
-		]);
-		await client.query('ROLLBACK TO seeded');
-		await orm
-			.delete('badges')
-			.where(eq('owner.name', ref('name')))
-			.execute();
-		expect(await found('badges', isNotNull('id'))).toEqual([10, 12, 14]);
+		for (const form of forms) {
+			await orm.update('employees').set({ name: 'hit' }).where(form).execute();
+			expect(await names()).toEqual([
+				'1 hit',
+				'2 bob',
+				'3 south',
+				'4 bob',
+				'5 ada',
+			]);
+			await client.query('ROLLBACK TO seeded');
+			await orm
+				.upsert('employees')
+				.values([
+					{ id: 1, name: 'new', department_id: 1 },
+					{ id: 2, name: 'new', department_id: 1 },
+				])
+				.onConflict(['id'])
+				.doUpdate({ name: 'hit' }, form)
+				.execute();
+			expect(await names()).toEqual([
+				'1 hit',
+				'2 bob',
+				'3 south',
+				'4 bob',
+				'5 ada',
+			]);
+			await client.query('ROLLBACK TO seeded');
+		}
+		for (const right of [ref('name'), exprRef('name')]) {
+			await orm.delete('badges').where(eq('owner.name', right)).execute();
+			expect(await found('badges', isNotNull('id'))).toEqual([10, 12, 14]);
+			await client.query('ROLLBACK TO seeded');
+		}
 	} finally {
 		await client.query('ROLLBACK').catch(() => undefined);
 		client.release(true);
