@@ -368,9 +368,12 @@ async function managed(
  * send its fixed bundle again. The replay checks the identity the ledger
  * recorded and the facts this step's postcondition reads; a kind whose
  * postcondition reads only its identity is accepted on that identity. A
- * managed occupant those facts refuse is `divergent`: the step refuses it
- * before opening a claim, so the ledger keeps the identity of the object in
- * place. Any other occupant is `unproven` and follows the vacancy refusal.
+ * managed occupant for which the proof reports a structural mismatch is
+ * `divergent`: the step refuses it as an occupied address before opening a
+ * claim, so the ledger keeps the identity of the object in place. A proof that
+ * fails for another reason, such as a default its scratch copy cannot take,
+ * reports that error. Any other occupant is `unproven` and follows the vacancy
+ * refusal.
  */
 async function alreadyAppliedCreation(
 	executor: LedgerQueryable,
