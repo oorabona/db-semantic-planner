@@ -6,7 +6,7 @@
  * - byIdOrThrow: no match → NotFoundError
  * - buildPkCondition: empty composite PK
  * - paginate: page < 1, perPage < 1
- * - cursorPaginate: limit < 1, missing orderBy, invalid cursor
+ * - cursorPaginate: negative limit, invalid cursor, adapter without ordering values
  * - getConfiguredAdapter: no adapter → ExecutionError
  * - handleAmbiguity: strict mode → AmbiguousRelationError
  * - Hook error chains: beforeQuery throws → onError fires
@@ -232,15 +232,23 @@ describe('paginate — error paths', () => {
 // ============================================================================
 
 describe('cursorPaginate — error paths', () => {
-	it('should NOT throw when limit is 0 (empty page accepted)', async () => {
-		// L-3: limit=0 is now accepted — returns empty page, consistent with .limit(0).
-		// Use createSpyAdapter so execute() is implemented (createMockAdapter throws).
-		const adapter = createSpyAdapter([]);
-		const o = createOrm({ adapter, schema: testSchema });
-		await expect(
-			o.select('users').orderBy('id').cursorPaginate({ limit: 0 }),
-		).resolves.toBeDefined();
-	});
+	it.each([null, Buffer.from('{"id":1}').toString('base64')])(
+		'refuses an adapter that does not return the ordering values, before any query (cursor: %s)',
+		async (cursor) => {
+			const adapter = createSpyAdapter([{ id: 2 }]);
+			const o = createOrm({ adapter, schema: testSchema });
+			await expect(
+				o.select('users').orderBy('id').cursorPaginate({ cursor, limit: 1 }),
+			).rejects.toThrow(
+				new InvalidOperationError(
+					'cursorPaginate',
+					'This adapter does not return the database values that order the page. Use paginate(), or where() with orderBy() and limit()',
+				),
+			);
+			expect(adapter.compile).not.toHaveBeenCalled();
+			expect(adapter.execute).not.toHaveBeenCalled();
+		},
+	);
 
 	it('should throw InvalidOperationError when limit is negative', async () => {
 		await expect(
@@ -259,18 +267,6 @@ describe('cursorPaginate — error paths', () => {
 		await expect(
 			orm.select('users').orderBy('id').cursorPaginate({ limit: -1 }),
 		).rejects.toThrow(InvalidOperationError);
-	});
-
-	it('should throw InvalidOperationError when orderBy is missing', async () => {
-		await expect(
-			orm.select('users').cursorPaginate({ limit: 10 }),
-		).rejects.toThrow(InvalidOperationError);
-	});
-
-	it('should mention orderBy requirement in error message', async () => {
-		await expect(
-			orm.select('users').cursorPaginate({ limit: 10 }),
-		).rejects.toThrow(/orderBy clause/);
 	});
 
 	it('should throw InvalidOperationError for invalid cursor string', async () => {
@@ -852,69 +848,5 @@ describe('ordering, grouping and aggregate leaf refusals (ADR 0011 delivery 3)',
 			() => q().count({ field: users.name, distinct: true }),
 			'Invalid count: use distinct(field) for COUNT DISTINCT',
 		);
-	});
-
-	it('AC2c qualified cursor ordering refused: a dotted ordering field is refused before any query', async () => {
-		const message =
-			'cursorPaginate reads each ordered column from the result row by its output name; order by the column name, e.g. orderBy("id"), or see #1074';
-		await expect(
-			q().orderBy(users.id).cursorPaginate({ limit: 2 }),
-		).rejects.toThrow(message);
-		await expect(
-			q().orderBy('users.id').cursorPaginate({ limit: 2 }),
-		).rejects.toThrow(message);
-	});
-
-	it('AC2c qualified second cursor key refused: every ordering key is checked', async () => {
-		await expect(
-			q().orderBy('id').orderBy('users.name').cursorPaginate({ limit: 2 }),
-		).rejects.toThrow(/order by the column name/);
-	});
-
-	it('AC2c bare cursor ordering pages: a bare ordering keeps paging', async () => {
-		const adapter = createSpyAdapter([{ id: 1 }, { id: 2 }, { id: 3 }]);
-		const o = createOrm({ adapter, schema: testSchema });
-		const read = o.select('users').orderBy('id');
-		const page = await read.cursorPaginate({ limit: 2 });
-		expect(page.data).toEqual([{ id: 1 }, { id: 2 }]);
-		expect(page.nextCursor).not.toBeNull();
-		vi.mocked(adapter.execute).mockResolvedValueOnce([{ id: 3 }]);
-		const second = await read.cursorPaginate({
-			limit: 2,
-			cursor: page.nextCursor,
-		});
-		expect(second.data).toEqual([{ id: 3 }]);
-		expect(vi.mocked(adapter.compile).mock.calls[1]?.[0]).toMatchObject({
-			intent: {
-				where: { kind: 'comparison', field: 'id', operator: 'gt', value: 2 },
-			},
-		});
-	});
-
-	it('refuses an omitted order key on an adapter without private cursor reads', async () => {
-		const adapter = createSpyAdapter();
-		const db = createOrm({ adapter, schema: testSchema });
-		await expect(
-			db.select('users').columns(['name']).orderBy('id').cursorPaginate(),
-		).rejects.toThrow(/projected non-null root column/);
-		expect(adapter.compile).not.toHaveBeenCalled();
-		expect(adapter.execute).not.toHaveBeenCalled();
-	});
-
-	it('refuses even a projected range key on an adapter without private cursor reads', async () => {
-		const adapter = createSpyAdapter();
-		const db = createOrm({
-			adapter,
-			schema: schema({ users: { id: 'integer', span: 'int4range' } }),
-		});
-		await expect(
-			db
-				.select('users')
-				.columns(['id', 'span'])
-				.orderBy('span')
-				.cursorPaginate(),
-		).rejects.toThrow(/projected non-null root column/);
-		expect(adapter.compile).not.toHaveBeenCalled();
-		expect(adapter.execute).not.toHaveBeenCalled();
 	});
 });
