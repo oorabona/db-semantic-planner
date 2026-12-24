@@ -868,7 +868,6 @@ import { subquery, outerRef } from '@dbsp/core';
 orm.select('products')
   .where(gt('price',
     subquery('products')
-      .select('avgPrice')
       .where(eq('categoryId', outerRef('categoryId')))
       .avg('price')
   ))

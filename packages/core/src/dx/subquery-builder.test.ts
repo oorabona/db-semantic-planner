@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { ExpressionRef } from './expressions.js';
+import { ExpressionRef, ref as exprRef, fn } from './expressions.js';
 import { objectToWhereIntent } from './object-filter.js';
 import {
 	isSubqueryExpression,
@@ -656,12 +656,58 @@ describe('edge cases', () => {
 		});
 	});
 
-	it('should use aggregate select even when explicit select was set', () => {
-		const expr = subquery('products').select('some_field').sum('total');
-		// Aggregate overrides explicit select
-		expect(expr.intent.select).toEqual({
+	it.each([
+		['max', () => subquery('scores').select('id').max('score'), "'id'"],
+		['min', () => subquery('scores').select('id').min('score'), "'id'"],
+		['sum', () => subquery('scores').select('id').sum('score'), "'id'"],
+		['avg', () => subquery('scores').select('id').avg('score'), "'id'"],
+		['count', () => subquery('scores').select('id').count('score'), "'id'"],
+		[
+			'max',
+			() =>
+				subquery('scores')
+					.select(fn('abs', exprRef('score')))
+					.max('score'),
+			'an expression',
+		],
+		[
+			'max',
+			() => subquery('scores').select(exprRef('users.score')).max('score'),
+			"'users.score'",
+		],
+	])(
+		'refuses %s of a column other than the selected one (#1475)',
+		(name, build, selected) => {
+			expect(build).toThrowError(
+				new Error(
+					`subquery('scores') selects ${selected} and aggregates 'score': an aggregate replaces the selection. Write .${name}('score') without .select().`,
+				),
+			);
+		},
+	);
+
+	it.each([
+		['its name', () => subquery('scores').select('score').max('score')],
+		[
+			'its qualified name',
+			() => subquery('scores').select('scores.score').max('score'),
+		],
+		[
+			'a reference',
+			() => subquery('scores').select(exprRef('score')).max('score'),
+		],
+		['a star', () => subquery('scores').select('*').max('score')],
+	])('aggregates a column selected by %s (#1475)', (_name, build) => {
+		expect(build().intent.select).toEqual({
 			type: 'aggregate',
-			aggregates: [{ function: 'sum', field: 'total' }],
+			aggregates: [{ function: 'max', field: 'score' }],
+		});
+	});
+
+	it('counts the rows of a subquery that selects a column (#1475)', () => {
+		expect(subquery('scores').select('id').count().intent.select).toEqual({
+			type: 'aggregate',
+			aggregates: [{ function: 'count', field: '*' }],
 		});
 	});
 });
