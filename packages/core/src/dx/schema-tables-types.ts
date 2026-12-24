@@ -440,8 +440,8 @@ export type InferRefSqlTypeFromSchema<
 
 /**
  * What a write to a ref accepts, `null` apart: the values of every choice. When
- * only some choices leave the column unknown, any value except `null`. A JSON
- * value is given as its text, because `null` would be an SQL `NULL`.
+ * only some choices leave the column unknown, any value except `null`. A ref
+ * to a JSON column takes a number or JSON text; JSON's `null` is the text `'null'`.
  */
 export type InferRefInputFromSchema<
 	S extends SchemaDefinition,

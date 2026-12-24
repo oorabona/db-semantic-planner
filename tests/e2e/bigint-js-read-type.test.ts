@@ -259,7 +259,13 @@ describe('#310 bigint js read type e2e', () => {
 		);
 		await orm
 			.insert('shifts')
-			.values({ id: 1, endsAt: '18:00:41', ...slot, details: '{"a":1}' })
+			.values({
+				id: 1,
+				endsAt: '18:00:41',
+				...slot,
+				open: 'true',
+				details: '{"a":1}',
+			})
 			.execute();
 		const rows: readonly {
 			id: number;
@@ -290,7 +296,7 @@ describe('#310 bigint js read type e2e', () => {
 		await pool.query(`
 			CREATE TABLE ${SCHEMA}.validity (id integer PRIMARY KEY, day date, at timestamptz);
 			INSERT INTO ${SCHEMA}.validity VALUES
-				(1, 'infinity', 'infinity'), (2, '-infinity', '-infinity');
+				(1, 'infinity', '-infinity'), (2, '-infinity', 'infinity');
 		`);
 		const db = schema({
 			validity: { id: 'integer', day: 'date', at: 'timestamp' },
@@ -300,8 +306,8 @@ describe('#310 bigint js read type e2e', () => {
 			adapter: await getTestAdapter(),
 		}).withSchema(SCHEMA);
 		await expect(orm.select('validity').orderBy('id').all()).resolves.toEqual([
-			{ id: 1, day: Infinity, at: Infinity },
-			{ id: 2, day: -Infinity, at: -Infinity },
+			{ id: 1, day: Infinity, at: -Infinity },
+			{ id: 2, day: -Infinity, at: Infinity },
 		]);
 	});
 

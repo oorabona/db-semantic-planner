@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Adapter } from '../adapter.js';
-import { eq, inArray } from './filters.js';
+import { eq, inArray, like } from './filters.js';
 import { createOrm } from './orm.js';
 import type {
 	ColumnDef,
@@ -488,6 +488,10 @@ export function readTypeCalls(adapter: Adapter) {
 	orm.select('shifts').where({ endsAt: '12:34:56', day: new Date(0) });
 	orm.select('shifts').where({ day: '2026-01-02', open: 'true' });
 	shifts.values({ day: 1, at: 1, starts: 1, open: 1, details: 1 });
+	shifts.values({ at: '2026-01-02T03:04:05Z' });
+	orm.update('shifts').set({ day: 1 });
+	orm.upsert('shifts').values({ open: 'true' });
+	like(columns.endsAt, '12:%');
 	eq(db.tables.shifts.day, '2026-01-02');
 	eq(db.tables.shifts.open, 'true');
 	eq(columns.updated, '2026-01-02');
@@ -504,7 +508,7 @@ export function readTypeCalls(adapter: Adapter) {
 	eq(columns.endsAt, new Date(0));
 	// @ts-expect-error a foreign key to a time column takes no Date
 	shifts.values({ starts: new Date(0) });
-	// @ts-expect-error a JSON value is given as its text
+	// @ts-expect-error a foreign key to a JSON column takes no array
 	shifts.values({ details: [1, 2] });
 	// @ts-expect-error a date column takes no boolean
 	shifts.values({ day: true });
