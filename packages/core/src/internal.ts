@@ -76,6 +76,15 @@ export {
 	validateTypeName,
 } from './dx/index.js';
 export {
+	type NotExpressed,
+	notExpressedMessage,
+	type SchemaTranslationAnswers,
+	schemaName,
+	type TranslatedSchema,
+	translatedPrimaryKey,
+	translateIntrospectedModel,
+} from './dx/introspected-schema.js';
+export {
 	readMutationCell,
 	requiresScalarDocumentTransport,
 } from './dx/mutation-capture.js';
