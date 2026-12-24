@@ -9,10 +9,10 @@ import type {
 	// biome-ignore lint/correctness/noUnusedImports: the key of a declared field, which the rule does not see
 	BODY,
 	InBody,
-	// biome-ignore lint/correctness/noUnusedImports: the key of a declared field, which the rule does not see
-	OUTER,
 	OuterName,
 	OuterOf,
+	// biome-ignore lint/correctness/noUnusedImports: the key of a declared field, which the rule does not see
+	QUALIFIED,
 	Uses,
 } from './column-names.js';
 import { BRAND, RAW_SUBQUERY_WHERE } from './symbols.js';
@@ -85,11 +85,16 @@ type AggregateFn = 'count' | 'sum' | 'avg' | 'min' | 'max';
  *     },
  *   })
  */
-export class SubqueryBuilder<T extends string = string, B = any, O = any> {
-	/** Type only: the table read, the names the body reads and those of the enclosing query. */
+export class SubqueryBuilder<
+	T extends string = string,
+	B = any,
+	O = any,
+	S = any,
+> {
+	/** Type only: the table read, the names its conditions (`B`) and its selection (`S`) read, those of the enclosing query (`O`). */
 	declare readonly _table?: T;
-	declare readonly [OUTER]?: O;
-	declare readonly [BODY]?: B;
+	declare readonly [QUALIFIED]?: O;
+	declare readonly [BODY]?: B | S;
 	private readonly _from: string;
 	private _select?: string;
 	private _selectExpression?: ExpressionIntent;
@@ -109,7 +114,7 @@ export class SubqueryBuilder<T extends string = string, B = any, O = any> {
 	 */
 	select<const L extends ReferenceLeaf>(
 		field: L,
-	): SubqueryBuilder<T, B | InBody<T, L>, O> {
+	): SubqueryBuilder<T, B, O, InBody<T, L>> {
 		const clone = this.clone();
 		if (typeof field === 'string') {
 			clone._select = field;
@@ -186,7 +191,7 @@ export class SubqueryBuilder<T extends string = string, B = any, O = any> {
 	 */
 	where<const W extends WhereIntent>(
 		condition: W,
-	): SubqueryBuilder<T, B | InBody<T, W>, O | OuterOf<W>> {
+	): SubqueryBuilder<T, B | InBody<T, W>, O | OuterOf<W>, S> {
 		const clone = this.clone();
 		clone._where = andWhere(this._where, condition);
 		return clone;
@@ -201,7 +206,7 @@ export class SubqueryBuilder<T extends string = string, B = any, O = any> {
 	 */
 	count<const L extends SubqueryField = '*'>(
 		field: L = '*' as L,
-	): SubqueryExpression<B | InBody<T, L>, O> {
+	): SubqueryExpression<B | S | InBody<T, L>, O> {
 		return this.aggregate('count', field);
 	}
 
@@ -210,7 +215,7 @@ export class SubqueryBuilder<T extends string = string, B = any, O = any> {
 	 */
 	sum<const L extends SubqueryField>(
 		field: L,
-	): SubqueryExpression<B | InBody<T, L>, O> {
+	): SubqueryExpression<B | S | InBody<T, L>, O> {
 		return this.aggregate('sum', field);
 	}
 
@@ -219,7 +224,7 @@ export class SubqueryBuilder<T extends string = string, B = any, O = any> {
 	 */
 	avg<const L extends SubqueryField>(
 		field: L,
-	): SubqueryExpression<B | InBody<T, L>, O> {
+	): SubqueryExpression<B | S | InBody<T, L>, O> {
 		return this.aggregate('avg', field);
 	}
 
@@ -228,7 +233,7 @@ export class SubqueryBuilder<T extends string = string, B = any, O = any> {
 	 */
 	min<const L extends SubqueryField>(
 		field: L,
-	): SubqueryExpression<B | InBody<T, L>, O> {
+	): SubqueryExpression<B | S | InBody<T, L>, O> {
 		return this.aggregate('min', field);
 	}
 
@@ -237,7 +242,7 @@ export class SubqueryBuilder<T extends string = string, B = any, O = any> {
 	 */
 	max<const L extends SubqueryField>(
 		field: L,
-	): SubqueryExpression<B | InBody<T, L>, O> {
+	): SubqueryExpression<B | S | InBody<T, L>, O> {
 		return this.aggregate('max', field);
 	}
 
@@ -249,7 +254,7 @@ export class SubqueryBuilder<T extends string = string, B = any, O = any> {
 	 * Build the SubqueryExpression for use in WHERE conditions.
 	 * Called automatically by aggregate methods or explicitly when using select().
 	 */
-	build(): SubqueryExpression<B, O> {
+	build(): SubqueryExpression<B | S, O> {
 		if (!this._select && !this._selectExpression && !this._aggregate) {
 			throw new Error(
 				'Subquery must have either select() or an aggregate function',
@@ -338,7 +343,7 @@ export class SubqueryBuilder<T extends string = string, B = any, O = any> {
 	/**
 	 * Create a clone of this builder (immutable pattern).
 	 */
-	private clone(): SubqueryBuilder<any, any, any> {
+	private clone(): SubqueryBuilder<any, any, any, any> {
 		const clone = new SubqueryBuilder(this._from);
 		if (this._select !== undefined) clone._select = this._select;
 		if (this._selectExpression !== undefined)
@@ -364,7 +369,7 @@ export class SubqueryBuilder<T extends string = string, B = any, O = any> {
  */
 export class SubqueryExpression<B = any, O = any> {
 	/** Type only: the names the body reads and those of the enclosing query. */
-	declare readonly [OUTER]?: O;
+	declare readonly [QUALIFIED]?: O;
 	declare readonly [BODY]?: B;
 	readonly _type = 'subquery' as const;
 	readonly [SUBQUERY_EXPRESSION_BRAND] = true as const;
@@ -453,7 +458,7 @@ export class SubqueryExpression<B = any, O = any> {
  */
 export function subquery<const T extends string>(
 	table: T,
-): SubqueryBuilder<T, never, never> {
+): SubqueryBuilder<T, never, never, never> {
 	return new SubqueryBuilder(table);
 }
 

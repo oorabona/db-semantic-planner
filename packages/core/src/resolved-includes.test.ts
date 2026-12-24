@@ -128,7 +128,7 @@ describe('include predicate report construction', () => {
 			),
 		);
 	});
-	it('keeps qualified field refusal text without relation-path resolution', () => {
+	it('refuses a qualifier that no range has, without relation-path resolution', () => {
 		expect(() =>
 			plan(
 				{
@@ -141,9 +141,7 @@ describe('include predicate report construction', () => {
 				model,
 			),
 		).toThrow(
-			new Error(
-				"Declared column 'nope.name' is absent from the physical model.",
-			),
+			new Error("WHERE qualifier 'nope' is not visible in this query."),
 		);
 	});
 	it('refuses missing columns during planning after strategy validation', () => {

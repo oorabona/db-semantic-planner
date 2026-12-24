@@ -94,7 +94,8 @@ export type ProjectionEntry<TResult> =
 	| RefDefinition;
 
 /** `all`: not called; `none`: `columns([])`; `some`: columns or expressions. */
-export type Projection = 'all' | 'none' | 'some';
+/** `'star'`: every column of the table, and maybe other entries. */
+export type Projection = 'all' | 'none' | 'some' | 'star';
 
 /**
  * What a query reads: the name of its table and the full row of that table.
@@ -321,6 +322,9 @@ type CoalescedValue<
 > = TFields extends unknown
 	?
 			| NonNullable<TRow[TFields[number] & keyof TRow]>
+			| ([Exclude<TFields[number], keyof TRow>] extends [never]
+					? never
+					: unknown)
 			| (number extends TFields['length']
 					? null extends TRow[TFields[number] & keyof TRow]
 						? null

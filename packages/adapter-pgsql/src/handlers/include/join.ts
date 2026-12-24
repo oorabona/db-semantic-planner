@@ -28,12 +28,11 @@ import {
 } from '../../ast-helpers.js';
 import {
 	assertDeclaredTableNameable,
-	queryScope,
-	relationBinding,
-	relationBindingFor,
+	rangeBinding,
+	withRanges,
 } from '../../binding-registry.js';
 import {
-	queryScopeForBindingProjections,
+	contextScope,
 	requireRelationTargetColumns,
 	resolveRelationTarget,
 } from '../../relation-target-projection.js';
@@ -155,64 +154,15 @@ export const joinIncludeHandler: IncludeHandler = {
 		}
 
 		// Build the JOIN (LEFT or INNER based on decision.joinType)
-		const targetBinding = relationBinding(
-			target.cteName === undefined
-				? {
-						qualifier: queryLocal(targetAlias),
-						kind: 'declared-table',
-						logicalTable: targetTable,
-					}
-				: {
-						qualifier: queryLocal(targetAlias),
-						kind: 'join-alias',
-						...(target.source && { source: target.source }),
-						...(target.outputs !== undefined && {
-							outputs: new Map(
-								[...target.outputs].map(([key, output]) => [
-									queryLocal(key),
-									output,
-								]),
-							),
-						}),
-						...(target.openOutputs && { openOutputs: true }),
-						...(target.openPhysicalRow && { openPhysicalRow: true }),
-						...(target.hasUnnamed && { hasUnnamed: true }),
-						...(target.ambiguousOutputs && {
-							ambiguousOutputs: target.ambiguousOutputs,
-						}),
-						...(target.pendingOutputNames && {
-							pendingOutputNames: target.pendingOutputNames,
-						}),
-					},
+		const parentScope = contextScope(ctx);
+		const targetBinding = rangeBinding(
+			queryLocal(targetAlias),
+			targetTable,
+			parentScope,
 		);
 		const scopedCtx: CompilerContext = {
 			...ctx,
-			scope: queryScope(
-				[
-					...[
-						...((
-							ctx.scope ??
-							queryScopeForBindingProjections(
-								ctx.bindingNames,
-								ctx.relationTargetProjections,
-							)
-						)?.bindings.values() ?? []),
-					].filter(
-						(binding) =>
-							target.cteName === undefined ||
-							binding.qualifier !== targetBinding.qualifier,
-					),
-					...(target.cteName !== undefined ||
-					relationBindingFor(ctx.scope, targetBinding.qualifier) === undefined
-						? [targetBinding]
-						: []),
-				],
-				ctx.scope ??
-					queryScopeForBindingProjections(
-						ctx.bindingNames,
-						ctx.relationTargetProjections,
-					),
-			),
+			scope: withRanges(parentScope, [targetBinding]),
 		};
 		const join = buildJoin(
 			targetTable,

@@ -28,11 +28,15 @@ import { CamelCaseNamingPlugin } from '../naming-plugin.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 import { queryLocal } from '../sql-identifier.js';
 import { validateSqlExpression } from '../validate.js';
+import { withRootRange } from './helpers/test-context.js';
 
 const naming = new CamelCaseNamingPlugin();
 
-function makeCtx(table: string): CompilerContext {
-	return { rootTable: table, maxRecursiveDepth: 100 };
+function makeCtx(
+	table: string,
+	joined: Record<string, string> = {},
+): CompilerContext {
+	return withRootRange({ rootTable: table, maxRecursiveDepth: 100 }, joined);
 }
 
 function makeState(): CompilerState {
@@ -66,7 +70,6 @@ describe('B3: Multi-hop relationColumn dotted path', () => {
 			'../handlers/expression/relation.js'
 		);
 		const state = makeState();
-		state.aliases.set('callee.file', 'file_0');
 
 		const decision = {
 			type: 'selectRelationColumn',
@@ -76,7 +79,7 @@ describe('B3: Multi-hop relationColumn dotted path', () => {
 
 		const node = relationColumnHandler.compile(
 			decision,
-			makeCtx('calls'),
+			makeCtx('calls', { 'callee.file': 'file_0' }),
 			state,
 		);
 		const wrapped = {

@@ -72,17 +72,16 @@ import {
 } from './ast-helpers.js';
 import {
 	type BindingNameRegistry,
-	declaredRelationBindingFor,
 	hasBindingName,
-	localColumnSource,
 	type QueryScope,
-	queryScope,
 	type RelationBinding,
-	relationBinding,
+	rangeBinding,
+	rangeFor,
+	rootBinding,
 	shadowedTableMessage,
 	sourceBindingFor,
 	sourceClassifier,
-	tableBindingFor,
+	withRanges,
 } from './binding-registry.js';
 import {
 	commonKnownArrayType,
@@ -135,28 +134,24 @@ import type {
 	SelectStmtNode,
 } from './handlers/types.js';
 import {
+	emittedRange,
 	expressionColumnRef,
 	expressionHasArrayFamily,
+	expressionNamedColumnRef,
 	expressionNativeArrayType,
 	expressionQualifiedColumnRef,
-	expressionRelationBinding,
+	expressionRelationColumnRef,
 	expressionUnqualifiedColumnRef,
+	namedColumn,
 } from './handlers/types.js';
 import { buildKeyCorrelation } from './handlers/where/exists.js';
-import { buildColumnRef, compileValue } from './handlers/where/utils.js';
+import { compileValue } from './handlers/where/utils.js';
 import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { inheritedOutput } from './projection-envelope.js';
 import { modelColumnReadSource } from './read-policy.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import {
-	ambiguousRelationAlias,
-	isAmbiguousRelationAlias,
-	resolveVisibleRelationAlias,
-} from './relation-alias.js';
-import {
-	type AliasColumnAuthority,
-	bindAliasAuthority,
 	castArrayFamily,
 	castNativeArrayType,
 	queryScopeForBindingProjections,
@@ -178,6 +173,7 @@ import {
 	resolveDeclaredIdentifier,
 	type SqlIdentifier,
 } from './sql-identifier.js';
+import { type StatementRange, StatementRanges } from './statement-ranges.js';
 import { isUnnestRange } from './unnest-range.js';
 import { validateIdentifier } from './validate.js';
 
@@ -471,7 +467,7 @@ export interface SimplifiedPlanReport {
 	readonly resolvedExecution?: boolean;
 	readonly enclosingRanges?: HandlerCompilerContext['enclosingRanges'];
 	/** A nested select: the emitted qualifier of each enclosing root range, by its core alias. */
-	readonly enclosingQualifiers?: ReadonlyMap<string, string>;
+	readonly enclosingBindings?: ReadonlyMap<string, RelationBinding>;
 	readonly rootAlias?: string;
 	readonly rootTable: string;
 	readonly decisions: readonly PlanDecision[];
@@ -845,6 +841,8 @@ export class PlanCompiler {
 	private currentRootTable = '';
 	/** The emitted alias of the root range when it differs from its table (a nested body). */
 	private currentRootAlias: string | undefined;
+	/** The root is a batch of values: a range of this statement, not a table. */
+	private currentRootIsBatch = false;
 	/** Pending JOINs registered by filter/include strategies (flushed in compileSelect) */
 	private pendingJoins: Array<{
 		type: 'JOIN' | 'LEFT JOIN';
@@ -865,13 +863,6 @@ export class PlanCompiler {
 	 * correct source alias (e.g., 'callee.file' reads parent path 'callee').
 	 */
 	private joinAliasMap: Map<string, JoinAliasEntry> = new Map();
-	/**
-	 * Immutable-before-emission mapping from a public relation qualifier to the
-	 * SQL alias that is actually emitted for that relation.
-	 */
-	private visibleSqlQualifiers: ReadonlyMap<string, string> = new Map();
-	/** Actual FROM/JOIN namespace, before public relation paths overlay aliases. */
-	private emittedRangeQualifiers: ReadonlySet<string> = new Set();
 	/** Projection labels are query-local and take precedence in bare ORDER BY. */
 	private projectionAliases: ReadonlySet<string> = new Set();
 	private cursorSlots: readonly CursorReadSlot[] | undefined;
@@ -882,12 +873,16 @@ export class PlanCompiler {
 	 * Ensures no two JOINs share the same alias (DOUBLE-ALIAS prevention).
 	 */
 	private usedJoinAliases: Set<string> = new Set();
-	/**
-	 * Query-local authority for every emitted non-root alias.  Root bindings are
-	 * deliberately absent: an unqualified root reference retains its historical
-	 * SQL semantics, even when the root happens to be a reduced CTE.
-	 */
-	private aliasColumnAuthorities: AliasColumnAuthority = new Map();
+	/** The joined ranges of this SELECT by alias, each bound to what it reads. */
+	private joinedRanges: ReadonlyMap<string, StatementRange> = new Map();
+	/** The scope over these ranges and the root, rebuilt when a range is added. */
+	private statementScopeCache:
+		| {
+				readonly joined: ReadonlyMap<string, StatementRange>;
+				readonly ranges: StatementRanges;
+				readonly scope: QueryScope | undefined;
+		  }
+		| undefined;
 	private emittedTargetRecords: readonly CompiledTargetRecord[] = [];
 	private targetRecordByNode = new WeakMap<object, CompiledTargetRecord>();
 
@@ -908,61 +903,14 @@ export class PlanCompiler {
 
 	/** Build immutable context for handler-based WHERE compilation */
 	private handlerCtx(): HandlerCompilerContext {
-		const parentScope =
-			this.scope ??
-			queryScopeForBindingProjections(
-				this.bindingNames,
-				this.relationTargetProjections,
-			);
-		const bindings = [...(parentScope?.bindings.values() ?? [])];
-		const localRootAlias =
-			this.currentRootAlias !== undefined &&
-			this.isQueryLocalSource(this.currentRootTable)
-				? localAliasBinding(
-						bindings,
-						parentScope,
-						this.currentRootTable,
-						this.currentRootAlias,
-					)
-				: undefined;
-		if (localRootAlias) bindings.push(localRootAlias);
-		const rootQualifier =
-			this.currentRootAlias !== undefined
-				? queryLocal(this.currentRootAlias)
-				: this.tableIdentifier(this.currentRootTable);
-		if (
-			this.currentRootTable.length > 0 &&
-			tableBindingFor(this.scope, queryLocal(this.currentRootTable)) ===
-				undefined &&
-			declaredRelationBindingFor(this.scope, this.currentRootTable) ===
-				undefined &&
-			// The effective bindings may already bind the root (a local source
-			// named by bindingNames, or its alias above).
-			!bindings.some(
-				(binding) =>
-					identifierText(binding.qualifier) === identifierText(rootQualifier),
-			)
-		) {
-			bindings.push(
-				relationBinding({
-					qualifier: rootQualifier,
-					kind: 'declared-table',
-					logicalTable: this.currentRootTable,
-				}),
-			);
-		}
-		const scope =
-			bindings.length > 0 ? queryScope(bindings, parentScope) : undefined;
+		const { scope, ranges } = this.statementScope();
 		return {
 			dbCasing: this.dbCasing,
 			...(this.declaredNames !== undefined && {
 				declaredNames: this.declaredNames,
 			}),
 			rootTable: this.currentRootTable,
-			aliases:
-				this.visibleSqlQualifiers.size > 0
-					? this.visibleSqlQualifiers
-					: this.resolvedJoinAliases(),
+			statementRanges: ranges,
 			maxRecursiveDepth: MAX_DEPTH_LIMIT,
 			defaultPkColumnName: this.defaultPk,
 			deriveFkColumnName: this.deriveFk,
@@ -974,9 +922,6 @@ export class PlanCompiler {
 			...(scope !== undefined && { scope }),
 			...(this.relationTargetProjections != null && {
 				relationTargetProjections: this.relationTargetProjections,
-			}),
-			...(this.aliasColumnAuthorities.size > 0 && {
-				aliasColumnAuthorities: this.aliasColumnAuthorities,
 			}),
 			...(this.model != null && { model: this.model }),
 			typeLookupModel: this.typeLookupModel,
@@ -998,17 +943,74 @@ export class PlanCompiler {
 		};
 	}
 
-	/** Register an emitted alias before any column-reference path can use it. */
-	private registerAliasAuthority(
-		alias: SqlIdentifier,
-		target: SqlIdentifier | ResolvedRelationTarget,
+	/** Bind a joined range before any reference can name it. */
+	private registerRange(
+		alias: string,
+		table: string,
+		naming: Omit<StatementRange, 'binding'>,
 	): void {
-		const ctx = this.relationTargetContext();
-		this.aliasColumnAuthorities = bindAliasAuthority(
-			this.aliasColumnAuthorities,
-			alias,
-			typeof target === 'string' ? resolveRelationTarget(target, ctx) : target,
+		const own = rangeFor(this.scope, alias);
+		const binding =
+			// A VALUES range is already bound, under its own alias.
+			own?.kind === 'batch-values' && table === alias
+				? own
+				: rangeBinding(queryLocal(alias), table, this.sourceScope());
+		this.joinedRanges = new Map([
+			...this.joinedRanges,
+			[alias, { ...naming, binding }],
+		]);
+	}
+
+	private sourceScope(): QueryScope | undefined {
+		return (
+			this.scope ??
+			queryScopeForBindingProjections(
+				this.bindingNames,
+				this.relationTargetProjections,
+			)
 		);
+	}
+
+	/** The root range of the current SELECT, bound to what its FROM reads. */
+	private rootRange(
+		parent: QueryScope | undefined,
+	): RelationBinding | undefined {
+		const table = this.currentRootTable;
+		if (table.length === 0) return undefined;
+		if (this.currentRootAlias !== undefined)
+			return rangeBinding(queryLocal(this.currentRootAlias), table, parent);
+		if (this.currentRootIsBatch) return rangeFor(parent, table);
+		return rootBinding(table, parent, () => this.rootTableIdentifier(table));
+	}
+
+	/** The ranges of this SELECT, and the sources that none of them hides. */
+	private statementScope(): {
+		readonly ranges: StatementRanges;
+		readonly scope: QueryScope | undefined;
+	} {
+		if (this.statementScopeCache?.joined === this.joinedRanges)
+			return this.statementScopeCache;
+		const parent = this.sourceScope();
+		const binding = this.rootRange(parent);
+		const root = binding && { binding, written: [this.currentRootTable] };
+		const ranges = [
+			...(root ? [root] : []),
+			...[...this.joinedRanges.values()].filter(
+				(range) => range.binding.qualifier !== binding?.qualifier,
+			),
+		];
+		this.statementScopeCache = {
+			joined: this.joinedRanges,
+			ranges: new StatementRanges(ranges, root),
+			scope:
+				ranges.length === 0
+					? parent
+					: withRanges(
+							parent,
+							ranges.map((range) => range.binding),
+						),
+		};
+		return this.statementScopeCache;
 	}
 
 	private findAliasForLegacySourceTable(
@@ -1024,28 +1026,6 @@ export class PlanCompiler {
 	private emittedJoinAlias(alias: string): string {
 		validateIdentifier(alias, 'alias');
 		return alias;
-	}
-
-	private resolvedJoinAliases(): Map<string, string> {
-		const aliases = new Map<string, string>();
-		for (const [relationPath, entry] of this.joinAliasMap) {
-			aliases.set(relationPath, entry.alias);
-
-			// Direct includes can resolve by relation name. Nested includes need the
-			// exact dotted path to avoid leaf-name collisions like file vs definition.file.
-			if (entry.relationName && relationPath === entry.relationName) {
-				aliases.set(entry.relationName, entry.alias);
-			}
-		}
-		return aliases;
-	}
-
-	private resolveVisibleSqlQualifier(relation: string, column: string): string {
-		return resolveVisibleRelationAlias(
-			relation,
-			column,
-			this.visibleSqlQualifiers,
-		);
 	}
 
 	/**
@@ -1158,10 +1138,11 @@ export class PlanCompiler {
 			}
 		}
 		if (decision.choice === 'join' && finalJoinAlias && decision.targetTable) {
-			this.registerAliasAuthority(
-				queryLocal(finalJoinAlias),
-				queryLocal(decision.targetTable),
-			);
+			this.registerRange(finalJoinAlias, decision.targetTable, {
+				written: [],
+				included: true,
+				...(relationIdentityPath && { path: relationIdentityPath }),
+			});
 		}
 
 		const ctx = {
@@ -1231,17 +1212,17 @@ export class PlanCompiler {
 		};
 		this.currentRootTable = plan.rootTable;
 		this.currentRootAlias = plan.rootAlias;
+		this.currentRootIsBatch = plan.batchValuesFromNode !== undefined;
 		this.pendingJoins = [];
 		this.rawJoins = [];
 		this.keylessJoinProjections.clear();
 		this.pendingCtes = [];
 		this.joinAliasMap = new Map();
-		this.visibleSqlQualifiers = new Map();
 		this.cursorSlots = undefined;
 		this.pageSource = undefined;
-		this.emittedRangeQualifiers = new Set();
 		this.usedJoinAliases = new Set();
-		this.aliasColumnAuthorities = new Map();
+		this.joinedRanges = new Map();
+		this.statementScopeCache = undefined;
 		this.emittedTargetRecords = [];
 		this.targetRecordByNode = new WeakMap();
 
@@ -1304,91 +1285,10 @@ export class PlanCompiler {
 			plan.rootAlias &&
 			(!currentAlias ||
 				currentAlias === plan.rootTable ||
-				currentAlias === this.tableIdentifier(plan.rootTable))
+				currentAlias === this.rootTableIdentifier(plan.rootTable))
 				? plan.rootAlias
 				: (currentAlias ?? plan.rootTable);
-		const parentScope =
-			this.scope ??
-			queryScopeForBindingProjections(
-				this.bindingNames,
-				this.relationTargetProjections,
-			);
-		const bindings = [...(parentScope?.bindings.values() ?? [])];
-		const boundQualifiers = new Set(
-			bindings.map((binding) => identifierText(binding.qualifier)),
-		);
-		const declaredRoot = plan.rootAlias
-			? queryLocal(plan.rootAlias)
-			: this.tableIdentifier(plan.rootTable);
-		// A body on a query-local source emitted under an alias reads the source's
-		// outputs through that alias, a range, never a source a FROM could name.
-		const localRoot =
-			plan.rootAlias !== undefined &&
-			!boundQualifiers.has(declaredRoot) &&
-			this.isQueryLocalSource(plan.rootTable)
-				? localAliasBinding(
-						bindings,
-						parentScope,
-						plan.rootTable,
-						plan.rootAlias,
-					)
-				: undefined;
-		if (localRoot) {
-			bindings.push(localRoot);
-			boundQualifiers.add(declaredRoot);
-		}
-		if (
-			!boundQualifiers.has(declaredRoot) &&
-			declaredRelationBindingFor(this.scope, plan.rootTable) === undefined
-		) {
-			bindings.push(
-				relationBinding({
-					qualifier: declaredRoot,
-					kind: 'declared-table',
-					logicalTable: plan.rootTable,
-				}),
-			);
-			boundQualifiers.add(declaredRoot);
-		}
-		for (const emittedAlias of this.emittedRangeQualifiers) {
-			if (boundQualifiers.has(emittedAlias)) continue;
-			const authority = this.aliasColumnAuthorities.get(emittedAlias);
-			if (!authority) continue;
-			const logicalTable =
-				authority.logicalTable ??
-				(authority.cteName === undefined &&
-				this.model?.getTable(identifierText(authority.target)) !== undefined
-					? identifierText(authority.target)
-					: undefined);
-			bindings.push(
-				relationBinding({
-					qualifier: queryLocal(emittedAlias),
-					...(logicalTable !== undefined
-						? { kind: 'declared-table' as const, logicalTable }
-						: {
-								kind: 'join-alias' as const,
-								...(authority.source && { source: authority.source }),
-							}),
-					...(authority.outputs !== undefined && {
-						outputs: new Map(
-							[...authority.outputs].map(([key, value]) => [
-								queryLocal(key),
-								value,
-							]),
-						),
-					}),
-					...(authority.openOutputs && { openOutputs: true }),
-					...(authority.openPhysicalRow && { openPhysicalRow: true }),
-					...(authority.hasUnnamed && { hasUnnamed: true }),
-					...(authority.ambiguousOutputs && {
-						ambiguousOutputs: authority.ambiguousOutputs,
-					}),
-				}),
-			);
-			boundQualifiers.add(emittedAlias);
-		}
-		const scope =
-			bindings.length > 0 ? queryScope(bindings, parentScope) : undefined;
+		const { ranges, scope } = this.statementScope();
 		return {
 			...(this.declaredNames !== undefined && {
 				declaredNames: this.declaredNames,
@@ -1398,14 +1298,15 @@ export class PlanCompiler {
 			...(plan.enclosingRanges && {
 				enclosingRanges: plan.enclosingRanges,
 				position: 'subquery' as const,
-				...(plan.enclosingRanges[0]?.[0] && {
-					outerAlias: identifierText(plan.enclosingRanges[0][0].qualifier),
+				...(plan.enclosingRanges[0]?.root && {
+					outerAlias: identifierText(
+						plan.enclosingRanges[0].root.binding.qualifier,
+					),
 				}),
 			}),
-			...(plan.enclosingQualifiers && {
-				enclosingQualifiers: plan.enclosingQualifiers,
+			...(plan.enclosingBindings && {
+				enclosingBindings: plan.enclosingBindings,
 			}),
-			...(plan.rootAlias && { rootRangeAlias: plan.rootAlias }),
 			...(plan.resolvedExecution && { resolvedExecution: true }),
 			...(plan.directConditions && {
 				compileCaseCondition: (
@@ -1414,13 +1315,8 @@ export class PlanCompiler {
 					state: HandlerCompilerState,
 				) => this.compilePositionCondition(intent, ctx, state, 'case-when'),
 			}),
-			queryRanges: bindings.filter(
-				(binding) =>
-					binding.qualifier === declaredRoot ||
-					this.emittedRangeQualifiers.has(binding.qualifier),
-			),
+			statementRanges: ranges,
 			currentAlias: alias,
-			aliases: this.visibleSqlQualifiers,
 			maxRecursiveDepth: MAX_DEPTH_LIMIT,
 			defaultPkColumnName: this.defaultPk,
 			deriveFkColumnName: this.deriveFk,
@@ -1434,9 +1330,6 @@ export class PlanCompiler {
 			...(scope !== undefined && { scope }),
 			...(this.relationTargetProjections != null && {
 				relationTargetProjections: this.relationTargetProjections,
-			}),
-			...(this.aliasColumnAuthorities.size > 0 && {
-				aliasColumnAuthorities: this.aliasColumnAuthorities,
 			}),
 			...(this.model != null && { model: this.model }),
 			typeLookupModel: this.typeLookupModel,
@@ -1467,7 +1360,7 @@ export class PlanCompiler {
 			parameters: this.state.parameters,
 			paramIndex: this.state.paramIndex,
 			ctes: new Map(),
-			aliases: new Map(this.visibleSqlQualifiers),
+			aliases: new Map(this.state.aliases),
 			joins: [],
 		};
 	}
@@ -1500,9 +1393,7 @@ export class PlanCompiler {
 		 */
 		qualifiedJoinTarget = false,
 	): SqlIdentifier {
-		const scoped =
-			tableBindingFor(this.scope, queryLocal(table)) ??
-			declaredRelationBindingFor(this.scope, table);
+		const scoped = sourceBindingFor(this.scope, queryLocal(table));
 		if (scoped !== undefined) return scoped.qualifier;
 		if (hasBindingName(this.bindingNames, queryLocal(table))) {
 			return queryLocal(table);
@@ -1513,6 +1404,10 @@ export class PlanCompiler {
 			{ kind: 'table', table },
 		);
 		const emittedName = identifierText(identifier);
+		// The source of a write binds its physical root beside a CTE of its name.
+		const bound = rangeFor(this.scope, emittedName);
+		if (bound?.kind === 'declared-table' && bound.logicalTable === table)
+			return bound.qualifier;
 		if (
 			!qualifiedJoinTarget &&
 			(this.scope?.sources.has(emittedName) ||
@@ -1521,6 +1416,14 @@ export class PlanCompiler {
 			throw new Error(shadowedTableMessage(table, emittedName));
 		}
 		return identifier;
+	}
+
+	/** The root alone may be a VALUES range, which its own name addresses. */
+	private rootTableIdentifier(table: string): SqlIdentifier {
+		const bound = rangeFor(this.scope, table);
+		return bound?.kind === 'batch-values'
+			? bound.qualifier
+			: this.tableIdentifier(table);
 	}
 
 	private schemaIdentifier(
@@ -1540,6 +1443,8 @@ export class PlanCompiler {
 		relatedAlias: string;
 		relatedTable: Node;
 		relatedTarget: ResolvedRelationTarget;
+		/** The ranges of the body, extended by each further join. */
+		bodyRanges: RelationBinding[];
 	} {
 		const relatedAlias = this.allocateBindingRelationAlias();
 		const target = resolveRelationTarget(
@@ -1552,7 +1457,7 @@ export class PlanCompiler {
 			'correlation key',
 			this.bindingRelationName(fields),
 		);
-		this.registerAliasAuthority(queryLocal(relatedAlias), target);
+		const bodyRanges = [this.bodyRange(relatedAlias, fields.targetTable)];
 		const relatedTable = sqlRangeVar(
 			this.tableIdentifier(fields.targetTable),
 			queryLocal(relatedAlias),
@@ -1562,7 +1467,21 @@ export class PlanCompiler {
 			relatedAlias,
 			relatedTable,
 			relatedTarget: target,
+			bodyRanges,
 		};
+	}
+
+	private bodyRange(alias: string, table: string): RelationBinding {
+		return rangeBinding(queryLocal(alias), table, this.sourceScope());
+	}
+
+	/** The statement's context inside a relation-column body. */
+	private bodyContext(
+		plan: SimplifiedPlanReport,
+		ranges: readonly RelationBinding[],
+	): HandlerCompilerContext {
+		const ctx = this.createHandlerContext(plan);
+		return { ...ctx, scope: withRanges(ctx.scope, ranges) };
 	}
 
 	private bindingRelationHasCompleteManyToManyProof(
@@ -1685,7 +1604,7 @@ export class PlanCompiler {
 			);
 		}
 		if (fields.cardinality === 'one') {
-			const { relatedAlias, relatedTable, relatedTarget } =
+			const { relatedAlias, relatedTable, relatedTarget, bodyRanges } =
 				this.buildCorrelatedRelationRefs(fields, plan);
 			if (
 				fields.hops.length === 0 &&
@@ -1710,7 +1629,7 @@ export class PlanCompiler {
 					);
 					const hopTarget = resolveRelationTarget(
 						queryLocal(hop.target),
-						this.createHandlerContext(plan),
+						this.bodyContext(plan, bodyRanges),
 					);
 					requireRelationTargetColumns(
 						hopTarget,
@@ -1718,7 +1637,7 @@ export class PlanCompiler {
 						'join key',
 						this.bindingRelationName(fields),
 					);
-					this.registerAliasAuthority(queryLocal(hopAlias), hopTarget);
+					bodyRanges.push(this.bodyRange(hopAlias, hop.target));
 					const hopTable = sqlRangeVar(
 						this.tableIdentifier(hop.target),
 						queryLocal(hopAlias),
@@ -1732,7 +1651,7 @@ export class PlanCompiler {
 							hop.joinColumn,
 							previousAlias,
 							hop.fkColumn,
-							this.createHandlerContext(plan),
+							this.bodyContext(plan, bodyRanges),
 						),
 					);
 					previousAlias = hopAlias;
@@ -1753,7 +1672,7 @@ export class PlanCompiler {
 									expressionQualifiedColumnRef(
 										fields.selectedColumn!,
 										previousAlias,
-										this.createHandlerContext(plan),
+										this.bodyContext(plan, bodyRanges),
 									),
 								),
 							],
@@ -1763,7 +1682,7 @@ export class PlanCompiler {
 								fields.targetColumn,
 								plan.rootTable,
 								fields.sourceColumn,
-								this.createHandlerContext(plan),
+								this.bodyContext(plan, bodyRanges),
 							),
 						}),
 					},
@@ -1784,7 +1703,7 @@ export class PlanCompiler {
 								expressionQualifiedColumnRef(
 									fields.selectedColumn!,
 									relatedAlias,
-									this.createHandlerContext(plan),
+									this.bodyContext(plan, bodyRanges),
 								),
 							),
 						],
@@ -1794,7 +1713,7 @@ export class PlanCompiler {
 							fields.targetColumn,
 							plan.rootTable,
 							fields.sourceColumn,
-							this.createHandlerContext(plan),
+							this.bodyContext(plan, bodyRanges),
 						),
 					}),
 				},
@@ -1824,7 +1743,7 @@ export class PlanCompiler {
 					'JSON aggregation for NQL binding relation columns is not supported by this adapter',
 				);
 			}
-			const { relatedAlias, relatedTable, relatedTarget } =
+			const { relatedAlias, relatedTable, relatedTarget, bodyRanges } =
 				this.buildCorrelatedRelationRefs(fields, plan);
 			requireRelationTargetColumns(
 				relatedTarget,
@@ -1847,7 +1766,7 @@ export class PlanCompiler {
 			if (hasCompleteManyToManyProof) {
 				const throughTarget = resolveRelationTarget(
 					queryLocal(fields.through!),
-					this.createHandlerContext(plan),
+					this.bodyContext(plan, bodyRanges),
 				);
 				requireRelationTargetColumns(
 					throughTarget,
@@ -1858,35 +1777,13 @@ export class PlanCompiler {
 					'junction key',
 					this.bindingRelationName(fields),
 				);
-				this.registerAliasAuthority(queryLocal(junctionAlias!), throughTarget);
+				bodyRanges.push(this.bodyRange(junctionAlias!, fields.through!));
 			}
-			const handlerContext = this.createHandlerContext(plan);
-			const manyToManyHandlerContext: HandlerCompilerContext =
-				hasCompleteManyToManyProof
-					? {
-							...handlerContext,
-							scope: queryScope(
-								[
-									...(handlerContext.scope?.bindings.values() ?? []),
-									relationBinding({
-										qualifier: queryLocal(relatedAlias),
-										kind: 'declared-table',
-										logicalTable: fields.targetTable,
-									}),
-									relationBinding({
-										qualifier: queryLocal(junctionAlias!),
-										kind: 'declared-table',
-										logicalTable: fields.through!,
-									}),
-								],
-								handlerContext.scope,
-							),
-						}
-					: handlerContext;
+			const handlerContext = this.bodyContext(plan, bodyRanges);
 			const relatedColumn = expressionQualifiedColumnRef(
 				fields.selectedColumn!,
 				relatedAlias,
-				manyToManyHandlerContext,
+				handlerContext,
 			);
 			const fromNode = hasCompleteManyToManyProof
 				? innerJoin(
@@ -1903,7 +1800,7 @@ export class PlanCompiler {
 							fields.targetColumn,
 							junctionAlias!,
 							[fields.throughTargetColumn!],
-							manyToManyHandlerContext,
+							handlerContext,
 						),
 					)
 				: relatedTable;
@@ -1913,7 +1810,7 @@ export class PlanCompiler {
 						[fields.throughSourceColumn!],
 						plan.rootTable,
 						fields.sourceColumn,
-						manyToManyHandlerContext,
+						handlerContext,
 					)
 				: buildKeyCorrelation(
 						relatedAlias,
@@ -2007,11 +1904,11 @@ export class PlanCompiler {
 		typedExpression = false,
 	): Node {
 		if (isNqlBindingRef(arg)) {
-			return buildColumnRef(getNqlBindingRefName(arg), ctx);
+			return expressionNamedColumnRef(getNqlBindingRefName(arg), ctx);
 		}
 
 		if (typeof arg === 'string') {
-			return buildColumnRef(arg, ctx);
+			return expressionNamedColumnRef(arg, ctx);
 		}
 
 		if (typeof arg === 'object' && arg !== null) {
@@ -2040,7 +1937,7 @@ export class PlanCompiler {
 					if (typeof record.column !== 'string') {
 						throw new Error('NQL column expression requires a column name');
 					}
-					return buildColumnRef(record.column, ctx);
+					return expressionNamedColumnRef(record.column, ctx);
 
 				case 'columnAlias':
 					if (typeof record.column !== 'string') {
@@ -2048,7 +1945,7 @@ export class PlanCompiler {
 							'NQL columnAlias expression requires a column name',
 						);
 					}
-					return buildColumnRef(record.column, ctx);
+					return expressionNamedColumnRef(record.column, ctx);
 
 				case 'relationColumn': {
 					const relation = record.relation;
@@ -2058,12 +1955,7 @@ export class PlanCompiler {
 							'NQL relationColumn expression requires relation and column',
 						);
 					}
-					const alias = resolveVisibleRelationAlias(
-						relation,
-						column,
-						ctx.aliases ?? new Map(),
-					);
-					return expressionQualifiedColumnRef(column, alias, ctx);
+					return expressionRelationColumnRef(relation, column, ctx);
 				}
 
 				case 'param':
@@ -2360,9 +2252,8 @@ export class PlanCompiler {
 	/** The resolved producer of a target that reads one named range column. */
 	private emittedColumnDescriptor(
 		column: string,
-		qualifier: string,
+		binding: RelationBinding,
 		alias: string | undefined,
-		plan: SimplifiedPlanReport,
 		emittedColumn: string,
 	):
 		| (OutputDescriptor & {
@@ -2373,8 +2264,6 @@ export class PlanCompiler {
 				readonly requestedRead?: RequestedRead;
 		  })
 		| undefined {
-		const ctx = this.createHandlerContext(plan);
-		const binding = expressionRelationBinding(qualifier, ctx);
 		const outputKey = alias ?? emittedColumn;
 		const inherited =
 			binding.outputs?.get(queryLocal(emittedColumn)) ??
@@ -2396,6 +2285,9 @@ export class PlanCompiler {
 				}),
 				...(inherited.everyCandidateIsString && {
 					everyCandidateIsString: true as const,
+				}),
+				...(inherited.nativeArrayType !== undefined && {
+					nativeArrayType: inherited.nativeArrayType,
 				}),
 				...requestedReadOf(inherited),
 				...(inherited.arrayFamily && { arrayFamily: true }),
@@ -2464,18 +2356,16 @@ export class PlanCompiler {
 				};
 			}
 		).ResTarget?.val?.CoalesceExpr?.args;
+		const binding = emittedRange(
+			decision.table ?? plan.rootTable,
+			this.createHandlerContext(plan),
+		);
 		const reads = (decision.args ?? []).map((field, index) => {
-			const parts = String(field).split('.');
-			const column = parts.at(-1)!;
-			const qualifier =
-				parts.length > 1
-					? parts.slice(0, -1).join('.')
-					: (decision.table ?? plan.rootTable);
+			const column = String(field);
 			const descriptor = this.emittedColumnDescriptor(
 				column,
-				qualifier,
+				binding,
 				undefined,
-				plan,
 				operands?.[index]?.ColumnRef?.fields?.at(-1)?.String?.sval ?? column,
 			);
 			return descriptor === undefined ? undefined : fieldRead(descriptor);
@@ -2534,15 +2424,12 @@ export class PlanCompiler {
 				fields.length === 1 &&
 				plan.decisions.some((entry) => entry.type === 'join')
 			)
-				return this.joinedStarTargetRecord(plan);
+				return this.joinedStarTargetRecord();
 			const qualifier =
 				(fields.length === 2
 					? (fields[0] as { String?: { sval?: string } }).String?.sval
 					: undefined) ?? plan.rootTable;
-			const binding = expressionRelationBinding(
-				qualifier,
-				this.createHandlerContext(plan),
-			);
+			const binding = emittedRange(qualifier, this.createHandlerContext(plan));
 			const source =
 				binding.kind === 'cte-bind'
 					? this.relationTargetProjections?.get(
@@ -2627,9 +2514,11 @@ export class PlanCompiler {
 				return unresolved();
 			const descriptor = this.emittedColumnDescriptor(
 				decision.column,
-				decision.table ?? plan.rootTable,
+				emittedRange(
+					decision.table ?? plan.rootTable,
+					this.createHandlerContext(plan),
+				),
 				decision.alias,
-				plan,
 				emittedColumn,
 			);
 			return descriptor === undefined ? unresolved() : { descriptor };
@@ -2647,9 +2536,11 @@ export class PlanCompiler {
 				return unresolved();
 			const descriptor = this.emittedColumnDescriptor(
 				decision.column,
-				decision.relation,
+				this.statementScope().ranges.relation(
+					decision.relation,
+					decision.column,
+				),
 				decision.alias,
-				plan,
 				emittedColumn,
 			);
 			return descriptor === undefined ? unresolved() : { descriptor };
@@ -2666,28 +2557,25 @@ export class PlanCompiler {
 			| undefined;
 		if (expression?.kind !== 'ref' || typeof expression.column !== 'string')
 			return unresolved();
-		const parts = expression.column.split('.');
-		if (parts.length > 2) return unresolved();
-		const column = parts.at(-1)!;
-		const qualifier = parts.length === 2 ? parts[0]! : plan.rootTable;
+		const { column, binding } = namedColumn(
+			expression.column,
+			this.createHandlerContext(plan),
+		);
 		const descriptor = this.emittedColumnDescriptor(
 			column,
-			qualifier,
+			binding,
 			decision.alias,
-			plan,
 			emittedColumn,
 		);
 		return descriptor === undefined ? unresolved() : { descriptor };
 	}
 
 	/** Keep each SQL range's known outputs; the result decoder owns star widths. */
-	private joinedStarTargetRecord(
-		plan: SimplifiedPlanReport,
-	): CompiledTargetRecord {
-		const ranges = this.createHandlerContext(plan).queryRanges ?? [];
+	private joinedStarTargetRecord(): CompiledTargetRecord {
+		const { ranges } = this.statementScope().ranges;
 		if (ranges.length === 0) return { starOpen: true };
 		const outputs = new Map<string, OutputDescriptor>();
-		for (const binding of ranges) {
+		for (const { binding } of ranges) {
 			const table = binding.logicalTable
 				? this.model?.getTable(binding.logicalTable)
 				: undefined;
@@ -2737,7 +2625,7 @@ export class PlanCompiler {
 							sqlColumnRefStar(
 								decision.table === undefined
 									? undefined
-									: expressionRelationBinding(decision.table, ctx).qualifier,
+									: emittedRange(decision.table, ctx).qualifier,
 							),
 						),
 					);
@@ -3163,75 +3051,21 @@ export class PlanCompiler {
 			decisions,
 			plan,
 		);
-		const emittedAliases = new Map<string, string>();
-		const relationPaths = new Map<string, string>();
-
-		const registerRelationPath = (relation: string, alias: string): void => {
-			const existingAlias = relationPaths.get(relation);
-			if (existingAlias === undefined) {
-				relationPaths.set(relation, alias);
-				return;
-			}
-			if (existingAlias !== alias && !isAmbiguousRelationAlias(existingAlias)) {
-				relationPaths.set(
-					relation,
-					ambiguousRelationAlias(existingAlias, alias),
-				);
-			}
-		};
-
-		// First pass: retain every alias in the namespace actually emitted by FROM.
 		for (const decision of decisions) {
-			if (decision.type === 'includeStrategy') {
-				continue;
-			}
-			if (decision.type === 'join') {
-				const alias = decision.alias ?? decision.targetTable;
-				if (!alias) continue;
-				emittedAliases.set(alias, alias);
-				if (decision.targetTable) {
-					// Manual JOIN aliases are visible to SELECT expressions and ORDER BY
-					// before the JOIN node itself is emitted. Register their target now
-					// so all those references keep the alias spelling verbatim.
-					this.registerAliasAuthority(
-						queryLocal(alias),
-						queryLocal(decision.targetTable),
-					);
-				}
-			}
+			if (decision.type !== 'join') continue;
+			const alias = decision.alias ?? decision.targetTable;
+			// Bound before the JOIN is emitted: SELECT expressions and ORDER BY
+			// already name it.
+			if (alias && decision.targetTable)
+				this.registerRange(alias, decision.targetTable, {
+					written: [alias],
+					...(decision.relationName && { path: decision.relationName }),
+				});
 		}
-
-		for (const [, alias] of this.resolvedJoinAliases()) {
-			emittedAliases.set(alias, alias);
-		}
-
-		// Second pass: public relation paths resolve to their emitted alias and
-		// deliberately override a same-spelled emitted-alias key below.
-		for (const decision of decisions) {
-			if (decision.type === 'includeStrategy') {
-				continue;
-			}
-			if (decision.type === 'join') {
-				const alias = decision.alias ?? decision.targetTable;
-				if (alias && decision.relationName) {
-					registerRelationPath(decision.relationName, alias);
-				}
-			}
-		}
-
-		for (const [relation, alias] of this.resolvedJoinAliases()) {
-			registerRelationPath(relation, alias);
-		}
-
-		// Relation paths are a public namespace and intentionally overlay SQL
-		// aliases when their spellings collide.
-		const qualifiers = new Map(emittedAliases);
-		for (const [relation, alias] of relationPaths) {
-			qualifiers.set(relation, alias);
-		}
-		this.emittedRangeQualifiers = new Set(emittedAliases.keys());
-		this.visibleSqlQualifiers = qualifiers;
-		this.state.aliases = new Map(qualifiers);
+		// The names that an alias generated later must not repeat.
+		for (const [alias, { path }] of this.joinedRanges)
+			for (const name of path === undefined ? [alias] : [alias, path])
+				this.state.aliases.set(name, alias);
 		return includeResults;
 	}
 
@@ -3251,7 +3085,7 @@ export class PlanCompiler {
 				from.length > 0
 					? from[0]!
 					: sqlRangeVar(
-							this.tableIdentifier(plan.rootTable),
+							this.rootTableIdentifier(plan.rootTable),
 							undefined,
 							this.schemaIdentifier(
 								this.schemaForRangeVar(plan, plan.rootTable),
@@ -3269,7 +3103,7 @@ export class PlanCompiler {
 				from.length > 0
 					? from[0]!
 					: sqlRangeVar(
-							this.tableIdentifier(plan.rootTable),
+							this.rootTableIdentifier(plan.rootTable),
 							undefined,
 							this.schemaIdentifier(
 								this.schemaForRangeVar(plan, plan.rootTable),
@@ -3295,24 +3129,13 @@ export class PlanCompiler {
 			}
 			this.state.paramIndex = this.state.parameters.length;
 		}
-		if (this.isNqlBindingRoot(plan)) {
-			this.registerAliasAuthority(
-				queryLocal(plan.rootTable),
-				queryLocal(plan.rootTable),
-			);
-		}
-		if (plan.batchValuesFromAlias !== undefined) {
-			this.registerAliasAuthority(queryLocal(plan.batchValuesFromAlias), {
-				target: queryLocal(plan.batchValuesFromAlias),
-			});
-		}
 		return [
 			plan.batchValuesFromNode
 				? (plan.batchValuesFromNode as Node)
 				: sqlRangeVar(
 						this.isNqlBindingRoot(plan)
 							? queryLocal(plan.rootTable)
-							: this.tableIdentifier(plan.rootTable),
+							: this.rootTableIdentifier(plan.rootTable),
 						plan.rootAlias ? queryLocal(plan.rootAlias) : undefined,
 						this.schemaIdentifier(this.schemaForRangeVar(plan, plan.rootTable)),
 						!this.isNqlBindingRoot(plan),
@@ -3359,7 +3182,7 @@ export class PlanCompiler {
 		return (
 			plan.batchValuesFromAlias ??
 			plan.rootAlias ??
-			this.tableIdentifier(plan.rootTable)
+			this.rootTableIdentifier(plan.rootTable)
 		);
 	}
 
@@ -3470,10 +3293,7 @@ export class PlanCompiler {
 				);
 			}
 			return sortBy(
-				this.compileRelationAwareColumnRef(
-					decision.column as string,
-					decision.table,
-				),
+				this.compileFieldRef(decision.column as string, decision.table),
 				decision.direction ?? 'ASC',
 				decision.nulls ?? 'DEFAULT',
 			);
@@ -3482,40 +3302,14 @@ export class PlanCompiler {
 	}
 
 	/**
-	 * Compile a column reference that may use dotted 'relation.column' notation.
+	 * Compile the column a field names. A name without a dot reads `table`, the
+	 * range core gave the decision, when there is one.
 	 */
-	private compileRelationAwareColumnRef(
-		column: string,
-		table: string | undefined,
-	): Node {
-		const dot = column.lastIndexOf('.');
-		// A nested body's root is emitted under its own alias.
-		const root = (qualifier: string): string =>
-			qualifier === this.currentRootTable && this.currentRootAlias !== undefined
-				? this.currentRootAlias
-				: qualifier;
-		if (dot !== -1) {
-			const relation = column.slice(0, dot);
-			if (relation === this.currentRootTable) {
-				return expressionQualifiedColumnRef(
-					column.slice(dot + 1),
-					root(relation),
-					this.handlerCtx(),
-				);
-			}
-			const alias = this.resolveVisibleSqlQualifier(
-				relation,
-				column.slice(dot + 1),
-			);
-			return expressionQualifiedColumnRef(
-				column.slice(dot + 1),
-				alias,
-				this.handlerCtx(),
-			);
-		}
-		return table === undefined
-			? expressionColumnRef(column, this.handlerCtx())
-			: expressionQualifiedColumnRef(column, root(table), this.handlerCtx());
+	private compileFieldRef(field: string, table: string | undefined): Node {
+		const ctx = this.handlerCtx();
+		return table === undefined || field.includes('.')
+			? expressionNamedColumnRef(field, ctx)
+			: expressionQualifiedColumnRef(field, table, ctx);
 	}
 
 	/**
@@ -3523,10 +3317,7 @@ export class PlanCompiler {
 	 * Supports dotted 'relation.column' notation for joined tables.
 	 */
 	private compileGroupByDecision(decision: PlanDecision): Node {
-		return this.compileRelationAwareColumnRef(
-			decision.column as string,
-			decision.table,
-		);
+		return this.compileFieldRef(decision.column as string, decision.table);
 	}
 
 	/**
@@ -3536,7 +3327,7 @@ export class PlanCompiler {
 	 */
 	private compileDistinctOnColumn(column: string): Node {
 		return column.includes('.')
-			? this.compileRelationAwareColumnRef(column, undefined)
+			? this.compileFieldRef(column, undefined)
 			: expressionUnqualifiedColumnRef(column, this.handlerCtx());
 	}
 
@@ -3626,7 +3417,7 @@ export class PlanCompiler {
 				sqlRangeVar(
 					plan.rootAlias !== undefined
 						? queryLocal(plan.rootAlias)
-						: this.tableIdentifier(plan.rootTable),
+						: this.rootTableIdentifier(plan.rootTable),
 				),
 			];
 		}
@@ -3663,7 +3454,6 @@ export class PlanCompiler {
 			position,
 			logicalSourceTable: ctx.rootTable,
 			emittedAlias: ctx.currentAlias ?? ctx.rootTable,
-			visibleAliases: new Map(ctx.aliases),
 			paramState: state,
 			...(ctx.schema !== undefined && { schemaName: ctx.schema }),
 			compileExpressionSubquery: ctx.compileSubquery,
@@ -3676,16 +3466,8 @@ export class PlanCompiler {
 		plan: SimplifiedPlanReport,
 	): Node | undefined {
 		if (this.rawJoins.length > 0) return undefined;
-		const ranges = this.createHandlerContext(plan).queryRanges ?? [];
-		const bound = new Set(ranges.map(({ qualifier }) => qualifier));
-		if (
-			[...this.emittedRangeQualifiers].some(
-				(alias) => !bound.has(queryLocal(alias)),
-			)
-		)
-			return undefined;
 		let source: Node | undefined;
-		for (const binding of ranges) {
+		for (const { binding } of this.statementScope().ranges.ranges) {
 			if (
 				binding.openOutputs ||
 				binding.hasUnnamed ||
@@ -3787,15 +3569,15 @@ export class PlanCompiler {
 				: (bareSource ??
 					(actualAddress.length === 2 ? actualOrder : undefined));
 		const column =
-			expressionSource ??
-			this.compileRelationAwareColumnRef(field, plan.rootTable);
+			expressionSource ?? this.compileFieldRef(field, plan.rootTable);
 		const [range, columnName] = columnAddress(column);
 		const root =
-			plan.rootAlias ?? identifierText(this.tableIdentifier(plan.rootTable));
+			plan.rootAlias ??
+			identifierText(this.rootTableIdentifier(plan.rootTable));
 		if (
 			range === undefined ||
 			columnName === undefined ||
-			(range !== root && !this.emittedRangeQualifiers.has(range))
+			(range !== root && !this.joinedRanges.has(range))
 		) {
 			return invalidKey(`Cannot resolve ordered source '${field}'`);
 		}
@@ -3822,7 +3604,7 @@ export class PlanCompiler {
 					`ORDER BY '${field}' does not sort the requested source column`,
 				);
 			}
-			if (aliases.length === 0 && this.emittedRangeQualifiers.size > 0) {
+			if (aliases.length === 0 && this.joinedRanges.size > 0) {
 				if (label?.startsWith('__dbsp_cursor_'))
 					return invalidKey(
 						`ORDER BY '${field}' overlaps the cursor projection`,
@@ -3833,12 +3615,11 @@ export class PlanCompiler {
 			}
 		}
 
-		const dot = field.lastIndexOf('.');
+		const ctx = this.createHandlerContext(plan);
 		const producer = this.emittedColumnDescriptor(
-			field.slice(dot + 1),
-			range === root ? plan.rootTable : range,
+			namedColumn(field, ctx).column,
+			emittedRange(range === root ? plan.rootTable : range, ctx),
 			undefined,
-			plan,
 			columnName,
 		);
 		const declaration = producer?.producerColumn;
@@ -4007,11 +3788,15 @@ export class PlanCompiler {
 			if (resolvedWherePending) {
 				const ctx = this.createHandlerContext(
 					plan,
-					this.tableIdentifier(plan.rootTable),
+					this.rootTableIdentifier(plan.rootTable),
 				);
 				const root = compileResolvedCondition(
 					resolvedWherePending,
-					{ ...ctx, currentAlias: this.selectWhereQualifier(plan) },
+					{
+						...ctx,
+						currentAlias: this.selectWhereQualifier(plan),
+						inWhere: true,
+					},
 					this.state,
 				);
 				where = where ? andExpr(where, root) : root;
@@ -4282,7 +4067,7 @@ export class PlanCompiler {
 		const baseTable =
 			larg ??
 			sqlRangeVar(
-				this.tableIdentifier(plan.rootTable),
+				this.rootTableIdentifier(plan.rootTable),
 				undefined,
 				this.schemaIdentifier(this.schemaForRangeVar(plan, plan.rootTable)),
 			);
@@ -4319,10 +4104,6 @@ export class PlanCompiler {
 			'join key',
 			decision.relationName,
 		);
-		this.registerAliasAuthority(
-			queryLocal(decision.alias ?? targetName),
-			target,
-		);
 		const sourceAlias = decision.sourceAlias ?? plan.rootTable;
 		const onCondition = buildKeyCorrelation(
 			sourceAlias,
@@ -4349,38 +4130,6 @@ export function compilePlan(
 ): CompiledResult {
 	const compiler = new PlanCompiler(options);
 	return compiler.compile(plan);
-}
-
-/**
- * The range binding of a body on a query-local source emitted under `alias`:
- * the source's outputs, bound as a join alias so that a FROM naming a source
- * never resolves to it.
- */
-function localAliasBinding(
-	bindings: readonly RelationBinding[],
-	scope: QueryScope | undefined,
-	source: string,
-	alias: string,
-): RelationBinding | undefined {
-	if (bindings.some((binding) => identifierText(binding.qualifier) === alias))
-		return undefined;
-	const local = sourceBindingFor(scope, queryLocal(source));
-	if (local === undefined) return undefined;
-	return relationBinding({
-		qualifier: queryLocal(alias),
-		kind: 'join-alias',
-		source: localColumnSource(local),
-		...(local.outputs !== undefined && { outputs: local.outputs }),
-		...(local.openOutputs && { openOutputs: true }),
-		...(local.openPhysicalRow && { openPhysicalRow: true }),
-		...(local.hasUnnamed && { hasUnnamed: true }),
-		...(local.ambiguousOutputs && {
-			ambiguousOutputs: local.ambiguousOutputs,
-		}),
-		...(local.pendingOutputNames !== undefined && {
-			pendingOutputNames: local.pendingOutputNames,
-		}),
-	});
 }
 
 /** The leaf ranges of a FROM clause, left to right. */

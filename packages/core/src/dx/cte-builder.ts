@@ -100,6 +100,27 @@ type CteTableInput<DB, Inputs, K extends keyof DB> = K extends keyof Inputs
  * `CteScopeRows`.
  */
 type CteRow<Rows, K extends string> = K extends keyof Rows ? Rows[K] : unknown;
+/**
+ * The columns of a CTE, by name. `unknown` when the type cannot list them: a
+ * star beside other entries, an output that only PostgreSQL names, or a row
+ * type written by hand.
+ */
+type CteOutputs<TRow, S extends RowSource> = 0 extends 1 & S['projection']
+	? TRow
+	: S['projection'] extends 'all' | 'none'
+		? [S['aggregates']] extends [never]
+			? string extends S['names']
+				? unknown
+				: Record<S['names'], unknown>
+			: KnownOutputs<TRow, S>
+		: S['projection'] extends 'star'
+			? unknown
+			: KnownOutputs<TRow, S>;
+type KnownOutputs<TRow, S extends RowSource> = string extends S['outputs']
+	? unknown
+	: [S['names']] extends [keyof S['row']]
+		? TRow
+		: unknown;
 /** What a join may read: the tables, and each CTE by the row of its body. */
 type CteJoinable<DB, Names extends string, Rows> = Omit<DB, Names> & {
 	[K in Names]: K extends keyof Rows ? Rows[K] : unknown;
@@ -179,7 +200,9 @@ export interface CteClosingScope<
 		DB[K],
 		void,
 		Dynamic extends true ? string : Names,
-		CteTableInput<DB, Inputs, K>
+		CteTableInput<DB, Inputs, K>,
+		BareNames<DB[K]>,
+		DB
 	>;
 }
 
@@ -384,19 +407,20 @@ export class CteBuilder<
 	 * `(db) => builder` whose `db.select` also reads the CTEs declared
 	 * before this one. The body keeps its own default-filter policy.
 	 */
-	as<TRow>(
+	// biome-ignore lint/suspicious/noExplicitAny: `as<Row>(…)` says nothing of the source
+	as<TRow, TSource extends RowSource = any>(
 		body:
-			| QueryBuilder<TRow, any, any>
+			| QueryBuilder<TRow, any, TSource>
 			| ((
 					db: CteScope<DB, Names, Dynamic, Inputs, Rows>,
-			  ) => QueryBuilder<TRow, any, any>),
+			  ) => QueryBuilder<TRow, any, TSource>),
 	): CteBuilder<
 		DB,
 		Names,
 		Dynamic,
 		Current,
 		Inputs,
-		Rows & { readonly [K in Current]: TRow }
+		Rows & { readonly [K in Current]: CteOutputs<TRow, TSource> }
 	> {
 		if (this.source !== undefined)
 			refuse(`CTE '${this.cteName}' already has a source`);

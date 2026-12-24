@@ -411,7 +411,7 @@ export function inArray(
  */
 export type SubqueryArgument =
 	| QueryBuilder<unknown, any, any>
-	| SubqueryBuilder<any, any, any>
+	| SubqueryBuilder<any, any, any, any>
 	| SubqueryExpression<any, any>;
 
 function subqueryBody(query: unknown, helper: string): QueryIntent {
@@ -459,7 +459,7 @@ export function inSubquery<
 ): WhereInIntent &
 	Uses<
 		NoInfer<LeafBare<C>>,
-		NoInfer<LeafQualified<C> | OuterOf<Q>>,
+		NoInfer<LeafQualified<C> | QualifiedOf<Q>>,
 		never,
 		NoInfer<BodyOf<Q>>
 	> {
@@ -762,7 +762,7 @@ export function notExists(
 export function existsSubquery<Q extends SubqueryArgument>(
 	sq: Q,
 ): WhereExistsSubqueryIntent &
-	Uses<never, NoInfer<OuterOf<Q>>, never, NoInfer<BodyOf<Q>>> {
+	Uses<never, NoInfer<QualifiedOf<Q>>, never, NoInfer<BodyOf<Q>>> {
 	return {
 		kind: 'existsSubquery',
 		subquery: subqueryBody(sq, 'existsSubquery'),
@@ -802,7 +802,7 @@ export function existsSubquery<Q extends SubqueryArgument>(
 export function notExistsSubquery<Q extends SubqueryArgument>(
 	sq: Q,
 ): WhereNotExistsSubqueryIntent &
-	Uses<never, NoInfer<OuterOf<Q>>, never, NoInfer<BodyOf<Q>>> {
+	Uses<never, NoInfer<QualifiedOf<Q>>, never, NoInfer<BodyOf<Q>>> {
 	return {
 		kind: 'notExistsSubquery',
 		subquery: subqueryBody(sq, 'notExistsSubquery'),

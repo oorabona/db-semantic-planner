@@ -77,7 +77,7 @@ orm.select('symbols')
 
 `.asExpr('alias')` wraps the `SubqueryExpression` as an `ExpressionSpec` for use in `.columns([...])`. Source: `packages/core/src/dx/subquery-builder.ts:175`. An ORM query builder has the same method: `orm.select('calls').where(eq('symbolId', outerRef('id'))).count({ as: 'n' }).asExpr('callCount')` is a named subquery column that keeps that builder's filter policy. A builder in `.columns([...])` without `.asExpr()` is refused, as a bare `SubqueryExpression` is.
 
-SELECT-expression subqueries, including those nested in `op(...)`, support `outerRef()` in their WHERE and HAVING. Unqualified references bind the immediately enclosing query; qualified references search enclosing queries nearest first: in each query, a written include key wins, then an exact emitted qualifier, otherwise the logical table must have exactly one range. Ambiguous logical tables are refused. A FROM-less `selectExpression()` can correlate nested subqueries to their enclosing subquery, but has no row of its own. An unqualified `outerRef()` in its immediate subquery body reads that missing row and is refused with `selectExpression() cannot read column '<name>'; a FROM-less SELECT has no row. …`; a qualified one names a range no enclosing query has and is refused with `outerRef qualifier '<q>' is not visible in an enclosing query.` Neither binds the subquery's own range.
+SELECT-expression subqueries, including those nested in `op(...)`, support `outerRef()` in their WHERE and HAVING. Unqualified references bind the immediately enclosing query; qualified references search enclosing queries nearest first: in each query, a written include key wins, then the alias of a join or the [name or path of an include](./joins.md#names-in-columns-sorts-and-groups), otherwise the logical table must have exactly one range. Ambiguous logical tables are refused. A FROM-less `selectExpression()` can correlate nested subqueries to their enclosing subquery, but has no row of its own. An unqualified `outerRef()` in its immediate subquery body reads that missing row and is refused with `selectExpression() cannot read column '<name>'; a FROM-less SELECT has no row. …`; a qualified one names a range no enclosing query has and is refused with `outerRef qualifier '<q>' is not visible in an enclosing query.` Neither binds the subquery's own range.
 
 In a root query, an `outerRef()` in HAVING, a CASE WHEN condition or an aggregate FILTER has no enclosing range and is refused with `outerRef() requires an enclosing query range.`, as in WHERE, a subquery over a CTE or an NQL binding beside it included. This holds for reads planned with a model (the ORM, NQL and `plan()`).
 
@@ -107,13 +107,13 @@ scalar positions (`.asExpr()`, a comparison operand); `inSubquery` takes a field
 
 Both forms count employees per department, and they return different rows:
 
-- `fn('count', star())` is an aggregate over the query's own rows. With `.groupBy()`, the result has one row per
+- `count()` is an aggregate over the query's own rows. With `.groupBy()`, the result has one row per
   group instead of one row per employee.
 - `subquery('employees').count()` counts the rows of another source. The result keeps one row per department, and
   the count is one more column.
 
 ```typescript
-import { schema, createOrm, ref, subquery, outerRef, eq, fn, star } from '@dbsp/core';
+import { schema, count, createOrm, ref, subquery, outerRef, eq } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
 const db = schema({
@@ -124,7 +124,7 @@ const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
 
 // Aggregate: one row per departmentId found in employees
 orm.select('employees')
-  .columns(['departmentId', fn('count', star()).as('headcount')])
+  .columns(['departmentId', count().as('headcount')])
   .groupBy(['departmentId'])
   .dump();
 // SQL: SELECT employees."departmentId", count(*) AS headcount
@@ -201,7 +201,7 @@ orm.select('products')
 
 Source: `packages/core/src/dx/subquery-builder.ts:288` — `outerRef(column)` returns a `SubqueryRefIntent`.
 
-Query WHERE scalar comparisons and `inSubquery()` compile the body with its own alias and resolve unqualified `outerRef()` to the immediately enclosing query and qualified references by searching enclosing queries nearest first: in each query, a written include key wins, then an exact emitted qualifier; otherwise a logical table must have exactly one range in that query, with multiple ranges refused as ambiguous and their aliases named. `existsSubquery()` and `notExistsSubquery()` use the same body compiler; correlated bodies compile in query WHERE, recursive `start.where` anchors, CASE WHEN and aggregate FILTER. Root WHERE bodies, including those combined with dotted relation paths, resolve during `plan()`; see [WHERE qualifiers](./joins#where-qualifiers-and-planning). Join include `where` resolves during `plan()` with the include as its current range and its immediate source followed by ancestor scopes for outer references. All levels share one parameter sequence. SELECT-expression subquery bodies use this canonical route too, with their own emitted alias.
+Query WHERE scalar comparisons and `inSubquery()` compile the body with its own alias and resolve unqualified `outerRef()` to the immediately enclosing query and qualified references by searching enclosing queries nearest first: in each query, a written include key wins, then the alias of a join or the [name or path of an include](./joins.md#names-in-columns-sorts-and-groups); otherwise a logical table must have exactly one range in that query, with multiple ranges refused as ambiguous and their aliases named. `existsSubquery()` and `notExistsSubquery()` use the same body compiler; correlated bodies compile in query WHERE, recursive `start.where` anchors, CASE WHEN and aggregate FILTER. Root WHERE bodies, including those combined with dotted relation paths, resolve during `plan()`; see [WHERE qualifiers](./joins#where-qualifiers-and-planning). Join include `where` resolves during `plan()` with the include as its current range and its immediate source followed by ancestor scopes for outer references. All levels share one parameter sequence. SELECT-expression subquery bodies use this canonical route too, with their own emitted alias.
 
 ---
 
@@ -359,7 +359,7 @@ the same release as `@dbsp/core`.
 
 ### Nested aliases and correlation
 
-Predicate subqueries allocate distinct aliases at every nesting depth and across siblings, including repeated queries on the same table. Unqualified `outerRef()` binds to the immediately enclosing query; qualified `outerRef('posts.id')` searches enclosing queries nearest first. In each query, a written include key wins, then an exact emitted qualifier; otherwise a logical-table match requires exactly one range of that table in that query. Multiple ranges are refused as ambiguous, naming their aliases; no match in any enclosing query is refused as not visible. Root ranges, manual joins (with explicit or implicit aliases) and join includes are visible under their emitted qualifiers and logical tables. All levels share one parameter sequence. A manual `.join()` qualifier repeating an emitted range (root, implicit or explicit alias) is refused; the root logical name is also reserved. Generated subquery aliases are reallocated.
+Predicate subqueries allocate distinct aliases at every nesting depth and across siblings, including repeated queries on the same table. Unqualified `outerRef()` binds to the immediately enclosing query; qualified `outerRef('posts.id')` searches enclosing queries nearest first. In each query, a written include key wins, then the alias of a join or the [name or path of an include](./joins.md#names-in-columns-sorts-and-groups); otherwise a logical-table match requires exactly one range of that table in that query. Multiple ranges are refused as ambiguous, naming their aliases; no match in any enclosing query is refused as not visible. Root ranges, manual joins (with explicit or implicit aliases) and join includes are visible under their emitted qualifiers and logical tables. All levels share one parameter sequence. A manual `.join()` qualifier repeating an emitted range (root, implicit or explicit alias) is refused; the root logical name is also reserved. Generated subquery aliases are reallocated.
 
 ```typescript
 import { schema, createOrm, and, eq, inSubquery, outerRef, subquery } from '@dbsp/core';

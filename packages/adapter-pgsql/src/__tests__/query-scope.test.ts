@@ -7,7 +7,7 @@ import {
 import { queryLocal } from '../sql-identifier.js';
 
 describe('QueryScope', () => {
-	it('keeps local CTE outputs and declared-table logical authority distinct', () => {
+	it('reads the outputs of a CTE, and no local source for a declared table', () => {
 		const publishedAt = queryLocal('publishedAt');
 		const scope = queryScope([
 			relationBinding({
@@ -40,9 +40,9 @@ describe('QueryScope', () => {
 		expect(
 			requireRelationTargetColumn(cte, publishedAt, 'CTE projection'),
 		).toMatchObject({ logicalKey: 'publishedAt' });
-		expect(
-			resolveRelationTarget(queryLocal('posts'), { scope }).logicalTable,
-		).toBe('posts');
+		expect(resolveRelationTarget(queryLocal('posts'), { scope })).toEqual({
+			target: 'posts',
+		});
 	});
 
 	it('refuses a raw qualifier at the scope boundary', () => {

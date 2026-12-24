@@ -27861,6 +27861,79 @@ describe('from(): a vector batch (#1189)', () => {
 	});
 });
 
+it.each(['insert', 'upsert'] as const)(
+	'from(): %s writes the declared column of a table joined under the name of a CTE (#1328)',
+	async (kind) => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE staff (id integer PRIMARY KEY);
+				CREATE TEMP TABLE accounts (
+					id integer PRIMARY KEY,
+					score_value integer,
+					"scoreValue" integer
+				);
+				CREATE TEMP TABLE scores (id integer PRIMARY KEY, score integer);
+				CREATE TEMP TABLE archive (id integer PRIMARY KEY, value integer);
+				INSERT INTO staff VALUES (1);
+				INSERT INTO accounts VALUES (1, 7, 99);
+				INSERT INTO scores VALUES (1, 5);
+			`);
+			if (kind === 'upsert')
+				await client.query('INSERT INTO archive VALUES (1, 0)');
+			const id = { type: 'integer', primaryKey: true } as const;
+			const orm = createOrm({
+				schema: schema({
+					staff: { id },
+					accounts: { id, scoreValue: 'integer' },
+					scores: { id, score: 'integer' },
+					archive: { id, value: 'integer' },
+				}),
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					dbCasing: 'snake_case',
+				}),
+			});
+			const columns = ['id', 'value'];
+			await orm
+				.withCte('eligible')
+				.as(
+					orm
+						.select('scores')
+						.columns(['id', exprRef('score').as('scoreValue')]),
+				)
+				.withCte('src')
+				.as(
+					orm
+						.select('staff')
+						.join('accounts', {
+							as: 'eligible',
+							on: eq('staff.id', exprRef('eligible.id')),
+						})
+						.columns([
+							exprRef('staff.id').as('id'),
+							exprRef('eligible.scoreValue').as('value'),
+						]),
+				)
+				.query((db: any) =>
+					kind === 'insert'
+						? db.insert('archive').from('src', { columns })
+						: db
+								.upsert('archive')
+								.from('src', { columns })
+								.onConflict(['id'])
+								.doUpdate(),
+				)
+				.execute();
+			expect((await client.query('SELECT * FROM archive')).rows).toEqual([
+				{ id: 1, value: 7 },
+			]);
+		} finally {
+			client.release(true);
+		}
+	},
+);
+
 describe('from(): a CTE source (#1212)', () => {
 	const CTE_SCHEMA = 'insert_from_cte_e2e';
 	const tables = {

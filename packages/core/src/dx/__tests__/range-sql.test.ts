@@ -834,7 +834,7 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 	});
 
 	it('RF5b range bound builder: a select builder is a scalar subquery (ADR 0011 delivery 5)', () => {
-		const sqlOf = (where: ReturnType<typeof rangeOverlaps>) => {
+		const sqlOf = (where: Parameters<ReturnType<typeof q>['where']>[0]) => {
 			const d = q().where(where).dump();
 			return [d.sql, d.params];
 		};

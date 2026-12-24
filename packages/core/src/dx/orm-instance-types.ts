@@ -462,7 +462,8 @@ export interface OrmInstance<
 		void,
 		never,
 		InputFor<DB, Inputs, K>,
-		BareNames<DB[K]>
+		BareNames<DB[K]>,
+		DB
 	>;
 
 	/**
@@ -622,7 +623,9 @@ export interface OrmInstance<
 		InferTableRow<TTable>,
 		void,
 		never,
-		InputRowForRef<TTable, Inputs>
+		InputRowForRef<TTable, Inputs>,
+		BareNames<InferTableRow<TTable>>,
+		DB
 	>;
 
 	/**

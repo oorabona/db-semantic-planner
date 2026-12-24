@@ -81,6 +81,7 @@ import {
 	sourceBindingFor,
 	sourceClassifier,
 	withBindingName,
+	withRanges,
 } from './binding-registry.js';
 import {
 	batchMutationLabel,
@@ -188,6 +189,7 @@ import {
 	shiftParameters,
 	withLeadingCtes,
 } from './statement-ast.js';
+import { StatementRanges } from './statement-ranges.js';
 import { validateIdentifier } from './validate.js';
 import {
 	isPrivateWriteSourceName,
@@ -328,16 +330,10 @@ function compileSourceQueryCte(
 				kind: 'declared-table',
 				logicalTable: root,
 			});
-			const scope = queryScope(
-				[
-					...[...(readDeps.scope?.bindings.values() ?? [])].filter(
-						(candidate) => candidate.qualifier !== qualifier,
-					),
-					binding,
-				],
-				readDeps.scope,
-			);
-			readDeps = { ...readDeps, scope };
+			readDeps = {
+				...readDeps,
+				scope: withRanges(readDeps.scope, [binding]),
+			};
 		}
 	}
 	const issued = issuedReadPlan(
@@ -636,6 +632,7 @@ function mutationContext(
 		...deps,
 		rootTable,
 		scope: deps.scope ?? queryScope([binding]),
+		statementRanges: StatementRanges.of([binding]),
 		...(deps.schemaName !== undefined && { schema: deps.schemaName }),
 		maxRecursiveDepth,
 		compileCustomFnFilter: buildCustomFnFilter,
@@ -1658,15 +1655,7 @@ function resolvedWriteSourceWhere(
 	const qualifier = sourceAlias ?? binding.qualifier;
 	const physicalScope = local
 		? undefined
-		: queryScope(
-				[
-					...[...(deps.scope?.bindings.values() ?? [])].filter(
-						(candidate) => candidate.qualifier !== qualifier,
-					),
-					{ ...binding, qualifier },
-				],
-				deps.scope,
-			);
+		: withRanges(deps.scope, [{ ...binding, qualifier }]);
 	const compile = resolvedMutationWhere(
 		intent.where,
 		intent.source,

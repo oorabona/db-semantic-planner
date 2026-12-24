@@ -15,14 +15,16 @@ import type {
 	ExpressionCompilerContext,
 	ExpressionHandler,
 } from '../types.js';
-import { expressionColumnRef, expressionQualifiedColumnRef } from '../types.js';
+import { expressionNamedColumnRef } from '../types.js';
 
 // Aggregate handlers for COUNT, SUM, AVG, MIN, MAX
 
 /**
- * Build an aggregate function call
+ * Build an aggregate function call: the one rendering of `count`, `sum`,
+ * `avg`, `min` and `max`, whether the builder's method or the expression
+ * helper of the same name asked for it.
  */
-function buildAggregate(
+export function buildAggregate(
 	funcName: string,
 	column: string | undefined,
 	distinct: boolean,
@@ -56,17 +58,7 @@ function buildAggregate(
 		);
 	}
 
-	let colRef: Node;
-	if (column.includes('.')) {
-		const dotIdx = column.indexOf('.');
-		colRef = expressionQualifiedColumnRef(
-			column.slice(dotIdx + 1),
-			column.slice(0, dotIdx),
-			ctx,
-		);
-	} else {
-		colRef = expressionColumnRef(column, ctx);
-	}
+	const colRef = expressionNamedColumnRef(column, ctx);
 
 	return funcCall(funcName, [colRef], {
 		distinct,

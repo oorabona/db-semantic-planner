@@ -1,5 +1,5 @@
 declare const COLUMNS: unique symbol;
-declare const QUALIFIED: unique symbol;
+export declare const QUALIFIED: unique symbol;
 export declare const OUTER: unique symbol;
 export declare const BODY: unique symbol;
 /** `false` on what may stand alone as a condition; a value expression is not one. */
@@ -24,6 +24,10 @@ export interface Reads<C extends string, Q = unknown, B = unknown> {
 }
 export interface OuterNames<O> {
 	readonly [OUTER]?: O;
+}
+/** A subquery's body: for the query that holds it, its `outerRef()` names are names of its own. */
+export interface BodyReads<O> {
+	readonly [QUALIFIED]?: O;
 }
 export type Bare<N extends string> = N extends `${string}.${string}` | '*'
 	? never
@@ -101,7 +105,7 @@ export type RootRanges<A extends string, TRow> = string extends A
 		? unknown
 		: RangeMap<A, TRow> & RangeMap<'?', TRow>;
 export type OuterName<N extends string> = string extends N
-	? never
+	? { readonly '?.?': string }
 	: N extends `${string}.${string}`
 		? { readonly [K in N]: K }
 		: { readonly [K in N as `?.${K}`]: `?.${K}` };
@@ -123,7 +127,8 @@ export type AllNames<TDb> = unknown extends TDb
 type InTable<T extends string, N extends string> = string extends T
 	? never
 	: string extends N
-		? never
+		? // A name in a variable: refused where the columns of the table are known.
+			{ readonly [K in `${T}.?`]: string }
 		: // One record per table: the table of a body may itself be a union.
 			T extends unknown
 			? {
@@ -136,10 +141,18 @@ type InTable<T extends string, N extends string> = string extends T
 			: never;
 /** In a body, an unqualified name is a column of the table the body reads. */
 export type InBody<T extends string, L> = L extends string
-	? string extends L
-		? { readonly [K in `${T}.?`]: string }
-		: InTable<T, L>
-	: InTable<T, BareOf<L>> | QualifiedOf<L> | BodyOf<L>;
+	? InTable<T, L>
+	: InTable<T, BareOf<L>> | OfTable<T, QualifiedOf<L>> | BodyOf<L>;
+/** An `outerRef()` without qualifier in a nested body reads the table of this one. */
+type OfTable<T extends string, Q> = string extends T
+	? Q
+	: Q extends unknown
+		? {
+				readonly [K in keyof Q as K extends `?.${infer N}`
+					? `${T}.${N}`
+					: K]: Q[K] extends `?.${infer N}` ? `${T}.${N}` : Q[K];
+			}
+		: never;
 
 /** A name given directly to a clause: itself when accepted, else the names to choose from. */
 export type NameArg<

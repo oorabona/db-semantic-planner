@@ -13,6 +13,7 @@ import type { Dump, DumpMeta, ExplainReadOptions } from '../adapter.js';
 import type {
 	AllNames,
 	BareNames,
+	BodyReads,
 	NameArg,
 	OuterNames,
 	QualifiedArg,
@@ -88,8 +89,6 @@ export interface CheckedCondition<
 	TBody = unknown,
 > extends Reads<TNames, TRanges, TBody>,
 		ConditionShape {}
-/** `having()` and a join's `on` take a filter, not a predicate built by `op()` or `boolFn()`. */
-type NoPredicateRef = { readonly intent?: never };
 
 /** The row with an aggregate: alone when nothing else is selected. */
 type Aggregates<A, V = unknown> = [Extract<A, Perhaps>] extends [never]
@@ -97,12 +96,35 @@ type Aggregates<A, V = unknown> = [Extract<A, Perhaps>] extends [never]
 	: { readonly [K in Extract<A, string>]: V } & {
 			readonly [K in PerhapsName<A>]?: V;
 		};
+type SureKeys<T> = keyof {
+	// biome-ignore lint/complexity/noBannedTypes: only an optional key accepts an empty object
+	[K in keyof T as {} extends Pick<T, K> ? never : K]: 1;
+};
+/** Adds outputs to a row. A name both may give has the value of either. */
+type Plus<R, A> = [keyof R & keyof A] extends [never]
+	? R & A
+	: Omit<R, keyof A> &
+			Omit<A, keyof R> & {
+				[K in keyof R & keyof A & (SureKeys<R> | SureKeys<A>)]:
+					| Required<R>[K]
+					| Required<A>[K];
+			} & {
+				[K in Exclude<keyof R & keyof A, SureKeys<R> | SureKeys<A>>]?:
+					| Required<R>[K]
+					| Required<A>[K];
+			};
 /** A key the row may lack: a name chosen among several, or one of a list of unknown length. */
 type Perhaps<K extends string = string> = { readonly perhaps: K };
 type PerhapsName<A> = A extends Perhaps<infer K> ? K : never;
 /** An alias as a key of the row: none when it is unknown, open like `p_${string}`, or empty. */
 type Key<A extends string> =
-	IsUnion<A> extends true ? Perhaps<KnownKey<A>> : KnownKey<A>;
+	IsUnion<A> extends true
+		? Perhaps<KnownKey<A>>
+		: [KnownKey<A>] extends [never]
+			? NoKey
+			: KnownKey<A>;
+/** An aggregate whose name is not known: it adds no key, but it is there. */
+type NoKey = Perhaps<never> & { readonly unnamed: true };
 type KnownKey<A extends string> = A extends ''
 	? never
 	: // biome-ignore lint/complexity/noBannedTypes: only an index signature accepts an empty object
@@ -127,15 +149,38 @@ type GroupedRow<TRow, G> = [G] extends [never]
 			? Pick<TRow, Extract<G, keyof TRow>>
 			: Pick<TRow, Extract<G, keyof TRow>> &
 					Partial<Pick<TRow, Extract<PerhapsName<G>, keyof TRow>>>;
-type GroupedKey<G> = G extends string
+/** A reference to a column of a joined table adds no key. */
+type GroupedKey<G, TTable extends string> = G extends string
 	? G
-	: G extends ColumnRef<string, infer C, unknown>
+	: G extends ColumnRef<TTable, infer C, unknown>
 		? C
 		: never;
 /** The keys of `groupBy(list)`: sure when an entry can be no other, `Perhaps` when chosen among several or in a list of unknown length. */
-type GroupKeys<L extends readonly unknown[]> = number extends L['length']
-	? Maybe<GroupedKey<L[number]>>
-	: { [I in keyof L]: OneKey<GroupedKey<L[I]>> }[number];
+type GroupKeys<L extends readonly unknown[], TTable extends string> =
+	IsUnion<L> extends true
+		? ChosenKeys<ListKeys<L, TTable>, L, TTable>
+		: ListKeys<L, TTable>;
+type ListKeys<
+	L extends readonly unknown[],
+	TTable extends string,
+> = number extends L['length']
+	? Maybe<GroupedKey<L[number], TTable>>
+	: { [I in keyof L]: OneKey<GroupedKey<L[I], TTable>> }[number];
+/** One list chosen among several: only a key that each of them has is sure. */
+type ChosenKeys<
+	K,
+	L extends readonly unknown[],
+	TTable extends string,
+> = K extends string
+	? [Lacks<L, K, TTable>] extends [never]
+		? K
+		: Maybe<K>
+	: K;
+type Lacks<L, K, TTable extends string> = L extends readonly unknown[]
+	? [K] extends [ListKeys<L, TTable>]
+		? never
+		: true
+	: never;
 type OneKey<K extends string> = IsUnion<K> extends true ? Maybe<K> : K;
 type Maybe<K extends string> = string extends K ? string : Perhaps<K>;
 /** Without `columns()`, the first aggregate replaces the row by the grouped columns; a later one adds to it. */
@@ -148,13 +193,16 @@ export type AggregateRow<
 	? TResult
 	: Any<TSource['projection']> extends true
 		? Partial<TResult> & Aggregates<A, V>
-		: TSource['projection'] extends 'some'
-			? TResult & Aggregates<A, V>
+		: TSource['projection'] extends 'some' | 'star'
+			? Plus<TResult, Aggregates<A, V>>
 			: [TSource['aggregates']] extends [never]
 				? TSource['projection'] extends 'all'
-					? GroupedRow<TSource['row'], TSource['grouped']> & Aggregates<A, V>
+					? Plus<
+							GroupedRow<TSource['row'], TSource['grouped']>,
+							Aggregates<A, V>
+						>
 					: Aggregates<A, V>
-				: TResult & Aggregates<A, V>;
+				: Plus<TResult, Aggregates<A, V>>;
 type GroupRow<TResult, TSource extends RowSource, G> = unknown extends TResult
 	? TResult
 	: Any<TSource['projection']> extends true
@@ -162,7 +210,7 @@ type GroupRow<TResult, TSource extends RowSource, G> = unknown extends TResult
 		: TSource['projection'] extends 'all'
 			? [TSource['aggregates']] extends [never]
 				? TResult
-				: TResult & GroupedRow<TSource['row'], G>
+				: Plus<TResult, GroupedRow<TSource['row'], G>>
 			: TResult;
 type Kept<TResult, A> = Pick<
 	TResult,
@@ -191,15 +239,26 @@ type CoalesceRow<
 	? TResult
 	: Any<TSource['projection']> extends true
 		? Partial<TResult> & C
-		: TSource['projection'] extends 'some'
-			? TResult & C
+		: TSource['projection'] extends 'some' | 'star'
+			? Plus<TResult, C>
 			: C;
 /** `never` when an output has no name known at compile time: then any is accepted. */
 type OutputOf<E> = E extends { readonly __alias: infer A }
 	? Extract<A, string>
 	: E extends string
 		? never
-		: string;
+		: E extends { readonly _alias: infer A extends string }
+			? A
+			: E extends ColumnRef<string, infer C, unknown>
+				? C
+				: string;
+/** The names the aggregates give, which `columns()` keeps. */
+type AggregateNames<A> =
+	Any<A> extends true
+		? string
+		: [Extract<A, { readonly unnamed: true }>] extends [never]
+			? Extract<A, string> | PerhapsName<A>
+			: string;
 type With<
 	TSource extends RowSource,
 	TOut extends string,
@@ -210,6 +269,7 @@ type With<
 	TGrouped = TSource['grouped'],
 	TAggregates = TSource['aggregates'],
 	TNames extends string = TSource['names'],
+	TOutputs extends string = TSource['outputs'] | TOut,
 > = RowSource<
 	TSource['table'],
 	TSource['row'],
@@ -218,23 +278,36 @@ type With<
 	TSource['db'],
 	TProjection,
 	TOuter,
-	TSource['outputs'] | TOut,
+	TOutputs,
 	TAliases,
 	TGrouped,
 	TAggregates
 >;
 /** What an expression may read without a qualifier: a column, or a whole row by the name of its range. */
-type Projected<
-	TSource extends RowSource,
-	TOut extends string = never,
-	TProjection extends Projection = 'some',
-> = With<
+type Projected<TSource extends RowSource, TOut extends string> = With<
 	TSource,
 	TOut,
 	TSource['ranges'],
 	TSource['outer'],
 	TSource['aliases'],
-	TProjection
+	TSource['projection'] extends 'star' ? 'star' : 'some'
+>;
+/** `columns()` replaces the names of the projection before it. */
+type Listed<
+	TSource extends RowSource,
+	TOut extends string,
+	TProjection extends Projection,
+> = With<
+	TSource,
+	never,
+	TSource['ranges'],
+	TSource['outer'],
+	TSource['aliases'],
+	TProjection,
+	TSource['grouped'],
+	TSource['aggregates'],
+	TSource['names'],
+	TOut | AggregateNames<TSource['aggregates']>
 >;
 type Aggregated<TSource extends RowSource, A extends string> = With<
 	TSource,
@@ -273,10 +346,49 @@ type NamesAfterJoin<
 > = unknown extends TSource['row']
 	? TSource['names'] | BareNames<JoinedRow<TSource, T>>
 	: TSource['names'];
+/** An alias in a variable says nothing of the names a clause may read. */
+type KnownAlias<A extends string> = string extends A ? never : A;
+type JoinCondition<
+	TSource extends RowSource,
+	T extends string,
+	A extends string,
+> = WhereIntent &
+	Reads<
+		TSource['names'] | TSource['aliases'] | KnownAlias<A>,
+		TSource['ranges'] & RangeMap<A, JoinedRow<TSource, T>>,
+		AllNames<TSource['db']>
+	>;
 type JoinedRow<
 	TSource extends RowSource,
 	T extends string,
 > = T extends keyof TSource['db'] ? TSource['db'][T] : unknown;
+
+/** Without the names of the table, the row says which fields there are. */
+type CoalesceField<TSource extends RowSource> = string extends TSource['names']
+	? unknown extends TSource['row']
+		? string
+		: keyof TSource['row'] & string
+	: TSource['names'];
+/** What an ORDER BY expression reads. */
+type OrderReads<TSource extends RowSource> = Reads<
+	TSource['names'] | TSource['outputs'] | TSource['aliases'],
+	TSource['ranges'],
+	AllNames<TSource['db']>
+>;
+/** A name to sort by. An output of unknown name leaves open the plain names only. */
+type OrderName<TSource extends RowSource, F extends string> =
+	| TSource['names']
+	| (string extends TSource['outputs']
+			? F extends `${string}.${string}`
+				? never
+				: F
+			: TSource['outputs'])
+	| QualifiedArg<F, TSource['ranges']>;
+
+/** The names to sort by that the type can list. */
+type PlainOrder<TSource extends RowSource> =
+	| TSource['names']
+	| (string extends TSource['outputs'] ? never : TSource['outputs']);
 
 type CheckedEntry<TSource extends RowSource> = string extends TSource['names']
 	? ProjectionEntry<TSource['row']>
@@ -319,7 +431,7 @@ export interface QueryBuilder<
 	TResult = unknown,
 	TInput = TResult,
 	TSource extends RowSource = RowSource<string, TResult>,
-> extends OuterNames<TSource['outer']> {
+> extends BodyReads<TSource['outer']> {
 	/**
 	 * Include a related entity in the query results.
 	 *
@@ -388,10 +500,10 @@ export interface QueryBuilder<
 	): QueryBuilder<
 		ColumnsRow<TResult, TSource, T>,
 		TInput,
-		Projected<
+		Listed<
 			TSource,
 			OutputOf<T[number]>,
-			T extends readonly [] ? 'none' : 'some'
+			T extends readonly [] ? 'none' : '*' extends T[number] ? 'star' : 'some'
 		>
 	>;
 
@@ -455,7 +567,7 @@ export interface QueryBuilder<
 	 * ```
 	 */
 	coalesce<
-		const TFields extends readonly (keyof TSource['row'] & string)[],
+		const TFields extends readonly CoalesceField<TSource>[],
 		Alias extends string,
 	>(
 		fields: TFields,
@@ -638,9 +750,9 @@ export interface QueryBuilder<
 	>(
 		fields: L,
 	): QueryBuilder<
-		GroupRow<TResult, TSource, GroupKeys<L>>,
+		GroupRow<TResult, TSource, GroupKeys<L, TSource['table']>>,
 		TInput,
-		Grouped<TSource, GroupKeys<L>>
+		Grouped<TSource, GroupKeys<L, TSource['table']>>
 	>;
 
 	/**
@@ -669,14 +781,13 @@ export interface QueryBuilder<
 	 *   .execute();
 	 * ```
 	 */
-	having(
-		condition: CheckedCondition<
-			TSource['names'] | TSource['outputs'] | TSource['aliases'],
-			TSource['ranges'],
-			AllNames<TSource['db']>
-		> &
-			NoPredicateRef,
-	): QueryBuilder<TResult, TInput, TSource>;
+	having<O = never>(
+		condition: NoInfer<WhereIntent & OrderReads<TSource>> & OuterNames<O>,
+	): QueryBuilder<
+		TResult,
+		TInput,
+		With<TSource, never, TSource['ranges'], TSource['outer'] | O>
+	>;
 
 	/**
 	 * Apply SELECT DISTINCT to deduplicate result rows.
@@ -717,7 +828,7 @@ export interface QueryBuilder<
 	 */
 	distinctOn<const F extends string>(
 		...columns: (
-			| NameArg<F, TSource['names'] | TSource['outputs'], TSource['ranges']>
+			| NameArg<F, TSource['names'], TSource['ranges']>
 			| ColumnRef<string, string, unknown>
 		)[]
 	): QueryBuilder<TResult, TInput, TSource>;
@@ -811,7 +922,7 @@ export interface QueryBuilder<
 	 * ```
 	 */
 	orderBy(
-		field: TSource['names'] | TSource['outputs'],
+		field: PlainOrder<TSource>,
 		direction?: SortDirection,
 		options?: { nulls?: import('./types.js').NullsPosition },
 	): QueryBuilder<TResult, TInput, TSource>;
@@ -824,24 +935,17 @@ export interface QueryBuilder<
 				| TSource['names']
 				| TSource['outputs']
 				| `${string}.${string}`
-				| Exclude<OrderByLeaf, string>;
+				| Exclude<OrderByLeaf, string | ExpressionRef | ExpressionSpec>
+				| ((ExpressionRef | ExpressionSpec) & OrderReads<TSource>);
 		})[],
 	): QueryBuilder<TResult, TInput, TSource>;
 	orderBy(
-		expr: ExpressionRef &
-			Reads<
-				TSource['names'] | TSource['outputs'] | TSource['aliases'],
-				TSource['ranges']
-			>,
+		expr: ExpressionRef & OrderReads<TSource>,
 		direction?: SortDirection,
 		options?: { nulls?: import('./types.js').NullsPosition },
 	): QueryBuilder<TResult, TInput, TSource>;
 	orderBy(
-		expr: ExpressionSpec &
-			Reads<
-				TSource['names'] | TSource['outputs'] | TSource['aliases'],
-				TSource['ranges']
-			>,
+		expr: ExpressionSpec & OrderReads<TSource>,
 		direction?: SortDirection,
 		options?: { nulls?: import('./types.js').NullsPosition },
 	): QueryBuilder<TResult, TInput, TSource>;
@@ -852,21 +956,12 @@ export interface QueryBuilder<
 	orderBy(
 		leaf:
 			| Exclude<OrderByLeaf, string | ExpressionRef | ExpressionSpec>
-			| (ExpressionSpec &
-					Reads<
-						TSource['names'] | TSource['outputs'] | TSource['aliases'],
-						TSource['ranges']
-					>),
+			| (ExpressionSpec & OrderReads<TSource>),
 		direction?: SortDirection,
 		options?: { nulls?: import('./types.js').NullsPosition },
 	): QueryBuilder<TResult, TInput, TSource>;
-	orderBy<const F extends `${string}.${string}`>(
-		field: NameArg<F, TSource['names'] | TSource['outputs'], TSource['ranges']>,
-		direction?: SortDirection,
-		options?: { nulls?: import('./types.js').NullsPosition },
-	): QueryBuilder<TResult, TInput, TSource>;
-	orderBy(
-		field: TSource['names'] | TSource['outputs'],
+	orderBy<const F extends string>(
+		field: OrderName<TSource, F>,
 		direction?: SortDirection,
 		options?: { nulls?: import('./types.js').NullsPosition },
 	): QueryBuilder<TResult, TInput, TSource>;
@@ -1019,12 +1114,7 @@ export interface QueryBuilder<
 		opts: {
 			type?: 'inner' | 'left';
 			as?: A;
-			on: CheckedCondition<
-				TSource['names'] | TSource['aliases'] | NoInfer<A>,
-				TSource['ranges'] & RangeMap<NoInfer<A>, JoinedRow<TSource, T>>,
-				AllNames<TSource['db']>
-			> &
-				NoPredicateRef;
+			on: JoinCondition<TSource, T, NoInfer<A>>;
 		},
 	): QueryBuilder<
 		TResult,
@@ -1034,13 +1124,22 @@ export interface QueryBuilder<
 			never,
 			TSource['ranges'] & RangeMap<A, JoinedRow<TSource, T>>,
 			TSource['outer'],
-			TSource['aliases'] | A,
+			TSource['aliases'] | KnownAlias<A>,
 			TSource['projection'],
 			TSource['grouped'],
 			TSource['aggregates'],
 			NamesAfterJoin<TSource, T>
 		>
 	>;
+	/** Options that choose between the two modes. The type keeps what both of them give. */
+	join<const T extends string, const A extends string = T>(
+		relationOrTable: T,
+		opts: {
+			type?: 'inner' | 'left';
+			as?: A;
+			on?: JoinCondition<TSource, T, NoInfer<A>>;
+		},
+	): QueryBuilder<TResult, TInput, TSource>;
 
 	/**
 	 * Set a relation hint for this query: an include written with this name and

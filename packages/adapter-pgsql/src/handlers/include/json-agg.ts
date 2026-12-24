@@ -19,8 +19,8 @@ import {
 } from '../../ast-helpers.js';
 import {
 	assertDeclaredTableNameable,
-	queryScope,
-	relationBinding,
+	rangeBinding,
+	withRanges,
 } from '../../binding-registry.js';
 import {
 	jsonAggContainerShape,
@@ -28,9 +28,8 @@ import {
 } from '../../json-agg-read-handling.js';
 import {
 	assertProjectedJsonContainerCanBeAggregated,
-	bindAliasAuthority,
+	contextScope,
 	emittedColumnReference,
-	queryScopeForBindingProjections,
 	requireEmittedRelationTargetColumn,
 	requireRelationTargetColumn,
 	requireRelationTargetColumns,
@@ -273,37 +272,15 @@ function compileJsonAggRecursive(
 		'column reference',
 		relation,
 	);
+	const parentScope = contextScope(ctx);
 	const innerCtx: CompilerContext = {
 		...ctx,
 		rootTable: targetTable,
 		currentAlias: innerAlias,
 		outerAlias: parentAlias,
-		aliasColumnAuthorities: bindAliasAuthority(
-			ctx.aliasColumnAuthorities,
-			queryLocal(innerAlias),
-			resolveRelationTarget(queryLocal(targetTable), ctx),
-		),
-		scope: queryScope(
-			[
-				...((
-					ctx.scope ??
-					queryScopeForBindingProjections(
-						ctx.bindingNames,
-						ctx.relationTargetProjections,
-					)
-				)?.bindings.values() ?? []),
-				relationBinding({
-					qualifier: queryLocal(innerAlias),
-					kind: 'declared-table',
-					logicalTable: targetTable,
-				}),
-			],
-			ctx.scope ??
-				queryScopeForBindingProjections(
-					ctx.bindingNames,
-					ctx.relationTargetProjections,
-				),
-		),
+		scope: withRanges(parentScope, [
+			rangeBinding(queryLocal(innerAlias), targetTable, parentScope),
+		]),
 	};
 	let whereExpr: Node = buildKeyCorrelation(
 		innerAlias,

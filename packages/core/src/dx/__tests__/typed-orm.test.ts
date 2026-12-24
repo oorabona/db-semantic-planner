@@ -17,6 +17,7 @@ import type {
 	WhereIntent,
 } from '../../intent-ast.js';
 import { normalizeSQL } from '../../sql-utils.js';
+import { avg, count, max, min, sum } from '../aggregates.js';
 import { caseWhen } from '../case-when-builder.js';
 import {
 	aggOrderBy,
@@ -33,6 +34,7 @@ import {
 	star,
 	unary,
 } from '../expressions.js';
+import type { SubqueryArgument } from '../filters.js';
 import {
 	and,
 	any,
@@ -1365,6 +1367,107 @@ describe('row type of columns()', () => {
 		expectTypeOf<Row<typeof reused>>().toEqualTypeOf<{ note: number }>();
 	});
 
+	it('types count() as bigint and the other aggregates unknown without js (#1920)', () => {
+		const query = orders
+			.columns([
+				'note',
+				count().as('n'),
+				count('note').filter(eq('id', 1)).as('notes'),
+				count(distinct('total')).as('totals').filter(eq('id', 1)),
+				count().as('asNumber', { js: 'number' }),
+				sum('total').as('s'),
+				sum(ordersTable.total).as('sNumber', { js: 'number' }),
+				avg(distinct('total')).as('a', { js: 'string' }),
+				min('total').as('lo'),
+				max(ordersTable.total).as('hi', { js: 'bigint' }),
+				count(),
+			])
+			.groupBy(['note']);
+		expect(query.dump().sql).toBe(
+			'SELECT orders.note, count(*) AS n, count(orders.note) FILTER (WHERE orders.id = $1) AS notes, count(DISTINCT orders.total) FILTER (WHERE orders.id = $2) AS totals, count(*) AS "asNumber", sum(orders.total) AS s, sum(orders.total) AS "sNumber", avg(DISTINCT orders.total) AS a, min(orders.total) AS lo, max(orders.total) AS hi, count(*) FROM orders GROUP BY orders.note',
+		);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			note: string | null;
+			n: bigint;
+			notes: bigint;
+			totals: bigint;
+			asNumber: number;
+			s: unknown;
+			sNumber: number | null;
+			a: string | null;
+			lo: unknown;
+			hi: bigint | null;
+		}>();
+		expect(() =>
+			// @ts-expect-error count(*) is written count()
+			count(star()),
+		).toThrow('Invalid count: count(*) is written count()');
+		expect(() =>
+			// @ts-expect-error min() and max() take no distinct()
+			min(distinct('total')),
+		).toThrow();
+	});
+
+	it('types the helpers with each js value not covered above, in both chaining orders (#1920)', () => {
+		const query = orders.columns([
+			count().as('c'),
+			count().as('cBigint', { js: 'bigint' }),
+			count().as('cString', { js: 'string' }),
+			sum('total').as('sBigint', { js: 'bigint' }),
+			sum('total').as('sString', { js: 'string' }),
+			avg('total').as('a'),
+			avg('total').as('aBigint', { js: 'bigint' }),
+			avg('total').as('aNumber', { js: 'number' }),
+			min('total').as('loBigint', { js: 'bigint' }),
+			min('total').as('loNumber', { js: 'number' }),
+			min('total').as('loString', { js: 'string' }),
+			max('total').as('hi'),
+			max('total').as('hiNumber', { js: 'number' }),
+			max('total').as('hiString', { js: 'string' }),
+			sum('total').filter(eq('id', 1)).as('filteredFirst', { js: 'number' }),
+			sum('total').as('namedFirst', { js: 'number' }).filter(eq('id', 1)),
+		]);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			c: bigint;
+			cBigint: bigint;
+			cString: string;
+			sBigint: bigint | null;
+			sString: string | null;
+			a: unknown;
+			aBigint: bigint | null;
+			aNumber: number | null;
+			loBigint: bigint | null;
+			loNumber: number | null;
+			loString: string | null;
+			hi: unknown;
+			hiNumber: number | null;
+			hiString: string | null;
+			filteredFirst: number | null;
+			namedFirst: number | null;
+		}>();
+		// @ts-expect-error max() takes no distinct()
+		expect(() => max(distinct('total'))).toThrow(
+			'Invalid max: a plain object is not a column; use a column name or a ColumnRef',
+		);
+	});
+
+	it('types a js option that may be absent as either read (#1920)', () => {
+		const optional: { readonly js?: 'number' } = {};
+		const flag = Math.random() > 2;
+		const query = orders.columns([
+			count().as('optional', optional),
+			count().as('conditional', flag ? { js: 'number' } : undefined),
+			count().as('empty', {}),
+			sum('id').as('emptySum', {}),
+		]);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			optional: bigint | number;
+			conditional: bigint | number;
+			empty: bigint;
+			emptySum: unknown;
+		}>();
+	});
+
 	it('leaves a query without a row type unknown', () => {
 		const untyped = null as unknown as QueryBuilder<unknown>;
 		const project = () => untyped.columns(['id', total.as('sum')]);
@@ -1831,20 +1934,17 @@ describe('column names of a typed query (#1729)', () => {
 			as: 'e',
 			on: eq('e.departmentId', expressionRef('departments.id')),
 		});
-		const nested = <const N extends string>(ref: N) =>
+		const nested = (body: SubqueryArgument) =>
 			e.where(
 				existsSubquery(
-					db
-						.select('employees')
-						.where(
-							existsSubquery(
-								db.select('badges').where(eq('employeeId', outerRef(ref))),
-							),
-						),
+					db.select('employees').where(existsSubquery(body) as WhereIntent),
 				),
 			);
-		expect(nested('e.id').dump().sql).toContain('= e.id');
-		expect(() => nested('e.nope').dump()).toThrow(
+		const badges = db.select('badges');
+		const good = badges.where(eq('employeeId', outerRef('e.id')));
+		expect(nested(good).dump().sql).toContain('= e.id');
+		const wrong = badges.where(eq('employeeId', outerRef('e.nope')));
+		expect(() => nested(wrong).dump()).toThrow(
 			"Table 'employees' has no column 'nope'.",
 		);
 	});
@@ -1872,7 +1972,12 @@ describe('column names of a typed query (#1729)', () => {
 			chain
 				.withCte('over')
 				.as((c) => c.select('paid'))
-				.query((c) => c.select('over').where(eq('anything', 1)));
+				.query((c) => {
+					const over = c.select('over').where(eq('id', 1));
+					// @ts-expect-error the first CTE does not return it
+					over.where(eq('salary', 1));
+					return over;
+				});
 		});
 	});
 
@@ -2256,6 +2361,191 @@ describe('column names of a typed query (#1729)', () => {
 		expectTypeOf<keyof M['coalesced']>().toEqualTypeOf<'a' | 'b'>();
 		expectTypeOf<keyof M['replaced']>().toEqualTypeOf<'id'>();
 		expect(() => make().dotted.dump()).toThrow();
+	});
+
+	it('takes an output of the last projection only, and none in distinctOn', () => {
+		compiled(() => {
+			const n = q.columns([col('id', 'n')]);
+			n.orderBy('n');
+			// @ts-expect-error the second list has no output n
+			n.columns(['id']).orderBy('n');
+			// @ts-expect-error the second list has no output n
+			n.columns(['id']).having(eq('n', 1));
+			q.sum('id', 'n').columns(['id']).orderBy('n').having(gt('n', 1));
+			// @ts-expect-error DISTINCT ON reads the table
+			q.sum('id', 'n').distinctOn('n');
+			const byRef = q.columns([db.tables.employees.id]);
+			byRef.orderBy('id');
+			// @ts-expect-error the output of a column reference is its column
+			byRef.orderBy('zz');
+			// The name of this output is not known, so a plain name may be it.
+			q.count({ as: name }).orderBy('zz');
+			// @ts-expect-error a qualified name is still a column of d
+			d.count({ as: name }).orderBy('d.zz');
+			const dynamic = q.join('badges', { as: name, on: eq('id', 1) });
+			dynamic.where(eq('id', 1));
+			// @ts-expect-error the alias opens no plain name
+			dynamic.where(eq('zz', 1));
+		});
+	});
+
+	it('takes a choice between two names, two lists or two kinds of join', () => {
+		const list = null as unknown as readonly ['id'] | readonly ['id', 'name'];
+		const choice = cond ? 'id' : 'd.title';
+		const make = () => ({
+			lists: q.groupBy(list).count(),
+			joined: d.groupBy([db.tables.departments.id]).count(),
+			own: d.groupBy([db.tables.employees.id]).count(),
+			unnamed: q.count({ as: name }).groupBy(['id']),
+			patterned: q.sum('id', null as unknown as `p_${string}`).groupBy(['id']),
+			collided: q.groupBy(['id']).count({ as: cond ? 'id' : 'n' }),
+			twice: q.count({ as: cond ? 'n' : 'm' }).avg('id', 'n'),
+		});
+		type M = {
+			[K in keyof ReturnType<typeof make>]: RowOf<ReturnType<typeof make>[K]>;
+		};
+		expectTypeOf<M['lists']>().toEqualTypeOf<{
+			readonly id: number;
+			readonly name?: string;
+			readonly count: bigint;
+		}>();
+		expectTypeOf<M['joined']>().toEqualTypeOf<{ readonly count: bigint }>();
+		expectTypeOf<M['own']>().toEqualTypeOf<{
+			readonly id: number;
+			readonly count: bigint;
+		}>();
+		expectTypeOf<M['unnamed']>().toEqualTypeOf<{ readonly id: number }>();
+		expectTypeOf<M['patterned']>().toEqualTypeOf<{ readonly id: number }>();
+		expectTypeOf<M['collided']['id']>().toEqualTypeOf<number | bigint>();
+		expectTypeOf<M['twice']['n']>().toEqualTypeOf<unknown>();
+		compiled(() => {
+			d.orderBy(choice);
+			// @ts-expect-error one of the two is not a column
+			d.orderBy(cond ? 'id' : 'd.zz');
+			const either = db
+				.select('departments')
+				.join(
+					'employees',
+					cond ? { as: 'e' } : { as: 'e', on: eq('e.departmentId', 1) },
+				);
+			either.where(eq('title', 'a'));
+		});
+	});
+
+	it('checks the bodies a comparison, a list and doUpdate hold', () => {
+		const wrong = subquery('departments').select('zz');
+		const up = db
+			.upsertInto(db.tables.departments)
+			.values({ id: 1, title: 'a' })
+			.onConflict(['id']);
+		compiled(() => {
+			const body = subquery('departments').select('id');
+			q.where(eq('id', body.where(eq('id', outerRef('salary')))));
+			// @ts-expect-error not a column of employees
+			q.where(eq('id', body.where(eq('id', outerRef('zz')))));
+			const built = db.select('departments').columns(['id']);
+			// @ts-expect-error not a column of employees
+			q.where(eq('id', built.where(eq('id', outerRef('employees.zz')))));
+			// @ts-expect-error not a column of employees
+			q.having(eq('id', body.where(eq('id', outerRef('zz')))));
+			// @ts-expect-error not a column of employees
+			q.where(expressionRef('id').eq(body.where(eq('id', outerRef('zz')))));
+			const deep = (ref: 'id' | 'title') =>
+				existsSubquery(
+					subquery('departments').where(
+						existsSubquery(subquery('badges').where(eq('id', outerRef(ref)))),
+					),
+				);
+			q.where(deep('id'));
+			const wrongDeep = subquery('departments').where(
+				existsSubquery(subquery('badges').where(eq('id', outerRef('salary')))),
+			);
+			// @ts-expect-error salary is of employees, two queries up, not of departments
+			q.where(existsSubquery(wrongDeep));
+			// @ts-expect-error a string variable in a body
+			q.where(eq('id', body.where(eq(name, 1))));
+			// @ts-expect-error a string variable in outerRef()
+			q.where(eq('id', body.where(eq('id', outerRef(name)))));
+			q.where(eq('id', subquery('departments').select('zz').select('id')));
+			// @ts-expect-error the aggregate keeps the name it was given
+			q.where(eq('id', subquery('departments').select('zz').count()));
+			d.orderBy([{ column: expressionRef('d.title') }]);
+			// @ts-expect-error departments has no such column
+			d.orderBy([{ column: expressionRef('d.zz') }]);
+			// @ts-expect-error not a column of the body
+			q.orderBy(fn('abs', wrong));
+			up.doUpdate({ title: 'b' }, eq('title', 'a'));
+			// @ts-expect-error not a column of the target
+			up.doUpdate({ title: 'b' }, eq('zz', 'a'));
+			// @ts-expect-error not a column of the body
+			up.doUpdate({ title: 'b' }, eq('id', wrong));
+			db.withCte('v')
+				.as(q)
+				.query((c) => {
+					const inCte = c
+						.upsert('departments')
+						.values({ id: 1, title: 'a' })
+						.onConflict(['id']);
+					inCte.doUpdate({ title: 'b' }, eq('title', 'a'));
+					// @ts-expect-error not a column of the target
+					inCte.doUpdate({ title: 'b' }, eq('zz', 'a'));
+					return c.select('v');
+				});
+		});
+	});
+
+	it('leaves the names of an open CTE to PostgreSQL', () => {
+		const other = db.select<'employees', { id: number }>('employees');
+		compiled(() => {
+			db.withCte('b')
+				.as(q.columns(['*', col('id', 'n')]))
+				.query((c) => c.select('b').where(eq('b.other', 1)));
+			db.withCte('b')
+				.as(other)
+				.query((c) => {
+					const b = c.select('b').where(eq('b.salary', '1'));
+					// @ts-expect-error the schema has no such column
+					b.where(eq('b.zz', 1));
+					return b;
+				});
+			db.withCte('b')
+				.as(q.columns(['id', col('id', 'n')]))
+				.query((c) => {
+					const b = c.select('b').where(eq('b.n', 1));
+					// @ts-expect-error a closed list without it
+					b.where(eq('b.salary', 1));
+					return b;
+				});
+			other.coalesce(['nickname', 'name'], 'x');
+			// @ts-expect-error not a column of the schema
+			other.coalesce(['zz'], 'x');
+		});
+	});
+
+	it('checks the names an aggregate helper holds', () => {
+		compiled(() => {
+			q.columns([count('id').as('n'), sum('salary').as('s')]);
+			q.columns([count().as('n')]).having(gt(count(), 1));
+			q.orderBy(max('id')).having(gt(max('employees.id'), 1));
+			d.columns([avg('d.id').as('a'), sum(distinct('id')).as('m')]);
+			q.columns([count('id').filter(eq('name', 'a')).as('n')]);
+			// @ts-expect-error not a column
+			q.columns([count('zz').as('n')]);
+			// @ts-expect-error not a column
+			q.columns([sum('zz').as('n')]);
+			// @ts-expect-error departments has no such column
+			d.columns([avg('d.zz').as('n')]);
+			// @ts-expect-error not a column
+			q.columns([sum(distinct('zz')).as('n')]);
+			// @ts-expect-error not a column
+			q.columns([count('id').filter(eq('zz', 'a')).as('n')]);
+			// @ts-expect-error not a column
+			q.orderBy(max('zz'));
+			// @ts-expect-error not a column
+			q.having(gt(max('zz'), 1));
+			// @ts-expect-error not a column
+			q.columns([cast(sum('zz'), 'int4').as('n')]);
+		});
 	});
 
 	it('takes column references beside names', () => {

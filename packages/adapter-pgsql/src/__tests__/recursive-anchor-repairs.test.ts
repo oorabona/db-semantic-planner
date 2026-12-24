@@ -9,6 +9,7 @@ import {
 	existsSubquery,
 	exprRef,
 	fn,
+	gt,
 	inArray,
 	inSubquery,
 	isNull,
@@ -67,6 +68,19 @@ const db = schema({
 		from_id: { type: 'integer' },
 		to_id: { type: 'integer' },
 	},
+} as const);
+const profiles = schema({
+	userProfiles: {
+		id: { type: 'integer', primaryKey: true },
+		rootValue: { type: 'integer' },
+		score: { type: 'integer' },
+	},
+	edges: {
+		id: { type: 'integer', primaryKey: true },
+		from_id: { type: 'integer' },
+		to_id: { type: 'integer' },
+	},
+	tags: { id: { type: 'integer', primaryKey: true } },
 } as const);
 const adapter = createPgCompileOnlyAdapter({ model: db.model });
 const orm = createOrm({ schema: db, adapter });
@@ -265,6 +279,46 @@ describe('#891 recursive anchor review repairs', () => {
 			expect(result.parameters).toEqual(params);
 		});
 	}
+	it.each([
+		['an edge table', false],
+		['adjacency', true],
+	])(
+		'reads the walked row in a scalar body of the start filter, through %s',
+		(_name, adjacency) => {
+			const snake = createPgCompileOnlyAdapter({
+				model: profiles.model,
+				dbCasing: 'snake_case',
+			});
+			const base = intent(
+				gt(
+					subquery('tags')
+						.select(exprRef('userProfiles.rootValue'))
+						.asExpr('v'),
+					0,
+				),
+				adjacency,
+			);
+			const result = snake.compileRecursive(
+				planRecursive(
+					{
+						...base,
+						start: { ...base.start, from: 'userProfiles' },
+						traversal: { ...base.traversal, nodeTable: 'userProfiles' },
+					} as RecursiveIntent,
+					profiles.model,
+				),
+				profiles.model,
+			);
+			const step = adjacency
+				? 'JOIN user_profiles AS __n ON __n.score = tree.id'
+				: 'JOIN edges AS __e ON __e.from_id = tree.id JOIN user_profiles AS __n ON __n.id = __e.to_id';
+			expect(result.sql).toBe(
+				`WITH RECURSIVE tree AS (SELECT __n.id AS id, 1 AS __depth, ARRAY[__n.id] AS __visited FROM user_profiles AS __n WHERE (SELECT __n.root_value FROM tags) > $1 UNION ALL SELECT __n.id AS id, tree.__depth + 1 AS __depth, tree.__visited || __n.id AS __visited FROM tree ${step} WHERE tree.__depth < 2 AND __n.id <> ALL (tree.__visited)) SELECT tree.id AS id FROM tree`,
+			);
+			expect(result.parameters).toEqual([0]);
+		},
+	);
+
 	it('EDGE2 planning refuses mismatched start table', () => {
 		const query = intent(eq('score', 7));
 		expect(() =>

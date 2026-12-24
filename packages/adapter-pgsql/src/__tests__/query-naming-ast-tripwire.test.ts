@@ -647,7 +647,7 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 
 		it('keeps the sentence of an unknown qualifier in an aggregate', () => {
 			expect(message(() => joined().sum('x.total').dump())).toBe(
-				"Declared column 'x.total' is absent from the physical model.",
+				"Qualifier 'x' is not visible in this query. The query reads 'c', 'orders'.",
 			);
 		});
 

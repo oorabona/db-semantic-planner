@@ -9,18 +9,13 @@ import type { FkColumnDerivation } from './assert-field.js';
 import type { QueryScope, RelationBinding } from './binding-registry.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import type { CompilerContext, CompilerState } from './handlers/types.js';
-import type {
-	AliasColumnAuthority,
-	RelationTargetProjectionRegistry,
-} from './relation-target-projection.js';
+import type { RelationTargetProjectionRegistry } from './relation-target-projection.js';
 export type WhereCompilerCtx = {
 	/** The condition is a root WHERE, subquery WHERE, HAVING or CASE WHEN of the current query. */
 	readonly directRootWhere?: boolean;
 	readonly position?: ConditionPosition;
 	/** Current root table name (or alias) */
 	readonly rootTable: string;
-	/** Alias map: alias → real table name */
-	readonly aliases: Map<string, string>;
 	/** Shared mutable parameter state (parameters array + current index) */
 	readonly paramState: CompilerState;
 	/** Schema model for FK resolution and type-aware casting */
@@ -30,7 +25,6 @@ export type WhereCompilerCtx = {
 	/** Schema name for table qualification */
 	readonly schemaName?: string;
 	readonly relationTargetProjections?: RelationTargetProjectionRegistry;
-	readonly aliasColumnAuthorities?: AliasColumnAuthority;
 	/** Addressed authority for all declared relation and column references. */
 	readonly declaredNames?: DeclaredNameResolver;
 	readonly dbCasing?: DbCasing;
@@ -42,14 +36,13 @@ export type WhereCompilerCtx = {
 	>;
 	readonly compileExpressionSubquery?: CompilerContext['compileSubquery'];
 	readonly compileNestedSelect?: CompilerContext['compileNestedSelect'];
-	readonly enclosingQualifiers?: CompilerContext['enclosingQualifiers'];
-	readonly rootRangeAlias?: CompilerContext['rootRangeAlias'];
+	readonly enclosingBindings?: CompilerContext['enclosingBindings'];
 	/** Lexically visible relation bindings. */
 	readonly scope?: QueryScope;
 	/** Enclosing query ranges, nearest query first; excludes the current query. */
-	readonly enclosingRanges?: readonly (readonly RelationBinding[])[];
-	/** Ranges emitted by the current query, separate from available CTE bindings. */
-	readonly queryRanges?: readonly RelationBinding[];
+	readonly enclosingRanges?: CompilerContext['enclosingRanges'];
+	/** The ranges of the current statement. */
+	readonly statementRanges?: CompilerContext['statementRanges'];
 	/** Binding that owns unqualified columns in this WHERE expression. */
 	readonly currentBinding?: RelationBinding;
 	/**
@@ -80,15 +73,14 @@ export type ConditionPosition =
 	| 'subquery'
 	| 'case-when';
 /** Authorities for compiling a condition core resolved: the source range, its
- * emitted alias, the visible aliases and the position. Correlation bindings,
+ * emitted alias and the position. Correlation bindings,
  * declared names, model and shared parameter state retain their existing types.
  */
 export type ConditionCompilerCtx = Omit<
 	WhereCompilerCtx,
-	'rootTable' | 'currentAlias' | 'aliases'
+	'rootTable' | 'currentAlias'
 > & {
 	readonly logicalSourceTable: string;
 	readonly emittedAlias: string;
-	readonly visibleAliases: Map<string, string>;
 	readonly position: ConditionPosition;
 };

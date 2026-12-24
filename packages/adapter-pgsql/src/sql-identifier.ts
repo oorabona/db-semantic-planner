@@ -1,5 +1,8 @@
 import type { DbCasing } from '@dbsp/types';
-import { unknownColumnMessage } from '@dbsp/types/internal';
+import {
+	escapeDiagnosticText,
+	unknownColumnMessage,
+} from '@dbsp/types/internal';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 
 const sqlIdentifierBrand: unique symbol = Symbol('SqlIdentifier');
@@ -33,6 +36,9 @@ export function declaredTable(
 	return required(resolver.table(logicalTable), `table '${logicalTable}'`);
 }
 
+/** The range a reference names does not return the column it names. */
+export class MissingColumnError extends Error {}
+
 /** Resolve a declared logical column address through the physical inventory. */
 export function declaredColumn(
 	resolver: DeclaredNameResolver,
@@ -42,13 +48,16 @@ export function declaredColumn(
 	const physical = resolver.column(logicalTable, logicalColumn);
 	// An unknown table is an unknown qualifier: calling it a table would mislead.
 	if (physical === undefined && resolver.table(logicalTable) !== undefined)
-		throw new Error(
+		throw new MissingColumnError(
 			unknownColumnMessage(
 				{ kind: 'table', name: logicalTable },
 				logicalColumn,
 			),
 		);
-	return required(physical, `column '${logicalTable}.${logicalColumn}'`);
+	return required(
+		physical,
+		`column '${escapeDiagnosticText(logicalTable)}.${escapeDiagnosticText(logicalColumn)}'`,
+	);
 }
 
 /** Resolve a declared logical constraint address through the physical inventory. */
