@@ -55,7 +55,6 @@ export class CsvParseError extends Error {
 // ============================================================================
 
 const CANDIDATE_SEPARATORS = [',', ';', '\t', '|'] as const;
-const CANDIDATE_QUOTES = ['"', "'"] as const;
 
 /**
  * Detect CSV format from the first N lines of a file.
@@ -100,22 +99,16 @@ export function sniffCsvFormat(
 }
 
 /**
- * Detect the most likely quote character from sample lines.
+ * Detect the quote character: a single quote only when it surrounds a cell,
+ * because a text can hold an apostrophe, and no cell starts with a double one.
  */
 function detectQuoteChar(lines: readonly string[]): string {
-	const joined = lines.join('');
-	let bestQuote = '"';
-	let bestCount = 0;
-
-	for (const q of CANDIDATE_QUOTES) {
-		const count = joined.split(q).length - 1;
-		if (count > bestCount) {
-			bestCount = count;
-			bestQuote = q;
-		}
-	}
-
-	return bestQuote;
+	const sample = lines.join('\n');
+	const doubleQuoted = /(?:^|[,;\t|\n])"/.test(sample);
+	const singleQuoted = /(?:^|[,;\t|\n])'(?:[^']|'')*'(?:[,;\t|\n]|$)/.test(
+		sample,
+	);
+	return singleQuoted && !doubleQuoted ? "'" : '"';
 }
 
 /**
@@ -622,9 +615,15 @@ export function formatCsv(
 	return [header, ...dataLines].join('\n');
 }
 
-/** Like `COPY`, write an empty text as `""` and `NULL` as an empty cell. */
+/**
+ * Like `COPY`, write an empty text as `""` and `NULL` as an empty cell.
+ * Quote also what the reader takes for a blank line or for a quote character.
+ */
 function formatCsvCell(value: unknown): string {
-	return value === '' ? '""' : escapeCsvField(formatFieldValue(value));
+	const cell = formatFieldValue(value);
+	return typeof value === 'string' && /^(?:\s*$|')/.test(value)
+		? `"${cell.replace(/"/g, '""')}"`
+		: escapeCsvField(cell);
 }
 
 /**

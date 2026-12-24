@@ -133,23 +133,19 @@ function toCell(value: unknown): unknown {
 function flattenRows(
 	rows: Record<string, unknown>[],
 ): Record<string, unknown>[] {
-	const owners = new Map<string, string>();
-	for (const row of rows) {
-		for (const column of Object.keys(row)) owners.set(column, column);
-	}
+	const owners = new Map<string, Set<string>>();
 	const whole = new Set<string>();
 	for (const row of rows) {
 		for (const [column, value] of Object.entries(row)) {
 			const names = flattenValue(column, value).map(([name]) => name);
-			if (
-				new Set(names).size < names.length ||
-				names.some((name) => (owners.get(name) ?? column) !== column)
-			) {
-				whole.add(column);
-				continue;
+			if (new Set(names).size < names.length) whole.add(column);
+			for (const name of [column, ...names]) {
+				owners.set(name, (owners.get(name) ?? new Set()).add(column));
 			}
-			for (const name of names) owners.set(name, column);
 		}
+	}
+	for (const columns of owners.values()) {
+		if (columns.size > 1) for (const column of columns) whole.add(column);
 	}
 	return rows.map((row) =>
 		Object.fromEntries(

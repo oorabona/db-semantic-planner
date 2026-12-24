@@ -74,6 +74,35 @@ describe('RFC 4180 multiline quoted fields', () => {
 		]);
 	});
 
+	it.each([
+		["it's", ''],
+		["rock 'n' roll", "can't won't"],
+		["'a'", 'b'],
+		["'tis", "'a''b'"],
+		['  ', 'b'],
+	])('round-trips the texts %j and %j', async (notes, city) => {
+		const rows = [{ notes, city }];
+		const path = createTempCsv(formatCsv(rows, ['notes', 'city']));
+		expect((await parseCsvFile(path)).rows).toEqual(rows);
+	});
+
+	it('round-trips a blank text in a table of one column', async () => {
+		const rows = [{ notes: 'a' }, { notes: ' ' }, { notes: '' }];
+		const path = createTempCsv(formatCsv(rows, ['notes']));
+		expect((await parseCsvFile(path)).rows).toEqual(rows);
+	});
+
+	it('reads the single quotes of another tool', async () => {
+		const path = createTempCsv(
+			"id,notes\n1,'a, b'\n2,'it''s \"x\"'\n3,'two\nlines'\n",
+		);
+		expect((await parseCsvFile(path)).rows).toEqual([
+			{ id: '1', notes: 'a, b' },
+			{ id: '2', notes: 'it\'s "x"' },
+			{ id: '3', notes: 'two\nlines' },
+		]);
+	});
+
 	it('round-trips multiple multiline fields', async () => {
 		const rows = [
 			{ id: '1', content: 'line A\nline B' },

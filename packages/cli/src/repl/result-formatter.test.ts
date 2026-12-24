@@ -57,14 +57,23 @@ describe('ExecutionResultDisplay', () => {
 		expect(output).not.toContain('truncated');
 	});
 
-	it('shows the text of PostgreSQL for a date', () => {
+	it('shows the text of PostgreSQL where JavaScript cannot print the value', () => {
 		const output = display({
-			rows: [{ hired: new Date('2026-01-01T23:00:00Z') }],
-			texts: [{ hired: '2026-01-02' }],
-			columns: ['hired'],
-			rowCount: 1,
+			rows: [
+				{ hired: new Date('2026-01-01T23:00:00Z'), badge: Buffer.from([0]) },
+				{ hired: Number.POSITIVE_INFINITY, badge: null },
+			],
+			texts: [
+				{ hired: '2026-01-02', badge: '\\x00' },
+				{ hired: 'infinity', badge: null },
+			],
+			columns: ['hired', 'badge'],
+			rowCount: 2,
 		});
-		expect(output).toContain('2026-01-02');
-		expect(output).not.toContain('2026-01-01');
+		const cells = output
+			.split('\n')
+			.map((line) => line.match(/[\w\\-]+/g)?.join(' '));
+		expect(cells).toContain('2026-01-02 \\x00');
+		expect(cells).toContain('infinity NULL');
 	});
 });

@@ -29,15 +29,15 @@ export function printedRows({
 		Object.fromEntries(
 			Object.entries(row).map(([column, value]) => {
 				const text = texts[i]?.[column] ?? null;
-				// The driver reads as null a date that it does not understand.
-				const unread = value === null && text !== null;
+				// The driver reads as null a date in a style that it does not know.
+				const unread = value === null && text !== null && text !== 'null';
 				return [column, unread || isUnprintable(value) ? text : value];
 			}),
 		),
 	);
 }
 
-/** The rows to export, in a form that PostgreSQL reads back. */
+/** The rows to export, in a form that a session with the same settings reads. */
 export function exportedRows({
 	rows,
 	texts,

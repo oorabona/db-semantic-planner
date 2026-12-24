@@ -57,8 +57,8 @@ describe('formatOutput', () => {
 		[
 			'another object',
 			{ a: { b_c: 1 }, a_b: { c: 2 } },
-			'a_b,a_b_c',
-			'"{""c"":2}",1',
+			'a,a_b',
+			'"{""b_c"":1}","{""c"":2}"',
 		],
 		[
 			'a key of the same object',
@@ -83,6 +83,18 @@ describe('formatOutput', () => {
 		expect(formatOutput(rows, ['a', 'a_b'], 'csv')).toBe(
 			'a,a_b\n"{""x"":1}",0\n"{""b"":2}",0',
 		);
+	});
+
+	it('keeps the same objects whole whatever the order of the rows', () => {
+		const rows = [{ a: { b_c: 1 } }, { a_b: { c: 2 } }];
+		const expected = ['"{""b_c"":1}",null', 'null,"{""c"":2}"'];
+		const report = (sorted: Record<string, unknown>[]) =>
+			formatOutput(sorted, ['a', 'a_b'], 'csv').split('\n');
+		expect(report(rows)).toEqual(['a,a_b', ...expected]);
+		expect(report([...rows].reverse())).toEqual([
+			'a,a_b',
+			...[...expected].reverse(),
+		]);
 	});
 
 	it('quotes a carriage return in CSV', () => {

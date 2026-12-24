@@ -253,6 +253,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				['attributes', 'jsonb', '{"tier": 1}', { attributes: '{"tier":1}' }],
 				['note', 'jsonb', '"text"', { note: 'text' }],
 				['nothing', 'jsonb', '{}', { nothing: '{}' }],
+				['unset', 'jsonb', 'null', { unset: 'null' }],
 			];
 			const columns = values.map(([name, type]) => `${name} ${type}`);
 
@@ -295,12 +296,15 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			};
 
 			it('come back the same from .dump and .load', async () => {
-				const { schema, pool, original, copy, run } = await start();
+				const { directory, schema, pool, original, copy, run } = await start();
 				await run([
 					`.use ${schema}`,
 					'.dump employees rows.csv',
 					'.load copies rows.csv',
 				]);
+				expect(await readFile(join(directory, 'rows.csv'), 'utf8')).toContain(
+					',true,',
+				);
 				// Some of these types cannot be compared, but their text can.
 				const missing = (from: string, to: string) =>
 					pool.query(
@@ -320,7 +324,9 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				await run([
 					`.use ${schema}`,
 					'.dump employees rows.csv',
+					'.begin',
 					'.load copies rows.csv',
+					'.commit',
 				]);
 				const { rows } = await pool.query(`SELECT * FROM ${copy}`);
 				expect(rows).toHaveLength(1);
@@ -358,15 +364,24 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					Object.fromEntries(header.map((name, i) => [name, shown[i]])),
 				).toEqual(expected);
 
-				const csv = lines.indexOf(header.join(','));
-				expect(lines[csv + 1]).toBe(
-					header
-						.map((name) => expected[name] ?? '')
-						.map((cell) =>
-							/[",]/.test(cell) ? `"${cell.replaceAll('"', '""')}"` : cell,
-						)
-						.join(','),
+				const csv = lines.indexOf(
+					'day,no_end,local,instant,no_start,badge,no_leave,teams,names,days,badges,active,salary,ratio,attributes_tier,attributes,note,nothing,unset,leave_days,leave_hours,desk_x,desk_y',
 				);
+				expect(lines[csv + 1]).toBe(
+					String.raw`2026-01-02,infinity,2026-01-02 00:00:00.123456,2026-01-02 03:04:05.678901+00,-infinity,\x00ff,00:00:00,"[1,2]","[""a"",""b,c""]","{2026-01-02,infinity}","{""\\x00ff""}",true,12345678901234567890.10,Infinity,gold,"{""tier"":1}",text,{},null,1,2,1,2`,
+				);
+			}, 60_000);
+
+			it('keep the form of the driver in a JSON report', async () => {
+				const { run } = await start();
+				const report = await run([
+					"!SELECT DATE '2026-01-02' AS day, 'infinity'::date AS no_end",
+				]);
+				const day = {
+					'Europe/Paris': '2026-01-01T23:00:00.000Z',
+					'America/New_York': '2026-01-02T05:00:00.000Z',
+				}[timeZone];
+				expect(report).toContain(`"day": "${day}",\n    "no_end": null`);
 			}, 60_000);
 		},
 	);

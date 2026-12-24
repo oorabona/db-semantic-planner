@@ -170,14 +170,15 @@ Commands that support JSON emit one JSON document to stdout. Human diagnostics
 escape control and terminal-control sequences in database-controlled names;
 SQL text, credentials, and declarations are not logged by default.
 
-In `dbsp repl`, the JSON report and `db.rows.equals` write a date as an instant, such as
+In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant, such as
 `2026-01-01T23:00:00.000Z` for the day `2026-01-02` read in Paris, and the JSON report writes an
 infinite date as `null`. Cast the column to text to get the day that PostgreSQL holds. The CSV and
 table reports and `.dump` write that day.
 
 `.dump` writes `NULL` as an empty cell and an empty text as `""`. `.load` reads an empty cell as
 `NULL`, except in a column that accepts an empty text, such as `text` or `bytea`: there, a `NULL`
-comes back as an empty value.
+comes back as an empty value. In a table of one column, `.load` skips an empty line. Load a file
+under the settings that it was written with, such as `DateStyle`.
 
 ## Published internal adapter export
 

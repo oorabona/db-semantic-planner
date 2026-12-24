@@ -442,20 +442,26 @@ async function handleImport(
 }
 
 /**
- * Whether PostgreSQL refuses an empty text as a value of the column.
- * `COALESCE` makes it read the text as the type of the column.
+ * The columns whose type has no empty text as a value, such as a date.
+ * Some types that do have one, such as `bytea`, share a category with others,
+ * so these are named. Any other column keeps the empty text.
  */
-async function refusesEmptyText(
-	db: DbConnection,
-	table: string,
-	column: string,
-): Promise<boolean> {
-	const { errorCode } = await db.executeRaw(
-		`SELECT COALESCE("${column}", '') FROM ${table} LIMIT 0`,
-	);
-	// Class 22 is an invalid value. Another error says nothing about the value.
-	return errorCode?.startsWith('22') ?? false;
-}
+const NO_EMPTY_TEXT = `
+	SELECT a.attname
+	FROM pg_catalog.pg_attribute a
+	JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+	WHERE a.attrelid = pg_catalog.to_regclass($1)
+		AND a.attnum > 0
+		AND CASE t.typcategory
+			WHEN 'E' THEN NOT EXISTS (
+				SELECT FROM pg_catalog.pg_enum e
+				WHERE e.enumtypid IN (t.oid, t.typbasetype) AND e.enumlabel = ''
+			)
+			WHEN 'U' THEN pg_catalog.format_type(
+				CASE t.typtype WHEN 'd' THEN t.typbasetype ELSE t.oid END, NULL
+			) IN ('json', 'jsonb', 'uuid', 'macaddr', 'macaddr8')
+			ELSE t.typcategory IN ('A', 'B', 'C', 'D', 'G', 'I', 'N', 'R', 'T')
+		END`;
 
 async function handleLoad(
 	arg: string,
@@ -537,14 +543,14 @@ async function handleLoad(
 
 		const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
 		const table = `${schemaPrefix}"${tableName}"`;
-		const emptyIsNull = new Set<string>();
-		for (const col of validColumns) {
-			if (
-				csvData.rows.some((row) => row[col] === null) &&
-				(await refusesEmptyText(state.dbConnection, table, col))
-			) {
-				emptyIsNull.add(col);
-			}
+		const emptyIsNull = new Set<unknown>();
+		if (
+			csvData.rows.some((row) => validColumns.some((col) => row[col] === null))
+		) {
+			const { rows } = await state.dbConnection.executeRaw(NO_EMPTY_TEXT, [
+				table,
+			]);
+			for (const { attname } of rows) emptyIsNull.add(attname);
 		}
 
 		// Batch insert (100 rows per batch to avoid parameter limit)
