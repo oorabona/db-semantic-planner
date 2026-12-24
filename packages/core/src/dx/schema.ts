@@ -523,8 +523,8 @@ export interface InferredRangeValue<T> {
  * Maps a ColumnType string to its TypeScript type.
  */
 export type InferColumnType<T extends SchemaColumnType> =
-	// String types
-	T extends 'string' | 'text' | 'uuid'
+	// String types; PostgreSQL's `time` has no date, so it is read as text
+	T extends 'string' | 'text' | 'uuid' | 'time'
 		? string
 		: // Numeric types
 			T extends 'number' | 'integer' | 'decimal'
@@ -536,7 +536,7 @@ export type InferColumnType<T extends SchemaColumnType> =
 					T extends 'boolean'
 					? boolean
 					: // Date/time types
-						T extends 'date' | 'time' | 'datetime' | 'timestamp'
+						T extends 'date' | 'datetime' | 'timestamp'
 						? Date
 						: // JSON types
 							T extends 'json' | 'jsonb'

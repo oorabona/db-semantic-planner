@@ -375,7 +375,7 @@ describe('every level of the hierarchy is tested', () => {
 			orm
 				.select('employees')
 				.columns(['id'])
-				.join('allReports')
+				.join('reports', { as: 'allReports' })
 				.where(where) as Any;
 		for (const where of [
 			eq('allReports.id', 3),
