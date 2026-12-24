@@ -230,7 +230,6 @@ describe('window fields: ColumnRefs keep their table', () => {
 	const orm = createOrm({
 		schema: db,
 		adapter: createPgCompileOnlyAdapter({ model: db.model }),
-		suppressDxWarnings: true,
 	});
 	const { files, symbols } = orm.tables;
 
@@ -278,7 +277,6 @@ describe('window fields: ColumnRefs keep their table', () => {
 				model: snake.model,
 				dbCasing: 'snake_case',
 			}),
-			suppressDxWarnings: true,
 		});
 		const FROM =
 			'FROM user_profiles JOIN user_profiles AS parent ON user_profiles.parent_id = parent.id';

@@ -357,7 +357,6 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 	const mutationOrm = createOrm({
 		schema: mutationDb,
 		adapter: mutationAdapter,
-		suppressDxWarnings: true,
 	});
 	const { users } = mutationOrm.tables;
 	const update = (c: WhereIntent) =>
@@ -568,12 +567,10 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 				model: policyDb.model,
 				dbCasing: 'snake_case',
 			}),
-			suppressDxWarnings: true,
 		});
 		const filtered = createOrm({
 			schema: policyDb,
 			adapter: createPgCompileOnlyAdapter({ model: policyDb.model }),
-			suppressDxWarnings: true,
 		});
 		const outer = filtered.withoutDefaultFilters();
 		// existsSubquery() accepts an ORM builder at runtime; its public type does not
@@ -685,7 +682,6 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 		const plain = createOrm({
 			schema: blogDb,
 			adapter: createPgCompileOnlyAdapter({ model: blogDb.model }),
-			suppressDxWarnings: true,
 		});
 		const snake = createOrm({
 			schema: blogDb,
@@ -693,7 +689,6 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 				model: blogDb.model,
 				dbCasing: 'snake_case',
 			}),
-			suppressDxWarnings: true,
 		});
 		const titledPost = () =>
 			exists('posts', { where: eq('postTitle', 'x') }) as WhereIntent;
@@ -821,12 +816,10 @@ describe('HAVING, CASE WHEN and aggregate FILTER resolve through the root resolv
 	const plain = createOrm({
 		schema: plainDb,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	const filtered = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	type SliceOrm = typeof plain;
 	const sql = (d: { sql: string; params: readonly unknown[] }) => ({

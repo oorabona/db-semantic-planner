@@ -417,7 +417,6 @@ describe('E15 — Row-level locking', () => {
 							model: jobSchema.model,
 							borrowedClient: true,
 						}),
-						suppressDxWarnings: true,
 					});
 					const orm = scoped ? base.withSchema(SCHEMA) : base;
 					await reader.query('BEGIN');
