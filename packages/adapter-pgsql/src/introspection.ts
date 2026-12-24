@@ -189,6 +189,7 @@ interface RawForeignKey {
 	period: boolean;
 	match_full: boolean;
 	delete_column_list: boolean;
+	inherited?: boolean;
 }
 
 /** Catalogue facts of a live foreign key, kept off the IR (`notEnforced` is read where the server has `conenforced`). */
@@ -333,6 +334,7 @@ type RawIndexOccupant = {
 	tablespace: string;
 	automatic: boolean;
 	standalone: boolean;
+	attached: boolean;
 	restorable: boolean;
 	dependency_columns: string[];
 	partition_lookup_columns: string[];
@@ -402,7 +404,7 @@ const indexInventoryQuery = (oneIndex = false) => `
 		SELECT name, oid, table_name, table_oid, definition, predicate, indpred::text AS predicate_tree, key_column, tablespace,
 		       COALESCE(simple AND NOT indisunique AND indpred IS NULL
 		           AND reloptions IS NULL, false) AS automatic,
-		       ordinary_table AND NOT attached AND NOT constrained AS standalone,
+		       ordinary_table AND NOT attached AND NOT constrained AS standalone, attached,
 		       COALESCE(simple AND relkind = 'i' AND NOT indisreplident
 		           AND NOT attached AND NOT constrained, false) AS restorable,
 		       dependency_columns, partition_lookup_columns
@@ -417,12 +419,14 @@ function buildIndexInventory(
 	const indexes = new Map<string, PgIndexFact>();
 	const partitionLookupKeys = new Set<string>();
 	const standaloneIndexNames = new Set<string>();
+	const attachedIndexNames = new Set<string>();
 	for (const row of rows) {
 		names.add(row.name);
 		for (const column of row.partition_lookup_columns)
 			partitionLookupKeys.add(pgIndexAddressKey(row.name, column));
 		if (!row.table_name || !row.table_oid || !row.definition) continue;
 		if (row.standalone === true) standaloneIndexNames.add(row.name);
+		if (row.attached === true) attachedIndexNames.add(row.name);
 		indexes.set(row.name, {
 			schema,
 			table: row.table_name,
@@ -441,7 +445,14 @@ function buildIndexInventory(
 			dependencyColumns: row.dependency_columns,
 		});
 	}
-	return { schema, names, indexes, partitionLookupKeys, standaloneIndexNames };
+	return {
+		schema,
+		names,
+		indexes,
+		partitionLookupKeys,
+		standaloneIndexNames,
+		attachedIndexNames,
+	};
 }
 
 /** Observe namespace occupants and deciding removal facts on a leased session. */
@@ -570,6 +581,7 @@ interface CatalogResults {
 	columns: RawColumn[];
 	pks: RawPrimaryKey[];
 	fks: RawForeignKey[];
+	inheritedFks: RawForeignKey[];
 	indexes: RawIndex[];
 	indexInventory: PgIndexInventory;
 	uniqueColumns: RawUniqueColumn[];
@@ -754,8 +766,12 @@ async function queryAllCatalogs(
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period,
 			   c.confmatchtype = 'f' AS match_full,
-			   (pg_catalog.to_jsonb(c) ->> 'confdelsetcols') IS NOT NULL AS delete_column_list
+			   (pg_catalog.to_jsonb(c) ->> 'confdelsetcols') IS NOT NULL AS delete_column_list,
+			   parent.oid IS NOT NULL AS inherited
 			 FROM pg_constraint c
+			 LEFT JOIN pg_constraint parent
+			   ON parent.oid = c.conparentid AND parent.conrelid <> c.conrelid
+			  AND parent.confrelid = c.confrelid
 			 JOIN pg_class source_rel ON source_rel.oid = c.conrelid
 			 JOIN pg_namespace source_ns ON source_ns.oid = source_rel.relnamespace
 			 JOIN pg_class target_rel ON target_rel.oid = c.confrelid
@@ -768,7 +784,7 @@ async function queryAllCatalogs(
 			   ON target_attr.attrelid = c.confrelid
 			   AND target_attr.attnum = cols.target_attnum
 			 WHERE c.contype = 'f'
-			   AND c.conparentid = 0
+			   AND (c.conparentid = 0 OR parent.oid IS NOT NULL)
 			   AND source_ns.nspname = $1
 			 ORDER BY c.conname, cols.ord`,
 				[schema],
@@ -1159,7 +1175,17 @@ async function queryAllCatalogs(
 			(row): row is RawColumn => row.column_name !== null,
 		),
 		pks: pksResult.rows,
-		fks: fksResult.rows,
+		fks: fksResult.rows.filter((row) => row.inherited !== true),
+		// One that does more than a declaration can state does not stand for it.
+		inheritedFks: fksResult.rows.filter(
+			(row) =>
+				row.inherited === true &&
+				row.enforced !== false &&
+				!row.period &&
+				!row.match_full &&
+				!row.delete_column_list &&
+				(row.is_deferrable !== 'YES' || row.initially_deferred === 'YES'),
+		),
 		indexes: indexesResult.rows.filter(
 			(row): row is RawIndex => row.index_name !== null,
 		),
@@ -1207,11 +1233,13 @@ function buildPartitionMap(rows: RawPartition[]): Map<string, PartitionIR> {
 function buildTableCatalogMap(
 	rows: readonly RawPartition[],
 	schema: string,
+	inheritedForeignKeys: ReadonlyMap<string, readonly ForeignKeyIR[]>,
 ): Map<string, TableCatalogIR> {
 	const result = new Map<string, TableCatalogIR>();
 	for (const row of rows) {
 		const { ancestor_schemas: schemas, ancestor_names: names } = row;
 		if (row.partitioned === undefined || !schemas || !names) continue;
+		const inherited = inheritedForeignKeys.get(row.table_name);
 		result.set(row.table_name, {
 			schema,
 			partitioned: row.partitioned,
@@ -1220,8 +1248,32 @@ function buildTableCatalogMap(
 				name,
 			})),
 			...(row.extension ? { extension: row.extension } : {}),
+			...(inherited ? { inheritedForeignKeys: inherited } : {}),
 		});
 	}
+	return result;
+}
+
+/** The foreign keys that each partition has only through an ancestor's and that a declaration can state. */
+function inheritedForeignKeysByTable(
+	rows: readonly RawForeignKey[],
+	schema: string,
+): Map<string, readonly ForeignKeyIR[]> {
+	const notValid = new Set(
+		rows
+			.filter((row) => row.not_valid === true)
+			.map((row) => JSON.stringify([row.source_table, row.constraint_name])),
+	);
+	const result = new Map<string, readonly ForeignKeyIR[]>();
+	for (const [key, fk] of buildFKMap([...rows]))
+		result.set(fk.source, [
+			...(result.get(fk.source) ?? []),
+			{
+				name: fk.name,
+				...foreignKeyFromEntry(fk, schema),
+				...(notValid.has(key) ? { notValid: true } : {}),
+			},
+		]);
 	return result;
 }
 
@@ -1407,6 +1459,24 @@ function buildFKMap(rows: RawForeignKey[]): Map<string, FKEntry> {
 		}
 	}
 	return result;
+}
+
+function foreignKeyFromEntry(fk: FKEntry, schema: string): ForeignKeyIR {
+	const onDelete = mapDeleteRule(fk.deleteRule);
+	const onUpdate = mapDeleteRule(fk.updateRule);
+	return {
+		columns: fk.cols,
+		references: {
+			table: fk.target,
+			columns: fk.refs,
+			...(fk.targetSchema !== undefined && fk.targetSchema !== schema
+				? { schema: fk.targetSchema }
+				: {}),
+		},
+		...(onDelete !== 'NO ACTION' ? { onDelete } : {}),
+		...(onUpdate !== 'NO ACTION' ? { onUpdate } : {}),
+		...(fk.deferred ? { deferred: true } : {}),
+	};
 }
 
 /** Build a Map<enumName, EnumIR> from raw enum rows. */
@@ -1769,21 +1839,11 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		// Same-schema FKs must target a table in our filtered set. Cross-schema
 		// targets are outside the single-schema table list by design.
 		if (!isCrossSchema && !ctx.tableNames.includes(fk.target)) continue;
-		const onDelete = mapDeleteRule(fk.deleteRule);
-		const onUpdate = mapDeleteRule(fk.updateRule);
-		const entry: ForeignKeyIR = {
-			columns: fk.cols,
-			references: {
-				table: fk.target,
-				columns: fk.refs,
-				...(isCrossSchema ? { schema: fk.targetSchema } : {}),
-			},
-			...(onDelete !== 'NO ACTION' ? { onDelete } : {}),
-			...(onUpdate !== 'NO ACTION' ? { onUpdate } : {}),
-			...(fk.deferred ? { deferred: true } : {}),
-		};
 		foreignKeys.push(
-			recordForeignKeyName(entry, { name: fk.name, source: 'catalog' }),
+			recordForeignKeyName(foreignKeyFromEntry(fk, ctx.schema), {
+				name: fk.name,
+				source: 'catalog',
+			}),
 		);
 	}
 
@@ -2091,7 +2151,11 @@ async function readIntrospectionCatalog(
 	const logicalIdentities = await queryLogicalIdentityCatalog(pool, schema);
 
 	const tablePartitions = buildPartitionMap(raw.partitions);
-	const tableCatalogs = buildTableCatalogMap(raw.partitions, schema);
+	const tableCatalogs = buildTableCatalogMap(
+		raw.partitions,
+		schema,
+		inheritedForeignKeysByTable(raw.inheritedFks, schema),
+	);
 	const tableChecks = buildCheckMap(raw.checks);
 	const tableIndexes = buildIndexMap(raw.indexes);
 	const uniqueColumns = buildUniqueColumnMap(raw.uniqueColumns);

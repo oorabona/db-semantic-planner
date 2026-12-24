@@ -25,7 +25,7 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
-import type { PartitionIR } from '@dbsp/types/internal';
+import type { PartitionIR, TableCatalogIR } from '@dbsp/types/internal';
 import { assertNoCheckConstraintNameCollisions } from '../check-constraint-name.js';
 import { splitCheckConstraintState } from '../check-expression.js';
 import {
@@ -758,11 +758,20 @@ export function compareSchemata(
 		});
 	}
 
-	if (namedLogicalPlan) assertNamedForeignKeyPlan(changes);
+	const plannedChanges = planPartitionTrees(
+		changes,
+		schema,
+		dbTables,
+		options?.schema,
+	);
+
+	if (namedLogicalPlan) assertNamedForeignKeyPlan(plannedChanges);
 
 	// Partial creations can contend with a retained lookup on another table.
-	const partialAdditions = new Set(partialIndexAdditionNames(changes).values());
-	const selectedChanges = changes.filter((change) => {
+	const partialAdditions = new Set(
+		partialIndexAdditionNames(plannedChanges).values(),
+	);
+	const selectedChanges = plannedChanges.filter((change) => {
 		if (
 			change.kind !== 'drop_index' ||
 			change.meta?.protectsAutomaticIndexAddress !== true
@@ -1133,6 +1142,290 @@ function formatConstraintName(check: CheckConstraintIR): string {
 // ============================================================================
 // Column Comparison
 // ============================================================================
+
+/** What a foreign key does, apart from its name and validation. */
+function foreignKeyDefinition(
+	fk: ForeignKeyIR,
+	comparedSchema: string | undefined,
+): string {
+	return JSON.stringify([
+		fkKey(fk, comparedSchema),
+		fk.onDelete ?? 'NO ACTION',
+		fk.onUpdate ?? 'NO ACTION',
+		fk.deferred ?? false,
+	]);
+}
+
+/**
+ * Whether the change of a parent already makes this one on the partition. Only a
+ * change that a partition can never have on its own counts: PostgreSQL refuses to
+ * run it on the partition.
+ */
+function repeatsParentChange(
+	change: SchemaChange,
+	parent: SchemaChange,
+	targetSchema: string | undefined,
+): boolean {
+	if (change.kind !== parent.kind || change.column !== parent.column)
+		return false;
+	if (change.kind === 'drop_column') return true;
+	const column = change.meta?.column as ColumnIR | undefined;
+	const parentColumn = parent.meta?.column as ColumnIR | undefined;
+	if (column === undefined || parentColumn === undefined) return false;
+	const sameType =
+		(dbTypesEqual(
+			renderColumnDbType(column, targetSchema),
+			renderColumnDbType(parentColumn, targetSchema),
+		) ||
+			(column.originalDbType !== undefined &&
+				parentColumn.originalDbType !== undefined &&
+				!columnDbTypesDiffer(
+					{ ...column, originalDbType: column.originalDbType },
+					{ ...parentColumn, originalDbType: parentColumn.originalDbType },
+				))) &&
+		column.collation === parentColumn.collation;
+	if (change.kind !== 'add_column') return sameType;
+	const rest = ({
+		nullable,
+		default: value,
+		identity,
+		unique,
+		autoIncrement,
+	}: ColumnIR) =>
+		JSON.stringify([
+			nullable,
+			normalizeDefault(value) ?? null,
+			identity ?? null,
+			unique === true,
+			autoIncrement === true,
+		]);
+	return sameType && rest(column) === rest(parentColumn);
+}
+
+const PARENT_ONLY_KINDS: ReadonlySet<SchemaChange['kind']> = new Set([
+	'add_column',
+	'drop_column',
+	'alter_column_type',
+	'alter_column_collation',
+]);
+
+/**
+ * The change that a declared foreign key still needs when the partition already
+ * has it through an ancestor. The ancestor's own change can take it away.
+ */
+function withInheritedForeignKey(
+	change: SchemaChange,
+	catalog: TableCatalogIR | undefined,
+	changesOf: (table: string) => readonly SchemaChange[],
+	comparedSchema: string | undefined,
+): SchemaChange | undefined {
+	if (
+		change.kind !== 'add_foreign_key' ||
+		catalog === undefined ||
+		catalog.ancestors.length === 0
+	)
+		return change;
+	const fk = change.meta?.fk as ForeignKeyIR;
+	const definition = foreignKeyDefinition(fk, comparedSchema);
+	const isDeclared = (candidate: ForeignKeyIR) =>
+		foreignKeyDefinition(candidate, comparedSchema) === definition;
+	const allInherited = catalog.inheritedForeignKeys ?? [];
+	const inherited = allInherited.filter(isDeclared);
+	const addedName = fk.name ?? pgForeignKeyName(change.table, fk.columns);
+	const nameIsTaken = allInherited.some(({ name }) => name === addedName);
+	let followsDestructiveChange = false;
+	let needsNameOfReplaced = false;
+	const ancestorChanges = catalog.ancestors
+		.filter((ancestor) => ancestor.schema === catalog.schema)
+		.flatMap((ancestor) => changesOf(ancestor.name));
+	for (const { kind, meta, destructive } of ancestorChanges) {
+		if (kind !== 'drop_foreign_key' && kind !== 'alter_foreign_key') continue;
+		const removed = (
+			kind === 'drop_foreign_key' ? meta?.fk : meta?.oldFk
+		) as ForeignKeyIR;
+		if (inherited.length > 0 && isDeclared(removed)) {
+			inherited.pop();
+			followsDestructiveChange ||= destructive;
+		}
+		// The replacement has no name to validate yet.
+		if (kind === 'alter_foreign_key') {
+			needsNameOfReplaced ||= nameIsTaken;
+			const replacement = meta?.fk as ForeignKeyIR;
+			const live = meta?.live as LiveForeignKeyState | undefined;
+			if (
+				isDeclared(replacement) &&
+				// The replacement keeps this timing, which a declaration cannot state.
+				live?.deferrableImmediate !== true &&
+				(fk.notValid === true || replacement.notValid !== true)
+			)
+				return undefined;
+		}
+	}
+	if (inherited.length === 0)
+		return {
+			...change,
+			meta: {
+				...change.meta,
+				...(followsDestructiveChange ? { followsDestructiveChange } : {}),
+				...(needsNameOfReplaced ? { needsNameOfReplaced } : {}),
+			},
+		};
+	if (
+		fk.notValid === true ||
+		inherited.some(({ notValid }) => notValid !== true)
+	)
+		return undefined;
+	return {
+		kind: 'validate_constraint',
+		table: change.table,
+		destructive: false,
+		details: `Validate FK constraint on (${fk.columns.join(', ')})`,
+		meta: {
+			fk,
+			live: {
+				name: inherited[0]!.name!,
+				period: false,
+				deferrableImmediate: false,
+			} satisfies LiveForeignKeyState,
+		},
+	};
+}
+
+/**
+ * Plan the changes of a declared partitioned table and its declared partitions
+ * together. A partition has the columns of its parent, so their structure changes
+ * on the parent only. Any other change stays on both, in the order that
+ * `orderPartitionTrees` gives.
+ */
+function planPartitionTrees(
+	changes: readonly SchemaChange[],
+	schema: ModelIR,
+	dbTables: ReadonlyMap<string, TableIR>,
+	comparedSchema: string | undefined,
+): readonly SchemaChange[] {
+	const ancestorsOf = new Map<string, readonly string[]>();
+	const parents = new Set<string>();
+	for (const name of schema.tables.keys()) {
+		const catalog = dbTables.get(name)?.catalog;
+		if (catalog === undefined || catalog.ancestors.length === 0) continue;
+		const declared = catalog.ancestors.flatMap((ancestor) =>
+			ancestor.schema === catalog.schema && schema.tables.has(ancestor.name)
+				? [ancestor.name]
+				: [],
+		);
+		if (declared.length === 0) continue;
+		ancestorsOf.set(name, declared);
+		for (const ancestor of declared) parents.add(ancestor);
+	}
+	const byTable = new Map<string, SchemaChange[]>();
+	for (const change of changes) {
+		const others = byTable.get(change.table);
+		if (others === undefined) byTable.set(change.table, [change]);
+		else others.push(change);
+	}
+	const changesOf = (table: string) => byTable.get(table) ?? [];
+
+	const planned = changes.flatMap((declared) => {
+		const catalog = dbTables.get(declared.table)?.catalog;
+		const change = withInheritedForeignKey(
+			declared,
+			catalog,
+			changesOf,
+			comparedSchema,
+		);
+		if (change === undefined) return [];
+		const ancestors = ancestorsOf.get(change.table);
+		if (ancestors === undefined && !parents.has(change.table)) return [change];
+		if (
+			PARENT_ONLY_KINDS.has(change.kind) &&
+			ancestors?.some((name) =>
+				changesOf(name).some((parent) =>
+					repeatsParentChange(change, parent, catalog?.schema),
+				),
+			)
+		)
+			return [];
+		return [
+			{
+				...change,
+				meta: {
+					...change.meta,
+					partitionDepth: catalog?.ancestors.length ?? 0,
+					// The default of a column belongs to each table: PostgreSQL would
+					// overwrite the one that a declared partition has of its own.
+					...(change.kind === 'alter_column_default' &&
+					parents.has(change.table)
+						? { withoutPartitions: true }
+						: {}),
+				},
+			},
+		];
+	});
+	return orderPartitionTrees(planned, 'up');
+}
+
+/** Whether the change adds or removes an object that a parent shares with its partitions. */
+function partitionedObjectEffect({
+	kind,
+	meta,
+}: SchemaChange): 'add' | 'remove' | undefined {
+	switch (kind) {
+		case 'create_index':
+		case 'add_primary_key':
+		case 'add_check_constraint':
+		case 'add_foreign_key':
+		case 'add_unique_constraint':
+			return 'add';
+		case 'drop_index':
+		case 'drop_primary_key':
+		case 'drop_check_constraint':
+		case 'drop_foreign_key':
+			return 'remove';
+		case 'alter_column_nullable':
+			return meta?.nullable === true ? 'remove' : 'add';
+		case 'alter_column_unique':
+			return meta?.unique === true ? 'add' : 'remove';
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * Order the statements of partition trees, without moving any other change.
+ * PostgreSQL attaches what a partition already has when the parent gets it, and
+ * refuses to remove from a partition what it has from its parent. So an object is
+ * added from the partitions up, and removed from the parent down.
+ */
+export function orderPartitionTrees(
+	changes: readonly SchemaChange[],
+	direction: 'up' | 'down',
+): readonly SchemaChange[] {
+	const depthOf = ({ meta }: SchemaChange) =>
+		meta?.partitionDepth as number | undefined;
+	const slots = new Map<string, number[]>();
+	for (const [position, change] of changes.entries()) {
+		const effect = partitionedObjectEffect(change);
+		if (effect === undefined || depthOf(change) === undefined) continue;
+		const key = `${change.kind} ${effect}`;
+		const positions = slots.get(key);
+		if (positions === undefined) slots.set(key, [position]);
+		else positions.push(position);
+	}
+	const ordered = [...changes];
+	for (const [key, positions] of slots) {
+		const adds = key.endsWith(' add') === (direction === 'up');
+		const sorted = positions
+			.map((position) => changes[position]!)
+			.sort((left, right) =>
+				adds
+					? depthOf(right)! - depthOf(left)!
+					: depthOf(left)! - depthOf(right)!,
+			);
+		for (const [index, position] of positions.entries())
+			ordered[position] = sorted[index]!;
+	}
+	return ordered;
+}
 
 function compareColumns(
 	schema: TableIR,
