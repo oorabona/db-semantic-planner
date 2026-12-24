@@ -174,19 +174,38 @@ describe('#420 GUI live comparator', () => {
 });
 
 describe('GUI result pages', () => {
-	it('keeps the order of the query on every page', async () => {
-		const sql =
-			'SELECT i AS id FROM generate_series(1, 6500) AS i ORDER BY i DESC';
+	const descending = Array.from({ length: 6500 }, (_, i) => 6500 - i);
+	it.each([
+		{
+			name: 'a descending id',
+			sql: 'SELECT i AS id FROM generate_series(1, 6500) AS i ORDER BY i DESC',
+			params: [],
+			expected: descending,
+		},
+		{
+			name: 'another column, with a parameter',
+			// The even ids come first, each half in descending order.
+			sql: 'SELECT i AS id, i % 2 AS odd FROM generate_series(1, $1::int) AS i ORDER BY odd, i DESC',
+			params: [6500],
+			expected: [
+				...descending.filter((id) => id % 2 === 0),
+				...descending.filter((id) => id % 2 === 1),
+			],
+		},
+	])('reads 6500 rows ordered by $name', async ({ sql, params, expected }) => {
 		let page = await handleExecuteSQL(
-			{ connectionId: connectionId!, sql, maxRows: 1000 },
+			{ connectionId: connectionId!, sql, params, maxRows: 1000 },
 			getPool,
 		);
 		const ids = page.rows.map(({ id }) => id);
 		while (page.cursorId !== undefined) {
+			// The editor offers the next page only on a truncated result.
+			expect(page.truncated).toBe(true);
 			page = await handleFetchMore({ cursorId: page.cursorId }, getPool);
 			ids.push(...page.rows.map(({ id }) => id));
 		}
-		expect(ids).toEqual(Array.from({ length: 6500 }, (_, i) => 6500 - i));
+		expect(page.truncated).toBe(false);
+		expect(ids).toEqual(expected);
 	});
 });
 

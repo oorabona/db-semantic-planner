@@ -317,7 +317,7 @@ describe('handleExecuteNQL — included rows', () => {
 			{ id: maxRows + 1, sales_json: [{ day: '2026-01-03' }] },
 			{ id: maxRows + 2, sales_json: [{ day: '2026-01-05' }] },
 		]);
-		expect(query.mock.lastCall?.[0]).toContain('OFFSET 2');
+		expect(query.mock.lastCall?.[0]).toMatch(/ LIMIT 3 OFFSET 2$/);
 	});
 });
 
