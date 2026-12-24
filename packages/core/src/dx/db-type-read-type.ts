@@ -1,8 +1,8 @@
 /**
  * The TypeScript type of a value read from a column whose `dbType` is given.
  *
- * The adapter decides the value: it reads int8 and numeric itself and leaves the
- * other types to the parsers of the driver. These maps are the only place where
+ * The adapter decides the value: it reads int8, numeric and numeric[] itself and
+ * leaves the other types to the parsers of the driver. These maps are the only place where
  * the types say what it does. `tests/e2e/db-type-read-types.test.ts` reads every
  * name from PostgreSQL and fails when a value and its type differ.
  */
@@ -83,8 +83,8 @@ export interface DbTypeArrayElements {
 	'double precision': number;
 	bigint: string;
 	int8: string;
-	numeric: number;
-	decimal: number;
+	numeric: string;
+	decimal: string;
 	boolean: boolean;
 	bool: boolean;
 	date: Date;

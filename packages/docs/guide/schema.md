@@ -113,7 +113,7 @@ A `dbType` that dbsp knows decides the TypeScript type of the column, whatever i
 | `point`, `circle` | `{ x, y }`, `{ x, y, radius }` |
 | an array of these types (except `circle`), of a text type, `uuid`, `money`, `time`, `timetz`, `inet`, `cidr`, `macaddr` or `numrange` | an array whose elements can be `null` |
 
-In an array, a `bigint` element is read as a `string`, and a `numeric` element as a `number` that can lose digits. `cast(exprRef('prices'), 'text[]').as('prices')` reads the exact texts.
+In an array, a `bigint` or `numeric` element is read as a `string` with its exact digits.
 
 ```typescript
 import { createOrm, schema } from '@dbsp/core';
