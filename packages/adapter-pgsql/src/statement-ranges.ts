@@ -130,12 +130,12 @@ export class StatementRanges {
 	 * the table or the CTE of that name, then the one include of that relation.
 	 */
 	find(qualifier: string): StatementRange | undefined {
-		const { written, reads } = this.index;
+		const { written } = this.index;
 		return (
 			written.get(qualifier) ??
 			this.atPath(qualifier) ??
 			this.include(qualifier) ??
-			this.only(qualifier, [], reads.get(qualifier) ?? []) ??
+			this.only(qualifier, [], this.readers(qualifier)) ??
 			this.branch(qualifier)
 		);
 	}
@@ -219,26 +219,13 @@ export class StatementRanges {
 		const own = this.split(name);
 		if (own.qualifier === undefined)
 			return { binding: undefined, column: own.column };
-		// A table has no dotted column: the name is a path, joined further out.
+		// A table has no dotted column: the name is a path that another query
+		// joins. The first range found answers when none does.
 		const isPath = (binding: RelationBinding, column: string) =>
 			column.includes('.') && binding.kind === 'declared-table';
-		const answer = (
-			{ binding }: StatementRange,
-			column: string,
-			from: number,
-		) => {
-			if (isPath(binding, column))
-				for (const statement of enclosing.slice(from)) {
-					const further = statement.split(name);
-					if (!further.qualifier!.includes('.')) continue;
-					const joined = statement.find(further.qualifier!)!.binding;
-					if (!isPath(joined, further.column))
-						return { binding: joined, column: further.column };
-				}
-			return { binding, column };
-		};
 		const local = this.find(own.qualifier);
-		if (local) return answer(local, own.column, 0);
+		let first = local && { binding: local.binding, column: own.column };
+		if (first && !isPath(first.binding, first.column)) return first;
 		for (const lookup of [
 			(statement: StatementRanges, qualifier: string) =>
 				statement.ranges.find(
@@ -249,11 +236,14 @@ export class StatementRanges {
 			(statement: StatementRanges, qualifier: string) =>
 				statement.find(qualifier),
 		])
-			for (const [index, statement] of enclosing.entries()) {
+			for (const statement of enclosing) {
 				const { qualifier, column } = statement.split(name);
-				const range = lookup(statement, qualifier!);
-				if (range) return answer(range, column, index + 1);
+				const binding = lookup(statement, qualifier!)?.binding;
+				if (!binding) continue;
+				if (!isPath(binding, column)) return { binding, column };
+				first ??= { binding, column };
 			}
+		if (first) return first;
 		throw new Error(
 			invisibleQualifierMessage('Qualifier', own.qualifier, [
 				...new Set([this, ...enclosing].flatMap(({ names }) => names)),
@@ -262,10 +252,9 @@ export class StatementRanges {
 	}
 
 	/**
-	 * The range that a whole-row operand (`alias` or `alias.*`) names: an alias
-	 * the caller wrote, an include, the one declared table of that name, else the
-	 * one include of that relation. The nearest query that knows the name answers,
-	 * but the alias of an enclosing FROM comes before a nearer include.
+	 * The range that a whole-row operand (`alias` or `alias.*`) names. The nearest
+	 * query that knows the name answers, but the alias of an enclosing FROM comes
+	 * before a nearer include that reads a table of another name.
 	 */
 	wholeRow(
 		qualifier: string,
@@ -273,34 +262,23 @@ export class StatementRanges {
 	): StatementRange | undefined {
 		const statements = [this, ...enclosing];
 		for (const [index, statement] of statements.entries()) {
-			const named = statement.includes(qualifier)
-				? statements
-						.slice(index)
-						.map((outer) => outer.index.written.get(qualifier))
-						.find(Boolean)
-				: undefined;
-			const range = named ?? statement.ownWholeRow(qualifier);
+			const named =
+				statement.includes(qualifier) &&
+				statement.readers(qualifier).length === 0
+					? statements
+							.slice(index)
+							.map((outer) => outer.index.written.get(qualifier))
+							.find(Boolean)
+					: undefined;
+			const range = named ?? statement.find(qualifier);
 			if (range) return range;
 		}
 		return undefined;
 	}
 
-	private ownWholeRow(qualifier: string): StatementRange | undefined {
-		const { written, paths, reads } = this.index;
-		return (
-			written.get(qualifier) ??
-			(paths.get(qualifier)?.some(({ included }) => included)
-				? this.atPath(qualifier)
-				: this.include(qualifier)) ??
-			this.only(
-				qualifier,
-				[],
-				(reads.get(qualifier) ?? []).filter(
-					({ binding }) => binding.kind === 'declared-table',
-				),
-			) ??
-			this.branch(qualifier)
-		);
+	/** The ranges that read the table or the CTE of that name. */
+	private readers(name: string): readonly StatementRange[] {
+		return this.index.reads.get(name) ?? [];
 	}
 
 	/**
