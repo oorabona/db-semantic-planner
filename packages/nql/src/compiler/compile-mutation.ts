@@ -210,20 +210,21 @@ export function compileMutationPipeline(
 	// Extract RETURNING from select clauses
 	let returning: readonly string[] | undefined;
 	let returningItems: readonly ReturningColumnInfo[] | 'star' | undefined;
-	for (const clause of pipeline.clauses) {
-		if (clause.type === 'select') {
-			if (returningItems !== undefined) {
-				throw new NqlSemanticException(
-					NqlErrorCodes.SEM_INVALID_SYNTAX,
-					"A mutation can end with one select only. Bind its rows with '| bind <name>' and read them in a following '<name> | select ...'.",
-				);
-			}
-			returningItems = extractReturningItems(clause, ctx);
-			returning =
-				returningItems === 'star'
-					? ['*']
-					: returningItems.map((item) => item.output);
-		}
+	// As in a read, a later select replaces an earlier one: only the last
+	// becomes RETURNING, and only it is refused for what RETURNING drops.
+	const selects = pipeline.clauses.filter(
+		(clause): clause is NqlSelectClause => clause.type === 'select',
+	);
+	for (const [index, clause] of selects.entries()) {
+		returningItems = extractReturningItems(
+			clause,
+			ctx,
+			index === selects.length - 1,
+		);
+		returning =
+			returningItems === 'star'
+				? ['*']
+				: returningItems.map((item) => item.output);
 	}
 
 	// #213 B2: stash the alias-aware RETURNING info for the schema producer
@@ -516,11 +517,12 @@ function compileUpsertFrom(
 function extractReturningItems(
 	clause: NqlSelectClause,
 	ctx: CompilerContext,
+	final: boolean,
 ): readonly ReturningColumnInfo[] | 'star' {
 	const items: ReturningColumnInfo[] = [];
 	const outputs = new Set<string>();
 
-	if (clause.distinct) {
+	if (clause.distinct && final) {
 		throw new NqlSemanticException(
 			NqlErrorCodes.SEM_INVALID_SYNTAX,
 			"The select after a mutation cannot be distinct: it returns every written row. Bind its rows with '| bind <name>' and read them in a following '<name> | select distinct ...'.",
@@ -529,6 +531,7 @@ function extractReturningItems(
 
 	for (const item of clause.items) {
 		if (item.type === 'relationStar') {
+			if (!final) continue;
 			throw new NqlSemanticException(
 				NqlErrorCodes.SEM_INVALID_SYNTAX,
 				`The select after a mutation can only return columns of the written table, not '${item.relation.join('.')}.*'. Read the relation in a separate query, before the mutation if the mutation deletes its rows.`,
@@ -571,6 +574,7 @@ function extractReturningItems(
 				});
 				continue;
 			}
+			if (!final) continue;
 			const named =
 				item.alias === undefined
 					? `item ${clause.items.indexOf(item) + 1}`

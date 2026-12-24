@@ -769,10 +769,6 @@ describe('compile-mutation: RETURNING with alias', () => {
 			"The select after a mutation cannot be distinct: it returns every written row. Bind its rows with '| bind <name>' and read them in a following '<name> | select distinct ...'.",
 		],
 		[
-			"update users set name = 'B' where id = 1 | select * | select id",
-			"A mutation can end with one select only. Bind its rows with '| bind <name>' and read them in a following '<name> | select ...'.",
-		],
-		[
 			"update users set name = 'B' where id = 1 | select id, posts.author.*",
 			"The select after a mutation can only return columns of the written table, not 'posts.author.*'. Read the relation in a separate query, before the mutation if the mutation deletes its rows.",
 		],
@@ -799,6 +795,14 @@ describe('compile-mutation: RETURNING with alias', () => {
 		expect(result.errors.map((e) => [e.code, e.message])).toEqual([
 			[NqlErrorCodes.SEM_INVALID_SYNTAX, message],
 		]);
+	});
+
+	it('returns only the last select after a mutation, as a read does (#1823)', () => {
+		const result = compileNql(
+			"update users set name = 'B' where id = 1 | select distinct upper(name) as n, posts.* | select id",
+		);
+
+		expect((result.mutation as UpdateIntent).returning).toEqual(['id']);
 	});
 
 	it('rejects duplicate RETURNING output names', () => {

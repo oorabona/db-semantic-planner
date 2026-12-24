@@ -127,10 +127,6 @@ update employees set level = 9 where id = 2 | select upper(name) as n`,
 			'update employees set level = 1 where id > 0 | select distinct level',
 			"The select after a mutation cannot be distinct: it returns every written row. Bind its rows with '| bind <name>' and read them in a following '<name> | select distinct ...'.",
 		],
-		[
-			"update employees set name = 'B' where id = 1 | select id | select name",
-			"A mutation can end with one select only. Bind its rows with '| bind <name>' and read them in a following '<name> | select ...'.",
-		],
 	];
 
 	it.each(refused)(
@@ -145,6 +141,18 @@ update employees set level = 9 where id = 2 | select upper(name) as n`,
 			expect(await rows()).toEqual(SEED);
 		},
 	);
+
+	it('replaces an earlier select with a later one, as a read does', async () => {
+		const { db } = await watchedOrm();
+		const read = db.nql`employees | where id = 1 | select id | select name`;
+		expect(await read.all()).toEqual([{ name: 'ann' }]);
+		const write = db.nql`update employees set level = 9 where id = 1 | select id | select name`;
+		expect(write.dump().sql).toBe(
+			'UPDATE nql_mutation_returning_e2e.employees SET level = $1 WHERE employees.id = $2 RETURNING employees.name AS name',
+		);
+		expect(await write.all()).toEqual([{ name: 'ann' }]);
+		expect(await rows()).toEqual([{ ...SEED[0], level: 9 }, SEED[1]]);
+	});
 
 	it('returns columns of the written rows', async () => {
 		const { db } = await watchedOrm();
