@@ -2202,12 +2202,18 @@ export default { ...schema({}), model: new ModelIRImpl(
 		);
 	});
 
-	it.each([{ ledger: false }, { ledger: true }])(
-		'refuses to compare through a replaced boolean parser (ledger=$ledger, #1733)',
-		async ({ ledger }) => {
+	it.each([
+		{ ledger: false, occupant: 'index' },
+		{ ledger: false, occupant: 'constraint' },
+		{ ledger: true, occupant: 'none' },
+	])(
+		'refuses to compare through a replaced boolean parser (ledger=$ledger, occupant=$occupant, #1733)',
+		async ({ ledger, occupant }) => {
 			const old = table('old', [column('id', 'integer')], {
 				primaryKey: 'id',
-				...(!ledger && { indexes: [{ name: 'by_tag', columns: ['id'] }] }),
+				...(occupant === 'index' && {
+					indexes: [{ name: 'by_tag', columns: ['id'] }],
+				}),
 			});
 			const posts = table(
 				'posts',
@@ -2226,6 +2232,16 @@ export default { ...schema({}), model: new ModelIRImpl(
 				},
 			);
 			await apply(model([old, posts]));
+			const pool = await getTestPool();
+			if (occupant === 'constraint')
+				await pool.query(
+					`ALTER TABLE "${SCHEMA}"."old" ADD CONSTRAINT by_tag EXCLUDE USING gist (int4range(id, id + 1) WITH &&)`,
+				);
+			// The answer about the ledger is false: it does not exist.
+			const { rows } = await pool.query(
+				`SELECT to_regclass('"${SCHEMA}"."dbsp_ledger_event"') IS NULL AS absent`,
+			);
+			expect(rows).toEqual([{ absent: true }]);
 			const desired = ledger
 				? model([old, posts])
 				: model([
@@ -2241,7 +2257,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 					ignoreUnmanagedExtensions: true,
 					respectIndexLedger: ledger,
 				});
-			await expect(compare(await getTestPool())).resolves.toBeDefined();
+			await expect(compare(pool)).resolves.toBeDefined();
 			const replaced = new Pool({
 				connectionString: process.env.DATABASE_URL!,
 				types: {
@@ -2321,6 +2337,11 @@ export default { ...schema({}), model: new ModelIRImpl(
 				compare((value) => (value === 't' ? true : value)),
 			).rejects.toThrow(
 				/reading the index ledger: the database returned a boolean and the driver gave a value of type string/,
+			);
+			await expect(
+				compare((value) => (value === 't' ? 1 : false)),
+			).rejects.toThrow(
+				/reading the index ledger: the database returned a boolean and the driver gave a value of type number/,
 			);
 		} finally {
 			await owner.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);

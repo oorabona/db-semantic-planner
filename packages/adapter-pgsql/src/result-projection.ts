@@ -223,20 +223,28 @@ export function assertSetOperationOptions(
 				? [fixedResultSlots(item) ?? [{ range: [] }]]
 				: item.branches.flatMap(leaves);
 	const [first = [], ...later] = leaves(projection);
-	const fixed = (targets: readonly ResultTarget[]) =>
-		targets.every((target) => !('range' in target));
+	// A position is known from the left before the first `*` of a branch, and
+	// from the right after its last one.
+	const stars = (targets: readonly ResultTarget[]) => {
+		const open = targets.map((target) => 'range' in target);
+		const start = open.indexOf(true);
+		return {
+			start: start === -1 ? targets.length : start,
+			end: open.lastIndexOf(true),
+		};
+	};
+	const governed = stars(first);
 	for (const leaf of later) {
+		const own = stars(leaf);
 		for (const [index, target] of leaf.entries()) {
 			if ('range' in target || target.requestedRead?.option !== 'written')
 				continue;
 			const output = JSON.stringify(target.key ?? target.name);
 			const fromEnd = first.length - (leaf.length - index);
 			const position =
-				fixed(leaf.slice(0, index)) && fixed(first.slice(0, index + 1))
+				index < own.start && (index < governed.start || governed.end === -1)
 					? index
-					: fromEnd >= 0 &&
-							fixed(leaf.slice(index)) &&
-							fixed(first.slice(fromEnd))
+					: fromEnd >= 0 && index > own.end && fromEnd > governed.end
 						? fromEnd
 						: undefined;
 			if (position === undefined)
@@ -793,6 +801,7 @@ function associateProjection(
 	projection: ResultProjection,
 	fields: readonly FieldDef[],
 	suppliesNames: boolean,
+	governed: readonly boolean[] = [],
 ): BoundSlot[][] {
 	if ('targets' in projection)
 		return associateTargets(projection.targets, fields, suppliesNames);
@@ -800,14 +809,19 @@ function associateProjection(
 	const [first, ...others] = projection.branches;
 	if (first === undefined)
 		throw layoutError('the set operation has no first branch');
-	const left = associateProjection(first, fields, suppliesNames);
+	const left = associateProjection(first, fields, suppliesNames, governed);
+	// The first branch's own option decides for every branch, a nested set
+	// operation included.
+	const decided = left.map(
+		(choices, index) =>
+			governed[index] === true ||
+			choices.some((choice) => choice.requestedRead?.option === 'written'),
+	);
 	const right = others.map((branch) =>
-		associateProjection(branch, fields, false),
+		associateProjection(branch, fields, false, decided),
 	);
 	const merged = left.map((choices, index) => {
-		// The first branch's own option decides for every branch.
-		if (choices.some((choice) => choice.requestedRead?.option === 'written'))
-			return choices;
+		if (decided[index]) return choices;
 		const branches = [choices, ...right.map((branch) => branch[index] ?? [])];
 		if (
 			choices.some(

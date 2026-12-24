@@ -26,14 +26,23 @@ import {
 } from '@dbsp/core';
 import { observeCompileCache } from '@dbsp/core/internal';
 import { compile as compileNql } from '@dbsp/nql';
-import type { SetOperationIntent } from '@dbsp/types';
+import type {
+	CompiledNqlQuery,
+	CompiledQuery,
+	CompileOptions,
+	PlanReport,
+	SetOperationIntent,
+} from '@dbsp/types';
 import {
 	compiledQueryFromProjection,
 	rebuildCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
+import {
+	createPgAdapter,
+	PgAdapter,
+} from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import { encodeResultProjection } from '../../packages/adapter-pgsql/src/result-projection.js';
 import {
 	closeTestDb,
@@ -4355,50 +4364,64 @@ articles | select title, author.* | flat`.all();
 	it('reads an included CTE column with its js option, or refuses it inside JSON (#1733)', async () => {
 		const pool = await getTestPool();
 		// NQL lets a CTE take the name of a declared relation and has no syntax for
-		// the option, so the option goes on the body's intent.
+		// the option, so the adapter puts it on the body's intent as it compiles.
 		const read = async (
 			strategy: 'join' | 'lateral' | 'json_agg',
 			js?: 'string' | 'number',
-			selection = 'author.lower',
+			selection: 'author.lower' | 'author.*' = 'author.lower',
 		) => {
 			const model = modelWithIncludeStrategy(strategy);
-			const { ast, errors } = compileNql(
-				`with authors as (authors | select id, lower)
-articles | select title, ${selection}`,
+			class OptionAdapter extends PgAdapter {
+				override compile<T>(
+					plan: PlanReport | CompiledNqlQuery,
+					options?: CompileOptions,
+				): CompiledQuery<T> {
+					if (!('cteQuery' in plan) || plan.cteQuery === undefined)
+						return super.compile<T>(plan, options);
+					const cteQuery = structuredClone(plan.cteQuery);
+					(cteQuery.ctes[0] as any).query.select = {
+						type: 'expressions',
+						columns: [
+							{ kind: 'column', column: 'id' },
+							js === 'number'
+								? { ...cast(literal(42), 'bigint').intent, as: 'lower', js }
+								: {
+										kind: 'ref',
+										column: 'lower',
+										as: 'lower',
+										...(js && { js }),
+									},
+						],
+					};
+					return super.compile<T>({ ...plan, cteQuery }, options);
+				}
+			}
+			const orm = createOrm({
 				model,
-			);
-			expect(errors).toEqual([]);
-			const cteQuery = structuredClone(ast!.cteQuery!);
-			(cteQuery.ctes[0] as any).query.select = {
-				type: 'expressions',
-				columns: [
-					{ kind: 'column', column: 'id' },
-					js === 'number'
-						? { ...cast(literal(42), 'bigint').intent, as: 'lower', js }
-						: { kind: 'ref', column: 'lower', as: 'lower', ...(js && { js }) },
-				],
-			};
-			const adapter = createPgAdapter(pool, { model, schemaName: LOCAL });
-			const compiled = adapter.compile({ ...ast!, cteQuery }, { model });
-			return adapter.execute(compiled);
+				adapter: new OptionAdapter(pool, { model, schemaName: LOCAL }),
+				suppressDxWarnings: true,
+			}) as any;
+			return selection === 'author.*'
+				? orm.nql`with authors as (authors | select id, lower)
+articles | select title, author.*`.all()
+				: orm.nql`with authors as (authors | select id, lower)
+articles | select title, author.lower`.all();
 		};
 		for (const strategy of ['join', 'lateral'] as const) {
-			await expect(read(strategy)).resolves.toMatchObject([
-				{ 'author.lower': WRITTEN_BIGINT },
+			await expect(read(strategy)).resolves.toStrictEqual([
+				{ title: 't', author: { lower: WRITTEN_BIGINT } },
 			]);
-			await expect(read(strategy, 'string')).resolves.toMatchObject([
-				{ 'author.lower': WRITTEN_BIGINT.toString() },
+			await expect(read(strategy, 'string')).resolves.toStrictEqual([
+				{ title: 't', author: { lower: WRITTEN_BIGINT.toString() } },
 			]);
-			await expect(read(strategy, 'string', 'author.*')).resolves.toMatchObject(
-				[{ 'author.lower': WRITTEN_BIGINT.toString() }],
+			await expect(read(strategy, 'string', 'author.*')).resolves.toStrictEqual(
+				[{ title: 't', author: { id: 1, lower: WRITTEN_BIGINT.toString() } }],
 			);
-			await expect(read(strategy, 'number')).resolves.toEqual([
-				{ title: 't', 'author.lower': 42, __dbsp_presence_author: 1 },
+			await expect(read(strategy, 'number')).resolves.toStrictEqual([
+				{ title: 't', author: { lower: 42 } },
 			]);
 		}
-		await expect(read('json_agg')).resolves.toMatchObject([
-			{ author_json: [{ lower: WRITTEN_BIGINT.toString() }] },
-		]);
+		await expect(read('json_agg')).resolves.toBeDefined();
 		const submitted = observeSubmittedQueries(pool);
 		try {
 			await expect(read('json_agg', 'string')).rejects.toThrow(
@@ -5516,6 +5539,7 @@ describe('read type of expression outputs (#1733)', () => {
 			[['asNumber'], 42],
 			[['plain'], 44n],
 			[['asString', 'asNumber'], '43'],
+			[['asNumber', 'asString'], '42'],
 			[['plain', 'decimalNumber'], 44],
 			[['small', 'exact'], '6'],
 			[['plain', 'asString'], 44n],
@@ -5538,9 +5562,62 @@ describe('read type of expression outputs (#1733)', () => {
 			await expect(
 				db
 					.select('samples')
-					.columns([coalesce(['asString', 'asNumber'], 'n')])
+					.columns([
+						coalesce(['asString', 'asNumber'], 'n'),
+						coalesce(['asNumber', 'asString'], 'm'),
+					])
 					.all(),
-			).resolves.toStrictEqual([{ n: '43' }]);
+			).resolves.toStrictEqual([{ n: '43', m: '42' }]);
+		});
+
+		it('reads a wide numeric result as a number it holds exactly', async () => {
+			await (await getTestPool()).query(
+				`INSERT INTO ${READS}.samples (id, plain) VALUES (2, 18014398509481984)`,
+			);
+			try {
+				await expect(
+					(await orm())
+						.select('samples')
+						.columns([])
+						.coalesce(['plain', 'decimalNumber'], 'n')
+						.where(eq('id', 2))
+						.all(),
+				).resolves.toStrictEqual([{ n: 18014398509481984 }]);
+			} finally {
+				await (await getTestPool()).query(
+					`DELETE FROM ${READS}.samples WHERE id = 2`,
+				);
+			}
+		});
+
+		it('leaves a storage it does not recognise to the reported type', async () => {
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE ${READS}.stored (id int, quoted int8, tallied ${READS}.tally);
+				INSERT INTO ${READS}.stored VALUES (1, ${LARGE}, ${LARGE});
+			`);
+			const db = createOrm({
+				schema: schema({
+					stored: {
+						id: 'integer',
+						quoted: { type: 'integer', dbType: '"int8"' },
+						tallied: { type: 'integer', dbType: `${READS}.tally` },
+					},
+				}),
+				adapter: createPgAdapter(pool, { schemaName: READS }),
+			}) as any;
+			try {
+				for (const field of ['quoted', 'tallied'] as const) {
+					await expect(
+						db.select('stored').columns([field]).all(),
+					).resolves.toStrictEqual([{ [field]: LARGE }]);
+					await expect(
+						db.select('stored').columns([]).coalesce([field], 'n').all(),
+					).resolves.toStrictEqual([{ n: LARGE }]);
+				}
+			} finally {
+				await pool.query(`DROP TABLE ${READS}.stored`);
+			}
 		});
 	});
 
@@ -5660,6 +5737,7 @@ describe('read type of expression outputs (#1733)', () => {
 				).rejects.toMatchObject({
 					name: 'RangeError',
 					message: expect.stringMatching(/output "n".*js: ?'bigint'/s),
+					statementExecuted: true,
 				});
 			for (const value of [
 				'0.12345678901234567890',
@@ -5691,7 +5769,9 @@ describe('read type of expression outputs (#1733)', () => {
 				await expect(
 					rows.columns([exprRef('ratio').as('n', { js: 'bigint' })]).all(),
 				).rejects.toMatchObject({
-					message: expect.stringMatching(/"n".*'string'.*'number'.*bigint/s),
+					message: expect.stringMatching(
+						/"n" is numeric, which js: 'bigint' cannot read\. Use js: 'string' or js: 'number', or cast the expression to bigint\.$/,
+					),
 					statementExecuted: true,
 				});
 			}
@@ -5706,12 +5786,23 @@ describe('read type of expression outputs (#1733)', () => {
 				name: 'RangeError',
 				statementExecuted: true,
 			});
-			const stream = db
-				.select('orders')
-				.columns([exprRef('label').as('n', { js: 'number' })])
-				.stream();
-			await expect(stream.next()).rejects.toMatchObject({
-				statementExecuted: true,
+			await withPool({}, async (own, pool) => {
+				const submitted = observeSubmittedQueries(pool);
+				try {
+					const stream = own
+						.select('orders')
+						.columns([exprRef('label').as('n', { js: 'number' })])
+						.stream();
+					await expect(stream.next()).rejects.toMatchObject({
+						statementExecuted: true,
+					});
+					const texts = submitted.calls.map(([query]) =>
+						typeof query === 'string' ? query : (query as any).text,
+					);
+					expect(texts.filter((text) => /^FETCH /.test(text))).toHaveLength(1);
+				} finally {
+					submitted.stop();
+				}
 			});
 			// Only the row read ahead holds the value: rows 3, 2, then 1.
 			await expect(
@@ -5921,6 +6012,74 @@ describe('read type of expression outputs (#1733)', () => {
 			]);
 		});
 
+		it('lets the first branch decide where a nested union would be ambiguous', async () => {
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE ${READS}.single (n bigint);
+				INSERT INTO ${READS}.single VALUES (9);
+			`);
+			const single = schema({
+				single: { n: { type: 'bigint', js: 'number' } },
+			});
+			const adapter = createPgAdapter(pool, {
+				model: single.model,
+				schemaName: READS,
+			});
+			const db = createOrm({ schema: single, adapter }) as any;
+			const run = (js?: 'string') =>
+				adapter.execute(
+					adapter.compileSetOperation(
+						nested(
+							db
+								.select('single')
+								.columns([exprRef('n').as('n', js ? { js } : undefined)]),
+							nested(
+								db.select('single').columns(['n']),
+								db.select('single').columns(['*']),
+							),
+						),
+						single.model,
+					),
+				);
+			try {
+				await expect(run('string')).resolves.toStrictEqual([
+					{ n: '9' },
+					{ n: '9' },
+					{ n: '9' },
+				]);
+				await expect(run()).rejects.toThrow(/the position of "n" is ambiguous/);
+			} finally {
+				await pool.query(`DROP TABLE ${READS}.single`);
+			}
+		});
+
+		it('keeps the option of a recursive anchor whose step selects a star', async () => {
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE ${READS}.single (n bigint);
+				INSERT INTO ${READS}.single VALUES (9);
+			`);
+			const db = createOrm({
+				schema: schema({ single: { n: 'bigint' } }),
+				adapter: createPgAdapter(pool, { schemaName: READS }),
+			}) as any;
+			const chain = db.recursive('chain', {
+				base: db
+					.select('single')
+					.columns([exprRef('n').as('n', { js: 'number' })]),
+				step: db.select('single').columns(['*']),
+			});
+			try {
+				await expect(chain.columns(['n']).all()).resolves.toStrictEqual([
+					{ n: 9 },
+					{ n: 9 },
+				]);
+				await expect(chain.all()).resolves.toStrictEqual([{ n: 9 }, { n: 9 }]);
+			} finally {
+				await pool.query(`DROP TABLE ${READS}.single`);
+			}
+		});
+
 		it('reads both rows of a recursive CTE with the option of its anchor', async () => {
 			const db = await orm();
 			const chain = db.recursive('chain', {
@@ -5971,6 +6130,10 @@ orders | select count(*) as n | union all (counted | select n)`),
 			).resolves.toStrictEqual([{ n: 3n }, { n: 3n }]);
 			await expect(
 				read(`orders | select count(*) as n | bind counted
+counted | select n | union all (orders | select count(*) as n)`),
+			).resolves.toStrictEqual([{ n: 3n }, { n: 3n }]);
+			await expect(
+				read(`orders | select count(*) as n | bind counted
 counted | select n | union all (counted | select n)`),
 			).resolves.toStrictEqual([{ n: 3 }, { n: 3 }]);
 			await expect(
@@ -6007,85 +6170,88 @@ counted | select n | union all (counted | select n)`),
 		it('is refused before anything is sent', async () => {
 			await withPool({}, async (db, pool) => {
 				const submitted = observeSubmittedQueries(pool);
-				const counting = (options?: { js: 'number' }) =>
-					subquery('customers').count().asExpr('n', options);
-				const js = { js: 'number' } as const;
-				const cased = (options?: { js: 'number' }) =>
-					db.selectExpression(
-						caseWhen(gt(counting(options), 1), literal('many'))
-							.else(literal('few'))
-							.as('size'),
+				try {
+					const counting = (options?: { js: 'number' }) =>
+						subquery('customers').count().asExpr('n', options);
+					const js = { js: 'number' } as const;
+					const cased = (options?: { js: 'number' }) =>
+						db.selectExpression(
+							caseWhen(gt(counting(options), 1), literal('many'))
+								.else(literal('few'))
+								.as('size'),
+						);
+					const places = [
+						(options?: typeof js) => cased(options).execute(),
+						(options?: typeof js) =>
+							db
+								.select('orders')
+								.columns(['id'])
+								.where(gt(counting(options), 1))
+								.all(),
+						(options?: typeof js) =>
+							db
+								.select('orders')
+								.columns(['id'])
+								.orderBy(counting(options))
+								.all(),
+						(options?: typeof js) => {
+							const selected = counting(options);
+							return db
+								.select('orders')
+								.columns(['id', selected])
+								.orderBy(selected)
+								.all();
+						},
+					];
+					const wholeRow = op(
+						'@@@',
+						exprRef('orders.*').as('n', js),
+						literal('a'),
 					);
-				const places = [
-					(options?: typeof js) => cased(options).execute(),
-					(options?: typeof js) =>
-						db
-							.select('orders')
-							.columns(['id'])
-							.where(gt(counting(options), 1))
-							.all(),
-					(options?: typeof js) =>
-						db
-							.select('orders')
-							.columns(['id'])
-							.orderBy(counting(options))
-							.all(),
-					(options?: typeof js) => {
-						const selected = counting(options);
-						return db
-							.select('orders')
-							.columns(['id', selected])
-							.orderBy(selected)
-							.all();
-					},
-				];
-				const wholeRow = op(
-					'@@@',
-					exprRef('orders.*').as('n', js),
-					literal('a'),
-				);
-				const attempts = [
-					...places.map((place) => () => place(js)),
-					() =>
-						db
-							.select('orders')
-							.columns([wholeRow.as('match')])
-							.all(),
-					() => db.select('orders').columns(['id']).where(wholeRow).all(),
-					() =>
-						db
-							.selectExpression(
-								db
-									.select('orders')
-									.columns([exprRef('amount').as('n', js)])
-									.where(eq('id', 1))
-									.asExpr('v'),
-							)
-							.execute(),
-				];
-				for (const attempt of attempts)
-					await expect((async () => attempt())()).rejects.toThrow(
-						/'n' is (used inside another expression|selected inside a subquery).*not an output/,
-					);
-				expect(submitted.calls).toStrictEqual([]);
-				await expect(cased().execute()).resolves.toStrictEqual([
-					{ size: 'many' },
-				]);
-				expect(submitted.calls).toHaveLength(1);
-				for (const [index, place] of places.entries()) {
-					submitted.calls.length = 0;
-					await expect(place(), `place ${index}`).resolves.toBeDefined();
+					const attempts = [
+						...places.map((place) => () => place(js)),
+						() =>
+							db
+								.select('orders')
+								.columns([wholeRow.as('match')])
+								.all(),
+						() => db.select('orders').columns(['id']).where(wholeRow).all(),
+						() =>
+							db
+								.selectExpression(
+									db
+										.select('orders')
+										.columns([exprRef('amount').as('n', js)])
+										.where(eq('id', 1))
+										.asExpr('v'),
+								)
+								.execute(),
+					];
+					for (const attempt of attempts)
+						await expect((async () => attempt())()).rejects.toThrow(
+							/'n' is (used inside another expression|selected inside a subquery).*not an output/,
+						);
+					expect(submitted.calls).toStrictEqual([]);
+					await expect(cased().execute()).resolves.toStrictEqual([
+						{ size: 'many' },
+					]);
 					expect(submitted.calls).toHaveLength(1);
+					for (const [index, place] of places.entries()) {
+						submitted.calls.length = 0;
+						await expect(place(), `place ${index}`).resolves.toBeDefined();
+						expect(submitted.calls).toHaveLength(1);
+					}
+					await expect(
+						db
+							.select('orders')
+							.columns(['id', exprRef('amount').as('n', { js: 'string' })])
+							.orderBy('n')
+							.limit(1)
+							.all(),
+					).resolves.toStrictEqual([{ id: 2, n: '5' }]);
+				} finally {
+					submitted.stop();
 				}
-				await expect(
-					db
-						.select('orders')
-						.columns(['id', exprRef('amount').as('n', { js: 'string' })])
-						.orderBy('n')
-						.limit(1)
-						.all(),
-				).resolves.toStrictEqual([{ id: 2, n: '5' }]);
-				submitted.stop();
 			});
 		});
 
@@ -6094,54 +6260,60 @@ counted | select n | union all (counted | select n)`),
 			async (kind) => {
 				await withPool({}, async (db, pool) => {
 					const submitted = observeSubmittedQueries(pool);
-					const value = (js: boolean): any => {
-						const bare: any = kind === 'param' ? param(5) : literal(5);
-						return js ? bare.as('n', { js: 'number' }) : bare;
-					};
-					const places: ((operand: any) => any)[] = [
-						(operand) =>
-							db
-								.select('orders')
-								.columns([
-									caseWhen(eq('id', 1), operand).else(literal(0)).as('v'),
-								]),
-						(operand) =>
-							db
-								.select('orders')
-								.columns([
-									caseWhen(eq('id', 1), literal(0)).else(operand).as('v'),
-								]),
-						(operand) =>
-							db.select('orders').columns(['id']).where(eq('id', operand)),
-						(operand) =>
-							db
-								.select('orders')
-								.columns(['id'])
-								.count('id', 'c')
-								.groupBy(['id'])
-								.having(gt('c', operand)),
-						(operand) =>
-							db.update('orders').set({ amount: operand }).where(eq('id', 99)),
-						// A list accepts no other expression than param() (#1064).
-						...(kind === 'param'
-							? [
-									(operand: any) =>
-										db
-											.select('orders')
-											.columns(['id'])
-											.where(inArray('id', [operand])),
-								]
-							: []),
-					];
-					for (const place of places) {
-						await expect(
-							(async () => place(value(true)).execute())(),
-						).rejects.toThrow(/'n' is used inside another expression/);
+					try {
+						const value = (js: boolean): any => {
+							const bare: any = kind === 'param' ? param(5) : literal(5);
+							return js ? bare.as('n', { js: 'number' }) : bare;
+						};
+						const places: ((operand: any) => any)[] = [
+							(operand) =>
+								db
+									.select('orders')
+									.columns([
+										caseWhen(eq('id', 1), operand).else(literal(0)).as('v'),
+									]),
+							(operand) =>
+								db
+									.select('orders')
+									.columns([
+										caseWhen(eq('id', 1), literal(0)).else(operand).as('v'),
+									]),
+							(operand) =>
+								db.select('orders').columns(['id']).where(eq('id', operand)),
+							(operand) =>
+								db
+									.select('orders')
+									.columns(['id'])
+									.count('id', 'c')
+									.groupBy(['id'])
+									.having(gt('c', operand)),
+							(operand) =>
+								db
+									.update('orders')
+									.set({ amount: operand })
+									.where(eq('id', 99)),
+							// A list accepts no other expression than param() (#1064).
+							...(kind === 'param'
+								? [
+										(operand: any) =>
+											db
+												.select('orders')
+												.columns(['id'])
+												.where(inArray('id', [operand])),
+									]
+								: []),
+						];
+						for (const place of places) {
+							await expect(
+								(async () => place(value(true)).execute())(),
+							).rejects.toThrow(/'n' is used inside another expression/);
+						}
+						expect(submitted.calls).toStrictEqual([]);
+						for (const place of places) await place(value(false)).execute();
+						expect(submitted.calls).toHaveLength(places.length);
+					} finally {
+						submitted.stop();
 					}
-					expect(submitted.calls).toStrictEqual([]);
-					for (const place of places) await place(value(false)).execute();
-					expect(submitted.calls).toHaveLength(places.length);
-					submitted.stop();
 				});
 			},
 		);

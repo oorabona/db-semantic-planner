@@ -1240,7 +1240,7 @@ SELECT EXISTS(SELECT 1 FROM users WHERE users.active = $1) AS "exists"
 - Strips `include` (related data not needed)
 - Preserves `where`, `groupBy`, `having`, `offset`
 - Sets internal `limit: 1` for optimization
-- Throws when the connection's boolean parser was replaced, instead of answering `false`
+- Throws when the connection's boolean parser returns a value that is not a boolean, instead of answering `false`
 
 **Debugging:** Use `existsDump()` to inspect the generated intent without executing:
 

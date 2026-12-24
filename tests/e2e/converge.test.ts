@@ -12705,7 +12705,7 @@ describe('PostgreSQL schema migration', () => {
 			/reading the table checks: the database returned a boolean and the driver gave a value of type number/,
 		);
 
-		// Through a migration, with only the validation state misread.
+		// Through a migration, with one answer misread at a time.
 		const inspect = vi.fn(async () => 'healthy' as const);
 		const migrate = async () =>
 			migratePgInternal(
@@ -12740,30 +12740,39 @@ describe('PostgreSQL schema migration', () => {
 			`ALTER TABLE "${schema}"."${name}" ADD PRIMARY KEY (score)`,
 		);
 		const original = pg.Client.prototype.query;
-		const query = vi
-			.spyOn(pg.Client.prototype, 'query')
-			.mockImplementation(function (this: pg.Client, ...args: unknown[]) {
-				if (
-					typeof args[0] === 'string' &&
-					args[0].includes('c.convalidated AS validated')
-				)
-					args[0] = {
-						text: args[0],
-						types: {
-							getTypeParser: (oid: number, format?: 'text') =>
-								oid === 16
-									? (value: string) => value
-									: pg.types.getTypeParser(oid, format),
-						},
-					};
-				return Reflect.apply(original, this, args);
-			} as typeof original);
-		try {
-			await expect(migrate()).rejects.toThrow(
-				/reading the table checks: the database returned a boolean and the driver gave a value of type string/,
-			);
-		} finally {
-			query.mockRestore();
+		for (const [column, parse, type] of [
+			[
+				'to_regclass($1::pg_catalog.text) IS NOT NULL AS exists',
+				(value: string) => (value === 't' ? 1 : 0),
+				'number',
+			],
+			[
+				'c.convalidated AS validated',
+				(value: string) => (value === 't' ? 1 : 0),
+				'number',
+			],
+			['c.convalidated AS validated', (value: string) => value, 'string'],
+		] as const) {
+			const query = vi
+				.spyOn(pg.Client.prototype, 'query')
+				.mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+					if (typeof args[0] === 'string' && args[0].includes(column))
+						args[0] = {
+							text: args[0],
+							types: {
+								getTypeParser: (oid: number, format?: 'text') =>
+									oid === 16 ? parse : pg.types.getTypeParser(oid, format),
+							},
+						};
+					return Reflect.apply(original, this, args);
+				} as typeof original);
+			try {
+				await expect(migrate(), column).rejects.toThrow(
+					`reading the table checks: the database returned a boolean and the driver gave a value of type ${type}`,
+				);
+			} finally {
+				query.mockRestore();
+			}
 		}
 		expect(inspect).not.toHaveBeenCalled();
 	});

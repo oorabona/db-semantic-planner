@@ -244,13 +244,17 @@ describe('E15 — Row-level locking', () => {
 
 	it('withAdvisoryLock releases a lock whose grant the boolean parser hides (#1733)', async () => {
 		const key = 341_001_733n;
+		const received: string[] = [];
 		const pool = new pg.Pool({
 			connectionString: process.env.DATABASE_URL,
 			max: 1,
 			types: {
 				getTypeParser: ((oid: number, format?: 'text') =>
 					oid === 16
-						? (value: string) => (value === 't' ? 1 : 0)
+						? (value: string) => {
+								received.push(value);
+								return value === 't' ? 1 : 0;
+							}
 						: pg.types.getTypeParser(
 								oid,
 								format,
@@ -274,6 +278,7 @@ describe('E15 — Row-level locking', () => {
 			);
 			expect(callback).not.toHaveBeenCalled();
 			// The session that failed is still open: only an unlock frees the lock.
+			expect(received[0]).toBe('t');
 			expect(await session()).toEqual(before);
 			const contender = await (await getTestPool()).connect();
 			try {

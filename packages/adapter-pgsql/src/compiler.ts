@@ -526,6 +526,15 @@ function requestedReadOf(
 		: { requestedRead: output.requestedRead };
 }
 
+/** Storage types whose values the driver always gives as JavaScript numbers. */
+const DRIVER_NUMBER_STORAGE: ReadonlySet<string | undefined> = new Set([
+	undefined,
+	'smallint',
+	'integer',
+	'real',
+	'double precision',
+]);
+
 /** How a field of `coalesce()` is read, whatever type PostgreSQL reports. */
 function fieldRead(
 	descriptor: NonNullable<CompiledTargetRecord['descriptor']>,
@@ -545,8 +554,7 @@ function fieldRead(
 				? 'string'
 				: (producerColumn?.type === 'integer' ||
 							producerColumn?.type === 'number') &&
-						storage !== 'bigint' &&
-						storage !== 'numeric'
+						DRIVER_NUMBER_STORAGE.has(storage)
 					? 'number'
 					: undefined);
 	return js === undefined ? {} : { bigint: js, decimal: js };

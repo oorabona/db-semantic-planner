@@ -165,10 +165,10 @@ fingerprint/name state remains proportional to `maxStatements` even when query t
 large. Pending reservation state is additionally proportional to concurrently in-flight named
 attempts.
 
-dbsp calls `pool.query({ name, text, values })` directly for pooled executions;
-node-postgres owns checkout, query error handling, release, and backpressure. dbsp
-attaches a client error listener only while it holds a connection of the pool
-itself, for a transaction for example. The application must still handle idle
+For a compiled query, dbsp takes a connection from the pool, calls
+`client.query({ name, text, values, … })` on it and releases it, so that it can use that
+connection's own parsers. While dbsp holds a connection, it attaches a client error
+listener to it. The application must still handle idle
 pool-client failures with `pool.on('error', handler)` as node-postgres requires.
 Names are derived from a truncated SHA-256 digest of the complete SQL text in the
 reserved `dbsp_ps_` namespace. The same SQL therefore has the same name across

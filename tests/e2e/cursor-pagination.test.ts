@@ -592,6 +592,8 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 					cursor: first.nextCursor,
 				});
 				expect(second.data).toEqual([{ id: 4, title: '1:b', label: '2:b' }]);
+				expect(second.nextCursor).toBe(token({ id: 2 }));
+				expect(second.prevCursor).toBe(token({ id: 2 }));
 				expect(query).toHaveBeenCalledTimes(1);
 				expect(parsedIds.filter((value) => value === 2)).toEqual([2]);
 				expect(parsedText).toEqual([
@@ -1522,6 +1524,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			.count('id', 'n')
 			.orderBy('title');
 		const a = await grouped.cursorPaginate({ limit: 1 });
+		expect(a.data).toEqual([{ title: 'a', n: 1n }]);
 		expect(
 			(await grouped.cursorPaginate({ limit: 1, cursor: a.nextCursor })).data,
 		).toEqual([{ title: 'b', n: 2n }]);
