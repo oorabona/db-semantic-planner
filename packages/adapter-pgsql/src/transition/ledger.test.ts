@@ -691,14 +691,14 @@ describe('managed ledger storage', () => {
 		);
 	});
 
-	it('reports a failure without SQLSTATE as unverifiable', () => {
-		expect(
-			classifyPgLedgerShapeError(new Error('Connection terminated')),
-		).toEqual({ kind: 'unverifiable', cause: 'unknown' });
-		expect(classifyPgLedgerShapeError(undefined)).toEqual({
-			kind: 'unverifiable',
-			cause: 'unknown',
-		});
+	it.each([
+		['an error', new Error('Connection terminated')],
+		['no reason', undefined],
+	])('reports a query rejected with %s as unverifiable', async (_, reason) => {
+		const query = vi.fn(async () => Promise.reject(reason));
+		await expect(
+			classifyPgLedgerPhysicalShape({ query }, target),
+		).resolves.toEqual({ kind: 'unverifiable', cause: 'unknown' });
 	});
 
 	it('generates a deterministic specification manifest', () => {

@@ -8,53 +8,93 @@ import { fileURLToPath } from 'node:url';
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
 
-test('counts two packages that ship the same text separately', () => {
+const SOURCE = `export function pick(choice: number): string {
+	if (choice === 1) {
+		return 'one';
+	}
+	if (choice === 2) {
+		return 'two';
+	}
+	if (choice === 3) {
+		return 'three';
+	}
+	return 'other';
+}
+`;
+
+test('adds up every run for each of two packages that ship the same text', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'coverage-merge-'));
+	const write = (path, text) => {
+		mkdirSync(join(dir, path, '..'), { recursive: true });
+		writeFileSync(join(dir, path), text);
+	};
+	const collect = (root, ...filter) =>
+		execFileSync(
+			process.execPath,
+			[
+				join(repository, 'node_modules/vitest/vitest.mjs'),
+				'run',
+				...filter,
+				'--coverage',
+				'--coverage.provider=custom',
+				`--coverage.customProviderModule=${join(dir, 'scripts/coverage-provider.mjs')}`,
+			],
+			{ cwd: join(dir, root), stdio: 'pipe' },
+		);
 	try {
 		mkdirSync(join(dir, 'scripts'));
 		for (const script of ['coverage-provider.mjs', 'coverage-merge.mjs']) {
 			copyFileSync(join(repository, 'scripts', script), join(dir, 'scripts', script));
 		}
-		symlinkSync(join(repository, 'node_modules'), join(dir, 'node_modules'));
-		for (const name of ['types', 'nql', 'core', 'adapter-pgsql']) {
-			mkdirSync(join(dir, 'packages', name, 'dist'), { recursive: true });
+		symlinkSync(join(repository, 'node_modules'), join(dir, 'node_modules'), 'junction');
+		for (const name of ['types', 'nql']) mkdirSync(join(dir, 'packages', name, 'dist'), { recursive: true });
+		for (const name of ['core', 'adapter-pgsql']) {
+			write(`packages/${name}/src/same.ts`, SOURCE);
+			write(`packages/${name}/dist/index.js.map`, JSON.stringify({ sources: ['../src/same.ts'] }));
 		}
-		// The same file twice: core runs both sides of the condition, the adapter one.
-		const calls = { core: 'pick(true); pick(false);', 'adapter-pgsql': 'pick(true);' };
-		for (const [name, body] of Object.entries(calls)) {
-			const root = join(dir, 'packages', name);
-			mkdirSync(join(root, 'src'));
-			writeFileSync(
-				join(root, 'src/same.ts'),
-				"export function pick(first: boolean): string {\n\tif (first) {\n\t\treturn 'first';\n\t} else {\n\t\treturn 'second';\n\t}\n}\n",
-			);
-			writeFileSync(
-				join(root, 'src/same.test.ts'),
-				`import { test } from 'vitest';\nimport { pick } from './same.js';\ntest('runs', () => { ${body} });\n`,
-			);
-			writeFileSync(join(root, 'dist/index.js.map'), JSON.stringify({ sources: ['../src/same.ts'] }));
-			execFileSync(
-				process.execPath,
-				[
-					join(repository, 'node_modules/vitest/vitest.mjs'),
-					'run',
-					'--coverage',
-					'--coverage.provider=custom',
-					`--coverage.customProviderModule=${join(dir, 'scripts/coverage-provider.mjs')}`,
-				],
-				{ cwd: root, stdio: 'pipe' },
-			);
-		}
-		// The merge reads every collected run; the others add nothing here.
-		const profiles = join(dir, 'coverage/profiles');
-		for (const run of ['types', 'nql', 'cli', 'mcp-server', 'e2e']) {
-			cpSync(join(profiles, 'core'), join(profiles, run), { recursive: true });
+		// Core's copy runs its first case. The adapter's runs its first case in its
+		// own tests, its second in core's and its third in the E2E suite only.
+		write(
+			'packages/core/src/same.test.ts',
+			`import { expect, test } from 'vitest';
+import { pick } from './same.js';
+import { pick as sibling } from '../../adapter-pgsql/src/same.js';
+test('runs', () => { expect([pick(1), sibling(2)]).toEqual(['one', 'two']); });
+`,
+		);
+		write(
+			'packages/adapter-pgsql/src/same.test.ts',
+			`import { expect, test } from 'vitest';
+import { pick } from './same.js';
+test('runs', () => { expect(pick(1)).toBe('one'); });
+`,
+		);
+		write(
+			'tests/e2e/same.test.ts',
+			`import { expect, test } from 'vitest';
+import { pick } from '../../packages/adapter-pgsql/src/same.js';
+test('runs', () => { expect(pick(3)).toBe('three'); });
+`,
+		);
+		collect('packages/core');
+		collect('packages/adapter-pgsql');
+		collect('.', 'tests/e2e');
+		// The merge requires these runs; a copy of core's adds nothing.
+		for (const run of ['types', 'nql', 'cli', 'mcp-server']) {
+			cpSync(join(dir, 'coverage/profiles/core'), join(dir, 'coverage/profiles', run), { recursive: true });
 		}
 		execFileSync(process.execPath, [join(dir, 'scripts/coverage-merge.mjs')], { cwd: dir, stdio: 'pipe' });
 
 		const measured = JSON.parse(readFileSync(join(dir, 'coverage/measured.json'), 'utf8'));
-		assert.deepEqual(measured.core.branches, { covered: 2, total: 2 });
-		assert.deepEqual(measured['adapter-pgsql'].branches, { covered: 1, total: 2 });
+		assert.deepEqual(measured.core, {
+			lines: { covered: 5, total: 12 },
+			branches: { covered: 1, total: 6 },
+		});
+		// Only the last `return` is left.
+		assert.deepEqual(measured['adapter-pgsql'], {
+			lines: { covered: 11, total: 12 },
+			branches: { covered: 5, total: 6 },
+		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

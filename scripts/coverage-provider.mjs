@@ -30,9 +30,9 @@ class RawProfileProvider extends MonocartCoverageProvider {
 			logging: 'error',
 		};
 		await super.initialize(ctx);
-		// A profile is identified by its path and text. Paths relative to a package
-		// would make one file of two identical ones, such as the `stable-json.ts` of
-		// core and of the adapter.
+		// The merge identifies an executed script by its path and text. Paths relative
+		// to a package would make one script of two identical ones, such as the
+		// `stable-json.ts` of core and of the adapter.
 		const { config, reportOptions } = this.reporter;
 		this.reporter = await MonocartReporter.create(config, { ...reportOptions, baseDir: repository });
 	}

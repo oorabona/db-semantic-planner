@@ -30,9 +30,8 @@ if (verification) {
 	}
 } else if (process.env.DBSP_COVERAGE) {
 	// The four measured packages and the two command-line front ends, the list
-	// coverage-merge.mjs reads back. The GUI and docs suites run as usual: what
-	// they alone execute counts as uncovered. Collecting slows the slowest cases
-	// past Vitest's 5 s default.
+	// coverage-merge.mjs reads back. The GUI and docs suites run as usual and
+	// add no coverage. Collecting slows the slowest cases past Vitest's 5 s default.
 	const collected = ['types', 'nql', 'core', 'adapter-pgsql', 'cli', 'mcp-server'];
 	const provider = fileURLToPath(new URL('./coverage-provider.mjs', import.meta.url));
 	run([
