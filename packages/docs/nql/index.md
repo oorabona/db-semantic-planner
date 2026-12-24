@@ -1571,7 +1571,7 @@ WHERE products.sku = $2
 ```
 </details>
 
-An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of a comparison in `where`.
+An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` and `ilike` take a literal pattern.
 
 ```nql
 update products set price = price * 1.1, name = upper(name) where stock > 0!
@@ -1601,7 +1601,7 @@ WHERE products.price > (products.stock * $1)
 ```
 </details>
 
-PostgreSQL types the expression and checks it against the column, as it would for SQL you write yourself: `set meta = level + 1` on a `jsonb` column is refused by the database with `column "meta" is of type jsonb but expression is of type integer`, and the row stays unchanged. A list after `in` is bound as data, so an expression there is refused before anything is sent; write the comparisons instead, for example `price = cost * 2 or price = 5`.
+PostgreSQL types the expression and checks it against the column, as it would for SQL you write yourself: `set meta = level + 1` on a `jsonb` column is refused by the database with `column "meta" is of type jsonb but expression is of type integer`, and the row stays unchanged. A list after `in` is bound as data, so an expression there is refused before anything is sent; write the comparisons instead, for example `price = cost * 2 or price = 5`. The same refusal applies to a value expression that contains a JSON extraction such as `meta->>'tag'`, and to one compared with a relation column or inside a relation filter; write the JSON extraction on the left of the comparison, and compare relation columns with a literal or a named parameter.
 
 ### DELETE
 

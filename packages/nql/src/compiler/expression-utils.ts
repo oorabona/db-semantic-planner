@@ -571,13 +571,14 @@ export function validateColumnForTable(
 export interface ValuePosition {
 	readonly where: string;
 	readonly reason: string;
-	readonly instead: string;
+	/** What to write instead; given the refused expression's text, if any. */
+	readonly instead: string | ((text: string | undefined) => string);
 }
 
 const UNCOMPILED_VALUE_POSITION: ValuePosition = {
 	where: 'here',
 	reason: 'this position binds its value as data',
-	instead: 'Use a literal, a named parameter or a column.',
+	instead: 'Use a literal or a named parameter.',
 };
 
 function describeValueExpression(expr: NqlExpression): string {
@@ -599,7 +600,7 @@ function describeValueExpression(expr: NqlExpression): string {
 	}
 }
 
-export function valueExpressionText(expr: NqlExpression): string | undefined {
+function valueExpressionText(expr: NqlExpression): string | undefined {
 	try {
 		const text = expressionToSql(expr);
 		return expr.type === 'binary' && text.startsWith('(') && text.endsWith(')')
@@ -621,15 +622,31 @@ export function refuseValueExpression(
 	position: ValuePosition = UNCOMPILED_VALUE_POSITION,
 ): never {
 	const text = valueExpressionText(expr);
+	const instead =
+		typeof position.instead === 'string'
+			? position.instead
+			: position.instead(text);
 	throw new NqlSemanticException(
 		NqlErrorCodes.SEM_INVALID_SYNTAX,
-		`The ${describeValueExpression(expr)}${text === undefined ? '' : ` '${text}'`} cannot be used as a value ${position.where}: ${position.reason}. ${position.instead}`,
+		`The ${describeValueExpression(expr)}${text === undefined ? '' : ` '${text}'`} cannot be used as a value ${position.where}: ${position.reason}. ${instead}`,
 	);
 }
 
 /**
+ * The number a chain of unary minus signs over a number literal stands for
+ * (`-5`, `-(-2)`), or undefined when the chain ends on anything else.
+ */
+export function negatedNumberLiteral(expr: NqlExpression): number | undefined {
+	if (expr.type === 'number') return expr.value;
+	if (expr.type !== 'unary' || expr.operator !== '-') return undefined;
+	const operand = negatedNumberLiteral(expr.operand);
+	return operand === undefined ? undefined : -operand;
+}
+
+/**
  * Convert an expression to a plain value for use in intents: a literal, a
- * resolved named parameter, a range literal or a column reference. Every
+ * resolved named parameter, a range literal, or a path carried as a binding
+ * reference (which only a `| bind` result resolves). Every
  * other expression is refused — this function never builds an object that
  * the adapter would bind as data. Positions that compile an expression into
  * SQL lower it first (`expressionToOperand` in compile-select.ts).
@@ -680,10 +697,8 @@ export function expressionToValue(
 		case 'unary': {
 			// A negative number literal (-5) is a value; any other unary is an
 			// expression.
-			const unary = expr as NqlUnaryExpression;
-			if (unary.operator === '-' && unary.operand.type === 'number') {
-				return -unary.operand.value;
-			}
+			const negated = negatedNumberLiteral(expr);
+			if (negated !== undefined) return negated;
 			return refuseValueExpression(expr, position);
 		}
 		case 'rangeLiteral': {
@@ -868,10 +883,11 @@ export function resolveFilterValue(
 	);
 }
 
-const RELATION_FILTER_VALUE_POSITION: ValuePosition = {
-	where: 'inside a relation filter',
-	reason: 'its values are bound as data',
-	instead: 'Compare with a literal, a named parameter or a column.',
+export const RELATION_FILTER_VALUE_POSITION: ValuePosition = {
+	where: 'inside a relation filter or against a relation column',
+	reason:
+		'the table its columns would be read from is not settled there, so its values are bound as data',
+	instead: 'Compare with a literal or a named parameter.',
 };
 
 /**

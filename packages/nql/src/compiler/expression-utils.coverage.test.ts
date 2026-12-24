@@ -294,7 +294,7 @@ describe('expressionToValue', () => {
 			NqlErrorCodes.SEM_INVALID_SYNTAX,
 		);
 		expect((thrown as Error).message).toBe(
-			`${start}: this position binds its value as data. Use a literal, a named parameter or a column.`,
+			`${start}: this position binds its value as data. Use a literal or a named parameter.`,
 		);
 	});
 });

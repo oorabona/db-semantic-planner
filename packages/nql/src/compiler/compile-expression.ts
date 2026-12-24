@@ -43,11 +43,11 @@ import {
 	expressionToField,
 	expressionToRangeValue,
 	mapComparisonOperator,
+	RELATION_FILTER_VALUE_POSITION,
 	resolveBindingRelationFilter,
 	resolveFilterValue,
 	resolveNamedParam,
 	validateWhereField,
-	valueExpressionText,
 } from './expression-utils.js';
 import type { CompilerContext, CompilerFns } from './types.js';
 
@@ -125,18 +125,32 @@ function compileLogical(
 
 /**
  * The right side of a comparison: an expression compiles into the predicate
- * (#1815). Inside a relation filter, values keep their alias-aware
- * resolution, which binds data and refuses an expression.
+ * (#1815). Inside a relation filter, or against a column reached through a
+ * relation, the table an expression's columns would be read from is not
+ * settled, so values keep their data-only resolution, which refuses an
+ * expression.
  */
 function filterOperand(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	fns: CompilerFns,
+	field: string,
 	aliasContext?: string,
 	outerAliases?: string[],
 ): unknown {
-	return aliasContext
-		? resolveFilterValue(expr, ctx, aliasContext, outerAliases)
+	const relationScope =
+		aliasContext !== undefined ||
+		(outerAliases?.length ?? 0) > 0 ||
+		ctx.currentRelationTarget !== undefined ||
+		field.includes('.');
+	return relationScope
+		? resolveFilterValue(
+				expr,
+				ctx,
+				aliasContext,
+				outerAliases,
+				RELATION_FILTER_VALUE_POSITION,
+			)
 		: expressionToOperand(expr, ctx, fns);
 }
 
@@ -166,6 +180,7 @@ function compileComparison(
 			comp.right,
 			ctx,
 			fns,
+			baseField,
 			aliasContext,
 			outerAliases,
 		);
@@ -212,6 +227,7 @@ function compileComparison(
 				comp.right,
 				ctx,
 				fns,
+				baseField,
 				aliasContext,
 				outerAliases,
 			);
@@ -230,8 +246,8 @@ function compileComparison(
 	const havingAggregateComparison = compileHavingAggregateComparison(
 		comp,
 		ctx,
+		fns,
 		aliasContext,
-		outerAliases,
 	);
 	if (havingAggregateComparison) return havingAggregateComparison;
 
@@ -260,7 +276,14 @@ function compileComparison(
 	}
 
 	const operator = mapComparisonOperator(comp.operator);
-	const value = filterOperand(comp.right, ctx, fns, aliasContext, outerAliases);
+	const value = filterOperand(
+		comp.right,
+		ctx,
+		fns,
+		field,
+		aliasContext,
+		outerAliases,
+	);
 
 	const intent: WhereComparisonIntent = {
 		kind: 'comparison',
@@ -274,8 +297,8 @@ function compileComparison(
 function compileHavingAggregateComparison(
 	comp: NqlComparisonExpression,
 	ctx: CompilerContext,
+	fns: CompilerFns,
 	aliasContext?: string,
-	outerAliases?: string[],
 ): WhereExpressionIntent | null {
 	if (
 		ctx.currentHavingAliases === undefined ||
@@ -299,7 +322,7 @@ function compileHavingAggregateComparison(
 		kind: 'expression',
 		expr: exprIntent,
 		operator: mapComparisonOperator(comp.operator),
-		value: resolveFilterValue(comp.right, ctx, aliasContext, outerAliases),
+		value: expressionToOperand(comp.right, ctx, fns),
 	};
 }
 
@@ -416,7 +439,10 @@ function compileMembership(
 			resolveFilterValue(v, ctx, aliasContext, outerAliases, {
 				where: 'in an IN list',
 				reason: 'the list is bound as data',
-				instead: `Write a comparison instead (${field} = ${valueExpressionText(v) ?? 'expression'} or ...), or use literals and named parameters in the list.`,
+				instead: (text) => {
+					const comparison = `${field} = ${text ?? '<expression>'} or ...`;
+					return `Write the comparisons instead (${inExpr.negated ? `not (${comparison})` : comparison}), or use literals and named parameters in the list.`;
+				},
 			}),
 		);
 

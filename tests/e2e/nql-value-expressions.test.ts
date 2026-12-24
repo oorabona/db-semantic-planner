@@ -132,7 +132,11 @@ describe('NQL value expressions (#1815)', () => {
 		);
 		expect(await call.all()).toEqual([{ id: 1 }]);
 
-		const negated = db.nql`employees | where salary > -level | select id`;
+		// ann: 100 > 98 holds only if the minus sign reaches PostgreSQL.
+		const negated = db.nql`employees | where salary > -level + 103 | select id | order by id`;
+		expect(negated.dump().sql).toBe(
+			'SELECT employees.id FROM nql_value_expressions_e2e.employees WHERE employees.salary > (($1 * employees.level) + $2) ORDER BY employees.id ASC',
+		);
 		expect(await negated.all()).toEqual([{ id: 1 }, { id: 2 }]);
 	});
 
@@ -160,11 +164,66 @@ describe('NQL value expressions (#1815)', () => {
 		expect(() =>
 			db.nql`employees | where salary in (level + 95, 7) | select id`.dump(),
 		).toThrow(
-			"NQL compilation failed: The arithmetic expression 'level + 95' cannot be used as a value in an IN list: the list is bound as data. Write a comparison instead (salary = level + 95 or ...), or use literals and named parameters in the list.",
+			"NQL compilation failed: The arithmetic expression 'level + 95' cannot be used as a value in an IN list: the list is bound as data. Write the comparisons instead (salary = level + 95 or ...), or use literals and named parameters in the list.",
 		);
+		const pool = await getTestPool();
+		const sent: string[] = [];
+		const watched = new Proxy(pool, {
+			get(target, key, receiver) {
+				const value = Reflect.get(target, key, receiver);
+				if (key === 'query' || key === 'connect') {
+					return (...args: unknown[]) => {
+						sent.push(String(key));
+						return (value as (...a: unknown[]) => unknown).apply(target, args);
+					};
+				}
+				return typeof value === 'function' ? value.bind(target) : value;
+			},
+		});
+		const watchedDb = createOrm({
+			schema: definition,
+			adapter: createPgAdapter(watched),
+		}).withSchema(SCHEMA);
 		await expect(
-			db.nql`update employees set salary = 1 where salary in (level + 95, 7)`.run(),
+			watchedDb.nql`update employees set salary = 1 where salary in (level + 95, 7)`.run(),
 		).rejects.toThrow(/cannot be used as a value in an IN list/);
+		expect(sent).toEqual([]);
 		expect(await rows()).toEqual(SEED);
+	});
+
+	it('runs a CASE in UPDATE SET and an expression as a simple CASE operand', async () => {
+		const db = await orm();
+		const update = db.nql`update employees set name = case when salary > level + 100 then 'high' else 'low' end where id = 2 | select id, name`;
+		expect(update.dump().sql).toBe(
+			"UPDATE nql_value_expressions_e2e.employees SET name = CASE WHEN employees.salary > (employees.level + $1) THEN 'high' ELSE 'low' END WHERE employees.id = $2 RETURNING employees.id AS id, employees.name AS name",
+		);
+		expect(await update.all()).toEqual([{ id: 2, name: 'high' }]);
+
+		const simple = db.nql`employees | select id, case salary when level + 95 then 'match' else 'no' end as m | order by id`;
+		expect(await simple.all()).toEqual([
+			{ id: 1, m: 'match' },
+			{ id: 2, m: 'no' },
+		]);
+		expect(await rows()).toEqual([SEED[0], { ...SEED[1], name: 'high' }]);
+	});
+
+	it('binds an interpolated value and a string operand as data inside arithmetic', async () => {
+		const db = await orm();
+		const interpolated = db.nql`update employees set salary = salary + ${7} where id = 1 | select salary`;
+		expect(interpolated.dump().sql).toBe(
+			'UPDATE nql_value_expressions_e2e.employees SET salary = employees.salary + $1 WHERE employees.id = $2 RETURNING employees.salary AS salary',
+		);
+		expect(await interpolated.all()).toEqual([{ salary: 107 }]);
+
+		// A string is a value, never the column of that name.
+		const text = db.nql`update employees set salary = salary + '5' where id = 2 | select salary`;
+		expect(await text.all()).toEqual([{ salary: 205 }]);
+		await expect(
+			db.nql`update employees set salary = salary + 'bonus' where id = 2 | select salary`.all(),
+		).rejects.toMatchObject({ code: '22P02' });
+		expect(await rows()).toEqual([
+			{ ...SEED[0], salary: 107 },
+			{ ...SEED[1], salary: 205 },
+		]);
 	});
 });
