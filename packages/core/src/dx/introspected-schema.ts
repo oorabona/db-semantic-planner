@@ -9,12 +9,17 @@ import type {
 	DbCasing,
 	ForeignKeyIR,
 	IndexIR,
+	IntrospectionResult,
 	ModelIR,
+	SchemaTranslationAnswers,
+	SequenceIR,
 	TableIR,
 	UniqueConstraintIR,
 } from '@dbsp/types';
+import { getNamingPluginForDbCasing } from '@dbsp/types/internal';
 import { statedForeignKeyAttributes } from '../foreign-key-attributes.js';
-import { readForeignKeyName } from '../foreign-key-name.js';
+import { copyForeignKeyName, readForeignKeyName } from '../foreign-key-name.js';
+import { ModelIRImpl } from '../model-impl.js';
 import {
 	type ColumnDef,
 	inferPrimaryKey,
@@ -26,16 +31,9 @@ import {
 	type SchemaIndexOptions,
 	type SchemaTableOptions,
 	type SchemaUniqueConstraintOptions,
+	schema,
 	validateSchemaIndexOptions,
 } from './schema.js';
-
-/** What the translation asks the database adapter, which alone knows its rules. */
-export interface SchemaTranslationAnswers {
-	/** The name computed for the UNIQUE constraint of a `unique: true` column. */
-	readonly uniqueConstraintName?: (table: string, column: string) => string;
-	/** Why the adapter cannot create this index, or nothing. */
-	readonly indexRefusal?: (table: string, index: IndexIR) => string | undefined;
-}
 
 /** A model whose introspection also gives the UNIQUE constraints it read. */
 export type TranslatableModel = ModelIR & {
@@ -140,9 +138,33 @@ function relationName(name: string): string {
 /** Names that the export gives to the roles of a hierarchy only. */
 const ROLES_ONLY: ReadonlySet<string> = new Set(['prototype', '_type']);
 
+type HierarchyNames = {
+	parent: string;
+	children: string;
+	ancestors?: string;
+	descendants?: string;
+};
+
 type ForeignKeyRelationNames =
 	| { local: string; inverse: string }
-	| { parent: string; children: string };
+	| HierarchyNames;
+
+/** The possible names of a whole hierarchy that cannot have the usual name. */
+function hierarchyNames(
+	side: 'ancestors' | 'descendants',
+	column: string,
+	table: string,
+	constraint = column,
+): readonly string[] {
+	const name = `${hierarchyRoles(column).parent}_${side}`;
+	const constraintName = `${wordOf(constraint)}_${side}`;
+	return [
+		name,
+		`${name}_ref`,
+		constraintName,
+		lastName(constraintName, table, constraint, side),
+	].map(relationName);
+}
 
 /**
  * Name the relations of the exported foreign keys.
@@ -164,6 +186,9 @@ function allocateRelationNames(model: ModelIR, casing: DbCasing) {
 			{
 				name: table.name,
 				table: schemaName(table.name, casing),
+				columns: new Set(
+					table.columns.map(({ name }) => schemaName(name, casing)),
+				),
 				reserved: new Set([
 					'*',
 					...Object.getOwnPropertyNames(Object.prototype),
@@ -179,6 +204,11 @@ function allocateRelationNames(model: ModelIR, casing: DbCasing) {
 				]),
 				shortcuts: new Set<string>(),
 				claims: [] as Claim[],
+				hierarchies: [] as {
+					roles: HierarchyNames;
+					column: string;
+					constraint: string | undefined;
+				}[],
 			},
 		]),
 	);
@@ -219,8 +249,9 @@ function allocateRelationNames(model: ModelIR, casing: DbCasing) {
 			const stem = fk.columns.map(stemOf).join('_');
 			const self = target === source;
 			if (self && !constraints.has(fk)) {
-				const roles = hierarchyRoles(column);
+				const roles: HierarchyNames = hierarchyRoles(column);
 				names.set(fk, roles);
+				source.hierarchies.push({ roles, column, constraint });
 				for (const role of ['parent', 'children'] as const) {
 					claim(
 						source,
@@ -231,13 +262,25 @@ function allocateRelationNames(model: ModelIR, casing: DbCasing) {
 						},
 					);
 				}
-			} else if (self && fk.columns.length === 1) {
-				// Another key shares its column, so listAncestors() could not tell
-				// which one to follow. It has no relation, and keeps its names from
-				// the other keys: it had them when it was alone.
-				for (const role of ['parent', 'children'] as const)
-					for (const name of roleNames(role, column, source, constraint))
-						source.reserved.add(name);
+			} else if (self && fk.columns.length === 1 && constraint) {
+				// Another key shares its column. When this one was alone it had the
+				// names of a hierarchy, so it asks for the same ones here.
+				const aliases = { local: '', inverse: '' };
+				names.set(fk, aliases);
+				for (const [role, side] of [
+					['parent', 'local'],
+					['children', 'inverse'],
+				] as const)
+					claim(
+						source,
+						roleNames(role, column, source, constraint).filter(
+							(name) => !ROLES_ONLY.has(name),
+						),
+						new Set(),
+						(chosen) => {
+							aliases[side] = chosen;
+						},
+					);
 			} else if (constraint) {
 				const aliases = { local: '', inverse: '' };
 				names.set(fk, aliases);
@@ -297,6 +340,24 @@ function allocateRelationNames(model: ModelIR, casing: DbCasing) {
 			source.shortcuts.add(target.table);
 			target.shortcuts.add(source.table);
 		}
+	}
+	for (const scope of scopes.values()) {
+		const { hierarchies, columns } = scope;
+		const usual =
+			hierarchies.length < 2 &&
+			!columns.has('ancestors') &&
+			!columns.has('descendants');
+		if (usual) continue;
+		for (const { roles, column, constraint } of hierarchies)
+			for (const side of ['ancestors', 'descendants'] as const)
+				claim(
+					scope,
+					hierarchyNames(side, column, scope.name, constraint),
+					new Set(),
+					(chosen) => {
+						roles[side] = chosen;
+					},
+				);
 	}
 	for (const { name: table, reserved: taken, claims } of scopes.values()) {
 		const holders = new Map<string, number>();
@@ -455,10 +516,7 @@ function translateRef(
 		...(column.nullable && { nullable: true }),
 		...(column.unique && { unique: true }),
 		...foreignKeyActions(fk),
-		...(names &&
-			'parent' in names && {
-				roles: { parent: names.parent, children: names.children },
-			}),
+		...(names && 'parent' in names && { roles: { ...names } }),
 	});
 }
 
@@ -552,10 +610,11 @@ function indexNotExpressed(
 		: entry('Index', ` because the DDL emitter rejected it: ${refusal}`);
 }
 
-/** The schema cannot declare two UNIQUE constraints of one name (#1881). */
+/** The schema cannot declare two constraints of one name (#1881). */
 function uniqueNotExpressed(
 	table: TableIR,
 	constraint: UniqueConstraintIR,
+	casing: DbCasing,
 	answers: SchemaTranslationAnswers,
 ): NotExpressed | undefined {
 	const column = table.columns.find(
@@ -563,22 +622,46 @@ function uniqueNotExpressed(
 			unique === true &&
 			answers.uniqueConstraintName?.(table.name, name) === constraint.name,
 	);
-	return (
-		column && {
-			table: table.name,
-			kind: 'UNIQUE constraint',
-			name: constraint.name,
-			reason: `is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column ${JSON.stringify(column.name)}. Rename it in the database and export again to keep it.`,
-		}
-	);
+	const owner = column
+		? `UNIQUE constraint of column ${JSON.stringify(column.name)}`
+		: answers.primaryKeyName?.(table.name) === constraint.name &&
+				translatedPrimaryKey(table, casing) !== undefined
+			? 'primary key'
+			: undefined;
+	return owner === undefined
+		? undefined
+		: {
+				table: table.name,
+				kind: 'UNIQUE constraint',
+				name: constraint.name,
+				reason: `is left out of the schema: dbsp computes the same name for the ${owner}. Rename it in the database and export again to keep it.`,
+			};
 }
 
-/** `model` has no temporal foreign key: a schema cannot declare one. */
+/** A schema cannot declare a temporal key; introspection warns about each one. */
+export function withoutTemporalForeignKeys<T extends ModelIR>(source: T): T {
+	const tables = new Map(
+		[...source.tables].map(([name, table]) => [
+			name,
+			{
+				...table,
+				foreignKeys: table.foreignKeys.filter((fk) => fk.period !== true),
+			},
+		]),
+	);
+	return {
+		...source,
+		tables,
+		getTable: (name: string) => tables.get(name),
+	};
+}
+
 export function translateIntrospectedModel(
-	model: TranslatableModel,
+	source: TranslatableModel,
 	casing: DbCasing,
 	answers: SchemaTranslationAnswers = {},
 ): TranslatedSchema {
+	const model = withoutTemporalForeignKeys(source);
 	const relationNames = allocateRelationNames(model, casing);
 	const notExpressed: NotExpressed[] = [];
 	const keep = <T>(
@@ -641,7 +724,7 @@ export function translateIntrospectedModel(
 					({ columns, include = [] }) =>
 						[...columns, ...include].every((column) => columnNames.has(column)),
 				),
-				(constraint) => uniqueNotExpressed(table, constraint, answers),
+				(constraint) => uniqueNotExpressed(table, constraint, casing, answers),
 			),
 		].map((constraint) => translateUnique(constraint, casing));
 		const indexes = keep(table.indexes, (index) =>
@@ -665,4 +748,202 @@ export function translateIntrospectedModel(
 		constraints: Object.fromEntries(constraints),
 		notExpressed,
 	};
+}
+
+/** The warnings of an introspection that are true of the translated schema. */
+export function introspectionWarnings(
+	model: Partial<IntrospectionResult>,
+): readonly string[] {
+	// The translated schema has other relations than the introspected model.
+	const replaced = new Set(model.relationWarnings);
+	return (model.warnings ?? []).filter((warning) => !replaced.has(warning));
+}
+
+/** What a casing does to the names of the database that it does not give back. */
+export interface CasingChanges {
+	/** The names that become the name of something else. */
+	readonly refused: readonly string[];
+	/** The names that become a name the database does not have. */
+	readonly lost: readonly string[];
+}
+
+export function casingChanges(
+	names: {
+		readonly tables: Iterable<TableIR>;
+		readonly sequences?: Iterable<string>;
+		readonly catalog?: ReadonlyMap<string, readonly string[]> | undefined;
+	},
+	casing: DbCasing,
+	answers: SchemaTranslationAnswers = {},
+): CasingChanges {
+	const written =
+		answers.databaseName ??
+		((name: string) => getNamingPluginForDbCasing(casing).toDatabase(name));
+	const refused: string[] = [];
+	const lost: string[] = [];
+	const check = (
+		items: readonly { readonly name: string; readonly kind: string }[],
+		place: string,
+		taken: ReadonlySet<string>,
+		owner: string,
+	) => {
+		const claims = new Map<string, string>();
+		for (const { name, kind } of items) {
+			const becomes = written(schemaName(name, casing), casing);
+			if (becomes === name) continue;
+			const item = `${kind} ${JSON.stringify(name)}`;
+			const change = `${item}${place} becomes ${JSON.stringify(becomes)}`;
+			const other = claims.get(becomes);
+			if (taken.has(becomes)) refused.push(`${change}, the name of ${owner}`);
+			else if (other !== undefined) refused.push(`${change}, like ${other}`);
+			else {
+				claims.set(becomes, item);
+				lost.push(change);
+			}
+		}
+	};
+	const tables = [...names.tables];
+	const relations = [
+		...tables.map(({ name }) => ({ name, kind: 'table' })),
+		...[...(names.sequences ?? [])].map((name) => ({ name, kind: 'sequence' })),
+	];
+	check(
+		relations,
+		'',
+		new Set([
+			...relations.map(({ name }) => name),
+			...(names.catalog?.keys() ?? []),
+		]),
+		'another relation of the schema',
+	);
+	for (const table of tables)
+		check(
+			table.columns.map(({ name }) => ({ name, kind: 'column' })),
+			` of table ${JSON.stringify(table.name)}`,
+			new Set([
+				...table.columns.map(({ name }) => name),
+				...(names.catalog?.get(table.name) ?? []),
+			]),
+			'another column',
+		);
+	return { refused, lost };
+}
+
+/** A copy with other values, which keeps the properties that a spread loses. */
+function copyWith<T extends object>(source: T, values: Partial<T>): T {
+	return Object.defineProperties({} as T, {
+		...Object.getOwnPropertyDescriptors(source),
+		...Object.getOwnPropertyDescriptors(values),
+	});
+}
+
+/**
+ * The introspected model under the names of its translated schema, with the
+ * relations of that schema. Expressions stay the text of the database.
+ */
+export function renameIntrospectedModel(
+	source: ModelIR & {
+		readonly hierarchies?: IntrospectionResult['hierarchies'];
+	},
+	{ definition, constraints }: TranslatedSchema,
+	casing: DbCasing,
+): ModelIR {
+	const declared = schema(definition, constraints).model;
+	const rename = (name: string) => schemaName(name, casing);
+	const foreignKey = (fk: ForeignKeyIR): ForeignKeyIR => {
+		const { references } = fk;
+		const renamed = copyWith<ForeignKeyIR>(fk, {
+			columns: fk.columns.map(rename),
+			// A target in another schema keeps its database names.
+			references:
+				references.schema === undefined
+					? {
+							table: rename(references.table),
+							columns: references.columns.map(rename),
+						}
+					: references,
+			...(fk.onDeleteColumns && {
+				onDeleteColumns: fk.onDeleteColumns.map(rename),
+			}),
+		});
+		copyForeignKeyName(fk, renamed);
+		return renamed;
+	};
+	const table = (item: TableIR): TableIR => {
+		const columnNames = new Set(item.columns.map(({ name }) => name));
+		// These lists can also have expressions, which are not names.
+		const column = (name: string) =>
+			columnNames.has(name) ? rename(name) : name;
+		const { primaryKey, partition } = item;
+		const declaredTable = declared.getTable(rename(item.name));
+		return copyWith<TableIR>(item, {
+			name: rename(item.name),
+			columns: item.columns.map((value) =>
+				copyWith(value, { name: rename(value.name) }),
+			),
+			...(primaryKey !== undefined && {
+				primaryKey:
+					typeof primaryKey === 'string'
+						? rename(primaryKey)
+						: primaryKey.map(rename),
+			}),
+			foreignKeys: item.foreignKeys.map(foreignKey),
+			indexes: item.indexes.map((index) =>
+				copyWith(index, {
+					columns: index.columns.map(column),
+					...(index.include && { include: index.include.map(column) }),
+					...(index.opclass && {
+						opclass: Object.fromEntries(
+							Object.entries(index.opclass).map(([name, opclass]) => [
+								column(name),
+								opclass,
+							]),
+						),
+					}),
+				}),
+			),
+			...(partition && {
+				partition: { ...partition, columns: partition.columns.map(column) },
+			}),
+			...(declaredTable?.uniqueConstraints && {
+				uniqueConstraints: declaredTable.uniqueConstraints,
+			}),
+			...(declaredTable?.pseudoColumns && {
+				pseudoColumns: declaredTable.pseudoColumns,
+			}),
+		});
+	};
+	const tables = new Map(
+		[...source.tables.values()].map((item) => [rename(item.name), table(item)]),
+	);
+	const sequences =
+		source.sequences &&
+		new Map(
+			[...source.sequences.values()].map((item): [string, SequenceIR] => [
+				rename(item.name),
+				copyWith(item, { name: rename(item.name) }),
+			]),
+		);
+	const model = new ModelIRImpl(
+		tables,
+		new Map(declared.relations),
+		source.enums && new Map(source.enums),
+		source.extensions,
+		sequences,
+		// The foreign key has the full address of a table of another schema.
+		[...(source.externalTables ?? [])].filter((name) => !tables.has(name)),
+	);
+	const hierarchies = source.hierarchies?.map((hierarchy) => ({
+		...hierarchy,
+		nodeTable: rename(hierarchy.nodeTable),
+		...(hierarchy.edgeTable !== undefined && {
+			edgeTable: rename(hierarchy.edgeTable),
+		}),
+		parentColumn: rename(hierarchy.parentColumn),
+		...(hierarchy.childColumn !== undefined && {
+			childColumn: rename(hierarchy.childColumn),
+		}),
+		nodeIdColumn: rename(hierarchy.nodeIdColumn),
+	}));
+	return hierarchies ? Object.assign(model, { hierarchies }) : model;
 }

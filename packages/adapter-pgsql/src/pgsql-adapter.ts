@@ -72,6 +72,7 @@ import type {
 	PlanReport,
 	QueryIntent,
 	RecursivePlanReport,
+	SchemaTranslationAnswers,
 	SetOperationIntent,
 	TableIR,
 	TransactionBeginOptions,
@@ -598,6 +599,7 @@ function materializeExecutedResultRow(
 	}
 }
 
+import { pgSchemaTranslationAnswers } from './schema-translation.js';
 import {
 	compileSetOperationEnvelope as compileSetOperationEnvelopeImpl,
 	type SetOperationLeafCompiler,
@@ -5687,6 +5689,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/** PostgreSQL dialect capabilities for planner strategy selection */
 	get dialectCapabilities(): DialectCapabilities {
 		return POSTGRESQL_CAPABILITIES;
+	}
+
+	/** What a schema made from the introspected model asks of PostgreSQL. */
+	get schemaTranslation(): SchemaTranslationAnswers {
+		return pgSchemaTranslationAnswers;
 	}
 
 	/**

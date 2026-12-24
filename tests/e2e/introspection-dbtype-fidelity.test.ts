@@ -281,6 +281,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 	it('casts a batch to the public type of its column, named with or without its schema', async () => {
 		const pool = await getTestPool();
 		const target = 'dbsp_285_batch_target';
+		const table = 'dbsp_285BatchTarget';
 		const shadow = 'dbsp_285_batch_shadow';
 		const reset = `DROP TABLE IF EXISTS public.${target}; DROP DOMAIN IF EXISTS public.dbsp_285_short; DROP SCHEMA IF EXISTS ${shadow} CASCADE;`;
 		await pool.query(`${reset}
@@ -309,10 +310,10 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 					['integer', ...types],
 				);
 			const insert = (id: number, types: readonly string[]) =>
-				orm.insert(target).from(batch(id, types));
+				orm.insert(table).from(batch(id, types));
 			const upsert = (id: number, types: readonly string[]) =>
 				orm
-					.upsert(target)
+					.upsert(table)
 					.from(batch(id, types))
 					.onConflict(['id'])
 					.doNothing();
@@ -333,13 +334,13 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 				'dbsp_285_other',
 			]) {
 				const types = [PUBLIC_ENUM_TYPE, foreign];
-				const refusal = `the batch column 'code' has type ${foreign}, but ${target}.code is public.dbsp_285_short`;
+				const refusal = `the batch column 'code' has type ${foreign}, but ${table}.code is public.dbsp_285_short`;
 				expect(() => insert(9, types).dump()).toThrow(refusal);
 				expect(() => upsert(9, types).dump()).toThrow(refusal);
 			}
 			await insert(1, bare).execute();
 			await orm
-				.insert(target)
+				.insert(table)
 				.from(
 					orm.batchValues(
 						[
@@ -402,7 +403,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 				}),
 			});
 			const query = orm
-				.select(target)
+				.select('dbsp_285Ranges')
 				.columns(['id'])
 				.where(rangeOverlaps('span', { lower: 4, upper: 6 }));
 			expect(query.dump().sql).toBe(

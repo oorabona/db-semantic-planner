@@ -1086,6 +1086,8 @@ void dbSchema.tables.parents.child;
 					'nodes.descendants': 'hasMany parent_id to nodes by id',
 				},
 				after: {
+					'nodes.parent_nodes': 'belongsTo parent_id to nodes by id',
+					'nodes.children_ref': 'hasMany parent_id to nodes by id',
 					'nodes.children_5920abd3': 'belongsTo parent_id to owners by id',
 					'owners.parent_nodes': 'hasMany parent_id to nodes by id',
 				},
@@ -1101,7 +1103,12 @@ void dbSchema.tables.parents.child;
 					'nodes.ancestors': 'hasMany parent_id to nodes by id',
 					'nodes.descendants': 'hasMany parent_id to nodes by id',
 				},
-				after: {},
+				after: {
+					'nodes.a_code_parent': 'belongsTo parent_id to nodes by code',
+					'nodes.a_code_children': 'hasMany parent_id to nodes by code',
+					'nodes.z_self_parent': 'belongsTo parent_id to nodes by id',
+					'nodes.z_self_children': 'hasMany parent_id to nodes by id',
+				},
 			},
 			{
 				title: 'a key whose column has the constraint name of another',
@@ -1124,25 +1131,6 @@ void dbSchema.tables.parents.child;
 					'owners.z_owner_2_things': 'hasMany z_owner_2_id to things by id',
 					'things_2.z_owner': 'belongsTo z_owner_id to owners by id',
 					'owners.z_owner_things_2': 'hasMany z_owner_id to things_2 by id',
-				},
-			},
-			{
-				title: 'a key with the last name that a hierarchy had',
-				tables: `
-					CREATE TABLE $S.owners (id integer PRIMARY KEY);
-					CREATE TABLE $S.nodes (id integer PRIMARY KEY, parent integer, parent_ref integer, parent_nodes integer, z_self_parent integer,
-						parent_owners integer, parent_id integer CONSTRAINT z_self REFERENCES $S.nodes)`,
-				added: `ALTER TABLE $S.nodes ADD CONSTRAINT z_self_parent_29f0909b FOREIGN KEY (parent_id) REFERENCES $S.owners`,
-				before: {
-					'nodes.z_self_parent_29f0909b': 'belongsTo parent_id to nodes by id',
-					'nodes.children': 'hasMany parent_id to nodes by id',
-					'nodes.ancestors': 'hasMany parent_id to nodes by id',
-					'nodes.descendants': 'hasMany parent_id to nodes by id',
-				},
-				after: {
-					'nodes.z_self_parent_29f0909b_189cf45c':
-						'belongsTo parent_id to owners by id',
-					'owners.parent_nodes': 'hasMany parent_id to nodes by id',
 				},
 			},
 			{
@@ -1392,6 +1380,25 @@ void dbSchema.tables.parents.child;
 				expect(written).toBe('previous export');
 			},
 		);
+
+		it('refuses the export when a key could have the last name of a hierarchy', async () => {
+			const source = await emptySchema();
+			await (await getTestPool()).query(`
+				CREATE TABLE "${source}".owners (id integer PRIMARY KEY);
+				CREATE TABLE "${source}".nodes (id integer PRIMARY KEY, parent integer, parent_ref integer, parent_nodes integer, z_self_parent integer,
+					parent_owners integer, parent_id integer CONSTRAINT z_self REFERENCES "${source}".nodes);
+				ALTER TABLE "${source}".nodes ADD CONSTRAINT z_self_parent_29f0909b FOREIGN KEY (parent_id) REFERENCES "${source}".owners;
+			`);
+			const { result, written } = await introspectInto(source, [
+				'--db-casing',
+				'preserve',
+			]);
+			expect(result.status).toBe(1);
+			expect(result.stderr.trim()).toBe(
+				'❌ No relation name is left on table "nodes" for one of its foreign keys. These names are not free: parent, parent_ref, parent_nodes, z_self_parent, z_self_parent_29f0909b. Rename the constraint of the foreign key: the last name comes from it.',
+			);
+			expect(written).toBe('previous export');
+		});
 
 		it.each([
 			['a', 'b'],
@@ -2465,6 +2472,7 @@ void dbSchema.tables.parents.child;
 				await copyInto(
 					target,
 					schema(introspected.definition, introspected.constraints).model,
+					'snake_case',
 				);
 				expect(await readForeignKeys(pool, target)).toEqual([
 					{
