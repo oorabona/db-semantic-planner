@@ -172,7 +172,11 @@ type EveryColumn = typeof EVERY_COLUMN;
  */
 type EntryKey<TSource extends RowSource, E> = E extends string
 	? E extends keyof TSource['row']
-		? E
+		? E extends '*'
+			? string extends keyof TSource['row']
+				? EveryColumn
+				: E
+			: E
 		: KnownName<E> extends null
 			? EveryColumn | null
 			: EveryColumn

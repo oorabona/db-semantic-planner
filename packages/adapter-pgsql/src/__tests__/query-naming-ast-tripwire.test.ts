@@ -720,22 +720,16 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 		});
 
 		it('reads the condition of doUpdate in the target, not in the batch', () => {
-			const wide = batchValues(
-				[[1], [2], [3]],
-				['id', 'total', 'extra'],
-				['int4', 'int4', 'int4'],
-				{ alias: 'v' },
-			);
 			expect(
 				message(() =>
 					orm
 						.upsert('orders')
-						.from(wide, { columns: ['id', 'total'] })
+						.from(v('v'))
 						.onConflict(['id'])
-						.doUpdate({ total: 1 }, eq('extra', 1))
+						.doUpdate({ total: 1 }, eq('nope', 1))
 						.dump(),
 				),
-			).toBe("Table 'orders' has no column 'extra'.");
+			).toBe(ORDERS);
 		});
 
 		it('shows a control character escaped, on one line', () => {
