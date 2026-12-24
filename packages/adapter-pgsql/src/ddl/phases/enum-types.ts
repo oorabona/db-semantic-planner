@@ -10,7 +10,7 @@
 import { assertDeclaredEnumMapIdentity } from '@dbsp/core/internal';
 import { sqlStringLiteral } from '../../sql-string-literal.js';
 import { type PhaseContext, sup } from './types.js';
-import { quoteIdent as quoteId, validateEnumLabel } from './utils.js';
+import { qualifyEnumType, validateEnumLabel } from './utils.js';
 
 /**
  * Generate CREATE TYPE ... AS ENUM statements for all enum types in the schema.
@@ -29,14 +29,7 @@ export function generateEnumTypesPhase(ctx: PhaseContext): string[] {
 	assertDeclaredEnumMapIdentity(schema.enums);
 	const statements: string[] = [];
 	for (const [, enumDef] of schema.enums) {
-		const effectiveSchema =
-			schemaName !== undefined ? schemaName : enumDef.schema;
-		const enumName =
-			effectiveSchema &&
-			effectiveSchema !== 'public' &&
-			effectiveSchema !== 'pg_catalog'
-				? `${quoteId(effectiveSchema, 'schema')}.${quoteId(enumDef.name, 'table')}`
-				: quoteId(enumDef.name, 'table');
+		const enumName = qualifyEnumType(enumDef, schemaName);
 		// Validate each enum value against NUL/control-char injection before emission
 		const values = enumDef.values
 			.map((v) => {

@@ -210,7 +210,7 @@ describe('db-type utilities', () => {
 				),
 			},
 			{
-				label: 'target public stays bare',
+				label: 'target public qualifies',
 				dbType: renderColumnDbType({
 					name: 'state',
 					type: 'string',
@@ -297,7 +297,7 @@ describe('db-type utilities', () => {
 				dbType: '"tenant_1".status',
 			},
 			{ label: 'absolute public qualifies', dbType: '"public".status' },
-			{ label: 'target public stays bare', dbType: 'status' },
+			{ label: 'target public qualifies', dbType: '"public".status' },
 			{ label: 'built-in stays verbatim', dbType: 'numeric(10,2)' },
 			{
 				label: 'array and modifier are preserved',
