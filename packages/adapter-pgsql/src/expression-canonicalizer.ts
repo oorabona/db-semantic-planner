@@ -78,7 +78,7 @@ export interface IndexPredicateCanonicalizationWarning {
 	readonly message: string;
 	readonly cause: unknown;
 	readonly outcome: 'unavailable' | 'rejected' | 'refused';
-	/** This predicate has no canonical text. Other expressions may still have one. */
+	/** No canonical text is used for this predicate: its input text is compared, or the comparison is refused. */
 	readonly comparison: 'raw';
 	readonly side?: 'desired' | 'database';
 }
@@ -105,7 +105,7 @@ export interface CanonicalizeCheckConstraintsOptions {
 
 export interface CanonicalizeExpressionSurfacesOptions
 	extends Omit<CanonicalizeCheckConstraintsOptions, 'onWarning'> {
-	/** Called when PostgreSQL cannot canonicalise a CHECK or column default. */
+	/** Called when a CHECK, a column default or an index predicate is not canonicalised. */
 	readonly onWarning?: (warning: ExpressionCanonicalizationWarning) => void;
 }
 
