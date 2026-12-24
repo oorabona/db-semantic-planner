@@ -70,6 +70,7 @@ export function classifyGeneratedMutation(
 		kind === 'partition_change' ||
 		kind === 'undeclared_partition' ||
 		kind === 'enum_value_removal' ||
+		kind === 'enum_value_order' ||
 		kind === 'extension_schema_mismatch' ||
 		kind === 'unique_constraint_mismatch'
 	)

@@ -1392,6 +1392,7 @@ describe('PostgreSQL generated managed-step manifest', () => {
 		'drop_policy',
 		'add_comment',
 		'drop_comment',
+		'enum_value_order',
 	] as const)(
 		'OBL-RUN9 refuses non-declarable %s before any manifest address exists',
 		(kind) => {

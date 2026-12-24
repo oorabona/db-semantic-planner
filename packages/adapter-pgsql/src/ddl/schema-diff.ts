@@ -143,8 +143,9 @@ export type ChangeKind =
 	| 'create_enum'
 	| 'alter_enum_add_value'
 	| 'drop_enum'
-	// Diagnostic-only: needs a data migration, refuses to render
+	// Diagnostic-only: need a data migration, refuse to render
 	| 'enum_value_removal'
+	| 'enum_value_order'
 	// Column enhancements
 	| 'alter_column_collation'
 	| 'alter_column_identity'
@@ -361,8 +362,17 @@ export class ReferencedKeyRemovalError extends Error {
 }
 
 /** Whether a change can only be made by a data migration the caller writes. */
+/** Labels as PostgreSQL writes literals, so that each label keeps its boundaries. */
+function labelList(labels: readonly string[]): string {
+	return labels.map((label) => `'${label.replaceAll("'", "''")}'`).join(', ');
+}
+
 export function needsDataMigration({ kind }: SchemaChange): boolean {
-	return kind === 'partition_change' || kind === 'enum_value_removal';
+	return (
+		kind === 'partition_change' ||
+		kind === 'enum_value_removal' ||
+		kind === 'enum_value_order'
+	);
 }
 
 /**
@@ -3479,22 +3489,53 @@ function compareEnums(
 		} else {
 			// Exists in both → check for new values
 			const dbEnum = dbEnums.get(name)!;
-			// Find values in schema that are not in DB → add
+			const dbLabels = new Set(dbEnum.values);
+			const declaredLabels = new Set(enumDef.values);
+			// Find values in schema that are not in DB → add. A value goes after the
+			// declared one before it, which exists or is added first; the first value
+			// goes before the first declared value the database has.
 			for (let i = 0; i < enumDef.values.length; i++) {
 				const val = enumDef.values[i]!;
-				if (!dbEnum.values.includes(val)) {
+				if (!dbLabels.has(val)) {
 					const prevVal = i > 0 ? enumDef.values[i - 1] : undefined;
+					const nextVal =
+						prevVal === undefined
+							? enumDef.values.find((value) => dbLabels.has(value))
+							: undefined;
+					const position =
+						prevVal !== undefined
+							? { after: prevVal }
+							: nextVal !== undefined
+								? { before: nextVal }
+								: {};
 					changes.push({
 						kind: 'alter_enum_add_value',
 						table: '',
 						destructive: false,
-						details: `Add value '${val}' to enum "${name}"${prevVal ? ` after '${prevVal}'` : ''}`,
-						meta: { enum: enumDef, value: val, after: prevVal },
+						details: `Add value '${val}' to enum "${name}"${prevVal !== undefined ? ` after '${prevVal}'` : nextVal !== undefined ? ` before '${nextVal}'` : ''}`,
+						meta: { enum: enumDef, value: val, ...position },
 					});
 				}
 			}
+			// PostgreSQL sorts and compares an enum by the order of its labels, and
+			// has no statement that moves an existing label.
+			const declaredOrder = enumDef.values.filter((value) =>
+				dbLabels.has(value),
+			);
+			const dbOrder = dbEnum.values.filter((value) =>
+				declaredLabels.has(value),
+			);
+			if (declaredOrder.some((value, index) => dbOrder[index] !== value)) {
+				changes.push({
+					kind: 'enum_value_order',
+					table: '',
+					destructive: true,
+					details: `Cannot reorder enum "${name}": the labels that the database and the schema both hold are in the order (${labelList(dbOrder)}) in the database and (${labelList(declaredOrder)}) in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index`,
+					meta: { enum: dbEnum, declaredOrder, dbOrder },
+				});
+			}
 			const removedValues = dbEnum.values.filter(
-				(value) => !enumDef.values.includes(value),
+				(value) => !declaredLabels.has(value),
 			);
 			if (removedValues.length > 0) {
 				changes.push({
@@ -3952,6 +3993,7 @@ function buildSummary(changes: readonly SchemaChange[]): DiffSummary {
 			case 'alter_enum_add_value':
 			case 'drop_enum':
 			case 'enum_value_removal':
+			case 'enum_value_order':
 				// ENUM changes are schema-level; not counted in table/column/index summaries
 				break;
 			case 'alter_column_collation':
