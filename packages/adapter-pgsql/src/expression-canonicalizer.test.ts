@@ -166,8 +166,14 @@ describe('owned CHECK rendering', () => {
 	});
 
 	it('reports canonical definition and validation state without exposing rendered text', async () => {
+		const readBack = [
+			' SELECT (state > 0) AS dbsp_expression\n   FROM owned_table dbsp_row;',
+			' SELECT (state < 0) AS dbsp_expression\n   FROM owned_table dbsp_row;',
+		];
 		const scope = {
 			executeRaw: async (sql: string) => {
+				if (sql.includes('pg_get_viewdef'))
+					return [{ definition: readBack.shift() }];
 				if (sql.includes("current_setting('search_path')"))
 					return [{ search_path: 'app, public' }];
 				if (sql.includes('SELECT pg_catalog.to_regclass'))
@@ -292,6 +298,7 @@ class FakePgClient {
 	readonly canonicalDatabaseExpressions = new Map<string, string>();
 	readonly canonicalDefaults = new Map<string, string>();
 	readonly canonicalPredicates = new Map<string, string>();
+	readonly viewDefinitions = new Map<string, string>();
 	canonicalPredicateFallback: string | undefined;
 	canonicalPredicateFromCreateIndex = false;
 	requiredPredicateSearchPathSchema: string | undefined;
@@ -376,6 +383,22 @@ class FakePgClient {
 				throw new Error(`relation "${tempTableName}" already exists`);
 			}
 			this.tempTables.add(tempTableName);
+		}
+		const createViewMatch =
+			/^CREATE TEMP VIEW "([^"]+)" AS (SELECT .+? AS dbsp_expression)(?: FROM (.+))?$/u.exec(
+				normalized,
+			);
+		if (createViewMatch)
+			this.viewDefinitions.set(
+				createViewMatch[1]!,
+				createViewMatch[3] === undefined
+					? ` ${createViewMatch[2]};`
+					: ` ${createViewMatch[2]}\n   FROM ${createViewMatch[3]};`,
+			);
+		if (normalized.startsWith('SELECT pg_catalog.pg_get_viewdef(')) {
+			const definition = this.viewDefinitions.get(String(parameters?.[0]));
+			if (definition === undefined) throw new Error('unknown view');
+			return fakeQueryResult([{ definition }]);
 		}
 		const createIndexMatch =
 			/^CREATE INDEX "([^"]+)" ON "([^"]+)" \(\(1\)\) WHERE (.+)$/u.exec(

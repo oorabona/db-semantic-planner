@@ -195,7 +195,7 @@ describe('#877 correlated recursive includes', () => {
 				title: 'CEO',
 				departmentId: 1,
 				managerId: null,
-				hireDate: '2020-01-15',
+				hireDate: new Date('2020-01-15T00:00:00'),
 				salary: '250000.00',
 			},
 			{
@@ -205,7 +205,7 @@ describe('#877 correlated recursive includes', () => {
 				title: 'VP Engineering',
 				departmentId: 1,
 				managerId: 1,
-				hireDate: '2020-03-01',
+				hireDate: new Date('2020-03-01T00:00:00'),
 				salary: '200000.00',
 			},
 			{
@@ -215,7 +215,7 @@ describe('#877 correlated recursive includes', () => {
 				title: 'VP Product',
 				departmentId: 2,
 				managerId: 1,
-				hireDate: '2020-06-15',
+				hireDate: new Date('2020-06-15T00:00:00'),
 				salary: '190000.00',
 			},
 			{
@@ -225,7 +225,7 @@ describe('#877 correlated recursive includes', () => {
 				title: 'Engineering Director',
 				departmentId: 1,
 				managerId: 2,
-				hireDate: '2021-01-10',
+				hireDate: new Date('2021-01-10T00:00:00'),
 				salary: '170000.00',
 			},
 			{
@@ -235,7 +235,7 @@ describe('#877 correlated recursive includes', () => {
 				title: 'Product Director',
 				departmentId: 2,
 				managerId: 3,
-				hireDate: '2021-04-20',
+				hireDate: new Date('2021-04-20T00:00:00'),
 				salary: '160000.00',
 			},
 		];
