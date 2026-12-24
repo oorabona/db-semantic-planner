@@ -338,8 +338,8 @@ describe('query-executor', () => {
 
 describe('handleExecuteNQL — included rows', () => {
 	it.each([
-		['offset', 1, 'OFFSET'],
-		// Past 10,000 rows, a page starts after the last value of the order.
+		['offset', 2, 'OFFSET'],
+		// After this many rows, a page starts after the last value of the order.
 		['keyset', 10_000, '"id" >'],
 	] as const)(
 		'shows the text of an included date on each page (%s)',
@@ -363,11 +363,17 @@ describe('handleExecuteNQL — included rows', () => {
 				.fn()
 				.mockResolvedValueOnce({
 					rows: Array.from({ length: maxRows + 1 }, (_, index) =>
-						row(index + 1, '2026-01-02'),
+						row(index + 1, index === 1 ? '2026-01-04' : '2026-01-02'),
 					),
 					fields,
 				})
-				.mockResolvedValue({ rows: [row(2, '2026-01-03')], fields });
+				.mockResolvedValue({
+					rows: [
+						row(maxRows + 1, '2026-01-03'),
+						row(maxRows + 2, '2026-01-05'),
+					],
+					fields,
+				});
 			const first = await mod.handleExecuteNQL(
 				{
 					connectionId: 'c1',
@@ -378,16 +384,17 @@ describe('handleExecuteNQL — included rows', () => {
 				async () => model,
 			);
 			expect(first.rows).toHaveLength(maxRows);
-			expect(first.rows[0]).toEqual({
-				id: 1,
-				sales_json: [{ day: '2026-01-02' }],
-			});
+			expect(first.rows.slice(0, 2)).toEqual([
+				{ id: 1, sales_json: [{ day: '2026-01-02' }] },
+				{ id: 2, sales_json: [{ day: '2026-01-04' }] },
+			]);
 			const next = await mod.handleFetchMore(
-				{ cursorId: first.cursorId!, maxRows: 1 },
+				{ cursorId: first.cursorId!, maxRows: 2 },
 				() => ({ query }) as never,
 			);
 			expect(next.rows).toEqual([
-				{ id: 2, sales_json: [{ day: '2026-01-03' }] },
+				{ id: maxRows + 1, sales_json: [{ day: '2026-01-03' }] },
+				{ id: maxRows + 2, sales_json: [{ day: '2026-01-05' }] },
 			]);
 			expect(query.mock.lastCall?.[0]).toContain(marker);
 		},

@@ -995,6 +995,35 @@ describe('the text that carries a value of an included row', () => {
 			statementExecuted: true,
 		});
 	});
+	it('leaves a text that looks like a typed value', async () => {
+		const db = schema({
+			shops: { id: { type: 'integer', primaryKey: true } },
+			sales: {
+				id: { type: 'integer', primaryKey: true },
+				shopId: ref('shops', { inverse: 'sales' }),
+				label: 'text',
+				note: { type: 'string', dbType: 'text[]' },
+			},
+		});
+		const query = vi.fn().mockResolvedValue({
+			rows: [[1, [{ label: '(1082,2026-01-02)', note: '(25,plain)' }]]],
+			rowCount: 1,
+			fields: [{ name: 'id' }, { name: 'sales_json' }],
+		});
+		const pool = { query, connect: vi.fn() } as unknown as Pool;
+		const rows = await createOrm({
+			schema: db,
+			adapter: createPgAdapter(pool, { model: db.model }),
+		})
+			.select('shops')
+			.include('sales', {
+				select: { type: 'fields', fields: ['label', 'note'] },
+			})
+			.all();
+		expect(rows).toEqual([
+			{ id: 1, sales: [{ label: '(1082,2026-01-02)', note: 'plain' }] },
+		]);
+	});
 	it('names the whole path of a nested include', async () => {
 		const nested = schema({
 			regions: { id: { type: 'integer', primaryKey: true } },

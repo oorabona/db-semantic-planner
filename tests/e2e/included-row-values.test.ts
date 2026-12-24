@@ -244,7 +244,7 @@ beforeAll(async () => {
 		INSERT INTO ${SCOPE}.shops VALUES (1, '2026-01-02'), (2, NULL);
 		INSERT INTO ${SCOPE}.sales VALUES
 			(1, 1, ${WIDE}, '2026-01-02 03:04:05+00', '2026-05-06'),
-			(2, 1, 1, '2026-01-03 03:04:05+00', '2026-05-07'),
+			(2, 1, 2, '2026-01-03 03:04:05+00', '2026-05-07'),
 			(3, 2, 2, '2026-01-04 03:04:05+00', '2026-05-08'),
 			(4, 2, 3, '2026-01-05 03:04:05+00', '2026-05-09');
 	`);
@@ -303,6 +303,8 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 		} = { ...VALUES, ...documents } as Row;
 		expect(rest).toEqual(expected);
 		expect(Object.is(full?.dbl_zero, -0)).toBe(true);
+		// The driver returns an interval with its methods.
+		expect(full?.span.toISO()).toBe('P0Y0M1DT2H0M0S');
 		expect(typed(empty)).toStrictEqual(NULLS);
 	};
 
@@ -310,6 +312,13 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 		const rows = await orm.select('leaves').orderBy('id').all();
 		check(rows[0], rows[1]);
 		expect(rows[0].doc).toEqual({ ...VALUES, ...documents }.doc);
+	});
+
+	it('reads the same values with a bound filter', async () => {
+		const query = orm.select('leaves').include('mid');
+		const [full] = await query.where(eq('id', 1)).all();
+		const [empty] = await query.where(eq('id', 2)).all();
+		check(full.mid, empty.mid);
 	});
 
 	describe.each(['json_agg', 'lateral', 'join'] as const)('%s', (strategy) => {
@@ -362,6 +371,7 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 				.orderBy('id')
 				.all();
 			const reports = flat ? rows[0].reports : descendants(rows[0]);
+			check(byId(reports, 1), byId(reports, 2));
 			check(byId(reports, 3), byId(reports, 2));
 			check(byId(reports, 4), byId(reports, 5));
 		},
@@ -376,7 +386,7 @@ describe('included rows by entry point', () => {
 			amount: WIDE,
 			at: new Date('2026-01-02T03:04:05.000Z'),
 		},
-		{ id: 2, shopId: 1, amount: 1n, at: new Date('2026-01-03T03:04:05.000Z') },
+		{ id: 2, shopId: 1, amount: 2n, at: new Date('2026-01-03T03:04:05.000Z') },
 	];
 	const shop = { id: 1, opened: new Date(2026, 0, 2), sales };
 	const read = async () =>
@@ -453,7 +463,7 @@ describe('included rows by entry point', () => {
 		const totals = {
 			id: 2,
 			shopId: 1,
-			total: '9007199254740994',
+			total: '9007199254740995',
 			latest: new Date('2026-01-03T03:04:05.000Z'),
 			n: 2n,
 		};
@@ -533,8 +543,9 @@ describe('the client that runs the statement', () => {
 				.columns(['id'])
 				.where(eq('id', 1));
 			const first = await pool.connect();
+			held.push(first);
 			const second = await pool.connect();
-			held.push(first, second);
+			held.push(second);
 			first.setTypeParser(1082, 'text', (value) => `first:${value}`);
 			second.setTypeParser(1082, 'text', (value) => `second:${value}`);
 			held.pop()?.release();
