@@ -526,6 +526,41 @@ describe('Column Validation', () => {
 			expect(compile(input, schema).errors).toEqual([]);
 		});
 
+		it('carries the row that the name of a table reads', () => {
+			const condition = (where: string) => {
+				let node = compile(`users | where ${where}`, schema).ast?.query
+					?.where as { kind: string; where?: unknown };
+				while (node.kind === 'relationFilter') node = node.where as typeof node;
+				return node;
+			};
+			expect(
+				condition("some(orders as o, some(products as p, users.email = 'x'))"),
+			).toEqual({
+				kind: 'comparison',
+				field: 'email',
+				row: 2,
+				operator: 'eq',
+				value: 'x',
+			});
+			expect(
+				condition(
+					'some(orders as o, some(products as p, p.name = users.email))',
+				),
+			).toEqual({
+				kind: 'comparison',
+				field: 'name',
+				operator: 'eq',
+				value: { kind: 'fieldRef', column: 'email', scope: 'outer', row: 2 },
+			});
+			// The related row itself: a column of the tested row carries nothing.
+			expect(condition("some(orders, orders.status = 'x')")).toEqual({
+				kind: 'comparison',
+				field: 'status',
+				operator: 'eq',
+				value: 'x',
+			});
+		});
+
 		it.each(['count(*) > 1', 'sum(total) > 1'])(
 			'refuses the aggregate %s in the condition of a quantifier',
 			(condition) => {

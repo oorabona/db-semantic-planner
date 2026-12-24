@@ -553,6 +553,9 @@ interface MovedField {
 	};
 }
 
+/** The alias of the row a quantifier tests, by the scope it opens. */
+const predicateAliases = new WeakMap<readonly ResolvedRange[], string>();
+
 /** Resolve a condition with explicit current, visible and enclosing query ranges. */
 export function resolveConditionContext(
 	where: WhereIntent | undefined,
@@ -795,11 +798,6 @@ export function resolveConditionContext(
 		readonly ResolvedRange[],
 		ReadonlyMap<string, ResolvedRange>
 	>();
-	/** The scopes that relation predicates open, with the alias of their row. */
-	const predicateAliases = new Map<
-		readonly ResolvedRange[],
-		string | undefined
-	>();
 	const relationsOf = new Map<
 		readonly ResolvedRange[],
 		RelationRanges | undefined
@@ -1018,7 +1016,7 @@ export function resolveConditionContext(
 			? registerOuterOperandModel(operand, modelFor(range))
 			: operand;
 	};
-	/** The row an NQL name reads, its scope, and the names that follow it. */
+	/** The row an NQL name reads, the scopes from it outwards, and what follows. */
 	const rowOf = (
 		name: string,
 		at: WhereFieldRow,
@@ -1026,9 +1024,7 @@ export function resolveConditionContext(
 		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
 	) => {
-		const scopes = [ranges];
-		while (predicateAliases.has(scopes.at(-1)!) && enclosing[scopes.length - 1])
-			scopes.push(enclosing[scopes.length - 1]!);
+		const scopes = [ranges, ...enclosing];
 		const range = (index: number) =>
 			index === 0 ? current : scopes[index]![0]!;
 		const { row, names, byTable } = namedRow(
@@ -1038,8 +1034,21 @@ export function resolveConditionContext(
 				table: range(index).table,
 				alias: predicateAliases.get(scope),
 			})),
+			(table, relation) => {
+				const model = modelFor(current);
+				return (
+					model !== undefined &&
+					findDeclaredRelation(model, table, relation) !== undefined
+				);
+			},
 		);
-		return { row, names, byTable, range: range(row), scope: scopes[row]! };
+		return {
+			row,
+			names,
+			byTable,
+			range: range(row),
+			scopes: scopes.slice(row),
+		};
 	};
 	const pathFor = (
 		source: ResolvedRange,
@@ -1539,10 +1548,8 @@ export function resolveConditionContext(
 		}
 		const innerRanges = [target, ...includes.map((i) => i.range)];
 		writtenQualifiers.set(innerRanges, includeQualifiers);
-		predicateAliases.set(
-			innerRanges,
-			node.kind === 'relationFilter' ? node.alias : undefined,
-		);
+		if (node.kind === 'relationFilter' && node.alias !== undefined)
+			predicateAliases.set(innerRanges, node.alias);
 		if (included.length > 0)
 			relationsOf.set(
 				innerRanges,
@@ -2009,18 +2016,11 @@ export function resolveConditionContext(
 			const read = rowOf(node.field, node, current, ranges, enclosing);
 			const relations = read.names.slice(0, -1);
 			const field = read.names.at(-1)!;
-			// A joined row can be named where a table can, after the rows themselves.
-			const joined =
-				node.rowByName && !read.byTable && relations.length > 0
-					? matchQualifier(relations[0]!, read.scope, false)
-					: undefined;
-			if (joined) relations.shift();
-			const start = joined ?? read.range;
 			return relations.length === 0
-				? visit(node, start, ranges, enclosing, move(field))
+				? visit(node, read.range, ranges, enclosing, move(field))
 				: relation(
 						{ kind: 'exists', relation: relations.join('.') },
-						start,
+						read.range,
 						ranges,
 						enclosing,
 						relations,
@@ -2135,7 +2135,7 @@ export function resolveConditionContext(
 				isFieldRef(value)
 			) {
 				if (value.row !== undefined || value.rowByName) {
-					const { row, names, byTable, range, scope } = rowOf(
+					const { row, names, byTable, range, scopes } = rowOf(
 						value.column,
 						value,
 						at.current,
@@ -2148,8 +2148,8 @@ export function resolveConditionContext(
 							`'${escapeDiagnosticText(name)}' is a relation path, and a compared value is a column of one row. Put the path on the left side.`,
 						);
 					return row === 0
-						? column(name, range, scope, at.enclosing)
-						: column(name, range, scope, [scope], true);
+						? column(name, range, scopes[0]!, at.enclosing)
+						: column(name, range, scopes[0]!, scopes, true);
 				}
 				return rightColumn(
 					value.alias ? `${value.alias}.${value.column}` : value.column,

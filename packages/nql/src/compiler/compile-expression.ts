@@ -7,7 +7,6 @@
 import type {
 	ExpressionIntent,
 	ParamIntent,
-	QueryIntent,
 	WhereAnyIntent,
 	WhereComparisonIntent,
 	WhereExpressionIntent,
@@ -35,7 +34,7 @@ import type {
 	NqlRelationFilterExpression,
 	NqlUnaryExpression,
 } from '../parser/ast.js';
-import { compileNestedQuery } from './compile-query.js';
+import { compileSubquery } from './compile-query.js';
 import { expressionToOperand } from './compile-select.js';
 import { expandDateRange, isDateRangePattern } from './date-range-patterns.js';
 import {
@@ -418,11 +417,7 @@ function compileMembership(
 	} else if ('type' in inExpr.values && inExpr.values.type === 'subquery') {
 		// Subquery is a full QueryIntent — contextual validation at adapter level
 		// Subqueries in IN clauses are always simple queries, never set operations.
-		const subquery = compileNestedQuery(
-			inExpr.values.query,
-			ctx,
-			fns,
-		) as QueryIntent;
+		const subquery = compileSubquery(inExpr.values.query, ctx, fns);
 
 		// Subquery branch: omit `values` per XOR constraint on WhereInIntent
 		const result: WhereInIntent = {

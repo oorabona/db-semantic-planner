@@ -1877,6 +1877,51 @@ describe('NQL Compiler - SPEC-002: Cross-Table Relation Filters', () => {
 			} satisfies FieldRef);
 		});
 
+		it.each([
+			// A quantifier without an alias counts as a row too.
+			['some(teams as t, some(members, t.id = 1))', { field: 'id', row: 1 }],
+			[
+				'some(teams as t, some(members, some(badges, t.id = 1)))',
+				{ field: 'id', row: 2 },
+			],
+			['some(teams as t, id = 1)', { field: 'id', row: 1 }],
+			['some(teams as t, t.id = 1)', { field: 'id' }],
+			['some(teams as t, t.owner.id = 1)', { field: 'owner.id', row: 0 }],
+			[
+				'some(teams as t, owner.id = 1)',
+				{ field: 'owner.id', row: 1, rowByName: true },
+			],
+		])(
+			'carries the row of the tested name, not its alias: %s',
+			(where, name) => {
+				let inner = compileNql(`departments | where ${where}`).query!.where as
+					| WhereRelationFilterIntent
+					| WhereComparisonIntent;
+				while (inner.kind === 'relationFilter')
+					inner = inner.where as typeof inner;
+				expect(inner).toEqual({
+					kind: 'comparison',
+					operator: 'eq',
+					value: 1,
+					...name,
+				});
+			},
+		);
+
+		it('counts the rows to a compared name through a quantifier without an alias', () => {
+			const outer = compileNql(
+				'departments | where some(teams as t, some(members, some(badges as b, b.id > t.id)))',
+			).query!.where as WhereRelationFilterIntent;
+			const members = outer.where as WhereRelationFilterIntent;
+			const badges = members.where as WhereRelationFilterIntent;
+			expect((badges.where as WhereComparisonIntent).value).toEqual({
+				kind: 'fieldRef',
+				column: 'id',
+				scope: 'outer',
+				row: 2,
+			} satisfies FieldRef);
+		});
+
 		it('preserves literal values in non-aliased relation filters', () => {
 			// some(orders).status = 'shipped' → literal value, not FieldRef
 			const nql = "users | where some(orders).status = 'shipped'";

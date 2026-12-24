@@ -88,12 +88,18 @@ export function predicateScopes(
  * The row a name is read from, as an index in `scopes`, and the relations and
  * column that follow. The first word of a `rowByName` name can be the table of
  * a row. As in SQL, an alias takes the place of that name, so the nearest row
- * of the table without an alias is read; the nearest one, if each has an alias.
+ * of the table without an alias is read. A single row of the table is read even
+ * if it has an alias; between several that each have one, the name is refused.
+ *
+ * A `rowByName` name of row 0 is written in a quantifier without an alias. It
+ * reads the related row first: its own table, then its relations. A table
+ * around it comes after.
  */
 export function namedRow(
 	name: string,
 	{ row = 0, rowByName }: WhereFieldRow,
 	scopes: readonly PredicateScope[],
+	isRelation: (table: string, name: string) => boolean,
 ): {
 	readonly row: number;
 	readonly names: readonly string[];
@@ -104,11 +110,25 @@ export function namedRow(
 			`Column '${name}' is read from row ${String(row)}, and the condition has ${scopes.length}.`,
 		);
 	const names = name.split('.');
-	if (rowByName && names.length > 1) {
-		const isNamed = (scope: PredicateScope) => scope.table === names[0];
-		const bare = scopes.findIndex((s) => isNamed(s) && s.alias === undefined);
-		const found = bare >= 0 ? bare : scopes.findIndex(isNamed);
-		if (found >= 0) return { row: found, names: names.slice(1), byTable: true };
+	const [first] = names as [string];
+	const tested = scopes[0] as PredicateScope;
+	if (
+		rowByName &&
+		names.length > 1 &&
+		(row > 0 || tested.table === first || !isRelation(tested.table, first))
+	) {
+		const rest = names.slice(1);
+		const named = scopes.flatMap(({ table, alias }, index) =>
+			table === first ? [{ index, alias }] : [],
+		);
+		const found =
+			named.find(({ alias }) => alias === undefined) ??
+			(named.length === 1 ? named[0] : undefined);
+		if (found) return { row: found.index, names: rest, byTable: true };
+		if (named.length > 0)
+			throw new Error(
+				`'${name}' can be read from ${named.length} rows of '${first}', and each of them has an alias. Write the one you mean: ${[...new Set(named.map(({ alias }) => `'${[alias, ...rest].join('.')}'`))].join(' or ')}.`,
+			);
 	}
 	return { row, names, byTable: false };
 }
@@ -117,8 +137,9 @@ export function namedRow(
 export function predicateFieldPath(
 	node: WhereFieldRow & { readonly field: string },
 	scopes: readonly PredicateScope[],
+	isRelation: (table: string, name: string) => boolean,
 ): { readonly table: string; readonly relations: readonly string[] } {
-	const { row, names } = namedRow(node.field, node, scopes);
+	const { row, names } = namedRow(node.field, node, scopes, isRelation);
 	const { table } = scopes[row] as PredicateScope;
 	const relations = names.slice(0, -1);
 	if (node.row === undefined && !node.rowByName && relations[0] === table)

@@ -80,7 +80,11 @@ export function collectPredicateBindings(
 		}
 	};
 	if ('field' in where) {
-		const { table, relations } = predicateFieldPath(where, scopes);
+		const { table, relations } = predicateFieldPath(
+			where,
+			scopes,
+			(table, name) => ctx.validator?.getRelation(table, name) !== undefined,
+		);
 		if (relations.length > 0) recordPath(relations, table);
 	}
 	switch (where.kind) {
@@ -116,6 +120,7 @@ export function collectPredicateBindings(
 					ctx,
 					bindings,
 					references,
+					[{ table: query.from }, ...scopes],
 				);
 			}
 			return;

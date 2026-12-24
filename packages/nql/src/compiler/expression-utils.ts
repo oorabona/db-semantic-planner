@@ -42,7 +42,11 @@ import {
 	relationCardinality,
 	scalarRelationJoinColumns,
 } from './binding-relation-utils.js';
-import type { ColumnValidatorRelation, CompilerContext } from './types.js';
+import type {
+	ColumnValidatorRelation,
+	CompilerContext,
+	ConditionRow,
+} from './types.js';
 
 const FORBIDDEN_PARAM_NAMES = new Set([
 	'__proto__',
@@ -819,9 +823,9 @@ export function resolveFilterValue(
 ): unknown {
 	// Only path expressions can produce FieldRef
 	if (expr.type === 'path') {
-		const named = nameInCondition(expr.segments, ctx);
-		if (named.byAlias || insideAlias(ctx)) {
-			validateNamedField(ctx, named);
+		const written = nameInCondition(expr.segments, ctx);
+		if (written.settled || insideAlias(ctx)) {
+			const named = validateNamedField(ctx, written);
 			return issueValue(
 				{
 					kind: 'fieldRef',
@@ -893,8 +897,8 @@ function insideAlias(ctx: CompilerContext): boolean {
 interface ConditionName {
 	readonly name: string;
 	readonly row: number;
-	/** An alias chose the row: the rest holds only relations and a column. */
-	readonly byAlias: boolean;
+	/** The row is settled: the rest holds only relations and a column. */
+	readonly settled: boolean;
 }
 
 /**
@@ -907,51 +911,68 @@ function nameInCondition(
 	segments: readonly string[],
 	ctx: CompilerContext,
 ): ConditionName {
-	const around = [...(ctx.quantifiers ?? [])].reverse();
 	if (segments.length > 1) {
-		const row = around.findIndex(({ alias }) => alias === segments[0]);
+		const row = conditionRows(ctx).findIndex(
+			({ alias }) => alias === segments[0],
+		);
 		if (row >= 0)
-			return { name: segments.slice(1).join('.'), row, byAlias: true };
+			return { name: segments.slice(1).join('.'), row, settled: true };
 	}
 	const row = insideAlias(ctx) ? 1 : 0;
-	return { name: segments.join('.'), row, byAlias: false };
+	return { name: segments.join('.'), row, settled: false };
 }
 
 /** What an intent carries of the row: nothing for a column of the tested one. */
-function rowFields({ name, row, byAlias }: ConditionName): WhereFieldRow {
-	if (byAlias) return row > 0 || name.includes('.') ? { row } : {};
+function rowFields({ name, row, settled }: ConditionName): WhereFieldRow {
+	if (settled) return row > 0 || name.includes('.') ? { row } : {};
 	return {
 		...(row > 0 && { row }),
 		...(name.includes('.') && { rowByName: true }),
 	};
 }
 
-/** The rows a condition can read, the tested one first, where all are known. */
-function conditionRows(
-	ctx: CompilerContext,
-): readonly PredicateScope[] | undefined {
-	const around = [...(ctx.quantifiers ?? [])].reverse();
-	const rows: PredicateScope[] = [];
-	for (const { target, alias } of around) {
-		if (target === undefined) return undefined;
-		rows.push({ table: target, alias });
-	}
-	const start = around.at(-1)?.source ?? ctx.currentFromTable;
-	return start === undefined ? undefined : [...rows, { table: start }];
+/**
+ * The rows a condition can read, the tested one first: those its quantifiers
+ * reach, the row of its query, then the rows around that query.
+ */
+export function conditionRows(ctx: CompilerContext): readonly ConditionRow[] {
+	const quantifiers = ctx.quantifiers ?? [];
+	return [
+		...quantifiers
+			.map(({ target, alias }) => ({ table: target, alias }))
+			.reverse(),
+		{ table: quantifiers[0]?.source ?? ctx.currentFromTable, ofQuery: true },
+		...(ctx.enclosingRows ?? []),
+	];
 }
 
-function validateNamedField(ctx: CompilerContext, named: ConditionName): void {
-	const rows = ctx.quantifiers && conditionRows(ctx);
-	if (!rows) {
-		if (!ctx.quantifiers) validateWhereField(ctx, named.name);
-		return;
+/**
+ * Validate a name on the row it reads. Where the tables of the rows are known,
+ * the name of a table is settled here, and the intent carries the row it reads.
+ */
+function validateNamedField(
+	ctx: CompilerContext,
+	named: ConditionName,
+): ConditionName {
+	if (!ctx.quantifiers) {
+		validateWhereField(ctx, named.name);
+		return named;
 	}
-	const { row, names } = namedRow(named.name, rowFields(named), rows);
-	const { table } = rows[row] as PredicateScope;
+	const rows = conditionRows(ctx);
+	if (rows.some(({ table }) => table === undefined)) return named;
+	const { row, names, byTable } = namedRow(
+		named.name,
+		rowFields(named),
+		rows as readonly PredicateScope[],
+		(table, name) => ctx.validator?.getRelation(table, name) !== undefined,
+	);
+	const { table, ofQuery } = rows[row] as ConditionRow & PredicateScope;
 	const field = names.join('.');
 	if (names.length === 1) validateColumnForTable(ctx, table, field);
-	else if (isBindingTable(ctx, table))
+	// A binding that a relation reaches keeps its paths: core checks their keys.
+	else if (ofQuery && isBindingTable(ctx, table))
 		assertNoBindingRelationPath(ctx, table, field);
+	return byTable ? { name: field, row, settled: true } : named;
 }
 
 /** The field a condition tests, and the row it starts from. */
@@ -971,8 +992,7 @@ export function filterField(
 		validateWhereField(ctx, field);
 		return { field };
 	}
-	const named = nameInCondition(expr.segments, ctx);
-	validateNamedField(ctx, named);
+	const named = validateNamedField(ctx, nameInCondition(expr.segments, ctx));
 	return { field: named.name, ...rowFields(named) };
 }
 

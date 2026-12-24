@@ -941,6 +941,40 @@ const CASES: readonly Case[] = [
 		after:
 			'posts[10:a,11:b] departments[100:d1,101:d2] members[301] logs[10,11]',
 	},
+	{
+		label: 'N11 path of an alias beside a column of the same alias',
+		nql: 'departments | where some(teams as t, t.department.name < t.name) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_1 WHERE teams_exists_0.department_id = departments_exists_1.id AND departments_exists_1.name < teams_exists_0.name))',
+		params: [],
+		rows: [{ id: 100 }, { id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N12 in a subquery, name of the table of the query around it',
+		nql: 'posts | where writer_id in (users | where some(edited as e, e.title = posts.title) | select id) | select id',
+		sql: 'SELECT posts.id FROM nql_nested_quantifiers_e2e.posts WHERE posts.writer_id = ANY (SELECT users_subq_0.id FROM nql_nested_quantifiers_e2e.users AS users_subq_0 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.posts AS posts_exists_1 WHERE users_subq_0.id = posts_exists_1.editor_id AND posts_exists_1.title = posts.title))',
+		params: [],
+		rows: [{ id: 11 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label:
+			'N13 a relation of the related row before the starting table of that name',
+		nql: "teams | where some(department, teams.name = 't1') | select id",
+		sql: 'SELECT teams.id FROM nql_nested_quantifiers_e2e.teams WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_0 WHERE teams.department_id = departments_exists_0.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_1 WHERE departments_exists_0.id = teams_exists_1.department_id AND teams_exists_1.name = $1))',
+		params: ['t1'],
+		rows: [{ id: 200 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N14 name of a table whose two rows have an alias',
+		nql: "posts | where some(author as a, some(edited as e, some(editor as b, users.name = 'u3'))) | select id",
+		refused:
+			"NQL compilation failed: 'users.name' can be read from 2 rows of 'users', and each of them has an alias. Write the one you mean: 'b.name' or 'a.name'.",
+	},
 	// #1886: a select alias of the query is not visible in a quantifier's body.
 	{
 		label: 'H1 select alias',

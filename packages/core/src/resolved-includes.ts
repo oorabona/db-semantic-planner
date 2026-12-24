@@ -60,7 +60,7 @@ function isOuterRef(value: unknown): boolean {
 		issuedValueMark(value, OUTER_REF_BRAND) === true ||
 		(issuedValueMark(value, FIELD_REF_INTENT_IDENTITY) === true &&
 			isFieldRef(value) &&
-			value.scope === 'outer')
+			(value.scope === 'outer' || (value.row ?? 0) > 0))
 	);
 }
 
