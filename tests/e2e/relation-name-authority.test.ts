@@ -165,8 +165,13 @@ describe('a relation name reads the rows of its own foreign key', () => {
 					...options,
 				})
 				.all();
-		expect(await walk('allReports', {})).toMatchObject([
-			{ id: 1, allReports: [{ id: 2, allReports: [{ id: 3 }] }] },
+		const bob = { id: 2, name: 'Bob', department_id: 2, boss_id: 1 };
+		const cid = { id: 3, name: 'Cid', department_id: 2, boss_id: 2 };
+		expect(await walk('allReports', {})).toEqual([
+			{
+				id: 1,
+				allReports: [{ ...bob, allReports: [{ ...cid, allReports: [] }] }],
+			},
 		]);
 		await expect(walk('descendants', {})).rejects.toThrow(
 			"include('descendants'): 'descendants' is not a relation of table 'employees'.",
@@ -237,6 +242,36 @@ describe('a relation name reads the rows of its own foreign key', () => {
 		await expect(read('owner', 'reviewer')).rejects.toThrow(
 			"matches several includes: 'owner.department', 'reviewer.department'",
 		);
+	});
+
+	it('filters by the branch on its own path, whatever the other one holds', async () => {
+		const department = { relation: 'department', ...left };
+		const ann = { id: 1, name: 'Ann', department_id: 1, boss_id: null };
+		const bob = { id: 2, name: 'Bob', department_id: 2, boss_id: 1 };
+		const sales = { id: 1, name: 'Sales' };
+		const legal = { id: 2, name: 'Legal' };
+		expect(
+			await orm
+				.select('projects')
+				.columns(['id'])
+				.include('owner', { ...left, include: [department] })
+				.include('reviewer', {
+					...left,
+					include: [
+						{
+							...department,
+							where: eq(orm.tables.employees.department.name, 'Sales'),
+						},
+					],
+				})
+				.all(),
+		).toEqual([
+			{
+				id: 2,
+				owner: { ...bob, department: legal },
+				reviewer: { ...ann, department: sales },
+			},
+		]);
 	});
 
 	it('sends no write whose condition names no relation', async () => {

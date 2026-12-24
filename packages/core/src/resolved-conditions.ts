@@ -539,15 +539,22 @@ export function resolveConditionContext(
 		readonly intentIndex?: number;
 		readonly include?: boolean;
 		/**
-		 * The range that a qualifier declares in an include predicate, when the
-		 * range whose alias it matches only got that alias by generation.
+		 * The range that a qualifier declares in an include predicate. `matched` is
+		 * the range that has the qualifier as its alias, if any: aliases are
+		 * generated, so it may only share the name, or be spelled otherwise.
 		 * `fromTable` is the table that a typed relation path starts at.
 		 */
 		readonly declaredInclude?: (
 			qualifier: string,
-			matched: ResolvedRange,
+			matched: ResolvedRange | undefined,
 			fromTable: string | undefined,
 		) => ResolvedRange | undefined;
+		/** Whether a range of the table `qualifier` can be what a typed path names. */
+		readonly readByPath?: (
+			range: ResolvedRange,
+			qualifier: string,
+			fromTable: string,
+		) => boolean;
 		readonly aliasState?: { count: number };
 		readonly outerQualifiers?: readonly ReadonlyMap<string, ResolvedRange>[];
 		readonly label?: string;
@@ -808,14 +815,22 @@ export function resolveConditionContext(
 		const bound = rule === 'legacy' ? written() : undefined;
 		if (bound) return bound;
 		const matched = scope.find((r) => r.alias === qualifier);
+		const declaredInclude =
+			!outer && scope === visible ? mode?.declaredInclude : undefined;
 		const exact =
-			(matched && !outer && scope === visible
-				? mode?.declaredInclude?.(qualifier, matched, fromTable)
-				: undefined) ??
+			declaredInclude?.(qualifier, matched, fromTable) ??
 			matched ??
 			(rule === 'alias-first' ? written() : undefined);
 		if (exact) return exact;
-		const candidates = scope.filter((r) => r.table === qualifier);
+		// A typed path names a relation: another one to a table of that name is not it.
+		const candidates = scope.filter(
+			(r) =>
+				r.table === qualifier &&
+				(fromTable === undefined ||
+					outer ||
+					scope !== visible ||
+					(mode?.readByPath?.(r, qualifier, fromTable) ?? true)),
+		);
 		if (candidates.length > 1)
 			throw new Error(
 				`${outer ? 'outerRef' : currentLabel()} qualifier '${qualifier}' is ambiguous between ${candidates

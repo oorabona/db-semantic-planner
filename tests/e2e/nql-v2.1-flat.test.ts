@@ -350,14 +350,17 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 			const rows = await adapter.execute(compiled);
 
 			// Should return both authors (both have published posts)
-			expect(rows).toHaveLength(2);
-
-			// After decoupling: ALL posts are included for each matched author,
-			// not only the published ones.  We just verify the include returns rows.
-			for (const author of rows) {
-				const posts = (author as { postsJson?: unknown[] }).postsJson ?? [];
-				expect(Array.isArray(posts)).toBe(true);
-			}
+			// Both authors have a published post, and each one keeps ALL its posts,
+			// the drafts 4 and 5 included.
+			const postIds = (
+				rows as { id: number; posts_json: { id: number }[] }[]
+			).map((author) => [author.id, author.posts_json.map((post) => post.id)]);
+			expect(new Map(postIds as [number, number[]][])).toEqual(
+				new Map([
+					[1, [1, 2, 4]],
+					[2, [3, 5]],
+				]),
+			);
 		});
 
 		it('should filter posts by comments.author_name using EXISTS via raw Intent', async () => {

@@ -219,9 +219,14 @@ export class QueryBuilderImpl<TResult = unknown>
 		};
 		validateOptions(options);
 		const builder = this.clone();
+		// Support dot notation for nested includes: 'posts.comments.author'
+		const nested = relation.includes('.');
+		const intent = nested
+			? parseDotNotationInclude(relation, options)
+			: includeOptionsToIntent(relation, options);
 
-		// Validate recursive includes (DX-017)
-		if (isRecursiveIncludeOptions(options)) {
+		// Validate recursive includes (DX-017); the planner refuses a nested one.
+		if (!nested && isRecursiveIncludeOptions(options)) {
 			validateRecursiveInclude(
 				this.ctx.model,
 				this.from,
@@ -232,12 +237,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			// DX-017: No longer store separately - let includeOptionsToIntent handle conversion
 		}
 
-		// Support dot notation for nested includes: 'posts.comments.author'
-		if (relation.includes('.')) {
-			builder.includes.push(parseDotNotationInclude(relation, options));
-		} else {
-			builder.includes.push(includeOptionsToIntent(relation, options));
-		}
+		builder.includes.push(intent);
 		return builder;
 	}
 

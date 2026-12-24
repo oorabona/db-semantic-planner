@@ -178,9 +178,9 @@ export function validateRecursiveInclude(
 	const relation = findDeclaredRelation(model, sourceTable, name);
 
 	if (!relation) {
-		// A path starts at another table and a hint may still name the relation:
-		// the planner decides both. A `via` on this table is the name itself.
-		if (options.via === undefined || relationName.includes('.')) return;
+		// A hint may still name the relation: the planner decides. A `via` is the
+		// name itself.
+		if (options.via === undefined) return;
 		throw unknownRelationError(model, sourceTable, name, `include('${name}')`);
 	}
 

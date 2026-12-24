@@ -47,11 +47,11 @@ export function planningNodeAtPath(intent: unknown, path: string): unknown {
 /**
  * How to free a key that an include and a column's own name both claim. The key
  * of a recursive include is the name the caller wrote, so another one frees it.
- * Without `via` that name also selects the relation.
+ * With `via`, written or from a hint, renaming the relation does not free it.
  */
 function publicKeyAdvice(recursive: boolean, via: boolean): string {
 	if (recursive && via)
-		return ' Choose another key for this include and keep its other options.';
+		return " Choose another key for this include, with `via` set to the relation's current name.";
 	const rename =
 		' Give the relation another name in the schema (roles, as or inverse).';
 	return recursive
