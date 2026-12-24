@@ -338,12 +338,12 @@ describe('query-executor', () => {
 
 describe('handleExecuteNQL — included rows', () => {
 	it.each([
-		['offset', 2, 'OFFSET'],
-		// After this many rows, a page starts after the last value of the order.
+		['offset', 2, 'OFFSET 2'],
+		// With this many rows, in ascending order of id, a page starts after an id.
 		['keyset', 10_000, '"id" >'],
 	] as const)(
 		'shows the text of an included date on each page (%s)',
-		async (_page, maxRows, marker) => {
+		async (page, maxRows, marker) => {
 			const { ref, schema } = await import('@dbsp/core');
 			const model = schema({
 				shops: { id: { type: 'integer', primaryKey: true } },
@@ -397,6 +397,8 @@ describe('handleExecuteNQL — included rows', () => {
 				{ id: maxRows + 2, sales_json: [{ day: '2026-01-05' }] },
 			]);
 			expect(query.mock.lastCall?.[0]).toContain(marker);
+			if (page === 'keyset')
+				expect(query.mock.lastCall?.[1]).toEqual([maxRows]);
 		},
 	);
 });

@@ -1006,7 +1006,7 @@ describe('the text that carries a value of an included row', () => {
 			},
 		});
 		const query = vi.fn().mockResolvedValue({
-			rows: [[1, [{ label: '(1082,2026-01-02)', note: '(25,plain)' }]]],
+			rows: [[1, [{ label: '(1082,2026-01-02)', note: '(1009,{plain})' }]]],
 			rowCount: 1,
 			fields: [{ name: 'id' }, { name: 'sales_json' }],
 		});
@@ -1021,7 +1021,7 @@ describe('the text that carries a value of an included row', () => {
 			})
 			.all();
 		expect(rows).toEqual([
-			{ id: 1, sales: [{ label: '(1082,2026-01-02)', note: 'plain' }] },
+			{ id: 1, sales: [{ label: '(1082,2026-01-02)', note: ['plain'] }] },
 		]);
 	});
 	it('names the whole path of a nested include', async () => {

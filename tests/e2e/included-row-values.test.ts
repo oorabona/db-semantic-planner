@@ -319,6 +319,8 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 		const [full] = await query.where(eq('id', 1)).all();
 		const [empty] = await query.where(eq('id', 2)).all();
 		check(full.mid, empty.mid);
+		expect(full.mid.doc).toEqual({ a: [1, 2] });
+		expect(query.where(eq('id', 1)).dump().params).toEqual([1]);
 	});
 
 	describe.each(['json_agg', 'lateral', 'join'] as const)('%s', (strategy) => {
