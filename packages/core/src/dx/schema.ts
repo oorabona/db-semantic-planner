@@ -49,14 +49,14 @@ import {
 import { isWhereIntent } from './object-filter.js';
 import type {
 	DecimalColumnReadType,
-	InferRefNonNullReadType,
 	InferRefOptionsReadType,
 	InferRefReadTypeFromSchema,
-	InferRefSqlTypeFromSchema,
 	InferTables,
 	JsReadOr,
 	NullInputOf,
 	NullOf,
+	RefWriteChoices,
+	WriteValue,
 } from './schema-tables-types.js';
 import { createTablesProxy } from './table-ref-factory.js';
 
@@ -627,13 +627,21 @@ type ColumnInputOfType<
 		: number | string
 	: ColumnReadOfType<Type, C>;
 
+type ColumnWriteChoices<C extends ColumnDef> = C extends unknown
+	? ColumnWriteChoicesOfType<ExtractColumnType<C>, C>
+	: never;
+
+type ColumnWriteChoicesOfType<
+	Type extends SchemaColumnType,
+	C,
+> = Type extends unknown ? { value: ColumnInputOfType<Type, C> } : never;
+
 type InferColumnInput<C extends ColumnDef> =
-	| (C extends unknown ? ColumnInputOfType<ExtractColumnType<C>, C> : never)
+	| WriteValue<ColumnWriteChoices<C>>
 	| NullInputOf<C>;
 
 type InferRefColumnInput<S extends SchemaDefinition, R extends RefDefinition> =
-	| InferRefNonNullReadType<S, R>
-	| Extract<InferRefSqlTypeFromSchema<S, R>, number | bigint>
+	| WriteValue<RefWriteChoices<S, R>>
 	| NullInputOf<R['options']>;
 
 /** Values accepted for writes and predicates; exact numeric reads remain strings. */

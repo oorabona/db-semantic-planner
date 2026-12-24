@@ -2180,9 +2180,7 @@ describe('ModelIR integration', () => {
 		});
 		expect(deep.model.getTable('level13')?.columns[0]?.type).toBe('bigint');
 		type DeepRead = typeof deep.tables.level13.key._type;
-		expectTypeOf<
-			bigint extends DeepRead ? true : false
-		>().toEqualTypeOf<true>();
+		expectTypeOf<DeepRead>().toEqualTypeOf<unknown>();
 	});
 });
 

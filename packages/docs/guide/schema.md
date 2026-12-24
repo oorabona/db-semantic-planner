@@ -136,7 +136,7 @@ parentId: ref('categories', {
 | `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
 | `roles` | Required for self-referential tables: `{ parent, children }` |
 
-`nullable`, `js`, `type` and `references` may be chosen at run time. The row type then includes what each choice reads, and a write accepts `null` only when every choice makes the column nullable. When the relation name depends on the choice, the types of `orm.tables` do not list the relation; at run time, `orm.tables` has it under the chosen name.
+`nullable`, `js`, `type` and `references` may be chosen at run time. The row type then includes what each choice reads. A write accepts the values valid for every choice or, when no value is, the values valid for one of them; it accepts `null` only when every choice makes the column nullable. When the relation name depends on the choice, the types of `orm.tables` do not list the relation; at run time, `orm.tables` has it under the chosen name.
 
 ```typescript
 import { ref, schema } from '@dbsp/core';

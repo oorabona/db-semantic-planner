@@ -260,11 +260,11 @@ type ColumnReadOfType<Type, C> = Type extends 'bigint'
 
 /** Columns whose `primaryKey` is, or may be, true. */
 type PossibleKeyName<T extends TableDef> = {
-	[K in keyof T]: true extends Held<T[K], 'primaryKey'> ? K : never;
+	[K in keyof T]-?: true extends Held<T[K], 'primaryKey'> ? K : never;
 }[keyof T];
 
 type CertainKeyName<T extends TableDef> = {
-	[K in keyof T]: T[K] extends { readonly primaryKey: true } ? K : never;
+	[K in keyof T]-?: T[K] extends { readonly primaryKey: true } ? K : never;
 }[keyof T];
 
 type KeyName<T extends TableDef> =
@@ -272,12 +272,10 @@ type KeyName<T extends TableDef> =
 	| ([CertainKeyName<T>] extends [never] ? 'id' : never);
 
 /**
- * The logical types a reference can take, one per branch of its declaration:
- * 'missing' when the target is not in the schema, 'unresolved' when the
- * declaration does not say which column it references.
+ * The logical types a declaration can take, one per choice: 'missing' when the
+ * target is not in the schema, 'unresolved' when the declaration does not say
+ * which column it references.
  */
-type ResolvedType = SchemaColumnType | 'missing' | 'unresolved';
-
 type ResolveColumn<
 	S extends SchemaDefinition,
 	C,
@@ -288,13 +286,33 @@ type ResolveColumn<
 		? ResolveRef<S, C['target'], C['options'], Depth>
 		: ExtractColumnType<C>;
 
+type ResolveInTable<
+	S extends SchemaDefinition,
+	Table,
+	References,
+	Depth extends readonly unknown[],
+> = Table extends TableDef
+	? References extends readonly string[]
+		? References extends readonly [infer Name extends string]
+			? string extends Name
+				? 'unresolved'
+				: ResolveNamed<S, Table, Name, Depth>
+			: 'unresolved'
+		: ResolveNamed<
+				S,
+				Table,
+				Depth['length'] extends 0 ? KeyName<Table> : 'id',
+				Depth
+			>
+	: never;
+
 type ResolveNamed<
 	S extends SchemaDefinition,
-	Target extends keyof S,
+	Table extends TableDef,
 	Name,
 	Depth extends readonly unknown[],
-> = Name extends keyof S[Target]
-	? ResolveColumn<S, S[Target][Name], [...Depth, unknown]>
+> = Name extends keyof Table
+	? ResolveColumn<S, Table[Name], [...Depth, unknown]>
 	: 'missing';
 
 type ResolveTarget<
@@ -303,18 +321,7 @@ type ResolveTarget<
 	References,
 	Depth extends readonly unknown[],
 > = Target extends keyof S
-	? References extends readonly string[]
-		? References extends readonly [infer Name extends string]
-			? string extends Name
-				? 'unresolved'
-				: ResolveNamed<S, Target, Name, Depth>
-			: 'unresolved'
-		: ResolveNamed<
-				S,
-				Target,
-				Depth['length'] extends 0 ? KeyName<S[Target]> : 'id',
-				Depth
-			>
+	? ResolveInTable<S, S[Target], References, Depth>
 	: 'missing';
 
 type ResolveDeclared<
@@ -342,13 +349,15 @@ type ResolveRef<
 		>
 	: never;
 
-type TargetReadOfType<Type extends ResolvedType> = Type extends 'bigint'
-	? bigint
+type TargetReadOfType<Type> = Type extends 'unresolved'
+	? unknown
 	: Type extends 'decimal'
 		? string
-		: Type extends 'unresolved'
-			? unknown
-			: number | string;
+		: Type extends 'missing' | 'string' | 'text' | 'uuid' | 'number' | 'integer'
+			? number | string
+			: Type extends SchemaColumnType
+				? MapColumnTypeToTS<Type>
+				: never;
 
 /** The read type of a ref option `type`; `Default` when it may be absent. */
 type DeclaredReadOr<Declared, Default> = Declared extends 'decimal'
@@ -379,21 +388,14 @@ type ReadOfRefOptions<
 	: never;
 
 /** Resolve only the source's logical type; a target's js mode is not inherited. */
-export type InferRefNonNullReadType<
-	S extends SchemaDefinition,
-	R extends RefDefinition,
-> = R extends RefDefinition
-	? ReadOfRefOptions<S, R['target'], R['options']>
-	: never;
-
 export type InferRefReadTypeFromSchema<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
-> = InferRefNonNullReadType<S, R> | NullOf<R['options']>;
+> = R extends RefDefinition
+	? ReadOfRefOptions<S, R['target'], R['options']> | NullOf<R['options']>
+	: never;
 
-type SqlOfType<Type extends ResolvedType> = Type extends
-	| 'missing'
-	| 'unresolved'
+type SqlOfType<Type> = Type extends 'missing' | 'unresolved'
 	? unknown
 	: Type extends 'decimal'
 		? number
@@ -406,6 +408,56 @@ export type InferRefSqlTypeFromSchema<
 	R extends RefDefinition,
 > = R extends RefDefinition
 	? SqlOfType<ResolveRef<S, R['target'], R['options'], []>>
+	: never;
+
+/**
+ * What a write accepts, from one `{ value }` per choice: the values valid for
+ * every choice or, when there is none, the values valid for one of them.
+ */
+export type WriteValue<Choices extends { value: unknown }> = (
+	Choices extends unknown
+		? (choice: Choices) => void
+		: never
+) extends (choice: infer Every extends { value: unknown }) => void
+	? [Every['value']] extends [never]
+		? Choices['value']
+		: Every['value']
+	: never;
+
+type RefWriteChoice<Type, Read> = {
+	value: Read | Extract<SqlOfType<Type>, number | bigint>;
+};
+
+type RefWriteChoicesOfType<
+	S extends SchemaDefinition,
+	Target,
+	Options,
+	Declared,
+> = Declared extends SchemaColumnType
+	? RefWriteChoice<Declared, JsReadOr<Options, DeclaredReadOr<Declared, never>>>
+	: TargetWriteChoices<
+			Options,
+			ResolveTarget<S, Target, Held<Options, 'references'>, []>
+		>;
+
+type TargetWriteChoices<Options, Type> = Type extends unknown
+	? RefWriteChoice<Type, JsReadOr<Options, TargetReadOfType<Type>>>
+	: never;
+
+type RefWriteChoicesOfOptions<
+	S extends SchemaDefinition,
+	Target,
+	Options,
+> = Options extends unknown
+	? RefWriteChoicesOfType<S, Target, Options, Held<Options, 'type'>>
+	: never;
+
+/** One `{ value }` per choice of a ref, for {@link WriteValue}. */
+export type RefWriteChoices<
+	S extends SchemaDefinition,
+	R extends RefDefinition,
+> = R extends RefDefinition
+	? RefWriteChoicesOfOptions<S, R['target'], R['options']>
 	: never;
 
 /** The read type of a column, one part per branch of its declaration. */
