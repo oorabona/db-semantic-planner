@@ -28,6 +28,7 @@ import {
 	type ReferenceLeaf,
 } from './coerce.js';
 import { isRelationPathColumn } from './column-utils.js';
+import { Errors } from './errors.js';
 import { CALLBACK_SCOPE } from './symbols.js';
 import {
 	COLUMN_META,
@@ -131,10 +132,11 @@ export class SubqueryBuilder {
 			field !== '*' &&
 			this.ownColumnName(selected) !== this.ownColumnName(field);
 		if (replaced)
-			throw new Error(
+			throw Errors.invalidOperation(
+				fn,
 				`subquery('${this._from}') selects ${
 					selected === undefined ? 'an expression' : `'${selected}'`
-				} and aggregates '${field}': an aggregate replaces the selection. Write .${fn}('${field}') without .select().`,
+				} and aggregates '${field}', but an aggregate replaces the selection. Aggregate the selected column, or drop .select() to aggregate another column of '${this._from}'.`,
 			);
 		const clone = this.clone();
 		clone._aggregate = { fn, field };
@@ -145,7 +147,9 @@ export class SubqueryBuilder {
 	private selectedColumn(): string | undefined {
 		const expression = this._selectExpression;
 		if (expression?.kind === 'star') return '*';
-		return expression?.kind === 'ref' || expression?.kind === 'columnAlias'
+		return expression?.kind === 'ref' ||
+			expression?.kind === 'column' ||
+			expression?.kind === 'columnAlias'
 			? expression.column
 			: undefined;
 	}

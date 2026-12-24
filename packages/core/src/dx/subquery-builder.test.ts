@@ -5,7 +5,8 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { ExpressionRef, ref as exprRef, fn } from './expressions.js';
+import { InvalidOperationError } from './errors.js';
+import { ExpressionRef, ref as exprRef, fn, literal } from './expressions.js';
 import { objectToWhereIntent } from './object-filter.js';
 import {
 	isSubqueryExpression,
@@ -694,12 +695,27 @@ describe('edge cases', () => {
 					.max('score'),
 			"'id'",
 		],
+		[
+			'max',
+			() => subquery('scores').select('posts.score').max('users.score'),
+			"'posts.score'",
+			'users.score',
+		],
+		[
+			'max',
+			() => subquery('scores').select(literal(0)).max('score'),
+			'an expression',
+		],
 	])(
 		'refuses %s of a column other than the selected one (#1475)',
-		(name, build, selected) => {
+		(name, build, selected, field = 'score') => {
 			expect(build).toThrowError(
-				new Error(
-					`subquery('scores') selects ${selected} and aggregates 'score': an aggregate replaces the selection. Write .${name}('score') without .select().`,
+				Object.assign(
+					new InvalidOperationError(
+						name,
+						`subquery('scores') selects ${selected} and aggregates '${field}', but an aggregate replaces the selection. Aggregate the selected column, or drop .select() to aggregate another column of 'scores'.`,
+					),
+					{ code: 'DBSP_E005' },
 				),
 			);
 		},
@@ -720,6 +736,18 @@ describe('edge cases', () => {
 			'its name, and aggregated by its qualified name',
 			() => subquery('scores').select('score').max('scores.score'),
 			'scores.score',
+		],
+		[
+			'its qualified name, and aggregated by it',
+			() => subquery('scores').select('scores.score').max('scores.score'),
+			'scores.score',
+		],
+		[
+			'a column expression',
+			() =>
+				subquery('scores')
+					.select(new ExpressionRef({ kind: 'column', column: 'score' }))
+					.max('score'),
 		],
 	])(
 		'aggregates a column selected by %s (#1475)',
@@ -759,6 +787,17 @@ describe('edge cases', () => {
 		expect(build().intent.select).toEqual({
 			type: 'aggregate',
 			aggregates: [{ function: 'count', field }],
+		});
+	});
+
+	it.each([
+		['sum', () => subquery('scores').select('score').sum('score')],
+		['avg', () => subquery('scores').select('score').avg('score')],
+		['min', () => subquery('scores').select('score').min('score')],
+	])('builds %s of the selected column (#1475)', (name, build) => {
+		expect(build().intent.select).toEqual({
+			type: 'aggregate',
+			aggregates: [{ function: name, field: 'score' }],
 		});
 	});
 

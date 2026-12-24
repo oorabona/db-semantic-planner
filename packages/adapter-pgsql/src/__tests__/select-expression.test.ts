@@ -25,6 +25,7 @@ import {
 	fn,
 	gt,
 	gte,
+	InvalidOperationError,
 	inArray,
 	inSubquery,
 	isDistinctFrom,
@@ -1584,18 +1585,28 @@ describe('subquery fields and selectExpression leaves (ADR 0011 delivery 6)', ()
 				'SELECT users.id, (SELECT max(posts.score) FROM posts) AS n FROM users',
 				[],
 			]);
-		expect(() =>
-			subquery('posts').select(col('id', 'score')).max('score'),
-		).toThrowError(
-			new Error(
-				"subquery('posts') selects 'id' and aggregates 'score': an aggregate replaces the selection. Write .max('score') without .select().",
-			),
-		);
-		expect(() => subquery('posts').select('id').count(users.id)).toThrowError(
-			new Error(
-				"subquery('posts') selects 'id' and aggregates 'users.id': an aggregate replaces the selection. Write .count('users.id') without .select().",
-			),
-		);
+		for (const [build, method, aggregated] of [
+			[
+				() => subquery('posts').select(col('id', 'score')).max('score'),
+				'max',
+				'score',
+			],
+			[() => subquery('posts').select('id').max(posts.score), 'max', 'score'],
+			[
+				() => subquery('posts').select('id').count(users.id),
+				'count',
+				'users.id',
+			],
+		] as const)
+			expect(build).toThrowError(
+				Object.assign(
+					new InvalidOperationError(
+						method,
+						`subquery('posts') selects 'id' and aggregates '${aggregated}', but an aggregate replaces the selection. Aggregate the selected column, or drop .select() to aggregate another column of 'posts'.`,
+					),
+					{ code: 'DBSP_E005' },
+				),
+			);
 	});
 
 	it('AC14 selectExpression leaves: constants, subqueries and expressions; columns are refused', () => {
