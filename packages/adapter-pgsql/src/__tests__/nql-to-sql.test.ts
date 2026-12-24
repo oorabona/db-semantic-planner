@@ -2498,10 +2498,10 @@ describe('Bug regressions', () => {
 			const { sql, params } = nqlToSQLWithParams(
 				'employees | select lead(salary, 1, 0) over (order by name) as next_salary',
 			);
-			expect(sql).toContain('lead(');
-			expect(sql).toContain('salary');
-			expect(params).toContain(1);
-			expect(params).toContain(0);
+			expect(sql).toBe(
+				'select lead(employees.salary, $1, 0) over (order by employees.name asc) as next_salary from employees',
+			);
+			expect(params).toEqual([1]);
 		});
 
 		it('unwraps named params in lag/lead default values before binding', () => {
@@ -3902,10 +3902,8 @@ describe('CASE expression enhancements', () => {
 		);
 		expect(sql).toContain('case when');
 		// salary should be a column ref in THEN and ELSE, with arithmetic
-		expect(sql).toMatch(/employees\.salary\s*\*/);
-		// 1.1 and 50000 should be parameters
-		expect(params).toContain(50000);
-		expect(params).toContain(1.1);
+		expect(sql).toMatch(/employees\.salary\s*\*\s*1\.1/);
+		expect(params).toEqual([50000]);
 	});
 
 	it('compiles CASE with AND in WHEN condition', () => {
@@ -5101,7 +5099,7 @@ describe('exact number of an NQL function argument (#1628)', () => {
 		],
 		[
 			'coalesce(lead(id, 1, 9007199254740993) over (order by id), 0)',
-			'SELECT COALESCE(lead(items.id, $1, -1.5) OVER (ORDER BY items.id ASC), $2) AS m FROM items',
+			'SELECT COALESCE(lead(items.id, $1, -1.5) OVER (ORDER BY items.id ASC), 0) AS m FROM items',
 		],
 	])(
 		'writes replaced digits in %s only when they are a number',

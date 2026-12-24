@@ -1123,12 +1123,12 @@ describe('HAVING, CASE WHEN and aggregate FILTER resolve through the root resolv
 			params: ['x'],
 		});
 		expect(inFunction(plain)).toEqual({
-			sql: `SELECT users.id, COALESCE(CASE WHEN ${relationExists(1)} THEN $2 END, $3) AS v FROM users`,
-			params: ['x', 1, 0],
+			sql: `SELECT users.id, COALESCE(CASE WHEN ${relationExists(1)} THEN 1 END, 0) AS v FROM users`,
+			params: ['x'],
 		});
 		expect(inFunction(filtered)).toEqual({
-			sql: `SELECT users.id, COALESCE(CASE WHEN ${relationExists(1, true)} THEN $2 END, $3) AS v FROM users`,
-			params: ['x', 1, 0],
+			sql: `SELECT users.id, COALESCE(CASE WHEN ${relationExists(1, true)} THEN 1 END, 0) AS v FROM users`,
+			params: ['x'],
 		});
 	});
 

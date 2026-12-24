@@ -70,9 +70,9 @@ describe('NQL value expressions (#1815)', () => {
 		const program = db.nql`update employees set meta = level + 1 where id = 1 | select id, meta`;
 		const dump = program.dump();
 		expect(dump.sql).toBe(
-			'UPDATE nql_value_expressions_e2e.employees SET meta = employees.level + $1 WHERE employees.id = $2 RETURNING employees.id AS id, employees.meta AS meta',
+			'UPDATE nql_value_expressions_e2e.employees SET meta = employees.level + 1 WHERE employees.id = $1 RETURNING employees.id AS id, employees.meta AS meta',
 		);
-		expect(dump.params).toEqual([1, 1]);
+		expect(dump.params).toEqual([1]);
 		await expect(program.all()).rejects.toMatchObject({
 			code: '42804',
 			message:
@@ -86,9 +86,9 @@ describe('NQL value expressions (#1815)', () => {
 		const program = db.nql`update employees set salary = salary - 5, name = upper(name), level = -level where id = 2 | select id, name, level, salary`;
 		const dump = program.dump();
 		expect(dump.sql).toBe(
-			'UPDATE nql_value_expressions_e2e.employees SET salary = employees.salary - $1,name = upper(employees.name),level = $2 * employees.level WHERE employees.id = $3 RETURNING employees.id AS id, employees.name AS name, employees.level AS level, employees.salary AS salary',
+			'UPDATE nql_value_expressions_e2e.employees SET salary = employees.salary - 5,name = upper(employees.name),level = $1 * employees.level WHERE employees.id = $2 RETURNING employees.id AS id, employees.name AS name, employees.level AS level, employees.salary AS salary',
 		);
-		expect(dump.params).toEqual([5, -1, 2]);
+		expect(dump.params).toEqual([-1, 2]);
 		expect(await program.all()).toEqual([
 			{ id: 2, name: 'BOB', level: -7, salary: 195 },
 		]);
@@ -108,7 +108,7 @@ describe('NQL value expressions (#1815)', () => {
 
 		const upsert = db.nql`upsert into employees on id set id = 1, name = upper('ann'), level = 4, salary = 11 where salary > level + 1 | select id, name, salary`;
 		expect(upsert.dump().sql).toBe(
-			"INSERT INTO nql_value_expressions_e2e.employees (id, name, level, salary) VALUES ($1, upper('ann'), $2, $3) ON CONFLICT (id) DO UPDATE SET id = $4, name = upper('ann'), level = $5, salary = $6 WHERE employees.salary > (employees.level + $7) RETURNING employees.id AS id, employees.name AS name, employees.salary AS salary",
+			"INSERT INTO nql_value_expressions_e2e.employees (id, name, level, salary) VALUES ($1, upper('ann'), $2, $3) ON CONFLICT (id) DO UPDATE SET id = $4, name = upper('ann'), level = $5, salary = $6 WHERE employees.salary > (employees.level + 1) RETURNING employees.id AS id, employees.name AS name, employees.salary AS salary",
 		);
 		expect(await upsert.all()).toEqual([{ id: 1, name: 'ANN', salary: 11 }]);
 		expect(await rows()).toEqual([
@@ -122,7 +122,7 @@ describe('NQL value expressions (#1815)', () => {
 		const db = await orm();
 		const arithmetic = db.nql`employees | where salary > level + 100 | select id`;
 		expect(arithmetic.dump().sql).toBe(
-			'SELECT employees.id FROM nql_value_expressions_e2e.employees WHERE employees.salary > (employees.level + $1)',
+			'SELECT employees.id FROM nql_value_expressions_e2e.employees WHERE employees.salary > (employees.level + 100)',
 		);
 		expect(await arithmetic.all()).toEqual([{ id: 2 }]);
 
@@ -135,7 +135,7 @@ describe('NQL value expressions (#1815)', () => {
 		// ann: 100 > 98 holds only if the minus sign reaches PostgreSQL.
 		const negated = db.nql`employees | where salary > -level + 103 | select id | order by id`;
 		expect(negated.dump().sql).toBe(
-			'SELECT employees.id FROM nql_value_expressions_e2e.employees WHERE employees.salary > (($1 * employees.level) + $2) ORDER BY employees.id ASC',
+			'SELECT employees.id FROM nql_value_expressions_e2e.employees WHERE employees.salary > (($1 * employees.level) + 103) ORDER BY employees.id ASC',
 		);
 		expect(await negated.all()).toEqual([{ id: 1 }, { id: 2 }]);
 	});
@@ -154,7 +154,7 @@ describe('NQL value expressions (#1815)', () => {
 
 		const grouped = db.nql`employees | group by level | where count(*) > level - 6 | select level`;
 		expect(grouped.dump().sql).toBe(
-			'SELECT employees.level FROM nql_value_expressions_e2e.employees GROUP BY employees.level HAVING count(*) > (employees.level - $1)',
+			'SELECT employees.level FROM nql_value_expressions_e2e.employees GROUP BY employees.level HAVING count(*) > (employees.level - 6)',
 		);
 		expect(await grouped.all()).toEqual([{ level: 5 }]);
 
@@ -165,7 +165,7 @@ describe('NQL value expressions (#1815)', () => {
 	it('leaves the row alone when the upsert condition is false', async () => {
 		const db = await orm();
 		const upsert = db.nql`upsert into employees on id set id = 2, name = 'z', level = 1, salary = 1 where salary > level + 195 | select id`;
-		expect(upsert.dump().params).toEqual([2, 'z', 1, 1, 2, 'z', 1, 1, 195]);
+		expect(upsert.dump().params).toEqual([2, 'z', 1, 1, 2, 'z', 1, 1]);
 		expect(await upsert.all()).toEqual([]);
 		expect(await rows()).toEqual(SEED);
 	});
@@ -181,7 +181,7 @@ describe('NQL value expressions (#1815)', () => {
 
 		const labelled = db.nql`employees | select id, case when salary > level + 100 then 'high' else 'low' end as band | order by id`;
 		expect(labelled.dump().sql).toBe(
-			"SELECT employees.id, CASE WHEN employees.salary > (employees.level + $1) THEN 'high' ELSE 'low' END AS band FROM nql_value_expressions_e2e.employees ORDER BY employees.id ASC",
+			"SELECT employees.id, CASE WHEN employees.salary > (employees.level + 100) THEN 'high' ELSE 'low' END AS band FROM nql_value_expressions_e2e.employees ORDER BY employees.id ASC",
 		);
 		expect(await labelled.all()).toEqual([
 			{ id: 1, band: 'low' },
@@ -225,7 +225,7 @@ describe('NQL value expressions (#1815)', () => {
 		const db = await orm();
 		const update = db.nql`update employees set name = case when salary > level + 100 then 'high' else 'low' end where id = 2 | select id, name`;
 		expect(update.dump().sql).toBe(
-			"UPDATE nql_value_expressions_e2e.employees SET name = CASE WHEN employees.salary > (employees.level + $1) THEN 'high' ELSE 'low' END WHERE employees.id = $2 RETURNING employees.id AS id, employees.name AS name",
+			"UPDATE nql_value_expressions_e2e.employees SET name = CASE WHEN employees.salary > (employees.level + 100) THEN 'high' ELSE 'low' END WHERE employees.id = $1 RETURNING employees.id AS id, employees.name AS name",
 		);
 		expect(await update.all()).toEqual([{ id: 2, name: 'high' }]);
 
@@ -260,6 +260,75 @@ describe('NQL value expressions (#1815)', () => {
 			{ ...SEED[0], salary: 107 },
 			{ ...SEED[1], salary: 210 },
 		]);
+	});
+});
+
+describe('a number inside an NQL expression is a constant PostgreSQL types (#1837)', () => {
+	beforeEach(async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE;
+			CREATE SCHEMA ${SCHEMA};
+			CREATE TABLE ${SCHEMA}.employees (
+				id integer PRIMARY KEY,
+				name text,
+				level integer,
+				salary integer,
+				meta jsonb
+			);
+			INSERT INTO ${SCHEMA}.employees VALUES (1, 'ann', NULL, 100, '{}');
+		`);
+	});
+
+	it.each([
+		// Two parameters: `operator is not unique: unknown + unknown`.
+		['1 + 2', '1 + 2', 3],
+		['(1 + 2) * salary', '(1 + 2) * employees.salary', 300],
+		['salary + -1', 'employees.salary + -1', 99],
+		['-5', '-5', -5],
+		['-(-5)', '5', 5],
+		// A parameter beside an integer column is an integer.
+		['salary * 1.1', 'employees.salary * 1.1', '110.0'],
+		['salary + 3000000000', 'employees.salary + 3000000000', 3000000100n],
+		['coalesce(level, 0.5)', 'COALESCE(employees.level, 0.5)', '0.5'],
+		// A parameter of round() is a double: 2.5 rounded to 2.
+		['round(2.5)', 'round(2.5)', '3'],
+		['round(-2.5)', 'round(-2.5)', '-3'],
+		// The point makes the constant numeric: 100 / 7 is 14.
+		['round(salary / 7.0, 2)', 'round(employees.salary / 7.0, 2)', '14.29'],
+		['round(salary / -7.0, 2)', 'round(employees.salary / -7.0, 2)', '-14.29'],
+		['salary / 7', 'employees.salary / 7', 14],
+		['5.0', '5.0', '5.0'],
+	])('selects %s', async (written, constant, value) => {
+		const db = await orm();
+		const query = db.nql([
+			`employees | select ${written} as n`,
+		] as unknown as TemplateStringsArray);
+		expect(query.dump()).toMatchObject({
+			sql: `SELECT ${constant} AS n FROM ${SCHEMA}.employees`,
+			params: [],
+		});
+		expect(await query.all()).toEqual([{ n: value }]);
+	});
+
+	it('takes a decimal as the default of lag', async () => {
+		const db = await orm();
+		const query = db.nql`employees | select lag(salary, 1, 0.5) over (order by id) as n`;
+		expect(query.dump()).toMatchObject({
+			sql: `SELECT lag(employees.salary, $1, 0.5) OVER (ORDER BY employees.id ASC) AS n FROM ${SCHEMA}.employees`,
+			params: [1],
+		});
+		expect(await query.all()).toEqual([{ n: '0.5' }]);
+	});
+
+	it('assigns and compares with a decimal in arithmetic', async () => {
+		const db = await orm();
+		const update = db.nql`update employees set salary = salary * 1.5 where salary > 10 * 2.5 | select salary`;
+		expect(update.dump()).toMatchObject({
+			sql: `UPDATE ${SCHEMA}.employees SET salary = employees.salary * 1.5 WHERE employees.salary > (10 * 2.5) RETURNING employees.salary AS salary`,
+			params: [],
+		});
+		expect(await update.all()).toEqual([{ salary: 150 }]);
 	});
 });
 
@@ -634,7 +703,7 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		const db = await readingsOrm();
 		const results = db.nql`readings | where id in (1, 2) | order by id | select case when id = 1 then 9007199254740993 else 0 end as whole, case when id = 1 then 0.1234567890123456789 else 0 end as fraction, coalesce(case when id = 1 then 9007199254740993 end, 0) as nested, coalesce(case when id = 1 then 0.1234567890123456789 end, 0) as nestedFraction`;
 		expect(results.dump().sql).toBe(
-			`SELECT CASE WHEN readings.id = $1 THEN 9007199254740993 ELSE 0 END AS whole, CASE WHEN readings.id = $2 THEN 0.1234567890123456789 ELSE 0 END AS fraction, COALESCE(CASE WHEN readings.id = $3 THEN 9007199254740993 END, $4) AS nested, COALESCE(CASE WHEN readings.id = $5 THEN 0.1234567890123456789 END, $6) AS "nestedFraction" FROM ${T} WHERE readings.id = ANY ($7) ORDER BY readings.id ASC`,
+			`SELECT CASE WHEN readings.id = $1 THEN 9007199254740993 ELSE 0 END AS whole, CASE WHEN readings.id = $2 THEN 0.1234567890123456789 ELSE 0 END AS fraction, COALESCE(CASE WHEN readings.id = $3 THEN 9007199254740993 END, 0) AS nested, COALESCE(CASE WHEN readings.id = $4 THEN 0.1234567890123456789 END, 0) AS "nestedFraction" FROM ${T} WHERE readings.id = ANY ($5) ORDER BY readings.id ASC`,
 		);
 		expect(await results.all()).toEqual([
 			{
@@ -648,8 +717,8 @@ describe('NQL number literals keep the value written (#1628)', () => {
 
 		const otherwise = db.nql`readings | where id = 2 | select case when id = 1 then 0 else 9007199254740993 end as whole, coalesce(case when id = 1 then null else 0.1234567890123456789 end, 0) as nested`;
 		expect(otherwise.dump()).toMatchObject({
-			sql: `SELECT CASE WHEN readings.id = $1 THEN 0 ELSE 9007199254740993 END AS whole, COALESCE(CASE WHEN readings.id = $2 THEN NULL ELSE 0.1234567890123456789 END, $3) AS nested FROM ${T} WHERE readings.id = $4`,
-			params: [1, 1, 0, 2],
+			sql: `SELECT CASE WHEN readings.id = $1 THEN 0 ELSE 9007199254740993 END AS whole, COALESCE(CASE WHEN readings.id = $2 THEN NULL ELSE 0.1234567890123456789 END, 0) AS nested FROM ${T} WHERE readings.id = $3`,
+			params: [1, 1, 2],
 		});
 		expect(await otherwise.all()).toEqual([
 			{ whole: 9007199254740993n, nested: '0.1234567890123456789' },
@@ -671,9 +740,9 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		const db = await readingsOrm();
 		const query = db.nql`readings | order by id | select lag(qty, 1, 9007199254740993) over (order by id) as before, lag(price, 1, -0.1234567890123456788) over (order by id) as price, coalesce(lead(qty, 1, 9007199254740993) over (order by id), 0) as after, coalesce(lead(qty, 1, 0.1234567890123456789) over (order by id), 0) as afterFraction`;
 		expect(query.dump().sql).toBe(
-			`SELECT lag(readings.qty, $1, 9007199254740993) OVER (ORDER BY readings.id ASC) AS before, lag(readings.price, $2, -0.1234567890123456788) OVER (ORDER BY readings.id ASC) AS price, COALESCE(lead(readings.qty, $3, 9007199254740993) OVER (ORDER BY readings.id ASC), $4) AS after, COALESCE(lead(readings.qty, $5, 0.1234567890123456789) OVER (ORDER BY readings.id ASC), $6) AS "afterFraction" FROM ${T} ORDER BY readings.id ASC`,
+			`SELECT lag(readings.qty, $1, 9007199254740993) OVER (ORDER BY readings.id ASC) AS before, lag(readings.price, $2, -0.1234567890123456788) OVER (ORDER BY readings.id ASC) AS price, COALESCE(lead(readings.qty, $3, 9007199254740993) OVER (ORDER BY readings.id ASC), 0) AS after, COALESCE(lead(readings.qty, $4, 0.1234567890123456789) OVER (ORDER BY readings.id ASC), 0) AS "afterFraction" FROM ${T} ORDER BY readings.id ASC`,
 		);
-		expect(query.dump().params).toEqual([1, 1, 1, 0, 1, 0]);
+		expect(query.dump().params).toEqual([1, 1, 1, 1]);
 		const rows = await query.all();
 		expect(rows[0]).toEqual({
 			before: 9007199254740993n,
@@ -699,7 +768,7 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		expect(await query.all()).toEqual([{ n: 9007199254740993n, after: 11 }]);
 	});
 
-	it('writes an exact number as a constant in lower(), which PostgreSQL refuses, and binds a quoted or small one', async () => {
+	it('writes an exact number as a constant in lower(), which PostgreSQL refuses, and takes it quoted', async () => {
 		const db = await readingsOrm();
 		const whole = db.nql`readings | select lower(9007199254740993) as n`;
 		expect(whole.dump()).toMatchObject({
@@ -723,11 +792,14 @@ describe('NQL number literals keep the value written (#1628)', () => {
 			await db.nql`readings | where id = 1 | select lower('9007199254740993') as n`.all(),
 		).toEqual([{ n: '9007199254740993' }]);
 		const small = db.nql`readings | where id = 1 | select lower(42) as n`;
-		expect(small.dump().sql).toBe(
-			`SELECT lower($1) AS n FROM ${T} WHERE readings.id = $2`,
-		);
-		expect(small.dump().params).toEqual([42, 1]);
-		expect(await small.all()).toEqual([{ n: '42' }]);
+		expect(small.dump()).toMatchObject({
+			sql: `SELECT lower(42) AS n FROM ${T} WHERE readings.id = $1`,
+			params: [1],
+		});
+		await expect(small.all()).rejects.toMatchObject({
+			code: '42883',
+			message: 'function lower(integer) does not exist',
+		});
 	});
 
 	it('names a JSON key by the text of the number and compares an extracted value with it', async () => {
@@ -785,9 +857,9 @@ describe('NQL number literals keep the value written (#1628)', () => {
 				`readings | where price = ${written} | select ${written} as n, price * ${written} as m`,
 			] as unknown as TemplateStringsArray);
 			expect(query.dump().sql).toBe(
-				`SELECT ${constant} AS n, readings.price * $1 AS m FROM ${T} WHERE readings.price = $2`,
+				`SELECT ${constant} AS n, readings.price * ${constant} AS m FROM ${T} WHERE readings.price = $1`,
 			);
-			expect(query.dump().params).toEqual([value, value]);
+			expect(query.dump().params).toEqual([value]);
 		},
 	);
 

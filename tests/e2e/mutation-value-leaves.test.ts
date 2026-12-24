@@ -22813,8 +22813,8 @@ insert into narrow from posts where id in (posts | select id)`;
 				expect
 					.soft([dump.sql, dump.params])
 					.toStrictEqual([
-						'WITH __dbsp_write_source_1 AS (SELECT posts.id + $1 AS id FROM posts WHERE posts.id = $2) INSERT INTO narrow (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.id = ANY (SELECT posts_subq_0.id FROM __dbsp_write_source_1 AS posts_subq_0)',
-						[10, 2],
+						'WITH __dbsp_write_source_1 AS (SELECT posts.id + 10 AS id FROM posts WHERE posts.id = $1) INSERT INTO narrow (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.id = ANY (SELECT posts_subq_0.id FROM __dbsp_write_source_1 AS posts_subq_0)',
+						[2],
 					]);
 				await write.run();
 				expect(
