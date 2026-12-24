@@ -32,13 +32,14 @@ import type {
 	TransitionRunAuthorization,
 } from '@dbsp/types/internal';
 import type { Pool } from 'pg';
+import { foreignKeyDifference } from '../ddl/foreign-key-definition.js';
 import { lookupIndexHistory } from '../ddl/live-diff.js';
 import {
 	bindForeignKeyFacts,
 	fkKey,
-	hasInexpressibleForeignKeyClause,
 	isCompleteForeignKeyFact,
 	type LiveForeignKeyFact,
+	withForeignKeyFacts,
 } from '../ddl/schema-diff.js';
 import {
 	desiredUniqueConstraints,
@@ -519,11 +520,16 @@ function observedForeignKeys(
 	const factOf = bindForeignKeyFacts(observed.foreignKeys, facts, schema);
 	const liveName = (fk: ForeignKeyIR) => factOf.get(fk)?.name ?? fk.name;
 	const declaredNames = new Set(declared.foreignKeys.map((fk) => fk.name));
+	// A schema cannot declare a temporal key: one that only the database has is no drift.
+	const isTemporal = (fk: ForeignKeyIR) =>
+		fk.period === true || factOf.get(fk)?.period === true;
 	const unpaired = [...observed.foreignKeys];
 	const paired = declared.foreignKeys.flatMap((declaration) => {
-		const candidates = unpaired.filter(
+		const sameKey = unpaired.filter(
 			(fk) => fkKey(fk, schema) === fkKey(declaration, schema),
 		);
+		const ordinary = sameKey.filter((fk) => !isTemporal(fk));
+		const candidates = ordinary.length > 0 ? ordinary : sameKey;
 		const live =
 			candidates.find((fk) => liveName(fk) === declaration.name) ??
 			// One that another declaration names is left to it.
@@ -533,7 +539,7 @@ function observedForeignKeys(
 		unpaired.splice(unpaired.indexOf(live), 1);
 		return [observedForeignKey(declaration, live, factOf.get(live))];
 	});
-	return [...paired, ...unpaired];
+	return [...paired, ...unpaired.filter((fk) => !isTemporal(fk))];
 }
 
 function observedForeignKey(
@@ -541,39 +547,22 @@ function observedForeignKey(
 	live: ForeignKeyIR,
 	fact: LiveForeignKeyFact | undefined,
 ): ForeignKeyIR {
+	if (fact === undefined || !isCompleteForeignKeyFact(fact)) return live;
+	const actual = withForeignKeyFacts(live, fact);
+	const difference = foreignKeyDifference(actual, declaration);
 	if (
-		declaration.name === undefined ||
-		fact === undefined ||
-		!isCompleteForeignKeyFact(fact)
-	)
-		return live;
-	const { name: _name, notValid: _notValid, ...definition } = live;
-	const expressible =
-		!fact.notEnforced &&
-		(!fact.deferrable || fact.initiallyDeferred) &&
-		!hasInexpressibleForeignKeyClause(fact);
-	if (!expressible) return definition;
-	return {
-		...definition,
-		name: fact.name,
-		...(fact.notValid
-			? { notValid: true }
-			: declaration.notValid === false
-				? { notValid: false }
-				: {}),
-		// A default the declaration spells out is no difference.
-		...(definition.onDelete === undefined &&
-		declaration.onDelete === 'NO ACTION'
-			? { onDelete: 'NO ACTION' as const }
-			: {}),
-		...(definition.onUpdate === undefined &&
-		declaration.onUpdate === 'NO ACTION'
-			? { onUpdate: 'NO ACTION' as const }
-			: {}),
-		...(definition.deferred === undefined && declaration.deferred === false
-			? { deferred: false }
-			: {}),
-	};
+		difference.replaces ||
+		difference.timing ||
+		difference.stopsEnforcing ||
+		difference.startsEnforcing
+	) {
+		const { name: _name, ...definition } = actual;
+		return definition;
+	}
+	// The comparator reads each field literally: an equal key takes the declaration's spelling.
+	return difference.validates
+		? { ...declaration, notValid: true }
+		: declaration;
 }
 
 export type PgTransitionRunApplyResult =

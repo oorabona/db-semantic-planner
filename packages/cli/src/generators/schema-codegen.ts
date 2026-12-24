@@ -14,13 +14,20 @@ import {
 	assertPgExportedForeignKeyNames,
 	observedPgUniqueConstraintsByTable,
 	pgUniqueConstraintName,
+	truncatePgIdentifier,
 } from '@dbsp/adapter-pgsql/internal';
 import type { ModelIR, TableIR } from '@dbsp/core';
 import {
 	readForeignKeyName,
+	statedForeignKeyAttributes,
 	validateSchemaIndexOptions,
 } from '@dbsp/core/internal';
-import type { ColumnIR, IndexIR, UniqueConstraintIR } from '@dbsp/types';
+import type {
+	ColumnIR,
+	ForeignKeyIR,
+	IndexIR,
+	UniqueConstraintIR,
+} from '@dbsp/types';
 import { redactDbUrl } from '../utils/db-utils.js';
 
 /**
@@ -52,6 +59,8 @@ export interface SchemaCodegenOptions {
 	 * @default 'preserve'
 	 */
 	readonly dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
+	/** The columns of each relation of the database schema, exported or not. */
+	readonly catalogColumns?: ReadonlyMap<string, readonly string[]>;
 }
 
 export type SchemaCodegenDiagnosticsOptions = SchemaCodegenOptions;
@@ -146,6 +155,22 @@ function hasGeneratedSequence(
 	return column?.autoIncrement === true && column.default === undefined;
 }
 
+function foreignKeyAttributeOptions(
+	fk: ForeignKeyIR,
+	options: SchemaCodegenOptions,
+): readonly string[] {
+	const { match, onDeleteColumns, ...flags } = statedForeignKeyAttributes(fk);
+	return [
+		...(match === undefined ? [] : [`match: ${singleQuoteEscape(match)}`]),
+		...(onDeleteColumns === undefined
+			? []
+			: [
+					`onDeleteColumns: ${stringArrayLiteral(onDeleteColumns.map((column) => generatedName(column, options)))}`,
+				]),
+		...Object.keys(flags).map((flag) => `${flag}: true`),
+	];
+}
+
 /**
  * Generate column definition object code.
  */
@@ -157,7 +182,8 @@ interface ColumnForeignKey {
 	onDelete?: string;
 	onUpdate?: string;
 	name?: string;
-	deferred?: boolean;
+	/** The options of `ref()` for the attributes that are not at their default. */
+	attributes: readonly string[];
 	relationNames?: ForeignKeyRelationNames;
 }
 
@@ -236,7 +262,7 @@ function generateRefCode(
 	const refOptions: string[] = [];
 	if (fkInfo.name !== undefined)
 		refOptions.push(`name: ${singleQuoteEscape(fkInfo.name)}`);
-	if (fkInfo.deferred) refOptions.push('deferred: true');
+	refOptions.push(...fkInfo.attributes);
 	const names = fkInfo.relationNames;
 	if (names && 'local' in names) {
 		refOptions.push(`as: ${singleQuoteEscape(names.local)}`);
@@ -345,16 +371,16 @@ function generateTableCode(
 			// Find the column to check nullable/unique
 			// FK column names may be snake_case (from raw SQL) while column.name
 			// is camelCase (when CamelCasePlugin is active)
-			const colDef = table.columns.find(
-				(c) => c.name === localCol || c.name === snakeToCamelCase(localCol),
-			);
+			const colDef =
+				table.columns.find((c) => c.name === localCol) ??
+				table.columns.find((c) => c.name === snakeToCamelCase(localCol));
 
 			const fkName = readForeignKeyName(fk)?.name ?? fk.name;
 			const names = relationNames.get(fk);
 			const entry: ColumnForeignKey = {
 				table: fk.references.table,
 				...(fkName === undefined ? {} : { name: fkName }),
-				...(fk.deferred ? { deferred: true } : {}),
+				attributes: foreignKeyAttributeOptions(fk, options),
 				...(names ? { relationNames: names } : {}),
 			};
 
@@ -383,13 +409,7 @@ function generateTableCode(
 				entry.onUpdate = fk.onUpdate;
 			}
 
-			// Store under both snake_case and camelCase keys so fkMap.get(col.name) works
-			// regardless of naming convention
-			fkMap.set(localCol, entry);
-			const camelCol = snakeToCamelCase(localCol);
-			if (camelCol !== localCol) {
-				fkMap.set(camelCol, entry);
-			}
+			if (colDef) fkMap.set(colDef.name, entry);
 		}
 	}
 
@@ -891,11 +911,16 @@ function generateTableConstraintCode(
 			const fkLines = fks.map((fk) => {
 				const fkName = readForeignKeyName(fk)?.name ?? fk.name;
 				const aliases = relationNames.get(fk);
+				// A target in another schema keeps its database names.
+				const targetName = (name: string) =>
+					fk.references.schema === undefined
+						? generatedName(name, options)
+						: name;
 				const refOptions = [
 					...(fkName === undefined
 						? []
 						: [`name: ${singleQuoteEscape(fkName)}`]),
-					...(fk.deferred ? ['deferred: true'] : []),
+					...foreignKeyAttributeOptions(fk, options),
 					...(aliases && 'local' in aliases
 						? [
 								`as: ${singleQuoteEscape(aliases.local)}`,
@@ -906,7 +931,7 @@ function generateTableConstraintCode(
 						? [`schema: ${singleQuoteEscape(fk.references.schema)}`]
 						: []),
 					`columns: ${stringArrayLiteral(fk.columns.map((col) => generatedName(col, options)))}`,
-					`references: ${stringArrayLiteral(fk.references.columns.map((col) => generatedName(col, options)))}`,
+					`references: ${stringArrayLiteral(fk.references.columns.map(targetName))}`,
 				];
 				if (fk.onDelete && fk.onDelete !== 'NO ACTION') {
 					refOptions.push(`onDelete: ${singleQuoteEscape(fk.onDelete)}`);
@@ -914,7 +939,7 @@ function generateTableConstraintCode(
 				if (fk.onUpdate && fk.onUpdate !== 'NO ACTION') {
 					refOptions.push(`onUpdate: ${singleQuoteEscape(fk.onUpdate)}`);
 				}
-				return `\t\t\tref(${singleQuoteEscape(generatedName(fk.references.table, options))}, { ${refOptions.join(', ')} })`;
+				return `\t\t\tref(${singleQuoteEscape(targetName(fk.references.table))}, { ${refOptions.join(', ')} })`;
 			});
 			tableOptions.push(`\t\tforeignKeys: [\n${fkLines.join(',\n')}\n\t\t]`);
 		}
@@ -927,25 +952,112 @@ function generateTableConstraintCode(
 }
 
 /**
+ * Refuse a name that dbCasing turns into the name of something else, and return
+ * a warning for the names that it turns into a name the database does not have.
+ */
+function dbCasingWarnings(
+	model: ModelIR,
+	options: SchemaCodegenOptions,
+	databaseName: (name: string) => string,
+): string[] {
+	const refused: string[] = [];
+	const lost: string[] = [];
+	const check = (
+		names: readonly string[],
+		describe: (name: string) => string,
+		kind: string,
+		taken: ReadonlySet<string>,
+		owner: string,
+	) => {
+		const claims = new Map<string, string>();
+		for (const name of names) {
+			const becomes = databaseName(name);
+			if (becomes === name) continue;
+			const change = `${describe(name)} becomes ${JSON.stringify(becomes)}`;
+			const other = claims.get(becomes);
+			if (taken.has(becomes)) refused.push(`${change}, the name of ${owner}`);
+			else if (other !== undefined)
+				refused.push(`${change}, like ${kind} ${JSON.stringify(other)}`);
+			else {
+				claims.set(becomes, name);
+				lost.push(change);
+			}
+		}
+	};
+	const tables = [...model.tables.values()];
+	const tableNames = tables.map(({ name }) => name);
+	check(
+		tableNames,
+		(name) => `table ${JSON.stringify(name)}`,
+		'table',
+		new Set([...tableNames, ...(options.catalogColumns?.keys() ?? [])]),
+		'another relation of the schema',
+	);
+	for (const table of tables) {
+		const columns = table.columns.map(({ name }) => name);
+		check(
+			columns,
+			(name) =>
+				`column ${JSON.stringify(name)} of table ${JSON.stringify(table.name)}`,
+			'column',
+			new Set([...columns, ...(options.catalogColumns?.get(table.name) ?? [])]),
+			'another column',
+		);
+	}
+	const casing = `dbCasing ${JSON.stringify(options.dbCasing)}`;
+	if (refused.length > 0)
+		throw new Error(
+			`${casing} gives two names of the database one name: ${refused.join('; ')}. Export with --db-casing preserve, or rename one of them in the database.`,
+		);
+	return lost.length === 0
+		? []
+		: [
+				`${casing} does not give back these names, so a query cannot read them: ${lost.join('; ')}. Export with --db-casing preserve to use them, or leave a table out with --exclude.`,
+			];
+}
+
+/** A schema cannot declare a temporal key; introspection warns about each one. */
+function withoutTemporalForeignKeys(model: ModelIR): ModelIR {
+	const tables = new Map(
+		[...model.tables].map(([name, table]) => [
+			name,
+			{
+				...table,
+				foreignKeys: table.foreignKeys.filter((fk) => fk.period !== true),
+			},
+		]),
+	);
+	return { ...model, tables, getTable: (name) => tables.get(name) };
+}
+
+/**
  * Generate a TypeScript schema file from ModelIR and return diagnostics.
  *
- * @param model - The ModelIR (or IntrospectedModelIR) to generate from
+ * @param source - The ModelIR (or IntrospectedModelIR) to generate from
  * @param options - Code generation options
  * @returns Generated source code and warnings
  */
 export function generateSchemaFileWithDiagnostics(
-	model: ModelIR,
+	source: ModelIR,
 	options: SchemaCodegenDiagnosticsOptions = {},
 ): SchemaCodegenResult {
+	const model = withoutTemporalForeignKeys(source);
 	const naming = getNamingPluginForDbCasing(options.dbCasing ?? 'preserve');
+	const databaseName = (name: string) =>
+		truncatePgIdentifier(naming.toDatabase(generatedName(name, options)));
+	const casingWarnings = dbCasingWarnings(model, options, databaseName);
 	assertPgExportedForeignKeyNames(
 		[...model.tables.values()].map((table) =>
 			withGeneratedPrimaryKey(table, options),
 		),
 		options.schemaName ?? 'public',
-		(name) => naming.toDatabase(generatedName(name, options)),
+		databaseName,
 	);
-	const warnings = [...modelWarnings(model), ...schemaCodegenWarnings(model)];
+	const warnings = [
+		...modelWarnings(model),
+		...schemaCodegenWarnings(model),
+		...casingWarnings,
+	];
 	for (const warning of warnings) {
 		options.onWarning?.(warning);
 	}

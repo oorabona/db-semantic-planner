@@ -654,41 +654,44 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			expect(result.warnings).toHaveLength(0);
 		});
 
-		it('should detect deferred FK when unsupported', () => {
-			// Arrange
-			const usersTable: TableIR = {
-				name: 'users',
-				columns: [{ name: 'id', type: 'number', nullable: false }],
-				foreignKeys: [],
-				indexes: [],
-			};
-			const postsTable: TableIR = {
-				name: 'posts',
-				columns: [{ name: 'user_id', type: 'number', nullable: false }],
-				foreignKeys: [
-					{
-						columns: ['user_id'],
-						references: { table: 'users', columns: ['id'] },
-						deferred: true,
-					},
-				],
-				indexes: [],
-			};
-			const model = makeModel(
-				new Map([
-					['users', usersTable],
-					['posts', postsTable],
-				]),
-			);
-			const caps = noDDLCaps();
+		it.each(['deferred', 'deferrable'])(
+			'should detect a %s FK when unsupported',
+			(timing) => {
+				// Arrange
+				const usersTable: TableIR = {
+					name: 'users',
+					columns: [{ name: 'id', type: 'number', nullable: false }],
+					foreignKeys: [],
+					indexes: [],
+				};
+				const postsTable: TableIR = {
+					name: 'posts',
+					columns: [{ name: 'user_id', type: 'number', nullable: false }],
+					foreignKeys: [
+						{
+							columns: ['user_id'],
+							references: { table: 'users', columns: ['id'] },
+							[timing]: true,
+						},
+					],
+					indexes: [],
+				};
+				const model = makeModel(
+					new Map([
+						['users', usersTable],
+						['posts', postsTable],
+					]),
+				);
+				const caps = noDDLCaps();
 
-			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+				// Act
+				const result = negotiateFeatures(model, caps, 'warning');
 
-			// Assert
-			expect(result.warnings).toHaveLength(1);
-			expect(result.warnings[0]!.feature).toBe('deferredFK');
-		});
+				// Assert
+				expect(result.warnings).toHaveLength(1);
+				expect(result.warnings[0]!.feature).toBe('deferredFK');
+			},
+		);
 	});
 
 	describe('table-level: table comment', () => {
