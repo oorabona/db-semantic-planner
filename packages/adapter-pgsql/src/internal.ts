@@ -38,6 +38,7 @@ export {
 	compareSchemata,
 } from './ddl/schema-diff.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
+export { observedPgConstraints } from './physical-model/observed-constraints.js';
 export type {
 	PgApplicationStepTx,
 	PgMigrateApplicationStep,

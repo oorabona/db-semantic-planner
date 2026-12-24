@@ -96,6 +96,58 @@ const db = schema({
 
 Use `{ type: 'text', nullable: true }` for nullable columns.
 
+## Unique constraints over several columns
+
+For one column, use `unique: true`. For several, declare the constraint in the table options:
+
+```typescript
+// doctest: typecheck
+import { schema } from '@dbsp/core';
+
+const db = schema(
+  {
+    employees: {
+      id: 'uuid',
+      area: 'integer',
+      badge: { type: 'integer', nullable: true },
+      note: { type: 'text', nullable: true },
+    },
+  },
+  {
+    employees: {
+      uniqueConstraints: [
+        { name: 'employees_area_badge', columns: ['area', 'badge'] },
+        {
+          name: 'employees_badge_area',
+          columns: ['badge', 'area'],
+          include: ['note'],
+          nullsNotDistinct: true,
+        },
+      ],
+    },
+  },
+);
+```
+
+| Option | Description |
+|--------|-------------|
+| `name` | Required. The constraint's name in the database, exactly as written: `dbCasing` does not map it. PostgreSQL keeps at most 63 bytes, and a longer name is refused |
+| `columns` | Two or more columns, in key order |
+| `include` | Non-key columns stored with the key (`INCLUDE`) |
+| `nullsNotDistinct` | Treat NULLs as equal (`NULLS NOT DISTINCT`) |
+| `deferrable` | Let a transaction defer the check (`DEFERRABLE`) |
+| `initiallyDeferred` | Defer the check by default (`INITIALLY DEFERRED`); makes the constraint deferrable |
+
+A foreign key can reference the columns of such a constraint, unless it is deferrable.
+
+`dbsp introspect` writes these options for the constraints it finds. A declared constraint that the
+database lacks is a change to apply. One that differs, that exists under another name, or whose
+columns only have a unique index is reported as a mismatch that names both sides and plans nothing: change the
+declaration or the database yourself.
+
+A constraint that the database has and the schema does not declare is not reported, so removing a
+declaration does not remove the constraint ([#1784](https://github.com/oorabona/db-semantic-planner/issues/1784)).
+
 ## Relations
 
 Use `ref()` to define foreign key relationships. The planner auto-infers `belongsTo` (N:1) and `hasMany` (1:N) directions from FK placement.

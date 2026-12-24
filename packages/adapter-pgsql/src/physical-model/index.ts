@@ -38,6 +38,7 @@ import {
 	pgIndexInventory,
 } from './automatic-indexes.js';
 import {
+	assertPgUniqueConstraintName,
 	pgObservedConstraints,
 	physicalizeObservedPgConstraints,
 } from './observed-constraints.js';
@@ -632,6 +633,30 @@ export function createPgPhysicalModel(
 			);
 			return Object.freeze({ ...cloneRecord(check), name: physicalCheck });
 		});
+		// The name is the database's as written, and PostgreSQL refuses it when it is taken.
+		const uniqueConstraints = table.uniqueConstraints?.map((constraint) => {
+			assertPgUniqueConstraintName(table.name, constraint.name);
+			entries.push(
+				entry(
+					'constraint',
+					tableSchema,
+					table.name,
+					constraint.name,
+					constraint.name,
+				),
+			);
+			const physicalColumns = (names: readonly string[]) =>
+				Object.freeze(
+					names.map((column) => columnNames.get(column) ?? name(column)),
+				);
+			return Object.freeze({
+				...constraint,
+				columns: physicalColumns(constraint.columns),
+				...(constraint.include === undefined
+					? {}
+					: { include: physicalColumns(constraint.include) }),
+			});
+		});
 		const policies = table.policies?.map((policy) => {
 			const physicalPolicy = name(policy.name);
 			entries.push(
@@ -699,6 +724,9 @@ export function createPgPhysicalModel(
 			...(checkConstraints === undefined
 				? {}
 				: { checkConstraints: Object.freeze(checkConstraints) }),
+			...(uniqueConstraints === undefined
+				? {}
+				: { uniqueConstraints: Object.freeze(uniqueConstraints) }),
 			...(policies === undefined ? {} : { policies: Object.freeze(policies) }),
 			...(partition === undefined ? {} : { partition }),
 			...(readdress === undefined ? {} : { readdress }),
@@ -862,6 +890,7 @@ const tableFields = {
 	foreignKeys: 'map',
 	indexes: 'map',
 	checkConstraints: 'map',
+	uniqueConstraints: 'map',
 	pseudoColumns: 'map',
 	comment: 'preserve',
 	partition: 'map',

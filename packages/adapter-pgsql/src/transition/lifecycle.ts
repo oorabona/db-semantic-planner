@@ -40,6 +40,7 @@ import {
 } from '../physical-model/automatic-indexes.js';
 import type { PgPhysicalModel } from '../physical-model/index.js';
 import { resolvePgAutomaticIndexes } from '../physical-model/index.js';
+import { observedPgConstraints } from '../physical-model/observed-constraints.js';
 import { DBSP_META_SCHEMA, DBSP_TRANSITION_RUN_TABLE } from './constants.js';
 import {
 	createPgExecutionContract,
@@ -291,7 +292,7 @@ export async function planPgTransitionRun(
 	const compare = createComparator(registry).compare(
 		transitionIndexView(physical.model, automatic),
 		transitionIndexView(
-			current,
+			withObservedUniqueConstraints(current),
 			[],
 			false,
 			inventory === undefined ? [] : automatic,
@@ -376,6 +377,26 @@ export async function planPgTransitionRun(
 		plan: durablePlan,
 		run,
 		proofContext,
+	};
+}
+
+/** The live constraints in the field where the comparator reads the declared ones. */
+function withObservedUniqueConstraints(model: ModelIR): ModelIR {
+	const observed = observedPgConstraints(model)?.unique ?? [];
+	if (observed.length === 0) return model;
+	return {
+		...model,
+		tables: new Map(
+			[...model.tables].map(([key, table]) => [
+				key,
+				{
+					...table,
+					uniqueConstraints: observed.filter(
+						(constraint) => constraint.table === table.name,
+					),
+				},
+			]),
+		),
 	};
 }
 

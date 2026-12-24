@@ -1,5 +1,5 @@
 import { NotYetSupportedError } from '@dbsp/types';
-import { expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { plan } from '../planner.js';
 import { exists } from './filters.js';
 import { createOrm } from './orm.js';
@@ -449,4 +449,85 @@ it('refuses a default filter crossing a many-to-many relation as not yet', () =>
 			787,
 		),
 	);
+});
+
+describe('keys from a declared UNIQUE constraint', () => {
+	// Junction pair, and the composite key of 'posts' that the junction references.
+	const build = (
+		junction: { deferrable?: boolean } | undefined,
+		end: { deferrable?: boolean } | undefined,
+	) =>
+		schema(
+			{
+				posts: { id: 'integer', area: 'integer', code: 'integer' },
+				tags: { id: 'integer' },
+				postTags: {
+					id: 'integer',
+					area: 'integer',
+					code: 'integer',
+					tagId: ref('tags'),
+				},
+			},
+			{
+				posts: {
+					uniqueConstraints: end
+						? [{ name: 'posts_pair', columns: ['code', 'area'], ...end }]
+						: [],
+				},
+				postTags: {
+					uniqueConstraints: junction
+						? [
+								{
+									name: 'post_tags_key',
+									columns: ['area', 'code', 'tagId'],
+									...junction,
+								},
+							]
+						: [],
+					foreignKeys: [
+						ref('posts', {
+							columns: ['area', 'code'],
+							references: ['area', 'code'],
+						}),
+					],
+				},
+			},
+			options(
+				'posts',
+				'tags',
+				'tags',
+				'postTags',
+				'posts',
+				['area', 'code'],
+				['tagId'],
+			),
+		);
+
+	it('accepts one for the junction and for the referenced end table', () => {
+		expect(build({}, {}).model.getRelation('posts.tags')).toMatchObject({
+			sourceKey: ['area', 'code'],
+			throughSourceKey: ['area', 'code'],
+			throughTargetKey: ['tagId'],
+		});
+	});
+
+	const uncovered =
+		"Many-to-many relation 'posts.tags': junction 'postTags' foreign keys are not covered by a primary key or unique constraint.";
+	const unreferenced =
+		"Many-to-many relation 'posts.tags': junction foreign key [area,code] does not reference a key vector of 'posts'.";
+	it.each([
+		['a junction without one', undefined, {}, uncovered],
+		['a deferrable one on the junction', { deferrable: true }, {}, uncovered],
+		['an end table without one', {}, undefined, unreferenced],
+		[
+			'a deferrable one on the end table',
+			{},
+			{ deferrable: true },
+			unreferenced,
+		],
+	])('refuses %s', (_case, junction, end, message) => {
+		expect(() => build(junction, end)).toThrow(
+			new SchemaValidationError(message),
+		);
+	});
 });

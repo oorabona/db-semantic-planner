@@ -1,7 +1,7 @@
 import { readForeignKeyName } from '@dbsp/core/internal';
-import type { ForeignKeyIR, ModelIR } from '@dbsp/types';
+import type { ForeignKeyIR, ModelIR, TableIR } from '@dbsp/types';
 
-/** A multi-column UNIQUE constraint read from the catalogue. */
+/** A multi-column UNIQUE constraint with each option written out, read from the catalogue or declared. */
 export interface PgObservedUniqueConstraint {
 	readonly table: string;
 	readonly name: string;
@@ -29,6 +29,39 @@ export interface PgObservedTemporalForeignKey {
 export interface PgObservedConstraints {
 	readonly unique: readonly PgObservedUniqueConstraint[];
 	readonly temporalForeignKeys: readonly PgObservedTemporalForeignKey[];
+}
+
+/** The constraints that a table declares, in the form the catalogue's are read in. */
+export function declaredPgUniqueConstraints(
+	table: TableIR,
+): readonly PgObservedUniqueConstraint[] {
+	return (table.uniqueConstraints ?? []).map((constraint) => ({
+		table: table.name,
+		name: constraint.name,
+		columns: constraint.columns,
+		include: constraint.include ?? [],
+		nullsNotDistinct: constraint.nullsNotDistinct === true,
+		deferrable:
+			constraint.deferrable === true || constraint.initiallyDeferred === true,
+		initiallyDeferred: constraint.initiallyDeferred === true,
+	}));
+}
+
+/** PostgreSQL would truncate a longer name, and cannot store the other ones. */
+export function assertPgUniqueConstraintName(
+	table: string,
+	name: string,
+): void {
+	const refuse = (reason: string): never => {
+		throw new Error(
+			`UNIQUE constraint ${JSON.stringify(name)} on table ${JSON.stringify(table)} ${reason}`,
+		);
+	};
+	if (name.length === 0) refuse('needs a name');
+	if (new TextEncoder().encode(name).byteLength > 63)
+		refuse('has a name longer than 63 bytes');
+	if (/[\0\p{Surrogate}]/u.test(name))
+		refuse('has a name that PostgreSQL cannot store');
 }
 
 function sameNames(left: readonly string[], right: readonly string[]): boolean {
