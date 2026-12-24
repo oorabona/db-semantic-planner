@@ -813,13 +813,13 @@ void dbSchema.tables.parents.child;
 	});
 
 	describe('relation names after another foreign key is added (#1898)', () => {
-		const names = async (source: string) => {
-			const { model } = await exportCatalog(source);
+		const names = async (source: string, casing?: 'snake_case') => {
+			const { model } = await exportCatalog(source, casing);
 			return Object.fromEntries(
 				[...model.relations.values()].map(
-					({ name, source: table, type, foreignKey }) => [
+					({ name, source: table, type, foreignKey, target, ...keys }) => [
 						`${table}.${name}`,
-						`${type} ${[foreignKey].flat().join(',')}`,
+						`${type} ${[foreignKey].flat().join(',')} to ${target} by ${[keys.sourceKey ?? keys.targetKey].flat().join(',')}`,
 					],
 				),
 			);
@@ -834,14 +834,20 @@ void dbSchema.tables.parents.child;
 						CONSTRAINT z_buyer FOREIGN KEY (tenant_id, buyer_id) REFERENCES $S.members)`,
 				added: `ALTER TABLE $S.orders ADD CONSTRAINT a_seller FOREIGN KEY (tenant_id, seller_id) REFERENCES $S.members`,
 				before: {
-					'orders.tenant': 'belongsTo tenant_id,buyer_id',
-					'members.tenant_orders': 'hasMany tenant_id,buyer_id',
+					'orders.tenant':
+						'belongsTo tenant_id,buyer_id to members by tenant_id,id',
+					'members.tenant_orders':
+						'hasMany tenant_id,buyer_id to orders by tenant_id,id',
 				},
 				after: {
-					'orders.tenant_buyer': 'belongsTo tenant_id,buyer_id',
-					'members.tenant_buyer_orders': 'hasMany tenant_id,buyer_id',
-					'orders.tenant_seller': 'belongsTo tenant_id,seller_id',
-					'members.tenant_seller_orders': 'hasMany tenant_id,seller_id',
+					'orders.tenant_seller':
+						'belongsTo tenant_id,seller_id to members by tenant_id,id',
+					'members.tenant_seller_orders':
+						'hasMany tenant_id,seller_id to orders by tenant_id,id',
+					'orders.tenant_buyer':
+						'belongsTo tenant_id,buyer_id to members by tenant_id,id',
+					'members.tenant_buyer_orders':
+						'hasMany tenant_id,buyer_id to orders by tenant_id,id',
 				},
 			},
 			{
@@ -852,14 +858,14 @@ void dbSchema.tables.parents.child;
 						CONSTRAINT z_id FOREIGN KEY (owner_id) REFERENCES $S.owners (id))`,
 				added: `ALTER TABLE $S.things ADD CONSTRAINT a_code FOREIGN KEY (owner_id) REFERENCES $S.owners (code)`,
 				before: {
-					'things.owner': 'belongsTo owner_id',
-					'owners.owner_things': 'hasMany owner_id',
+					'things.owner': 'belongsTo owner_id to owners by id',
+					'owners.owner_things': 'hasMany owner_id to things by id',
 				},
 				after: {
-					'things.z_id': 'belongsTo owner_id',
-					'owners.z_id_things': 'hasMany owner_id',
-					'things.a_code': 'belongsTo owner_id',
-					'owners.a_code_things': 'hasMany owner_id',
+					'things.a_code': 'belongsTo owner_id to owners by code',
+					'owners.a_code_things': 'hasMany owner_id to things by code',
+					'things.z_id': 'belongsTo owner_id to owners by id',
+					'owners.z_id_things': 'hasMany owner_id to things by id',
 				},
 			},
 			{
@@ -869,14 +875,14 @@ void dbSchema.tables.parents.child;
 					CREATE TABLE $S.things (id integer PRIMARY KEY, owner integer CONSTRAINT z_owner REFERENCES $S.owners, owner_ref_id integer)`,
 				added: `ALTER TABLE $S.things ADD CONSTRAINT a_ref FOREIGN KEY (owner_ref_id) REFERENCES $S.owners`,
 				before: {
-					'things.owner_ref': 'belongsTo owner',
-					'owners.owner_things': 'hasMany owner',
+					'things.owner_ref': 'belongsTo owner to owners by id',
+					'owners.owner_things': 'hasMany owner to things by id',
 				},
 				after: {
-					'things.owner_owners': 'belongsTo owner',
-					'owners.owner_things': 'hasMany owner',
-					'things.owner_ref_ref': 'belongsTo owner_ref_id',
-					'owners.owner_ref_things': 'hasMany owner_ref_id',
+					'things.owner_owners': 'belongsTo owner to owners by id',
+					'owners.owner_things': 'hasMany owner to things by id',
+					'things.owner_ref_ref': 'belongsTo owner_ref_id to owners by id',
+					'owners.owner_ref_things': 'hasMany owner_ref_id to things by id',
 				},
 			},
 			{
@@ -887,16 +893,20 @@ void dbSchema.tables.parents.child;
 						CONSTRAINT a_region FOREIGN KEY (parent_id, area) REFERENCES $S.regions)`,
 				added: `ALTER TABLE $S.nodes ADD CONSTRAINT z_self FOREIGN KEY (parent_id) REFERENCES $S.nodes`,
 				before: {
-					'nodes.parent': 'belongsTo parent_id,area',
-					'regions.parent_nodes': 'hasMany parent_id,area',
+					'nodes.parent':
+						'belongsTo parent_id,area to regions by parent_id,area',
+					'regions.parent_nodes':
+						'hasMany parent_id,area to nodes by parent_id,area',
 				},
 				after: {
-					'nodes.parent_area': 'belongsTo parent_id,area',
-					'regions.parent_nodes': 'hasMany parent_id,area',
-					'nodes.parent_nodes': 'belongsTo parent_id',
-					'nodes.children': 'hasMany parent_id',
-					'nodes.ancestors': 'hasMany parent_id',
-					'nodes.descendants': 'hasMany parent_id',
+					'nodes.parent_nodes': 'belongsTo parent_id to nodes by id',
+					'nodes.children': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors': 'hasMany parent_id to nodes by id',
+					'nodes.descendants': 'hasMany parent_id to nodes by id',
+					'nodes.parent_area':
+						'belongsTo parent_id,area to regions by parent_id,area',
+					'regions.parent_nodes':
+						'hasMany parent_id,area to nodes by parent_id,area',
 				},
 			},
 			{
@@ -907,14 +917,167 @@ void dbSchema.tables.parents.child;
 						up_id integer, up_area integer, PRIMARY KEY (id, area))`,
 				added: `ALTER TABLE $S.nodes ADD CONSTRAINT a_up FOREIGN KEY (up_id, up_area) REFERENCES $S.nodes`,
 				before: {
-					'nodes.nodes': 'belongsTo nodes_id',
-					'owners.nodes_nodes': 'hasMany nodes_id',
+					'nodes.nodes': 'belongsTo nodes_id to owners by id',
+					'owners.nodes_nodes': 'hasMany nodes_id to nodes by id',
 				},
 				after: {
-					'nodes.nodes_owners': 'belongsTo nodes_id',
-					'owners.nodes_nodes': 'hasMany nodes_id',
-					'nodes.up': 'belongsTo up_id,up_area',
-					'nodes.up_up_area_nodes_ref': 'hasMany up_id,up_area',
+					'nodes.nodes_owners': 'belongsTo nodes_id to owners by id',
+					'owners.nodes_nodes': 'hasMany nodes_id to nodes by id',
+					'nodes.up': 'belongsTo up_id,up_area to nodes by id,area',
+					'nodes.up_up_area_nodes_ref':
+						'hasMany up_id,up_area to nodes by id,area',
+				},
+			},
+			{
+				title:
+					'a key with the constraint name children, on the column of a hierarchy',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.nodes (id integer PRIMARY KEY, parent_owners integer, parent_id integer CONSTRAINT z_self REFERENCES $S.nodes)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT children FOREIGN KEY (parent_id) REFERENCES $S.owners`,
+				before: {
+					'nodes.parent': 'belongsTo parent_id to nodes by id',
+					'nodes.children': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors': 'hasMany parent_id to nodes by id',
+					'nodes.descendants': 'hasMany parent_id to nodes by id',
+				},
+				after: {
+					'nodes.children_5920abd3': 'belongsTo parent_id to owners by id',
+					'owners.parent_nodes': 'hasMany parent_id to nodes by id',
+				},
+			},
+			{
+				title: 'a second key of the table to itself on one column',
+				tables: `
+					CREATE TABLE $S.nodes (id integer PRIMARY KEY, code integer UNIQUE, parent_id integer CONSTRAINT z_self REFERENCES $S.nodes)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT a_code FOREIGN KEY (parent_id) REFERENCES $S.nodes (code)`,
+				before: {
+					'nodes.parent': 'belongsTo parent_id to nodes by id',
+					'nodes.children': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors': 'hasMany parent_id to nodes by id',
+					'nodes.descendants': 'hasMany parent_id to nodes by id',
+				},
+				after: {},
+			},
+			{
+				title: 'a key whose column has the last name of another',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY, z_owner_things integer, owner_things integer, owner_things_ref integer);
+					CREATE TABLE $S.things (id integer PRIMARY KEY, owner_id integer CONSTRAINT z_owner REFERENCES $S.owners,
+						owner integer, owner_ref integer, owner_owners integer, z_owner integer, z_owner_2_id integer);
+					CREATE TABLE $S.things_2 (id integer PRIMARY KEY, z_owner_id integer)`,
+				added: `
+					ALTER TABLE $S.things ADD CONSTRAINT a_two FOREIGN KEY (z_owner_2_id) REFERENCES $S.owners;
+					ALTER TABLE $S.things_2 ADD CONSTRAINT b_two FOREIGN KEY (z_owner_id) REFERENCES $S.owners`,
+				before: {
+					'things.z_owner_2e2e6e42': 'belongsTo owner_id to owners by id',
+					'owners.z_owner_things_caeabdd4': 'hasMany owner_id to things by id',
+				},
+				after: {
+					'things.z_owner_2e2e6e42': 'belongsTo owner_id to owners by id',
+					'owners.z_owner_things_caeabdd4': 'hasMany owner_id to things by id',
+					'things.z_owner_2': 'belongsTo z_owner_2_id to owners by id',
+					'owners.z_owner_2_things': 'hasMany z_owner_2_id to things by id',
+					'things_2.z_owner': 'belongsTo z_owner_id to owners by id',
+					'owners.z_owner_things_2': 'hasMany z_owner_id to things_2 by id',
+				},
+			},
+			{
+				title: 'a key whose constraint differs by a dot',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY, code integer UNIQUE, rank integer UNIQUE);
+					CREATE TABLE $S.things (id integer PRIMARY KEY, owner_id integer,
+						CONSTRAINT "z.owner_key" FOREIGN KEY (owner_id) REFERENCES $S.owners (id),
+						CONSTRAINT z_owner_key FOREIGN KEY (owner_id) REFERENCES $S.owners (code))`,
+				added: `ALTER TABLE $S.things ADD CONSTRAINT "z.owner.key" FOREIGN KEY (owner_id) REFERENCES $S.owners (rank)`,
+				before: {
+					'things.z_owner_key_5390b521': 'belongsTo owner_id to owners by id',
+					'owners.z_owner_key_things_768c1913':
+						'hasMany owner_id to things by id',
+					'things.z_owner_key_7054f7d5': 'belongsTo owner_id to owners by code',
+					'owners.z_owner_key_things_7c214413':
+						'hasMany owner_id to things by code',
+				},
+				after: {
+					'things.z_owner_key_c8007961': 'belongsTo owner_id to owners by rank',
+					'owners.z_owner_key_things_dc443cc8':
+						'hasMany owner_id to things by rank',
+					'things.z_owner_key_5390b521': 'belongsTo owner_id to owners by id',
+					'owners.z_owner_key_things_768c1913':
+						'hasMany owner_id to things by id',
+					'things.z_owner_key_7054f7d5': 'belongsTo owner_id to owners by code',
+					'owners.z_owner_key_things_7c214413':
+						'hasMany owner_id to things by code',
+				},
+			},
+			{
+				title: 'a hierarchy that needs ancestors and descendants',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.nodes (id integer PRIMARY KEY, parent_id integer,
+						ancestors_id integer CONSTRAINT a REFERENCES $S.owners, descendants_id integer CONSTRAINT d REFERENCES $S.owners)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT z_self FOREIGN KEY (parent_id) REFERENCES $S.nodes`,
+				before: {
+					'nodes.ancestors_ref': 'belongsTo ancestors_id to owners by id',
+					'owners.ancestors_nodes': 'hasMany ancestors_id to nodes by id',
+					'nodes.descendants_ref': 'belongsTo descendants_id to owners by id',
+					'owners.descendants_nodes': 'hasMany descendants_id to nodes by id',
+				},
+				after: {
+					'nodes.parent': 'belongsTo parent_id to nodes by id',
+					'nodes.children': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors': 'hasMany parent_id to nodes by id',
+					'nodes.descendants': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors_ref': 'belongsTo ancestors_id to owners by id',
+					'owners.ancestors_nodes': 'hasMany ancestors_id to nodes by id',
+					'nodes.descendants_ref': 'belongsTo descendants_id to owners by id',
+					'owners.descendants_nodes': 'hasMany descendants_id to nodes by id',
+				},
+			},
+			{
+				title: 'a key that can never have the name _type',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.nodes (id integer PRIMARY KEY, _type_id integer CONSTRAINT z_self REFERENCES $S.nodes, owner_id integer)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT _type FOREIGN KEY (owner_id) REFERENCES $S.owners`,
+				before: {
+					'nodes._type': 'belongsTo _type_id to nodes by id',
+					'nodes._types': 'hasMany _type_id to nodes by id',
+					'nodes.ancestors': 'hasMany _type_id to nodes by id',
+					'nodes.descendants': 'hasMany _type_id to nodes by id',
+				},
+				after: {
+					'nodes._type': 'belongsTo _type_id to nodes by id',
+					'nodes._types': 'hasMany _type_id to nodes by id',
+					'nodes.ancestors': 'hasMany _type_id to nodes by id',
+					'nodes.descendants': 'hasMany _type_id to nodes by id',
+					'nodes.owner': 'belongsTo owner_id to owners by id',
+					'owners.owner_nodes': 'hasMany owner_id to nodes by id',
+				},
+			},
+			{
+				title: 'a key when a table name could mean two relations',
+				tables: `
+					CREATE TABLE $S.members (id integer PRIMARY KEY);
+					CREATE TABLE $S.owner_items (id integer PRIMARY KEY, members_id integer CONSTRAINT z_member REFERENCES $S.members, reviewer_id integer);
+					CREATE TABLE $S.items (id integer PRIMARY KEY, owner_id integer CONSTRAINT z_owner REFERENCES $S.members)`,
+				added: `ALTER TABLE $S.owner_items ADD CONSTRAINT a_reviewer FOREIGN KEY (reviewer_id) REFERENCES $S.members`,
+				before: {
+					'items.owner': 'belongsTo owner_id to members by id',
+					'members.owner_items': 'hasMany owner_id to items by id',
+					'owner_items.members': 'belongsTo members_id to members by id',
+					'members.members_owner_items':
+						'hasMany members_id to owner_items by id',
+				},
+				after: {
+					'items.owner': 'belongsTo owner_id to members by id',
+					'members.owner_items_ref': 'hasMany owner_id to items by id',
+					'owner_items.members_ref': 'belongsTo members_id to members by id',
+					'members.members_owner_items':
+						'hasMany members_id to owner_items by id',
+					'owner_items.reviewer': 'belongsTo reviewer_id to members by id',
+					'members.reviewer_owner_items':
+						'hasMany reviewer_id to owner_items by id',
 				},
 			},
 		])(
@@ -929,19 +1092,31 @@ void dbSchema.tables.parents.child;
 			},
 		);
 
-		it('does not depend on the names of the constraints', async () => {
-			const exported = async (first: string, second: string) => {
+		it.each([
+			['a', 'b'],
+			['b', 'a'],
+		])(
+			'names two composite keys after their columns when their constraints are %s and %s',
+			async (first, second) => {
 				const source = await emptySchema();
 				await (await getTestPool()).query(`
-					CREATE TABLE "${source}".members (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
-					CREATE TABLE "${source}".orders (id integer PRIMARY KEY, tenant_id integer, buyer_id integer, seller_id integer,
-						CONSTRAINT ${first} FOREIGN KEY (tenant_id, buyer_id) REFERENCES "${source}".members,
-						CONSTRAINT ${second} FOREIGN KEY (tenant_id, seller_id) REFERENCES "${source}".members);
-				`);
-				return names(source);
-			};
-			expect(await exported('a', 'b')).toEqual(await exported('b', 'a'));
-		});
+				CREATE TABLE "${source}".members (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
+				CREATE TABLE "${source}".orders (id integer PRIMARY KEY, tenant_id integer, buyer_id integer, shop_seller_id integer,
+					CONSTRAINT ${first} FOREIGN KEY (tenant_id, buyer_id) REFERENCES "${source}".members,
+					CONSTRAINT ${second} FOREIGN KEY (tenant_id, shop_seller_id) REFERENCES "${source}".members);
+			`);
+				expect(await names(source, 'snake_case')).toEqual({
+					'orders.tenant_buyer':
+						'belongsTo tenantId,buyerId to members by tenantId,id',
+					'members.tenant_buyer_orders':
+						'hasMany tenantId,buyerId to orders by tenantId,id',
+					'orders.tenant_shopSeller':
+						'belongsTo tenantId,shopSellerId to members by tenantId,id',
+					'members.tenant_shopSeller_orders':
+						'hasMany tenantId,shopSellerId to orders by tenantId,id',
+				});
+			},
+		);
 	});
 
 	it('keeps canonical navigations when two foreign keys target the same table (#1368)', async () => {

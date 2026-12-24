@@ -93,12 +93,12 @@ another table, view or sequence of the schema, exported or not, `introspect` wri
 no file and names both. Otherwise it writes the file and warns, because a query
 cannot read such a table or column. Export with `--db-casing preserve` to use these names.
 
-`introspect` names both relations of a foreign key after its first column and its table:
-`author_id` in `posts` gives `author`, and `author_posts` on the other table. When
-another foreign key of the database could take the same name, neither gets it. Both
-take a longer one, built from all the columns, the table or the constraint name. So
-when you export again after adding a foreign key, a name can disappear from the
-file, but it never moves to another foreign key.
+A foreign key between two exported tables gives a relation to each of them, named after
+its first column and its table: `author_id` in `posts` gives `author`, and `author_posts`
+on the other table. When another foreign key could take the same name, neither gets it.
+Both take another one, built from all the columns, the table or the constraint name. So
+when you export again after adding a foreign key, a name can disappear from the file, but
+it does not move to another foreign key.
 
 A file written by `introspect --db-casing preserve` keeps the database's column
 names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.

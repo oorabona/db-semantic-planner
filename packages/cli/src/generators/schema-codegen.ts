@@ -5,6 +5,7 @@
  * Used by `dbsp introspect` to create dbsp.schema.ts from a database.
  */
 
+import { createHash } from 'node:crypto';
 import {
 	canGenerateCreateIndex,
 	generateCreateIndex,
@@ -447,6 +448,29 @@ function hierarchyRoles(column: string) {
 	return { parent, children: parent === 'parent' ? 'children' : `${parent}s` };
 }
 
+function roleNames(
+	role: 'parent' | 'children',
+	column: string,
+	{ table }: { readonly table: string },
+	constraint: string | undefined,
+): readonly string[] {
+	const name = hierarchyRoles(column)[role];
+	return [
+		name,
+		`${name}_ref`,
+		`${name}_${table}`,
+		`${constraint ?? column}_${role}`,
+	];
+}
+
+/** A dot separates relations in a path. */
+function relationName(name: string): string {
+	return name.replaceAll('.', '_') || 'relation';
+}
+
+/** Names that `as` and `inverse` refuse and that `roles` accepts. */
+const NO_ALIAS: ReadonlySet<string> = new Set(['prototype', '_type']);
+
 type ForeignKeyRelationNames =
 	| { local: string; inverse: string }
 	| { parent: string; children: string };
@@ -463,6 +487,7 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 	type Claim = {
 		names: ReadonlySet<string>;
 		reserved: ReadonlySet<string>;
+		identity: string;
 		assign: (name: string) => void;
 	};
 	const scopes = new Map(
@@ -483,7 +508,7 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 					'ancestors',
 					'descendants',
 				]),
-				shortcuts: new Set(['prototype', '_type']),
+				shortcuts: new Set<string>(),
 				claims: [] as Claim[],
 			},
 		]),
@@ -493,14 +518,13 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 		scope: Scope,
 		names: readonly string[],
 		reserved: ReadonlySet<string>,
+		identity: readonly string[],
 		assign: (name: string) => void,
 	) =>
 		scope.claims.push({
-			// A dot separates relations in a path.
-			names: new Set(
-				names.map((name) => name.replaceAll('.', '_') || 'relation'),
-			),
+			names: new Set(names.map(relationName)),
 			reserved,
+			identity: JSON.stringify(identity),
 			assign,
 		});
 	const names = new Map<
@@ -531,35 +555,39 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 				const roles = hierarchyRoles(column);
 				names.set(fk, roles);
 				for (const role of ['parent', 'children'] as const) {
-					const name = roles[role];
 					claim(
 						source,
-						[
-							name,
-							`${name}_ref`,
-							`${name}_${source.table}`,
-							`${constraint ?? column}_${role}`,
-						],
+						roleNames(role, column, source, constraint),
 						new Set(),
+						[table.name, constraint ?? column, role],
 						(chosen) => {
 							roles[role] = chosen;
 						},
 					);
 				}
+			} else if (self && fk.columns.length === 1) {
+				// Another key shares its column, so listAncestors() could not tell
+				// which one to follow. It has no relation, and keeps its names from
+				// the other keys: it had them when it was alone.
+				for (const role of ['parent', 'children'] as const)
+					for (const name of roleNames(role, column, source, constraint))
+						source.reserved.add(relationName(name));
 			} else if (constraint) {
 				const aliases = { local: '', inverse: '' };
 				names.set(fk, aliases);
+				const local = [
+					base,
+					`${base}_ref`,
+					stem,
+					`${stem}_ref`,
+					`${stem}_${target.table}`,
+					constraint,
+				].filter((name) => !NO_ALIAS.has(name));
 				claim(
 					source,
-					[
-						base,
-						`${base}_ref`,
-						stem,
-						`${stem}_ref`,
-						`${stem}_${target.table}`,
-						constraint,
-					],
+					local,
 					source.shortcuts,
+					[table.name, constraint, 'local'],
 					(chosen) => {
 						aliases.local = chosen;
 					},
@@ -577,6 +605,7 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 						`${constraint}_${source.table}`,
 					],
 					target.shortcuts,
+					[table.name, constraint, 'inverse'],
 					(chosen) => {
 						aliases.inverse = chosen;
 					},
@@ -592,7 +621,7 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 				);
 			}
 		}
-		// These name several relations at once in include().
+		// The name of the other table could mean any of these relations.
 		for (const [name, count] of counts) {
 			const target = scopes.get(name);
 			if (target === undefined || target === source || count < 2) continue;
@@ -605,20 +634,18 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 		for (const { names: possible } of claims)
 			for (const name of possible)
 				holders.set(name, (holders.get(name) ?? 0) + 1);
-		for (const { names: possible, reserved, assign } of claims) {
+		for (const { names: possible, reserved, identity, assign } of claims) {
 			const candidates = [...possible];
-			let name = candidates.find(
-				(candidate) =>
-					holders.get(candidate) === 1 &&
-					!taken.has(candidate) &&
-					!reserved.has(candidate),
+			assign(
+				candidates.find(
+					(candidate) =>
+						holders.get(candidate) === 1 &&
+						!taken.has(candidate) &&
+						!reserved.has(candidate),
+				) ??
+					// A number would depend on the other foreign keys.
+					`${candidates.at(-1)}_${createHash('sha256').update(identity).digest('hex').slice(0, 8)}`,
 			);
-			for (let suffix = 2; name === undefined; suffix++) {
-				const numbered = `${candidates.at(-1)}_${suffix}`;
-				if (!holders.has(numbered) && !taken.has(numbered)) name = numbered;
-			}
-			taken.add(name);
-			assign(name);
 		}
 	}
 	return names;
