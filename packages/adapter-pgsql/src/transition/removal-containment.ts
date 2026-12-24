@@ -586,8 +586,8 @@ export async function readPgRemovalEffectsClosure(input: {
 
 /**
  * What the removal of a constraint takes away that its dependencies below do
- * not report: the copies of partitions, in any schema, and the replica identity
- * of the table.
+ * not report: the copies of partitions, in any schema, and a replica identity
+ * chosen with REPLICA IDENTITY USING INDEX.
  */
 async function constraintRemovalReach(
 	executor: Queryable,

@@ -814,16 +814,25 @@ export function compareSchemata(
 		...change,
 		destructive: change.destructive,
 	}));
-	// A mismatch plans nothing, so its declared constraint may not exist.
-	const mismatched = new Set(
+	const uniqueOf = (kind: ChangeKind) =>
 		classifiedChanges.flatMap((change) => {
 			const constraint =
-				change.kind === 'unique_constraint_mismatch'
-					? uniqueConstraintForChange(change)
-					: undefined;
-			return constraint ? [uniqueConstraintAddress(constraint)] : [];
-		}),
+				change.kind === kind ? uniqueConstraintForChange(change) : undefined;
+			return constraint ? [constraint] : [];
+		});
+	const added = uniqueOf('add_unique_constraint');
+	const dropped = new Set(
+		uniqueOf('drop_unique_constraint')
+			.flatMap((constraint) => [constraint, ...copiesOf(constraint)])
+			.map(uniqueConstraintAddress),
 	);
+	// The constraints of a table once the changes ran: a mismatch changes nothing.
+	const uniqueAfter = (table: string) => [
+		...(liveUniqueByTable.get(table) ?? []).filter(
+			(constraint) => !dropped.has(uniqueConstraintAddress(constraint)),
+		),
+		...added.filter((constraint) => constraint.table === table),
+	];
 	const annotatedChanges = annotateLookupDependentColumnRemovals(
 		annotateReferencedKeyRemovals(
 			annotateUniqueConstraintRemovals(classifiedChanges),
@@ -831,10 +840,9 @@ export function compareSchemata(
 			options?.schema,
 			copiesOf,
 			(table, columns) =>
-				(desiredUniqueByTable.get(table) ?? []).some(
+				uniqueAfter(table).some(
 					(constraint) =>
 						!constraint.deferrable &&
-						!mismatched.has(uniqueConstraintAddress(constraint)) &&
 						sameColumnSet(constraint.columns, columns),
 				) || hasKeyOn(schemaTables.get(table), columns),
 		),
@@ -1101,14 +1109,14 @@ function annotateReferencedKeyRemovals(
 			}
 		}
 		// A foreign key this diff adds needs the key too, unless another one stays.
-		if (constraint !== undefined && conflicts.length === 0)
+		const referenced = conflicts.length > 0;
+		if (constraint !== undefined)
 			for (const { change: addition, table, fk } of addedForeignKeys) {
 				const removed = removedKeyOf(fk);
 				if (removed === undefined) continue;
-				if (keepsKey(removed.table, fk.references.columns)) {
-					afterRemoval.add(addition);
+				afterRemoval.add(addition);
+				if (referenced || keepsKey(removed.table, fk.references.columns))
 					continue;
-				}
 				conflicts.push({
 					...removed,
 					referencingTable: table,

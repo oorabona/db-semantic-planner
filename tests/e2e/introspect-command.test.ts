@@ -2416,6 +2416,9 @@ void dbSchema.tables.parents.child;
 			);
 			const identity = await accept();
 			expect(identity).toContain('is the replica identity of');
+			expect(await ledgerState(fixture, 'constraint', 'employees_pair')).toBe(
+				'managed',
+			);
 			expect(await definitions(fixture.schema)).toEqual([
 				'employees_pair | UNIQUE (area, code)',
 			]);
