@@ -8,6 +8,7 @@
  */
 
 import { createOrm, ref, schema } from '@dbsp/core';
+import type pg from 'pg';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import { closeTestDb, getTestPool } from './testkit/index.js';
@@ -106,23 +107,35 @@ function queryValues(args: readonly unknown[]): unknown {
 		: second;
 }
 
-/** A pool that records each `query` (with its parameters) and `connect` call. */
+/**
+ * A pool that records each statement sent, with its parameters, whether
+ * through `pool.query` or through a client borrowed with `pool.connect`.
+ */
 async function watchedPool() {
 	const pool = await getTestPool();
 	const sent: unknown[] = [];
+	const recording =
+		(query: (...a: unknown[]) => unknown, target: object) =>
+		(...args: unknown[]) => {
+			sent.push(['query', queryText(args), queryValues(args)]);
+			return query.apply(target, args);
+		};
+	const watchedClient = (client: pg.PoolClient) =>
+		new Proxy(client, {
+			get(target, key, receiver) {
+				const value = Reflect.get(target, key, receiver);
+				if (key === 'query')
+					return recording(value as (...a: unknown[]) => unknown, target);
+				return typeof value === 'function' ? value.bind(target) : value;
+			},
+		});
 	const watched = new Proxy(pool, {
 		get(target, key, receiver) {
 			const value = Reflect.get(target, key, receiver);
-			if (key === 'query' || key === 'connect') {
-				return (...args: unknown[]) => {
-					sent.push(
-						key === 'query'
-							? ['query', queryText(args), queryValues(args)]
-							: ['connect'],
-					);
-					return (value as (...a: unknown[]) => unknown).apply(target, args);
-				};
-			}
+			if (key === 'query')
+				return recording(value as (...a: unknown[]) => unknown, target);
+			if (key === 'connect')
+				return async () => watchedClient(await target.connect());
 			return typeof value === 'function' ? value.bind(target) : value;
 		},
 	});
@@ -545,7 +558,7 @@ const CASES: readonly Case[] = [
 		nql: "departments | group by id | where some(teams, id in (members | where name = 'x' | select team_id)) | select id, count(*) as name",
 		sql: 'SELECT departments.id, count(*) AS name FROM nql_nested_quantifiers_e2e.departments GROUP BY departments.id HAVING EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.id = ANY (SELECT members_subq_1.team_id FROM nql_nested_quantifiers_e2e.members AS members_subq_1 WHERE members_subq_1.name = $1))',
 		params: ['x'],
-		rows: [{ id: 100, name: '1' }],
+		rows: [{ id: 100, name: 1n }],
 		after:
 			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
 	},
@@ -596,7 +609,7 @@ const CASES: readonly Case[] = [
 		nql: "departments | group by id | where some(teams, id in (members | where name = 'x' | select team_id)) and count(*) > 0 | select id, count(*) as name",
 		sql: 'SELECT departments.id, count(*) AS name FROM nql_nested_quantifiers_e2e.departments GROUP BY departments.id HAVING EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.id = ANY (SELECT members_subq_1.team_id FROM nql_nested_quantifiers_e2e.members AS members_subq_1 WHERE members_subq_1.name = $1)) AND count(*) > $2',
 		params: ['x', 0],
-		rows: [{ id: 100, name: '1' }],
+		rows: [{ id: 100, name: 1n }],
 		after:
 			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
 	},
