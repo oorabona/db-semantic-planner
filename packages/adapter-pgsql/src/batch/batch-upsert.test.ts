@@ -10,10 +10,10 @@ import {
 	and,
 	eq,
 	exists,
+	existsSubquery,
 	InvalidOperationError,
 	like,
 	notExists,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -87,7 +87,7 @@ function makeUpsertIntent(
 function makeCompoundActionWhere() {
 	return and(
 		like('chunk_text', '\\_archived%', { escape: '\\' }),
-		rawExists(
+		existsSubquery(
 			new SubqueryExpression({
 				type: 'select',
 				from: 'audit_log',

@@ -1210,8 +1210,8 @@ function processWhere(
 		// them directly from the intent. Explicit cases here prevent silent
 		// fallthrough and keep the switch exhaustive.
 
-		case 'rawExists':
-		case 'rawNotExists':
+		case 'existsSubquery':
+		case 'notExistsSubquery':
 			// The subquery is an arbitrary QueryIntent — no FK-based relation
 			// resolution to perform at plan time. The adapter handles compilation.
 			break;

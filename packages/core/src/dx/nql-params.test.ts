@@ -20,6 +20,7 @@ import { eq } from './filters.js';
 import {
 	createHookManager,
 	type ErrorHookContext,
+	getHookStore,
 	type MutationHookContext,
 	type QueryHookContext,
 } from './hooks.js';
@@ -1291,6 +1292,109 @@ with active_users as (users | select id, name) active_users | select id, name`.a
 			'NQL CTE and set-operation queries are not supported after mutation or snapshot bindings.',
 		);
 		expect(execute).not.toHaveBeenCalled();
+	});
+
+	it('explain() of an NQL read follows the beforeQuery hooks', async () => {
+		const db = createParamTestSchema();
+		const adapter = createPgCompileOnlyAdapter() as unknown as Adapter;
+		const explain = vi.fn(async (_query: CompiledQuery) => 'the plan');
+		Object.assign(adapter, { explain });
+		markExecutionAvailable(adapter);
+		const orm = createOrm({
+			schema: db,
+			adapter,
+			hooks: createHookManager().beforeQuery((ctx) => ({
+				...ctx,
+				intent: { ...ctx.intent, limit: 1 },
+			})),
+		});
+
+		await expect(orm.nql`users | select id`.explain()).resolves.toBe(
+			'the plan',
+		);
+		expect(explain.mock.calls.map(([query]) => query.sql)).toEqual([
+			'SELECT users.id FROM users LIMIT 1',
+		]);
+		explain.mockClear();
+
+		for (const fixed of [
+			orm.nql`users | select id, name | bind found
+found | select id`,
+			orm.nql`with found as (users | select id, name) found | select id`,
+			orm.nql`users | select id | union (users | select id)`,
+		])
+			await expect(fixed.explain()).rejects.toThrow(
+				'beforeQuery cannot replace intent on a fixed',
+			);
+		expect(explain).not.toHaveBeenCalled();
+	});
+
+	it('explain() refuses an NQL tag without an adapter', async () => {
+		const db = createParamTestSchema();
+		const hook = vi.fn();
+		const nql = createNqlTag(
+			db.definition,
+			db.model,
+			undefined,
+			undefined,
+			getHookStore(createHookManager().beforeQuery(hook).onError(hook)),
+		);
+		await expect(nql`users | select id`.explain()).rejects.toThrow(/adapter/);
+		expect(hook).not.toHaveBeenCalled();
+	});
+
+	it('explain() refuses a program that writes before anything is sent', async () => {
+		const db = createMutationPipelineTestSchema();
+		const adapter = createPgCompileOnlyAdapter() as unknown as Adapter;
+		const execute = vi.fn();
+		const explain = vi.fn();
+		const transaction = vi.fn();
+		const beforeQuery = vi.fn();
+		const beforeMutation = vi.fn();
+		const onError = vi.fn();
+		Object.assign(adapter, {
+			execute,
+			explain,
+			transaction,
+		});
+		Object.defineProperty(adapter, 'capabilities', {
+			value: { ...adapter.capabilities, supportsTransactions: true },
+		});
+		markExecutionAvailable(adapter);
+		const orm = createOrm({
+			schema: db,
+			adapter,
+			hooks: createHookManager()
+				.beforeQuery(beforeQuery)
+				.beforeMutation(beforeMutation)
+				.onError(onError),
+		});
+		const programs = [
+			orm.nql`insert into archivedUsers set name = ${'Ada'}`,
+			orm.nql`insert into archivedUsers set name = ${'Ada'} | select id`,
+			orm.nql`insert into archivedUsers set name = ${'Ada'} | select id | bind inserted
+inserted | select id`,
+			orm.nql`insert into archivedUsers set name = ${'Ada'} | select id | bind inserted
+with active_users as (users | select id, name) active_users | select id, name`,
+			orm.nql`users | select id, name | bind source
+insert into archivedUsers from source | select id, name`,
+		];
+		for (const program of programs) {
+			for (const options of [undefined, { analyze: true }]) {
+				await expect(program.explain(options)).rejects.toThrow(
+					'this NQL program writes data, and only reads are explained',
+				);
+			}
+		}
+		for (const call of [
+			execute,
+			explain,
+			transaction,
+			beforeQuery,
+			beforeMutation,
+			onError,
+		])
+			expect(call).not.toHaveBeenCalled();
 	});
 
 	it('refuses a CTE after a mutation binding in dump()', () => {

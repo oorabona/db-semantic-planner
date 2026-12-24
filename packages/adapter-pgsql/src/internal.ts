@@ -57,6 +57,7 @@ export {
 	type MigratePgInternalBaseOptions,
 	type MigratePgInternalCheckOptions,
 	type MigratePgInternalOptions,
+	type MigratePgInternalTarget,
 	migratePgInternal,
 	type PgMigrateCheckResult,
 	type PgMigrateInitializationFailure,

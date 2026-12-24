@@ -16,6 +16,7 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -26,7 +27,6 @@ import {
 	NotYetSupportedError,
 	param,
 	type QueryIntent,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -1077,7 +1077,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 						oc.select('recent' as 'users').columns([
 							subquery('recent')
 								.where(
-									rawExists(
+									existsSubquery(
 										new SubqueryExpression({
 											type: 'select',
 											from: 'recent_1',
@@ -1168,7 +1168,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			},
 		],
 		[
-			'AC7 descendant-shadow rawExists (D2)',
+			'AC7 descendant-shadow existsSubquery (D2)',
 			() =>
 				of
 					.withCte('posts')
@@ -1178,7 +1178,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 							of
 								.select('posts')
 								.where(
-									rawExists(
+									existsSubquery(
 										new SubqueryExpression({ type: 'select', from: 'posts' }),
 									),
 								)
@@ -1217,7 +1217,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 				of
 					.withCte('posts')
 					.fromUnnest({ id: [1], score: [5] }, { id: 'int4', score: 'int4' })
-					.query(of.select('users').where(rawExists(of.select('posts')))),
+					.query(of.select('users').where(existsSubquery(of.select('posts')))),
 			{
 				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq)',
 				params: [[1], [5]],
@@ -2221,7 +2221,7 @@ describe('a chain ending with an insert (#1212)', () => {
 							.select('notes')
 							.columns(['id', 'title'])
 							.where(
-								rawExists(
+								existsSubquery(
 									new SubqueryExpression({ type: 'select', from: 'posts' }),
 								),
 							),
@@ -2760,7 +2760,7 @@ describe('a chain ending with an insert (#1212)', () => {
 						.onConflict(['id'])
 						.doUpdate(
 							{ score: 9 },
-							rawExists(
+							existsSubquery(
 								new SubqueryExpression({ type: 'select', from: 'recent' }),
 							),
 						),
@@ -2781,7 +2781,7 @@ describe('a chain ending with an insert (#1212)', () => {
 						.onConflict(['id'])
 						.doUpdate(
 							{ score: 9 },
-							rawExists(
+							existsSubquery(
 								new SubqueryExpression({ type: 'select', from: 'posts' }),
 							),
 						),

@@ -128,8 +128,8 @@ const WHERE_INTENT_MEMBER: Readonly<Record<WhereIntent['kind'], string>> = {
 	exists: 'relation',
 	notExists: 'relation',
 	relationFilter: 'relation',
-	rawExists: 'subquery',
-	rawNotExists: 'subquery',
+	existsSubquery: 'subquery',
+	notExistsSubquery: 'subquery',
 	expression: 'expr',
 };
 
