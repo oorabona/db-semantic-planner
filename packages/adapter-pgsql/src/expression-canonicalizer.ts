@@ -20,7 +20,7 @@ import {
 	stripNotValidSuffix,
 } from './check-expression.js';
 import {
-	columnDbTypeSchemaIdentity,
+	columnDbTypeSchemasDiffer,
 	dbTypesEqual,
 	stripDbTypeSchema,
 } from './db-type.js';
@@ -2245,8 +2245,6 @@ function scratchColumnTypeChanged(
 	desired: TableIR['columns'][number],
 	database: TableIR['columns'][number],
 ): boolean {
-	const desiredIdentity = columnDbTypeSchemaIdentity(desired);
-	const databaseIdentity = columnDbTypeSchemaIdentity(database);
 	if (
 		desired.originalDbType !== undefined &&
 		database.originalDbType !== undefined
@@ -2255,10 +2253,7 @@ function scratchColumnTypeChanged(
 			!dbTypesEqual(
 				stripDbTypeSchema(desired.originalDbType),
 				stripDbTypeSchema(database.originalDbType),
-			) ||
-			(desiredIdentity !== undefined &&
-				databaseIdentity !== undefined &&
-				desiredIdentity !== databaseIdentity)
+			) || columnDbTypeSchemasDiffer(desired, database)
 		);
 	}
 	return !scratchTypesEquivalent(desired.type, database.type);

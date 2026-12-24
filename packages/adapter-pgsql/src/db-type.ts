@@ -253,12 +253,26 @@ export function splitQualifiedIdentifier(
 	return null;
 }
 
+/** The name as PostgreSQL reads it: quotes that change nothing are dropped. */
+function canonicalTypeName(typeName: string): string {
+	const base = normalizeBase(typeName);
+	if (!base.includes('"'))
+		return TYPE_ALIASES.get(base.toLowerCase()) ?? base.toLowerCase();
+	const withoutQuotes = (identifier: string): string => {
+		const name = normalizeIdentifierForComparison(identifier);
+		return /^[a-z_][a-z0-9_$]*$/.test(name) ? name : identifier;
+	};
+	const qualified = splitQualifiedIdentifier(base);
+	if (qualified !== null)
+		return `${withoutQuotes(qualified.schema)}.${withoutQuotes(qualified.name)}`;
+	// Alone, a quoted name can differ from the keyword: "char" is not char.
+	const name = withoutQuotes(base);
+	return isPgBuiltInTypeName(name) ? base : name;
+}
+
 function canonicalizeDbType(type: string): string {
 	const split = splitDbType(type);
-	const base = normalizeBase(split.base);
-	const canonicalBase = base.includes('"')
-		? base
-		: (TYPE_ALIASES.get(base.toLowerCase()) ?? base.toLowerCase());
+	const canonicalBase = canonicalTypeName(split.base);
 	// Normalize whitespace only AROUND the comma so numeric(10, 2) canonicalizes
 	// equal to numeric(10,2) (format_type emits no spaces; authored DSL may) —
 	// without collapsing space WITHIN a token, so a malformed varchar(1 20) does
@@ -898,6 +912,26 @@ export function columnDbTypeSchemaIdentity(col: ColumnIR): string | undefined {
 		return `absolute:${normalizeIdentifierForComparison(qualified.schema)}`;
 	}
 	return undefined;
+}
+
+/**
+ * True when a declared type and the live type of the column are in different
+ * schemas. The live column gives its schema from the catalog, so a declaration
+ * that names the target schema is the same address as one that leaves it out.
+ */
+export function columnDbTypeSchemasDiffer(
+	declared: ColumnIR,
+	live: ColumnIR,
+): boolean {
+	const declaredIdentity = columnDbTypeSchemaIdentity(declared);
+	const liveIdentity = columnDbTypeSchemaIdentity(live);
+	if (declaredIdentity === undefined || liveIdentity === undefined)
+		return false;
+	if (declaredIdentity === liveIdentity) return false;
+	return !(
+		liveIdentity === 'target' &&
+		declaredIdentity === `absolute:${live.originalDbTypeSchema}`
+	);
 }
 
 /**

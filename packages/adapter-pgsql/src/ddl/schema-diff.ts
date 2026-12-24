@@ -30,6 +30,7 @@ import { assertNoCheckConstraintNameCollisions } from '../check-constraint-name.
 import { splitCheckConstraintState } from '../check-expression.js';
 import {
 	columnDbTypeSchemaIdentity,
+	columnDbTypeSchemasDiffer,
 	dbTypesEqual,
 	enumReferenceKind,
 	renderColumnDbType,
@@ -1117,10 +1118,7 @@ function compareColumnDetails(
 	// Compare via dbTypesEqual so equivalent spellings (varchar ≡ character varying,
 	// timestamptz ≡ timestamp with time zone, int4 ≡ integer) do NOT false-diff, while
 	// real modifier changes (timestamptz(3) → timestamptz(6)) still do.
-	const schemaTypeIdentity = columnDbTypeSchemaIdentity(schema);
 	const dbTypeIdentity = columnDbTypeSchemaIdentity(db);
-	const compareSchemaIdentity =
-		schemaTypeIdentity !== undefined && dbTypeIdentity !== undefined;
 	// Compare the BARE type spelling for equality (so `public.status` ≡ a bare
 	// `status` carrying an equal schema identity) and let the schema IDENTITY carry
 	// any schema difference — avoids double-counting the schema and false-diffing a
@@ -1139,7 +1137,7 @@ function compareColumnDetails(
 			stripDbTypeSchema(schemaOriginalDbType),
 			stripDbTypeSchema(dbOriginalDbType),
 		) ||
-			(compareSchemaIdentity && schemaTypeIdentity !== dbTypeIdentity));
+			columnDbTypeSchemasDiffer(schema, db));
 	const emittedTypeMatchesLiveOriginalDbType =
 		schemaOriginalDbType === undefined &&
 		dbOriginalDbType !== undefined &&

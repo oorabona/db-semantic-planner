@@ -52,7 +52,7 @@ CREATE EXTENSION IF NOT EXISTS "vector" WITH SCHEMA "public";
 Some extensions accept one schema only. ParadeDB's `pg_search` goes into `paradedb`, which has to be created first:
 
 ```typescript
-// doctest: real-db-only
+// doctest: real-db-only — installs an extension that a stock PostgreSQL does not have
 import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
 import { schema } from '@dbsp/core';
 

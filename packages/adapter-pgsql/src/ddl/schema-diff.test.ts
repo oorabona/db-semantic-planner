@@ -439,6 +439,35 @@ describe('compareSchemata', () => {
 			expect(compareSchemata(schema, db).changes).toEqual([]);
 		});
 
+		it.each([
+			['status', []],
+			['public.status', []],
+			['"public"."status"', []],
+			['tenant_1.status', ['alter_column_type']],
+		] as const)(
+			'compares %s with the type the catalog puts in the target schema public',
+			(originalDbType, kinds) => {
+				const model = (column: Partial<ColumnIR>) =>
+					makeModel([
+						makeTable({
+							name: 'users',
+							columns: [makeCol({ name: 'status', type: 'string', ...column })],
+						}),
+					]);
+
+				expect(
+					compareSchemata(
+						model({ originalDbType }),
+						model({
+							originalDbType: 'status',
+							originalDbTypeSchema: 'public',
+							originalDbTypeSchemaScope: 'target',
+						}),
+					).changes.map(({ kind }) => kind),
+				).toEqual(kinds);
+			},
+		);
+
 		it('diffs absolute public custom type identity against target-scoped identity', () => {
 			const schema = makeModel([
 				makeTable({
