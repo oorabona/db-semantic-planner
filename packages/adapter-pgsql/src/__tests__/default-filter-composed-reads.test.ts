@@ -12,6 +12,7 @@ import {
 	inSubquery,
 	isNull,
 	planRecursive,
+	type QueryBuilder,
 	RawCteQueryBuilder,
 	ref,
 	SubqueryExpression,
@@ -852,7 +853,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 
 	it('filters an unissued subquery in the columns and ordering of a withCte query', () => {
 		const from = () => filtered.select('w' as never);
-		const under = (body: ReturnType<typeof from>) =>
+		const under = (body: QueryBuilder<unknown>) =>
 			filtered
 				.withCte('w')
 				.fromUnnest({ id: [1] }, { id: 'int4' })

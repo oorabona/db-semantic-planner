@@ -7,6 +7,7 @@ import {
 	validateRecursiveIncludeStrategy,
 	validateRecursiveSetOperation,
 } from '../planner.js';
+import { recursivePredicateDecisions } from '../recursive-predicates.js';
 import {
 	observeIncludeDecisions,
 	resolveReportIncludes,
@@ -783,10 +784,17 @@ export function createBindingFinalPlan(
 		skipRootDefaultFilter: true,
 		classifySource: localSources(bundle),
 	});
+	let filterIndex = 0;
 	return markPlannedReport({
 		rootTable: intent.from,
 		execution: resolution.execution,
-		decisions: observeIncludeDecisions(decisions),
+		decisions: [
+			...observeIncludeDecisions(decisions),
+			...recursivePredicateDecisions(
+				resolution.recursivePredicates,
+				() => `binding-filter-${filterIndex++}`,
+			),
+		],
 		warnings: [],
 		ctes: [],
 		intent,

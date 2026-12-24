@@ -6,6 +6,7 @@ import {
 	QUANTIFIER_SCOPE,
 	REWRITTEN_SUBQUERY,
 } from './dx/symbols.js';
+import { recursivePredicateDecisions } from './recursive-predicates.js';
 import {
 	type OriginFrame,
 	resolveConditionContext,
@@ -535,6 +536,12 @@ export function planInScope(
 		bodyWarningSinks.pop();
 	}
 	state.warnings.push(...bodyWarnings);
+	// Read from the resolved conditions, so every spelling of a path counts.
+	state.decisions.push(
+		...recursivePredicateDecisions(resolution.recursivePredicates, () =>
+			generateDecisionId(state, 'filter-strategy'),
+		),
+	);
 	const report: PlanReport = {
 		rootTable: intent.from,
 		execution: resolution.execution,
@@ -750,6 +757,12 @@ export function planRecursive(
 			suggestion: `Consider if you really need traversal depth > 100. Large values may cause performance issues.`,
 		});
 	}
+
+	state.decisions.push(
+		...recursivePredicateDecisions(allocator.recursivePredicates, () =>
+			generateDecisionId(state, 'filter-strategy'),
+		),
+	);
 
 	const planningTimeMs = performance.now() - startTime;
 

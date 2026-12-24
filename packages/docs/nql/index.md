@@ -1365,6 +1365,19 @@ employees | select name, title, manager.name
 
 The same refusal applies to a chained traversal such as `manager.manager.name`.
 
+### Conditions on a Hierarchy
+
+A condition on `allReports` or `managementChain` reads every level. This keeps the employees who have employee 7 below
+them, at any level:
+
+```nql
+employees | where some(allReports, id = 7)
+```
+
+A depth is not supported in a condition: `allReports[3].name = 'Ada'` is refused with a message that names the path to
+write, `allReports.name`. For one level, use `directReports` or `manager`. The forms, costs and limits are in
+[Conditions on a Hierarchy](../guide/includes.md#conditions-on-a-hierarchy).
+
 ### Recursive Ancestors (CTE)
 
 `managementChain` walks from the immediate manager toward the root. The correlated scalar aggregate tracks non-null referenced keys, stops before a node repeats, without an error, and stops at the relation's `maxDepth` (10 here).

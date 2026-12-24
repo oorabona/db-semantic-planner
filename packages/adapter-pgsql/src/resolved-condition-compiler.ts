@@ -25,6 +25,7 @@ import {
 	andExpr,
 	binaryExpr,
 	booleanConstNode,
+	distinctExpr,
 	funcCall,
 	integerNode,
 	joinExpr,
@@ -33,8 +34,11 @@ import {
 	orExpr,
 	sortBy,
 	sqlColumnRef,
+	sqlColumnRefStar,
+	sqlRangeAlias,
 	sqlRangeVar,
 	stringConstNode,
+	stringNode,
 	typeCast,
 } from './ast-helpers.js';
 import {
@@ -93,7 +97,11 @@ import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js
 import { unwrapIssuedParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { renumberParamRefsInAst } from './param-renumber.js';
-import { queryLocal, resolveDeclaredIdentifier } from './sql-identifier.js';
+import {
+	identifierText,
+	queryLocal,
+	resolveDeclaredIdentifier,
+} from './sql-identifier.js';
 import { validateIdentifier } from './validate.js';
 
 const operators: Record<string, string> = {
@@ -419,7 +427,7 @@ function comparisonType(
 			: col?.originalPgCatalogTypeName
 				? `pg_catalog.${quoteTypeIdentifier(col.originalPgCatalogTypeName)}`
 				: col?.originalDbType
-					? renderColumnDbType(col, ctx.schema, { qualifyTargetPublic: true })
+					? renderColumnDbType(col, ctx.schema)
 					: undefined;
 	const provenComposite = col?.originalDbTypeKind === 'composite';
 	if (declared === undefined && !provenComposite) return undefined;
@@ -1368,74 +1376,482 @@ function compileResolvedConditionUnchecked(
 		}
 		case 'relation': {
 			if (tree.vacuous) return booleanConstNode(true);
-			const correlation = (
-				source: ResolvedRange,
-				target: ResolvedRange,
-				pairs: readonly { fromColumn: string; toColumn: string }[],
-				relationName: string,
-			) => {
-				const nodes = pairs.map((p) =>
-					binaryExpr(
-						'=',
-						col({ kind: 'column', range: source, column: p.fromColumn }),
-						column(
-							{ kind: 'column', range: target, column: p.toColumn },
-							ctx,
-							relationName,
-						),
-					),
-				);
-				if (!nodes.length)
-					throw new Error(
-						'Resolved condition relation requires declared correlation keys',
-					);
-				return nodes.length === 1 ? nodes[0]! : andExpr(...nodes);
-			};
 			let predicate = tree.predicate && visit(tree.predicate);
 			if (predicate && tree.quantifier === 'every')
 				predicate = notExpr(predicate);
 			for (let i = tree.hops.length - 1; i >= 0; i--) {
 				const hop = tree.hops[i]!;
-				let quals = correlation(
-					hop.from,
-					hop.to,
-					tree.path.hops[i]!.pairs,
-					tree.path.logicalSegments[i]!,
-				);
-				if (hop.defaultFilter) quals = andExpr(quals, visit(hop.defaultFilter));
-				let source = from(hop.to, ctx);
-				if (i === tree.hops.length - 1)
-					for (const join of tree.joins) {
-						let on = correlation(
-							join.source,
-							join.range,
-							join.path.hops[0]!.pairs,
-							join.path.logicalSegments[0]!,
-						);
-						if (join.defaultFilter) on = andExpr(on, visit(join.defaultFilter));
-						source = joinExpr(
-							join.type === 'left' ? 'JOIN_LEFT' : 'JOIN_INNER',
-							source,
-							from(join.range, ctx),
-							on,
-						);
-					}
-				predicate = {
-					SubLink: {
-						subLinkType: 'EXISTS_SUBLINK',
-						subselect: {
-							SelectStmt: {
-								targetList: [{ ResTarget: { val: integerNode(1) } }],
-								fromClause: [source],
-								whereClause: predicate ? andExpr(quals, predicate) : quals,
-							},
-						},
-					},
+				const link = {
+					from: hop.from,
+					pairs: tree.path.hops[i]!.pairs,
+					relation: tree.path.logicalSegments[tree.path.hops[i]!.segmentIndex]!,
 				};
+				const joins = i === tree.hops.length - 1 ? tree.joins : [];
+				if (hop.recursion && hop.recursion.form !== 'one-level') {
+					predicate = recursiveHop(
+						hop,
+						hop.recursion,
+						link,
+						joins,
+						predicate,
+						ctx,
+						visit,
+					);
+					continue;
+				}
+				const quals = [
+					correlation(link, hop.to, ctx, hop.recursion !== undefined),
+				];
+				if (hop.defaultFilter) quals.push(visit(hop.defaultFilter));
+				if (hop.recursion) {
+					const key = referencedKey(hop.recursion.direction, link.pairs);
+					quals.push(
+						...keyIsKnown(hop.to, key, link.relation, ctx),
+						anotherRow(
+							rangeColumns(hop.to, key, ctx, link.relation),
+							rangeColumns(hop.from, key, ctx, link.relation),
+						),
+					);
+				}
+				if (predicate) quals.push(predicate);
+				predicate = exists(
+					joinRelations(from(hop.to, ctx), joins, ctx, visit),
+					quals,
+				);
 			}
 			return tree.quantifier === 'some' ? predicate! : notExpr(predicate!);
 		}
 	}
+}
+
+type RelationPredicate = Extract<ResolvedCondition, { kind: 'relation' }>;
+type RelationHop = RelationPredicate['hops'][number];
+type RelationJoin = RelationPredicate['joins'][number];
+type Recursion = NonNullable<RelationHop['recursion']>;
+type ColumnPairs = readonly {
+	readonly fromColumn: string;
+	readonly toColumn: string;
+}[];
+/** The row a hop starts from, and the column pairs that lead to the next. */
+interface RelationLink {
+	readonly from: ResolvedRange;
+	readonly pairs: ColumnPairs;
+	readonly relation: string;
+}
+type VisitCondition = (condition: ResolvedCondition) => Node;
+
+const allOf = (nodes: readonly Node[]): Node =>
+	nodes.length === 1 ? nodes[0]! : andExpr(...nodes);
+
+function exists(source: Node, quals: readonly Node[]): Node {
+	return existsSelect({
+		targetList: [{ ResTarget: { val: integerNode(1) } }],
+		fromClause: [source],
+		...(quals.length > 0 && { whereClause: allOf(quals) }),
+	});
+}
+
+function existsSelect(select: SelectStmt): Node {
+	return {
+		SubLink: {
+			subLinkType: 'EXISTS_SUBLINK',
+			subselect: { SelectStmt: select },
+		},
+	};
+}
+
+function correlation(
+	link: RelationLink,
+	target: ResolvedRange,
+	ctx: CompilerContext,
+	/** Name the relation when the starting row lacks a column of the link. */
+	named = false,
+): Node {
+	if (!link.pairs.length)
+		throw new Error(
+			'Resolved condition relation requires declared correlation keys',
+		);
+	return allOf(
+		link.pairs.map((pair) =>
+			binaryExpr(
+				'=',
+				column(
+					{ kind: 'column', range: link.from, column: pair.fromColumn },
+					ctx,
+					named ? link.relation : undefined,
+				),
+				column(
+					{ kind: 'column', range: target, column: pair.toColumn },
+					ctx,
+					link.relation,
+				),
+			),
+		),
+	);
+}
+
+function joinRelations(
+	source: Node,
+	joins: readonly RelationJoin[],
+	ctx: CompilerContext,
+	visit: VisitCondition,
+): Node {
+	return joins.reduce((joined, join) => {
+		const link = {
+			from: join.source,
+			pairs: join.path.hops[0]!.pairs,
+			relation: join.path.logicalSegments[0]!,
+		};
+		const type = join.type === 'left' ? 'JOIN_LEFT' : 'JOIN_INNER';
+		if (join.recursion)
+			return joinExpr(
+				type,
+				joined,
+				reachedRows(join, join.recursion, link, ctx, visit),
+				booleanConstNode(true),
+			);
+		let on = correlation(link, join.range, ctx);
+		if (join.defaultFilter) on = andExpr(on, visit(join.defaultFilter));
+		return joinExpr(type, joined, from(join.range, ctx), on);
+	}, source);
+}
+
+/**
+ * The columns a row of the hierarchy is identified by: the ones a link names.
+ * Going down they are on the starting side of the pair, going up on the other.
+ */
+function referencedKey(
+	direction: Recursion['direction'],
+	pairs: ColumnPairs,
+): readonly string[] {
+	return pairs.map((pair) =>
+		direction === 'up' ? pair.toColumn : pair.fromColumn,
+	);
+}
+
+function rangeColumns(
+	range: ResolvedRange,
+	columns: readonly string[],
+	ctx: CompilerContext,
+	relation?: string,
+): Node[] {
+	return columns.map((name) =>
+		column({ kind: 'column', range, column: name }, ctx, relation),
+	);
+}
+
+/** A row whose key has a NULL component is reached by no link. */
+function keyIsKnown(
+	range: ResolvedRange,
+	key: readonly string[],
+	relation: string,
+	ctx: CompilerContext,
+): Node[] {
+	// `IS NOT NULL` is false for a composite value that holds one NULL field.
+	return rangeColumns(range, key, ctx, relation).map((arg) =>
+		distinctExpr(arg, nullConstNode()),
+	);
+}
+
+/** The two keys differ in at least one component, NULL counting as a value. */
+function anotherRow(left: readonly Node[], right: readonly Node[]): Node {
+	const nodes = left.map((node, i) => distinctExpr(node, right[i]!));
+	return nodes.length === 1 ? nodes[0]! : orExpr(...nodes);
+}
+
+const HIT = 'hit';
+
+/** What every read of a walk shares: its columns, and the rows it accepts. */
+function hierarchy(
+	direction: Recursion['direction'],
+	{ pairs, relation }: RelationLink,
+	ctx: CompilerContext,
+	visit: VisitCondition,
+) {
+	const near = pairs.map((pair) => pair.fromColumn);
+	const far = pairs.map((pair) => pair.toColumn);
+	const key = referencedKey(direction, pairs);
+	const read = (range: ResolvedRange, columns: readonly string[]) =>
+		rangeColumns(range, columns, ctx, relation);
+	return {
+		near: (range: ResolvedRange) => read(range, near),
+		far: (range: ResolvedRange) => read(range, far),
+		key: (range: ResolvedRange) => read(range, key),
+		links: walkNames('link', near.length),
+		keys: walkNames('key', key.length),
+		visible: (
+			range: ResolvedRange,
+			filter: ResolvedCondition | undefined,
+		): Node[] => [
+			...(filter ? [visit(filter)] : []),
+			...keyIsKnown(range, key, relation, ctx),
+		],
+	};
+}
+
+/**
+ * The starting row as the first term of a walk. A row that is not read from the
+ * table (a batch) may give its columns other types than the table does, and
+ * PostgreSQL refuses a recursive term of another type: an empty read of the
+ * table lets it settle on a type both have.
+ */
+function startingRow(
+	start: ResolvedRange,
+	table: ResolvedRange,
+	values: (range: ResolvedRange) => readonly Node[],
+	ctx: CompilerContext,
+): SelectStmt {
+	const row = { targetList: targets(values(start)) };
+	if (start.source !== 'local') return row;
+	return {
+		op: 'SETOP_UNION',
+		all: true,
+		larg: {
+			targetList: targets(values(table)),
+			fromClause: [from(table, ctx)],
+			whereClause: booleanConstNode(false),
+		},
+		rarg: row,
+	};
+}
+
+const targets = (nodes: readonly Node[]): Node[] =>
+	nodes.map((val) => ({ ResTarget: { val } }));
+
+/**
+ * The recursive body every form shares. A walk carries keys, never whole rows,
+ * and `UNION` drops the ones already seen, so it ends on a cycle. The starting
+ * row is left out by the caller's final test only: leaving it out of a step
+ * would cut the walk through it.
+ */
+function walkQuery(
+	walk: ResolvedRange,
+	columns: readonly string[],
+	start: SelectStmt,
+	step: {
+		readonly range: ResolvedRange;
+		readonly on: Node;
+		readonly quals: readonly Node[];
+		readonly values: readonly Node[];
+	},
+	ctx: CompilerContext,
+	final: Omit<SelectStmt, 'withClause'>,
+): SelectStmt {
+	const name = identifierText(queryLocal(walk.alias));
+	return {
+		withClause: {
+			recursive: true,
+			ctes: [
+				{
+					CommonTableExpr: {
+						ctename: name,
+						aliascolnames: columns.map(stringNode),
+						ctequery: {
+							SelectStmt: {
+								op: 'SETOP_UNION',
+								all: false,
+								larg: start,
+								rarg: {
+									targetList: targets(step.values),
+									fromClause: [
+										joinExpr(
+											'JOIN_INNER',
+											sqlRangeVar(queryLocal(walk.alias)),
+											from(step.range, ctx),
+											step.on,
+										),
+									],
+									whereClause: allOf(step.quals),
+								},
+							},
+						},
+						cterecursive: true,
+					},
+				},
+			],
+		},
+		...final,
+	};
+}
+
+const walkNames = (prefix: string, count: number): string[] =>
+	Array.from({ length: count }, (_, i) =>
+		count === 1 ? prefix : `${prefix}_${i + 1}`,
+	);
+
+const walkColumns = (walk: ResolvedRange, names: readonly string[]): Node[] =>
+	names.map((name) => sqlColumnRef(queryLocal(name), queryLocal(walk.alias)));
+
+const equalColumns = (left: readonly Node[], right: readonly Node[]): Node =>
+	allOf(left.map((node, i) => binaryExpr('=', node, right[i]!)));
+
+/** Whether a recursive hop reaches a row, at any level, that meets `tested`. */
+function recursiveHop(
+	hop: RelationHop,
+	recursion: Exclude<Recursion, { form: 'one-level' }>,
+	link: RelationLink,
+	joins: readonly RelationJoin[],
+	tested: Node | undefined,
+	ctx: CompilerContext,
+	visit: VisitCondition,
+): Node {
+	const { walk } = recursion;
+	const { near, far, key, links, keys, visible } = hierarchy(
+		recursion.direction,
+		link,
+		ctx,
+		visit,
+	);
+	const startKey = key(link.from);
+
+	if (recursion.form === 'recursive-set') {
+		const { step } = recursion;
+		// The whole query is a FROM item that names no outer column: PostgreSQL
+		// runs it once and looks each starting row up in its result.
+		const pairs = walkQuery(
+			walk,
+			[...keys, ...links],
+			{
+				targetList: targets([...key(hop.to), ...far(hop.to)]),
+				fromClause: [from(hop.to, ctx)],
+				whereClause: allOf([
+					...visible(hop.to, hop.defaultFilter),
+					...(tested ? [tested] : []),
+				]),
+			},
+			{
+				range: step.range,
+				on: equalColumns(near(step.range), walkColumns(walk, links)),
+				quals: visible(step.range, step.defaultFilter),
+				values: [...walkColumns(walk, keys), ...far(step.range)],
+			},
+			ctx,
+			{
+				targetList: targets([sqlColumnRefStar(queryLocal(walk.alias))]),
+				fromClause: [sqlRangeVar(queryLocal(walk.alias))],
+			},
+		);
+		return exists(
+			{
+				RangeSubselect: {
+					subquery: { SelectStmt: pairs },
+					alias: sqlRangeAlias(queryLocal(walk.alias)),
+				},
+			},
+			[
+				equalColumns(walkColumns(walk, links), near(link.from)),
+				anotherRow(walkColumns(walk, keys), startKey),
+			],
+		);
+	}
+
+	// A joined relation is read inside the tested value: joined in the step, a
+	// reached row without a related row would end the walk.
+	const hit = recursion.joinBase
+		? exists(
+				joinRelations(
+					{
+						RangeSubselect: {
+							subquery: {
+								SelectStmt: { targetList: targets([integerNode(1)]) },
+							},
+							alias: sqlRangeAlias(queryLocal(recursion.joinBase.alias)),
+						},
+					},
+					joins,
+					ctx,
+					visit,
+				),
+				tested ? [tested] : [],
+			)
+		: tested!;
+	return existsSelect(
+		walkQuery(
+			walk,
+			[...links, ...keys, HIT],
+			startingRow(
+				link.from,
+				hop.to,
+				(range) => [...near(range), ...key(range), booleanConstNode(false)],
+				ctx,
+			),
+			{
+				range: hop.to,
+				on: equalColumns(far(hop.to), walkColumns(walk, links)),
+				quals: visible(hop.to, hop.defaultFilter),
+				values: [...near(hop.to), ...key(hop.to), hit],
+			},
+			ctx,
+			{
+				targetList: targets([integerNode(1)]),
+				fromClause: [sqlRangeVar(queryLocal(walk.alias))],
+				whereClause: andExpr(
+					...walkColumns(walk, [HIT]),
+					anotherRow(walkColumns(walk, keys), startKey),
+				),
+			},
+		),
+	);
+}
+
+/** The rows a recursive role reaches from the row it is joined to, as a FROM item. */
+function reachedRows(
+	join: RelationJoin,
+	recursion: NonNullable<RelationJoin['recursion']>,
+	link: RelationLink,
+	ctx: CompilerContext,
+	visit: VisitCondition,
+): Node {
+	const { walk, step } = recursion;
+	const { near, far, key, links, visible } = hierarchy(
+		recursion.direction,
+		link,
+		ctx,
+		visit,
+	);
+	const reached = (range: ResolvedRange): Node =>
+		equalColumns(far(range), walkColumns(walk, links));
+	return {
+		RangeSubselect: {
+			lateral: true,
+			subquery: {
+				SelectStmt: walkQuery(
+					walk,
+					links,
+					{ targetList: targets(near(link.from)) },
+					{
+						range: step.range,
+						on: reached(step.range),
+						quals: visible(step.range, step.defaultFilter),
+						values: near(step.range),
+					},
+					ctx,
+					{
+						targetList: [
+							{
+								ResTarget: {
+									val: sqlColumnRefStar(queryLocal(join.range.alias)),
+								},
+							},
+						],
+						fromClause: [
+							joinExpr(
+								'JOIN_INNER',
+								sqlRangeVar(queryLocal(walk.alias)),
+								from(join.range, ctx),
+								reached(join.range),
+							),
+						],
+						whereClause: allOf([
+							...visible(join.range, join.defaultFilter),
+							anotherRow(key(join.range), key(link.from)),
+						]),
+					},
+				),
+			},
+			alias: sqlRangeAlias(queryLocal(join.range.alias)),
+		},
+	};
 }
 
 export function compileResolvedCondition(

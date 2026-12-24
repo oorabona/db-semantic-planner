@@ -37,10 +37,23 @@ target removed by an earlier cascade when the statement's other references
 still resolve. Forward identity removal reports an error when the addressed
 column has no identity.
 
-The enum renderer leaves names in `public` and `pg_catalog` unqualified, so
-PostgreSQL resolves them using the session's `search_path`. The SQL carries no
-durable identity binding to the original comparison. `CASCADE` can remove
-dependent objects outside the compared schema.
+Generated DDL names the schema of every managed enum, and of every column type
+whose schema the model carries outside `pg_catalog`, `public` included. The
+session's `search_path` does not choose those types:
+
+```sql
+CREATE TYPE "public"."shade" AS ENUM ('red', 'blue');
+CREATE TABLE "public"."paints" (
+  "color" "public".shade NOT NULL
+);
+DROP TYPE "public"."shade" CASCADE;
+```
+
+A type name authored without a schema (`dbType: 'shade'`) is written as authored,
+and PostgreSQL resolves it through the `search_path`, even when the model also
+declares an enum of that name. The SQL carries no durable identity binding to the
+original comparison. `CASCADE` can remove dependent objects outside the compared
+schema.
 
 `plan` refuses a change that removes or replaces a unique index, a primary key
 or a column's unique constraint when a foreign key in the compared schema

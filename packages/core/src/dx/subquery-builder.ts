@@ -36,7 +36,7 @@ import {
 	isColumnRef,
 	TABLE_META,
 } from './table-ref.js';
-import type { ExpressionSpec } from './types.js';
+import type { AliasedExprColumn } from './types.js';
 
 /** An aggregate field of a subquery: a column name or a `ColumnRef`. */
 type SubqueryField = string | ColumnRef<string, string, unknown>;
@@ -295,7 +295,9 @@ export class SubqueryBuilder {
 	 *   subquery('calls').where(eq('symbolId', outerRef('id'))).count().asExpr('call_count'),
 	 * ])
 	 */
-	asExpr(alias: string): ExpressionSpec {
+	asExpr<const TAlias extends string>(
+		alias: TAlias,
+	): AliasedExprColumn<TAlias> {
 		return this.build().asExpr(alias);
 	}
 
@@ -372,14 +374,16 @@ export class SubqueryExpression {
 	 *   subquery('calls').count().asExpr('call_count'),
 	 * ])
 	 */
-	asExpr(alias: string): ExpressionSpec {
+	asExpr<const TAlias extends string>(
+		alias: TAlias,
+	): AliasedExprColumn<TAlias> {
 		return brandIssuedValue(
 			{
 				intent: { kind: 'subquery', query: this.intent, as: alias },
 			},
 			EXPRESSION_BRAND,
 			true as const,
-		);
+		) as unknown as AliasedExprColumn<TAlias>;
 	}
 }
 
