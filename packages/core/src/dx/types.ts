@@ -1,6 +1,7 @@
 import { EXPRESSION_BRAND } from '@dbsp/types';
 import type { OrderByLeaf } from './coerce.js';
 import type { PredicateRef } from './expressions.js';
+import type { RefDefinition } from './schema.js';
 import type { ColumnRef } from './table-ref.js';
 /**
  * @fileoverview Core DX layer type definitions.
@@ -79,6 +80,46 @@ export interface AliasedExprColumn<TAlias extends string, TValue = unknown>
 	/** @internal phantom brand — never set at runtime */
 	readonly __value: TValue;
 }
+
+/** One entry of `columns()`: a name, an expression or a column reference. */
+export type ProjectionEntry<TResult> =
+	| (keyof TResult & string)
+	| (string & {})
+	| ExpressionSpec
+	| ColumnRef<string, string, unknown>
+	| RefDefinition;
+
+type EntryKey<E> =
+	E extends AliasedExprColumn<infer TAlias>
+		? TAlias
+		: E extends { readonly _alias: infer TAlias extends string }
+			? TAlias
+			: E extends ColumnRef<string, infer TColumn, unknown>
+				? TColumn
+				: never;
+
+/** A column the row does not have comes from a join, which can yield `null`. */
+type EntryValue<TResult, E> =
+	E extends AliasedExprColumn<string, infer TValue>
+		? TValue
+		: E extends ColumnRef<string, infer TColumn, infer TValue>
+			? TValue | (TColumn extends keyof TResult ? never : null)
+			: unknown;
+
+/**
+ * The row of a `columns()` list whose entries are `E`. A string that is not a
+ * known column, such as `'*'`, keeps every column.
+ */
+export type ProjectedRow<TResult, E> = unknown extends TResult
+	? TResult
+	: ([Exclude<Extract<E, string>, keyof TResult>] extends [never]
+			? Pick<TResult, Extract<E, keyof TResult & string>>
+			: TResult) & {
+			[Entry in Exclude<E, string> as EntryKey<Entry>]: EntryValue<
+				TResult,
+				Entry
+			>;
+		};
 
 /**
  * A column specification - either a field name or an expression.

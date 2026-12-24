@@ -45,6 +45,14 @@ export interface SetOperationOrderBySpec {
 // ============================================================================
 
 /**
+ * A query combined with another one. The database aligns the queries by
+ * position and names the rows after the first, so the names of the others are
+ * free. It also checks that their columns have the same number and types.
+ */
+// biome-ignore lint/suspicious/noExplicitAny: a combined query can have any row and filter type
+export type SetOperand = QueryBuilder<any, any>;
+
+/**
  * Fluent builder for set operations (UNION / INTERSECT / EXCEPT).
  *
  * @typeParam TResult - Result row type
@@ -66,22 +74,22 @@ export interface SetOperationOrderBySpec {
  */
 export interface SetOperationBuilder<TResult = unknown> {
 	/** Combine via UNION (deduplicates rows). */
-	union(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	union(other: SetOperand): SetOperationBuilder<TResult>;
 
 	/** Combine via UNION ALL (keeps duplicates). */
-	unionAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	unionAll(other: SetOperand): SetOperationBuilder<TResult>;
 
 	/** Combine via INTERSECT (rows in both). */
-	intersect(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	intersect(other: SetOperand): SetOperationBuilder<TResult>;
 
 	/** Combine via INTERSECT ALL (rows in both, with duplicates). */
-	intersectAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	intersectAll(other: SetOperand): SetOperationBuilder<TResult>;
 
 	/** Combine via EXCEPT (rows in left but not right). */
-	except(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	except(other: SetOperand): SetOperationBuilder<TResult>;
 
 	/** Combine via EXCEPT ALL (rows in left but not right, with duplicates). */
-	exceptAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	exceptAll(other: SetOperand): SetOperationBuilder<TResult>;
 
 	/**
 	 * Order the combined rows by output columns of the first query: a column
@@ -161,27 +169,27 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		issueValue(this, NON_SUBQUERY_BUILDER_BRAND);
 	}
 
-	union(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	union(other: SetOperand): SetOperationBuilder<TResult> {
 		return this.combine('union', false, other);
 	}
 
-	unionAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	unionAll(other: SetOperand): SetOperationBuilder<TResult> {
 		return this.combine('union', true, other);
 	}
 
-	intersect(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	intersect(other: SetOperand): SetOperationBuilder<TResult> {
 		return this.combine('intersect', false, other);
 	}
 
-	intersectAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	intersectAll(other: SetOperand): SetOperationBuilder<TResult> {
 		return this.combine('intersect', true, other);
 	}
 
-	except(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	except(other: SetOperand): SetOperationBuilder<TResult> {
 		return this.combine('except', false, other);
 	}
 
-	exceptAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	exceptAll(other: SetOperand): SetOperationBuilder<TResult> {
 		return this.combine('except', true, other);
 	}
 
@@ -273,7 +281,7 @@ export class SetOperationBuilderImpl<TResult = unknown>
 	private combine(
 		op: SetOperationType,
 		all: boolean,
-		other: QueryBuilder<TResult>,
+		other: SetOperand,
 	): SetOperationBuilder<TResult> {
 		const rightIntent = readIntent(other as unknown as QueryIntentSource);
 		const newIntent: SetOperationIntent = {

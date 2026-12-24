@@ -27,7 +27,7 @@ import type {
 } from '../intent-ast.js';
 import { coerceColumnName } from './coerce.js';
 import type { ColumnRef } from './table-ref.js';
-import type { ExpressionSpec } from './types.js';
+import type { AliasedExprColumn } from './types.js';
 
 // ============================================================================
 // Internal Helpers
@@ -169,14 +169,14 @@ export class WindowBuilder {
 	 * @example
 	 * columns(['id', rowNumber().orderBy('date').as('rn')])
 	 */
-	as(alias: string): ExpressionSpec {
+	as<const TAlias extends string>(alias: TAlias): AliasedExprColumn<TAlias> {
 		return brandIssuedValue(
 			{
 				intent: this.toWindowIntent(alias),
 			},
 			EXPRESSION_BRAND,
 			true as const,
-		);
+		) as unknown as AliasedExprColumn<TAlias>;
 	}
 
 	/**

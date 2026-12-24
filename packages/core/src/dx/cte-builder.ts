@@ -433,7 +433,8 @@ export class CteBuilder<
 	 * (#1212); `query()` then returns that builder.
 	 */
 	query<TResult>(
-		selectBuilder: QueryBuilder<TResult>,
+		// biome-ignore lint/suspicious/noExplicitAny: a projection leaves the filter type apart from the row type
+		selectBuilder: QueryBuilder<TResult, any>,
 	): CteQueryBuilder<TResult>;
 	/**
 	 * Close the chain with an insert or upsert reading one of its CTEs
@@ -452,7 +453,8 @@ export class CteBuilder<
 		) => QueryBuilder<unknown>,
 	): CteQueryBuilder<TResult>;
 	query<TResult = unknown>(
-		outer: QueryBuilder<TResult> | ((db: never) => unknown),
+		// biome-ignore lint/suspicious/noExplicitAny: a projection leaves the filter type apart from the row type
+		outer: QueryBuilder<TResult, any> | ((db: never) => unknown),
 	): unknown {
 		const declarations = this.declarations();
 		let builder: QueryBuilderImpl<unknown>;

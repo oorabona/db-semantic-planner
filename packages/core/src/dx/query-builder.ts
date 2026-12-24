@@ -107,6 +107,7 @@ import { ResultHydrator } from './result-hydrator.js';
 import {
 	buildSetOperationIntent,
 	type QueryIntentSource,
+	type SetOperand,
 	type SetOperationBuilder,
 	SetOperationBuilderImpl,
 } from './set-operation-builder.js';
@@ -130,13 +131,14 @@ import {
 	type ColumnSpec,
 	type CursorPaginatedResult,
 	type CursorPaginateOptions,
-	type ExpressionSpec,
 	type IncludeOptionsWithRecursive,
 	isExpressionSpec,
 	type OrderByRecord,
 	type OrderBySpec,
 	type PaginatedResult,
 	type PaginateOptions,
+	type ProjectedRow,
+	type ProjectionEntry,
 	type QueryBuilder,
 	type RelationHints,
 	type SortDirection,
@@ -248,41 +250,29 @@ export class QueryBuilderImpl<TResult = unknown>
 		return builder;
 	}
 
+	// Overload: an empty list selects every column
+	columns(columns: readonly []): QueryBuilder<TResult>;
 	// Overload: typed columns (string keys only) → Pick<TResult, K>
 	columns<K extends keyof TResult & string>(
 		columns: readonly K[],
 	): QueryBuilder<Pick<TResult, K>>;
-	// Overload: mixed strings + AliasedExprColumn → extends result type with aliased props
-	columns<
-		const T extends readonly (
-			| (keyof TResult & string)
-			| AliasedExprColumn<string>
-		)[],
-	>(
+	// Overload: names, expressions and references → one key per entry
+	columns<const T extends readonly ProjectionEntry<TResult>[]>(
 		columns: T,
-	): QueryBuilder<
-		Pick<TResult, Extract<T[number], keyof TResult & string>> & {
-			[E in Extract<
-				T[number],
-				AliasedExprColumn<string>
-			> as E['__alias']]: E['__value'];
-		}
-	>;
-	// Overload: mixed columns (strings + expressions) → TResult
-	columns(columns: readonly ColumnSpec[]): QueryBuilder<TResult>;
+	): QueryBuilder<ProjectedRow<TResult, T[number]>>;
 	// Implementation — cast to TResult to match the most general overload signature.
 	// The overloads above refine the type; the implementation signature is intentionally
-	// broad to satisfy all three overloads (TypeScript requires an assignable
+	// broad to satisfy every overload (TypeScript requires an assignable
 	// implementation signature).
 	// biome-ignore lint/suspicious/noExplicitAny: implementation signature accepts erased type — public overloads above guarantee the correct narrowed return type for callers
-	columns(columns: readonly ColumnSpec[]): QueryBuilder<any> {
+	columns(columns: readonly unknown[]): QueryBuilder<any> {
 		const builder = this.clone();
 
 		// Build columns array (direct ExpressionIntent format - NQL compatible)
 		const expressionColumns: ExpressionIntent[] = [];
 		let hasExpressions = false;
 
-		for (const col of columns as readonly unknown[]) {
+		for (const col of columns) {
 			const entry = columnEntry(col, this.from);
 			if (isExpressionSpec(col as ColumnSpec) || entry.kind !== 'column')
 				hasExpressions = true;
@@ -1437,7 +1427,9 @@ export class QueryBuilderImpl<TResult = unknown>
 	 *   orm.select('posts').where(eq('user_id', outerRef('id'))).count({ as: 'n' }).asExpr('postCount'),
 	 * ])
 	 */
-	asExpr(alias: string): ExpressionSpec {
+	asExpr<const TAlias extends string>(
+		alias: TAlias,
+	): AliasedExprColumn<TAlias> {
 		// A select builder always converts: toSubqueryExpression never returns
 		// undefined for it.
 		return (toSubqueryExpression(this, 'asExpr') as SubqueryExpression).asExpr(
@@ -1988,7 +1980,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	union(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	union(other: SetOperand): SetOperationBuilder<TResult> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'union',
@@ -2003,7 +1995,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	unionAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	unionAll(other: SetOperand): SetOperationBuilder<TResult> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'union',
@@ -2018,7 +2010,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	intersect(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	intersect(other: SetOperand): SetOperationBuilder<TResult> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'intersect',
@@ -2033,7 +2025,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	intersectAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	intersectAll(other: SetOperand): SetOperationBuilder<TResult> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'intersect',
@@ -2048,7 +2040,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	except(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	except(other: SetOperand): SetOperationBuilder<TResult> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'except',
@@ -2063,7 +2055,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	exceptAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	exceptAll(other: SetOperand): SetOperationBuilder<TResult> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'except',

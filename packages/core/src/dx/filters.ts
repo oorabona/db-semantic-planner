@@ -84,7 +84,7 @@ import {
 	type RelationRef,
 } from './table-ref.js';
 import { withCallbackScope } from './table-ref-factory.js';
-import type { AliasedExprColumn, ExpressionSpec } from './types.js';
+import type { AliasedExprColumn } from './types.js';
 
 // ============================================================================
 // Type-Safe Column Reference Support (DX-040)
@@ -918,10 +918,10 @@ export function some<Relation extends ToManyRelationRef>(
  *   ])
  * ```
  */
-export function coalesce(
+export function coalesce<const TAlias extends string>(
 	fields: readonly string[],
-	as: string,
-): ExpressionSpec {
+	as: TAlias,
+): AliasedExprColumn<TAlias> {
 	if (fields.length === 0) {
 		throw new Error('coalesce() requires at least one field');
 	}
@@ -939,7 +939,7 @@ export function coalesce(
 		},
 		EXPRESSION_BRAND,
 		true as const,
-	);
+	) as unknown as AliasedExprColumn<TAlias>;
 }
 
 /**
@@ -983,7 +983,10 @@ export function coalesce(
  * @see {@link https://owasp.org/www-community/attacks/SQL_Injection | OWASP SQL Injection}
  * @see {@link https://cheatsheetseries.owasp.org/cheatsheets/Query_Parameterization_Cheat_Sheet.html | OWASP Parameterization}
  */
-export function raw(sqlFragment: string, as: string): ExpressionSpec {
+export function raw<const TAlias extends string>(
+	sqlFragment: string,
+	as: TAlias,
+): AliasedExprColumn<TAlias> {
 	if (typeof as !== 'string' || as.trim().length === 0) {
 		throw new InvalidOperationError(
 			'raw',
@@ -998,7 +1001,7 @@ export function raw(sqlFragment: string, as: string): ExpressionSpec {
 		},
 		EXPRESSION_BRAND,
 		true as const,
-	);
+	) as unknown as AliasedExprColumn<TAlias>;
 }
 
 /**
@@ -1025,7 +1028,10 @@ export function raw(sqlFragment: string, as: string): ExpressionSpec {
  * ])
  * ```
  */
-export function col(column: string, alias: string): ExpressionSpec {
+export function col<const TAlias extends string>(
+	column: string,
+	alias: TAlias,
+): AliasedExprColumn<TAlias> {
 	// FIND-008: Validate column name and alias as SQL identifiers (same strictness as coalesce)
 	validateIdentifier(column, 'column');
 	validateIdentifier(alias, 'column');
@@ -1035,7 +1041,7 @@ export function col(column: string, alias: string): ExpressionSpec {
 		},
 		EXPRESSION_BRAND,
 		true as const,
-	);
+	) as unknown as AliasedExprColumn<TAlias>;
 }
 
 /**

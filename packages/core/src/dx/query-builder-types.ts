@@ -35,17 +35,20 @@ import type {
 	PaginateOptions,
 	StreamOptions,
 } from './pagination-types.js';
-import type { RefDefinition } from './schema.js';
-import type { SetOperationBuilder } from './set-operation-builder.js';
+import type {
+	SetOperand,
+	SetOperationBuilder,
+} from './set-operation-builder.js';
 import type { ColumnRef } from './table-ref.js';
 import type {
 	AggregateOptions,
 	AliasedExprColumn,
-	ColumnSpec,
 	ExpressionSpec,
 	IncludeOptionsWithRecursive,
 	OrderByRecord,
 	OrderBySpec,
+	ProjectedRow,
+	ProjectionEntry,
 	SortDirection,
 } from './types.js';
 
@@ -109,15 +112,14 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	 * Select specific columns from the root entity.
 	 * Accepts both simple field names and expression specs (from coalesce(), raw(), etc.)
 	 *
-	 * The result type is preserved from the QueryBuilder generic parameter.
-	 * Use explicit typing on select() for typed results:
-	 * ```typescript
-	 * type User = { id: number; name: string; email: string };
-	 * const users = await orm.select<User>('users')
-	 *   .columns(['id', 'name'])
-	 *   .all();
-	 * // users is User[]
-	 * ```
+	 * The row type has one key per entry:
+	 * - a column name keeps the type of the column;
+	 * - an expression with an alias adds that alias, typed `unknown`;
+	 * - a column reference adds its column or its alias, with its own type;
+	 * - an expression without an alias adds no key: the database names it.
+	 *
+	 * `'*'`, an empty list or a name that is not a known column keeps every
+	 * column of the row.
 	 *
 	 * @param columns - Array of field names or expression specs
 	 * @returns A new QueryBuilder with the column selection applied
@@ -140,32 +142,13 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	 * // → SELECT id, sku, COALESCE(title_fr, title_en) AS title FROM products
 	 * ```
 	 */
+	columns(columns: readonly []): QueryBuilder<TResult, TInput>;
 	columns<K extends keyof TResult & string>(
 		columns: readonly K[],
 	): QueryBuilder<Pick<TResult, K>, TInput>;
-	columns<
-		const T extends readonly (
-			| (keyof TResult & string)
-			| AliasedExprColumn<string>
-		)[],
-	>(
+	columns<const T extends readonly ProjectionEntry<TResult>[]>(
 		columns: T,
-	): QueryBuilder<
-		Pick<TResult, Extract<T[number], keyof TResult & string>> & {
-			[E in Extract<
-				T[number],
-				AliasedExprColumn<string>
-			> as E['__alias']]: E['__value'];
-		},
-		TInput
-	>;
-	columns(
-		columns: readonly (
-			| ColumnSpec
-			| ColumnRef<string, string, unknown>
-			| RefDefinition
-		)[],
-	): QueryBuilder<TResult, TInput>;
+	): QueryBuilder<ProjectedRow<TResult, T[number]>, TInput>;
 
 	/**
 	 * Wrap this query as a named scalar subquery for use in `.columns()`
@@ -187,7 +170,7 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	 * ]);
 	 * ```
 	 */
-	asExpr(alias: string): ExpressionSpec;
+	asExpr<const TAlias extends string>(alias: TAlias): AliasedExprColumn<TAlias>;
 
 	/**
 	 * Add a COALESCE expression to the select, with full type inference.
@@ -751,7 +734,7 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	 * // SQL: (SELECT ...) UNION (SELECT ...)
 	 * ```
 	 */
-	union(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	union(other: SetOperand): SetOperationBuilder<TResult>;
 
 	/**
 	 * Combine with another query using UNION ALL (keeps duplicate rows).
@@ -767,7 +750,7 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	 * // SQL: (SELECT ...) UNION ALL (SELECT ...)
 	 * ```
 	 */
-	unionAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	unionAll(other: SetOperand): SetOperationBuilder<TResult>;
 
 	/**
 	 * Combine with another query using INTERSECT (rows present in both).
@@ -783,7 +766,7 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	 * // SQL: (SELECT ...) INTERSECT (SELECT ...)
 	 * ```
 	 */
-	intersect(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	intersect(other: SetOperand): SetOperationBuilder<TResult>;
 
 	/**
 	 * Combine with another query using INTERSECT ALL (rows present in both, with duplicates).
@@ -791,7 +774,7 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	 * @param other - The query to intersect with
 	 * @returns A SetOperationBuilder for further chaining or execution
 	 */
-	intersectAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	intersectAll(other: SetOperand): SetOperationBuilder<TResult>;
 
 	/**
 	 * Combine with another query using EXCEPT (rows in this query but not in other).
@@ -807,7 +790,7 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	 * // SQL: (SELECT ...) EXCEPT (SELECT ...)
 	 * ```
 	 */
-	except(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	except(other: SetOperand): SetOperationBuilder<TResult>;
 
 	/**
 	 * Combine with another query using EXCEPT ALL (rows in this query but not in other, with duplicates).
@@ -815,7 +798,7 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	 * @param other - The query to subtract
 	 * @returns A SetOperationBuilder for further chaining or execution
 	 */
-	exceptAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	exceptAll(other: SetOperand): SetOperationBuilder<TResult>;
 
 	/**
 	 * Generate the execution plan for this query.

@@ -4,6 +4,7 @@ import {
 	issueValue,
 	PARAM_EXPRESSION_IDENTITY,
 } from '@dbsp/types/internal';
+import type { AliasedExprColumn } from './types.js';
 /**
  * @module expressions
  * Dialect-agnostic expression primitives for custom operators, functions, and type casts.
@@ -114,11 +115,11 @@ export class ExpressionRef {
 	 * Set an alias for this expression in SELECT.
 	 * Returns a new ExpressionRef — does not mutate.
 	 */
-	as(alias: string): ExpressionRef {
+	as<const TAlias extends string>(alias: TAlias): AliasedExpressionRef<TAlias> {
 		return new ExpressionRef({
 			...this.intent,
 			as: alias,
-		} as ExpressionIntent);
+		} as ExpressionIntent) as AliasedExpressionRef<TAlias>;
 	}
 
 	/** WHERE: expr = value */
@@ -200,7 +201,7 @@ export class ExpressionRef {
 	 *          → count(DISTINCT id) FILTER (WHERE "active" = $1)  // in .columns()
 	 * @throws Error if called on any other expression kind
 	 */
-	filter(condition: WhereIntent): ExpressionRef {
+	filter(condition: WhereIntent): this {
 		if (this.intent.kind !== 'customFn') {
 			throw new Error(
 				`filter() can only be used on function expressions created with fn(). Got kind: '${this.intent.kind}'`,
@@ -209,9 +210,15 @@ export class ExpressionRef {
 		return new ExpressionRef({
 			...this.intent,
 			filter: condition,
-		} as CustomFnExpressionIntent);
+		} as CustomFnExpressionIntent) as this;
 	}
 }
+
+/** An `ExpressionRef` with a name, which `columns()` adds to the row type. */
+export type AliasedExpressionRef<
+	TAlias extends string,
+	TValue = unknown,
+> = ExpressionRef & AliasedExprColumn<TAlias, TValue>;
 
 /** Marker used to identify an invalid predicate from a different core copy. */
 export const PREDICATE_REF_DISCRIMINATOR = 'dbsp.predicate.v1' as const;
@@ -232,11 +239,14 @@ class ExpressionPredicateRef extends ExpressionRef {
 		Object.freeze(this);
 	}
 
-	override as(alias: string): PredicateExpressionRef {
+	override as<const TAlias extends string>(
+		alias: TAlias,
+	): PredicateExpressionRef & AliasedExprColumn<TAlias> {
 		return new ExpressionPredicateRef({
 			...this.intent,
 			as: alias,
-		} as StandaloneWhereExpressionIntent);
+		} as StandaloneWhereExpressionIntent) as PredicateExpressionRef &
+			AliasedExprColumn<TAlias>;
 	}
 }
 
