@@ -160,13 +160,18 @@ function conditionalSchema() {
 			byTarget: ref(eitherTarget),
 			byType: ref('users', bigintOrDecimal),
 		},
+		// A ref without `references` reads `id`, whichever column is the key (#1743).
 		keyed: {
 			id: { type: 'decimal', unique: true },
 			number: { type: 'bigint', primaryKey: flag },
 		},
+		keyedForSure: {
+			id: { type: 'decimal', unique: true },
+			number: { type: 'bigint', primaryKey: true },
+		},
 		shaped: flag
-			? { id: 'integer', big: { type: 'bigint', primaryKey: true } }
-			: { id: 'integer', exact: { type: 'decimal', primaryKey: true } },
+			? { id: { type: 'bigint', unique: true }, name: 'text' }
+			: { id: { type: 'decimal', unique: true }, amount: 'integer' },
 		posts: {
 			id: 'integer',
 			maybeNullable: ref('users', maybeNullable),
@@ -190,6 +195,7 @@ function conditionalSchema() {
 			refThroughTarget: ref('bridges', { references: ['byTarget'] }),
 			refThroughType: ref('bridges', { references: ['byType'] }),
 			refMaybeKey: ref('keyed'),
+			refKeyedForSure: ref('keyedForSure'),
 			refShaped: ref('shaped'),
 			reviewerId: ref('users', maybeRelationNames),
 			columnEitherNullable: { type: 'integer', ...eitherNullable },
@@ -234,7 +240,8 @@ type ConditionalReads = {
 	refThroughColumn: bigint | string;
 	refThroughTarget: bigint | string;
 	refThroughType: bigint | string;
-	refMaybeKey: bigint | string;
+	refMaybeKey: string;
+	refKeyedForSure: string;
 	refShaped: bigint | string;
 	reviewerId: number | string;
 	columnEitherNullable: number | null;
@@ -273,6 +280,7 @@ type _ConditionalSql = Expect<
 				| 'refThroughTarget'
 				| 'refThroughType'
 				| 'refMaybeKey'
+				| 'refKeyedForSure'
 				| 'refShaped'
 				| 'columnUnionType'
 				| 'columnNullableOrText']: ConditionalTable[K]['_sqlType'];
@@ -286,7 +294,8 @@ type _ConditionalSql = Expect<
 			refThroughColumn: bigint | number;
 			refThroughTarget: bigint | number;
 			refThroughType: bigint | number;
-			refMaybeKey: bigint | number;
+			refMaybeKey: number;
+			refKeyedForSure: number;
 			refShaped: bigint | number;
 			columnUnionType: number;
 			columnNullableOrText: number | string | null;
@@ -318,6 +327,7 @@ type _ConditionalValueInput = Expect<
 			| 'refUnknownColumn'
 			| 'refOptionalType'
 			| 'refUnionType'
+			| 'refMaybeKey'
 		>,
 		{
 			columnUnionType: number | string;
@@ -328,8 +338,25 @@ type _ConditionalValueInput = Expect<
 			refUnknownColumn: NonNullable<unknown>;
 			refOptionalType: bigint | number;
 			refUnionType: bigint | number | string;
+			refMaybeKey: number | string;
 		}
 	>
+>;
+
+// Shared primary keys: each `id` is a ref() to the `id` before it (#1530).
+function sharedKeySchema() {
+	return schema({
+		parent: { id: 'bigint' },
+		middle: { id: ref('parent', { isPrimaryKey: true }) },
+		leaf: { id: ref('middle', { isPrimaryKey: true }) },
+	});
+}
+type SharedKeySchema = ReturnType<typeof sharedKeySchema>;
+type _SharedKeyRow = Expect<
+	Equal<InferDB<SharedKeySchema['definition']>['leaf']['id'], bigint>
+>;
+type _SharedKeyColumn = Expect<
+	Equal<SharedKeySchema['tables']['leaf']['id']['_type'], bigint>
 >;
 
 function relatedSchema() {
@@ -361,6 +388,9 @@ export async function conditionalCalls(adapter: Adapter) {
 	posts.values({ columnUnionType: '1.25', refUnknownColumn: '1.25' });
 	orm.update('posts').set({ columnUnionType: '1.25', refUnionType: 1n });
 	orm.select('posts').where({ columnUnionType: '1.25' });
+	posts.values({ refMaybeKey: 1.25 });
+	// @ts-expect-error `id` is a decimal; only the key is a bigint
+	posts.values({ refMaybeKey: 1n });
 	// @ts-expect-error no choice accepts a boolean
 	posts.values({ columnUnionType: true });
 	// @ts-expect-error one choice makes the column NOT NULL

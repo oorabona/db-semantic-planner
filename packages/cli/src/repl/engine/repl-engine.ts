@@ -5,6 +5,7 @@
  * No React/Ink dependency — usable by interactive REPL, batch mode, tests.
  */
 
+import { showIncludedValues } from '@dbsp/adapter-pgsql/internal';
 import type { ModelIR } from '@dbsp/core';
 import { NqlLexer } from '@dbsp/nql';
 import { getResolvedIncludeNode } from '@dbsp/types/internal';
@@ -741,6 +742,7 @@ export class ReplEngine {
 					finalSql,
 					result.params,
 				);
+				showIncludedValues(execResult.rows, result.includePayloads);
 				this.emit({
 					type: 'execution-result',
 					result: execResult,

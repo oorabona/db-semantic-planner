@@ -224,6 +224,50 @@ describe('verify command live diff integration', () => {
 		expect(pool.end).toHaveBeenCalledOnce();
 	});
 
+	it.each([
+		['no issue', [], '✅ Schema matches database', 0],
+		['infos', ['drop_column'], 'ℹ️  Schema drift detected (info only)', 0],
+		['warnings', ['drop_table'], '⚠️  Schema drift detected (no errors)', 0],
+		[
+			'infos and warnings',
+			['drop_column', 'drop_table'],
+			'⚠️  Schema drift detected (no errors)',
+			0,
+		],
+		['errors', ['create_table'], '❌ Schema drift detected', 1],
+		[
+			'infos and errors',
+			['drop_column', 'create_table'],
+			'❌ Schema drift detected',
+			1,
+		],
+		[
+			'warnings and errors',
+			['drop_table', 'create_table'],
+			'❌ Schema drift detected',
+			1,
+		],
+		[
+			'infos, warnings and errors',
+			['drop_column', 'drop_table', 'create_table'],
+			'❌ Schema drift detected',
+			1,
+		],
+	] as const)(
+		'starts the report with the gravest severity: %s',
+		async (_name, kinds, banner, exitCode) => {
+			mockComparePgsqlDatabaseSchema.mockResolvedValue(
+				makeDiff(kinds.map((kind) => ({ kind }))),
+			);
+
+			await runVerify();
+
+			// The report follows the lines that name the schema and the database.
+			expect(readStdout(logSpy).split('\n').slice(2, 4)).toEqual(['', banner]);
+			expect(process.exitCode).toBe(exitCode);
+		},
+	);
+
 	it('keeps CHECK-only drift on the existing warning exit path', async () => {
 		mockComparePgsqlDatabaseSchema.mockResolvedValue(
 			makeDiff([
@@ -246,7 +290,7 @@ describe('verify command live diff integration', () => {
 		await runVerify();
 
 		const stdout = readStdout(logSpy);
-		expect(stdout).toContain('Schema matches database');
+		expect(stdout).toContain('Schema drift detected (no errors)');
 		expect(stdout).toContain('1 warning(s)');
 		expect(stdout).toContain('1 info:');
 		expect(process.exitCode).toBe(0);

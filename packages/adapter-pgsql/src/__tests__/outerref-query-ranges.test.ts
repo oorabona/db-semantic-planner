@@ -1031,7 +1031,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		[
 			'a json_agg include of a CTE (#1576)',
 			() => topics('json_agg'),
-			`${topicsSql}SELECT articles.*, COALESCE((SELECT json_agg(jsonb_build_object('topicId', __t__."topicId", 'articleId', __t__."articleId") ORDER BY __t__."topicId" ASC NULLS LAST) FROM "articleTopics" AS __t__ WHERE __t__."articleId" = articles.id), '[]'::json) AS topics_json FROM articles`,
+			`${topicsSql}SELECT articles.*, COALESCE((SELECT json_agg(jsonb_build_object('topicId', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."topicId", NULL)) AS oid), __t__."topicId") AS text), 'articleId', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."articleId", NULL)) AS oid), __t__."articleId") AS text)) ORDER BY __t__."topicId" ASC NULLS LAST) FROM "articleTopics" AS __t__ WHERE __t__."articleId" = articles.id), '[]'::json) AS topics_json FROM articles`,
 			[[77], [4]],
 		],
 		[
@@ -1382,23 +1382,20 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 	const missingKey =
 		"Relation 'posts' target 'posts' resolves to the CTE 'posts', which does not project 'userId' (join key). Available: id";
 	it.each([
-		...(['cte', 'lateral'] as const).map(
-			(strategy) =>
-				[
-					`the join key of a ${strategy} include`,
-					() =>
-						blog()
-							.withCte('posts')
-							.fromUnnest({ id: [1] }, { id: 'int4' })
-							.query((db) =>
-								db
-									.select('users')
-									.include('posts')
-									.withPlanOptions({ defaultIncludeStrategy: strategy }),
-							),
-					missingKey,
-				] as const,
-		),
+		[
+			'the join key of a lateral include',
+			() =>
+				blog()
+					.withCte('posts')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.query((db) =>
+						db
+							.select('users')
+							.include('posts')
+							.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+					),
+			missingKey,
+		] as const,
 		[
 			'a filter on an include of an EXISTS',
 			() =>

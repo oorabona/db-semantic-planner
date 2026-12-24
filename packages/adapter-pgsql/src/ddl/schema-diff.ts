@@ -1532,6 +1532,31 @@ function withInheritedForeignKey(
 }
 
 /**
+ * Whether a partition declared without a primary key keeps the one it has through an
+ * ancestor, which PostgreSQL refuses to remove from the partition. The ancestor that owns
+ * the key must be declared in the compared schema and keep it. When it loses its key, the
+ * partition's goes with it and the removal records its name.
+ */
+function keepsInheritedPrimaryKey(
+	table: string,
+	schema: ModelIR,
+	dbTables: ReadonlyMap<string, TableIR>,
+	changesOf: (table: string) => readonly SchemaChange[],
+): boolean {
+	const catalog = dbTables.get(table)?.catalog;
+	const owner = catalog?.primaryKeyOwner;
+	const has = (name: string, kind: ChangeKind) =>
+		changesOf(name).some((change) => change.kind === kind);
+	return (
+		owner !== undefined &&
+		owner.schema === catalog?.schema &&
+		schema.tables.has(owner.name) &&
+		!has(owner.name, 'drop_primary_key') &&
+		!has(table, 'add_primary_key')
+	);
+}
+
+/**
  * Plan the changes of a declared partitioned table and its declared partitions
  * together. A partition has the columns of its parent, so their structure changes
  * on the parent only. Any other change stays on both, in the order that
@@ -1573,7 +1598,12 @@ function planPartitionTrees(
 			changesOf,
 			comparedSchema,
 		);
-		if (change === undefined) return [];
+		if (
+			change === undefined ||
+			(change.kind === 'drop_primary_key' &&
+				keepsInheritedPrimaryKey(change.table, schema, dbTables, changesOf))
+		)
+			return [];
 		const ancestors = ancestorsOf.get(change.table);
 		if (ancestors === undefined && !parents.has(change.table)) return [change];
 		if (
@@ -2919,7 +2949,7 @@ function isAutoUniqueIndex(
 	);
 }
 
-function indexReplacementKey(tableName: string, idx: IndexIR): string {
+export function indexReplacementKey(tableName: string, idx: IndexIR): string {
 	return idx.name ?? pgIndexName(tableName, idx.columns, undefined);
 }
 

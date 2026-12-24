@@ -2738,14 +2738,16 @@ describe('migratePgInternal refusal boundary', () => {
 			{
 				name: 'legacy_adoption',
 				adopt: true,
-				columns: [],
+				columns: [{ name: 'id', type: 'integer', nullable: false }],
+				primaryKey: 'id',
 				foreignKeys: [],
 				indexes: [],
 			},
 			{
 				name: 'unrelated_table',
 				adopt: true,
-				columns: [],
+				columns: [{ name: 'id', type: 'integer', nullable: false }],
+				primaryKey: 'id',
 				foreignKeys: [],
 				indexes: [],
 			},

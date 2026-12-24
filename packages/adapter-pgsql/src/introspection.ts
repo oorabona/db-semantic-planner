@@ -21,6 +21,7 @@ import type {
 	ExtensionIR,
 	ForeignKeyIR,
 	IndexIR,
+	IntrospectionResult,
 	LogicalIdentity,
 	ModelIR,
 	OnDeleteAction,
@@ -55,6 +56,7 @@ import {
 } from './physical-model/automatic-indexes.js';
 import { makeObjectName } from './physical-model/index.js';
 import {
+	observedPgUniqueConstraintsByTable,
 	type PgObservedConstraints,
 	pgObservedConstraints,
 } from './physical-model/observed-constraints.js';
@@ -120,6 +122,9 @@ export interface IntrospectedModelIR extends ModelIR {
 	 * filled by this introspection; a live comparison refuses any live foreign key it examines without its fact.
 	 */
 	readonly foreignKeyFacts?: readonly PgLiveForeignKeyFact[];
+	readonly uniqueConstraints?: NonNullable<
+		IntrospectionResult['uniqueConstraints']
+	>;
 }
 
 // ============================================================================
@@ -170,6 +175,7 @@ interface FormattedColumnType {
 }
 
 interface RawPrimaryKey {
+	constraint_name: string;
 	table_name: string;
 	column_name: string;
 }
@@ -486,6 +492,8 @@ interface RawPartition {
 	partitioned?: boolean;
 	ancestor_schemas?: string[];
 	ancestor_names?: string[];
+	key_owner_schema?: string | null;
+	key_owner_name?: string | null;
 	extension?: string | null;
 }
 
@@ -730,7 +738,7 @@ async function queryAllCatalogs(
 		() =>
 			// 2. Primary keys. A foreign key on another table can reuse a primary key's name.
 			pool.query<RawPrimaryKey>(
-				`SELECT tc.table_name, kcu.column_name
+				`SELECT tc.table_name, kcu.column_name, tc.constraint_name
 			 FROM information_schema.table_constraints tc
 			 JOIN information_schema.key_column_usage kcu
 			   ON tc.constraint_name = kcu.constraint_name
@@ -969,6 +977,8 @@ async function queryAllCatalogs(
 			   c.relkind = 'p' AS partitioned,
 			   ancestor.schemas AS ancestor_schemas,
 			   ancestor.names AS ancestor_names,
+			   key_owner.schema AS key_owner_schema,
+			   key_owner.name AS key_owner_name,
 			   (SELECT e.extname::pg_catalog.text
 			      FROM pg_depend d
 			      JOIN pg_extension e ON e.oid = d.refobjid
@@ -985,6 +995,24 @@ async function queryAllCatalogs(
 			     JOIN pg_namespace an ON an.oid = ac.relnamespace
 			    WHERE t.relid <> c.oid
 			 ) ancestor
+			 LEFT JOIN LATERAL (
+			   WITH RECURSIVE parent AS (
+			     SELECT k.conparentid AS oid
+			       FROM pg_constraint k
+			      WHERE k.conrelid = c.oid AND k.contype = 'p' AND k.conparentid <> 0
+			     UNION ALL
+			     SELECT k.conparentid
+			       FROM parent JOIN pg_constraint k ON k.oid = parent.oid
+			      WHERE k.conparentid <> 0
+			   )
+			   SELECT kn.nspname::pg_catalog.text AS schema, kc.relname::pg_catalog.text AS name
+			     FROM parent
+			     JOIN pg_constraint k ON k.oid = parent.oid AND k.conparentid = 0
+			      -- On PostgreSQL 15, the parent of a primary key can be a UNIQUE constraint.
+			      AND k.contype = 'p'
+			     JOIN pg_class kc ON kc.oid = k.conrelid
+			     JOIN pg_namespace kn ON kn.oid = kc.relnamespace
+			 ) key_owner ON true
 			 WHERE n.nspname = $1
 			   AND c.relkind IN ('r', 'p', 'v', 'f')`,
 				[schema],
@@ -1280,6 +1308,14 @@ function buildTableCatalogMap(
 			})),
 			...(row.extension ? { extension: row.extension } : {}),
 			...(inherited ? { inheritedForeignKeys: inherited } : {}),
+			...(row.key_owner_schema && row.key_owner_name
+				? {
+						primaryKeyOwner: {
+							schema: row.key_owner_schema,
+							name: row.key_owner_name,
+						},
+					}
+				: {}),
 		});
 	}
 	return result;
@@ -1428,6 +1464,13 @@ function buildColumnMap(rows: RawColumn[]): Map<string, RawColumn[]> {
 		}
 	}
 	return result;
+}
+
+/** The primary-key constraint name of each table that has one. */
+function buildPKNames(
+	rows: readonly RawPrimaryKey[],
+): ReadonlyMap<string, string> {
+	return new Map(rows.map((pk) => [pk.table_name, pk.constraint_name]));
 }
 
 /** Build a Map<tableName, pkColumns[]> from raw PK rows. */
@@ -1745,6 +1788,7 @@ interface TableIRContext {
 	};
 	formattedColumnTypes: Map<string, FormattedColumnType>;
 	tablePKs: Map<string, string[]>;
+	tablePKNames: ReadonlyMap<string, string>;
 	fksByConstraint: Map<string, FKEntry>;
 	tableIndexes: Map<string, IndexIR[]>;
 	uniqueColumns: Map<string, Map<string, string>>;
@@ -1790,6 +1834,7 @@ function findLateBoundSequenceNames(
 function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 	const rawCols = ctx.tableColumns.get(tableName) ?? [];
 	const pkCols = ctx.tablePKs.get(tableName);
+	const pkName = ctx.tablePKNames.get(tableName);
 	const uniqueColumns = ctx.uniqueColumns.get(tableName);
 
 	const columns: ColumnIR[] = rawCols.map((col) => {
@@ -1927,6 +1972,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		...(pkCols
 			? { primaryKey: pkCols.length === 1 ? pkCols[0]! : pkCols }
 			: {}),
+		...(pkName === undefined ? {} : { primaryKeyName: pkName }),
 		foreignKeys,
 		indexes: ctx.tableIndexes.get(tableName) ?? [],
 		...(checks && checks.length > 0 ? { checkConstraints: checks } : {}),
@@ -2229,6 +2275,7 @@ async function readIntrospectionCatalog(
 		raw.formattedColumnTypes,
 	);
 	const tablePKs = buildPKMap(raw.pks);
+	const tablePKNames = buildPKNames(raw.pks);
 	const fksByConstraint = buildFKMap(raw.fks);
 	const enumMap = buildEnumMap(raw.enums);
 	const { tableComments, columnComments } = buildCommentMaps(raw.comments);
@@ -2257,6 +2304,7 @@ async function readIntrospectionCatalog(
 			lateBoundSequenceNames,
 			formattedColumnTypes,
 			tablePKs,
+			tablePKNames,
 			fksByConstraint,
 			tableIndexes,
 			uniqueColumns,
@@ -2313,7 +2361,7 @@ async function readIntrospectionCatalog(
 	);
 
 	const foreignKeyFacts = liveForeignKeyFacts(raw.fks, schema);
-	return Object.assign(modelIR, {
+	const model = Object.assign(modelIR, {
 		// Beside the IR, as an own enumerable field, so a spread of the result keeps it.
 		foreignKeyFacts,
 		[pgIndexInventory]: raw.indexInventory,
@@ -2344,6 +2392,9 @@ async function readIntrospectionCatalog(
 		hierarchies,
 		introspectedAt: new Date(),
 		warnings,
+	});
+	return Object.assign(model, {
+		uniqueConstraints: observedPgUniqueConstraintsByTable(model),
 	}) as IntrospectedModelIR;
 }
 
