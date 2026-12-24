@@ -814,15 +814,16 @@ export function resolveConditionContext(
 		// A named range takes precedence in include comparisons. Legacy scopes
 		// first keep any written binding, and marked predicates use visible ranges.
 		const rule = !outer && scope === visible ? includeQualifierScope : 'legacy';
-		const written = () => writtenQualifiers.get(scope)?.get(qualifier);
-		const bound = rule === 'legacy' ? written() : undefined;
-		if (bound) return bound;
 		const declaredInclude =
 			!outer && scope === visible ? mode?.declaredInclude : undefined;
+		// A typed path names a relation: no name of a range stands for it.
+		const typed = declaredInclude !== undefined && fromTable !== undefined;
+		const written = () =>
+			typed ? undefined : writtenQualifiers.get(scope)?.get(qualifier);
+		const bound = rule === 'legacy' ? written() : undefined;
+		if (bound) return bound;
 		const readable = (r: ResolvedRange): boolean =>
-			!declaredInclude ||
-			fromTable === undefined ||
-			mode!.readByPath!(r, qualifier, fromTable);
+			!typed || mode!.readByPath!(r, qualifier, fromTable);
 		const matched = scope.find((r) => r.alias === qualifier && readable(r));
 		const exact =
 			declaredInclude?.(qualifier, matched, fromTable) ??

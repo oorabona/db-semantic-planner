@@ -4,6 +4,7 @@ import {
 	eq,
 	exists,
 	not,
+	notExists,
 	type OrmInstance,
 	outerRef,
 	rawExists,
@@ -192,20 +193,23 @@ describe('a relation name reads the rows of its own foreign key', () => {
 	])(
 		'starts a predicate include from the one that declares it: %s',
 		async (relation, task) => {
-			const tasks = (include: Record<string, typeof inner>) =>
+			const tasks = (
+				include: Record<string, typeof inner>,
+				quantifier: typeof exists | typeof notExists = exists,
+			) =>
 				orm
 					.select('tasks')
 					.columns(['id'])
 					.where(
-						exists('project', {
+						quantifier('project', {
 							include,
 							where: eq('department.name', 'Sales'),
 						}),
 					)
 					.all();
-			expect(await tasks({ [relation]: inner, department: inner })).toEqual([
-				{ id: task },
-			]);
+			const declared = { [relation]: inner, department: inner };
+			expect(await tasks(declared)).toEqual([{ id: task }]);
+			expect(await tasks(declared, notExists)).toEqual([{ id: 30 - task }]);
 			await expect(
 				tasks({ owner: inner, reviewer: inner, department: inner }),
 			).rejects.toThrow(
@@ -215,18 +219,22 @@ describe('a relation name reads the rows of its own foreign key', () => {
 	);
 
 	it("starts a later key from the predicate's own table", async () => {
-		expect(
-			await orm
-				.select('tasks')
-				.columns(['id'])
-				.where(
-					exists('project', {
-						include: { owner: inner, reviewer: inner },
-						where: eq('reviewer.name', 'Bob'),
-					}),
-				)
-				.all(),
-		).toEqual([{ id: 10 }]);
+		for (const [quantifier, task] of [
+			[exists, 10],
+			[notExists, 20],
+		] as const)
+			expect(
+				await orm
+					.select('tasks')
+					.columns(['id'])
+					.where(
+						quantifier('project', {
+							include: { owner: inner, reviewer: inner },
+							where: eq('reviewer.name', 'Bob'),
+						}),
+					)
+					.all(),
+			).toEqual([{ id: task }]);
 	});
 
 	it('filters by the one branch a typed path matches, and refuses two', async () => {
