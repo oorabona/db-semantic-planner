@@ -1522,28 +1522,29 @@ function withInheritedForeignKey(
 }
 
 /**
- * Whether the change removes from a partition a primary key that it keeps through
- * its parent. PostgreSQL refuses that removal, and the parent's declaration is enough.
+ * Whether a partition declared without its primary key keeps the one of its parent.
+ * PostgreSQL refuses to remove it, and the declaration of the parent is enough. When an
+ * ancestor loses its key, the partition's goes with it and the removal records its name.
  */
 function keepsInheritedPrimaryKey(
-	change: SchemaChange,
-	catalog: TableCatalogIR | undefined,
+	table: string,
+	schema: ModelIR,
+	dbTables: ReadonlyMap<string, TableIR>,
 	changesOf: (table: string) => readonly SchemaChange[],
 ): boolean {
-	if (
-		change.kind !== 'drop_primary_key' ||
-		catalog?.inheritedPrimaryKey !== true
-	)
-		return false;
-	const changes = (table: string, kind: SchemaChange['kind']) =>
-		changesOf(table).some((other) => other.kind === kind);
+	const catalog = dbTables.get(table)?.catalog;
+	if (catalog?.inheritedPrimaryKey !== true) return false;
+	const ancestors = catalog.ancestors.filter(
+		(ancestor) =>
+			ancestor.schema === catalog.schema && schema.tables.has(ancestor.name),
+	);
 	return (
-		!changes(change.table, 'add_primary_key') &&
-		!catalog.ancestors.some(
-			({ schema, name }) =>
-				schema === catalog.schema &&
-				changes(name, 'drop_primary_key') &&
-				!changes(name, 'add_primary_key'),
+		ancestors.length > 0 &&
+		!changesOf(table).some(({ kind }) => kind === 'add_primary_key') &&
+		ancestors.every(
+			({ name }) =>
+				!changesOf(name).some(({ kind }) => kind === 'drop_primary_key') ||
+				keepsInheritedPrimaryKey(name, schema, dbTables, changesOf),
 		)
 	);
 }
@@ -1592,7 +1593,8 @@ function planPartitionTrees(
 		);
 		if (
 			change === undefined ||
-			keepsInheritedPrimaryKey(change, catalog, changesOf)
+			(change.kind === 'drop_primary_key' &&
+				keepsInheritedPrimaryKey(change.table, schema, dbTables, changesOf))
 		)
 			return [];
 		const ancestors = ancestorsOf.get(change.table);

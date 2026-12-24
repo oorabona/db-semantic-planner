@@ -2785,6 +2785,8 @@ export default { ...schema({}), model: new ModelIRImpl(
 			['year'],
 			[
 				`ALTER TABLE "${SCHEMA}"."orders" DROP CONSTRAINT IF EXISTS "orders_pkey";`,
+				`ALTER TABLE "${SCHEMA}"."orders_2024" DROP CONSTRAINT IF EXISTS "orders_2024_pkey";`,
+				`ALTER TABLE "${SCHEMA}"."orders_2024_q1" DROP CONSTRAINT IF EXISTS "orders_2024_q1_pkey";`,
 				`ALTER TABLE "${SCHEMA}"."orders" ADD CONSTRAINT "pk_orders" PRIMARY KEY ("year");`,
 			],
 			['year'],
@@ -2795,42 +2797,72 @@ export default { ...schema({}), model: new ModelIRImpl(
 			[
 				`ALTER TABLE "${SCHEMA}"."orders" DROP CONSTRAINT IF EXISTS "orders_pkey";`,
 				`ALTER TABLE "${SCHEMA}"."orders_2024" DROP CONSTRAINT IF EXISTS "orders_2024_pkey";`,
+				`ALTER TABLE "${SCHEMA}"."orders_2024_q1" DROP CONSTRAINT IF EXISTS "orders_2024_q1_pkey";`,
 			],
 			undefined,
 		],
 	])(
-		'leaves the primary key of a partition to a parent that %s its own (#1847)',
+		'leaves the primary keys of a partition tree to a root that %s its own (#1847)',
 		async (_label, primaryKey, expected, left) => {
 			const pool = await getTestPool();
 			await pool.query(
 				`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL, id integer NOT NULL, PRIMARY KEY (year, id)) PARTITION BY RANGE (year);
-				 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" FOR VALUES FROM (2024) TO (2025)`,
+				 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" FOR VALUES FROM (2024) TO (2025) PARTITION BY RANGE (year);
+				 CREATE TABLE "${SCHEMA}"."orders_2024_q1" PARTITION OF "${SCHEMA}"."orders_2024" FOR VALUES FROM (2024) TO (2025)`,
 			);
+			const keys = async () =>
+				(
+					await pool.query<{ name: string; definition: string }>(
+						`SELECT conname AS name, pg_get_constraintdef(oid) AS definition FROM pg_catalog.pg_constraint WHERE connamespace = $1::regnamespace AND contype = 'p' ORDER BY 1`,
+						[SCHEMA],
+					)
+				).rows;
+			const before = await keys();
+			expect(before).toHaveLength(3);
 			const columns = [column('year', 'integer'), column('id', 'integer')];
 			const desired = model([
 				table('orders', columns, {
 					partition: { strategy: 'RANGE', columns: ['year'] },
 					...(primaryKey === undefined ? {} : { primaryKey }),
 				}),
-				table('orders_2024', columns),
+				table('orders_2024', columns, {
+					partition: { strategy: 'RANGE', columns: ['year'] },
+				}),
+				table('orders_2024_q1', columns),
 			]);
-			const up = generateMigrationSQL(await changes(desired), {
-				schemaName: SCHEMA,
-			});
+			const diff = await changes(desired);
+			const up = generateMigrationSQL(diff, { schemaName: SCHEMA });
 			expect(up).toEqual(expected);
 			for (const statement of up) await pool.query(statement);
 			expect((await changes(desired)).changes).toEqual([]);
-			const { rows } = await pool.query(
-				`SELECT conrelid::regclass::text AS "table", pg_get_constraintdef(oid) AS definition FROM pg_catalog.pg_constraint WHERE connamespace = $1::regnamespace AND contype = 'p' ORDER BY 1`,
-				[SCHEMA],
-			);
-			expect(rows.map(({ definition }) => definition)).toEqual(
+			expect((await keys()).map(({ definition }) => definition)).toEqual(
 				left === undefined
 					? []
-					: Array(2).fill(`PRIMARY KEY (${left.join(', ')})`),
+					: Array(3).fill(`PRIMARY KEY (${left.join(', ')})`),
 			);
+			for (const statement of generateDownSQL(diff, { schemaName: SCHEMA }))
+				await pool.query(statement);
+			expect(await keys()).toEqual(before);
 		},
 	);
+
+	it('reports the primary key of a partition whose parent is not compared (#1847)', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL, PRIMARY KEY (year)) PARTITION BY RANGE (year);
+			 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" FOR VALUES FROM (2024) TO (2025)`,
+		);
+		await expect(
+			migratePgInternal(
+				pool,
+				model([table('orders_2024', [column('year', 'integer')])]),
+				{ schema: SCHEMA, initialize: 'adopt-existing' },
+			),
+		).rejects.toMatchObject({
+			refusal: 'adoption-refused',
+			changes: [{ kind: 'drop_primary_key', table: 'orders_2024' }],
+		});
+	});
 
 	it('annotates then refuses rendering a primary-key replacement under a live foreign key', async () => {
 		const pool = await getTestPool();

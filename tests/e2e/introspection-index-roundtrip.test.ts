@@ -347,7 +347,7 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 		expect(
 			statements.filter((statement) => statement.startsWith('CREATE TABLE')),
 		).toEqual([
-			`CREATE TABLE "${COPY}"."employees" (\n  "id" INT4 NOT NULL,\n  "area" INT4 UNIQUE,\n  "code" INT4,\n  "note" TEXT,\n  "badge" INT4,\n  CONSTRAINT "pk_employees" PRIMARY KEY ("id")\n);`,
+			`CREATE TABLE "${COPY}"."employees" (\n  "id" INT4 NOT NULL,\n  "area" INT4 UNIQUE,\n  "code" INT4,\n  "note" TEXT,\n  "badge" INT4,\n  CONSTRAINT "employees_pkey" PRIMARY KEY ("id")\n);`,
 		]);
 		await apply(statements);
 		const composite = [
