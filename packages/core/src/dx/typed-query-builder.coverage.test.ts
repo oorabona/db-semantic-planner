@@ -501,15 +501,6 @@ describe('Error handling without adapter', () => {
 		);
 	});
 
-	it('should throw when calling explain() without adapter', async () => {
-		const orm = createTypedOrm(testSchema.model);
-		const { users } = testSchema.tables;
-
-		await expect(orm.from(users).explain()).rejects.toThrow(
-			/Cannot explain query without adapter/,
-		);
-	});
-
 	it('should throw when calling first() without adapter', async () => {
 		// Arrange
 		const orm = createTypedOrm(testSchema.model);

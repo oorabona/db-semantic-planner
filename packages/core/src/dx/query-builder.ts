@@ -1171,7 +1171,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	explain(
 		options?: ExplainReadOptions & { readonly format?: 'text' },
 	): Promise<string>;
-	explain(options: ExplainReadOptions): Promise<unknown>;
+	explain(options?: ExplainReadOptions): Promise<unknown>;
 	async explain(options?: ExplainReadOptions): Promise<unknown> {
 		const adapter = this.getConfiguredAdapter();
 		const explain = explainWith(adapter, options);

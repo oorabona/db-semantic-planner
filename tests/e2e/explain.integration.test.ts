@@ -12,10 +12,12 @@ import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	type Adapter,
 	type CompiledQuery,
+	cast,
 	createOrm,
 	eq,
 	exprRef,
 	fn,
+	literal,
 	param,
 	schema,
 } from '@dbsp/core';
@@ -300,8 +302,13 @@ describe('explain() on the builders', () => {
 	});
 
 	afterAll(async () => {
-		await (await getTestPool()).query(`DROP SCHEMA ${SCHEMA} CASCADE`);
-		await closeTestDb();
+		try {
+			await (await getTestPool()).query(
+				`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`,
+			);
+		} finally {
+			await closeTestDb();
+		}
 	});
 
 	it('returns the text PostgreSQL prints, with the parameters of the read', async () => {
@@ -323,8 +330,18 @@ describe('explain() on the builders', () => {
 	});
 
 	it.each([
-		{ parser: 'the default JSON parser', types: undefined },
+		{ parser: 'the default JSON parser', types: undefined, json: [1] },
 		{
+			json: { wrapped: '[1]' },
+			parser: 'a parser that wraps every value',
+			types: {
+				getTypeParser: (() => (value: string) => ({
+					wrapped: value,
+				})) as unknown as typeof pg.types.getTypeParser,
+			},
+		},
+		{
+			json: '[1]',
 			parser: 'a parser that keeps JSON as text',
 			types: {
 				getTypeParser: ((oid: number, format?: 'text') =>
@@ -336,7 +353,7 @@ describe('explain() on the builders', () => {
 							)) as typeof pg.types.getTypeParser,
 			},
 		},
-	])('returns the JSON plan as data with $parser', async ({ types }) => {
+	])('returns the JSON plan as data with $parser', async ({ types, json }) => {
 		const pool = new pg.Pool({
 			connectionString: process.env.DATABASE_URL,
 			...(types && { types }),
@@ -347,10 +364,17 @@ describe('explain() on the builders', () => {
 				.select('employees')
 				.where(eq('id', 1))
 				.explain({ format: 'json' })) as { Plan: Record<string, unknown> }[];
+			const direct = await (await getTestPool()).query(
+				`EXPLAIN (FORMAT JSON) SELECT * FROM ${SCHEMA}.employees WHERE id = 1`,
+			);
 
-			expect(plan).toHaveLength(1);
 			expect(plan[0]?.Plan['Relation Name']).toBe('employees');
-			expect(plan[0]?.Plan).not.toHaveProperty('Actual Rows');
+			expect(plan).toEqual(direct.rows[0]['QUERY PLAN']);
+			const text = await orm.select('employees').explain();
+			expect(text).toMatch(/^Seq Scan on \w*\.?employees /);
+			// The application's parser still reads its own queries.
+			const own = await pool.query(`SELECT '[1]'::json AS value`);
+			expect(own.rows).toEqual([{ value: json }]);
 		} finally {
 			await pool.end();
 		}
@@ -367,34 +391,45 @@ describe('explain() on the builders', () => {
 		await orm.select('counted').explain({ analyze: 'false' as never });
 		expect(await callsMade()).toBe(start);
 
-		const text = await orm.select('counted').explain({ analyze: true });
-		expect(text).toContain('actual time=');
-		expect(await callsMade()).toBe(start + 1);
-
-		const json = (await orm.transaction((tx) =>
-			tx.select('counted').explain({ analyze: true, format: 'json' }),
-		)) as { Plan: Record<string, unknown> }[];
-		expect(json[0]?.Plan['Actual Rows']).toBe(1);
-		expect(await callsMade()).toBe(start + 2);
+		let calls = start;
+		const text = (read: { explain(o: { analyze: true }): Promise<string> }) =>
+			read.explain({ analyze: true });
+		for (const plan of [
+			() => text(orm.select('counted')),
+			() => orm.transaction((tx) => text(tx.select('counted'))),
+		]) {
+			expect(await plan()).toMatch(/\(actual time=\S+ rows=1(\.00)? loops=1\)/);
+			expect(await callsMade()).toBe(++calls);
+		}
+		const json = (read: {
+			explain(o: { analyze: true; format: 'json' }): Promise<unknown>;
+		}) => read.explain({ analyze: true, format: 'json' });
+		for (const plan of [
+			() => json(orm.select('counted')),
+			() => orm.transaction((tx) => json(tx.select('counted'))),
+		]) {
+			expect(await plan()).toMatchObject([{ Plan: { 'Actual Rows': 1 } }]);
+			expect(await callsMade()).toBe(++calls);
+		}
 	});
 
 	it('explains an array read whose SQL is completed at execution', async () => {
 		const orm = ormOver(await getTestAdapter());
+		// Only the exact cells select the row.
 		const read = orm
 			.select('employees')
-			.columns([
-				'id',
-				fn('array_cat', exprRef('tags'), param(['x', null])).as('all'),
-			])
-			.where(eq('id', 1));
+			.columns(['id'])
+			.where(
+				fn('array_cat', exprRef('tags'), param(['x', null])).eq(
+					cast(literal('{a,x,NULL}'), 'text[]'),
+				),
+			);
 
-		await expect(read.all()).resolves.toEqual([
-			{ id: 1, all: ['a', 'x', null] },
-		]);
+		await expect(read.all()).resolves.toEqual([{ id: 1 }]);
 		await expect(read.explain()).resolves.toContain('employees');
-		await expect(read.explain({ analyze: true })).resolves.toContain(
-			'actual time=',
-		);
+		await expect(
+			read.explain({ analyze: true, format: 'json' }),
+		).resolves.toMatchObject([{ Plan: { 'Actual Rows': 1 } }]);
 	});
 
 	it('keeps the check all() makes on the cells of an array', async () => {
@@ -492,8 +527,13 @@ found | select id`,
 		const orm = ormOver(await getTestAdapter());
 		const abort = new AbortController();
 		let outcome: Promise<unknown> | undefined;
+		let backend: number | undefined;
 		const transaction = orm.transaction(
 			async (tx) => {
+				const [own] = await tx
+					.sql<{ pid: number }>('SELECT pg_backend_pid() AS pid')
+					.all();
+				backend = own?.pid;
 				const plan = tx.select('slow').explain({ analyze: true });
 				outcome = plan.then(
 					() => 'explained',
@@ -503,8 +543,9 @@ found | select id`,
 			},
 			{ signal: abort.signal },
 		);
-		const rejected = expect(transaction).rejects.toThrow(
-			'transaction aborted via AbortSignal',
+		const settled = transaction.then(
+			() => 'committed',
+			(error: Error) => error.message,
 		);
 		try {
 			await expect
@@ -513,16 +554,21 @@ found | select id`,
 						(
 							await pool.query(
 								`SELECT count(*)::int AS n FROM pg_stat_activity
-								WHERE state = 'active' AND pid <> pg_backend_pid()
+								WHERE state = 'active' AND pid = $1
 								AND query LIKE 'EXPLAIN (ANALYZE%${SCHEMA}.slow%'`,
+								[backend],
 							)
 						).rows[0].n,
+					{ timeout: 10_000 },
 				)
 				.toBe(1);
 		} finally {
 			abort.abort();
+			await settled;
 		}
-		await rejected;
+		await expect(settled).resolves.toContain(
+			'transaction aborted via AbortSignal',
+		);
 		// A read sent on another connection would finish and return its plan.
 		await expect(outcome).resolves.toBe('failed');
 	});

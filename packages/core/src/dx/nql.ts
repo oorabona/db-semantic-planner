@@ -140,7 +140,7 @@ export interface NqlBuilder<T> {
 	explain(
 		options?: ExplainReadOptions & { readonly format?: 'text' },
 	): Promise<string>;
-	explain(options: ExplainReadOptions): Promise<unknown>;
+	explain(options?: ExplainReadOptions): Promise<unknown>;
 }
 
 /**
@@ -2453,7 +2453,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 	explain(
 		options?: ExplainReadOptions & { readonly format?: 'text' },
 	): Promise<string>;
-	explain(options: ExplainReadOptions): Promise<unknown>;
+	explain(options?: ExplainReadOptions): Promise<unknown>;
 	async explain(options?: ExplainReadOptions): Promise<unknown> {
 		return this.executeRead(true, 'all', (adapter) =>
 			explainWith(adapter, options),

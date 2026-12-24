@@ -151,15 +151,15 @@ export function explainWith(
 			fix: 'Use an adapter that implements explain.',
 		});
 	}
-	const format = options?.format ?? 'text';
+	const { analyze, format = 'text' } = options ?? {};
 	if (format !== 'text' && format !== 'json') {
 		throw new ExecutionError({
 			operation,
-			reason: `the format ${JSON.stringify(format)} is unknown`,
+			reason: 'the format is unknown',
 			fix: "Pass 'text' or 'json'.",
 		});
 	}
-	const request = { analyze: options?.analyze === true, format } as const;
+	const request = { analyze: analyze === true, format } as const;
 	const explain = adapter.explain.bind(adapter);
 	return async (query) => explain(query, request);
 }

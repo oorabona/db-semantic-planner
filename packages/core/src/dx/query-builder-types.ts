@@ -852,8 +852,8 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	dump(meta?: DumpMetaInput): Dump;
 
 	/**
-	 * Ask the database for the plan of the read `.all()` would send: same
-	 * connection or transaction, schema, parameters and `beforeQuery` hooks.
+	 * Ask the database for the plan of the read `.all()` would send: same pool,
+	 * client or transaction, schema, parameters and `beforeQuery` hooks.
 	 *
 	 * The read runs only with `analyze: true`. The plan is text by default;
 	 * `format: 'json'` returns it as data, in the database's own shape.
@@ -868,7 +868,7 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	explain(
 		options?: ExplainReadOptions & { readonly format?: 'text' },
 	): Promise<string>;
-	explain(options: ExplainReadOptions): Promise<unknown>;
+	explain(options?: ExplainReadOptions): Promise<unknown>;
 
 	/**
 	 * Check whether any matching rows exist.

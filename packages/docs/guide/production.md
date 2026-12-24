@@ -595,7 +595,7 @@ Call `.explain()` where you would call `.all()`. It returns PostgreSQL's plan fo
 // doctest: real-db-only — requires a live PostgreSQL connection
 const activeUsers = orm.select('users').where(eq('active', true));
 
-// The planned read. Nothing is executed.
+// PostgreSQL plans the read without executing it.
 const estimated: string = await activeUsers.explain();
 if (!estimated.includes('users')) throw new Error(estimated);
 
@@ -619,14 +619,17 @@ const [entry] = (await orm
 if (entry === undefined) throw new Error('Expected a plan');
 
 if (entry.Plan['Node Type'] === 'Seq Scan' && entry.Plan['Actual Rows'] > 10000) {
-  logger.warn('Sequential scan on large table', { plan: entry.Plan });
+  // The plan can contain parameter values: log only what you need from it.
+  logger.warn('Sequential scan on large table', {
+    rows: entry.Plan['Actual Rows'],
+  });
 }
 ```
 
-The plan is for the statement and the parameters that `.all()` would send, on the same connection or transaction and in the same schema. Where `.all()` runs the query hooks, `beforeQuery` runs here too, because it can change the read. No after-query hook runs, because there are no rows.
+The plan is for the statement and the parameters that `.all()` would send, in the same transaction and schema. With a pool and no transaction, each call takes a connection from the pool, as for any read. `beforeQuery` hooks run, because they can change the read. No after-query hook runs, because there are no rows.
 
-- **`analyze: true` executes the read**, with its cost, its row locks and any function it calls.
-- **Reads only**: `select()` builders and their aggregates, `orm.from()` builders, set operations and NQL reads. An NQL program that writes is refused, with or without `analyze`.
+- **`analyze: true` executes the read**, with its cost, its row locks and any function it calls. If you abort its transaction, the call rejects at once, but by default PostgreSQL runs the read to its end and keeps the locks until then. Bound a long read with `statementTimeoutMs`: see [Aborting with a signal](/guide/transactions#aborting-with-a-signal).
+- **Reads only**: `select()` and `orm.from()` builders and their aggregates, set operations and NQL reads. An NQL program that writes is refused, with or without `analyze`.
 - **Adapters** can leave `explain` out. `.explain()` then rejects and says so.
 
 ### Performance Baselines

@@ -44,6 +44,8 @@ const rootTypeAdditions = [
 	'ReferenceLeaf',
 	'InferColumnValue',
 	'SetOperationOrderBySpec',
+	// The options of explain() (#1818).
+	'ExplainReadOptions',
 ];
 const internalAdditions = [
 	// The mutation value rule's leaf and resolver (ADR 0011 delivery 4).

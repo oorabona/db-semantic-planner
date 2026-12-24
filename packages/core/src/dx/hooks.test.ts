@@ -772,8 +772,9 @@ describe('runOnErrorHooks', () => {
 // Integration: Query Hooks with ORM (SC-01 to SC-06)
 // ============================================================================
 
-import type { Adapter, Dump } from '../adapter.js';
+import type { Adapter, Dump, ExplainReadOptions } from '../adapter.js';
 import { plan } from '../planner.js';
+import { ExecutionError } from './errors.js';
 import { createOrm } from './orm.js';
 import type { OrmInstanceInternal, OrmOf } from './orm-instance-types.js';
 import { ref, schema } from './schema.js';
@@ -3282,13 +3283,17 @@ describe('Statement read hooks', () => {
 			log.push(`explain:${query.sql}`);
 			return run ? run() : 'the plan';
 		});
-		return Object.assign(adapter, { explain });
+		// The SQL tells which intent was compiled.
+		const compile = (plan: { intent: QueryIntent }) => ({
+			sql: plan.intent.limit === 1 ? 'A:select:limited' : 'A:select',
+			parameters: [] as readonly unknown[],
+		});
+		return Object.assign(adapter, { explain, compile });
 	};
 
 	it('explain() runs beforeQuery and explains the replaced intent', async () => {
 		const log: string[] = [];
 		const adapter = explaining(log);
-		const compile = vi.spyOn(adapter, 'compile');
 		const orm = ormOf(
 			adapter,
 			recording(log).beforeQuery((ctx) => ({
@@ -3299,10 +3304,9 @@ describe('Statement read hooks', () => {
 
 		await expect(orm.select('users').explain()).resolves.toBe('the plan');
 
-		expect(log).toEqual(['before:users:all', 'explain:A:select']);
-		expect(compile.mock.calls[0]?.[0]).toMatchObject({ intent: { limit: 1 } });
+		expect(log).toEqual(['before:users:all', 'explain:A:select:limited']);
 		expect(adapter.explain).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ sql: 'A:select', parameters: [] }),
+			expect.objectContaining({ sql: 'A:select:limited', parameters: [] }),
 			{ analyze: false, format: 'text' },
 		);
 	});
@@ -3340,13 +3344,45 @@ describe('Statement read hooks', () => {
 		const orm = createOrm({
 			schema: statementSchema,
 			adapter: explaining(log),
-			onHookError: () => 'continue',
-			hooks: createHookManager().beforeQuery(() => {
-				throw new Error('callback failed');
-			}),
+			onHookError: (error) => {
+				log.push(`onHookError:${(error as Error).message}`);
+				return 'continue';
+			},
+			hooks: createHookManager()
+				.beforeQuery(() => {
+					throw new Error('callback failed');
+				})
+				.beforeQuery(() => {
+					log.push('next');
+				}),
 		});
 		await expect(orm.select('users').explain()).resolves.toBe('the plan');
-		expect(log).toEqual(['explain:A:select']);
+		expect(log).toEqual([
+			'onHookError:callback failed',
+			'next',
+			'explain:A:select',
+		]);
+	});
+
+	it('explain() gives onError the error of a beforeQuery hook', async () => {
+		const log: string[] = [];
+		const failure = new Error('callback failed');
+		const onError = vi.fn();
+		const orm = ormOf(
+			explaining(log),
+			createHookManager()
+				.beforeQuery(() => {
+					throw failure;
+				})
+				.onError(onError),
+		);
+		await expect(orm.select('users').explain()).rejects.toBe(failure);
+		expect(onError).toHaveBeenCalledTimes(1);
+		expect(onError.mock.calls[0]?.[0]).toMatchObject({
+			error: failure,
+			phase: 'beforeQuery',
+		});
+		expect(log).toEqual([]);
 	});
 
 	it("explain() gives onError the read's own SQL", async () => {
@@ -3384,11 +3420,25 @@ describe('Statement read hooks', () => {
 			'table reference',
 			'NQL',
 		] as const;
+		/** An adapter that could open a transaction, and records it. */
+		const transactional = <A extends Adapter>(adapter: A, log: string[]) =>
+			Object.assign(adapter, {
+				capabilities: { ...adapter.capabilities, supportsTransactions: true },
+				transaction: async (run: (tx: Adapter) => Promise<unknown>) => {
+					log.push('transaction');
+					return run(adapter);
+				},
+			}) as unknown as Adapter;
 
 		it.each(kinds)('names the missing capability (%s)', async (kind) => {
 			const log: string[] = [];
-			const orm = ormOf(statementAdapter('A', log), recording(log));
-			await expect(reads(orm)[kind].explain()).rejects.toThrow(
+			const orm = ormOf(
+				transactional(statementAdapter('A', log), log),
+				recording(log),
+			);
+			const refusal = reads(orm)[kind].explain();
+			await expect(refusal).rejects.toBeInstanceOf(ExecutionError);
+			await expect(refusal).rejects.toThrow(
 				'this adapter does not implement explain',
 			);
 			expect(log).toEqual([]);
@@ -3403,19 +3453,44 @@ describe('Statement read hooks', () => {
 					fix: 'Use a pool.',
 				},
 			});
-			const orm = ormOf(adapter as unknown as Adapter, recording(log));
+			const orm = ormOf(
+				transactional(adapter as unknown as Adapter, log),
+				recording(log),
+			);
 			await expect(reads(orm)[kind].explain()).rejects.toThrow(
 				'it only compiles',
 			);
 			expect(log).toEqual([]);
 		});
 
-		it.each(kinds)('refuses an unknown format (%s)', async (kind) => {
+		it('takes options whose format is decided at run time', async () => {
+			const orm = ormOf(explaining([]), createHookManager());
+			const configured = (): ExplainReadOptions | undefined => undefined;
+			for (const read of Object.values(reads(orm))) {
+				const plan = read.explain(configured());
+				expectTypeOf(plan).toEqualTypeOf<Promise<unknown>>();
+				await expect(plan).resolves.toBe('the plan');
+			}
+			expectTypeOf(orm.select('users').explain()).toEqualTypeOf<
+				Promise<string>
+			>();
+		});
+
+		it('refuses a null format', async () => {
 			const log: string[] = [];
 			const orm = ormOf(explaining(log), recording(log));
 			await expect(
+				orm.select('users').explain(JSON.parse('{"format":null}')),
+			).rejects.toThrow('the format is unknown');
+			expect(log).toEqual([]);
+		});
+
+		it.each(kinds)('refuses an unknown format (%s)', async (kind) => {
+			const log: string[] = [];
+			const orm = ormOf(transactional(explaining(log), log), recording(log));
+			await expect(
 				reads(orm)[kind].explain({ format: 'yaml' as never }),
-			).rejects.toThrow('the format "yaml" is unknown');
+			).rejects.toThrow('the format is unknown');
 			expect(log).toEqual([]);
 		});
 	});

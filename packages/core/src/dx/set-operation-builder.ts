@@ -122,7 +122,7 @@ export interface SetOperationBuilder<TResult = unknown> {
 	explain(
 		options?: ExplainReadOptions & { readonly format?: 'text' },
 	): Promise<string>;
-	explain(options: ExplainReadOptions): Promise<unknown>;
+	explain(options?: ExplainReadOptions): Promise<unknown>;
 
 	/** Execute and return all rows. Requires adapter. */
 	all(): Promise<TResult[]>;
@@ -324,7 +324,7 @@ export class SetOperationBuilderImpl<TResult = unknown>
 	explain(
 		options?: ExplainReadOptions & { readonly format?: 'text' },
 	): Promise<string>;
-	explain(options: ExplainReadOptions): Promise<unknown>;
+	explain(options?: ExplainReadOptions): Promise<unknown>;
 	async explain(options?: ExplainReadOptions): Promise<unknown> {
 		const explain = explainWith(this.requireAdapter(), options);
 		return this.read('all', explain);

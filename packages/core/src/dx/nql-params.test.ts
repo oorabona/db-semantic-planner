@@ -1293,6 +1293,46 @@ with active_users as (users | select id, name) active_users | select id, name`.a
 		expect(execute).not.toHaveBeenCalled();
 	});
 
+	it('explain() of an NQL read follows the beforeQuery hooks', async () => {
+		const db = createParamTestSchema();
+		const adapter = createPgCompileOnlyAdapter() as unknown as Adapter;
+		const explain = vi.fn(async (_query: CompiledQuery) => 'the plan');
+		Object.assign(adapter, { explain });
+		markExecutionAvailable(adapter);
+		const orm = createOrm({
+			schema: db,
+			adapter,
+			hooks: createHookManager().beforeQuery((ctx) => ({
+				...ctx,
+				intent: { ...ctx.intent, limit: 1 },
+			})),
+		});
+
+		await expect(orm.nql`users | select id`.explain()).resolves.toBe(
+			'the plan',
+		);
+		expect(explain.mock.calls.map(([query]) => query.sql)).toEqual([
+			'SELECT users.id FROM users LIMIT 1',
+		]);
+		explain.mockClear();
+
+		for (const fixed of [
+			orm.nql`users | select id, name | bind found
+found | select id`,
+			orm.nql`with found as (users | select id, name) found | select id`,
+		])
+			await expect(fixed.explain()).rejects.toThrow(
+				'beforeQuery cannot replace intent on a fixed',
+			);
+		expect(explain).not.toHaveBeenCalled();
+	});
+
+	it('explain() refuses an NQL tag without an adapter', async () => {
+		const db = createParamTestSchema();
+		const nql = createNqlTag(db.definition, db.model);
+		await expect(nql`users | select id`.explain()).rejects.toThrow(/adapter/);
+	});
+
 	it('explain() refuses a program that writes before anything is sent', async () => {
 		const db = createMutationPipelineTestSchema();
 		const adapter = createPgCompileOnlyAdapter() as unknown as Adapter;
