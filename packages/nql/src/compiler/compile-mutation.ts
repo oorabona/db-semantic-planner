@@ -41,11 +41,8 @@ import type {
 	NqlUpsert,
 	NqlUpsertFrom,
 } from '../parser/ast.js';
-import {
-	expressionToField,
-	expressionToValue,
-	resolveIntegerCount,
-} from './expression-utils.js';
+import { expressionToOperand } from './compile-select.js';
+import { expressionToField, resolveIntegerCount } from './expression-utils.js';
 import type {
 	CompilerContext,
 	CompilerFns,
@@ -57,8 +54,9 @@ function assignMutationValue(
 	column: string,
 	value: NqlExpression,
 	ctx: CompilerContext,
+	fns: CompilerFns,
 ): void {
-	target[column] = expressionToValue(value, ctx);
+	target[column] = expressionToOperand(value, ctx, fns);
 }
 
 export function collectPredicateBindings(
@@ -212,14 +210,21 @@ export function compileMutationPipeline(
 	// Extract RETURNING from select clauses
 	let returning: readonly string[] | undefined;
 	let returningItems: readonly ReturningColumnInfo[] | 'star' | undefined;
-	for (const clause of pipeline.clauses) {
-		if (clause.type === 'select') {
-			returningItems = extractReturningItems(clause, ctx);
-			returning =
-				returningItems === 'star'
-					? ['*']
-					: returningItems.map((item) => item.output);
-		}
+	// As in a read, a later select replaces an earlier one: only the last
+	// becomes RETURNING, and only it is refused for what RETURNING drops.
+	const selects = pipeline.clauses.filter(
+		(clause): clause is NqlSelectClause => clause.type === 'select',
+	);
+	for (const [index, clause] of selects.entries()) {
+		returningItems = extractReturningItems(
+			clause,
+			ctx,
+			index === selects.length - 1,
+		);
+		returning =
+			returningItems === 'star'
+				? ['*']
+				: returningItems.map((item) => item.output);
 	}
 
 	// #213 B2: stash the alias-aware RETURNING info for the schema producer
@@ -262,7 +267,7 @@ function compileMutation(
 ): MutationIntent {
 	switch (mutation.type) {
 		case 'insert':
-			return compileInsert(mutation, ctx);
+			return compileInsert(mutation, ctx, fns);
 		case 'insert_from':
 			return compileInsertFrom(mutation, ctx, fns, bindings);
 		case 'update':
@@ -276,14 +281,24 @@ function compileMutation(
 	}
 }
 
-function compileInsert(insert: NqlInsert, ctx: CompilerContext): InsertIntent {
+function compileInsert(
+	insert: NqlInsert,
+	ctx: CompilerContext,
+	fns: CompilerFns,
+): InsertIntent {
 	ctx.validator?.validateTable(insert.table);
 
 	const values = insert.rows.map((row) => {
 		const rowValues: Record<string, unknown> = {};
 		for (const assignment of row) {
 			ctx.validator?.validateColumn(insert.table, assignment.column);
-			assignMutationValue(rowValues, assignment.column, assignment.value, ctx);
+			assignMutationValue(
+				rowValues,
+				assignment.column,
+				assignment.value,
+				ctx,
+				fns,
+			);
 		}
 		return rowValues;
 	});
@@ -350,7 +365,7 @@ function compileUpdate(
 	const set: Record<string, unknown> = {};
 	for (const assignment of update.assignments) {
 		ctx.validator?.validateColumn(update.table, assignment.column);
-		assignMutationValue(set, assignment.column, assignment.value, ctx);
+		assignMutationValue(set, assignment.column, assignment.value, ctx, fns);
 	}
 
 	if (update.where) {
@@ -422,7 +437,7 @@ function compileUpsert(
 	const values: Record<string, unknown> = {};
 	for (const assignment of upsert.assignments) {
 		ctx.validator?.validateColumn(upsert.table, assignment.column);
-		assignMutationValue(values, assignment.column, assignment.value, ctx);
+		assignMutationValue(values, assignment.column, assignment.value, ctx, fns);
 	}
 
 	for (const col of upsert.conflictColumns) {
@@ -502,11 +517,26 @@ function compileUpsertFrom(
 function extractReturningItems(
 	clause: NqlSelectClause,
 	ctx: CompilerContext,
+	final: boolean,
 ): readonly ReturningColumnInfo[] | 'star' {
 	const items: ReturningColumnInfo[] = [];
 	const outputs = new Set<string>();
 
+	if (clause.distinct && final) {
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			"The select after a mutation cannot be distinct: it returns every written row. Bind its rows with '| bind <name>' and read them in a following '<name> | select distinct ...'.",
+		);
+	}
+
 	for (const item of clause.items) {
+		if (item.type === 'relationStar') {
+			if (!final) continue;
+			throw new NqlSemanticException(
+				NqlErrorCodes.SEM_INVALID_SYNTAX,
+				`The select after a mutation can only return columns of the written table, not '${item.relation.join('.')}.*'. Read the relation in a separate query, before the mutation if the mutation deletes its rows.`,
+			);
+		}
 		if (item.type === 'star') {
 			if (clause.items.length > 1) {
 				throw new NqlSemanticException(
@@ -542,7 +572,17 @@ function extractReturningItems(
 					output,
 					aliased,
 				});
+				continue;
 			}
+			if (!final) continue;
+			const named =
+				item.alias === undefined
+					? `item ${clause.items.indexOf(item) + 1}`
+					: `'${item.alias}'`;
+			throw new NqlSemanticException(
+				NqlErrorCodes.SEM_INVALID_SYNTAX,
+				`The select after a mutation can only return columns, and ${named} is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and read them in a following '<name> | select ...'.`,
+			);
 		}
 	}
 
