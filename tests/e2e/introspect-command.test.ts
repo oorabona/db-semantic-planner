@@ -2231,7 +2231,7 @@ void dbSchema.tables.parents.child;
 			);
 		}, 120_000);
 
-		async function isManaged(
+		async function ledgerState(
 			fixture: Fixture,
 			kind: 'table' | 'constraint',
 			name: string,
@@ -2267,11 +2267,12 @@ void dbSchema.tables.parents.child;
 					},
 				),
 			);
-			return (
-				projection.kind === 'projected-ledger-chain' &&
-				projection.stableState === 'managed'
-			);
+			return projection.kind === 'projected-ledger-chain'
+				? projection.stableState
+				: projection.kind;
 		}
+		const isManaged = async (...address: Parameters<typeof ledgerState>) =>
+			(await ledgerState(...address)) === 'managed';
 
 		it('adds a missing constraint and the foreign key that needs it with apply', async () => {
 			const fixture = await managed();
@@ -2375,14 +2376,54 @@ void dbSchema.tables.parents.child;
 			});
 			expect(applied.status).toBe(0);
 			expect(await definitions(fixture.schema)).toEqual([]);
-			expect(await isManaged(fixture, 'constraint', 'employees_pair')).toBe(
-				false,
+			expect(await ledgerState(fixture, 'constraint', 'employees_pair')).toBe(
+				'absent',
 			);
 			const again = await run(fixture, 'apply', undeclared, '--format', 'json');
 			expect(JSON.parse(again.stdout)).toMatchObject({
 				outcome: 'not-executable',
 				plan: { proveKind: 'no-drift' },
 			});
+
+			// A constraint that is not deferrable has no trigger. It stays while it
+			// is the replica identity of the table.
+			await run(fixture, 'apply', employees(constraint()));
+			const accept = async () => {
+				const presented = await run(
+					fixture,
+					'apply',
+					undeclared,
+					'--format',
+					'json',
+				);
+				const result = await run(
+					fixture,
+					'apply',
+					undeclared,
+					'--accept',
+					`destructive-plan-accepted:${JSON.parse(presented.stdout).planDigest}`,
+					'--format',
+					'json',
+				);
+				return result.stdout;
+			};
+			await fixture.pool.query(
+				`ALTER TABLE "${fixture.schema}".employees ALTER area SET NOT NULL, ALTER code SET NOT NULL;
+				 ALTER TABLE "${fixture.schema}".employees REPLICA IDENTITY USING INDEX employees_pair`,
+			);
+			const identity = await accept();
+			expect(identity).toContain('is the replica identity of');
+			expect(await definitions(fixture.schema)).toEqual([
+				'employees_pair | UNIQUE (area, code)',
+			]);
+			await fixture.pool.query(
+				`ALTER TABLE "${fixture.schema}".employees REPLICA IDENTITY DEFAULT;
+				 ALTER TABLE "${fixture.schema}".employees ALTER area DROP NOT NULL, ALTER code DROP NOT NULL`,
+			);
+			expect(JSON.parse(await accept())).toMatchObject({
+				outcome: 'completed',
+			});
+			expect(await definitions(fixture.schema)).toEqual([]);
 
 			// Added by hand, the constraint is not one that dbsp manages.
 			await fixture.pool.query(

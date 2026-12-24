@@ -238,6 +238,8 @@ expect(await planned([{ name: 'employees_area_badge', columns: ['area', 'badge']
 expect(await planned([])).toEqual([
   'ALTER TABLE "unique_guide"."employees" DROP CONSTRAINT IF EXISTS "employees_area_badge";',
 ]);
+
+await pool.query('DROP SCHEMA unique_guide CASCADE');
 ```
 
 `dbsp introspect` leaves a constraint out, with a warning, when its name is the one that dbsp computes for the UNIQUE
@@ -255,6 +257,7 @@ Change the declaration or the database yourself.
 
 A partition has a copy of each constraint of its parent, and `dbsp introspect` writes both. To remove the constraint,
 remove both declarations: while the schema declares the copy, the comparison reports it and does not plan the removal.
+`dbsp apply` does not remove the constraint of a table that has partitions: use the SQL of `generateMigrationSQL`.
 
 ## Relations
 

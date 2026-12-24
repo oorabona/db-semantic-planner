@@ -519,6 +519,10 @@ export async function readPgRemovalEffectsClosure(input: {
 				kind: 'undecidable',
 				reason: `removal root ${input.root.kind} has no supported catalogue class`,
 			};
+		if (observedRoot.kind === 'constraint') {
+			const reason = await constraintRemovalReach(input.executor, oid);
+			if (reason !== undefined) return { kind: 'undecidable', reason };
+		}
 		// Internal pg_depend edges include a table's implicit row type. They are
 		// still cascade edges: excluding them hides functions and composites that
 		// PostgreSQL will drop through that type. Attributes are not dependency
@@ -578,6 +582,29 @@ export async function readPgRemovalEffectsClosure(input: {
 			reason: error instanceof Error ? error.message : String(error),
 		};
 	}
+}
+
+/**
+ * What the removal of a constraint takes away that its dependencies below do
+ * not report: the copies of partitions, in any schema, and the replica identity
+ * of the table.
+ */
+async function constraintRemovalReach(
+	executor: Queryable,
+	oid: string,
+): Promise<string | undefined> {
+	const { rows } = await executor.query(
+		`SELECT copy_schema.nspname::text AS schema, copy_table.relname::text AS name, false AS replica_identity FROM pg_catalog.pg_depend dependency JOIN pg_catalog.pg_constraint copy ON copy.oid = dependency.objid JOIN pg_catalog.pg_class copy_table ON copy_table.oid = copy.conrelid JOIN pg_catalog.pg_namespace copy_schema ON copy_schema.oid = copy_table.relnamespace WHERE dependency.classid = 'pg_constraint'::regclass AND dependency.refclassid = 'pg_constraint'::regclass AND dependency.refobjid = $1::oid AND dependency.deptype = 'P' AND copy.contype IN ('p', 'u') ` +
+			`UNION ALL SELECT owner_schema.nspname::text, owner.relname::text, true FROM pg_catalog.pg_constraint removed JOIN pg_catalog.pg_index backing ON backing.indexrelid = removed.conindid AND backing.indrelid = removed.conrelid JOIN pg_catalog.pg_class owner ON owner.oid = removed.conrelid JOIN pg_catalog.pg_namespace owner_schema ON owner_schema.oid = owner.relnamespace WHERE removed.oid = $1::oid AND removed.contype IN ('p', 'u') AND backing.indisreplident ` +
+			'ORDER BY replica_identity, schema, name LIMIT 1',
+		[oid],
+	);
+	const row = rows[0];
+	if (row === undefined) return undefined;
+	const table = `"${String(row.schema)}"."${String(row.name)}"`;
+	return row.replica_identity === true
+		? `the constraint is the replica identity of ${table}; choose another REPLICA IDENTITY first`
+		: `the removal also removes the copy of the constraint on partition ${table}; remove the constraint with the SQL of generateMigrationSQL or by hand`;
 }
 
 async function readManagementOwnership(

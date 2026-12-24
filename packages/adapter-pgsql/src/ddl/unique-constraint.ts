@@ -116,11 +116,13 @@ function dropUniqueConstraintChange(
 
 /**
  * The constraints a model wants: those its tables declare, and those a snapshot
- * carries beside its tables. A partition gets its copies from its parent.
+ * carries beside its tables. A partition that exists gets its copies from a
+ * parent of the same schema; a table to create is not attached to a parent.
  */
 export function desiredUniqueConstraints(
 	tables: Iterable<TableIR>,
 	observed: readonly PgObservedUniqueConstraint[] = [],
+	exists: (table: string) => boolean = () => true,
 ): readonly PgObservedUniqueConstraint[] {
 	const declared = [...tables].flatMap(declaredPgUniqueConstraints);
 	const addresses = new Set(declared.map(uniqueConstraintAddress));
@@ -128,7 +130,9 @@ export function desiredUniqueConstraints(
 		...declared,
 		...observed.filter(
 			(constraint) =>
-				constraint.inheritedFrom === undefined &&
+				(constraint.inheritedFrom === undefined ||
+					constraint.inheritedFrom.schema !== undefined ||
+					!exists(constraint.table)) &&
 				!addresses.has(uniqueConstraintAddress(constraint)),
 		),
 	];

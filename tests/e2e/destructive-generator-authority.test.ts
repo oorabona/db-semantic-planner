@@ -1288,6 +1288,39 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		});
 	});
 
+	it('refuses to remove a constraint that a partition of another schema has a copy of', async () => {
+		const { schema, database } = await fixture();
+		const pool = await getTestPool();
+		const archive = `${schema}_archive`;
+		const events = `${quote(schema)}.events`;
+		try {
+			await pool.query(
+				`CREATE SCHEMA ${quote(archive)};
+				 CREATE TABLE ${events} (tenant integer, kind integer, CONSTRAINT events_pair UNIQUE (tenant, kind)) PARTITION BY LIST (tenant);
+				 CREATE TABLE ${events.replace('events', 'alone')} (tenant integer, kind integer, CONSTRAINT alone_pair UNIQUE (tenant, kind));
+				 CREATE TABLE ${quote(archive)}.events_1 PARTITION OF ${events} FOR VALUES IN (1)`,
+			);
+			const closureOf = (table: string) =>
+				readPgRemovalEffectsClosure({
+					executor: pool,
+					root: {
+						...tableAddress(schema, database, table),
+						kind: 'constraint',
+						name: `${table}_pair`,
+						parent: tableAddress(schema, database, table),
+					} as Parameters<typeof readPgRemovalEffectsClosure>[0]['root'],
+					isManaged: async () => true,
+				});
+			expect(await closureOf('events')).toEqual({
+				kind: 'undecidable',
+				reason: `the removal also removes the copy of the constraint on partition "${archive}"."events_1"; remove the constraint with the SQL of generateMigrationSQL or by hand`,
+			});
+			expect((await closureOf('alone')).kind).toBe('all-contained-or-managed');
+		} finally {
+			await pool.query(`DROP SCHEMA IF EXISTS ${quote(archive)} CASCADE`);
+		}
+	});
+
 	it('OBL-CTRL4 / OBL-AUTH8 containment: a superuser-planted pg_catalog dependent is positive unmanaged evidence and no removal DDL is issued', async () => {
 		const { schema, database: databaseId } = await fixture();
 		const pool = await getTestPool();

@@ -78,6 +78,7 @@ import {
 	compareUniqueConstraints,
 	declaredCopyMismatch,
 	desiredUniqueConstraints,
+	uniqueConstraintAddress,
 	uniqueConstraintCopies,
 	uniqueConstraintForChange,
 	uniqueIndexHolds,
@@ -330,6 +331,8 @@ export interface ReferencedKeyRemovalConflict {
 	readonly keyName?: string;
 	readonly referencingTable: string;
 	readonly foreignKeyColumns: readonly string[];
+	/** The foreign key is not in the database: the same diff adds it. */
+	readonly foreignKeyAdded?: true;
 }
 
 /**
@@ -525,6 +528,7 @@ export function compareSchemata(
 			schema.tables.values(),
 			options?.desiredUniqueConstraints ??
 				observedPgConstraints(schema)?.unique,
+			(table) => dbTables.has(table),
 		),
 		(constraint) => constraint.table,
 	);
@@ -807,6 +811,16 @@ export function compareSchemata(
 		...change,
 		destructive: change.destructive,
 	}));
+	// A mismatch plans nothing, so its declared constraint may not exist.
+	const mismatched = new Set(
+		classifiedChanges.flatMap((change) => {
+			const constraint =
+				change.kind === 'unique_constraint_mismatch'
+					? uniqueConstraintForChange(change)
+					: undefined;
+			return constraint ? [uniqueConstraintAddress(constraint)] : [];
+		}),
+	);
 	const annotatedChanges = annotateLookupDependentColumnRemovals(
 		annotateReferencedKeyRemovals(
 			annotateUniqueConstraintRemovals(classifiedChanges),
@@ -814,8 +828,11 @@ export function compareSchemata(
 			options?.schema,
 			copiesOf,
 			(table, columns) =>
-				(desiredUniqueByTable.get(table) ?? []).some((constraint) =>
-					sameColumnSet(constraint.columns, columns),
+				(desiredUniqueByTable.get(table) ?? []).some(
+					(constraint) =>
+						!constraint.deferrable &&
+						!mismatched.has(uniqueConstraintAddress(constraint)) &&
+						sameColumnSet(constraint.columns, columns),
 				) || hasKeyOn(schemaTables.get(table), columns),
 		),
 	);
@@ -1040,10 +1057,11 @@ function annotateReferencedKeyRemovals(
 		const fk = change.meta?.fk as ForeignKeyIR | undefined;
 		return fk !== undefined &&
 			(change.kind === 'add_foreign_key' || change.kind === 'alter_foreign_key')
-			? [{ table: change.table, fk }]
+			? [{ change, table: change.table, fk }]
 			: [];
 	});
-	return changes.map((change) => {
+	const afterRemoval = new Set<SchemaChange>();
+	const annotated = changes.map((change) => {
 		const removal = referencedKeyRemovalForChange(change);
 		if (removal === undefined) return change;
 
@@ -1081,17 +1099,18 @@ function annotateReferencedKeyRemovals(
 		}
 		// A foreign key this diff adds needs the key too, unless another one stays.
 		if (constraint !== undefined && conflicts.length === 0)
-			for (const { table, fk } of addedForeignKeys) {
+			for (const { change: addition, table, fk } of addedForeignKeys) {
 				const removed = removedKeyOf(fk);
-				if (
-					removed === undefined ||
-					keepsKey(removed.table, fk.references.columns)
-				)
+				if (removed === undefined) continue;
+				if (keepsKey(removed.table, fk.references.columns)) {
+					afterRemoval.add(addition);
 					continue;
+				}
 				conflicts.push({
 					...removed,
 					referencingTable: table,
 					foreignKeyColumns: fk.columns,
+					foreignKeyAdded: true,
 				});
 			}
 		if (conflicts.length === 0) return change;
@@ -1100,6 +1119,12 @@ function annotateReferencedKeyRemovals(
 			meta: { ...change.meta, referencedBy: conflicts },
 		};
 	});
+	// Added before the removal, such a foreign key could use the removed key.
+	return afterRemoval.size === 0
+		? annotated
+		: annotated.map((change) =>
+				afterRemoval.has(change) ? { ...change, destructive: true } : change,
+			);
 }
 
 type ReferencedKeyRemoval = Omit<
@@ -1197,6 +1222,14 @@ function formatReferencedKeyRemovalConflict(
 		conflict.keyName === undefined
 			? key
 			: `${key} ${formatDiagnosticIdentifier(conflict.keyName)}`;
+	if (conflict.foreignKeyAdded)
+		return (
+			`Refusing to remove ${namedKey} on ${formatDiagnosticIdentifier(conflict.table)} ` +
+			`${formatDiagnosticColumns(conflict.keyColumns)}: the new foreign key ` +
+			`${formatDiagnosticIdentifier(conflict.referencingTable)}${formatDiagnosticColumns(conflict.foreignKeyColumns)} ` +
+			'references these columns, and the schema gives them no other key that a foreign key can use. ' +
+			`Declare a primary key, or a unique index or constraint that is not deferrable, on these columns of ${formatDiagnosticIdentifier(conflict.table)}, or remove the foreign key from the schema.`
+		);
 	return (
 		`Refusing to remove or replace ${namedKey} on ${formatDiagnosticIdentifier(conflict.table)} ` +
 		`${formatDiagnosticColumns(conflict.keyColumns)}: foreign key ` +

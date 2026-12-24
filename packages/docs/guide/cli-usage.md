@@ -68,7 +68,8 @@ missing, different or not declared, and names it. `verify` reports the first two
 `apply` removes such a constraint when the schema does not declare it: this is a
 destructive change of the presented plan, to accept with
 `--accept destructive-plan-accepted:<digest>`. It refuses to remove one that dbsp
-does not manage, such as a constraint added by hand. `verify` reports it as information
+does not manage, such as a constraint added by hand, one that partitions have a copy of,
+and one that is the replica identity of its table. `verify` reports it as information
 (`missing_unique_in_schema`). Before the first `apply` on an existing database,
 write the schema with `dbsp introspect`, or add the constraints you want to keep to
 `uniqueConstraints`.
