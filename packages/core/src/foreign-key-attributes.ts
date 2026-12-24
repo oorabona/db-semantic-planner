@@ -26,7 +26,10 @@ export function foreignKeyAttributeTypeProblem(
 	const list: unknown = attributes.onDeleteColumns;
 	if (
 		list !== undefined &&
-		!(Array.isArray(list) && list.every((column) => typeof column === 'string'))
+		!(
+			Array.isArray(list) &&
+			[...list].every((column) => typeof column === 'string')
+		)
 	)
 		return "Foreign key 'onDeleteColumns' must be a list of column names.";
 	return undefined;

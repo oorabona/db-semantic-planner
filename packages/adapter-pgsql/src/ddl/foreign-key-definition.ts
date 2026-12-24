@@ -104,6 +104,8 @@ export function foreignKeyDifference(
 	const timing = differs(foreignKeyTiming(from), foreignKeyTiming(to));
 	const stopsEnforcing = from.notEnforced !== true && to.notEnforced === true;
 	if (stopsEnforcing) details.push('ENFORCED → NOT ENFORCED');
+	const startsEnforcing = from.notEnforced === true && to.notEnforced !== true;
+	if (startsEnforcing) details.push('NOT ENFORCED → ENFORCED');
 	const bothEnforced = from.notEnforced !== true && to.notEnforced !== true;
 	const validates =
 		bothEnforced && from.notValid === true && to.notValid !== true;
@@ -111,7 +113,8 @@ export function foreignKeyDifference(
 		deleteDiffers || updateDiffers || matchDiffers || periodDiffers;
 	const invalidates =
 		replaces && bothEnforced && from.notValid !== true && to.notValid === true;
-	if (replaces && validates) details.push('NOT VALID → VALID');
+	if ((replaces || from.period === true) && validates)
+		details.push('NOT VALID → VALID');
 	if (invalidates) details.push('VALID → NOT VALID');
 	return {
 		details,
@@ -119,7 +122,7 @@ export function foreignKeyDifference(
 		deletion: deleteDiffers,
 		timing,
 		stopsEnforcing,
-		startsEnforcing: from.notEnforced === true && to.notEnforced !== true,
+		startsEnforcing,
 		validates,
 		loosens:
 			(from.match === 'FULL' && to.match !== 'FULL') ||

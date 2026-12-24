@@ -3139,8 +3139,13 @@ export async function convergePgPhysical(
 				change.kind === 'foreign_key_not_enforced' ||
 				change.kind === 'foreign_key_name_mismatch' ||
 				change.kind === 'unique_constraint_mismatch';
+			const liveName = (change: SchemaChange) =>
+				String(
+					change.meta?.liveName ??
+						(change.meta?.live as LiveForeignKeyState | undefined)?.name,
+				);
 			const sortKey = (change: SchemaChange) =>
-				`${change.table}\u0000${String(change.meta?.liveName ?? (change.meta?.live as LiveForeignKeyState | undefined)?.name)}`;
+				`${change.table}\u0000${liveName(change)}`;
 			const diagnostics = rejected
 				.filter(isDiagnostic)
 				.sort((left, right) =>
@@ -3152,7 +3157,11 @@ export async function convergePgPhysical(
 				);
 			const others = rejected.filter((change) => !isDiagnostic(change));
 			const details = [
-				...diagnostics.map((change) => `converge refuses ${change.details}`),
+				...diagnostics.map((change) =>
+					change.kind === 'alter_foreign_key'
+						? `converge refuses ${change.details} (foreign key ${liveName(change)} on ${change.table})`
+						: `converge refuses ${change.details}`,
+				),
 				...(others.length === 0
 					? []
 					: [

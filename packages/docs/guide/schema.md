@@ -329,11 +329,14 @@ column outside the key or comes without `'SET NULL'` or `'SET DEFAULT'`; `deferr
 `notEnforced` with `notValid`.
 
 `dbsp introspect` writes these options for the foreign keys it finds, so the exported file creates the same definitions
-again, with two exceptions:
+again when dbsp can recreate the columns they reference with their primary key or `UNIQUE` constraint. Known limits:
 
 - a temporal foreign key (`PERIOD`) cannot be declared: the export leaves it out and warns;
 - a column with a foreign key to a column `id` that is not the primary key takes the type of the primary key
-  ([#1743](https://github.com/oorabona/db-semantic-planner/issues/1743)).
+  ([#1743](https://github.com/oorabona/db-semantic-planner/issues/1743));
+- a foreign key whose referenced columns are unique only through a separate unique index fails in an empty database,
+  because `generateDDL` creates the index after the foreign key
+  ([#1761](https://github.com/oorabona/db-semantic-planner/issues/1761)).
 
 ---
 

@@ -6075,6 +6075,54 @@ describe('live foreign-key facts and matches', () => {
 		]);
 	});
 
+	const childOf = (overrides: Partial<ForeignKeyIR>) =>
+		makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [toParent({ name: 'child_fk', ...overrides })],
+			}),
+		]);
+
+	it.each<[string, Partial<ForeignKeyIR>, Partial<ForeignKeyIR>, string]>([
+		[
+			'validated',
+			{ period: true, notValid: true },
+			{ period: true },
+			'NOT VALID → VALID',
+		],
+		[
+			'enforced',
+			{ period: true, notEnforced: true },
+			{ period: true },
+			'NOT ENFORCED → ENFORCED',
+		],
+		[
+			'ordinary and enforced',
+			{ period: true, notEnforced: true },
+			{},
+			'PERIOD → no PERIOD; NOT ENFORCED → ENFORCED',
+		],
+	])(
+		'refuses both renderings of a temporal key declared %s',
+		(_label, live, declared, difference) => {
+			const diff = compareSchemata(childOf(declared), childOf(live), {
+				schema: 'app',
+			});
+			expect(withoutAutomaticCreations(diff.changes)).toMatchObject([
+				{
+					kind: 'alter_foreign_key',
+					details: `Alter FK (parent_id) — ${difference}`,
+				},
+			]);
+			for (const render of [generateMigrationSQL, generateDownSQL])
+				expect(() => render(diff)).toThrow(
+					'Cannot change foreign key child_fk on child: it uses PERIOD, which dbsp cannot render',
+				);
+		},
+	);
+
 	it('compares an ordinary declaration with the ordinary key and reports the temporal one', () => {
 		const declared = makeModel([
 			parent,

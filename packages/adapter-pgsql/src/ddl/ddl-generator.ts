@@ -30,7 +30,11 @@ import {
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
-import { validateIdentifier, validateSqlExpression } from '../validate.js';
+import {
+	escapeDiagnosticText,
+	validateIdentifier,
+	validateSqlExpression,
+} from '../validate.js';
 import {
 	foreignKeyClausesSQL,
 	foreignKeyLabel,
@@ -150,7 +154,7 @@ export function generateDDL(
 			.filter((fk) => fk.period === true)
 			.map(
 				(fk) =>
-					`${JSON.stringify(foreignKeyLabel(fk))} on table ${JSON.stringify(table.name)}`,
+					`"${escapeDiagnosticText(foreignKeyLabel(fk))}" on table "${escapeDiagnosticText(table.name)}"`,
 			),
 	);
 	if (temporal.length > 0)

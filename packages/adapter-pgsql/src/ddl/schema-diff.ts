@@ -1582,12 +1582,17 @@ function compareForeignKeys(
 				...(facts === undefined ? {} : { liveFacts: facts }),
 			});
 			const difference = foreignKeyDifference(dbFK, fk);
+			// No statement changes a temporal key: any difference is one that both renderers refuse.
+			const temporal = dbFK.period === true;
 			const alterNeeded =
-				difference.replaces || difference.timing || difference.stopsEnforcing;
+				difference.replaces ||
+				difference.timing ||
+				difference.stopsEnforcing ||
+				(temporal && (difference.startsEnforcing || difference.validates));
 			const changeMeta =
 				live === undefined ? { fk: addressed } : { fk: addressed, live };
 			// A blocking state is a diagnostic change that renders no SQL and replaces any DDL for the pair.
-			if (difference.startsEnforcing) {
+			if (difference.startsEnforcing && !temporal) {
 				const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
 				const declaredName =
 					fk.name ??
@@ -1621,7 +1626,7 @@ function compareForeignKeys(
 				});
 			}
 			// A replacement already adds the key validated.
-			if (difference.validates && !difference.replaces) {
+			if (difference.validates && !difference.replaces && !temporal) {
 				changes.push({
 					kind: 'validate_constraint',
 					table: schema.name,

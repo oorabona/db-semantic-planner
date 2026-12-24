@@ -954,6 +954,23 @@ describe('foreign key attributes of a hand-built model', () => {
 			"'onDeleteColumns' needs onDelete: 'SET NULL' or onDelete: 'SET DEFAULT'.",
 		],
 		[
+			'a list without an action',
+			{ onDeleteColumns: ['parentId'] },
+			"'onDeleteColumns' needs onDelete: 'SET NULL' or onDelete: 'SET DEFAULT'.",
+		],
+		[
+			'a list with a missing item',
+			{ onDelete: 'SET NULL', onDeleteColumns: new Array(1) },
+			"Foreign key 'onDeleteColumns' must be a list of column names.",
+		],
+		...(['deferred', 'notEnforced', 'notValid'] as const).map(
+			(flag): [string, object, string] => [
+				`${flag} that is not a boolean`,
+				{ [flag]: 'yes' },
+				`Foreign key '${flag}' must be a boolean.`,
+			],
+		),
+		[
 			'notEnforced with notValid',
 			{ notEnforced: true, notValid: true },
 			"'notEnforced' and 'notValid' cannot both be true; keep 'notEnforced' alone, because PostgreSQL never validates such a key.",

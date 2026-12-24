@@ -66,6 +66,7 @@ import {
 	logicalIdentityCarrierTableStatus,
 	qualifiedLogicalIdentitySideTable,
 } from './transition/logical-identity-carrier-shape.js';
+import { escapeDiagnosticText } from './validate.js';
 
 // ============================================================================
 // Types
@@ -1780,7 +1781,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		);
 		if (entry.period)
 			ctx.warnings.push(
-				`Foreign key ${JSON.stringify(fk.name)} on table ${JSON.stringify(tableName)} is temporal (PERIOD), which a schema cannot declare and generateDDL does not recreate`,
+				`Foreign key "${escapeDiagnosticText(fk.name)}" on table "${escapeDiagnosticText(tableName)}" is temporal (PERIOD), which a schema cannot declare and generateDDL does not recreate`,
 			);
 	}
 
