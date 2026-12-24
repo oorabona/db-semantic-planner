@@ -42,6 +42,17 @@ export function supportsCursorReads(adapter: object): boolean {
 	return Reflect.get(adapter, cursorReadCapability) === true;
 }
 
+const countReadCapability = Symbol('countReadCapability');
+
+/** Declares that the adapter compiles a `countWrap` intent as a count of its rows. */
+export function enableCountReads(adapter: object): void {
+	Object.defineProperty(adapter, countReadCapability, { value: true });
+}
+
+export function supportsCountReads(adapter: object): boolean {
+	return Reflect.get(adapter, countReadCapability) === true;
+}
+
 export function requestCursorRead(
 	options: CompileOptions,
 	read: CursorRead,

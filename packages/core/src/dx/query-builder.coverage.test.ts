@@ -16,6 +16,7 @@ import {
 	compiledQueryFromProjection,
 	projectionlessCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
+import { enableCountReads } from '@dbsp/types/internal';
 import { describe, expect, it, vi } from 'vitest';
 import type { Adapter, Dump } from '../adapter.js';
 import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
@@ -137,6 +138,7 @@ function createSpyAdapter(executeResult: unknown[] = [], cacheFixture = false) {
 			execute: executeSpy,
 		};
 	}
+	enableCountReads(adapter);
 	return adapter;
 }
 

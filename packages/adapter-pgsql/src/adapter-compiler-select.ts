@@ -1083,6 +1083,7 @@ function buildSimplifiedPlanReport(
 		decisions: allDecisions,
 		...(schemaName ? { schema: schemaName } : {}),
 		...(plan.intent?.existsWrap ? { existsWrap: true } : {}),
+		...(plan.intent?.countWrap ? { countWrap: true } : {}),
 		...(plan.intent?.lock ? { lock: plan.intent.lock } : {}),
 		...batchValuesFromFields,
 	};

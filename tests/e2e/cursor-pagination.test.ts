@@ -1,4 +1,4 @@
-import { createPgAdapter, PgAdapter } from '@dbsp/adapter-pgsql';
+import { createPgAdapter, nextval, PgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	batchValues,
 	cast,
@@ -1765,4 +1765,371 @@ it('allows the SQL of the hook itself before refusing the paginated statement', 
 			parameters: [1],
 		},
 	]);
+});
+
+describe('paginate() totals count the rows the read returns', () => {
+	const staffTables = {
+		units: { id, name: 'text' },
+		staff: {
+			id,
+			name: 'text',
+			office: 'integer',
+			unitId: ref('units', { as: 'unit', nullable: true }),
+			gone: 'boolean',
+		},
+	} as const;
+	const STAFF = `FROM ${SCHEMA}.staff`;
+
+	beforeAll(async () => {
+		await execInSchema(
+			SCHEMA,
+			`
+			CREATE TABLE units (id integer PRIMARY KEY, name text NOT NULL);
+			INSERT INTO units VALUES (1, 'Sales'), (2, 'Support'), (3, 'Legal');
+			CREATE TABLE staff (
+				id integer PRIMARY KEY, name text NOT NULL, office integer NOT NULL,
+				unit_id integer REFERENCES units(id), gone boolean NOT NULL
+			);
+			INSERT INTO staff VALUES
+				(1, 'Ada', 1, 1, false), (2, 'Bob', 1, 1, false), (3, 'Cid', 2, 2, false),
+				(4, 'Dan', 2, NULL, false), (5, 'Eve', 1, 1, true);
+			CREATE SEQUENCE staff_seq;
+		`,
+		);
+	});
+
+	async function staffOrm(
+		options: {
+			hooks?: ReturnType<typeof createHookManager>;
+			hideGone?: boolean;
+			compileCache?: boolean;
+		} = {},
+	) {
+		return createOrm({
+			schema: schema(
+				staffTables,
+				undefined,
+				options.hideGone
+					? { defaultFilters: { staff: eq('gone', false) } }
+					: undefined,
+			),
+			adapter: createPgAdapter(await getTestPool(), { dbCasing: 'snake_case' }),
+			...(options.hooks && { hooks: options.hooks }),
+			...(options.compileCache && { compileCache: true }),
+		}).withSchema(SCHEMA);
+	}
+	const officeOne = () =>
+		createHookManager().beforeQuery((ctx) => ({
+			...ctx,
+			intent: { ...ctx.intent, where: eq('office', 1) },
+		}));
+	it('counts the rows of a distinct read', async () => {
+		const db = await staffOrm();
+		const read = db
+			.select('staff')
+			.columns(['office'])
+			.distinct()
+			.orderBy('office');
+		expect(await read.paginate({ page: 1, perPage: 1 })).toEqual({
+			data: [{ office: 1 }],
+			pagination: {
+				page: 1,
+				perPage: 1,
+				total: 2,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('counts the distinct rows of several columns, NULL included', async () => {
+		const db = await staffOrm();
+		const read = db
+			.select('staff')
+			.columns(['office', 'unitId'])
+			.distinct()
+			.orderBy('office')
+			.orderBy('unitId');
+		expect(await read.paginate({ page: 1, perPage: 2 })).toEqual({
+			data: [
+				{ office: 1, unitId: 1 },
+				{ office: 2, unitId: 2 },
+			],
+			pagination: {
+				page: 1,
+				perPage: 2,
+				total: 3,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('counts the rows of a distinctOn read', async () => {
+		const db = await staffOrm();
+		const page = await db
+			.select('staff')
+			.columns(['id', 'office'])
+			.distinctOn('office')
+			.orderBy('office')
+			.orderBy('id')
+			.paginate({ page: 1, perPage: 1 });
+		expect(page).toEqual({
+			data: [{ id: 1, office: 1 }],
+			pagination: {
+				page: 1,
+				perPage: 1,
+				total: 2,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('counts the groups of a column other than the primary key, NULL group included', async () => {
+		const db = await staffOrm();
+		const read = db
+			.select('staff')
+			.columns(['unitId'])
+			.groupBy(['unitId'])
+			.orderBy('unitId');
+		expect(await read.paginate({ page: 2, perPage: 2 })).toEqual({
+			data: [{ unitId: null }],
+			pagination: {
+				page: 2,
+				perPage: 2,
+				total: 3,
+				totalPages: 2,
+				hasNextPage: false,
+				hasPrevPage: true,
+			},
+		});
+	});
+
+	it('counts the one row of an aggregate read', async () => {
+		const db = await staffOrm();
+		const page = await db
+			.select('staff')
+			.columns([fn('count', star()).as('n')])
+			.paginate({ page: 1, perPage: 1 });
+		expect(page.pagination).toEqual({
+			page: 1,
+			perPage: 1,
+			total: 1,
+			totalPages: 1,
+			hasNextPage: false,
+			hasPrevPage: false,
+		});
+		expect(page.data).toHaveLength(1);
+	});
+
+	it('counts only the rows an inner include keeps', async () => {
+		const db = await staffOrm();
+		const page = await db
+			.select('staff')
+			.columns(['id'])
+			.include('unit', { join: 'inner' })
+			.orderBy('id')
+			.paginate({ page: 1, perPage: 2 });
+		expect(page.pagination).toEqual({
+			page: 1,
+			perPage: 2,
+			total: 4,
+			totalPages: 2,
+			hasNextPage: true,
+			hasPrevPage: false,
+		});
+		expect(page.data.map((row) => row.id)).toEqual([1, 2]);
+	});
+
+	it('counts the rows left by a beforeQuery hook and a join', async () => {
+		const db = await staffOrm({ hooks: officeOne() });
+		const read = db
+			.select('staff')
+			.columns(['id'])
+			.join('staff', { as: 'peer', on: eq('id', exprRef('peer.id')) })
+			.orderBy('id');
+		expect(await read.paginate({ page: 1, perPage: 2 })).toEqual({
+			data: [{ id: 1 }, { id: 2 }],
+			pagination: {
+				page: 1,
+				perPage: 2,
+				total: 3,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('counts the groups left by a beforeQuery hook', async () => {
+		const db = await staffOrm({ hooks: officeOne() });
+		const read = db.select('staff').columns(['office']).groupBy(['office']);
+		expect(await read.paginate({ page: 1, perPage: 1 })).toEqual({
+			data: [{ office: 1 }],
+			pagination: {
+				page: 1,
+				perPage: 1,
+				total: 1,
+				totalPages: 1,
+				hasNextPage: false,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('counts the rows a default filter and an inner include keep', async () => {
+		const db = await staffOrm({ hideGone: true });
+		const page = await db
+			.select('staff')
+			.columns(['id'])
+			.include('unit', { join: 'inner' })
+			.orderBy('id')
+			.paginate({ page: 2, perPage: 2 });
+		expect(page.pagination).toEqual({
+			page: 2,
+			perPage: 2,
+			total: 3,
+			totalPages: 2,
+			hasNextPage: false,
+			hasPrevPage: true,
+		});
+		expect(page.data.map((row) => row.id)).toEqual([3]);
+	});
+
+	it('locks the page rows and counts without a lock', async () => {
+		const db = await staffOrm();
+		await db.transaction(async (tx) => {
+			submitted.length = 0;
+			const page = await tx
+				.select('staff')
+				.columns(['id'])
+				.orderBy('id')
+				.forUpdate()
+				.paginate({ page: 1, perPage: 2 });
+			expect(page).toEqual({
+				data: [{ id: 1 }, { id: 2 }],
+				pagination: {
+					page: 1,
+					perPage: 2,
+					total: 5,
+					totalPages: 3,
+					hasNextPage: true,
+					hasPrevPage: false,
+				},
+			});
+			expect(submitted.map((entry) => entry.sql)).toEqual([
+				`SELECT staff.id ${STAFF} ORDER BY staff.id ASC LIMIT 2 OFFSET 0 FOR UPDATE`,
+				`SELECT count(*) AS _count FROM (SELECT staff.id ${STAFF}) AS _count_subq`,
+			]);
+		});
+	});
+
+	it('keeps an ordering expression in the count, and leaves out the column keys', async () => {
+		const db = await staffOrm();
+		const byMax = await db
+			.select('staff')
+			.columns([literal(1).as('x')])
+			.orderBy(fn('max', exprRef('id')))
+			.paginate({ page: 1, perPage: 2 });
+		expect(byMax).toEqual({
+			data: [{ x: 1 }],
+			pagination: {
+				page: 1,
+				perPage: 2,
+				total: 1,
+				totalPages: 1,
+				hasNextPage: false,
+				hasPrevPage: false,
+			},
+		});
+		expect(submitted[1]?.sql).toBe(
+			`SELECT count(*) AS _count FROM (SELECT 1 AS x ${STAFF} ORDER BY max(id) ASC) AS _count_subq`,
+		);
+		submitted.length = 0;
+		await db
+			.select('staff')
+			.orderBy('office')
+			.orderBy('id')
+			.paginate({ page: 1, perPage: 2 });
+		expect(submitted[1]?.sql).toBe(
+			`SELECT count(*) AS _count FROM (SELECT staff.* ${STAFF}) AS _count_subq`,
+		);
+	});
+
+	it('evaluates a nextval column for every counted row', async () => {
+		const db = await staffOrm();
+		await db
+			.select('staff')
+			.columns(['id', nextval(`${SCHEMA}.staff_seq`).as('n')])
+			.orderBy('id')
+			.paginate({ page: 1, perPage: 2 });
+		const pool = await getTestPool();
+		const { rows } = await pool.query(
+			`SELECT last_value FROM ${SCHEMA}.staff_seq`,
+		);
+		expect(rows).toEqual([{ last_value: '7' }]);
+	});
+
+	it('runs one statement with withCount: false', async () => {
+		const db = await staffOrm();
+		await db
+			.select('staff')
+			.orderBy('id')
+			.paginate({ page: 1, perPage: 2, withCount: false });
+		expect(submitted.map((entry) => entry.sql)).toEqual([
+			`SELECT staff.* ${STAFF} ORDER BY staff.id ASC LIMIT 2 OFFSET 0`,
+		]);
+	});
+
+	it('replaces the read limit and offset with the page and counts without them', async () => {
+		const db = await staffOrm();
+		const page = await db
+			.select('staff')
+			.columns(['id'])
+			.orderBy('id')
+			.limit(2)
+			.offset(1)
+			.paginate({ page: 1, perPage: 10 });
+		expect(page).toEqual({
+			data: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }],
+			pagination: {
+				page: 1,
+				perPage: 10,
+				total: 5,
+				totalPages: 1,
+				hasNextPage: false,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it.each([
+		['the read first', true],
+		['the page first', false],
+	])(
+		'gives the same rows and total with the compile cache, %s',
+		async (_label, readFirst) => {
+			const db = await staffOrm({ compileCache: true });
+			const read = () =>
+				db.select('staff').columns(['office']).distinct().orderBy('office');
+			if (readFirst)
+				expect(await read().all()).toEqual([{ office: 1 }, { office: 2 }]);
+			expect(await read().paginate({ page: 1, perPage: 1 })).toEqual({
+				data: [{ office: 1 }],
+				pagination: {
+					page: 1,
+					perPage: 1,
+					total: 2,
+					totalPages: 2,
+					hasNextPage: true,
+					hasPrevPage: false,
+				},
+			});
+			expect(await read().all()).toEqual([{ office: 1 }, { office: 2 }]);
+		},
+	);
 });

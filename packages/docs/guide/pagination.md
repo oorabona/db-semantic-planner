@@ -115,6 +115,18 @@ while (true) {
 | `pagination.hasNextPage` | `boolean` | |
 | `pagination.hasPrevPage` | `boolean` | |
 
+### What the total counts
+
+`pagination.total` is the number of rows the same read returns without its page. The count statement is the page's read, after the `beforeQuery` hooks and the default filters, wrapped as `SELECT count(*) FROM (<the read>)`, so a `distinct()`, a `groupBy()`, an aggregate column, a join and an inner include count the rows they return.
+
+- The page replaces the query's own `limit()` and `offset()`, and the total ignores them.
+- The count leaves out the row lock and the ordering keys that are columns; an ordering key that is an expression stays, since it can make the read one group. With `skipLocked()`, the page skips the rows other transactions lock, and the total still counts them.
+- A function in the selected columns runs once for every counted row. A `nextval()` column advances its sequence for the page rows and again for every counted row; pass `withCount: false` for such a read.
+- The page and the total are two statements. Under `read committed`, a write that commits between them can make the total disagree with the page; run both in one snapshot with `orm.transaction((tx) => read(tx).paginate(...), { isolationLevel: 'repeatable read' })`.
+- An `afterQuery` hook receives the count read's rows, `[{ _count }]`, and may replace them; the `_count` it returns is the total.
+- A total above `Number.MAX_SAFE_INTEGER` throws a `RangeError`.
+- The count runs only on an adapter that declares it counts reads; on another adapter, `paginate()` refuses before the page read and `withCount: false` still works.
+
 ::: tip Skip the COUNT for better performance
 The `COUNT(*)` can dominate query time on large tables. If your UI only needs hasNextPage/hasPrevPage (e.g. "load more" buttons rather than a numbered page navigator), pass `withCount: false`:
 

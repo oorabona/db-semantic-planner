@@ -11,11 +11,11 @@
 import {
 	type CursorCell,
 	type CursorReadSlot,
+	supportsCountReads,
 	supportsCursorReads,
 	takeCursorCells,
 } from '@dbsp/types/internal';
 import { isParamIntent, type QueryIntent } from '../intent-ast.js';
-import type { ModelIR } from '../model-ir.js';
 import { InvalidOperationError } from './errors.js';
 import type { QueryBuilderImpl } from './query-builder.js';
 import type {
@@ -265,6 +265,50 @@ function privateCursorPage<TResult>(
 // ---------------------------------------------------------------------------
 
 /**
+ * The intent `paginate()` counts, after the hooks and the default filters: the
+ * read wrapped in `count(*)`, without its row lock (the page locks its own
+ * rows) and without the ordering keys that are columns. A key that is an
+ * expression stays: it may be an aggregate, which makes the query one group.
+ */
+export function countIntent(intent: QueryIntent): QueryIntent {
+	const { lock: _lock, orderBy, ...rest } = intent;
+	const kept = orderBy?.filter((key) => key.expression !== undefined);
+	return {
+		...rest,
+		...(kept?.length ? { orderBy: kept } : {}),
+		countWrap: true,
+	};
+}
+
+/** The `_count` of the one row a count read returns, as a safe integer. */
+function readCount(rows: unknown): number {
+	const row = Array.isArray(rows) ? (rows[0] as unknown) : undefined;
+	const value =
+		row !== null && typeof row === 'object'
+			? (row as Record<string, unknown>)._count
+			: undefined;
+	const count =
+		typeof value === 'bigint' ||
+		(typeof value === 'string' && /^\d+$/.test(value))
+			? BigInt(value)
+			: typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+				? BigInt(value)
+				: undefined;
+	if (count === undefined || count < 0n) {
+		throw new InvalidOperationError(
+			'paginate',
+			'The count read did not return one row with a whole _count',
+		);
+	}
+	if (count > BigInt(Number.MAX_SAFE_INTEGER)) {
+		throw new RangeError(
+			`paginate() total ${count} is above Number.MAX_SAFE_INTEGER`,
+		);
+	}
+	return Number(count);
+}
+
+/**
  * Execute offset-based pagination for a QueryBuilderImpl.
  *
  * @internal
@@ -290,6 +334,14 @@ export async function paginate<TResult>(
 		);
 	}
 
+	const adapter = builder.getConfiguredAdapter();
+	if (withCount && !supportsCountReads(adapter)) {
+		throw new InvalidOperationError(
+			'paginate',
+			'This adapter does not count the rows of a read. Use paginate({ withCount: false })',
+		);
+	}
+
 	const offset = (page - 1) * perPage;
 
 	const paginatedBuilder = builder.clone();
@@ -302,60 +354,10 @@ export async function paginate<TResult>(
 	let totalPages: number | undefined;
 
 	if (withCount) {
-		// FIND-018 (M-1 fix): when groupBy or explicit joins are present, compile
-		// the base query as a subquery and wrap it with SELECT COUNT(*) FROM (...)
-		// to always get a single scalar regardless of query shape.
-		// For simple queries (no groupBy, no joins), the direct COUNT(*) path
-		// is retained for efficiency.
-		const adapter = builder.getConfiguredAdapter();
-		const compileOptions: { schemaName?: string; model: ModelIR } = {
-			model: builder.ctx.model,
-		};
-		if (builder.ctx.schemaName !== undefined) {
-			compileOptions.schemaName = builder.ctx.schemaName;
-		}
-
-		const hasGroupBy = builder.groupByFields.length > 0;
-		const hasJoins = builder.joinIntents.length > 0;
-
-		if (hasGroupBy || hasJoins) {
-			const baseBuilder = builder.clone();
-			baseBuilder.limitValue = undefined;
-			baseBuilder.offsetValue = undefined;
-			baseBuilder.orderByIntents.splice(0);
-			baseBuilder.includes.splice(0);
-			baseBuilder.recursiveIncludes.splice(0);
-			baseBuilder.aggregates.splice(0);
-			baseBuilder.selectIntent = undefined;
-
-			const basePlan = baseBuilder.plan();
-			const baseCompiled = adapter.compile(basePlan, compileOptions);
-
-			// As text, the total does not depend on the driver's bigint parser.
-			const wrapSql = `SELECT CAST(COUNT(*) AS text) AS "_count" FROM (${baseCompiled.sql}) _count_subq`;
-			const wrapResult = await adapter.executeRaw<{ _count: string }>(
-				wrapSql,
-				baseCompiled.parameters,
-			);
-			total = Number(wrapResult[0]?._count ?? 0);
-		} else {
-			const countBuilder = builder.clone() as unknown as QueryBuilderImpl<{
-				_count: number;
-			}>;
-			countBuilder.limitValue = undefined;
-			countBuilder.offsetValue = undefined;
-			countBuilder.orderByIntents.splice(0);
-			countBuilder.aggregates.splice(0, countBuilder.aggregates.length, {
-				function: 'count',
-				as: '_count',
-			});
-			countBuilder.includes.splice(0);
-			countBuilder.recursiveIncludes.splice(0);
-			countBuilder.selectIntent = undefined;
-
-			const countResult = await countBuilder.all();
-			total = Number(countResult[0]?._count ?? 0);
-		}
+		const countBuilder = builder.clone();
+		countBuilder.limitValue = undefined;
+		countBuilder.offsetValue = undefined;
+		total = readCount(await countBuilder.countRead(adapter));
 		totalPages = Math.ceil(total / perPage);
 	}
 

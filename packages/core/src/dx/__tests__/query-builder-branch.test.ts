@@ -13,6 +13,7 @@
  * - paginate: withCount=false branch, hasNextPage optimistic
  */
 
+import { enableCountReads } from '@dbsp/types/internal';
 import { describe, expect, it, vi } from 'vitest';
 import type { Adapter, Dump } from '../../adapter.js';
 import { batchValues } from '../batch-values.js';
@@ -72,6 +73,7 @@ function createSpyAdapter(executeResult: unknown[] = []) {
 		createDump: createDumpSpy,
 		withSchema: (_s: string) => adapter,
 	} as unknown as Adapter;
+	enableCountReads(adapter);
 	return { adapter, executeSpy, compileSpy };
 }
 
@@ -514,6 +516,7 @@ describe('QueryBuilderImpl.paginate branches', () => {
 				return Promise.resolve([{ _count: 0 }]);
 			}),
 		} as unknown as Adapter;
+		enableCountReads(countAdapter);
 		const o = createOrm({ adapter: countAdapter, schema: testSchema });
 		const result = await o.select('users').paginate();
 		expect(result.pagination.page).toBe(1);
@@ -543,6 +546,7 @@ describe('QueryBuilderImpl.paginate branches', () => {
 			),
 			withSchema: (_s: string) => countAdapter,
 		} as unknown as Adapter;
+		enableCountReads(countAdapter);
 		const o = createOrm({ adapter: countAdapter, schema: testSchema });
 		const result = await o.select('users').paginate({ page: 1, perPage: 10 });
 		expect(result.pagination.total).toBe(50);
