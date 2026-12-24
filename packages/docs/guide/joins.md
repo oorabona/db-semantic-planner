@@ -534,19 +534,22 @@ queries know the name `users`, each form has its own order:
   one. When none does, it reads the nearest query that includes a relation `users`, then the nearest one that reads the
   table under another alias, such as a relation predicate that joins `users` as `reviewer`.
 - `outerRef('users.score')` reads the nearest query that knows the name in any of these ways.
-- `op('@@@', exprRef('users.*'), …)`, a whole row, does the same, except that an outer query whose `FROM` has the name
-  comes before a nearer include.
+- `op('@@@', exprRef('users.*'), …)`, a whole row, reads the nearest query too, with two differences. When a nearer query
+  includes a relation `users` that reads a table of another name, an outer query whose `FROM` has the name `users` comes
+  first. A CTE joined under an alias is named by that alias only: write `s.*` for `.join('sample', { as: 's', … })`.
 
 dbsp renames a table that a nested query reads again: in `FROM users AS users_1`, that query does not emit the name `users`.
-Give the ranges distinct aliases, or write the path of an include, and the three forms read the same row.
+Give the ranges distinct aliases and write the alias, or write the path of an include that one query joins, and the three
+forms read the same row.
 
 Inside one query, the name reads the `mentor` that the root includes, whatever the order of the includes. When the root
 includes none and several branches join one, the name is refused and the message lists the paths: write
 `outerRef('manager.mentor.points')`. When a single branch joins one and a table called `mentor` is joined too, write the
 alias of the join or the path of the include. The bare name of a table that is joined twice under other aliases is refused.
 
-`relationColumn('mentor', 'points', 'points')` names a join by its alias or by the relation that it follows
-(`.join('mentor', { as: 'm' })`), then an include by its relation. A table called `mentor` that is joined with `on` under
+`relationColumn('mentor', 'points', 'points')` names a join by its alias, an include by its relation, or a join by the
+relation that it follows (`.join('mentor', { as: 'm' })`). When a join and an include follow the same relation, it reads the
+include: write `relationColumn('m', 'points', 'points')` for the join. A table called `mentor` that is joined with `on` under
 another alias does not count. The path of an include is `relationColumn('manager.mentor', 'points', 'points')`, whose value
 is in the `manager.mentor` object of the row.
 

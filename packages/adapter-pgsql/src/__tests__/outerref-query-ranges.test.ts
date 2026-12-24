@@ -3337,19 +3337,19 @@ describe('a relation path names the range its joins emit', () => {
 
 	it.each([
 		[
-			'a column',
+			'a column reads the alias of the join',
 			gt(subquery('tags').select(exprRef('lead.points')).asExpr('v') as any, 0),
 			'(SELECT lead.points FROM tags) > $1',
 			[0],
 		],
 		[
-			'a whole row',
+			'a whole row reads the alias of the join',
 			gt(subquery('tags').select(matches('lead.*')).asExpr('v') as any, 0),
 			"(SELECT lead.* @@@ 'x' FROM tags) > $1",
 			[0],
 		],
 		[
-			'outerRef(), which reads the nearest query',
+			'outerRef() reads the include',
 			existsSubquery(
 				crewSites.select('tags').where(eq('points', outerRef('lead.points'))),
 			),
@@ -3357,7 +3357,7 @@ describe('a relation path names the range its joins emit', () => {
 			[],
 		],
 	] as const)(
-		'keeps the alias of an outer join before a nearer include of that name: %s',
+		'an outer join and a nearer include have the name: %s',
 		(_form, body, BODY, params) => {
 			expect(
 				crewSites
@@ -3375,6 +3375,98 @@ describe('a relation path names the range its joins emit', () => {
 			});
 		},
 	);
+
+	const scalarOf = (expression: any) =>
+		gt(subquery('tags').select(expression).asExpr('v') as any, 0);
+	const tagsWhere = (name: string) =>
+		crewSites.select('tags').where(eq('points', outerRef(name)));
+	it.each([
+		[
+			'a whole row, when the include reads the table of that name',
+			scalarOf(op('@@@', exprRef('site.*'), literal('x'))),
+			"(SELECT site_1.* @@@ 'x' FROM tags) > $1",
+			[0],
+		],
+		[
+			'a whole row without .*, when the include reads the table of that name',
+			scalarOf(op('@@@', exprRef('site'), literal('x'))),
+			"(SELECT site_1.* @@@ 'x' FROM tags) > $1",
+			[0],
+		],
+		[
+			'a whole row by its path',
+			scalarOf(op('@@@', exprRef('site.lead.*'), literal('x'))),
+			"(SELECT lead.* @@@ 'x' FROM tags) > $1",
+			[0],
+		],
+		[
+			'a column by its path',
+			scalarOf(exprRef('site.lead.points')),
+			'(SELECT lead.points FROM tags) > $1',
+			[0],
+		],
+		[
+			'outerRef() by its path',
+			existsSubquery(tagsWhere('site.lead.points')),
+			'EXISTS (SELECT 1 FROM tags AS tags_sq WHERE tags_sq.points = lead.points)',
+			[],
+		],
+	] as const)(
+		'reads the include of a predicate under an outer range called like its first relation: %s',
+		(_form, body, BODY, params) => {
+			for (const [join, JOIN] of [
+				[{ as: 'site' }, 'accounts AS site'],
+				[undefined, 'site AS site'],
+			] as const)
+				expect(
+					crewSites
+						.select('employees')
+						.join(join ? 'accounts' : 'site', {
+							...join,
+							on: eq('employees.id', exprRef('site.id')),
+						} as any)
+						.columns(['id'])
+						.where(withLead(body))
+						.dump(),
+				).toMatchObject({
+					sql: `SELECT employees.id FROM employees JOIN ${JOIN} ON employees.id = site.id WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_1 JOIN site AS site_1 ON employees_exists_1.site_id = site_1.id JOIN employees AS lead ON site_1.lead_id = lead.id WHERE employees.id = employees_exists_1.manager_id AND ${BODY})`,
+					params,
+				});
+		},
+	);
+
+	it('checks an array argument of coalesce() by the columns it reads, not by a text that spells one', () => {
+		const items = createOrm({
+			schema: schema({
+				items: {
+					id,
+					title: 'text',
+					labels: { type: 'text', dbType: 'text[]' },
+				},
+			}),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const read = (output: string) =>
+			items
+				.withCte('e')
+				.as(
+					items
+						.select('items')
+						.columns(['title', exprRef('labels').as(output)]),
+				)
+				.query((db: any) =>
+					db
+						.select('e')
+						.columns([])
+						.coalesce(['title', param(['blue', null]), 'A . B'], 'v'),
+				)
+				.dump();
+		for (const output of ['A . B', 'A . C'])
+			expect(read(output)).toMatchObject({
+				sql: `WITH e AS (SELECT items.title, labels AS "${output}" FROM items) SELECT COALESCE(e.title, $1, $2) AS v FROM e`,
+				params: [['blue', null], 'A . B'],
+			});
+	});
 
 	it('reads the dotted output of a CTE in a body before the path of an outer include', () => {
 		expect(
