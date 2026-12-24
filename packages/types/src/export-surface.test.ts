@@ -47,6 +47,7 @@ const rootNames = [
 	// An extension with its installation schema (#1681).
 	'ExtensionIR',
 	'ColumnReadFamily',
+	'ExactNumber',
 	'ResolvedCast',
 	'ResolvedColumnOperand',
 	// A HAVING alias's aggregate as a condition's left operand (#1005).
@@ -153,6 +154,7 @@ const internalNames = [
 	'CursorRead',
 	'CursorReadSlot',
 	'NqlBindingProducer',
+	'TableCatalogIR',
 	...cursorReadExports,
 	'convertDeclaredNumericReadValue',
 	...namingRuntime,

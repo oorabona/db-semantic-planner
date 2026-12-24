@@ -223,7 +223,7 @@ describe('createPgPhysicalModel', () => {
 			},
 		]);
 		expect(generateMigrationSQL(diff)).toEqual([
-			'DROP EXTENSION IF EXISTS "hstore" CASCADE;',
+			'DROP EXTENSION "hstore";',
 			'CREATE EXTENSION IF NOT EXISTS "plpgsql_check" WITH SCHEMA "public";',
 		]);
 		expect(
@@ -234,7 +234,7 @@ describe('createPgPhysicalModel', () => {
 					{ ignoreUnmanagedExtensions: false },
 				),
 			),
-		).toEqual(['DROP EXTENSION IF EXISTS "plpgsql_check" CASCADE;']);
+		).toEqual(['DROP EXTENSION "plpgsql_check";']);
 	});
 
 	it('ignores declared plpgsql while adding other managed extensions', () => {
