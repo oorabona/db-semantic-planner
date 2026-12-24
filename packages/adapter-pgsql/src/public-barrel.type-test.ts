@@ -104,6 +104,10 @@ function readWithoutTarget(
 	void readPgObservationContextFromClient(client);
 	// @ts-expect-error a context read needs its target schema
 	void readPgObservationContextFromLessor(lessor);
+	// @ts-expect-error an optional setting is not a target schema
+	void readPgObservationContextFromClient(client, undefined);
+	// @ts-expect-error an optional setting is not a target schema
+	void readPgObservationContextFromLessor(lessor, undefined);
 	void readPgObservationContextFromClient(client, 'tenant');
 	void readPgObservationContextFromLessor(lessor, 'tenant');
 }

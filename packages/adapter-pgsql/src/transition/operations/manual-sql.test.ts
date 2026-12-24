@@ -529,16 +529,28 @@ describe('ManualSql operation runtime', () => {
 	);
 
 	it('reads the context of the target schema, not of the search path', async () => {
-		const query = vi.fn(async (sql: string, _params?: readonly unknown[]) => ({
-			rows: sql === 'SHOW client_encoding' ? [{ client_encoding: 'UTF8' }] : [],
-		}));
-		await expect(
-			createManualSqlOperationRuntime().observeContext?.(
-				{ opaqueClient: createTestTransitionSession({ query }) } as never,
-				operation(),
-				{ ...context, targetSchema: 'tenant', searchPath: ['reporting'] },
-			),
-		).rejects.toThrow('PostgreSQL target namespace could not be read');
+		const answers: readonly (readonly [string, Record<string, unknown>])[] = [
+			['pg_control_system', { system_identifier: 'system-1' }],
+			['SELECT d.oid::text', { database_oid: '5' }],
+			['SELECT n.nspname', { name: 'tenant', oid: '2200' }],
+			[
+				"SELECT current_setting('search_path')",
+				{ search_path: 'reporting', client_encoding: 'UTF8', timezone: 'UTC' },
+			],
+			['SHOW client_encoding', { client_encoding: 'UTF8' }],
+			['current_schemas(false)', { search_path: ['reporting'] }],
+		];
+		const query = vi.fn(async (sql: string, _params?: readonly unknown[]) => {
+			const answer = answers.find(([part]) => sql.includes(part));
+			return { rows: answer === undefined ? [] : [answer[1]] };
+		});
+		const observed = await createManualSqlOperationRuntime().observeContext?.(
+			{ opaqueClient: createTestTransitionSession({ query }) } as never,
+			operation(),
+			{ ...context, targetSchema: 'tenant', searchPath: ['reporting'] },
+		);
+		expect(observed?.targetSchema).toBe('tenant');
+		expect(observed?.searchPath).toEqual(['tenant']);
 		expect(
 			query.mock.calls.find(([sql]) => sql.startsWith('SELECT n.nspname'))?.[1],
 		).toEqual([['tenant']]);

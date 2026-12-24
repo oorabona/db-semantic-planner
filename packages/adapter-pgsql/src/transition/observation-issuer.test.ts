@@ -1,4 +1,5 @@
 import {
+	createExclusiveTransitionTarget,
 	createTransitionLessor,
 	TRANSITION_LESSOR_REJECTION,
 } from '@dbsp/core/internal';
@@ -154,19 +155,25 @@ describe('PostgreSQL transition observation issuer', () => {
 					{ schema: 'tenant', table: 'users', column: 'id' },
 				]),
 			).rejects.toThrow(refusal);
-			await expect(
-				Reflect.apply(readPgObservationContextFromLessor, undefined, [
-					createTransitionLessor(acquire),
-					schema,
-				]),
-			).rejects.toThrow(refusal);
-			await expect(
-				Reflect.apply(readPgObservationContextFromLessor, undefined, [
-					createTransitionLessor(acquire),
-					schema,
-					{ schema: 'tenant', table: 'users', column: 'id' },
-				]),
-			).rejects.toThrow(refusal);
+			const lessor = createTransitionLessor(acquire);
+			for (const target of [
+				lessor,
+				createExclusiveTransitionTarget(lessor, () => true),
+			]) {
+				await expect(
+					Reflect.apply(readPgObservationContextFromLessor, undefined, [
+						target,
+						schema,
+					]),
+				).rejects.toThrow(refusal);
+				await expect(
+					Reflect.apply(readPgObservationContextFromLessor, undefined, [
+						target,
+						schema,
+						{ schema: 'tenant', table: 'users', column: 'id' },
+					]),
+				).rejects.toThrow(refusal);
+			}
 			await expect(
 				createPgObservationIssuer().readContext?.(
 					createTestTransitionSession({ query }),
@@ -1354,21 +1361,30 @@ describe('PostgreSQL transition observation issuer', () => {
 	});
 
 	it.each([
-		{ resolved: [], shown: '""', reported: [] },
+		{ resolved: [], shown: '""', actual: '[]', reported: [] },
 		{
 			resolved: ['reporting', 'public'],
 			shown: 'reporting, public',
+			actual: '["reporting","public"]',
 			reported: ['reporting', 'public'],
 		},
 		{
 			contextSchema: 'context_schema',
 			resolved: ['reporting', 'public'],
 			shown: 'reporting, public',
+			actual: '["reporting","public"]',
+			reported: ['context_schema'],
+		},
+		{
+			contextSchema: 'context_schema',
+			resolved: [],
+			shown: '""',
+			actual: '[]',
 			reported: ['context_schema'],
 		},
 	])(
-		'takes the target from the observed object and scopes names to $reported (context schema $contextSchema, session path $resolved)',
-		async ({ contextSchema, resolved, shown, reported }) => {
+		'returns targetSchema of the observed object, searchPath $reported and actual_search_path $actual (context schema $contextSchema)',
+		async ({ contextSchema, resolved, shown, actual, reported }) => {
 			const answers: readonly (readonly [string, Record<string, unknown>[]])[] =
 				[
 					['pg_control_system', [{ system_identifier: 'system-1' }]],
@@ -1416,9 +1432,7 @@ describe('PostgreSQL transition observation issuer', () => {
 			);
 			expect(observed?.targetSchema).toBe('tenant');
 			expect(observed?.searchPath).toEqual(reported);
-			expect(observed?.sessionConfiguration.actual_search_path).toBe(
-				JSON.stringify(resolved),
-			);
+			expect(observed?.sessionConfiguration.actual_search_path).toBe(actual);
 			expect(
 				query.mock.calls.find(([sql]) =>
 					sql.startsWith('SELECT n.nspname'),

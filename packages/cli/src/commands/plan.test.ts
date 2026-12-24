@@ -167,6 +167,8 @@ function readContextWithoutSchema(
 ) {
 	// @ts-expect-error a context read needs its target schema
 	void deps.readContext(pool);
+	// @ts-expect-error an optional setting is not a target schema
+	void deps.readContext(pool, undefined);
 }
 void readContextWithoutSchema;
 
