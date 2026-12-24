@@ -15,7 +15,9 @@ const mockConnect = vi
 const mockEnd = vi.fn().mockResolvedValue(undefined);
 const mockOn = vi.fn();
 
-vi.mock('pg', () => ({
+// The adapter reads the rest of the module.
+vi.mock('pg', async (importOriginal) => ({
+	...(await importOriginal<typeof import('pg')>()),
 	// biome-ignore lint/complexity/useArrowFunction: regular function required for `new Pool()` constructor
 	Pool: vi.fn(function () {
 		return {
