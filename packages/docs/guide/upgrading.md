@@ -117,7 +117,72 @@ through `*` must be named to carry the option.
 
 **Find it:** every `count`, `sum`, `avg`, `min` and `max`, as a builder method (`.count(`), through `fn(` or in NQL;
 `.asExpr(`; columns read through `*` that the schema does not declare; and the code that compares, adds or
-serializes what they return.
+serializes what they return. The type check does not see a row that you cast yourself: search for `as unknown as`
+near a count.
+
+### The elements of `numeric[]` and `int8[]` are read like their column
+
+The elements of a `numeric[]` and an `int8[]` are read the way dbsp reads a `numeric` and an `int8` column
+([#2020](https://github.com/oorabona/db-semantic-planner/pull/2020)). A `numeric[]` gave numbers, rounded
+without an error; it now gives the exact text of each element. An `int8[]` gave strings; it now gives `bigint`
+values. This holds for a column, an included row, `returning()`, a cursor page, `stream()`, NQL, and a computed
+result such as `array_agg()`.
+
+| Stored | Before | Now |
+|---|---|---|
+| `numeric[]` `{1234567890.12345678901}` | `[1234567890.1234567]` | `['1234567890.12345678901']` |
+| `numeric[]` `{NULL,NaN,-0.50}` | `[null, NaN, -0.5]` | `[null, 'NaN', '-0.50']` |
+| `int8[]` `{9007199254740993,NULL}` | `['9007199254740993', null]` | `[9007199254740993n, null]` |
+
+::: details Complete example, run against PostgreSQL
+
+```typescript
+// doctest: real-db-only — reads real rows
+import { createOrm, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_arrays;
+  CREATE TABLE upgrade_arrays.orders (id int PRIMARY KEY, prices numeric[] NOT NULL, ids int8[] NOT NULL);
+  INSERT INTO upgrade_arrays.orders
+    VALUES (1, '{1234567890.12345678901,NULL,-0.50}', '{9007199254740993,NULL}');
+`);
+try {
+  const orm = createOrm({
+    schema: schema({
+      orders: {
+        id: { type: 'integer', primaryKey: true },
+        prices: { type: 'decimal', dbType: 'numeric[]' },
+        ids: { type: 'bigint', dbType: 'int8[]' },
+      },
+    }),
+    adapter: createPgAdapter(pool),
+  }).withSchema('upgrade_arrays');
+
+  const rows = await orm.select('orders').columns(['prices', 'ids']).all();
+  expect(rows).toEqual([
+    { prices: ['1234567890.12345678901', null, '-0.50'], ids: [9007199254740993n, null] },
+  ]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_arrays CASCADE');
+  await pool.end();
+}
+```
+
+:::
+
+To compute with the elements of a `numeric[]`, convert them: `row.prices.map((price) => (price === null ? null :
+Number(price)))`, or use a decimal library when every digit counts. `JSON.stringify()` refuses a `bigint`, so a row
+holding an `int8[]` throws `TypeError: Do not know how to serialize a BigInt`; send
+`row.ids.map((id) => id?.toString() ?? null)`.
+
+A parser registered on the pool for `numeric[]` or `int8[]` (`pg.types.setTypeParser`) is no longer called for a
+compiled query; `orm.sql()` still uses it.
+
+**Find it:** columns of type `numeric[]` and `int8[]`, `array_agg()` over such values, the code that compares,
+computes with or serializes their elements, and parsers registered for those two types.
 
 ### A condition on a recursive role reads every level
 
@@ -1146,7 +1211,7 @@ For temporal keys: `pg_get_constraintdef(oid) LIKE '%PERIOD%'` with `contype = '
 | Foreign keys ([#1918](https://github.com/oorabona/db-semantic-planner/pull/1918), [#1810](https://github.com/oorabona/db-semantic-planner/pull/1810)) | typed `number \| string`, also when read through a relation of `schema.tables` | typed as the value the referenced column reads, for example `bigint`, `boolean` or `string` for a `time`; a write still accepts a text or a number | `ref(` to a key that is not an integer; reads through `schema.tables.<table>.<relation>` |
 | The column a `ref()` without `references` takes its type from ([#1991](https://github.com/oorabona/db-semantic-planner/pull/1991)) | the primary key of the target table | its `id` column, also when `id` is not the primary key or is itself a `ref()`; to keep another type, `ref('departments', { type: 'uuid' })` | `ref(` to a table whose `id` is not the primary key |
 | Column options chosen at run time ([#1810](https://github.com/oorabona/db-semantic-planner/pull/1810)) | typed with one choice | typed with every choice, `null` included: handle the other type, or give the option a literal type | `nullable`, `js`, `type` or `references` with `cond ? … : …` in a schema |
-| Row types of `.columns()` ([#1843](https://github.com/oorabona/db-semantic-planner/pull/1843)) | every column of the table, all keys present | one key per entry: a column not selected does not compile; with a list of unknown length or an entry chosen at run time, the keys are optional; a column of another table, and the alias of `.coalesce()` when every field is nullable, can be `null`; no type arguments on `.columns()` and `.coalesce()` | `Property … does not exist` on a row after `.columns(`, `columns(` with a variable, `.columns<`, `.coalesce<` |
+| Row types of `.columns()` ([#1843](https://github.com/oorabona/db-semantic-planner/pull/1843)) | every column of the table, all keys present | one key per entry: a column not selected does not compile; with a list of unknown length or an entry chosen at run time, the keys are optional; a column of another table, and the alias of `.coalesce()` when every field is nullable, can be `null`; no type arguments on `.columns()` and `.coalesce()`; `let q = orm.select(…); q = q.columns([…])` no longer compiles, because the row is another one: put the result in a new variable | `Property … does not exist` on a row after `.columns(`, a reassigned `q = q.columns(`, `columns(` with a variable, `.columns<`, `.coalesce<` |
 | Foreign key attributes that PostgreSQL has no key for ([#1917](https://github.com/oorabona/db-semantic-planner/pull/1917)) | accepted | `schema()` and `createPgPhysicalModel()` refuse them, for example `deferred: true` with `deferrable: false`, or `onDeleteColumns` without `onDelete: 'SET NULL'` or `'SET DEFAULT'`; the message says what to write | `deferred:`, `onDeleteColumns:` in `ref(` |
 | `paginate()` with an adapter that does not count reads ([#1956](https://github.com/oorabona/db-semantic-planner/pull/1956)) | counted with raw SQL | throws `InvalidOperationError` before the page read; use the adapter released with it, or `paginate({ withCount: false })` | an adapter you implement |
 | An `afterQuery` hook that replaces the rows of the `paginate()` count ([#1956](https://github.com/oorabona/db-semantic-planner/pull/1956)) | no check | they must be one row with a whole non-negative `_count`, else `paginate()` throws | `afterQuery` hooks that replace rows |
@@ -1171,7 +1236,7 @@ For temporal keys: `pg_get_constraintdef(oid) LIKE '%PERIOD%'` with `contype = '
 | Relation names read from the database ([#1755](https://github.com/oorabona/db-semantic-planner/pull/1755)) | `posts` on `users`, for one of `posts.author_id` and `posts.editor_id` | `author_posts` and `editor_posts`; `owner` on `assets` (`owner_id` to `teams` and to `vendors`) becomes `owner_teams` and `owner_vendors`; `tenant` on `orders` (`(tenant_id, buyer_id)` and `(tenant_id, seller_id)` to `members`) becomes `tenant_buyer_members` and `tenant_seller_members`; a former name is refused and the message lists the relations | introspected models with two foreign keys to one table, or one column referencing two tables |
 | `compileUpdate()`, `compileDelete()`, `compile()` of a mutation without `where` ([#1841](https://github.com/oorabona/db-semantic-planner/pull/1841)) | wrote the whole table | throws `UnsafeOperationError`; add the `where`, or `allowAll: true` | direct calls to the adapter's compile methods |
 | `indexes.drop()` ([#1907](https://github.com/oorabona/db-semantic-planner/pull/1907)) | passed the name into the SQL | refuses an index of another table and a name that designates two indexes; an absent index is an `InvalidOperationError` | `indexes.drop(`, `ddl.dropIndex(` |
-| `listIndexes()` and `dropIndex()` of an adapter you implement ([#1907](https://github.com/oorabona/db-semantic-planner/pull/1907)) | `{ name, definition, … }`, `generateDropIndex()` | `{ id, name, definition, … }`, `dropIndex()` | your adapter |
+| `listIndexes()` and `dropIndex()` of an adapter you implement ([#1907](https://github.com/oorabona/db-semantic-planner/pull/1907)) | `{ name, definition, … }`, `generateDropIndex()` | `{ id, name, definition, … }`, `dropIndex()`; a test that fakes the result of `table.indexes.list()` must add `id` too | your adapter, and mocks of `indexes.list(` |
 | EXPLAIN helpers ([#1908](https://github.com/oorabona/db-semantic-planner/pull/1908)) | `buildExplain`, `parseExplainJson` and their kin | removed; call `.explain()` on the read | those names |
 | A replaced foreign key ([#1917](https://github.com/oorabona/db-semantic-planner/pull/1917)) | one string, `DROP CONSTRAINT IF EXISTS …;` then `ADD CONSTRAINT …;` | one statement, `ALTER TABLE … DROP CONSTRAINT …, ADD CONSTRAINT …;`, without `IF EXISTS`: if rows break the new key, the old one stays; a change of timing alone is `ALTER CONSTRAINT` | tests or scripts that compare or split this SQL |
 | Generated SQL names the schema of `public` types ([#1836](https://github.com/oorabona/db-semantic-planner/pull/1836)) | `"shade"` | `"public"."shade"`; update stored SQL snapshots | snapshots of generated SQL |
@@ -1192,7 +1257,8 @@ For temporal keys: `pg_get_constraintdef(oid) LIKE '%PERIOD%'` with `contype = '
 
 1. Upgrade every `@dbsp/*` package at once, so that one copy of `@dbsp/types` is loaded.
 2. Run the type check. It finds the renamed and removed names, the row types of `.columns()`, `time` columns, foreign
-   keys and `HookPhase`.
+   keys and `HookPhase`. With `declaration: true`, run it again after the last correction: TypeScript reports the
+   errors of declaration files only once no other error is left.
 3. Run your tests, and compare the SQL of the queries that matter with `.dump()` against the published release, above
    all for the cases of [the first part](#what-gives-another-answer-without-an-error).
 4. Run `dbsp verify` against each database before you apply a plan, and act on what it reports.
