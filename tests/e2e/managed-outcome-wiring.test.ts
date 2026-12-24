@@ -1831,7 +1831,7 @@ describe('SC-43 #481 managed-outcome wiring', { concurrent: false }, () => {
 			const completed = spawnCli([
 				'plan',
 				await cliSchemaFile(
-					"schema({}, undefined, undefined, { extensions: ['plpgsql'] })",
+					"schema({}, undefined, undefined, { extensions: [{ name: 'plpgsql', schema: 'public' }] })",
 				),
 				'--db',
 				db,

@@ -63,6 +63,7 @@ export function classifyGeneratedMutation(
 		kind === 'drop_comment' ||
 		kind === 'foreign_key_not_enforced' ||
 		kind === 'foreign_key_name_mismatch' ||
+		kind === 'extension_schema_mismatch' ||
 		kind === 'unique_constraint_mismatch'
 	)
 		throw new Error(
