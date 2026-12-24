@@ -81,7 +81,7 @@ orm.select('profiles')
 
 ## Pattern: compare the whole document
 
-On a column declared `jsonb`, a filter reads its value as a write does. An array or an object is one JSON document, and a string is the text of a document:
+When you compare a column that the schema declares `jsonb` with a value, the value is read as a write reads it. An array or an object is one JSON document, and a string is the text of a document. This holds for `eq`, `neq`, `gt` and the other comparisons, `isDistinctFrom`, `inArray`, `any`, the object form of a filter, and the same operators in NQL:
 
 ```typescript
 import { schema, createOrm, eq, inArray } from '@dbsp/core';
@@ -102,6 +102,8 @@ orm.select('profiles').where(inArray('data', [[1, 2], [3]])).dump();
 ```
 
 `eq('data', '[1,2]')` also finds the document `[1, 2]`. To find the JSON string `x`, pass its JSON text: `eq('data', JSON.stringify('x'))`.
+
+dbsp does not know that a value is a document when it is written as an expression, or when the left side is not a declared column. Pass its JSON text in these cases, for example `op('=', exprRef('data'), param(JSON.stringify([1, 2])))`. They are `op()`, `cast(param(value), 'jsonb')`, a computed output and a column of `batchValues()`. In `inArray`, a list that holds one `param()` alone takes its array as the whole list: write `inArray('data', [[1, 2]])`.
 
 PostgreSQL has no equality on a native `json` column, so declare the column `jsonb` to compare its document.
 

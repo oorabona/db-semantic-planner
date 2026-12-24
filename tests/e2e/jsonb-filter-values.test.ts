@@ -1,6 +1,7 @@
 /**
- * #1916: a filter on a json or jsonb column compares JSON documents, by the
- * rule that writes follow.
+ * #1916: a filter on a declared jsonb column compares JSON documents, by the
+ * rule that writes follow. A native json column has no equality: only the value
+ * bound for it is checked.
  */
 
 import {
@@ -20,6 +21,7 @@ import {
 	param,
 	ref,
 	schema,
+	type WhereIntent,
 } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { closeTestDb, getTestAdapter, getTestPool } from './testkit/index.js';
@@ -41,6 +43,7 @@ const db = schema({
 			dbType: `${SCHEMA}.json_list`,
 			nullable: true,
 		},
+		qualified: { type: 'jsonb', dbType: 'pg_catalog.jsonb', nullable: true },
 		native: { type: 'json', nullable: true },
 		labels: { type: 'string', dbType: 'text[]', nullable: true },
 	},
@@ -48,6 +51,8 @@ const db = schema({
 		id: { type: 'integer', primaryKey: true },
 		docId: ref('docs', { as: 'doc', inverse: 'notes' }),
 		body: { type: 'jsonb', nullable: true },
+		// The root table declares this name as an array of text.
+		labels: { type: 'jsonb', nullable: true },
 	},
 } as const);
 
@@ -68,10 +73,10 @@ describe('#1916 filters on JSON columns', () => {
 			id integer PRIMARY KEY, body jsonb,
 			boxed ${SCHEMA}.json_box, labels text[],
 			cells jsonb[], listed ${SCHEMA}.json_list,
-			native json)`);
+			native json, qualified jsonb)`);
 		await pool.query(`CREATE TABLE ${SCHEMA}.notes (
 			id integer PRIMARY KEY,
-			doc_id integer REFERENCES ${SCHEMA}.docs, body jsonb)`);
+			doc_id integer REFERENCES ${SCHEMA}.docs, body jsonb, labels jsonb)`);
 		await pool.query(`INSERT INTO ${SCHEMA}.docs (id, body, boxed, labels) VALUES
 			(1, '[1, 2]', '[1, 2]', '{a,b}'),
 			(2, '{"a": [1, 2]}', '{"a": 1}', NULL),
@@ -84,7 +89,7 @@ describe('#1916 filters on JSON columns', () => {
 			`UPDATE ${SCHEMA}.docs SET cells = '{1,2}', listed = '{1,2}' WHERE id = 1`,
 		);
 		await pool.query(
-			`INSERT INTO ${SCHEMA}.notes VALUES (1, 1, '[1, 2]'), (2, 2, '[3]')`,
+			`INSERT INTO ${SCHEMA}.notes VALUES (1, 1, '[1, 2]', '[1]'), (2, 2, '[3]', '[2]')`,
 		);
 		orm = makeOrm();
 	});
@@ -95,9 +100,7 @@ describe('#1916 filters on JSON columns', () => {
 		await closeTestDb();
 	});
 
-	type Where = Parameters<
-		ReturnType<Awaited<typeof orm>['select']>['where']
-	>[0];
+	type Where = WhereIntent;
 	const ids = async (where: Where) =>
 		(
 			(await (
@@ -124,6 +127,9 @@ describe('#1916 filters on JSON columns', () => {
 		['any', any('body', [[1, 2], { a: [1, 2] }]), [1, 2]],
 		['a domain in a list', inArray('boxed', [[1, 2]]), [1]],
 		['a related row', eq('notes.body', [3]), [2]],
+		['a related name of another type', eq('notes.labels', [2]), [2]],
+		['any on a domain', any('boxed', [[1, 2]]), [1]],
+		['not inArray with NULL', not(inArray('body', [[1, 2], null])), []],
 		['gt', gt('body', [1]), [1, 2, 6]],
 		[
 			'an IN intent that is negated',
@@ -310,13 +316,59 @@ d | where document = ${value} | select id`.all(),
 		await pool.query(
 			`INSERT INTO ${SCHEMA}.docs (id, body) VALUES (20, '[7]'), (21, '7')`,
 		);
-		const deleted = await (await orm)
-			.delete('docs')
-			.where(inArray('body', [[7]]))
-			.returning(['id'])
-			.execute();
-		expect(deleted).toEqual([{ id: 20 }]);
-		await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id = 21`);
+		try {
+			const deleted = await (await orm)
+				.delete('docs')
+				.where(inArray('body', [[7]]))
+				.returning(['id'])
+				.execute();
+			expect(deleted).toEqual([{ id: 20 }]);
+		} finally {
+			await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id IN (20, 21)`);
+		}
+	});
+
+	it.each<[string, Where, unknown]>([
+		['a nested array', eq('body', [[1, 2]]), '[[1,2]]'],
+		['a type named with its schema', eq('qualified', [1, 2]), '[1,2]'],
+		[
+			'an array with toJSON',
+			eq('body', Object.assign([1], { toJSON: () => ({ a: 1 }) })),
+			'{"a":1}',
+		],
+	])('binds one document for %s', async (_name, where, expected) => {
+		const { params } = (await orm).select('docs').where(where).dump();
+		expect(params).toEqual([expected]);
+	});
+
+	it('refuses an array whose toJSON returns nothing', async () => {
+		const value = Object.assign([1], { toJSON: () => undefined });
+		await expect(ids(eq('body', value))).rejects.toThrow(
+			/^Invalid filter: column 'body': the array cannot be serialised as JSON /,
+		);
+	});
+
+	it('checks the elements of an SQL array with an empty JSON path', async () => {
+		const where = {
+			kind: 'comparison',
+			field: 'labels',
+			operator: 'eq',
+			value: [null],
+		};
+		const dump = async (condition: object) => {
+			const { sql, params } = (await orm)
+				.select('docs')
+				.where(condition as Where)
+				.dump();
+			return { sql, params };
+		};
+		expect(await dump({ ...where, jsonPath: [] })).toEqual(await dump(where));
+	});
+
+	it('refuses a Set for a domain', async () => {
+		await expect(ids(eq('boxed', new Set([1])))).rejects.toThrow(
+			"column 'boxed' requires JSON data. Set has no JSON representation.",
+		);
 	});
 
 	it.each<[string, string, () => Where]>([
