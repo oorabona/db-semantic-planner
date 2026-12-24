@@ -4470,7 +4470,7 @@ describe('Column enhancements — migration SQL', () => {
 			},
 		]);
 		const sql = generateMigrationSQL(diff);
-		expect(sql[0]).toContain("O''Brien''s table");
+		expect(sql).toEqual([`COMMENT ON TABLE "users" IS 'O''Brien''s table';`]);
 	});
 
 	it('should apply schema prefix to comment statements', () => {

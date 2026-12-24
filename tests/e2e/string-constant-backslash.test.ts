@@ -231,7 +231,7 @@ describe.each(['off', 'on'])('standard_conforming_strings = %s', (setting) => {
 				table(notes, undefined, 'E:\\new'),
 			],
 			{
-				[kept]: ['a\\tb', 'c\\td', 'plain', 'e\\tf'],
+				[kept]: ['a\\tb', "c\\t'd", "owner's", 'e\\tf'],
 				[unplaced]: ['z\\t'],
 				[added]: ["n\\t'b", "it's"],
 			},
@@ -273,15 +273,15 @@ describe.each(['off', 'on'])('standard_conforming_strings = %s', (setting) => {
 				{ table: null, column: 'E:\\new' },
 			],
 			enums: {
-				[kept]: ['a\\tb', 'c\\td', 'plain', 'e\\tf'],
+				[kept]: ['a\\tb', "c\\t'd", "owner's", 'e\\tf'],
 				[unplaced]: ['z\\t'],
 				[added]: ["n\\t'b", "it's"],
 			},
 		});
 		expect([...up].sort()).toEqual([
-			`ALTER TYPE "${SCHEMA}"."${kept}" ADD VALUE IF NOT EXISTS 'plain' AFTER E'c\\\\td';`,
-			`ALTER TYPE "${SCHEMA}"."${kept}" ADD VALUE IF NOT EXISTS E'c\\\\td' AFTER E'a\\\\tb';`,
-			`ALTER TYPE "${SCHEMA}"."${kept}" ADD VALUE IF NOT EXISTS E'e\\\\tf' AFTER 'plain';`,
+			`ALTER TYPE "${SCHEMA}"."${kept}" ADD VALUE IF NOT EXISTS 'owner''s' AFTER E'c\\\\t''d';`,
+			`ALTER TYPE "${SCHEMA}"."${kept}" ADD VALUE IF NOT EXISTS E'c\\\\t''d' AFTER E'a\\\\tb';`,
+			`ALTER TYPE "${SCHEMA}"."${kept}" ADD VALUE IF NOT EXISTS E'e\\\\tf' AFTER 'owner''s';`,
 			`ALTER TYPE "${SCHEMA}"."${unplaced}" ADD VALUE IF NOT EXISTS E'z\\\\t';`,
 			`COMMENT ON COLUMN "${SCHEMA}"."${books}"."id" IS NULL;`,
 			`COMMENT ON COLUMN "${SCHEMA}"."${notes}"."id" IS E'E:\\\\new';`,
@@ -301,7 +301,7 @@ describe.each(['off', 'on'])('standard_conforming_strings = %s', (setting) => {
 			],
 			// PostgreSQL cannot remove a label.
 			enums: {
-				[kept]: ['a\\tb', 'c\\td', 'plain', 'e\\tf'],
+				[kept]: ['a\\tb', "c\\t'd", "owner's", 'e\\tf'],
 				[unplaced]: ['z\\t'],
 				[removed]: ["r\\t'b", "it's"],
 			},
