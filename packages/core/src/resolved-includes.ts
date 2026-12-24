@@ -943,9 +943,10 @@ export function resolveReportIncludes(
 		if (source)
 			return (
 				source.table === fromTable &&
-				(joinedRelations.get(source)?.get(qualifier) ?? []).some(
-					(target) => target.range.id === range.id,
-				)
+				joinedRelations
+					.get(source)
+					?.get(qualifier)
+					?.some((target) => target.range.id === range.id) === true
 			);
 		const join = joins.find((j) => j.range.id === range.id);
 		return !join?.path || joinReads(join, fromTable, qualifier);

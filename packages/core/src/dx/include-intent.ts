@@ -149,8 +149,7 @@ export function parseDotNotationInclude(
 	// with no join → json_agg strategy → 'a' table not in outer FROM →
 	// the leaf 'b' JOIN ON clause references a table missing from outer FROM.
 	for (let i = parts.length - 2; i >= 0; i--) {
-		const part = parts[i];
-		if (part === undefined) continue;
+		const part = parts[i]!;
 		current =
 			options?.join !== undefined
 				? { relation: part, join: options.join, include: [current] }

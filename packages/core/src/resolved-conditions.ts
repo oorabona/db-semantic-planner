@@ -549,7 +549,10 @@ export function resolveConditionContext(
 			matched: ResolvedRange | undefined,
 			fromTable: string | undefined,
 		) => ResolvedRange | undefined;
-		/** Whether a typed path can name `range`: by its relation, not by its name. */
+		/**
+		 * Whether a typed path can name `range`: by its relation, not by its name.
+		 * Given with `declaredInclude`.
+		 */
 		readonly readByPath?: (
 			range: ResolvedRange,
 			qualifier: string,
@@ -819,7 +822,7 @@ export function resolveConditionContext(
 		const readable = (r: ResolvedRange): boolean =>
 			!declaredInclude ||
 			fromTable === undefined ||
-			(mode?.readByPath?.(r, qualifier, fromTable) ?? true);
+			mode!.readByPath!(r, qualifier, fromTable);
 		const matched = scope.find((r) => r.alias === qualifier && readable(r));
 		const exact =
 			declaredInclude?.(qualifier, matched, fromTable) ??
@@ -1221,7 +1224,7 @@ export function resolveConditionContext(
 		enclosing: readonly (readonly ResolvedRange[])[],
 		segments: readonly string[],
 		nested?: WhereIntent,
-		dotted?: { node: WhereIntent; field: string },
+		dotted?: { node: WhereIntent & { field: string }; field: string },
 	): ResolvedCondition => {
 		const model = modelFor(source);
 		if (mode?.unreadableRange && source.id === mode.unreadableRange.id)
@@ -1267,7 +1270,7 @@ export function resolveConditionContext(
 					segments,
 					node.kind,
 					dotted
-						? `condition '${'field' in dotted.node ? dotted.node.field : segments.join('.')}'`
+						? `condition '${dotted.node.field}'`
 						: writtenPredicate(node, segments),
 				);
 		const quantifier =
