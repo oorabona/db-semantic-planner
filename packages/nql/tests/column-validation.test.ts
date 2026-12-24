@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { type ColumnValidatorSchema, compile } from '../src/index.js';
+import {
+	type ColumnValidatorSchema,
+	compile,
+	createCompiler,
+	parse,
+} from '../src/index.js';
 
 /**
  * Mock schema implementing ColumnValidatorSchema for testing.
@@ -398,6 +403,74 @@ describe('Column Validation', () => {
 			expect(result.errors[0]?.message).toContain(
 				"Column 'statusX' does not exist on table 'orders'",
 			);
+		});
+	});
+
+	describe('nested quantifier scope (#1828)', () => {
+		it('looks a nested relation up on the table the enclosing one reached', () => {
+			const result = compile(
+				"users | where some(orders, some(products, name = 'x'))",
+				schema,
+			);
+			expect(result.errors).toEqual([]);
+			expect(result.success).toBe(true);
+		});
+
+		it('refuses a nested relation the reached table does not declare', () => {
+			const result = compile(
+				'users | where some(orders, some(orders, id = 1))',
+				schema,
+			);
+			expect(result.success).toBe(false);
+			expect(
+				result.errors.map(({ code, message }) => ({ code, message })),
+			).toEqual([
+				{
+					code: 'ERR-SEM-007',
+					message: "Relation 'orders' is not declared on table 'orders'.",
+				},
+			]);
+		});
+
+		it('validates a sub-query in a body against its own table', () => {
+			const result = compile(
+				'users | where some(orders, id in (products | where userId = 1 | select id))',
+				schema,
+			);
+			expect(result.success).toBe(false);
+			expect(
+				result.errors.map(({ code, message }) => ({ code, message })),
+			).toEqual([
+				{
+					code: 'ERR-SEM-001',
+					message:
+						"Column 'userId' does not exist on table 'products'. Available columns: id, name, price, categoryId",
+				},
+			]);
+		});
+
+		it('lets a sub-query read a column named like an outer HAVING alias', () => {
+			const result = compile(
+				"users | group by id | where some(orders, id in (products | where name = 'x' | select id)) | select id, count(*) as name",
+				schema,
+			);
+			expect(result.errors).toEqual([]);
+			expect(result.success).toBe(true);
+		});
+
+		it('leaves no quantifier scope behind after a refusal', () => {
+			const compiler = createCompiler({}, schema);
+			const program = (input: string) => {
+				const parsed = parse(input);
+				if (!parsed.ast) throw new Error(`cannot parse ${input}`);
+				return parsed.ast;
+			};
+			expect(() =>
+				compiler.compile(program('users | where some(orders, unknown = 1)')),
+			).toThrow("Column 'unknown' does not exist on table 'orders'");
+			expect(() =>
+				compiler.compile(program('users | where some(orders, id = 1)')),
+			).not.toThrow();
 		});
 	});
 

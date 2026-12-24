@@ -110,8 +110,10 @@ export function compileNestedQuery(
 		currentHavingAliases: ctx.currentHavingAliases,
 	};
 
-	// A sub-query starts from its own table, outside any quantifier (#1828).
+	// A sub-query starts from its own table, outside any quantifier and any
+	// enclosing grouping (#1828).
 	ctx.currentRelationTarget = undefined;
+	ctx.currentHavingAliases = undefined;
 	try {
 		const nestedBindings = bindings ?? activeBindingScopes.get(ctx);
 		if (nestedBindings) {

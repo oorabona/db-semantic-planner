@@ -762,8 +762,9 @@ function compileRelationFilter(
 					relFilter.relation,
 				)
 			: undefined;
-	if (sourceTable && relFilter.relation[0]) {
-		if (ctx.validator) {
+	let where: WhereIntent;
+	try {
+		if (sourceTable && relFilter.relation[0] && ctx.validator) {
 			ctx.currentRelationTarget =
 				bindingRelation?.targetTable ??
 				ctx.validator.resolveRelationPathTarget(
@@ -771,15 +772,17 @@ function compileRelationFilter(
 					relFilter.relation,
 				);
 		}
+		where = compileExpression(
+			relFilter.condition,
+			ctx,
+			fns,
+			relFilter.alias,
+			nestedOuterAliases,
+		);
+	} finally {
+		// Restored on a refusal too, so a reused compiler starts clean.
+		ctx.currentRelationTarget = prevRelationTarget;
 	}
-	const where = compileExpression(
-		relFilter.condition,
-		ctx,
-		fns,
-		relFilter.alias,
-		nestedOuterAliases,
-	);
-	ctx.currentRelationTarget = prevRelationTarget;
 	const relationFilterIntent: WhereRelationFilterIntent = {
 		kind: 'relationFilter',
 		relation: relFilter.relation,
