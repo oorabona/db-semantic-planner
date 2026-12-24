@@ -169,7 +169,7 @@ describe.each(['off', 'on'])('standard_conforming_strings = %s', (setting) => {
 		]);
 	});
 
-	it('migrates comments and enum labels as declared, both ways', async () => {
+	it('keeps the text of comments and enum labels in migration SQL, UP and DOWN', async () => {
 		const table = (
 			name: string,
 			comment: string | undefined,
@@ -215,15 +215,26 @@ describe.each(['off', 'on'])('standard_conforming_strings = %s', (setting) => {
 		const books = `books_${setting}`;
 		const notes = `notes_${setting}`;
 		const kept = `kept_${setting}`;
+		const unplaced = `unplaced_${setting}`;
 		const removed = `removed_${setting}`;
 		const added = `added_${setting}`;
 		const before = physical(
-			[table(books, 'C:\\temp', 'C:\\new'), table(notes, 'C:\\bin', 'D:\\new')],
-			{ [kept]: ['a\\tb'], [removed]: ['r\\tb', "it's"] },
+			[
+				table(books, "C:\\Ada's", 'C:\\new'),
+				table(notes, "C:\\bin's", 'D:\\new'),
+			],
+			{ [kept]: ['a\\tb'], [unplaced]: [], [removed]: ["r\\t'b", "it's"] },
 		);
 		const after = physical(
-			[table(books, 'E:\\temp', undefined), table(notes, undefined, 'E:\\new')],
-			{ [kept]: ['a\\tb', 'c\\td'], [added]: ['n\\tb', "it's"] },
+			[
+				table(books, "E:\\Ada's", undefined),
+				table(notes, undefined, 'E:\\new'),
+			],
+			{
+				[kept]: ['a\\tb', 'c\\td', 'plain', 'e\\tf'],
+				[unplaced]: ['z\\t'],
+				[added]: ["n\\t'b", "it's"],
+			},
 		);
 		const state = async () => ({
 			comments: (
@@ -245,7 +256,7 @@ describe.each(['off', 'on'])('standard_conforming_strings = %s', (setting) => {
 						 WHERE t.typnamespace = $1::regnamespace
 						   AND t.typname::text = ANY ($2::text[])
 						 GROUP BY t.typname`,
-						[SCHEMA, [kept, removed, added]],
+						[SCHEMA, [kept, unplaced, removed, added]],
 					)
 				).rows.map((row) => [row.name, row.labels]),
 			),
@@ -258,18 +269,25 @@ describe.each(['off', 'on'])('standard_conforming_strings = %s', (setting) => {
 
 		expect(await state()).toEqual({
 			comments: [
-				{ table: 'E:\\temp', column: null },
+				{ table: "E:\\Ada's", column: null },
 				{ table: null, column: 'E:\\new' },
 			],
-			enums: { [kept]: ['a\\tb', 'c\\td'], [added]: ['n\\tb', "it's"] },
+			enums: {
+				[kept]: ['a\\tb', 'c\\td', 'plain', 'e\\tf'],
+				[unplaced]: ['z\\t'],
+				[added]: ["n\\t'b", "it's"],
+			},
 		});
 		expect([...up].sort()).toEqual([
+			`ALTER TYPE "${SCHEMA}"."${kept}" ADD VALUE IF NOT EXISTS 'plain' AFTER E'c\\\\td';`,
 			`ALTER TYPE "${SCHEMA}"."${kept}" ADD VALUE IF NOT EXISTS E'c\\\\td' AFTER E'a\\\\tb';`,
+			`ALTER TYPE "${SCHEMA}"."${kept}" ADD VALUE IF NOT EXISTS E'e\\\\tf' AFTER 'plain';`,
+			`ALTER TYPE "${SCHEMA}"."${unplaced}" ADD VALUE IF NOT EXISTS E'z\\\\t';`,
 			`COMMENT ON COLUMN "${SCHEMA}"."${books}"."id" IS NULL;`,
 			`COMMENT ON COLUMN "${SCHEMA}"."${notes}"."id" IS E'E:\\\\new';`,
-			`COMMENT ON TABLE "${SCHEMA}"."${books}" IS E'E:\\\\temp';`,
+			`COMMENT ON TABLE "${SCHEMA}"."${books}" IS E'E:\\\\Ada''s';`,
 			`COMMENT ON TABLE "${SCHEMA}"."${notes}" IS NULL;`,
-			`CREATE TYPE "${SCHEMA}"."${added}" AS ENUM (E'n\\\\tb', 'it''s');`,
+			`CREATE TYPE "${SCHEMA}"."${added}" AS ENUM (E'n\\\\t''b', 'it''s');`,
 			`DROP TYPE "${SCHEMA}"."${removed}" CASCADE;`,
 		]);
 
@@ -278,19 +296,26 @@ describe.each(['off', 'on'])('standard_conforming_strings = %s', (setting) => {
 
 		expect(await state()).toEqual({
 			comments: [
-				{ table: 'C:\\temp', column: 'C:\\new' },
-				{ table: 'C:\\bin', column: 'D:\\new' },
+				{ table: "C:\\Ada's", column: 'C:\\new' },
+				{ table: "C:\\bin's", column: 'D:\\new' },
 			],
 			// PostgreSQL cannot remove a label.
-			enums: { [kept]: ['a\\tb', 'c\\td'], [removed]: ['r\\tb', "it's"] },
+			enums: {
+				[kept]: ['a\\tb', 'c\\td', 'plain', 'e\\tf'],
+				[unplaced]: ['z\\t'],
+				[removed]: ["r\\t'b", "it's"],
+			},
 		});
 		expect([...down].sort()).toEqual([
 			'-- ALTER TYPE ADD VALUE cannot be reversed in PostgreSQL',
+			'-- ALTER TYPE ADD VALUE cannot be reversed in PostgreSQL',
+			'-- ALTER TYPE ADD VALUE cannot be reversed in PostgreSQL',
+			'-- ALTER TYPE ADD VALUE cannot be reversed in PostgreSQL',
 			`COMMENT ON COLUMN "${SCHEMA}"."${books}"."id" IS E'C:\\\\new';`,
 			`COMMENT ON COLUMN "${SCHEMA}"."${notes}"."id" IS E'D:\\\\new';`,
-			`COMMENT ON TABLE "${SCHEMA}"."${books}" IS E'C:\\\\temp';`,
-			`COMMENT ON TABLE "${SCHEMA}"."${notes}" IS E'C:\\\\bin';`,
-			`CREATE TYPE "${SCHEMA}"."${removed}" AS ENUM (E'r\\\\tb', 'it''s');`,
+			`COMMENT ON TABLE "${SCHEMA}"."${books}" IS E'C:\\\\Ada''s';`,
+			`COMMENT ON TABLE "${SCHEMA}"."${notes}" IS E'C:\\\\bin''s';`,
+			`CREATE TYPE "${SCHEMA}"."${removed}" AS ENUM (E'r\\\\t''b', 'it''s');`,
 			`DROP TYPE IF EXISTS "${SCHEMA}"."${added}" CASCADE;`,
 		]);
 	});
