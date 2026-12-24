@@ -132,7 +132,8 @@ A Repeatable Read transaction can use an earlier snapshot. Concurrent manual edi
 to dbsp-owned plan rows are outside this contract.
 
 A completion or an observation is appended by the runtime of its operation, such as
-`createManualSqlOperationRuntime()`. Give it the metadata of the run, as `readTransitionJournal`
+`createManualSqlOperationRuntime()`. `client` is the `TransitionExecutionClient` that `apply` hands
+to the runtime, not a client of your pool. Give the metadata of the run, as `readTransitionJournal`
 returns them:
 
 - `writeCompletionJournal(client, operation, record, run)`
@@ -140,22 +141,32 @@ returns them:
 
 The write is then refused when the stored metadata differ, or when the plan is no longer bound to
 the run. The start time you give is compared to the millisecond, so a run stored again with the same
-metadata is accepted. The role needs `SELECT` on the metadata columns of `dbsp_transition_run` and
-on `run_id` and `bound_run_id` of `dbsp_transition_run_plan`, as for an intent.
+metadata is accepted.
 
-Without the run, the event is appended by run ID alone. That needs only `SELECT` on `run_id` of
-both tables, and requires that the run holding this ID has a plan and an earlier event visible to
-the writing statement. It does not prove that this run is the one you executed: if that one was
-rolled back and another run with the same ID already has an event, yours is written on the other
-run. Pass the run to refuse it.
+Without the run, the event is appended by run ID alone. The write requires that the run holding this
+ID has a plan and an earlier event visible to the writing statement. It does not prove that this run
+is the one you executed: if that one was rolled back and another run with the same ID already has an
+event, yours is written on the other run. Pass the run to refuse a replacement whose metadata differ.
 
 To authorize a run, open it, read what you approve, then call
 `appendTransitionAuthorization(handle, record)` with that same handle. Opening the run again means
-approving it again. The authorization is refused when the run changed since it was opened, or when
-the writing statement sees an event of the run. It does not see an event that a row policy hides, or
-one committed after its snapshot: a write waiting for another transaction can miss the event that
-transaction commits, and so can a Repeatable Read transaction. `applyPgTransitionRun` locks the run
-before it reads.
+approving it again. The authorization is refused when the stored metadata differ from those opened,
+when the plan is no longer bound to the run, or when the writing statement sees an event of the run.
+A run stored again with the same metadata, start time included to the microsecond, is accepted. The
+statement does not see an event that a row policy hides, or one committed after its snapshot: a write
+waiting for another transaction can miss the event that transaction commits, and so can a Repeatable
+Read transaction. `applyPgTransitionRun` locks the run before it reads.
+
+A role that appends needs `USAGE` on the schema `dbsp_meta` and these privileges:
+
+| Table | By run ID alone | With the run, and for an intent | Authorization |
+|---|---|---|---|
+| `dbsp_transition_run` | `SELECT` and `UPDATE` on `run_id` | also `SELECT` on `plan_digest`, `target_context_digest`, `database_id`, `core_version`, `replayability`, `started_at` | as with the run |
+| `dbsp_transition_run_plan` | `SELECT` on `run_id` | also `SELECT` on `bound_run_id` | as with the run |
+| `dbsp_transition_journal` | `INSERT`, `SELECT` on `run_id` and `seq` | the same | `SELECT` on `run_id` |
+| `dbsp_transition_authorization` | none | none | `INSERT`, `SELECT` on `run_id` and `seq` |
+
+`UPDATE` is what PostgreSQL asks for to lock the row of the run; the append does not change it.
 
 ## What converge applies
 

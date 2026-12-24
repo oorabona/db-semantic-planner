@@ -955,7 +955,8 @@ export async function writePgTransitionIntent(
  * Without it, the run ID is all the write proves: it requires a run, a plan and
  * an earlier step event visible to the statement under that ID. When a
  * rolled-back run was replaced by another run with the same ID that already has
- * an event, the completion is written on the replacement. Pass `run` to refuse it.
+ * an event, the completion is written on the replacement. Pass `run` to refuse a
+ * replacement whose metadata differ.
  */
 export async function appendCompletionJournal(
 	executor: TransitionJournalQueryable,
@@ -989,7 +990,8 @@ export async function appendCompletionJournal(
  * Without it, the run ID is all the write proves: it requires a run, a plan and
  * an earlier step event visible to the statement under that ID. When a
  * rolled-back run was replaced by another run with the same ID that already has
- * an event, the observation is written on the replacement. Set `intent.run` to refuse it.
+ * an event, the observation is written on the replacement. Set `intent.run` to
+ * refuse a replacement whose metadata differ.
  */
 export async function appendObservedJournal(
 	executor: TransitionJournalQueryable,
@@ -1036,9 +1038,11 @@ async function openRunForWrite(
  *
  * It approves the run `handle` opened, on the executor that opened it: open the
  * run, read what is to be approved, then append with that handle. The write is
- * refused when the stored run or its bound plan changed since, or when the
- * writing statement sees a step event of the run. An event that its snapshot or a
- * row policy hides does not refuse it.
+ * refused when the stored metadata, start time included to the microsecond,
+ * differ from those opened, when the plan is no longer bound to the run, or when
+ * the writing statement sees a step event of the run. A run stored again with the
+ * same metadata is accepted, and an event that the snapshot or a row policy hides
+ * does not refuse the write.
  */
 export async function appendTransitionAuthorization(
 	handle: PgTransitionJournalRun,

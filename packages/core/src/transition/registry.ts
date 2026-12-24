@@ -255,7 +255,8 @@ export interface OperationRuntime extends RegisteredOperationSemantics {
 	 * `run` is the run being executed. Core always passes it, so that a runtime
 	 * can refuse a completion when the stored metadata of that ID differ.
 	 * A direct caller that omits it states only `record.runId`, which cannot tell
-	 * a run that took this ID from the original: pass the run to refuse it.
+	 * a run that took this ID from the original: pass the run to refuse one whose
+	 * metadata differ.
 	 */
 	writeCompletionJournal(
 		client: TransitionExecutionClient,
@@ -268,7 +269,7 @@ export interface OperationRuntime extends RegisteredOperationSemantics {
 	/**
 	 * `journal.intent.run` binds the observation to its run. With
 	 * `journal.intent.runId` alone, a run that replaced the original under the
-	 * same ID can receive it: set `run` to refuse that.
+	 * same ID can receive it: set `run` to refuse one whose metadata differ.
 	 */
 	writeObservedJournal(
 		client: TransitionExecutionClient,

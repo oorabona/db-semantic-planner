@@ -266,8 +266,8 @@ function authorizationOf(
 ): TransitionRunAuthorization {
 	return {
 		runId: run.runId,
-		policy: [],
-		grants: [],
+		policy: [{ class: 'user-blast-radius' }],
+		grants: [{ assumptionId: 'assumption', grant: 0 }],
 		digest: 'approval',
 		actor: 'operator',
 		authorizedAt: '2026-12-19T00:00:03.000Z',
@@ -389,7 +389,7 @@ async function storedEvents(runId: string) {
 
 async function storedAuthorizations(runId: string) {
 	const result = await (await getTestPool()).query(
-		`SELECT seq, digest FROM ${authorizationTable} WHERE run_id = $1 ORDER BY seq`,
+		`SELECT seq, policy, grants, digest FROM ${authorizationTable} WHERE run_id = $1 ORDER BY seq`,
 		[runId],
 	);
 	return result.rows;
@@ -2204,6 +2204,14 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					expect(
 						(await storedEvents(stored.run.runId)).map(({ event }) => event),
 					).toEqual(['intent', 'completion', 'observed']);
+					// With the run, a role that cannot read its metadata is refused.
+					await client.query(`SET ROLE ${role}`);
+					for (const write of [writeCompletion, writeObservation])
+						await expect(write(client, stored)).rejects.toMatchObject({
+							code: '42501',
+						});
+					await client.query('RESET ROLE');
+					expect(await storedEvents(stored.run.runId)).toHaveLength(3);
 					for (const { event, write } of byId) {
 						await client.query('BEGIN');
 						await client.query(`
@@ -2232,6 +2240,48 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					}
 				} finally {
 					await client.query('ROLLBACK; RESET ROLE');
+					await pool.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+				}
+			}));
+
+		it('appends with the privileges the guide lists', async () =>
+			onClient(async (client, pool) => {
+				const { database: databaseId } = await fixture();
+				const stored = persistedIntentFixture(databaseId);
+				await createPgTransitionRunPersister(pool).persist(
+					stored.run,
+					intentPlan,
+				);
+				const role = quote(`dbsp_append_${randomUUID().replaceAll('-', '')}`);
+				await pool.query(`CREATE ROLE ${role} NOLOGIN`);
+				try {
+					await pool.query(`
+						GRANT USAGE ON SCHEMA dbsp_meta TO ${role};
+						GRANT UPDATE (run_id), SELECT (run_id, plan_digest, target_context_digest,
+							database_id, core_version, replayability, started_at)
+							ON dbsp_meta.dbsp_transition_run TO ${role};
+						GRANT SELECT (run_id, bound_run_id) ON dbsp_meta.dbsp_transition_run_plan TO ${role};
+						GRANT SELECT (run_id) ON ${intentJournalTable} TO ${role};
+						GRANT SELECT (run_id, seq), INSERT ON ${authorizationTable} TO ${role};
+					`);
+					await client.query(`SET ROLE ${role}`);
+					await writeAuthorization(client, stored);
+					await client.query('RESET ROLE');
+					expect(await storedAuthorizations(stored.run.runId)).toHaveLength(1);
+					await pool.query(`
+						REVOKE ALL ON ${authorizationTable} FROM ${role};
+						GRANT SELECT (run_id, seq), INSERT ON ${intentJournalTable} TO ${role};
+					`);
+					await client.query(`SET ROLE ${role}`);
+					await appendIntent(client, stored.record);
+					await writeCompletion(client, stored);
+					await writeObservation(client, stored);
+					await client.query('RESET ROLE');
+					expect(
+						(await storedEvents(stored.run.runId)).map(({ event }) => event),
+					).toEqual(['intent', 'completion', 'observed']);
+				} finally {
+					await client.query('RESET ROLE');
 					await pool.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
 				}
 			}));
@@ -2358,7 +2408,9 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 						intentPlan,
 					);
 					await expect(write(client, stored)).rejects.toThrow(
-						'already exists with different metadata',
+						new Error(
+							`dbsp transition run ${stored.run.runId} already exists with different metadata`,
+						),
 					);
 					expect(await storedEvents(stored.run.runId)).toEqual([]);
 				}),
@@ -2416,9 +2468,14 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				await appendIntent(pool, other.record);
 				await writeAuthorization(client, stored);
 				await writeAuthorization(client, stored);
+				const approval = {
+					policy: [{ class: 'user-blast-radius' }],
+					grants: [{ assumptionId: 'assumption', grant: 0 }],
+					digest: 'approval',
+				};
 				const twice = [
-					{ seq: '1', digest: 'approval' },
-					{ seq: '2', digest: 'approval' },
+					{ seq: '1', ...approval },
+					{ seq: '2', ...approval },
 				];
 				expect(await storedAuthorizations(runId)).toEqual(twice);
 				await write(client, stored);
