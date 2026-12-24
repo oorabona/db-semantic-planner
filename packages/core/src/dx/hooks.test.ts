@@ -1,5 +1,6 @@
 import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
+import type { OnErrorHook as PublicOnErrorHook } from '../index.js';
 import type { QueryIntent } from '../intent-ast.js';
 import {
 	type AfterMutationObserver,
@@ -1390,24 +1391,21 @@ describe('Error Handling Integration (SC-10 to SC-12)', () => {
 			// Arrange
 			const adapter = createSpyAdapterForHooks([]);
 			// Make execute throw to simulate a DB error
-			adapter._spies.execute.mockRejectedValueOnce(
-				new Error('connection refused'),
-			);
+			const refused = new Error('connection refused');
+			adapter._spies.execute.mockRejectedValueOnce(refused);
 			const onErrorSpy = vi.fn((ctx: ErrorHookContext) => ctx.error);
 			const hooks = createHookManager().onError(onErrorSpy as never);
 			const orm = createOrm({ schema: testSchema, adapter, hooks });
 
 			// Act & Assert
-			await expect(orm.select('users').all()).rejects.toThrow(
-				'connection refused',
-			);
+			await expect(orm.select('users').all()).rejects.toBe(refused);
 			expect(onErrorSpy).toHaveBeenCalledOnce();
 			const ctx = onErrorSpy.mock.calls[0]![0];
 			expect(ctx.table).toBe('users');
 			expect(ctx.operation).toBe('select');
-			expect(ctx.error.message).toBe('connection refused');
-			expect(ctx.phase).toBe('afterQuery');
-			expect(ctx.sql).toBeDefined();
+			expect(ctx.error).toBe(refused);
+			expect(ctx.phase).toBe('execute');
+			expect(ctx.sql).toBe('SELECT "users".* FROM "users"');
 		});
 
 		it('should call onError when beforeQuery hook throws', async () => {
@@ -1720,6 +1718,7 @@ describe('Edge Cases (SC-16 to SC-22)', () => {
 
 			await expect(orm.select('users').exists()).resolves.toBe(true);
 
+			expect(afterContexts).toHaveLength(2);
 			for (const ctx of afterContexts) {
 				expect(ctx.table).toBe('users');
 				expect(ctx.inTransaction).toBeUndefined();
@@ -3407,9 +3406,28 @@ describe('Statement read hooks', () => {
 		expect(onError).toHaveBeenCalledTimes(1);
 		expect(onError.mock.calls[0]?.[0]).toMatchObject({
 			error: failure,
+			phase: 'execute',
 			sql: 'A:select',
 		});
 		expect(log).toEqual(['before:users:all', 'explain:A:select']);
+	});
+
+	it('explain() gives onError the error of the compilation, without SQL', async () => {
+		const log: string[] = [];
+		const failure = new Error('no statement');
+		const onError = vi.fn();
+		const adapter = Object.assign(explaining(log), {
+			compile: () => {
+				throw failure;
+			},
+		});
+		const orm = ormOf(adapter, recording(log).onError(onError));
+		await expect(orm.select('users').explain()).rejects.toThrow('no statement');
+		expect(onError).toHaveBeenCalledTimes(1);
+		const received = onError.mock.calls[0]?.[0];
+		expect(received).toMatchObject({ error: failure, phase: 'prepare' });
+		expect(received).not.toHaveProperty('sql');
+		expect(log).toEqual(['before:users:all']);
 	});
 
 	describe('explain() refusals', () => {
@@ -3540,7 +3558,7 @@ describe('Statement read hooks', () => {
 		).toEqual(['a']);
 	});
 
-	it('routes CTE execution failures to onError and propagates hydration failures directly', async () => {
+	it('routes CTE execution and hydration failures to onError', async () => {
 		const id = { type: 'integer', primaryKey: true } as const;
 		const model = schema({
 			teams: { id },
@@ -3585,7 +3603,9 @@ describe('Statement read hooks', () => {
 		const transformed = vi.fn();
 		const unavailable = new Error('connection lost');
 		const replacement = new Error('classified database failure');
-		const onError = vi.fn(() => replacement);
+		const onError = vi.fn(
+			(_ctx: ErrorHookContext): Error | undefined => replacement,
+		);
 		vi.mocked(adapter.execute).mockRejectedValueOnce(unavailable);
 		const orm = createOrm({
 			schema: model,
@@ -3609,16 +3629,22 @@ describe('Statement read hooks', () => {
 		await expect(query.all()).rejects.toBe(replacement);
 		expect(onError).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({
-				error: unavailable,
-				phase: 'afterQuery',
+				phase: 'execute',
 				sql: 'A:cte',
 			}),
 		);
+		expect(onError.mock.lastCall?.[0].error).toBe(unavailable);
 		onError.mockClear();
-		await expect(query.all()).rejects.toThrow(
-			"Missing include presence marker '__dbsp_presence_team' for 'team'.",
+		onError.mockReturnValueOnce(undefined);
+		const refusal: unknown = await query.all().catch((error) => error);
+		expect(refusal).toMatchObject({
+			message:
+				"Missing include presence marker '__dbsp_presence_team' for 'team'.",
+		});
+		expect(onError).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ phase: 'hydrate', sql: 'A:cte' }),
 		);
-		expect(onError).not.toHaveBeenCalled();
+		expect(onError.mock.lastCall?.[0].error).toBe(refusal);
 		expect(observed).not.toHaveBeenCalled();
 		expect(transformed).not.toHaveBeenCalled();
 	});
@@ -3972,17 +3998,19 @@ describe('Statement read hooks', () => {
 			[recursive, 'CTE read'],
 			[set, 'set-operation read'],
 		] as const) {
+			onError.mockClear();
 			const result = read.all();
 			await expect(result).rejects.toBeInstanceOf(Error);
+			expect(onError).toHaveBeenCalledOnce();
 			const receipt = onError.mock.lastCall?.[0];
 			expect(receipt?.phase).toBe('beforeQuery');
+			expect(receipt).not.toHaveProperty('sql');
 			expect(receipt?.error.constructor).toBe(Error);
 			expect(receipt?.error.message).toBe(
 				`beforeQuery cannot replace ${member} on a fixed ${kind}. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.`,
 			);
 			await expect(result).rejects.toBe(replacement ?? receipt?.error);
 		}
-		expect(onError).toHaveBeenCalledTimes(3);
 		expect(onHookError).not.toHaveBeenCalled();
 		expect(compileCteQuery).not.toHaveBeenCalled();
 		expect(compileSetOperation).not.toHaveBeenCalled();
@@ -4131,7 +4159,10 @@ describe('Statement read hooks', () => {
 	it('routes failures to onError by phase', async () => {
 		const seen: string[] = [];
 		const calls: string[] = [];
+		const received: Error[] = [];
+		const lost = new Error('connection lost');
 		const onError = (ctx: { phase: string; sql?: string; error: Error }) => {
+			received.push(ctx.error);
 			seen.push(
 				`${ctx.phase}:${String(JSON.stringify(ctx.sql))}:${ctx.error.message}`,
 			);
@@ -4144,7 +4175,7 @@ describe('Statement read hooks', () => {
 				(adapter as unknown as { execute: unknown }).execute = vi.fn(
 					async () => {
 						calls.push('execute-failed');
-						throw new Error('connection lost');
+						throw lost;
 					},
 				);
 			const orm = ormOf(adapter, hooks);
@@ -4223,10 +4254,497 @@ describe('Statement read hooks', () => {
 			'observe-ok',
 			'after-first',
 		]);
+		expect(received).toHaveLength(3);
+		expect(received[1]).toBe(lost);
 		expect(seen).toEqual([
 			'beforeQuery:undefined:before failed',
-			'afterQuery:"A:setop":connection lost',
+			'execute:"A:setop":connection lost',
 			'afterQuery:"A:setop":after failed',
+		]);
+	});
+});
+
+describe('onError stages', () => {
+	const SELECT = 'SELECT "users".* FROM "users"';
+	const INSERT = 'INSERT INTO "users" ("name") VALUES ($1)';
+	const named = { kind: 'comparison', field: 'name', operator: 'eq' } as const;
+	const filter = { ...named, value: 'Ada' } as unknown as NonNullable<
+		QueryIntent['where']
+	>;
+
+	const fields = { id: 'uuid', name: 'string', email: 'string' } as const;
+	const stageSchema = schema({ users: fields, people: fields }, undefined, {
+		defaultFilters: { people: eq('email', 'ada@example.com') },
+	});
+
+	/** An ORM whose hooks and driver write to one log. */
+	function setup(
+		options: {
+			readonly rows?: unknown[];
+			readonly compile?: (sql: string) => void;
+			readonly execute?: (sql: string) => Promise<never>;
+			readonly hooks?: (
+				manager: ReturnType<typeof createHookManager>,
+			) => ReturnType<typeof createHookManager>;
+			readonly onHookError?: HookErrorHandler;
+		} = {},
+	) {
+		const log: string[] = [];
+		const errors: ErrorHookContext[] = [];
+		const reads = createSpyAdapterForHooks();
+		const writes = createSpyAdapterForMutations();
+		const rows = options.rows ?? [{ exists: true }];
+		const compiled = (sql: string) => () => {
+			log.push('compile');
+			options.compile?.(sql);
+			return { sql, parameters: [] };
+		};
+		const run = async (query: { sql: string }) => {
+			log.push('execute');
+			await options.execute?.(query.sql);
+			return rows;
+		};
+		const adapter = {
+			...reads,
+			compile: compiled(SELECT),
+			compileSetOperation: compiled('set operation'),
+			compileInsert: compiled(INSERT),
+			compileUpdate: writes.compileUpdate,
+			compileDelete: writes.compileDelete,
+			execute: run,
+			executeWithMeta: async (query: { sql: string }) => ({
+				rows: await run(query),
+				rowCount: 1,
+			}),
+			transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(adapter),
+			withSchema: () => adapter,
+		} as unknown as Adapter;
+		declareAdapterCapabilities(adapter, { supportsTransactions: true });
+		const manager = createHookManager()
+			.beforeQuery(() => {
+				log.push('before');
+			})
+			.beforeMutation(() => {
+				log.push('before');
+				return undefined;
+			});
+		const orm = createOrm({
+			schema: stageSchema,
+			adapter,
+			hooks: (options.hooks?.(manager) ?? manager).onError((ctx) => {
+				log.push('onError');
+				errors.push(ctx);
+				return undefined;
+			}),
+			...(options.onHookError && { onHookError: options.onHookError }),
+		});
+		type Orm = Pick<typeof orm, 'select' | 'insert'>;
+		return {
+			log,
+			errors,
+			orm,
+			exists: (on: Orm = orm) => on.select('users').exists(),
+			insert: (on: Orm = orm) =>
+				(on as unknown as OrmInstanceInternal)
+					.insert('users')
+					.values({ name: 'Ada' })
+					.execute(),
+		};
+	}
+
+	/** The members that say where and on what the statement failed. */
+	const stage = (ctx: ErrorHookContext) => ({
+		phase: ctx.phase,
+		...('sql' in ctx && { sql: ctx.sql }),
+		...('inTransaction' in ctx && { inTransaction: ctx.inTransaction }),
+	});
+	const fail = (error: unknown) => () => {
+		throw error;
+	};
+	const reject = (error: unknown) => async () => {
+		throw error;
+	};
+
+	it('names every stage in the type of an onError hook', () => {
+		expectTypeOf<Parameters<PublicOnErrorHook>[0]['phase']>().toEqualTypeOf<
+			| 'beforeQuery'
+			| 'beforeMutation'
+			| 'prepare'
+			| 'execute'
+			| 'hydrate'
+			| 'afterQuery'
+			| 'afterMutation'
+		>();
+	});
+
+	it.each(['all', 'exists', 'set operation', 'insert'] as const)(
+		'reports a failed preparation of %s without SQL',
+		async (kind) => {
+			const failure = new Error('compile failed');
+			const { orm, errors, log, exists, insert } = setup({
+				compile: fail(failure),
+			});
+			const run = {
+				all: () => orm.select('users').all(),
+				exists: () => exists(),
+				'set operation': () =>
+					orm.select('users').union(orm.select('users')).all(),
+				insert: () => insert(),
+			}[kind];
+
+			await expect(run()).rejects.toBe(failure);
+
+			expect(errors.map(stage)).toStrictEqual([{ phase: 'prepare' }]);
+			expect(errors[0]?.error).toBe(failure);
+			expect(log).toEqual(['before', 'compile', 'onError']);
+		},
+	);
+
+	it('passes the error through every onError hook, outside the hooks of the store', async () => {
+		const received: Error[] = [];
+		const second = new Error('second');
+		const last = new Error('last');
+		const inner = vi.fn();
+		const { orm, errors } = setup({
+			compile: fail('not an Error'),
+			hooks: (manager) =>
+				manager
+					.onError(async (ctx) => {
+						received.push(ctx.error);
+						await orm.select('users').all().catch(inner);
+						return second;
+					})
+					.onError((ctx) => {
+						received.push(ctx.error);
+						return last;
+					}),
+		});
+
+		await expect(orm.select('users').all()).rejects.toBe(last);
+
+		expect(received[0]).toBeInstanceOf(Error);
+		expect(received[0]?.cause).toBe('not an Error');
+		expect(received).toHaveLength(2);
+		expect(received[1]).toBe(second);
+		expect(inner).toHaveBeenCalledExactlyOnceWith('not an Error');
+		expect(errors.map(stage)).toStrictEqual([{ phase: 'prepare' }]);
+		expect(errors[0]?.error).toBe(last);
+	});
+
+	it('rethrows the thrown value itself without an onError hook', async () => {
+		const orm = createOrm({
+			schema: testSchema,
+			adapter: Object.assign(createSpyAdapterForHooks(), {
+				compile: fail('not an Error'),
+			}),
+			hooks: createHookManager().beforeQuery(() => undefined),
+		});
+		await expect(orm.select('users').all()).rejects.toBe('not an Error');
+		await expect(orm.select('users').exists()).rejects.toBe('not an Error');
+	});
+
+	it.each([
+		[
+			'prepare',
+			{ compile: fail(new Error('failed')) },
+			{ kind: 'comparison', field: 'name', operator: 'eq', value: 'Ada' },
+		],
+		[
+			'execute',
+			{ execute: reject(new Error('failed')) },
+			{
+				kind: 'and',
+				conditions: [
+					{
+						kind: 'comparison',
+						field: 'email',
+						operator: 'eq',
+						value: 'ada@example.com',
+					},
+					{ kind: 'comparison', field: 'name', operator: 'eq', value: 'Ada' },
+				],
+			},
+		],
+	] as const)(
+		'reports the hooked intent and the original table when exists() fails in %s',
+		async (phase, failure, where) => {
+			const { errors, exists } = setup({
+				...failure,
+				hooks: (manager) =>
+					manager.beforeQuery((ctx) => ({
+						...ctx,
+						table: 'forged',
+						intent: { ...ctx.intent, from: 'people', where: filter },
+					})),
+			});
+			await expect(exists()).rejects.toThrow('failed');
+			expect(errors).toHaveLength(1);
+			expect(errors[0]).toMatchObject({ phase, table: 'users' });
+			// The filtered read itself, not the EXISTS built around it.
+			expect(errors[0]?.intent).toEqual({
+				type: 'select',
+				from: 'people',
+				where,
+			});
+		},
+	);
+
+	it.each([
+		['all', SELECT],
+		['exists', SELECT],
+		['set operation', 'set operation'],
+		['insert', INSERT],
+		['affectedRows', INSERT],
+	] as const)(
+		'reports a failed execution of %s with its SQL',
+		async (kind, sql) => {
+			const failure = new Error('connection lost');
+			const { orm, errors, log, exists, insert } = setup({
+				execute: reject(failure),
+			});
+			const run = {
+				all: () => orm.select('users').all(),
+				exists: () => exists(),
+				'set operation': () =>
+					orm.select('users').union(orm.select('users')).all(),
+				insert: () => insert(),
+				affectedRows: () =>
+					(orm as unknown as OrmInstanceInternal)
+						.insert('users')
+						.values({ name: 'Ada' })
+						.affectedRows(),
+			}[kind];
+
+			await expect(run()).rejects.toBe(failure);
+
+			expect(errors.map(stage)).toStrictEqual([{ phase: 'execute', sql }]);
+			expect(errors[0]?.error).toBe(failure);
+			expect(log).toEqual(['before', 'compile', 'execute', 'onError']);
+		},
+	);
+
+	it.each(['all', 'exists'] as const)(
+		'reports a query hook of %s that throws under the hook',
+		async (kind) => {
+			const thrown = new Error('hook failed');
+			const before = setup({
+				hooks: (manager) =>
+					manager
+						.beforeQuery((ctx) => ({
+							...ctx,
+							intent: { ...ctx.intent, where: filter },
+						}))
+						.beforeQuery(fail(thrown)),
+			});
+			const after = setup({
+				hooks: (manager) => manager.afterQuery(fail(thrown)),
+			});
+
+			await expect(before.orm.select('users')[kind]()).rejects.toBe(thrown);
+			await expect(after.orm.select('users')[kind]()).rejects.toBe(thrown);
+
+			expect(before.errors.map(stage)).toStrictEqual([
+				{ phase: 'beforeQuery' },
+			]);
+			expect(before.errors[0]?.error).toBe(thrown);
+			expect(before.errors[0]?.intent).not.toHaveProperty('where');
+			expect(before.log).toEqual(['before', 'onError']);
+			expect(after.errors.map(stage)).toStrictEqual([
+				{ phase: 'afterQuery', sql: SELECT },
+			]);
+			expect(after.errors[0]?.error).toBe(thrown);
+		},
+	);
+
+	it('rejects an unreadable row of exists() with and without hooks', async () => {
+		const plain = createOrm({
+			schema: stageSchema,
+			adapter: Object.assign(createSpyAdapterForHooks(), {
+				execute: async () => [null],
+			}),
+		});
+		await expect(plain.select('users').exists()).rejects.toThrow(TypeError);
+
+		const { exists, errors } = setup({ rows: [null] });
+		await expect(exists()).rejects.toThrow(TypeError);
+		expect(errors.map(stage)).toStrictEqual([
+			{ phase: 'execute', sql: SELECT },
+		]);
+	});
+
+	it('reports an exists() answer that is not a boolean', async () => {
+		const { exists, errors } = setup({ rows: [{ exists: 't' }] });
+		await expect(exists()).rejects.toThrow(
+			'the database returned a boolean and the driver gave a value of type string,',
+		);
+		expect(errors.map(stage)).toStrictEqual([
+			{ phase: 'execute', sql: SELECT },
+		]);
+	});
+
+	it('gives the boolean of exists() to the after hooks and returns theirs', async () => {
+		const seen: unknown[] = [];
+		const { exists } = setup({
+			hooks: (manager) =>
+				manager
+					.observeAfterQuery((_ctx, result) => {
+						seen.push(['observe', result]);
+					})
+					.afterQuery((_ctx, result) => {
+						seen.push(['after', result]);
+						return false as typeof result;
+					}),
+		});
+		await expect(exists()).resolves.toBe(false);
+		expect(seen).toEqual([
+			['observe', true],
+			['after', true],
+		]);
+	});
+
+	it('reports a beforeMutation hook that throws or is refused, unless it is continued', async () => {
+		const thrown = new Error('hook failed');
+		const throwing = setup({
+			hooks: (manager) => manager.beforeMutation(fail(thrown)),
+		});
+		await expect(throwing.insert()).rejects.toBe(thrown);
+		expect(throwing.errors[0]?.error).toBe(thrown);
+		expect(throwing.errors.map(stage)).toStrictEqual([
+			{ phase: 'beforeMutation' },
+		]);
+
+		const refusedReturn = (manager: ReturnType<typeof createHookManager>) =>
+			manager.beforeMutation((ctx) => ({ ...ctx, schemaName: 'elsewhere' }));
+		const refused = setup({ hooks: refusedReturn });
+		const refusal: unknown = await refused.insert().catch((error) => error);
+		expect(refusal).toMatchObject({
+			message: expect.stringContaining('schemaName'),
+		});
+		expect(refused.errors[0]?.error).toBe(refusal);
+		expect(refused.errors.map(stage)).toStrictEqual([
+			{ phase: 'beforeMutation' },
+		]);
+		expect(refused.log).toEqual(['before', 'onError']);
+
+		const compiledBefore: number[] = [];
+		const onHookError = vi.fn((_error: Error): 'continue' => {
+			compiledBefore.push(
+				continued.log.filter((entry) => entry === 'compile').length,
+			);
+			return 'continue';
+		});
+		const continued = setup({ hooks: refusedReturn, onHookError });
+		await continued.insert();
+		expect(onHookError).toHaveBeenCalledOnce();
+		expect(onHookError.mock.calls[0]?.[0]).toMatchObject({
+			message: expect.stringContaining('schemaName'),
+		});
+		expect(compiledBefore).toEqual([0]);
+		expect(continued.errors).toEqual([]);
+		expect(continued.log).toEqual(['before', 'compile', 'execute']);
+	});
+
+	it('reports an afterMutation hook that throws under the hook, with the SQL', async () => {
+		const thrown = new Error('hook failed');
+		const { insert, errors, log } = setup({
+			hooks: (manager) => manager.afterMutation(fail(thrown)),
+		});
+		await expect(insert()).rejects.toBe(thrown);
+		expect(errors.map(stage)).toStrictEqual([
+			{ phase: 'afterMutation', sql: INSERT },
+		]);
+		expect(errors[0]?.error).toBe(thrown);
+		expect(log).toEqual(['before', 'compile', 'execute', 'onError']);
+	});
+
+	it.each(['exists', 'insert'] as const)(
+		'says that %s failed in a transaction, at every stage',
+		async (kind) => {
+			const failure = new Error('failed');
+			const after = kind === 'exists' ? 'afterQuery' : 'afterMutation';
+			const before = kind === 'exists' ? 'beforeQuery' : 'beforeMutation';
+			const sql = kind === 'exists' ? SELECT : INSERT;
+			const cases = [
+				[{ phase: before }, { hooks: (m) => m[before](fail(failure)) }],
+				[{ phase: 'prepare' }, { compile: fail(failure) }],
+				[{ phase: 'execute', sql }, { execute: reject(failure) }],
+				[{ phase: after, sql }, { hooks: (m) => m[after](fail(failure)) }],
+			] satisfies [object, Parameters<typeof setup>[0]][];
+			for (const [expected, options] of cases) {
+				const inside = setup(options);
+				await expect(
+					inside.orm.transaction(async (tx) => {
+						await inside[kind](tx as never);
+					}),
+				).rejects.toBe(failure);
+				expect(inside.errors.map(stage)).toStrictEqual([
+					{ ...expected, inTransaction: true },
+				]);
+				expect(inside.errors[0]?.error).toBe(failure);
+				const outside = setup(options);
+				await expect(outside[kind]()).rejects.toBe(failure);
+				expect(outside.errors.map(stage)).toStrictEqual([expected]);
+				expect(outside.errors[0]?.error).toBe(failure);
+			}
+		},
+	);
+
+	it('reports a thrown value that cannot be inspected', async () => {
+		const { proxy, revoke } = Proxy.revocable({}, {});
+		revoke();
+		const { exists, errors } = setup({
+			compile: () => {
+				throw proxy;
+			},
+		});
+		const caught = await exists().catch((error: unknown) => error);
+		expect(errors.map(stage)).toStrictEqual([{ phase: 'prepare' }]);
+		expect(errors[0]?.error.message).toBe('Unknown hook error');
+		expect(caught === errors[0]?.error).toBe(true);
+	});
+
+	it('keeps the stage and SQL of statements that fail while others run', async () => {
+		const unplanned = new Error('compile failed');
+		const lostRead = new Error('connection lost');
+		const lostWrite = new Error('connection lost');
+		let release: () => void = () => undefined;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const { orm, log, errors, exists, insert } = setup({
+			compile: (sql) => {
+				if (sql === SELECT) throw unplanned;
+			},
+			execute: async (sql) => {
+				await gate;
+				throw sql === INSERT ? lostWrite : lostRead;
+			},
+		});
+		const caught = (error: unknown) => error;
+		const running = [
+			orm.select('users').union(orm.select('users')).all().catch(caught),
+			insert().catch(caught),
+		];
+		try {
+			await vi.waitFor(() =>
+				expect(log.filter((entry) => entry === 'execute')).toHaveLength(2),
+			);
+			expect(await exists().catch(caught)).toBe(unplanned);
+		} finally {
+			release();
+		}
+		expect(await running[0]).toBe(lostRead);
+		expect(await running[1]).toBe(lostWrite);
+
+		expect(errors[0]?.error).toBe(unplanned);
+		expect(errors).toHaveLength(3);
+		// The two released statements can fail in either order.
+		const read = errors.find((ctx) => ctx.error === lostRead);
+		const write = errors.find((ctx) => ctx.error === lostWrite);
+		expect([errors[0], read, write].map((ctx) => ctx && stage(ctx))).toEqual([
+			{ phase: 'prepare' },
+			{ phase: 'execute', sql: 'set operation' },
+			{ phase: 'execute', sql: INSERT },
 		]);
 	});
 });
