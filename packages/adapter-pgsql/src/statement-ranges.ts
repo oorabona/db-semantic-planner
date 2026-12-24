@@ -144,8 +144,8 @@ export class StatementRanges {
 	}
 
 	/**
-	 * The include that a name which is no path means: the only one that joins a
-	 * relation of that name, else the one core gave that alias.
+	 * The include whose alias is a name that is no path. A name that several
+	 * includes join as a relation is refused, whichever has it as its alias.
 	 */
 	private include(
 		name: string,

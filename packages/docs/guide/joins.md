@@ -527,8 +527,9 @@ given to its `.orderBy()`, `.groupBy()` or `.distinctOn()` reads the body only. 
   that query reads it twice.
 
 A name that an include joins follows one rule in both: `outerRef('mentor.points')` reads the `mentor` that the root
-includes, whatever the order of the includes, else the only branch that joins one. When several branches do, it is
-refused and the message lists the paths: write `outerRef('manager.mentor.points')`.
+includes, whatever the order of the includes, else the only branch that joins one, unless a joined table is itself called
+`mentor`: the name then reads that table. When several branches join one, the name is refused and the message lists the
+paths: write `outerRef('manager.mentor.points')`.
 
 `relationColumn('mentor', 'points', 'points')` and a whole row, `op('@@@', exprRef('mentor.*'), …)`, follow the same rule.
 Their paths are `relationColumn('manager.mentor', 'points', 'points')`, whose value is in the `manager.mentor` object of
@@ -559,7 +560,8 @@ if (
 ```
 
 In a condition, a column whose own name holds a dot is written as an operand, because a dotted field is a relation path:
-`eq(exprRef('eligible.category.title'), 'x')`, not `eq('eligible.category.title', 'x')`.
+`eq(exprRef('eligible.category.title'), 'x')`, not `eq('eligible.category.title', 'x')`. The `where` of an include refuses
+both: write that condition in `.where()`.
 
 ## WHERE qualifiers and planning
 

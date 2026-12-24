@@ -5,12 +5,14 @@
  * write; the call that takes them depends on the position (see the joins guide).
  */
 
+import { escapeDiagnosticText } from './transition/diagnostic-text.js';
+
+/** A name as a message shows it, on one line. */
+const quoted = (name: string): string => `'${escapeDiagnosticText(name)}'`;
+
 /** `'a', 'b'`, in one order whatever the order of the joins. */
 function quotedNames(names: readonly string[]): string {
-	return [...names]
-		.sort()
-		.map((name) => `'${name}'`)
-		.join(', ');
+	return [...names].sort().map(quoted).join(', ');
 }
 
 /** `subject` is `Qualifier`, or the position and the word: `WHERE qualifier`. */
@@ -20,7 +22,7 @@ export function ambiguousQualifierMessage(
 	aliases: readonly string[],
 	where = '',
 ): string {
-	return `${subject} '${qualifier}' is ambiguous between ${quotedNames(aliases)}${where}.`;
+	return `${subject} ${quoted(qualifier)} is ambiguous between ${quotedNames(aliases)}${where}.`;
 }
 
 /** With `aliases`, the message lists the ranges of the query. */
@@ -29,7 +31,7 @@ export function invisibleQualifierMessage(
 	qualifier: string,
 	aliases?: readonly string[],
 ): string {
-	const refusal = `${subject} '${qualifier}' is not visible in this query.`;
+	const refusal = `${subject} ${quoted(qualifier)} is not visible in this query.`;
 	if (aliases === undefined) return refusal;
 	return aliases.length === 0
 		? `${refusal} The query reads no range.`
@@ -46,7 +48,7 @@ export function severalBranchesMessage(
 ): string {
 	const joined =
 		aliases.length === 0 ? '' : ` Their aliases are ${quotedNames(aliases)}.`;
-	return `${subject} '${relation}' is joined by several includes. Write the path of one: ${quotedNames(paths)}.${joined}`;
+	return `${subject} ${quoted(relation)} is joined by several includes. Write the path of one: ${quotedNames(paths)}.${joined}`;
 }
 
 /** Added in a CASE test, where the path as a string has another meaning. */
@@ -64,9 +66,9 @@ export function unjoinedPathMessage(
 	namesRoot: boolean,
 ): string {
 	const root = namesRoot
-		? ` To read the root of the query, write '${path}' as a string.`
+		? ` To read the root of the query, write ${quoted(path)} as a string.`
 		: '';
-	return `${position} path '${path}' starts at table '${table}', from which this query joins no '${relation}'. Include '${relation}' to read it.${root}`;
+	return `${position} path ${quoted(path)} starts at table ${quoted(table)}, from which this query joins no ${quoted(relation)}. Include ${quoted(relation)} to read it.${root}`;
 }
 
 /** Added to the refusal of a column that the root of the query lacks. */

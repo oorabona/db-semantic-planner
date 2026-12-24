@@ -74,6 +74,8 @@ export interface CompilerContext {
 		operand: import('@dbsp/types').ResolvedColumnOperand,
 	) => 'pg_catalog.uuid' | 'deferred' | undefined;
 	readonly position?: import('../condition-context.js').ConditionPosition;
+	/** In the WHERE of the query, a CASE test there included: it reads no include. */
+	readonly inWhere?: true;
 	/** Addressed authority for model-backed identifiers. */
 	readonly declaredNames?: DeclaredNameResolver;
 	/** Casing policy applied when a model is unavailable. */
@@ -316,7 +318,7 @@ function returnsColumn(
 
 /**
  * {@link expressionColumnIdentifier}; when the root of a query lacks the
- * column, the refusal also names the other ranges of that query that return it.
+ * column, the refusal also names other ranges of that query that return it.
  */
 export function rangeColumnIdentifier(
 	column: string,
@@ -336,15 +338,15 @@ export function rangeColumnIdentifier(
 			ctx.statementRanges,
 			...(ctx.enclosingRanges ?? []),
 		].find((ranges) => ranges?.root?.binding === binding);
-		// A condition reads the includes in a CASE test only.
+		// A condition reads the includes in a CASE test only, and not in WHERE.
 		const names =
 			statement?.qualifiedNames(
 				column,
 				(other) => returnsColumn(other, column, ctx.model),
 				({ included }) =>
 					!included ||
-					ctx.position === undefined ||
-					ctx.position === 'case-when',
+					(!ctx.inWhere &&
+						(ctx.position === undefined || ctx.position === 'case-when')),
 			) ?? [];
 		if (names.length === 0) throw error;
 		throw new MissingColumnError(error.message + elsewhereMessage(names));

@@ -1,6 +1,7 @@
 /**
  * The ranges that the relations of a query join, and how the condition of an
- * include and a CASE test find one of them from the name the caller wrote.
+ * include, a CASE test and outerRef() find one of them from the name the caller
+ * wrote.
  */
 import type { ResolvedRange } from '@dbsp/types';
 import {

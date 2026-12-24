@@ -66,7 +66,9 @@ A column without a qualifier reads the include. `file.path`, as a field or in `e
 4. the only other include that joins a `file` relation;
 5. the one range that reads the table or the CTE `file`.
 
-When several other includes join `file`, the name is refused and the message lists their paths: write the path of one,
+When a joined table is itself called `file`, under another alias, steps 3 and 4 give way to step 5.
+
+Otherwise, when several other includes join `file`, the name is refused and the message lists their paths: write the path of one,
 `uses.file.path`. A qualifier that names nothing is refused (`WHERE qualifier 'nope' is not visible in this query.`).
 A column of a CTE or a batch is checked against what that source returns, not against the table of the same name.
 

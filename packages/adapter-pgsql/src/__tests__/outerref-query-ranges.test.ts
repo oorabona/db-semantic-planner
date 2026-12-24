@@ -2657,6 +2657,139 @@ describe('a relation path names the range its joins emit', () => {
 				expect(() => build(query(), name).dump()).toThrow(message(name));
 	});
 
+	it.each([
+		[
+			'a projection',
+			(q: Employees, r: string) => q.columns([exprRef(r).as('v')]),
+			"Qualifier 'no\"\\n\\\\pe' is not visible in this query. The query reads 'employees'.",
+		],
+		[
+			'WHERE',
+			(q: Employees, r: string) =>
+				q.columns(['id']).where(eq('points', exprRef(r))),
+			"WHERE qualifier 'no\"\\n\\\\pe' is not visible in this query.",
+		],
+	])('writes the refused name on one line in %s', (_place, build, message) => {
+		expect(() => build(employees(), 'no"\n\\pe.points').dump()).toThrow(
+			new Error(message),
+		);
+	});
+
+	describe('where a table shares the name of a relation', () => {
+		const firm = createOrm({
+			schema: schema({
+				employees: {
+					id,
+					points: 'integer',
+					managerId: self('manager'),
+					buddyId: self('buddy'),
+					mentorId: self('mentor'),
+					deptId: ref('departments', { as: 'dept', inverse: 'staff' }),
+				},
+				departments: { id, rank: 'integer' },
+				mentor: { id, points: 'integer' },
+				tags: { id, score: 'integer' },
+			}),
+			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+		});
+		type Firm = ReturnType<typeof firm.select<'employees'>>;
+		const start = () => firm.select('employees').columns(['id']) as Firm;
+		const include = (...paths: string[]) =>
+			paths.reduce((q, path) => q.include(path, none) as Firm, start());
+		const READS: Record<string, (q: Firm, name: string) => Firm> = {
+			'ORDER BY': (q, name) => q.orderBy(exprRef(name)) as Firm,
+			'CASE test': (q, name) =>
+				q.columns([
+					'id',
+					caseWhen(eq(exprRef(name), 5), literal(1))
+						.else(literal(0))
+						.as('x'),
+				]) as Firm,
+			'outerRef()': (q, name) =>
+				q.where(
+					rawExists(subquery('tags').where(eq('score', outerRef(name)))),
+				) as Firm,
+		};
+		const SQL: Record<
+			string,
+			(presence: string, from: string, column: string) => string
+		> = {
+			'ORDER BY': (p, f, c) =>
+				`SELECT employees.id${p} FROM employees${f} ORDER BY ${c} ASC`,
+			'CASE test': (p, f, c) =>
+				`SELECT employees.id, CASE WHEN ${c} = $1 THEN 1 ELSE 0 END AS x${p} FROM employees${f}`,
+			'outerRef()': (p, f, c) =>
+				`SELECT employees.id${p} FROM employees${f} WHERE EXISTS (SELECT 1 FROM tags AS tags_sq WHERE tags_sq.score = ${c})`,
+		};
+		it.each(Object.keys(READS))(
+			'%s: reads the include before the joined table that has its name',
+			(place) => {
+				const joined = (q: Firm) =>
+					q.join('mentor', {
+						as: 'm',
+						on: eq('m.id', exprRef('employees.id')),
+					}) as unknown as Firm;
+				const from =
+					' JOIN mentor AS m ON m.id = employees.id LEFT JOIN employees AS mentor_1 ON employees.mentor_id = mentor_1.id';
+				for (const query of [
+					() => joined(include('mentor')),
+					() => joined(start()).include('mentor', none) as Firm,
+				])
+					for (const [name, column] of [
+						['mentor.points', 'mentor_1.points'],
+						['m.points', 'm.points'],
+					] as const)
+						expect(READS[place]!(query(), name).dump().sql).toBe(
+							SQL[place]!(
+								', mentor_1.id AS __dbsp_presence_mentor',
+								from,
+								column,
+							),
+						);
+			},
+		);
+
+		it('where of an include: its key reads it before the joined table that has its name', () => {
+			const filtered = (name: string) =>
+				(
+					start().join('mentor', {
+						as: 'm',
+						on: eq('m.id', exprRef('employees.id')),
+					}) as unknown as Firm
+				)
+					.include('mentor', { ...none, where: eq(name, 5) })
+					.dump();
+			for (const [name, column] of [
+				['mentor.points', 'mentor_1.points'],
+				['m.points', 'm.points'],
+			] as const)
+				expect(filtered(name)).toMatchObject({
+					sql: `SELECT employees.id, mentor_1.id AS __dbsp_presence_mentor FROM employees JOIN mentor AS m ON m.id = employees.id LEFT JOIN employees AS mentor_1 ON employees.mentor_id = mentor_1.id WHERE ${column} = $1`,
+					params: [5],
+				});
+		});
+
+		it('proposes the column of an include only where a name reads it', () => {
+			const missing =
+				"Declared column 'employees.rank' is absent from the physical model.";
+			const query = () => include('dept');
+			const inCase = () => caseWhen(eq('rank', 1), literal(1)).else(literal(0));
+			for (const read of [
+				() => query().where(eq('rank', 5)),
+				() => query().where(eq('id', exprRef('rank'))),
+				() => query().where(inCase().eq(1)),
+			])
+				expect(() => read().dump()).toThrow(new Error(missing));
+			for (const read of [
+				() => query().orderBy(exprRef('rank')),
+				() => query().columns(['id', inCase().as('x')]),
+			])
+				expect(() => read().dump()).toThrow(
+					new Error(`${missing} The query reads it as 'dept.rank'.`),
+				);
+		});
+	});
+
 	it('NQL sorts by the branch that a path names', () => {
 		const sorted = (name: string) =>
 			staff.nql(

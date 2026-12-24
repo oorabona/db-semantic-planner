@@ -3637,7 +3637,11 @@ export class PlanCompiler {
 				);
 				const root = compileResolvedCondition(
 					resolvedWherePending,
-					{ ...ctx, currentAlias: this.selectWhereQualifier(plan) },
+					{
+						...ctx,
+						currentAlias: this.selectWhereQualifier(plan),
+						inWhere: true,
+					},
 					this.state,
 				);
 				where = where ? andExpr(where, root) : root;

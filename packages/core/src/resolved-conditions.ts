@@ -745,20 +745,24 @@ export function resolveConditionContext(
 			);
 	};
 	/**
-	 * The range that a name declares when the alias it matches was generated for
-	 * an include: that include may only share the name. In the condition of an
-	 * include, the name is the key of that include, then a relation joined from
-	 * its source, then from each enclosing source. In a CASE test and in
-	 * outerRef() it is the path of an include of the root.
+	 * The range that a name declares when no alias that the caller wrote matches
+	 * it. An include that has it as alias may only share the name, and one that
+	 * declares it may have another alias, when a joined table has the name. In a
+	 * CASE test and in outerRef() the name is the path of an include of the root.
+	 * In the condition of an include it is the key of that include; then, unless
+	 * a table has the name, a relation joined from its source, then from each
+	 * enclosing source.
 	 */
 	const joinedRange = (
 		name: string,
 		relations: RelationRanges,
 		outer: boolean,
+		isAlias: boolean,
 	): ResolvedRange | undefined => {
 		const include = outer ? undefined : mode?.includeOf;
 		const line = include?.line;
 		if (name === include?.publicKey) return line![0];
+		if (line && !isAlias) return undefined;
 		const declared = line
 			? relations.from(line.slice(1), name)
 			: relations.at(name);
@@ -785,8 +789,8 @@ export function resolveConditionContext(
 		const matched = scope.find((r) => r.alias === qualifier);
 		const relations = relationsIn(scope, outer);
 		const exact =
-			(matched && relations?.isIncluded(matched)
-				? joinedRange(qualifier, relations, outer)
+			(relations && (!matched || relations.isIncluded(matched))
+				? joinedRange(qualifier, relations, outer, matched !== undefined)
 				: undefined) ??
 			matched ??
 			(rule === 'alias-first' ? written() : undefined);
