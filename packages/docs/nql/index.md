@@ -2105,6 +2105,24 @@ WITH active_users AS (SELECT users.id, users.username FROM iam_example.users WHE
 
 *(1 row — the final query reads from the `active_users` binding)*
 
+**A named query that has the name of a table replaces that table** in the statements after it, as `WITH` does in SQL. This holds for a source you write and for a relation that reaches the table: a condition such as `some()`, a `flat` join, a relation in a `select`, and the condition of an `update` or a `delete`. The table that a write changes is always the table itself. Use the rule to narrow a table on purpose:
+
+```text
+employees | where active = true | bind employees
+departments | where some(staff, salary > 100) | select id
+```
+
+`staff` reads the active employees only.
+
+Do not give the name of one table to the rows of another. Nothing refuses it, and a write then changes the wrong rows:
+
+```text
+logs | select id | bind departments
+delete from employees where some(department, id = 3) | select id
+```
+
+`department` looks for the key of the employee among the ids of `logs`: when a log has the id 3, the employees of department 3 are deleted, whether that department exists or not. Choose a name that no table has, such as `recent_logs`.
+
 **Related subquery usage** — parenthesized queries can also feed `IN`:
 
 ```nql
