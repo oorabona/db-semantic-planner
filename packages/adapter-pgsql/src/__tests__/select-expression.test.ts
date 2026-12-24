@@ -15,6 +15,7 @@ import {
 	boolFn,
 	caseWhen,
 	cast,
+	col,
 	createOrm,
 	distinct,
 	ExpressionRef,
@@ -25,6 +26,7 @@ import {
 	fn,
 	gt,
 	gte,
+	InvalidOperationError,
 	inArray,
 	inSubquery,
 	isDistinctFrom,
@@ -1567,6 +1569,43 @@ describe('subquery fields and selectExpression leaves (ADR 0011 delivery 6)', ()
 			'SELECT users.id FROM users WHERE users.id = (SELECT max(posts.user_id) FROM posts)',
 			[],
 		]);
+	});
+
+	it('aggregates a selected ColumnRef, and refuses the same name of another table (#1475)', () => {
+		expect(
+			out(column(subquery('posts').select(posts.score).max(posts.score), 'n')),
+		).toEqual([
+			'SELECT users.id, (SELECT max(posts.score) FROM posts) AS n FROM users',
+			[],
+		]);
+		for (const selected of [col('score', 'points'), star()])
+			expect(
+				out(column(subquery('posts').select(selected).max('score'), 'n')),
+			).toEqual([
+				'SELECT users.id, (SELECT max(posts.score) FROM posts) AS n FROM users',
+				[],
+			]);
+		for (const [build, method, aggregated] of [
+			[
+				() => subquery('posts').select(col('id', 'score')).max('score'),
+				'max',
+				'score',
+			],
+			[() => subquery('posts').select('id').max(posts.score), 'max', 'score'],
+			[
+				() => subquery('posts').select('id').count(users.id),
+				'count',
+				'users.id',
+			],
+		] as const) {
+			expect(build).toThrowError(InvalidOperationError);
+			expect(build).toThrowError(
+				expect.objectContaining({
+					code: 'DBSP_E005',
+					message: `Invalid ${method}: subquery('posts') selects 'id' and aggregates '${aggregated}', but an aggregate replaces the selection. Drop .select() and aggregate a column of 'posts'.`,
+				}),
+			);
+		}
 	});
 
 	it('AC14 selectExpression leaves: constants, subqueries and expressions; columns are refused', () => {
