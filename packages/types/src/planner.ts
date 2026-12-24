@@ -163,6 +163,8 @@ export interface IncludePayloadShape {
 	readonly table: string;
 	readonly isToOne: boolean;
 	readonly outputLabel: string;
+	/** The adapter returns the values already read: hydration only places them. */
+	readonly valuesRead?: true;
 	/** Private null-extension witness; never a public payload key. */
 	readonly presence?: {
 		readonly outputLabel: string;
@@ -174,6 +176,8 @@ export interface IncludePayloadShape {
 		readonly publicKey: string;
 		readonly outputLabel: string;
 		readonly readHandling?: NestedOutputReadHandling;
+		/** Adapter-owned: the value travels with its database type, read this way. */
+		readonly typedCell?: Readonly<Record<string, unknown>>;
 	}[];
 	readonly privateFields?: readonly {
 		readonly role: 'node' | 'parent' | 'depth';

@@ -465,7 +465,7 @@ export function generateCreateTable(
 			pkColumns = [rawPk as string];
 		}
 		const pkCols = pkColumns.map((col) => quoteIdentifier(col)).join(', ');
-		const pkName = quoteIdentifier(
+		const pkName = quoteCatalogIdentifier(
 			table.primaryKeyName ?? pgPrimaryKeyName(table.name),
 		);
 		elements.push(`CONSTRAINT ${pkName} PRIMARY KEY (${pkCols})`);

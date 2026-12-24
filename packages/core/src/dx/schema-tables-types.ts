@@ -259,19 +259,6 @@ type ColumnReadOfType<Type, C> = Type extends 'bigint'
 			? MapColumnTypeToTS<Type>
 			: never;
 
-/** Columns whose `primaryKey` is, or may be, true. */
-type PossibleKeyName<T extends TableDef> = {
-	[K in keyof T]-?: true extends Held<T[K], 'primaryKey'> ? K : never;
-}[keyof T];
-
-type CertainKeyName<T extends TableDef> = {
-	[K in keyof T]-?: T[K] extends { readonly primaryKey: true } ? K : never;
-}[keyof T];
-
-type KeyName<T extends TableDef> =
-	| PossibleKeyName<T>
-	| ([CertainKeyName<T>] extends [never] ? 'id' : never);
-
 /**
  * The logical types a declaration can take, one per choice: 'missing' when the
  * target is not in the schema, 'unresolved' when the declaration does not say
@@ -299,12 +286,7 @@ type ResolveInTable<
 				? 'unresolved'
 				: ResolveNamed<S, Table, Name, Depth>
 			: 'unresolved'
-		: ResolveNamed<
-				S,
-				Table,
-				Depth['length'] extends 0 ? KeyName<Table> : 'id',
-				Depth
-			>
+		: ResolveNamed<S, Table, 'id', Depth>
 	: never;
 
 type ResolveNamed<

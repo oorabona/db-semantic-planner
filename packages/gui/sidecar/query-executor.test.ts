@@ -265,6 +265,62 @@ describe('query-executor', () => {
 	});
 });
 
+describe('handleExecuteNQL — included rows', () => {
+	it('shows the text of an included date on each page', async () => {
+		const maxRows = 2;
+		const { ref, schema } = await import('@dbsp/core');
+		const model = schema({
+			shops: { id: { type: 'integer', primaryKey: true } },
+			sales: {
+				id: { type: 'integer', primaryKey: true },
+				shopId: ref('shops', { inverse: 'sales' }),
+				day: 'date',
+			},
+		}).model;
+		const mod = await import('./query-executor.js');
+		const row = (id: number, day: string) => ({
+			id,
+			sales_json: [{ day: `(1082,${day})` }],
+		});
+		const fields = [{ name: 'id' }, { name: 'sales_json' }];
+		const query = vi
+			.fn()
+			.mockResolvedValueOnce({
+				rows: Array.from({ length: maxRows + 1 }, (_, index) =>
+					row(index + 1, index === 1 ? '2026-01-04' : '2026-01-02'),
+				),
+				fields,
+			})
+			.mockResolvedValue({
+				rows: [row(maxRows + 1, '2026-01-03'), row(maxRows + 2, '2026-01-05')],
+				fields,
+			});
+		const first = await mod.handleExecuteNQL(
+			{
+				connectionId: 'c1',
+				nql: 'shops | order by id | select id, sales.day',
+				maxRows,
+			},
+			() => ({ query }) as never,
+			async () => model,
+		);
+		expect(first.rows).toHaveLength(maxRows);
+		expect(first.rows.slice(0, 2)).toEqual([
+			{ id: 1, sales_json: [{ day: '2026-01-02' }] },
+			{ id: 2, sales_json: [{ day: '2026-01-04' }] },
+		]);
+		const next = await mod.handleFetchMore(
+			{ cursorId: first.cursorId!, maxRows: 2 },
+			() => ({ query }) as never,
+		);
+		expect(next.rows).toEqual([
+			{ id: maxRows + 1, sales_json: [{ day: '2026-01-03' }] },
+			{ id: maxRows + 2, sales_json: [{ day: '2026-01-05' }] },
+		]);
+		expect(query.mock.lastCall?.[0]).toContain('OFFSET 2');
+	});
+});
+
 const mutationCases: [string, string, unknown[]][] = [
 	[
 		"update users set name = 'x' where some(posts as p, p.id = id)",

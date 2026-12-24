@@ -569,6 +569,24 @@ function fieldRead(
 	return js === undefined ? {} : { bigint: js, decimal: js };
 }
 
+function payloadColumnByLabel(
+	shape: IncludePayloadShape,
+	label: string,
+):
+	| {
+			readonly table: string;
+			readonly column: IncludePayloadShape['columns'][number];
+	  }
+	| undefined {
+	const column = shape.columns.find(({ outputLabel }) => outputLabel === label);
+	if (column !== undefined) return { table: shape.table, column };
+	for (const child of shape.children) {
+		const found = payloadColumnByLabel(child, label);
+		if (found !== undefined) return found;
+	}
+	return undefined;
+}
+
 function nestedIncludeSlots(
 	children: readonly IncludePayloadShape[],
 ): readonly import('./result-projection.js').NestedIncludeSlot[] {
@@ -2945,15 +2963,15 @@ export class PlanCompiler {
 				const name = (target as { ResTarget?: { name?: string } }).ResTarget
 					?.name;
 				if (name !== undefined) {
-					const column = shape?.columns.find(
-						(candidate) => candidate.outputLabel === name,
-					);
+					// A lateral include also emits the columns of its nested includes.
+					const owned = shape && payloadColumnByLabel(shape, name);
+					const column = owned?.column;
 					const handling = column?.readHandling;
 					const sourceTarget =
-						shape === undefined
+						owned === undefined
 							? undefined
 							: resolveRelationTarget(
-									queryLocal(shape.table),
+									queryLocal(owned.table),
 									this.createHandlerContext(plan),
 								);
 					const inherited =
@@ -2964,7 +2982,7 @@ export class PlanCompiler {
 					const physical =
 						sourceTarget?.cteName === undefined && column !== undefined
 							? this.model
-									?.getTable(shape!.table)
+									?.getTable(owned!.table)
 									?.columns.find(
 										(candidate) => candidate.name === column.logicalName,
 									)
@@ -2996,7 +3014,7 @@ export class PlanCompiler {
 								? {
 										descriptor: {
 											outputKey: name,
-											source: modelColumnReadSource(shape!.table, physical),
+											source: modelColumnReadSource(owned!.table, physical),
 											shape: { kind: 'scalar', cardinality: 'one' },
 											producerColumn: physical,
 										},
