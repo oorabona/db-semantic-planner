@@ -15,11 +15,15 @@ import type {
 	PgMigrateRefusal,
 	PgMigrateRefusalChange,
 	PgMigrateResult,
+	readPgObservationContextFromClient,
+	readPgObservationContextFromLessor,
 } from '@dbsp/adapter-pgsql';
 import {
+	comparePgDatabaseSchema,
 	type MigratePgInternalBaseOptions,
 	type MigratePgInternalCheckOptions,
 	type MigratePgInternalOptions,
+	type MigratePgInternalTarget,
 	migratePgInternal,
 } from '@dbsp/adapter-pgsql/internal';
 
@@ -74,12 +78,32 @@ function runInternalMigration(
 	const options: MigratePgInternalOptions = { initialize: 'pristine' };
 	// @ts-expect-error a logical model has no target schema until the caller names one
 	void migratePgInternal(pool, model, options);
-	return migratePgInternal(pool, model, {
-		...options,
-		schema: 'internal_target',
-	});
+	const checkOptions: MigratePgInternalCheckOptions = { mode: 'check' };
+	// @ts-expect-error a check needs the same target
+	void migratePgInternal(pool, model, checkOptions);
+	// @ts-expect-error the options carry the target, so they cannot be omitted
+	void migratePgInternal(pool, model);
+	const target: MigratePgInternalTarget = { schema: 'internal_target' };
+	return migratePgInternal(pool, model, { ...options, ...target });
 }
 void runInternalMigration;
+
+function readWithoutTarget(
+	adapter: Parameters<typeof comparePgDatabaseSchema>[0],
+	model: PgMigrateProgram['physical']['model'],
+	client: Parameters<typeof readPgObservationContextFromClient>[0],
+	lessor: Parameters<typeof readPgObservationContextFromLessor>[0],
+) {
+	// @ts-expect-error a live comparison needs its options
+	void comparePgDatabaseSchema(adapter, model);
+	// @ts-expect-error a live comparison needs its target schema
+	void comparePgDatabaseSchema(adapter, model, {});
+	// @ts-expect-error a context read needs its target schema
+	void readPgObservationContextFromClient(client);
+	// @ts-expect-error a context read needs its target schema
+	void readPgObservationContextFromLessor(lessor);
+}
+void readWithoutTarget;
 
 const compileOnlyOptions: PgCompileOnlyAdapterOptions = {};
 void compileOnlyOptions;

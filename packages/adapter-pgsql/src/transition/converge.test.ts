@@ -770,15 +770,15 @@ afterEach(() => {
 });
 
 describe('migratePgInternal refusal boundary', () => {
-	it.each([{}, { schema: undefined }, { schema: '' }])(
+	it.each([[], [{}], [{ schema: undefined }], [{ schema: '' }]])(
 		'refuses a logical model without a target schema before connecting: %j',
-		async (options) => {
+		async (...options: readonly unknown[]) => {
 			const pool = poolFor();
 			await expect(
 				Reflect.apply(migratePgInternal, undefined, [
 					pool,
 					emptyModel(),
-					options,
+					...options,
 				]),
 			).rejects.toThrow('PgPhysicalModel schema must be a non-empty string.');
 			expect(pool.connect).not.toHaveBeenCalled();

@@ -148,6 +148,13 @@ describe('PostgreSQL transition observation issuer', () => {
 				]),
 			).rejects.toThrow(refusal);
 			await expect(
+				Reflect.apply(readPgObservationContextFromClient, undefined, [
+					createTestTransitionSession({ query }),
+					schema,
+					{ schema: 'tenant', table: 'users', column: 'id' },
+				]),
+			).rejects.toThrow(refusal);
+			await expect(
 				Reflect.apply(readPgObservationContextFromLessor, undefined, [
 					createTransitionLessor(acquire),
 					schema,
@@ -1339,39 +1346,76 @@ describe('PostgreSQL transition observation issuer', () => {
 		);
 	});
 
-	it('takes the schema from the observed object and reports the real search path', async () => {
-		const answers: readonly (readonly [string, Record<string, unknown>[]])[] = [
-			['pg_control_system', [{ system_identifier: 'system-1' }]],
-			['SELECT d.oid::text', [{ database_oid: '5' }]],
-			['SELECT n.nspname', [{ name: 'tenant', oid: '2200' }]],
-			[
-				"SELECT current_setting('search_path')",
-				[{ search_path: '""', client_encoding: 'UTF8', timezone: 'UTC' }],
-			],
-			['SHOW client_encoding', [{ client_encoding: 'UTF8' }]],
-			['current_schemas(false)', [{ search_path: [] }]],
-			['SHOW search_path', [{ search_path: '""' }]],
-		];
-		const query = vi.fn(async (sql: string, _params?: readonly unknown[]) => ({
-			rows: answers.find(([part]) => sql.includes(part))?.[1] ?? [],
-		}));
-		const observed = await createPgObservationIssuer().readContext?.(
-			createTestTransitionSession({ query }),
-			context,
-			[
+	it.each([
+		{ resolved: [], shown: '""', reported: [] },
+		{
+			resolved: ['reporting', 'public'],
+			shown: 'reporting, public',
+			reported: ['reporting', 'public'],
+		},
+		{
+			contextSchema: 'context_schema',
+			resolved: ['reporting', 'public'],
+			shown: 'reporting, public',
+			reported: ['context_schema'],
+		},
+	])(
+		'takes the schema from the observed object and reports the search path $reported (context schema $contextSchema)',
+		async ({ contextSchema, resolved, shown, reported }) => {
+			const answers: readonly (readonly [string, Record<string, unknown>[]])[] =
+				[
+					['pg_control_system', [{ system_identifier: 'system-1' }]],
+					['SELECT d.oid::text', [{ database_oid: '5' }]],
+					['SELECT n.nspname', [{ name: 'tenant', oid: '2200' }]],
+					[
+						"SELECT current_setting('search_path')",
+						[{ search_path: shown, client_encoding: 'UTF8', timezone: 'UTC' }],
+					],
+					['SHOW client_encoding', [{ client_encoding: 'UTF8' }]],
+					['current_schemas(false)', [{ search_path: resolved }]],
+					['SHOW search_path', [{ search_path: shown }]],
+					['SHOW server_version_num', [{ server_version_num: '180000' }]],
+					['current_database() AS database_id', [{ database_id: 'db' }]],
+					['current_user AS current_user', [{ current_user: 'owner' }]],
+					[
+						'SHOW standard_conforming_strings',
+						[{ standard_conforming_strings: 'on' }],
+					],
+					["SET client_encoding TO 'UTF8'", []],
+					['pg_extension', []],
+					['datlocprovider', [{}]],
+					['has_schema_privilege', [{}]],
+				];
+			const query = vi.fn(async (sql: string, _params?: readonly unknown[]) => {
+				const answer = answers.find(([part]) => sql.includes(part));
+				if (answer === undefined) throw new Error(`unexpected query: ${sql}`);
+				return { rows: answer[1] };
+			});
+			const observed = await createPgObservationIssuer().readContext?.(
+				createTestTransitionSession({ query }),
 				{
-					kind: ENUM_LABEL_VISIBLE_OBSERVATION,
-					scope: [],
-					detail: { schema: 'tenant', type: 'status', label: 'pending' },
+					...context,
+					...(contextSchema === undefined
+						? {}
+						: { targetSchema: contextSchema }),
 				},
-			],
-		);
-		expect(observed?.targetSchema).toBe('tenant');
-		expect(observed?.searchPath).toEqual([]);
-		expect(
-			query.mock.calls.find(([sql]) => sql.startsWith('SELECT n.nspname'))?.[1],
-		).toEqual([['tenant']]);
-	});
+				[
+					{
+						kind: ENUM_LABEL_VISIBLE_OBSERVATION,
+						scope: [],
+						detail: { schema: 'tenant', type: 'status', label: 'pending' },
+					},
+				],
+			);
+			expect(observed?.targetSchema).toBe('tenant');
+			expect(observed?.searchPath).toEqual(reported);
+			expect(
+				query.mock.calls.find(([sql]) =>
+					sql.startsWith('SELECT n.nspname'),
+				)?.[1],
+			).toEqual([['tenant']]);
+		},
+	);
 
 	it('reads target-scoped privilege facts into context when a target is known', async () => {
 		const contextFromDb = await readPgObservationContextFromClient(

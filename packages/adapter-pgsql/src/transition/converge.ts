@@ -59,6 +59,7 @@ import { mapColumnType } from '../ddl/type-mapping.js';
 import {
 	createPgPhysicalModel,
 	type PgPhysicalModel,
+	PgPhysicalModelInputError,
 } from '../physical-model/index.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import { escapeDiagnosticText } from '../validate.js';
@@ -2655,6 +2656,8 @@ export async function migratePgInternal(
 	options: (MigratePgInternalOptions | MigratePgInternalCheckOptions) &
 		MigratePgInternalTarget,
 ): Promise<PgMigrateResult | PgMigrateCheckResult> {
+	if (typeof options?.schema !== 'string' || options.schema.length === 0)
+		throw new PgPhysicalModelInputError('schema');
 	rejectApplicationStepsOnDollarUserSchema(options);
 	const physical = createPgPhysicalModel({
 		mode: 'logical',

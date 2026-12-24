@@ -1730,7 +1730,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 			},
 		);
 
-		it('R6 qualifies the default public catalogue even behind a shadow index', async () => {
+		it('R6 qualifies an explicit public target even behind a shadow index', async () => {
 			const pool = await getTestPool();
 			const client = await pool.connect();
 			const shadow = `${SCHEMA}_public_shadow`;

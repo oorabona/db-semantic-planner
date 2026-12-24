@@ -499,20 +499,27 @@ async function prove(manualOperation: PhysicalOperation) {
 }
 
 describe('ManualSql operation runtime', () => {
-	it('refuses a proof context without a target schema before the database', async () => {
-		const { targetSchema: _targetSchema, ...untargeted } = context;
-		const opaqueClient = { query: vi.fn() };
-		await expect(
-			createManualSqlOperationRuntime().observeContext?.(
-				{ opaqueClient } as never,
-				operation(),
-				untargeted,
-			),
-		).rejects.toThrow(
-			'ManualSql execution requires a proof context with a target schema; read the context for the schema the SQL targets',
-		);
-		expect(opaqueClient.query).not.toHaveBeenCalled();
-	});
+	it.each([
+		['another search path', ['tenant']],
+		['an empty search path', []],
+	])(
+		'refuses a proof context with %s and no target schema before the database',
+		async (_case, searchPath) => {
+			const { targetSchema: _targetSchema, ...rest } = context;
+			const untargeted = { ...rest, searchPath };
+			const opaqueClient = { query: vi.fn() };
+			await expect(
+				createManualSqlOperationRuntime().observeContext?.(
+					{ opaqueClient } as never,
+					operation(),
+					untargeted,
+				),
+			).rejects.toThrow(
+				'ManualSql execution requires a proof context with a target schema; read the context for the schema the SQL targets',
+			);
+			expect(opaqueClient.query).not.toHaveBeenCalled();
+		},
+	);
 
 	it('rejects multi-statement escape-hatch SQL while allowing embedded semicolons in literals and comments', () => {
 		expectStatementRejected(

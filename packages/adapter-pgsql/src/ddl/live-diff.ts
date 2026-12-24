@@ -40,6 +40,7 @@ import {
 import {
 	createPgPhysicalModel,
 	type PgPhysicalModel,
+	PgPhysicalModelInputError,
 	recordedIndexSpellings,
 } from '../physical-model/index.js';
 import {
@@ -766,6 +767,8 @@ export async function comparePgDatabaseSchema(
 	desired: ModelIR,
 	options: ComparePgDatabaseSchemaOptions,
 ): Promise<SchemaDiff> {
+	if (typeof options?.schema !== 'string' || options.schema.length === 0)
+		throw new PgPhysicalModelInputError('schema');
 	const physicalDesired =
 		options?.physicalIndexModel ??
 		(options?.dbCasing === undefined

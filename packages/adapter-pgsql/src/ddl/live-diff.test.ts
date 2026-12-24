@@ -588,7 +588,41 @@ describe('assertNoRepeatedExpressionSurfaceDrift', () => {
 });
 
 describe('comparePgDatabaseSchema', () => {
-	it('keeps the public comparison target when the adapter has another default', async () => {
+	it.each([
+		['no options', []],
+		['no schema', [{ canonicalizeExpressions: false }]],
+		['an empty schema', [{ schema: '', canonicalizeExpressions: false }]],
+	])(
+		'refuses a comparison with %s before introspection',
+		async (_case, options) => {
+			const introspect = vi.fn(async () => makeModel([]));
+			await expect(
+				Reflect.apply(comparePgsqlDatabaseSchemaForPhysicalModel, undefined, [
+					{ introspect } as unknown as PgAdapter,
+					makeModel([]),
+					...options,
+				]),
+			).rejects.toThrow('PgPhysicalModel schema must be a non-empty string.');
+			expect(introspect).not.toHaveBeenCalled();
+		},
+	);
+
+	it('names the target schema when two declared tables share a physical name', async () => {
+		const introspect = vi.fn(async () => makeModel([]));
+		await expect(
+			comparePgsqlDatabaseSchemaForPhysicalModel(
+				{ introspect } as unknown as PgAdapter,
+				makeModel([
+					makeTable({ name: 'orderLines' }),
+					makeTable({ name: 'order_lines' }),
+				]),
+				{ schema: 'tenant', dbCasing: 'snake_case' },
+			),
+		).rejects.toThrow(/ schema "tenant": "order_lines" is claimed by /);
+		expect(introspect).not.toHaveBeenCalled();
+	});
+
+	it('compares the explicit public schema when the adapter has another default', async () => {
 		const desired = makeModel([makeTable({ name: 'public_table' })]);
 		const tenant = makeModel([makeTable({ name: 'tenant_table' })]);
 		const introspect = vi.fn(async (options?: { schema?: string }) =>
