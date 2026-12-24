@@ -1642,24 +1642,11 @@ export function resolveConditionContext(
 			allocator.recursivePredicates.splice(recursiveIndex, 0, resolved);
 		return resolved;
 	};
-	/** The relation path whose EXISTS the right side is written into, if any. */
-	let besidePath: string | undefined;
 	/** HAVING's own level: not inside an aggregate FILTER or an absorbed body. */
-	const havingAlias = (
-		name: string,
-		ranges: readonly ResolvedRange[],
-	): HavingAggregate | undefined => {
-		const aggregate =
-			filterDepth === 0 && ranges === visible
-				? mode?.havingAliases?.get(name)
-				: undefined;
-		// The path's EXISTS is a query of its own, where SQL refuses count(*).
-		if (aggregate && besidePath !== undefined)
-			throw new Error(
-				`HAVING alias '${name}' names an aggregate; it cannot be compared with the relation path '${besidePath}'.`,
-			);
-		return aggregate;
-	};
+	const aliasActive = (ranges: readonly ResolvedRange[]): boolean =>
+		mode?.havingAliases !== undefined &&
+		filterDepth === 0 &&
+		ranges === visible;
 	const aggregateOperand = (
 		aggregate: HavingAggregate,
 		enclosing: readonly (readonly ResolvedRange[])[],
@@ -1682,7 +1669,9 @@ export function resolveConditionContext(
 		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
 	): ResolvedExpression | undefined => {
-		const aggregate = havingAlias(name, ranges);
+		const aggregate = aliasActive(ranges)
+			? mode!.havingAliases!.get(name)
+			: undefined;
 		if (!aggregate) return undefined;
 		const operand = aggregateOperand(aggregate, enclosing);
 		return {
@@ -2074,8 +2063,8 @@ export function resolveConditionContext(
 			}
 		}
 		const alias =
-			moved === undefined && 'field' in node
-				? havingAlias(node.field, ranges)
+			moved === undefined && 'field' in node && aliasActive(ranges)
+				? mode!.havingAliases!.get(node.field)
 				: undefined;
 		if (
 			alias &&
@@ -2176,15 +2165,8 @@ export function resolveConditionContext(
 				return rightColumn(value.column, value.outer === true);
 			return parameter(value, cast);
 		};
-		const rhs = (value: unknown, cast: ResolvedCast): ResolvedRhs => {
-			const previous = besidePath;
-			if (moved && 'field' in node) besidePath = node.field;
-			try {
-				return inFrame(at.frame, () => rightOperand(value, cast));
-			} finally {
-				besidePath = previous;
-			}
-		};
+		const rhs = (value: unknown, cast: ResolvedCast): ResolvedRhs =>
+			inFrame(at.frame, () => rightOperand(value, cast));
 		switch (node.kind) {
 			case 'comparison':
 				return {

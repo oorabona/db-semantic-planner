@@ -2692,7 +2692,7 @@ it('the right side beside a relation path reads the row the condition is written
 			);
 			CREATE TABLE badges (id integer PRIMARY KEY, name text NOT NULL, employee_id integer NOT NULL REFERENCES employees(id));
 			INSERT INTO departments VALUES (1, 'ada'), (2, 'south');
-			INSERT INTO employees VALUES (1, 'ada', 1, NULL), (2, 'bob', 1, 1), (3, 'south', 1, 2), (4, 'bob', 2, 2);
+			INSERT INTO employees VALUES (1, 'ada', 1, NULL), (2, 'bob', 1, 1), (3, 'south', 1, 2), (4, 'bob', 2, 2), (5, 'ada', 2, 2);
 			INSERT INTO badges VALUES (10, 'ada', 2), (11, 'bob', 2), (12, 'x', 1), (13, 'south', 3), (14, 'zed', 4);
 		`);
 		const id = { type: 'integer', primaryKey: true } as const;
@@ -2738,7 +2738,7 @@ it('the right side beside a relation path reads the row the condition is written
 		// A manager, at any level, has the name of the employee.
 		expect(
 			await found('employees', eq('allManagers.name', ref('name'))),
-		).toEqual([4]);
+		).toEqual([4, 5]);
 
 		// In a body, the row is the badge, and outerRef() the employee.
 		expect(
@@ -2755,6 +2755,15 @@ it('the right side beside a relation path reads the row the condition is written
 				}),
 			),
 		).toEqual([1]);
+		// The same where the body is reached through the other end of a relation.
+		expect(
+			await found(
+				'badges',
+				exists('owner', {
+					where: eq('manager.department.name', outerRef('name')),
+				}),
+			),
+		).toEqual([10]);
 		// The relations of a filter are not queries: outerRef() is the badge.
 		expect(
 			await found('badges', {
@@ -2825,6 +2834,16 @@ it('the right side beside a relation path reads the row the condition is written
 				.having(named)
 				.all(),
 		).toEqual([{ name: 'ada' }]);
+		// The department has the number of its employees: the count is the group's.
+		expect(
+			await orm
+				.select('employees')
+				.columns(['department_id'])
+				.groupBy(['department_id'])
+				.count('id', 'total')
+				.having(eq('department.id', exprRef('total')))
+				.all(),
+		).toMatchObject([{ department_id: 2 }]);
 
 		// Writes change the same rows, the guard of an upsert included.
 		const names = async () =>
@@ -2833,7 +2852,13 @@ it('the right side beside a relation path reads the row the condition is written
 			).rows.map((row) => `${row.id} ${row.name}`);
 		await client.query('SAVEPOINT seeded');
 		await orm.update('employees').set({ name: 'hit' }).where(named).execute();
-		expect(await names()).toEqual(['1 hit', '2 bob', '3 south', '4 bob']);
+		expect(await names()).toEqual([
+			'1 hit',
+			'2 bob',
+			'3 south',
+			'4 bob',
+			'5 ada',
+		]);
 		await client.query('ROLLBACK TO seeded');
 		await orm
 			.upsert('employees')
@@ -2844,7 +2869,13 @@ it('the right side beside a relation path reads the row the condition is written
 			.onConflict(['id'])
 			.doUpdate({ name: 'hit' }, named)
 			.execute();
-		expect(await names()).toEqual(['1 hit', '2 bob', '3 south', '4 bob']);
+		expect(await names()).toEqual([
+			'1 hit',
+			'2 bob',
+			'3 south',
+			'4 bob',
+			'5 ada',
+		]);
 		await client.query('ROLLBACK TO seeded');
 		await orm
 			.delete('badges')

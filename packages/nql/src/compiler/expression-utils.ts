@@ -931,13 +931,13 @@ function conditionRows(
 	ctx: CompilerContext,
 ): readonly PredicateScope[] | undefined {
 	const around = [...(ctx.quantifiers ?? [])].reverse();
-	const rows = [
-		...around.map(({ target, alias }) => ({ table: target, alias })),
-		{ table: around.at(-1)?.source ?? ctx.currentFromTable, alias: undefined },
-	];
-	return rows.every((row): row is PredicateScope => row.table !== undefined)
-		? rows
-		: undefined;
+	const rows: PredicateScope[] = [];
+	for (const { target, alias } of around) {
+		if (target === undefined) return undefined;
+		rows.push({ table: target, alias });
+	}
+	const start = around.at(-1)?.source ?? ctx.currentFromTable;
+	return start === undefined ? undefined : [...rows, { table: start }];
 }
 
 function validateNamedField(ctx: CompilerContext, named: ConditionName): void {

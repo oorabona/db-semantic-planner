@@ -172,9 +172,9 @@ orm.select('employees').where(exists('department', { where: eq('name', ref('code
 
 | Condition written | `ref('name')` | `outerRef('name')` |
 |---|---|---|
-| in the `where` of a query, an `update`, a `delete`, in `having` or a `caseWhen()` | that query's row | refused: no query is around |
+| in a statement's own `where`, `having`, `caseWhen()` or `filter()` | the row of the statement | refused: no query is around |
 | in the `where` of `exists()`, `some()`, `every()`, `none()` | the related row | the row the predicate is written on |
-| in the `where` of a subquery | the subquery's row | the row of the enclosing query |
+| in the same places of a subquery | the subquery's row | the row of the enclosing query |
 | in the `on` of a join | the row of the first table | the joined row |
 
 A condition inside the right side, in a `caseWhen()` or a subquery, does not see the row that the path on the left
@@ -182,8 +182,10 @@ reached either: `orm.tables.employees.department.name` opens a department of its
 on both sides, write the condition in `exists()`.
 
 The `where` of a query does not see an included relation by name: `ref('profile.id')` needs `.join('profile')` there.
-Inside a body, `outerRef('profile.id')` reads a relation included with a join. In `having`, the alias of an aggregate
-can be compared with a column, not with a relation path.
+Inside a body, `outerRef('profile.id')` reads a relation included with a join.
+
+In `having`, the alias of an aggregate can be compared with a relation path when the aggregate reads a column:
+`count('id', 'total')`. The path is an `EXISTS`, and PostgreSQL refuses a `count(*)` in it.
 
 ### Object filters and a `kind` column
 
