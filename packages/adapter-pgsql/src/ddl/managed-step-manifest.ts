@@ -913,6 +913,7 @@ export function assertDeclarableChangeKind(
 	| 'partition_change'
 	| 'undeclared_partition'
 	| 'enum_value_removal'
+	| 'enum_value_order'
 	| 'extension_schema_mismatch'
 	| 'unique_constraint_mismatch'
 > {
@@ -923,6 +924,7 @@ export function assertDeclarableChangeKind(
 		case 'partition_change':
 		case 'undeclared_partition':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
 			throw new Error(
@@ -1157,6 +1159,7 @@ export function addressForChange(input: {
 		case 'partition_change':
 		case 'undeclared_partition':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
 			throw new Error(
