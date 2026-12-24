@@ -82,17 +82,18 @@ export function lowerNumber(written: string, negative = false): LoweredNumber {
 
 /**
  * Lower a number literal written where an expression goes, which becomes a
- * constant. PostgreSQL reads `7.0` as numeric and `7` as integer, and
- * `salary / 7` drops the remainder, so a whole number written with a point
- * keeps its digits.
+ * constant. PostgreSQL reads its type and its scale from the digits: `7.0` is
+ * numeric, `7` is integer, and `100 * 1.50` is `150.00`. So a number written
+ * with a point keeps its digits.
  */
 export function constantNumber(
 	written: string,
 	negative = false,
 ): LoweredNumber {
-	return written.includes('.') && wholeCount(written) !== undefined
-		? { exactNumber: negative ? `-${written}` : written }
-		: lowerNumber(written, negative);
+	const [whole = '', fraction] = written.split('.');
+	if (fraction === undefined) return lowerNumber(written, negative);
+	const digits = `${whole.slice(skipLeadingZeros(whole)) || '0'}.${fraction}`;
+	return { exactNumber: negative ? `-${digits}` : digits };
 }
 
 /** The value to bind for a lowered number: an exact number is bound as text. */

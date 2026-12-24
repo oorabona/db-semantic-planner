@@ -3900,9 +3900,9 @@ describe('CASE expression enhancements', () => {
 		const { sql, params } = nqlToSQLWithParams(
 			'employees | select case when salary > 50000 then salary * 1.1 else salary end as adjusted',
 		);
-		expect(sql).toContain('case when');
-		// salary should be a column ref in THEN and ELSE, with arithmetic
-		expect(sql).toMatch(/employees\.salary\s*\*\s*1\.1/);
+		expect(sql).toBe(
+			'select case when employees.salary > $1 then employees.salary * 1.1 else employees.salary end as adjusted from employees',
+		);
 		expect(params).toEqual([50000]);
 	});
 

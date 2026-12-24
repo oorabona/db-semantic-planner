@@ -40,6 +40,16 @@ const SEED = [
 	{ id: 2, name: 'bob', level: 7, salary: 200, meta: {} },
 ];
 
+// Every group below creates this schema again, so it goes after the last one.
+afterAll(async () => {
+	try {
+		const pool = await getTestPool();
+		await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
+	} finally {
+		await closeTestDb();
+	}
+});
+
 describe('NQL value expressions (#1815)', () => {
 	beforeEach(async () => {
 		const pool = await getTestPool();
@@ -57,12 +67,6 @@ describe('NQL value expressions (#1815)', () => {
 				(1, 'ann', 5, 100, '{}'),
 				(2, 'bob', 7, 200, '{}');
 		`);
-	});
-
-	afterAll(async () => {
-		const pool = await getTestPool();
-		await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
-		await closeTestDb();
 	});
 
 	it('sends arithmetic assigned to a jsonb column as SQL, so PostgreSQL refuses it and the row stays intact', async () => {
@@ -299,6 +303,21 @@ describe('a number inside an NQL expression is a constant PostgreSQL types (#183
 		['round(salary / -7.0, 2)', 'round(employees.salary / -7.0, 2)', '-14.29'],
 		['salary / 7', 'employees.salary / 7', 14],
 		['5.0', '5.0', '5.0'],
+		// The scale of a constant is part of its value.
+		['salary * 1.50', 'employees.salary * 1.50', '150.00'],
+		['round(7.0, 2)', 'round(7.0, 2)', '7.00'],
+		// The point counts beyond the integers JavaScript can hold too.
+		[
+			'round(salary / 9007199254740993.0, 20)',
+			'round(employees.salary / 9007199254740993.0, 20)',
+			'0.00000000000001110223',
+		],
+		['salary / 9007199254740993', 'employees.salary / 9007199254740993', 0n],
+		[
+			'case when salary > 1.0 * 5 then 7.0 else 0 end',
+			'CASE WHEN employees.salary > (1.0 * 5) THEN 7.0 ELSE 0 END',
+			'7.0',
+		],
 	])('selects %s', async (written, constant, value) => {
 		const db = await orm();
 		const query = db.nql([
@@ -320,6 +339,52 @@ describe('a number inside an NQL expression is a constant PostgreSQL types (#183
 		});
 		expect(await query.all()).toEqual([{ n: '0.5' }]);
 	});
+
+	it.each([
+		[
+			'lag(salary, 1, -7.0) over (order by id)',
+			'lag(employees.salary, $1, -7.0) OVER (ORDER BY employees.id ASC)',
+			'-7.0',
+		],
+		[
+			'coalesce(lead(salary, 1, 0.50) over (order by id), 0)',
+			'COALESCE(lead(employees.salary, $1, 0.50) OVER (ORDER BY employees.id ASC), 0)',
+			'0.50',
+		],
+	])('takes the default in %s as written', async (written, constant, value) => {
+		const db = await orm();
+		const query = db.nql([
+			`employees | select ${written} as n`,
+		] as unknown as TemplateStringsArray);
+		expect(query.dump()).toMatchObject({
+			sql: `SELECT ${constant} AS n FROM ${SCHEMA}.employees`,
+			params: [1],
+		});
+		expect(await query.all()).toEqual([{ n: value }]);
+	});
+
+	it.each([
+		['coalesce(name, 0)', "coalesce(name, '0')", '0'],
+		[
+			'lag(name, 1, 0) over (order by id)',
+			"lag(name, 1, '0') over (order by id)",
+			'0',
+		],
+	])(
+		'takes the digits of %s quoted beside text',
+		async (bare, quoted, value) => {
+			await (await getTestPool()).query(
+				`UPDATE ${SCHEMA}.employees SET name = NULL`,
+			);
+			const db = await orm();
+			const query = (text: string) =>
+				db.nql([
+					`employees | select ${text} as n`,
+				] as unknown as TemplateStringsArray);
+			await expect(query(bare).all()).rejects.toBeInstanceOf(Error);
+			expect(await query(quoted).all()).toEqual([{ n: value }]);
+		},
+	);
 
 	it('assigns and compares with a decimal in arithmetic', async () => {
 		const db = await orm();
@@ -413,12 +478,6 @@ describe('NQL number literals keep the value written (#1628)', () => {
 				(3, -9007199254740993, -0.1234567890123456789, 7, null, null),
 				(4, -9007199254740992, -0.12345678901234568, 7, null, '"9007199254740993"');
 		`);
-	});
-
-	afterAll(async () => {
-		const pool = await getTestPool();
-		await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
-		await closeTestDb();
 	});
 
 	it.each([
@@ -846,11 +905,11 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		['5', '5', 5],
 		['10.5', '10.5', 10.5],
 		['0.1', '0.1', 0.1],
-		['0.0000001', '1e-7', 0.0000001],
-		['1.50', '1.5', 1.5],
+		['0.0000001', '0.0000001', 0.0000001],
+		['1.50', '1.50', 1.5],
 		['007', '7', 7],
 	])(
-		'keeps %s the JavaScript number it was',
+		'binds %s as a JavaScript number and writes its digits in an expression',
 		async (written, constant, value) => {
 			const db = await readingsOrm();
 			const query = db.nql([
