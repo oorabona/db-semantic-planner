@@ -3417,7 +3417,7 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 				o
 					.delete('employees')
 					.where(
-						rawExists(
+						existsSubquery(
 							active.select('employees').where(and(eq('id', 1), below(3))),
 						),
 					),
@@ -3640,8 +3640,8 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 			['recursive-set'],
 		],
 		[
-			'A22: the body of a rawExists',
-			() => all(rawExists(o.select('employees').where(below(3)))),
+			'A22: the body of an existsSubquery',
+			() => all(existsSubquery(o.select('employees').where(below(3)))),
 			'SELECT employees.* FROM employees WHERE EXISTS (SELECT 1 FROM employees AS employees_sq WHERE EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS DISTINCT FROM NULL AND employees_exists_0.id = $1 UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS DISTINCT FROM NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees_sq.id AND employees_exists_0_walk.key IS DISTINCT FROM employees_sq.id))',
 			[3],
 			['recursive-set'],
@@ -3909,7 +3909,7 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 			'A8: a delete guarded by a body without its filters',
 			() =>
 				o.delete('employees').where(
-					rawExists(
+					existsSubquery(
 						active
 							.withoutDefaultFilters()
 							.select('employees')

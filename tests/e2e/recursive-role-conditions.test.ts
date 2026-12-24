@@ -15,6 +15,7 @@ import {
 	eq,
 	every,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gte,
@@ -31,7 +32,6 @@ import {
 	outerRef,
 	param,
 	planRecursive,
-	rawExists,
 	ref,
 	schema,
 	some,
@@ -290,8 +290,8 @@ describe('every level of the hierarchy is tested', () => {
 			[1, 2],
 		],
 		[
-			'rawExists()',
-			() => rawExists(subquery('settings').where(eq('value', 3)) as Any),
+			'existsSubquery()',
+			() => existsSubquery(subquery('settings').where(eq('value', 3)) as Any),
 			perRow('the condition holds a subquery'),
 			[1, 2, 3],
 		],
@@ -436,7 +436,7 @@ describe('every level of the hierarchy is tested', () => {
 	it('A8: a delete guarded by a filtered read builder', async () => {
 		await load(chain(3, { 2: { active: false } }));
 		const guard = (from: Orm) =>
-			rawExists(
+			existsSubquery(
 				from
 					.select('employees')
 					.where(
@@ -909,7 +909,7 @@ describe('every position that accepts a condition', () => {
 	];
 	beforeEach(() => load(GROUPED));
 
-	it('A22: CASE WHEN and the body of a rawExists', async () => {
+	it('A22: CASE WHEN and the body of an existsSubquery', async () => {
 		expect(
 			await orm
 				.select('employees')
@@ -927,7 +927,7 @@ describe('every position that accepts a condition', () => {
 			{ id: 5, above: 0 },
 		]);
 		const body = (id: number) =>
-			rawExists(
+			existsSubquery(
 				orm.select('employees').where(and(eq('id', id), below3())) as Any,
 			);
 		expect(await ids(matching(body(1)))).toEqual([1, 2, 3, 4, 5]);
