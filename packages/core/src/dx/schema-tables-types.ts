@@ -404,7 +404,7 @@ type InferColumnReadType<
 
 /** The values of `type`, and those read from `dbType` that can be sent back. */
 type ColumnSqlOfType<Type, C> = Type extends 'decimal'
-	? number
+	? number | Extract<WritableReadType<StorageReadType<C, never>>, object>
 	:
 			| (Type extends 'bigint'
 					? JsReadOr<C, bigint>

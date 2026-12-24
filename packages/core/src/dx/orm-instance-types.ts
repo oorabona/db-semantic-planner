@@ -263,8 +263,10 @@ type RowToColumnRefs<TTable extends string, TRow, TInputRow> = {
 };
 
 /** The JSON values and arrays that are read, when the column also takes them. */
-type ObjectReadBack<Read, Input> = [Read] extends [Input]
-	? Extract<Read, object>
+type ObjectReadBack<Read, Input> = Read extends object
+	? Read extends Input
+		? Read
+		: never
 	: never;
 
 /** `string` when the column is written as text but read as something else. */

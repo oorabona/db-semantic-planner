@@ -243,9 +243,11 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 		expect(rows.map(({ name }) => name)).toContain('tsvector');
 		const client = await pool.connect();
 		try {
-			const parsed = rows.filter(
-				({ oid }) => client.getTypeParser(oid, 'text')('{1}') !== '{1}',
-			);
+			// Every type without a parser gets the same function.
+			const parserOf = (oid: number) => client.getTypeParser(oid, 'text');
+			const none = parserOf(0);
+			expect(parserOf(23)).not.toBe(none);
+			const parsed = rows.filter(({ oid }) => parserOf(oid) !== none);
 			expect(parsed).toEqual([]);
 		} finally {
 			client.release();
@@ -336,6 +338,20 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 				a27: '{a,NULL}',
 			})
 			.execute();
+		// Each of these rows differs from the filters below by one column.
+		const others = [
+			{ v16: 8 },
+			{ v28: '2 days' },
+			{ a12: [8n, null] },
+			{ a13: ['1234567890.12345678902', null] },
+			{ a27: ['b', null] },
+		];
+		for (const [i, other] of others.entries()) {
+			await orm
+				.insert('samples')
+				.values({ ...row, ...other, ownerId: 10 + i })
+				.execute();
+		}
 		const samples = orm.tables.samples;
 		// @ts-expect-error PostgreSQL does not read the JSON of a plain object
 		orm.insert('samples').values({ ownerId: 4, v28: { days: 1 } });
@@ -348,6 +364,7 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 					eq(samples.a12, [7n, null]),
 					eq(samples.a13, ['1234567890.12345678901', null]),
 					eq(samples.a27, ['a', null]),
+					eq(samples.v28, row.v28),
 				),
 			)
 			.orderBy('ownerId')
@@ -367,7 +384,8 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 			)
 			.orderBy('ownerId')
 			.all();
-		expect(text.map(({ ownerId }) => ownerId)).toEqual([1, 2, 3]);
+		// 12 and 13 differ by a column that this filter does not name.
+		expect(text.map(({ ownerId }) => ownerId)).toEqual([1, 2, 3, 12, 13]);
 	});
 
 	it('keeps the type written when the dbType is widened', () => {

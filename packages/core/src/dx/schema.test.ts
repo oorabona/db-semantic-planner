@@ -647,7 +647,15 @@ describe('bigint js schema validation', () => {
 				either,
 				days: 'int8range',
 				hours: 'tstzrange',
+				small: { type: 'bigint', dbType: 'int4' },
+				flags: { type: 'string', dbType: 'bool[]' },
+				chars: { type: 'integer', dbType: 'char[]' },
+				bytesOfOne: { type: 'integer', dbType: 'pg_catalog.char[]' },
+				moods: { type: 'integer', dbType: 'mood[]' },
+				widened: { type: 'string', dbType: 'int8' as string },
 			},
+			keys: { id: { type: 'integer', dbType: 'int8', primaryKey: true } },
+			links: { key: ref('keys') },
 		} as const);
 		type Expected = {
 			int8: bigint;
@@ -674,6 +682,12 @@ describe('bigint js schema validation', () => {
 			either: boolean | bigint;
 			days: string;
 			hours: string;
+			small: number;
+			flags: (boolean | null)[];
+			chars: (string | null)[];
+			bytesOfOne: number;
+			moods: number;
+			widened: string;
 		};
 		const orm = createOrm({ adapter: createMockAdapter(), schema: db });
 		type Row = Awaited<ReturnType<typeof read>>[number];
@@ -685,6 +699,10 @@ describe('bigint js schema validation', () => {
 		expectTypeOf<{
 			[K in keyof Expected]: Tables[K]['_type'];
 		}>().toEqualTypeOf<Expected>();
+		const readLinks = () => orm.select('links').all();
+		expectTypeOf<
+			Awaited<ReturnType<typeof readLinks>>[number]['key']
+		>().toEqualTypeOf<number | string>();
 		expectTypeOf<
 			ReturnType<IntervalValue['toPostgres']>
 		>().toEqualTypeOf<string>();
@@ -717,7 +735,65 @@ describe('bigint js schema validation', () => {
 		]);
 	});
 
-	it('takes in writes and filters only the read values that PostgreSQL takes back', () => {
+	it('compares a column with the bytes, dates and arrays that it reads', () => {
+		const maybe = { type: 'integer', dbType: 'int4[]', nullable: false } as {
+			type: 'integer';
+			dbType: 'int4[]';
+			nullable: boolean;
+		};
+		const db = schema({
+			samples: {
+				prices: { type: 'decimal', dbType: 'numeric[]' },
+				exactBytes: { type: 'decimal', dbType: 'bytea' },
+				bytes: { type: 'string', dbType: 'bytea', nullable: true },
+				range: 'int4range',
+				ranges: { type: 'text', dbType: 'numrange[]' },
+				dates: { type: 'string', dbType: 'date[]' },
+				maybe,
+			},
+		} as const);
+		const orm = createOrm({ adapter: createMockAdapter(), schema: db });
+		const prices = ['1.20', null];
+		const bytes = new Uint8Array([1]);
+		const dates = [new Date(0), null];
+
+		const { samples } = db.tables;
+		eq(samples.prices, prices);
+		inArray(samples.prices, [prices]);
+		eq(samples.exactBytes, bytes);
+		eq(samples.bytes, bytes);
+		inArray(samples.bytes, [bytes]);
+		eq(samples.range, '[1,3)');
+		eq(samples.ranges, ['[1,3)']);
+		eq(samples.dates, dates);
+		eq(samples.maybe, [1]);
+		// @ts-expect-error a number is not bytes
+		eq(samples.bytes, 1);
+
+		const columns = orm.tables.samples;
+		eq(columns.prices, prices);
+		inArray(columns.prices, [prices]);
+		eq(columns.exactBytes, bytes);
+		eq(columns.bytes, bytes);
+		inArray(columns.bytes, [bytes]);
+		eq(columns.range, '[1,3)');
+		eq(columns.ranges, ['[1,3)']);
+		eq(columns.dates, dates);
+		eq(columns.maybe, [1]);
+		// @ts-expect-error a number is not bytes
+		eq(columns.bytes, 1);
+
+		orm.select('samples').where({ prices });
+		orm.select('samples').where({ bytes });
+		// @ts-expect-error a number is not bytes
+		orm.select('samples').where({ bytes: 1 });
+		expect(eq(columns.prices, prices)).toMatchObject({
+			field: 'samples.prices',
+			value: prices,
+		});
+	});
+
+	it('refuses the JSON values, points and circles read from a column declared string', () => {
 		const db = schema({
 			samples: {
 				id: 'integer',
@@ -725,6 +801,7 @@ describe('bigint js schema validation', () => {
 				jsons: { type: 'string', dbType: 'jsonb[]' },
 				point: { type: 'string', dbType: 'point' },
 				points: { type: 'string', dbType: 'point[]' },
+				circle: { type: 'string', dbType: 'circle' },
 				span: { type: 'string', dbType: 'interval' },
 				document: 'jsonb',
 			},
@@ -740,6 +817,7 @@ describe('bigint js schema validation', () => {
 			jsons: '{}',
 			point: '(1,2)',
 			points: '{"(1,2)"}',
+			circle: '<(1,2),3>',
 			span,
 			document: [],
 		};
@@ -752,6 +830,11 @@ describe('bigint js schema validation', () => {
 		orm.insert('samples').values({ ...accepted, point: { x: 1, y: 2 } });
 		// @ts-expect-error nor from the elements of an array
 		orm.insert('samples').values({ ...accepted, points: [{ x: 1, y: 2 }] });
+		const circle = { x: 1, y: 2, radius: 3 };
+		// @ts-expect-error nor a circle
+		orm.insert('samples').values({ ...accepted, circle });
+		// @ts-expect-error the driver would send [] as {}
+		orm.select('samples').where({ json: [] });
 
 		const { samples } = db.tables;
 		eq(samples.json, '[]');
@@ -765,6 +848,12 @@ describe('bigint js schema validation', () => {
 		inArray(samples.json, [[]]);
 		// @ts-expect-error PostgreSQL does not read a point from this object
 		eq(samples.point, { x: 1, y: 2 });
+		// @ts-expect-error nor from the elements of an array
+		eq(samples.points, [{ x: 1, y: 2 }]);
+		// @ts-expect-error nor a circle
+		inArray(samples.circle, [circle]);
+		// @ts-expect-error the driver would send a nested array
+		eq(samples.jsons, [[1, 2]]);
 
 		const columns = orm.tables.samples;
 		eq(columns.json, '[]');
@@ -778,6 +867,12 @@ describe('bigint js schema validation', () => {
 		inArray(columns.json, [[]]);
 		// @ts-expect-error PostgreSQL does not read a point from this object
 		eq(columns.point, { x: 1, y: 2 });
+		// @ts-expect-error nor from the elements of an array
+		eq(columns.points, [{ x: 1, y: 2 }]);
+		// @ts-expect-error nor a circle
+		inArray(columns.circle, [circle]);
+		// @ts-expect-error the driver would send a nested array
+		eq(columns.jsons, [[1, 2]]);
 	});
 
 	it('rejects decimal bigint mode and floating-storage read modes (#351)', () => {
