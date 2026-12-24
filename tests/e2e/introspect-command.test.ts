@@ -2304,13 +2304,15 @@ void dbSchema.tables.parents.child;
 
 		it('adds a missing constraint that is the only change with apply', async () => {
 			const fixture = await managed();
-			const source = employees(constraint());
+			const source = employees(
+				constraint(", include: ['note'], nullsNotDistinct: true"),
+			);
 			const applied = await run(fixture, 'apply', source, '--format', 'json');
 			expect(JSON.parse(applied.stdout)).toMatchObject({
 				outcome: 'completed',
 			});
 			expect(await definitions(fixture.schema)).toEqual([
-				'employees_pair | UNIQUE (area, code)',
+				'employees_pair | UNIQUE NULLS NOT DISTINCT (area, code) INCLUDE (note)',
 			]);
 			expect(await isManaged(fixture, 'constraint', 'employees_pair')).toBe(
 				true,
@@ -2337,6 +2339,46 @@ void dbSchema.tables.parents.child;
 				'"pair_key" is claimed by CHECK employees.PairKey and UNIQUE constraint employees.pair_key',
 			);
 			expect(await definitions(fixture.schema)).toEqual([]);
+		}, 120_000);
+
+		it('leaves out, with a warning, a constraint that has the computed name of a unique column', async () => {
+			const fixture = await fixtures.prepared('');
+			await fixture.pool.query(
+				`CREATE TABLE "${fixture.schema}".employees (
+					id integer PRIMARY KEY, area integer, code integer, area_code integer,
+					UNIQUE (area, code), UNIQUE (area_code), CONSTRAINT kept UNIQUE (code, area_code))`,
+			);
+			expect(await definitions(fixture.schema)).toEqual([
+				'employees_area_code_key | UNIQUE (area, code)',
+				'employees_area_code_key1 | UNIQUE (area_code)',
+				'kept | UNIQUE (code, area_code)',
+			]);
+			const exported = executeCli(fixture.directory, [
+				'introspect',
+				'--db',
+				fixture.databaseUrl,
+				'--schema-name',
+				fixture.schema,
+				'--out',
+				fixture.schemaFile,
+			]);
+			expect(exported.status).toBe(0);
+			expect(
+				exported.stdout.split('\n').filter((line) => line.includes('left out')),
+			).toEqual([
+				'   ⚠️  UNIQUE constraint "employees_area_code_key" on table "employees" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". Rename it in the database and export again to keep it.',
+			]);
+			const { model } = await loadSchema(fixture.schemaFile);
+			expect(model.getTable('employees')?.uniqueConstraints).toEqual([
+				{ name: 'kept', columns: ['code', 'areaCode'] },
+			]);
+			const verified = await run(
+				fixture,
+				'verify',
+				await readFile(fixture.schemaFile, 'utf8'),
+			);
+			expect(verified.output).toContain('Schema matches database');
+			expect(verified.status).toBe(0);
 		}, 120_000);
 
 		it('leaves the constraint absent and unmanaged when duplicate rows refuse it, then adds it once repaired', async () => {
@@ -2430,12 +2472,12 @@ void dbSchema.tables.parents.child;
 				steps: { operation: { operationKind: string; payload: unknown } }[];
 				declarations: {
 					declarations: {
-						address: { kind: string; name: string; parent?: { name: string } };
+						address: { kind: string; name: string; parent?: unknown };
 						fragment: unknown;
 					}[];
 				};
 			};
-			/** What a plan does and the UNIQUE constraints it declares, whatever schema it is for. */
+			/** What a plan does and what it declares, whatever schema it is for. */
 			const contentsOf = (plan: PlanDocument | undefined, schemaName: string) =>
 				JSON.parse(
 					JSON.stringify({
@@ -2445,17 +2487,16 @@ void dbSchema.tables.parents.child;
 								payload,
 							}),
 						),
-						constraints: plan?.declarations.declarations
-							.filter(({ address }) => address.kind === 'constraint')
-							.map(({ address, fragment }) => ({
-								name: address.name,
-								table: address.parent?.name,
-								fragment,
-							})),
+						declarations: plan?.declarations.declarations.map(
+							({ address, fragment }) => ({ address, fragment }),
+						),
 					}).replaceAll(schemaName, 'S'),
 				) as {
 					operations: unknown[];
-					constraints: { name: string; table: string; fragment: unknown }[];
+					declarations: {
+						address: { kind: string; name: string };
+						fragment: unknown;
+					}[];
 				};
 			/** The declared constraints that a blocked answer names. */
 			const NAMED = [
@@ -2640,24 +2681,30 @@ void dbSchema.tables.parents.child;
 				const live = await planFixture(PAIR);
 				const undeclared = await live.plan();
 				expect(comparable(undeclared)).toEqual(comparable(reference));
-				expect(undeclared.constraints).toEqual(reference.constraints);
+				expect(undeclared.declarations).toEqual(reference.declarations);
 				expect(await live.stored(undeclared.runId)).toEqual({
 					operations: reference.operations,
-					constraints: undeclared.constraints,
+					declarations: undeclared.declarations,
 				});
 				const satisfied = await live.plan([pair]);
 				expect(comparable(satisfied)).toEqual(comparable(reference));
-				expect(satisfied.constraints).toEqual([
+				const isPair = ({ address }: { address: { name: string } }) =>
+					address.name === 'employees_pair';
+				const primaryKey = reference.declarations.find(
+					({ address }) => address.name === 'pk_employees',
+				);
+				expect(satisfied.declarations.filter(isPair)).toEqual([
 					{
-						name: 'employees_pair',
-						table: 'employees',
+						address: { ...primaryKey?.address, name: 'employees_pair' },
 						fragment: { kind: 'unique', ...pair },
 					},
-					...reference.constraints,
 				]);
+				expect(satisfied.declarations.filter((item) => !isPair(item))).toEqual(
+					reference.declarations,
+				);
 				expect(await live.stored(satisfied.runId)).toEqual({
 					operations: reference.operations,
-					constraints: satisfied.constraints,
+					declarations: satisfied.declarations,
 				});
 			}, 120_000);
 
@@ -2676,7 +2723,7 @@ void dbSchema.tables.parents.child;
 					decision: 'applicable',
 				});
 				expect(answer.operations).toHaveLength(1);
-				expect(answer.constraints.map(({ name }) => name)).toEqual(
+				expect(answer.declarations.map(({ address }) => address.name)).toEqual(
 					expect.arrayContaining(['employees_pair', 'fk_employees_area_code']),
 				);
 				// The foreign key is compared too: under another name it blocks the plan.

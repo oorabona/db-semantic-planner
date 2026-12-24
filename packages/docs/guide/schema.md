@@ -200,6 +200,10 @@ expect(recreated.slice(2)).toEqual([
 ]);
 ```
 
+`dbsp introspect` leaves a constraint out, with a warning, when its name is the one that dbsp computes for the UNIQUE
+constraint of a column: `employees_area_code_key` on a table `employees` whose column `area_code` is unique. A schema
+that declares both is refused. Rename the constraint in the database and export again to keep it.
+
 A declared constraint that the database lacks is a change to apply. In three cases it is instead reported as a mismatch
 that names both sides and plans nothing:
 

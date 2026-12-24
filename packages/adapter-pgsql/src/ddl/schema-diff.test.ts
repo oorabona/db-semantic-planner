@@ -18,6 +18,7 @@ import {
 	compareSchemata as comparePhysicalSchemata,
 	createPgPhysicalModel,
 	generateDDL,
+	generateMigrationSQL as generatePublicMigrationSQL,
 } from '../index.js';
 import {
 	SequenceNameCollisionError,
@@ -6149,7 +6150,7 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 					]),
 				}),
 			).toThrow(
-				`PostgreSQL physical name collision in constraint schema "app" table "employees": "${taken}" is claimed by ${owner} and UNIQUE constraint employees.${taken}`,
+				`PostgreSQL physical name collision in constraint schema "app" table "employees": "${taken}" is claimed by ${owner} and UNIQUE constraint employees.${taken}. Remove the declaration of UNIQUE constraint "${taken}", or rename it in the database and in the schema`,
 			);
 		},
 	);
@@ -6181,8 +6182,7 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 				supportsDDLIndexNullsNotDistinct: true,
 			};
 			expect(
-				generateMigrationSQL(diff, {
-					schemaName: 'app',
+				generatePublicMigrationSQL(diff, {
 					dialectCapabilities: supported,
 				}),
 			).toEqual([statement]);
@@ -6192,8 +6192,7 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 			const missing = { ...supported, [capability]: false };
 			const refusal = `index \`employees_pair\`: ${feature} is not enabled in the supplied dialect capabilities`;
 			expect(() =>
-				generateMigrationSQL(diff, {
-					schemaName: 'app',
+				generatePublicMigrationSQL(diff, {
 					dialectCapabilities: missing,
 				}),
 			).toThrow(refusal);

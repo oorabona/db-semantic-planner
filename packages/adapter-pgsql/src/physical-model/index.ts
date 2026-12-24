@@ -84,13 +84,17 @@ export interface PgPhysicalNameCollision {
 }
 
 export class PgPhysicalNameCollisionError extends Error {
-	constructor(public readonly collision: PgPhysicalNameCollision) {
+	constructor(
+		public readonly collision: PgPhysicalNameCollision,
+		remedy?: string,
+	) {
 		const scope = collision.table
 			? ` schema "${collision.schema}" table "${collision.table}"`
 			: ` schema "${collision.schema}"`;
 		super(
 			`PostgreSQL physical name collision in ${collision.namespace}${scope}: ` +
-				`"${collision.physicalName}" is claimed by ${collision.first.logicalOrigin} and ${collision.second.logicalOrigin}`,
+				`"${collision.physicalName}" is claimed by ${collision.first.logicalOrigin} and ${collision.second.logicalOrigin}` +
+				(remedy === undefined ? '' : `. ${remedy}`),
 		);
 		this.name = 'PgPhysicalNameCollisionError';
 	}
@@ -688,6 +692,7 @@ export function createPgPhysicalModel(
 				physicalTable,
 				constraint.name,
 				`UNIQUE constraint ${table.name}.${constraint.name}`,
+				`Remove the declaration of UNIQUE constraint "${constraint.name}", or rename it in the database and in the schema`,
 			);
 			entries.push(
 				entry(
@@ -1376,6 +1381,7 @@ class ClaimCollector {
 		table: string | undefined,
 		physicalName: string,
 		logicalOrigin: string,
+		remedy?: string,
 	): void {
 		const claim = Object.freeze({
 			namespace,
@@ -1387,14 +1393,17 @@ class ClaimCollector {
 		const key = claimKey(namespace, schema, table, physicalName);
 		const first = this.#seen.get(key);
 		if (first)
-			throw new PgPhysicalNameCollisionError({
-				namespace,
-				schema,
-				...(table === undefined ? {} : { table }),
-				physicalName,
-				first,
-				second: claim,
-			});
+			throw new PgPhysicalNameCollisionError(
+				{
+					namespace,
+					schema,
+					...(table === undefined ? {} : { table }),
+					physicalName,
+					first,
+					second: claim,
+				},
+				remedy,
+			);
 		this.#seen.set(key, claim);
 		this.values.push(claim);
 	}

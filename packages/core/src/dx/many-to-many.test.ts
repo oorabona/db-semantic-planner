@@ -456,6 +456,15 @@ describe('keys from a declared UNIQUE constraint', () => {
 	const build = (
 		junction: { deferrable?: boolean } | undefined,
 		end: { deferrable?: boolean } | undefined,
+		relation = options(
+			'posts',
+			'tags',
+			'tags',
+			'postTags',
+			'posts',
+			['area', 'code'],
+			['tagId'],
+		),
 	) =>
 		schema(
 			{
@@ -492,15 +501,7 @@ describe('keys from a declared UNIQUE constraint', () => {
 					],
 				},
 			},
-			options(
-				'posts',
-				'tags',
-				'tags',
-				'postTags',
-				'posts',
-				['area', 'code'],
-				['tagId'],
-			),
+			relation,
 		);
 
 	it('accepts one for the junction and for the referenced end table', () => {
@@ -509,6 +510,30 @@ describe('keys from a declared UNIQUE constraint', () => {
 			throughSourceKey: ['area', 'code'],
 			throughTargetKey: ['tagId'],
 		});
+	});
+
+	it('reads the composite key of the target table too', () => {
+		const fromTags = options(
+			'tags',
+			'posts',
+			'posts',
+			'postTags',
+			'tags',
+			['tagId'],
+			['area', 'code'],
+		);
+		expect(
+			build({}, {}, fromTags).model.getRelation('tags.posts'),
+		).toMatchObject({
+			throughSourceKey: ['tagId'],
+			throughTargetKey: ['area', 'code'],
+			targetKey: ['area', 'code'],
+		});
+		expect(() => build({}, { deferrable: true }, fromTags)).toThrow(
+			new SchemaValidationError(
+				"Many-to-many relation 'tags.posts': junction foreign key [area,code] does not reference a key vector of 'posts'.",
+			),
+		);
 	});
 
 	const uncovered =

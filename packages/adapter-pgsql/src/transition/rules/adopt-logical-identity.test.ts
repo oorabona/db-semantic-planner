@@ -552,32 +552,42 @@ describe('logical identity adoption rule', () => {
 		expect(compare.kind).not.toBe('transitions');
 	});
 
-	it('recognizes a table identity whatever UNIQUE constraints the live table has', () => {
+	it('adopts a table identity beside undeclared or satisfied UNIQUE constraints', () => {
 		const pair = { name: 'users_pair', columns: ['age', 'code'] };
-		const identity = {
-			logicalIdentity: {
-				id: 'logical.table.users',
-				carrier: {
-					kind: 'postgresql-side-table' as const,
-					authenticated: false as const,
-				},
+		const columns = ['age', 'code'].map((name) => ({
+			name,
+			type: 'integer' as const,
+			nullable: true,
+		}));
+		const logicalIdentity = {
+			id: 'logical.table.users',
+			carrier: {
+				kind: 'postgresql-side-table' as const,
+				authenticated: false as const,
 			},
 		};
-		const kinds = [
-			{ declared: {}, live: {} },
-			{ declared: {}, live: { uniqueConstraints: [pair] } },
-			{
-				declared: { uniqueConstraints: [pair] },
-				live: { uniqueConstraints: [{ ...pair, deferrable: false }] },
-			},
-		].map(
-			({ declared, live }) =>
-				createComparator(registryWithRows([])).compare(
-					model(usersTable({ ...identity, ...declared })),
-					model(usersTable(live)),
-				).kind,
-		);
-		expect(kinds).toEqual(['transitions', 'transitions', 'transitions']);
+		const answer = (
+			declared: Partial<TableIR>,
+			live: Partial<TableIR> = {},
+		) => {
+			const compare = createComparator(registryWithRows([])).compare(
+				model(usersTable({ columns, logicalIdentity, ...declared })),
+				model(usersTable({ columns, ...live })),
+			);
+			return compare.kind === 'transitions'
+				? compare.candidates.map(({ rule }) => rule.id)
+				: compare.kind;
+		};
+		const adopted = ['postgresql.logical-identity.adopt'];
+		expect(answer({})).toEqual(adopted);
+		expect(answer({}, { uniqueConstraints: [pair] })).toEqual(adopted);
+		expect(
+			answer(
+				{ uniqueConstraints: [pair] },
+				{ uniqueConstraints: [{ ...pair, deferrable: false }] },
+			),
+		).toEqual(adopted);
+		expect(answer({ uniqueConstraints: [pair] })).toBe('unsupported');
 	});
 
 	it('does not emit a column-only adoption when the table also has an unadopted identity', () => {

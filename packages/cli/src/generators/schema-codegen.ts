@@ -13,13 +13,14 @@ import {
 import {
 	assertPgExportedForeignKeyNames,
 	observedPgUniqueConstraintsByTable,
+	pgUniqueConstraintName,
 } from '@dbsp/adapter-pgsql/internal';
 import type { ModelIR, TableIR } from '@dbsp/core';
 import {
 	readForeignKeyName,
 	validateSchemaIndexOptions,
 } from '@dbsp/core/internal';
-import type { IndexIR, UniqueConstraintIR } from '@dbsp/types';
+import type { ColumnIR, IndexIR, UniqueConstraintIR } from '@dbsp/types';
 import { redactDbUrl } from '../utils/db-utils.js';
 
 /**
@@ -745,9 +746,32 @@ function schemaIndexRepresentationWarning(
 	return undefined;
 }
 
+/**
+ * The column whose UNIQUE constraint gets, by dbsp's computation, the name that another constraint has.
+ * The schema cannot declare both (#1881).
+ */
+function columnWithUniqueName(
+	table: TableIR,
+	constraintName: string,
+): ColumnIR | undefined {
+	return table.columns.find(
+		(column) =>
+			column.unique === true &&
+			pgUniqueConstraintName(table.name, column.name) === constraintName,
+	);
+}
+
 function schemaCodegenWarnings(model: ModelIR): string[] {
 	const warnings: string[] = [];
+	const observedUnique = observedPgUniqueConstraintsByTable(model);
 	for (const table of model.tables.values()) {
+		for (const { name } of observedUnique.get(table.name) ?? []) {
+			const column = columnWithUniqueName(table, name);
+			if (column !== undefined)
+				warnings.push(
+					`UNIQUE constraint ${warningName(name)} on table ${warningName(table.name)} is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column ${warningName(column.name)}. Rename it in the database and export again to keep it.`,
+				);
+		}
 		for (const idx of table.indexes) {
 			const warning = indexRepresentationWarning(table.name, idx);
 			if (warning !== undefined) {
@@ -840,7 +864,9 @@ function generateTableConstraintCode(
 		const indexes = tableLevelIndexes(table);
 		const uniqueConstraints = [
 			...(table.uniqueConstraints ?? []),
-			...(observedUnique.get(table.name) ?? []),
+			...(observedUnique.get(table.name) ?? []).filter(
+				({ name }) => columnWithUniqueName(table, name) === undefined,
+			),
 		];
 		if (
 			fks.length === 0 &&
