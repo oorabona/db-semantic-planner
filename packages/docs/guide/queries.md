@@ -178,14 +178,15 @@ orm.select('employees').where(exists('department', { where: eq('name', ref('code
 | in the `on` of a join | the row of the first table | the joined row |
 
 A condition inside the right side, in a `caseWhen()` or a subquery, does not see the row that the path on the left
-reached either: `orm.tables.employees.department.name` opens a department of its own there. To test one related row
-on both sides, write the condition in `exists()`.
+reached either: `orm.tables.employees.department.name` opens a department of its own there, or reads the joined one
+after `.join('department')`. To test one related row on both sides, write the condition in `exists()`.
 
 The `where` of a query does not see an included relation by name: `ref('profile.id')` needs `.join('profile')` there.
 Inside a body, `outerRef('profile.id')` reads a relation included with a join.
 
-In `having`, the alias of an aggregate can be compared with a relation path when the aggregate reads a column:
-`count('id', 'total')`. The path is an `EXISTS`, and PostgreSQL refuses a `count(*)` in it.
+In `having`, the alias of an aggregate can be compared with a relation path when the aggregate reads a column of the
+group: `count('id', 'total')`. The path is an `EXISTS`, and PostgreSQL refuses in it an aggregate that names no such
+column, neither in its argument nor in its `filter()`: a plain `count(*)`.
 
 ### Object filters and a `kind` column
 
