@@ -1025,6 +1025,53 @@ describe('foreign key attributes of a hand-built model', () => {
 		);
 	});
 
+	it.each<[string, (tables: readonly TableIR[]) => readonly TableIR[], string]>(
+		[
+			[
+				'a table',
+				(tables) => [
+					...tables,
+					{
+						name: 'extra',
+						columns: [column('id')],
+						foreignKeys: [],
+						indexes: [],
+					},
+				],
+				'table extra',
+			],
+			[
+				'a column',
+				(tables) =>
+					tables.map((table) =>
+						table.name === 'parents'
+							? { ...table, columns: [...table.columns, column('extra')] }
+							: table,
+					),
+				'column parents.extra',
+			],
+		],
+	)(
+		'refuses to remove %s beside a declared key name',
+		(_label, extend, object) => {
+			const desired = withKey({});
+			for (const table of desired.model.tables.values())
+				for (const fk of table.foreignKeys)
+					recordForeignKeyName(fk, {
+						name: 'declared_fk',
+						source: 'declaration',
+					});
+			const live = createPgPhysicalModel({
+				mode: 'logical',
+				schema: 'app',
+				model: model(extend([...withKey({}).model.tables.values()])),
+			});
+			expect(() => compareSchemata(desired, live)).toThrow(
+				`Named foreign key plan cannot remove ${object} with CASCADE`,
+			);
+		},
+	);
+
 	it('refuses to render a temporal key', () => {
 		const desired = withKey({ period: true });
 		expect(() => generateDDL(desired)).toThrow(

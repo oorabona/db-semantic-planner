@@ -5644,6 +5644,46 @@ describe('live foreign-key facts and matches', () => {
 		).toEqual([['validate_constraint', 'a']]);
 	});
 
+	it.each([
+		['the same columns in another order', ['c', 'b'], []],
+		['another column', ['b', 'a'], ['alter_foreign_key']],
+	])(
+		'compares a list of some of the key columns with %s',
+		(_label, onDeleteColumns, kinds) => {
+			const columns = ['a', 'b', 'c'];
+			const withList = (list: readonly string[]) =>
+				makeModel([
+					makeTable({
+						name: 'parent',
+						columns: columns.map((name) => makeCol({ name, type: 'integer' })),
+					}),
+					makeTable({
+						name: 'child',
+						columns: columns.map((name) =>
+							makeCol({ name, type: 'integer', nullable: true }),
+						),
+						foreignKeys: [
+							{
+								name: 'child_fk',
+								columns,
+								references: { table: 'parent', columns },
+								onDelete: 'SET NULL',
+								onDeleteColumns: list,
+							},
+						],
+					}),
+				]);
+			expect(
+				changeKinds(
+					withoutAutomaticCreations(
+						compareSchemata(withList(onDeleteColumns), withList(['b', 'c']))
+							.changes,
+					),
+				),
+			).toEqual(kinds);
+		},
+	);
+
 	it('attaches the retained occurrence fact when two live foreign keys share one key', () => {
 		const declared = makeModel([
 			parent,
