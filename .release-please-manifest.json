@@ -1,8 +1,8 @@
 {
-	"packages/types": "10.1.0",
-	"packages/nql": "5.0.1",
-	"packages/core": "11.1.0",
-	"packages/adapter-pgsql": "13.1.0",
-	"packages/cli": "8.0.2",
-	"packages/mcp-server": "2.0.26"
+	"packages/types": "10.2.0",
+	"packages/nql": "5.0.2",
+	"packages/core": "11.2.0",
+	"packages/adapter-pgsql": "13.2.0",
+	"packages/cli": "8.1.0",
+	"packages/mcp-server": "2.0.27"
 }

@@ -1,5 +1,20 @@
 # Changelog
 
+## [5.0.2](https://github.com/oorabona/db-semantic-planner/compare/nql-v5.0.1...nql-v5.0.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **nql:** Compile expressions written as values instead of binding them ([#1838](https://github.com/oorabona/db-semantic-planner/issues/1838)) ([c66f5a8](https://github.com/oorabona/db-semantic-planner/commit/c66f5a8b7fc44779e0cffa974ceaac227940ed5b)), closes [#1815](https://github.com/oorabona/db-semantic-planner/issues/1815)
+* **nql:** Refuse what the select after a mutation cannot return ([#1853](https://github.com/oorabona/db-semantic-planner/issues/1853)) ([8b1556d](https://github.com/oorabona/db-semantic-planner/commit/8b1556da4f57e198f962e9b2c7c31ad26f32f768)), closes [#1823](https://github.com/oorabona/db-semantic-planner/issues/1823)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 10.2.0
+
 ## [5.0.1](https://github.com/oorabona/db-semantic-planner/compare/nql-v5.0.0...nql-v5.0.1) (2026-12-23)
 
 
