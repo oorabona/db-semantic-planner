@@ -172,7 +172,11 @@ export interface ExecutionResult {
 	columns: string[];
 	/** Row count */
 	rowCount: number;
-	/** Rows written by every statement sent. Absent when none of them writes rows. */
+	/**
+	 * Sum of the counts of the INSERT, UPDATE, DELETE and MERGE statements sent,
+	 * 0 included. Absent when none of them was sent: a DO block, CREATE TABLE AS
+	 * or COPY can write rows without a count here.
+	 */
 	affectedRows?: number;
 	/** Execution time in milliseconds */
 	executionTimeMs: number;

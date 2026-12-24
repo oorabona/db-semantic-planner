@@ -40,7 +40,8 @@ function show(outputLayout: OutputLayout, result: Partial<ExecutionResult>) {
 
 const cases: [name: string, result: Partial<ExecutionResult>, text: string][] =
 	[
-		['a write', { rowCount: 1, affectedRows: 1 }, '1 row affected'],
+		['a write', { rowCount: 1, affectedRows: 3 }, '3 rows affected'],
+		['a write of one row', { rowCount: 1, affectedRows: 1 }, '1 row affected'],
 		['a write of no row', { affectedRows: 0 }, '0 rows affected'],
 		['a read without rows', { columns: ['id'] }, '0 rows'],
 		['a statement that counts no rows', {}, 'Done'],
@@ -63,5 +64,20 @@ describe('the result of a statement', () => {
 		expect(line).toBe(
 			result.error === undefined ? `✓ ${text} · 5ms` : `✗ ${text}`,
 		);
+	});
+
+	it.each<[name: string, result: Partial<ExecutionResult>]>([
+		['of a read without columns', { rows: [{}, {}], rowCount: 2 }],
+		[
+			'that a write returns',
+			{
+				rows: [{ id: 1 }, { id: 2 }],
+				columns: ['id'],
+				rowCount: 2,
+				affectedRows: 5,
+			},
+		],
+	])('compact layout: counts the rows %s', (_name, result) => {
+		expect(show('compact', result).trim()).toBe('✓ 2 rows · 5ms');
 	});
 });

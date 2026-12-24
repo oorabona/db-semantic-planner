@@ -36,8 +36,10 @@ const countRows = (count: number): string =>
 
 /** What a successful statement did: rows returned, rows written, or neither. */
 export function describeOutcome(result: ExecutionResult): string {
-	// Only a statement that returns rows has columns, even when it found none.
-	if (result.columns.length > 0) return countRows(result.rowCount);
+	// A read has columns even when it finds nothing, and `SELECT FROM t` has rows
+	// without columns. Without either, a read looks like any other statement.
+	if (result.columns.length > 0 || result.rows.length > 0)
+		return countRows(result.rowCount);
 	return result.affectedRows === undefined
 		? 'Done'
 		: `${countRows(result.affectedRows)} affected`;
