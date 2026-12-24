@@ -619,10 +619,8 @@ describe('generateSchemaFileWithDiagnostics — coverage', () => {
 	// -----------------------------------------------------------------------
 	// FK column name lookup with camelCase conversion
 	// -----------------------------------------------------------------------
-	describe('FK column name with snake_case lookup', () => {
-		it('finds FK info when FK column is snake_case but model column is camelCase', () => {
-			// Simulate introspection: FK references use snake_case (author_id)
-			// but columns in TableIR are already camelCase (authorId) via CamelCasePlugin
+	describe('FK column that the model does not have', () => {
+		it('leaves the key out and gives it to no column with a similar name', () => {
 			const tables = new Map<string, TableIR>([
 				[
 					'posts',
@@ -635,7 +633,7 @@ describe('generateSchemaFileWithDiagnostics — coverage', () => {
 						primaryKey: 'id',
 						foreignKeys: [
 							{
-								columns: ['author_id'], // snake_case from raw DB
+								columns: ['author_id'],
 								references: { table: 'users', columns: ['id'] },
 							},
 						],
@@ -653,10 +651,12 @@ describe('generateSchemaFileWithDiagnostics — coverage', () => {
 				isAmbiguous: () => ({ ambiguous: false, options: [] }),
 			};
 
-			const result = generateSchemaCode(model);
+			const { code, warnings } = generateSchemaFileWithDiagnostics(model);
 
-			// Should match via snakeToCamelCase fallback
-			expect(result).toContain("authorId: ref('users')");
+			expect(code).not.toContain('ref(');
+			expect(warnings).toEqual([
+				'Foreign key <unnamed> on table "posts" is left out of the schema: column "author_id" of table "posts" was not read. The role of the connection needs a privilege on it.',
+			]);
 		});
 	});
 

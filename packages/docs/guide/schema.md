@@ -560,12 +560,13 @@ try {
 
 **Warnings.** `definition` and `constraints` leave out what a schema cannot express. `warnings` on the result names the
 indexes, UNIQUE constraints and foreign keys left out; a CHECK constraint is left out without a warning. `model` still has
-the CHECK constraints, all the indexes and the foreign keys. The function prints nothing, and `warnings` is absent when there is nothing to say.
+the CHECK constraints, all the indexes and the temporal keys. The function prints nothing, and `warnings` is absent when there is nothing to say.
 
 **Names that do not come back.** With `snake_case`, `"userName"` becomes `userName`, which a query writes as `user_name`:
 `warnings` names such a table or column. When the new name belongs to another column of the table, or to another table, view
 or sequence of the PostgreSQL schema, also one left out with `exclude`, `getSchemaFromDb()` throws and names both. Read the
-schema with an adapter whose `dbCasing` is `preserve` to use these names.
+schema with an adapter whose `dbCasing` is `preserve` to use these names. `dbsp introspect` writes no sequences, so it
+accepts two sequences whose names become one.
 
 To choose the names, generate the file with `dbsp introspect` and change `as` and `inverse` in it, or `roles` for a foreign
 key to its own table.

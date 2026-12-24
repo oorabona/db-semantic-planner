@@ -278,18 +278,24 @@ export function generateSchemaFileWithDiagnostics(
 		casing,
 		options.catalogColumns,
 	);
-	assertPgExportedForeignKeyNames(
-		tables.map((table) => {
-			const primaryKey = translatedPrimaryKey(table, casing);
-			return primaryKey === undefined ? table : { ...table, primaryKey };
-		}),
-		options.schemaName ?? 'public',
-		databaseName,
-	);
 	const translated = translateIntrospectedModel(
 		model,
 		casing,
 		pgSchemaTranslationAnswers,
+	);
+	assertPgExportedForeignKeyNames(
+		tables.map((table) => {
+			const primaryKey = translatedPrimaryKey(table, casing);
+			return {
+				...table,
+				...(primaryKey !== undefined && { primaryKey }),
+				foreignKeys: table.foreignKeys.filter(
+					(fk) => !translated.unreadForeignKeys.has(fk),
+				),
+			};
+		}),
+		options.schemaName ?? 'public',
+		databaseName,
 	);
 	const warnings = [
 		...introspectionWarnings(model),

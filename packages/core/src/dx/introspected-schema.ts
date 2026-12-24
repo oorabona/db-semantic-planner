@@ -59,6 +59,8 @@ export interface TranslatedSchema {
 	readonly definition: SchemaDefinition;
 	readonly constraints: SchemaConstraints;
 	readonly notExpressed: readonly NotExpressed[];
+	/** The foreign keys of the source with a column that was not read. */
+	readonly unreadForeignKeys: ReadonlySet<ForeignKeyIR>;
 }
 
 /** The name that a schema gives to a table or a column of the database. */
@@ -360,17 +362,19 @@ function allocateRelationNames(model: ModelIR, casing: DbCasing) {
 			hierarchies.length < 2 &&
 			!columns.has('ancestors') &&
 			!columns.has('descendants');
-		if (usual) continue;
 		for (const { roles, column, constraint } of hierarchies)
-			for (const side of ['ancestors', 'descendants'] as const)
-				claim(
-					scope,
-					hierarchyNames(side, column, scope.name, constraint),
-					new Set(),
-					(chosen) => {
-						roles[side] = chosen;
-					},
-				);
+			for (const side of ['ancestors', 'descendants'] as const) {
+				const candidates = hierarchyNames(side, column, scope.name, constraint);
+				if (usual) {
+					// The table may have had another hierarchy, and this one a longer name.
+					// No other key takes it.
+					for (const name of candidates) scope.reserved.add(name);
+					continue;
+				}
+				claim(scope, candidates, new Set(), (chosen) => {
+					roles[side] = chosen;
+				});
+			}
 	}
 	for (const { name: table, reserved: taken, claims } of scopes.values()) {
 		const holders = new Map<string, number>();
@@ -651,7 +655,7 @@ function uniqueNotExpressed(
 				table: table.name,
 				kind: 'UNIQUE constraint',
 				name: constraint.name,
-				reason: `is left out of the schema: dbsp computes the same name for the ${owner}. A comparison with this schema proposes to drop the constraint, and a database created from it has neither the constraint nor a foreign key that references it. Rename it in the database and export again to keep it.`,
+				reason: `is left out of the schema: dbsp computes the same name for the ${owner}. A comparison with this schema proposes to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.`,
 			};
 }
 
@@ -696,11 +700,7 @@ function foreignKeyNotExpressed(
 		[target, references.columns],
 	] as const) {
 		const known = new Set(owner?.columns.map(({ name }) => name));
-		const missing = names.find(
-			(name) =>
-				// The model may already have the names of the schema.
-				!known.has(name) && !known.has(schemaName(name, 'snake_case')),
-		);
+		const missing = names.find((name) => !known.has(name));
 		if (owner === undefined || missing === undefined) continue;
 		const name = readForeignKeyName(fk)?.name ?? fk.name;
 		return {
@@ -719,10 +719,14 @@ export function translateIntrospectedModel(
 	answers: SchemaTranslationAnswers = {},
 ): TranslatedSchema {
 	const notExpressed: NotExpressed[] = [];
+	const unreadForeignKeys = new Set<ForeignKeyIR>();
 	const model = keepForeignKeys(source, (fk, table) => {
 		if (fk.period === true) return false;
 		const entry = foreignKeyNotExpressed(source, table, fk);
-		if (entry) notExpressed.push(entry);
+		if (entry) {
+			notExpressed.push(entry);
+			unreadForeignKeys.add(fk);
+		}
 		return entry === undefined;
 	});
 	const relationNames = allocateRelationNames(model, casing);
@@ -745,14 +749,7 @@ export function translateIntrospectedModel(
 		const columnKeys = new Map(
 			table.foreignKeys
 				.filter((fk) => !constraintKeys.has(fk))
-				.map((fk) => {
-					const column = fk.columns[0] ?? '';
-					// The model may already have the names of the schema.
-					return [
-						columnNames.has(column) ? column : schemaName(column, 'snake_case'),
-						fk,
-					];
-				}),
+				.map((fk) => [fk.columns[0], fk]),
 		);
 		const primaryKey = new Set([table.primaryKey ?? []].flat());
 		definition.push([
@@ -809,6 +806,7 @@ export function translateIntrospectedModel(
 		definition: Object.fromEntries(definition),
 		constraints: Object.fromEntries(constraints),
 		notExpressed,
+		unreadForeignKeys,
 	};
 }
 
@@ -907,7 +905,7 @@ export function renameIntrospectedModel(
 	source: ModelIR & {
 		readonly hierarchies?: IntrospectionResult['hierarchies'];
 	},
-	{ definition, constraints }: TranslatedSchema,
+	{ definition, constraints, unreadForeignKeys }: TranslatedSchema,
 	casing: DbCasing,
 ): ModelIR {
 	const declared = schema(definition, constraints).model;
@@ -949,7 +947,9 @@ export function renameIntrospectedModel(
 						? rename(primaryKey)
 						: primaryKey.map(rename),
 			}),
-			foreignKeys: item.foreignKeys.map(foreignKey),
+			foreignKeys: item.foreignKeys
+				.filter((fk) => !unreadForeignKeys.has(fk))
+				.map(foreignKey),
 			indexes: item.indexes.map((index) =>
 				copyWith(index, {
 					columns: index.columns.map(column),
