@@ -6,7 +6,7 @@ title: Column names
 
 With a [typed schema](./schema.md), a query accepts the column names the schema declares. A wrong name is a compile error at the place where it is written.
 
-The compiler catches most wrong names, not all of them. The check when the SQL is built stays: a name the compiler lets through is refused there when the source has a known list of columns. PostgreSQL refuses the others.
+The compiler catches most wrong names, not all of them. The check when the SQL is built stays: a name the compiler lets through is refused there when the source has a known list of columns. PostgreSQL refuses the others, except a name in a part the SQL leaves out, which nothing reads.
 
 ```typescript
 // doctest: typecheck
@@ -52,7 +52,7 @@ The types check that a name is declared. They say nothing about what PostgreSQL 
 | a column of a joined table, `eq('c.name', 'Ada')` | checked | checked |
 | the alias of an aggregate, in `having` or `orderBy` | checked, once the call that gives it is written | checked |
 | the alias of an expression of `columns()`, in `orderBy` | checked, once the call that gives it is written | checked |
-| the alias of an expression of `columns()`, in `having` | the alias compiles | refused: PostgreSQL does not read it there |
+| the alias of an expression of `columns()`, in `having` | the alias compiles | read as a column: refused, unless the table read has a column of that name |
 | a column of a CTE whose body is a query on a table or on another CTE | checked | checked when the body lists its columns, otherwise PostgreSQL refuses it |
 | a column of a CTE whose body has `'*'` beside other entries | any name compiles | PostgreSQL refuses it |
 | a column of a CTE with an alias in a `string` variable, or from `fromUnnest()` | any name compiles | checked when the columns are known, otherwise PostgreSQL refuses it |
@@ -65,7 +65,9 @@ The types check that a name is declared. They say nothing about what PostgreSQL 
 | `outerRef()` to the query just around | checked | checked |
 | `outerRef()` to a query further out, or in `having` | any name compiles | checked |
 | an object kept in a variable, `where(filter)` or `orderBy(order)`, with a known and an unknown key | compiles | checked |
-| the subquery compared with a column reference, `eq(orm.tables.orders.id, subquery('customers').select('id'))` | any name compiles in the subquery | checked |
+| the subquery used as an output, `columns([body.asExpr('n')])` | any name compiles in the subquery | checked |
+| an expression as a value of the object form, `where({ id: exprRef('nope') })` | any name compiles in the expression | checked |
+| a qualifier that `join()` takes from a list of aliases, `join('customer.region', { as: ['c', 'r'] })` | any name compiles after it | checked |
 | the conditions and options of a relation: `include()`, `exists()`, `some()` | any name compiles | checked |
 | `where()` of `insert().from()` and of `upsert().from()` | any name compiles | checked |
 | the clauses of `orm.recursive()` and of a set operation | any name compiles | checked |
@@ -113,6 +115,8 @@ An editor proposes the column names in the clauses that take the name itself, su
 
 A parameter typed `QueryBuilder<T>` takes a query whose row has the columns of its table: filtered, joined, ordered or grouped. It refuses a query whose row has no column of the table, such as `count()` alone; take `AnyQueryBuilder<T>` for any query.
 
+Prefer `AnyQueryBuilder<T>` in an application that passes many different queries to such functions. With `QueryBuilder<T>`, the compiler compares every method for each different query passed, about 9 MB each: a type check with the default heap of 4 GB ran out of memory between 300 and 400 of them. With `AnyQueryBuilder<T>`, 500 take less than 200 MB.
+
 ```typescript
 // doctest: typecheck
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
@@ -151,6 +155,7 @@ These calls compiled when a query accepted any string. Most messages name the ca
 | `const f = cond ? and : or; f(a, b)`. Message: `This expression is not callable. Each member of the union type … has signatures, but none of those signatures are compatible with each other.` | `cond ? and(a, b) : or(a, b)` |
 | `(cond ? q : q.join(…)).count()`, and `.columns()` or `.join()` there. Same message | `let r = q; if (cond) r = q.join(…);` then `r.count()` |
 | a query whose row has no column of the table, such as `count()` alone, passed to a function that takes `QueryBuilder<T>`. Message: `Argument of type 'QueryBuilder<{ readonly n: bigint; }, …>' is not assignable to parameter of type 'QueryBuilder<…>'`, ending with `Type 'WhereFilter<{ readonly n: bigint; }>' is not assignable to type …` | the parameter is `AnyQueryBuilder<T>` |
+| nothing is refused, but the type check runs out of memory (`JavaScript heap out of memory`), with many different queries passed to functions that take `QueryBuilder<T>` | the parameters are `AnyQueryBuilder<T>` |
 | a parameter typed `ReturnType<typeof orm.select>` | `AnyQueryBuilder` |
 | a parameter typed `ReturnType<typeof subquery>` | `SubqueryBuilder` |
 | a parameter typed `ReturnType<typeof fn>`, whose expression is passed to a query | `ExpressionRef` |

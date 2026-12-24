@@ -1005,7 +1005,7 @@ export interface OrmInstanceInternal<DB = Record<string, unknown>>
 		from: K,
 	): QueryBuilder<
 		TResult,
-		DB[K],
+		InputFor<DB, DB, K>,
 		RowSource<
 			K,
 			TResult,

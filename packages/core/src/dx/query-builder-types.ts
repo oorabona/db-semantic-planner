@@ -76,19 +76,48 @@ export type SelectFields<TTable, K extends keyof TTable> = Pick<TTable, K>;
 
 type KeysOf<T> = T extends unknown ? keyof T & string : never;
 /** One object type for every condition, so that it is not rebuilt per table. */
-type ConditionShape = {
+type ConditionParts = {
 	readonly [K in Exclude<KeysOf<WhereIntent>, 'kind'>]?: unknown;
-} & {
-	readonly kind?: WhereIntent['kind'];
-	readonly intent?: unknown;
-	readonly [VALUE_ONLY]?: false;
 };
-export interface CheckedCondition<
+/** `kind` or `intent` is required: without one, the object is a filter by column. */
+interface CheckedIntent<TNames extends string, TRanges, TBody, TOuter>
+	extends Reads<TNames, TRanges, TBody>,
+		OuterNames<TOuter>,
+		ConditionParts {
+	readonly kind: WhereIntent['kind'];
+	readonly [VALUE_ONLY]?: false;
+}
+interface CheckedPredicate<TNames extends string, TRanges, TBody, TOuter>
+	extends Reads<TNames, TRanges, TBody>,
+		OuterNames<TOuter> {
+	readonly kind?: undefined;
+	readonly intent: unknown;
+	readonly [VALUE_ONLY]?: false;
+}
+export type CheckedCondition<
 	TNames extends string,
 	TRanges = unknown,
 	TBody = unknown,
-> extends Reads<TNames, TRanges, TBody>,
-		ConditionShape {}
+	TOuter = unknown,
+> =
+	| CheckedIntent<TNames, TRanges, TBody, TOuter>
+	| CheckedPredicate<TNames, TRanges, TBody, TOuter>;
+
+/** `intent` may be absent: an object that shares no key with it is still refused. */
+interface GivenPredicate<TNames extends string, TRanges, TBody, TOuter>
+	extends Reads<TNames, TRanges, TBody>,
+		OuterNames<TOuter> {
+	readonly kind?: undefined;
+	readonly intent?: unknown;
+	readonly [VALUE_ONLY]?: false;
+}
+/**
+ * What `where()` of a query takes. With `CheckedCondition`, the compiler
+ * compares every method of each query passed to a function.
+ */
+type QueryCondition<TNames extends string, TRanges, TBody, TOuter> =
+	| CheckedIntent<TNames, TRanges, TBody, TOuter>
+	| GivenPredicate<TNames, TRanges, TBody, TOuter>;
 
 /** The row with an aggregate: alone when nothing else is selected. */
 type Aggregates<A, V = unknown> = [Extract<A, Perhaps>] extends [never]
@@ -183,6 +212,18 @@ type Lacks<L, K, TTable extends string> = L extends readonly unknown[]
 	: never;
 type OneKey<K extends string> = IsUnion<K> extends true ? Maybe<K> : K;
 type Maybe<K extends string> = string extends K ? string : Perhaps<K>;
+/** After a choice between lists, one of them empty: what the others project is there or not. */
+type PerhapsProjected<TResult, TSource extends RowSource> = [
+	Exclude<TResult, TSource['row']>,
+] extends [never]
+	? Partial<TResult>
+	: OneOfRows<Exclude<TResult, TSource['row']>>;
+type OneOfRows<T> = { readonly [K in KeysOf<T>]?: ValueIn<T, K> };
+type ValueIn<T, K> = T extends unknown
+	? K extends keyof T
+		? T[K]
+		: never
+	: never;
 /** Without `columns()`, the first aggregate replaces the row by the grouped columns; a later one adds to it. */
 export type AggregateRow<
 	TResult,
@@ -201,7 +242,9 @@ export type AggregateRow<
 							GroupedRow<TSource['row'], TSource['grouped']>,
 							Aggregates<A, V>
 						>
-					: Aggregates<A, V>
+					: TSource['projection'] extends 'none'
+						? Aggregates<A, V>
+						: Plus<PerhapsProjected<TResult, TSource>, Aggregates<A, V>>
 				: Plus<TResult, Aggregates<A, V>>;
 type GroupRow<TResult, TSource extends RowSource, G> = unknown extends TResult
 	? TResult
@@ -241,7 +284,9 @@ type CoalesceRow<
 		? Partial<TResult> & C
 		: TSource['projection'] extends 'some' | 'star'
 			? Plus<TResult, C>
-			: C;
+			: TSource['projection'] extends 'all' | 'none'
+				? C
+				: Plus<PerhapsProjected<TResult, TSource>, C>;
 /** `never` when an output has no name known at compile time: then any is accepted. */
 type OutputOf<E> = E extends { readonly __alias: infer A }
 	? Extract<A, string>
@@ -435,13 +480,7 @@ type CheckedEntry<TSource extends RowSource> = string extends TSource['names']
 export interface QueryBuilder<
 	TResult = unknown,
 	TInput = TResult,
-	/**
-	 * `out`: a query that reads more may stand for one that reads less. Without
-	 * it, passing a query to a function compares every method, for each query.
-	 * The compiler cannot prove it through the conditional types of the methods.
-	 * Not `expect-error`, which would fail in a program whose compiler can.
-	 * @ts-ignore */
-	out TSource extends RowSource = RowSource<string, TResult>,
+	TSource extends RowSource = RowSource<string, TResult>,
 > extends BodyReads<TSource['outer']> {
 	/**
 	 * Include a related entity in the query results.
@@ -1055,15 +1094,13 @@ export interface QueryBuilder<
 	// A dynamically named source has no known input row to constrain its filter.
 	where<O = never>(
 		condition:
-			| (NoInfer<
-					CheckedCondition<
-						TSource['names'] | TSource['aliases'],
-						TSource['ranges'],
-						AllNames<TSource['db']>
-					>
-			  > &
-					OuterNames<O>)
-			| NoInfer<WhereFilter<FilterRow<TInput, TSource>>>,
+			| QueryCondition<
+					TSource['names'] | TSource['aliases'],
+					TSource['ranges'],
+					AllNames<TSource['db']>,
+					O
+			  >
+			| WhereFilter<FilterRow<TInput, TSource>>,
 	): QueryBuilder<
 		TResult,
 		TInput,
@@ -1606,9 +1643,14 @@ export interface QueryBuilder<
 	byIds(values: readonly (string | number)[]): Promise<TResult[]>;
 }
 
+/**
+ * A query given to the library, known by the names of its methods and its rows:
+ * the compiler does not compare the methods again for each query.
+ */
+export type GivenQuery<TRow = unknown> = {
+	readonly [K in Exclude<keyof QueryBuilder & string, 'all'>]: unknown;
+} & { all(): Promise<TRow[]> };
+
 /** Any query whose rows are `TRow`, whatever it reads: the type of a parameter that takes a query. */
-export type AnyQueryBuilder<TRow = any> = QueryBuilder<
-	TRow,
-	any,
-	RowSource<any, any, any, any, any, any, any, any, any, any, any>
->;
+// biome-ignore lint/suspicious/noExplicitAny: whatever it reads and filters
+export type AnyQueryBuilder<TRow = any> = QueryBuilder<TRow, any, any>;

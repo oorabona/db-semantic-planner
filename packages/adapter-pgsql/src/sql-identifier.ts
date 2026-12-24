@@ -46,17 +46,15 @@ export function declaredColumn(
 	logicalColumn: string,
 ): SqlIdentifier {
 	const physical = resolver.column(logicalTable, logicalColumn);
-	// An unknown table is an unknown qualifier: calling it a table would mislead.
-	if (physical === undefined && resolver.table(logicalTable) !== undefined)
-		throw new MissingColumnError(
-			unknownColumnMessage(
-				{ kind: 'table', name: logicalTable },
-				logicalColumn,
-			),
-		);
-	return required(
-		physical,
-		`column '${escapeDiagnosticText(logicalTable)}.${escapeDiagnosticText(logicalColumn)}'`,
+	if (physical !== undefined) return identifier(physical);
+	throw new MissingColumnError(
+		resolver.table(logicalTable) !== undefined
+			? unknownColumnMessage(
+					{ kind: 'table', name: logicalTable },
+					logicalColumn,
+				)
+			: // An unknown table is an unknown qualifier: calling it a table would mislead.
+				`Declared column '${escapeDiagnosticText(logicalTable)}.${escapeDiagnosticText(logicalColumn)}' is absent from the physical model.`,
 	);
 }
 

@@ -211,10 +211,21 @@ type ComparisonFilter = {
 		NoInfer<OuterOf<V>>,
 		NoInfer<BodyOf<V>>
 	>;
-	<T extends string, C extends string, V, TSql>(
+	<
+		T extends string,
+		C extends string,
+		V,
+		TSql,
+		const R extends V | (unknown extends TSql ? never : TSql) | ValueExpression,
+	>(
 		field: ColumnRef<T, C, V, TSql>,
-		value: V | (unknown extends TSql ? never : TSql) | ValueExpression,
-	): WhereComparisonIntent;
+		value: R,
+	): NamedComparison<
+		NoInfer<BareOf<R>>,
+		NoInfer<QualifiedOf<R>>,
+		NoInfer<OuterOf<R>>,
+		NoInfer<BodyOf<R>>
+	>;
 	<const L extends ExpressionLeftOperand, const V>(
 		field: L,
 		value: V,

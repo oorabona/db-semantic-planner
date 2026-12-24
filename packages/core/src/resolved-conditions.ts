@@ -978,7 +978,7 @@ export function resolveConditionContext(
 			mode?.include && range.source === 'declared'
 				? modelFor(range)
 				: undefined;
-		const missing = parts.join('.');
+		const missing = rangeModel ? parts.join('.') : '*';
 		if (rangeModel && missing !== '*') {
 			const table = rangeModel.getTable(range.table);
 			if (!table)

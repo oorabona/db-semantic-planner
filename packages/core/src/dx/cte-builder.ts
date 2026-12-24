@@ -39,7 +39,7 @@ import {
 	UpsertBuilder,
 } from './mutation-builders.js';
 import { QueryBuilderImpl } from './query-builder.js';
-import type { QueryBuilder } from './query-builder-types.js';
+import type { GivenQuery, QueryBuilder } from './query-builder-types.js';
 import {
 	readHooksOf,
 	runStatementRead,
@@ -207,15 +207,6 @@ export interface CteClosingScope<
 		DB
 	>;
 }
-
-/**
- * A query builder that reads rows, known by a method only it has. Comparing
- * the whole `QueryBuilder` for each CTE costs a program several times the memory.
- */
-type SelectQuery<TRow = unknown> = {
-	include(relation: string): unknown;
-	all(): Promise<TRow[]>;
-};
 
 /** The chain's scope as a closing callback types it. */
 type ClosingScopeOf<
@@ -514,7 +505,7 @@ export class CteBuilder<
 	 * `db.upsert(table)` reading a CTE of the chain with `from(name, { columns })`
 	 * (#1212); `query()` then returns that builder.
 	 */
-	query<TResult>(selectBuilder: SelectQuery<TResult>): CteQueryBuilder<TResult>;
+	query<TResult>(selectBuilder: GivenQuery<TResult>): CteQueryBuilder<TResult>;
 	/**
 	 * Close the chain with an insert or upsert reading one of its CTEs
 	 * (#1212): the callback's `db.insert(table).from(name, { columns })` or
@@ -531,10 +522,10 @@ export class CteBuilder<
 	query<TResult = unknown>(
 		callback: (
 			db: ClosingScopeOf<DB, Names, Current, Dynamic, Inputs, Rows>,
-		) => SelectQuery,
+		) => GivenQuery,
 	): CteQueryBuilder<TResult>;
 	query<TResult = unknown>(
-		outer: SelectQuery<TResult> | ((db: never) => unknown),
+		outer: GivenQuery<TResult> | ((db: never) => unknown),
 	): unknown {
 		const declarations = this.declarations();
 		let builder: QueryBuilderImpl<unknown>;
@@ -552,7 +543,7 @@ export class CteBuilder<
 			}
 			builder = this.checkedBuilder(result, QUERY_CALLBACK_REASON);
 		} else {
-			builder = outer as QueryBuilderImpl<unknown>;
+			builder = outer as unknown as QueryBuilderImpl<unknown>;
 			this.checkSourceModel(builder);
 		}
 		return setReadHooks(

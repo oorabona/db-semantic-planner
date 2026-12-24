@@ -735,6 +735,13 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 			);
 			expect(
 				name(() =>
+					orders()
+						.columns([exprRef('nope').as('v')])
+						.dump(),
+				),
+			).toBe(MissingColumnError);
+			expect(
+				name(() =>
 					paid()
 						.query((q) => q.select('paid').where(wrong('nope')))
 						.dump(),
@@ -860,6 +867,11 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 						.dump(),
 				),
 			).toBe("CTE 'paid' does not project column 'a\\nb'.");
+			expect(
+				message(() =>
+					orm.insert('orders').from(v('v')).where(eq('a\nb', 1)).dump(),
+				),
+			).toBe("Batch 'v' has no column 'a\\nb'.");
 			expect(message(() => orders().sum('a\nb.total').dump())).toBe(
 				"Qualifier 'a\\nb' is not visible in this query. The query reads 'orders'.",
 			);
