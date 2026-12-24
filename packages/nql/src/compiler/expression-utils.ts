@@ -10,7 +10,7 @@ import {
 	NQL_SELECT_AGGREGATE_FUNCTIONS,
 	type NqlBindingVirtualRelation,
 	type ParamIntent,
-	type WhereFieldScope,
+	type WhereFieldRow,
 } from '@dbsp/types';
 import {
 	CAPTURED_ARRAY_SOURCE,
@@ -18,7 +18,9 @@ import {
 	explainUnsupportedNqlBindingIncludeHop,
 	FIELD_REF_INTENT_IDENTITY,
 	issueValue,
+	namedRow,
 	PARAM_INTENT_IDENTITY,
+	type PredicateScope,
 } from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import {
@@ -221,19 +223,8 @@ export function resolveIntegerCount(
 /**
  * Extract a field name from an expression, or null if not a simple field reference.
  */
-export function expressionToField(
-	expr: NqlExpression,
-	aliasContext?: string,
-): string | null {
-	if (expr.type === 'path') {
-		const segments = expr.segments;
-		// Strip relation filter alias prefix (e.g., "o.status" → "status" when alias is "o")
-		if (aliasContext && segments.length > 1 && segments[0] === aliasContext) {
-			return segments.slice(1).join('.');
-		}
-		return segments.join('.');
-	}
-	return null;
+export function expressionToField(expr: NqlExpression): string | null {
+	return expr.type === 'path' ? expr.segments.join('.') : null;
 }
 
 export function isBindingTable(
@@ -645,6 +636,7 @@ export function refuseValueExpression(
  */
 export function negatedNumberLiteral(
 	expr: NqlExpression,
+	lower: typeof lowerNumber = lowerNumber,
 ): LoweredNumber | undefined {
 	let negative = false;
 	let operand = expr;
@@ -652,9 +644,7 @@ export function negatedNumberLiteral(
 		negative = !negative;
 		operand = operand.operand;
 	}
-	return operand.type === 'number'
-		? lowerNumber(operand.value, negative)
-		: undefined;
+	return operand.type === 'number' ? lower(operand.value, negative) : undefined;
 }
 
 /**
@@ -825,30 +815,26 @@ export function expressionToRangeValue(expr: NqlExpression): string {
 export function resolveFilterValue(
 	expr: NqlExpression,
 	ctx: CompilerContext,
-	aliasContext?: string,
-	outerAliases?: string[],
 	position?: ValuePosition,
 ): unknown {
 	// Only path expressions can produce FieldRef
 	if (expr.type === 'path') {
-		const named = rowNamed(expr.segments, ctx, aliasContext, outerAliases);
-		if (aliasContext || named.row === 'alias') {
-			const column = named.names.join('.');
-			if (named.row !== 'reached' || ctx.currentRelationTarget)
-				validateNamedField(ctx, named, column);
+		const named = nameInCondition(expr.segments, ctx);
+		if (named.byAlias || insideAlias(ctx)) {
+			validateNamedField(ctx, named);
 			return issueValue(
 				{
 					kind: 'fieldRef',
-					column,
-					scope: named.row === 'reached' ? 'inner' : 'outer',
-					...(named.row === 'alias' && { alias: named.alias }),
+					column: named.name,
+					scope: named.row === 0 ? 'inner' : 'outer',
+					...rowFields(named),
 				} satisfies FieldRef,
 				FIELD_REF_INTENT_IDENTITY,
 			);
 		}
 	}
 	// Without an alias, a value is data (literals, branded refs, etc.)
-	if (!aliasContext) return expressionToValue(expr, ctx, position);
+	if (!insideAlias(ctx)) return expressionToValue(expr, ctx, position);
 
 	// Non-path expressions (literals, functions, etc.) → standard value
 	return expressionToValue(
@@ -898,81 +884,78 @@ export function isAggregateFunction(name: string): boolean {
 	);
 }
 
+/** The nearest quantifier around the condition has an alias. */
+function insideAlias(ctx: CompilerContext): boolean {
+	return ctx.quantifiers?.at(-1)?.alias !== undefined;
+}
+
+/** A name in a condition, without its alias, and the row it starts from. */
+interface ConditionName {
+	readonly name: string;
+	readonly row: number;
+	/** An alias chose the row: the rest holds only relations and a column. */
+	readonly byAlias: boolean;
+}
+
 /**
- * Validate a field of an enclosing row: the one the quantifier with this alias
- * reached, or, without an alias, the one the nearest quantifier starts from.
+ * The row a name starts from, on either side of a condition. An alias as first
+ * word chooses the row its quantifier reached, the nearest quantifier first.
+ * Any other name starts from the row the condition tests, or, where the
+ * quantifier around it has an alias, from the row that quantifier starts from.
  */
-function validateEnclosingField(
+function nameInCondition(
+	segments: readonly string[],
 	ctx: CompilerContext,
-	field: string,
-	alias?: string,
-): void {
-	const around = ctx.quantifiers ?? [];
-	const table =
-		(alias === undefined
-			? around.at(-1)?.source
-			: around
-					.slice(0, -1)
-					.reverse()
-					.find((q) => q.alias === alias)?.target) ?? ctx.currentFromTable;
-	if (table === undefined) return;
-	if (!field.includes('.')) validateColumnForTable(ctx, table, field);
+): ConditionName {
+	const around = [...(ctx.quantifiers ?? [])].reverse();
+	if (segments.length > 1) {
+		const row = around.findIndex(({ alias }) => alias === segments[0]);
+		if (row >= 0)
+			return { name: segments.slice(1).join('.'), row, byAlias: true };
+	}
+	const row = insideAlias(ctx) ? 1 : 0;
+	return { name: segments.join('.'), row, byAlias: false };
+}
+
+/** What an intent carries of the row: nothing for a column of the tested one. */
+function rowFields({ name, row, byAlias }: ConditionName): WhereFieldRow {
+	if (byAlias) return row > 0 || name.includes('.') ? { row } : {};
+	return {
+		...(row > 0 && { row }),
+		...(name.includes('.') && { rowByName: true }),
+	};
+}
+
+/** The rows a condition can read, the tested one first, where all are known. */
+function conditionRows(
+	ctx: CompilerContext,
+): readonly PredicateScope[] | undefined {
+	const around = [...(ctx.quantifiers ?? [])].reverse();
+	const rows = [
+		...around.map(({ target, alias }) => ({ table: target, alias })),
+		{ table: around.at(-1)?.source ?? ctx.currentFromTable, alias: undefined },
+	];
+	return rows.every((row): row is PredicateScope => row.table !== undefined)
+		? rows
+		: undefined;
+}
+
+function validateNamedField(ctx: CompilerContext, named: ConditionName): void {
+	const rows = ctx.quantifiers && conditionRows(ctx);
+	if (!rows) {
+		if (!ctx.quantifiers) validateWhereField(ctx, named.name);
+		return;
+	}
+	const { row, names } = namedRow(named.name, rowFields(named), rows);
+	const { table } = rows[row] as PredicateScope;
+	const field = names.join('.');
+	if (names.length === 1) validateColumnForTable(ctx, table, field);
 	else if (isBindingTable(ctx, table))
 		assertNoBindingRelationPath(ctx, table, field);
 }
 
-/** The row a dotted or bare name in a condition reads, and the names after it. */
-type NamedRow = { readonly names: readonly string[] } & (
-	| { readonly row: 'reached' | 'start' }
-	| { readonly row: 'alias'; readonly alias: string }
-);
-
-/**
- * The row a name reads in a condition, on either side. `alias.column` is a
- * column of the row the quantifier with that alias reached, the nearest one
- * first. In a body without an alias any other name belongs to the reached row;
- * in a body with one, to the row the quantifier starts from.
- */
-function rowNamed(
-	segments: readonly string[],
-	ctx: CompilerContext,
-	aliasContext?: string,
-	outerAliases?: readonly string[],
-): NamedRow {
-	const [first, ...rest] = segments;
-	if (first !== undefined && rest.length > 0) {
-		if (first === aliasContext) return { row: 'reached', names: rest };
-		if (outerAliases?.includes(first))
-			return { row: 'alias', alias: first, names: rest };
-	}
-	if (!aliasContext) return { row: 'reached', names: segments };
-	// The reached table's own name reads the reached row too, unless the
-	// quantifier starts from a row of the same table.
-	if (
-		rest.length === 1 &&
-		first === ctx.currentRelationTarget &&
-		first !== (ctx.quantifiers?.at(-1)?.source ?? ctx.currentFromTable)
-	)
-		return { row: 'reached', names: rest };
-	return { row: 'start', names: segments };
-}
-
-function validateNamedField(
-	ctx: CompilerContext,
-	named: NamedRow,
-	field: string,
-): void {
-	if (named.row === 'reached') validateWhereField(ctx, field);
-	else
-		validateEnclosingField(
-			ctx,
-			field,
-			named.row === 'alias' ? named.alias : undefined,
-		);
-}
-
-/** The field a condition tests, and the enclosing row it starts from, if any. */
-export type FilterField = { readonly field: string } & WhereFieldScope;
+/** The field a condition tests, and the row it starts from. */
+export type FilterField = { readonly field: string } & WhereFieldRow;
 
 /**
  * Read and validate the field a condition tests, on the row its name reads.
@@ -981,19 +964,16 @@ export type FilterField = { readonly field: string } & WhereFieldScope;
 export function filterField(
 	expr: NqlExpression,
 	ctx: CompilerContext,
-	aliasContext?: string,
-	outerAliases?: readonly string[],
 ): FilterField | null {
-	if (expr.type !== 'path' || expressionToField(expr, aliasContext) === null)
-		return null;
-	const named = rowNamed(expr.segments, ctx, aliasContext, outerAliases);
-	const field = named.names.join('.');
-	validateNamedField(ctx, named, field);
-	return {
-		field,
-		...(named.row !== 'reached' && { fieldScope: 'outer' }),
-		...(named.row === 'alias' && { fieldAlias: named.alias }),
-	};
+	if (expr.type !== 'path' || expressionToField(expr) === null) return null;
+	if (!ctx.quantifiers) {
+		const field = expr.segments.join('.');
+		validateWhereField(ctx, field);
+		return { field };
+	}
+	const named = nameInCondition(expr.segments, ctx);
+	validateNamedField(ctx, named);
+	return { field: named.name, ...rowFields(named) };
 }
 
 /**

@@ -193,7 +193,7 @@ export {
 	type WhereExistsIntent,
 	type WhereExistsSubqueryIntent,
 	type WhereExpressionIntent,
-	type WhereFieldScope,
+	type WhereFieldRow,
 	type WhereInIntent,
 	type WhereInSubqueryIntent,
 	type WhereIntent,

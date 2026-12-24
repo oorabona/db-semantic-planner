@@ -575,6 +575,7 @@ export {
 export { isSubqueryRef } from './intent/type-guards.js';
 export {
 	isFieldRef,
+	namedRow,
 	type PredicateScope,
 	predicateFieldPath,
 	predicateScopes,

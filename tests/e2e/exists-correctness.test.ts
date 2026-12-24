@@ -2673,3 +2673,186 @@ describe('a typed ref inside a body reads its origin range on real rows (#1014)'
 		expect(sortedNames(rows)).toEqual(['Alice', 'Bob']);
 	});
 });
+
+// ---------------------------------------------------------------------------
+// #1990 — a relation path on the left moves only the left side
+// ---------------------------------------------------------------------------
+it('the right side beside a relation path reads the row the condition is written on (#1990)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query('BEGIN');
+		await client.query(`
+			CREATE SCHEMA condition_row_e2e;
+			SET LOCAL search_path TO condition_row_e2e;
+			CREATE TABLE departments (id integer PRIMARY KEY, name text NOT NULL);
+			CREATE TABLE employees (
+				id integer PRIMARY KEY, name text NOT NULL,
+				department_id integer NOT NULL REFERENCES departments(id),
+				manager_id integer REFERENCES employees(id)
+			);
+			CREATE TABLE badges (id integer PRIMARY KEY, name text NOT NULL, employee_id integer NOT NULL REFERENCES employees(id));
+			INSERT INTO departments VALUES (1, 'ada'), (2, 'south');
+			INSERT INTO employees VALUES (1, 'ada', 1, NULL), (2, 'bob', 1, 1), (3, 'south', 1, 2), (4, 'bob', 2, 2);
+			INSERT INTO badges VALUES (10, 'ada', 2), (11, 'bob', 2), (12, 'x', 1), (13, 'south', 3), (14, 'zed', 4);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				departments: { id, name: 'text' },
+				employees: {
+					id,
+					name: 'text',
+					department_id: ref('departments', {
+						as: 'department',
+						inverse: { name: 'staff', many: true },
+					}),
+					manager_id: ref('employees', {
+						nullable: true,
+						roles: {
+							parent: 'manager',
+							children: 'reports',
+							ancestors: 'allManagers',
+							descendants: 'allReports',
+						},
+					}),
+				},
+				badges: {
+					id,
+					name: 'text',
+					employee_id: ref('employees', { as: 'owner', inverse: 'badges' }),
+				},
+			}),
+			adapter: createPgAdapter(client, { borrowedClient: true }),
+		});
+		const { departments, employees } = orm.tables;
+		const ids = async (query: { all(): Promise<unknown> }) =>
+			((await query.all()) as { id: number }[]).map((row) => row.id).sort();
+		const found = (
+			table: 'departments' | 'employees' | 'badges',
+			where: WhereIntent,
+		) => ids(orm.select(table).columns(['id']).where(where));
+
+		// The department has the name of the employee.
+		const named = eq('department.name', ref('name'));
+		expect(await found('employees', named)).toEqual([1]);
+		// A manager, at any level, has the name of the employee.
+		expect(
+			await found('employees', eq('allManagers.name', ref('name'))),
+		).toEqual([4]);
+
+		// In a body, the row is the badge, and outerRef() the employee.
+		expect(
+			await found(
+				'employees',
+				exists('badges', { where: eq('owner.name', ref('name')) }),
+			),
+		).toEqual([2, 3]);
+		expect(
+			await found(
+				'employees',
+				exists('badges', {
+					where: eq('owner.department.name', outerRef('name')),
+				}),
+			),
+		).toEqual([1]);
+		// The relations of a filter are not queries: outerRef() is the badge.
+		expect(
+			await found('badges', {
+				kind: 'relationFilter',
+				relation: ['owner', 'department'],
+				mode: 'some',
+				where: eq('name', outerRef('name')),
+			}),
+		).toEqual([10]);
+
+		// A typed left side from a row around the body leaves the right one there.
+		expect(
+			await found(
+				'employees',
+				exists('badges', { where: eq(employees.department.name, ref('name')) }),
+			),
+		).toEqual([2]);
+		expect(
+			await found(
+				'departments',
+				some(departments.staff, (e) =>
+					exists('badges', { where: eq(e.name, ref('name')) }),
+				),
+			),
+		).toEqual([1]);
+
+		// The badges of the employee, not those of the department's number.
+		expect(
+			await found(
+				'employees',
+				inSubquery(
+					'department.name',
+					subquery('badges')
+						.select('name')
+						.where(eq('employee_id', outerRef('id'))),
+				),
+			),
+		).toEqual([2]);
+
+		// In an ON, ref() is the first table and outerRef() the joined one.
+		const joined = (on: WhereIntent) =>
+			ids(
+				orm
+					.select('badges')
+					.columns(['id'])
+					.join('departments', { as: 'd', on }),
+			);
+		expect(await joined(eq('owner.name', ref('name')))).toEqual([
+			11, 11, 13, 13,
+		]);
+		expect(await joined(eq('owner.name', outerRef('name')))).toEqual([12, 13]);
+		// A joined row is named beside a path as beside a column.
+		expect(
+			await ids(
+				orm
+					.select('employees')
+					.columns(['id'])
+					.join('manager')
+					.where(eq('department.name', exprRef('manager.name'))),
+			),
+		).toEqual([2]);
+
+		expect(
+			await orm
+				.select('employees')
+				.columns(['name'])
+				.groupBy(['department_id', 'name'])
+				.having(named)
+				.all(),
+		).toEqual([{ name: 'ada' }]);
+
+		// Writes change the same rows, the guard of an upsert included.
+		const names = async () =>
+			(
+				await client.query('SELECT id, name FROM employees ORDER BY id')
+			).rows.map((row) => `${row.id} ${row.name}`);
+		await client.query('SAVEPOINT seeded');
+		await orm.update('employees').set({ name: 'hit' }).where(named).execute();
+		expect(await names()).toEqual(['1 hit', '2 bob', '3 south', '4 bob']);
+		await client.query('ROLLBACK TO seeded');
+		await orm
+			.upsert('employees')
+			.values([
+				{ id: 1, name: 'new', department_id: 1 },
+				{ id: 2, name: 'new', department_id: 1 },
+			])
+			.onConflict(['id'])
+			.doUpdate({ name: 'hit' }, named)
+			.execute();
+		expect(await names()).toEqual(['1 hit', '2 bob', '3 south', '4 bob']);
+		await client.query('ROLLBACK TO seeded');
+		await orm
+			.delete('badges')
+			.where(eq('owner.name', ref('name')))
+			.execute();
+		expect(await found('badges', isNotNull('id'))).toEqual([10, 12, 14]);
+	} finally {
+		await client.query('ROLLBACK').catch(() => undefined);
+		client.release(true);
+	}
+});

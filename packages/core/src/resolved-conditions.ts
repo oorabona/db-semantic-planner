@@ -20,6 +20,7 @@ import {
 	type ResolvedRelationPredicate,
 	type ResolvedRhs,
 	type ResolvedSubqueryBody,
+	type WhereFieldRow,
 	type WhereIntent,
 } from '@dbsp/types';
 import {
@@ -32,6 +33,7 @@ import {
 	issuedValueMark,
 	listRelationNames,
 	NQL_EXPRESSION_IDENTITY,
+	namedRow,
 	OUTER_REF_BRAND,
 	PARAM_EXPRESSION_IDENTITY,
 	PARAM_INTENT_IDENTITY,
@@ -537,11 +539,18 @@ export interface OriginFrame {
 	readonly localWriteRoot?: ResolvedRange;
 }
 
-/** The row and scopes a condition is written in. */
-interface WrittenScope {
-	readonly current: ResolvedRange;
-	readonly ranges: readonly ResolvedRange[];
-	readonly enclosing: readonly (readonly ResolvedRange[])[];
+/**
+ * The left side of a condition read from another row than the one the condition
+ * is written on, which its relation path reached. The right side stays there.
+ */
+interface MovedField {
+	readonly field: string;
+	readonly writtenOn: {
+		readonly current: ResolvedRange;
+		readonly ranges: readonly ResolvedRange[];
+		readonly enclosing: readonly (readonly ResolvedRange[])[];
+		readonly frame: OriginFrame;
+	};
 }
 
 /** Resolve a condition with explicit current, visible and enclosing query ranges. */
@@ -786,8 +795,11 @@ export function resolveConditionContext(
 		readonly ResolvedRange[],
 		ReadonlyMap<string, ResolvedRange>
 	>();
-	/** The alias an NQL quantifier gives the row it reaches, by the scope it opens. */
-	const quantifierAliases = new Map<readonly ResolvedRange[], string>();
+	/** The scopes that relation predicates open, with the alias of their row. */
+	const predicateAliases = new Map<
+		readonly ResolvedRange[],
+		string | undefined
+	>();
 	const relationsOf = new Map<
 		readonly ResolvedRange[],
 		RelationRanges | undefined
@@ -1006,27 +1018,28 @@ export function resolveConditionContext(
 			? registerOuterOperandModel(operand, modelFor(range))
 			: operand;
 	};
-	/**
-	 * The enclosing row a quantifier's condition names: the one reached by the
-	 * nearest quantifier with this alias, or, without an alias, the row the
-	 * nearest quantifier starts from.
-	 */
-	const enclosingRow = (
-		written: string,
-		alias: string | undefined,
+	/** The row an NQL name reads, its scope, and the names that follow it. */
+	const rowOf = (
+		name: string,
+		at: WhereFieldRow,
+		current: ResolvedRange,
+		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
-	): { row: ResolvedRange; scope: readonly ResolvedRange[] } => {
-		const scope =
-			alias === undefined
-				? enclosing[0]
-				: enclosing.find((s) => quantifierAliases.get(s) === alias);
-		if (!scope)
-			throw new Error(
-				alias === undefined
-					? `Column '${escapeDiagnosticText(written)}' is read from an enclosing row, and there is none here.`
-					: `Column '${escapeDiagnosticText(`${alias}.${written}`)}' names the alias of no enclosing quantifier.`,
-			);
-		return { row: scope[0]!, scope };
+	) => {
+		const scopes = [ranges];
+		while (predicateAliases.has(scopes.at(-1)!) && enclosing[scopes.length - 1])
+			scopes.push(enclosing[scopes.length - 1]!);
+		const range = (index: number) =>
+			index === 0 ? current : scopes[index]![0]!;
+		const { row, names, byTable } = namedRow(
+			name,
+			at,
+			scopes.map((scope, index) => ({
+				table: range(index).table,
+				alias: predicateAliases.get(scope),
+			})),
+		);
+		return { row, names, byTable, range: range(row), scope: scopes[row]! };
 	};
 	const pathFor = (
 		source: ResolvedRange,
@@ -1390,11 +1403,7 @@ export function resolveConditionContext(
 		enclosing: readonly (readonly ResolvedRange[])[],
 		segments: readonly string[],
 		nested?: WhereIntent,
-		dotted?: {
-			node: WhereIntent & { field: string };
-			field: string;
-			authored: WrittenScope;
-		},
+		dotted?: { node: WhereIntent & { field: string }; moved: MovedField },
 	): ResolvedCondition => {
 		const model = modelFor(source);
 		if (mode?.unreadableRange && source.id === mode.unreadableRange.id)
@@ -1530,8 +1539,10 @@ export function resolveConditionContext(
 		}
 		const innerRanges = [target, ...includes.map((i) => i.range)];
 		writtenQualifiers.set(innerRanges, includeQualifiers);
-		if (node.kind === 'relationFilter' && node.alias !== undefined)
-			quantifierAliases.set(innerRanges, node.alias);
+		predicateAliases.set(
+			innerRanges,
+			node.kind === 'relationFilter' ? node.alias : undefined,
+		);
 		if (included.length > 0)
 			relationsOf.set(
 				innerRanges,
@@ -1565,14 +1576,7 @@ export function resolveConditionContext(
 				: inFrame(relationFrame, () => {
 						const outer = [enclosingScope(ranges), ...enclosing];
 						return dotted
-							? visit(
-									dotted.node,
-									target,
-									innerRanges,
-									outer,
-									dotted.field,
-									dotted.authored,
-								)
+							? visit(dotted.node, target, innerRanges, outer, dotted.moved)
 							: visit(nested!, target, innerRanges, outer);
 					});
 		const resolved: ResolvedRelationPredicate = {
@@ -1638,11 +1642,24 @@ export function resolveConditionContext(
 			allocator.recursivePredicates.splice(recursiveIndex, 0, resolved);
 		return resolved;
 	};
+	/** The relation path whose EXISTS the right side is written into, if any. */
+	let besidePath: string | undefined;
 	/** HAVING's own level: not inside an aggregate FILTER or an absorbed body. */
-	const aliasActive = (ranges: readonly ResolvedRange[]): boolean =>
-		mode?.havingAliases !== undefined &&
-		filterDepth === 0 &&
-		ranges === visible;
+	const havingAlias = (
+		name: string,
+		ranges: readonly ResolvedRange[],
+	): HavingAggregate | undefined => {
+		const aggregate =
+			filterDepth === 0 && ranges === visible
+				? mode?.havingAliases?.get(name)
+				: undefined;
+		// The path's EXISTS is a query of its own, where SQL refuses count(*).
+		if (aggregate && besidePath !== undefined)
+			throw new Error(
+				`HAVING alias '${name}' names an aggregate; it cannot be compared with the relation path '${besidePath}'.`,
+			);
+		return aggregate;
+	};
 	const aggregateOperand = (
 		aggregate: HavingAggregate,
 		enclosing: readonly (readonly ResolvedRange[])[],
@@ -1665,9 +1682,7 @@ export function resolveConditionContext(
 		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
 	): ResolvedExpression | undefined => {
-		const aggregate = aliasActive(ranges)
-			? mode!.havingAliases!.get(name)
-			: undefined;
+		const aggregate = havingAlias(name, ranges);
 		if (!aggregate) return undefined;
 		const operand = aggregateOperand(aggregate, enclosing);
 		return {
@@ -1936,11 +1951,12 @@ export function resolveConditionContext(
 		current: ResolvedRange,
 		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
-		fieldOverride?: string,
-		// Where the condition is written: a path or an outer column on its left
-		// moves `current`, and a column on its right stays read from here.
-		authored: WrittenScope = { current, ranges, enclosing },
+		moved?: MovedField,
 	): ResolvedCondition => {
+		const move = (field: string): MovedField => ({
+			field,
+			writtenOn: { current, ranges, enclosing, frame },
+		});
 		if (
 			current === root &&
 			mode?.rootDefaultFilter &&
@@ -1997,35 +2013,33 @@ export function resolveConditionContext(
 			);
 		}
 		if (
-			fieldOverride === undefined &&
-			'fieldScope' in node &&
-			node.fieldScope === 'outer'
+			moved === undefined &&
+			'field' in node &&
+			(node.row !== undefined || node.rowByName)
 		) {
-			const { row, scope } = enclosingRow(
-				node.field,
-				node.fieldAlias,
-				enclosing,
-			);
-			const parts = node.field.split('.');
-			const found =
-				node.fieldAlias === undefined && parts.length > 1
-					? matchQualifier(parts[0]!, scope, false)
+			const read = rowOf(node.field, node, current, ranges, enclosing);
+			const relations = read.names.slice(0, -1);
+			const field = read.names.at(-1)!;
+			// A joined row can be named where a table can, after the rows themselves.
+			const joined =
+				node.rowByName && !read.byTable && relations.length > 0
+					? matchQualifier(relations[0]!, read.scope, false)
 					: undefined;
-			if (found) parts.shift();
-			const field = parts.pop()!;
-			return parts.length === 0
-				? visit(node, found ?? row, ranges, enclosing, field, authored)
+			if (joined) relations.shift();
+			const start = joined ?? read.range;
+			return relations.length === 0
+				? visit(node, start, ranges, enclosing, move(field))
 				: relation(
-						{ kind: 'exists', relation: parts.join('.') },
-						found ?? row,
+						{ kind: 'exists', relation: relations.join('.') },
+						start,
 						ranges,
 						enclosing,
-						parts,
+						relations,
 						undefined,
-						{ node, field, authored },
+						{ node, moved: move(field) },
 					);
 		}
-		if (fieldOverride === undefined && 'field' in node) {
+		if (moved === undefined && 'field' in node) {
 			const token = mark(node, CALLBACK_SCOPE);
 			const pathRef = (node as { readonly pathRef?: true }).pathRef === true;
 			if (token !== undefined || (pathRef && !atTopLevel())) {
@@ -2047,7 +2061,7 @@ export function resolveConditionContext(
 				const { anchor, rest } = followChain(origin, names, false);
 				assertAnchorInCallQuery(anchor, written);
 				if (rest.length === 0)
-					return visit(node, anchor, ranges, enclosing, columnName);
+					return visit(node, anchor, ranges, enclosing, move(columnName));
 				return relation(
 					{ kind: 'exists', relation: rest.join('.') },
 					anchor,
@@ -2055,13 +2069,13 @@ export function resolveConditionContext(
 					enclosing,
 					rest,
 					undefined,
-					{ node, field: columnName, authored },
+					{ node, moved: move(columnName) },
 				);
 			}
 		}
 		const alias =
-			fieldOverride === undefined && 'field' in node && aliasActive(ranges)
-				? mode!.havingAliases!.get(node.field)
+			moved === undefined && 'field' in node
+				? havingAlias(node.field, ranges)
 				: undefined;
 		if (
 			alias &&
@@ -2076,7 +2090,7 @@ export function resolveConditionContext(
 		const aliasOperand = alias && aggregateOperand(alias, enclosing);
 		if (
 			!aliasOperand &&
-			fieldOverride === undefined &&
+			moved === undefined &&
 			!mode?.include &&
 			'field' in node &&
 			node.field.includes('.')
@@ -2095,14 +2109,14 @@ export function resolveConditionContext(
 					enclosing,
 					parts,
 					undefined,
-					{ node, field, authored },
+					{ node, moved: move(field) },
 				);
 			}
 		}
 		const left = () => {
 			if (!('field' in node)) throw new Error('Condition requires a column');
 			return column(
-				fieldOverride ?? node.field,
+				moved?.field ?? node.field,
 				current,
 				ranges,
 				enclosing,
@@ -2111,51 +2125,65 @@ export function resolveConditionContext(
 			);
 		};
 		const leftOperand = (): ResolvedLeftOperand => aliasOperand || left();
-		const rhs = (value: unknown, cast: ResolvedCast): ResolvedRhs => {
+		// The right side is read where the condition is written, wherever the left
+		// side was reached.
+		const at = moved?.writtenOn ?? { current, ranges, enclosing, frame };
+		const rightColumn = (name: string, outer = false) =>
+			column(name, at.current, at.ranges, at.enclosing, outer);
+		const rightExpression = (value: ExpressionIntent) =>
+			expression(value, at.current, at.ranges, at.enclosing);
+		const rightBody = <U extends 'in' | 'scalar'>(query: QueryIntent, use: U) =>
+			inFrame(at.frame, () => body(query, use, at.ranges, at.enclosing));
+		const rightOperand = (value: unknown, cast: ResolvedCast): ResolvedRhs => {
 			if (issuedValueMark(value, PARAM_INTENT_IDENTITY) === true)
 				return parameter(value, cast);
 			if (issuedValueMark(value, PARAM_EXPRESSION_IDENTITY) === true)
 				return aliasOperand
 					? parameter(value, cast)
-					: expression(
-							(value as { intent: ExpressionIntent }).intent,
-							current,
-							ranges,
-							enclosing,
-						);
+					: rightExpression((value as { intent: ExpressionIntent }).intent);
 			if (
 				issuedValueMark(value, FIELD_REF_INTENT_IDENTITY) === true &&
 				isFieldRef(value)
 			) {
-				const scope = authored.enclosing.find(
-					(s) =>
-						value.alias !== undefined &&
-						quantifierAliases.get(s) === value.alias,
-				);
-				if (scope) return column(value.column, scope[0]!, scope, [scope], true);
-				return column(
+				if (value.row !== undefined || value.rowByName) {
+					const { row, names, byTable, range, scope } = rowOf(
+						value.column,
+						value,
+						at.current,
+						at.ranges,
+						at.enclosing,
+					);
+					const name = names.join('.');
+					if (names.length > 1 && (byTable || !value.rowByName))
+						throw new Error(
+							`'${escapeDiagnosticText(name)}' is a relation path, and a compared value is a column of one row. Put the path on the left side.`,
+						);
+					return row === 0
+						? column(name, range, scope, at.enclosing)
+						: column(name, range, scope, [scope], true);
+				}
+				return rightColumn(
 					value.alias ? `${value.alias}.${value.column}` : value.column,
-					authored.current,
-					authored.ranges,
-					authored.enclosing,
 					value.scope === 'outer',
 				);
 			}
-			if (isRef(value)) return column(value.target, current, ranges, enclosing);
-			if (isExpression(value))
-				return expression(value.intent, current, ranges, enclosing);
+			if (isRef(value)) return rightColumn(value.target);
+			if (isExpression(value)) return rightExpression(value.intent);
 			if (
 				issuedValueMark(value, OUTER_REF_BRAND) === true &&
 				isSubqueryRef(value)
 			)
-				return column(
-					value.column,
-					current,
-					ranges,
-					enclosing,
-					value.outer === true,
-				);
+				return rightColumn(value.column, value.outer === true);
 			return parameter(value, cast);
+		};
+		const rhs = (value: unknown, cast: ResolvedCast): ResolvedRhs => {
+			const previous = besidePath;
+			if (moved && 'field' in node) besidePath = node.field;
+			try {
+				return inFrame(at.frame, () => rightOperand(value, cast));
+			} finally {
+				besidePath = previous;
+			}
 		};
 		switch (node.kind) {
 			case 'comparison':
@@ -2185,7 +2213,7 @@ export function resolveConditionContext(
 					operand: node.subquery
 						? {
 								kind: 'subquery',
-								body: body(node.subquery, 'in', ranges, enclosing),
+								body: rightBody(node.subquery, 'in'),
 							}
 						: {
 								kind: 'values',
@@ -2271,7 +2299,7 @@ export function resolveConditionContext(
 					use: 'scalar',
 					left: leftOperand(),
 					operator: node.operator,
-					body: body(node.subquery, 'scalar', ranges, enclosing),
+					body: rightBody(node.subquery, 'scalar'),
 				};
 			case 'expression': {
 				const previous = includeQualifierScope;

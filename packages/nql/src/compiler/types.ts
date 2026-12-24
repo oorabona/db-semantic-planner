@@ -178,8 +178,6 @@ export interface CompilerFns {
 		expr: NqlExpression,
 		ctx: CompilerContext,
 		fns: CompilerFns,
-		aliasContext?: string,
-		outerAliases?: string[],
 	) => WhereIntent;
 }
 

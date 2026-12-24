@@ -72,8 +72,6 @@ function compileLogical(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	fns: CompilerFns,
-	aliasContext?: string,
-	outerAliases?: string[],
 ): WhereIntent {
 	if (expr.type === 'binary') {
 		const binary = expr as NqlBinaryExpression;
@@ -81,8 +79,8 @@ function compileLogical(
 			return {
 				kind: 'and',
 				conditions: [
-					compileExpression(binary.left, ctx, fns, aliasContext, outerAliases),
-					compileExpression(binary.right, ctx, fns, aliasContext, outerAliases),
+					compileExpression(binary.left, ctx, fns),
+					compileExpression(binary.right, ctx, fns),
 				],
 			};
 		}
@@ -90,8 +88,8 @@ function compileLogical(
 			return {
 				kind: 'or',
 				conditions: [
-					compileExpression(binary.left, ctx, fns, aliasContext, outerAliases),
-					compileExpression(binary.right, ctx, fns, aliasContext, outerAliases),
+					compileExpression(binary.left, ctx, fns),
+					compileExpression(binary.right, ctx, fns),
 				],
 			};
 		}
@@ -109,13 +107,7 @@ function compileLogical(
 	if (unary.operator === 'not') {
 		return {
 			kind: 'not',
-			condition: compileExpression(
-				unary.operand,
-				ctx,
-				fns,
-				aliasContext,
-				outerAliases,
-			),
+			condition: compileExpression(unary.operand, ctx, fns),
 		};
 	}
 	/* v8 ignore next — defensive: only 'not' unary reaches WHERE context -- @preserve */
@@ -130,22 +122,10 @@ function compileLogical(
  * (#1815). Inside a relation filter, or against a column reached through a
  * relation, the table an expression's columns would be read from is not
  * settled, so values keep their data-only resolution, which refuses an
- * expression. `outerAliases` is defined only inside a relation filter
- * (`compileRelationFilter` passes at least `[]`), so it marks that scope
- * with or without a schema validator.
+ * expression.
  */
-function inRelationScope(
-	ctx: CompilerContext,
-	field: string,
-	aliasContext?: string,
-	outerAliases?: string[],
-): boolean {
-	return (
-		aliasContext !== undefined ||
-		outerAliases !== undefined ||
-		ctx.currentRelationTarget !== undefined ||
-		field.includes('.')
-	);
+function inRelationScope(ctx: CompilerContext, field: string): boolean {
+	return ctx.quantifiers !== undefined || field.includes('.');
 }
 
 function filterOperand(
@@ -153,17 +133,9 @@ function filterOperand(
 	ctx: CompilerContext,
 	fns: CompilerFns,
 	field: string,
-	aliasContext?: string,
-	outerAliases?: string[],
 ): unknown {
-	return inRelationScope(ctx, field, aliasContext, outerAliases)
-		? resolveFilterValue(
-				expr,
-				ctx,
-				aliasContext,
-				outerAliases,
-				RELATION_FILTER_VALUE_POSITION,
-			)
+	return inRelationScope(ctx, field)
+		? resolveFilterValue(expr, ctx, RELATION_FILTER_VALUE_POSITION)
 		: expressionToOperand(expr, ctx, fns);
 }
 
@@ -171,15 +143,13 @@ function compileComparison(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	fns: CompilerFns,
-	aliasContext?: string,
-	outerAliases?: string[],
 ): WhereIntent {
 	const comp = expr as NqlComparisonExpression;
 
 	// JSON access on LHS: data->'key' = 'val'
 	if (comp.left.type === 'jsonAccess') {
 		const jsonLeft = comp.left as NqlJsonAccessExpression;
-		const base = filterField(jsonLeft.base, ctx, aliasContext, outerAliases);
+		const base = filterField(jsonLeft.base, ctx);
 		/* v8 ignore start — defensive: jsonAccess base is always a path expression -- @preserve */
 		if (!base) {
 			throw new NqlSemanticException(
@@ -189,14 +159,7 @@ function compileComparison(
 		}
 		/* v8 ignore stop -- @preserve */
 		const operator = mapComparisonOperator(comp.operator);
-		const value = filterOperand(
-			comp.right,
-			ctx,
-			fns,
-			base.field,
-			aliasContext,
-			outerAliases,
-		);
+		const value = filterOperand(comp.right, ctx, fns, base.field);
 		const intent = {
 			kind: 'comparison',
 			...base,
@@ -220,12 +183,7 @@ function compileComparison(
 				);
 			}
 			/* v8 ignore stop -- @preserve */
-			const base = filterField(
-				comp.left.args[0]!,
-				ctx,
-				aliasContext,
-				outerAliases,
-			);
+			const base = filterField(comp.left.args[0]!, ctx);
 			/* v8 ignore start — defensive: first arg is always a field reference -- @preserve */
 			if (!base) {
 				throw new NqlSemanticException(
@@ -241,14 +199,7 @@ function compileComparison(
 				.slice(1)
 				.map((a) => coerceToStringKey(a, `${fn}() path argument`, ctx));
 			const operator = mapComparisonOperator(comp.operator);
-			const value = filterOperand(
-				comp.right,
-				ctx,
-				fns,
-				base.field,
-				aliasContext,
-				outerAliases,
-			);
+			const value = filterOperand(comp.right, ctx, fns, base.field);
 			const intent = {
 				kind: 'comparison',
 				...base,
@@ -265,7 +216,6 @@ function compileComparison(
 		comp,
 		ctx,
 		fns,
-		aliasContext,
 	);
 	if (havingAggregateComparison) return havingAggregateComparison;
 	if (ctx.quantifiers !== undefined && comp.left.type === 'function') {
@@ -277,7 +227,7 @@ function compileComparison(
 			);
 	}
 
-	const target = filterField(comp.left, ctx, aliasContext, outerAliases);
+	const target = filterField(comp.left, ctx);
 	/* v8 ignore start — defensive: parser guarantees LHS is a path expression -- @preserve */
 	if (!target) {
 		throw new NqlSemanticException(
@@ -300,14 +250,7 @@ function compileComparison(
 	}
 
 	const operator = mapComparisonOperator(comp.operator);
-	const value = filterOperand(
-		comp.right,
-		ctx,
-		fns,
-		target.field,
-		aliasContext,
-		outerAliases,
-	);
+	const value = filterOperand(comp.right, ctx, fns, target.field);
 
 	const intent: WhereComparisonIntent = {
 		kind: 'comparison',
@@ -322,13 +265,8 @@ function compileHavingAggregateComparison(
 	comp: NqlComparisonExpression,
 	ctx: CompilerContext,
 	fns: CompilerFns,
-	aliasContext?: string,
 ): WhereExpressionIntent | null {
-	if (
-		ctx.currentHavingAliases === undefined ||
-		aliasContext ||
-		comp.left.type !== 'function'
-	) {
+	if (ctx.currentHavingAliases === undefined || comp.left.type !== 'function') {
 		return null;
 	}
 
@@ -354,11 +292,9 @@ function compileRange(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	_fns: CompilerFns,
-	aliasContext?: string,
-	outerAliases?: string[],
 ): WhereIntent {
 	const rangeExpr = expr as NqlRangeOpExpression;
-	const target = filterField(rangeExpr.left, ctx, aliasContext, outerAliases);
+	const target = filterField(rangeExpr.left, ctx);
 	/* v8 ignore start — defensive: parser guarantees LHS is a path expression -- @preserve */
 	if (!target) {
 		throw new NqlSemanticException(
@@ -373,12 +309,7 @@ function compileRange(
 		rangeValue = expressionToRangeValue(rangeExpr.range);
 	} else if (rangeExpr.scalar) {
 		// Scalar value for "contains" operator (e.g., contains 25)
-		rangeValue = resolveFilterValue(
-			rangeExpr.scalar,
-			ctx,
-			aliasContext,
-			outerAliases,
-		);
+		rangeValue = resolveFilterValue(rangeExpr.scalar, ctx);
 		assertNoColumn(rangeValue, `the value of '${rangeExpr.operator}'`);
 	} /* v8 ignore start — defensive: parser guarantees range or scalar -- @preserve */ else {
 		throw new NqlSemanticException(
@@ -407,12 +338,10 @@ function compileMembership(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	fns: CompilerFns,
-	aliasContext?: string,
-	outerAliases?: string[],
 ): WhereIntent {
 	if (expr.type === 'any') {
 		const anyExpr = expr as NqlAnyExpression;
-		const target = filterField(anyExpr.column, ctx, aliasContext, outerAliases);
+		const target = filterField(anyExpr.column, ctx);
 		/* v8 ignore start — defensive: parser guarantees ANY LHS is a path expression -- @preserve */
 		if (!target) {
 			throw new NqlSemanticException(
@@ -445,12 +374,7 @@ function compileMembership(
 
 	// in
 	const inExpr = expr as NqlInExpression;
-	const target = filterField(
-		inExpr.expression,
-		ctx,
-		aliasContext,
-		outerAliases,
-	);
+	const target = filterField(inExpr.expression, ctx);
 	/* v8 ignore start — defensive: parser guarantees IN LHS is a path expression -- @preserve */
 	if (!target) {
 		throw new NqlSemanticException(
@@ -465,12 +389,7 @@ function compileMembership(
 		// Inside a relation filter, a comparison of a column with an
 		// expression is refused too, so the list gets the relation message
 		// rather than advice to write such comparisons.
-		const position: ValuePosition = inRelationScope(
-			ctx,
-			target.field,
-			aliasContext,
-			outerAliases,
-		)
+		const position: ValuePosition = inRelationScope(ctx, target.field)
 			? RELATION_FILTER_VALUE_POSITION
 			: {
 					where: 'in an IN list',
@@ -480,9 +399,7 @@ function compileMembership(
 						return `Write the comparisons instead (${inExpr.negated ? `not (${comparison})` : comparison}), or use literals and named parameters in the list.`;
 					},
 				};
-		values = inExpr.values.map((v) =>
-			resolveFilterValue(v, ctx, aliasContext, outerAliases, position),
-		);
+		values = inExpr.values.map((v) => resolveFilterValue(v, ctx, position));
 
 		// Amendment 11: detect if ALL values are date range patterns → expand to OR of ANDs
 		const dateRangeValues = values.filter(
@@ -560,16 +477,9 @@ function compileBetween(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	_fns: CompilerFns,
-	aliasContext?: string,
-	outerAliases?: string[],
 ): WhereIntent {
 	const between = expr as NqlBetweenExpression;
-	const target = filterField(
-		between.expression,
-		ctx,
-		aliasContext,
-		outerAliases,
-	);
+	const target = filterField(between.expression, ctx);
 	/* v8 ignore start — defensive: parser guarantees BETWEEN LHS is a path -- @preserve */
 	if (!target) {
 		throw new NqlSemanticException(
@@ -579,18 +489,8 @@ function compileBetween(
 	}
 	/* v8 ignore stop -- @preserve */
 
-	const lower = resolveFilterValue(
-		between.low,
-		ctx,
-		aliasContext,
-		outerAliases,
-	);
-	const upper = resolveFilterValue(
-		between.high,
-		ctx,
-		aliasContext,
-		outerAliases,
-	);
+	const lower = resolveFilterValue(between.low, ctx);
+	const upper = resolveFilterValue(between.high, ctx);
 	const lowerValue = paramValue(lower);
 	const upperValue = paramValue(upper);
 
@@ -638,19 +538,9 @@ function assertBetweenBoundValueAllowed(
 	);
 }
 
-function compileNull(
-	expr: NqlExpression,
-	ctx: CompilerContext,
-	aliasContext?: string,
-	outerAliases?: string[],
-): WhereIntent {
+function compileNull(expr: NqlExpression, ctx: CompilerContext): WhereIntent {
 	const isNull = expr as NqlIsNullExpression;
-	const target = filterField(
-		isNull.expression,
-		ctx,
-		aliasContext,
-		outerAliases,
-	);
+	const target = filterField(isNull.expression, ctx);
 	/* v8 ignore start — defensive: parser guarantees IS NULL LHS is a path -- @preserve */
 	if (!target) {
 		throw new NqlSemanticException(
@@ -671,8 +561,6 @@ function compileJson(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	_fns: CompilerFns,
-	aliasContext?: string,
-	outerAliases?: string[],
 ): WhereIntent {
 	if (expr.type === 'function') {
 		// JSON function notation in WHERE context
@@ -686,12 +574,7 @@ function compileJson(
 				);
 			}
 			/* v8 ignore stop -- @preserve */
-			const target = filterField(
-				expr.args[0]!,
-				ctx,
-				aliasContext,
-				outerAliases,
-			);
+			const target = filterField(expr.args[0]!, ctx);
 			/* v8 ignore start — defensive: first arg is always a field reference -- @preserve */
 			if (!target) {
 				throw new NqlSemanticException(
@@ -700,12 +583,7 @@ function compileJson(
 				);
 			}
 			/* v8 ignore stop -- @preserve */
-			const jsonValue = resolveFilterValue(
-				expr.args[1]!,
-				ctx,
-				aliasContext,
-				outerAliases,
-			);
+			const jsonValue = resolveFilterValue(expr.args[1]!, ctx);
 			assertNoColumn(jsonValue, `the value of ${fn}()`);
 			const intent = {
 				kind: 'jsonContains',
@@ -724,12 +602,7 @@ function compileJson(
 				);
 			}
 			/* v8 ignore stop -- @preserve */
-			const target = filterField(
-				expr.args[0]!,
-				ctx,
-				aliasContext,
-				outerAliases,
-			);
+			const target = filterField(expr.args[0]!, ctx);
 			/* v8 ignore start — defensive: first arg is always a field reference -- @preserve */
 			if (!target) {
 				throw new NqlSemanticException(
@@ -757,7 +630,7 @@ function compileJson(
 
 	// jsonComparison
 	const jsonComp = expr as NqlJsonComparisonExpression;
-	const target = filterField(jsonComp.left, ctx, aliasContext, outerAliases);
+	const target = filterField(jsonComp.left, ctx);
 	/* v8 ignore start — defensive: parser guarantees LHS is a path expression -- @preserve */
 	if (!target) {
 		throw new NqlSemanticException(
@@ -779,12 +652,7 @@ function compileJson(
 	}
 
 	// @> or <@
-	const jsonValue = resolveFilterValue(
-		jsonComp.right,
-		ctx,
-		aliasContext,
-		outerAliases,
-	);
+	const jsonValue = resolveFilterValue(jsonComp.right, ctx);
 	assertNoColumn(jsonValue, `the value of '${jsonComp.operator}'`);
 	const intent = {
 		kind: 'jsonContains',
@@ -799,15 +667,9 @@ function compileRelationFilter(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	fns: CompilerFns,
-	aliasContext?: string,
-	outerAliases?: string[],
 ): WhereIntent {
 	// SPEC-002: Cross-table relation filters
 	const relFilter = expr as NqlRelationFilterExpression;
-	// Build alias stack: current aliasContext (if any) becomes an outer alias for nested filters
-	const nestedOuterAliases = aliasContext
-		? [...(outerAliases ?? []), aliasContext]
-		: (outerAliases ?? []);
 	// Resolve the final relation target for inner scope validation.
 	const prevRelationTarget = ctx.currentRelationTarget;
 	// A nested quantifier starts from the table its enclosing quantifier
@@ -847,13 +709,7 @@ function compileRelationFilter(
 		];
 		// The body tests rows of a relation: no select alias is in its scope.
 		ctx.currentHavingAliases = undefined;
-		where = compileExpression(
-			relFilter.condition,
-			ctx,
-			fns,
-			relFilter.alias,
-			nestedOuterAliases,
-		);
+		where = compileExpression(relFilter.condition, ctx, fns);
 	} finally {
 		// Restored on a refusal too, so a reused compiler starts clean.
 		ctx.currentRelationTarget = prevRelationTarget;
@@ -944,29 +800,27 @@ export function compileExpression(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	fns: CompilerFns,
-	aliasContext?: string,
-	outerAliases?: string[],
 ): WhereIntent {
 	switch (expr.type) {
 		case 'binary':
 		case 'unary':
-			return compileLogical(expr, ctx, fns, aliasContext, outerAliases);
+			return compileLogical(expr, ctx, fns);
 		case 'comparison':
-			return compileComparison(expr, ctx, fns, aliasContext, outerAliases);
+			return compileComparison(expr, ctx, fns);
 		case 'rangeOp':
-			return compileRange(expr, ctx, fns, aliasContext, outerAliases);
+			return compileRange(expr, ctx, fns);
 		case 'in':
 		case 'any':
-			return compileMembership(expr, ctx, fns, aliasContext, outerAliases);
+			return compileMembership(expr, ctx, fns);
 		case 'between':
-			return compileBetween(expr, ctx, fns, aliasContext, outerAliases);
+			return compileBetween(expr, ctx, fns);
 		case 'isNull':
-			return compileNull(expr, ctx, aliasContext, outerAliases);
+			return compileNull(expr, ctx);
 		case 'jsonComparison':
 		case 'function':
-			return compileJson(expr, ctx, fns, aliasContext, outerAliases);
+			return compileJson(expr, ctx, fns);
 		case 'relationFilter':
-			return compileRelationFilter(expr, ctx, fns, aliasContext, outerAliases);
+			return compileRelationFilter(expr, ctx, fns);
 		case 'case':
 			throw new NqlSemanticException(
 				NqlErrorCodes.SEM_INVALID_SYNTAX,

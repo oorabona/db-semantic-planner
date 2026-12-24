@@ -85,7 +85,7 @@ const rootNames = [
 	// The declared UNIQUE constraint over several columns (#1763).
 	'UniqueConstraintIR',
 	// The row a condition's field is read from (#1874).
-	'WhereFieldScope',
+	'WhereFieldRow',
 ];
 const rootRuntime = [
 	'RangeAllocator',
@@ -106,7 +106,11 @@ const relationNameExports = [
 	'listRelationNames',
 ];
 // The tables a nested condition can name, for the readers of an intent (#1874).
-const predicateScopeExports = ['predicateFieldPath', 'predicateScopes'];
+const predicateScopeExports = [
+	'namedRow',
+	'predicateFieldPath',
+	'predicateScopes',
+];
 // The resolved relation path contract (#787, #891 step 5).
 const relationPathTypes = ['ResolvedRelationPath'];
 // Readers of include decisions find their resolved include node (#891 step 5).

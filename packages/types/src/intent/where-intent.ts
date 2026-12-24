@@ -21,6 +21,20 @@ export type { RangeValue };
 // ============================================================================
 
 /**
+ * The row a name in a condition is read from, by its distance: 0 is the row
+ * the condition tests, 1 the row the nearest quantifier starts from, 2 the one
+ * the next quantifier out starts from. Every quantifier counts.
+ */
+export interface WhereFieldRow {
+	readonly row?: number;
+	/**
+	 * The name was written without the alias of a quantifier, so its first word
+	 * can be the table of a row; that row is then read instead of `row`.
+	 */
+	readonly rowByName?: true;
+}
+
+/**
  * Typed field reference for cross-table column comparisons in relation filters.
  *
  * When using aliased relation filters like `some(orders as o, o.total > minOrder)`,
@@ -33,7 +47,7 @@ export type { RangeValue };
  * // some(rel as r, r.col > r.otherCol) → value: { kind: 'fieldRef', column: 'otherCol', scope: 'inner' }
  * // some(a as x, some(b as y, y.f > x.g)) → value: { kind: 'fieldRef', column: 'g', scope: 'outer', alias: 'x' }
  */
-export interface FieldRef {
+export interface FieldRef extends WhereFieldRow {
 	readonly kind: 'fieldRef';
 	readonly column: string;
 	readonly scope: 'inner' | 'outer';
@@ -52,29 +66,13 @@ export function isFieldRef(value: unknown): value is FieldRef {
 	);
 }
 
-/**
- * The row a condition's `field` is read from, when it is not the row the
- * condition tests: inside `some(orders as o, minimum > 10)`, `minimum` belongs
- * to the row the quantifier starts from, as a {@link FieldRef} does on the
- * right side.
- */
-export interface WhereFieldScope {
-	/** `field`, a column or a relation path, starts from an enclosing row. */
-	readonly fieldScope?: 'outer';
-	/**
-	 * The alias of the enclosing quantifier whose related row `field` starts
-	 * from. Absent, it is the row the nearest quantifier starts from.
-	 */
-	readonly fieldAlias?: string;
-}
-
-/** A table whose row a nested condition can name, innermost first in a list. */
+/** A row a nested condition can read: its table or binding, and its alias. */
 export interface PredicateScope {
 	readonly table: string;
 	readonly alias?: string | undefined;
 }
 
-/** The scopes of a relation predicate's condition, over the table it reaches. */
+/** The rows of a relation predicate's condition: the related one comes first. */
 export function predicateScopes(
 	node: WhereExistsIntent | WhereNotExistsIntent | WhereRelationFilterIntent,
 	table: string,
@@ -87,30 +85,48 @@ export function predicateScopes(
 }
 
 /**
- * The relations a condition's dotted `field` follows, and the table they start
- * from. The first name can be that table, except after an alias, which already
- * chose the row.
+ * The row a name is read from, as an index in `scopes`, and the relations and
+ * column that follow. The first word of a `rowByName` name can be the table of
+ * a row. As in SQL, an alias takes the place of that name, so the nearest row
+ * of the table without an alias is read; the nearest one, if each has an alias.
  */
+export function namedRow(
+	name: string,
+	{ row = 0, rowByName }: WhereFieldRow,
+	scopes: readonly PredicateScope[],
+): {
+	readonly row: number;
+	readonly names: readonly string[];
+	readonly byTable: boolean;
+} {
+	if (!Number.isInteger(row) || row < 0 || row >= scopes.length)
+		throw new Error(
+			`Column '${name}' is read from row ${String(row)}, and the condition has ${scopes.length}.`,
+		);
+	const names = name.split('.');
+	if (rowByName && names.length > 1) {
+		const isNamed = (scope: PredicateScope) => scope.table === names[0];
+		const bare = scopes.findIndex((s) => isNamed(s) && s.alias === undefined);
+		const found = bare >= 0 ? bare : scopes.findIndex(isNamed);
+		if (found >= 0) return { row: found, names: names.slice(1), byTable: true };
+	}
+	return { row, names, byTable: false };
+}
+
+/** The relations a condition's dotted `field` follows, and their first table. */
 export function predicateFieldPath(
-	node: WhereFieldScope & { readonly field: string },
+	node: WhereFieldRow & { readonly field: string },
 	scopes: readonly PredicateScope[],
 ): { readonly table: string; readonly relations: readonly string[] } {
-	const [current, ...enclosing] = scopes;
-	if (current === undefined) throw new Error('A condition has no scope.');
-	const scope =
-		node.fieldScope !== 'outer'
-			? current
-			: node.fieldAlias === undefined
-				? enclosing[0]
-				: enclosing.find((s) => s.alias === node.fieldAlias);
-	const { table } = scope ?? current;
-	const relations = node.field.split('.').slice(0, -1);
-	if (node.fieldAlias === undefined && relations[0] === table)
+	const { row, names } = namedRow(node.field, node, scopes);
+	const { table } = scopes[row] as PredicateScope;
+	const relations = names.slice(0, -1);
+	if (node.row === undefined && !node.rowByName && relations[0] === table)
 		relations.shift();
 	return { table, relations };
 }
 
-export interface WhereComparisonIntent extends WhereFieldScope {
+export interface WhereComparisonIntent extends WhereFieldRow {
 	readonly kind: 'comparison';
 	readonly field: string;
 	/**
@@ -137,7 +153,7 @@ export interface WhereComparisonIntent extends WhereFieldScope {
 /**
  * String filter: field like pattern
  */
-export interface WhereLikeIntent extends WhereFieldScope {
+export interface WhereLikeIntent extends WhereFieldRow {
 	readonly kind: 'like';
 	readonly field: string;
 	/**
@@ -166,7 +182,7 @@ export interface WhereLikeIntent extends WhereFieldScope {
 /**
  * Array filter (values branch): field IN (v1, v2, ...)
  */
-export interface WhereInValueIntent extends WhereFieldScope {
+export interface WhereInValueIntent extends WhereFieldRow {
 	readonly kind: 'in';
 	readonly field: string;
 	/**
@@ -190,7 +206,7 @@ export interface WhereInValueIntent extends WhereFieldScope {
 /**
  * Array filter (subquery branch): field IN (SELECT ...)
  */
-export interface WhereInSubqueryIntent extends WhereFieldScope {
+export interface WhereInSubqueryIntent extends WhereFieldRow {
 	readonly kind: 'in';
 	readonly field: string;
 	/**
@@ -221,7 +237,7 @@ export type WhereInIntent = WhereInValueIntent | WhereInSubqueryIntent;
  * Array membership filter using PostgreSQL ANY() operator.
  * Compiles to: "col" = ANY($N::type[])
  */
-export interface WhereAnyIntent extends WhereFieldScope {
+export interface WhereAnyIntent extends WhereFieldRow {
 	readonly kind: 'any';
 	readonly field: string;
 	/**
@@ -279,7 +295,7 @@ export type RangeOperator = 'overlaps' | 'contains' | 'containedBy' | 'between';
  * // Check if salary range contains a value
  * { kind: 'range', field: 'salary_range', operator: 'contains', value: 50000 }
  */
-export interface WhereRangeIntent extends WhereFieldScope {
+export interface WhereRangeIntent extends WhereFieldRow {
 	readonly kind: 'range';
 	readonly field: string;
 	readonly operator: RangeOperator;
@@ -292,7 +308,7 @@ export interface WhereRangeIntent extends WhereFieldScope {
 /**
  * Null filter: field is null / is not null
  */
-export interface WhereNullIntent extends WhereFieldScope {
+export interface WhereNullIntent extends WhereFieldRow {
 	readonly kind: 'null';
 	readonly field: string;
 	/**
@@ -528,7 +544,7 @@ export interface SubqueryRefIntent {
  *   subquery: { from: 'products', select: { kind: 'aggregate', fn: 'max', field: 'price' } }
  * }
  */
-export interface WhereSubqueryIntent extends WhereFieldScope {
+export interface WhereSubqueryIntent extends WhereFieldRow {
 	readonly kind: 'subquery';
 	/** Field to compare on the parent query */
 	readonly field: string;
@@ -547,7 +563,7 @@ export interface WhereSubqueryIntent extends WhereFieldScope {
  * @example { kind: 'jsonContains', field: 'data', value: '{"active":true}', reversed: false }
  *          → WHERE "data" @> $1
  */
-export interface WhereJsonContainsIntent extends WhereFieldScope {
+export interface WhereJsonContainsIntent extends WhereFieldRow {
 	readonly kind: 'jsonContains';
 	readonly field: string;
 	readonly value: unknown;
@@ -560,7 +576,7 @@ export interface WhereJsonContainsIntent extends WhereFieldScope {
  * @example { kind: 'jsonExists', field: 'data', key: 'email' }
  *          → WHERE "data" ? $1
  */
-export interface WhereJsonExistsIntent extends WhereFieldScope {
+export interface WhereJsonExistsIntent extends WhereFieldRow {
 	readonly kind: 'jsonExists';
 	readonly field: string;
 	readonly key: string | ParamIntent;
