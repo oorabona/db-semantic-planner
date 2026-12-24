@@ -16,6 +16,7 @@ import {
 import {
 	createOrm,
 	schema as declareSchema,
+	eq,
 	getSchemaFromDb,
 	isRef,
 } from '@dbsp/core';
@@ -581,6 +582,29 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'The hasMany relation of foreign key "to teams" from table "assets" to table "teams" is left out of the model: other relations of "teams" could also take the names "assets", "owner_assets" and "owner_id_assets_id", or its columns have them',
 				],
 			});
+
+			// The one relation left reads another foreign key than teams.assets did.
+			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
+			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
+			await expect(
+				createOrm({ schema, adapter }).select('teams').include('assets').all(),
+			).rejects.toThrow(
+				"'assets' is not a relation of table 'teams'. Its only relation is 'keeper_id_assets_id' (assets.keeper_id).",
+			);
+		});
+
+		it('leaves out both relations that share their three names', async () => {
+			await run(`
+				CREATE TABLE users (id integer PRIMARY KEY);
+				CREATE TABLE posts (
+					id integer PRIMARY KEY,
+					"main.writer_id" integer REFERENCES users,
+					main_writer_id integer REFERENCES users
+				);
+			`);
+			const { relations, warnings } = await read();
+			expect(relations).toEqual([]);
+			expect(warnings).toHaveLength(4);
 		});
 
 		it('names the relations of tables and columns with a dot, and of a column _id (#1814)', async () => {
@@ -593,16 +617,19 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					editor_id integer REFERENCES users,
 					main_writer_id integer REFERENCES teams,
 					"rack.floor.unit_id" integer REFERENCES teams,
-					_id integer REFERENCES teams
+					_id integer REFERENCES teams,
+					"Id" integer REFERENCES teams
 				);
 			`);
 			expect(await read()).toEqual({
 				relations: [
+					'blog.posts.Id belongsTo teams (Id)',
 					'blog.posts._id belongsTo teams (_id)',
 					'blog.posts.editor belongsTo users (editor_id)',
 					'blog.posts.main_writer_teams belongsTo teams (main_writer_id)',
 					'blog.posts.main_writer_users belongsTo users (main.writer_id)',
 					'blog.posts.rack_floor_unit belongsTo teams (rack.floor.unit_id)',
+					'teams.Id_blog_posts hasMany blog.posts (Id)',
 					'teams._id_blog_posts hasMany blog.posts (_id)',
 					'teams.main_writer_blog_posts hasMany blog.posts (main_writer_id)',
 					'teams.rack_floor_unit_blog_posts hasMany blog.posts (rack.floor.unit_id)',
@@ -733,7 +760,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'users.posts hasMany posts (writer_id)',
 				],
 				refused: {
-					'posts.writer': `include('writer'): 'writer' is not a relation of table 'posts'. Relations: 'writer_teams' (writer_id -> teams), 'writer_users' (writer_id -> users).`,
+					'posts.writer': `include('writer'): 'writer' is not a relation of table 'posts'. One of its relations may be meant: 'writer_teams' (writer_id -> teams), 'writer_users' (writer_id -> users).`,
 				},
 				after: [
 					'posts.writer_teams belongsTo teams (writer_id)',
@@ -751,7 +778,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'users.posts hasMany posts (writer_id)',
 				],
 				refused: {
-					'posts.writer': `include('writer'): 'writer' is not a relation of table 'posts'. Relations: 'writer_id_users_code' (writer_id -> users), 'writer_id_users_id' (writer_id -> users).`,
+					'posts.writer': `include('writer'): 'writer' is not a relation of table 'posts'. One of its relations may be meant: 'writer_id_users_code' (writer_id -> users), 'writer_id_users_id' (writer_id -> users).`,
 					'users.posts': `include('posts'): 'posts' is not a relation of table 'users'. One of its relations may be meant: 'writer_id_posts_code' (posts.writer_id), 'writer_id_posts_id' (posts.writer_id).`,
 				},
 				after: [
@@ -788,7 +815,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					'users.posts hasMany posts (writer_id)',
 				],
 				refused: {
-					'posts.tenant': `include('tenant'): 'tenant' is not a relation of table 'posts'. Relations: 'tenant_lead_members' (tenant_id+lead_id -> members), 'tenant_team_members' (tenant_id+team_id -> members), 'writer' (writer_id -> users).`,
+					'posts.tenant': `include('tenant'): 'tenant' is not a relation of table 'posts'. One of its relations may be meant: 'tenant_lead_members' (tenant_id+lead_id -> members), 'tenant_team_members' (tenant_id+team_id -> members), 'writer' (writer_id -> users).`,
 					'members.posts': `include('posts'): 'posts' is not a relation of table 'members'. One of its relations may be meant: 'tenant_lead_posts' (posts.tenant_id+lead_id), 'tenant_team_posts' (posts.tenant_id+team_id).`,
 				},
 				after: [
@@ -960,9 +987,9 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			});
 			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
 			const orm = createOrm({ schema, adapter });
-			/** What each proposed name reads for the first row of the table. */
-			async function proposed(table: string, name: string) {
-				const query = orm.select(table).orderBy('id');
+			/** What each proposed name reads for one row of the table. */
+			async function proposed(table: string, name: string, id: number) {
+				const query = orm.select(table).where(eq('id', id));
 				const { message } = await query
 					.include(name)
 					.all()
@@ -987,13 +1014,21 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				owner_team_id: 3,
 			};
 
-			expect(await proposed('users', 'writer_posts')).toEqual({
+			expect(await proposed('users', 'writer_posts', 1)).toEqual({
 				"'user_writer_posts' (writer_posts.user_id)": [{ id: 20, user_id: 1 }],
 				"'editor_posts' (posts.editor_id)": [],
 				"'owner_team_posts' (posts.owner_team_id)": [],
 				"'writer_id_posts_id' (posts.writer_id)": [post],
 			});
-			expect(await proposed('posts', 'ownerTeam')).toEqual({
+			expect(await proposed('users', 'writer_posts', 2)).toMatchObject({
+				"'editor_posts' (posts.editor_id)": [post],
+				"'owner_team_posts' (posts.owner_team_id)": [],
+			});
+			expect(await proposed('users', 'writer_posts', 3)).toMatchObject({
+				"'editor_posts' (posts.editor_id)": [],
+				"'owner_team_posts' (posts.owner_team_id)": [post],
+			});
+			expect(await proposed('posts', 'ownerTeam', 10)).toEqual({
 				"'owner_team' (owner_team_id -> users)": { id: 3 },
 				"'editor' (editor_id -> users)": { id: 2 },
 				"'ownerTeam_parent' (ownerTeamId -> posts)": post,

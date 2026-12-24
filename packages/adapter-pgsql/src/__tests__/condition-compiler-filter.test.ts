@@ -49,7 +49,7 @@ const aggregate = (condition: WhereIntent) =>
 describe('condition compiler FILTER (#891, #296)', () => {
 	it("FILTER exists('typo') rejects the undeclared relation name without convention-FK fallback", () => {
 		const message =
-			"exists('typo'): 'typo' is not a relation of table 'users'. Relations: 'posts' (posts.authorId). Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.";
+			"exists('typo'): 'typo' is not a relation of table 'users'. Its only relation is 'posts' (posts.authorId). Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.";
 		expect(() => orm.select('users').where(exists('typo')).dump()).toThrow(
 			message,
 		);
@@ -566,7 +566,7 @@ it('FILTER include refuses an undeclared model relation', () => {
 			])
 			.dump(),
 	).toThrow(
-		"include('typo'): 'typo' is not a relation of table 'posts'. Relations: 'author' (authorId -> users), 'category' (categoryId -> categories).",
+		"include('typo'): 'typo' is not a relation of table 'posts'. One of its relations may be meant: 'author' (authorId -> users), 'category' (categoryId -> categories).",
 	);
 });
 
@@ -616,7 +616,7 @@ describe('third review FILTER repairs', () => {
 				.columns([aggregate(notExists('typo')).as('n')])
 				.dump(),
 		).toThrow(
-			"notExists('typo'): 'typo' is not a relation of table 'users'. Relations: 'posts' (posts.authorId). Use not(rawExists(orm.select(...))) with a projection-free body for a NOT EXISTS over an undeclared or uncorrelated subquery.",
+			"notExists('typo'): 'typo' is not a relation of table 'users'. Its only relation is 'posts' (posts.authorId). Use not(rawExists(orm.select(...))) with a projection-free body for a NOT EXISTS over an undeclared or uncorrelated subquery.",
 		);
 	});
 });

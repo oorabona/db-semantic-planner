@@ -500,7 +500,7 @@ describe('#982: multi-hop relation join', () => {
 		expect(() =>
 			buildOrm().select('calls').join('callee.nope').plan(),
 		).toThrowError(
-			"join('callee.nope'): 'nope' is not a relation of table 'symbols'. Relations: 'file' (file_id -> files), 'caller_calls' (calls.caller_id), 'callee_calls' (calls.callee_id).",
+			"join('callee.nope'): 'nope' is not a relation of table 'symbols'. One of its relations may be meant: 'file' (file_id -> files), 'caller_calls' (calls.caller_id), 'callee_calls' (calls.callee_id).",
 		);
 	});
 

@@ -199,7 +199,7 @@ describe('a name no relation of the table bears', () => {
 			tree,
 			'nodes',
 			'ancestors',
-			"'ancestors' is not a relation of table 'nodes'. Relations: 'manager' (parent_id -> nodes), 'reports' (nodes.parent_id), 'up' (nodes.parent_id), 'down' (nodes.parent_id), 'labels' (labels.node_id).",
+			"'ancestors' is not a relation of table 'nodes'. One of its relations may be meant: 'manager' (parent_id -> nodes), 'reports' (nodes.parent_id), 'up' (nodes.parent_id), 'down' (nodes.parent_id), 'labels' (labels.node_id).",
 			['manager', 'reports', 'up', 'down', 'labels'],
 		],
 		[
@@ -207,7 +207,7 @@ describe('a name no relation of the table bears', () => {
 			tree,
 			'nodes',
 			'descendants',
-			"'descendants' is not a relation of table 'nodes'. Relations: 'manager' (parent_id -> nodes), 'reports' (nodes.parent_id), 'up' (nodes.parent_id), 'down' (nodes.parent_id), 'labels' (labels.node_id).",
+			"'descendants' is not a relation of table 'nodes'. One of its relations may be meant: 'manager' (parent_id -> nodes), 'reports' (nodes.parent_id), 'up' (nodes.parent_id), 'down' (nodes.parent_id), 'labels' (labels.node_id).",
 			['manager', 'reports', 'up', 'down', 'labels'],
 		],
 		[
@@ -215,7 +215,7 @@ describe('a name no relation of the table bears', () => {
 			two,
 			'posts',
 			'missing',
-			"'missing' is not a relation of table 'posts'. Relations: 'author' (writer_id -> users), 'editor' (editor_id -> users), 'remarks' (comments.post_id).",
+			"'missing' is not a relation of table 'posts'. One of its relations may be meant: 'author' (writer_id -> users), 'editor' (editor_id -> users), 'remarks' (comments.post_id).",
 			['author', 'editor', 'remarks'],
 		],
 		[
@@ -223,7 +223,7 @@ describe('a name no relation of the table bears', () => {
 			one,
 			'posts',
 			'writer_id',
-			"'writer_id' is not a relation of table 'posts'. Relations: 'author' (writer_id -> users), 'remarks' (comments.post_id).",
+			"'writer_id' is not a relation of table 'posts'. One of its relations may be meant: 'author' (writer_id -> users), 'remarks' (comments.post_id).",
 			['author', 'remarks'],
 		],
 	];
@@ -612,16 +612,16 @@ describe('the refusal', () => {
 	const messageOf = (db: unknown, at: string, name: string) =>
 		errorOf(() => ormOf(db).select(at).include(name).dump()).message;
 
-	it('names the schema option that gives the relation this name', () => {
+	it('never says to write the only relation left', () => {
 		const derived = schema({
 			users: { id },
 			posts: { id, userId: ref('users') },
 		});
 		expect(messageOf(derived, 'users', 'posts')).toBe(
-			"include('posts'): 'posts' is not a relation of table 'users'. Write 'user_posts' (posts.userId), or name this relation 'posts' in the schema with inverse.",
+			"include('posts'): 'posts' is not a relation of table 'users'. Its only relation is 'user_posts' (posts.userId).",
 		);
 		expect(messageOf(derived, 'posts', 'users')).toBe(
-			"include('users'): 'users' is not a relation of table 'posts'. Write 'user' (userId -> users), or name this relation 'users' in the schema with as.",
+			"include('users'): 'users' is not a relation of table 'posts'. Its only relation is 'user' (userId -> users).",
 		);
 		// schema() always derives a pair of roles; a model may hold only one.
 		const single = Object.assign(Object.create(tree.model), {
@@ -640,11 +640,11 @@ describe('the refusal', () => {
 					.dump(),
 			).message,
 		).toBe(
-			"include('nodes'): 'nodes' is not a relation of table 'nodes'. Write 'manager' (parent_id -> nodes), or name this relation 'nodes' in the schema with roles.",
+			"include('nodes'): 'nodes' is not a relation of table 'nodes'. Its only relation is 'manager' (parent_id -> nodes).",
 		);
 	});
 
-	it('gives a manyToMany relation no schema advice', () => {
+	it('gives the junction columns of a manyToMany relation', () => {
 		const db = schema(
 			{
 				posts: { id },
@@ -666,7 +666,7 @@ describe('the refusal', () => {
 			},
 		);
 		expect(messageOf(db, 'posts', 'tags')).toBe(
-			"include('tags'): 'tags' is not a relation of table 'posts'. One of its relations may be meant: 'labels' (tags through post_tags), 'post_post_tags' (post_tags.post_id).",
+			"include('tags'): 'tags' is not a relation of table 'posts'. One of its relations may be meant: 'labels' (post_tags.post_id, post_tags.tag_id -> tags), 'post_post_tags' (post_tags.post_id).",
 		);
 	});
 
@@ -704,12 +704,19 @@ describe('the refusal', () => {
 		);
 		expect(error).toMatchObject({
 			message:
-				"include('o'neil\\n'): 'o'neil\\n' is not a relation of table 'posts'. Relations: 'author' (writer_id -> users), 'remarks' (comments.post_id).",
+				"include('o'neil\\n'): 'o'neil\\n' is not a relation of table 'posts'. One of its relations may be meant: 'author' (writer_id -> users), 'remarks' (comments.post_id).",
 			table: 'posts',
 			requested,
 			available: ['author', 'remarks'],
 		});
 		expect(error.publicMessage).toBe('Relation not found');
+		const column = schema({
+			users: { id },
+			posts: { id, 'writer\nid': ref('users', { as: 'writer' }) },
+		});
+		expect(messageOf(column, 'posts', 'nope')).toBe(
+			"include('nope'): 'nope' is not a relation of table 'posts'. Its only relation is 'writer' (writer\\nid -> users).",
+		);
 		const backslash = schema({
 			users: { id },
 			posts: { id, a_id: ref('users', { as: 'a\\b', inverse: 'w' }) },
@@ -718,7 +725,7 @@ describe('the refusal', () => {
 			errorOf(() => ormOf(backslash).select('posts').include('nope').dump()),
 		).toMatchObject({
 			message:
-				"include('nope'): 'nope' is not a relation of table 'posts'. Relations: 'a\\\\b' (a_id -> users).",
+				"include('nope'): 'nope' is not a relation of table 'posts'. Its only relation is 'a\\\\b' (a_id -> users).",
 			available: ['a\\b'],
 		});
 	});
@@ -728,7 +735,7 @@ describe('the refusal', () => {
 		const refused = (condition: unknown) =>
 			errorOf(() => orm.select('posts').where(condition).dump()).message;
 		const text =
-			"'missing' is not a relation of table 'posts'. Relations: 'author' (writer_id -> users), 'remarks' (comments.post_id).";
+			"'missing' is not a relation of table 'posts'. One of its relations may be meant: 'author' (writer_id -> users), 'remarks' (comments.post_id).";
 		expect(refused(exists('missing'))).toBe(
 			`exists('missing'): ${text}${EXISTS_ADVICE}`,
 		);
@@ -1482,7 +1489,7 @@ describe('a key of a predicate include', () => {
 			expect(
 				errorOf(() => tasks(quantifier, { departmnt: inner })).message,
 			).toBe(
-				"include('departmnt'): 'departmnt' is not a relation of table 'projects'. Relations: 'owner' (owner_id -> employees), 'reviewer' (reviewer_id -> employees), 'sponsor' (sponsor_id -> departments), 'tasks' (tasks.project_id).",
+				"include('departmnt'): 'departmnt' is not a relation of table 'projects'. One of its relations may be meant: 'owner' (owner_id -> employees), 'reviewer' (reviewer_id -> employees), 'sponsor' (sponsor_id -> departments), 'tasks' (tasks.project_id).",
 			);
 			const several = errorOf(() =>
 				tasks(quantifier, { owner: inner, departmnt: inner }),

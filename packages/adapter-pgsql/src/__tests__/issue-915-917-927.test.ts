@@ -266,7 +266,7 @@ describe('#915 / #917 / #927 public include contract', () => {
 
 	it('unknown includes are refused by path, builder and external report', () => {
 		const unknown =
-			"include('nope'): 'nope' is not a relation of table 'posts'. Relations: 'author' (authorId -> users), 'foo_b_ar' (a -> users), 'foo_bAr' (b -> users), 'comments' (comments.postId).";
+			"include('nope'): 'nope' is not a relation of table 'posts'. One of its relations may be meant: 'author' (authorId -> users), 'foo_b_ar' (a -> users), 'foo_bAr' (b -> users), 'comments' (comments.postId).";
 		expect(
 			errorOf(() =>
 				orm.select('posts').include('nope', { join: 'left' }).plan(),

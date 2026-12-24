@@ -207,7 +207,7 @@ it('retains the exact refusal for a truly undeclared relation', () => {
 			.where({ ...rawPosts, relation: 'missing' })
 			.dump(),
 	).toThrow(
-		"some('missing'): 'missing' is not a relation of table 'users'. Relations: 'posts' (posts.userId).",
+		"some('missing'): 'missing' is not a relation of table 'users'. Its only relation is 'posts' (posts.userId).",
 	);
 });
 
