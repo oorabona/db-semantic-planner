@@ -177,6 +177,7 @@ export function compileSelectedExpression(
 			// first read (assertSafeOperator) and a malicious value on the second read (render).
 			const operator = i.operator;
 			assertSafeOperator(operator);
+			assertNoOperandReadType(i.left);
 			// ParadeDB's `relation @@@ query` takes a whole-row relation reference
 			// on its left: a bare range name or `qualifier.*` (the form
 			// fullTextSearch() emits). A qualified column stays a column.

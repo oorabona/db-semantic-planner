@@ -204,7 +204,7 @@ Declared `bigint` and exact `decimal` columns keep their read types when every b
 
 When the branches ask for different read types and PostgreSQL returns `bigint` or `numeric`, every row is read with the default of that type: a JavaScript `bigint`, or the exact text of the `numeric`.
 
-An expression can carry its own read type: `.as('n', { js: 'number' })`. Put the option on the first branch, whose output it then governs in every row. An option that only a later branch has, or that differs from the first branch's, is refused.
+An expression can carry its own read type: `.as('n', { js: 'number' })`. Put the option on the first branch, whose output it then governs in every row. An option written on a later branch only, or that differs from the first branch's, is refused. A CTE column that carries an option counts as a column declared with that type: when the branches disagree, every row is read with the default.
 
 An unaliased computed expression occupies one position and uses the server's result label in the first branch. If a branch expands a `*` and the result description cannot establish a position's public key or conversion, select or alias the affected fields explicitly.
 

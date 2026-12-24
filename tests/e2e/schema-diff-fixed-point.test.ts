@@ -40,7 +40,7 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
-import { Pool, types } from 'pg';
+import { Client, Pool, types } from 'pg';
 import {
 	afterAll,
 	beforeAll,
@@ -49,6 +49,7 @@ import {
 	expect,
 	it,
 	onTestFinished,
+	vi,
 } from 'vitest';
 import { readPgIndexInventory } from '../../packages/adapter-pgsql/src/introspection.js';
 import {
@@ -2277,7 +2278,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 				}),
 			});
 		await apply(model([old, posts(true)]));
-		const role = 'schema_diff_reader_1733';
+		const role = `schema_diff_reader_${randomUUID().slice(0, 8)}`;
 		const owner = await getTestPool();
 		await owner.query(
 			`CREATE TABLE "${SCHEMA}"."dbsp_ledger_event" (event_id integer);
@@ -2323,6 +2324,73 @@ export default { ...schema({}), model: new ModelIRImpl(
 			);
 		} finally {
 			await owner.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+		}
+	});
+
+	it('refuses each boolean of a ledger row that is not one (#1733)', async () => {
+		const desired = model([
+			table('old', [column('id', 'integer')], { primaryKey: 'id' }),
+			table('posts', [column('id', 'integer'), column('oldId', 'integer')], {
+				primaryKey: 'id',
+				indexes: [{ name: 'by_old', columns: ['oldId'] }],
+				foreignKeys: [
+					{
+						columns: ['oldId'],
+						references: { table: 'old', columns: ['id'] },
+					},
+				],
+			}),
+		]);
+		const pool = await getTestPool();
+		await migratePgInternal(pool, desired, {
+			schema: SCHEMA,
+			initialize: 'pristine',
+		});
+		const adapter = createPgAdapter(pool);
+		const compare = () =>
+			comparePgDatabaseSchema(adapter, desired, {
+				schema: SCHEMA,
+				ignoreUnmanagedExtensions: true,
+				respectIndexLedger: true,
+			});
+		await expect(compare()).resolves.toBeDefined();
+		const original = Client.prototype.query;
+		// The history gives two booleans: whether the index is authored, then
+		// whether it is an active automatic one.
+		for (const misread of [1, 2]) {
+			let rows = 0;
+			const query = vi
+				.spyOn(Client.prototype, 'query')
+				.mockImplementation(function (this: Client, ...args: unknown[]) {
+					if (
+						typeof args[0] === 'string' &&
+						args[0].includes('AS active_automatic')
+					) {
+						let position = 0;
+						args[0] = {
+							text: args[0],
+							types: {
+								getTypeParser: (oid: number, format?: 'text') => {
+									if (oid !== 16 || ++position !== misread)
+										return types.getTypeParser(oid, format);
+									return (value: string) => {
+										rows += 1;
+										return value;
+									};
+								},
+							},
+						};
+					}
+					return Reflect.apply(original, this, args);
+				} as typeof original);
+			try {
+				await expect(compare()).rejects.toThrow(
+					/reading the index ledger: the database returned a boolean and the driver gave a value of type string/,
+				);
+			} finally {
+				query.mockRestore();
+			}
+			expect(rows).toBeGreaterThan(0);
 		}
 	});
 

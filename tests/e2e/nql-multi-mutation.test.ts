@@ -521,6 +521,15 @@ b | select total`.all();
 insert into posts set id = ${9813}, title = ${'counted'}, content = ${'d'}, authorId = ${1}, published = ${true} | select id | bind created
 b | where total = 3 | select total`.all();
 			expect(rows).toStrictEqual([{ total: 3n }]);
+			const stored = await sql<{ id: number }>`
+				SELECT id FROM ${sql.ref(SCHEMA)}.posts WHERE title = ${'counted'} ORDER BY id
+			`.execute(pool);
+			expect(stored.rows).toEqual([
+				{ id: 9810 },
+				{ id: 9811 },
+				{ id: 9812 },
+				{ id: 9813 },
+			]);
 			const snapshot = submitted
 				.map(
 					(args) =>

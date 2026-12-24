@@ -248,13 +248,14 @@ its own `js` keeps that reading wherever it is selected as is.
 ```typescript
 import { exprRef, fn, op, param, star } from '@dbsp/core';
 
-orm.select('posts')
+const totals = orm.select('posts')
   .columns([
     fn('count', star()).as('postCount', { js: 'number' }),
     fn('sum', op('*', exprRef('id'), param(2))).as('total', { js: 'string' }),
   ])
   .dump();
-// SQL: SELECT count(*) AS "postCount", sum(id * $1) AS total FROM posts
+expect(totals.sql).toBe('SELECT count(*) AS "postCount", sum(id * $1) AS total FROM posts');
+expect(totals.params).toEqual([2]);
 ```
 
 | `js` | `bigint` output | `numeric` output |
@@ -270,8 +271,9 @@ orm.select('posts')
 - **Every alias.** `caseWhen(…).as()`, the `.as()` of a window function and `.asExpr()` take the same option.
 - **Outputs only.** An option on an operand, in a filter or in an ordering is refused before the query is sent. Set it
   on the expression you select.
-- **CTEs and unions.** The option follows a column out of a CTE. In a union, set it on the first branch: it governs
-  every row.
+- **CTEs and unions.** The option follows a column out of a CTE, as a declared read type does. In a union, write it on
+  the first branch: it governs every row. See
+  [`js` read types across branches](./set-operations#js-read-types-across-branches).
 - **Columns of `*`.** Name the column to give it an option: `exprRef('amount').as('amount', { js: 'number' })`.
 
 ### Comparison methods — use in `.where()`

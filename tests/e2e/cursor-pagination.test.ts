@@ -528,7 +528,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 							return (value: string) => {
 								const id = Number(parse(value));
 								parsedIds.push(id);
-								return id * 2;
+								return id * (format === 'binary' ? 3 : 2);
 							};
 						if (oid === 25) {
 							const field = ++textFields;

@@ -1447,6 +1447,7 @@ export function resolveConditionContext(
 						// HAVING aggregate alias names its aggregate first, as for every
 						// other operator. The alias is resolved once.
 						((): ResolvedExpression => {
+							assertNoOperandReadType(input.left);
 							if (input.operator !== '@@@' || input.left.kind !== 'ref')
 								return expr(input.left);
 							const name = input.left.column;

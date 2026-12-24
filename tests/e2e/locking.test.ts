@@ -258,7 +258,10 @@ describe('E15 — Row-level locking', () => {
 			},
 		});
 		const client = await pool.connect();
+		const session = async () =>
+			(await client.query('SELECT pg_backend_pid() AS pid')).rows;
 		try {
+			const before = await session();
 			const callback = vi.fn();
 			await expect(
 				createPgAdapter(client, { borrowedClient: true }).withAdvisoryLock(
@@ -270,7 +273,8 @@ describe('E15 — Row-level locking', () => {
 				/the database returned a boolean and the driver gave a value of type number/,
 			);
 			expect(callback).not.toHaveBeenCalled();
-			// The session that failed is still open: only a release frees the lock.
+			// The session that failed is still open: only an unlock frees the lock.
+			expect(await session()).toEqual(before);
 			const contender = await (await getTestPool()).connect();
 			try {
 				const lock = await contender.query<{ locked: boolean }>(
@@ -278,9 +282,12 @@ describe('E15 — Row-level locking', () => {
 					[key],
 				);
 				expect(lock.rows).toEqual([{ locked: true }]);
-				await contender.query('SELECT pg_advisory_unlock($1)', [key]);
 			} finally {
-				contender.release();
+				try {
+					await contender.query('SELECT pg_advisory_unlock_all()');
+				} finally {
+					contender.release();
+				}
 			}
 		} finally {
 			client.release();

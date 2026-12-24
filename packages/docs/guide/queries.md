@@ -363,14 +363,14 @@ declared column of that type:
 ```typescript
 import { exprRef, fn, star } from '@dbsp/core';
 
-orm.select('posts')
+const { sql } = orm.select('posts')
   .columns([
     fn('count', star()).as('total'),
     fn('count', star()).as('postCount', { js: 'number' }),
     fn('avg', exprRef('id')).as('meanId', { js: 'string' }),
   ])
   .dump();
-// SQL: SELECT count(*) AS total, count(*) AS "postCount", avg(id) AS "meanId" FROM posts
+expect(sql).toBe('SELECT count(*) AS total, count(*) AS "postCount", avg(id) AS "meanId" FROM posts');
 ```
 
 The option changes no SQL. This example runs against PostgreSQL:

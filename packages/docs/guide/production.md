@@ -80,8 +80,10 @@ const orm = createOrm({
   except for the outputs you name in its options.
 - **Other types.** The pool's text parsers apply.
 - **Booleans.** Keep the driver's standard boolean parser on a pool or client you give to dbsp. dbsp reads booleans to
-  answer `.exists()`, to take an advisory lock and to compare a schema. With another parser, these calls throw an error
-  that contains `the database returned a boolean and the driver gave a value of type`.
+  answer `.exists()`, to take an advisory lock and to compare a schema. When a parser returns
+  another type of value, these calls throw an error that contains
+  `the database returned a boolean and the driver gave a value of type`. A parser that returns the wrong boolean is not
+  detected.
 - **`client_encoding`.** It must be `UTF8`, the driver's default. The driver reads and writes UTF-8 only, so another
   setting corrupts text that is not ASCII.
 

@@ -22,7 +22,7 @@ import type { Node, SelectStmt } from '@pgsql/types';
 import { isKnownNativeArrayType } from './column-array-null-guard.js';
 import {
 	buildModelColumnProjections,
-	buildResultTargets,
+	buildResultTargetGroups,
 	type ColumnMetadataProjection,
 	truncateIdentifier,
 } from './column-metadata.js';
@@ -637,17 +637,20 @@ export function fromAstProjection<T = unknown>(
 		recordedTargets.every((targets) => targets !== undefined)
 			? (recordedTargets.flat() as readonly ResultTarget[])
 			: undefined;
-	const resultTargets =
-		completeRecordedTargets ??
-		buildResultTargets(
-			projectionAst,
-			options.rootTable,
-			options.model,
-			options.declaredNames,
-			local,
-		);
+	const targetGroups =
+		completeRecordedTargets === undefined
+			? buildResultTargetGroups(
+					projectionAst,
+					options.rootTable,
+					options.model,
+					options.declaredNames,
+					local,
+				)
+			: [];
+	const resultTargets = completeRecordedTargets ?? targetGroups.flat();
+	// One record per SQL target, whatever a `*` beside it expands to.
 	const alignedRecords =
-		resultTargets.length === targetRecords?.length ? targetRecords : undefined;
+		targetGroups.length === targetRecords?.length ? targetRecords : undefined;
 	let localProjection: ProjectionState | undefined;
 	return makeEnvelope<T>({
 		sql: options.sql,
@@ -714,7 +717,9 @@ export function fromAstProjection<T = unknown>(
 			(completeRecordedTargets !== undefined
 				? { targets: completeRecordedTargets }
 				: {
-						targets: resultTargets.map((target, index) => {
+						targets: targetGroups.flatMap((group, index) => {
+							const target = group[0];
+							if (target === undefined || group.length > 1) return group;
 							const record = alignedRecords?.[index];
 							if (
 								record?.star &&

@@ -9710,7 +9710,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						getTypeParser(oid, format) {
 							// dbsp converts int8 and numeric from their text, by position.
 							if (format === 'text' && (oid === 20 || oid === 1700)) {
-								deferredParsers.push(asReceived);
+								if (deferParsers) deferredParsers.push(asReceived);
 								return asReceived;
 							}
 							const parser = client.getTypeParser(oid, format);
