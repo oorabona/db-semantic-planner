@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 
 const { handleSchemaApply } = await import('./schema-apply-handler.js');
@@ -94,5 +95,35 @@ describe('handleSchemaApply', () => {
 
 		expect(result.success).toBe(false);
 		expect(client.release).toHaveBeenCalledOnce();
+	});
+
+	it('reports a connection lost during a statement', async () => {
+		const killed = Object.assign(new Error('terminating connection'), {
+			severity: 'FATAL',
+			code: '57P01',
+		});
+		const release = vi.fn();
+		const client = Object.assign(new EventEmitter(), {
+			release,
+			query: vi.fn(async (sql: string) => {
+				if (sql === 'BEGIN') return { rows: [] };
+				// node-postgres emits this on the client; unheard, it ends Node.
+				client.emit('error', new Error('Connection terminated unexpectedly'));
+				throw killed;
+			}),
+		});
+
+		const result = await handleSchemaApply(
+			{ connectionId: 'c1', statements: ['CREATE TABLE employees ()'] },
+			() => createMockPool(client as never) as never,
+		);
+
+		expect(result).toEqual({
+			applied: 0,
+			success: false,
+			error: 'terminating connection',
+		});
+		expect(release.mock.calls).toEqual([[killed]]);
+		expect(client.listenerCount('error')).toBe(0);
 	});
 });
