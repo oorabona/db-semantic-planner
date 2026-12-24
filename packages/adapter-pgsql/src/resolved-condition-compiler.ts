@@ -1305,11 +1305,22 @@ function compileResolvedConditionUnchecked(
 				tree.left.kind === 'aggregate'
 					? undefined
 					: ctx.writeSourceAnyType?.(tree.left);
+			const values = Array.isArray(tree.values.value)
+				? jsonDocuments(tree.values.value, jsonOf(tree.left, true))
+				: [];
+			const arrayType = leftType(tree.left, ctx, state);
+			if (arrayType !== undefined && isKnownNativeArrayType(arrayType))
+				return compileInValues(
+					left(tree.left),
+					state,
+					values,
+					false,
+					arrayType,
+					true,
+				);
 			const node = compileAny(
 				left(tree.left),
-				Array.isArray(tree.values.value)
-					? jsonDocuments(tree.values.value, jsonOf(tree.left, true))
-					: [],
+				values,
 				state,
 				writeSourceType === 'pg_catalog.uuid'
 					? { cast: writeSourceType }
@@ -1351,9 +1362,7 @@ function compileResolvedConditionUnchecked(
 				state,
 				jsonDocuments(values, jsonOf(tree.left, true)),
 				tree.negated,
-				tree.operand.parameter.cast === 'column-array'
-					? leftType(tree.left, ctx, state)
-					: undefined,
+				leftType(tree.left, ctx, state),
 				supportsDialectCapability(ctx.dialectCapabilities, 'supportsArrayType'),
 				comparisonType(tree.left, ctx, state),
 			);

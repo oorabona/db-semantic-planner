@@ -214,6 +214,53 @@ describe('#1916 filters on JSON columns', () => {
 		expect(await ids(eq('listed', [1, 2]))).toEqual([1]);
 	});
 
+	it('finds the arrays of a list on a PostgreSQL array column', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`INSERT INTO ${SCHEMA}.docs (id, labels, cells) VALUES (30, '{c}', '{3}'), (31, '{}', '{}'), (32, '{a,NULL}', NULL)`,
+		);
+		try {
+			const scoped = await orm;
+			// Arrays of different lengths cannot be the rows of one array.
+			const lists = [['a', 'b'], ['c']];
+			for (const where of [
+				inArray('labels', lists),
+				any('labels', lists),
+				{ labels: { $in: lists } } as unknown as Where,
+			]) {
+				const { sql, params } = scoped.select('docs').where(where).dump();
+				expect(sql).toBe(
+					`SELECT docs.* FROM ${SCHEMA}.docs WHERE docs.labels IN ($1, $2)`,
+				);
+				expect(params).toEqual([['a', 'b'], ['c']]);
+				expect(await ids(where)).toEqual([1, 30]);
+			}
+			expect(await ids(not(inArray('labels', lists)))).toEqual([31, 32]);
+			expect(await ids(inArray('labels', [[]]))).toEqual([31]);
+			expect(await ids(inArray('labels', []))).toEqual([]);
+			expect(await ids(any('labels', []))).toEqual([]);
+			expect(await ids(inArray('labels', ['{a,b}']))).toEqual([1]);
+			expect(await ids(any('cells', [[1, 2], [3]]))).toEqual([1, 30]);
+			const rows = await scoped.nql`docs | select id, labels | bind d
+d | where labels in (${['a', 'b']}, ${['c']}) | select id | order by id`.all();
+			expect(rows).toEqual([{ id: 1 }, { id: 30 }]);
+
+			const withNull = scoped
+				.select('docs')
+				.where(inArray('labels', [['a', null], ['c']]))
+				.dump();
+			expect(withNull.params).toEqual([['a', null], ['c']]);
+			expect(withNull.sql).toBe(
+				`SELECT docs.* FROM ${SCHEMA}.docs WHERE docs.labels IN (CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('in list: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END, $2)`,
+			);
+			expect(await ids(inArray('labels', [['a', null], ['c']]))).toEqual([
+				30, 32,
+			]);
+		} finally {
+			await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id IN (30, 31, 32)`);
+		}
+	});
+
 	it('publishes the document that it binds', async () => {
 		const query = (await orm)
 			.select('docs')

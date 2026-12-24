@@ -127,6 +127,10 @@ List elements follow the same admission rule in `inArray`, `$in`, `any`
 and typed `in` and `any` intents. A list carrier refuses an issued
 expression it cannot support.
 
+On a column that is an array, each element of the list is one array: `inArray('tags', [['a', 'b'], ['c']])`
+finds the rows whose `tags` is `{a,b}` or `{c}`. It compiles to `tags IN ($1, $2)`, with one parameter per
+array. On any other column the list is one parameter: `status = ANY ($1)`.
+
 A query builder (`orm.select(...)`, `subquery('t').select('col')`) is a scalar subquery: `eq('id', builder)`,
 `{ id: builder }` and `{ id: { $gt: builder } }` compare with `(SELECT …)`, the object-filter operators compiling as
 the matching filter helpers do. See [Subqueries](./subqueries#scalar-subqueries-used-as-expressions) for the filter

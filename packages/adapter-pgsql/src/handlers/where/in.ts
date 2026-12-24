@@ -77,7 +77,8 @@ export function checkedArrayOperand(
 
 /**
  * Create portable IN/NOT IN expression using one parameter per list item.
- * Used when the target dialect does not support native array parameters.
+ * Used when the target dialect does not support native array parameters, and
+ * for a column that is an array: PostgreSQL has no array of `text[]`.
  */
 function createLiteralInListExpr(
 	columnNode: Node,
@@ -115,7 +116,10 @@ export function compileInValues(
 	type?: ComparisonParameterType,
 ): Node {
 	if (!values.length) return booleanConstNode(negated);
-	if (!supportsArrays)
+	if (
+		!supportsArrays ||
+		(columnType !== undefined && isKnownNativeArrayType(columnType))
+	)
 		return createLiteralInListExpr(column, state, values, negated, columnType);
 	const index = ++state.paramIndex;
 	state.parameters.push(values);
