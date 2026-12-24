@@ -1,3 +1,4 @@
+import type { RowSource } from './types.js';
 /* biome-ignore-all lint/style/noNonNullAssertion: Builder internals use non-null assertions on validated state */
 
 import type { Mutable } from '@dbsp/types/internal';
@@ -250,16 +251,14 @@ export class QueryBuilderImpl<TResult = unknown>
 		return builder;
 	}
 
-	// Overload: an empty list selects every column
-	columns(columns: readonly []): QueryBuilder<TResult>;
-	// Overload: typed columns (string keys only) → Pick<TResult, K>
-	columns<K extends keyof TResult & string>(
-		columns: readonly K[],
-	): QueryBuilder<Pick<TResult, K>>;
 	// Overload: names, expressions and references → one key per entry
 	columns<const T extends readonly ProjectionEntry<TResult>[]>(
 		columns: T,
-	): QueryBuilder<ProjectedRow<TResult, T[number]>>;
+	): QueryBuilder<
+		ProjectedRow<RowSource<string, TResult>, T>,
+		TResult,
+		RowSource<string, TResult>
+	>;
 	// Implementation — cast to TResult to match the most general overload signature.
 	// The overloads above refine the type; the implementation signature is intentionally
 	// broad to satisfy every overload (TypeScript requires an assignable
@@ -1980,7 +1979,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	union(other: SetOperand): SetOperationBuilder<TResult> {
+	union(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'union',
@@ -1995,7 +1997,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	unionAll(other: SetOperand): SetOperationBuilder<TResult> {
+	unionAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'union',
@@ -2010,7 +2015,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	intersect(other: SetOperand): SetOperationBuilder<TResult> {
+	intersect(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'intersect',
@@ -2025,7 +2033,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	intersectAll(other: SetOperand): SetOperationBuilder<TResult> {
+	intersectAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'intersect',
@@ -2040,7 +2051,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	except(other: SetOperand): SetOperationBuilder<TResult> {
+	except(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'except',
@@ -2055,7 +2069,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	exceptAll(other: SetOperand): SetOperationBuilder<TResult> {
+	exceptAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'except',

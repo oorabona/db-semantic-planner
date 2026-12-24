@@ -47,7 +47,6 @@ export {
 } from './errors.js';
 // Expression primitives (EXT-001)
 export {
-	type AliasedExpressionRef,
 	aggOrderBy,
 	array,
 	arrayAgg,
@@ -339,9 +338,10 @@ export {
 export type { InferTables } from './schema-tables-types.js';
 // Set Operation Builder (UNION / INTERSECT / EXCEPT)
 export type {
-	SetOperand,
 	SetOperationBuilder,
 	SetOperationOrderBySpec,
+	// SetOperationBuilderImpl is intentionally NOT exported — @internal implementation class.
+	// Consumers use the SetOperationBuilder interface returned by .union()/.intersect() etc.
 } from './set-operation-builder.js';
 // Subquery Builder (DX-012 Block 3)
 export {
@@ -423,8 +423,6 @@ export type {
 	OrmOptionsWithModel,
 	PaginatedResult,
 	PaginateOptions,
-	ProjectedRow,
-	ProjectionEntry,
 	QueryBuilder,
 	RelationHints,
 	SortDirection,

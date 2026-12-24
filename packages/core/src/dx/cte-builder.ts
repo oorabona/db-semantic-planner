@@ -1,3 +1,4 @@
+import type { RowSource } from './types.js';
 /**
  * `withCte()`: a `WITH` built from fluent sources (#1190, BATCH-001 Block 5).
  *
@@ -107,7 +108,8 @@ export interface CteScope<
 		name: K,
 	): QueryBuilder<
 		CteScopeRows<DB, Names, Dynamic>[K],
-		Dynamic extends true ? unknown : CteScopeInput<Inputs, Names, K>
+		Dynamic extends true ? unknown : CteScopeInput<Inputs, Names, K>,
+		RowSource<K, CteScopeRows<DB, Names, Dynamic>[K]>
 	>;
 	/** A name typed `string` type-checks; the compiler checks it. */
 	select<K extends string>(
@@ -434,7 +436,7 @@ export class CteBuilder<
 	 */
 	query<TResult>(
 		// biome-ignore lint/suspicious/noExplicitAny: a projection leaves the filter type apart from the row type
-		selectBuilder: QueryBuilder<TResult, any>,
+		selectBuilder: QueryBuilder<TResult, any, any>,
 	): CteQueryBuilder<TResult>;
 	/**
 	 * Close the chain with an insert or upsert reading one of its CTEs
@@ -454,7 +456,7 @@ export class CteBuilder<
 	): CteQueryBuilder<TResult>;
 	query<TResult = unknown>(
 		// biome-ignore lint/suspicious/noExplicitAny: a projection leaves the filter type apart from the row type
-		outer: QueryBuilder<TResult, any> | ((db: never) => unknown),
+		outer: QueryBuilder<TResult, any, any> | ((db: never) => unknown),
 	): unknown {
 		const declarations = this.declarations();
 		let builder: QueryBuilderImpl<unknown>;

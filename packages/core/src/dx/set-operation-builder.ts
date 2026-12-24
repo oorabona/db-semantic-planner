@@ -47,10 +47,21 @@ export interface SetOperationOrderBySpec {
 /**
  * A query combined with another one. The database aligns the queries by
  * position and names the rows after the first, so the names of the others are
- * free. It also checks that their columns have the same number and types.
+ * free. It requires the same number of columns, with a common type at each
+ * position.
  */
-// biome-ignore lint/suspicious/noExplicitAny: a combined query can have any row and filter type
-export type SetOperand = QueryBuilder<any, any>;
+// biome-ignore lint/suspicious/noExplicitAny: a combined query can have any filter type and source
+export type SetOperand = QueryBuilder<any, any, any>;
+
+/** A query with the same row type, whatever it reads or filters. */
+// biome-ignore lint/suspicious/noExplicitAny: only the row type matters here
+export type SameRowOperand<TResult> = QueryBuilder<TResult, any, any>;
+
+/**
+ * The rows of queries with different columns keep the names of the first
+ * query. A value can come from either query, so its type is `unknown`.
+ */
+export type CombinedRow<TResult> = { [Key in keyof TResult]: unknown };
 
 /**
  * Fluent builder for set operations (UNION / INTERSECT / EXCEPT).
@@ -74,22 +85,28 @@ export type SetOperand = QueryBuilder<any, any>;
  */
 export interface SetOperationBuilder<TResult = unknown> {
 	/** Combine via UNION (deduplicates rows). */
-	union(other: SetOperand): SetOperationBuilder<TResult>;
+	union(other: SameRowOperand<TResult>): SetOperationBuilder<TResult>;
+	union(other: SetOperand): SetOperationBuilder<CombinedRow<TResult>>;
 
 	/** Combine via UNION ALL (keeps duplicates). */
-	unionAll(other: SetOperand): SetOperationBuilder<TResult>;
+	unionAll(other: SameRowOperand<TResult>): SetOperationBuilder<TResult>;
+	unionAll(other: SetOperand): SetOperationBuilder<CombinedRow<TResult>>;
 
 	/** Combine via INTERSECT (rows in both). */
-	intersect(other: SetOperand): SetOperationBuilder<TResult>;
+	intersect(other: SameRowOperand<TResult>): SetOperationBuilder<TResult>;
+	intersect(other: SetOperand): SetOperationBuilder<CombinedRow<TResult>>;
 
 	/** Combine via INTERSECT ALL (rows in both, with duplicates). */
-	intersectAll(other: SetOperand): SetOperationBuilder<TResult>;
+	intersectAll(other: SameRowOperand<TResult>): SetOperationBuilder<TResult>;
+	intersectAll(other: SetOperand): SetOperationBuilder<CombinedRow<TResult>>;
 
 	/** Combine via EXCEPT (rows in left but not right). */
-	except(other: SetOperand): SetOperationBuilder<TResult>;
+	except(other: SameRowOperand<TResult>): SetOperationBuilder<TResult>;
+	except(other: SetOperand): SetOperationBuilder<CombinedRow<TResult>>;
 
 	/** Combine via EXCEPT ALL (rows in left but not right, with duplicates). */
-	exceptAll(other: SetOperand): SetOperationBuilder<TResult>;
+	exceptAll(other: SameRowOperand<TResult>): SetOperationBuilder<TResult>;
+	exceptAll(other: SetOperand): SetOperationBuilder<CombinedRow<TResult>>;
 
 	/**
 	 * Order the combined rows by output columns of the first query: a column
@@ -169,27 +186,45 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		issueValue(this, NON_SUBQUERY_BUILDER_BRAND);
 	}
 
-	union(other: SetOperand): SetOperationBuilder<TResult> {
+	union(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return this.combine('union', false, other);
 	}
 
-	unionAll(other: SetOperand): SetOperationBuilder<TResult> {
+	unionAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return this.combine('union', true, other);
 	}
 
-	intersect(other: SetOperand): SetOperationBuilder<TResult> {
+	intersect(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return this.combine('intersect', false, other);
 	}
 
-	intersectAll(other: SetOperand): SetOperationBuilder<TResult> {
+	intersectAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return this.combine('intersect', true, other);
 	}
 
-	except(other: SetOperand): SetOperationBuilder<TResult> {
+	except(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return this.combine('except', false, other);
 	}
 
-	exceptAll(other: SetOperand): SetOperationBuilder<TResult> {
+	exceptAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return this.combine('except', true, other);
 	}
 

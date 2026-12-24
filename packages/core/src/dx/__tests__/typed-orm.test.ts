@@ -38,7 +38,6 @@ import {
 import { createOrm } from '../orm.js';
 import type { QueryBuilder } from '../query-builder-types.js';
 import {
-	type InferDB,
 	type InferredRangeValue,
 	type JsonValue,
 	ref,
@@ -820,52 +819,163 @@ describe('row type of columns()', () => {
 			id: number;
 			memo: string | null;
 		}>();
-		const joined = orders
-			.join('customer', { type: 'left' })
-			.columns(['id', customers.name.as('customer')]);
-		expectTypeOf<Row<typeof joined>>().toEqualTypeOf<{
-			id: number;
+	});
+
+	it('lets a column of another table be null, whatever its name', () => {
+		const joined = orders.join('customer', { type: 'left' });
+		const query = joined.columns([
+			ordersTable.total,
+			customers.id,
+			customers.id.as('joinedId'),
+			customers.name.as('customer'),
+		]);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			total: number;
+			id: number | null;
+			joinedId: number | null;
 			customer: string | null;
 		}>();
 	});
 
+	it('leaves undefined possible for an alias chosen among several', () => {
+		const alias = 'a' as 'a' | 'b';
+		const query = orders.columns([ordersTable.id.as(alias)]);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			a: number | undefined;
+			b: number | undefined;
+		}>();
+	});
+
+	it('names a ref() entry by its last segment', () => {
+		const query = orders.columns([ref('orders.id'), literal(3).as('three')]);
+		expect(query.dump().sql).toBe('SELECT orders.id, 3 AS three FROM orders');
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+			id: unknown;
+			three: unknown;
+		}>();
+	});
+
+	it('reads every later clause from the table, not from the projection', () => {
+		const projected = orders.columns(['id', literal(1).as('one')]);
+		const filtered = projected.where({ total: 42 });
+		expect(filtered.dump().sql).toBe(
+			'SELECT orders.id, 1 AS one FROM orders WHERE orders.total = $1',
+		);
+		expectTypeOf<Row<typeof filtered>>().toEqualTypeOf<{
+			id: number;
+			one: unknown;
+		}>();
+
+		const replaced = projected.columns(['total']);
+		expect(replaced.dump().sql).toBe('SELECT orders.total FROM orders');
+		expectTypeOf<Row<typeof replaced>>().toEqualTypeOf<{ total: number }>();
+		const reset = projected.columns([]);
+		expectTypeOf<Row<typeof reset>>().toEqualTypeOf<FullRow>();
+
+		const added = projected.coalesce(['total'], 'amount');
+		expect(added.dump().sql).toBe(
+			'SELECT orders.id, 1 AS one, COALESCE(orders.total) AS amount FROM orders',
+		);
+		expectTypeOf<Row<typeof added>>().toEqualTypeOf<{
+			id: number;
+			one: unknown;
+			amount: number;
+		}>();
+	});
+
 	it('adds no key for an expression without an alias', () => {
+		const nameless = orders.columns(['id', literal(1).as('')]);
+		expectTypeOf<Row<typeof nameless>>().toEqualTypeOf<{ id: number }>();
 		const query = orders.columns(['id', fn('abs', 'total')]);
 		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{ id: number }>();
 	});
 
-	it('keeps every column for a star, an empty list or a string list', () => {
-		const star = orders.columns(['*', total.as('sum')]);
-		expectTypeOf<Row<typeof star>>().toEqualTypeOf<{
+	it('keeps every column for a star, an unknown name or an empty list', () => {
+		type WithSum = {
 			[K in keyof FullRow | 'sum']: K extends keyof FullRow
 				? FullRow[K]
 				: unknown;
-		}>();
+		};
+		const star = orders.columns(['*', total.as('sum')]);
+		expectTypeOf<Row<typeof star>>().toEqualTypeOf<WithSum>();
+		const unknownName = () => orders.columns(['other', total.as('sum')]);
+		expectTypeOf<
+			Row<ReturnType<typeof unknownName>>
+		>().toEqualTypeOf<WithSum>();
 		const empty = orders.columns([]);
 		expectTypeOf<Row<typeof empty>>().toEqualTypeOf<FullRow>();
-		const names: string[] = ['id'];
-		const listed = orders.columns(names);
-		expectTypeOf<Row<typeof listed>>().toEqualTypeOf<FullRow>();
 	});
 
-	it('gives a set operation the row of its first query', () => {
-		const query = orders
-			.columns(['id', 'note'])
-			.unionAll(orders.columns(['id', total.as('other')]));
-		expectTypeOf(query.all).returns.resolves.items.toEqualTypeOf<
-			Pick<InferDB<typeof rowsSchema.definition>['orders'], 'id' | 'note'>
-		>();
+	it('makes the columns of a list of unknown length optional', () => {
+		const names: string[] = ['id'];
+		const listed = orders.columns(names);
+		expect(listed.dump().sql).toBe('SELECT orders.id FROM orders');
+		expectTypeOf<Row<typeof listed>>().toEqualTypeOf<Partial<FullRow>>();
+		const known: ('id' | 'note')[] = ['id'];
+		const some = orders.columns(known);
+		expectTypeOf<Row<typeof some>>().toEqualTypeOf<{
+			id?: number;
+			note?: string | null;
+		}>();
+	});
+
+	it('gives every set operation the row of its first query', () => {
+		const first = orders.columns(['id', 'note']);
+		const same = orders.columns(['id', 'note']);
+		const renamed = orders.columns(['id', ordersTable.note.as('memo')]);
+		type Same = { id: number; note: string | null };
+		type Renamed = { id: unknown; note: unknown };
+		const chain = first.union(same);
+		const kept = {
+			union: first.union(same),
+			unionAll: first.unionAll(same),
+			intersect: first.intersect(same),
+			intersectAll: first.intersectAll(same),
+			except: first.except(same),
+			exceptAll: first.exceptAll(same),
+			chainUnion: chain.union(same),
+			chainUnionAll: chain.unionAll(same),
+			chainIntersect: chain.intersect(same),
+			chainIntersectAll: chain.intersectAll(same),
+			chainExcept: chain.except(same),
+			chainExceptAll: chain.exceptAll(same),
+		};
+		expectTypeOf<{
+			[K in keyof typeof kept]: Row<(typeof kept)[K]>;
+		}>().toEqualTypeOf<Record<keyof typeof kept, Same>>();
+		const widened = {
+			union: first.union(renamed),
+			unionAll: first.unionAll(renamed),
+			intersect: first.intersect(renamed),
+			intersectAll: first.intersectAll(renamed),
+			except: first.except(renamed),
+			exceptAll: first.exceptAll(renamed),
+			chainUnion: chain.union(renamed),
+			chainUnionAll: chain.unionAll(renamed),
+			chainIntersect: chain.intersect(renamed),
+			chainIntersectAll: chain.intersectAll(renamed),
+			chainExcept: chain.except(renamed),
+			chainExceptAll: chain.exceptAll(renamed),
+		};
+		expectTypeOf<{
+			[K in keyof typeof widened]: Row<(typeof widened)[K]>;
+		}>().toEqualTypeOf<Record<keyof typeof widened, Renamed>>();
 	});
 
 	it('gives withCte().query() the row of the projection', () => {
-		const query = rowsOrm
-			.withCte('recent')
-			.fromUnnest({ id: [1] }, { id: 'int4' })
-			.query(orders.columns(['id', total.as('sum')]));
-		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{
+		const chain = () =>
+			rowsOrm.withCte('recent').fromUnnest({ id: [1] }, { id: 'int4' });
+		const mixed = chain().query(orders.columns(['id', literal(1).as('one')]));
+		expectTypeOf<Row<typeof mixed>>().toEqualTypeOf<{
 			id: number;
-			sum: unknown;
+			one: unknown;
 		}>();
+		const aliasOnly = chain().query(orders.columns([literal(1).as('one')]));
+		expectTypeOf<Row<typeof aliasOnly>>().toEqualTypeOf<{ one: unknown }>();
+		const reused = chain().query(
+			orders.columns([ordersTable.total.as('note')]),
+		);
+		expectTypeOf<Row<typeof reused>>().toEqualTypeOf<{ note: number }>();
 	});
 
 	it('leaves a query without a row type unknown', () => {

@@ -89,37 +89,89 @@ export type ProjectionEntry<TResult> =
 	| ColumnRef<string, string, unknown>
 	| RefDefinition;
 
-type EntryKey<E> =
+/**
+ * What a query reads: the name of its table and the full row of that table.
+ * A projection replaces the row of the result, never the source.
+ */
+export type RowSource<TTable extends string = string, TRow = unknown> = {
+	readonly table: TTable;
+	readonly row: TRow;
+};
+
+type LastSegment<T extends string> = T extends `${string}.${infer TRest}`
+	? LastSegment<TRest>
+	: T;
+
+/** An empty alias is not written in the SQL, so it adds no key. */
+type EntryKey<E> = Exclude<
 	E extends AliasedExprColumn<infer TAlias>
 		? TAlias
 		: E extends { readonly _alias: infer TAlias extends string }
 			? TAlias
 			: E extends ColumnRef<string, infer TColumn, unknown>
 				? TColumn
-				: never;
+				: E extends RefDefinition<infer TTarget>
+					? LastSegment<TTarget>
+					: never,
+	''
+>;
 
-/** A column the row does not have comes from a join, which can yield `null`. */
-type EntryValue<TResult, E> =
-	E extends AliasedExprColumn<string, infer TValue>
-		? TValue
-		: E extends ColumnRef<string, infer TColumn, infer TValue>
-			? TValue | (TColumn extends keyof TResult ? never : null)
-			: unknown;
+type IsUnion<T, TAll = T> = [T] extends [never]
+	? false
+	: T extends T
+		? [TAll] extends [T]
+			? false
+			: true
+		: never;
 
 /**
- * The row of a `columns()` list whose entries are `E`. A string that is not a
- * known column, such as `'*'`, keeps every column.
+ * A column of another table comes from a join, which can yield `null`. An
+ * alias chosen among several names only one of the keys at run time.
  */
-export type ProjectedRow<TResult, E> = unknown extends TResult
-	? TResult
-	: ([Exclude<Extract<E, string>, keyof TResult>] extends [never]
-			? Pick<TResult, Extract<E, keyof TResult & string>>
-			: TResult) & {
+type EntryValue<TSource extends RowSource, E> =
+	E extends AliasedExprColumn<string, infer TValue>
+		? TValue
+		: E extends ColumnRef<infer TTable, string, infer TValue>
+			?
+					| TValue
+					| (string extends TSource['table']
+							? null
+							: TTable extends TSource['table']
+								? never
+								: null)
+					| (IsUnion<EntryKey<E>> extends true ? undefined : never)
+			: unknown;
+
+type NamedColumns<TRow, E> = [Exclude<Extract<E, string>, keyof TRow>] extends [
+	never,
+]
+	? Pick<TRow, Extract<E, keyof TRow & string>>
+	: TRow;
+
+type EntriesRow<TSource extends RowSource, E> = [E] extends [string]
+	? NamedColumns<TSource['row'], E>
+	: NamedColumns<TSource['row'], E> & {
 			[Entry in Exclude<E, string> as EntryKey<Entry>]: EntryValue<
-				TResult,
+				TSource,
 				Entry
 			>;
 		};
+
+/**
+ * The row of `columns(list)`. An empty list, or a string that is not a known
+ * column such as `'*'`, keeps every column. A list of unknown length does not
+ * tell which of its entries it holds, so its keys are optional.
+ */
+export type ProjectedRow<
+	TSource extends RowSource,
+	TList extends readonly unknown[],
+> = unknown extends TSource['row']
+	? TSource['row']
+	: TList extends readonly []
+		? TSource['row']
+		: number extends TList['length']
+			? Partial<EntriesRow<TSource, TList[number]>>
+			: EntriesRow<TSource, TList[number]>;
 
 /**
  * A column specification - either a field name or an expression.
