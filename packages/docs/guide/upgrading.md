@@ -36,6 +36,7 @@ the published release returns for the same code.
 | reads its schema from the database, and a foreign key references a unique `id` column that is not the primary key | `getSchemaFromDb(`, `introspect(` | [introspected foreign keys](#an-introspected-foreign-key-joins-the-column-it-references) |
 | declares a foreign key to another schema with `ref()` under `dbCasing: 'snake_case'` | `ref(` with `schema:` | [foreign keys to another schema](#a-foreign-key-to-another-schema-names-its-target-as-written) |
 | migrates a table with a primary key that the schema does not declare, or copies a schema read from the database | tables without `primaryKey`, `ON CONFLICT ON CONSTRAINT` | [undeclared primary keys](#a-primary-key-that-the-schema-does-not-declare-is-removed) |
+| uses `every()` on a column that can be NULL | `every(`, NQL `every(` and `all ` | [`every()` and NULL](#every-no-longer-keeps-a-row-whose-related-row-makes-the-condition-null) |
 
 <!-- One row per change below, in the same order: the most common uses first, then the writes that reach other rows. -->
 
@@ -906,6 +907,28 @@ must stay. A partition whose parent declares the key needs nothing. In your SQL,
 `DROP CONSTRAINT "pk_…"` run against a copy made from an introspected schema: the copy now has the source's name.
 
 <!-- Add a change of this kind as a level-3 heading here, and its row in the table at the top of this part: what changes, a short excerpt, the complete example in a details block, before and after, "Find it". -->
+
+### `every()` no longer keeps a row whose related row makes the condition NULL
+
+[#1968](https://github.com/oorabona/db-semantic-planner/pull/1968)
+
+`every(users.posts, (p) => eq(p.published, true))` kept a user with a post whose `published` is NULL. That post does
+not meet the condition, so the user is now left out. The same holds in NQL (`every(…)`, `all posts.published = true`),
+nested, on a recursive role, and in the `where` of an update or a delete, which then writes fewer rows.
+
+| `posts` of the user | Before | Now |
+|---|---|---|
+| `true` and `NULL` | kept | left out |
+| `true` | kept | kept |
+| none | kept | kept |
+
+Unchanged: a parent without related rows is kept, and `none()` and `notExists()` give the same rows.
+
+To keep the old rows, accept NULL in the condition: `or(eq(p.published, true), isNull(p.published))`, in NQL
+`every(posts, published = true or published is null)`.
+
+In the database: a partial index made for the old SQL, such as `WHERE NOT (published = true)`, is no longer used, even
+on a `NOT NULL` column. Make it `WHERE NOT (published = true) OR published IS NULL`.
 
 ## What to check in the database before the upgrade
 
