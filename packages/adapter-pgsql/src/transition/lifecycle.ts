@@ -477,15 +477,18 @@ function observedForeignKeys(
 	schema: string | undefined,
 ): readonly ForeignKeyIR[] {
 	const factOf = bindForeignKeyFacts(observed.foreignKeys, facts, schema);
+	const liveName = (fk: ForeignKeyIR) => factOf.get(fk)?.name ?? fk.name;
+	const declaredNames = new Set(declared.foreignKeys.map((fk) => fk.name));
 	const unpaired = [...observed.foreignKeys];
 	const paired = declared.foreignKeys.flatMap((declaration) => {
 		const candidates = unpaired.filter(
 			(fk) => fkKey(fk, schema) === fkKey(declaration, schema),
 		);
 		const live =
-			candidates.find(
-				(fk) => (factOf.get(fk)?.name ?? fk.name) === declaration.name,
-			) ?? candidates[0];
+			candidates.find((fk) => liveName(fk) === declaration.name) ??
+			// One that another declaration names is left to it.
+			candidates.find((fk) => !declaredNames.has(liveName(fk))) ??
+			candidates[0];
 		if (live === undefined) return [];
 		unpaired.splice(unpaired.indexOf(live), 1);
 		return [observedForeignKey(declaration, live, factOf.get(live))];

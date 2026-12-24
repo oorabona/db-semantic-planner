@@ -19572,6 +19572,16 @@ describe('PostgreSQL schema migration', () => {
 				[toParents({ name: 'manual_fk', notValid: false })],
 			],
 			[
+				'declared deferred false',
+				[`manual_fk ${TO_PARENTS}`],
+				[toParents({ name: 'manual_fk', deferred: false })],
+			],
+			[
+				'one unnamed before a named one of the same shape',
+				[`a_fk ${TO_PARENTS} ON DELETE CASCADE`, `z_fk ${TO_PARENTS}`],
+				[toParents(), toParents({ name: 'a_fk', onDelete: 'CASCADE' })],
+			],
+			[
 				'declared NO ACTION',
 				[`manual_fk ${TO_PARENTS}`],
 				[
@@ -19602,6 +19612,41 @@ describe('PostgreSQL schema migration', () => {
 					'logical',
 				),
 			).toEqual(noDrift);
+		});
+
+		it('reports exchanged actions when a reader states the names in another order than the facts', async () => {
+			const reversed = (live: ModelIR) => {
+				const facts: { table: string; name: string }[] = Reflect.get(
+					live,
+					'foreignKeyFacts',
+				);
+				return Object.assign(
+					model(
+						[...live.tables.values()].map((item) => {
+							const named = facts.filter(({ table }) => table === item.name);
+							return {
+								...item,
+								foreignKeys: item.foreignKeys
+									.map((key, index) => ({ ...key, name: named[index]?.name }))
+									.reverse() as ForeignKey[],
+							};
+						}),
+					),
+					{ relations: live.relations, foreignKeyFacts: facts },
+				);
+			};
+			const live = [
+				`a_fk ${TO_PARENTS} ON DELETE CASCADE`,
+				`z_fk ${TO_PARENTS}`,
+			];
+			const a = toParents({ name: 'a_fk' });
+			const z = toParents({ name: 'z_fk' });
+			expect(
+				await planned(live, [{ ...a, onDelete: 'CASCADE' }, z], reversed),
+			).toEqual(noDrift);
+			expect(
+				await planned(live, [a, { ...z, onDelete: 'CASCADE' }], reversed),
+			).toEqual(unsupported);
 		});
 
 		/** A reader that states the constraint names itself, with or without the facts. */
@@ -19733,6 +19778,41 @@ describe('PostgreSQL schema migration', () => {
 				'a reader stating the name and NOT VALID, declared valid',
 				`manual_fk ${TO_PARENTS} NOT VALID`,
 				toParents({ name: 'manual_fk' }),
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name: DEFERRABLE INITIALLY IMMEDIATE',
+				`manual_fk ${TO_PARENTS} DEFERRABLE INITIALLY IMMEDIATE`,
+				toParents({ name: 'manual_fk' }),
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name: MATCH FULL',
+				`manual_fk ${COMPOSITE} MATCH FULL`,
+				pair(['parent_id', 'other_id'], ['a', 'b']),
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name: a delete action naming its columns',
+				`manual_fk ${COMPOSITE} ON DELETE SET NULL (other_id)`,
+				{
+					...pair(['parent_id', 'other_id'], ['a', 'b']),
+					onDelete: 'SET NULL',
+				},
+				unsupported,
+				naming(true),
+			],
+			[
+				'a reader stating the name: PERIOD',
+				'manual_fk FOREIGN KEY (room, PERIOD held) REFERENCES $S.rooms (id, PERIOD held)',
+				{
+					name: 'manual_fk',
+					columns: ['room', 'held'],
+					references: { table: 'rooms', columns: ['id', 'held'] },
+				},
 				unsupported,
 				naming(true),
 			],

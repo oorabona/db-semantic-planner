@@ -23,7 +23,10 @@ import type {
 } from '@dbsp/types';
 import type { PartitionIR } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
-import { createPgPhysicalModel } from '../physical-model/index.js';
+import {
+	createPgPhysicalModel,
+	type PgPhysicalModel,
+} from '../physical-model/index.js';
 import { generateDDL } from './ddl-generator.js';
 import {
 	generateDownMigrationSQL,
@@ -1193,7 +1196,7 @@ describe('generateMigrationSQL', () => {
 					conflicts,
 				);
 				const advice =
-					'may depend on it. dbsp cannot address or retarget that foreign key because its backing key is not modeled (#319). ' +
+					'may depend on it. dbsp cannot tell because the key that backs that foreign key is not modeled (#319). ' +
 					'Keep the key unchanged, or run a reviewed manual migration that drops the foreign key, changes the key and recreates the foreign key, then plan again. ' +
 					'Do not retry with CASCADE.';
 				expect((error as Error).message).toBe(
@@ -6748,25 +6751,41 @@ describe('foreign keys compared with their catalogue state', () => {
 		`-- WARNING: Cannot reverse drop_foreign_key "${name}" on "child" -- dbsp cannot restore its live definition`,
 	];
 
+	/** The public comparison of two physical models of one schema. */
+	const comparedPhysically = (
+		declared: ForeignKeyIR[],
+		live: ForeignKeyIR[],
+		options?: Parameters<typeof comparePhysicalSchemata>[2],
+	) => {
+		const [desired, database] = [declared, live].map((foreignKeys) =>
+			createPgPhysicalModel({
+				mode: 'physical',
+				schema: 'public',
+				model: modelWith(foreignKeys),
+			}),
+		) as [PgPhysicalModel, PgPhysicalModel];
+		return comparePhysicalSchemata(desired, database, options);
+	};
+
 	it('addresses a foreign key without live facts: no live name', () => {
-		const removal = compareSchemata(modelWith([]), modelWith([toParent()]));
-		expect(generateMigrationSQL(removal)).toEqual([
-			'ALTER TABLE "child" DROP CONSTRAINT IF EXISTS "fk_child_parent_id";',
+		const removal = comparedPhysically([], [toParent()]);
+		expect(generatePhysicalMigrationSQL(removal)).toEqual([
+			'ALTER TABLE "public"."child" DROP CONSTRAINT IF EXISTS "fk_child_parent_id";',
 		]);
-		expect(generateDownSQL(removal)).toEqual([
-			'ALTER TABLE "child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id");',
+		expect(generatePhysicalDownSQL(removal)).toEqual([
+			'ALTER TABLE "public"."child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id");',
 		]);
-		const change = compareSchemata(
-			modelWith([toParent({ onDelete: 'CASCADE' })]),
-			modelWith([toParent()]),
+		const change = comparedPhysically(
+			[toParent({ onDelete: 'CASCADE' })],
+			[toParent()],
 		);
-		expect(generateMigrationSQL(change)).toEqual([
-			'ALTER TABLE "child" DROP CONSTRAINT IF EXISTS "fk_child_parent_id";\n' +
-				'ALTER TABLE "child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id") ON DELETE CASCADE;',
+		expect(generatePhysicalMigrationSQL(change)).toEqual([
+			'ALTER TABLE "public"."child" DROP CONSTRAINT IF EXISTS "fk_child_parent_id";\n' +
+				'ALTER TABLE "public"."child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id") ON DELETE CASCADE;',
 		]);
-		expect(generateDownSQL(change)).toEqual([
-			'ALTER TABLE "child" DROP CONSTRAINT IF EXISTS "fk_child_parent_id";\n' +
-				'ALTER TABLE "child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id");',
+		expect(generatePhysicalDownSQL(change)).toEqual([
+			'ALTER TABLE "public"."child" DROP CONSTRAINT IF EXISTS "fk_child_parent_id";\n' +
+				'ALTER TABLE "public"."child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id");',
 		]);
 	});
 
@@ -6777,19 +6796,19 @@ describe('foreign keys compared with their catalogue state', () => {
 	])(
 		'addresses a foreign key without live facts: %s',
 		(_label, facts, name) => {
-			const diff = compareSchemata(
-				modelWith([]),
-				modelWith([recorded('recorded_fk')]),
+			const diff = comparedPhysically(
+				[],
+				[recorded('recorded_fk')],
 				facts === undefined ? undefined : { liveForeignKeyFacts: facts },
 			);
-			expect(generateMigrationSQL(diff)).toEqual([
-				`ALTER TABLE "child" DROP CONSTRAINT IF EXISTS "${name}";`,
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				`ALTER TABLE "public"."child" DROP CONSTRAINT IF EXISTS "${name}";`,
 			]);
 			// Only a complete fact states what the DOWN must restore.
-			expect(generateDownSQL(diff)).toEqual(
+			expect(generatePhysicalDownSQL(diff)).toEqual(
 				facts?.[0] !== undefined && 'matchFull' in facts[0]
 					? [
-							'ALTER TABLE "child" ADD CONSTRAINT "live_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id");',
+							'ALTER TABLE "public"."child" ADD CONSTRAINT "live_fk" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id");',
 						]
 					: warning(name),
 			);
@@ -6797,9 +6816,9 @@ describe('foreign keys compared with their catalogue state', () => {
 	);
 
 	it('addresses a foreign key without live facts: a recorded name other than the declared one', () => {
-		const diff = compareSchemata(
-			modelWith([toParent({ name: 'declared_fk', onDelete: 'CASCADE' })]),
-			modelWith([recorded('recorded_fk')]),
+		const diff = comparedPhysically(
+			[toParent({ name: 'declared_fk', onDelete: 'CASCADE' })],
+			[recorded('recorded_fk')],
 		);
 		expect(diff.changes).toMatchObject([
 			{
@@ -6807,7 +6826,7 @@ describe('foreign keys compared with their catalogue state', () => {
 				meta: { liveName: 'recorded_fk', declaredName: 'declared_fk' },
 			},
 		]);
-		expect(generateMigrationSQL(diff)).toEqual([]);
+		expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
 	});
 
 	it.each([

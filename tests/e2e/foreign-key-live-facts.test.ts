@@ -1169,11 +1169,11 @@ describe('dbsp apply on a removed or changed foreign key', {
 		indexes: [],
 	};
 
-	/** Every dbsp row outside this suite's own tables, to show that a refusal records nothing. */
+	/** Every dbsp row of the schema and of the database-wide ledger, to show that a refusal records nothing. */
 	async function ledger(prepared: Prepared) {
 		const { rows: tables } = await prepared.pool.query<{ name: string }>(
 			`SELECT format('%I.%I', schemaname, tablename) AS name FROM pg_catalog.pg_tables
-			  WHERE schemaname = $1 AND tablename LIKE 'dbsp%' ORDER BY 1`,
+			  WHERE schemaname IN ($1, 'dbsp_meta') AND tablename LIKE 'dbsp%' ORDER BY 1`,
 			[prepared.schema],
 		);
 		expect(tables).not.toEqual([]);

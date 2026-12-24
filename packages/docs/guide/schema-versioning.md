@@ -59,13 +59,13 @@ one, the SQL uses the declared or derived name.
 - `generateDownSQL` restores a removed or replaced foreign key with its name,
   columns, actions, deferrability and validity, and `NOT ENFORCED` for a removed
   one. When dbsp cannot render its definition (`MATCH FULL`,
-  `ON DELETE SET NULL (column)`, `PERIOD`, or an identifier dbsp refuses), or
-  the comparison had only its name, the output holds a `-- WARNING: Cannot
-  reverse …` comment instead, and the change is destructive.
+  `ON DELETE SET NULL (column)`, a removed `PERIOD` one, or an identifier dbsp
+  refuses), or the comparison had only its name, the output holds a
+  `-- WARNING: Cannot reverse …` comment instead, and the change is destructive.
 - A replacement that turns a validated foreign key into a `NOT VALID` one is
   destructive too, so `includeDestructive: false` leaves it out.
 - A replacement keeps a live `DEFERRABLE INITIALLY IMMEDIATE`, which a schema
   cannot declare, unless the schema declares `deferred: true`.
-- Both renderers refuse a replacement of a `PERIOD` foreign key.
+- Both renderers throw on a replacement of a `PERIOD` foreign key.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a
   reviewed manual migration for it.

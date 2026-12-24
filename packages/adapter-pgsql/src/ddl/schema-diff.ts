@@ -951,7 +951,7 @@ function formatReferencedKeyRemovalConflict(
 		`Refusing to remove or replace ${namedKey} on ${formatDiagnosticIdentifier(conflict.table)} ` +
 		`${formatDiagnosticColumns(conflict.keyColumns)}: foreign key ` +
 		`${formatDiagnosticIdentifier(conflict.referencingTable)}${formatDiagnosticColumns(conflict.foreignKeyColumns)} ` +
-		'may depend on it. dbsp cannot address or retarget that foreign key because its backing key is not modeled (#319). ' +
+		'may depend on it. dbsp cannot tell because the key that backs that foreign key is not modeled (#319). ' +
 		'Keep the key unchanged, or run a reviewed manual migration that drops the foreign key, changes the key and recreates the foreign key, then plan again. ' +
 		'Do not retry with CASCADE.'
 	);
@@ -1636,7 +1636,7 @@ function catalogueForeignKeyName(fk: ForeignKeyIR): string | undefined {
 }
 
 /**
- * The fact of each live foreign key: the one of its shape with its recorded name, else the next unused one of its shape.
+ * The fact of each live foreign key: the one of its shape with the name read for it, else the next unused one of its shape.
  */
 export function bindForeignKeyFacts(
 	foreignKeys: readonly ForeignKeyIR[],
@@ -1649,9 +1649,9 @@ export function bindForeignKeyFacts(
 		for (const fk of foreignKeys) {
 			if (bound.has(fk)) continue;
 			const candidates = unused.get(fkKey(fk, comparedSchema)) ?? [];
-			const recorded = catalogueForeignKeyName(fk);
+			const known = catalogueForeignKeyName(fk) ?? fk.name;
 			const index = byName
-				? candidates.findIndex((fact) => fact.name === recorded)
+				? candidates.findIndex((fact) => fact.name === known)
 				: 0;
 			const [fact] = index < 0 ? [] : candidates.splice(index, 1);
 			if (fact !== undefined) bound.set(fk, fact);
