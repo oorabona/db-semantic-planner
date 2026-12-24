@@ -36,6 +36,7 @@ import type {
 	NqlUnaryExpression,
 } from '../parser/ast.js';
 import { compileNestedQuery } from './compile-query.js';
+import { expressionToOperand } from './compile-select.js';
 import { expandDateRange, isDateRangePattern } from './date-range-patterns.js';
 import {
 	coerceToStringKey,
@@ -46,6 +47,7 @@ import {
 	resolveFilterValue,
 	resolveNamedParam,
 	validateWhereField,
+	valueExpressionText,
 } from './expression-utils.js';
 import type { CompilerContext, CompilerFns } from './types.js';
 
@@ -121,10 +123,27 @@ function compileLogical(
 	);
 }
 
+/**
+ * The right side of a comparison: an expression compiles into the predicate
+ * (#1815). Inside a relation filter, values keep their alias-aware
+ * resolution, which binds data and refuses an expression.
+ */
+function filterOperand(
+	expr: NqlExpression,
+	ctx: CompilerContext,
+	fns: CompilerFns,
+	aliasContext?: string,
+	outerAliases?: string[],
+): unknown {
+	return aliasContext
+		? resolveFilterValue(expr, ctx, aliasContext, outerAliases)
+		: expressionToOperand(expr, ctx, fns);
+}
+
 function compileComparison(
 	expr: NqlExpression,
 	ctx: CompilerContext,
-	_fns: CompilerFns,
+	fns: CompilerFns,
 	aliasContext?: string,
 	outerAliases?: string[],
 ): WhereIntent {
@@ -143,9 +162,10 @@ function compileComparison(
 		}
 		/* v8 ignore stop -- @preserve */
 		const operator = mapComparisonOperator(comp.operator);
-		const value = resolveFilterValue(
+		const value = filterOperand(
 			comp.right,
 			ctx,
+			fns,
 			aliasContext,
 			outerAliases,
 		);
@@ -188,9 +208,10 @@ function compileComparison(
 				.slice(1)
 				.map((a) => coerceToStringKey(a, `${fn}() path argument`, ctx));
 			const operator = mapComparisonOperator(comp.operator);
-			const value = resolveFilterValue(
+			const value = filterOperand(
 				comp.right,
 				ctx,
+				fns,
 				aliasContext,
 				outerAliases,
 			);
@@ -239,7 +260,7 @@ function compileComparison(
 	}
 
 	const operator = mapComparisonOperator(comp.operator);
-	const value = resolveFilterValue(comp.right, ctx, aliasContext, outerAliases);
+	const value = filterOperand(comp.right, ctx, fns, aliasContext, outerAliases);
 
 	const intent: WhereComparisonIntent = {
 		kind: 'comparison',
@@ -392,7 +413,11 @@ function compileMembership(
 	let values: unknown[];
 	if (Array.isArray(inExpr.values)) {
 		values = inExpr.values.map((v) =>
-			resolveFilterValue(v, ctx, aliasContext, outerAliases),
+			resolveFilterValue(v, ctx, aliasContext, outerAliases, {
+				where: 'in an IN list',
+				reason: 'the list is bound as data',
+				instead: `Write a comparison instead (${field} = ${valueExpressionText(v) ?? 'expression'} or ...), or use literals and named parameters in the list.`,
+			}),
 		);
 
 		// Amendment 11: detect if ALL values are date range patterns → expand to OR of ANDs

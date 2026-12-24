@@ -155,62 +155,6 @@ describe('expressionToValue', () => {
 		expectNqlBindingRef(expressionToValue(expr), 'users.name');
 	});
 
-	it('converts function call to $fn', () => {
-		const expr: NqlFunctionCall = {
-			type: 'function',
-			name: 'now',
-			args: [],
-		};
-		expect(expressionToValue(expr)).toEqual({ $fn: 'now', $args: [] });
-	});
-
-	it('converts function call with args', () => {
-		const expr: NqlFunctionCall = {
-			type: 'function',
-			name: 'upper',
-			args: [{ type: 'path', segments: ['name'] } as NqlPathExpression],
-		};
-		const value = expressionToValue(expr) as {
-			$fn: string;
-			$args: readonly unknown[];
-		};
-
-		expect(value.$fn).toBe('upper');
-		expectNqlBindingRef(value.$args[0], 'name');
-	});
-
-	it('converts binary expression to $op', () => {
-		const expr: NqlBinaryExpression = {
-			type: 'binary',
-			operator: '+',
-			left: { type: 'number', value: 1 } as NqlNumberLiteral,
-			right: { type: 'number', value: 2 } as NqlNumberLiteral,
-		};
-		expect(expressionToValue(expr)).toEqual({
-			$op: '+',
-			$left: 1,
-			$right: 2,
-		});
-	});
-
-	it('converts binary expression with field refs', () => {
-		const expr: NqlBinaryExpression = {
-			type: 'binary',
-			operator: '*',
-			left: { type: 'path', segments: ['price'] } as NqlPathExpression,
-			right: { type: 'path', segments: ['qty'] } as NqlPathExpression,
-		};
-		const value = expressionToValue(expr) as {
-			$op: string;
-			$left: unknown;
-			$right: unknown;
-		};
-
-		expect(value.$op).toBe('*');
-		expectNqlBindingRef(value.$left, 'price');
-		expectNqlBindingRef(value.$right, 'qty');
-	});
-
 	it('converts unary minus with number operand to negated number', () => {
 		const expr: NqlUnaryExpression = {
 			type: 'unary',
@@ -227,34 +171,6 @@ describe('expressionToValue', () => {
 			operand: { type: 'number', value: 0 } as NqlNumberLiteral,
 		};
 		expect(expressionToValue(expr)).toBe(-0);
-	});
-
-	it('converts unary minus with non-number to multiplication by -1', () => {
-		const expr: NqlUnaryExpression = {
-			type: 'unary',
-			operator: '-',
-			operand: { type: 'path', segments: ['price'] } as NqlPathExpression,
-		};
-		const value = expressionToValue(expr) as {
-			$op: string;
-			$left: unknown;
-			$right: unknown;
-		};
-
-		expect(value.$op).toBe('*');
-		expect(value.$left).toBe(-1);
-		expectNqlBindingRef(value.$right, 'price');
-	});
-
-	it('throws for unsupported unary operator', () => {
-		const expr: NqlUnaryExpression = {
-			type: 'unary',
-			operator: 'not',
-			operand: { type: 'boolean', value: true } as NqlBooleanLiteral,
-		};
-		expect(() => expressionToValue(expr)).toThrow(
-			/Unsupported unary operator in value context: not/,
-		);
 	});
 
 	it('converts rangeLiteral with inclusive bounds', () => {
@@ -305,16 +221,80 @@ describe('expressionToValue', () => {
 		expect(expressionToValue(expr)).toBe('(1,10]');
 	});
 
-	it('throws for unsupported expression type', () => {
-		// Cast to NqlExpression to simulate an unknown type
-		const expr = {
-			type: 'jsonAccess',
-			base: { type: 'path', segments: ['data'] },
-			path: ['key'],
-			mode: 'json',
-		} as NqlExpression;
-		expect(() => expressionToValue(expr)).toThrow(
-			/Cannot convert jsonAccess to value/,
+	// #1815: an expression in a value position used to be returned as an
+	// internal object ({$op}/{$fn}) that the adapter bound as data. Every
+	// non-value form is now refused, by name, before anything is sent.
+	const path = (name: string) =>
+		({ type: 'path', segments: [name] }) as NqlPathExpression;
+	const refused: ReadonlyArray<readonly [string, NqlExpression, string]> = [
+		[
+			'a function call',
+			{ type: 'function', name: 'now', args: [] } as NqlFunctionCall,
+			"The function call 'now()' cannot be used as a value here",
+		],
+		[
+			'a function call over a column',
+			{ type: 'function', name: 'upper', args: [path('name')] },
+			"The function call 'upper(name)' cannot be used as a value here",
+		],
+		[
+			'arithmetic over literals',
+			{
+				type: 'binary',
+				operator: '+',
+				left: { type: 'number', value: 1 } as NqlNumberLiteral,
+				right: { type: 'number', value: 2 } as NqlNumberLiteral,
+			} as NqlBinaryExpression,
+			"The arithmetic expression '1 + 2' cannot be used as a value here",
+		],
+		[
+			'arithmetic over columns',
+			{
+				type: 'binary',
+				operator: '*',
+				left: path('price'),
+				right: path('qty'),
+			} as NqlBinaryExpression,
+			"The arithmetic expression 'price * qty' cannot be used as a value here",
+		],
+		[
+			'a unary minus over a column',
+			{ type: 'unary', operator: '-', operand: path('price') },
+			"The unary expression '- price' cannot be used as a value here",
+		],
+		[
+			'a unary not',
+			{
+				type: 'unary',
+				operator: 'not',
+				operand: { type: 'boolean', value: true } as NqlBooleanLiteral,
+			} as NqlUnaryExpression,
+			"The unary expression 'not true' cannot be used as a value here",
+		],
+		[
+			'a JSON access',
+			{
+				type: 'jsonAccess',
+				base: path('data'),
+				path: ['key'],
+				mode: 'json',
+			} as NqlExpression,
+			'The JSON access expression cannot be used as a value here',
+		],
+	];
+	it.each(refused)('refuses %s by name', (_label, expr, start) => {
+		let thrown: unknown;
+		try {
+			expressionToValue(expr);
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown).toBeInstanceOf(NqlSemanticException);
+		expect((thrown as NqlSemanticException).code).toBe(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+		);
+		expect((thrown as Error).message).toBe(
+			`${start}: this position binds its value as data. Use a literal, a named parameter or a column.`,
 		);
 	});
 });

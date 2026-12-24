@@ -564,11 +564,80 @@ export function validateColumnForTable(
 }
 
 /**
- * Convert an expression to a plain value for use in intents.
+ * Where a refused value expression was written, and what to write instead.
+ * `where` completes "cannot be used as a value …"; `reason` says why the
+ * position cannot carry an expression.
+ */
+export interface ValuePosition {
+	readonly where: string;
+	readonly reason: string;
+	readonly instead: string;
+}
+
+const UNCOMPILED_VALUE_POSITION: ValuePosition = {
+	where: 'here',
+	reason: 'this position binds its value as data',
+	instead: 'Use a literal, a named parameter or a column.',
+};
+
+function describeValueExpression(expr: NqlExpression): string {
+	switch (expr.type) {
+		case 'binary':
+			return ['and', 'or'].includes(expr.operator)
+				? 'logical expression'
+				: 'arithmetic expression';
+		case 'unary':
+			return 'unary expression';
+		case 'function':
+			return 'function call';
+		case 'case':
+			return 'CASE expression';
+		case 'jsonAccess':
+			return 'JSON access expression';
+		default:
+			return `${expr.type} expression`;
+	}
+}
+
+export function valueExpressionText(expr: NqlExpression): string | undefined {
+	try {
+		const text = expressionToSql(expr);
+		return expr.type === 'binary' && text.startsWith('(') && text.endsWith(')')
+			? text.slice(1, -1)
+			: text;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Refuse an expression written where NQL binds a value. Before #1815 such an
+ * expression was turned into an internal object and sent as a bound
+ * parameter, which PostgreSQL either rejected or stored (a `jsonb` or `text`
+ * column accepts it).
+ */
+export function refuseValueExpression(
+	expr: NqlExpression,
+	position: ValuePosition = UNCOMPILED_VALUE_POSITION,
+): never {
+	const text = valueExpressionText(expr);
+	throw new NqlSemanticException(
+		NqlErrorCodes.SEM_INVALID_SYNTAX,
+		`The ${describeValueExpression(expr)}${text === undefined ? '' : ` '${text}'`} cannot be used as a value ${position.where}: ${position.reason}. ${position.instead}`,
+	);
+}
+
+/**
+ * Convert an expression to a plain value for use in intents: a literal, a
+ * resolved named parameter, a range literal or a column reference. Every
+ * other expression is refused — this function never builds an object that
+ * the adapter would bind as data. Positions that compile an expression into
+ * SQL lower it first (`expressionToOperand` in compile-select.ts).
  */
 export function expressionToValue(
 	expr: NqlExpression,
 	ctx?: CompilerContext,
+	position?: ValuePosition,
 ): unknown {
 	switch (expr.type) {
 		case 'namedParam':
@@ -608,42 +677,14 @@ export function expressionToValue(
 				}
 			}
 			return createNqlBindingRef(expr.segments.join('.'));
-		case 'function': {
-			// Function call in value context → special value
-			return {
-				$fn: expr.name,
-				$args: expr.args.map((a) => expressionToValue(a, ctx)),
-			};
-		}
-		case 'binary': {
-			// Arithmetic expression → special value
-			const binary = expr as NqlBinaryExpression;
-			return {
-				$op: binary.operator,
-				$left: expressionToValue(binary.left, ctx),
-				$right: expressionToValue(binary.right, ctx),
-			};
-		}
 		case 'unary': {
-			// Unary expression (e.g., -price, -5)
+			// A negative number literal (-5) is a value; any other unary is an
+			// expression.
 			const unary = expr as NqlUnaryExpression;
-			if (unary.operator === '-') {
-				const operand = expressionToValue(unary.operand, ctx);
-				// Optimize: if operand is a number, negate it directly
-				if (typeof operand === 'number') {
-					return -operand;
-				}
-				// Otherwise, represent as multiplication by -1
-				return {
-					$op: '*',
-					$left: -1,
-					$right: operand,
-				};
+			if (unary.operator === '-' && unary.operand.type === 'number') {
+				return -unary.operand.value;
 			}
-			// 'not' operator shouldn't reach here (handled in compileExpression)
-			throw new Error(
-				`Unsupported unary operator in value context: ${unary.operator}`,
-			);
+			return refuseValueExpression(expr, position);
 		}
 		case 'rangeLiteral': {
 			const range = expr as NqlRangeLiteral;
@@ -651,8 +692,30 @@ export function expressionToValue(
 			const ub = range.upperInclusive ? ']' : ')';
 			return `${lb}${range.lower},${range.upper}${ub}`;
 		}
-		default:
-			throw new Error(`Cannot convert ${expr.type} to value`);
+		case 'dateRange':
+		case 'function':
+		case 'binary':
+		case 'case':
+		case 'jsonAccess':
+		case 'window':
+		case 'comparison':
+		case 'rangeOp':
+		case 'in':
+		case 'any':
+		case 'between':
+		case 'isNull':
+		case 'exists':
+		case 'relationFilter':
+		case 'jsonComparison':
+		case 'subquery':
+		case 'variable':
+			return refuseValueExpression(expr, position);
+		default: {
+			// A new expression kind must be classed here, as a value or as an
+			// expression; it cannot fall through into a bound parameter.
+			const unclassified: never = expr;
+			return refuseValueExpression(unclassified, position);
+		}
 	}
 }
 
@@ -735,9 +798,10 @@ export function resolveFilterValue(
 	ctx: CompilerContext,
 	aliasContext?: string,
 	outerAliases?: string[],
+	position?: ValuePosition,
 ): unknown {
 	// No alias context -> standard value resolution (literals, branded refs, etc.)
-	if (!aliasContext) return expressionToValue(expr, ctx);
+	if (!aliasContext) return expressionToValue(expr, ctx, position);
 
 	// Only path expressions can produce FieldRef
 	if (expr.type === 'path') {
@@ -797,8 +861,18 @@ export function resolveFilterValue(
 	}
 
 	// Non-path expressions (literals, functions, etc.) → standard value
-	return expressionToValue(expr, ctx);
+	return expressionToValue(
+		expr,
+		ctx,
+		position ?? RELATION_FILTER_VALUE_POSITION,
+	);
 }
+
+const RELATION_FILTER_VALUE_POSITION: ValuePosition = {
+	where: 'inside a relation filter',
+	reason: 'its values are bound as data',
+	instead: 'Compare with a literal, a named parameter or a column.',
+};
 
 /**
  * Map a comparison operator string to a ComparisonOperator enum value.

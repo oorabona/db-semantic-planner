@@ -7,6 +7,7 @@
 import {
 	type AggregateFunction,
 	type AggregateWindowIntent,
+	EXPRESSION_BRAND,
 	type ExpressionIntent,
 	isNqlSelectWindowFunctionAllowed,
 	isParamIntent,
@@ -828,7 +829,7 @@ function compileCaseExpression(
 				kind: 'comparison' as const,
 				field: subjectField,
 				operator: 'eq' as const,
-				value: expressionToValue(wc.condition, ctx),
+				value: expressionToOperand(wc.condition, ctx, fns),
 			};
 			return {
 				condition,
@@ -882,7 +883,7 @@ function compileExpressionToIntent(
 			validateSelectPathExpression(cmp.right, ctx);
 		}
 		const column = (cmp.left as NqlPathExpression).segments.join('.');
-		const value = expressionToValue(cmp.right, ctx);
+		const value = expressionToOperand(cmp.right, ctx, fns);
 		const intent = {
 			kind: 'comparison' as const,
 			column,
@@ -915,6 +916,36 @@ function compileExpressionToIntent(
 		expression: expr,
 	};
 	return compileSelectExpression(selectItem, ctx, fns);
+}
+
+/**
+ * Lower an NQL expression written where a value goes, in a position whose
+ * value core compiles as an expression: a comparison's right side, a CASE
+ * condition value, a mutation assignment (#1815).
+ *
+ * Arithmetic, a function call, a unary minus, a CASE and a JSON access are
+ * lowered to the ExpressionIntent a SELECT item compiles to, wrapped as an
+ * expression value; everything else goes through `expressionToValue`, which
+ * returns a literal, a parameter or a column and refuses the rest.
+ */
+export function expressionToOperand(
+	expr: NqlExpression,
+	ctx: CompilerContext,
+	fns: CompilerFns,
+): unknown {
+	const compiles =
+		(expr.type === 'binary' && !['and', 'or'].includes(expr.operator)) ||
+		(expr.type === 'unary' &&
+			expr.operator === '-' &&
+			expr.operand.type !== 'number') ||
+		expr.type === 'function' ||
+		expr.type === 'case' ||
+		expr.type === 'jsonAccess';
+	if (!compiles) return expressionToValue(expr, ctx);
+	return issueValue(
+		{ intent: compileExpressionToIntent(expr, ctx, fns) },
+		EXPRESSION_BRAND,
+	);
 }
 
 // ============================================================================
