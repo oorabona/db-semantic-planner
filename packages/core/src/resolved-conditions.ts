@@ -1145,11 +1145,7 @@ export function resolveConditionContext(
 	/** The name of a query or alias a walk opens: never a source in scope. */
 	const freeName = (base: string, ending: string): string => {
 		let alias = generated(base, ending);
-		for (
-			let suffix = 1;
-			taken(alias) || modelFor()?.getTable(alias) !== undefined;
-			suffix++
-		)
+		for (let suffix = 1; taken(alias); suffix++)
 			alias = generated(base, `${ending}_${suffix}`);
 		return alias;
 	};
