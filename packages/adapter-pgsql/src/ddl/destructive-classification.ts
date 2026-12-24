@@ -19,6 +19,7 @@ const NON_DESTRUCTIVE_KINDS: ReadonlySet<ChangeKind> = new Set([
 	'validate_constraint',
 	'create_index',
 	'add_check_constraint',
+	'add_unique_constraint',
 	'create_enum',
 	'alter_enum_add_value',
 	'alter_column_collation',
@@ -64,7 +65,8 @@ export function classifyGeneratedMutation(
 		kind === 'foreign_key_name_mismatch' ||
 		kind === 'partition_change' ||
 		kind === 'undeclared_partition' ||
-		kind === 'enum_value_removal'
+		kind === 'enum_value_removal' ||
+		kind === 'unique_constraint_mismatch'
 	)
 		throw new Error(
 			`generator planning refuses ${kind}: non-declarable changes have no execution classification`,

@@ -327,6 +327,7 @@ export {
 	// E17: Schema options with default filters
 	type SchemaOptions,
 	type SchemaTableOptions,
+	type SchemaUniqueConstraintOptions,
 	SchemaValidationError,
 	SchemaValidationError as SchemaError,
 	type SelfRefRoles,

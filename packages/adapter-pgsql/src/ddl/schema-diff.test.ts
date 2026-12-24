@@ -17,6 +17,8 @@ import { describe, expect, it } from 'vitest';
 import {
 	compareSchemata as comparePhysicalSchemata,
 	createPgPhysicalModel,
+	generateDDL,
+	generateMigrationSQL as generatePublicMigrationSQL,
 } from '../index.js';
 import {
 	SequenceNameCollisionError,
@@ -6143,4 +6145,142 @@ describe('live foreign-key facts and matches', () => {
 			}),
 		).toThrow(message);
 	});
+});
+
+describe('declared multi-column UNIQUE constraints (#1763)', () => {
+	const physicalWith = (
+		constraints: TableIR['uniqueConstraints'],
+		mode: 'logical' | 'physical' = 'logical',
+	) =>
+		createPgPhysicalModel({
+			mode,
+			schema: 'app',
+			model: makeModel([
+				makeTable({
+					name: 'employees',
+					columns: [
+						makeCol({ name: 'area' }),
+						makeCol({ name: 'code' }),
+						makeCol({ name: 'note' }),
+					],
+					...(constraints ? { uniqueConstraints: constraints } : {}),
+				}),
+			]),
+			...(mode === 'logical' ? { dbCasing: 'snake_case' as const } : {}),
+		} as Parameters<typeof createPgPhysicalModel>[0]);
+	const named = (name: string) => [{ name, columns: ['area', 'code'] }];
+
+	it.each(['logical', 'physical'] as const)(
+		'accepts a %s name of 63 bytes and refuses what PostgreSQL would change',
+		(mode) => {
+			const longest = `${'é'.repeat(31)}a`;
+			expect(
+				physicalWith(named(longest), mode).model.getTable('employees')
+					?.uniqueConstraints,
+			).toEqual(named(longest));
+			const tooLong = 'é'.repeat(32);
+			expect(() => physicalWith(named(tooLong), mode)).toThrow(
+				`UNIQUE constraint "${tooLong}" on table "employees" has a name longer than 63 bytes`,
+			);
+			expect(() => physicalWith(named('a\0b'), mode)).toThrow(
+				'UNIQUE constraint "a\\u0000b" on table "employees" has a name that PostgreSQL cannot store',
+			);
+			expect(() => physicalWith(named('a\ud800'), mode)).toThrow(
+				'UNIQUE constraint "a\\ud800" on table "employees" has a name that PostgreSQL cannot store',
+			);
+		},
+	);
+
+	it.each([
+		{
+			owner: 'CHECK employees.PairKey',
+			taken: 'pair_key',
+			table: {
+				checkConstraints: [{ name: 'PairKey', expression: 'area > 0' }],
+			},
+		},
+		{
+			owner: 'primary key employees',
+			taken: 'pk_employees',
+			table: { primaryKey: 'area' },
+		},
+		{
+			owner: 'foreign key employees.area to boss.id',
+			taken: 'fk_employees_area',
+			table: {
+				foreignKeys: [
+					{ columns: ['area'], references: { table: 'boss', columns: ['id'] } },
+				],
+			},
+		},
+	] satisfies { owner: string; taken: string; table: Partial<TableIR> }[])(
+		'refuses the name that $owner has in the database',
+		({ owner, taken, table }) => {
+			expect(() =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					schema: 'app',
+					dbCasing: 'snake_case',
+					model: makeModel([
+						makeTable({ name: 'boss', columns: [makeCol({ name: 'id' })] }),
+						makeTable({
+							name: 'employees',
+							columns: [makeCol({ name: 'area' }), makeCol({ name: 'code' })],
+							...table,
+							uniqueConstraints: named(taken),
+						}),
+					]),
+				}),
+			).toThrow(
+				`PostgreSQL physical name collision in constraint schema "app" table "employees": "${taken}" is claimed by ${owner} and UNIQUE constraint employees.${taken}. Remove the declaration of UNIQUE constraint "${taken}", or rename it in the database and in the schema`,
+			);
+		},
+	);
+
+	it.each([
+		{
+			capability: 'supportsDDLIndexInclude',
+			option: { include: ['note'] },
+			feature: 'INCLUDE',
+			clause: '("area", "code") INCLUDE ("note")',
+		},
+		{
+			capability: 'supportsDDLIndexNullsNotDistinct',
+			option: { nullsNotDistinct: true },
+			feature: 'NULLS NOT DISTINCT',
+			clause: 'NULLS NOT DISTINCT ("area", "code")',
+		},
+	])(
+		'refuses $feature for a target without it, in fresh and in migration SQL',
+		({ capability, option, feature, clause }) => {
+			const declared = physicalWith([
+				{ ...named('employees_pair')[0]!, ...option },
+			]);
+			const diff = comparePhysicalSchemata(declared, physicalWith(undefined));
+			const statement = `ALTER TABLE "app"."employees" ADD CONSTRAINT "employees_pair" UNIQUE ${clause};`;
+			const supported = {
+				...POSTGRESQL_CAPABILITIES,
+				supportsDDLIndexInclude: true,
+				supportsDDLIndexNullsNotDistinct: true,
+			};
+			expect(
+				generatePublicMigrationSQL(diff, {
+					dialectCapabilities: supported,
+				}),
+			).toEqual([statement]);
+			expect(
+				generateDDL(declared, { dialectCapabilities: supported }).at(-1),
+			).toBe(statement);
+			const missing = { ...supported, [capability]: false };
+			const refusal = `index \`employees_pair\`: ${feature} is not enabled in the supplied dialect capabilities`;
+			expect(() =>
+				generatePublicMigrationSQL(diff, {
+					dialectCapabilities: missing,
+				}),
+			).toThrow(refusal);
+			expect(() =>
+				generateDDL(declared, { dialectCapabilities: missing }),
+			).toThrow(refusal);
+		},
+	);
 });
