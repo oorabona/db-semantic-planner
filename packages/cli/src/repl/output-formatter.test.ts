@@ -31,19 +31,8 @@ describe('formatOutput', () => {
 	});
 
 	it.each([
-		[
-			'a date',
-			new Date('2026-01-02T03:04:05.678Z'),
-			'2026-01-02T03:04:05.678Z',
-		],
-		['an infinite date', Infinity, 'Infinity'],
-		['bytea', Buffer.from([0, 255]), '\\x00ff'],
-		[
-			'an array of dates',
-			[new Date('2026-01-02T00:00:00Z'), -Infinity],
-			'["2026-01-02T00:00:00.000Z","-Infinity"]',
-		],
-		['an array of bytea', [Buffer.from([0, 255])], '["\\\\x00ff"]'],
+		['an infinite number', Infinity, 'Infinity'],
+		['an array', [1, 2], '[1,2]'],
 		['an empty JSON object', {}, '{}'],
 	])('writes %s in one cell', (_name, value, text) => {
 		const rows = [{ id: 1, value }];

@@ -18,6 +18,7 @@ import { coalesceContinuations } from './batch-internals.js';
 import type { EngineEvent } from './engine/engine-types.js';
 import { ReplEngine } from './engine/repl-engine.js';
 import { formatOutput } from './output-formatter.js';
+import { printedRows } from './printed-rows.js';
 
 export interface BatchModeOptions {
 	queries: string[];
@@ -155,7 +156,11 @@ export function mapEventsToBatchResult(
 					...outputLines,
 					'',
 					`Rows: ${er.rowCount}`,
-					formatOutput(er.rows, er.columns, outputMode),
+					formatOutput(
+						outputMode === 'json' ? er.rows : printedRows(er),
+						er.columns,
+						outputMode,
+					),
 				].join('\n');
 			}
 		}

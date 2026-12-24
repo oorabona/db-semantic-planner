@@ -105,48 +105,25 @@ function formatAsCsv(
 	return [header, ...dataRows].join('\n');
 }
 
-/** Whether the value is a JSON object, not an object that stands for one value. */
-function isJsonObject(value: unknown): value is Record<string, unknown> {
-	if (typeof value !== 'object' || value === null) return false;
-	const prototype = Object.getPrototypeOf(value);
-	return prototype === Object.prototype || prototype === null;
-}
-
-/** Replace the values that JSON cannot write, or writes as their inner parts. */
-function toJsonValue(value: unknown): unknown {
-	if (typeof value === 'number' && !Number.isFinite(value)) {
-		return String(value);
-	}
-	if (typeof value !== 'object' || value === null) return value;
-	if (Array.isArray(value)) return value.map(toJsonValue);
-	if (value instanceof Date) return value.toISOString();
-	if (Buffer.isBuffer(value)) return `\\x${value.toString('hex')}`;
-	// The driver gives this method to its own values, such as an interval.
-	if ('toPostgres' in value && typeof value.toPostgres === 'function') {
-		return value.toPostgres();
-	}
-	return value;
-}
-
 /**
  * Flatten the value of a column into named cells.
  * Uses underscore convention: { a: { b: 1 } } → { "a_b": 1 }
  */
 function flattenValue(name: string, value: unknown): [string, unknown][] {
-	if (isJsonObject(value) && Object.keys(value).length > 0) {
-		return Object.entries(value).flatMap(([key, nested]) =>
+	if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+		const cells = Object.entries(value).flatMap(([key, nested]) =>
 			flattenValue(`${name}_${key}`, nested),
 		);
+		if (cells.length > 0) return cells;
 	}
 	return [[name, toCell(value)]];
 }
 
 /** A value that fills one cell. */
 function toCell(value: unknown): unknown {
-	const json = toJsonValue(value);
-	return typeof json === 'object' && json !== null
-		? JSON.stringify(json)
-		: json;
+	return typeof value === 'object' && value !== null
+		? JSON.stringify(value)
+		: value;
 }
 
 /**

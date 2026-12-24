@@ -56,4 +56,15 @@ describe('ExecutionResultDisplay', () => {
 		expect(output).toContain('100 rows (5ms)');
 		expect(output).not.toContain('truncated');
 	});
+
+	it('shows the text of PostgreSQL for a date', () => {
+		const output = display({
+			rows: [{ hired: new Date('2026-01-01T23:00:00Z') }],
+			texts: [{ hired: '2026-01-02' }],
+			columns: ['hired'],
+			rowCount: 1,
+		});
+		expect(output).toContain('2026-01-02');
+		expect(output).not.toContain('2026-01-01');
+	});
 });

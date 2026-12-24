@@ -18,6 +18,7 @@ import {
 import type { LoadedSchema } from '../utils/schema-loader.js';
 import { formatCsv, parseCsvFile } from './csv.js';
 import type { DbConnection } from './db-connection.js';
+import { exportedRows } from './printed-rows.js';
 import type { QueryMode } from './types.js';
 
 /** Shared state interface used by dot-commands and batch mode. */
@@ -634,7 +635,7 @@ async function handleDump(
 				? result.columns
 				: dumpTable.columns.map((c) => c.name);
 
-		const csv = formatCsv(result.rows, columns);
+		const csv = formatCsv(exportedRows(result), columns);
 		writeFileSync(resolvedDumpPath, `${csv}\n`, 'utf-8');
 
 		return {

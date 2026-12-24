@@ -168,6 +168,8 @@ export interface QueryResult {
 export interface ExecutionResult {
 	/** Result rows from database */
 	rows: Record<string, unknown>[];
+	/** The text that PostgreSQL sent for each value of `rows`. */
+	texts?: Record<string, string | null>[];
 	/** Column names in order */
 	columns: string[];
 	/** Row count */
