@@ -5513,6 +5513,20 @@ describe('read type of expression outputs (#1733)', () => {
 			await expect(db.sql(arrays, [2]).all()).resolves.toStrictEqual([
 				{ ids: ['3'], ratios: [0.25] },
 			]);
+			await withPool(
+				parsers((oid) =>
+					oid === 1016
+						? () => 'P1016'
+						: oid === 1231
+							? () => 'P1231'
+							: undefined,
+				),
+				async (custom) => {
+					await expect(custom.sql(arrays, [2]).all()).resolves.toStrictEqual([
+						{ ids: 'P1016', ratios: 'P1231' },
+					]);
+				},
+			);
 			const text = `SELECT count(*) AS n FROM ${READS}.orders WHERE id > $1`;
 			await expect(db.sql(text, [0]).all()).resolves.toStrictEqual([
 				{ n: '3' },

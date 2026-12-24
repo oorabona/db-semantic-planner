@@ -150,8 +150,8 @@ const TYPES = {
 	amounts: [
 		'numeric[]',
 		{ type: 'decimal', dbType: 'numeric[]' },
-		`'{1234567890.12345678901,NULL,NaN,-Infinity,-0.50}'`,
-		['1234567890.12345678901', null, 'NaN', '-Infinity', '-0.50'],
+		`'{1234567890.12345678901,NULL,NaN,Infinity,-Infinity,-0.50}'`,
+		['1234567890.12345678901', null, 'NaN', 'Infinity', '-Infinity', '-0.50'],
 	],
 	amounts_grid: [
 		'numeric[]',
