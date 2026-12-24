@@ -704,7 +704,7 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 			.withCte('deduped')
 			.as((db) => {
 				expectTypeOf(builderTypes(db.select('raw'))).toEqualTypeOf<
-					BuilderTypes<QueryBuilder<unknown>>
+					[unknown, unknown, unknown]
 				>();
 				if (skipRuntimeTypeCanaries()) {
 					// @ts-expect-error -- 'deduped' is declared after this body
@@ -731,7 +731,7 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 			.as(orm.select('posts').columns(['id']))
 			.query((db) => {
 				expectTypeOf(builderTypes(db.select('raw'))).toEqualTypeOf<
-					BuilderTypes<QueryBuilder<unknown>>
+					[unknown, unknown, unknown]
 				>();
 				return db.select('raw');
 			});
@@ -750,7 +750,7 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query((db) => {
 				expectTypeOf(builderTypes(db.select('users'))).toEqualTypeOf<
-					BuilderTypes<QueryBuilder<unknown>>
+					[unknown, unknown, unknown]
 				>();
 				return db.select('users');
 			});
@@ -760,7 +760,7 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 			.query((db) => {
 				const name: string = 'work';
 				expectTypeOf(builderTypes(db.select(name))).toEqualTypeOf<
-					BuilderTypes<QueryBuilder<unknown>>
+					[unknown, unknown, unknown]
 				>();
 				if (skipRuntimeTypeCanaries()) {
 					// @ts-expect-error -- a CTE's row type is not chosen by the caller
@@ -774,7 +774,7 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query((db) => {
 				expectTypeOf(builderTypes(db.select('users'))).toEqualTypeOf<
-					BuilderTypes<QueryBuilder<unknown>>
+					[unknown, unknown, unknown]
 				>();
 				return db.select('users');
 			});
@@ -784,7 +784,7 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query((db) => {
 				expectTypeOf(builderTypes(db.select('users'))).toEqualTypeOf<
-					BuilderTypes<QueryBuilder<unknown>>
+					[unknown, unknown, unknown]
 				>();
 				return db.select('users');
 			});
@@ -1780,6 +1780,11 @@ describe('column names of a typed query (#1729)', () => {
 				operators: { id, operator: 'json' },
 				nots: { id, not: 'boolean' },
 				intents: { id, intent: 'json' },
+				insensitives: { id, caseInsensitive: 'text' },
+				pathTables: { id, pathTable: 'text' },
+				pathRefs: { id, pathRef: 'text' },
+				jsonModes: { id, jsonMode: 'text' },
+				aliases: { id, __alias: 'text' },
 				others: { id, name: 'text' },
 			}),
 			adapter,
@@ -1809,16 +1814,33 @@ describe('column names of a typed query (#1729)', () => {
 			named.select('intents').where(op('=', expressionRef('nope'), param(1)));
 			// @ts-expect-error an expression is not a condition
 			named.select('intents').where(fn('now'));
+			// @ts-expect-error not a column of insensitives
+			named.select('insensitives').where(like('nope', 'x%', true));
+			// @ts-expect-error not a column of pathTables
+			named.select('pathTables').where(eq('nope', 1));
+			// @ts-expect-error not a column of pathRefs
+			named.select('pathRefs').where(eq('nope', 1));
+			// @ts-expect-error not a column of jsonModes
+			named.select('jsonModes').where(eq('nope', 1));
+			// @ts-expect-error an expression with an alias is not a condition
+			named.select('aliases').where(fn('now').as('at'));
+			// @ts-expect-error a column of neither table
+			named.select(cond ? 'kinds' : 'others').where(eq('nope', 1));
 			// @ts-expect-error not a column of kinds
 			kinds.where({ nope: 1 });
+			named.select('nots').where({ not: true });
+			named.select('operators').where({ operator: { name: 'set' } });
+			kinds.where(and(eq('kind', 'x'), eq('id', 1)));
+			kinds.where(op('=', expressionRef('id'), param(1)));
 		});
 		const filter = { kind: 'x' };
 		expect(kinds.where(filter).dump().sql).toBe(
 			'SELECT kinds.* FROM kinds WHERE kinds.kind = $1',
 		);
-		expect(kinds.where({ kind: { $like: 'x%' }, id: 1 }).dump().params).toEqual(
-			['x%', 1],
-		);
+		expect(kinds.where({ kind: { $like: 'x%' }, id: 1 }).dump()).toMatchObject({
+			sql: 'SELECT kinds.* FROM kinds WHERE kinds.kind LIKE $1 AND kinds.id = $2',
+			params: ['x%', 1],
+		});
 		expect(kinds.where(eq('kind', 'x')).dump().sql).toBe(
 			'SELECT kinds.* FROM kinds WHERE kinds.kind = $1',
 		);
@@ -2431,7 +2453,6 @@ describe('column names of a typed query (#1729)', () => {
 			any2(q.count());
 			// @ts-expect-error the row of count() has no id
 			withId(q.count());
-			// @ts-expect-error no column of the table is left in the row
 			inferred(q.count());
 			// @ts-expect-error another table
 			exact(d2);
@@ -2463,6 +2484,14 @@ describe('column names of a typed query (#1729)', () => {
 				.as(q.columns(['id']))
 				.query(db.select('employees'));
 		expectTypeOf<RowOf<ReturnType<typeof closed>>>().toEqualTypeOf<Employee>();
+		const alone = () => inferred(q.count());
+		expectTypeOf<RowOf<ReturnType<typeof alone>>>().toEqualTypeOf<{
+			readonly count: bigint;
+		}>();
+		const projected = (x: QueryBuilder<Employee>) => x.columns(['id']);
+		expectTypeOf<RowOf<ReturnType<typeof projected>>>().toEqualTypeOf<{
+			readonly id: number;
+		}>();
 		// The parameter does not change the name of the aggregate.
 		const grouped = () => inferred(q.groupBy(['id']).count());
 		expectTypeOf<RowOf<ReturnType<typeof grouped>>>().toEqualTypeOf<{

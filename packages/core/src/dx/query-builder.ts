@@ -1,4 +1,3 @@
-import type { RowSource } from './types.js';
 /* biome-ignore-all lint/style/noNonNullAssertion: Builder internals use non-null assertions on validated state */
 
 import type { Mutable } from '@dbsp/types/internal';
@@ -131,8 +130,6 @@ import {
 	type OrderBySpec,
 	type PaginatedResult,
 	type PaginateOptions,
-	type ProjectedRow,
-	type ProjectionEntry,
 	type QueryBuilder,
 	type RelationHints,
 	type SortDirection,
@@ -243,19 +240,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		return builder;
 	}
 
-	// Overload: names, expressions and references → one key per entry
-	columns<const T extends readonly ProjectionEntry<TResult>[]>(
-		columns: T,
-	): QueryBuilder<
-		ProjectedRow<RowSource<string, TResult>, T>,
-		TResult,
-		RowSource<string, TResult>
-	>;
-	// Implementation — cast to TResult to match the most general overload signature.
-	// The overloads above refine the type; the implementation signature is intentionally
-	// broad to satisfy every overload (TypeScript requires an assignable
-	// implementation signature).
-	// biome-ignore lint/suspicious/noExplicitAny: implementation signature accepts erased type — public overloads above guarantee the correct narrowed return type for callers
+	// biome-ignore lint/suspicious/noExplicitAny: the interface types the row
 	columns(columns: readonly unknown[]): QueryBuilder<any> {
 		const builder = this.clone();
 

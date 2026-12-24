@@ -164,7 +164,7 @@ export interface CteScope<
 	/** A name typed `string` type-checks; the compiler checks it. */
 	select<K extends string>(
 		name: string extends K ? K : never,
-	): QueryBuilder<unknown>;
+	): QueryBuilder<unknown, unknown, RowSource>;
 }
 
 /** A body or outer query given as a callback over the chain's scope. */

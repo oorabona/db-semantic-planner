@@ -365,8 +365,8 @@ export { InvalidJsonAggPayloadError } from './dx/include-payload-hydration.js';
 // Types named by inferred declarations
 // ============================================================================
 
-// A project that emits declarations must be able to name what a function it
-// exports returns, when that function has no written return type.
+// A project that emits declarations must be able to name the type of what it
+// exports without writing it: a query, a condition, a helper of its own.
 // `export-surface.test.ts` says which types that takes. Those marked
 // `@internal` where they are declared may change shape in any release.
 export type { NqlCompilerOptions } from '@dbsp/nql';
@@ -381,10 +381,15 @@ export type {
 	WhereNotExistsSubqueryIntent,
 	WhereRelationFilterIntent,
 } from '@dbsp/types';
+export type { ValueExpression } from './dx/coerce.js';
 export type {
+	BareOf,
+	BodyOf,
 	LeafBare,
 	LeafQualified,
 	LeafUses,
+	OuterOf,
+	QualifiedOf,
 	SameUses,
 	Uses,
 } from './dx/column-names.js';
@@ -400,7 +405,11 @@ export type {
 	SelectExpressionResult,
 } from './dx/orm-instance-types.js';
 export type { InferDB, InferDBInput, RefDefinition } from './dx/schema.js';
-export type { AllColumns, TableRefBase } from './dx/table-ref.js';
+export type {
+	AllColumns,
+	ColumnRefBase,
+	TableRefBase,
+} from './dx/table-ref.js';
 export type {
 	AliasedExprColumn,
 	ListHierarchyOptions,

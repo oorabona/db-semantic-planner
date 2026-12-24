@@ -75,6 +75,9 @@ const inferredTypes = [
 	'AggOrderByArg',
 	'AliasedExprColumn',
 	'AllColumns',
+	'BareOf',
+	'BodyOf',
+	'ColumnRefBase',
 	'ExpressionPredicateRef',
 	'InferDB',
 	'InferDBInput',
@@ -87,6 +90,8 @@ const inferredTypes = [
 	'NamedOr',
 	'NqlCompilerOptions',
 	'NqlRawFragment',
+	'OuterOf',
+	'QualifiedOf',
 	'RawReadOptions',
 	'RawSqlStatement',
 	'RecursivePlanReport',
@@ -97,6 +102,7 @@ const inferredTypes = [
 	'StagedTransitionOrchestrator',
 	'TableRefBase',
 	'Uses',
+	'ValueExpression',
 	'WhereAnyIntent',
 	'WhereExistsIntent',
 	'WhereExistsSubqueryIntent',
@@ -274,13 +280,13 @@ describe('a project that emits declarations (#1729)', () => {
 	let host: ts.CompilerHost;
 	let program: ts.Program;
 	let source: ts.SourceFile;
+	const messages = (diagnostics: readonly ts.Diagnostic[]) =>
+		diagnostics.map(
+			({ file, start = 0, messageText }) =>
+				`${file ? `${path.basename(file.fileName)}:${file.getLineAndCharacterOfPosition(start).line + 1}` : ''}: ${ts.flattenDiagnosticMessageText(messageText, ' ')}`,
+		);
 	const problemsOf = (checked: ts.Program) =>
-		ts
-			.getPreEmitDiagnostics(checked)
-			.map(
-				({ file, start = 0, messageText }) =>
-					`${file ? `${path.basename(file.fileName)}:${file.getLineAndCharacterOfPosition(start).line + 1}` : ''}: ${ts.flattenDiagnosticMessageText(messageText, ' ')}`,
-			);
+		messages(ts.getPreEmitDiagnostics(checked));
 
 	// The project sees the packed files of the package, and the packages these
 	// depend on only through them, as pnpm lays them out.
@@ -296,6 +302,7 @@ describe('a project that emits declarations (#1729)', () => {
 			for (const file of ['package.json', ...files])
 				cpSync(path.join(from, file), path.join(to, file), {
 					recursive: true,
+					filter: (source) => !/\.(js|cjs|map)$/.test(source),
 				});
 			for (const dependency of Object.keys(dependencies ?? {})) {
 				const source = realpathSync(
@@ -343,7 +350,7 @@ describe('a project that emits declarations (#1729)', () => {
 
 	it('writes declarations that another project can read', () => {
 		const emitted = path.join(root, 'emitted');
-		program.emit(
+		const { diagnostics } = program.emit(
 			undefined,
 			(file, text) => {
 				mkdirSync(emitted, { recursive: true });
@@ -352,19 +359,55 @@ describe('a project that emits declarations (#1729)', () => {
 			undefined,
 			true,
 		);
-		const file = path.join(
-			emitted,
-			path.basename(entry).replace(/\.ts$/, '.d.ts'),
+		expect(messages(diagnostics)).toEqual([]);
+		// The other project uses what it reads: a helper keeps its column name.
+		const user = path.join(emitted, 'user.ts');
+		writeFileSync(
+			user,
+			`import { orm, isOne } from './${path.basename(entry, '.ts')}.js';
+orm.select('employees').where(isOne('id'));
+// @ts-expect-error not a column of employees
+orm.select('employees').where(isOne('nope'));
+`,
 		);
-		expect(problemsOf(ts.createProgram([file], options, host))).toEqual([]);
+		expect(problemsOf(ts.createProgram([user], options, host))).toEqual([]);
 	}, 60_000);
 
 	it('calls every function of the package, and every method of the ORM and of a query', () => {
 		const checker = program.getTypeChecker();
-		const names = new Set<string>();
+		const declarationOf = (
+			symbol: ts.Symbol | undefined,
+		): ts.Declaration | undefined => {
+			const target =
+				symbol && symbol.flags & ts.SymbolFlags.Alias
+					? checker.getAliasedSymbol(symbol)
+					: symbol;
+			const declaration = target?.declarations?.[0];
+			// `const { eq } = core`: the function is the member it names.
+			return declaration && ts.isBindingElement(declaration)
+				? declarationOf(
+						checker
+							.getTypeAtLocation(declaration.parent)
+							.getProperty(declaration.name.getText()),
+					)
+				: declaration;
+		};
+		const used = new Set<ts.Declaration | undefined>();
 		const visit = (node: ts.Node): void => {
-			if (ts.isIdentifier(node) && !ts.isBindingElement(node.parent))
-				names.add(node.text);
+			const callee = ts.isCallExpression(node)
+				? node.expression
+				: ts.isTaggedTemplateExpression(node)
+					? node.tag
+					: undefined;
+			const named =
+				callee && ts.isPropertyAccessExpression(callee) ? callee.name : callee;
+			if (named) used.add(declarationOf(checker.getSymbolAtLocation(named)));
+			// A member that is not a method is only read.
+			if (
+				ts.isPropertyAccessExpression(node) &&
+				checker.getTypeAtLocation(node).getCallSignatures().length === 0
+			)
+				used.add(declarationOf(checker.getSymbolAtLocation(node.name)));
 			ts.forEachChild(node, visit);
 		};
 		visit(source);
@@ -389,14 +432,20 @@ describe('a project that emits declarations (#1729)', () => {
 		const methods = exported
 			.filter(({ name }) => name === 'OrmInstance' || name === 'QueryBuilder')
 			.flatMap(({ target }) =>
-				checker.getDeclaredTypeOfSymbol(target).getProperties(),
+				checker
+					.getDeclaredTypeOfSymbol(target)
+					.getProperties()
+					.map((member) => ({ name: member.name, target: member })),
 			);
 		expect(functions.length).toBeGreaterThan(90);
 		expect(methods.length).toBeGreaterThan(60);
 		expect(
 			[...functions, ...methods]
-				.map(({ name }) => name)
-				.filter((name) => !name.startsWith('__@') && !names.has(name)),
+				.filter(
+					({ name, target }) =>
+						!name.startsWith('__@') && !used.has(declarationOf(target)),
+				)
+				.map(({ name }) => name),
 		).toEqual([]);
 	});
 });

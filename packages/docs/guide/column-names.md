@@ -134,21 +134,21 @@ An editor proposes the column names in the clauses that take the name itself, su
 
 ## Passing a query to a function
 
-A parameter typed `QueryBuilder<T>` takes a query whose row has the columns of its table: filtered, joined, ordered or grouped. It refuses a query whose row has no column of the table, such as `count()` alone; take `AnyQueryBuilder<T>` for any query.
+A parameter typed `QueryBuilder<T>` takes a query whose rows are `T`, whatever it reads. The compiler checks the names in the call that passes the query. The names that the function itself uses are checked when the SQL is built.
 
-Prefer `AnyQueryBuilder<T>` in an application that passes many different queries to such functions. With `QueryBuilder<T>`, the compiler compares every method for each different query passed, about 9 MB each: a type check with the default heap of 4 GB ran out of memory between 300 and 400 of them. With `AnyQueryBuilder<T>`, 500 take less than 200 MB.
+`AnyQueryBuilder` is for a variable that holds queries with different rows: what `columns()` returns on it is not typed.
 
 ```typescript
 // doctest: typecheck
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
-import { type AnyQueryBuilder, createOrm, schema } from '@dbsp/core';
+import { createOrm, type QueryBuilder, schema } from '@dbsp/core';
 
 const db = schema({
   orders: { id: { type: 'integer', primaryKey: true }, total: 'integer' },
 });
 const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
 
-const firstPage = <T>(query: AnyQueryBuilder<T>) => query.limit(20);
+const firstPage = <T>(query: QueryBuilder<T>) => query.limit(20);
 firstPage(orm.select('orders')).dump();
 firstPage(orm.select('orders').groupBy(['total']).count()).dump();
 ```
@@ -163,7 +163,7 @@ Write the alias of an aggregate as a literal: `count({ as: 'n' })`. With options
 
 These calls compiled when a query accepted any string. Most messages name the cause in their last line. Where the message does not, it is quoted.
 
-Run the type check again after the last correction: with `declaration: true` or `composite: true`, the compiler reports the errors of the declarations only when no other error is left.
+Run the type check again after the last correction: with `declaration: true` or `composite: true`, `tsc --noEmit` reports the errors of the declarations only when no other error is left.
 
 | Call that stops compiling | Write instead |
 |---|---|
@@ -180,8 +180,6 @@ Run the type check again after the last correction: with `declaration: true` or 
 | `(cond ? q : q.join(…)).count()`, and `.columns()` or `.join()` there. Same message | `let r = q; if (cond) r = q.join(…);` then `r.count()` |
 | the same choice between queries on two tables: `(cond ? orm.select('orders') : orm.select('customers')).join(…)`. Message for `.join()`: `Argument of type 'string' is not assignable to parameter of type 'BatchValuesRef'` | `const r: AnyQueryBuilder = cond ? … : …;` then `r.join(…)`: the names used on `r` are checked when the SQL is built |
 | a projection stored in the variable of the query: `let q = orm.select('orders'); q = q.columns(['id'])` | a new variable, or `let q: AnyQueryBuilder = orm.select('orders')` |
-| a query whose row has no column of the table, such as `count()` alone, passed to a function that takes `QueryBuilder<T>`. Message: `Argument of type 'QueryBuilder<{ readonly n: bigint; }, …>' is not assignable to parameter of type 'QueryBuilder<…>'`, ending with `Type 'WhereFilter<{ readonly n: bigint; }>' is not assignable to type …` | the parameter is `AnyQueryBuilder<T>` |
-| nothing is refused, but the type check runs out of memory (`JavaScript heap out of memory`), with many different queries passed to functions that take `QueryBuilder<T>` | the parameters are `AnyQueryBuilder<T>` |
 | a parameter typed `ReturnType<typeof orm.select>` | `AnyQueryBuilder` |
 | a parameter typed `ReturnType<typeof subquery>` | `SubqueryBuilder` |
 | a parameter typed `ReturnType<typeof outerRef>` | `SubqueryRefIntent` |

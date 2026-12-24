@@ -119,6 +119,23 @@ type QueryCondition<TNames extends string, TRanges, TBody, TOuter> =
 	| CheckedIntent<TNames, TRanges, TBody, TOuter>
 	| GivenPredicate<TNames, TRanges, TBody, TOuter>;
 
+/** `true` for `any` alone. */
+type IsAny<T> = 0 extends 1 & T ? true : false;
+
+/** Column names; any string where the source is `any`, never another type. */
+type Names<T extends string> = unknown extends T ? string : T;
+
+/**
+ * What a query reads. A `QueryBuilder<T>` written without it reads the row `T`;
+ * nothing is known of an `AnyQueryBuilder`.
+ */
+type Known<TSource extends RowSource, TInput, TResult> =
+	IsAny<TSource> extends true
+		? IsAny<TInput> extends true
+			? TSource
+			: RowSource<string, TResult>
+		: TSource;
+
 /** The row with an aggregate: alone when nothing else is selected. */
 type Aggregates<A, V = unknown> = [Extract<A, Perhaps>] extends [never]
 	? { readonly [K in Extract<A, string>]: V }
@@ -407,9 +424,13 @@ type ObjectFilter<TRow> = string extends keyof TRow
 	? WhereFilter<TRow>
 	: [
 				Extract<
-					keyof TRow,
+					KeysOfEach<TRow>,
 					KeysOfEach<
-						WhereIntent | PredicateRef | ExpressionRef | ExpressionSpec
+						| WhereIntent
+						| PredicateRef
+						| ExpressionRef
+						| ExpressionSpec
+						| AliasedExprColumn<string>
 					>
 				>,
 			] extends [never]
@@ -487,8 +508,8 @@ type OrderName<
 
 /** The names to sort by that the type can list. */
 type PlainOrder<TSource extends RowSource> =
-	| TSource['names']
-	| (string extends TSource['outputs'] ? never : TSource['outputs']);
+	| Names<TSource['names']>
+	| (string extends Names<TSource['outputs']> ? never : TSource['outputs']);
 
 type CheckedEntry<TSource extends RowSource> = string extends TSource['names']
 	? ProjectionEntry<TSource['row']>
@@ -530,7 +551,9 @@ type CheckedEntry<TSource extends RowSource> = string extends TSource['names']
 export interface QueryBuilder<
 	TResult = unknown,
 	TInput = TResult,
-	TSource extends RowSource = RowSource<string, TResult>,
+	// `any`: a function that takes a `QueryBuilder<T>` compares the rows only.
+	// biome-ignore lint/suspicious/noExplicitAny: a comparison of the source repeats every method for each query
+	TSource extends RowSource = any,
 > extends BodyReads<TSource['outer']> {
 	/**
 	 * Include a related entity in the query results.
@@ -595,13 +618,15 @@ export interface QueryBuilder<
 	 * // → SELECT id, sku, COALESCE(title_fr, title_en) AS title FROM products
 	 * ```
 	 */
-	columns<const T extends readonly CheckedEntry<TSource>[]>(
+	columns<
+		const T extends readonly CheckedEntry<Known<TSource, TInput, TResult>>[],
+	>(
 		columns: T,
 	): QueryBuilder<
-		ColumnsRow<TResult, TSource, T>,
+		ColumnsRow<TResult, Known<TSource, TInput, TResult>, T>,
 		TInput,
 		Listed<
-			TSource,
+			Known<TSource, TInput, TResult>,
 			OutputOf<T[number]>,
 			T extends readonly []
 				? 'none'
@@ -609,7 +634,7 @@ export interface QueryBuilder<
 					? 'star'
 					: true extends UnknownAlias<T[number]>
 						? 'star'
-						: [keyof TSource['row']] extends [T[number]]
+						: [keyof Known<TSource, TInput, TResult>['row']] extends [T[number]]
 							? 'every'
 							: 'some'
 		>
@@ -675,7 +700,9 @@ export interface QueryBuilder<
 	 * ```
 	 */
 	coalesce<
-		const TFields extends readonly CoalesceField<TSource>[],
+		const TFields extends readonly CoalesceField<
+			Known<TSource, TInput, TResult>
+		>[],
 		Alias extends string,
 	>(
 		fields: TFields,
@@ -683,11 +710,11 @@ export interface QueryBuilder<
 	): QueryBuilder<
 		CoalesceRow<
 			TResult,
-			TSource,
-			CoalescedColumn<TSource['row'], TFields, Alias>
+			Known<TSource, TInput, TResult>,
+			CoalescedColumn<Known<TSource, TInput, TResult>['row'], TFields, Alias>
 		>,
 		TInput,
-		Projected<TSource, Alias>
+		Projected<Known<TSource, TInput, TResult>, Alias>
 	>;
 
 	/**
@@ -1031,7 +1058,7 @@ export interface QueryBuilder<
 		options?: { nulls?: import('./types.js').NullsPosition },
 	): QueryBuilder<TResult, TInput, TSource>;
 	orderBy(
-		fields: OrderNames<TSource['names'] | TSource['outputs']>,
+		fields: OrderNames<Names<TSource['names'] | TSource['outputs']>>,
 	): QueryBuilder<TResult, TInput, TSource>;
 	orderBy(
 		specs: readonly (Omit<OrderBySpec, 'column'> & {

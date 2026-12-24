@@ -58,7 +58,7 @@ export type RelationType = 'belongsTo' | 'hasMany' | 'hasOne';
  * Base interface for ColumnRef metadata (using Symbols).
  * @internal
  */
-interface ColumnRefBase<
+export interface ColumnRefBase<
 	TTable extends string,
 	TColumn extends string,
 	TType,

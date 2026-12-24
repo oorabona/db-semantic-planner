@@ -104,6 +104,10 @@ export const declaredTables = db.tables;
 export const { employees, departments } = orm.tables;
 export const allTables = orm.tables;
 
+// Column references.
+export const employeeId = employees.id.as('employee_id');
+export const title = employees.department.title;
+
 // Conditions.
 export const conditions = {
 	and: () => and(eq('active', true), eq('employees.name', 'Ada')),
@@ -269,7 +273,7 @@ export const queries = {
 	forShare: (o: Orm) => from(o).forShare().noWait(),
 	forNoKeyUpdate: (o: Orm) => from(o).forNoKeyUpdate(),
 	forKeyShare: (o: Orm) => from(o).forKeyShare(),
-	lock: (o: Orm) => from(o).lock({ strength: 'update' } as never),
+	lock: (o: Orm) => from(o).lock('forUpdate'),
 	orderBy: (o: Orm) => from(o).orderBy('name'),
 	limit: (o: Orm) => from(o).limit(1),
 	offset: (o: Orm) => from(o).offset(1),
@@ -337,13 +341,15 @@ export const statements = {
 	inTransaction: (o: Orm) => o.inTransaction,
 	withSchema: (o: Orm) => o.withSchema('tenant'),
 	withoutDefaultFilters: (o: Orm) => o.withoutDefaultFilters(),
-	listAncestors: (o: Orm) => o.listAncestors,
-	listDescendants: (o: Orm) => o.listDescendants,
+	listAncestors: (o: Orm) =>
+		o.listAncestors('employees', 1, { parentId: 'departmentId' }),
+	listDescendants: (o: Orm) =>
+		o.listDescendants('employees', 1, { parentId: 'departmentId' }),
 	transaction: (o: Orm) => o.transaction(async (tx) => tx.select('employees')),
 	withPinnedConnection: (o: Orm) =>
 		o.withPinnedConnection(async (pinned) => pinned),
 	nql: (o: Orm) => o.nql`employees`,
-	sql: (o: Orm) => o.sql,
+	sql: (o: Orm) => o.sql('SELECT $1 AS one', [1]),
 	withCte: (o: Orm) =>
 		o
 			.withCte('active')
@@ -352,8 +358,12 @@ export const statements = {
 	cte: (o: Orm) => o.withCte('active'),
 	cteBody: (o: Orm) =>
 		o.withCte('active').as((cte) => cte.select('employees').columns(['id'])),
-	recursive: (o: Orm) => o.recursive,
-	batchValues: (o: Orm) => o.batchValues,
+	recursive: (o: Orm) =>
+		o.recursive('tree', {
+			base: o.select('employees').columns(['id']),
+			step: o.select('employees').columns(['id']),
+		}),
+	batchValues: (o: Orm) => o.batchValues([[1]], ['id'], ['integer']),
 	selectExpression: (o: Orm) => o.selectExpression(literal(1).as('one')),
 	ddl: (o: Orm) => o.ddl,
 };
@@ -404,3 +414,6 @@ export const others = {
 	singularize: () => core.singularize('a'),
 	validateAssertionBlocks: () => core.validateAssertionBlocks([], 1, []),
 };
+
+// The functions themselves, under another name.
+export const renamed = { ...core };

@@ -524,7 +524,13 @@ export interface OrmInstance<
 	 * const rows = await orm.from(requested).orderBy('requested.ord').all();
 	 * ```
 	 */
-	from(batchRef: BatchValuesRef): QueryBuilder<Record<string, unknown>>;
+	from(
+		batchRef: BatchValuesRef,
+	): QueryBuilder<
+		Record<string, unknown>,
+		Record<string, unknown>,
+		RowSource<string, Record<string, unknown>>
+	>;
 
 	/**
 	 * Start a type-safe INSERT operation from a TableRef.
