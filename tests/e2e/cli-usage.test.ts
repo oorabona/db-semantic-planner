@@ -410,6 +410,7 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 		await writeFile(join(directory, 'by option.sql'), insert(91));
 		await writeFile(join(directory, 'by  command.sql'), insert(2));
 		await writeFile(join(directory, 'by command.sql'), insert(92));
+		await writeFile(join(directory, 'on two lines.sql'), insert(4));
 		await writeFile(join(directory, 'some  rows.csv'), 'id\n3\n');
 		await writeFile(join(directory, 'some rows.csv'), 'id\n93\n');
 		await writeFile(join(directory, 'all rows.csv'), 'untouched');
@@ -417,7 +418,9 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 			join(directory, 'input.dbsp'),
 			[
 				'.import   by  command.sql  ',
-				'.load  employees   some  rows.csv',
+				'.import on two \\',
+				'lines.sql',
+				'.load  employees \t some  rows.csv',
 				'.dump employees all  rows.csv',
 			].join('\n'),
 		);
@@ -438,10 +441,17 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 		const { rows } = await pool.query(
 			`SELECT id FROM ${quoteIdent(schema)}.employees ORDER BY id`,
 		);
-		expect(rows).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
-		expect(await readFile(join(directory, 'all  rows.csv'), 'utf8')).toBe(
-			'id\n1\n2\n3\n',
-		);
+		expect(rows).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
+		expect(result.stdout).toContain('Imported: by  command.sql');
+		expect(result.stdout).toContain('rows from employees to all  rows.csv');
+		const [header, ...exported] = (
+			await readFile(join(directory, 'all  rows.csv'), 'utf8')
+		)
+			.trimEnd()
+			.split('\n');
+		expect(header).toBe('id');
+		// The export has no declared order.
+		expect(exported.sort()).toEqual(['1', '2', '3', '4']);
 		expect(await readFile(join(directory, 'all rows.csv'), 'utf8')).toBe(
 			'untouched',
 		);

@@ -258,7 +258,9 @@ export class ReplEngine {
 
 		// --- Dot commands ---
 		if (merged.startsWith('.')) {
-			await this.processDotCommand(merged);
+			// A command continued on the next line reads as one line: a file path
+			// must not hold the line break.
+			await this.processDotCommand(merged.replace(/\s*\n/g, ' '));
 			return;
 		}
 
