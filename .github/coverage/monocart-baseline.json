@@ -11,32 +11,32 @@
 	},
 	"nql": {
 		"lines": {
-			"covered": 9355,
-			"total": 10296
+			"covered": 9384,
+			"total": 10325
 		},
 		"branches": {
-			"covered": 2677,
-			"total": 3194
+			"covered": 2688,
+			"total": 3204
 		}
 	},
 	"core": {
 		"lines": {
-			"covered": 39561,
-			"total": 43781
+			"covered": 39709,
+			"total": 43931
 		},
 		"branches": {
-			"covered": 11354,
-			"total": 13001
+			"covered": 11400,
+			"total": 13047
 		}
 	},
 	"adapter-pgsql": {
 		"lines": {
-			"covered": 90850,
-			"total": 100002
+			"covered": 91249,
+			"total": 100410
 		},
 		"branches": {
-			"covered": 24649,
-			"total": 28851
+			"covered": 24756,
+			"total": 28966
 		}
 	}
 }
