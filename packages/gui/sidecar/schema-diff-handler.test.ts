@@ -282,7 +282,7 @@ describe('handleSchemaDiff', () => {
 		]);
 	});
 
-	it('leaves SQL unqualified for a public connection schema', async () => {
+	it('targets the public schema of the connection', async () => {
 		givenLoadedSchema();
 		vi.mocked(getConnectionInfo).mockReturnValue({
 			database: 'app',
