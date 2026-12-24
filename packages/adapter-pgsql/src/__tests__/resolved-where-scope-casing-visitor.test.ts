@@ -10,6 +10,7 @@ import {
 	existsSubquery,
 	exprRef,
 	fn,
+	gt,
 	inSubquery,
 	literal,
 	none,
@@ -547,6 +548,31 @@ describe('the right side beside a relation path', () => {
 						.dump(),
 			])
 				expect(query).toThrow(noOuter);
+	});
+
+	it('refuses the name of an aggregate, which the EXISTS of the path cannot hold', () => {
+		const groups = () =>
+			orm
+				.select('employees')
+				.columns(['department_id'])
+				.groupBy(['department_id'])
+				.count({ as: 'total' });
+		for (const right of [
+			exprRef('total'),
+			caseWhen(gt('total', 1), literal(1)).else(literal(2)),
+		])
+			expect(() => groups().having(eq('department.id', right)).dump()).toThrow(
+				"HAVING alias 'total' names an aggregate; it cannot be compared with the relation path 'department.id'.",
+			);
+		expect(
+			groups()
+				.having(
+					and(eq('department.id', 1), gt('department_id', exprRef('total'))),
+				)
+				.dump().sql,
+		).toBe(
+			'SELECT employees.department_id, count(*) AS total FROM employees GROUP BY employees.department_id HAVING EXISTS (SELECT 1 FROM departments AS departments_exists_0 WHERE employees.department_id = departments_exists_0.id AND departments_exists_0.id = $1) AND employees.department_id > count(*)',
+		);
 	});
 
 	it('refuses a name on the right that would open a relation', () => {
