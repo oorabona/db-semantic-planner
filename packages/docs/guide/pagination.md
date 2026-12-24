@@ -117,14 +117,14 @@ while (true) {
 
 ### What the total counts
 
-`pagination.total` is the number of rows the same read returns without its page. The count statement is the page's read, after the `beforeQuery` hooks and the default filters, wrapped as `SELECT count(*) FROM (<the read>)`, so a `distinct()`, a `groupBy()`, an aggregate column, a join and an inner include count the rows they return.
+`pagination.total` is the number of rows the builder's read returns without its page. The count is a second read of the same builder, without the page's `limit` and `offset`: it runs the `beforeQuery` hooks again, then the default filters, and is wrapped as `SELECT count(*) FROM (<the read>)`, so a `distinct()`, a `groupBy()`, an aggregate column, a join and an inner include count the rows they return.
 
-- The page replaces the query's own `limit()` and `offset()`, and the total ignores them.
+- The page replaces the query's own `limit()` and `offset()`, and the total ignores them. A `beforeQuery` hook sees the count's intent without them; a filter it adds only to reads that have a `limit` reaches the page and not the total, and a `limit` or `offset` it sets on the count applies to the count.
 - The count takes no row lock; the page keeps PostgreSQL's locking, which also locks the rows its `OFFSET` steps over. With `skipLocked()`, the page skips the rows other transactions lock, and the total still counts them.
 - The count leaves out the ordering keys that are columns. An ordering key that is an expression stays, since it can make the read one group, and the count then sorts too. Under `distinctOn()` the whole ordering stays, since it decides which row each key keeps.
 - The count keeps the selected columns, so a volatile function there, such as `nextval()`, can run for every counted row: a `nextval()` column advances its sequence for the page rows and again for the counted rows. Pass `withCount: false` for such a read.
 - The page and the total are two statements. Under `read committed`, a write that commits between them can make the total disagree with the page; run both in one snapshot with `orm.transaction((tx) => read(tx).paginate(...), { isolationLevel: 'repeatable read' })`.
-- An `afterQuery` hook receives the count read's rows, `[{ _count }]`, and may replace them; the `_count` it returns is the total.
+- An `afterQuery` hook receives the count read's rows, `[{ _count }]`, and may replace them with one row; the `_count` of that row is the total, and any other result is refused.
 - A total above `Number.MAX_SAFE_INTEGER` throws a `RangeError`.
 - The count runs only on an adapter that declares it counts reads; on another adapter, `paginate()` refuses before the page read and `withCount: false` still works.
 

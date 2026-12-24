@@ -50,7 +50,7 @@ export function cursorPageIntent(
 	intent: QueryIntent,
 	page: { readonly lookahead: number },
 ): QueryIntent {
-	if (intent.existsWrap || !intent.orderBy?.length)
+	if (intent.existsWrap || intent.countWrap || !intent.orderBy?.length)
 		throw new InvalidOperationError(
 			'cursorPaginate',
 			'Cursor pagination requires an orderBy clause on a row query',
@@ -270,10 +270,11 @@ function privateCursorPage<TResult>(
  * ordering keys that are columns; a key that is an expression stays, since it
  * may be an aggregate, which makes the query one group. Under `distinctOn` the
  * whole ordering stays: it decides which row each key keeps and must start
- * with the `DISTINCT ON` keys.
+ * with the `DISTINCT ON` keys. An `existsWrap` a hook set is dropped: the
+ * count read returns its `_count`.
  */
 export function countIntent(intent: QueryIntent): QueryIntent {
-	const { lock: _lock, orderBy, ...rest } = intent;
+	const { lock: _lock, existsWrap: _exists, orderBy, ...rest } = intent;
 	const kept = intent.distinctOn?.length
 		? orderBy
 		: orderBy?.filter((key) => key.expression !== undefined);

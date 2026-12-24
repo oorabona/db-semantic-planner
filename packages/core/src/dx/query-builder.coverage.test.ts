@@ -225,6 +225,27 @@ describe('fluent compile cache', () => {
 		});
 	});
 
+	it('compiles the paginate() count outside the cache and caches the page', async () => {
+		const { adapter, cacheCompile, template, bind } = createSpyAdapter(
+			[{ _count: 2n }],
+			true,
+		);
+		enableCountReads(adapter);
+		const orm = createOrm({ adapter, schema: testSchema });
+		for (const id of [1, 2, 3])
+			expect(
+				(await point(orm, id).paginate({ page: 1, perPage: 5 })).pagination
+					.total,
+			).toBe(2);
+		expect(
+			cacheCompile.mock.calls.map(([report]) => report.intent.countWrap),
+		).toEqual([undefined, true, undefined, true, true]);
+		expect(
+			template.mock.calls.map(([report]) => report.intent.countWrap),
+		).toEqual([undefined]);
+		expect(bind).toHaveBeenCalledTimes(1);
+	});
+
 	it('reports the effective first shape and its independent visit state', async () => {
 		const { adapter, bind } = createSpyAdapter([], true);
 		const orm = createOrm({ adapter, schema: testSchema });

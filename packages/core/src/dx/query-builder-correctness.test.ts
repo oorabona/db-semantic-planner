@@ -565,6 +565,44 @@ describe('paginate() counts through a countWrap read', () => {
 		expect(intent.offset).toBe(1);
 	});
 
+	it('drops an existsWrap a beforeQuery hook sets on the count', async () => {
+		const adapter = counting([{ id: 1 }], [{ _count: 3n }]);
+		const hooks = createHookManager().beforeQuery((ctx) => ({
+			...ctx,
+			intent: { ...ctx.intent, existsWrap: true },
+		}));
+		spies(adapter).execute = vi
+			.fn()
+			.mockResolvedValueOnce([{ exists: true }])
+			.mockResolvedValueOnce([{ _count: 3n }]);
+		const orm = createOrm({ adapter, schema: simpleSchema, hooks });
+		const page = await orm.select('users').paginate({ page: 1, perPage: 1 });
+		expect(page.pagination.total).toBe(3);
+		expect(countPlan(adapter).existsWrap).toBeUndefined();
+		expect(countPlan(adapter).countWrap).toBe(true);
+	});
+
+	it('takes the total from the count when an afterQuery hook empties the page', async () => {
+		const adapter = counting([{ id: 1 }, { id: 2 }], [{ _count: 3n }]);
+		const hooks = createHookManager().afterQuery((ctx, rows) =>
+			ctx.intent.countWrap ? rows : ([] as unknown as typeof rows),
+		);
+		const orm = createOrm({ adapter, schema: simpleSchema, hooks });
+		expect(await orm.select('users').paginate({ page: 1, perPage: 2 })).toEqual(
+			{
+				data: [],
+				pagination: {
+					page: 1,
+					perPage: 2,
+					total: 3,
+					totalPages: 2,
+					hasNextPage: true,
+					hasPrevPage: false,
+				},
+			},
+		);
+	});
+
 	it('runs the hooks once per statement, with the count after the page', async () => {
 		const adapter = counting([{ id: 1 }], [{ _count: 2n }]);
 		const seen: unknown[] = [];
@@ -585,6 +623,7 @@ describe('paginate() counts through a countWrap read', () => {
 		]);
 		expect(observed).toEqual([[{ id: 1 }], [{ _count: 2n }]]);
 		seen.length = 0;
+		observed.length = 0;
 		const single = createOrm({
 			adapter: counting([{ id: 1 }], []),
 			schema: simpleSchema,
@@ -594,6 +633,7 @@ describe('paginate() counts through a countWrap read', () => {
 			.select('users')
 			.paginate({ page: 1, perPage: 1, withCount: false });
 		expect(seen).toEqual([['all', 1, 0]]);
+		expect(observed).toEqual([[{ id: 1 }]]);
 	});
 
 	it('takes the total from the count an afterQuery hook returns for a grouped read', async () => {
@@ -725,6 +765,8 @@ describe('paginate() counts through a countWrap read', () => {
 		['no row', []],
 		['a fraction', [{ _count: 1.5 }]],
 		['a negative count', [{ _count: -1n }]],
+		['a row without _count', [{ id: 1 }]],
+		['a decimal string', [{ _count: '2.5' }]],
 	])('refuses a count read that returns %s', async (_label, rows) => {
 		const orm = createOrm({
 			adapter: counting([], rows),
@@ -810,6 +852,23 @@ describe('FIND-019: cursorPaginate buildCursor with field-based orderBy', () => 
 		expect(page.nextCursor).toBe(
 			Buffer.from('{"id":1}', 'utf-8').toString('base64'),
 		);
+	});
+	it('refuses a page a beforeQuery hook marks as a count read', async () => {
+		const adapter = createCursorAdapter([]);
+		const hooks = createHookManager().beforeQuery((ctx) => ({
+			...ctx,
+			intent: { ...ctx.intent, countWrap: true } as QueryIntent,
+		}));
+		const error = await createOrm({ adapter, schema: simpleSchema, hooks })
+			.select('users')
+			.orderBy('id')
+			.cursorPaginate({ limit: 5 })
+			.catch((e) => e);
+		expect(error).toBeInstanceOf(InvalidOperationError);
+		expect(error.message).toBe(
+			'Invalid cursorPaginate: Cursor pagination requires an orderBy clause on a row query',
+		);
+		expect(adapter.compile).not.toHaveBeenCalled();
 	});
 	it('refuses a page whose orderBy a beforeQuery hook removes', async () => {
 		const adapter = createCursorAdapter([]);

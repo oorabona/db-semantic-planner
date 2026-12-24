@@ -108,7 +108,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			expect(adapter.capabilities.supportsStreaming).toBe(false);
 		});
 
-		it('declares count reads, so paginate() can count without a pool', () => {
+		it('declares count compilation on a compile-only adapter', () => {
 			expect(
 				supportsCountReads(
 					createPgCompileOnlyAdapter({ model: coverageModel }),
