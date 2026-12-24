@@ -234,7 +234,7 @@ Strategies:
 | Value | SQL form | Best for |
 |-------|----------|----------|
 | `'join'` | `LEFT JOIN` | to-one relations (belongsTo, hasOne) |
-| `'lateral'` | `CROSS JOIN LATERAL` | to-many with LIMIT |
+| `'lateral'` | `LEFT JOIN LATERAL … ON true` | to-one relations, and flat output with a per-parent limit; a nested to-many include repeats the root row (#1987) |
 | `'json_agg'` | JSON subquery aggregation | to-many, no row explosion (PostgreSQL default) |
 | `'cte'` | `WITH RECURSIVE` | recursive / hierarchical trees |
 | `'auto'` | planner decides | default — resolved before compilation |
@@ -252,7 +252,7 @@ Auto-resolution (planner, `planner.ts`):
 
 ```
 recursive → 'cte' (requires supportsRecursiveCTE; explicit join refused; default ignored)
-non-recursive → explicit include.join → relation hint → applicable default → shape selection
+non-recursive → explicit include.join → relation hint → applicable default → shape selection (a resolved 'cte' is refused)
 flat shape (determineFlatIncludeStrategy) → direct/nested per-parent limit ? 'lateral' : 'join'
 nested shape (selectNestedOutputStrategy) → supportsJsonAgg ? 'json_agg' : 'join'
 ```

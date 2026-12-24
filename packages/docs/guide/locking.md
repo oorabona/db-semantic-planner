@@ -179,8 +179,8 @@ Two transactions can deadlock if they each hold a lock the other wants. Rules to
 `LockIntent` carries only `strength` and `waitPolicy`; there is no `OF table` parameter in the builder. The
 adapter decides the scope from the query's FROM:
 
-- **With an include rendered as a join** — `include(rel, { join: 'left' })` or `'inner'`, or the `lateral` and
-  `cte` include strategies — on a table root, the lock names the root table alone (`FOR UPDATE OF jobs`): neither
+- **With an include rendered as a join** — `include(rel, { join: 'left' })` or `'inner'`, or the `lateral`
+  include strategy — on a table root, the lock names the root table alone (`FOR UPDATE OF jobs`): neither
   the included rows nor any other joined table, manual joins included, are locked. The name is unqualified, also
   under `withSchema()`. When the root is a batch, the lock is refused, whatever else is joined. A default include
   read through a `json_agg` subquery adds no join and follows the rules below.

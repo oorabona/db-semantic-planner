@@ -5212,19 +5212,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			...bindingNamesInOrder,
 			...localCteNames,
 		]);
-		const plannedLeaf = bundle.cteQuery?.ctes.some(
-			({ kind }) => kind === 'rawCte',
-		)
-			? getRelationalReadPolicy(bundle.cteQuery.query)?.planIn?.(
-					sourceClassifier(recursiveSourceNames, undefined),
-				)
-			: undefined;
-		const generatedCteNames = new Set(
-			plannedLeaf?.execution?.includes.flatMap((include) =>
-				include.cteRange === undefined ? [] : [include.cteRange.alias],
-			) ?? [],
-		);
-		for (const name of generatedCteNames) recursiveSourceNames.add(name);
 		const bindingNames =
 			bindingNamesInOrder.length > 0 ? new Set(bindingNamesInOrder) : undefined;
 		const bindingProjections = new Map<string, ProjectionEnvelope>(
@@ -5300,7 +5287,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const query = forwardReads.get(name);
 			if (query === undefined) return;
 			if (
-				(rawCteNames.has(query.from) || generatedCteNames.has(query.from)) &&
+				rawCteNames.has(query.from) &&
 				!resolvedLocalProjections?.has(query.from)
 			)
 				return;
@@ -5461,8 +5448,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingRequiresUnnamed ||= compiled.requiresUnnamedExecution === true;
 			assertRelationalOutput(compiled.hydrationPlan, 'Relational bodies');
 			const bindingProjection: ProjectionEnvelope =
-				((rawCteNames.has(queryIntent.from) ||
-					generatedCteNames.has(queryIntent.from)) &&
+				(rawCteNames.has(queryIntent.from) &&
 					!resolvedLocalProjections?.has(queryIntent.from)) ||
 				bindingProjections.get(queryIntent.from)?.sourceTypeUnresolved
 					? { ...compiled, sourceTypeUnresolved: true }
