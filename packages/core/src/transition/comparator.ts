@@ -1187,12 +1187,16 @@ function makeFocusedModel(table: TableIR, column: ColumnIR): ModelIR {
 }
 
 function makeFocusedTableModel(table: TableIR): ModelIR {
-	const { checkConstraints: _checkConstraints, ...tableWithoutChecks } = table;
+	const {
+		checkConstraints: _checkConstraints,
+		uniqueConstraints: _uniqueConstraints,
+		...tableWithoutConstraints
+	} = table;
 	const tables = new Map<string, TableIR>([
 		[
 			table.name,
 			{
-				...tableWithoutChecks,
+				...tableWithoutConstraints,
 				columns: [],
 				indexes: [],
 				foreignKeys: [],

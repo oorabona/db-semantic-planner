@@ -429,7 +429,13 @@ export function createPgPhysicalModel(
 	const fkAutoIndex = input.fkAutoIndex ?? true;
 	const entries: PhysicalNameEntry[] = [];
 	const claims = new ClaimCollector();
-	const explicitlyNamedFks = new Map<string, Set<string>>();
+	/** The constraint names declared as the database's, by table: the renderers quote any of them. */
+	const catalogueConstraintNames = new Map<string, Set<string>>();
+	const keepCatalogueName = (table: string, constraint: string) => {
+		const names = catalogueConstraintNames.get(table) ?? new Set<string>();
+		names.add(constraint);
+		catalogueConstraintNames.set(table, names);
+	};
 	const tableNames = new Map<string, string>();
 	for (const table of input.model.tables.values())
 		tableNames.set(table.name, name(table.name));
@@ -585,10 +591,7 @@ export function createPgPhysicalModel(
 					: undefined;
 			if (explicit !== undefined) {
 				quoteCatalogIdentifier(explicit.name);
-				const scope =
-					explicitlyNamedFks.get(physicalTable) ?? new Set<string>();
-				scope.add(explicit.name);
-				explicitlyNamedFks.set(physicalTable, scope);
+				keepCatalogueName(physicalTable, explicit.name);
 			}
 			const columnsForFk = foreignKey.columns.map(
 				(column) => columnNames.get(column) ?? name(column),
@@ -675,9 +678,17 @@ export function createPgPhysicalModel(
 			);
 			return Object.freeze({ ...cloneRecord(check), name: physicalCheck });
 		});
-		// The name is the database's as written, and PostgreSQL refuses it when it is taken.
+		// The name is the database's as written.
 		const uniqueConstraints = table.uniqueConstraints?.map((constraint) => {
 			assertPgUniqueConstraintName(table.name, constraint.name);
+			keepCatalogueName(physicalTable, constraint.name);
+			claims.add(
+				'constraint',
+				tableSchema,
+				physicalTable,
+				constraint.name,
+				`UNIQUE constraint ${table.name}.${constraint.name}`,
+			);
 			entries.push(
 				entry(
 					'constraint',
@@ -892,7 +903,7 @@ export function createPgPhysicalModel(
 			if (
 				claim.namespace === 'constraint' &&
 				claim.table !== undefined &&
-				explicitlyNamedFks.get(claim.table)?.has(claim.physicalName)
+				catalogueConstraintNames.get(claim.table)?.has(claim.physicalName)
 			)
 				continue;
 			validateIdentifier(claim.physicalName, 'alias');

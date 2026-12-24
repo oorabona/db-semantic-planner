@@ -552,6 +552,34 @@ describe('logical identity adoption rule', () => {
 		expect(compare.kind).not.toBe('transitions');
 	});
 
+	it('recognizes a table identity whatever UNIQUE constraints the live table has', () => {
+		const pair = { name: 'users_pair', columns: ['age', 'code'] };
+		const identity = {
+			logicalIdentity: {
+				id: 'logical.table.users',
+				carrier: {
+					kind: 'postgresql-side-table' as const,
+					authenticated: false as const,
+				},
+			},
+		};
+		const kinds = [
+			{ declared: {}, live: {} },
+			{ declared: {}, live: { uniqueConstraints: [pair] } },
+			{
+				declared: { uniqueConstraints: [pair] },
+				live: { uniqueConstraints: [{ ...pair, deferrable: false }] },
+			},
+		].map(
+			({ declared, live }) =>
+				createComparator(registryWithRows([])).compare(
+					model(usersTable({ ...identity, ...declared })),
+					model(usersTable(live)),
+				).kind,
+		);
+		expect(kinds).toEqual(['transitions', 'transitions', 'transitions']);
+	});
+
 	it('does not emit a column-only adoption when the table also has an unadopted identity', () => {
 		const registry = registryWithRows([]);
 		const compare = createComparator(registry).compare(

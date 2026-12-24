@@ -6110,6 +6110,52 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 
 	it.each([
 		{
+			owner: 'CHECK employees.PairKey',
+			taken: 'pair_key',
+			table: {
+				checkConstraints: [{ name: 'PairKey', expression: 'area > 0' }],
+			},
+		},
+		{
+			owner: 'primary key employees',
+			taken: 'pk_employees',
+			table: { primaryKey: 'area' },
+		},
+		{
+			owner: 'foreign key employees.area to boss.id',
+			taken: 'fk_employees_area',
+			table: {
+				foreignKeys: [
+					{ columns: ['area'], references: { table: 'boss', columns: ['id'] } },
+				],
+			},
+		},
+	] satisfies { owner: string; taken: string; table: Partial<TableIR> }[])(
+		'refuses the name that $owner has in the database',
+		({ owner, taken, table }) => {
+			expect(() =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					schema: 'app',
+					dbCasing: 'snake_case',
+					model: makeModel([
+						makeTable({ name: 'boss', columns: [makeCol({ name: 'id' })] }),
+						makeTable({
+							name: 'employees',
+							columns: [makeCol({ name: 'area' }), makeCol({ name: 'code' })],
+							...table,
+							uniqueConstraints: named(taken),
+						}),
+					]),
+				}),
+			).toThrow(
+				`PostgreSQL physical name collision in constraint schema "app" table "employees": "${taken}" is claimed by ${owner} and UNIQUE constraint employees.${taken}`,
+			);
+		},
+	);
+
+	it.each([
+		{
 			capability: 'supportsDDLIndexInclude',
 			option: { include: ['note'] },
 			feature: 'INCLUDE',

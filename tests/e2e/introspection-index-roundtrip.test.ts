@@ -930,9 +930,7 @@ describe('#1763 declared multi-column UNIQUE constraints against a database (rea
 		]);
 		const down = `ALTER TABLE ${TABLE} DROP CONSTRAINT IF EXISTS "employees_pair";`;
 		expect(generateDownSQL(diff, { includeDestructive: true })).toEqual([down]);
-		expect(generateDownSQL(diff, { includeDestructive: false })).not.toContain(
-			down,
-		);
+		expect(generateDownSQL(diff, { includeDestructive: false })).toEqual([]);
 		const pool = await getTestPool();
 		for (const statement of up) await pool.query(statement);
 		expect(await changesOf(declare([PAIR]))).toEqual([]);
@@ -1040,6 +1038,13 @@ describe('#1763 declared multi-column UNIQUE constraints against a database (rea
 			live: '(area, code) INCLUDE (note)',
 			text: '("area", "code") INCLUDE ("note")',
 			declared: {},
+		},
+		{
+			attribute: 'one include member for another',
+			live: '(area, code) INCLUDE (note)',
+			text: '("area", "code") INCLUDE ("note")',
+			declared: { include: ['memo'] },
+			clause: 'UNIQUE ("area", "code") INCLUDE ("memo")',
 		},
 		{
 			attribute: 'include order',

@@ -2020,7 +2020,10 @@ void dbSchema.tables.parents.child;
 						await comparePgDatabaseSchema(
 							await createPgsqlAdapterForSchema(source),
 							physicalFor(source),
-							{ ignoreUnmanagedExtensions: true },
+							{
+								ignoreUnmanagedExtensions: true,
+								requireExpressionCanonicalization: true,
+							},
 						)
 					).changes,
 				).toEqual([]);
@@ -2299,6 +2302,43 @@ void dbSchema.tables.parents.child;
 			]);
 		}, 120_000);
 
+		it('adds a missing constraint that is the only change with apply', async () => {
+			const fixture = await managed();
+			const source = employees(constraint());
+			const applied = await run(fixture, 'apply', source, '--format', 'json');
+			expect(JSON.parse(applied.stdout)).toMatchObject({
+				outcome: 'completed',
+			});
+			expect(await definitions(fixture.schema)).toEqual([
+				'employees_pair | UNIQUE (area, code)',
+			]);
+			expect(await isManaged(fixture, 'constraint', 'employees_pair')).toBe(
+				true,
+			);
+			const again = await run(fixture, 'apply', source, '--format', 'json');
+			expect(JSON.parse(again.stdout)).toMatchObject({
+				outcome: 'not-executable',
+				plan: { proveKind: 'no-drift' },
+			});
+		}, 120_000);
+
+		it('refuses with apply a name that a managed CHECK has in the database', async () => {
+			const snakeCase = "\nexport const dbCasing = 'snake_case';";
+			const check =
+				"checkConstraints: [{ name: 'PairKey', expression: 'area > 0' }]";
+			const fixture = await managed(`${employees(check)}${snakeCase}`);
+			const refused = await run(
+				fixture,
+				'apply',
+				`${employees(`${check}, uniqueConstraints: [{ name: 'pair_key', columns: ['area', 'code'] }]`)}${snakeCase}`,
+			);
+			expect(refused.status).not.toBe(0);
+			expect(refused.output).toContain(
+				'"pair_key" is claimed by CHECK employees.PairKey and UNIQUE constraint employees.pair_key',
+			);
+			expect(await definitions(fixture.schema)).toEqual([]);
+		}, 120_000);
+
 		it('leaves the constraint absent and unmanaged when duplicate rows refuse it, then adds it once repaired', async () => {
 			const fixture = await managed();
 			const source = employees(
@@ -2387,17 +2427,36 @@ void dbSchema.tables.parents.child;
 
 		describe('dbsp plan', () => {
 			type PlanDocument = {
-				steps: { operation: { operationKind: string } }[];
+				steps: { operation: { operationKind: string; payload: unknown } }[];
 				declarations: {
-					declarations: { address: { kind: string; name: string } }[];
+					declarations: {
+						address: { kind: string; name: string; parent?: { name: string } };
+						fragment: unknown;
+					}[];
 				};
 			};
-			const contentsOf = (plan: PlanDocument | undefined) => ({
-				operations: plan?.steps.map((step) => step.operation.operationKind),
-				constraints: plan?.declarations.declarations
-					.filter(({ address }) => address.kind === 'constraint')
-					.map(({ address }) => address.name),
-			});
+			/** What a plan does and the UNIQUE constraints it declares, whatever schema it is for. */
+			const contentsOf = (plan: PlanDocument | undefined, schemaName: string) =>
+				JSON.parse(
+					JSON.stringify({
+						operations: plan?.steps.map(
+							({ operation: { operationKind, payload } }) => ({
+								operationKind,
+								payload,
+							}),
+						),
+						constraints: plan?.declarations.declarations
+							.filter(({ address }) => address.kind === 'constraint')
+							.map(({ address, fragment }) => ({
+								name: address.name,
+								table: address.parent?.name,
+								fragment,
+							})),
+					}).replaceAll(schemaName, 'S'),
+				) as {
+					operations: unknown[];
+					constraints: { name: string; table: string; fragment: unknown }[];
+				};
 			/** The declared constraints that a blocked answer names. */
 			const NAMED = [
 				{
@@ -2469,7 +2528,7 @@ void dbSchema.tables.parents.child;
 						decision: document.assessment.decision,
 						reasons: document.assessment.reasons,
 						sql: document.sql?.replaceAll(fixture.schema, 'S'),
-						...contentsOf(document.plan),
+						...contentsOf(document.plan, fixture.schema),
 					};
 				};
 				/** The stored plan of a run, as the answer of the command gives it. */
@@ -2481,6 +2540,7 @@ void dbSchema.tables.parents.child;
 								[runId],
 							)
 						).rows[0]?.plan,
+						fixture.schema,
 					);
 				const storedRuns = async () =>
 					Number(
@@ -2511,9 +2571,41 @@ void dbSchema.tables.parents.child;
 					title: 'different',
 					live: ['CONSTRAINT employees_pair UNIQUE (code, area)'],
 				},
-			])(
+				{
+					title: 'there under another name',
+					live: ['CONSTRAINT employees_other UNIQUE (area, code)'],
+				},
+				{
+					title: 'different by its INCLUDE members',
+					live: ['CONSTRAINT employees_pair UNIQUE (area, code) INCLUDE (id)'],
+				},
+				{
+					title: 'different by its INCLUDE order',
+					live: [
+						'more integer, CONSTRAINT employees_pair UNIQUE (area, code) INCLUDE (id, more)',
+					],
+					declared: { include: ['more', 'id'] },
+				},
+				{
+					title: 'different by NULLS NOT DISTINCT',
+					live: [
+						'CONSTRAINT employees_pair UNIQUE NULLS NOT DISTINCT (area, code)',
+					],
+				},
+				{
+					title: 'different by DEFERRABLE',
+					live: ['CONSTRAINT employees_pair UNIQUE (area, code) DEFERRABLE'],
+				},
+				{
+					title: 'different by INITIALLY DEFERRED',
+					live: [
+						'CONSTRAINT employees_pair UNIQUE (area, code) DEFERRABLE INITIALLY DEFERRED',
+					],
+					declared: { deferrable: true },
+				},
+			] as { title: string; live: string[]; declared?: object }[])(
 				'stores no plan and names the constraint when the only difference is that it is $title',
-				async ({ live }) => {
+				async ({ live, declared }) => {
 					const { fixture, plan, storedRuns } = await planFixture(...live);
 					await fixture.pool.query(
 						`ALTER TYPE "${fixture.schema}".mood ADD VALUE 'calm'`,
@@ -2522,7 +2614,7 @@ void dbSchema.tables.parents.child;
 						compareKind: 'no-drift',
 						persisted: false,
 					});
-					const answer = await plan([pair]);
+					const answer = await plan([{ ...pair, ...declared }]);
 					expect(answer).toMatchObject({
 						status: 1,
 						persisted: false,
@@ -2548,14 +2640,21 @@ void dbSchema.tables.parents.child;
 				const live = await planFixture(PAIR);
 				const undeclared = await live.plan();
 				expect(comparable(undeclared)).toEqual(comparable(reference));
-				expect(undeclared.constraints).not.toContain('employees_pair');
+				expect(undeclared.constraints).toEqual(reference.constraints);
 				expect(await live.stored(undeclared.runId)).toEqual({
 					operations: reference.operations,
 					constraints: undeclared.constraints,
 				});
 				const satisfied = await live.plan([pair]);
 				expect(comparable(satisfied)).toEqual(comparable(reference));
-				expect(satisfied.constraints).toContain('employees_pair');
+				expect(satisfied.constraints).toEqual([
+					{
+						name: 'employees_pair',
+						table: 'employees',
+						fragment: { kind: 'unique', ...pair },
+					},
+					...reference.constraints,
+				]);
 				expect(await live.stored(satisfied.runId)).toEqual({
 					operations: reference.operations,
 					constraints: satisfied.constraints,
@@ -2577,7 +2676,7 @@ void dbSchema.tables.parents.child;
 					decision: 'applicable',
 				});
 				expect(answer.operations).toHaveLength(1);
-				expect(answer.constraints).toEqual(
+				expect(answer.constraints.map(({ name }) => name)).toEqual(
 					expect.arrayContaining(['employees_pair', 'fk_employees_area_code']),
 				);
 				// The foreign key is compared too: under another name it blocks the plan.
