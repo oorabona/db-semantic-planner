@@ -66,7 +66,10 @@ import { mapColumnType, mapOnDeleteAction } from './type-mapping.js';
 // ============================================================================
 
 export interface GenerateDDLOptions {
-	/** Include DROP TABLE IF EXISTS statements before CREATE TABLE */
+	/**
+	 * Drop the model's tables before CREATE TABLE, in one DROP TABLE IF EXISTS.
+	 * Their partitions go with them, declared or not.
+	 */
 	readonly includeDropStatements?: boolean;
 	/**
 	 * Database schema name (e.g., 'public', 'tenant_123').
@@ -411,12 +414,12 @@ function qualifyTable(
 // DROP TABLE
 // ============================================================================
 
-export function generateDropTable(
-	tableName: string,
+/** One statement, so PostgreSQL accepts the foreign keys between the tables. */
+export function generateDropTables(
+	tableNames: readonly string[],
 	schemaName: string | undefined,
 ): string {
-	const qualifiedTable = qualifyTable(tableName, schemaName);
-	return `DROP TABLE IF EXISTS ${qualifiedTable} CASCADE;`;
+	return `DROP TABLE IF EXISTS ${tableNames.map((name) => qualifyTable(name, schemaName)).join(', ')};`;
 }
 
 // ============================================================================

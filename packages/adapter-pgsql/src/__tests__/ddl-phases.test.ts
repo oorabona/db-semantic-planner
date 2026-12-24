@@ -172,7 +172,7 @@ describe('generateDropStatementsPhase', () => {
 		expect(generateDropStatementsPhase(ctx)).toEqual([]);
 	});
 
-	it('generates DROP TABLE for each table in reverse order', () => {
+	it('drops every table in one statement, in reverse order', () => {
 		const users = makeTable('users');
 		const posts = makeTable('posts');
 		const ctx = makeCtx({
@@ -180,10 +180,13 @@ describe('generateDropStatementsPhase', () => {
 			includeDropStatements: true,
 		});
 		const stmts = generateDropStatementsPhase(ctx);
-		// Should have DROP posts, DROP users (reverse), plus empty separator
-		expect(stmts.length).toBeGreaterThanOrEqual(2);
-		expect(stmts[0]).toContain('"posts"');
-		expect(stmts[1]).toContain('"users"');
+		expect(stmts).toEqual(['DROP TABLE IF EXISTS "posts", "users";', '']);
+	});
+
+	it('drops nothing for a model without tables', () => {
+		expect(
+			generateDropStatementsPhase(makeCtx({ includeDropStatements: true })),
+		).toEqual([]);
 	});
 });
 

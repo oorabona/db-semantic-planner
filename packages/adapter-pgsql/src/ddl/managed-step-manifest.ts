@@ -892,10 +892,16 @@ export function assertDeclarableChangeKind(
 	| 'alter_column_auto_increment'
 	| 'foreign_key_not_enforced'
 	| 'foreign_key_name_mismatch'
+	| 'partition_change'
+	| 'undeclared_partition'
+	| 'enum_value_removal'
 > {
 	switch (kind) {
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'partition_change':
+		case 'undeclared_partition':
+		case 'enum_value_removal':
 			throw new Error(
 				`generator planning refuses ${kind}: it is diagnostic-only and non-declarable`,
 			);
@@ -1119,6 +1125,9 @@ export function addressForChange(input: {
 		case 'drop_policy':
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'partition_change':
+		case 'undeclared_partition':
+		case 'enum_value_removal':
 			throw new Error(
 				`generator planning refuses ${change.kind}: it is diagnostic-only and non-declarable`,
 			);

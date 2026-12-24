@@ -1130,7 +1130,7 @@ void dbSchema.tables.parents.child;
 		}
 		const down = generateDownSQL(diff);
 		expect(down).toContain(
-			`ALTER TABLE "${migrationTarget}"."child" DROP CONSTRAINT IF EXISTS "billing 'link""x" CASCADE;`,
+			`ALTER TABLE "${migrationTarget}"."child" DROP CONSTRAINT IF EXISTS "billing 'link""x";`,
 		);
 		for (const statement of down) await pool.query(statement);
 		expect(
@@ -1527,9 +1527,15 @@ void dbSchema.tables.parents.child;
 		expect((await constraints()).rows).toEqual(before);
 	});
 
-	it.each(['table', 'column', 'partition'] as const)(
-		'refuses a named logical %s drop before rendering a possible cascading FK removal',
-		async (kind) => {
+	it.each([
+		['table', false],
+		['column', false],
+		['table', true],
+		['column', true],
+		['no', true],
+	] as const)(
+		'plans a named foreign key with %s removal (partition change: %s)',
+		async (kind, partitionChange) => {
 			const target = await emptySchema();
 			const external = await emptySchema();
 			const pool = await getTestPool();
@@ -1538,7 +1544,7 @@ void dbSchema.tables.parents.child;
 				CREATE TABLE "${target}".child (
 					id integer PRIMARY KEY, stable_id integer NOT NULL,
 					CONSTRAINT stable_fk FOREIGN KEY (stable_id) REFERENCES "${target}".stable
-				)${kind === 'partition' ? ' PARTITION BY RANGE (id)' : ''};
+				)${partitionChange ? ' PARTITION BY RANGE (id)' : ''};
 				CREATE TABLE "${target}".retired (id integer PRIMARY KEY, code integer UNIQUE NOT NULL);
 				CREATE TABLE "${external}".audit (
 					id integer PRIMARY KEY, retired_code integer REFERENCES "${target}".retired(code)
@@ -1562,7 +1568,7 @@ void dbSchema.tables.parents.child;
 					: {
 							retired: {
 								id: 'integer',
-								...(kind === 'partition'
+								...(kind === 'no'
 									? { code: { type: 'integer', unique: true } as const }
 									: {}),
 							},
@@ -1574,14 +1580,20 @@ void dbSchema.tables.parents.child;
 				schema: target,
 				fkAutoIndex: false,
 			});
+			const compare = () =>
+				compareSchemata(desired, observed, {
+					ignoreUnmanagedExtensions: true,
+				});
+			if (kind === 'no') {
+				expect(compare().changes.map((change) => change.kind)).toEqual([
+					'partition_change',
+				]);
+				return;
+			}
 			const render = vi.fn(generateMigrationSQL);
-			expect(() =>
-				render(
-					compareSchemata(desired, observed, {
-						ignoreUnmanagedExtensions: true,
-					}),
-				),
-			).toThrow(/Named foreign key plan cannot remove/);
+			expect(() => render(compare())).toThrow(
+				/Named foreign key plan cannot remove/,
+			);
 			expect(render).not.toHaveBeenCalled();
 		},
 	);

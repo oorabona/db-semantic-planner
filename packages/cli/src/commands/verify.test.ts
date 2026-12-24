@@ -252,6 +252,24 @@ describe('verify command live diff integration', () => {
 		expect(process.exitCode).toBe(0);
 	});
 
+	it.each([
+		['partition_change', 'partition_mismatch', 'warning'],
+		['enum_value_removal', 'enum_value_mismatch', 'warning'],
+		['undeclared_partition', 'undeclared_partition', 'info'],
+	] as const)('reports %s and exits 0', async (kind, type, severity) => {
+		mockComparePgsqlDatabaseSchema.mockResolvedValue(
+			makeDiff([{ kind, table: 'posts', details: 'left as it is' }]),
+		);
+
+		await runVerify(['--json']);
+
+		expect(JSON.parse(readStdout(logSpy))).toMatchObject({
+			valid: true,
+			issues: [{ type, severity, table: 'posts', message: 'left as it is' }],
+		});
+		expect(process.exitCode).toBe(0);
+	});
+
 	it('prints live canonicalization warnings without changing JSON stdout', async () => {
 		mockComparePgsqlDatabaseSchema.mockImplementation(
 			async (

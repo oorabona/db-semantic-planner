@@ -532,6 +532,51 @@ describe('handleSchemaDiff', () => {
 		]);
 	});
 
+	it.each([
+		{ kind: 'partition_change', destructive: true },
+		{ kind: 'enum_value_removal', destructive: true },
+		{ kind: 'undeclared_partition', destructive: false },
+	] as const)(
+		'lists $kind with its details and renders the rest',
+		async ({ kind, destructive }) => {
+			const actual = await vi.importActual<
+				typeof import('@dbsp/adapter-pgsql')
+			>('@dbsp/adapter-pgsql');
+			vi.mocked(generateMigrationSQL).mockImplementation(
+				actual.generateMigrationSQL,
+			);
+			vi.mocked(generateDownSQL).mockImplementation(actual.generateDownSQL);
+			givenLoadedSchema();
+			const diagnostic = {
+				kind,
+				table: 'events',
+				destructive,
+				details: 'why PostgreSQL cannot do it',
+			};
+			const nullable = {
+				kind: 'alter_column_nullable',
+				table: 'users',
+				column: 'email',
+				destructive: false,
+				details: 'email becomes nullable',
+				meta: { nullable: true, oldNullable: false },
+			} as const;
+
+			const result = await handleSchemaDiff(
+				{ connectionId: 'test-conn', schemaPath: '/project' },
+				comparisonReturning({ ...emptyDiff, changes: [diagnostic, nullable] }),
+			);
+
+			expect(result.changes).toEqual([diagnostic, nullable]);
+			expect(result.upSQL).toEqual([
+				'ALTER TABLE "public"."users" ALTER COLUMN "email" DROP NOT NULL;',
+			]);
+			expect(result.downSQL).toEqual([
+				'ALTER TABLE "public"."users" ALTER COLUMN "email" SET NOT NULL;',
+			]);
+		},
+	);
+
 	it('does not generate SQL for an empty diff', async () => {
 		givenLoadedSchema();
 

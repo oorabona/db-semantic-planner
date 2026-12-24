@@ -52,6 +52,7 @@ import {
 } from '../ddl/migration-sql.js';
 import {
 	isLocalReference,
+	needsDataMigration,
 	PgNamedForeignKeyPlanRefusal,
 	type SchemaDiffMatches,
 } from '../ddl/schema-diff.js';
@@ -3100,7 +3101,8 @@ export async function convergePgPhysical(
 			// A blocking foreign-key state prints its own repair, before the other refused kinds.
 			const isDiagnostic = (change: SchemaChange) =>
 				change.kind === 'foreign_key_not_enforced' ||
-				change.kind === 'foreign_key_name_mismatch';
+				change.kind === 'foreign_key_name_mismatch' ||
+				needsDataMigration(change);
 			const sortKey = (change: SchemaChange) =>
 				`${change.table}\u0000${String(change.meta?.liveName)}`;
 			const diagnostics = rejected
@@ -3575,7 +3577,7 @@ export async function convergePgPhysical(
 					includeDestructive: change.kind === 'drop_index',
 					schemaName: schema,
 					fkAutoIndex: physical.fkAutoIndex,
-					separateIndexReplacementSteps: true,
+					managedStep: true,
 				},
 			);
 			const step = createPgGeneratedManagedStep({

@@ -33,6 +33,7 @@ export {
 	comparePgDatabaseSchema,
 	compareSchemata,
 	createPgGeneratedManagedStep,
+	DataMigrationRequiredError,
 	type DiffSummary,
 	decodeGeneratedPostcondition,
 	decodeGeneratedPostconditionPayload,

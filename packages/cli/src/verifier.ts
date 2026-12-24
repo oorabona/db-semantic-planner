@@ -32,6 +32,8 @@ export type DriftType =
 	// Tables
 	| 'missing_table_in_db'
 	| 'missing_table_in_schema'
+	| 'partition_mismatch'
+	| 'undeclared_partition'
 	| 'readdress_table'
 	// Columns
 	| 'missing_column_in_db'
@@ -117,6 +119,8 @@ const CHANGE_TO_DRIFT: Record<
 	create_table: { type: 'missing_table_in_db', severity: 'error' },
 	drop_table: { type: 'missing_table_in_schema', severity: 'warning' },
 	readdress_table: { type: 'readdress_table', severity: 'error' },
+	partition_change: { type: 'partition_mismatch', severity: 'warning' },
+	undeclared_partition: { type: 'undeclared_partition', severity: 'info' },
 	add_column: { type: 'missing_column_in_db', severity: 'error' },
 	drop_column: { type: 'missing_column_in_schema', severity: 'info' },
 	alter_column_type: { type: 'type_mismatch', severity: 'error' },
@@ -136,6 +140,7 @@ const CHANGE_TO_DRIFT: Record<
 	// ENUM types
 	create_enum: { type: 'missing_enum_in_db', severity: 'error' },
 	alter_enum_add_value: { type: 'enum_value_mismatch', severity: 'warning' },
+	enum_value_removal: { type: 'enum_value_mismatch', severity: 'warning' },
 	drop_enum: { type: 'missing_enum_in_schema', severity: 'warning' },
 	// Column enhancements
 	alter_column_collation: { type: 'collation_mismatch', severity: 'warning' },

@@ -8,6 +8,7 @@ import {
 	createPgAdapter,
 	createPgGeneratedManagedStep,
 	createPgPhysicalModel,
+	DataMigrationRequiredError,
 	derivePgCapabilitiesForVersion,
 	generateDDL as generatePhysicalDDL,
 	generateDownSQL as generatePhysicalDownSQL,
@@ -23,8 +24,9 @@ import {
 	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl, schema } from '@dbsp/core';
-import type { EnumIR, SequenceIR, TableIR } from '@dbsp/types';
+import type { ColumnIR, EnumIR, SequenceIR, TableIR } from '@dbsp/types';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { guardedDrop } from '../../packages/adapter-pgsql/src/__tests__/helpers/guarded-drop.js';
 import {
 	closeTestDb,
 	createSchema,
@@ -102,29 +104,24 @@ describe('#484 generated DROP guards', () => {
 		const pool = await getTestPool();
 		await pool.query(`CREATE TYPE ${namespace}.shade AS ENUM ('red')`);
 		const sql = generatePhysicalMigrationSQL(await compare());
-		expect([
-			[`DROP TYPE ${namespace}."shade" CASCADE;`],
-			[`DROP TYPE IF EXISTS ${namespace}."shade" CASCADE;`],
-		]).toContainEqual(sql);
+		expect(sql).toEqual([`DROP TYPE ${namespace}."shade";`]);
 		await pool.query(sql[0]!);
 		const { rows } = await pool.query('SELECT to_regtype($1) AS type', [
 			`${target}.shade`,
 		]);
 		expect(rows).toEqual([{ type: null }]);
 		await expect(pool.query(sql[0]!)).rejects.toMatchObject({ code: '42704' });
-		expect(sql).toEqual([`DROP TYPE ${namespace}."shade" CASCADE;`]);
 	});
 
-	it('keeps label diagnostic SQL guarded in a mixed enum diff', async () => {
+	it('renders nothing of a diff that removes enum values', async () => {
 		await executeDdl([
 			`CREATE TYPE ${namespace}.shade AS ENUM ('red', 'green', 'blue')`,
 			`CREATE TYPE ${namespace}.retired AS ENUM ('old')`,
 		]);
-		expect(generatePhysicalMigrationSQL(await compare([], enumModel))).toEqual([
-			`DROP TYPE IF EXISTS ${namespace}."shade" CASCADE;`,
-			`DROP TYPE IF EXISTS ${namespace}."shade" CASCADE;`,
-			`DROP TYPE ${namespace}."retired" CASCADE;`,
-		]);
+		const diff = await compare([], enumModel);
+		expect(() => generatePhysicalMigrationSQL(diff)).toThrow(
+			DataMigrationRequiredError,
+		);
 	});
 
 	it('reports stale forward identity removal', async () => {
@@ -183,23 +180,23 @@ describe('#484 generated DROP guards', () => {
 		);
 		const down = generatePhysicalDownSQL(diff, { includeDestructive: true });
 		expect(down).toEqual([
-			`DROP TYPE IF EXISTS ${namespace}."shade" CASCADE;`,
-			'DROP EXTENSION IF EXISTS "dbsp_484_unapplied_ext" CASCADE;',
-			`DROP SEQUENCE IF EXISTS ${namespace}."unapplied_seq" CASCADE;`,
+			`DROP TYPE IF EXISTS ${namespace}."shade";`,
+			'DROP EXTENSION IF EXISTS "dbsp_484_unapplied_ext";',
+			`DROP SEQUENCE IF EXISTS ${namespace}."unapplied_seq";`,
 		]);
 		await checkGuardedDrop(
 			down[0]!,
-			`DROP TYPE ${namespace}."shade" CASCADE;`,
+			`DROP TYPE ${namespace}."shade";`,
 			'42704',
 		);
 		await checkGuardedDrop(
 			down[1]!,
-			'DROP EXTENSION "dbsp_484_unapplied_ext" CASCADE;',
+			'DROP EXTENSION "dbsp_484_unapplied_ext";',
 			'42704',
 		);
 		await checkGuardedDrop(
 			down[2]!,
-			`DROP SEQUENCE ${namespace}."unapplied_seq" CASCADE;`,
+			`DROP SEQUENCE ${namespace}."unapplied_seq";`,
 			'42P01',
 		);
 	});
@@ -211,12 +208,11 @@ describe('#484 generated DROP guards', () => {
 		]);
 	}
 
-	it('tolerates a partition removed by the preceding parent drop', async () => {
+	it('drops a parent with its partitions, and tolerates a second run', async () => {
 		await createPartitions();
 		const sql = generatePhysicalMigrationSQL(await compare());
 		expect(sql).toEqual([
-			`DROP TABLE IF EXISTS ${namespace}."parted" CASCADE;`,
-			`DROP TABLE IF EXISTS ${namespace}."parted_first" CASCADE;`,
+			guardedDrop(`'${namespace}."parted"', '${namespace}."parted_first"'`),
 		]);
 		const pool = await getTestPool();
 		await pool.query(sql[0]!);
@@ -225,11 +221,7 @@ describe('#484 generated DROP guards', () => {
 			[`${target}.parted`, `${target}.parted_first`],
 		);
 		expect(rows).toEqual([{ parent: null, child: null }]);
-		await checkGuardedDrop(
-			sql[1]!,
-			`DROP TABLE ${namespace}."parted_first" CASCADE;`,
-			'42P01',
-		);
+		await pool.query(sql[0]!);
 	});
 
 	it('tolerates an attached index removed by the preceding parent index drop', async () => {
@@ -293,7 +285,7 @@ describe('#484 generated DROP guards', () => {
 		);
 	});
 
-	it('tolerates a policy removed by a column cascade on a retained table', async () => {
+	it('drops a policy before the column it reads', async () => {
 		await executeDdl([
 			`CREATE TABLE ${namespace}.policy_parent (id integer NOT NULL, old_policy_column integer)`,
 			`CREATE POLICY dependent_policy ON ${namespace}.policy_parent USING (old_policy_column > 0)`,
@@ -302,19 +294,15 @@ describe('#484 generated DROP guards', () => {
 			await compare([table('policy_parent', { policies: [] })]),
 		);
 		expect(sql).toEqual([
-			`ALTER TABLE ${namespace}."policy_parent" DROP COLUMN "old_policy_column" CASCADE;`,
 			`DROP POLICY IF EXISTS "dependent_policy" ON ${namespace}."policy_parent";`,
+			`ALTER TABLE ${namespace}."policy_parent" DROP COLUMN "old_policy_column";`,
 		]);
-		const bare = `DROP POLICY "dependent_policy" ON ${namespace}."policy_parent";`;
-		await executeDdl([sql[0]!]);
-		const pool = await getTestPool();
-		const { rows } = await pool.query(
-			`SELECT polname FROM pg_catalog.pg_policy
-			 WHERE polrelid = $1::regclass AND polname = 'dependent_policy'`,
-			[`${target}.policy_parent`],
+		await executeDdl(sql);
+		await checkGuardedDrop(
+			sql[0]!,
+			`DROP POLICY "dependent_policy" ON ${namespace}."policy_parent";`,
+			'42704',
 		);
-		expect(rows).toEqual([]);
-		await checkGuardedDrop(sql[1]!, bare, '42704');
 	});
 });
 
@@ -842,6 +830,1526 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 					definition: expect.stringContaining('INCLUDE ("displayName")'),
 				},
 			],
+		});
+	});
+});
+
+describe('generated migration SQL keeps what the plan does not remove', () => {
+	const target = `ddl_keep_${suffix}`;
+	const other = `ddl_keep_other_${suffix}`;
+	const integer = (name: string) =>
+		({ name, type: 'integer', nullable: true }) as const;
+	const text = (name: string, fields: Partial<ColumnIR> = {}): ColumnIR => ({
+		name,
+		type: 'string',
+		nullable: true,
+		...fields,
+	});
+	const table = (
+		name: string,
+		columns: readonly ColumnIR[],
+		fields: Partial<TableIR> = {},
+	): TableIR => ({ name, columns, foreignKeys: [], indexes: [], ...fields });
+	const byId = { partition: { strategy: 'RANGE', columns: ['id'] } } as const;
+
+	beforeEach(async () => {
+		await createSchema(target);
+		await createSchema(other);
+	});
+	afterEach(async () => {
+		await dropSchema(other);
+		await dropSchema(target);
+	});
+
+	/** `$S` is the compared schema, `$X` another schema. */
+	const at = (sql: string) =>
+		sql.replaceAll('$S', target).replaceAll('$X', other);
+
+	async function compare(
+		tables: readonly TableIR[],
+		fields: {
+			enums?: Map<string, EnumIR>;
+			extensions?: readonly string[];
+			sequences?: Map<string, SequenceIR>;
+			externalTables?: Iterable<string>;
+		} = {},
+		options: Parameters<typeof comparePgDatabaseSchema>[2] = {},
+	) {
+		return comparePgDatabaseSchema(
+			createPgAdapter(await getTestPool()),
+			createPgPhysicalModel({
+				mode: 'logical',
+				schema: target,
+				model: new ModelIRImpl(
+					new Map(tables.map((item) => [item.name, item])),
+					new Map(),
+					fields.enums,
+					fields.extensions,
+					fields.sequences,
+					fields.externalTables,
+				),
+			}),
+			options,
+		);
+	}
+
+	/** Renders the UP and runs it in one transaction; returns what refused it. */
+	async function migrate(
+		diff: Awaited<ReturnType<typeof compare>>,
+		render: typeof generatePhysicalMigrationSQL = generatePhysicalMigrationSQL,
+	): Promise<unknown> {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query('BEGIN');
+			for (const sql of render(diff)) await client.query(sql);
+			await client.query('COMMIT');
+			return undefined;
+		} catch (error) {
+			await client.query('ROLLBACK');
+			return error;
+		} finally {
+			client.release();
+		}
+	}
+
+	async function rows(sql: string): Promise<unknown[]> {
+		const pool = await getTestPool();
+		return (await pool.query(at(sql))).rows;
+	}
+
+	const summary = (diff: Awaited<ReturnType<typeof compare>>) =>
+		diff.changes.map(({ kind, table: name }) => ({ kind, table: name }));
+
+	describe('partitions', () => {
+		it.each([
+			{
+				name: 'removed',
+				live: 'PARTITION BY RANGE (id)',
+				bounds: 'FROM (0) TO (10)',
+				desired: {},
+			},
+			{
+				name: 'changed',
+				live: 'PARTITION BY LIST (id)',
+				bounds: 'IN (1)',
+				desired: byId,
+			},
+		])(
+			'keeps the rows when a partition configuration is $name (#1653)',
+			async ({ live, bounds, desired }) => {
+				await executeDdl([
+					at(`CREATE TABLE $S.orders (id integer) ${live}`),
+					at(
+						`CREATE TABLE $S.orders_p PARTITION OF $S.orders FOR VALUES ${bounds}`,
+					),
+					at('INSERT INTO $S.orders VALUES (1)'),
+				]);
+				const diff = await compare([table('orders', [integer('id')], desired)]);
+				const refusal = await migrate(diff);
+				expect(
+					await rows("SELECT to_regclass('$S.orders_p') IS NOT NULL AS kept"),
+				).toEqual([{ kept: true }]);
+				expect(await rows('SELECT id FROM $S.orders')).toEqual([{ id: 1 }]);
+				expect(summary(diff)).toEqual([
+					{ kind: 'partition_change', table: 'orders' },
+					{ kind: 'undeclared_partition', table: 'orders_p' },
+				]);
+				expect(refusal).toMatchObject({ name: 'DataMigrationRequiredError' });
+			},
+		);
+
+		it('keeps the rows of an ordinary table declared as partitioned (#1653)', async () => {
+			await executeDdl([
+				at('CREATE TABLE $S.orders (id integer)'),
+				at('INSERT INTO $S.orders VALUES (1)'),
+			]);
+			const diff = await compare([table('orders', [integer('id')], byId)]);
+			const refusal = await migrate(diff);
+			expect(
+				await rows("SELECT to_regclass('$S.orders') IS NOT NULL AS kept"),
+			).toEqual([{ kept: true }]);
+			expect(await rows('SELECT id FROM $S.orders')).toEqual([{ id: 1 }]);
+			expect(summary(diff)).toEqual([
+				{ kind: 'partition_change', table: 'orders' },
+			]);
+			expect(refusal).toMatchObject({ name: 'DataMigrationRequiredError' });
+		});
+
+		it.each([
+			{
+				name: 'of a declared parent',
+				ddl: [
+					'CREATE TABLE $S.leaf PARTITION OF $S.orders FOR VALUES FROM (0) TO (10)',
+				],
+				undeclared: ['leaf'],
+			},
+			{
+				name: 'under an undeclared intermediate',
+				ddl: [
+					'CREATE TABLE $S.mid PARTITION OF $S.orders FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf PARTITION OF $S.mid FOR VALUES FROM (0) TO (5)',
+				],
+				undeclared: ['leaf', 'mid'],
+			},
+			{
+				name: 'under an intermediate in another schema',
+				ddl: [
+					'CREATE TABLE $X.mid PARTITION OF $S.orders FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf PARTITION OF $X.mid FOR VALUES FROM (0) TO (5)',
+				],
+				undeclared: ['leaf'],
+			},
+		])(
+			'leaves alone an undeclared partition $name (#1800)',
+			async ({ ddl, undeclared }) => {
+				await executeDdl(
+					[
+						'CREATE TABLE $S.orders (id integer) PARTITION BY RANGE (id)',
+						...ddl,
+						'INSERT INTO $S.orders VALUES (1)',
+					].map(at),
+				);
+				const diff = await compare([table('orders', [integer('id')], byId)]);
+				const refusal = await migrate(diff);
+				expect(await rows('SELECT id FROM $S.orders')).toEqual([{ id: 1 }]);
+				expect(refusal).toBeUndefined();
+				expect(summary(diff)).toEqual(
+					undeclared.map((name) => ({
+						kind: 'undeclared_partition',
+						table: name,
+					})),
+				);
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
+				expect(generatePhysicalDownSQL(diff)).toEqual([]);
+			},
+		);
+
+		it('refuses to remove a parent whose partition is declared (#1665)', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.orders (id integer) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.kept PARTITION OF $S.orders FOR VALUES FROM (0) TO (10)',
+					'CREATE POLICY old_policy ON $S.kept USING (true)',
+					'INSERT INTO $S.orders VALUES (1)',
+				].map(at),
+			);
+			const kept = table('kept', [integer('id')], { policies: [] });
+			const refusal = await migrate(await compare([kept]));
+			expect(
+				await rows("SELECT to_regclass('$S.kept') IS NOT NULL AS kept"),
+			).toEqual([{ kept: true }]);
+			expect(await rows('SELECT id FROM $S.orders')).toEqual([{ id: 1 }]);
+			expect(
+				await rows(
+					"SELECT policyname FROM pg_policies WHERE schemaname = '$S'",
+				),
+			).toEqual([{ policyname: 'old_policy' }]);
+			expect(refusal).toMatchObject({
+				code: '2BP01',
+				message: expect.stringContaining(`${target}.kept`),
+			});
+
+			await executeDdl([at('ALTER TABLE $S.orders DETACH PARTITION $S.kept')]);
+			expect(await migrate(await compare([kept]))).toBeUndefined();
+			expect(await rows("SELECT to_regclass('$S.orders') AS parent")).toEqual([
+				{ parent: null },
+			]);
+			expect(await rows('SELECT id FROM $S.kept')).toEqual([{ id: 1 }]);
+		});
+
+		it('refuses to remove a parent with a partition in another schema', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.orders (id integer) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf PARTITION OF $S.orders FOR VALUES FROM (0) TO (10)',
+					'CREATE TABLE $X.leaf PARTITION OF $S.orders FOR VALUES FROM (10) TO (20)',
+					'INSERT INTO $S.orders VALUES (11)',
+				].map(at),
+			);
+			const refusal = await migrate(await compare([]));
+			expect(
+				await rows("SELECT to_regclass('$X.leaf') IS NOT NULL AS kept"),
+			).toEqual([{ kept: true }]);
+			expect(await rows('SELECT id FROM $X.leaf')).toEqual([{ id: 11 }]);
+			expect(refusal).toMatchObject({
+				code: '2BP01',
+				message: expect.stringContaining(`${other}.leaf`),
+			});
+		});
+
+		it('leaves alone an undeclared partition of an external table (#1800)', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.orders (id integer) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf PARTITION OF $S.orders FOR VALUES FROM (0) TO (10)',
+					'INSERT INTO $S.orders VALUES (1)',
+				].map(at),
+			);
+			const diff = await compare([], { externalTables: ['orders'] });
+			expect(summary(diff)).toEqual([
+				{ kind: 'undeclared_partition', table: 'leaf' },
+			]);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
+			expect(await migrate(diff)).toBeUndefined();
+			expect(await rows('SELECT id FROM $S.orders')).toEqual([{ id: 1 }]);
+		});
+
+		it('refuses to remove a parent whose declared partition has partitions (#1665)', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.orders (id integer) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.kept PARTITION OF $S.orders FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf PARTITION OF $S.kept FOR VALUES FROM (0) TO (5)',
+					'INSERT INTO $S.orders VALUES (1)',
+				].map(at),
+			);
+			const desired = [table('kept', [integer('id')], byId)];
+			expect(await migrate(await compare(desired))).toMatchObject({
+				code: '2BP01',
+				message: expect.stringContaining(`${target}.kept`),
+			});
+			expect(await rows('SELECT id FROM $S.orders')).toEqual([{ id: 1 }]);
+
+			await executeDdl([at('ALTER TABLE $S.orders DETACH PARTITION $S.kept')]);
+			expect(await migrate(await compare(desired))).toBeUndefined();
+			expect(await rows("SELECT to_regclass('$S.orders') AS parent")).toEqual([
+				{ parent: null },
+			]);
+			expect(await rows('SELECT id FROM $S.leaf')).toEqual([{ id: 1 }]);
+		});
+
+		it('refuses a plan that takes an inherited index from a declared partition', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.orders (id integer, gone integer) PARTITION BY RANGE (id)',
+					'CREATE INDEX orders_id ON $S.orders (id)',
+					'CREATE TABLE $S.kept PARTITION OF $S.orders FOR VALUES FROM (0) TO (10)',
+					'INSERT INTO $S.orders VALUES (1, 2)',
+				].map(at),
+			);
+			const refusal = await migrate(
+				await compare([table('kept', [integer('id')])]),
+			);
+			expect(await rows('SELECT id, gone FROM $S.kept')).toEqual([
+				{ id: 1, gone: 2 },
+			]);
+			expect(refusal).toMatchObject({ code: '2BP01' });
+		});
+
+		describe('under a role that only owns the tables, with names to quote', () => {
+			const role = `ddl_owner_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+			const asOwner = (statements: readonly string[]) => [
+				at(`SET LOCAL ROLE ${role}`),
+				...statements,
+			];
+			beforeEach(() =>
+				executeDdl(
+					[
+						`CREATE ROLE ${role}`,
+						`GRANT USAGE, CREATE ON SCHEMA $S TO ${role}`,
+						'CREATE TABLE $S."Orders$$1" (id integer) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S."leaf$$" PARTITION OF $S."Orders$$1" FOR VALUES FROM (0) TO (10)',
+						`ALTER TABLE $S."Orders$$1" OWNER TO ${role}`,
+						`ALTER TABLE $S."leaf$$" OWNER TO ${role}`,
+					].map(at),
+				),
+			);
+			afterEach(() =>
+				executeDdl([`DROP OWNED BY ${role}`, `DROP ROLE ${role}`]),
+			);
+
+			it('removes the whole tree', async () => {
+				const diff = await compare([]);
+				expect(
+					await migrate(diff, (value) =>
+						asOwner(generatePhysicalMigrationSQL(value)),
+					),
+				).toBeUndefined();
+				expect(
+					await rows(
+						"SELECT count(*)::int AS tables FROM pg_tables WHERE schemaname = '$S'",
+					),
+				).toEqual([{ tables: 0 }]);
+			});
+
+			it('refuses the parent alone', async () => {
+				const diff = await compare([table('leaf$$', [integer('id')])]);
+				expect(
+					await migrate(diff, (value) =>
+						asOwner(generatePhysicalMigrationSQL(value)),
+					),
+				).toMatchObject({
+					code: '2BP01',
+					message: at(
+						'cannot drop "$S"."Orders$$1": this migration does not remove $S."leaf$$"',
+					),
+				});
+			});
+		});
+
+		it('refuses a partition in another schema below a removed partition', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.orders (id integer) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.mid PARTITION OF $S.orders FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id)',
+					'CREATE TABLE $X.leaf PARTITION OF $S.mid FOR VALUES FROM (0) TO (5)',
+					'INSERT INTO $S.orders VALUES (1)',
+				].map(at),
+			);
+			const refusal = await migrate(await compare([]));
+			expect(await rows('SELECT id FROM $S.orders')).toEqual([{ id: 1 }]);
+			expect(refusal).toMatchObject({
+				code: '2BP01',
+				message: expect.stringContaining(`${other}.leaf`),
+			});
+		});
+
+		it('refuses a partition of a parent partitioned by an expression', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.orders (id integer) PARTITION BY RANGE ((id + 1))',
+					'CREATE TABLE $S.kept PARTITION OF $S.orders FOR VALUES FROM (0) TO (10)',
+					'INSERT INTO $S.orders VALUES (1)',
+				].map(at),
+			);
+			const refusal = await migrate(
+				await compare([table('kept', [integer('id')])]),
+			);
+			expect(await rows('SELECT id FROM $S.orders')).toEqual([{ id: 1 }]);
+			expect(refusal).toMatchObject({
+				code: '2BP01',
+				message: expect.stringContaining(`${target}.kept`),
+			});
+		});
+
+		it('refuses a partition attached after the snapshot of the transaction', async () => {
+			await executeDdl([
+				at('CREATE TABLE $S.orders (id integer) PARTITION BY RANGE (id)'),
+			]);
+			const sql = generatePhysicalMigrationSQL(await compare([]));
+			const client = await (await getTestPool()).connect();
+			let refusal: unknown;
+			try {
+				await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+				await client.query('SELECT count(*) FROM pg_class');
+				await executeDdl(
+					[
+						'CREATE TABLE $S.late (id integer)',
+						'INSERT INTO $S.late VALUES (3)',
+						'ALTER TABLE $S.orders ATTACH PARTITION $S.late FOR VALUES FROM (0) TO (10)',
+					].map(at),
+				);
+				for (const statement of sql) await client.query(statement);
+				await client.query('COMMIT');
+			} catch (error) {
+				refusal = error;
+				await client.query('ROLLBACK');
+			} finally {
+				client.release();
+			}
+			expect(await rows('SELECT id FROM $S.orders')).toEqual([{ id: 3 }]);
+			expect(refusal).toMatchObject({
+				code: '2BP01',
+				message: expect.stringContaining(`${target}.late`),
+			});
+		});
+
+		it('blocks an attachment under a sub-parent between the check and the drop', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.orders (id integer) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.mid PARTITION OF $S.orders FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.late (id integer)',
+					'INSERT INTO $S.late VALUES (3)',
+				].map(at),
+			);
+			const statements = generatePhysicalMigrationSQL(
+				await compare([table('late', [integer('id')])]),
+			);
+			expect(statements).toHaveLength(1);
+			// Everything the statement does before its drop.
+			const check = statements[0]!.replace(
+				/ {2}EXECUTE 'DROP TABLE ' [^;]+;\n/,
+				'',
+			);
+			expect(check).not.toBe(statements[0]);
+			const pool = await getTestPool();
+			const dropping = await pool.connect();
+			const attaching = await pool.connect();
+			try {
+				await dropping.query('BEGIN');
+				await dropping.query(check);
+				await attaching.query("SET lock_timeout = '300ms'");
+				await expect(
+					attaching.query(
+						at(
+							'ALTER TABLE $S.mid ATTACH PARTITION $S.late FOR VALUES FROM (0) TO (5)',
+						),
+					),
+				).rejects.toMatchObject({ code: '55P03' });
+				await dropping.query(statements[0]!);
+				await dropping.query('COMMIT');
+			} finally {
+				await attaching.query('RESET lock_timeout');
+				attaching.release();
+				await dropping.query('ROLLBACK');
+				dropping.release();
+			}
+			expect(
+				await rows("SELECT id, to_regclass('$S.orders') AS gone FROM $S.late"),
+			).toEqual([{ id: 3, gone: null }]);
+		});
+
+		describe('without catalogue facts', () => {
+			/** The same diff as a caller that writes the live model by hand. */
+			const byHand = (live: readonly TableIR[], desired: readonly TableIR[]) =>
+				comparePhysicalSchemata(
+					...([desired, live].map((tables) =>
+						createPgPhysicalModel({
+							mode: 'physical',
+							schema: target,
+							model: new ModelIRImpl(
+								new Map(tables.map((item) => [item.name, item])),
+								new Map(),
+							),
+						}),
+					) as [
+						ReturnType<typeof createPgPhysicalModel>,
+						ReturnType<typeof createPgPhysicalModel>,
+					]),
+				);
+			const orders = table('orders', [integer('id')]);
+			const leaf = table('leaf', [integer('id')]);
+			const tree = [
+				'CREATE TABLE $S.orders (id integer) PARTITION BY RANGE (id)',
+				'CREATE TABLE $S.leaf PARTITION OF $S.orders FOR VALUES FROM (0) TO (10)',
+				'INSERT INTO $S.orders VALUES (1)',
+			];
+
+			it.each([
+				{ name: 'a parent, naming its partition', gone: orders, names: 'leaf' },
+				{ name: 'a partition, naming its parent', gone: leaf, names: 'orders' },
+			])('refuses to remove $name', async ({ gone, names }) => {
+				await executeDdl(tree.map(at));
+				const refusal = await migrate(byHand([gone], []));
+				expect(await rows('SELECT id FROM $S.orders')).toEqual([{ id: 1 }]);
+				expect(refusal).toMatchObject({
+					code: '2BP01',
+					message: expect.stringContaining(`${target}.${names}`),
+				});
+			});
+
+			it.each([
+				{
+					name: 'got a partition',
+					ddl: [
+						'CREATE TABLE $S.orders (id integer) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S.leaf PARTITION OF $S.orders FOR VALUES FROM (0) TO (10)',
+					],
+					created: table('orders', [integer('id')], byId),
+					read: 'orders',
+					names: 'leaf',
+				},
+				{
+					name: 'was attached to a kept parent',
+					ddl: [
+						'CREATE TABLE $S.orders (id integer) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S.leaf (id integer)',
+						'ALTER TABLE $S.orders ATTACH PARTITION $S.leaf FOR VALUES FROM (0) TO (10)',
+					],
+					created: leaf,
+					read: 'orders',
+					names: 'orders',
+				},
+				{
+					name: 'existed before the UP failed on it',
+					ddl: tree.slice(0, 2),
+					created: orders,
+					read: 'orders',
+					names: 'leaf',
+				},
+			])(
+				'refuses to undo the creation of a table that $name',
+				async ({ ddl, created, read, names }) => {
+					await executeDdl(ddl.map(at));
+					await executeDdl([at(`INSERT INTO $S.${read} VALUES (1)`)]);
+					const refusal = await migrate(
+						byHand([], [created]),
+						generatePhysicalDownSQL,
+					);
+					expect(await rows('SELECT id FROM $S.orders')).toEqual([{ id: 1 }]);
+					expect(refusal).toMatchObject({
+						code: '2BP01',
+						message: expect.stringContaining(`${target}.${names}`),
+					});
+				},
+			);
+
+			it.each([
+				{ name: 'the UP created', apply: true },
+				{ name: 'the UP never created', apply: false },
+			])('undoes the creation of a table $name', async ({ apply }) => {
+				const diff = byHand([], [orders]);
+				if (apply) expect(await migrate(diff)).toBeUndefined();
+				expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
+				expect(await rows("SELECT to_regclass('$S.orders') AS gone")).toEqual([
+					{ gone: null },
+				]);
+			});
+		});
+	});
+
+	describe('enums', () => {
+		const shade = (...values: string[]) =>
+			new Map<string, EnumIR>([['shade', { name: 'shade', values }]]);
+
+		it('keeps the column when a label is removed (#1655)', async () => {
+			await executeDdl(
+				[
+					"CREATE TYPE $S.shade AS ENUM ('red', 'blue', 'green')",
+					'CREATE TABLE $S.paint (color $S.shade)',
+					"INSERT INTO $S.paint VALUES ('red')",
+				].map(at),
+			);
+			const diff = await compare(
+				[table('paint', [text('color', { originalDbType: 'shade' })])],
+				{ enums: shade('red') },
+			);
+			const refusal = await migrate(diff);
+			expect(await rows('SELECT to_jsonb(p) AS row FROM $S.paint p')).toEqual([
+				{ row: { color: 'red' } },
+			]);
+			expect(diff.changes).toMatchObject([
+				{
+					kind: 'enum_value_removal',
+					meta: { removedValues: ['blue', 'green'] },
+				},
+			]);
+			expect(diff.changes).toHaveLength(1);
+			expect(refusal).toMatchObject({ name: 'DataMigrationRequiredError' });
+		});
+
+		it('refuses to remove an enum used in another schema (#1658)', async () => {
+			await executeDdl(
+				[
+					"CREATE TYPE $S.shade AS ENUM ('red')",
+					'CREATE TABLE $X.paint (id integer, color $S.shade)',
+					"INSERT INTO $X.paint VALUES (1, 'red')",
+				].map(at),
+			);
+			const refusal = await migrate(await compare([], { enums: new Map() }));
+			expect(await rows('SELECT to_jsonb(p) AS row FROM $X.paint p')).toEqual([
+				{ row: { id: 1, color: 'red' } },
+			]);
+			expect(refusal).toMatchObject({
+				code: '2BP01',
+				detail: expect.stringContaining(`column color of table ${other}.paint`),
+			});
+		});
+
+		it('refuses to remove an enum used by a function, a domain and a composite type (#1658)', async () => {
+			await executeDdl(
+				[
+					"CREATE TYPE $S.shade AS ENUM ('red')",
+					"CREATE FUNCTION $S.mix(value $S.shade) RETURNS text LANGUAGE sql AS 'SELECT value::text'",
+					'CREATE DOMAIN $S.tone AS $S.shade',
+					'CREATE TYPE $S.coat AS (id integer, color $S.shade)',
+				].map(at),
+			);
+			const refusal = await migrate(await compare([], { enums: new Map() }));
+			expect(
+				await rows(
+					"SELECT to_regproc('$S.mix') IS NOT NULL AS mix, to_regtype('$S.tone') IS NOT NULL AS tone, (SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute WHERE attrelid = '$S.coat'::regclass AND NOT attisdropped) AS coat",
+				),
+			).toEqual([{ mix: true, tone: true, coat: ['id', 'color'] }]);
+			for (const dependent of ['function', 'type', 'column color of composite'])
+				expect(refusal).toMatchObject({
+					code: '2BP01',
+					detail: expect.stringContaining(dependent),
+				});
+		});
+	});
+
+	describe('order of a plan that removes dependents too', () => {
+		/** Every installed extension, so that only the one a test adds is removed. */
+		async function installed(...removed: readonly string[]) {
+			const found = await rows('SELECT extname AS name FROM pg_extension');
+			return (found as { name: string }[])
+				.map(({ name }) => name)
+				.filter((name) => !removed.includes(name));
+		}
+		const all = { ignoreUnmanagedExtensions: false };
+		const orNull = (default_: string | undefined) =>
+			default_ === undefined ? {} : { default: default_ };
+
+		it('removes a policy, then the column it reads', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.t (id integer, owner text)',
+					'CREATE POLICY own ON $S.t USING (owner = current_user)',
+				].map(at),
+			);
+			const diff = await compare([
+				table('t', [integer('id')], { policies: [] }),
+			]);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				at('DROP POLICY IF EXISTS "own" ON "$S"."t";'),
+				at('ALTER TABLE "$S"."t" DROP COLUMN "owner";'),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+		});
+
+		it('removes a default, then the sequence it reads', async () => {
+			await executeDdl(
+				[
+					'CREATE SEQUENCE $S.counter',
+					"CREATE TABLE $S.t (id integer DEFAULT nextval('$S.counter'))",
+				].map(at),
+			);
+			const diff = await compare([table('t', [integer('id')])], {
+				sequences: new Map(),
+			});
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				at('ALTER TABLE "$S"."t" ALTER COLUMN "id" DROP DEFAULT;'),
+				at('DROP SEQUENCE IF EXISTS "$S"."counter";'),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+			expect(await rows("SELECT to_regclass('$S.counter') AS gone")).toEqual([
+				{ gone: null },
+			]);
+		});
+
+		it('removes a sequence, then creates a table under its name', async () => {
+			await executeDdl([at('CREATE SEQUENCE $S.ticket')]);
+			const diff = await compare([table('ticket', [integer('id')])], {
+				sequences: new Map(),
+			});
+			expect(await migrate(diff)).toBeUndefined();
+			expect(
+				await rows(
+					"SELECT relkind::text FROM pg_class WHERE oid = '$S.ticket'::regclass",
+				),
+			).toEqual([{ relkind: 'r' }]);
+		});
+
+		it('removes a referencing table, then the referenced column', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.k (id integer, u integer UNIQUE)',
+					'CREATE TABLE $S.gone (r integer REFERENCES $S.k (u))',
+				].map(at),
+			);
+			const diff = await compare([table('k', [integer('id')])]);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				at('DROP TABLE "$S"."gone";'),
+				at('ALTER TABLE "$S"."k" DROP COLUMN "u";'),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+		});
+
+		it.each([
+			{
+				name: 'an inheritance parent and its child',
+				ddl: [
+					'CREATE TABLE $S.a (id integer)',
+					'CREATE TABLE $S.b () INHERITS ($S.a)',
+				],
+			},
+			{
+				name: 'two tables in a foreign key cycle',
+				ddl: [
+					'CREATE TABLE $S.a (id integer PRIMARY KEY, b integer)',
+					'CREATE TABLE $S.b (id integer PRIMARY KEY, a integer REFERENCES $S.a)',
+					'ALTER TABLE $S.a ADD FOREIGN KEY (b) REFERENCES $S.b',
+				],
+			},
+		])('removes $name in one statement', async ({ ddl }) => {
+			await executeDdl(ddl.map(at));
+			const diff = await compare([]);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				at('DROP TABLE "$S"."a", "$S"."b";'),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+			expect(
+				await rows("SELECT to_regclass('$S.a') AS a, to_regclass('$S.b') AS b"),
+			).toEqual([{ a: null, b: null }]);
+		});
+
+		it('drops every table of generateDDL in one statement, a foreign key cycle included', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.a (id integer PRIMARY KEY, b integer)',
+					'CREATE TABLE $S.b (id integer PRIMARY KEY, a integer REFERENCES $S.a)',
+					'ALTER TABLE $S.a ADD FOREIGN KEY (b) REFERENCES $S.b',
+				].map(at),
+			);
+			const model = new ModelIRImpl(
+				new Map(['a', 'b'].map((name) => [name, table(name, [integer('id')])])),
+				new Map(),
+			);
+			const sql = generateDDL(model, {
+				schemaName: target,
+				includeDropStatements: true,
+			});
+			expect(sql.filter((statement) => statement.includes('DROP'))).toEqual([
+				at('DROP TABLE IF EXISTS "$S"."b", "$S"."a";'),
+			]);
+			await executeDdl(sql);
+			expect(
+				await rows(
+					"SELECT count(*)::int AS columns FROM information_schema.columns WHERE table_schema = '$S'",
+				),
+			).toEqual([{ columns: 2 }]);
+		});
+
+		describe('extensions', () => {
+			const gone = ['citext', 'earthdistance', 'cube'];
+			const clean = () =>
+				executeDdl([`DROP EXTENSION IF EXISTS ${gone.join(', ')} CASCADE`]);
+			beforeEach(clean);
+			afterEach(clean);
+
+			it('removes an extension once the column has left its type', async () => {
+				await executeDdl(
+					[
+						'CREATE EXTENSION citext SCHEMA $X',
+						'CREATE TABLE $S.t (c $X.citext)',
+						"INSERT INTO $S.t VALUES ('Ab')",
+					].map(at),
+				);
+				const diff = await compare(
+					[table('t', [text('c', { originalDbType: 'text' })])],
+					{ extensions: await installed('citext') },
+					all,
+				);
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([
+					at('ALTER TABLE "$S"."t" ALTER COLUMN "c" TYPE TEXT;'),
+					'DROP EXTENSION "citext";',
+				]);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(
+					await rows('SELECT c, pg_typeof(c)::text AS type FROM $S.t'),
+				).toEqual([{ c: 'Ab', type: 'text' }]);
+			});
+
+			it('removes two extensions, one needing the other', async () => {
+				await executeDdl(
+					[
+						'CREATE EXTENSION cube SCHEMA $X',
+						'CREATE EXTENSION earthdistance SCHEMA $X',
+					].map(at),
+				);
+				const diff = await compare(
+					[],
+					{ extensions: await installed('cube', 'earthdistance') },
+					all,
+				);
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([
+					'DROP EXTENSION "cube", "earthdistance";',
+				]);
+				expect(await migrate(diff)).toBeUndefined();
+			});
+
+			it('undoes the creation of two extensions, one needing the other', async () => {
+				const diff = await compare([], {
+					extensions: ['cube', 'earthdistance'],
+				});
+				expect(generatePhysicalDownSQL(diff)).toEqual([
+					'DROP EXTENSION IF EXISTS "cube", "earthdistance";',
+				]);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
+				expect(
+					await rows(
+						"SELECT extname FROM pg_extension WHERE extname IN ('cube', 'earthdistance')",
+					),
+				).toEqual([]);
+			});
+
+			it('refuses to remove an extension used by a declared column', async () => {
+				await executeDdl(
+					[
+						'CREATE EXTENSION citext SCHEMA $X',
+						'CREATE TABLE $S.t (c $X.citext)',
+						"INSERT INTO $S.t VALUES ('Ab')",
+					].map(at),
+				);
+				const refusal = await migrate(
+					await compare(
+						[table('t', [text('c')])],
+						{ extensions: await installed('citext') },
+						all,
+					),
+				);
+				expect(await rows('SELECT to_jsonb(t) AS row FROM $S.t t')).toEqual([
+					{ row: { c: 'Ab' } },
+				]);
+				expect(refusal).toMatchObject({ code: '2BP01' });
+			});
+
+			it('refuses to remove an extension used by a retained index', async () => {
+				await executeDdl(
+					[
+						'CREATE EXTENSION IF NOT EXISTS pg_trgm',
+						'CREATE TABLE $S.t (title text)',
+						'CREATE INDEX t_title ON $S.t USING gin (title gin_trgm_ops)',
+					].map(at),
+				);
+				const diff = await compare(
+					[
+						table('t', [text('title', { originalDbType: 'text' })], {
+							indexes: [
+								{
+									name: 't_title',
+									columns: ['title'],
+									method: 'gin',
+									opclass: { title: 'gin_trgm_ops' },
+								},
+							],
+						}),
+					],
+					{ extensions: await installed('pg_trgm') },
+					all,
+				);
+				expect(summary(diff)).toEqual([{ kind: 'drop_extension', table: '' }]);
+				const refusal = await migrate(diff);
+				expect(
+					await rows("SELECT to_regclass('$S.t_title') IS NOT NULL AS kept"),
+				).toEqual([{ kept: true }]);
+				expect(refusal).toMatchObject({ code: '2BP01' });
+			});
+
+			it('removes a member table with its extension', async () => {
+				await executeDdl(
+					[
+						'CREATE EXTENSION citext SCHEMA $X',
+						'CREATE TABLE $S.settings (id integer)',
+						'ALTER EXTENSION citext ADD TABLE $S.settings',
+					].map(at),
+				);
+				const diff = await compare(
+					[],
+					{ extensions: await installed('citext') },
+					all,
+				);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(await rows("SELECT to_regclass('$S.settings') AS gone")).toEqual(
+					[{ gone: null }],
+				);
+			});
+		});
+
+		describe('enum of a kept column', () => {
+			it.each<{
+				name: string;
+				declared?: string;
+				written: Partial<ColumnIR>;
+				type: string;
+			}>([
+				{
+					name: 'its declared default',
+					declared: 'red',
+					written: { type: 'text', originalDbType: 'text' },
+					type: 'text',
+				},
+				{
+					name: 'its declared default, without an explicit SQL type',
+					declared: 'red',
+					written: { type: 'string' },
+					type: 'character varying',
+				},
+				{
+					name: 'no default when none is declared',
+					written: { type: 'text', originalDbType: 'text' },
+					type: 'text',
+				},
+			])(
+				'converts the column and sets $name',
+				async ({ declared, written, type }) => {
+					await executeDdl(
+						[
+							"CREATE TYPE $S.shade AS ENUM ('red', 'blue')",
+							"CREATE TABLE $S.paint (color $S.shade DEFAULT 'red')",
+							"INSERT INTO $S.paint VALUES ('blue')",
+						].map(at),
+					);
+					const diff = await compare(
+						[
+							table('paint', [
+								text('color', { ...written, ...orNull(declared) }),
+							]),
+						],
+						{ enums: new Map() },
+					);
+					expect(await migrate(diff)).toBeUndefined();
+					await executeDdl([at('INSERT INTO $S.paint DEFAULT VALUES')]);
+					expect(
+						await rows(
+							"SELECT color, pg_typeof(color)::text AS type, to_regtype('$S.shade') AS shade FROM $S.paint",
+						),
+					).toEqual([
+						{ color: 'blue', type, shade: null },
+						{ color: declared ?? null, type, shade: null },
+					]);
+				},
+			);
+
+			it('converts an array column to its explicit type', async () => {
+				await executeDdl(
+					[
+						"CREATE TYPE $S.shade AS ENUM ('red', 'blue')",
+						"CREATE TABLE $S.paint (colors $S.shade[] DEFAULT '{red}')",
+						"INSERT INTO $S.paint VALUES ('{blue,red}')",
+					].map(at),
+				);
+				const diff = await compare(
+					[table('paint', [text('colors', { originalDbType: 'text[]' })])],
+					{ enums: new Map() },
+				);
+				expect(await migrate(diff)).toBeUndefined();
+				await executeDdl([at('INSERT INTO $S.paint DEFAULT VALUES')]);
+				expect(
+					await rows(
+						'SELECT colors, pg_typeof(colors)::text AS type FROM $S.paint',
+					),
+				).toEqual([
+					{ colors: ['blue', 'red'], type: 'text[]' },
+					{ colors: null, type: 'text[]' },
+				]);
+			});
+
+			it('refuses a value the declared type cannot hold', async () => {
+				await executeDdl(
+					[
+						"CREATE TYPE $S.shade AS ENUM ('red')",
+						'CREATE TABLE $S.paint (color $S.shade)',
+						"INSERT INTO $S.paint VALUES ('red')",
+					].map(at),
+				);
+				const diff = await compare(
+					[table('paint', [text('color', { originalDbType: 'varchar(2)' })])],
+					{ enums: new Map() },
+				);
+				expect(await migrate(diff)).toMatchObject({ code: '22001' });
+				expect(
+					await rows(
+						'SELECT color::text, pg_typeof(color) = to_regtype($1) AS kept FROM $S.paint'.replace(
+							'$1',
+							"'$S.shade'",
+						),
+					),
+				).toEqual([{ color: 'red', kept: true }]);
+			});
+
+			it('renders an explicit default change as its own when the removal is not rendered', async () => {
+				await executeDdl(
+					[
+						"CREATE TYPE $S.shade AS ENUM ('red', 'blue')",
+						"CREATE TABLE $S.paint (color $S.shade DEFAULT 'red')",
+					].map(at),
+				);
+				const diff = await compare(
+					[
+						table('paint', [
+							text('color', { originalDbType: 'text', default: 'blue' }),
+						]),
+					],
+					{ enums: new Map() },
+				);
+				expect(
+					generatePhysicalMigrationSQL(diff, { includeDestructive: false }),
+				).toEqual([
+					at(
+						`ALTER TABLE "$S"."paint" ALTER COLUMN "color" SET DEFAULT 'blue'::text;`,
+					),
+				]);
+			});
+
+			it('converts type and collation in one change', async () => {
+				await executeDdl(
+					[
+						"CREATE TYPE $S.shade AS ENUM ('red')",
+						'CREATE TABLE $S.paint (color $S.shade)',
+						"INSERT INTO $S.paint VALUES ('red')",
+					].map(at),
+				);
+				const diff = await compare(
+					[
+						table('paint', [
+							text('color', { originalDbType: 'varchar(20)', collation: 'C' }),
+						]),
+					],
+					{ enums: new Map() },
+				);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(
+					await rows(
+						"SELECT format_type(atttypid, atttypmod) AS type, collname, (SELECT color FROM $S.paint) AS value FROM pg_attribute JOIN pg_collation c ON c.oid = attcollation WHERE attrelid = '$S.paint'::regclass AND attname = 'color'",
+					),
+				).toEqual([
+					{ type: 'character varying(20)', collname: 'C', value: 'red' },
+				]);
+			});
+
+			it.each([
+				{
+					name: 'its column',
+					ddl: ["CREATE TABLE $S.t (id integer, c $S.shade DEFAULT 'red')"],
+					desired: [table('t', [integer('id')])],
+				},
+				{
+					name: 'its table',
+					ddl: ["CREATE TABLE $S.t (c $S.shade DEFAULT 'red')"],
+					desired: [],
+				},
+			])('removes an enum with $name', async ({ ddl, desired }) => {
+				await executeDdl(
+					["CREATE TYPE $S.shade AS ENUM ('red')", ...ddl].map(at),
+				);
+				expect(
+					await migrate(await compare(desired, { enums: new Map() })),
+				).toBeUndefined();
+				expect(
+					await rows(
+						"SELECT to_regtype('$S.shade') AS shade, (SELECT count(*)::int FROM information_schema.columns WHERE table_schema = '$S' AND column_name = 'c') AS columns",
+					),
+				).toEqual([{ shade: null, columns: 0 }]);
+			});
+
+			const paint = [
+				"CREATE TYPE $S.shade AS ENUM ('red', 'blue')",
+				"CREATE TABLE $S.p (id integer, c $S.shade DEFAULT 'red') PARTITION BY RANGE (id)",
+			];
+			const parent = (
+				fields: Partial<ColumnIR> = { originalDbType: 'text', default: 'red' },
+			) => table('p', [integer('id'), text('c', fields)], byId);
+			const state =
+				"SELECT c.oid::regclass::text AS name, format_type(a.atttypid, a.atttypmod) AS type, pg_get_expr(d.adbin, d.adrelid) AS default FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'c' LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum WHERE c.relnamespace IN ('$S'::regnamespace, '$X'::regnamespace) AND c.relkind IN ('r', 'p') ORDER BY 1";
+
+			it.each([
+				{ name: 'undeclared', leaf: '$S', desired: [parent()] },
+				{
+					name: 'declared',
+					leaf: '$S',
+					desired: [
+						parent(),
+						table('l', [integer('id'), text('c', { originalDbType: 'text' })]),
+					],
+				},
+				{ name: 'in another schema', leaf: '$X', desired: [parent()] },
+			])(
+				'converts a partitioned column whose partition is $name',
+				async ({ leaf, desired }) => {
+					await executeDdl(
+						[
+							paint[0]!,
+							paint[1]!.replace(" DEFAULT 'red'", ''),
+							`CREATE TABLE ${leaf}.l PARTITION OF $S.p FOR VALUES FROM (0) TO (5)`,
+							"ALTER TABLE ONLY $S.p ALTER COLUMN c SET DEFAULT 'red'",
+							"INSERT INTO $S.p VALUES (1, 'blue')",
+						].map(at),
+					);
+					expect(
+						await migrate(await compare(desired, { enums: new Map() })),
+					).toBeUndefined();
+					expect(await rows(state)).toEqual(
+						[
+							{ name: at(`${leaf}.l`), type: 'text', default: null },
+							{ name: at('$S.p'), type: 'text', default: "'red'::text" },
+						].sort((a, b) => (a.name < b.name ? -1 : 1)),
+					);
+					expect(await rows('SELECT id, c FROM $S.p')).toEqual([
+						{ id: 1, c: 'blue' },
+					]);
+				},
+			);
+
+			it.each([
+				{ name: 'same', type: 'varchar(20)', refused: undefined },
+				{
+					name: 'different',
+					type: 'varchar(30)',
+					refused: { code: '42P16' },
+				},
+			])(
+				'handles a partition that declares the $name type change',
+				async ({ type, refused }) => {
+					await executeDdl(
+						[
+							paint[0]!,
+							'CREATE TABLE $S.p (id integer, c $S.shade) PARTITION BY RANGE (id)',
+							'CREATE TABLE $S.l PARTITION OF $S.p FOR VALUES FROM (0) TO (5)',
+							"INSERT INTO $S.p VALUES (1, 'blue')",
+						].map(at),
+					);
+					const before = await rows(state);
+					const refusal = await migrate(
+						await compare(
+							[
+								parent({ originalDbType: 'varchar(20)' }),
+								table('l', [
+									integer('id'),
+									text('c', { originalDbType: type }),
+								]),
+							],
+							{ enums: new Map() },
+						),
+					);
+					const converted = ['l', 'p'].map((name) => ({
+						name: at(`$S.${name}`),
+						type: 'character varying(20)',
+						default: null,
+					}));
+					expect(await rows(state)).toEqual(refused ? before : converted);
+					expect(await rows('SELECT id, c::text AS c FROM $S.p')).toEqual([
+						{ id: 1, c: 'blue' },
+					]);
+					if (refused) expect(refusal).toMatchObject(refused);
+					else expect(refusal).toBeUndefined();
+				},
+			);
+
+			it.each([
+				{
+					name: 'its own default',
+					ddl: ["ALTER TABLE $S.l ALTER COLUMN c SET DEFAULT 'blue'"],
+					value: 'blue',
+				},
+				{ name: 'the default copied from its parent', ddl: [], value: 'red' },
+			])(
+				'refuses to remove an enum that a partition uses in $name',
+				async ({ ddl, value }) => {
+					await executeDdl(
+						[
+							...paint,
+							'CREATE TABLE $S.l PARTITION OF $S.p FOR VALUES FROM (0) TO (5)',
+							...ddl,
+							"INSERT INTO $S.p VALUES (1, 'blue')",
+						].map(at),
+					);
+					const before = await rows(state);
+					expect(before).toContainEqual({
+						name: at('$S.l'),
+						type: at('$S.shade'),
+						default: at(`'${value}'::$S.shade`),
+					});
+					const plan = () => compare([parent()], { enums: new Map() });
+					expect(await migrate(await plan())).toMatchObject({
+						code: '2BP01',
+						detail: at(
+							'default value for column c of table $S.l depends on type $S.shade',
+						),
+					});
+					expect(await rows(state)).toEqual(before);
+					expect(await rows('SELECT id, c::text AS c FROM $S.p')).toEqual([
+						{ id: 1, c: 'blue' },
+					]);
+
+					await executeDdl([
+						at('ALTER TABLE $S.l ALTER COLUMN c DROP DEFAULT'),
+					]);
+					expect(await migrate(await plan())).toBeUndefined();
+					expect(await rows(state)).toEqual([
+						{ name: at('$S.l'), type: 'text', default: null },
+						{ name: at('$S.p'), type: 'text', default: "'red'::text" },
+					]);
+				},
+			);
+
+			it('refuses to remove an enum used by a partition of an external table', async () => {
+				await executeDdl(
+					[
+						paint[0]!,
+						'CREATE TABLE $S.p (id integer, c $S.shade) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S.l PARTITION OF $S.p FOR VALUES FROM (0) TO (5)',
+						"INSERT INTO $S.p VALUES (1, 'blue')",
+					].map(at),
+				);
+				const before = await rows(state);
+				const refusal = await migrate(
+					await compare([table('l', [integer('id'), text('c')])], {
+						enums: new Map(),
+						externalTables: ['p'],
+					}),
+				);
+				expect(await rows(state)).toEqual(before);
+				expect(await rows('SELECT id, c::text AS c FROM $S.p')).toEqual([
+					{ id: 1, c: 'blue' },
+				]);
+				expect(refusal).toMatchObject({ code: '2BP01' });
+			});
+
+			it('refuses to remove an enum used by an external table', async () => {
+				await executeDdl(
+					[
+						paint[0]!,
+						'CREATE TABLE $S.outside (c $S.shade)',
+						"INSERT INTO $S.outside VALUES ('blue')",
+					].map(at),
+				);
+				const refusal = await migrate(
+					await compare([], {
+						enums: new Map(),
+						externalTables: ['outside'],
+					}),
+				);
+				expect(
+					await rows(
+						'SELECT c::text AS c, pg_typeof(c)::text AS type FROM $S.outside',
+					),
+				).toEqual([{ c: 'blue', type: at('$S.shade') }]);
+				expect(refusal).toMatchObject({ code: '2BP01' });
+			});
+
+			it('puts a dropped column back when a later removal is refused', async () => {
+				await executeDdl(
+					[
+						paint[0]!,
+						'CREATE TABLE $S.t (id integer, gone integer)',
+						'INSERT INTO $S.t VALUES (1, 2)',
+						'CREATE TABLE $X.paint (c $S.shade)',
+					].map(at),
+				);
+				const diff = await compare([table('t', [integer('id')])], {
+					enums: new Map(),
+				});
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([
+					at('ALTER TABLE "$S"."t" DROP COLUMN "gone";'),
+					at('DROP TYPE "$S"."shade";'),
+				]);
+				expect(await migrate(diff)).toMatchObject({ code: '2BP01' });
+				expect(await rows('SELECT * FROM $S.t')).toEqual([{ id: 1, gone: 2 }]);
+			});
+		});
+	});
+
+	describe('DOWN of what the UP created', () => {
+		it('removes a type and a sequence after what uses them', async () => {
+			await executeDdl([at('CREATE TABLE $S.kept (id integer, code integer)')]);
+			const diff = await compare(
+				[
+					table(
+						'kept',
+						[
+							integer('id'),
+							{
+								...integer('code'),
+								default: { sql: `nextval('${target}.codes')` },
+							},
+							text('color', {
+								originalDbType: 'shade',
+								originalDbTypeSchema: target,
+								default: 'red',
+							}),
+						],
+						{
+							policies: [
+								{ name: 'reds', using: `color = 'red'::${target}.shade` },
+							],
+						},
+					),
+					table('created', [
+						text('color', {
+							originalDbType: 'shade',
+							originalDbTypeSchema: target,
+						}),
+					]),
+				],
+				{
+					enums: new Map([['shade', { name: 'shade', values: ['red'] }]]),
+					sequences: new Map([['codes', { name: 'codes' }]]),
+				},
+			);
+			expect(generatePhysicalDownSQL(diff)).toEqual([
+				at('DROP POLICY IF EXISTS "reds" ON "$S"."kept";'),
+				at('ALTER TABLE "$S"."kept" DROP COLUMN "color";'),
+				guardedDrop(at(`'"$S"."created"'`)),
+				at('ALTER TABLE "$S"."kept" ALTER COLUMN "code" DROP DEFAULT;'),
+				at('DROP TYPE IF EXISTS "$S"."shade";'),
+				at('DROP SEQUENCE IF EXISTS "$S"."codes";'),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+			expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
+			expect(
+				await rows(
+					"SELECT to_regtype('$S.shade') AS shade, to_regclass('$S.codes') AS codes, to_regclass('$S.created') AS created, (SELECT count(*)::int FROM pg_policies WHERE schemaname = '$S') AS policies",
+				),
+			).toEqual([{ shade: null, codes: null, created: null, policies: 0 }]);
+			expect(
+				await rows(
+					"SELECT column_name AS name, column_default AS default FROM information_schema.columns WHERE table_schema = '$S' ORDER BY ordinal_position",
+				),
+			).toEqual([
+				{ name: 'id', default: null },
+				{ name: 'code', default: null },
+			]);
+		});
+	});
+
+	describe('an enum of the public schema', () => {
+		const shade = `ddl_shade_${suffix}`;
+		const model = (enums: Map<string, EnumIR>) =>
+			createPgPhysicalModel({
+				mode: 'physical',
+				schema: 'public',
+				model: new ModelIRImpl(new Map(), new Map(), enums),
+			});
+		const declared = model(
+			new Map([[shade, { name: shade, values: ['red'], schema: 'public' }]]),
+		);
+		const absent = model(new Map());
+		const types = `SELECT n.nspname AS schema FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typname = '${shade}' ORDER BY 1`;
+		/** Another schema comes first, with a type of the same name. */
+		const shadowed =
+			(render: typeof generatePhysicalMigrationSQL) =>
+			(...input: Parameters<typeof render>) => [
+				`SET LOCAL search_path = ${other}, public`,
+				...render(...input),
+			];
+		beforeEach(() =>
+			executeDdl([`CREATE TYPE ${other}.${shade} AS ENUM ('own')`]),
+		);
+		afterEach(() => executeDdl([`DROP TYPE IF EXISTS public.${shade}`]));
+
+		it('is the one removed', async () => {
+			await executeDdl([`CREATE TYPE public.${shade} AS ENUM ('red')`]);
+			expect(
+				await migrate(
+					comparePhysicalSchemata(absent, declared),
+					shadowed(generatePhysicalMigrationSQL),
+				),
+			).toBeUndefined();
+			expect(await rows(types)).toEqual([{ schema: other }]);
+		});
+
+		it('is the one created, and the one its DOWN removes', async () => {
+			const diff = comparePhysicalSchemata(declared, absent);
+			expect(
+				await migrate(diff, shadowed(generatePhysicalMigrationSQL)),
+			).toBeUndefined();
+			expect(await rows(types)).toEqual([
+				{ schema: other },
+				{ schema: 'public' },
+			]);
+			expect(
+				await migrate(diff, shadowed(generatePhysicalDownSQL)),
+			).toBeUndefined();
+			expect(await rows(types)).toEqual([{ schema: other }]);
+		});
+
+		it('is the type of a column that the same UP adds, with the label it adds', async () => {
+			await executeDdl([
+				`CREATE TYPE public.${shade} AS ENUM ('red')`,
+				`CREATE TABLE public.${shade}_t (id integer)`,
+			]);
+			const side = (values: string[], columns: ColumnIR[]) =>
+				createPgPhysicalModel({
+					mode: 'physical',
+					schema: 'public',
+					model: new ModelIRImpl(
+						new Map([[`${shade}_t`, table(`${shade}_t`, columns)]]),
+						new Map(),
+						new Map([[shade, { name: shade, values, schema: 'public' }]]),
+					),
+				});
+			try {
+				const refusal = await migrate(
+					comparePhysicalSchemata(
+						side(
+							['red', 'blue'],
+							[
+								integer('id'),
+								{
+									name: 'c',
+									type: 'string',
+									nullable: true,
+									originalDbType: shade,
+									originalDbTypeSchema: 'public',
+								},
+							],
+						),
+						side(['red'], [integer('id')]),
+					),
+					shadowed(generatePhysicalMigrationSQL),
+				);
+				expect(
+					await rows(
+						`SELECT n.nspname AS schema, (SELECT array_agg(enumlabel::text ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = t.oid) AS labels, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.${shade}_t') AND attname = 'c' AND atttypid = t.oid) AS used FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typname = '${shade}' ORDER BY 1`,
+					),
+				).toEqual([
+					{ schema: other, labels: ['own'], used: false },
+					{ schema: 'public', labels: ['red', 'blue'], used: true },
+				]);
+				expect(refusal).toBeUndefined();
+			} finally {
+				await executeDdl([`DROP TABLE public.${shade}_t`]);
+			}
+		});
+	});
+
+	describe('dependents of a removed object', () => {
+		it.each([
+			{
+				name: 'a table read by a view',
+				ddl: [
+					'CREATE TABLE $S.gone (id integer)',
+					'CREATE VIEW $X.reader AS SELECT id FROM $S.gone',
+				],
+				desired: [],
+				kept: "SELECT to_regclass('$X.reader') IS NOT NULL AS kept",
+			},
+			{
+				name: 'a column read by a view',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer, gone integer)',
+					'CREATE VIEW $X.reader AS SELECT gone FROM $S.kept',
+				],
+				desired: [table('kept', [integer('id')])],
+				kept: "SELECT to_regclass('$X.reader') IS NOT NULL AS kept",
+			},
+			{
+				name: 'a table referenced by a foreign key',
+				ddl: [
+					'CREATE TABLE $S.gone (id integer PRIMARY KEY)',
+					'CREATE TABLE $X.child (id integer CONSTRAINT child_fk REFERENCES $S.gone)',
+				],
+				desired: [],
+				kept: "SELECT count(*) = 1 AS kept FROM pg_constraint WHERE conname = 'child_fk' AND connamespace = '$X'::regnamespace",
+			},
+			{
+				name: 'a primary key referenced by a foreign key',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer CONSTRAINT pk_kept PRIMARY KEY)',
+					'CREATE TABLE $X.child (id integer CONSTRAINT child_fk REFERENCES $S.kept)',
+				],
+				desired: [table('kept', [{ ...integer('id'), nullable: false }])],
+				kept: "SELECT count(*) = 1 AS kept FROM pg_constraint WHERE conname = 'child_fk' AND connamespace = '$X'::regnamespace",
+			},
+			{
+				name: 'a sequence read by a default',
+				ddl: [
+					'CREATE SEQUENCE $S.gone',
+					"CREATE TABLE $X.child (id integer DEFAULT nextval('$S.gone'))",
+				],
+				desired: [],
+				kept: "SELECT column_default IS NOT NULL AS kept FROM information_schema.columns WHERE table_schema = '$X' AND table_name = 'child'",
+			},
+			{
+				name: 'a column read by a policy the model does not manage',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer, owner text)',
+					'CREATE POLICY own ON $S.kept USING (owner = current_user)',
+				],
+				desired: [table('kept', [integer('id')])],
+				kept: "SELECT count(*) = 1 AS kept FROM pg_policies WHERE schemaname = '$S' AND policyname = 'own'",
+			},
+		])('refuses to remove $name', async ({ ddl, desired, kept }) => {
+			await executeDdl(ddl.map(at));
+			const refusal = await migrate(
+				await compare(desired, { sequences: new Map() }),
+			);
+			expect(await rows(kept)).toEqual([{ kept: true }]);
+			expect(refusal).toMatchObject({ code: '2BP01' });
 		});
 	});
 });

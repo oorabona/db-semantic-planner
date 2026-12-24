@@ -31,7 +31,9 @@ import {
 	createPgDeclaredAdoptionStep,
 	formatPgIndexRemovalPrecondition,
 	generateMigrationSQL as generateMigrationSQLForPhysicalDiff,
+	getPhase,
 	modelForDeclaredAdoption,
+	needsDataMigration,
 	pgDeclaredAdoptionDeclaration,
 } from '@dbsp/adapter-pgsql/internal';
 import type { InProcessProvenPlan } from '@dbsp/core/internal';
@@ -351,70 +353,17 @@ function changeTargetsDeclaredTable(
 	]).has(change.kind);
 }
 
-/** Keep generator persistence in the same phase order as PostgreSQL migration SQL. */
-function getGeneratorPhase(
-	kind: SchemaDiff['changes'][number]['kind'],
-): number {
-	switch (kind) {
-		case 'drop_foreign_key':
-		case 'drop_check_constraint':
-			return 0;
-		case 'drop_index':
-			return 1;
-		case 'drop_column':
-			return 2;
-		case 'drop_primary_key':
-			return 3;
-		case 'drop_table':
-		case 'drop_enum':
-		case 'drop_extension':
-		case 'drop_sequence':
-			return 4;
-		case 'create_enum':
-		case 'create_extension':
-		case 'create_sequence':
-			return 5;
-		case 'create_table':
-		case 'readdress_table':
-			return 6;
-		case 'add_column':
-			return 7;
-		case 'alter_sequence':
-		case 'alter_column_type':
-		case 'alter_column_nullable':
-		case 'alter_column_default':
-		case 'alter_column_collation':
-		case 'alter_column_identity':
-		case 'alter_column_auto_increment':
-			return 8;
-		case 'alter_column_unique':
-		case 'add_primary_key':
-			return 9;
-		case 'create_index':
-			return 10;
-		case 'add_foreign_key':
-			return 11;
-		case 'alter_foreign_key':
-			return 12;
-		case 'add_check_constraint':
-			return 13;
-		case 'alter_enum_add_value':
-			return 14;
-		case 'add_comment':
-		case 'drop_comment':
-			return 15;
-		case 'validate_constraint':
-			return 16;
-		case 'foreign_key_not_enforced':
-		case 'foreign_key_name_mismatch':
-			return 16;
-		case 'enable_rls':
-		case 'disable_rls':
-			return 17;
-		case 'create_policy':
-		case 'drop_policy':
-			return 18;
-	}
+/**
+ * Managed steps run in the order of generated migration SQL, except that a
+ * removed enum goes before the column changes: its own step converts the columns
+ * that use it.
+ */
+function stepOrder(change: SchemaDiff['changes'][number]): number {
+	if (change.meta?.lookupReplacement !== undefined)
+		return getPhase('create_index') + 0.5;
+	return change.kind === 'drop_enum'
+		? getPhase('alter_column_type') - 0.5
+		: getPhase(change.kind);
 }
 
 function requiredAdoptionIdentity(
@@ -603,7 +552,7 @@ export async function runGeneratorPlan(input: {
 	}
 	const { pool } = await createDbConnection(input.db);
 	try {
-		const diff = await comparePgDatabaseSchema(
+		const compared = await comparePgDatabaseSchema(
 			createPgAdapter(pool),
 			physical.model,
 			{
@@ -616,6 +565,13 @@ export async function runGeneratorPlan(input: {
 				ignoreUnmanagedExtensions: true,
 			},
 		);
+		// An undeclared partition of a table that stays is reported, never changed.
+		const diff: SchemaDiff = {
+			...compared,
+			changes: compared.changes.filter(
+				({ kind }) => kind !== 'undeclared_partition',
+			),
+		};
 		const declaredLifecycleWork = [...loaded.model.tables.values()].some(
 			(table) =>
 				table.adopt === true ||
@@ -735,12 +691,14 @@ export async function runGeneratorPlan(input: {
 				return refuseAdoptionCombination(operation);
 			}
 		}
-		// A blocking foreign-key state refuses the plan with its repair. A table under a reviewed replacement never
+		// A change only a data migration can make refuses the plan with its details, and
+		// a blocking foreign-key state with its repair. A table under a reviewed replacement never
 		// carries one here: a diagnosed foreign key is declared, and its replacement was refused at planning.
 		const blocking = executableDiff.changes.find(
 			(change) =>
 				change.kind === 'foreign_key_not_enforced' ||
-				change.kind === 'foreign_key_name_mismatch',
+				change.kind === 'foreign_key_name_mismatch' ||
+				needsDataMigration(change),
 		);
 		if (blocking)
 			throw new Error(`generator planning refuses ${blocking.details}`);
@@ -806,12 +764,8 @@ export async function runGeneratorPlan(input: {
 			automaticByTable.set(change.table, indexes);
 			return false;
 		});
-		const phase = (change: SchemaDiff['changes'][number]) =>
-			change.meta?.lookupReplacement === undefined
-				? getGeneratorPhase(change.kind)
-				: getGeneratorPhase('create_index') + 0.5;
 		const phaseOrderedChanges = [...standaloneChanges].sort(
-			(left, right) => phase(left) - phase(right),
+			(left, right) => stepOrder(left) - stepOrder(right),
 		);
 		const referencedKeyConflicts =
 			collectReferencedKeyRemovalConflicts(phaseOrderedChanges);
@@ -844,7 +798,7 @@ export async function runGeneratorPlan(input: {
 								includeDestructive: true,
 								schemaName: schema,
 								fkAutoIndex: physical.fkAutoIndex,
-								separateIndexReplacementSteps: true,
+								managedStep: true,
 							},
 						),
 			...(change.kind === 'readdress_table' && change.meta?.readdress

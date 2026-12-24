@@ -20,6 +20,7 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
+import type { TableCatalogIR } from '@dbsp/types/internal';
 import { renderCheckConstraintClause } from '../check-expression.js';
 import {
 	isEngineCanonicalCheck,
@@ -62,6 +63,7 @@ import {
 } from './index-render.js';
 import {
 	formatSqlDefault,
+	qualifyEnumType,
 	quoteCollation,
 	quoteExtensionName,
 	quoteIdent,
@@ -72,9 +74,12 @@ import { renderPolicyClauses } from './policy-clauses.js';
 import { escapeCanonicalSqlLiterals } from './rendered-sql.js';
 import {
 	collectReferencedKeyRemovalConflicts,
+	DataMigrationRequiredError,
+	type EnumColumnTransition,
 	indexComparisonKey,
 	isManagedIndex,
 	type LiveForeignKeyState,
+	needsDataMigration,
 	ReferencedKeyRemovalError,
 	type SchemaChange,
 	type SchemaDiff,
@@ -111,18 +116,6 @@ function qualifyTable(table: string, schemaName?: string): string {
 	return schemaName
 		? `${quoteIdent(schemaName, 'schema')}.${quoteIdent(table, 'table')}`
 		: quoteIdent(table, 'table');
-}
-
-function qualifyEnumType(enumDef: EnumIR, schemaName?: string): string {
-	const effectiveSchema = schemaName ?? enumDef.schema;
-	if (
-		effectiveSchema &&
-		effectiveSchema !== 'public' &&
-		effectiveSchema !== 'pg_catalog'
-	) {
-		return `${quoteIdent(effectiveSchema, 'alias')}.${quoteIdent(enumDef.name, 'alias')}`;
-	}
-	return quoteIdent(enumDef.name, 'alias');
 }
 
 function buildDoBlock(body: string): string {
@@ -346,8 +339,11 @@ export interface MigrationSQLOptions {
 	 * declaration-level decision to emit an automatic FK index.
 	 */
 	readonly fkAutoIndexCoverage?: ModelIR;
-	/** The managed runner enforces the prerequisite between its own steps. */
-	readonly separateIndexReplacementSteps?: boolean;
+	/**
+	 * Render one change for the managed runner, which orders its own steps and
+	 * reads its own removal authority before each one.
+	 */
+	readonly managedStep?: boolean;
 	/** Dialect capabilities — unsupported index features throw during migration SQL generation */
 	readonly dialectCapabilities?: DialectCapabilities;
 }
@@ -385,6 +381,7 @@ function isChangeSupported(
 	switch (change.kind) {
 		case 'create_enum':
 		case 'drop_enum':
+		case 'enum_value_removal':
 		case 'alter_enum_add_value':
 			return caps.supportsDDLEnumTypes === true;
 		case 'create_extension':
@@ -576,6 +573,8 @@ function changesAppliedByUp(
 			options?.fkAutoIndex !== false ||
 			change.meta?.automaticForeignKeyIndex !== true,
 	);
+	const unsupported = supportedChanges.filter(needsDataMigration);
+	if (unsupported.length > 0) throw new DataMigrationRequiredError(unsupported);
 	if (!includeDestructive)
 		assertNoRetainedLookupAddressReuse(
 			diff.changes,
@@ -619,7 +618,7 @@ function changesAppliedByUp(
 			`Cannot add partial index ${escapeDiagnosticText(name)} on ${escapeDiagnosticText(conflict.table)}: an index of that name already exists; give the new partial index a distinct name`,
 		);
 	}
-	if (options?.separateIndexReplacementSteps) return supportedChanges;
+	if (options?.managedStep) return supportedChanges;
 	const pairedDrops = new Set(
 		[...indexReplacementPairs(supportedChanges).values()].flat(),
 	);
@@ -755,23 +754,9 @@ function buildCreateIndexSpec(
 /**
  * Generate ordered SQL statements from a SchemaDiff.
  *
- * Topological order:
- * 0.  DROP FK/CHECK constraints (must drop before referenced tables)
- * 1.  DROP indexes
- * 2.  DROP columns
- * 3.  DROP primary keys
- * 4.  DROP tables, DROP ENUMs
- * 5.  CREATE ENUMs (must exist before tables that use them)
- * 6.  CREATE tables
- * 7.  ADD columns
- * 8.  ALTER columns (type, nullable, default)
- * 9.  ADD primary keys / column UNIQUE constraints
- * 10. ADD FK constraints (must add after referenced tables exist)
- * 11. ALTER FK (drop + re-add)
- * 12. CREATE indexes
- * 13. ADD CHECK constraints
- * 14. ALTER ENUM ADD VALUE (must be last — has transaction visibility caveats in PG)
- * 15. COMMENT ON TABLE / COLUMN (very last)
+ * The order is the one of `getPhase`. Generated SQL has no CASCADE, so each
+ * object is removed after what the same diff removes or changes away from it,
+ * and PostgreSQL refuses the removal when something else still depends on it.
  */
 export function generateMigrationSQL(
 	diff: SchemaDiff,
@@ -790,52 +775,35 @@ export function generateMigrationSQL(
 			: [],
 	);
 	assertCreateIndexesSupported(createIndexSpecs, indexContext);
-	const paired = options?.separateIndexReplacementSteps
+	const paired = options?.managedStep
 		? new Map<SchemaChange, SchemaChange[]>()
 		: indexReplacementPairs(changes);
 	const pairedDrops = new Set([...paired.values()].flat());
 
-	// Group changes by phase for topological ordering
-	const phases: SchemaChange[][] = [
-		[], // 0: drop FK, drop CHECK
-		[], // 1: drop index
-		[], // 2: drop column
-		[], // 3: drop PK
-		[], // 4: drop table, drop ENUM
-		[], // 5: create ENUM
-		[], // 6: create table
-		[], // 7: add column
-		[], // 8: alter column
-		[], // 9: add PK / column UNIQUE constraint
-		[], // 10: create index
-		[], // 11: add FK
-		[], // 12: alter FK (drop + re-add)
-		[], // 13: add CHECK constraint
-		[], // 14: alter ENUM add value (must be after CREATE TABLE, outside transaction)
-		[], // 15: COMMENT ON TABLE / COLUMN
-		[], // 16: VALIDATE CONSTRAINT (after FK/CHECK added with NOT VALID)
-		[], // 17: ENABLE/DISABLE ROW LEVEL SECURITY
-		[], // 18: CREATE/DROP POLICY
-	];
-
-	for (const change of changes) {
-		const phase = getPhase(change.kind);
-		phases[phase]!.push(change);
-	}
+	const phases = groupByPhase(changes);
+	const transitions = enumTransitions(changes);
+	const absorbed = changesInTransitions(changes, transitions);
 
 	// Generate SQL in phase order
 	const statements: string[] = [];
 	const scope = createSchemaScopeAccumulator();
-	for (const phase of phases) {
+	for (const [number, phase] of phases.entries()) {
+		if (number === COLUMN_CHANGE_PHASE)
+			for (const transition of transitions)
+				statements.push(...enumTransitionSQL(transition, schemaName));
+		const grouped = options?.managedStep
+			? new Map<SchemaChange, string | undefined>()
+			: groupedRemovals(phase, number, schemaName);
 		for (const change of phase) {
-			if (pairedDrops.has(change)) continue;
+			if (pairedDrops.has(change) || absorbed.has(change)) continue;
 			const drops = paired.get(change);
-			const sql =
-				drops === undefined
+			const sql = grouped.has(change)
+				? grouped.get(change)
+				: drops === undefined
 					? changeToUpSQL(change, schemaName, indexContext)
 					: replacementSQL(change, drops, schemaName, indexContext, 'up');
 			if (sql) {
-				const preconditions = options?.separateIndexReplacementSteps
+				const preconditions = options?.managedStep
 					? []
 					: (drops ?? [change]).flatMap((drop) => {
 							if (drop.meta?.protectedIndexRemoval !== true) return [];
@@ -866,69 +834,279 @@ export function generateMigrationSQL(
 
 export function getPhase(kind: SchemaChange['kind']): number {
 	switch (kind) {
+		// What reads the tables, columns and keys removed next
+		case 'drop_policy':
 		case 'drop_foreign_key':
 		case 'drop_check_constraint':
 			return 0;
 		case 'drop_index':
 			return 1;
-		case 'drop_column':
-			return 2;
-		case 'drop_primary_key':
-			return 3;
 		case 'drop_table':
-		case 'drop_enum':
-		case 'drop_extension':
-		case 'drop_sequence':
+			return 2;
+		case 'drop_column':
+			return 3;
+		case 'drop_primary_key':
 			return 4;
 		case 'create_enum':
 		case 'create_extension':
 		case 'create_sequence':
 			return 5;
 		case 'alter_sequence':
-			return 8;
-		case 'create_table':
-		case 'readdress_table':
-			return 6;
-		case 'add_column':
-			return 7;
 		case 'alter_column_type':
 		case 'alter_column_nullable':
 		case 'alter_column_default':
 		case 'alter_column_collation':
 		case 'alter_column_identity':
 		case 'alter_column_auto_increment':
+			return COLUMN_CHANGE_PHASE;
+		// After the column changes that stop using them, and before the creations
+		// that can take their names
+		case 'drop_enum':
+		case 'drop_extension':
+		case 'drop_sequence':
+			return UNUSED_OBJECT_PHASE;
+		case 'create_table':
+		case 'readdress_table':
 			return 8;
+		case 'add_column':
+			return 9;
 		case 'alter_column_unique':
 		case 'add_primary_key':
-			return 9;
-		case 'create_index':
 			return 10;
-		case 'add_foreign_key':
+		case 'create_index':
 			return 11;
-		case 'alter_foreign_key':
+		case 'add_foreign_key':
 			return 12;
-		case 'add_check_constraint':
+		case 'alter_foreign_key':
 			return 13;
-		case 'alter_enum_add_value':
+		case 'add_check_constraint':
 			return 14;
+		case 'alter_enum_add_value':
+			// After CREATE TABLE: the label cannot be used in the same transaction
+			return 15;
 		case 'add_comment':
 		case 'drop_comment':
-			return 15;
+			return 16;
 		case 'validate_constraint':
 			// Runs after add_foreign_key / add_check_constraint so the constraint exists
-			return 16;
+			return 17;
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
-			return 16;
+		case 'partition_change':
+		case 'undeclared_partition':
+		case 'enum_value_removal':
+			return 17;
 		case 'enable_rls':
 		case 'disable_rls':
 			// After table is created / indexes set up
-			return 17;
-		case 'create_policy':
-		case 'drop_policy':
-			// After RLS is enabled
 			return 18;
+		case 'create_policy':
+			// After RLS is enabled
+			return LAST_PHASE;
 	}
+}
+
+const COLUMN_CHANGE_PHASE = 6;
+const UNUSED_OBJECT_PHASE = 7;
+const LAST_PHASE = 19;
+
+function groupByPhase(changes: readonly SchemaChange[]): SchemaChange[][] {
+	const phases = Array.from(
+		{ length: LAST_PHASE + 1 },
+		(): SchemaChange[] => [],
+	);
+	const removedExtensions = new Set(
+		changes.flatMap((change) =>
+			change.kind === 'drop_extension' ? [change.meta?.extension] : [],
+		),
+	);
+	for (const change of changes) {
+		// A table that belongs to a removed extension goes with it.
+		const extension =
+			change.kind === 'drop_table'
+				? tableCatalog(change)?.extension
+				: undefined;
+		const phase =
+			extension !== undefined && removedExtensions.has(extension)
+				? UNUSED_OBJECT_PHASE
+				: getPhase(change.kind);
+		phases[phase]!.push(change);
+	}
+	return phases;
+}
+
+function tableCatalog(change: SchemaChange): TableCatalogIR | undefined {
+	return change.meta?.catalog as TableCatalogIR | undefined;
+}
+
+// ============================================================================
+// Grouped removals
+// ============================================================================
+
+/**
+ * One statement for all the tables, and one for all the extensions, of a phase:
+ * PostgreSQL then accepts the dependencies between them. The first change of a
+ * group carries the statement, the others render nothing.
+ */
+function groupedRemovals(
+	phase: readonly SchemaChange[],
+	number: number,
+	schemaName: string | undefined,
+): Map<SchemaChange, string | undefined> {
+	const grouped = new Map<SchemaChange, string | undefined>();
+	const tables = phase.filter(({ kind }) => kind === 'drop_table');
+	if (number === getPhase('drop_table')) {
+		for (const change of tables) grouped.set(change, undefined);
+		if (tables[0])
+			grouped.set(
+				tables[0],
+				dropTablesSQL(
+					tables.map(({ table }) => qualifyTable(table, schemaName)),
+					tables.every((change) => {
+						const catalog = tableCatalog(change);
+						return (
+							catalog?.partitioned === false && catalog.ancestors.length === 0
+						);
+					}),
+				),
+			);
+	}
+	const extensions = phase.filter(({ kind }) => kind === 'drop_extension');
+	for (const change of extensions) grouped.set(change, undefined);
+	if (extensions[0])
+		grouped.set(
+			extensions[0],
+			`DROP EXTENSION ${extensions.map(({ meta }) => quoteExtensionName(meta?.extension as string)).join(', ')};`,
+		);
+	return grouped;
+}
+
+/** The DOWN counterpart: one statement for all the tables, one for all the extensions. */
+function groupedCreations(
+	phase: readonly SchemaChange[],
+	schemaName: string | undefined,
+): Map<SchemaChange, string | undefined> {
+	const grouped = new Map<SchemaChange, string | undefined>();
+	const tables = phase.filter(({ kind }) => kind === 'create_table');
+	for (const change of tables) grouped.set(change, undefined);
+	if (tables[0])
+		grouped.set(
+			tables[0],
+			dropTablesSQL(
+				tables.map(({ table }) => qualifyTable(table, schemaName)),
+				false,
+			),
+		);
+	const extensions = phase.filter(({ kind }) => kind === 'create_extension');
+	for (const change of extensions) grouped.set(change, undefined);
+	if (extensions[0])
+		grouped.set(
+			extensions[0],
+			`DROP EXTENSION IF EXISTS ${extensions.map(({ meta }) => quoteExtensionName(meta?.extension as string)).join(', ')};`,
+		);
+	return grouped;
+}
+
+/**
+ * Drop tables, and never a partition the caller did not name. PostgreSQL drops
+ * the partitions of a table with it, and the rows of a partition disappear from
+ * its parent, both without CASCADE. Unless every table is known as ordinary, the
+ * statement locks the tables, reads their partitions and ancestors, and refuses
+ * when one is not named. A missing table is ignored there.
+ *
+ * The partition functions and `pg_identify_object` read the current catalogue,
+ * where a SELECT on it would use the snapshot of a REPEATABLE READ transaction.
+ */
+function dropTablesSQL(tables: readonly string[], ordinary: boolean): string {
+	if (ordinary) return `DROP TABLE ${tables.join(', ')};`;
+	return buildDoBlock(`DECLARE
+  present text[];
+  others text;
+BEGIN
+  SELECT pg_catalog.array_agg(name ORDER BY position) INTO present
+    FROM pg_catalog.unnest(ARRAY[${tables.map(sqlStringLiteral).join(', ')}]::text[]) WITH ORDINALITY AS planned(name, position)
+   WHERE pg_catalog.to_regclass(name) IS NOT NULL;
+  IF present IS NULL THEN RETURN; END IF;
+  EXECUTE 'LOCK TABLE ' || pg_catalog.array_to_string(present, ', ') || ' IN ACCESS EXCLUSIVE MODE';
+  SELECT pg_catalog.string_agg(object.identity, ', ' ORDER BY object.identity) INTO others
+    FROM (
+      SELECT tree.relid FROM pg_catalog.unnest(present::regclass[]) AS named(relid), pg_catalog.pg_partition_tree(named.relid) AS tree
+      UNION
+      SELECT ancestor.relid FROM pg_catalog.unnest(present::regclass[]) AS named(relid), pg_catalog.pg_partition_ancestors(named.relid) AS ancestor(relid)
+    ) AS related, pg_catalog.pg_identify_object('pg_catalog.pg_class'::regclass, related.relid, 0) AS object
+   WHERE related.relid <> ALL (present::regclass[]);
+  IF others IS NOT NULL THEN
+    RAISE EXCEPTION USING
+      ERRCODE = '2BP01',
+      MESSAGE = pg_catalog.format('cannot drop %s: this migration does not remove %s', pg_catalog.array_to_string(present, ', '), others),
+      HINT = 'Use ALTER TABLE ... DETACH PARTITION to keep a partition without its parent.';
+  END IF;
+  EXECUTE 'DROP TABLE ' || pg_catalog.array_to_string(present, ', ');
+END`);
+}
+
+// ============================================================================
+// Column transitions of a removed enum
+// ============================================================================
+
+function enumTransitions(
+	changes: readonly SchemaChange[],
+): readonly EnumColumnTransition[] {
+	return changes.flatMap((change) =>
+		change.kind === 'drop_enum'
+			? ((change.meta?.columnTransitions as
+					| readonly EnumColumnTransition[]
+					| undefined) ?? [])
+			: [],
+	);
+}
+
+/** The column's own changes that its transition already makes. */
+function changesInTransitions(
+	changes: readonly SchemaChange[],
+	transitions: readonly EnumColumnTransition[],
+): ReadonlySet<SchemaChange> {
+	return new Set(
+		changes.filter(
+			({ kind, table, column }) =>
+				(kind === 'alter_column_type' ||
+					kind === 'alter_column_collation' ||
+					kind === 'alter_column_default') &&
+				transitions.some(
+					(transition) =>
+						transition.column.name === column &&
+						(transition.table === table ||
+							(kind !== 'alter_column_default' &&
+								transition.partitions.includes(table))),
+				),
+		),
+	);
+}
+
+/**
+ * Convert the column once, without its default: the live default still uses the
+ * enum. ONLY leaves the defaults of partitions alone; the type reaches them.
+ */
+function enumTransitionSQL(
+	{ table, column, hasLiveDefault }: EnumColumnTransition,
+	schemaName: string | undefined,
+): string[] {
+	const target = qualifyTable(table, schemaName);
+	const name = quoteIdent(column.name, 'alias');
+	const collation = column.collation
+		? ` COLLATE ${quoteCollation(column.collation)}`
+		: '';
+	return [
+		...(hasLiveDefault
+			? [`ALTER TABLE ONLY ${target} ALTER COLUMN ${name} DROP DEFAULT;`]
+			: []),
+		`ALTER TABLE ${target} ALTER COLUMN ${name} TYPE ${mapColumnType(column, schemaName)}${collation};`,
+		...(column.default === undefined || column.default === null
+			? []
+			: [
+					`ALTER TABLE ONLY ${target} ALTER COLUMN ${name} SET DEFAULT ${formatDefault(column.default)};`,
+				]),
+	];
 }
 
 // ============================================================================
@@ -1242,29 +1420,7 @@ function upDropEnum(
 ): string | undefined {
 	const enumDef = change.meta?.enum as EnumIR;
 	if (!enumDef) return undefined;
-	const enumName = qualifyEnumType(enumDef, schemaName);
-	// Before dropping the type, cast any referencing columns off the enum to
-	// prevent "cannot drop type: still referenced" errors AND to avoid the
-	// trailing CASCADE silently dropping them: a scalar column becomes text, an
-	// array column becomes text[] (with an explicit USING cast, which array type
-	// changes require).
-	const refs = change.meta?.referencingColumns as
-		| Array<{ table: string; column: string; isArray?: boolean }>
-		| undefined;
-	const alterStatements =
-		refs && refs.length > 0
-			? refs.map((ref) => {
-					const column = quoteIdent(ref.column, 'alias');
-					const targetType = ref.isArray ? 'text[]' : 'text';
-					const using = ref.isArray ? ` USING ${column}::text[]` : '';
-					return `ALTER TABLE ${qualifyTable(ref.table, schemaName)} ALTER COLUMN ${column} TYPE ${targetType}${using};`;
-				})
-			: [];
-	// Legacy label-removal diagnostics can emit several drops of the same type.
-	// Retain their guarded output until those diagnostics stop emitting DDL (#1655).
-	const dropType =
-		change.meta?.isValueRemoval === true ? 'DROP TYPE IF EXISTS' : 'DROP TYPE';
-	return [...alterStatements, `${dropType} ${enumName} CASCADE;`].join('\n');
+	return `DROP TYPE ${qualifyEnumType(enumDef, schemaName)};`;
 }
 
 function upAlterColumnCollation(
@@ -1344,12 +1500,18 @@ function changeToUpSQL(
 			// statement that could bypass that protocol.
 			return undefined;
 		case 'drop_table':
-			// An earlier drop of the partitioned parent can already remove this table.
-			return `DROP TABLE IF EXISTS ${qualifyTable(change.table, schemaName)} CASCADE;`;
+			// An earlier step can already remove this table: the drop of its
+			// partitioned parent, or of the extension it belongs to.
+			return `DROP TABLE IF EXISTS ${qualifyTable(change.table, schemaName)};`;
+		case 'partition_change':
+		case 'enum_value_removal':
+			throw new DataMigrationRequiredError([change]);
+		case 'undeclared_partition':
+			return undefined;
 		case 'add_column':
 			return upAddColumn(change, schemaName);
 		case 'drop_column':
-			return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP COLUMN ${quoteIdent(change.column!, 'alias')} CASCADE;`;
+			return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP COLUMN ${quoteIdent(change.column!, 'alias')};`;
 		case 'alter_column_type':
 			return upAlterColumnType(change, schemaName);
 		case 'alter_column_nullable':
@@ -1369,7 +1531,7 @@ function changeToUpSQL(
 					() => pgPrimaryKeyName(change.table),
 				),
 				'alias',
-			)} CASCADE;`;
+			)};`;
 		case 'add_foreign_key': {
 			const fk = change.meta?.fk as ForeignKeyIR;
 			return fk ? generateAddFKSQL(change.table, fk, schemaName) : undefined;
@@ -1430,8 +1592,7 @@ function changeToUpSQL(
 		case 'drop_extension': {
 			const ext = change.meta?.extension as string;
 			if (ext == null) return undefined;
-			// An earlier extension drop can cascade to this dependent extension.
-			return `DROP EXTENSION IF EXISTS ${quoteExtensionName(ext)} CASCADE;`;
+			return `DROP EXTENSION IF EXISTS ${quoteExtensionName(ext)};`;
 		}
 		case 'create_sequence': {
 			const seq = change.meta?.sequence as SequenceIR;
@@ -1458,7 +1619,7 @@ function changeToUpSQL(
 			const seq = change.meta?.sequence as SequenceIR;
 			// An earlier extension drop can already remove its member sequence.
 			return seq
-				? `DROP SEQUENCE IF EXISTS ${upSequenceName(schemaName, seq)} CASCADE;`
+				? `DROP SEQUENCE IF EXISTS ${upSequenceName(schemaName, seq)};`
 				: undefined;
 		}
 		case 'enable_rls':
@@ -1473,7 +1634,6 @@ function changeToUpSQL(
 		}
 		case 'drop_policy': {
 			const policy = change.meta?.policy as PolicyIR;
-			// An earlier DROP COLUMN can cascade to a policy that uses the column.
 			return policy
 				? `DROP POLICY IF EXISTS ${quoteIdent(policy.name, 'alias')} ON ${qualifyTable(change.table, schemaName)};`
 				: undefined;
@@ -1495,11 +1655,18 @@ function changeToDownSQL(
 	// removal, warning, missing metadata, or uncertain reversal stays destructive.
 	switch (change.kind) {
 		case 'create_table':
-			// A partial UP may have stopped before creating the table.
+			// A partial UP may have stopped before creating the table, and nothing
+			// proves that this one was created by it.
 			return {
-				sql: `DROP TABLE IF EXISTS ${qualifyTable(change.table, schemaName)} CASCADE;`,
+				sql: dropTablesSQL([qualifyTable(change.table, schemaName)], false),
 				destructive: true,
 			};
+
+		case 'partition_change':
+		case 'enum_value_removal':
+			throw new DataMigrationRequiredError([change]);
+		case 'undeclared_partition':
+			return { sql: undefined, destructive: false };
 
 		case 'readdress_table':
 			return {
@@ -1515,7 +1682,7 @@ function changeToDownSQL(
 
 		case 'add_column':
 			return {
-				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP COLUMN ${quoteIdent(change.column!, 'alias')} CASCADE;`,
+				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP COLUMN ${quoteIdent(change.column!, 'alias')};`,
 				destructive: true,
 			};
 
@@ -1565,7 +1732,11 @@ function changeToDownSQL(
 		}
 
 		case 'alter_column_default': {
-			const oldDefault = change.meta?.oldDefault;
+			// The comparison records an absent default as an own `undefined`.
+			const oldDefault =
+				change.meta !== undefined && 'oldDefault' in change.meta
+					? (change.meta.oldDefault ?? null)
+					: undefined;
 			if (oldDefault === undefined) {
 				return {
 					sql: `-- WARNING: Cannot reverse alter_column_default "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(change.column)}" -- missing migration metadata`,
@@ -1623,7 +1794,7 @@ function changeToDownSQL(
 						() => pgPrimaryKeyName(change.table),
 					),
 					'alias',
-				)} CASCADE;`,
+				)};`,
 				destructive: true,
 			};
 		}
@@ -1657,7 +1828,7 @@ function changeToDownSQL(
 			const constraintName = declaredForeignKeyAddress(change.table, fk);
 			// UP may have stopped before adding this foreign key to an existing table.
 			return {
-				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName} CASCADE;`,
+				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName};`,
 				destructive: true,
 			};
 		}
@@ -1798,7 +1969,7 @@ function changeToDownSQL(
 			const enumName = qualifyEnumType(enumDef, schemaName);
 			// A partial UP may have stopped before creating the enum.
 			return {
-				sql: `DROP TYPE IF EXISTS ${enumName} CASCADE;`,
+				sql: `DROP TYPE IF EXISTS ${enumName};`,
 				destructive: true,
 			};
 		}
@@ -1967,7 +2138,7 @@ function changeToDownSQL(
 			// A partial UP may leave the extension absent. Its ownership is
 			// independent of this guard (#1586).
 			return {
-				sql: `DROP EXTENSION IF EXISTS ${quoteExtensionName(ext)} CASCADE;`,
+				sql: `DROP EXTENSION IF EXISTS ${quoteExtensionName(ext)};`,
 				destructive: true,
 			};
 		}
@@ -1991,7 +2162,7 @@ function changeToDownSQL(
 				: quoteIdent(seq.name, 'alias');
 			// A partial UP may have stopped before creating the sequence.
 			return {
-				sql: `DROP SEQUENCE IF EXISTS ${seqName} CASCADE;`,
+				sql: `DROP SEQUENCE IF EXISTS ${seqName};`,
 				destructive: true,
 			};
 		}
@@ -2088,7 +2259,8 @@ function changeToDownSQL(
  * Generate ordered DOWN SQL statements from a SchemaDiff.
  *
  * Reverses the topological order used in UP migrations:
- * phases run in descending order (18, 17, ..., 0).
+ * phases run in descending order, so what the UP created goes after what the
+ * same UP made use it.
  *
  * Irreversible drops with missing or unmanaged metadata produce SQL WARNING
  * comments instead of reconstructing the dropped object.
@@ -2114,48 +2286,19 @@ export function generateDownMigrationSQL(
 	const schemaName = options?.schemaName;
 	const includeDestructive = options?.includeDestructive ?? true;
 
-	// Group changes by phase for topological ordering
-	const phases: SchemaChange[][] = [
-		[], // 0: drop FK, drop CHECK
-		[], // 1: drop index
-		[], // 2: drop column
-		[], // 3: drop PK
-		[], // 4: drop table, drop ENUM
-		[], // 5: create ENUM
-		[], // 6: create table
-		[], // 7: add column
-		[], // 8: alter column
-		[], // 9: add PK / column UNIQUE constraint
-		[], // 10: create index
-		[], // 11: add FK
-		[], // 12: alter FK (drop + re-add)
-		[], // 13: add CHECK constraint
-		[], // 14: alter ENUM add value
-		[], // 15: comments
-		[], // 16: VALIDATE CONSTRAINT
-		[], // 17: ENABLE/DISABLE ROW LEVEL SECURITY
-		[], // 18: CREATE/DROP POLICY
-	];
-
 	// DOWN mirrors UP's filter first: rollback may only reverse changes the
 	// forward migration actually applied. It still applies its own rollback-side
 	// destructiveness filter below.
 	const changes = changesAppliedByUp(diff, options);
 	const indexContext = indexContextFromOptions(options);
 
-	for (const change of changes) {
-		const phase = getPhase(change.kind);
-		phases[phase]!.push(change);
-	}
+	const phases = groupByPhase(changes);
 
 	// Generate SQL in reverse phase order. Within a phase, keep FORWARD change order
 	// so dependent restores run in sequence — e.g. a column's type must be restored
 	// before its default (a default is validated against the current column type),
 	// and compareColumnDetails emits type before default, so forward is correct on
-	// the way down too. The policy phase is the exception: a same-name policy change
-	// is emitted UP as drop-then-create, so its DOWN must DROP the new policy before
-	// re-CREATE-ing the old one — reverse only that phase so DROP precedes CREATE.
-	const policyPhase = getPhase('create_policy');
+	// the way down too.
 	const paired = includeDestructive
 		? indexReplacementPairs(changes)
 		: new Map<SchemaChange, SchemaChange[]>();
@@ -2164,13 +2307,13 @@ export function generateDownMigrationSQL(
 	const scope = createSchemaScopeAccumulator();
 	let destructive = false;
 	for (let i = phases.length - 1; i >= 0; i--) {
-		const phaseChanges =
-			i === policyPhase ? [...phases[i]!].reverse() : phases[i]!;
-		for (const change of phaseChanges) {
+		const grouped = groupedCreations(phases[i]!, schemaName);
+		for (const change of phases[i]!) {
 			if (pairedDrops.has(change)) continue;
 			const drops = paired.get(change);
-			const down =
-				drops === undefined
+			const down = grouped.has(change)
+				? { sql: grouped.get(change), destructive: true }
+				: drops === undefined
 					? changeToDownSQL(change, schemaName, indexContext)
 					: {
 							sql: replacementSQL(

@@ -78,6 +78,10 @@ export type ChangeKind =
 	| 'create_table'
 	| 'drop_table'
 	| 'readdress_table'
+	// Diagnostic-only: needs a data migration, refuses to render
+	| 'partition_change'
+	// Diagnostic-only: left in place, renders no SQL
+	| 'undeclared_partition'
 	// Columns
 	| 'add_column'
 	| 'drop_column'
@@ -106,6 +110,8 @@ export type ChangeKind =
 	| 'create_enum'
 	| 'alter_enum_add_value'
 	| 'drop_enum'
+	// Diagnostic-only: needs a data migration, refuses to render
+	| 'enum_value_removal'
 	// Column enhancements
 	| 'alter_column_collation'
 	| 'alter_column_identity'
@@ -316,6 +322,34 @@ export class ReferencedKeyRemovalError extends Error {
 	}
 }
 
+/** Whether a change can only be made by a data migration the caller writes. */
+export function needsDataMigration({ kind }: SchemaChange): boolean {
+	return kind === 'partition_change' || kind === 'enum_value_removal';
+}
+
+/**
+ * Refusal raised when UP or DOWN SQL is rendered from a diff with a change that
+ * only a hand-written data migration can make.
+ */
+export class DataMigrationRequiredError extends Error {
+	constructor(public readonly changes: readonly SchemaChange[]) {
+		super(
+			`${changes.map(({ details }) => details).join('\n')}\nWrite this data migration by hand, or pass includeDestructive: false to render the rest of the diff without its removals.`,
+		);
+		this.name = 'DataMigrationRequiredError';
+	}
+}
+
+/** What a removed enum's rendering does to a declared column that uses it. */
+export interface EnumColumnTransition {
+	readonly table: string;
+	/** The declared column. */
+	readonly column: ColumnIR;
+	readonly hasLiveDefault: boolean;
+	/** Declared partitions whose column PostgreSQL converts with this one. */
+	readonly partitions: readonly string[];
+}
+
 export class PgNamedForeignKeyPlanRefusal extends Error {
 	constructor(
 		readonly changes: readonly SchemaChange[],
@@ -421,7 +455,7 @@ export function compareSchemata(
 	// 0. Compare ENUM types (schema-level, before tables)
 	if (sup(caps?.supportsDDLEnumTypes)) {
 		assertDeclaredEnumMapIdentity(schema.enums);
-		compareEnums(schema, db, changes);
+		compareEnums(schema, db, schemaTables, dbTables, changes);
 	}
 
 	// 0a. Compare extensions (schema-level)
@@ -648,20 +682,40 @@ export function compareSchemata(
 		}
 	}
 
-	// 2. Tables that exist in DB but not in schema → drop_table
-	for (const [name] of dbTables) {
-		if (
-			!schemaTables.has(name) &&
-			!externalTables.has(name) &&
-			!readdressSources.has(name)
-		) {
+	// 2. Tables that exist in DB but not in schema → drop_table, unless the table
+	// is a partition of one that stays: dropping it would remove that table's rows.
+	const undeclaredTables = new Set(
+		[...dbTables.keys()].filter(
+			(name) =>
+				!schemaTables.has(name) &&
+				!externalTables.has(name) &&
+				!readdressSources.has(name),
+		),
+	);
+	for (const name of undeclaredTables) {
+		const catalog = dbTables.get(name)?.catalog;
+		const kept = catalog?.ancestors.find(
+			(ancestor) =>
+				ancestor.schema !== catalog.schema ||
+				!undeclaredTables.has(ancestor.name),
+		);
+		if (kept !== undefined) {
 			changes.push({
-				kind: 'drop_table',
+				kind: 'undeclared_partition',
 				table: name,
-				destructive: true,
-				details: `Drop table "${name}"`,
+				destructive: false,
+				details: `Leave undeclared table "${name}" in place: it is a partition of "${kept.schema}"."${kept.name}", which this diff does not remove`,
+				meta: { ancestor: kept },
 			});
+			continue;
 		}
+		changes.push({
+			kind: 'drop_table',
+			table: name,
+			destructive: true,
+			details: `Drop table "${name}"`,
+			...(catalog === undefined ? {} : { meta: { catalog } }),
+		});
 	}
 
 	if (namedLogicalPlan) assertNamedForeignKeyPlan(changes);
@@ -1417,8 +1471,8 @@ function normalizePK(pk: string | readonly string[] | undefined): string[] {
 // ============================================================================
 
 function assertNamedForeignKeyPlan(changes: readonly SchemaChange[]): void {
-	// A schema snapshot cannot see every inbound FK. The renderer uses CASCADE
-	// for table and column drops, so neither operation is safe on this path.
+	// A schema snapshot cannot see every inbound FK, so this path does not plan
+	// the removal of a table or a column another one may reference.
 	const rejected = changes.filter(
 		({ kind }) =>
 			kind === 'drop_foreign_key' ||
@@ -1446,7 +1500,7 @@ function assertNamedForeignKeyPlan(changes: readonly SchemaChange[]): void {
 			: `column ${table}.${escapeDiagnosticText(first.column)}`;
 	throw new PgNamedForeignKeyPlanRefusal(
 		rejected,
-		`Named foreign key plan cannot remove ${object} with CASCADE`,
+		`Named foreign key plan cannot remove ${object}`,
 	);
 }
 
@@ -2342,8 +2396,8 @@ function compareComments(
 /**
  * Compare partition configs between schema and DB.
  * PostgreSQL does not support ALTER TABLE ... SET PARTITION STRATEGY.
- * Any mismatch (add, remove, or change) requires DROP + CREATE.
- * We emit a destructive drop_table change with isPartitionChange=true as a marker.
+ * Any mismatch (add, remove, or change) needs a data migration, so the change
+ * is a diagnostic that carries no SQL.
  */
 function comparePartitions(
 	schema: TableIR,
@@ -2353,41 +2407,22 @@ function comparePartitions(
 	const sp = schema.partition as PartitionIR | undefined;
 	const dp = db.partition as PartitionIR | undefined;
 
-	if (!sp && !dp) return; // Neither has partition — nothing to do
+	const live = describePartitioning(dp);
+	const declared = describePartitioning(sp);
+	if (live === declared) return;
+	changes.push({
+		kind: 'partition_change',
+		table: schema.name,
+		destructive: true,
+		details: `Cannot change the partitioning of "${schema.name}" from ${live} to ${declared}: PostgreSQL cannot do it in place, and the rows would have to be copied to a new table`,
+		meta: { from: dp, to: sp },
+	});
+}
 
-	if (sp && dp) {
-		// Both have partition — check if config matches
-		const sameStrategy = sp.strategy === dp.strategy;
-		const sameCols = sp.columns.join(',') === dp.columns.join(',');
-		if (!sameStrategy || !sameCols) {
-			changes.push({
-				kind: 'drop_table',
-				table: schema.name,
-				destructive: true,
-				details: `Cannot alter partition strategy of "${schema.name}" (${dp.strategy} → ${sp.strategy}). Requires DROP + CREATE (data migration needed).`,
-				meta: { isPartitionChange: true },
-			});
-		}
-		// Same config → no change needed
-	} else if (sp && !dp) {
-		// Adding partition to non-partitioned table
-		changes.push({
-			kind: 'drop_table',
-			table: schema.name,
-			destructive: true,
-			details: `Cannot add partition to existing table "${schema.name}". Requires DROP + CREATE (data migration needed).`,
-			meta: { isPartitionChange: true },
-		});
-	} else {
-		// Removing partition from partitioned table
-		changes.push({
-			kind: 'drop_table',
-			table: schema.name,
-			destructive: true,
-			details: `Cannot remove partition from existing table "${schema.name}". Requires DROP + CREATE (data migration needed).`,
-			meta: { isPartitionChange: true },
-		});
-	}
+function describePartitioning(partition: PartitionIR | undefined): string {
+	return partition === undefined
+		? 'none'
+		: `${partition.strategy} (${partition.columns.join(', ')})`;
 }
 
 function compareCheckConstraints(
@@ -2506,6 +2541,8 @@ function normalizeCheckForDiff(
 function compareEnums(
 	schema: ModelIR,
 	db: ModelIR,
+	schemaTables: ReadonlyMap<string, TableIR>,
+	dbTables: ReadonlyMap<string, TableIR>,
 	changes: SchemaChange[],
 ): void {
 	const schemaEnums = schema.enums ?? new Map<string, EnumIR>();
@@ -2544,17 +2581,17 @@ function compareEnums(
 					});
 				}
 			}
-			// Values in DB but not in schema → PG limitation, flag as error
-			for (const val of dbEnum.values) {
-				if (!enumDef.values.includes(val)) {
-					changes.push({
-						kind: 'drop_enum',
-						table: '',
-						destructive: true,
-						details: `Cannot remove value '${val}' from enum "${name}" — PostgreSQL limitation. Requires DROP TYPE + CREATE TYPE (data migration needed).`,
-						meta: { enum: dbEnum, removedValue: val, isValueRemoval: true },
-					});
-				}
+			const removedValues = dbEnum.values.filter(
+				(value) => !enumDef.values.includes(value),
+			);
+			if (removedValues.length > 0) {
+				changes.push({
+					kind: 'enum_value_removal',
+					table: '',
+					destructive: true,
+					details: `Cannot remove ${removedValues.map((value) => `'${value}'`).join(', ')} from enum "${name}": PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
+					meta: { enum: dbEnum, removedValues },
+				});
 			}
 		}
 	}
@@ -2562,45 +2599,78 @@ function compareEnums(
 	// Enums in DB but not in schema → drop
 	for (const [name, enumDef] of dbEnums) {
 		if (!schemaEnums.has(name)) {
-			// Scan DB tables for columns still referencing this enum type.
-			// These must be cast to text before the DROP TYPE can succeed.
-			const referencingColumns: Array<{
-				table: string;
-				column: string;
-				isArray?: boolean;
-			}> = [];
-			for (const [tableName, tableIR] of db.tables) {
-				for (const col of tableIR.columns) {
-					// originalDbType may be quoted (`"Status"`) while `name` is a bare
-					// catalog typname; a scalar reference is rewritten to text and an
-					// array reference to text[] before the DROP, so we track the kind.
-					const kind =
-						col.originalDbType !== undefined
-							? enumReferenceKind(
-									col.originalDbType,
-									name,
-									enumDef.schema,
-									col.originalDbTypeSchema,
-								)
-							: null;
-					if (kind !== null) {
-						referencingColumns.push({
-							table: tableName,
-							column: col.name,
-							...(kind === 'array' ? { isArray: true } : {}),
-						});
-					}
-				}
-			}
 			changes.push({
 				kind: 'drop_enum',
 				table: '',
 				destructive: true,
 				details: `Drop enum "${name}"`,
-				meta: { enum: enumDef, referencingColumns },
+				meta: {
+					enum: enumDef,
+					columnTransitions: enumColumnTransitions(
+						enumDef,
+						schemaTables,
+						dbTables,
+					),
+				},
 			});
 		}
 	}
+}
+
+/**
+ * The declared columns to convert before a removed enum goes. PostgreSQL carries
+ * the conversion of a partitioned table to its partitions, so a partition has no
+ * transition of its own. A column the plan does not declare, or still declares
+ * with the enum, is left for PostgreSQL to refuse.
+ */
+function enumColumnTransitions(
+	enumDef: EnumIR,
+	schemaTables: ReadonlyMap<string, TableIR>,
+	dbTables: ReadonlyMap<string, TableIR>,
+): readonly EnumColumnTransition[] {
+	const usesEnum = (column: ColumnIR) =>
+		column.originalDbType !== undefined &&
+		enumReferenceKind(
+			column.originalDbType,
+			enumDef.name,
+			enumDef.schema,
+			column.originalDbTypeSchema,
+		) !== null;
+	const transitions: EnumColumnTransition[] = [];
+	for (const [table, dbTable] of dbTables) {
+		const { catalog } = dbTable;
+		if ((catalog?.ancestors.length ?? 0) > 0) continue;
+		const declaredColumns = schemaTables.get(table)?.columns ?? [];
+		for (const live of dbTable.columns) {
+			const column = declaredColumns.find(({ name }) => name === live.name);
+			// A column still declared with the enum is not converted: PostgreSQL
+			// refuses the removal.
+			if (!usesEnum(live) || !column || usesEnum(column)) continue;
+			const partitions = [...schemaTables].flatMap(([name, partition]) =>
+				dbTables
+					.get(name)
+					?.catalog?.ancestors.some(
+						(ancestor) =>
+							ancestor.name === table && ancestor.schema === catalog?.schema,
+					) &&
+				partition.columns.some(
+					(candidate) =>
+						candidate.name === column.name &&
+						renderColumnDbType(candidate) === renderColumnDbType(column) &&
+						candidate.collation === column.collation,
+				)
+					? [name]
+					: [],
+			);
+			transitions.push({
+				table,
+				column,
+				hasLiveDefault: live.default !== undefined,
+				partitions,
+			});
+		}
+	}
+	return transitions;
 }
 
 // ============================================================================
@@ -2930,6 +3000,7 @@ function buildSummary(changes: readonly SchemaChange[]): DiffSummary {
 			case 'create_enum':
 			case 'alter_enum_add_value':
 			case 'drop_enum':
+			case 'enum_value_removal':
 				// ENUM changes are schema-level; not counted in table/column/index summaries
 				break;
 			case 'alter_column_collation':
@@ -2947,6 +3018,8 @@ function buildSummary(changes: readonly SchemaChange[]): DiffSummary {
 			case 'disable_rls':
 			case 'create_policy':
 			case 'drop_policy':
+			case 'partition_change':
+			case 'undeclared_partition':
 				// Schema-level or metadata changes; not counted in table/column/index/constraint summaries
 				break;
 		}

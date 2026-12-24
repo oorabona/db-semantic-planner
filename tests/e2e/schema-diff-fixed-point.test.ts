@@ -297,7 +297,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 					`ALTER TABLE ${target} ADD COLUMN "note" TEXT;`,
 				]);
 				expect(preview.downSQL).toEqual([
-					`ALTER TABLE ${target} DROP COLUMN "note" CASCADE;`,
+					`ALTER TABLE ${target} DROP COLUMN "note";`,
 					`CREATE INDEX "${manualLookup}" ON ${target} ("parent_id");`,
 				]);
 				await expect(
@@ -2120,7 +2120,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 			expect(statements).toEqual([
 				owner === 'index'
 					? `DROP INDEX IF EXISTS "${SCHEMA}"."by_tag";`
-					: `DROP TABLE IF EXISTS "${SCHEMA}"."old" CASCADE;`,
+					: `DROP TABLE "${SCHEMA}"."old";`,
 				`CREATE INDEX "by_tag" ON "${SCHEMA}"."posts" ("id") WHERE (id > 0);`,
 			]);
 			if (owner === 'table') {
@@ -2142,13 +2142,13 @@ export default { ...schema({}), model: new ModelIRImpl(
 			'primary key',
 			'id integer NOT NULL, CONSTRAINT pk_old PRIMARY KEY (id)',
 			'pk_old',
-			'ALTER TABLE "schema_diff_fixed_point_797"."old" DROP CONSTRAINT IF EXISTS "pk_old" CASCADE;',
+			'ALTER TABLE "schema_diff_fixed_point_797"."old" DROP CONSTRAINT IF EXISTS "pk_old";',
 		],
 		[
 			'column with a unique constraint',
 			'id integer NOT NULL, legacy integer, CONSTRAINT by_tag UNIQUE (id, legacy)',
 			'by_tag',
-			'ALTER TABLE "schema_diff_fixed_point_797"."old" DROP COLUMN "legacy" CASCADE;',
+			'ALTER TABLE "schema_diff_fixed_point_797"."old" DROP COLUMN "legacy";',
 		],
 	])(
 		'reuses an index name after dropping its %s',
@@ -2725,7 +2725,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 				],
 			});
 			expect(generatePhysicalMigrationSQL(diff)).toEqual([
-				'DROP EXTENSION IF EXISTS "pg_trgm" CASCADE;',
+				'DROP EXTENSION "pg_trgm";',
 			]);
 		}
 		for (const diff of await compare(declaration(['hstore']))) {

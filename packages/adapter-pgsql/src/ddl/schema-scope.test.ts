@@ -1,6 +1,7 @@
 import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 import type { ColumnIR, EnumIR, ModelIR, TableIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
+import { guardedDrop } from '../__tests__/helpers/guarded-drop.js';
 import { generateDDL } from './ddl-generator.js';
 import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
 import type { SchemaChange, SchemaDiff } from './schema-diff.js';
@@ -312,7 +313,7 @@ describe('schema-scoped DDL guard', () => {
 );`,
 		]);
 		expect(generateDownSQL(diff, options)).toEqual([
-			'DROP TABLE IF EXISTS "accounts" CASCADE;',
+			guardedDrop(`'"accounts"'`),
 		]);
 	});
 

@@ -1,31 +1,28 @@
 /**
  * DDL Phase: Drop Statements
  *
- * Generates DROP TABLE IF EXISTS ... CASCADE statements.
+ * Generates one DROP TABLE IF EXISTS for all the tables of the schema.
  * Only emitted when includeDropStatements=true.
- * Tables are dropped in reverse order to handle FK dependencies.
  *
  * @module ddl/phases/drop-statements
  */
 
-import { generateDropTable } from '../ddl-generator.js';
+import { generateDropTables } from '../ddl-generator.js';
 import type { PhaseContext } from './types.js';
 
 /**
- * Generate DROP TABLE statements for all tables in reverse dependency order.
+ * Generate the DROP TABLE statement for all tables.
  *
  * @param ctx - Phase context
  * @returns Array of DDL statements (empty if includeDropStatements is false)
  */
 export function generateDropStatementsPhase(ctx: PhaseContext): string[] {
 	const { tables, schemaName, includeDropStatements } = ctx;
-	if (!includeDropStatements) {
+	if (!includeDropStatements || tables.length === 0) {
 		return [];
 	}
-	const statements: string[] = [];
-	for (const table of [...tables].reverse()) {
-		statements.push(generateDropTable(table.name, schemaName));
-	}
-	statements.push(''); // Empty line separator
-	return statements;
+	return [
+		generateDropTables(tables.map(({ name }) => name).reverse(), schemaName),
+		'', // Empty line separator
+	];
 }
