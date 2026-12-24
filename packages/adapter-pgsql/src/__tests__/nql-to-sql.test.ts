@@ -5057,6 +5057,81 @@ describe('typed function intent arguments (#1116)', () => {
 	});
 });
 
+describe('exact number of an NQL function argument (#1628)', () => {
+	const items = schema({
+		items: { id: { type: 'integer', primaryKey: true } },
+	} as const);
+
+	/** SQL for a compiled intent whose digits a caller replaced afterwards. */
+	function compiledWith(expression: string, exactNumber: string) {
+		const { ast } = compile(`items | select ${expression} as m`, items.model);
+		let replaced = 0;
+		JSON.stringify(ast, (key, value) => {
+			if (key === 'value' && value?.exactNumber !== undefined) {
+				value.exactNumber = exactNumber;
+				replaced++;
+			}
+			return value;
+		});
+		expect(replaced).toBe(1);
+		return createPgCompileOnlyAdapter({ model: items.model }).compile(
+			ast as never,
+			{ model: items.model },
+		).sql;
+	}
+
+	it.each([
+		[
+			'coalesce(id, 9007199254740993)',
+			'SELECT COALESCE(items.id, -1.5) AS m FROM items',
+		],
+		[
+			'case when id = 1 then 9007199254740993 else id end',
+			'SELECT CASE WHEN items.id = $1 THEN -1.5 ELSE items.id END AS m FROM items',
+		],
+		[
+			'lag(id, 1, 9007199254740993) over (order by id)',
+			'SELECT lag(items.id, $1, -1.5) OVER (ORDER BY items.id ASC) AS m FROM items',
+		],
+		[
+			'coalesce(lead(id, 1, 9007199254740993) over (order by id), 0)',
+			'SELECT COALESCE(lead(items.id, $1, -1.5) OVER (ORDER BY items.id ASC), $2) AS m FROM items',
+		],
+	])(
+		'writes replaced digits in %s only when they are a number',
+		(expression, sql) => {
+			expect(compiledWith(expression, '-1.5')).toBe(sql);
+			for (const text of ['1); select 1', '1.', '+1.5', '1e3']) {
+				expect(() => compiledWith(expression, text)).toThrow(
+					/an exact number must be written as digits/,
+				);
+			}
+		},
+	);
+
+	it.each([
+		['select sum(9007199254740993) as n', '9007199254740993'],
+		['group by id + 9007199254740993 | select id', '(id + 9007199254740993)'],
+		['order by id + 9007199254740993 | select id', '(id + 9007199254740993)'],
+		[
+			'select lag(9007199254740993) over (order by id) as n',
+			'9007199254740993',
+		],
+		[
+			'select lead(9007199254740993) over (order by id) as n',
+			'9007199254740993',
+		],
+	])('reads a column, not a number, in %s', (text, column) => {
+		const orm = createOrm({
+			schema: items,
+			adapter: createPgCompileOnlyAdapter({ model: items.model }),
+		});
+		expect(() =>
+			orm.nql([`items | ${text}`] as unknown as TemplateStringsArray).dump(),
+		).toThrow(`Table 'items' has no column '${column}'.`);
+	});
+});
+
 describe('whole-table authorization of NQL mutations (#1686)', () => {
 	const database = schema({
 		orders: { id: { type: 'integer', primaryKey: true }, status: 'text' },

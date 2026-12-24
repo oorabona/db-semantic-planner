@@ -956,6 +956,7 @@ const tableFields = {
 	pseudoColumns: 'map',
 	comment: 'preserve',
 	partition: 'map',
+	catalog: 'preserve',
 	rlsEnabled: 'preserve',
 	policies: 'map',
 } satisfies Record<keyof TableIR, 'map' | 'preserve'>;

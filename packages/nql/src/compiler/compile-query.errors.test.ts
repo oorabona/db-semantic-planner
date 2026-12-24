@@ -148,6 +148,30 @@ describe('expressions in positions bound as data (#1815)', () => {
 			`The arithmetic expression 'id + 1' cannot be used as a value here: ${DATA}. ${LITERAL}`,
 		],
 		[
+			'users | where id in (id + 9007199254740993, 7) | select id',
+			"The arithmetic expression 'id + 9007199254740993' cannot be used as a value in an IN list: the list is bound as data. Write the comparisons instead (id = id + 9007199254740993 or ...), or use literals and named parameters in the list.",
+		],
+		[
+			'users | select id, lag(id, 1, id + 9007199254740993) over (order by id) as l',
+			`The arithmetic expression 'id + 9007199254740993' cannot be used as a value here: ${DATA}. ${LITERAL}`,
+		],
+		[
+			'users | select id, lead(id, 1, id + 9007199254740993) over (order by id) as l',
+			`The arithmetic expression 'id + 9007199254740993' cannot be used as a value here: ${DATA}. ${LITERAL}`,
+		],
+		[
+			'users | select json_extract_text(email, 9007199254740993) as l',
+			'json_extract_text() path argument must be a string literal',
+		],
+		[
+			'users | where email ? 9007199254740993 | select id',
+			'? operator key must be a string literal',
+		],
+		[
+			'users | where name like 9007199254740993 | select id',
+			'LIKE pattern must be a string literal',
+		],
+		[
 			"users | where name = email->>'a' | select id",
 			`The JSON access expression cannot be used as a value here: ${JSON_REASON}`,
 		],
@@ -170,6 +194,10 @@ describe('expressions in positions bound as data (#1815)', () => {
 	const RELATION =
 		'inside a relation filter or against a relation column: the table its columns would be read from is not settled there, so its values are bound as data. Compare with a literal or a named parameter.';
 	const relationRefused: ReadonlyArray<readonly [string, string]> = [
+		[
+			'users | where posts.id > id + 9007199254740993 | select id',
+			`The arithmetic expression 'id + 9007199254740993' cannot be used as a value ${RELATION}`,
+		],
 		[
 			'users | where posts.id > id + 1 | select id',
 			`The arithmetic expression 'id + 1' cannot be used as a value ${RELATION}`,

@@ -565,11 +565,14 @@ async function executeDrop(input: {
 	database: string;
 	name: string;
 	accepts?: readonly string[];
+	/** The schema module; a schema without any object by default. */
+	source?: string;
 }) {
 	const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
 	await writeFile(
 		path,
-		"import { schema } from '@dbsp/core';\nexport default schema({});\n",
+		input.source ??
+			"import { schema } from '@dbsp/core';\nexport default schema({});\n",
 	);
 	schemaFiles.push(path);
 	const pool = await getTestPool();
@@ -601,6 +604,7 @@ async function executeDrop(input: {
 	if (!('result' in applied))
 		throw new Error(
 			`no-argument apply did not execute removal: ${applied.outcome}`,
+			{ cause: applied },
 		);
 	return applied.result &&
 		typeof applied.result === 'object' &&
@@ -772,6 +776,341 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			).resolves.toMatchObject({ rows: [{ object: `${schema}.${name}` }] });
 		},
 	);
+
+	describe('managed plans whose removal reaches more than its address', () => {
+		type Fields = Record<string, unknown>;
+		const table = (
+			name: string,
+			columns: Fields = {},
+			fields: Fields = {},
+		) => ({
+			name,
+			columns: Object.entries({ id: { type: 'integer' }, ...columns }).map(
+				([column, facts]) => ({
+					name: column,
+					nullable: false,
+					...(facts as Fields),
+				}),
+			),
+			foreignKeys: [],
+			indexes: [],
+			...fields,
+		});
+		const byId = { partition: { strategy: 'RANGE', columns: ['id'] } };
+		const source = (
+			tables: readonly { name: string }[],
+			enums: unknown[] = [],
+			sequences?: unknown[],
+		) =>
+			[
+				"import { ModelIRImpl, schema } from '@dbsp/core';",
+				`const named = (items) => new Map(items.map((item) => [item.name, item]));`,
+				`const model = new ModelIRImpl(named(${JSON.stringify(tables)}), new Map(), named(${JSON.stringify(enums)}), undefined, ${sequences && `named(${JSON.stringify(sequences)})`});`,
+				'export default { ...schema({}), model };',
+			].join('\n');
+		const tree = [
+			'CREATE TABLE $S.parent (id integer NOT NULL) PARTITION BY RANGE (id)',
+			'CREATE TABLE $S.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)',
+			'INSERT INTO $S.parent VALUES (1)',
+		];
+		const undecidable = (detail = '') => ({
+			outcome: 'destructive-authority-refused',
+			detail: `containment closure is undecidable${detail}; destructive closure changed under lock; replan required`,
+			refusal: { withheldAuthority: 'destructive containment authority' },
+		});
+
+		async function run(input: {
+			ddl: readonly string[];
+			managed: readonly (readonly [string, string, string?])[];
+			source: string;
+		}) {
+			const { schema, database: databaseId } = await fixture();
+			const pool = await getTestPool();
+			const at = (sql: string) => sql.replaceAll('$S', quote(schema));
+			for (const sql of input.ddl) await pool.query(at(sql));
+			for (const [kind, name, parent] of input.managed)
+				await adopt({
+					...tableAddress(schema, databaseId, name),
+					kind,
+					...(parent === undefined
+						? {}
+						: { parent: tableAddress(schema, databaseId, parent) }),
+				} as LedgerAddress);
+			const rows = async (sql: string) => (await pool.query(at(sql))).rows;
+			const plans = () =>
+				rows(
+					`SELECT count(*)::int AS plans FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE}`,
+				);
+			const before = await plans();
+			const result = await executeDrop({
+				schema,
+				database: databaseId,
+				name: '',
+				accepts: ['accept'],
+				source: input.source,
+			}).catch((error: unknown) => error);
+			return {
+				result,
+				rows,
+				schema,
+				persisted: JSON.stringify(await plans()) !== JSON.stringify(before),
+			};
+		}
+
+		it.each([
+			{
+				name: 'a removed parent keeps its declared partition',
+				ddl: tree,
+				managed: [
+					['table', 'parent'],
+					['table', 'leaf'],
+				] as const,
+				tables: [table('leaf')],
+				outcome: undecidable(),
+				read: 'SELECT id FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'a parent and its partition, both managed, go',
+				ddl: tree,
+				managed: [
+					['table', 'parent'],
+					['table', 'leaf'],
+				] as const,
+				tables: [],
+				outcome: { outcome: 'completed' },
+				read: "SELECT to_regclass('$S.parent') AS parent, to_regclass('$S.leaf') AS leaf",
+				left: [{ parent: null, leaf: null }],
+			},
+			{
+				name: 'a removed parent keeps a partition that is not managed',
+				ddl: tree,
+				managed: [['table', 'parent']] as const,
+				tables: [table('leaf')],
+				outcome: undecidable(),
+				read: 'SELECT id FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'two tables joined by a foreign key stay',
+				ddl: [
+					'CREATE TABLE $S.a (id integer PRIMARY KEY)',
+					'CREATE TABLE $S.b (id integer PRIMARY KEY, a integer CONSTRAINT b_a_fkey REFERENCES $S.a)',
+				],
+				managed: [
+					['table', 'a'],
+					['table', 'b'],
+					['constraint', 'b_a_fkey', 'b'],
+				] as const,
+				tables: [],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for \d+; destructive closure changed under lock; replan required$/,
+					),
+				},
+				read: "SELECT to_regclass('$S.a') IS NOT NULL AS a, to_regclass('$S.b') IS NOT NULL AS b",
+				left: [{ a: true, b: true }],
+			},
+			{
+				name: 'an enum used by a declared column stays',
+				ddl: [
+					"CREATE TYPE $S.shade AS ENUM ('red')",
+					'CREATE TABLE $S.painted (id integer NOT NULL, color $S.shade NOT NULL)',
+					"INSERT INTO $S.painted VALUES (1, 'red')",
+				],
+				managed: [
+					['enum', 'shade'],
+					['table', 'painted'],
+					['column', 'color', 'painted'],
+				] as const,
+				tables: [table('painted', { color: { type: 'string' } })],
+				outcome: undecidable(),
+				read: "SELECT id, color::text AS color, to_regtype('$S.shade') IS NOT NULL AS shade FROM $S.painted",
+				left: [{ id: 1, color: 'red', shade: true }],
+			},
+			{
+				name: 'a column goes with its index',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL, gone integer)',
+					'CREATE INDEX kept_gone ON $S.kept (gone)',
+					'INSERT INTO $S.kept VALUES (1, 2)',
+				],
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+					['index', 'kept_gone', 'kept'],
+				] as const,
+				tables: [table('kept')],
+				outcome: { outcome: 'completed' },
+				read: "SELECT (SELECT array_agg(id) FROM $S.kept) AS ids, to_regclass('$S.kept_gone') AS index, (SELECT array_agg(attname::text) FROM pg_attribute WHERE attrelid = '$S.kept'::regclass AND attnum > 0 AND NOT attisdropped) AS columns",
+				left: [{ ids: [1], index: null, columns: ['id'] }],
+			},
+		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
+			const { result, rows } = await run({
+				ddl,
+				managed,
+				source: source(tables),
+			});
+			expect(await rows(read)).toEqual(left);
+			expect(result).toEqual(outcome);
+		});
+
+		it('removes an unused enum before a sequence takes its name', async () => {
+			const { result, rows } = await run({
+				ddl: ["CREATE TYPE $S.tone AS ENUM ('low')"],
+				managed: [['enum', 'tone']],
+				source: source([], [], [{ name: 'tone' }]),
+			});
+			expect(
+				await rows(
+					"SELECT to_regtype('$S.tone') AS type, to_regclass('$S.tone') IS NOT NULL AS sequence",
+				),
+			).toEqual([{ type: null, sequence: true }]);
+			expect(result).toEqual({ outcome: 'completed' });
+		});
+
+		it('leaves an undeclared partition of a declared parent, without a plan (#1800)', async () => {
+			const clean = await run({
+				ddl: tree.slice(0, 1),
+				managed: [['table', 'parent']],
+				source: source([table('parent', {}, byId)]),
+			});
+			const { result, rows, persisted } = await run({
+				ddl: tree,
+				managed: [
+					['table', 'parent'],
+					['table', 'leaf'],
+				],
+				source: source([table('parent', {}, byId)]),
+			});
+			expect(await rows('SELECT id FROM $S.parent')).toEqual([{ id: 1 }]);
+			expect((clean.result as Error).cause).toMatchObject({
+				outcome: 'not-executable',
+				runId: null,
+				planDigest: null,
+				plan: {
+					compareKind: 'no-drift',
+					proveKind: 'no-drift',
+					persisted: false,
+					assessment: { decision: 'inapplicable', reasons: [] },
+				},
+			});
+			expect((result as Error).cause).toEqual((clean.result as Error).cause);
+			expect(persisted).toBe(false);
+		});
+
+		it.each([
+			{
+				name: 'a changed partition configuration (#1653)',
+				ddl: tree,
+				managed: [['table', 'parent']] as const,
+				source: source([table('parent')]),
+				read: 'SELECT id FROM $S.parent',
+				left: [{ id: 1 }],
+				details:
+					'generator planning refuses Cannot change the partitioning of "parent" from RANGE (id) to none: PostgreSQL cannot do it in place, and the rows would have to be copied to a new table',
+			},
+			{
+				name: 'removed enum values (#1655)',
+				ddl: [
+					"CREATE TYPE $S.shade AS ENUM ('red', 'blue')",
+					'CREATE TABLE $S.painted (id integer NOT NULL, color $S.shade NOT NULL)',
+					"INSERT INTO $S.painted VALUES (1, 'red')",
+				],
+				managed: [['enum', 'shade']] as const,
+				source: source(
+					[
+						table('painted', {
+							color: { type: 'string', originalDbType: 'shade' },
+						}),
+					],
+					[{ name: 'shade', values: ['red'] }],
+				),
+				read: 'SELECT id, color::text AS color FROM $S.painted',
+				left: [{ id: 1, color: 'red' }],
+				details: `generator planning refuses Cannot remove 'blue' from enum "shade": PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
+			},
+		])(
+			'refuses $name with its reason and persists no plan',
+			async ({ ddl, managed, source: module, read, left, details }) => {
+				const { result, rows, persisted } = await run({
+					ddl,
+					managed,
+					source: module,
+				});
+				expect(await rows(read)).toEqual(left);
+				expect(result).toBeInstanceOf(Error);
+				expect((result as Error).message).toBe(details);
+				expect(persisted).toBe(false);
+			},
+		);
+
+		it.each([
+			{
+				directive: 'adopt',
+				managed: [],
+				outcome: {
+					outcome: 'adoption-refused',
+					detail: 'declared adoption for parent refuses live shape mismatch',
+				},
+				steps: [
+					{
+						step: 'generator:0',
+						claim: 'intent',
+						lifecycle: 'adoption-refused',
+						attempts: 1,
+					},
+				],
+			},
+			{
+				directive: 'replace',
+				managed: [['table', 'parent']] as const,
+				outcome: {
+					outcome: 'destructive-authority-refused',
+					detail:
+						'replacement requires a named --replace selector from the reviewed plan',
+					refusal: { withheldAuthority: 'destructive declaration authority' },
+				},
+				steps: [
+					{
+						step: 'generator:0:replacement-retire',
+						claim: 'retire-intent',
+						lifecycle: null,
+						attempts: 1,
+					},
+					{
+						step: 'generator:0:replacement-create',
+						claim: 'intent',
+						lifecycle: null,
+						attempts: 1,
+					},
+				],
+			},
+		])(
+			'lets $directive decide for a table whose partition configuration differs',
+			async ({ directive, managed, outcome, steps }) => {
+				const { result, rows, persisted, schema } = await run({
+					ddl: tree.slice(0, 1),
+					managed,
+					source: source([table('parent', {}, { [directive]: true })]),
+				});
+				expect(result).toEqual(outcome);
+				expect(persisted).toBe(true);
+				// The persisted plan records what the directive decided.
+				expect(
+					await rows(
+						`SELECT step->>'stepKey' AS step, step->>'claimKind' AS claim, step->'lifecycle'->>'kind' AS lifecycle, (SELECT count(*)::int FROM dbsp_meta.${DBSP_TRANSITION_JOURNAL_TABLE} j WHERE j.run_id = p.run_id) AS attempts FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step WHERE step->'address'->>'schema' = '${schema}' ORDER BY (step->>'order')::int, 1`,
+					),
+				).toEqual(steps);
+				expect(
+					await rows(
+						"SELECT relkind::text AS kind FROM pg_class WHERE oid = '$S.parent'::regclass",
+					),
+				).toEqual([{ kind: 'p' }]);
+			},
+		);
+	});
 
 	it('SC-48: an unmanaged escaping dependent refuses the whole removal before its statement', () => {
 		const root = tableAddress('public', 'db', 'orders');

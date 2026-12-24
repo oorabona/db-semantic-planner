@@ -64,6 +64,7 @@ import {
 import { isSqlRaw, type SqlRawExpression } from './filters.js';
 import type {
 	HookErrorHandler,
+	HookPhase,
 	HookStore,
 	MutationHookContext,
 	MutationOperation,
@@ -665,6 +666,8 @@ async function runMutationWithHooksInner<
 		...(opts.inTransaction && { inTransaction: true }),
 	});
 	let executedIntent: TIntent | undefined;
+	let phase: HookPhase = 'beforeMutation';
+	let prepared: PreparedMutationExecution<T> | undefined;
 
 	try {
 		if (store.beforeMutation.length > 0) {
@@ -677,8 +680,11 @@ async function runMutationWithHooksInner<
 		}
 
 		executedIntent = acceptance.executedIntent() as TIntent;
-		const prepared = opts.prepare(executedIntent);
+		phase = 'prepare';
+		prepared = opts.prepare(executedIntent);
+		phase = 'execute';
 		const execution = await prepared.execute();
+		phase = 'afterMutation';
 		const duration = Date.now() - startTime;
 		let result = execution.result;
 
@@ -757,7 +763,10 @@ async function runMutationWithHooksInner<
 				// The last accepted values: the executed intent after the hooks, or
 				// the intent of the values accepted before a failing hook's copy.
 				intent: executedIntent ?? acceptance.executedIntent(),
-				phase: 'beforeMutation' as const,
+				phase,
+				// Read now: an adapter can record the text it executed.
+				...(prepared !== undefined ? { sql: prepared.sql } : {}),
+				...(opts.inTransaction ? { inTransaction: true } : {}),
 				...(opts.schemaName !== undefined
 					? { schemaName: opts.schemaName }
 					: {}),

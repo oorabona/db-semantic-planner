@@ -16,11 +16,14 @@
 
 import {
 	createOrm,
+	exprRef,
+	fn,
 	literal,
+	op,
 	POSTGRESQL_CAPABILITIES,
 	schema,
 } from '@dbsp/core';
-import type { PolicyIR } from '@dbsp/types';
+import type { ExpressionIntent, PolicyIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { sqlColumnRef, sqlRangeVar } from '../ast-helpers.js';
 import { inferPgArrayType } from '../compiler-utils.js';
@@ -1698,5 +1701,80 @@ describe('TOCTOU getter-probe: RLS policy using/withCheck snapshot-once (migrati
 		const sql = statements.join('\n');
 		expect(sql).toContain('USING (');
 		expect(sql).not.toContain('DROP TABLE');
+	});
+});
+
+// ============================================================================
+// Exact numbers in a literal (#1628) — their text is written into the SQL
+// ============================================================================
+
+describe('an exact number is written into the SQL only when it is a number', () => {
+	/** The expression core accepts around a tree a caller built by hand. */
+	function expression(exactNumber: unknown) {
+		const intent = {
+			kind: 'literal',
+			value: typeof exactNumber === 'object' ? exactNumber : { exactNumber },
+			as: 'n',
+		} as ExpressionIntent;
+		return Reflect.construct(literal(1).constructor, [intent]) as ReturnType<
+			typeof literal
+		>;
+	}
+
+	const paths: [string, (value: unknown) => string, string][] = [
+		[
+			'selectExpression()',
+			(value) => buildOrm().selectExpression(expression(value)).sql,
+			'SELECT -12.50 AS n',
+		],
+		[
+			'an argument of fn()',
+			(value) =>
+				buildOrm()
+					.select('items')
+					.columns([fn('abs', expression(value)).as('m')])
+					.dump().sql,
+			'SELECT abs(-12.50) AS m FROM items',
+		],
+		[
+			'an operand of a filter',
+			(value) =>
+				buildOrm()
+					.select('items')
+					.columns(['id'])
+					.where(op('>', exprRef('id'), expression(value)))
+					.dump().sql,
+			'SELECT items.id FROM items WHERE items.id > -12.50',
+		],
+	];
+
+	it.each(paths)('writes a valid one through %s', (_path, compiled, sql) => {
+		expect(compiled('-12.50')).toBe(sql);
+		expect(compiled('-1.5')).toBe(sql.replace('-12.50', '-1.5'));
+	});
+
+	it.each(
+		paths.flatMap(([path, compiled]) =>
+			['1); select 1', '1.', '+1.5', '.5', '1e3', '1\n', '', 5].map(
+				(text) => [path, text, compiled] as const,
+			),
+		),
+	)('refuses through %s the text %j', (_path, text, compiled) => {
+		expect(() => compiled(text)).toThrow(
+			/an exact number must be written as digits/,
+		);
+	});
+
+	it('writes the text it checked when a property changes its answer', () => {
+		let reads = 0;
+		const changing = {
+			get exactNumber() {
+				reads += 1;
+				return reads === 1 ? '42' : '1); select 1';
+			},
+		};
+		expect(buildOrm().selectExpression(expression(changing)).sql).toBe(
+			'SELECT 42 AS n',
+		);
 	});
 });

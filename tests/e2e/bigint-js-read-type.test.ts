@@ -1550,8 +1550,11 @@ saved | select amount`.all(),
 				},
 			});
 			const errors: Error[] = [];
+			const stages: unknown[] = [];
 			const successes: unknown[] = [];
 			let replaceError = false;
+			const replacement = new Error('replacement after executed write');
+			const rejections: unknown[] = [];
 			const hooks = createHookManager()
 				.afterMutation((_context, rows) => {
 					successes.push(rows);
@@ -1559,10 +1562,8 @@ saved | select amount`.all(),
 				})
 				.onError((context) => {
 					errors.push(context.error);
-					expect(context.phase).toBe('beforeMutation');
-					return replaceError
-						? new Error('replacement after executed write')
-						: undefined;
+					stages.push([context.phase, context.sql]);
+					return replaceError ? replacement : undefined;
 				});
 			const orm = createOrm({
 				schema: definition,
@@ -1574,7 +1575,11 @@ saved | select amount`.all(),
 					.insert('decimal_returning')
 					.values({ id, amount: 0.1 })
 					.returning(['amount'])
-					.execute();
+					.execute()
+					.catch((error: unknown) => {
+						rejections.push(error);
+						throw error;
+					});
 			const readStored = async () =>
 				(
 					await verificationPool.query(
@@ -1612,13 +1617,21 @@ saved | select amount`.all(),
 			]);
 
 			replaceError = true;
-			await expect(write(orm, 4)).rejects.toThrow(
-				'replacement after executed write',
-			);
+			await expect(write(orm, 4)).rejects.toBe(replacement);
 			expect(errors).toHaveLength(4);
+			expect(rejections).toHaveLength(4);
+			for (const index of [0, 1, 2])
+				expect(errors[index]).toBe(rejections[index]);
+			expect(errors[3]).not.toBe(replacement);
 			expect(
 				errors.every((error) => error.message.includes('statement executed')),
 			).toBe(true);
+			expect(stages).toEqual(
+				Array.from({ length: 4 }, () => [
+					'execute',
+					`INSERT INTO ${SCHEMA}.decimal_returning (id, amount) VALUES ($1, $2) RETURNING decimal_returning.amount AS amount`,
+				]),
+			);
 			expect(successes).toEqual([]);
 			expect(await readStored()).toStrictEqual([
 				{ id: 1, amount: '0.1' },

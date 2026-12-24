@@ -123,11 +123,29 @@ export type MutationHookContext<T = unknown> = {
 	readonly affectedRows?: number;
 };
 
-/** Hook phase identifier */
+/**
+ * The stage of a statement an error left.
+ *
+ * - `beforeQuery`, `beforeMutation`: a before hook, or the check of the context
+ *   it returned
+ * - `prepare`: planning or compiling the statement
+ * - `execute`: running it, decoding the rows the server returned included
+ * - `hydrate`: adding the included relations to the rows of a read
+ * - `afterQuery`: an after hook, or preparing what it receives; the read had
+ *   completed
+ * - `afterMutation`: an after hook, preparing what it receives, or reading the
+ *   list it returned; the statement had completed
+ *
+ * `stream().throw(error)` also reports `afterQuery`, whether or not the read
+ * had started.
+ */
 export type HookPhase =
 	| 'beforeQuery'
-	| 'afterQuery'
 	| 'beforeMutation'
+	| 'prepare'
+	| 'execute'
+	| 'hydrate'
+	| 'afterQuery'
 	| 'afterMutation';
 
 /**
@@ -139,6 +157,11 @@ export type ErrorHookContext = {
 	readonly error: Error;
 	readonly intent: QueryIntent | MutationIntent;
 	readonly phase: HookPhase;
+	/**
+	 * The SQL of the statement, from `execute` on; absent before, and for
+	 * `stream().throw(error)`. It can hold values written into the text with
+	 * `literal()` or `sql()`.
+	 */
 	readonly sql?: string;
 	readonly inTransaction?: boolean;
 };
@@ -228,8 +251,8 @@ export type ObserverErrorHandler = (
 
 /** @internal Normalize unknown thrown values without allowing coercion to throw. */
 export function normalizeHookError(error: unknown): Error {
-	if (error instanceof Error) return error;
 	try {
+		if (error instanceof Error) return error;
 		return new Error(String(error), { cause: error });
 	} catch {
 		return new Error('Unknown hook error', { cause: error });

@@ -107,6 +107,10 @@ import {
 	compileExpressionIntent,
 	compileSelectedExpression,
 } from './handlers/expression/custom.js';
+import {
+	exactNumberNode,
+	isExactNumber,
+} from './handlers/expression/numeric-literal.js';
 import { bindParameter } from './handlers/expression/param-value.js';
 import { buildRecursiveScalarSubquery } from './handlers/expression/pseudo.js';
 import { genericWindowHandler } from './handlers/expression/window.js';
@@ -2072,7 +2076,9 @@ export class PlanCompiler {
 					if (!('value' in record)) {
 						throw new Error('NQL literal expression requires a value');
 					}
-					return compileValue(record.value, state);
+					return isExactNumber(record.value)
+						? exactNumberNode(record.value)
+						: compileValue(record.value, state);
 
 				case 'function': {
 					const nestedName = record.name;

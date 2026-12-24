@@ -971,7 +971,7 @@ function customTypeName(type: string): string {
  * is dropped: `scalar` -> cast to `text`, `array` -> cast to `text[]`. Returns
  * null when it does not reference the type. A bare reference matches by typname
  * only, regardless of enum schema, preferring a safe over-protective cast to
- * missing a dependency before `DROP TYPE ... CASCADE`. A schema-qualified
+ * missing a dependency that makes PostgreSQL refuse `DROP TYPE`. A schema-qualified
  * reference matches only when its schema also matches the enum schema.
  */
 export function enumReferenceKind(

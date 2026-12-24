@@ -63,6 +63,9 @@ export function classifyGeneratedMutation(
 		kind === 'drop_comment' ||
 		kind === 'foreign_key_not_enforced' ||
 		kind === 'foreign_key_name_mismatch' ||
+		kind === 'partition_change' ||
+		kind === 'undeclared_partition' ||
+		kind === 'enum_value_removal' ||
 		kind === 'extension_schema_mismatch' ||
 		kind === 'unique_constraint_mismatch'
 	)

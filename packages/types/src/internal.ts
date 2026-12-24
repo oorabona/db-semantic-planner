@@ -572,6 +572,7 @@ export type {
 	HierarchyIR,
 	PartitionIR,
 	RequiredEnumLabelIR,
+	TableCatalogIR,
 } from './model-ir.js';
 export type { OutputSource } from './output-provenance.js';
 export {

@@ -194,11 +194,78 @@ const orm = createOrm({ schema: db, adapter: createPgAdapter(pool), hooks });
 | `beforeQuery` | `BeforeQueryHook` | Before the query executes |
 | `observeAfterQuery` | `AfterQueryObserver` | After successful query execution only; cannot replace results |
 | `afterQuery` | `AfterQueryHook` | After successful query execution only |
-| `onError` | `OnErrorHook` | In phase `beforeQuery` when a `beforeQuery` hook throws and its error propagates, or when a fixed-read hook return is refused. In phase `afterQuery`, with the statement's `sql`, when execution fails or an `afterQuery` hook throws and its error propagates. This applies to the [reads that run the query hooks](#reads-that-run-the-query-hooks). Planning, compilation and hydration errors are not routed to it. SQL execution failures from `exists()` and adapter iterator failures from `stream().next()` reach the caller without `onError`. `stream().throw(error)` calls `onError` in phase `afterQuery` without `sql` when `error` is an `Error` instance. Other thrown values bypass `onError` and go to the adapter iterator's `throw()` method when available. |
+| `onError` | `OnErrorHook` | When a statement fails; [`phase` names the stage](#which-stage-failed) |
 
 Hooks are for cross-cutting observation and adjustment of a statement: logging, metrics, slow-query detection, correlation, and narrowing a read the hook may change. They are not an isolation boundary. A rule that must hold on every read — a tenant, a soft-delete — belongs in [default filters](#pattern-soft-delete-default-where-filter), which apply to every table scan of a read, within their documented scope, opt-outs and refusals.
 
 The context, the statement and the rows a hook receives are read-only. A hook adjusts a read by what it returns; what it writes in place into the objects it receives is not part of the contract, and no protection against such writes is promised.
+
+### Which stage failed
+
+`onError` runs once when an error leaves the hook sequence of a fluent or NQL statement, and `phase` names the stage it left:
+
+| `phase` | What failed | `sql` |
+|---|---|---|
+| `beforeQuery`, `beforeMutation` | A before hook threw, or the context it returned was refused | absent |
+| `prepare` | Planning or compiling the statement, or a check made on it there | absent |
+| `execute` | Running the statement, decoding the rows the server returned included | present |
+| `hydrate` | Adding the included relations to the rows of a read | present |
+| `afterQuery` | An after hook, or preparing what it receives; the read had completed | present |
+| `afterMutation` | An after hook, preparing what it receives, or reading the list it returned; the statement had completed | present |
+
+- A hook error reaches `onError` only when `onHookError` does not return `'continue'` for it.
+- `afterMutation` says that the statement completed, not that the write lasts: an enclosing transaction can still roll it back. `execute` does not say whether the write happened: the connection can be lost after the server committed.
+- `inTransaction` is the marker the before hook of the same statement received: `true` for a statement issued on the `tx` of `orm.transaction()` and for the steps of an NQL program that opens its own transaction, also when they failed before running, and absent otherwise. It does not look at the connection, so an ORM created on a client that already opened a transaction does not set it, and neither do `listAncestors()` and `listDescendants()`, nor the errors of a `stream()`.
+- `sql` is the text of the statement. Bound values are not in it, but values written into the text with `literal()` or `sql()` are, so treat it as you treat your data before logging it.
+- The first `onError` hook receives the error of the statement. An `Error` that a hook returns replaces it for the next hooks and for the caller; a hook that returns nothing or throws leaves it as it was. The statement waits for these hooks before it rejects.
+- An error raised outside that sequence reaches the caller without `onError`: NQL text that does not parse, a refusal made before the hooks start (`affectedRows()` on an adapter without that support, an NQL statement on an adapter without a connection), or any failure of a statement issued from inside a hook of the same store.
+- `stream()` differs: planning, compilation and adapter iterator failures from `stream().next()` reach the caller without `onError`. Outside a hook of the same store, `stream().throw(error)` calls `onError` in phase `afterQuery` without `sql` when `error` is an `Error` instance, even before the first `next()`. Other thrown values bypass `onError` and go to the adapter iterator's `throw()` method when available.
+
+This example records a duplicate key. The error of the database driver keeps its `code`:
+
+```typescript
+// doctest: real-db-only — a duplicate key needs a live PostgreSQL connection
+import { createHookManager, createOrm, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const accounts = schema({
+  users: { id: 'uuid', name: 'string', email: 'string', createdAt: 'timestamp', active: 'boolean' },
+} as const);
+
+const failures: { phase: string; sql: string | undefined; code: unknown }[] = [];
+const stagePool = new Pool({ connectionString: process.env.DATABASE_URL });
+const stageOrm = createOrm({
+  schema: accounts,
+  adapter: createPgAdapter(stagePool),
+  hooks: createHookManager().onError((ctx) => {
+    failures.push({
+      phase: ctx.phase,
+      sql: ctx.sql,
+      code: (ctx.error as { code?: unknown }).code,
+    });
+    return undefined;
+  }),
+});
+
+const row = { id: crypto.randomUUID(), name: 'Ada', email: 'ada@example.com', createdAt: new Date(), active: true };
+const insertUser = () => stageOrm.into(stageOrm.tables.users).values(row).execute();
+
+try {
+  await insertUser();
+  await insertUser().catch(() => undefined);
+
+  const [failure] = failures;
+  if (failures.length !== 1 || failure?.phase !== 'execute' || failure.code !== '23505') {
+    throw new Error(`unexpected failures: ${JSON.stringify(failures)}`);
+  }
+  if (failure.sql !== 'INSERT INTO users (id, name, email, "createdAt", active) VALUES ($1, $2, $3, $4, $5)') {
+    throw new Error(`unexpected SQL: ${failure.sql}`);
+  }
+} finally {
+  await stagePool.end();
+}
+```
 
 ### Reads that run the query hooks
 
@@ -209,7 +276,7 @@ The following reads from an ORM instance (`orm`, a transaction's `tx`, `withSche
 - NQL `all()`, `first()` and `run()`, for every read shape: a plain read, a read with bindings, a CTE read, a set operation;
 - in an NQL program, each read that executes as its own statement — a binding kept across a later mutation, and the final read — in statement order, inside the program's transaction (`inTransaction: true`); a binding inlined into a later statement does not run them on its own.
 
-`explain()` on a `select()` or `orm.from()` builder, a set operation or an NQL read runs `beforeQuery` with `resultType: 'all'`. `onError` receives the error of a `beforeQuery` hook that propagates, without `ctx.sql` because nothing is compiled yet. It also receives the error of the adapter when it asks for the plan, and `ctx.sql` is then the read: a `position` in PostgreSQL's error counts from the start of the `EXPLAIN` command, so it does not point into `ctx.sql`. `explain()` has no rows, so neither `observeAfterQuery` nor `afterQuery` runs. See [EXPLAIN for Optimization](/guide/production#explain-for-optimization).
+`explain()` on a `select()` or `orm.from()` builder, a set operation or an NQL read runs `beforeQuery` with `resultType: 'all'`. `onError` receives the error of a `beforeQuery` hook that propagates, and the one of planning or compiling the read (phase `prepare`), without `ctx.sql` because nothing is compiled yet. It also receives the error of the adapter when it asks for the plan, in phase `execute`, and `ctx.sql` is then the read: a `position` in PostgreSQL's error counts from the start of the `EXPLAIN` command, so it does not point into `ctx.sql`. `explain()` has no rows, so neither `observeAfterQuery` nor `afterQuery` runs. See [EXPLAIN for Optimization](/guide/production#explain-for-optimization).
 
 A terminal that delegates to `all()` or `first()` (`firstOrThrow()`, `byId()`, `byIds()`) runs what its delegate runs. `paginate()` runs one sequence for its data read and a second for its count; only the first with `withCount: false`, or when it counts a grouped or joined read through raw SQL. Raw SQL terminals from `orm.sql()`, `selectExpression(...).execute()` and a builder created by `createRawCteBuilder` without an ORM run no query hook. `orm.sql().dump()` exposes the original SQL and bound values without execution or a planner report.
 
@@ -301,7 +368,7 @@ Observers receive an `unknown` result and cannot replace it; their return values
 | `beforeMutation` | `BeforeMutationHook` | `MutationHookContext<T>` | Yes — return or edit `data` |
 | `observeAfterMutation` | `AfterMutationObserver` | `MutationHookContext` | No |
 | `afterMutation` | `AfterMutationHook` | `MutationHookContext<T>` | Yes — preserve result shape |
-| `onError` | `OnErrorHook` | Error + context | No |
+| `onError` | `OnErrorHook` | `ErrorHookContext` | May return an `Error` that replaces the one the caller receives |
 
 Each hook receives a **frozen** context object (`Object.freeze` is applied at construction time). Before-hooks can modify the context by returning a new one; transformers can return the same result shape; observer return values are ignored. Each observer receives its own `structuredClone` snapshots of both the result and the context, including mutable `intent`, `data`, and `parameters` members, so it cannot affect callers, transformers, or another observer. If either snapshot cannot be cloned, that observer is skipped and `onObserverError` receives the observer name and the cloning error. It never receives a live fallback value.
 
@@ -415,7 +482,7 @@ Inside a transaction — `orm.transaction()`, or the transaction an NQL program 
 
 NQL tag mutations use the same mutation hook pipeline as fluent mutation builders when they execute through `.all()` or `.run()`. A mutation `.dump()` returns SQL and bound values in `params` without executing or firing hooks.
 
-When a PostgreSQL NQL read or mutation supplies native array cells to a later runtime binding, its after-hooks and observers receive the SQL PostgreSQL executed, including the private projection and any native array input guard. A read's error hook receives the SQL of the failed PostgreSQL exchange. A local error before execution after a successful Describe, such as a failure to serialize a bound parameter, reports the SQL described by PostgreSQL. If execution refused the capture before submission, the read's error hook receives the compiled SQL. The public hook parameters and intent have the same meaning as for ordinary queries. Ordinary query hooks continue to report the compiled SQL.
+When a PostgreSQL NQL read or mutation supplies native array cells to a later runtime binding, its after-hooks and observers receive the SQL PostgreSQL executed, including the private projection and any native array input guard. In phase `execute` and later, `onError` receives, for a read or a mutation, the last SQL the adapter recorded: the rewritten statement, the text of its first `Describe`, or the query on array types that prepares it. The adapter can record a text before it sends it, so this SQL does not prove that PostgreSQL received it. A local error before execution after a successful Describe, such as a failure to serialize a bound parameter, reports the SQL described by PostgreSQL. When the adapter recorded none, as when execution refuses the capture first, `onError` receives the compiled SQL. The public hook parameters and intent have the same meaning as for ordinary queries. Ordinary query hooks continue to report the compiled SQL.
 
 A mutation supplying such a binding runs as a data-modifying CTE. The adapter reports the original mutation command. The hook's `affectedRows` counts rows returned by the CTE. PostgreSQL rewrite rules can make this count differ from the original command's affected count. PostgreSQL rejects captured mutations with conditional rules, `DO ALSO` rules, or `INSTEAD` rules that expand to multiple statements, and the NQL program rolls back.
 
