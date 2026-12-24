@@ -204,13 +204,7 @@ export class RelationRanges {
 			const reads = this.written.filter((range) => range.table === target);
 			const alias = reads.find((range) => range.alias === relation);
 			if (alias) return alias;
-			if (relation === target)
-				joined.push(
-					...reads,
-					...[...this.byPath.values()].filter(
-						(range) => reads.length > 0 && range.table === target,
-					),
-				);
+			if (relation === target) joined.push(...reads);
 		}
 		if (joined.length > 1)
 			throw new Error(

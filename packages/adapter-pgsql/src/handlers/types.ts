@@ -181,12 +181,10 @@ const NO_RANGES = new StatementRanges([]);
 export function namedColumn(
 	name: string,
 	ctx: ExpressionCompilerContext,
-	/** The ranges of the enclosing queries, which a scalar body reads too. */
-	enclosing = ctx.enclosingRanges,
 ): { readonly binding: RelationBinding; readonly column: string } {
 	const { binding, column } = (ctx.statementRanges ?? NO_RANGES).read(
 		name,
-		enclosing,
+		ctx.enclosingRanges,
 	);
 	return { binding: binding ?? currentExpressionBinding(ctx), column };
 }
@@ -411,9 +409,8 @@ export function expressionQualifiedColumnRef(
 export function expressionNamedColumnRef(
 	name: string,
 	ctx: ExpressionCompilerContext,
-	enclosing = ctx.enclosingRanges,
 ): Node {
-	const { binding, column } = namedColumn(name, ctx, enclosing);
+	const { binding, column } = namedColumn(name, ctx);
 	return expressionColumnRef(column, ctx, binding);
 }
 

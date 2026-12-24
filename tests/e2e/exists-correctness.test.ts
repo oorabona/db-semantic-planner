@@ -1974,35 +1974,37 @@ it('reads the rows of the batch or the CTE a FROM names, beside a table of that 
 				dbCasing: 'snake_case',
 			}),
 		});
-		for (const alias of ['batch', 'values_alias'])
-			await expect(
-				arrays
-					.withCte('batch')
-					.as(arrays.select('lists').columns(['id', 'tags']))
-					.withCte('picked')
-					.as(
-						arrays
-							.select('staff')
-							.join(
-								batchValues(
-									[[5], ['{blue,NULL}']],
-									['id', 'tags'],
-									['integer', 'tag_list'],
-									{ alias },
-								),
-								{ on: eq('staff.id', exprRef(`${alias}.id`)) },
-							)
-							.columns(['id', exprRef(`${alias}.tags`).as('tags')]),
-					)
-					.query((db) =>
-						db
-							.select('picked')
-							.columns(['id'])
-							.where(eq('tags', param(['blue', null]))),
-					)
-					.all(),
-				alias,
-			).resolves.toEqual([{ id: 5 }]);
+		// The CTE called `batch` gives its own type to `tags`, by a cast too.
+		for (const tags of ['tags', cast(exprRef('tags'), 'integer[]').as('tags')])
+			for (const alias of ['batch', 'values_alias'])
+				await expect(
+					arrays
+						.withCte('batch')
+						.as(arrays.select('lists').columns(['id', tags as 'tags']))
+						.withCte('picked')
+						.as(
+							arrays
+								.select('staff')
+								.join(
+									batchValues(
+										[[5], ['{blue,NULL}']],
+										['id', 'tags'],
+										['integer', 'tag_list'],
+										{ alias },
+									),
+									{ on: eq('staff.id', exprRef(`${alias}.id`)) },
+								)
+								.columns(['id', exprRef(`${alias}.tags`).as('tags')]),
+						)
+						.query((db) =>
+							db
+								.select('picked')
+								.columns(['id'])
+								.where(eq('tags', param(['blue', null]))),
+						)
+						.all(),
+					alias,
+				).resolves.toEqual([{ id: 5 }]);
 		const branches = (column: string) =>
 			[
 				caseWhen(eq('staff.id', 5), param([1, null]))
@@ -2345,11 +2347,11 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 			readonly buddy?: Points | null;
 			readonly mentor?: Points | null;
 		};
-		/** The path and the value of every `x` in the row. */
-		const pointsIn = (row: Points, path = ''): [string, number][] => [
-			...(row.x === undefined || row.x === null
-				? []
-				: [[`${path}x`, row.x] as [string, number]]),
+		/** The path and the value of every `x` in the row, null included. */
+		const pointsIn = (row: Points, path = ''): [string, number | null][] => [
+			...('x' in row
+				? [[`${path}x`, row.x ?? null] as [string, number | null]]
+				: []),
 			...(['manager', 'buddy', 'mentor'] as const).flatMap((key) => {
 				const joined = row[key];
 				return joined ? pointsIn(joined, `${path}${key}.`) : [];
@@ -2373,7 +2375,10 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 			).map((row) => {
 				const found = pointsIn(row);
 				// The value is in one place, the object of the include it reads.
-				expect(found.map(([path]) => path)).toEqual(found.length ? [at] : []);
+				// An include that joins no row is null and has no field.
+				expect(found.map(([path]) => path)).toEqual(
+					found.length > 0 || at === 'x' ? [at] : [],
+				);
 				return [found[0]?.[1] ?? null, row.y, row.z];
 			});
 		const ofManager = [
@@ -2397,6 +2402,75 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 				[null, -1, -1],
 				[80, 80, 80],
 			]);
+
+		// In a predicate, a name reads the include of the predicate, not the one of
+		// the outer query. Only 1 has 3 as its manager and a lead with 20 points.
+		for (const where of [
+			gt(
+				subquery('employees')
+					.select(exprRef('lead.points'))
+					.where(eq('id', 5))
+					.asExpr('v') as any,
+				15,
+			),
+			gt(
+				subquery('employees')
+					.select(op('@@@', exprRef('lead.*'), literal(-1)))
+					.where(eq('id', 5))
+					.asExpr('v') as any,
+				15,
+			),
+			existsSubquery(
+				subquery('employees').where(
+					and(eq('id', 2), eq('points', outerRef('lead.points'))),
+				),
+			),
+		])
+			await expect(
+				ids(
+					employees()
+						.include('department', none)
+						.include('department.lead', none)
+						.columns(['id'])
+						.where(
+							exists('managerOf', {
+								include: {
+									department: { join: 'inner' },
+									lead: { join: 'inner' },
+								},
+								where,
+							}),
+						),
+				),
+			).resolves.toEqual([3]);
+
+		// The bare name sorts by the only branch, or by the mentor of the row itself.
+		const pages = async (query: () => Employees, rows: number[]) => {
+			const sorted = () =>
+				query()
+					.columns(['id'])
+					.where(inArray('id', rows))
+					.orderBy('mentor.points');
+			const first = await sorted().cursorPaginate({ limit: 1 });
+			const second = await sorted().cursorPaginate({
+				cursor: first.nextCursor as string,
+				limit: 1,
+			});
+			return [first, second].map(({ data }) =>
+				data.map((row) => (row as { id: number }).id),
+			);
+		};
+		await expect(pages(manager, [1, 2])).resolves.toEqual([[2], [1]]);
+		await expect(
+			pages(() => through('buddy')(employees()), [1, 2]),
+		).resolves.toEqual([[1], [2]]);
+		for (const query of withOwn)
+			await expect(pages(query, [3, 4])).resolves.toEqual([[4], [3]]);
+		await expect(pages(both, [1, 2])).rejects.toThrow(
+			new Error(
+				"Qualifier 'mentor' is joined by several includes. Write the path of one: 'buddy.mentor', 'manager.mentor'.",
+			),
+		);
 
 		// The keys of a cursor sort by the branch that the path names.
 		for (const query of [both, swapped])

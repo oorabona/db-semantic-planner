@@ -519,7 +519,8 @@ in the call of the position:
 | a subquery body, for a column of the enclosing query | `outerRef('a.score')` in its conditions; in the expressions of a scalar body, `exprRef('a.score')` |
 
 The expressions of a scalar subquery body look a qualified name up in the body, then in the enclosing queries. A string
-given to its `.orderBy()`, `.groupBy()` or `.distinctOn()` reads the body only. When `users` appears at two enclosing levels:
+or a typed column given to its `.orderBy()`, `.groupBy()` or `.distinctOn()` reads the body only. When `users` appears at
+two enclosing levels:
 
 - `exprRef('users.score')` reads the query whose `FROM` has the name `users` itself, before a nearer one that reads the
   table under another alias, such as a relation predicate that joins `users` as `reviewer`.
@@ -528,16 +529,15 @@ given to its `.orderBy()`, `.groupBy()` or `.distinctOn()` reads the body only. 
   neither is `users`.
 
 A name that an include joins, the `include` of a relation predicate too, follows one rule in both: the nearest enclosing
-query that knows the name answers. In that query, `outerRef('mentor.points')` reads, in this order:
-
-1. the `mentor` that the root includes, whatever the order of the includes;
-2. a joined table called `mentor`, under any alias;
-3. the only branch that joins a `mentor`. When several do, the name is refused and the message lists the paths: write
-   `outerRef('manager.mentor.points')`.
+query that knows the name answers. In that query, `outerRef('mentor.points')` reads the `mentor` that the root includes,
+whatever the order of the includes. When the root includes none and several branches join one, the name is refused and the
+message lists the paths: write `outerRef('manager.mentor.points')`. When one branch joins one, the name reads a joined table
+called `mentor`, under any alias, and without such a table that branch.
 
 A whole row, `op('@@@', exprRef('mentor.*'), …)`, follows the same rule. `relationColumn('mentor', 'points', 'points')`
-reads includes only, so a joined table called `mentor` does not count. Their paths are `relationColumn('manager.mentor', 'points', 'points')`, whose value is in the `manager.mentor` object of
-the row, and `exprRef('manager.mentor.*')`.
+names a join by its alias or its relation path, so a table called `mentor` that is joined under another alias does not count.
+The paths of includes are `relationColumn('manager.mentor', 'points', 'points')`, whose value is in the `manager.mentor`
+object of the row, and `exprRef('manager.mentor.*')`.
 
 ```typescript
 import { createOrm, eq, exprRef, schema } from '@dbsp/core';

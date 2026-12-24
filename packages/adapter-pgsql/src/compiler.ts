@@ -3155,7 +3155,7 @@ export class PlanCompiler {
 	private compileFieldRef(field: string, table: string | undefined): Node {
 		const ctx = this.handlerCtx();
 		return table === undefined || field.includes('.')
-			? expressionNamedColumnRef(field, ctx, [])
+			? expressionNamedColumnRef(field, ctx)
 			: expressionQualifiedColumnRef(field, table, ctx);
 	}
 

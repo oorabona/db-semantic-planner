@@ -126,8 +126,8 @@ export class StatementRanges {
 
 	/**
 	 * The range a written qualifier names: the alias the caller wrote, the
-	 * relation path, the alias core chose for an include, then the one range that
-	 * reads the table or the CTE of that name.
+	 * relation path, the alias core chose for an include, the one range that reads
+	 * the table or the CTE of that name, then the one include of that relation.
 	 */
 	find(qualifier: string): StatementRange | undefined {
 		const { written, reads } = this.index;
@@ -135,8 +135,14 @@ export class StatementRanges {
 			written.get(qualifier) ??
 			this.atPath(qualifier) ??
 			this.include(qualifier) ??
-			this.only(qualifier, [], reads.get(qualifier) ?? [])
+			this.only(qualifier, [], reads.get(qualifier) ?? []) ??
+			this.branch(qualifier)
 		);
+	}
+
+	/** The include of this relation, whose alias may have taken a suffix. */
+	private branch(relation: string): StatementRange | undefined {
+		return this.index.includes.get(relation)?.[0];
 	}
 
 	/** The one range that this relation path joins. */
@@ -190,8 +196,8 @@ export class StatementRanges {
 
 	/**
 	 * The range and the column a written name reads, or a refusal. Of the
-	 * enclosing queries, one whose FROM or include has that very name comes before
-	 * one that reads the table of that name under another alias, as in SQL.
+	 * enclosing queries, one whose FROM or included relation has that very name
+	 * comes before one that reads the table of that name under another alias.
 	 */
 	read(
 		name: string,
@@ -205,13 +211,34 @@ export class StatementRanges {
 		const own = this.split(name);
 		if (own.qualifier === undefined)
 			return { binding: undefined, column: own.column };
+		// A table has no dotted column: the name is a path, joined further out.
+		const answer = (
+			range: StatementRange,
+			column: string,
+			outer: readonly StatementRanges[],
+		) => {
+			const further =
+				column.includes('.') && range.binding.kind === 'declared-table'
+					? outer
+							.map((statement) => ({ statement, ...statement.split(name) }))
+							.find(({ qualifier }) => qualifier!.includes('.'))
+					: undefined;
+			return further
+				? {
+						binding: further.statement.find(further.qualifier!)!.binding,
+						column: further.column,
+					}
+				: { binding: range.binding, column };
+		};
 		const local = this.find(own.qualifier);
-		if (local) return { binding: local.binding, column: own.column };
+		if (local) return answer(local, own.column, enclosing);
 		for (const lookup of [
 			(statement: StatementRanges, qualifier: string) => {
 				const range = statement.ranges.find(
 					({ emittedAs, included, path }) =>
-						emittedAs === qualifier || (included && path === qualifier),
+						emittedAs === qualifier ||
+						(included &&
+							(path === qualifier || relationName(path!) === qualifier)),
 				);
 				// Core chose the alias of an include: it may only share the name.
 				return range?.included ? statement.find(qualifier) : range;
@@ -222,21 +249,7 @@ export class StatementRanges {
 			for (const [index, statement] of enclosing.entries()) {
 				const { qualifier, column } = statement.split(name);
 				const range = lookup(statement, qualifier!);
-				if (!range) continue;
-				// A table has no dotted column: the name is a path, joined further out.
-				const further =
-					column.includes('.') && range.binding.kind === 'declared-table'
-						? enclosing
-								.slice(index + 1)
-								.map((outer) => ({ outer, ...outer.split(name) }))
-								.find((outer) => outer.qualifier!.includes('.'))
-						: undefined;
-				return further
-					? {
-							binding: further.outer.find(further.qualifier!)!.binding,
-							column: further.column,
-						}
-					: { binding: range.binding, column };
+				if (range) return answer(range, column, enclosing.slice(index + 1));
 			}
 		throw new Error(
 			invisibleQualifierMessage('Qualifier', own.qualifier, [
@@ -247,7 +260,8 @@ export class StatementRanges {
 
 	/**
 	 * The range that a whole-row operand (`alias` or `alias.*`) names: an alias
-	 * the caller wrote, an include, else the one declared table of that name.
+	 * the caller wrote, an include, the one declared table of that name, else the
+	 * one include of that relation.
 	 */
 	wholeRow(qualifier: string): StatementRange | undefined {
 		const { written, paths, reads } = this.index;
@@ -262,7 +276,8 @@ export class StatementRanges {
 				(reads.get(qualifier) ?? []).filter(
 					({ binding }) => binding.kind === 'declared-table',
 				),
-			)
+			) ??
+			this.branch(qualifier)
 		);
 	}
 
@@ -291,8 +306,7 @@ export class StatementRanges {
 					aliasOf(candidate) === relation,
 			) ??
 			this.include(relation, 'relationColumn() relation') ??
-			// Its alias has another name when a joined table has this one.
-			this.index.includes.get(relation)?.[0];
+			this.branch(relation);
 		if (range === undefined)
 			throw new Error(`${subject} has no emitted alias in this query`);
 		return range.binding;

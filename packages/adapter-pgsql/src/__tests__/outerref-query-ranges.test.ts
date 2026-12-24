@@ -2254,41 +2254,44 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 		);
 	});
 
+	/** The operand of a name written as text, or of a typed column. */
+	const operand = (name: any) =>
+		typeof name === 'string' ? exprRef(name) : name;
 	const BODY_PLACES: Record<
 		string,
 		{
-			readonly build: (q: any, name: string) => any;
+			readonly build: (q: any, name: any) => any;
 			readonly sql: (column: string) => string;
 			readonly params?: readonly unknown[];
 		}
 	> = {
 		projection: {
-			build: (q, r) => q.columns([exprRef(r).as('v')]),
+			build: (q, r) => q.columns([operand(r).as('v')]),
 			sql: (c) => `SELECT ${c} AS v FROM others`,
 		},
 		operator: {
-			build: (q, r) => q.columns([op('+', exprRef(r), param(1)).as('v')]),
+			build: (q, r) => q.columns([op('+', operand(r), param(1)).as('v')]),
 			sql: (c) => `SELECT ${c} + $1 AS v FROM others`,
 			params: [1],
 		},
 		'function argument': {
-			build: (q, r) => q.columns([fn('abs', exprRef(r)).as('v')]),
+			build: (q, r) => q.columns([fn('abs', operand(r)).as('v')]),
 			sql: (c) => `SELECT abs(${c}) AS v FROM others`,
 		},
 		cast: {
-			build: (q, r) => q.columns([cast(exprRef(r), 'integer').as('v')]),
+			build: (q, r) => q.columns([cast(operand(r), 'integer').as('v')]),
 			sql: (c) => `SELECT CAST(${c} AS integer) AS v FROM others`,
 		},
 		'CASE result': {
 			build: (q, r) =>
-				q.columns([caseWhen(eq('id', 1), exprRef(r)).else(literal(0)).as('v')]),
+				q.columns([caseWhen(eq('id', 1), operand(r)).else(literal(0)).as('v')]),
 			sql: (c) =>
 				`SELECT CASE WHEN others.id = $1 THEN ${c} ELSE 0 END AS v FROM others`,
 			params: [1],
 		},
 		'CASE ELSE': {
 			build: (q, r) =>
-				q.columns([caseWhen(eq('id', 1), literal(0)).else(exprRef(r)).as('v')]),
+				q.columns([caseWhen(eq('id', 1), literal(0)).else(operand(r)).as('v')]),
 			sql: (c) =>
 				`SELECT CASE WHEN others.id = $1 THEN 0 ELSE ${c} END AS v FROM others`,
 			params: [1],
@@ -2315,20 +2318,24 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			sql: (c) => `SELECT min(others.id ORDER BY ${c} ASC) AS v FROM others`,
 		},
 		'ORDER BY expression': {
-			build: (q, r) => q.columns(['id']).orderBy(exprRef(r)),
+			build: (q, r) => q.columns(['id']).orderBy(operand(r)),
 			sql: (c) => `SELECT others.id FROM others ORDER BY ${c} ASC`,
 		},
 	};
+	const TYPED = [[ranges.tables.users.rootValue, 'users.root_value']] as const;
+	/** Here a typed column is a key: it reads the body, as a string does. */
+	const TEXT_KEYS = ['aggregate ORDER BY', 'ORDER BY expression'];
 	it.each(Object.keys(BODY_PLACES))(
 		'reads a column of the enclosing query in a scalar body | %s',
 		(place) => {
 			const { build, sql, params = [] } = BODY_PLACES[place]!;
-			const body = (name: string) => build(ranges.select('others'), name);
+			const body = (name: unknown) => build(ranges.select('others'), name);
 			const from = 'FROM users JOIN accounts AS a ON users.id = a.id';
 			for (const [name, column] of [
 				['users.rootValue', 'users.root_value'],
 				['a.scoreValue', 'a.score_value'],
 				['accounts.scoreValue', 'a.score_value'],
+				...(TEXT_KEYS.includes(place) ? [] : TYPED),
 			] as const) {
 				expect(
 					accountsAs('a')(users())
@@ -2355,6 +2362,43 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			).toThrow(
 				new Error(
 					"Qualifier 'tags' is not visible in this query. The query reads 'a', 'others', 'users'.",
+				),
+			);
+		},
+	);
+
+	it.each([
+		['orderBy()', (q: any, key: any) => q.columns(['id']).orderBy(key)],
+		['groupBy()', (q: any, key: any) => q.columns(['id']).groupBy([key])],
+		['distinctOn()', (q: any, key: any) => q.columns(['id']).distinctOn(key)],
+	] as const)(
+		'refuses in %s of a scalar body a key of the enclosing query',
+		(_call, by) => {
+			for (const compile of [
+				(body: any) => users().columns(['id', body.asExpr('x')]),
+				(body: any) => users().columns(['id']).where(eq('id', body)),
+			])
+				expect(() =>
+					compile(by(ranges.select('others'), 'users.rootValue')).dump(),
+				).toThrow(
+					new Error(
+						"Qualifier 'users' is not visible in this query. The query reads 'others'.",
+					),
+				);
+			expect(() =>
+				users()
+					.columns([
+						'id',
+						ranges
+							.select('others')
+							.columns(['id'])
+							.orderBy(ranges.tables.users.rootValue as any)
+							.asExpr('x'),
+					])
+					.dump(),
+			).toThrow(
+				new Error(
+					"Qualifier 'users' is not visible in this query. The query reads 'others'.",
 				),
 			);
 		},
@@ -3063,28 +3107,50 @@ describe('a relation path names the range its joins emit', () => {
 		);
 	});
 
-	it('a whole row without a star reads the include that its relation names', () => {
-		const read = (q: Employees) =>
-			q
-				.columns(['id', op('@@@', exprRef('mentor'), literal('x')).as('x')])
-				.dump();
-		expect(read(through('manager')(employees()))).toMatchObject({
-			sql: `SELECT employees.id, mentor.* @@@ 'x' AS x${ONE} FROM employees${MANAGER}`,
-			params: [],
-		});
-		for (const { query, from, presence, alias } of OWN)
-			expect(read(query())).toMatchObject({
-				sql: `SELECT employees.id, ${alias}.* @@@ 'x' AS x${presence} FROM employees${from}`,
-				params: [],
-			});
+	it('a field of WHERE does not read the alias of an include', () => {
 		expect(() =>
-			read(through('buddy')(through('manager')(employees()))),
+			through('buddy')(through('manager')(employees()))
+				.columns(['id'])
+				.where(eq('mentor_1.points', 7))
+				.dump(),
 		).toThrow(
-			new Error(
-				"Qualifier 'mentor' is joined by several includes. Write the path of one: 'buddy.mentor', 'manager.mentor'.",
-			),
+			expect.objectContaining({
+				message:
+					"condition 'mentor_1.points': 'mentor_1' is not a relation of table 'employees'. Relations: 'manager', 'managerOf', 'managerUp', 'managerDown', 'buddy', 'buddyOf', 'buddyUp', 'buddyDown', 'mentor', 'mentorOf', 'mentorUp', 'mentorDown'.",
+			}),
 		);
 	});
+
+	it.each(Object.keys(PLACES).filter((place) => place.startsWith('whole row')))(
+		'%s: without a star, it reads the include that its relation names',
+		(place) => {
+			const {
+				build,
+				sql,
+				subject = 'Qualifier',
+				hint = '',
+				params = [],
+			} = PLACES[place]!;
+			expect(
+				build(through('manager')(employees()), 'mentor').dump(),
+			).toMatchObject({ sql: sql(MANAGER, ONE, 'mentor.points'), params });
+			for (const { query, from, presence, alias } of OWN)
+				expect(build(query(), 'mentor').dump()).toMatchObject({
+					sql: sql(from, presence, `${alias}.points`),
+					params,
+				});
+			expect(() =>
+				build(
+					through('buddy')(through('manager')(employees())),
+					'mentor',
+				).dump(),
+			).toThrow(
+				new Error(
+					`${subject} 'mentor' is joined by several includes. Write the path of one: 'buddy.mentor', 'manager.mentor'.${hint}`,
+				),
+			);
+		},
+	);
 
 	it('sorts by the branch that a path names beside an output that has the path as its label', () => {
 		const labelled = () =>
@@ -3152,6 +3218,55 @@ describe('a relation path names the range its joins emit', () => {
 		);
 	});
 
+	/** Under `site`, only `manager` declares `mentor`. */
+	const crews = createOrm({
+		schema: schema({
+			employees: {
+				id,
+				points: 'integer',
+				siteId: ref('sites', { as: 'site', inverse: 'crew' }),
+				mentorId: self('mentor'),
+			},
+			sites: {
+				id,
+				managerId: ref('employees', { as: 'manager', inverse: 'runs' }),
+			},
+			tags: { id, score: 'integer' },
+		}),
+		adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+	});
+
+	/** Both levels join `site.manager`; the predicate is left open. */
+	const CREW =
+		'SELECT employees.id, site.id AS "site.id", site.manager_id AS "site.managerId", site.id AS __dbsp_presence_site, manager.id AS "__dbsp_presence_site.manager" FROM employees LEFT JOIN sites AS site ON employees.site_id = site.id LEFT JOIN employees AS manager ON site.manager_id = manager.id WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_3 JOIN sites AS site_1 ON employees_exists_3.site_id = site_1.id JOIN employees AS manager_1 ON site_1.manager_id = manager_1.id WHERE employees.id = employees_exists_3.mentor_id';
+
+	it.each(['manager', 'manager.*', 'site.manager.*'])(
+		'reads the whole row %s in the includes of the predicate before those of the outer query',
+		(name) => {
+			const inner = { join: 'inner' } as const;
+			expect(
+				crews
+					.select('employees')
+					.include('site', none)
+					.include('site.manager', none)
+					.columns(['id'])
+					.where(
+						exists('mentorOf', {
+							include: { site: inner, manager: inner },
+							where: gt(
+								subquery('tags').select(matches(name)).asExpr('v') as any,
+								0,
+							),
+						}),
+					)
+					.dump(),
+			).toMatchObject({
+				sql: `${CREW} AND (SELECT manager_1.* @@@ 'x' FROM tags) > $1)`,
+				params: [0],
+			});
+		},
+	);
+
 	describe.each([
 		[
 			'outerRef()',
@@ -3170,23 +3285,6 @@ describe('a relation path names the range its joins emit', () => {
 		],
 	] as const)('%s inside a relation predicate', (_form, body, BODY, params) => {
 		it('reads the path of the includes that the predicate declares', () => {
-			// One range alone declares `mentor`: the include of `manager`.
-			const crews = createOrm({
-				schema: schema({
-					employees: {
-						id,
-						points: 'integer',
-						siteId: ref('sites', { as: 'site', inverse: 'crew' }),
-						mentorId: self('mentor'),
-					},
-					sites: {
-						id,
-						managerId: ref('employees', { as: 'manager', inverse: 'runs' }),
-					},
-					tags: { id, score: 'integer' },
-				}),
-				adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
-			});
 			for (const name of ['mentor.points', 'manager.mentor.points'])
 				expect(
 					crews
@@ -3207,6 +3305,30 @@ describe('a relation path names the range its joins emit', () => {
 					params,
 				});
 		});
+
+		it.each(['manager.points', 'site.manager.points'])(
+			'reads %s in the includes of the predicate before those of the outer query',
+			(name) => {
+				const inner = { join: 'inner' } as const;
+				expect(
+					crews
+						.select('employees')
+						.include('site', none)
+						.include('site.manager', none)
+						.columns(['id'])
+						.where(
+							exists('mentorOf', {
+								include: { site: inner, manager: inner },
+								where: body(name),
+							}),
+						)
+						.dump(),
+				).toMatchObject({
+					sql: `${CREW} AND ${BODY('manager_1')})`,
+					params,
+				});
+			},
+		);
 
 		it('names no range that a recursive predicate generates', () => {
 			const read = (name: string) =>
@@ -3419,6 +3541,59 @@ describe('a relation path names the range its joins emit', () => {
 			);
 		});
 
+		it('refuses the bare name that two branches join, a joined table of that name or not', () => {
+			const query = () =>
+				include('manager', 'manager.mentor', 'buddy', 'buddy.mentor').join(
+					'mentor',
+					{
+						as: 'm',
+						on: eq('m.id', exprRef('employees.id')),
+					},
+				) as unknown as Firm;
+			const several =
+				"'mentor' is joined by several includes. Write the path of one: 'buddy.mentor', 'manager.mentor'.";
+			for (const [place, message] of [
+				['ORDER BY', `Qualifier ${several}`],
+				[
+					'CASE test',
+					`CASE WHEN qualifier ${several} Written as a string there, a path asks whether such a row exists.`,
+				],
+				['outerRef()', `outerRef qualifier ${several}`],
+			] as const)
+				expect(() => READS[place]!(query(), 'mentor.points').dump()).toThrow(
+					new Error(message),
+				);
+		});
+
+		it('reads the path of an outer include in a body whose table has the name of its first relation', () => {
+			const row = `${payload('mentor')}, mentor.dept_id AS "mentor.deptId"${presence(['mentor', 'mentor'], ['manager', 'mentor.manager'])}`;
+			const from =
+				' FROM employees LEFT JOIN employees AS mentor ON employees.mentor_id = mentor.id LEFT JOIN employees AS manager ON mentor.manager_id = manager.id';
+			const query = () => include('mentor', 'mentor.manager');
+			for (const [name, column] of [
+				['mentor.manager.points', 'manager.points'],
+				['mentor.points', 'mentor_1.points'],
+			] as const) {
+				const body = subquery('mentor').select(exprRef(name));
+				expect(
+					query()
+						.columns(['id', body.asExpr('x')])
+						.dump(),
+				).toMatchObject({
+					sql: `SELECT employees.id, (SELECT ${column} FROM mentor AS mentor_1) AS x${row}${from}`,
+					params: [],
+				});
+				expect(
+					query()
+						.where(gt(body.asExpr('v') as any, 0))
+						.dump(),
+				).toMatchObject({
+					sql: `SELECT employees.id${row}${from} WHERE (SELECT ${column} FROM mentor AS mentor_1) > $1`,
+					params: [0],
+				});
+			}
+		});
+
 		it('proposes the column of an include only where a name reads it', () => {
 			const missing =
 				"Declared column 'employees.rank' is absent from the physical model.";
@@ -3493,6 +3668,10 @@ describe('a relation path names the range its joins emit', () => {
 		};
 		expect(read(through('manager')(employees()), 'mentor')).toMatchObject({
 			sql: `SELECT employees.id, mentor.points AS x${ONE} FROM employees${MANAGER}`,
+			params: [],
+		});
+		expect(read(through('manager')(employees()), 'mentor', '*')).toMatchObject({
+			sql: `SELECT employees.id, mentor.* AS x${ONE} FROM employees${MANAGER}`,
 			params: [],
 		});
 		for (const [q, path, columns, alias, from] of [

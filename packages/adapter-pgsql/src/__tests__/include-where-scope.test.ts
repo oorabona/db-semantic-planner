@@ -790,6 +790,26 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 					"WHERE path 'file.id' starts at table 'uses', from which this query joins no 'file'. Include 'file' to read it.",
 				),
 			);
+			// A join of the relation gives the typed path a row to read.
+			for (const [where, alias] of [
+				[eq('file.id', 5), 'file'],
+				[eq(db.tables.uses.file.id, 5), 'f'],
+			] as const)
+				expect(
+					db
+						.select('links')
+						.columns(['id'])
+						.join('audit', {
+							as: 'file',
+							on: eq('links.id', exprRef('file.id')),
+						})
+						.join('use.file', { as: ['u', 'f'] })
+						.include('use', { join: 'left', select: id, where })
+						.dump(),
+				).toMatchObject({
+					sql: `SELECT links.id, use.id AS "use.id", use.id AS __dbsp_presence_use FROM links JOIN audit AS file ON links.id = file.id JOIN uses AS u ON links."useId" = u.id JOIN files AS f ON u."fileId" = f.id LEFT JOIN uses AS use ON links."useId" = use.id WHERE ${alias}.id = $1`,
+					params: [5],
+				});
 		});
 
 		it('refuses a manual join alias that is also the key of an include', () => {
@@ -1403,6 +1423,29 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				});
 		});
 
+		it('keeps the case of a column that a joined SELECT * may return', () => {
+			const snake = createOrm({
+				schema: db,
+				adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+			});
+			expect(
+				snake
+					.withCte('star')
+					.as((q) => q.select('users'))
+					.query((q) =>
+						q
+							.select('posts')
+							.columns(['id'])
+							.join('star', { on: eq('posts.id', exprRef('star.id')) })
+							.include('author', author(eq('star.camelValue', 7))),
+					)
+					.dump(),
+			).toMatchObject({
+				sql: `WITH star AS (SELECT users.* FROM users) SELECT ${presence} JOIN star AS star ON posts.id = star.id LEFT JOIN users AS author ON posts.author_id = author.id WHERE star."camelValue" = $1`,
+				params: [7],
+			});
+		});
+
 		it('reads the output of a joined batch and refuses another', () => {
 			const read = (where: WhereIntent) =>
 				orm
@@ -1469,8 +1512,12 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 		const departments = () => orm.select('department').columns(['id']);
 		const staff = () => orm.select('employees').columns(['id']);
 		const inner = { relation: 'department', ...none } as const;
-		const filterOf = (query: { dump(): { sql: string } }) =>
-			query.dump().sql.replace(/^.* WHERE /, '');
+		const dumped = (query: { dump(): { sql: string; params: unknown } }) => {
+			const { sql, params } = query.dump();
+			return { sql, params };
+		};
+		const reads = (sql: string) => ({ sql, params: ['x'] });
+		const MATE = 'LEFT JOIN employees AS mate ON employees."mateId" = mate.id';
 		const NONE =
 			"WHERE path 'department.name' starts at table 'employees', from which this query joins no 'department'. Include 'department' to read it.";
 		const ROOT =
@@ -1521,15 +1568,22 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 		});
 
 		it('refuses a relation that nothing joins, the one-to-one inverse included', () => {
-			for (const relation of ['lead', 'head'] as const) {
+			for (const [relation, on] of [
+				['lead', 'department."leadId" = lead.id'],
+				['head', 'department.id = head."departmentId"'],
+			] as const) {
 				expect(() =>
 					departments()
 						.include(relation, { ...none, ...typed })
 						.dump(),
 				).toThrow(new Error(NONE + ROOT));
 				expect(
-					filterOf(departments().include(relation, { ...none, ...text })),
-				).toBe('department.name = $1');
+					dumped(departments().include(relation, { ...none, ...text })),
+				).toEqual(
+					reads(
+						`SELECT department.id, ${relation}.id AS __dbsp_presence_${relation} FROM department LEFT JOIN employees AS ${relation} ON ${on} WHERE department.name = $1`,
+					),
+				);
 			}
 			// The root is not named like the relation: only an include reads it.
 			expect(() =>
@@ -1540,11 +1594,23 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 		});
 
 		it.each([
-			['an include', 'department'],
-			['a relation join', 'dep'],
-			['a join with on', 'department'],
-			['a join with on under another alias', 'dep'],
-		] as const)('reads %s from the root employees', (join, alias) => {
+			[
+				'an include',
+				`SELECT employees.id, department.id AS __dbsp_presence_department, mate.id AS __dbsp_presence_mate FROM employees LEFT JOIN department AS department ON employees."departmentId" = department.id ${MATE} WHERE department.name = $1`,
+			],
+			[
+				'a relation join',
+				`SELECT employees.id, mate.id AS __dbsp_presence_mate FROM employees JOIN department AS dep ON employees."departmentId" = dep.id ${MATE} WHERE dep.name = $1`,
+			],
+			[
+				'a join with on',
+				`SELECT employees.id, mate.id AS __dbsp_presence_mate FROM employees JOIN department AS department ON employees."departmentId" = department.id ${MATE} WHERE department.name = $1`,
+			],
+			[
+				'a join with on under another alias',
+				`SELECT employees.id, mate.id AS __dbsp_presence_mate FROM employees JOIN department AS dep ON employees."departmentId" = dep.id ${MATE} WHERE dep.name = $1`,
+			],
+		] as const)('reads %s from the root employees', (join, sql) => {
 			const query = {
 				'an include': (where: object) =>
 					staff()
@@ -1569,8 +1635,8 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 						})
 						.include('mate', { ...none, ...where }),
 			}[join];
-			expect(filterOf(query(typed))).toBe(`${alias}.name = $1`);
-			expect(filterOf(query(text))).toBe(`${alias}.name = $1`);
+			expect(dumped(query(typed))).toEqual(reads(sql));
+			expect(dumped(query(text))).toEqual(reads(sql));
 		});
 
 		it('reads the include beside a join of the same relation, in both orders', () => {
@@ -1578,28 +1644,37 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				q.include('department', none).include('mate', { ...none, ...typed });
 			const join = (q: ReturnType<typeof staff>) =>
 				q.join('department', { as: 'dep' }) as unknown as typeof q;
-			expect(filterOf(include(join(staff())))).toBe('department.name = $1');
-			expect(filterOf(join(include(staff()) as never))).toBe(
-				'department.name = $1',
+			const both = reads(
+				`SELECT employees.id, department.id AS __dbsp_presence_department, mate.id AS __dbsp_presence_mate FROM employees JOIN department AS dep ON employees."departmentId" = dep.id LEFT JOIN department AS department ON employees."departmentId" = department.id ${MATE} WHERE department.name = $1`,
 			);
+			expect(dumped(include(join(staff())))).toEqual(both);
+			expect(dumped(join(include(staff()) as never))).toEqual(both);
 			// The include of another branch also comes before the join.
 			expect(
-				filterOf(
+				dumped(
 					join(staff())
 						.include('mate', { ...none, include: [inner] })
 						.include('home', { ...none, ...typed }),
 				),
-			).toBe('department.name = $1');
+			).toEqual(
+				reads(
+					`SELECT employees.id, mate.id AS __dbsp_presence_mate, department.id AS "__dbsp_presence_mate.department", home.id AS __dbsp_presence_home FROM employees JOIN department AS dep ON employees."departmentId" = dep.id ${MATE} LEFT JOIN department AS department ON mate."departmentId" = department.id LEFT JOIN department AS home ON employees."homeId" = home.id WHERE department.name = $1`,
+				),
+			);
 		});
 
 		it('reads the department on the line from the root although another branch joins one', () => {
 			expect(
-				filterOf(
+				dumped(
 					staff()
 						.include('mate', { ...none, include: [inner] })
 						.include('department', { ...none, ...typed }),
 				),
-			).toBe('department_1.name = $1');
+			).toEqual(
+				reads(
+					`SELECT employees.id, mate.id AS __dbsp_presence_mate, department.id AS "__dbsp_presence_mate.department", department_1.id AS __dbsp_presence_department FROM employees ${MATE} LEFT JOIN department AS department ON mate."departmentId" = department.id LEFT JOIN department AS department_1 ON employees."departmentId" = department_1.id WHERE department_1.name = $1`,
+				),
+			);
 		});
 
 		it('reads the branch that starts from its table, beside one from another', () => {
@@ -1610,10 +1685,36 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 						...none,
 						include: [inner],
 					}) as typeof query;
-				return filterOf(query.include('home', { ...none, ...typed }));
+				return dumped(query.include('home', { ...none, ...typed }));
 			};
-			expect(read('mate', 'site')).toBe('department.name = $1');
-			expect(read('site', 'mate')).toBe('department_1.name = $1');
+			expect(read('mate', 'site')).toEqual(
+				reads(
+					`SELECT employees.id, mate.id AS __dbsp_presence_mate, department.id AS "__dbsp_presence_mate.department", site.id AS __dbsp_presence_site, department_1.id AS "__dbsp_presence_site.department", home.id AS __dbsp_presence_home FROM employees ${MATE} LEFT JOIN department AS department ON mate."departmentId" = department.id LEFT JOIN sites AS site ON employees."siteId" = site.id LEFT JOIN department AS department_1 ON site."departmentId" = department_1.id LEFT JOIN department AS home ON employees."homeId" = home.id WHERE department.name = $1`,
+				),
+			);
+			expect(read('site', 'mate')).toEqual(
+				reads(
+					`SELECT employees.id, site.id AS __dbsp_presence_site, department.id AS "__dbsp_presence_site.department", mate.id AS __dbsp_presence_mate, department_1.id AS "__dbsp_presence_mate.department", home.id AS __dbsp_presence_home FROM employees LEFT JOIN sites AS site ON employees."siteId" = site.id LEFT JOIN department AS department ON site."departmentId" = department.id ${MATE} LEFT JOIN department AS department_1 ON mate."departmentId" = department_1.id LEFT JOIN department AS home ON employees."homeId" = home.id WHERE department_1.name = $1`,
+				),
+			);
+		});
+
+		it('reads a join with on beside an include that starts from another table', () => {
+			const query = staff().join('department', {
+				as: 'dep',
+				on: eq('employees.departmentId', exprRef('dep.id')),
+			});
+			expect(
+				dumped(
+					query
+						.include('site', { ...none, include: [inner] })
+						.include('mate', { ...none, ...typed }),
+				),
+			).toEqual(
+				reads(
+					`SELECT employees.id, site.id AS __dbsp_presence_site, department.id AS "__dbsp_presence_site.department", mate.id AS __dbsp_presence_mate FROM employees JOIN department AS dep ON employees."departmentId" = dep.id LEFT JOIN sites AS site ON employees."siteId" = site.id LEFT JOIN department AS department ON site."departmentId" = department.id ${MATE} WHERE dep.name = $1`,
+				),
+			);
 		});
 
 		it('keeps the refusals of two joins or includes that claim one name', () => {
@@ -1660,7 +1761,11 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 						...none,
 						where: eq(employees.home.name, 'x'),
 					});
-			expect(filterOf(home('home'))).toBe('home.name = $1');
+			expect(dumped(home('home'))).toEqual(
+				reads(
+					`SELECT employees.id, mate.id AS __dbsp_presence_mate FROM employees JOIN department AS home ON employees."homeId" = home.id ${MATE} WHERE home.name = $1`,
+				),
+			);
 			expect(() => home('dep').dump()).toThrow(
 				new Error(
 					"WHERE path 'home.name' starts at table 'employees', from which this query joins no 'home'. Include 'home' to read it.",
