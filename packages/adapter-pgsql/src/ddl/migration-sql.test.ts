@@ -6856,11 +6856,15 @@ describe('foreign keys compared with their catalogue state', () => {
 	])(
 		'keeps the derived name when only the declaration comes from a catalogue: %s',
 		(_label, live, declared, expected) => {
-			const target = (key: ForeignKeyIR, name?: string) =>
+			const target = (
+				mode: 'logical' | 'physical',
+				key: ForeignKeyIR,
+				name?: string,
+			) =>
 				generateMigrationSQL(
 					compareSchemata(
 						createPgPhysicalModel({
-							mode: 'physical',
+							mode,
 							schema: 'public',
 							model: modelWith([
 								name === undefined
@@ -6874,9 +6878,9 @@ describe('foreign keys compared with their catalogue state', () => {
 						modelWith([live]),
 					),
 				);
-			expect(target(declared)).toEqual(expected);
-			expect(target(declared, 'manual_fk')).toEqual(expected);
-			expect(target(declared, 'manual link')).toEqual(expected);
+			for (const mode of ['logical', 'physical'] as const)
+				for (const name of [undefined, 'manual_fk', 'manual link'])
+					expect(target(mode, declared, name)).toEqual(expected);
 		},
 	);
 
