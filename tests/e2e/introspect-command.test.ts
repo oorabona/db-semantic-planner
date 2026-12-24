@@ -1197,10 +1197,10 @@ void dbSchema.tables.parents.child;
 			{
 				title: 'a column that takes the name of a system column',
 				ddl: (schema: string) =>
-					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "Ctid" text)`,
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "Ctid" text, "Xmin" text)`,
 				options: [],
 				names:
-					'column "Ctid" of table "plain" becomes "ctid", the name of another column',
+					'column "Ctid" of table "plain" becomes "ctid", the name of another column; column "Xmin" of table "plain" becomes "xmin", the name of another column',
 			},
 			{
 				title: 'several names at once',
@@ -1281,8 +1281,12 @@ void dbSchema.tables.parents.child;
 				CREATE ROLE "${role}" LOGIN PASSWORD 'reader';
 				GRANT USAGE ON SCHEMA "${source}" TO "${role}";
 				GRANT SELECT (id, "userName") ON "${source}".plain TO "${role}";
-				CREATE SCHEMA IF NOT EXISTS dbsp_meta;
-				GRANT USAGE ON SCHEMA dbsp_meta TO "${role}";
+				DO $$ BEGIN
+					IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
+						GRANT USAGE ON SCHEMA dbsp_meta TO "${role}";
+						GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO "${role}";
+					END IF;
+				END $$;
 			`);
 			onTestFinished(async () => {
 				await pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
@@ -1314,9 +1318,10 @@ void dbSchema.tables.parents.child;
 				CREATE TABLE "${source}".other (id integer PRIMARY KEY, user_name text);
 				CREATE TABLE "${source}".third (id integer PRIMARY KEY, "userName" text);
 				CREATE TABLE "${source}"."Accounts" (id integer PRIMARY KEY);
-				CREATE TABLE "${source}".hidden (line integer);
+				CREATE TABLE "${source}".hidden (line integer, "userName" text, user_name text);
 				CREATE INDEX accounts ON "${source}".hidden (line);
 				CREATE TABLE "${other}".accounts (id integer PRIMARY KEY);
+				CREATE TABLE "${other}".lone (user_name text);
 				INSERT INTO "${source}".lone VALUES (1, 'u', 'l');
 			`);
 			const { result, output } = await introspectInto(source, [
