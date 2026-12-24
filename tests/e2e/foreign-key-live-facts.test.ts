@@ -245,6 +245,32 @@ async function recordedNotValid(): Promise<Prepared> {
 	return prepared;
 }
 
+/** Declares the key on `parent_id` under a name of its own, as only `ref()` can. */
+async function declareNamed(
+	prepared: Prepared,
+	name: string,
+	options = '',
+	columns = '',
+) {
+	await writeFile(
+		prepared.schemaFile,
+		`
+import { ref, schema } from '@dbsp/core';
+export default schema({
+  fk_parent: { id: { type: 'integer', primaryKey: true } },
+  fk_child: {
+    id: { type: 'integer', primaryKey: true },
+    parent_id: ref('fk_parent', { name: '${name}', nullable: true${options} }),
+    other_id: { type: 'integer', nullable: true },${columns}
+  },
+}, { fk_child: { indexes: [
+  { columns: ['parent_id'], name: 'fk_child_parent_id_index' },
+  { columns: ['other_id'], name: 'fk_child_other_id_index' },
+] } });
+`,
+	);
+}
+
 describe('live foreign-key facts through the CLI', {
 	concurrent: false,
 }, () => {
@@ -434,20 +460,7 @@ export default schema({
 			prepared,
 			`ALTER TABLE ${child(prepared)} RENAME CONSTRAINT ${quoteIdent(DECLARED)} TO actual_fk`,
 		);
-		await writeFile(
-			prepared.schemaFile,
-			`
-import { ref, schema } from '@dbsp/core';
-export default schema({
-  fk_parent: { id: { type: 'integer', primaryKey: true } },
-  fk_child: {
-    id: { type: 'integer', primaryKey: true },
-    parent_id: ref('fk_parent', { name: '${DECLARED}', nullable: true, onDelete: 'CASCADE' }),
-    other_id: { type: 'integer', nullable: true },
-  },
-});
-`,
-		);
+		await declareNamed(prepared, DECLARED, ", onDelete: 'CASCADE'");
 		const result = verify(prepared);
 		expect(result.status, result.output).toBe(0);
 		expect(json(result)).toMatchObject({
@@ -558,6 +571,32 @@ export default schema({
 		]);
 		const again = apply(prepared);
 		expect(json(again)).toMatchObject(NO_DRIFT);
+	});
+
+	it('validates a managed foreign key under its live name through dbsp apply', async () => {
+		const prepared = await recordedNotValid();
+		const [before] = await foreignKeys(prepared);
+		await declareNamed(prepared, 'declared_fk');
+		const applied = apply(prepared);
+		expect(applied.status, applied.output).toBe(0);
+		expect(json(applied)).toMatchObject({ outcome: 'completed' });
+		expect(await foreignKeys(prepared)).toEqual([
+			{ name: DECLARED, oid: before?.oid, validated: true, enforced: true },
+		]);
+	});
+
+	it('plans a new column beside a managed key that has another name', async () => {
+		const prepared = await recordedNotValid();
+		await declareNamed(
+			prepared,
+			'declared_fk',
+			', notValid: true',
+			"\n    note: { type: 'integer', nullable: true },",
+		);
+		const planned = apply(prepared, ['--dry-run']);
+		expect(planned.status, planned.output).toBe(0);
+		expect(planned.stdout).toContain('ADD COLUMN \\"note\\"');
+		expect(planned.stdout).not.toContain('CONSTRAINT');
 	});
 
 	it('refuses to validate a constraint re-created by hand under the renamed name', async () => {
@@ -1591,18 +1630,56 @@ describe('attributes of a live foreign key that change (#1255)', {
 		},
 	);
 
+	it('gives no change for a snapshot whose key has another name', async () => {
+		const source = await handWritten([
+			{ name: 'manual_fk', clause: COMPOSITE },
+		]);
+		const target = await handWritten([{ name: 'other_fk', clause: COMPOSITE }]);
+		const model = await createPgAdapter(source.pool).introspect({
+			schema: source.schema,
+		});
+		const adapter = createPgAdapter(target.pool);
+		const { changes } = await comparePgDatabaseSchema(
+			adapter,
+			createPgPhysicalModel({
+				mode: 'physical',
+				schema: target.schema,
+				model,
+			}),
+		);
+		expect(
+			changes.filter(
+				({ kind }) =>
+					kind.includes('foreign_key') || kind === 'validate_constraint',
+			),
+		).toEqual([]);
+	});
+
 	it.each([
-		['another timing', ' DEFERRABLE', {}, 'fk_definition_mismatch'],
-		['ON UPDATE alone', ' ON UPDATE CASCADE', {}, 'fk_definition_mismatch'],
+		[
+			'another timing',
+			' DEFERRABLE',
+			{},
+			'fk_definition_mismatch',
+			'DEFERRABLE INITIALLY IMMEDIATE → NOT DEFERRABLE',
+		],
+		[
+			'ON UPDATE alone',
+			' ON UPDATE CASCADE',
+			{},
+			'fk_definition_mismatch',
+			'ON UPDATE CASCADE → ON UPDATE NO ACTION',
+		],
 		[
 			'a list alone',
 			' ON DELETE SET NULL (other_id)',
 			{ onDelete: 'SET NULL' as const },
 			'fk_on_delete_mismatch',
+			'ON DELETE SET NULL (other_id) → ON DELETE SET NULL',
 		],
 	])(
 		'gives verify --json the type of the difference: %s',
-		async (_label, clause, declared, type) => {
+		async (_label, clause, declared, type, difference) => {
 			const prepared = await handWritten([
 				{ name: 'manual_fk', clause: `${COMPOSITE}${clause}` },
 			]);
@@ -1627,7 +1704,14 @@ describe('attributes of a live foreign key that change (#1255)', {
 				json(verify(prepared)).issues.filter(({ type }: { type: string }) =>
 					type.startsWith('fk_'),
 				),
-			).toMatchObject([{ type, severity: 'warning', table: 'fk_child' }]);
+			).toMatchObject([
+				{
+					type,
+					severity: 'warning',
+					table: 'fk_child',
+					message: `Alter FK (parent_id, other_id) — ${difference}`,
+				},
+			]);
 		},
 	);
 });
