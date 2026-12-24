@@ -140,22 +140,23 @@ returns them:
 - `writeObservedJournal(client, journal)`, with the run in `journal.intent.run`
 
 The write is then refused when the stored metadata differ, or when the plan is no longer bound to
-the run. The start time you give is compared to the millisecond, so a run stored again with the same
-metadata is accepted.
+the run. The stored start time is compared to the millisecond with the one you give, then to the
+microsecond with the one read when the append opened the run. A replacement that passes this
+comparison is not told apart from your run.
 
 Without the run, the event is appended by run ID alone. The write requires that the run holding this
 ID has a plan and an earlier event visible to the writing statement. It does not prove that this run
 is the one you executed: if that one was rolled back and another run with the same ID already has an
-event, yours is written on the other run. Pass the run to refuse a replacement whose metadata differ.
+event, yours is written on the other run. Pass the run to add the comparison above.
 
 To authorize a run, open it, read what you approve, then call
 `appendTransitionAuthorization(handle, record)` with that same handle. Opening the run again means
-approving it again. The authorization is refused when the stored metadata differ from those opened,
-when the plan is no longer bound to the run, or when the writing statement sees an event of the run.
-A run stored again with the same metadata, start time included to the microsecond, is accepted. The
-statement does not see an event that a row policy hides, or one committed after its snapshot: a write
-waiting for another transaction can miss the event that transaction commits, and so can a Repeatable
-Read transaction. `applyPgTransitionRun` locks the run before it reads.
+approving it again. The authorization is refused when the stored metadata differ from those opened, when the plan is no longer bound to the
+run, or when the writing statement sees an event of the run. The start time is compared to the
+microsecond here. The statement does not see an event that a row policy hides, or one committed
+after its snapshot: a write waiting for another transaction can miss the event that transaction
+commits, and so can a Repeatable Read transaction. `applyPgTransitionRun` locks the run before it
+reads.
 
 A role that appends needs `USAGE` on the schema `dbsp_meta` and these privileges:
 

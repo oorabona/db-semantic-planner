@@ -949,14 +949,14 @@ export async function writePgTransitionIntent(
  *
  * With `run`, the metadata of the run the step belongs to, the write is refused
  * when the stored metadata differ or the plan is no longer bound to the run. The
- * start time you give is compared to the millisecond, so a run stored again with
- * the same metadata is accepted.
+ * stored start time is compared to the millisecond with the one you give, then to
+ * the microsecond with the one read when the append opened the run.
  *
  * Without it, the run ID is all the write proves: it requires a run, a plan and
  * an earlier step event visible to the statement under that ID. When a
  * rolled-back run was replaced by another run with the same ID that already has
- * an event, the completion is written on the replacement. Pass `run` to refuse a
- * replacement whose metadata differ.
+ * an event, the completion is written on the replacement. Pass `run` to add
+ * the comparison above.
  */
 export async function appendCompletionJournal(
 	executor: TransitionJournalQueryable,
@@ -983,15 +983,15 @@ export async function appendCompletionJournal(
  * Append what was observed of a step.
  *
  * With `journal.intent.run`, the write is refused when the stored metadata
- * differ or the plan is no longer bound to the run. The start time you give is
- * compared to the millisecond, so a run stored again with the same metadata is
- * accepted.
+ * differ or the plan is no longer bound to the run. The stored start time is
+ * compared to the millisecond with the one you give, then to the microsecond with
+ * the one read when the append opened the run.
  *
  * Without it, the run ID is all the write proves: it requires a run, a plan and
  * an earlier step event visible to the statement under that ID. When a
  * rolled-back run was replaced by another run with the same ID that already has
  * an event, the observation is written on the replacement. Set `intent.run` to
- * refuse a replacement whose metadata differ.
+ * add the comparison above.
  */
 export async function appendObservedJournal(
 	executor: TransitionJournalQueryable,
@@ -1040,9 +1040,8 @@ async function openRunForWrite(
  * run, read what is to be approved, then append with that handle. The write is
  * refused when the stored metadata, start time included to the microsecond,
  * differ from those opened, when the plan is no longer bound to the run, or when
- * the writing statement sees a step event of the run. A run stored again with the
- * same metadata is accepted, and an event that the snapshot or a row policy hides
- * does not refuse the write.
+ * the writing statement sees a step event of the run. An event that the snapshot
+ * or a row policy hides does not refuse the write.
  */
 export async function appendTransitionAuthorization(
 	handle: PgTransitionJournalRun,
