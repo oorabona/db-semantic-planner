@@ -3101,7 +3101,7 @@ describe('a relation path names the range its joins emit', () => {
 		).toThrow(
 			expect.objectContaining({
 				message:
-					"condition 'mentor_1.points': 'mentor_1' is not a relation of table 'employees'. Relations: 'manager', 'managerOf', 'managerUp', 'managerDown', 'buddy', 'buddyOf', 'buddyUp', 'buddyDown', 'mentor', 'mentorOf', 'mentorUp', 'mentorDown'.",
+					"condition 'mentor_1.points': 'mentor_1' is not a relation of table 'employees'. One of its relations may be meant: 'manager' (managerId -> employees), 'managerOf' (employees.managerId), 'managerUp' (employees.managerId), 'managerDown' (employees.managerId), 'buddy' (buddyId -> employees), 'buddyOf' (employees.buddyId), 'buddyUp' (employees.buddyId), 'buddyDown' (employees.buddyId), 'mentor' (mentorId -> employees), 'mentorOf' (employees.mentorId), 'mentorUp' (employees.mentorId), 'mentorDown' (employees.mentorId).",
 			}),
 		);
 	});
