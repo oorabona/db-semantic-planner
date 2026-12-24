@@ -1,3 +1,4 @@
+import { isDate } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	escapeDiagnosticText,
@@ -97,6 +98,12 @@ import {
 	resolveAddressedColumn,
 	resolveAddressedColumnMetadata,
 } from './handlers/where/utils.js';
+import {
+	isCatalogJsonTypeName,
+	jsonArrayDisposition,
+	serialiseJsonArray,
+	validateJsonCollection,
+} from './json-array-cells.js';
 import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js';
 import { unwrapIssuedParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
@@ -400,13 +407,12 @@ function columnType(
 		: dbTypeCastTarget(type);
 }
 
-/** Use concrete casts only for an exact, proven composite declaration. */
-function comparisonType(
-	operand: ResolvedLeftOperand,
+/** What an operand's range declares for it: its output, and its model column. */
+function operandDeclaration(
+	operand: ResolvedColumnOperand,
 	ctx: CompilerContext,
 	state: CompilerState,
-): ComparisonParameterType | undefined {
-	if (operand.kind === 'aggregate') return undefined;
+) {
 	const { binding, identifier } = address(operand, ctx);
 	const output =
 		binding.outputs?.get(identifier) ??
@@ -428,6 +434,88 @@ function comparisonType(
 						state,
 					)
 				: undefined;
+	return { output, col };
+}
+
+type JsonOperand = {
+	/** The name to show in a refusal. */
+	readonly name: string;
+	/** False when an array can be the value of a domain over an SQL array. */
+	readonly arrayIsDocument: boolean;
+};
+
+/**
+ * A compared column that holds one JSON document. Only the server knows whether
+ * a domain holds a document or an SQL array. In a list it holds a document:
+ * PostgreSQL has no `ANY` over a domain of arrays.
+ */
+function jsonOperand(
+	operand: ResolvedLeftOperand | undefined,
+	ctx: CompilerContext,
+	state: CompilerState,
+	inList = false,
+): JsonOperand | undefined {
+	if (operand === undefined || operand.kind === 'aggregate') return undefined;
+	const { output, col } = operandDeclaration(operand, ctx, state);
+	if (output !== undefined && output.shape.kind !== 'scalar') return undefined;
+	if (col?.type !== 'json' && col?.type !== 'jsonb') return undefined;
+	const disposition = jsonArrayDisposition(col);
+	if (disposition === 'keep') return undefined;
+	return {
+		name: operand.column,
+		arrayIsDocument: inList || disposition === 'serialise',
+	};
+}
+
+/**
+ * The value a filter binds for a JSON operand, by the rule writes follow: an
+ * array is one document, a collection without a JSON form is refused, and text
+ * is the document's own text. The operand is resolved only for an object.
+ */
+function jsonDocument(
+	value: unknown,
+	operandOf: () => JsonOperand | undefined,
+): unknown {
+	if (typeof value !== 'object' || value === null) return value;
+	const operand = operandOf();
+	if (operand === undefined) return value;
+	if (Array.isArray(value))
+		return operand.arrayIsDocument
+			? serialiseJsonArray(value, operand.name, 'filter')
+			: value;
+	validateJsonCollection(value, operand.name, 'filter');
+	return value;
+}
+
+/** A list with no array element is returned as it is: templates track it. */
+function jsonDocuments(
+	values: unknown[],
+	operandOf: () => JsonOperand | undefined,
+): unknown[] {
+	let resolved: { readonly operand: JsonOperand | undefined } | undefined;
+	const operandOnce = () => {
+		resolved ??= { operand: operandOf() };
+		return resolved.operand;
+	};
+	let documents: unknown[] | undefined;
+	for (const [index, value] of values.entries()) {
+		const document = jsonDocument(value, operandOnce);
+		if (Object.is(document, value)) continue;
+		documents ??= [...values];
+		documents[index] = document;
+	}
+	return documents ?? values;
+}
+
+/** Use concrete casts only for an exact, proven composite declaration. */
+function comparisonType(
+	operand: ResolvedLeftOperand,
+	ctx: CompilerContext,
+	state: CompilerState,
+): ComparisonParameterType | undefined {
+	if (operand.kind === 'aggregate') return undefined;
+	const { output, col } = operandDeclaration(operand, ctx, state);
+	const source = output?.source;
 	const declared =
 		source?.kind === 'expression' && source.declaredType !== undefined
 			? source.declaredType
@@ -663,7 +751,12 @@ function comparison(
 	state: CompilerState,
 	operand?: ResolvedLeftOperand,
 	arrayType?: string,
+	jsonOperandOf = () => jsonOperand(operand, ctx, state),
 ): Node {
+	if (right.kind === 'parameter') {
+		const value = jsonDocument(right.value, jsonOperandOf);
+		if (!Object.is(value, right.value)) right = { ...right, value };
+	}
 	if (right.kind === 'parameter' && 'bound' in right && !right.bound) {
 		const nullResult = compileLiteralNullComparison(
 			op(operator),
@@ -1105,6 +1198,10 @@ function compileResolvedConditionUnchecked(
 	const visit = (n: ResolvedCondition) =>
 		compileResolvedConditionUnchecked(n, ctx, state);
 	const col = (c: ResolvedColumnOperand) => column(c, ctx);
+	const jsonOf =
+		(c: ResolvedLeftOperand, inList = false) =>
+		() =>
+			jsonOperand(c, ctx, state, inList);
 	/** A HAVING alias compiles as its aggregate call, its FILTER bound first. */
 	const left = (c: ResolvedLeftOperand): Node =>
 		c.kind !== 'aggregate'
@@ -1155,7 +1252,14 @@ function compileResolvedConditionUnchecked(
 				tree.right,
 				ctx,
 				state,
-				tree.jsonPath ? undefined : tree.left,
+				tree.jsonPath?.length ? undefined : tree.left,
+				undefined,
+				tree.jsonPath?.length
+					? () =>
+							tree.jsonMode === 'json' && tree.left.kind !== 'aggregate'
+								? { name: tree.left.column, arrayIsDocument: true }
+								: undefined
+					: jsonOf(tree.left),
 			);
 		}
 		case 'like': {
@@ -1189,7 +1293,9 @@ function compileResolvedConditionUnchecked(
 					: ctx.writeSourceAnyType?.(tree.left);
 			const node = compileAny(
 				left(tree.left),
-				Array.isArray(tree.values.value) ? tree.values.value : [],
+				Array.isArray(tree.values.value)
+					? jsonDocuments(tree.values.value, jsonOf(tree.left, true))
+					: [],
 				state,
 				writeSourceType === 'pg_catalog.uuid'
 					? { cast: writeSourceType }
@@ -1229,7 +1335,7 @@ function compileResolvedConditionUnchecked(
 			return compileInValues(
 				left(tree.left),
 				state,
-				values,
+				jsonDocuments(values, jsonOf(tree.left, true)),
 				tree.negated,
 				tree.operand.parameter.cast === 'column-array'
 					? leftType(tree.left, ctx, state)
@@ -1246,8 +1352,10 @@ function compileResolvedConditionUnchecked(
 					upper: unknown;
 				};
 				const arrayType = columnType(tree.left, ctx, state);
-				const checkedBound = (value: unknown): Node => {
-					state.parameters.push(unwrapIssuedParamIntent(value));
+				const checkedBound = (authored: unknown): Node => {
+					state.parameters.push(
+						jsonDocument(unwrapIssuedParamIntent(authored), jsonOf(tree.left)),
+					);
 					const node = createParamRef(++state.paramIndex);
 					return arrayType !== undefined &&
 						isKnownNativeArrayType(arrayType) &&
@@ -1327,7 +1435,12 @@ function compileResolvedConditionUnchecked(
 			return compileJsonOperator(
 				col(tree.left),
 				parameter(
-					tree.kind === 'jsonContains' ? tree.value : tree.key,
+					tree.kind === 'jsonContains'
+						? {
+								...tree.value,
+								value: jsonDocument(tree.value.value, jsonOf(tree.left)),
+							}
+						: tree.key,
 					ctx,
 					state,
 				),
@@ -1360,6 +1473,13 @@ function compileResolvedConditionUnchecked(
 						state,
 						undefined,
 						arrayType,
+						() =>
+							tree.expression.kind === 'ref'
+								? jsonOperand(tree.expression.operand, ctx, state)
+								: tree.expression.kind === 'cast' &&
+										isCatalogJsonTypeName(tree.expression.typeName)
+									? { name: tree.expression.typeName, arrayIsDocument: true }
+									: undefined,
 					)
 				: left;
 		}
@@ -1385,8 +1505,9 @@ function compileResolvedConditionUnchecked(
 		case 'relation': {
 			if (tree.vacuous) return booleanConstNode(true);
 			let predicate = tree.predicate && visit(tree.predicate);
+			// A row for which the condition is NULL does not satisfy it.
 			if (predicate && tree.quantifier === 'every')
-				predicate = notExpr(predicate);
+				predicate = except(true, predicate, state);
 			for (let i = tree.hops.length - 1; i >= 0; i--) {
 				const hop = tree.hops[i]!;
 				const link = {
@@ -1447,6 +1568,99 @@ interface RelationLink {
 	readonly relation: string;
 }
 type VisitCondition = (condition: ResolvedCondition) => Node;
+
+/**
+ * Whether PostgreSQL never gives NULL for a compiled condition. `NOT` is then
+ * enough to negate it, and the planner still reads through it: a partial index
+ * can match it, and `NOT (EXISTS …)` can become an anti join.
+ */
+function neverNull(node: Node): boolean {
+	if ('BoolExpr' in node) return (node.BoolExpr.args ?? []).every(neverNull);
+	if ('A_Expr' in node) return node.A_Expr.kind === 'AEXPR_DISTINCT';
+	if ('SubLink' in node) return node.SubLink.subLinkType === 'EXISTS_SUBLINK';
+	if ('A_Const' in node) return node.A_Const.boolval !== undefined;
+	return 'NullTest' in node;
+}
+
+/** The comparisons that give NULL only for a NULL operand. */
+const comparisonNames = new Set(['=', '<>', '<', '<=', '>', '>=', 'BETWEEN']);
+
+/**
+ * Whether the driver sends a parameter as something other than NULL. An object
+ * can choose its own text, and the placeholder of a reusable statement stands
+ * for any value, so neither answers yes. A date is what the driver takes for
+ * one: it does not ask an object that only inherits from `Date`.
+ */
+function sentAsValue(value: unknown): boolean {
+	return (
+		isDate(value) ||
+		(value !== null &&
+			!['object', 'function', 'undefined'].includes(typeof value))
+	);
+}
+
+/** The columns of such a comparison, when its other operands are not NULL. */
+function comparedColumns(node: Node, state: CompilerState): Node[] | undefined {
+	if (!('A_Expr' in node)) return undefined;
+	const { kind, name, lexpr, rexpr } = node.A_Expr;
+	const operator = name?.length === 1 ? name[0] : undefined;
+	if (
+		(kind !== 'AEXPR_OP' && kind !== 'AEXPR_BETWEEN') ||
+		!operator ||
+		!('String' in operator) ||
+		!comparisonNames.has(operator.String.sval ?? '')
+	)
+		return undefined;
+	const columns: Node[] = [];
+	const operands = [
+		lexpr,
+		...(rexpr && 'List' in rexpr ? (rexpr.List.items ?? []) : [rexpr]),
+	];
+	for (const operand of operands) {
+		if (!operand) return undefined;
+		if ('ColumnRef' in operand) columns.push(operand);
+		else if (
+			!('ParamRef' in operand) ||
+			!sentAsValue(state.parameters[operand.ParamRef.number! - 1])
+		)
+			return undefined;
+	}
+	return columns;
+}
+
+/**
+ * True for each row where a compiled condition is not `value`, a NULL included.
+ * A comparison stays outside of any test, so that PostgreSQL can use an index of
+ * its column when the opposite comparison is one that the index serves, such as
+ * `<` for `>=`. PostgreSQL has statistics for `IS NOT TRUE`, and none for a
+ * condition inside `COALESCE`.
+ */
+function except(value: boolean, node: Node, state: CompilerState): Node {
+	if (neverNull(node)) return value ? notExpr(node) : node;
+	if ('BoolExpr' in node) {
+		const { boolop, args = [] } = node.BoolExpr;
+		if (boolop === 'NOT_EXPR') return except(!value, args[0]!, state);
+		const parts = args.map((arg) => except(value, arg, state));
+		return (boolop === 'AND_EXPR') === value
+			? orExpr(...parts)
+			: andExpr(...parts);
+	}
+	const columns = comparedColumns(node, state);
+	if (columns)
+		return orExpr(
+			value ? notExpr(node) : node,
+			// `IS NULL` is also true for a composite value whose fields are all NULL.
+			...columns.map((column) =>
+				notExpr(distinctExpr(column, nullConstNode())),
+			),
+		);
+	return {
+		BooleanTest: {
+			arg: node,
+			booltesttype: value ? 'IS_NOT_TRUE' : 'IS_NOT_FALSE',
+		},
+	};
+}
 
 const allOf = (nodes: readonly Node[]): Node =>
 	nodes.length === 1 ? nodes[0]! : andExpr(...nodes);

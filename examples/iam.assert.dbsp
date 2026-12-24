@@ -132,7 +132,7 @@ db.rows.equals: 4
 # ─────────────────────────────────────────
 --- query: 14
 success: true
-sql.equals: SELECT users.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'userId', __t__.user_id, 'roleId', __t__.role_id, 'grantedAt', __t__.granted_at) ORDER BY __t__.id ASC NULLS LAST) FROM iam_example.user_roles AS __t__ WHERE __t__.user_id = users.id), '[]'::json) AS "userRoles_json" FROM iam_example.users
+sql.equals: SELECT users.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'userId', __t__.user_id, 'roleId', __t__.role_id, 'grantedAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.granted_at, NULL)) AS oid), __t__.granted_at) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM iam_example.user_roles AS __t__ WHERE __t__.user_id = users.id), '[]'::json) AS "userRoles_json" FROM iam_example.users
 db.rows.equals: 6
 
 # ─────────────────────────────────────────

@@ -11,6 +11,8 @@ import { join } from 'node:path';
 import {
 	CheckConstraintNewEnumValueError,
 	createPgAdapter,
+	createPgPhysicalModel,
+	migratePg,
 } from '@dbsp/adapter-pgsql';
 import {
 	comparePgDatabaseSchema,
@@ -18,7 +20,7 @@ import {
 	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl, schema } from '@dbsp/core';
-import type { ColumnIR, TableIR } from '@dbsp/types';
+import type { ColumnIR, ModelIR, TableIR } from '@dbsp/types';
 import pg from 'pg';
 import {
 	afterAll,
@@ -490,6 +492,334 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 
 		expect(first.changes).toEqual([]);
 		expect(second.changes).toEqual([]);
+	});
+
+	describe('text that PostgreSQL changes when it reads it a second time (#1951)', () => {
+		const authored = "status IN ('open', 'closed')";
+		const once =
+			"((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[]))";
+		const twice =
+			"((status)::text = ANY (ARRAY[('open'::character varying)::text, ('closed'::character varying)::text]))";
+		const flagAuthored = "('a'::varchar IN ('a', 'b'))";
+		const flagOnce =
+			"(('a'::character varying)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]))";
+		const flagTwice =
+			"(('a'::character varying)::text = ANY (ARRAY[('a'::character varying)::text, ('b'::character varying)::text]))";
+
+		type ModelIndexes = readonly (readonly [string | undefined, string])[];
+
+		function orders(
+			condition: string,
+			flag: string,
+			indexes: ModelIndexes = [['orders_open_index', condition]],
+		): ModelIR {
+			return new ModelIRImpl(
+				new Map([
+					[
+						'orders',
+						{
+							name: 'orders',
+							columns: [
+								{ name: 'id', type: 'integer', nullable: false },
+								{ name: 'status', type: 'string', nullable: false },
+								{
+									name: 'flag',
+									type: 'boolean',
+									nullable: false,
+									default: { sql: flag },
+								},
+							],
+							primaryKey: 'id',
+							foreignKeys: [],
+							indexes: indexes.map(([name, where]) => ({
+								...(name === undefined ? {} : { name }),
+								columns: ['id'],
+								where,
+							})),
+							checkConstraints: [
+								{ name: 'orders_status_check', expression: condition },
+							],
+						},
+					],
+				]),
+				new Map(),
+			);
+		}
+
+		async function createOrders(
+			condition: string,
+			flag: string,
+		): Promise<void> {
+			await pool.query(`
+				CREATE TABLE ${quoteIdent(SCHEMA)}.orders (
+					id integer CONSTRAINT pk_orders PRIMARY KEY,
+					status varchar(255) NOT NULL CONSTRAINT orders_status_check CHECK (${condition}),
+					flag boolean NOT NULL DEFAULT ${flag}
+				);
+				CREATE INDEX orders_open_index ON ${quoteIdent(SCHEMA)}.orders (id) WHERE ${condition}
+			`);
+		}
+
+		const compare = (desired: ModelIR) =>
+			comparePgDatabaseSchema(adapter, desired, {
+				schema: SCHEMA,
+				ignoreUnmanagedExtensions: true,
+			});
+
+		const EVERY_KIND_CHANGED = [
+			'add_check_constraint',
+			'alter_column_default',
+			'create_index',
+			'drop_check_constraint',
+			'drop_index',
+		];
+
+		const currentDatabase = async () =>
+			(await pool.query<{ name: string }>('SELECT current_database() AS name'))
+				.rows[0]!.name;
+
+		it('migratePg accepts the CHECK, partial index and default it has just created', async () => {
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model: orders(authored, flagAuthored),
+				schema: SCHEMA,
+			});
+			const applied = await migratePg(
+				pool,
+				{ physical },
+				{ mode: 'apply', initialize: 'pristine' },
+			);
+			expect(applied.kind).toBe('applied');
+			const { rows } = await pool.query(
+				'SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid = $1::regclass AND contype = $2',
+				[`${SCHEMA}.orders`, 'c'],
+			);
+			expect(rows).toEqual([{ definition: `CHECK (${twice})` }]);
+
+			const checked = await migratePg(pool, { physical }, { mode: 'check' });
+			expect(checked.kind).toBe('no-drift');
+		});
+
+		it.each([
+			['authored', authored, flagAuthored, 'read once', authored, flagAuthored],
+			['authored', authored, flagAuthored, 'read twice', once, flagOnce],
+			['read once', once, flagOnce, 'read once', authored, flagAuthored],
+			['read twice', twice, flagTwice, 'read once', authored, flagAuthored],
+			['read twice', twice, flagTwice, 'read twice', once, flagOnce],
+		])(
+			'finds no difference between a declaration %s and a database that holds the text %s',
+			async (_declared, condition, flag, _stored, live, liveFlag) => {
+				await createOrders(live, liveFlag);
+				expect((await compare(orders(condition, flag))).changes).toEqual([]);
+			},
+		);
+
+		const pairs = (diff: Awaited<ReturnType<typeof compare>>) =>
+			diff.matches?.indexes.map(({ declared, live }) => [
+				declared.name,
+				live.name,
+			]);
+
+		it('pairs an index declared without a name by its columns', async () => {
+			await createOrders(once, flagOnce);
+			const desired = orders(authored, flagAuthored, [[undefined, authored]]);
+			const diff = await compare(desired);
+			expect(diff.changes).toEqual([]);
+			expect(pairs(diff)).toEqual([[undefined, 'orders_open_index']]);
+		});
+
+		it.each([
+			['the texts of the live ones', once],
+			['one text', authored],
+		])(
+			'pairs two declared indexes with two live ones, under %s',
+			async (_texts, where) => {
+				await createOrders(authored, flagAuthored);
+				await pool.query(
+					`CREATE INDEX orders_other_index ON ${quoteIdent(SCHEMA)}.orders (id) WHERE ${once}`,
+				);
+				const desired = orders(authored, flagAuthored, [
+					['orders_open_index', authored],
+					['orders_renamed_index', where],
+				]);
+				const diff = await compare(desired);
+				expect(diff.changes).toEqual([]);
+				expect(pairs(diff)).toEqual([
+					['orders_open_index', 'orders_open_index'],
+					['orders_renamed_index', 'orders_other_index'],
+				]);
+			},
+		);
+
+		it('takes the live index of the same name before one with the same text', async () => {
+			await createOrders(once, flagOnce);
+			await pool.query(
+				`CREATE INDEX orders_other_index ON ${quoteIdent(SCHEMA)}.orders (id) WHERE ${authored}`,
+			);
+			const diff = await compare(orders(authored, flagAuthored));
+			expect(pairs(diff)).toEqual([['orders_open_index', 'orders_open_index']]);
+			expect(diff.changes).toMatchObject([
+				{ kind: 'drop_index', details: 'Drop index orders_other_index' },
+			]);
+		});
+
+		it.each([
+			['NO INHERIT', 'NO INHERIT', []],
+			['', 'NO INHERIT', ['add_check_constraint', 'drop_check_constraint']],
+		])(
+			'compares the options of a CHECK declared "%s" and stored "%s"',
+			async (declared, stored, expected) => {
+				await createOrders(authored, flagAuthored);
+				await pool.query(`
+					ALTER TABLE ${quoteIdent(SCHEMA)}.orders
+						DROP CONSTRAINT orders_status_check,
+						ADD CONSTRAINT orders_status_check CHECK (${once}) ${stored}`);
+				const desired = orders(authored, flagAuthored);
+				const table = desired.tables.get('orders')!;
+				const withOption = new ModelIRImpl(
+					new Map([
+						[
+							'orders',
+							{
+								...table,
+								checkConstraints: [
+									{
+										name: 'orders_status_check',
+										expression: `CHECK (${authored}) ${declared}`.trim(),
+									},
+								],
+							},
+						],
+					]),
+					new Map(),
+				);
+				expect(changeKinds(await compare(withOption)).sort()).toEqual(expected);
+			},
+		);
+
+		it('reports a changed text that holds the names dbsp gives, whatever the session quotes', async () => {
+			const text = (last: string) =>
+				`'start AS dbsp_expression\n   FROM x ${last}' = 'b'`;
+			await createOrders(`status <> ${text('a').slice(0, -6)}`, text('a'));
+			const quotingPool = new pg.Pool({
+				connectionString: databaseUrlForDatabase(await currentDatabase()),
+				options: '-c quote_all_identifiers=on',
+			});
+			try {
+				for (const client of [adapter, createPgAdapter(quotingPool)]) {
+					const diff = await comparePgDatabaseSchema(
+						client,
+						orders(`status <> ${text('c').slice(0, -6)}`, text('c')),
+						{ schema: SCHEMA, ignoreUnmanagedExtensions: true },
+					);
+					expect(changeKinds(diff).sort()).toEqual(EVERY_KIND_CHANGED);
+				}
+			} finally {
+				await quotingPool.end();
+			}
+		});
+
+		it('reads back a condition that is only a column', async () => {
+			await pool.query(`
+				CREATE TABLE ${quoteIdent(SCHEMA)}.items (
+					id integer CONSTRAINT pk_items PRIMARY KEY,
+					dbsp_expression boolean NOT NULL,
+					CONSTRAINT items_check CHECK (dbsp_expression)
+				)`);
+			const desired = makeModel({
+				name: 'items',
+				columns: [makeCol('id'), makeCol('dbsp_expression', 'boolean')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+				checkConstraints: [
+					{ name: 'items_check', expression: 'NOT dbsp_expression' },
+				],
+			});
+			expect(changeKinds(await compare(desired)).sort()).toEqual([
+				'add_check_constraint',
+				'drop_check_constraint',
+			]);
+		});
+
+		it('finds no difference when both texts change at the next reading', async () => {
+			const other = authored.replace("'closed'", "'new'");
+			const otherOnce = once.replace('closed', 'new');
+			await createOrders(`${once} OR ${other}`, flagAuthored);
+			const desired = orders(`${authored} OR ${otherOnce}`, flagAuthored);
+			expect((await compare(desired)).changes).toEqual([]);
+		});
+
+		it('still validates a CHECK whose text agrees', async () => {
+			await createOrders(authored, flagAuthored);
+			await pool.query(`
+				ALTER TABLE ${quoteIdent(SCHEMA)}.orders
+					DROP CONSTRAINT orders_status_check,
+					ADD CONSTRAINT orders_status_check CHECK (${once}) NOT VALID`);
+			const diff = await compare(orders(authored, flagAuthored));
+			expect(generateMigrationSQL(diff, { schemaName: SCHEMA })).toEqual([
+				`ALTER TABLE "${SCHEMA}"."orders" VALIDATE CONSTRAINT "orders_status_check";`,
+			]);
+		});
+
+		it('reports a function of the session path that hides a built-in one', async () => {
+			await pool.query(`
+				CREATE FUNCTION ${quoteIdent(SCHEMA)}.lower(text) RETURNS text
+					IMMUTABLE LANGUAGE sql AS 'SELECT $1'`);
+			const builtIn = "pg_catalog.lower(status) = 'open'";
+			const hiding = `${quoteIdent(SCHEMA)}.lower(status) = 'open'`;
+			await createOrders(builtIn, flagAuthored);
+			const sessionPool = new pg.Pool({
+				connectionString: databaseUrlForDatabase(await currentDatabase()),
+				options: `-c search_path=${SCHEMA},pg_catalog`,
+			});
+			try {
+				const diff = await comparePgDatabaseSchema(
+					createPgAdapter(sessionPool),
+					orders(hiding, flagAuthored),
+					{ schema: SCHEMA, ignoreUnmanagedExtensions: true },
+				);
+				expect(changeKinds(diff).sort()).toEqual([
+					'add_check_constraint',
+					'create_index',
+					'drop_check_constraint',
+					'drop_index',
+				]);
+			} finally {
+				await sessionPool.end();
+			}
+		});
+
+		it('compares a stored expression without running its functions', async () => {
+			await pool.query(`
+				CREATE FUNCTION ${quoteIdent(SCHEMA)}.is_open(integer) RETURNS boolean
+					IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN true; END'`);
+			await createOrders(
+				`${quoteIdent(SCHEMA)}.is_open(1) AND id > 0`,
+				flagAuthored,
+			);
+			await pool.query(`
+				CREATE OR REPLACE FUNCTION ${quoteIdent(SCHEMA)}.is_open(integer) RETURNS boolean
+					IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''is_open was run''; END'`);
+			const diff = await compare(orders(authored, flagAuthored));
+			expect(changeKinds(diff).sort()).toEqual([
+				'add_check_constraint',
+				'create_index',
+				'drop_check_constraint',
+				'drop_index',
+			]);
+		});
+
+		it('still reports a changed list on each kind of expression', async () => {
+			await createOrders(once, flagOnce);
+			const desired = orders(
+				"status IN ('open', 'archived')",
+				"('a'::varchar IN ('a', 'c'))",
+			);
+			expect(changeKinds(await compare(desired)).sort()).toEqual(
+				EVERY_KIND_CHANGED,
+			);
+		});
 	});
 
 	it('canonicalizes column defaults through pg_attrdef on the migration session path', async () => {
@@ -1567,7 +1897,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				const json = parseVerifyJson(result);
 
 				expect(result.stderr).toContain(
-					'Could not canonicalize one CHECK constraint',
+					'Could not canonicalize CHECK constraint "jobs_status_skipped_check" on table "jobs"',
 				);
 				expect(result.stderr).toContain(
 					'Reason: permission denied to create temporary tables',

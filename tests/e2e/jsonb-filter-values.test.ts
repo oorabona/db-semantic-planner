@@ -1,0 +1,385 @@
+/**
+ * #1916: a filter on a declared jsonb column compares JSON documents, by the
+ * rule that writes follow. A native json column has no equality: only the value
+ * bound for it is checked.
+ */
+
+import {
+	and,
+	any,
+	caseWhen,
+	cast,
+	createOrm,
+	eq,
+	exprRef,
+	gt,
+	inArray,
+	isDistinctFrom,
+	literal,
+	neq,
+	not,
+	param,
+	ref,
+	schema,
+	type WhereIntent,
+} from '@dbsp/core';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { closeTestDb, getTestAdapter, getTestPool } from './testkit/index.js';
+
+const SCHEMA = 'jsonb_filter_values';
+
+const db = schema({
+	docs: {
+		id: { type: 'integer', primaryKey: true },
+		body: { type: 'jsonb', nullable: true },
+		boxed: {
+			type: 'jsonb',
+			dbType: `${SCHEMA}.json_box`,
+			nullable: true,
+		},
+		cells: { type: 'jsonb', dbType: 'jsonb[]', nullable: true },
+		listed: {
+			type: 'jsonb',
+			dbType: `${SCHEMA}.json_list`,
+			nullable: true,
+		},
+		qualified: { type: 'jsonb', dbType: 'pg_catalog.jsonb', nullable: true },
+		native: { type: 'json', nullable: true },
+		labels: { type: 'string', dbType: 'text[]', nullable: true },
+	},
+	notes: {
+		id: { type: 'integer', primaryKey: true },
+		docId: ref('docs', { as: 'doc', inverse: 'notes' }),
+		body: { type: 'jsonb', nullable: true },
+		// The root table declares this name as an array of text.
+		labels: { type: 'jsonb', nullable: true },
+	},
+} as const);
+
+describe('#1916 filters on JSON columns', () => {
+	let orm: ReturnType<typeof makeOrm>;
+	const makeOrm = async () =>
+		createOrm({ schema: db, adapter: await getTestAdapter() }).withSchema(
+			SCHEMA,
+		);
+
+	beforeAll(async () => {
+		const pool = await getTestPool();
+		await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
+		await pool.query(`CREATE SCHEMA ${SCHEMA}`);
+		await pool.query(`CREATE DOMAIN ${SCHEMA}.json_box AS jsonb`);
+		await pool.query(`CREATE DOMAIN ${SCHEMA}.json_list AS jsonb[]`);
+		await pool.query(`CREATE TABLE ${SCHEMA}.docs (
+			id integer PRIMARY KEY, body jsonb,
+			boxed ${SCHEMA}.json_box, labels text[],
+			cells jsonb[], listed ${SCHEMA}.json_list,
+			native json, qualified jsonb)`);
+		await pool.query(`CREATE TABLE ${SCHEMA}.notes (
+			id integer PRIMARY KEY,
+			doc_id integer REFERENCES ${SCHEMA}.docs, body jsonb, labels jsonb)`);
+		await pool.query(`INSERT INTO ${SCHEMA}.docs (id, body, boxed, labels) VALUES
+			(1, '[1, 2]', '[1, 2]', '{a,b}'),
+			(2, '{"a": [1, 2]}', '{"a": 1}', NULL),
+			(3, '"x"', NULL, NULL),
+			(4, '[]', NULL, NULL),
+			(5, '"[1,2]"', NULL, NULL),
+			(6, '[null, "q\\"\\\\"]', NULL, NULL),
+			(7, NULL, NULL, NULL)`);
+		await pool.query(
+			`UPDATE ${SCHEMA}.docs SET cells = '{1,2}', listed = '{1,2}' WHERE id = 1`,
+		);
+		await pool.query(
+			`INSERT INTO ${SCHEMA}.notes VALUES (1, 1, '[1, 2]', '[1]'), (2, 2, '[3]', '[2]')`,
+		);
+		orm = makeOrm();
+	});
+
+	afterAll(async () => {
+		const pool = await getTestPool();
+		await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
+		await closeTestDb();
+	});
+
+	type Where = WhereIntent;
+	const ids = async (where: Where) =>
+		(
+			(await (
+				await orm
+			)
+				.select('docs')
+				.columns(['id'])
+				.where(where)
+				.orderBy('id')
+				.all()) as { id: number }[]
+		).map((row) => row.id);
+
+	it.each<[string, Where, number[]]>([
+		['eq', eq('body', [1, 2]), [1]],
+		['eq with an empty array', eq('body', []), [4]],
+		['eq with nested escapes', eq('body', [null, 'q"\\']), [6]],
+		['eq with param()', eq('body', param([1, 2])), [1]],
+		['eq on a reference', eq(exprRef('body'), [1, 2]), [1]],
+		['eq on a cast', eq(cast(exprRef('body'), 'jsonb'), [1, 2]), [1]],
+		['neq', neq('body', [1, 2]), [2, 3, 4, 5, 6]],
+		['isDistinctFrom', isDistinctFrom('body', [1, 2]), [2, 3, 4, 5, 6, 7]],
+		['inArray', inArray('body', [[1, 2], []]), [1, 4]],
+		['not inArray', not(inArray('body', [[1, 2]])), [2, 3, 4, 5, 6]],
+		['any', any('body', [[1, 2], { a: [1, 2] }]), [1, 2]],
+		['a domain in a list', inArray('boxed', [[1, 2]]), [1]],
+		['a related row', eq('notes.body', [3]), [2]],
+		['a related name of another type', eq('notes.labels', [2]), [2]],
+		['any on a domain', any('boxed', [[1, 2]]), [1]],
+		['not inArray with NULL', not(inArray('body', [[1, 2], null])), []],
+		['gt', gt('body', [1]), [1, 2, 6]],
+		[
+			'an IN intent that is negated',
+			{
+				kind: 'in',
+				field: 'body',
+				values: [[1, 2], []],
+				not: true,
+			} as unknown as Where,
+			[2, 3, 5, 6],
+		],
+		[
+			'jsonContains reversed',
+			{
+				kind: 'jsonContains',
+				field: 'body',
+				value: [1, 2, 3],
+				reversed: true,
+			} as Where,
+			[1, 4],
+		],
+		[
+			'an empty JSON path',
+			{
+				kind: 'comparison',
+				field: 'body',
+				operator: 'eq',
+				value: [1, 2],
+				jsonPath: [],
+			} as unknown as Where,
+			[1],
+		],
+		[
+			'jsonContains',
+			{ kind: 'jsonContains', field: 'body', value: [2] } as Where,
+			[1],
+		],
+		[
+			'between',
+			{
+				kind: 'range',
+				operator: 'between',
+				field: 'body',
+				value: { lower: [1], upper: [1, 2] },
+			} as Where,
+			[1, 6],
+		],
+	])(
+		'compares an array as one document: %s',
+		async (_name, where, expected) => {
+			expect(await ids(where)).toEqual(expected);
+		},
+	);
+
+	it.each<[string, Where, number[]]>([
+		['array text', eq('body', '[1,2]'), [1]],
+		['object text', eq('body', '{"a":[1,2]}'), [2]],
+		['string text', eq('body', '"x"'), [3]],
+		['text in a list', inArray('body', ['[1,2]', '"x"']), [1, 3]],
+		['an object', eq('body', { a: [1, 2] }), [2]],
+		['text on a domain', eq('boxed', '[1,2]'), [1]],
+	])('keeps the meaning of %s', async (_name, where, expected) => {
+		expect(await ids(where)).toEqual(expected);
+	});
+
+	it('keeps an array of a PostgreSQL array column as an array', async () => {
+		expect(await ids(eq('labels', ['a', 'b']))).toEqual([1]);
+		expect(await ids(eq('cells', [1, 2]))).toEqual([1]);
+		expect(await ids(eq('listed', [1, 2]))).toEqual([1]);
+	});
+
+	it('publishes the document that it binds', async () => {
+		const query = (await orm)
+			.select('docs')
+			.columns(['id'])
+			.where(and(eq('body', [1, 2]), inArray('body', [[1, 2], { a: 1 }])));
+		const { sql, params } = query.dump();
+		expect(sql).toBe(
+			`SELECT docs.id FROM ${SCHEMA}.docs WHERE docs.body = $1 AND docs.body = ANY ($2)`,
+		);
+		expect(params).toEqual(['[1,2]', ['[1,2]', { a: 1 }]]);
+	});
+
+	it('tells SQL NULL from the JSON null', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`INSERT INTO ${SCHEMA}.docs (id, body) VALUES (30, 'null')`,
+		);
+		try {
+			expect(await ids(eq('body', 'null'))).toEqual([30]);
+			expect(await ids(isDistinctFrom('body', null))).toEqual([
+				1, 2, 3, 4, 5, 6, 30,
+			]);
+		} finally {
+			await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id = 30`);
+		}
+	});
+
+	it('binds a document for a native json column', async () => {
+		const { sql, params } = (await orm)
+			.select('docs')
+			.columns(['id'])
+			.where(eq('native', [1, 2]))
+			.dump();
+		expect(sql).toBe(
+			`SELECT docs.id FROM ${SCHEMA}.docs WHERE docs.native = $1`,
+		);
+		expect(params).toEqual(['[1,2]']);
+	});
+
+	it('leaves an array compared with extracted text as it is', async () => {
+		const value = [1, 2];
+		const { params } = (await orm)
+			.nql`docs | where json_extract_text(body, 'a') = ${value} | select id`.dump();
+		expect(params).toEqual(['a', [1, 2]]);
+	});
+
+	it('names the column of an array that JSON cannot hold', async () => {
+		await expect(ids(eq('body', [1n]))).rejects.toThrow(
+			"Invalid filter: column 'body': the array cannot be serialised as JSON (Do not know how to serialize a BigInt); pass JSON text",
+		);
+	});
+
+	it('applies in CASE, UPDATE and NQL', async () => {
+		const scoped = await orm;
+		expect(
+			await scoped
+				.select('docs')
+				.columns([
+					'id',
+					caseWhen(eq('body', [1, 2]), literal('y'))
+						.else(literal('n'))
+						.as('hit'),
+				])
+				.where(inArray('id', [1, 2]))
+				.orderBy('id')
+				.all(),
+		).toEqual([
+			{ id: 1, hit: 'y' },
+			{ id: 2, hit: 'n' },
+		]);
+		expect(
+			await scoped
+				.update('docs')
+				.set({ labels: ['a', 'b'] as unknown as string })
+				.where(eq('body', [1, 2]))
+				.returning(['id'])
+				.execute(),
+		).toEqual([{ id: 1 }]);
+		const value = [1, 2];
+		expect(
+			await scoped.nql`docs | where body = ${value} | select id`.all(),
+		).toEqual([{ id: 1 }]);
+		expect(
+			await scoped.nql`docs | where body in (${[value]}) | select id`.all(),
+		).toEqual([{ id: 1 }]);
+		expect(
+			await scoped.nql`docs | where body @> ${[2]} | select id`.all(),
+		).toEqual([{ id: 1 }]);
+		expect(
+			await scoped.nql`docs | where json_extract(body, 'a') = ${value} | select id`.all(),
+		).toEqual([{ id: 2 }]);
+		expect(
+			await scoped.nql`docs | select id, body | bind d
+d | where body = ${value} | select id`.all(),
+		).toEqual([{ id: 1 }]);
+		expect(
+			await scoped.nql`docs | select id, body as document | bind d
+d | where document = ${value} | select id`.all(),
+		).toEqual([{ id: 1 }]);
+	});
+
+	it('reads a related column that the root table does not have', async () => {
+		const rows = await (await orm)
+			.select('notes')
+			.columns(['id'])
+			.where(inArray('doc.boxed', [[1, 2]]))
+			.all();
+		expect(rows).toEqual([{ id: 1 }]);
+	});
+
+	it('deletes the rows of one document', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`INSERT INTO ${SCHEMA}.docs (id, body) VALUES (20, '[7]'), (21, '7')`,
+		);
+		try {
+			const deleted = await (await orm)
+				.delete('docs')
+				.where(inArray('body', [[7]]))
+				.returning(['id'])
+				.execute();
+			expect(deleted).toEqual([{ id: 20 }]);
+		} finally {
+			await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id IN (20, 21)`);
+		}
+	});
+
+	it.each<[string, Where, unknown]>([
+		['a nested array', eq('body', [[1, 2]]), '[[1,2]]'],
+		['a type named with its schema', eq('qualified', [1, 2]), '[1,2]'],
+		[
+			'an array with toJSON',
+			eq('body', Object.assign([1], { toJSON: () => ({ a: 1 }) })),
+			'{"a":1}',
+		],
+	])('binds one document for %s', async (_name, where, expected) => {
+		const { params } = (await orm).select('docs').where(where).dump();
+		expect(params).toEqual([expected]);
+	});
+
+	it('refuses an array whose toJSON returns nothing', async () => {
+		const value = Object.assign([1], { toJSON: () => undefined });
+		await expect(ids(eq('body', value))).rejects.toThrow(
+			/^Invalid filter: column 'body': the array cannot be serialised as JSON /,
+		);
+	});
+
+	it('checks the elements of an SQL array with an empty JSON path', async () => {
+		const where = {
+			kind: 'comparison',
+			field: 'labels',
+			operator: 'eq',
+			value: [null],
+		};
+		const dump = async (condition: object) => {
+			const { sql, params } = (await orm)
+				.select('docs')
+				.where(condition as Where)
+				.dump();
+			return { sql, params };
+		};
+		expect(await dump({ ...where, jsonPath: [] })).toEqual(await dump(where));
+	});
+
+	it('refuses a Set for a domain', async () => {
+		await expect(ids(eq('boxed', new Set([1])))).rejects.toThrow(
+			"column 'boxed' requires JSON data. Set has no JSON representation.",
+		);
+	});
+
+	it.each<[string, string, () => Where]>([
+		['Set', 'eq', () => eq('body', new Set([1]))],
+		['Set', 'inArray', () => inArray('body', [new Set([1])])],
+		['Set', 'any', () => any('body', [new Set([1])])],
+		['Map', 'eq', () => eq('body', new Map())],
+		['Map', 'inArray', () => inArray('body', [new Map()])],
+	])('refuses a %s, which has no JSON form: %s', async (kind, _name, where) => {
+		await expect(ids(where())).rejects.toThrow(
+			`column 'body' requires JSON data. ${kind} has no JSON representation.`,
+		);
+	});
+});

@@ -2,11 +2,12 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
 	comparePgDatabaseSchema,
 	compareSchemata,
+	createPgAdapter,
 	createPgPhysicalModel,
 	generateDDL,
 	generateDownSQL,
@@ -21,8 +22,8 @@ import {
 	ref,
 	schema,
 } from '@dbsp/core';
-import { projectLedgerChain } from '@dbsp/core/internal';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { projectLedgerChain, readForeignKeyName } from '@dbsp/core/internal';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { introspectCommand } from '../../packages/cli/src/commands/introspect.js';
 import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
 import {
@@ -346,6 +347,113 @@ void dbSchema.tables.parents.child;
 		);
 	});
 
+	it('recreates the type of each foreign key column, and a chain of shared primary keys (#1743, #1530)', async () => {
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".departments (department_key uuid PRIMARY KEY, id integer UNIQUE NOT NULL);
+			CREATE TABLE "${source}".employees (
+				id integer PRIMARY KEY, department_id integer REFERENCES "${source}".departments (id)
+			);
+			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".middle (id integer PRIMARY KEY REFERENCES "${source}".parent);
+			CREATE TABLE "${source}".leaf (id integer PRIMARY KEY REFERENCES "${source}".middle);
+			CREATE TABLE "${source}".archives (id bigint PRIMARY KEY REFERENCES "${source}".departments (id));
+			CREATE TABLE "${source}".left_side (left_key integer PRIMARY KEY, id integer UNIQUE);
+			CREATE TABLE "${source}".right_side (
+				right_key integer PRIMARY KEY, id integer UNIQUE REFERENCES "${source}".left_side (id)
+			);
+			ALTER TABLE "${source}".left_side ADD FOREIGN KEY (id) REFERENCES "${source}".right_side (id);
+		`);
+		const loaded = await exportCatalog(source);
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			model: loaded.model,
+			schema: target,
+		});
+		for (const statement of generateDDL(desired)) await pool.query(statement);
+		const { rows } = await pool.query(
+			`SELECT conrelid::regclass::text AS source_table, format_type(atttypid, atttypmod) AS type,
+			        pg_get_constraintdef(c.oid) AS definition
+			 FROM pg_constraint c JOIN pg_attribute ON attrelid = conrelid AND attnum = conkey[1]
+			 WHERE connamespace = $1::regnamespace AND contype IN ('f', 'p') ORDER BY 1, contype`,
+			[target],
+		);
+		expect(rows).toEqual([
+			{
+				source_table: `${target}.archives`,
+				type: 'bigint',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.departments(id)`,
+			},
+			{
+				source_table: `${target}.archives`,
+				type: 'bigint',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.departments`,
+				type: 'uuid',
+				definition: 'PRIMARY KEY (department_key)',
+			},
+			{
+				source_table: `${target}.employees`,
+				type: 'integer',
+				definition: `FOREIGN KEY (department_id) REFERENCES ${target}.departments(id)`,
+			},
+			{
+				source_table: `${target}.employees`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.leaf`,
+				type: 'integer',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.middle(id)`,
+			},
+			{
+				source_table: `${target}.leaf`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.left_side`,
+				type: 'integer',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.right_side(id)`,
+			},
+			{
+				source_table: `${target}.left_side`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (left_key)',
+			},
+			{
+				source_table: `${target}.middle`,
+				type: 'integer',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.parent(id)`,
+			},
+			{
+				source_table: `${target}.middle`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.parent`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.right_side`,
+				type: 'integer',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.left_side(id)`,
+			},
+			{
+				source_table: `${target}.right_side`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (right_key)',
+			},
+		]);
+	});
+
 	it('requires the FK alias when two constraints use one column to reference different keys of the same table', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();
@@ -365,14 +473,14 @@ void dbSchema.tables.parents.child;
 		expect(() => orm.select('pair').include('parent').plan()).toThrow(
 			expect.objectContaining({
 				name: 'RelationNotFoundError',
-				available: expect.arrayContaining(['key_ref', 'key_ref2']),
+				available: ['pair_by_code', 'pair_by_id'],
 			}),
 		);
-		expect(await orm.select('pair').include('key_ref').execute()).toEqual([
-			{ id: 1, key: 1, key_ref: { id: 2, code: 1 } },
+		expect(await orm.select('pair').include('pair_by_code').execute()).toEqual([
+			{ id: 1, key: 1, pair_by_code: { id: 2, code: 1 } },
 		]);
-		expect(await orm.select('pair').include('key_ref2').execute()).toEqual([
-			{ id: 1, key: 1, key_ref2: { id: 1, code: 2 } },
+		expect(await orm.select('pair').include('pair_by_id').execute()).toEqual([
+			{ id: 1, key: 1, pair_by_id: { id: 1, code: 2 } },
 		]);
 	});
 
@@ -446,7 +554,7 @@ void dbSchema.tables.parents.child;
 		]);
 	});
 
-	it('preserves hierarchy names when a second FK would claim the children alias', async () => {
+	it('gives the children name to neither of two foreign keys that could take it (#1898)', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();
 		await pool.query(`
@@ -466,16 +574,16 @@ void dbSchema.tables.parents.child;
 			await orm
 				.select('nodes')
 				.where(eq('id', 1))
-				.include('children')
-				.include('children_ref')
+				.include('children_nodes')
+				.include('children_owner')
 				.execute(),
 		).toEqual([
 			{
 				id: 1,
 				parent_id: null,
 				children_id: 7,
-				children: [{ id: 2, parent_id: 1, children_id: null }],
-				children_ref: { id: 7 },
+				children_nodes: [{ id: 2, parent_id: 1, children_id: null }],
+				children_owner: { id: 7 },
 			},
 		]);
 	});
@@ -561,7 +669,7 @@ void dbSchema.tables.parents.child;
 		},
 	);
 
-	it('keeps an existing FK alias when repairing a dotted alias (#1695)', async () => {
+	it('gives a name to neither of two foreign keys when one repairs a dotted alias to it (#1898)', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();
 		await pool.query(`
@@ -575,23 +683,26 @@ void dbSchema.tables.parents.child;
 		`);
 		const { model, output } = await exportCatalog(source);
 		const { dbSchema } = await import(pathToFileURL(output).href);
-		expect(model.getRelation('posts.part_owner')).toMatchObject({
-			foreignKey: 'part_owner_id',
-			target: 'suppliers',
-		});
-		expect(dbSchema.tables.posts.part_owner[RELATION_META]).toEqual({
-			target: 'suppliers',
-			type: 'belongsTo',
-		});
-		const repaired = model
-			.getRelationsFrom('posts')
-			.find(({ foreignKey }) => foreignKey === 'part.owner_id');
-		if (!repaired) throw new Error('Expected the repaired client relation');
-		expect(repaired.name).not.toContain('.');
-		expect(dbSchema.tables.posts[repaired.name][RELATION_META]).toEqual({
-			target: 'clients',
-			type: 'belongsTo',
-		});
+		expect(
+			model
+				.getRelationsFrom('posts')
+				.map(({ name, foreignKey, target }) => ({ name, foreignKey, target })),
+		).toEqual([
+			{
+				name: 'part_owner_clients',
+				foreignKey: 'part.owner_id',
+				target: 'clients',
+			},
+			{
+				name: 'part_owner_suppliers',
+				foreignKey: 'part_owner_id',
+				target: 'suppliers',
+			},
+		]);
+		for (const target of ['clients', 'suppliers'])
+			expect(
+				dbSchema.tables.posts[`part_owner_${target}`][RELATION_META],
+			).toEqual({ target, type: 'belongsTo' });
 	});
 
 	it('keeps a valid hierarchy role when reserving a table shortcut (#1695)', async () => {
@@ -719,7 +830,7 @@ void dbSchema.tables.parents.child;
 		});
 	});
 
-	it('reserves the derived inverse of an alias-less composite self-reference', async () => {
+	it('names a composite self-reference beside foreign keys that could take its names (#1898)', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();
 		await pool.query(`
@@ -738,31 +849,37 @@ void dbSchema.tables.parents.child;
 		`);
 		const { model, output } = await exportCatalog(source);
 		const { dbSchema } = await import(pathToFileURL(output).href);
-		expect(model.getRelation('nodes.nodes')).toMatchObject({
-			foreignKey: ['parent_id', 'parent_region'],
-			target: 'nodes',
-			type: 'hasMany',
-		});
-		expect(dbSchema.tables.nodes.nodes[RELATION_META]).toEqual({
-			target: 'nodes',
-			type: 'hasMany',
-		});
-		expect(model.getRelation('nodes.parent')).toMatchObject({
-			foreignKey: ['parent_id', 'parent_region'],
-			target: 'nodes',
-			type: 'belongsTo',
-		});
-		for (const column of ['nodes_id', 'parentId']) {
-			const owner = model
-				.getRelationsFrom('nodes')
-				.find(({ foreignKey }) => foreignKey === column);
-			if (!owner) throw new Error(`Expected the exported FK on ${column}`);
-			expect(owner).toMatchObject({ target: 'owners', type: 'belongsTo' });
-			expect(dbSchema.tables.nodes[owner.name][RELATION_META]).toEqual({
+		const names = Object.fromEntries(
+			model.getRelationsFrom('nodes').map(({ name, foreignKey }) => [
+				name,
+				{
+					...dbSchema.tables.nodes[name][RELATION_META],
+					columns: [foreignKey].flat(),
+				},
+			]),
+		);
+		expect(names).toEqual({
+			nodes_owners: {
 				target: 'owners',
 				type: 'belongsTo',
-			});
-		}
+				columns: ['nodes_id'],
+			},
+			parent_owners: {
+				target: 'owners',
+				type: 'belongsTo',
+				columns: ['parentId'],
+			},
+			parent_parent_region: {
+				target: 'nodes',
+				type: 'belongsTo',
+				columns: ['parent_id', 'parent_region'],
+			},
+			parent_parent_region_nodes_ref: {
+				target: 'nodes',
+				type: 'hasMany',
+				columns: ['parent_id', 'parent_region'],
+			},
+		});
 	});
 
 	it('preserves the historical composite navigation alongside an unnamed singleton', async () => {
@@ -813,6 +930,494 @@ void dbSchema.tables.parents.child;
 				parent: { id: 1, tenant_id: 7, label: 'tenant' },
 			},
 		]);
+	});
+
+	async function introspectInto(
+		source: string,
+		options: readonly string[] = [],
+		url = process.env.DATABASE_URL as string,
+	) {
+		const directory = await mkdtemp(
+			join(repositoryRoot, '.dbsp-introspect-command-'),
+		);
+		directories.push(directory);
+		const output = join(directory, 'dbsp.schema.ts');
+		await writeFile(output, 'previous export');
+		const result = executeCli(directory, [
+			'introspect',
+			'--db',
+			url,
+			'--schema-name',
+			source,
+			'--out',
+			output,
+			...options,
+		]);
+		return { result, output, written: await readFile(output, 'utf8') };
+	}
+
+	describe('relation names after another foreign key is added (#1898)', () => {
+		const names = async (source: string, casing?: 'snake_case') => {
+			const { model } = await exportCatalog(source, casing);
+			return Object.fromEntries(
+				[...model.relations.values()].map(
+					({ name, source: table, type, foreignKey, target, ...keys }) => [
+						`${table}.${name}`,
+						`${type} ${[foreignKey].flat().join(',')} to ${target} by ${[keys.sourceKey ?? keys.targetKey].flat().join(',')}`,
+					],
+				),
+			);
+		};
+
+		it.each([
+			{
+				title: 'a composite key with the same first column',
+				tables: `
+					CREATE TABLE $S.members (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
+					CREATE TABLE $S.orders (id integer PRIMARY KEY, tenant_id integer, buyer_id integer, seller_id integer,
+						CONSTRAINT z_buyer FOREIGN KEY (tenant_id, buyer_id) REFERENCES $S.members)`,
+				added: `ALTER TABLE $S.orders ADD CONSTRAINT a_seller FOREIGN KEY (tenant_id, seller_id) REFERENCES $S.members`,
+				before: {
+					'orders.tenant':
+						'belongsTo tenant_id,buyer_id to members by tenant_id,id',
+					'members.tenant_orders':
+						'hasMany tenant_id,buyer_id to orders by tenant_id,id',
+				},
+				after: {
+					'orders.tenant_seller':
+						'belongsTo tenant_id,seller_id to members by tenant_id,id',
+					'members.tenant_seller_orders':
+						'hasMany tenant_id,seller_id to orders by tenant_id,id',
+					'orders.tenant_buyer':
+						'belongsTo tenant_id,buyer_id to members by tenant_id,id',
+					'members.tenant_buyer_orders':
+						'hasMany tenant_id,buyer_id to orders by tenant_id,id',
+				},
+			},
+			{
+				title: 'a key on the same column',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY, code integer UNIQUE);
+					CREATE TABLE $S.things (id integer PRIMARY KEY, owner_id integer,
+						CONSTRAINT z_id FOREIGN KEY (owner_id) REFERENCES $S.owners (id))`,
+				added: `ALTER TABLE $S.things ADD CONSTRAINT a_code FOREIGN KEY (owner_id) REFERENCES $S.owners (code)`,
+				before: {
+					'things.owner': 'belongsTo owner_id to owners by id',
+					'owners.owner_things': 'hasMany owner_id to things by id',
+				},
+				after: {
+					'things.a_code': 'belongsTo owner_id to owners by code',
+					'owners.a_code_things': 'hasMany owner_id to things by code',
+					'things.z_id': 'belongsTo owner_id to owners by id',
+					'owners.z_id_things': 'hasMany owner_id to things by id',
+				},
+			},
+			{
+				title: 'a key whose column has the name that avoids a column',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.things (id integer PRIMARY KEY, owner integer CONSTRAINT z_owner REFERENCES $S.owners, owner_ref_id integer)`,
+				added: `ALTER TABLE $S.things ADD CONSTRAINT a_ref FOREIGN KEY (owner_ref_id) REFERENCES $S.owners`,
+				before: {
+					'things.owner_ref': 'belongsTo owner to owners by id',
+					'owners.owner_things': 'hasMany owner to things by id',
+				},
+				after: {
+					'things.owner_owners': 'belongsTo owner to owners by id',
+					'owners.owner_things': 'hasMany owner to things by id',
+					'things.owner_ref_ref': 'belongsTo owner_ref_id to owners by id',
+					'owners.owner_ref_things': 'hasMany owner_ref_id to things by id',
+				},
+			},
+			{
+				title: 'a key of the table to itself',
+				tables: `
+					CREATE TABLE $S.regions (parent_id integer, area integer, PRIMARY KEY (parent_id, area));
+					CREATE TABLE $S.nodes (id integer PRIMARY KEY, parent_id integer, area integer,
+						CONSTRAINT a_region FOREIGN KEY (parent_id, area) REFERENCES $S.regions)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT z_self FOREIGN KEY (parent_id) REFERENCES $S.nodes`,
+				before: {
+					'nodes.parent':
+						'belongsTo parent_id,area to regions by parent_id,area',
+					'regions.parent_nodes':
+						'hasMany parent_id,area to nodes by parent_id,area',
+				},
+				after: {
+					'nodes.parent_nodes': 'belongsTo parent_id to nodes by id',
+					'nodes.children': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors': 'hasMany parent_id to nodes by id',
+					'nodes.descendants': 'hasMany parent_id to nodes by id',
+					'nodes.parent_area':
+						'belongsTo parent_id,area to regions by parent_id,area',
+					'regions.parent_nodes':
+						'hasMany parent_id,area to nodes by parent_id,area',
+				},
+			},
+			{
+				title: 'a composite key of the table to itself',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.nodes (id integer, area integer, nodes_id integer CONSTRAINT z_owner REFERENCES $S.owners,
+						up_id integer, up_area integer, PRIMARY KEY (id, area))`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT a_up FOREIGN KEY (up_id, up_area) REFERENCES $S.nodes`,
+				before: {
+					'nodes.nodes': 'belongsTo nodes_id to owners by id',
+					'owners.nodes_nodes': 'hasMany nodes_id to nodes by id',
+				},
+				after: {
+					'nodes.nodes_owners': 'belongsTo nodes_id to owners by id',
+					'owners.nodes_nodes': 'hasMany nodes_id to nodes by id',
+					'nodes.up': 'belongsTo up_id,up_area to nodes by id,area',
+					'nodes.up_up_area_nodes_ref':
+						'hasMany up_id,up_area to nodes by id,area',
+				},
+			},
+			{
+				title:
+					'a key with the constraint name children, on the column of a hierarchy',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.nodes (id integer PRIMARY KEY, parent_owners integer, parent_id integer CONSTRAINT z_self REFERENCES $S.nodes)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT children FOREIGN KEY (parent_id) REFERENCES $S.owners`,
+				before: {
+					'nodes.parent': 'belongsTo parent_id to nodes by id',
+					'nodes.children': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors': 'hasMany parent_id to nodes by id',
+					'nodes.descendants': 'hasMany parent_id to nodes by id',
+				},
+				after: {
+					'nodes.children_5920abd3': 'belongsTo parent_id to owners by id',
+					'owners.parent_nodes': 'hasMany parent_id to nodes by id',
+				},
+			},
+			{
+				title: 'a second key of the table to itself on one column',
+				tables: `
+					CREATE TABLE $S.nodes (id integer PRIMARY KEY, code integer UNIQUE, parent_id integer CONSTRAINT z_self REFERENCES $S.nodes)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT a_code FOREIGN KEY (parent_id) REFERENCES $S.nodes (code)`,
+				before: {
+					'nodes.parent': 'belongsTo parent_id to nodes by id',
+					'nodes.children': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors': 'hasMany parent_id to nodes by id',
+					'nodes.descendants': 'hasMany parent_id to nodes by id',
+				},
+				after: {},
+			},
+			{
+				title: 'a key whose column has the constraint name of another',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY, z_owner_things integer, owner_things integer, owner_things_ref integer);
+					CREATE TABLE $S.things (id integer PRIMARY KEY, owner_id integer CONSTRAINT z_owner REFERENCES $S.owners,
+						owner integer, owner_ref integer, owner_owners integer, z_owner integer, z_owner_2_id integer);
+					CREATE TABLE $S.things_2 (id integer PRIMARY KEY, z_owner_id integer)`,
+				added: `
+					ALTER TABLE $S.things ADD CONSTRAINT a_two FOREIGN KEY (z_owner_2_id) REFERENCES $S.owners;
+					ALTER TABLE $S.things_2 ADD CONSTRAINT b_two FOREIGN KEY (z_owner_id) REFERENCES $S.owners`,
+				before: {
+					'things.z_owner_2e2e6e42': 'belongsTo owner_id to owners by id',
+					'owners.z_owner_things_caeabdd4': 'hasMany owner_id to things by id',
+				},
+				after: {
+					'things.z_owner_2e2e6e42': 'belongsTo owner_id to owners by id',
+					'owners.z_owner_things_caeabdd4': 'hasMany owner_id to things by id',
+					'things.z_owner_2': 'belongsTo z_owner_2_id to owners by id',
+					'owners.z_owner_2_things': 'hasMany z_owner_2_id to things by id',
+					'things_2.z_owner': 'belongsTo z_owner_id to owners by id',
+					'owners.z_owner_things_2': 'hasMany z_owner_id to things_2 by id',
+				},
+			},
+			{
+				title: 'a key with the last name that a hierarchy had',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.nodes (id integer PRIMARY KEY, parent integer, parent_ref integer, parent_nodes integer, z_self_parent integer,
+						parent_owners integer, parent_id integer CONSTRAINT z_self REFERENCES $S.nodes)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT z_self_parent_29f0909b FOREIGN KEY (parent_id) REFERENCES $S.owners`,
+				before: {
+					'nodes.z_self_parent_29f0909b': 'belongsTo parent_id to nodes by id',
+					'nodes.children': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors': 'hasMany parent_id to nodes by id',
+					'nodes.descendants': 'hasMany parent_id to nodes by id',
+				},
+				after: {
+					'nodes.z_self_parent_29f0909b_189cf45c':
+						'belongsTo parent_id to owners by id',
+					'owners.parent_nodes': 'hasMany parent_id to nodes by id',
+				},
+			},
+			{
+				title: 'a key whose constraint is not a word',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY, code integer UNIQUE);
+					CREATE TABLE $S.nodes (id integer PRIMARY KEY, parent integer, parent_ref integer, parent_nodes integer,
+						parent_id integer CONSTRAINT "z self" REFERENCES $S.nodes,
+						owner_id integer CONSTRAINT "owner-$id" REFERENCES $S.owners)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT "owner-$code" FOREIGN KEY (owner_id) REFERENCES $S.owners (code)`,
+				before: {
+					'nodes.z_self_parent': 'belongsTo parent_id to nodes by id',
+					'nodes.children': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors': 'hasMany parent_id to nodes by id',
+					'nodes.descendants': 'hasMany parent_id to nodes by id',
+					'nodes.owner': 'belongsTo owner_id to owners by id',
+					'owners.owner_nodes': 'hasMany owner_id to nodes by id',
+				},
+				after: {
+					'nodes.z_self_parent': 'belongsTo parent_id to nodes by id',
+					'nodes.children': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors': 'hasMany parent_id to nodes by id',
+					'nodes.descendants': 'hasMany parent_id to nodes by id',
+					'nodes.owner_$code': 'belongsTo owner_id to owners by code',
+					'owners.owner_$code_nodes': 'hasMany owner_id to nodes by code',
+					'nodes.owner_$id': 'belongsTo owner_id to owners by id',
+					'owners.owner_$id_nodes': 'hasMany owner_id to nodes by id',
+				},
+			},
+			{
+				title: 'a key whose column has a name that former exports numbered',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY, code integer UNIQUE, rank integer UNIQUE);
+					CREATE TABLE $S.nodes (id integer, area integer, up_id integer, up_area integer, PRIMARY KEY (id, area),
+						CONSTRAINT z_up FOREIGN KEY (up_id, up_area) REFERENCES $S.nodes);
+					CREATE TABLE $S.things (id integer PRIMARY KEY, owner_ref2_id integer, owner_id integer,
+						CONSTRAINT a FOREIGN KEY (owner_id) REFERENCES $S.owners (id),
+						CONSTRAINT b FOREIGN KEY (owner_id) REFERENCES $S.owners (code),
+						CONSTRAINT c FOREIGN KEY (owner_id) REFERENCES $S.owners (rank))`,
+				added: `ALTER TABLE $S.things ADD CONSTRAINT d FOREIGN KEY (owner_ref2_id) REFERENCES $S.owners;
+					CREATE TABLE $S.things_ref2 (id integer PRIMARY KEY, owner_id integer CONSTRAINT e REFERENCES $S.owners)`,
+				before: {
+					'nodes.up': 'belongsTo up_id,up_area to nodes by id,area',
+					'nodes.nodes': 'hasMany up_id,up_area to nodes by id,area',
+					'things.a': 'belongsTo owner_id to owners by id',
+					'owners.a_things': 'hasMany owner_id to things by id',
+					'things.b': 'belongsTo owner_id to owners by code',
+					'owners.b_things': 'hasMany owner_id to things by code',
+					'things.c': 'belongsTo owner_id to owners by rank',
+					'owners.c_things': 'hasMany owner_id to things by rank',
+				},
+				after: {
+					'things.owner_ref2_ref': 'belongsTo owner_ref2_id to owners by id',
+					'owners.owner_ref2_things': 'hasMany owner_ref2_id to things by id',
+					'things_ref2.owner': 'belongsTo owner_id to owners by id',
+					'owners.owner_things_ref2_ref':
+						'hasMany owner_id to things_ref2 by id',
+					'nodes.up': 'belongsTo up_id,up_area to nodes by id,area',
+					'nodes.nodes': 'hasMany up_id,up_area to nodes by id,area',
+					'things.a': 'belongsTo owner_id to owners by id',
+					'owners.a_things': 'hasMany owner_id to things by id',
+					'things.b': 'belongsTo owner_id to owners by code',
+					'owners.b_things': 'hasMany owner_id to things by code',
+					'things.c': 'belongsTo owner_id to owners by rank',
+					'owners.c_things': 'hasMany owner_id to things by rank',
+				},
+			},
+			{
+				title: 'a key whose column ends like a numbered name',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.things (id integer PRIMARY KEY, owner_id integer, owner_ref2_id integer CONSTRAINT b REFERENCES $S.owners)`,
+				added: `ALTER TABLE $S.things ADD CONSTRAINT a FOREIGN KEY (owner_id) REFERENCES $S.owners`,
+				before: {
+					'things.owner_ref2': 'belongsTo owner_ref2_id to owners by id',
+					'owners.owner_ref2_things': 'hasMany owner_ref2_id to things by id',
+				},
+				after: {
+					'things.owner': 'belongsTo owner_id to owners by id',
+					'owners.owner_things': 'hasMany owner_id to things by id',
+					'things.owner_ref2': 'belongsTo owner_ref2_id to owners by id',
+					'owners.owner_ref2_things': 'hasMany owner_ref2_id to things by id',
+				},
+			},
+			{
+				title: 'a key whose constraint differs by a dot',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY, code integer UNIQUE, rank integer UNIQUE);
+					CREATE TABLE $S.things (id integer PRIMARY KEY, owner_id integer,
+						CONSTRAINT "z.owner_key" FOREIGN KEY (owner_id) REFERENCES $S.owners (id),
+						CONSTRAINT z_owner_key FOREIGN KEY (owner_id) REFERENCES $S.owners (code))`,
+				added: `ALTER TABLE $S.things ADD CONSTRAINT "z.owner.key" FOREIGN KEY (owner_id) REFERENCES $S.owners (rank)`,
+				before: {
+					'things.z_owner_key_5390b521': 'belongsTo owner_id to owners by id',
+					'owners.z_owner_key_things_768c1913':
+						'hasMany owner_id to things by id',
+					'things.z_owner_key_7054f7d5': 'belongsTo owner_id to owners by code',
+					'owners.z_owner_key_things_7c214413':
+						'hasMany owner_id to things by code',
+				},
+				after: {
+					'things.z_owner_key_c8007961': 'belongsTo owner_id to owners by rank',
+					'owners.z_owner_key_things_dc443cc8':
+						'hasMany owner_id to things by rank',
+					'things.z_owner_key_5390b521': 'belongsTo owner_id to owners by id',
+					'owners.z_owner_key_things_768c1913':
+						'hasMany owner_id to things by id',
+					'things.z_owner_key_7054f7d5': 'belongsTo owner_id to owners by code',
+					'owners.z_owner_key_things_7c214413':
+						'hasMany owner_id to things by code',
+				},
+			},
+			{
+				title: 'a hierarchy that needs ancestors and descendants',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.nodes (id integer PRIMARY KEY, parent_id integer,
+						ancestors_id integer CONSTRAINT a REFERENCES $S.owners, descendants_id integer CONSTRAINT d REFERENCES $S.owners)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT z_self FOREIGN KEY (parent_id) REFERENCES $S.nodes`,
+				before: {
+					'nodes.ancestors_ref': 'belongsTo ancestors_id to owners by id',
+					'owners.ancestors_nodes': 'hasMany ancestors_id to nodes by id',
+					'nodes.descendants_ref': 'belongsTo descendants_id to owners by id',
+					'owners.descendants_nodes': 'hasMany descendants_id to nodes by id',
+				},
+				after: {
+					'nodes.parent': 'belongsTo parent_id to nodes by id',
+					'nodes.children': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors': 'hasMany parent_id to nodes by id',
+					'nodes.descendants': 'hasMany parent_id to nodes by id',
+					'nodes.ancestors_ref': 'belongsTo ancestors_id to owners by id',
+					'owners.ancestors_nodes': 'hasMany ancestors_id to nodes by id',
+					'nodes.descendants_ref': 'belongsTo descendants_id to owners by id',
+					'owners.descendants_nodes': 'hasMany descendants_id to nodes by id',
+				},
+			},
+			{
+				title: 'a key whose constraint has the name that a hierarchy uses',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.nodes (id integer PRIMARY KEY, _type_id integer CONSTRAINT z_self REFERENCES $S.nodes, owner_id integer)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT ".type" FOREIGN KEY (owner_id) REFERENCES $S.owners`,
+				before: {
+					'nodes._type': 'belongsTo _type_id to nodes by id',
+					'nodes._types': 'hasMany _type_id to nodes by id',
+					'nodes.ancestors': 'hasMany _type_id to nodes by id',
+					'nodes.descendants': 'hasMany _type_id to nodes by id',
+				},
+				after: {
+					'nodes._type': 'belongsTo _type_id to nodes by id',
+					'nodes._types': 'hasMany _type_id to nodes by id',
+					'nodes.ancestors': 'hasMany _type_id to nodes by id',
+					'nodes.descendants': 'hasMany _type_id to nodes by id',
+					'nodes.owner': 'belongsTo owner_id to owners by id',
+					'owners.owner_nodes': 'hasMany owner_id to nodes by id',
+				},
+			},
+			{
+				title: 'a key when a table name could mean two relations',
+				tables: `
+					CREATE TABLE $S.members (id integer PRIMARY KEY);
+					CREATE TABLE $S.owner_items (id integer PRIMARY KEY, members_id integer CONSTRAINT z_member REFERENCES $S.members, reviewer_id integer);
+					CREATE TABLE $S.items (id integer PRIMARY KEY, owner_id integer CONSTRAINT z_owner REFERENCES $S.members)`,
+				added: `ALTER TABLE $S.owner_items ADD CONSTRAINT a_reviewer FOREIGN KEY (reviewer_id) REFERENCES $S.members`,
+				before: {
+					'items.owner': 'belongsTo owner_id to members by id',
+					'members.owner_items': 'hasMany owner_id to items by id',
+					'owner_items.members': 'belongsTo members_id to members by id',
+					'members.members_owner_items':
+						'hasMany members_id to owner_items by id',
+				},
+				after: {
+					'items.owner': 'belongsTo owner_id to members by id',
+					'members.owner_items_ref': 'hasMany owner_id to items by id',
+					'owner_items.members_ref': 'belongsTo members_id to members by id',
+					'members.members_owner_items':
+						'hasMany members_id to owner_items by id',
+					'owner_items.reviewer': 'belongsTo reviewer_id to members by id',
+					'members.reviewer_owner_items':
+						'hasMany reviewer_id to owner_items by id',
+				},
+			},
+		])(
+			'never gives a name to $title',
+			async ({ tables, added, before, after }) => {
+				const source = await emptySchema();
+				const pool = await getTestPool();
+				await pool.query(tables.replaceAll('$S', `"${source}"`));
+				expect(await names(source)).toEqual(before);
+				await pool.query(added.replaceAll('$S', `"${source}"`));
+				expect(await names(source)).toEqual(after);
+				const { model } = await exportCatalog(source);
+				const { rows } = await pool.query(
+					`SELECT conname AS name,
+						ARRAY(SELECT attname::text FROM unnest(conkey) WITH ORDINALITY k (n, i) JOIN pg_attribute ON attrelid = conrelid AND attnum = n ORDER BY i) AS columns,
+						ARRAY(SELECT attname::text FROM unnest(confkey) WITH ORDINALITY k (n, i) JOIN pg_attribute ON attrelid = confrelid AND attnum = n ORDER BY i) AS "references"
+					FROM pg_constraint WHERE contype = 'f' AND connamespace = $1::regnamespace ORDER BY conname COLLATE "C"`,
+					[source],
+				);
+				expect(
+					[...model.tables.values()]
+						.flatMap(({ foreignKeys }) => foreignKeys)
+						.map((fk) => ({
+							name: readForeignKeyName(fk)?.name ?? '',
+							columns: fk.columns,
+							references: fk.references.columns,
+						}))
+						.sort((a, b) => (a.name < b.name ? -1 : 1)),
+				).toEqual(rows);
+			},
+		);
+
+		it.each([
+			['a column', '', 'z_owner_2e2e6e42 integer'],
+			[
+				'another foreign key',
+				'',
+				'z_owner_2e2e6e42_id integer CONSTRAINT a REFERENCES $S.owners',
+			],
+			[
+				'a column of the other table',
+				', z_owner_things_caeabdd4 integer',
+				'spare integer',
+			],
+		])(
+			'refuses the export when %s has the last name of a relation',
+			async (_, inOwners, inThings) => {
+				const source = await emptySchema();
+				await (await getTestPool()).query(
+					`CREATE TABLE $S.owners (id integer PRIMARY KEY, z_owner_things integer, owner_things integer, owner_things_ref integer${inOwners});
+				CREATE TABLE $S.things (id integer PRIMARY KEY, owner_id integer CONSTRAINT z_owner REFERENCES $S.owners,
+					owner integer, owner_ref integer, owner_owners integer, z_owner integer, ${inThings})`.replaceAll(
+						'$S',
+						`"${source}"`,
+					),
+				);
+				const { result, written } = await introspectInto(source, [
+					'--db-casing',
+					'preserve',
+				]);
+				expect(result.status).toBe(1);
+				expect(result.stderr.trim()).toBe(
+					inOwners
+						? '❌ No relation name is left on table "owners" for one of its foreign keys. These names are not free: owner_things, owner_things_ref, z_owner_things, z_owner_things_caeabdd4. Rename the constraint of the foreign key: the last name comes from it.'
+						: '❌ No relation name is left on table "things" for one of its foreign keys. These names are not free: owner, owner_ref, owner_owners, z_owner, z_owner_2e2e6e42. Rename the constraint of the foreign key: the last name comes from it.',
+				);
+				expect(written).toBe('previous export');
+			},
+		);
+
+		it.each([
+			['a', 'b'],
+			['b', 'a'],
+		])(
+			'names two composite keys after their columns when their constraints are %s and %s',
+			async (first, second) => {
+				const source = await emptySchema();
+				await (await getTestPool()).query(`
+				CREATE TABLE "${source}".members (tenant_id integer, id integer, PRIMARY KEY (tenant_id, id));
+				CREATE TABLE "${source}".orders (id integer PRIMARY KEY, tenant_id integer, buyer_id integer, shop_seller_id integer,
+					CONSTRAINT ${first} FOREIGN KEY (tenant_id, buyer_id) REFERENCES "${source}".members,
+					CONSTRAINT ${second} FOREIGN KEY (tenant_id, shop_seller_id) REFERENCES "${source}".members);
+			`);
+				expect(await names(source, 'snake_case')).toEqual({
+					'orders.tenant_buyer':
+						'belongsTo tenantId,buyerId to members by tenantId,id',
+					'members.tenant_buyer_orders':
+						'hasMany tenantId,buyerId to orders by tenantId,id',
+					'orders.tenant_shopSeller':
+						'belongsTo tenantId,shopSellerId to members by tenantId,id',
+					'members.tenant_shopSeller_orders':
+						'hasMany tenantId,shopSellerId to orders by tenantId,id',
+				});
+			},
+		);
 	});
 
 	it('keeps canonical navigations when two foreign keys target the same table (#1368)', async () => {
@@ -963,9 +1568,13 @@ void dbSchema.tables.parents.child;
 			},
 		]);
 		expect(model.getRelationsFrom('parent_with_owner')).toMatchObject([
-			{ name: 'owner_registrations_ref', type: 'belongsTo', target: 'owners' },
 			{
-				name: 'owner_registrations_ref2',
+				name: 'owner_registrations_owners',
+				type: 'belongsTo',
+				target: 'owners',
+			},
+			{
+				name: 'registrations_owner_id_fkey_registrations',
 				type: 'hasMany',
 				target: 'registrations',
 			},
@@ -973,15 +1582,18 @@ void dbSchema.tables.parents.child;
 		expect(
 			await orm
 				.select('parent_with_owner')
-				.include('owner_registrations_ref')
-				.include('owner_registrations_ref2')
+				.include('owner_registrations_owners')
+				.include('registrations_owner_id_fkey_registrations')
 				.execute(),
 		).toEqual([
 			{
 				id: 5,
 				owner_registrations: 4,
-				owner_registrations_ref: { id: 4 },
-				owner_registrations_ref2: [{ owner_id: 5 }, { owner_id: 5 }],
+				owner_registrations_owners: { id: 4 },
+				registrations_owner_id_fkey_registrations: [
+					{ owner_id: 5 },
+					{ owner_id: 5 },
+				],
 			},
 		]);
 		const expectedForeignKeys = [
@@ -1047,6 +1659,360 @@ void dbSchema.tables.parents.child;
 		expect(catalog).toEqual(expectedForeignKeys);
 	});
 
+	describe('names that dbCasing does not give back (#1520)', () => {
+		it.each([
+			{
+				title: 'two columns that take one name',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, account_i_d integer, account_id integer)`,
+				options: [],
+				names:
+					'column "account_i_d" of table "plain" becomes "account_id", the name of another column',
+			},
+			{
+				title: 'two columns that take a name the table does not have',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "accountId" integer, account_i_d integer)`,
+				options: [],
+				names:
+					'column "account_i_d" of table "plain" becomes "account_id", like column "accountId"',
+			},
+			{
+				title: 'two columns written with one model name',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "userName" text, user_name text)`,
+				options: [],
+				names:
+					'column "userName" of table "plain" becomes "user_name", the name of another column',
+			},
+			{
+				title: 'two exported tables',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE TABLE "${schema}".accounts (id integer PRIMARY KEY)`,
+				options: [],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a table left out of the export',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE TABLE "${schema}".accounts (id integer PRIMARY KEY)`,
+				options: ['--include', 'Accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a view left out of the export',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE VIEW "${schema}".accounts AS SELECT 1 AS id`,
+				options: ['--exclude', 'accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a materialized view',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE MATERIALIZED VIEW "${schema}".accounts AS SELECT 1 AS id`,
+				options: ['--exclude', 'accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a column that takes the name of one that changes too',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, _score integer, __score integer)`,
+				options: [],
+				names:
+					'column "__score" of table "plain" becomes "_score", the name of another column',
+			},
+			{
+				title: 'a column whose new name is cut to 63 bytes',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaBC" integer, aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_b integer)`,
+				options: [],
+				names:
+					'column "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaBC" of table "plain" becomes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_b", the name of another column',
+			},
+			{
+				title: 'two tables that take a name the schema does not have',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."accountId" (id integer PRIMARY KEY); CREATE TABLE "${schema}".account_i_d (id integer PRIMARY KEY)`,
+				options: [],
+				names:
+					'table "account_i_d" becomes "account_id", like table "accountId"',
+			},
+			{
+				title: 'a partitioned table',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE TABLE "${schema}".accounts (id integer) PARTITION BY RANGE (id)`,
+				options: ['--exclude', 'accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a sequence',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE SEQUENCE "${schema}".accounts`,
+				options: ['--exclude', 'accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a foreign table',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE EXTENSION IF NOT EXISTS file_fdw; CREATE SERVER "${schema}" FOREIGN DATA WRAPPER file_fdw; CREATE FOREIGN TABLE "${schema}".accounts (id integer) SERVER "${schema}" OPTIONS (filename '/dev/null')`,
+				options: ['--exclude', 'accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a table that takes the name of one that changes too',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"._accounts (id integer PRIMARY KEY); CREATE TABLE "${schema}".__accounts (id integer PRIMARY KEY)`,
+				options: [],
+				names:
+					'table "__accounts" becomes "_accounts", the name of another relation of the schema',
+			},
+			{
+				title: 'a table whose new name is cut inside a character',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}"."éééééééééééééééééééééééééééééaaBé" (id integer PRIMARY KEY); CREATE TABLE "${schema}"."éééééééééééééééééééééééééééééaa_b" (id integer PRIMARY KEY)`,
+				options: [],
+				names:
+					'table "éééééééééééééééééééééééééééééaaBé" becomes "éééééééééééééééééééééééééééééaa_b", the name of another relation of the schema',
+			},
+			{
+				title: 'a column that takes the name of a system column',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "Ctid" text, "Xmin" text)`,
+				options: [],
+				names:
+					'column "Ctid" of table "plain" becomes "ctid", the name of another column; column "Xmin" of table "plain" becomes "xmin", the name of another column',
+			},
+			{
+				title: 'several names at once',
+				ddl: (schema: string) =>
+					`CREATE TABLE "${schema}".plain (id integer PRIMARY KEY, "userName" text, user_name text); CREATE TABLE "${schema}"."Accounts" (id integer PRIMARY KEY); CREATE VIEW "${schema}".accounts AS SELECT 1 AS id`,
+				options: ['--exclude', 'accounts'],
+				names:
+					'table "Accounts" becomes "accounts", the name of another relation of the schema; column "userName" of table "plain" becomes "user_name", the name of another column',
+			},
+		])(
+			'refuses $title before it writes the file',
+			async ({ ddl, options, names }) => {
+				const source = await emptySchema();
+				const pool = await getTestPool();
+				onTestFinished(async () => {
+					await pool.query(`DROP SERVER IF EXISTS "${source}" CASCADE`);
+				});
+				await pool.query(ddl(source));
+				const { result, written } = await introspectInto(source, options);
+				expect(result.status).toBe(1);
+				expect(written).toBe('previous export');
+				expect(result.stderr.trim()).toBe(
+					`❌ dbCasing "snake_case" gives two names of the database one name: ${names}. Export with --db-casing preserve, or rename one of them in the database.`,
+				);
+				const kept = await introspectInto(source, [
+					...options,
+					'--db-casing',
+					'preserve',
+				]);
+				expect(kept.result.status).toBe(0);
+				expect(kept.written).toContain('export const dbSchema');
+				expect(kept.result.stdout).not.toContain('does not give back');
+			},
+		);
+
+		it.each(['preserve', 'camelCase'])(
+			'keeps both columns and the foreign key of one with %s',
+			async (casing) => {
+				const source = await emptySchema();
+				await (await getTestPool()).query(`
+				CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+				CREATE TABLE "${source}".child (
+					id integer PRIMARY KEY, "parentId" integer UNIQUE,
+					parent_id integer NOT NULL REFERENCES "${source}".parent
+				);
+			`);
+				const { result, output } = await introspectInto(source, [
+					'--db-casing',
+					casing,
+				]);
+				expect(result.status).toBe(0);
+				expect(result.stdout).not.toContain('does not give back');
+				const { model } = await loadSchema(output);
+				const child = model.getTable('child');
+				expect(
+					child?.columns.map(({ name, nullable, unique }) => [
+						name,
+						nullable,
+						unique ?? false,
+					]),
+				).toEqual([
+					['id', false, false],
+					['parentId', true, true],
+					['parent_id', false, false],
+				]);
+				expect(child?.foreignKeys.map(({ columns }) => columns)).toEqual([
+					['parent_id'],
+				]);
+			},
+		);
+
+		it('refuses the name of a column that the user cannot read, and creates no file', async () => {
+			const source = await emptySchema();
+			const pool = await getTestPool();
+			const role = `${source}_reader`;
+			await pool.query(`
+				CREATE TABLE "${source}".plain (id integer PRIMARY KEY, "userName" text, user_name text);
+				CREATE ROLE "${role}" LOGIN PASSWORD 'reader';
+				GRANT USAGE ON SCHEMA "${source}" TO "${role}";
+				GRANT SELECT (id, "userName") ON "${source}".plain TO "${role}";
+				DO $$ BEGIN
+					IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
+						GRANT USAGE ON SCHEMA dbsp_meta TO "${role}";
+						GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO "${role}";
+					END IF;
+				END $$;
+			`);
+			onTestFinished(async () => {
+				await pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
+			});
+			const url = new URL(process.env.DATABASE_URL as string);
+			url.username = role;
+			url.password = 'reader';
+			const absent = join('absent', 'dbsp.schema.ts');
+			const { result, output } = await introspectInto(
+				source,
+				['--out', absent],
+				url.toString(),
+			);
+			expect(result.status).toBe(1);
+			expect(result.stderr.trim()).toBe(
+				'❌ dbCasing "snake_case" gives two names of the database one name: column "userName" of table "plain" becomes "user_name", the name of another column. Export with --db-casing preserve, or rename one of them in the database.',
+			);
+			await expect(readFile(join(dirname(output), absent))).rejects.toThrow(
+				'ENOENT',
+			);
+		});
+
+		it('warns about names that become names the database does not have', async () => {
+			const source = await emptySchema();
+			const other = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE "${source}".lone (id integer PRIMARY KEY, "userName" text, line_1 text);
+				CREATE TABLE "${source}".other (id integer PRIMARY KEY, user_name text);
+				CREATE TABLE "${source}".third (id integer PRIMARY KEY, "userName" text);
+				CREATE TABLE "${source}"."Accounts" (id integer PRIMARY KEY);
+				CREATE TABLE "${source}".hidden (line integer, "userName" text, user_name text);
+				CREATE INDEX accounts ON "${source}".hidden (line);
+				CREATE TABLE "${other}".accounts (id integer PRIMARY KEY);
+				CREATE TABLE "${other}".lone (user_name text);
+				INSERT INTO "${source}".lone VALUES (1, 'u', 'l');
+			`);
+			const { result, output } = await introspectInto(source, [
+				'--exclude',
+				'hidden',
+			]);
+			expect(result.status).toBe(0);
+			expect(
+				result.stdout.split('\n').filter((line) => line.includes('dbCasing')),
+			).toEqual([
+				'   ⚠️  dbCasing "snake_case" does not give back these names, so a query cannot read them: table "Accounts" becomes "accounts"; column "userName" of table "lone" becomes "user_name"; column "userName" of table "third" becomes "user_name". Export with --db-casing preserve to use them, or leave a table out with --exclude.',
+			]);
+			const { model } = await loadSchema(output);
+			const orm = createOrm({
+				model,
+				adapter: createPgAdapter(pool, { dbCasing: 'snake_case' }),
+			}).withSchema(source);
+			expect(await orm.select('lone').columns(['id', 'line_1']).all()).toEqual([
+				{ id: 1, line_1: 'l' },
+			]);
+			await expect(
+				orm.select('lone').columns(['userName']).all(),
+			).rejects.toThrow('column lone.user_name does not exist');
+		});
+	});
+
+	it('keeps the table that a foreign key references in another schema (#1522)', async () => {
+		const external = await emptySchema();
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${external}"."Accounts" ("AccountID" integer PRIMARY KEY);
+			CREATE TABLE "${external}".accounts (account_id integer PRIMARY KEY);
+			CREATE TABLE "${external}"."Account_records" ("Account_id" integer PRIMARY KEY);
+			CREATE TABLE "${external}".user_accounts ("TenantID" integer, account_id integer, PRIMARY KEY ("TenantID", account_id));
+			CREATE TABLE "${source}".accounts (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".external_child (
+				id integer PRIMARY KEY, tenant_id integer, account_id integer,
+				CONSTRAINT quoted_fk FOREIGN KEY (account_id) REFERENCES "${external}"."Accounts" ("AccountID"),
+				CONSTRAINT mixed_fk FOREIGN KEY (account_id) REFERENCES "${external}"."Account_records" ("Account_id"),
+				CONSTRAINT composite_fk FOREIGN KEY (tenant_id, account_id) REFERENCES "${external}".user_accounts ("TenantID", account_id),
+				CONSTRAINT local_fk FOREIGN KEY (account_id) REFERENCES "${source}".accounts (id)
+			);
+		`);
+		const targets = async (schema: string) =>
+			(
+				await pool.query(
+					`SELECT conname, confrelid::regclass::text AS referenced, pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE contype = 'f' AND conrelid = $1::regclass ORDER BY conname`,
+					[`"${schema}".external_child`],
+				)
+			).rows;
+		const { model } = await exportCatalog(source, 'snake_case');
+		expect(
+			model
+				.getTable('externalChild')
+				?.foreignKeys.map(({ references }) => references),
+		).toEqual(
+			expect.arrayContaining([
+				{ schema: external, table: 'Accounts', columns: ['AccountID'] },
+				{
+					schema: external,
+					table: 'user_accounts',
+					columns: ['TenantID', 'account_id'],
+				},
+				{ table: 'accounts', columns: ['id'] },
+			]),
+		);
+		for (const statement of generateDDL(
+			createPgPhysicalModel({
+				mode: 'logical',
+				model,
+				schema: target,
+				dbCasing: 'snake_case',
+				fkAutoIndex: false,
+			}),
+		))
+			await pool.query(statement);
+		const expected = (schema: string) => [
+			{
+				conname: 'composite_fk',
+				referenced: `${external}.user_accounts`,
+				definition: `FOREIGN KEY (tenant_id, account_id) REFERENCES ${external}.user_accounts("TenantID", account_id)`,
+			},
+			{
+				conname: 'local_fk',
+				referenced: `${schema}.accounts`,
+				definition: `FOREIGN KEY (account_id) REFERENCES ${schema}.accounts(id)`,
+			},
+			{
+				conname: 'mixed_fk',
+				referenced: `${external}."Account_records"`,
+				definition: `FOREIGN KEY (account_id) REFERENCES ${external}."Account_records"("Account_id")`,
+			},
+			{
+				conname: 'quoted_fk',
+				referenced: `${external}."Accounts"`,
+				definition: `FOREIGN KEY (account_id) REFERENCES ${external}."Accounts"("AccountID")`,
+			},
+		];
+		expect(await targets(source)).toEqual(expected(source));
+		expect(await targets(target)).toEqual(expected(target));
+	});
+
 	it('keeps a hierarchy column ref alongside qualified and composite FKs', async () => {
 		const source = await emptySchema();
 		const external = await emptySchema();
@@ -1067,7 +2033,7 @@ void dbSchema.tables.parents.child;
 		expect(loaded.definition.nodes).toMatchObject({
 			parent_id: {
 				target: 'nodes',
-				options: { roles: { parent: 'parent', children: 'children' } },
+				options: { roles: { parent: 'parent_nodes', children: 'children' } },
 			},
 		});
 		expect(loaded.model.getTable('nodes')?.foreignKeys).toEqual([
@@ -1155,23 +2121,34 @@ void dbSchema.tables.parents.child;
 	});
 
 	it.each([
-		['the declared PK', 'PRIMARY KEY', 'pk_child', 'primary key child'],
-		['the inferred PK', '', 'pk_child', 'primary key child'],
+		[
+			'the declared PK',
+			'id integer PRIMARY KEY',
+			'pk_child',
+			'primary key child',
+		],
+		['the PK inferred from id', 'id integer', 'pk_child', 'primary key child'],
+		[
+			'the PK inferred from a foreign key',
+			'badge integer',
+			'pk_child',
+			'primary key child',
+		],
 		[
 			'the declared UNIQUE',
-			'PRIMARY KEY',
+			'id integer PRIMARY KEY',
 			'child_code_key',
 			'column-UNIQUE child.code',
 		],
 	] as const)(
 		'leaves the output intact when an exported FK claims the address of %s',
-		async (_label, primaryKey, constraintName, otherClaim) => {
+		async (_label, firstColumn, constraintName, otherClaim) => {
 			const source = await emptySchema();
 			const pool = await getTestPool();
 			await pool.query(`
 			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
 			CREATE TABLE "${source}".child (
-				id integer ${primaryKey}, parent_id integer, code integer,
+				${firstColumn}, parent_id integer, code integer,
 				CONSTRAINT actual_code_unique UNIQUE (code),
 				CONSTRAINT ${constraintName} FOREIGN KEY (parent_id) REFERENCES "${source}".parent(id)
 			);
@@ -1214,6 +2191,21 @@ void dbSchema.tables.parents.child;
 			}
 		},
 	);
+
+	it('exports a table-level foreign key named like a primary key that is not inferred', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parent (area integer, code integer, PRIMARY KEY (area, code));
+			CREATE TABLE "${source}".child (
+				area integer, code integer,
+				CONSTRAINT pk_child FOREIGN KEY (area, code) REFERENCES "${source}".parent (area, code)
+			);
+		`);
+		const child = (await exportCatalog(source)).model.getTable('child');
+		expect(child?.primaryKey).toBeUndefined();
+		expect(child?.foreignKeys.map(({ name }) => name)).toEqual(['pk_child']);
+	});
 
 	it('validates UTF-8 byte length and refuses conflicting explicit and allocated FK addresses', async () => {
 		const target = await emptySchema();
@@ -2786,7 +3778,8 @@ void dbSchema.tables.parents.child;
 				'verify',
 				await readFile(fixture.schemaFile, 'utf8'),
 			);
-			expect(verified.output).toContain('Schema matches database');
+			expect(verified.output).toContain('Schema drift detected (info only)');
+			expect(verified.output).not.toContain('Schema matches database');
 			expect(verified.status).toBe(0);
 		}, 120_000);
 
