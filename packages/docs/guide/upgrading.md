@@ -32,6 +32,7 @@ the published release returns for the same code.
 | filters an include with a typed path in a query that also has a `.join()` with `on` | `orm.tables.` inside `include(` | [include filters](#a-typed-path-in-the-where-of-an-include-reads-the-include-of-its-relation) |
 | reads `ctx.phase` in an `onError` hook | `onError(` | [`onError` phases](#onerror-receives-the-stage-that-failed) |
 | calls `listAncestors()` or `listDescendants()` on a table with two self-references | `listAncestors(`, `listDescendants(` | [hierarchy shortcuts](#listancestors-and-listdescendants-follow-the-parentid-you-give) |
+| reads its schema from the database, and a foreign key references a unique `id` column that is not the primary key | `getSchemaFromDb(`, `introspect(` | [introspected foreign keys](#an-introspected-foreign-key-joins-the-column-it-references) |
 
 <!-- One row per change below, in the same order: the most common uses first, then the writes that reach other rows. -->
 
@@ -658,6 +659,61 @@ try {
 
 **Find it:** `listAncestors(` and `listDescendants(` on a table with more than one self-reference.
 
+### An introspected foreign key joins the column it references
+
+In a schema read with `getSchemaFromDb()` or `introspect()`, a foreign key that references a unique column named
+`id`, on a table whose primary key is another column, joined the primary key
+([#1755](https://github.com/oorabona/db-semantic-planner/pull/1755)). The relation now joins the column the foreign
+key references, so an include returns the row the database links:
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+const orm = createOrm({ schema: await getSchemaFromDb(adapter), adapter });
+await orm.select('orders').include('account').all();
+// before: account is the row whose primary key equals orders.account_id
+// now:    account is the row whose id equals orders.account_id, as the foreign key says
+```
+
+::: details Complete example, run against PostgreSQL
+
+```typescript
+// doctest: real-db-only — reads real rows
+import { createOrm, getSchemaFromDb } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_fk_id;
+  CREATE TABLE upgrade_fk_id.accounts (pk integer PRIMARY KEY, id integer NOT NULL UNIQUE, name text);
+  CREATE TABLE upgrade_fk_id.orders (
+    order_id integer PRIMARY KEY, account_id integer REFERENCES upgrade_fk_id.accounts (id)
+  );
+  INSERT INTO upgrade_fk_id.accounts VALUES (1, 2, 'Ada'), (2, 1, 'Grace');
+  INSERT INTO upgrade_fk_id.orders VALUES (10, 1);
+`);
+try {
+  const adapter = createPgAdapter(pool);
+  const db = await getSchemaFromDb(adapter, { schema: 'upgrade_fk_id' });
+  const orm = createOrm({ schema: db, adapter }).withSchema('upgrade_fk_id');
+  expect(await orm.select('orders').include('account').all()).toEqual([
+    { order_id: 10, account_id: 1, account: { pk: 2, id: 1, name: 'Grace' } },
+  ]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_fk_id CASCADE');
+  await pool.end();
+}
+```
+
+:::
+
+| `include('account')` of order 10, `account_id = 1` | Before | Now |
+|---|---|---|
+| `account` | `{ pk: 1, id: 2, name: 'Ada' }`: the row whose primary key is 1 | `{ pk: 2, id: 1, name: 'Grace' }` |
+
+**Find it:** in the database, a table with a unique `id` column and another primary key, that a foreign key
+references.
+
 <!-- Add a change of this kind as a level-3 heading here, and its row in the table at the top of this part: what changes, a short excerpt, the complete example in a details block, before and after, "Find it". -->
 
 ## What to check in the database before the upgrade
@@ -670,16 +726,30 @@ next major before you apply a plan.
 `comparePgDatabaseSchema` now reports a UNIQUE constraint over several columns that the database has and the schema
 does not declare, as a destructive `drop_unique_constraint`
 ([#1928](https://github.com/oorabona/db-semantic-planner/pull/1928)). `migratePg` refuses it by name, `dbsp plan`
-blocks on it, and `dbsp apply` removes one that dbsp manages. Declare the constraint in `uniqueConstraints` to keep
-it; `dbsp introspect` writes these declarations.
+blocks on it. With destructive changes allowed, `dbsp apply` now removes such a constraint from a database that dbsp
+manages. Declare the constraint in `uniqueConstraints` to keep it.
 
 **Find it:** in the database, list the constraints and compare them with the `uniqueConstraints` of your schema:
 
 ```sql
 SELECT conrelid::regclass AS table_name, conname
 FROM pg_constraint
-WHERE contype = 'u' AND cardinality(conkey) > 1;
+WHERE contype = 'u' AND cardinality(conkey) > 1
+  AND connamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace);
 ```
+
+Or let `dbsp introspect` write the declarations, and look for `uniqueConstraints` in the file:
+
+```bash
+dbsp introspect --db "$DATABASE_URL" --schema-name public --out current.schema.ts
+```
+
+```typescript
+// doctest: skip — an excerpt of the file dbsp introspect writes
+members: { uniqueConstraints: [{ name: 'members_tenant_email_key', columns: ['tenantId', 'email'] }] }
+```
+
+Copy each one into the second argument of `schema()`, under the name of its table.
 
 ### Extensions are declared with their schema
 
@@ -742,7 +812,7 @@ depend on it.
 
 | Change | Before | Now | Find it |
 |---|---|---|---|
-| Relation names read from the database ([#1755](https://github.com/oorabona/db-semantic-planner/pull/1755)) | `posts` on `users`, for one of `posts.author_id` and `posts.editor_id` | `author_posts` and `editor_posts`; a former name is refused and the message lists the relations | introspected models with two foreign keys to one table |
+| Relation names read from the database ([#1755](https://github.com/oorabona/db-semantic-planner/pull/1755)) | `posts` on `users`, for one of `posts.author_id` and `posts.editor_id` | `author_posts` and `editor_posts`; `owner` on `assets` (`owner_id` to `teams` and to `vendors`) becomes `owner_teams` and `owner_vendors`; `tenant` on `orders` (`(tenant_id, buyer_id)` and `(tenant_id, seller_id)` to `members`) becomes `tenant_buyer_members` and `tenant_seller_members`; a former name is refused and the message lists the relations | introspected models with two foreign keys to one table, or one column referencing two tables |
 | `compileUpdate()`, `compileDelete()`, `compile()` of a mutation without `where` ([#1841](https://github.com/oorabona/db-semantic-planner/pull/1841)) | wrote the whole table | throws `UnsafeOperationError`; add the `where`, or `allowAll: true` | direct calls to the adapter's compile methods |
 | `indexes.drop()` ([#1907](https://github.com/oorabona/db-semantic-planner/pull/1907)) | passed the name into the SQL | refuses an index of another table and a name that designates two indexes; an absent index is an `InvalidOperationError` | `indexes.drop(`, `ddl.dropIndex(` |
 | `listIndexes()` and `dropIndex()` of an adapter you implement ([#1907](https://github.com/oorabona/db-semantic-planner/pull/1907)) | `{ name, definition, … }`, `generateDropIndex()` | `{ id, name, definition, … }`, `dropIndex()` | your adapter |
