@@ -1581,8 +1581,8 @@ function compareForeignKeys(
 				...(facts === undefined ? {} : { liveFacts: facts }),
 			});
 			const difference = foreignKeyDifference(dbFK, fk);
-			// No statement changes a temporal key: any difference is one that both renderers refuse.
-			const temporal = dbFK.period === true;
+			// No statement changes a key from, to or within PERIOD: both renderers refuse any difference.
+			const temporal = dbFK.period === true || fk.period === true;
 			const alterNeeded =
 				difference.replaces ||
 				difference.timing ||

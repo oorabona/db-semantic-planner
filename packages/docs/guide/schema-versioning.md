@@ -81,7 +81,7 @@ comparison must describe the database, the names of its foreign keys included.
 - When nothing else requires that replacement, another timing, or a foreign key
   declared `notEnforced`, changes the constraint in place with `ALTER CONSTRAINT`,
   and a `NOT VALID` foreign key declared valid is validated in place.
-- A foreign key that is `NOT ENFORCED` in the database and declared enforced gives
+- An ordinary foreign key that is `NOT ENFORCED` in the database and declared enforced gives
   no SQL: the change is a diagnostic with the statement to run.
 - A change is destructive, so `includeDestructive: false` leaves it out, when the
   foreign key loses `MATCH FULL`, its enforcement or its validation, or when

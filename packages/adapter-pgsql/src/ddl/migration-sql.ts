@@ -558,18 +558,21 @@ function changesAppliedByUp(
 	diff: SchemaDiff,
 	options?: MigrationSQLOptions,
 ): readonly SchemaChange[] {
-	const oldForeignKey = (change: SchemaChange) =>
-		change.meta?.oldFk as ForeignKeyIR | undefined;
-	const temporal = diff.changes.find(
-		(change) =>
-			change.kind === 'alter_foreign_key' &&
-			(oldForeignKey(change)?.period === true ||
-				(change.meta?.fk as ForeignKeyIR | undefined)?.period === true),
-	);
-	if (temporal)
-		throw new Error(
-			`Cannot change foreign key ${escapeDiagnosticText(liveForeignKey(temporal)?.name ?? foreignKeyLabel(oldForeignKey(temporal)!))} on ${escapeDiagnosticText(temporal.table)}: it uses PERIOD, which dbsp cannot render`,
-		);
+	for (const change of diff.changes) {
+		if (change.kind !== 'alter_foreign_key') continue;
+		const live = change.meta?.oldFk as ForeignKeyIR | undefined;
+		const desired = change.meta?.fk as ForeignKeyIR | undefined;
+		const name =
+			live?.period === true
+				? (liveForeignKey(change)?.name ?? foreignKeyLabel(live))
+				: desired?.period === true
+					? foreignKeyLabel(desired)
+					: undefined;
+		if (name !== undefined)
+			throw new Error(
+				`Cannot change foreign key ${escapeDiagnosticText(name)} on ${escapeDiagnosticText(change.table)}: it uses PERIOD, which dbsp cannot render`,
+			);
+	}
 	const includeDestructive = options?.includeDestructive ?? true;
 	const filteredChanges = includeDestructive
 		? diff.changes

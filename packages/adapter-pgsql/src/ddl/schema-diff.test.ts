@@ -6251,7 +6251,24 @@ describe('live foreign-key facts and matches', () => {
 			{},
 			'PERIOD → no PERIOD; NOT ENFORCED → ENFORCED',
 		],
-		['temporal', {}, { period: true }, 'no PERIOD → PERIOD'],
+		[
+			'temporal',
+			{ name: 'ordinary_fk' },
+			{ period: true },
+			'no PERIOD → PERIOD',
+		],
+		[
+			'temporal and enforced',
+			{ name: 'ordinary_fk', notEnforced: true },
+			{ period: true },
+			'no PERIOD → PERIOD; NOT ENFORCED → ENFORCED',
+		],
+		[
+			'temporal and validated',
+			{ name: 'ordinary_fk', notValid: true },
+			{ period: true },
+			'no PERIOD → PERIOD; NOT VALID → VALID',
+		],
 	])(
 		'refuses both renderings of a key that is or becomes temporal: declared %s',
 		(_label, live, declared, difference) => {
