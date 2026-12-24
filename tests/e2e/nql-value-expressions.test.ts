@@ -300,7 +300,7 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		id: 1,
 		amount: '9007199254740993',
 		price: '0.1234567890123456789',
-		meta: '{"7": "seven", "007": "padded", "code": 9007199254740993, "9007199254740993": "own"}',
+		meta: '{"7": "seven", "007": "padded", "code": 9007199254740993, "9007199254740993": "own", "9007199254740993.10": "scaled"}',
 	};
 	const ROW_2 = {
 		id: 2,
@@ -338,7 +338,7 @@ describe('NQL number literals keep the value written (#1628)', () => {
 			);
 			INSERT INTO ${T} (id, amount, price, qty, span, meta) VALUES
 				(1, 9007199254740993, 0.1234567890123456789, null, '[9007199254740993,9007199254740994)',
-					'{"7": "seven", "007": "padded", "9007199254740993": "own", "code": 9007199254740993}'),
+					'{"7": "seven", "007": "padded", "9007199254740993": "own", "9007199254740993.10": "scaled", "code": 9007199254740993}'),
 				(2, 9007199254740992, 0.12345678901234568, 7, '[9007199254740992,9007199254740993)',
 					'{"code": 9007199254740992}'),
 				(3, -9007199254740993, -0.1234567890123456789, 7, null, null),
@@ -661,6 +661,15 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		const keys = db.nql`readings | where id = 1 | select meta->>007 as small, meta->>9007199254740993 as big`;
 		expect(keys.dump().params).toEqual(['7', '9007199254740993', 1]);
 		expect(await keys.all()).toEqual([{ small: 'seven', big: 'own' }]);
+
+		// A written scale is part of the text, so these are two keys.
+		const scaled = db.nql`readings | where id = 1 | select meta->>9007199254740993.10 as long, meta->>9007199254740993.1 as short`;
+		expect(scaled.dump().params).toEqual([
+			'9007199254740993.10',
+			'9007199254740993.1',
+			1,
+		]);
+		expect(await scaled.all()).toEqual([{ long: 'scaled', short: null }]);
 
 		const value = db.nql`readings | where meta->>'code' = 9007199254740993 | select id`;
 		expect(value.dump().sql).toBe(

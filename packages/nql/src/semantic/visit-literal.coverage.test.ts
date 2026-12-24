@@ -435,6 +435,21 @@ describe('number literals keep the digits written', () => {
 		});
 	});
 
+	it.each(['lag', 'lead'])(
+		'parses the offset of %s and refuses it in compile',
+		(name) => {
+			const text = `items | select ${name}(id, 1.00000000000000001) over (order by id) as n`;
+			expect(parse(text).success).toBe(true);
+			const result = compile(text, null);
+			expect(result.success).toBe(false);
+			expect(result.errors.map((error) => error.message)).toEqual([
+				expect.stringContaining(
+					'lag/lead offset must resolve to a non-negative safe integer',
+				),
+			]);
+		},
+	);
+
 	it('keeps a count a number in the tree', () => {
 		expect(
 			parseNql('items | limit 1.0 | offset 007').statements[0],
