@@ -748,20 +748,26 @@ function compileRelationFilter(
 		: (outerAliases ?? []);
 	// Resolve the final relation target for inner scope validation.
 	const prevRelationTarget = ctx.currentRelationTarget;
+	// A nested quantifier starts from the table its enclosing quantifier
+	// reached; only the outermost one starts from the query's table, which
+	// may be a binding (#1828).
+	const sourceTable = prevRelationTarget ?? ctx.currentFromTable;
 	const bindingRelation =
-		ctx.currentFromTable && relFilter.relation[0]
+		prevRelationTarget === undefined &&
+		ctx.currentFromTable &&
+		relFilter.relation[0]
 			? resolveBindingRelationFilter(
 					ctx,
 					ctx.currentFromTable,
 					relFilter.relation,
 				)
 			: undefined;
-	if (ctx.currentFromTable && relFilter.relation[0]) {
+	if (sourceTable && relFilter.relation[0]) {
 		if (ctx.validator) {
 			ctx.currentRelationTarget =
 				bindingRelation?.targetTable ??
 				ctx.validator.resolveRelationPathTarget(
-					ctx.currentFromTable,
+					sourceTable,
 					relFilter.relation,
 				);
 		}
