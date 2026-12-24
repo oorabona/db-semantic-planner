@@ -246,6 +246,7 @@ export type {
 	TableIR,
 	TableReaddressAddress,
 	TableReaddressDeclaration,
+	UniqueConstraintIR,
 } from './model-ir.js';
 // Dialect-neutral output source/shape provenance and read-handling resolver
 export {

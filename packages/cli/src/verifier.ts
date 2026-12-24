@@ -51,6 +51,9 @@ export type DriftType =
 	// CHECK constraints
 	| 'missing_check_in_db'
 	| 'missing_check_in_schema'
+	// UNIQUE constraints over several columns
+	| 'missing_unique_constraint'
+	| 'unique_constraint_mismatch'
 	// ENUM types
 	| 'missing_enum_in_db'
 	| 'missing_enum_in_schema'
@@ -133,6 +136,15 @@ const CHANGE_TO_DRIFT: Record<
 	// CHECK constraints
 	add_check_constraint: { type: 'missing_check_in_db', severity: 'warning' },
 	drop_check_constraint: { type: 'missing_check_in_schema', severity: 'info' },
+	// UNIQUE constraints over several columns
+	add_unique_constraint: {
+		type: 'missing_unique_constraint',
+		severity: 'error',
+	},
+	unique_constraint_mismatch: {
+		type: 'unique_constraint_mismatch',
+		severity: 'error',
+	},
 	// ENUM types
 	create_enum: { type: 'missing_enum_in_db', severity: 'error' },
 	alter_enum_add_value: { type: 'enum_value_mismatch', severity: 'warning' },
@@ -254,9 +266,16 @@ export function verifyFromDiff(
 /**
  * Format verification result for CLI output.
  */
-/** The two foreign-key diagnostics carry raw catalogue names in their repair: their text form is escaped. */
+/** These issues carry raw catalogue names in their message: their text form is escaped. */
+const RAW_NAME_ISSUES: ReadonlySet<DriftType> = new Set<DriftType>([
+	'fk_not_enforced',
+	'fk_name_mismatch',
+	'missing_unique_constraint',
+	'unique_constraint_mismatch',
+]);
+
 function issueText(issue: DriftIssue): string {
-	return issue.type === 'fk_not_enforced' || issue.type === 'fk_name_mismatch'
+	return RAW_NAME_ISSUES.has(issue.type)
 		? escapeDiagnosticText(issue.message)
 		: issue.message;
 }
