@@ -825,8 +825,10 @@ async function queryAllCatalogs(
 			//   - INCLUDE columns: indkey positions > indnkeyatts
 			//   - Expression index entries: attnum = 0 in indkey → pg_get_expr(indexprs)
 			//   - Per-column operator classes: pg_opclass join on indclass, non-default only
+			// MATERIALIZED: PostgreSQL would otherwise inline the description and
+			// compute it again for each relation of the outer join.
 			pool.query<RawIndexCatalogueRow>(
-				`WITH described AS (
+				`WITH described AS MATERIALIZED (
 			 SELECT
 			   i.relname AS index_name,
 			   t.relname AS table_name,
