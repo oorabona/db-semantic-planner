@@ -670,6 +670,90 @@ describe('#982: multi-hop relation joins', () => {
 		);
 	});
 
+	describe('a recursive role is refused, naming the direct role (#1812)', () => {
+		const m = schema({
+			departments: {
+				id: { type: 'integer', primaryKey: true },
+				head_id: ref('employees', { as: 'head', inverse: 'headed' }),
+			},
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				manager_id: ref('employees', {
+					nullable: true,
+					roles: {
+						parent: 'manager',
+						children: 'reports',
+						ancestors: 'chain',
+						descendants: 'allReports',
+					},
+				}),
+			},
+		});
+		const o = createOrm({
+			schema: m,
+			adapter: createPgCompileOnlyAdapter({ model: m.model }),
+		});
+		const employees = () => o.select('employees').columns(['id']);
+		const down =
+			"join('allReports'): 'allReports' is a recursive role, and a join reads one level. For one level, write join('reports'); to read the hierarchy, use include('allReports') or orm.recursive().";
+
+		it.each([
+			['descendants', () => employees().join('allReports'), down],
+			[
+				'ancestors, left and aliased',
+				() => employees().join('chain', { type: 'left', as: 'c' }),
+				"join('chain'): 'chain' is a recursive role, and a join reads one level. For one level, write join('manager'); to read the hierarchy, use include('chain') or orm.recursive().",
+			],
+			[
+				'a table reference',
+				() => o.from(o.tables.employees).join('allReports'),
+				down,
+			],
+			[
+				'the last hop of a path',
+				() => o.select('departments').join('head.allReports'),
+				"join('head.allReports'): 'allReports' is a recursive role, and a join reads one level. For one level, write join('head.reports'); to read the hierarchy, use orm.recursive().",
+			],
+			[
+				'several hops of a path',
+				() => employees().join('allReports.chain'),
+				"join('allReports.chain'): 'allReports' is a recursive role, and a join reads one level. For one level, write join('reports.manager'); to read the hierarchy, use orm.recursive().",
+			],
+			[
+				'the body of a CTE',
+				() =>
+					o
+						.withCte('below')
+						.as(employees().join('allReports'))
+						.query((q) => q.select('below')),
+				down,
+			],
+			[
+				'an operand of a union',
+				() => employees().union(employees().join('allReports')),
+				down,
+			],
+		])('%s', (_name, query, message) => {
+			expect(() => query().dump()).toThrow(new Error(message));
+		});
+
+		it('the direct role and a table joined under the name of the role compile', () => {
+			const sql =
+				'SELECT employees.id FROM employees JOIN employees AS "allReports" ON employees.id = "allReports".manager_id';
+			for (const query of [
+				employees().join('reports', { as: 'allReports' }),
+				employees().join('employees', {
+					as: 'allReports',
+					on: eq('employees.id', exprRef('allReports.manager_id')),
+				}),
+			]) {
+				const dump = query.dump();
+				expect(dump.sql).toBe(sql);
+				expect(dump.params).toEqual([]);
+			}
+		});
+	});
+
 	it('a hop without declared keys is refused by the key resolver', () => {
 		const strip = (relation: RelationIR | undefined) =>
 			relation?.name === 'file' && relation.source === 'symbols'
