@@ -2825,8 +2825,7 @@ describe('one name that several ranges of two queries have', () => {
 			const { message } = error as Error;
 			if (/is not visible/.test(message)) return '-';
 			if (/joined by several includes|is ambiguous/.test(message)) return '2';
-			if (/has no column|does not project/.test(message))
-				return 'no column';
+			if (/has no column|does not project/.test(message)) return 'no column';
 			throw error;
 		}
 		const read = READ.exec(statement);
