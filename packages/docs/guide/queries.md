@@ -446,9 +446,9 @@ const { sql } = orm.select('posts')
 expect(sql).toBe('SELECT count(*) AS total, count(*) AS "postCount", avg(posts.id) AS "meanId" FROM posts');
 ```
 
-The option changes no SQL. In the row type, an `fn()` entry stays `unknown`, with or without `js`, because dbsp does
-not know what the function returns; give it a type where you read the rows, for example
-`(await query.all()) as { total: bigint }[]`.
+The option changes no SQL. In the row type, `total` is a `bigint`, `postCount` a `number` and `meanId` a
+`string | null`. An `fn()` entry stays `unknown`, with or without `js`, because dbsp does not know what the function
+returns; give it a type where you read the rows, for example `(await query.all()) as { total: bigint }[]`.
 
 This example runs against PostgreSQL:
 

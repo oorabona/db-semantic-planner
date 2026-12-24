@@ -218,6 +218,126 @@ describe('#310 bigint js read type e2e', () => {
 		await closeTestDb();
 	});
 
+	it('reads time as text and a foreign key as its target column (#1834)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.slots (
+				id integer PRIMARY KEY,
+				day date NOT NULL UNIQUE,
+				open boolean NOT NULL UNIQUE,
+				starts time NOT NULL UNIQUE,
+				details jsonb NOT NULL UNIQUE
+			);
+			CREATE TABLE ${SCHEMA}.shifts (
+				id integer PRIMARY KEY,
+				ends_at time NOT NULL,
+				day date NOT NULL REFERENCES ${SCHEMA}.slots (day),
+				open boolean NOT NULL REFERENCES ${SCHEMA}.slots (open),
+				starts time NOT NULL REFERENCES ${SCHEMA}.slots (starts),
+				details jsonb NOT NULL REFERENCES ${SCHEMA}.slots (details)
+			);
+		`);
+		const db = schema({
+			slots: {
+				id: 'integer',
+				day: { type: 'date', unique: true },
+				open: { type: 'boolean', unique: true },
+				starts: { type: 'time', unique: true },
+				details: { type: 'jsonb', unique: true },
+			},
+			shifts: {
+				id: 'integer',
+				endsAt: 'time',
+				day: ref('slots', {
+					references: ['day'],
+					as: 'byDay',
+					inverse: 'days',
+				}),
+				open: ref('slots', {
+					references: ['open'],
+					as: 'byOpen',
+					inverse: 'opens',
+				}),
+				starts: ref('slots', {
+					references: ['starts'],
+					as: 'byStart',
+					inverse: 'starting',
+				}),
+				details: ref('slots', {
+					references: ['details'],
+					as: 'byDetails',
+					inverse: 'detailed',
+				}),
+			},
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const slot = {
+			day: '2026-01-02',
+			open: true,
+			starts: '12:34:56',
+			details: { a: 1 },
+		};
+		await pool.query(
+			`INSERT INTO ${SCHEMA}.slots VALUES (1, $1, $2, $3, $4)`,
+			Object.values(slot),
+		);
+		await orm
+			.insert('shifts')
+			.values({
+				id: 1,
+				endsAt: '18:00:41',
+				...slot,
+				open: 'true',
+				details: '{"a":1}',
+			})
+			.execute();
+		const rows: readonly {
+			id: number;
+			endsAt: string;
+			day: Date;
+			open: boolean;
+			starts: string;
+		}[] = await orm.select('shifts').all();
+		expect(rows).toEqual([
+			{
+				id: 1,
+				endsAt: '18:00:41',
+				day: new Date(2026, 0, 2),
+				open: true,
+				starts: '12:34:56',
+				details: { a: 1 },
+			},
+		]);
+		const { shifts } = orm.tables;
+		const on = (day: string) =>
+			orm.select('shifts').where(eq(shifts.day, day)).all();
+		await expect(on('2026-01-02')).resolves.toEqual(rows);
+		await expect(on('2026-01-03')).resolves.toEqual([]);
+	});
+
+	it('reads an infinite date as a number (#1834)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.validity (id integer PRIMARY KEY, day date, at timestamptz);
+			INSERT INTO ${SCHEMA}.validity VALUES
+				(1, 'infinity', '-infinity'), (2, '-infinity', 'infinity');
+		`);
+		const db = schema({
+			validity: { id: 'integer', day: 'date', at: 'timestamp' },
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		await expect(orm.select('validity').orderBy('id').all()).resolves.toEqual([
+			{ id: 1, day: Infinity, at: -Infinity },
+			{ id: 2, day: -Infinity, at: Infinity },
+		]);
+	});
+
 	it('reads a declared bigint as bigint without a js option (#350)', async () => {
 		const pool = await getTestPool();
 		await pool.query(`

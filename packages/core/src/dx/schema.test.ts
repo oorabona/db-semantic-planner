@@ -2340,9 +2340,9 @@ describe('Type Inference (ARCH-006)', () => {
 			// Boolean → boolean
 			expectTypeOf<TestRow['boolCol']>().toEqualTypeOf<boolean>();
 
-			// Date/time types → Date
+			// Date types → Date; time → string
 			expectTypeOf<TestRow['dateCol']>().toEqualTypeOf<Date>();
-			expectTypeOf<TestRow['timeCol']>().toEqualTypeOf<Date>();
+			expectTypeOf<TestRow['timeCol']>().toEqualTypeOf<string>();
 			expectTypeOf<TestRow['datetimeCol']>().toEqualTypeOf<Date>();
 			expectTypeOf<TestRow['timestampCol']>().toEqualTypeOf<Date>();
 

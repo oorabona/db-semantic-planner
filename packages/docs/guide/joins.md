@@ -425,7 +425,8 @@ if (
   match, and the columns of the missing hops are `NULL`.
 - **Relation paths.** Each hop answers to its relation path, so `relationColumn('callee.file', …)`,
   `groupBy(['callee.file.path'])`, `orderBy('callee.file.path')` and `distinctOn('callee.file.path')`
-  reach the joined range. The same path joined twice under different aliases is ambiguous and refused.
+  reach the joined range. When the same path is joined twice under different aliases, use the
+  alias to say which row is meant.
 - **Conditions.** There is no `on` in relation mode. Filter a hop through its alias in `.where()`
   (`eq('callee_file.project_id', 7)`), which binds the joined range. A dotted relation path in
   `.where()` (`eq('callee.file.path', …)`) follows the WHERE rule below: it traverses from the
@@ -437,7 +438,14 @@ if (
   qualified by the hop alias. An include's `where` already compiled into the root WHERE, never into
   the ON.
 - **Refused.** An unknown relation at any hop (named with its table), a many-to-many relation at any
-  hop (#787), a relation without declared keys, and an alias list in table or values mode.
+  hop (#787), a relation without declared keys, and an alias list in table or values mode. So is an
+  `ancestors` or `descendants` role at any hop, because a join reads one level. When the model names
+  the direct role, the message gives the call that joins that level through it, with the same join
+  type and aliases: `.join('reports', { as: 'allReports' })`. Name the columns of the joined rows by
+  these aliases: `allReports.name` stays as it is, and after `.join('head.allReports')` is rewritten,
+  `orderBy('head.allReports.name')` becomes `orderBy('head_allReports.name')`. To read the
+  hierarchy, use [`orm.recursive()`](./recursive-cte.md), or a [recursive include](./includes.md) of
+  a role of the root table where the query accepts one.
 
 ## Key Files
 
