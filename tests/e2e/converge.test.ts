@@ -2648,6 +2648,148 @@ describe('PostgreSQL schema migration', () => {
 			},
 		);
 
+		it('observes an authored CHECK and predicate as equivalent to the text PostgreSQL gives them at a second reading (#1951)', async () => {
+			const pool = await getTestPool();
+			const name = 'second_reading';
+			const authored = "status IN ('open', 'closed')";
+			const once =
+				"((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[]))";
+			const twice =
+				"((status)::text = ANY (ARRAY[('open'::character varying)::text, ('closed'::character varying)::text]))";
+			try {
+				await pool.query(`
+					CREATE TABLE "${schema}"."${name}" (
+						"id" integer NOT NULL PRIMARY KEY,
+						"status" varchar(255) NOT NULL,
+						CONSTRAINT "${name}_check" CHECK (${once})
+					);
+					CREATE INDEX "${name}_partial" ON "${schema}"."${name}" ("id") WHERE ${once};
+					ALTER TABLE "${schema}"."${name}" ADD CONSTRAINT "${name}_row" CHECK ("${name}" IS NOT NULL);
+					ALTER TABLE "${schema}"."${name}" ADD CONSTRAINT "${name}_new" CHECK (${once}) NOT VALID;
+					CREATE FUNCTION "${schema}".lower(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT $1';
+					ALTER TABLE "${schema}"."${name}" ADD CONSTRAINT "${name}_lower" CHECK ("${schema}".lower(status) = 'open');`);
+				const issuer = createPgObservationIssuer();
+				const context = await readPgObservationContextFromLessor(
+					createPgTransitionLessor(pool),
+					schema,
+				);
+				const observe = async (
+					detail: Record<string, JsonValue>,
+					searchPath?: string,
+				) => {
+					const client = await pool.connect();
+					try {
+						if (searchPath !== undefined)
+							await client.query(`SET search_path TO ${searchPath}`);
+						return await issuer.execute(
+							{
+								kind: 'postgresql.expression.deparse',
+								scope: [],
+								detail: {
+									schema,
+									table: name,
+									category: 'predicate',
+									...detail,
+								},
+							},
+							client as unknown as Parameters<typeof issuer.execute>[1],
+							context,
+						);
+					} finally {
+						await client.query('RESET search_path');
+						client.release();
+					}
+				};
+				const check = {
+					surface: 'table-check',
+					constraint: `${name}_check`,
+				};
+				// PostgreSQL names the table in a whole-row condition, so the scratch
+				// table cannot read it back.
+				expect(
+					await observe({
+						surface: 'table-check',
+						constraint: `${name}_row`,
+						expression: 'id > 0',
+					}),
+				).toMatchObject({
+					result: {
+						value: {
+							equivalentToCatalog: false,
+							desiredCanonical: 'CHECK ((id > 0))',
+						},
+					},
+				});
+				expect(
+					await observe({
+						surface: 'table-check',
+						constraint: `${name}_new`,
+						expression: authored,
+					}),
+				).toMatchObject({ result: { value: { equivalentToCatalog: false } } });
+				// On this path PostgreSQL writes the live function without its schema.
+				expect(
+					await observe(
+						{
+							surface: 'table-check',
+							constraint: `${name}_lower`,
+							expression: "pg_catalog.lower(status) = 'open'",
+						},
+						`"${schema}", pg_catalog`,
+					),
+				).toMatchObject({
+					result: {
+						value: {
+							equivalentToCatalog: false,
+							catalogCanonical:
+								"CHECK ((lower((status)::text) = 'open'::text))",
+						},
+					},
+				});
+				const index = { surface: 'index-predicate', index: `${name}_partial` };
+				expect(await observe({ ...check, expression: authored })).toMatchObject(
+					{
+						result: {
+							value: {
+								equivalentToCatalog: true,
+								desiredCanonical: `CHECK (${twice})`,
+								catalogCanonical: `CHECK (${twice})`,
+								desiredPredicateCanonical: twice,
+								catalogPredicateCanonical: twice,
+								expression: { text: `CHECK (${twice})` },
+								predicate: { text: twice },
+							},
+						},
+					},
+				);
+				expect(await observe({ ...index, expression: authored })).toMatchObject(
+					{
+						result: {
+							value: {
+								equivalentToCatalog: true,
+								desiredCanonical: twice,
+								catalogCanonical: twice,
+								predicate: { text: twice },
+							},
+						},
+					},
+				);
+				for (const surface of [check, index])
+					expect(
+						await observe({
+							...surface,
+							expression: "status IN ('open', 'archived')",
+						}),
+					).toMatchObject({
+						result: { value: { equivalentToCatalog: false } },
+					});
+			} finally {
+				await pool.query(`
+					DROP TABLE IF EXISTS "${schema}"."${name}";
+					DROP FUNCTION IF EXISTS "${schema}".lower(text);`);
+			}
+		});
+
 		it('proves existing indexes and expressions under the configured time zone when a trigger changes it on scratch tables (#1745)', async () => {
 			const authored = "TIMESTAMPTZ '2026-03-01 02:00:00'";
 			const stored = "'2026-03-01 02:00:00+09'::timestamp with time zone";
@@ -12723,6 +12865,69 @@ describe('PostgreSQL schema migration', () => {
 				[schema, name, checkName],
 			),
 		).resolves.toEqual(definitionBefore);
+	});
+
+	it('finds an owned CHECK healthy when PostgreSQL stored it as a second reading of the declared text (#1951)', async () => {
+		const pool = await getTestPool();
+		const name = `owned_reread_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+		const checkName = `${name}_check`;
+		const observed: string[] = [];
+		const desired = model([
+			{
+				...table(name, false),
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{ name: 'status', type: 'string', nullable: false },
+				],
+				primaryKey: 'id',
+				checkConstraints: [
+					{ name: checkName, expression: "status IN ('open', 'closed')" },
+				],
+			},
+		]);
+		const run = () =>
+			migratePgInternal(pool, desired, {
+				schema,
+				initialize: 'pristine',
+				steps: [
+					{
+						kind: 'assert' as const,
+						id: `${name}-assert`,
+						digest: 'v1',
+						phase: 'after-generated-ddl' as const,
+						owns: { checks: [{ table: name, name: checkName }] },
+						inspect: async (
+							_tx: PgApplicationStepTx,
+							owned: OwnedCheckInspection = emptyOwnedCheckInspection,
+						) => {
+							const state = owned.checks[0]?.state;
+							if (state) observed.push(state);
+							return state === 'healthy'
+								? ('healthy' as const)
+								: ('unhealthy' as const);
+						},
+						apply: async (tx: PgApplicationStepTx) => {
+							await tx.query(
+								`ALTER TABLE "${name}" DROP CONSTRAINT IF EXISTS "${checkName}"`,
+							);
+							await tx.query(
+								`ALTER TABLE "${name}" ADD CONSTRAINT "${checkName}" CHECK ((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[]))`,
+							);
+						},
+					},
+				],
+			});
+		await run();
+		expect(observed.at(-1)).toBe('healthy');
+
+		observed.length = 0;
+		await pool.query(`
+			ALTER TABLE "${schema}"."${name}"
+				DROP CONSTRAINT "${checkName}",
+				ADD CONSTRAINT "${checkName}" CHECK ((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[])) NOT VALID`);
+		await run();
+		expect(observed[0]).toBe('unvalidated');
+		expect(observed.at(-1)).toBe('healthy');
 	});
 
 	it('reports and repairs absent, mismatched, unvalidated, and unrenderable owned CHECK state', async () => {
