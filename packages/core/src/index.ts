@@ -369,6 +369,18 @@ export { InvalidJsonAggPayloadError } from './dx/include-payload-hydration.js';
 // exports returns, when that function has no written return type.
 // `export-surface.test.ts` says which types that takes. Those marked
 // `@internal` where they are declared may change shape in any release.
+export type { NqlCompilerOptions } from '@dbsp/nql';
+export type {
+	AggOrderByArg,
+	RecursivePlanReport,
+	WhereAnyIntent,
+	WhereExistsIntent,
+	WhereExistsSubqueryIntent,
+	WhereExpressionIntent,
+	WhereNotExistsIntent,
+	WhereNotExistsSubqueryIntent,
+	WhereRelationFilterIntent,
+} from '@dbsp/types';
 export type {
 	LeafBare,
 	LeafQualified,
@@ -388,6 +400,7 @@ export type {
 	SelectExpressionResult,
 } from './dx/orm-instance-types.js';
 export type { InferDB, InferDBInput, RefDefinition } from './dx/schema.js';
+export type { AllColumns, TableRefBase } from './dx/table-ref.js';
 export type {
 	AliasedExprColumn,
 	ListHierarchyOptions,

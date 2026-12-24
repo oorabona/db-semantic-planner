@@ -99,8 +99,10 @@ export const db = schema({
 export const open = (adapter: core.Adapter) =>
 	createOrm({ schema: db, adapter });
 declare const adapter: core.Adapter;
-const orm = createOrm({ schema: db, adapter });
-const { employees, departments } = orm.tables;
+export const orm = createOrm({ schema: db, adapter });
+export const declaredTables = db.tables;
+export const { employees, departments } = orm.tables;
+export const allTables = orm.tables;
 
 // Conditions.
 export const conditions = {
@@ -347,6 +349,9 @@ export const statements = {
 			.withCte('active')
 			.as(o.select('employees').columns(['id']))
 			.query((cte) => cte.select('active').where(eq('id', 1))),
+	cte: (o: Orm) => o.withCte('active'),
+	cteBody: (o: Orm) =>
+		o.withCte('active').as((cte) => cte.select('employees').columns(['id'])),
 	recursive: (o: Orm) => o.recursive,
 	batchValues: (o: Orm) => o.batchValues,
 	selectExpression: (o: Orm) => o.selectExpression(literal(1).as('one')),

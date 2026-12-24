@@ -1,5 +1,6 @@
 import {
 	cpSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -71,7 +72,9 @@ const rootAdditions = [
 // Named by the declarations of a project that exports helpers without writing
 // their return types; the last test of this file says which are needed (#1729).
 const inferredTypes = [
+	'AggOrderByArg',
 	'AliasedExprColumn',
+	'AllColumns',
 	'ExpressionPredicateRef',
 	'InferDB',
 	'InferDBInput',
@@ -82,16 +85,26 @@ const inferredTypes = [
 	'NamedAnd',
 	'NamedComparison',
 	'NamedOr',
+	'NqlCompilerOptions',
 	'NqlRawFragment',
 	'RawReadOptions',
 	'RawSqlStatement',
+	'RecursivePlanReport',
 	'RefDefinition',
 	'RowSource',
 	'SameUses',
 	'SelectExpressionResult',
 	'StagedTransitionOrchestrator',
+	'TableRefBase',
 	'Uses',
+	'WhereAnyIntent',
+	'WhereExistsIntent',
+	'WhereExistsSubqueryIntent',
+	'WhereExpressionIntent',
+	'WhereNotExistsIntent',
+	'WhereNotExistsSubqueryIntent',
 	'WhereOnlyPredicateRef',
+	'WhereRelationFilterIntent',
 	'WindowBuilder',
 ];
 // The leaf type of the expression constructors' public signatures (ADR 0011, #1045).
@@ -256,54 +269,94 @@ describe('built package export surface (#860)', () => {
 describe('a project that emits declarations (#1729)', () => {
 	const fixture = 'exported-helpers.fixture.ts';
 	let root: string;
+	let entry: string;
+	let options: ts.CompilerOptions;
+	let host: ts.CompilerHost;
 	let program: ts.Program;
 	let source: ts.SourceFile;
+	const problemsOf = (checked: ts.Program) =>
+		ts
+			.getPreEmitDiagnostics(checked)
+			.map(
+				({ file, start = 0, messageText }) =>
+					`${file ? `${path.basename(file.fileName)}:${file.getLineAndCharacterOfPosition(start).line + 1}` : ''}: ${ts.flattenDiagnosticMessageText(messageText, ' ')}`,
+			);
 
 	// The project sees the packed files of the package, and the packages these
 	// depend on only through them, as pnpm lays them out.
 	beforeAll(() => {
 		root = realpathSync(mkdtempSync(path.join(tmpdir(), 'dbsp-declarations-')));
 		const store = path.join(root, 'node_modules/.pnpm/core/node_modules');
-		const packed = path.join(store, '@dbsp/core');
 		const directory = fileURLToPath(new URL('..', import.meta.url));
-		mkdirSync(packed, { recursive: true });
-		for (const file of ['package.json', ...manifest.files])
-			cpSync(path.join(directory, file), path.join(packed, file), {
-				recursive: true,
-			});
-		for (const name of Object.keys(manifest.dependencies)) {
-			mkdirSync(path.dirname(path.join(store, name)), { recursive: true });
-			symlinkSync(
-				realpathSync(path.join(directory, 'node_modules', name)),
-				path.join(store, name),
+		const pack = (from: string, name: string) => {
+			const to = path.join(store, name);
+			const { files, dependencies } = JSON.parse(
+				readFileSync(path.join(from, 'package.json'), 'utf8'),
 			);
-		}
+			for (const file of ['package.json', ...files])
+				cpSync(path.join(from, file), path.join(to, file), {
+					recursive: true,
+				});
+			for (const dependency of Object.keys(dependencies ?? {})) {
+				const source = realpathSync(
+					path.join(from, 'node_modules', dependency),
+				);
+				if (existsSync(path.join(store, dependency))) continue;
+				if (dependency.startsWith('@dbsp/')) pack(source, dependency);
+				else symlinkSync(source, path.join(store, dependency));
+			}
+		};
+		pack(directory, manifest.name);
 		mkdirSync(path.join(root, 'node_modules/@dbsp'));
-		symlinkSync(packed, path.join(root, 'node_modules/@dbsp/core'));
+		symlinkSync(
+			path.join(store, manifest.name),
+			path.join(root, 'node_modules/@dbsp/core'),
+		);
 		writeFileSync(path.join(root, 'package.json'), '{ "type": "module" }');
-		const entry = path.join(root, fixture);
+		entry = path.join(root, fixture);
 		cpSync(new URL(fixture, import.meta.url), entry);
-		program = ts.createProgram([entry], {
+		options = {
 			target: ts.ScriptTarget.ES2023,
 			module: ts.ModuleKind.NodeNext,
 			moduleResolution: ts.ModuleResolutionKind.NodeNext,
 			strict: true,
-			skipLibCheck: true,
+			skipLibCheck: false,
 			declaration: true,
-			types: [],
-		});
+			types: ['node'],
+			typeRoots: [path.join(directory, 'node_modules/@types')],
+		};
+		// Nothing installed above the temporary directory belongs to the project.
+		host = ts.createCompilerHost(options);
+		const { directoryExists, fileExists } = host;
+		const above = path.join(path.dirname(root), 'node_modules');
+		host.directoryExists = (name) =>
+			!name.startsWith(above) && directoryExists?.(name) === true;
+		host.fileExists = (name) => !name.startsWith(above) && fileExists(name);
+		program = ts.createProgram([entry], options, host);
 		source = program.getSourceFile(entry) as ts.SourceFile;
 	}, 60_000);
 	afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 	it('names the type of every exported helper', () => {
-		const problems = ts
-			.getPreEmitDiagnostics(program)
-			.map(
-				({ file, start = 0, messageText }) =>
-					`${file ? file.getLineAndCharacterOfPosition(start).line + 1 : ''}: ${ts.flattenDiagnosticMessageText(messageText, ' ')}`,
-			);
-		expect(problems).toEqual([]);
+		expect(problemsOf(program)).toEqual([]);
+	}, 60_000);
+
+	it('writes declarations that another project can read', () => {
+		const emitted = path.join(root, 'emitted');
+		program.emit(
+			undefined,
+			(file, text) => {
+				mkdirSync(emitted, { recursive: true });
+				writeFileSync(path.join(emitted, path.basename(file)), text);
+			},
+			undefined,
+			true,
+		);
+		const file = path.join(
+			emitted,
+			path.basename(entry).replace(/\.ts$/, '.d.ts'),
+		);
+		expect(problemsOf(ts.createProgram([file], options, host))).toEqual([]);
 	}, 60_000);
 
 	it('calls every function of the package, and every method of the ORM and of a query', () => {

@@ -280,7 +280,7 @@ export type RelationRef<
  * Base interface for TableRef metadata (using Symbols).
  * @internal
  */
-interface TableRefBase<TName extends string> {
+export interface TableRefBase<TName extends string> {
 	/** @internal Table name metadata (via Symbol) */
 	readonly [TABLE_META]: TName;
 
@@ -326,9 +326,11 @@ interface TableRefBase<TName extends string> {
 export type TableRef<
 	TName extends string,
 	TColumns extends Record<string, ColumnRef<TName, string, unknown>>,
+	// A relation written out in full, as in a declaration file, has no index
+	// signature for its columns, so the constraint asks for its metadata only.
 	TRelations extends Record<
 		string,
-		RelationRef<string, unknown, RelationType>
+		RelationRefBase<string, unknown, RelationType>
 	> = Record<never, never>,
 > = TableRefBase<TName> & {
 	/**

@@ -58,7 +58,7 @@ The types check that a name is declared. They say nothing about what PostgreSQL 
 | a column of a CTE with an alias in a `string` variable, or from `fromUnnest()` | any name compiles | checked when the columns are known, otherwise PostgreSQL refuses it |
 | the name of a table or of a CTE in `select()` | checked | checked |
 | the name of a table or of a CTE in `join()` | any name compiles | checked |
-| a name in a variable typed `string`, on a table | refused: use [`columnName()`](#a-name-known-only-at-run-time) | `columnName()` checks it |
+| a name in a variable typed `string`, on a table | refused: [keep the name in the type](#a-function-that-takes-a-column-name), or use [`columnName()`](#a-name-known-only-at-run-time) | `columnName()` checks it |
 | a dotted name in `groupBy`, `groupBy(['c.name'])` | any dotted name compiles | checked |
 | a dotted name in the object and list forms of `orderBy`, `orderBy({ 'c.name': 'asc' })` | any dotted name compiles | checked |
 | a qualifier the query does not declare, `eq('x.name', 1)` | any name compiles | checked |
@@ -85,6 +85,27 @@ CTE 'paid' does not project column 'amount'.
 Batch 'v' has no column 'amount'.
 ```
 
+## A function that takes a column name
+
+Keep the name in the type of the function, with `<const C extends string>`. The query that receives the condition then checks each call. With a parameter typed `string`, the name is lost and the query refuses the condition.
+
+```typescript
+// doctest: typecheck
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+import { createOrm, eq, schema } from '@dbsp/core';
+
+const db = schema({
+  employees: { id: { type: 'integer', primaryKey: true }, active: 'boolean' },
+});
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+const activeColumn = <const C extends string>(column: C) => eq(column, true);
+orm.select('employees').where(activeColumn('active')).dump();
+
+// @ts-expect-error employees has no column 'enabled'
+const wrong = orm.select('employees').where(activeColumn('enabled'));
+```
+
 ## A name known only at run time
 
 `columnName(table, name)` checks a string and returns it typed as a column of the table. It throws when the table has no such column.
@@ -104,25 +125,6 @@ orm.select('orders').orderBy(columnName(orm.tables.orders, sortKey)).dump();
 ```
 
 For a joined table, keep the alias in the name: `` `c.${columnName(orm.tables.customers, key)}` ``. For a list, map it: `names.map((name) => columnName(orm.tables.orders, name))`.
-
-A function that takes a column name does not need the table when it keeps the name in its type. Each call is then checked by the query that receives the condition:
-
-```typescript
-// doctest: typecheck
-import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
-import { createOrm, eq, schema } from '@dbsp/core';
-
-const db = schema({
-  orders: { id: { type: 'integer', primaryKey: true }, total: 'integer' },
-});
-const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
-
-const isOne = <const C extends string>(column: C) => eq(column, 1);
-orm.select('orders').where(isOne('total')).dump();
-
-// @ts-expect-error orders has no column 'amount'
-const wrong = orm.select('orders').where(isOne('amount'));
-```
 
 For the name of an output or of a CTE column, type the variable as the union of the possible names: `let key: 'total' | 'count'`.
 
@@ -165,9 +167,9 @@ Run the type check again after the last correction: with `declaration: true` or 
 
 | Call that stops compiling | Write instead |
 |---|---|
+| a function that takes a column name: `(column: string) => eq(column, true)` | [`<const C extends string>(column: C) => eq(column, true)`](#a-function-that-takes-a-column-name) |
 | `orderBy` or `having` on an alias, before the call that gives it: `orderBy('n').count({ as: 'n' })` | the aggregate or `columns()` first: `count({ as: 'n' }).orderBy('n')` |
 | a column of a table in a `string` variable: `eq(name, 1)`, `columns(names)` | `eq(columnName(orm.tables.orders, name), 1)`, `columns(names.map((n) => columnName(orm.tables.orders, n)))` |
-| a function that takes a column name: `(column: string) => eq(column, 1)` | `<const C extends string>(column: C) => eq(column, 1)` |
 | a name in a conditional spread: `columns(['id', ...(cond ? ['name'] : [])])`. TypeScript reads the spread list as `string[]` | `columns(['id', ...(cond ? (['name'] as const) : [])])` |
 | a column of a joined table in a `string` variable: `'c.' + name` | `` `c.${columnName(orm.tables.customers, name)}` `` |
 | an output or a CTE column in a `string` variable | `let key: 'total' \| 'count'` |
