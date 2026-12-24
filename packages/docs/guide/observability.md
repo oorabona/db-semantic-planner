@@ -214,7 +214,7 @@ The context, the statement and the rows a hook receives are read-only. A hook ad
 
 - A hook error reaches `onError` only when `onHookError` does not return `'continue'` for it.
 - `afterMutation` says that the statement completed, not that the write lasts: an enclosing transaction can still roll it back. `execute` does not say whether the write happened: the connection can be lost after the server committed.
-- `inTransaction` is `true` when the statement ran in a transaction, and absent otherwise.
+- `inTransaction` is `true` when the statement ran in a transaction, and absent otherwise. `listAncestors()` and `listDescendants()` never set it.
 - `sql` is the text of the statement. Bound values are not in it, but values written into the text with `literal()` or `sql()` are, so treat it as you treat your data before logging it.
 - Each `onError` hook receives the error the previous one returned, and the caller receives the last one. The statement waits for these hooks before it rejects.
 - A refusal made before the hooks start, such as `affectedRows()` on an adapter without that support or an NQL statement on an adapter without a connection, reaches the caller without `onError`.
@@ -224,14 +224,18 @@ This example records a duplicate key. The error of the database driver keeps its
 
 ```typescript
 // doctest: real-db-only — a duplicate key needs a live PostgreSQL connection
-import { createHookManager, createOrm } from '@dbsp/core';
+import { createHookManager, createOrm, schema } from '@dbsp/core';
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import { Pool } from 'pg';
+
+const accounts = schema({
+  users: { id: 'uuid', name: 'string', email: 'string', createdAt: 'timestamp', active: 'boolean' },
+} as const);
 
 const failures: { phase: string; sql: string | undefined; code: unknown }[] = [];
 const stagePool = new Pool({ connectionString: process.env.DATABASE_URL });
 const stageOrm = createOrm({
-  schema: db,
+  schema: accounts,
   adapter: createPgAdapter(stagePool),
   hooks: createHookManager().onError((ctx) => {
     failures.push({

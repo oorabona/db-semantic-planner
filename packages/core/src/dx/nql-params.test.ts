@@ -780,20 +780,27 @@ describe('NQL mutation hook lifecycle', () => {
 				rowCount: 1,
 			}));
 			const errors: ErrorHookContext[] = [];
+			const calls: string[] = [];
 			const orm = createOrm({
 				schema: createParamTestSchema(),
 				adapter: {
 					...base,
 					compile: ((input, options) => {
+						calls.push('compile');
 						if (compileFails) throw compileFailure;
 						return base.compile(input, options);
 					}) as Adapter['compile'],
 					executeWithMeta,
 				} as unknown as Adapter,
-				hooks: hooks.onError((ctx) => {
-					errors.push(ctx);
-					return undefined;
-				}),
+				hooks: hooks
+					.beforeMutation(() => {
+						calls.push('before');
+						return undefined;
+					})
+					.onError((ctx) => {
+						errors.push(ctx);
+						return undefined;
+					}),
 			});
 			const outcome =
 				await orm.nql`insert into users set name = ${'Ada'} | select id`
@@ -801,6 +808,7 @@ describe('NQL mutation hook lifecycle', () => {
 					.catch((error: unknown) => error);
 			return {
 				outcome,
+				calls,
 				executions: executeWithMeta.mock.calls.length,
 				errors: errors.map((ctx) => [
 					ctx.phase,
@@ -812,6 +820,7 @@ describe('NQL mutation hook lifecycle', () => {
 
 		expect(await run(createHookManager(), true)).toEqual({
 			outcome: compileFailure,
+			calls: ['before', 'compile'],
 			executions: 0,
 			errors: [['prepare', 'no sql member', compileFailure]],
 		});
@@ -823,6 +832,7 @@ describe('NQL mutation hook lifecycle', () => {
 			),
 		).toEqual({
 			outcome: hookFailure,
+			calls: ['before', 'compile'],
 			executions: 1,
 			errors: [['afterMutation', insert, hookFailure]],
 		});
@@ -839,6 +849,7 @@ describe('NQL mutation hook lifecycle', () => {
 			),
 		).toEqual({
 			outcome: readFailure,
+			calls: ['before', 'compile'],
 			executions: 1,
 			errors: [['afterMutation', insert, readFailure]],
 		});
