@@ -74,6 +74,7 @@ import {
 	collectReferencedKeyRemovalConflicts,
 	indexComparisonKey,
 	isManagedIndex,
+	type LiveForeignKeyState,
 	ReferencedKeyRemovalError,
 	type SchemaChange,
 	type SchemaDiff,
@@ -539,6 +540,15 @@ function changesAppliedByUp(
 	diff: SchemaDiff,
 	options?: MigrationSQLOptions,
 ): readonly SchemaChange[] {
+	const temporal = diff.changes.find(
+		(change) =>
+			change.kind === 'alter_foreign_key' &&
+			liveForeignKey(change)?.period === true,
+	);
+	if (temporal)
+		throw new Error(
+			`Cannot change foreign key ${escapeDiagnosticText(liveForeignKey(temporal)!.name)} on ${escapeDiagnosticText(temporal.table)}: it uses PERIOD, which dbsp cannot render`,
+		);
 	const includeDestructive = options?.includeDestructive ?? true;
 	const filteredChanges = includeDestructive
 		? diff.changes
@@ -1029,19 +1039,62 @@ function upAddPrimaryKey(change: SchemaChange, schemaName?: string): string {
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${quoteIdent(name, 'alias')} PRIMARY KEY (${pkCols});`;
 }
 
+function liveForeignKey(change: SchemaChange): LiveForeignKeyState | undefined {
+	return change.meta?.live as LiveForeignKeyState | undefined;
+}
+
+/** The quoted constraint a change addresses: the catalogue's, else the declared or derived name. */
+function foreignKeyAddress(change: SchemaChange, fk: ForeignKeyIR): string {
+	const live = liveForeignKey(change);
+	return live === undefined
+		? quoteIdent(
+				requiredName(fk.name, `foreign key for ${change.table}`, () =>
+					pgForeignKeyName(change.table, fk.columns),
+				),
+				'alias',
+			)
+		: quoteCatalogIdentifier(live.name);
+}
+
+/** The ADD that brings the live foreign key back, or undefined when dbsp cannot restore it. */
+function restoreForeignKeySQL(
+	change: SchemaChange,
+	fk: ForeignKeyIR,
+	live: LiveForeignKeyState,
+	schemaName: string | undefined,
+): string | undefined {
+	if (live.restore === undefined) return undefined;
+	const { notValid, notEnforced, initiallyDeferred } = live.restore;
+	return generateAddFKSQL(
+		change.table,
+		{ ...fk, notValid, deferred: initiallyDeferred },
+		schemaName,
+		{
+			constraintName: quoteCatalogIdentifier(live.name),
+			deferrableImmediate: live.deferrableImmediate,
+			notEnforced,
+		},
+	);
+}
+
+function irreversibleForeignKey(
+	change: SchemaChange,
+	live: LiveForeignKeyState,
+): DownChangeSQL {
+	return {
+		sql: `-- WARNING: Cannot reverse ${change.kind} "${escapeDiagnosticText(live.name)}" on "${escapeDiagnosticText(change.table)}" -- dbsp cannot restore its live definition`,
+		destructive: true,
+	};
+}
+
 function upDropForeignKey(
 	change: SchemaChange,
 	schemaName?: string,
 ): string | undefined {
 	const fk = change.meta?.fk as ForeignKeyIR;
 	if (!fk) return undefined;
-	const constraintName = quoteIdent(
-		requiredName(fk.name, `foreign key for ${change.table}`, () =>
-			pgForeignKeyName(change.table, fk.columns),
-		),
-		'alias',
-	);
-	// Legacy FK addressing can name an absent constraint (#1247, #319).
+	const constraintName = foreignKeyAddress(change, fk);
+	// Without a live name, the derived one can name an absent constraint (#319).
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName};`;
 }
 
@@ -1052,16 +1105,16 @@ function upAlterForeignKey(
 	// Drop + re-add with new onDelete
 	const fk = change.meta?.fk as ForeignKeyIR;
 	if (!fk) return undefined;
-	const constraintName = quoteIdent(
-		requiredName(fk.name, `foreign key for ${change.table}`, () =>
-			pgForeignKeyName(change.table, fk.columns),
-		),
-		'alias',
-	);
-	// The raw replacement tolerates an absent old constraint, including legacy
-	// addresses that do not match the live constraint name (#1247, #319).
+	const constraintName = foreignKeyAddress(change, fk);
+	// The raw replacement tolerates an absent old constraint: without a live
+	// name, the derived one can name none (#319).
 	const drop = `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName};`;
-	const add = generateAddFKSQL(change.table, fk, schemaName);
+	const live = liveForeignKey(change);
+	const add = generateAddFKSQL(change.table, fk, schemaName, {
+		...(live === undefined ? {} : { constraintName }),
+		// A declaration cannot state this timing, so it is kept.
+		deferrableImmediate: live?.deferrableImmediate === true,
+	});
 	return `${drop}\n${add}`;
 }
 
@@ -1130,12 +1183,7 @@ function upValidateConstraint(
 	const fk = change.meta?.fk as ForeignKeyIR | undefined;
 	const check = change.meta?.check as CheckConstraintIR | undefined;
 	const constraintName = fk
-		? quoteIdent(
-				requiredName(fk.name, `foreign key for ${change.table}`, () =>
-					pgForeignKeyName(change.table, fk.columns),
-				),
-				'alias',
-			)
+		? foreignKeyAddress(change, fk)
 		: check
 			? quoteIdent(check.name, 'alias')
 			: undefined;
@@ -1595,16 +1643,7 @@ function changeToDownSQL(
 		case 'add_foreign_key': {
 			const fk = change.meta?.fk as ForeignKeyIR | undefined;
 			if (!fk) return { sql: undefined, destructive: true };
-			const name = readForeignKeyName(fk);
-			const constraintName =
-				name?.source === 'declaration'
-					? quoteCatalogIdentifier(name.name)
-					: quoteIdent(
-							requiredName(fk.name, `foreign key for ${change.table}`, () =>
-								pgForeignKeyName(change.table, fk.columns),
-							),
-							'alias',
-						);
+			const constraintName = declaredForeignKeyAddress(change.table, fk);
 			// UP may have stopped before adding this foreign key to an existing table.
 			return {
 				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName} CASCADE;`,
@@ -1620,8 +1659,15 @@ function changeToDownSQL(
 					destructive: true,
 				};
 			}
+			const live = liveForeignKey(change);
+			const restored =
+				live === undefined
+					? generateAddFKSQL(change.table, fk, schemaName)
+					: restoreForeignKeySQL(change, fk, live, schemaName);
+			if (live !== undefined && restored === undefined)
+				return irreversibleForeignKey(change, live);
 			return {
-				sql: generateAddFKSQL(change.table, fk, schemaName),
+				sql: restored,
 				// Allowlisted: re-adds the dropped foreign-key constraint from metadata.
 				destructive: false,
 			};
@@ -1636,17 +1682,23 @@ function changeToDownSQL(
 					destructive: true,
 				};
 			}
-			const constraintName = quoteIdent(
-				requiredName(fk.name, `foreign key for ${change.table}`, () =>
-					pgForeignKeyName(change.table, fk.columns),
-				),
-				'alias',
-			);
+			const live = liveForeignKey(change);
+			const add =
+				live === undefined
+					? generateAddFKSQL(change.table, oldFk, schemaName)
+					: restoreForeignKeySQL(change, oldFk, live, schemaName);
+			if (live !== undefined && add === undefined)
+				return irreversibleForeignKey(change, live);
 			// UP may have removed the prior FK before installing the replacement.
-			const drop = `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName};`;
-			const add = generateAddFKSQL(change.table, oldFk, schemaName);
-			// Allowlisted: swaps the current FK back to the recorded prior FK.
-			return { sql: `${drop}\n${add}`, destructive: false };
+			const drop = `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${foreignKeyAddress(change, fk)};`;
+			// Allowlisted: swaps the current FK back to the recorded prior FK, unless
+			// that loses the validation UP gave it.
+			return {
+				sql: `${drop}\n${add}`,
+				destructive:
+					(live?.restore?.notValid ?? oldFk.notValid ?? false) &&
+					fk.notValid !== true,
+			};
 		}
 
 		case 'create_index': {
@@ -2188,22 +2240,37 @@ function generateCreateTableSQL(table: TableIR, schemaName?: string): string {
 	return sql;
 }
 
+/** The quoted name a foreign key is added under. */
+function declaredForeignKeyAddress(
+	tableName: string,
+	fk: ForeignKeyIR,
+): string {
+	const recorded = readForeignKeyName(fk);
+	return recorded !== undefined &&
+		(recorded.source === 'declaration' || recorded.name === fk.name)
+		? quoteCatalogIdentifier(recorded.name)
+		: quoteIdent(
+				requiredName(fk.name, `foreign key for ${tableName}`, () =>
+					pgForeignKeyName(tableName, fk.columns),
+				),
+				'alias',
+			);
+}
+
 function generateAddFKSQL(
 	tableName: string,
 	fk: ForeignKeyIR,
 	schemaName?: string,
+	live: {
+		/** The quoted catalogue name, in place of the declared or derived one. */
+		readonly constraintName?: string;
+		readonly deferrableImmediate?: boolean;
+		readonly notEnforced?: boolean;
+	} = {},
 ): string {
 	const qualTable = qualifyTable(tableName, schemaName);
-	const name = readForeignKeyName(fk);
 	const constraintName =
-		name?.source === 'declaration'
-			? quoteCatalogIdentifier(name.name)
-			: quoteIdent(
-					requiredName(fk.name, `foreign key for ${tableName}`, () =>
-						pgForeignKeyName(tableName, fk.columns),
-					),
-					'alias',
-				);
+		live.constraintName ?? declaredForeignKeyAddress(tableName, fk);
 	const fkCols = fk.columns.map((n) => quoteIdent(n, 'alias')).join(', ');
 	// Referenced table resolves to its declared schema, or the migration schema when absent.
 	const refTable = qualifyTable(
@@ -2222,12 +2289,17 @@ function generateAddFKSQL(
 	const deferred =
 		normalizeOptionalBoolean(fk.deferred, 'foreign key deferred') === true
 			? ' DEFERRABLE INITIALLY DEFERRED'
-			: '';
-	const notValid =
-		normalizeOptionalBoolean(fk.notValid, 'foreign key notValid') === true
-			? ' NOT VALID'
-			: '';
-	return `ALTER TABLE ${qualTable} ADD CONSTRAINT ${constraintName} FOREIGN KEY (${fkCols}) REFERENCES ${refTable} (${refCols})${onDelete}${onUpdate}${deferred}${notValid};`;
+			: live.deferrableImmediate === true
+				? ' DEFERRABLE'
+				: '';
+	// A constraint that is not enforced is never validated.
+	const validity =
+		live.notEnforced === true
+			? ' NOT ENFORCED'
+			: normalizeOptionalBoolean(fk.notValid, 'foreign key notValid') === true
+				? ' NOT VALID'
+				: '';
+	return `ALTER TABLE ${qualTable} ADD CONSTRAINT ${constraintName} FOREIGN KEY (${fkCols}) REFERENCES ${refTable} (${refCols})${onDelete}${onUpdate}${deferred}${validity};`;
 }
 
 // M-6: formatDefault is now a thin alias for the shared formatSqlDefault from phases/utils.

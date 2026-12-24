@@ -44,6 +44,7 @@ import {
 } from '@dbsp/core/internal';
 import type {
 	CatalogueIdentity,
+	ForeignKeyIR,
 	LedgerAddress,
 	LedgerPayload,
 	NormalizedManagedStep,
@@ -743,6 +744,22 @@ export async function runGeneratorPlan(input: {
 		);
 		if (blocking)
 			throw new Error(`generator planning refuses ${blocking.details}`);
+		// A removal needs the containment of the internal triggers (#1252), and a
+		// replacement would commit its DROP and its ADD separately.
+		const foreignKeyRemoval = executableDiff.changes.find(
+			(change) =>
+				change.kind === 'drop_foreign_key' ||
+				change.kind === 'alter_foreign_key',
+		);
+		if (foreignKeyRemoval) {
+			const { table, kind, meta } = foreignKeyRemoval;
+			const live = meta?.live as { readonly name: string } | undefined;
+			const fk = meta?.fk as ForeignKeyIR | undefined;
+			const name = live?.name ?? fk?.name ?? `(${fk?.columns.join(', ')})`;
+			throw new Error(
+				`generator planning refuses to ${kind === 'drop_foreign_key' ? 'remove' : 'replace'} foreign key ${JSON.stringify(name)} on table ${JSON.stringify(table)}: dbsp apply cannot do it; run a reviewed manual migration for it, then plan again`,
+			);
+		}
 		// A foreign-key validation acts on an existing constraint: only one the ledger manages.
 		for (const change of executableDiff.changes) {
 			if (
@@ -896,10 +913,6 @@ export async function runGeneratorPlan(input: {
 					})),
 			],
 		};
-		// A foreign-key alteration is a replacement, not a removal that happens to
-		// recreate something afterwards. Keep its two addresses/claim keys visible
-		// in the durable manifest and let dependency linearisation order retirement
-		// before the target vacancy claim.
 		const ordinaryStepSources: Array<{
 			step: NormalizedManagedStep;
 			change: SchemaDiff['changes'][number];
@@ -911,48 +924,6 @@ export async function runGeneratorPlan(input: {
 					'generator planning lost a generated statement bundle during lifecycle expansion',
 				);
 			const order = ordinaryStepSources.length;
-			if (change.kind === 'alter_foreign_key') {
-				const oldFk = change.meta?.oldFk;
-				if (!oldFk || typeof oldFk !== 'object' || Array.isArray(oldFk))
-					throw new Error(
-						'generator planning refuses alter_foreign_key: missing typed old foreign key',
-					);
-				const [retireStatement, ...createStatements] = generated.statements;
-				if (!retireStatement || createStatements.length === 0)
-					throw new Error(
-						'generator planning refuses alter_foreign_key: expected DROP then ADD bundle',
-					);
-				ordinaryStepSources.push({
-					change,
-					step: createPgGeneratedManagedStep({
-						change: {
-							...change,
-							kind: 'drop_foreign_key',
-							destructive: true,
-							meta: { fk: oldFk },
-						},
-						database,
-						schema,
-						stepKey: `generator:${order}:alter-foreign-key-retire`,
-						order,
-						dependencyOrder: [],
-						statements: [retireStatement],
-					}),
-				});
-				ordinaryStepSources.push({
-					change,
-					step: createPgGeneratedManagedStep({
-						change: { ...change, kind: 'add_foreign_key', destructive: false },
-						database,
-						schema,
-						stepKey: `generator:${order + 1}:alter-foreign-key-create`,
-						order: order + 1,
-						dependencyOrder: [],
-						statements: createStatements,
-					}),
-				});
-				continue;
-			}
 			ordinaryStepSources.push({
 				change,
 				step: createPgGeneratedManagedStep({

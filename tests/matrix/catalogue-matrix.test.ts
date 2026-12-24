@@ -598,6 +598,10 @@ matrixDescribe(matrixSuiteName, () => {
 					notValid: true,
 					notEnforced: false,
 					period: false,
+					deferrable: false,
+					initiallyDeferred: false,
+					matchFull: false,
+					deleteColumnList: false,
 				},
 			]);
 		},

@@ -19,6 +19,10 @@ same columns to the same table name and columns, keep the original object: a cop
 (`{ ...fk }`) cannot be told apart and is refused. A UNIQUE constraint with `WITHOUT OVERLAPS` is not
 recreated either; the snapshot's `warnings` name it.
 
+A foreign key of an introspected model keeps the name PostgreSQL gave it, unless
+another constraint of the generated table takes that name: it then has the name
+dbsp derives.
+
 CHECK expressions, index predicates and expressions, policy `USING` and
 `WITH CHECK`, and SQL default expression text use database column names after
 `dbCasing`; identifiers inside those SQL strings are not rewritten. If
