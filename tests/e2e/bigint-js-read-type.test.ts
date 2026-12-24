@@ -7198,7 +7198,7 @@ counted | select n | union all (written | select n)`,
 						],
 						[
 							() => db.select('ledger').columns([sum('nope').as('s')]),
-							"Declared column 'ledger.nope' is absent from the physical model.",
+							"Table 'ledger' has no column 'nope'.",
 						],
 					];
 					for (const [query, message] of refused) {
