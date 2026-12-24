@@ -303,6 +303,7 @@ export {
 } from './relation-paths.js';
 // ResultHydrator - handles result hydration and recursive include processing
 export { ResultHydrator } from './result-hydrator.js';
+// ARCH-005: Unified Schema API
 export {
 	type ColumnDef,
 	type ColumnJsReadType,
@@ -339,7 +340,6 @@ export {
 	schemaToModelIR,
 	type TableDef,
 } from './schema.js';
-// ARCH-005: Unified Schema API
 // ARCH-006: Database introspection → Schema
 export {
 	type GetSchemaFromDbOptions,
