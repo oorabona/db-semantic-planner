@@ -3936,6 +3936,15 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 		).toEqual(['allReports', 'chain']);
 	});
 
+	it('A18: the final query of an NQL binding reports the roles its conditions read', () => {
+		expect(
+			o.nql`employees | where id > 0 | bind x
+x | where id in (employees | where some(allReports, id = 3) | select id) | select id`
+				.dump()
+				.plan.decisions.map((d: Any) => [d.id, d.choice, d.context.relation]),
+		).toEqual([['binding-filter-0', 'recursive-set', 'allReports']]);
+	});
+
 	it('A18: a role alone in its path keeps the decision it had', () => {
 		expect(
 			all(below(3))
