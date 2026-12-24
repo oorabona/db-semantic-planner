@@ -35,7 +35,7 @@ export function StatusBar() {
 		const outcome =
 			rowCount === undefined
 				? 'Done'
-				: `${rowCount.toLocaleString()} row${rowCount !== 1 ? 's' : ''}${result.columns.length > 0 ? '' : ' affected'}`;
+				: `${rowCount.toLocaleString()} row${rowCount !== 1 ? 's' : ''}${result.columns.length > 0 || result.rows.length > 0 ? '' : ' affected'}`;
 		const timing =
 			result.durationMs < 1000
 				? `${result.durationMs.toFixed(1)}ms`

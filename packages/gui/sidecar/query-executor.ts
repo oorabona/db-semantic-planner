@@ -32,11 +32,24 @@ export interface FetchMoreParams {
 	maxRows?: number;
 }
 
+/** Commands whose tag gives the number of rows written. */
+const ROW_WRITING_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
+
+/** COPY, MOVE and others also give a count, but not of rows written. */
+function writtenRows(result: {
+	command?: string;
+	rowCount?: number | null;
+}): number | undefined {
+	return ROW_WRITING_COMMANDS.has(result.command ?? '')
+		? (result.rowCount ?? undefined)
+		: undefined;
+}
+
 interface QueryResponse {
 	rows: Record<string, unknown>[];
 	columns: string[];
 	durationMs: number;
-	/** Rows PostgreSQL counted. Absent when it gives no count. */
+	/** Rows written. Absent for a statement that writes none by its nature. */
 	totalRows?: number | undefined;
 	truncated?: boolean;
 	cursorId?: string;
@@ -241,7 +254,7 @@ export async function handleExecuteSQL(
 		rows,
 		columns,
 		durationMs,
-		totalRows: result.rowCount ?? undefined,
+		totalRows: writtenRows(result),
 	};
 }
 
@@ -371,7 +384,7 @@ export async function handleExecuteNQL(
 		rows,
 		columns,
 		durationMs,
-		totalRows: dbResult.rowCount ?? undefined,
+		totalRows: writtenRows(dbResult),
 		sql,
 		params: sqlParams,
 		plan: planReport,

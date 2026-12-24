@@ -23,7 +23,7 @@ export interface QueryResult {
 	readonly rows: ReadonlyArray<Record<string, unknown>>;
 	/** Execution time in milliseconds */
 	readonly durationMs: number;
-	/** Rows PostgreSQL counted: read, or written by a statement that returns none */
+	/** Rows written by an INSERT, UPDATE, DELETE or MERGE */
 	readonly totalRows?: number | undefined;
 	/** Whether the result was truncated by maxRows */
 	readonly truncated?: boolean | undefined;
@@ -39,8 +39,10 @@ export interface QueryResult {
 
 /** Rows returned, or written by a statement that returns none. */
 export function countRows(result: QueryResult): number | undefined {
-	// Only a statement that returns rows has columns, even when it found none.
-	return result.columns.length > 0 ? result.rows.length : result.totalRows;
+	// A read that found nothing has columns; `SELECT FROM t` has rows without any.
+	return result.columns.length > 0 || result.rows.length > 0
+		? result.rows.length
+		: result.totalRows;
 }
 
 export interface ResultsState {

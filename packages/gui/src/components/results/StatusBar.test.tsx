@@ -15,9 +15,12 @@ const id = (count: number) =>
 describe('StatusBar', () => {
 	it.each<[name: string, result: Partial<QueryResult>, text: string]>([
 		['a write', { totalRows: 1 }, '1 row affected · 5.0ms'],
+		['a write of two rows', { totalRows: 2 }, '2 rows affected · 5.0ms'],
+		['a read of one row', { columns: ['id'], rows: id(1) }, '1 row · 5.0ms'],
 		['a write of no row', { totalRows: 0 }, '0 rows affected · 5.0ms'],
 		['a statement without a count', {}, 'Done · 5.0ms'],
 		['an empty read', { columns: ['id'] }, '0 rows · 5.0ms'],
+		['a read without columns', { rows: [{}, {}] }, '2 rows · 5.0ms'],
 		[
 			'a write that returns its rows',
 			{ columns: ['id'], rows: id(2), totalRows: 2 },
