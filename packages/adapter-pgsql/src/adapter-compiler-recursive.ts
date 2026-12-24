@@ -40,7 +40,6 @@ import {
 	compileSelectEnvelope,
 	deduplicateRootProjection,
 	nestedSelectCompiler,
-	sourceBinding,
 } from './adapter-compiler-select.js';
 import {
 	binaryExpr,
@@ -106,7 +105,6 @@ import {
 	shiftParameters,
 	withLeadingCtes,
 } from './statement-ast.js';
-import { StatementRanges } from './statement-ranges.js';
 import { unnestRange } from './unnest-range.js';
 import { validateIdentifier } from './validate.js';
 
@@ -366,7 +364,6 @@ export function compileRecursive<T = unknown>(
 		const ctx = {
 			...deps,
 			rootTable: table,
-			statementRanges: StatementRanges.of([sourceBinding(table, deps)]),
 			...(schemaName !== undefined && { schema: schemaName }),
 			maxRecursiveDepth: intent.maxDepth,
 			compileCustomFnFilter: buildCustomFnFilter,
@@ -471,7 +468,6 @@ export function compileRecursive<T = unknown>(
 		const ctx = {
 			...deps,
 			rootTable: table,
-			statementRanges: StatementRanges.of([sourceBinding(table, deps)]),
 			...(schemaName !== undefined && { schema: schemaName }),
 			maxRecursiveDepth: intent.maxDepth,
 			compileCustomFnFilter: buildCustomFnFilter,

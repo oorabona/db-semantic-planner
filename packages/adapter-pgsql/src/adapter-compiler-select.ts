@@ -206,7 +206,7 @@ function batchValuesBinding(
 }
 
 /** Root relations enter every SELECT scope before any JOIN/WHERE reference. */
-export function sourceBinding(
+function sourceBinding(
 	rootTable: string,
 	deps: AdapterCompilerDeps,
 ): ReturnType<typeof relationBinding> {

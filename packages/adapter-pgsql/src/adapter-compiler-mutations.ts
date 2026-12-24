@@ -186,7 +186,6 @@ import {
 	shiftParameters,
 	withLeadingCtes,
 } from './statement-ast.js';
-import { StatementRanges } from './statement-ranges.js';
 import { validateIdentifier } from './validate.js';
 import {
 	isPrivateWriteSourceName,
@@ -629,7 +628,6 @@ function mutationContext(
 		...deps,
 		rootTable,
 		scope: deps.scope ?? queryScope([binding]),
-		statementRanges: StatementRanges.of([binding]),
 		...(deps.schemaName !== undefined && { schema: deps.schemaName }),
 		maxRecursiveDepth,
 		compileCustomFnFilter: buildCustomFnFilter,
