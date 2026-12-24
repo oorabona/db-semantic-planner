@@ -396,6 +396,7 @@ function isChangeSupported(
 		case 'create_enum':
 		case 'drop_enum':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 		case 'alter_enum_add_value':
 			return caps.supportsDDLEnumTypes === true;
 		case 'create_extension':
@@ -970,6 +971,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 		case 'partition_change':
 		case 'undeclared_partition':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
 			return 17;
@@ -1561,12 +1563,19 @@ function upAlterEnumAddValue(
 	const enumDef = change.meta?.enum as EnumIR;
 	const value = change.meta?.value as string;
 	const after = change.meta?.after as string | undefined;
-	if (!enumDef || !value) return undefined;
+	const before = change.meta?.before as string | undefined;
+	if (!enumDef || value === undefined) return undefined;
 	// Enum identifiers are safely quoted; enum labels are validated against control-char injection
 	const enumName = qualifyEnumType(enumDef, schemaName);
 	validateEnumLabel(value, 'enum value');
 	if (after !== undefined) validateEnumLabel(after, 'enum AFTER position');
-	const position = after ? ` AFTER ${sqlStringLiteral(after)}` : '';
+	if (before !== undefined) validateEnumLabel(before, 'enum BEFORE position');
+	const position =
+		after !== undefined
+			? ` AFTER ${sqlStringLiteral(after)}`
+			: before !== undefined
+				? ` BEFORE ${sqlStringLiteral(before)}`
+				: '';
 	return `ALTER TYPE ${enumName} ADD VALUE IF NOT EXISTS ${sqlStringLiteral(value)}${position};`;
 }
 
@@ -1661,6 +1670,7 @@ function changeToUpSQL(
 			return `DROP TABLE IF EXISTS ${qualifyTable(change.table, schemaName)};`;
 		case 'partition_change':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 			throw new DataMigrationRequiredError([change]);
 		case 'undeclared_partition':
 			return undefined;
@@ -1828,6 +1838,7 @@ function changeToDownSQL(
 
 		case 'partition_change':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 			throw new DataMigrationRequiredError([change]);
 		case 'undeclared_partition':
 			return { sql: undefined, destructive: false };
