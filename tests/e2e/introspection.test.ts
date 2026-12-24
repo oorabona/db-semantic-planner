@@ -20,7 +20,15 @@ import {
 	getSchemaFromDb,
 	isRef,
 } from '@dbsp/core';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+	afterAll,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from 'vitest';
 import {
 	closeTestDb,
 	createBlogSchema,
@@ -101,6 +109,67 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			});
 			expect([...filtered.tables.keys()]).toEqual(['visible_empty']);
 		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
+	it('describes the indexes of a schema once, not once per relation (#1952)', async () => {
+		const pool = await getTestPool();
+		const client = await pool.connect();
+		const sent: { text: string; values: unknown[] }[] = [];
+		const query = vi.spyOn(client, 'query');
+		try {
+			await client.query('BEGIN');
+			await client.query('CREATE SCHEMA index_description_cost');
+			for (let i = 0; i < 20; i++) {
+				await client.query(
+					`CREATE TABLE index_description_cost.employees_${i} (id integer PRIMARY KEY, name text, status text);
+					 CREATE INDEX employees_${i}_name ON index_description_cost.employees_${i} (name);
+					 CREATE INDEX employees_${i}_open ON index_description_cost.employees_${i} (name) WHERE status = 'open'`,
+				);
+			}
+			query.mockClear();
+			const model = await createPgAdapter(client, {
+				borrowedClient: true,
+			}).introspect({ schema: 'index_description_cost' });
+			expect(
+				model.getTable('employees_19')?.indexes?.map((index) => index.name),
+			).toEqual(['employees_19_name', 'employees_19_open']);
+			for (const [text, values] of query.mock.calls as unknown as [
+				unknown,
+				unknown,
+			][]) {
+				if (typeof text === 'string' && text.includes('ix.indexprs'))
+					sent.push({ text, values: values as unknown[] });
+			}
+			expect(sent).toHaveLength(1);
+
+			// Plan the query as a stock PostgreSQL does on a schema with many
+			// indexes: Citus filters pg_class with a volatile function, which
+			// already prevents inlining, and the nested loop is an estimate.
+			await client.query(
+				`SET LOCAL citus.override_table_visibility TO off;
+				 SET LOCAL enable_hashjoin TO off;
+				 SET LOCAL enable_mergejoin TO off;
+				 SET LOCAL enable_material TO off`,
+			);
+			const { rows } = await client.query(
+				`EXPLAIN (ANALYZE, FORMAT JSON) ${sent[0]!.text}`,
+				sent[0]!.values,
+			);
+			const loops: number[] = [];
+			const visit = (node: Record<string, unknown>) => {
+				const groupKey = node['Group Key'] as string[] | undefined;
+				if (groupKey?.some((key) => /^i(_\d+)?\.oid$/.test(key)))
+					loops.push(node['Actual Loops'] as number);
+				for (const child of (node.Plans ?? []) as Record<string, unknown>[])
+					visit(child);
+			};
+			visit(rows[0]['QUERY PLAN'][0].Plan);
+			expect(loops).toEqual([1]);
+		} finally {
+			query.mockRestore();
 			await client.query('ROLLBACK');
 			client.release();
 		}
