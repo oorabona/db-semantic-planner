@@ -886,7 +886,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		await expect(
 			db.select('posts').orderBy('undeclared').cursorPaginate(),
 		).rejects.toThrow(
-			"Declared column 'posts.undeclared' is absent from the physical model",
+			"Table 'posts' has no column 'undeclared'",
 		);
 		expect(submitted).toEqual([]);
 		await db.transaction(async (tx) => {

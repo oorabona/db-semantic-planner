@@ -1470,7 +1470,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						.where(eq('label', 'label-9'));
 					const diagnostic =
 						form === 'missing field'
-							? "Declared column 'widgets.label' is absent from the physical model."
+							? "Table 'widgets' has no column 'label'."
 							: 'scalar subquery body projects 2 columns; a scalar subquery yields one value.';
 					const query =
 						form === 'missing field'
@@ -4276,7 +4276,7 @@ describe('outer clauses on a recursive caller walk (#1319)', () => {
 		const originalQuery = pg.Client.prototype.query;
 		await withStatementCount(async (count) => {
 			const message =
-				"Local relation 'walk' does not project expression column 'nope'.";
+				"CTE 'walk' does not project column 'nope'.";
 			await expect(
 				walk().columns(['id']).distinctOn('nope').all(),
 			).rejects.toMatchObject({ message });

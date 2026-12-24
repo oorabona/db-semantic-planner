@@ -1,8 +1,10 @@
 /** Resolves columns through the relation bindings visible in a query scope. */
 import type { ModelIR, OutputDescriptor } from '@dbsp/types';
+import type { ColumnSource } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
 import {
 	type BindingNameRegistry,
+	localColumnSource,
 	type QueryScope,
 	queryScope,
 	type RelationBindingOutput,
@@ -36,6 +38,8 @@ export type ResolvedColumnReference = {
 export type ResolvedRelationTarget = {
 	readonly target: SqlIdentifier;
 	readonly cteName?: SqlIdentifier;
+	/** The CTE or batch the target names; absent for a declared table. */
+	readonly source?: ColumnSource;
 	readonly logicalTable?: string;
 	readonly outputs?: ReadonlyMap<string, RelationBindingOutput>;
 	readonly openOutputs?: true;
@@ -245,6 +249,9 @@ export function resolveRelationTarget(
 	return {
 		target,
 		...(binding.kind === 'cte-bind' && { cteName: binding.qualifier }),
+		...(binding.kind !== 'declared-table' && {
+			source: localColumnSource(binding),
+		}),
 		...(binding.logicalTable !== undefined && {
 			logicalTable: binding.logicalTable,
 		}),

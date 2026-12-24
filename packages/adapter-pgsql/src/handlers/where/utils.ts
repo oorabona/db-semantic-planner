@@ -8,6 +8,7 @@ import type { Node } from '@pgsql/types';
 import { nullConstNode } from '../../ast-helpers.js';
 import {
 	declaredRelationBindingFor,
+	localColumnSource,
 	type RelationBinding,
 	rangeTableBindingFor,
 	relationBinding,
@@ -140,7 +141,11 @@ export function resolveAddressedColumn(
 	const binding =
 		relationBindingFor(ctx.scope, queryLocal(range.alias)) ??
 		(source && source.kind !== 'declared-table'
-			? { ...source, qualifier: queryLocal(range.alias) }
+			? {
+					...source,
+					source: localColumnSource(source),
+					qualifier: queryLocal(range.alias),
+				}
 			: relationBinding({
 					kind: 'declared-table',
 					logicalTable: range.table,

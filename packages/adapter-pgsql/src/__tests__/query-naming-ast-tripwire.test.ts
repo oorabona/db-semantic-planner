@@ -508,9 +508,7 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 				} as never,
 				{ model },
 			),
-		).toThrow(
-			"Declared column 'userProfiles.missingColumn' is missing from the physical inventory.",
-		);
+		).toThrow("Table 'userProfiles' has no column 'missingColumn'.");
 		expect(() =>
 			adapter.compileInsert(
 				{ type: 'insert', table: 'missingTable', values: [{ id: 1 }] } as never,
@@ -530,9 +528,7 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 				} as never,
 				{ model },
 			),
-		).toThrow(
-			"Declared column 'userProfiles.missingColumn' is missing from the physical inventory.",
-		);
+		).toThrow("Table 'userProfiles' has no column 'missingColumn'.");
 		expect(() =>
 			adapter.compile(
 				plan(
@@ -545,9 +541,7 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 				),
 				{ model },
 			),
-		).toThrow(
-			"Declared column 'userProfiles.missingColumn' is missing from the physical inventory.",
-		);
+		).toThrow("Table 'userProfiles' has no column 'missingColumn'.");
 	});
 
 	it('resolves declared conflict constraints and rejects catalog-only constraints', () => {

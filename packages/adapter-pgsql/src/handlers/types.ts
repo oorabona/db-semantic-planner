@@ -13,12 +13,14 @@ import type {
 	ParamIntent,
 } from '@dbsp/types';
 import type { JsonAggOrderByEntry } from '@dbsp/types/internal';
+import { unknownColumnMessage } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
 import type { FkColumnDerivation } from '../assert-field.js';
 import { sqlColumnRef, sqlColumnRefStar } from '../ast-helpers.js';
 import {
 	type BindingNameRegistry,
 	declaredRelationBindingFor,
+	localColumnSource,
 	type QueryScope,
 	type RelationBinding,
 	relationBinding,
@@ -290,9 +292,7 @@ export function expressionColumnIdentifier(
 	}
 	if (output === undefined) {
 		if (binding.openOutputs) return queryLocal(column);
-		throw new Error(
-			`Local relation '${binding.qualifier}' does not project expression column '${column}'.`,
-		);
+		throw new Error(unknownColumnMessage(localColumnSource(binding), column));
 	}
 	return output.outputKey;
 }
@@ -392,6 +392,7 @@ function resolvedExpressionRelationBinding(
 		return relationBinding({
 			qualifier: identifier,
 			kind: 'join-alias',
+			...(aliasAuthority.source && { source: aliasAuthority.source }),
 			...(aliasAuthority.openOutputs && { openOutputs: true }),
 			...(aliasAuthority.openPhysicalRow && { openPhysicalRow: true }),
 			...(aliasAuthority.hasUnnamed && { hasUnnamed: true }),

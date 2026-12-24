@@ -48,6 +48,8 @@ const rootAdditions = [
 	// The EXISTS filters over a structured subquery (#1730, #1140).
 	'existsSubquery',
 	'notExistsSubquery',
+	// The run-time check of a column name (#1729).
+	'columnName',
 ];
 // The leaf type of the expression constructors' public signatures (ADR 0011, #1045).
 const rootTypeAdditions = [
@@ -58,6 +60,8 @@ const rootTypeAdditions = [
 	'SetOperationOrderBySpec',
 	// The options of explain() (#1818).
 	'ExplainReadOptions',
+	// The parameter type of a helper that takes any query (#1842).
+	'AnyQueryBuilder',
 	// Declared multi-column UNIQUE constraints (#1763).
 	'SchemaUniqueConstraintOptions',
 ];

@@ -6,7 +6,10 @@
  * ranges are local SQL vocabulary and must retain their spelling verbatim.
  */
 import type { ColumnIR, OutputDescriptor } from '@dbsp/types';
-import type { CompiledColumnMetadata } from '@dbsp/types/internal';
+import type {
+	ColumnSource,
+	CompiledColumnMetadata,
+} from '@dbsp/types/internal';
 import {
 	identifierText,
 	queryLocal,
@@ -40,6 +43,8 @@ export type RelationBinding = {
 	/** The exact identifier emitted as the relation qualifier. */
 	readonly qualifier: SqlIdentifier;
 	readonly kind: RelationBindingKind;
+	/** The CTE or batch read here, when the qualifier is another name for it. */
+	readonly source?: ColumnSource;
 	/** Present only for a declared physical relation. */
 	readonly logicalTable?: string;
 	/** Present for local relations whose output list is known. */
@@ -99,6 +104,7 @@ function localOutputIndex(
 export function relationBinding(binding: {
 	readonly qualifier: SqlIdentifier;
 	readonly kind: RelationBindingKind;
+	readonly source?: ColumnSource;
 	readonly logicalTable?: string;
 	readonly outputs?: ReadonlyMap<SqlIdentifier, RelationBindingOutput>;
 	readonly openOutputs?: true;
@@ -122,6 +128,18 @@ export function relationBinding(binding: {
 		...binding,
 		outputsByLogicalKey: localOutputIndex(binding.outputs)!,
 	};
+}
+
+/** The CTE or batch a query-local binding reads, under its own name. */
+export function localColumnSource(
+	binding: Pick<RelationBinding, 'kind' | 'qualifier' | 'source'>,
+): ColumnSource {
+	return (
+		binding.source ?? {
+			kind: binding.kind === 'batch-values' ? 'batch' : 'cte',
+			name: identifierText(binding.qualifier),
+		}
+	);
 }
 
 export function requirePendingOutputName(

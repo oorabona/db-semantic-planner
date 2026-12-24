@@ -35,6 +35,7 @@ import { andExpr, sqlRangeVar } from './ast-helpers.js';
 import {
 	assertDeclaredTableNameable,
 	declaredRelationBindingFor,
+	localColumnSource,
 	queryScope,
 	relationBinding,
 	sourceClassifier,
@@ -179,6 +180,7 @@ function batchValuesBinding(
 	return relationBinding({
 		qualifier: queryLocal(alias),
 		kind: 'batch-values',
+		source: { kind: 'batch', name: batch.alias },
 		outputs: new Map(
 			columns.map((column, index) => {
 				const declaration =
@@ -402,6 +404,7 @@ function compileJoinIntents(
 					...(source && source.kind !== 'declared-table'
 						? {
 								kind: 'join-alias' as const,
+								source: localColumnSource(source),
 								...(source.outputs && { outputs: source.outputs }),
 								...(source.pendingOutputNames !== undefined && {
 									pendingOutputNames: source.pendingOutputNames,

@@ -72,6 +72,7 @@ import {
 	type BindingNameRegistry,
 	declaredRelationBindingFor,
 	hasBindingName,
+	localColumnSource,
 	type QueryScope,
 	queryScope,
 	type RelationBinding,
@@ -1299,7 +1300,10 @@ export class PlanCompiler {
 					qualifier: queryLocal(emittedAlias),
 					...(logicalTable !== undefined
 						? { kind: 'declared-table' as const, logicalTable }
-						: { kind: 'join-alias' as const }),
+						: {
+								kind: 'join-alias' as const,
+								...(authority.source && { source: authority.source }),
+							}),
 					...(authority.outputs !== undefined && {
 						outputs: new Map(
 							[...authority.outputs].map(([key, value]) => [
@@ -4210,6 +4214,7 @@ function localAliasBinding(
 	return relationBinding({
 		qualifier: queryLocal(alias),
 		kind: 'join-alias',
+		source: localColumnSource(local),
 		...(local.outputs !== undefined && { outputs: local.outputs }),
 		...(local.openOutputs && { openOutputs: true }),
 		...(local.openPhysicalRow && { openPhysicalRow: true }),

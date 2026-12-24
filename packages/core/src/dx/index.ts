@@ -393,10 +393,12 @@ export {
 	type RelationType,
 	type TableRef,
 } from './table-ref.js';
+export { columnName } from './table-ref-factory.js';
 // Types
 export type {
 	AggregateOptions,
 	AliasedExprColumn,
+	AnyQueryBuilder,
 	ColumnSpec,
 	// Pagination (DX-028)
 	CursorPaginatedResult,

@@ -4,6 +4,19 @@ import {
 	issueValue,
 	PARAM_EXPRESSION_IDENTITY,
 } from '@dbsp/types/internal';
+import type {
+	Bare,
+	BareOf,
+	BodyOf,
+	LeafUses,
+	OuterOf,
+	Qualified,
+	QualifiedOf,
+	SameUses,
+	Uses,
+	// biome-ignore lint/correctness/noUnusedImports: the key of a declared field, which the rule does not see
+	VALUE_ONLY,
+} from './column-names.js';
 import type { AliasedExprColumn } from './types.js';
 /**
  * @module expressions
@@ -102,6 +115,7 @@ type NonPredicateOperator<TOperator extends string> =
  */
 export class ExpressionRef {
 	declare readonly [EXPRESSION_BRAND]: true;
+	declare readonly [VALUE_ONLY]?: boolean;
 	readonly intent: ExpressionIntent;
 
 	constructor(intent: ExpressionIntent) {
@@ -115,11 +129,13 @@ export class ExpressionRef {
 	 * Set an alias for this expression in SELECT.
 	 * Returns a new ExpressionRef — does not mutate.
 	 */
-	as<const TAlias extends string>(alias: TAlias): AliasedExpressionRef<TAlias> {
+	as<const TAlias extends string>(
+		alias: TAlias,
+	): AliasedExpressionRef<TAlias> & SameUses<this> {
 		return new ExpressionRef({
 			...this.intent,
 			as: alias,
-		} as ExpressionIntent) as AliasedExpressionRef<TAlias>;
+		} as ExpressionIntent) as never;
 	}
 
 	/** WHERE: expr = value */
@@ -197,11 +213,17 @@ export class ExpressionRef {
 	 *          → count(DISTINCT id) FILTER (WHERE "active" = $1)  // in .columns()
 	 * @throws Error if called on any other expression kind
 	 */
-	filter(
-		condition: WhereIntent,
-	): this extends AliasedExprColumn<infer TAlias, infer TValue>
+	filter<const W extends WhereIntent>(
+		condition: W,
+	): (this extends AliasedExprColumn<infer TAlias, infer TValue>
 		? AliasedExpressionRef<TAlias, TValue>
-		: ExpressionRef {
+		: ExpressionRef) &
+		Uses<
+			NoInfer<BareOf<this> | BareOf<W>>,
+			NoInfer<QualifiedOf<this> | QualifiedOf<W>>,
+			NoInfer<OuterOf<this> | OuterOf<W>>,
+			NoInfer<BodyOf<this> | BodyOf<W>>
+		> {
 		if (this.intent.kind !== 'customFn') {
 			throw new Error(
 				`filter() can only be used on function expressions created with fn(). Got kind: '${this.intent.kind}'`,
@@ -230,6 +252,7 @@ export const PREDICATE_REF_DISCRIMINATOR = 'dbsp.predicate.v1' as const;
  * `ExpressionRef`; the WHERE form is derived when a builder consumes it.
  */
 class ExpressionPredicateRef extends ExpressionRef {
+	declare readonly [VALUE_ONLY]?: false;
 	declare readonly [PREDICATE_BRAND]: typeof PREDICATE_REF_DISCRIMINATOR;
 	declare readonly intent: StandaloneWhereExpressionIntent;
 
@@ -327,7 +350,9 @@ export function predicateWhereIntent(predicate: PredicateRef): WhereIntent {
  * @example ref('embedding') → "embedding"
  * @example ref('t.score') → "t"."score"
  */
-export function ref(column: string): ExpressionRef {
+export function ref<const C extends string>(
+	column: C,
+): ExpressionRef & Uses<NoInfer<Bare<C>>, NoInfer<Qualified<C>>> {
 	return new ExpressionRef({
 		kind: 'ref',
 		column,
@@ -355,7 +380,10 @@ export function param(value: unknown): ExpressionRef {
  * @example cast('title', 'text') → CAST(title AS text)
  * @throws Error if typeName fails validation (injection guard)
  */
-export function cast(expr: ReferenceLeaf, typeName: string): ExpressionRef {
+export function cast<const L extends ReferenceLeaf>(
+	expr: L,
+	typeName: string,
+): ExpressionRef & LeafUses<L> {
 	if (!TYPE_NAME_PATTERN.test(typeName)) {
 		throw new Error(`Invalid type name: ${typeName}`);
 	}
@@ -376,28 +404,38 @@ export function cast(expr: ReferenceLeaf, typeName: string): ExpressionRef {
  * @throws Error if operator fails validation (injection guard)
  */
 /** Logical AND / OR — both operands must be predicates. */
-export function op(
+export function op<L extends PredicateRef, R extends PredicateRef>(
 	operator: 'AND' | 'OR',
-	left: PredicateRef,
-	right: PredicateRef,
-): WhereOnlyPredicate;
+	left: L,
+	right: R,
+): WhereOnlyPredicate & SameUses<L | R>;
 
 /** Logical NOT — its sole operand must be a predicate. */
-export function op(operator: 'NOT', operand: PredicateRef): WhereOnlyPredicate;
+export function op<L extends PredicateRef>(
+	operator: 'NOT',
+	operand: L,
+): WhereOnlyPredicate & SameUses<L>;
 
 /** Predicate binary operators accept expression operands. */
-export function op(
+export function op<
+	const L extends ReferenceLeaf,
+	const R extends ReferenceLeaf,
+>(
 	operator: BinaryPredicateOperator,
-	left: ReferenceLeaf,
-	right: ReferenceLeaf,
-): ExpressionPredicateRef;
+	left: L,
+	right: R,
+): ExpressionPredicateRef & LeafUses<L | R>;
 
 /** Any non-predicate operator remains an ordinary expression. */
-export function op<TOperator extends string>(
+export function op<
+	TOperator extends string,
+	const L extends ReferenceLeaf,
+	const R extends ReferenceLeaf,
+>(
 	operator: NonPredicateOperator<TOperator>,
-	left: ReferenceLeaf,
-	right: ReferenceLeaf,
-): ExpressionRef;
+	left: L,
+	right: R,
+): ExpressionRef & LeafUses<L | R>;
 
 export function op(
 	operator: string,
@@ -457,7 +495,9 @@ export function op(
  * Use this only for a user-defined operator whose boolean result cannot be
  * represented by the closed PredicateOperator union.
  */
-export function unsafeAsPredicate(expr: ExpressionRef): PredicateExpressionRef {
+export function unsafeAsPredicate<L extends ExpressionRef>(
+	expr: L,
+): PredicateExpressionRef & SameUses<L> {
 	if (expr instanceof ExpressionPredicateRef) return expr;
 	if (!isStandaloneWhereExpressionIntent(expr.intent)) {
 		throw new InvalidOperationError(
@@ -534,10 +574,10 @@ function isPredicateOperator(operator: string): operator is PredicateOperator {
  * @example fn('string_agg', distinct('x'), literal(',')) → string_agg(DISTINCT x, ',')
  * @throws Error if name fails validation (injection guard)
  */
-export function fn(
+export function fn<const A extends readonly (ExprInput | DistinctField)[]>(
 	name: string,
-	...args: (ExprInput | DistinctField)[]
-): ExpressionRef {
+	...args: A
+): ExpressionRef & LeafUses<A[number]> {
 	return new ExpressionRef(customFnIntent('fn', name, args));
 }
 
@@ -627,10 +667,10 @@ function customFnIntent(
  * @example boolFn('jsonb_exists', ref('data'), literal('phone'))
  * @throws Error if name fails validation (injection guard)
  */
-export function boolFn(
+export function boolFn<const A extends readonly (ExprInput | DistinctField)[]>(
 	name: string,
-	...args: (ExprInput | DistinctField)[]
-): PredicateExpressionRef {
+	...args: A
+): PredicateExpressionRef & LeafUses<A[number]> {
 	return new ExpressionPredicateRef(customFnIntent('boolFn', name, args));
 }
 
@@ -662,7 +702,10 @@ export function literal(
  * @example unary('-', ref('score')) → -"score"
  * @throws Error if operator fails validation (injection guard)
  */
-export function unary(operator: string, expr: ReferenceLeaf): ExpressionRef {
+export function unary<const L extends ReferenceLeaf>(
+	operator: string,
+	expr: L,
+): ExpressionRef & LeafUses<L> {
 	if (!operator || !OPERATOR_PATTERN.test(operator)) {
 		throw new Error(`Invalid operator: ${operator}`);
 	}
@@ -682,6 +725,10 @@ export function unary(operator: string, expr: ReferenceLeaf): ExpressionRef {
  * @example namedArg('query_string', param('hello'))
  *          → query_string => $1
  */
+export function namedArg<const L extends ReferenceLeaf>(
+	name: string,
+	value: L,
+): ExpressionRef & LeafUses<L>;
 export function namedArg(name: string, value: ReferenceLeaf): ExpressionRef {
 	if (!name || !FUNCTION_NAME_PATTERN.test(name)) {
 		throw new Error(`namedArg: invalid argument name: ${name}`);
@@ -704,7 +751,9 @@ export function star(): ExpressionRef {
  * @example array(literal(1), literal(2), literal(3)) → ARRAY[1, 2, 3]
  * @example array(ref('name'), ref('kind')) → ARRAY["name", "kind"]
  */
-export function array(...items: ReferenceLeaf[]): ExpressionRef {
+export function array<const L extends readonly ReferenceLeaf[]>(
+	...items: L
+): ExpressionRef & LeafUses<L[number]> {
 	return new ExpressionRef({
 		kind: 'array',
 		elements: items.map((item) => coerceReference(item, 'array')),
@@ -753,10 +802,10 @@ function isAggOrderByArg(input: unknown): input is AggOrderByArg {
  * @example fn('array_agg', ref('name'), aggOrderBy('path')) → array_agg("name" ORDER BY "path" ASC)
  * @example fn('array_agg', ref('name'), aggOrderBy('path', 'desc')) → array_agg("name" ORDER BY "path" DESC)
  */
-export function aggOrderBy(
-	field: string,
+export function aggOrderBy<const F extends string>(
+	field: F,
 	direction: 'asc' | 'desc' = 'asc',
-): AggOrderByArg {
+): AggOrderByArg & Uses<NoInfer<Bare<F>>, NoInfer<Qualified<F>>> {
 	return { __aggOrderBy: true, field, direction };
 }
 
@@ -768,10 +817,10 @@ export function aggOrderBy(
  * @example arrayAgg('name', aggOrderBy('path', 'desc')) → array_agg("name" ORDER BY "path" DESC)
  * @example arrayAgg(distinct('name')) → array_agg(DISTINCT name)
  */
-export function arrayAgg(
-	col: ReferenceLeaf | DistinctField,
-	...rest: AggOrderByArg[]
-): ExpressionRef {
+export function arrayAgg<
+	const E extends ReferenceLeaf | DistinctField,
+	const R extends readonly AggOrderByArg[],
+>(col: E, ...rest: R): ExpressionRef & LeafUses<E | R[number]> {
 	return new ExpressionRef(
 		customFnIntent('arrayAgg', 'array_agg', [col, ...rest]),
 	);
@@ -784,12 +833,15 @@ export function arrayAgg(
  * @example stringAgg(ref('name'), literal(','), aggOrderBy('name')) → string_agg("name", ',' ORDER BY "name" ASC)
  * @example stringAgg(distinct('name'), literal(',')) → string_agg(DISTINCT name, ',')
  */
-export function stringAgg(
-	col: ExpressionRef | string | DistinctField,
+export function stringAgg<
+	const E extends ExpressionRef | string | DistinctField,
+	const R extends readonly AggOrderByArg[],
+>(
+	col: E,
 	separator: ExpressionRef,
-	...rest: AggOrderByArg[]
-): ExpressionRef {
+	...rest: R
+): ExpressionRef & LeafUses<E | R[number]> {
 	const colExpr: ExpressionRef | DistinctField =
 		typeof col === 'string' ? ref(col) : col;
-	return fn('string_agg', colExpr, separator, ...rest);
+	return fn('string_agg', colExpr, separator, ...rest) as ExpressionRef;
 }

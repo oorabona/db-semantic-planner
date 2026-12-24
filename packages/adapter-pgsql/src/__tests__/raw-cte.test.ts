@@ -130,7 +130,8 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 				.columns(['callerId', literal(0).as('depth')]),
 			step: db
 				.select('calls')
-				.join('symbols', {
+				// The CTE hides the declared table of this name, whose columns differ.
+				.join('symbols' as string, {
 					on: eq('calls.calleeId', exprRef('symbols.caller_id')),
 					as: 'symbols',
 				})
@@ -569,8 +570,7 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 				`refuses %s via ${terminal}`,
 				async (key) => {
 					const query = keyBy(walk().columns(['id']), key);
-					const message =
-						"Local relation 'walk' does not project expression column 'nope'.";
+					const message = "CTE 'walk' does not project column 'nope'.";
 					await expect(finish(query)).rejects.toMatchObject({ message });
 				},
 			);
@@ -581,16 +581,14 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 				keyBy(symbols(orm.withSchema('t1')).columns(['callerId']), 'id').dump(),
 			).toThrow(
 				expect.objectContaining({
-					message:
-						"Local relation 'symbols' does not project expression column 'id'.",
+					message: "CTE 'symbols' does not project column 'id'.",
 				}),
 			);
 		});
 		it('refuses the CTE name without a matching column', () => {
 			expect(() => keyBy(walk().columns(['id']), 'walk').dump()).toThrow(
 				expect.objectContaining({
-					message:
-						"Local relation 'walk' does not project expression column 'walk'.",
+					message: "CTE 'walk' does not project column 'walk'.",
 				}),
 			);
 		});
@@ -604,8 +602,7 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 			);
 			expect(() => keyBy(parity, 'parity').dump()).toThrow(
 				expect.objectContaining({
-					message:
-						"Local relation 'walk' does not project expression column 'parity'.",
+					message: "CTE 'walk' does not project column 'parity'.",
 				}),
 			);
 		});

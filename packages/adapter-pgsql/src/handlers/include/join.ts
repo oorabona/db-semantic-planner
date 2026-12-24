@@ -165,6 +165,7 @@ export const joinIncludeHandler: IncludeHandler = {
 				: {
 						qualifier: queryLocal(targetAlias),
 						kind: 'join-alias',
+						...(target.source && { source: target.source }),
 						...(target.outputs !== undefined && {
 							outputs: new Map(
 								[...target.outputs].map(([key, output]) => [

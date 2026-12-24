@@ -281,7 +281,7 @@ it('CASE outside HAVING refuses an aggregate alias', () => {
 				caseWhen(eq('n', 1), literal(true)).else(literal(false)).as('flag'),
 			)
 			.dump(),
-	).toThrow("Declared column 'symbols.n' is absent from the physical model.");
+	).toThrow("Table 'symbols' has no column 'n'.");
 });
 for (const position of ['HAVING', 'CASE WHEN'] as const) {
 	it(`${position} recursive condition refusal names its position`, () => {
@@ -1463,7 +1463,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 		// AC9: an operand qualifier naming no visible range is refused in HAVING,
 		// CASE WHEN and FILTER; a visible join alias keeps its SQL.
 		const posts = () => editedOrm.select('posts');
-		for (const name of ['nope.name', 'users.name']) {
+		for (const name of ['nope.name', 'users.name'] as const) {
 			const qualifier = name.split('.')[0];
 			const operand = () => eq('title', exprRef(name));
 			expect(() => posts().groupBy(['id']).having(operand()).dump()).toThrow(

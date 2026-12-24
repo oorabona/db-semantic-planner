@@ -5,6 +5,15 @@ import type {
 } from '@dbsp/types';
 import { issueValue } from '@dbsp/types/internal';
 import { coerceReference, type ReferenceLeaf } from './coerce.js';
+import type {
+	BareOf,
+	BodyOf,
+	LeafBare,
+	LeafQualified,
+	OuterOf,
+	QualifiedOf,
+	Uses,
+} from './column-names.js';
 import { type AliasedExpressionRef, ExpressionRef } from './expressions.js';
 import { BRAND } from './symbols.js';
 
@@ -22,7 +31,14 @@ function toResultIntent(value: CaseValue, helper: string): ExpressionIntent {
 	return coerceReference(value, helper);
 }
 
-export class CaseBuilder {
+type With<A, W, L> = Uses<
+	BareOf<A> | BareOf<W> | LeafBare<L>,
+	QualifiedOf<A> | QualifiedOf<W> | LeafQualified<L>,
+	OuterOf<A> | OuterOf<W> | OuterOf<L>,
+	BodyOf<A> | BodyOf<W> | BodyOf<L>
+>;
+
+export class CaseBuilder<U = Uses<never>> {
 	private readonly branches: ReadonlyArray<{
 		readonly condition: WhereIntent;
 		readonly result: ExpressionIntent;
@@ -38,39 +54,46 @@ export class CaseBuilder {
 		issueValue(this, BRAND, 'CaseBuilder');
 	}
 
-	when(condition: WhereIntent, thenValue: CaseValue): CaseBuilder {
+	when<const W extends WhereIntent, const L extends CaseValue>(
+		condition: W,
+		thenValue: L,
+	): CaseBuilder<With<U, W, L>> {
 		return new CaseBuilder([
 			...this.branches,
 			{ condition, result: toResultIntent(thenValue, 'caseWhen().when') },
 		]);
 	}
 
-	else(elseValue: CaseValue): ExpressionRef {
+	else<const L extends CaseValue>(
+		elseValue: L,
+	): ExpressionRef & With<U, never, L> {
 		const intent: CaseExpressionIntent = {
 			kind: 'case',
 			when: this.branches,
 			else: toResultIntent(elseValue, 'caseWhen().else'),
 		};
-		return new ExpressionRef(intent as ExpressionIntent);
+		return new ExpressionRef(intent as ExpressionIntent) as any;
 	}
 
-	as<const TAlias extends string>(alias: TAlias): AliasedExpressionRef<TAlias> {
-		return this.toExpr().as(alias);
+	as<const TAlias extends string>(
+		alias: TAlias,
+	): AliasedExpressionRef<TAlias> & U {
+		return this.toExpr().as(alias) as any;
 	}
 
-	toExpr(): ExpressionRef {
+	toExpr(): ExpressionRef & U {
 		const intent: CaseExpressionIntent = {
 			kind: 'case',
 			when: this.branches,
 		};
-		return new ExpressionRef(intent as ExpressionIntent);
+		return new ExpressionRef(intent as ExpressionIntent) as any;
 	}
 }
 
-export function caseWhen(
-	condition: WhereIntent,
-	thenValue: CaseValue,
-): CaseBuilder {
+export function caseWhen<
+	const W extends WhereIntent,
+	const L extends CaseValue,
+>(condition: W, thenValue: L): CaseBuilder<With<never, W, L>> {
 	return new CaseBuilder([
 		{ condition, result: toResultIntent(thenValue, 'caseWhen') },
 	]);

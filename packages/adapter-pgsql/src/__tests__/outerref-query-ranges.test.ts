@@ -17,6 +17,7 @@ import {
 	op,
 	outerRef,
 	param,
+	type QueryBuilder,
 	ref,
 	rowNumber,
 	SubqueryExpression,
@@ -248,18 +249,16 @@ it('snake_case collisions reserve logical and emitted root qualifiers', () => {
 			dbCasing: 'snake_case',
 		}),
 	});
-	for (const alias of ['userProfiles', 'user_profiles']) {
+	for (const alias of ['userProfiles', 'user_profiles'] as const) {
 		for (const relationMode of [false, true]) {
 			expect(() =>
-				local
-					.select('userProfiles')
-					.join(
-						relationMode ? 'file' : 'files',
-						relationMode
-							? { as: alias }
-							: { as: alias, on: eq(`${alias}.id`, 1) },
-					)
-					.dump(),
+				(relationMode
+					? local.select('userProfiles').join('file', { as: alias })
+					: local.select('userProfiles').join('files', {
+							as: alias,
+							on: eq(`${alias}.id`, 1),
+						})
+				).dump(),
 			).toThrow(`Query scope already binds qualifier '${alias}'.`);
 		}
 	}
@@ -294,18 +293,16 @@ it('physical-name mappings reserve logical and emitted root qualifiers', () => {
 			declaredNames: createDeclaredNameResolver(physicalModel),
 		});
 	const local = createOrm({ schema: db, adapter });
-	for (const alias of ['userProfiles', 'account_profiles']) {
+	for (const alias of ['userProfiles', 'account_profiles'] as const) {
 		for (const relationMode of [false, true]) {
 			expect(() =>
-				local
-					.select('userProfiles')
-					.join(
-						relationMode ? 'file' : 'files',
-						relationMode
-							? { as: alias }
-							: { as: alias, on: eq(`${alias}.id`, 1) },
-					)
-					.dump(),
+				(relationMode
+					? local.select('userProfiles').join('file', { as: alias })
+					: local.select('userProfiles').join('files', {
+							as: alias,
+							on: eq(`${alias}.id`, 1),
+						})
+				).dump(),
 			).toThrow(`Query scope already binds qualifier '${alias}'.`);
 		}
 	}
@@ -958,7 +955,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 							}),
 						),
 					),
-			"Local relation 'author' does not project expression column 'score'.",
+			"CTE 'users' does not project column 'score'.",
 		],
 		[
 			'the result of a nested CASE',
@@ -979,7 +976,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 									.as('n'),
 							]),
 					),
-			"Local relation 'f' does not project expression column 'score'.",
+			"CTE 'few' does not project column 'score'.",
 		],
 	] as const)(
 		'refuses a column its CTE does not return in %s (#770)',
@@ -1008,7 +1005,8 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 		adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
 	});
 	const users = () => ranges.select('users');
-	type Users = ReturnType<typeof users>;
+	// A query that says nothing of its columns: most names here are wrong on purpose.
+	type Users = QueryBuilder<unknown>;
 	type Answer = { readonly reads: string } | { readonly refused: string };
 
 	const walkAs = (alias: string) => (q: Users) =>
@@ -1107,7 +1105,7 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			name: 'scoreValue',
 			join: walkAs('w'),
 			from: () => W,
-			answer: { refused: 'users.scoreValue' },
+			answer: { refused: "Table 'users' has no column 'scoreValue'." },
 		},
 	};
 

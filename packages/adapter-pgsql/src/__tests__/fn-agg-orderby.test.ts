@@ -283,7 +283,7 @@ describe('aggOrderBy() — qualified names through the ORM', () => {
 
 	it('a column absent from the qualified table is refused', () => {
 		expect(() => joined(aggOrderBy('file.nope'))).toThrow(
-			"Declared column 'files.nope' is absent from the physical model.",
+			"Table 'files' has no column 'nope'.",
 		);
 	});
 });

@@ -45,7 +45,11 @@ export type {
 	PaginateOptions,
 	StreamOptions,
 } from './pagination-types.js';
-export type { DumpMetaInput, QueryBuilder } from './query-builder-types.js';
+export type {
+	AnyQueryBuilder,
+	DumpMetaInput,
+	QueryBuilder,
+} from './query-builder-types.js';
 
 // ============================================================================
 // Expression & Column Types
@@ -89,14 +93,45 @@ export type ProjectionEntry<TResult> =
 	| ColumnRef<string, string, unknown>
 	| RefDefinition;
 
+/** `all`: not called; `none`: `columns([])`; `some`: columns or expressions. */
+export type Projection = 'all' | 'none' | 'some';
+
 /**
  * What a query reads: the name of its table and the full row of that table.
  * A projection replaces the row of the result, never the source.
  */
-export type RowSource<TTable extends string = string, TRow = unknown> = {
+export interface RowSource<
+	TTable extends string = string,
+	TRow = unknown,
+	TNames extends string = string,
+	TRanges = any,
+	TDb = unknown,
+	TProjection extends Projection = any,
+	TOuter = unknown,
+	TOutputs extends string = string,
+	TAliases extends string = any,
+	TGrouped = any,
+	TAggregates = any,
+> {
 	readonly table: TTable;
 	readonly row: TRow;
-};
+	/** The unqualified names of the table read. */
+	readonly names: TNames;
+	/** The qualified names of the ranges this type knows. */
+	readonly ranges: TRanges;
+	readonly db: TDb;
+	/** Which columns `columns()` chose. */
+	readonly projection: TProjection;
+	readonly outer: TOuter;
+	/** The names the projection gives to its outputs. */
+	readonly outputs: TOutputs;
+	/** The table and aliases, each readable as a whole row. */
+	readonly aliases: TAliases;
+	/** The columns given to `groupBy()`, names or references. */
+	readonly grouped: TGrouped;
+	/** The keys the aggregates add to the row. */
+	readonly aggregates: TAggregates;
+}
 
 /** `T` when it is one known name; `never` for `string`, a pattern or a union. */
 type OneName<T> = [T] extends [string]

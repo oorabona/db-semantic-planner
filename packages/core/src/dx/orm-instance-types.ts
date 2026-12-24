@@ -1,3 +1,4 @@
+import type { BareNames, RootRanges } from './column-names.js';
 import type { RowSource } from './types.js';
 /**
  * @fileoverview ORM instance and configuration type definitions.
@@ -417,7 +418,23 @@ export interface OrmInstance<
 	 */
 	select<K extends keyof DB & string, TResult = DB[K]>(
 		from: K,
-	): QueryBuilder<TResult, InputFor<DB, Inputs, K>, RowSource<K, TResult>>;
+	): QueryBuilder<
+		TResult,
+		InputFor<DB, Inputs, K>,
+		RowSource<
+			K,
+			TResult,
+			BareNames<DB[K]>,
+			RootRanges<K, DB[K]>,
+			DB,
+			'all',
+			never,
+			never,
+			K,
+			never,
+			never
+		>
+	>;
 
 	/** Start a type-safe INSERT operation from a schema table name. */
 	insert<K extends keyof DB & string>(
@@ -427,15 +444,23 @@ export interface OrmInstance<
 	/** Start a type-safe UPDATE operation from a schema table name. */
 	update<K extends keyof DB & string>(
 		table: K,
-	): UpdateBuilder<DB[K], void, InputFor<DB, Inputs, K>>;
+	): UpdateBuilder<DB[K], void, InputFor<DB, Inputs, K>, K, DB>;
 
 	/** Start a type-safe DELETE operation from a schema table name. */
-	delete<K extends keyof DB & string>(table: K): DeleteBuilder<DB[K]>;
+	delete<K extends keyof DB & string>(
+		table: K,
+	): DeleteBuilder<DB[K], void, K, DB>;
 
 	/** Start a type-safe UPSERT operation from a schema table name. */
 	upsert<K extends keyof DB & string>(
 		table: K,
-	): UpsertBuilder<DB[K], void, never, InputFor<DB, Inputs, K>>;
+	): UpsertBuilder<
+		DB[K],
+		void,
+		never,
+		InputFor<DB, Inputs, K>,
+		BareNames<DB[K]>
+	>;
 
 	/**
 	 * Start building a SELECT query from a typed TableRef.
@@ -463,7 +488,19 @@ export interface OrmInstance<
 	): QueryBuilder<
 		InferTableRow<TTable>,
 		InputRowForRef<TTable, Inputs>,
-		RowSource<TableNameOf<TTable>, InferTableRow<TTable>>
+		RowSource<
+			TableNameOf<TTable>,
+			InferTableRow<TTable>,
+			BareNames<InferTableRow<TTable>>,
+			RootRanges<TableNameOf<TTable>, InferTableRow<TTable>>,
+			DB,
+			'all',
+			never,
+			never,
+			TableNameOf<TTable>,
+			never,
+			never
+		>
 	>;
 
 	/**
@@ -698,7 +735,7 @@ export interface OrmInstance<
 	 */
 	updateAll<K extends keyof DB & string>(
 		table: K,
-	): UpdateBuilder<DB[K], void, InputFor<DB, Inputs, K>>;
+	): UpdateBuilder<DB[K], void, InputFor<DB, Inputs, K>, K, DB>;
 
 	/**
 	 * Start building a DELETE operation that affects all rows.
@@ -712,7 +749,9 @@ export interface OrmInstance<
 	 * await orm.deleteAll('tempData').execute();
 	 * ```
 	 */
-	deleteAll<K extends keyof DB & string>(table: K): DeleteBuilder<DB[K]>;
+	deleteAll<K extends keyof DB & string>(
+		table: K,
+	): DeleteBuilder<DB[K], void, K, DB>;
 
 	// =========================================================================
 	// Transaction Methods (DX-025)
@@ -952,5 +991,21 @@ export interface OrmInstanceInternal<DB = Record<string, unknown>>
 	 */
 	select<K extends keyof DB & string, TResult = DB[K]>(
 		from: K,
-	): QueryBuilder<TResult, DB[K], RowSource<K, TResult>>;
+	): QueryBuilder<
+		TResult,
+		DB[K],
+		RowSource<
+			K,
+			TResult,
+			BareNames<DB[K]>,
+			RootRanges<K, DB[K]>,
+			DB,
+			'all',
+			never,
+			never,
+			K,
+			never,
+			never
+		>
+	>;
 }

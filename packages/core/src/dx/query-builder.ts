@@ -344,7 +344,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			| ColumnRef<string, string, unknown>
 			| DistinctField,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 
 		let field: string | undefined;
@@ -399,7 +399,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	sum(
 		field: string | ColumnRef<string, string, unknown> | DistinctField,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		const isDistinct = isDistinctField(field);
 		const fieldName = isDistinct
@@ -418,7 +418,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	avg(
 		field: string | ColumnRef<string, string, unknown> | DistinctField,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		const isDistinct = isDistinctField(field);
 		const fieldName = isDistinct
@@ -437,7 +437,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	min(
 		field: string | ColumnRef<string, string, unknown>,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		const agg: AggregateIntent = {
 			function: 'min',
@@ -451,7 +451,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	max(
 		field: string | ColumnRef<string, string, unknown>,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		const agg: AggregateIntent = {
 			function: 'max',
@@ -663,7 +663,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			| WhereFilter<
 					[TResult] extends [never] ? Record<string, unknown> : TResult
 			  >,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		builder.whereIntents.push(readCondition(condition));
 		return builder;
@@ -673,10 +673,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		relationOrTableOrBatch: string | BatchValuesRef,
 		opts?: {
 			type?: 'inner' | 'left';
-			on?: WhereIntent;
+			on?: any;
 			as?: string | readonly string[];
 		},
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		if (isQueryBuilderSource(relationOrTableOrBatch))
 			throw new InvalidOperationError(
 				'join',
