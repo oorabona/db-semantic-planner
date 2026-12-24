@@ -1298,10 +1298,10 @@ it('aggregates the join that the alias names, and refuses the name of a table jo
 				dbCasing: 'snake_case',
 			}),
 		});
-		const sum = (field: string) =>
+		const sum = (field: 'caller.weight' | 'callee.weight' | 'symbols.weight') =>
 			orm.select('calls').join('caller').join('callee').sum(field, 's').all();
 		const totals = [];
-		for (const field of ['caller.weight', 'callee.weight'])
+		for (const field of ['caller.weight', 'callee.weight'] as const)
 			totals.push(await sum(field));
 		expect(totals).toEqual([[{ s: 20n }], [{ s: 3200n }]]);
 		await expect((async () => sum('symbols.weight'))()).rejects.toThrow(
@@ -1624,7 +1624,7 @@ it('reads the range that a name finds, by its table, its CTE or its relation pat
 			join: 'left',
 			select: { type: 'fields', fields: ['id'] },
 		} as const;
-		const ids = async (path: string) =>
+		const ids = async (path: `${string}.${string}`) =>
 			(
 				(await orm
 					.select('employees')
@@ -2006,7 +2006,7 @@ it('reads the rows of the batch or the CTE a FROM names, beside a table of that 
 						.all(),
 					alias,
 				).resolves.toEqual([{ id: 5 }]);
-		const branches = (column: string) =>
+		const branches = <const C extends `${string}.${string}`>(column: C) =>
 			[
 				caseWhen(eq('staff.id', 5), param([1, null]))
 					.else(exprRef(column))

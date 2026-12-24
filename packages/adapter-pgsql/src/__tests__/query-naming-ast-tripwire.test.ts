@@ -840,6 +840,9 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 						.dump(),
 				),
 			).toBe("CTE 'paid' does not project column 'a\\nb'.");
+			expect(message(() => orders().sum('a\nb.total').dump())).toBe(
+				"Qualifier 'a\\nb' is not visible in this query. The query reads 'orders'.",
+			);
 		});
 	});
 

@@ -7225,6 +7225,12 @@ counted | select n | union all (written | select n)`,
 
 		it('refuses at the call, before any query', async () => {
 			const db = await orm();
+			const named: Record<string, (field: string) => unknown> = {
+				sum,
+				avg,
+				min,
+				max,
+			};
 			const refused: readonly [() => unknown, string][] = [
 				[
 					() => countRows(''),
@@ -7253,11 +7259,11 @@ counted | select n | union all (written | select n)`,
 				...(['sum', 'avg', 'min', 'max'] as const).flatMap(
 					(name): [() => unknown, string][] => [
 						[
-							() => ({ sum, avg, min, max })[name](''),
+							() => named[name]?.(''),
 							`Invalid ${name}: field is empty; name the column to aggregate`,
 						],
 						[
-							() => ({ sum, avg, min, max })[name]('*'),
+							() => named[name]?.('*'),
 							`Invalid ${name}: ${name}('*') names no column; name the column to aggregate`,
 						],
 					],

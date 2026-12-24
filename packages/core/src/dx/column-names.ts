@@ -98,19 +98,25 @@ export type RangeMap<A extends string, TRow> = string extends A
 					| `${A}.*`
 					| `${A}.${string}.${string}`;
 			};
-/** The ranges of a query before any join; `?` is the table read, for an `outerRef()` without qualifier. */
+/**
+ * The ranges of a query before any join; `?` is the table read, for an
+ * `outerRef()` without qualifier. Its names stay plain: a prefixed copy of the
+ * columns of every table costs memory.
+ */
 export type RootRanges<A extends string, TRow> = string extends A
 	? unknown
 	: Open<TRow> extends true
 		? unknown
-		: RangeMap<A, TRow> & RangeMap<'?', TRow>;
+		: RangeMap<A, TRow> & {
+				readonly [K in `?.${string}`]: (keyof TRow & string) | '*';
+			};
 export type OuterName<N extends string> = unknown extends N
 	? never
 	: string extends N
 		? { readonly '?.?': string }
 		: N extends `${string}.${string}`
 			? { readonly [K in N]: K }
-			: { readonly [K in N as `?.${K}`]: `?.${K}` };
+			: { readonly [K in N as `?.${K}`]: K };
 /** The names of every declared table, as `RangeMap` gives those of one: built once per schema. */
 export type AllNames<TDb> = unknown extends TDb
 	? any
@@ -150,7 +156,11 @@ type OfTable<T extends string, Q> = Q extends unknown
 	? {
 			readonly [K in keyof Q as K extends `?.${infer N}`
 				? `${T}.${N}`
-				: K]: Q[K] extends `?.${infer N}` ? `${T}.${N}` : Q[K];
+				: K]: K extends `?.${infer N}`
+				? string extends Q[K]
+					? string
+					: `${T}.${N}`
+				: Q[K];
 		}
 	: never;
 

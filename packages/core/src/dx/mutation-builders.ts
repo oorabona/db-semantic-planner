@@ -1,4 +1,4 @@
-import type { AllNames, BareNames, RangeMap } from './column-names.js';
+import type { AllNames, BareNames, RangeMap, Reads } from './column-names.js';
 import type { CheckedCondition } from './query-builder-types.js';
 /**
  * @module mutation-builders
@@ -2516,7 +2516,7 @@ export class UpsertBuilder<
 	 */
 	doUpdate<TInput extends Updateable<TInputRow>>(
 		set?: ExactMutationPayload<TInput, Updateable<TInputRow>>,
-		where?: CheckedCondition<TNames, unknown, AllNames<TDb>>,
+		where?: MutationWhereCondition & Reads<TNames, unknown, AllNames<TDb>>,
 	): UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb> {
 		if (set !== undefined) {
 			assertMutationObjectPayload('upsert', set);

@@ -6,7 +6,7 @@ title: Column names
 
 With a [typed schema](./schema.md), a query accepts the column names the schema declares. A wrong name is a compile error at the place where it is written.
 
-The compiler catches most wrong names, not all of them. Every name is checked again when the SQL is built, so a name the compiler lets through still throws before a query is sent.
+The compiler catches most wrong names, not all of them. The check when the SQL is built stays: a name the compiler lets through is refused there when the source has a known list of columns. PostgreSQL refuses the others.
 
 ```typescript
 // doctest: typecheck
@@ -50,20 +50,29 @@ The types check that a name is declared. They say nothing about what PostgreSQL 
 |---|---|---|
 | a column of the table read, `eq('total', 1)` | checked | checked |
 | a column of a joined table, `eq('c.name', 'Ada')` | checked | checked |
-| the alias of an aggregate or of an expression, in `having` or `orderBy` | checked, once the call that gives it is written | checked |
-| a column of a CTE that lists its columns | checked | checked |
-| a column of a CTE built from another CTE, or from `fromUnnest()` | any name compiles | checked when the columns are known, otherwise PostgreSQL refuses it |
+| the alias of an aggregate, in `having` or `orderBy` | checked, once the call that gives it is written | checked |
+| the alias of an expression of `columns()`, in `orderBy` | checked, once the call that gives it is written | checked |
+| the alias of an expression of `columns()`, in `having` | the alias compiles | refused: PostgreSQL does not read it there |
+| a column of a CTE whose body is a query on a table or on another CTE | checked | checked when the body lists its columns, otherwise PostgreSQL refuses it |
+| a column of a CTE whose body has `'*'` beside other entries | any name compiles | PostgreSQL refuses it |
+| a column of a CTE with an alias in a `string` variable, or from `fromUnnest()` | any name compiles | checked when the columns are known, otherwise PostgreSQL refuses it |
+| the name of a table or of a CTE in `select()` | checked | checked |
+| the name of a table or of a CTE in `join()` | any name compiles | checked |
 | a name in a variable typed `string`, on a table | refused: use [`columnName()`](#a-name-known-only-at-run-time) | `columnName()` checks it |
 | a dotted name in `groupBy`, `groupBy(['c.name'])` | any dotted name compiles | checked |
 | a dotted name in the object and list forms of `orderBy`, `orderBy({ 'c.name': 'asc' })` | any dotted name compiles | checked |
 | a qualifier the query does not declare, `eq('x.name', 1)` | any name compiles | checked |
 | `outerRef()` to the query just around | checked | checked |
-| `outerRef()` to a query further out | any name compiles | checked |
+| `outerRef()` to a query further out, or in `having` | any name compiles | checked |
 | an object kept in a variable, `where(filter)` or `orderBy(order)`, with a known and an unknown key | compiles | checked |
 | the subquery compared with a column reference, `eq(orm.tables.orders.id, subquery('customers').select('id'))` | any name compiles in the subquery | checked |
 | the conditions and options of a relation: `include()`, `exists()`, `some()` | any name compiles | checked |
 | `where()` of `insert().from()` and of `upsert().from()` | any name compiles | checked |
 | the clauses of `orm.recursive()` and of a set operation | any name compiles | checked |
+| the names in `orm.selectExpression()`, which reads no table | any name compiles | refused |
+| the `fields` of `fullTextSearch()` | any name compiles | not checked: they are names of the search index |
+| `'*'` where a column is expected, `eq('*', 1)` | compiles | not checked, except in an aggregate: PostgreSQL refuses it |
+| a name in a part the SQL leaves out: `inArray('nope', [])` | checked | not checked |
 | an ORM created from a `model`, or a schema read with `introspect()` | any name compiles | checked |
 
 A name that is refused when the SQL is built is reported with its source:
@@ -98,7 +107,7 @@ For the name of an output or of a CTE column, type the variable as the union of 
 
 ## Completion in an editor
 
-An editor proposes the column names in the clauses that take the name itself, such as `orderBy('…')`, `columns(['…'])` and `sum('…')`. It does not propose them inside `eq('…')` and the other condition helpers. There, `where({ total: 1 })` and `eq(orm.tables.orders.total, 1)` do.
+An editor proposes the column names in the clauses that take the name itself, such as `orderBy('…')`, `columns(['…'])` and `sum('…')`. It does not propose them inside `eq('…')` and the other condition helpers. There, `where({ total: 1 })` and `eq(orm.tables.orders.total, 1)` do. After a join, `sum('c.…')` proposes the columns of the joined table; `orderBy('c.…')` does not, but it checks them.
 
 ## Passing a query to a function
 
@@ -143,6 +152,7 @@ These calls compiled when a query accepted any string. Most messages name the ca
 | a query with an aggregate or an expression, passed to a function that takes `QueryBuilder<T>`. Message: `Argument of type 'QueryBuilder<{ readonly n: bigint; }, …>' is not assignable to parameter of type 'QueryBuilder<…>'`, ending with `Type 'WhereFilter<{ readonly n: bigint; }>' is not assignable to type …` | the parameter is `AnyQueryBuilder<T>` |
 | a parameter typed `ReturnType<typeof orm.select>` | `AnyQueryBuilder` |
 | a parameter typed `ReturnType<typeof subquery>` | `SubqueryBuilder` |
+| a parameter typed `ReturnType<typeof fn>`, whose expression is passed to a query | `ExpressionRef` |
 | an aggregate called through a union of method names: `q[fn]('id')`. Message: `This expression is not callable.` | a function that takes `AnyQueryBuilder` and calls each method by its name |
 | a condition kept in a variable, then replaced by another: `let c = eq('id', 1); c = eq('total', 1)` | `let c: WhereIntent = eq('id', 1)` |
 | `columns([...names])` or `groupBy([...names])`, where `names` is one of several lists | `columns(names)`, `groupBy(names)` |
@@ -150,7 +160,7 @@ These calls compiled when a query accepted any string. Most messages name the ca
 | `subquery(t).select('a.id')`, where `t` is one of two tables | one subquery per table |
 | a column of one table on `orm.select(t)`, or in the condition of an update or a delete, where `t` is one of two tables | write the query where `t` is known: `if (t === 'orders') orm.select(t).where(…)` |
 | `count('')` and `count({ field: '' })` | `count()` |
-| a wrong name in a part the SQL leaves out: `subquery(t).select('nope').count()`, `inArray('nope', [])` | remove it, or write the declared name |
+| a wrong name in a part the SQL leaves out: `subquery(t).select('nope').count()`, `subquery(t).select('nope').select('id')`, `inArray('nope', [])` | remove it, or write the declared name |
 | reading a column that the row of an aggregate does not have, or that is now optional | the type of the row is the row returned |
 | the value of `count()` as a `number` or a `string` | `Number(row.count)` |
 | `columns<'id'>(['id'])` | `columns(['id'])` |

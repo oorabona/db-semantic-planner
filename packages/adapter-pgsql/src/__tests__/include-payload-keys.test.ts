@@ -939,6 +939,8 @@ articles | select title, author.*`.dump(),
 		expect(() =>
 			orm.nql`with authors as (authors | select id, lower(name))
 articles | select title, author.lower`.dump(),
-		).toThrow(/does not project 'lower'/);
+		).toThrow(
+			"Relation 'author' target 'authors' resolves to the CTE 'authors', which does not project 'lower' (selected column). Available: id",
+		);
 	});
 });

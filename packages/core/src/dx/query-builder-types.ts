@@ -381,14 +381,14 @@ type OrderReads<TSource extends RowSource> = Reads<
 	AllNames<TSource['db']>
 >;
 /** A name to sort by. An output of unknown name leaves open the plain names only. */
-type OrderName<TSource extends RowSource, F extends string> =
-	| TSource['names']
-	| (string extends TSource['outputs']
-			? F extends `${string}.${string}`
-				? never
-				: F
-			: TSource['outputs'])
-	| QualifiedArg<F, TSource['ranges']>;
+type OrderName<
+	TSource extends RowSource,
+	F extends string,
+> = string extends TSource['outputs']
+	? F extends `${string}.${string}`
+		? NameArg<F, TSource['names'], TSource['ranges']>
+		: F
+	: NameArg<F, TSource['names'] | TSource['outputs'], TSource['ranges']>;
 
 /** The names to sort by that the type can list. */
 type PlainOrder<TSource extends RowSource> =

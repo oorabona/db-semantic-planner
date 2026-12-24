@@ -1750,6 +1750,8 @@ describe('column names of a typed query (#1729)', () => {
 				.onConflict(['id']);
 			up.doUpdate({ title: 'b' }, eq('title', 'a'));
 			up.doUpdate({ title: 'b' }, eq('departments.title', 'a'));
+			// @ts-expect-error an object without a kind is not a condition
+			up.doUpdate({ title: 'b' }, {});
 			// @ts-expect-error not a column of the target
 			up.doUpdate({ title: 'b' }, eq('nope', 'a'));
 		});
