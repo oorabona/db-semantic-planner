@@ -854,7 +854,7 @@ describe('planner: cte default on an ordinary include', () => {
 		);
 	});
 
-	it('refuses the cte hint of a child relation under a join parent', () => {
+	it('refuses the cte hint of a child relation under a join parent, with or without a cte default', () => {
 		const hinted = schema({
 			users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
 			posts: {
@@ -869,12 +869,14 @@ describe('planner: cte default on an ordinary include', () => {
 		const relation = hinted.model.getRelation('posts.author');
 		if (!relation) throw new Error('Missing posts.author relation');
 		Object.assign(relation, { includeStrategy: 'cte' });
-		refusal(
-			() =>
-				plan(nested, hinted.model, {
-					dialectCapabilities: POSTGRESQL_CAPABILITIES,
-				}),
-			"Include include[0].include[0](post.author) cannot use 'cte', the includeStrategy hint of relation 'author': only a recursive include reads its relation through a CTE. Change that hint.",
-		);
+		for (const defaultIncludeStrategy of [undefined, 'cte'] as const)
+			refusal(
+				() =>
+					plan(nested, hinted.model, {
+						dialectCapabilities: POSTGRESQL_CAPABILITIES,
+						...(defaultIncludeStrategy && { defaultIncludeStrategy }),
+					}),
+				"Include include[0].include[0](post.author) cannot use 'cte', the includeStrategy hint of relation 'author': only a recursive include reads its relation through a CTE. Change that hint.",
+			);
 	});
 });

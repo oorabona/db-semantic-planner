@@ -16,6 +16,7 @@ import {
 } from '@dbsp/core';
 import type { ExpressionIntent } from '@dbsp/types';
 import { expect, it } from 'vitest';
+import { resolveIncludePayloadShapes } from '../include-payload-shape.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
 const model = schema({
@@ -132,6 +133,34 @@ it('adapter refuses an external to-many join report', () => {
 			'Adapter compilation requires a report planned by this loaded copy of dbsp (plan(), the ORM or NQL); plan the query with this loaded copy',
 		),
 	);
+});
+it('payload guard refuses a to-many join decision that reached the adapter', () => {
+	// No public entry reaches this guard: the planner refuses first.
+	const decision = {
+		type: 'includeStrategy',
+		choice: 'join',
+		relation: 'posts',
+		relationName: 'posts',
+		relationPath: 'posts',
+		targetTable: 'posts',
+		relationType: 'hasMany',
+		intentPath: 'include[0]',
+	};
+	const report = {
+		rootTable: 'users',
+		intent: { type: 'select', from: 'users', include: [{ relation: 'posts' }] },
+		execution: { includes: [] },
+	};
+	expect(() =>
+		resolveIncludePayloadShapes(
+			[decision] as never,
+			report as never,
+			model,
+			{} as never,
+			() => [],
+			() => new Set(),
+		),
+	).toThrow(new Error(refusal));
 });
 it('join include where stays in root WHERE', () => {
 	expect(
@@ -327,12 +356,15 @@ it('alternatives exclude every refused join data strategy', () => {
 		orm.select('posts').count(),
 	];
 	for (const query of queries) {
-		expect(
-			query
-				.include('author')
-				.plan()
-				.decisions.find((d) => d.type === 'include-strategy')?.alternatives,
-		).toEqual(['lateral']);
+		// Which alternatives an aggregate root admits is #2014; here only the
+		// refused join and the non-recursive cte must be absent.
+		const alternatives = query
+			.include('author')
+			.plan()
+			.decisions.find((d) => d.type === 'include-strategy')?.alternatives;
+		expect(alternatives).toBeDefined();
+		expect(alternatives).not.toContain('join');
+		expect(alternatives).not.toContain('cte');
 		expect(() => query.include('author', { join: 'left' }).plan()).toThrow(
 			"Invalid include: Include include[0](author) cannot use 'join' with aggregation, groupBy or DISTINCT because its data would be dropped. Use .join() for relational columns, grouping or ordering.",
 		);

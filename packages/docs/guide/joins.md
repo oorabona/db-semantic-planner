@@ -484,8 +484,9 @@ default filter, and its columns are the CTE's: a column the CTE does not project
   `dbCasing: 'snake_case'` and a CTE `user_profiles`) can be read only with a schema, in a subquery `FROM`, a join, or
   a `join` or `json_agg` include: the table is then emitted as `<schema>.<table>`. Without a schema the query is
   refused, because no SQL can name the table there. The same holds, inside the base of a `recursive()` CTE, for a
-  table whose physical name is that CTE's name. The `lateral` include strategy, and a recursive include from a
-  `batchValues` root, do not make this check yet and read the CTE (#1196).
+  table whose physical name is that CTE's name. The `lateral` include strategy does not make this check yet: without
+  a schema it reads the CTE, with one it reads the table as `<schema>.<table>` (#1196). A recursive include from a
+  `batchValues` root does not make it either and reads the CTE.
   As the root of a query or of a scalar projection it is refused with or without a schema.
 
 ## Names in columns, sorts and groups

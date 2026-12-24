@@ -272,8 +272,9 @@ export interface PlanOptions {
 	/**
 	 * Default include strategy for relations when set to 'auto'.
 	 * - 'join': Use JOIN (single query, database optimizes) - RECOMMENDED for to-one
-	 * - 'cte': refused for a non-recursive include with nested output; flat
-	 *   output does not apply it and recursive includes use 'cte' regardless
+	 * - 'cte': refused for a non-recursive include; an include node whose own
+	 *   strategy is 'flat' does not apply it (NQL `| flat` marks every node),
+	 *   and recursive includes use 'cte' regardless
 	 * - 'lateral': Use LATERAL JOIN (PostgreSQL) / CROSS APPLY (MSSQL); a nested
 	 *   to-many include repeats the root row (#1987)
 	 * - 'json_agg': Use JSON aggregation (PostgreSQL/MySQL/DuckDB)

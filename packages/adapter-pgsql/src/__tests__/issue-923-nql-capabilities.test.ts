@@ -199,6 +199,18 @@ const cteRefusal = (relation: string) =>
 		'include',
 		`Include include[0](${relation}) cannot use 'cte', the includeStrategy hint of relation '${relation}': only a recursive include reads its relation through a CTE. Change that hint.`,
 	);
+for (const text of [
+	'posts | select id, author.name',
+	'posts | select id | bind source\nposts | select id, author.name',
+])
+	it(`refuses a cte hint in a standalone read: ${text}`, () => {
+		const model = hintedModel('cte');
+		const orm = createOrm({
+			model,
+			adapter: createPgCompileOnlyAdapter({ model }),
+		});
+		expect(() => orm.nql`${nqlRaw(text)}`.dump()).toThrow(cteRefusal('author'));
+	});
 const refusal =
 	"Set operations with nested relation output are not supported; use | flat in every branch. A relation with includeStrategy hint 'json_agg' or 'cte' cannot be flattened; change that hint or select from the joined table.";
 for (const strategy of ['join', 'lateral', 'json_agg', 'cte'] as const) {

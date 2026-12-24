@@ -14,7 +14,14 @@ import { getResolvedIncludeNode } from '@dbsp/types/internal';
  */
 
 import type { PlanReport } from '@dbsp/core';
-import { createOrm, eq, exists, ref, schema } from '@dbsp/core';
+import {
+	createOrm,
+	eq,
+	exists,
+	InvalidOperationError,
+	ref,
+	schema,
+} from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
@@ -585,6 +592,7 @@ describe('E2E-004: Strategy Matrix', () => {
 			await expect(query.all()).rejects.toThrow(
 				CTE_REFUSAL('include[0](posts)'),
 			);
+			await expect(query.all()).rejects.toBeInstanceOf(InvalidOperationError);
 		});
 
 		it('refuses cte chosen by the hint of a relation that is not recursive', async () => {
