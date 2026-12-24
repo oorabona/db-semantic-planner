@@ -41,6 +41,7 @@ import { relationJoinHops } from './dx/relation-join-path.js';
 import { RAW_SUBQUERY_WHERE } from './dx/symbols.js';
 import { isBoundPayload } from './intent-payload.js';
 import { containsOriginRefs } from './path-ref-scan.js';
+import { type RelationRange, RelationRanges } from './relation-ranges.js';
 import {
 	type HavingAggregate,
 	type OriginFrame,
@@ -400,6 +401,8 @@ export function resolveReportIncludes(
 			readonly enclosing: readonly (readonly ResolvedRange[])[];
 			/** The names written for ranges of each enclosing scope, aligned with `enclosing`. */
 			readonly qualifiers: readonly ReadonlyMap<string, ResolvedRange>[];
+			/** The ranges that relations join in each enclosing scope, aligned with `enclosing`. */
+			readonly relations: readonly (RelationRanges | undefined)[];
 			readonly entryDepth: number;
 			readonly unreadableRange?: UnreadableRange;
 			readonly origin?: OriginFrame;
@@ -441,6 +444,7 @@ export function resolveReportIncludes(
 		...(nested && {
 			entryDepth: nested.entryDepth,
 			outerQualifiers: nested.qualifiers,
+			outerRelations: nested.relations,
 			...(nested.origin && { origin: nested.origin }),
 		}),
 		...(nested?.unreadableRange && {
@@ -613,9 +617,9 @@ export function resolveReportIncludes(
 			.filter((d) => d.type === 'include-strategy')
 			.map((d) => [d.context.intentPath, d]),
 	);
-	/** The source of each joined include range, and the relations joined from it. */
+	/** The source of each joined include range, and the relation joined from it. */
 	const includeSources = new Map<string, ResolvedRange>();
-	const joinedRelations = new Map<ResolvedRange, Map<string, ResolvedRange>>();
+	const includedRelations: RelationRange[] = [];
 	const predicates = new Map<
 		string,
 		{
@@ -829,10 +833,12 @@ export function resolveReportIncludes(
 				});
 			if (strategy === 'join') {
 				includeSources.set(targetRange.id, sourceRange);
-				const joined =
-					joinedRelations.get(sourceRange) ?? new Map<string, ResolvedRange>();
-				joinedRelations.set(sourceRange, joined);
-				if (!joined.has(name)) joined.set(name, targetRange);
+				includedRelations.push({
+					source: sourceRange,
+					relation: name,
+					range: targetRange,
+					path: relationPath,
+				});
 			}
 			if (include.where)
 				predicates.set(intentPath, {
@@ -922,47 +928,40 @@ export function resolveReportIncludes(
 		);
 	const includeRanges = joinedIncludes(allocatedIncludes);
 	const visible = [rootRange, ...joins.map((j) => j.range), ...includeRanges];
+	const includeIds = new Set(includeRanges.map(({ id }) => id));
 	// Legacy IN/scalar aliases share their sequence across include predicates.
 	const aliasState = {
-		count: joins.length + new Set(includeRanges.map((range) => range.id)).size,
+		count: joins.length + includeIds.size,
 	};
-	/**
-	 * The join include that a qualifier declares for a predicate of `node`, when
-	 * it matches the alias of an include: aliases are generated, so that include
-	 * may only share the name. Text names the include itself by its key, then the
-	 * relations joined from its source, then from each enclosing source. A typed
-	 * path names the relation joined from the table it starts at: the outermost
-	 * range of that table from the root to this include, else the first one in
-	 * another branch. An authored alias (the root, a manual join) keeps its range.
-	 */
-	const declaredInclude =
-		(node: ResolvedIncludeNode) =>
-		(
-			qualifier: string,
-			matched: ResolvedRange,
-			fromTable: string | undefined,
-		): ResolvedRange | undefined => {
-			if (!includeSources.has(matched.id)) return undefined;
-			const typed = fromTable !== undefined;
-			if (!typed && qualifier === node.publicKey) return node.targetRange;
-			let outermost: ResolvedRange | undefined;
-			for (
-				let source: ResolvedRange | undefined = typed
-					? node.targetRange
-					: node.sourceRange;
-				source;
-				source = includeSources.get(source.id)
-			) {
-				const target = joinedRelations.get(source)?.get(qualifier);
-				if (target && !typed) return target;
-				if (target && source.table === fromTable) outermost = target;
-			}
-			if (outermost || !typed) return outermost;
-			for (const [source, targets] of joinedRelations)
-				if (source.table === fromTable && targets.has(qualifier))
-					return targets.get(qualifier);
-			return undefined;
-		};
+	const relations = new RelationRanges(
+		rootRange,
+		includedRelations.filter(({ range }) => includeIds.has(range.id)),
+		joins.flatMap(({ range, sourceRange, path }) =>
+			path
+				? [
+						{
+							source: sourceRange,
+							relation: path.logicalSegments.at(-1)!,
+							range,
+							path: path.logicalSegments.join('.'),
+						},
+					]
+				: [],
+		),
+		joins.filter(({ kind }) => kind === 'table').map(({ range }) => range),
+		(table, relation) => model?.getRelation(`${table}.${relation}`)?.target,
+	);
+	/** The range of an include, then its sources up to the root. */
+	const lineOf = (node: ResolvedIncludeNode): readonly ResolvedRange[] => {
+		const line = [node.targetRange];
+		for (
+			let source: ResolvedRange | undefined = node.sourceRange;
+			source;
+			source = includeSources.get(source.id)
+		)
+			line.push(source);
+		return line;
+	};
 	const resolvePredicates = (
 		nodes: readonly ResolvedIncludeNode[],
 	): ResolvedIncludeNode[] =>
@@ -1018,7 +1017,11 @@ export function resolveReportIncludes(
 							[],
 							{
 								include: true,
-								declaredInclude: declaredInclude(node),
+								relations,
+								includeOf: {
+									publicKey: node.publicKey,
+									line: lineOf(node),
+								},
 								defaultFilters: options.defaultFilters,
 								outerQualifiers: predicate.qualifiers,
 								aliasState,
@@ -1045,6 +1048,7 @@ export function resolveReportIncludes(
 		{
 			defaultFilters: options.defaultFilters,
 			rootDefaultFilter,
+			relations,
 			...scopeMode,
 			// A body's root was allocated and reserved above; it has no join or include.
 			...(nested && { rootScopeReserved: true }),
@@ -1203,6 +1207,7 @@ export function resolveReportIncludes(
 				{
 					defaultFilters: options.defaultFilters,
 					...scopeMode,
+					relations,
 					...(callDepth > 0 && { inCallArgument: true }),
 				},
 			);
@@ -1255,6 +1260,7 @@ export function resolveReportIncludes(
 					defaultFilters: options.defaultFilters,
 					...scopeMode,
 					label: condition,
+					relations,
 					aliasState: expressionAliases,
 					...((callDepth > 0 || condition === 'FILTER') && {
 						inCallArgument: true,

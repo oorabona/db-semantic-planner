@@ -123,30 +123,45 @@ export class StatementRanges {
 	 * reads the table or the CTE of that name.
 	 */
 	find(qualifier: string): StatementRange | undefined {
-		const { written, generated, paths, includes, reads } = this.index;
-		const alias = written.get(qualifier);
-		if (alias) return alias;
-		const joined = paths.get(qualifier);
+		const { written, reads } = this.index;
+		return (
+			written.get(qualifier) ??
+			this.atPath(qualifier) ??
+			this.include(qualifier) ??
+			this.only(qualifier, [], reads.get(qualifier) ?? [])
+		);
+	}
+
+	/** The one range that this relation path joins. */
+	private atPath(path: string): StatementRange | undefined {
+		const joined = this.index.paths.get(path) ?? [];
 		// The alias of one of the ranges a path joins still names that range.
-		if (joined)
-			return this.only(
-				qualifier,
-				joined.filter((range) => aliasOf(range) === qualifier),
-				joined,
-			);
-		const branches = includes.get(qualifier);
-		if (branches && branches.length > 1)
+		return this.only(
+			path,
+			joined.filter((range) => aliasOf(range) === path),
+			joined,
+		);
+	}
+
+	/**
+	 * The include that a name which is no path means: the only one that joins a
+	 * relation of that name, else the one core gave that alias.
+	 */
+	private include(
+		name: string,
+		subject = 'Qualifier',
+	): StatementRange | undefined {
+		const { generated, includes } = this.index;
+		const branches = includes.get(name) ?? [];
+		if (branches.length > 1)
 			throw new Error(
 				severalBranchesMessage(
-					'Qualifier',
-					qualifier,
+					subject,
+					name,
 					branches.map((range) => range.path!),
 				),
 			);
-		return (
-			generated.get(qualifier) ??
-			this.only(qualifier, [], reads.get(qualifier) ?? [])
-		);
+		return generated.get(name);
 	}
 
 	private only(
@@ -186,8 +201,13 @@ export class StatementRanges {
 		const local = this.find(own.qualifier);
 		if (local) return { binding: local.binding, column: own.column };
 		for (const lookup of [
-			(statement: StatementRanges, qualifier: string) =>
-				statement.ranges.find(({ emittedAs }) => emittedAs === qualifier),
+			(statement: StatementRanges, qualifier: string) => {
+				const range = statement.ranges.find(
+					({ emittedAs }) => emittedAs === qualifier,
+				);
+				// Core chose the alias of an include: it may only share the name.
+				return range?.included ? statement.find(qualifier) : range;
+			},
 			(statement: StatementRanges, qualifier: string) =>
 				statement.find(qualifier),
 		])
@@ -205,13 +225,15 @@ export class StatementRanges {
 
 	/**
 	 * The range that a whole-row operand (`alias` or `alias.*`) names: an alias
-	 * of the statement, else the one declared table of that name.
+	 * the caller wrote, an include, else the one declared table of that name.
 	 */
 	wholeRow(qualifier: string): StatementRange | undefined {
-		const { written, generated, reads } = this.index;
+		const { written, paths, reads } = this.index;
 		return (
 			written.get(qualifier) ??
-			generated.get(qualifier) ??
+			(paths.get(qualifier)?.some(({ included }) => included)
+				? this.atPath(qualifier)
+				: this.include(qualifier)) ??
 			this.only(
 				qualifier,
 				[],
@@ -242,8 +264,11 @@ export class StatementRanges {
 			joined[0] ??
 			this.ranges.find(
 				(candidate) =>
-					candidate !== this.root && aliasOf(candidate) === relation,
-			);
+					candidate !== this.root &&
+					!candidate.included &&
+					aliasOf(candidate) === relation,
+			) ??
+			this.include(relation, 'relationColumn() relation');
 		if (range === undefined)
 			throw new Error(`${subject} has no emitted alias in this query`);
 		return range.binding;

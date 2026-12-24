@@ -499,6 +499,11 @@ none does (`Qualifier 'tags' is not visible in this query. The query reads 'a', 
 that the message lists. When several includes join a relation of the same name, its bare name is refused and the message
 lists the paths: write `manager.mentor.points` or `buddy.mentor.points` instead of `mentor.points`.
 
+In a `CASE` condition, write that path in `exprRef()`: `eq(exprRef('manager.mentor.points'), 5)` tests the joined row, and
+`eq(exprRef('manager.mentor.points'), null)` tests that it has no value. The string `'manager.mentor.points'` asks whether
+such a row exists, as in `WHERE`, so `not()` is true for a manager without a mentor. In the `where` of an include, both
+forms read the joined row ([Names in an include `where`](./includes.md#names-in-an-include-where)).
+
 **Without a qualifier**, a name reads the root, or in `.orderBy()` the output of that name. When the root does not have
 the column and a join returns it, the message gives the qualified name:
 `Declared column 'employees.score' is absent from the physical model. The query reads it as 'a.score'.` Write that name
@@ -520,6 +525,14 @@ given to its `.orderBy()`, `.groupBy()` or `.distinctOn()` reads the body only. 
   table under another alias, such as a relation predicate that joins `users` as `reviewer`.
 - `outerRef('users.score')` reads the nearest enclosing query that reads `users`, whatever its alias, and is refused when
   that query reads it twice.
+
+A name that an include joins follows one rule in both: `outerRef('mentor.points')` reads the `mentor` that the root
+includes, whatever the order of the includes, else the only branch that joins one. When several branches do, it is
+refused and the message lists the paths: write `outerRef('manager.mentor.points')`.
+
+`relationColumn('mentor', 'points', 'points')` and a whole row, `op('@@@', exprRef('mentor.*'), …)`, follow the same rule.
+Their paths are `relationColumn('manager.mentor', 'points', 'points')`, whose value is in the `manager.mentor` object of
+the row, and `exprRef('manager.mentor.*')`.
 
 ```typescript
 import { createOrm, eq, exprRef, schema } from '@dbsp/core';
@@ -560,7 +573,7 @@ In HAVING, a field that names an aggregate alias of the SELECT names that aggreg
 
 A qualifier binds the range it names first: a join alias, or the root, whose name is its table name. In a self-join such as `.select('nodes').join('parent')`, `nodes.label` is the root and `parent.label` the joined row, as in SQL, where an alias replaces a table's name. Only when no range carries the qualifier's name does a logical table name stand for the range of that table: one such range binds, two or more are refused with the aliases named (`.join('caller').join('callee')` makes `symbols.name` ambiguous). Window, `exprRef()` and `aggOrderBy()` fields follow the same rule. A manual join alias such as `file` owns that name among ranges in its query. Joining another range by the relation path `file` or adding a join-backed include keyed as `file` requires renaming the manual join. `outerRef()` searches enclosing queries nearest first, with the same rule in each scope. An unqualified `outerRef()` binds to the immediately enclosing query. The hops of one relation path (`relationFilter` with a relation array, or a dotted path) are not enclosing queries: an `outerRef()` in its `where` binds the query that holds the predicate, and naming a hop (`outerRef('posts.id')`) is refused as not visible. To correlate with a hop, nest the predicates: `exists('posts', { where: exists('children', { where: eq('parentId', outerRef('id')) }) })`.
 
-A typed column ref compiles as its qualified name: `orm.tables.files.id` as `files.id`, and a ref reached through a relation, `orm.tables.symbols.file.path`, as the relation path `file.path`. Both then follow the rules above, so after `.join('file')` they filter the joined row. Inside `every()`, `some()` and `none()`, the callback's own columns (`c.label`) bind to the related row.
+A typed column ref compiles as its qualified name: `orm.tables.files.id` as `files.id`, and a ref reached through a relation, `orm.tables.symbols.file.path`, as the relation path `file.path`. Both then follow the rules above, so after `.join('file')` they filter the joined row. In the `where` of an include, a path names [the relation joined from its table](./includes.md#names-in-an-include-where). Inside `every()`, `some()` and `none()`, the callback's own columns (`c.label`) bind to the related row.
 
 Inside a body — a relation predicate (`exists()`, `notExists()`), a quantifier callback, or a subquery body (`rawExists`, `inSubquery`, a scalar subquery) — a typed ref reached through a relation, a callback column and a quantifier over a relation taken from a table or a callback parameter are read from the range they came from, not from the body's row:
 

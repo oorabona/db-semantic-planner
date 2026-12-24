@@ -6,6 +6,7 @@ import {
 	QUANTIFIER_SCOPE,
 	REWRITTEN_SUBQUERY,
 } from './dx/symbols.js';
+import type { RelationRanges } from './relation-ranges.js';
 import {
 	type OriginFrame,
 	resolveConditionContext,
@@ -300,6 +301,8 @@ export interface PlanScope {
 		readonly enclosing: readonly (readonly ResolvedRange[])[];
 		/** The names written for ranges of each enclosing scope (an include key), aligned with `enclosing`. */
 		readonly qualifiers: readonly ReadonlyMap<string, ResolvedRange>[];
+		/** The ranges that relations join in each enclosing scope, aligned with `enclosing`. */
+		readonly relations: readonly (RelationRanges | undefined)[];
 		readonly entryDepth: number;
 		/** The enclosing position of the body, for refs resolved from their origin (#1014). */
 		readonly origin?: OriginFrame;

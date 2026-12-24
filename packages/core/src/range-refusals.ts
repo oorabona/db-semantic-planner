@@ -23,16 +23,17 @@ export function ambiguousQualifierMessage(
 	return `${subject} '${qualifier}' is ambiguous between ${quotedNames(aliases)}${where}.`;
 }
 
+/** With `aliases`, the message lists the ranges of the query. */
 export function invisibleQualifierMessage(
 	subject: string,
 	qualifier: string,
-	aliases: readonly string[],
+	aliases?: readonly string[],
 ): string {
-	const ranges =
-		aliases.length === 0
-			? 'The query reads no range.'
-			: `The query reads ${quotedNames(aliases)}.`;
-	return `${subject} '${qualifier}' is not visible in this query. ${ranges}`;
+	const refusal = `${subject} '${qualifier}' is not visible in this query.`;
+	if (aliases === undefined) return refusal;
+	return aliases.length === 0
+		? `${refusal} The query reads no range.`
+		: `${refusal} The query reads ${quotedNames(aliases)}.`;
 }
 
 /** Several includes join the relation: its bare name does not say which. */
@@ -40,8 +41,32 @@ export function severalBranchesMessage(
 	subject: string,
 	relation: string,
 	paths: readonly string[],
+	/** The aliases of those joins, for a position that reads them. */
+	aliases: readonly string[] = [],
 ): string {
-	return `${subject} '${relation}' is joined by several includes. Write the path of one: ${quotedNames(paths)}.`;
+	const joined =
+		aliases.length === 0 ? '' : ` Their aliases are ${quotedNames(aliases)}.`;
+	return `${subject} '${relation}' is joined by several includes. Write the path of one: ${quotedNames(paths)}.${joined}`;
+}
+
+/** Added in a CASE test, where the path as a string has another meaning. */
+export const PATH_IN_CASE_TEST =
+	' Written as a string there, a path asks whether such a row exists.';
+
+/** A typed path whose relation no include and no join follows. */
+export function unjoinedPathMessage(
+	position: string,
+	/** With its column: `department.name`. */
+	path: string,
+	table: string,
+	relation: string,
+	/** The root of the query has the name of the relation. */
+	namesRoot: boolean,
+): string {
+	const root = namesRoot
+		? ` To read the root of the query, write '${path}' as a string.`
+		: '';
+	return `${position} path '${path}' starts at table '${table}', from which this query joins no '${relation}'. Include '${relation}' to read it.${root}`;
 }
 
 /** Added to the refusal of a column that the root of the query lacks. */

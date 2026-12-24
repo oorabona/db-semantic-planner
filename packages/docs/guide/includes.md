@@ -54,7 +54,27 @@ Each call is independent. Nested paths (like `posts.comments`) automatically tri
 
 ## Include with Options
 
-An include `where` is accepted only when the include compiles as a join, and it is added to the root `WHERE`. Other strategies refuse it at `plan()` with a `NotYetSupportedError` naming #892 (`include where in a json_agg include at include[0](posts) is not supported yet (#892).`). A field such as `file.path` names the root or a manual join whose alias is `file`. When `file` is instead the SQL alias of a join include, another include of the same relation name can have an alias with a suffix (`file_1`), and `file.path` names, in this order: this include when `file` is its key, the include of the `file` relation joined from the same parent, then those of each enclosing level, then the include with this alias. A typed path of one relation, such as `orm.tables.uses.file.path`, then names the include joined from `uses`: on the path from the root to this include or its children first, else in the first other branch that the query declares. When no alias is `file`, the name is read as a table name. A hand-written `{ kind: 'expression', expr }` intent reads the table name of this include as this include before any alias, unless it has an `operator` or has or inherits `qualifierScope: 'visible'`. Unqualified `exprRef()` targets the include range; unqualified `outerRef()` targets its immediate source range, and qualified outer references search ancestor scopes nearest first. Relation predicates (`exists`, `notExists`, `some`, `every`, `none`) anywhere inside it, including nested query bodies, are also refused with a `NotYetSupportedError` naming #892 (`relation predicate exists() in an include where at include[0](posts) is not supported yet (#892).`). A `rawExists()`, `rawNotExists()`, IN or scalar-comparison body inside it whose `WHERE` holds an `outerRef()` throws a `NotYetSupportedError` naming #1079.
+An include `where` is accepted only when the include compiles as a join, and it is added to the root `WHERE`. Other strategies refuse it at `plan()` with a `NotYetSupportedError` naming #892 (`include where in a json_agg include at include[0](posts) is not supported yet (#892).`). The names it reads are in [Names in an include `where`](#names-in-an-include-where). A hand-written `{ kind: 'expression', expr }` intent reads the table name of this include as this include before any alias, unless it has an `operator` or has or inherits `qualifierScope: 'visible'`. Unqualified `exprRef()` targets the include range; unqualified `outerRef()` targets its immediate source range, and qualified outer references search ancestor scopes nearest first. Relation predicates (`exists`, `notExists`, `some`, `every`, `none`) anywhere inside it, including nested query bodies, are also refused with a `NotYetSupportedError` naming #892 (`relation predicate exists() in an include where at include[0](posts) is not supported yet (#892).`). A `rawExists()`, `rawNotExists()`, IN or scalar-comparison body inside it whose `WHERE` holds an `outerRef()` throws a `NotYetSupportedError` naming #1079.
+
+### Names in an include `where`
+
+A column without a qualifier reads the include. `file.path`, as a field or in `exprRef()`, names in this order:
+
+1. the root or a manual join whose alias is `file`;
+2. this include, when `file` is its key;
+3. the `file` relation joined from the same parent, then from each enclosing level;
+4. the only other include that joins a `file` relation;
+5. the one range that reads the table or the CTE `file`.
+
+When several other includes join `file`, the name is refused and the message lists their paths: write the path of one,
+`uses.file.path`. A qualifier that names nothing is refused (`WHERE qualifier 'nope' is not visible in this query.`).
+A column of a CTE or a batch is checked against what that source returns, not against the table of the same name.
+
+A typed path, `orm.tables.uses.file.path`, names the `file` joined from the table `uses`: on the line from the root to
+this include first, else the only one of the query, else the one that `.join()` joins. It never names the root, and is
+refused when several branches or none join it. So under `orm.select('department').include('head', …)`, where `head` is
+the one-to-one inverse of `employees.department`, `eq(orm.tables.employees.department.name, 'x')` is refused: write
+`eq('department.name', 'x')` to filter the root.
 
 Pass an options object as the second argument to filter, project, or disambiguate the include:
 

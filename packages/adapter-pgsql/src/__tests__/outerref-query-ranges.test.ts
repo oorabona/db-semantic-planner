@@ -13,11 +13,13 @@ import {
 	inSubquery,
 	lag,
 	literal,
+	not,
 	op,
 	outerRef,
 	param,
 	rawExists,
 	ref,
+	relationColumn,
 	rowNumber,
 	SubqueryExpression,
 	schema,
@@ -2287,6 +2289,7 @@ describe('a relation path names the range its joins emit', () => {
 				buddyId: self('buddy'),
 				mentorId: self('mentor'),
 			},
+			tags: { id, score: 'integer' },
 		}),
 		adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
 	});
@@ -2327,11 +2330,24 @@ describe('a relation path names the range its joins emit', () => {
 		payload('buddy') +
 		presence(['buddy', 'buddy'], ['mentor_1', 'buddy.mentor']);
 
+	/** The number that ends the alias of a body in WHERE, by the joins of the query. */
+	const bodyAlias = (from: string) =>
+		({ 2: 3, 3: 4, 4: 6 })[from.split(' LEFT JOIN ').length - 1];
+
+	/** The row of the range whose column is named, as the left side of `@@@`. */
+	const row = (column: string) => column.replace(/points$/, '*');
+	const matches = (name: string) => op('@@@', exprRef(row(name)), literal('x'));
+
+	/** Every place that finds an include by the name of its relation. */
 	const PLACES: Record<
 		string,
 		{
 			readonly build: (q: Employees, name: string) => { dump(): unknown };
 			readonly sql: (from: string, presence: string, column: string) => string;
+			/** What the refusal says the name is, when it is not a plain reference. */
+			readonly subject?: string;
+			readonly hint?: string;
+			readonly params?: readonly unknown[];
 		}
 	> = {
 		projection: {
@@ -2348,36 +2364,465 @@ describe('a relation path names the range its joins emit', () => {
 			sql: (f, p, c) =>
 				`SELECT employees.id${p} FROM employees${f} ORDER BY ${c} ASC`,
 		},
+		operator: {
+			build: (q, r) => q.columns(['id', op('+', exprRef(r), param(1)).as('x')]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, ${c} + $1 AS x${p} FROM employees${f}`,
+			params: [1],
+		},
+		'function argument': {
+			build: (q, r) => q.columns(['id', fn('abs', exprRef(r)).as('x')]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, abs(${c}) AS x${p} FROM employees${f}`,
+		},
+		cast: {
+			build: (q, r) => q.columns(['id', cast(exprRef(r), 'text').as('x')]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, CAST(${c} AS text) AS x${p} FROM employees${f}`,
+		},
+		'CASE result': {
+			build: (q, r) =>
+				q.columns([
+					'id',
+					caseWhen(eq('employees.id', 1), exprRef(r)).else(literal(0)).as('x'),
+				]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, CASE WHEN employees.id = $1 THEN ${c} ELSE 0 END AS x${p} FROM employees${f}`,
+			params: [1],
+		},
+		'CASE ELSE': {
+			build: (q, r) =>
+				q.columns([
+					'id',
+					caseWhen(eq('employees.id', 1), literal(0)).else(exprRef(r)).as('x'),
+				]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, CASE WHEN employees.id = $1 THEN 0 ELSE ${c} END AS x${p} FROM employees${f}`,
+			params: [1],
+		},
+		'window argument': {
+			build: (q, r) => q.columns(['id', lag(r).orderBy('id').as('x')]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, lag(${c}) OVER (ORDER BY employees.id ASC) AS x${p} FROM employees${f}`,
+		},
+		'window ORDER BY': {
+			build: (q, r) => q.columns(['id', rowNumber().orderBy(r).as('x')]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, row_number() OVER (ORDER BY ${c} ASC) AS x${p} FROM employees${f}`,
+		},
+		'window PARTITION BY': {
+			build: (q, r) =>
+				q.columns(['id', rowNumber().partitionBy(r).orderBy('id').as('x')]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, row_number() OVER (PARTITION BY ${c} ORDER BY employees.id ASC) AS x${p} FROM employees${f}`,
+		},
+		'DISTINCT ON': {
+			build: (q, r) => q.columns(['id']).distinctOn(r),
+			sql: (f, p, c) =>
+				`SELECT DISTINCT ON (${c}) employees.id${p} FROM employees${f}`,
+		},
+		'whole row': {
+			build: (q, r) => q.columns(['id', matches(r).as('x')]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, ${row(c)} @@@ 'x' AS x${p} FROM employees${f}`,
+		},
+		'whole row, ORDER BY': {
+			build: (q, r) => q.columns(['id']).orderBy(matches(r)),
+			sql: (f, p, c) =>
+				`SELECT employees.id${p} FROM employees${f} ORDER BY ${row(c)} @@@ 'x' ASC`,
+		},
+		'whole row, scalar body': {
+			build: (q, r) =>
+				q.columns(['id', subquery('tags').select(matches(r)).asExpr('x')]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, (SELECT ${row(c)} @@@ 'x' FROM tags) AS x${p} FROM employees${f}`,
+		},
+		'whole row, CASE condition': {
+			build: (q, r) =>
+				q.columns([
+					'id',
+					caseWhen(matches(r).eq(true), literal(1)).else(literal(0)).as('x'),
+				]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, CASE WHEN (${row(c)} @@@ 'x') = $1 THEN 1 ELSE 0 END AS x${p} FROM employees${f}`,
+			params: [true],
+			subject: 'CASE WHEN qualifier',
+			hint: ' Written as a string there, a path asks whether such a row exists.',
+		},
+		'scalar body, expression': {
+			build: (q, r) =>
+				q.columns(['id', subquery('tags').select(exprRef(r)).asExpr('x')]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, (SELECT ${c} FROM tags) AS x${p} FROM employees${f}`,
+		},
+		'scalar body, outerRef()': {
+			build: (q, r) =>
+				q.columns([
+					'id',
+					subquery('tags')
+						.where(eq('score', outerRef(r)))
+						.count()
+						.asExpr('x'),
+				]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, (SELECT count(*) FROM tags WHERE tags.score = ${c}) AS x${p} FROM employees${f}`,
+			subject: 'outerRef qualifier',
+		},
+		'body in a body, outerRef()': {
+			build: (q, r) =>
+				q.columns([
+					'id',
+					subquery('tags')
+						.select(
+							subquery('tags')
+								.where(eq('score', outerRef(r)))
+								.count(),
+						)
+						.asExpr('x'),
+				]),
+			sql: (f, p, c) =>
+				`SELECT employees.id, (SELECT (SELECT count(*) FROM tags AS tags_1 WHERE tags_1.score = ${c}) FROM tags) AS x${p} FROM employees${f}`,
+			subject: 'outerRef qualifier',
+		},
+		'EXISTS body, outerRef()': {
+			build: (q, r) =>
+				q
+					.columns(['id'])
+					.where(
+						rawExists(staff.select('tags').where(eq('score', outerRef(r)))),
+					),
+			sql: (f, p, c) =>
+				`SELECT employees.id${p} FROM employees${f} WHERE EXISTS (SELECT 1 FROM tags AS tags_sq WHERE tags_sq.score = ${c})`,
+			subject: 'outerRef qualifier',
+		},
+		'IN body, outerRef()': {
+			build: (q, r) =>
+				q.columns(['id']).where(
+					inSubquery(
+						'id',
+						subquery('tags')
+							.select('id')
+							.where(eq('score', outerRef(r))),
+					),
+				),
+			sql: (f, p, c) =>
+				`SELECT employees.id${p} FROM employees${f} WHERE employees.id = ANY (SELECT tags_subq_${bodyAlias(f)}.id FROM tags AS tags_subq_${bodyAlias(f)} WHERE tags_subq_${bodyAlias(f)}.score = ${c})`,
+			subject: 'outerRef qualifier',
+		},
+		'relation predicate, outerRef()': {
+			build: (q, r) =>
+				q
+					.columns(['id'])
+					.where(exists('manager', { where: eq('points', outerRef(r)) })),
+			sql: (f, p, c) =>
+				`SELECT employees.id${p} FROM employees${f} WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_${bodyAlias(f)} WHERE employees.manager_id = employees_exists_${bodyAlias(f)}.id AND employees_exists_${bodyAlias(f)}.points = ${c})`,
+			subject: 'outerRef qualifier',
+		},
 	};
+	const own = (q: Employees) => q.include('mentor', none) as Employees;
+	/** The root's own mentor, included after the manager's, then before it. */
+	const OWN = [
+		{
+			query: () => own(through('manager')(employees())),
+			from: `${MANAGER} LEFT JOIN employees AS mentor_1 ON employees.mentor_id = mentor_1.id`,
+			presence: ONE + presence(['mentor_1', 'mentor']),
+			alias: 'mentor_1',
+		},
+		{
+			query: () => through('manager')(own(employees())),
+			from: ' LEFT JOIN employees AS mentor ON employees.mentor_id = mentor.id LEFT JOIN employees AS manager ON employees.manager_id = manager.id LEFT JOIN employees AS mentor_1 ON manager.mentor_id = mentor_1.id',
+			presence:
+				presence(['mentor', 'mentor']) +
+				payload('manager') +
+				presence(['manager', 'manager'], ['mentor_1', 'manager.mentor']),
+			alias: 'mentor',
+		},
+	] as const;
 
 	it.each(Object.keys(PLACES))('%s: one branch', (place) => {
-		const { build, sql } = PLACES[place]!;
+		const { build, sql, params = [] } = PLACES[place]!;
 		for (const name of ['mentor.points', 'manager.mentor.points'])
 			expect(build(through('manager')(employees()), name).dump()).toMatchObject(
 				{
 					sql: sql(MANAGER, ONE, 'mentor.points'),
-					params: [],
+					params,
 				},
 			);
 	});
 
 	it.each(Object.keys(PLACES))('%s: two branches', (place) => {
-		const { build, sql } = PLACES[place]!;
+		const {
+			build,
+			sql,
+			subject = 'Qualifier',
+			hint = '',
+			params = [],
+		} = PLACES[place]!;
 		const both = () => through('buddy')(through('manager')(employees()));
+		const swapped = () => through('manager')(through('buddy')(employees()));
 		// The path says which branch; the short name does not.
 		expect(build(both(), 'manager.mentor.points').dump()).toMatchObject({
 			sql: sql(BOTH, TWO, 'mentor.points'),
-			params: [],
+			params,
 		});
 		expect(build(both(), 'buddy.mentor.points').dump()).toMatchObject({
 			sql: sql(BOTH, TWO, 'mentor_1.points'),
-			params: [],
+			params,
 		});
-		expect(() => build(both(), 'mentor.points').dump()).toThrow(
+		for (const query of [both, swapped])
+			expect(() => build(query(), 'mentor.points').dump()).toThrow(
+				new Error(
+					`${subject} 'mentor' is joined by several includes. Write the path of one: 'buddy.mentor', 'manager.mentor'.${hint}`,
+				),
+			);
+	});
+
+	it.each(Object.keys(PLACES))(
+		'%s: the bare name reads the include of the root, in both orders',
+		(place) => {
+			const { build, sql, params = [] } = PLACES[place]!;
+			for (const { query, from, presence, alias } of OWN)
+				expect(build(query(), 'mentor.points').dump()).toMatchObject({
+					sql: sql(from, presence, `${alias}.points`),
+					params,
+				});
+		},
+	);
+
+	const GROUPED =
+		"Invalid include: Include include[0](manager) cannot use 'join' with aggregation, groupBy or DISTINCT because its data would be dropped. Use .join() for relational columns, grouping or ordering.";
+	const UNSEEN = (name: string) =>
+		`WHERE qualifier '${name.slice(0, name.indexOf('.'))}' is not visible in this query.`;
+	const count = () => fn('count', exprRef('employees.id'));
+	/** The places that never read an include: a new reader of one belongs above. */
+	it.each<
+		[
+			string,
+			(q: Employees, name: string) => { dump(): unknown },
+			(name: string) => string,
+		]
+	>([
+		['aggregate builder', (q, r) => q.max(r, 'x'), () => GROUPED],
+		[
+			'GROUP BY',
+			(q, r) => q.columns([count().as('x')]).groupBy([r]),
+			() => GROUPED,
+		],
+		[
+			'aggregate ORDER BY',
+			(q, r) =>
+				q.columns([
+					fn('array_agg', exprRef('employees.id'), aggOrderBy(r)).as('x'),
+				]),
+			() => GROUPED,
+		],
+		[
+			'aggregate FILTER',
+			(q, r) => q.columns([count().filter(eq(r, 7)).as('x')]),
+			() => GROUPED,
+		],
+		[
+			'WHERE operand',
+			(q, r) => q.columns(['id']).where(eq('points', exprRef(r))),
+			UNSEEN,
+		],
+		[
+			'WHERE expression',
+			(q, r) => q.columns(['id']).where(op('=', exprRef(r), param(7)).eq(true)),
+			UNSEEN,
+		],
+		[
+			'WHERE whole row',
+			(q, r) => q.columns(['id']).where(matches(r).eq(true)),
+			UNSEEN,
+		],
+		[
+			'ON',
+			(q, r) =>
+				q.columns(['id']).join('tags', {
+					as: 'z',
+					on: and(
+						eq('z.id', exprRef('employees.id')),
+						eq('z.score', exprRef(r)),
+					),
+				}),
+			UNSEEN,
+		],
+	])('%s: does not read an include', (_place, build, message) => {
+		for (const query of [
+			() => through('manager')(employees()),
+			() => through('buddy')(through('manager')(employees())),
+		])
+			for (const name of ['mentor.points', 'manager.mentor.points'])
+				expect(() => build(query(), name).dump()).toThrow(message(name));
+	});
+
+	it('NQL sorts by the branch that a path names', () => {
+		const sorted = (name: string) =>
+			staff.nql(
+				Object.assign(
+					[
+						`employees | select id, manager.mentor.*, buddy.mentor.* | order by ${name} | flat`,
+					],
+					{ raw: [''] },
+				),
+			);
+		for (const [name, alias] of [
+			['manager.mentor.points', 'mentor'],
+			['buddy.mentor.points', 'mentor_1'],
+		] as const)
+			expect(sorted(name).dump()).toMatchObject({
+				sql: `SELECT employees.id${payload('mentor').replaceAll('"mentor.', '"manager.mentor.')}${payload('mentor_1').replaceAll('"mentor_1.', '"buddy.mentor.')} FROM employees${BOTH.replaceAll('LEFT JOIN', 'JOIN')} ORDER BY ${alias}.points ASC`,
+				params: [],
+			});
+		expect(() => sorted('mentor.points').dump()).toThrow(
 			new Error(
 				"Qualifier 'mentor' is joined by several includes. Write the path of one: 'buddy.mentor', 'manager.mentor'.",
 			),
 		);
+	});
+
+	it('relationColumn() reads the include that its relation names', () => {
+		const both = () => through('buddy')(through('manager')(employees()));
+		const swapped = () => through('manager')(through('buddy')(employees()));
+		const read = (q: Employees, relation: string, column = 'points') =>
+			q.columns(['id', relationColumn(relation, column, 'x')]).dump();
+		/** A column named by a path is one of the columns of that include. */
+		const withX = (columns: string, alias: string, path: string) => {
+			const end = presence([alias, path]);
+			return columns.replace(end, `, ${alias}.points AS "${path}.x"${end}`);
+		};
+		expect(read(through('manager')(employees()), 'mentor')).toMatchObject({
+			sql: `SELECT employees.id, mentor.points AS x${ONE} FROM employees${MANAGER}`,
+			params: [],
+		});
+		for (const [q, path, columns, alias, from] of [
+			[
+				through('manager')(employees()),
+				'manager.mentor',
+				ONE,
+				'mentor',
+				MANAGER,
+			],
+			[both(), 'manager.mentor', TWO, 'mentor', BOTH],
+			[both(), 'buddy.mentor', TWO, 'mentor_1', BOTH],
+			...OWN.map(
+				(own) =>
+					[own.query(), 'mentor', own.presence, own.alias, own.from] as const,
+			),
+		] as const)
+			expect(read(q, path)).toMatchObject({
+				sql: `SELECT employees.id${withX(columns, alias, path)} FROM employees${from}`,
+				params: [],
+			});
+		for (const q of [both, swapped])
+			for (const column of ['points', '*'])
+				expect(() => read(q(), 'mentor', column)).toThrow(
+					new Error(
+						"relationColumn() relation 'mentor' is joined by several includes. Write the path of one: 'buddy.mentor', 'manager.mentor'.",
+					),
+				);
+	});
+
+	describe('in a CASE test', () => {
+		const SEVERAL =
+			"CASE WHEN qualifier 'mentor' is joined by several includes. Write the path of one: 'buddy.mentor', 'manager.mentor'. Written as a string there, a path asks whether such a row exists.";
+		const both = () => through('buddy')(through('manager')(employees()));
+		const when = (q: Employees, test: WhereIntent) =>
+			q
+				.columns(['id', caseWhen(test, literal(1)).else(literal(0)).as('x')])
+				.dump();
+		const sql = (from: string, presence: string, test: string) =>
+			`SELECT employees.id, CASE WHEN ${test} THEN 1 ELSE 0 END AS x${presence} FROM employees${from}`;
+		const FORMS: readonly [
+			string,
+			(name: string) => WhereIntent,
+			(column: string) => string,
+			readonly unknown[],
+		][] = [
+			['a compared operand', (r) => eq(exprRef(r), 5), (c) => `${c} = $1`, [5]],
+			['a null test', (r) => eq(exprRef(r), null), (c) => `${c} IS NULL`, []],
+			['not()', (r) => not(eq(exprRef(r), 5)), (c) => `NOT (${c} = $1)`, [5]],
+			[
+				'not() twice',
+				(r) => not(not(eq(exprRef(r), 5))),
+				(c) => `NOT (NOT (${c} = $1))`,
+				[5],
+			],
+			[
+				'a right operand',
+				(r) => eq('points', exprRef(r)),
+				(c) => `employees.points = ${c}`,
+				[],
+			],
+		];
+
+		it.each(FORMS)(
+			'exprRef() of a path reads its branch, as %s',
+			(_n, test, out, params) => {
+				for (const [branch, alias] of [
+					['manager', 'mentor'],
+					['buddy', 'mentor_1'],
+				])
+					expect(when(both(), test(`${branch}.mentor.points`))).toMatchObject({
+						sql: sql(BOTH, TWO, out(`${alias}.points`)),
+						params,
+					});
+				expect(() => when(both(), test('mentor.points'))).toThrow(
+					new Error(SEVERAL),
+				);
+				// With one branch the bare name keeps its SQL, and the path is the same.
+				for (const name of ['mentor.points', 'manager.mentor.points'])
+					expect(
+						when(through('manager')(employees()), test(name)),
+					).toMatchObject({
+						sql: sql(MANAGER, ONE, out('mentor.points')),
+						params,
+					});
+			},
+		);
+
+		it('refuses the bare name and the typed path as a field', () => {
+			for (const field of [
+				'mentor.points',
+				staff.tables.employees.mentor.points,
+			])
+				for (const [q, answers] of [
+					[through('manager')(employees()), true],
+					[both(), false],
+				] as const) {
+					const read = () => when(q, eq(field as string, 5));
+					if (answers)
+						expect(read()).toMatchObject({
+							sql: sql(MANAGER, ONE, 'mentor.points = $1'),
+							params: [5],
+						});
+					else expect(read).toThrow(new Error(SEVERAL));
+				}
+		});
+
+		it('a path written as a string asks whether the row exists', () => {
+			expect(when(both(), eq('buddy.mentor.points', 5))).toMatchObject({
+				sql: sql(
+					BOTH,
+					TWO,
+					'EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE buddy.mentor_id = employees_exists_0.id AND employees_exists_0.points = $1)',
+				),
+				params: [5],
+			});
+		});
+
+		it('reads the include of the root that has the name, in both orders', () => {
+			for (const { query, from, presence, alias } of OWN)
+				for (const test of [
+					eq('mentor.points', 5),
+					eq(exprRef('mentor.points'), 5),
+				])
+					expect(when(query(), test)).toMatchObject({
+						sql: sql(from, presence, `${alias}.points = $1`),
+						params: [5],
+					});
+		});
 	});
 
 	it('refuses a typed path that two branches join, in ORDER BY', () => {

@@ -1,11 +1,13 @@
 import {
 	and,
+	batchValues,
 	caseWhen,
 	createOrm,
 	eq,
 	exprRef,
 	fn,
 	fullTextSearch,
+	inSubquery,
 	isNull,
 	literal,
 	plan as nativePlan,
@@ -18,6 +20,7 @@ import {
 	ref,
 	SubqueryExpression,
 	schema,
+	subquery,
 } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 /**
@@ -790,12 +793,13 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 					.dump();
 				return { sql, params };
 			};
-			const expected = {
-				sql: 'SELECT uses.id, file_1.id AS "files.id", file_1.id AS __dbsp_presence_files FROM uses JOIN audit AS file ON uses.id = file.id LEFT JOIN files AS file_1 ON uses."fileId" = file_1.id WHERE file.id = $1',
+			const reading = (range: string) => ({
+				sql: `SELECT uses.id, file_1.id AS "files.id", file_1.id AS __dbsp_presence_files FROM uses JOIN audit AS file ON uses.id = file.id LEFT JOIN files AS file_1 ON uses."fileId" = file_1.id WHERE ${range}.id = $1`,
 				params: [5],
-			};
-			expect(dump(eq('file.id', 5))).toEqual(expected);
-			expect(dump(eq(db.tables.uses.file.id, 5))).toEqual(expected);
+			});
+			expect(dump(eq('file.id', 5))).toEqual(reading('file'));
+			// A typed path names the relation, not the alias.
+			expect(dump(eq(db.tables.uses.file.id, 5))).toEqual(reading('file_1'));
 		});
 
 		it('keeps the table name of an include beside a relation of that name', () => {
@@ -999,21 +1003,128 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				});
 			});
 
-			it('reads a typed path in the first of two other branches', () => {
+			it('refuses a typed path that two other branches join', () => {
 				const mentor = { relation: 'mentor', ...left };
-				const { sql, params } = query()
+				const read = query()
 					.include('manager', { ...left, include: [mentor] })
 					.include('employees', { ...left, include: [mentor] })
 					.include('team', {
 						...left,
 						where: eq(staff.tables.employees.mentor.id, 5),
-					})
-					.dump();
-				expect({ sql, params }).toEqual({
-					sql: 'SELECT employees.id, manager.id AS "manager.id", manager.id AS __dbsp_presence_manager, mentor.id AS "manager.mentor.id", mentor.id AS "__dbsp_presence_manager.mentor", employees_1.id AS "employees.id", employees_1.id AS __dbsp_presence_employees, mentor_1.id AS "employees.mentor.id", mentor_1.id AS "__dbsp_presence_employees.mentor", team.id AS "team.id", team.id AS __dbsp_presence_team FROM employees LEFT JOIN employees AS manager ON employees."managerId" = manager.id LEFT JOIN employees AS mentor ON manager."mentorId" = mentor.id LEFT JOIN employees AS employees_1 ON employees."selfId" = employees_1.id LEFT JOIN employees AS mentor_1 ON employees_1."mentorId" = mentor_1.id LEFT JOIN teams AS team ON employees."teamId" = team.id WHERE mentor.id = $1',
-					params: [5],
-				});
+					});
+				expect(() => read.dump()).toThrow(
+					new Error(
+						"WHERE qualifier 'mentor' is joined by several includes. Write the path of one: 'employees.mentor', 'manager.mentor'. Their aliases are 'mentor', 'mentor_1'.",
+					),
+				);
 			});
+
+			describe.each([
+				['manager', 'employees'],
+				['employees', 'manager'],
+			] as const)(
+				'two branches join mentor, %s then %s (#1439)',
+				(...order) => {
+					const JOIN = {
+						manager: 'employees."managerId" = manager.id',
+						employees: 'employees."selfId" = employees_1.id',
+					};
+					const ALIAS = { manager: 'manager', employees: 'employees_1' };
+					// The first branch written takes the alias `mentor`.
+					const mentorOf = (branch: 'manager' | 'employees') =>
+						branch === order[0] ? 'mentor' : 'mentor_1';
+					const bare = {
+						join: 'left',
+						select: { type: 'fields', fields: [] },
+					} as const;
+					const read = (where: Where | PredicateExpressionRef) =>
+						query()
+							.include(order[0], {
+								...bare,
+								include: [{ relation: 'mentor', ...bare }],
+							})
+							.include(order[1], {
+								...bare,
+								include: [{ relation: 'mentor', ...bare }],
+							})
+							.include('team', { ...bare, where })
+							.dump();
+					const sql = (filter: string) => {
+						const presence = order.map(
+							(branch) =>
+								`, ${ALIAS[branch]}.id AS __dbsp_presence_${branch}, ${mentorOf(branch)}.id AS "__dbsp_presence_${branch}.mentor"`,
+						);
+						const joins = order.map(
+							(branch) =>
+								` LEFT JOIN employees AS ${ALIAS[branch]} ON ${JOIN[branch]} LEFT JOIN employees AS ${mentorOf(branch)} ON ${ALIAS[branch]}."mentorId" = ${mentorOf(branch)}.id`,
+						);
+						return `SELECT employees.id${presence.join('')}, team.id AS __dbsp_presence_team FROM employees${joins.join('')} LEFT JOIN teams AS team ON employees."teamId" = team.id WHERE ${filter}`;
+					};
+					const FORMS: readonly [
+						string,
+						(name: string) => Where | PredicateExpressionRef,
+						(column: string) => string,
+						readonly unknown[],
+					][] = [
+						['a field', (name) => eq(name, 5), (c) => `${c} = $1`, [5]],
+						[
+							'an operand',
+							(name) => eq('id', exprRef(name)),
+							(c) => `team.id = ${c}`,
+							[],
+						],
+						[
+							'the field of a CASE test',
+							(name) =>
+								op(
+									'=',
+									caseWhen(eq(name, 5), literal(1)).else(literal(0)),
+									literal(1),
+								),
+							(c) => `CASE WHEN ${c} = $1 THEN 1 ELSE 0 END = 1`,
+							[5],
+						],
+						[
+							'the operand of a CASE test',
+							(name) =>
+								op(
+									'=',
+									caseWhen(eq(exprRef(name), 5), literal(1)).else(literal(0)),
+									literal(1),
+								),
+							(c) => `CASE WHEN ${c} = $1 THEN 1 ELSE 0 END = 1`,
+							[5],
+						],
+					];
+
+					it.each(FORMS)(
+						'reads the path of each as %s',
+						(_n, where, filter, params) => {
+							for (const branch of order)
+								expect(read(where(`${branch}.mentor.id`))).toMatchObject({
+									sql: sql(filter(`${mentorOf(branch)}.id`)),
+									params,
+								});
+						},
+					);
+
+					it.each(FORMS)('refuses the bare relation as %s', (_n, where) => {
+						expect(() => read(where('mentor.id'))).toThrow(
+							new Error(
+								"WHERE qualifier 'mentor' is joined by several includes. Write the path of one: 'employees.mentor', 'manager.mentor'.",
+							),
+						);
+					});
+
+					it('refuses the typed path', () => {
+						expect(() => read(eq(staff.tables.employees.mentor.id, 5))).toThrow(
+							new Error(
+								"WHERE qualifier 'mentor' is joined by several includes. Write the path of one: 'employees.mentor', 'manager.mentor'. Their aliases are 'mentor', 'mentor_1'.",
+							),
+						);
+					});
+				},
+			);
 
 			it('resolves a sibling written in a later call', () => {
 				const { sql, params } = query()
@@ -1056,12 +1167,18 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 			});
 
 			it.each([
-				['employees', 'text', eq('employees.id', 5)],
-				['mentor', 'text', eq('employees.id', 5)],
-				['mentor', 'a typed path', eq(staff.tables.employees.employees.id, 5)],
+				['the root', 'employees', 'text', eq('employees.id', 5), 'employees'],
+				['the root', 'mentor', 'text', eq('employees.id', 5), 'employees'],
+				[
+					'the include',
+					'mentor',
+					'a typed path',
+					eq(staff.tables.employees.employees.id, 5),
+					'employees_1',
+				],
 			] as const)(
-				'keeps the root ahead of an include with its name, in a filter of %s written as %s',
-				(filtered, _form, predicate) => {
+				'reads %s, when both have the name, in a filter of %s written as %s',
+				(_read, filtered, _form, predicate, range) => {
 					const where = { where: predicate };
 					const { sql, params } = query()
 						.include('employees', {
@@ -1071,7 +1188,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 						.include('mentor', { ...left, ...(filtered === 'mentor' && where) })
 						.dump();
 					expect({ sql, params }).toEqual({
-						sql: 'SELECT employees.id, employees_1.id AS "employees.id", employees_1.id AS __dbsp_presence_employees, mentor.id AS "mentor.id", mentor.id AS __dbsp_presence_mentor FROM employees LEFT JOIN employees AS employees_1 ON employees."selfId" = employees_1.id LEFT JOIN employees AS mentor ON employees."mentorId" = mentor.id WHERE employees.id = $1',
+						sql: `SELECT employees.id, employees_1.id AS "employees.id", employees_1.id AS __dbsp_presence_employees, mentor.id AS "mentor.id", mentor.id AS __dbsp_presence_mentor FROM employees LEFT JOIN employees AS employees_1 ON employees."selfId" = employees_1.id LEFT JOIN employees AS mentor ON employees."mentorId" = mentor.id WHERE ${range}.id = $1`,
 						params: [5],
 					});
 				},
@@ -1187,6 +1304,360 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 		expect({ sql, params }).toEqual({
 			sql: 'WITH users AS (SELECT t.id AS id, t."scoreValue" AS "scoreValue", t.score_value AS score_value, t.status AS status FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "scoreValue", pg_catalog.unnest(CAST($3 AS int4[])) AS score_value, pg_catalog.unnest(CAST($4 AS text[])) AS status) AS t) SELECT posts.*, author.id AS "author.id", author."scoreValue" AS "author.scoreValue", author.score_value AS "author.score_value", author.status AS "author.status", author.id AS __dbsp_presence_author FROM posts LEFT JOIN users AS author ON posts.author_id = author.id WHERE author."scoreValue" = $5 AND author.status = $6',
 			params: [[5], [8], [9], ['active'], 8, 'active'],
+		});
+	});
+
+	describe('over a query-local source with the name of a table (#1439)', () => {
+		const db = schema({
+			users: { id: { type: 'integer', primaryKey: true }, score: 'integer' },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				authorId: ref('users', { as: 'author' }),
+			},
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgCompileOnlyAdapter({ model: db.model }),
+		});
+		const author = (where: WhereIntent) =>
+			({
+				join: 'left',
+				select: { type: 'fields', fields: [] },
+				where,
+			}) as const;
+		const presence = 'posts.id, author.id AS __dbsp_presence_author FROM posts';
+
+		const ranked = (where: WhereIntent) =>
+			orm
+				.withCte('users')
+				.fromUnnest({ id: [1], rank: [7] }, { id: 'int4', rank: 'int4' })
+				.query(
+					orm.select('posts').columns(['id']).include('author', author(where)),
+				)
+				.dump();
+		const rankedSql = (filter: string) =>
+			`WITH users AS (SELECT t.id AS id, t.rank AS rank FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS rank) AS t) SELECT ${presence} LEFT JOIN users AS author ON posts."authorId" = author.id WHERE ${filter}`;
+
+		it.each([
+			['its column', eq('rank', 7), 'author.rank = $3', [7]],
+			['its qualified column', eq('author.rank', 7), 'author.rank = $3', [7]],
+			[
+				'its column in an IN body',
+				inSubquery('id', subquery('users').select('rank')),
+				'author.id = ANY (SELECT users_subq_1.rank FROM users AS users_subq_1)',
+				[],
+			],
+		] as const)('reads %s', (_name, where, filter, parameters) => {
+			expect(ranked(where)).toMatchObject({
+				sql: rankedSql(filter),
+				params: [[1], [7], ...parameters],
+			});
+		});
+
+		it('refuses a column that only the table has', () => {
+			expect(() => ranked(eq('score', 7))).toThrow(
+				new Error(
+					"Local relation 'author' does not project expression column 'score'.",
+				),
+			);
+			expect(() =>
+				ranked(inSubquery('id', subquery('users').select('score'))),
+			).toThrow(
+				new Error(
+					"Local relation 'users_subq_1' does not project expression column 'score'.",
+				),
+			);
+		});
+
+		it('refuses in plan() a column that the declared table lacks', () => {
+			expect(() =>
+				orm
+					.select('posts')
+					.columns(['id'])
+					.include('author', author(eq('rank', 7)))
+					.plan(),
+			).toThrow(
+				new Error(
+					"Declared column 'users.rank' is absent from the physical model.",
+				),
+			);
+		});
+
+		it('sends the column of a joined SELECT * as written', () => {
+			for (const column of ['score', 'unknown'])
+				expect(
+					orm
+						.withCte('star')
+						.as((q) => q.select('users'))
+						.query((q) =>
+							q
+								.select('posts')
+								.columns(['id'])
+								.join('star', { on: eq('posts.id', exprRef('star.id')) })
+								.include('author', author(eq(`star.${column}`, 7))),
+						)
+						.dump(),
+				).toMatchObject({
+					sql: `WITH star AS (SELECT users.* FROM users) SELECT ${presence} JOIN star AS star ON posts.id = star.id LEFT JOIN users AS author ON posts."authorId" = author.id WHERE star.${column} = $1`,
+					params: [7],
+				});
+		});
+
+		it('reads the output of a joined batch and refuses another', () => {
+			const read = (where: WhereIntent) =>
+				orm
+					.select('posts')
+					.columns(['id'])
+					.join(
+						batchValues([[1], [7]], ['id', 'rank'], ['int4', 'int4'], {
+							alias: 'batch',
+						}),
+						{ on: eq('posts.id', exprRef('batch.id')) },
+					)
+					.include('author', author(where))
+					.dump();
+			expect(read(eq('batch.rank', 7))).toMatchObject({
+				sql: `SELECT ${presence} JOIN (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS int4[])) AS rank) AS batch ON posts.id = batch.id LEFT JOIN users AS author ON posts."authorId" = author.id WHERE batch.rank = $1`,
+				params: [7, [1], [7]],
+			});
+			expect(() => read(eq('batch.score', 7))).toThrow(
+				new Error(
+					"Local relation 'batch' does not project expression column 'score'.",
+				),
+			);
+		});
+	});
+
+	describe('a typed path names a relation, never the root (#1813)', () => {
+		const db = schema({
+			sites: {
+				id: { type: 'integer', primaryKey: true },
+				departmentId: ref('department', { as: 'department', inverse: 'sites' }),
+			},
+			department: {
+				id: { type: 'integer', primaryKey: true },
+				name: 'string',
+				leadId: ref('employees', { as: 'lead', inverse: 'leads' }),
+				deputyId: ref('employees', { as: 'deputy', inverse: 'deputizes' }),
+			},
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				departmentId: ref('department', {
+					as: 'department',
+					inverse: 'head',
+					unique: true,
+				}),
+				homeId: ref('department', { as: 'home', inverse: 'residents' }),
+				siteId: ref('sites', { as: 'site', inverse: 'staff' }),
+				mateId: ref('employees', {
+					nullable: true,
+					roles: { parent: 'mate', children: 'mates' },
+				}),
+			},
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgCompileOnlyAdapter({ model: db.model }),
+		});
+		const none = {
+			join: 'left',
+			select: { type: 'fields', fields: [] },
+		} as const;
+		const { employees } = orm.tables;
+		const typed = { where: eq(employees.department.name, 'x') };
+		const text = { where: eq('department.name', 'x') };
+		const departments = () => orm.select('department').columns(['id']);
+		const staff = () => orm.select('employees').columns(['id']);
+		const inner = { relation: 'department', ...none } as const;
+		const filterOf = (query: { dump(): { sql: string } }) =>
+			query.dump().sql.replace(/^.* WHERE /, '');
+		const NONE =
+			"WHERE path 'department.name' starts at table 'employees', from which this query joins no 'department'. Include 'department' to read it.";
+		const ROOT =
+			" To read the root of the query, write 'department.name' as a string.";
+		const SEVERAL =
+			"WHERE qualifier 'department' is joined by several includes. Write the path of one: 'deputy.department', 'lead.department'. Their aliases are 'department_1', 'department_2'.";
+
+		it('reads the department joined by the include itself', () => {
+			expect(
+				departments()
+					.include('lead', {
+						...none,
+						include: [{ ...inner, ...typed }],
+					})
+					.dump(),
+			).toMatchObject({
+				sql: 'SELECT department.id, lead.id AS __dbsp_presence_lead, department_1.id AS "__dbsp_presence_lead.department" FROM department LEFT JOIN employees AS lead ON department."leadId" = lead.id LEFT JOIN department AS department_1 ON lead."departmentId" = department_1.id WHERE department_1.name = $1',
+				params: ['x'],
+			});
+		});
+
+		it('reads the only one that another branch joins', () => {
+			expect(
+				departments()
+					.include('lead', { ...none, include: [inner] })
+					.include('deputy', { ...none, ...typed })
+					.dump(),
+			).toMatchObject({
+				sql: 'SELECT department.id, lead.id AS __dbsp_presence_lead, department_1.id AS "__dbsp_presence_lead.department", deputy.id AS __dbsp_presence_deputy FROM department LEFT JOIN employees AS lead ON department."leadId" = lead.id LEFT JOIN department AS department_1 ON lead."departmentId" = department_1.id LEFT JOIN employees AS deputy ON department."deputyId" = deputy.id WHERE department_1.name = $1',
+				params: ['x'],
+			});
+		});
+
+		it('refuses two other branches, also beside a join', () => {
+			const read = (q: ReturnType<typeof departments>) =>
+				q
+					.include('lead', { ...none, include: [inner] })
+					.include('deputy', { ...none, include: [inner] })
+					.include('head', { ...none, ...typed });
+			expect(() => read(departments()).dump()).toThrow(new Error(SEVERAL));
+			expect(() =>
+				read(
+					departments().join('lead.department', {
+						as: ['l', 'd'],
+					}) as unknown as ReturnType<typeof departments>,
+				).dump(),
+			).toThrow(new Error(SEVERAL));
+		});
+
+		it('refuses a relation that nothing joins, the one-to-one inverse included', () => {
+			for (const relation of ['lead', 'head'] as const) {
+				expect(() =>
+					departments()
+						.include(relation, { ...none, ...typed })
+						.dump(),
+				).toThrow(new Error(NONE + ROOT));
+				expect(
+					filterOf(departments().include(relation, { ...none, ...text })),
+				).toBe('department.name = $1');
+			}
+			// The root is not named like the relation: only an include reads it.
+			expect(() =>
+				staff()
+					.include('mate', { ...none, ...typed })
+					.dump(),
+			).toThrow(new Error(NONE));
+		});
+
+		it.each([
+			['an include', 'department'],
+			['a relation join', 'dep'],
+			['a join with on', 'department'],
+		] as const)('reads %s from the root employees', (join, alias) => {
+			const query = {
+				'an include': (where: object) =>
+					staff()
+						.include('department', none)
+						.include('mate', { ...none, ...where }),
+				'a relation join': (where: object) =>
+					staff()
+						.join('department', { as: 'dep' })
+						.include('mate', { ...none, ...where }),
+				'a join with on': (where: object) =>
+					staff()
+						.join('department', {
+							as: 'department',
+							on: eq('employees.departmentId', exprRef('department.id')),
+						})
+						.include('mate', { ...none, ...where }),
+			}[join];
+			expect(filterOf(query(typed))).toBe(`${alias}.name = $1`);
+			expect(filterOf(query(text))).toBe(`${alias}.name = $1`);
+		});
+
+		it('reads the include beside a join of the same relation, in both orders', () => {
+			const include = (q: ReturnType<typeof staff>) =>
+				q.include('department', none).include('mate', { ...none, ...typed });
+			const join = (q: ReturnType<typeof staff>) =>
+				q.join('department', { as: 'dep' }) as unknown as typeof q;
+			expect(filterOf(include(join(staff())))).toBe('department.name = $1');
+			expect(filterOf(join(include(staff()) as never))).toBe(
+				'department.name = $1',
+			);
+			// The include of another branch also comes before the join.
+			expect(
+				filterOf(
+					join(staff())
+						.include('mate', { ...none, include: [inner] })
+						.include('home', { ...none, ...typed }),
+				),
+			).toBe('department.name = $1');
+		});
+
+		it('reads the department on the line from the root although another branch joins one', () => {
+			expect(
+				filterOf(
+					staff()
+						.include('mate', { ...none, include: [inner] })
+						.include('department', { ...none, ...typed }),
+				),
+			).toBe('department_1.name = $1');
+		});
+
+		it('reads the branch that starts from its table, beside one from another', () => {
+			const read = (...order: ('mate' | 'site')[]) => {
+				let query = staff();
+				for (const relation of order)
+					query = query.include(relation, {
+						...none,
+						include: [inner],
+					}) as typeof query;
+				return filterOf(query.include('home', { ...none, ...typed }));
+			};
+			expect(read('mate', 'site')).toBe('department.name = $1');
+			expect(read('site', 'mate')).toBe('department_1.name = $1');
+		});
+
+		it('keeps the refusals of two joins or includes that claim one name', () => {
+			const mate = { ...none, ...typed };
+			expect(() =>
+				staff()
+					.join('department')
+					.include('department', none)
+					.include('mate', mate)
+					.dump(),
+			).toThrow(
+				new Error(
+					"Join alias 'department' conflicts with include 'department'. Choose a different join alias.",
+				),
+			);
+			expect(() =>
+				staff()
+					.join('department', { as: 'd' })
+					.join('home', { as: 'd' })
+					.include('mate', mate)
+					.dump(),
+			).toThrow(new Error("Query scope already binds qualifier 'd'."));
+			expect(() =>
+				staff()
+					.join('department', { as: 'a' })
+					.join('department', { as: 'b' })
+					.include('mate', mate)
+					.dump(),
+			).toThrow(
+				new Error(
+					"WHERE qualifier 'department' is ambiguous between 'a', 'b'.",
+				),
+			);
+		});
+
+		it('reads a join with on by the name of the relation, not by its table', () => {
+			const home = (as: string) =>
+				staff()
+					.join('department', {
+						as,
+						on: eq('employees.homeId', exprRef(`${as}.id`)),
+					})
+					.include('mate', {
+						...none,
+						where: eq(employees.home.name, 'x'),
+					});
+			expect(filterOf(home('home'))).toBe('home.name = $1');
+			expect(() => home('dep').dump()).toThrow(
+				new Error(
+					"WHERE path 'home.name' starts at table 'employees', from which this query joins no 'home'. Include 'home' to read it.",
+				),
+			);
 		});
 	});
 

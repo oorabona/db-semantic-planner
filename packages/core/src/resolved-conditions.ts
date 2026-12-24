@@ -55,6 +55,12 @@ import {
 import { containsOriginRefs } from './path-ref-scan.js';
 import { planNestedSelect } from './planner.js';
 import {
+	ambiguousQualifierMessage,
+	invisibleQualifierMessage,
+	PATH_IN_CASE_TEST,
+} from './range-refusals.js';
+import type { RelationRanges } from './relation-ranges.js';
+import {
 	getRelationalReadPolicy,
 	registerOuterOperandModel,
 	retainRelationalReadPolicy,
@@ -465,18 +471,17 @@ export function resolveConditionContext(
 		readonly firstJoinByQualifier?: ReadonlyMap<string, number>;
 		readonly intentIndex?: number;
 		readonly include?: boolean;
-		/**
-		 * The range that a qualifier declares in an include predicate, when the
-		 * range whose alias it matches only got that alias by generation.
-		 * `fromTable` is the table that a typed relation path starts at.
-		 */
-		readonly declaredInclude?: (
-			qualifier: string,
-			matched: ResolvedRange,
-			fromTable: string | undefined,
-		) => ResolvedRange | undefined;
+		/** The ranges that relations join in this query. */
+		readonly relations?: RelationRanges;
+		/** The include that holds the condition: its key, its range, then its sources. */
+		readonly includeOf?: {
+			readonly publicKey: string;
+			readonly line: readonly ResolvedRange[];
+		};
 		readonly aliasState?: { count: number };
 		readonly outerQualifiers?: readonly ReadonlyMap<string, ResolvedRange>[];
+		/** The ranges that relations join in each enclosing scope. */
+		readonly outerRelations?: readonly (RelationRanges | undefined)[];
 		readonly label?: string;
 		/** HAVING's aggregate aliases, read at HAVING's own level only. */
 		readonly havingAliases?: ReadonlyMap<string, HavingAggregate>;
@@ -691,10 +696,28 @@ export function resolveConditionContext(
 		readonly ResolvedRange[],
 		ReadonlyMap<string, ResolvedRange>
 	>();
+	const relationsOf = new Map<
+		readonly ResolvedRange[],
+		RelationRanges | undefined
+	>([[rootScope, mode?.relations]]);
 	for (const [index, scope] of enclosing.entries()) {
 		const qualifiers = mode?.outerQualifiers?.[index];
 		if (qualifiers) writtenQualifiers.set(scope, qualifiers);
+		relationsOf.set(scope, mode?.outerRelations?.[index]);
 	}
+	/**
+	 * The ranges a name written in `scope` may find by relation: in the condition
+	 * of an include, in a CASE test, and through outerRef().
+	 */
+	const relationsIn = (
+		scope: readonly ResolvedRange[],
+		outer: boolean,
+	): RelationRanges | undefined => {
+		if (outer) return relationsOf.get(scope);
+		return scope === visible && (mode?.include || label === 'CASE WHEN')
+			? mode?.relations
+			: undefined;
+	};
 	if (mode?.include)
 		writtenQualifiers.set(visible, new Map([[root.table, root]]));
 	let includeQualifierScope: 'alias-first' | 'legacy' | 'visible' =
@@ -718,14 +741,39 @@ export function resolveConditionContext(
 			!visible.some((range) => range.alias === qualifier)
 		)
 			throw new Error(
-				`${currentLabel()} qualifier '${qualifier}' is not visible in this query.`,
+				invisibleQualifierMessage(`${currentLabel()} qualifier`, qualifier),
 			);
+	};
+	/**
+	 * The range that a name declares when the alias it matches was generated for
+	 * an include: that include may only share the name. In the condition of an
+	 * include, the name is the key of that include, then a relation joined from
+	 * its source, then from each enclosing source. In a CASE test and in
+	 * outerRef() it is the path of an include of the root.
+	 */
+	const joinedRange = (
+		name: string,
+		relations: RelationRanges,
+		outer: boolean,
+	): ResolvedRange | undefined => {
+		const include = outer ? undefined : mode?.includeOf;
+		const line = include?.line;
+		if (name === include?.publicKey) return line![0];
+		const declared = line
+			? relations.from(line.slice(1), name)
+			: relations.at(name);
+		if (!declared)
+			relations.assertOneBranch(
+				`${outer ? 'outerRef' : currentLabel()} qualifier`,
+				name,
+				line || outer ? '' : PATH_IN_CASE_TEST,
+			);
+		return declared;
 	};
 	const matchQualifier = (
 		qualifier: string,
 		scope: readonly ResolvedRange[],
 		outer: boolean,
-		fromTable?: string,
 	): ResolvedRange | undefined => {
 		assertQualifierVisible(qualifier, scope);
 		// A named range takes precedence in include comparisons. Legacy scopes
@@ -735,9 +783,10 @@ export function resolveConditionContext(
 		const bound = rule === 'legacy' ? written() : undefined;
 		if (bound) return bound;
 		const matched = scope.find((r) => r.alias === qualifier);
+		const relations = relationsIn(scope, outer);
 		const exact =
-			(matched && !outer && scope === visible
-				? mode?.declaredInclude?.(qualifier, matched, fromTable)
+			(matched && relations?.isIncluded(matched)
+				? joinedRange(qualifier, relations, outer)
 				: undefined) ??
 			matched ??
 			(rule === 'alias-first' ? written() : undefined);
@@ -745,12 +794,16 @@ export function resolveConditionContext(
 		const candidates = scope.filter((r) => r.table === qualifier);
 		if (candidates.length > 1)
 			throw new Error(
-				`${outer ? 'outerRef' : currentLabel()} qualifier '${qualifier}' is ambiguous between ${candidates
-					.map((r) => `'${r.alias}'`)
-					.sort()
-					.join(', ')}${outer ? ' in an enclosing query' : ''}.`,
+				ambiguousQualifierMessage(
+					`${outer ? 'outerRef' : currentLabel()} qualifier`,
+					qualifier,
+					candidates.map((r) => r.alias),
+					outer ? ' in an enclosing query' : '',
+				),
 			);
-		return candidates[0];
+		return (
+			candidates[0] ?? (mode?.include ? relations?.at(qualifier) : undefined)
+		);
 	};
 	const column = (
 		name: string,
@@ -766,8 +819,17 @@ export function resolveConditionContext(
 			mode?.include && !outer && dot >= 0
 				? [name.slice(0, dot), name.slice(dot + 1)]
 				: name.split('.');
+		// The path of an include names the row it joins. Its own condition finds it
+		// below, after the names of the query.
+		const joined =
+			!mode?.include && !outer
+				? relationsIn(ranges, false)?.split(name)
+				: undefined;
 		let range = current;
-		if (outer) {
+		if (joined) {
+			range = joined.range;
+			parts.splice(0, parts.length, joined.column);
+		} else if (outer) {
 			if (!enclosing.length)
 				throw new Error('outerRef() requires an enclosing query range.');
 			range = enclosing[0]![0]!;
@@ -775,7 +837,9 @@ export function resolveConditionContext(
 				const qualifier = parts.shift()!;
 				let found: ResolvedRange | undefined;
 				for (const scope of enclosing) {
-					found = matchQualifier(qualifier, scope, true);
+					const path = relationsIn(scope, true)?.split(name);
+					found = path?.range ?? matchQualifier(qualifier, scope, true);
+					if (path) parts.splice(0, parts.length, path.column);
 					if (found) break;
 				}
 				if (!found)
@@ -786,18 +850,32 @@ export function resolveConditionContext(
 			}
 		} else if (parts.length > 1) {
 			const qualifier = parts.shift()!;
-			const found = matchQualifier(qualifier, ranges, false, fromTable);
-			if (found) range = found;
-			else if (mode?.include && includeQualifierScope !== 'visible')
-				range = allocator.bind(qualifier, qualifier);
-			else
+			const line = ranges === visible ? mode?.includeOf?.line : undefined;
+			const found =
+				line && fromTable !== undefined
+					? mode!.relations!.typed(
+							{
+								written,
+								relation: qualifier,
+								table: fromTable,
+								label: currentLabel(),
+							},
+							line,
+						)
+					: matchQualifier(qualifier, ranges, false);
+			if (!found)
 				throw new Error(
-					`${currentLabel()} qualifier '${qualifier}' is not visible in this query.`,
+					invisibleQualifierMessage(`${currentLabel()} qualifier`, qualifier),
 				);
+			range = found;
 		}
 		if (mode?.unreadableRange && range.id === mode.unreadableRange.id)
 			mode.unreadableRange.refuse({ column: written });
-		const rangeModel = mode?.include ? modelFor(range) : undefined;
+		// What a query-local source returns is known where its SQL is written.
+		const rangeModel =
+			mode?.include && range.source === 'declared'
+				? modelFor(range)
+				: undefined;
 		if (
 			mode?.include &&
 			parts.join('.') !== '*' &&
@@ -914,6 +992,7 @@ export function resolveConditionContext(
 		const qualifiers = scopes.map(
 			(scope) => writtenQualifiers.get(scope) ?? new Map(),
 		);
+		const relations = scopes.map((scope) => relationsOf.get(scope));
 		const select = planNestedSelect(
 			query,
 			bodyModel,
@@ -924,6 +1003,7 @@ export function resolveConditionContext(
 					allocator,
 					enclosing: scopes,
 					qualifiers,
+					relations,
 					entryDepth,
 					origin: frame,
 					...(mode?.unreadableRange && {

@@ -30,6 +30,7 @@ import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
 	batchValues,
+	caseWhen,
 	createOrm,
 	eq,
 	every,
@@ -41,6 +42,7 @@ import {
 	inSubquery,
 	isNotNull,
 	like,
+	literal,
 	ModelIRImpl,
 	not,
 	notExists,
@@ -48,12 +50,15 @@ import {
 	or,
 	outerRef,
 	param,
+	rawExists,
 	ref,
+	relationColumn,
 	schema,
 	some,
 	star,
 	subquery,
 } from '@dbsp/core';
+import type { WhereIntent } from '@dbsp/types';
 import type { QueryConfig } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -1692,6 +1697,307 @@ it('keeps delete construction inert and reports a restrictive foreign key', asyn
 // ---------------------------------------------------------------------------
 // #891 slice 3 — a dotted relation path in an aggregate FILTER, real rows
 // ---------------------------------------------------------------------------
+it('reads in a condition the row of the include that a path names (#1439, #1813)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE department (id integer PRIMARY KEY, name text, lead_id integer);
+			INSERT INTO department VALUES (1, 'north', 1), (2, 'south', 2);
+			CREATE TEMP TABLE employees (
+				id integer PRIMARY KEY,
+				points integer,
+				department_id integer,
+				manager_id integer,
+				buddy_id integer,
+				mentor_id integer
+			);
+			INSERT INTO employees VALUES
+				(1, 10, 2, 3, 4, NULL),
+				(2, 20, 1, 4, 3, NULL),
+				(7, 70, 1, 8, NULL, 8),
+				(3, 30, NULL, NULL, NULL, 5),
+				(4, 40, NULL, NULL, NULL, 6),
+				(8, 80, NULL, NULL, NULL, NULL),
+				(5, 5, NULL, NULL, NULL, NULL),
+				(6, 2, NULL, NULL, NULL, NULL);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const self = <const N extends string>(name: N) =>
+			ref('employees', {
+				nullable: true,
+				roles: {
+					parent: name,
+					children: `${name}Of` as const,
+					ancestors: `${name}Up` as const,
+					descendants: `${name}Down` as const,
+				},
+			});
+		const orm = createOrm({
+			schema: schema({
+				department: {
+					id,
+					name: 'string',
+					leadId: ref('employees', { as: 'lead', inverse: 'leads' }),
+				},
+				employees: {
+					id,
+					points: 'integer',
+					departmentId: ref('department', {
+						as: 'department',
+						inverse: 'members',
+						nullable: true,
+					}),
+					managerId: self('manager'),
+					buddyId: self('buddy'),
+					mentorId: self('mentor'),
+				},
+			}),
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			}),
+		});
+		const none = {
+			join: 'left',
+			select: { type: 'fields', fields: [] },
+		} as const;
+		const employees = () => orm.select('employees');
+		type Employees = ReturnType<typeof employees>;
+		const through = (branch: 'manager' | 'buddy') => (q: Employees) =>
+			q.include(branch, none).include(`${branch}.mentor`, none) as Employees;
+		const manager = () => through('manager')(employees());
+		const both = () => through('buddy')(manager());
+		const swapped = () => through('manager')(through('buddy')(employees()));
+		const ids = async (q: { all(): Promise<unknown> }) =>
+			((await q.all()) as { id: number }[]).map((row) => row.id).sort();
+
+		// Employee 1 has a manager whose mentor has 5 points and a buddy whose
+		// mentor has 2; employee 2 the reverse; the manager of 7 has no mentor.
+		for (const query of [both, swapped])
+			for (const [path, expected] of [
+				['manager.mentor.points', [1]],
+				['buddy.mentor.points', [2]],
+			] as const)
+				for (const where of [
+					eq(path, 5),
+					eq(exprRef(path), 5),
+					op(
+						'=',
+						caseWhen(eq(path, 5), literal(1)).else(literal(0)),
+						literal(1),
+					),
+				])
+					await expect(
+						ids(
+							query()
+								.columns(['id'])
+								.include('department', { ...none, where }),
+						),
+					).resolves.toEqual(expected);
+
+		const test = async (q: Employees, condition: WhereIntent) =>
+			(
+				(await q
+					.columns([
+						'id',
+						caseWhen(condition, literal(1)).else(literal(0)).as('x'),
+					])
+					.where(inArray('id', [1, 2, 7]))
+					.orderBy('employees.id')
+					.all()) as unknown as { x: number }[]
+			).map((row) => row.x);
+		for (const [condition, expected] of [
+			[(r: string) => eq(exprRef(r), 5), [1, 0, 0]],
+			[(r: string) => eq(exprRef(r), null), [0, 0, 1]],
+			[(r: string) => not(eq(exprRef(r), 5)), [0, 1, 0]],
+			[(r: string) => not(not(eq(exprRef(r), 5))), [1, 0, 0]],
+		] as const) {
+			await expect(
+				test(manager(), condition('mentor.points')),
+			).resolves.toEqual(expected);
+			await expect(
+				test(both(), condition('manager.mentor.points')),
+			).resolves.toEqual(expected);
+			await expect(
+				test(swapped(), condition('manager.mentor.points')),
+			).resolves.toEqual(expected);
+		}
+		await expect(
+			test(both(), eq(exprRef('buddy.mentor.points'), 5)),
+		).resolves.toEqual([0, 1, 0]);
+		// As a string, the path asks whether a mentor with 5 points exists: for 7
+		// none does, and not() is then true.
+		await expect(
+			test(both(), not(eq('manager.mentor.points', 5))),
+		).resolves.toEqual([0, 1, 1]);
+
+		// In a body, the path reads the same branch in both orders.
+		for (const query of [both, swapped])
+			for (const [path, expected] of [
+				['manager.mentor.points', [1]],
+				['buddy.mentor.points', [2]],
+			] as const)
+				await expect(
+					ids(
+						query()
+							.columns(['id'])
+							.where(
+								and(
+									inArray('id', [1, 2, 7]),
+									rawExists(
+										subquery('employees').where(
+											and(eq('id', 5), eq('points', outerRef(path))),
+										),
+									),
+								),
+							),
+					),
+				).resolves.toEqual(expected);
+		// The bare name reads the mentor of the row itself, in both orders.
+		const withOwn = [
+			() => manager().include('mentor', none) as Employees,
+			() =>
+				through('manager')(employees().include('mentor', none) as Employees),
+		];
+		for (const query of withOwn) {
+			await expect(test(query(), eq('mentor.points', 80))).resolves.toEqual([
+				0, 0, 1,
+			]);
+			await expect(
+				ids(
+					query()
+						.columns(['id'])
+						.where(
+							rawExists(
+								subquery('employees').where(
+									and(eq('id', 8), eq('id', outerRef('mentor.id'))),
+								),
+							),
+						),
+				),
+			).resolves.toEqual([7]);
+		}
+
+		// relationColumn() and a whole row name an include as the others do. The
+		// operator gives the points of the row, or the number when it has none.
+		await client.query(`
+			CREATE FUNCTION points_or(employees, integer) RETURNS integer
+				LANGUAGE sql AS 'SELECT coalesce($1.points, $2)';
+			CREATE OPERATOR @@@ (LEFTARG = employees, RIGHTARG = integer, FUNCTION = points_or);
+		`);
+		// A column that a path names is in the row of that include.
+		type Points = {
+			readonly x?: number;
+			readonly y?: number;
+			readonly z?: number;
+			readonly manager?: Points | null;
+			readonly buddy?: Points | null;
+			readonly mentor?: Points | null;
+		};
+		const pointsOf = (row: Points): number | null =>
+			row.x ??
+			[row.manager, row.buddy, row.mentor]
+				.map((joined) => (joined ? pointsOf(joined) : null))
+				.find((x) => x !== null) ??
+			null;
+		const read = async (q: Employees, name: string) =>
+			(
+				(await q
+					.columns([
+						'id',
+						relationColumn(name, 'points', 'x'),
+						op('@@@', exprRef(`${name}.*`), literal(-1)).as('y'),
+						subquery('department')
+							.select(op('@@@', exprRef(`${name}.*`), literal(-1)))
+							.where(eq('id', 1))
+							.asExpr('z'),
+					])
+					.where(inArray('id', [1, 2, 7]))
+					.orderBy('employees.id')
+					.all()) as Points[]
+			).map((row) => [pointsOf(row), row.y, row.z]);
+		const ofManager = [
+			[5, 5, 5],
+			[2, 2, 2],
+			[null, -1, -1],
+		];
+		await expect(read(manager(), 'mentor')).resolves.toEqual(ofManager);
+		for (const query of [both, swapped]) {
+			await expect(read(query(), 'manager.mentor')).resolves.toEqual(ofManager);
+			await expect(read(query(), 'buddy.mentor')).resolves.toEqual([
+				[2, 2, 2],
+				[5, 5, 5],
+				[null, -1, -1],
+			]);
+		}
+		for (const query of withOwn)
+			await expect(read(query(), 'mentor')).resolves.toEqual([
+				[null, -1, -1],
+				[null, -1, -1],
+				[80, 80, 80],
+			]);
+
+		// The keys of a cursor sort by the branch that the path names.
+		for (const query of [both, swapped])
+			for (const [path, expected] of [
+				['manager.mentor.points', [2, 1]],
+				['buddy.mentor.points', [1, 2]],
+			] as const) {
+				const sorted = () =>
+					query()
+						.columns(['id'])
+						.where(inArray('id', [1, 2]))
+						.orderBy(path);
+				const first = await sorted().cursorPaginate({ limit: 1 });
+				const second = await sorted().cursorPaginate({
+					cursor: first.nextCursor,
+					limit: 1,
+				});
+				expect(
+					[...first.data, ...second.data].map(
+						(row) => (row as { id: number }).id,
+					),
+				).toEqual(expected);
+			}
+
+		// The lead of north works in south, the lead of south in north.
+		const leads = (where: WhereIntent) =>
+			ids(
+				orm
+					.select('department')
+					.columns(['id'])
+					.include('lead', {
+						...none,
+						include: [{ relation: 'department', ...none, where }],
+					}),
+			);
+		await expect(
+			leads(eq(orm.tables.employees.department.name, 'south')),
+		).resolves.toEqual([1]);
+		// The string names the root, which has that name.
+		await expect(leads(eq('department.name', 'south'))).resolves.toEqual([2]);
+
+		// The rows of the CTE answer, not those of the table of its name.
+		await expect(
+			ids(
+				orm
+					.withCte('department')
+					.fromUnnest(
+						{ id: [1, 2], rank: [7, 9] },
+						{ id: 'int4', rank: 'int4' },
+					)
+					.query(
+						employees()
+							.columns(['id'])
+							.include('department', { ...none, where: eq('rank', 9) }),
+					),
+			),
+		).resolves.toEqual([1]);
+	} finally {
+		client.release(true);
+	}
+});
+
 describe('aggregate FILTER with a dotted relation path counts on real rows (#891 slice 3)', () => {
 	it("counts the users having a post titled like '%draft' (Alice and Carol)", async () => {
 		const adapter = await getTestAdapter();
