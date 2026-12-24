@@ -133,7 +133,7 @@ export interface RefOptions {
 	notValid?: boolean;
 	/** Marks a column-level ref as an explicit primary key column. */
 	isPrimaryKey?: boolean;
-	/** Target schema name (omit for same-schema references) */
+	/** Target schema name (omit for same-schema references). The target table and `references` are then database names, which `dbCasing` does not map. */
 	schema?: string;
 
 	// FK column constraints
