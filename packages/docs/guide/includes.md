@@ -232,27 +232,29 @@ A deep chain costs more than a tree: on a chain of 5,000 rows with every row tes
 
 ### Grouped queries
 
-In `HAVING`, and in the `SELECT` or `ORDER BY` of a grouped query, the condition reads columns of the starting row, and the group must determine each of them:
+A condition evaluated for a whole group, in `HAVING` or in the `SELECT` or `ORDER BY` of a grouped query, reads columns of the starting row, and the group must determine each of them:
 
 - going down (`allReports`), the referenced key;
 - going up (`allManagers`), the referenced key and the link column;
 - any other column the condition itself reads with `outerRef()`.
 
-Grouping by the primary key of the table is always enough. Otherwise PostgreSQL refuses the query: `subquery uses ungrouped column … from outer query`. For a computation over the matching rows only, put the condition in `where`; this changes what an aggregate counts. For the first level only, use the direct role, such as `exists('manager')`; a row that is its own parent then matches itself.
+Group by these columns. Grouping by the primary key of a table covers every column of that table, but not those of a CTE or of a joined table. Otherwise PostgreSQL refuses the query: `subquery uses ungrouped column … from outer query`. A condition inside the argument or the `FILTER` of an aggregate is evaluated for each input row, so this rule does not apply to it.
+
+For a computation over the matching rows only, put the condition in `where`; this changes what an aggregate counts. For the first level only, use the direct role, such as `exists('manager')`; a row that is its own parent then matches itself.
 
 ### Concurrent changes
 
-An `UPDATE` or `DELETE` reads the hierarchy of its snapshot: as it was when the statement began under `READ COMMITTED`, and when the transaction first read or wrote under the two stricter levels. What happens when another transaction commits a change of the hierarchy while the statement runs:
+An `UPDATE` or `DELETE` walks the hierarchy of its snapshot, taken when the statement begins under `READ COMMITTED`, and at the first query of the transaction under the two stricter levels. What happens when another transaction commits a change of the hierarchy while the statement runs:
 
 | Isolation level | It changed a row in between | It changed the row being written |
 |-----------------|-----------------------------|----------------------------------|
-| `READ COMMITTED` | Not seen: the statement acts as if it had run first | The `recursive-per-row` form can write the row although it no longer matches |
-| `REPEATABLE READ` | Not seen: the statement acts as if it had run first | SQLSTATE `40001` |
-| `SERIALIZABLE` | The statement acts as if it had run first, or fails with `40001` when no order of the two transactions explains both | SQLSTATE `40001` |
+| `READ COMMITTED` | Not seen | PostgreSQL tests the condition again with the new version of that row and the old version of the others; the `recursive-per-row` form can write the row although it no longer matches |
+| `REPEATABLE READ` | Not seen | SQLSTATE `40001` |
+| `SERIALIZABLE` | Not seen, or `40001` when PostgreSQL detects a possible conflict between the two transactions | SQLSTATE `40001` |
 
 After a `40001`, from a statement or from the `COMMIT`, run the whole transaction again. Rows given by `RETURNING` before a failed `COMMIT` were not written.
 
-To act on the latest hierarchy and keep it unchanged until the transaction ends, run `LOCK TABLE … IN SHARE ROW EXCLUSIVE MODE` as the first statement of the transaction, on the table that holds the hierarchy, which may not be the table written.
+To act on the latest hierarchy and keep it unchanged until the transaction ends, run `LOCK TABLE … IN SHARE ROW EXCLUSIVE MODE` as the first statement of the transaction, on the table that holds the hierarchy, which may not be the table written. The role needs more than `SELECT` on that table, such as `UPDATE` or `DELETE`.
 
 ---
 
