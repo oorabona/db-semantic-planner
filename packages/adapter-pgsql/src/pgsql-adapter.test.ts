@@ -3280,7 +3280,9 @@ describe('PgAdapter', () => {
 			const adapter = createPgAdapter(pool, { model: mutationTestModel });
 
 			const intent = {
+				type: 'update',
 				table: 'users',
+				allowAll: true,
 				set: { name: 'Bob' },
 			} as any;
 
@@ -3295,7 +3297,9 @@ describe('PgAdapter', () => {
 			const adapter = createPgAdapter(pool, { model: mutationTestModel });
 
 			const intent = {
+				type: 'delete',
 				table: 'users',
+				allowAll: true,
 			} as any;
 
 			const compiled = adapter.compileDelete(intent);
@@ -3353,7 +3357,9 @@ describe('PgAdapter', () => {
 			const adapter = createPgAdapter(pool, { model });
 
 			const intent = {
+				type: 'update',
 				table: 'priceTiers',
+				allowAll: true,
 				set: { name: 'Updated Tier', quantityRange: '[10,100)' },
 			} as any;
 

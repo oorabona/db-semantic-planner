@@ -1361,7 +1361,7 @@ All errors have a `code` property for programmatic handling and a `name` propert
 | `AmbiguousRelationError` | `DBSP_E003` | Strict mode + ambiguous relation |
 | `RelationNotFoundError` | `DBSP_E004` | Requested relation doesn't exist |
 | `InvalidOperationError` | `DBSP_E005` | Malformed operation |
-| `UnsafeOperationError` | `DBSP_E006` | `update()`/`delete()` without WHERE |
+| `UnsafeOperationError` | `DBSP_E006` | `update()`/`delete()` without WHERE, or an update/delete intent given to `PgAdapter` with neither `where` nor `allowAll: true` |
 | `TableNotFoundError` | `DBSP_E007` | Table not in schema |
 | `ColumnNotFoundError` | `DBSP_E008` | Column not on table |
 
