@@ -2909,7 +2909,7 @@ function isAutoUniqueIndex(
 	);
 }
 
-function indexReplacementKey(tableName: string, idx: IndexIR): string {
+export function indexReplacementKey(tableName: string, idx: IndexIR): string {
 	return idx.name ?? pgIndexName(tableName, idx.columns, undefined);
 }
 

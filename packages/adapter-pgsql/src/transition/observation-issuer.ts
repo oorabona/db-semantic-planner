@@ -30,6 +30,7 @@ import {
 	canonicalizationScope,
 	canonicalizeIndexPredicate,
 	deparseIndexPredicate,
+	deparseWithCatalogSearchPath,
 	type PgsqlCanonicalizationScope,
 	renderedChecksAgree,
 	renderedExpressionsAgree,
@@ -1282,6 +1283,35 @@ async function observeIndexPredicateDeparse(
 	return observation;
 }
 
+/**
+ * Whether the scratch CHECK and the live one stand for the same condition. The
+ * observation keeps the texts of the session path; these are rendered again
+ * under the path that reading them back uses.
+ */
+async function observedChecksAgree(
+	executor: Queryable,
+	scope: PgsqlCanonicalizationScope,
+	target: ReturnType<typeof tableCheckDetail>['target'],
+	tempTable: string,
+): Promise<boolean> {
+	const [desired, live] = await deparseWithCatalogSearchPath(
+		scope,
+		async () => [
+			await readTempCheckCanonical(executor, tempTable, target.constraint),
+			await readCatalogCheckCanonical(executor, target),
+		],
+	);
+	return (
+		desired !== undefined &&
+		live !== undefined &&
+		renderedChecksAgree(
+			scope,
+			{ text: desired.expression, table: tempTable },
+			{ text: live.expression, table: tempTable },
+		)
+	);
+}
+
 async function observeTableCheckDeparse(
 	executor: Queryable,
 	request: ObservationRequest,
@@ -1338,11 +1368,7 @@ async function observeTableCheckDeparse(
 		);
 		const desiredCanonical =
 			catalogCanonical !== undefined &&
-			(await renderedChecksAgree(
-				scope,
-				{ text: renderedDesired.expression, table: tempTable },
-				{ text: catalogCanonical.expression, table: tempTable },
-			))
+			(await observedChecksAgree(executor, scope, target, tempTable))
 				? catalogCanonical
 				: renderedDesired;
 		const equivalentToCatalog =

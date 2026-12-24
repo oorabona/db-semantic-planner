@@ -32,7 +32,7 @@ import {
 	quoteCollation,
 	quoteIdent,
 } from './ddl/phases/utils.js';
-import { indexComparisonKey } from './ddl/schema-diff.js';
+import { indexComparisonKey, indexReplacementKey } from './ddl/schema-diff.js';
 import { mapColumnType } from './ddl/type-mapping.js';
 import {
 	type EngineCanonicalExpression,
@@ -1399,7 +1399,10 @@ async function alignIndexPredicateTexts(
 		const desired = desiredPredicates.get(target.modelKey);
 		const live = databasePredicates.get(tableName);
 		if (desired === undefined || live === undefined) continue;
-		if (target.dbTable === undefined || everyPredicateIsLive(desired, live))
+		if (
+			target.dbTable === undefined ||
+			everyPredicateIsLive(tableName, desired, live)
+		)
 			continue;
 		const liveRelation = qualifiedRelationName(tableName, options);
 		const desiredTable = `${tempPrefix}_${tableIndex}`;
@@ -1415,20 +1418,17 @@ async function alignIndexPredicateTexts(
 		await createLiveScratchRelation(adapter, liveTable, liveRelation);
 
 		const liveTextByReadBack = new Map<string, EngineCanonicalExpression>();
-		for (const text of new Set(live.values())) {
-			const readBack = await readExpressionBack(adapter, liveTable, text);
-			if (readBack !== undefined && !liveTextByReadBack.has(readBack))
-				liveTextByReadBack.set(readBack, text);
-		}
 		for (const [predicates, table] of [
-			[desired, desiredTable],
 			[live, liveTable],
+			[desired, desiredTable],
 		] as const) {
 			const aligned = new Map<string, EngineCanonicalExpression>();
 			for (const text of new Set(predicates.values())) {
-				const readBack = await readExpressionBack(adapter, table, text);
-				const liveText =
-					readBack === undefined ? undefined : liveTextByReadBack.get(readBack);
+				const readBack = await readExpressionBack(adapter, { text, table });
+				if (readBack === undefined) continue;
+				if (predicates === live && !liveTextByReadBack.has(readBack))
+					liveTextByReadBack.set(readBack, text);
+				const liveText = liveTextByReadBack.get(readBack);
 				if (liveText !== undefined) aligned.set(text, liveText);
 			}
 			for (const [index, text] of [...predicates])
@@ -1437,18 +1437,28 @@ async function alignIndexPredicateTexts(
 	}
 }
 
-/** Whether each desired predicate has a live index of its own, text for text. */
+/**
+ * Whether each desired predicate has a live index of its own, text for text.
+ * A live index at a declared address is the one the comparison takes first.
+ */
 function everyPredicateIsLive(
+	tableName: string,
 	desired: ReadonlyMap<IndexIR, EngineCanonicalExpression>,
 	live: ReadonlyMap<IndexIR, EngineCanonicalExpression>,
 ): boolean {
+	const keyOf = (index: IndexIR, where: string) =>
+		indexComparisonKey({ ...index, where });
+	const liveKeys = new Map<string, string>();
 	const available = new Map<string, number>();
 	for (const [index, where] of live) {
-		const key = indexComparisonKey({ ...index, where });
+		const key = keyOf(index, where);
+		liveKeys.set(indexReplacementKey(tableName, index), key);
 		available.set(key, (available.get(key) ?? 0) + 1);
 	}
 	for (const [index, where] of desired) {
-		const key = indexComparisonKey({ ...index, where });
+		const key = keyOf(index, where);
+		const atAddress = liveKeys.get(indexReplacementKey(tableName, index));
+		if (atAddress !== undefined && atAddress !== key) return false;
 		const count = available.get(key) ?? 0;
 		if (count === 0) return false;
 		available.set(key, count - 1);
@@ -1456,10 +1466,11 @@ function everyPredicateIsLive(
 	return true;
 }
 
-/** A text PostgreSQL rendered, and the scratch table whose columns it names. */
+/** A text PostgreSQL rendered under the canonical deparse path. */
 export interface RenderedExpression {
 	readonly text: string;
-	readonly table: string;
+	/** The scratch table whose columns it names; a default names none. */
+	readonly table?: string;
 }
 
 /**
@@ -1477,10 +1488,10 @@ export async function renderedExpressionsAgree(
 	right: RenderedExpression,
 ): Promise<boolean> {
 	if (left.text === right.text) return true;
-	const readBack = await readExpressionBack(adapter, left.table, left.text);
+	const readBack = await readExpressionBack(adapter, left);
 	return (
 		readBack !== undefined &&
-		readBack === (await readExpressionBack(adapter, right.table, right.text))
+		readBack === (await readExpressionBack(adapter, right))
 	);
 }
 
@@ -1504,28 +1515,30 @@ export async function renderedChecksAgree(
 
 const CHECK_CLAUSE = /^CHECK (\(.*\))( NO INHERIT)?$/su;
 
-const READ_BACK_COLUMN = 'dbsp_expression';
-
 /**
  * Have PostgreSQL read one of its own texts and render it again; undefined
  * when it refuses the text.
  *
- * A view is only parsed, so no function the expression calls is run, as a
- * CHECK or an index would. The text is read under the search path it was
+ * A view is parsed and never planned, so the functions the expression calls
+ * are not run, as a CHECK or an index would run them; only the types of its
+ * literals read their text. The text is read under the search path it was
  * rendered with, where its unqualified names mean what they meant then.
  */
 async function readExpressionBack(
 	adapter: PgsqlCanonicalizationScope,
-	table: string,
-	text: string,
+	{ text, table }: RenderedExpression,
 ): Promise<string | undefined> {
-	const view = `_dbsp_read_back_${randomUUID().slice(0, 8)}`;
+	const view = `_dbsp_read_back_${randomUUID().replaceAll('-', '')}`;
+	const from =
+		table === undefined
+			? ''
+			: ` FROM ${quoteIdent(table, 'table')} AS dbsp_row`;
 	await pinCanonicalizationSettings(adapter);
 	try {
 		await deparseWithCatalogSearchPath(adapter, async (tx) => {
 			try {
 				await tx.executeScratchDdl(
-					`CREATE TEMP VIEW ${quoteIdent(view, 'table')} AS SELECT (${text}) AS ${READ_BACK_COLUMN} FROM ${quoteIdent(table, 'table')} AS dbsp_row`,
+					`CREATE TEMP VIEW ${quoteIdent(view, 'table')} AS SELECT (${text}) AS dbsp_expression${from}`,
 				);
 			} catch (error) {
 				throw markExpressionRejection(error, 'read_back') ?? error;
@@ -1542,8 +1555,13 @@ async function readExpressionBack(
 		),
 	);
 	const definition = rows[0]?.definition;
-	const end = definition?.lastIndexOf(` AS ${READ_BACK_COLUMN}`) ?? -1;
-	if (definition === undefined || end < 0)
+	// The scratch tables of two texts have different names. Theirs is the last
+	// FROM, since nothing after it comes from the expression.
+	const end =
+		table === undefined
+			? definition?.length
+			: definition?.lastIndexOf('\n   FROM ');
+	if (definition === undefined || end === undefined || end < 0)
 		throw new Error('PostgreSQL did not return the expression it read back.');
 	return definition.slice(0, end);
 }
@@ -2017,22 +2035,15 @@ async function canonicalizeColumnDefault(
 		};
 	}
 	let desired = defaults.desired;
-	if (defaults.database !== undefined && defaults.database !== desired) {
-		const liveTableName = `${tempTableName}_live`;
-		await createLiveScratchRelation(
+	if (
+		defaults.database !== undefined &&
+		(await renderedExpressionsAgree(
 			adapter,
-			liveTableName,
-			qualifiedRelationName(target.dbTableName, options),
-		);
-		if (
-			await renderedExpressionsAgree(
-				adapter,
-				{ text: desired, table: tempTableName },
-				{ text: defaults.database, table: liveTableName },
-			)
-		)
-			desired = defaults.database;
-	}
+			{ text: desired },
+			{ text: defaults.database },
+		))
+	)
+		desired = defaults.database;
 	return {
 		side: 'desired',
 		modelColumnName: column.name,
@@ -2636,7 +2647,7 @@ async function pinCanonicalizationSettings(
  * searches its temporary schema first for relation lookup even when `pg_temp`
  * is not listed explicitly.
  */
-async function deparseWithCatalogSearchPath<T>(
+export async function deparseWithCatalogSearchPath<T>(
 	adapter: PgsqlCanonicalizationScope,
 	deparse: (adapter: PgsqlCanonicalizationScope) => Promise<T>,
 ): Promise<T> {
