@@ -175,19 +175,19 @@ export async function runReadWithHooks<R, TRow = unknown>(
 			accept,
 		);
 
-		phase = 'prepare';
 		intent = afterHookCtx.intent;
+		phase = 'prepare';
 		prepared = options.prepare(intent);
 		intent = prepared.intent;
 
 		phase = 'execute';
 		const rows = await prepared.execute();
+		const result = prepared.result ? prepared.result(rows) : rows;
 
 		phase = 'hydrate';
 		await prepared.finish?.(rows);
 
 		phase = 'afterQuery';
-		const result = prepared.result ? prepared.result(rows) : rows;
 		const afterCtx: QueryHookContext = {
 			table: intent.from,
 			operation: 'select',

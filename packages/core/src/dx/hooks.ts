@@ -132,6 +132,9 @@ export type MutationHookContext<T = unknown> = {
  * - `execute`: running it, or reading the rows it returned
  * - `hydrate`: adding the included relations to the rows of a read
  * - `afterQuery`, `afterMutation`: an after hook; the statement had completed
+ *
+ * `stream().throw(error)` also reports `afterQuery`, whether or not the read
+ * had started.
  */
 export type HookPhase =
 	| 'beforeQuery'
@@ -152,8 +155,9 @@ export type ErrorHookContext = {
 	readonly intent: QueryIntent | MutationIntent;
 	readonly phase: HookPhase;
 	/**
-	 * The SQL of the statement, from `execute` on; absent before. It can hold
-	 * values written into the text with `literal()` or `sql()`.
+	 * The SQL of the statement, from `execute` on; absent before, and for
+	 * `stream().throw(error)`. It can hold values written into the text with
+	 * `literal()` or `sql()`.
 	 */
 	readonly sql?: string;
 	readonly inTransaction?: boolean;

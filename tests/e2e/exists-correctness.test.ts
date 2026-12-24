@@ -1195,6 +1195,7 @@ describe('mutation WHERE with a quantifier or a dotted relation path touches exa
 it('keeps delete construction inert and reports a restrictive foreign key', async () => {
 	const client = await (await getTestPool()).connect();
 	const stages: unknown[] = [];
+	let received: unknown;
 	try {
 		await client.query(`
 			CREATE TEMP TABLE delete_parent (id INTEGER PRIMARY KEY);
@@ -1209,7 +1210,8 @@ it('keeps delete construction inert and reports a restrictive foreign key', asyn
 			schema: schema({ delete_parent: { id: 'integer' } }),
 			adapter: createPgAdapter(client, { borrowedClient: true }),
 			hooks: createHookManager().onError((ctx) => {
-				stages.push([ctx.phase, ctx.sql, ctx.error]);
+				stages.push([ctx.phase, ctx.sql]);
+				received = ctx.error;
 				return undefined;
 			}),
 		});
@@ -1234,12 +1236,9 @@ it('keeps delete construction inert and reports a restrictive foreign key', asyn
 		const refusal = await deletion.catch((error: unknown) => error);
 		expect(refusal).toMatchObject({ code: '23503' });
 		expect(stages).toEqual([
-			[
-				'execute',
-				'DELETE FROM delete_parent WHERE delete_parent.id = $1',
-				refusal,
-			],
+			['execute', 'DELETE FROM delete_parent WHERE delete_parent.id = $1'],
 		]);
+		expect(received).toBe(refusal);
 		const deletes = query.mock.calls.flatMap(
 			([command]: readonly [string | QueryConfig, ...unknown[]], index) => {
 				const text = typeof command === 'string' ? command : command.text;

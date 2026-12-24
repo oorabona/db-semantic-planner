@@ -1687,11 +1687,13 @@ it('allows the SQL of the hook itself before refusing the paginated statement', 
 		};
 	});
 	const errors: unknown[] = [];
+	let received: unknown;
 	const db = createOrm({
 		schema: model,
 		adapter,
 		hooks: hooks.onError((ctx) => {
-			errors.push([receipts.length, ctx.phase, 'sql' in ctx, ctx.error]);
+			errors.push([receipts.length, ctx.phase, 'sql' in ctx]);
+			received = ctx.error;
 			return undefined;
 		}),
 	}).withSchema(SCHEMA);
@@ -1701,7 +1703,8 @@ it('allows the SQL of the hook itself before refusing the paginated statement', 
 		.cursorPaginate()
 		.catch((error: unknown) => error);
 	expect(refusal).toMatchObject({ message: expect.stringMatching(/OFFSET/) });
-	expect(errors).toEqual([[1, 'prepare', false, refusal]]);
+	expect(errors).toEqual([[1, 'prepare', false]]);
+	expect(received).toBe(refusal);
 	expect(receipts).toEqual([[{ id: 1 }]]);
 	expect(submitted).toEqual([
 		{

@@ -431,6 +431,7 @@ describe('Transactions', () => {
 					'absent',
 				],
 			]);
+			expect(errors[0]?.error).toBe(failure);
 			const { rows } = await (await getTestPool()).query(
 				`SELECT id FROM ${rawTable}`,
 			);

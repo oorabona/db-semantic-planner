@@ -988,6 +988,7 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 			return [row as never];
 		});
 		const stages: unknown[] = [];
+		let received: unknown;
 		const orm = createOrm({
 			adapter,
 			schema: simpleSchema,
@@ -997,7 +998,8 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 					return rows;
 				})
 				.onError((ctx) => {
-					stages.push([ctx.phase, ctx.sql, ctx.error]);
+					stages.push([ctx.phase, ctx.sql]);
+					received = ctx.error;
 					return undefined;
 				}),
 		});
@@ -1014,6 +1016,7 @@ describe('M-1 regression: backward cursorPaginate returns correct nextCursor/pre
 			),
 		});
 		expect(adapter.execute).toHaveBeenCalledOnce();
-		expect(stages).toEqual([['execute', 'SELECT * FROM "users"', error]]);
+		expect(stages).toEqual([['execute', 'SELECT * FROM "users"']]);
+		expect(received).toBe(error);
 	});
 });

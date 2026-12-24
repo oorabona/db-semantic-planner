@@ -158,6 +158,13 @@ describe('connectionless execution refusal', () => {
 					calls.push('beforeMutation');
 					return undefined;
 				})
+				.observeAfterMutation(() => {
+					calls.push('observeAfterMutation');
+				})
+				.afterMutation((_ctx, rows) => {
+					calls.push('afterMutation');
+					return rows;
+				})
 				.onError((ctx) => {
 					calls.push('onError');
 					return ctx.error;
@@ -184,7 +191,11 @@ describe('connectionless execution refusal', () => {
 			}),
 			hooks: createHookManager()
 				.beforeQuery(called)
+				.observeAfterQuery(called)
+				.afterQuery(called)
 				.beforeMutation(called)
+				.observeAfterMutation(called)
+				.afterMutation(called)
 				.onError(called),
 		});
 		await expect(
@@ -198,11 +209,13 @@ added | select id`.all(),
 
 	it('fluent read: reports the refusal to onError as a failed execution', async () => {
 		const stages: unknown[] = [];
+		let received: unknown;
 		const orm = createOrm({
 			schema: db,
 			adapter: createPgCompileOnlyAdapter({ model: db.model }),
 			hooks: createHookManager().onError((ctx) => {
-				stages.push([ctx.phase, ctx.sql, ctx.error]);
+				stages.push([ctx.phase, ctx.sql]);
+				received = ctx.error;
 				return undefined;
 			}),
 		});
@@ -214,9 +227,8 @@ added | select id`.all(),
 		expect(refusal).toMatchObject({
 			message: ormConnectionlessMessage('all()'),
 		});
-		expect(stages).toEqual([
-			['execute', 'SELECT users.id FROM users', refusal],
-		]);
+		expect(stages).toEqual([['execute', 'SELECT users.id FROM users']]);
+		expect(received).toBe(refusal);
 	});
 
 	it('exists(): refuses uniformly through the execution funnel', async () => {

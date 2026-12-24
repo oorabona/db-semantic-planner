@@ -1240,7 +1240,8 @@ export class QueryBuilderImpl<TResult = unknown>
 					parameters: compiled.parameters,
 					execute: () => executeCompiledQuery(adapter, compiled, 'exists()'),
 					result: (rows) =>
-						(rows[0] as Record<string, unknown> | undefined)?.exists === true,
+						rows.length > 0 &&
+						(rows[0] as Record<string, unknown>).exists === true,
 				};
 			},
 		});

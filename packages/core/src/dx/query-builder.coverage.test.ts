@@ -21,7 +21,7 @@ import type { Adapter, Dump } from '../adapter.js';
 import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
 import { ref as exprRef, fn } from './expressions.js';
 import { and, distinct, eq, inArray } from './filters.js';
-import { createHookManager } from './hooks.js';
+import { createHookManager, type ErrorHookContext } from './hooks.js';
 import { emitWarning, resetLogger, setLogger, silentLogger } from './logger.js';
 import { createOrm } from './orm.js';
 import { ref, schema } from './schema.js';
@@ -2292,9 +2292,10 @@ describe('stream() iterator protocol coverage', () => {
 
 	it('should handle throw() with hookStore onError hooks', async () => {
 		const adapter = createSpyAdapter([{ id: 1, name: 'Alice' }]);
-		const hookManager = createHookManager().onError(
-			(ctx) => new Error(`Wrapped: ${ctx.error.message}`),
+		const onError = vi.fn(
+			(ctx: ErrorHookContext) => new Error(`Wrapped: ${ctx.error.message}`),
 		);
+		const hookManager = createHookManager().onError(onError);
 
 		const orm = createOrm({ adapter, schema: testSchema, hooks: hookManager });
 		const stream = orm.select('users').stream();
@@ -2306,6 +2307,71 @@ describe('stream() iterator protocol coverage', () => {
 		await expect(stream.throw(new Error('stream fail'))).rejects.toThrow(
 			'Wrapped: stream fail',
 		);
+		expect(onError).toHaveBeenCalledOnce();
+		expect(onError.mock.calls[0]?.[0].phase).toBe('afterQuery');
+		expect(onError.mock.calls[0]?.[0]).not.toHaveProperty('sql');
+	});
+
+	it('keeps next() failures and thrown values that are not errors away from onError', async () => {
+		const onError = vi.fn();
+		const streamOf = (adapter: ReturnType<typeof createSpyAdapter>) =>
+			createOrm({
+				adapter,
+				schema: testSchema,
+				hooks: createHookManager().onError(onError),
+			})
+				.select('users')
+				.stream();
+
+		const uncompiled = createSpyAdapter([]);
+		(uncompiled.compile as ReturnType<typeof vi.fn>).mockImplementation(() => {
+			throw new Error('compile refused');
+		});
+		await expect(streamOf(uncompiled).next()).rejects.toThrow(
+			'compile refused',
+		);
+
+		const lost = createSpyAdapter([]);
+		(lost.stream as ReturnType<typeof vi.fn>).mockImplementation(
+			// biome-ignore lint/correctness/useYield: the read fails before its first row
+			async function* () {
+				throw new Error('connection lost');
+			},
+		);
+		await expect(streamOf(lost).next()).rejects.toThrow('connection lost');
+
+		await expect(
+			streamOf(createSpyAdapter([])).throw('string error'),
+		).rejects.toBe('string error');
+		expect(onError).not.toHaveBeenCalled();
+	});
+
+	it('counts the building of the intent in the duration of exists()', async () => {
+		let clock = 1_000;
+		const now = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+		try {
+			const durations: unknown[] = [];
+			const orm = createOrm({
+				adapter: createSpyAdapter([{ exists: true }]),
+				schema: testSchema,
+				hooks: createHookManager().observeAfterQuery((ctx) => {
+					durations.push(ctx.duration);
+				}),
+			});
+			const query = orm.select('users') as unknown as {
+				buildIntent(raw: boolean): unknown;
+				exists(): Promise<boolean>;
+			};
+			const build = query.buildIntent.bind(query);
+			query.buildIntent = (raw) => {
+				clock += 5;
+				return build(raw);
+			};
+			await query.exists();
+			expect(durations).toEqual([5]);
+		} finally {
+			now.mockRestore();
+		}
 	});
 
 	it('closes a started adapter iterator when throw() goes through onError (#1144)', async () => {

@@ -140,30 +140,30 @@ describe('returning matchInput adapter requirements', () => {
 	});
 
 	it('reports a refusal made after compiling as prepare, without SQL', async () => {
-		const log: string[] = [];
-		const errors: ErrorHookContext[] = [];
+		const before = vi.fn(() => undefined);
+		const onError = vi.fn((_ctx: ErrorHookContext) => undefined);
 		const { insert, compileInsert, execute } = setup(
 			true,
 			false,
-			createHookManager()
-				.beforeMutation(() => {
-					log.push('before');
-					return undefined;
-				})
-				.onError((ctx) => {
-					log.push(`onError after ${compileInsert.mock.calls.length} compile`);
-					errors.push(ctx);
-					return undefined;
-				}),
+			createHookManager().beforeMutation(before).onError(onError),
 		);
 
-		await expect(insert.execute()).rejects.toThrow(
-			'Invalid insert: returning({ matchInput }) needs an adapter that implements executeWithMeta()',
-		);
+		const refusal = await insert.execute().catch((error: unknown) => error);
 
-		expect(log).toEqual(['before', 'onError after 1 compile']);
-		expect(errors.map((ctx) => ctx.phase)).toEqual(['prepare']);
-		expect(errors[0]).not.toHaveProperty('sql');
+		expect(refusal).toMatchObject({
+			message: expect.stringContaining(
+				'Invalid insert: returning({ matchInput }) needs an adapter that implements executeWithMeta()',
+			),
+		});
+		expect(before).toHaveBeenCalledOnce();
+		expect(compileInsert).toHaveBeenCalledOnce();
+		expect(onError).toHaveBeenCalledOnce();
+		expect(compileInsert).toHaveBeenCalledAfter(before);
+		expect(onError).toHaveBeenCalledAfter(compileInsert);
+		const receipt = onError.mock.calls[0]?.[0];
+		expect(receipt?.phase).toBe('prepare');
+		expect(receipt).not.toHaveProperty('sql');
+		expect(receipt?.error).toBe(refusal);
 		expect(execute).not.toHaveBeenCalled();
 	});
 
@@ -173,6 +173,11 @@ describe('returning matchInput adapter requirements', () => {
 			.beforeMutation(() => {
 				called();
 				return undefined;
+			})
+			.observeAfterMutation(called)
+			.afterMutation((_ctx, rows) => {
+				called();
+				return rows;
 			})
 			.onError(() => {
 				called();

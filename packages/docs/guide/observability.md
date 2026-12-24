@@ -202,7 +202,7 @@ The context, the statement and the rows a hook receives are read-only. A hook ad
 
 ### Which stage failed
 
-`onError` runs once for each fluent or NQL statement that fails, and `phase` names the stage the error left:
+`onError` runs once when an error leaves the hook sequence of a fluent or NQL statement, and `phase` names the stage it left:
 
 | `phase` | What failed | `sql` |
 |---|---|---|
@@ -214,11 +214,11 @@ The context, the statement and the rows a hook receives are read-only. A hook ad
 
 - A hook error reaches `onError` only when `onHookError` does not return `'continue'` for it.
 - `afterMutation` says that the statement completed, not that the write lasts: an enclosing transaction can still roll it back. `execute` does not say whether the write happened: the connection can be lost after the server committed.
-- `inTransaction` is `true` when the statement ran in a transaction, and absent otherwise. `listAncestors()` and `listDescendants()` never set it.
+- `inTransaction` is the marker the before hook of the same statement received: `true` for a statement issued on the `tx` of `orm.transaction()`, also when it failed before running, and absent otherwise. It does not look at the connection, so an ORM created on a client that already opened a transaction does not set it, and `listAncestors()` and `listDescendants()` never do.
 - `sql` is the text of the statement. Bound values are not in it, but values written into the text with `literal()` or `sql()` are, so treat it as you treat your data before logging it.
-- Each `onError` hook receives the error the previous one returned, and the caller receives the last one. The statement waits for these hooks before it rejects.
-- A refusal made before the hooks start, such as `affectedRows()` on an adapter without that support or an NQL statement on an adapter without a connection, reaches the caller without `onError`.
-- `stream()` differs: planning, compilation and adapter iterator failures from `stream().next()` reach the caller without `onError`. `stream().throw(error)` calls `onError` in phase `afterQuery` without `sql` when `error` is an `Error` instance. Other thrown values bypass `onError` and go to the adapter iterator's `throw()` method when available.
+- The first `onError` hook receives the error of the statement. An `Error` that a hook returns replaces it for the next hooks and for the caller; a hook that returns nothing or throws leaves it as it was. The statement waits for these hooks before it rejects.
+- An error raised outside that sequence reaches the caller without `onError`: NQL text that does not parse, a refusal made before the hooks start (`affectedRows()` on an adapter without that support, an NQL statement on an adapter without a connection), or any failure of a statement issued from inside a hook of the same store.
+- `stream()` differs: planning, compilation and adapter iterator failures from `stream().next()` reach the caller without `onError`. Outside a hook of the same store, `stream().throw(error)` calls `onError` in phase `afterQuery` without `sql` when `error` is an `Error` instance, even before the first `next()`. Other thrown values bypass `onError` and go to the adapter iterator's `throw()` method when available.
 
 This example records a duplicate key. The error of the database driver keeps its `code`:
 
