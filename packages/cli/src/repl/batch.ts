@@ -339,7 +339,7 @@ export async function executeBatch(
 				break;
 			}
 		}
-		uncommittedWrites = await engine.hasUncommittedWrites();
+		uncommittedWrites = await engine.mayHoldUncommittedWrites();
 	} finally {
 		await engine.destroy();
 	}
@@ -360,7 +360,7 @@ export async function executeBatch(
 }
 
 const UNCOMMITTED_WRITES =
-	'The input ended in an open transaction: PostgreSQL rolled its writes back. End it with .commit or .rollback.';
+	'The input ended in an open transaction: PostgreSQL rolled back any write it held. End it with .commit or .rollback, or with !COMMIT or !ROLLBACK if !BEGIN opened it.';
 
 export async function runBatchMode(options: BatchModeOptions): Promise<void> {
 	const { format } = options;

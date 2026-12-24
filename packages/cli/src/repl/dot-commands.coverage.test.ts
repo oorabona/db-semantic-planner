@@ -131,7 +131,7 @@ function createMockDbConnection(
 		}),
 		ping: vi.fn().mockResolvedValue(true),
 		close: vi.fn().mockResolvedValue(undefined),
-		hasUncommittedWrites: vi.fn().mockResolvedValue(false),
+		mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 		getPool: vi.fn() as unknown as DbConnection['getPool'],
 		beginTransaction: vi.fn().mockResolvedValue(undefined),
 		commitTransaction: vi.fn().mockResolvedValue(undefined),

@@ -471,12 +471,13 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 	const unfinished = (followedBy: string) =>
 		`Unfinished statement: its last line ends with "\\", then ${followedBy}.`;
 	const uncommitted =
-		'The input ended in an open transaction: PostgreSQL rolled its writes back. End it with .commit or .rollback.';
+		'The input ended in an open transaction: PostgreSQL rolled back any write it held. End it with .commit or .rollback, or with !COMMIT or !ROLLBACK if !BEGIN opened it.';
 
 	type Row = {
 		name: string;
-		/** The lines of a file, unless `evaluated` gives the text of --eval. */
+		/** The lines of the --input file. */
 		input?: string;
+		/** The text of --eval. */
 		evaluated?: string;
 		/** `status: statement`, in order. */
 		outcomes: string[];
@@ -484,6 +485,8 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 		/** The ids PostgreSQL holds once the command has ended. */
 		stored: number[];
 		error?: string;
+		/** The note of the only row stored. */
+		note?: string;
 		/** Error of the first failed statement. */
 		failure?: string;
 	};
@@ -519,7 +522,7 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			],
 			exit: 1,
 			stored: [],
-			failure: unfinished('the input ends'),
+			failure: unfinished('a blank line or the end of the text follows'),
 		},
 		{
 			name: 'a backslash, a newline and the end of the file',
@@ -527,15 +530,19 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			outcomes: ['failed: insert into final_rows set id = 2!'],
 			exit: 1,
 			stored: [],
-			failure: unfinished('a blank line follows'),
+			failure: unfinished('a blank line or the end of the text follows'),
 		},
 		{
 			name: 'a continuation cut by a blank line',
-			input: `delete from final_rows \\\n\n${write}`,
-			outcomes: ['failed: delete from final_rows', `not-run: ${write}`],
+			input: `insert into final_rows set id = 2!\ndelete from final_rows \\\n\n${write}`,
+			outcomes: [
+				'not-run: insert into final_rows set id = 2!',
+				'failed: delete from final_rows',
+				`not-run: ${write}`,
+			],
 			exit: 1,
 			stored: [],
-			failure: unfinished('a blank line follows'),
+			failure: unfinished('a blank line or the end of the text follows'),
 		},
 		{
 			name: 'a continuation cut by a comment',
@@ -551,7 +558,7 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			outcomes: [`failed: ${write}`],
 			exit: 1,
 			stored: [],
-			failure: unfinished('a blank line follows'),
+			failure: unfinished('a blank line or the end of the text follows'),
 		},
 		{
 			name: '--eval with a comment first',
@@ -612,6 +619,7 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			],
 			exit: 0,
 			stored: [1],
+			note: "it's!",
 		},
 		{
 			name: 'a dollar-quoted body on one line',
@@ -632,7 +640,7 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			],
 			exit: 1,
 			stored: [],
-			failure: unfinished('a blank line follows'),
+			failure: unfinished('a blank line or the end of the text follows'),
 		},
 		{
 			name: 'a statement after .exit',
@@ -647,6 +655,40 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			outcomes: [`executed: ${write}`, 'executed: .QUIT', 'not-run: notes'],
 			exit: 0,
 			stored: [1],
+		},
+		{
+			name: 'an empty line continued by .exit, then an unfinished text',
+			input: `${write}\n\\\n.exit\nnotes \\\n# end`,
+			outcomes: [`executed: ${write}`, 'executed: \n.exit', 'not-run: notes'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'an empty --eval',
+			evaluated: '',
+			outcomes: [],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: '--eval, then --input',
+			evaluated: write,
+			input: 'insert into final_rows set id = 2!',
+			outcomes: [
+				`executed: ${write}`,
+				'executed: insert into final_rows set id = 2!',
+			],
+			exit: 0,
+			stored: [1, 2],
+		},
+		{
+			name: 'an unfinished --eval, then --input',
+			evaluated: 'delete from final_rows \\',
+			input: write,
+			outcomes: ['failed: delete from final_rows', `not-run: ${write}`],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
 		},
 		{
 			name: 'a write after a database error',
@@ -679,6 +721,16 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			exit: 1,
 			stored: [],
 			error: uncommitted,
+		},
+		{
+			name: 'a raw transaction committed',
+			input: '!BEGIN; INSERT INTO final_rows VALUES (1)\n!COMMIT',
+			outcomes: [
+				'executed: !BEGIN; INSERT INTO final_rows VALUES (1)',
+				'executed: !COMMIT',
+			],
+			exit: 0,
+			stored: [1],
 		},
 		{
 			name: 'an open transaction that wrote nothing',
@@ -767,9 +819,8 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 				databaseUrl,
 				'--format',
 				'json',
-				...(row.evaluated === undefined
-					? ['--input', 'input.dbsp']
-					: ['--eval', row.evaluated]),
+				...(row.evaluated === undefined ? [] : ['--eval', row.evaluated]),
+				...(row.input === undefined ? [] : ['--input', 'input.dbsp']),
 			]);
 			const report = JSON.parse(result.stdout) as {
 				queries: { query: string; status: string; error?: string }[];
@@ -779,15 +830,45 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			expect(
 				report.queries.map(({ query, status }) => `${status}: ${query}`),
 			).toEqual(row.outcomes);
+			const count = (status: string) =>
+				row.outcomes.filter((outcome) => outcome.startsWith(`${status}:`))
+					.length;
+			expect(report.summary).toEqual({
+				executed: count('executed'),
+				compiled: count('compiled'),
+				failed: count('failed'),
+				notRun: count('not-run'),
+			});
 			expect(report.error).toBe(row.error);
 			expect(
 				report.queries.find(({ status }) => status === 'failed')?.error,
 			).toBe(row.failure);
 			expect(result.status).toBe(row.exit);
 			expect(await storedIds(schema)).toEqual(row.stored);
+			if (row.note !== undefined) {
+				const pool = await getTestPool();
+				const { rows } = await pool.query<{ note: string }>(
+					`SELECT note FROM ${quoteIdent(schema)}.final_rows`,
+				);
+				expect(rows).toEqual([{ note: row.note }]);
+			}
 		},
 		60_000,
 	);
+
+	it('names the open transaction in the text report', async () => {
+		const { directory, databaseUrl } = await prepare();
+		await writeFile(join(directory, 'input.dbsp'), `.begin\n${write}`);
+		const result = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--input',
+			'input.dbsp',
+		]);
+		expect(result.status).toBe(1);
+		expect(result.stderr.trim()).toBe(`❌ ${uncommitted}`);
+	}, 60_000);
 
 	it('reads a pipe and ends the text report with the counts', async () => {
 		const { directory, schema, databaseUrl } = await prepare();
@@ -859,6 +940,17 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			total: 1,
 			passed: 0,
 			failed: 1,
+			results: [
+				{
+					assertions: [
+						{
+							type: 'success',
+							passed: false,
+							message: 'Not evaluated: the statement did not run',
+						},
+					],
+				},
+			],
 		});
 	}, 60_000);
 });

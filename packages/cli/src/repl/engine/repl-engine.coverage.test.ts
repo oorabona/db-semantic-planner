@@ -51,7 +51,7 @@ const {
 		}),
 		ping: vi.fn().mockResolvedValue(true),
 		close: vi.fn().mockResolvedValue(undefined),
-		hasUncommittedWrites: vi.fn().mockResolvedValue(false),
+		mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 		getPool: vi.fn(),
 		beginTransaction: vi.fn().mockImplementation(async () => {
 			conn.inTransaction = true;
@@ -258,7 +258,7 @@ describe('ReplEngine — coverage', () => {
 				{
 					type: 'error',
 					message:
-						'Unfinished statement: its last line ends with "\\", then the input ends.',
+						'Unfinished statement: its last line ends with "\\", then a blank line or the end of the text follows.',
 				},
 			]);
 		});

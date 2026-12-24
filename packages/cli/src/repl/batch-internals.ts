@@ -12,6 +12,9 @@ export interface BatchStatement {
 	error?: string;
 }
 
+/** What follows a statement cut by a blank line or by the end of its text. */
+export const NO_LINE = 'a blank line or the end of the text follows';
+
 /** Error for a statement whose last line announces a line that does not follow. */
 export function unfinishedStatementError(followedBy: string): string {
 	return `Unfinished statement: its last line ends with "\\", then ${followedBy}.`;
@@ -32,7 +35,7 @@ export function dropLeadingComments(text: string): string {
 
 /** Whether the statement ends the batch. */
 function isExitCommand(text: string): boolean {
-	return /^\.(exit|quit)(\s|$)/i.test(text);
+	return /^\.(exit|quit)(\s|$)/i.test(text.trim());
 }
 
 /**
@@ -61,7 +64,7 @@ export function readStatements(entries: readonly string[]): BatchStatement[] {
 	for (const entry of entries) {
 		const text = dropLeadingComments(entry);
 		if (!text) {
-			cut(entry.trim() ? 'a comment follows' : 'a blank line follows');
+			cut(entry.trim() ? 'a comment follows' : NO_LINE);
 			continue;
 		}
 		const merged = started === undefined ? text : `${started}\n${text}`;
@@ -73,6 +76,17 @@ export function readStatements(entries: readonly string[]): BatchStatement[] {
 		statements.push({ text: merged });
 		exited ||= isExitCommand(merged);
 	}
-	cut('the input ends');
+	cut(NO_LINE);
 	return statements;
+}
+
+/**
+ * Split a pasted text into the statements to submit.
+ * One that is cut is submitted alone, with its `\`, for the engine to refuse it:
+ * submitting the others could execute its second half on its own.
+ */
+export function readPastedStatements(text: string): string[] {
+	const statements = readStatements(text.split(/\r\n|\r|\n/));
+	const cut = statements.find(({ error }) => error !== undefined);
+	return cut ? [`${cut.text} \\`] : statements.map(({ text }) => text);
 }

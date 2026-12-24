@@ -478,7 +478,7 @@ const {
 	const instance = {
 		init: vi.fn().mockResolvedValue(undefined),
 		destroy: vi.fn().mockResolvedValue(undefined),
-		hasUncommittedWrites: vi.fn().mockResolvedValue(false),
+		mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 		submit: vi.fn().mockResolvedValue(undefined),
 		on: vi.fn().mockReturnValue(vi.fn()),
 		getState: vi.fn().mockReturnValue({ outputMode: 'json' }),
@@ -1596,7 +1596,7 @@ describe('readStatements', () => {
 	});
 
 	it.each([
-		['a blank line', '   ', 'a blank line follows'],
+		['a blank line', '   ', 'a blank line or the end of the text follows'],
 		['a comment', '# comment', 'a comment follows'],
 	])('reports a statement cut by %s', (_name, line, followedBy) => {
 		expect(readStatements(['from users \\', line, 'where id = 1'])).toEqual([
@@ -1607,7 +1607,10 @@ describe('readStatements', () => {
 
 	it('reports a statement cut by the end of the input', () => {
 		expect(readStatements(['from users \\', 'where \\'])).toEqual([
-			{ text: 'from users \nwhere', error: unfinished('the input ends') },
+			{
+				text: 'from users \nwhere',
+				error: unfinished('a blank line or the end of the text follows'),
+			},
 		]);
 	});
 
@@ -1631,7 +1634,7 @@ describe('readStatements', () => {
 	it('checks what follows a command that only starts like .exit', () => {
 		expect(readStatements(['.exits', 'from users \\'])[1]).toEqual({
 			text: 'from users',
-			error: unfinished('the input ends'),
+			error: unfinished('a blank line or the end of the text follows'),
 		});
 	});
 });

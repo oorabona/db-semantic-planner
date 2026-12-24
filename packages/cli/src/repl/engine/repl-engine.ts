@@ -15,6 +15,7 @@ import {
 } from '../../config.js';
 import {
 	dropLeadingComments,
+	NO_LINE,
 	unfinishedStatementError,
 } from '../batch-internals.js';
 import {
@@ -226,7 +227,7 @@ export class ReplEngine {
 		if (statement.endsWith('\\')) {
 			this.emit({
 				type: 'error',
-				message: unfinishedStatementError('the input ends'),
+				message: unfinishedStatementError(NO_LINE),
 			});
 			return;
 		}
@@ -261,9 +262,9 @@ export class ReplEngine {
 		}
 	}
 
-	/** Whether closing now would lose writes that no COMMIT has kept. */
-	async hasUncommittedWrites(): Promise<boolean> {
-		return (await this.dbConnection?.hasUncommittedWrites()) ?? false;
+	/** Whether closing now could lose writes that no COMMIT has kept. */
+	async mayHoldUncommittedWrites(): Promise<boolean> {
+		return (await this.dbConnection?.mayHoldUncommittedWrites()) ?? false;
 	}
 
 	/** Cleanup resources. */

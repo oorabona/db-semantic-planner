@@ -2232,11 +2232,11 @@ employees | select name, salary, \
        else 'junior' end as level
 ```
 
-The continued line must follow directly. In a batch, a statement whose last line ends with `\` and is followed by a blank line, a comment or the end of the input is an error: the batch executes nothing and exits with code 1. In the interactive REPL, a submitted text that ends with `\` is refused.
+The continued line must follow directly. In a batch, a statement whose last line ends with `\` and is followed by a blank line, a comment or the end of the input is an error: the batch executes nothing and exits with code 1. In the interactive REPL, a submitted text that ends with `\` is refused, and pasted lines are joined in the same way.
 
 ### Batch Results
 
-With `--input` or `--eval`, the report gives one of four outcomes to every statement, and its last line gives the counts:
+With `--input` or `--eval`, every statement has one of four outcomes. The text report names the statements that were compiled only, failed or not run, and its last line gives the counts:
 
 ```text
 Statements: 2 executed, 1 compiled only, 0 failed, 1 not run
@@ -2249,9 +2249,9 @@ Statements: 2 executed, 1 compiled only, 0 failed, 1 not run
 | failed | `failed` | The statement could not be read, compiled or executed |
 | not run | `not-run` | The batch ended before the statement, after `.exit` or because the input holds an unfinished statement |
 
-With `--format json`, the counts are in `summary`.
+With `--format json`, every statement has its `status`, and the counts are in `summary`.
 
-The exit code is 1 when a statement failed, when an assertion failed or targets a statement that did not run, or when the input ends in a transaction that holds writes. PostgreSQL rolls these writes back, so end the transaction with `.commit` or `.rollback`. Statements that were compiled only or not run after `.exit` leave the exit code at 0: read the counts to know whether a write was executed.
+The exit code is 1 when a statement failed, when an assertion failed or targets a statement that did not run, or when the input ends in an open transaction that wrote or locked rows. PostgreSQL rolls its writes back, so end the transaction: with `.commit` or `.rollback` after `.begin`, with `!COMMIT` or `!ROLLBACK` after `!BEGIN`. Statements that were compiled only or not run after `.exit` leave the exit code at 0: read the counts to know whether a write was executed.
 
 ---
 

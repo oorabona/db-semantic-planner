@@ -31,7 +31,7 @@ const {
 	const instance = {
 		init: vi.fn().mockResolvedValue(undefined),
 		destroy: vi.fn().mockResolvedValue(undefined),
-		hasUncommittedWrites: vi.fn().mockResolvedValue(false),
+		mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 		submit: vi.fn().mockResolvedValue(undefined),
 		on: vi.fn().mockReturnValue(vi.fn()),
 		getState: vi.fn().mockReturnValue({ outputMode: 'json' }),

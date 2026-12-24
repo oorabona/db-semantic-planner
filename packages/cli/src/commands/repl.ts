@@ -107,7 +107,11 @@ export const replCommand = new Command('repl')
 
 			// CLI-IMPORT: Validate that --import requires batch mode (SQL file execution)
 			// Note: --use, --parse, --exec work in interactive mode (REPL state setup)
-			if (options.import && !options.eval && !options.input) {
+			if (
+				options.import &&
+				options.eval === undefined &&
+				options.input === undefined
+			) {
 				throw new Error('--import requires batch mode (--eval or --input)');
 			}
 
@@ -122,7 +126,7 @@ export const replCommand = new Command('repl')
 			const dbCasing = mapReplCasingOption(options.casing) ?? schema.dbCasing;
 
 			// CLI-022: Batch mode - execute queries without interactive UI
-			if (options.eval || options.input) {
+			if (options.eval !== undefined || options.input !== undefined) {
 				const { runBatchMode } = await import('../repl/batch.js');
 				const queries: string[] = [];
 
@@ -138,12 +142,12 @@ export const replCommand = new Command('repl')
 					}
 				}
 
-				if (options.eval) {
+				if (options.eval !== undefined) {
 					// The blank entry keeps the statement apart from the lines of --input.
 					queries.push(options.eval, '');
 				}
 
-				if (options.input) {
+				if (options.input !== undefined) {
 					// EH-2: Map ENOENT to a friendly error instead of raw stack trace
 					let content: string;
 					try {
