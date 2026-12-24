@@ -316,7 +316,7 @@ adopted or not managed by dbsp follows its own rules above.
   foreign key to add, the call is refused `unsupported-change` and changes nothing. Rename or remove that
   constraint, then run the call again.
 - **Foreign key that is not a change.** Converge ignores a foreign key whose name in the database is not
-  the declared one: `dbsp verify` reports it with the statement that renames it. It also ignores a temporal foreign key (`PERIOD`) that the model does not declare.
+  the declared one: `dbsp verify` reports it, and [says how to rename it](/guide/schema-versioning#keys-and-foreign-keys). It also ignores a temporal foreign key (`PERIOD`) that the model does not declare.
 - **Order.** Steps keep their order otherwise, so a plan without such a dependency is unchanged.
 
 ### Index records and removals

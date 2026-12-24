@@ -33,7 +33,7 @@ import {
 	generateMigrationSQL as generateMigrationSQLForPhysicalDiff,
 	getPhase,
 	managedSchemaDiff,
-	modelForDeclaredAdoption,
+	modelForRecordedAdoption,
 	needsDataMigration,
 	pgDeclaredAdoptionDeclaration,
 } from '@dbsp/adapter-pgsql/internal';
@@ -621,7 +621,7 @@ export async function runGeneratorPlan(input: {
 			adoptionPhysicalNames.set(table.name, physicalName);
 			const compared = await comparePgDeclaredAdoptionSchema({
 				executor: pool,
-				model: modelForDeclaredAdoption(table),
+				model: modelForRecordedAdoption(table),
 				schema,
 				dbCasing,
 			});
