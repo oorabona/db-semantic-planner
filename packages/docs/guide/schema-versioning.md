@@ -70,9 +70,9 @@ comparison must describe the database, the names of its foreign keys included.
   validated in place.
 - A foreign key that is `NOT ENFORCED` in the database and declared enforced gives
   no SQL: the change is a diagnostic with the statement to run.
-- A change after which PostgreSQL accepts rows that it refused is destructive, so
-  `includeDestructive: false` leaves it out: `MATCH FULL` lost, the
-  enforcement lost, or a validated foreign key replaced by a `NOT VALID` one.
+- A change is destructive, so `includeDestructive: false` leaves it out, when the
+  foreign key loses `MATCH FULL`, its enforcement or its validation, or when
+  `generateDownSQL` cannot restore it.
   `generateDownSQL` applies the same rule to its own statements.
 - `generateDownSQL` restores the live definition of an altered, replaced or
   removed foreign key, under its name. It gives a `-- WARNING: Cannot reverse …`
@@ -83,6 +83,7 @@ comparison must describe the database, the names of its foreign keys included.
 - A schema cannot declare a temporal foreign key (`PERIOD`). The comparison
   reports one that no declaration matches as `undeclared_temporal_foreign_key`,
   without SQL, and never plans its removal; removing its table or its columns
-  removes it. When a declaration has its columns, both renderers throw.
+  removes it. When a declaration matches it and no
+  ordinary foreign key, both renderers throw.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a
   reviewed manual migration for it.

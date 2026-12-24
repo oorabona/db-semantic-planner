@@ -324,12 +324,12 @@ expect(staffDDL.at(-1)).toBe(
 );
 ```
 
-`schema()` refuses a declaration that PostgreSQL would refuse, and says what to write: a column list that is empty,
-repeats a column, names a column outside the key or comes without `'SET NULL'` or `'SET DEFAULT'`; `deferred: true` with
-`deferrable: false`; `notEnforced` with `notValid`.
+`schema()` refuses these declarations, and says what to write: a column list that is empty, repeats a column, names a
+column outside the key or comes without `'SET NULL'` or `'SET DEFAULT'`; `deferred: true` with `deferrable: false`;
+`notEnforced` with `notValid`.
 
 `dbsp introspect` writes these options for the foreign keys it finds, so the exported file creates the same definitions
-again. Two cases are not exact copies:
+again, with two exceptions:
 
 - a temporal foreign key (`PERIOD`) cannot be declared: the export leaves it out and warns;
 - a column with a foreign key to a column `id` that is not the primary key takes the type of the primary key

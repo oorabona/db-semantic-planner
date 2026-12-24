@@ -500,13 +500,13 @@ function observedForeignKeys(
 	// A schema cannot declare a temporal key: one that only the database has is no drift.
 	const isTemporal = (fk: ForeignKeyIR) =>
 		fk.period === true || factOf.get(fk)?.period === true;
-	const unpaired = [...observed.foreignKeys].sort(
-		(left, right) => Number(isTemporal(left)) - Number(isTemporal(right)),
-	);
+	const unpaired = [...observed.foreignKeys];
 	const paired = declared.foreignKeys.flatMap((declaration) => {
-		const candidates = unpaired.filter(
+		const sameKey = unpaired.filter(
 			(fk) => fkKey(fk, schema) === fkKey(declaration, schema),
 		);
+		const ordinary = sameKey.filter((fk) => !isTemporal(fk));
+		const candidates = ordinary.length > 0 ? ordinary : sameKey;
 		const live =
 			candidates.find((fk) => liveName(fk) === declaration.name) ??
 			// One that another declaration names is left to it.
@@ -524,12 +524,7 @@ function observedForeignKey(
 	live: ForeignKeyIR,
 	fact: LiveForeignKeyFact | undefined,
 ): ForeignKeyIR {
-	if (
-		declaration.name === undefined ||
-		fact === undefined ||
-		!isCompleteForeignKeyFact(fact)
-	)
-		return live;
+	if (fact === undefined || !isCompleteForeignKeyFact(fact)) return live;
 	const actual = withForeignKeyFacts(live, fact);
 	const difference = foreignKeyDifference(actual, declaration);
 	if (

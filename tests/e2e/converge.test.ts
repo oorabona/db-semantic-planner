@@ -19974,7 +19974,7 @@ describe('PostgreSQL schema migration', () => {
 				await pool.query(`
 					CREATE TABLE "${target}".parents (id integer PRIMARY KEY, a integer, b integer);
 					CREATE UNIQUE INDEX parents_pair ON "${target}".parents (a, b);
-					CREATE TABLE "${target}".rooms (id int4range, held daterange, PRIMARY KEY (id, held WITHOUT OVERLAPS));
+					CREATE TABLE "${target}".rooms (id int4range, held daterange, UNIQUE (id, held), UNIQUE (id, held WITHOUT OVERLAPS));
 					CREATE TABLE "${target}".children (id integer PRIMARY KEY, parent_id integer, other_id integer, room int4range, held daterange);
 					CREATE INDEX children_parent_id ON "${target}".children (parent_id);
 					CREATE INDEX children_other_id ON "${target}".children (other_id);
@@ -20040,6 +20040,11 @@ describe('PostgreSQL schema migration', () => {
 				[toParents({ name: 'manual_fk', notValid: false })],
 			],
 			[
+				'unnamed and declared deferrable false',
+				[`manual_fk ${TO_PARENTS}`],
+				[toParents({ deferrable: false })],
+			],
+			[
 				'declared deferred false',
 				[`manual_fk ${TO_PARENTS}`],
 				[toParents({ name: 'manual_fk', deferred: false })],
@@ -20089,6 +20094,24 @@ describe('PostgreSQL schema migration', () => {
 						'manual_fk FOREIGN KEY (room, PERIOD held) REFERENCES $S.rooms (id, PERIOD held)',
 					],
 					[],
+				),
+			).toEqual(noDrift);
+		});
+
+		it('takes the ordinary key when the declaration has the name of a temporal one on the same columns', async () => {
+			expect(
+				await planned(
+					[
+						'a_fk FOREIGN KEY (room, PERIOD held) REFERENCES $S.rooms (id, PERIOD held)',
+						'b_fk FOREIGN KEY (room, held) REFERENCES $S.rooms (id, held)',
+					],
+					[
+						{
+							name: 'a_fk',
+							columns: ['room', 'held'],
+							references: { table: 'rooms', columns: ['id', 'held'] },
+						},
+					],
 				),
 			).toEqual(noDrift);
 		});

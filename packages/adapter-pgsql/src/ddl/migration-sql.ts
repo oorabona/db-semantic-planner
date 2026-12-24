@@ -50,6 +50,7 @@ import { assertPartitionStrategy } from './ddl-generator.js';
 import {
 	foreignKeyClausesSQL,
 	foreignKeyDifference,
+	foreignKeyLabel,
 	foreignKeyTiming,
 } from './foreign-key-definition.js';
 import {
@@ -565,14 +566,16 @@ function changesAppliedByUp(
 	diff: SchemaDiff,
 	options?: MigrationSQLOptions,
 ): readonly SchemaChange[] {
+	const oldForeignKey = (change: SchemaChange) =>
+		change.meta?.oldFk as ForeignKeyIR | undefined;
 	const temporal = diff.changes.find(
 		(change) =>
 			change.kind === 'alter_foreign_key' &&
-			liveForeignKey(change)?.period === true,
+			oldForeignKey(change)?.period === true,
 	);
 	if (temporal)
 		throw new Error(
-			`Cannot change foreign key ${escapeDiagnosticText(liveForeignKey(temporal)!.name)} on ${escapeDiagnosticText(temporal.table)}: it uses PERIOD, which dbsp cannot render`,
+			`Cannot change foreign key ${escapeDiagnosticText(liveForeignKey(temporal)?.name ?? foreignKeyLabel(oldForeignKey(temporal)!))} on ${escapeDiagnosticText(temporal.table)}: it uses PERIOD, which dbsp cannot render`,
 		);
 	const includeDestructive = options?.includeDestructive ?? true;
 	const filteredChanges = includeDestructive

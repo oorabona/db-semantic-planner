@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
 	compareSchemata,
 	generateDDL,
+	generateDownSQL,
 	generateMigrationSQL,
 } from '../index.js';
 import {
@@ -1044,5 +1045,14 @@ describe('foreign key attributes of a hand-built model', () => {
 				includeDestructive: true,
 			}),
 		).toThrow('it uses PERIOD, which dbsp cannot render');
+		const replaced = compareSchemata(withKey({}), desired);
+		expect(() =>
+			generateMigrationSQL(replaced, { includeDestructive: true }),
+		).toThrow(
+			'Cannot change foreign key fk_children_parentId_areaCode on children: it uses PERIOD, which dbsp cannot render',
+		);
+		expect(() => generateDownSQL(replaced)).toThrow(
+			'it uses PERIOD, which dbsp cannot render',
+		);
 	});
 });
