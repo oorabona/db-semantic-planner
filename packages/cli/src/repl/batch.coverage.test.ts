@@ -8,7 +8,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mapEventsToBatchResult } from './batch.js';
-import { coalesceContinuations } from './batch-internals.js';
+import { readStatements } from './batch-internals.js';
 import type { EngineEvent } from './engine/engine-types.js';
 import type { ExecutionResult, QueryResult } from './types.js';
 
@@ -339,11 +339,15 @@ describe('mapEventsToBatchResult — coverage', () => {
 	});
 
 	describe('empty events list', () => {
-		it('empty array → fallback command', () => {
-			const result = mapEventsToBatchResult('.noop', [], 'json');
-			expect(result.success).toBe(true);
-			expect(result.output).toBe('');
-			expect(result.type).toBe('command');
+		it('reports a statement without any result as failed', () => {
+			expect(mapEventsToBatchResult('.noop', [], 'json')).toEqual({
+				query: '.noop',
+				status: 'failed',
+				success: false,
+				error: 'The statement ended without a result.',
+				output: 'The statement ended without a result.',
+				type: 'query',
+			});
 		});
 	});
 
@@ -474,6 +478,7 @@ const {
 	const instance = {
 		init: vi.fn().mockResolvedValue(undefined),
 		destroy: vi.fn().mockResolvedValue(undefined),
+		hasUncommittedWrites: vi.fn().mockResolvedValue(false),
 		submit: vi.fn().mockResolvedValue(undefined),
 		on: vi.fn().mockReturnValue(vi.fn()),
 		getState: vi.fn().mockReturnValue({ outputMode: 'json' }),
@@ -900,6 +905,21 @@ describe('executeBatch — coverage', () => {
 // runBatchMode — output formatting and exit-code coverage
 // ---------------------------------------------------------------------------
 
+/** Make the engine compile every statement it receives. */
+function emitQueryResults(): void {
+	let listener: ((event: unknown) => void) | undefined;
+	mockEngineInstance.on.mockImplementation((cb) => {
+		listener = cb;
+		return vi.fn();
+	});
+	mockEngineInstance.submit.mockImplementation(async () => {
+		listener?.({
+			type: 'query-result',
+			result: { sql: 'SELECT 1', params: [] },
+		});
+	});
+}
+
 describe('runBatchMode — coverage', () => {
 	let consoleLogSpy: ReturnType<typeof vi.spyOn>;
 	let consoleErrorSpy: ReturnType<typeof vi.spyOn>;
@@ -909,8 +929,7 @@ describe('runBatchMode — coverage', () => {
 		vi.clearAllMocks();
 		mockEngineInstance.init.mockResolvedValue(undefined);
 		mockEngineInstance.destroy.mockResolvedValue(undefined);
-		mockEngineInstance.submit.mockResolvedValue(undefined);
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 		mockEngineInstance.getState.mockReturnValue({ outputMode: 'json' });
 		consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 		consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -1005,7 +1024,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('outputs JSON format', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 
 		await runBatchMode(makeOptions({ format: 'json' }));
 
@@ -1024,7 +1043,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('JSON format includes assertions when present', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 		mockReadFileSync.mockReturnValue('---\nquery: 1');
 		mockParseAssertionFile.mockReturnValue({
 			blocks: [{ queryIndex: 0, assertions: [] }],
@@ -1058,7 +1077,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('text format: assertion results with passed assertions', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 		mockReadFileSync.mockReturnValue('valid');
 		mockParseAssertionFile.mockReturnValue({
 			blocks: [{ queryIndex: 0, assertions: [] }],
@@ -1090,7 +1109,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('text format: assertion results with failed assertions', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 		mockReadFileSync.mockReturnValue('valid');
 		mockParseAssertionFile.mockReturnValue({
 			blocks: [{ queryIndex: 0, assertions: [] }],
@@ -1137,7 +1156,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('text format: assertion results with skipped assertions', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 		mockReadFileSync.mockReturnValue('valid');
 		mockParseAssertionFile.mockReturnValue({
 			blocks: [{ queryIndex: 0, assertions: [] }],
@@ -1177,7 +1196,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('text format: assertion with failed actual=undefined (no actual line)', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 		mockReadFileSync.mockReturnValue('valid');
 		mockParseAssertionFile.mockReturnValue({
 			blocks: [{ queryIndex: 0, assertions: [] }],
@@ -1227,7 +1246,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('text format: assertion with non-string actual (JSON.stringify)', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 		mockReadFileSync.mockReturnValue('valid');
 		mockParseAssertionFile.mockReturnValue({
 			blocks: [{ queryIndex: 0, assertions: [] }],
@@ -1273,7 +1292,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('text format: assertion with string actual (direct display)', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 		mockReadFileSync.mockReturnValue('valid');
 		mockParseAssertionFile.mockReturnValue({
 			blocks: [{ queryIndex: 0, assertions: [] }],
@@ -1318,7 +1337,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('text format: long query truncated in heading', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 		mockReadFileSync.mockReturnValue('valid');
 		mockParseAssertionFile.mockReturnValue({
 			blocks: [{ queryIndex: 0, assertions: [] }],
@@ -1355,7 +1374,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('text format: summary line with skipped count', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 		mockReadFileSync.mockReturnValue('valid');
 		mockParseAssertionFile.mockReturnValue({
 			blocks: [{ queryIndex: 0, assertions: [] }],
@@ -1387,7 +1406,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('exits with code 1 when assertions have failures', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 		mockReadFileSync.mockReturnValue('valid');
 		mockParseAssertionFile.mockReturnValue({
 			blocks: [{ queryIndex: 0, assertions: [] }],
@@ -1417,7 +1436,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('does not exit when assertions all pass', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 		mockReadFileSync.mockReturnValue('valid');
 		mockParseAssertionFile.mockReturnValue({
 			blocks: [{ queryIndex: 0, assertions: [] }],
@@ -1466,7 +1485,7 @@ describe('runBatchMode — coverage', () => {
 	});
 
 	it('does not exit when all queries succeed and no assertions', async () => {
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 
 		await runBatchMode(makeOptions({ format: 'json' }));
 
@@ -1500,25 +1519,21 @@ describe('runBatchMode — coverage', () => {
 		expect(processExitSpy).toHaveBeenCalledWith(1);
 	});
 
-	it('skips null result in text format loop', async () => {
-		// This is tricky - results[i] could be undefined if the array has holes
-		// The for loop has `if (!result) continue;` on line 331
-		// We can't easily create holes in normal usage, but we test the code path
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+	it('prints only the counts when the input holds no statement', async () => {
+		await runBatchMode(makeOptions({ format: 'text', queries: ['', '# x'] }));
 
-		await runBatchMode(makeOptions({ format: 'text', queries: [] }));
-
-		// No crash — queries is empty so loop doesn't run
-		expect(consoleLogSpy).not.toHaveBeenCalled();
+		expect(consoleLogSpy.mock.calls).toEqual([
+			['\nStatements: 0 executed, 0 compiled only, 0 failed, 0 not run'],
+		]);
 	});
 });
 
 // ---------------------------------------------------------------------------
-// F2 regression: preExecExecutableQueries must coalesce continuation lines
+// F2 regression: assertions count statements, not the lines of a continuation
 // ---------------------------------------------------------------------------
 
 describe('[F2] batch assertion validation with continuation lines', () => {
-	// We test coalesceContinuations indirectly via executeBatch: if the assertion
+	// We test readStatements indirectly via executeBatch: if the assertion
 	// file declares 1 block but the queries array contains a 2-line continuation
 	// (2 raw entries that form 1 logical query), validation must NOT fail.
 
@@ -1533,7 +1548,7 @@ describe('[F2] batch assertion validation with continuation lines', () => {
 
 		// We only need to verify that executeBatch does NOT throw a validation error
 		// (i.e., "Assertion validation errors") — the engine mock handles the rest.
-		mockEngineInstance.on.mockImplementation((_cb) => vi.fn());
+		emitQueryResults();
 
 		let threw = false;
 		try {
@@ -1556,59 +1571,67 @@ describe('[F2] batch assertion validation with continuation lines', () => {
 });
 
 // ---------------------------------------------------------------------------
-// coalesceContinuations parity with engine
+// readStatements
 // ---------------------------------------------------------------------------
 
-describe('coalesceContinuations parity with engine', () => {
-	it('joins single backslash-continuation pair with \\n', () => {
-		expect(coalesceContinuations(['from users \\', 'where id = 1'])).toEqual([
-			'from users\nwhere id = 1',
-		]);
-	});
+describe('readStatements', () => {
+	const unfinished = (followedBy: string) =>
+		`Unfinished statement: its last line ends with "\\", then ${followedBy}.`;
 
-	it('joins three-line chain with \\n separators', () => {
+	it('joins a chain of continued lines with newlines', () => {
 		expect(
-			coalesceContinuations([
+			readStatements([
 				'from users \\',
 				'where active = true \\',
 				'order by id',
 			]),
-		).toEqual(['from users\nwhere active = true\norder by id']);
+		).toEqual([{ text: 'from users \nwhere active = true \norder by id' }]);
 	});
 
-	it('blank line flushes pending continuation and is dropped', () => {
-		// 'from users \\' starts an accumulation; '' flushes it; only 'where id = 1' remains
-		expect(
-			coalesceContinuations(['from users \\', '', 'where id = 1']),
-		).toEqual(['where id = 1']);
-	});
-
-	it('comment line flushes pending continuation and is dropped', () => {
-		expect(
-			coalesceContinuations(['from users \\', '# comment', 'where id = 1']),
-		).toEqual(['where id = 1']);
-	});
-
-	it('preserves blank lines as separators between queries (no spurious empty entries)', () => {
-		expect(coalesceContinuations(['users', '', 'posts'])).toEqual([
-			'users',
-			'posts',
+	it('separates statements with blank lines and comments', () => {
+		expect(readStatements(['users', '', '  ', '# note', 'posts'])).toEqual([
+			{ text: 'users' },
+			{ text: 'posts' },
 		]);
 	});
 
-	it('comment lines never appear in output', () => {
-		expect(
-			coalesceContinuations(['users', '# this is a comment', 'posts']),
-		).toEqual(['users', 'posts']);
+	it.each([
+		['a blank line', '   ', 'a blank line follows'],
+		['a comment', '# comment', 'a comment follows'],
+	])('reports a statement cut by %s', (_name, line, followedBy) => {
+		expect(readStatements(['from users \\', line, 'where id = 1'])).toEqual([
+			{ text: 'from users', error: unfinished(followedBy) },
+			{ text: 'where id = 1' },
+		]);
 	});
 
-	it('dangling continuation at EOF is emitted as a final entry', () => {
-		expect(coalesceContinuations(['from users \\'])).toEqual(['from users']);
+	it('reports a statement cut by the end of the input', () => {
+		expect(readStatements(['from users \\', 'where \\'])).toEqual([
+			{ text: 'from users \nwhere', error: unfinished('the input ends') },
+		]);
 	});
 
-	it('whitespace-only line counts as blank', () => {
-		expect(
-			coalesceContinuations(['from users \\', '   ', 'where id = 1']),
-		).toEqual(['where id = 1']);
+	it('drops the comments before a statement of several lines', () => {
+		expect(readStatements(['# note\n\nfrom users\n# kept\nlimit 1'])).toEqual([
+			{ text: 'from users\n# kept\nlimit 1' },
+		]);
+	});
+
+	it.each(['.exit', '.QUIT', '.exit now'])(
+		'does not check what follows %s',
+		(exit) => {
+			expect(readStatements([exit, 'from users \\', '', 'posts'])).toEqual([
+				{ text: exit },
+				{ text: 'from users' },
+				{ text: 'posts' },
+			]);
+		},
+	);
+
+	it('checks what follows a command that only starts like .exit', () => {
+		expect(readStatements(['.exits', 'from users \\'])[1]).toEqual({
+			text: 'from users',
+			error: unfinished('the input ends'),
+		});
 	});
 });

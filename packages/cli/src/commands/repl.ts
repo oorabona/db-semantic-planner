@@ -139,7 +139,8 @@ export const replCommand = new Command('repl')
 				}
 
 				if (options.eval) {
-					queries.push(options.eval);
+					// The blank entry keeps the statement apart from the lines of --input.
+					queries.push(options.eval, '');
 				}
 
 				if (options.input) {

@@ -7,14 +7,13 @@
 
 import { readFileSync } from 'node:fs';
 import type { IntentSummary } from '@dbsp/core';
-import { isOverallSuccess } from '@dbsp/core/internal';
 import type { LoadedSchema } from '@dbsp/types';
 import {
 	parseAssertionFile,
 	validateAssertionBlocks,
 } from './assertion-parser.js';
 import { type AssertionSummary, runAssertions } from './assertion-runner.js';
-import { coalesceContinuations } from './batch-internals.js';
+import { type BatchStatement, readStatements } from './batch-internals.js';
 import type { EngineEvent } from './engine/engine-types.js';
 import { ReplEngine } from './engine/repl-engine.js';
 import { formatOutput } from './output-formatter.js';
@@ -31,10 +30,19 @@ export interface BatchModeOptions {
 	dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
 }
 
+/**
+ * What became of a statement.
+ *   executed: the database, or the REPL for a dot command, ran it
+ *   compiled: it was compiled and not sent to the database
+ *   failed:   it could not be read, compiled or executed
+ *   not-run:  the batch ended before it
+ */
+export type BatchStatus = 'executed' | 'compiled' | 'failed' | 'not-run';
+
 export interface BatchResult {
 	query: string;
-	/** Successful query compilation or completion of a dot command.
-	 * `isOverallSuccess()` combines this with the database outcome for the batch exit code. */
+	status: BatchStatus;
+	/** Successful query compilation or completion of a dot command. */
 	success: boolean;
 	/** Outcome of a database execution attempt, when one occurred. */
 	dbSuccess?: boolean;
@@ -62,6 +70,8 @@ export interface BatchResult {
 export interface BatchExecutionResult {
 	results: BatchResult[];
 	assertionSummary?: AssertionSummary | undefined;
+	/** The batch ended in a transaction whose writes PostgreSQL rolled back. */
+	uncommittedWrites?: true;
 }
 
 // Re-export BatchState type for dot-commands compatibility
@@ -85,7 +95,11 @@ export function mapEventsToBatchResult(
 	events: EngineEvent[],
 	outputMode: 'json' | 'table' | 'csv',
 ): BatchResult {
-	const queryResultEvent = events.find((e) => e.type === 'query-result');
+	// A statement that fails after its compilation emits a second query result.
+	const queryResultEvent =
+		events.find(
+			(e) => e.type === 'query-result' && e.result.error !== undefined,
+		) ?? events.find((e) => e.type === 'query-result');
 	const execResultEvent = events.find((e) => e.type === 'execution-result');
 	const infoEvent = events.find((e) => e.type === 'info');
 	const errorEvent = events.find((e) => e.type === 'error');
@@ -95,9 +109,10 @@ export function mapEventsToBatchResult(
 		const qr = queryResultEvent.result;
 
 		// Compilation error
-		if (qr.error) {
+		if (qr.error !== undefined) {
 			return {
 				query,
+				status: 'failed',
 				success: false,
 				error: qr.error,
 				output: qr.error,
@@ -126,6 +141,7 @@ export function mapEventsToBatchResult(
 
 		const base: BatchResult = {
 			query,
+			status: 'compiled',
 			success: true,
 			output: outputLines.join('\n'),
 			sql: qr.sql,
@@ -143,10 +159,12 @@ export function mapEventsToBatchResult(
 
 			if (er.error !== undefined) {
 				// Keep the successful compilation and record the execution failure.
+				base.status = 'failed';
 				base.dbSuccess = false;
 				base.error = `Database error: ${er.error}`;
 				base.output = `❌ Error: Database error: ${er.error}`;
 			} else {
+				base.status = 'executed';
 				base.dbSuccess = true;
 				base.rowCount = er.rowCount;
 				base.rows = er.rows;
@@ -168,6 +186,10 @@ export function mapEventsToBatchResult(
 	if (commandEvent) {
 		return {
 			query,
+			status:
+				commandEvent.type === 'error' || commandEvent.dbSuccess === false
+					? 'failed'
+					: 'executed',
 			success: commandEvent.type === 'info',
 			...(commandEvent.type === 'error' && { error: commandEvent.message }),
 			output: commandEvent.message,
@@ -178,12 +200,36 @@ export function mapEventsToBatchResult(
 		};
 	}
 
+	if (events.length === 0) {
+		const error = 'The statement ended without a result.';
+		return {
+			query,
+			status: 'failed',
+			success: false,
+			error,
+			output: error,
+			type: 'query',
+		};
+	}
+
 	// Fallback: events we don't map (exit, clear, show-panel, etc.)
 	return {
 		query,
+		status: 'executed',
 		success: true,
 		output: '',
 		type: 'command',
+	};
+}
+
+function resultOfUnsubmitted({ text, error }: BatchStatement): BatchResult {
+	return {
+		query: text,
+		status: error === undefined ? 'not-run' : 'failed',
+		success: false,
+		...(error !== undefined && { error }),
+		output: error ?? '',
+		type: text.startsWith('.') ? 'command' : 'query',
 	};
 }
 
@@ -224,7 +270,8 @@ export async function executeBatch(
 
 	// Parse assertion file if provided
 	let assertionBlocks: Parameters<typeof runAssertions>[0] | undefined;
-	let assertionQueries: string[] = [];
+	const statements = readStatements(queries);
+	const assertionQueries = statements.map(({ text }) => text);
 	if (assertFile) {
 		let assertContent: string;
 		try {
@@ -246,17 +293,6 @@ export async function executeBatch(
 			throw new Error(`Assertion file parse errors:\n${errorMessages}`);
 		}
 
-		// C4 + F2: Validate against executable queries returned by coalesceContinuations.
-		// The helper drops blank + comment lines AND coalesces continuation chains, so
-		// preExecExecutableQueries.length matches what runAssertions receives at runtime
-		// — assertion indexes align with the engine's actual emit order.
-		// engine.submit() internally accumulates lines ending with '\' and emits no
-		// events until the full statement arrives, so without coalescing here the
-		// validation count would inflate every continuation fragment as a separate slot.
-		// Pass `queries` raw so the helper handles all three cases in one place; an
-		// upstream pre-filter would defeat the flush semantics for the comment-inside-
-		// continuation edge case (engine flushes; pre-filter silently merges).
-		assertionQueries = coalesceContinuations(queries);
 		const validationErrors = validateAssertionBlocks(
 			parseResult.blocks,
 			assertionQueries.length,
@@ -278,13 +314,13 @@ export async function executeBatch(
 	let outputMode: 'json' | 'table' | 'csv' =
 		engine.getState().outputMode ?? 'json';
 
+	let uncommittedWrites = false;
+	// Running the rest of an input that cannot be read could execute the second
+	// half of a cut statement on its own.
+	const readable = statements.every(({ error }) => error === undefined);
+
 	try {
-		for (const query of queries) {
-			// M-2 (CODEX-4): Coalesce continuation lines before submit.
-			// engine.submit() accumulates lines ending with '\' internally and emits
-			// no events until the full statement is submitted. We track whether any
-			// events were emitted to skip the synthetic success result for
-			// continuation lines.
+		for (const { text } of readable ? statements : []) {
 			const events: EngineEvent[] = [];
 			const unsub = engine.on((e) => {
 				events.push(e);
@@ -294,53 +330,37 @@ export async function executeBatch(
 				}
 			});
 
-			await engine.submit(query);
+			await engine.submit(text);
 			unsub();
+			results.push(mapEventsToBatchResult(text, events, outputMode));
 
-			// If no events were emitted, this was a continuation line (backslash
-			// continuation accumulation inside the engine) — do not add a result.
-			if (events.length === 0) {
-				continue;
-			}
-
-			// Map events → BatchResult
-			const result = mapEventsToBatchResult(query, events, outputMode);
-			results.push(result);
-
-			// M-2 (CODEX-5): '.exit'/'.quit' inside batch terminates the run.
-			// The exit event is emitted for .exit/.quit dot commands.
+			// '.exit' and '.quit' end the batch.
 			if (events.some((e) => e.type === 'exit')) {
 				break;
 			}
 		}
+		uncommittedWrites = await engine.hasUncommittedWrites();
 	} finally {
 		await engine.destroy();
 	}
 
-	// Run assertions if provided
-	// Assertion query indexes count only executable queries (skip comments and blank lines)
-	let assertionSummary: AssertionSummary | undefined;
-	if (assertionBlocks) {
-		const hasDb = !!databaseUrl;
-		const executableResults: BatchResult[] = [];
-		// A continuation's result carries its final input line for display.
-		// Resolve selectors against the same whole submissions as validation.
-		for (const result of results) {
-			const q = result.query.trim();
-			if (q.length > 0 && !q.startsWith('#')) {
-				executableResults.push(result);
-			}
-		}
-		assertionSummary = runAssertions(
-			assertionBlocks,
-			executableResults,
-			assertionQueries,
-			hasDb,
-		);
-	}
+	// Selectors count statements, and those that ran come first.
+	const assertionSummary = assertionBlocks
+		? runAssertions(assertionBlocks, results, assertionQueries, !!databaseUrl)
+		: undefined;
 
-	return { results, assertionSummary };
+	return {
+		results: [
+			...results,
+			...statements.slice(results.length).map(resultOfUnsubmitted),
+		],
+		assertionSummary,
+		...(uncommittedWrites && { uncommittedWrites }),
+	};
 }
+
+const UNCOMMITTED_WRITES =
+	'The input ended in an open transaction: PostgreSQL rolled its writes back. End it with .commit or .rollback.';
 
 export async function runBatchMode(options: BatchModeOptions): Promise<void> {
 	const { format } = options;
@@ -359,16 +379,27 @@ export async function runBatchMode(options: BatchModeOptions): Promise<void> {
 		process.exit(1);
 	}
 
-	const { results, assertionSummary } = execution;
+	const { results, assertionSummary, uncommittedWrites } = execution;
+	const count = (status: BatchStatus): number =>
+		results.filter((r) => r.status === status).length;
+	const summary = {
+		executed: count('executed'),
+		compiled: count('compiled'),
+		failed: count('failed'),
+		notRun: count('not-run'),
+	};
 
 	// Output results in text format
-	// M-3: use result.query — results is no longer 1:1 with queries after
-	// continuation-line coalescing (CODEX-4). queries[i] would misalign labels.
 	if (format === 'text') {
 		for (const result of results) {
 			console.log(`\n> ${result.query}`);
-			if (result.success) {
+			if (result.status === 'not-run') {
+				console.log('Not run: the batch ended before this statement.');
+			} else if (result.success) {
 				console.log(result.output);
+				if (result.status === 'compiled') {
+					console.log('\nCompiled only: not sent to the database.');
+				}
 			} else {
 				console.error(
 					result.error ? `❌ Error: ${result.error}` : result.output,
@@ -407,7 +438,7 @@ export async function runBatchMode(options: BatchModeOptions): Promise<void> {
 								? assertion.actual
 								: JSON.stringify(assertion.actual);
 						console.log(`    Actual:   ${actualStr}`);
-					} else if (assertion.type === 'db.success' && assertion.message) {
+					} else if (assertion.message) {
 						console.log(`    ${assertion.message}`);
 					}
 					console.log('');
@@ -430,8 +461,15 @@ export async function runBatchMode(options: BatchModeOptions): Promise<void> {
 
 	// Output in JSON format (all at once)
 	if (format === 'json') {
-		const output: { queries: BatchResult[]; assertions?: AssertionSummary } = {
+		const output: {
+			queries: BatchResult[];
+			summary: typeof summary;
+			error?: string;
+			assertions?: AssertionSummary;
+		} = {
 			queries: results,
+			summary,
+			...(uncommittedWrites && { error: UNCOMMITTED_WRITES }),
 		};
 		if (assertionSummary) {
 			output.assertions = assertionSummary;
@@ -439,12 +477,16 @@ export async function runBatchMode(options: BatchModeOptions): Promise<void> {
 		console.log(JSON.stringify(output, null, 2));
 	}
 
-	// CODEX-6: Exit code considers BOTH query failures AND assertion failures.
-	// When assertions are present, exit 1 if any query failed OR any assertion failed.
-	// When no assertions, exit 1 if any query failed.
-	const hasFailedQueries = results.some((r) => !isOverallSuccess(r));
+	if (format === 'text') {
+		if (uncommittedWrites) console.error(`\n❌ ${UNCOMMITTED_WRITES}`);
+		console.log(
+			`\nStatements: ${summary.executed} executed, ${summary.compiled} compiled only, ${summary.failed} failed, ${summary.notRun} not run`,
+		);
+	}
+
 	const failed =
-		hasFailedQueries ||
+		summary.failed > 0 ||
+		uncommittedWrites === true ||
 		(assertionSummary !== undefined && assertionSummary.failed > 0);
 	if (failed) {
 		// A forced exit can discard reports queued on piped output streams.
