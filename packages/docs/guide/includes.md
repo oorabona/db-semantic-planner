@@ -217,7 +217,7 @@ The plan names the form in one more `filter-strategy` decision per recursive rol
 |--------|------|-------|
 | `one-level` | Nothing is tested on the reached row: `exists('allReports')` | A plain `EXISTS` on the first level |
 | `recursive-set` | The condition compares columns of the reached row, or of rows related to it, with values or with each other | One recursive query from the rows that match, shared by all starting rows |
-| `recursive-per-row` | Every other condition: it reads a row outside it (`outerRef()`), or holds a function call, raw SQL, a subquery, a joined relation, or a range built from columns | One recursive query from each starting row |
+| `recursive-per-row` | Every other condition: it reads a row outside it (`outerRef()`), or holds a function call, a cast, an operator written with `op()`, a value read inside JSON, raw SQL, a subquery, a joined relation, or a range built from two bounds | One recursive query from each starting row |
 
 Which one is faster depends on how many rows match and how many are tested. Measured on PostgreSQL 18.7 with a tree of 10,000 rows and 8 children per parent, on a busy machine (best of three runs, so compare the figures with each other):
 

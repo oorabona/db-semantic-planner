@@ -32,6 +32,7 @@ import {
 	outerRef,
 	param,
 	planRecursive,
+	rangeContains,
 	rangeOverlaps,
 	raw,
 	ref,
@@ -3589,6 +3590,13 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 			'SELECT employees.* FROM employees WHERE EXISTS (WITH RECURSIVE employees_exists_0_walk(link, key, hit) AS (SELECT employees.id, employees.id, false UNION SELECT employees_exists_0.id, employees_exists_0.id, lower(employees_exists_0.name) = $1 FROM employees_exists_0_walk JOIN employees AS employees_exists_0 ON employees_exists_0.manager_id = employees_exists_0_walk.link WHERE employees_exists_0.id IS DISTINCT FROM NULL) SELECT 1 FROM employees_exists_0_walk WHERE employees_exists_0_walk.hit AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)',
 			['x'],
 			['recursive-per-row'],
+		],
+		[
+			'A17: a range that contains a value',
+			() => all(exists('allReports', { where: rangeContains('span', 3) })),
+			'SELECT employees.* FROM employees WHERE EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS DISTINCT FROM NULL AND CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(employees_exists_0.span)], $1) IS NULL ELSE employees_exists_0.span @> $1 END UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS DISTINCT FROM NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)',
+			[3],
+			['recursive-set'],
 		],
 		[
 			'A17: a range built from two columns',

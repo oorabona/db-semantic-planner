@@ -10,6 +10,7 @@ import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
 	caseWhen,
+	cast,
 	createOrm,
 	eq,
 	every,
@@ -17,17 +18,24 @@ import {
 	exprRef,
 	fn,
 	gte,
+	inArray,
+	inSubquery,
 	isNull,
+	like,
 	literal,
 	ModelIRImpl,
 	none,
+	not,
 	notExists,
+	op,
 	outerRef,
+	param,
 	planRecursive,
 	rawExists,
 	ref,
 	schema,
 	some,
+	subquery,
 } from '@dbsp/core';
 import type { RecursiveIntent, RelationIR, WhereIntent } from '@dbsp/types';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -259,6 +267,86 @@ describe('every level of the hierarchy is tested', () => {
 			}
 		},
 	);
+
+	const OWN_ROW =
+		'the condition reads the reached row alone, so one recursive query from the rows that meet it serves every starting row';
+	const perRow = (reason: string) =>
+		`${reason}, so a recursive query runs from each starting row`;
+	it.each([
+		['like', () => like('name', 'n3'), OWN_ROW, [1, 2]],
+		['is null', () => isNull('name'), OWN_ROW, [1, 2, 3]],
+		['not', () => not(gte('id', 3)), OWN_ROW, [1]],
+		['a list', () => inArray('id', [3, 9]), OWN_ROW, [1, 2]],
+		[
+			'an expression that is a column',
+			() => eq(exprRef('id') as Any, 3),
+			OWN_ROW,
+			[1, 2],
+		],
+		[
+			'a relation condition that tests nothing',
+			() => and(eq('id', 3), quantified('every', 'reports', and() as Any)),
+			OWN_ROW,
+			[1, 2],
+		],
+		[
+			'rawExists()',
+			() => rawExists(subquery('settings').where(eq('value', 3)) as Any),
+			perRow('the condition holds a subquery'),
+			[1, 2, 3],
+		],
+		[
+			'an operator written with op()',
+			() => and(op('=', exprRef('id'), param(3)) as Any),
+			perRow('the condition computes a value with an operator'),
+			[1, 2],
+		],
+		[
+			'an operator that computes a value',
+			() => op('+', exprRef('id'), literal(1)).eq(4),
+			perRow('the condition computes a value with an operator'),
+			[1, 2],
+		],
+		[
+			'a cast',
+			() => cast(exprRef('id'), 'bigint').eq(3),
+			perRow('the condition holds an expression (cast)'),
+			[1, 2],
+		],
+		[
+			'a subquery',
+			() => inSubquery('id', subquery('settings').select('value')),
+			perRow('the condition holds a subquery'),
+			[1, 2],
+		],
+	] as const)(
+		'A1: the form and the rows of a condition with %s',
+		async (_name, where, reason, expected) => {
+			await load(chain(4, { 4: { name: null } }));
+			const query = matching(exists('allReports', { where: where() as Any }));
+			expect(
+				(query.dump().plan as Any).decisions
+					.filter((d: Any) => RECURSIVE.includes(d.choice))
+					.map((d: Any) => d.reasoning),
+			).toEqual([`Relation 'allReports' is recursive: ${reason}`]);
+			expect(written(query)).toBe(
+				reason === OWN_ROW ? 'recursive-set' : 'recursive-per-row',
+			);
+			expect(await ids(query)).toEqual(expected);
+		},
+	);
+
+	it('A7: an NQL condition inside a JSON value runs from each row', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`UPDATE ${SCHEMA}.employees SET data = '{"a":2}' WHERE id = 3`,
+		);
+		const query = orm.nql([
+			"employees | where some(allReports, data->>'a' = '2')",
+		] as Any);
+		expect(forms(query)).toEqual(['recursive-per-row']);
+		expect(await ids(query)).toEqual([1, 2]);
+	});
 
 	it('A4, A5: every() and none() see a row two levels below', async () => {
 		const e = orm.tables.employees as Any;
