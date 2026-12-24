@@ -1739,10 +1739,25 @@ it('allows the SQL of the hook itself before refusing the paginated statement', 
 			intent: { ...ctx.intent, offset: { kind: 'param', value: 1 } },
 		};
 	});
-	const db = createOrm({ schema: model, adapter, hooks }).withSchema(SCHEMA);
-	await expect(
-		db.select('posts').orderBy('id').cursorPaginate(),
-	).rejects.toThrow(/OFFSET/);
+	const errors: unknown[] = [];
+	let received: unknown;
+	const db = createOrm({
+		schema: model,
+		adapter,
+		hooks: hooks.onError((ctx) => {
+			errors.push([receipts.length, ctx.phase, 'sql' in ctx]);
+			received = ctx.error;
+			return undefined;
+		}),
+	}).withSchema(SCHEMA);
+	const refusal = await db
+		.select('posts')
+		.orderBy('id')
+		.cursorPaginate()
+		.catch((error: unknown) => error);
+	expect(refusal).toMatchObject({ message: expect.stringMatching(/OFFSET/) });
+	expect(errors).toEqual([[1, 'prepare', false]]);
+	expect(received).toBe(refusal);
 	expect(receipts).toEqual([[{ id: 1 }]]);
 	expect(submitted).toEqual([
 		{

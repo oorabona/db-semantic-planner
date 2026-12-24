@@ -27,6 +27,7 @@ import { ModelIRImpl, schema } from '@dbsp/core';
 import type {
 	ColumnIR,
 	EnumIR,
+	ForeignKeyIR,
 	ModelIR,
 	SequenceIR,
 	TableIR,
@@ -1444,6 +1445,690 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				expect(await rows("SELECT to_regclass('$S.orders') AS gone")).toEqual([
 					{ gone: null },
 				]);
+			});
+		});
+	});
+
+	describe('changes that PostgreSQL carries to a declared partition (#1807)', () => {
+		const id = { name: 'id', type: 'integer', nullable: false } as const;
+		const note = (fields: Partial<ColumnIR> = {}) =>
+			text('note', { originalDbType: 'text', ...fields });
+		const references = {
+			foreignKeys: [
+				{ columns: ['ref'], references: { table: 'r', columns: ['id'] } },
+			],
+		};
+		const positive = {
+			checkConstraints: [{ name: 'positive', expression: 'id > 0' }],
+		};
+		const byNote = { indexes: [{ columns: ['note'], unique: false }] };
+		const r = table('r', [id], { primaryKey: 'id' });
+
+		async function live(columns: string, ...more: readonly string[]) {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.r (id integer PRIMARY KEY)',
+					`CREATE TABLE $S.p (${columns}) PARTITION BY RANGE (id)`,
+					'CREATE TABLE $S.l PARTITION OF $S.p FOR VALUES FROM (0) TO (5)',
+					...more,
+					'INSERT INTO $S.p (id) VALUES (1)',
+				].map(at),
+			);
+		}
+		const declared = (
+			columns: readonly ColumnIR[],
+			fields: Partial<TableIR> = {},
+			partitionColumns = columns,
+		) => [
+			r,
+			table('l', partitionColumns, fields),
+			table('p', columns, { ...fields, ...byId }),
+		];
+
+		const cases: readonly {
+			name: string;
+			live: string;
+			more?: readonly string[];
+			columns: readonly ColumnIR[];
+			fields?: Partial<TableIR>;
+			sql: readonly string[];
+			lossy?: true;
+		}[] = [
+			{
+				name: 'a removed column',
+				lossy: true,
+				live: 'id integer NOT NULL, note text',
+				columns: [id],
+				sql: ['ALTER TABLE "$S"."p" DROP COLUMN "note";'],
+			},
+			{
+				name: 'an added column',
+				live: 'id integer NOT NULL',
+				columns: [id, note()],
+				sql: ['ALTER TABLE "$S"."p" ADD COLUMN "note" TEXT;'],
+			},
+			{
+				name: 'a type',
+				live: 'id integer NOT NULL, note text',
+				columns: [id, note({ originalDbType: 'varchar(20)' })],
+				sql: ['ALTER TABLE "$S"."p" ALTER COLUMN "note" TYPE VARCHAR(20);'],
+			},
+			{
+				name: 'a collation',
+				lossy: true,
+				live: 'id integer NOT NULL, note text',
+				columns: [id, note({ collation: 'C' })],
+				sql: [
+					'ALTER TABLE "$S"."p" ALTER COLUMN "note" TYPE TEXT COLLATE "C";',
+				],
+			},
+			{
+				name: 'a removed NOT NULL',
+				live: "id integer NOT NULL, note text NOT NULL DEFAULT 'x'",
+				columns: [id, note({ default: 'x' })],
+				sql: [
+					'ALTER TABLE "$S"."p" ALTER COLUMN "note" DROP NOT NULL;',
+					'ALTER TABLE "$S"."l" ALTER COLUMN "note" DROP NOT NULL;',
+				],
+			},
+			{
+				name: 'an added NOT NULL',
+				live: "id integer NOT NULL, note text DEFAULT 'x'",
+				columns: [id, note({ nullable: false, default: 'x' })],
+				sql: [
+					'ALTER TABLE "$S"."l" ALTER COLUMN "note" SET NOT NULL;',
+					'ALTER TABLE "$S"."p" ALTER COLUMN "note" SET NOT NULL;',
+				],
+			},
+			{
+				name: 'an added CHECK constraint',
+				live: 'id integer NOT NULL',
+				columns: [id],
+				fields: positive,
+				sql: [
+					'DO $$ BEGIN ALTER TABLE "$S"."l" ADD CONSTRAINT "positive" CHECK ((id > 0)); EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+					'DO $$ BEGIN ALTER TABLE "$S"."p" ADD CONSTRAINT "positive" CHECK ((id > 0)); EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+				],
+			},
+			{
+				name: 'an index',
+				live: 'id integer NOT NULL, note text',
+				columns: [id, note()],
+				fields: byNote,
+				sql: [
+					'CREATE INDEX "idx_l_note" ON "$S"."l" ("note");',
+					'CREATE INDEX "idx_p_note" ON "$S"."p" ("note");',
+				],
+			},
+			{
+				name: 'a removed index',
+				live: 'id integer NOT NULL, note text',
+				more: ['CREATE INDEX idx_p_note ON $S.p (note)'],
+				columns: [id, note()],
+				sql: [
+					'DROP INDEX IF EXISTS "$S"."idx_p_note";',
+					'DROP INDEX IF EXISTS "$S"."l_note_idx";',
+				],
+			},
+			{
+				name: 'a primary key',
+				live: 'id integer NOT NULL',
+				columns: [id],
+				fields: { primaryKey: 'id' },
+				sql: [
+					'ALTER TABLE "$S"."l" ADD CONSTRAINT "pk_l" PRIMARY KEY ("id");',
+					'ALTER TABLE "$S"."p" ADD CONSTRAINT "pk_p" PRIMARY KEY ("id");',
+				],
+			},
+			{
+				name: 'a UNIQUE constraint',
+				live: 'id integer NOT NULL',
+				columns: [{ ...id, unique: true }],
+				sql: [
+					'ALTER TABLE "$S"."l" ADD CONSTRAINT "l_id_key" UNIQUE ("id");',
+					'ALTER TABLE "$S"."p" ADD CONSTRAINT "p_id_key" UNIQUE ("id");',
+				],
+			},
+			{
+				name: 'a foreign key and its index',
+				live: 'id integer NOT NULL, ref integer',
+				columns: [id, integer('ref')],
+				fields: references,
+				sql: [
+					'CREATE INDEX "idx_l_ref" ON "$S"."l" ("ref");',
+					'CREATE INDEX "idx_p_ref" ON "$S"."p" ("ref");',
+					'ALTER TABLE "$S"."l" ADD CONSTRAINT "fk_l_ref" FOREIGN KEY ("ref") REFERENCES "$S"."r" ("id");',
+					'ALTER TABLE "$S"."p" ADD CONSTRAINT "fk_p_ref" FOREIGN KEY ("ref") REFERENCES "$S"."r" ("id");',
+				],
+			},
+			{
+				name: 'a removed foreign key and its index',
+				live: 'id integer NOT NULL, ref integer, CONSTRAINT fk_p_ref FOREIGN KEY (ref) REFERENCES $S.r (id)',
+				more: ['CREATE INDEX idx_p_ref ON $S.p (ref)'],
+				columns: [id, integer('ref')],
+				sql: [
+					'ALTER TABLE "$S"."p" DROP CONSTRAINT IF EXISTS "fk_p_ref";',
+					'DROP INDEX IF EXISTS "$S"."idx_p_ref";',
+					'DROP INDEX IF EXISTS "$S"."l_ref_idx";',
+				],
+			},
+			{
+				name: 'a removed CHECK constraint',
+				live: 'id integer NOT NULL, CONSTRAINT positive CHECK (id > 0)',
+				columns: [id],
+				sql: [
+					'ALTER TABLE "$S"."p" DROP CONSTRAINT IF EXISTS "positive";',
+					'ALTER TABLE "$S"."l" DROP CONSTRAINT IF EXISTS "positive";',
+				],
+			},
+			{
+				name: 'a foreign key that the partition already inherits',
+				live: 'id integer NOT NULL, ref integer, CONSTRAINT fk_p_ref FOREIGN KEY (ref) REFERENCES $S.r (id)',
+				more: ['CREATE INDEX idx_p_ref ON $S.p (ref)'],
+				columns: [id, integer('ref')],
+				fields: references,
+				sql: [],
+			},
+		];
+
+		/** Constraints, indexes and columns of the tree, with what the partition inherits. */
+		const tree = async () => ({
+			constraints: await rows(
+				"SELECT conrelid::regclass::text AS name, contype::text, pg_get_constraintdef(oid) AS definition, convalidated, coninhcount > 0 AS inherited FROM pg_constraint WHERE connamespace = '$S'::regnamespace AND conrelid <> '$S.r'::regclass ORDER BY 1, 2, 3",
+			),
+			indexes: await rows(
+				"SELECT x.indrelid::regclass::text AS name, regexp_replace(pg_get_indexdef(x.indexrelid), 'INDEX \\S+ ON', 'INDEX ON') AS definition, x.indisvalid, EXISTS (SELECT FROM pg_inherits WHERE inhrelid = x.indexrelid) AS attached FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid WHERE c.relnamespace = '$S'::regnamespace AND c.relname <> 'r' ORDER BY 1, 2",
+			),
+			columns: await rows(
+				"SELECT a.attrelid::regclass::text AS name, a.attname::text AS column, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull, a.attcollation::regcollation::text AS collation FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relnamespace = '$S'::regnamespace AND c.relname IN ('p', 'l') AND a.attnum > 0 AND NOT a.attisdropped ORDER BY 1, 2",
+			),
+		});
+
+		it.each(
+			cases.flatMap((item) => [
+				{ ...item, first: 'partition' },
+				{ ...item, first: 'parent' },
+			]),
+		)(
+			'plans $name for the parent and its partition, the $first declared first',
+			async (item) => {
+				await live(item.live, ...(item.more ?? []));
+				const before = await tree();
+				const tables = declared(item.columns, item.fields);
+				if (item.first === 'parent') tables.reverse();
+				const diff = await compare(tables);
+				expect(generatePhysicalMigrationSQL(diff)).toEqual(item.sql.map(at));
+				expect(await migrate(diff)).toBeUndefined();
+				expect(summary(await compare(tables))).toEqual([]);
+				expect(await rows('SELECT id FROM $S.l')).toEqual([{ id: 1 }]);
+				expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
+				expect(await rows('SELECT id FROM $S.l')).toEqual([{ id: 1 }]);
+				// DOWN restores neither the data of a column nor its former collation.
+				if (item.lossy !== true) expect(await tree()).toEqual(before);
+			},
+		);
+
+		it.each(['partition', 'parent'])(
+			'adds a UNIQUE constraint over two columns once, the %s declared first',
+			async (first) => {
+				await live('id integer NOT NULL, note text');
+				const before = await tree();
+				const unique = (name: string) => ({
+					uniqueConstraints: [{ name, columns: ['id', 'note'] }],
+				});
+				const tables = [
+					table('l', [id, note()], unique('one_l')),
+					table('p', [id, note()], { ...byId, ...unique('one_p') }),
+					r,
+				];
+				if (first === 'parent') tables.reverse();
+				const diff = await compare(tables);
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([
+					at(
+						'ALTER TABLE "$S"."l" ADD CONSTRAINT "one_l" UNIQUE ("id", "note");',
+					),
+					at(
+						'ALTER TABLE "$S"."p" ADD CONSTRAINT "one_p" UNIQUE ("id", "note");',
+					),
+				]);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(summary(await compare(tables))).toEqual([]);
+				expect(
+					await rows(
+						"SELECT conname AS name FROM pg_constraint WHERE connamespace = '$S'::regnamespace AND contype = 'u' ORDER BY 1",
+					),
+				).toEqual([{ name: 'one_l' }, { name: 'one_p' }]);
+				expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
+				expect(await tree()).toEqual(before);
+				expect(await rows('SELECT id FROM $S.l')).toEqual([{ id: 1 }]);
+			},
+		);
+
+		it('orders the changes of two levels of partitions', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.p (id integer NOT NULL, note text) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.m PARTITION OF $S.p FOR VALUES FROM (0) TO (5) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.l PARTITION OF $S.m FOR VALUES FROM (0) TO (5)',
+					"INSERT INTO $S.p VALUES (1, 'x')",
+				].map(at),
+			);
+			const tables = [
+				table('l', [id], { primaryKey: 'id' }),
+				table('m', [id], { primaryKey: 'id', ...byId }),
+				table('p', [id], { primaryKey: 'id', ...byId }),
+			];
+			const diff = await compare(tables);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual(
+				[
+					'ALTER TABLE "$S"."p" DROP COLUMN "note";',
+					'ALTER TABLE "$S"."l" ADD CONSTRAINT "pk_l" PRIMARY KEY ("id");',
+					'ALTER TABLE "$S"."m" ADD CONSTRAINT "pk_m" PRIMARY KEY ("id");',
+					'ALTER TABLE "$S"."p" ADD CONSTRAINT "pk_p" PRIMARY KEY ("id");',
+				].map(at),
+			);
+			expect(await migrate(diff)).toBeUndefined();
+			expect(summary(await compare(tables))).toEqual([]);
+			expect(await rows('SELECT to_jsonb(l) AS row FROM $S.l l')).toEqual([
+				{ row: { id: 1 } },
+			]);
+		});
+
+		it.each([
+			{
+				name: 'the same default',
+				live: '',
+				declaredDefault: 'parent',
+				sql: [
+					`ALTER TABLE ONLY "$S"."p" ALTER COLUMN "note" SET DEFAULT 'parent'::text;`,
+					`ALTER TABLE "$S"."l" ALTER COLUMN "note" SET DEFAULT 'parent'::text;`,
+				],
+			},
+			{
+				name: 'another default',
+				live: '',
+				declaredDefault: 'partition',
+				sql: [
+					`ALTER TABLE ONLY "$S"."p" ALTER COLUMN "note" SET DEFAULT 'parent'::text;`,
+					`ALTER TABLE "$S"."l" ALTER COLUMN "note" SET DEFAULT 'partition'::text;`,
+				],
+			},
+			{
+				name: 'the default it already has',
+				live: "ALTER TABLE $S.l ALTER COLUMN note SET DEFAULT 'partition'",
+				declaredDefault: 'partition',
+				sql: [
+					`ALTER TABLE ONLY "$S"."p" ALTER COLUMN "note" SET DEFAULT 'parent'::text;`,
+				],
+			},
+		])(
+			'gives a partition $name when the one of its parent changes',
+			async ({ live: own, declaredDefault, sql }) => {
+				await live(
+					'id integer NOT NULL, note text',
+					...(own === '' ? [] : [own]),
+				);
+				const defaults =
+					"SELECT c.relname AS name, pg_get_expr(d.adbin, d.adrelid) AS value FROM pg_attrdef d JOIN pg_class c ON c.oid = d.adrelid WHERE c.relnamespace = '$S'::regnamespace ORDER BY 1";
+				const before = await rows(defaults);
+				const tables = declared([id, note({ default: 'parent' })], {}, [
+					id,
+					note({ default: declaredDefault }),
+				]);
+				const diff = await compare(tables);
+				expect([...generatePhysicalMigrationSQL(diff)].sort()).toEqual(
+					sql.map(at).sort(),
+				);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(await rows(defaults)).toEqual([
+					{ name: 'l', value: `'${declaredDefault}'::text` },
+					{ name: 'p', value: "'parent'::text" },
+				]);
+				expect(summary(await compare(tables))).toEqual([]);
+				expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
+				expect(await rows(defaults)).toEqual(before);
+			},
+		);
+
+		it('removes the default of the parent only', async () => {
+			await live("id integer NOT NULL, note text DEFAULT 'old'");
+			const defaults = () =>
+				rows(
+					"SELECT c.relname AS name, pg_get_expr(d.adbin, d.adrelid) AS value FROM pg_attrdef d JOIN pg_class c ON c.oid = d.adrelid WHERE c.relnamespace = '$S'::regnamespace ORDER BY 1",
+				);
+			const diff = await compare(
+				declared([id, note()], {}, [id, note({ default: 'old' })]),
+			);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				at('ALTER TABLE ONLY "$S"."p" ALTER COLUMN "note" DROP DEFAULT;'),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+			expect(await defaults()).toEqual([{ name: 'l', value: "'old'::text" }]);
+
+			await executeDdl([
+				at("ALTER TABLE $S.l ALTER COLUMN note SET DEFAULT 'own'"),
+			]);
+			expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
+			expect(await defaults()).toEqual([
+				{ name: 'l', value: "'own'::text" },
+				{ name: 'p', value: "'old'::text" },
+			]);
+		});
+
+		it('leaves a type that differs from the parent to PostgreSQL, which refuses it', async () => {
+			await live('id integer NOT NULL, note text');
+			const diff = await compare(
+				declared([id, note({ originalDbType: 'varchar(20)' })], {}, [
+					id,
+					note({ originalDbType: 'varchar(30)' }),
+				]),
+			);
+			expect(await migrate(diff)).toMatchObject({ code: '42P16' });
+		});
+
+		it('gives a partition the index that its parent has on itself only', async () => {
+			await live(
+				'id integer NOT NULL, note text',
+				'CREATE INDEX idx_p_note ON ONLY $S.p (note)',
+			);
+			const tables = declared([id, note()], byNote);
+			const diff = await compare(tables);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				at('CREATE INDEX "idx_l_note" ON "$S"."l" ("note");'),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+			expect(summary(await compare(tables))).toEqual([]);
+		});
+
+		it('creates two equal indexes of a partition beside the one of its parent', async () => {
+			await live('id integer NOT NULL, note text');
+			const index = (name: string) => ({
+				name,
+				columns: ['note'],
+				unique: false,
+			});
+			const diff = await compare([
+				r,
+				table('l', [id, note()], { indexes: [index('one'), index('two')] }),
+				table('p', [id, note()], { indexes: [index('whole')], ...byId }),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+			expect(
+				await rows(
+					"SELECT indexname FROM pg_indexes WHERE schemaname = '$S' AND tablename = 'l' ORDER BY 1",
+				),
+			).toEqual([{ indexname: 'one' }, { indexname: 'two' }]);
+			expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
+			expect(
+				await rows(
+					"SELECT indexname FROM pg_indexes WHERE schemaname = '$S' AND tablename <> 'r'",
+				),
+			).toEqual([]);
+		});
+
+		it('removes a NOT NULL that the partition also has of its own', async () => {
+			await live(
+				"id integer NOT NULL, note text NOT NULL DEFAULT 'x'",
+				'ALTER TABLE $S.l ALTER COLUMN note SET NOT NULL',
+			);
+			const tables = declared([id, note({ default: 'x' })]);
+			expect(await migrate(await compare(tables))).toBeUndefined();
+			expect(summary(await compare(tables))).toEqual([]);
+		});
+
+		it('compares the spellings of a type, not their text', async () => {
+			await live('id integer NOT NULL, note text');
+			const diff = await compare(
+				declared([id, note({ originalDbType: 'varchar(20)' })], {}, [
+					id,
+					note({ originalDbType: 'character varying(20)' }),
+				]),
+			);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				at('ALTER TABLE "$S"."p" ALTER COLUMN "note" TYPE VARCHAR(20);'),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+		});
+
+		it('keeps the order of independent foreign keys on an ordinary table', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.people (id integer PRIMARY KEY)',
+					'CREATE TABLE $S.employees (manager integer, mentor integer)',
+					'ALTER TABLE $S.employees ADD CONSTRAINT fk_employees_manager FOREIGN KEY (manager) REFERENCES $S.people (id)',
+					'CREATE INDEX idx_employees_manager ON $S.employees (manager)',
+					'CREATE INDEX idx_employees_mentor ON $S.employees (mentor)',
+					'INSERT INTO $S.people VALUES (1)',
+					'INSERT INTO $S.employees VALUES (1, 1)',
+				].map(at),
+			);
+			const to = { table: 'people', columns: ['id'] };
+			const diff = await compare([
+				table('people', [id], { primaryKey: 'id' }),
+				table('employees', [integer('manager'), integer('mentor')], {
+					foreignKeys: [
+						{ columns: ['manager'], references: to, onDelete: 'CASCADE' },
+						{ columns: ['mentor'], references: to, onDelete: 'RESTRICT' },
+					],
+				}),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+			await expect(executeDdl([at('DELETE FROM $S.people')])).rejects.toThrow(
+				'violates',
+			);
+			expect(await rows('SELECT manager, mentor FROM $S.employees')).toEqual([
+				{ manager: 1, mentor: 1 },
+			]);
+		});
+
+		describe('a foreign key that the partition inherits', () => {
+			const columns = [id, integer('ref')];
+			const fk = (fields: object = {}) => ({
+				foreignKeys: [{ ...references.foreignKeys[0]!, ...fields }],
+			});
+			const inherited = (suffix: string) =>
+				live(
+					'id integer NOT NULL, ref integer',
+					`ALTER TABLE $S.p ADD CONSTRAINT fk_p_ref FOREIGN KEY (ref) REFERENCES $S.r (id) ${suffix}`,
+					'CREATE INDEX idx_p_ref ON $S.p (ref)',
+				);
+			const trees = (parent: Partial<TableIR>, partition = parent) => [
+				r,
+				table('l', columns, partition),
+				table('p', columns, { ...parent, ...byId }),
+			];
+			const actions = () =>
+				rows(
+					"SELECT conrelid::regclass::text AS name, confdeltype::text AS action FROM pg_constraint WHERE contype = 'f' AND connamespace = '$S'::regnamespace ORDER BY 1, 2",
+				);
+
+			it('keeps its own when the parent loses it', async () => {
+				await inherited('');
+				const tables = trees({}, fk());
+				expect(await migrate(await compare(tables))).toBeUndefined();
+				expect(await actions()).toEqual([{ name: `${target}.l`, action: 'a' }]);
+			});
+
+			it('gets the new action of the parent once', async () => {
+				await inherited('');
+				const tables = trees(fk({ onDelete: 'CASCADE' }));
+				const diff = await compare(tables);
+				expect(summary(diff)).toEqual([
+					{ kind: 'alter_foreign_key', table: 'p' },
+				]);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(await actions()).toEqual([
+					{ name: `${target}.l`, action: 'c' },
+					{ name: `${target}.p`, action: 'c' },
+				]);
+				expect(summary(await compare(tables))).toEqual([]);
+			});
+
+			it('adds one of its own for another action', async () => {
+				await inherited('');
+				const tables = trees(fk(), fk({ onDelete: 'CASCADE' }));
+				expect(await migrate(await compare(tables))).toBeUndefined();
+				expect(await actions()).toEqual([
+					{ name: `${target}.l`, action: 'a' },
+					{ name: `${target}.l`, action: 'c' },
+					{ name: `${target}.p`, action: 'a' },
+				]);
+				expect(summary(await compare(tables))).toEqual([]);
+			});
+
+			it('keeps the one of a middle partition when the root loses another', async () => {
+				await executeDdl(
+					[
+						'CREATE TABLE $S.r (id integer PRIMARY KEY)',
+						'CREATE TABLE $S.p (id integer NOT NULL, ref integer) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S.m PARTITION OF $S.p FOR VALUES FROM (0) TO (5) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S.l PARTITION OF $S.m FOR VALUES FROM (0) TO (5)',
+						'ALTER TABLE $S.m ADD CONSTRAINT fk_m_ref FOREIGN KEY (ref) REFERENCES $S.r (id) ON DELETE CASCADE',
+						'ALTER TABLE $S.p ADD CONSTRAINT fk_p_ref FOREIGN KEY (ref) REFERENCES $S.r (id)',
+						'CREATE INDEX idx_p_ref ON $S.p (ref)',
+					].map(at),
+				);
+				const cascade = fk({ onDelete: 'CASCADE' });
+				const tables = [
+					r,
+					table('l', columns, cascade),
+					table('m', columns, { ...cascade, ...byId }),
+					table('p', columns, byId),
+				];
+				const diff = await compare(tables);
+				expect(
+					summary(diff).filter(({ kind }) => kind.endsWith('foreign_key')),
+				).toEqual([{ kind: 'drop_foreign_key', table: 'p' }]);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(await actions()).toEqual([
+					{ name: `${target}.l`, action: 'c' },
+					{ name: `${target}.m`, action: 'c' },
+				]);
+			});
+
+			it('gets its former action back after the new one of the parent', async () => {
+				await live('id integer NOT NULL, ref integer');
+				expect(await migrate(await compare(trees(fk())))).toBeUndefined();
+				const before = await actions();
+				const tables = trees(fk({ onDelete: 'CASCADE' }), fk());
+				const diff = await compare(tables);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(await actions()).toEqual([
+					{ name: `${target}.l`, action: 'a' },
+					{ name: `${target}.l`, action: 'c' },
+					{ name: `${target}.p`, action: 'c' },
+				]);
+				expect(summary(await compare(tables))).toEqual([]);
+				expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
+				expect(await actions()).toEqual(before);
+			});
+
+			it.each([
+				['MATCH FULL', {}],
+				['ON DELETE SET NULL (ref)', {}],
+				['', { notValid: true }],
+			])(
+				'has the replacement of %s on the parent only once (%o)',
+				async (clause, parent) => {
+					// Before version 18 a partitioned table has no NOT VALID foreign key.
+					const [version] = (await rows(
+						"SELECT current_setting('server_version_num')::int AS number",
+					)) as { number: number }[];
+					if ('notValid' in parent && version!.number < 180000) return;
+					await inherited(clause);
+					const cascade = { onDelete: 'CASCADE' } as const;
+					const tables = trees(fk({ ...cascade, ...parent }), fk(cascade));
+					expect(await migrate(await compare(tables))).toBeUndefined();
+					expect(
+						await rows(
+							"SELECT conrelid::regclass::text AS name, confdeltype::text AS action, convalidated FROM pg_constraint WHERE contype = 'f' AND connamespace = '$S'::regnamespace ORDER BY 1, 2",
+						),
+					).toEqual([
+						{ name: `${target}.l`, action: 'c', convalidated: true },
+						{
+							name: `${target}.p`,
+							action: 'c',
+							convalidated: !('notValid' in parent),
+						},
+					]);
+				},
+			);
+
+			it('gets none of its own while the removal on the parent is left out', async () => {
+				await inherited('');
+				const diff = await compare(trees({}, fk()));
+				const options = { includeDestructive: false };
+				expect(
+					generatePhysicalMigrationSQL(diff, options).filter((sql) =>
+						sql.includes('FOREIGN KEY'),
+					),
+				).toEqual([]);
+				expect(
+					generatePhysicalDownSQL(diff, options).filter((sql) =>
+						sql.includes('CONSTRAINT'),
+					),
+				).toEqual([]);
+			});
+
+			it.each<[string, Partial<ForeignKeyIR>, Partial<ForeignKeyIR>]>([
+				['MATCH FULL', { match: 'FULL' }, {}],
+				['DEFERRABLE INITIALLY IMMEDIATE', { deferrable: true }, {}],
+				[
+					'ON DELETE SET NULL (ref)',
+					{ onDelete: 'SET NULL', onDeleteColumns: ['ref'] },
+					{ onDelete: 'CASCADE' },
+				],
+			])(
+				'keeps one key when both declare %s, and when both stop',
+				async (clause, same, other) => {
+					await inherited(clause);
+					expect(summary(await compare(trees(fk(same))))).toEqual([]);
+
+					const tables = trees(fk(other));
+					const diff = await compare(tables);
+					expect(
+						summary(diff).filter(({ kind }) => kind.endsWith('foreign_key')),
+					).toEqual([{ kind: 'alter_foreign_key', table: 'p' }]);
+					expect(await migrate(diff)).toBeUndefined();
+					const action = other.onDelete === 'CASCADE' ? 'c' : 'a';
+					expect(
+						await rows(
+							"SELECT conrelid::regclass::text AS name, confdeltype::text AS action, confmatchtype::text AS match, condeferrable FROM pg_constraint WHERE contype = 'f' AND connamespace = '$S'::regnamespace ORDER BY 1",
+						),
+					).toEqual(
+						['l', 'p'].map((name) => ({
+							name: `${target}.${name}`,
+							action,
+							match: 's',
+							condeferrable: false,
+						})),
+					);
+					expect(summary(await compare(tables))).toEqual([]);
+				},
+			);
+
+			it('validates it when only the partition declares it valid', async (context) => {
+				const [version] = (await rows(
+					"SELECT current_setting('server_version_num')::int AS number",
+				)) as { number: number }[];
+				// Before version 18 a partitioned table has no NOT VALID foreign key.
+				if (version!.number < 180000) context.skip();
+				await inherited('NOT VALID');
+				const tables = trees(fk({ notValid: true }), fk());
+				const diff = await compare(tables);
+				expect(summary(diff)).toEqual([
+					{ kind: 'validate_constraint', table: 'l' },
+				]);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(
+					await rows(
+						"SELECT conrelid::regclass::text AS name, convalidated FROM pg_constraint WHERE contype = 'f' AND connamespace = '$S'::regnamespace ORDER BY 1",
+					),
+				).toEqual([
+					{ name: `${target}.l`, convalidated: true },
+					{ name: `${target}.p`, convalidated: false },
+				]);
+				expect(summary(await compare(tables))).toEqual([]);
 			});
 		});
 	});

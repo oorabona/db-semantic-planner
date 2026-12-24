@@ -78,7 +78,7 @@ describe('declared relation column final target', () => {
 		const result = compile('posts | select author.missing.path', schema);
 		expect(result.success).toBe(false);
 		expect(result.errors[0]?.message).toBe(
-			"'author.missing.path': 'missing' is not a relation of table 'users'. Relations: 'file'.",
+			"'author.missing.path': 'missing' is not a relation of table 'users'. Its only relation is 'file' (fileId -> files).",
 		);
 	});
 });
@@ -89,7 +89,7 @@ it('refuses an undeclared name in a quantifier, and leaves a dotted condition to
 			{
 				code: 'ERR-SEM-007',
 				message:
-					"some('users'): 'users' is not a relation of table 'posts'. Write 'author', or name this relation 'users' in the schema with as.",
+					"some('users'): 'users' is not a relation of table 'posts'. Its only relation is 'author' (authorId -> users).",
 			},
 		],
 	});
