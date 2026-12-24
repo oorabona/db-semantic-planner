@@ -325,7 +325,7 @@ describe('FIND-014: include.limit with join strategy throws InvalidOperationErro
 			include: [{ relation: 'posts', join: 'inner' }],
 		};
 		expect(() => plan(intent, simpleSchema.model)).toThrow(
-			"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg/lateral include.",
+			"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg include.",
 		);
 	});
 });

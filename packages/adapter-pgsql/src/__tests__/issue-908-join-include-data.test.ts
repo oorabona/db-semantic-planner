@@ -103,7 +103,7 @@ it('all-null selected values belong to an existing object; a missing row is null
 	]);
 });
 const refusal =
-	"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg/lateral include.";
+	"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg include.";
 for (const join of ['left', 'inner'] as const)
 	it(`to-many ${join} is refused at plan()`, () => {
 		expect(() => orm.select('users').include('posts', { join }).plan()).toThrow(

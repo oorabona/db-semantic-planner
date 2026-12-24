@@ -295,7 +295,7 @@ for (const strategy of ['join', 'lateral', 'json_agg', 'cte'] as const) {
 			strategy === 'join' && text === cteRead
 				? new InvalidOperationError(
 						'include',
-						"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg/lateral include.",
+						"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg include.",
 					)
 				: strategy === 'cte'
 					? cteRefusal(text === cteRead ? 'posts' : 'author')

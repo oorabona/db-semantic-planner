@@ -1458,7 +1458,7 @@ function processInclude(
 	)
 		throw new InvalidOperationError(
 			'include',
-			`Include ${optionPath} cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg/lateral include.`,
+			`Include ${optionPath} cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg include.`,
 		);
 	if (
 		includeStrategy === 'join' &&

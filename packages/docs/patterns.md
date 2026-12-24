@@ -234,7 +234,7 @@ Strategies:
 | Value | SQL form | Best for |
 |-------|----------|----------|
 | `'join'` | `LEFT JOIN` | to-one relations (belongsTo, hasOne) |
-| `'lateral'` | `CROSS JOIN LATERAL` | to-many with LIMIT |
+| `'lateral'` | `CROSS JOIN LATERAL` | to-one relations, and flat output with a per-parent limit; a nested to-many include repeats the root row (#1987) |
 | `'json_agg'` | JSON subquery aggregation | to-many, no row explosion (PostgreSQL default) |
 | `'cte'` | `WITH RECURSIVE` | recursive / hierarchical trees |
 | `'auto'` | planner decides | default — resolved before compilation |

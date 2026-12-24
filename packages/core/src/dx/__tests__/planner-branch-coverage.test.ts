@@ -667,7 +667,7 @@ describe('planner: UnsupportedStrategyError branches', () => {
 		expect(() =>
 			plan(intent, simpleSchema, { dialectCapabilities: SQLITE_CAPABILITIES }),
 		).toThrow(
-			"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg/lateral include.",
+			"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg include.",
 		);
 	});
 });

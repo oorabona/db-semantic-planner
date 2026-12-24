@@ -299,7 +299,7 @@ describe('E2E-004: Strategy Matrix', () => {
 				// ARCH-005: relation name is user_posts (auto-inferred: localRelation 'user' + '_' + sourceTable 'posts')
 				const query = orm.select('users').include('user_posts');
 				expect(() => query.plan()).toThrow(
-					"Invalid include: Include include[0](user_posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg/lateral include.",
+					"Invalid include: Include include[0](user_posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg include.",
 				);
 			});
 		});
