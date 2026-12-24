@@ -210,8 +210,9 @@ const canDetectProxy = Function.prototype.toString
 /** Use the intrinsic collection brand even when the value has no prototype. */
 export function validateJsonCollection(
 	value: unknown,
-	column: string,
+	target: string,
 	operation: string,
+	targetKind: 'column' | 'type' = 'column',
 ): void {
 	if (
 		!canDetectProxy ||
@@ -249,7 +250,7 @@ export function validateJsonCollection(
 		}
 		throw new InvalidOperationError(
 			operation,
-			`column '${column}' requires JSON data. ${brand} has no JSON representation. ${advice}`,
+			`${targetKind} '${target}' requires JSON data. ${brand} has no JSON representation. ${advice}`,
 		);
 	}
 }

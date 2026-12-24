@@ -520,11 +520,15 @@ f | where renamed = ${value} | select id`.all(),
 notes | select id, doc.body as document | flat | bind enriched
 enriched | where document = ${value} | select id`.all(),
 		).toEqual([{ id: 2 }]);
-		expect(
-			scoped.nql`docs | select id, cells | bind docs
+		// The relayed column stays an SQL array: its NULL cells are checked.
+		const cells: unknown[] = [1, null];
+		const relayed = scoped.nql`docs | select id, cells | bind docs
 notes | select id, doc.cells as document | flat | bind enriched
-enriched | where document = ${value} | select id`.dump().params,
-		).toEqual([[1, 2]]);
+enriched | where document = ${cells} | select id`.dump();
+		expect(relayed.params).toEqual([[1, null]]);
+		expect(relayed.sql).toBe(
+			`WITH docs AS (SELECT docs.id, docs.cells FROM ${SCHEMA}.docs), enriched AS (SELECT notes.id, doc.cells AS document FROM ${SCHEMA}.notes JOIN docs AS doc ON notes.doc_id = doc.id) SELECT enriched.id FROM enriched WHERE enriched.document = CASE WHEN CASE WHEN NOT ((CAST($1 AS jsonb[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS jsonb[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END`,
+		);
 	});
 
 	it('keeps an output cast to an SQL array', async () => {
@@ -553,6 +557,11 @@ enriched | where document = ${value} | select id`.dump().params,
 		);
 		await expect(ids(eq(cast(exprRef('body'), 'jsonb'), [1n]))).rejects.toThrow(
 			"Invalid filter: type 'jsonb': the array cannot be serialised as JSON (Do not know how to serialize a BigInt); pass JSON text",
+		);
+		await expect(
+			ids(eq(cast(exprRef('body'), 'jsonb'), new Set([1]))),
+		).rejects.toThrow(
+			"Invalid filter: type 'jsonb' requires JSON data. Set has no JSON representation. Pass [...value] as JSON data.",
 		);
 		const nothing = Object.assign([1], { toJSON: () => undefined });
 		await expect(

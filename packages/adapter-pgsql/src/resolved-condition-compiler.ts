@@ -495,7 +495,7 @@ function jsonDocument(
 		return operand.arrayIsDocument
 			? serialiseJsonArray(value, operand.name, 'filter', operand.nameKind)
 			: value;
-	validateJsonCollection(value, operand.name, 'filter');
+	validateJsonCollection(value, operand.name, 'filter', operand.nameKind);
 	return value;
 }
 
