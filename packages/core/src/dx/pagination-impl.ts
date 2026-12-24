@@ -266,13 +266,17 @@ function privateCursorPage<TResult>(
 
 /**
  * The intent `paginate()` counts, after the hooks and the default filters: the
- * read wrapped in `count(*)`, without its row lock (the page locks its own
- * rows) and without the ordering keys that are columns. A key that is an
- * expression stays: it may be an aggregate, which makes the query one group.
+ * read wrapped in `count(*)`. The count takes no row lock. It leaves out the
+ * ordering keys that are columns; a key that is an expression stays, since it
+ * may be an aggregate, which makes the query one group. Under `distinctOn` the
+ * whole ordering stays: it decides which row each key keeps and must start
+ * with the `DISTINCT ON` keys.
  */
 export function countIntent(intent: QueryIntent): QueryIntent {
 	const { lock: _lock, orderBy, ...rest } = intent;
-	const kept = orderBy?.filter((key) => key.expression !== undefined);
+	const kept = intent.distinctOn?.length
+		? orderBy
+		: orderBy?.filter((key) => key.expression !== undefined);
 	return {
 		...rest,
 		...(kept?.length ? { orderBy: kept } : {}),
@@ -282,7 +286,8 @@ export function countIntent(intent: QueryIntent): QueryIntent {
 
 /** The `_count` of the one row a count read returns, as a safe integer. */
 function readCount(rows: unknown): number {
-	const row = Array.isArray(rows) ? (rows[0] as unknown) : undefined;
+	const row =
+		Array.isArray(rows) && rows.length === 1 ? (rows[0] as unknown) : undefined;
 	const value =
 		row !== null && typeof row === 'object'
 			? (row as Record<string, unknown>)._count
@@ -291,7 +296,7 @@ function readCount(rows: unknown): number {
 		typeof value === 'bigint' ||
 		(typeof value === 'string' && /^\d+$/.test(value))
 			? BigInt(value)
-			: typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+			: typeof value === 'number' && Number.isInteger(value)
 				? BigInt(value)
 				: undefined;
 	if (count === undefined || count < 0n) {

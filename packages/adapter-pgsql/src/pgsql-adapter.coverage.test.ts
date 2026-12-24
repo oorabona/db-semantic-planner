@@ -33,6 +33,7 @@ import {
 } from '@dbsp/core';
 import type { ModelIR, PlanReport } from '@dbsp/types';
 import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
+import { supportsCountReads } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter, PgAdapter } from './pgsql-adapter.js';
 import { createPgPhysicalModel } from './physical-model/index.js';
@@ -105,6 +106,14 @@ describe('PgAdapter - Coverage Tests', () => {
 			expect(adapter.dbCasing).toBe('preserve');
 			expect(adapter.capabilities.supportsReturning).toBe(true);
 			expect(adapter.capabilities.supportsStreaming).toBe(false);
+		});
+
+		it('declares count reads, so paginate() can count without a pool', () => {
+			expect(
+				supportsCountReads(
+					createPgCompileOnlyAdapter({ model: coverageModel }),
+				),
+			).toBe(true);
 		});
 
 		it('creates adapter with custom dbCasing', () => {

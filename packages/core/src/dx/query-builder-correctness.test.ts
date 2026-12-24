@@ -461,21 +461,29 @@ describe('FIND-018: paginate() count query uses full query state', () => {
 
 describe('paginate() counts through a countWrap read', () => {
 	type Spy = ReturnType<typeof vi.fn>;
+	const spies = (adapter: Adapter) =>
+		adapter as unknown as { compile: Spy; execute: Spy; executeRaw: Spy };
 	const countPlan = (adapter: Adapter) => {
-		const [report] =
-			(adapter as unknown as { compile: Spy }).compile.mock.calls[1] ?? [];
+		const [report] = spies(adapter).compile.mock.calls[1] ?? [];
 		return (report as { intent: Record<string, unknown> }).intent;
+	};
+	/** A spy adapter whose first execute returns the page and second the count. */
+	const counting = (page: unknown[], count: unknown[]) => {
+		const adapter = createSpyAdapter();
+		spies(adapter).execute = vi
+			.fn()
+			.mockResolvedValueOnce(page)
+			.mockResolvedValueOnce(count);
+		return adapter;
 	};
 
 	it('counts a grouped query by executing its countWrap plan', async () => {
-		const adapter = createSpyAdapter();
-		const execute = vi
-			.fn()
-			.mockResolvedValueOnce([{ active: true }, { active: false }])
-			.mockResolvedValueOnce([{ _count: 3n }]);
-		(adapter as unknown as { execute: Spy }).execute = execute;
+		const adapter = counting(
+			[{ active: true }, { active: false }],
+			[{ _count: 3n }],
+		);
 		const executeRaw = vi.fn();
-		(adapter as unknown as { executeRaw: Spy }).executeRaw = executeRaw;
+		spies(adapter).executeRaw = executeRaw;
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const result = await orm
 			.select('users')
@@ -490,7 +498,7 @@ describe('paginate() counts through a countWrap read', () => {
 			hasNextPage: true,
 			hasPrevPage: false,
 		});
-		expect(execute).toHaveBeenCalledTimes(2);
+		expect(spies(adapter).execute).toHaveBeenCalledTimes(2);
 		expect(executeRaw).not.toHaveBeenCalled();
 		const intent = countPlan(adapter);
 		expect(intent.countWrap).toBe(true);
@@ -500,11 +508,7 @@ describe('paginate() counts through a countWrap read', () => {
 	});
 
 	it('leaves out the lock and the column keys of the ordering, keeps an expression key', async () => {
-		const adapter = createSpyAdapter();
-		(adapter as unknown as { execute: Spy }).execute = vi
-			.fn()
-			.mockResolvedValueOnce([{ id: 1 }])
-			.mockResolvedValueOnce([{ _count: 1n }]);
+		const adapter = counting([{ id: 1 }], [{ _count: 1n }]);
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		await orm
 			.select('users')
@@ -521,74 +525,220 @@ describe('paginate() counts through a countWrap read', () => {
 		).toEqual(['expression']);
 	});
 
-	it('keeps the count when a beforeQuery hook rebuilds the intent', async () => {
-		const adapter = createSpyAdapter();
-		(adapter as unknown as { execute: Spy }).execute = vi
-			.fn()
-			.mockResolvedValueOnce([{ id: 1 }])
-			.mockResolvedValueOnce([{ _count: 4n }]);
+	it('keeps the whole ordering of a distinctOn read', async () => {
+		const adapter = counting([{ id: 1 }], [{ _count: 1n }]);
+		const orm = createOrm({ adapter, schema: simpleSchema });
+		await orm
+			.select('users')
+			.distinctOn('active')
+			.orderBy('active')
+			.orderBy('id')
+			.paginate({ page: 1, perPage: 1 });
+		expect(
+			(countPlan(adapter).orderBy as { field?: string }[]).map(
+				(key) => key.field,
+			),
+		).toEqual(['active', 'id']);
+	});
+
+	it('keeps the count, and removes the lock and column keys, when a beforeQuery hook rebuilds the intent', async () => {
+		const adapter = counting([{ id: 1 }], [{ _count: 4n }]);
 		const hooks = createHookManager().beforeQuery((ctx) => ({
 			...ctx,
-			intent: { type: 'select', from: ctx.intent.from },
+			intent: {
+				type: 'select',
+				from: ctx.intent.from,
+				lock: { strength: 'forUpdate', waitPolicy: 'block' },
+				orderBy: [{ field: 'id', direction: 'asc' }],
+				limit: 3,
+				offset: 1,
+			},
 		}));
 		const orm = createOrm({ adapter, schema: simpleSchema, hooks });
 		const result = await orm.select('users').paginate({ page: 1, perPage: 1 });
 		expect(result.pagination.total).toBe(4);
-		expect(countPlan(adapter).countWrap).toBe(true);
+		const intent = countPlan(adapter);
+		expect(intent.countWrap).toBe(true);
+		expect(intent.lock).toBeUndefined();
+		expect(intent.orderBy).toBeUndefined();
+		expect(intent.limit).toBe(3);
+		expect(intent.offset).toBe(1);
 	});
 
-	it('refuses before the page when the adapter does not count reads', async () => {
+	it('runs the hooks once per statement, with the count after the page', async () => {
+		const adapter = counting([{ id: 1 }], [{ _count: 2n }]);
+		const seen: unknown[] = [];
+		const observed: unknown[] = [];
+		const hooks = createHookManager()
+			.beforeQuery((ctx) => {
+				seen.push([ctx.resultType, ctx.intent.limit, ctx.intent.offset]);
+				return ctx;
+			})
+			.observeAfterQuery((_ctx, result) => {
+				observed.push(result);
+			});
+		const orm = createOrm({ adapter, schema: simpleSchema, hooks });
+		await orm.select('users').paginate({ page: 2, perPage: 1 });
+		expect(seen).toEqual([
+			['all', 1, 1],
+			['all', undefined, undefined],
+		]);
+		expect(observed).toEqual([[{ id: 1 }], [{ _count: 2n }]]);
+		seen.length = 0;
+		const single = createOrm({
+			adapter: counting([{ id: 1 }], []),
+			schema: simpleSchema,
+			hooks,
+		});
+		await single
+			.select('users')
+			.paginate({ page: 1, perPage: 1, withCount: false });
+		expect(seen).toEqual([['all', 1, 0]]);
+	});
+
+	it('takes the total from the count an afterQuery hook returns for a grouped read', async () => {
+		const adapter = counting([{ active: true }], [{ _count: 2n }]);
+		const hooks = createHookManager().afterQuery((ctx, rows) =>
+			ctx.intent.countWrap ? ([{ _count: 7n }] as typeof rows) : rows,
+		);
+		const orm = createOrm({ adapter, schema: simpleSchema, hooks });
+		const result = await orm
+			.select('users')
+			.columns(['active'])
+			.groupBy(['active'])
+			.paginate({ page: 1, perPage: 1 });
+		expect(result.pagination.total).toBe(7);
+	});
+
+	it.each([
+		['beforeQuery', 'beforeQuery'],
+		['prepare', 'prepare'],
+		['execute', 'execute'],
+		['afterQuery', 'afterQuery'],
+	] as const)(
+		'reports a %s failure of the count to onError as that phase',
+		async (stage, phase) => {
+			const failure = new Error(`count ${stage} failed`);
+			const adapter = counting([{ id: 1 }], [{ _count: 1n }]);
+			if (stage === 'prepare') {
+				const compile = spies(adapter).compile;
+				let compiles = 0;
+				spies(adapter).compile = vi.fn((...args: unknown[]) => {
+					compiles += 1;
+					if (compiles === 2) throw failure;
+					return (compile as unknown as (...a: unknown[]) => unknown)(...args);
+				});
+			}
+			if (stage === 'execute')
+				spies(adapter).execute = vi
+					.fn()
+					.mockResolvedValueOnce([{ id: 1 }])
+					.mockRejectedValueOnce(failure);
+			let reads = 0;
+			let results = 0;
+			const phases: string[] = [];
+			const hooks = createHookManager()
+				.beforeQuery((ctx) => {
+					reads += 1;
+					if (stage === 'beforeQuery' && reads === 2) throw failure;
+					return ctx;
+				})
+				.afterQuery((_ctx, rows) => {
+					results += 1;
+					if (stage === 'afterQuery' && results === 2) throw failure;
+					return rows;
+				})
+				.onError((ctx) => {
+					phases.push(ctx.phase);
+					return undefined;
+				});
+			const orm = createOrm({ adapter, schema: simpleSchema, hooks });
+			await expect(
+				orm.select('users').paginate({ page: 1, perPage: 1 }),
+			).rejects.toBe(failure);
+			expect(phases).toEqual([phase]);
+		},
+	);
+
+	it('refuses before any hook or compile when the adapter does not count reads', async () => {
 		const base = createSpyAdapter([{ id: 1 }]);
 		const adapter = { ...base } as Adapter;
-		const orm = createOrm({ adapter, schema: simpleSchema });
-		await expect(
-			orm.select('users').paginate({ page: 1, perPage: 1 }),
-		).rejects.toThrow(
-			new InvalidOperationError(
-				'paginate',
-				'This adapter does not count the rows of a read. Use paginate({ withCount: false })',
-			),
+		const beforeQuery = vi.fn((ctx) => ctx);
+		const orm = createOrm({
+			adapter,
+			schema: simpleSchema,
+			hooks: createHookManager().beforeQuery(beforeQuery),
+		});
+		const refusal = await orm
+			.select('users')
+			.paginate({ page: 1, perPage: 1 })
+			.catch((error: unknown) => error);
+		expect(refusal).toBeInstanceOf(InvalidOperationError);
+		expect((refusal as Error).message).toBe(
+			'Invalid paginate: This adapter does not count the rows of a read. Use paginate({ withCount: false })',
 		);
-		expect(
-			(base as unknown as { execute: Spy }).execute,
-		).not.toHaveBeenCalled();
+		expect(spies(base).compile).not.toHaveBeenCalled();
+		expect(spies(base).execute).not.toHaveBeenCalled();
+		expect(beforeQuery).not.toHaveBeenCalled();
 		await expect(
 			orm.select('users').paginate({ page: 1, perPage: 1, withCount: false }),
 		).resolves.toMatchObject({ data: [{ id: 1 }] });
 	});
 
 	it.each([
+		[0n, 0],
 		[9007199254740991n, 9007199254740991],
 		['9007199254740991', 9007199254740991],
-	])('reads the largest safe count %s', async (count, total) => {
-		const adapter = createSpyAdapter();
-		(adapter as unknown as { execute: Spy }).execute = vi
-			.fn()
-			.mockResolvedValueOnce([])
-			.mockResolvedValueOnce([{ _count: count }]);
-		const orm = createOrm({ adapter, schema: simpleSchema });
+		[9007199254740991, 9007199254740991],
+	])('reads the count %s', async (count, total) => {
+		const orm = createOrm({
+			adapter: counting([], [{ _count: count }]),
+			schema: simpleSchema,
+		});
 		const page = await orm.select('users').paginate({ page: 1, perPage: 1 });
 		expect(page.pagination.total).toBe(total);
 	});
 
-	it.each([9007199254740992n, '9007199254740992'])(
-		'refuses a count above the largest safe integer, %s',
+	it.each([9007199254740992n, '9007199254740992', 9007199254740992])(
+		'throws a RangeError outside onError for a count above the largest safe integer, %s',
 		async (count) => {
-			const adapter = createSpyAdapter();
-			(adapter as unknown as { execute: Spy }).execute = vi
-				.fn()
-				.mockResolvedValueOnce([])
-				.mockResolvedValueOnce([{ _count: count }]);
-			const orm = createOrm({ adapter, schema: simpleSchema });
-			await expect(
-				orm.select('users').paginate({ page: 1, perPage: 1 }),
-			).rejects.toThrow(
-				new RangeError(
-					'paginate() total 9007199254740992 is above Number.MAX_SAFE_INTEGER',
-				),
+			const onError = vi.fn(() => undefined);
+			const orm = createOrm({
+				adapter: counting([], [{ _count: count }]),
+				schema: simpleSchema,
+				hooks: createHookManager().onError(onError),
+			});
+			const error = await orm
+				.select('users')
+				.paginate({ page: 1, perPage: 1 })
+				.catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(RangeError);
+			expect((error as Error).message).toBe(
+				'paginate() total 9007199254740992 is above Number.MAX_SAFE_INTEGER',
 			);
+			expect(onError).not.toHaveBeenCalled();
 		},
 	);
+
+	it.each([
+		['two rows', [{ _count: 2n }, { _count: 8n }]],
+		['no row', []],
+		['a fraction', [{ _count: 1.5 }]],
+		['a negative count', [{ _count: -1n }]],
+	])('refuses a count read that returns %s', async (_label, rows) => {
+		const orm = createOrm({
+			adapter: counting([], rows),
+			schema: simpleSchema,
+		});
+		const error = await orm
+			.select('users')
+			.paginate({ page: 1, perPage: 1 })
+			.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(InvalidOperationError);
+		expect((error as Error).message).toBe(
+			'Invalid paginate: The count read did not return one row with a whole _count',
+		);
+	});
 });
 
 describe('FIND-019: cursorPaginate buildCursor with field-based orderBy', () => {

@@ -1,5 +1,6 @@
 import { createPgAdapter, nextval, PgAdapter } from '@dbsp/adapter-pgsql';
 import {
+	and,
 	batchValues,
 	cast,
 	createHookManager,
@@ -16,6 +17,7 @@ import {
 	ResultHydrator,
 	raw,
 	ref,
+	relationColumn,
 	rowNumber,
 	schema,
 	star,
@@ -1769,12 +1771,16 @@ it('allows the SQL of the hook itself before refusing the paginated statement', 
 
 describe('paginate() totals count the rows the read returns', () => {
 	const staffTables = {
-		units: { id, name: 'text' },
+		units: { id, name: 'text', budget: { type: 'bigint', js: 'number' } },
 		staff: {
 			id,
 			name: 'text',
 			office: 'integer',
-			unitId: ref('units', { as: 'unit', nullable: true }),
+			unitId: ref('units', {
+				as: 'unit',
+				inverse: { name: 'members', many: true },
+				nullable: true,
+			}),
 			gone: 'boolean',
 		},
 	} as const;
@@ -1784,8 +1790,8 @@ describe('paginate() totals count the rows the read returns', () => {
 		await execInSchema(
 			SCHEMA,
 			`
-			CREATE TABLE units (id integer PRIMARY KEY, name text NOT NULL);
-			INSERT INTO units VALUES (1, 'Sales'), (2, 'Support'), (3, 'Legal');
+			CREATE TABLE units (id integer PRIMARY KEY, name text NOT NULL, budget bigint NOT NULL);
+			INSERT INTO units VALUES (1, 'Sales', 10), (2, 'Support', 20), (3, 'Legal', 30);
 			CREATE TABLE staff (
 				id integer PRIMARY KEY, name text NOT NULL, office integer NOT NULL,
 				unit_id integer REFERENCES units(id), gone boolean NOT NULL
@@ -1823,6 +1829,11 @@ describe('paginate() totals count the rows the read returns', () => {
 			...ctx,
 			intent: { ...ctx.intent, where: eq('office', 1) },
 		}));
+	const laterPeer = {
+		as: 'peer',
+		on: and(eq('id', exprRef('peer.id')), gt(exprRef('peer.id'), 1)),
+	};
+
 	it('counts the rows of a distinct read', async () => {
 		const db = await staffOrm();
 		const read = db
@@ -1843,23 +1854,43 @@ describe('paginate() totals count the rows the read returns', () => {
 		});
 	});
 
-	it('counts the distinct rows of several columns, NULL included', async () => {
+	it('counts the distinct values of a nullable column, NULL included', async () => {
 		const db = await staffOrm();
 		const read = db
 			.select('staff')
-			.columns(['office', 'unitId'])
+			.columns(['unitId'])
 			.distinct()
-			.orderBy('office')
 			.orderBy('unitId');
 		expect(await read.paginate({ page: 1, perPage: 2 })).toEqual({
-			data: [
-				{ office: 1, unitId: 1 },
-				{ office: 2, unitId: 2 },
-			],
+			data: [{ unitId: 1 }, { unitId: 2 }],
 			pagination: {
 				page: 1,
 				perPage: 2,
 				total: 3,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('counts the distinct pairs of two columns, each changing the total, NULL included', async () => {
+		const db = await staffOrm();
+		const read = db
+			.select('staff')
+			.columns(['unitId', 'gone'])
+			.distinct()
+			.orderBy('unitId')
+			.orderBy('gone');
+		expect(await read.paginate({ page: 1, perPage: 2 })).toEqual({
+			data: [
+				{ unitId: 1, gone: false },
+				{ unitId: 1, gone: true },
+			],
+			pagination: {
+				page: 1,
+				perPage: 2,
+				total: 4,
 				totalPages: 2,
 				hasNextPage: true,
 				hasPrevPage: false,
@@ -1889,6 +1920,80 @@ describe('paginate() totals count the rows the read returns', () => {
 		});
 	});
 
+	it('counts a distinctOn read ordered by its key and then an expression', async () => {
+		const db = await staffOrm();
+		const page = await db
+			.select('staff')
+			.columns(['id', 'office'])
+			.distinctOn('office')
+			.orderBy('office')
+			.orderBy(fn('lower', exprRef('name')))
+			.paginate({ page: 1, perPage: 1 });
+		expect(page).toEqual({
+			data: [{ id: 1, office: 1 }],
+			pagination: {
+				page: 1,
+				perPage: 1,
+				total: 2,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('counts the rows a set-returning column adds under distinctOn', async () => {
+		const db = await staffOrm();
+		const page = await db
+			.select('staff')
+			.columns([
+				'office',
+				fn('generate_series', literal(1), literal(3)).as('n'),
+			])
+			.distinctOn('office')
+			.orderBy('office')
+			.paginate({ page: 1, perPage: 2 });
+		expect(page).toEqual({
+			data: [
+				{ office: 1, n: 1 },
+				{ office: 1, n: 2 },
+			],
+			pagination: {
+				page: 1,
+				perPage: 2,
+				total: 6,
+				totalPages: 3,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('counts the rows a set-returning column adds', async () => {
+		const db = await staffOrm();
+		const page = await db
+			.select('staff')
+			.columns(['id', fn('generate_series', literal(1), literal(2)).as('n')])
+			.orderBy('id')
+			.paginate({ page: 1, perPage: 4 });
+		expect(page).toEqual({
+			data: [
+				{ id: 1, n: 1 },
+				{ id: 1, n: 2 },
+				{ id: 2, n: 1 },
+				{ id: 2, n: 2 },
+			],
+			pagination: {
+				page: 1,
+				perPage: 4,
+				total: 10,
+				totalPages: 3,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
 	it('counts the groups of a column other than the primary key, NULL group included', async () => {
 		const db = await staffOrm();
 		const read = db
@@ -1909,21 +2014,72 @@ describe('paginate() totals count the rows the read returns', () => {
 		});
 	});
 
-	it('counts the one row of an aggregate read', async () => {
+	it('counts the groups a having on an aggregate alias keeps', async () => {
 		const db = await staffOrm();
-		const page = await db
+		const read = db
 			.select('staff')
-			.columns([fn('count', star()).as('n')])
-			.paginate({ page: 1, perPage: 1 });
-		expect(page.pagination).toEqual({
-			page: 1,
-			perPage: 1,
-			total: 1,
-			totalPages: 1,
-			hasNextPage: false,
-			hasPrevPage: false,
+			.columns(['office'])
+			.count('id', 'n')
+			.groupBy(['office'])
+			.having(gt('n', 2));
+		expect(await read.paginate({ page: 1, perPage: 2 })).toEqual({
+			data: [{ office: 1, n: 3n }],
+			pagination: {
+				page: 1,
+				perPage: 2,
+				total: 1,
+				totalPages: 1,
+				hasNextPage: false,
+				hasPrevPage: false,
+			},
 		});
-		expect(page.data).toHaveLength(1);
+	});
+
+	it('counts the one row of an aggregate read, on every page', async () => {
+		const db = await staffOrm();
+		const read = () => db.select('staff').count('id', 'n');
+		expect(await read().paginate({ page: 1, perPage: 1 })).toEqual({
+			data: [{ n: 5n }],
+			pagination: {
+				page: 1,
+				perPage: 1,
+				total: 1,
+				totalPages: 1,
+				hasNextPage: false,
+				hasPrevPage: false,
+			},
+		});
+		expect(await read().paginate({ page: 2, perPage: 1 })).toEqual({
+			data: [],
+			pagination: {
+				page: 2,
+				perPage: 1,
+				total: 1,
+				totalPages: 1,
+				hasNextPage: false,
+				hasPrevPage: true,
+			},
+		});
+	});
+
+	it('counts the rows a declared relation join multiplies', async () => {
+		const db = await staffOrm();
+		const read = db
+			.select('units')
+			.columns(['id'])
+			.join('members')
+			.orderBy('id');
+		expect(await read.paginate({ page: 1, perPage: 3 })).toEqual({
+			data: [{ id: 1 }, { id: 1 }, { id: 1 }],
+			pagination: {
+				page: 1,
+				perPage: 3,
+				total: 4,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
 	});
 
 	it('counts only the rows an inner include keeps', async () => {
@@ -1934,24 +2090,92 @@ describe('paginate() totals count the rows the read returns', () => {
 			.include('unit', { join: 'inner' })
 			.orderBy('id')
 			.paginate({ page: 1, perPage: 2 });
+		expect(page).toEqual({
+			data: [
+				{ id: 1, unit: { id: 1, name: 'Sales', budget: 10 } },
+				{ id: 2, unit: { id: 1, name: 'Sales', budget: 10 } },
+			],
+			pagination: {
+				page: 1,
+				perPage: 2,
+				total: 4,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('counts only the rows an inner include with a where keeps', async () => {
+		const db = await staffOrm();
+		const page = await db
+			.select('staff')
+			.columns(['id'])
+			.include('unit', { join: 'inner', where: eq('name', 'Sales') })
+			.orderBy('id')
+			.paginate({ page: 2, perPage: 2 });
+		expect(page).toEqual({
+			data: [{ id: 5, unit: { id: 1, name: 'Sales', budget: 10 } }],
+			pagination: {
+				page: 2,
+				perPage: 2,
+				total: 3,
+				totalPages: 2,
+				hasNextPage: false,
+				hasPrevPage: true,
+			},
+		});
+	});
+
+	it('counts one row per parent of a to-many include', async () => {
+		const db = await staffOrm();
+		const page = await db
+			.select('units')
+			.include('members')
+			.orderBy('id')
+			.paginate({ page: 1, perPage: 2 });
 		expect(page.pagination).toEqual({
 			page: 1,
 			perPage: 2,
-			total: 4,
+			total: 3,
 			totalPages: 2,
 			hasNextPage: true,
 			hasPrevPage: false,
 		});
-		expect(page.data.map((row) => row.id)).toEqual([1, 2]);
+		expect(
+			// The string include() API does not type the included relation.
+			(page.data as unknown as { id: number; members: { id: number }[] }[]).map(
+				(unit) => [unit.id, unit.members.map((member) => member.id)],
+			),
+		).toEqual([
+			[1, [1, 2, 5]],
+			[2, [3]],
+		]);
 	});
 
-	it('counts the rows left by a beforeQuery hook and a join', async () => {
-		const db = await staffOrm({ hooks: officeOne() });
+	it('counts the rows a join keeps', async () => {
+		const db = await staffOrm();
 		const read = db
 			.select('staff')
 			.columns(['id'])
-			.join('staff', { as: 'peer', on: eq('id', exprRef('peer.id')) })
+			.join('staff', laterPeer)
 			.orderBy('id');
+		expect(await read.paginate({ page: 1, perPage: 2 })).toEqual({
+			data: [{ id: 2 }, { id: 3 }],
+			pagination: {
+				page: 1,
+				perPage: 2,
+				total: 4,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('counts the rows a beforeQuery hook keeps', async () => {
+		const db = await staffOrm({ hooks: officeOne() });
+		const read = db.select('staff').columns(['id']).orderBy('id');
 		expect(await read.paginate({ page: 1, perPage: 2 })).toEqual({
 			data: [{ id: 1 }, { id: 2 }],
 			pagination: {
@@ -1960,6 +2184,26 @@ describe('paginate() totals count the rows the read returns', () => {
 				total: 3,
 				totalPages: 2,
 				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('counts the rows a beforeQuery hook and a join both keep', async () => {
+		const db = await staffOrm({ hooks: officeOne() });
+		const read = db
+			.select('staff')
+			.columns(['id'])
+			.join('staff', laterPeer)
+			.orderBy('id');
+		expect(await read.paginate({ page: 1, perPage: 2 })).toEqual({
+			data: [{ id: 2 }, { id: 5 }],
+			pagination: {
+				page: 1,
+				perPage: 2,
+				total: 2,
+				totalPages: 1,
+				hasNextPage: false,
 				hasPrevPage: false,
 			},
 		});
@@ -2000,6 +2244,26 @@ describe('paginate() totals count the rows the read returns', () => {
 		expect(page.data.map((row) => row.id)).toEqual([3]);
 	});
 
+	it('applies the default filter to the count after a hook replaces the where', async () => {
+		const db = await staffOrm({ hideGone: true, hooks: officeOne() });
+		const read = db
+			.select('staff')
+			.columns(['id'])
+			.where(eq('id', 4))
+			.orderBy('id');
+		expect(await read.paginate({ page: 1, perPage: 1 })).toEqual({
+			data: [{ id: 1 }],
+			pagination: {
+				page: 1,
+				perPage: 1,
+				total: 2,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
 	it('locks the page rows and counts without a lock', async () => {
 		const db = await staffOrm();
 		await db.transaction(async (tx) => {
@@ -2027,6 +2291,80 @@ describe('paginate() totals count the rows the read returns', () => {
 			]);
 		});
 	});
+
+	it('skips a locked row in the page and counts it in the total', async () => {
+		const pool = await getTestPool();
+		const holder = await pool.connect();
+		try {
+			await holder.query('BEGIN');
+			await holder.query(`SELECT id ${STAFF} WHERE id = 1 FOR UPDATE`);
+			const db = await staffOrm();
+			const page = await db.transaction((tx) =>
+				tx
+					.select('staff')
+					.columns(['id'])
+					.orderBy('id')
+					.forUpdate()
+					.skipLocked()
+					.paginate({ page: 1, perPage: 2 }),
+			);
+			expect(page).toEqual({
+				data: [{ id: 2 }, { id: 3 }],
+				pagination: {
+					page: 1,
+					perPage: 2,
+					total: 5,
+					totalPages: 3,
+					hasNextPage: true,
+					hasPrevPage: false,
+				},
+			});
+		} finally {
+			await holder.query('ROLLBACK');
+			holder.release();
+		}
+	});
+
+	it.each([
+		['read committed', 6],
+		['repeatable read', 5],
+	] as const)(
+		'counts at its own snapshot under %s',
+		async (isolationLevel, total) => {
+			const pool = await getTestPool();
+			let reads = 0;
+			const hooks = createHookManager().beforeQuery(async (ctx) => {
+				reads += 1;
+				if (reads === 2)
+					await pool.query(
+						`INSERT INTO ${SCHEMA}.staff VALUES (6, 'Fay', 2, 2, false)`,
+					);
+				return ctx;
+			});
+			const db = await staffOrm({ hooks });
+			try {
+				const page = await db.transaction(
+					(tx) =>
+						tx
+							.select('staff')
+							.columns(['id'])
+							.orderBy('id')
+							.paginate({ page: 1, perPage: 10 }),
+					{ isolationLevel },
+				);
+				expect(page.data).toEqual([
+					{ id: 1 },
+					{ id: 2 },
+					{ id: 3 },
+					{ id: 4 },
+					{ id: 5 },
+				]);
+				expect(page.pagination.total).toBe(total);
+			} finally {
+				await pool.query(`DELETE FROM ${SCHEMA}.staff WHERE id = 6`);
+			}
+		},
+	);
 
 	it('keeps an ordering expression in the count, and leaves out the column keys', async () => {
 		const db = await staffOrm();
@@ -2058,6 +2396,29 @@ describe('paginate() totals count the rows the read returns', () => {
 		expect(submitted[1]?.sql).toBe(
 			`SELECT count(*) AS _count FROM (SELECT staff.* ${STAFF}) AS _count_subq`,
 		);
+	});
+
+	it('gives the count hook a bigint total beside a relation column named _count', async () => {
+		const hooks = createHookManager().afterQuery((ctx, rows) => {
+			if (!ctx.sql?.includes('_count_subq')) return rows;
+			const [count] = rows as unknown as { _count: bigint }[];
+			return [
+				{ _count: (count as { _count: bigint })._count + 1n },
+			] as typeof rows;
+		});
+		const db = await staffOrm({ hooks });
+		const page = await db
+			.select('staff')
+			.join('unit')
+			.columns([relationColumn('unit', 'budget', '_count')])
+			.paginate({ page: 1, perPage: 5 });
+		expect(page.data).toEqual([
+			{ _count: 10 },
+			{ _count: 10 },
+			{ _count: 20 },
+			{ _count: 10 },
+		]);
+		expect(page.pagination.total).toBe(5);
 	});
 
 	it('evaluates a nextval column for every counted row', async () => {
@@ -2111,25 +2472,17 @@ describe('paginate() totals count the rows the read returns', () => {
 		['the read first', true],
 		['the page first', false],
 	])(
-		'gives the same rows and total with the compile cache, %s',
+		'gives the rows and the total of one unordered read with the compile cache, %s',
 		async (_label, readFirst) => {
 			const db = await staffOrm({ compileCache: true });
-			const read = () =>
-				db.select('staff').columns(['office']).distinct().orderBy('office');
-			if (readFirst)
-				expect(await read().all()).toEqual([{ office: 1 }, { office: 2 }]);
-			expect(await read().paginate({ page: 1, perPage: 1 })).toEqual({
-				data: [{ office: 1 }],
-				pagination: {
-					page: 1,
-					perPage: 1,
-					total: 2,
-					totalPages: 2,
-					hasNextPage: true,
-					hasPrevPage: false,
-				},
-			});
-			expect(await read().all()).toEqual([{ office: 1 }, { office: 2 }]);
+			const read = () => db.select('staff').columns(['office']).distinct();
+			const offices = (rows: { office: number }[]) =>
+				rows.map((row) => row.office).sort();
+			if (readFirst) expect(offices(await read().all())).toEqual([1, 2]);
+			const page = await read().paginate({ page: 1, perPage: 2 });
+			expect(offices(page.data)).toEqual([1, 2]);
+			expect(page.pagination.total).toBe(2);
+			expect(offices(await read().all())).toEqual([1, 2]);
 		},
 	);
 });
