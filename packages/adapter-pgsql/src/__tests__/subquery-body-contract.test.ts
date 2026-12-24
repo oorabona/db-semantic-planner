@@ -460,6 +460,64 @@ it('canonical subquery body avoids repeated recursive validation', () => {
 	expect(reads).toBe(1);
 });
 
+it('reads an authored body once however many EXISTS enclose it (#1492)', () => {
+	let reads = 0;
+	const body = exists('comments');
+	Object.defineProperty(body, 'recursive', {
+		enumerable: true,
+		get: () => {
+			reads++;
+			return undefined;
+		},
+	});
+	let where: WhereIntent = rawExists(existenceBody('posts', body));
+	for (let level = 1; level < 25; level++)
+		where = rawExists(existenceBody('posts', and(eq('id', 1), where)));
+	expect(dump(where).params).toEqual(Array(24).fill(1));
+	expect(reads).toBe(1);
+});
+
+it('compiles 400 nested EXISTS bodies (#1498)', () => {
+	let where: WhereIntent = eq('id', 1);
+	// dump() adds the outermost of the 400 bodies.
+	for (let level = 1; level < 400; level++)
+		where = and(eq('id', 1), rawExists(existenceBody('posts', where)));
+	const result = dump(where);
+	const bodies = Array.from({ length: 400 }, (_, level) => {
+		const alias = level === 0 ? 'posts_sq' : `posts_sq_${level}`;
+		return `EXISTS (SELECT 1 FROM posts AS ${alias} WHERE ${alias}.id = $${level + 1}`;
+	});
+	expect(result.sql).toBe(
+		`SELECT users.* FROM users WHERE ${bodies.join(' AND ')}${')'.repeat(400)}`,
+	);
+	expect(result.params).toEqual(Array(400).fill(1));
+});
+
+it('names the modifier or the placement of an IN body before its star (#1497)', () => {
+	expect(() =>
+		orm
+			.select('users')
+			.where(
+				inSubquery('id', orm.select('posts').columns(['*']).groupBy(['id'])),
+			)
+			.dump(),
+	).toThrow('GROUP BY in an IN subquery body is not supported yet (#1087).');
+	expect(() =>
+		orm
+			.select('posts')
+			.include('author', {
+				join: 'left',
+				where: inSubquery(
+					'id',
+					subquery('comments')
+						.select('*')
+						.where(eq('score', outerRef('score'))),
+				),
+			})
+			.dump(),
+	).toThrow('#1079');
+});
+
 it('qualified outerRef binds nearest enclosing same-table query at depth three', () => {
 	const result = dump(
 		rawExists(
