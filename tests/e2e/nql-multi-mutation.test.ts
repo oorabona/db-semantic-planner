@@ -290,7 +290,7 @@ update posts set authorId = ${999999} where id in (new_post) | select id`.all(),
 		expect(persisted.rows).toEqual([{ count: '0' }]);
 	});
 
-	it('rolls back the earlier writes when a later one names no relation', async () => {
+	it('keeps no row of a program in which a later write names no relation', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ schema: blogSchema, adapter }).withSchema(SCHEMA);
 

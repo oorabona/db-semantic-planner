@@ -987,9 +987,7 @@ export function resolveReportIncludes(
 			const elsewhere = [...joinedRelations].flatMap(([source, targets]) =>
 				source.table === fromTable ? (targets.get(qualifier) ?? []) : [],
 			);
-			if (joinsRelation(fromTable, qualifier))
-				return matched && elsewhere[0]?.range;
-			if (elsewhere.length > 1)
+			if (elsewhere.length > 1 && !joinsRelation(fromTable, qualifier))
 				throw new InvalidOperationError(
 					'include where',
 					`the path from '${escapeDiagnosticText(fromTable)}' to '${escapeDiagnosticText(qualifier)}' matches several includes: ${elsewhere.map(({ path }) => `'${escapeDiagnosticText(path)}'`).join(', ')}. None is on the path of the filtered include '${escapeDiagnosticText(node.relationPath)}'.`,

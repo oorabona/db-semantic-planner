@@ -99,6 +99,14 @@ describe('a relation name reads the rows of its own foreign key', () => {
 				.include('employees')
 				.all(),
 		).toEqual(expected);
+		// `via` goes before a hint for the same name, and needs no written name.
+		for (const written of ['employees', ''])
+			expect(
+				await project()
+					.withRelationHint('employees', 'sponsor')
+					.include(written, { via: relation })
+					.all(),
+			).toEqual(expected);
 	});
 
 	it('keeps two recursive includes of one relation apart', async () => {

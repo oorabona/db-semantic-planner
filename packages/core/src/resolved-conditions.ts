@@ -549,7 +549,7 @@ export function resolveConditionContext(
 			matched: ResolvedRange | undefined,
 			fromTable: string | undefined,
 		) => ResolvedRange | undefined;
-		/** Whether a range of the table `qualifier` can be what a typed path names. */
+		/** Whether a typed path can name `range`: by its relation, not by its name. */
 		readonly readByPath?: (
 			range: ResolvedRange,
 			qualifier: string,
@@ -814,22 +814,20 @@ export function resolveConditionContext(
 		const written = () => writtenQualifiers.get(scope)?.get(qualifier);
 		const bound = rule === 'legacy' ? written() : undefined;
 		if (bound) return bound;
-		const matched = scope.find((r) => r.alias === qualifier);
 		const declaredInclude =
 			!outer && scope === visible ? mode?.declaredInclude : undefined;
+		const readable = (r: ResolvedRange): boolean =>
+			!declaredInclude ||
+			fromTable === undefined ||
+			(mode?.readByPath?.(r, qualifier, fromTable) ?? true);
+		const matched = scope.find((r) => r.alias === qualifier && readable(r));
 		const exact =
 			declaredInclude?.(qualifier, matched, fromTable) ??
 			matched ??
 			(rule === 'alias-first' ? written() : undefined);
 		if (exact) return exact;
-		// A typed path names a relation: another one to a table of that name is not it.
 		const candidates = scope.filter(
-			(r) =>
-				r.table === qualifier &&
-				(fromTable === undefined ||
-					outer ||
-					scope !== visible ||
-					(mode?.readByPath?.(r, qualifier, fromTable) ?? true)),
+			(r) => r.table === qualifier && readable(r),
 		);
 		if (candidates.length > 1)
 			throw new Error(
@@ -876,7 +874,11 @@ export function resolveConditionContext(
 			const qualifier = parts.shift()!;
 			const found = matchQualifier(qualifier, ranges, false, fromTable);
 			if (found) range = found;
-			else if (mode?.include && includeQualifierScope !== 'visible')
+			else if (
+				mode?.include &&
+				includeQualifierScope !== 'visible' &&
+				fromTable === undefined
+			)
 				range = allocator.bind(qualifier, qualifier);
 			else
 				throw new Error(

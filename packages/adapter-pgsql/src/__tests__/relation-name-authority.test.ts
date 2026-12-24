@@ -1038,10 +1038,136 @@ describe('a typed path in an include condition', () => {
 			},
 		);
 
-		it('never reads that table when nothing joins the relation', () => {
-			expect(tail(fromOffice([], { where: typed }))).toBe(
-				`${OFFICE}${SPONSOR} WHERE department.name = $1`,
+		it('reads the branch on its own path when both have another alias', () => {
+			const sponsored = homonym
+				.select('projects')
+				.columns(['id'])
+				.include('office', left)
+				.include('owner', nested)
+				.include('reviewer', {
+					join: 'left',
+					include: [{ ...department, where: typed }],
+				})
+				.dump();
+			expect(tail(sponsored)).toBe(
+				`${OFFICE} LEFT JOIN employees AS owner ON projects.owner_id = owner.id LEFT JOIN departments AS department_1 ON owner.department_id = department_1.id LEFT JOIN employees AS reviewer ON projects.reviewer_id = reviewer.id LEFT JOIN departments AS department_2 ON reviewer.department_id = department_2.id WHERE department_2.name = $1`,
 			);
+			expect(sponsored.params).toEqual(['Sales']);
+		});
+
+		it('reads the branch, not a `.join()` on that table', () => {
+			const dump = homonym
+				.select('projects')
+				.columns(['id'])
+				.join('department', { as: 'd', on: eq('d.id', 1) })
+				.include('owner', nested)
+				.include('sponsor', { ...left, where: typed })
+				.dump();
+			expect(tail(dump)).toBe(
+				` FROM projects JOIN department AS d ON d.id = $2 LEFT JOIN employees AS owner ON projects.owner_id = owner.id LEFT JOIN departments AS department_1 ON owner.department_id = department_1.id${SPONSOR} WHERE department_1.name = $1`,
+			);
+			expect(dump.params).toEqual(['Sales', 1]);
+		});
+
+		it.each([
+			['a table', (query: any) => query.include('office', left)],
+			['a table joined', (query: any) => query.join('office', { as: 'd' })],
+			[
+				'the alias of a join',
+				(query: any) => query.join('office', { as: 'department' }),
+			],
+		])('is refused when only %s has its name', (_label, add) => {
+			for (const sponsors of [['sponsor'], ['sponsor', 'reviewer']])
+				expect(
+					errorOf(() =>
+						sponsors
+							.reduce(
+								(query, sponsor) =>
+									query.include(sponsor, { ...left, where: typed }),
+								add(homonym.select('projects')),
+							)
+							.dump(),
+					).message,
+				).toBe("WHERE qualifier 'department' is not visible in this query.");
+		});
+
+		it('is refused when only an include of another table has its alias', () => {
+			const db = ormOf(
+				schema({
+					department: { id, name: 'text' },
+					departments: { id, name: 'text' },
+					companies: {
+						id,
+						dept_id: ref('department', { as: 'department', inverse: 'firms' }),
+					},
+					employees: {
+						id,
+						department_id: ref('departments', {
+							as: 'department',
+							inverse: 'staff',
+						}),
+						company_id: ref('companies', { as: 'company', inverse: 'workers' }),
+					},
+				}),
+			);
+			const read = (table: string) =>
+				db
+					.select('employees')
+					.columns(['id'])
+					.include('company', {
+						...nested,
+						where: eq(db.tables[table].department.name, 'Sales'),
+					})
+					.dump();
+			expect(errorOf(() => read('employees')).message).toBe(
+				"WHERE qualifier 'department' is not visible in this query.",
+			);
+			expect(tail(read('companies'))).toBe(
+				' FROM employees LEFT JOIN companies AS company ON employees.company_id = company.id LEFT JOIN department AS department ON company.dept_id = department.id WHERE department.name = $1',
+			);
+		});
+
+		it('reads the first branch beside a `.join()` of the same relation', () => {
+			const self = (parent: string) =>
+				ref('employees', {
+					nullable: true,
+					roles: {
+						parent,
+						children: `${parent}_of`,
+						ancestors: `${parent}_up`,
+						descendants: `${parent}_down`,
+					},
+				});
+			const staff = ormOf(
+				schema({
+					department: { id, name: 'text' },
+					departments: { id, name: 'text' },
+					employees: {
+						id,
+						department_id: ref('departments', { as: 'department' }),
+						site_id: ref('department', { as: 'site', inverse: 'based' }),
+						boss_id: self('boss'),
+						mentor_id: self('mentor'),
+						buddy_id: self('buddy'),
+					},
+				}),
+			);
+			const dump = staff
+				.select('employees')
+				.columns(['id'])
+				.join('department', { as: 'dep' })
+				.include('site', left)
+				.include('boss', nested)
+				.include('mentor', nested)
+				.include('buddy', {
+					...left,
+					where: eq(staff.tables.employees.department.name, 'Sales'),
+				})
+				.dump();
+			expect(tail(dump)).toBe(
+				' FROM employees JOIN departments AS dep ON employees.department_id = dep.id LEFT JOIN department AS site ON employees.site_id = site.id LEFT JOIN employees AS boss ON employees.boss_id = boss.id LEFT JOIN departments AS department_1 ON boss.department_id = department_1.id LEFT JOIN employees AS mentor ON employees.mentor_id = mentor.id LEFT JOIN departments AS department_2 ON mentor.department_id = department_2.id LEFT JOIN employees AS buddy ON employees.buddy_id = buddy.id WHERE department_1.name = $1',
+			);
+			expect(dump.params).toEqual(['Sales']);
 		});
 	});
 
@@ -1220,12 +1346,14 @@ describe('a key of a predicate include', () => {
 			);
 		const own =
 			'EXISTS (SELECT 1 FROM projects AS projects_exists_0 JOIN departments AS department ON projects_exists_0.department_id = department.id WHERE tasks.project_id = projects_exists_0.id)';
-		expect(dump({ department: inner }).sql).toBe(
-			`SELECT tasks.* FROM tasks WHERE ${own}`,
-		);
-		expect(dump({ department: inner }, notExists).sql).toBe(
-			`SELECT tasks.* FROM tasks WHERE NOT (${own})`,
-		);
+		expect(dump({ department: inner })).toMatchObject({
+			sql: `SELECT tasks.* FROM tasks WHERE ${own}`,
+			params: [],
+		});
+		expect(dump({ department: inner }, notExists)).toMatchObject({
+			sql: `SELECT tasks.* FROM tasks WHERE NOT (${own})`,
+			params: [],
+		});
 	});
 
 	it('tells an include from the table that has its name', () => {
@@ -1345,23 +1473,31 @@ describe('a key of a predicate include', () => {
 		);
 	});
 
-	it('is refused with the relations of each range when none declares it', () => {
-		expect(errorOf(() => tasks(exists, { departmnt: inner })).message).toBe(
-			"include('departmnt'): 'departmnt' is not a relation of table 'projects'. Relations: 'owner', 'reviewer', 'sponsor', 'tasks'.",
-		);
-		const several = errorOf(() =>
-			tasks(exists, { owner: inner, departmnt: inner }),
-		);
-		expect(several).toBeInstanceOf(RelationNotFoundError);
-		expect(several).toMatchObject({
-			message:
-				"include('departmnt'): 'departmnt' is not a relation of 'projects' or 'owner'. Relations of 'projects': 'owner', 'reviewer', 'sponsor', 'tasks'. Relations of 'owner': 'department', 'owned', 'reviewed'.",
-			code: 'DBSP_E004',
-			table: 'projects',
-			requested: 'departmnt',
-			available: ['owner', 'reviewer', 'sponsor', 'tasks'],
-		});
-	});
+	it.each([
+		['exists', exists],
+		['notExists', notExists],
+	] as const)(
+		'is refused with the relations of each range when none declares it, in %s',
+		(_l, quantifier) => {
+			expect(
+				errorOf(() => tasks(quantifier, { departmnt: inner })).message,
+			).toBe(
+				"include('departmnt'): 'departmnt' is not a relation of table 'projects'. Relations: 'owner', 'reviewer', 'sponsor', 'tasks'.",
+			);
+			const several = errorOf(() =>
+				tasks(quantifier, { owner: inner, departmnt: inner }),
+			);
+			expect(several).toBeInstanceOf(RelationNotFoundError);
+			expect(several).toMatchObject({
+				message:
+					"include('departmnt'): 'departmnt' is not a relation of 'projects' or 'owner'. Relations of 'projects': 'owner', 'reviewer', 'sponsor', 'tasks'. Relations of 'owner': 'department', 'owned', 'reviewed'.",
+				code: 'DBSP_E004',
+				table: 'projects',
+				requested: 'departmnt',
+				available: ['owner', 'reviewer', 'sponsor', 'tasks'],
+			});
+		},
+	);
 });
 
 describe('paths', () => {
@@ -1439,9 +1575,8 @@ describe('paths', () => {
 		expect(errorOf(() => jobs.include('node.', down)).message).toBe(
 			'Invalid include path: empty segment',
 		);
-		expect(
-			errorOf(() => jobs.include('node.branch', down).dump()).message,
-		).toBe(
+		const nested = jobs.include('node.branch', down);
+		expect(errorOf(() => nested.plan()).message).toBe(
 			'Recursive include option include does not support nested recursive includes is not supported',
 		);
 	});

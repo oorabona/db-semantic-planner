@@ -350,6 +350,7 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 			const rows = await adapter.execute(compiled);
 
 			// Should return both authors (both have published posts)
+			expect(rows).toHaveLength(2);
 			// Both authors have a published post, and each one keeps ALL its posts,
 			// the drafts 4 and 5 included.
 			const postIds = (
