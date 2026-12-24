@@ -108,7 +108,7 @@ In the object form of a filter, an object whose keys all start with `$` is a set
 The type can also come from something other than a declared column. The value is read in the same way when it is compared with:
 
 - a column of `batchValues()` whose type is `json` or `jsonb`;
-- an output that `json_extract()`, `json_path()` or a cast to `json` or `jsonb` computes, read after a `bind` or a `withCte()`;
+- an output that `json_extract()`, `json_path()` or a cast to `json` or `jsonb` computes, read after a `bind` or a `withCte()`, or in `recursive()` when both the base and the step compute it so;
 - a column that only the model of the query inside `existsSubquery()` declares.
 
 `cast(param([1, 2]), 'jsonb')` is one document too, wherever you write it.

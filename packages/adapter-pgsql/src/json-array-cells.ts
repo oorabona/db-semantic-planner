@@ -144,7 +144,7 @@ export function bindJsonCastDocument(
 	const index = argument.ParamRef.number! - 1;
 	const value = parameters[index];
 	if (Array.isArray(value))
-		parameters[index] = serialiseJsonArray(value, typeName, 'cast');
+		parameters[index] = serialiseJsonArray(value, typeName, 'cast', 'type');
 }
 
 /** The reason a serialiser threw, readable whatever was thrown. */
@@ -162,13 +162,14 @@ function thrownReason(thrown: unknown): string {
  */
 export function serialiseJsonArray(
 	array: readonly unknown[],
-	column: string,
+	target: string,
 	operation: string,
+	targetKind: 'column' | 'type' = 'column',
 ): string {
 	const refuse = (reason: string): never => {
 		throw new InvalidOperationError(
 			operation,
-			`column '${column}': the array cannot be serialised as JSON (${reason}); pass JSON text`,
+			`${targetKind} '${target}': the array cannot be serialised as JSON (${reason}); pass JSON text`,
 		);
 	};
 	let text: unknown;

@@ -374,7 +374,7 @@ function metadata(
 			? binding.logicalTable
 			: operand.range.table,
 		operand.column,
-		ctx,
+		operandContext(operand, ctx),
 		state,
 	);
 }
@@ -392,7 +392,12 @@ function columnType(
 	if (source?.kind === 'modelColumn') {
 		const sourced =
 			output?.producerColumn ??
-			resolveAddressedColumnMetadata(source.table, source.column, ctx, state);
+			resolveAddressedColumnMetadata(
+				source.table,
+				source.column,
+				operandContext(operand, ctx),
+				state,
+			);
 		if (sourced?.originalDbType) {
 			const type = renderColumnDbType(sourced, ctx.schema).trim();
 			validateDbType(type);
@@ -422,7 +427,12 @@ function operandDeclaration(
 	const col =
 		source?.kind === 'modelColumn'
 			? (output?.producerColumn ??
-				resolveAddressedColumnMetadata(source.table, source.column, ctx, state))
+				resolveAddressedColumnMetadata(
+					source.table,
+					source.column,
+					operandContext(operand, ctx),
+					state,
+				))
 			: output === undefined &&
 					(operand.range.source === 'declared' ||
 						binding.pendingOutputNames !== undefined)
@@ -431,7 +441,7 @@ function operandDeclaration(
 							? binding.logicalTable
 							: operand.range.table,
 						operand.column,
-						ctx,
+						operandContext(operand, ctx),
 						state,
 					)
 				: undefined;

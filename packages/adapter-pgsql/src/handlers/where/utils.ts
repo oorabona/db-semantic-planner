@@ -121,11 +121,21 @@ export function resolveAddressedColumnMetadata(
 	state: CompilerState,
 ): import('@dbsp/types').ColumnIR | undefined {
 	if (logicalTable === undefined || columnName === '*') return undefined;
-	// A composed query can read a table that only its own model declares.
-	const model =
-		ctx.typeLookupModel?.getTable(logicalTable) === undefined
-			? ctx.model
-			: ctx.typeLookupModel;
+	// The model of the query that reads the range declares its columns.
+	return (
+		modelColumn(ctx.model, logicalTable, columnName, state) ??
+		(ctx.typeLookupModel === ctx.model
+			? undefined
+			: modelColumn(ctx.typeLookupModel, logicalTable, columnName, state))
+	);
+}
+
+function modelColumn(
+	model: CompilerContext['model'],
+	logicalTable: string,
+	columnName: string,
+	state: CompilerState,
+): import('@dbsp/types').ColumnIR | undefined {
 	if (model === undefined) return undefined;
 	if (!state.addressedColumns) state.addressedColumns = new Map();
 	let tables = state.addressedColumns.get(model);

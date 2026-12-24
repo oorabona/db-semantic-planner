@@ -420,12 +420,161 @@ f | where renamed = ${value} | select id`.all(),
 		).toEqual([{ id: 1 }]);
 	});
 
+	it('binds a document for a json column of batchValues() and a json cast', async () => {
+		const scoped = await orm;
+		expect(
+			scoped
+				.from(batchValues([[[1, 2]]], ['doc'], ['json']))
+				.where(eq('doc', []))
+				.dump().params,
+		).toEqual([['[1,2]'], '[]']);
+		expect(
+			scoped
+				.withCte('d')
+				.as(
+					scoped
+						.select('docs')
+						.columns(['id', cast(exprRef('body'), 'json').as('doc')]),
+				)
+				.query((from) => from.select('d').columns(['id']).where(eq('doc', [])))
+				.dump().params,
+		).toEqual(['[]']);
+		expect(
+			scoped
+				.select('docs')
+				.where(eq('native', cast(param([]), 'json')))
+				.dump().params,
+		).toEqual(['[]']);
+	});
+
+	it('compares the columns of a joined batchValues()', async () => {
+		const joined = async (doc: unknown) =>
+			(await orm)
+				.select('docs')
+				.columns(['id'])
+				.join(
+					batchValues(
+						[
+							[1, 4],
+							[[1, 2], []],
+						],
+						['id', 'doc'],
+						['integer', 'jsonb'],
+						{ alias: 'b' },
+					),
+					{ on: and(eq('docs.id', exprRef('b.id')), eq('b.doc', doc)) },
+				)
+				.all();
+		expect(await joined([])).toEqual([{ id: 4 }]);
+		expect(await joined(cast(param([]), 'jsonb'))).toEqual([{ id: 4 }]);
+		expect(await joined(cast(param([1, 2]), 'jsonb'))).toEqual([{ id: 1 }]);
+	});
+
+	it('compares an output that both parts of recursive() cast', async () => {
+		const scoped = await orm;
+		const walk = (step: 'jsonb' | 'text') =>
+			scoped
+				.recursive('walk', {
+					base: scoped
+						.select('docs')
+						.columns([
+							'id',
+							cast(exprRef('body'), 'jsonb').as('doc'),
+							cast(literal(1), 'integer').as('depth'),
+						])
+						.where(inArray('id', [1, 4])),
+					step: scoped
+						.select('walk' as 'docs')
+						.columns([
+							'id',
+							cast(exprRef('doc'), step).as('doc'),
+							op('+', exprRef('depth'), literal(1)).as('depth'),
+						]),
+					maxDepth: 2,
+				})
+				.columns(['id', 'depth'])
+				.where(eq('doc', []))
+				.orderBy('depth');
+		expect(await walk('jsonb').all()).toEqual([
+			{ id: 4, depth: 1 },
+			{ id: 4, depth: 2 },
+		]);
+		// A part of unknown type leaves the output unknown.
+		expect(walk('text').dump().params.at(-1)).toEqual([]);
+	});
+
+	it('compares an extraction that a flat projection relays', async () => {
+		const scoped = await orm;
+		const value: unknown[] = [1, 2];
+		expect(
+			await scoped.nql`docs | select id, json_extract(body, 'a') as body | bind docs
+notes | select id, doc.body as document | flat | bind enriched
+enriched | where document = ${value} | select id`.all(),
+		).toEqual([{ id: 2 }]);
+	});
+
+	it('keeps an output cast to an SQL array', async () => {
+		const scoped = await orm;
+		expect(
+			scoped
+				.withCte('d')
+				.as(
+					scoped
+						.select('docs')
+						.columns(['id', cast(exprRef('cells'), 'jsonb[]').as('doc')]),
+				)
+				.query((from) =>
+					from
+						.select('d')
+						.columns(['id'])
+						.where(eq('doc', [1, 2])),
+				)
+				.dump().params,
+		).toEqual([[1, 2]]);
+	});
+
+	it('names the type of a cast whose array JSON cannot hold', async () => {
+		await expect(ids(eq('body', cast(param([1n]), 'jsonb')))).rejects.toThrow(
+			"Invalid cast: type 'jsonb': the array cannot be serialised as JSON (Do not know how to serialize a BigInt); pass JSON text",
+		);
+	});
+
 	it('leaves an extracted text output as it is', async () => {
 		const { params } = (await orm)
 			.nql`docs | select id, json_extract_text(body, 'a') as doc | bind d
 d | where doc = ${[1, 2]} | select id`.dump();
 		expect(params).toEqual(['a', [1, 2]]);
+		const path = (await orm)
+			.nql`docs | select id, json_path_text(body, 'a') as doc | bind d
+d | where doc = ${[1, 2]} | select id`.dump();
+		expect(path.params.at(-1)).toEqual([1, 2]);
 	});
+
+	it.each([
+		['does not declare', undefined],
+		['declares as an array of text', { type: 'string', dbType: 'text[]' }],
+	] as const)(
+		'prefers the inner model for a column that the outer one %s',
+		async (_name, labels) => {
+			const outer = schema({
+				docs: { id: { type: 'integer', primaryKey: true } },
+				notes: {
+					id: { type: 'integer', primaryKey: true },
+					...(labels && { labels }),
+				},
+			} as const);
+			const outerOrm = createOrm({
+				schema: outer,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const notes = (await orm).select('notes');
+			const { params } = outerOrm
+				.select('docs')
+				.where(existsSubquery(notes.where(eq('labels', []))))
+				.dump();
+			expect(params).toEqual(['[]']);
+		},
+	);
 
 	it('uses the model of the inner query in existsSubquery()', async () => {
 		const outer = schema({
@@ -436,23 +585,25 @@ d | where doc = ${[1, 2]} | select id`.dump();
 			adapter: await getTestAdapter(),
 		}).withSchema(SCHEMA);
 		const notes = (await orm).select('notes');
-		const read = (value: unknown) =>
+		const read = (body: unknown, label: unknown) =>
 			outerOrm
 				.select('docs')
 				.columns(['id'])
 				.where(
 					and(
 						eq('body', [1, 2]),
-						existsSubquery(notes.where(eq('body', value))),
-						existsSubquery(notes.where(inArray('labels', [value]))),
+						existsSubquery(notes.where(eq('body', body))),
+						existsSubquery(notes.where(inArray('labels', [label]))),
 					),
 				);
-		const { sql, params } = read([1]).dump();
+		const { sql, params } = read([1, 2], [1]).dump();
 		expect(sql).toBe(
 			`SELECT docs.id FROM ${SCHEMA}.docs WHERE docs.body = $1 AND EXISTS (SELECT 1 FROM ${SCHEMA}.notes AS notes_sq WHERE notes_sq.body = $2) AND EXISTS (SELECT 1 FROM ${SCHEMA}.notes AS notes_sq_1 WHERE notes_sq_1.labels = ANY ($3))`,
 		);
-		expect(params).toEqual(['[1,2]', '[1]', ['[1]']]);
-		expect(await read([1]).all()).toEqual([]);
+		expect(params).toEqual(['[1,2]', '[1,2]', ['[1]']]);
+		expect(await read([1, 2], [1]).all()).toEqual([{ id: 1 }]);
+		expect(await read([9], [1]).all()).toEqual([]);
+		expect(await read([1, 2], [9]).all()).toEqual([]);
 	});
 
 	it('leaves the array of op() and a lone param() in a list', async () => {

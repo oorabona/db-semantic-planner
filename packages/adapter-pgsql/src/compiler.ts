@@ -3002,6 +3002,9 @@ export class PlanCompiler {
 										...(inherited.producerColumn && {
 											producerColumn: inherited.producerColumn,
 										}),
+										...(inherited.jsonDocument && {
+											jsonDocument: true as const,
+										}),
 										...(inherited.agreedConversion && {
 											agreedConversion: inherited.agreedConversion,
 										}),

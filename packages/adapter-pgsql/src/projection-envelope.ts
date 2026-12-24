@@ -1410,6 +1410,7 @@ function mergedDeclaredOutput(
 		);
 	const withCandidates = (output: OutputProjection): OutputProjection => ({
 		...output,
+		...(inputs.every(provenJsonDocument) && { jsonDocument: true }),
 		...(candidates.length > 0 && { numericCandidates: candidates }),
 		...(everyCandidateIsString && { everyCandidateIsString: true }),
 	});
