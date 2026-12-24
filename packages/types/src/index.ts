@@ -31,6 +31,7 @@ export type {
 	DumpMeta,
 	DumpSequenceStep,
 	ExecutingAdapter,
+	ExplainReadOptions,
 	FeatureBehaviorConfig,
 	FeatureTranslator,
 	FeatureWarning,
