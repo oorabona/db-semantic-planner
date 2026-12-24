@@ -67,7 +67,9 @@ database is not the [declared one](/guide/schema-versioning#keys-and-foreign-key
 that renames it, or says that another constraint of the table has the declared name. `plan` and `apply` ignore that difference. The text output doubles
 each backslash of a name; copy the statement from the `--json` output then.
 When another constraint of the table has the name of a foreign key to add,
-`verify` gives the error `fk_name_taken` and `apply` refuses the plan.
+`verify` gives the error `fk_name_taken` and `apply` refuses the plan. Both do the same, with the error
+`fk_ambiguous`, when several foreign keys that differ have the columns and the reference of the declared
+one and none has its name.
 
 `dbsp introspect` writes the
 [attributes of each foreign key](/guide/schema#foreign-key-attributes), except a

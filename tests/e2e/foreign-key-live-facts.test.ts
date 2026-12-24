@@ -583,27 +583,30 @@ export default schema({
 		expect(json(again)).toMatchObject(NO_DRIFT);
 	});
 
-	it('validates a managed foreign key under its live name through dbsp apply', async () => {
-		const prepared = await recordedNotValid();
-		const [before] = await foreignKeys(prepared);
-		await declareNamed(prepared, 'declared_fk');
-		const steps = async () =>
-			(
-				await prepared.pool.query<{ name: string }>(
-					`SELECT address_name AS name FROM ${quoteIdent(prepared.schema)}.dbsp_ledger_event WHERE address_kind = 'constraint' ORDER BY event_id`,
-				)
-			).rows.map(({ name }) => name);
-		const recorded = await steps();
-		const applied = apply(prepared);
-		expect(applied.status, applied.output).toBe(0);
-		expect(json(applied)).toMatchObject({ outcome: 'completed' });
-		expect(new Set((await steps()).slice(recorded.length))).toEqual(
-			new Set([DECLARED]),
-		);
-		expect(await foreignKeys(prepared)).toEqual([
-			{ name: DECLARED, oid: before?.oid, validated: true, enforced: true },
-		]);
-	});
+	it.each([DECLARED, 'declared_fk'])(
+		'validates a managed foreign key under its live name through dbsp apply when %s is declared',
+		async (declaredName) => {
+			const prepared = await recordedNotValid();
+			const [before] = await foreignKeys(prepared);
+			await declareNamed(prepared, declaredName);
+			const steps = async () =>
+				(
+					await prepared.pool.query<{ name: string }>(
+						`SELECT address_name AS name FROM ${quoteIdent(prepared.schema)}.dbsp_ledger_event WHERE address_kind = 'constraint' ORDER BY event_id`,
+					)
+				).rows.map(({ name }) => name);
+			const recorded = await steps();
+			const applied = apply(prepared);
+			expect(applied.status, applied.output).toBe(0);
+			expect(json(applied)).toMatchObject({ outcome: 'completed' });
+			expect(new Set((await steps()).slice(recorded.length))).toEqual(
+				new Set([DECLARED]),
+			);
+			expect(await foreignKeys(prepared)).toEqual([
+				{ name: DECLARED, oid: before?.oid, validated: true, enforced: true },
+			]);
+		},
+	);
 
 	it('plans a new column beside a managed key that has another name', async () => {
 		const prepared = await recordedNotValid();
@@ -1961,7 +1964,67 @@ describe('declared names of foreign keys (#319)', { concurrent: false }, () => {
 			expect.objectContaining({ kind: 'foreign_key_not_enforced' }),
 		]);
 		expect(up(diff)).toEqual([]);
+		expect(down(diff)).toEqual([]);
 	});
+
+	it('compares the key of the declared name rather than the one that introspection recorded', async () => {
+		const prepared = await handWritten([
+			{ name: 'a_fk', clause: `${TO_PARENT} ON DELETE CASCADE` },
+			{ name: 'z_fk', clause: TO_PARENT },
+		]);
+		const both = () => [
+			recordForeignKeyName(
+				toParent('parent_id', { name: 'z_fk', onDelete: 'CASCADE' }),
+				{ name: 'a_fk', source: 'declaration' },
+			),
+		];
+		expect((await comparedNames(prepared, both)).changes).toEqual([]);
+	});
+
+	it('refuses to choose between keys that differ when none has the declared name', async () => {
+		const prepared = await handWritten([
+			{ name: 'a_fk', clause: TO_PARENT },
+			{ name: 'z_fk', clause: `${TO_PARENT} ON DELETE CASCADE NOT VALID` },
+		]);
+		const diff = await comparedNames(prepared, named('declared_fk'));
+		expect(diff.changes).toEqual([
+			{
+				kind: 'foreign_key_ambiguous',
+				table: 'fk_child',
+				destructive: false,
+				details: `foreign key declared_fk on fk_child: several foreign keys have its columns and its reference, none has its name, and they differ (a_fk → z_fk: ON DELETE NO ACTION → ON DELETE CASCADE; VALID → NOT VALID); rename the right one with ${rename(prepared, 'a_fk', 'declared_fk')} or ${rename(prepared, 'z_fk', 'declared_fk')}, then compare again`,
+				meta: expect.objectContaining({ declaredName: 'declared_fk' }),
+			},
+		]);
+		expect(up(diff)).toEqual([]);
+		expect(down(diff)).toEqual([]);
+		await sql(prepared, rename(prepared, 'a_fk', 'declared_fk'));
+		expect(
+			(await comparedNames(prepared, named('declared_fk'))).changes,
+		).toEqual([]);
+	});
+
+	it.each([
+		['the timing', 'DEFERRABLE'],
+		['the validation', 'NOT VALID'],
+	])(
+		'refuses to choose between keys that differ only in %s',
+		async (_label, clause) => {
+			const prepared = await handWritten([
+				{ name: 'a_fk', clause: TO_PARENT },
+				{ name: 'z_fk', clause: `${TO_PARENT} ${clause}` },
+			]);
+			expect(
+				(await comparedNames(prepared, named('declared_fk'))).changes,
+			).toMatchObject([{ kind: 'foreign_key_ambiguous' }]);
+			// Without a name, the last one is compared.
+			expect(
+				(await comparedNames(prepared, fromRefs(singleRef()))).changes,
+			).not.toContainEqual(
+				expect.objectContaining({ kind: 'foreign_key_ambiguous' }),
+			);
+		},
+	);
 
 	it.each([
 		['first', 'a_fk'],
@@ -2402,8 +2465,12 @@ export default { ...schema({}), model: new ModelIRImpl(new Map(tables.map((table
 		const prepared = await fixtures.prepared('');
 		await declare(prepared, [parentTable, childTable([])]);
 		migrate(prepared);
-		await declareNamed(prepared, 'Billing "Link" key');
+		await declareNamed(prepared, 'Billing "Link" key', ", onDelete: 'CASCADE'");
 		migrate(prepared);
+		expect(await state(prepared)).toContainEqual({
+			kind: 'constraint',
+			value: `Billing "Link" key FOREIGN KEY (parent_id) REFERENCES ${prepared.schema}.fk_parent(id) ON DELETE CASCADE`,
+		});
 		expect(await foreignKeys(prepared)).toEqual([
 			expect.objectContaining({ name: 'Billing "Link" key', validated: true }),
 		]);
@@ -2471,6 +2538,24 @@ export default { ...schema({}), model: new ModelIRImpl(new Map(tables.map((table
 		]);
 	};
 
+	it('gives both errors in verify for a key that is not enforced under another name', async () => {
+		const prepared = await unmanaged();
+		await sql(
+			prepared,
+			`ALTER TABLE ${child(prepared)} DROP CONSTRAINT fk_child_parent_id_fkey, ADD CONSTRAINT manual_fk FOREIGN KEY (parent_id) REFERENCES ${quoteIdent(prepared.schema)}.fk_parent (id) NOT ENFORCED`,
+		);
+		expect(json(verify(prepared)).issues).toEqual([
+			expect.objectContaining({
+				type: 'fk_name_mismatch',
+				message: mismatch(prepared, 'manual_fk', 'declared_fk').details,
+			}),
+			expect.objectContaining({
+				type: 'fk_not_enforced',
+				message: `foreign key manual_fk on fk_child: it is NOT ENFORCED; remove the rows that break it, then run ALTER TABLE ${child(prepared)} ALTER CONSTRAINT "manual_fk" ENFORCED`,
+			}),
+		]);
+	});
+
 	it('adopts a table whose key has another name, through dbsp migrate', async () => {
 		const prepared = await unmanaged();
 		migrate(prepared);
@@ -2536,6 +2621,70 @@ export default { ...schema({}), model: new ModelIRImpl(new Map(tables.map((table
 			expect(json(applied)).toMatchObject({ outcome });
 		},
 	);
+
+	describe.each([
+		['alike', 'NO ACTION'],
+		['different', 'CASCADE'],
+	])('two keys on the same columns that are %s', (label, action) => {
+		const alike = label === 'alike';
+		const twins = async (declaredName: string) => {
+			const prepared = await unmanaged();
+			const key = (name: string, onDelete: string) =>
+				`ADD CONSTRAINT ${name} FOREIGN KEY (parent_id) REFERENCES ${quoteIdent(prepared.schema)}.fk_parent (id) ON DELETE ${onDelete}`;
+			await sql(
+				prepared,
+				`ALTER TABLE ${child(prepared)} DROP CONSTRAINT fk_child_parent_id_fkey, ${key('a_fk', 'NO ACTION')}, ${key('z_fk', action)}`,
+			);
+			await declareNamed(prepared, declaredName, '', '', true);
+			return prepared;
+		};
+		const AMBIGUOUS = 'several foreign keys have its columns and its reference';
+
+		it.each(['migrate', 'apply'])(
+			'plans the adoption only if they are alike when none has the declared name: %s',
+			async (command) => {
+				const prepared = await twins('declared_fk');
+				expect(json(verify(prepared)).issues).toMatchObject([
+					{ type: alike ? 'fk_name_mismatch' : 'fk_ambiguous' },
+				]);
+				const result =
+					command === 'apply'
+						? apply(prepared)
+						: run(prepared, [
+								'migrate',
+								'./schema.ts',
+								'--db',
+								prepared.databaseUrl,
+								'--schema',
+								prepared.schema,
+								'--format',
+								'json',
+							]);
+				if (alike) expect(result.status, result.output).toBe(0);
+				else {
+					expect(result.status, result.output).toBe(
+						command === 'apply' ? 29 : 62,
+					);
+					expect(await adoptions(prepared)).toEqual([]);
+					expect(result.output).toContain(AMBIGUOUS);
+				}
+				expect((await foreignKeys(prepared)).map(({ name }) => name)).toEqual([
+					'a_fk',
+					'z_fk',
+				]);
+			},
+		);
+
+		it('replaces a key renamed after the plan only by one that is alike', async () => {
+			const prepared = await twins('a_fk');
+			const applied = await adoptedAfter(prepared, () =>
+				rename(prepared, 'a_fk', 'renamed_fk'),
+			);
+			expect(json(applied)).toMatchObject({
+				outcome: alike ? 'completed' : 'adoption-refused',
+			});
+		});
+	});
 
 	it.each([
 		['keeps the key', ' DEFERRABLE', { deferrable: true }],
@@ -2775,6 +2924,14 @@ export default { ...schema({}), model: new ModelIRImpl(new Map(tables.map((table
 			['alter_foreign_key p', 'foreign_key_name_mismatch l'],
 		],
 		[
+			'replaces it',
+			toR({ onDelete: 'CASCADE' }),
+			toR({ onDelete: 'CASCADE' }),
+			'',
+			// The next comparison reads the name.
+			['alter_foreign_key p'],
+		],
+		[
 			'validates it',
 			toR(),
 			toR(),
@@ -2842,6 +2999,116 @@ export default { ...schema({}), model: new ModelIRImpl(new Map(tables.map((table
 		expect(await leafKeys()).toEqual([
 			{ name: 'new_fk', inherited: true, deferrable: false, action: 'a' },
 		]);
+		expect((await compare()).kinds).toEqual(['foreign_key_name_taken l']);
+	});
+
+	const byId = (extra: Partial<ForeignKeyIR> = {}): ForeignKeyIR => ({
+		columns: ['id'],
+		references: { table: 'r', columns: ['id'] },
+		...extra,
+	});
+
+	it('adds a key to a partition under the name of the one that its parent gets on other columns', async () => {
+		const { prepared, compare, leafKeys } = await partitioned(
+			[underName('new_fk', toR())],
+			[underName('new_fk', byId())],
+		);
+		await sql(
+			prepared,
+			`ALTER TABLE ${quoteIdent(prepared.schema)}.p DROP CONSTRAINT fk_l_ref`,
+		);
+		const { diff, kinds } = await compare();
+		expect(kinds).toEqual(['add_foreign_key l', 'add_foreign_key p']);
+		await runAll(prepared, renderMigrationSQL(diff));
+		// PostgreSQL gives the copy of the parent's key another name.
+		expect(await leafKeys()).toEqual([
+			expect.objectContaining({ name: 'new_fk', inherited: false }),
+			expect.objectContaining({ inherited: true }),
+		]);
+		expect((await compare()).kinds).toEqual([]);
+	});
+
+	it('adds a key to a partition when the name is taken on its parent only', async () => {
+		const { prepared, compare, leafKeys } = await partitioned(
+			[toR(), underName('new_fk', byId())],
+			[underName('new_fk', byId({ onDelete: 'CASCADE' }))],
+			'new_fk',
+		);
+		const { diff, kinds } = await compare();
+		expect(kinds).toEqual(['add_foreign_key l', 'foreign_key_name_taken p']);
+		await runAll(prepared, renderMigrationSQL(diff));
+		expect(await leafKeys()).toEqual([
+			{ name: 'fk_l_ref', inherited: true, deferrable: false, action: 'a' },
+			{ name: 'new_fk', inherited: false, deferrable: false, action: 'c' },
+		]);
+		expect((await compare()).kinds).toEqual(['foreign_key_name_taken p']);
+	});
+
+	it('says nothing about a partition that has the declared key when another of its parent changes', async () => {
+		const { prepared, compare } = await partitioned(
+			[underName('a_fk', toR({ deferrable: true }))],
+			[underName('z_fk', toR({ deferrable: true }))],
+		);
+		const target = quoteIdent(prepared.schema);
+		await sql(
+			prepared,
+			`ALTER TABLE ${target}.p DROP CONSTRAINT fk_l_ref;
+			 ALTER TABLE ${target}.p ADD CONSTRAINT a_fk FOREIGN KEY (ref) REFERENCES ${target}.r (id);
+			 ALTER TABLE ${target}.p ADD CONSTRAINT z_fk FOREIGN KEY (ref) REFERENCES ${target}.r (id) DEFERRABLE`,
+		);
+		const { diff, kinds } = await compare();
+		expect(kinds).toEqual(['alter_foreign_key p']);
+		await runAll(prepared, renderMigrationSQL(diff));
+		expect((await compare()).kinds).toEqual([]);
+	});
+
+	it.each(['', ' NOT VALID'])(
+		'validates the key of the declared name on a partition beside another one:%s',
+		async (other) => {
+			const { prepared, compare } = await partitioned(
+				[underName('z_fk', toR())],
+				[underName('z_fk', toR())],
+			);
+			const target = quoteIdent(prepared.schema);
+			const key = `FOREIGN KEY (ref) REFERENCES ${target}.r (id)`;
+			await sql(
+				prepared,
+				`ALTER TABLE ${target}.p DROP CONSTRAINT fk_l_ref;
+				 ALTER TABLE ${target}.p ADD CONSTRAINT a_fk ${key}${other};
+				 ALTER TABLE ${target}.p ADD CONSTRAINT z_fk ${key} NOT VALID`,
+			);
+			const { diff, kinds } = await compare();
+			expect(kinds).toEqual(['validate_constraint l', 'validate_constraint p']);
+			expect(renderMigrationSQL(diff).sort()).toEqual([
+				`ALTER TABLE ${target}."l" VALIDATE CONSTRAINT "z_fk";`,
+				`ALTER TABLE ${target}."p" VALIDATE CONSTRAINT "z_fk";`,
+			]);
+			await runAll(prepared, renderMigrationSQL(diff));
+			expect((await compare()).kinds).toEqual([]);
+		},
+	);
+
+	it('adds no key under a name that the removed key of one of two ancestors may not free', async () => {
+		const { prepared, compare } = await partitioned(
+			[],
+			[toR({ deferrable: true })],
+			'parent_fk',
+		);
+		const target = quoteIdent(prepared.schema);
+		await sql(
+			prepared,
+			`ALTER TABLE ${target}.p DETACH PARTITION ${target}.l;
+			 ALTER TABLE ${target}.l DROP CONSTRAINT fk_l_ref;
+			 CREATE TABLE ${target}.m PARTITION OF ${target}.p FOR VALUES FROM (0) TO (5) PARTITION BY RANGE (id);
+			 ALTER TABLE ${target}.m ADD CONSTRAINT fk_l_ref FOREIGN KEY (ref) REFERENCES ${target}.r (id);
+			 ALTER TABLE ${target}.m ATTACH PARTITION ${target}.l FOR VALUES FROM (0) TO (5)`,
+		);
+		const { diff, kinds } = await compare();
+		expect(kinds).toEqual(['drop_foreign_key p', 'foreign_key_name_taken l']);
+		await runAll(
+			prepared,
+			renderMigrationSQL(diff, { includeDestructive: true }),
+		);
 		expect((await compare()).kinds).toEqual(['foreign_key_name_taken l']);
 	});
 

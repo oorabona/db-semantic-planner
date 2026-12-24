@@ -50,6 +50,7 @@ const FROZEN_CHANGE_KIND_CLASSIFICATIONS: Readonly<
 	foreign_key_not_enforced: 'refuses',
 	foreign_key_name_mismatch: 'refuses',
 	foreign_key_name_taken: 'refuses',
+	foreign_key_ambiguous: 'refuses',
 	undeclared_temporal_foreign_key: 'refuses',
 	partition_change: 'refuses',
 	undeclared_partition: 'refuses',

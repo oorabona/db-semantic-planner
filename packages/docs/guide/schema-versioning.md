@@ -297,13 +297,17 @@ A name declared with [`ref(…, { name })`](/guide/schema#foreign-key-attributes
 - When another constraint of the table has the name of a foreign key to add, a
   `foreign_key_name_taken` change replaces the addition and renders no SQL. Rename or remove the
   other constraint, then compare again. `dbsp apply` and `migratePg` refuse this change. A partition
-  gives it too when its parent gets, in the same migration, another foreign key of that name.
+  can give it too when its parent gets, in the same migration, another foreign key of that name.
 - Several foreign keys of a table can have the same columns and the same reference. The comparison then
   takes an ordinary one before a temporal one, and among them the one that has the declared name.
+  When none has it, keys that are alike are interchangeable. Keys that differ give a
+  `foreign_key_ambiguous` change, which renders no SQL: its details say what differs and give the
+  statements that rename one of them. `dbsp apply` and `migratePg` refuse this change.
 - A partition has the foreign keys of its parent, each under a name of its own. When the parent's is
   replaced, a comparison made after that migration reports the name that differs on the partition.
 - A foreign key declared without a name matches whatever its name is. So does one of a schema
-  built from an introspection, whose names are not declarations.
+  built from an introspection, whose names are not declarations. Its names only choose, as a declared
+  name does, between several foreign keys on the same columns.
 
 - Another action, column list or match type replaces the constraint in one
   statement, `ALTER TABLE … DROP CONSTRAINT …, ADD CONSTRAINT …`. If rows break

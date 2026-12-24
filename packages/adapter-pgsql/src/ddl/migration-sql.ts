@@ -413,6 +413,7 @@ function isChangeSupported(
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'unique_constraint_mismatch':
 		case 'drop_unique_constraint':
@@ -968,6 +969,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'partition_change':
 		case 'undeclared_partition':
@@ -1709,6 +1711,7 @@ function changeToUpSQL(
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
@@ -2383,6 +2386,7 @@ function changeToDownSQL(
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
 		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':

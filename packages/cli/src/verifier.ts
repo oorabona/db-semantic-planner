@@ -80,6 +80,7 @@ export type DriftType =
 	| 'fk_not_enforced'
 	| 'fk_name_mismatch'
 	| 'fk_name_taken'
+	| 'fk_ambiguous'
 	| 'fk_temporal_undeclared'
 	// Row-Level Security
 	| 'rls_enabled_mismatch'
@@ -193,6 +194,7 @@ const CHANGE_TO_DRIFT: Record<
 	foreign_key_not_enforced: { type: 'fk_not_enforced', severity: 'error' },
 	foreign_key_name_mismatch: { type: 'fk_name_mismatch', severity: 'error' },
 	foreign_key_name_taken: { type: 'fk_name_taken', severity: 'error' },
+	foreign_key_ambiguous: { type: 'fk_ambiguous', severity: 'error' },
 	undeclared_temporal_foreign_key: {
 		type: 'fk_temporal_undeclared',
 		severity: 'warning',
@@ -309,6 +311,7 @@ const RAW_CATALOGUE_TEXT: ReadonlySet<DriftIssue['type']> = new Set([
 	'fk_not_enforced',
 	'fk_name_mismatch',
 	'fk_name_taken',
+	'fk_ambiguous',
 	'fk_temporal_undeclared',
 	'extension_schema_mismatch',
 	'missing_unique_constraint',

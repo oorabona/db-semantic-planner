@@ -125,6 +125,8 @@ export type ChangeKind =
 	| 'foreign_key_name_mismatch'
 	// Diagnostic-only: the name of the key to add is not free
 	| 'foreign_key_name_taken'
+	// Diagnostic-only: several keys that differ could be the declared one
+	| 'foreign_key_ambiguous'
 	// Diagnostic-only: a live temporal key, which a schema cannot declare
 	| 'undeclared_temporal_foreign_key'
 	// Indexes
@@ -1472,14 +1474,25 @@ function withInheritedForeignKey(
 			: [change];
 	if (change.kind !== 'add_foreign_key') return [change];
 	const allInherited = catalog.inheritedForeignKeys ?? [];
-	const inherited = allInherited.filter(isDeclared);
+	const hasDeclaredName = ({ name }: ForeignKeyIR) =>
+		declaredName !== undefined && name === declaredName;
+	const ofDeclaredName = allInherited.filter(
+		(copy) => isDeclared(copy) && hasDeclaredName(copy),
+	);
+	// The copy of the declared name comes first: a removal takes another one away.
+	const inherited = [
+		...ofDeclaredName,
+		...allInherited.filter(
+			(copy) => isDeclared(copy) && !hasDeclaredName(copy),
+		),
+	];
 	const addedName = fk.name ?? pgForeignKeyName(change.table, fk.columns);
 	const namesake = allInherited.find(({ name }) => name === addedName);
 	/** The diagnostic for a key that the partition has under other names than the declared one. */
 	const otherName = (copies: readonly ForeignKeyIR[]) =>
 		declaredName === undefined ||
 		copies.length === 0 ||
-		copies.some(({ name }) => name === declaredName)
+		copies.some(hasDeclaredName)
 			? []
 			: [
 					foreignKeyNameMismatch(
@@ -1491,7 +1504,7 @@ function withInheritedForeignKey(
 					),
 				];
 	let nameIsFreed = false;
-	let parentTakesName = false;
+	let parentHasName = false;
 	let followsDestructiveChange = false;
 	let followsParentKey = false;
 	for (const { kind, meta, destructive } of ancestorChanges) {
@@ -1502,14 +1515,13 @@ function withInheritedForeignKey(
 			followsParentKey ||=
 				fkKey(given, comparedSchema) === fkKey(fk, comparedSchema) &&
 				!isDeclared(given);
-			// The partition gets a new key of its parent under the name it has there.
 			const givenName =
 				kind === 'add_foreign_key'
 					? given.name
 					: foreignKeyDifference(meta?.oldFk as ForeignKeyIR, given).replaces
 						? (meta?.live as LiveForeignKeyState | undefined)?.name
 						: undefined;
-			parentTakesName ||= givenName === addedName && !isDeclared(given);
+			parentHasName ||= givenName === addedName && !isDeclared(given);
 		}
 		if (kind !== 'drop_foreign_key' && kind !== 'alter_foreign_key') continue;
 		const removed = (
@@ -1523,6 +1535,10 @@ function withInheritedForeignKey(
 			kind === 'alter_foreign_key' ? (meta?.fk as ForeignKeyIR) : undefined;
 		if (
 			namesake !== undefined &&
+			// Two copies of one definition can come from two ancestors.
+			allInherited.filter((copy) =>
+				isTakenForSame(copy, removed, comparedSchema),
+			).length === 1 &&
 			isTakenForSame(namesake, removed, comparedSchema) &&
 			(replacement === undefined ||
 				foreignKeyDifference(removed, replacement).replaces)
@@ -1535,6 +1551,7 @@ function withInheritedForeignKey(
 			// The partition still has a foreign key of that name from its parent.
 			followsParentKey ||= namesake !== undefined;
 			if (
+				ofDeclaredName.length === 0 &&
 				isDeclared(replacement) &&
 				(fk.notValid === true || replacement.notValid !== true)
 			)
@@ -1552,7 +1569,8 @@ function withInheritedForeignKey(
 		if (declaredNameIsTaken) return [addition()];
 		if (namesake !== undefined && !nameIsFreed)
 			return [foreignKeyNameTaken(change.table, fk, addedName)];
-		if (parentTakesName)
+		// Added first, the key keeps the name and PostgreSQL gives the parent's another one.
+		if (parentHasName && followsParentKey)
 			return [foreignKeyNameTaken(change.table, fk, addedName, true)];
 		return [
 			{
@@ -1565,13 +1583,13 @@ function withInheritedForeignKey(
 			},
 		];
 	}
-	if (
-		fk.notValid === true ||
-		inherited.some(({ notValid }) => notValid !== true)
-	)
-		return otherName(inherited);
+	const [first] = inherited;
+	const kept = hasDeclaredName(first!)
+		? first!
+		: (inherited.find(({ notValid }) => notValid !== true) ?? first!);
+	if (fk.notValid === true || kept.notValid !== true) return otherName([kept]);
 	return [
-		...otherName(inherited),
+		...otherName([kept]),
 		{
 			kind: 'validate_constraint',
 			table: change.table,
@@ -1580,7 +1598,7 @@ function withInheritedForeignKey(
 			meta: {
 				fk,
 				live: {
-					name: inherited[0]!.name!,
+					name: kept.name!,
 					period: false,
 				} satisfies LiveForeignKeyState,
 			},
@@ -1647,14 +1665,21 @@ function planPartitionTrees(
 	}
 	const changesOf = (table: string) => byTable.get(table) ?? [];
 
-	const needed = changes.flatMap((declared) =>
-		withInheritedForeignKey(
+	// A partition reads what its ancestors still need, not what they first asked for.
+	const neededFor = new Map<SchemaChange, readonly SchemaChange[]>();
+	const neededOf = (declared: SchemaChange): readonly SchemaChange[] => {
+		const known = neededFor.get(declared);
+		if (known !== undefined) return known;
+		const needed = withInheritedForeignKey(
 			declared,
 			dbTables.get(declared.table)?.catalog,
-			changesOf,
+			(ancestor) => changesOf(ancestor).flatMap(neededOf),
 			comparedSchema,
-		),
-	);
+		);
+		neededFor.set(declared, needed);
+		return needed;
+	};
+	const needed = changes.flatMap(neededOf);
 	const planned = needed.flatMap((change) => {
 		const catalog = dbTables.get(change.table)?.catalog;
 		if (
@@ -2251,14 +2276,28 @@ function compareForeignKeys(
 			);
 			const candidates = sameKind.length > 0 ? sameKind : occurrences;
 			// A recorded name is no declaration, but it still tells its key from others.
-			const {
-				fk: dbFK,
-				facts,
-				live,
-			} = (name === undefined
-				? undefined
-				: candidates.find((occurrence) => nameOf(occurrence) === name.name)) ??
-			candidates.at(-1)!;
+			const ofName =
+				name &&
+				candidates.find((occurrence) => nameOf(occurrence) === name.name);
+			if (name !== undefined && ofName === undefined) {
+				const ambiguous = foreignKeyAmbiguous(
+					schema.name,
+					fk,
+					name.name,
+					candidates.map((occurrence) => ({
+						fk: occurrence.fk,
+						name: nameOf(occurrence),
+					})),
+					db.catalog?.constraintNames,
+					comparedSchema,
+				);
+				if (ambiguous !== undefined) {
+					for (const candidate of candidates) matched.add(candidate.fk);
+					changes.push(ambiguous);
+					continue;
+				}
+			}
+			const { fk: dbFK, facts, live } = ofName ?? candidates.at(-1)!;
 			matched.add(dbFK);
 			fkMatches.push({
 				table: schema.name,
@@ -2415,6 +2454,55 @@ function foreignKeyNameMismatch(
 			declaredName: declared,
 			...(taken === false ? { repair: rename } : {}),
 		},
+	};
+}
+
+/**
+ * Several live keys could be the one of that name, none has it, and they differ: comparing
+ * any of them would be a guess. Keys that are alike all give the same answer.
+ */
+function foreignKeyAmbiguous(
+	table: string,
+	fk: ForeignKeyIR,
+	name: string,
+	keys: readonly {
+		readonly fk: ForeignKeyIR;
+		readonly name: string | undefined;
+	}[],
+	constraintNames: readonly string[] | undefined,
+	comparedSchema: string | undefined,
+): SchemaChange | undefined {
+	const [first, ...others] = keys;
+	const differences = others.flatMap((other) => {
+		const { details } = foreignKeyDifference(first!.fk, other.fk);
+		const validity = ({ fk: { notValid } }: typeof other) =>
+			notValid === true ? 'NOT VALID' : 'VALID';
+		const all =
+			validity(first!) === validity(other)
+				? details
+				: [
+						...details.filter((detail) => !detail.includes('VALID →')),
+						`${validity(first!)} → ${validity(other)}`,
+					];
+		return all.length === 0
+			? []
+			: [`${first!.name} → ${other.name}: ${all.join('; ')}`];
+	});
+	if (differences.length === 0 || keys.some((key) => key.name === undefined))
+		return undefined;
+	const renames = keys.map(
+		(key) =>
+			`ALTER TABLE ${quoteAny(comparedSchema ?? 'public')}.${quoteAny(table)} RENAME CONSTRAINT ${quoteAny(key.name!)} TO ${quoteAny(name)}`,
+	);
+	const advice = constraintNames?.includes(name)
+		? `another constraint of the table has that name; rename or remove that one, then compare again`
+		: `rename the right one with ${renames.join(' or ')}, then compare again`;
+	return {
+		kind: 'foreign_key_ambiguous',
+		table,
+		destructive: false,
+		details: `foreign key ${name} on ${table}: several foreign keys have its columns and its reference, none has its name, and they differ (${differences.join(', ')}); ${advice}`,
+		meta: { fk, liveName: name, declaredName: name },
 	};
 }
 

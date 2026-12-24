@@ -65,6 +65,7 @@ export function classifyGeneratedMutation(
 		kind === 'foreign_key_not_enforced' ||
 		kind === 'foreign_key_name_mismatch' ||
 		kind === 'foreign_key_name_taken' ||
+		kind === 'foreign_key_ambiguous' ||
 		kind === 'undeclared_temporal_foreign_key' ||
 		kind === 'partition_change' ||
 		kind === 'undeclared_partition' ||

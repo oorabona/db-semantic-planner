@@ -3159,6 +3159,7 @@ export async function convergePgPhysical(
 				change.kind === 'alter_foreign_key' ||
 				change.kind === 'foreign_key_not_enforced' ||
 				change.kind === 'foreign_key_name_taken' ||
+				change.kind === 'foreign_key_ambiguous' ||
 				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
 				change.kind === 'drop_unique_constraint' ||
