@@ -303,6 +303,7 @@ describe('#1833 listAncestors and listDescendants follow parentId', () => {
 	});
 	afterAll(async () => {
 		await dropSchema(HIERARCHY_SCHEMA);
+		await closeTestDb();
 	});
 
 	const watchedOrm = async () => {
@@ -339,33 +340,33 @@ describe('#1833 listAncestors and listDescendants follow parentId', () => {
 		},
 	);
 
-	const notSelf = (table: string, names: string) =>
-		`parentId does not name a self-referencing foreign key of table '${table}'; write ${names}`;
+	const notParent = (table: string, direction: string, names: string) =>
+		`parentId is not a parent column of table '${table}' for ${direction} traversal; write ${names}`;
 	const required = (names: string) => `parentId is required; write ${names}`;
 	it.each([
 		[
 			'listAncestors',
 			'employees',
 			{ parentId: 'managerId' },
-			notSelf('employees', "one of 'manager_id', 'mentor_id'"),
+			notParent('employees', 'ancestor', "one of 'manager_id', 'mentor_id'"),
 		],
 		[
 			'listDescendants',
 			'employees',
 			{ parentId: 'managerId' },
-			notSelf('employees', "one of 'manager_id', 'mentor_id'"),
+			notParent('employees', 'descendant', "one of 'manager_id', 'mentor_id'"),
 		],
 		[
 			'listAncestors',
 			'employees',
 			{ parentId: 'manager' },
-			notSelf('employees', "one of 'manager_id', 'mentor_id'"),
+			notParent('employees', 'ancestor', "one of 'manager_id', 'mentor_id'"),
 		],
 		[
 			'listDescendants',
 			'employees',
 			{ parentId: 'team_id' },
-			notSelf('employees', "one of 'manager_id', 'mentor_id'"),
+			notParent('employees', 'descendant', "one of 'manager_id', 'mentor_id'"),
 		],
 		[
 			'listAncestors',
@@ -383,13 +384,13 @@ describe('#1833 listAncestors and listDescendants follow parentId', () => {
 			'listAncestors',
 			'categories',
 			{ parentId: 'parentId' },
-			notSelf('categories', "'parent_id'"),
+			notParent('categories', 'ancestor', "'parent_id'"),
 		],
 		[
 			'listDescendants',
 			'categories',
 			{ parentId: 'parentId' },
-			notSelf('categories', "'parent_id'"),
+			notParent('categories', 'descendant', "'parent_id'"),
 		],
 		['listAncestors', 'categories', {}, required("'parent_id'")],
 		['listDescendants', 'categories', {}, required("'parent_id'")],
@@ -419,6 +420,17 @@ describe('#1833 listAncestors and listDescendants follow parentId', () => {
 		).toEqual([
 			{ ...childA, depth: 1 },
 			{ ...rootA, depth: 2 },
+		]);
+	});
+	it('follows the only self-reference downwards when parentId names it', async () => {
+		const { orm } = await watchedOrm();
+		expect(
+			await orm.listDescendants('categories', rootA.id, {
+				parentId: 'parent_id',
+			}),
+		).toEqual([
+			{ ...childA, depth: 1 },
+			{ ...leafA, depth: 2 },
 		]);
 	});
 });

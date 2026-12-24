@@ -211,7 +211,7 @@ describe('findSelfRefRelation', () => {
 			findSelfRefRelation(model, 'categories', 'ancestors', 'parentId'),
 		).toEqual({
 			refusal:
-				"parentId does not name a self-referencing foreign key of table 'categories'; write one of 'parent_id', 'supervisor_id'",
+				"parentId is not a parent column of table 'categories' for ancestor traversal; write one of 'parent_id', 'supervisor_id'",
 		});
 		expect(
 			findSelfRefRelation(model, 'categories', 'ancestors', undefined),
@@ -272,11 +272,11 @@ describe('findSelfRefRelation', () => {
 			),
 		).toEqual({
 			refusal:
-				"parentId does not name a self-referencing foreign key of table 'nodes'; write 'parent_id'",
+				"parentId is not a parent column of table 'nodes' for ancestor traversal; write 'parent_id'",
 		});
 	});
 
-	it('refuses a column whose relations reference different keys', () => {
+	it('takes the first relation declared when two share the column', () => {
 		const model = makeMockModel([
 			makeRelation({
 				name: 'byId',
@@ -297,13 +297,10 @@ describe('findSelfRefRelation', () => {
 		]);
 		expect(
 			findSelfRefRelation(model, 'employees', 'ancestors', 'manager_id'),
-		).toEqual({
-			refusal:
-				"parentId 'manager_id' references more than one key of table 'employees' ('id', 'code'); include the relation by name instead",
-		});
+		).toEqual({ relation: { name: 'byId', type: 'belongsTo' } });
 	});
 
-	it('names a self-reference that has no relation in the direction asked', () => {
+	it('offers only columns with a relation in the direction asked', () => {
 		const model = makeMockModel([
 			makeRelation({
 				name: 'buddy',
@@ -331,7 +328,7 @@ describe('findSelfRefRelation', () => {
 			findSelfRefRelation(model, 'employees', 'descendants', 'buddy_id'),
 		).toEqual({
 			refusal:
-				"the self-reference 'buddy_id' of table 'employees' has no relation for descendant traversal; write 'manager_id'",
+				"parentId is not a parent column of table 'employees' for descendant traversal; write 'manager_id'",
 		});
 	});
 
