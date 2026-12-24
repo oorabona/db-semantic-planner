@@ -481,7 +481,7 @@ describe('resolveFilterValue', () => {
 		...overrides,
 	});
 
-	it('delegates to expressionToValue when no aliasContext', () => {
+	it('delegates to expressionToValue outside of a quantifier', () => {
 		const ctx = makeCtx();
 		const expr: NqlStringLiteral = { type: 'string', value: 'hello' };
 		expect(resolveFilterValue(expr, ctx)).toBe('hello');
@@ -788,7 +788,7 @@ describe('validateWhereField', () => {
 		expect(validateColumn).toHaveBeenCalledWith('users', 'name');
 	});
 
-	it('validates inner scope column with aliasContext', () => {
+	it('validates alias.column on the related table', () => {
 		const validateColumn = vi.fn();
 		const ctx: CompilerContext = {
 			currentFromTable: 'users',
@@ -811,7 +811,7 @@ describe('validateWhereField', () => {
 		expect(validateColumn).toHaveBeenCalledWith('orders', 'status');
 	});
 
-	it('validates outer scope column with aliasContext (non-alias path)', () => {
+	it('validates a name without the alias on the starting table', () => {
 		const validateColumn = vi.fn();
 		const ctx: CompilerContext = {
 			currentFromTable: 'users',
@@ -838,7 +838,7 @@ describe('validateWhereField', () => {
 		expect(validateColumn).toHaveBeenCalledWith('users', 'email');
 	});
 
-	it('validates against relation target when no aliasContext and currentRelationTarget set', () => {
+	it('validates against relation target in a quantifier without an alias', () => {
 		const validateColumn = vi.fn();
 		const ctx: CompilerContext = {
 			currentFromTable: 'users',
@@ -856,7 +856,7 @@ describe('validateWhereField', () => {
 		expect(validateColumn).toHaveBeenCalledWith('orders', 'status');
 	});
 
-	it('skips validation for dotted field with aliasContext', () => {
+	it('skips validation for a dotted field in a quantifier with an alias', () => {
 		const validateColumn = vi.fn();
 		const ctx: CompilerContext = {
 			currentFromTable: 'users',

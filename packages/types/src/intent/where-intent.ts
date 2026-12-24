@@ -43,15 +43,15 @@ export interface WhereFieldRow {
  * instead of a parameterized value.
  *
  * @example
- * // some(rel as r, r.col > bareCol) → value: { kind: 'fieldRef', column: 'bareCol', scope: 'outer' }
+ * // some(rel as r, r.col > bareCol) → value: { kind: 'fieldRef', column: 'bareCol', scope: 'outer', row: 1 }
  * // some(rel as r, r.col > r.otherCol) → value: { kind: 'fieldRef', column: 'otherCol', scope: 'inner' }
- * // some(a as x, some(b as y, y.f > x.g)) → value: { kind: 'fieldRef', column: 'g', scope: 'outer', alias: 'x' }
+ * // some(a as x, some(b as y, y.f > x.g)) → value: { kind: 'fieldRef', column: 'g', scope: 'outer', row: 1 }
  */
 export interface FieldRef extends WhereFieldRow {
 	readonly kind: 'fieldRef';
 	readonly column: string;
 	readonly scope: 'inner' | 'outer';
-	/** Named alias for outer scope (when referencing a specific outer alias in nested filters) */
+	/** The name of an enclosing row, for a reference that carries no `row`. */
 	readonly alias?: string;
 }
 
