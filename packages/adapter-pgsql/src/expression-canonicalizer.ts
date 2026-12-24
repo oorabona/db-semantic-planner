@@ -78,7 +78,7 @@ export interface IndexPredicateCanonicalizationWarning {
 	readonly message: string;
 	readonly cause: unknown;
 	readonly outcome: 'unavailable' | 'rejected' | 'refused';
-	/** Predicate fallback always compares both complete models raw. */
+	/** This predicate has no canonical text. Other expressions may still have one. */
 	readonly comparison: 'raw';
 	readonly side?: 'desired' | 'database';
 }
@@ -2823,14 +2823,14 @@ function reportIndexPredicateCanonicalizationFailure(
 ): void {
 	const refused = options?.requireCanonicalization === true;
 	const predicate = namedOnTable(
-		'the predicate of index',
+		`the ${outcome.side === 'desired' ? 'declared' : 'live'} predicate of index`,
 		outcome.index,
 		outcome.table,
 	);
 	const message =
 		(refusedFirst === undefined
 			? `Could not canonicalize ${predicate} with PostgreSQL; `
-			: `Did not canonicalize ${predicate} because PostgreSQL refused ${namedOnTable('the predicate of index', refusedFirst.index, refusedFirst.table)}; `) +
+			: `Did not canonicalize ${predicate} because PostgreSQL refused ${namedOnTable('the declared predicate of index', refusedFirst.index, refusedFirst.table)}; `) +
 		(outcome.status === 'rejected'
 			? 'the live migration is refused. '
 			: refused

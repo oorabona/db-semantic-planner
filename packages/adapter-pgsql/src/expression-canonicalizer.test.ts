@@ -2571,7 +2571,7 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 				kind: 'index_predicate',
 				outcome: 'rejected',
 				message: expect.stringContaining(
-					'Could not canonicalize the predicate of index "idx_jobs_payload_digest" on table "jobs" with PostgreSQL; the live migration is refused. Reason: ',
+					'Could not canonicalize the declared predicate of index "idx_jobs_payload_digest" on table "jobs" with PostgreSQL; the live migration is refused. Reason: ',
 				),
 			}),
 		);
@@ -2602,10 +2602,10 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 		]);
 		const database = makeModel([
 			makeTable({
-				name: 'jobs',
+				name: 'events',
 				indexes: [
 					{
-						name: 'idx_jobs_live',
+						name: 'idx_events_live',
 						columns: ['id'],
 						where: 'state = 1',
 					},
@@ -2629,7 +2629,7 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 			}),
 			expect.objectContaining({
 				side: 'database',
-				index: 'idx_jobs_live',
+				index: 'idx_events_live',
 				status: 'rejected',
 				comparison: 'raw',
 			}),
@@ -2640,15 +2640,15 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 					side: 'desired',
 					name: 'idx_jobs_desired',
 					message:
-						'Could not canonicalize the predicate of index "idx_jobs_desired" on table "jobs" with PostgreSQL; the live migration is refused. Reason: function does not exist',
+						'Could not canonicalize the declared predicate of index "idx_jobs_desired" on table "jobs" with PostgreSQL; the live migration is refused. Reason: function does not exist',
 				}),
 			],
 			[
 				expect.objectContaining({
 					side: 'database',
-					name: 'idx_jobs_live',
+					name: 'idx_events_live',
 					message:
-						'Did not canonicalize the predicate of index "idx_jobs_live" on table "jobs" because PostgreSQL refused the predicate of index "idx_jobs_desired" on table "jobs"; the live migration is refused. Reason: function does not exist',
+						'Did not canonicalize the live predicate of index "idx_events_live" on table "events" because PostgreSQL refused the declared predicate of index "idx_jobs_desired" on table "jobs"; the live migration is refused. Reason: function does not exist',
 				}),
 			],
 		]);
@@ -2843,8 +2843,8 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 			}),
 		]);
 		expect(onWarning.mock.calls.map(([warning]) => warning.message)).toEqual([
-			'Could not canonicalize the predicate of index "idx_users_active_email" on table "users" with PostgreSQL; falling back to raw comparison for this predicate. Reason: Partial-index predicates on expression-keyed indexes are not canonicalized.',
-			'Could not canonicalize the predicate of index "idx ""live""\\nemail" on table "users" with PostgreSQL; falling back to raw comparison for this predicate. Reason: Partial-index predicates on expression-keyed indexes are not canonicalized.',
+			'Could not canonicalize the declared predicate of index "idx_users_active_email" on table "users" with PostgreSQL; falling back to raw comparison for this predicate. Reason: Partial-index predicates on expression-keyed indexes are not canonicalized.',
+			'Could not canonicalize the live predicate of index "idx ""live""\\nemail" on table "users" with PostgreSQL; falling back to raw comparison for this predicate. Reason: Partial-index predicates on expression-keyed indexes are not canonicalized.',
 		]);
 		expect(client.statements).not.toContainEqual(
 			expect.stringMatching(/^CREATE INDEX/u),
