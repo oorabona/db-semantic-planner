@@ -2848,6 +2848,48 @@ export default { ...schema({}), model: new ModelIRImpl(
 		},
 	);
 
+	it.each([
+		['the same schema', SCHEMA],
+		['another schema', `${SCHEMA}_archive`],
+	])(
+		'keeps the primary key that a partition has through an undeclared one in %s (#1847)',
+		async (_label, middle) => {
+			const pool = await getTestPool();
+			const columns = [column('year', 'integer')];
+			const tree = (leaf: Partial<TableIR>) =>
+				model([
+					table('orders', columns, {
+						primaryKey: 'year',
+						partition: { strategy: 'RANGE', columns: ['year'] },
+					}),
+					table('orders_2024_q1', columns, leaf),
+				]);
+			await pool.query(`CREATE SCHEMA IF NOT EXISTS "${middle}"`);
+			try {
+				await pool.query(
+					`CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL, PRIMARY KEY (year)) PARTITION BY RANGE (year);
+					 CREATE TABLE "${middle}"."orders_2024" PARTITION OF "${SCHEMA}"."orders" FOR VALUES FROM (2024) TO (2025) PARTITION BY RANGE (year);
+					 CREATE TABLE "${SCHEMA}"."orders_2024_q1" PARTITION OF "${middle}"."orders_2024" FOR VALUES FROM (2024) TO (2025)`,
+				);
+				await migratePgInternal(pool, tree({ primaryKey: 'year' }), {
+					schema: SCHEMA,
+					initialize: 'adopt-existing',
+				});
+				await expect(
+					migratePgInternal(pool, tree({}), { schema: SCHEMA, mode: 'check' }),
+				).resolves.toEqual({ kind: 'no-drift' });
+				expect(
+					(await changes(tree({}))).changes.filter(
+						({ kind }) => kind === 'drop_primary_key',
+					),
+				).toEqual([]);
+			} finally {
+				if (middle !== SCHEMA)
+					await pool.query(`DROP SCHEMA "${middle}" CASCADE`);
+			}
+		},
+	);
+
 	it('reports the primary key of a partition whose owner is not declared (#1847)', async () => {
 		const pool = await getTestPool();
 		await pool.query(
@@ -2869,9 +2911,14 @@ export default { ...schema({}), model: new ModelIRImpl(
 		).toMatchObject([{ table: 'orders_2024_q1' }]);
 	});
 
-	it.each(['check', 'apply'] as const)(
-		'refuses to adopt a partition declared without its primary key, in %s mode (#1847)',
-		async (mode) => {
+	it.each([
+		['check', undefined],
+		['check', []],
+		['apply', undefined],
+		['apply', []],
+	] as const)(
+		'refuses to adopt a partition declared without its primary key, in %s mode with %j (#1847)',
+		async (mode, primaryKey) => {
 			const pool = await getTestPool();
 			const columns = [column('year', 'integer')];
 			await migratePgInternal(pool, model([table('customers', columns)]), {
@@ -2889,7 +2936,10 @@ export default { ...schema({}), model: new ModelIRImpl(
 					primaryKey: 'year',
 					partition: { strategy: 'RANGE', columns: ['year'] },
 				}),
-				table('orders_2024', columns, { adopt: true }),
+				table('orders_2024', columns, {
+					adopt: true,
+					...(primaryKey === undefined ? {} : { primaryKey }),
+				}),
 			]);
 			await expect(
 				mode === 'check'

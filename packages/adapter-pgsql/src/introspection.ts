@@ -487,7 +487,8 @@ interface RawPartition {
 	partitioned?: boolean;
 	ancestor_schemas?: string[];
 	ancestor_names?: string[];
-	inherited_primary_key?: boolean;
+	key_owner_schema?: string | null;
+	key_owner_name?: string | null;
 	extension?: string | null;
 }
 
@@ -971,8 +972,8 @@ async function queryAllCatalogs(
 			   c.relkind = 'p' AS partitioned,
 			   ancestor.schemas AS ancestor_schemas,
 			   ancestor.names AS ancestor_names,
-			   EXISTS (SELECT 1 FROM pg_constraint k
-			            WHERE k.conrelid = c.oid AND k.contype = 'p' AND k.conparentid <> 0) AS inherited_primary_key,
+			   key_owner.schema AS key_owner_schema,
+			   key_owner.name AS key_owner_name,
 			   (SELECT e.extname::pg_catalog.text
 			      FROM pg_depend d
 			      JOIN pg_extension e ON e.oid = d.refobjid
@@ -989,6 +990,22 @@ async function queryAllCatalogs(
 			     JOIN pg_namespace an ON an.oid = ac.relnamespace
 			    WHERE t.relid <> c.oid
 			 ) ancestor
+			 LEFT JOIN LATERAL (
+			   WITH RECURSIVE parent AS (
+			     SELECT k.conparentid AS oid
+			       FROM pg_constraint k
+			      WHERE k.conrelid = c.oid AND k.contype = 'p' AND k.conparentid <> 0
+			     UNION ALL
+			     SELECT k.conparentid
+			       FROM parent JOIN pg_constraint k ON k.oid = parent.oid
+			      WHERE k.conparentid <> 0
+			   )
+			   SELECT kn.nspname::pg_catalog.text AS schema, kc.relname::pg_catalog.text AS name
+			     FROM parent
+			     JOIN pg_constraint k ON k.oid = parent.oid AND k.conparentid = 0
+			     JOIN pg_class kc ON kc.oid = k.conrelid
+			     JOIN pg_namespace kn ON kn.oid = kc.relnamespace
+			 ) key_owner ON true
 			 WHERE n.nspname = $1
 			   AND c.relkind IN ('r', 'p', 'v', 'f')`,
 				[schema],
@@ -1284,8 +1301,13 @@ function buildTableCatalogMap(
 			})),
 			...(row.extension ? { extension: row.extension } : {}),
 			...(inherited ? { inheritedForeignKeys: inherited } : {}),
-			...(row.inherited_primary_key === true
-				? { inheritedPrimaryKey: true as const }
+			...(row.key_owner_schema && row.key_owner_name
+				? {
+						primaryKeyOwner: {
+							schema: row.key_owner_schema,
+							name: row.key_owner_name,
+						},
+					}
 				: {}),
 		});
 	}

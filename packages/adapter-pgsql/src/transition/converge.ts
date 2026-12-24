@@ -2948,6 +2948,7 @@ export async function convergePgPhysical(
 				if (index.name)
 					withdrawnIndexes.add(pgsqlSurfaceKey(table.name, index.name));
 		}
+		const plannedCatalogRead: PgAdoptionCatalogRead = {};
 		const compared = await compareConvergeMaskedSchema({
 			executor: client,
 			physical,
@@ -2955,6 +2956,7 @@ export async function convergePgPhysical(
 			declaredSequenceNames,
 			tolerateAdoptedLookups: toleratedLookups,
 			withdrawnIndexNames: withdrawnIndexes,
+			catalogRead: plannedCatalogRead,
 			...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
 		});
 		const diff = compared;
@@ -2995,9 +2997,10 @@ export async function convergePgPhysical(
 			// The adoption compares the table alone, so a partition declared without its
 			// primary key cannot rely there on the declaration of its parent.
 			const alone =
-				table.primaryKey === undefined
+				table.primaryKey === undefined || table.primaryKey.length === 0
 					? await compareConvergeMaskedSchema({
 							executor: client,
+							catalogRead: plannedCatalogRead,
 							physical,
 							model: modelForDeclaredAdoption(table),
 							externalIndexes,
