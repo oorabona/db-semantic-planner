@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Adapter } from '../adapter.js';
-import { eq, inArray, like } from './filters.js';
+import { eq, inArray } from './filters.js';
 import { createOrm } from './orm.js';
 import type {
 	ColumnDef,
@@ -491,7 +491,6 @@ export function readTypeCalls(adapter: Adapter) {
 	shifts.values({ at: '2026-01-02T03:04:05Z' });
 	orm.update('shifts').set({ day: 1 });
 	orm.upsert('shifts').values({ open: 'true' });
-	like(columns.endsAt, '12:%');
 	eq(db.tables.shifts.day, '2026-01-02');
 	eq(db.tables.shifts.open, 'true');
 	eq(columns.updated, '2026-01-02');
