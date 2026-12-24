@@ -1047,6 +1047,77 @@ void dbSchema.tables.parents.child;
 		expect(catalog).toEqual(expectedForeignKeys);
 	});
 
+	it('keeps the table that a foreign key references in another schema (#1522)', async () => {
+		const external = await emptySchema();
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${external}"."Accounts" ("AccountID" integer PRIMARY KEY);
+			CREATE TABLE "${external}".accounts (account_id integer PRIMARY KEY);
+			CREATE TABLE "${external}".user_accounts (tenant_id integer, account_id integer, PRIMARY KEY (tenant_id, account_id));
+			CREATE TABLE "${source}".accounts (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".external_child (
+				id integer PRIMARY KEY, tenant_id integer, account_id integer,
+				CONSTRAINT quoted_fk FOREIGN KEY (account_id) REFERENCES "${external}"."Accounts" ("AccountID"),
+				CONSTRAINT composite_fk FOREIGN KEY (tenant_id, account_id) REFERENCES "${external}".user_accounts (tenant_id, account_id),
+				CONSTRAINT local_fk FOREIGN KEY (account_id) REFERENCES "${source}".accounts (id)
+			);
+		`);
+		const targets = async (schema: string) =>
+			(
+				await pool.query(
+					`SELECT conname, confrelid::regclass::text AS referenced, pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE contype = 'f' AND conrelid = $1::regclass ORDER BY conname`,
+					[`"${schema}".external_child`],
+				)
+			).rows;
+		const { model } = await exportCatalog(source, 'snake_case');
+		expect(
+			model
+				.getTable('externalChild')
+				?.foreignKeys.map(({ references }) => references),
+		).toEqual(
+			expect.arrayContaining([
+				{ schema: external, table: 'Accounts', columns: ['AccountID'] },
+				{
+					schema: external,
+					table: 'user_accounts',
+					columns: ['tenant_id', 'account_id'],
+				},
+				{ table: 'accounts', columns: ['id'] },
+			]),
+		);
+		for (const statement of generateDDL(
+			createPgPhysicalModel({
+				mode: 'logical',
+				model,
+				schema: target,
+				dbCasing: 'snake_case',
+				fkAutoIndex: false,
+			}),
+		))
+			await pool.query(statement);
+		const expected = (schema: string) => [
+			{
+				conname: 'composite_fk',
+				referenced: `${external}.user_accounts`,
+				definition: `FOREIGN KEY (tenant_id, account_id) REFERENCES ${external}.user_accounts(tenant_id, account_id)`,
+			},
+			{
+				conname: 'local_fk',
+				referenced: `${schema}.accounts`,
+				definition: `FOREIGN KEY (account_id) REFERENCES ${schema}.accounts(id)`,
+			},
+			{
+				conname: 'quoted_fk',
+				referenced: `${external}."Accounts"`,
+				definition: `FOREIGN KEY (account_id) REFERENCES ${external}."Accounts"("AccountID")`,
+			},
+		];
+		expect(await targets(source)).toEqual(expected(source));
+		expect(await targets(target)).toEqual(expected(target));
+	});
+
 	it('keeps a hierarchy column ref alongside qualified and composite FKs', async () => {
 		const source = await emptySchema();
 		const external = await emptySchema();

@@ -914,6 +914,11 @@ function generateTableConstraintCode(
 			const fkLines = fks.map((fk) => {
 				const fkName = readForeignKeyName(fk)?.name ?? fk.name;
 				const aliases = relationNames.get(fk);
+				// A target in another schema keeps its database names.
+				const targetName = (name: string) =>
+					fk.references.schema === undefined
+						? generatedName(name, options)
+						: name;
 				const refOptions = [
 					...(fkName === undefined
 						? []
@@ -929,7 +934,7 @@ function generateTableConstraintCode(
 						? [`schema: ${singleQuoteEscape(fk.references.schema)}`]
 						: []),
 					`columns: ${stringArrayLiteral(fk.columns.map((col) => generatedName(col, options)))}`,
-					`references: ${stringArrayLiteral(fk.references.columns.map((col) => generatedName(col, options)))}`,
+					`references: ${stringArrayLiteral(fk.references.columns.map(targetName))}`,
 				];
 				if (fk.onDelete && fk.onDelete !== 'NO ACTION') {
 					refOptions.push(`onDelete: ${singleQuoteEscape(fk.onDelete)}`);
@@ -937,7 +942,7 @@ function generateTableConstraintCode(
 				if (fk.onUpdate && fk.onUpdate !== 'NO ACTION') {
 					refOptions.push(`onUpdate: ${singleQuoteEscape(fk.onUpdate)}`);
 				}
-				return `\t\t\tref(${singleQuoteEscape(generatedName(fk.references.table, options))}, { ${refOptions.join(', ')} })`;
+				return `\t\t\tref(${singleQuoteEscape(targetName(fk.references.table))}, { ${refOptions.join(', ')} })`;
 			});
 			tableOptions.push(`\t\tforeignKeys: [\n${fkLines.join(',\n')}\n\t\t]`);
 		}
