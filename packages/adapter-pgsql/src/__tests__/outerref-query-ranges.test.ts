@@ -1367,7 +1367,7 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			['CASE condition', 'aggregate FILTER', 'WHERE field'],
 			{
 				refused:
-					"exists('category'): no relation 'category' is declared on table 'eligible'.",
+					"condition 'e.category.title': 'category' is not a relation of table 'eligible'. Table 'eligible' has no relation.",
 			},
 		),
 		...known('a table nobody reads', TEXT, { reads: 'tags.score_value' }),

@@ -73,28 +73,6 @@ describe('createOrm options', () => {
 			createOrm({ schema: invalidSchema as never, adapter }),
 		).toThrow(/must provide either schema/);
 	});
-
-	it('should use strictMode = false by default', () => {
-		// Arrange
-		const adapter = createMockAdapter();
-
-		// Act
-		const orm = createOrm({ schema: testSchema, adapter });
-
-		// Assert - no error thrown, ORM created successfully
-		expect(orm).toBeDefined();
-	});
-
-	it('should accept strictMode = true', () => {
-		// Arrange
-		const adapter = createMockAdapter();
-
-		// Act
-		const orm = createOrm({ schema: testSchema, adapter, strictMode: true });
-
-		// Assert
-		expect(orm).toBeDefined();
-	});
 });
 
 // ============================================================================

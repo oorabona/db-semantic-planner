@@ -1103,7 +1103,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 
 		it('AC3b an aggregate alias inside a FILTER in HAVING gets the root WHERE refusal', () => {
 			const whereRefusal =
-				"exists('stats'): no relation 'stats' is declared on table 'users'. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.";
+				"condition 'stats.total': 'stats' is not a relation of table 'users'.";
 			expect(() =>
 				plain.select('users').where(eq('stats.total', 1)).dump(),
 			).toThrow(whereRefusal);
@@ -1203,7 +1203,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 
 		it('AC6 an unknown dotted HAVING field gets the root WHERE refusal', () => {
 			const refusal =
-				"exists('nope'): no relation 'nope' is declared on table 'users'. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.";
+				"condition 'nope.x': 'nope' is not a relation of table 'users'.";
 			expect(() => plain.select('users').where(eq('nope.x', 1)).dump()).toThrow(
 				refusal,
 			);

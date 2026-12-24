@@ -1,5 +1,6 @@
 import { isProxy } from 'node:util/types';
 import type { ModelIR, QueryIntent } from '@dbsp/types';
+import { findDeclaredRelation } from '@dbsp/types/internal';
 
 const construct = Symbol('construct');
 const comparisonOperators = new Set(['eq', 'neq', 'gt', 'gte', 'lt', 'lte']);
@@ -19,7 +20,6 @@ export interface ReadShape {
 export function readShape(
 	intent: QueryIntent,
 	model: ModelIR,
-	strict: boolean,
 	scope: string,
 	keyLimit: number,
 ): ReadShape | 'construct' | 'value' | 'size' {
@@ -245,7 +245,6 @@ export function readShape(
 			['type', 'from'],
 		);
 		if (query.type !== 'select') throw construct;
-		flag(strict, 'S', 's');
 		string(scope);
 		const from = string(query.from);
 		const table = model.getTable(from);
@@ -269,7 +268,10 @@ export function readShape(
 				const join = record(value);
 				fields(join, ['relation', 'type', 'alias'], ['relation', 'type']);
 				const relation = string(join.relation);
-				if (relation.includes('.') || !model.getRelation(`${from}.${relation}`))
+				if (
+					relation.includes('.') ||
+					!findDeclaredRelation(model, from, relation)
+				)
 					throw construct;
 				const type = string(join.type);
 				if (!joinTypes.has(type)) throw construct;

@@ -2058,6 +2058,60 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		);
 	});
 
+	it('gives a bare batch type the public type of its column', () => {
+		const typed = schema({
+			typed: {
+				id: 'integer',
+				v: { type: 'string', dbType: 'public.vector(3)' },
+				flag: { type: 'string', dbType: 'public.bit' },
+				shape: { type: 'string', dbType: 'public.box' },
+				doc: { type: 'string', dbType: 'public.jsonb' },
+				raw: { type: 'string', dbType: 'public.bytea' },
+				other: { type: 'string', dbType: 'tenant.status' },
+			},
+		});
+		const db = createOrm({
+			schema: typed,
+			adapter: createPgCompileOnlyAdapter({ model: typed.model }),
+		});
+		const dump = (column: string, type: string, cell: unknown = 'x') =>
+			db
+				.insert('typed')
+				.from(db.batchValues([[1], [cell]], ['id', column], ['integer', type]))
+				.dump();
+		const cast = (column: string, type: string) =>
+			`INSERT INTO typed (id, ${column}) SELECT batch.id, batch.${column} FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS ${type}[])) AS ${column}) AS batch`;
+		for (const [column, type, written] of [
+			['v', 'vector', 'public.vector'],
+			['v', 'VECTOR', 'public.vector'],
+			['v', 'vector(3)', 'public.vector(3)'],
+			['flag', 'bit', 'public.bit'],
+			['shape', 'box', 'public.box'],
+			['doc', 'jsonb', 'public.jsonb'],
+		] as const)
+			expect(dump(column, type).sql, type).toBe(cast(column, written));
+		for (const [column, type, target] of [
+			['v', 'vector(4)', 'public.vector(3)'],
+			['flag', 'pg_catalog.bit', 'public.bit'],
+			['shape', 'pg_catalog.box', 'public.box'],
+			['other', 'status', 'tenant.status'],
+		] as const)
+			expect(() => dump(column, type), type).toThrow(
+				`Invalid insert: the batch column '${column}' has type ${type}, but typed.${column} is ${target}`,
+			);
+		// The cells are checked for the custom type, not its built-in homonym.
+		expect(() => dump('doc', 'jsonb', ['a'])).toThrow(
+			"the batch column 'doc' holds an array cell; unnest would flatten it, give one value per row",
+		);
+		expect(() => dump('raw', 'bytea', Buffer.from('a'))).toThrow(
+			"the batch column 'raw' holds a binary cell outside a bytea column",
+		);
+		for (const quoted of ['"status"', '"public".status'])
+			expect(() => db.batchValues([['x']], ['doc'], [quoted])).toThrow(
+				`batchValues: invalid type name '${quoted}'`,
+			);
+	});
+
 	it('sends nothing for a refused declared length, one statement for an unbounded one (#1280)', async () => {
 		const { orm: recorded, sent } = recordingOrm();
 		const write = (type: string) =>

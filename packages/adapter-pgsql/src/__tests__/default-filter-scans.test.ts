@@ -903,7 +903,7 @@ describe('selectExpression bodies and nested issued policies', () => {
 		comments: {
 			id: { type: 'integer', primaryKey: true },
 			deleted_at: { type: 'timestamp', nullable: true },
-			post_id: ref('posts', { as: 'post' }),
+			post_id: ref('posts', { as: 'post', inverse: 'comments' }),
 		},
 	} as const;
 	const filters = {

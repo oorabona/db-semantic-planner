@@ -1,6 +1,7 @@
 import { EXPRESSION_BRAND } from '@dbsp/types';
 import {
 	brandIssuedValue,
+	escapeDiagnosticText,
 	issuedValueMark,
 	issueValue,
 	SQL_RAW_MARKER,
@@ -563,15 +564,16 @@ export function not(condition: LogicalCondition): WhereNotIntent {
 /**
  * EXISTS subquery: filter by existence of related records.
  * Root SELECT WHERE resolves declared relation paths and keys at plan(); missing
- * relations/keys, many-to-many traversal and recursive predicates refuse there.
- * Unqualified nested fields bind to the target range.
+ * relations/keys, many-to-many traversal and the `recursive` option refuse there.
+ * Unqualified nested fields bind to the target range. An `ancestors` or
+ * `descendants` role reads every level of the hierarchy, whatever its `maxDepth`.
  *
  * @param relation - Relation name defined in schema
- * @param options - Optional nested filter on related records, with optional recursive options
+ * @param options - Optional nested filter on related records
  *
  * @example exists('posts') → EXISTS (SELECT 1 FROM posts WHERE ...)
  * @example exists('posts', { where: eq('published', true) })
- * @example // Recursive predicates currently refuse at plan(): exists('ancestors', { recursive: { direction: 'up', through: 'parent', maxDepth: 10 }, where: eq('name', 'Electronics') })
+ * @example exists('ancestors', { where: eq('name', 'Electronics') }) // at any level above
  */
 export function exists(
 	relation: string,
@@ -600,10 +602,10 @@ export function exists(
  * declared-relation requirements and refusals as exists().
  *
  * @param relation - Relation name defined in schema
- * @param options - Optional nested filter on related records, with optional recursive options
+ * @param options - Optional nested filter on related records
  *
  * @example notExists('comments') → NOT EXISTS (SELECT 1 FROM comments WHERE ...)
- * @example // Recursive predicates currently refuse at plan(): notExists('ancestors', { recursive: { direction: 'up', through: 'parent' }, where: eq('name', 'Obsolete') })
+ * @example notExists('ancestors', { where: eq('name', 'Obsolete') }) // at no level above
  */
 export function notExists(
 	relation: string,
@@ -744,10 +746,13 @@ type QuantifierRelation<Relation extends ToManyRelationRef> = 0 extends 1 &
 /**
  * Get the relation a quantifier traverses: the RelationRef's relation path from
  * the table it was taken from (`users.writings.replies` → `writings.replies`).
- * A RelationRef without a path falls back to its target table.
+ * A RelationRef without a path names rows, not a relation, and is refused.
  * @internal
  */
-function getRelationName(rel: AnyRelationRef): string {
+function getRelationName(
+	rel: AnyRelationRef,
+	mode: 'every' | 'some' | 'none',
+): string {
 	const meta = rel[RELATION_META];
 	if (!meta) {
 		throw new Error('Invalid RelationRef: missing RELATION_META');
@@ -755,7 +760,12 @@ function getRelationName(rel: AnyRelationRef): string {
 	const path = (rel as { readonly [RELATION_PATH]?: readonly string[] })[
 		RELATION_PATH
 	];
-	return path !== undefined && path.length > 0 ? path.join('.') : meta.target;
+	if (path === undefined || path.length === 0)
+		throw new InvalidOperationError(
+			mode,
+			`${mode}() expects a declared to-many relation. This reference names the current rows of table '${escapeDiagnosticText(meta.target)}', as a quantifier's callback receives them, not a relation.`,
+		);
+	return path.join('.');
 }
 
 /**
@@ -787,7 +797,7 @@ function quantify<Relation extends ToManyRelationRef>(
 	relation: Relation,
 	filter: (rel: QuantifierRelation<NoInfer<Relation>>) => WhereIntent,
 ): WhereRelationFilterIntent {
-	const relationName = getRelationName(relation);
+	const relationName = getRelationName(relation, mode);
 	const scope = {};
 	const where = filter(rerootRelation(relation, scope));
 	const origin = relation as {

@@ -23,8 +23,11 @@ export function applyHintToIncludeRecursive(
 	}
 
 	// Check if we have a hint for this target
-	const hint = relationHints[inc.relation];
-	const result: IncludeIntent = hint ? { ...inc, via: hint } : inc;
+	const hint = Object.hasOwn(relationHints, inc.relation)
+		? relationHints[inc.relation]
+		: undefined;
+	const result: IncludeIntent =
+		hint === undefined ? inc : { ...inc, via: hint };
 
 	// Process nested includes
 	if (result.include && result.include.length > 0) {

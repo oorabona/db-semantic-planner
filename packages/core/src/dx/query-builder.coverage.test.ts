@@ -1042,20 +1042,6 @@ describe('Method chaining coverage', () => {
 
 		expect(result.length).toBe(1);
 	});
-
-	it('should chain withPlanOptions + withStrictMode', async () => {
-		const rows = [{ id: 1, name: 'Alice' }];
-		const adapter = createSpyAdapter(rows);
-		const orm = createOrm({ adapter, schema: testSchema, strictMode: true });
-
-		const result = await orm
-			.select('users')
-			.withPlanOptions({ enableCTEs: false })
-			.withStrictMode(false)
-			.all();
-
-		expect(result.length).toBe(1);
-	});
 });
 
 // ============================================================================
@@ -1559,7 +1545,6 @@ describe('withRelationHint() coverage', () => {
 		const orm = createOrm({
 			adapter,
 			schema: ambiguousSchema,
-			strictMode: false,
 		});
 
 		const dump = orm
@@ -1575,96 +1560,6 @@ describe('withRelationHint() coverage', () => {
 // ============================================================================
 // Strict mode coverage
 // ============================================================================
-
-describe('Strict mode coverage', () => {
-	it('should throw AmbiguousRelationError in strict mode', () => {
-		const ambiguousSchema = schema({
-			users: {
-				id: { type: 'integer', primaryKey: true },
-				name: 'string',
-			},
-			messages: {
-				id: { type: 'integer', primaryKey: true },
-				text: 'string',
-				senderId: ref('users', { as: 'sender', inverse: 'sentMessages' }),
-				receiverId: ref('users', {
-					as: 'receiver',
-					inverse: 'receivedMessages',
-				}),
-			},
-		});
-
-		const adapter = createSpyAdapter([]);
-		const orm = createOrm({
-			adapter,
-			schema: ambiguousSchema,
-			strictMode: true,
-		});
-
-		expect(() => orm.select('messages').include('users').dump()).toThrow();
-	});
-
-	it('should auto-resolve ambiguity in lenient mode with warning', () => {
-		const ambiguousSchema = schema({
-			users: {
-				id: { type: 'integer', primaryKey: true },
-				name: 'string',
-			},
-			messages: {
-				id: { type: 'integer', primaryKey: true },
-				text: 'string',
-				senderId: ref('users', { as: 'sender', inverse: 'sentMessages' }),
-				receiverId: ref('users', {
-					as: 'receiver',
-					inverse: 'receivedMessages',
-				}),
-			},
-		});
-
-		const adapter = createSpyAdapter([]);
-		const orm = createOrm({
-			adapter,
-			schema: ambiguousSchema,
-			strictMode: false,
-		});
-
-		const dump = orm.select('messages').include('users').dump();
-		expect(dump).toBeDefined();
-	});
-
-	it('should override ORM strict mode with withStrictMode(false)', () => {
-		const ambiguousSchema = schema({
-			users: {
-				id: { type: 'integer', primaryKey: true },
-				name: 'string',
-			},
-			messages: {
-				id: { type: 'integer', primaryKey: true },
-				text: 'string',
-				senderId: ref('users', { as: 'sender', inverse: 'sentMessages' }),
-				receiverId: ref('users', {
-					as: 'receiver',
-					inverse: 'receivedMessages',
-				}),
-			},
-		});
-
-		const adapter = createSpyAdapter([]);
-		const orm = createOrm({
-			adapter,
-			schema: ambiguousSchema,
-			strictMode: true,
-		});
-
-		// withStrictMode(false) overrides global strict mode
-		const dump = orm
-			.select('messages')
-			.withStrictMode(false)
-			.include('users')
-			.dump();
-		expect(dump).toBeDefined();
-	});
-});
 
 // ============================================================================
 // Default filters coverage
@@ -2223,7 +2118,6 @@ describe('Relation hints with nested includes', () => {
 		const orm = createOrm({
 			adapter,
 			schema: ambiguousSchema,
-			strictMode: false,
 		});
 
 		const dump = orm
@@ -2658,40 +2552,6 @@ describe('existsWithHooks branches', () => {
 // ============================================================================
 // NEW: handleAmbiguity in executeWithHooks path
 // ============================================================================
-
-describe('handleAmbiguity within hooks path', () => {
-	it('should auto-resolve ambiguity in hook-aware path (lenient mode)', async () => {
-		const ambiguousSchema = schema({
-			users: {
-				id: { type: 'integer', primaryKey: true },
-				name: 'string',
-			},
-			messages: {
-				id: { type: 'integer', primaryKey: true },
-				text: 'text',
-				senderId: ref('users', { as: 'sender', inverse: 'sentMessages' }),
-				receiverId: ref('users', {
-					as: 'receiver',
-					inverse: 'receivedMessages',
-				}),
-			},
-		});
-
-		const adapter = createSpyAdapter([{ id: 1 }]);
-		const hookManager = createHookManager().beforeQuery(() => undefined);
-
-		const orm = createOrm({
-			adapter,
-			schema: ambiguousSchema,
-			strictMode: false,
-			hooks: hookManager,
-		});
-
-		// Should not throw — auto-resolves ambiguity
-		const result = await orm.select('messages').include('users').all();
-		expect(result).toBeDefined();
-	});
-});
 
 // ============================================================================
 // NEW: stream() beforeQuery hook error branch

@@ -12,6 +12,8 @@ import type {
 import { toColumnList } from '@dbsp/types';
 import {
 	type DeclaredRelationPathResult,
+	describeUnknownRelation,
+	escapeDiagnosticText,
 	explainUnsupportedNqlBindingIncludeHop,
 	type NqlBindingIncludeRelationShape,
 	resolveDeclaredRelationPath,
@@ -656,15 +658,17 @@ export class ColumnValidator {
 		return resolveDeclaredRelationPath(this.schema, sourceTable, segments);
 	}
 
+	/** The table a relation path ends at; `written` is the caller's construct. */
 	resolveRelationPathTarget(
 		sourceTable: string,
 		segments: readonly string[],
+		written: string,
 	): string {
 		const result = this.resolveDeclaredPath(sourceTable, segments);
 		if (!result.ok) {
 			throw new NqlSemanticException(
 				NqlErrorCodes.SEM_INVALID_SYNTAX,
-				`Relation '${result.segment}' is not declared on table '${result.sourceTable}'.`,
+				`${escapeDiagnosticText(written)}: ${describeUnknownRelation(this.schema, result.sourceTable, result.segment).message}`,
 			);
 		}
 		return result.targetTable;

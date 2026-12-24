@@ -1073,7 +1073,6 @@ describe('row type of columns()', () => {
 				{ on: eq('batch.id', 1) },
 			),
 			joinTable: from.join('customers', { on: eq('customers.id', 1) }),
-			withStrictMode: from.withStrictMode(true),
 			withRelationHint: from.withRelationHint('customers', 'customer'),
 			withPlanOptions: from.withPlanOptions({}),
 			withoutDefaultFilters: from.withoutDefaultFilters(),

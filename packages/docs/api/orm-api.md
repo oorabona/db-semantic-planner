@@ -431,7 +431,6 @@ When the ORM can capture both the model and the adapter's compiler, `createOrm` 
 | `schema` | `Schema` | - | From `schema()` (preferred) |
 | `model` | `ModelIR` | - | Direct ModelIR (alternative to schema) |
 | `adapter` | `Adapter` | - | Database adapter; use a connectionless PgAdapter for compile-only work |
-| `strictMode` | `boolean` | `false` | Throw on ambiguous relations |
 | `compileCache` | `boolean` or limits object | `true` | Reuse compiled fluent reads. See [Compiled read cache](/guide/production#compiled-read-cache). |
 | `maxDepth` | `number` | `10` | Max recursive depth |
 | `maxTableHops` | `number` | `5` | Max relation hops |
@@ -578,12 +577,12 @@ const distinctNames = await orm.select('users').columns(['name']).distinct().all
 
 ### `distinctOn()` — PostgreSQL DISTINCT ON
 
-Use `distinctOn()` for PostgreSQL's `DISTINCT ON (...)`. Plain columns and relation-qualified columns are both supported. Relation paths such as `users.email` are resolved through the planner's final relation alias, so alias bumps from joins/includes do not point at the wrong table.
+Use `distinctOn()` for PostgreSQL's `DISTINCT ON (...)`. Plain columns and relation-qualified columns are both supported. Relation paths such as `author.email` are resolved through the planner's final relation alias, so alias bumps from joins/includes do not point at the wrong table.
 
 ```typescript
 const latestPostByAuthor = orm.select('posts')
-  .include('users', { join: 'inner' })
-  .distinctOn('users.email')
+  .include('author', { join: 'inner' })
+  .distinctOn('author.email')
   .columns(['id', 'title'])
   .dump();
 
@@ -1004,7 +1003,6 @@ orm.select('users').include('posts', {
   join: 'inner',
   where: eq('published', true),                          // root WHERE predicate on a join include
   select: { type: 'fields', fields: ['title', 'slug'] }, // select specific columns
-  via: 'authoredPosts',                                  // disambiguate relation
 })
 ```
 
@@ -1013,7 +1011,7 @@ orm.select('users').include('posts', {
 | `join` | `'inner' \| 'left'` | Join type |
 | `where` | `WhereIntent` | Added to the root WHERE; join includes only, other strategies throw `NotYetSupportedError` (#892) |
 | `select` | `SelectSpec` | Select specific columns |
-| `via` | `string` | Disambiguate multiple relations to same table |
+| `via` | `string` | The declared relation to load, in place of the include name |
 | `recursive` | `boolean` | Enable recursive CTE traversal |
 | `direction` | `'ancestors' \| 'descendants'` | Traversal direction (required when recursive) |
 | `flat` | `boolean` | Flat array output with depth field |
@@ -1358,8 +1356,7 @@ All errors have a `code` property for programmatic handling and a `name` propert
 |-------|------|------|
 | `ExecutionError` | `DBSP_E001` | Executing without adapter configured |
 | `NotFoundError` | `DBSP_E002` | `firstOrThrow()` / `byIdOrThrow()` finds nothing |
-| `AmbiguousRelationError` | `DBSP_E003` | Strict mode + ambiguous relation |
-| `RelationNotFoundError` | `DBSP_E004` | Requested relation doesn't exist |
+| `RelationNotFoundError` | `DBSP_E004` | The table declares no relation of that name; the message names the relations to write |
 | `InvalidOperationError` | `DBSP_E005` | Malformed operation |
 | `UnsafeOperationError` | `DBSP_E006` | `update()`/`delete()` without WHERE, or an update/delete intent given to `PgAdapter` with neither `where` nor `allowAll: true` |
 | `TableNotFoundError` | `DBSP_E007` | Table not in schema |
@@ -1380,22 +1377,6 @@ try {
     console.log(`Did you mean: ${error.suggestion}`);
   }
 }
-```
-
-### Strict Mode
-
-Strict mode throws `AmbiguousRelationError` when a relation is ambiguous (e.g., two FKs to the same table):
-
-```typescript
-const orm = createOrm({ schema: db, adapter, strictMode: true });
-
-// Throws AmbiguousRelationError — use withRelationHint() to disambiguate
-orm.select('posts').include('users')
-
-// Fix: specify which relation
-orm.select('posts').include('users', { via: 'author' })
-// Or per-query strict mode:
-orm.select('posts').withStrictMode(false).include('users')
 ```
 
 ---
@@ -1441,11 +1422,8 @@ const descendants = await orm.listDescendants('employees', 1, {
 ### Query Configuration
 
 ```typescript
-// Override strict mode per query
-orm.select('posts').withStrictMode(true)
-
-// Disambiguate relation
-orm.select('posts').withRelationHint('users', 'author')
+// An include written `writer` loads the relation `author`
+orm.select('posts').withRelationHint('writer', 'author').include('writer')
 
 // Override plan options
 orm.select('users').withPlanOptions({ preferredStrategy: 'json_agg' })
@@ -1661,7 +1639,7 @@ The `AdapterLogger` interface is exported from `@dbsp/core` — use any logger t
 
 Each include column uses its explicit alias, or its declared model name when no alias is supplied. Physical database names never become payload keys: `dbCasing` affects SQL references only. This includes aliases that happen to equal a physical name and bigint read conversions, which run under the public key.
 
-A relation uses the requested include name at every depth. For example, `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, even when the model resolves that child to a relation named `post_comments`.
+A non-recursive include returns its rows under the relation's own name at every depth; a recursive one keeps the name you wrote. For example, `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`. The name is one that the table declares, or that `schema()` derives: see [Relation names](../guide/includes.md#relation-names).
 
 NQL's unaliased `relation.column` label is a default flat label, not an explicit alias. Flat SQL keeps that label; nested JSON uses the column's declared name. An explicit `as` supplies the public column key.
 

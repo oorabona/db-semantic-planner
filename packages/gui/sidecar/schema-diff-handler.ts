@@ -183,9 +183,8 @@ export async function handleSchemaDiff(
 	// 2. Load the schema definition
 	const loaded = await loadSchema(resolvedPath);
 
-	// A diff introspected from a non-default schema is schema-scoped: its custom
-	// types and enums carry that schema, so the migration SQL must target it
-	// explicitly. `public` keeps the unqualified output.
+	// The physical model targets the schema of the connection, `public` when it
+	// names none, and the generators qualify the migration SQL with that schema.
 	const connectionSchema = getConnectionInfo(connectionId)?.schema;
 	const warnings: SchemaDiffComparisonWarning[] = [];
 	const compareOptions: ComparePgDatabaseSchemaOptions = {
