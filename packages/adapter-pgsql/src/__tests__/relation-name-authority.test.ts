@@ -4,13 +4,16 @@
  * before SQL, and the error names the relation to write.
  */
 import {
+	caseWhen,
 	col,
 	createOrm,
 	eq,
 	every,
 	exists,
+	literal,
 	manyToMany,
 	none,
+	not,
 	notExists,
 	plan,
 	RelationNotFoundError,
@@ -312,6 +315,14 @@ describe('a name no relation of the table bears', () => {
 			expect(errorOf(run).message).toBe(
 				"include('users'): 'users' is not a relation of table 'posts'. Relations to 'users': 'author', 'editor'.",
 			);
+		const nested = {
+			type: 'select',
+			from: 'comments',
+			include: [{ relation: 'post', include: [{ relation: 'users' }] }],
+		} as const;
+		expect(errorOf(() => plan(nested, two.model)).message).toBe(
+			"include('post.users'): 'users' is not a relation of table 'posts'. Relations to 'users': 'author', 'editor'.",
+		);
 	});
 
 	it('sends no statement when a write is refused', async () => {
@@ -1010,8 +1021,8 @@ describe('a typed path in an include condition', () => {
 
 		it('reads its only branch, and is refused for two', () => {
 			const dump = fromOffice(['owner'], { where: typed });
-			expect(tail(dump)).toBe(
-				`${OFFICE} LEFT JOIN employees AS owner ON projects.owner_id = owner.id LEFT JOIN departments AS department_1 ON owner.department_id = department_1.id${SPONSOR} WHERE department_1.name = $1`,
+			expect(dump.sql).toBe(
+				`SELECT projects.id, office.id AS "office.id", office.name AS "office.name", office.id AS __dbsp_presence_office, owner.id AS "owner.id", owner.name AS "owner.name", owner.department_id AS "owner.department_id", owner.id AS __dbsp_presence_owner, department_1.id AS "owner.department.id", department_1.name AS "owner.department.name", department_1.id AS "__dbsp_presence_owner.department", sponsor.id AS "sponsor.id", sponsor.name AS "sponsor.name", sponsor.department_id AS "sponsor.department_id", sponsor.id AS __dbsp_presence_sponsor${OFFICE} LEFT JOIN employees AS owner ON projects.owner_id = owner.id LEFT JOIN departments AS department_1 ON owner.department_id = department_1.id${SPONSOR} WHERE department_1.name = $1`,
 			);
 			expect(dump.params).toEqual(['Sales']);
 			expect(
@@ -1090,6 +1101,43 @@ describe('a typed path in an include condition', () => {
 					).message,
 				).toBe("WHERE qualifier 'department' is not visible in this query.");
 		});
+
+		it.each([
+			['a comparison', typed],
+			['a negation', not(typed)],
+			[
+				'a CASE',
+				{
+					kind: 'expression',
+					expr: caseWhen(typed, literal(true)).else(literal(false)).intent,
+				},
+			],
+		])(
+			'never reads the filtered include for the name of its table: %s',
+			(label, where) => {
+				const office = (query: any) =>
+					query.include('office', { ...left, where }).dump();
+				const projects = homonym.select('projects').columns(['id']);
+				expect(errorOf(() => office(projects)).message).toBe(
+					"WHERE qualifier 'department' is not visible in this query.",
+				);
+				expect(
+					errorOf(() => office(projects.join('owner', { as: 'department' })))
+						.message,
+				).toBe("WHERE qualifier 'department' is not visible in this query.");
+				const read = office(projects.include('owner', nested));
+				const test = 'department.name = $1';
+				const filters: Record<string, string> = {
+					'a comparison': test,
+					'a negation': `NOT (${test})`,
+					'a CASE': `CASE WHEN ${test} THEN true ELSE false END`,
+				};
+				expect(read).toMatchObject({
+					sql: `SELECT projects.id, owner.id AS "owner.id", owner.name AS "owner.name", owner.department_id AS "owner.department_id", owner.id AS __dbsp_presence_owner, department.id AS "owner.department.id", department.name AS "owner.department.name", department.id AS "__dbsp_presence_owner.department", office.id AS "office.id", office.name AS "office.name", office.id AS __dbsp_presence_office FROM projects LEFT JOIN employees AS owner ON projects.owner_id = owner.id LEFT JOIN departments AS department ON owner.department_id = department.id LEFT JOIN department AS office ON projects.office_id = office.id WHERE ${filters[label]}`,
+					params: ['Sales'],
+				});
+			},
+		);
 
 		it('is refused when only an include of another table has its alias', () => {
 			const db = ormOf(
@@ -1479,11 +1527,16 @@ describe('a key of a predicate include', () => {
 	] as const)(
 		'is refused with the relations of each range when none declares it, in %s',
 		(_l, quantifier) => {
-			expect(
-				errorOf(() => tasks(quantifier, { departmnt: inner })).message,
-			).toBe(
-				"include('departmnt'): 'departmnt' is not a relation of table 'projects'. Relations: 'owner', 'reviewer', 'sponsor', 'tasks'.",
-			);
+			const one = errorOf(() => tasks(quantifier, { departmnt: inner }));
+			expect(one).toBeInstanceOf(RelationNotFoundError);
+			expect(one).toMatchObject({
+				message:
+					"include('departmnt'): 'departmnt' is not a relation of table 'projects'. Relations: 'owner', 'reviewer', 'sponsor', 'tasks'.",
+				code: 'DBSP_E004',
+				table: 'projects',
+				requested: 'departmnt',
+				available: ['owner', 'reviewer', 'sponsor', 'tasks'],
+			});
 			const several = errorOf(() =>
 				tasks(quantifier, { owner: inner, departmnt: inner }),
 			);
