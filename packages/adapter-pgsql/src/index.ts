@@ -97,19 +97,6 @@ export type {
 	PgIndexDialectOptions,
 	PgIndexMethod,
 } from './ddl/index-operations.js';
-// EXPLAIN support
-export {
-	buildExplain,
-	buildExplainAnalyzeJson,
-	buildExplainPlan,
-	buildExplainVerbose,
-	type ExplainFormat,
-	type ExplainOptions,
-	type ExplainPlan,
-	getRowEstimates,
-	getTotalExecutionTime,
-	parseExplainJson,
-} from './explain/index.js';
 export {
 	type CanonicalizeCheckConstraintsOptions,
 	CheckConstraintCanonicalizationError,

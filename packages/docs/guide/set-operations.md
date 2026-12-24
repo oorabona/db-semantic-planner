@@ -28,6 +28,29 @@ All six operators are defined in `packages/core/src/dx/set-operation-builder.ts`
 
 All six return a `SetOperationBuilder<TResult>` which supports `.orderBy()`, `.limit()`, `.offset()`, `.all()`, `.first()`, and `.dump()`. You can chain further set operations on the result (e.g. `q1.union(q2).intersect(q3)`).
 
+**The columns are combined by position, not by name.** The rows take the column names of the first query. TypeScript
+does not refuse queries with different columns: the values of the combined rows are then typed `unknown`. PostgreSQL
+refuses a different number of columns, or types it cannot combine. Neither sees two columns of the same type in the
+wrong order:
+
+```typescript
+import { schema, createOrm } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({
+  users: { id: 'integer', firstName: 'string', lastName: 'string' },
+} as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+const people = orm.select('users').columns(['firstName', 'lastName']);
+const swapped = orm.select('users').columns(['lastName', 'firstName']);
+
+people.unionAll(swapped).dump().sql;
+// Accepted, and no error at run time: the last names of the second query are returned as firstName.
+```
+
+List the columns of every query in the same order.
+
 ---
 
 ## Pattern: merging two filtered slices
