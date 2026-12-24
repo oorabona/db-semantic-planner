@@ -5578,6 +5578,7 @@ describe('read type of expression outputs (#1733)', () => {
 			[['plain'], 44n],
 			[['asString', 'asNumber'], '43'],
 			[['asNumber', 'asString'], '42'],
+			[['decimalNumber'], 1.5],
 			[['plain', 'decimalNumber'], 44],
 			[['small', 'exact'], '6'],
 			[['plain', 'asString'], 44n],
