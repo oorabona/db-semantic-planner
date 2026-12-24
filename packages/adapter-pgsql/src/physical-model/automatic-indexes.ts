@@ -34,6 +34,8 @@ export interface PgIndexInventory {
 	readonly partitionLookupKeys: ReadonlySet<string>;
 	/** Unattached indexes that back no constraint on ordinary tables outside a partition hierarchy. */
 	readonly standaloneIndexNames?: ReadonlySet<string>;
+	/** Indexes of a partition that are part of an index of its parent. */
+	readonly attachedIndexNames?: ReadonlySet<string>;
 }
 
 export const pgIndexInventory = Symbol('PostgreSQL index inventory');
@@ -235,6 +237,9 @@ export function allocatePgAutomaticIndexes(
 			lookups.get(pgIndexAddressKey(table.name, column)) ?? []
 		).flatMap((name) => {
 			if (reserved.has(name)) return [];
+			// PostgreSQL named the part of a parent's index, and keeps it.
+			if (options.facts?.attachedIndexNames?.has(name))
+				return [{ name, priority: 0, ordinal: 0 }];
 			const physical = nameOrdinal(physicalStem, name);
 			const legacy = nameOrdinal(logicalStem, name);
 			if (physical !== undefined)
