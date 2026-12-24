@@ -15,12 +15,12 @@ names, before the foreign keys. From an introspected model, it recreates those o
 the database. It leaves out a recreated constraint when the model lacks its table or one of its columns. It throws
 when the generated DDL gives a constraint's name to another table, index or primary key.
 It also throws when a table of the model has a temporal foreign key (`PERIOD`),
-which it cannot recreate. If you remove that key and keep an ordinary one from the
-same columns to the same table name and columns, keep the original object: a copy
-(`{ ...fk }`) cannot be told apart and is refused. A UNIQUE constraint with `WITHOUT OVERLAPS` is not
-recreated either; the snapshot's `warnings` name it.
+which it cannot recreate: remove that key from the model to render the others. The
+snapshot's `warnings` name each one. A UNIQUE constraint with `WITHOUT OVERLAPS` is not
+recreated either; the `warnings` name it too.
 
-A foreign key of an introspected model keeps the name PostgreSQL gave it, unless
+A foreign key of an introspected model keeps its
+[attributes](/guide/schema#foreign-key-attributes). It keeps the name PostgreSQL gave it, unless
 another constraint of the generated table takes that name: it then has the name
 dbsp derives.
 

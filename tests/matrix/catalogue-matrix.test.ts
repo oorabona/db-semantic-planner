@@ -14,6 +14,12 @@ import {
 import { schema as defineSchema } from '@dbsp/core';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+	COMPOSITE_FOREIGN_KEY_CASES,
+	createForeignKeySource,
+	readForeignKeys,
+	SINGLE_COLUMN_FOREIGN_KEY_CASES,
+} from '../e2e/testkit/foreign-key-attributes.js';
 import { requireCatalogueColumnCapability } from './catalogue-matrix-capability.js';
 import {
 	matrixDatabaseConfig,
@@ -653,7 +659,53 @@ matrixDescribe(matrixSuiteName, () => {
 		},
 	);
 	matrixProof(
-		'introspects foreign-key facts beside an unchanged IR',
+		'copies the foreign-key attributes this version has',
+		async () => {
+			const pool = livePool();
+			const { rows } = await pool.query<{ version: number }>(
+				"SELECT current_setting('server_version_num')::integer AS version",
+			);
+			const cases = [
+				...COMPOSITE_FOREIGN_KEY_CASES,
+				...SINGLE_COLUMN_FOREIGN_KEY_CASES,
+			].filter(
+				({ clauses }) =>
+					rows[0]!.version >= 180_000 || !clauses.includes('NOT ENFORCED'),
+			);
+			expect(cases).toHaveLength(rows[0]!.version >= 180_000 ? 12 : 10);
+			for (const key of cases) {
+				const source = newMatrixSchemaName();
+				const target = newMatrixSchemaName();
+				const owned: OwnedMatrixSchema[] = [];
+				try {
+					for (const name of [source, target])
+						owned.push(await createOwnedMatrixSchema(pool, name));
+					await createForeignKeySource(pool, source, key);
+					const statements = generateDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							model: await createPgAdapter(pool).introspect({ schema: source }),
+							schema: target,
+						}),
+					);
+					for (const statement of statements) await pool.query(statement);
+					expect(await readForeignKeys(pool, target), key.title).toEqual([
+						{
+							table: 'child',
+							name: 'k',
+							definition: key.definition,
+							references: target,
+						},
+					]);
+				} finally {
+					for (const schemaToken of owned)
+						await dropOwnedMatrixSchema(schemaToken);
+				}
+			}
+		},
+	);
+	matrixProof(
+		'introspects foreign-key facts beside the attributes of the model',
 		async () => {
 			await withMatrixClient(undefined, async (client) => {
 				await client.query(
@@ -665,6 +717,7 @@ matrixDescribe(matrixSuiteName, () => {
 				{
 					columns: ['parent_id'],
 					references: { table: 'fk_facts_parent', columns: ['id'] },
+					notValid: true,
 				},
 			]);
 			expect(model.foreignKeyFacts).toEqual([

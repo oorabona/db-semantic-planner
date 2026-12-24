@@ -31,6 +31,12 @@ import {
 } from '../../packages/core/src/dx/symbols.js';
 import { CliFixtures, executeCli } from './testkit/cli.js';
 import {
+	COMPOSITE_FOREIGN_KEY_CASES,
+	createForeignKeySource,
+	readForeignKeys,
+	SINGLE_COLUMN_FOREIGN_KEY_CASES,
+} from './testkit/foreign-key-attributes.js';
+import {
 	createBlogSchema,
 	createPgsqlAdapterForSchema,
 	createSchema,
@@ -1384,7 +1390,266 @@ void dbSchema.tables.parents.child;
 		).toEqual([]);
 	});
 
-	it('refuses exported named FK replacement before rendering SQL and preserves the CHECK', async () => {
+	describe('foreign key attributes', () => {
+		async function copyInto(
+			target: string,
+			model: Parameters<typeof createPgPhysicalModel>[0]['model'],
+			dbCasing?: 'snake_case',
+		) {
+			const pool = await getTestPool();
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model,
+				schema: target,
+				...(dbCasing ? { dbCasing } : {}),
+			});
+			for (const statement of generateDDL(physical))
+				await pool.query(statement);
+		}
+
+		it.each([
+			...COMPOSITE_FOREIGN_KEY_CASES,
+			...SINGLE_COLUMN_FOREIGN_KEY_CASES,
+		])('copies $title through the exported file (#319)', async (key) => {
+			const source = await emptySchema();
+			const target = await emptySchema();
+			const pool = await getTestPool();
+			await createForeignKeySource(pool, source, key);
+			const expected = {
+				table: 'child',
+				name: 'k',
+				definition: key.definition,
+			};
+			expect(await readForeignKeys(pool, source)).toEqual([
+				{ ...expected, references: source },
+			]);
+
+			const { model, output } = await exportCatalog(source);
+			// A key on one column is written on it, the others on the table.
+			expect(/\bforeignKeys:/.test(await readFile(output, 'utf8'))).toBe(
+				COMPOSITE_FOREIGN_KEY_CASES.includes(key),
+			);
+			await copyInto(target, model);
+
+			expect(await readForeignKeys(pool, target)).toEqual([
+				{ ...expected, references: target },
+			]);
+		});
+
+		it.each([
+			...COMPOSITE_FOREIGN_KEY_CASES,
+			...SINGLE_COLUMN_FOREIGN_KEY_CASES,
+		])(
+			'finds no change between the exported file and its source: $title (#319)',
+			async (key) => {
+				const source = await emptySchema();
+				await createForeignKeySource(await getTestPool(), source, key);
+				const { model } = await exportCatalog(source);
+				const diff = await comparePgDatabaseSchema(
+					await createPgsqlAdapterForSchema(source),
+					createPgPhysicalModel({
+						mode: 'logical',
+						model,
+						schema: source,
+						fkAutoIndex: false,
+					}),
+					{ ignoreUnmanagedExtensions: true },
+				);
+				expect(diff.changes).toEqual([]);
+			},
+		);
+
+		it.each(SINGLE_COLUMN_FOREIGN_KEY_CASES)(
+			'copies $title through the definition of getSchemaFromDb (#319)',
+			async (key) => {
+				const source = await emptySchema();
+				const target = await emptySchema();
+				const pool = await getTestPool();
+				await createForeignKeySource(pool, source, key);
+				const introspected = await getSchemaFromDb(
+					await createPgsqlAdapterForSchema(source),
+					{ schema: source },
+				);
+				await copyInto(
+					target,
+					schema(introspected.definition, introspected.constraints).model,
+				);
+				expect(await readForeignKeys(pool, target)).toEqual([
+					{
+						table: 'child',
+						name: 'k',
+						definition: key.definition,
+						references: target,
+					},
+				]);
+			},
+		);
+
+		it('maps a listed column by dbCasing (#319)', async () => {
+			const source = await emptySchema();
+			const target = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE "${source}".areas (
+					region_code integer, area_code integer,
+					PRIMARY KEY (region_code, area_code)
+				);
+				CREATE TABLE "${source}".sites (
+					id integer PRIMARY KEY, region_code integer, area_code integer,
+					CONSTRAINT site_area FOREIGN KEY (region_code, area_code)
+						REFERENCES "${source}".areas ON DELETE SET NULL (area_code)
+				);
+			`);
+			const { model, output } = await exportCatalog(source, 'snake_case');
+			expect(await readFile(output, 'utf8')).toContain(
+				"onDeleteColumns: ['areaCode']",
+			);
+			await copyInto(target, model, 'snake_case');
+			expect(await readForeignKeys(pool, target)).toEqual([
+				{
+					table: 'sites',
+					name: 'site_area',
+					definition:
+						'FOREIGN KEY (region_code, area_code) REFERENCES areas(region_code, area_code) ON DELETE SET NULL (area_code)',
+					references: target,
+				},
+			]);
+		});
+
+		async function copyWithParent(clauses: string) {
+			const key = COMPOSITE_FOREIGN_KEY_CASES.find(
+				(candidate) => candidate.clauses === clauses,
+			);
+			if (!key) throw new Error(`no case for ${clauses}`);
+			const source = await emptySchema();
+			const target = await emptySchema();
+			const pool = await getTestPool();
+			await createForeignKeySource(pool, source, key);
+			await copyInto(target, (await exportCatalog(source)).model);
+			await pool.query(`INSERT INTO "${target}".p VALUES (1, 2)`);
+			return { pool, target };
+		}
+
+		it('refuses a partly null key in the copy of MATCH FULL (#319)', async () => {
+			const { pool, target } = await copyWithParent('MATCH FULL');
+			await expect(
+				pool.query(
+					`INSERT INTO "${target}".child (id, a, b) VALUES (1, 1, NULL)`,
+				),
+			).rejects.toMatchObject({ code: '23503', constraint: 'k' });
+		});
+
+		it('clears only the listed column in the copy of a SET NULL list (#319)', async () => {
+			const { pool, target } = await copyWithParent('ON DELETE SET NULL (b)');
+			await pool.query(
+				`INSERT INTO "${target}".child (id, a, b) VALUES (1, 1, 2)`,
+			);
+			await pool.query(`DELETE FROM "${target}".p`);
+			const { rows } = await pool.query(`SELECT a, b FROM "${target}".child`);
+			expect(rows).toEqual([{ a: 1, b: null }]);
+		});
+
+		it('leaves a temporal key out of the exported file and of its definition (#319)', async () => {
+			const source = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE "${source}".rooms (id int4range, held daterange, PRIMARY KEY (id, held WITHOUT OVERLAPS));
+				CREATE TABLE "${source}".bookings (
+					id integer PRIMARY KEY, room int4range, held daterange,
+					CONSTRAINT "stay\nfk" FOREIGN KEY (room, PERIOD held) REFERENCES "${source}".rooms (id, PERIOD held)
+				);`);
+			const { model, output } = await exportCatalog(source);
+			expect(await readFile(output, 'utf8')).not.toContain('stay');
+			expect(model.getTable('bookings')?.foreignKeys).toEqual([]);
+
+			const adapter = await createPgsqlAdapterForSchema(source);
+			const introspected = await getSchemaFromDb(adapter, { schema: source });
+			expect(
+				JSON.stringify([introspected.definition, introspected.constraints]),
+			).not.toContain('stay');
+			expect(
+				schema(
+					introspected.definition,
+					introspected.constraints,
+				).model.getTable('bookings')?.foreignKeys,
+			).toEqual([]);
+
+			const diff = await comparePgDatabaseSchema(
+				adapter,
+				createPgPhysicalModel({
+					mode: 'logical',
+					model,
+					schema: source,
+					fkAutoIndex: false,
+				}),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			expect(diff.changes).toMatchObject([
+				{
+					kind: 'undeclared_temporal_foreign_key',
+					table: 'bookings',
+					details: expect.stringContaining('stay\nfk'),
+				},
+			]);
+			expect(generateMigrationSQL(diff, { includeDestructive: true })).toEqual(
+				[],
+			);
+		});
+
+		it('replaces only the changed one of two keys on one column (#319)', async () => {
+			const source = await emptySchema();
+			const target = await emptySchema();
+			const pool = await getTestPool();
+			const create = (name: string, action: string) =>
+				pool.query(`
+					CREATE TABLE "${name}".q (id integer PRIMARY KEY);
+					CREATE TABLE "${name}".r (id integer PRIMARY KEY);
+					CREATE TABLE "${name}".child (
+						id integer PRIMARY KEY, q_id integer,
+						CONSTRAINT to_q FOREIGN KEY (q_id) REFERENCES "${name}".q ${action},
+						CONSTRAINT to_r FOREIGN KEY (q_id) REFERENCES "${name}".r
+					);`);
+			await create(source, 'ON DELETE CASCADE');
+			await create(target, '');
+			const oids = async () =>
+				Object.fromEntries(
+					(
+						await pool.query<{ name: string; oid: string }>(
+							`SELECT conname AS name, oid::text FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'f'`,
+							[`${target}.child`],
+						)
+					).rows.map(({ name, oid }) => [name, oid]),
+				);
+			const before = await oids();
+			expect(before).toEqual({
+				to_q: expect.any(String),
+				to_r: expect.any(String),
+			});
+			const diff = await comparePgDatabaseSchema(
+				await createPgsqlAdapterForSchema(target),
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: (await exportCatalog(source)).model,
+					schema: target,
+					fkAutoIndex: false,
+				}),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			expect(diff.changes.map(({ kind }) => kind)).toEqual([
+				'alter_foreign_key',
+			]);
+			const statements = generateMigrationSQL(diff);
+			expect(statements).toEqual([
+				`ALTER TABLE "${target}"."child" DROP CONSTRAINT "to_q", ADD CONSTRAINT "to_q" FOREIGN KEY ("q_id") REFERENCES "${target}"."q" ("id") ON DELETE CASCADE;`,
+			]);
+			for (const statement of statements) await pool.query(statement);
+			const after = await oids();
+			expect(after.to_r).toBe(before.to_r);
+			expect(after.to_q).not.toBe(before.to_q);
+		});
+	});
+
+	it('replaces a foreign key under its live name and keeps the CHECK that has the exported one', async () => {
 		const source = await emptySchema();
 		const target = await emptySchema();
 		const pool = await getTestPool();
@@ -1435,16 +1700,29 @@ void dbSchema.tables.parents.child;
 				definition: 'CHECK ((id > 0))',
 			},
 		]);
-		for (const render of [generateMigrationSQL, generateDownSQL]) {
-			expect(() =>
-				render(
-					compareSchemata(desired, observed, {
-						ignoreUnmanagedExtensions: true,
-					}),
-				),
-			).toThrow(/replacement.*actual_fk/i);
-		}
-		expect((await constraints()).rows).toEqual(before.rows);
+		const diff = compareSchemata(desired, observed, {
+			ignoreUnmanagedExtensions: true,
+		});
+		const replacement = (action: string) =>
+			`ALTER TABLE "${target}"."child" DROP CONSTRAINT "actual_fk", ADD CONSTRAINT "actual_fk" FOREIGN KEY ("parent_id") REFERENCES "${target}"."parent" ("id") ON DELETE ${action};`;
+		const up = generateMigrationSQL(diff, { includeDestructive: false });
+		expect(up).toEqual([replacement('CASCADE')]);
+		for (const statement of up) await pool.query(statement);
+		expect((await constraints()).rows).toEqual([
+			{
+				...before.rows[0],
+				oid: expect.any(String),
+				definition: `FOREIGN KEY (parent_id) REFERENCES ${target}.parent(id) ON DELETE CASCADE`,
+			},
+			before.rows[1],
+		]);
+		const down = generateDownSQL(diff, { includeDestructive: false });
+		expect(down).toEqual([replacement('RESTRICT')]);
+		for (const statement of down) await pool.query(statement);
+		expect((await constraints()).rows).toEqual([
+			{ ...before.rows[0], oid: expect.any(String) },
+			before.rows[1],
+		]);
 	});
 
 	it('refuses a named logical removal before rendering SQL for the retained CHECK', async () => {
@@ -1615,47 +1893,18 @@ void dbSchema.tables.parents.child;
 	);
 
 	it.each([
-		[
-			'retiming to deferred',
-			'parent_id',
-			'parent',
-			'old_fk',
-			'old_fk',
-			'',
-			{ deferred: true },
-		],
-		[
-			'retiming to immediate',
-			'parent_id',
-			'parent',
-			'old_fk',
-			'old_fk',
-			' DEFERRABLE INITIALLY DEFERRED',
-			{ deferred: false },
-		],
-		[
-			'changing only ON UPDATE',
-			'parent_id',
-			'parent',
-			'old_fk',
-			'old_fk',
-			'',
-			{ onUpdate: 'CASCADE' },
-		],
-		['the same address', 'other_id', 'other', 'old_fk', 'old_fk', '', {}],
-		['the same local vector', 'parent_id', 'other', 'new_fk', 'old_fk', '', {}],
+		['the same address', 'other_id', 'other', 'old_fk', 'old_fk'],
+		['the same local vector', 'parent_id', 'other', 'new_fk', 'old_fk'],
 		[
 			'the existing-table migration address',
 			'other_id',
 			'other',
 			'new_fk',
 			'fk_child_other_id',
-			'',
-			{},
 		],
 	] as const)(
 		'refuses a new logical FK replacement identified by %s before filtering SQL',
-		async (_label, column, table, name, oldName, beforeTiming, options) => {
+		async (_label, column, table, name, oldName) => {
 			const target = await emptySchema();
 			const pool = await getTestPool();
 			await pool.query(`
@@ -1663,7 +1912,7 @@ void dbSchema.tables.parents.child;
 			CREATE TABLE "${target}".other (id integer PRIMARY KEY);
 			CREATE TABLE "${target}".child (
 				id integer PRIMARY KEY, parent_id integer, other_id integer,
-				CONSTRAINT ${oldName} FOREIGN KEY (parent_id) REFERENCES "${target}".parent${beforeTiming}
+				CONSTRAINT ${oldName} FOREIGN KEY (parent_id) REFERENCES "${target}".parent
 			);
 		`);
 			const adapter = await createPgsqlAdapterForSchema(target);
@@ -1685,7 +1934,7 @@ void dbSchema.tables.parents.child;
 				},
 				{
 					child: {
-						foreignKeys: [ref(table, { columns: [column], name, ...options })],
+						foreignKeys: [ref(table, { columns: [column], name })],
 					},
 				},
 			);
@@ -1702,9 +1951,7 @@ void dbSchema.tables.parents.child;
 					}),
 					{ includeDestructive: false },
 				),
-			).toThrow(
-				/Named foreign key (replacement|removal) is not supported on child:/,
-			);
+			).toThrow('Named foreign key removal is not supported on child:');
 		},
 	);
 
@@ -1884,7 +2131,7 @@ void dbSchema.tables.parents.child;
 				}),
 			);
 			expect(up).toEqual([
-				`ALTER TABLE "${target}"."child" DROP CONSTRAINT IF EXISTS "${liveName}";\nALTER TABLE "${target}"."child" ADD CONSTRAINT "${liveName}" FOREIGN KEY ("parent_id") REFERENCES "${target}"."parent" ("id") ON DELETE CASCADE;`,
+				`ALTER TABLE "${target}"."child" DROP CONSTRAINT "${liveName}", ADD CONSTRAINT "${liveName}" FOREIGN KEY ("parent_id") REFERENCES "${target}"."parent" ("id") ON DELETE CASCADE;`,
 			]);
 			for (const statement of up) await pool.query(statement);
 			expect(
@@ -2890,9 +3137,16 @@ void dbSchema.tables.parents.child;
 				expect(answer.declarations.map(({ address }) => address.name)).toEqual(
 					expect.arrayContaining(['employees_pair', 'fk_employees_area_code']),
 				);
-				// The foreign key is compared too: under another name it blocks the plan.
+				// The foreign key is compared too: another action blocks the plan, another name does not.
 				const renamed = await planFixture(PAIR, key('employees_lead'));
 				expect(await renamed.plan([pair])).toMatchObject({
+					decision: 'applicable',
+				});
+				const changed = await planFixture(
+					PAIR,
+					`${key('fk_employees_area_code')} ON DELETE CASCADE`,
+				);
+				expect(await changed.plan([pair], [table])).toMatchObject({
 					decision: 'blocked',
 				});
 			}, 120_000);
