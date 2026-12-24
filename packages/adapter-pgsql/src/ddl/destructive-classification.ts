@@ -37,6 +37,7 @@ const REMOVAL_KINDS: ReadonlySet<ChangeKind> = new Set([
 	'alter_foreign_key',
 	'drop_index',
 	'drop_check_constraint',
+	'drop_unique_constraint',
 	'drop_enum',
 	'drop_extension',
 	'drop_sequence',
