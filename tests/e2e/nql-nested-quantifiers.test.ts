@@ -90,6 +90,14 @@ async function tables(): Promise<string> {
 	].join(' ');
 }
 
+/** The text of a `pool.query(text, values)` or `pool.query({ text, values })` call. */
+function queryText(args: readonly unknown[]): unknown {
+	const [first] = args;
+	return typeof first === 'object' && first !== null && 'text' in first
+		? (first as { text: unknown }).text
+		: first;
+}
+
 /** The parameters of a `pool.query(text, values)` or `pool.query({ text, values })` call. */
 function queryValues(args: readonly unknown[]): unknown {
 	const [first, second] = args;
@@ -108,7 +116,9 @@ async function watchedPool() {
 			if (key === 'query' || key === 'connect') {
 				return (...args: unknown[]) => {
 					sent.push(
-						key === 'query' ? ['query', queryValues(args)] : ['connect'],
+						key === 'query'
+							? ['query', queryText(args), queryValues(args)]
+							: ['connect'],
 					);
 					return (value as (...a: unknown[]) => unknown).apply(target, args);
 				};
@@ -539,6 +549,78 @@ const CASES: readonly Case[] = [
 		after:
 			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
 	},
+	{
+		label: 'U-B4 update via binding every, wrong join',
+		nql: "posts | select id, writer_id | bind p\nupdate posts set title = 'z' where id in (p | where every(author, some(author, id = 1)) | select id) | select id",
+		refused:
+			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+	},
+	{
+		label: 'D-B4 delete via binding none, wrong join',
+		nql: 'posts | select id, writer_id | bind p\ndelete from logs where id in (p | where none(author, some(author, id = 1)) | select id) | select id',
+		refused:
+			"NQL compilation failed: Relation 'author' is not declared on table 'users'.",
+	},
+	{
+		label: 'U-B5 update via binding, third level not declared',
+		nql: "posts | select id, writer_id | bind p\nupdate posts set title = 'z' where id in (p | where some(author, some(written, some(written, id = 1))) | select id) | select id",
+		refused:
+			"NQL compilation failed: Relation 'written' is not declared on table 'posts'.",
+	},
+	{
+		label: 'D-B5 delete via binding, third level not declared',
+		nql: 'posts | select id, writer_id | bind p\ndelete from logs where id in (p | where some(author, some(written, some(written, id = 1))) | select id) | select id',
+		refused:
+			"NQL compilation failed: Relation 'written' is not declared on table 'posts'.",
+	},
+	{
+		label: 'R-B12 renamed key, two quantifiers at one level',
+		nql: 'posts | select id, writer_id as w | bind q\nq | where some(author, some(written, id = 11)) and some(author, id = 3) | select id',
+		sql: 'WITH q AS (SELECT posts.id, posts.writer_id AS w FROM nql_nested_quantifiers_e2e.posts) SELECT q.id FROM q WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE q.w = users_exists_0.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.posts AS posts_exists_1 WHERE users_exists_0.id = posts_exists_1.writer_id AND posts_exists_1.id = $1)) AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_2 WHERE q.w = users_exists_2.id AND users_exists_2.id = $2)',
+		params: [11, 3],
+		rows: [{ id: 11 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'R-B13 subquery from a binding inside a quantifier',
+		nql: 'teams | select id, department_id | bind tm\ndepartments | where some(teams, id in (tm | where some(department, id = 100) | select id)) | select id',
+		sql: 'WITH tm AS (SELECT teams.id, teams.department_id FROM nql_nested_quantifiers_e2e.teams) SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.id = ANY (SELECT tm_subq_1.id FROM tm AS tm_subq_1 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_2 WHERE tm_subq_1.department_id = departments_exists_2.id AND departments_exists_2.id = $1)))',
+		params: [100],
+		rows: [{ id: 100 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'R-T23 HAVING after a quantifier with a sub-query',
+		nql: "departments | group by id | where some(teams, id in (members | where name = 'x' | select team_id)) and count(*) > 0 | select id, count(*) as name",
+		sql: 'SELECT departments.id, count(*) AS name FROM nql_nested_quantifiers_e2e.departments GROUP BY departments.id HAVING EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.id = ANY (SELECT members_subq_1.team_id FROM nql_nested_quantifiers_e2e.members AS members_subq_1 WHERE members_subq_1.name = $1)) AND count(*) > $2',
+		params: ['x', 0],
+		rows: [{ id: 100, name: '1' }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'U-T9 update, subquery column of enclosing table',
+		nql: "update departments set name = 'z' where some(teams, id in (members | where department_id = 100 | select team_id)) | select id",
+		refused:
+			"NQL compilation failed: Column 'department_id' does not exist on table 'members'. Available columns: id, team_id, name",
+	},
+	{
+		label: 'D-T11 delete, subquery relation declared only on enclosing table',
+		nql: 'delete from departments where some(teams, id in (members | where some(department, id = 100) | select team_id)) | select id',
+		refused:
+			"NQL compilation failed: Relation 'department' is not declared on table 'members'.",
+	},
+	{
+		label: 'U-T10 update, subquery with its own quantifier',
+		nql: "update departments set name = 'z' where some(teams, id in (members | where some(team, id = 200) | select team_id)) | select id",
+		sql: 'UPDATE nql_nested_quantifiers_e2e.departments SET name = $1 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.id = ANY (SELECT members_subq_1.team_id FROM nql_nested_quantifiers_e2e.members AS members_subq_1 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_2 WHERE members_subq_1.team_id = teams_exists_2.id AND teams_exists_2.id = $2))) RETURNING departments.id AS id',
+		params: ['z', 200],
+		rows: [{ id: 100 }],
+		after:
+			'posts[10:a,11:b] departments[100:z,101:d2] members[300,301] logs[10,11]',
+	},
 ];
 
 describe('nested NQL relation quantifiers (#1828)', () => {
@@ -573,6 +655,7 @@ describe('nested NQL relation quantifiers (#1828)', () => {
 		expect(dump.params).toEqual(c.params);
 		// The statements order nothing, so rows are compared by id.
 		expect(byId(await program().all())).toEqual(c.rows);
+		expect(sent).toEqual([['query', c.sql, c.params]]);
 		expect(await tables()).toBe(c.after);
 	});
 });
@@ -650,13 +733,34 @@ describe('a nested quantifier from a binding follows the reached table (#1828)',
 				`posts | select id, writer_id | bind p
 delete from logs where id in (p | where some(author, some(author, id = ${person})) | select id) | select id`,
 			] as unknown as TemplateStringsArray);
-			expect(program.dump().sql).toBe(
-				`WITH p AS (SELECT posts.id, posts.writer_id FROM ${LEAD_SCHEMA}.posts) DELETE FROM ${LEAD_SCHEMA}.logs WHERE logs.id = ANY (SELECT p_subq_0.id FROM p AS p_subq_0 WHERE EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.users AS users_exists_1 WHERE p_subq_0.writer_id = users_exists_1.id AND EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.people AS people_exists_2 WHERE users_exists_1.lead_id = people_exists_2.id AND people_exists_2.id = $1))) RETURNING logs.id AS id`,
-			);
+			const sql = `WITH p AS (SELECT posts.id, posts.writer_id FROM ${LEAD_SCHEMA}.posts) DELETE FROM ${LEAD_SCHEMA}.logs WHERE logs.id = ANY (SELECT p_subq_0.id FROM p AS p_subq_0 WHERE EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.users AS users_exists_1 WHERE p_subq_0.writer_id = users_exists_1.id AND EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.people AS people_exists_2 WHERE users_exists_1.lead_id = people_exists_2.id AND people_exists_2.id = $1))) RETURNING logs.id AS id`;
+			expect(program.dump().sql).toBe(sql);
 			expect(program.dump().params).toEqual([person]);
 			expect(byId(await program.all())).toEqual(deleted);
-			expect(sent).toEqual([['query', [person]]]);
+			expect(sent).toEqual([['query', sql, [person]]]);
 			expect(await logs()).toEqual(left);
+		},
+	);
+
+	it.each([
+		[5, [{ id: 10 }]],
+		[1, []],
+	])(
+		'reads through the lead of the author when the person is %i',
+		async (person, read) => {
+			const { adapter, sent } = await watchedPool();
+			const db = createOrm({ schema: leadDefinition, adapter }).withSchema(
+				LEAD_SCHEMA,
+			);
+			const program = db.nql([
+				`posts | select id, writer_id | bind p
+p | where some(author, some(author, id = ${person})) | select id`,
+			] as unknown as TemplateStringsArray);
+			const sql = `WITH p AS (SELECT posts.id, posts.writer_id FROM ${LEAD_SCHEMA}.posts) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.users AS users_exists_0 WHERE p.writer_id = users_exists_0.id AND EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.people AS people_exists_1 WHERE users_exists_0.lead_id = people_exists_1.id AND people_exists_1.id = $1))`;
+			expect(program.dump().sql).toBe(sql);
+			expect(program.dump().params).toEqual([person]);
+			expect(await program.all()).toEqual(read);
+			expect(sent).toEqual([['query', sql, [person]]]);
 		},
 	);
 
@@ -674,12 +778,11 @@ delete from logs where id in (p | where some(author, some(author, id = ${person}
 				`posts | select id, writer_id | bind p
 update users set writer_id = 9 where id in (p | where some(author, some(author, id = ${person})) | select writer_id) | select id`,
 			] as unknown as TemplateStringsArray);
-			expect(program.dump().sql).toBe(
-				`WITH p AS (SELECT posts.id, posts.writer_id FROM ${LEAD_SCHEMA}.posts) UPDATE ${LEAD_SCHEMA}.users SET writer_id = $1 WHERE users.id = ANY (SELECT p_subq_0.writer_id FROM p AS p_subq_0 WHERE EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.users AS users_exists_1 WHERE p_subq_0.writer_id = users_exists_1.id AND EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.people AS people_exists_2 WHERE users_exists_1.lead_id = people_exists_2.id AND people_exists_2.id = $2))) RETURNING users.id AS id`,
-			);
+			const sql = `WITH p AS (SELECT posts.id, posts.writer_id FROM ${LEAD_SCHEMA}.posts) UPDATE ${LEAD_SCHEMA}.users SET writer_id = $1 WHERE users.id = ANY (SELECT p_subq_0.writer_id FROM p AS p_subq_0 WHERE EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.users AS users_exists_1 WHERE p_subq_0.writer_id = users_exists_1.id AND EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.people AS people_exists_2 WHERE users_exists_1.lead_id = people_exists_2.id AND people_exists_2.id = $2))) RETURNING users.id AS id`;
+			expect(program.dump().sql).toBe(sql);
 			expect(program.dump().params).toEqual([9, person]);
 			expect(await program.all()).toEqual(updated);
-			expect(sent).toEqual([['query', [9, person]]]);
+			expect(sent).toEqual([['query', sql, [9, person]]]);
 			const pool = await getTestPool();
 			const rows = await pool.query(
 				`SELECT id, writer_id FROM ${LEAD_SCHEMA}.users ORDER BY id`,
