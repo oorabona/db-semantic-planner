@@ -35,7 +35,11 @@ export interface FetchMoreParams {
 /** Commands whose tag gives the number of rows written. */
 const ROW_WRITING_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
 
-/** COPY, MOVE and others also give a count, but not of rows written. */
+/**
+ * Other commands give a count that does not say whether rows were written: COPY
+ * has the same one for an import and an export, and CREATE TABLE AS has the one
+ * of a read.
+ */
 function writtenRows(result: {
 	command?: string;
 	rowCount?: number | null;

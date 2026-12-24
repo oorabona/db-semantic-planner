@@ -39,7 +39,8 @@ export interface QueryResult {
 
 /** Rows returned, or written by a statement that returns none. */
 export function countRows(result: QueryResult): number | undefined {
-	// A read that found nothing has columns; `SELECT FROM t` has rows without any.
+	// A read has columns even when it finds nothing, and `SELECT FROM t` has rows
+	// without columns. Without either, a read looks like any other statement.
 	return result.columns.length > 0 || result.rows.length > 0
 		? result.rows.length
 		: result.totalRows;
