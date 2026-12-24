@@ -2,8 +2,9 @@ import { convertBigintJsReadValue } from './bigint-js-read.js';
 import type { ColumnJsReadType, ColumnReadFamily } from './model-ir.js';
 
 export interface NumericReadConversionContext {
-	readonly table: string;
-	readonly column: string;
+	/** The declared column read; absent for the output of an expression. */
+	readonly table?: string;
+	readonly column?: string;
 	readonly outputKey: string;
 }
 
@@ -70,7 +71,9 @@ function decimalConversionError(
 	target: 'number' | 'string' = 'number',
 ): RangeError {
 	return new RangeError(
-		`Cannot convert decimal column "${ctx.table}.${ctx.column}" output key "${ctx.outputKey}" to ${target}: ${reason}.`,
+		ctx.column === undefined
+			? `Cannot convert decimal output "${ctx.outputKey}" to ${target}: ${reason}.`
+			: `Cannot convert decimal column "${ctx.table}.${ctx.column}" output key "${ctx.outputKey}" to ${target}: ${reason}.`,
 	);
 }
 

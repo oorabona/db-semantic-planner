@@ -3,7 +3,10 @@
  */
 import { randomUUID } from 'node:crypto';
 import { emitWarning, ModelIRImpl } from '@dbsp/core';
-import { assertDeclaredEnumMapIdentity } from '@dbsp/core/internal';
+import {
+	assertDeclaredEnumMapIdentity,
+	requireServerBoolean,
+} from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
 	DialectCapabilities,
@@ -1591,7 +1594,8 @@ async function deparseOwnedTableChecks(
 		'SELECT pg_catalog.to_regclass($1::pg_catalog.text) IS NOT NULL AS exists',
 		[relationName],
 	);
-	if (relation[0]?.exists !== true) return { exists: false, checks: new Map() };
+	if (!requireServerBoolean(relation[0]?.exists, 'reading the table checks'))
+		return { exists: false, checks: new Map() };
 	const rows = await deparseWithCatalogSearchPath(adapter, (tx) =>
 		tx.executeRaw<{
 			name: string;
@@ -1615,7 +1619,10 @@ async function deparseOwnedTableChecks(
 				row.name,
 				{
 					expression: stripNotValidSuffix(row.expression),
-					validated: row.validated,
+					validated: requireServerBoolean(
+						row.validated,
+						'reading the table checks',
+					),
 				},
 			]),
 		),
