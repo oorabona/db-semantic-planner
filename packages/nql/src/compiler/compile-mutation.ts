@@ -215,7 +215,7 @@ export function compileMutationPipeline(
 			if (returningItems !== undefined) {
 				throw new NqlSemanticException(
 					NqlErrorCodes.SEM_INVALID_SYNTAX,
-					"A mutation can end with one select only. Bind the rows and read them instead: '| select <columns> | bind written', then 'written | select ...'.",
+					"A mutation can end with one select only. Bind its rows with '| bind <name>' and read them in a following '<name> | select ...'.",
 				);
 			}
 			returningItems = extractReturningItems(clause, ctx);
@@ -523,7 +523,7 @@ function extractReturningItems(
 	if (clause.distinct) {
 		throw new NqlSemanticException(
 			NqlErrorCodes.SEM_INVALID_SYNTAX,
-			"The select after a mutation cannot be distinct: it returns every written row. Bind the rows and read them instead: '| select <columns> | bind written', then 'written | select distinct ...'.",
+			"The select after a mutation cannot be distinct: it returns every written row. Bind its rows with '| bind <name>' and read them in a following '<name> | select distinct ...'.",
 		);
 	}
 
@@ -531,7 +531,7 @@ function extractReturningItems(
 		if (item.type === 'relationStar') {
 			throw new NqlSemanticException(
 				NqlErrorCodes.SEM_INVALID_SYNTAX,
-				`The select after a mutation can only return columns of the written table, not '${item.relation.join('.')}.*'. Return the columns you need from the written rows, then read the relation in a separate query.`,
+				`The select after a mutation can only return columns of the written table, not '${item.relation.join('.')}.*'. Read the relation in a separate query, before the mutation if the mutation deletes its rows.`,
 			);
 		}
 		if (item.type === 'star') {
@@ -575,13 +575,9 @@ function extractReturningItems(
 				item.alias === undefined
 					? `item ${clause.items.indexOf(item) + 1}`
 					: `'${item.alias}'`;
-			const read =
-				item.alias === undefined
-					? '<expression>'
-					: `<expression> as "${item.alias.replace(/"/g, '""')}"`;
 			throw new NqlSemanticException(
 				NqlErrorCodes.SEM_INVALID_SYNTAX,
-				`The select after a mutation can only return columns, and ${named} is an expression. Return the columns it reads (any one column if it reads none) and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select ${read}'.`,
+				`The select after a mutation can only return columns, and ${named} is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and compute it in a following '<name> | select ...'.`,
 			);
 		}
 	}

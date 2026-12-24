@@ -747,7 +747,7 @@ describe('compile-mutation: RETURNING with alias', () => {
 
 		expect(result.success).toBe(false);
 		expect(result.errors.map((e) => e.message)).toEqual([
-			"The select after a mutation can only return columns of the written table, not 'posts.*'. Return the columns you need from the written rows, then read the relation in a separate query.",
+			"The select after a mutation can only return columns of the written table, not 'posts.*'. Read the relation in a separate query, before the mutation if the mutation deletes its rows.",
 		]);
 	});
 
@@ -759,26 +759,38 @@ describe('compile-mutation: RETURNING with alias', () => {
 
 		expect(result.success).toBe(false);
 		expect(result.errors.map((e) => e.message)).toEqual([
-			"The select after a mutation can only return columns, and item 2 is an expression. Return the columns it reads (any one column if it reads none) and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select <expression>'.",
+			"The select after a mutation can only return columns, and item 2 is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and compute it in a following '<name> | select ...'.",
 		]);
 	});
 
 	it.each([
 		[
 			"update users set name = 'B' where id = 1 | select distinct *",
-			"The select after a mutation cannot be distinct: it returns every written row. Bind the rows and read them instead: '| select <columns> | bind written', then 'written | select distinct ...'.",
+			"The select after a mutation cannot be distinct: it returns every written row. Bind its rows with '| bind <name>' and read them in a following '<name> | select distinct ...'.",
 		],
 		[
 			"update users set name = 'B' where id = 1 | select * | select id",
-			"A mutation can end with one select only. Bind the rows and read them instead: '| select <columns> | bind written', then 'written | select ...'.",
+			"A mutation can end with one select only. Bind its rows with '| bind <name>' and read them in a following '<name> | select ...'.",
 		],
 		[
 			"update users set name = 'B' where id = 1 | select id, posts.author.*",
-			"The select after a mutation can only return columns of the written table, not 'posts.author.*'. Return the columns you need from the written rows, then read the relation in a separate query.",
+			"The select after a mutation can only return columns of the written table, not 'posts.author.*'. Read the relation in a separate query, before the mutation if the mutation deletes its rows.",
+		],
+		[
+			'delete from users where id = 1 | select posts.*',
+			"The select after a mutation can only return columns of the written table, not 'posts.*'. Read the relation in a separate query, before the mutation if the mutation deletes its rows.",
+		],
+		[
+			"update users set name = 'B' where id = 1 | select upper(name) as n | bind w\nw | select n",
+			"The select after a mutation can only return columns, and 'n' is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and compute it in a following '<name> | select ...'.",
+		],
+		[
+			'users | select name | bind src\ninsert into users from src | select lower(name) as n',
+			"The select after a mutation can only return columns, and 'n' is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and compute it in a following '<name> | select ...'.",
 		],
 		[
 			`update users set name = 'B' where id = 1 | select upper(name) as "say ""hi"""`,
-			`The select after a mutation can only return columns, and 'say "hi"' is an expression. Return the columns it reads (any one column if it reads none) and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select <expression> as "say ""hi"""'.`,
+			`The select after a mutation can only return columns, and 'say "hi"' is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and compute it in a following '<name> | select ...'.`,
 		],
 	])('refuses %s with its code and message (#1823)', (text, message) => {
 		const result = compile(text, null);

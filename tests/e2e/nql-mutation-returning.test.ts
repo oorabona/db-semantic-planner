@@ -1,7 +1,7 @@
 /**
  * The select that ends an NQL mutation on real PostgreSQL (#1823): it returns
  * columns of the written rows. Any other item is refused before the write is
- * sent, and the bind form computes it from the returned rows instead.
+ * sent; a read of the bound rows computes the expressions these tests use.
  */
 
 import { createOrm, schema } from '@dbsp/core';
@@ -60,11 +60,8 @@ async function watchedOrm() {
 	return { db, sent };
 }
 
-const BIND =
-	"Bind the rows and read them instead: '| select <columns> | bind written', then";
-
-function expressionRefusal(named: string, read: string): string {
-	return `The select after a mutation can only return columns, and ${named} is an expression. Return the columns it reads (any one column if it reads none) and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select ${read}'.`;
+function expressionRefusal(named: string): string {
+	return `The select after a mutation can only return columns, and ${named} is an expression. Return the columns it reads (any one column if it reads none), bind the rows with '| bind <name>' and compute it in a following '<name> | select ...'.`;
 }
 
 describe('the select that ends an NQL mutation (#1823)', () => {
@@ -99,40 +96,40 @@ describe('the select that ends an NQL mutation (#1823)', () => {
 	const refused: ReadonlyArray<readonly [string, string]> = [
 		[
 			"update employees set name = 'B' where id = 1 | select id, upper(name) as n",
-			expressionRefusal("'n'", '<expression> as "n"'),
+			expressionRefusal("'n'"),
 		],
 		[
 			'update employees set level = level + 1 where id = 1 | select level * 2',
-			expressionRefusal('item 1', '<expression>'),
+			expressionRefusal('item 1'),
 		],
 		[
 			"insert into employees set id = 3, name = 'cy', level = 1 | select id, 'new' as tag",
-			expressionRefusal("'tag'", '<expression> as "tag"'),
+			expressionRefusal("'tag'"),
 		],
 		[
 			"upsert into employees on id set id = 1, name = 'x', level = 1 | select count(*) as c",
-			expressionRefusal("'c'", '<expression> as "c"'),
+			expressionRefusal("'c'"),
 		],
 		[
 			`update employees set name = 'B' where id = 1 | select upper(name) as "display, name"`,
-			expressionRefusal("'display, name'", '<expression> as "display, name"'),
+			expressionRefusal("'display, name'"),
 		],
 		[
 			"update employees set name = 'B' where id = 1 | select id, posts.*",
-			"The select after a mutation can only return columns of the written table, not 'posts.*'. Return the columns you need from the written rows, then read the relation in a separate query.",
+			"The select after a mutation can only return columns of the written table, not 'posts.*'. Read the relation in a separate query, before the mutation if the mutation deletes its rows.",
 		],
 		[
 			`update employees set name = 'B' where id = 1 | select id | bind first
 update employees set level = 9 where id = 2 | select upper(name) as n`,
-			expressionRefusal("'n'", '<expression> as "n"'),
+			expressionRefusal("'n'"),
 		],
 		[
 			'update employees set level = 1 where id > 0 | select distinct level',
-			`The select after a mutation cannot be distinct: it returns every written row. ${BIND} 'written | select distinct ...'.`,
+			"The select after a mutation cannot be distinct: it returns every written row. Bind its rows with '| bind <name>' and read them in a following '<name> | select distinct ...'.",
 		],
 		[
 			"update employees set name = 'B' where id = 1 | select id | select name",
-			`A mutation can end with one select only. ${BIND} 'written | select ...'.`,
+			"A mutation can end with one select only. Bind its rows with '| bind <name>' and read them in a following '<name> | select ...'.",
 		],
 	];
 
