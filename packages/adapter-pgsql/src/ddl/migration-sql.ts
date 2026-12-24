@@ -91,6 +91,12 @@ import {
 	MIGRATION_SCHEMA_SCOPE_SUBJECT,
 } from './schema-scope.js';
 import { mapColumnType, mapOnDeleteAction } from './type-mapping.js';
+import {
+	addUniqueConstraintSQL,
+	dropUniqueConstraintSQL,
+	uniqueConstraintForChange,
+	uniqueConstraintIndexSpec,
+} from './unique-constraint.js';
 
 // ── Helpers ─────────────────────────────────────────────────────
 
@@ -398,6 +404,7 @@ function isChangeSupported(
 			return isValidateConstraintSupported(change, caps);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'unique_constraint_mismatch':
 			return true;
 		case 'add_comment':
 		case 'drop_comment':
@@ -691,6 +698,10 @@ function claimedRelationNames(
 				? [requiredPhysicalIndexName(index, change.table, schemaName)]
 				: [];
 		}
+		case 'add_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return constraint ? [constraint.name] : [];
+		}
 		case 'add_primary_key':
 			return [
 				(change.meta?.name as string | undefined) ??
@@ -783,7 +794,17 @@ export function generateMigrationSQL(
 			? (buildCreateIndexSpec(change, schemaName) ?? [])
 			: [],
 	);
-	assertCreateIndexesSupported(createIndexSpecs, indexContext);
+	const uniqueConstraintSpecs = changes.flatMap((change) => {
+		const constraint =
+			change.kind === 'add_unique_constraint'
+				? uniqueConstraintForChange(change)
+				: undefined;
+		return constraint ? [uniqueConstraintIndexSpec(constraint)] : [];
+	});
+	assertCreateIndexesSupported(
+		[...createIndexSpecs, ...uniqueConstraintSpecs],
+		indexContext,
+	);
 	const paired = options?.managedStep
 		? new Map<SchemaChange, SchemaChange[]>()
 		: indexReplacementPairs(changes);
@@ -891,6 +912,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 			return 9;
 		case 'alter_column_unique':
 		case 'add_primary_key':
+		case 'add_unique_constraint':
 			return 10;
 		case 'create_index':
 			return 11;
@@ -914,6 +936,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 		case 'partition_change':
 		case 'undeclared_partition':
 		case 'enum_value_removal':
+		case 'unique_constraint_mismatch':
 			return 17;
 		case 'enable_rls':
 		case 'disable_rls':
@@ -1634,10 +1657,15 @@ function changeToUpSQL(
 			return upDropIndex(change, schemaName, indexContext);
 		case 'add_check_constraint':
 			return upAddCheckConstraint(change, schemaName);
+		case 'add_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return constraint && addUniqueConstraintSQL(constraint, schemaName);
+		}
 		case 'validate_constraint':
 			return upValidateConstraint(change, schemaName);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'unique_constraint_mismatch':
 			// Diagnostic only: the repair is the operator's, no SQL is rendered.
 			return undefined;
 		case 'drop_check_constraint': {
@@ -2023,6 +2051,14 @@ function changeToDownSQL(
 			};
 		}
 
+		case 'add_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return {
+				sql: constraint && dropUniqueConstraintSQL(constraint, schemaName),
+				destructive: true,
+			};
+		}
+
 		case 'drop_check_constraint': {
 			const check = change.meta?.check as CheckConstraintIR | undefined;
 			if (!check) return { sql: undefined, destructive: true };
@@ -2290,6 +2326,7 @@ function changeToDownSQL(
 
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'unique_constraint_mismatch':
 			return { sql: undefined, destructive: false };
 		case 'validate_constraint':
 			// DOWN: VALIDATE CONSTRAINT cannot be reversed in PostgreSQL

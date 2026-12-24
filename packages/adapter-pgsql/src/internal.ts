@@ -39,7 +39,11 @@ export {
 	compareSchemata,
 	needsDataMigration,
 } from './ddl/schema-diff.js';
-export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
+export {
+	assertPgExportedForeignKeyNames,
+	pgUniqueConstraintName,
+} from './physical-model/index.js';
+export { observedPgUniqueConstraintsByTable } from './physical-model/observed-constraints.js';
 export {
 	connectPgCheckout,
 	queryPgCheckout,

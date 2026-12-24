@@ -305,6 +305,7 @@ function lostObject(change: SchemaDiff['changes'][number]): string {
 		meta?.index?.name ??
 		meta?.fk?.name ??
 		meta?.check?.name ??
+		meta?.uniqueConstraint?.name ??
 		meta?.policy?.name ??
 		(change.column !== undefined
 			? `on column ${change.column}`
@@ -354,8 +355,9 @@ function changeTargetsDeclaredTable(
 }
 
 /**
- * Managed steps run in phase order, except for a removed enum. When its own step converts columns, it goes just before the column
- * changes. Otherwise it goes before the creations, which can take its name.
+ * Managed steps run in phase order, except for a removed enum. When its own step
+ * converts columns, it goes just before the column changes. Otherwise it goes
+ * before the creations, which can take its name.
  */
 function stepOrder(change: SchemaDiff['changes'][number]): number {
 	if (change.meta?.lookupReplacement !== undefined)
@@ -679,6 +681,7 @@ export async function runGeneratorPlan(input: {
 						((change.kind === 'alter_column_nullable' &&
 							change.meta?.nullable === false) ||
 							change.kind === 'add_check_constraint' ||
+							change.kind === 'add_unique_constraint' ||
 							(change.kind === 'validate_constraint' &&
 								// Foreign-key validation on the adopted table is admission drift.
 								!(change.meta?.fk && adoptionMismatches.has(change.table))) ||
@@ -695,12 +698,13 @@ export async function runGeneratorPlan(input: {
 			}
 		}
 		// A change only a data migration can make refuses the plan with its details, and
-		// a blocking foreign-key state with its repair. A table under a reviewed replacement never
-		// carries one here: a diagnosed foreign key is declared, and its replacement was refused at planning.
+		// so does a diagnostic state. A table under a reviewed replacement never carries
+		// one here: a diagnosed constraint is declared, and its replacement was refused at planning.
 		const blocking = executableDiff.changes.find(
 			(change) =>
 				change.kind === 'foreign_key_not_enforced' ||
 				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'unique_constraint_mismatch' ||
 				needsDataMigration(change),
 		);
 		if (blocking)
