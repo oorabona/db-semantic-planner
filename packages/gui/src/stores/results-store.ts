@@ -23,7 +23,7 @@ export interface QueryResult {
 	readonly rows: ReadonlyArray<Record<string, unknown>>;
 	/** Execution time in milliseconds */
 	readonly durationMs: number;
-	/** Total row count if truncated (from server) */
+	/** Rows PostgreSQL counted: read, or written by a statement that returns none */
 	readonly totalRows?: number | undefined;
 	/** Whether the result was truncated by maxRows */
 	readonly truncated?: boolean | undefined;
@@ -35,6 +35,12 @@ export interface QueryResult {
 	readonly params?: ReadonlyArray<unknown> | undefined;
 	/** Plan report (from NQL execution) */
 	readonly plan?: unknown | undefined;
+}
+
+/** Rows returned, or written by a statement that returns none. */
+export function countRows(result: QueryResult): number | undefined {
+	// Only a statement that returns rows has columns, even when it found none.
+	return result.columns.length > 0 ? result.rows.length : result.totalRows;
 }
 
 export interface ResultsState {

@@ -36,6 +36,22 @@ describe('query-executor', () => {
 		};
 	}
 
+	it.each([
+		['a write', { rows: [], fields: [], rowCount: 2 }, 2],
+		[
+			'a statement without a count',
+			{ rows: [], fields: [], rowCount: null },
+			undefined,
+		],
+	])('returns the count of PostgreSQL for %s', async (_name, answer, total) => {
+		const pool = { query: vi.fn().mockResolvedValue(answer) };
+		const result = await handleExecuteSQL(
+			{ connectionId: 'c1', sql: 'DELETE FROM users' },
+			() => pool,
+		);
+		expect(result.totalRows).toBe(total);
+	});
+
 	describe('handleExecuteSQL — SELECT pagination', () => {
 		it('wraps SELECT with LIMIT N+1', async () => {
 			const rows = Array.from({ length: 5 }, (_, i) => ({

@@ -4,7 +4,11 @@
 
 import { ChevronDown, Download, Loader2 } from 'lucide-react';
 import { downloadCsv, toCsv } from '@/lib/csv-export';
-import { triggerFetchMore, useResultsStore } from '@/stores/results-store';
+import {
+	countRows,
+	triggerFetchMore,
+	useResultsStore,
+} from '@/stores/results-store';
 
 // ── StatusBar ────────────────────────────────────────────────────
 
@@ -27,7 +31,11 @@ export function StatusBar() {
 			return <span className="text-xs text-muted-foreground">Ready</span>;
 		}
 
-		const rowCount = result.rows.length;
+		const rowCount = countRows(result);
+		const outcome =
+			rowCount === undefined
+				? 'Done'
+				: `${rowCount.toLocaleString()} row${rowCount !== 1 ? 's' : ''}${result.columns.length > 0 ? '' : ' affected'}`;
 		const timing =
 			result.durationMs < 1000
 				? `${result.durationMs.toFixed(1)}ms`
@@ -38,7 +46,8 @@ export function StatusBar() {
 
 		return (
 			<span className="text-xs text-muted-foreground">
-				{rowCount.toLocaleString()} rows{truncationText} · {timing}
+				{outcome}
+				{truncationText} · {timing}
 			</span>
 		);
 	})();

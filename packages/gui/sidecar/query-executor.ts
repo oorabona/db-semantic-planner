@@ -36,7 +36,8 @@ interface QueryResponse {
 	rows: Record<string, unknown>[];
 	columns: string[];
 	durationMs: number;
-	totalRows?: number;
+	/** Rows PostgreSQL counted. Absent when it gives no count. */
+	totalRows?: number | undefined;
 	truncated?: boolean;
 	cursorId?: string;
 	sql?: string;
@@ -240,7 +241,7 @@ export async function handleExecuteSQL(
 		rows,
 		columns,
 		durationMs,
-		totalRows: result.rowCount ?? rows.length,
+		totalRows: result.rowCount ?? undefined,
 	};
 }
 
@@ -370,7 +371,7 @@ export async function handleExecuteNQL(
 		rows,
 		columns,
 		durationMs,
-		totalRows: dbResult.rowCount ?? rows.length,
+		totalRows: dbResult.rowCount ?? undefined,
 		sql,
 		params: sqlParams,
 		plan: planReport,
