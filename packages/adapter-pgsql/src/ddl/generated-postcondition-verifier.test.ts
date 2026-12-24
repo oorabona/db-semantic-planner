@@ -376,6 +376,23 @@ describe('generated postcondition verifier', () => {
 				session: tableSession([
 					{
 						column_name: 'mood',
+						column_type: 'mood',
+						column_type_schema: 'tenant',
+						is_not_null: true,
+					},
+				]),
+				postcondition: v3Table([
+					{ name: 'mood', type: '"public".mood', nullable: false },
+				]),
+				address: tableAddress,
+			}),
+		).rejects.toThrow('columns[0].type');
+
+		await expect(
+			verifyGeneratedTablePostcondition({
+				session: tableSession([
+					{
+						column_name: 'mood',
 						column_type: '"Mixed_Case".mood',
 						column_type_schema: 'Mixed_Case',
 						is_not_null: true,

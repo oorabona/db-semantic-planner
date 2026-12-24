@@ -3495,6 +3495,11 @@ describe('ENUM types', () => {
 		expect(generateMigrationSQL(dropped)).toEqual([
 			'DROP TYPE "public"."status" CASCADE;',
 		]);
+		expect(
+			generateMigrationSQL(
+				makeDiff([change('drop_enum', { isValueRemoval: true })]),
+			),
+		).toEqual(['DROP TYPE IF EXISTS "public"."status" CASCADE;']);
 		expect(generateDownSQL(makeDiff([change('create_enum')]))).toEqual([
 			'DROP TYPE IF EXISTS "public"."status" CASCADE;',
 		]);

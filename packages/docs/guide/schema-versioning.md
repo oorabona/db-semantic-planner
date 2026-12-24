@@ -51,8 +51,7 @@ DROP TYPE "public"."shade" CASCADE;
 
 A type name authored without a schema (`dbType: 'shade'`) is written as authored,
 and PostgreSQL resolves it through the `search_path`, even when the model also
-declares an enum of that name. Write `dbType: 'public.shade'` to choose the type
-when another schema of the `search_path` holds a `shade`. The SQL carries no durable identity binding to the
+declares an enum of that name. The SQL carries no durable identity binding to the
 original comparison. `CASCADE` can remove dependent objects outside the compared
 schema.
 
