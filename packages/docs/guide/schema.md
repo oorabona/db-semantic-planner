@@ -90,7 +90,7 @@ const db = schema({
 | `'boolean'` | `boolean` | |
 | `'timestamp'` | `timestamptz` | |
 | `'date'` | `date` | |
-| `'time'` | `time` | |
+| `'time'` | `time` | Read and written as text, for example `'12:34:56'`. |
 | `'json'` | `jsonb` | Set `dbType: 'pg_catalog.json'` to create a `json` column. |
 | `'jsonb'` | `jsonb` | |
 
@@ -243,6 +243,25 @@ parentId: ref('categories', {
   roles: { parent: 'parent', children: 'children' },
 }),
 ```
+
+A foreign key to a boolean, date, time or JSON column is read with the type of that column, unless its own options set `type` or `js`. To write one that references a JSON column, pass the JSON text, for example `JSON.stringify(value)`. Here `shifts.day` is a `Date` and `shifts.endsAt` a `string`:
+
+```typescript
+import { createOrm, ref, schema } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const planning = schema({
+  days: { id: 'integer', day: { type: 'date', unique: true } },
+  shifts: { id: 'integer', endsAt: 'time', day: ref('days', { references: ['day'] }) },
+});
+const orm = createOrm({ schema: planning, adapter: createPgCompileOnlyAdapter() });
+
+orm.select('shifts').columns(['day', 'endsAt']).dump().sql;
+// SQL: SELECT shifts.day, shifts."endsAt" FROM shifts
+// rows: { day: Date; endsAt: string }[]
+```
+
+If a date or timestamp column can hold `infinity`, check the value before you call a `Date` method: selected as a column of the query, PostgreSQL's `infinity` is read as the number `Infinity`.
 
 ### ref() Options
 

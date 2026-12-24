@@ -9,6 +9,7 @@ import { REF_BRAND } from '@dbsp/types';
  * @since DX-040
  */
 
+import type { JsonValue } from './schema.js';
 import type {
 	ColumnRef,
 	RelationRef,
@@ -220,8 +221,8 @@ export type DecimalColumnReadType<C> = C extends { readonly js: 'number' }
  * Map schema column types to TypeScript types.
  */
 type MapColumnTypeToTS<T extends SchemaColumnType> =
-	// String types
-	T extends 'string' | 'text' | 'uuid'
+	// String types; PostgreSQL's `time` has no date, so it is read as text
+	T extends 'string' | 'text' | 'uuid' | 'time'
 		? string
 		: // Numeric types
 			T extends 'number' | 'integer' | 'decimal'
@@ -233,7 +234,7 @@ type MapColumnTypeToTS<T extends SchemaColumnType> =
 					T extends 'boolean'
 					? boolean
 					: // Date/time types
-						T extends 'date' | 'time' | 'datetime' | 'timestamp'
+						T extends 'date' | 'datetime' | 'timestamp'
 						? Date
 						: // JSON types
 							T extends 'json' | 'jsonb'
@@ -349,13 +350,27 @@ type ResolveRef<
 		>
 	: never;
 
-type TargetReadOfType<Type> = Type extends 'bigint'
+type TargetReadOfType<Type, Json> = Type extends 'bigint'
 	? bigint
 	: Type extends 'decimal'
 		? string
 		: Type extends 'unresolved'
 			? unknown
-			: number | string;
+			: Type extends 'json' | 'jsonb'
+				? Json
+				: Type extends 'boolean' | 'date' | 'datetime' | 'timestamp' | 'time'
+					? MapColumnTypeToTS<Type>
+					: number | string;
+
+/** PostgreSQL also takes a boolean, a date or a time as text. */
+type TextInputOfType<Type> = Type extends
+	| 'boolean'
+	| 'date'
+	| 'datetime'
+	| 'timestamp'
+	| 'time'
+	? number | string
+	: never;
 
 /** The read type of a ref option `type`; `Default` when it may be absent. */
 type DeclaredReadOr<Declared, Default> = Declared extends 'decimal'
@@ -373,13 +388,15 @@ type ReadOfRefOptions<
 	S extends SchemaDefinition,
 	Target,
 	Options,
+	Json,
 > = Options extends unknown
 	? JsReadOr<
 			Options,
 			DeclaredReadOr<
 				Held<Options, 'type'>,
 				TargetReadOfType<
-					ResolveTarget<S, Target, Held<Options, 'references'>, []>
+					ResolveTarget<S, Target, Held<Options, 'references'>, []>,
+					Json
 				>
 			>
 		>
@@ -389,8 +406,9 @@ type ReadOfRefOptions<
 type InferRefNonNullReadType<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
+	Json = JsonValue,
 > = R extends RefDefinition
-	? ReadOfRefOptions<S, R['target'], R['options']>
+	? ReadOfRefOptions<S, R['target'], R['options'], Json>
 	: never;
 
 export type InferRefReadTypeFromSchema<
@@ -415,24 +433,28 @@ export type InferRefSqlTypeFromSchema<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
 > = R extends RefDefinition
-	? SqlOfType<ResolveRef<S, R['target'], R['options'], []>>
+	?
+			| SqlOfType<ResolveRef<S, R['target'], R['options'], []>>
+			| TextInputOfType<ResolveRef<S, R['target'], R['options'], []>>
 	: never;
 
 /**
  * What a write to a ref accepts, `null` apart: the values of every choice. When
- * only some choices leave the column unknown, any value except `null`.
+ * only some choices leave the column unknown, any value except `null`. A JSON
+ * value is given as its text: `null` would be an SQL `NULL`, an array an SQL one.
  */
 export type InferRefInputFromSchema<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
 > =
-	unknown extends InferRefNonNullReadType<S, R>
+	unknown extends InferRefNonNullReadType<S, R, number | string>
 		? [ResolveRef<S, R['target'], R['options'], []>] extends ['unresolved']
 			? unknown
 			: NonNullable<unknown>
 		:
-				| InferRefNonNullReadType<S, R>
-				| NumericSqlOfType<ResolveRef<S, R['target'], R['options'], []>>;
+				| InferRefNonNullReadType<S, R, number | string>
+				| NumericSqlOfType<ResolveRef<S, R['target'], R['options'], []>>
+				| TextInputOfType<ResolveRef<S, R['target'], R['options'], []>>;
 
 /** The read type of a column, one part per branch of its declaration. */
 type InferColumnReadType<
