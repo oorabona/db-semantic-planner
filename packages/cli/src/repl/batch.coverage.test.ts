@@ -1576,6 +1576,15 @@ describe('coalesceContinuations parity with engine', () => {
 		).toEqual(['from users\nwhere active = true\norder by id']);
 	});
 
+	it.each([
+		[['.import a \\', 'b.sql'], '.import a b.sql'],
+		[['.import a\\', 'b.sql'], '.import a b.sql'],
+		[['.import a  \\', 'b.sql'], '.import a  b.sql'],
+		[['.load \\', 'users \\', 'b.csv'], '.load users b.csv'],
+	])('reads the dot command %j as one line', (lines, command) => {
+		expect(coalesceContinuations(lines)).toEqual([command]);
+	});
+
 	it('blank line flushes pending continuation and is dropped', () => {
 		// 'from users \\' starts an accumulation; '' flushes it; only 'where id = 1' remains
 		expect(

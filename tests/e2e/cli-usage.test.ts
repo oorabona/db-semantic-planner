@@ -410,7 +410,10 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 		await writeFile(join(directory, 'by option.sql'), insert(91));
 		await writeFile(join(directory, 'by  command.sql'), insert(2));
 		await writeFile(join(directory, 'by command.sql'), insert(92));
-		await writeFile(join(directory, 'on two lines.sql'), insert(4));
+		await writeFile(join(directory, 'on two  lines.sql'), insert(4));
+		await writeFile(join(directory, 'on two lines.sql'), insert(94));
+		await writeFile(join(directory, 'line\nbreak.sql'), insert(5));
+		await writeFile(join(directory, 'line break.sql'), insert(95));
 		await writeFile(join(directory, 'some  rows.csv'), 'id\n3\n');
 		await writeFile(join(directory, 'some rows.csv'), 'id\n93\n');
 		await writeFile(join(directory, 'all rows.csv'), 'untouched');
@@ -418,7 +421,7 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 			join(directory, 'input.dbsp'),
 			[
 				'.import   by  command.sql  ',
-				'.import on two \\',
+				'.import on two  \\',
 				'lines.sql',
 				'.load  employees \t some  rows.csv',
 				'.dump employees all  rows.csv',
@@ -433,6 +436,7 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 			schema,
 			'--import',
 			'by  option.sql',
+			'line\nbreak.sql',
 			'--input',
 			'input.dbsp',
 		]);
@@ -441,7 +445,7 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 		const { rows } = await pool.query(
 			`SELECT id FROM ${quoteIdent(schema)}.employees ORDER BY id`,
 		);
-		expect(rows).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
+		expect(rows).toEqual([1, 2, 3, 4, 5].map((id) => ({ id })));
 		expect(result.stdout).toContain('Imported: by  command.sql');
 		expect(result.stdout).toContain('rows from employees to all  rows.csv');
 		const [header, ...exported] = (
@@ -451,7 +455,7 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 			.split('\n');
 		expect(header).toBe('id');
 		// The export has no declared order.
-		expect(exported.sort()).toEqual(['1', '2', '3', '4']);
+		expect(exported.sort()).toEqual(['1', '2', '3', '4', '5']);
 		expect(await readFile(join(directory, 'all rows.csv'), 'utf8')).toBe(
 			'untouched',
 		);

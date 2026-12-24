@@ -13,6 +13,7 @@ import {
 	isValidTableOption,
 	TABLE_OPTIONS,
 } from '../../config.js';
+import { joinContinuation } from '../batch-internals.js';
 import {
 	CompletionProvider,
 	enhanceErrorWithSuggestion,
@@ -245,22 +246,20 @@ export class ReplEngine {
 
 		// Backslash continuation: accumulate and wait for next line
 		if (trimmed.endsWith('\\')) {
-			this.continuationBuffer +=
-				(this.continuationBuffer ? '\n' : '') + trimmed.slice(0, -1);
+			this.continuationBuffer = joinContinuation(
+				this.continuationBuffer,
+				trimmed.slice(0, -1),
+			);
 			return;
 		}
 
 		// Merge continuation buffer with current line
-		const merged = this.continuationBuffer
-			? `${this.continuationBuffer}\n${trimmed}`
-			: trimmed;
+		const merged = joinContinuation(this.continuationBuffer, trimmed);
 		this.continuationBuffer = '';
 
 		// --- Dot commands ---
 		if (merged.startsWith('.')) {
-			// A command continued on the next line reads as one line: a file path
-			// must not hold the line break.
-			await this.processDotCommand(merged.replace(/\s*\n/g, ' '));
+			await this.processDotCommand(merged);
 			return;
 		}
 
