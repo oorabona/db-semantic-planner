@@ -491,13 +491,31 @@ function parseDeferredRow(
 	}
 }
 
+const NUMERIC_ARRAY_OID: number = 1231;
+
+/**
+ * Read a `numeric[]` with the exact text of each element. PostgreSQL quotes no
+ * element of this type, and writes the bounds first when they do not start at 1.
+ */
+function readNumericArray(value: string | Buffer): unknown {
+	return JSON.parse(
+		String(value)
+			.replace(/^.*=/, '')
+			.replace(/[^{},]+/g, (item) => (item === 'NULL' ? 'null' : `"${item}"`))
+			.replaceAll('{', '[')
+			.replaceAll('}', ']'),
+	);
+}
+
 /** The text parsers of a client, or the driver's when it has none of its own. */
 function textParserOf(client: object): TextParserOf {
 	const own = client as Partial<Pick<PoolClient, 'getTypeParser'>>;
 	return (oid) =>
-		typeof own.getTypeParser === 'function'
-			? own.getTypeParser(oid, 'text')
-			: pg.types.getTypeParser(oid, 'text');
+		oid === NUMERIC_ARRAY_OID
+			? readNumericArray
+			: typeof own.getTypeParser === 'function'
+				? own.getTypeParser(oid, 'text')
+				: pg.types.getTypeParser(oid, 'text');
 }
 
 /** Why the included values of a result could not be read. */
@@ -9819,6 +9837,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							// dbsp converts int8 and numeric from their text, by position.
 							if (format === 'text' && (oid === 20 || oid === 1700)) {
 								if (deferParsers) deferredParsers.push(asReceived);
+								return asReceived;
+							}
+							if (format === 'text' && oid === NUMERIC_ARRAY_OID) {
+								if (!deferParsers) return readNumericArray;
+								deferredParsers.push(readNumericArray);
 								return asReceived;
 							}
 							const parser = client.getTypeParser(oid, format);

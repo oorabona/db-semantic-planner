@@ -376,7 +376,8 @@ A declared column of an included row has the value that selecting the same colum
 | `date`, `timestamp` | `Date`; `Infinity` or `-Infinity` for an infinite one |
 | `bigint`, `decimal` | The type its `js` option asks for, or its default (`bigint`, exact text) |
 | `bytea` | `Buffer` |
-| Arrays, `interval`, `point` and other types | What the parser of the connection returns |
+| `numeric[]` | An array with the exact text of each element |
+| Other arrays, `interval`, `point` and other types | What the parser of the connection returns |
 
 `include()` and the NQL relation selections, the outputs of an included named query (`sum`, `count`, `max`), and every method that returns included rows follow this rule. `stream()` gives the read values in the transport field.
 

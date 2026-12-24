@@ -137,6 +137,24 @@ const TYPES = {
 		`'{${WIDE},NULL}'`,
 		[`${WIDE}`, null],
 	],
+	amounts: [
+		'numeric[]',
+		{ type: 'decimal', dbType: 'numeric[]' },
+		`'{1234567890.12345678901,NULL,NaN,-0.50}'`,
+		['1234567890.12345678901', null, 'NaN', '-0.50'],
+	],
+	amounts_grid: [
+		'numeric[]',
+		{ type: 'decimal', dbType: 'numeric[]' },
+		`'[0:1][2:2]={{1.10},{2}}'`,
+		[['1.10'], ['2']],
+	],
+	amounts_empty: [
+		'numeric[]',
+		{ type: 'decimal', dbType: 'numeric[]' },
+		`'{}'`,
+		[],
+	],
 	instants: [
 		'timestamptz[]',
 		{ type: 'timestamp', dbType: 'timestamptz[]' },

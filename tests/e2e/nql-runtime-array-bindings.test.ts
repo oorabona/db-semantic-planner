@@ -1879,7 +1879,6 @@ insert into copied from saved | select id`,
 
 	it('keeps private array cells by output position and submits one producer statement', async () => {
 		const selected = vi.fn();
-		const numericImages: string[] = [];
 		const parser = vi.fn((text: string) =>
 			text === '[0:0]={first}' ? null : ['decoded by application'],
 		);
@@ -1889,13 +1888,6 @@ insert into copied from saved | select id`,
 			types: {
 				getTypeParser(oid, format) {
 					selected(oid, format);
-					if (Number(oid) === 1231 && format === 'text') {
-						const decode = types.getTypeParser(oid, format);
-						return (value: string) => {
-							numericImages.push(value);
-							return decode(value);
-						};
-					}
 					return Number(oid) === 1009 && format === 'text'
 						? parser
 						: types.getTypeParser(oid, format);
@@ -2042,13 +2034,14 @@ source | select id`.all();
 				await db.nql`source | select distinct amounts | bind saved
 update source set label = 'distinct' where id = 1 | select id | bind touched
 insert into distinct_copy from saved | select amounts`.all();
-			expect(distinctRows).toStrictEqual([{ amounts: [1] }]);
+			// DISTINCT keeps the text of one of the two equal values.
+			const { amounts } = distinctRows[0] as { amounts: string[] };
+			expect([['1.0'], ['1.00']]).toContainEqual(amounts);
+			expect(distinctRows).toHaveLength(1);
 			const distinctStored = (
 				await pool.query(`SELECT amounts::text FROM ${scope}.distinct_copy`)
 			).rows;
-			expect(numericImages).toHaveLength(2);
-			expect(['{1.0}', '{1.00}']).toContain(numericImages[0]);
-			expect(distinctStored).toStrictEqual([{ amounts: numericImages[0] }]);
+			expect(distinctStored).toStrictEqual([{ amounts: `{${amounts[0]}}` }]);
 		} finally {
 			await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
 			await pool.end();
