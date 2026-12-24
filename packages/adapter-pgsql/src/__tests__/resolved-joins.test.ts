@@ -778,6 +778,11 @@ describe('#982: multi-hop relation joins', () => {
 				get(target, property) {
 					if (property === 'getRelationsFrom')
 						return (table: string) => target.getRelationsFrom(table).map(own);
+					if (property === 'getRelation')
+						return (name: string) => {
+							const relation = target.getRelation(name);
+							return relation && own(relation);
+						};
 					const member = Reflect.get(target, property);
 					return typeof member === 'function' ? member.bind(target) : member;
 				},
