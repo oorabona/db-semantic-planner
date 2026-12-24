@@ -173,7 +173,7 @@
 		},
 		"packages/docs/guide/production.md": {
 			"explicit-skip": 10,
-			"real-db-only": 4,
+			"real-db-only": 5,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/queries.md": {
@@ -228,7 +228,7 @@
 		},
 		"packages/docs/guide/transactions.md": {
 			"explicit-skip": 1,
-			"real-db-only": 10,
+			"real-db-only": 11,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/why-dbsp.md": {

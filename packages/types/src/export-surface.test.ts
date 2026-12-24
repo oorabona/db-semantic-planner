@@ -73,6 +73,10 @@ const rootNames = [
 	// The batch-sourced insert and upsert intents (#1189).
 	'InsertSelectIntent',
 	'UpsertSelectIntent',
+	// The options of the adapter's optional explain() (#1818).
+	'ExplainReadOptions',
+	// The declared UNIQUE constraint over several columns (#1763).
+	'UniqueConstraintIR',
 ];
 const rootRuntime = [
 	'RangeAllocator',

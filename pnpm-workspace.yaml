@@ -16,6 +16,7 @@ minimumReleaseAgeExclude:
   - '@dbsp/*'
   # Advisory fix, younger than the age limit.
   - hono@4.13.26
+  - '@oorabona/vitest-monocart-coverage@4.0.2'
 # Which dependency build scripts may run. A name absent from this map is
 # undecided, and pnpm reports it on every install until someone decides.
 #
@@ -79,6 +80,7 @@ catalog:
   '@types/react': ^19.2.17
   '@types/react-dom': ^19.2.3
   '@vitejs/plugin-react': ^6.0.3
+  '@oorabona/vitest-monocart-coverage': ^4.0.2
   '@vitest/coverage-v8': ^5.1.1
   better-sqlite3: ^12.6.0
   chevrotain: ^13.2.0
@@ -95,6 +97,9 @@ catalog:
   markdown-it: ^15.0.3
   mermaid: ^11.16.0
   monaco-editor: ^0.56.0
+  # Same major as @oorabona/vitest-monocart-coverage depends on: the profiles it
+  # writes are read back by this copy.
+  monocart-coverage-reports: ^2.13.2
   # Also the published peer range of @dbsp/cli: 8.21 is where pg records
   # _txStatus, which the adapter reads. Do not raise this floor without a
   # reason in the code — a consumer excluded from the range is a consumer

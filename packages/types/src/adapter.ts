@@ -662,11 +662,31 @@ export interface ExecutingAdapter extends BaseAdapter {
 		readonly decodedJsonColumns?: DecodedJsonColumns;
 	}>;
 
+	/**
+	 * Return the database's plan of a compiled read, when the adapter supports
+	 * it: a string for `'text'`, data in the database's own shape for `'json'`.
+	 *
+	 * The query runs only with `analyze: true`. As with `execute()`, the caller
+	 * answers for what the query does; the builders send reads only.
+	 */
+	explain?(
+		query: CompiledQuery,
+		options?: ExplainReadOptions,
+	): Promise<unknown>;
+
 	/** Execute a query and return the first result or null. */
 	executeOne<T>(query: CompiledQuery<T>): Promise<T | null>;
 
 	/** Execute a query and return the first result or throw. */
 	executeOneOrThrow<T>(query: CompiledQuery<T>): Promise<T>;
+}
+
+/** What to ask of the database's plan. */
+export interface ExplainReadOptions {
+	/** Run the read and report what was measured. Off by default. */
+	readonly analyze?: boolean;
+	/** `'text'` (default) for reading, `'json'` for the plan as data. */
+	readonly format?: 'text' | 'json';
 }
 
 /**
