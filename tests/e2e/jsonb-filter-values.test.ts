@@ -14,6 +14,7 @@ import {
 	eq,
 	existsSubquery,
 	exprRef,
+	fn,
 	gt,
 	inArray,
 	isDistinctFrom,
@@ -472,14 +473,18 @@ f | where renamed = ${value} | select id`.all(),
 
 	it('compares an output that both parts of recursive() cast', async () => {
 		const scoped = await orm;
-		const walk = (step: 'jsonb' | 'text') =>
+		const known = (column: string) => cast(exprRef(column), 'jsonb').as('doc');
+		// Returns jsonb, which the compiler does not know.
+		const opaque = (column: string) =>
+			fn('jsonb_strip_nulls', exprRef(column)).as('doc');
+		const walk = (base: typeof known, step: typeof known) =>
 			scoped
 				.recursive('walk', {
 					base: scoped
 						.select('docs')
 						.columns([
 							'id',
-							cast(exprRef('body'), 'jsonb').as('doc'),
+							base('body'),
 							cast(literal(1), 'integer').as('depth'),
 						])
 						.where(inArray('id', [1, 4])),
@@ -487,7 +492,7 @@ f | where renamed = ${value} | select id`.all(),
 						.select('walk' as 'docs')
 						.columns([
 							'id',
-							cast(exprRef('doc'), step).as('doc'),
+							step('doc'),
 							op('+', exprRef('depth'), literal(1)).as('depth'),
 						]),
 					maxDepth: 2,
@@ -495,12 +500,16 @@ f | where renamed = ${value} | select id`.all(),
 				.columns(['id', 'depth'])
 				.where(eq('doc', []))
 				.orderBy('depth');
-		expect(await walk('jsonb').all()).toEqual([
+		expect(await walk(known, known).all()).toEqual([
 			{ id: 4, depth: 1 },
 			{ id: 4, depth: 2 },
 		]);
 		// A part of unknown type leaves the output unknown.
-		expect(walk('text').dump().params.at(-1)).toEqual([]);
+		for (const query of [walk(known, opaque), walk(opaque, known)]) {
+			expect(query.dump().params).toEqual([[1, 4], 2, []]);
+			// PostgreSQL accepts the query and reads the array as `{}`.
+			expect(await query.all()).toEqual([]);
+		}
 	});
 
 	it('compares an extraction that a flat projection relays', async () => {
@@ -511,6 +520,11 @@ f | where renamed = ${value} | select id`.all(),
 notes | select id, doc.body as document | flat | bind enriched
 enriched | where document = ${value} | select id`.all(),
 		).toEqual([{ id: 2 }]);
+		expect(
+			scoped.nql`docs | select id, cells | bind docs
+notes | select id, doc.cells as document | flat | bind enriched
+enriched | where document = ${value} | select id`.dump().params,
+		).toEqual([[1, 2]]);
 	});
 
 	it('keeps an output cast to an SQL array', async () => {
@@ -536,6 +550,15 @@ enriched | where document = ${value} | select id`.all(),
 	it('names the type of a cast whose array JSON cannot hold', async () => {
 		await expect(ids(eq('body', cast(param([1n]), 'jsonb')))).rejects.toThrow(
 			"Invalid cast: type 'jsonb': the array cannot be serialised as JSON (Do not know how to serialize a BigInt); pass JSON text",
+		);
+		await expect(ids(eq(cast(exprRef('body'), 'jsonb'), [1n]))).rejects.toThrow(
+			"Invalid filter: type 'jsonb': the array cannot be serialised as JSON (Do not know how to serialize a BigInt); pass JSON text",
+		);
+		const nothing = Object.assign([1], { toJSON: () => undefined });
+		await expect(
+			ids(eq('native', cast(param(nothing), 'json'))),
+		).rejects.toThrow(
+			"Invalid cast: type 'json': the array cannot be serialised as JSON (JSON.stringify did not return text); pass JSON text",
 		);
 	});
 
@@ -580,6 +603,26 @@ d | where doc = ${[1, 2]} | select id`.dump();
 			expect(await read([9]).all()).toEqual([]);
 		},
 	);
+
+	it('keeps an array of text that the outer model declares as JSON', async () => {
+		const outer = schema({
+			docs: { id: { type: 'integer', primaryKey: true }, labels: 'jsonb' },
+		} as const);
+		const query = createOrm({ schema: outer, adapter: await getTestAdapter() })
+			.withSchema(SCHEMA)
+			.select('docs')
+			.columns(['id'])
+			.where(
+				and(
+					eq('id', 1),
+					existsSubquery(
+						(await orm).select('docs').where(eq('labels', ['a', 'b'])),
+					),
+				),
+			);
+		expect(query.dump().params).toEqual([1, ['a', 'b']]);
+		expect(await query.all()).toEqual([{ id: 1 }]);
+	});
 
 	it('uses the model of the inner query in existsSubquery()', async () => {
 		const outer = schema({

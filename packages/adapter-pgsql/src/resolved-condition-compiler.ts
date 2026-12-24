@@ -441,6 +441,8 @@ function operandDeclaration(
 type JsonOperand = {
 	/** The name to show in a refusal. */
 	readonly name: string;
+	/** What the name is: a column unless the operand is a cast. */
+	readonly nameKind?: 'type';
 	/** False when an array can be the value of a domain over an SQL array. */
 	readonly arrayIsDocument: boolean;
 };
@@ -490,7 +492,7 @@ function jsonDocument(
 	if (operand === undefined) return value;
 	if (Array.isArray(value))
 		return operand.arrayIsDocument
-			? serialiseJsonArray(value, operand.name, 'filter')
+			? serialiseJsonArray(value, operand.name, 'filter', operand.nameKind)
 			: value;
 	validateJsonCollection(value, operand.name, 'filter');
 	return value;
@@ -1489,7 +1491,11 @@ function compileResolvedConditionUnchecked(
 								? jsonOperand(tree.expression.operand, ctx, state)
 								: tree.expression.kind === 'cast' &&
 										isCatalogJsonTypeName(tree.expression.typeName)
-									? { name: tree.expression.typeName, arrayIsDocument: true }
+									? {
+											name: tree.expression.typeName,
+											nameKind: 'type',
+											arrayIsDocument: true,
+										}
 									: undefined,
 					)
 				: left;
