@@ -748,33 +748,42 @@ function compileRelationFilter(
 		: (outerAliases ?? []);
 	// Resolve the final relation target for inner scope validation.
 	const prevRelationTarget = ctx.currentRelationTarget;
+	// A nested quantifier starts from the table its enclosing quantifier
+	// reached; only the outermost one starts from the query's table, which
+	// may be a binding (#1828).
+	const sourceTable = prevRelationTarget ?? ctx.currentFromTable;
 	const bindingRelation =
-		ctx.currentFromTable && relFilter.relation[0]
+		prevRelationTarget === undefined &&
+		ctx.currentFromTable &&
+		relFilter.relation[0]
 			? resolveBindingRelationFilter(
 					ctx,
 					ctx.currentFromTable,
 					relFilter.relation,
 				)
 			: undefined;
-	if (ctx.currentFromTable && relFilter.relation[0]) {
-		if (ctx.validator) {
+	let where: WhereIntent;
+	try {
+		if (sourceTable && relFilter.relation[0] && ctx.validator) {
 			ctx.currentRelationTarget =
 				bindingRelation?.targetTable ??
 				ctx.validator.resolveRelationPathTarget(
-					ctx.currentFromTable,
+					sourceTable,
 					relFilter.relation,
 					`${relFilter.mode}('${relFilter.relation.join('.')}')`,
 				);
 		}
+		where = compileExpression(
+			relFilter.condition,
+			ctx,
+			fns,
+			relFilter.alias,
+			nestedOuterAliases,
+		);
+	} finally {
+		// Restored on a refusal too, so a reused compiler starts clean.
+		ctx.currentRelationTarget = prevRelationTarget;
 	}
-	const where = compileExpression(
-		relFilter.condition,
-		ctx,
-		fns,
-		relFilter.alias,
-		nestedOuterAliases,
-	);
-	ctx.currentRelationTarget = prevRelationTarget;
 	const relationFilterIntent: WhereRelationFilterIntent = {
 		kind: 'relationFilter',
 		relation: relFilter.relation,
