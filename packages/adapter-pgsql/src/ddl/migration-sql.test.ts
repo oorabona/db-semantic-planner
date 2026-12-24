@@ -8,7 +8,7 @@
  * - Destructive change filtering
  */
 
-import { ModelIRImpl } from '@dbsp/core';
+import { ModelIRImpl, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 import { recordForeignKeyName } from '@dbsp/core/internal';
 import type {
 	ColumnIR,
@@ -3454,8 +3454,8 @@ describe('ENUM types', () => {
 
 		const sql = generateMigrationSQL(diff, { schemaName: 'ignored' });
 		expect(sql).toEqual([
-			'CREATE TYPE "ignored"."status" AS ENUM (\'active\', \'inactive\');',
 			'DROP TYPE "ignored"."status";',
+			'CREATE TYPE "ignored"."status" AS ENUM (\'active\', \'inactive\');',
 			'ALTER TYPE "ignored"."status" ADD VALUE IF NOT EXISTS \'pending\' AFTER \'inactive\';',
 		]);
 	});
@@ -3885,6 +3885,49 @@ describe('changes that need a data migration', () => {
 					changes: [change],
 					message: `${change.details}\nWrite this data migration by hand, or pass includeDestructive: false to render the rest of the diff without its removals.`,
 				});
+			}
+		},
+	);
+
+	it.each(diagnostics.map((change) => [change.kind, change] as const))(
+		'reports %s before the other refusals and whatever the dialect supports',
+		(_kind, change) => {
+			const column = makeCol({ name: 'id', type: 'integer' });
+			const diff = makeDiff([
+				{
+					kind: 'alter_column_auto_increment',
+					table: 'orders',
+					column: 'id',
+					destructive: true,
+					details: '',
+					meta: {
+						column: { ...column, autoIncrement: true },
+						fromColumn: column,
+						autoIncrement: true,
+						previousAutoIncrement: false,
+						transition: 'enable',
+					},
+				},
+				change,
+			]);
+			for (const render of [generateMigrationSQL, generateDownSQL]) {
+				expect(() => render(makeDiff([diff.changes[0]!]))).toThrow(
+					expect.objectContaining({
+						name: 'AutoIncrementTransitionUnsupportedError',
+					}),
+				);
+				for (const options of [
+					{},
+					{
+						dialectCapabilities: {
+							...POSTGRESQL_CAPABILITIES,
+							supportsDDLEnumTypes: false,
+						},
+					},
+				])
+					expect(() => render(diff, options)).toThrow(
+						DataMigrationRequiredError,
+					);
 			}
 		},
 	);

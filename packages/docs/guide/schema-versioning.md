@@ -95,6 +95,12 @@ its statements.
   `IF EXISTS`: an extension, an enum or an identity already gone is an error.
 - Removed tables go in one statement, and so do removed extensions, so two that
   depend on each other can both go.
+- A table that belongs to a removed extension goes with the extension and has no
+  statement of its own.
+- When the diff also changes existing columns, removed enums, extensions and
+  sequences go after those changes, so after the new enums, extensions and
+  sequences are created. If a new one takes a name that a removed one still holds,
+  PostgreSQL refuses it: make the column changes in a first migration.
 - A policy that reads a removed column must be in the plan too. When the schema
   does not declare `policies` for that table, dbsp does not compare them, and
   PostgreSQL refuses the column.

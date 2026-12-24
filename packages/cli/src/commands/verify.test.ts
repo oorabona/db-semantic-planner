@@ -270,6 +270,25 @@ describe('verify command live diff integration', () => {
 		expect(process.exitCode).toBe(0);
 	});
 
+	it.each(['enum_value_removal', 'undeclared_partition'] as const)(
+		'escapes the catalogue text of %s for the terminal and keeps it raw in JSON',
+		async (kind) => {
+			const details = 'left \u001b[2J\nas it is';
+			mockComparePgsqlDatabaseSchema.mockResolvedValue(
+				makeDiff([{ kind, table: 'posts', details }]),
+			);
+
+			await runVerify();
+			const text = readStdout(logSpy);
+			expect(text).toContain('left \\u001b[2J\\nas it is');
+			expect(text).not.toContain('\u001b[2J');
+
+			logSpy.mockClear();
+			await runVerify(['--json']);
+			expect(JSON.parse(readStdout(logSpy)).issues[0].message).toBe(details);
+		},
+	);
+
 	it('prints live canonicalization warnings without changing JSON stdout', async () => {
 		mockComparePgsqlDatabaseSchema.mockImplementation(
 			async (

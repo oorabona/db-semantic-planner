@@ -259,9 +259,16 @@ export function verifyFromDiff(
 /**
  * Format verification result for CLI output.
  */
-/** The two foreign-key diagnostics carry raw catalogue names in their repair: their text form is escaped. */
+/** These diagnostics carry raw catalogue names or enum labels: their text form is escaped. */
+const RAW_CATALOGUE_TEXT: ReadonlySet<DriftIssue['type']> = new Set([
+	'fk_not_enforced',
+	'fk_name_mismatch',
+	'enum_value_mismatch',
+	'undeclared_partition',
+]);
+
 function issueText(issue: DriftIssue): string {
-	return issue.type === 'fk_not_enforced' || issue.type === 'fk_name_mismatch'
+	return RAW_CATALOGUE_TEXT.has(issue.type)
 		? escapeDiagnosticText(issue.message)
 		: issue.message;
 }

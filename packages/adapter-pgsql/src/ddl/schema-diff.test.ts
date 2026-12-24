@@ -5251,8 +5251,18 @@ describe('Partitioning', () => {
 				makeModel([events]),
 			);
 			expect(renameAlone.changes).toHaveLength(1);
-			for (const render of [generateMigrationSQL, generateDownSQL])
-				expect(render(diff)).toEqual(render(renameAlone));
+			for (const [render, expected] of [
+				[generateMigrationSQL, []],
+				[
+					generateDownSQL,
+					[
+						'-- WARNING: Cannot reverse readdress_table "occurrences" without a new declared re-addressing',
+					],
+				],
+			] as const) {
+				expect(render(diff)).toEqual(expected);
+				expect(render(renameAlone)).toEqual(expected);
+			}
 		});
 
 		it('removes a tree none of whose tables is declared', () => {

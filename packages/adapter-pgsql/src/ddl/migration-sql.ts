@@ -545,6 +545,16 @@ function replacementSQL(
 	return buildDoBlock(`BEGIN\n${statements.join('\n')}\nEND;`);
 }
 
+/** Before every other refusal: the caller has to write this migration by hand. */
+function assertNoDataMigration(
+	diff: SchemaDiff,
+	options?: MigrationSQLOptions,
+): void {
+	if (options?.includeDestructive === false) return;
+	const changes = diff.changes.filter(needsDataMigration);
+	if (changes.length > 0) throw new DataMigrationRequiredError(changes);
+}
+
 function changesAppliedByUp(
 	diff: SchemaDiff,
 	options?: MigrationSQLOptions,
@@ -573,8 +583,6 @@ function changesAppliedByUp(
 			options?.fkAutoIndex !== false ||
 			change.meta?.automaticForeignKeyIndex !== true,
 	);
-	const unsupported = supportedChanges.filter(needsDataMigration);
-	if (unsupported.length > 0) throw new DataMigrationRequiredError(unsupported);
 	if (!includeDestructive)
 		assertNoRetainedLookupAddressReuse(
 			diff.changes,
@@ -762,6 +770,7 @@ export function generateMigrationSQL(
 	diff: SchemaDiff,
 	options?: MigrationSQLOptions,
 ): readonly string[] {
+	assertNoDataMigration(diff, options);
 	assertNoAutoIncrementTransitions(diff, 'up');
 	const schemaName = options?.schemaName;
 	const changes = changesAppliedByUp(diff, options);
@@ -932,6 +941,18 @@ function groupByPhase(changes: readonly SchemaChange[]): SchemaChange[][] {
 				: getPhase(change.kind);
 		phases[phase]!.push(change);
 	}
+	// Only a column change can still need the old object beside the new one.
+	// Without any, the removals free their names before the creations.
+	if (
+		phases[COLUMN_CHANGE_PHASE]!.length === 0 &&
+		enumTransitions(changes).length === 0
+	) {
+		const creations = getPhase('create_extension');
+		[phases[creations], phases[UNUSED_OBJECT_PHASE]] = [
+			phases[UNUSED_OBJECT_PHASE]!,
+			phases[creations]!,
+		];
+	}
 	return phases;
 }
 
@@ -955,22 +976,21 @@ function groupedRemovals(
 ): Map<SchemaChange, string | undefined> {
 	const grouped = new Map<SchemaChange, string | undefined>();
 	const tables = phase.filter(({ kind }) => kind === 'drop_table');
-	if (number === getPhase('drop_table')) {
-		for (const change of tables) grouped.set(change, undefined);
-		if (tables[0])
-			grouped.set(
-				tables[0],
-				dropTablesSQL(
-					tables.map(({ table }) => qualifyTable(table, schemaName)),
-					tables.every((change) => {
-						const catalog = tableCatalog(change);
-						return (
-							catalog?.partitioned === false && catalog.ancestors.length === 0
-						);
-					}),
-				),
-			);
-	}
+	for (const change of tables) grouped.set(change, undefined);
+	// In a later phase, the tables are members that a removed extension takes.
+	if (number === getPhase('drop_table') && tables[0])
+		grouped.set(
+			tables[0],
+			dropTablesSQL(
+				tables.map(({ table }) => qualifyTable(table, schemaName)),
+				tables.every((change) => {
+					const catalog = tableCatalog(change);
+					return (
+						catalog?.partitioned === false && catalog.ancestors.length === 0
+					);
+				}),
+			),
+		);
 	const extensions = phase.filter(({ kind }) => kind === 'drop_extension');
 	for (const change of extensions) grouped.set(change, undefined);
 	if (extensions[0])
@@ -1016,32 +1036,35 @@ function groupedCreations(
  *
  * The partition functions and `pg_identify_object` read the current catalogue,
  * where a SELECT on it would use the snapshot of a REPEATABLE READ transaction.
+ * The names are resolved once: a cast in the query would run for each partition.
  */
 function dropTablesSQL(tables: readonly string[], ordinary: boolean): string {
 	if (ordinary) return `DROP TABLE ${tables.join(', ')};`;
 	return buildDoBlock(`DECLARE
-  present text[];
-  others text;
+  present pg_catalog.text[];
+  planned pg_catalog.regclass[];
+  others pg_catalog.text;
 BEGIN
   SELECT pg_catalog.array_agg(name ORDER BY position) INTO present
-    FROM pg_catalog.unnest(ARRAY[${tables.map(sqlStringLiteral).join(', ')}]::text[]) WITH ORDINALITY AS planned(name, position)
+    FROM pg_catalog.unnest(ARRAY[${tables.map(sqlStringLiteral).join(', ')}]::pg_catalog.text[]) WITH ORDINALITY AS wanted(name, position)
    WHERE pg_catalog.to_regclass(name) IS NOT NULL;
   IF present IS NULL THEN RETURN; END IF;
-  EXECUTE 'LOCK TABLE ' || pg_catalog.array_to_string(present, ', ') || ' IN ACCESS EXCLUSIVE MODE';
+  EXECUTE pg_catalog.format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', pg_catalog.array_to_string(present, ', '));
+  planned := present;
   SELECT pg_catalog.string_agg(object.identity, ', ' ORDER BY object.identity) INTO others
     FROM (
-      SELECT tree.relid FROM pg_catalog.unnest(present::regclass[]) AS named(relid), pg_catalog.pg_partition_tree(named.relid) AS tree
+      SELECT tree.relid FROM pg_catalog.unnest(planned) AS named(relid), pg_catalog.pg_partition_tree(named.relid) AS tree
       UNION
-      SELECT ancestor.relid FROM pg_catalog.unnest(present::regclass[]) AS named(relid), pg_catalog.pg_partition_ancestors(named.relid) AS ancestor(relid)
-    ) AS related, pg_catalog.pg_identify_object('pg_catalog.pg_class'::regclass, related.relid, 0) AS object
-   WHERE related.relid <> ALL (present::regclass[]);
+      SELECT ancestor.relid FROM pg_catalog.unnest(planned) AS named(relid), pg_catalog.pg_partition_ancestors(named.relid) AS ancestor(relid)
+    ) AS related, pg_catalog.pg_identify_object('pg_catalog.pg_class'::pg_catalog.regclass, related.relid, 0) AS object
+   WHERE related.relid OPERATOR(pg_catalog.<>) ALL (planned);
   IF others IS NOT NULL THEN
     RAISE EXCEPTION USING
       ERRCODE = '2BP01',
       MESSAGE = pg_catalog.format('cannot drop %s: this migration does not remove %s', pg_catalog.array_to_string(present, ', '), others),
       HINT = 'Use ALTER TABLE ... DETACH PARTITION to keep a partition without its parent.';
   END IF;
-  EXECUTE 'DROP TABLE ' || pg_catalog.array_to_string(present, ', ');
+  EXECUTE pg_catalog.format('DROP TABLE %s', pg_catalog.array_to_string(present, ', '));
 END`);
 }
 
@@ -1500,8 +1523,8 @@ function changeToUpSQL(
 			// statement that could bypass that protocol.
 			return undefined;
 		case 'drop_table':
-			// An earlier step can already remove this table: the drop of its
-			// partitioned parent, or of the extension it belongs to.
+			// A managed step: the one of its partitioned parent, or of the extension
+			// it belongs to, can already have removed this table.
 			return `DROP TABLE IF EXISTS ${qualifyTable(change.table, schemaName)};`;
 		case 'partition_change':
 		case 'enum_value_removal':
@@ -2282,6 +2305,7 @@ export function generateDownMigrationSQL(
 	diff: SchemaDiff,
 	options?: MigrationSQLOptions,
 ): DownMigrationSQL {
+	assertNoDataMigration(diff, options);
 	assertNoAutoIncrementTransitions(diff, 'down');
 	const schemaName = options?.schemaName;
 	const includeDestructive = options?.includeDestructive ?? true;

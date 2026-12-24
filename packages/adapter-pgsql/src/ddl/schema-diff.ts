@@ -2656,7 +2656,10 @@ function enumColumnTransitions(
 				partition.columns.some(
 					(candidate) =>
 						candidate.name === column.name &&
-						renderColumnDbType(candidate) === renderColumnDbType(column) &&
+						dbTypesEqual(
+							renderColumnDbType(candidate),
+							renderColumnDbType(column),
+						) &&
 						candidate.collation === column.collation,
 				)
 					? [name]

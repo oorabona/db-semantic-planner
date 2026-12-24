@@ -383,6 +383,7 @@ async function executeDrop(input: {
 	if (!('result' in applied))
 		throw new Error(
 			`no-argument apply did not execute removal: ${applied.outcome}`,
+			{ cause: applied },
 		);
 	return applied.result &&
 		typeof applied.result === 'object' &&
@@ -629,6 +630,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			return {
 				result,
 				rows,
+				schema,
 				persisted: JSON.stringify(await plans()) !== JSON.stringify(before),
 			};
 		}
@@ -746,7 +748,18 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				source: source([table('parent', {}, byId)]),
 			});
 			expect(await rows('SELECT id FROM $S.parent')).toEqual([{ id: 1 }]);
-			expect(String(result)).toBe(String(clean.result));
+			expect((clean.result as Error).cause).toMatchObject({
+				outcome: 'not-executable',
+				runId: null,
+				planDigest: null,
+				plan: {
+					compareKind: 'no-drift',
+					proveKind: 'no-drift',
+					persisted: false,
+					assessment: { decision: 'inapplicable', reasons: [] },
+				},
+			});
+			expect((result as Error).cause).toEqual((clean.result as Error).cause);
 			expect(persisted).toBe(false);
 		});
 
@@ -804,6 +817,14 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					outcome: 'adoption-refused',
 					detail: 'declared adoption for parent refuses live shape mismatch',
 				},
+				steps: [
+					{
+						step: 'generator:0',
+						claim: 'intent',
+						lifecycle: 'adoption-refused',
+						attempts: 1,
+					},
+				],
 			},
 			{
 				directive: 'replace',
@@ -814,17 +835,37 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 						'replacement requires a named --replace selector from the reviewed plan',
 					refusal: { withheldAuthority: 'destructive declaration authority' },
 				},
+				steps: [
+					{
+						step: 'generator:0:replacement-retire',
+						claim: 'retire-intent',
+						lifecycle: null,
+						attempts: 1,
+					},
+					{
+						step: 'generator:0:replacement-create',
+						claim: 'intent',
+						lifecycle: null,
+						attempts: 1,
+					},
+				],
 			},
 		])(
 			'lets $directive decide for a table whose partition configuration differs',
-			async ({ directive, managed, outcome }) => {
-				const { result, rows, persisted } = await run({
+			async ({ directive, managed, outcome, steps }) => {
+				const { result, rows, persisted, schema } = await run({
 					ddl: tree.slice(0, 1),
 					managed,
 					source: source([table('parent', {}, { [directive]: true })]),
 				});
 				expect(result).toEqual(outcome);
 				expect(persisted).toBe(true);
+				// The persisted plan records what the directive decided.
+				expect(
+					await rows(
+						`SELECT step->>'stepKey' AS step, step->>'claimKind' AS claim, step->'lifecycle'->>'kind' AS lifecycle, (SELECT count(*)::int FROM dbsp_meta.${DBSP_TRANSITION_JOURNAL_TABLE} j WHERE j.run_id = p.run_id) AS attempts FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step WHERE step->'address'->>'schema' = '${schema}' ORDER BY (step->>'order')::int, 1`,
+					),
+				).toEqual(steps);
 				expect(
 					await rows(
 						"SELECT relkind::text AS kind FROM pg_class WHERE oid = '$S.parent'::regclass",

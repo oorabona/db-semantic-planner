@@ -1591,9 +1591,19 @@ void dbSchema.tables.parents.child;
 				return;
 			}
 			const render = vi.fn(generateMigrationSQL);
-			expect(() => render(compare())).toThrow(
-				/Named foreign key plan cannot remove/,
-			);
+			let refusal: unknown;
+			try {
+				render(compare());
+			} catch (error) {
+				refusal = error;
+			}
+			expect(refusal).toMatchObject({
+				name: 'PgNamedForeignKeyPlanRefusal',
+				message: expect.stringMatching(/^Named foreign key plan cannot remove/),
+				changes: expect.arrayContaining([
+					expect.objectContaining({ kind: `drop_${kind}`, table: 'retired' }),
+				]),
+			});
 			expect(render).not.toHaveBeenCalled();
 		},
 	);

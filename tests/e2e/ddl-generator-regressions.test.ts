@@ -1127,13 +1127,24 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 					'INSERT INTO $S.orders VALUES (1, 2)',
 				].map(at),
 			);
-			const refusal = await migrate(
-				await compare([table('kept', [integer('id')])]),
-			);
+			const diff = await compare([table('kept', [integer('id')])]);
+			expect(summary(diff)).toContainEqual({
+				kind: 'drop_index',
+				table: 'kept',
+			});
+			const refusal = await migrate(diff);
 			expect(await rows('SELECT id, gone FROM $S.kept')).toEqual([
 				{ id: 1, gone: 2 },
 			]);
-			expect(refusal).toMatchObject({ code: '2BP01' });
+			expect(
+				await rows(
+					"SELECT count(*)::int AS indexes FROM pg_index WHERE indrelid = '$S.kept'::regclass",
+				),
+			).toEqual([{ indexes: 1 }]);
+			// PostgreSQL refuses the index or the column, whichever comes first.
+			expect(refusal).toMatchObject({
+				code: expect.stringMatching(/^(2BP01|42P16)$/),
+			});
 		});
 
 		describe('under a role that only owns the tables, with names to quote', () => {
@@ -1254,6 +1265,30 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 			});
 		});
 
+		it('refuses a partition whatever the search_path puts before pg_catalog', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.orders (id integer) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.kept PARTITION OF $S.orders FOR VALUES FROM (0) TO (10)',
+					'INSERT INTO $S.orders VALUES (1)',
+					'CREATE DOMAIN $X.text AS pg_catalog.int4',
+					'CREATE DOMAIN $X.regclass AS pg_catalog.int4',
+					'CREATE FUNCTION $X.same(pg_catalog.oid, pg_catalog.regclass) RETURNS pg_catalog.bool LANGUAGE sql AS $$ SELECT false $$',
+					'CREATE OPERATOR $X.<> (FUNCTION = $X.same, LEFTARG = pg_catalog.oid, RIGHTARG = pg_catalog.regclass)',
+				].map(at),
+			);
+			const diff = await compare([table('kept', [integer('id')])]);
+			const refusal = await migrate(diff, (plan) => [
+				at('SET LOCAL search_path = $X, pg_catalog'),
+				...generatePhysicalMigrationSQL(plan),
+			]);
+			expect(await rows('SELECT id FROM $S.orders')).toEqual([{ id: 1 }]);
+			expect(refusal).toMatchObject({
+				code: '2BP01',
+				message: expect.stringContaining(`${target}.kept`),
+			});
+		});
+
 		it('blocks an attachment under a sub-parent between the check and the drop', async () => {
 			await executeDdl(
 				[
@@ -1269,7 +1304,7 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 			expect(statements).toHaveLength(1);
 			// Everything the statement does before its drop.
 			const check = statements[0]!.replace(
-				/ {2}EXECUTE 'DROP TABLE ' [^;]+;\n/,
+				/ {2}EXECUTE pg_catalog\.format\('DROP TABLE [^;]+;\n/,
 				'',
 			);
 			expect(check).not.toBe(statements[0]);
@@ -1462,7 +1497,11 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 					"SELECT to_regproc('$S.mix') IS NOT NULL AS mix, to_regtype('$S.tone') IS NOT NULL AS tone, (SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute WHERE attrelid = '$S.coat'::regclass AND NOT attisdropped) AS coat",
 				),
 			).toEqual([{ mix: true, tone: true, coat: ['id', 'color'] }]);
-			for (const dependent of ['function', 'type', 'column color of composite'])
+			for (const dependent of [
+				'function $S.mix($S.shade) depends',
+				'type $S.tone depends',
+				'column color of composite type $S.coat depends',
+			].map(at))
 				expect(refusal).toMatchObject({
 					code: '2BP01',
 					detail: expect.stringContaining(dependent),
@@ -1587,10 +1626,10 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				new Map(['a', 'b'].map((name) => [name, table(name, [integer('id')])])),
 				new Map(),
 			);
-			const sql = generateDDL(model, {
-				schemaName: target,
-				includeDropStatements: true,
-			});
+			const sql = generatePhysicalDDL(
+				createPgPhysicalModel({ mode: 'logical', schema: target, model }),
+				{ includeDropStatements: true },
+			);
 			expect(sql.filter((statement) => statement.includes('DROP'))).toEqual([
 				at('DROP TABLE IF EXISTS "$S"."b", "$S"."a";'),
 			]);
@@ -1650,15 +1689,28 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				expect(await migrate(diff)).toBeUndefined();
 			});
 
-			it('undoes the creation of two extensions, one needing the other', async () => {
-				const diff = await compare([], {
-					extensions: ['cube', 'earthdistance'],
+			it('undoes the creation of two extensions, one needing the other, after what uses them', async () => {
+				await executeDdl([at('CREATE TABLE $S.kept (id integer)')]);
+				const place = text('place', {
+					originalDbType: 'cube',
+					originalDbTypeSchema: 'public',
 				});
+				const diff = await compare(
+					[
+						table('kept', [integer('id'), { ...place, default: '(1,2)' }]),
+						table('created', [place]),
+					],
+					{ extensions: ['cube', 'earthdistance'] },
+				);
 				expect(generatePhysicalDownSQL(diff)).toEqual([
+					at('ALTER TABLE "$S"."kept" DROP COLUMN "place";'),
+					guardedDrop(at(`'"$S"."created"'`)),
 					'DROP EXTENSION IF EXISTS "cube", "earthdistance";',
 				]);
 				expect(await migrate(diff)).toBeUndefined();
+				await executeDdl([at('INSERT INTO $S.kept DEFAULT VALUES')]);
 				expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
+				expect(await rows('SELECT * FROM $S.kept')).toEqual([{ id: null }]);
 				expect(
 					await rows(
 						"SELECT extname FROM pg_extension WHERE extname IN ('cube', 'earthdistance')",
@@ -1719,6 +1771,28 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				expect(refusal).toMatchObject({ code: '2BP01' });
 			});
 
+			it('creates an enum under the name that a removed extension frees', async () => {
+				await executeDdl([at('CREATE EXTENSION citext SCHEMA $S')]);
+				const diff = await compare(
+					[],
+					{
+						enums: new Map([['citext', { name: 'citext', values: ['red'] }]]),
+						extensions: await installed('citext'),
+					},
+					all,
+				);
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([
+					'DROP EXTENSION "citext";',
+					at(`CREATE TYPE "$S"."citext" AS ENUM ('red');`),
+				]);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(
+					await rows(
+						"SELECT typtype::text AS kind FROM pg_type WHERE oid = '$S.citext'::regtype",
+					),
+				).toEqual([{ kind: 'e' }]);
+			});
+
 			it('removes a member table with its extension', async () => {
 				await executeDdl(
 					[
@@ -1732,6 +1806,9 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 					{ extensions: await installed('citext') },
 					all,
 				);
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([
+					'DROP EXTENSION "citext";',
+				]);
 				expect(await migrate(diff)).toBeUndefined();
 				expect(await rows("SELECT to_regclass('$S.settings') AS gone")).toEqual(
 					[{ gone: null }],
@@ -1896,13 +1973,15 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 					name: 'its column',
 					ddl: ["CREATE TABLE $S.t (id integer, c $S.shade DEFAULT 'red')"],
 					desired: [table('t', [integer('id')])],
+					kept: true,
 				},
 				{
 					name: 'its table',
 					ddl: ["CREATE TABLE $S.t (c $S.shade DEFAULT 'red')"],
 					desired: [],
+					kept: false,
 				},
-			])('removes an enum with $name', async ({ ddl, desired }) => {
+			])('removes an enum with $name', async ({ ddl, desired, kept }) => {
 				await executeDdl(
 					["CREATE TYPE $S.shade AS ENUM ('red')", ...ddl].map(at),
 				);
@@ -1911,9 +1990,9 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				).toBeUndefined();
 				expect(
 					await rows(
-						"SELECT to_regtype('$S.shade') AS shade, (SELECT count(*)::int FROM information_schema.columns WHERE table_schema = '$S' AND column_name = 'c') AS columns",
+						"SELECT to_regtype('$S.shade') AS shade, to_regclass('$S.t') IS NOT NULL AS kept, (SELECT count(*)::int FROM information_schema.columns WHERE table_schema = '$S' AND column_name = 'c') AS columns",
 					),
-				).toEqual([{ shade: null, columns: 0 }]);
+				).toEqual([{ shade: null, kept, columns: 0 }]);
 			});
 
 			const paint = [
@@ -1966,6 +2045,11 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 
 			it.each([
 				{ name: 'same', type: 'varchar(20)', refused: undefined },
+				{
+					name: 'same, spelled differently,',
+					type: 'character varying(20)',
+					refused: undefined,
+				},
 				{
 					name: 'different',
 					type: 'varchar(30)',
@@ -2056,28 +2140,38 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				},
 			);
 
-			it('refuses to remove an enum used by a partition of an external table', async () => {
-				await executeDdl(
-					[
-						paint[0]!,
-						'CREATE TABLE $S.p (id integer, c $S.shade) PARTITION BY RANGE (id)',
-						'CREATE TABLE $S.l PARTITION OF $S.p FOR VALUES FROM (0) TO (5)',
-						"INSERT INTO $S.p VALUES (1, 'blue')",
-					].map(at),
-				);
-				const before = await rows(state);
-				const refusal = await migrate(
-					await compare([table('l', [integer('id'), text('c')])], {
-						enums: new Map(),
-						externalTables: ['p'],
-					}),
-				);
-				expect(await rows(state)).toEqual(before);
-				expect(await rows('SELECT id, c::text AS c FROM $S.p')).toEqual([
-					{ id: 1, c: 'blue' },
-				]);
-				expect(refusal).toMatchObject({ code: '2BP01' });
-			});
+			it.each([
+				{ name: 'without an SQL type', column: text('c'), code: '2BP01' },
+				{
+					name: 'with an explicit SQL type',
+					column: text('c', { originalDbType: 'text' }),
+					code: '42P16',
+				},
+			])(
+				'refuses to remove an enum used by a partition of an external table, declared $name',
+				async ({ column, code }) => {
+					await executeDdl(
+						[
+							paint[0]!,
+							'CREATE TABLE $S.p (id integer, c $S.shade) PARTITION BY RANGE (id)',
+							'CREATE TABLE $S.l PARTITION OF $S.p FOR VALUES FROM (0) TO (5)',
+							"INSERT INTO $S.p VALUES (1, 'blue')",
+						].map(at),
+					);
+					const before = await rows(state);
+					const refusal = await migrate(
+						await compare([table('l', [integer('id'), column])], {
+							enums: new Map(),
+							externalTables: ['p'],
+						}),
+					);
+					expect(await rows(state)).toEqual(before);
+					expect(await rows('SELECT id, c::text AS c FROM $S.p')).toEqual([
+						{ id: 1, c: 'blue' },
+					]);
+					expect(refusal).toMatchObject({ code });
+				},
+			);
 
 			it('refuses to remove an enum used by an external table', async () => {
 				await executeDdl(
