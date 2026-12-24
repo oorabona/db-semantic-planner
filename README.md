@@ -63,6 +63,8 @@ See the [full comparison](https://oorabona.github.io/db-semantic-planner/compari
 
 ### Install
 
+dbsp supports Node.js 22 and later; `@dbsp/cli` needs 22.12, the minimum of one of its dependencies. On the 26 line, use 26.15.1 or later: earlier releases have a [critical vulnerability in `JSON.parse`](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability). CI runs every suite on Node.js 26, and the unit and end-to-end suites on Node.js 22 as well.
+
 dbsp supports PostgreSQL 15 through 18. The catalogue test matrix covers each supported major.
 
 ```bash
