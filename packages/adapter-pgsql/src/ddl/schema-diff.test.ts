@@ -6104,8 +6104,9 @@ describe('live foreign-key facts and matches', () => {
 			{},
 			'PERIOD → no PERIOD; NOT ENFORCED → ENFORCED',
 		],
+		['temporal', {}, { period: true }, 'no PERIOD → PERIOD'],
 	])(
-		'refuses both renderings of a temporal key declared %s',
+		'refuses both renderings of a key that is or becomes temporal: declared %s',
 		(_label, live, declared, difference) => {
 			const diff = compareSchemata(childOf(declared), childOf(live), {
 				schema: 'app',

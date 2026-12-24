@@ -959,6 +959,11 @@ describe('foreign key attributes of a hand-built model', () => {
 			"'onDeleteColumns' needs onDelete: 'SET NULL' or onDelete: 'SET DEFAULT'.",
 		],
 		[
+			'a name instead of a list',
+			{ onDelete: 'SET NULL', onDeleteColumns: 'parentId' },
+			"Foreign key 'onDeleteColumns' must be a list of column names.",
+		],
+		[
 			'a list with a missing item',
 			{ onDelete: 'SET NULL', onDeleteColumns: new Array(1) },
 			"Foreign key 'onDeleteColumns' must be a list of column names.",

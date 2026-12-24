@@ -293,8 +293,9 @@ adopted or not managed by dbsp follows its own rules above.
   and its live constraint is `NOT VALID`, converge validates it under its name in the database if dbsp
   manages a constraint of that name on that table; otherwise it refuses `unmanaged-object`.
 - **Foreign key whose definition differs.** Refused `unsupported-change`, with both values of each
-  attribute that differs: an action, the columns `ON DELETE` changes, the match type, the timing or the
-  enforcement. An adoption is refused `adoption-refused` for the same differences; run `dbsp verify` to
+  attribute that differs: an action, the columns `ON DELETE` changes, the match type, the timing or an
+  enforcement the model does not declare. A foreign key that is `NOT ENFORCED` in the database and enforced in
+  the model is refused with the statement that repairs it alone. An adoption is refused `adoption-refused` for the same differences; run `dbsp verify` to
   read them. Declare the attribute, which `dbsp introspect` writes for you, or change the constraint in a
   reviewed migration. This query lists the foreign keys of a database that need `match`,
   `onDeleteColumns`, `deferrable` or `notEnforced` in their declaration:

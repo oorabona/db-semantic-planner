@@ -17509,6 +17509,24 @@ describe('PostgreSQL schema migration', () => {
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
+		/** The public entry, on the physical model of a logical one. */
+		const migrateLogical = (
+			pool: Awaited<ReturnType<typeof getTestPool>>,
+			desired: ModelIR,
+			{ schema, ...options }: { schema: string; mode?: 'check' },
+		) =>
+			migratePg(
+				pool,
+				{
+					physical: createPgPhysicalModel({
+						mode: 'logical',
+						schema,
+						model: desired,
+					}),
+				},
+				options,
+			);
+
 		const DEFINED = `SELECT constraint_item.conname AS name, constraint_item.oid::text AS oid, replace(pg_catalog.pg_get_constraintdef(constraint_item.oid), $1 || '.', '') AS definition
 			   FROM pg_catalog.pg_constraint constraint_item
 			  WHERE constraint_item.conrelid = to_regclass($1 || '.child') AND constraint_item.contype = 'f'`;
@@ -17563,19 +17581,12 @@ describe('PostgreSQL schema migration', () => {
 					parentTable(),
 					childTable([fkTo('parent_id', 'parent', attributes)]),
 				]);
-				// The public entry, unlike the other cases here.
 				await expect(
-					migratePg(pool, {
-						physical: createPgPhysicalModel({
-							mode: 'logical',
-							schema: target,
-							model: desired,
-						}),
-					}),
+					migrateLogical(pool, desired, { schema: target }),
 				).resolves.toEqual({ kind: 'applied', applied: [...applied] });
 				expect(await definedKey(target)).toMatchObject({ definition });
 				await expect(
-					migratePgInternal(pool, desired, { schema: target, mode: 'check' }),
+					migrateLogical(pool, desired, { schema: target, mode: 'check' }),
 				).resolves.toEqual({ kind: 'no-drift' });
 			},
 		);
@@ -17592,7 +17603,7 @@ describe('PostgreSQL schema migration', () => {
 			);
 			const before = await definedKey(target);
 			await expect(
-				migratePgInternal(pool, model(desired), { schema: target }),
+				migrateLogical(pool, model(desired), { schema: target }),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: expect.stringContaining(
@@ -17614,7 +17625,7 @@ describe('PostgreSQL schema migration', () => {
 			);
 			const before = await definedKey(target);
 			await expect(
-				migratePgInternal(pool, model(desired), {
+				migrateLogical(pool, model(desired), {
 					schema: target,
 					mode: 'check',
 				}),
@@ -17627,7 +17638,7 @@ describe('PostgreSQL schema migration', () => {
 				}),
 			]);
 			await expect(
-				migratePgInternal(pool, model([parent, child]), {
+				migrateLogical(pool, model([parent, child]), {
 					schema: target,
 					mode: 'check',
 				}),
@@ -17637,7 +17648,7 @@ describe('PostgreSQL schema migration', () => {
 				{ ...child, columns: [...child.columns, intColumn('extra', true)] },
 			]);
 			await expect(
-				migratePgInternal(pool, wider, { schema: target }),
+				migrateLogical(pool, wider, { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
 			await pool.query(`SELECT extra FROM "${target}".child`);
 			expect(await definedKey(target)).toEqual(before);
@@ -17676,7 +17687,7 @@ describe('PostgreSQL schema migration', () => {
 					`CREATE TABLE "${target}".child (id integer CONSTRAINT pk_child PRIMARY KEY, a integer, b integer, c integer, CONSTRAINT manual_fk FOREIGN KEY (a, b, c) REFERENCES "${target}".parent (a, b, c) ${live})`,
 				);
 				const before = await definedKey(target);
-				const result = await migratePgInternal(
+				const result = await migrateLogical(
 					pool,
 					model([
 						parent,
@@ -17691,11 +17702,14 @@ describe('PostgreSQL schema migration', () => {
 							],
 							primaryKey: 'id',
 							foreignKeys: [
-								{
-									columns: ['a', 'b', 'c'],
-									references: { table: 'parent', columns: ['a', 'b', 'c'] },
-									...attributes,
-								},
+								recordForeignKeyName(
+									{
+										columns: ['a', 'b', 'c'],
+										references: { table: 'parent', columns: ['a', 'b', 'c'] },
+										...attributes,
+									},
+									{ name: 'declared_fk', source: 'declaration' },
+								),
 							],
 							indexes: [],
 						},
@@ -17842,7 +17856,7 @@ describe('PostgreSQL schema migration', () => {
 			const target = await managedTables([parentTable(), childTable()]);
 			const pool = await getTestPool();
 			await expect(
-				migratePgInternal(
+				migrateLogical(
 					pool,
 					model([
 						parentTable(),
@@ -17857,14 +17871,14 @@ describe('PostgreSQL schema migration', () => {
 			]);
 			expect(
 				stepKinds(
-					await migratePgInternal(pool, desired, {
+					await migrateLogical(pool, desired, {
 						schema: target,
 						mode: 'check',
 					}),
 				),
 			).toEqual(['validate_constraint']);
 			await expect(
-				migratePgInternal(pool, desired, { schema: target }),
+				migrateLogical(pool, desired, { schema: target }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['validate_constraint'],
@@ -17873,14 +17887,14 @@ describe('PostgreSQL schema migration', () => {
 				{ table: 'child', name: 'fk_child_parent_id', valid: true },
 			]);
 			await expect(
-				migratePgInternal(pool, desired, { schema: target, mode: 'check' }),
+				migrateLogical(pool, desired, { schema: target, mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
 		it('validates a managed foreign key under its live name when another is declared', async () => {
 			const target = await managedTables([parentTable(), childTable()]);
 			const pool = await getTestPool();
-			await migratePgInternal(
+			await migrateLogical(
 				pool,
 				model([
 					parentTable(),
@@ -17893,7 +17907,7 @@ describe('PostgreSQL schema migration', () => {
 				source: 'declaration',
 			});
 			await expect(
-				migratePgInternal(pool, model([parentTable(), childTable([named])]), {
+				migrateLogical(pool, model([parentTable(), childTable([named])]), {
 					schema: target,
 				}),
 			).resolves.toEqual({
@@ -18594,7 +18608,7 @@ describe('PostgreSQL schema migration', () => {
 				`ALTER TABLE "${target}".child ADD CONSTRAINT fk_child_parent_id FOREIGN KEY (parent_id) REFERENCES "${target}".parent (id) NOT VALID`,
 			);
 			await expect(
-				migratePgInternal(
+				migrateLogical(
 					pool,
 					model([parentTable(), childTable([fkTo('parent_id', 'parent')])]),
 					{

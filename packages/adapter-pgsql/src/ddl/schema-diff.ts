@@ -1631,7 +1631,7 @@ function compareForeignKeys(
 					kind: 'validate_constraint',
 					table: schema.name,
 					destructive: false,
-					details: `Validate FK constraint on (${fk.columns.join(', ')})`,
+					details: `Validate FK constraint on (${fk.columns.join(', ')})${alterNeeded ? ' — NOT VALID → VALID' : ''}`,
 					meta: changeMeta,
 				});
 			}

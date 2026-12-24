@@ -560,7 +560,8 @@ function changesAppliedByUp(
 	const temporal = diff.changes.find(
 		(change) =>
 			change.kind === 'alter_foreign_key' &&
-			oldForeignKey(change)?.period === true,
+			(oldForeignKey(change)?.period === true ||
+				(change.meta?.fk as ForeignKeyIR | undefined)?.period === true),
 	);
 	if (temporal)
 		throw new Error(

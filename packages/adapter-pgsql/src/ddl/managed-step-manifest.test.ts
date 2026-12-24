@@ -1148,24 +1148,30 @@ describe('PostgreSQL generated managed-step manifest', () => {
 	])(
 		'records the timing, the enforcement and the validity of %s',
 		(_label, attributes, constraint) => {
-			expect(
-				generatedPostconditionForChange({
-					change: {
-						kind: 'add_foreign_key',
-						table: 'orders',
-						destructive: false,
-						details: 'foreign key with attributes',
-						meta: {
-							fk: {
-								columns: ['account_id'],
-								references: { table: 'accounts', columns: ['id'] },
-								...attributes,
-							},
+			const step = createPgGeneratedManagedStep({
+				change: {
+					kind: 'add_foreign_key',
+					table: 'orders',
+					destructive: false,
+					details: 'foreign key with attributes',
+					meta: {
+						fk: {
+							name: 'orders_account_fk',
+							columns: ['account_id'],
+							references: { table: 'accounts', columns: ['id'] },
+							...attributes,
 						},
 					},
-					schema: 'public',
-				})?.value,
-			).toMatchObject({ declaration: { kind: 'constraint', constraint } });
+				},
+				database: 'app',
+				schema: 'public',
+				stepKey: 'add-fk',
+				order: 0,
+				statements: ['ALTER TABLE orders ADD FOREIGN KEY (account_id)'],
+			});
+			expect(step.expectedDeclaration?.value).toMatchObject({
+				declaration: { kind: 'constraint', constraint },
+			});
 		},
 	);
 

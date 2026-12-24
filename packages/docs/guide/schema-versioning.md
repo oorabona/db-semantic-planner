@@ -94,8 +94,8 @@ comparison must describe the database, the names of its foreign keys included.
   written in between break a foreign key that DOWN enforces again, PostgreSQL
   refuses the statement and the foreign key keeps its state.
 - A schema cannot declare a temporal foreign key (`PERIOD`). The comparison
-  reports one that no declaration matches as `undeclared_temporal_foreign_key`,
-  without SQL, and never plans its removal; removing its table or its columns
+  reports one that no declaration matches, on a table the schema declares, as
+  `undeclared_temporal_foreign_key`, without SQL, and never plans its removal; removing its table or its columns
   removes it. When a declaration matches it and no
   ordinary foreign key, both renderers throw.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a

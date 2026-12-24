@@ -13,6 +13,7 @@ import {
 	createPgPhysicalModel,
 	generateDDL,
 	generateDownSQL,
+	migratePg,
 	generateMigrationSQL as renderMigrationSQL,
 } from '@dbsp/adapter-pgsql';
 import {
@@ -1448,6 +1449,9 @@ describe('attributes of a live foreign key that change (#1255)', {
 		expect(diff.changes[0]?.details).toBe(
 			'Alter FK (parent_id, other_id) — NOT DEFERRABLE → DEFERRABLE INITIALLY IMMEDIATE',
 		);
+		expect(diff.changes[1]?.details).toBe(
+			'Validate FK constraint on (parent_id, other_id) — NOT VALID → VALID',
+		);
 		expect(up(diff, false)).toEqual([
 			alter(prepared, 'DEFERRABLE INITIALLY IMMEDIATE'),
 			`ALTER TABLE ${child(prepared)} VALIDATE CONSTRAINT "manual_fk";`,
@@ -1470,6 +1474,9 @@ describe('attributes of a live foreign key that change (#1255)', {
 		]);
 		const declared = fromRefs(compositeRef({ name: 'declared_fk' }));
 		const diff = await compared(prepared, declared);
+		expect(diff.changes.map(({ kind }) => kind)).toEqual([
+			'validate_constraint',
+		]);
 		expect(up(diff)).toEqual([
 			`ALTER TABLE ${child(prepared)} VALIDATE CONSTRAINT "manual_fk";`,
 		]);
@@ -1902,10 +1909,17 @@ describe('temporal foreign keys', { concurrent: false }, () => {
 			`1 warning(s):\n   ${details('manual\\nfk')}`,
 		);
 		await expect(
-			migratePgInternal(prepared.pool, modelOf(tables()), {
-				schema: prepared.schema,
-				mode: 'check',
-			}),
+			migratePg(
+				prepared.pool,
+				{
+					physical: createPgPhysicalModel({
+						mode: 'logical',
+						schema: prepared.schema,
+						model: modelOf(tables()),
+					}),
+				},
+				{ mode: 'check' },
+			),
 		).resolves.toEqual({ kind: 'no-drift' });
 		await declare(
 			prepared,

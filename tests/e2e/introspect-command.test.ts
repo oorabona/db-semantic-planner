@@ -1553,17 +1553,17 @@ void dbSchema.tables.parents.child;
 				CREATE TABLE "${source}".rooms (id int4range, held daterange, PRIMARY KEY (id, held WITHOUT OVERLAPS));
 				CREATE TABLE "${source}".bookings (
 					id integer PRIMARY KEY, room int4range, held daterange,
-					CONSTRAINT booking_fk FOREIGN KEY (room, PERIOD held) REFERENCES "${source}".rooms (id, PERIOD held)
+					CONSTRAINT "stay\nfk" FOREIGN KEY (room, PERIOD held) REFERENCES "${source}".rooms (id, PERIOD held)
 				);`);
 			const { model, output } = await exportCatalog(source);
-			expect(await readFile(output, 'utf8')).not.toContain('booking_fk');
+			expect(await readFile(output, 'utf8')).not.toContain('stay');
 			expect(model.getTable('bookings')?.foreignKeys).toEqual([]);
 
 			const adapter = await createPgsqlAdapterForSchema(source);
 			const introspected = await getSchemaFromDb(adapter, { schema: source });
 			expect(
 				JSON.stringify([introspected.definition, introspected.constraints]),
-			).not.toContain('booking_fk');
+			).not.toContain('stay');
 			expect(
 				schema(
 					introspected.definition,
@@ -1585,7 +1585,7 @@ void dbSchema.tables.parents.child;
 				{
 					kind: 'undeclared_temporal_foreign_key',
 					table: 'bookings',
-					details: expect.stringContaining('booking_fk'),
+					details: expect.stringContaining('stay\nfk'),
 				},
 			]);
 			expect(generateMigrationSQL(diff, { includeDestructive: true })).toEqual(
@@ -1618,6 +1618,10 @@ void dbSchema.tables.parents.child;
 					).rows.map(({ name, oid }) => [name, oid]),
 				);
 			const before = await oids();
+			expect(before).toEqual({
+				to_q: expect.any(String),
+				to_r: expect.any(String),
+			});
 			const diff = await comparePgDatabaseSchema(
 				await createPgsqlAdapterForSchema(target),
 				createPgPhysicalModel({
