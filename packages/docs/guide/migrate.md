@@ -120,15 +120,38 @@ When you supply a checked-out client to an API that accepts one, you own its lif
 The adapter leaves that client with you. Event triggers may have changed its session,
 so check or clean up that state before reusing the client.
 
-## Appending a journal intent
+## Appending journal events
 
 After persisting the run and its plan, call `openPgTransitionJournalRun(executor, runId)`
 from `@dbsp/adapter-pgsql`, then pass the handle to `appendIntentJournal`. The handle
-uses the opening executor. If you checked out a client, append before releasing it.
+uses the opening executor. If you checked out a client, wait for each append to finish
+before releasing it.
 
 The bound plan must be visible in the writing statement's PostgreSQL snapshot.
 A Repeatable Read transaction can use an earlier snapshot. Concurrent manual edits
 to dbsp-owned plan rows are outside this contract.
+
+A completion or an observation is appended by the runtime of its operation, such as
+`createManualSqlOperationRuntime()`. Give it the metadata of the run, as `readTransitionJournal`
+returns them:
+
+- `writeCompletionJournal(client, operation, record, run)`
+- `writeObservedJournal(client, journal)`, with the run in `journal.intent.run`
+
+The write is then refused when the stored run is another one, or when its plan is no longer bound
+to it. The role needs `SELECT` on the metadata columns of `dbsp_transition_run` and on `run_id`
+and `bound_run_id` of `dbsp_transition_run_plan`, as for an intent.
+
+Without the run, the event is appended by run ID alone. That needs only `SELECT` on `run_id` of
+both tables, and requires that the run holding this ID has a plan and an earlier event. It does not
+prove that this run is the one you executed: if that one was rolled back and another run with the
+same ID already has an event, yours is written on the other run. Pass the run to refuse it.
+
+To authorize a run, open it, read what you approve, then call
+`appendTransitionAuthorization(handle, record)` with that same handle. Opening the run again means
+approving it again. The authorization is refused when the run changed since it was opened, or when
+it already has an event. A Repeatable Read transaction can miss an event committed after its
+snapshot.
 
 ## What converge applies
 

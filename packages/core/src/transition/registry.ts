@@ -251,13 +251,25 @@ export interface OperationRuntime extends RegisteredOperationSemantics {
 		client: TransitionExecutionClient,
 		request: ManagedOutcomePreflightRequest,
 	): Promise<string | undefined>;
+	/**
+	 * `run` is the run being executed. Core always passes it, so that a runtime
+	 * can refuse a completion whose stored run was replaced under the same ID.
+	 * A direct caller that omits it states only `record.runId`, which cannot tell
+	 * such a replacement from the original: pass the run to refuse it.
+	 */
 	writeCompletionJournal(
 		client: TransitionExecutionClient,
 		operation: PhysicalOperation,
 		record: TransactionalCompletionRecord,
+		run?: TransitionRunMetadata,
 	): Promise<void>;
 	commit(client: TransitionExecutionClient): Promise<void>;
 	rollback(client: TransitionExecutionClient): Promise<void>;
+	/**
+	 * `journal.intent.run` binds the observation to its run. With
+	 * `journal.intent.runId` alone, a run that replaced the original under the
+	 * same ID can receive it: set `run` to refuse that.
+	 */
 	writeObservedJournal(
 		client: TransitionExecutionClient,
 		journal: StepJournal,

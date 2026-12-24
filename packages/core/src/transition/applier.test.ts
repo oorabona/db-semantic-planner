@@ -675,6 +675,21 @@ function runtime(
 	};
 }
 
+/** Each completion was given the run its step executes, as the intent recorded it. */
+function expectCompletionsToCarryRun(
+	rt: OperationRuntime,
+	stepIds: readonly string[],
+): void {
+	const [intent] = vi.mocked(rt.writeIntentJournal).mock.calls;
+	const run = intent?.[1].run;
+	expect(run?.runId).toBeTypeOf('string');
+	expect(
+		vi
+			.mocked(rt.writeCompletionJournal)
+			.mock.calls.map(([, , record, given]) => [record.stepId, given]),
+	).toEqual(stepIds.map((stepId) => [stepId, run]));
+}
+
 function nonTransactionalRuntime(
 	writeObservedJournal: (journal: StepJournal) => void,
 	options: Parameters<typeof runtime>[1] = {},
@@ -2484,6 +2499,7 @@ describe('createApplier', () => {
 		]);
 		expect(log).toContain('execute:op:b:2');
 		expect(log).toContain('commit:2');
+		expectCompletionsToCarryRun(rt, ['step:op:a', 'step:op:b']);
 	});
 
 	it('orders observed journal write warnings chronologically across prior and terminal outcomes', async () => {
@@ -2628,6 +2644,7 @@ describe('createApplier', () => {
 		expect(log).toContain('execute:op:a:1');
 		expect(log).toContain('execute:op:b:2');
 		expect(log).toContain('commit:2');
+		expectCompletionsToCarryRun(rt, ['step:op:a', 'step:op:b']);
 	});
 
 	it('observes after-commit postconditions only after committing their own segment', async () => {
@@ -2690,6 +2707,7 @@ describe('createApplier', () => {
 		expect(result.journals[0]?.outcome).toBe('completed');
 		expect(log.indexOf('commit')).toBeLessThan(log.indexOf('observe:after'));
 		expect(observed[0]?.outcome).toBe('completed');
+		expectCompletionsToCarryRun(rt, ['step:op']);
 	});
 
 	it('rejects after-commit postcondition operations coalesced in an atomic multi-step segment', async () => {

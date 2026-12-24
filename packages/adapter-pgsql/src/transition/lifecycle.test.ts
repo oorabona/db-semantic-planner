@@ -45,6 +45,9 @@ vi.mock('./outcome-protocol.js', async (importOriginal) => ({
 
 import { applyPgTransitionRun } from './lifecycle.js';
 
+const { appendTransitionAuthorization } =
+	await vi.importActual<typeof import('./journal.js')>('./journal.js');
+
 type DurableApplyInput = Parameters<
 	ReturnType<typeof createApplier>['applyDurable']
 >[0];
@@ -66,6 +69,19 @@ function run(runId = 'run:lifecycle'): TransitionRunMetadata {
 		startedAt: '2026-09-18T00:00:00.000Z',
 	};
 }
+
+const storedRun = {
+	run_id: 'run:lifecycle',
+	plan_digest: 'plan-digest',
+	target_context_digest: 'target-context-digest',
+	database_id: 'database-id',
+	core_version: '0.3.0',
+	replayability: 'replayable',
+	started_at: '2026-09-18T00:00:00.000Z',
+	started_at_epoch: '1789689600.000000',
+	plan_run_id: 'run:lifecycle',
+	bound_run_id: 'run:lifecycle',
+};
 
 function journal(
 	metadata: TransitionRunMetadata,
@@ -123,7 +139,16 @@ describe('applyPgTransitionRun authorization lifecycle', () => {
 			kind: 'acquired' as const,
 			value: await work({} as never),
 		}));
-		mocks.session.query.mockResolvedValue({ rows: [{}] });
+		mocks.appendAuthorization.mockImplementation(appendTransitionAuthorization);
+		mocks.session.query.mockImplementation(async (sql: string) => ({
+			rows: [
+				sql.includes(' AS plan_run_id,')
+					? storedRun
+					: sql.includes('INSERT INTO')
+						? { outcome: 'stored' }
+						: {},
+			],
+		}));
 		mocks.transaction.mockImplementation(async (session, work) =>
 			work(session),
 		);
@@ -180,9 +205,30 @@ describe('applyPgTransitionRun authorization lifecycle', () => {
 			plan,
 			current: journal(metadata, [appendedBetweenReads]),
 		});
-		expect(mocks.appendAuthorization).toHaveBeenCalledWith(
-			mocks.session,
+		expect(mocks.appendAuthorization).toHaveBeenCalledExactlyOnceWith(
+			expect.anything(),
 			selected,
 		);
+		const statements: unknown[][] = mocks.session.query.mock.calls;
+		expect(
+			statements.map(
+				([sql]) =>
+					/FOR UPDATE$|AS plan_run_id|INSERT INTO/.exec(String(sql))?.[0],
+			),
+		).toEqual(['FOR UPDATE', 'AS plan_run_id', 'INSERT INTO']);
+		expect(statements[2]?.[1]).toEqual([
+			'run:lifecycle',
+			'[]',
+			'[]',
+			'selected',
+			'operator',
+			'2026-09-18T00:00:01.000Z',
+			'plan-digest',
+			'target-context-digest',
+			'database-id',
+			'0.3.0',
+			'replayable',
+			'1789689600.000000',
+		]);
 	});
 });
