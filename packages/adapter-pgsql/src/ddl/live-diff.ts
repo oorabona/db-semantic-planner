@@ -774,11 +774,15 @@ export async function comparePgDatabaseSchema(
 			live = model;
 		});
 	} catch (error) {
-		// An expression that names the declared schema of an extension fails while
-		// the extension is in another one: the error then gives that cause too.
+		// No diff carries the misplaced extensions now, so the error lists them:
+		// an expression that names the declared schema of one is a possible cause.
 		if (live !== undefined && error instanceof Error) {
-			for (const details of misplacedExtensionDetails(desired, live))
-				error.message += `\n${details}`;
+			const misplaced = misplacedExtensionDetails(desired, live);
+			if (misplaced.length > 0) {
+				error.message += `\nThis comparison also found extensions outside their declared schema. SQL that names the schema of an extension must name the one it is installed in.`;
+				for (const details of misplaced)
+					error.message += `\n${escapeDiagnosticText(details)}`;
+			}
 		}
 		throw error;
 	}

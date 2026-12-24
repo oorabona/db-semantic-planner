@@ -317,17 +317,23 @@ describe('installation schema of an extension (#1681)', () => {
 			'index predicate',
 			"managed.digest(note, 'sha256') IS NOT NULL",
 			undefined,
+			'IndexPredicateCanonicalizationError',
+			'PostgreSQL rejected 1 partial-index predicate(s); no migration was emitted.',
+			'create_index',
 		],
 		[
 			'column default',
 			undefined,
 			"encode(managed.digest('x', 'sha256'), 'hex')",
+			'ColumnDefaultCanonicalizationError',
+			'Could not canonicalize one column default',
+			'alter_column_default',
 		],
 	])(
-		'names the installed schema when it makes a %s fail',
-		async (_, where, sql) => {
+		'lists the misplaced extensions when the %s fails',
+		async (_, where, sql, name, original, kind) => {
 			const { pool } = await ownDatabase(
-				'CREATE SCHEMA app; CREATE SCHEMA managed; CREATE SCHEMA tenant; CREATE EXTENSION pgcrypto WITH SCHEMA tenant; CREATE TABLE app.notes (id integer PRIMARY KEY, note text NOT NULL)',
+				'CREATE SCHEMA app; CREATE SCHEMA managed; CREATE SCHEMA "ten\nant"; CREATE EXTENSION pgcrypto WITH SCHEMA "ten\nant"; CREATE EXTENSION hstore WITH SCHEMA "ten\nant"; CREATE EXTENSION cube WITH SCHEMA managed; CREATE TABLE app.notes (id integer PRIMARY KEY, note text NOT NULL)',
 			);
 			const desired = createPgPhysicalModel({
 				mode: 'logical',
@@ -351,22 +357,38 @@ describe('installation schema of an extension (#1681)', () => {
 								},
 							},
 					undefined,
-					{ extensions: [{ name: 'pgcrypto', schema: 'managed' }] },
+					{
+						extensions: ['pgcrypto', 'citext', 'cube', 'hstore'].map(
+							(name) => ({
+								name,
+								schema: 'managed',
+							}),
+						),
+					},
 				).model,
 			});
-			await expect(
-				comparePgDatabaseSchema(createPgAdapter(pool), desired),
-			).rejects.toThrow(
-				'\nextension "pgcrypto": it is installed in schema "tenant", not "managed"; move it with ALTER EXTENSION "pgcrypto" SET SCHEMA "managed", or declare it in schema "tenant" (some extensions cannot be moved)',
+			const error = await comparePgDatabaseSchema(
+				createPgAdapter(pool),
+				desired,
+			).catch((reason: unknown) => reason);
+			expect(error).toMatchObject({ name });
+			const [first, ...added] = (error as Error).message.split(
+				'\nThis comparison ',
 			);
-			await pool.query('ALTER EXTENSION pgcrypto SET SCHEMA managed');
-			expect(
-				(
-					await comparePgDatabaseSchema(createPgAdapter(pool), desired)
-				).changes.map(({ kind }) => kind),
-			).toEqual([
-				where === undefined ? 'alter_column_default' : 'create_index',
+			expect(first).toContain(original);
+			expect(added).toEqual([
+				`also found extensions outside their declared schema. SQL that names the schema of an extension must name the one it is installed in.
+extension "pgcrypto": it is installed in schema "ten\\nant", not "managed"; move it with ALTER EXTENSION "pgcrypto" SET SCHEMA "managed", or declare it in schema "ten\\nant" (some extensions cannot be moved)
+extension "hstore": it is installed in schema "ten\\nant", not "managed"; move it with ALTER EXTENSION "hstore" SET SCHEMA "managed", or declare it in schema "ten\\nant" (some extensions cannot be moved)`,
 			]);
+			await pool.query(
+				'ALTER EXTENSION pgcrypto SET SCHEMA managed; ALTER EXTENSION hstore SET SCHEMA managed',
+			);
+			expect(
+				(await comparePgDatabaseSchema(createPgAdapter(pool), desired)).changes
+					.map((change) => change.kind)
+					.sort(),
+			).toEqual(['create_extension', kind].sort());
 		},
 	);
 
