@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.1.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v8.1.0...cli-v8.1.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **cli:** Show only the user, host, port and database of a connection ([#1947](https://github.com/oorabona/db-semantic-planner/issues/1947)) ([6362aed](https://github.com/oorabona/db-semantic-planner/commit/6362aeda3ca5834208bcc1dfc73747ced73df14b))
+
 ## [8.1.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v8.0.2...cli-v8.1.0) (2026-12-24)
 
 
