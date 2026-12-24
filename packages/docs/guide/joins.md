@@ -438,8 +438,8 @@ if (
   the ON.
 - **Refused.** An unknown relation at any hop (named with its table), a many-to-many relation at any
   hop (#787), a relation without declared keys, and an alias list in table or values mode. So is an
-  `ancestors` or `descendants` role at any hop, because a join reads one level. For that level, join
-  the direct role under the same alias, which keeps the conditions on it:
+  `ancestors` or `descendants` role at any hop, because a join reads one level. The message gives the
+  call that joins that level through the direct role and keeps each alias:
   `.join('reports', { as: 'allReports' })`. To read the hierarchy, use
   [`orm.recursive()`](./recursive-cte.md), or a [recursive include](./includes.md) of a role of the
   root table where the query accepts one.

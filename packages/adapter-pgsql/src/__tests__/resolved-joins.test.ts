@@ -694,16 +694,20 @@ describe('#982: multi-hop relation joins', () => {
 			adapter: createPgCompileOnlyAdapter({ model: m.model }),
 		});
 		const employees = () => o.select('employees').columns(['id']);
-		const refusal = (path: string, role: string, direct: string, as: string) =>
-			`join('${path}'): '${role}' is a recursive role, and a join reads one level. For that level, join its direct role '${direct}' under the same alias, '${as}'. To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.`;
-		const down = refusal('allReports', 'allReports', 'reports', 'allReports');
+		const refusal = (path: string, role: string, call: string) =>
+			`join('${path}'): '${role}' is a recursive role, and a join reads one level. To join that level, write ${call}. To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.`;
+		const down = refusal(
+			'allReports',
+			'allReports',
+			"join('reports', { as: 'allReports' })",
+		);
 
 		it.each([
 			['descendants', () => employees().join('allReports'), down],
 			[
 				'ancestors, left and aliased',
 				() => employees().join('chain', { type: 'left', as: 'c' }),
-				refusal('chain', 'chain', 'manager', 'c'),
+				refusal('chain', 'chain', "join('manager', { type: 'left', as: 'c' })"),
 			],
 			[
 				'a table reference',
@@ -713,12 +717,20 @@ describe('#982: multi-hop relation joins', () => {
 			[
 				'the last hop of a path',
 				() => o.select('departments').join('head.allReports'),
-				refusal('head.allReports', 'allReports', 'reports', 'head_allReports'),
+				refusal(
+					'head.allReports',
+					'allReports',
+					"join('head.reports', { as: ['head', 'head_allReports'] })",
+				),
 			],
 			[
-				'the first of two recursive hops',
+				'two recursive hops',
 				() => employees().join('allReports.chain'),
-				refusal('allReports.chain', 'allReports', 'reports', 'allReports'),
+				refusal(
+					'allReports.chain',
+					'allReports',
+					"join('reports.manager', { as: ['allReports', 'allReports_chain'] })",
+				),
 			],
 			[
 				'the body of a CTE',
@@ -769,6 +781,30 @@ describe('#982: multi-hop relation joins', () => {
 					"join('allReports'): 'allReports' is a recursive role, and a join reads one level. To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.",
 				),
 			);
+		});
+
+		it('the call a refusal gives keeps the join type and the row each alias reads', () => {
+			const cases = [
+				[
+					employees()
+						.join('manager', { type: 'left', as: 'c' })
+						.where(eq('c.id', 3)),
+					'SELECT employees.id FROM employees LEFT JOIN employees AS c ON employees.manager_id = c.id WHERE c.id = $1',
+				],
+				[
+					employees()
+						.join('reports.manager', {
+							as: ['allReports', 'allReports_chain'],
+						})
+						.where(eq('allReports.id', 3)),
+					'SELECT employees.id FROM employees JOIN employees AS "allReports" ON employees.id = "allReports".manager_id JOIN employees AS "allReports_chain" ON "allReports".manager_id = "allReports_chain".id WHERE "allReports".id = $1',
+				],
+			] as const;
+			for (const [query, sql] of cases) {
+				const dump = query.dump();
+				expect(dump.sql).toBe(sql);
+				expect(dump.params).toEqual([3]);
+			}
 		});
 
 		it('the direct role and a table joined under the name of the role compile', () => {
