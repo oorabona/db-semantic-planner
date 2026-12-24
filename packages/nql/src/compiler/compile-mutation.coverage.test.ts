@@ -23,6 +23,7 @@ import type {
 import { EXPRESSION_BRAND } from '@dbsp/types';
 import { issuedValueMark } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
+import { NqlErrorCodes } from '../errors/types.js';
 import { compile } from '../index.js';
 import type { CompileResult } from './index.js';
 
@@ -746,7 +747,7 @@ describe('compile-mutation: RETURNING with alias', () => {
 
 		expect(result.success).toBe(false);
 		expect(result.errors.map((e) => e.message)).toEqual([
-			"The select after a mutation can only return columns of the written table, not 'posts.*'.",
+			"The select after a mutation can only return columns of the written table, not 'posts.*'. Return the columns you need from the written rows, then read the relation in a separate query.",
 		]);
 	});
 
@@ -758,7 +759,33 @@ describe('compile-mutation: RETURNING with alias', () => {
 
 		expect(result.success).toBe(false);
 		expect(result.errors.map((e) => e.message)).toEqual([
-			"The select after a mutation can only return columns, and item 2 is an expression. Return the columns it reads and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select <expression>'.",
+			"The select after a mutation can only return columns, and item 2 is an expression. Return the columns it reads (any one column if it reads none) and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select <expression>'.",
+		]);
+	});
+
+	it.each([
+		[
+			"update users set name = 'B' where id = 1 | select distinct *",
+			"The select after a mutation cannot be distinct: it returns every written row. Bind the rows and read them instead: '| select <columns> | bind written', then 'written | select distinct ...'.",
+		],
+		[
+			"update users set name = 'B' where id = 1 | select * | select id",
+			"A mutation can end with one select only. Bind the rows and read them instead: '| select <columns> | bind written', then 'written | select ...'.",
+		],
+		[
+			"update users set name = 'B' where id = 1 | select id, posts.author.*",
+			"The select after a mutation can only return columns of the written table, not 'posts.author.*'. Return the columns you need from the written rows, then read the relation in a separate query.",
+		],
+		[
+			`update users set name = 'B' where id = 1 | select upper(name) as "say ""hi"""`,
+			`The select after a mutation can only return columns, and 'say "hi"' is an expression. Return the columns it reads (any one column if it reads none) and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select <expression> as "say ""hi"""'.`,
+		],
+	])('refuses %s with its code and message (#1823)', (text, message) => {
+		const result = compile(text, null);
+
+		expect(result.success).toBe(false);
+		expect(result.errors.map((e) => [e.code, e.message])).toEqual([
+			[NqlErrorCodes.SEM_INVALID_SYNTAX, message],
 		]);
 	});
 

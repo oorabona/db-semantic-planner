@@ -17,6 +17,11 @@ const definition = schema({
 		name: 'text',
 		level: 'integer',
 	},
+	posts: {
+		id: { type: 'integer', primaryKey: true },
+		employeeId: { type: 'integer', references: 'employees.id' },
+		title: 'text',
+	},
 });
 
 const SEED = [
@@ -59,7 +64,7 @@ const BIND =
 	"Bind the rows and read them instead: '| select <columns> | bind written', then";
 
 function expressionRefusal(named: string, read: string): string {
-	return `The select after a mutation can only return columns, and ${named} is an expression. Return the columns it reads and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select ${read}'.`;
+	return `The select after a mutation can only return columns, and ${named} is an expression. Return the columns it reads (any one column if it reads none) and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select ${read}'.`;
 }
 
 describe('the select that ends an NQL mutation (#1823)', () => {
@@ -73,20 +78,28 @@ describe('the select that ends an NQL mutation (#1823)', () => {
 				name text,
 				level integer
 			);
+			CREATE TABLE ${SCHEMA}.posts (
+				id integer PRIMARY KEY,
+				employee_id integer REFERENCES ${SCHEMA}.employees (id),
+				title text
+			);
 			INSERT INTO ${SCHEMA}.employees VALUES (1, 'ann', 5), (2, 'bob', 7);
 		`);
 	});
 
 	afterAll(async () => {
-		const pool = await getTestPool();
-		await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
-		await closeTestDb();
+		try {
+			const pool = await getTestPool();
+			await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
+		} finally {
+			await closeTestDb();
+		}
 	});
 
 	const refused: ReadonlyArray<readonly [string, string]> = [
 		[
 			"update employees set name = 'B' where id = 1 | select id, upper(name) as n",
-			expressionRefusal("'n'", '<expression> as n'),
+			expressionRefusal("'n'", '<expression> as "n"'),
 		],
 		[
 			'update employees set level = level + 1 where id = 1 | select level * 2',
@@ -94,11 +107,24 @@ describe('the select that ends an NQL mutation (#1823)', () => {
 		],
 		[
 			"insert into employees set id = 3, name = 'cy', level = 1 | select id, 'new' as tag",
-			expressionRefusal("'tag'", '<expression> as tag'),
+			expressionRefusal("'tag'", '<expression> as "tag"'),
 		],
 		[
 			"upsert into employees on id set id = 1, name = 'x', level = 1 | select count(*) as c",
-			expressionRefusal("'c'", '<expression> as c'),
+			expressionRefusal("'c'", '<expression> as "c"'),
+		],
+		[
+			`update employees set name = 'B' where id = 1 | select upper(name) as "display, name"`,
+			expressionRefusal("'display, name'", '<expression> as "display, name"'),
+		],
+		[
+			"update employees set name = 'B' where id = 1 | select id, posts.*",
+			"The select after a mutation can only return columns of the written table, not 'posts.*'. Return the columns you need from the written rows, then read the relation in a separate query.",
+		],
+		[
+			`update employees set name = 'B' where id = 1 | select id | bind first
+update employees set level = 9 where id = 2 | select upper(name) as n`,
+			expressionRefusal("'n'", '<expression> as "n"'),
 		],
 		[
 			'update employees set level = 1 where id > 0 | select distinct level',
@@ -115,10 +141,9 @@ describe('the select that ends an NQL mutation (#1823)', () => {
 		async (text, message) => {
 			const { db, sent } = await watchedOrm();
 			const program = () => db.nql([text] as unknown as TemplateStringsArray);
-			expect(() => program().dump()).toThrow(
-				`NQL compilation failed: ${message}`,
-			);
-			await expect(program().all()).rejects.toThrow(message);
+			const refusal = new Error(`NQL compilation failed: ${message}`);
+			expect(() => program().dump()).toThrow(refusal);
+			await expect(program().all()).rejects.toThrow(refusal);
 			expect(sent).toEqual([]);
 			expect(await rows()).toEqual(SEED);
 		},
@@ -136,9 +161,20 @@ describe('the select that ends an NQL mutation (#1823)', () => {
 
 	it('computes an expression from the bound rows of the mutation', async () => {
 		const { db } = await watchedOrm();
-		const program = db.nql`update employees set name = 'B' where id = 1 | select id, name | bind written
+		const program = db.nql`update employees set name = 'b' where id = 1 | select id, name | bind written
 written | select id, upper(name) as n`;
 		expect(await program.all()).toEqual([{ id: 1, n: 'B' }]);
-		expect(await rows()).toEqual([{ ...SEED[0], name: 'B' }, SEED[1]]);
+		expect(await rows()).toEqual([{ ...SEED[0], name: 'b' }, SEED[1]]);
+	});
+
+	it('reads the distinct values of the bound rows of the mutation', async () => {
+		const { db } = await watchedOrm();
+		const program = db.nql`update employees set level = 1 where id > 0 | select level | bind written
+written | select distinct level`;
+		expect(await program.all()).toEqual([{ level: 1 }]);
+		expect(await rows()).toEqual([
+			{ ...SEED[0], level: 1 },
+			{ ...SEED[1], level: 1 },
+		]);
 	});
 });

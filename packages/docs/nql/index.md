@@ -1571,7 +1571,7 @@ WHERE products.sku = $2
 ```
 </details>
 
-An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes its pattern as a value, never as an expression.
+An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes its pattern as a value, never as an expression. Text in single quotes is always a string value, never a column: `salary + '5'` adds 5, and `salary + bonus` (no quotes) adds the column `bonus`.
 
 ```nql
 update products set price = price * 1.1, name = upper(name) where stock > 0!
@@ -1697,7 +1697,7 @@ When NQL is used through the TypeScript `orm.nql` tag, final mutation statements
 | `.run()` | Executes the query or mutation and discards returned rows. Mutation hooks run. |
 | `.all()` | Executes the query or mutation. For mutations with `| select ...`, returned rows flow through `afterMutation` hooks; mutations without `RETURNING` return no rows from PostgreSQL. |
 
-The `| select` that ends a mutation returns columns of the written rows, renamed with `as` if needed. An expression there, `distinct`, a relation's `.*` or a second `select` is refused before the write is sent. To compute something from the written rows, bind them and read the binding:
+The `| select` that ends a mutation returns columns of the written rows, renamed with `as` if needed. An expression there, `distinct`, a relation's `.*` or a second `select` is refused before the write is sent. To compute something from the written rows, bind them and read the binding. The bound rows are sent back to PostgreSQL as parameters, so one binding holds at most 32,000 values (rows × columns); a larger one is refused before the read runs:
 
 ```typescript
 const renamed = orm.nql<unknown>`

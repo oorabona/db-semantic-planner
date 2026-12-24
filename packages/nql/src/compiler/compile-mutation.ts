@@ -531,7 +531,7 @@ function extractReturningItems(
 		if (item.type === 'relationStar') {
 			throw new NqlSemanticException(
 				NqlErrorCodes.SEM_INVALID_SYNTAX,
-				`The select after a mutation can only return columns of the written table, not '${item.relation.join('.')}.*'.`,
+				`The select after a mutation can only return columns of the written table, not '${item.relation.join('.')}.*'. Return the columns you need from the written rows, then read the relation in a separate query.`,
 			);
 		}
 		if (item.type === 'star') {
@@ -578,10 +578,10 @@ function extractReturningItems(
 			const read =
 				item.alias === undefined
 					? '<expression>'
-					: `<expression> as ${item.alias}`;
+					: `<expression> as "${item.alias.replace(/"/g, '""')}"`;
 			throw new NqlSemanticException(
 				NqlErrorCodes.SEM_INVALID_SYNTAX,
-				`The select after a mutation can only return columns, and ${named} is an expression. Return the columns it reads and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select ${read}'.`,
+				`The select after a mutation can only return columns, and ${named} is an expression. Return the columns it reads (any one column if it reads none) and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select ${read}'.`,
 			);
 		}
 	}
