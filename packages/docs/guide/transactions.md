@@ -71,6 +71,77 @@ Pass the limits in the second argument to `orm.transaction()`. The adapter appli
 
 When either session-ending limit expires, `transaction()` rejects with `PgTransactionSessionTimeoutError` from `@dbsp/adapter-pgsql`. Its `timeout` identifies the PostgreSQL setting, and `cause` retains the PostgreSQL error. PostgreSQL ends the connection and rolls back the physical transaction.
 
+## Losing the connection
+
+PostgreSQL can end a connection at any time: an administrator ends the session, the server restarts, or a limit configured on the server expires. The connection then leaves the pool, and what your call returns depends on the scope below. The `cause` of dbsp's error is the one PostgreSQL sent, for example with the code `57P01`, or the driver's error when PostgreSQL sent none. A statement that was running rejects with that error itself.
+
+- **`transaction()` and streams** reject, and PostgreSQL rolls the transaction back. If the connection is lost while the commit itself is running, the call rejects too, but the commit may have succeeded: check your data before you retry.
+- **`withPinnedConnection()`** rejects only if a statement runs or is sent after the loss. Otherwise it returns the callback's result, because each completed statement is already committed.
+- **`withAdvisoryLock()`** rejects even if every statement succeeded. PostgreSQL released the lock when the connection ended, so another session may have entered while your callback was still running. Work that was already committed stays committed.
+
+If the callback is doing other work at that moment, dbsp reports the loss at the callback's next statement. In a transaction where an earlier statement already failed, that statement still reports the earlier error. If no statement follows, the scopes that reject do so when the callback ends. dbsp cannot stop your code, and rejecting earlier would let you retry while the first attempt is still running. The two session-ending limits of the previous section, set as options, reject without waiting for the callback.
+
+After a loss during the commit, look for the result of the first attempt before you retry. Finding it proves that the commit succeeded. Not finding it proves nothing: PostgreSQL may still be finishing the first commit. So make the second attempt harmless too. Here the user's id is chosen before the transaction, and the insert does nothing if that id exists. The example ends its own session on the first attempt, before the commit:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { eq } from '@dbsp/core';
+
+// PostgreSQL's code is on the error, or on its cause.
+const pgCode = (error: unknown): unknown => {
+  const { code, cause } = error as {
+    code?: unknown;
+    cause?: { code?: unknown };
+  };
+  return cause?.code ?? code;
+};
+
+const id = crypto.randomUUID();
+let attempts = 0;
+
+const saveUser = () =>
+  orm.transaction(async (tx) => {
+    attempts++;
+    await tx
+      .upsert('users')
+      .values({
+        id,
+        name: 'Ada',
+        email: `${id}@example.com`,
+        createdAt: new Date(),
+        active: true,
+      })
+      .onConflict(['id'])
+      .doNothing()
+      .execute();
+    if (attempts === 1) {
+      // Only to show the loss: the session ends itself.
+      await tx
+        .sql('SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid())')
+        .all();
+    }
+  });
+
+const isSaved = async () =>
+  (await orm.select('users').where(eq('id', id)).all()).length === 1;
+
+try {
+  await saveUser();
+} catch (error) {
+  if (pgCode(error) !== '57P01') throw error;
+  // The first commit may have succeeded, or may still be running.
+  if (!(await isSaved())) await saveUser();
+}
+
+if (attempts !== 2 || !(await isSaved())) {
+  throw new Error('the second attempt should save the user');
+}
+```
+
+`57P01` is the code when an administrator ends the session or the server shuts down. A connection cut by the network gives another code, or none.
+
+A client you lent to dbsp stays yours: listen to its `error` event, because Node ends the process when nobody does. For the idle connections of your pool, use `pool.on('error', handler)`.
+
 ## PostgreSQL settings for one transaction
 
 `setTransactionParameters()` from `@dbsp/adapter-pgsql` sets PostgreSQL parameters for the current transaction only. The values last as long as with `SET LOCAL`. Give it the `tx` of the callback:
