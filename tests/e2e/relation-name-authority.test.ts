@@ -78,32 +78,72 @@ describe('a relation name reads the rows of its own foreign key', () => {
 	});
 
 	it.each([
-		['owner', 'Ann'],
-		['reviewer', 'Bob'],
-	])('through `via` and a hint: %s', async (relation, name) => {
-		const project = () => orm.select('projects').where(eq('id', 1));
-		const [byVia] = await project()
-			.include('employees', { via: relation })
-			.all();
-		expect(byVia[relation]).toMatchObject({ name });
-		expect(byVia).not.toHaveProperty('employees');
-		const [byHint] = await project()
-			.withRelationHint('employees', relation)
-			.include('employees')
-			.all();
-		expect(byHint).toEqual(byVia);
+		['owner', { id: 1, name: 'Ann', department_id: 1, boss_id: null }],
+		['reviewer', { id: 2, name: 'Bob', department_id: 2, boss_id: 1 }],
+	])('through `via` and a hint: %s', async (relation, employee) => {
+		const project = () =>
+			orm.select('projects').columns(['id']).where(eq('id', 1));
+		const expected = [{ id: 1, [relation]: employee }];
+		expect(
+			await project().include('employees', { via: relation }).all(),
+		).toEqual(expected);
+		expect(
+			await project()
+				.withRelationHint('employees', relation)
+				.include('employees')
+				.all(),
+		).toEqual(expected);
+	});
+
+	it('keeps two recursive includes of one relation apart', async () => {
+		const down = {
+			via: 'allReports',
+			recursive: true,
+			direction: 'descendants',
+			omitSelf: true,
+		};
+		const bob = { id: 2, name: 'Bob', department_id: 2, boss_id: 1 };
+		const cid = { id: 3, name: 'Cid', department_id: 2, boss_id: 2 };
+		expect(
+			await orm
+				.select('employees')
+				.columns(['id'])
+				.where(eq('id', 1))
+				.include('tree', down)
+				.include('list', { ...down, maxDepth: 1 })
+				.all(),
+		).toEqual([
+			{
+				id: 1,
+				tree: [{ ...bob, tree: [{ ...cid, tree: [] }] }],
+				list: [{ ...bob, list: [] }],
+			},
+		]);
 	});
 
 	it('keeps the keys of a nested include', async () => {
-		expect(
-			await orm
-				.select('tasks')
-				.where(eq('id', 10))
-				.include('project.owner.department')
-				.all(),
-		).toMatchObject([
-			{ id: 10, project: { id: 1, owner: { department: { name: 'Sales' } } } },
-		]);
+		const [task] = await orm
+			.select('tasks')
+			.where(eq('id', 10))
+			.include('project.owner.department')
+			.all();
+		expect(task).toEqual({
+			id: 10,
+			project_id: 1,
+			project: {
+				id: 1,
+				owner_id: 1,
+				reviewer_id: 2,
+				sponsor_id: 3,
+				owner: {
+					id: 1,
+					name: 'Ann',
+					department_id: 1,
+					boss_id: null,
+					department: { id: 1, name: 'Sales' },
+				},
+			},
+		});
 	});
 
 	it('walks a hierarchy under its custom role name', async () => {
@@ -154,6 +194,21 @@ describe('a relation name reads the rows of its own foreign key', () => {
 			);
 		},
 	);
+
+	it("starts a later key from the predicate's own table", async () => {
+		expect(
+			await orm
+				.select('tasks')
+				.columns(['id'])
+				.where(
+					exists('project', {
+						include: { owner: inner, reviewer: inner },
+						where: eq('reviewer.name', 'Bob'),
+					}),
+				)
+				.all(),
+		).toEqual([{ id: 10 }]);
+	});
 
 	it('filters by the one branch a typed path matches, and refuses two', async () => {
 		const read = (...branches: string[]) =>

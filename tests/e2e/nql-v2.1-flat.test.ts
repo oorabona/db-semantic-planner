@@ -73,8 +73,8 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 			const dump = query.dump();
 
 			// Then: Strategy should be json_agg (default for to-many on PostgreSQL)
-			// ARCH-005: inverse relation from authorId: ref('authors') → 'author_posts'
-			const decision = getIncludeStrategyDecision(dump.plan!, 'author_posts');
+			// ARCH-005: inverse relation from authorId: ref('authors', { inverse: 'posts' })
+			const decision = getIncludeStrategyDecision(dump.plan!, 'posts');
 			expect(decision?.choice).toBe('json_agg');
 		});
 
@@ -173,14 +173,14 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 			const dump = query.dump();
 
 			// Then: Plan report should contain include-strategy decision
-			// ARCH-005: inverse relation from authorId: ref('authors') → 'author_posts'
-			const decision = getIncludeStrategyDecision(dump.plan!, 'author_posts');
+			// ARCH-005: inverse relation from authorId: ref('authors', { inverse: 'posts' })
+			const decision = getIncludeStrategyDecision(dump.plan!, 'posts');
 			expect(decision).toBeDefined();
 			expect(decision?.type).toBe('include-strategy');
 			expect(
 				decision &&
 					getResolvedIncludeNode(dump.plan!.execution, decision)?.relationName,
-			).toBe('author_posts');
+			).toBe('posts');
 			expect(['json_agg', 'join']).toContain(decision?.choice);
 		});
 
@@ -197,8 +197,8 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 			const dump = query.dump();
 
 			// Then: Decision should have a reasoning explaining the choice
-			// ARCH-005: inverse relation from authorId: ref('authors') → 'author_posts'
-			const decision = getIncludeStrategyDecision(dump.plan!, 'author_posts');
+			// ARCH-005: inverse relation from authorId: ref('authors', { inverse: 'posts' })
+			const decision = getIncludeStrategyDecision(dump.plan!, 'posts');
 			expect(decision?.reasoning).toBeDefined();
 			expect(decision?.reasoning?.length).toBeGreaterThan(0);
 		});
@@ -258,8 +258,8 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 			expect(rows).toHaveLength(2);
 
 			// Check plan decision
-			// ARCH-005: 'posts' resolves to 'author_posts' (inverse of authorId: ref('authors'))
-			const decision = getFilterStrategyDecision(planReport, 'author_posts');
+			// ARCH-005: 'posts' is the inverse of authorId: ref('authors', { inverse: 'posts' })
+			const decision = getFilterStrategyDecision(planReport, 'posts');
 			expect(decision?.choice).toBe('exists');
 		});
 
@@ -336,17 +336,14 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 			});
 
 			// Debug: check include strategy decision
-			// ARCH-005: 'posts' resolves to 'author_posts' (inverse of authorId: ref('authors'))
-			const includeDecision = getIncludeStrategyDecision(
-				planReport,
-				'author_posts',
-			);
+			// ARCH-005: 'posts' is the inverse of authorId: ref('authors', { inverse: 'posts' })
+			const includeDecision = getIncludeStrategyDecision(planReport, 'posts');
 			console.log('Include strategy decision:', includeDecision?.choice);
 			console.log('Generated SQL:', compiled.sql);
 
 			// Enumerated payload fields mention published as a key and value; only EXISTS filters it.
 			expect(compiled.sql).toBe(
-				"SELECT authors.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'content', __t__.content, 'authorId', __t__.author_id, 'published', __t__.published, 'createdAt', __t__.created_at) ORDER BY __t__.id ASC NULLS LAST) FROM nql_v21_flat_e2e.posts AS __t__ WHERE __t__.author_id = authors.id), '[]'::json) AS author_posts_json FROM nql_v21_flat_e2e.authors WHERE EXISTS (SELECT 1 FROM nql_v21_flat_e2e.posts AS posts_exists_0 WHERE authors.id = posts_exists_0.author_id AND posts_exists_0.published = $1)",
+				"SELECT authors.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'content', __t__.content, 'authorId', __t__.author_id, 'published', __t__.published, 'createdAt', __t__.created_at) ORDER BY __t__.id ASC NULLS LAST) FROM nql_v21_flat_e2e.posts AS __t__ WHERE __t__.author_id = authors.id), '[]'::json) AS posts_json FROM nql_v21_flat_e2e.authors WHERE EXISTS (SELECT 1 FROM nql_v21_flat_e2e.posts AS posts_exists_0 WHERE authors.id = posts_exists_0.author_id AND posts_exists_0.published = $1)",
 			);
 
 			// Execute and verify results

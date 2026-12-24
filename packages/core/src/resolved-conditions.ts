@@ -449,17 +449,23 @@ function predicateIncludeSource(
 	earlier: readonly (readonly [key: string, range: ResolvedRange])[],
 ): ResolvedRange {
 	if (!model || earlier.length === 0) return target;
+	// An include can bear the name of the predicate's own table.
+	const homonym = earlier.some(([key]) => key === target.table);
+	const quote = (value: string) => `'${escapeDiagnosticText(value)}'`;
+	const label = (key: string, range: ResolvedRange) =>
+		homonym && key === target.table
+			? `${range === target ? 'table' : 'include'} ${quote(key)}`
+			: quote(key);
 	const ranges = [[target.table, target] as const, ...earlier];
 	const sources = ranges.filter(([, range]) =>
 		findDeclaredRelation(model, range.table, name),
 	);
 	const [source] = sources;
 	if (source && sources.length === 1) return source[1];
-	const quote = (value: string) => `'${escapeDiagnosticText(value)}'`;
 	if (source)
 		throw new InvalidOperationError(
 			'predicate include',
-			`${quote(name)} is a relation of ${sources.map(([key]) => quote(key)).join(' and of ')}.`,
+			`${quote(name)} is a relation of ${sources.map((source) => label(...source)).join(' and of ')}.`,
 		);
 	const relationsOf = (range: ResolvedRange) =>
 		model
@@ -473,12 +479,12 @@ function predicateIncludeSource(
 				requested: name,
 				available: relationsOf(target),
 			},
-			`include(${quote(name)}): ${quote(name)} is not a relation of ${ranges.map(([key]) => quote(key)).join(' or ')}. ${ranges
+			`include(${quote(name)}): ${quote(name)} is not a relation of ${ranges.map((range) => label(...range)).join(' or ')}. ${ranges
 				.map(([key, range]) =>
 					listRelationNames(
 						range.table,
 						relationsOf(range),
-						` of ${quote(key)}`,
+						` of ${label(key, range)}`,
 					),
 				)
 				.join(' ')}`,

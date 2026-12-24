@@ -768,7 +768,13 @@ export class QueryBuilderImpl<TResult = unknown>
 
 	withRelationHint(target: string, relation: string): QueryBuilder<TResult> {
 		const builder = this.clone();
-		(builder.relationHints as Record<string, string>)[target] = relation;
+		// Defined, not assigned: `__proto__` is a name like any other.
+		Object.defineProperty(builder.relationHints, target, {
+			value: relation,
+			configurable: true,
+			enumerable: true,
+			writable: true,
+		});
 		return builder;
 	}
 

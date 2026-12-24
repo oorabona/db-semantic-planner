@@ -4,6 +4,7 @@
  * before SQL, and the error names the relation to write.
  */
 import {
+	col,
 	createOrm,
 	eq,
 	every,
@@ -14,7 +15,6 @@ import {
 	plan,
 	rawExists,
 	ref,
-	relationColumn,
 	schema,
 	some,
 } from '@dbsp/core';
@@ -86,6 +86,12 @@ const EXISTS_ADVICE =
 const NOT_EXISTS_ADVICE =
 	' Use not(rawExists(orm.select(...))) with a projection-free body for a NOT EXISTS over an undeclared or uncorrelated subquery.';
 
+/** A table and its relation to `at`, to write a name one hop further. */
+const parents: Record<string, [string, string]> = {
+	posts: ['comments', 'post'],
+	nodes: ['labels', 'node'],
+};
+
 /** Every way a caller writes a relation name as text; `at` is the table read. */
 type Entry = [string, (orm: any, at: string, name: string) => unknown];
 const entries: Entry[] = [
@@ -101,6 +107,25 @@ const entries: Entry[] = [
 		(orm, at, n) => orm.select(at).withRelationHint('x', n).include('x').dump(),
 	],
 	['join', (orm, at, n) => orm.select(at).join(n).dump()],
+	[
+		'nested include',
+		(orm, at, n) => {
+			const [table, relation] = parents[at]!;
+			const include = [{ relation: n, join: 'left' }];
+			return orm
+				.select(table)
+				.include(relation, { join: 'left', include })
+				.dump();
+		},
+	],
+	[
+		'predicate include',
+		(orm, at, n) => {
+			const [table, relation] = parents[at]!;
+			const include = { [n]: { join: 'inner' as const } };
+			return orm.select(table).where(exists(relation, { include })).dump();
+		},
+	],
 	['exists', (orm, at, n) => orm.select(at).where(exists(n)).dump()],
 	['exists plan()', (orm, at, n) => orm.select(at).where(exists(n)).plan()],
 	['notExists', (orm, at, n) => orm.select(at).where(notExists(n)).dump()],
@@ -139,13 +164,14 @@ const entries: Entry[] = [
 ];
 
 describe('a name no relation of the table bears', () => {
-	const names: [string, unknown, string, string, string][] = [
+	const names: [string, unknown, string, string, string, string[]][] = [
 		[
 			'the target table of one relation',
 			one,
 			'posts',
 			'users',
 			"'users' is not a relation of table 'posts'. Write 'author', or name this relation 'users' in the schema with as.",
+			['author', 'remarks'],
 		],
 		[
 			'the target table of two relations',
@@ -153,16 +179,19 @@ describe('a name no relation of the table bears', () => {
 			'posts',
 			'users',
 			"'users' is not a relation of table 'posts'. Relations to 'users': 'author', 'editor'.",
+			['author', 'editor', 'remarks'],
 		],
 		[
 			'a camelCase spelling',
 			schema({
 				users: { id },
 				posts: { id, a: ref('users', { as: 'main_author' }) },
+				comments: { id, b: ref('posts', { as: 'post', inverse: 'remarks' }) },
 			}),
 			'posts',
 			'mainAuthor',
 			"'mainAuthor' is not a relation of table 'posts'. Did you mean 'main_author'?",
+			['main_author', 'remarks'],
 		],
 		[
 			'a default role name the schema renamed',
@@ -170,6 +199,15 @@ describe('a name no relation of the table bears', () => {
 			'nodes',
 			'ancestors',
 			"'ancestors' is not a relation of table 'nodes'. Relations: 'manager', 'reports', 'up', 'down', 'labels'.",
+			['manager', 'reports', 'up', 'down', 'labels'],
+		],
+		[
+			'the other default role name the schema renamed',
+			tree,
+			'nodes',
+			'descendants',
+			"'descendants' is not a relation of table 'nodes'. Relations: 'manager', 'reports', 'up', 'down', 'labels'.",
+			['manager', 'reports', 'up', 'down', 'labels'],
 		],
 		[
 			'an unknown name',
@@ -177,6 +215,7 @@ describe('a name no relation of the table bears', () => {
 			'posts',
 			'missing',
 			"'missing' is not a relation of table 'posts'. Relations: 'author', 'editor', 'remarks'.",
+			['author', 'editor', 'remarks'],
 		],
 		[
 			'a foreign key column',
@@ -184,19 +223,25 @@ describe('a name no relation of the table bears', () => {
 			'posts',
 			'writer_id',
 			"'writer_id' is not a relation of table 'posts'. Relations: 'author', 'remarks'.",
+			['author', 'remarks'],
 		],
 	];
-	for (const [label, db, at, name, text] of names)
-		it.each(entries)(`${label} is refused by %s`, (_entry, run) => {
+	for (const [label, db, at, name, text, available] of names)
+		it.each(entries)(`${label} is refused by %s`, (entry, run) => {
 			const error = errorOf(() => run(ormOf(db), at, name));
 			expect(error.message).toContain(`: ${text}`);
 			// The NQL compiler refuses a quantifier itself, in its own error.
-			if (!error.message.startsWith('NQL compilation failed: '))
+			if (entry === 'NQL some()')
+				expect(error.message).toBe(
+					`NQL compilation failed: some('${name}'): ${text}`,
+				);
+			else
 				expect(error).toMatchObject({
 					name: 'RelationNotFoundError',
 					code: 'DBSP_E004',
 					table: at,
 					requested: name,
+					available,
 				});
 		});
 
@@ -213,6 +258,28 @@ describe('a name no relation of the table bears', () => {
 					.dump(),
 		])
 			expect(errorOf(run).message).toBe(`include('post.users'): ${text}`);
+		// The parent keeps the name written, whichever relation it selects.
+		for (const query of [
+			orm
+				.select('comments')
+				.include('label', { via: 'post', include: [{ relation: 'users' }] }),
+			orm
+				.select('comments')
+				.withRelationHint('label', 'post')
+				.include('label', { include: [{ relation: 'users' }] }),
+		])
+			expect(errorOf(() => query.dump()).message).toBe(
+				`include('label.users'): ${text}`,
+			);
+		expect(
+			errorOf(() =>
+				orm
+					.select('comments')
+					.withRelationHint('x', 'users')
+					.include('post', { include: [{ relation: 'x' }] })
+					.dump(),
+			).message,
+		).toBe(`include('post.users'): ${text}`);
 		expect(
 			errorOf(() => orm.select('comments').where(exists('post.users')).dump())
 				.message,
@@ -248,22 +315,24 @@ describe('a name no relation of the table bears', () => {
 
 	it('sends no statement when a write is refused', async () => {
 		const sent: string[] = [];
-		const query = async (q: string | { text: string; rowMode?: string }) => {
-			const text = typeof q === 'string' ? q : q.text;
-			sent.push(text);
-			const returning = text.includes('RETURNING');
-			const row =
-				typeof q !== 'string' && q.rowMode === 'array' ? [1] : { id: 1 };
-			return {
-				rows: returning ? [row] : [],
-				rowCount: 1,
-				fields: returning ? [{ name: 'id', dataTypeID: 23 }] : [],
+		const queryBy =
+			(sender: string) =>
+			async (q: string | { text: string; rowMode?: string }) => {
+				const text = typeof q === 'string' ? q : q.text;
+				sent.push(`${sender}${text}`);
+				const returning = text.includes('RETURNING');
+				const row =
+					typeof q !== 'string' && q.rowMode === 'array' ? [1] : { id: 1 };
+				return {
+					rows: returning ? [row] : [],
+					rowCount: 1,
+					fields: returning ? [{ name: 'id', dataTypeID: 23 }] : [],
+				};
 			};
-		};
 		const pool = {
-			query,
+			query: queryBy(''),
 			connect: async () => ({
-				query,
+				query: queryBy('client: '),
 				release() {},
 				on() {},
 				off() {},
@@ -309,8 +378,22 @@ describe('a name no relation of the table bears', () => {
 				] as unknown as TemplateStringsArray)
 				.run(),
 		).rejects.toThrow("'missing' is not a relation of table 'posts'.");
-		expect(sent.filter((text) => /posts/.test(text))).toEqual([]);
-		expect(sent.at(-1)).toBe('ROLLBACK');
+		expect(sent).toEqual([
+			'client: BEGIN',
+			'client: INSERT INTO users (name) VALUES ($1) RETURNING users.id AS id',
+			'client: ROLLBACK',
+		]);
+
+		// The NQL compiler refuses a quantifier before the program starts.
+		sent.length = 0;
+		await expect(
+			orm
+				.nql([
+					"insert into users set name = 'A' | select id | bind added\ndelete from posts where some(missing, id = 1)",
+				] as unknown as TemplateStringsArray)
+				.run(),
+		).rejects.toThrow("'missing' is not a relation of table 'posts'.");
+		expect(sent).toEqual([]);
 	});
 
 	it('is not found by a joined table.name key', () => {
@@ -396,7 +479,26 @@ describe('the declared name', () => {
 		],
 		'NQL dotted condition': [from('posts', byId), [1]],
 		'NQL some()': [from('posts', byId), [1]],
+		'nested include': [
+			'SELECT comments.*, post.id AS "post.id", post.title AS "post.title", post.writer_id AS "post.writer_id", post.id AS __dbsp_presence_post, author.id AS "post.author.id", author.name AS "post.author.name", author.id AS "__dbsp_presence_post.author" FROM comments LEFT JOIN posts AS post ON comments.post_id = post.id LEFT JOIN users AS author ON post.writer_id = author.id',
+			[],
+		],
+		'predicate include': [
+			'SELECT comments.* FROM comments WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 JOIN users AS author ON posts_exists_0.writer_id = author.id WHERE comments.post_id = posts_exists_0.id)',
+			[],
+		],
+		'NQL select *': [
+			"SELECT COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts.writer_id), '[]'::json) AS author_json FROM posts",
+			[],
+		],
 	};
+	it('covers every entry point', () => {
+		expect(Object.keys(expected).sort()).toEqual(
+			[...entries.map(([entry]) => entry)]
+				.filter((entry) => !entry.endsWith('plan()'))
+				.sort(),
+		);
+	});
 	it.each(entries.filter(([entry]) => entry in expected))(
 		'keeps its SQL and parameters through %s',
 		(entry, run) => {
@@ -416,10 +518,13 @@ describe('the declared name', () => {
 					`posts | select id, writer_id | bind p\np | where some(${name}).name = 'Alice' | select id`,
 				])
 				.dump();
+		expect(dump('author').params).toEqual(['Alice']);
 		expect(dump('author').sql).toBe(
 			'WITH p AS (SELECT posts.id, posts.writer_id FROM posts) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE p.writer_id = users_exists_0.id AND users_exists_0.name = $1)',
 		);
-		expect(() => dump('users')).toThrow("'users'");
+		expect(errorOf(() => dump('users')).message).toBe(
+			"NQL compilation failed: Query 'p' reads from an NQL binding and cannot use relation filters (users) under A-lite (ref-#182): relation 'users' is not declared on source table 'posts'.",
+		);
 	});
 
 	it('crosses two hops without a warning', () => {
@@ -577,7 +682,7 @@ describe('the refusal', () => {
 			requested,
 			available: ['author', 'remarks'],
 		});
-		expect(error.publicMessage).not.toMatch(/neil|posts|author/);
+		expect(error.publicMessage).toBe('Relation not found');
 	});
 
 	it('advises a raw subquery of the polarity written, for exists and notExists only', () => {
@@ -618,6 +723,16 @@ describe('via and withRelationHint', () => {
 		expect(sqlOf(posts().include('', { ...left, via: 'author' }))).toContain(
 			`${users} author ON posts.writer_id = author.id`,
 		);
+	});
+
+	it('read a hint written for `__proto__`', () => {
+		expect(
+			sqlOf(
+				posts()
+					.withRelationHint('__proto__', 'editor')
+					.include('__proto__', left),
+			),
+		).toContain(`${users} editor ON posts.editor_id = editor.id`);
 	});
 
 	it.each(['nobody', 'users', ''])('refuse %j', (name) => {
@@ -692,6 +807,24 @@ describe('table references', () => {
 				expect(table[relation]).toBeDefined();
 			}
 			expect('author' in tables.posts).toBe(true);
+		}
+	});
+
+	it('offer a derived relation, at the root and after a relation', () => {
+		const db = schema({ users: { id }, posts: { id, userId: ref('users') } });
+		const orm = ormOf(db);
+		for (const tables of [db.tables, orm.tables] as any[]) {
+			const sqlOf = (table: string, relation: unknown) =>
+				orm
+					.select(table)
+					.where(some(relation as never, () => eq('id', 1)))
+					.dump().sql;
+			expect(sqlOf('users', tables.users.user_posts)).toBe(
+				'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."userId" AND posts_exists_0.id = $1)',
+			);
+			expect(sqlOf('posts', tables.posts.user.user_posts)).toBe(
+				'SELECT posts.* FROM posts WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts."userId" = users_exists_0.id AND EXISTS (SELECT 1 FROM posts AS posts_exists_1 WHERE users_exists_0.id = posts_exists_1."userId" AND posts_exists_1.id = $1))',
+			);
 		}
 	});
 
@@ -813,41 +946,32 @@ describe('a typed path in an include condition', () => {
 				},
 			}),
 		);
-		const { sql } = staff
-			.select('employees')
-			.columns(['id'])
-			.join('department', { as: 'dep' })
-			.include('boss', nested)
-			.include('mentor', nested)
-			.include('buddy', {
-				join: 'left',
-				where: eq(staff.tables.employees.department.name, 'Sales'),
-			})
-			.dump();
-		expect(sql.replace(/^.*? FROM /, '')).toBe(
-			'employees JOIN departments AS dep ON employees.department_id = dep.id LEFT JOIN employees AS boss ON employees.boss_id = boss.id LEFT JOIN departments AS department ON boss.department_id = department.id LEFT JOIN employees AS mentor ON employees.mentor_id = mentor.id LEFT JOIN departments AS department_1 ON mentor.department_id = department_1.id LEFT JOIN employees AS buddy ON employees.buddy_id = buddy.id WHERE department.name = $1',
+		const joined = (relation: string) =>
+			staff
+				.select('employees')
+				.columns(['id'])
+				.join(relation, { as: 'dep' })
+				.include('boss', nested)
+				.include('mentor', nested)
+				.include('buddy', {
+					join: 'left',
+					where: eq(staff.tables.employees.department.name, 'Sales'),
+				})
+				.dump();
+		// A join on another relation changes nothing to the ambiguity.
+		expect(errorOf(() => joined('boss')).message).toContain(
+			"matches several includes: 'boss.department', 'mentor.department'.",
 		);
-	});
-
-	it('reads the include on its own path before any other branch', () => {
-		const { sql } = orm
-			.select('projects')
-			.include('owner', nested)
-			.include('reviewer', {
-				join: 'left',
-				include: [{ ...department, where: condition }],
-			})
-			.dump();
-		const own =
-			/LEFT JOIN departments AS (\w+) ON reviewer\.department_id = \1\.id AND (\w+)\.name = \$1/.exec(
-				sql,
-			);
-		expect(own?.[2]).toBe(own?.[1]);
+		const { sql, params } = joined('department');
+		expect(params).toEqual(['Sales']);
+		expect(sql).toBe(
+			'SELECT employees.id, boss.id AS "boss.id", boss.department_id AS "boss.department_id", boss.boss_id AS "boss.boss_id", boss.mentor_id AS "boss.mentor_id", boss.buddy_id AS "boss.buddy_id", boss.id AS __dbsp_presence_boss, department.id AS "boss.department.id", department.name AS "boss.department.name", department.id AS "__dbsp_presence_boss.department", mentor.id AS "mentor.id", mentor.department_id AS "mentor.department_id", mentor.boss_id AS "mentor.boss_id", mentor.mentor_id AS "mentor.mentor_id", mentor.buddy_id AS "mentor.buddy_id", mentor.id AS __dbsp_presence_mentor, department_1.id AS "mentor.department.id", department_1.name AS "mentor.department.name", department_1.id AS "__dbsp_presence_mentor.department", buddy.id AS "buddy.id", buddy.department_id AS "buddy.department_id", buddy.boss_id AS "buddy.boss_id", buddy.mentor_id AS "buddy.mentor_id", buddy.buddy_id AS "buddy.buddy_id", buddy.id AS __dbsp_presence_buddy FROM employees JOIN departments AS dep ON employees.department_id = dep.id LEFT JOIN employees AS boss ON employees.boss_id = boss.id LEFT JOIN departments AS department ON boss.department_id = department.id LEFT JOIN employees AS mentor ON employees.mentor_id = mentor.id LEFT JOIN departments AS department_1 ON mentor.department_id = department_1.id LEFT JOIN employees AS buddy ON employees.buddy_id = buddy.id WHERE department.name = $1',
+		);
 	});
 });
 
 describe('a key of a predicate include', () => {
-	const inner = { join: 'inner' };
+	const inner = { join: 'inner' } as const;
 	const orm = ormOf(org);
 	const tasks = (
 		quantifier: typeof exists | typeof notExists,
@@ -916,18 +1040,70 @@ describe('a key of a predicate include', () => {
 				},
 			}),
 		);
-		const dump = (include: Record<string, unknown>) =>
+		const dump = (
+			include: Record<string, unknown>,
+			quantifier: typeof exists | typeof notExists = exists,
+		) =>
 			both
 				.select('tasks')
-				.where(exists('project', { include } as never))
+				.where(quantifier('project', { include } as never))
 				.dump();
-		expect(
-			errorOf(() => dump({ owner: inner, department: inner })).message,
-		).toBe(
-			"Invalid predicate include: 'department' is a relation of 'projects' and of 'owner'.",
-		);
+		for (const quantifier of [exists, notExists])
+			expect(
+				errorOf(() => dump({ owner: inner, department: inner }, quantifier))
+					.message,
+			).toBe(
+				"Invalid predicate include: 'department' is a relation of 'projects' and of 'owner'.",
+			);
 		expect(dump({ department: inner }).sql).toBe(
 			'SELECT tasks.* FROM tasks WHERE EXISTS (SELECT 1 FROM projects AS projects_exists_0 JOIN departments AS department ON projects_exists_0.department_id = department.id WHERE tasks.project_id = projects_exists_0.id)',
+		);
+	});
+
+	it('tells an include from the table that has its name', () => {
+		const homonym = ormOf(
+			schema({
+				departments: { id },
+				employees: {
+					id,
+					department_id: ref('departments', {
+						as: 'department',
+						inverse: 'staff',
+					}),
+				},
+				projects: {
+					id,
+					lead_id: ref('employees', { as: 'projects', inverse: 'led' }),
+					department_id: ref('departments', {
+						as: 'department',
+						inverse: 'runs',
+					}),
+				},
+				tasks: {
+					id,
+					project_id: ref('projects', { as: 'project', inverse: 'tasks' }),
+				},
+			}),
+		);
+		const refused = (key: string) =>
+			errorOf(() =>
+				homonym
+					.select('tasks')
+					.where(
+						exists('project', {
+							include: {
+								projects: { join: 'inner' },
+								[key]: { join: 'inner' },
+							},
+						} as never),
+					)
+					.dump(),
+			).message;
+		expect(refused('department')).toBe(
+			"Invalid predicate include: 'department' is a relation of table 'projects' and of include 'projects'.",
+		);
+		expect(refused('missing')).toBe(
+			"include('missing'): 'missing' is not a relation of table 'projects' or include 'projects'. Relations of table 'projects': 'projects', 'department', 'tasks'. Relations of include 'projects': 'department', 'led'.",
 		);
 	});
 
@@ -953,20 +1129,42 @@ describe('a key of a predicate include', () => {
 							: 'integer',
 				},
 				tasks: { id, owner_id: ref('employees', { as: 'owner' }) },
+				teams: {
+					id,
+					task_id: ref('tasks', { as: 'task' }),
+				},
 			} as any);
-		const body = ormOf(tables('work_id'))
-			.select('tasks')
+		const inTasks = (include: Record<string, typeof inner>) =>
+			ormOf(tables('work_id'))
+				.select('tasks')
+				.where(
+					exists('owner', { include, where: eq('department.name', 'Sales') }),
+				);
+		const body = inTasks({ department: inner });
+		// The source of a later key is chosen in the body's schema as well.
+		const second = ormOf(tables('work_id'))
+			.select('teams')
 			.where(
-				exists('owner', {
-					include: { department: { join: 'inner' } },
+				exists('task', {
+					include: { owner: inner, department: inner },
 					where: eq('department.name', 'Sales'),
 				}),
 			);
-		const { sql } = ormOf(tables('home_id'))
-			.select('departments')
-			.where(rawExists(body))
-			.dump();
-		expect(sql).toBe(
+		for (const key of ['home_id', 'none'])
+			expect(
+				ormOf(tables(key)).select('departments').where(rawExists(second)).dump()
+					.sql,
+			).toBe(
+				'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM teams AS teams_sq WHERE EXISTS (SELECT 1 FROM tasks AS tasks_exists_0 JOIN employees AS owner ON tasks_exists_0.owner_id = owner.id JOIN departments AS department ON owner.work_id = department.id WHERE teams_sq.task_id = tasks_exists_0.id AND department.name = $1))',
+			);
+		const outer = ormOf(tables('home_id'));
+		expect(
+			outer.delete('departments').where(rawExists(body)).dump(),
+		).toMatchObject({
+			sql: 'DELETE FROM departments WHERE EXISTS (SELECT 1 FROM tasks AS tasks_sq WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 JOIN departments AS department ON employees_exists_0.work_id = department.id WHERE tasks_sq.owner_id = employees_exists_0.id AND department.name = $1))',
+			params: ['Sales'],
+		});
+		expect(outer.select('departments').where(rawExists(body)).dump().sql).toBe(
 			'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM tasks AS tasks_sq WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 JOIN departments AS department ON employees_exists_0.work_id = department.id WHERE tasks_sq.owner_id = employees_exists_0.id AND department.name = $1))',
 		);
 	});
@@ -1015,6 +1213,14 @@ describe('paths', () => {
 			])
 			.dump();
 
+	it('an NQL limit applies to the include it names', () => {
+		const { sql, params } = limited('posts.comments');
+		expect([sql, params]).toEqual([
+			'SELECT users.id, posts_lat_0.id AS "posts.id", reviews_lat_1.id AS "posts.comments.id" FROM users LEFT JOIN LATERAL (SELECT posts_inner_0.id FROM posts AS posts_inner_0 WHERE posts_inner_0.user_id = users.id) AS posts_lat_0 ON true LEFT JOIN LATERAL (SELECT reviews_inner_1.id FROM reviews AS reviews_inner_1 WHERE reviews_inner_1.post_id = posts_lat_0.id ORDER BY reviews_inner_1.id ASC NULLS LAST LIMIT 3) AS reviews_lat_1 ON true',
+			[],
+		]);
+	});
+
 	it.each(['', ' | flat'])(
 		'an NQL limit names an include of the query%s',
 		(flat) => {
@@ -1056,7 +1262,7 @@ describe('a public key taken by a column', () => {
 			errorOf(() => role({ ancestors: 'text' }).include('ancestors').dump())
 				.message,
 		).toBe(
-			`Include payload 'ancestors' has conflicting public key 'ancestors' (column:ancestors and relation:ancestors).${RENAME} Or choose another key for this include and keep its other options.`,
+			`Include payload 'ancestors' has conflicting public key 'ancestors' (column:ancestors and relation:ancestors).${RENAME} Or choose another key for this include, with \`via\` set to the relation's current name.`,
 		);
 		const derived = ormOf(
 			schema({
@@ -1083,17 +1289,26 @@ describe('a public key taken by a column', () => {
 		expect(
 			nodes.include('forest', { ...down, via: 'allReports' }).dump().sql,
 		).toMatch(/ AS forest/);
+		// The key is the caller's, also when it equals the relation's name.
+		const up = { via: 'ancestors', recursive: true, direction: 'ancestors' };
+		const taken = role({ ancestors: 'text' });
+		expect(errorOf(() => taken.include('ancestors', up).dump()).message).toBe(
+			"Include payload 'ancestors' has conflicting public key 'ancestors' (column:ancestors and relation:ancestors). Choose another key for this include and keep its other options.",
+		);
+		expect(taken.include('free', up).dump().sql).toMatch(/ AS free/);
 	});
 
 	it('gets no advice when a projection alias holds the key', () => {
+		const nodes = ormOf(tree).select('nodes');
 		expect(
 			errorOf(() =>
-				ormOf(two)
-					.select('posts')
-					.include('author', { join: 'left' })
-					.columns(['id', relationColumn('editor', 'name', 'id')])
+				nodes
+					.columns([col('id', 'reports')])
+					.include('reports')
 					.dump(),
 			).message,
-		).not.toContain('Give the relation another name');
+		).toBe(
+			"Include payload '$' has conflicting public key 'reports' (column:id and relation:reports).",
+		);
 	});
 });

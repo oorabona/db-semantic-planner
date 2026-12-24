@@ -1323,6 +1323,8 @@ function processInclude(
 	ancestorIsLeftJoin = false,
 	parentIncludePath = '',
 	queryIntent?: QueryIntent,
+	/** The names the caller gave the parents, for a refusal. */
+	writtenParents: readonly string[] = [],
 ): void {
 	state.relationsAnalyzed++;
 	const pathSegment = include.via || include.relation;
@@ -1343,9 +1345,7 @@ function processInclude(
 	const relationName = include.via ?? include.relation;
 	const relation = findDeclaredRelation(model, sourceTable, relationName);
 	if (!relation) {
-		const path = parentIncludePath
-			? `${parentIncludePath}.${relationName}`
-			: relationName;
+		const path = [...writtenParents, relationName].join('.');
 		throw unknownRelationError(
 			model,
 			sourceTable,
@@ -1592,6 +1592,7 @@ function processInclude(
 					nextAncestorIsLeftJoin,
 					fullPath,
 					queryIntent,
+					[...writtenParents, include.relation],
 				);
 			}
 		}

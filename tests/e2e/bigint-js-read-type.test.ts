@@ -90,7 +90,7 @@ const bigintReadSchema = schema({
 	},
 	readings: {
 		id: { type: 'integer', primaryKey: true },
-		accountId: ref('accounts'),
+		accountId: ref('accounts', { inverse: 'readings' }),
 		observedAt: { type: 'bigint', js: 'bigint' },
 		safeMetric: { type: 'bigint', js: 'number' },
 	},
@@ -242,7 +242,7 @@ describe('#310 bigint js read type e2e', () => {
 			accounts: { id: { type: 'integer', primaryKey: true }, name: 'string' },
 			readings: {
 				id: { type: 'integer', primaryKey: true },
-				accountId: ref('accounts'),
+				accountId: ref('accounts', { inverse: 'readings' }),
 				observedAt: 'bigint',
 				safeMetric: 'bigint',
 			},
@@ -278,7 +278,7 @@ describe('#310 bigint js read type e2e', () => {
 		expect(streamed).toStrictEqual([
 			{
 				id: 1,
-				account_readings_json: [
+				readings_json: [
 					{
 						id: 1,
 						accountId: 1,
@@ -319,7 +319,7 @@ describe('#310 bigint js read type e2e', () => {
 				accounts: { id: { type: 'integer', primaryKey: true }, name: 'string' },
 				decimalReadings: {
 					id: { type: 'integer', primaryKey: true },
-					accountId: ref('accounts'),
+					accountId: ref('accounts', { inverse: 'decimalReadings' }),
 					amount: 'decimal',
 					exactNumber: { type: 'decimal', js: 'number' },
 				},
@@ -355,7 +355,7 @@ describe('#310 bigint js read type e2e', () => {
 			expect(streamed).toStrictEqual([
 				{
 					id: 1,
-					account_decimalReadings_json: [
+					decimalReadings_json: [
 						{
 							id: 1,
 							accountId: 1,
@@ -1940,7 +1940,7 @@ rr | select *`.all(),
 			accounts: { id: { type: 'integer', primaryKey: true }, name: 'string' },
 			readings: {
 				id: { type: 'integer', primaryKey: true },
-				accountId: ref('accounts'),
+				accountId: ref('accounts', { inverse: 'readings' }),
 				observedAt: { type: 'bigint', js: 'string' },
 				safeMetric: { type: 'bigint', js: 'number' },
 			},

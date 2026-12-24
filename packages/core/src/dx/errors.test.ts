@@ -458,6 +458,8 @@ describe('Errors factory', () => {
 			expect(error).toBeInstanceOf(RelationNotFoundError);
 			expect(error.code).toBe(ErrorCode.RELATION_NOT_FOUND);
 			expect(error.suggestion).toBe('posts');
+			expect(error.publicMessage).toBe('Relation not found');
+			expect(error.message).toBe('Relation not found');
 		});
 
 		it('creates InvalidOperationError with code', () => {

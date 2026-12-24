@@ -2113,7 +2113,7 @@ SELECT users.*, "userRoles_lat_0".id AS "userRoles.id", "userRoles_lat_0".user_i
 Supports dotted paths for nested relations — all ancestors in the path are automatically switched to LATERAL:
 
 ```nql
-users | select *, userRoles.* | limit userRoles.role 1
+users | select *, userRoles.*, userRoles.role.* | limit userRoles.role 1
 ```
 
 *Schema: test-locking*

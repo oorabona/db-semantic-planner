@@ -38,7 +38,11 @@ describe('options of the automatic relation choice', () => {
 		// @ts-expect-error -- `via` or the relation's name replaces it
 		plan(intent, testSchema.model, { disambiguate: {} });
 		expect(orm).not.toHaveProperty('strictMode');
+		// @ts-expect-error -- absent from the ORM's type as well
+		expect(orm.strictMode).toBeUndefined();
 		expect(query).not.toHaveProperty('withStrictMode');
+		// @ts-expect-error -- absent from the builder's type as well
+		expect(query.withStrictMode).toBeUndefined();
 		expect(ErrorCode).not.toHaveProperty('AMBIGUOUS_RELATION');
 		expect(Errors).not.toHaveProperty('ambiguousRelation');
 		expect(Errors).not.toHaveProperty('isAmbiguousRelation');
