@@ -98,35 +98,51 @@ Use `{ type: 'text', nullable: true }` for nullable columns.
 
 ## Unique constraints over several columns
 
-For one column, use `unique: true`. For several, declare the constraint in the table options:
+For one column, use `unique: true`. For several, declare the constraint in the table options, the second argument of
+`schema()`. Here an employee is identified by an area and a badge number, and each access log refers to that pair:
 
 ```typescript
 // doctest: typecheck
-import { schema } from '@dbsp/core';
+import { ref, schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
 
-const db = schema(
+const accessDb = schema(
   {
     employees: {
-      id: 'uuid',
+      id: { type: 'integer', primaryKey: true },
       area: 'integer',
-      badge: { type: 'integer', nullable: true },
+      badge: 'integer',
       note: { type: 'text', nullable: true },
+    },
+    accessLogs: {
+      id: { type: 'integer', primaryKey: true },
+      area: 'integer',
+      badge: 'integer',
     },
   },
   {
     employees: {
       uniqueConstraints: [
-        { name: 'employees_area_badge', columns: ['area', 'badge'] },
-        {
-          name: 'employees_badge_area',
-          columns: ['badge', 'area'],
-          include: ['note'],
-          nullsNotDistinct: true,
-        },
+        { name: 'employees_area_badge', columns: ['area', 'badge'], include: ['note'] },
+      ],
+    },
+    accessLogs: {
+      foreignKeys: [
+        ref('employees', { columns: ['area', 'badge'], references: ['area', 'badge'] }),
       ],
     },
   },
 );
+
+const statements = generateDDL(
+  createPgPhysicalModel({ mode: 'logical', model: accessDb.model, schema: 'hr', dbCasing: 'snake_case' }),
+);
+
+// The constraint comes after the tables and before the foreign key that needs it
+expect(statements.slice(2)).toEqual([
+  'ALTER TABLE "hr"."employees" ADD CONSTRAINT "employees_area_badge" UNIQUE ("area", "badge") INCLUDE ("note");',
+  'ALTER TABLE "hr"."access_logs" ADD CONSTRAINT "fk_access_logs_area_badge" FOREIGN KEY ("area", "badge") REFERENCES "hr"."employees" ("area", "badge");',
+]);
 ```
 
 | Option | Description |
@@ -140,9 +156,52 @@ const db = schema(
 
 A foreign key can reference the columns of such a constraint, unless it is deferrable.
 
-`dbsp introspect` writes these options for the constraints it finds. A declared constraint that the
-database lacks is a change to apply. One that differs, that exists under another name, or whose
-columns only have a unique index is reported as a mismatch that names both sides and plans nothing: change the
+`dbsp introspect` writes these options for the constraints it finds. Run on the database created above, it gives this
+schema, which creates the same two constraints again. It names the foreign key and its relations, and the file exports it
+as `dbSchema`:
+
+```typescript
+import { ref, schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+
+const dbSchema = schema({
+  accessLogs: {
+    id: { type: 'integer', primaryKey: true },
+    area: 'integer',
+    badge: 'integer',
+  },
+
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    area: 'integer',
+    badge: 'integer',
+    note: { type: 'text', nullable: true },
+  }
+}, {
+  accessLogs: {
+    foreignKeys: [
+      ref('employees', { name: 'fk_access_logs_area_badge', as: 'area_ref', inverse: 'area_accessLogs', columns: ['area', 'badge'], references: ['area', 'badge'] })
+    ]
+  },
+
+  employees: {
+    uniqueConstraints: [
+      { name: 'employees_area_badge', columns: ['area', 'badge'], include: ['note'] }
+    ]
+  }
+});
+
+const recreated = generateDDL(
+  createPgPhysicalModel({ mode: 'logical', model: dbSchema.model, schema: 'hr', dbCasing: 'snake_case' }),
+);
+expect(recreated.slice(2)).toEqual([
+  'ALTER TABLE "hr"."employees" ADD CONSTRAINT "employees_area_badge" UNIQUE ("area", "badge") INCLUDE ("note");',
+  'ALTER TABLE "hr"."access_logs" ADD CONSTRAINT "fk_access_logs_area_badge" FOREIGN KEY ("area", "badge") REFERENCES "hr"."employees" ("area", "badge");',
+]);
+```
+
+A declared constraint that the database lacks is a change to apply. One that differs, that exists under another name, or
+whose columns only have a unique index is reported as a mismatch that names both sides and plans nothing: change the
 declaration or the database yourself.
 
 A constraint that the database has and the schema does not declare is not reported, so removing a
