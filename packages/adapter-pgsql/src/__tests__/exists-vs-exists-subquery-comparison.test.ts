@@ -11,14 +11,14 @@
  *     → exists('files', { where: gt('lastParsed', outerRef('createdAt')) })
  *       compiles to a correctly correlated subquery (FK auto-emitted, outerRef
  *       walks the outer query alias).
- *     → existsSubquery(subquery('files').select('id').where(gt(..., outerRef(...))))
+ *     → existsSubquery(subquery('files').where(gt(..., outerRef(...))))
  *       compiles with explicit correlation to the enclosing query.
  *
  *   Case 2: Undeclared relation (polymorphic table, no FK)
  *     → exists('auditLog', { where: eq('entityType', 'login') }) from 'users'
  *       throws with a clear error — relation not declared on users.
  *       existsSubquery(subquery(...)) is the correct tool here.
- *     → existsSubquery(subquery('auditLog').select('id').where(eq('entityType', 'login')))
+ *     → existsSubquery(subquery('auditLog').where(eq('entityType', 'login')))
  *       produces correct EXISTS SQL — existsSubquery is the right tool here.
  *
  * These tests are the regression lock.
@@ -249,8 +249,6 @@ describe('exists() vs existsSubquery() — API comparison TNR', () => {
 		});
 
 		it('existsSubquery() on an arbitrary subquery is unaffected by the fail-closed check', () => {
-			// existsSubquery uses operator 'existsSubquery', not 'exists' — collectExistsStubs
-			// skips it so the fail-closed guard never fires.
 			const orm = buildOrm();
 			const dump = (orm as any)
 				.select('users')
@@ -285,7 +283,7 @@ describe('exists() vs existsSubquery() — API comparison TNR', () => {
 	// ---------------------------------------------------------------------------
 	// Previously, `containsOuterRef()` used `isSubqueryRef()` (only checks
 	// `kind === 'ref'`) which matched BOTH outerRef() nodes AND RefExpressionIntent
-	// nodes (produced by the expression builder's `ref()`).  A existsSubquery subquery
+	// nodes (produced by the expression builder's `ref()`).  An existsSubquery subquery
 	// using `ref('a').gt(ref('b'))` to compare two inner columns was falsely
 	// rejected with "correlated subqueries not supported".
 	//

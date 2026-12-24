@@ -95,10 +95,9 @@ it('validates the IN field list before the relation rewrite (#1174)', () => {
 it('keeps EXISTS modifier and placement refusals ahead of projection validation (#1141)', () => {
 	const select = { type: 'fields', fields: ['id'] } as const;
 	const unsupportedLimit = expect.objectContaining({
-		message:
-			'LIMIT in an existsSubquery subquery body is not supported yet (#1087).',
+		message: 'LIMIT in an EXISTS subquery body is not supported yet (#1087).',
 		construct: 'LIMIT',
-		position: 'existsSubquery subquery body',
+		position: 'EXISTS subquery body',
 		issue: 1087,
 	});
 	const limited = existsSubquery(
@@ -122,7 +121,7 @@ it('keeps EXISTS modifier and placement refusals ahead of projection validation 
 		expect(() => orm.select('users').where(body).dump()).toThrow(
 			expect.objectContaining({
 				construct,
-				position: 'existsSubquery subquery body',
+				position: 'EXISTS subquery body',
 				issue: 1087,
 			}),
 		);

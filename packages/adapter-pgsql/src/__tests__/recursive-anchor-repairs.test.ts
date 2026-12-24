@@ -457,9 +457,7 @@ describe('#891 recursive anchor review repairs', () => {
 				kind: 'existsSubquery',
 				subquery: { type: 'select', from: 'posts', having: condition },
 			}),
-		).toThrow(
-			new NotYetSupportedError('HAVING', 'existsSubquery subquery body', 1087),
-		);
+		).toThrow(new NotYetSupportedError('HAVING', 'EXISTS subquery body', 1087));
 	});
 	it('SEC1 bound JSON resembling a recursive predicate remains data', () => {
 		const value = {

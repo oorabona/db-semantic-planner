@@ -142,6 +142,25 @@ projected_posts | select id`;
 		);
 	});
 
+	it.each(['existsSubquery', 'notExistsSubquery'] as const)(
+		'refuses %s added to a binding-final query',
+		(kind) => {
+			const s = createTestSchema();
+			const nql = createNqlTag(s.definition, s.model);
+
+			const builder = nql<unknown>`posts | select id, author | bind projected_posts
+projected_posts | select id`;
+			builder.toIntentIR().where = {
+				kind,
+				subquery: { type: 'select', from: 'users' },
+			};
+
+			expect(() => builder.plan()).toThrow(
+				"NQL binding-final query 'projected_posts' cannot select relation columns, use includes, joins, or relation filters. Relation planning requires a physical model table, not a CTE binding.",
+			);
+		},
+	);
+
 	it('uses frozen proof payload after public relation metadata is mutated', () => {
 		const s = createTestSchema();
 		const adapter = createPgCompileOnlyAdapter({

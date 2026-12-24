@@ -368,7 +368,7 @@ it('existsSubquery modifier refusals happen during ON planning', () => {
 		orm.select('calls').join(values, { on }),
 	]) {
 		expect(() => query.plan()).toThrow(
-			new NotYetSupportedError('LIMIT', 'existsSubquery subquery body', 1087),
+			new NotYetSupportedError('LIMIT', 'EXISTS subquery body', 1087),
 		);
 	}
 });

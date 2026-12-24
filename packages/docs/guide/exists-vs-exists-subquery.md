@@ -6,8 +6,8 @@ title: exists() vs existsSubquery()
 
 `exists()` and `existsSubquery()` both compile to SQL `EXISTS (SELECT ...)` but they
 differ fundamentally in *where the schema knowledge comes from*. The body of `existsSubquery()`
-is a structured subquery built with the query builder: no raw SQL is involved, identifiers are
-quoted and values are bound. `notExists()` and `notExistsSubquery()` are the negated forms.
+is a structured subquery built with the query builder, not raw SQL: it follows the same quoting
+and parameter rules as any other query. `notExists()` and `notExistsSubquery()` are the negated forms.
 
 - **`exists('relation', { where })`** — the planner looks up the declared FK relation,
   auto-emits the join predicate, and weaves in your extra `where` conditions. This is

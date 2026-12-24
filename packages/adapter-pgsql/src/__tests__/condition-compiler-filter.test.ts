@@ -619,7 +619,7 @@ describe('third review FILTER repairs', () => {
 				.dump(),
 		).toThrow(
 			new Error(
-				"notExists('typo'): no relation 'typo' is declared on table 'users'. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
+				"notExists('typo'): no relation 'typo' is declared on table 'users'. Use notExistsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 			),
 		);
 	});

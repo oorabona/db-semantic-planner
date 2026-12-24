@@ -632,7 +632,8 @@ export function notExists(
 /**
  * EXISTS over a structured subquery that no declared relation resolves.
  *
- * The body is a query builder: identifiers are quoted and values are bound, as in any other query.
+ * The body is a structured query, not raw SQL: it follows the same quoting and
+ * parameter rules as any other query.
  * Use when the subquery does not follow a declared schema relation.
  * Pass a projection-free `orm.select(...)` builder, `subquery(table)` builder or
  * `SubqueryExpression`. An `orm.select(...)` body keeps its own filter policy; a
@@ -668,7 +669,8 @@ export function existsSubquery(
 /**
  * NOT EXISTS over a structured subquery that no declared relation resolves.
  *
- * The body is a query builder: identifiers are quoted and values are bound, as in any other query.
+ * The body is a structured query, not raw SQL: it follows the same quoting and
+ * parameter rules as any other query.
  * Use when the subquery does not follow a declared schema relation.
  * Pass a projection-free `orm.select(...)` builder, `subquery(table)` builder or
  * `SubqueryExpression`. An `orm.select(...)` body keeps its own filter policy; a

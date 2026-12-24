@@ -824,13 +824,15 @@ export function resolveConditionContext(
 		kind: string,
 	) => {
 		const model = modelFor(source);
+		const subqueryHelper =
+			kind === 'notExists' ? 'notExistsSubquery' : 'existsSubquery';
 		if (segments.length > 10)
 			throw new Error(
 				`Dotted relation path exceeds the maximum depth of 10 hops: "${segments.join('.')}…".`,
 			);
 		if (!model)
 			throw new Error(
-				`${kind}('${segments.join('.')}'): cannot resolve relation '${segments.join('.')}' — no model configured. Use existsSubquery(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`,
+				`${kind}('${segments.join('.')}'): cannot resolve relation '${segments.join('.')}' — no model configured. Use ${subqueryHelper}(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`,
 			);
 		let table = source.table;
 		const names: string[] = [];
@@ -849,7 +851,7 @@ export function resolveConditionContext(
 						? segments.length === 1
 							? `relationFilter('${segment}'): no relation '${segment}' declared on table '${table}'. Use existsSubquery(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
 							: `relationFilter(${JSON.stringify(segments)}): no relation '${segment}' declared on table '${table}'. Use existsSubquery(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
-						: `${kind}('${segments.join('.')}'): no relation '${segment}' is declared on table '${table}'. Use existsSubquery(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`,
+						: `${kind}('${segments.join('.')}'): no relation '${segment}' is declared on table '${table}'. Use ${subqueryHelper}(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`,
 				);
 			if (rel.type === 'belongsToMany')
 				throw new NotYetSupportedError(

@@ -343,7 +343,8 @@ export interface WhereNotExistsIntent {
 }
 
 /**
- * EXISTS filter over a structured subquery, built from any QueryIntent.
+ * EXISTS filter over a structured subquery. The body carries no projection, and
+ * a clause that an existence test cannot carry (LIMIT, ORDER BY, GROUP BY…) is refused.
  * Unlike WhereExistsIntent (which uses FK-resolved relation names),
  * this wraps a fully-specified subquery for correlated EXISTS checks.
  *
@@ -358,7 +359,8 @@ export interface WhereExistsSubqueryIntent {
 }
 
 /**
- * NOT EXISTS filter over a structured subquery, built from any QueryIntent.
+ * NOT EXISTS filter over a structured subquery, with the body rules of
+ * {@link WhereExistsSubqueryIntent}.
  *
  * @example
  * // NOT EXISTS (SELECT 1 FROM symbols WHERE ...)

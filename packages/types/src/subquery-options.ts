@@ -29,7 +29,7 @@ export function assertNoUnsupportedSubqueryModifiers(
 		context === 'IN'
 			? 'IN'
 			: context === 'existsSubquery'
-				? 'existsSubquery'
+				? 'EXISTS'
 				: 'scalar';
 	const notYet: string[] = [];
 	const semantic: string[] = [];
@@ -45,7 +45,7 @@ export function assertNoUnsupportedSubqueryModifiers(
 	if (subquery.include && subquery.include.length > 0) {
 		// An include joins and filters an existence test; in a body compared
 		// with a value, only a flat include (a join) has a reading.
-		if (label === 'existsSubquery') notYet.push('include');
+		if (label === 'EXISTS') notYet.push('include');
 		else if (subquery.include.every((include) => include.strategy === 'flat'))
 			notYet.push('flat include');
 		else semantic.push('include (relation hydration)');

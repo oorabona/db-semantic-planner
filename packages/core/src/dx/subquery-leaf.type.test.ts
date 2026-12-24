@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { caseWhen } from './case-when-builder.js';
 import { cast, fn, op } from './expressions.js';
-import { eq, existsSubquery, gt, inSubquery } from './filters.js';
+import {
+	eq,
+	existsSubquery,
+	gt,
+	inSubquery,
+	notExistsSubquery,
+} from './filters.js';
 import type { UpdateBuilder } from './mutation-builders.js';
 import type { QueryBuilder } from './query-builder-types.js';
 import { outerRef, type SubqueryBuilder } from './subquery-builder.js';
@@ -32,6 +38,8 @@ function assertSubqueryLeafTypes(): void {
 	users.columns([qb]);
 	// @ts-expect-error a mutation builder is not a subquery
 	existsSubquery(update);
+	// @ts-expect-error a mutation builder is not a subquery
+	notExistsSubquery(update);
 	// @ts-expect-error outerRef() is not an expression argument yet (#1029)
 	caseWhen(eq('id', 1), outerRef('id'));
 }
