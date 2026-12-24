@@ -37,16 +37,15 @@ When PostgreSQL records that an object the plan does not remove depends on the
 removed one, it refuses the statement, usually with `2BP01`, and names that object,
 in whatever schema it is. Remove or change it first, then run the migration again.
 PostgreSQL does not record a name that only appears in the body of a function
-written as a string, as in PL/pgSQL: that function stays and fails when it runs.
+written as a string, as in PL/pgSQL: that function stays, and a call fails when it reaches that name.
 
 An index, materialized view, trigger or routine marked `DEPENDS ON EXTENSION` goes
-with its extension, without a refusal.
+with its extension, unless an object that stays depends on it.
 
 Run the SQL in one transaction, so that a refusal leaves nothing half done:
 
 ```typescript
 // doctest: real-db-only — runs the generated SQL
-import assert from 'node:assert/strict';
 import {
   comparePgDatabaseSchema,
   createPgAdapter,
@@ -68,7 +67,7 @@ const diff = await comparePgDatabaseSchema(
   createPgPhysicalModel({ mode: 'logical', model: app.model, schema: 'removal_guide' }),
 );
 const statements = generateMigrationSQL(diff);
-assert.deepEqual(statements, [
+expect(statements).toEqual([
   'ALTER TABLE "removal_guide"."employees" DROP COLUMN "badge";',
 ]);
 
@@ -87,13 +86,17 @@ async function migrate() {
   }
 }
 
-assert.equal(
-  await migrate(),
+expect(await migrate()).toBe(
   'view removal_reports.badges depends on column badge of table removal_guide.employees',
 );
 
 await pool.query('DROP VIEW removal_reports.badges');
-assert.equal(await migrate(), 'migrated');
+expect(await migrate()).toBe('migrated');
+
+await pool.query(`
+  DROP TABLE removal_guide.employees;
+  DROP SCHEMA removal_guide, removal_reports;
+`);
 ```
 
 This applies to newly rendered SQL. A plan that `dbsp apply` already recorded keeps
@@ -108,8 +111,8 @@ its statements.
 - When the diff also changes existing columns, removed enums, extensions and
   sequences go after those changes, so after the new enums, extensions and
   sequences are created. If a new one takes a name that a removed one still holds,
-  PostgreSQL refuses it, and the error's hint says to use two migrations: first the
-  column changes and the removal, then the new object.
+  PostgreSQL refuses it, and the error's hint says to use two migrations: the
+  first frees the name, the second creates the new object and what uses it.
 - A policy that reads a removed column must be in the plan too. When the schema
   does not declare `policies` for that table, dbsp does not compare them, and
   PostgreSQL refuses the column.

@@ -2630,8 +2630,6 @@ function enumColumnTransitions(
 ): readonly EnumColumnTransition[] {
 	const usesEnum = (column: ColumnIR) =>
 		column.originalDbType !== undefined &&
-		// An enum can have the bare name of a built-in type.
-		column.originalPgCatalogTypeName === undefined &&
 		enumReferenceKind(
 			column.originalDbType,
 			enumDef.name,
@@ -2648,6 +2646,10 @@ function enumColumnTransitions(
 			// A column still declared with the enum is not converted: PostgreSQL
 			// refuses the removal.
 			if (!usesEnum(live) || !column || usesEnum(column)) continue;
+			// An enum can have the bare name of a built-in type. A column read from
+			// the database has the schema of its type, unless the type is built in.
+			if (catalog !== undefined && live.originalDbTypeSchema === undefined)
+				continue;
 			const partitions = [...schemaTables].flatMap(([name, partition]) =>
 				dbTables
 					.get(name)

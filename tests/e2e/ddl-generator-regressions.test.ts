@@ -1806,8 +1806,8 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 					all,
 				);
 				expect(generatePhysicalMigrationSQL(diff)).toEqual([
-					'DROP EXTENSION "citext";',
 					at('ALTER SEQUENCE "$S"."numbers" INCREMENT BY 5;'),
+					'DROP EXTENSION "citext";',
 					at(`CREATE TYPE "$S"."citext" AS ENUM ('red');`),
 				]);
 				const kind =
@@ -1821,6 +1821,31 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 					]),
 				).toBeUndefined();
 				expect(await rows(kind)).toEqual([{ kind: 'b' }]);
+			});
+
+			it('changes a sequence before the removal of its extension', async () => {
+				await executeDdl(
+					[
+						'CREATE EXTENSION citext SCHEMA $S',
+						'CREATE SEQUENCE $S.numbers INCREMENT BY 1',
+						'ALTER EXTENSION citext ADD SEQUENCE $S.numbers',
+					].map(at),
+				);
+				const diff = await compare(
+					[],
+					{
+						sequences: new Map([
+							['numbers', { name: 'numbers', incrementBy: 5 }],
+						]),
+						extensions: await installed('citext'),
+					},
+					all,
+				);
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([
+					at('ALTER SEQUENCE "$S"."numbers" INCREMENT BY 5;'),
+					'DROP EXTENSION "citext";',
+				]);
+				expect(await migrate(diff)).toBeUndefined();
 			});
 
 			it('says to use two migrations when a column change keeps the name taken', async () => {
@@ -1844,7 +1869,7 @@ EXCEPTION WHEN duplicate_object OR duplicate_table OR duplicate_function THEN
   RAISE EXCEPTION USING
     ERRCODE = SQLSTATE,
     MESSAGE = SQLERRM,
-    HINT = 'If this migration also removes the object that has this name, use two migrations: first the column changes and the removal, then the new object.';
+    HINT = 'If this migration also removes the object that has this name, use two migrations: the first frees the name, the second creates the new object and what uses it.';
 END $$;`),
 					at('ALTER TABLE "$S"."kept" ALTER COLUMN "id" DROP NOT NULL;'),
 					'DROP EXTENSION "citext";',
@@ -1856,14 +1881,14 @@ END $$;`),
 				expect(refusal).toMatchObject({
 					code: '42710',
 					message: 'type "citext" already exists',
-					hint: 'If this migration also removes the object that has this name, use two migrations: first the column changes and the removal, then the new object.',
+					hint: 'If this migration also removes the object that has this name, use two migrations: the first frees the name, the second creates the new object and what uses it.',
 				});
 
 				expect(
 					await migrate(await compare(tables, { extensions }, all)),
 				).toBeUndefined();
 				expect(
-					await migrate(await compare(tables, { enums }, all)),
+					await migrate(await compare(tables, { enums, extensions }, all)),
 				).toBeUndefined();
 				expect(await rows('SELECT id FROM $S.kept')).toEqual([{ id: 1 }]);
 				expect(
@@ -2026,14 +2051,14 @@ END $$;`),
 				await executeDdl(
 					[
 						"CREATE TYPE $S.numeric AS ENUM ('red')",
-						'CREATE TABLE $S.prices (amount pg_catalog.numeric(12,2), history pg_catalog.numeric(12,2)[])',
+						'CREATE TABLE $S.prices (amount pg_catalog.numeric(12,2) DEFAULT 0, history pg_catalog.numeric(12,2)[])',
 						'INSERT INTO $S.prices VALUES (1.5, ARRAY[2.5])',
 					].map(at),
 				);
 				const diff = await compare(
 					[
 						table('prices', [
-							{ name: 'amount', type: 'decimal', nullable: true },
+							{ name: 'amount', type: 'decimal', nullable: true, default: 0 },
 							text('history', { originalDbType: 'numeric(12,2)[]' }),
 						]),
 					],

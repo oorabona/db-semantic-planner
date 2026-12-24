@@ -354,8 +354,7 @@ function changeTargetsDeclaredTable(
 }
 
 /**
- * Managed steps run in the order of generated migration SQL, except for a removed
- * enum. When its own step converts columns, it goes just before the column
+ * Managed steps run in phase order, except for a removed enum. When its own step converts columns, it goes just before the column
  * changes. Otherwise it goes before the creations, which can take its name.
  */
 function stepOrder(change: SchemaDiff['changes'][number]): number {

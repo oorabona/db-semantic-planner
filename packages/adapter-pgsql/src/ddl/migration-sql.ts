@@ -956,7 +956,7 @@ EXCEPTION WHEN duplicate_object OR duplicate_table OR duplicate_function THEN
   RAISE EXCEPTION USING
     ERRCODE = SQLSTATE,
     MESSAGE = SQLERRM,
-    HINT = 'If this migration also removes the object that has this name, use two migrations: first the column changes and the removal, then the new object.';
+    HINT = 'If this migration also removes the object that has this name, use two migrations: the first frees the name, the second creates the new object and what uses it.';
 END`);
 }
 
@@ -991,8 +991,14 @@ function groupByPhase(changes: readonly SchemaChange[]): SchemaChange[][] {
 		enumTransitions(changes).length === 0
 	) {
 		const creations = getPhase('create_extension');
-		[phases[creations], phases[UNUSED_OBJECT_PHASE]] = [
-			phases[UNUSED_OBJECT_PHASE]!,
+		// A changed sequence can belong to a removed extension.
+		[
+			phases[creations],
+			phases[COLUMN_CHANGE_PHASE],
+			phases[UNUSED_OBJECT_PHASE],
+		] = [
+			[...phases[COLUMN_CHANGE_PHASE]!, ...phases[UNUSED_OBJECT_PHASE]!],
+			[],
 			phases[creations]!,
 		];
 	}
