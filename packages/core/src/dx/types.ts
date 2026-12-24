@@ -125,8 +125,12 @@ type KnownName<T extends string> = T extends ''
 		? null
 		: T;
 
+/** Every column of the table: not the string `'*'`, which can be an alias. */
+declare const EVERY_COLUMN: unique symbol;
+type EveryColumn = typeof EVERY_COLUMN;
+
 /**
- * The key an entry adds to the row: `'*'` for every column of the table, and
+ * The key an entry adds to the row: `EveryColumn` for all of them, and
  * `null` when it adds none the type can tell. The database names an expression
  * without an alias, and an empty alias is not written in the SQL. A `ref()` is
  * known when it names a column of the table the query reads.
@@ -135,8 +139,8 @@ type EntryKey<TSource extends RowSource, E> = E extends string
 	? E extends keyof TSource['row']
 		? E
 		: KnownName<E> extends null
-			? '*' | null
-			: '*'
+			? EveryColumn | null
+			: EveryColumn
 	: E extends AliasedExprColumn<infer TAlias>
 		? KnownName<TAlias>
 		: E extends { readonly _alias: infer TAlias extends string }
@@ -147,16 +151,19 @@ type EntryKey<TSource extends RowSource, E> = E extends string
 					? RefColumn<TSource, TTarget>
 					: null;
 
-type RefColumn<
-	TSource extends RowSource,
-	TTarget extends string,
-> = TTarget extends `${infer TTable}.${infer TColumn}`
-	? [SourceTable<TSource, TTable>] extends [never]
-		? null
-		: TColumn extends keyof TSource['row']
+type TableOf<TTarget extends string> =
+	TTarget extends `${infer TTable}.${string}` ? TTable : string;
+
+/** The column a `ref()` names; `null` when it may name one of another table. */
+type RefColumn<TSource extends RowSource, TTarget extends string> = [
+	SourceTable<TSource, TableOf<TTarget>>,
+] extends [never]
+	? null
+	: TTarget extends `${string}.${infer TColumn}`
+		? TColumn extends keyof TSource['row']
 			? TColumn
 			: null
-	: null;
+		: null;
 
 type IsUnion<T, TAll = T> = [T] extends [never]
 	? false
@@ -178,23 +185,28 @@ type EntryValue<TSource extends RowSource, E> =
 				? TSource['row'][EntryKey<TSource, E> & keyof TSource['row']]
 				: unknown;
 
-/** The columns of the table behind keys that can include `'*'`. */
-type ColumnKeys<TRow, TKey> = '*' extends TKey
+/** The columns of the table behind keys that can include `EveryColumn`. */
+type ColumnKeys<TRow, TKey> = EveryColumn extends TKey
 	? keyof TRow
 	: Extract<TKey, keyof TRow>;
 
-type EntriesRow<TSource extends RowSource, E> = Pick<
+/** The columns that the names of a list select. */
+type NamedColumns<TSource extends RowSource, E> = ColumnKeys<
 	TSource['row'],
-	ColumnKeys<TSource['row'], EntryKey<TSource, Extract<E, string>>>
-> &
-	([E] extends [string]
-		? unknown
-		: {
-				[Entry in Exclude<E, string> as Exclude<
-					EntryKey<TSource, Entry>,
-					null
-				>]: EntryValue<TSource, Entry>;
-			});
+	EntryKey<TSource, Extract<E, string>>
+>;
+
+/** A key that several entries can add has the value of any of them. */
+type EntriesRow<TSource extends RowSource, E> = [E] extends [string]
+	? Pick<TSource['row'], NamedColumns<TSource, E>>
+	: Pick<
+			TSource['row'],
+			Exclude<NamedColumns<TSource, E>, EntryKey<TSource, Exclude<E, string>>>
+		> & {
+			[Entry in Exclude<E, string> as Exclude<EntryKey<TSource, Entry>, null>]:
+				| EntryValue<TSource, Entry>
+				| TSource['row'][EntryKey<TSource, Entry> & NamedColumns<TSource, E>];
+		};
 
 /** The key of each entry that can only add that one, `null` for the others. */
 type CertainKeys<
@@ -211,8 +223,9 @@ type Certain<TRow, TKeys> = Pick<TRow, Extract<keyof TRow, TKeys>> &
 	Partial<Omit<TRow, TKeys & string>>;
 
 /**
- * The row of `columns(list)`. An empty list, or a string that is not a known
- * column such as `'*'`, keeps every column. A key is certain when an entry can
+ * The row of `columns(list)`. An empty list or `'*'` selects every column. A
+ * name the type does not know has the same row type; the query is refused when
+ * the table has no such column. A key is certain when an entry can
  * add no other. The keys of an entry chosen among several, or of a list of
  * unknown length, are optional.
  */
@@ -232,7 +245,7 @@ export type ProjectedRow<
 				: Certain<
 						EntriesRow<TSource, TList[number]>,
 						| CertainKeys<TSource, TList>
-						| ('*' extends CertainKeys<TSource, TList>
+						| (EveryColumn extends CertainKeys<TSource, TList>
 								? keyof TSource['row']
 								: never)
 					>;
@@ -259,19 +272,29 @@ export type CoalescedColumn<
 			>;
 		};
 
-/** `null` stays possible unless one position can only hold a non-null field. */
-type CoalescedValue<TRow, TFields extends readonly unknown[]> =
-	| NonNullable<TRow[TFields[number] & keyof TRow]>
-	| (number extends TFields['length']
-			? Extract<TRow[TFields[number] & keyof TRow], null>
-			: true extends {
-						[Index in keyof TFields]: null extends TRow[TFields[Index] &
-							keyof TRow]
-							? false
-							: true;
-					}[number]
-				? never
-				: null);
+/**
+ * `null` stays possible unless one position can only hold a non-null field, in
+ * each of the lists the fields can be.
+ */
+type CoalescedValue<
+	TRow,
+	TFields extends readonly unknown[],
+> = TFields extends unknown
+	?
+			| NonNullable<TRow[TFields[number] & keyof TRow]>
+			| (number extends TFields['length']
+					? null extends TRow[TFields[number] & keyof TRow]
+						? null
+						: never
+					: true extends {
+								[Index in keyof TFields]: null extends TRow[TFields[Index] &
+									keyof TRow]
+									? false
+									: true;
+							}[number]
+						? never
+						: null)
+	: never;
 
 /**
  * A column specification - either a field name or an expression.

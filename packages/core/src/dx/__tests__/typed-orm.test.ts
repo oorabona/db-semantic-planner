@@ -958,6 +958,54 @@ describe('row type of columns()', () => {
 		}>();
 	});
 
+	it('gives a key every value that the choices can put there', () => {
+		const flag = false as boolean;
+		const joined = orders.join('customer', { type: 'left' });
+		const bare = joined.columns([flag ? 'id' : customers.id]);
+		expect(bare.dump().sql).toBe(
+			'SELECT customer.id FROM orders LEFT JOIN customers AS customer ON orders."customerId" = customer.id',
+		);
+		expectTypeOf<Row<typeof bare>>().toEqualTypeOf<{ id: number | null }>();
+		const aliased = joined.columns([flag ? 'id' : customers.id.as('id')]);
+		expectTypeOf<Row<typeof aliased>>().toEqualTypeOf<{ id: number | null }>();
+		const literalId = orders.columns([
+			flag ? 'id' : literal('external').as('id'),
+		]);
+		expect(literalId.dump().sql).toBe("SELECT 'external' AS id FROM orders");
+		expectTypeOf<Row<typeof literalId>>().toEqualTypeOf<{ id: unknown }>();
+	});
+
+	it('does not take the alias * for every column', () => {
+		const flag = false as boolean;
+		const beside = orders.columns([flag ? 'id' : 'note', literal(1).as('*')]);
+		expect(beside.dump().sql).toBe('SELECT orders.note, 1 AS "*" FROM orders');
+		expectTypeOf<Row<typeof beside>>().toEqualTypeOf<{
+			id?: number;
+			note?: string | null;
+			'*': unknown;
+		}>();
+		const chosen = orders.columns([flag ? '*' : literal(1).as('*')]);
+		expect(chosen.dump().sql).toBe('SELECT 1 AS "*" FROM orders');
+		expectTypeOf<Row<typeof chosen>>().toEqualTypeOf<{
+			id?: number;
+			customerId?: number;
+			total?: number;
+			note?: string | null;
+			'*'?: unknown;
+		}>();
+	});
+
+	it('adds no key for a ref() that may name a column of another table', () => {
+		const flag = false as boolean;
+		const query = orders
+			.join('customer', { type: 'left' })
+			.columns(['total', ref(flag ? 'orders.id' : 'customers.id')]);
+		expect(query.dump().sql).toBe(
+			'SELECT orders.total, customer.id FROM orders LEFT JOIN customers AS customer ON orders."customerId" = customer.id',
+		);
+		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{ total: number }>();
+	});
+
 	it('names a ref() entry by the column of the table it reads', () => {
 		const query = orders.columns([ref('orders.id'), literal(3).as('three')]);
 		expect(query.dump().sql).toBe('SELECT orders.id, 3 AS three FROM orders');
@@ -1063,6 +1111,24 @@ describe('row type of columns()', () => {
 		const labels: 'label'[] = ['label'];
 		const sure = joined.coalesce(labels, 'value');
 		expectTypeOf<Coalesced<typeof sure>>().toEqualTypeOf<string>();
+		const lists = (): readonly ['label'] | readonly ['note'] =>
+			flag ? ['label'] : ['note'];
+		const eitherList = joined.coalesce(lists(), 'value');
+		expectTypeOf<Coalesced<typeof eitherList>>().toEqualTypeOf<string | null>();
+		const sureLists = (): readonly ['label'] | readonly ['note', 'label'] =>
+			flag ? ['label'] : ['note', 'label'];
+		const bothSure = joined.coalesce(sureLists(), 'value');
+		expectTypeOf<Coalesced<typeof bothSure>>().toEqualTypeOf<string>();
+		const batch = rowsOrm.batchValues(
+			[[1], [null]],
+			['id', 'note'],
+			['integer', 'text'],
+		);
+		const untyped = rowsOrm
+			.from(batch)
+			.columns(['id', 'note'])
+			.coalesce(Array.of('note'), 'value');
+		expectTypeOf<null>().toMatchTypeOf<Coalesced<typeof untyped>>();
 	});
 
 	it('adds the alias of coalesce() only when it is known', () => {
@@ -1120,7 +1186,7 @@ describe('row type of columns()', () => {
 		expectTypeOf<Row<typeof query>>().toEqualTypeOf<{ id: number }>();
 	});
 
-	it('keeps every column for a star, an unknown name or an empty list', () => {
+	it('keeps every column for a star or an empty list, and refuses an unknown name', () => {
 		type WithSum = {
 			[K in keyof FullRow | 'sum']: K extends keyof FullRow
 				? FullRow[K]
@@ -1132,6 +1198,9 @@ describe('row type of columns()', () => {
 		expectTypeOf<
 			Row<ReturnType<typeof unknownName>>
 		>().toEqualTypeOf<WithSum>();
+		expect(() => unknownName().dump()).toThrow(
+			"Declared column 'orders.other' is absent from the physical model.",
+		);
 		const empty = orders.columns([]);
 		expectTypeOf<Row<typeof empty>>().toEqualTypeOf<FullRow>();
 	});

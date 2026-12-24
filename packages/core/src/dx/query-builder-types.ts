@@ -126,8 +126,8 @@ export interface QueryBuilder<
 	 *   `null` when it belongs to another table, because a join can yield it;
 	 * - an expression without an alias adds no key: the database names it.
 	 *
-	 * `'*'`, an empty list or a name that is not a known column keeps every
-	 * column of the table. The keys of a list of unknown length, such as a
+	 * `'*'` or an empty list selects every column of the table. A name that is
+	 * not one of its columns compiles, and the query is refused. The keys of a list of unknown length, such as a
 	 * `string[]`, are optional, and so are those of an entry or an alias chosen
 	 * among several. A second call replaces the first one.
 	 *
@@ -183,7 +183,7 @@ export interface QueryBuilder<
 	 *
 	 * Returns the first non-null value from the specified fields.
 	 * Its type is the union of the types of the fields. It includes `null` unless
-	 * one of them, written in the call, cannot be `null`.
+	 * the type shows that one of them cannot be `null`.
 	 *
 	 * @typeParam TFields - The list of fields, columns of the table the query reads
 	 * @typeParam Alias - The alias for the result column; the row type has it when
