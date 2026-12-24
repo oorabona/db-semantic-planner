@@ -406,6 +406,11 @@ export type PgMigrateCheckResult =
 			readonly ledgerMaintenance?: PgMigrateCheckLedgerMaintenance;
 	  };
 
+/** The physical target of a logical model. There is no default schema. */
+export interface MigratePgInternalTarget {
+	readonly schema: string;
+}
+
 export interface MigratePgInternalBaseOptions {
 	readonly schema?: string;
 	readonly dbCasing?: DbCasing;
@@ -2315,7 +2320,8 @@ function validateConvergeOptions(
 }
 
 function rejectApplicationStepsOnDollarUserSchema(
-	options: MigratePgInternalOptions | MigratePgInternalCheckOptions,
+	options: (MigratePgInternalOptions | MigratePgInternalCheckOptions) &
+		MigratePgInternalTarget,
 ): void {
 	if (options.schema !== '$user') return;
 	let applicationSteps: readonly PgMigrateApplicationStep[];
@@ -2636,23 +2642,24 @@ export function physicalConvergeOptions(
 export function migratePgInternal(
 	pool: Pool,
 	model: ModelIR,
-	options?: MigratePgInternalOptions,
+	options: MigratePgInternalOptions & MigratePgInternalTarget,
 ): Promise<PgMigrateResult>;
 export function migratePgInternal(
 	pool: Pool,
 	model: ModelIR,
-	options: MigratePgInternalCheckOptions,
+	options: MigratePgInternalCheckOptions & MigratePgInternalTarget,
 ): Promise<PgMigrateCheckResult>;
 export async function migratePgInternal(
 	pool: Pool,
 	model: ModelIR,
-	options: MigratePgInternalOptions | MigratePgInternalCheckOptions = {},
+	options: (MigratePgInternalOptions | MigratePgInternalCheckOptions) &
+		MigratePgInternalTarget,
 ): Promise<PgMigrateResult | PgMigrateCheckResult> {
 	rejectApplicationStepsOnDollarUserSchema(options);
 	const physical = createPgPhysicalModel({
 		mode: 'logical',
 		model,
-		schema: options.schema ?? 'public',
+		schema: options.schema,
 		dbCasing: options.dbCasing ?? 'preserve',
 		fkAutoIndex: options.fkAutoIndex ?? true,
 	});

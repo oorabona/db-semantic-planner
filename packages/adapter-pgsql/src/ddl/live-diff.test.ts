@@ -10,6 +10,7 @@ import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import {
 	assertNoRepeatedExpressionSurfaceDrift,
 	CheckConstraintNewEnumValueError,
+	type ComparePgDatabaseSchemaOptions,
 	comparePgDeclaredAdoptionSchema,
 	comparePgDatabaseSchema as comparePgsqlDatabaseSchemaForPhysicalModel,
 	IndexPredicateCanonicalizationError,
@@ -19,16 +20,22 @@ import {
 import type { SchemaDiff } from './schema-diff.js';
 
 function comparePgDatabaseSchema(
-	...args: Parameters<typeof comparePgsqlDatabaseSchemaForPhysicalModel>
+	adapter: Parameters<typeof comparePgsqlDatabaseSchemaForPhysicalModel>[0],
+	desired: ModelIR,
+	options: Partial<ComparePgDatabaseSchemaOptions> = {},
 ) {
-	const [adapter, desired, options] = args;
-	if (options?.dbCasing === undefined)
-		return comparePgsqlDatabaseSchemaForPhysicalModel(...args);
-	const { dbCasing, ...physicalOptions } = options;
+	const { dbCasing, ...rest } = options;
+	const physicalOptions = { schema: 'public', ...rest };
+	if (dbCasing === undefined)
+		return comparePgsqlDatabaseSchemaForPhysicalModel(
+			adapter,
+			desired,
+			physicalOptions,
+		);
 	const physical = createPgPhysicalModel({
 		mode: 'logical',
 		model: desired,
-		schema: options.schema ?? 'public',
+		schema: physicalOptions.schema,
 		dbCasing,
 	});
 	return comparePgsqlDatabaseSchemaForPhysicalModel(adapter, physical.model, {

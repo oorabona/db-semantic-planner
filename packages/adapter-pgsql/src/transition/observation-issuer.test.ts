@@ -134,6 +134,37 @@ describe('PostgreSQL transition observation issuer', () => {
 			'SHOW server_version_num',
 		);
 	});
+	it.each([undefined, ''])(
+		'refuses a context read without a target schema before the database: %j',
+		async (schema) => {
+			const query = vi.fn();
+			const acquire = vi.fn();
+			const refusal =
+				'PostgreSQL observation context requires an explicit target schema; pass the schema the transition targets, such as "public"';
+			await expect(
+				Reflect.apply(readPgObservationContextFromClient, undefined, [
+					createTestTransitionSession({ query }),
+					schema,
+				]),
+			).rejects.toThrow(refusal);
+			await expect(
+				Reflect.apply(readPgObservationContextFromLessor, undefined, [
+					createTransitionLessor(acquire),
+					schema,
+				]),
+			).rejects.toThrow(refusal);
+			await expect(
+				createPgObservationIssuer().readContext?.(
+					createTestTransitionSession({ query }),
+					context,
+					[engineRequest(180000)],
+				),
+			).rejects.toThrow(refusal);
+			expect(query).not.toHaveBeenCalled();
+			expect(acquire).not.toHaveBeenCalled();
+		},
+	);
+
 	it('refuses a forged lessor before acquiring for an observation', async () => {
 		const acquire = vi.fn(async () => ({ query: vi.fn() }));
 
@@ -1306,6 +1337,40 @@ describe('PostgreSQL transition observation issuer', () => {
 		expect(contextFromDb.sessionConfiguration.standard_conforming_strings).toBe(
 			'on',
 		);
+	});
+
+	it('takes the schema from the observed object and reports the real search path', async () => {
+		const answers: readonly (readonly [string, Record<string, unknown>[]])[] = [
+			['pg_control_system', [{ system_identifier: 'system-1' }]],
+			['SELECT d.oid::text', [{ database_oid: '5' }]],
+			['SELECT n.nspname', [{ name: 'tenant', oid: '2200' }]],
+			[
+				"SELECT current_setting('search_path')",
+				[{ search_path: '""', client_encoding: 'UTF8', timezone: 'UTC' }],
+			],
+			['SHOW client_encoding', [{ client_encoding: 'UTF8' }]],
+			['current_schemas(false)', [{ search_path: [] }]],
+			['SHOW search_path', [{ search_path: '""' }]],
+		];
+		const query = vi.fn(async (sql: string, _params?: readonly unknown[]) => ({
+			rows: answers.find(([part]) => sql.includes(part))?.[1] ?? [],
+		}));
+		const observed = await createPgObservationIssuer().readContext?.(
+			createTestTransitionSession({ query }),
+			context,
+			[
+				{
+					kind: ENUM_LABEL_VISIBLE_OBSERVATION,
+					scope: [],
+					detail: { schema: 'tenant', type: 'status', label: 'pending' },
+				},
+			],
+		);
+		expect(observed?.targetSchema).toBe('tenant');
+		expect(observed?.searchPath).toEqual([]);
+		expect(
+			query.mock.calls.find(([sql]) => sql.startsWith('SELECT n.nspname'))?.[1],
+		).toEqual([['tenant']]);
 	});
 
 	it('reads target-scoped privilege facts into context when a target is known', async () => {

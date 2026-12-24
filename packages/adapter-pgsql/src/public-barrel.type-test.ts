@@ -71,8 +71,13 @@ function runInternalMigration(
 	pool: Parameters<typeof migratePgInternal>[0],
 	model: PgMigrateProgram['physical']['model'],
 ) {
-	const options: MigratePgInternalOptions = { schema: 'internal_target' };
-	return migratePgInternal(pool, model, options);
+	const options: MigratePgInternalOptions = { initialize: 'pristine' };
+	// @ts-expect-error a logical model has no target schema until the caller names one
+	void migratePgInternal(pool, model, options);
+	return migratePgInternal(pool, model, {
+		...options,
+		schema: 'internal_target',
+	});
 }
 void runInternalMigration;
 

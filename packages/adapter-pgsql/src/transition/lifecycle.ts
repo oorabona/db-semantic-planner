@@ -218,9 +218,7 @@ export async function planPgTransitionRun(
 	let targetIdentity: PostgreSqlObservationTargetIdentity;
 	try {
 		targetIdentity = (
-			await readPgExecutionTargetFromClient(targetLease.session, [
-				schema ?? 'public',
-			])
+			await readPgExecutionTargetFromClient(targetLease.session, [schema])
 		).identity;
 	} finally {
 		await targetLease.release();
@@ -242,7 +240,7 @@ export async function planPgTransitionRun(
 	try {
 		const observed = await readPgExecutionTargetFromClient(
 			introspectionLease.client as unknown as TransitionSessionClient,
-			[schema ?? 'public'],
+			[schema],
 		);
 		const mismatch = pgTargetIdentityMismatch(
 			targetIdentity,

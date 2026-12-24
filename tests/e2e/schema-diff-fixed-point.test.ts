@@ -1767,7 +1767,9 @@ export default { ...schema({}), model: new ModelIRImpl(
 					CREATE INDEX p01_default_surplus ON "${shadow}".shadow (id);
 					SET search_path = "${shadow}", public;
 				`);
-				const diff = await comparePgDatabaseSchema(adapter, declared);
+				const diff = await comparePgDatabaseSchema(adapter, declared, {
+					schema: 'public',
+				});
 				const intended = {
 					...diff,
 					changes: diff.changes.filter((change) => change.table === child.name),
