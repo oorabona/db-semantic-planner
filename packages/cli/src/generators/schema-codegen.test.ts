@@ -1041,6 +1041,55 @@ describe('generateSchemaFileWithDiagnostics', () => {
 			]);
 		});
 
+		it('warns about UNIQUE constraints, then indexes, then names', () => {
+			const model = Object.assign(
+				makeCodegenModel([
+					{
+						name: 'employees',
+						columns: [
+							{ name: 'Area', type: 'integer', nullable: true },
+							{ name: 'code', type: 'integer', nullable: true },
+							{
+								name: 'area_code',
+								type: 'integer',
+								nullable: true,
+								unique: true,
+							},
+						],
+						foreignKeys: [],
+						indexes: [
+							{ name: 'by_sum', columns: [], expressions: ['code + 1'] },
+						],
+					},
+				]),
+				{
+					uniqueConstraints: new Map([
+						[
+							'employees',
+							[
+								{
+									name: 'employees_area_code_key',
+									columns: ['Area', 'code'],
+								},
+								{ name: 'removed', columns: ['code', 'removed_column'] },
+							],
+						],
+					]),
+				},
+			);
+
+			const { code, warnings } = generateSchemaFileWithDiagnostics(model, {
+				dbCasing: 'snake_case',
+			});
+
+			expect(warnings).toEqual([
+				expect.stringMatching(/^UNIQUE constraint "employees_area_code_key"/),
+				expect.stringMatching(/^Expression index "by_sum"/),
+				expect.stringMatching(/^dbCasing "snake_case" does not give back/),
+			]);
+			expect(code).not.toContain('removed');
+		});
+
 		it('returns model warnings through diagnostics and onWarning', () => {
 			const model = Object.assign(
 				schema({

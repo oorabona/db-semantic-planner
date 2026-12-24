@@ -66,7 +66,10 @@ export function schemaName(name: string, casing: DbCasing): string {
 		: name;
 }
 
-/** The primary key that `schema()` gives to the translated table, in database names. */
+/**
+ * Whether `schema()` gives a primary key to the translated table, and its columns.
+ * They are in database names, and their order may differ from the one of `schema()`.
+ */
 export function translatedPrimaryKey(
 	table: TableIR,
 	casing: DbCasing,
@@ -590,10 +593,11 @@ export function translateIntrospectedModel(
 	for (const table of model.tables.values()) {
 		const name = schemaName(table.name, casing);
 		const tableLevel = tableLevelForeignKeys(table);
+		const constraintKeys = new Set(tableLevel);
 		const columnNames = new Set(table.columns.map((column) => column.name));
 		const columnKeys = new Map(
 			table.foreignKeys
-				.filter((fk) => !tableLevel.includes(fk))
+				.filter((fk) => !constraintKeys.has(fk))
 				.map((fk) => {
 					const column = fk.columns[0] ?? '';
 					// The model may already have the names of the schema.
@@ -629,8 +633,13 @@ export function translateIntrospectedModel(
 		]);
 		const uniqueConstraints = [
 			...(table.uniqueConstraints ?? []),
-			...keep(model.uniqueConstraints?.get(table.name) ?? [], (constraint) =>
-				uniqueNotExpressed(table, constraint, answers),
+			...keep(
+				// The caller may have removed a column since the introspection.
+				(model.uniqueConstraints?.get(table.name) ?? []).filter(
+					({ columns, include = [] }) =>
+						[...columns, ...include].every((column) => columnNames.has(column)),
+				),
+				(constraint) => uniqueNotExpressed(table, constraint, answers),
 			),
 		].map((constraint) => translateUnique(constraint, casing));
 		const indexes = keep(table.indexes, (index) =>

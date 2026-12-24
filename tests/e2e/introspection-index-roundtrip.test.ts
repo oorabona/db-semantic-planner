@@ -468,6 +468,46 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 		]);
 	});
 
+	it('lists the multi-column constraints beside the tables', async () => {
+		await createSource(
+			`CREATE TABLE $s.employees (
+				area integer, code integer, note text, badge integer,
+				CONSTRAINT employees_pair UNIQUE NULLS NOT DISTINCT (code, area) INCLUDE (note),
+				CONSTRAINT employees_deferred UNIQUE (area, badge) DEFERRABLE INITIALLY DEFERRED,
+				CONSTRAINT employees_badge UNIQUE (badge) INCLUDE (area)
+			);
+			 CREATE UNIQUE INDEX employees_lookup ON $s.employees (code, note);
+			 CREATE TABLE $s.offices (code integer, area integer, CONSTRAINT offices_pair UNIQUE (code, area))`,
+		);
+		const all = await introspectSource({ exclude: ['offices'] });
+		expect(all.uniqueConstraints).toEqual(
+			new Map([
+				[
+					'employees',
+					[
+						{
+							name: 'employees_deferred',
+							columns: ['area', 'badge'],
+							deferrable: true,
+							initiallyDeferred: true,
+						},
+						{
+							name: 'employees_pair',
+							columns: ['code', 'area'],
+							include: ['note'],
+							nullsNotDistinct: true,
+						},
+					],
+				],
+			]),
+		);
+		expect(all.getTable('employees')?.uniqueConstraints).toBeUndefined();
+		for (const column of ['area', 'area, code'])
+			expect(
+				(await introspectAsReader(column, 'employees')).uniqueConstraints,
+			).toEqual(new Map());
+	});
+
 	it('leaves out a constraint on a column the role cannot read', async () => {
 		await createSource(
 			`CREATE TABLE $s.employees (area integer, code integer, CONSTRAINT employees_pair UNIQUE (area, code))`,

@@ -136,8 +136,7 @@ function emitDefault(d: unknown): string {
 
 function stringRecord(value: object): string {
 	const entries = Object.entries(value).map(
-		([key, item]) =>
-			`[${singleQuoteEscape(key)}]: ${singleQuoteEscape(String(item))}`,
+		([key, item]) => `[${singleQuoteEscape(key)}]: ${emitValue(key, item)}`,
 	);
 	return `{ ${entries.join(', ')} }`;
 }
