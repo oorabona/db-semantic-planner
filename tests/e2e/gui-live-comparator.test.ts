@@ -12,9 +12,14 @@ import {
 	type ConnectParams,
 	connect,
 	disconnect,
+	getPool,
 	type SslMode,
 } from '../../packages/gui/sidecar/connection-manager.js';
 import { parsePostgresUrl } from '../../packages/gui/sidecar/profile-resolver.js';
+import {
+	handleExecuteSQL,
+	handleFetchMore,
+} from '../../packages/gui/sidecar/query-executor.js';
 import { handleSchemaDiff } from '../../packages/gui/sidecar/schema-diff-handler.js';
 import { LOCAL_CONTAINER_ENV } from './globalSetup.js';
 import {
@@ -146,5 +151,22 @@ describe('#420 GUI live comparator', () => {
 		expect(
 			result.upSQL.filter((statement) => statement.includes('"job_runs"')),
 		).toEqual([]);
+	});
+});
+
+describe('GUI result pages', () => {
+	it('keeps the order of the query on every page', async () => {
+		const sql =
+			'SELECT i AS id FROM generate_series(1, 6500) AS i ORDER BY i DESC';
+		let page = await handleExecuteSQL(
+			{ connectionId: connectionId!, sql, maxRows: 1000 },
+			getPool,
+		);
+		const ids = page.rows.map(({ id }) => id);
+		while (page.cursorId !== undefined) {
+			page = await handleFetchMore({ cursorId: page.cursorId }, getPool);
+			ids.push(...page.rows.map(({ id }) => id));
+		}
+		expect(ids).toEqual(Array.from({ length: 6500 }, (_, i) => 6500 - i));
 	});
 });
