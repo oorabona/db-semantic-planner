@@ -1499,9 +1499,13 @@ function withInheritedForeignKey(
 			namesake !== undefined &&
 			isTakenForSame(namesake, removed, comparedSchema) &&
 			(replacement === undefined ||
-				foreignKeyDifference(removed, replacement).replaces)
-		)
+				(foreignKeyDifference(removed, replacement).replaces &&
+					// The partition gets the replacement under the name it has on the parent.
+					(meta?.live as LiveForeignKeyState | undefined)?.name !== addedName))
+		) {
 			nameIsFreed = true;
+			followsDestructiveChange ||= destructive;
+		}
 		// The replacement has no name to validate yet.
 		if (replacement !== undefined) {
 			// The partition still has a foreign key of that name from its parent.
@@ -1530,7 +1534,16 @@ function withInheritedForeignKey(
 		fk.notValid === true ||
 		inherited.some(({ notValid }) => notValid !== true)
 	)
-		return undefined;
+		return declaredName === undefined ||
+			inherited.some(({ name }) => name === declaredName)
+			? undefined
+			: foreignKeyNameMismatch(
+					change.table,
+					fk,
+					{ live: inherited[0]!.name!, declared: declaredName },
+					catalog.constraintNames,
+					comparedSchema,
+				);
 	return {
 		kind: 'validate_constraint',
 		table: change.table,
@@ -2202,7 +2215,9 @@ function compareForeignKeys(
 				live,
 			} = (declaredName === undefined
 				? undefined
-				: sameKind.find(({ live }) => live?.name === declaredName)) ??
+				: sameKind.find(
+						({ fk, live }) => (live?.name ?? fk.name) === declaredName,
+					)) ??
 			sameKind.at(-1) ??
 			occurrences.at(-1)!;
 			matched.add(dbFK);
@@ -2220,9 +2235,18 @@ function compareForeignKeys(
 				difference.timing ||
 				difference.stopsEnforcing ||
 				(temporal && (difference.startsEnforcing || difference.validates));
-			const changeMeta =
-				live === undefined ? { fk: addressed } : { fk: addressed, live };
 			const currentName = live?.name ?? dbFK.name;
+			const changeMeta =
+				live !== undefined
+					? { fk: addressed, live }
+					: declaredName !== undefined && currentName !== undefined
+						? {
+								fk: recordForeignKeyName(
+									{ ...fk, name: currentName },
+									{ name: currentName, source: 'catalog' },
+								),
+							}
+						: { fk: addressed };
 			if (
 				declaredName !== undefined &&
 				currentName !== undefined &&

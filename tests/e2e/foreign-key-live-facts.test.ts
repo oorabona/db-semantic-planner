@@ -2378,15 +2378,25 @@ describe('declared names of foreign keys (#319)', { concurrent: false }, () => {
 		},
 	);
 
-	it('adds a key to a partition under the name that the removal of its parent key frees', async () => {
+	/** Partition `l` of `p` has the key of `p` under the name `fk_l_ref`, the one dbsp derives for `l`. */
+	const partitioned = async (
+		parent: readonly ForeignKeyIR[],
+		leaf: readonly ForeignKeyIR[],
+		parentName = 'fk_l_ref',
+	) => {
 		const prepared = await fixtures.prepared('');
-		const schema = quoteIdent(prepared.schema);
+		const target = quoteIdent(prepared.schema);
 		await sql(
 			prepared,
-			`CREATE TABLE ${schema}.r (id integer PRIMARY KEY);
-			 CREATE TABLE ${schema}.p (id integer NOT NULL, ref integer, CONSTRAINT fk_l_ref FOREIGN KEY (ref) REFERENCES ${schema}.r (id)) PARTITION BY RANGE (id);
-			 CREATE TABLE ${schema}.l PARTITION OF ${schema}.p FOR VALUES FROM (0) TO (5);`,
+			`CREATE TABLE ${target}.r (id integer PRIMARY KEY);
+			 CREATE TABLE ${target}.p (id integer NOT NULL, ref integer, CONSTRAINT fk_l_ref FOREIGN KEY (ref) REFERENCES ${target}.r (id)) PARTITION BY RANGE (id);
+			 CREATE TABLE ${target}.l PARTITION OF ${target}.p FOR VALUES FROM (0) TO (5);`,
 		);
+		if (parentName !== 'fk_l_ref')
+			await sql(
+				prepared,
+				`ALTER TABLE ${target}.p RENAME CONSTRAINT fk_l_ref TO ${quoteIdent(parentName)}`,
+			);
 		const columns: TableIR['columns'] = [
 			{ name: 'id', type: 'integer', nullable: false },
 			{ name: 'ref', type: 'integer', nullable: true },
@@ -2406,53 +2416,161 @@ describe('declared names of foreign keys (#319)', { concurrent: false }, () => {
 					name: 'p',
 					columns,
 					partition: { strategy: 'RANGE', columns: ['id'] },
-					foreignKeys: [],
+					foreignKeys: parent,
 					indexes: [],
 				},
-				{
-					name: 'l',
-					columns,
-					foreignKeys: [
-						{
-							columns: ['ref'],
-							references: { table: 'r', columns: ['id'] },
-							deferrable: true,
-						},
-					],
-					indexes: [],
-				},
+				{ name: 'l', columns, foreignKeys: leaf, indexes: [] },
 			]),
 		});
-		const adapter = createPgAdapter(prepared.pool);
-		const compare = async () =>
-			(await comparePgDatabaseSchema(adapter, desired)).changes
-				.filter(({ kind }) => kind.includes('foreign_key'))
-				.map(({ kind, table }) => `${kind} ${table}`);
-		expect((await compare()).sort()).toEqual([
-			'add_foreign_key l',
-			'drop_foreign_key p',
-		]);
-		await runAll(
-			prepared,
-			renderMigrationSQL(await comparePgDatabaseSchema(adapter, desired), {
-				includeDestructive: true,
-			}),
-		);
-		expect(await compare()).toEqual([]);
-		expect(
+		const compare = async () => {
+			const diff = await comparePgDatabaseSchema(
+				createPgAdapter(prepared.pool),
+				desired,
+			);
+			const changes = diff.changes.filter(({ kind }) =>
+				kind.includes('foreign_key'),
+			);
+			return {
+				diff: { ...diff, changes },
+				kinds: changes.map(({ kind, table }) => `${kind} ${table}`).sort(),
+			};
+		};
+		const leafKeys = async () =>
 			(
 				await prepared.pool.query(
-					`SELECT conname, pg_get_constraintdef(oid) AS definition, conparentid <> 0 AS inherited FROM pg_constraint WHERE conrelid = '${schema}.l'::regclass AND contype = 'f'`,
+					`SELECT conname AS name, conparentid <> 0 AS inherited, condeferrable AS deferrable, confdeltype AS action FROM pg_constraint WHERE conrelid = '${target}.l'::regclass AND contype = 'f' ORDER BY 1`,
 				)
-			).rows,
-		).toEqual([
+			).rows;
+		return { prepared, compare, leafKeys };
+	};
+	const toR = (extra: Partial<ForeignKeyIR> = {}): ForeignKeyIR => ({
+		columns: ['ref'],
+		references: { table: 'r', columns: ['id'] },
+		...extra,
+	});
+
+	it('adds a key to a partition under the name that the removal of its parent key frees', async () => {
+		const { prepared, compare, leafKeys } = await partitioned(
+			[],
+			[toR({ deferrable: true })],
+		);
+		const { diff, kinds } = await compare();
+		expect(kinds).toEqual(['add_foreign_key l', 'drop_foreign_key p']);
+		// The name is still taken when the removal is left out.
+		expect(renderMigrationSQL(diff, { includeDestructive: false })).toEqual([]);
+		await runAll(
+			prepared,
+			renderMigrationSQL(diff, { includeDestructive: true }),
+		);
+		expect((await compare()).kinds).toEqual([]);
+		expect(await leafKeys()).toEqual([
+			{ name: 'fk_l_ref', inherited: false, deferrable: true, action: 'a' },
+		]);
+	});
+
+	it('adds no key to a partition under the name that the replaced key of its parent takes again', async () => {
+		const { prepared, compare, leafKeys } = await partitioned(
+			[toR({ onDelete: 'CASCADE' })],
+			[toR({ deferrable: true })],
+		);
+		const { diff, kinds } = await compare();
+		expect(kinds).toEqual(['alter_foreign_key p', 'foreign_key_name_taken l']);
+		await runAll(
+			prepared,
+			renderMigrationSQL(diff, { includeDestructive: true }),
+		);
+		expect(await leafKeys()).toEqual([
+			{ name: 'fk_l_ref', inherited: true, deferrable: false, action: 'c' },
+		]);
+		expect((await compare()).kinds).toEqual(['foreign_key_name_taken l']);
+	});
+
+	it('adds a key to a partition when the replaced key of its parent has another name', async () => {
+		const { prepared, compare, leafKeys } = await partitioned(
+			[toR({ onDelete: 'CASCADE' })],
+			[toR({ deferrable: true })],
+			'parent_fk',
+		);
+		const { diff, kinds } = await compare();
+		expect(kinds).toEqual(['add_foreign_key l', 'alter_foreign_key p']);
+		await runAll(
+			prepared,
+			renderMigrationSQL(diff, { includeDestructive: true }),
+		);
+		expect(await leafKeys()).toEqual([
+			{ name: 'fk_l_ref', inherited: false, deferrable: true, action: 'a' },
+			{ name: 'parent_fk', inherited: true, deferrable: false, action: 'c' },
+		]);
+		expect((await compare()).kinds).toEqual([]);
+	});
+
+	it('reports another name of the key that a partition has through its parent', async () => {
+		const [named] = schema(
 			{
-				conname: 'fk_l_ref',
-				definition: expect.stringMatching(
-					/^FOREIGN KEY \(ref\) REFERENCES .*r\(id\) DEFERRABLE$/,
-				),
-				inherited: false,
+				r: { id: 'integer' },
+				l: { id: 'integer', ref: { type: 'integer', nullable: true } },
 			},
+			{
+				l: {
+					foreignKeys: [
+						ref('r', { columns: ['ref'], references: ['id'], name: 'leaf_fk' }),
+					],
+				},
+			},
+		).model.getTable('l')!.foreignKeys;
+		const { prepared, compare, leafKeys } = await partitioned(
+			[toR()],
+			[named!],
+		);
+		const rename = `ALTER TABLE ${quoteIdent(prepared.schema)}."l" RENAME CONSTRAINT "fk_l_ref" TO "leaf_fk"`;
+		const { diff } = await compare();
+		expect(diff.changes).toEqual([
+			{
+				kind: 'foreign_key_name_mismatch',
+				table: 'l',
+				destructive: false,
+				details: `foreign key fk_l_ref on l: it is named fk_l_ref, not leaf_fk; rename it with ${rename}`,
+				meta: expect.objectContaining({ repair: rename }),
+			},
+		]);
+		await sql(prepared, rename);
+		expect((await compare()).kinds).toEqual([]);
+		expect(await leafKeys()).toEqual([
+			{ name: 'leaf_fk', inherited: true, deferrable: false, action: 'a' },
+		]);
+	});
+
+	it('takes the names that a hand-built database side gives its keys', () => {
+		const physical = (
+			mode: 'logical' | 'physical',
+			keys: readonly ForeignKeyIR[],
+		) =>
+			createPgPhysicalModel({
+				mode,
+				schema: 'hr',
+				model: modelOf([parentTable, childTable(keys)]),
+			});
+		const live = (name: string, extra: Partial<ForeignKeyIR> = {}) =>
+			toParent('parent_id', { name, ...extra });
+		expect(
+			compareSchemata(
+				physical('logical', named('a_fk', { onDelete: 'CASCADE' })()),
+				physical('physical', [
+					live('a_fk', { onDelete: 'CASCADE' }),
+					live('z_fk'),
+				]),
+			).changes,
+		).toEqual([]);
+		const diff = compareSchemata(
+			physical('logical', named('declared_fk')()),
+			physical('physical', [live('manual_fk', { notValid: true })]),
+		);
+		expect(diff.changes.map(({ kind }) => kind)).toEqual([
+			'foreign_key_name_mismatch',
+			'validate_constraint',
+		]);
+		expect(renderMigrationSQL(diff)).toEqual([
+			'ALTER TABLE "hr"."fk_child" VALIDATE CONSTRAINT "manual_fk";',
 		]);
 	});
 });
