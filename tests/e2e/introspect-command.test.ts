@@ -1044,8 +1044,8 @@ void dbSchema.tables.parents.child;
 					CREATE TABLE $S.owners (id integer PRIMARY KEY, code integer UNIQUE);
 					CREATE TABLE $S.nodes (id integer PRIMARY KEY, parent integer, parent_ref integer, parent_nodes integer,
 						parent_id integer CONSTRAINT "z self" REFERENCES $S.nodes,
-						owner_id integer CONSTRAINT "owner by id" REFERENCES $S.owners)`,
-				added: `ALTER TABLE $S.nodes ADD CONSTRAINT "owner by code" FOREIGN KEY (owner_id) REFERENCES $S.owners (code)`,
+						owner_id integer CONSTRAINT "owner-$id" REFERENCES $S.owners)`,
+				added: `ALTER TABLE $S.nodes ADD CONSTRAINT "owner-$code" FOREIGN KEY (owner_id) REFERENCES $S.owners (code)`,
 				before: {
 					'nodes.z_self_parent': 'belongsTo parent_id to nodes by id',
 					'nodes.children': 'hasMany parent_id to nodes by id',
@@ -1059,10 +1059,10 @@ void dbSchema.tables.parents.child;
 					'nodes.children': 'hasMany parent_id to nodes by id',
 					'nodes.ancestors': 'hasMany parent_id to nodes by id',
 					'nodes.descendants': 'hasMany parent_id to nodes by id',
-					'nodes.owner_by_code': 'belongsTo owner_id to owners by code',
-					'owners.owner_by_code_nodes': 'hasMany owner_id to nodes by code',
-					'nodes.owner_by_id': 'belongsTo owner_id to owners by id',
-					'owners.owner_by_id_nodes': 'hasMany owner_id to nodes by id',
+					'nodes.owner_$code': 'belongsTo owner_id to owners by code',
+					'owners.owner_$code_nodes': 'hasMany owner_id to nodes by code',
+					'nodes.owner_$id': 'belongsTo owner_id to owners by id',
+					'owners.owner_$id_nodes': 'hasMany owner_id to nodes by id',
 				},
 			},
 			{
@@ -1075,7 +1075,8 @@ void dbSchema.tables.parents.child;
 						CONSTRAINT a FOREIGN KEY (owner_id) REFERENCES $S.owners (id),
 						CONSTRAINT b FOREIGN KEY (owner_id) REFERENCES $S.owners (code),
 						CONSTRAINT c FOREIGN KEY (owner_id) REFERENCES $S.owners (rank))`,
-				added: `ALTER TABLE $S.things ADD CONSTRAINT d FOREIGN KEY (owner_ref2_id) REFERENCES $S.owners`,
+				added: `ALTER TABLE $S.things ADD CONSTRAINT d FOREIGN KEY (owner_ref2_id) REFERENCES $S.owners;
+					CREATE TABLE $S.things_ref2 (id integer PRIMARY KEY, owner_id integer CONSTRAINT e REFERENCES $S.owners)`,
 				before: {
 					'nodes.up': 'belongsTo up_id,up_area to nodes by id,area',
 					'nodes.nodes': 'hasMany up_id,up_area to nodes by id,area',
@@ -1089,6 +1090,9 @@ void dbSchema.tables.parents.child;
 				after: {
 					'things.owner_ref2_ref': 'belongsTo owner_ref2_id to owners by id',
 					'owners.owner_ref2_things': 'hasMany owner_ref2_id to things by id',
+					'things_ref2.owner': 'belongsTo owner_id to owners by id',
+					'owners.owner_things_ref2_ref':
+						'hasMany owner_id to things_ref2 by id',
 					'nodes.up': 'belongsTo up_id,up_area to nodes by id,area',
 					'nodes.nodes': 'hasMany up_id,up_area to nodes by id,area',
 					'things.a': 'belongsTo owner_id to owners by id',
@@ -1097,6 +1101,23 @@ void dbSchema.tables.parents.child;
 					'owners.b_things': 'hasMany owner_id to things by code',
 					'things.c': 'belongsTo owner_id to owners by rank',
 					'owners.c_things': 'hasMany owner_id to things by rank',
+				},
+			},
+			{
+				title: 'a key whose column ends like a numbered name',
+				tables: `
+					CREATE TABLE $S.owners (id integer PRIMARY KEY);
+					CREATE TABLE $S.things (id integer PRIMARY KEY, owner_id integer, owner_ref2_id integer CONSTRAINT b REFERENCES $S.owners)`,
+				added: `ALTER TABLE $S.things ADD CONSTRAINT a FOREIGN KEY (owner_id) REFERENCES $S.owners`,
+				before: {
+					'things.owner_ref2': 'belongsTo owner_ref2_id to owners by id',
+					'owners.owner_ref2_things': 'hasMany owner_ref2_id to things by id',
+				},
+				after: {
+					'things.owner': 'belongsTo owner_id to owners by id',
+					'owners.owner_things': 'hasMany owner_id to things by id',
+					'things.owner_ref2': 'belongsTo owner_ref2_id to owners by id',
+					'owners.owner_ref2_things': 'hasMany owner_ref2_id to things by id',
 				},
 			},
 			{
@@ -1208,15 +1229,22 @@ void dbSchema.tables.parents.child;
 				expect(await names(source)).toEqual(after);
 				const { model } = await exportCatalog(source);
 				const { rows } = await pool.query(
-					`SELECT conname FROM pg_constraint WHERE contype = 'f' AND connamespace = $1::regnamespace ORDER BY conname COLLATE "C"`,
+					`SELECT conname AS name,
+						ARRAY(SELECT attname::text FROM unnest(conkey) WITH ORDINALITY k (n, i) JOIN pg_attribute ON attrelid = conrelid AND attnum = n ORDER BY i) AS columns,
+						ARRAY(SELECT attname::text FROM unnest(confkey) WITH ORDINALITY k (n, i) JOIN pg_attribute ON attrelid = confrelid AND attnum = n ORDER BY i) AS "references"
+					FROM pg_constraint WHERE contype = 'f' AND connamespace = $1::regnamespace ORDER BY conname COLLATE "C"`,
 					[source],
 				);
 				expect(
 					[...model.tables.values()]
 						.flatMap(({ foreignKeys }) => foreignKeys)
-						.map((fk) => readForeignKeyName(fk)?.name)
-						.sort(),
-				).toEqual(rows.map(({ conname }) => conname));
+						.map((fk) => ({
+							name: readForeignKeyName(fk)?.name ?? '',
+							columns: fk.columns,
+							references: fk.references.columns,
+						}))
+						.sort((a, b) => (a.name < b.name ? -1 : 1)),
+				).toEqual(rows);
 			},
 		);
 
@@ -1251,8 +1279,8 @@ void dbSchema.tables.parents.child;
 				expect(result.status).toBe(1);
 				expect(result.stderr.trim()).toBe(
 					inOwners
-						? '❌ No relation name is left on table "owners" for one of its foreign keys. Every name it could have is a column or a name of another foreign key: owner_things, owner_things_ref, z_owner_things, z_owner_things_caeabdd4. Rename the constraint or the column that has the last one.'
-						: '❌ No relation name is left on table "things" for one of its foreign keys. Every name it could have is a column or a name of another foreign key: owner, owner_ref, owner_owners, z_owner, z_owner_2e2e6e42. Rename the constraint or the column that has the last one.',
+						? '❌ No relation name is left on table "owners" for one of its foreign keys. These names are not free: owner_things, owner_things_ref, z_owner_things, z_owner_things_caeabdd4. Rename the constraint of the foreign key: the last name comes from it.'
+						: '❌ No relation name is left on table "things" for one of its foreign keys. These names are not free: owner, owner_ref, owner_owners, z_owner, z_owner_2e2e6e42. Rename the constraint of the foreign key: the last name comes from it.',
 				);
 				expect(written).toBe('previous export');
 			},

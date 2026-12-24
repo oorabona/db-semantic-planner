@@ -652,11 +652,16 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 		for (const { names: possible } of claims)
 			for (const name of possible)
 				holders.set(name, (holders.get(name) ?? 0) + 1);
-		// Exports before this rule numbered a name that was taken: owner_ref2. Such a
-		// name must not reach another foreign key when the schema is exported again.
-		const wasNumbered = (name: string) => {
+		// Exports before this rule numbered a name that was taken: owner_ref2, when
+		// owner was not free. Such a name must not reach another foreign key when the
+		// schema is exported again.
+		const wasNumbered = (name: string, reserved: ReadonlySet<string>) => {
 			const base = /^(.*)_ref\d+$/.exec(name)?.[1];
-			return base !== undefined && holders.has(base);
+			if (base === undefined) return false;
+			const count = holders.get(base) ?? 0;
+			return (
+				count > 1 || (count === 1 && (taken.has(base) || reserved.has(base)))
+			);
 		};
 		for (const { names: possible, reserved, assign } of claims) {
 			const name = [...possible].find(
@@ -664,11 +669,11 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 					holders.get(candidate) === 1 &&
 					!taken.has(candidate) &&
 					!reserved.has(candidate) &&
-					!wasNumbered(candidate),
+					!wasNumbered(candidate, reserved),
 			);
 			if (name === undefined)
 				throw new Error(
-					`No relation name is left on table ${JSON.stringify(table)} for one of its foreign keys. Every name it could have is a column or a name of another foreign key: ${[...possible].join(', ')}. Rename the constraint or the column that has the last one.`,
+					`No relation name is left on table ${JSON.stringify(table)} for one of its foreign keys. These names are not free: ${[...possible].join(', ')}. Rename the constraint of the foreign key: the last name comes from it.`,
 				);
 			assign(name);
 		}
