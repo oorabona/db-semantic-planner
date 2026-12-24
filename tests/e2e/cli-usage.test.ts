@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { runPgReinitializePreflight } from '@dbsp/adapter-pgsql';
 import { Pool } from 'pg';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createDbConnection } from '../../packages/cli/src/repl/db-connection.js';
 import { createSchema, dropSchema, getTestPool } from './testkit/index.js';
 
 const schemas: string[] = [];
@@ -116,6 +117,82 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		expect(json.status).toBe(1);
 		expect(JSON.parse(json.stdout)).toMatchObject({ error: refusal });
 	}, 120_000);
+
+	it('counts the rows that raw SQL writes, and keeps an empty error', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		const table = `${quoteIdent(schema)}.employees`;
+		await (await getTestPool()).query(
+			`CREATE TABLE ${table} (id integer PRIMARY KEY)`,
+		);
+
+		const connection = await createDbConnection(databaseUrl);
+		try {
+			const run = async (sql: string) => {
+				const { executionTimeMs: _, ...result } =
+					await connection.executeRaw(sql);
+				return result;
+			};
+			expect(await run(`INSERT INTO ${table} VALUES (1), (2)`)).toMatchObject({
+				rows: [],
+				columns: [],
+				affectedRows: 2,
+			});
+			expect(
+				(await run(`DO $$ BEGIN DELETE FROM ${table} WHERE id = 2; END $$`))
+					.affectedRows,
+			).toBeUndefined();
+			expect(await run(`SELECT id FROM ${table} WHERE id = 9`)).toMatchObject({
+				rows: [],
+				columns: ['id'],
+				rowCount: 0,
+			});
+			expect(
+				await run(
+					`INSERT INTO ${table} VALUES (3), (4); DELETE FROM ${table} WHERE id = 1; SELECT id FROM ${table} ORDER BY id`,
+				),
+			).toMatchObject({
+				rows: [{ id: 3 }, { id: 4 }],
+				columns: ['id'],
+				rowCount: 2,
+				affectedRows: 3,
+			});
+			expect(
+				await run("DO $$ BEGIN RAISE EXCEPTION USING MESSAGE = ''; END $$"),
+			).toEqual({ rows: [], columns: [], rowCount: 0, error: '' });
+		} finally {
+			await connection.close();
+		}
+
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: { type: 'integer', primaryKey: true } } });\n",
+		);
+		await writeFile(
+			join(directory, 'rows.sql'),
+			'INSERT INTO employees VALUES (5), (6);\nINSERT INTO employees VALUES (7);\n',
+		);
+		const imported = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--use',
+			schema,
+			'--import',
+			'rows.sql',
+			'--eval',
+			'.tables',
+		]);
+		expect(imported.status, imported.stderr).toBe(0);
+		expect(imported.stdout.split('\n')).toContain(
+			`✅ Imported: rows.sql (3 rows affected) (schema: ${schema})`,
+		);
+	}, 60_000);
 
 	it('keeps the existing CLI target when the session defaults to a different schema', async () => {
 		const databaseUrl = process.env.DATABASE_URL;

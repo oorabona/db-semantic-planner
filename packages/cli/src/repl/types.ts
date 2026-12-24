@@ -172,6 +172,8 @@ export interface ExecutionResult {
 	columns: string[];
 	/** Row count */
 	rowCount: number;
+	/** Rows written by every statement sent. Absent when none of them writes rows. */
+	affectedRows?: number;
 	/** Execution time in milliseconds */
 	executionTimeMs: number;
 	/** Error message if execution failed */

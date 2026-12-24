@@ -16,6 +16,9 @@ const { Pool } = pg;
 /** Maximum rows to return from a query */
 const MAX_ROWS = 100;
 
+/** Commands whose tag gives the number of rows written. */
+const ROW_WRITING_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
+
 export interface DbConnection {
 	/** Execute a raw SQL query */
 	executeRaw(
@@ -42,6 +45,8 @@ export interface ExecutionResult {
 	rows: Record<string, unknown>[];
 	columns: string[];
 	rowCount: number;
+	/** Rows written by every statement sent. Absent when none of them writes rows. */
+	affectedRows?: number;
 	executionTimeMs: number;
 	error?: string;
 	truncated?: boolean;
@@ -121,8 +126,16 @@ export async function createDbConnection(
 		const target = txClient ?? pool;
 
 		try {
-			const poolResult = await queryPgCheckout(target, () =>
-				target.query(query, [...params]),
+			const answer: pg.QueryResult | pg.QueryResult[] = await queryPgCheckout(
+				target,
+				() => target.query(query, [...params]),
+			);
+			// A text with several statements gets one result for each.
+			// The rows shown are those of the last one.
+			const results = Array.isArray(answer) ? answer : [answer];
+			const poolResult = results.at(-1) as pg.QueryResult;
+			const writes = results.filter(({ command }) =>
+				ROW_WRITING_COMMANDS.has(command),
 			);
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);
@@ -137,6 +150,12 @@ export async function createDbConnection(
 				rows: limitedRows,
 				columns,
 				rowCount,
+				...(writes.length > 0 && {
+					affectedRows: writes.reduce(
+						(total, { rowCount }) => total + (rowCount ?? 0),
+						0,
+					),
+				}),
 				executionTimeMs,
 				truncated,
 			};

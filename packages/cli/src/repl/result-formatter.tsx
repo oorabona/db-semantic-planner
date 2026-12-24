@@ -23,6 +23,23 @@ function formatValue(value: unknown): string {
 	return String(value);
 }
 
+/** Text for a database error, which can come without a message. */
+export function describeError(error: string): string {
+	return error || 'PostgreSQL gave no message';
+}
+
+const countRows = (count: number): string =>
+	`${count} row${count !== 1 ? 's' : ''}`;
+
+/** What a successful statement did: rows returned, rows written, or neither. */
+export function describeOutcome(result: ExecutionResult): string {
+	// Only a statement that returns rows has columns, even when it found none.
+	if (result.columns.length > 0) return countRows(result.rowCount);
+	return result.affectedRows === undefined
+		? 'Done'
+		: `${countRows(result.affectedRows)} affected`;
+}
+
 interface ExecutionResultDisplayProps {
 	result: ExecutionResult;
 }
@@ -31,13 +48,13 @@ export function ExecutionResultDisplay({
 	result,
 }: ExecutionResultDisplayProps) {
 	// Handle error
-	if (result.error) {
+	if (result.error !== undefined) {
 		return (
 			<Box flexDirection="column" marginY={1}>
 				<Text bold color="red">
 					❌ Database Error
 				</Text>
-				<Text color="red">{result.error}</Text>
+				<Text color="red">{describeError(result.error)}</Text>
 				<Text color="gray" dimColor>
 					({result.executionTimeMs}ms)
 				</Text>
@@ -49,7 +66,9 @@ export function ExecutionResultDisplay({
 	if (result.rows.length === 0) {
 		return (
 			<Box flexDirection="column" marginY={1}>
-				<Text color="gray">0 rows ({result.executionTimeMs}ms)</Text>
+				<Text color="gray">
+					{describeOutcome(result)} ({result.executionTimeMs}ms)
+				</Text>
 			</Box>
 		);
 	}

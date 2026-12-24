@@ -146,7 +146,8 @@ describe('processDotCommand', () => {
 			const mockExecuteRaw = vi.fn().mockResolvedValue({
 				rows: [],
 				columns: [],
-				rowCount: 5,
+				rowCount: 0,
+				affectedRows: 5,
 				executionTimeMs: 10,
 			});
 			const mockDb = createMockDbConnection({ executeRaw: mockExecuteRaw });
@@ -181,11 +182,11 @@ describe('processDotCommand', () => {
 			expect(result.output).toBe('❌ Import failed: syntax error');
 		});
 
-		it('should handle row count undefined', async () => {
+		it('should give no count when no statement writes rows', async () => {
 			const mockExecuteRaw = vi.fn().mockResolvedValue({
 				rows: [],
 				columns: [],
-				rowCount: undefined,
+				rowCount: 0,
 				executionTimeMs: 10,
 			});
 			const mockDb = createMockDbConnection({ executeRaw: mockExecuteRaw });

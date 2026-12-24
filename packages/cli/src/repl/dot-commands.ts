@@ -420,8 +420,8 @@ async function handleImport(
 		dbSuccess = true;
 
 		const rowInfo =
-			result.rowCount !== undefined
-				? ` (${result.rowCount} rows affected)`
+			result.affectedRows !== undefined
+				? ` (${result.affectedRows} rows affected)`
 				: '';
 		const schemaInfo = state.schemaName ? ` (schema: ${state.schemaName})` : '';
 		return {
