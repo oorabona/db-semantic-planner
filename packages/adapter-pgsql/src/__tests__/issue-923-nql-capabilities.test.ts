@@ -194,6 +194,11 @@ const operators = [
 	'except',
 	'except all',
 ];
+const cteRefusal = (relation: string) =>
+	new InvalidOperationError(
+		'include',
+		`Include include[0](${relation}) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.`,
+	);
 const refusal =
 	"Set operations with nested relation output are not supported; use | flat in every branch. A relation with includeStrategy hint 'json_agg' or 'cte' cannot be flattened; change that hint or select from the joined table.";
 for (const strategy of ['join', 'lateral', 'json_agg', 'cte'] as const) {
@@ -255,7 +260,7 @@ for (const strategy of ['join', 'lateral', 'json_agg', 'cte'] as const) {
 					adapter: createPgCompileOnlyAdapter({ model }),
 				});
 				expect(() => orm.nql`${nqlRaw(text)}`.dump()).toThrow(
-					new Error(refusal),
+					strategy === 'cte' ? cteRefusal('author') : new Error(refusal),
 				);
 			});
 		}
@@ -292,7 +297,9 @@ for (const strategy of ['join', 'lateral', 'json_agg', 'cte'] as const) {
 						'include',
 						"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg/lateral include.",
 					)
-				: new Error(bodyRefusal),
+				: strategy === 'cte'
+					? cteRefusal(text === cteRead ? 'posts' : 'author')
+					: new Error(bodyRefusal),
 		);
 	});
 }

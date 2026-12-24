@@ -490,4 +490,113 @@ describe('E2E-004: Strategy Matrix', () => {
 			});
 		});
 	});
+
+	describe('Section I: every include strategy returns the relation', () => {
+		const CTE_REFUSAL = (path: string) =>
+			`Invalid include: Include ${path} cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.`;
+		const ALICE = {
+			id: 1,
+			name: 'Alice Johnson',
+			email: 'alice@example.com',
+			companyId: 1,
+		};
+		const BOB = {
+			id: 2,
+			name: 'Bob Smith',
+			email: 'bob@example.com',
+			companyId: null,
+		};
+		const authorsOfPosts = [
+			{ id: 1, author: ALICE },
+			{ id: 2, author: ALICE },
+			{ id: 3, author: BOB },
+			{ id: 4, author: ALICE },
+			{ id: 5, author: BOB },
+		];
+		const postsOfAuthors = [
+			{ id: 1, posts: [{ id: 1 }, { id: 2 }, { id: 4 }] },
+			{ id: 2, posts: [{ id: 3 }, { id: 5 }] },
+		];
+
+		async function blogOrm() {
+			return createOrm({
+				model: blogModel,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+		}
+
+		it.each(['join', 'lateral', 'json_agg', 'auto'] as const)(
+			'returns the author of each post with %s',
+			async (strategy) => {
+				const orm = await blogOrm();
+				const posts = await orm
+					.select('posts')
+					.withPlanOptions({ defaultIncludeStrategy: strategy })
+					.columns(['id'])
+					.include('author')
+					.orderBy('id')
+					.all();
+				expect(posts).toEqual(authorsOfPosts);
+			},
+		);
+
+		it.each(['json_agg', 'auto'] as const)(
+			'returns the posts of each author with %s',
+			async (strategy) => {
+				const orm = await blogOrm();
+				const authors = await orm
+					.select('authors')
+					.withPlanOptions({ defaultIncludeStrategy: strategy })
+					.columns(['id'])
+					.include('posts', {
+						select: { type: 'fields', fields: ['id'] },
+						orderBy: [{ field: 'id', direction: 'asc' }],
+					})
+					.orderBy('id')
+					.all();
+				expect(authors).toEqual(postsOfAuthors);
+			},
+		);
+
+		it('refuses cte on a to-one include, chosen by the plan default', async () => {
+			const orm = await blogOrm();
+			const query = orm
+				.select('posts')
+				.withPlanOptions({ defaultIncludeStrategy: 'cte' })
+				.include('author');
+			expect(() => query.plan()).toThrow(CTE_REFUSAL('include[0](author)'));
+		});
+
+		it('refuses cte on a to-many include, chosen by the plan default', async () => {
+			const orm = await blogOrm();
+			const query = orm
+				.select('authors')
+				.withPlanOptions({ defaultIncludeStrategy: 'cte' })
+				.include('posts');
+			await expect(query.all()).rejects.toThrow(
+				CTE_REFUSAL('include[0](posts)'),
+			);
+		});
+
+		it('refuses cte chosen by the hint of a relation that is not recursive', async () => {
+			const hinted = schema({
+				users: { id: { type: 'integer', primaryKey: true }, name: 'string' },
+				posts: {
+					id: { type: 'integer', primaryKey: true },
+					userId: ref('users'),
+					title: 'string',
+				},
+			});
+			const relation = hinted.model.relations.get('posts.user');
+			if (!relation) throw new Error('Missing posts.user relation');
+			(relation as { includeStrategy?: string }).includeStrategy = 'cte';
+			const orm = createOrm({
+				model: hinted.model,
+				adapter: await getTestAdapter(),
+			});
+			expect(() => orm.select('posts').include('user').plan()).toThrow(
+				CTE_REFUSAL('include[0](user)'),
+			);
+		});
+	});
 });

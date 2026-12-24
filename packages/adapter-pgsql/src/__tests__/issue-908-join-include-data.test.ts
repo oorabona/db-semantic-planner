@@ -332,7 +332,7 @@ it('alternatives exclude every refused join data strategy', () => {
 				.include('author')
 				.plan()
 				.decisions.find((d) => d.type === 'include-strategy')?.alternatives,
-		).toEqual(['cte', 'lateral']);
+		).toEqual(['lateral']);
 		expect(() => query.include('author', { join: 'left' }).plan()).toThrow(
 			"Invalid include: Include include[0](author) cannot use 'join' with aggregation, groupBy or DISTINCT because its data would be dropped. Use .join() for relational columns, grouping or ordering.",
 		);
@@ -343,7 +343,7 @@ it('alternatives exclude every refused join data strategy', () => {
 			.include('posts')
 			.plan()
 			.decisions.find((d) => d.type === 'include-strategy')?.alternatives,
-	).toEqual(['cte', 'lateral']);
+	).toEqual(['lateral']);
 });
 it('presence collision checks use physical snake case root outputs', () => {
 	const collisionModel = schema({

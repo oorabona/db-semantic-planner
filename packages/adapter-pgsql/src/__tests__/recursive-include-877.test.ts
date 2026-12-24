@@ -603,16 +603,32 @@ it('default nested descendants includes a separate depth-zero self row and prese
 	expect(query.params).toEqual([4]);
 });
 
-it('preserves the ordinary non-recursive CTE include SQL and params', () => {
-	const query = orm
+it('refuses a plan-wide cte default on a self-referential include that is not recursive (#1776)', () => {
+	expect(() =>
+		orm
+			.select('categories')
+			.withPlanOptions({ defaultIncludeStrategy: 'cte' })
+			.include('children')
+			.dump(),
+	).toThrow(
+		"Invalid include: Include include[0](children) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.",
+	);
+});
+
+it('keeps a recursive include under a plan-wide cte default and refuses its ordinary sibling (#1776)', () => {
+	const recursive = orm
 		.select('categories')
 		.withPlanOptions({ defaultIncludeStrategy: 'cte' })
-		.include('children')
-		.dump();
-	expect(query.sql).toBe(
-		'WITH children_cte AS (SELECT categories_inner_0.* FROM categories AS categories_inner_0) SELECT categories.* FROM categories LEFT JOIN children_cte AS children_ref_0 ON categories.id = children_ref_0."parentId"',
+		.include('children', { recursive: true, direction: 'descendants' });
+	expect(recursive.dump().sql).toBe(
+		orm
+			.select('categories')
+			.include('children', { recursive: true, direction: 'descendants' })
+			.dump().sql,
 	);
-	expect(query.params).toEqual([]);
+	expect(() => recursive.include('parent').dump()).toThrow(
+		"Invalid include: Include include[1](parent) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.",
+	);
 });
 
 const storedDepth = schema({

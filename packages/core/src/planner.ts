@@ -1441,15 +1441,15 @@ function processInclude(
 					);
 	}
 	const includeStrategy = resolution.strategy;
-
-	validateIncludeOptions(
-		include,
-		includeStrategy,
-		intentPath,
-		fullPath,
-		isRecursiveInclude,
-	);
 	const optionPath = `${intentPath}(${fullPath})`;
+	// An ordinary CTE include joins its target and projects none of it (#1776).
+	if (includeStrategy === 'cte' && !isRecursiveInclude)
+		throw new InvalidOperationError(
+			'include',
+			`Include ${optionPath} cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.`,
+		);
+
+	validateIncludeOptions(include, includeStrategy, intentPath, fullPath);
 
 	if (
 		includeStrategy === 'join' &&
@@ -1533,7 +1533,7 @@ function processInclude(
 				),
 	});
 
-	// CLI-012/CLI-012c: Create CTE when strategy is 'cte' (recursive or not)
+	// CLI-012/CLI-012c: a recursive include reads its relation through a CTE.
 	if (includeStrategy === 'cte') {
 		const cteName = `cte_${sourceTable}_${relation.name}`;
 		// Check if CTE already exists (avoid duplicates from nested includes)
@@ -1541,12 +1541,10 @@ function processInclude(
 		if (!existingCte) {
 			state.ctes.push({
 				name: cteName,
-				purpose: isRecursiveInclude
-					? `Recursive include for self-referential "${relation.name}"`
-					: `CTE for "${relation.name}" include`,
+				purpose: `Recursive include for self-referential "${relation.name}"`,
 				referencedBy: [intentPath],
 				sourceIntent: `${sourceTable}.${relation.name}`,
-				recursive: isRecursiveInclude,
+				recursive: true,
 			});
 		} else {
 			// Add intentPath to existing CTE's referencedBy
@@ -1854,14 +1852,10 @@ export function validateIncludeOptions(
 	includeStrategy: string,
 	intentPath: string,
 	fullPath: string,
-	recursive = false,
 ): void {
 	validateIncludeInput(include, intentPath, fullPath);
 	const optionPath = `${intentPath}(${fullPath})`;
-	if (
-		(includeStrategy === 'cte' && !recursive && !include.recursive) ||
-		includeStrategy === 'join'
-	) {
+	if (includeStrategy === 'join') {
 		for (const option of ['limit', 'orderBy'] as const) {
 			if (include[option] !== undefined) {
 				throw new InvalidOperationError(
@@ -1900,8 +1894,8 @@ export function validateIncludeOptions(
 		);
 	if (
 		include.select !== undefined &&
-		((includeStrategy === 'cte' && !recursive && !include.recursive) ||
-			(includeStrategy === 'join' && !supportsJoinIncludeSelect(include)))
+		includeStrategy === 'join' &&
+		!supportsJoinIncludeSelect(include)
 	)
 		throw new InvalidOperationError(
 			'include',
@@ -1954,7 +1948,7 @@ function getAlternativeStrategies(
 	const allStrategies: ResolvedIncludeStrategy[] =
 		include.strategy === 'flat'
 			? ['join', 'lateral']
-			: ['join', 'cte', 'lateral', 'json_agg'];
+			: ['join', 'lateral', 'json_agg'];
 
 	// Filter out current strategy and unsupported ones
 	return allStrategies.filter((s) => {
@@ -1969,25 +1963,25 @@ function getAlternativeStrategies(
 		if (include.where && s !== 'join') return false;
 		if (
 			(include.limit != null || include.orderBy !== undefined) &&
-			(s === 'join' || s === 'cte')
+			s === 'join'
 		)
 			return false;
 		if (include.strategy === 'flat' && hasNestedLimit(include) && s === 'join')
 			return false;
-		if (s === 'cte' && include.include?.length) return false;
 		if (s === 'lateral') {
 			if (include.orderBy !== undefined && include.limit === undefined)
 				return false;
 		}
-		if (include.select !== undefined) {
-			if (s === 'cte') return false;
-			if (s === 'join' && !supportsJoinIncludeSelect(include)) return false;
-		}
+		if (
+			include.select !== undefined &&
+			s === 'join' &&
+			!supportsJoinIncludeSelect(include)
+		)
+			return false;
 		if (s === 'lateral' && !selectsWholeIncludeRow(include)) return false;
 		if (!capabilities) return s === 'join'; // No capabilities = only basic strategies
 		if (s === 'lateral' && !capabilities.supportsLateralJoin) return false;
 		if (s === 'json_agg' && !capabilities.supportsJsonAgg) return false;
-		if (s === 'cte' && !capabilities.supportsRecursiveCTE) return false;
 		return true;
 	});
 }

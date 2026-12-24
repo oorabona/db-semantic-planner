@@ -98,42 +98,11 @@ describe('include option refusals', () => {
 				}),
 			"Invalid include: Include include[0](posts) select must select all columns with 'lateral' strategy",
 		));
-	for (const option of ['limit', 'orderBy'] as const) {
-		it(`refuses cte ${option}`, () =>
-			exactError(
-				() =>
-					compile(
-						{
-							relation: 'posts',
-							[option]:
-								option === 'limit' ? 1 : [{ field: 'rank', direction: 'desc' }],
-						},
-						'cte',
-					),
-				`Invalid include: Include include[0](posts) ${option} is not supported by 'cte' strategy.`,
-			));
-		it(`refuses nested cte ${option}`, () =>
-			exactError(
-				() =>
-					compile(
-						{
-							relation: 'posts',
-							join: 'left',
-							include: [
-								{
-									relation: 'comments',
-									[option]:
-										option === 'limit'
-											? 1
-											: [{ field: 'id', direction: 'asc' }],
-								},
-							],
-						},
-						'cte',
-					),
-				`Invalid include: Include include[0].include[0](posts.comments) ${option} is not supported by 'cte' strategy.`,
-			));
-	}
+	it('refuses cte on an include that is not recursive (#1776)', () =>
+		exactError(
+			() => compile({ relation: 'posts', limit: 1 }, 'cte'),
+			"Invalid include: Include include[0](posts) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.",
+		));
 	it('refuses runtime expression order', () =>
 		exactError(
 			() =>
@@ -347,33 +316,16 @@ it('keeps empty projection hydration metadata empty', () => {
 	expect(result.hydrationPlan?.includePayloads?.[0]?.columns).toEqual([]);
 });
 
-for (const strategy of ['join', 'cte'] as const) {
-	for (const select of [
-		{ type: 'all' as const },
-		{ type: 'fields' as const, fields: ['id'] },
-		{ type: 'fields' as const, fields: ['*'] },
-	]) {
-		if (
-			strategy === 'join' &&
-			(select.type === 'all' || select.type === 'fields') &&
-			(select.type === 'all' || select.fields[0] !== '*')
-		)
-			continue;
-		it(`refuses ${strategy} select ${JSON.stringify(select)}`, () =>
-			exactError(
-				() =>
-					compile(
-						{
-							relation: 'posts',
-							...(strategy === 'join' && { join: 'left' }),
-							select,
-						},
-						strategy === 'cte' ? 'cte' : undefined,
-					),
-				`Invalid include: Include include[0](posts) select is not supported by '${strategy}' strategy.${strategy === 'join' ? ` Received select form: ${select.type}${select.type === 'fields' ? ` ${JSON.stringify(select.fields)}` : ''}.` : ''}`,
-			));
-	}
-}
+it('refuses join select ["*"]', () =>
+	exactError(
+		() =>
+			compile({
+				relation: 'posts',
+				join: 'left',
+				select: { type: 'fields', fields: ['*'] },
+			}),
+		'Invalid include: Include include[0](posts) select is not supported by \'join\' strategy. Received select form: fields ["*"].',
+	));
 it('refuses sparse order entries', () =>
 	exactError(
 		() => compile({ relation: 'posts', orderBy: new Array(1) }),
@@ -411,62 +363,18 @@ it('accepts builder join all as the whole related row', () => {
 	).toBe(compile({ relation: 'posts', join: 'left' }).sql);
 });
 
-for (const strategy of ['join', 'cte'] as const) {
-	if (strategy === 'join') {
-		it('accepts nested all join selection', () => {
-			const result = compile({
-				relation: 'posts',
-				join: 'left',
-				include: [
-					{ relation: 'comments', join: 'left', select: { type: 'all' } },
-				],
-			});
-			expect(
-				result.hydrationPlan?.includePayloads?.[0]?.children[0]?.columns.map(
-					(column) => column.publicKey,
-				),
-			).toEqual(['id', 'postId']);
-		});
-		continue;
-	}
-	it(`names nested all ${strategy} select`, () =>
-		exactError(
-			() =>
-				compile(
-					{
-						relation: 'posts',
-
-						include: [
-							{
-								relation: 'comments',
-
-								select: { type: 'all' },
-							},
-						],
-					},
-					'cte',
-				),
-			`Invalid include: Include include[0].include[0](posts.comments) select is not supported by '${strategy}' strategy.`,
-		));
-}
-
-it('names nested cte field selection', () =>
-	exactError(
-		() =>
-			compile(
-				{
-					relation: 'posts',
-					include: [
-						{
-							relation: 'comments',
-							select: { type: 'fields', fields: ['id'] },
-						},
-					],
-				},
-				'cte',
-			),
-		"Invalid include: Include include[0].include[0](posts.comments) select is not supported by 'cte' strategy.",
-	));
+it('accepts nested all join selection', () => {
+	const result = compile({
+		relation: 'posts',
+		join: 'left',
+		include: [{ relation: 'comments', join: 'left', select: { type: 'all' } }],
+	});
+	expect(
+		result.hydrationPlan?.includePayloads?.[0]?.children[0]?.columns.map(
+			(column) => column.publicKey,
+		),
+	).toEqual(['id', 'postId']);
+});
 
 it('preserves explicit join field projection', () => {
 	const result = compile({
@@ -517,7 +425,7 @@ for (const select of [
 	});
 }
 
-for (const strategy of ['json_agg', 'lateral', 'join', 'cte'] as const) {
+for (const strategy of ['json_agg', 'lateral', 'join'] as const) {
 	it(`planning refuses nested mixed wildcards for ${strategy}`, () => {
 		exactError(
 			() =>

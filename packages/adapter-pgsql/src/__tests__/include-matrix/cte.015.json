@@ -4,8 +4,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](children) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](children) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation."
     },
     "payloads": [],
     "rows": []
@@ -122,8 +122,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](children) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](children) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation."
     },
     "payloads": [],
     "rows": []
@@ -240,8 +240,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "Error",
-      "message": "Nested include at include[0](compositeChildren).include[0](compositeLeaves) has parent strategy cte and child strategy cte; mixed strategies and includes under cte are refused (oorabona/db-semantic-planner#894)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation."
     },
     "payloads": [],
     "rows": []
@@ -355,7 +355,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) select is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation."
     },
     "payloads": [],
     "rows": []
@@ -433,7 +433,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) limit is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation."
     },
     "payloads": [],
     "rows": []
@@ -634,8 +634,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](compositeChildren) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation."
     },
     "payloads": [],
     "rows": []
@@ -752,8 +752,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](compositeChildren) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation."
     },
     "payloads": [],
     "rows": []
@@ -870,8 +870,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](compositeChildren) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation."
     },
     "payloads": [],
     "rows": []

@@ -790,7 +790,7 @@ export function resolveReportIncludes(
 			const depth = intentParent.split('include[').length - 1;
 			const rootPath = intentPath.match(/^include\[\d+\]/)![0];
 			const aliasIndex = generatedAliases.get(rootPath) ?? 0;
-			if (strategy === 'lateral' || (strategy === 'cte' && !recursion))
+			if (strategy === 'lateral')
 				generatedAliases.set(rootPath, aliasIndex + 1);
 			// Include range aliases are derived from relation paths, not caller-authored AS names.
 			const targetRange =
@@ -803,7 +803,7 @@ export function resolveReportIncludes(
 							? depth === 0
 								? '__t__'
 								: `__t${depth}__`
-							: strategy === 'lateral' || strategy === 'cte'
+							: strategy === 'lateral'
 								? `${targetTable}_inner_${aliasIndex}`
 								: name,
 					strategy === 'join' ? 'query' : intentPath,
@@ -818,24 +818,17 @@ export function resolveReportIncludes(
 							'query',
 							'local',
 						)
-					: strategy === 'cte' && !recursion
-						? allocator.allocate(
-								targetTable,
-								`${name}_ref_${aliasIndex}`,
-								'query',
-								'local',
-							)
-						: targetRange);
-			// These two strategies read the declared table, while a target the
-			// scope classifies as local takes no filter: refuse the pair (#1196).
+					: targetRange);
+			// Lateral reads the declared table, while a target the scope
+			// classifies as local takes no filter: refuse the pair (#1196).
 			if (
 				!recursion &&
-				(strategy === 'cte' || strategy === 'lateral') &&
+				strategy === 'lateral' &&
 				targetRange.source === 'local' &&
 				getDefaultFilter(options.defaultFilters, targetTable)
 			)
 				throw new NotYetSupportedError(
-					'a default-filtered include of a CTE-shadowed target with the cte or lateral strategy',
+					'a default-filtered include of a CTE-shadowed target with the lateral strategy',
 					'include',
 					1196,
 				);
@@ -870,15 +863,6 @@ export function resolveReportIncludes(
 				hopRanges: [{ from: sourceRange, to: targetRange }],
 				targetRange,
 				outputRange,
-				...(strategy === 'cte' &&
-					!recursion && {
-						cteRange: allocator.allocate(
-							targetTable,
-							`${name}_cte`,
-							'query',
-							'local',
-						),
-					}),
 				relationType,
 				cardinality:
 					relationType === 'belongsTo' || relationType === 'hasOne'

@@ -252,7 +252,7 @@ Auto-resolution (planner, `planner.ts`):
 
 ```
 recursive → 'cte' (requires supportsRecursiveCTE; explicit join refused; default ignored)
-non-recursive → explicit include.join → relation hint → applicable default → shape selection
+non-recursive → explicit include.join → relation hint → applicable default → shape selection (a resolved 'cte' is refused)
 flat shape (determineFlatIncludeStrategy) → direct/nested per-parent limit ? 'lateral' : 'join'
 nested shape (selectNestedOutputStrategy) → supportsJsonAgg ? 'json_agg' : 'join'
 ```

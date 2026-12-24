@@ -812,27 +812,20 @@ describe('planner: determineJoinType — relation.joinDefault hint (L1392)', () 
 // generateIncludeReasoning: CTE selected by planner default
 // ============================================================================
 
-describe('planner: generateIncludeReasoning — cte default', () => {
-	it('produces CTE reasoning string for non-recursive cte include strategy', () => {
-		// defaultIncludeStrategy: 'cte' with a dialect that supports recursive CTE
-		// → determineIncludeStrategy resolves the default and validates its capability
-		// → isRecursiveInclude=false (non-self-referential relation)
-		// → generateIncludeReasoning records the resolved strategy and its authority
+describe('planner: cte default on an ordinary include', () => {
+	it('refuses cte for an include that is not recursive (#1776)', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'posts',
 			include: [{ relation: 'author' }],
 		};
-		const report = plan(intent, simpleSchema, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
-			defaultIncludeStrategy: 'cte',
-		});
-		const stratDecision = report.decisions.find(
-			(d) => d.type === 'include-strategy',
-		);
-		expect(stratDecision?.choice).toBe('cte');
-		expect(stratDecision?.reasoning).toBe(
-			'Relation posts.author (belongsTo, cardinality: one) - using cte selected by defaultIncludeStrategy',
+		expect(() =>
+			plan(intent, simpleSchema, {
+				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				defaultIncludeStrategy: 'cte',
+			}),
+		).toThrow(
+			"Invalid include: Include include[0](author) cannot use 'cte': only a recursive include reads its relation through a CTE. Use json_agg or lateral, or join for a to-one relation.",
 		);
 	});
 });

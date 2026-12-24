@@ -72,11 +72,6 @@ for (const strategy of ['json_agg', 'lateral'] as const)
 				orderBy: [{ field: 'id', direction: 'desc' }],
 			})
 			.withPlanOptions({ defaultIncludeStrategy: strategy });
-cases.cte = (o) =>
-	o
-		.select('posts')
-		.include('author')
-		.withPlanOptions({ defaultIncludeStrategy: 'cte' });
 cases.joinInclude = (o) =>
 	o.select('posts').include('author', { join: 'left', where: eq('name', 'x') });
 for (const [name, f] of Object.entries({ exists, notExists }))
@@ -184,25 +179,6 @@ describe('default filters on physical read scans', () => {
 		const view = build(orm.withoutDefaultFilters()).dump();
 		expect({ sql: view.sql, params: view.params }).toEqual({
 			sql: 'SELECT users.*, posts_lat_0.id AS "authored.id", posts_lat_0.title AS "authored.title", posts_lat_0."deletedAt" AS "authored.deletedAt", posts_lat_0."authorId" AS "authored.authorId", posts_lat_0.__dbsp_presence_authored AS __dbsp_presence_authored FROM users LEFT JOIN LATERAL (SELECT posts_inner_0.id, posts_inner_0.title, posts_inner_0."deletedAt", posts_inner_0."authorId", posts_inner_0.id AS __dbsp_presence_authored FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id ORDER BY posts_inner_0.id DESC LIMIT 2) AS posts_lat_0 ON true',
-			params: [],
-		});
-	});
-	it('filters the physical include CTE body', () => {
-		const build = cases['cte'];
-		if (!build) throw new Error('Missing query factory');
-		const filtered = build(orm).dump();
-		const unfiltered = build(orm).withoutDefaultFilters().dump();
-		expect({ sql: filtered.sql, params: filtered.params }).toEqual({
-			sql: 'WITH author_cte AS (SELECT users_inner_0.* FROM users AS users_inner_0 WHERE users_inner_0."deletedAt" IS NULL) SELECT posts.* FROM posts LEFT JOIN author_cte AS author_ref_0 ON posts."authorId" = author_ref_0.id WHERE posts."deletedAt" IS NULL',
-			params: [],
-		});
-		expect({ sql: unfiltered.sql, params: unfiltered.params }).toEqual({
-			sql: 'WITH author_cte AS (SELECT users_inner_0.* FROM users AS users_inner_0) SELECT posts.* FROM posts LEFT JOIN author_cte AS author_ref_0 ON posts."authorId" = author_ref_0.id',
-			params: [],
-		});
-		const view = build(orm.withoutDefaultFilters()).dump();
-		expect({ sql: view.sql, params: view.params }).toEqual({
-			sql: 'WITH author_cte AS (SELECT users_inner_0.* FROM users AS users_inner_0) SELECT posts.* FROM posts LEFT JOIN author_cte AS author_ref_0 ON posts."authorId" = author_ref_0.id',
 			params: [],
 		});
 	});
