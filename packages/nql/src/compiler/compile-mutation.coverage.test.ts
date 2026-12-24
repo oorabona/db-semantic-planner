@@ -728,6 +728,30 @@ describe('compile-mutation: RETURNING with alias', () => {
 		);
 	});
 
+	it('refuses a relation star in the select after a mutation (#1823)', () => {
+		const result = compile(
+			"insert into users set name = 'Alice' | select id, posts.*",
+			null,
+		);
+
+		expect(result.success).toBe(false);
+		expect(result.errors.map((e) => e.message)).toEqual([
+			"The select after a mutation can only return columns of the written table, not 'posts.*'.",
+		]);
+	});
+
+	it('names an unaliased expression after a mutation by its position (#1823)', () => {
+		const result = compile(
+			"update users set name = 'B' where id = 1 | select id, case when id = 1 then 'a' else 'b' end",
+			null,
+		);
+
+		expect(result.success).toBe(false);
+		expect(result.errors.map((e) => e.message)).toEqual([
+			"The select after a mutation can only return columns, and item 2 is an expression. Return the columns it reads and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select <expression>'.",
+		]);
+	});
+
 	it('rejects duplicate RETURNING output names', () => {
 		const result = compile(
 			"insert into users set name = 'Alice' | select id as x, name as x",

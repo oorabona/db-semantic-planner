@@ -214,6 +214,12 @@ export function compileMutationPipeline(
 	let returningItems: readonly ReturningColumnInfo[] | 'star' | undefined;
 	for (const clause of pipeline.clauses) {
 		if (clause.type === 'select') {
+			if (returningItems !== undefined) {
+				throw new NqlSemanticException(
+					NqlErrorCodes.SEM_INVALID_SYNTAX,
+					"A mutation can end with one select only. Bind the rows and read them instead: '| select <columns> | bind written', then 'written | select ...'.",
+				);
+			}
 			returningItems = extractReturningItems(clause, ctx);
 			returning =
 				returningItems === 'star'
@@ -506,7 +512,20 @@ function extractReturningItems(
 	const items: ReturningColumnInfo[] = [];
 	const outputs = new Set<string>();
 
+	if (clause.distinct) {
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			"The select after a mutation cannot be distinct: it returns every written row. Bind the rows and read them instead: '| select <columns> | bind written', then 'written | select distinct ...'.",
+		);
+	}
+
 	for (const item of clause.items) {
+		if (item.type === 'relationStar') {
+			throw new NqlSemanticException(
+				NqlErrorCodes.SEM_INVALID_SYNTAX,
+				`The select after a mutation can only return columns of the written table, not '${item.relation.join('.')}.*'.`,
+			);
+		}
 		if (item.type === 'star') {
 			if (clause.items.length > 1) {
 				throw new NqlSemanticException(
@@ -542,7 +561,20 @@ function extractReturningItems(
 					output,
 					aliased,
 				});
+				continue;
 			}
+			const named =
+				item.alias === undefined
+					? `item ${clause.items.indexOf(item) + 1}`
+					: `'${item.alias}'`;
+			const read =
+				item.alias === undefined
+					? '<expression>'
+					: `<expression> as ${item.alias}`;
+			throw new NqlSemanticException(
+				NqlErrorCodes.SEM_INVALID_SYNTAX,
+				`The select after a mutation can only return columns, and ${named} is an expression. Return the columns it reads and bind the rows, then compute it from the binding: '| select <columns> | bind written', then 'written | select ${read}'.`,
+			);
 		}
 	}
 

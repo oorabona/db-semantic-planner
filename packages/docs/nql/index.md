@@ -1665,6 +1665,20 @@ When NQL is used through the TypeScript `orm.nql` tag, final mutation statements
 | `.run()` | Executes the query or mutation and discards returned rows. Mutation hooks run. |
 | `.all()` | Executes the query or mutation. For mutations with `| select ...`, returned rows flow through `afterMutation` hooks; mutations without `RETURNING` return no rows from PostgreSQL. |
 
+The `| select` that ends a mutation returns columns of the written rows, renamed with `as` if needed. An expression there, `distinct`, a relation's `.*` or a second `select` is refused before the write is sent. To compute something from the written rows, bind them and read the binding:
+
+```typescript
+const renamed = orm.nql<unknown>`
+  update users set name = ${'Bob'} where email = ${'bob@example.com'} | select id, name | bind renamed_user
+  renamed_user | select id, upper(name) as shout
+`.dump();
+
+if (renamed.sequence?.length !== 2 || renamed.sequence[0]?.bindName !== 'renamed_user') {
+  throw new Error('expected the update, then a read of its rows');
+}
+console.log(renamed.sql);
+```
+
 Use `.dump()` when you want SQL and parameters without touching the database:
 
 ```typescript
