@@ -146,6 +146,7 @@ export type {
 	DbCasing,
 	Dump,
 	ExecutingAdapter,
+	ExplainReadOptions,
 	IntrospectingAdapter,
 	RawSqlAdapter,
 	StreamingAdapter,

@@ -13,7 +13,7 @@
  * authors must treat the context, intent and statement as read-only.
  */
 
-import type { CompiledQuery } from '../adapter.js';
+import type { CompiledQuery, ExplainRead } from '../adapter.js';
 import type {
 	CteQueryIntent,
 	QueryIntent,
@@ -45,6 +45,8 @@ export type PreparedRead<TRow> = {
 	 * the statement compiles.
 	 */
 	readonly intent: QueryIntent;
+	readonly compiled: CompiledQuery;
+	/** The submitted SQL, which can differ from the compiled one. */
 	readonly sql: string;
 	readonly parameters: readonly unknown[];
 	readonly execute: () => Promise<TRow[]>;
@@ -91,6 +93,11 @@ export type ReadWithHooksOptions<TRow> = {
 	readonly startTime?: number;
 	/** Plan and compile the read from the intent the hooks returned. */
 	readonly prepare: (intent: QueryIntent) => PreparedRead<TRow>;
+	/**
+	 * Return the plan of the prepared read instead of executing it. There are
+	 * no rows, so no hydration, observer or afterQuery hook runs.
+	 */
+	readonly explain?: ExplainRead | undefined;
 };
 
 export async function runReadWithHooks<R, TRow = unknown>(
@@ -181,6 +188,7 @@ export async function runReadWithHooks<R, TRow = unknown>(
 		intent = prepared.intent;
 
 		phase = 'execute';
+		if (options.explain) return (await options.explain(prepared.compiled)) as R;
 		const rows = await prepared.execute();
 		const result = prepared.result ? prepared.result(rows) : rows;
 
@@ -277,6 +285,8 @@ export function runStatementRead<TRow>(options: {
 	readonly schemaName: string | undefined;
 	readonly compile: () => CompiledQuery<TRow>;
 	readonly execute: (compiled: CompiledQuery<TRow>) => Promise<TRow[]>;
+	/** Return the plan instead of the rows. */
+	readonly explain?: ExplainRead | undefined;
 	readonly finish?: (
 		rows: TRow[],
 		compiled: CompiledQuery<TRow>,
@@ -286,6 +296,7 @@ export function runStatementRead<TRow>(options: {
 	const store = hooks?.hookStore;
 	if (store === undefined || !hasHooks(store)) {
 		const compiled = options.compile();
+		if (options.explain) return options.explain(compiled) as Promise<TRow[]>;
 		const result = options.execute(compiled);
 		if (finish === undefined) return result;
 		return result.then(async (rows) => {
@@ -304,10 +315,12 @@ export function runStatementRead<TRow>(options: {
 			inTransaction: hooks?.inTransaction,
 			onHookError: hooks?.onHookError,
 			onObserverError: hooks?.onObserverError,
+			explain: options.explain,
 			prepare: () => {
 				const compiled = options.compile();
 				return {
 					intent: rawIntent,
+					compiled,
 					sql: compiled.sql,
 					parameters: compiled.parameters,
 					execute: () => options.execute(compiled),
