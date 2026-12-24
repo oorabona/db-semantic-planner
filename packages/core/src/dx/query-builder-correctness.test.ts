@@ -3,7 +3,11 @@
  * Covers FIND-016 through FIND-020.
  */
 
-import type { CompiledQuery, PinnedConnectionOptions } from '@dbsp/types';
+import type {
+	CompiledQuery,
+	PinnedConnectionOptions,
+	QueryIntent,
+} from '@dbsp/types';
 import {
 	enableCursorReads,
 	recordCursorCells,
@@ -558,6 +562,40 @@ describe('FIND-019: cursorPaginate buildCursor with field-based orderBy', () => 
 		const orm = createOrm({ adapter, schema: simpleSchema });
 		const error = await orm
 			.select('users')
+			.cursorPaginate({ limit: 5 })
+			.catch((e) => e);
+		expect(error).toBeInstanceOf(InvalidOperationError);
+		expect(error.message).toBe(
+			'Invalid cursorPaginate: Cursor pagination requires an orderBy clause on a row query',
+		);
+		expect(adapter.compile).not.toHaveBeenCalled();
+	});
+	it('uses the orderBy that a beforeQuery hook adds', async () => {
+		const adapter = createCursorAdapter([{ id: 1 }, { id: 2 }]);
+		const hooks = createHookManager().beforeQuery((ctx) => ({
+			...ctx,
+			intent: {
+				...ctx.intent,
+				orderBy: [{ field: 'id', direction: 'asc' }],
+			} as QueryIntent,
+		}));
+		const page = await createOrm({ adapter, schema: simpleSchema, hooks })
+			.select('users')
+			.cursorPaginate({ limit: 1 });
+		expect(page.data).toEqual([{ id: 1 }]);
+		expect(page.nextCursor).toBe(
+			Buffer.from('{"id":1}', 'utf-8').toString('base64'),
+		);
+	});
+	it('refuses a page whose orderBy a beforeQuery hook removes', async () => {
+		const adapter = createCursorAdapter([]);
+		const hooks = createHookManager().beforeQuery((ctx) => {
+			const { orderBy: _, ...intent } = ctx.intent as QueryIntent;
+			return { ...ctx, intent };
+		});
+		const error = await createOrm({ adapter, schema: simpleSchema, hooks })
+			.select('users')
+			.orderBy('id')
 			.cursorPaginate({ limit: 5 })
 			.catch((e) => e);
 		expect(error).toBeInstanceOf(InvalidOperationError);

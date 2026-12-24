@@ -320,7 +320,10 @@ describe('cursorPaginate — error paths', () => {
 		const badCursor = Buffer.from('not json at all').toString('base64');
 		await expect(
 			orm.select('users').orderBy('id').cursorPaginate({ cursor: badCursor }),
-		).rejects.toThrow(/Invalid cursor format/);
+		).rejects.toMatchObject({
+			name: 'InvalidOperationError',
+			message: expect.stringContaining('Invalid cursor format'),
+		});
 	});
 
 	it.each([
@@ -358,7 +361,12 @@ describe('cursorPaginate — error paths', () => {
 			const orm = createOrm({ adapter, schema: testSchema });
 			await expect(
 				orm.select('users').orderBy('id').cursorPaginate({ cursor }),
-			).rejects.toThrow(`Invalid cursorPaginate: Invalid cursor: ${reason}`);
+			).rejects.toMatchObject({
+				name: 'InvalidOperationError',
+				message: expect.stringContaining(
+					`Invalid cursorPaginate: Invalid cursor: ${reason}`,
+				),
+			});
 			expect(adapter.execute).not.toHaveBeenCalled();
 		},
 	);

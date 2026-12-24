@@ -1025,8 +1025,8 @@ export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	 * @param options - Cursor pagination options (cursor, limit, direction)
 	 * @returns Promise resolving to cursor-paginated result
 	 * @throws {ExecutionError} If db is not configured
-	 * @throws {InvalidOperationError} If the query has no orderBy clause once the
-	 *   hooks ran, or if the adapter does not declare that it returns the database
+	 * @throws {InvalidOperationError} If the query has no orderBy clause after its
+	 *   beforeQuery hooks, or if the adapter does not declare that it returns the database
 	 *   values that order the page
 	 *
 	 * @example
