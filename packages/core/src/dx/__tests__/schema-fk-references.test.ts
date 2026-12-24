@@ -970,6 +970,37 @@ describe('getReferencedColumnType chain resolution (R5-1, R6-5)', () => {
 		expect(fkCol?.type).toBe('string');
 	});
 
+	it('takes the type of a non-key id column when references is absent (#1743)', () => {
+		const db = schema({
+			departments: {
+				departmentKey: { type: 'uuid', primaryKey: true },
+				id: { type: 'integer', unique: true },
+			},
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				departmentId: ref('departments'),
+			},
+		});
+		expect(db.model.getTable('employees')?.columns).toEqual([
+			{ name: 'id', type: 'integer', nullable: false },
+			{ name: 'departmentId', type: 'integer', nullable: false },
+		]);
+	});
+
+	it('follows a chain of shared primary keys declared with ref() (#1530)', () => {
+		const db = schema({
+			parent: { id: { type: 'integer', primaryKey: true } },
+			middle: { id: ref('parent', { isPrimaryKey: true }) },
+			leaf: { id: ref('middle', { isPrimaryKey: true }) },
+		});
+		expect(
+			['middle', 'leaf'].map((name) => db.model.getTable(name)?.columns),
+		).toEqual([
+			[{ name: 'id', type: 'integer', nullable: false }],
+			[{ name: 'id', type: 'integer', nullable: false }],
+		]);
+	});
+
 	it('R6-5b: visited-Set cycle guard prevents infinite recursion on circular ref chains', () => {
 		// Construct a schema where two tables point to each other via non-PK ref()
 		// columns with explicit references clauses, forming a cycle in the

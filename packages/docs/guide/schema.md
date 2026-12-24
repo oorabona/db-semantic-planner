@@ -287,6 +287,8 @@ parentId: ref('categories', {
 }),
 ```
 
+The column takes the type of the column it references: `id`, or the one that `references` names, whichever column is the primary key. When that column is itself a `ref()`, dbsp follows it to the end. Set `type` to choose another type.
+
 A foreign key to a boolean, date, time or JSON column is read with the type of that column, unless its own options set `type` or `js`. To write one that references a JSON column, pass the JSON text, for example `JSON.stringify(value)`. Here `shifts.day` is a `Date` and `shifts.endsAt` a `string`:
 
 ```typescript
@@ -395,8 +397,6 @@ column outside the key or comes without `'SET NULL'` or `'SET DEFAULT'`; `deferr
 again when dbsp can recreate the columns they reference with their primary key or `UNIQUE` constraint. Known limits:
 
 - a temporal foreign key (`PERIOD`) cannot be declared: the export leaves it out and warns;
-- a column with a foreign key to a column `id` that is not the primary key takes the type of the primary key
-  ([#1743](https://github.com/oorabona/db-semantic-planner/issues/1743));
 - a foreign key whose referenced columns are unique only through a separate unique index fails in an empty database,
   because `generateDDL` creates the index after the foreign key
   ([#1761](https://github.com/oorabona/db-semantic-planner/issues/1761)).

@@ -160,13 +160,14 @@ function conditionalSchema() {
 			byTarget: ref(eitherTarget),
 			byType: ref('users', bigintOrDecimal),
 		},
+		// A ref without `references` reads `id`, whichever column is the key (#1743).
 		keyed: {
 			id: { type: 'decimal', unique: true },
 			number: { type: 'bigint', primaryKey: flag },
 		},
 		shaped: flag
-			? { id: 'integer', big: { type: 'bigint', primaryKey: true } }
-			: { id: 'integer', exact: { type: 'decimal', primaryKey: true } },
+			? { id: { type: 'bigint', unique: true }, name: 'text' }
+			: { id: { type: 'decimal', unique: true }, amount: 'integer' },
 		posts: {
 			id: 'integer',
 			maybeNullable: ref('users', maybeNullable),
@@ -234,7 +235,7 @@ type ConditionalReads = {
 	refThroughColumn: bigint | string;
 	refThroughTarget: bigint | string;
 	refThroughType: bigint | string;
-	refMaybeKey: bigint | string;
+	refMaybeKey: string;
 	refShaped: bigint | string;
 	reviewerId: number | string;
 	columnEitherNullable: number | null;
@@ -286,7 +287,7 @@ type _ConditionalSql = Expect<
 			refThroughColumn: bigint | number;
 			refThroughTarget: bigint | number;
 			refThroughType: bigint | number;
-			refMaybeKey: bigint | number;
+			refMaybeKey: number;
 			refShaped: bigint | number;
 			columnUnionType: number;
 			columnNullableOrText: number | string | null;
