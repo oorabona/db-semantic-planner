@@ -35,6 +35,7 @@ the published release returns for the same code.
 | reads `pagination.total` of a `paginate()` on a distinct, grouped, joined or inner-include read, or under a `beforeQuery` hook | `paginate(` | [paginate totals](#a-paginate-total-counts-the-rows-the-read-returns) |
 | reads its schema from the database, and a foreign key references a unique `id` column that is not the primary key | `getSchemaFromDb(`, `introspect(` | [introspected foreign keys](#an-introspected-foreign-key-joins-the-column-it-references) |
 | declares a foreign key to another schema with `ref()` under `dbCasing: 'snake_case'` | `ref(` with `schema:` | [foreign keys to another schema](#a-foreign-key-to-another-schema-names-its-target-as-written) |
+| migrates a table with a primary key that the schema does not declare, or copies a schema read from the database | tables without `primaryKey`, `ON CONFLICT ON CONSTRAINT` | [undeclared primary keys](#a-primary-key-that-the-schema-does-not-declare-is-removed) |
 
 <!-- One row per change below, in the same order: the most common uses first, then the writes that reach other rows. -->
 
@@ -842,6 +843,67 @@ expect(referencesOf('user_accounts', 'account_id')).toEqual([
 
 **Find it:** `ref(` with a `schema:` option in a schema used with `dbCasing: 'snake_case'`. Write the database names,
 or export the schema again: `dbsp introspect` writes them.
+
+### A primary key that the schema does not declare is removed
+
+A primary key that PostgreSQL named, such as `employees_pkey`, was removed under the name dbsp gives a key,
+`pk_employees`, with `IF EXISTS`: the statement did nothing, and the next comparison planned it again
+([#1967](https://github.com/oorabona/db-semantic-planner/pull/1967)). The migration now removes the key under its name
+in the database. A table created with `generateDDL()` from an introspected schema also keeps that name.
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+generateMigrationSQL(await comparePgDatabaseSchema(adapter, physical));
+// before: ALTER TABLE "upgrade_pk"."employees" DROP CONSTRAINT IF EXISTS "pk_employees" CASCADE;  (the key stays)
+// now:    ALTER TABLE "upgrade_pk"."employees" DROP CONSTRAINT IF EXISTS "employees_pkey";        (the key is removed)
+```
+
+::: details Complete example, run against PostgreSQL
+
+```typescript
+// doctest: real-db-only — reads the catalogue
+import { schema } from '@dbsp/core';
+import {
+  comparePgDatabaseSchema,
+  createPgAdapter,
+  createPgPhysicalModel,
+  generateMigrationSQL,
+} from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query('CREATE SCHEMA upgrade_pk; CREATE TABLE upgrade_pk.employees (code integer PRIMARY KEY, name text)');
+try {
+  const adapter = createPgAdapter(pool);
+  const db = schema({
+    employees: { code: { type: 'integer', nullable: false }, name: { type: 'text', nullable: true } },
+  });
+  const physical = createPgPhysicalModel({ mode: 'logical', model: db.model, schema: 'upgrade_pk' });
+  const statements = generateMigrationSQL(await comparePgDatabaseSchema(adapter, physical));
+  expect(statements).toEqual([
+    'ALTER TABLE "upgrade_pk"."employees" DROP CONSTRAINT IF EXISTS "employees_pkey";',
+  ]);
+  for (const statement of statements) await pool.query(statement);
+  const { rows } = await pool.query(
+    "SELECT conname FROM pg_constraint WHERE conrelid = 'upgrade_pk.employees'::regclass AND contype = 'p'",
+  );
+  expect(rows).toEqual([]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_pk CASCADE');
+  await pool.end();
+}
+```
+
+:::
+
+| | Before | Now |
+|---|---|---|
+| Migration of a table whose key the schema does not declare | `DROP CONSTRAINT IF EXISTS "pk_employees" CASCADE`; the key stays | `DROP CONSTRAINT IF EXISTS "employees_pkey"`; the key is removed |
+| `generateDDL()` of a schema read from the database | `CONSTRAINT "pk_employees" PRIMARY KEY` | `CONSTRAINT "employees_pkey" PRIMARY KEY`, the name in the source |
+
+**Find it:** in the database, a table with a primary key that the schema does not declare: declare the key if it
+must stay. A partition whose parent declares the key needs nothing. In your SQL, `ON CONFLICT ON CONSTRAINT "pk_…"` or
+`DROP CONSTRAINT "pk_…"` run against a copy made from an introspected schema: the copy now has the source's name.
 
 <!-- Add a change of this kind as a level-3 heading here, and its row in the table at the top of this part: what changes, a short excerpt, the complete example in a details block, before and after, "Find it". -->
 
