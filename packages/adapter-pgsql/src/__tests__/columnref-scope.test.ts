@@ -3281,7 +3281,6 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 		return createOrm({
 			schema: db,
 			adapter: createPgCompileOnlyAdapter({ model: db.model }),
-			suppressDxWarnings: true,
 		});
 	};
 	const o = make(staffTables);

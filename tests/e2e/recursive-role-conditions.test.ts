@@ -138,7 +138,6 @@ async function makeOrm(from: typeof db = db) {
 	return createOrm({
 		schema: from,
 		adapter: await getTestAdapter(),
-		suppressDxWarnings: true,
 	}).withSchema(SCHEMA);
 }
 let orm: Orm;
@@ -813,7 +812,6 @@ describe('A19: named graphs, both forms, both directions', () => {
 		createOrm({
 			model: units(),
 			adapter: createPgAdapter(await getTestPool()),
-			suppressDxWarnings: true,
 		} as Any).withSchema(SCHEMA) as Any;
 	it.each(FORMS)('two-column key, also partly NULL (%s)', async (form, as) => {
 		// The same ids in two groups; the last row of each has a NULL component.
