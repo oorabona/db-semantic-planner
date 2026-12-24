@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { ColumnDef, InferColumn, InferDB } from './schema.js';
+import type {
+	ColumnDef,
+	InferColumn,
+	InferDB,
+	InferDBInput,
+} from './schema.js';
 import { ref, schema } from './schema.js';
 
 type Equal<A, B> =
@@ -109,6 +114,109 @@ type _TableRefString = Expect<Equal<SampleTable['refString']['_type'], string>>;
 type _TableRefNullable = Expect<
 	Equal<SampleTable['refNullable']['_type'], bigint | null>
 >;
+
+// Options chosen at run time: the read type covers every branch.
+declare const maybeNullable: { nullable: true } | undefined;
+declare const eitherNullable: { nullable: boolean };
+declare const optionalNullable: { nullable?: boolean };
+declare const eitherJs:
+	| { type: 'bigint'; js: 'string' }
+	| { type: 'bigint'; js: 'number' };
+declare const unionJs: { type: 'bigint'; js: 'string' | 'number' };
+declare const optionalJs: { type: 'bigint'; js?: 'number' };
+declare const maybeJs: { js: 'number' } | undefined;
+declare const maybeType: { type: 'text' } | undefined;
+declare const maybeRelationNames:
+	| { as: 'editor'; inverse: { name: 'articles'; many: true } }
+	| undefined;
+declare const nullableOrText: { type: 'integer'; nullable: true } | 'text';
+
+function conditionalSchema() {
+	return schema({
+		users: { id: 'integer', name: 'text' },
+		accounts: { id: 'bigint' },
+		posts: {
+			id: 'integer',
+			maybeNullable: ref('users', maybeNullable),
+			eitherNullable: ref('users', eitherNullable),
+			optionalNullable: ref('users', optionalNullable),
+			refEitherJs: ref('users', eitherJs),
+			refUnionJs: ref('users', unionJs),
+			refOptionalJs: ref('users', optionalJs),
+			refMaybeJs: ref('accounts', maybeJs),
+			refMaybeType: ref('accounts', maybeType),
+			editorId: ref('users', maybeRelationNames),
+			columnEitherNullable: { type: 'integer', ...eitherNullable },
+			columnEitherJs: eitherJs,
+			columnUnionJs: unionJs,
+			columnOptionalJs: optionalJs,
+			columnNullableOrText: nullableOrText,
+		},
+	});
+}
+
+type ConditionalSchema = ReturnType<typeof conditionalSchema>;
+type ConditionalRow = InferDB<ConditionalSchema['definition']>['posts'];
+type ConditionalInput = InferDBInput<ConditionalSchema['definition']>['posts'];
+type ConditionalTable = ConditionalSchema['tables']['posts'];
+type ConditionalReads = {
+	id: number;
+	maybeNullable: number | string | null;
+	eitherNullable: number | string | null;
+	optionalNullable: number | string | null;
+	refEitherJs: string | number;
+	refUnionJs: string | number;
+	refOptionalJs: bigint | number;
+	refMaybeJs: bigint | number;
+	refMaybeType: bigint | string;
+	editorId: number | string;
+	columnEitherNullable: number | null;
+	columnEitherJs: string | number;
+	columnUnionJs: string | number;
+	columnOptionalJs: bigint | number;
+	columnNullableOrText: number | string | null;
+};
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
+type _ConditionalRow = Expect<Equal<Mutable<ConditionalRow>, ConditionalReads>>;
+type _ConditionalTable = Expect<
+	Equal<
+		{
+			[K in keyof ConditionalReads]: ConditionalTable[K]['_type'];
+		},
+		ConditionalReads
+	>
+>;
+type _ConditionalNullInput = Expect<
+	Equal<
+		{
+			[K in keyof ConditionalReads]: null extends ConditionalInput[K]
+				? true
+				: false;
+		},
+		{
+			[K in keyof ConditionalReads]: null extends ConditionalReads[K]
+				? true
+				: false;
+		}
+	>
+>;
+
+/** Compile-only: reads that one branch of the options makes wrong. */
+export function conditionalMisuse(
+	row: ConditionalRow,
+	tables: ConditionalSchema['tables'],
+) {
+	// @ts-expect-error the column is null when the nullable branch applies
+	const id: string | number = row.maybeNullable;
+	// @ts-expect-error no branch reads a bigint
+	const big: bigint = row.refEitherJs;
+	// @ts-expect-error the relation is named 'editor' only when the options are given
+	tables.posts.editor;
+	// @ts-expect-error the inverse is named 'articles' only when the options are given
+	tables.users.articles;
+	return [id, big];
+}
 
 describe('bigint js read type inference', () => {
 	it('keeps exact compile-time inference assertions live', () => {

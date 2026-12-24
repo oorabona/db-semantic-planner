@@ -136,6 +136,20 @@ parentId: ref('categories', {
 | `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
 | `roles` | Required for self-referential tables: `{ parent, children }` |
 
+Options may be chosen at run time. The row type then covers every branch, and `orm.tables` lists no relation whose name depends on the branch:
+
+```typescript
+import { ref, schema } from '@dbsp/core';
+
+function buildSchema(options?: { nullable: true; as: 'editor' }) {
+  return schema({
+    users: { id: 'integer', name: 'text' },
+    posts: { id: 'integer', editorId: ref('users', options) },
+  });
+}
+// The row type of posts.editorId includes null, whether options are given or not.
+```
+
 The planner uses these relations to auto-resolve `.include()` calls and choose optimal join strategies.
 
 ---

@@ -118,10 +118,30 @@ type ExtractColumnType<C> = C extends SchemaColumnType
 		? T
 		: never;
 
-/**
- * Check if a column is nullable.
- */
-type IsNullable<C> = C extends { readonly nullable: true } ? true : false;
+/** `null` when a branch of the options can make the column nullable. */
+export type NullOf<Options> = Options extends unknown
+	? 'nullable' extends keyof Options
+		? true extends Options['nullable']
+			? null
+			: never
+		: never
+	: never;
+
+/** The read type of each `js` a branch can hold; `Default` without one. */
+type JsReadType<Js, Default> = Js extends 'number'
+	? number
+	: Js extends 'bigint'
+		? bigint
+		: Js extends 'string'
+			? string
+			: Default;
+
+/** Apply a possibly absent, possibly conditional `js` option to one branch. */
+export type JsReadOr<Options, Default> = 'js' extends keyof Options
+	? [Options['js']] extends [never]
+		? Default
+		: JsReadType<Options['js'], Default>
+	: Default;
 
 type TrimDbType<S extends string> = S extends ` ${infer Rest}`
 	? TrimDbType<Rest>
@@ -223,51 +243,35 @@ type MapColumnTypeToTS<T extends SchemaColumnType> =
 /**
  * Infer the non-null TypeScript type for a column definition.
  */
-type InferColumnNonNullTSType<C extends ColumnDef> =
-	ExtractColumnType<C> extends 'bigint'
-		? C extends { readonly js: 'number' }
-			? number
-			: C extends { readonly js: 'bigint' }
-				? bigint
-				: C extends { readonly js: 'string' }
-					? string
-					: MapColumnTypeToTS<ExtractColumnType<C>>
+type InferColumnNonNullTSType<C extends ColumnDef> = C extends unknown
+	? ExtractColumnType<C> extends 'bigint'
+		? JsReadOr<C, bigint>
 		: ExtractColumnType<C> extends 'decimal'
 			? DecimalColumnReadType<C>
-			: MapColumnTypeToTS<ExtractColumnType<C>>;
+			: MapColumnTypeToTS<ExtractColumnType<C>>
+	: never;
 
 /**
  * Infer the non-null TypeScript type for a ref-backed FK column.
  */
-type InferRefColumnNonNullTSType<R extends RefDefinition> = R extends {
-	readonly options: { readonly js: 'number' };
-}
-	? number
-	: R extends { readonly options: { readonly js: 'bigint' } }
-		? bigint
-		: R extends { readonly options: { readonly js: 'string' } }
-			? string
-			: R extends {
-						readonly options: {
-							readonly type: infer T extends SchemaColumnType;
-						};
-					}
+type InferRefColumnNonNullTSType<Options> = Options extends unknown
+	? JsReadOr<
+			Options,
+			Options extends { readonly type: infer T extends SchemaColumnType }
 				? T extends 'decimal'
 					? string
 					: MapColumnTypeToTS<T>
-				: number | string;
+				: number | string
+		>
+	: never;
 
 /**
  * Infer the TypeScript type for a column or ref-backed FK definition.
  */
 type InferColumnTSType<C> = C extends RefDefinition
-	? C extends { readonly options: { readonly nullable: true } }
-		? InferRefColumnNonNullTSType<C> | null
-		: InferRefColumnNonNullTSType<C>
+	? InferRefColumnNonNullTSType<C['options']> | NullOf<C['options']>
 	: C extends ColumnDef
-		? IsNullable<C> extends true
-			? InferColumnNonNullTSType<C> | null
-			: InferColumnNonNullTSType<C>
+		? InferColumnNonNullTSType<C> | NullOf<C>
 		: never;
 
 type UnknownNumericRead = unknown;
@@ -346,13 +350,20 @@ type KnownRefTargetRead<
 export type InferRefReadTypeFromSchema<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
-> = R['options'] extends
-	| { readonly js: ColumnJsReadType }
-	| { readonly type: SchemaColumnType }
-	? InferColumnTSType<R>
-	: R['options'] extends { readonly nullable: true }
-		? KnownRefTargetRead<S, R> | null
-		: KnownRefTargetRead<S, R>;
+> = ReadOfRefOptions<S, R['target'], R['options']>;
+
+type ReadOfRefOptions<
+	S extends SchemaDefinition,
+	Target extends string,
+	Options extends RefOptionsShape,
+> =
+	| (Options extends { readonly type: SchemaColumnType }
+			? InferRefColumnNonNullTSType<Options>
+			: JsReadOr<
+					Options,
+					KnownRefTargetRead<S, RefDefinition<Target, Options>>
+				>)
+	| NullOf<Options>;
 
 type InferColumnSqlType<C> = C extends RefDefinition
 	? C['options'] extends { readonly type: 'decimal' }

@@ -52,6 +52,8 @@ import type {
 	InferRefReadTypeFromSchema,
 	InferRefSqlTypeFromSchema,
 	InferTables,
+	JsReadOr,
+	NullOf,
 } from './schema-tables-types.js';
 import { createTablesProxy } from './table-ref-factory.js';
 
@@ -518,38 +520,26 @@ type ExtractColumnType<C extends ColumnDef> = C extends SchemaColumnType
 		: never;
 
 /**
- * Checks if a ColumnDef is nullable.
- */
-type IsNullable<C extends ColumnDef> = C extends { readonly nullable: true }
-	? true
-	: false;
-
-/**
  * Infers the non-null TypeScript type for a single column definition.
  * Exact decimal columns read as text by default; bigint columns read as bigint.
  * Floating storage reads as number.
  */
-export type InferColumnNonNull<C extends ColumnDef> =
-	ExtractColumnType<C> extends 'bigint'
-		? C extends { readonly js: 'number' }
-			? number
-			: C extends { readonly js: 'bigint' }
-				? bigint
-				: C extends { readonly js: 'string' }
-					? string
-					: InferColumnType<ExtractColumnType<C>>
+export type InferColumnNonNull<C extends ColumnDef> = C extends unknown
+	? ExtractColumnType<C> extends 'bigint'
+		? JsReadOr<C, bigint>
 		: ExtractColumnType<C> extends 'decimal'
 			? DecimalColumnReadType<C>
-			: InferColumnType<ExtractColumnType<C>>;
+			: InferColumnType<ExtractColumnType<C>>
+	: never;
 
 /**
  * Infers the TypeScript type for a single column definition.
  * Handles both short form ('string') and long form ({ type: 'string', nullable: true }).
+ * An option chosen at run time contributes the type of each of its branches.
  */
 export type InferColumn<C extends ColumnDef> =
-	IsNullable<C> extends true
-		? InferColumnNonNull<C> | null
-		: InferColumnNonNull<C>;
+	| InferColumnNonNull<C>
+	| NullOf<C>;
 
 /**
  * Infers the FK column type from a RefDefinition.
@@ -572,29 +562,20 @@ export type InferColumn<C extends ColumnDef> =
  * authorId: ref('users')                        // Type: number | string
  * editorId: ref('users', { nullable: true })    // Type: number | string | null
  */
-type InferRefColumnNonNull<R extends RefDefinition> = R extends {
-	readonly options: { readonly js: 'number' };
-}
-	? number
-	: R extends { readonly options: { readonly js: 'bigint' } }
-		? bigint
-		: R extends { readonly options: { readonly js: 'string' } }
-			? string
-			: R extends {
-						readonly options: {
-							readonly type: infer T extends SchemaColumnType;
-						};
-					}
+type InferRefColumnNonNull<Options> = Options extends unknown
+	? JsReadOr<
+			Options,
+			Options extends { readonly type: infer T extends SchemaColumnType }
 				? T extends 'decimal'
 					? string
 					: InferColumnType<T>
-				: number | string;
+				: number | string
+		>
+	: never;
 
-export type InferRefColumn<R extends RefDefinition> = R extends {
-	readonly options: { readonly nullable: true };
-}
-	? InferRefColumnNonNull<R> | null
-	: InferRefColumnNonNull<R>;
+export type InferRefColumn<R extends RefDefinition> =
+	| InferRefColumnNonNull<R['options']>
+	| NullOf<R['options']>;
 
 /**
  * Infers the row type for a single table definition.
@@ -649,7 +630,7 @@ type InferColumnInput<C extends ColumnDef> =
 				  }
 						? number
 						: number | string)
-				| (IsNullable<C> extends true ? null : never)
+				| NullOf<C>
 		: InferColumn<C>;
 
 type InferRefColumnInput<S extends SchemaDefinition, R extends RefDefinition> =
