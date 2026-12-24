@@ -294,7 +294,7 @@ try {
         .into(tx.tables.users)
         .values({ id: crypto.randomUUID(), name: 'Ada', email: 'ada@example.com', createdAt: new Date(), active: true })
         .execute();
-      await tx.sql('SELECT pg_sleep(5)').all(); // stands for slow work
+      await tx.sql('SELECT pg_sleep(2)').all(); // stands for slow work
     },
     { signal: AbortSignal.timeout(500) },
   );

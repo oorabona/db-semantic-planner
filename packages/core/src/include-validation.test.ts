@@ -67,7 +67,7 @@ describe('include validation regressions', () => {
 					collisionModel,
 					{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
 				),
-			"include('posts.comments.fooBAr'): 'fooBAr' is not a relation of table 'comments'. Did you mean 'foo_b_ar' or 'foo_bAr'?",
+			"include('posts.comments.fooBAr'): 'fooBAr' is not a relation of table 'comments'. One of its relations may be meant: 'foo_b_ar' (authorId -> profiles), 'foo_bAr' (editorId -> profiles).",
 		);
 	});
 
@@ -78,7 +78,7 @@ describe('include validation regressions', () => {
 					{ type: 'select', from: 'users', include: [{ relation: 'fooBAr' }] },
 					model,
 				),
-			"include('fooBAr'): 'fooBAr' is not a relation of table 'users'. Did you mean 'foo_b_ar' or 'foo_bAr'?",
+			"include('fooBAr'): 'fooBAr' is not a relation of table 'users'. One of its relations may be meant: 'foo_b_ar' (secrets.userId), 'foo_bAr' (publics.userId), 'posts' (posts.userId).",
 		);
 	});
 	it('refuses unknown nested order fields before checking total order', () => {
@@ -129,7 +129,7 @@ describe('include validation regressions', () => {
 					model,
 					{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
 				),
-			"include('posts.comments.profiles'): 'profiles' is not a relation of table 'comments'. Relations to 'profiles': 'author', 'editor'.",
+			"include('posts.comments.profiles'): 'profiles' is not a relation of table 'comments'. One of its relations may be meant: 'author' (authorId -> profiles), 'editor' (editorId -> profiles), 'post' (postId -> posts).",
 		);
 		expect(error).toMatchObject({
 			table: 'comments',

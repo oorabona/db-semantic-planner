@@ -191,6 +191,7 @@ interface RawForeignKey {
 	match_full: boolean;
 	/** The columns the delete action is limited to, in catalogue order; null when it changes them all. */
 	delete_columns: readonly (string | null)[] | null;
+	inherited?: boolean;
 }
 
 /** Catalogue facts of a live foreign key, kept off the IR (`notEnforced` is read where the server has `conenforced`). */
@@ -335,6 +336,7 @@ type RawIndexOccupant = {
 	tablespace: string;
 	automatic: boolean;
 	standalone: boolean;
+	attached: boolean;
 	restorable: boolean;
 	dependency_columns: string[];
 	partition_lookup_columns: string[];
@@ -404,7 +406,7 @@ const indexInventoryQuery = (oneIndex = false) => `
 		SELECT name, oid, table_name, table_oid, definition, predicate, indpred::text AS predicate_tree, key_column, tablespace,
 		       COALESCE(simple AND NOT indisunique AND indpred IS NULL
 		           AND reloptions IS NULL, false) AS automatic,
-		       ordinary_table AND NOT attached AND NOT constrained AS standalone,
+		       ordinary_table AND NOT attached AND NOT constrained AS standalone, attached,
 		       COALESCE(simple AND relkind = 'i' AND NOT indisreplident
 		           AND NOT attached AND NOT constrained, false) AS restorable,
 		       dependency_columns, partition_lookup_columns
@@ -419,12 +421,14 @@ function buildIndexInventory(
 	const indexes = new Map<string, PgIndexFact>();
 	const partitionLookupKeys = new Set<string>();
 	const standaloneIndexNames = new Set<string>();
+	const attachedIndexNames = new Set<string>();
 	for (const row of rows) {
 		names.add(row.name);
 		for (const column of row.partition_lookup_columns)
 			partitionLookupKeys.add(pgIndexAddressKey(row.name, column));
 		if (!row.table_name || !row.table_oid || !row.definition) continue;
 		if (row.standalone === true) standaloneIndexNames.add(row.name);
+		if (row.attached === true) attachedIndexNames.add(row.name);
 		indexes.set(row.name, {
 			schema,
 			table: row.table_name,
@@ -443,7 +447,14 @@ function buildIndexInventory(
 			dependencyColumns: row.dependency_columns,
 		});
 	}
-	return { schema, names, indexes, partitionLookupKeys, standaloneIndexNames };
+	return {
+		schema,
+		names,
+		indexes,
+		partitionLookupKeys,
+		standaloneIndexNames,
+		attachedIndexNames,
+	};
 }
 
 /** Observe namespace occupants and deciding removal facts on a leased session. */
@@ -572,6 +583,7 @@ interface CatalogResults {
 	columns: RawColumn[];
 	pks: RawPrimaryKey[];
 	fks: RawForeignKey[];
+	inheritedFks: RawForeignKey[];
 	indexes: RawIndex[];
 	indexInventory: PgIndexInventory;
 	uniqueColumns: RawUniqueColumn[];
@@ -765,8 +777,12 @@ async function queryAllCatalogs(
 			      LEFT JOIN pg_attribute listed_attr
 			        ON listed_attr.attrelid = c.conrelid
 			        AND listed_attr.attnum = listed.attnum::smallint
-			   ) AS delete_columns
+			   ) AS delete_columns,
+			   parent.oid IS NOT NULL AS inherited
 			 FROM pg_constraint c
+			 LEFT JOIN pg_constraint parent
+			   ON parent.oid = c.conparentid AND parent.conrelid <> c.conrelid
+			  AND parent.confrelid = c.confrelid
 			 JOIN pg_class source_rel ON source_rel.oid = c.conrelid
 			 JOIN pg_namespace source_ns ON source_ns.oid = source_rel.relnamespace
 			 JOIN pg_class target_rel ON target_rel.oid = c.confrelid
@@ -779,7 +795,7 @@ async function queryAllCatalogs(
 			   ON target_attr.attrelid = c.confrelid
 			   AND target_attr.attnum = cols.target_attnum
 			 WHERE c.contype = 'f'
-			   AND c.conparentid = 0
+			   AND (c.conparentid = 0 OR parent.oid IS NOT NULL)
 			   AND source_ns.nspname = $1
 			 ORDER BY c.conname, cols.ord`,
 				[schema],
@@ -1170,7 +1186,11 @@ async function queryAllCatalogs(
 			(row): row is RawColumn => row.column_name !== null,
 		),
 		pks: pksResult.rows,
-		fks: fksResult.rows,
+		fks: fksResult.rows.filter((row) => row.inherited !== true),
+		// A declaration cannot state a temporal key.
+		inheritedFks: fksResult.rows.filter(
+			(row) => row.inherited === true && row.period !== true,
+		),
 		indexes: indexesResult.rows.filter(
 			(row): row is RawIndex => row.index_name !== null,
 		),
@@ -1218,11 +1238,13 @@ function buildPartitionMap(rows: RawPartition[]): Map<string, PartitionIR> {
 function buildTableCatalogMap(
 	rows: readonly RawPartition[],
 	schema: string,
+	inheritedForeignKeys: ReadonlyMap<string, readonly ForeignKeyIR[]>,
 ): Map<string, TableCatalogIR> {
 	const result = new Map<string, TableCatalogIR>();
 	for (const row of rows) {
 		const { ancestor_schemas: schemas, ancestor_names: names } = row;
 		if (row.partitioned === undefined || !schemas || !names) continue;
+		const inherited = inheritedForeignKeys.get(row.table_name);
 		result.set(row.table_name, {
 			schema,
 			partitioned: row.partitioned,
@@ -1231,8 +1253,23 @@ function buildTableCatalogMap(
 				name,
 			})),
 			...(row.extension ? { extension: row.extension } : {}),
+			...(inherited ? { inheritedForeignKeys: inherited } : {}),
 		});
 	}
+	return result;
+}
+
+/** The foreign keys that each partition has only through an ancestor's and that a declaration can state. */
+function inheritedForeignKeysByTable(
+	rows: readonly RawForeignKey[],
+	schema: string,
+): Map<string, readonly ForeignKeyIR[]> {
+	const result = new Map<string, readonly ForeignKeyIR[]>();
+	for (const fk of buildFKMap([...rows]).values())
+		result.set(fk.source, [
+			...(result.get(fk.source) ?? []),
+			{ name: fk.name, ...foreignKeyFromEntry(fk, schema) },
+		]);
 	return result;
 }
 
@@ -1453,6 +1490,24 @@ function buildFKMap(rows: RawForeignKey[]): Map<string, FKEntry> {
 		}
 	}
 	return result;
+}
+
+function foreignKeyFromEntry(fk: FKEntry, schema: string): ForeignKeyIR {
+	const onDelete = mapDeleteRule(fk.deleteRule);
+	const onUpdate = mapDeleteRule(fk.updateRule);
+	return {
+		columns: fk.cols,
+		references: {
+			table: fk.target,
+			columns: fk.refs,
+			...(fk.targetSchema !== undefined && fk.targetSchema !== schema
+				? { schema: fk.targetSchema }
+				: {}),
+		},
+		...(onDelete !== 'NO ACTION' ? { onDelete } : {}),
+		...(onUpdate !== 'NO ACTION' ? { onUpdate } : {}),
+		...fk.attributes,
+	};
 }
 
 /** Build a Map<enumName, EnumIR> from raw enum rows. */
@@ -1815,23 +1870,13 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		// Same-schema FKs must target a table in our filtered set. Cross-schema
 		// targets are outside the single-schema table list by design.
 		if (!isCrossSchema && !ctx.tableNames.includes(fk.target)) continue;
-		const onDelete = mapDeleteRule(fk.deleteRule);
-		const onUpdate = mapDeleteRule(fk.updateRule);
-		const entry: ForeignKeyIR = {
-			columns: fk.cols,
-			references: {
-				table: fk.target,
-				columns: fk.refs,
-				...(isCrossSchema ? { schema: fk.targetSchema } : {}),
-			},
-			...(onDelete !== 'NO ACTION' ? { onDelete } : {}),
-			...(onUpdate !== 'NO ACTION' ? { onUpdate } : {}),
-			...fk.attributes,
-		};
 		foreignKeys.push(
-			recordForeignKeyName(entry, { name: fk.name, source: 'catalog' }),
+			recordForeignKeyName(foreignKeyFromEntry(fk, ctx.schema), {
+				name: fk.name,
+				source: 'catalog',
+			}),
 		);
-		if (entry.period)
+		if (fk.attributes.period)
 			ctx.warnings.push(
 				`Foreign key "${escapeDiagnosticText(fk.name)}" on table "${escapeDiagnosticText(tableName)}" is temporal (PERIOD), which a schema cannot declare and generateDDL does not recreate`,
 			);
@@ -2141,7 +2186,11 @@ async function readIntrospectionCatalog(
 	const logicalIdentities = await queryLogicalIdentityCatalog(pool, schema);
 
 	const tablePartitions = buildPartitionMap(raw.partitions);
-	const tableCatalogs = buildTableCatalogMap(raw.partitions, schema);
+	const tableCatalogs = buildTableCatalogMap(
+		raw.partitions,
+		schema,
+		inheritedForeignKeysByTable(raw.inheritedFks, schema),
+	);
 	const tableChecks = buildCheckMap(raw.checks);
 	const tableIndexes = buildIndexMap(raw.indexes);
 	const uniqueColumns = buildUniqueColumnMap(raw.uniqueColumns);
@@ -2210,7 +2259,7 @@ async function readIntrospectionCatalog(
 	}
 
 	const sequenceMap = buildSequenceMap(raw.sequences);
-	const relations = inferRelations(fksByConstraint, tableNames, schema);
+	const relations = inferRelations(fksByConstraint, tables, schema, warnings);
 	const hierarchies = detectHierarchies(
 		tables,
 		fksByConstraint,
@@ -2268,74 +2317,123 @@ async function readIntrospectionCatalog(
 /**
  * Infer bidirectional relations from FK constraints.
  * Each FK produces: belongsTo (source → target) + hasMany (target → source).
+ *
+ * Every relation has a list of possible names, built from its own foreign key. It
+ * takes the first one that no other relation of the table has in its list. So a
+ * foreign key added later can take a name away from a relation, and never gives
+ * that name to another one.
  */
 function inferRelations(
 	fksByConstraint: Map<string, FKEntry>,
-	filteredTables: string[],
+	tables: ReadonlyMap<string, TableIR>,
 	schema: string,
+	warnings: string[],
 ): Map<string, RelationIR> {
-	const relations = new Map<string, RelationIR>();
-	const filteredSet = new Set(filteredTables);
+	const inferred: {
+		fk: FKEntry;
+		relation: Omit<RelationIR, 'name'>;
+		names: ReadonlySet<string>;
+	}[] = [];
+	const holders = new Map<string, number>();
+	const seen = new Set<string>();
 
 	for (const [, fk] of fksByConstraint) {
 		if (fk.targetSchema !== undefined && fk.targetSchema !== schema) continue;
-		if (!filteredSet.has(fk.source) || !filteredSet.has(fk.target)) continue;
+		if (!tables.has(fk.source) || !tables.has(fk.target)) continue;
+		// Constraints that repeat a foreign key are one relation.
+		const identity = JSON.stringify([fk.source, fk.cols, fk.target, fk.refs]);
+		if (seen.has(identity)) continue;
+		seen.add(identity);
 
-		// Derive relation name from FK column
-		// author_id → author (belongsTo)
-		// category_id → category (belongsTo)
-		const belongsToName = deriveRelationName(fk.cols[0]!, fk.target);
 		const relationFk = {
 			columns: fk.cols,
 			references: { table: fk.target, columns: fk.refs },
 		};
-
-		// belongsTo: source (FK owner) → target
-		const belongsToKey = `${fk.source}.${belongsToName}`;
-		if (!relations.has(belongsToKey)) {
-			relations.set(belongsToKey, {
-				name: belongsToName,
-				type: 'belongsTo' as RelationType,
-				source: fk.source,
-				target: fk.target,
-				...buildRelationKeyFields(relationFk, 'belongsTo'),
-				cardinality: 'one',
-				optionality: 'optional',
-				includeStrategy: 'auto',
-				joinDefault: 'auto',
+		// Without its key, a relation is read on the primary key of the table.
+		const [referenced] = fk.refs;
+		const keyOptions =
+			fk.refs.length === 1 &&
+			referenced !== undefined &&
+			tables.get(fk.target)?.primaryKey !== referenced
+				? { referencedKeyShape: referenced }
+				: {};
+		const stem = fk.cols.map(deriveRelationName).join('_');
+		const add = (
+			direction: 'belongsTo' | 'inverse',
+			short: string,
+			other: string,
+		) => {
+			const belongsTo = direction === 'belongsTo';
+			const source = belongsTo ? fk.source : fk.target;
+			const columns = tables.get(source)?.columns;
+			// A dot separates relations in a path.
+			const [shortName = '', ...longerNames] = [
+				short,
+				`${stem}_${other}`,
+				`${fk.cols.join('__')}_${other}_${fk.refs.join('__')}`,
+			].map((name) => name.replaceAll('.', '_'));
+			const names = new Set([shortName, ...longerNames]);
+			for (const name of names) {
+				const key = `${source}.${name}`;
+				holders.set(key, (holders.get(key) ?? 0) + 1);
+				// The short name may be a column; the longer ones avoid them.
+				if (
+					name !== shortName &&
+					columns?.some((column) => column.name === name)
+				)
+					holders.set(key, Number.POSITIVE_INFINITY);
+			}
+			inferred.push({
+				fk,
+				relation: {
+					type: (belongsTo ? 'belongsTo' : 'hasMany') as RelationType,
+					source,
+					target: belongsTo ? fk.target : fk.source,
+					...buildRelationKeyFields(relationFk, direction, keyOptions),
+					cardinality: belongsTo ? 'one' : 'many',
+					optionality: 'optional',
+					includeStrategy: 'auto',
+					joinDefault: 'auto',
+				},
+				names,
 			});
-		}
-
-		// hasMany: target → source (FK owner)
-		// users.posts (users hasMany posts)
-		const hasManyName = fk.source; // Use source table name for hasMany
-		const hasManyKey = `${fk.target}.${hasManyName}`;
-		if (!relations.has(hasManyKey)) {
-			relations.set(hasManyKey, {
-				name: hasManyName,
-				type: 'hasMany' as RelationType,
-				source: fk.target,
-				target: fk.source,
-				...buildRelationKeyFields(relationFk, 'inverse'),
-				cardinality: 'many',
-				optionality: 'optional',
-				includeStrategy: 'auto',
-				joinDefault: 'auto',
-			});
-		}
+		};
+		// author_id → author, or author_users
+		add(
+			'belongsTo',
+			deriveRelationName(fk.cols[0]!),
+			fk.source === fk.target ? 'parent' : fk.target,
+		);
+		// users.posts, or author_posts
+		add('inverse', fk.source, fk.source);
 	}
 
+	const relations = new Map<string, RelationIR>();
+	for (const { fk, relation, names } of inferred) {
+		const name = [...names].find(
+			(candidate) => holders.get(`${relation.source}.${candidate}`) === 1,
+		);
+		if (name === undefined) {
+			const quoted = [...names].map((candidate) => JSON.stringify(candidate));
+			warnings.push(
+				`The ${relation.type} relation of foreign key ${JSON.stringify(fk.name)} from table ${JSON.stringify(fk.source)} to table ${JSON.stringify(fk.target)} is left out of the model: other relations of ${JSON.stringify(relation.source)} could also take the names ${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)}, or its columns have them`,
+			);
+			continue;
+		}
+		relations.set(`${relation.source}.${name}`, { name, ...relation });
+	}
 	return relations;
 }
 
 /**
  * Derive a relation name from a FK column name.
  * - author_id → author
- * - category_id → category
- * - parent_id → parent
- * - If no _id suffix, use target table (singular)
+ * - authorId → author
+ * - any other name is kept
  */
-function deriveRelationName(fkColumn: string, _targetTable: string): string {
+function deriveRelationName(fkColumn: string): string {
+	// Without its suffix, a column named _id or Id would give an empty name.
+	if (fkColumn === '_id' || fkColumn === 'Id') return fkColumn;
 	if (fkColumn.endsWith('_id')) {
 		return fkColumn.slice(0, -3);
 	}
