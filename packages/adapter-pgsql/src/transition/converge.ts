@@ -62,6 +62,7 @@ import {
 	type PgPhysicalModel,
 } from '../physical-model/index.js';
 import { declaredPgUniqueConstraints } from '../physical-model/observed-constraints.js';
+import { connectPgCheckout, releasePgCheckout } from '../pool-checkout.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import { escapeDiagnosticText } from '../validate.js';
 import {
@@ -2777,7 +2778,7 @@ export async function convergePgPhysical(
 		declaredSequenceNamesFromInventory(physical.inventory);
 	const declaredSequences = assertDeclaredSequenceNamesPreserved(model);
 	if (!check && initialization !== 'never') {
-		const initializationClient = await pool.connect();
+		const initializationClient = await connectPgCheckout(pool);
 		let initializationCurrency: PgLedgerScopeCurrency | undefined;
 		let initializationError: unknown;
 		try {
@@ -2789,7 +2790,8 @@ export async function convergePgPhysical(
 			initializationError = error;
 			throw error;
 		} finally {
-			initializationClient.release(
+			releasePgCheckout(
+				initializationClient,
 				initializationError instanceof Error
 					? initializationError
 					: new Error('converge discarded its initialization client'),
@@ -2814,7 +2816,7 @@ export async function convergePgPhysical(
 			if (preflightFailure) throw preflightFailure;
 		}
 	}
-	const client = await pool.connect();
+	const client = await connectPgCheckout(pool);
 	let destroyReason:
 		| 'converge could not determine ledger lock acquisition'
 		| 'converge could not confirm ledger lock release'
@@ -4034,7 +4036,8 @@ export async function convergePgPhysical(
 		if (applicationStepCallbackRan && destroyReason === undefined)
 			destroyReason =
 				'converge application step callback may have changed session state';
-		client.release(
+		releasePgCheckout(
+			client,
 			compromised ??
 				new Error(destroyReason ?? 'converge discarded its migration client'),
 		);

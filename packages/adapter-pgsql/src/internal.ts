@@ -39,6 +39,11 @@ export {
 } from './ddl/schema-diff.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
 export { observedPgUniqueConstraintsByTable } from './physical-model/observed-constraints.js';
+export {
+	connectPgCheckout,
+	queryPgCheckout,
+	releasePgCheckout,
+} from './pool-checkout.js';
 export type {
 	PgApplicationStepTx,
 	PgMigrateApplicationStep,

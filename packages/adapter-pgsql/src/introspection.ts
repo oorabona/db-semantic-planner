@@ -54,6 +54,11 @@ import {
 	pgObservedConstraints,
 } from './physical-model/observed-constraints.js';
 import {
+	connectPgCheckout,
+	queryPgCheckout,
+	releasePgCheckout,
+} from './pool-checkout.js';
+import {
 	DBSP_META_SCHEMA,
 	isDbspLedgerInfrastructureTable,
 } from './transition/constants.js';
@@ -1871,9 +1876,11 @@ function ownedCatalogExecutor(
 			sql: string,
 			parameters?: readonly unknown[],
 		) =>
-			parameters === undefined
-				? source.query<T>(sql)
-				: source.query<T>(sql, [...parameters]),
+			queryPgCheckout(source, () =>
+				parameters === undefined
+					? source.query<T>(sql)
+					: source.query<T>(sql, [...parameters]),
+			),
 		sequentialCatalogReads,
 	};
 }
@@ -1950,24 +1957,23 @@ async function readOwnedCurrentSchema(
 	pool: Pool,
 	read: (executor: CatalogQueryExecutor) => Promise<IntrospectedModelIR>,
 ): Promise<IntrospectedModelIR> {
-	const client = await pool.connect();
-	return guardCatalogTransport(client, async () => {
-		let releaseError: Error | true | undefined;
-		try {
-			// A transaction-mode pooler can reassign even a checked-out client
-			// between autocommit statements.
-			await client.query('BEGIN READ ONLY');
-			const model = await read(ownedCatalogExecutor(client, true));
-			await client.query('ROLLBACK');
-			return model;
-		} catch (error) {
-			// Discard the checkout if the transaction or its cleanup failed.
-			releaseError = error instanceof Error ? error : true;
-			throw error;
-		} finally {
-			client.release(releaseError);
-		}
-	});
+	const client = await connectPgCheckout(pool);
+	let releaseError: Error | true | undefined;
+	try {
+		// A transaction-mode pooler can reassign even a checked-out client
+		// between autocommit statements.
+		const executor = ownedCatalogExecutor(client, true);
+		await executor.query('BEGIN READ ONLY');
+		const model = await read(executor);
+		await executor.query('ROLLBACK');
+		return model;
+	} catch (error) {
+		// Discard the checkout if the transaction or its cleanup failed.
+		releaseError = error instanceof Error ? error : true;
+		throw error;
+	} finally {
+		releasePgCheckout(client, releaseError);
+	}
 }
 
 /**
