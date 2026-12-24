@@ -99,8 +99,8 @@ const ELEMENTS: {
 	float: ['1.5', 'number'],
 	float8: ['1.5', 'number'],
 	'double precision': ['1.5', 'number'],
-	bigint: ['7', 'string'],
-	int8: ['7', 'string'],
+	bigint: ['7', 'bigint'],
+	int8: ['7', 'bigint'],
 	numeric: ['1234567890.12345678901', 'string'],
 	decimal: ['1234567890.12345678901', 'string'],
 	boolean: ['t', 'boolean'],
@@ -289,6 +289,8 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 				v19: { type: 'integer', dbType: 'numeric' },
 				v16: { type: 'integer', dbType: 'int8' },
 				v28: { type: 'string', dbType: 'interval' },
+				a12: { type: 'bigint', dbType: 'int8[]' },
+				a13: { type: 'decimal', dbType: 'numeric[]' },
 				a27: { type: 'text', dbType: 'text[]' },
 				a42: { type: 'text', dbType: 'numrange[]' },
 			},
@@ -297,7 +299,16 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 			schema: db,
 			adapter: await getTestAdapter(),
 		}).withSchema(SCHEMA);
-		const written = ['ownerId', 'v16', 'v19', 'v28', 'a27', 'a42'] as const;
+		const written = [
+			'ownerId',
+			'v16',
+			'v19',
+			'v28',
+			'a12',
+			'a13',
+			'a27',
+			'a42',
+		] as const;
 		const [row] = await orm
 			.select('samples')
 			.columns([...written])
@@ -307,6 +318,8 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 		expectTypeOf(row.v16).toEqualTypeOf<bigint>();
 		expectTypeOf(row.v19).toEqualTypeOf<string>();
 		expectTypeOf(row.v28).toEqualTypeOf<IntervalValue>();
+		expectTypeOf(row.a12).toEqualTypeOf<(bigint | null)[]>();
+		expectTypeOf(row.a13).toEqualTypeOf<(string | null)[]>();
 		expectTypeOf(row.a27).toEqualTypeOf<(string | null)[]>();
 		await orm
 			.insert('samples')
@@ -329,7 +342,14 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 		const rows = await orm
 			.from(samples)
 			.columns([...written])
-			.where(and(eq(samples.v16, 7n), eq(samples.a27, ['a', null])))
+			.where(
+				and(
+					eq(samples.v16, 7n),
+					eq(samples.a12, [7n, null]),
+					eq(samples.a13, ['1234567890.12345678901', null]),
+					eq(samples.a27, ['a', null]),
+				),
+			)
 			.orderBy('ownerId')
 			.all();
 		expect(rows.map(({ ownerId }) => ownerId)).toEqual([1, 2, 3]);

@@ -113,7 +113,9 @@ A `dbType` that dbsp knows decides the TypeScript type of the column, whatever i
 | `point`, `circle` | `{ x, y }`, `{ x, y, radius }` |
 | an array of these types (except `circle`), of a text type, `uuid`, `money`, `time`, `timetz`, `inet`, `cidr`, `macaddr` or `numrange` | an array whose elements can be `null` |
 
-In an array, a `bigint` or `numeric` element is read as a `string` with its exact digits.
+An element of an array has the value that a column of its type has: a `bigint` in a `bigint[]`, the exact text in a `numeric[]`. `JSON.stringify()` refuses a `bigint`.
+
+An array of another type is read as one text, such as `'{ok,NULL}'`, and keeps the type that `type` gives: an enum, `daterange`, `int4range`, `tstzrange` and the other ranges except `numrange`, `circle`, `xml`, `bit`, `tsvector`, `name`. To read an array, cast the column: `cast(exprRef('moods'), 'text[]').as('moods')`.
 
 ```typescript
 import { createOrm, schema } from '@dbsp/core';
@@ -149,7 +151,7 @@ const audit = schema({
 // rows: { id: number; at: string }[]
 ```
 
-A `bigint` or `numeric` column does not use the pool's parsers. Declare it with `type: 'bigint'` or `type: 'decimal'` and choose its value with `js`. See [Result formats and type parsers](./production#result-formats-and-type-parsers).
+A `bigint` or `numeric` column does not use the pool's parsers, and neither does an array of them. Declare the column with `type: 'bigint'` or `type: 'decimal'` and choose its value with `js`. See [Result formats and type parsers](./production#result-formats-and-type-parsers).
 
 ## Unique constraints over several columns
 
