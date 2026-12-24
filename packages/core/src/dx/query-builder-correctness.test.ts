@@ -565,21 +565,53 @@ describe('paginate() counts through a countWrap read', () => {
 		expect(intent.offset).toBe(1);
 	});
 
-	it('drops an existsWrap a beforeQuery hook sets on the count', async () => {
-		const adapter = counting([{ id: 1 }], [{ _count: 3n }]);
+	it('refuses a count a beforeQuery hook turns into an exists read', async () => {
+		const adapter = counting([{ exists: true }], [{ _count: 3n }]);
 		const hooks = createHookManager().beforeQuery((ctx) => ({
 			...ctx,
 			intent: { ...ctx.intent, existsWrap: true },
 		}));
-		spies(adapter).execute = vi
-			.fn()
-			.mockResolvedValueOnce([{ exists: true }])
-			.mockResolvedValueOnce([{ _count: 3n }]);
+		const orm = createOrm({ adapter, schema: simpleSchema, hooks });
+		const error = await orm
+			.select('users')
+			.paginate({ page: 1, perPage: 1 })
+			.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(InvalidOperationError);
+		expect((error as Error).message).toBe(
+			'Invalid paginate: A beforeQuery hook made the read an exists read, whose rows paginate() cannot count',
+		);
+		expect(spies(adapter).execute).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		['no row', []],
+		['two rows', [{ _count: 1n }, { _count: 2n }]],
+		['a row without _count', [{ id: 1 }]],
+	])(
+		'refuses an afterQuery hook that replaces a valid count with %s',
+		async (_label, replacement) => {
+			const adapter = counting([{ id: 1 }], [{ _count: 3n }]);
+			const hooks = createHookManager().afterQuery((ctx, rows) =>
+				ctx.intent.countWrap ? (replacement as unknown as typeof rows) : rows,
+			);
+			const orm = createOrm({ adapter, schema: simpleSchema, hooks });
+			const error = await orm
+				.select('users')
+				.paginate({ page: 1, perPage: 1 })
+				.catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(InvalidOperationError);
+			expect((error as Error).message).toBe(
+				'Invalid paginate: The count read did not return one row with a whole _count',
+			);
+		},
+	);
+
+	it('keeps the count when an afterQuery hook returns undefined', async () => {
+		const adapter = counting([{ id: 1 }], [{ _count: 3n }]);
+		const hooks = createHookManager().afterQuery(() => undefined);
 		const orm = createOrm({ adapter, schema: simpleSchema, hooks });
 		const page = await orm.select('users').paginate({ page: 1, perPage: 1 });
 		expect(page.pagination.total).toBe(3);
-		expect(countPlan(adapter).existsWrap).toBeUndefined();
-		expect(countPlan(adapter).countWrap).toBe(true);
 	});
 
 	it('takes the total from the count when an afterQuery hook empties the page', async () => {
@@ -766,7 +798,7 @@ describe('paginate() counts through a countWrap read', () => {
 		['a fraction', [{ _count: 1.5 }]],
 		['a negative count', [{ _count: -1n }]],
 		['a row without _count', [{ id: 1 }]],
-		['a decimal string', [{ _count: '2.5' }]],
+		['a fractional decimal string', [{ _count: '2.5' }]],
 	])('refuses a count read that returns %s', async (_label, rows) => {
 		const orm = createOrm({
 			adapter: counting([], rows),

@@ -2162,27 +2162,24 @@ describe('paginate() totals count the rows the read returns', () => {
 			.include('members')
 			.orderBy('id')
 			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
-			.paginate({ page: 1, perPage: 2 });
-		expect(page).toEqual({
-			data: [
-				{
-					id: 1,
-					members: { id: 1, name: 'Ada', office: 1, unitId: 1, gone: false },
-				},
-				{
-					id: 1,
-					members: { id: 2, name: 'Bob', office: 1, unitId: 1, gone: false },
-				},
-			],
-			pagination: {
-				page: 1,
-				perPage: 2,
-				total: 5,
-				totalPages: 3,
-				hasNextPage: true,
-				hasPrevPage: false,
-			},
+			.paginate({ page: 1, perPage: 3 });
+		expect(page.pagination).toEqual({
+			page: 1,
+			perPage: 3,
+			total: 5,
+			totalPages: 2,
+			hasNextPage: true,
+			hasPrevPage: false,
 		});
+		expect(
+			(page.data as unknown as { id: number; members: { id: number } }[])
+				.map((row) => [row.id, row.members.id])
+				.sort(([, a], [, b]) => (a as number) - (b as number)),
+		).toEqual([
+			[1, 1],
+			[1, 2],
+			[1, 5],
+		]);
 	});
 
 	it('counts the rows a join keeps', async () => {
@@ -2700,5 +2697,91 @@ describe('paginate() totals count the rows the read returns', () => {
 				`SELECT count(*) AS _count FROM (SELECT staff.id ${STAFF}) AS _count_subq`,
 			]);
 		});
+	});
+
+	it('counts every row when the default filters are off for the read', async () => {
+		const db = (await staffOrm({ hideGone: true })).withoutDefaultFilters();
+		expect(
+			await db
+				.select('staff')
+				.columns(['id'])
+				.orderBy('id')
+				.paginate({ page: 1, perPage: 3 }),
+		).toEqual({
+			data: [{ id: 1 }, { id: 2 }, { id: 3 }],
+			pagination: {
+				page: 1,
+				perPage: 3,
+				total: 5,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('leaves out of the total a filter a hook adds only to reads with a limit', async () => {
+		const hooks = createHookManager().beforeQuery((ctx) =>
+			ctx.intent.limit === undefined
+				? ctx
+				: { ...ctx, intent: { ...ctx.intent, where: eq('office', 1) } },
+		);
+		const db = await staffOrm({ hooks });
+		expect(
+			await db
+				.select('staff')
+				.columns(['id'])
+				.orderBy('id')
+				.paginate({ page: 1, perPage: 2 }),
+		).toEqual({
+			data: [{ id: 1 }, { id: 2 }],
+			pagination: {
+				page: 1,
+				perPage: 2,
+				total: 5,
+				totalPages: 3,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		});
+	});
+
+	it('counts through the expression ordering of a distinctOn, a left include and a json_agg include', async () => {
+		const db = await staffOrm();
+		const sqlOfCount = async (read: {
+			paginate: (o: { page: number; perPage: number }) => Promise<unknown>;
+		}) => {
+			submitted.length = 0;
+			await read.paginate({ page: 1, perPage: 1 });
+			return submitted[1]?.sql;
+		};
+		expect(
+			await sqlOfCount(
+				db
+					.select('staff')
+					.columns(['id', 'office'])
+					.distinctOn('office')
+					.orderBy('office')
+					.orderBy(fn('lower', exprRef('name'))),
+			),
+		).toBe(
+			`SELECT count(*) AS _count FROM (SELECT DISTINCT ON (office) staff.id, staff.office ${STAFF} ORDER BY staff.office ASC, lower(name) ASC) AS _count_subq`,
+		);
+		expect(
+			await sqlOfCount(
+				db
+					.select('staff')
+					.columns(['id'])
+					.include('unit', { join: 'left' })
+					.orderBy('id'),
+			),
+		).toBe(
+			`SELECT count(*) AS _count FROM (SELECT staff.id, unit.id AS "unit.id", unit.name AS "unit.name", unit.budget AS "unit.budget", unit.id AS __dbsp_presence_unit ${STAFF} LEFT JOIN ${SCHEMA}.units AS unit ON staff.unit_id = unit.id) AS _count_subq`,
+		);
+		expect(
+			await sqlOfCount(db.select('units').include('members').orderBy('id')),
+		).toBe(
+			`SELECT count(*) AS _count FROM (SELECT units.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'office', __t__.office, 'unitId', __t__.unit_id, 'gone', __t__.gone) ORDER BY __t__.id ASC NULLS LAST) FROM ${SCHEMA}.staff AS __t__ WHERE __t__.unit_id = units.id), '[]'::json) AS members_json FROM ${SCHEMA}.units) AS _count_subq`,
+		);
 	});
 });

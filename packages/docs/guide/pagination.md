@@ -124,7 +124,8 @@ while (true) {
 - The count leaves out the ordering keys that are columns. An ordering key that is an expression stays, since it can make the read one group, and the count then sorts too. Under `distinctOn()` the whole ordering stays, since it decides which row each key keeps.
 - The count keeps the selected columns, so a volatile function there, such as `nextval()`, can run for every counted row: a `nextval()` column advances its sequence for the page rows and again for the counted rows. Pass `withCount: false` for such a read.
 - The page and the total are two statements. Under `read committed`, a write that commits between them can make the total disagree with the page; run both in one snapshot with `orm.transaction((tx) => read(tx).paginate(...), { isolationLevel: 'repeatable read' })`.
-- An `afterQuery` hook receives the count read's rows, `[{ _count }]`, and may replace them with one row; the `_count` of that row is the total, and any other result is refused.
+- An `afterQuery` hook receives the count read's rows, `[{ _count }]`. A hook that returns `undefined` keeps them; a hook that replaces them returns one row. The rows the last hook leaves must be one row with a whole, non-negative `_count`, which is the total; other rows are refused.
+- A `beforeQuery` hook that turns the count into an exists read is refused.
 - A total above `Number.MAX_SAFE_INTEGER` throws a `RangeError`.
 - The count runs only on an adapter that declares it counts reads; on another adapter, `paginate()` refuses before the page read and `withCount: false` still works.
 
