@@ -357,6 +357,11 @@ export class ReferencedKeyRemovalError extends Error {
 }
 
 /** Whether a change can only be made by a data migration the caller writes. */
+/** Labels as PostgreSQL writes literals, so that each label keeps its boundaries. */
+function labelList(labels: readonly string[]): string {
+	return labels.map((label) => `'${label.replaceAll("'", "''")}'`).join(', ');
+}
+
 export function needsDataMigration({ kind }: SchemaChange): boolean {
 	return (
 		kind === 'partition_change' ||
@@ -3241,7 +3246,7 @@ function compareEnums(
 					kind: 'enum_value_order',
 					table: '',
 					destructive: true,
-					details: `Cannot reorder enum "${name}": the labels that the database and the schema both hold are in the order ${JSON.stringify(dbOrder)} in the database and ${JSON.stringify(declaredOrder)} in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index`,
+					details: `Cannot reorder enum "${name}": the labels that the database and the schema both hold are in the order (${labelList(dbOrder)}) in the database and (${labelList(declaredOrder)}) in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index`,
 					meta: { enum: dbEnum, declaredOrder, dbOrder },
 				});
 			}

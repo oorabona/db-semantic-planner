@@ -196,9 +196,16 @@ try {
     { indexdef: 'CREATE INDEX tasks_priority ON enum_repair.tasks USING btree (priority)' },
   ]);
 } finally {
-  await client.query('ROLLBACK');
-  client.release();
-  await pool.end();
+  try {
+    await client.query('ROLLBACK');
+    const { rows: [left] } = await client.query(
+      "SELECT to_regnamespace('enum_repair') IS NULL AS rolled_back",
+    );
+    expect(left).toEqual({ rolled_back: true });
+  } finally {
+    client.release();
+    await pool.end();
+  }
 }
 ```
 

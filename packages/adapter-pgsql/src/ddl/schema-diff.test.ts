@@ -4506,7 +4506,7 @@ describe('ENUM types', () => {
 			};
 		};
 		const reorder = (dbOrder: string, declaredOrder: string) =>
-			`Cannot reorder enum "status": the labels that the database and the schema both hold are in the order ${dbOrder} in the database and ${declaredOrder} in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index`;
+			`Cannot reorder enum "status": the labels that the database and the schema both hold are in the order (${dbOrder}) in the database and (${declaredOrder}) in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index`;
 
 		it('reports labels held in another order as one destructive change that counts nothing', () => {
 			const { liveEnum, diff } = compareEnum(['blue', 'red'], ['red', 'blue']);
@@ -4515,7 +4515,7 @@ describe('ENUM types', () => {
 					kind: 'enum_value_order',
 					table: '',
 					destructive: true,
-					details: reorder('["red","blue"]', '["blue","red"]'),
+					details: reorder("'red', 'blue'", "'blue', 'red'"),
 					meta: {
 						enum: liveEnum,
 						declaredOrder: ['blue', 'red'],
@@ -4558,7 +4558,7 @@ describe('ENUM types', () => {
 					kind: 'enum_value_order',
 					table: '',
 					destructive: true,
-					details: reorder('["red","blue"]', '["blue","red"]'),
+					details: reorder("'red', 'blue'", "'blue', 'red'"),
 					meta: {
 						enum: liveEnum,
 						declaredOrder: ['blue', 'red'],
@@ -4585,7 +4585,7 @@ describe('ENUM types', () => {
 					kind: 'enum_value_order',
 					table: '',
 					destructive: true,
-					details: reorder('["red","blue","green"]', '["red","green","blue"]'),
+					details: reorder("'red', 'blue', 'green'", "'red', 'green', 'blue'"),
 					meta: {
 						enum: liveEnum,
 						declaredOrder: ['red', 'green', 'blue'],
@@ -4595,10 +4595,20 @@ describe('ENUM types', () => {
 			]);
 		});
 
-		it('keeps the boundaries of a label that contains a quote and a comma', () => {
-			const { diff } = compareEnum(["x', 'x", 'x'], ['x', "x', 'x"]);
+		it('keeps the boundaries of a label that contains quotes, a comma or a backslash', () => {
+			const { diff } = compareEnum(
+				["x', 'x", 'x', 'a"b\\c'],
+				['a"b\\c', 'x', "x', 'x"],
+			);
 			expect(diff.changes.map(({ details }) => details)).toEqual([
-				reorder(`["x","x', 'x"]`, `["x', 'x","x"]`),
+				reorder(`'a"b\\c', 'x', 'x'', ''x'`, `'x'', ''x', 'x', 'a"b\\c'`),
+			]);
+		});
+
+		it('names an empty label among the labels held in another order', () => {
+			const { diff } = compareEnum(['red', ''], ['', 'red']);
+			expect(diff.changes.map(({ details }) => details)).toEqual([
+				reorder("'', 'red'", "'red', ''"),
 			]);
 		});
 

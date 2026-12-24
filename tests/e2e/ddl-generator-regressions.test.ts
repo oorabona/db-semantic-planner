@@ -2569,7 +2569,7 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 			const refusal = await migrate(await compare(paint, declared));
 			expect(refusal).toMatchObject({ name: 'DataMigrationRequiredError' });
 			expect((refusal as Error).message).toBe(
-				`Cannot reorder enum "shade": the labels that the database and the schema both hold are in the order ["blue","green","red"] in the database and ["red","blue","green"] in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index\nWrite this data migration by hand, or pass includeDestructive: false to render the rest of the diff without its removals.`,
+				`Cannot reorder enum "shade": the labels that the database and the schema both hold are in the order ('blue', 'green', 'red') in the database and ('red', 'blue', 'green') in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index\nWrite this data migration by hand, or pass includeDestructive: false to render the rest of the diff without its removals.`,
 			);
 			await executeDdl(
 				[
@@ -2607,6 +2607,9 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				},
 			]);
 			expect(diff.changes).toHaveLength(2);
+			expect(diff.changes[1]?.details).toBe(
+				`Cannot reorder enum "shade": the labels that the database and the schema both hold are in the order ('red', 'blue') in the database and ('blue', 'red') in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index`,
+			);
 			expect(await migrate(diff)).toMatchObject({
 				name: 'DataMigrationRequiredError',
 			});
