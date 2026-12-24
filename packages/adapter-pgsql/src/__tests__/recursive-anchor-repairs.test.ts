@@ -1236,7 +1236,6 @@ describe('a relation-path ColumnRef in a recursive start.where (#991)', () => {
 	const nodeOrm = createOrm({
 		schema: nodeDb,
 		adapter: createPgCompileOnlyAdapter({ model: nodeDb.model }),
-		suppressDxWarnings: true,
 	});
 	const { nodes } = nodeOrm.tables;
 	const walk = (where: WhereIntent): RecursiveIntent => ({

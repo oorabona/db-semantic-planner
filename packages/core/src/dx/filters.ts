@@ -85,7 +85,7 @@ import {
 	type RelationRef,
 } from './table-ref.js';
 import { withCallbackScope } from './table-ref-factory.js';
-import type { AliasedExprColumn, ExpressionSpec } from './types.js';
+import type { AliasedExprColumn } from './types.js';
 
 // ============================================================================
 // Type-Safe Column Reference Support (DX-040)
@@ -564,15 +564,16 @@ export function not(condition: LogicalCondition): WhereNotIntent {
 /**
  * EXISTS subquery: filter by existence of related records.
  * Root SELECT WHERE resolves declared relation paths and keys at plan(); missing
- * relations/keys, many-to-many traversal and recursive predicates refuse there.
- * Unqualified nested fields bind to the target range.
+ * relations/keys, many-to-many traversal and the `recursive` option refuse there.
+ * Unqualified nested fields bind to the target range. An `ancestors` or
+ * `descendants` role reads every level of the hierarchy, whatever its `maxDepth`.
  *
  * @param relation - Relation name defined in schema
- * @param options - Optional nested filter on related records, with optional recursive options
+ * @param options - Optional nested filter on related records
  *
  * @example exists('posts') → EXISTS (SELECT 1 FROM posts WHERE ...)
  * @example exists('posts', { where: eq('published', true) })
- * @example // Recursive predicates currently refuse at plan(): exists('ancestors', { recursive: { direction: 'up', through: 'parent', maxDepth: 10 }, where: eq('name', 'Electronics') })
+ * @example exists('ancestors', { where: eq('name', 'Electronics') }) // at any level above
  */
 export function exists(
 	relation: string,
@@ -601,10 +602,10 @@ export function exists(
  * declared-relation requirements and refusals as exists().
  *
  * @param relation - Relation name defined in schema
- * @param options - Optional nested filter on related records, with optional recursive options
+ * @param options - Optional nested filter on related records
  *
  * @example notExists('comments') → NOT EXISTS (SELECT 1 FROM comments WHERE ...)
- * @example // Recursive predicates currently refuse at plan(): notExists('ancestors', { recursive: { direction: 'up', through: 'parent' }, where: eq('name', 'Obsolete') })
+ * @example notExists('ancestors', { where: eq('name', 'Obsolete') }) // at no level above
  */
 export function notExists(
 	relation: string,
@@ -941,10 +942,10 @@ export function some<Relation extends ToManyRelationRef>(
  *   ])
  * ```
  */
-export function coalesce(
+export function coalesce<const TAlias extends string>(
 	fields: readonly string[],
-	as: string,
-): ExpressionSpec {
+	as: TAlias,
+): AliasedExprColumn<TAlias> {
 	if (fields.length === 0) {
 		throw new Error('coalesce() requires at least one field');
 	}
@@ -962,7 +963,7 @@ export function coalesce(
 		},
 		EXPRESSION_BRAND,
 		true as const,
-	);
+	) as unknown as AliasedExprColumn<TAlias>;
 }
 
 /**
@@ -1006,7 +1007,10 @@ export function coalesce(
  * @see {@link https://owasp.org/www-community/attacks/SQL_Injection | OWASP SQL Injection}
  * @see {@link https://cheatsheetseries.owasp.org/cheatsheets/Query_Parameterization_Cheat_Sheet.html | OWASP Parameterization}
  */
-export function raw(sqlFragment: string, as: string): ExpressionSpec {
+export function raw<const TAlias extends string>(
+	sqlFragment: string,
+	as: TAlias,
+): AliasedExprColumn<TAlias> {
 	if (typeof as !== 'string' || as.trim().length === 0) {
 		throw new InvalidOperationError(
 			'raw',
@@ -1021,7 +1025,7 @@ export function raw(sqlFragment: string, as: string): ExpressionSpec {
 		},
 		EXPRESSION_BRAND,
 		true as const,
-	);
+	) as unknown as AliasedExprColumn<TAlias>;
 }
 
 /**
@@ -1048,7 +1052,10 @@ export function raw(sqlFragment: string, as: string): ExpressionSpec {
  * ])
  * ```
  */
-export function col(column: string, alias: string): ExpressionSpec {
+export function col<const TAlias extends string>(
+	column: string,
+	alias: TAlias,
+): AliasedExprColumn<TAlias> {
 	// FIND-008: Validate column name and alias as SQL identifiers (same strictness as coalesce)
 	validateIdentifier(column, 'column');
 	validateIdentifier(alias, 'column');
@@ -1058,7 +1065,7 @@ export function col(column: string, alias: string): ExpressionSpec {
 		},
 		EXPRESSION_BRAND,
 		true as const,
-	);
+	) as unknown as AliasedExprColumn<TAlias>;
 }
 
 /**

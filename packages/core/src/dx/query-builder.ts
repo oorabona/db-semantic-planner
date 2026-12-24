@@ -1,3 +1,4 @@
+import type { RowSource } from './types.js';
 /* biome-ignore-all lint/style/noNonNullAssertion: Builder internals use non-null assertions on validated state */
 
 import type { Mutable } from '@dbsp/types/internal';
@@ -104,6 +105,7 @@ import { ResultHydrator } from './result-hydrator.js';
 import {
 	buildSetOperationIntent,
 	type QueryIntentSource,
+	type SetOperand,
 	type SetOperationBuilder,
 	SetOperationBuilderImpl,
 } from './set-operation-builder.js';
@@ -127,13 +129,14 @@ import {
 	type ColumnSpec,
 	type CursorPaginatedResult,
 	type CursorPaginateOptions,
-	type ExpressionSpec,
 	type IncludeOptionsWithRecursive,
 	isExpressionSpec,
 	type OrderByRecord,
 	type OrderBySpec,
 	type PaginatedResult,
 	type PaginateOptions,
+	type ProjectedRow,
+	type ProjectionEntry,
 	type QueryBuilder,
 	type RelationHints,
 	type SortDirection,
@@ -244,41 +247,27 @@ export class QueryBuilderImpl<TResult = unknown>
 		return builder;
 	}
 
-	// Overload: typed columns (string keys only) → Pick<TResult, K>
-	columns<K extends keyof TResult & string>(
-		columns: readonly K[],
-	): QueryBuilder<Pick<TResult, K>>;
-	// Overload: mixed strings + AliasedExprColumn → extends result type with aliased props
-	columns<
-		const T extends readonly (
-			| (keyof TResult & string)
-			| AliasedExprColumn<string>
-		)[],
-	>(
+	// Overload: names, expressions and references → one key per entry
+	columns<const T extends readonly ProjectionEntry<TResult>[]>(
 		columns: T,
 	): QueryBuilder<
-		Pick<TResult, Extract<T[number], keyof TResult & string>> & {
-			[E in Extract<
-				T[number],
-				AliasedExprColumn<string>
-			> as E['__alias']]: E['__value'];
-		}
+		ProjectedRow<RowSource<string, TResult>, T>,
+		TResult,
+		RowSource<string, TResult>
 	>;
-	// Overload: mixed columns (strings + expressions) → TResult
-	columns(columns: readonly ColumnSpec[]): QueryBuilder<TResult>;
 	// Implementation — cast to TResult to match the most general overload signature.
 	// The overloads above refine the type; the implementation signature is intentionally
-	// broad to satisfy all three overloads (TypeScript requires an assignable
+	// broad to satisfy every overload (TypeScript requires an assignable
 	// implementation signature).
 	// biome-ignore lint/suspicious/noExplicitAny: implementation signature accepts erased type — public overloads above guarantee the correct narrowed return type for callers
-	columns(columns: readonly ColumnSpec[]): QueryBuilder<any> {
+	columns(columns: readonly unknown[]): QueryBuilder<any> {
 		const builder = this.clone();
 
 		// Build columns array (direct ExpressionIntent format - NQL compatible)
 		const expressionColumns: ExpressionIntent[] = [];
 		let hasExpressions = false;
 
-		for (const col of columns as readonly unknown[]) {
+		for (const col of columns) {
 			const entry = columnEntry(col, this.from);
 			if (isExpressionSpec(col as ColumnSpec) || entry.kind !== 'column')
 				hasExpressions = true;
@@ -304,10 +293,9 @@ export class QueryBuilderImpl<TResult = unknown>
 		return builder as QueryBuilder<any>;
 	}
 
-	coalesce<K extends keyof TResult & string, Alias extends string>(
-		fields: readonly K[],
-		as: Alias,
-	): QueryBuilder<TResult & { [P in Alias]: NonNullable<TResult[K]> }> {
+	// The interface types the added column.
+	// biome-ignore lint/suspicious/noExplicitAny: the row type is set by the interface
+	coalesce(fields: readonly string[], as: string): QueryBuilder<any> {
 		const builder = this.clone();
 
 		// Create CoalesceExpressionIntent
@@ -346,9 +334,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		// The runtime value is identical (same QueryBuilderImpl), only the
 		// phantom TResult type parameter changes — invariant in QueryBuilder,
 		// hence the double cast.
-		return builder as unknown as QueryBuilder<
-			TResult & { [P in Alias]: NonNullable<TResult[K]> }
-		>;
+		return builder as unknown as QueryBuilder<TResult>;
 	}
 
 	count(
@@ -831,7 +817,6 @@ export class QueryBuilderImpl<TResult = unknown>
 			emitWarning(
 				'[dbsp] Row-level lock (FOR UPDATE/SHARE) used outside a transaction. ' +
 					'Locks are only effective within a transaction.',
-				'runtime',
 			);
 		}
 
@@ -1420,7 +1405,9 @@ export class QueryBuilderImpl<TResult = unknown>
 	 *   orm.select('posts').where(eq('user_id', outerRef('id'))).count({ as: 'n' }).asExpr('postCount'),
 	 * ])
 	 */
-	asExpr(alias: string): ExpressionSpec {
+	asExpr<const TAlias extends string>(
+		alias: TAlias,
+	): AliasedExprColumn<TAlias> {
 		// A select builder always converts: toSubqueryExpression never returns
 		// undefined for it.
 		return (toSubqueryExpression(this, 'asExpr') as SubqueryExpression).asExpr(
@@ -1885,7 +1872,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	union(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	union(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'union',
@@ -1900,7 +1890,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	unionAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	unionAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'union',
@@ -1915,7 +1908,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	intersect(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	intersect(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'intersect',
@@ -1930,7 +1926,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	intersectAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	intersectAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'intersect',
@@ -1945,7 +1944,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	except(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	except(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'except',
@@ -1960,7 +1962,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 	}
 
-	exceptAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	exceptAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return new SetOperationBuilderImpl(
 			buildSetOperationIntent(
 				'except',

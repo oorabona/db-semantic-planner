@@ -195,6 +195,101 @@ For schema setup with self-referential `ref()` and `roles`, see [Getting Started
 
 ---
 
+## Conditions on a Hierarchy
+
+A condition on the `ancestors` or `descendants` role of a self-reference reads every level, in every place that accepts a relation condition: `exists()`, `notExists()`, `some()`, `every()`, `none()`, a dotted column, and the same conditions in NQL, `UPDATE` and `DELETE`.
+
+```typescript
+import { createOrm, eq, exists, ref, schema } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    name: 'text',
+    managerId: ref('employees', {
+      nullable: true,
+      roles: {
+        parent: 'manager',
+        children: 'reports',
+        ancestors: 'allManagers',
+        descendants: 'allReports',
+      },
+    }),
+  },
+} as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+// Everyone who has Carol below them, at any level
+orm.select('employees').where(exists('allReports', { where: eq('name', 'Carol') })).dump();
+```
+
+With Ada (1) managing Bob (2), and Bob managing Carol (3):
+
+| Condition | Rows |
+|-----------|------|
+| `exists('allReports', { where: eq('name', 'Carol') })` | Ada, Bob |
+| `exists('reports', { where: eq('name', 'Carol') })` | Bob |
+| `exists('allManagers', { where: eq('name', 'Ada') })` | Bob, Carol |
+| `exists('manager', { where: eq('name', 'Ada') })` | Bob |
+
+- **No bound.** `maxDepth` bounds a recursive include, not a condition: a condition reads the whole hierarchy. The `{ recursive: … }` option of `exists()` and `notExists()` is refused, and so is a depth written in an NQL condition (`allReports[3].name = 'Carol'`). For one level, name the direct role (`reports`, `manager`).
+- **Cycles.** The query ends on a cycle, and no row is its own ancestor or descendant.
+- **Default filters**, where the query applies them, apply at every level: a row they reject also hides the rows that are only reached through it. The `where` of a direct `UPDATE` or `DELETE` applies none, so it reaches those rows; see [EXISTS bodies](./exists-vs-exists-subquery.md).
+- **NULL keys.** A row whose referenced key is NULL is not reached.
+- **A column named like a role.** When a table has a column called `ancestors` or `descendants`, name the role yourself (`roles: { …, ancestors: 'allManagers' }`), so that each name says which one is read.
+- **Changing values.** PostgreSQL promises no number of evaluations for a `WHERE` condition, so a condition whose value changes between evaluations, such as one calling `random()`, has no promised answer.
+- **Key types.** The recursive query needs a referenced key that PostgreSQL can hash. With a `varbit` key, PostgreSQL refuses it: `could not implement recursive UNION`. `exists('allReports')` without a condition still works.
+
+### Which query is written
+
+The plan names the form in one more `filter-strategy` decision per recursive role; for an NQL query with bindings, it covers the final query only. It depends on the condition and on the default filter of the tables it reads, so a filter that calls a function gives `recursive-per-row` for a condition that would otherwise get `recursive-set`:
+
+| Choice | When | Query |
+|--------|------|-------|
+| `one-level` | Nothing is tested on the reached row: `exists('allReports')` | A plain `EXISTS` on the first level |
+| `recursive-set` | The condition compares columns of the reached row, or of rows related to it, with values or with each other | One recursive query from the rows that match, shared by all starting rows |
+| `recursive-per-row` | Every other condition: it reads a row outside it (`outerRef()`), or holds a function call, a cast, an operator written with `op()`, a value read inside JSON, raw SQL, a subquery, a joined relation, or a range built from two bounds | One recursive query from each starting row |
+
+Which one is faster depends on how many rows match and how many are tested. Measured on PostgreSQL 18.7 with a tree of 10,000 rows and 8 children per parent, on a busy machine (best of three runs, so compare the figures with each other):
+
+| Case | `recursive-set` | `recursive-per-row` |
+|------|-----------------|---------------------|
+| Every row tested, one leaf matches | 6 ms | 403 ms |
+| The same, without an index on the parent column | 4 ms | 8.6 s |
+| Every row tested, half the rows match | 47 ms | 220 ms |
+| One row tested, half the rows match | 41 ms | 4 ms |
+
+A deep chain costs more than a tree: on a chain of 5,000 rows with every row tested, one matching leaf took 76 ms with `recursive-set` and 30 s with `recursive-per-row` (a single run), and half the rows matching took 9 s with `recursive-set`. Index the self-referencing foreign key, and narrow the starting rows with another condition when you can.
+
+### Grouped queries
+
+A condition evaluated for a whole group, in `HAVING` or in the `SELECT` or `ORDER BY` of a grouped query, reads columns of the starting row, and the group must determine each of them:
+
+- going down (`allReports`), the referenced key;
+- going up (`allManagers`), the referenced key and the link column;
+- any other column the condition itself reads with `outerRef()`.
+
+Group by these columns. Grouping by the primary key of a table covers every column of that table, but not those of a CTE or of a joined table. Otherwise PostgreSQL refuses the query: `subquery uses ungrouped column … from outer query`. A condition inside the argument or the `FILTER` of an aggregate is evaluated for each input row, so this rule does not apply to it.
+
+For a computation over the matching rows only, put the condition in `where`; this changes what an aggregate counts. For the first level only, use the direct role, such as `exists('manager')`; a row that is its own parent then matches itself.
+
+### Concurrent changes
+
+An `UPDATE` or `DELETE` walks the hierarchy of its snapshot, taken when the statement begins under `READ COMMITTED`, and at the first query of the transaction under the two stricter levels. What happens when another transaction commits a change of the hierarchy while the statement runs:
+
+| Isolation level | It changed a row in between | It changed the row being written |
+|-----------------|-----------------------------|----------------------------------|
+| `READ COMMITTED` | Not seen | PostgreSQL tests the condition again with the new version of that row and the old version of the others; the `recursive-per-row` form can write the row although it no longer matches |
+| `REPEATABLE READ` | Not seen | SQLSTATE `40001` |
+| `SERIALIZABLE` | Not seen, or `40001` when PostgreSQL detects a possible conflict between the two transactions | SQLSTATE `40001` |
+
+After a `40001`, from a statement or from the `COMMIT`, run the whole transaction again. Rows given by `RETURNING` before a failed `COMMIT` were not written.
+
+To act on the latest hierarchy and keep it unchanged until the transaction ends, run `LOCK TABLE … IN SHARE ROW EXCLUSIVE MODE` as the first statement of the transaction, on the table that holds the hierarchy, which may not be the table written. The role needs more than `SELECT` on that table, such as `UPDATE` or `DELETE`.
+
+---
+
 ## How the Planner Chooses a Strategy
 
 Nested includes keep their parent's resolved strategy; mixed strategies and includes nested under a CTE are refused (#894).

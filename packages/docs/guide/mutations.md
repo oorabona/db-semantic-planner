@@ -828,9 +828,37 @@ an ordinary update.
 | `orm.delete()` | Requires `.where()` — throws `UnsafeOperationError` without it |
 | `orm.updateAll()` | No WHERE required — explicit opt-in for full-table update |
 | `orm.deleteAll()` | No WHERE required — explicit opt-in for full-table delete |
+| Update or delete intent given to `PgAdapter` | Requires `where`, or `allowAll: true` to write every row — throws `UnsafeOperationError` otherwise |
 | `values()` / `doUpdate()` / `set()` | Column keys and value types are checked; INSERT requiredness remains database-enforced until default/serial metadata is modeled |
 
 These rules prevent silent data loss from forgotten filter conditions.
+
+`PgAdapter` applies the same rule to an intent compiled without the builders. An intent that names an undeclared table or column can get that error first:
+
+```typescript
+import { schema, UnsafeOperationError } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const blog = schema({
+  posts: { id: { type: 'integer', primaryKey: true }, title: 'string' },
+});
+const adapter = createPgCompileOnlyAdapter({ model: blog.model });
+
+let refused = false;
+try {
+  adapter.compileDelete({ type: 'delete', table: 'posts' });
+} catch (error) {
+  refused = error instanceof UnsafeOperationError;
+}
+if (!refused) throw new Error('A delete without where was compiled');
+
+const everyRow = adapter.compileDelete({
+  type: 'delete',
+  table: 'posts',
+  allowAll: true,
+});
+if (everyRow.sql !== 'DELETE FROM posts') throw new Error(everyRow.sql);
+```
 
 ---
 

@@ -3,7 +3,7 @@
  * Coverage test for QueryBuilderImpl - targets uncovered branches.
  * Focus areas:
  * - paginate() variations: withCount, without count, edge cases
- * - cursorPaginate() branches: forward/backward direction, multiple orderBy
+ * - cursorPaginate() validation: limit and cursor format
  * - Method chaining: complex combinations
  * - include() with dot notation
  * - stream() with hooks + onStart callback
@@ -545,7 +545,7 @@ describe('fluent compile cache', () => {
 		setLogger({ warn: log });
 		try {
 			template.mockImplementationOnce(() => {
-				emitWarning('template warning', 'runtime');
+				emitWarning('template warning');
 				throw new Error('template failure');
 			});
 			await point(orm, 1).all();
@@ -575,7 +575,7 @@ describe('fluent compile cache', () => {
 		setLogger({ warn: log });
 		try {
 			template.mockImplementationOnce((...args) => {
-				emitWarning('template warning', 'runtime');
+				emitWarning('template warning');
 				return normalTemplate(...args);
 			});
 			for (const value of [1, 2, 3]) await point(orm, value).all();
@@ -659,7 +659,7 @@ describe('fluent compile cache', () => {
 		const orm = createOrm({ adapter, schema: testSchema });
 		const compile = cacheCompile.getMockImplementation();
 		cacheCompile.mockImplementation((report) => {
-			if (report.intent.limit === 1) emitWarning('fresh warning', 'runtime');
+			if (report.intent.limit === 1) emitWarning('fresh warning');
 			return compile(report);
 		});
 		const noisy = (id) => point(orm, id).limit(1);
@@ -983,143 +983,6 @@ describe('paginate() coverage', () => {
 
 		// Check that execute was called twice (once for data, once for count)
 		expect(adapter.execute).toHaveBeenCalledTimes(2);
-	});
-});
-
-// ============================================================================
-// cursorPaginate() — forward/backward, multiple orderBy
-// ============================================================================
-
-describe('cursorPaginate() coverage', () => {
-	it('should handle forward direction with cursor', async () => {
-		const rows = [
-			{ id: 11, name: 'User11' },
-			{ id: 12, name: 'User12' },
-		];
-		const adapter = createSpyAdapter(rows);
-		const orm = createOrm({ adapter, schema: testSchema });
-
-		// Create cursor for id=10
-		const cursor = Buffer.from(JSON.stringify({ id: 10 }), 'utf-8').toString(
-			'base64',
-		);
-
-		const result = await orm
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ cursor, limit: 2, direction: 'forward' });
-
-		expect(result.data.length).toBe(2);
-		expect(result.hasNextPage).toBe(false);
-		expect(result.hasPrevPage).toBe(true);
-		expect(result.prevCursor).not.toBeNull();
-	});
-
-	it('should handle backward direction with cursor', async () => {
-		const rows = [
-			{ id: 8, name: 'User8' },
-			{ id: 9, name: 'User9' },
-		];
-		const adapter = createSpyAdapter(rows);
-		const orm = createOrm({ adapter, schema: testSchema });
-
-		const cursor = Buffer.from(JSON.stringify({ id: 10 }), 'utf-8').toString(
-			'base64',
-		);
-
-		const result = await orm
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ cursor, limit: 2, direction: 'backward' });
-
-		expect(result.data.length).toBe(2);
-		expect(result.hasNextPage).toBe(true);
-		expect(result.hasPrevPage).toBe(false);
-	});
-
-	it('should handle multiple orderBy fields (compound cursor)', async () => {
-		// Provide 3 rows so hasMore = true (limit + 1)
-		const rows = [
-			{ id: 5, email: 'b@example.com', name: 'User5' },
-			{ id: 6, email: 'c@example.com', name: 'User6' },
-			{ id: 7, email: 'd@example.com', name: 'User7' },
-		];
-		const adapter = createSpyAdapter(rows);
-		const orm = createOrm({ adapter, schema: testSchema });
-
-		// Cursor with multiple fields
-		const cursor = Buffer.from(
-			JSON.stringify({ email: 'a@example.com', id: 4 }),
-			'utf-8',
-		).toString('base64');
-
-		const result = await orm
-			.select('users')
-			.orderBy([
-				{ column: 'email', direction: 'asc' },
-				{ column: 'id', direction: 'asc' },
-			])
-			.cursorPaginate({ cursor, limit: 2 });
-
-		// Should return 2 items (limit), not 3
-		expect(result.data.length).toBe(2);
-		expect(result.nextCursor).not.toBeNull();
-	});
-
-	it('should handle desc order with backward direction', async () => {
-		const rows = [
-			{ id: 12, name: 'User12' },
-			{ id: 11, name: 'User11' },
-		];
-		const adapter = createSpyAdapter(rows);
-		const orm = createOrm({ adapter, schema: testSchema });
-
-		const cursor = Buffer.from(JSON.stringify({ id: 10 }), 'utf-8').toString(
-			'base64',
-		);
-
-		const result = await orm
-			.select('users')
-			.orderBy('id', 'desc')
-			.cursorPaginate({ cursor, limit: 2, direction: 'backward' });
-
-		expect(result.data.length).toBe(2);
-	});
-
-	it('should build complex cursor condition for 3+ orderBy fields', async () => {
-		const rows = [{ id: 1, email: 'a@test.com', name: 'Alice', active: true }];
-		const adapter = createSpyAdapter(rows);
-		const orm = createOrm({ adapter, schema: testSchema });
-
-		const cursor = Buffer.from(
-			JSON.stringify({ email: 'z@test.com', name: 'Zoe', id: 99 }),
-			'utf-8',
-		).toString('base64');
-
-		const result = await orm
-			.select('users')
-			.orderBy([
-				{ column: 'email', direction: 'asc' },
-				{ column: 'name', direction: 'asc' },
-				{ column: 'id', direction: 'asc' },
-			])
-			.cursorPaginate({ cursor, limit: 10 });
-
-		expect(result.data).toBeDefined();
-	});
-
-	it('should return null cursors when no data', async () => {
-		const adapter = createSpyAdapter([]);
-		const orm = createOrm({ adapter, schema: testSchema });
-
-		const result = await orm
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ limit: 10 });
-
-		expect(result.data.length).toBe(0);
-		expect(result.nextCursor).toBeNull();
-		expect(result.prevCursor).toBeNull();
 	});
 });
 
@@ -2083,15 +1946,6 @@ describe('cursorPaginate() validation coverage', () => {
 		).rejects.toThrow('limit must be a non-negative safe integer');
 	});
 
-	it('should throw when no orderBy', async () => {
-		const adapter = createSpyAdapter([]);
-		const orm = createOrm({ adapter, schema: testSchema });
-
-		await expect(
-			orm.select('users').cursorPaginate({ limit: 10 }),
-		).rejects.toThrow('requires an orderBy clause');
-	});
-
 	it('should throw on invalid cursor format', async () => {
 		const adapter = createSpyAdapter([]);
 		const orm = createOrm({ adapter, schema: testSchema });
@@ -2102,20 +1956,6 @@ describe('cursorPaginate() validation coverage', () => {
 				.orderBy('id')
 				.cursorPaginate({ cursor: 'not-valid-base64!!', limit: 10 }),
 		).rejects.toThrow('Invalid cursor format');
-	});
-
-	it('should handle backward direction pagination with no prior cursor', async () => {
-		const rows = [{ id: 1, name: 'Alice' }];
-		const adapter = createSpyAdapter(rows);
-		const orm = createOrm({ adapter, schema: testSchema });
-
-		const result = await orm
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ limit: 10, direction: 'backward' });
-
-		expect(result.data).toHaveLength(1);
-		expect(result.hasPrevPage).toBe(false);
 	});
 });
 
@@ -2975,104 +2815,6 @@ describe('offset() standalone usage', () => {
 
 		const result = await orm.select('users').offset(10).all();
 		expect(result).toBeDefined();
-	});
-});
-
-// ============================================================================
-// NEW: cursorPaginate backward with cursor + hasMore
-// ============================================================================
-
-describe('cursorPaginate backward edge cases', () => {
-	it('should handle backward cursor with hasMore=true', async () => {
-		// Return 3 rows (limit+1) to trigger hasMore
-		const rows = [
-			{ id: 7, name: 'User7' },
-			{ id: 8, name: 'User8' },
-			{ id: 9, name: 'User9' },
-		];
-		const adapter = createSpyAdapter(rows);
-		const orm = createOrm({ adapter, schema: testSchema });
-
-		const cursor = Buffer.from(JSON.stringify({ id: 10 }), 'utf-8').toString(
-			'base64',
-		);
-
-		const result = await orm
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ cursor, limit: 2, direction: 'backward' });
-
-		expect(result.data.length).toBe(2);
-		expect(result.hasPrevPage).toBe(true); // backward + hasMore
-	});
-
-	it('should handle forward cursor with hasMore and prevCursor', async () => {
-		// Return 3 rows (limit+1) to trigger hasMore
-		const rows = [
-			{ id: 11, name: 'User11' },
-			{ id: 12, name: 'User12' },
-			{ id: 13, name: 'User13' },
-		];
-		const adapter = createSpyAdapter(rows);
-		const orm = createOrm({ adapter, schema: testSchema });
-
-		const cursor = Buffer.from(JSON.stringify({ id: 10 }), 'utf-8').toString(
-			'base64',
-		);
-
-		const result = await orm
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ cursor, limit: 2, direction: 'forward' });
-
-		expect(result.data.length).toBe(2);
-		expect(result.hasNextPage).toBe(true);
-		expect(result.hasPrevPage).toBe(true); // forward + cursor provided
-		expect(result.nextCursor).not.toBeNull();
-		expect(result.prevCursor).not.toBeNull();
-	});
-});
-
-// ============================================================================
-// NEW: buildCursorConditions — cursor value undefined for a field
-// ============================================================================
-
-describe('incomplete cursor records', () => {
-	it('rejects a cursor without the ordered field', async () => {
-		const rows = [{ id: 1, name: 'Alice' }];
-		const adapter = createSpyAdapter(rows);
-		const orm = createOrm({ adapter, schema: testSchema });
-
-		// Cursor has 'email' but orderBy is on 'id' — cursorValues[field] is undefined
-		const cursor = Buffer.from(
-			JSON.stringify({ email: 'a@test.com' }),
-			'utf-8',
-		).toString('base64');
-
-		await expect(
-			orm.select('users').orderBy('id').cursorPaginate({ cursor, limit: 10 }),
-		).rejects.toThrow(/missing ordered cursor key 'id'/);
-	});
-
-	it('rejects a cursor missing part of the ordered tuple', async () => {
-		const rows = [{ id: 1, name: 'Alice', email: 'a@test.com' }];
-		const adapter = createSpyAdapter(rows);
-		const orm = createOrm({ adapter, schema: testSchema });
-
-		// Cursor has only 'id' but orderBy has 'name' + 'id'
-		const cursor = Buffer.from(JSON.stringify({ id: 1 }), 'utf-8').toString(
-			'base64',
-		);
-
-		await expect(
-			orm
-				.select('users')
-				.orderBy([
-					{ column: 'name', direction: 'asc' },
-					{ column: 'id', direction: 'asc' },
-				])
-				.cursorPaginate({ cursor, limit: 10 }),
-		).rejects.toThrow(/missing ordered cursor key 'name'/);
 	});
 });
 

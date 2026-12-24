@@ -16,6 +16,7 @@ import {
  */
 
 import {
+	Errors,
 	InvalidOperationError,
 	isSqlRaw,
 	POSTGRESQL_CAPABILITIES,
@@ -1714,6 +1715,21 @@ export function compileNqlWriteSourcePolicy(
 	return { predicate, parameters: state.parameters };
 }
 
+/**
+ * The filter of an update or a delete. An intent without one must say so with
+ * `allowAll`. The caller compiles the returned value, the one checked here.
+ */
+function authorizedWhere(
+	intent: UpdateIntent | DeleteIntent,
+): UpdateIntent['where'] {
+	const where = intent.where;
+	if (where || intent.allowAll === true) return where;
+	throw Errors.unsafeOperation(
+		intent.type,
+		'WHERE clause required. Add `where` to the intent, or `allowAll: true` to write every row.',
+	);
+}
+
 // ============================================================================
 // compileUpdate
 // ============================================================================
@@ -1727,6 +1743,7 @@ export function compileUpdate(
 	_options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
+	const where = authorizedWhere(intent);
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
@@ -1739,7 +1756,7 @@ export function compileUpdate(
 		undefined,
 		'update',
 	);
-	const whereCompiler = resolvedMutationWhere(intent.where, intent.table, deps);
+	const whereCompiler = resolvedMutationWhere(where, intent.table, deps);
 
 	const prepare = mutationValuePreparer(deps, intent.table, 'update');
 	const config: UpdateConfig = {
@@ -2039,12 +2056,13 @@ export function compileDelete(
 	_options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
+	const where = authorizedWhere(intent);
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
 
 	// Core's root condition resolver resolves the WHERE, relations included.
-	const whereCompiler = resolvedMutationWhere(intent.where, intent.table, deps);
+	const whereCompiler = resolvedMutationWhere(where, intent.table, deps);
 
 	const config: DeleteConfig = {
 		table: declaredMutationTable(deps, intent.table),

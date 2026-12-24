@@ -74,7 +74,6 @@ export function pgLockRelationForAddress(
 		)
 			emitWarning(
 				`${escapeDiagnosticText(label)} lock ignores mismatched parent schema ${escapeDiagnosticText(address.parent.schema)} for ${escapeDiagnosticText(address.kind)} ${escapeDiagnosticText(address.name)}; catalogue identity resolves ${escapeDiagnosticText(address.schema)}`,
-				'runtime',
 			);
 		return { schema: address.schema, table: address.parent.name };
 	}

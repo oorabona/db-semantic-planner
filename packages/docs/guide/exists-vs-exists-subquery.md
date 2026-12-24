@@ -294,7 +294,7 @@ Query WHERE subquery bodies support `outerRef()` for scalar comparisons, `inSubq
 
 ### Relation predicate limits
 
-Undeclared relations, missing declared keys, many-to-many traversal and recursive relation predicates refuse at `plan()`. `exists()` can join declared relations through its `include` option; arbitrary subquery joins and HAVING remain unsupported.
+Undeclared relations, missing declared keys, many-to-many traversal and the `recursive` option refuse at `plan()`. A condition on an `ancestors` or `descendants` role reads every level; see [Conditions on a Hierarchy](./includes.md#conditions-on-a-hierarchy). `exists()` can join declared relations through its `include` option; arbitrary subquery joins remain unsupported.
 
 ### JOIN-inside-subquery and HAVING-aggregate-inside-subquery
 

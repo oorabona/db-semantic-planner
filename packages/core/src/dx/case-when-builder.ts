@@ -5,7 +5,7 @@ import type {
 } from '@dbsp/types';
 import { issueValue } from '@dbsp/types/internal';
 import { coerceReference, type ReferenceLeaf } from './coerce.js';
-import { ExpressionRef } from './expressions.js';
+import { type AliasedExpressionRef, ExpressionRef } from './expressions.js';
 import { BRAND } from './symbols.js';
 
 /**
@@ -54,7 +54,7 @@ export class CaseBuilder {
 		return new ExpressionRef(intent as ExpressionIntent);
 	}
 
-	as(alias: string): ExpressionRef {
+	as<const TAlias extends string>(alias: TAlias): AliasedExpressionRef<TAlias> {
 		return this.toExpr().as(alias);
 	}
 

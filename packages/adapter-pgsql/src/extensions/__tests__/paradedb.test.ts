@@ -39,7 +39,6 @@ const db = schema({
 const orm = createOrm({
 	schema: db,
 	adapter: createPgCompileOnlyAdapter({ model: db.model }),
-	suppressDxWarnings: true,
 });
 
 type ExprRef = ReturnType<typeof score>;
@@ -191,7 +190,6 @@ describe('ParadeDB helper leaves (#1082)', () => {
 	const leafOrm = createOrm({
 		schema: leafDb,
 		adapter: createPgCompileOnlyAdapter({ model: leafDb.model }),
-		suppressDxWarnings: true,
 	});
 	const T = leafOrm.tables;
 	const select = (expr: ExpressionRef) => {

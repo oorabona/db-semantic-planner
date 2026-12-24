@@ -40,6 +40,7 @@ import {
 	some,
 	sql,
 	subquery,
+	UnsafeOperationError,
 } from '@dbsp/core';
 import { compile, isNqlInsertFromTableMissing } from '@dbsp/nql';
 import type {
@@ -3952,7 +3953,6 @@ describe('CASE expression enhancements', () => {
 		const orm = createOrm({
 			schema: testSchema,
 			adapter: createPgCompileOnlyAdapter({ model: testSchema.model }),
-			suppressDxWarnings: true,
 		});
 		const level = 'high';
 		const dump =
@@ -4643,7 +4643,6 @@ describe('typed function intent arguments (#1116)', () => {
 	const orm = createOrm({
 		schema: db,
 		adapter: createPgCompileOnlyAdapter({ model: db.model }),
-		suppressDxWarnings: true,
 	});
 	const T = orm.tables;
 	const tf = (name: string, args: readonly unknown[] | undefined) =>
@@ -5061,5 +5060,65 @@ describe('typed function intent arguments (#1116)', () => {
 			sql: 'SELECT COALESCE(upper(posts.title), $1) AS d FROM posts',
 			params: ['z'],
 		});
+	});
+});
+
+describe('whole-table authorization of NQL mutations (#1686)', () => {
+	const database = schema({
+		orders: { id: { type: 'integer', primaryKey: true }, status: 'text' },
+	});
+	const adapter = createPgCompileOnlyAdapter({ model: database.model });
+
+	it.each([
+		[
+			'delete from orders | select id',
+			'DELETE FROM orders RETURNING orders.id AS id',
+			[],
+		],
+		[
+			"update orders set status = 'closed'",
+			'UPDATE orders SET status = $1',
+			['closed'],
+		],
+	])('keeps the NQL authorization of %s', (text, sql, parameters) => {
+		const { ast } = compile(text, database.model, undefined, {
+			allowUnfilteredMutations: true,
+		});
+		const compiled = adapter.compile(ast!, { model: database.model });
+		expect([compiled.sql, compiled.parameters]).toEqual([sql, parameters]);
+	});
+
+	it.each([
+		[
+			'delete from orders',
+			'WITH written AS (DELETE FROM orders RETURNING orders.id AS id) SELECT written.* FROM written',
+		],
+		[
+			"update orders set status = 'closed'",
+			'WITH written AS (UPDATE orders SET status = $1 RETURNING orders.id AS id) SELECT written.* FROM written',
+		],
+	])('applies to %s bound to a name', (mutation, statement) => {
+		const bundle = compile(
+			`${mutation} | select id | bind written\nwritten`,
+			database.model,
+			undefined,
+			{ allowUnfilteredMutations: true },
+		).ast!;
+		expect(adapter.compile(bundle, { model: database.model }).sql).toBe(
+			statement,
+		);
+		for (const allowAll of [undefined, false]) {
+			const mutationBindings = new Map(
+				[...bundle.mutationBindings!].map(([name, intent]) => [
+					name,
+					{ ...intent, allowAll },
+				]),
+			);
+			expect(() =>
+				adapter.compile({ ...bundle, mutationBindings } as typeof bundle, {
+					model: database.model,
+				}),
+			).toThrow(UnsafeOperationError);
+		}
 	});
 });
