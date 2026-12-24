@@ -1,12 +1,12 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { schema } from '@dbsp/core';
+import { ref, schema } from '@dbsp/core';
 import { describe, expect, it, vi } from 'vitest';
 import { executeBatch } from '../batch.js';
 import { createDbConnection, type DbConnection } from '../db-connection.js';
 import type { EngineEvent } from './engine-types.js';
-import { isInsideStringLiteral, ReplEngine } from './repl-engine.js';
+import { ReplEngine } from './repl-engine.js';
 
 vi.mock('../db-connection.js', async (importOriginal) => ({
 	...(await importOriginal<typeof import('../db-connection.js')>()),
@@ -58,6 +58,48 @@ describe('ReplEngine', () => {
 		return events;
 	}
 
+	it('shows the text of an included date', async () => {
+		const definition = {
+			shops: { id: { type: 'integer', primaryKey: true } },
+			sales: {
+				id: { type: 'integer', primaryKey: true },
+				shopId: ref('shops', { inverse: 'sales' }),
+				day: 'date',
+			},
+		} as const;
+		vi.mocked(createDbConnection).mockResolvedValueOnce({
+			executeRaw: vi.fn().mockResolvedValue({
+				rows: [{ id: 1, sales_json: [{ day: '(1082,2026-01-02)' }] }],
+				columns: ['id', 'sales_json'],
+				rowCount: 1,
+				executionTimeMs: 1,
+			}),
+			ping: vi.fn().mockResolvedValue(true),
+			close: vi.fn().mockResolvedValue(undefined),
+			getPool: vi.fn(),
+			beginTransaction: vi.fn(),
+			commitTransaction: vi.fn(),
+			rollbackTransaction: vi.fn(),
+			inTransaction: false,
+			mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
+		});
+		const batch = await executeBatch({
+			schema: {
+				definition,
+				model: schema(definition).model,
+				tableNames: ['shops', 'sales'],
+			},
+			schemaPath: 'shops.schema.ts',
+			databaseUrl: 'postgres://localhost/shops',
+			queries: ['shops | select id, sales.day'],
+			format: 'json',
+		});
+		expect(batch.results[0]).toMatchObject({
+			dbSuccess: true,
+			rows: [{ id: 1, sales_json: [{ day: '2026-01-02' }] }],
+		});
+	});
+
 	it('reports a rejected .begin as an attempted database failure in batch assertions', async () => {
 		const definition = {
 			users: { id: { type: 'integer', primaryKey: true } },
@@ -69,6 +111,7 @@ describe('ReplEngine', () => {
 			executeRaw: vi.fn(),
 			ping: vi.fn().mockResolvedValue(true),
 			close: vi.fn().mockResolvedValue(undefined),
+			mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 			getPool: vi.fn(),
 			beginTransaction,
 			commitTransaction: vi.fn(),
@@ -129,6 +172,7 @@ describe('ReplEngine', () => {
 				executeRaw,
 				ping: vi.fn().mockResolvedValue(true),
 				close: vi.fn().mockResolvedValue(undefined),
+				mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 				getPool: vi.fn(),
 				beginTransaction: vi.fn(),
 				commitTransaction: vi.fn(),
@@ -797,52 +841,6 @@ describe('ReplEngine', () => {
 				}
 			}
 		}
-	});
-});
-
-describe('isInsideStringLiteral', () => {
-	it('should return false for bang outside string', () => {
-		expect(isInsideStringLiteral("insert into users set name = 'John'!")).toBe(
-			false,
-		);
-	});
-
-	it('should return true for bang inside string literal', () => {
-		expect(isInsideStringLiteral("insert into users set name = 'John!'")).toBe(
-			true,
-		);
-	});
-
-	it('should return false for bang after closed string with bang inside', () => {
-		expect(isInsideStringLiteral("insert into users set name = 'John!'!")).toBe(
-			false,
-		);
-	});
-
-	it('should return false for no string literals', () => {
-		expect(isInsideStringLiteral('update users set active = true!')).toBe(
-			false,
-		);
-	});
-
-	it('should handle escaped quotes (doubled single quotes)', () => {
-		expect(
-			isInsideStringLiteral("insert into users set name = 'O''Brien'!"),
-		).toBe(false);
-	});
-
-	it('should return true when bang is inside string with escaped quotes', () => {
-		expect(
-			isInsideStringLiteral("insert into users set name = 'O''Brien!'"),
-		).toBe(true);
-	});
-
-	it('should handle multiple string literals', () => {
-		expect(
-			isInsideStringLiteral(
-				"insert into users set name = 'Alice', email = 'alice@test.com'!",
-			),
-		).toBe(false);
 	});
 });
 

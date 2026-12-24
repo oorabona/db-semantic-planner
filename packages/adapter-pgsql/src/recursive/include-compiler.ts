@@ -28,6 +28,7 @@ import {
 	expressionQualifiedColumnRef,
 } from '../handlers/types.js';
 import { allocateScopeAlias } from '../handlers/where/exists.js';
+import { includedValueNode } from '../included-values.js';
 import {
 	requireRelationTargetColumns,
 	resolveRelationTarget,
@@ -193,10 +194,9 @@ export function compileRecursiveInclude(
 	walkQuery.larg!.targetList!.push(...identityTargets(innerAlias));
 	walkQuery.rarg!.targetList!.push(...identityTargets(innerAlias));
 	const args = resolved.columns.flatMap((column) => {
-		const value = col(walk, column.physicalName);
 		return [
 			stringConstNode(column.publicKey),
-			column.readHandling ? typeCast(value, 'text') : value,
+			includedValueNode(col(walk, column.physicalName), column),
 		];
 	});
 	for (const field of resolved.privateFields!) {

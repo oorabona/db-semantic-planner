@@ -85,6 +85,22 @@ and one that is the replica identity of its table. `verify` reports it as inform
 write the schema with `dbsp introspect`, or add the constraints you want to keep to
 `uniqueConstraints`.
 
+By default, `introspect` writes `user_name` as `userName`, and `dbCasing: 'snake_case'`
+gives `user_name` back. Some database names do not come back: `"userName"` also
+becomes `user_name`, `"Accounts"` becomes `accounts`, and `account_i_d` becomes
+`account_id`. When the new name belongs to another column of the table, or to
+another table, view or sequence of the schema, exported or not, `introspect` writes
+no file and names both. Otherwise it writes the file and warns, because a query
+cannot read such a table or column. Export with `--db-casing preserve` to use these names.
+
+A foreign key between two exported tables gives a relation to each of them, named after
+its first column and its table: `author_id` in `posts` gives `author`, and `author_posts`
+on the other table. When another foreign key could take the same name, neither gets it.
+Both take another one, built from all the columns, the table or the constraint name. So
+when you export again after adding a foreign key, a name can disappear from the file, but
+it does not move to another foreign key. In the rare case where no name is left, `introspect`
+writes no file and lists the names that it tried.
+
 A file written by `introspect --db-casing preserve` keeps the database's column
 names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.
 

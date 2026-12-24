@@ -13,6 +13,7 @@
 
 import { Box, Text, useInput, useStdin, useStdout } from 'ink';
 import React, { useEffect, useRef, useState } from 'react';
+import { readPastedStatements } from '../batch-internals.js';
 
 interface EnhancedTextInputProps {
 	/** Current value (controlled) */
@@ -329,23 +330,22 @@ export function EnhancedTextInput({
 			// Regular character input
 			if (input && !key.ctrl && !key.meta) {
 				// Detect multiline paste: input string contains line breaks.
-				// Submit every non-empty line immediately — the user pasted
-				// a block of text and expects all lines to execute.
+				// Submit every statement immediately — the user pasted
+				// a block of text and expects all of it to execute.
 				if (input.includes('\n') || input.includes('\r')) {
 					const fullText = val.slice(0, cur) + input + val.slice(cur);
-					const parts = fullText.split(/\r\n|\r|\n/);
-					const toSubmit = parts.map((l) => l.trim()).filter(Boolean);
+					const toSubmit = readPastedStatements(fullText);
 
 					if (toSubmit.length > 0) {
 						valueRef.current = '';
 						cursorRef.current = 0;
-						for (const line of toSubmit) {
-							onSubmit?.(line);
+						for (const statement of toSubmit) {
+							onSubmit?.(statement);
 						}
 						return;
 					}
 
-					// All lines were blank — clear buffer
+					// Nothing but blank lines and comments — clear buffer
 					updateValue('', 0);
 					return;
 				}

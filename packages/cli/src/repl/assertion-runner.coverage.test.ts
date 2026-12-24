@@ -18,6 +18,7 @@ import type { BatchResult } from './batch.js';
 function createResult(overrides: Partial<BatchResult>): BatchResult {
 	return {
 		query: 'test query',
+		status: 'executed',
 		success: true,
 		type: 'query',
 		...overrides,
@@ -207,7 +208,7 @@ describe('assertion-runner coverage', () => {
 	});
 
 	describe('edge cases in runAssertions', () => {
-		it('skips block when queryIndex resolves to -1', () => {
+		it('fails a block whose statement is not found', () => {
 			const results = [createResult({})];
 			const blocks = [
 				createBlock({
@@ -217,21 +218,43 @@ describe('assertion-runner coverage', () => {
 				}),
 			];
 			const summary = runAssertions(blocks, results, ['real query']);
-			expect(summary.total).toBe(0);
-			expect(summary.results).toHaveLength(0);
+			expect(summary.failed).toBe(1);
+			expect(summary.results[0]?.query).toBe('nonexistent');
 		});
 
-		it('skips block when result at index is undefined', () => {
-			// Create a sparse array scenario — results[0] is valid but results[1] isn't
+		it('fails a block whose statement did not run', () => {
 			const results = [createResult({})];
 			const blocks = [
 				createBlock({
 					queryIndex: 1,
-					assertions: [{ type: 'success', value: true, line: 2 }],
+					assertions: [
+						{ type: 'success', value: false, line: 2 },
+						{ type: 'db.success', value: false, line: 3 },
+					],
 				}),
 			];
 			const summary = runAssertions(blocks, results, ['q0', 'q1']);
-			expect(summary.total).toBe(0);
+			expect(summary).toEqual({
+				total: 2,
+				passed: 0,
+				failed: 2,
+				skipped: 0,
+				results: [
+					{
+						queryIndex: 1,
+						query: 'q1',
+						querySuccess: false,
+						passed: false,
+						assertions: (['success', 'db.success'] as const).map((type) => ({
+							type,
+							expected: false,
+							actual: undefined,
+							passed: false,
+							message: 'Not evaluated: the statement did not run',
+						})),
+					},
+				],
+			});
 		});
 
 		it('handles output.* with undefined output (falls back to empty string)', () => {

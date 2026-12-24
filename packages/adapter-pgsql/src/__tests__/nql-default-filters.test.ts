@@ -94,11 +94,11 @@ const cases = [
 		behavior: 'filters wildcard relation includes',
 		query: 'posts | select *, author.*',
 		filtered: {
-			sql: 'SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name, \'deletedAt\', __t__."deletedAt") ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts."authorId" AND __t__."deletedAt" IS NULL), \'[]\'::json) AS author_json FROM posts WHERE posts."deletedAt" IS NULL',
+			sql: 'SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."deletedAt", NULL)) AS oid), __t__."deletedAt") AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts."authorId" AND __t__."deletedAt" IS NULL), \'[]\'::json) AS author_json FROM posts WHERE posts."deletedAt" IS NULL',
 			params: [],
 		},
 		unfiltered: {
-			sql: "SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'deletedAt', __t__.\"deletedAt\") ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts.\"authorId\"), '[]'::json) AS author_json FROM posts",
+			sql: "SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'deletedAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.\"deletedAt\", NULL)) AS oid), __t__.\"deletedAt\") AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts.\"authorId\"), '[]'::json) AS author_json FROM posts",
 			params: [],
 		},
 	},
@@ -154,11 +154,11 @@ const cases = [
 		behavior: 'filters each dotted projection hop',
 		query: 'comments | select id, post.author.name',
 		filtered: {
-			sql: "SELECT comments.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'deletedAt', __t__.\"deletedAt\", 'authorId', __t__.\"authorId\") || jsonb_build_object('author', COALESCE((SELECT json_agg(jsonb_build_object('name', __t1__.name) ORDER BY __t1__.id ASC NULLS LAST) FROM users AS __t1__ WHERE __t1__.id = __t__.\"authorId\" AND __t1__.\"deletedAt\" IS NULL), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__.id = comments.\"postId\" AND __t__.\"deletedAt\" IS NULL), '[]'::json) AS post_json FROM comments WHERE comments.\"deletedAt\" IS NULL",
+			sql: 'SELECT comments.id, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'title\', __t__.title, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."deletedAt", NULL)) AS oid), __t__."deletedAt") AS text), \'authorId\', __t__."authorId") || jsonb_build_object(\'author\', COALESCE((SELECT json_agg(jsonb_build_object(\'name\', __t1__.name) ORDER BY __t1__.id ASC NULLS LAST) FROM users AS __t1__ WHERE __t1__.id = __t__."authorId" AND __t1__."deletedAt" IS NULL), \'[]\'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__.id = comments."postId" AND __t__."deletedAt" IS NULL), \'[]\'::json) AS post_json FROM comments WHERE comments."deletedAt" IS NULL',
 			params: [],
 		},
 		unfiltered: {
-			sql: "SELECT comments.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'deletedAt', __t__.\"deletedAt\", 'authorId', __t__.\"authorId\") || jsonb_build_object('author', COALESCE((SELECT json_agg(jsonb_build_object('name', __t1__.name) ORDER BY __t1__.id ASC NULLS LAST) FROM users AS __t1__ WHERE __t1__.id = __t__.\"authorId\"), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__.id = comments.\"postId\"), '[]'::json) AS post_json FROM comments",
+			sql: "SELECT comments.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'deletedAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.\"deletedAt\", NULL)) AS oid), __t__.\"deletedAt\") AS text), 'authorId', __t__.\"authorId\") || jsonb_build_object('author', COALESCE((SELECT json_agg(jsonb_build_object('name', __t1__.name) ORDER BY __t1__.id ASC NULLS LAST) FROM users AS __t1__ WHERE __t1__.id = __t__.\"authorId\"), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__.id = comments.\"postId\"), '[]'::json) AS post_json FROM comments",
 			params: [],
 		},
 	},
@@ -191,11 +191,11 @@ const cases = [
 		query:
 			'posts | select id, authorId | bind p\np | select *, author.authored.*',
 		filtered: {
-			sql: "WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts WHERE posts.\"deletedAt\" IS NULL) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'deletedAt', __t__.\"deletedAt\") || jsonb_build_object('authored', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'title', __t1__.title, 'deletedAt', __t1__.\"deletedAt\", 'authorId', __t1__.\"authorId\") ORDER BY __t1__.id ASC NULLS LAST) FROM posts AS __t1__ WHERE __t1__.\"authorId\" = __t__.id AND __t1__.\"deletedAt\" IS NULL), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\" AND __t__.\"deletedAt\" IS NULL), '[]'::json) AS author_json FROM p",
+			sql: 'WITH p AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts."deletedAt" IS NULL) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."deletedAt", NULL)) AS oid), __t__."deletedAt") AS text)) || jsonb_build_object(\'authored\', COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t1__.id, \'title\', __t1__.title, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t1__."deletedAt", NULL)) AS oid), __t1__."deletedAt") AS text), \'authorId\', __t1__."authorId") ORDER BY __t1__.id ASC NULLS LAST) FROM posts AS __t1__ WHERE __t1__."authorId" = __t__.id AND __t1__."deletedAt" IS NULL), \'[]\'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId" AND __t__."deletedAt" IS NULL), \'[]\'::json) AS author_json FROM p',
 			params: [],
 		},
 		unfiltered: {
-			sql: "WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'deletedAt', __t__.\"deletedAt\") || jsonb_build_object('authored', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'title', __t1__.title, 'deletedAt', __t1__.\"deletedAt\", 'authorId', __t1__.\"authorId\") ORDER BY __t1__.id ASC NULLS LAST) FROM posts AS __t1__ WHERE __t1__.\"authorId\" = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
+			sql: "WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'deletedAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.\"deletedAt\", NULL)) AS oid), __t__.\"deletedAt\") AS text)) || jsonb_build_object('authored', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'title', __t1__.title, 'deletedAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t1__.\"deletedAt\", NULL)) AS oid), __t1__.\"deletedAt\") AS text), 'authorId', __t1__.\"authorId\") ORDER BY __t1__.id ASC NULLS LAST) FROM posts AS __t1__ WHERE __t1__.\"authorId\" = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
 			params: [],
 		},
 	},
@@ -428,11 +428,11 @@ const cases = [
 		query:
 			"update users set name = 'x' where id = 1 | select id, name | bind users\nposts | select id, authorId | bind p\np | select *, author.*",
 		filtered: {
-			sql: 'WITH p AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts."deletedAt" IS NULL) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name, \'deletedAt\', __t__."deletedAt") ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId" AND __t__."deletedAt" IS NULL), \'[]\'::json) AS author_json FROM p',
+			sql: 'WITH p AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts."deletedAt" IS NULL) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."deletedAt", NULL)) AS oid), __t__."deletedAt") AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId" AND __t__."deletedAt" IS NULL), \'[]\'::json) AS author_json FROM p',
 			params: [],
 		},
 		unfiltered: {
-			sql: "WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'deletedAt', __t__.\"deletedAt\") ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
+			sql: 'WITH p AS (SELECT posts.id, posts."authorId" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."deletedAt", NULL)) AS oid), __t__."deletedAt") AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId"), \'[]\'::json) AS author_json FROM p',
 			params: [],
 		},
 	},
@@ -442,11 +442,11 @@ const cases = [
 		query:
 			"update users set name = 'x' where id = 1 | select id, name | bind users\nposts | select id, authorId | bind p\np | select *, author.* | where authorId in (users | select id)",
 		filtered: {
-			sql: 'WITH users(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false), p AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts."deletedAt" IS NULL) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId"), \'[]\'::json) AS author_json FROM p WHERE p."authorId" = ANY (SELECT users_subq_0.id FROM users AS users_subq_0)',
+			sql: 'WITH users(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false), p AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts."deletedAt" IS NULL) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.id, NULL)) AS oid), __t__.id) AS text), \'name\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.name, NULL)) AS oid), __t__.name) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId"), \'[]\'::json) AS author_json FROM p WHERE p."authorId" = ANY (SELECT users_subq_0.id FROM users AS users_subq_0)',
 			params: [],
 		},
 		unfiltered: {
-			sql: 'WITH users(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false), p AS (SELECT posts.id, posts."authorId" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId"), \'[]\'::json) AS author_json FROM p WHERE p."authorId" = ANY (SELECT users_subq_0.id FROM users AS users_subq_0)',
+			sql: 'WITH users(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false), p AS (SELECT posts.id, posts."authorId" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.id, NULL)) AS oid), __t__.id) AS text), \'name\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.name, NULL)) AS oid), __t__.name) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId"), \'[]\'::json) AS author_json FROM p WHERE p."authorId" = ANY (SELECT users_subq_0.id FROM users AS users_subq_0)',
 			params: [],
 		},
 	},
