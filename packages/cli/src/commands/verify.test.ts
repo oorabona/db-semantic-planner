@@ -246,7 +246,7 @@ describe('verify command live diff integration', () => {
 		await runVerify();
 
 		const stdout = readStdout(logSpy);
-		expect(stdout).toContain('Schema matches database');
+		expect(stdout).toContain('Schema drift detected (no errors)');
 		expect(stdout).toContain('1 warning(s)');
 		expect(stdout).toContain('1 info:');
 		expect(process.exitCode).toBe(0);

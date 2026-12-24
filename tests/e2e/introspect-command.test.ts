@@ -3778,7 +3778,7 @@ void dbSchema.tables.parents.child;
 				'verify',
 				await readFile(fixture.schemaFile, 'utf8'),
 			);
-			expect(verified.output).toContain('Schema matches database');
+			expect(verified.output).toContain('Schema drift detected (info only)');
 			expect(verified.status).toBe(0);
 		}, 120_000);
 
