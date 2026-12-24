@@ -1737,8 +1737,15 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			/** Every query of the connection, in order. */
 			readonly sent: string[];
 			readonly notices: string[];
-			/** Have PostgreSQL answer matching queries with this SQLSTATE. */
-			refuse(matching: Matching, code: string): void;
+			/**
+			 * Have PostgreSQL answer matching queries with this SQLSTATE, or the
+			 * client fail without one.
+			 */
+			refuse(
+				matching: Matching,
+				code: string | undefined,
+				message?: string,
+			): void;
 		}
 
 		async function onSession<T>(
@@ -1749,7 +1756,11 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			const client = await own.connect();
 			const sent: string[] = [];
 			const notices: string[] = [];
-			const refused: { matching: Matching; code: string }[] = [];
+			const refused: {
+				matching: Matching;
+				code: string | undefined;
+				message: string;
+			}[] = [];
 			client.on('notice', ({ message }) => notices.push(message ?? ''));
 			const query = client.query.bind(client) as (
 				...args: unknown[]
@@ -1766,10 +1777,11 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				const refusal = refused.find(({ matching }) =>
 					matching(sql, parameters),
 				);
-				return refusal === undefined
-					? query(...args)
+				if (refusal === undefined) return query(...args);
+				return refusal.code === undefined
+					? Promise.reject(new Error(refusal.message))
 					: query(
-							`DO $$ BEGIN RAISE EXCEPTION 'refused with ${refusal.code}' USING ERRCODE = '${refusal.code}'; END $$`,
+							`DO $$ BEGIN RAISE EXCEPTION '${refusal.message}' USING ERRCODE = '${refusal.code}'; END $$`,
 						);
 			}) as typeof client.query;
 			try {
@@ -1778,7 +1790,8 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					sent,
 					notices,
 					adapter: createPgAdapter(client, { borrowedClient: true }),
-					refuse: (matching, code) => refused.push({ matching, code }),
+					refuse: (matching, code, message = `refused with ${code}`) =>
+						refused.push({ matching, code, message }),
 				});
 			} finally {
 				client.release(true);
@@ -1847,6 +1860,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					error: {
 						name,
 						message,
+						code: (error as { code?: unknown }).code,
 						table,
 						constraints,
 						column,
@@ -2033,23 +2047,25 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 									'CHECK constraint "orders_0_check" on table "orders_0"',
 								),
 							]);
-							// The queries that only read or put back the settings are sent under an
-							// event trigger, and some extensions come with one.
-							const count = (sent: readonly string[]) =>
-								sent.filter(
-									(sql) =>
-										!/^SELECT pg_catalog\.(set_config|current_setting)\('TimeZone'/u.test(
-											sql,
-										),
-								).length;
-							return [count(result.sent), count(result.sentAlone)] as const;
+							return [result.sent.length, result.sentAlone.length] as const;
 						});
 					};
 					const [one, oneAlone] = await measure(1);
 					const [two, twoAlone] = await measure(2);
 					const [twelve, twelveAlone] = await measure(12);
-					expect([oneAlone, twoAlone, twelveAlone]).toEqual([46, 94, 304]);
-					expect([one, two, twelve]).toEqual([51, 76, 116]);
+					// Under an event trigger, which some extensions install, the settings
+					// are read once and put back after each statement.
+					const { rows } = await pool.query(
+						"SELECT 1 FROM pg_event_trigger WHERE evtenabled <> 'D'",
+					);
+					expect({
+						alone: [oneAlone, twoAlone, twelveAlone],
+						together: [one, two, twelve],
+					}).toEqual(
+						rows.length === 0
+							? { alone: [46, 94, 304], together: [51, 76, 116] }
+							: { alone: [48, 101, 331], together: [53, 78, 118] },
+					);
 					expect(two).toBeLessThan(twoAlone);
 					expect(twelve).toBeLessThan(twelveAlone);
 					expect(twelve - two).toBeLessThanOrEqual(40);
@@ -2455,19 +2471,21 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 						items: { predicates: { items_index: 'amount > 0' } },
 					});
 					await create(desired);
-					session.refuse(isGroupedRead, '42501');
+					session.refuse(isGroupedRead, '42501', 'grouped read refused');
 					session.refuse(
 						(sql, [relation]) =>
 							sql.startsWith('SELECT pg_catalog.pg_get_expr(ix.indpred') &&
 							String(relation).includes(SCHEMA),
 						code,
+						'live predicate refused',
 					);
 					const result = await bothWays(session, desired, {
 						requireExpressionCanonicalization: true,
 					});
 					expect(result.error).toMatchObject({
 						name: 'error',
-						message: `refused with ${code}`,
+						message: 'live predicate refused',
+						code,
 					});
 				}),
 		);
@@ -2522,11 +2540,13 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			);
 
 			itGrouped.each([
-				['reading', 6, 0],
-				['reading back', 2, 1],
+				['a cancellation', '57014', 'reading', 6, 0],
+				['a cancellation', '57014', 'reading back', 2, 1],
+				['an error without a code', undefined, 'reading', 6, 0],
+				['an error without a code', undefined, 'reading back', 2, 1],
 			] as const)(
-				'reports a cancellation after a refused read while %s',
-				(phase, expressions, earlierReads) =>
+				'reports %s (%s) after a refused read while %s',
+				(_name, code, phase, expressions, earlierReads) =>
 					onSession(async (session) => {
 						await create(desired(once));
 						const reads = () => session.sent.filter(isGroupedRead).length;
@@ -2538,13 +2558,17 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 							(sql) =>
 								reads() > earlierReads &&
 								sql.includes("set_config('search_path'"),
-							'57014',
+							code,
+							'restore stopped',
 						);
 						const result = await outcome(session.adapter, desired());
 						expect(result.error?.name).toBe('ExpressionGroupError');
 						expect(result.error?.message).toContain(
 							`(${phase}, ${expressions} expression text(s) to read)`,
 						);
+						expect(result.error?.causes).toEqual([
+							'PostgreSQL expression deparse failed and search_path restoration also failed',
+						]);
 					}),
 			);
 

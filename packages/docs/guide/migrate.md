@@ -595,8 +595,11 @@ The comparison sends more queries when:
 - **PostgreSQL refuses an expression.** Each check then sends up to four more queries per table for
   each of the two rounds of expressions, and compares the table with the refused expression one
   expression at a time. For a CHECK, the warning `Could not canonicalize …` names the table and the
-  constraint to correct. For a default or an index predicate, the comparison fails and the error
-  names the column or the index.
+  constraint to correct. For a default or an index predicate of the model, the comparison fails. The
+  message does not name the expression: read the `table` and `column` fields of the error for a
+  default, and its `rejectedPredicates` field for a predicate. `dbsp verify` prints the message only.
+  When PostgreSQL accepts an expression but refuses to read its own text a second time, the
+  comparison goes on and can report a difference.
 - **The role may not create temporary tables.** Nothing is sent together, and the warnings and
   refusals are the usual ones. The same holds for a session with `standard_conforming_strings` off
   when the database has a partial index and the model declares none.
