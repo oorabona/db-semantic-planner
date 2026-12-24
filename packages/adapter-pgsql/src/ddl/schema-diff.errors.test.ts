@@ -272,7 +272,9 @@ describe('compareSchemata — edge cases', () => {
 
 			const change = findChange(diff.changes, 'alter_foreign_key');
 			expect(change).toBeDefined();
-			expect(change!.details).toContain('onDelete/onUpdate/deferred changed');
+			expect(change!.details).toBe(
+				'Alter FK (user_id) — ON DELETE NO ACTION → ON DELETE CASCADE',
+			);
 			expect(change!.meta).toEqual(
 				expect.objectContaining({ previousOnDelete: 'NO ACTION' }),
 			);
@@ -335,7 +337,9 @@ describe('compareSchemata — edge cases', () => {
 
 			const change = findChange(diff.changes, 'alter_foreign_key');
 			expect(change).toBeDefined();
-			expect(change!.details).toContain('onDelete/onUpdate/deferred changed');
+			expect(change!.details).toBe(
+				'Alter FK (user_id) — ON DELETE SET NULL → ON DELETE RESTRICT',
+			);
 		});
 
 		it('should produce no change when schema has NO ACTION explicitly and db has no onDelete', () => {

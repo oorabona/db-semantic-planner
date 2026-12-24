@@ -1114,6 +1114,67 @@ describe('PostgreSQL generated managed-step manifest', () => {
 		});
 	});
 
+	it.each([
+		[
+			'a deferrable key',
+			{ deferrable: true },
+			{
+				deferrable: true,
+				initiallyDeferred: false,
+				enforced: true,
+				notValid: false,
+			},
+		],
+		[
+			'a deferred key',
+			{ deferred: true },
+			{
+				deferrable: true,
+				initiallyDeferred: true,
+				enforced: true,
+				notValid: false,
+			},
+		],
+		[
+			'a key that is not enforced',
+			{ notEnforced: true },
+			{
+				deferrable: false,
+				initiallyDeferred: false,
+				enforced: false,
+				notValid: true,
+			},
+		],
+	])(
+		'records the timing, the enforcement and the validity of %s',
+		(_label, attributes, constraint) => {
+			const step = createPgGeneratedManagedStep({
+				change: {
+					kind: 'add_foreign_key',
+					table: 'orders',
+					destructive: false,
+					details: 'foreign key with attributes',
+					meta: {
+						fk: {
+							name: 'orders_account_fk',
+							columns: ['account_id'],
+							references: { table: 'accounts', columns: ['id'] },
+							...attributes,
+						},
+					},
+				},
+				database: 'app',
+				schema: 'public',
+				stepKey: 'add-fk',
+				order: 0,
+				statements: ['ALTER TABLE orders ADD FOREIGN KEY (account_id)'],
+			});
+			expect(step.expectedDeclaration?.value).toMatchObject({
+				declaration: { kind: 'constraint', constraint },
+			});
+		},
+	);
+
 	it('records that a removed UNIQUE constraint is absent', () => {
 		expect(
 			generatedPostconditionForChange({

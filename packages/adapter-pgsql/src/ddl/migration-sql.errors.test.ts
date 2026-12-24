@@ -1214,10 +1214,9 @@ describe('generateMigrationSQL — error paths & edge cases', () => {
 				{ schemaName: 'tenant_5' },
 			);
 
-			expect(sql[0]).toContain(
-				'ALTER TABLE "tenant_5"."posts" DROP CONSTRAINT',
-			);
-			expect(sql[0]).toContain('ALTER TABLE "tenant_5"."posts" ADD CONSTRAINT');
+			expect(sql).toEqual([
+				'ALTER TABLE "tenant_5"."posts" DROP CONSTRAINT "fk_posts_user_id", ADD CONSTRAINT "fk_posts_user_id" FOREIGN KEY ("user_id") REFERENCES "tenant_5"."users" ("id") ON DELETE SET NULL;',
+			]);
 		});
 	});
 });
@@ -1349,7 +1348,7 @@ describe('foreign-key names read from the catalogue', () => {
 							columns: ['parent_id'],
 							references: { table: 'parent', columns: ['id'] },
 						},
-						live: { name, period: false, deferrableImmediate: false },
+						live: { name, period: false },
 					},
 				},
 			]);

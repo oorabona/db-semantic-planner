@@ -1,5 +1,7 @@
 import {
 	copyDeclaredExtensions,
+	describeForeignKeyProblem,
+	foreignKeyAttributeProblem,
 	readForeignKeyName,
 	recordForeignKeyName,
 } from '@dbsp/core/internal';
@@ -590,6 +592,11 @@ export function createPgPhysicalModel(
 				)
 			: undefined;
 		const foreignKeys = table.foreignKeys.map((foreignKey) => {
+			const problem = foreignKeyAttributeProblem(foreignKey);
+			if (problem !== undefined)
+				throw new Error(
+					describeForeignKeyProblem(table.name, foreignKey, problem),
+				);
 			const nameMetadata = readForeignKeyName(foreignKey);
 			const explicit =
 				physical &&
@@ -632,6 +639,15 @@ export function createPgPhysicalModel(
 						name(foreignKey.references.table),
 					columns: Object.freeze(foreignKey.references.columns.map(name)),
 				}),
+				...(foreignKey.onDeleteColumns === undefined
+					? {}
+					: {
+							onDeleteColumns: Object.freeze(
+								foreignKey.onDeleteColumns.map(
+									(column) => columnNames.get(column) ?? name(column),
+								),
+							),
+						}),
 				...(physicalFk === undefined ? {} : { name: physicalFk }),
 			});
 			return recordForeignKeyName(
@@ -1000,9 +1016,14 @@ const foreignKeyFields = {
 	columns: 'map',
 	references: 'map',
 	onDelete: 'preserve',
+	match: 'preserve',
+	onDeleteColumns: 'map',
 	onUpdate: 'preserve',
+	deferrable: 'preserve',
 	deferred: 'preserve',
+	notEnforced: 'preserve',
 	notValid: 'preserve',
+	period: 'preserve',
 } satisfies Record<keyof ForeignKeyIR, 'map' | 'preserve'>;
 const checkConstraintFields = {
 	name: 'map',

@@ -23,6 +23,13 @@ import type { Mutable } from '@dbsp/types/internal';
 import type { DbCasing } from '../adapter.js';
 import { copyDeclaredExtensions } from '../extension-declaration.js';
 import {
+	describeForeignKeyProblem,
+	type ForeignKeyAttributes,
+	foreignKeyAttributeProblem,
+	foreignKeyAttributeTypeProblem,
+	statedForeignKeyAttributes,
+} from '../foreign-key-attributes.js';
+import {
 	readForeignKeyName,
 	recordForeignKeyName,
 } from '../foreign-key-name.js';
@@ -114,8 +121,16 @@ export interface SelfRefRoles {
 export interface RefOptions {
 	/** Physical constraint name carried by this declaration. */
 	name?: string;
+	/** `MATCH FULL`: a key is entirely null or entirely set. Leave it out for `MATCH SIMPLE`. */
+	match?: 'FULL';
+	/** Whether the foreign key is deferrable; `INITIALLY IMMEDIATE` unless `deferred` is true. */
+	deferrable?: boolean;
 	/** Whether the foreign key is deferrable and initially deferred. */
 	deferred?: boolean;
+	/** Whether PostgreSQL does not check the foreign key (`NOT ENFORCED`, PostgreSQL 18 and later). */
+	notEnforced?: boolean;
+	/** Whether existing rows are left unchecked when the foreign key is added (`NOT VALID`). */
+	notValid?: boolean;
 	/** Marks a column-level ref as an explicit primary key column. */
 	isPrimaryKey?: boolean;
 	/** Target schema name (omit for same-schema references) */
@@ -136,6 +151,8 @@ export interface RefOptions {
 	// FK behavior
 	/** ON DELETE action */
 	onDelete?: OnDeleteAction;
+	/** The columns that `onDelete: 'SET NULL'` or `'SET DEFAULT'` changes. Leave it out for every column of the key. */
+	onDeleteColumns?: readonly string[];
 	/** ON UPDATE action */
 	onUpdate?: OnDeleteAction;
 
@@ -694,11 +711,8 @@ function hasExternalSchema(schemaName: string | null | undefined): boolean {
 function normalizeRefOptions<TOptions extends RefOptions>(
 	options: TOptions,
 ): TOptions {
-	if (options.deferred !== undefined && typeof options.deferred !== 'boolean') {
-		throw new SchemaValidationError(
-			"Foreign key 'deferred' must be a boolean.",
-		);
-	}
+	const problem = foreignKeyAttributeTypeProblem(options);
+	if (problem !== undefined) throw new SchemaValidationError(problem);
 	const schemaName = normalizeReferenceSchema(options.schema);
 	if (schemaName === options.schema) return options;
 
@@ -1526,6 +1540,7 @@ function getReferencedColumnType(
  * Builds a FK column + ForeignKeyIR pair from a ref definition.
  */
 function buildRefColumn(
+	tableName: string,
 	columnName: string,
 	columnDef: RefDefinition,
 	definition: SchemaDefinition,
@@ -1581,11 +1596,42 @@ function buildRefColumn(
 			...(externalSchema !== undefined ? { schema: externalSchema } : {}),
 		},
 	};
-	if (columnDef.options.onDelete) fk.onDelete = columnDef.options.onDelete;
-	if (columnDef.options.onUpdate) fk.onUpdate = columnDef.options.onUpdate;
-	if (columnDef.options.deferred) fk.deferred = true;
+	return {
+		col: col as ColumnIR,
+		fk: completeForeignKey(tableName, fk, columnDef.options, columnName),
+	};
+}
 
-	return { col: col as ColumnIR, fk: nameForeignKey(fk, columnDef.options) };
+/** The key with the actions, attributes and name of its `ref()`. */
+function completeForeignKey(
+	tableName: string,
+	fk: Mutable<ForeignKeyIR>,
+	options: RefOptions,
+	columnName?: string,
+): ForeignKeyIR {
+	if (options.onDelete) fk.onDelete = options.onDelete;
+	if (options.onUpdate) fk.onUpdate = options.onUpdate;
+	const { match, onDeleteColumns, deferrable, deferred } = options;
+	const { notEnforced, notValid } = options;
+	const attributes = {
+		...(match === undefined ? {} : { match }),
+		...(onDeleteColumns === undefined ? {} : { onDeleteColumns }),
+		...(deferrable === undefined ? {} : { deferrable }),
+		...(deferred === undefined ? {} : { deferred }),
+		...(notEnforced === undefined ? {} : { notEnforced }),
+		...(notValid === undefined ? {} : { notValid }),
+	};
+	const problem = foreignKeyAttributeProblem({ ...fk, ...attributes });
+	if (problem !== undefined)
+		throw new SchemaValidationError(
+			describeForeignKeyProblem(tableName, fk, problem),
+			tableName,
+			columnName,
+		);
+	return nameForeignKey(
+		{ ...fk, ...statedForeignKeyAttributes(attributes) },
+		options,
+	);
 }
 
 function nameForeignKey(
@@ -1652,7 +1698,12 @@ function buildColumnsForTable(
 	for (const [columnName, columnDef] of Object.entries(tableDef)) {
 		if (isRef(columnDef)) {
 			validateAutoIncrementDefault(tableName, columnName, columnDef.options);
-			const { col, fk } = buildRefColumn(columnName, columnDef, definition);
+			const { col, fk } = buildRefColumn(
+				tableName,
+				columnName,
+				columnDef,
+				definition,
+			);
 			columns.push(col);
 			foreignKeys.push(fk);
 			if (columnDef.options.isPrimaryKey) primaryKey.push(columnName);
@@ -1895,10 +1946,7 @@ function buildTableConstraints(
 					...(externalSchema !== undefined ? { schema: externalSchema } : {}),
 				},
 			};
-			if (fkRef.options.onDelete) fk.onDelete = fkRef.options.onDelete;
-			if (fkRef.options.onUpdate) fk.onUpdate = fkRef.options.onUpdate;
-			if (fkRef.options.deferred) fk.deferred = true;
-			extraForeignKeys.push(nameForeignKey(fk, fkRef.options));
+			extraForeignKeys.push(completeForeignKey(tableName, fk, fkRef.options));
 		}
 	}
 
@@ -2775,14 +2823,16 @@ export async function getSchemaFromDb<
 				onDelete?: OnDeleteAction;
 				onUpdate?: RefOptions['onUpdate'];
 				name?: string;
-				deferred?: boolean;
+				attributes: ForeignKeyAttributes;
 			}
 		>
 	>();
 	const tableLevelFkLookup = new Map<string, ForeignKeyIR[]>();
 	for (const table of model.tables.values()) {
+		// A schema cannot declare a temporal key; the model keeps it.
+		const foreignKeys = table.foreignKeys.filter((fk) => fk.period !== true);
 		const localSingletons = new Map<string, number>();
-		for (const fk of table.foreignKeys) {
+		for (const fk of foreignKeys) {
 			const column = fk.columns[0];
 			if (
 				column !== undefined &&
@@ -2804,10 +2854,10 @@ export async function getSchemaFromDb<
 				onDelete?: OnDeleteAction;
 				onUpdate?: RefOptions['onUpdate'];
 				name?: string;
-				deferred?: boolean;
+				attributes: ForeignKeyAttributes;
 			}
 		>();
-		for (const fk of table.foreignKeys) {
+		for (const fk of foreignKeys) {
 			const externalSchema = normalizeReferenceSchema(fk.references.schema);
 			const name = readForeignKeyName(fk)?.name ?? fk.name;
 			if (
@@ -2833,7 +2883,7 @@ export async function getSchemaFromDb<
 				nullable: column?.nullable ?? true,
 				unique: column?.unique ?? false,
 				...(name === undefined ? {} : { name }),
-				...(fk.deferred ? { deferred: true } : {}),
+				attributes: statedForeignKeyAttributes(fk),
 				...(fk.onDelete !== undefined ? { onDelete: fk.onDelete } : {}),
 				...(fk.onUpdate !== undefined ? { onUpdate: fk.onUpdate } : {}),
 			});
@@ -2878,7 +2928,7 @@ export async function getSchemaFromDb<
 						ref(fk.target, {
 							schema: fk.schema,
 							...(fk.name === undefined ? {} : { name: fk.name }),
-							...(fk.deferred ? { deferred: true } : {}),
+							...fk.attributes,
 							columns: [column.name],
 							references: fk.refs,
 							...(fk.onDelete !== undefined ? { onDelete: fk.onDelete } : {}),
@@ -2895,7 +2945,7 @@ export async function getSchemaFromDb<
 					nullable: fk.nullable,
 					unique: fk.unique,
 					...(fk.name === undefined ? {} : { name: fk.name }),
-					...(fk.deferred ? { deferred: true } : {}),
+					...fk.attributes,
 					...(!usesDefaultReferences ? { references: fk.refs } : {}),
 					...(fk.onDelete !== undefined && fk.onDelete !== 'NO ACTION'
 						? { onDelete: fk.onDelete }
@@ -2934,7 +2984,7 @@ export async function getSchemaFromDb<
 				ref(fk.references.table, {
 					...(externalSchema === undefined ? {} : { schema: externalSchema }),
 					...(name === undefined ? {} : { name }),
-					...(fk.deferred ? { deferred: true } : {}),
+					...statedForeignKeyAttributes(fk),
 					columns: fk.columns,
 					references: fk.references.columns,
 					...(fk.onDelete !== undefined ? { onDelete: fk.onDelete } : {}),

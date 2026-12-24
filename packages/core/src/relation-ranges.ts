@@ -70,6 +70,8 @@ export class RelationRanges {
 	/** The path of each range that an include joins. */
 	private readonly pathOf: ReadonlyMap<ResolvedRange['id'], string>;
 	private readonly byPath: ReadonlyMap<string, ResolvedRange>;
+	/** The ranges that `.join()` follows a relation path to. */
+	private readonly joinedByPath = new Map<string, ResolvedRange[]>();
 	/** The paths of the includes that a bare relation name may mean. */
 	private readonly branches = new Map<string, Set<string>>();
 
@@ -88,6 +90,11 @@ export class RelationRanges {
 		) => string | undefined,
 	) {
 		this.joined = bySource(joined);
+		for (const { path, range } of joined)
+			this.joinedByPath.set(path, [
+				...(this.joinedByPath.get(path) ?? []),
+				range,
+			]);
 		this.pathOf = new Map(included.map(({ range, path }) => [range.id, path]));
 		this.byPath = new Map(included.map(({ range, path }) => [path, range]));
 		// Two includes may follow one relation from one range: the first answers.
@@ -116,9 +123,32 @@ export class RelationRanges {
 		return this.byPath.get(path);
 	}
 
-	/** The longest leading path of an include in a name, and the column after it. */
+	/**
+	 * The one range that an include or a `.join()` follows this path to. The
+	 * alias of one of them still names that one.
+	 */
+	onPath(path: string, subject: string): ResolvedRange | undefined {
+		const included = this.at(path);
+		const ranges = [
+			...(included ? [included] : []),
+			...(this.joinedByPath.get(path) ?? []),
+		];
+		if (ranges.length < 2) return ranges[0];
+		const named = ranges.find(({ alias }) => alias === path);
+		if (named) return named;
+		throw new Error(
+			ambiguousQualifierMessage(
+				subject,
+				path,
+				ranges.map(({ alias }) => alias),
+			),
+		);
+	}
+
+	/** The longest leading relation path in a name, and the column after it. */
 	split(
 		name: string,
+		subject: string,
 	): { readonly range: ResolvedRange; readonly column: string } | undefined {
 		const first = name.indexOf('.');
 		for (
@@ -126,7 +156,7 @@ export class RelationRanges {
 			dot > first;
 			dot = name.lastIndexOf('.', dot - 1)
 		) {
-			const range = this.at(name.slice(0, dot));
+			const range = this.onPath(name.slice(0, dot), subject);
 			if (range) return { range, column: name.slice(dot + 1) };
 		}
 		return undefined;
