@@ -321,6 +321,7 @@ If a date or timestamp column can hold `infinity`, check the value before you ca
 | `notValid` | Do not check the existing rows when the foreign key is added (`NOT VALID`) |
 | `notEnforced` | Never check the foreign key (`NOT ENFORCED`, PostgreSQL 18 and later) |
 | `name` | The constraint's name in the database, exactly as written: `dbCasing` does not map it |
+| `schema` | The schema of a referenced table [outside the model](#a-table-in-another-schema); the table and `references` then take their database names |
 | `as` | Custom name for this relation direction |
 | `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
 | `roles` | Required for self-referential tables: `{ parent, children }`, plus optional names for `ancestors` and `descendants` |
@@ -399,6 +400,44 @@ again when dbsp can recreate the columns they reference with their primary key o
 - a foreign key whose referenced columns are unique only through a separate unique index fails in an empty database,
   because `generateDDL` creates the index after the foreign key
   ([#1761](https://github.com/oorabona/db-semantic-planner/issues/1761)).
+
+### A table in another schema
+
+A foreign key can reference a table that the model does not declare, in another schema. Declare it in the table options,
+with a type on its own columns. Write the referenced table and the columns in `references` with their exact database
+names: `dbCasing` does not map them. `generateDDL` accepts only names of at most 63 bytes made of ASCII letters, digits, `_` and `$`, that start with a letter or `_`. The names in `columns` stay model names.
+
+```typescript
+// doctest: typecheck
+import { ref, schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+
+const loginDb = schema(
+  {
+    loginEvents: {
+      id: { type: 'integer', primaryKey: true },
+      accountId: 'integer',
+    },
+  },
+  {
+    loginEvents: {
+      foreignKeys: [
+        ref('user_accounts', { schema: 'auth', columns: ['accountId'], references: ['account_id'] }),
+      ],
+    },
+  },
+);
+
+const loginDDL = generateDDL(
+  createPgPhysicalModel({ mode: 'logical', model: loginDb.model, schema: 'hr', dbCasing: 'snake_case' }),
+);
+expect(loginDDL).toContain(
+  'ALTER TABLE "hr"."login_events" ADD CONSTRAINT "fk_login_events_account_id" FOREIGN KEY ("account_id") REFERENCES "auth"."user_accounts" ("account_id");',
+);
+```
+
+Under `dbCasing: 'snake_case'`, `ref('userAccounts', { schema: 'auth', … })` references a table named
+`"userAccounts"`. `dbsp introspect` writes the database names.
 
 ---
 

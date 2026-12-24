@@ -3105,7 +3105,7 @@ describe('compareSchemata', () => {
 			);
 		});
 
-		it('should preserve referenced physical schema while normalizing FK casing', () => {
+		it('should keep the names of a target in another schema while normalizing FK casing', () => {
 			const schema = makeModel(
 				[
 					makeTable({
@@ -3116,7 +3116,7 @@ describe('compareSchemata', () => {
 								columns: ['tenantUserId'],
 								references: {
 									schema: 'authData',
-									table: 'tenantUsers',
+									table: 'tenant_users',
 									columns: ['id'],
 								},
 							},
@@ -3150,6 +3150,66 @@ describe('compareSchemata', () => {
 			expect(diff.changes).toEqual([]);
 		});
 
+		it('should diff a target in another schema whose table name needs the casing (#1522)', () => {
+			const model = (table: string, column: string, target: string) =>
+				makeModel([
+					makeTable({
+						name: table,
+						columns: [makeCol({ name: column, type: 'uuid' })],
+						foreignKeys: [
+							{
+								columns: [column],
+								references: {
+									schema: 'auth',
+									table: target,
+									columns: ['id'],
+								},
+							},
+						],
+					}),
+				]);
+
+			const diff = compareSnakeCase(
+				model('apiTokens', 'tenantUserId', 'tenantUsers'),
+				model('api_tokens', 'tenant_user_id', 'tenant_users'),
+			);
+
+			expect(diff.changes.map(({ kind }) => kind).sort()).toEqual([
+				'add_foreign_key',
+				'drop_foreign_key',
+			]);
+		});
+
+		it('should diff a target in another schema whose column needs the casing (#1522)', () => {
+			const model = (table: string, column: string, target: string) =>
+				makeModel([
+					makeTable({
+						name: table,
+						columns: [makeCol({ name: column, type: 'uuid' })],
+						foreignKeys: [
+							{
+								columns: [column],
+								references: {
+									schema: 'auth',
+									table: 'users',
+									columns: [target],
+								},
+							},
+						],
+					}),
+				]);
+
+			const diff = compareSnakeCase(
+				model('apiTokens', 'userId', 'AccountID'),
+				model('api_tokens', 'user_id', 'account_id'),
+			);
+
+			expect(diff.changes.map(({ kind }) => kind).sort()).toEqual([
+				'add_foreign_key',
+				'drop_foreign_key',
+			]);
+		});
+
 		it('should diff when only referenced physical schema casing differs', () => {
 			const schema = makeModel([
 				makeTable({
@@ -3160,7 +3220,7 @@ describe('compareSchemata', () => {
 							columns: ['tenantUserId'],
 							references: {
 								schema: 'authData',
-								table: 'tenantUsers',
+								table: 'tenant_users',
 								columns: ['id'],
 							},
 						},
