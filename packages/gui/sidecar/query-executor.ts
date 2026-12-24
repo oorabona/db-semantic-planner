@@ -6,6 +6,7 @@
  * fetchMore: loads the next page of a paginated result set via OFFSET/LIMIT.
  */
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+import { showIncludedValues } from '@dbsp/adapter-pgsql/internal';
 import { extractPseudoColumnKeywords, plan } from '@dbsp/core';
 import { compile as compileNql } from '@dbsp/nql';
 import type { Pool } from 'pg';
@@ -46,6 +47,8 @@ interface QueryResponse {
 
 // ── Pagination state ─────────────────────────────────────────────
 
+type IncludePayloads = Parameters<typeof showIncludedValues>[1];
+
 interface PageState {
 	readonly sql: string;
 	readonly sqlParams: readonly unknown[];
@@ -58,6 +61,8 @@ interface PageState {
 	readonly keysetColumn: string | null;
 	/** Last seen value of keysetColumn for keyset pagination. */
 	lastKeysetValue: unknown;
+	/** How the compiled SQL returns included rows. */
+	includes: IncludePayloads;
 }
 
 /** Maximum number of cursors kept in memory. Oldest evicted first. */
@@ -162,6 +167,7 @@ async function executePaginated(
 	sqlParams: readonly unknown[],
 	maxRows: number,
 	offset: number,
+	includes?: IncludePayloads,
 ): Promise<{
 	rows: Record<string, unknown>[];
 	columns: string[];
@@ -180,6 +186,7 @@ async function executePaginated(
 	const columns = result.fields?.map((f) => f.name) ?? [];
 	const hasMore = allRows.length > maxRows;
 	const rows = hasMore ? allRows.slice(0, maxRows) : allRows;
+	showIncludedValues(rows, includes);
 
 	return { rows, columns, durationMs, hasMore };
 }
@@ -215,6 +222,7 @@ export async function handleExecuteSQL(
 				currentOffset: maxRows,
 				columns,
 				createdAt: Date.now(),
+				includes: undefined,
 				keysetColumn: keysetCol,
 				lastKeysetValue: keysetCol
 					? rows[rows.length - 1]?.[keysetCol]
@@ -272,6 +280,7 @@ export async function handleExecuteNQL(
 	let sql: string;
 	let sqlParams: readonly unknown[];
 	let planReport: unknown;
+	let includes: IncludePayloads;
 	let isQuery = false;
 
 	if (compiled.query) {
@@ -281,6 +290,7 @@ export async function handleExecuteNQL(
 		const compiledQuery = adapter.compile(report, { model });
 		sql = compiledQuery.sql;
 		sqlParams = compiledQuery.parameters;
+		includes = compiledQuery.hydrationPlan?.includePayloads;
 		planReport = report;
 		isQuery = true;
 	} else if (compiled.setOperation) {
@@ -324,6 +334,7 @@ export async function handleExecuteNQL(
 			sqlParams,
 			maxRows,
 			0,
+			includes,
 		);
 
 		let cursorId: string | undefined;
@@ -339,6 +350,7 @@ export async function handleExecuteNQL(
 				currentOffset: maxRows,
 				columns,
 				createdAt: Date.now(),
+				includes,
 				keysetColumn: keysetCol,
 				lastKeysetValue: keysetCol
 					? rows[rows.length - 1]?.[keysetCol]
@@ -423,6 +435,7 @@ export async function handleFetchMore(
 		columns = result.fields?.map((f) => f.name) ?? [];
 		hasMore = allRows.length > maxRows;
 		rows = hasMore ? allRows.slice(0, maxRows) : allRows;
+		showIncludedValues(rows, state.includes);
 	} else {
 		({ rows, columns, durationMs, hasMore } = await executePaginated(
 			pool,
@@ -430,6 +443,7 @@ export async function handleFetchMore(
 			state.sqlParams,
 			maxRows,
 			state.currentOffset,
+			state.includes,
 		));
 	}
 

@@ -489,7 +489,7 @@ projected_authors
 				title: 'Getting Started with TypeScript',
 				content: 'TypeScript is awesome...',
 				authorId: 1,
-				createdAt: '2024-01-15T10:00:00',
+				createdAt: new Date('2024-01-15T10:00:00'),
 				published: true,
 			},
 			{
@@ -497,7 +497,7 @@ projected_authors
 				title: 'Advanced TypeScript Patterns',
 				content: 'Let us explore advanced patterns...',
 				authorId: 1,
-				createdAt: '2024-02-20T14:30:00',
+				createdAt: new Date('2024-02-20T14:30:00'),
 				published: true,
 			},
 			{
@@ -505,7 +505,7 @@ projected_authors
 				title: 'Draft: React Best Practices',
 				content: 'Work in progress...',
 				authorId: 1,
-				createdAt: '2024-04-01T11:00:00',
+				createdAt: new Date('2024-04-01T11:00:00'),
 				published: false,
 			},
 		];
@@ -541,7 +541,7 @@ projected_authors
 		const rows = await query.all();
 
 		expect(dump.sql).toBe(
-			"WITH projected_authors AS (SELECT authors.id, authors.name FROM nql_params_e2e.authors WHERE authors.id = $1 OR authors.id = $2) SELECT projected_authors.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'content', __t__.content, 'authorId', __t__.author_id, 'published', __t__.published, 'createdAt', __t__.created_at) ORDER BY __t__.id ASC NULLS LAST) FROM nql_params_e2e.posts AS __t__ WHERE __t__.author_id = projected_authors.id), '[]'::json) AS posts_json FROM projected_authors ORDER BY projected_authors.id ASC",
+			"WITH projected_authors AS (SELECT authors.id, authors.name FROM nql_params_e2e.authors WHERE authors.id = $1 OR authors.id = $2) SELECT projected_authors.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'content', __t__.content, 'authorId', __t__.author_id, 'published', __t__.published, 'createdAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.created_at, NULL)) AS oid), __t__.created_at) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM nql_params_e2e.posts AS __t__ WHERE __t__.author_id = projected_authors.id), '[]'::json) AS posts_json FROM projected_authors ORDER BY projected_authors.id ASC",
 		);
 		const alice = rows.find((row) => row.id === 1);
 		expect(alice?.posts).toHaveLength(3);
@@ -587,7 +587,7 @@ projected_authors
 		const rows = await query.all();
 
 		expect(dump.sql).toBe(
-			"WITH projected_authors AS (SELECT authors.id, authors.name FROM nql_params_e2e.authors WHERE authors.id = $1 OR authors.id = $2) SELECT projected_authors.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'content', __t__.content, 'authorId', __t__.author_id, 'published', __t__.published, 'createdAt', __t__.created_at) || jsonb_build_object('comments', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'postId', __t1__.post_id, 'authorName', __t1__.author_name, 'content', __t1__.content, 'createdAt', __t1__.created_at) ORDER BY __t1__.id ASC NULLS LAST) FROM nql_params_e2e.comments AS __t1__ WHERE __t1__.post_id = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM nql_params_e2e.posts AS __t__ WHERE __t__.author_id = projected_authors.id), '[]'::json) AS posts_json FROM projected_authors",
+			"WITH projected_authors AS (SELECT authors.id, authors.name FROM nql_params_e2e.authors WHERE authors.id = $1 OR authors.id = $2) SELECT projected_authors.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'content', __t__.content, 'authorId', __t__.author_id, 'published', __t__.published, 'createdAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.created_at, NULL)) AS oid), __t__.created_at) AS text)) || jsonb_build_object('comments', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'postId', __t1__.post_id, 'authorName', __t1__.author_name, 'content', __t1__.content, 'createdAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t1__.created_at, NULL)) AS oid), __t1__.created_at) AS text)) ORDER BY __t1__.id ASC NULLS LAST) FROM nql_params_e2e.comments AS __t1__ WHERE __t1__.post_id = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM nql_params_e2e.posts AS __t__ WHERE __t__.author_id = projected_authors.id), '[]'::json) AS posts_json FROM projected_authors",
 		);
 		if (dump.plan === undefined) throw new Error('Expected a query plan');
 		expect(

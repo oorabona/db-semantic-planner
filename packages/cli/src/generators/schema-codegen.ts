@@ -5,6 +5,7 @@
  * Used by `dbsp introspect` to create dbsp.schema.ts from a database.
  */
 
+import { createHash } from 'node:crypto';
 import {
 	canGenerateCreateIndex,
 	generateCreateIndex,
@@ -447,102 +448,113 @@ function hierarchyRoles(column: string) {
 	return { parent, children: parent === 'parent' ? 'children' : `${parent}s` };
 }
 
+/** A name that depends on this foreign key only, for when the others are taken. */
+function lastName(
+	name: string,
+	table: string,
+	constraint: string,
+	side: string,
+): string {
+	const identity = JSON.stringify([table, constraint, side]);
+	return `${name}_${createHash('sha256').update(identity).digest('hex').slice(0, 8)}`;
+}
+
+function roleNames(
+	role: 'parent' | 'children',
+	column: string,
+	source: { readonly name: string; readonly table: string },
+	constraint = column,
+): readonly string[] {
+	const name = hierarchyRoles(column)[role];
+	const constraintName = `${wordOf(constraint)}_${role}`;
+	return [
+		name,
+		`${name}_ref`,
+		`${name}_${source.table}`,
+		constraintName,
+		lastName(constraintName, source.name, constraint, role),
+	].map(relationName);
+}
+
+/** join() refuses other characters, which a constraint name may have. */
+function wordOf(constraint: string): string {
+	return constraint.replace(/[^\w$]/g, '_');
+}
+
+/** A dot separates relations in a path. */
+function relationName(name: string): string {
+	return name.replaceAll('.', '_') || 'relation';
+}
+
+/** Names that the export gives to the roles of a hierarchy only. */
+const ROLES_ONLY: ReadonlySet<string> = new Set(['prototype', '_type']);
+
 type ForeignKeyRelationNames =
 	| { local: string; inverse: string }
 	| { parent: string; children: string };
 
+/**
+ * Name the relations of the exported foreign keys.
+ *
+ * Every relation has a list of possible names, built from its own foreign key. It
+ * takes the first one that no other relation of the table has in its list. So a
+ * foreign key added later can take a name away from a relation, and never gives
+ * that name to another one.
+ */
 function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
-	const tables = [...model.tables.values()].sort((a, b) =>
-		a.name.localeCompare(b.name),
-	);
-	// These spellings were skipped only by the FK alias allocator.
-	const aliasReservations = new Set(['prototype', '_type']);
-	type NamePool = { used: Set<string>; nextSuffix: Map<string, number> };
+	type Claim = {
+		names: ReadonlySet<string>;
+		reserved: ReadonlySet<string>;
+		assign: (name: string) => void;
+	};
 	const scopes = new Map(
-		tables.map((table) => {
-			const reserved = [
-				'*',
-				...Object.getOwnPropertyNames(Object.prototype),
-				...table.columns.map(({ name }) => generatedName(name, options)),
-			];
-			return [
-				table.name,
-				{
-					table: generatedName(table.name, options),
-					previous: {
-						used: new Set([...reserved, ...aliasReservations]),
-						nextSuffix: new Map<string, number>(),
-					},
-					used: new Set([
-						...reserved,
-						'truncate',
-						'vacuum',
-						'storageSize',
-						'alterColumn',
-						'indexes',
-					]),
-					nextSuffix: new Map<string, number>(),
-					shortcuts: new Set<string>(),
-				},
-			];
-		}),
+		[...model.tables.values()].map((table) => [
+			table.name,
+			{
+				name: table.name,
+				table: generatedName(table.name, options),
+				reserved: new Set([
+					'*',
+					...Object.getOwnPropertyNames(Object.prototype),
+					...table.columns.map(({ name }) => generatedName(name, options)),
+					'truncate',
+					'vacuum',
+					'storageSize',
+					'alterColumn',
+					'indexes',
+					// The relations of a hierarchy
+					'ancestors',
+					'descendants',
+				]),
+				shortcuts: new Set<string>(),
+				claims: [] as Claim[],
+			},
+		]),
 	);
 	type Scope = NonNullable<ReturnType<typeof scopes.get>>;
-	const relationKeys = new Set<string>();
-	const reserve = (scope: Scope, name: string) => {
-		scope.used.add(name);
-		relationKeys.add(`${scope.table}.${name}`);
-	};
-	const occupied = (scope: Scope, name: string) =>
-		scope.used.has(name) || relationKeys.has(`${scope.table}.${name}`);
-	const availableName = (
-		pool: NamePool,
-		base: string,
-		isTaken: (name: string) => boolean,
-	): string => {
-		if (!isTaken(base)) return base;
-		let suffix = pool.nextSuffix.get(base) ?? 1;
-		let name: string;
-		do {
-			name = `${base}_ref${suffix === 1 ? '' : suffix}`;
-			suffix++;
-		} while (isTaken(name));
-		pool.nextSuffix.set(base, suffix);
-		return name;
-	};
-	const previousName = (scope: Scope, base: string): string => {
-		const pool = scope.previous;
-		const name = availableName(pool, base, (value) => pool.used.has(value));
-		pool.used.add(name);
-		return name;
-	};
+	const claim = (
+		scope: Scope,
+		names: readonly string[],
+		reserved: ReadonlySet<string>,
+		assign: (name: string) => void,
+	) =>
+		scope.claims.push({
+			names: new Set(names),
+			reserved,
+			assign,
+		});
 	const names = new Map<
 		TableIR['foreignKeys'][number],
 		ForeignKeyRelationNames
 	>();
-	const hierarchyForeignKeys: {
-		fk: TableIR['foreignKeys'][number];
-		source: Scope;
-		column: string;
-	}[] = [];
-	const namedForeignKeys: {
-		fk: TableIR['foreignKeys'][number];
-		source: Scope;
-		target: Scope;
-		base: string;
-	}[] = [];
-	for (const table of tables) {
+	const stemOf = (column: string) =>
+		generatedName(column, options).replace(/(?:Id|_id)$/, '');
+	for (const table of model.tables.values()) {
 		const source = scopes.get(table.name);
 		if (!source) continue;
 		const counts = new Map<string, number>();
 		const constraints = new Set(tableLevelForeignKeys(table));
-		const foreignKeys = table.foreignKeys.map((fk) => ({
-			fk,
-			name: readForeignKeyName(fk)?.name ?? fk.name,
-		}));
-		for (const { fk, name } of foreignKeys.sort((a, b) =>
-			(a.name ?? '').localeCompare(b.name ?? ''),
-		)) {
+		for (const fk of table.foreignKeys) {
 			if (fk.references.schema !== undefined) continue;
 			const target = scopes.get(fk.references.table);
 			const column = fk.columns[0];
@@ -551,101 +563,121 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 				fk.references.table,
 				(counts.get(fk.references.table) ?? 0) + 1,
 			);
-			const base = generatedName(column, options).replace(/(?:Id|_id)$/, '');
-			const self = fk.references.table === table.name;
+			const constraint = readForeignKeyName(fk)?.name ?? fk.name;
+			const base = stemOf(column);
+			const stem = fk.columns.map(stemOf).join('_');
+			const self = target === source;
 			if (self && !constraints.has(fk)) {
-				const { parent, children } = hierarchyRoles(column);
-				for (const role of [parent, children, 'ancestors', 'descendants']) {
-					source.previous.used.add(role);
+				const roles = hierarchyRoles(column);
+				names.set(fk, roles);
+				for (const role of ['parent', 'children'] as const) {
+					claim(
+						source,
+						roleNames(role, column, source, constraint),
+						new Set(),
+						(chosen) => {
+							roles[role] = chosen;
+						},
+					);
 				}
-				reserve(source, 'ancestors');
-				reserve(source, 'descendants');
-				hierarchyForeignKeys.push({ fk, source, column });
-			} else if (name && !self) {
-				namedForeignKeys.push({ fk, source, target, base });
-			} else if (fk.columns.length > 1 || fk.references.columns.length > 1) {
-				// Core reloads a composite constraint without aliases using the
-				// logical first column and source table for its two names.
-				reserve(source, base);
-				reserve(target, source.table);
-			} else if (!constraints.has(fk)) {
-				reserve(source, base);
-				reserve(target, `${base}_${source.table}`);
+			} else if (self && fk.columns.length === 1) {
+				// Another key shares its column, so listAncestors() could not tell
+				// which one to follow. It has no relation, and keeps its names from
+				// the other keys: it had them when it was alone.
+				for (const role of ['parent', 'children'] as const)
+					for (const name of roleNames(role, column, source, constraint))
+						source.reserved.add(name);
+			} else if (constraint) {
+				const aliases = { local: '', inverse: '' };
+				names.set(fk, aliases);
+				const word = wordOf(constraint);
+				const local = [
+					base,
+					`${base}_ref`,
+					stem,
+					`${stem}_ref`,
+					`${stem}_${target.table}`,
+					word,
+					lastName(word, table.name, constraint, 'local'),
+				]
+					.map(relationName)
+					.filter((name) => !ROLES_ONLY.has(name));
+				claim(source, local, source.shortcuts, (chosen) => {
+					aliases.local = chosen;
+				});
+				// Without aliases, core names the inverse of a composite key to its own
+				// table after the table.
+				const inverse = self ? source.table : `${base}_${source.table}`;
+				claim(
+					target,
+					[
+						inverse,
+						`${inverse}_ref`,
+						`${stem}_${source.table}`,
+						`${stem}_${source.table}_ref`,
+						`${word}_${source.table}`,
+						lastName(
+							`${word}_${source.table}`,
+							table.name,
+							constraint,
+							'inverse',
+						),
+					].map(relationName),
+					target.shortcuts,
+					(chosen) => {
+						aliases.inverse = chosen;
+					},
+				);
+			} else {
+				// Core names these relations when it loads the schema.
+				const composite =
+					fk.columns.length > 1 || fk.references.columns.length > 1;
+				if (!composite && constraints.has(fk)) continue;
+				source.reserved.add(base);
+				target.reserved.add(
+					composite ? source.table : `${base}_${source.table}`,
+				);
 			}
 		}
-		for (const [target, count] of counts) {
-			if (target !== table.name && count > 1) {
-				source.shortcuts.add(generatedName(target, options));
-				scopes.get(target)?.shortcuts.add(source.table);
-			}
+		// The name of the other table could mean any of these relations.
+		for (const [name, count] of counts) {
+			const target = scopes.get(name);
+			if (target === undefined || target === source || count < 2) continue;
+			source.shortcuts.add(target.table);
+			target.shortcuts.add(source.table);
 		}
 	}
-	for (const scope of scopes.values()) {
-		for (const shortcut of scope.shortcuts) scope.previous.used.add(shortcut);
-	}
-
-	// Reserve every admissible name the generator used to emit before repairing
-	// any others. Shortcuts guide allocation, while only real claims can force
-	// a hierarchy role to change.
-	const repairs: (() => void)[] = [];
-	const retain = (
-		scope: Scope,
-		previous: string,
-		assign: (name: string) => void,
-		reserved?: ReadonlySet<string>,
-	) => {
-		if (previous && !previous.includes('.') && !occupied(scope, previous)) {
-			reserve(scope, previous);
-			return;
-		}
-		repairs.push(() => {
-			const base = previous.replaceAll('.', '_') || 'relation';
-			const name = availableName(
-				scope,
-				base,
-				(value) => occupied(scope, value) || (reserved?.has(value) ?? false),
+	for (const { name: table, reserved: taken, claims } of scopes.values()) {
+		const holders = new Map<string, number>();
+		for (const { names: possible } of claims)
+			for (const name of possible)
+				holders.set(name, (holders.get(name) ?? 0) + 1);
+		// Exports before this rule numbered a name that was taken: owner_ref2, when
+		// owner was not free. Such a name must not reach another foreign key when the
+		// schema is exported again.
+		const wasNumbered = (name: string, reserved: ReadonlySet<string>) => {
+			const base = /^(.*)_ref\d+$/.exec(name)?.[1];
+			if (base === undefined) return false;
+			const count = holders.get(base) ?? 0;
+			return (
+				count > 1 || (count === 1 && (taken.has(base) || reserved.has(base)))
 			);
-			reserve(scope, name);
-			assign(name);
-		});
-	};
-	for (const { fk, source, column } of hierarchyForeignKeys) {
-		const roles = hierarchyRoles(column);
-		names.set(fk, roles);
-		retain(source, roles.parent, (name) => {
-			roles.parent = name;
-		});
-		retain(source, roles.children, (name) => {
-			roles.children = name;
-		});
-	}
-	for (const { fk, source, target, base } of namedForeignKeys) {
-		const aliases = {
-			local: previousName(source, base),
-			inverse: previousName(target, `${base}_${source.table}`),
 		};
-		names.set(fk, aliases);
-		retain(
-			source,
-			aliases.local,
-			(name) => {
-				aliases.local = name;
-			},
-			aliasReservations,
-		);
-		retain(
-			target,
-			aliases.inverse,
-			(name) => {
-				aliases.inverse = name;
-			},
-			aliasReservations,
-		);
+		for (const { names: possible, reserved, assign } of claims) {
+			const name = [...possible].find(
+				(candidate) =>
+					holders.get(candidate) === 1 &&
+					!taken.has(candidate) &&
+					!reserved.has(candidate) &&
+					!wasNumbered(candidate, reserved),
+			);
+			if (name === undefined)
+				throw new Error(
+					`No relation name is left on table ${JSON.stringify(table)} for one of its foreign keys. These names are not free: ${[...possible].join(', ')}. Rename the constraint of the foreign key: the last name comes from it.`,
+				);
+			assign(name);
+		}
 	}
-	for (const scope of scopes.values()) {
-		for (const shortcut of scope.shortcuts) scope.used.add(shortcut);
-	}
-	for (const repair of repairs) repair();
 	return names;
 }
 
