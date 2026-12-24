@@ -143,12 +143,15 @@ When the schema declares a partitioned table and its partitions, the plan treats
 changes together:
 
 - **Column added, removed, or given another type or collation.** A partition has the
-  columns of its parent, so the change is planned on the parent only and reaches every
-  partition, even one that the schema declares differently. Declare the column the same
-  way on both: PostgreSQL refuses a different one.
+  columns of its parent, so the change of the parent reaches every partition, even one
+  that the schema declares differently. The same change on a partition is left out of the
+  plan. A different one stays in it, and PostgreSQL refuses it: declare the column the
+  same way on both.
 - **Index, primary key, `UNIQUE`, `CHECK`, foreign key, `NOT NULL`.** The plan has one
   statement per table. It adds them to the partitions first, so that PostgreSQL attaches
-  them to those of the parent, and removes them from the parent first.
+  them to those of the parent, and removes them from the parent first. A foreign key that
+  a partition adds under the name of one that its parent replaces comes after the
+  replacement.
 - **Default.** A default belongs to each table. The one of the parent is set with
   `ALTER TABLE ONLY`, and each partition keeps its own until the schema declares another.
   A partition that the schema does not declare then keeps its old default too: a row
@@ -156,8 +159,9 @@ changes together:
   directly into that partition takes the old one. When the schema declares none of the
   partitions, the new default of the parent goes to all of them.
 
-A foreign key that a partition has through its parent counts as declared on the
-partition. Identity columns are compared table by table.
+A foreign key that a partition has through its parent counts for the same one declared on
+the partition, unless it has a clause that a declaration cannot state, such as
+`MATCH FULL`. Identity columns are compared table by table.
 
 When the parent loses an index or a constraint that a partition has only through it, and
 the schema still declares it on the partition, the next comparison plans it there. A

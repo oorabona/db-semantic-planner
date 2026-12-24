@@ -1847,6 +1847,37 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 			expect(await migrate(diff)).toBeUndefined();
 		});
 
+		it('keeps the order of independent foreign keys on an ordinary table', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.people (id integer PRIMARY KEY)',
+					'CREATE TABLE $S.employees (manager integer, mentor integer)',
+					'ALTER TABLE $S.employees ADD CONSTRAINT fk_employees_manager FOREIGN KEY (manager) REFERENCES $S.people (id)',
+					'CREATE INDEX idx_employees_manager ON $S.employees (manager)',
+					'CREATE INDEX idx_employees_mentor ON $S.employees (mentor)',
+					'INSERT INTO $S.people VALUES (1)',
+					'INSERT INTO $S.employees VALUES (1, 1)',
+				].map(at),
+			);
+			const to = { table: 'people', columns: ['id'] };
+			const diff = await compare([
+				table('people', [id], { primaryKey: 'id' }),
+				table('employees', [integer('manager'), integer('mentor')], {
+					foreignKeys: [
+						{ columns: ['manager'], references: to, onDelete: 'CASCADE' },
+						{ columns: ['mentor'], references: to, onDelete: 'RESTRICT' },
+					],
+				}),
+			]);
+			expect(await migrate(diff)).toBeUndefined();
+			await expect(executeDdl([at('DELETE FROM $S.people')])).rejects.toThrow(
+				'violates',
+			);
+			expect(await rows('SELECT manager, mentor FROM $S.employees')).toEqual([
+				{ manager: 1, mentor: 1 },
+			]);
+		});
+
 		describe('a foreign key that the partition inherits', () => {
 			const columns = [id, integer('ref')];
 			const fk = (fields: object = {}) => ({
@@ -1948,6 +1979,37 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
 				expect(await actions()).toEqual(before);
 			});
+
+			it.each([
+				['MATCH FULL', {}],
+				['ON DELETE SET NULL (ref)', {}],
+				['', { notValid: true }],
+			])(
+				'has the replacement of %s on the parent only once (%o)',
+				async (clause, parent) => {
+					// Before version 18 a partitioned table has no NOT VALID foreign key.
+					const [version] = (await rows(
+						"SELECT current_setting('server_version_num')::int AS number",
+					)) as { number: number }[];
+					if ('notValid' in parent && version!.number < 180000) return;
+					await inherited(clause);
+					const cascade = { onDelete: 'CASCADE' } as const;
+					const tables = trees(fk({ ...cascade, ...parent }), fk(cascade));
+					expect(await migrate(await compare(tables))).toBeUndefined();
+					expect(
+						await rows(
+							"SELECT conrelid::regclass::text AS name, confdeltype::text AS action, convalidated FROM pg_constraint WHERE contype = 'f' AND connamespace = '$S'::regnamespace ORDER BY 1, 2",
+						),
+					).toEqual([
+						{ name: `${target}.l`, action: 'c', convalidated: true },
+						{
+							name: `${target}.p`,
+							action: 'c',
+							convalidated: !('notValid' in parent),
+						},
+					]);
+				},
+			);
 
 			it('gets none of its own while the removal on the parent is left out', async () => {
 				await inherited('');

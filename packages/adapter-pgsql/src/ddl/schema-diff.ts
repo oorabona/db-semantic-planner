@@ -1132,12 +1132,13 @@ function repeatsParentChange(
 	const column = change.meta?.column as ColumnIR | undefined;
 	const parentColumn = parent.meta?.column as ColumnIR | undefined;
 	if (column === undefined || parentColumn === undefined) return false;
+	// Equal as the plan writes them, or as the same type of `public`.
 	const sameType =
-		dbTypesEqual(
-			renderColumnDbType(column, targetSchema, { qualifyTargetPublic: true }),
-			renderColumnDbType(parentColumn, targetSchema, {
-				qualifyTargetPublic: true,
-			}),
+		[false, true].some((qualifyTargetPublic) =>
+			dbTypesEqual(
+				renderColumnDbType(column, targetSchema, { qualifyTargetPublic }),
+				renderColumnDbType(parentColumn, targetSchema, { qualifyTargetPublic }),
+			),
 		) && column.collation === parentColumn.collation;
 	if (change.kind !== 'add_column') return sameType;
 	const rest = ({
@@ -1176,15 +1177,20 @@ function withInheritedForeignKey(
 ): SchemaChange | undefined {
 	if (
 		change.kind !== 'add_foreign_key' ||
-		catalog?.inheritedForeignKeys === undefined
+		catalog === undefined ||
+		catalog.ancestors.length === 0
 	)
 		return change;
 	const fk = change.meta?.fk as ForeignKeyIR;
 	const definition = foreignKeyDefinition(fk, comparedSchema);
 	const isDeclared = (candidate: ForeignKeyIR) =>
 		foreignKeyDefinition(candidate, comparedSchema) === definition;
-	const inherited = catalog.inheritedForeignKeys.filter(isDeclared);
+	const allInherited = catalog.inheritedForeignKeys ?? [];
+	const inherited = allInherited.filter(isDeclared);
+	const addedName = fk.name ?? pgForeignKeyName(change.table, fk.columns);
+	const nameIsTaken = allInherited.some(({ name }) => name === addedName);
 	let followsDestructiveChange = false;
+	let needsNameOfReplaced = false;
 	const ancestorChanges = catalog.ancestors
 		.filter((ancestor) => ancestor.schema === catalog.schema)
 		.flatMap((ancestor) => changesOf(ancestor.name));
@@ -1199,18 +1205,27 @@ function withInheritedForeignKey(
 		}
 		// The replacement has no name to validate yet.
 		if (kind === 'alter_foreign_key') {
+			needsNameOfReplaced ||= nameIsTaken;
 			const replacement = meta?.fk as ForeignKeyIR;
+			const live = meta?.live as LiveForeignKeyState | undefined;
 			if (
 				isDeclared(replacement) &&
+				// The replacement keeps this timing, which a declaration cannot state.
+				live?.deferrableImmediate !== true &&
 				(fk.notValid === true || replacement.notValid !== true)
 			)
 				return undefined;
 		}
 	}
 	if (inherited.length === 0)
-		return followsDestructiveChange
-			? { ...change, meta: { ...change.meta, followsDestructiveChange } }
-			: change;
+		return {
+			...change,
+			meta: {
+				...change.meta,
+				...(followsDestructiveChange ? { followsDestructiveChange } : {}),
+				...(needsNameOfReplaced ? { needsNameOfReplaced } : {}),
+			},
+		};
 	if (
 		fk.notValid === true ||
 		inherited.some(({ notValid }) => notValid !== true)

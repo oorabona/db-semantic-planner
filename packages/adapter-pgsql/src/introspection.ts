@@ -1252,7 +1252,7 @@ function buildTableCatalogMap(
 	return result;
 }
 
-/** The foreign keys that each partition has only through an ancestor's. */
+/** The foreign keys that each partition has only through an ancestor's and that a declaration can state. */
 function inheritedForeignKeysByTable(
 	rows: readonly RawForeignKey[],
 	schema: string,

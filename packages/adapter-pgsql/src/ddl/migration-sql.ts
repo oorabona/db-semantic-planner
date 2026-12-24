@@ -897,10 +897,9 @@ export function getPhase(kind: SchemaChange['kind']): number {
 			return 10;
 		case 'create_index':
 			return 11;
-		// A replacement on a parent frees the name that its partition has
-		case 'alter_foreign_key':
-			return 12;
 		case 'add_foreign_key':
+			return 12;
+		case 'alter_foreign_key':
 			return 13;
 		case 'add_check_constraint':
 			return 14;
@@ -980,10 +979,12 @@ function groupByPhase(changes: readonly SchemaChange[]): SchemaChange[][] {
 			change.kind === 'drop_table'
 				? tableCatalog(change)?.extension
 				: undefined;
-		const phase =
-			extension !== undefined && removedExtensions.has(extension)
-				? UNUSED_OBJECT_PHASE
-				: getPhase(change.kind);
+		let phase = getPhase(change.kind);
+		if (extension !== undefined && removedExtensions.has(extension))
+			phase = UNUSED_OBJECT_PHASE;
+		// The partition still has a foreign key of that name from its parent.
+		if (change.meta?.needsNameOfReplaced === true)
+			phase = getPhase('alter_foreign_key') + 1;
 		phases[phase]!.push(change);
 	}
 	// Only a column change can still need the old object beside the new one.
