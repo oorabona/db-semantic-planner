@@ -187,6 +187,7 @@ export type ExpressionLeftOperand = Exclude<
 	string | ColumnRef<string, string, unknown>
 >;
 
+/** @internal */
 export interface NamedComparison<
 	C extends string,
 	Q = never,
@@ -194,9 +195,11 @@ export interface NamedComparison<
 	B = never,
 > extends WhereComparisonIntent,
 		Uses<C, Q, O, B> {}
+/** @internal */
 export interface NamedAnd<C extends string, Q = never, O = never, B = never>
 	extends WhereAndIntent,
 		Uses<C, Q, O, B> {}
+/** @internal */
 export interface NamedOr<C extends string, Q = never, O = never, B = never>
 	extends WhereOrIntent,
 		Uses<C, Q, O, B> {}

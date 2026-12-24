@@ -267,6 +267,7 @@ export const PREDICATE_REF_DISCRIMINATOR = 'dbsp.predicate.v1' as const;
  *
  * Its one canonical representation is the expression intent inherited from
  * `ExpressionRef`; the WHERE form is derived when a builder consumes it.
+ * @internal
  */
 class ExpressionPredicateRef extends ExpressionRef {
 	declare readonly [VALUE_ONLY]?: false;
@@ -295,6 +296,7 @@ export type PredicateExpressionRef = ExpressionPredicateRef;
 /**
  * A composed predicate has no scalar-expression representation in this API.
  * Its canonical representation is the complete WHERE intent.
+ * @internal
  */
 class WhereOnlyPredicateRef {
 	declare readonly [PREDICATE_BRAND]: typeof PREDICATE_REF_DISCRIMINATOR;
@@ -311,6 +313,8 @@ class WhereOnlyPredicateRef {
 
 /** A composed predicate that is accepted only in `.where()`. */
 export type WhereOnlyPredicate = WhereOnlyPredicateRef;
+/** The types only: a declaration names these classes, nothing outside builds them. */
+export type { ExpressionPredicateRef, WhereOnlyPredicateRef };
 
 /**
  * A value accepted by `.where()` as a predicate.

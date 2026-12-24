@@ -9,6 +9,7 @@ export declare const VALUE_ONLY: unique symbol;
  * Type-only record of the names a condition or an expression reads:
  * `C` unqualified names, `Q` qualified ones, each as `{ 'd.title': 'd.title' }`,
  * `O` names of an enclosing query, `B` names read in a subquery's body.
+ * @internal
  */
 export interface Uses<C extends string, Q = never, O = never, B = never> {
 	readonly [COLUMNS]?: C;
@@ -24,6 +25,14 @@ export interface Reads<C extends string, Q = unknown, B = unknown> {
 }
 export interface OuterNames<O> {
 	readonly [OUTER]?: O;
+}
+/** An object of values by column, which no condition or expression is. */
+export interface NoReads {
+	readonly [COLUMNS]?: never;
+	readonly [QUALIFIED]?: never;
+	readonly [OUTER]?: never;
+	readonly [BODY]?: never;
+	readonly [VALUE_ONLY]?: never;
 }
 /** A subquery's body: for the query that holds it, its `outerRef()` names are names of its own. */
 export interface BodyReads<O> {
@@ -60,15 +69,21 @@ export type BodyOf<T> = T extends { readonly [BODY]?: infer C }
 			: never
 		: Got<C>
 	: never;
-/** An operand: a string is a column name, anything else carries its record. */
+/**
+ * An operand: a string is a column name, anything else carries its record.
+ * @internal
+ */
 export type LeafBare<T> = T extends string ? Bare<T> : BareOf<T>;
+/** @internal */
 export type LeafQualified<T> = T extends string ? Qualified<T> : QualifiedOf<T>;
+/** @internal */
 export type LeafUses<T> = Uses<
 	NoInfer<LeafBare<T>>,
 	NoInfer<LeafQualified<T>>,
 	NoInfer<OuterOf<T>>,
 	NoInfer<BodyOf<T>>
 >;
+/** @internal */
 export type SameUses<T> = Uses<
 	NoInfer<BareOf<T>>,
 	NoInfer<QualifiedOf<T>>,

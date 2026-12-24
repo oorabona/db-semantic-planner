@@ -76,6 +76,7 @@ export interface ExpressionSpec {
  *
  * @typeParam TAlias - The string literal type of the alias
  * @typeParam TValue - The value type (defaults to unknown)
+ * @internal
  */
 export interface AliasedExprColumn<TAlias extends string, TValue = unknown>
 	extends ExpressionSpec {
@@ -100,6 +101,7 @@ export type Projection = 'all' | 'none' | 'some' | 'every' | 'star';
 /**
  * What a query reads: the name of its table and the full row of that table.
  * A projection replaces the row of the result, never the source.
+ * @internal
  */
 export interface RowSource<
 	TTable extends string = string,

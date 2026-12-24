@@ -360,3 +360,38 @@ export {
 } from './assert/index.js';
 
 export { InvalidJsonAggPayloadError } from './dx/include-payload-hydration.js';
+
+// ============================================================================
+// Types named by inferred declarations
+// ============================================================================
+
+// A project that emits declarations must be able to name what a function it
+// exports returns, when that function has no written return type.
+// `export-surface.test.ts` says which types that takes. Those marked
+// `@internal` where they are declared may change shape in any release.
+export type {
+	LeafBare,
+	LeafQualified,
+	LeafUses,
+	SameUses,
+	Uses,
+} from './dx/column-names.js';
+export type {
+	ExpressionPredicateRef,
+	WhereOnlyPredicateRef,
+} from './dx/expressions.js';
+export type { NamedAnd, NamedComparison, NamedOr } from './dx/filters.js';
+export type { NqlRawFragment } from './dx/nql.js';
+export type {
+	RawReadOptions,
+	RawSqlStatement,
+	SelectExpressionResult,
+} from './dx/orm-instance-types.js';
+export type { InferDB, InferDBInput, RefDefinition } from './dx/schema.js';
+export type {
+	AliasedExprColumn,
+	ListHierarchyOptions,
+	RowSource,
+} from './dx/types.js';
+export type { WindowBuilder } from './dx/window-functions.js';
+export type { StagedTransitionOrchestrator } from './transition/index.js';
