@@ -1278,7 +1278,9 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 				q
 					.columns(['id'])
 					.where(
-						existsSubquery(subquery('others').where(eq('scoreValue', outerRef(r)))),
+						existsSubquery(
+							subquery('others').where(eq('scoreValue', outerRef(r))),
+						),
 					),
 			sql: (f, c) =>
 				`SELECT users.id FROM users${f} WHERE EXISTS (SELECT 1 FROM others AS others_sq WHERE others_sq.score_value = ${c})`,
