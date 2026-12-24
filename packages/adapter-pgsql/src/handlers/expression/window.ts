@@ -7,6 +7,7 @@
  */
 
 import { assertCompatibleValue } from '@dbsp/core/internal';
+import { issuedValueMark, NQL_EXPRESSION_IDENTITY } from '@dbsp/types/internal';
 import type { Node, SortBy, WindowDef } from '@pgsql/types';
 import {
 	guardArrayFamilyResult,
@@ -27,7 +28,17 @@ import {
 	expressionNamedColumnRef,
 	expressionNativeArrayType,
 } from '../types.js';
+import { exactNumberNode, isExactNumber } from './numeric-literal.js';
 import { bindParameter } from './param-value.js';
+
+/** The constant for a `lag`/`lead` default that NQL wrote as an exact number. */
+function exactDefaultNode(value: unknown): Node | undefined {
+	if (issuedValueMark(value, NQL_EXPRESSION_IDENTITY) !== true) return;
+	const literal = value as { kind?: unknown; value?: unknown };
+	return literal.kind === 'literal' && isExactNumber(literal.value)
+		? exactNumberNode(literal.value)
+		: undefined;
+}
 
 /**
  * Default window frame options for bare OVER() clause.
@@ -218,7 +229,10 @@ function createLagLeadHandler(
 
 			let familyDefault: { value: unknown; param: Node } | undefined;
 			// Optional default value
-			if (decision.value !== undefined) {
+			const exactDefault = exactDefaultNode(decision.value);
+			if (exactDefault !== undefined) {
+				args.push(exactDefault);
+			} else if (decision.value !== undefined) {
 				assertCompatibleValue(decision.value, funcName);
 				const bound = unwrapIssuedParamIntent(decision.value);
 				const node = bindParameter(bound, state);
@@ -343,7 +357,10 @@ export const genericWindowHandler: ExpressionHandler = {
 
 		let familyDefault: { value: unknown; param: Node } | undefined;
 		// Add default value for lag/lead
-		if (decision.value !== undefined) {
+		const exactDefault = exactDefaultNode(decision.value);
+		if (exactDefault !== undefined) {
+			args.push(exactDefault);
+		} else if (decision.value !== undefined) {
 			assertCompatibleValue(decision.value, funcName);
 			const bound = unwrapIssuedParamIntent(decision.value);
 			const node = bindParameter(bound, state);

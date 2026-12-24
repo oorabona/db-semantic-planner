@@ -442,6 +442,21 @@ export interface PartitionIR {
 	readonly columns: readonly string[];
 }
 
+/** What the database catalogue said about a table when it was introspected. */
+export interface TableCatalogIR {
+	/** Schema the table was read from. */
+	readonly schema: string;
+	/** Whether the table is partitioned, by columns or by expressions. */
+	readonly partitioned: boolean;
+	/** Tables this one is a partition of, from its parent to the root. */
+	readonly ancestors: readonly {
+		readonly schema: string;
+		readonly name: string;
+	}[];
+	/** Extension the table belongs to. */
+	readonly extension?: string;
+}
+
 /**
  * Index definition (single or composite)
  */
@@ -551,6 +566,12 @@ export interface TableIR {
 
 	/** Partition configuration (parent table). Child management deferred to DDL-PARTITION-MGMT. */
 	readonly partition?: PartitionIR;
+
+	/**
+	 * Catalogue facts written by introspection. A hand-built database model can
+	 * omit them: a table without them is not assumed to be free of partitions.
+	 */
+	readonly catalog?: TableCatalogIR;
 
 	/** Whether Row-Level Security is enabled on this table */
 	readonly rlsEnabled?: boolean;

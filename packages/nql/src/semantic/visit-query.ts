@@ -23,6 +23,7 @@ import type { CstContext, VisitFn } from './helpers.js';
 import {
 	asCstNode,
 	getImage,
+	readWholeCount,
 	requireFields,
 	requireFirst,
 	unreachable,
@@ -142,7 +143,7 @@ export function visitOffsetClause(ctx: CstContext, visit: VisitFn): NqlClause {
 
 export function visitNumericValueAtom(ctx: CstContext): NqlLimitCount {
 	if (ctx.NumberLiteral) {
-		return parseInt(getImage(ctx.NumberLiteral[0]!), 10);
+		return readWholeCount(ctx.NumberLiteral[0]!, 'limit and offset');
 	}
 	if (ctx.NamedParam) {
 		const raw = getImage(ctx.NamedParam[0]!);

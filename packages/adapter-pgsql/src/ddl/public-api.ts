@@ -45,10 +45,7 @@ export interface ComparePgDatabaseSchemaOptions
 export interface MigrationSQLOptions
 	extends Omit<
 		InternalMigrationSQLOptions,
-		| 'schemaName'
-		| 'fkAutoIndex'
-		| 'fkAutoIndexCoverage'
-		| 'separateIndexReplacementSteps'
+		'schemaName' | 'fkAutoIndex' | 'fkAutoIndexCoverage' | 'managedStep'
 	> {}
 
 export interface PgSchemaDiff extends SchemaDiff {
@@ -82,11 +79,11 @@ function publicMigrationOptions(
 	// not cross the public physical-model boundary, which has one authority.
 	const {
 		fkAutoIndexCoverage: ignoredCoverage,
-		separateIndexReplacementSteps: ignoredExecution,
+		managedStep: ignoredExecution,
 		...publicOptions
 	} = (options ?? {}) as MigrationSQLOptions & {
 		readonly fkAutoIndexCoverage?: unknown;
-		readonly separateIndexReplacementSteps?: unknown;
+		readonly managedStep?: unknown;
 	};
 	void ignoredCoverage;
 	void ignoredExecution;

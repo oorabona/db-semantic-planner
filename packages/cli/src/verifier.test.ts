@@ -88,6 +88,52 @@ describe('verify (via compareSchemata)', () => {
 		});
 	});
 
+	it.each<[string, SchemaDiff['changes'][number], string, string]>([
+		[
+			'partition_change',
+			{
+				kind: 'partition_change',
+				table: 'events',
+				destructive: true,
+				details: 'Cannot change the partitioning of "events"',
+			},
+			'partition_mismatch',
+			'warning',
+		],
+		[
+			'undeclared_partition',
+			{
+				kind: 'undeclared_partition',
+				table: 'events_2024',
+				destructive: false,
+				details: 'Leave undeclared table "events_2024" in place',
+			},
+			'undeclared_partition',
+			'info',
+		],
+		[
+			'enum_value_removal',
+			{
+				kind: 'enum_value_removal',
+				table: '',
+				destructive: true,
+				details: 'Cannot remove a value from enum "shade"',
+			},
+			'enum_value_mismatch',
+			'warning',
+		],
+	])('reports %s without failing', (_kind, change, type, severity) => {
+		const result = verifyFromDiff(
+			{ ...compareSchemata(makeModel([]), makeModel([])), changes: [change] },
+			[],
+			[],
+		);
+		expect(result.valid).toBe(true);
+		expect(
+			result.issues.map((issue) => [issue.type, issue.severity, issue.message]),
+		).toEqual([[type, severity, change.details]]);
+	});
+
 	describe('table-level drift', () => {
 		it('should detect missing table in database', () => {
 			const schemaModel = makeModel([

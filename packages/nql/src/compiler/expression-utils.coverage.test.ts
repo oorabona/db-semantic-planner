@@ -87,7 +87,7 @@ describe('expressionToField', () => {
 	});
 
 	it('returns null for non-path expression', () => {
-		const expr: NqlNumberLiteral = { type: 'number', value: 42 };
+		const expr: NqlNumberLiteral = { type: 'number', value: '42' };
 		expect(expressionToField(expr)).toBeNull();
 	});
 
@@ -118,7 +118,7 @@ describe('expressionToValue', () => {
 	});
 
 	it('converts number literal', () => {
-		const expr: NqlNumberLiteral = { type: 'number', value: 42 };
+		const expr: NqlNumberLiteral = { type: 'number', value: '42' };
 		expect(expressionToValue(expr)).toBe(42);
 	});
 
@@ -159,7 +159,7 @@ describe('expressionToValue', () => {
 		const expr: NqlUnaryExpression = {
 			type: 'unary',
 			operator: '-',
-			operand: { type: 'number', value: 5 } as NqlNumberLiteral,
+			operand: { type: 'number', value: '5' } as NqlNumberLiteral,
 		};
 		expect(expressionToValue(expr)).toBe(-5);
 	});
@@ -168,7 +168,7 @@ describe('expressionToValue', () => {
 		const expr: NqlUnaryExpression = {
 			type: 'unary',
 			operator: '-',
-			operand: { type: 'number', value: 0 } as NqlNumberLiteral,
+			operand: { type: 'number', value: '0' } as NqlNumberLiteral,
 		};
 		expect(expressionToValue(expr)).toBe(-0);
 	});
@@ -242,8 +242,8 @@ describe('expressionToValue', () => {
 			{
 				type: 'binary',
 				operator: '+',
-				left: { type: 'number', value: 1 } as NqlNumberLiteral,
-				right: { type: 'number', value: 2 } as NqlNumberLiteral,
+				left: { type: 'number', value: '1' } as NqlNumberLiteral,
+				right: { type: 'number', value: '2' } as NqlNumberLiteral,
 			} as NqlBinaryExpression,
 			"The arithmetic expression '1 + 2' cannot be used as a value here",
 		],
@@ -328,12 +328,12 @@ describe('expressionToSql', () => {
 	});
 
 	it('converts integer number', () => {
-		const expr: NqlNumberLiteral = { type: 'number', value: 42 };
+		const expr: NqlNumberLiteral = { type: 'number', value: '42' };
 		expect(expressionToSql(expr)).toBe('42');
 	});
 
 	it('converts float number', () => {
-		const expr: NqlNumberLiteral = { type: 'number', value: 3.14 };
+		const expr: NqlNumberLiteral = { type: 'number', value: '3.14' };
 		expect(expressionToSql(expr)).toBe('3.14');
 	});
 
@@ -386,8 +386,8 @@ describe('expressionToSql', () => {
 		const expr: NqlBinaryExpression = {
 			type: 'binary',
 			operator: '+',
-			left: { type: 'number', value: 1 } as NqlNumberLiteral,
-			right: { type: 'number', value: 2 } as NqlNumberLiteral,
+			left: { type: 'number', value: '1' } as NqlNumberLiteral,
+			right: { type: 'number', value: '2' } as NqlNumberLiteral,
 		};
 		expect(expressionToSql(expr)).toBe('(1 + 2)');
 	});
@@ -399,10 +399,10 @@ describe('expressionToSql', () => {
 			left: {
 				type: 'binary',
 				operator: '+',
-				left: { type: 'number', value: 1 } as NqlNumberLiteral,
-				right: { type: 'number', value: 2 } as NqlNumberLiteral,
+				left: { type: 'number', value: '1' } as NqlNumberLiteral,
+				right: { type: 'number', value: '2' } as NqlNumberLiteral,
 			} as NqlBinaryExpression,
-			right: { type: 'number', value: 3 } as NqlNumberLiteral,
+			right: { type: 'number', value: '3' } as NqlNumberLiteral,
 		};
 		expect(expressionToSql(expr)).toBe('((1 + 2) * 3)');
 	});
@@ -411,7 +411,7 @@ describe('expressionToSql', () => {
 		const expr: NqlUnaryExpression = {
 			type: 'unary',
 			operator: '-',
-			operand: { type: 'number', value: 5 } as NqlNumberLiteral,
+			operand: { type: 'number', value: '5' } as NqlNumberLiteral,
 		};
 		expect(expressionToSql(expr)).toBe('- 5');
 	});
@@ -471,7 +471,7 @@ describe('expressionToRangeValue', () => {
 	});
 
 	it('converts number to string', () => {
-		const expr: NqlNumberLiteral = { type: 'number', value: 25 };
+		const expr: NqlNumberLiteral = { type: 'number', value: '25' };
 		expect(expressionToRangeValue(expr)).toBe('25');
 	});
 
@@ -579,7 +579,7 @@ describe('resolveFilterValue', () => {
 
 	it('returns standard value for number literal in aliased context', () => {
 		const ctx = makeCtx();
-		const expr: NqlNumberLiteral = { type: 'number', value: 42 };
+		const expr: NqlNumberLiteral = { type: 'number', value: '42' };
 		const result = resolveFilterValue(expr, ctx, 'r');
 		expect(result).toBe(42);
 	});

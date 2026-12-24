@@ -74,7 +74,11 @@ import {
 	supportsDialectCapability,
 } from './dialect-capabilities.js';
 import { assertSafeOperator } from './handlers/expression/custom.js';
-import { numericLiteralNode } from './handlers/expression/numeric-literal.js';
+import {
+	exactNumberNode,
+	isExactNumber,
+	numericLiteralNode,
+} from './handlers/expression/numeric-literal.js';
 import type { CompilerContext, CompilerState } from './handlers/types.js';
 import { compileAny } from './handlers/where/any.js';
 import {
@@ -874,6 +878,7 @@ function compileResolvedExpressionUnchecked(
 			if (typeof expr.value === 'boolean') return booleanConstNode(expr.value);
 			if (typeof expr.value === 'number') return numericLiteralNode(expr.value);
 			if (typeof expr.value === 'string') return stringConstNode(expr.value);
+			if (isExactNumber(expr.value)) return exactNumberNode(expr.value);
 			throw new Error(
 				`literal(): unsupported value type "${typeof expr.value}". Only null, boolean, number, and string are allowed. Use param() to bind computed or user-supplied values.`,
 			);
