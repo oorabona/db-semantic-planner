@@ -405,8 +405,10 @@ export function resolveIncludePayloadShapes(
 							containerShape,
 						)
 					: undefined;
+			// A js option has already decided the value that hydration moves.
 			const readHandling =
-				handling?.kind === 'nestedTransform'
+				handling?.kind === 'nestedTransform' &&
+				descriptor?.requestedRead?.option === undefined
 					? { ...handling, outputKey: publicKey }
 					: undefined;
 			columns.push({

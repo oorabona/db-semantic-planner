@@ -5,6 +5,8 @@
  * Used by the CASE expression handlers.
  */
 
+import { assertNoOperandReadType } from '@dbsp/core/internal';
+import type { ExpressionIntent } from '@dbsp/types';
 import type { Node } from '@pgsql/types';
 import {
 	booleanConstNode,
@@ -56,6 +58,7 @@ export function resolveCaseValue(
 		return bindParameter(value, state);
 	}
 
+	assertNoOperandReadType(value as ExpressionIntent);
 	const expr = value as Record<string, unknown>;
 	switch (expr.kind) {
 		case 'param':

@@ -40,7 +40,7 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
-import { Pool } from 'pg';
+import { Client, Pool, types } from 'pg';
 import {
 	afterAll,
 	beforeAll,
@@ -49,6 +49,7 @@ import {
 	expect,
 	it,
 	onTestFinished,
+	vi,
 } from 'vitest';
 import { readPgIndexInventory } from '../../packages/adapter-pgsql/src/introspection.js';
 import {
@@ -2213,6 +2214,221 @@ export default { ...schema({}), model: new ModelIRImpl(
 		expect(() => generateMigrationSQL(diff, { schemaName: SCHEMA })).toThrow(
 			'Cannot add partial index by_tag on posts: an index of that name already exists; give the new partial index a distinct name',
 		);
+	});
+
+	it.each([
+		{ ledger: false, occupant: 'index' },
+		{ ledger: false, occupant: 'constraint' },
+		{ ledger: true, occupant: 'none' },
+	])(
+		'refuses to compare through a replaced boolean parser (ledger=$ledger, occupant=$occupant, #1733)',
+		async ({ ledger, occupant }) => {
+			const old = table('old', [column('id', 'integer')], {
+				primaryKey: 'id',
+				...(occupant === 'index' && {
+					indexes: [{ name: 'by_tag', columns: ['id'] }],
+				}),
+			});
+			const posts = table(
+				'posts',
+				[column('id', 'integer'), column('oldId', 'integer')],
+				{
+					...(ledger
+						? {
+								foreignKeys: [
+									{
+										columns: ['oldId'],
+										references: { table: 'old', columns: ['id'] },
+									},
+								],
+							}
+						: {}),
+				},
+			);
+			await apply(model([old, posts]));
+			const pool = await getTestPool();
+			if (occupant === 'constraint')
+				await pool.query(
+					`ALTER TABLE "${SCHEMA}"."old" ADD CONSTRAINT by_tag EXCLUDE USING gist (int4range(id, id + 1) WITH &&)`,
+				);
+			// The answer about the ledger is false: it does not exist.
+			const { rows } = await pool.query(
+				`SELECT to_regclass('"${SCHEMA}"."dbsp_ledger_event"') IS NULL AS absent`,
+			);
+			expect(rows).toEqual([{ absent: true }]);
+			const desired = ledger
+				? model([old, posts])
+				: model([
+						{ ...old, indexes: [] },
+						{
+							...posts,
+							indexes: [{ name: 'by_tag', columns: ['id'], where: 'id > 0' }],
+						},
+					]);
+			const compare = (pool: Pool) =>
+				comparePgDatabaseSchema(createPgAdapter(pool), desired, {
+					schema: SCHEMA,
+					ignoreUnmanagedExtensions: true,
+					respectIndexLedger: ledger,
+				});
+			await expect(compare(pool)).resolves.toBeDefined();
+			const replaced = new Pool({
+				connectionString: process.env.DATABASE_URL!,
+				types: {
+					getTypeParser: ((oid: number, format?: 'text') =>
+						oid === 16
+							? (value: string) => (value === 't' ? 1 : 0)
+							: types.getTypeParser(oid, format)) as typeof types.getTypeParser,
+				},
+			});
+			try {
+				await expect(compare(replaced)).rejects.toThrow(
+					ledger
+						? /reading the index ledger: the database returned a boolean/
+						: /comparing partial indexes: the database returned a boolean/,
+				);
+			} finally {
+				await replaced.end();
+			}
+		},
+	);
+
+	it('refuses a ledger whose privilege the boolean parser hides (#1733)', async () => {
+		const old = table('old', [column('id', 'integer')], { primaryKey: 'id' });
+		const posts = (linked: boolean) =>
+			table('posts', [column('id', 'integer'), column('oldId', 'integer')], {
+				indexes: [{ name: 'by_old', columns: ['oldId'] }],
+				...(linked && {
+					foreignKeys: [
+						{
+							columns: ['oldId'],
+							references: { table: 'old', columns: ['id'] },
+						},
+					],
+				}),
+			});
+		await apply(model([old, posts(true)]));
+		const role = `schema_diff_reader_${randomUUID().slice(0, 8)}`;
+		const owner = await getTestPool();
+		await owner.query(
+			`CREATE TABLE "${SCHEMA}"."dbsp_ledger_event" (event_id integer);
+			 CREATE ROLE ${role};
+			 GRANT USAGE, CREATE ON SCHEMA "${SCHEMA}" TO ${role};
+			 ALTER TABLE "${SCHEMA}"."old" OWNER TO ${role};
+			 ALTER TABLE "${SCHEMA}"."posts" OWNER TO ${role};
+			 -- Another test file of the same database may have created it.
+			 DO $$ BEGIN
+			   IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
+			     GRANT USAGE ON SCHEMA dbsp_meta TO ${role};
+			     GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO ${role};
+			   END IF;
+			 END $$`,
+		);
+		const compare = async (parse?: (value: string) => unknown) => {
+			const reader = new Pool({
+				connectionString: process.env.DATABASE_URL!,
+				options: `-c role=${role}`,
+				types: {
+					getTypeParser: ((oid: number, format?: 'text') =>
+						oid === 16 && parse
+							? parse
+							: types.getTypeParser(oid, format)) as typeof types.getTypeParser,
+				},
+			});
+			try {
+				return await comparePgDatabaseSchema(
+					createPgAdapter(reader),
+					model([old, posts(false)]),
+					{ schema: SCHEMA, ignoreUnmanagedExtensions: true },
+				);
+			} finally {
+				await reader.end();
+			}
+		};
+		try {
+			await expect(compare()).resolves.toBeDefined();
+			await expect(
+				compare((value) => (value === 't' ? true : value)),
+			).rejects.toThrow(
+				/reading the index ledger: the database returned a boolean and the driver gave a value of type string/,
+			);
+			await expect(
+				compare((value) => (value === 't' ? 1 : false)),
+			).rejects.toThrow(
+				/reading the index ledger: the database returned a boolean and the driver gave a value of type number/,
+			);
+		} finally {
+			await owner.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+		}
+	});
+
+	it('refuses each boolean of a ledger row that is not one (#1733)', async () => {
+		const desired = model([
+			table('old', [column('id', 'integer')], { primaryKey: 'id' }),
+			table('posts', [column('id', 'integer'), column('oldId', 'integer')], {
+				primaryKey: 'id',
+				indexes: [{ name: 'by_old', columns: ['oldId'] }],
+				foreignKeys: [
+					{
+						columns: ['oldId'],
+						references: { table: 'old', columns: ['id'] },
+					},
+				],
+			}),
+		]);
+		const pool = await getTestPool();
+		await migratePgInternal(pool, desired, {
+			schema: SCHEMA,
+			initialize: 'pristine',
+		});
+		const adapter = createPgAdapter(pool);
+		const compare = () =>
+			comparePgDatabaseSchema(adapter, desired, {
+				schema: SCHEMA,
+				ignoreUnmanagedExtensions: true,
+				respectIndexLedger: true,
+			});
+		await expect(compare()).resolves.toBeDefined();
+		const original = Client.prototype.query;
+		// The ledger exists, and this role can read it: the second boolean. Then its
+		// history gives two: whether the index is authored, and whether it is an
+		// active automatic one.
+		for (const [answer, misread] of [
+			['AS readable', 2],
+			['AS active_automatic', 1],
+			['AS active_automatic', 2],
+		] as const) {
+			let rows = 0;
+			const query = vi
+				.spyOn(Client.prototype, 'query')
+				.mockImplementation(function (this: Client, ...args: unknown[]) {
+					if (typeof args[0] === 'string' && args[0].includes(answer)) {
+						let position = 0;
+						args[0] = {
+							text: args[0],
+							types: {
+								getTypeParser: (oid: number, format?: 'text') => {
+									if (oid !== 16 || ++position !== misread)
+										return types.getTypeParser(oid, format);
+									return (value: string) => {
+										rows += 1;
+										return value === 't' ? 1 : 0;
+									};
+								},
+							},
+						};
+					}
+					return Reflect.apply(original, this, args);
+				} as typeof original);
+			try {
+				await expect(compare()).rejects.toThrow(
+					/reading the index ledger: the database returned a boolean and the driver gave a value of type number/,
+				);
+			} finally {
+				query.mockRestore();
+			}
+			expect(rows).toBeGreaterThan(0);
+		}
 	});
 
 	it('refuses an index name held by an attached partition index', async () => {

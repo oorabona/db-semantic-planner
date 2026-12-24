@@ -11,7 +11,11 @@ import {
 	tableBindingFor,
 } from './binding-registry.js';
 import { isKnownNativeArrayType } from './column-array-null-guard.js';
-import type { ProjectionEnvelope } from './projection-envelope.js';
+import {
+	inheritedOutput,
+	type ProjectionEnvelope,
+} from './projection-envelope.js';
+import type { RequestedRead } from './result-projection.js';
 import {
 	identifierText,
 	queryLocal,
@@ -171,7 +175,7 @@ export function queryScopeForBindingProjections(
 								return [
 									queryLocal(output.outputKey),
 									{
-										...output,
+										...inheritedOutput(output),
 										...(nativeArrayType !== undefined && { nativeArrayType }),
 										outputKey: queryLocal(output.outputKey),
 										logicalKey:
@@ -352,8 +356,12 @@ export function requireEmittedRelationTargetColumn(
 
 export function assertProjectedJsonContainerCanBeAggregated(
 	target: ResolvedRelationTarget,
-	descriptor: OutputDescriptor,
+	descriptor: OutputDescriptor & { readonly requestedRead?: RequestedRead },
 ): void {
+	if (descriptor.requestedRead?.option !== undefined)
+		throw new Error(
+			`Output '${descriptor.outputKey}' of '${identifierText(target.target)}' has a js option, which cannot apply to a value an include returns inside JSON. Remove the option, or read the output as a plain column.`,
+		);
 	if (
 		target.cteName !== undefined &&
 		descriptor.source.kind === 'modelColumn' &&
