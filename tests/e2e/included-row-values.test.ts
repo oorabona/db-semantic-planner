@@ -418,6 +418,10 @@ shops | where id = 1 | select id, sales.*`.all(),
 			await orm.nql`sales | where id = 1 | select *, at as moved | bind sales
 shops | where id = 1 | select id, sales.moved, sales.at`.all(),
 		).toEqual([{ id: 1, sales: [{ moved: sales[0]?.at, at: sales[0]?.at }] }]);
+		expect(
+			await orm.nql`shops | bind shops
+sales | where id = 1 | select id, shop.*`.all(),
+		).toEqual([{ id: 1, shop: { id: 1, opened: new Date(2026, 0, 2) } }]);
 	});
 });
 
