@@ -126,7 +126,8 @@ statement that removes a value from an enum. The comparison reports them as
 `partition_change` and `enum_value_removal`. When the diff contains one,
 `generateMigrationSQL` and `generateDownSQL` throw `DataMigrationRequiredError`,
 with the changes in `changes`. Write that migration by hand, or pass
-`includeDestructive: false` to render the rest without its removals.
+`includeDestructive: false` to render the rest without its removals; the other
+refusals, such as that of a temporal foreign key, still apply.
 `dbsp apply` and `migratePg` refuse them with the same reason, except that
 `dbsp apply` follows the directive of a table that the schema marks `adopt` or
 `replace`, and reports its outcome. `dbsp verify` reports
@@ -268,7 +269,8 @@ comparison must describe the database, the names of its foreign keys included.
 - A schema cannot declare a temporal foreign key (`PERIOD`). The comparison
   reports one that no declaration matches, on a table the schema declares, as
   `undeclared_temporal_foreign_key`, without SQL, and never plans its removal; removing its table or its columns
-  removes it. When a declaration matches it and no
+  removes it. To remove its columns and what they reference, run two migrations, its own columns first:
+  in one, PostgreSQL can refuse the order of the statements. When a declaration matches it and no
   ordinary foreign key, both renderers throw.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a
   reviewed manual migration for it.
