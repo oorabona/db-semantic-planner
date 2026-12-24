@@ -34,6 +34,7 @@ the published release returns for the same code.
 | calls `listAncestors()` or `listDescendants()` on a table with two self-references | `listAncestors(`, `listDescendants(` | [hierarchy shortcuts](#listancestors-and-listdescendants-follow-the-parentid-you-give) |
 | reads `pagination.total` of a `paginate()` on a distinct, grouped, joined or inner-include read, or under a `beforeQuery` hook | `paginate(` | [paginate totals](#a-paginate-total-counts-the-rows-the-read-returns) |
 | reads its schema from the database, and a foreign key references a unique `id` column that is not the primary key | `getSchemaFromDb(`, `introspect(` | [introspected foreign keys](#an-introspected-foreign-key-joins-the-column-it-references) |
+| declares a foreign key to another schema with `ref()` under `dbCasing: 'snake_case'` | `ref(` with `schema:` | [foreign keys to another schema](#a-foreign-key-to-another-schema-names-its-target-as-written) |
 
 <!-- One row per change below, in the same order: the most common uses first, then the writes that reach other rows. -->
 
@@ -783,6 +784,65 @@ try {
 **Find it:** in the database, a table with a unique `id` column and another primary key, that a foreign key
 references.
 
+### A foreign key to another schema names its target as written
+
+Under `dbCasing: 'snake_case'`, a foreign key declared with `ref()` and a `schema` option took the casing for its target
+too: `ref('userAccounts', { schema: 'auth', references: ['accountId'] })` referenced `"auth"."user_accounts"
+("account_id")`. The target table and its `references` are now database names, used as written
+([#1946](https://github.com/oorabona/db-semantic-planner/pull/1946)). The same declaration now references
+`"auth"."userAccounts" ("accountId")`. `columns` still names the model's own columns and keeps the casing.
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+ref('userAccounts', { schema: 'auth', columns: ['accountId'], references: ['accountId'] });
+// before: REFERENCES "auth"."user_accounts" ("account_id")
+// now:    REFERENCES "auth"."userAccounts" ("accountId")
+ref('user_accounts', { schema: 'auth', columns: ['accountId'], references: ['account_id'] });
+// before and now: REFERENCES "auth"."user_accounts" ("account_id")
+```
+
+::: details Complete example
+
+```typescript
+// doctest: typecheck
+import { ref, schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+
+const referencesOf = (target: string, column: string) =>
+  generateDDL(
+    createPgPhysicalModel({
+      mode: 'logical',
+      model: schema(
+        { loginEvents: { id: { type: 'integer', primaryKey: true }, accountId: 'integer' } },
+        {
+          loginEvents: {
+            foreignKeys: [ref(target, { schema: 'auth', columns: ['accountId'], references: [column] })],
+          },
+        },
+      ).model,
+      schema: 'hr',
+      dbCasing: 'snake_case',
+    }),
+  ).filter((statement) => statement.includes('REFERENCES'));
+
+expect(referencesOf('userAccounts', 'accountId')).toEqual([
+  'ALTER TABLE "hr"."login_events" ADD CONSTRAINT "fk_login_events_account_id" FOREIGN KEY ("account_id") REFERENCES "auth"."userAccounts" ("accountId");',
+]);
+expect(referencesOf('user_accounts', 'account_id')).toEqual([
+  'ALTER TABLE "hr"."login_events" ADD CONSTRAINT "fk_login_events_account_id" FOREIGN KEY ("account_id") REFERENCES "auth"."user_accounts" ("account_id");',
+]);
+```
+
+:::
+
+| Declaration, under `dbCasing: 'snake_case'` | Before | Now |
+|---|---|---|
+| `ref('userAccounts', { schema: 'auth', references: ['accountId'], … })` | `REFERENCES "auth"."user_accounts" ("account_id")` | `REFERENCES "auth"."userAccounts" ("accountId")` |
+| `ref('user_accounts', { schema: 'auth', references: ['account_id'], … })` | `REFERENCES "auth"."user_accounts" ("account_id")` | unchanged |
+
+**Find it:** `ref(` with a `schema:` option in a schema used with `dbCasing: 'snake_case'`. Write the database names,
+or export the schema again: `dbsp introspect` writes them.
+
 <!-- Add a change of this kind as a level-3 heading here, and its row in the table at the top of this part: what changes, a short excerpt, the complete example in a details block, before and after, "Find it". -->
 
 ## What to check in the database before the upgrade
@@ -995,6 +1055,12 @@ For temporal keys: `pg_get_constraintdef(oid) LIKE '%PERIOD%'` with `contype = '
 | Ledger writes ([#1890](https://github.com/oorabona/db-semantic-planner/pull/1890)) | `appendTransitionAuthorization()` took an executor | it takes the run from `openPgTransitionJournalRun()`; a run ID alone is refused when that run has no event | `appendTransitionAuthorization(`, `writeCompletionJournal(` |
 | Observation contexts ([#1808](https://github.com/oorabona/db-semantic-planner/pull/1808)) | an omitted schema meant `public` | the `schema` argument is required | `readPgObservationContextFrom` |
 | Pools with `binary: true` ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | binary results | text results for compiled queries and `orm.sql()` | `binary: true` |
+
+### `@dbsp/cli`
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| `dbsp introspect` when the casing gives two names of the database one name, such as columns `"userName"` and `user_name` ([#1946](https://github.com/oorabona/db-semantic-planner/pull/1946)) | wrote the file | exits 1 before writing and names both; an existing file stays as it was; use `--db-casing preserve`, or rename one of them | scripts that run `dbsp introspect` |
 
 ## The order to follow
 
