@@ -16,7 +16,11 @@ import {
 } from '../../ast-helpers.js';
 import { queryLocal } from '../../sql-identifier.js';
 import type { CompilerState } from '../types.js';
-import { numericLiteralNode } from './numeric-literal.js';
+import {
+	exactNumberNode,
+	isExactNumber,
+	numericLiteralNode,
+} from './numeric-literal.js';
 import { bindParameter } from './param-value.js';
 
 /**
@@ -75,6 +79,7 @@ export function resolveCaseValue(
 			if (typeof expr.value === 'string') {
 				return stringConstNode(expr.value);
 			}
+			if (isExactNumber(expr.value)) return exactNumberNode(expr.value);
 			return bindParameter(expr.value, state);
 
 		case 'column':

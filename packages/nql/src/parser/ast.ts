@@ -444,7 +444,11 @@ export interface NqlStringLiteral {
 
 export interface NqlNumberLiteral {
 	type: 'number';
-	value: number;
+	/**
+	 * The digits as written, such as `'9007199254740993'` or `'1.50'`. A
+	 * JavaScript number may not hold the value they denote.
+	 */
+	value: string;
 }
 
 export interface NqlBooleanLiteral {
