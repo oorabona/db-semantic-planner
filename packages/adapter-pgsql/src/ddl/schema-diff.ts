@@ -1636,7 +1636,7 @@ function catalogueForeignKeyName(fk: ForeignKeyIR): string | undefined {
 }
 
 /**
- * The fact of each live foreign key: the one of its shape with the name read for it, else the next unused one of its shape.
+ * The fact of each live foreign key: the one of its shape with its recorded name, else with the name its reader gave, else the next unused one.
  */
 export function bindForeignKeyFacts(
 	foreignKeys: readonly ForeignKeyIR[],
@@ -1645,14 +1645,18 @@ export function bindForeignKeyFacts(
 ): Map<ForeignKeyIR, LiveForeignKeyFact> {
 	const unused = groupFacts(facts, (fact) => fkKey(fact, comparedSchema));
 	const bound = new Map<ForeignKeyIR, LiveForeignKeyFact>();
-	for (const byName of [true, false])
+	for (const nameOf of [
+		catalogueForeignKeyName,
+		(fk: ForeignKeyIR) => fk.name,
+		undefined,
+	])
 		for (const fk of foreignKeys) {
 			if (bound.has(fk)) continue;
 			const candidates = unused.get(fkKey(fk, comparedSchema)) ?? [];
-			const known = catalogueForeignKeyName(fk) ?? fk.name;
-			const index = byName
-				? candidates.findIndex((fact) => fact.name === known)
-				: 0;
+			const index =
+				nameOf === undefined
+					? 0
+					: candidates.findIndex((fact) => fact.name === nameOf(fk));
 			const [fact] = index < 0 ? [] : candidates.splice(index, 1);
 			if (fact !== undefined) bound.set(fk, fact);
 		}

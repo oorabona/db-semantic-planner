@@ -5713,6 +5713,32 @@ describe('live foreign-key facts and matches', () => {
 			'ALTER TABLE "child" ADD CONSTRAINT "a_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id");',
 			'ALTER TABLE "child" ADD CONSTRAINT "z_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id") NOT VALID;',
 		]);
+		// A recorded name comes before a name the model merely states.
+		const stated = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [
+					toParent({ name: 'z_fk', onUpdate: 'CASCADE' }),
+					recordForeignKeyName(toParent(), { name: 'z_fk', source: 'catalog' }),
+				],
+			}),
+		]);
+		expect(
+			generateDownSQL(
+				compareSchemata(undeclared, stated, {
+					schema: 'app',
+					liveForeignKeyFacts: [
+						complete('a_fk', false),
+						complete('z_fk', true),
+					],
+				}),
+			),
+		).toEqual([
+			'ALTER TABLE "child" ADD CONSTRAINT "a_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id") ON UPDATE CASCADE;',
+			'ALTER TABLE "child" ADD CONSTRAINT "z_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id") NOT VALID;',
+		]);
 		for (const only of ['a_fk', 'z_fk'])
 			expect(() =>
 				compareSchemata(undeclared, recorded, {

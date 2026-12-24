@@ -66,6 +66,7 @@ one, the SQL uses the declared or derived name.
   destructive too, so `includeDestructive: false` leaves it out.
 - A replacement keeps a live `DEFERRABLE INITIALLY IMMEDIATE`, which a schema
   cannot declare, unless the schema declares `deferred: true`.
-- Both renderers throw on a replacement of a `PERIOD` foreign key.
+- Both renderers throw on a change of the actions or deferrability of a `PERIOD`
+  foreign key.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a
   reviewed manual migration for it.
