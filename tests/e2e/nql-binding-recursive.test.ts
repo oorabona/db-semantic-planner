@@ -91,12 +91,7 @@ c
 		}).withSchema(SCHEMA);
 		const one = orm.nql`categories | where id = 1 | select id, parentId | bind c
 c | select id, descendant[1.0].id as below`;
-		const direct = orm.nql`categories | where parentId = 1 | order by id | select id`;
-		const below = (await one.all()) as { id: number; below: number[] }[];
-		expect(below).toHaveLength(1);
-		expect([...below[0]!.below].sort()).toEqual(
-			((await direct.all()) as { id: number }[]).map((row) => row.id),
-		);
+		expect(await one.all()).toEqual([{ id: 1, below: [2] }]);
 		expect(one.dump().sql).toMatch(/__rc_0\.__depth < 1 AND/);
 
 		expect(() =>

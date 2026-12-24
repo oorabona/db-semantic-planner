@@ -243,7 +243,7 @@ if (constant.sql !== 'SELECT 9007199254740993 AS n FROM users' || constant.param
 - A number inside an expression, whether selected, filtered on or assigned, can therefore appear in the SQL text. [Parameter redaction](../guide/production.md#logging-redaction) covers parameters, not that text: pass a sensitive number as a parameter (`:name` or `${value}`).
 - A function that takes text needs the digits of such a number quoted: `lower('9007199254740993')`. PostgreSQL refuses `lower(9007199254740993)`, because it has no `lower(bigint)`.
 - After `->` or `->>`, a number names the key made of its text: `meta->>007` reads the key `7`.
-- `limit`, `offset`, a depth such as `descendant[3].name`, and the offset of `lag` and `lead` take a whole number, at most 9007199254740991; a traversal goes at most 100 levels deep. `limit 1.9` is refused; `limit 1.0` is `limit 1`.
+- `limit`, `offset`, a depth such as `descendant[3].name`, and the offset of `lag` and `lead` take a whole number, at most 9007199254740991. A depth written on a recursive traversal in a `select` is from 1 to 100. `limit 1.9` is refused; `limit 1.0` is `limit 1`.
 
 ---
 
@@ -253,7 +253,7 @@ if (constant.sql !== 'SELECT 9007199254740993 AS n FROM users' || constant.param
 
 *Schema: ecommerce*
 
-Filter rows by exact match. A literal compared with a column is sent as a parameter (`$1`, `$2`, ...).
+Filter rows by exact match. A number or a quoted text on its own, compared with a column, is sent as a parameter (`$1`, `$2`, ...).
 
 ```nql
 products | where active = true | limit 5
@@ -1566,7 +1566,7 @@ Range bound values that look like dates or times are recognised by the NQL lexer
 
 *Schema: ecommerce*
 
-Insert a row using `set col = val` syntax. All values are parameterized. The trailing `!` is a safety guard required for mutations without a WHERE clause — it prevents accidental execution.
+Insert a row using `set col = val` syntax. A number or a quoted text on its own is sent as a parameter; [Number Literals](#number-literals) says when a number inside an expression is written into the SQL text. The trailing `!` is a safety guard required for mutations without a WHERE clause — it prevents accidental execution.
 
 ```nql
 insert into categories set name = 'Accessories', slug = 'accessories'!

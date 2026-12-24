@@ -442,10 +442,15 @@ describe('number literals keep the digits written', () => {
 		});
 	});
 
-	it.each(['lag', 'lead'])(
-		'parses the offset of %s and refuses it in compile',
-		(name) => {
-			const text = `items | select ${name}(id, 1.00000000000000001) over (order by id) as n`;
+	it.each([
+		['lag', '1.00000000000000001'],
+		['lead', '1.00000000000000001'],
+		['lag', '9007199254740993'],
+		['lead', '9007199254740993'],
+	])(
+		'parses the offset of %s and refuses it in compile: %s',
+		(name, offset) => {
+			const text = `items | select ${name}(id, ${offset}) over (order by id) as n`;
 			expect(parse(text).success).toBe(true);
 			const result = compile(text, null);
 			expect(result.success).toBe(false);

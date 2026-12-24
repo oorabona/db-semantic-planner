@@ -225,7 +225,7 @@ export interface ExactNumber {
  */
 export interface LiteralExpressionIntent {
 	readonly kind: 'literal';
-	/** The literal value; a string is a text constant, never a number. */
+	/** The literal value. A string is text; the digits of a number go in an `ExactNumber`. */
 	readonly value: string | number | boolean | null | ExactNumber;
 	/** Optional alias */
 	readonly as?: string | undefined;

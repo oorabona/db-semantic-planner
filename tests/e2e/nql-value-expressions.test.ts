@@ -540,6 +540,43 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		});
 	});
 
+	it('filters on and assigns a function of the number and a CASE that returns it', async () => {
+		const db = await readingsOrm();
+		const byFunction = db.nql`readings | where price = round(0.1234567890123456789, 19) | select id`;
+		expect(byFunction.dump()).toMatchObject({
+			sql: `SELECT readings.id FROM ${T} WHERE readings.price = round(0.1234567890123456789, 19)`,
+			params: [],
+		});
+		expect(await byFunction.all()).toEqual([{ id: 1 }]);
+
+		const byCase = db.nql`readings | where amount = case when id = 1 then 9007199254740993 else id end | select id`;
+		expect(byCase.dump()).toMatchObject({
+			sql: `SELECT readings.id FROM ${T} WHERE readings.amount = CASE WHEN readings.id = $1 THEN 9007199254740993 ELSE readings.id END`,
+			params: [1],
+		});
+		expect(await byCase.all()).toEqual([{ id: 1 }]);
+
+		const setFunction = db.nql`update readings set price = round(0.1234567890123456788, 19) where id = 3`;
+		expect(setFunction.dump()).toMatchObject({
+			sql: `UPDATE ${T} SET price = round(0.1234567890123456788, 19) WHERE readings.id = $1`,
+			params: [3],
+		});
+		await setFunction.run();
+
+		const setCase = db.nql`update readings set amount = case when id = 3 then 9007199254740995 else id end where id = 3`;
+		expect(setCase.dump()).toMatchObject({
+			sql: `UPDATE ${T} SET amount = CASE WHEN readings.id = $1 THEN 9007199254740995 ELSE readings.id END WHERE readings.id = $2`,
+			params: [3, 3],
+		});
+		await setCase.run();
+		expect(await stored()).toEqual([
+			ROW_1,
+			ROW_2,
+			{ ...ROW_3, amount: '9007199254740995', price: '0.1234567890123456788' },
+			ROW_4,
+		]);
+	});
+
 	it('selects the number as a constant PostgreSQL types from its digits', async () => {
 		const db = await readingsOrm();
 		const query = db.nql`readings | where id = 1 | select 9007199254740993 as w, 0.1234567890123456789 as d, -9007199254740993 as nw, -0.1234567890123456789 as nd, 99999999999999999999 as big, -9223372036854775808 as low`;
@@ -665,17 +702,19 @@ describe('NQL number literals keep the value written (#1628)', () => {
 	it('gives a text function a number, which PostgreSQL refuses, unless it is quoted', async () => {
 		const db = await readingsOrm();
 		const whole = db.nql`readings | select lower(9007199254740993) as n`;
-		expect(whole.dump().sql).toBe(
-			`SELECT lower(9007199254740993) AS n FROM ${T}`,
-		);
+		expect(whole.dump()).toMatchObject({
+			sql: `SELECT lower(9007199254740993) AS n FROM ${T}`,
+			params: [],
+		});
 		await expect(whole.all()).rejects.toMatchObject({
 			code: '42883',
 			message: 'function lower(bigint) does not exist',
 		});
 		const decimal = db.nql`readings | select lower(0.1234567890123456789) as n`;
-		expect(decimal.dump().sql).toBe(
-			`SELECT lower(0.1234567890123456789) AS n FROM ${T}`,
-		);
+		expect(decimal.dump()).toMatchObject({
+			sql: `SELECT lower(0.1234567890123456789) AS n FROM ${T}`,
+			params: [],
+		});
 		await expect(decimal.all()).rejects.toMatchObject({
 			code: '42883',
 			message: 'function lower(numeric) does not exist',
@@ -719,6 +758,13 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		);
 		expect(value.dump().params).toEqual(['code', '9007199254740993']);
 		expect(await value.all()).toEqual([{ id: 1 }]);
+
+		const called = db.nql`readings | where json_extract_text(meta, 'code') = 9007199254740993 | select id`;
+		expect(called.dump()).toMatchObject({
+			sql: `SELECT readings.id FROM ${T} WHERE (readings.meta ->> $1) = $2`,
+			params: ['code', '9007199254740993'],
+		});
+		expect(await called.all()).toEqual([{ id: 1 }]);
 	});
 
 	it.each([
