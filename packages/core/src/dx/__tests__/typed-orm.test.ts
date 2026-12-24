@@ -1908,6 +1908,43 @@ describe('column names of a typed query (#1729)', () => {
 		});
 	});
 
+	it('takes the name a join gives its range as a whole row', () => {
+		const b = db.select('badges');
+		const whole = <const N extends string>(n: N) =>
+			op('@@@', expressionRef(n), param('x'));
+		const on = eq('s.id', expressionRef('badges.employeeId'));
+		compiled(() => {
+			b.where(whole('badges'));
+			b.join('employees', { as: 's', on }).where(whole('s'));
+			b.join('employee').where(whole('employee'));
+			const s = b.join('employee', { as: 's' });
+			s.where(whole('s'));
+			// @ts-expect-error the alias replaces the name of the relation
+			s.where(whole('employee'));
+			// @ts-expect-error nothing has this name
+			b.where(whole('s'));
+			// A hop of a path without an alias is named by the path to it.
+			const p = b.join('employee.department');
+			p.where(whole('employee')).where(whole('employee_department'));
+			// @ts-expect-error not the name of the second hop
+			p.where(whole('department'));
+			const last = b.join('employee.department.employees', { as: 's' });
+			last.where(whole('employee')).where(whole('employee_department'));
+			last.where(whole('s'));
+			// @ts-expect-error the alias replaces it
+			last.where(whole('employee_department_employees'));
+			const each = b.join('employee.department', { as: ['k', 'l'] });
+			each.where(whole('k')).where(whole('l'));
+			// @ts-expect-error the aliases replace it
+			each.where(whole('employee'));
+			let r = b;
+			if (cond) r = r.join('employee');
+			if (cond) r = r.join('employee', { as: 's' });
+			r.where(eq('id', 1));
+			b.join(name).join('employee', { as: name }).where(eq('id', 1));
+		});
+	});
+
 	it('reads the names from the table, whatever row type the caller gives', () => {
 		const given = db.select<'employees', { id: string }>('employees');
 		const from = db.from(db.tables.employees);

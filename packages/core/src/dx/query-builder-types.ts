@@ -404,6 +404,30 @@ type NamesAfterJoin<
 	: TSource['names'];
 /** An alias in a variable says nothing of the names a clause may read. */
 type KnownAlias<A extends string> = string extends A ? never : A;
+/** The ranges a relation path joins: each hop is named by its path, joined with `_`. */
+type HopNames<
+	T extends string,
+	TBefore extends string = '',
+> = T extends `${infer H}.${infer R}`
+	? `${TBefore}${H}` | HopNames<R, `${TBefore}${H}_`>
+	: `${TBefore}${T}`;
+/** The same without the last hop. */
+type FirstHops<
+	T extends string,
+	TBefore extends string = '',
+> = T extends `${infer H}.${infer R}`
+	? `${TBefore}${H}` | FirstHops<R, `${TBefore}${H}_`>
+	: never;
+/** The names a relation join gives its ranges: `as`, or the hops it leaves unnamed. */
+type RelationAliases<T extends string, A> = string extends T
+	? never
+	: [A] extends [never]
+		? HopNames<T>
+		: A extends readonly string[]
+			? KnownAlias<A[number]>
+			: A extends string
+				? KnownAlias<A> | FirstHops<T>
+				: never;
 type JoinCondition<
 	TSource extends RowSource,
 	T extends string,
@@ -1148,14 +1172,27 @@ export interface QueryBuilder<
 	 * })
 	 * ```
 	 */
-	join(
-		relationPath: string,
+	join<
+		const T extends string,
+		const A extends string | readonly string[] = never,
+	>(
+		relationPath: T,
 		opts?: {
 			type?: 'inner' | 'left';
-			as?: string | readonly string[];
+			as?: A;
 			on?: never;
 		},
-	): QueryBuilder<TResult, TInput, TSource>;
+	): QueryBuilder<
+		TResult,
+		TInput,
+		With<
+			TSource,
+			never,
+			TSource['ranges'],
+			TSource['outer'],
+			TSource['aliases'] | RelationAliases<T, A>
+		>
+	>;
 	/**
 	 * Join a BatchValuesRef (unnest-backed virtual table) with an explicit ON condition.
 	 *
