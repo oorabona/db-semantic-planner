@@ -568,11 +568,16 @@ d | where doc = ${[1, 2]} | select id`.dump();
 				adapter: await getTestAdapter(),
 			}).withSchema(SCHEMA);
 			const notes = (await orm).select('notes');
-			const { params } = outerOrm
-				.select('docs')
-				.where(existsSubquery(notes.where(eq('labels', []))))
-				.dump();
-			expect(params).toEqual(['[]']);
+			const read = (label: unknown[]) =>
+				outerOrm
+					.select('docs')
+					.columns(['id'])
+					.where(
+						and(eq('id', 1), existsSubquery(notes.where(eq('labels', label)))),
+					);
+			expect(read([]).dump().params).toEqual([1, '[]']);
+			expect(await read([1]).all()).toEqual([{ id: 1 }]);
+			expect(await read([9]).all()).toEqual([]);
 		},
 	);
 

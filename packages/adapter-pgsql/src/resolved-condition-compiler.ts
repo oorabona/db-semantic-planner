@@ -374,7 +374,7 @@ function metadata(
 			? binding.logicalTable
 			: operand.range.table,
 		operand.column,
-		operandContext(operand, ctx),
+		ctx,
 		state,
 	);
 }
@@ -392,12 +392,7 @@ function columnType(
 	if (source?.kind === 'modelColumn') {
 		const sourced =
 			output?.producerColumn ??
-			resolveAddressedColumnMetadata(
-				source.table,
-				source.column,
-				operandContext(operand, ctx),
-				state,
-			);
+			resolveAddressedColumnMetadata(source.table, source.column, ctx, state);
 		if (sourced?.originalDbType) {
 			const type = renderColumnDbType(sourced, ctx.schema).trim();
 			validateDbType(type);
@@ -427,12 +422,7 @@ function operandDeclaration(
 	const col =
 		source?.kind === 'modelColumn'
 			? (output?.producerColumn ??
-				resolveAddressedColumnMetadata(
-					source.table,
-					source.column,
-					operandContext(operand, ctx),
-					state,
-				))
+				resolveAddressedColumnMetadata(source.table, source.column, ctx, state))
 			: output === undefined &&
 					(operand.range.source === 'declared' ||
 						binding.pendingOutputNames !== undefined)
@@ -441,7 +431,7 @@ function operandDeclaration(
 							? binding.logicalTable
 							: operand.range.table,
 						operand.column,
-						operandContext(operand, ctx),
+						ctx,
 						state,
 					)
 				: undefined;
@@ -467,7 +457,13 @@ function jsonOperand(
 	inList = false,
 ): JsonOperand | undefined {
 	if (operand === undefined || operand.kind === 'aggregate') return undefined;
-	const { output, col } = operandDeclaration(operand, ctx, state);
+	// The query that reads the column declares it: the model of the statement
+	// that contains the query can lack the column, or give it another type.
+	const { output, col } = operandDeclaration(
+		operand,
+		{ ...operandContext(operand, ctx), typeLookupModel: undefined },
+		state,
+	);
 	if (output !== undefined && provenJsonDocument(output))
 		return { name: operand.column, arrayIsDocument: true };
 	if (output !== undefined && output.shape.kind !== 'scalar') return undefined;
