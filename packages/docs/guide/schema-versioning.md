@@ -151,8 +151,8 @@ changes together:
 - **Index, primary key, `UNIQUE`, `CHECK`, foreign key, `NOT NULL`.** The plan has one
   statement per table. It adds them to the partitions first, so that PostgreSQL attaches
   them to those of the parent, and removes them from the parent first. A foreign key that
-  a partition adds under the name of one that its parent replaces comes after the
-  replacement.
+  a partition adds comes after its parent's when the two differ, or when it takes the
+  name of one that the parent replaces.
 - **Default.** A default belongs to each table. The one of the parent is set with
   `ALTER TABLE ONLY`, and each partition keeps its own until the schema declares another.
   A partition that the schema does not declare then keeps its old default too: a row
@@ -295,6 +295,14 @@ comparison must describe the database, the names of its foreign keys included.
   identifier in it, and for a validation: the foreign key stays valid. If rows
   written in between break a foreign key that DOWN enforces again, PostgreSQL
   refuses the statement and the foreign key keeps its state.
+- On a partitioned table, DOWN restores the foreign key of the parent only. If the
+  new one equals a foreign key that a partition already had of its own, PostgreSQL
+  merges the two, and DOWN does not bring the partition's own back. A partition
+  validated while its parent was `NOT VALID` is `NOT VALID` after DOWN: validate it again.
+- When the parent's new foreign key and one that a partition already had differ only in
+  the columns that `ON DELETE` changes, PostgreSQL merges them too, and applies the
+  parent's columns. Compare again after the migration: the comparison then adds the
+  partition's own foreign key.
 - A schema cannot declare a temporal foreign key (`PERIOD`). The comparison
   reports one that no declaration matches, on a table the schema declares, as
   `undeclared_temporal_foreign_key`, without SQL, and never plans its removal; removing its table or its columns

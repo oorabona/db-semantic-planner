@@ -1037,8 +1037,7 @@ function groupByPhase(changes: readonly SchemaChange[]): SchemaChange[][] {
 		let phase = getPhase(change.kind);
 		if (extension !== undefined && removedExtensions.has(extension))
 			phase = UNUSED_OBJECT_PHASE;
-		// The partition still has a foreign key of that name from its parent.
-		if (change.meta?.needsNameOfReplaced === true)
+		if (change.meta?.followsParentKey === true)
 			phase = getPhase('alter_foreign_key') + 1;
 		phases[phase]!.push(change);
 	}

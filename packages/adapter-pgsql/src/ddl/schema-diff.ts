@@ -1360,6 +1360,24 @@ function sameForeignKey(
 }
 
 /**
+ * Whether PostgreSQL takes the key of a partition for the one its parent gets. It
+ * compares neither the columns that ON DELETE changes, so it attaches two keys that
+ * differ, nor the enforcement, on which it then refuses the parent's.
+ */
+function isTakenForSame(
+	left: ForeignKeyIR,
+	right: ForeignKeyIR,
+	comparedSchema: string | undefined,
+): boolean {
+	const compared = ({
+		onDeleteColumns: _columns,
+		notEnforced: _notEnforced,
+		...rest
+	}: ForeignKeyIR): ForeignKeyIR => rest;
+	return sameForeignKey(compared(left), compared(right), comparedSchema);
+}
+
+/**
  * Whether the change of a parent already makes this one on the partition. Only a
  * change that a partition can never have on its own counts: PostgreSQL refuses to
  * run it on the partition.
@@ -1413,8 +1431,8 @@ const PARENT_ONLY_KINDS: ReadonlySet<SchemaChange['kind']> = new Set([
 ]);
 
 /**
- * The change that a declared foreign key still needs when the partition already
- * has it through an ancestor. The ancestor's own change can take it away.
+ * The change that a declared foreign key still needs on a partition: none when the
+ * partition already has it through an ancestor. The ancestor's own change can take it away.
  */
 function withInheritedForeignKey(
 	change: SchemaChange,
@@ -1422,25 +1440,38 @@ function withInheritedForeignKey(
 	changesOf: (table: string) => readonly SchemaChange[],
 	comparedSchema: string | undefined,
 ): SchemaChange | undefined {
-	if (
-		change.kind !== 'add_foreign_key' ||
-		catalog === undefined ||
-		catalog.ancestors.length === 0
-	)
-		return change;
+	if (catalog === undefined || catalog.ancestors.length === 0) return change;
 	const fk = change.meta?.fk as ForeignKeyIR;
 	const isDeclared = (candidate: ForeignKeyIR) =>
 		sameForeignKey(candidate, fk, comparedSchema);
+	const ancestorChanges = catalog.ancestors
+		.filter((ancestor) => ancestor.schema === catalog.schema)
+		.flatMap((ancestor) => changesOf(ancestor.name));
+	if (change.kind === 'alter_foreign_key')
+		return ancestorChanges.some(({ kind, meta }) => {
+			if (kind !== 'add_foreign_key' && kind !== 'alter_foreign_key')
+				return false;
+			const given = meta?.fk as ForeignKeyIR;
+			return !isDeclared(given) && isTakenForSame(given, fk, comparedSchema);
+		})
+			? { ...change, meta: { ...change.meta, followsParentKey: true } }
+			: change;
+	if (change.kind !== 'add_foreign_key') return change;
 	const allInherited = catalog.inheritedForeignKeys ?? [];
 	const inherited = allInherited.filter(isDeclared);
 	const addedName = fk.name ?? pgForeignKeyName(change.table, fk.columns);
 	const nameIsTaken = allInherited.some(({ name }) => name === addedName);
 	let followsDestructiveChange = false;
-	let needsNameOfReplaced = false;
-	const ancestorChanges = catalog.ancestors
-		.filter((ancestor) => ancestor.schema === catalog.schema)
-		.flatMap((ancestor) => changesOf(ancestor.name));
+	let followsParentKey = false;
 	for (const { kind, meta, destructive } of ancestorChanges) {
+		// A key that the partition already has when the parent gets another one can
+		// be attached to it, or refuse it. DOWN then removes the partition's first.
+		if (kind === 'add_foreign_key' || kind === 'alter_foreign_key') {
+			const given = meta?.fk as ForeignKeyIR;
+			followsParentKey ||=
+				fkKey(given, comparedSchema) === fkKey(fk, comparedSchema) &&
+				!isDeclared(given);
+		}
 		if (kind !== 'drop_foreign_key' && kind !== 'alter_foreign_key') continue;
 		const removed = (
 			kind === 'drop_foreign_key' ? meta?.fk : meta?.oldFk
@@ -1451,7 +1482,8 @@ function withInheritedForeignKey(
 		}
 		// The replacement has no name to validate yet.
 		if (kind === 'alter_foreign_key') {
-			needsNameOfReplaced ||= nameIsTaken;
+			// The partition still has a foreign key of that name from its parent.
+			followsParentKey ||= nameIsTaken;
 			const replacement = meta?.fk as ForeignKeyIR;
 			if (
 				isDeclared(replacement) &&
@@ -1466,7 +1498,7 @@ function withInheritedForeignKey(
 			meta: {
 				...change.meta,
 				...(followsDestructiveChange ? { followsDestructiveChange } : {}),
-				...(needsNameOfReplaced ? { needsNameOfReplaced } : {}),
+				...(followsParentKey ? { followsParentKey } : {}),
 			},
 		};
 	if (

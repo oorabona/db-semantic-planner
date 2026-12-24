@@ -2054,6 +2054,276 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				},
 			);
 
+			it('gives the partition its own after the different one of the parent, and removes it first', async () => {
+				await inherited('');
+				const before = await actions();
+				const tables = trees(
+					fk({ onDelete: 'CASCADE' }),
+					fk({ name: 'fk_l_own' }),
+				);
+				const diff = await compare(tables);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(await actions()).toEqual([
+					{ name: `${target}.l`, action: 'a' },
+					{ name: `${target}.l`, action: 'c' },
+					{ name: `${target}.p`, action: 'c' },
+				]);
+				expect(summary(await compare(tables))).toEqual([]);
+				expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
+				expect(await actions()).toEqual(before);
+			});
+
+			it.each([
+				['the parent', { notEnforced: true }, {}],
+				['the partition', {}, { notEnforced: true }],
+			])(
+				'adds both when only %s declares it not enforced',
+				async (_label, parent, partition) => {
+					const [version] = (await rows(
+						"SELECT current_setting('server_version_num')::int AS number",
+					)) as { number: number }[];
+					if (version!.number < 180000) return;
+					await live('id integer NOT NULL, ref integer');
+					const tables = trees(fk(parent), fk(partition));
+					expect(await migrate(await compare(tables))).toBeUndefined();
+					expect(
+						await rows(
+							"SELECT conrelid::regclass::text AS name, conenforced AS enforced FROM pg_constraint WHERE contype = 'f' AND connamespace = '$S'::regnamespace ORDER BY 1, 2",
+						),
+					).toEqual([
+						{ name: `${target}.l`, enforced: false },
+						{ name: `${target}.l`, enforced: true },
+						{ name: `${target}.p`, enforced: !('notEnforced' in parent) },
+					]);
+					expect(summary(await compare(tables))).toEqual([]);
+				},
+			);
+
+			it('goes up and down between every pair of states, but for the known ones', async () => {
+				const states = {
+					none: undefined,
+					plain: {},
+					cascade: { onDelete: 'CASCADE' },
+				} as const;
+				const names = ['none', 'plain', 'cascade'] as const;
+				const pairs = names.flatMap((parent) =>
+					names.map((partition) => [parent, partition] as const),
+				);
+				/** The distinct actions in effect: two equal keys do what one does. */
+				const inEffect = async () => [
+					...new Set((await actions()).map((row) => JSON.stringify(row))),
+				];
+				const declare = (state: (typeof names)[number]) =>
+					states[state] === undefined ? {} : fk(states[state]);
+				const foreignKeyChanges = async (tables: readonly TableIR[]) => {
+					const diff = await compare(tables);
+					return {
+						...diff,
+						changes: diff.changes.filter(({ kind }) =>
+							kind.endsWith('foreign_key'),
+						),
+					};
+				};
+				const upRefused: string[] = [];
+				const upIncomplete: string[] = [];
+				const downRefused: string[] = [];
+				const downIncomplete: string[] = [];
+				for (const start of pairs)
+					for (const end of pairs) {
+						const label = `${start.join('/')} to ${end.join('/')}`;
+						await executeDdl(
+							['DROP TABLE IF EXISTS $S.p', 'DROP TABLE IF EXISTS $S.r'].map(
+								at,
+							),
+						);
+						await live('id integer NOT NULL, ref integer');
+						// The parent first: a key added to the partition then stays its own.
+						for (const [name, state] of [
+							['p', start[0]],
+							['l', start[1]],
+						] as const)
+							if (state !== 'none')
+								await executeDdl([
+									at(
+										`ALTER TABLE $S.${name} ADD CONSTRAINT fk_${name}_ref FOREIGN KEY (ref) REFERENCES $S.r (id) ${state === 'cascade' ? 'ON DELETE CASCADE' : ''}`,
+									),
+								]);
+						const before = await inEffect();
+						const tables = trees(declare(end[0]), declare(end[1]));
+						const diff = await foreignKeyChanges(tables);
+						if ((await migrate(diff)) !== undefined) {
+							upRefused.push(label);
+							expect(await inEffect()).toEqual(before);
+							continue;
+						}
+						if ((await foreignKeyChanges(tables)).changes.length > 0)
+							upIncomplete.push(label);
+						if ((await migrate(diff, generatePhysicalDownSQL)) !== undefined)
+							downRefused.push(label);
+						else if (
+							JSON.stringify(await inEffect()) !== JSON.stringify(before)
+						)
+							downIncomplete.push(label);
+					}
+				expect({
+					upRefused,
+					upIncomplete,
+					downRefused,
+					downIncomplete,
+				}).toEqual({
+					// PostgreSQL attaches the partition's key to the new one of the parent,
+					// then refuses to change it.
+					upRefused: [
+						'none/plain to plain/cascade',
+						'none/cascade to cascade/plain',
+					],
+					upIncomplete: [],
+					downRefused: [
+						'plain/plain to cascade/cascade',
+						'cascade/cascade to plain/plain',
+					],
+					// #1953
+					downIncomplete: [
+						'none/plain to plain/plain',
+						'none/cascade to cascade/cascade',
+						'plain/cascade to cascade/cascade',
+						'cascade/plain to plain/plain',
+					],
+				});
+			}, 120_000);
+
+			describe('with a list of ON DELETE columns', () => {
+				const pair = [id, integer('a'), integer('b')];
+				const pairs = table(
+					'pairs',
+					[
+						{ ...integer('a'), nullable: false },
+						{ ...integer('b'), nullable: false },
+					],
+					{ primaryKey: ['a', 'b'] },
+				);
+				const setNull = (column: string): Partial<TableIR> => ({
+					foreignKeys: [
+						{
+							columns: ['a', 'b'],
+							references: { table: 'pairs', columns: ['a', 'b'] },
+							onDelete: 'SET NULL',
+							onDeleteColumns: [column],
+						},
+					],
+				});
+				const byPair = 'CREATE INDEX idx_p_a_b ON $S.p (a, b)';
+				const data = [
+					'INSERT INTO $S.pairs VALUES (1, 1)',
+					'INSERT INTO $S.p (id, a, b) VALUES (1, 1, 1)',
+				];
+				beforeEach(async () => {
+					await executeDdl([
+						at(
+							'CREATE TABLE $S.pairs (a integer, b integer, PRIMARY KEY (a, b))',
+						),
+					]);
+				});
+
+				it('keeps the key of the partition beside a different list on the parent', async () => {
+					await executeDdl(
+						[
+							'CREATE TABLE $S.p (id integer NOT NULL, a integer, b integer) PARTITION BY RANGE (id)',
+							'CREATE TABLE $S.l PARTITION OF $S.p FOR VALUES FROM (0) TO (5)',
+							...data,
+						].map(at),
+					);
+					const tables = [
+						pairs,
+						table('l', pair, setNull('b')),
+						table('p', pair, { ...setNull('a'), ...byId }),
+					];
+					expect(await migrate(await compare(tables))).toBeUndefined();
+					expect(
+						await rows(
+							"SELECT conrelid::regclass::text AS name, conparentid <> 0 AS inherited, pg_get_constraintdef(oid) LIKE '%SET NULL (b)' AS sets_b FROM pg_constraint WHERE contype = 'f' AND connamespace = '$S'::regnamespace ORDER BY 1, 2",
+						),
+					).toEqual([
+						{ name: `${target}.l`, inherited: false, sets_b: true },
+						{ name: `${target}.l`, inherited: true, sets_b: false },
+						{ name: `${target}.p`, inherited: false, sets_b: false },
+					]);
+					expect(summary(await compare(tables))).toEqual([]);
+				});
+
+				it('changes both keys when only their lists differ afterwards', async () => {
+					const own =
+						'FOREIGN KEY (a, b) REFERENCES $S.pairs (a, b) ON DELETE CASCADE';
+					await executeDdl(
+						[
+							'CREATE TABLE $S.p (id integer NOT NULL, a integer, b integer) PARTITION BY RANGE (id)',
+							'CREATE TABLE $S.l PARTITION OF $S.p FOR VALUES FROM (0) TO (5)',
+							`ALTER TABLE $S.p ADD CONSTRAINT fk_p_a_b ${own}`,
+							`ALTER TABLE $S.l ADD CONSTRAINT fk_l_a_b ${own}`,
+							...data,
+						].map(at),
+					);
+					const tables = [
+						pairs,
+						table('l', pair, setNull('b')),
+						table('p', pair, { ...setNull('a'), ...byId }),
+					];
+					expect(await migrate(await compare(tables))).toBeUndefined();
+					expect(
+						await rows(
+							"SELECT conname AS name, conparentid <> 0 AS inherited, pg_get_constraintdef(oid) LIKE '%SET NULL (b)' AS sets_b FROM pg_constraint WHERE contype = 'f' AND conrelid = '$S.l'::regclass ORDER BY 1",
+						),
+					).toEqual([
+						{ name: 'fk_l_a_b', inherited: false, sets_b: true },
+						{ name: 'fk_p_a_b', inherited: true, sets_b: false },
+					]);
+					expect(summary(await compare(tables))).toEqual([]);
+				});
+
+				it.each([
+					[
+						'has its columns in another order',
+						'CREATE TABLE $S.p (id integer NOT NULL, a integer, b integer) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S.l (a integer, b integer, id integer NOT NULL)',
+					],
+					[
+						'has fewer columns than its parent had',
+						'CREATE TABLE $S.p (x integer, y integer, id integer NOT NULL, b integer, a integer) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S.l (id integer NOT NULL, b integer, a integer)',
+					],
+				])(
+					'reads the list of the parent when the partition %s',
+					async (_label, parent, partition) => {
+						await executeDdl(
+							[
+								parent,
+								'ALTER TABLE $S.p DROP COLUMN IF EXISTS x, DROP COLUMN IF EXISTS y',
+								'CREATE TABLE $S.m (b integer, id integer NOT NULL, a integer) PARTITION BY RANGE (id)',
+								partition,
+								'ALTER TABLE $S.m ATTACH PARTITION $S.l FOR VALUES FROM (0) TO (5)',
+								'ALTER TABLE $S.p ATTACH PARTITION $S.m FOR VALUES FROM (0) TO (5)',
+								byPair,
+								'ALTER TABLE $S.p ADD CONSTRAINT fk_p_a_b FOREIGN KEY (a, b) REFERENCES $S.pairs (a, b) ON DELETE SET NULL (a)',
+								...data,
+							].map(at),
+						);
+						const diff = await compare([
+							pairs,
+							table('l', pair, setNull('a')),
+							table('m', pair, { ...setNull('a'), ...byId }),
+							table('p', pair, { ...setNull('a'), ...byId }),
+						]);
+						expect(
+							summary(diff).filter(({ kind }) => kind.endsWith('foreign_key')),
+						).toEqual([]);
+						await executeDdl([at('DELETE FROM $S.pairs')]);
+						expect(await rows('SELECT a, b FROM $S.l')).toEqual([
+							{ a: null, b: 1 },
+						]);
+					},
+				);
+			});
+
 			it('gets none of its own while the removal on the parent is left out', async () => {
 				await inherited('');
 				const diff = await compare(trees({}, fk()));

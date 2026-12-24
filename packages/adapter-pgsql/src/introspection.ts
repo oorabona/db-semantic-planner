@@ -771,15 +771,28 @@ async function queryAllCatalogs(
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period,
 			   c.confmatchtype = 'f' AS match_full,
-			   (SELECT pg_catalog.array_agg(listed_attr.attname::text ORDER BY listed.ord)
-			      FROM pg_catalog.jsonb_array_elements_text(
-			        CASE pg_catalog.jsonb_typeof(pg_catalog.to_jsonb(c) -> 'confdelsetcols')
-			          WHEN 'array' THEN pg_catalog.to_jsonb(c) -> 'confdelsetcols'
+			   -- PostgreSQL applies the list of the topmost key to every partition, and
+			   -- copies its column numbers without mapping them to the partition.
+			   (WITH RECURSIVE ancestry AS (
+			      SELECT c.conrelid, c.conparentid,
+			             pg_catalog.to_jsonb(c) -> 'confdelsetcols' AS columns
+			      UNION ALL
+			      SELECT up.conrelid, up.conparentid,
+			             pg_catalog.to_jsonb(up) -> 'confdelsetcols'
+			        FROM ancestry
+			        JOIN pg_constraint up ON up.oid = ancestry.conparentid
+			    )
+			    SELECT pg_catalog.array_agg(listed_attr.attname::text ORDER BY listed.ord)
+			      FROM ancestry
+			      CROSS JOIN LATERAL pg_catalog.jsonb_array_elements_text(
+			        CASE pg_catalog.jsonb_typeof(ancestry.columns)
+			          WHEN 'array' THEN ancestry.columns
 			        END
 			      ) WITH ORDINALITY AS listed(attnum, ord)
 			      LEFT JOIN pg_attribute listed_attr
-			        ON listed_attr.attrelid = c.conrelid
+			        ON listed_attr.attrelid = ancestry.conrelid
 			        AND listed_attr.attnum = listed.attnum::smallint
+			     WHERE ancestry.conparentid = 0
 			   ) AS delete_columns,
 			   parent.oid IS NOT NULL AS inherited
 			 FROM pg_constraint c
