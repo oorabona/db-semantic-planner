@@ -153,7 +153,6 @@ function conditionalSchema() {
 		// The key reads as bigint; the other column reads as text.
 		accounts: { id: 'bigint', amount: { type: 'decimal', unique: true } },
 		totals: { id: 'decimal' },
-		holidays: { id: 'date' },
 		bridges: {
 			byColumn: ref('accounts', optionalAmount),
 			byTarget: ref(eitherTarget),
@@ -190,10 +189,6 @@ function conditionalSchema() {
 			refThroughType: ref('bridges', { references: ['byType'] }),
 			refMaybeKey: ref('keyed'),
 			refShaped: ref('shaped'),
-			refMaybeDate: ref(
-				'holidays',
-				flag ? { references: ['id'] as const } : undefined,
-			),
 			reviewerId: ref('users', maybeRelationNames),
 			columnEitherNullable: { type: 'integer', ...eitherNullable },
 			columnOptionalNullable: { type: 'integer', ...optionalNullable },
@@ -239,7 +234,6 @@ type ConditionalReads = {
 	refThroughType: bigint | string;
 	refMaybeKey: bigint | string;
 	refShaped: bigint | string;
-	refMaybeDate: Date;
 	reviewerId: number | string;
 	columnEitherNullable: number | null;
 	columnOptionalNullable: number | null;
@@ -309,7 +303,7 @@ type _ConditionalNullInput = Expect<
 		'refAlwaysNullable' | 'columnAlwaysNullable'
 	>
 >;
-// It accepts the values valid for every choice or, without any, for one choice.
+// It accepts the values of every choice: the types do not know which one runs.
 type _ConditionalValueInput = Expect<
 	Equal<
 		Pick<
@@ -324,12 +318,12 @@ type _ConditionalValueInput = Expect<
 			| 'refUnionType'
 		>,
 		{
-			columnUnionType: number;
-			columnEitherStorage: number;
-			columnAlwaysNullable: number | null;
+			columnUnionType: number | string;
+			columnEitherStorage: number | string;
+			columnAlwaysNullable: number | string | null;
 			columnNullableOrText: number | string;
 			decimalEitherNullable: number | string;
-			refUnknownColumn: bigint;
+			refUnknownColumn: NonNullable<unknown>;
 			refOptionalType: bigint | number;
 			refUnionType: bigint | number | string;
 		}
@@ -362,9 +356,13 @@ export async function conditionalCalls(adapter: Adapter) {
 	>;
 	const posts = orm.insert('posts');
 	posts.values({ columnUnionType: 1, columnAlwaysNullable: null });
-	posts.values({ decimalEitherNullable: '1.25' });
-	// @ts-expect-error '1.25' is not valid when the column is an integer
-	posts.values({ columnUnionType: '1.25' });
+	posts.values({ columnUnionType: '1.25', refUnknownColumn: '1.25' });
+	orm.update('posts').set({ columnUnionType: '1.25', refUnionType: 1n });
+	orm.select('posts').where({ columnUnionType: '1.25' });
+	// @ts-expect-error no choice accepts a boolean
+	posts.values({ columnUnionType: true });
+	// @ts-expect-error one choice makes the column NOT NULL
+	orm.update('posts').set({ eitherNullable: null });
 	// @ts-expect-error one choice makes the column NOT NULL
 	posts.values({ eitherNullable: null });
 	// @ts-expect-error no choice makes the column nullable

@@ -349,15 +349,13 @@ type ResolveRef<
 		>
 	: never;
 
-type TargetReadOfType<Type> = Type extends 'unresolved'
-	? unknown
+type TargetReadOfType<Type> = Type extends 'bigint'
+	? bigint
 	: Type extends 'decimal'
 		? string
-		: Type extends 'missing' | 'string' | 'text' | 'uuid' | 'number' | 'integer'
-			? number | string
-			: Type extends SchemaColumnType
-				? MapColumnTypeToTS<Type>
-				: never;
+		: Type extends 'unresolved'
+			? unknown
+			: number | string;
 
 /** The read type of a ref option `type`; `Default` when it may be absent. */
 type DeclaredReadOr<Declared, Default> = Declared extends 'decimal'
@@ -388,12 +386,17 @@ type ReadOfRefOptions<
 	: never;
 
 /** Resolve only the source's logical type; a target's js mode is not inherited. */
-export type InferRefReadTypeFromSchema<
+type InferRefNonNullReadType<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
 > = R extends RefDefinition
-	? ReadOfRefOptions<S, R['target'], R['options']> | NullOf<R['options']>
+	? ReadOfRefOptions<S, R['target'], R['options']>
 	: never;
+
+export type InferRefReadTypeFromSchema<
+	S extends SchemaDefinition,
+	R extends RefDefinition,
+> = InferRefNonNullReadType<S, R> | NullOf<R['options']>;
 
 type SqlOfType<Type> = Type extends 'missing' | 'unresolved'
 	? unknown
@@ -411,54 +414,20 @@ export type InferRefSqlTypeFromSchema<
 	: never;
 
 /**
- * What a write accepts, from one `{ value }` per choice: the values valid for
- * every choice or, when there is none, the values valid for one of them.
+ * What a write to a ref accepts, `null` apart: the values of every choice. When
+ * only some choices leave the column unknown, any value except `null`.
  */
-export type WriteValue<Choices extends { value: unknown }> = (
-	Choices extends unknown
-		? (choice: Choices) => void
-		: never
-) extends (choice: infer Every extends { value: unknown }) => void
-	? [Every['value']] extends [never]
-		? Choices['value']
-		: Every['value']
-	: never;
-
-type RefWriteChoice<Type, Read> = {
-	value: Read | Extract<SqlOfType<Type>, number | bigint>;
-};
-
-type RefWriteChoicesOfType<
-	S extends SchemaDefinition,
-	Target,
-	Options,
-	Declared,
-> = Declared extends SchemaColumnType
-	? RefWriteChoice<Declared, JsReadOr<Options, DeclaredReadOr<Declared, never>>>
-	: TargetWriteChoices<
-			Options,
-			ResolveTarget<S, Target, Held<Options, 'references'>, []>
-		>;
-
-type TargetWriteChoices<Options, Type> = Type extends unknown
-	? RefWriteChoice<Type, JsReadOr<Options, TargetReadOfType<Type>>>
-	: never;
-
-type RefWriteChoicesOfOptions<
-	S extends SchemaDefinition,
-	Target,
-	Options,
-> = Options extends unknown
-	? RefWriteChoicesOfType<S, Target, Options, Held<Options, 'type'>>
-	: never;
-
-/** One `{ value }` per choice of a ref, for {@link WriteValue}. */
-export type RefWriteChoices<
+export type InferRefInputFromSchema<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
-> = R extends RefDefinition
-	? RefWriteChoicesOfOptions<S, R['target'], R['options']>
-	: never;
+> =
+	unknown extends InferRefNonNullReadType<S, R>
+		? [ResolveRef<S, R['target'], R['options'], []>] extends ['unresolved']
+			? unknown
+			: NonNullable<unknown>
+		:
+				| InferRefNonNullReadType<S, R>
+				| Extract<InferRefSqlTypeFromSchema<S, R>, number | bigint>;
 
 /** The read type of a column, one part per branch of its declaration. */
 type InferColumnReadType<
