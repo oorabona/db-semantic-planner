@@ -1003,6 +1003,8 @@ async function queryAllCatalogs(
 			   SELECT kn.nspname::pg_catalog.text AS schema, kc.relname::pg_catalog.text AS name
 			     FROM parent
 			     JOIN pg_constraint k ON k.oid = parent.oid AND k.conparentid = 0
+			      -- On PostgreSQL 15, the parent of a primary key can be a UNIQUE constraint.
+			      AND k.contype = 'p'
 			     JOIN pg_class kc ON kc.oid = k.conrelid
 			     JOIN pg_namespace kn ON kn.oid = kc.relnamespace
 			 ) key_owner ON true

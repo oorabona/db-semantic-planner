@@ -28,7 +28,7 @@
 			"position": "relation-every",
 			"kind": "notExistsSubquery",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1))) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [53, 13],
 			"error": null
 		},
@@ -36,7 +36,7 @@
 			"position": "relation-every",
 			"kind": "notExistsSubquery",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1))) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [53, 13],
 			"error": null
 		},
@@ -52,7 +52,7 @@
 			"position": "relation-every",
 			"kind": "notExistsSubquery",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2))) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2)))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 53, 17],
 			"error": null
 		},
@@ -68,7 +68,7 @@
 			"position": "relation-every",
 			"kind": "exists",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -76,7 +76,7 @@
 			"position": "relation-every",
 			"kind": "exists",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -92,7 +92,7 @@
 			"position": "relation-every",
 			"kind": "exists",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -108,7 +108,7 @@
 			"position": "relation-every",
 			"kind": "notExists",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1))) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -116,7 +116,7 @@
 			"position": "relation-every",
 			"kind": "notExists",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1))) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -132,7 +132,7 @@
 			"position": "relation-every",
 			"kind": "notExists",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -148,7 +148,7 @@
 			"position": "relation-every",
 			"kind": "some",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -156,7 +156,7 @@
 			"position": "relation-every",
 			"kind": "some",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -172,7 +172,7 @@
 			"position": "relation-every",
 			"kind": "some",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -180,7 +180,7 @@
 			"position": "relation-every",
 			"kind": "every",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $1))))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $1) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL)))))))",
 			"params": [61],
 			"error": null
 		},
@@ -188,7 +188,7 @@
 			"position": "relation-every",
 			"kind": "every",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $1))) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $1) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL))))) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -196,7 +196,7 @@
 			"position": "relation-every",
 			"kind": "every",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $1))) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $1) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL))))) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -204,7 +204,7 @@
 			"position": "relation-every",
 			"kind": "every",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $1)))))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $1) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL))))))))",
 			"params": [61],
 			"error": null
 		},
@@ -212,7 +212,7 @@
 			"position": "relation-every",
 			"kind": "every",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $2)))) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $2) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL)))))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -228,7 +228,7 @@
 			"position": "relation-every",
 			"kind": "none",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1))) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -236,7 +236,7 @@
 			"position": "relation-every",
 			"kind": "none",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1))) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -252,7 +252,7 @@
 			"position": "relation-every",
 			"kind": "none",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -260,7 +260,7 @@
 			"position": "relation-every",
 			"kind": "expression",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (length(posts_exists_0.name) > $1)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (length(posts_exists_0.name) > $1) IS NOT TRUE))",
 			"params": [2],
 			"error": null
 		},
@@ -268,7 +268,7 @@
 			"position": "relation-every",
 			"kind": "expression",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (length(posts_exists_0.name) > $1 AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND ((length(posts_exists_0.name) > $1) IS NOT TRUE OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [2, 13],
 			"error": null
 		},
@@ -276,7 +276,7 @@
 			"position": "relation-every",
 			"kind": "expression",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (length(posts_exists_0.name) > $1 OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (length(posts_exists_0.name) > $1) IS NOT TRUE AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [2, 13],
 			"error": null
 		},
@@ -284,7 +284,7 @@
 			"position": "relation-every",
 			"kind": "expression",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (length(posts_exists_0.name) > $1))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (length(posts_exists_0.name) > $1) IS NOT FALSE))",
 			"params": [2],
 			"error": null
 		},
@@ -292,7 +292,7 @@
 			"position": "relation-every",
 			"kind": "expression",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (length(posts_exists_0.name) > $2) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR (length(posts_exists_0.name) > $2) IS NOT FALSE AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 2, 17],
 			"error": null
 		},
@@ -348,7 +348,7 @@
 			"position": "relation-every",
 			"kind": "exists-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -356,7 +356,7 @@
 			"position": "relation-every",
 			"kind": "exists-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -388,7 +388,7 @@
 			"position": "relation-every",
 			"kind": "exists-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -404,7 +404,7 @@
 			"position": "relation-every",
 			"kind": "notExists-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1))) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -412,7 +412,7 @@
 			"position": "relation-every",
 			"kind": "notExists-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1))) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -428,7 +428,7 @@
 			"position": "relation-every",
 			"kind": "notExists-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -444,7 +444,7 @@
 			"position": "relation-every",
 			"kind": "some-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -452,7 +452,7 @@
 			"position": "relation-every",
 			"kind": "some-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -468,7 +468,7 @@
 			"position": "relation-every",
 			"kind": "some-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -476,7 +476,7 @@
 			"position": "relation-every",
 			"kind": "every-custom-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $1))))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $1) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL)))))))",
 			"params": [61],
 			"error": null
 		},
@@ -484,7 +484,7 @@
 			"position": "relation-every",
 			"kind": "every-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $1))) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $1) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL))))) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -492,7 +492,7 @@
 			"position": "relation-every",
 			"kind": "every-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $1))) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $1) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL))))) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -500,7 +500,7 @@
 			"position": "relation-every",
 			"kind": "every-custom-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $1)))))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $1) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL))))))))",
 			"params": [61],
 			"error": null
 		},
@@ -508,7 +508,7 @@
 			"position": "relation-every",
 			"kind": "every-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $2)))) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $2) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL)))))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -524,7 +524,7 @@
 			"position": "relation-every",
 			"kind": "none-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1))) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -532,7 +532,7 @@
 			"position": "relation-every",
 			"kind": "none-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1))) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -548,7 +548,7 @@
 			"position": "relation-every",
 			"kind": "none-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -564,7 +564,7 @@
 			"position": "relation-every",
 			"kind": "exists-no-pk-default-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -572,7 +572,7 @@
 			"position": "relation-every",
 			"kind": "exists-no-pk-default-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -588,7 +588,7 @@
 			"position": "relation-every",
 			"kind": "exists-no-pk-default-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -604,7 +604,7 @@
 			"position": "relation-every",
 			"kind": "notExists-no-pk-default-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1))) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -612,7 +612,7 @@
 			"position": "relation-every",
 			"kind": "notExists-no-pk-default-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1))) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -628,7 +628,7 @@
 			"position": "relation-every",
 			"kind": "notExists-no-pk-default-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -644,7 +644,7 @@
 			"position": "relation-every",
 			"kind": "some-no-pk-default-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -652,7 +652,7 @@
 			"position": "relation-every",
 			"kind": "some-no-pk-default-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -668,7 +668,7 @@
 			"position": "relation-every",
 			"kind": "some-no-pk-default-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -676,7 +676,7 @@
 			"position": "relation-every",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $1))))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $1) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL)))))))",
 			"params": [61],
 			"error": null
 		},
@@ -684,7 +684,7 @@
 			"position": "relation-every",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $1))) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $1) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL))))) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -692,7 +692,7 @@
 			"position": "relation-every",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $1))) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $1) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL))))) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -700,7 +700,7 @@
 			"position": "relation-every",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $1)))))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $1) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL))))))))",
 			"params": [61],
 			"error": null
 		},
@@ -708,7 +708,7 @@
 			"position": "relation-every",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND NOT (comments_exists_1.score = $2)))) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND (NOT (comments_exists_1.score = $2) OR NOT (comments_exists_1.score IS DISTINCT FROM NULL)))))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -724,7 +724,7 @@
 			"position": "relation-every",
 			"kind": "none-no-pk-default-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1))) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -732,7 +732,7 @@
 			"position": "relation-every",
 			"kind": "none-no-pk-default-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1))) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -748,7 +748,7 @@
 			"position": "relation-every",
 			"kind": "none-no-pk-default-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -764,7 +764,7 @@
 			"position": "relation-every",
 			"kind": "exists-no-pk-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.matrix_pk = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.matrix_pk = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.matrix_pk = posts_exists_0.\"authorId\" AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.matrix_pk = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) OR NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -772,7 +772,7 @@
 			"position": "relation-every",
 			"kind": "exists-no-pk-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.matrix_pk = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.matrix_pk = comments_exists_1.\"postId\" AND comments_exists_1.score = $1) OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.matrix_pk = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.matrix_pk = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (posts_exists_0.score = $2) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [61, 13],
 			"error": null
 		},
@@ -788,7 +788,7 @@
 			"position": "relation-every",
 			"kind": "exists-no-pk-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.matrix_pk = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.matrix_pk = comments_exists_1.\"postId\" AND comments_exists_1.score = $2)) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.matrix_pk = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $1) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL) OR NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.matrix_pk = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))) AND (NOT (posts_exists_0.score = $3) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [13, 61, 17],
 			"error": null
 		},
