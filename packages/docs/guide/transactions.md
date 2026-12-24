@@ -125,9 +125,117 @@ Three parameters are refused:
 - `standard_conforming_strings`: PostgreSQL reads the text you write in `tx.sql()` and `raw()` with the value you chose.
 :::
 
+### Bulk writes on a pool that forces custom plans
+
+A pool can set `plan_cache_mode` to `force_custom_plan`, for example so that every query is planned with its own values. PostgreSQL then also plans each foreign-key check again, once per written row. Give the bulk write the default mode back:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { createOrm } from '@dbsp/core';
+import { createPgAdapter, setTransactionParameters } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const bulkPool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  options: '-c plan_cache_mode=force_custom_plan',
+});
+const bulkOrm = createOrm({ schema: db, adapter: createPgAdapter(bulkPool) });
+
+const authorId = crypto.randomUUID();
+await bulkOrm
+  .into(bulkOrm.tables.users)
+  .values({ id: authorId, name: 'Ada', email: 'ada@example.com', createdAt: new Date(), active: true })
+  .execute();
+
+const newPosts = Array.from({ length: 1000 }, (_, n) => ({
+  id: crypto.randomUUID(),
+  title: `Post ${n}`,
+  authorId,
+  published: false,
+  createdAt: new Date(),
+}));
+
+await bulkOrm.transaction(async (tx) => {
+  await setTransactionParameters(tx, { plan_cache_mode: 'auto' });
+  await tx.into(tx.tables.posts).values(newPosts).execute();
+});
+
+await bulkPool.end();
+```
+
+In one test on PostgreSQL 18.7, inserting 300,000 rows into a table with one foreign key took 49 s with forced custom plans and 13 s with `auto`.
+
+### Filtered vector search
+
+With an HNSW index, pgvector applies the `WHERE` conditions after it has read its candidates from the index, 40 by default. A selective filter can then leave fewer rows than `LIMIT` asks for. Raise `hnsw.ef_search` for that query:
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection with pgvector
+import { createOrm, eq, schema } from '@dbsp/core';
+import { createPgAdapter, rawDistance, setTransactionParameters } from '@dbsp/adapter-pgsql';
+
+await pool.query('CREATE EXTENSION IF NOT EXISTS vector');
+await pool.query('CREATE TABLE articles (id int PRIMARY KEY, language text NOT NULL, embedding vector(3) NOT NULL)');
+await pool.query('CREATE INDEX ON articles USING hnsw (embedding vector_cosine_ops)');
+await pool.query("INSERT INTO articles VALUES (1, 'en', '[1,0,0]'), (2, 'fr', '[1,1,0]'), (3, 'fr', '[0,0,1]')");
+
+const articlesDb = schema({
+  articles: {
+    id: { type: 'integer', primaryKey: true },
+    language: 'text',
+    embedding: { type: 'text', dbType: 'vector(3)' },
+  },
+} as const);
+const articlesOrm = createOrm({ schema: articlesDb, adapter: createPgAdapter(pool) });
+
+try {
+  const nearest = await articlesOrm.transaction(async (tx) => {
+    await setTransactionParameters(tx, { 'hnsw.ef_search': 200 });
+    return tx
+      .select('articles')
+      .columns(['id'])
+      .where(eq('language', 'fr'))
+      .orderBy(rawDistance('embedding', [1, 0, 0]), 'asc')
+      .limit(10)
+      .all();
+  });
+  expect(nearest).toEqual([{ id: 2 }, { id: 3 }]);
+} finally {
+  await pool.query('DROP TABLE articles');
+}
+```
+
+A higher value reads more candidates, so the query takes longer. It still does not guarantee that `LIMIT` is reached.
+
 ## Aborting with a signal
 
 PostgreSQL applies these limits once dbsp has set them inside the transaction, so none of them covers the wait for a connection. To give up on a call before its commit starts, including that wait, pass an `AbortSignal` as `signal`, for example `AbortSignal.timeout(5000)`. It is accepted on a top-level transaction whose connection comes from the pool.
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { PgTransactionAbortSignalError } from '@dbsp/adapter-pgsql';
+
+let gaveUp = false;
+try {
+  await orm.transaction(
+    async (tx) => {
+      await tx
+        .into(tx.tables.users)
+        .values({ id: crypto.randomUUID(), name: 'Ada', email: 'ada@example.com', createdAt: new Date(), active: true })
+        .execute();
+      await tx.sql('SELECT pg_sleep(5)').all(); // stands for slow work
+    },
+    { signal: AbortSignal.timeout(500) },
+  );
+} catch (error) {
+  if (!(error instanceof PgTransactionAbortSignalError)) throw error;
+  gaveUp = true; // the user was not inserted
+}
+if (!gaveUp) throw new Error('the transaction should have been aborted');
+
+// The same option on a pinned connection
+await orm.withPinnedConnection((pinned) => pinned.sql('SELECT 1').all(), { signal: AbortSignal.timeout(5000) });
+```
 
 - **While it waits for a connection**, `transaction()` rejects at once with `PgTransactionAbortSignalError` and never runs the callback. pg cannot withdraw a waiting request, so it keeps its place in the pool's queue; the connection it eventually receives returns to the pool unused. Retrying while the pool is still busy adds another request. Without a positive `connectionTimeoutMillis` on the pool, each one stays queued until a connection is free.
 - **While the callback runs**, it rejects with the same error and closes the connection, so PostgreSQL rolls the transaction back.
