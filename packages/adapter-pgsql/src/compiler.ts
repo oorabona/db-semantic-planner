@@ -526,13 +526,18 @@ function requestedReadOf(
 		: { requestedRead: output.requestedRead };
 }
 
-/** Storage types whose values the driver always gives as JavaScript numbers. */
+/** Storage types that the driver's standard text parsers read as JavaScript numbers. */
 const DRIVER_NUMBER_STORAGE: ReadonlySet<string | undefined> = new Set([
 	undefined,
 	'smallint',
 	'integer',
 	'real',
 	'double precision',
+	// A quoted name keeps its quotes.
+	'"int2"',
+	'"int4"',
+	'"float4"',
+	'"float8"',
 ]);
 
 /** How a field of `coalesce()` is read, whatever type PostgreSQL reports. */

@@ -4383,14 +4383,12 @@ articles | select title, author.* | flat`.all();
 						type: 'expressions',
 						columns: [
 							{ kind: 'column', column: 'id' },
-							js === 'number'
-								? { ...cast(literal(42), 'bigint').intent, as: 'lower', js }
-								: {
-										kind: 'ref',
-										column: 'lower',
-										as: 'lower',
-										...(js && { js }),
-									},
+							{
+								kind: 'ref',
+								column: 'lower',
+								as: 'lower',
+								...(js && { js }),
+							},
 						],
 					};
 					return super.compile<T>({ ...plan, cteQuery }, options);
@@ -4417,11 +4415,20 @@ articles | select title, author.lower`.all();
 			await expect(read(strategy, 'string', 'author.*')).resolves.toStrictEqual(
 				[{ title: 't', author: { id: 1, lower: WRITTEN_BIGINT.toString() } }],
 			);
-			await expect(read(strategy, 'number')).resolves.toStrictEqual([
-				{ title: 't', author: { lower: 42 } },
-			]);
+			await pool.query(`UPDATE ${LOCAL}.authors SET lower = 42 WHERE id = 1`);
+			try {
+				await expect(read(strategy, 'number')).resolves.toStrictEqual([
+					{ title: 't', author: { lower: 42 } },
+				]);
+			} finally {
+				await pool.query(
+					`UPDATE ${LOCAL}.authors SET lower = ${WRITTEN_BIGINT} WHERE id = 1`,
+				);
+			}
 		}
-		await expect(read('json_agg')).resolves.toBeDefined();
+		await expect(read('json_agg')).resolves.toStrictEqual([
+			{ title: 't', author: { lower: WRITTEN_BIGINT } },
+		]);
 		const submitted = observeSubmittedQueries(pool);
 		try {
 			await expect(read('json_agg', 'string')).rejects.toThrow(
@@ -5593,8 +5600,10 @@ describe('read type of expression outputs (#1733)', () => {
 		it('leaves a storage it does not recognise to the reported type', async () => {
 			const pool = await getTestPool();
 			await pool.query(`
-				CREATE TABLE ${READS}.stored (id int, quoted int8, tallied ${READS}.tally);
-				INSERT INTO ${READS}.stored VALUES (1, ${LARGE}, ${LARGE});
+				CREATE TABLE ${READS}.stored (
+					id int, quoted int8, tallied ${READS}.tally, short int4, ratio numeric
+				);
+				INSERT INTO ${READS}.stored VALUES (1, ${LARGE}, ${LARGE}, 5, 1.5);
 			`);
 			const db = createOrm({
 				schema: schema({
@@ -5602,6 +5611,8 @@ describe('read type of expression outputs (#1733)', () => {
 						id: 'integer',
 						quoted: { type: 'integer', dbType: '"int8"' },
 						tallied: { type: 'integer', dbType: `${READS}.tally` },
+						short: { type: 'integer', dbType: '"int4"' },
+						ratio: { type: 'decimal', js: 'number' },
 					},
 				}),
 				adapter: createPgAdapter(pool, { schemaName: READS }),
@@ -5615,6 +5626,14 @@ describe('read type of expression outputs (#1733)', () => {
 						db.select('stored').columns([]).coalesce([field], 'n').all(),
 					).resolves.toStrictEqual([{ n: LARGE }]);
 				}
+				// Quoted, `int4` is still the type the driver reads as a number.
+				await expect(
+					db
+						.select('stored')
+						.columns([])
+						.coalesce(['short', 'ratio'], 'n')
+						.all(),
+				).resolves.toStrictEqual([{ n: 5 }]);
 			} finally {
 				await pool.query(`DROP TABLE ${READS}.stored`);
 			}
@@ -5931,6 +5950,25 @@ describe('read type of expression outputs (#1733)', () => {
 			const number = (field: string, options?: { js: 'number' }) =>
 				db.select('samples').columns([exprRef(field).as('n', options)]);
 			const inner = () => nested(number('asNumber'), number('decimalNumber'));
+			// The option on one output settles nothing for the output beside it.
+			const pair = (left: any, right: any) =>
+				db.select('samples').columns([left.as('n'), right.as('m')]);
+			await expect(
+				runUnion(
+					nested(
+						db
+							.select('samples')
+							.columns([
+								exprRef('plain').as('n', { js: 'number' }),
+								cast(literal(1), 'bigint').as('m'),
+							]),
+						nested(
+							pair(exprRef('plain'), exprRef('asNumber')),
+							pair(exprRef('plain'), exprRef('decimalNumber')),
+						),
+					),
+				),
+			).rejects.toThrow(/numeric result for "m".*align the set-operation/);
 			await expect(
 				runUnion(nested(number('plain', { js: 'number' }), inner())),
 			).resolves.toStrictEqual([{ n: 44 }, { n: 42 }, { n: 1.5 }]);
@@ -6000,6 +6038,24 @@ describe('read type of expression outputs (#1733)', () => {
 			expect(() => star().unionAll(named('number')).dump()).toThrow(
 				/position of output "n", which has a js option, is open in a set operation because of a '\*'\. Name the columns/,
 			);
+			// After the last star, a position is known from the right.
+			const suffixed = (js?: 'number' | 'string') =>
+				db
+					.select('returned')
+					.columns([
+						'*',
+						cast(literal(8), 'bigint').as('n', js ? { js } : undefined),
+					])
+					.where(eq('id', 9));
+			await expect(
+				suffixed('number').unionAll(suffixed('number')).all(),
+			).resolves.toStrictEqual([
+				{ id: 9, undeclared: 8n, n: 8 },
+				{ id: 9, undeclared: 8n, n: 8 },
+			]);
+			expect(() =>
+				suffixed('number').unionAll(suffixed('string')).dump(),
+			).toThrow(/"n" asks for js: 'string' in a later branch/);
 			// The first branch governs its own position whatever follows it.
 			await expect(
 				named('number')
@@ -6063,18 +6119,43 @@ describe('read type of expression outputs (#1733)', () => {
 				schema: schema({ single: { n: 'bigint' } }),
 				adapter: createPgAdapter(pool, { schemaName: READS }),
 			}) as any;
-			const chain = db.recursive('chain', {
-				base: db
-					.select('single')
-					.columns([exprRef('n').as('n', { js: 'number' })]),
-				step: db.select('single').columns(['*']),
-			});
+			const chain = () =>
+				db.recursive('chain', {
+					base: db
+						.select('single')
+						.columns([exprRef('n').as('n', { js: 'number' })]),
+					step: db.select('single').columns(['*']),
+				});
 			try {
-				await expect(chain.columns(['n']).all()).resolves.toStrictEqual([
+				await expect(chain().columns(['n']).all()).resolves.toStrictEqual([
 					{ n: 9 },
 					{ n: 9 },
 				]);
-				await expect(chain.all()).resolves.toStrictEqual([{ n: 9 }, { n: 9 }]);
+				await expect(chain().all()).resolves.toStrictEqual([
+					{ n: 9 },
+					{ n: 9 },
+				]);
+				// The anchor's own star, with the option after it.
+				const starred = () =>
+					db.recursive('chain', {
+						base: db
+							.select('single')
+							.columns([
+								'*',
+								cast(literal(7), 'bigint').as('m', { js: 'number' }),
+							]),
+						step: db
+							.select('single')
+							.columns(['n', cast(literal(8), 'bigint').as('m')]),
+					});
+				await expect(starred().columns(['m']).all()).resolves.toStrictEqual([
+					{ m: 7 },
+					{ m: 8 },
+				]);
+				await expect(starred().all()).resolves.toStrictEqual([
+					{ n: 9n, m: 7 },
+					{ n: 9n, m: 8 },
+				]);
 			} finally {
 				await pool.query(`DROP TABLE ${READS}.single`);
 			}
@@ -6109,13 +6190,16 @@ describe('read type of expression outputs (#1733)', () => {
 		it('takes the option of a CTE column in a union as a declared read type', async () => {
 			const db = await orm();
 			// The option set on the body of `counted`, which NQL has no syntax for.
-			const read = async (text: string) => {
+			const read = async (
+				text: string,
+				options: Record<string, 'number' | 'string'> = { counted: 'number' },
+			) => {
 				const { ast, errors } = compileNql(text, readsSchema.model);
 				expect(errors).toEqual([]);
 				const bindings = structuredClone(ast!.bindings!);
-				for (const body of bindings.values())
+				for (const [name, body] of bindings)
 					for (const column of (body as any).select.columns)
-						column.js = 'number';
+						column.js = options[name];
 				const adapter = createPgAdapter(await getTestPool(), {
 					model: readsSchema.model,
 					schemaName: READS,
@@ -6136,6 +6220,14 @@ counted | select n | union all (orders | select count(*) as n)`),
 				read(`orders | select count(*) as n | bind counted
 counted | select n | union all (counted | select n)`),
 			).resolves.toStrictEqual([{ n: 3 }, { n: 3 }]);
+			await expect(
+				read(
+					`orders | select count(*) as n | bind counted
+orders | select count(*) as n | bind written
+counted | select n | union all (written | select n)`,
+					{ counted: 'number', written: 'string' },
+				),
+			).resolves.toStrictEqual([{ n: 3n }, { n: 3n }]);
 			await expect(
 				db
 					.recursive('chain', {
@@ -6330,6 +6422,9 @@ counted | select n | union all (counted | select n)`),
 					.where(eq('id', 2))
 					.all();
 			await expect((async () => twice(undefined, 'number'))()).rejects.toThrow(
+				/conflicting public key 'n'/,
+			);
+			await expect((async () => twice('number'))()).rejects.toThrow(
 				/conflicting public key 'n'/,
 			);
 			await expect((async () => twice('string', 'number'))()).rejects.toThrow(

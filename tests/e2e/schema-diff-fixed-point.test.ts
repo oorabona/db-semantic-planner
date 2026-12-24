@@ -2376,17 +2376,19 @@ export default { ...schema({}), model: new ModelIRImpl(
 			});
 		await expect(compare()).resolves.toBeDefined();
 		const original = Client.prototype.query;
-		// The history gives two booleans: whether the index is authored, then
-		// whether it is an active automatic one.
-		for (const misread of [1, 2]) {
+		// The ledger exists, and this role can read it: the second boolean. Then its
+		// history gives two: whether the index is authored, and whether it is an
+		// active automatic one.
+		for (const [answer, misread] of [
+			['AS readable', 2],
+			['AS active_automatic', 1],
+			['AS active_automatic', 2],
+		] as const) {
 			let rows = 0;
 			const query = vi
 				.spyOn(Client.prototype, 'query')
 				.mockImplementation(function (this: Client, ...args: unknown[]) {
-					if (
-						typeof args[0] === 'string' &&
-						args[0].includes('AS active_automatic')
-					) {
+					if (typeof args[0] === 'string' && args[0].includes(answer)) {
 						let position = 0;
 						args[0] = {
 							text: args[0],
@@ -2396,7 +2398,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 										return types.getTypeParser(oid, format);
 									return (value: string) => {
 										rows += 1;
-										return value;
+										return value === 't' ? 1 : 0;
 									};
 								},
 							},
@@ -2406,7 +2408,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 				} as typeof original);
 			try {
 				await expect(compare()).rejects.toThrow(
-					/reading the index ledger: the database returned a boolean and the driver gave a value of type string/,
+					/reading the index ledger: the database returned a boolean and the driver gave a value of type number/,
 				);
 			} finally {
 				query.mockRestore();

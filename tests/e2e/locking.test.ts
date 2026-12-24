@@ -266,6 +266,9 @@ describe('E15 — Row-level locking', () => {
 			(await client.query('SELECT pg_backend_pid() AS pid')).rows;
 		try {
 			const before = await session();
+			// Another lock of the same session, which the refusal must not free.
+			const kept = 341_001_734n;
+			await client.query('SELECT pg_advisory_lock($1)', [kept]);
 			const callback = vi.fn();
 			await expect(
 				createPgAdapter(client, { borrowedClient: true }).withAdvisoryLock(
@@ -287,6 +290,11 @@ describe('E15 — Row-level locking', () => {
 					[key],
 				);
 				expect(lock.rows).toEqual([{ locked: true }]);
+				const other = await contender.query<{ locked: boolean }>(
+					'SELECT pg_try_advisory_lock($1) AS locked',
+					[kept],
+				);
+				expect(other.rows).toEqual([{ locked: false }]);
 			} finally {
 				try {
 					await contender.query('SELECT pg_advisory_unlock_all()');

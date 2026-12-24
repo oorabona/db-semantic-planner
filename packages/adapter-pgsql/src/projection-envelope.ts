@@ -1471,11 +1471,15 @@ function foldLocalProjection(
 					open: sharedLayout.targets.some((target) => 'range' in target),
 				};
 		}
-		// The first branch's own option decides, whatever a later `*` returns.
-		const decided = first?.filter(
-			(output) => output.requestedRead?.option === 'written',
-		);
-		if (decided !== undefined && decided.length > 0)
+		// The first branch's own option decides, whatever a `*` returns.
+		const anchor = branches[0]?.projection;
+		const decided =
+			anchor?.kind === 'known'
+				? [...anchor.outputs.values()].filter(
+						(output) => output.requestedRead?.option === 'written',
+					)
+				: [];
+		if (decided.length > 0)
 			return {
 				kind: 'known',
 				outputs: new Map(decided.map((output) => [output.outputKey, output])),

@@ -364,17 +364,14 @@ export async function lookupIndexHistory(
 		[ledger],
 	);
 	if (
-		!requireServerBoolean(
-			present.rows[0]?.present,
-			'reading the index ledger',
-		) ||
-		(model === undefined &&
-			!requireServerBoolean(
-				present.rows[0]?.readable,
-				'reading the index ledger',
-			))
+		!requireServerBoolean(present.rows[0]?.present, 'reading the index ledger')
 	)
 		return { managed, authored };
+	const readable = requireServerBoolean(
+		present.rows[0]?.readable,
+		'reading the index ledger',
+	);
+	if (model === undefined && !readable) return { managed, authored };
 	const history = await executor.query(
 		`WITH successful AS (
 		  SELECT claim.*
