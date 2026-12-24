@@ -3843,6 +3843,216 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 			[3],
 			['recursive-set', 'recursive-per-row'],
 		],
+		[
+			'A6: a column reference on a joined range keeps its reading',
+			() =>
+				o
+					.select('employees')
+					.columns(['id'])
+					.join('allReports')
+					.where(eq(e.allReports.id, 3)),
+			'SELECT employees.id FROM employees JOIN employees AS "allReports" ON employees.id = "allReports".manager_id WHERE "allReports".id = $1',
+			[3],
+			[],
+		],
+		[
+			'A12: notExists() on the descendants, without a condition',
+			() => all(notExists('allReports')),
+			'SELECT employees.* FROM employees WHERE NOT (EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE employees.id = employees_exists_0.manager_id AND employees_exists_0.id IS NOT NULL AND employees_exists_0.id IS DISTINCT FROM employees.id))',
+			[],
+			['one-level'],
+		],
+		[
+			'A12: every() with an and() that holds only empty ones',
+			() => all(every(e.allReports, () => and(and()))),
+			'SELECT employees.* FROM employees WHERE true',
+			[],
+			[],
+		],
+		[
+			'A7: an insert that copies the rows of a filtered model',
+			() =>
+				active.nql([
+					"insert into employees from employees where name = 'x' and some(allReports, id = 3)",
+				]),
+			'INSERT INTO employees (id, name, active, starts, ends, span, department_id, manager_id) SELECT id AS id, name AS name, active AS active, starts AS starts, ends AS ends, span AS span, department_id AS department_id, manager_id AS manager_id FROM employees WHERE employees.active = $1 AND employees.name = $2 AND EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS NOT NULL AND employees_exists_0.id = $3 UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS NOT NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)',
+			[true, 'x', 3],
+			[],
+		],
+		[
+			'A7: an upsert that copies rows',
+			() =>
+				o.nql([
+					'upsert into employees on id from employees where some(allReports, id = 3)',
+				]),
+			'INSERT INTO employees (id, name, active, starts, ends, span, department_id, manager_id) SELECT employees.id AS id, employees.name AS name, employees.active AS active, employees.starts AS starts, employees.ends AS ends, employees.span AS span, employees.department_id AS department_id, employees.manager_id AS manager_id FROM employees WHERE EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS NOT NULL AND employees_exists_0.id = $1 UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS NOT NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id) ON CONFLICT (id) DO UPDATE SET name = excluded.name, active = excluded.active, starts = excluded.starts, ends = excluded.ends, span = excluded.span, department_id = excluded.department_id, manager_id = excluded.manager_id',
+			[3],
+			[],
+		],
+		[
+			'A8: an update, with a default filter',
+			() => active.update('employees').set({ name: 'x' }).where(below(3)),
+			'UPDATE employees SET name = $1 WHERE EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS NOT NULL AND employees_exists_0.id = $2 UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS NOT NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)',
+			['x', 3],
+			[],
+		],
+		[
+			'A8: a delete guarded by a body without its filters',
+			() =>
+				o.delete('employees').where(
+					rawExists(
+						active
+							.withoutDefaultFilters()
+							.select('employees')
+							.where(and(eq('id', 1), below(3))),
+					),
+				),
+			'DELETE FROM employees WHERE EXISTS (SELECT 1 FROM employees AS employees_sq WHERE employees_sq.id = $1 AND EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS NOT NULL AND employees_exists_0.id = $2 UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS NOT NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees_sq.id AND employees_exists_0_walk.key IS DISTINCT FROM employees_sq.id))',
+			[1, 3],
+			[],
+		],
+		[
+			'A13: a visible CTE of the table name is walked, per row',
+			() =>
+				o
+					.withCte('employees')
+					.fromUnnest(
+						{ id: [1, 2], manager_id: [null, 1], name: ['a', 'b'] },
+						{ id: 'int4', manager_id: 'int4', name: 'text' },
+					)
+					.query((from: Any) =>
+						from
+							.select('employees')
+							.columns(['id'])
+							.where(
+								exists('allReports', { where: eq('name', outerRef('name')) }),
+							),
+					),
+			"WITH employees AS (SELECT t.id AS id, t.manager_id AS manager_id, t.name AS name FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS manager_id, pg_catalog.unnest(CAST($3 AS text[])) AS name WHERE CASE WHEN NOT ((CAST($2 AS int4[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest employees: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS t) SELECT employees.id FROM employees WHERE EXISTS (WITH RECURSIVE employees_exists_0_walk(link, key, hit) AS ((SELECT employees_exists_0.id, employees_exists_0.id, false FROM employees AS employees_exists_0 WHERE false UNION ALL SELECT employees.id, employees.id, false) UNION SELECT employees_exists_0.id, employees_exists_0.id, employees_exists_0.name = employees.name FROM employees_exists_0_walk JOIN employees AS employees_exists_0 ON employees_exists_0.manager_id = employees_exists_0_walk.link WHERE employees_exists_0.id IS NOT NULL) SELECT 1 FROM employees_exists_0_walk WHERE employees_exists_0_walk.hit AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)",
+			[
+				[1, 2],
+				[null, 1],
+				['a', 'b'],
+			],
+			[],
+		],
+		[
+			'Q1: a step avoids the name of a visible CTE',
+			() =>
+				o
+					.withCte('employees_exists_0_step')
+					.fromUnnest({ marker: [1] }, { marker: 'int4' })
+					.query((from: Any) =>
+						from.select('employees').columns(['id']).where(below(3)),
+					),
+			'WITH employees_exists_0_step AS (SELECT t.marker AS marker FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS marker) AS t) SELECT employees.id FROM employees WHERE EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS NOT NULL AND employees_exists_0.id = $2 UNION SELECT employees_exists_0_walk.key, employees_exists_0_step_1.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step_1 ON employees_exists_0_step_1.id = employees_exists_0_walk.link WHERE employees_exists_0_step_1.id IS NOT NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)',
+			[[1], 3],
+			[],
+		],
+		[
+			'Q1: the row of a joined relation avoids the name of a visible CTE',
+			() =>
+				o
+					.withCte('employees_exists_0_row')
+					.fromUnnest({ marker: [1] }, { marker: 'int4' })
+					.query((from: Any) =>
+						from
+							.select('employees')
+							.columns(['id'])
+							.where(
+								exists('allReports', {
+									include: { manager: { join: 'inner' } },
+									where: eq('manager.id', 3),
+								}),
+							),
+					),
+			'WITH employees_exists_0_row AS (SELECT t.marker AS marker FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS marker) AS t) SELECT employees.id FROM employees WHERE EXISTS (WITH RECURSIVE employees_exists_0_walk(link, key, hit) AS (SELECT employees.id, employees.id, false UNION SELECT employees_exists_0.id, employees_exists_0.id, EXISTS (SELECT 1 FROM (SELECT 1) AS employees_exists_0_row_1 JOIN employees AS manager ON employees_exists_0.manager_id = manager.id WHERE manager.id = $2) FROM employees_exists_0_walk JOIN employees AS employees_exists_0 ON employees_exists_0.manager_id = employees_exists_0_walk.link WHERE employees_exists_0.id IS NOT NULL) SELECT 1 FROM employees_exists_0_walk WHERE employees_exists_0_walk.hit AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)',
+			[[1], 3],
+			[],
+		],
+		[
+			'a batch as the starting row takes the types of the table',
+			() =>
+				o
+					.from(
+						o.batchValues(
+							[[1], [null]],
+							['id', 'manager_id'],
+							['int4', 'int4'],
+							{ alias: 'employees' },
+						),
+					)
+					.where(
+						exists('allReports', { where: eq(fn('abs', exprRef('id')), 3) }),
+					),
+			"SELECT employees.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS manager_id WHERE CASE WHEN NOT ((CAST($2 AS int4[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('batch employees: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS employees WHERE EXISTS (WITH RECURSIVE employees_exists_0_walk(link, key, hit) AS ((SELECT employees_exists_0.id, employees_exists_0.id, false FROM employees AS employees_exists_0 WHERE false UNION ALL SELECT employees.id, employees.id, false) UNION SELECT employees_exists_0.id, employees_exists_0.id, abs(employees_exists_0.id) = $3 FROM employees_exists_0_walk JOIN employees AS employees_exists_0 ON employees_exists_0.manager_id = employees_exists_0_walk.link WHERE employees_exists_0.id IS NOT NULL) SELECT 1 FROM employees_exists_0_walk WHERE employees_exists_0_walk.hit AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)",
+			[[1], [null], 3],
+			['recursive-per-row'],
+		],
+		[
+			'A22: HAVING some() on the ancestors',
+			() =>
+				o
+					.select('employees')
+					.columns(['id'])
+					.groupBy(['id'])
+					.having(some(e.chain, (r: Any) => eq(r.id, 1))),
+			'SELECT employees.id FROM employees GROUP BY employees.id HAVING EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS NOT NULL AND employees_exists_0.id = $1 UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.manager_id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS NOT NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.manager_id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)',
+			[1],
+			['recursive-set'],
+		],
+		[
+			'A22: HAVING exists() on the descendants, without a condition',
+			() =>
+				o
+					.select('employees')
+					.columns(['id'])
+					.groupBy(['id'])
+					.having(exists('allReports')),
+			'SELECT employees.id FROM employees GROUP BY employees.id HAVING EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE employees.id = employees_exists_0.manager_id AND employees_exists_0.id IS NOT NULL AND employees_exists_0.id IS DISTINCT FROM employees.id)',
+			[],
+			['one-level'],
+		],
+		[
+			'A22: a CASE in a grouped SELECT',
+			() =>
+				o
+					.select('employees')
+					.columns([
+						'id',
+						caseWhen(below(3), literal(1)).else(literal(0)).as('above'),
+					])
+					.groupBy(['id']),
+			'SELECT employees.id, CASE WHEN EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS NOT NULL AND employees_exists_0.id = $1 UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS NOT NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id) THEN 1 ELSE 0 END AS above FROM employees GROUP BY employees.id',
+			[3],
+			['recursive-set'],
+		],
+		[
+			'A22: a CASE in a grouped ORDER BY',
+			() =>
+				o
+					.select('employees')
+					.columns(['id'])
+					.groupBy(['id'])
+					.orderBy(caseWhen(below(3), literal(0)).else(literal(1)))
+					.orderBy('id'),
+			'SELECT employees.id FROM employees GROUP BY employees.id ORDER BY CASE WHEN EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS NOT NULL AND employees_exists_0.id = $1 UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS NOT NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id) THEN 0 ELSE 1 END ASC, employees.id ASC',
+			[3],
+			['recursive-set'],
+		],
+		[
+			'A23: a role joined inside a predicate, left, tested on the report',
+			() =>
+				all(
+					exists('reports', {
+						include: { allReports: { join: 'left' } },
+						where: eq('id', 4),
+					}),
+				),
+			'SELECT employees.* FROM employees WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 LEFT JOIN LATERAL (WITH RECURSIVE "allReports_walk"(link) AS (SELECT employees_exists_0.id UNION SELECT "allReports_step".id FROM "allReports_walk" JOIN employees AS "allReports_step" ON "allReports_step".manager_id = "allReports_walk".link WHERE "allReports_step".id IS NOT NULL) SELECT "allReports".* FROM "allReports_walk" JOIN employees AS "allReports" ON "allReports".manager_id = "allReports_walk".link WHERE "allReports".id IS NOT NULL AND "allReports".id IS DISTINCT FROM employees_exists_0.id) AS "allReports" ON true WHERE employees.id = employees_exists_0.manager_id AND employees_exists_0.id = $1)',
+			[4],
+			['recursive-per-row'],
+		],
 	] as [string, () => Any, string, unknown[], string[]][])(
 		'%s',
 		(_name, build, sql, params, forms) => {
@@ -3947,6 +4157,14 @@ x | where id in (employees | where some(allReports, id = 3) | select id) | selec
 
 	it('A18: a role alone in its path keeps the decision it had', () => {
 		expect(
+			all(exists('allReports'))
+				.dump()
+				.plan.decisions.map((d: Any) => [d.id, d.choice]),
+		).toEqual([
+			['filterstrategy-001', 'exists'],
+			['filterstrategy-002', 'one-level'],
+		]);
+		expect(
 			all(below(3))
 				.dump()
 				.plan.decisions.map((d: Any) => [d.id, d.choice]),
@@ -3960,6 +4178,42 @@ x | where id in (employees | where some(allReports, id = 3) | select id) | selec
 				.plan.decisions.map((d: Any) => [d.id, d.choice]),
 		).toEqual([['filterstrategy-001', 'exists']]);
 	});
+
+	it.each([
+		['the key, pairs', ['manager_id', 'name'], eq('name', 'x'), 'id'],
+		[
+			'the key, per row',
+			['manager_id', 'name'],
+			eq('name', outerRef('name')),
+			'id',
+		],
+		['the link', ['id', 'name'], eq('name', 'x'), 'manager_id'],
+		['the link, without a condition', ['id'], undefined, 'manager_id'],
+	] as [string, string[], Any, string][])(
+		'A13: going up, a CTE that lacks a column is refused by the name of the role: %s',
+		(_name, columns, where, missing) => {
+			const types = { id: 'int4', manager_id: 'int4', name: 'text' } as Any;
+			expect(() =>
+				o
+					.withCte('employees')
+					.fromUnnest(
+						Object.fromEntries(columns.map((name) => [name, [null]])),
+						Object.fromEntries(columns.map((name) => [name, types[name]])),
+					)
+					.query((from: Any) =>
+						from
+							.select('employees')
+							.columns([columns[0]])
+							.where(exists('chain', where && { where })),
+					)
+					.dump(),
+			).toThrow(
+				new Error(
+					`Relation 'chain' target 'employees' resolves to the CTE 'employees', which does not project '${missing}' (join key). Available: ${columns.join(', ')}`,
+				),
+			);
+		},
+	);
 
 	it('A13: a CTE that lacks the link column is refused going down', () => {
 		expect(() =>

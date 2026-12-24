@@ -1399,7 +1399,9 @@ function compileResolvedConditionUnchecked(
 					);
 					continue;
 				}
-				const quals = [correlation(link, hop.to, ctx)];
+				const quals = [
+					correlation(link, hop.to, ctx, hop.recursion !== undefined),
+				];
 				if (hop.defaultFilter) quals.push(visit(hop.defaultFilter));
 				if (hop.recursion) {
 					const key = referencedKey(hop.recursion.direction, link.pairs);
@@ -1407,7 +1409,7 @@ function compileResolvedConditionUnchecked(
 						...keyIsKnown(hop.to, key, link.relation, ctx),
 						anotherRow(
 							rangeColumns(hop.to, key, ctx, link.relation),
-							rangeColumns(hop.from, key, ctx),
+							rangeColumns(hop.from, key, ctx, link.relation),
 						),
 					);
 				}
@@ -1462,6 +1464,8 @@ function correlation(
 	link: RelationLink,
 	target: ResolvedRange,
 	ctx: CompilerContext,
+	/** Name the relation when the starting row lacks a column of the link. */
+	named = false,
 ): Node {
 	if (!link.pairs.length)
 		throw new Error(
@@ -1474,6 +1478,7 @@ function correlation(
 				column(
 					{ kind: 'column', range: link.from, column: pair.fromColumn },
 					ctx,
+					named ? link.relation : undefined,
 				),
 				column(
 					{ kind: 'column', range: target, column: pair.toColumn },
@@ -1555,6 +1560,63 @@ function anotherRow(left: readonly Node[], right: readonly Node[]): Node {
 
 const HIT = 'hit';
 
+/** What every read of a walk shares: its columns, and the rows it accepts. */
+function hierarchy(
+	direction: Recursion['direction'],
+	{ pairs, relation }: RelationLink,
+	ctx: CompilerContext,
+	visit: VisitCondition,
+) {
+	const near = pairs.map((pair) => pair.fromColumn);
+	const far = pairs.map((pair) => pair.toColumn);
+	const key = referencedKey(direction, pairs);
+	const read = (range: ResolvedRange, columns: readonly string[]) =>
+		rangeColumns(range, columns, ctx, relation);
+	return {
+		near: (range: ResolvedRange) => read(range, near),
+		far: (range: ResolvedRange) => read(range, far),
+		key: (range: ResolvedRange) => read(range, key),
+		links: walkNames('link', near.length),
+		keys: walkNames('key', key.length),
+		visible: (
+			range: ResolvedRange,
+			filter: ResolvedCondition | undefined,
+		): Node[] => [
+			...(filter ? [visit(filter)] : []),
+			...keyIsKnown(range, key, relation, ctx),
+		],
+	};
+}
+
+/**
+ * The starting row as the first term of a walk. A row that is not read from the
+ * table (a batch) may give its columns other types than the table does, and
+ * PostgreSQL refuses a recursive term of another type: an empty read of the
+ * table lets it settle on a type both have.
+ */
+function startingRow(
+	start: ResolvedRange,
+	table: ResolvedRange,
+	values: (range: ResolvedRange) => readonly Node[],
+	ctx: CompilerContext,
+): SelectStmt {
+	const row = { targetList: targets(values(start)) };
+	if (start.source !== 'local') return row;
+	return {
+		op: 'SETOP_UNION',
+		all: true,
+		larg: {
+			targetList: targets(values(table)),
+			fromClause: [from(table, ctx)],
+			whereClause: booleanConstNode(false),
+		},
+		rarg: row,
+	};
+}
+
+const targets = (nodes: readonly Node[]): Node[] =>
+	nodes.map((val) => ({ ResTarget: { val } }));
+
 /**
  * The recursive body every form shares. A walk carries keys, never whole rows,
  * and `UNION` drops the ones already seen, so it ends on a cycle. The starting
@@ -1589,9 +1651,7 @@ function walkQuery(
 								all: false,
 								larg: start,
 								rarg: {
-									targetList: step.values.map((val) => ({
-										ResTarget: { val },
-									})),
+									targetList: targets(step.values),
 									fromClause: [
 										joinExpr(
 											'JOIN_INNER',
@@ -1635,23 +1695,13 @@ function recursiveHop(
 	visit: VisitCondition,
 ): Node {
 	const { walk } = recursion;
-	const { relation } = link;
-	const near = link.pairs.map((pair) => pair.fromColumn);
-	const far = link.pairs.map((pair) => pair.toColumn);
-	const key = referencedKey(recursion.direction, link.pairs);
-	const links = walkNames('link', near.length);
-	const keys = walkNames('key', key.length);
-	const visible = (
-		range: ResolvedRange,
-		filter: ResolvedCondition | undefined,
-	): Node[] => [
-		...(filter ? [visit(filter)] : []),
-		...keyIsKnown(range, key, relation, ctx),
-	];
-	const values = (nodes: readonly Node[]) =>
-		nodes.map((val) => ({ ResTarget: { val } }));
-	const startKey = rangeColumns(link.from, key, ctx);
-	const startLink = rangeColumns(link.from, near, ctx);
+	const { near, far, key, links, keys, visible } = hierarchy(
+		recursion.direction,
+		link,
+		ctx,
+		visit,
+	);
+	const startKey = key(link.from);
 
 	if (recursion.form === 'recursive-set') {
 		const { step } = recursion;
@@ -1661,10 +1711,7 @@ function recursiveHop(
 			walk,
 			[...keys, ...links],
 			{
-				targetList: values([
-					...rangeColumns(hop.to, key, ctx, relation),
-					...rangeColumns(hop.to, far, ctx, relation),
-				]),
+				targetList: targets([...key(hop.to), ...far(hop.to)]),
 				fromClause: [from(hop.to, ctx)],
 				whereClause: allOf([
 					...visible(hop.to, hop.defaultFilter),
@@ -1673,19 +1720,13 @@ function recursiveHop(
 			},
 			{
 				range: step.range,
-				on: equalColumns(
-					rangeColumns(step.range, near, ctx, relation),
-					walkColumns(walk, links),
-				),
+				on: equalColumns(near(step.range), walkColumns(walk, links)),
 				quals: visible(step.range, step.defaultFilter),
-				values: [
-					...walkColumns(walk, keys),
-					...rangeColumns(step.range, far, ctx, relation),
-				],
+				values: [...walkColumns(walk, keys), ...far(step.range)],
 			},
 			ctx,
 			{
-				targetList: values([sqlColumnRefStar(queryLocal(walk.alias))]),
+				targetList: targets([sqlColumnRefStar(queryLocal(walk.alias))]),
 				fromClause: [sqlRangeVar(queryLocal(walk.alias))],
 			},
 		);
@@ -1697,7 +1738,7 @@ function recursiveHop(
 				},
 			},
 			[
-				equalColumns(walkColumns(walk, links), startLink),
+				equalColumns(walkColumns(walk, links), near(link.from)),
 				anotherRow(walkColumns(walk, keys), startKey),
 			],
 		);
@@ -1711,7 +1752,7 @@ function recursiveHop(
 					{
 						RangeSubselect: {
 							subquery: {
-								SelectStmt: { targetList: values([integerNode(1)]) },
+								SelectStmt: { targetList: targets([integerNode(1)]) },
 							},
 							alias: sqlRangeAlias(queryLocal(recursion.joinBase.alias)),
 						},
@@ -1727,29 +1768,21 @@ function recursiveHop(
 		walkQuery(
 			walk,
 			[...links, ...keys, HIT],
-			{
-				targetList: values([
-					...startLink,
-					...startKey,
-					booleanConstNode(false),
-				]),
-			},
+			startingRow(
+				link.from,
+				hop.to,
+				(range) => [...near(range), ...key(range), booleanConstNode(false)],
+				ctx,
+			),
 			{
 				range: hop.to,
-				on: equalColumns(
-					rangeColumns(hop.to, far, ctx, relation),
-					walkColumns(walk, links),
-				),
+				on: equalColumns(far(hop.to), walkColumns(walk, links)),
 				quals: visible(hop.to, hop.defaultFilter),
-				values: [
-					...rangeColumns(hop.to, near, ctx, relation),
-					...rangeColumns(hop.to, key, ctx, relation),
-					hit,
-				],
+				values: [...near(hop.to), ...key(hop.to), hit],
 			},
 			ctx,
 			{
-				targetList: values([integerNode(1)]),
+				targetList: targets([integerNode(1)]),
 				fromClause: [sqlRangeVar(queryLocal(walk.alias))],
 				whereClause: andExpr(
 					...walkColumns(walk, [HIT]),
@@ -1769,23 +1802,14 @@ function reachedRows(
 	visit: VisitCondition,
 ): Node {
 	const { walk, step } = recursion;
-	const { relation } = link;
-	const near = link.pairs.map((pair) => pair.fromColumn);
-	const far = link.pairs.map((pair) => pair.toColumn);
-	const key = referencedKey(recursion.direction, link.pairs);
-	const links = walkNames('link', near.length);
+	const { near, far, key, links, visible } = hierarchy(
+		recursion.direction,
+		link,
+		ctx,
+		visit,
+	);
 	const reached = (range: ResolvedRange): Node =>
-		equalColumns(
-			rangeColumns(range, far, ctx, relation),
-			walkColumns(walk, links),
-		);
-	const visible = (
-		range: ResolvedRange,
-		filter: ResolvedCondition | undefined,
-	): Node[] => [
-		...(filter ? [visit(filter)] : []),
-		...keyIsKnown(range, key, relation, ctx),
-	];
+		equalColumns(far(range), walkColumns(walk, links));
 	return {
 		RangeSubselect: {
 			lateral: true,
@@ -1793,16 +1817,12 @@ function reachedRows(
 				SelectStmt: walkQuery(
 					walk,
 					links,
-					{
-						targetList: rangeColumns(link.from, near, ctx).map((val) => ({
-							ResTarget: { val },
-						})),
-					},
+					{ targetList: targets(near(link.from)) },
 					{
 						range: step.range,
 						on: reached(step.range),
 						quals: visible(step.range, step.defaultFilter),
-						values: rangeColumns(step.range, near, ctx, relation),
+						values: near(step.range),
 					},
 					ctx,
 					{
@@ -1823,10 +1843,7 @@ function reachedRows(
 						],
 						whereClause: allOf([
 							...visible(join.range, join.defaultFilter),
-							anotherRow(
-								rangeColumns(join.range, key, ctx, relation),
-								rangeColumns(link.from, key, ctx),
-							),
+							anotherRow(key(join.range), key(link.from)),
 						]),
 					},
 				),

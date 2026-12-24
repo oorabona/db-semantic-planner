@@ -55,7 +55,7 @@ import {
 } from './dx/symbols.js';
 import { containsOriginRefs } from './path-ref-scan.js';
 import { planNestedSelect } from './planner.js';
-import { recursionForm } from './recursive-predicates.js';
+import { recursionForm, testsNothing } from './recursive-predicates.js';
 import {
 	getRelationalReadPolicy,
 	registerOuterOperandModel,
@@ -1140,16 +1140,24 @@ export function resolveConditionContext(
 			? path.relations[hop.segmentIndex]?.recursive?.direction
 			: undefined;
 	};
-	/** The recursive query's own name: never a source, table or alias in scope. */
-	const walkRange = (reached: ResolvedRange, scope: string): ResolvedRange => {
-		let alias = generated(reached.alias, '_walk');
+	/** A name built on another one: never a source, table or alias in scope. */
+	const freeName = (base: string, ending: string): string => {
+		let alias = generated(base, ending);
 		for (
 			let suffix = 1;
 			allocator.hasReserved(alias) || mode?.classifySource?.(alias) === 'local';
 			suffix++
 		)
-			alias = generated(reached.alias, `_walk_${suffix}`);
-		const walk = allocator.allocate(reached.table, alias, scope, 'local');
+			alias = generated(base, `${ending}_${suffix}`);
+		return alias;
+	};
+	const walkRange = (reached: ResolvedRange, scope: string): ResolvedRange => {
+		const walk = allocator.allocate(
+			reached.table,
+			freeName(reached.alias, '_walk'),
+			scope,
+			'local',
+		);
 		allocator.reserve(walk.alias);
 		return walk;
 	};
@@ -1160,7 +1168,7 @@ export function resolveConditionContext(
 	): { range: ResolvedRange; defaultFilter?: ResolvedCondition } => {
 		const range = allocator.allocate(
 			reached.table,
-			generated(reached.alias, '_step'),
+			freeName(reached.alias, '_step'),
 			scope,
 		);
 		allocator.reserve(range.alias);
@@ -1226,7 +1234,10 @@ export function resolveConditionContext(
 					: 'some';
 		const vacuous =
 			quantifier === 'every' &&
-			(!nested || (nested.kind === 'and' && nested.conditions.length === 0));
+			(!nested ||
+				(nested.kind === 'and' && nested.conditions.length === 0) ||
+				(testsNothing(nested) &&
+					path.hops.some((_, i) => recursiveDirection(path, i))));
 		const subqueryScope = `where-relation-${scopeIndex++}`;
 		let from = source;
 		const hopRanges = path.hops.map((hop) => {
@@ -1352,7 +1363,7 @@ export function resolveConditionContext(
 					joined &&
 					allocator.allocate(
 						hop.to.table,
-						generated(hop.to.alias, '_row'),
+						freeName(hop.to.alias, '_row'),
 						subqueryScope,
 						'local',
 					);

@@ -81,6 +81,10 @@ const tables = {
 		id: { type: 'text', dbType: 'varbit', primaryKey: true },
 		parentId: ref('bits', { nullable: true, roles }),
 	},
+	accounts: {
+		id: { type: 'bigint', primaryKey: true },
+		parentId: ref('accounts', { nullable: true, roles }),
+	},
 	settings: {
 		key: { type: 'text', primaryKey: true },
 		value: 'integer',
@@ -151,6 +155,12 @@ const forms = (query: Any): string[] =>
 	((query.dump().plan as Plan | undefined)?.decisions ?? [])
 		.filter((d) => d.type === 'filter-strategy' && RECURSIVE.includes(d.choice))
 		.map((d) => d.choice);
+/** The form the SQL is written in: only the per-row walk carries a `hit`. */
+const written = (query: Any): string => {
+	const { sql } = query.dump();
+	if (!/WITH RECURSIVE/.test(sql)) return 'one-level';
+	return /, hit\) AS \(/.test(sql) ? 'recursive-per-row' : 'recursive-set';
+};
 const ids = async (query: Any): Promise<number[]> =>
 	((await query.all()) as { id: number }[])
 		.map((row) => row.id)
@@ -182,6 +192,7 @@ beforeAll(async () => {
  CREATE TABLE coded (id integer PRIMARY KEY, code integer UNIQUE, tag text NOT NULL DEFAULT 'k', parent_code integer);
  CREATE TABLE people (id integer PRIMARY KEY, ancestors text NOT NULL, parent_id integer);
  CREATE TABLE bits (id varbit PRIMARY KEY, parent_id varbit);
+ CREATE TABLE accounts (id bigint PRIMARY KEY, parent_id bigint);
  CREATE TABLE settings (key text PRIMARY KEY, value integer NOT NULL);
  INSERT INTO settings VALUES ('wanted', 3);
  CREATE TABLE hits (LIKE employees INCLUDING ALL);
@@ -212,11 +223,17 @@ describe('every level of the hierarchy is tested', () => {
 		'A3: the bound of 10 levels an include has does not apply (%s)',
 		async (form, as) => {
 			await load(chain(15));
-			const query = matching(exists('allReports', { where: as(eq('id', 15)) }));
-			expect(forms(query)).toEqual([form]);
-			expect(await ids(query)).toEqual([
-				1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
-			]);
+			const e = orm.tables.employees as Any;
+			for (const where of [
+				exists('allReports', { where: as(eq('id', 15)) }),
+				some(e.allReports, () => as(eq('id', 15))),
+			]) {
+				const query = matching(where);
+				expect(forms(query)).toEqual([form]);
+				expect(await ids(query)).toEqual([
+					1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+				]);
+			}
 		},
 	);
 
@@ -275,6 +292,16 @@ describe('every level of the hierarchy is tested', () => {
 		expect(await copy(orm)).toEqual([1, 2]);
 		await load(chain(3, { 1: { active: false } }));
 		expect(await copy(visible)).toEqual([2]);
+	});
+
+	it('A7: an NQL condition that selects the rows an upsert copies', async () => {
+		await execInSchema(SCHEMA, 'TRUNCATE hits');
+		await orm
+			.nql([
+				'upsert into hits on id from employees where some(allReports, id = 3)',
+			] as Any)
+			.run();
+		expect(await ids(orm.select('hits'))).toEqual([1, 2]);
 	});
 
 	it('A8: an update and a delete reach the rows the condition names', async () => {
@@ -421,24 +448,41 @@ describe('cycles, filters and paths', () => {
 		]);
 	});
 
-	it('A13: a visible CTE of the table name is the hierarchy that is walked', async () => {
-		await load(chain(4));
-		const within = (id: number) =>
-			(orm as Any)
-				.withCte('employees')
-				.fromUnnest(
-					{ id: [1, 2, 4], managerId: [null, 1, 3] },
-					{ id: 'int4', managerId: 'int4' },
-				)
-				.query((from: Any) =>
-					from
-						.select('employees')
-						.columns(['id'])
-						.where(exists('allReports', { where: eq('id', id) })),
-				);
-		expect(await ids(within(2))).toEqual([1]);
-		expect(await ids(within(4))).toEqual([]);
+	it('A12: a row whose only child has a NULL key has no descendant', async () => {
+		await execInSchema(
+			SCHEMA,
+			`TRUNCATE coded; INSERT INTO coded (id, code, parent_code) VALUES (1, 10, NULL), (2, NULL, 10)`,
+		);
+		expect(await ids(orm.select('coded').where(exists('allReports')))).toEqual(
+			[],
+		);
+		expect(
+			await ids(orm.select('coded').where(notExists('allReports'))),
+		).toEqual([1, 2]);
 	});
+
+	it.each(FORMS)(
+		'A13: a visible CTE of the table name is the hierarchy that is walked (%s)',
+		async (form, as) => {
+			await load(chain(4));
+			const within = (id: number) =>
+				(orm as Any)
+					.withCte('employees')
+					.fromUnnest(
+						{ id: [1, 2, 4], managerId: [null, 1, 3], tag: ['k', 'k', 'k'] },
+						{ id: 'int4', managerId: 'int4', tag: 'text' },
+					)
+					.query((from: Any) =>
+						from
+							.select('employees')
+							.columns(['id'])
+							.where(exists('allReports', { where: as(eq('id', id)) })),
+					);
+			expect(written(within(2))).toBe(form);
+			expect(await ids(within(2))).toEqual([1]);
+			expect(await ids(within(4))).toEqual([]);
+		},
+	);
 
 	it('A23: a role joined inside a predicate', async () => {
 		await load(chain(4));
@@ -569,6 +613,7 @@ describe('A19: named graphs, both forms, both directions', () => {
 					filtered ? visible : orm,
 				);
 				expect(forms(query)).toEqual([form]);
+				expect(written(query)).toBe(form);
 				expect([quantifier, await ids(query)]).toEqual([quantifier, expected]);
 			}
 		},
@@ -584,6 +629,7 @@ describe('A19: named graphs, both forms, both directions', () => {
 				.select('coded')
 				.where(exists(role, { where: as(eq('id', id)) }));
 			expect(forms(query)).toEqual([form]);
+			expect(written(query)).toBe(form);
 			return ids(query);
 		};
 		expect(await at('allReports', 3)).toEqual([1]);
@@ -652,6 +698,7 @@ describe('A19: named graphs, both forms, both directions', () => {
 				.select('units')
 				.where(exists(role, { where: as(eq('name', name)) }));
 			expect(forms(query)).toEqual([form]);
+			expect(written(query)).toBe(form);
 			return ((await query.all()) as { name: string }[])
 				.map((row) => row.name)
 				.sort();
@@ -764,16 +811,24 @@ describe('every position that accepts a condition', () => {
 			.groupBy(['managerId'])
 			.orderBy('managerId')
 			.all();
-		const counted = (rows as Any[]).map((r) => [r.managerId, Number(r.n)]);
-		expect(counted).toContainEqual([1, 1]);
-		expect(counted).toContainEqual([2, 0]);
+		expect((rows as Any[]).map((r) => [r.managerId, Number(r.n)])).toEqual([
+			[1, 1],
+			[2, 0],
+			[5, 0],
+			[null, 1],
+		]);
 	});
 
 	const CONDITIONS = [
-		['some descendants', () => below3(), [1, 2]],
+		[
+			'some descendants',
+			() =>
+				some((orm.tables.employees as Any).allReports, (r: Any) => eq(r.id, 3)),
+			[1, 2],
+		],
 		[
 			'some ancestors',
-			() => exists('chain', { where: eq('id', 1) }),
+			() => some((orm.tables.employees as Any).chain, (r: Any) => eq(r.id, 1)),
 			[2, 3, 4],
 		],
 		['exists ancestors', () => exists('chain'), [2, 3, 4]],
@@ -791,26 +846,26 @@ describe('every position that accepts a condition', () => {
 				await ids(grouped(['id', 'name']).columns(['id']).having(where())),
 			).toEqual(expected);
 			const flag = () => caseWhen(where(), literal(0)).else(literal(1));
+			const matches = expected as readonly number[];
 			expect(
-				(
-					(await grouped(['id'])
-						.columns(['id', flag().as('other')])
-						.all()) as { id: number; other: number }[]
-				)
-					.filter((row) => row.other === 0)
-					.map((row) => row.id)
-					.sort(),
-			).toEqual(expected);
+				await grouped(['id'])
+					.columns(['id', flag().as('other')])
+					.orderBy('id')
+					.all(),
+			).toEqual(
+				[1, 2, 3, 4, 5].map((id) => ({
+					id,
+					other: matches.includes(id) ? 0 : 1,
+				})),
+			);
 			const ordered = (await grouped(['id'])
 				.columns(['id'])
 				.orderBy(flag())
-				.orderBy('id')
+				.orderBy('id', 'desc')
 				.all()) as { id: number }[];
 			expect(ordered.map((row) => row.id)).toEqual([
-				...expected,
-				...[1, 2, 3, 4, 5].filter(
-					(id) => !(expected as readonly number[]).includes(id),
-				),
+				...[5, 4, 3, 2, 1].filter((id) => matches.includes(id)),
+				...[5, 4, 3, 2, 1].filter((id) => !matches.includes(id)),
 			]);
 		},
 	);
@@ -822,9 +877,15 @@ describe('every position that accepts a condition', () => {
 			.groupBy(['managerId'])
 			.having(exists('chain'));
 		expect(() => query.dump()).not.toThrow();
-		await expect(query.all()).rejects.toThrow(
-			/subquery uses ungrouped column "employees\.id" from outer query/,
-		);
+		const failure = (await query.all().then(
+			() => undefined,
+			(error: unknown) => error,
+		)) as Any;
+		const server = failure?.cause?.code ? failure.cause : failure;
+		expect([server?.code, server?.message]).toEqual([
+			'42803',
+			'subquery uses ungrouped column "employees.id" from outer query',
+		]);
 	});
 
 	it('A24: the start of a traversal', async () => {
@@ -867,6 +928,48 @@ describe('every position that accepts a condition', () => {
 		).toEqual([1, 2]);
 	});
 
+	it('A24: the base of a recursive query', async () => {
+		const cte = 'walk' as Any;
+		const rows = await (orm as Any)
+			.recursive(cte, {
+				base: orm.select('employees').columns(['id']).where(below3()),
+				step: (orm as Any).select(cte).columns(['id']).where(eq('id', 0)),
+				unionAll: false,
+			})
+			.all();
+		expect(rows.map((row: Any) => row.id).sort()).toEqual([1, 2]);
+	});
+
+	it.each([
+		['recursive-set', () => eq('id', 3)],
+		['recursive-per-row', () => eq(fn('abs', exprRef('id')), 3)],
+	] as const)(
+		'a batch whose keys are narrower than the ones of the table (%s)',
+		async (form, where) => {
+			await execInSchema(
+				SCHEMA,
+				'TRUNCATE accounts; INSERT INTO accounts VALUES (1, NULL), (2, 1), (3, 2)',
+			);
+			const batch = () =>
+				(orm as Any).from(
+					(orm as Any).batchValues(
+						[
+							[1, 2, 3],
+							[null, 1, 2],
+						],
+						['id', 'parentId'],
+						['int4', 'int4'],
+						{ alias: 'accounts' },
+					),
+				);
+			const query = batch().where(
+				exists('allReports', { where: where() as Any }),
+			);
+			expect(written(query)).toBe(form);
+			expect(await ids(query)).toEqual([1, 2]);
+		},
+	);
+
 	it('A24: the ON of a manual join', async () => {
 		const rows = (await orm
 			.select('departments')
@@ -892,11 +995,12 @@ describe('every position that accepts a condition', () => {
 		await orm
 			.update('employees')
 			.batchSet('id', [
+				{ id: 1, name: 'batch' },
 				{ id: 2, name: 'batch' },
 				{ id: 4, name: 'batch' },
 			] as Any)
 			.where(below3())
 			.execute();
-		expect(await ids(matching(eq('name', 'batch')))).toEqual([2]);
+		expect(await ids(matching(eq('name', 'batch')))).toEqual([1, 2]);
 	});
 });

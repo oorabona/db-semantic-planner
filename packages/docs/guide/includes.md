@@ -208,17 +208,16 @@ With Ada (1) managing Bob (2), and Bob managing Carol (3):
 - **A column named like a role.** When a table has a column called `ancestors` or `descendants`, name the role yourself (`roles: { …, ancestors: 'allManagers' }`), so that each name says which one is read.
 - **Changing values.** PostgreSQL promises no number of evaluations for a `WHERE` condition, so a condition whose value changes between evaluations, such as one calling `random()`, has no promised answer.
 - **Key types.** The recursive query needs a referenced key that PostgreSQL can hash. With a `varbit` key, PostgreSQL refuses it: `could not implement recursive UNION`. `exists('allReports')` without a condition still works.
-- **Batches.** When the starting rows come from a `batchValues` source named like the table, give its key and link columns the types of the table's columns. With `recursive-per-row`, PostgreSQL refuses an `integer` batch over a `bigint` key: `recursive query … column 1 has type integer in non-recursive term but type bigint overall`.
 
 ### Which query is written
 
-The plan names the form in one more `filter-strategy` decision per recursive role. It depends on the condition alone:
+The plan names the form in one more `filter-strategy` decision per recursive role. It depends on the condition and on the default filter of the tables it reads, so a filter that calls a function gives `recursive-per-row` for a condition that would otherwise get `recursive-set`:
 
 | Choice | When | Query |
 |--------|------|-------|
 | `one-level` | Nothing is tested on the reached row: `exists('allReports')` | A plain `EXISTS` on the first level |
-| `recursive-set` | The condition compares columns of the reached row, or of rows related to it, with values | One recursive query from the rows that match, shared by all starting rows |
-| `recursive-per-row` | The condition reads a row outside it (`outerRef()`), or holds a function call, raw SQL, a subquery or a joined relation | One recursive query from each starting row |
+| `recursive-set` | The condition compares columns of the reached row, or of rows related to it, with values or with each other | One recursive query from the rows that match, shared by all starting rows |
+| `recursive-per-row` | Every other condition: it reads a row outside it (`outerRef()`), or holds a function call, raw SQL, a subquery, a joined relation, or a range built from columns | One recursive query from each starting row |
 
 Which one is faster depends on how many rows match and how many are tested. Measured on PostgreSQL 18.7 with a tree of 10,000 rows and 8 children per parent, on a busy machine (best of three runs, so compare the figures with each other):
 

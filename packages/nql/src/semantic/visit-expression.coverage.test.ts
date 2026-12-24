@@ -1466,6 +1466,21 @@ describe('visit-expression: a depth in a condition is refused (#1706)', () => {
 		);
 	});
 
+	it('a name that is a keyword stays quoted, so the path to write parses', () => {
+		expect(() => parseNql(`employees | where "where"[3].name = 'A'`)).toThrow(
+			refusal('"where".name', '"where"[3].name'),
+		);
+		expect(() =>
+			parseNql(`employees | where "where".name = 'A'`),
+		).not.toThrow();
+	});
+
+	it('the right side of a compared relation column', () => {
+		expect(() =>
+			parseNql('employees | where some(reports).name = chain[2].name'),
+		).toThrow(refusal('chain.name', 'chain[2].name'));
+	});
+
 	it('a direct relation', () => {
 		expect(() => parseNql("employees | where manager[2].name = 'A'")).toThrow(
 			refusal('manager.name', 'manager[2].name'),

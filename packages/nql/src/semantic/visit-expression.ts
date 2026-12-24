@@ -8,6 +8,14 @@
 import type { CstNode, IToken } from 'chevrotain';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/index.js';
 import type { NqlWarning } from '../errors/types.js';
+import {
+	Ascendant,
+	Child,
+	Descendant,
+	Identifier,
+	NqlLexer,
+	Parent,
+} from '../lexer/tokens.js';
 import type {
 	NqlAnyExpression,
 	NqlBetweenExpression,
@@ -74,9 +82,19 @@ export function visitNotExpr(ctx: CstContext, visit: VisitFn): NqlExpression {
 	return expr;
 }
 
-/** A name as a query writes it, quoted when it is not a plain identifier. */
-const writtenName = (name: string): string =>
-	/^[A-Za-z_]\w*$/.test(name) ? name : `"${name.replaceAll('"', '""')}"`;
+/** The tokens a path accepts as a name without quotes. */
+const UNQUOTED = new Set([Identifier, Parent, Child, Ascendant, Descendant]);
+
+/** A name as a query writes it, quoted when a path needs the quotes. */
+const writtenName = (name: string): string => {
+	const { tokens, errors } = NqlLexer.tokenize(name);
+	return errors.length === 0 &&
+		tokens.length === 1 &&
+		UNQUOTED.has(tokens[0]!.tokenType) &&
+		tokens[0]!.image === name
+		? name
+		: `"${name.replaceAll('"', '""')}"`;
+};
 
 /**
  * Refuse a depth written in a condition (`descendant[3].name = 'A'`): a

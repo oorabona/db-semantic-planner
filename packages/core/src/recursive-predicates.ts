@@ -6,6 +6,7 @@ import type {
 	ResolvedLeftOperand,
 	ResolvedRelationPredicate,
 	ResolvedRhs,
+	WhereIntent,
 } from '@dbsp/types';
 
 /** What the row a hop reaches is tested on. */
@@ -22,7 +23,9 @@ type ResolvedRecursion = NonNullable<Hop['recursion']>;
 const READS_OUTSIDE = 'the condition reads a column of a row outside it';
 
 /** An empty `and()`, alone or nested in others, tests nothing. */
-function testsNothing(condition: ResolvedCondition | undefined): boolean {
+export function testsNothing(
+	condition: ResolvedCondition | WhereIntent | undefined,
+): boolean {
 	return (
 		condition === undefined ||
 		(condition.kind === 'and' && condition.conditions.every(testsNothing))
