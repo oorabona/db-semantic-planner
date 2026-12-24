@@ -440,14 +440,19 @@ async function handleImport(
 	}
 }
 
+/** Split a text after its first word. The rest keeps its inner spaces. */
+function splitFirstWord(text: string): [word: string, rest: string] {
+	const trimmed = text.trim();
+	const word = trimmed.split(/\s/, 1)[0] ?? '';
+	return [word, trimmed.slice(word.length).trim()];
+}
+
 async function handleLoad(
 	arg: string,
 	schema: LoadedSchema,
 	state: BatchState,
 ): Promise<DotCommandResult> {
-	const loadParts = arg.split(/\s+/);
-	const tableName = loadParts[0];
-	const filePath = loadParts.slice(1).join(' ');
+	const [tableName, filePath] = splitFirstWord(arg);
 
 	if (!tableName || !filePath) {
 		return { output: '❌ Usage: .load <table> <file.csv>' };
@@ -576,9 +581,7 @@ async function handleDump(
 	schema: LoadedSchema,
 	state: BatchState,
 ): Promise<DotCommandResult> {
-	const dumpParts = arg.split(/\s+/);
-	const dumpTableName = dumpParts[0];
-	const dumpFilePath = dumpParts.slice(1).join(' ');
+	const [dumpTableName, dumpFilePath] = splitFirstWord(arg);
 
 	if (!dumpTableName || !dumpFilePath) {
 		return { output: '❌ Usage: .dump <table> <file.csv>' };
@@ -697,10 +700,10 @@ export async function processDotCommand(
 	schema: LoadedSchema,
 	state: BatchState,
 ): Promise<DotCommandResult> {
-	const parts = input.split(/\s+/);
-	const command = (parts[0] ?? '').toLowerCase();
+	const [name, rest] = splitFirstWord(input);
+	const command = name.toLowerCase();
 	// [SEC-M2] Strip NUL bytes from arg before any use
-	const arg = parts.slice(1).join(' ').trim().replace(/\0/g, '');
+	const arg = rest.replace(/\0/g, '');
 
 	const handler = DOT_COMMAND_HANDLERS.get(command);
 	if (!handler) {

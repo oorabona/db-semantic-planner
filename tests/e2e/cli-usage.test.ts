@@ -388,6 +388,65 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 		}
 	}, 240_000);
 
+	it('uses the exact file path, with its repeated spaces', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${quoteIdent(schema)}.employees (id integer PRIMARY KEY)`,
+		);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: { type: 'integer', primaryKey: true } } });\n",
+		);
+		// The file with one space holds the ids that must not be stored.
+		const insert = (id: number) => `INSERT INTO employees VALUES (${id});`;
+		await writeFile(join(directory, 'by  option.sql'), insert(1));
+		await writeFile(join(directory, 'by option.sql'), insert(91));
+		await writeFile(join(directory, 'by  command.sql'), insert(2));
+		await writeFile(join(directory, 'by command.sql'), insert(92));
+		await writeFile(join(directory, 'some  rows.csv'), 'id\n3\n');
+		await writeFile(join(directory, 'some rows.csv'), 'id\n93\n');
+		await writeFile(join(directory, 'all rows.csv'), 'untouched');
+		await writeFile(
+			join(directory, 'input.dbsp'),
+			[
+				'.import   by  command.sql  ',
+				'.load  employees   some  rows.csv',
+				'.dump employees all  rows.csv',
+			].join('\n'),
+		);
+
+		const result = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--use',
+			schema,
+			'--import',
+			'by  option.sql',
+			'--input',
+			'input.dbsp',
+		]);
+
+		expect(result.status, result.stderr).toBe(0);
+		const { rows } = await pool.query(
+			`SELECT id FROM ${quoteIdent(schema)}.employees ORDER BY id`,
+		);
+		expect(rows).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+		expect(await readFile(join(directory, 'all  rows.csv'), 'utf8')).toBe(
+			'id\n1\n2\n3\n',
+		);
+		expect(await readFile(join(directory, 'all rows.csv'), 'utf8')).toBe(
+			'untouched',
+		);
+	}, 60_000);
+
 	it('executes every managed-workflow example as written', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
