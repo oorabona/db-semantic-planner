@@ -190,7 +190,7 @@ A role that appends needs `USAGE` on the schema `dbsp_meta` and these privileges
 - **Removal of an index it manages** once the model stops declaring it.
 - **Indexes on tables it manages**, only when the program sets `existingTableIndexes: 'build-in-transaction'`,
   and **foreign keys on tables it manages**, added then validated (added only when declared
-  `notValid: true`), with the validation of a `NOT VALID` foreign key it manages once the model
+  `notValid: true` or `notEnforced: true`), with the validation of a `NOT VALID` foreign key it manages once the model
   declares it valid (see
   [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables)).
 
@@ -270,7 +270,8 @@ adopted or not managed by dbsp follows its own rules above.
   `partially-applied` when an earlier step of the call committed (the addition, for example), and
   refuses `execution-refused` when the validation was its only step. Fix the rows and call converge
   again, which plans the validation alone. A
-  foreign key declared `notValid: true` is added and stays `NOT VALID`.
+  foreign key declared `notValid: true` is added and stays `NOT VALID`; one declared
+  `notEnforced: true` is added and never validated.
 - **Foreign key from a created table to an existing one.** One addition inside the created tables'
   transaction, rendered as declared. It holds its lock on the existing table until that transaction
   commits. A unique index the call builds on the existing table for its key runs just before that
@@ -290,8 +291,29 @@ adopted or not managed by dbsp follows its own rules above.
   referenced. A foreign key between two tables the same
   call creates keeps its rule, partitioned or not.
 - **Validation of a foreign key you made `NOT VALID`.** When the model declares a foreign key valid
-  and its live constraint is `NOT VALID`, converge validates it if dbsp manages a constraint of that
-  name on that table; otherwise it refuses `unmanaged-object`.
+  and its live constraint is `NOT VALID`, converge validates it under its name in the database if dbsp
+  manages a constraint of that name on that table; otherwise it refuses `unmanaged-object`.
+- **Foreign key whose definition differs.** Refused `unsupported-change`, with both values of each
+  attribute that differs: an action, the columns `ON DELETE` changes, the match type, the timing or an
+  enforcement the model does not declare. An ordinary foreign key that is `NOT ENFORCED` in the database and
+  enforced in the model is refused with the statement that repairs it alone. A temporal one (`PERIOD`) on the
+  columns of a declared key is refused with both values, without a statement. An adoption is refused `adoption-refused` for the same differences; run `dbsp verify` to
+  read them. Declare the attribute, which `dbsp introspect` writes for you, or change the constraint in a
+  reviewed migration. This query lists the foreign keys of a database that need `match`,
+  `onDeleteColumns`, `deferrable` or `notEnforced` in their declaration:
+
+  ```sql
+  SELECT c.conrelid::regclass AS table_name, c.conname AS constraint_name, pg_get_constraintdef(c.oid) AS definition
+  FROM pg_constraint c
+  WHERE c.contype = 'f' AND c.conparentid = 0
+    AND (c.confmatchtype = 'f' OR c.confdelsetcols IS NOT NULL
+      OR (c.condeferrable AND NOT c.condeferred)
+      OR to_jsonb(c) ->> 'conenforced' = 'false')
+  ORDER BY 1, 2;
+  ```
+
+- **Foreign key that is not a change.** Converge ignores a foreign key whose name in the database is not
+  the declared one, and a temporal foreign key (`PERIOD`) that the model does not declare.
 - **Order.** Steps keep their order otherwise, so a plan without such a dependency is unchanged.
 
 ### Index records and removals
@@ -746,7 +768,7 @@ refusal, or a `partially-applied` or `transport-ambiguous` result.
 | `database-read-only` | The target refuses writes (a standby, or a session whose transactions are read-only); converge checks this before comparing and writes nothing, even when the model already matches. A target that becomes read-only after that check and before converge's first write is reported `execution-refused`, with the reason in `detail`; after earlier steps committed, the result is `partially-applied`. |
 | `busy` | Another converge call or transition writer holds the schema's ledger lock, or every open claim belongs to a run still executing. Retry after a delay. |
 | `recovery-required` | Earlier runs left open claims. Reconcile each run in `runIds` with `reconcilePgTransitionRun(pool, runId)` (the pool must allow two connections) or `dbsp reconcile --db <database> <run-id>`; `busyRunIds` lists runs still executing. `executionIds` lists claims no readable journal run explains; no public operation resolves a claim by execution id, so they need the ledger owner. Call converge again once no claim is open. |
-| `unsupported-change` | The model asks for a change converge does not apply, including the removal of an index converge does not drop (see [Index records and removals](#index-records-and-removals)), the validation of a CHECK constraint (`converge refuses change validate_constraint`), and what [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables) refuses. A declared index whose live index is not valid or not ready, on a table converge manages, refuses the whole call before any step, in check and apply: one `converge refuses invalid index <index> on <table>: …` entry per index, sorted by table then index name and joined by `; `, naming its repair (for a standalone index, `DROP INDEX` once no build, reindex or concurrent drop of it is in progress, then run `migratePg` with `mode: 'apply'` and `program.existingTableIndexes` set to `'build-in-transaction'` to rebuild it, or `REINDEX INDEX` for one declared on an expression, which converge does not rebuild on an existing table; for an index attached to a partitioned index, `REINDEX INDEX` then `ALTER INDEX … ATTACH PARTITION`; for a partitioned index, a valid attached index on every partition). One such index blocks every other change of the call until it is repaired. An index the comparison read not valid that is gone when converge reads it again is reported as gone or replaced: call `migratePg` again. On a table declared `adopt: true` the difference in a foreign key refuses the adoption. For a declared index refused for a hidden definition difference, recreate the index as declared. A live foreign key that is `NOT ENFORCED`, or that converge would alter or validate while it carries another name than its declared one, is refused with its repair: one `converge refuses foreign key <live name> on <table>: …` entry per constraint, sorted by table then live constraint name and joined by `; `, ending with the statement to run (`ALTER TABLE … ALTER CONSTRAINT … ENFORCED` once no row breaks the constraint, or `ALTER TABLE … RENAME CONSTRAINT … TO …` back to the declared name); an extension installed in another schema than the declared one is refused in the same way, with both schemas (see [Extensions in a comparison](./extensions#extensions-in-a-comparison)); other refused changes follow as `converge refuses change <kinds>`. The statement in `detail` is exact; the CLI's text output escapes backslashes and line breaks. `dbsp verify` reports these two states as `fk_not_enforced` and `fk_name_mismatch` errors and `dbsp apply` refuses them; on a table declared `replace: true` it refuses the replacement itself, which would re-create the table without its foreign keys. Otherwise plan it with `dbsp plan` and `dbsp apply`, or change the model. |
+| `unsupported-change` | The model asks for a change converge does not apply, including the removal of an index converge does not drop (see [Index records and removals](#index-records-and-removals)), the validation of a CHECK constraint (`converge refuses change validate_constraint`), and what [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables) refuses. A declared index whose live index is not valid or not ready, on a table converge manages, refuses the whole call before any step, in check and apply: one `converge refuses invalid index <index> on <table>: …` entry per index, sorted by table then index name and joined by `; `, naming its repair (for a standalone index, `DROP INDEX` once no build, reindex or concurrent drop of it is in progress, then run `migratePg` with `mode: 'apply'` and `program.existingTableIndexes` set to `'build-in-transaction'` to rebuild it, or `REINDEX INDEX` for one declared on an expression, which converge does not rebuild on an existing table; for an index attached to a partitioned index, `REINDEX INDEX` then `ALTER INDEX … ATTACH PARTITION`; for a partitioned index, a valid attached index on every partition). One such index blocks every other change of the call until it is repaired. An index the comparison read not valid that is gone when converge reads it again is reported as gone or replaced: call `migratePg` again. On a table declared `adopt: true` the difference in a foreign key refuses the adoption. For a declared index refused for a hidden definition difference, recreate the index as declared. A live foreign key whose definition differs from its declaration, or an ordinary one that is `NOT ENFORCED` and declared enforced, is refused with its details: one entry per constraint, sorted by table then live constraint name and joined by `; `. For the second, `converge refuses foreign key <live name> on <table>: …` ends with the statement to run once no row breaks the constraint (`ALTER TABLE … ALTER CONSTRAINT … ENFORCED`). An extension installed in another schema than the declared one is refused in the same way, with both schemas (see [Extensions in a comparison](./extensions#extensions-in-a-comparison)). A change of partitioning and the removal of an enum value give their own details too. Other refused changes follow as `converge refuses change <kinds>`. The statement in `detail` is exact; the CLI's text output escapes backslashes and line breaks. `dbsp verify` reports the second as an `fk_not_enforced` error and `dbsp apply` refuses it; on a table declared `replace: true` it refuses the replacement itself, which would re-create the table without its foreign keys. Otherwise plan it with `dbsp plan` and `dbsp apply`, or change the model. |
 | `unmanaged-object` | A live object at an address converge would manage is not managed by dbsp: an existing table or sequence, an object created while converge was running, an index whose removal converge cannot prove it manages, or a `NOT VALID` foreign key to validate that dbsp does not manage under that name (`converge refuses validate_constraint <name> on <table>: dbsp does not manage a constraint of that name`). `dbsp migrate` exits 75 for it. |
 | `unmanaged-parent` | A change targets a table dbsp does not manage. |
 | `concurrent-drift` | A declared object disappeared while converge was planning. |

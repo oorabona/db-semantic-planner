@@ -51,8 +51,19 @@ security or policies on any table.
 
 No-argument `apply` refuses, before it changes any table, a plan that removes
 or replaces a foreign key the database has, and names the constraint: run a
-reviewed manual migration for it, then plan again. A foreign key that is only
-`DEFERRABLE INITIALLY IMMEDIATE` in the database is not reported as a change.
+reviewed manual migration for it, then plan again. A change of its match type,
+of the columns `ON DELETE` changes, of its timing or of its enforcement counts as
+a replacement. `dbsp verify` names both values of each: its issue has the type
+`fk_on_delete_mismatch` when `ON DELETE` differs, `fk_definition_mismatch`
+otherwise. An ordinary foreign key that the database does not enforce and the
+schema does is reported only as `fk_not_enforced`, with the statement that
+repairs it; verify again after it to read the other differences. A temporal
+foreign key (`PERIOD`) that the schema does not declare, on a table it declares,
+is no change to apply; `verify` gives it a warning, `fk_temporal_undeclared`.
+
+`dbsp introspect` writes the
+[attributes of each foreign key](/guide/schema#foreign-key-attributes), except a
+temporal one, which it leaves out with a warning.
 
 For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and

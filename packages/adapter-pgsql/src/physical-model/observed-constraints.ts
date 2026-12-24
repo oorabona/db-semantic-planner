@@ -1,5 +1,4 @@
-import { readForeignKeyName } from '@dbsp/core/internal';
-import type { ForeignKeyIR, ModelIR, TableIR } from '@dbsp/types';
+import type { ModelIR, TableIR } from '@dbsp/types';
 
 /** A multi-column UNIQUE constraint with each option written out, read from the catalogue or declared. */
 export interface PgObservedUniqueConstraint {
@@ -19,23 +18,9 @@ export interface PgObservedUniqueConstraint {
 	};
 }
 
-/** A `PERIOD` foreign key, which `ForeignKeyIR` cannot tell from an ordinary one. */
-export interface PgObservedTemporalForeignKey {
-	readonly table: string;
-	/** The table's catalogue name, kept when `table` is mapped to a physical name. */
-	readonly catalogTable: string;
-	readonly name: string;
-	readonly columns: readonly string[];
-	readonly references: {
-		readonly table: string;
-		readonly columns: readonly string[];
-	};
-}
-
 /** Catalogue constraints that a snapshot carries beside its tables. */
 export interface PgObservedConstraints {
 	readonly unique: readonly PgObservedUniqueConstraint[];
-	readonly temporalForeignKeys: readonly PgObservedTemporalForeignKey[];
 }
 
 /** The constraints that a table declares, in the form the catalogue's are read in. */
@@ -71,35 +56,7 @@ export function assertPgUniqueConstraintName(
 		refuse('has a name that PostgreSQL cannot store');
 }
 
-function sameNames(left: readonly string[], right: readonly string[]): boolean {
-	return (
-		left.length === right.length &&
-		left.every((name, index) => name === right[index])
-	);
-}
-
 export const pgObservedConstraints = Symbol('PostgreSQL observed constraints');
-
-/**
- * A foreign key copied by a caller loses its recorded name, so its columns and
- * the table and columns it references identify it. An ordinary key copied with
- * the same ones is refused too, in whatever schema its target is: a copy can
- * name the schema of the same target.
- */
-function isObservedForeignKey(
-	fk: ForeignKeyIR,
-	observed: PgObservedTemporalForeignKey,
-): boolean {
-	const recorded = readForeignKeyName(fk);
-	if (recorded !== undefined) {
-		return recorded.source === 'catalog' && recorded.name === observed.name;
-	}
-	return (
-		fk.references.table === observed.references.table &&
-		sameNames(fk.columns, observed.columns) &&
-		sameNames(fk.references.columns, observed.references.columns)
-	);
-}
 
 /** The observed UNIQUE constraints of each table that has some, in catalogue order. */
 export function observedPgUniqueConstraintsByTable(
@@ -122,31 +79,25 @@ export function groupPgUniqueConstraintsByTable(
 	return byTable;
 }
 
-/** The observed constraints whose table, columns and foreign key are still in the model. */
+/** The observed constraints whose table and columns are still in the model. */
 export function observedPgConstraints(
 	model: ModelIR,
 ): PgObservedConstraints | undefined {
 	const observed = (
 		model as ModelIR & { [pgObservedConstraints]?: PgObservedConstraints }
 	)[pgObservedConstraints];
-	if (
-		observed === undefined ||
-		observed.unique.length + observed.temporalForeignKeys.length === 0
-	) {
+	if (observed === undefined || observed.unique.length === 0) {
 		return undefined;
 	}
-	const tables = new Map(
+	const columnsOf = new Map(
 		[...model.tables.values()].map((table) => [
 			table.name,
-			{
-				columns: new Set(table.columns.map((column) => column.name)),
-				foreignKeys: table.foreignKeys,
-			},
+			new Set(table.columns.map((column) => column.name)),
 		]),
 	);
 	return {
 		unique: observed.unique.filter((constraint) => {
-			const columns = tables.get(constraint.table)?.columns;
+			const columns = columnsOf.get(constraint.table);
 			return (
 				columns !== undefined &&
 				[...constraint.columns, ...constraint.include].every((column) =>
@@ -154,11 +105,6 @@ export function observedPgConstraints(
 				)
 			);
 		}),
-		temporalForeignKeys: observed.temporalForeignKeys.filter((fk) =>
-			tables
-				.get(fk.table)
-				?.foreignKeys.some((candidate) => isObservedForeignKey(candidate, fk)),
-		),
 	};
 }
 
@@ -185,20 +131,6 @@ export function physicalizeObservedPgConstraints(
 									table: map(constraint.inheritedFrom.table),
 								}),
 							}),
-				}),
-			),
-		),
-		temporalForeignKeys: Object.freeze(
-			observed.temporalForeignKeys.map((fk) =>
-				Object.freeze({
-					...fk,
-					table: map(fk.table),
-					columns: Object.freeze(fk.columns.map(map)),
-					references: Object.freeze({
-						...fk.references,
-						table: map(fk.references.table),
-						columns: Object.freeze(fk.references.columns.map(map)),
-					}),
 				}),
 			),
 		),

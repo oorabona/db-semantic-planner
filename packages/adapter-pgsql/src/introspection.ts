@@ -71,6 +71,7 @@ import {
 	logicalIdentityCarrierTableStatus,
 	qualifiedLogicalIdentitySideTable,
 } from './transition/logical-identity-carrier-shape.js';
+import { escapeDiagnosticText } from './validate.js';
 
 // ============================================================================
 // Types
@@ -188,7 +189,8 @@ interface RawForeignKey {
 	enforced: boolean;
 	period: boolean;
 	match_full: boolean;
-	delete_column_list: boolean;
+	/** The columns the delete action is limited to, in catalogue order; null when it changes them all. */
+	delete_columns: readonly (string | null)[] | null;
 	inherited?: boolean;
 }
 
@@ -266,7 +268,7 @@ function liveForeignKeyFacts(
 			deferrable: row.is_deferrable === 'YES',
 			initiallyDeferred: row.initially_deferred === 'YES',
 			matchFull: row.match_full === true,
-			deleteColumnList: row.delete_column_list === true,
+			deleteColumnList: (row.delete_columns ?? null) !== null,
 		});
 	}
 	return [...byConstraint.values()].map((entry) => ({
@@ -769,7 +771,29 @@ async function queryAllCatalogs(
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period,
 			   c.confmatchtype = 'f' AS match_full,
-			   (pg_catalog.to_jsonb(c) ->> 'confdelsetcols') IS NOT NULL AS delete_column_list,
+			   -- PostgreSQL applies the list of the topmost key to every partition, and
+			   -- copies its column numbers without mapping them to the partition.
+			   (WITH RECURSIVE ancestry AS (
+			      SELECT c.conrelid, c.conparentid,
+			             pg_catalog.to_jsonb(c) -> 'confdelsetcols' AS columns
+			      UNION ALL
+			      SELECT up.conrelid, up.conparentid,
+			             pg_catalog.to_jsonb(up) -> 'confdelsetcols'
+			        FROM ancestry
+			        JOIN pg_constraint up ON up.oid = ancestry.conparentid
+			    )
+			    SELECT pg_catalog.array_agg(listed_attr.attname::text ORDER BY listed.ord)
+			      FROM ancestry
+			      CROSS JOIN LATERAL pg_catalog.jsonb_array_elements_text(
+			        CASE pg_catalog.jsonb_typeof(ancestry.columns)
+			          WHEN 'array' THEN ancestry.columns
+			        END
+			      ) WITH ORDINALITY AS listed(attnum, ord)
+			      LEFT JOIN pg_attribute listed_attr
+			        ON listed_attr.attrelid = ancestry.conrelid
+			        AND listed_attr.attnum = listed.attnum::smallint
+			     WHERE ancestry.conparentid = 0
+			   ) AS delete_columns,
 			   parent.oid IS NOT NULL AS inherited
 			 FROM pg_constraint c
 			 LEFT JOIN pg_constraint parent
@@ -801,8 +825,10 @@ async function queryAllCatalogs(
 			//   - INCLUDE columns: indkey positions > indnkeyatts
 			//   - Expression index entries: attnum = 0 in indkey → pg_get_expr(indexprs)
 			//   - Per-column operator classes: pg_opclass join on indclass, non-default only
+			// MATERIALIZED: PostgreSQL would otherwise inline the description and
+			// compute it again for each relation of the outer join.
 			pool.query<RawIndexCatalogueRow>(
-				`WITH described AS (
+				`WITH described AS MATERIALIZED (
 			 SELECT
 			   i.relname AS index_name,
 			   t.relname AS table_name,
@@ -1187,15 +1213,9 @@ async function queryAllCatalogs(
 		),
 		pks: pksResult.rows,
 		fks: fksResult.rows.filter((row) => row.inherited !== true),
-		// One that does more than a declaration can state does not stand for it.
+		// A declaration cannot state a temporal key.
 		inheritedFks: fksResult.rows.filter(
-			(row) =>
-				row.inherited === true &&
-				row.enforced !== false &&
-				!row.period &&
-				!row.match_full &&
-				!row.delete_column_list &&
-				(row.is_deferrable !== 'YES' || row.initially_deferred === 'YES'),
+			(row) => row.inherited === true && row.period !== true,
 		),
 		indexes: indexesResult.rows.filter(
 			(row): row is RawIndex => row.index_name !== null,
@@ -1270,20 +1290,11 @@ function inheritedForeignKeysByTable(
 	rows: readonly RawForeignKey[],
 	schema: string,
 ): Map<string, readonly ForeignKeyIR[]> {
-	const notValid = new Set(
-		rows
-			.filter((row) => row.not_valid === true)
-			.map((row) => JSON.stringify([row.source_table, row.constraint_name])),
-	);
 	const result = new Map<string, readonly ForeignKeyIR[]>();
-	for (const [key, fk] of buildFKMap([...rows]))
+	for (const fk of buildFKMap([...rows]).values())
 		result.set(fk.source, [
 			...(result.get(fk.source) ?? []),
-			{
-				name: fk.name,
-				...foreignKeyFromEntry(fk, schema),
-				...(notValid.has(key) ? { notValid: true } : {}),
-			},
+			{ name: fk.name, ...foreignKeyFromEntry(fk, schema) },
 		]);
 	return result;
 }
@@ -1443,7 +1454,42 @@ interface FKEntry {
 	refs: string[];
 	deleteRule: string;
 	updateRule: string;
-	deferred: boolean;
+	attributes: Pick<
+		ForeignKeyIR,
+		| 'match'
+		| 'onDeleteColumns'
+		| 'deferrable'
+		| 'deferred'
+		| 'notEnforced'
+		| 'notValid'
+		| 'period'
+	>;
+}
+
+/** The attributes of a key that differ from their default. */
+function foreignKeyAttributes(row: RawForeignKey): FKEntry['attributes'] {
+	const onDeleteColumns = row.delete_columns?.map((column) => {
+		if (column === null)
+			throw new Error(
+				`Cannot read the ON DELETE columns of foreign key ${JSON.stringify(row.constraint_name)} on table ${JSON.stringify(row.source_table)}`,
+			);
+		return column;
+	});
+	return {
+		...(row.match_full === true ? { match: 'FULL' } : {}),
+		...(onDeleteColumns === undefined ? {} : { onDeleteColumns }),
+		...(row.is_deferrable !== 'YES'
+			? {}
+			: row.initially_deferred === 'YES'
+				? { deferred: true }
+				: { deferrable: true }),
+		...(row.enforced === false
+			? { notEnforced: true }
+			: row.not_valid === true
+				? { notValid: true }
+				: {}),
+		...(row.period === true ? { period: true } : {}),
+	};
 }
 
 /** Build a Map<sourceTable + constraintName, FKEntry> from raw FK rows. */
@@ -1465,7 +1511,7 @@ function buildFKMap(rows: RawForeignKey[]): Map<string, FKEntry> {
 				refs: [fk.target_column],
 				deleteRule: fk.delete_rule,
 				updateRule: fk.update_rule,
-				deferred: fk.is_deferrable === 'YES' && fk.initially_deferred === 'YES',
+				attributes: foreignKeyAttributes(fk),
 			});
 		}
 	}
@@ -1486,7 +1532,7 @@ function foreignKeyFromEntry(fk: FKEntry, schema: string): ForeignKeyIR {
 		},
 		...(onDelete !== 'NO ACTION' ? { onDelete } : {}),
 		...(onUpdate !== 'NO ACTION' ? { onUpdate } : {}),
-		...(fk.deferred ? { deferred: true } : {}),
+		...fk.attributes,
 	};
 }
 
@@ -1856,6 +1902,10 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 				source: 'catalog',
 			}),
 		);
+		if (fk.attributes.period)
+			ctx.warnings.push(
+				`Foreign key "${escapeDiagnosticText(fk.name)}" on table "${escapeDiagnosticText(tableName)}" is temporal (PERIOD), which a schema cannot declare and generateDDL does not recreate`,
+			);
 	}
 
 	if (!pkCols) {
@@ -2289,15 +2339,6 @@ async function readIntrospectionCatalog(
 									name: row.parent_name,
 								},
 							}),
-				})),
-			temporalForeignKeys: foreignKeyFacts
-				.filter((fact) => fact.period)
-				.map(({ table, name, columns, references }) => ({
-					table,
-					catalogTable: table,
-					name,
-					columns,
-					references,
 				})),
 		} satisfies PgObservedConstraints,
 		hierarchies,
