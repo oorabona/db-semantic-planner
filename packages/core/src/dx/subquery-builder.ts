@@ -29,6 +29,10 @@ import {
 } from './coerce.js';
 import { isRelationPathColumn } from './column-utils.js';
 import { Errors } from './errors.js';
+import {
+	type ExpressionReadOptions,
+	outputNameFields,
+} from './expression-read-options.js';
 import { CALLBACK_SCOPE } from './symbols.js';
 import {
 	COLUMN_META,
@@ -286,6 +290,7 @@ export class SubqueryBuilder {
 	 * Shorthand for `.build().asExpr(alias)`.
 	 *
 	 * @param alias - Column alias for the result
+	 * @param options - `js`: the type a `bigint` or `numeric` output is returned as
 	 * @returns ExpressionSpec suitable for passing to .columns()
 	 *
 	 * @example
@@ -297,8 +302,9 @@ export class SubqueryBuilder {
 	 */
 	asExpr<const TAlias extends string>(
 		alias: TAlias,
+		options?: ExpressionReadOptions,
 	): AliasedExprColumn<TAlias> {
-		return this.build().asExpr(alias);
+		return this.build().asExpr(alias, options);
 	}
 
 	/**
@@ -364,6 +370,7 @@ export class SubqueryExpression {
 	 * Wrap this subquery as an ExpressionSpec for use as a SELECT column.
 	 *
 	 * @param alias - Column alias for the result (required: SELECT expressions need a name)
+	 * @param options - `js`: the type a `bigint` or `numeric` output is returned as
 	 * @returns ExpressionSpec suitable for passing to .columns()
 	 *
 	 * @example
@@ -376,10 +383,15 @@ export class SubqueryExpression {
 	 */
 	asExpr<const TAlias extends string>(
 		alias: TAlias,
+		options?: ExpressionReadOptions,
 	): AliasedExprColumn<TAlias> {
 		return brandIssuedValue(
 			{
-				intent: { kind: 'subquery', query: this.intent, as: alias },
+				intent: {
+					kind: 'subquery',
+					query: this.intent,
+					...outputNameFields('asExpr', alias, options),
+				},
 			},
 			EXPRESSION_BRAND,
 			true as const,
