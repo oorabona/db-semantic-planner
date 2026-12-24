@@ -1328,3 +1328,34 @@ describe('create_policy SQL injection prevention', () => {
 		).not.toThrow();
 	});
 });
+
+describe('foreign-key names read from the catalogue', () => {
+	it.each([
+		// 32 characters, 64 bytes of UTF-8.
+		['64 bytes in fewer characters', 'é'.repeat(32)],
+		['empty', ''],
+		['holding NUL', 'manual\0fk'],
+	])(
+		'refuses a foreign-key name outside the catalogue identifier rule: %s',
+		(_label, name) => {
+			const diff = makeDiff([
+				{
+					kind: 'drop_foreign_key',
+					table: 'child',
+					destructive: true,
+					details: '',
+					meta: {
+						fk: {
+							columns: ['parent_id'],
+							references: { table: 'parent', columns: ['id'] },
+						},
+						live: { name, period: false, deferrableImmediate: false },
+					},
+				},
+			]);
+			expect(() => generateMigrationSQL(diff)).toThrow(
+				'Invalid PostgreSQL catalog identifier',
+			);
+		},
+	);
+});

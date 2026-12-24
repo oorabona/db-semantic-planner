@@ -389,9 +389,9 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 		expect(await constraints(SOURCE, 'u')).toEqual(unique);
 		expect(await constraints(COPY, 'u')).toEqual(unique);
 		expect(await constraints(COPY, 'f')).toEqual([
-			`child | fk_child_a_c | FOREIGN KEY (a, c) REFERENCES ${COPY}.parent(area, code)`,
-			`loose | fk_loose_a_c | FOREIGN KEY (a, c) REFERENCES ${COPY}.parent(area, code)`,
-			`unrelated | fk_unrelated_parent_id | FOREIGN KEY (parent_id) REFERENCES ${COPY}.parent(id)`,
+			`child | child_parent | FOREIGN KEY (a, c) REFERENCES ${COPY}.parent(area, code)`,
+			`loose | loose_parent | FOREIGN KEY (a, c) REFERENCES ${COPY}.parent(area, code)`,
+			`unrelated | unrelated_parent_id_fkey | FOREIGN KEY (parent_id) REFERENCES ${COPY}.parent(id)`,
 		]);
 	});
 
@@ -785,7 +785,7 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 				`CREATE TABLE "${COPY}"."floor" (\n  "id" INT4 NOT NULL,\n  "building_id" INT4,\n  CONSTRAINT "pk_floor" PRIMARY KEY ("id")\n);`,
 				`CREATE TABLE "${COPY}"."roomCatalog" (\n  "roomNo" INT4RANGE,\n  "valid" DATERANGE\n);`,
 				`ALTER TABLE "${COPY}"."roomCatalog" ADD CONSTRAINT "room_pair" UNIQUE ("roomNo", "valid");`,
-				`ALTER TABLE "${COPY}"."floor" ADD CONSTRAINT "fk_floor_building_id" FOREIGN KEY ("building_id") REFERENCES "${COPY}"."building" ("id");`,
+				`ALTER TABLE "${COPY}"."floor" ADD CONSTRAINT "floor_building_id_fkey" FOREIGN KEY ("building_id") REFERENCES "${COPY}"."building" ("id");`,
 			];
 			expect(
 				render(await introspectSource({ exclude: ['roomBooking'] })),

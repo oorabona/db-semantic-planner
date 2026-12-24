@@ -177,6 +177,8 @@ interface RawForeignKey {
 	not_valid: boolean;
 	enforced: boolean;
 	period: boolean;
+	match_full: boolean;
+	delete_column_list: boolean;
 }
 
 /** Catalogue facts of a live foreign key, kept off the IR (`notEnforced` is read where the server has `conenforced`). */
@@ -193,6 +195,12 @@ export interface PgLiveForeignKeyFact {
 	readonly notEnforced: boolean;
 	/** Whether the key is temporal (`PERIOD`). Introspection always states it. */
 	readonly period?: boolean;
+	/** Introspection always states the four facts below. */
+	readonly deferrable?: boolean;
+	readonly initiallyDeferred?: boolean;
+	readonly matchFull?: boolean;
+	/** Whether the delete action names its columns, as in `ON DELETE SET NULL (column)`. */
+	readonly deleteColumnList?: boolean;
 }
 
 /** The foreign-key facts the catalogue read that produced this model returned, if any. */
@@ -220,6 +228,10 @@ function liveForeignKeyFacts(
 			notValid: boolean;
 			notEnforced: boolean;
 			period: boolean;
+			deferrable: boolean;
+			initiallyDeferred: boolean;
+			matchFull: boolean;
+			deleteColumnList: boolean;
 		}
 	>();
 	for (const row of rows) {
@@ -240,6 +252,10 @@ function liveForeignKeyFacts(
 			notValid: row.not_valid === true,
 			notEnforced: row.enforced === false,
 			period: row.period === true,
+			deferrable: row.is_deferrable === 'YES',
+			initiallyDeferred: row.initially_deferred === 'YES',
+			matchFull: row.match_full === true,
+			deleteColumnList: row.delete_column_list === true,
 		});
 	}
 	return [...byConstraint.values()].map((entry) => ({
@@ -254,6 +270,10 @@ function liveForeignKeyFacts(
 		notValid: entry.notValid,
 		notEnforced: entry.notEnforced,
 		period: entry.period,
+		deferrable: entry.deferrable,
+		initiallyDeferred: entry.initiallyDeferred,
+		matchFull: entry.matchFull,
+		deleteColumnList: entry.deleteColumnList,
 	}));
 }
 
@@ -717,7 +737,9 @@ async function queryAllCatalogs(
 			   CASE WHEN c.condeferred THEN 'YES' ELSE 'NO' END AS initially_deferred,
 			   NOT c.convalidated AS not_valid,
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
-			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period
+			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period,
+			   c.confmatchtype = 'f' AS match_full,
+			   (pg_catalog.to_jsonb(c) ->> 'confdelsetcols') IS NOT NULL AS delete_column_list
 			 FROM pg_constraint c
 			 JOIN pg_class source_rel ON source_rel.oid = c.conrelid
 			 JOIN pg_namespace source_ns ON source_ns.oid = source_rel.relnamespace

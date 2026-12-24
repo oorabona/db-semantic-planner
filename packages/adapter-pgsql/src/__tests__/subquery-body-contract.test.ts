@@ -460,6 +460,75 @@ it('canonical subquery body avoids repeated recursive validation', () => {
 	expect(reads).toBe(1);
 });
 
+it('reads an authored body once however many EXISTS enclose it (#1492)', () => {
+	let reads = 0;
+	const body = exists('comments');
+	Object.defineProperty(body, 'recursive', {
+		enumerable: true,
+		get: () => {
+			reads++;
+			return undefined;
+		},
+	});
+	let where: WhereIntent = existsSubquery(existenceBody('posts', body));
+	for (let level = 1; level < 25; level++)
+		where = existsSubquery(existenceBody('posts', and(eq('id', 1), where)));
+	expect(dump(where).params).toEqual(Array(24).fill(1));
+	expect(reads).toBe(1);
+});
+
+it('compiles 400 nested EXISTS bodies (#1498)', () => {
+	// The deepest body compares with 400, the outermost with 1.
+	let where: WhereIntent = eq('id', 400);
+	// dump() adds the outermost of the 400 bodies.
+	for (let level = 399; level > 0; level--)
+		where = and(eq('id', level), existsSubquery(existenceBody('posts', where)));
+	const result = dump(where);
+	const bodies = Array.from({ length: 400 }, (_, level) => {
+		const alias = level === 0 ? 'posts_sq' : `posts_sq_${level}`;
+		return `EXISTS (SELECT 1 FROM posts AS ${alias} WHERE ${alias}.id = $${level + 1}`;
+	});
+	expect(result.sql).toBe(
+		`SELECT users.* FROM users WHERE ${bodies.join(' AND ')}${')'.repeat(400)}`,
+	);
+	expect(result.params).toEqual(Array.from({ length: 400 }, (_, i) => i + 1));
+});
+
+it('names the modifier or the placement of an IN body before its star (#1497)', () => {
+	expect(() =>
+		orm
+			.select('users')
+			.where(
+				inSubquery('id', orm.select('posts').columns(['*']).groupBy(['id'])),
+			)
+			.dump(),
+	).toThrow('GROUP BY in an IN subquery body is not supported yet (#1087).');
+	expect(() =>
+		orm
+			.select('posts')
+			.include('author', {
+				join: 'left',
+				where: inSubquery(
+					'id',
+					subquery('comments')
+						.select('*')
+						.where(eq('score', outerRef('score'))),
+				),
+			})
+			.dump(),
+	).toThrow(
+		'a correlated IN subquery body in an include where is not supported yet (#1079).',
+	);
+	expect(() =>
+		orm
+			.select('users')
+			.where(inSubquery('id', orm.select('posts').columns(['*'])))
+			.dump(),
+	).toThrow(
+		"IN subquery with a '*' field (IN subquery must project exactly one named column) is not supported.",
+	);
+});
+
 it('qualified outerRef binds nearest enclosing same-table query at depth three', () => {
 	const result = dump(
 		existsSubquery(
