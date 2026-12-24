@@ -15,6 +15,7 @@ import type {
 	BareNames,
 	BodyReads,
 	NameArg,
+	NoReads,
 	OuterNames,
 	QualifiedArg,
 	RangeMap,
@@ -39,7 +40,7 @@ import type {
 import type { PlanOptions, PlanReport } from '../planner.js';
 import type { OrderByLeaf } from './coerce.js';
 import type { ExpressionReadOptions } from './expression-read-options.js';
-import type { ExpressionRef } from './expressions.js';
+import type { ExpressionRef, PredicateRef } from './expressions.js';
 import type { DistinctField } from './filters.js';
 import type { WhereFilter } from './object-filter.js';
 import type {
@@ -395,6 +396,25 @@ type FilterRow<TInput, TSource extends RowSource> = [TInput] extends [never]
 			? Record<string, unknown>
 			: Record<TSource['names'], unknown>
 		: TInput;
+type KeysOfEach<T> = T extends unknown ? keyof T : never;
+/**
+ * An object filter. A condition is an object too: on a table with a column
+ * named like one of its fields (`kind`, `field`, `intent`), it would pass for a
+ * filter, its names unchecked. Only there is it told apart: a mark on every
+ * filter would make those of any two tables comparable.
+ */
+type ObjectFilter<TRow> = string extends keyof TRow
+	? WhereFilter<TRow>
+	: [
+				Extract<
+					keyof TRow,
+					KeysOfEach<
+						WhereIntent | PredicateRef | ExpressionRef | ExpressionSpec
+					>
+				>,
+			] extends [never]
+		? WhereFilter<TRow>
+		: WhereFilter<TRow> & NoReads;
 /** From a CTE, whose columns the library may not know, an unqualified name may be a column of a joined range. */
 type NamesAfterJoin<
 	TSource extends RowSource,
@@ -1132,7 +1152,7 @@ export interface QueryBuilder<
 					AllNames<TSource['db']>,
 					O
 			  >
-			| WhereFilter<FilterRow<TInput, TSource>>,
+			| ObjectFilter<FilterRow<TInput, TSource>>,
 	): QueryBuilder<
 		TResult,
 		TInput,

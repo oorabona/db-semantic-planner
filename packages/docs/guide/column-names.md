@@ -105,6 +105,25 @@ orm.select('orders').orderBy(columnName(orm.tables.orders, sortKey)).dump();
 
 For a joined table, keep the alias in the name: `` `c.${columnName(orm.tables.customers, key)}` ``. For a list, map it: `names.map((name) => columnName(orm.tables.orders, name))`.
 
+A function that takes a column name does not need the table when it keeps the name in its type. Each call is then checked by the query that receives the condition:
+
+```typescript
+// doctest: typecheck
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+import { createOrm, eq, schema } from '@dbsp/core';
+
+const db = schema({
+  orders: { id: { type: 'integer', primaryKey: true }, total: 'integer' },
+});
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+const isOne = <const C extends string>(column: C) => eq(column, 1);
+orm.select('orders').where(isOne('total')).dump();
+
+// @ts-expect-error orders has no column 'amount'
+const wrong = orm.select('orders').where(isOne('amount'));
+```
+
 For the name of an output or of a CTE column, type the variable as the union of the possible names: `let key: 'total' | 'count'`.
 
 ## Completion in an editor
@@ -142,10 +161,14 @@ Write the alias of an aggregate as a literal: `count({ as: 'n' })`. With options
 
 These calls compiled when a query accepted any string. Most messages name the cause in their last line. Where the message does not, it is quoted.
 
+Run the type check again after the last correction: with `declaration: true` or `composite: true`, the compiler reports the errors of the declarations only when no other error is left.
+
 | Call that stops compiling | Write instead |
 |---|---|
 | `orderBy` or `having` on an alias, before the call that gives it: `orderBy('n').count({ as: 'n' })` | the aggregate or `columns()` first: `count({ as: 'n' }).orderBy('n')` |
 | a column of a table in a `string` variable: `eq(name, 1)`, `columns(names)` | `eq(columnName(orm.tables.orders, name), 1)`, `columns(names.map((n) => columnName(orm.tables.orders, n)))` |
+| a function that takes a column name: `(column: string) => eq(column, 1)` | `<const C extends string>(column: C) => eq(column, 1)` |
+| a name in a conditional spread: `columns(['id', ...(cond ? ['name'] : [])])`. TypeScript reads the spread list as `string[]` | `columns(['id', ...(cond ? (['name'] as const) : [])])` |
 | a column of a joined table in a `string` variable: `'c.' + name` | `` `c.${columnName(orm.tables.customers, name)}` `` |
 | an output or a CTE column in a `string` variable | `let key: 'total' \| 'count'` |
 | a column of a joined table without its qualifier in `op('@@@', …)`: `exprRef('name')` | `exprRef('c.name')` |
@@ -153,10 +176,13 @@ These calls compiled when a query accepted any string. Most messages name the ca
 | `having` on an alias spelled with the name of a range of the query: `sum('total', 'c.x')`, when `c` has no column `x` | an alias without the dot |
 | `const f = cond ? and : or; f(a, b)`. Message: `This expression is not callable. Each member of the union type … has signatures, but none of those signatures are compatible with each other.` | `cond ? and(a, b) : or(a, b)` |
 | `(cond ? q : q.join(…)).count()`, and `.columns()` or `.join()` there. Same message | `let r = q; if (cond) r = q.join(…);` then `r.count()` |
+| the same choice between queries on two tables: `(cond ? orm.select('orders') : orm.select('customers')).join(…)`. Message for `.join()`: `Argument of type 'string' is not assignable to parameter of type 'BatchValuesRef'` | `const r: AnyQueryBuilder = cond ? … : …;` then `r.join(…)`: the names used on `r` are checked when the SQL is built |
+| a projection stored in the variable of the query: `let q = orm.select('orders'); q = q.columns(['id'])` | a new variable, or `let q: AnyQueryBuilder = orm.select('orders')` |
 | a query whose row has no column of the table, such as `count()` alone, passed to a function that takes `QueryBuilder<T>`. Message: `Argument of type 'QueryBuilder<{ readonly n: bigint; }, …>' is not assignable to parameter of type 'QueryBuilder<…>'`, ending with `Type 'WhereFilter<{ readonly n: bigint; }>' is not assignable to type …` | the parameter is `AnyQueryBuilder<T>` |
 | nothing is refused, but the type check runs out of memory (`JavaScript heap out of memory`), with many different queries passed to functions that take `QueryBuilder<T>` | the parameters are `AnyQueryBuilder<T>` |
 | a parameter typed `ReturnType<typeof orm.select>` | `AnyQueryBuilder` |
 | a parameter typed `ReturnType<typeof subquery>` | `SubqueryBuilder` |
+| a parameter typed `ReturnType<typeof outerRef>` | `SubqueryRefIntent` |
 | a parameter typed `ReturnType<typeof fn>`, whose expression is passed to a query | `ExpressionRef` |
 | an aggregate called through a union of method names: `q[fn]('id')`. Message: `This expression is not callable.` | a function that takes `AnyQueryBuilder` and calls each method by its name |
 | a condition kept in a variable, then replaced by another: `let c = eq('id', 1); c = eq('total', 1)` | `let c: WhereIntent = eq('id', 1)` |

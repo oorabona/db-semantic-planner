@@ -12,6 +12,7 @@
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import type {
+	SubqueryRefIntent,
 	WhereComparisonIntent,
 	WhereExpressionIntent,
 	WhereIntent,
@@ -1765,6 +1766,87 @@ describe('column names of a typed query (#1729)', () => {
 				// @ts-expect-error not a column of the body
 				q.where(c(ref, wrong));
 			}
+		});
+	});
+
+	it('does not take a condition for an object filter, whatever the columns are called', () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const adapter = createPgCompileOnlyAdapter();
+		// Each column is named like a field of a condition or of an expression.
+		const named = createOrm({
+			schema: schema({
+				kinds: { id, kind: 'text' },
+				fields: { id, field: 'text' },
+				operators: { id, operator: 'json' },
+				nots: { id, not: 'boolean' },
+				intents: { id, intent: 'json' },
+				others: { id, name: 'text' },
+			}),
+			adapter,
+		});
+		const kinds = named.select('kinds');
+		const fields = named.select('fields');
+		compiled(() => {
+			// @ts-expect-error not a column of kinds
+			kinds.where(eq('nope', 1));
+			// @ts-expect-error not a column of kinds
+			kinds.where(and(eq('id', 1), eq('nope', 1)));
+			// @ts-expect-error not a column of kinds
+			kinds.where(eq('kinds.nope', 1));
+			// @ts-expect-error not a column of the subquery's table
+			kinds.where(existsSubquery(subquery('others').where(eq('nope', 1))));
+			// @ts-expect-error not a column of kinds
+			kinds.where(op('=', expressionRef('nope'), param(1)));
+			// @ts-expect-error not a column of fields
+			fields.where(eq('nope', 1));
+			// @ts-expect-error not a column of fields
+			fields.where(like('nope', 'x'));
+			// @ts-expect-error not a column of operators
+			named.select('operators').where(isNull('nope'));
+			// @ts-expect-error not a column of nots
+			named.select('nots').where(inArray('nope', [1]));
+			// @ts-expect-error not a column of intents
+			named.select('intents').where(op('=', expressionRef('nope'), param(1)));
+			// @ts-expect-error an expression is not a condition
+			named.select('intents').where(fn('now'));
+			// @ts-expect-error not a column of kinds
+			kinds.where({ nope: 1 });
+		});
+		const filter = { kind: 'x' };
+		expect(kinds.where(filter).dump().sql).toBe(
+			'SELECT kinds.* FROM kinds WHERE kinds.kind = $1',
+		);
+		expect(kinds.where({ kind: { $like: 'x%' }, id: 1 }).dump().params).toEqual(
+			['x%', 1],
+		);
+		expect(kinds.where(eq('kind', 'x')).dump().sql).toBe(
+			'SELECT kinds.* FROM kinds WHERE kinds.kind = $1',
+		);
+		expect(fields.where({ field: 'x' }).dump().sql).toBe(
+			'SELECT fields.* FROM fields WHERE fields.field = $1',
+		);
+	});
+
+	it('takes a helper that receives a column name', () => {
+		const isOne = <const C extends string>(column: C) => eq(column, 1);
+		const upper = <const C extends string>(column: C) =>
+			fn('upper', expressionRef(column)).as('upper_name');
+		const ofOuter = (outer: SubqueryRefIntent) =>
+			subquery('employees').select('id').where(eq('id', outer));
+		const flag = Math.random() > 2;
+		compiled(() => {
+			q.where(isOne('id'));
+			q.columns([upper('name')]);
+			q.columns(['id', ...(flag ? (['name'] as const) : [])]);
+			q.where(inSubquery('id', ofOuter(outerRef('employees.id'))));
+			let any: AnyQueryBuilder = q;
+			any = any.columns(['id']);
+			any = flag ? q : d;
+			any.join('departments', { as: 'x', on: eq('x.id', 1) }).columns(['id']);
+			// @ts-expect-error not a column of employees
+			q.where(isOne('nope'));
+			// @ts-expect-error not a column of employees
+			q.columns([upper('nope')]);
 		});
 	});
 
