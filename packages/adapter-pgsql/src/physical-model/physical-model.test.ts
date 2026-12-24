@@ -161,7 +161,7 @@ describe('createPgPhysicalModel', () => {
 			{ name: 'cube', schema: euro },
 		];
 		const physical = physicalExtensions(extensions);
-		declared.schema = 'tenant';
+		for (const extension of extensions) extension.schema = 'tenant';
 		extensions.pop();
 
 		expect(physical.model.extensions).toEqual([
@@ -169,12 +169,26 @@ describe('createPgPhysicalModel', () => {
 			{ name: 'cube', schema: euro },
 		]);
 		expect(Object.isFrozen(physical.model.extensions)).toBe(true);
-		expect(Object.isFrozen(physical.model.extensions?.[0])).toBe(true);
+		expect(physical.model.extensions?.every(Object.isFrozen)).toBe(true);
 		expect(generateDDL(physical)).toEqual([
 			'CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "extHome";',
 			`CREATE EXTENSION IF NOT EXISTS "cube" WITH SCHEMA "${euro}";`,
 		]);
 	});
+
+	it.each([undefined, []])(
+		'follows ignoreUnmanagedExtensions when the list is %j',
+		(declared) => {
+			const kinds = (ignoreUnmanagedExtensions: boolean) =>
+				compareSchemata(
+					withExtensions(declared, 'logical'),
+					withExtensions(['hstore'], 'physical'),
+					{ ignoreUnmanagedExtensions },
+				).changes.map(({ kind }) => kind);
+			expect(kinds(true)).toEqual([]);
+			expect(kinds(false)).toEqual(['drop_extension']);
+		},
+	);
 
 	it('leaves a plpgsql-only declaration unmanaged', () => {
 		const declared = withExtensions(['plpgsql'], 'logical');

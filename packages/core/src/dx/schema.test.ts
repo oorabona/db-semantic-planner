@@ -3461,7 +3461,13 @@ describe('declared extensions', () => {
 		const extras = {
 			extensions: [declared, { name: 'hstore', schema: 'managed' }],
 		};
+		const list = extras.extensions;
 		const db = schema({}, undefined, undefined, extras);
+		expect(extras.extensions).toBe(list);
+		expect(list).toEqual([
+			{ name: 'hstore', schema: 'managed' },
+			{ name: 'hstore', schema: 'managed' },
+		]);
 		declared.schema = 'tenant';
 		extras.extensions.push({ name: 'cube', schema: 'public' });
 

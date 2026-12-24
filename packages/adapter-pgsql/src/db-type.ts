@@ -253,7 +253,10 @@ export function splitQualifiedIdentifier(
 	return null;
 }
 
-/** The name as PostgreSQL reads it: quotes that change nothing are dropped. */
+/**
+ * The name without quotes that change nothing. Alone, the quoted name of a
+ * built-in type keeps them, since `"char"` is not `char`.
+ */
 function canonicalTypeName(typeName: string): string {
 	const base = normalizeBase(typeName);
 	if (!base.includes('"'))
@@ -265,7 +268,6 @@ function canonicalTypeName(typeName: string): string {
 	const qualified = splitQualifiedIdentifier(base);
 	if (qualified !== null)
 		return `${withoutQuotes(qualified.schema)}.${withoutQuotes(qualified.name)}`;
-	// Alone, a quoted name can differ from the keyword: "char" is not char.
 	const name = withoutQuotes(base);
 	return isPgBuiltInTypeName(name) ||
 		isPgKeywordType(name) ||

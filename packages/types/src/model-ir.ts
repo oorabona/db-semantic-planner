@@ -331,7 +331,7 @@ export interface SequenceIR {
 	readonly schema?: string;
 }
 
-/** A database extension and the schema that holds its objects, both as written in the database. */
+/** A database extension and the schema it is installed in, both as written in the database. */
 export interface ExtensionIR {
 	readonly name: string;
 	readonly schema: string;

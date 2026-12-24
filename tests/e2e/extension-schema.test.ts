@@ -213,14 +213,14 @@ describe('installation schema of an extension (#1681)', () => {
 		expect(
 			(
 				await pool.query(
-					`SELECT n.nspname AS schema, t.typname AS type
+					`SELECT n.nspname AS schema, format_type(a.atttypid, a.atttypmod) AS type
 					 FROM pg_attribute a
 					 JOIN pg_type t ON t.oid = a.atttypid
 					 JOIN pg_namespace n ON n.oid = t.typnamespace
 					 WHERE a.attrelid = 'app.documents'::regclass AND a.attname = 'embedding'`,
 				)
 			).rows,
-		).toEqual([{ schema: 'public', type: 'vector' }]);
+		).toEqual([{ schema: 'public', type: 'vector(3)' }]);
 	});
 
 	it('reports an extension installed elsewhere, and its repair converges', async () => {
@@ -312,6 +312,64 @@ describe('installation schema of an extension (#1681)', () => {
 		},
 	);
 
+	it.each([
+		[
+			'index predicate',
+			"managed.digest(note, 'sha256') IS NOT NULL",
+			undefined,
+		],
+		[
+			'column default',
+			undefined,
+			"encode(managed.digest('x', 'sha256'), 'hex')",
+		],
+	])(
+		'names the installed schema when it makes a %s fail',
+		async (_, where, sql) => {
+			const { pool } = await ownDatabase(
+				'CREATE SCHEMA app; CREATE SCHEMA managed; CREATE SCHEMA tenant; CREATE EXTENSION pgcrypto WITH SCHEMA tenant; CREATE TABLE app.notes (id integer PRIMARY KEY, note text NOT NULL)',
+			);
+			const desired = createPgPhysicalModel({
+				mode: 'logical',
+				schema: 'app',
+				model: schema(
+					{
+						notes: {
+							id: { type: 'integer', primaryKey: true },
+							note: {
+								type: 'text',
+								dbType: 'text',
+								...(sql === undefined ? {} : { default: { sql } }),
+							},
+						},
+					},
+					where === undefined
+						? undefined
+						: {
+								notes: {
+									indexes: [{ name: 'notes_hashed', columns: ['id'], where }],
+								},
+							},
+					undefined,
+					{ extensions: [{ name: 'pgcrypto', schema: 'managed' }] },
+				).model,
+			});
+			await expect(
+				comparePgDatabaseSchema(createPgAdapter(pool), desired),
+			).rejects.toThrow(
+				'\nextension "pgcrypto": it is installed in schema "tenant", not "managed"; move it with ALTER EXTENSION "pgcrypto" SET SCHEMA "managed", or declare it in schema "tenant" (some extensions cannot be moved)',
+			);
+			await pool.query('ALTER EXTENSION pgcrypto SET SCHEMA managed');
+			expect(
+				(
+					await comparePgDatabaseSchema(createPgAdapter(pool), desired)
+				).changes.map(({ kind }) => kind),
+			).toEqual([
+				where === undefined ? 'alter_column_default' : 'create_index',
+			]);
+		},
+	);
+
 	it('leaves a hostile schema name inside its identifier', async () => {
 		const { pool } = await ownDatabase('CREATE SCHEMA app; CREATE SCHEMA x');
 		const hostile = 'bad"; DROP SCHEMA x';
@@ -387,7 +445,15 @@ export default schema(${tables}, undefined, undefined, { extensions: ${extension
 		const declared = "[{ name: 'hstore', schema: 'Shared-Ext' }]";
 		const withTable = await write('dbsp.schema.ts', declared, USERS);
 		const alone = await write('alone.ts', declared);
+		const oid = async () =>
+			(
+				await pool.query(
+					`SELECT oid FROM pg_extension WHERE extname = 'hstore'`,
+				)
+			).rows;
+		const before = await oid();
 		const unchanged = async () => {
+			expect(await oid()).toEqual(before);
 			expect(
 				(await pool.query(`SELECT to_regclass('app.users') AS users`)).rows,
 			).toEqual([{ users: null }]);
@@ -489,6 +555,7 @@ export default schema(${tables}, undefined, undefined, { extensions: ${extension
 		expect(terminal.output).toContain(
 			'it is installed in schema "ten\\nant", not "Shared-Ext"',
 		);
+		expect(terminal.output).not.toContain('"ten\nant"');
 	});
 
 	it('saves plans that name their own schema, and the next comparison reports the loser', async () => {

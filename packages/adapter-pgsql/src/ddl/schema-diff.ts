@@ -2606,6 +2606,18 @@ function compareEnums(
 // Extension Diff
 // ============================================================================
 
+/** One detail per declared extension that is installed in another schema. */
+export function misplacedExtensionDetails(
+	schema: ModelIR,
+	db: ModelIR,
+): readonly string[] {
+	const changes: SchemaChange[] = [];
+	compareExtensions(schema, db, changes, { ignoreUnmanaged: true });
+	return changes
+		.filter(({ kind }) => kind === 'extension_schema_mismatch')
+		.map(({ details }) => details);
+}
+
 function compareExtensions(
 	schema: ModelIR,
 	db: ModelIR,

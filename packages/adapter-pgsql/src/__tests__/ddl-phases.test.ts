@@ -126,6 +126,11 @@ describe('generateExtensionsPhase', () => {
 			expect(() => generateDDL(ctx.schema, { schemaName: 'app' })).toThrow(
 				/^Extension "hstore" (needs a schema: |has a schema name longer than 63 bytes)/,
 			);
+			expect(() =>
+				generateDDL(ctx.schema, { schemaName: 'app', fkAutoIndex: false }),
+			).toThrow(
+				/^Cannot write CREATE EXTENSION "hstore": .*compare the database again$/,
+			);
 		},
 	);
 

@@ -4767,8 +4767,13 @@ describe('Extension schema — migration SQL', () => {
 		expect(
 			generatePhysicalDownSQL(drop, { includeDestructive: false }),
 		).toEqual([]);
-		expect(generatePhysicalMigrationSQL(create, off)).toEqual([]);
-		expect(generatePhysicalDownSQL(drop, off)).toEqual([]);
+		expect(
+			generatePhysicalMigrationSQL(drop, { includeDestructive: false }),
+		).toEqual([]);
+		for (const change of [create, drop]) {
+			expect(generatePhysicalMigrationSQL(change, off)).toEqual([]);
+			expect(generatePhysicalDownSQL(change, off)).toEqual([]);
+		}
 	});
 });
 

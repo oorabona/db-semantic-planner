@@ -4812,6 +4812,10 @@ describe('Extensions', () => {
 		['public.status', '"Status"', ['alter_column_type']],
 		['public.vector(3)', 'vector(4)', ['alter_column_type']],
 		['public.amount( 3 , 2 )', 'amount(3,2)', []],
+		['public.status', 'status[]', ['alter_column_type']],
+		['text', 'text', ['alter_column_type']],
+		['public."char"', '"char"', []],
+		['char', '"char"', ['alter_column_type']],
 	] as const)(
 		'compares %s with the type %s of public by its name',
 		(declared, live, kinds) => {

@@ -11,7 +11,8 @@ when it appears in a schema's extension list.
 
 ## Declaring an extension
 
-An extension is declared with the schema that holds its types, functions and operators:
+An extension is declared with the schema it is installed in, the one `CREATE EXTENSION ... WITH SCHEMA` names. Most
+extensions put their types, functions and operators there; some also use schemas of their own:
 
 ```typescript
 // doctest: typecheck
@@ -77,7 +78,7 @@ schema of the extension:
 | `kind` | `meta` | SQL |
 |--------|--------|-----|
 | `create_extension` | `{ extension: 'hstore', schema: 'managed' }`: the declared schema | `CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "managed";` |
-| `drop_extension` (only with `ignoreUnmanagedExtensions: false`) | `{ extension: 'hstore', schema: 'managed' }`: the schema read before the removal | `DROP EXTENSION IF EXISTS "hstore" CASCADE;`, and the `CREATE EXTENSION` above to undo it |
+| `drop_extension` (only with `ignoreUnmanagedExtensions: false`) | `{ extension: 'hstore', schema: 'managed' }`: the schema read before the removal | `DROP EXTENSION IF EXISTS "hstore" CASCADE;`. `generateDownSQL` gives the `CREATE EXTENSION` above: it installs the extension again, not the columns and other objects that `CASCADE` removed |
 | `extension_schema_mismatch` | `{ extension: 'hstore', schema: 'managed', installedSchema: 'tenant' }` | none |
 
 Writing the `CREATE EXTENSION` of a change that carries no schema is refused: compare the database again.
