@@ -729,7 +729,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			if (!selfRef) {
 				throw new InvalidOperationError(
 					'listAncestors',
-					'Table has no self-referential belongsTo/hasOne relation for ancestor traversal',
+					'Table has no single-column self-referential belongsTo/hasOne relation for ancestor traversal',
 				);
 			}
 			if ('refusal' in selfRef)
@@ -812,7 +812,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			if (!selfRef) {
 				throw new InvalidOperationError(
 					'listDescendants',
-					'Table has no self-referential hasMany relation for descendant traversal',
+					'Table has no single-column self-referential hasMany relation for descendant traversal',
 				);
 			}
 			if ('refusal' in selfRef)

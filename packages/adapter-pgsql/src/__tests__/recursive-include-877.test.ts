@@ -931,8 +931,11 @@ describe('#877 hierarchy shortcut execution', () => {
 			Object.defineProperty(fake, 'execute', { value: execute });
 			const orm = createOrm({ schema: composite, adapter: fake });
 			// Only that the call is refused with a message: which layer refuses a
-			// composite key is not part of the contract.
-			await expect(orm[method]('nodes', 1, { parentId })).rejects.toThrow(/\S/);
+			// composite key is not part of the contract. nodeId names a column of
+			// the fixture, so the refusal is not about a missing one.
+			await expect(
+				orm[method]('nodes', 1, { parentId, nodeId: 'tenant_id' }),
+			).rejects.toThrow(/\S/);
 			expect(execute).not.toHaveBeenCalled();
 		},
 	);
