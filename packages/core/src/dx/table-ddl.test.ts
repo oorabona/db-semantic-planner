@@ -78,6 +78,7 @@ function makeDDLAdapter() {
 	const dropIndex = vi.fn().mockResolvedValue(undefined);
 	const fakeIndexRows = [
 		{
+			id: '1',
 			name: 'idx_a',
 			definition: 'CREATE INDEX ...',
 			unique: false,
@@ -558,6 +559,7 @@ describe('orm.tables.X.indexes.drop()', () => {
 	it('hands an entry of list() to the adapter unchanged', async () => {
 		const { adapter, dropIndex } = makeDDLAdapter();
 		const entry = {
+			id: '1',
 			name: 'idx_a',
 			definition: 'CREATE INDEX ...',
 			unique: false,
@@ -601,6 +603,13 @@ describe('orm.tables.X.indexes.drop()', () => {
 			'indexes.drop() requires an adapter that implements dropIndex()',
 		);
 		expect(executeDDL).not.toHaveBeenCalled();
+	});
+
+	it('needs dropIndex() only', async () => {
+		const { adapter, dropIndex } = makeDDLAdapter();
+		Reflect.deleteProperty(adapter, 'executeDDL');
+		await getIndexes(adapter).drop('idx_users_email');
+		expect(dropIndex).toHaveBeenCalledOnce();
 	});
 
 	it('throws when CONCURRENTLY inside transaction', async () => {
@@ -652,6 +661,7 @@ describe('orm.tables.X.indexes.list()', () => {
 		expect(listIndexes).toHaveBeenCalledWith('users', 'public', undefined);
 		expect(result).toEqual([
 			{
+				id: '1',
 				name: 'idx_a',
 				definition: 'CREATE INDEX ...',
 				unique: false,
@@ -770,10 +780,29 @@ describe('orm.ddl.dropIndex()', () => {
 			adapter,
 			undefined,
 		);
+		Reflect.deleteProperty(adapter, 'inTransaction');
+		await expect(
+			orm.ddl.dropIndex('idx_foo', { concurrently: true }),
+		).rejects.toThrow('that implements dropIndex()');
+		Reflect.deleteProperty(adapter, 'executeDDL');
 		await expect(orm.ddl.dropIndex('idx_foo')).rejects.toThrow(
 			'ddl.dropIndex() requires an adapter that implements dropIndex()',
 		);
 		expect(executeDDL).not.toHaveBeenCalled();
+	});
+
+	it('needs dropIndex() only', async () => {
+		const { adapter, dropIndex } = makeDDLAdapter();
+		Reflect.deleteProperty(adapter, 'executeDDL');
+		const orm = createOrmInstance(
+			{ tables: {} } as never,
+			false,
+			{},
+			adapter,
+			undefined,
+		);
+		await orm.ddl.dropIndex('idx_foo');
+		expect(dropIndex).toHaveBeenCalledOnce();
 	});
 
 	it('names dropIndex() when there is no adapter', async () => {

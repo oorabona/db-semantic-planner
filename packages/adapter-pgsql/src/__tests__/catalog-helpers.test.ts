@@ -52,7 +52,7 @@ describe('#762 physical names through public ORM helpers', () => {
 			query: vi.fn(async (sql: string) => ({
 				rows: sql.includes('SELECT EXISTS')
 					? [{ exists: true }]
-					: sql.includes('SELECT indexname, tablename')
+					: sql.includes('AS tablename')
 						? [
 								{
 									indexname: 'user_profiles_display_name_idx',

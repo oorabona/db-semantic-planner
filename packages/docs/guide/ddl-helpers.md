@@ -27,8 +27,8 @@ that exact name, or the index that your schema declares under it:
 - when only one of the two exists, `drop()` removes it;
 - when both exist and differ, `drop()` refuses, names both and removes nothing.
   Pass the entry that `indexes.list()` returns: it designates that exact index.
-  An entry of another table or schema is refused, and so is the entry of an index
-  replaced since by one with another definition;
+  An entry of another table or schema is refused. When the listed index is gone,
+  even if a new one has its name, the entry designates nothing;
 - when neither exists, `drop()` throws, or does nothing with `ifExists: true`.
   `indexes.drop()` never picks an index of another table: the error names the
   table that holds it.
@@ -84,7 +84,7 @@ orm.tables.users.indexes.drop(index, options)  // index: string | IndexInfo, opt
 // List indexes on the table
 orm.tables.users.indexes.list(options)
 // options?: { namePattern?: string } → Promise<IndexInfo[]>
-// IndexInfo: { name: string; definition: string; unique: boolean; method: string }
+// IndexInfo: { id: string; name: string; definition: string; unique: boolean; method: string }
 // namePattern supports SQL LIKE wildcards: % and _
 
 // Check if an index exists

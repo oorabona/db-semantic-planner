@@ -10234,7 +10234,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			this.explicitSchema(schema) ?? null,
 		];
 		let sql =
-			'SELECT indexname, indexdef FROM pg_catalog.pg_indexes ' +
+			'SELECT indexname, indexdef, (SELECT i.oid::pg_catalog.text FROM pg_catalog.pg_class i ' +
+			'JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace ' +
+			'WHERE i.relname = indexname AND n.nspname = schemaname) AS id FROM pg_catalog.pg_indexes ' +
 			`WHERE tablename = $1 AND schemaname = COALESCE($2, ${RESOLVE_TABLE_SCHEMA_SQL('$1')})`;
 		if (options?.namePattern) {
 			sql += ' AND indexname LIKE $3';
@@ -10242,6 +10244,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 		sql += ' ORDER BY indexname';
 		const result = await this.executeQueryProtectingOpenTransaction<{
+			id: string;
 			indexname: string;
 			indexdef: string;
 		}>(sql, params);
@@ -10250,7 +10253,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const unique = /\bCREATE UNIQUE INDEX\b/i.test(def);
 			const methodMatch = /\bUSING\s+(\w+)/i.exec(def);
 			const method = methodMatch?.[1] ?? 'btree';
-			return { name: row.indexname, definition: def, unique, method };
+			return {
+				id: row.id,
+				name: row.indexname,
+				definition: def,
+				unique,
+				method,
+			};
 		});
 	}
 
@@ -10303,7 +10312,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const result = await this.executeQueryProtectingOpenTransaction<{
 			exists: boolean;
 		}>(
-			'SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_indexes WHERE indexname = ANY ($1::text[]) AND tablename = $2 ' +
+			'SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_indexes WHERE indexname = ANY ($1::pg_catalog.text[]) AND tablename = $2 ' +
 				`AND schemaname = COALESCE($3, ${RESOLVE_TABLE_SCHEMA_SQL('$2')})) AS exists`,
 			[
 				[...new Set([exact, declared?.name ?? exact])],
@@ -10325,22 +10334,58 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		table?: string,
 	): Promise<void> {
 		this.requireConnection('dropIndex');
-		const { exact, declared } =
-			typeof target === 'string'
-				? this.indexNameCandidates(target, schemaName, table)
-				: { exact: target.name, declared: undefined };
 		const physicalTable =
 			table === undefined ? undefined : this.helperTableName(table, schemaName);
-		const { rows } = await this.executeQueryProtectingOpenTransaction<{
-			indexname: string;
-			tablename: string;
-			indexdef: string;
-		}>(
-			'SELECT indexname, tablename, indexdef FROM pg_catalog.pg_indexes ' +
-				// pg_temp is the session's alias of a schema with another name.
-				"WHERE schemaname = CASE WHEN $1 = 'pg_temp' THEN (SELECT nspname FROM pg_catalog.pg_namespace WHERE oid = pg_catalog.pg_my_temp_schema()) ELSE $1 END " +
-				'AND indexname = ANY ($2::text[]) ORDER BY indexname',
-			[schemaName, [...new Set([exact, declared?.name ?? exact])]],
+		// pg_temp is the session's alias of a schema with another name.
+		const inSchema =
+			"CASE WHEN $1::pg_catalog.text = 'pg_temp' THEN n.oid = pg_catalog.pg_my_temp_schema() ELSE n.nspname = $1::pg_catalog.text END";
+		const readIndexes = (condition: string, designated: unknown) =>
+			this.executeQueryProtectingOpenTransaction<{
+				indexname: string;
+				tablename: string;
+				schemaname: string;
+				inschema: boolean;
+			}>(
+				`SELECT i.relname AS indexname, t.relname AS tablename, n.nspname AS schemaname, ${inSchema} AS inschema ` +
+					'FROM pg_catalog.pg_index x ' +
+					'JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid ' +
+					'JOIN pg_catalog.pg_class t ON t.oid = x.indrelid ' +
+					'JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace ' +
+					`WHERE ${condition} ORDER BY i.relname`,
+				[schemaName, designated],
+			);
+		if (typeof target !== 'string') {
+			const {
+				rows: [listed],
+			} = await readIndexes('i.oid = $2::pg_catalog.oid', target.id);
+			if (listed === undefined) {
+				if (options?.ifExists) return;
+				throw new InvalidOperationError(
+					'dropIndex',
+					`the listed index "${target.name}" no longer exists. Nothing was removed.`,
+				);
+			}
+			if (
+				!listed.inschema ||
+				(physicalTable !== undefined && listed.tablename !== physicalTable)
+			)
+				throw new InvalidOperationError(
+					'dropIndex',
+					`the listed index "${listed.indexname}" belongs to table "${listed.schemaname}"."${listed.tablename}", not to ${physicalTable === undefined ? `schema "${schemaName}"` : `table "${schemaName}"."${physicalTable}"`}. Nothing was removed.`,
+				);
+			await this.executeDDL(
+				generateDropIndexSQL(listed.indexname, schemaName, options),
+			);
+			return;
+		}
+		const { exact, declared } = this.indexNameCandidates(
+			target,
+			schemaName,
+			table,
+		);
+		const { rows } = await readIndexes(
+			`${inSchema} AND i.relname = ANY ($2::pg_catalog.text[])`,
+			[...new Set([exact, declared?.name ?? exact])],
 		);
 		const matches = rows.filter((row) =>
 			physicalTable === undefined
@@ -10372,13 +10417,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				`"${exact}" designates two indexes of schema "${schemaName}": ${on(exact)}, which has that exact name, and ${on(declared?.name)}, which the schema declares under it. Nothing was removed. Pass the entry that indexes.list() returns to indexes.drop().`,
 			);
 		}
-		// The definition names the table and its schema, so an entry of another
-		// scope, or of an index replaced since, does not designate this one.
-		if (typeof target !== 'string' && target.definition !== match.indexdef)
-			throw new InvalidOperationError(
-				'dropIndex',
-				`the index "${exact}" of table "${schemaName}"."${match.tablename}" is not the listed one: it is ${match.indexdef}, and the entry is ${target.definition}. Nothing was removed. List the indexes of this table again.`,
-			);
 		await this.executeDDL(
 			generateDropIndexSQL(match.indexname, schemaName, options),
 		);
