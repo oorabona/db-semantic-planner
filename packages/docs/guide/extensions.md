@@ -78,7 +78,7 @@ schema of the extension:
 | `kind` | `meta` | SQL |
 |--------|--------|-----|
 | `create_extension` | `{ extension: 'hstore', schema: 'managed' }`: the declared schema | `CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "managed";` |
-| `drop_extension` (only with `ignoreUnmanagedExtensions: false`) | `{ extension: 'hstore', schema: 'managed' }`: the schema read before the removal | `DROP EXTENSION IF EXISTS "hstore" CASCADE;`. `generateDownSQL` gives the `CREATE EXTENSION` above: it installs the extension again, not the columns and other objects that `CASCADE` removed |
+| `drop_extension` (only with `ignoreUnmanagedExtensions: false`) | `{ extension: 'hstore', schema: 'managed' }`: the schema read before the removal | `DROP EXTENSION "hstore";`. PostgreSQL refuses it while something that the plan does not remove uses the extension. `generateDownSQL` gives the `CREATE EXTENSION` above |
 | `extension_schema_mismatch` | `{ extension: 'hstore', schema: 'managed', installedSchema: 'tenant' }` | none |
 
 Writing the `CREATE EXTENSION` of a change that carries no schema is refused: compare the database again.

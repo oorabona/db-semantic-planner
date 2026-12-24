@@ -214,11 +214,16 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 		const diff = compareSchemata(withoutEnum, tenantModel, {
 			ignoreUnmanagedExtensions: true,
 		});
+		// Both columns still declare the enum: they are not converted, and
+		// PostgreSQL refuses the removal.
+		const dropEnum = `DROP TYPE "${TENANT_SCHEMA}"."status";`;
 		expect(generateMigrationSQL(diff, { schemaName: TENANT_SCHEMA })).toEqual([
-			`ALTER TABLE "${TENANT_SCHEMA}"."enum_identity" ALTER COLUMN "state" TYPE text;
-ALTER TABLE "${TENANT_SCHEMA}"."enum_identity" ALTER COLUMN "history" TYPE text[] USING "history"::text[];
-DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
+			dropEnum,
 		]);
+		await expect((await getTestPool()).query(dropEnum)).rejects.toMatchObject({
+			code: '2BP01',
+			detail: expect.stringContaining('column history of table'),
+		});
 	});
 
 	it('retargets target-scoped custom types while preserving absolute public references', async () => {

@@ -288,7 +288,7 @@ describe.each(['off', 'on'])('standard_conforming_strings = %s', (setting) => {
 			`COMMENT ON TABLE "${SCHEMA}"."${books}" IS E'E:\\\\Ada''s';`,
 			`COMMENT ON TABLE "${SCHEMA}"."${notes}" IS NULL;`,
 			`CREATE TYPE "${SCHEMA}"."${added}" AS ENUM (E'n\\\\t''b', 'it''s');`,
-			`DROP TYPE "${SCHEMA}"."${removed}" CASCADE;`,
+			`DROP TYPE "${SCHEMA}"."${removed}";`,
 		]);
 
 		const down = generateDownSQL(diff);
@@ -316,7 +316,7 @@ describe.each(['off', 'on'])('standard_conforming_strings = %s', (setting) => {
 			`COMMENT ON TABLE "${SCHEMA}"."${books}" IS E'C:\\\\Ada''s';`,
 			`COMMENT ON TABLE "${SCHEMA}"."${notes}" IS E'C:\\\\bin''s';`,
 			`CREATE TYPE "${SCHEMA}"."${removed}" AS ENUM (E'r\\\\t''b', 'it''s');`,
-			`DROP TYPE IF EXISTS "${SCHEMA}"."${added}" CASCADE;`,
+			`DROP TYPE IF EXISTS "${SCHEMA}"."${added}";`,
 		]);
 	});
 });

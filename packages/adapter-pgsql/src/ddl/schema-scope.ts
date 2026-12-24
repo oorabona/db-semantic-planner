@@ -25,7 +25,7 @@
  *   hazard as UP.
  * - Type/enum-only changes (`create_enum`, `alter_enum_add_value`, and
  *   `drop_enum` without dependent-column casts) do not require `schemaName`.
- *   `drop_enum` can emit ALTER TABLE casts when `referencingColumns` is present;
+ *   `drop_enum` can emit ALTER TABLE conversions when `columnTransitions` is present;
  *   that is table SQL and remains guarded.
  * - Legacy qualified `originalDbType` strings, such as `'"tenant_1".status'`,
  *   deliberately do not trigger this guard. The structural schema fields have
@@ -227,12 +227,12 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
 }
 
 function changeEmitsTableSql(change: SchemaChange): boolean {
-	return change.table !== '' || hasReferencingColumns(change.meta);
+	return change.table !== '' || hasColumnTransitions(change.meta);
 }
 
-function hasReferencingColumns(meta: unknown): boolean {
+function hasColumnTransitions(meta: unknown): boolean {
 	if (!isRecord(meta)) return false;
 
-	const refs = meta.referencingColumns;
-	return Array.isArray(refs) && refs.length > 0;
+	const transitions = meta.columnTransitions;
+	return Array.isArray(transitions) && transitions.length > 0;
 }
