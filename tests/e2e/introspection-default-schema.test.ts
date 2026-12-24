@@ -25,6 +25,10 @@ const SCHEMA = 'default_schema_test';
 // current_schema() resolution would miss it; search_path-aware resolution (via
 // to_regclass / ::regclass) finds it. This is the multi-entry-search_path edge.
 const EMPTY_FIRST = 'default_schema_test_empty';
+// A discarded connection is still visible until PostgreSQL has processed its
+// termination. Stay below the pool's 10 s idle timeout, which would close a
+// connection wrongly returned with its transaction open and hide the leak.
+const BACKEND_EXIT = { timeout: 5_000 };
 
 // A dedicated pool whose connections start with search_path = EMPTY_FIRST, SCHEMA.
 let scopedPool: Pool;
@@ -532,11 +536,15 @@ describe('#289 PostgreSQL introspection schema selection', () => {
 				() => createPgAdapter(pool).introspect(),
 			]) {
 				await expect(read()).rejects.toThrow(/current schema.*schema option/i);
-				const result = await observer.query(
-					'SELECT xact_start IS NOT NULL AS open FROM pg_catalog.pg_stat_activity WHERE pid = $1',
-					[backend],
-				);
-				expect(result.rows.some(({ open }) => open)).toBe(false);
+				await expect
+					.poll(async () => {
+						const result = await observer.query(
+							'SELECT xact_start IS NOT NULL AS open FROM pg_catalog.pg_stat_activity WHERE pid = $1',
+							[backend],
+						);
+						return result.rows.some(({ open }) => open);
+					}, BACKEND_EXIT)
+					.toBe(false);
 				expect(
 					(await introspect(pool, { ...options, schema: 'public' })).getTable(
 						table,
@@ -576,11 +584,15 @@ describe('#289 PostgreSQL introspection schema selection', () => {
 				() => createPgAdapter(restricted).introspect(),
 			]) {
 				await expect(read()).rejects.toMatchObject({ code: '42501' });
-				const leaked = await fixture.query(
-					'SELECT state FROM pg_catalog.pg_stat_activity WHERE datname = $1 AND state LIKE $2',
-					[database, 'idle in transaction%'],
-				);
-				expect(leaked.rows).toEqual([]);
+				await expect
+					.poll(async () => {
+						const leaked = await fixture.query(
+							'SELECT state FROM pg_catalog.pg_stat_activity WHERE datname = $1 AND state LIKE $2',
+							[database, 'idle in transaction%'],
+						);
+						return leaked.rows;
+					}, BACKEND_EXIT)
+					.toEqual([]);
 				await fixture.query(`GRANT USAGE ON SCHEMA dbsp_meta TO "${role}"`);
 				try {
 					expect(
