@@ -861,6 +861,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		scores: { id, score: 'integer' },
 		userNodes: {
 			id,
+			nodeRank: 'integer',
 			parentId: ref('userNodes', {
 				nullable: true,
 				roles: { parent: 'parent', children: 'children' },
@@ -1005,6 +1006,23 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 			[[6], [5]],
 		],
 		[
+			'a relation whose target has a column that the batch root of its name lacks (#1577)',
+			() =>
+				snake(tables)
+					.from(
+						batchValues(
+							[[6], [5]],
+							['id', 'parentId'],
+							['integer', 'integer'],
+							{ alias: 'userNodes' },
+						),
+					)
+					.join('parent' as never)
+					.columns([exprRef('parent.nodeRank').as('rank')] as never),
+			'SELECT parent.node_rank AS rank FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS "parentId") AS "userNodes" JOIN user_nodes AS parent ON "userNodes"."parentId" = parent.id',
+			[[6], [5]],
+		],
+		[
 			'a json_agg include of a CTE (#1576)',
 			() => topics('json_agg'),
 			`${topicsSql}SELECT articles.*, COALESCE((SELECT json_agg(jsonb_build_object('topicId', __t__."topicId", 'articleId', __t__."articleId") ORDER BY __t__."topicId" ASC NULLS LAST) FROM "articleTopics" AS __t__ WHERE __t__."articleId" = articles.id), '[]'::json) AS topics_json FROM articles`,
@@ -1020,6 +1038,54 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		const result = build().dump();
 		expect(result.sql).toBe(sql);
 		expect(result.params).toEqual(params);
+	});
+
+	it('reads a batch root, not the CTE of its name', () => {
+		const orm = snake(tables);
+		const read = (query: () => { dump(): unknown }) =>
+			orm
+				.withCte('walk')
+				.fromUnnest(
+					{ id: [1], scoreValue: [5] },
+					{ id: 'int4', scoreValue: 'int4' },
+				)
+				.query(query() as never)
+				.dump();
+		const root = () => orm.from(batchOf('walk'));
+		const from = batchSql('$3', '$4', 'walk');
+		for (const [query, sql] of [
+			[
+				() =>
+					root()
+						.columns([exprRef('walk.camelValue').as('v')] as never)
+						.orderBy('camelValue' as never),
+				`SELECT walk."camelValue" AS v FROM ${from} ORDER BY walk."camelValue" ASC`,
+			],
+			[
+				() =>
+					root()
+						.columns(['id'] as never)
+						.where(
+							rawExists(
+								subquery('walk').where(
+									eq('scoreValue', outerRef('walk.camelValue')),
+								),
+							),
+						),
+				`SELECT walk.id FROM ${from} WHERE EXISTS (SELECT 1 FROM walk AS walk_sq WHERE walk_sq."scoreValue" = walk."camelValue")`,
+			],
+		] as const)
+			expect(read(query)).toMatchObject({
+				sql: `${namedSql('walk')}${sql}`,
+				params: [[1], [5], [1], [20]],
+			});
+		expect(() =>
+			read(() => root().columns([exprRef('walk.scoreValue').as('v')] as never)),
+		).toThrow(
+			new Error(
+				"Local relation 'walk' does not project expression column 'scoreValue'.",
+			),
+		);
 	});
 
 	const batchBody = () =>
@@ -1844,6 +1910,26 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			});
 		},
 	);
+
+	it('reads in the first ON of a CTE joined twice the range it joins', () => {
+		const twice = (second: string) =>
+			users()
+				.columns(['id'])
+				.join('walk', { as: 'w', on: eq('users.id', exprRef('walk.id')) })
+				.join('walk', { as: 'v', on: eq('users.id', exprRef(second)) });
+		const sql = (build: (q: Users) => Users) =>
+			ranges
+				.withCte('walk')
+				.fromUnnest({ id: [1] }, { id: 'int4' })
+				.query(() => build(users()))
+				.dump().sql;
+		expect(sql(() => twice('v.id') as unknown as Users)).toBe(
+			'WITH walk AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.id FROM users JOIN walk AS w ON users.id = w.id JOIN walk AS v ON users.id = v.id',
+		);
+		expect(() => sql(() => twice('walk.id') as unknown as Users)).toThrow(
+			"'walk' is ambiguous between 'v', 'w'",
+		);
+	});
 
 	it('does not propose in an ON a range that a later join adds', () => {
 		const missing =

@@ -207,22 +207,20 @@ export function rangeBinding(
 		: { ...source, qualifier, kind: 'join-alias', reads: table };
 }
 
-/** The range of a root written without an alias; a batch is its own range. */
+/** The range of a root table or CTE written without an alias. */
 export function rootBinding(
 	table: string,
 	scope: QueryScope | undefined,
 	emittedName: () => SqlIdentifier,
 ): RelationBinding {
-	const source = sourceBindingFor(scope, queryLocal(table));
-	if (source !== undefined) return source;
-	const batch = rangeFor(scope, table);
-	return batch?.kind === 'batch-values'
-		? batch
-		: relationBinding({
-				qualifier: emittedName(),
-				kind: 'declared-table',
-				logicalTable: table,
-			});
+	return (
+		sourceBindingFor(scope, queryLocal(table)) ??
+		relationBinding({
+			qualifier: emittedName(),
+			kind: 'declared-table',
+			logicalTable: table,
+		})
+	);
 }
 
 /**

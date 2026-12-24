@@ -778,6 +778,8 @@ export class PlanCompiler {
 	private currentRootTable = '';
 	/** The emitted alias of the root range when it differs from its table (a nested body). */
 	private currentRootAlias: string | undefined;
+	/** The root is a batch of values: a range of this statement, not a table. */
+	private currentRootIsBatch = false;
 	/** Pending JOINs registered by filter/include strategies (flushed in compileSelect) */
 	private pendingJoins: Array<{
 		type: 'JOIN' | 'LEFT JOIN';
@@ -914,6 +916,7 @@ export class PlanCompiler {
 		if (table.length === 0) return undefined;
 		if (this.currentRootAlias !== undefined)
 			return rangeBinding(queryLocal(this.currentRootAlias), table, parent);
+		if (this.currentRootIsBatch) return rangeFor(parent, table);
 		return rootBinding(table, parent, () => this.rootTableIdentifier(table));
 	}
 
@@ -1146,6 +1149,7 @@ export class PlanCompiler {
 		};
 		this.currentRootTable = plan.rootTable;
 		this.currentRootAlias = plan.rootAlias;
+		this.currentRootIsBatch = plan.batchValuesFromNode !== undefined;
 		this.pendingJoins = [];
 		this.rawJoins = [];
 		this.keylessJoinProjections.clear();
