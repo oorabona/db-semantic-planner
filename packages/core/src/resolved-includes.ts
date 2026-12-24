@@ -525,7 +525,7 @@ export function resolveReportIncludes(
 			const as = names.length === 1 ? names[0] : `[${names.join(', ')}]`;
 			const call = `join('${escapeDiagnosticText(direct.join('.'))}', { ${type === 'left' ? "type: 'left', " : ''}as: ${as} })`;
 			throw new Error(
-				`join('${relationPath}'): '${refused}' is a recursive role, and a join reads one level.${hasDirect ? ` To join that level, write ${call}.` : ''} To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.`,
+				`join('${relationPath}'): '${refused}' is a recursive role, and a join reads one level.${hasDirect ? ` To join that level, write ${call} and name the columns of the joined rows by alias.` : ''} To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.`,
 			);
 		}
 		const resolved = resolveDeclaredRelationPath(model, intent.from, segments);

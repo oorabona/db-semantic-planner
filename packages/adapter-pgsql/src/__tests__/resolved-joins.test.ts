@@ -695,7 +695,7 @@ describe('#982: multi-hop relation joins', () => {
 		});
 		const employees = () => o.select('employees').columns(['id']);
 		const refusal = (path: string, role: string, call: string) =>
-			`join('${path}'): '${role}' is a recursive role, and a join reads one level. To join that level, write ${call}. To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.`;
+			`join('${path}'): '${role}' is a recursive role, and a join reads one level. To join that level, write ${call} and name the columns of the joined rows by alias. To read the hierarchy, use orm.recursive(), or include() where the query accepts a recursive include.`;
 		const down = refusal(
 			'allReports',
 			'allReports',
@@ -721,6 +721,18 @@ describe('#982: multi-hop relation joins', () => {
 					'head.allReports',
 					'allReports',
 					"join('head.reports', { as: ['head', 'head_allReports'] })",
+				),
+			],
+			[
+				'a hop in the middle of a left path, with one alias',
+				() =>
+					o
+						.select('departments')
+						.join('head.allReports.manager', { type: 'left', as: 'd' }),
+				refusal(
+					'head.allReports.manager',
+					'allReports',
+					"join('head.reports.manager', { type: 'left', as: ['head', 'head_allReports', 'd'] })",
 				),
 			],
 			[
@@ -798,6 +810,18 @@ describe('#982: multi-hop relation joins', () => {
 						})
 						.where(eq('allReports.id', 3)),
 					'SELECT employees.id FROM employees JOIN employees AS "allReports" ON employees.id = "allReports".manager_id JOIN employees AS "allReports_chain" ON "allReports".manager_id = "allReports_chain".id WHERE "allReports".id = $1',
+				],
+				[
+					o
+						.select('departments')
+						.join('head.reports.manager', {
+							type: 'left',
+							as: ['head', 'head_allReports', 'd'],
+						})
+						.columns([relationColumn('head_allReports', 'id', 'report')])
+						.where(eq('d.id', 3))
+						.orderBy('head_allReports.id'),
+					'SELECT "head_allReports".id AS report FROM departments LEFT JOIN employees AS head ON departments.head_id = head.id LEFT JOIN employees AS "head_allReports" ON head.id = "head_allReports".manager_id LEFT JOIN employees AS d ON "head_allReports".manager_id = d.id WHERE d.id = $1 ORDER BY "head_allReports".id ASC',
 				],
 			] as const;
 			for (const [query, sql] of cases) {
