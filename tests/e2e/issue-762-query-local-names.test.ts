@@ -9,6 +9,7 @@ import {
 	batchValues,
 	createOrm,
 	eq,
+	InvalidOperationError,
 	isInsertIntent,
 	plan,
 	schema,
@@ -227,12 +228,502 @@ describe('Issue #762 — query-local names', () => {
 		expect(await orm.select('camelWidgets').all()).toEqual([]);
 	});
 
+	describe('the index that a removal addresses (#1704)', () => {
+		const INDEX_SCHEMA = 'issue_1704_index_removal';
+		const indexSchema = schema(
+			{
+				widget: { id: 'integer', title: 'string' },
+				neighbor: { id: 'integer', title: 'string' },
+			},
+			{
+				widget: { indexes: [{ name: 'WidgetTitleIdx', columns: ['title'] }] },
+				neighbor: {
+					indexes: [{ name: 'NeighborTitleIdx', columns: ['title'] }],
+				},
+			},
+		);
+
+		async function indexFixture(
+			dbCasing: 'snake_case' | undefined,
+			...statements: string[]
+		) {
+			await dropSchema(INDEX_SCHEMA);
+			await createSchema(INDEX_SCHEMA);
+			const pool = await getTestPool();
+			for (const statement of [
+				'CREATE TABLE s.widget (id integer NOT NULL, title text NOT NULL)',
+				'CREATE TABLE s.neighbor (id integer NOT NULL, title text NOT NULL)',
+				...statements,
+			]) {
+				await pool.query(statement.replaceAll('s.', `"${INDEX_SCHEMA}".`));
+			}
+			const adapter = createPgAdapter(pool, {
+				model: indexSchema.model,
+				...(dbCasing && { dbCasing }),
+			});
+			const orm = createOrm({ schema: indexSchema, adapter }).withSchema(
+				INDEX_SCHEMA,
+			);
+			const live = async () =>
+				(
+					await pool.query<{ index: string }>(
+						`SELECT tablename || '.' || indexname AS index FROM pg_indexes
+						WHERE schemaname = $1 ORDER BY indexname COLLATE "C"`,
+						[INDEX_SCHEMA],
+					)
+				).rows.map((row) => row.index);
+			return { pool, orm, live, widget: orm.tables.widget! };
+		}
+
+		afterAll(() => dropSchema(INDEX_SCHEMA));
+
+		it.each(['snake_case', undefined] as const)(
+			'removes the index that create() and list() name (dbCasing: %s)',
+			async (dbCasing) => {
+				const { widget, live } = await indexFixture(dbCasing);
+				const physical = dbCasing ? 'widget_title_idx' : 'WidgetTitleIdx';
+				const create = () =>
+					widget.indexes.create({ name: 'WidgetTitleIdx', columns: ['title'] });
+
+				await create();
+				await widget.indexes.drop('WidgetTitleIdx');
+				expect(await live()).toEqual([]);
+
+				await create();
+				await widget.indexes.drop(physical);
+				expect(await live()).toEqual([]);
+
+				await create();
+				const [entry] = await widget.indexes.list();
+				expect(entry!.name).toBe(physical);
+				await widget.indexes.drop(entry!);
+				expect(await live()).toEqual([]);
+			},
+		);
+
+		it('refuses a name that designates two indexes, and removes the listed one', async () => {
+			const { widget, orm, live } = await indexFixture(
+				'snake_case',
+				'CREATE INDEX "WidgetTitleIdx" ON s.widget (id)',
+				'CREATE INDEX widget_title_idx ON s.widget (title)',
+			);
+			const both = ['widget.WidgetTitleIdx', 'widget.widget_title_idx'];
+
+			for (const options of [undefined, { ifExists: true }]) {
+				await expect(
+					widget.indexes.drop('WidgetTitleIdx', options),
+				).rejects.toThrow(
+					`Invalid dropIndex: "WidgetTitleIdx" designates two indexes of schema "${INDEX_SCHEMA}": "WidgetTitleIdx" on table "widget", which has that exact name, and "widget_title_idx" on table "widget", which the schema declares under it. Nothing was removed. Pass the entry that indexes.list() returns to indexes.drop().`,
+				);
+				await expect(
+					orm.ddl.dropIndex('WidgetTitleIdx', options),
+				).rejects.toThrow(
+					'"WidgetTitleIdx" on table "widget", which has that exact name, and "widget_title_idx" on table "widget", which the schema declares under it.',
+				);
+			}
+			expect(await live()).toEqual(both);
+
+			const listed = await widget.indexes.list();
+			await widget.indexes.drop(
+				listed.find((index) => index.name === 'WidgetTitleIdx')!,
+			);
+			expect(await live()).toEqual(['widget.widget_title_idx']);
+			await widget.indexes.drop('WidgetTitleIdx');
+			expect(await live()).toEqual([]);
+		});
+
+		it.each(['snake_case', undefined] as const)(
+			'keeps the index of another table (dbCasing: %s)',
+			async (dbCasing) => {
+				const { widget, live } = await indexFixture(
+					dbCasing,
+					'CREATE INDEX extra ON s.neighbor (id)',
+				);
+				await expect(widget.indexes.drop('extra')).rejects.toThrow(
+					`Invalid dropIndex: table "${INDEX_SCHEMA}"."widget" has no index "extra". Table "${INDEX_SCHEMA}"."neighbor" holds the index "extra". Nothing was removed.`,
+				);
+				await widget.indexes.drop('extra', { ifExists: true });
+				expect(await widget.indexes.exists('extra')).toBe(false);
+				expect(await live()).toEqual(['neighbor.extra']);
+			},
+		);
+
+		it('removes the declared index when another table holds the exact name', async () => {
+			const { widget, live } = await indexFixture(
+				'snake_case',
+				'CREATE INDEX widget_title_idx ON s.widget (title)',
+				'CREATE INDEX "WidgetTitleIdx" ON s.neighbor (id)',
+			);
+			await widget.indexes.drop('WidgetTitleIdx');
+			expect(await live()).toEqual(['neighbor.WidgetTitleIdx']);
+		});
+
+		it('finds an index by its exact name when its declared name has none', async () => {
+			const { widget, orm, live } = await indexFixture(
+				'snake_case',
+				'CREATE INDEX "WidgetTitleIdx" ON s.widget (id)',
+				'CREATE INDEX "NeighborTitleIdx" ON s.neighbor (id)',
+			);
+			expect(await widget.indexes.exists('WidgetTitleIdx')).toBe(true);
+			await widget.indexes.drop('WidgetTitleIdx');
+			await orm.ddl.dropIndex('NeighborTitleIdx');
+			expect(await live()).toEqual([]);
+		});
+
+		it('refuses an index that does not exist unless ifExists is set', async () => {
+			const { widget, orm, live } = await indexFixture(
+				undefined,
+				'CREATE INDEX kept ON s.widget (id)',
+			);
+			await expect(widget.indexes.drop('missing')).rejects.toThrow(
+				`Invalid dropIndex: table "${INDEX_SCHEMA}"."widget" has no index "missing".`,
+			);
+			await expect(orm.ddl.dropIndex('missing')).rejects.toThrow(
+				`Invalid dropIndex: schema "${INDEX_SCHEMA}" has no index "missing".`,
+			);
+			for (const refused of [
+				() => widget.indexes.drop('missing'),
+				() => orm.ddl.dropIndex('missing'),
+			])
+				await expect(refused()).rejects.toBeInstanceOf(InvalidOperationError);
+			await widget.indexes.drop('missing', { ifExists: true });
+			await orm.ddl.dropIndex('missing', { ifExists: true });
+			expect(await live()).toEqual(['widget.kept']);
+		});
+
+		it('looks in the scoped schema and never in search_path', async () => {
+			const { pool, live } = await indexFixture(undefined);
+			const elsewhere = `${INDEX_SCHEMA}_elsewhere`;
+			await dropSchema(elsewhere);
+			await createSchema(elsewhere);
+			const client = await pool.connect();
+			try {
+				await client.query(
+					`CREATE TABLE "${elsewhere}".widget (id integer, title text)`,
+				);
+				await client.query(
+					`CREATE INDEX kept ON "${elsewhere}".widget (title)`,
+				);
+				await client.query(`SET search_path TO "${elsewhere}"`);
+				const scoped = createOrm({
+					schema: indexSchema,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						model: indexSchema.model,
+					}),
+				}).withSchema(INDEX_SCHEMA);
+				await expect(scoped.ddl.dropIndex('kept')).rejects.toThrow(
+					'has no index "kept"',
+				);
+				await expect(
+					scoped.tables.widget!.indexes.drop('kept'),
+				).rejects.toThrow('has no index "kept"');
+				expect(await scoped.tables.widget!.indexes.exists('kept')).toBe(false);
+				expect(
+					(await client.query(`SELECT to_regclass('kept') IS NOT NULL AS kept`))
+						.rows,
+				).toEqual([{ kept: true }]);
+				expect(await live()).toEqual([]);
+
+				// The same name in both schemas: only the one of the scope goes.
+				for (const drop of [
+					() => scoped.ddl.dropIndex('kept'),
+					() => scoped.tables.widget!.indexes.drop('kept'),
+				]) {
+					await client.query(
+						`CREATE INDEX kept ON "${INDEX_SCHEMA}".widget (title)`,
+					);
+					await drop();
+					expect(await live()).toEqual([]);
+				}
+				expect(
+					(await client.query(`SELECT to_regclass('kept') IS NOT NULL AS kept`))
+						.rows,
+				).toEqual([{ kept: true }]);
+			} finally {
+				await client.query('RESET search_path');
+				client.release();
+				await dropSchema(elsewhere);
+			}
+		});
+
+		it('designates one index by the entry that lists it', async () => {
+			const { pool, orm, live, widget } = await indexFixture(
+				undefined,
+				'CREATE INDEX extra ON s.neighbor (id)',
+			);
+			const elsewhere = `${INDEX_SCHEMA}_elsewhere`;
+			await dropSchema(elsewhere);
+			await createSchema(elsewhere);
+			try {
+				await pool.query(
+					`CREATE TABLE "${elsewhere}".widget (id integer, title text)`,
+				);
+				await pool.query(`CREATE INDEX same ON "${elsewhere}".widget (id)`);
+				const [ofNeighbor] = await orm.tables.neighbor!.indexes.list();
+				const [ofElsewhere] = await orm
+					.withSchema(elsewhere)
+					.tables.widget!.indexes.list();
+				const refuse = async () => {
+					for (const options of [undefined, { ifExists: true }]) {
+						await expect(
+							widget.indexes.drop(ofNeighbor!, options),
+						).rejects.toThrow(
+							`Invalid dropIndex: the listed index "extra" belongs to table "${INDEX_SCHEMA}"."neighbor", not to table "${INDEX_SCHEMA}"."widget". Nothing was removed.`,
+						);
+						await expect(
+							widget.indexes.drop(ofElsewhere!, options),
+						).rejects.toThrow(
+							`Invalid dropIndex: the listed index "same" belongs to table "${elsewhere}"."widget", not to table "${INDEX_SCHEMA}"."widget". Nothing was removed.`,
+						);
+					}
+				};
+				await refuse();
+				await pool.query(`CREATE INDEX same ON "${INDEX_SCHEMA}".widget (id)`);
+				await refuse();
+			} finally {
+				await dropSchema(elsewhere);
+			}
+			const [listed] = await widget.indexes.list();
+			await pool.query(`DROP INDEX "${INDEX_SCHEMA}".same`);
+			await pool.query(`CREATE INDEX same ON "${INDEX_SCHEMA}".widget (id)`);
+			await expect(widget.indexes.drop(listed!)).rejects.toThrow(
+				'Invalid dropIndex: the listed index "same" no longer exists. Nothing was removed.',
+			);
+			await widget.indexes.drop(listed!, { ifExists: true });
+			expect(await live()).toEqual(['neighbor.extra', 'widget.same']);
+		});
+
+		it('keeps an entry valid when PostgreSQL prints its index differently', async () => {
+			const { pool, live } = await indexFixture(
+				undefined,
+				'CREATE FUNCTION s.normalized(text) RETURNS text IMMUTABLE LANGUAGE sql AS $$ SELECT lower($1) $$',
+				'CREATE INDEX by_function ON s.widget (s.normalized(title))',
+			);
+			const client = await pool.connect();
+			try {
+				const { indexes } = createOrm({
+					schema: indexSchema,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						model: indexSchema.model,
+					}),
+				}).withSchema(INDEX_SCHEMA).tables.widget!;
+				await client.query(`SET search_path TO "${INDEX_SCHEMA}"`);
+				const [entry] = await indexes.list();
+				await client.query('RESET search_path');
+				await client.query('SET quote_all_identifiers = on');
+				const [printed] = await indexes.list();
+				expect(printed!.definition).not.toBe(entry!.definition);
+				await indexes.drop(entry!);
+			} finally {
+				await client.query('RESET ALL');
+				client.release();
+			}
+			expect(await live()).toEqual([]);
+		});
+
+		it('removes the attached indexes of a partitioned index only', async () => {
+			const { orm, live } = await indexFixture(
+				undefined,
+				'CREATE TABLE s.parted (id integer) PARTITION BY RANGE (id)',
+				'CREATE TABLE s.part PARTITION OF s.parted FOR VALUES FROM (0) TO (9)',
+				'CREATE INDEX part_own ON s.part (id)',
+				'CREATE INDEX part_other ON s.part ((id + 1))',
+				'CREATE INDEX parted_idx ON s.parted (id)',
+			);
+			await orm.ddl.dropIndex('parted_idx');
+			expect(await live()).toEqual(['part.part_other']);
+		});
+
+		it('keeps the declared table of an index in ddl.dropIndex()', async () => {
+			const { orm, live, pool } = await indexFixture(
+				'snake_case',
+				'CREATE INDEX widget_title_idx ON s.neighbor (id)',
+			);
+			const refused = orm.ddl.dropIndex('WidgetTitleIdx');
+			await expect(refused).rejects.toBeInstanceOf(InvalidOperationError);
+			await expect(refused).rejects.toThrow(
+				`Invalid dropIndex: schema "${INDEX_SCHEMA}" has no index "WidgetTitleIdx", nor "widget_title_idx" on table "widget". Table "${INDEX_SCHEMA}"."neighbor" holds the index "widget_title_idx". Nothing was removed.`,
+			);
+			// The declaration of another table is not a name of this table's index.
+			await expect(
+				orm.tables.neighbor!.indexes.drop('WidgetTitleIdx'),
+			).rejects.toThrow('has no index "WidgetTitleIdx"');
+			expect(await orm.tables.neighbor!.indexes.exists('WidgetTitleIdx')).toBe(
+				false,
+			);
+			expect(await live()).toEqual(['neighbor.widget_title_idx']);
+			await pool.query(
+				`CREATE INDEX "WidgetTitleIdx" ON "${INDEX_SCHEMA}".neighbor (id)`,
+			);
+			await orm.ddl.dropIndex('WidgetTitleIdx');
+			expect(await live()).toEqual(['neighbor.widget_title_idx']);
+
+			await pool.query(`DROP INDEX "${INDEX_SCHEMA}".widget_title_idx`);
+			await pool.query(
+				`CREATE INDEX widget_title_idx ON "${INDEX_SCHEMA}".widget (title)`,
+			);
+			await pool.query(
+				`CREATE INDEX "WidgetTitleIdx" ON "${INDEX_SCHEMA}".neighbor (id)`,
+			);
+			for (const options of [undefined, { ifExists: true }])
+				await expect(
+					orm.ddl.dropIndex('WidgetTitleIdx', options),
+				).rejects.toThrow(
+					`"WidgetTitleIdx" designates two indexes of schema "${INDEX_SCHEMA}": "WidgetTitleIdx" on table "neighbor", which has that exact name, and "widget_title_idx" on table "widget", which the schema declares under it.`,
+				);
+			expect(await live()).toEqual([
+				'neighbor.WidgetTitleIdx',
+				'widget.widget_title_idx',
+			]);
+		});
+
+		it('answers exists() with the same matching', async () => {
+			const { pool, widget } = await indexFixture('snake_case');
+			const exists = () => widget.indexes.exists('WidgetTitleIdx');
+			const on = (statement: string) =>
+				pool.query(statement.replace('s.', `"${INDEX_SCHEMA}".`));
+			expect(await exists()).toBe(false);
+			await on('CREATE INDEX widget_title_idx ON s.widget (title)');
+			expect(await exists()).toBe(true);
+			await on('CREATE INDEX "WidgetTitleIdx" ON s.widget (id)');
+			expect(await exists()).toBe(true);
+			await on('CREATE INDEX extra ON s.widget (id)');
+			expect(await widget.indexes.exists('extra')).toBe(true);
+		});
+
+		it('reads and removes on the borrowed client, inside its transaction', async () => {
+			const { pool, live } = await indexFixture('snake_case');
+			const client = await pool.connect();
+			try {
+				// A relation of the session cannot stand in for the catalogue.
+				await client.query(
+					'CREATE TEMP TABLE pg_indexes (schemaname text, tablename text, indexname text, indexdef text)',
+				);
+				await client.query('CREATE TEMP TABLE text (id integer)');
+				await client.query('CREATE TEMP TABLE widget (id integer)');
+				await client.query('CREATE INDEX scratch_idx ON pg_temp.widget (id)');
+				await client.query('CREATE INDEX temp_idx ON pg_temp.widget (id)');
+				await client.query('BEGIN');
+				await client.query(
+					`CREATE INDEX "with ""quote" ON "${INDEX_SCHEMA}".widget (id)`,
+				);
+				const orm = createOrm({
+					schema: indexSchema,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						dbCasing: 'snake_case',
+						model: indexSchema.model,
+					}),
+				});
+				const { indexes } = orm.withSchema(INDEX_SCHEMA).tables.widget!;
+				const [entry] = await indexes.list();
+				expect(entry!.name).toBe('with "quote');
+				expect(await indexes.exists('with "quote')).toBe(true);
+				await client.query('SAVEPOINT before');
+				await indexes.drop(entry!);
+				expect(await indexes.list()).toEqual([]);
+				await client.query('ROLLBACK TO before');
+				expect(await indexes.list()).toEqual([entry]);
+				await indexes.drop('with "quote');
+				const temporary = orm.withSchema('pg_temp');
+				await temporary.ddl.dropIndex('scratch_idx');
+				await temporary.tables.widget!.indexes.drop('temp_idx');
+				expect(
+					(
+						await client.query(
+							`SELECT to_regclass('pg_temp.scratch_idx') IS NULL AND to_regclass('pg_temp.temp_idx') IS NULL AS gone`,
+						)
+					).rows,
+				).toEqual([{ gone: true }]);
+				await client.query('COMMIT');
+			} finally {
+				await client.query('ROLLBACK');
+				await client.query('DISCARD TEMP');
+				client.release();
+			}
+			expect(await live()).toEqual([]);
+		});
+
+		it('reads and removes inside a managed transaction', async () => {
+			const { orm, live } = await indexFixture(undefined);
+			const undo = new Error('undo');
+			await orm.tables.neighbor!.indexes.create({
+				name: 'stays',
+				columns: ['id'],
+			});
+			await expect(
+				orm.transaction(async (tx) => {
+					const { indexes } = tx.withSchema(INDEX_SCHEMA).tables.widget!;
+					await indexes.create({ name: 'uncommitted', columns: ['id'] });
+					await indexes.drop('uncommitted');
+					expect(await indexes.list()).toEqual([]);
+					await tx.ddl.dropIndex('stays');
+					throw undo;
+				}),
+			).rejects.toBe(undo);
+			expect(await live()).toEqual(['neighbor.stays']);
+		});
+
+		it('keeps the meaning of cascade and concurrently', async () => {
+			const { pool, orm, widget, live } = await indexFixture(
+				'snake_case',
+				'CREATE UNIQUE INDEX widget_title_idx ON s.widget (title)',
+				'CREATE TABLE s.child (title text REFERENCES s.widget (title))',
+				'CREATE INDEX neighbor_title_idx ON s.neighbor (title)',
+			);
+			await expect(widget.indexes.drop('WidgetTitleIdx')).rejects.toMatchObject(
+				{ code: '2BP01' },
+			);
+			expect(await live()).toEqual([
+				'neighbor.neighbor_title_idx',
+				'widget.widget_title_idx',
+			]);
+			await widget.indexes.drop('WidgetTitleIdx', { cascade: true });
+			expect(
+				(
+					await pool.query(
+						`SELECT count(*)::integer AS foreign_keys FROM pg_constraint
+						WHERE contype = 'f' AND connamespace = $1::regnamespace`,
+						[INDEX_SCHEMA],
+					)
+				).rows,
+			).toEqual([{ foreign_keys: 0 }]);
+
+			await orm.ddl.dropIndex('NeighborTitleIdx', {
+				concurrently: true,
+				ifExists: true,
+			});
+			expect(await live()).toEqual([]);
+			// PostgreSQL has no concurrent removal for the index of a partitioned table.
+			for (const statement of [
+				'CREATE TABLE s.parted (id integer) PARTITION BY RANGE (id)',
+				'CREATE INDEX parted_idx ON s.parted (id)',
+				'CREATE UNIQUE INDEX referenced_idx ON s.neighbor (id)',
+				'CREATE TABLE s.grandchild (id integer REFERENCES s.neighbor (id))',
+			])
+				await pool.query(statement.replaceAll('s.', `"${INDEX_SCHEMA}".`));
+			await expect(
+				orm.ddl.dropIndex('parted_idx', { concurrently: true }),
+			).rejects.toMatchObject({ code: '0A000' });
+			await orm.ddl.dropIndex('parted_idx');
+			await orm.ddl.dropIndex('referenced_idx', { cascade: true });
+			expect(await live()).toEqual([]);
+			await expect(
+				orm.transaction((tx) =>
+					tx.ddl.dropIndex('NeighborTitleIdx', { concurrently: true }),
+				),
+			).rejects.toThrow('cannot run inside a transaction block');
+		});
+	});
+
 	it.each([
 		['truncate', 'generateTruncate'],
 		['vacuum', 'generateVacuum'],
 		['alterColumn', 'generateAlterColumn'],
-		['table drop', 'generateDropIndex'],
-		['global drop', 'generateDropIndex'],
+		['table drop', 'dropIndex'],
+		['global drop', 'dropIndex'],
 	] as const)(
 		'refuses %s without %s before PostgreSQL sees DDL',
 		async (operation, member) => {
@@ -248,7 +739,6 @@ describe('Issue #762 — query-local names', () => {
 				model: physicalSchema.model,
 			});
 			Reflect.set(adapter, member, undefined);
-			Reflect.set(adapter, 'generateTableDropIndex', undefined);
 			const executeDDL = vi.spyOn(adapter, 'executeDDL');
 			const orm = createOrm({ schema: physicalSchema, adapter });
 			const table = orm.tables.camel_widgets!;
@@ -937,7 +1427,7 @@ describe('Issue #762 — query-local names', () => {
 			const refusal = new Error('Rejected by this adapter');
 			const validate = vi.spyOn(adapter, 'validateIdentifier');
 			const alter = vi.spyOn(adapter, 'generateAlterColumn');
-			const drop = vi.spyOn(adapter, 'generateDropIndex');
+			const drop = vi.spyOn(adapter, 'dropIndex');
 			const execute = vi.spyOn(adapter, 'executeDDL');
 			const orm = createOrm({ schema: issue762Schema, adapter });
 			const alterDisplayName = () =>
