@@ -233,13 +233,15 @@ function coerceMutationValues<T extends object>(
 	return output as T;
 }
 
-type CheckedMutationCondition<TRow, TTable extends string, TDb> =
-	| CheckedCondition<
-			BareNames<TRow> | TTable,
-			RangeMap<TTable, TRow>,
-			AllNames<TDb>
-	  >
-	| WhereFilter<Record<BareNames<TRow>, unknown>>;
+type CheckedMutationCondition<
+	TRow,
+	TTable extends string,
+	TDb,
+> = CheckedCondition<
+	BareNames<TRow> | TTable,
+	RangeMap<TTable, TRow>,
+	AllNames<TDb>
+>;
 
 function toWhereIntent(condition: MutationWhereCondition): WhereIntent {
 	if (isPredicateRef(condition)) return predicateWhereIntent(condition);
@@ -2565,7 +2567,13 @@ export class UpsertBuilder<
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
 		options?: { readonly matchInput?: false },
-	): UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources, TInputRow>;
+	): UpsertBuilder<
+		TRow,
+		MutationReturningRow<TRow, K>[],
+		TSources,
+		TInputRow,
+		TNames
+	>;
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
 		options: { readonly matchInput?: boolean } | undefined,
@@ -2573,23 +2581,33 @@ export class UpsertBuilder<
 		TRow,
 		(MutationReturningRow<TRow, K> | null)[],
 		TSources,
-		TInputRow
+		TInputRow,
+		TNames
 	>;
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
 		options?: { readonly matchInput?: boolean },
 	):
-		| UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources, TInputRow>
+		| UpsertBuilder<
+				TRow,
+				MutationReturningRow<TRow, K>[],
+				TSources,
+				TInputRow,
+				TNames
+		  >
 		| UpsertBuilder<
 				TRow,
 				(MutationReturningRow<TRow, K> | null)[],
 				TSources,
-				TInputRow
+				TInputRow,
+				TNames
 		  > {
 		return new UpsertBuilder<
 			TRow,
 			(MutationReturningRow<TRow, K> | null)[],
-			TSources
+			TSources,
+			TInputRow,
+			TNames
 		>({
 			...this.baseOpts,
 			...this.sourceState,

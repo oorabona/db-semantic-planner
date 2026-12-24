@@ -450,13 +450,16 @@ function subqueryBody(query: unknown, helper: string): QueryIntent {
  * )).all()
  * // SQL: SELECT * FROM users WHERE id = ANY(SELECT user_id FROM posts)
  */
-export function inSubquery<const C extends string, Q extends SubqueryArgument>(
-	field: ColumnRef<string, string, unknown> | C,
+export function inSubquery<
+	const C extends ColumnRef<string, string, unknown> | string,
+	Q extends SubqueryArgument,
+>(
+	field: C,
 	query: Q,
 ): WhereInIntent &
 	Uses<
-		NoInfer<string extends C ? never : Bare<C>>,
-		NoInfer<(string extends C ? never : Qualified<C>) | OuterOf<Q>>,
+		NoInfer<LeafBare<C>>,
+		NoInfer<LeafQualified<C> | OuterOf<Q>>,
 		never,
 		NoInfer<BodyOf<Q>>
 	> {

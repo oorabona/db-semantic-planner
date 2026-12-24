@@ -1896,6 +1896,64 @@ describe('column names of a typed query (#1729)', () => {
 		});
 	});
 
+	it('keeps the names through every step of a chain', () => {
+		const nope = expressionRef('nope');
+		const wrongBody = subquery('departments').select('nope');
+		compiled(() => {
+			q.where(expressionRef('salary').gt(1)).orderBy(fn('abs', 'salary'));
+			q.where(
+				inSubquery(db.tables.employees.id, subquery('badges').select('id')),
+			);
+			q.where(eq('departmentId', subquery('departments').select('id').build()));
+			db.modify(db.tables.employees)
+				.set({ name: 'a' })
+				.where(eq('employees.id', 1));
+			db.removeFrom(db.tables.employees).where(eq('employees.id', 1));
+			const upsert = db
+				.upsert('departments')
+				.values({ id: 1, title: 'a' })
+				.onConflict(['id'])
+				.returning(['id']);
+			upsert.doUpdate({ title: 'b' }, eq('title', 'a'));
+			// @ts-expect-error returning() before doUpdate() keeps the names
+			upsert.doUpdate({ title: 'b' }, eq('nope', 1));
+			// @ts-expect-error an expression in orderBy
+			q.orderBy(fn('abs', nope));
+			// @ts-expect-error a comparison written on the expression
+			q.where(nope.eq(1));
+			// @ts-expect-error the value of such a comparison
+			q.where(expressionRef('salary').lt(nope));
+			// @ts-expect-error an alias on a predicate
+			q.columns([boolFn('isfinite', 'nope').as('ok')]);
+			// @ts-expect-error build() keeps the names of the body
+			q.where(eq('departmentId', wrongBody.build()));
+			// @ts-expect-error a string variable
+			q.where(inSubquery(name, subquery('badges').select('id')));
+			// @ts-expect-error a mutation given a table reference
+			db.modify(db.tables.employees).where(eq('employees.nope', 1));
+			// @ts-expect-error a mutation given a table reference
+			db.removeFrom(db.tables.employees).where(eq('employees.nope', 1));
+		});
+	});
+
+	it('refuses the conditions a clause cannot read', () => {
+		const joinOn = op(
+			'=',
+			expressionRef('employees.id'),
+			expressionRef('b.id'),
+		);
+		compiled(() => {
+			// @ts-expect-error update() takes a filter, not an object
+			db.update('employees').set({ name: 'a' }).where({ id: 1 });
+			// @ts-expect-error delete() takes a filter, not an object
+			db.delete('employees').where({ id: 1 });
+			// @ts-expect-error a join takes a filter, not a predicate of op()
+			q.join('badges', { as: 'b', on: joinOn });
+			// @ts-expect-error having() takes a filter, not a predicate of op()
+			q.groupBy(['id']).having(op('>', expressionRef('id'), literal(1)));
+		});
+	});
+
 	it('does not judge the statement', () => {
 		compiled(() => {
 			q.columns(['id', 'name']).groupBy(['id']);

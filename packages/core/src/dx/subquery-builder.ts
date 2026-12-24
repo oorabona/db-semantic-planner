@@ -249,7 +249,7 @@ export class SubqueryBuilder<T extends string = string, B = any, O = any> {
 	 * Build the SubqueryExpression for use in WHERE conditions.
 	 * Called automatically by aggregate methods or explicitly when using select().
 	 */
-	build(): SubqueryExpression<any, any> {
+	build(): SubqueryExpression<B, O> {
 		if (!this._select && !this._selectExpression && !this._aggregate) {
 			throw new Error(
 				'Subquery must have either select() or an aggregate function',

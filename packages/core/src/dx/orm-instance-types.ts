@@ -568,7 +568,13 @@ export interface OrmInstance<
 	// biome-ignore lint/suspicious/noExplicitAny: polymorphic constraint — TTable is inferred by callers; TableRef generics are statically erased in this overload signature
 	modify<TTable extends TableRef<any, any, any>>(
 		table: TTable,
-	): UpdateBuilder<InferTableRow<TTable>, void, InputRowForRef<TTable, Inputs>>;
+	): UpdateBuilder<
+		InferTableRow<TTable>,
+		void,
+		InputRowForRef<TTable, Inputs>,
+		TableNameOf<TTable>,
+		DB
+	>;
 
 	/**
 	 * Start a type-safe DELETE operation from a TableRef.
@@ -588,7 +594,7 @@ export interface OrmInstance<
 	// biome-ignore lint/suspicious/noExplicitAny: polymorphic constraint — TTable is inferred by callers; TableRef generics are statically erased in this overload signature
 	removeFrom<TTable extends TableRef<any, any, any>>(
 		table: TTable,
-	): DeleteBuilder<InferTableRow<TTable>>;
+	): DeleteBuilder<InferTableRow<TTable>, void, TableNameOf<TTable>, DB>;
 
 	/**
 	 * Start a type-safe UPSERT (INSERT ... ON CONFLICT) operation from a TableRef.

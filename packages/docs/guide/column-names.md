@@ -60,6 +60,7 @@ The types check that a name is declared. They say nothing about what PostgreSQL 
 | `outerRef()` to the query just around | checked | checked |
 | `outerRef()` to a query further out | any name compiles | checked |
 | an object kept in a variable, `where(filter)` or `orderBy(order)`, with a known and an unknown key | compiles | checked |
+| the subquery compared with a column reference, `eq(orm.tables.orders.id, subquery('customers').select('id'))` | any name compiles in the subquery | checked |
 | the conditions and options of a relation: `include()`, `exists()`, `some()` | any name compiles | checked |
 | `where()` of `insert().from()` and of `upsert().from()` | any name compiles | checked |
 | the clauses of `orm.recursive()` and of a set operation | any name compiles | checked |
@@ -134,6 +135,7 @@ These calls compiled when a query accepted any string. Most messages name the ca
 | a column of a table in a `string` variable: `eq(name, 1)`, `columns(names)` | `eq(columnName(orm.tables.orders, name), 1)`, `columns(names.map((n) => columnName(orm.tables.orders, n)))` |
 | a column of a joined table in a `string` variable: `'c.' + name` | `` `c.${columnName(orm.tables.customers, name)}` `` |
 | an output or a CTE column in a `string` variable | `let key: 'total' \| 'count'` |
+| a column of a joined table without its qualifier in `op('@@@', …)`: `exprRef('name')` | `exprRef('c.name')` |
 | a column spelled as in the database: `eq('customer_id', 1)` | the declared name: `eq('customerId', 1)` |
 | `having` on an alias spelled with the name of a range of the query: `sum('total', 'c.x')`, when `c` has no column `x` | an alias without the dot |
 | `const f = cond ? and : or; f(a, b)`. Message: `This expression is not callable. Each member of the union type … has signatures, but none of those signatures are compatible with each other.` | `cond ? and(a, b) : or(a, b)` |

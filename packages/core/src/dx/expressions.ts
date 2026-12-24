@@ -106,6 +106,14 @@ type NonPredicateOperator<TOperator extends string> =
 // ExpressionRef — chainable wrapper around ExpressionIntent
 // ============================================================================
 
+/** The names of both sides of `expr.eq(value)`; a string value is a value, not a column. */
+type ComparisonUses<L, V> = Uses<
+	NoInfer<BareOf<L> | BareOf<V>>,
+	NoInfer<QualifiedOf<L> | QualifiedOf<V>>,
+	NoInfer<OuterOf<L> | OuterOf<V>>,
+	NoInfer<BodyOf<L> | BodyOf<V>>
+>;
+
 /**
  * A chainable wrapper around an ExpressionIntent.
  *
@@ -148,7 +156,7 @@ export class ExpressionRef {
 	}
 
 	/** WHERE: expr = value */
-	eq(value: unknown): WhereExpressionIntent {
+	eq<const V>(value: V): WhereExpressionIntent & ComparisonUses<this, V> {
 		return {
 			kind: 'expression',
 			expr: this.intent,
@@ -158,7 +166,7 @@ export class ExpressionRef {
 	}
 
 	/** WHERE: expr != value */
-	neq(value: unknown): WhereExpressionIntent {
+	neq<const V>(value: V): WhereExpressionIntent & ComparisonUses<this, V> {
 		return {
 			kind: 'expression',
 			expr: this.intent,
@@ -168,7 +176,7 @@ export class ExpressionRef {
 	}
 
 	/** WHERE: expr > value */
-	gt(value: unknown): WhereExpressionIntent {
+	gt<const V>(value: V): WhereExpressionIntent & ComparisonUses<this, V> {
 		return {
 			kind: 'expression',
 			expr: this.intent,
@@ -178,7 +186,7 @@ export class ExpressionRef {
 	}
 
 	/** WHERE: expr >= value */
-	gte(value: unknown): WhereExpressionIntent {
+	gte<const V>(value: V): WhereExpressionIntent & ComparisonUses<this, V> {
 		return {
 			kind: 'expression',
 			expr: this.intent,
@@ -188,7 +196,7 @@ export class ExpressionRef {
 	}
 
 	/** WHERE: expr < value */
-	lt(value: unknown): WhereExpressionIntent {
+	lt<const V>(value: V): WhereExpressionIntent & ComparisonUses<this, V> {
 		return {
 			kind: 'expression',
 			expr: this.intent,
@@ -198,7 +206,7 @@ export class ExpressionRef {
 	}
 
 	/** WHERE: expr <= value */
-	lte(value: unknown): WhereExpressionIntent {
+	lte<const V>(value: V): WhereExpressionIntent & ComparisonUses<this, V> {
 		return {
 			kind: 'expression',
 			expr: this.intent,
@@ -274,10 +282,10 @@ class ExpressionPredicateRef extends ExpressionRef {
 	override as<const TAlias extends string>(
 		alias: TAlias,
 		options?: ExpressionReadOptions,
-	): PredicateExpressionRef & AliasedExprColumn<TAlias> {
+	): PredicateExpressionRef & AliasedExprColumn<TAlias> & SameUses<this> {
 		return new ExpressionPredicateRef(
 			namedExpression(this.intent, alias, options),
-		) as PredicateExpressionRef & AliasedExprColumn<TAlias>;
+		) as never;
 	}
 }
 

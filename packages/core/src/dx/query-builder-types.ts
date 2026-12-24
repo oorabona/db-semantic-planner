@@ -88,6 +88,8 @@ export interface CheckedCondition<
 	TBody = unknown,
 > extends Reads<TNames, TRanges, TBody>,
 		ConditionShape {}
+/** `having()` and a join's `on` take a filter, not a predicate built by `op()` or `boolFn()`. */
+type NoPredicateRef = { readonly intent?: never };
 
 /** The row with an aggregate: alone when nothing else is selected. */
 type Aggregates<A, V = unknown> = [Extract<A, Perhaps>] extends [never]
@@ -672,7 +674,8 @@ export interface QueryBuilder<
 			TSource['names'] | TSource['outputs'] | TSource['aliases'],
 			TSource['ranges'],
 			AllNames<TSource['db']>
-		>,
+		> &
+			NoPredicateRef,
 	): QueryBuilder<TResult, TInput, TSource>;
 
 	/**
@@ -843,11 +846,17 @@ export interface QueryBuilder<
 		options?: { nulls?: import('./types.js').NullsPosition },
 	): QueryBuilder<TResult, TInput, TSource>;
 	/**
-	 * Order by a `ColumnRef` (kept qualified), a `SubqueryExpression`, a schema
+	 * Order by an expression, a `ColumnRef` (kept qualified), a `SubqueryExpression`, a schema
 	 * `ref()` or an output-column position (a positive integer). ADR 0011.
 	 */
 	orderBy(
-		leaf: Exclude<OrderByLeaf, string>,
+		leaf:
+			| Exclude<OrderByLeaf, string | ExpressionRef | ExpressionSpec>
+			| (ExpressionSpec &
+					Reads<
+						TSource['names'] | TSource['outputs'] | TSource['aliases'],
+						TSource['ranges']
+					>),
 		direction?: SortDirection,
 		options?: { nulls?: import('./types.js').NullsPosition },
 	): QueryBuilder<TResult, TInput, TSource>;
@@ -1014,7 +1023,8 @@ export interface QueryBuilder<
 				TSource['names'] | TSource['aliases'] | NoInfer<A>,
 				TSource['ranges'] & RangeMap<NoInfer<A>, JoinedRow<TSource, T>>,
 				AllNames<TSource['db']>
-			>;
+			> &
+				NoPredicateRef;
 		},
 	): QueryBuilder<
 		TResult,
