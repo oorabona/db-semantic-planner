@@ -183,6 +183,25 @@ orm.select('posts').columns(['id', posts.title, posts.createdAt.as('created')]).
 // SQL: SELECT posts.id, posts.title, posts."createdAt" AS created FROM posts
 ```
 
+The row type follows the entries. A column keeps its type, an expression with an alias adds that alias, and a
+column that is not selected is not in the row:
+
+```typescript
+import { fn, star } from '@dbsp/core';
+
+const query = orm.select('posts').columns(['title', fn('count', star()).as('n')]).groupBy(['title']);
+
+query.dump().sql;
+// SQL: SELECT posts.title, count(*) AS n FROM posts GROUP BY posts.title
+// rows: { title: string; n: unknown }[]
+```
+
+An expression is typed `unknown`: check or convert its value before you use it. An expression without an alias adds
+nothing to the row type, because the database chooses its name. `['*']` and `[]` keep every column of the
+table; write `'*'`, not `star()`. An entry chosen at run time, such as `flag ? 'title' : 'id'`, makes both keys optional. An alias
+held in a `string` variable adds nothing to the row type. A column of another table can be `null`. When the list is a `string[]` built at run time, TypeScript cannot
+know which columns it holds, so all of them are optional.
+
 A constant (`1`, `true`, a `Date`, an array) and a bare `subquery(...)` need a name, so `.columns()` refuses them with
 an `InvalidOperationError`: write `literal(value).as(alias)`, `param(value).as(alias)` or `subquery(...).asExpr(alias)`.
 A `ColumnRef` reached through a relation (`posts.author.name`) or taken from a `some()` / `every()` / `none()`
