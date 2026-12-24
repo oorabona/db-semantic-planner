@@ -1762,11 +1762,10 @@ describe('whole-table authorization of direct intents (#1686)', () => {
 				fix,
 				code: 'DBSP_E006',
 			});
-			expect(() => compile[entry](intent)).toThrow(UnsafeOperationError);
-			expect(() => compile[entry](intent)).toThrow(refusal);
-			expect(() => compile[entry]({ ...intent, allowAll: false })).toThrow(
-				refusal,
-			);
+			for (const refused of [intent, { ...intent, allowAll: false }]) {
+				expect(() => compile[entry](refused)).toThrow(UnsafeOperationError);
+				expect(() => compile[entry](refused)).toThrow(refusal);
+			}
 		},
 	);
 
@@ -1807,6 +1806,25 @@ describe('whole-table authorization of direct intents (#1686)', () => {
 				'UPDATE orders SET status = $1 WHERE orders.id = $2',
 				['closed', 7],
 			]);
+		},
+	);
+
+	it.each(['direct', 'bundle'] as const)(
+		'compiles the filter it checked for a %s intent',
+		(entry) => {
+			const once = <T extends DeleteIntent | UpdateIntent>(intent: T): T => {
+				const filters = [eq('id', 7)];
+				return Object.defineProperty({ ...intent }, 'where', {
+					enumerable: true,
+					get: () => filters.shift(),
+				});
+			};
+			expect(compile[entry](once(remove)).sql).toBe(
+				'DELETE FROM orders WHERE orders.id = $1',
+			);
+			expect(compile[entry](once(update)).sql).toBe(
+				'UPDATE orders SET status = $1 WHERE orders.id = $2',
+			);
 		},
 	);
 });

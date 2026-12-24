@@ -833,7 +833,7 @@ an ordinary update.
 
 These rules prevent silent data loss from forgotten filter conditions.
 
-`PgAdapter` applies the same rule to an intent compiled without the builders:
+`PgAdapter` applies the same rule to an intent compiled without the builders. An intent that names an undeclared table or column can get that error first:
 
 ```typescript
 import { schema, UnsafeOperationError } from '@dbsp/core';
@@ -850,14 +850,14 @@ try {
 } catch (error) {
   refused = error instanceof UnsafeOperationError;
 }
-console.log(refused); // true
+expect(refused).toBe(true);
 
 const everyRow = adapter.compileDelete({
   type: 'delete',
   table: 'posts',
   allowAll: true,
 });
-console.log(everyRow.sql); // DELETE FROM posts
+expect(everyRow.sql).toBe('DELETE FROM posts');
 ```
 
 ---

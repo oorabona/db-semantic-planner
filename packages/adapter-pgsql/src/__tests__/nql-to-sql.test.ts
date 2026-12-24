@@ -40,6 +40,7 @@ import {
 	some,
 	sql,
 	subquery,
+	UnsafeOperationError,
 } from '@dbsp/core';
 import { compile, isNqlInsertFromTableMissing } from '@dbsp/nql';
 import type {
@@ -5085,5 +5086,39 @@ describe('whole-table authorization of NQL mutations (#1686)', () => {
 		});
 		const compiled = adapter.compile(ast!, { model: database.model });
 		expect([compiled.sql, compiled.parameters]).toEqual([sql, parameters]);
+	});
+
+	it.each([
+		[
+			'delete from orders',
+			'WITH written AS (DELETE FROM orders RETURNING orders.id AS id) SELECT written.* FROM written',
+		],
+		[
+			"update orders set status = 'closed'",
+			'WITH written AS (UPDATE orders SET status = $1 RETURNING orders.id AS id) SELECT written.* FROM written',
+		],
+	])('applies to %s bound to a name', (mutation, statement) => {
+		const bundle = compile(
+			`${mutation} | select id | bind written\nwritten`,
+			database.model,
+			undefined,
+			{ allowUnfilteredMutations: true },
+		).ast!;
+		expect(adapter.compile(bundle, { model: database.model }).sql).toBe(
+			statement,
+		);
+		for (const allowAll of [undefined, false]) {
+			const mutationBindings = new Map(
+				[...bundle.mutationBindings!].map(([name, intent]) => [
+					name,
+					{ ...intent, allowAll },
+				]),
+			);
+			expect(() =>
+				adapter.compile({ ...bundle, mutationBindings } as typeof bundle, {
+					model: database.model,
+				}),
+			).toThrow(UnsafeOperationError);
+		}
 	});
 });
