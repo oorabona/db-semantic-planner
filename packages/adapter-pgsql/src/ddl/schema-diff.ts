@@ -54,6 +54,11 @@ import {
 	resolvePgAutomaticIndexes,
 } from '../physical-model/index.js';
 import {
+	declaredPgUniqueConstraints,
+	observedPgConstraints,
+	type PgObservedUniqueConstraint,
+} from '../physical-model/observed-constraints.js';
+import {
 	LegacySequenceNameError,
 	physicalizeDeclaredSequences,
 } from '../sequence-name.js';
@@ -68,6 +73,12 @@ import {
 	isQualifyingUniqueIndex,
 	sameColumnSet,
 } from './key-column-set.js';
+import {
+	addUniqueConstraintChange,
+	compareUniqueConstraints,
+	uniqueIndexHolds,
+	uniqueIndexMismatch,
+} from './unique-constraint.js';
 
 // ============================================================================
 // Types
@@ -102,6 +113,9 @@ export type ChangeKind =
 	// CHECK constraints
 	| 'add_check_constraint'
 	| 'drop_check_constraint'
+	// UNIQUE constraints over several columns; the mismatch is diagnostic-only
+	| 'add_unique_constraint'
+	| 'unique_constraint_mismatch'
 	// ENUM types
 	| 'create_enum'
 	| 'alter_enum_add_value'
@@ -233,6 +247,10 @@ export interface CompareSchemataOptions {
 	 * every live foreign key it examines must then have its fact.
 	 */
 	readonly liveForeignKeyFacts?: readonly LiveForeignKeyFact[];
+	/**
+	 * The live UNIQUE constraints over several columns, when `db` is a copy that lost those of its introspection.
+	 */
+	readonly liveUniqueConstraints?: readonly PgObservedUniqueConstraint[];
 	/** Internal callers must already pass physical names; this value is ignored. */
 	dbCasing?: DbCasing;
 	/** Authored standalone-sequence names retained by the physical-model boundary. */
@@ -452,6 +470,14 @@ export function compareSchemata(
 			? undefined
 			: groupFacts(options.liveForeignKeyFacts, (fact) => fact.table);
 
+	// An introspected model holds its constraints beside its tables; a hand-built one declares them.
+	const liveUniqueByTable = groupFacts(
+		options?.liveUniqueConstraints ??
+			observedPgConstraints(db)?.unique ??
+			[...db.tables.values()].flatMap(declaredPgUniqueConstraints),
+		(constraint) => constraint.table,
+	);
+
 	// 1. Tables that exist in schema but not in DB → create_table
 	for (const [name, schemaTable] of schemaTables) {
 		const readdress = declaredReaddresses.get(name);
@@ -548,6 +574,11 @@ export function compareSchemata(
 					meta: { fk },
 				});
 			}
+			changes.push(
+				...declaredPgUniqueConstraints(schemaTable).map(
+					addUniqueConstraintChange,
+				),
+			);
 			// Emit indexes for new table (phase 11, after FK phase 9)
 			for (const idx of schemaTable.indexes) {
 				changes.push({
@@ -623,11 +654,17 @@ export function compareSchemata(
 				: (liveFactsByTable.get(name) ?? []),
 			namedLogicalPlan,
 		);
+		const uniqueConstraints = compareUniqueConstraints(
+			schemaTable,
+			liveUniqueByTable.get(name) ?? [],
+		);
+		changes.push(...uniqueConstraints.mismatches);
 		compareIndexes(
 			schemaTable,
 			dbTable,
 			changes,
 			indexMatches,
+			uniqueConstraints.missing,
 			automaticByTable.get(name) ?? [],
 			namespace,
 			options?.tolerateAdoptedLookups?.has(name) ?? false,
@@ -1817,6 +1854,7 @@ function compareIndexes(
 	db: TableIR,
 	changes: SchemaChange[],
 	indexMatches: { table: string; declared: IndexIR; live: IndexIR }[],
+	missingConstraints: readonly PgObservedUniqueConstraint[],
 	automatic: readonly PgAutomaticIndex[],
 	namespace: PgIndexInventory | undefined,
 	tolerateLookup: boolean,
@@ -1976,12 +2014,38 @@ function compareIndexes(
 			.map((col) => col.name),
 	);
 
+	// A unique index that no declaration uses and that holds a missing constraint's key is
+	// reported with that constraint, not dropped.
+	const declaredIndexNames = new Set(
+		schema.indexes.map((index) => indexReplacementKey(schema.name, index)),
+	);
+	const keptUniqueIndexes = new Set<IndexIR>();
+	for (const constraint of missingConstraints) {
+		const holding = unmatchedDbIndexes.flatMap(({ index, matched }) =>
+			!matched &&
+			!declaredIndexNames.has(indexReplacementKey(schema.name, index)) &&
+			uniqueIndexHolds(index, constraint)
+				? [index]
+				: [],
+		);
+		for (const index of holding) keptUniqueIndexes.add(index);
+		changes.push(
+			holding.length === 0
+				? addUniqueConstraintChange(constraint)
+				: uniqueIndexMismatch(constraint, holding),
+		);
+	}
+
 	const pendingDrops: PendingIndexDrop[] = [];
 	const allowedLookups = new Set(
 		automatic.filter((item) => item.retained).map((item) => item.column),
 	);
 	for (const { index: idx, matched } of unmatchedDbIndexes) {
-		if (matched || isAutoUniqueIndex(schema.name, idx, autoUniqueIndexColumns))
+		if (
+			matched ||
+			keptUniqueIndexes.has(idx) ||
+			isAutoUniqueIndex(schema.name, idx, autoUniqueIndexColumns)
+		)
 			continue;
 		const fact =
 			idx.name === undefined ? undefined : namespace?.indexes.get(idx.name);
@@ -2910,6 +2974,7 @@ function buildSummary(changes: readonly SchemaChange[]): DiffSummary {
 			case 'add_primary_key':
 			case 'add_foreign_key':
 			case 'add_check_constraint':
+			case 'add_unique_constraint':
 				constraints.added++;
 				break;
 			case 'drop_primary_key':

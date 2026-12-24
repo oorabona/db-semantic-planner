@@ -79,6 +79,7 @@ export {
 	type SchemaColumnType,
 	type SchemaDefinition,
 	type SchemaTableOptions,
+	type SchemaUniqueConstraintOptions,
 	type SelfRefRoles,
 	schema,
 	type TableDef,
