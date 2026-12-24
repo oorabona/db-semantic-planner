@@ -1151,7 +1151,7 @@ describe('canonicalizeCheckConstraints', () => {
 				table: 'jobs',
 				constraint: 'jobs_status_check',
 				message: expect.stringContaining(
-					'Could not canonicalize one CHECK constraint',
+					'Could not canonicalize CHECK constraint "jobs_status_check" on table "jobs"',
 				),
 			}),
 		]);
@@ -1243,7 +1243,7 @@ describe('canonicalizeCheckConstraints', () => {
 			expect.objectContaining({
 				constraint: 'jobs_status_check',
 				message: expect.stringContaining(
-					'Could not canonicalize one CHECK constraint',
+					'Could not canonicalize CHECK constraint "jobs_status_check" on table "jobs"',
 				),
 			}),
 		]);
@@ -1732,7 +1732,9 @@ describe('canonicalizeCheckConstraints', () => {
 			{ name: 'users_age_check', expression: 'age > 0' },
 		]);
 		expect(warnings).toEqual([
-			expect.stringContaining('Could not canonicalize one CHECK constraint'),
+			expect.stringContaining(
+				'Could not canonicalize CHECK constraint "users_age_check" on table "users"',
+			),
 		]);
 		expect(warnings[0]).toContain('best-effort raw string comparison');
 		expect(client.tempTables.size).toBe(0);
@@ -1776,7 +1778,7 @@ describe('canonicalizeCheckConstraints', () => {
 		}
 		expect(warning.mock.calls).toEqual([
 			[
-				'Warning: Could not canonicalize one CHECK constraint with PostgreSQL; falling back to best-effort raw string comparison. Inspect the warning table and constraint fields for its identity. Reason: permission denied to create temporary tables',
+				'Warning: Could not canonicalize CHECK constraint "users_age_check" on table "users" with PostgreSQL; falling back to best-effort raw string comparison. Reason: permission denied to create temporary tables',
 			],
 		]);
 	});
@@ -1862,7 +1864,7 @@ describe('canonicalizeCheckConstraints', () => {
 				table: 'users',
 				constraint: 'users_age_check',
 				message: expect.stringContaining(
-					'Could not canonicalize one CHECK constraint',
+					'Could not canonicalize CHECK constraint "users_age_check" on table "users"',
 				),
 			}),
 		]);
@@ -2178,7 +2180,9 @@ describe('canonicalizeCheckConstraints', () => {
 				{ canonicalizeCheckConstraints: false },
 			);
 			expect(warn).toHaveBeenCalledWith(
-				expect.stringContaining('Could not canonicalize one column default'),
+				expect.stringContaining(
+					'Could not canonicalize the default of column "state\\tdefault" on table "jobs\\nwarning"',
+				),
 			);
 			expect(warn).toHaveBeenCalledWith(
 				expect.stringContaining('database\\nerror\\u001b[2J'),
@@ -2566,6 +2570,9 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 			expect.objectContaining({
 				kind: 'index_predicate',
 				outcome: 'rejected',
+				message: expect.stringContaining(
+					'Could not canonicalize the predicate of index "idx_jobs_payload_digest" on table "jobs" with PostgreSQL; the live migration is refused. Reason: ',
+				),
 			}),
 		);
 		expect(client.statements).not.toContainEqual(
@@ -4172,7 +4179,9 @@ describe('canonicalizeExpressionSurfaces column defaults', () => {
 				(scratch) => canonicalizeExpressionSurfaces(scratch, desired, database),
 			);
 			expect(warning).toHaveBeenCalledWith(
-				expect.stringContaining('Could not canonicalize one column default'),
+				expect.stringContaining(
+					'Could not canonicalize the default of column "state" on table "jobs"',
+				),
 			);
 			expect(consoleWarning).not.toHaveBeenCalled();
 		} finally {
