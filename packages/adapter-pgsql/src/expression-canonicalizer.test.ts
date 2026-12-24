@@ -32,6 +32,7 @@ import {
 	isEngineCanonicalSqlDefault,
 	markEngineCanonicalCheck,
 } from './expression-provenance.js';
+import { pgGroupedTextSender } from './grouped-text.js';
 import * as namingPlugin from './naming-plugin.js';
 import { PgAdapter } from './pgsql-adapter.js';
 import { createPgPhysicalModel } from './physical-model/index.js';
@@ -577,6 +578,48 @@ function createdTempTableNames(client: FakePgClient): string[] {
 	}
 	return names;
 }
+
+describe('a text of several scratch statements', () => {
+	const text =
+		'CREATE TEMP TABLE a (id integer); CREATE TEMP TABLE b (id integer)';
+
+	/** The scratch scope of a client that answers `text` with these commands. */
+	async function send(
+		commands: readonly string[],
+		how: (scratch: PgAdapter) => Promise<unknown>,
+	): Promise<void> {
+		const client = new FakePgClient();
+		const query = client.query.bind(client);
+		client.query = (async (sql: string, parameters?: readonly unknown[]) =>
+			sql === text
+				? commands.map((command) => ({ ...fakeQueryResult([]), command }))
+				: query(sql, parameters)) as typeof client.query;
+		await adapterForPool(new FakePgPool(client)).withScratchScope((scratch) =>
+			how(scratch as unknown as PgAdapter),
+		);
+	}
+	const grouped = (scratch: PgAdapter) =>
+		pgGroupedTextSender(scratch)?.(text) ??
+		Promise.reject(new Error('no sender'));
+
+	it('is accepted from the comparison only', async () => {
+		const created = ['CREATE', 'CREATE'];
+		await expect(send(created, grouped)).resolves.toBeUndefined();
+		await expect(
+			send(created, (scratch) => scratch.executeRaw(text)),
+		).rejects.toThrow('multi-command raw call');
+	});
+
+	it('is refused when one of its commands ended the transaction', async () => {
+		await expect(send(['CREATE', 'COMMIT'], grouped)).rejects.toThrow('COMMIT');
+	});
+
+	it('has no way through outside a scratch scope', () => {
+		expect(
+			pgGroupedTextSender(adapterForPool(new FakePgPool(new FakePgClient()))),
+		).toBeUndefined();
+	});
+});
 
 describe('canonicalizeCheckConstraints', () => {
 	it('refuses an enum key/name mismatch before scratch enum staging', async () => {

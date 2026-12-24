@@ -94,6 +94,11 @@ export class ExpressionGroupError extends Error {
 	}
 }
 
+/**
+ * The cast to `regclass` refuses the whole read when a scratch table is missing.
+ * That happens when an authored default leaves a quote open and a later one
+ * closes it: PostgreSQL accepts the text, but the statements between are lost.
+ */
 const GROUPED_READ = `SELECT wanted.position::integer AS position, rendered.text
    FROM ROWS FROM (
           pg_catalog.unnest($1::pg_catalog.text[]),
@@ -203,18 +208,14 @@ export class ExpressionGroups {
 			else table.push(request);
 		}
 		const phase = first ? 'declared texts' : 'reading back';
-		const all = [...byTable.values()];
-		if (
-			all.length > 0 &&
-			!(await this.sendText(all.flat(), phase)) &&
-			all.length > 1
-		)
-			for (const table of all) await this.sendText(table, phase);
-		await this.read(
-			requests.filter((request) =>
-				request.statements.every(this.held.hasPassed),
-			),
-		);
+		const refused = new Set<string>();
+		const all = [...byTable.values()].flat();
+		if (all.length > 0 && !(await this.sendText(all, phase)))
+			for (const [table, own] of byTable)
+				if (byTable.size === 1 || !(await this.sendText(own, phase)))
+					refused.add(table);
+		// The steps of a refused table ask PostgreSQL for all their texts anyway.
+		await this.read(requests.filter(({ table }) => !refused.has(table)));
 	}
 
 	/** Send the scratch statements in one text; false when PostgreSQL refuses it. */

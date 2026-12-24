@@ -582,6 +582,33 @@ claims it, can still refuse that apply. A literal or a type with a required `mod
 [ADR 0008](https://github.com/oorabona/db-semantic-planner/blob/main/docs/adr/0008-convergence-program.md)
 records the decision.
 
+### What a check costs
+
+PostgreSQL itself renders the CHECKs, the defaults and the predicates of partial indexes before they
+are compared. The expressions of all tables are sent together, so on an up-to-date schema the number
+of queries of this comparison depends on the kinds of expressions the schema holds, not on the number
+of tables. Planning an apply and comparing with `dbsp verify` work the same way. The reads of the
+ledger that follow still take about eight queries per table.
+
+The comparison sends more queries when:
+
+- **PostgreSQL refuses an expression.** Each check then sends up to four more queries per table for
+  each of the two rounds of expressions, and compares the table with the refused expression one
+  expression at a time. The warning `Could not canonicalize …` names the table and the CHECK, column
+  or index to correct.
+- **The role may not create temporary tables.** Nothing is sent together, and the warnings and
+  refusals are the usual ones.
+- **There is work to do.** Differences, objects without a ledger record and application steps have
+  queries of their own. The first check of a schema you adopt is therefore slower than the next ones.
+
+If PostgreSQL stops the comparison for another reason, such as a timeout or a cancellation, the call
+fails at once. The error says how many expressions were sent together, not which one was running.
+
+An event trigger sees this work. `TimeZone`, `DateStyle`, `IntervalStyle`, `search_path` and
+`standard_conforming_strings` are put back after each statement on a temporary table. A trigger that
+changes another setting can change what is compared, and one that reads the text of the running query,
+with `current_query()` for example, sees many statements at once.
+
 ## Application steps
 
 Work the model cannot declare (a backfill, a function or trigger you maintain yourself, dropping an

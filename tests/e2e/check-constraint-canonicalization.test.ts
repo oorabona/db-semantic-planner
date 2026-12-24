@@ -1646,6 +1646,1149 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 		}
 	});
 
+	describe('expressions of several tables sent together (#1950)', () => {
+		/** The suite can also run with every statement sent alone, as before. */
+		const SENT_ALONE = 'DBSP_TEST_WITHOUT_GROUPS';
+		const itGrouped = it.skipIf(process.env[SENT_ALONE] === '1');
+
+		const authored = "status IN ('open', 'closed')";
+		const once =
+			"((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[]))";
+
+		type IndexText = { readonly where?: string; readonly expression?: string };
+
+		interface TableInput {
+			readonly checks?: Readonly<Record<string, string>>;
+			readonly predicates?: Readonly<Record<string, string>>;
+			readonly defaults?: Readonly<Record<string, string>>;
+			readonly types?: Readonly<Record<string, ColumnIR['type']>>;
+			readonly parent?: string;
+			readonly index?: true;
+		}
+
+		function modelOf(
+			inputs: Readonly<Record<string, TableInput>>,
+			sequences: readonly string[] = [],
+		): ModelIR {
+			return new ModelIRImpl(
+				new Map(
+					Object.entries(inputs).map(([name, input]): [string, TableIR] => {
+						const types = {
+							id: 'integer',
+							status: 'string',
+							amount: 'integer',
+							...input.types,
+						} as Record<string, ColumnIR['type']>;
+						return [
+							name,
+							{
+								name,
+								columns: Object.entries(types).map(([column, type]) => ({
+									...makeCol(column, type),
+									...(input.defaults?.[column] === undefined
+										? {}
+										: { default: { sql: input.defaults[column] } }),
+								})),
+								primaryKey: 'id',
+								foreignKeys:
+									input.parent === undefined
+										? []
+										: [
+												{
+													name: `${name}_amount_fkey`,
+													columns: ['amount'],
+													references: { table: input.parent, columns: ['id'] },
+												},
+											],
+								indexes: [
+									...Object.entries(input.predicates ?? {}).map(
+										([index, where]) => ({
+											name: index,
+											columns: ['id'],
+											where,
+										}),
+									),
+									...(input.index
+										? [{ name: `${name}_status_index`, columns: ['status'] }]
+										: []),
+								],
+								checkConstraints: Object.entries(input.checks ?? {}).map(
+									([check, expression]) => ({ name: check, expression }),
+								),
+							},
+						];
+					}),
+				),
+				new Map(),
+				undefined,
+				undefined,
+				new Map(sequences.map((name) => [name, { name }])),
+			);
+		}
+
+		const create = async (model: ModelIR) =>
+			executeDdl(pool, generateDDL(model, { schemaName: SCHEMA }));
+
+		interface Session {
+			readonly client: pg.PoolClient;
+			readonly adapter: ReturnType<typeof createPgAdapter>;
+			/** Every query of the connection, in order. */
+			readonly sent: string[];
+			readonly notices: string[];
+			/** Have PostgreSQL answer matching queries with this SQLSTATE. */
+			refuse(matching: (sql: string) => boolean, code: string): void;
+		}
+
+		async function onSession<T>(
+			work: (session: Session) => Promise<T>,
+			connectionString = process.env.DATABASE_URL!,
+		): Promise<T> {
+			const own = new pg.Pool({ connectionString, max: 1 });
+			const client = await own.connect();
+			const sent: string[] = [];
+			const notices: string[] = [];
+			const refused: { matching: (sql: string) => boolean; code: string }[] =
+				[];
+			client.on('notice', ({ message }) => notices.push(message ?? ''));
+			const query = client.query.bind(client) as (
+				...args: unknown[]
+			) => unknown;
+			client.query = ((...args: unknown[]) => {
+				const first = args[0] as string | { readonly text: string };
+				const sql = typeof first === 'string' ? first : first.text;
+				sent.push(sql);
+				const refusal = refused.find(({ matching }) => matching(sql));
+				return refusal === undefined
+					? query(...args)
+					: query(
+							`DO $$ BEGIN RAISE EXCEPTION 'refused with ${refusal.code}' USING ERRCODE = '${refusal.code}'; END $$`,
+						);
+			}) as typeof client.query;
+			try {
+				return await work({
+					client,
+					sent,
+					notices,
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+					refuse: (matching, code) => refused.push({ matching, code }),
+				});
+			} finally {
+				client.release(true);
+				await own.end();
+			}
+		}
+
+		const holdsSeveralStatements = (sql: string) =>
+			/CREATE TEMP/u.test(sql) && sql.includes(';\n');
+		const isGroupedRead = (sql: string) =>
+			sql.includes('WITH ORDINALITY AS wanted');
+		const isScratch = (sql: string) => /CREATE TEMP/u.test(sql);
+
+		type CompareOptions = Partial<
+			Parameters<typeof comparePgDatabaseSchema>[2]
+		>;
+
+		/** What a caller sees: the differences, the pairs, the warnings, the error. */
+		async function outcome(
+			on: Session['adapter'],
+			desired: ModelIR,
+			options: CompareOptions = {},
+		) {
+			const warnings: string[] = [];
+			const common = {
+				schema: SCHEMA,
+				ignoreUnmanagedExtensions: true,
+				onWarning: (message: string) => {
+					warnings.push(message);
+				},
+				...options,
+			};
+			try {
+				const diff = await comparePgDatabaseSchema(on, desired, common);
+				return { changes: diff.changes, matches: diff.matches, warnings };
+			} catch (error) {
+				const { name, message, table, constraints, column, ...rest } =
+					error as Error & Record<string, unknown>;
+				const rejected = (
+					rest.rejectedPredicates as
+						| readonly { side: string; table: string; index: string }[]
+						| undefined
+				)?.map((one) => [one.side, one.table, one.index]);
+				const causes: string[] = [];
+				for (
+					let at = rest.cause ?? (error as Error).cause;
+					at instanceof Error;
+					at = at.cause
+				)
+					causes.push(at.message);
+				return {
+					warnings,
+					error: {
+						name,
+						message,
+						table,
+						constraints,
+						column,
+						rejected,
+						causes,
+					},
+				};
+			}
+		}
+
+		async function sentAlone<T>(work: () => Promise<T>): Promise<T> {
+			vi.stubEnv(SENT_ALONE, '1');
+			try {
+				return await work();
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		}
+
+		/** Compare on one connection, then again with every statement sent alone. */
+		async function bothWays(
+			session: Session,
+			desired: ModelIR,
+			options: CompareOptions = {},
+		) {
+			const from = session.sent.length;
+			const together = await outcome(session.adapter, desired, options);
+			const sent = session.sent.slice(from);
+			const alone = await sentAlone(() =>
+				outcome(session.adapter, desired, options),
+			);
+			expect(together).toEqual(alone);
+			return {
+				...together,
+				sent,
+				sentAlone: session.sent.slice(from + sent.length),
+			};
+		}
+
+		const kinds = (result: {
+			readonly changes?: readonly { kind: string }[];
+		}) => result.changes?.map(({ kind }) => kind).sort();
+
+		/** Event triggers that change four settings of the session, on both events. */
+		async function withSettingTriggers<T>(work: () => Promise<T>): Promise<T> {
+			const handler = `public.dbsp_1950_change_settings`;
+			await pool.query(`
+				CREATE FUNCTION ${handler}() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
+					IF current_setting('application_name') <> 'dbsp_1950' THEN RETURN; END IF;
+					RAISE NOTICE 'fired %', TG_EVENT;
+					PERFORM set_config('TimeZone', 'America/New_York', false),
+						set_config('DateStyle', 'SQL, MDY', false),
+						set_config('IntervalStyle', 'iso_8601', false),
+						set_config('search_path', 'public', false),
+						set_config('standard_conforming_strings', 'off', false);
+				END $$;
+				CREATE EVENT TRIGGER dbsp_1950_end ON ddl_command_end EXECUTE FUNCTION ${handler}();
+				CREATE EVENT TRIGGER dbsp_1950_drop ON sql_drop EXECUTE FUNCTION ${handler}()`);
+			try {
+				return await work();
+			} finally {
+				await pool.query(`
+					DROP EVENT TRIGGER IF EXISTS dbsp_1950_end;
+					DROP EVENT TRIGGER IF EXISTS dbsp_1950_drop;
+					DROP FUNCTION IF EXISTS ${handler}()`);
+			}
+		}
+
+		const FOUR_SETTINGS = `SELECT current_setting('TimeZone') AS zone,
+			current_setting('DateStyle') AS dates, current_setting('IntervalStyle') AS intervals,
+			current_setting('search_path') AS path, current_setting('standard_conforming_strings') AS strings,
+			pg_backend_pid() AS pid`;
+
+		describe('the number of queries of an up-to-date schema', () => {
+			const upToDate = (tables: number, list: string, flag: string) => {
+				const names = Array.from({ length: tables }, (_, at) => `orders_${at}`);
+				return modelOf(
+					Object.fromEntries(
+						names.map((name, at): [string, TableInput] => [
+							name,
+							{
+								parent: names[(at + 1) % tables]!,
+								index: true,
+								types: { flag: 'boolean' },
+								checks: {
+									[`${name}_amount_check`]: 'amount >= 0',
+									[`${name}_status_check`]: list,
+								},
+								defaults: { amount: '1 + 1', flag },
+								predicates: {
+									[`${name}_status_partial`]: list,
+									[`${name}_amount_partial`]: 'amount > 10',
+								},
+							},
+						]),
+					),
+					names.map((name) => `${name}_numbers`),
+				);
+			};
+			const flag = "('a'::varchar IN ('a', 'b'))";
+			const flagOnce =
+				"(('a'::character varying)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]))";
+
+			async function queries(
+				tables: number,
+				live: readonly [string, string],
+			): Promise<number> {
+				await dropSchema(SCHEMA);
+				await createSchema(SCHEMA);
+				await create(upToDate(tables, ...live));
+				return onSession(async ({ client, adapter: on, sent }) => {
+					await client.query("SET application_name = 'dbsp_1950'");
+					const from = sent.length;
+					const result = await outcome(on, upToDate(tables, authored, flag));
+					expect(result).toMatchObject({ changes: [], warnings: [] });
+					return sent.length - from;
+				});
+			}
+
+			itGrouped('is the same for 2 and for 12 tables', async () => {
+				const two = await queries(2, [authored, flag]);
+				expect(await queries(12, [authored, flag])).toBe(two);
+				expect(two).toBeLessThanOrEqual(60);
+			});
+
+			itGrouped('is the same when the expressions are read back', async () => {
+				const two = await queries(2, [once, flagOnce]);
+				expect(await queries(12, [once, flagOnce])).toBe(two);
+				expect(two).toBeLessThanOrEqual(60);
+			});
+
+			itGrouped('is the same under event triggers', () =>
+				withSettingTriggers(async () => {
+					const two = await queries(2, [once, flagOnce]);
+					expect(await queries(12, [once, flagOnce])).toBe(two);
+					expect(two).toBeLessThanOrEqual(60);
+				}),
+			);
+
+			itGrouped(
+				'grows by at most four queries per table when one CHECK is always refused',
+				async () => {
+					const measure = async (tables: number) => {
+						await dropSchema(SCHEMA);
+						await createSchema(SCHEMA);
+						const inputs = (refused: boolean, list: string) =>
+							modelOf(
+								Object.fromEntries(
+									Array.from({ length: tables }, (_, at) => [
+										`orders_${at}`,
+										{
+											checks: {
+												[`orders_${at}_check`]:
+													at === 0
+														? refused
+															? 'missing_function(amount) > 0'
+															: 'amount > 0'
+														: at === 1
+															? list
+															: 'amount > 0',
+											},
+										},
+									]),
+								),
+							);
+						await create(inputs(false, once));
+						return onSession(async (session) => {
+							const result = await bothWays(session, inputs(true, authored));
+							expect(kinds(result)).toEqual([
+								'add_check_constraint',
+								'drop_check_constraint',
+							]);
+							expect(result.warnings).toEqual([
+								expect.stringContaining(
+									'CHECK constraint "orders_0_check" on table "orders_0"',
+								),
+							]);
+							return [result.sent.length, result.sentAlone.length] as const;
+						});
+					};
+					const [one, oneAlone] = await measure(1);
+					const [two, twoAlone] = await measure(2);
+					const [twelve, twelveAlone] = await measure(12);
+					expect([oneAlone, twoAlone, twelveAlone]).toEqual([46, 94, 304]);
+					expect([one, two, twelve]).toEqual([51, 76, 116]);
+					expect(two).toBeLessThan(twoAlone);
+					expect(twelve).toBeLessThan(twelveAlone);
+					expect(twelve - two).toBeLessThanOrEqual(40);
+				},
+			);
+		});
+
+		it('keeps for each table its own rendering of one CHECK text', () =>
+			onSession(async (session) => {
+				const text = "status <> 'x'";
+				const inputs = (first: string, second: string) =>
+					modelOf({
+						orders: { checks: { orders_check: first } },
+						items: {
+							types: { status: 'text' },
+							checks: { items_check: second },
+						},
+					});
+				await create(inputs(text, text));
+				const same = await bothWays(session, inputs(text, text));
+				expect(same).toMatchObject({ changes: [], warnings: [] });
+				const changed = await bothWays(session, inputs(text, "status <> 'y'"));
+				expect(changed.changes).toMatchObject([
+					{ kind: 'drop_check_constraint', table: 'items' },
+					{ kind: 'add_check_constraint', table: 'items' },
+				]);
+			}));
+
+		it('reads a live CHECK again at the next comparison', () =>
+			onSession(async ({ adapter: on }) => {
+				const desired = modelOf({
+					orders: { checks: { orders_check: 'amount > 0' } },
+					items: { checks: { items_check: 'amount > 0' } },
+				});
+				await create(desired);
+				expect(kinds(await outcome(on, desired))).toEqual([]);
+				await pool.query(`
+					ALTER TABLE ${SCHEMA}.items DROP CONSTRAINT items_check,
+						ADD CONSTRAINT items_check CHECK (amount > 1)`);
+				expect(kinds(await outcome(on, desired))).toEqual([
+					'add_check_constraint',
+					'drop_check_constraint',
+				]);
+			}));
+
+		it('keeps semicolons inside the expressions that hold them', () =>
+			onSession(async (session) => {
+				const desired = modelOf({
+					orders: {
+						checks: {
+							orders_dollar_check: 'status <> $q$;$q$',
+							orders_escape_check: "status <> E'\\';'",
+							orders_amount_check: 'amount > 0',
+						},
+						defaults: { status: "'a' || 'b'" },
+						predicates: { orders_semicolon_index: 'status <> $q$;$q$' },
+					},
+					items: { checks: { items_check: 'amount > 0' } },
+				});
+				await create(desired);
+				expect(await bothWays(session, desired)).toMatchObject({
+					changes: [],
+					warnings: [],
+				});
+			}));
+
+		it('matches expressions by name, not by order', () =>
+			onSession(async (session) => {
+				const input = (first: string, second: string): TableInput => ({
+					checks: { a_check: first, b_check: second },
+					defaults: { status: "'a' || 'b'", amount: '1 + 1' },
+					predicates: { a_index: 'amount > 1', b_index: 'amount > 2' },
+				});
+				await create(modelOf({ orders: input('amount > 3', 'amount > 4') }));
+				const reversed: TableInput = {
+					checks: { b_check: 'amount > 4', a_check: 'amount > 3' },
+					defaults: { amount: '1 + 1', status: "'a' || 'b'" },
+					predicates: { b_index: 'amount > 2', a_index: 'amount > 1' },
+				};
+				expect(
+					kinds(await bothWays(session, modelOf({ orders: reversed }))),
+				).toEqual([]);
+				const exchanged = await bothWays(
+					session,
+					modelOf({ orders: input('amount > 4', 'amount > 3') }),
+				);
+				expect(
+					exchanged.changes?.map(({ kind, details }) => `${kind}: ${details}`),
+				).toEqual([
+					'drop_check_constraint: Drop CHECK constraint "a_check" (expression changed)',
+					'add_check_constraint: Add CHECK constraint "a_check" CHECK ((amount > 4))',
+					'drop_check_constraint: Drop CHECK constraint "b_check" (expression changed)',
+					'add_check_constraint: Add CHECK constraint "b_check" CHECK ((amount > 3))',
+				]);
+			}));
+
+		it('pairs two indexes whose predicates were exchanged', () =>
+			onSession(async (session) => {
+				const input = (first: string, second: string) =>
+					modelOf({
+						orders: { predicates: { a_index: first, b_index: second } },
+						items: { predicates: { items_index: 'amount > 0' } },
+					});
+				await create(input('amount > 1', 'amount > 2'));
+				const result = await bothWays(
+					session,
+					input('amount > 2', 'amount > 1'),
+				);
+				expect(
+					result.matches?.indexes.map(({ declared, live }) => [
+						declared.name,
+						live.name,
+					]),
+				).toEqual([
+					['a_index', 'b_index'],
+					['b_index', 'a_index'],
+					['items_index', 'items_index'],
+				]);
+				if (process.env[SENT_ALONE] !== '1')
+					expect(result.sent.filter(isScratch)).toHaveLength(2);
+			}));
+
+		it('reports only the text that no second reading makes equal', () =>
+			onSession(async (session) => {
+				await create(
+					modelOf({
+						orders: {
+							checks: { a_check: once, b_check: 'amount > 1' },
+						},
+						items: { checks: { items_check: once } },
+					}),
+				);
+				const result = await bothWays(
+					session,
+					modelOf({
+						orders: { checks: { a_check: authored, b_check: 'amount > 2' } },
+						items: { checks: { items_check: authored } },
+					}),
+				);
+				expect(
+					result.changes?.map(({ kind, details }) => `${kind}: ${details}`),
+				).toEqual([
+					'drop_check_constraint: Drop CHECK constraint "b_check" (expression changed)',
+					'add_check_constraint: Add CHECK constraint "b_check" CHECK ((amount > 2))',
+				]);
+			}));
+
+		it('names the refused CHECK and leaves the transaction of the caller usable', () =>
+			onSession(async (session) => {
+				const inputs = (check: string) =>
+					modelOf({
+						orders: { checks: { orders_check: once } },
+						items: { checks: { items_check: check } },
+						parts: { checks: { parts_check: 'amount > 0' } },
+					});
+				await create(inputs('amount > 0'));
+				const { client } = session;
+				await client.query(`SET search_path = ${SCHEMA}, public`);
+				await client.query('BEGIN');
+				await client.query('CREATE TEMP TABLE kept (id integer)');
+				const desired = inputs('missing_function(amount) > 0');
+				const result = await bothWays(session, desired);
+				expect(kinds(result)).toEqual([
+					'add_check_constraint',
+					'drop_check_constraint',
+				]);
+				expect(result.warnings).toEqual([
+					'Could not canonicalize CHECK constraint "items_check" on table "items" with PostgreSQL; falling back to best-effort raw string comparison. Reason: function missing_function(integer) does not exist',
+				]);
+				const { rows } = await client.query(`
+					SELECT current_setting('search_path') AS path,
+						(SELECT array_agg(relname::text) FROM pg_class
+						  WHERE relnamespace = pg_my_temp_schema()) AS scratch`);
+				expect(rows).toEqual([
+					{ path: `${SCHEMA}, public`, scratch: ['kept'] },
+				]);
+				await client.query('COMMIT');
+			}));
+
+		it('names the first refusal of the usual order in strict mode', () =>
+			onSession(async (session) => {
+				const inputs = (value: string, check: string) =>
+					modelOf({
+						orders: { defaults: { amount: value } },
+						items: { checks: { items_check: check } },
+					});
+				await create(inputs('1', 'amount > 0'));
+				const strict = { requireExpressionCanonicalization: true };
+				const both = await bothWays(
+					session,
+					inputs('missing_default()', 'missing_check(amount)'),
+					strict,
+				);
+				expect(both.error).toMatchObject({
+					name: 'CheckConstraintCanonicalizationError',
+					table: 'items',
+					constraints: ['items_check'],
+				});
+				const one = await bothWays(
+					session,
+					inputs('missing_default()', 'amount > 0'),
+					strict,
+				);
+				expect(one.error).toMatchObject({
+					name: 'ColumnDefaultCanonicalizationError',
+					table: 'orders',
+					column: 'amount',
+				});
+			}));
+
+		it('names a default with an unclosed quote when the next table closes it', () =>
+			onSession(async (session) => {
+				const inputs = (first: string, second: string) =>
+					modelOf({
+						orders: { defaults: { status: first } },
+						items: { defaults: { status: second } },
+					});
+				await create(inputs("'open'", "'closed'"));
+				const result = await bothWays(session, inputs("'open", "closed'"));
+				expect(result.error).toMatchObject({
+					name: 'ColumnDefaultCanonicalizationError',
+					table: 'orders',
+					column: 'status',
+				});
+			}));
+
+		it('keeps the authored text of every predicate when one is refused', () =>
+			onSession(async (session) => {
+				const inputs = (first: string, second: string) =>
+					modelOf({
+						orders: { predicates: { orders_index: first } },
+						items: { predicates: { items_index: second } },
+					});
+				await create(inputs('amount > 0', 'amount > 0'));
+				const result = await bothWays(
+					session,
+					inputs('amount > 1', 'missing_function(amount)'),
+				);
+				expect(result.error).toMatchObject({
+					name: 'IndexPredicateCanonicalizationError',
+					rejected: [
+						['desired', 'items', 'items_index'],
+						['database', 'items', 'items_index'],
+						['database', 'orders', 'orders_index'],
+					],
+				});
+			}));
+
+		it('still compares the CHECKs of a table to create', () =>
+			onSession(async (session) => {
+				await pool.query(`CREATE TABLE ${SCHEMA}.orders (id integer)`);
+				const desired = modelOf({
+					items: {
+						checks: {
+							items_state_check: `'new'::${SCHEMA}.item_state = 'new'`,
+							items_check: 'missing_function(amount)',
+						},
+					},
+				});
+				const withEnum = new ModelIRImpl(
+					desired.tables as Map<string, TableIR>,
+					new Map(),
+					new Map([
+						['item_state', { name: 'item_state', values: ['new', 'old'] }],
+					]),
+				);
+				const result = await bothWays(session, withEnum, {
+					ignoreUnmanagedTables: true,
+				} as CompareOptions);
+				expect(kinds(result)).toEqual([
+					'add_check_constraint',
+					'add_check_constraint',
+					'create_enum',
+					'create_table',
+					'drop_table',
+				]);
+				expect(result.warnings).toEqual([
+					'Could not canonicalize CHECK constraint "items_check" on table "items" with PostgreSQL; falling back to best-effort raw string comparison. Reason: function missing_function(integer) does not exist',
+				]);
+			}));
+
+		itGrouped('compares one by one when several statements are refused', () =>
+			onSession(async (session) => {
+				await create(
+					modelOf({
+						orders: { checks: { orders_check: once } },
+						items: { checks: { items_check: 'amount > 1' } },
+					}),
+				);
+				session.refuse(holdsSeveralStatements, '42601');
+				const result = await bothWays(
+					session,
+					modelOf({
+						orders: { checks: { orders_check: authored } },
+						items: { checks: { items_check: 'amount > 2' } },
+					}),
+				);
+				expect(result.sent.filter(holdsSeveralStatements)).toHaveLength(3);
+				expect(result).toMatchObject({ warnings: [] });
+				expect(kinds(result)).toEqual([
+					'add_check_constraint',
+					'drop_check_constraint',
+				]);
+			}),
+		);
+
+		itGrouped(
+			'reads one by one when the read of several texts is refused',
+			() =>
+				onSession(async (session) => {
+					await create(
+						modelOf({
+							orders: { checks: { orders_check: once } },
+							items: { checks: { items_check: 'amount > 1' } },
+						}),
+					);
+					session.refuse(isGroupedRead, '42501');
+					const result = await bothWays(
+						session,
+						modelOf({
+							orders: { checks: { orders_check: authored } },
+							items: { checks: { items_check: 'amount > 2' } },
+						}),
+					);
+					expect(result.sent.some(isGroupedRead)).toBe(true);
+					expect(kinds(result)).toEqual([
+						'add_check_constraint',
+						'drop_check_constraint',
+					]);
+				}),
+		);
+
+		it('reports a refused read of a live predicate', () =>
+			onSession(async (session) => {
+				const desired = modelOf({
+					orders: { predicates: { orders_index: 'amount > 0' } },
+					items: { predicates: { items_index: 'amount > 0' } },
+				});
+				await create(desired);
+				session.refuse(
+					(sql) => isGroupedRead(sql) || /pg_get_expr\(ix\.indpred/u.test(sql),
+					'42501',
+				);
+				const result = await bothWays(session, desired, {
+					requireExpressionCanonicalization: true,
+				});
+				expect(result.error).toMatchObject({
+					name: 'error',
+					message: 'refused with 42501',
+				});
+			}));
+
+		describe('when PostgreSQL stops the text', () => {
+			const desired = () =>
+				modelOf({
+					orders: { checks: { a_check: 'amount > 0', b_check: 'amount > 1' } },
+					items: { checks: { items_check: 'amount > 0' } },
+				});
+
+			itGrouped.each([
+				['a lock timeout', '55P03'],
+				['a cancellation', '57014'],
+			])('reports %s and sends nothing more', (_name, code) =>
+				onSession(async (session) => {
+					await create(desired());
+					session.refuse(holdsSeveralStatements, code);
+					const result = await outcome(session.adapter, desired());
+					expect(result.error?.message).toBe(
+						`PostgreSQL stopped the comparison of expressions (declared texts, 3 expression(s) sent together). Reason: refused with ${code}`,
+					);
+					expect(session.sent.filter(isScratch)).toHaveLength(1);
+				}),
+			);
+
+			itGrouped('reports a failed rollback with its first error', () =>
+				onSession(async (session) => {
+					await create(desired());
+					session.refuse(holdsSeveralStatements, '42601');
+					let texts = 0;
+					session.refuse((sql) => {
+						texts = session.sent.filter(holdsSeveralStatements).length;
+						return texts > 0 && sql.startsWith('ROLLBACK TO SAVEPOINT');
+					}, 'XX000');
+					const result = await outcome(session.adapter, desired());
+					expect(result.error).toMatchObject({
+						name: 'ExpressionGroupError',
+						causes: [
+							'PostgreSQL transaction cleanup failed: savepoint cleanup failed after the transaction body failed; the caller transaction may now be in an unknown state: current transaction is aborted, commands ignored until end of transaction block. The original failure is available as cause.',
+							'refused with 42601',
+						],
+					});
+					expect(session.sent.filter(isScratch)).toHaveLength(1);
+				}),
+			);
+		});
+
+		it('gives back the settings that event triggers change', () =>
+			onSession(async (session) => {
+				const { client, notices } = session;
+				await pool.query(`
+					CREATE FUNCTION ${SCHEMA}.lower(text) RETURNS integer
+						IMMUTABLE LANGUAGE sql AS 'SELECT 1'`);
+				await client.query(`SET application_name = 'dbsp_1950'; SET TimeZone = 'Asia/Tokyo';
+					SET DateStyle = 'ISO, DMY'; SET IntervalStyle = 'sql_standard';
+					SET search_path = ${SCHEMA}, pg_catalog`);
+				const inputs = (list: string) =>
+					modelOf({
+						orders: {
+							types: { at: 'timestamp' },
+							checks: {
+								orders_at_check: "at::timestamptz > '01-02-2026 12:00'",
+								orders_status_check: list,
+							},
+							defaults: { status: "('1 2:03:04'::interval)::text" },
+						},
+						items: {
+							checks: {
+								items_check: `pg_catalog.lower(status) = 'a' OR ${list}`,
+							},
+							predicates: { items_index: 'lower(status) = 1' },
+						},
+					});
+				for (const sql of generateDDL(inputs(once), { schemaName: SCHEMA }))
+					await client.query(sql);
+				await client.query(
+					`ALTER TABLE ${SCHEMA}.items ADD COLUMN removed integer`,
+				);
+				await withSettingTriggers(async () => {
+					const before = (await client.query(FOUR_SETTINGS)).rows;
+					const result = await bothWays(session, inputs(authored));
+					expect(result.warnings).toEqual([]);
+					expect(result.changes).toMatchObject([
+						{ kind: 'drop_column', table: 'items', column: 'removed' },
+					]);
+					expect((await client.query(FOUR_SETTINGS)).rows).toEqual(before);
+					expect(new Set(notices)).toEqual(
+						new Set(['fired ddl_command_end', 'fired sql_drop']),
+					);
+					if (process.env[SENT_ALONE] !== '1')
+						expect(result.sent.filter(isScratch)).toHaveLength(2);
+				});
+			}));
+
+		it('reads a backslash the same way under any session setting', () =>
+			onSession(async (session) => {
+				const { client, sent } = session;
+				const inputs = (list: string, changed: string) =>
+					modelOf({
+						orders: {
+							checks: { orders_check: `status ~ $$\\d+$$ OR ${list}` },
+						},
+						items: { checks: { items_check: list, items_code_check: changed } },
+					});
+				await create(inputs(once, 'status ~ $$\\d+$$'));
+				await client.query("SET application_name = 'dbsp_1950'");
+				await client.query("SELECT set_config('search_path', $1, false)", [
+					`"odd'name\\here", ${SCHEMA}`,
+				]);
+				await client.query('SET standard_conforming_strings = off');
+				await withSettingTriggers(async () => {
+					const before = (await client.query(FOUR_SETTINGS)).rows;
+					const result = await bothWays(
+						session,
+						inputs(authored, 'status ~ $$\\d+$$'),
+					);
+					expect(result).toMatchObject({ changes: [], warnings: [] });
+					expect((await client.query(FOUR_SETTINGS)).rows).toEqual(before);
+					if (process.env[SENT_ALONE] === '1') return;
+					const view = sent.findIndex((sql) =>
+						sql.includes('CREATE TEMP VIEW'),
+					);
+					expect(
+						sent.slice(0, view).findLast((sql) => !sql.startsWith('SAVEPOINT')),
+					).toBe("SET LOCAL standard_conforming_strings TO 'on'");
+				});
+			}));
+
+		itGrouped('writes a changed backslash as PostgreSQL stores it', () =>
+			onSession(async (session) => {
+				const inputs = (code: string) =>
+					modelOf({
+						orders: { checks: { orders_check: 'amount > 0' } },
+						items: { checks: { items_check: code } },
+					});
+				await create(inputs('status ~ $$\\d+$$'));
+				await session.client.query("SET application_name = 'dbsp_1950'");
+				await withSettingTriggers(async () => {
+					const result = await outcome(
+						session.adapter,
+						inputs('status ~ $$\\d$$'),
+					);
+					expect(result.changes?.map(({ details }) => details)).toEqual([
+						'Drop CHECK constraint "items_check" (expression changed)',
+						`Add CHECK constraint "items_check" CHECK (((status)::text ~ '\\d'::text))`,
+					]);
+				});
+			}),
+		);
+
+		it('reports every kind of difference, live-only texts included', () =>
+			onSession(async (session) => {
+				await pool.query(`
+					SET search_path = ${SCHEMA};
+					CREATE TYPE mood AS ENUM ('calm');
+					CREATE TYPE old_mood AS ENUM ('old');
+					CREATE SEQUENCE kept_numbers INCREMENT 1;
+					CREATE SEQUENCE old_numbers;
+					CREATE TABLE customers (id integer CONSTRAINT pk_customers PRIMARY KEY, other text NOT NULL, note integer NOT NULL);
+					CREATE TABLE orders (
+						id integer NOT NULL,
+						status varchar(255),
+						amount smallint NOT NULL DEFAULT 1,
+						flag boolean NOT NULL DEFAULT ('a'::varchar IN ('a', 'b')),
+						removed integer,
+						CONSTRAINT orders_old_fkey FOREIGN KEY (removed) REFERENCES customers (id),
+						CONSTRAINT orders_live_check CHECK (status IN ('open', 'closed')),
+						CONSTRAINT orders_changed_check CHECK (amount > 0)
+					);
+					ALTER TABLE orders ADD CONSTRAINT orders_loose_check CHECK (amount > 5) NOT VALID;
+					CREATE FUNCTION is_open(integer) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT $1 > 0';
+					CREATE INDEX orders_live_index ON orders (id) WHERE is_open(id);
+					CREATE INDEX orders_changed_index ON orders (id) WHERE amount > 0;
+					COMMENT ON TABLE customers IS 'before';
+					CREATE POLICY old_policy ON orders USING (true);
+					ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+					CREATE TABLE removed_table (id integer);
+					RESET search_path`);
+				const base = modelOf(
+					{
+						customers: {},
+						orders: {
+							types: { amount: 'integer', flag: 'boolean', added: 'text' },
+							parent: 'customers',
+							checks: {
+								orders_changed_check: 'amount > 1',
+								orders_loose_check: 'amount > 5',
+								orders_new_check: "status <> 'x'",
+							},
+							defaults: { amount: '2', flag: "'a'::varchar IN ('a', 'c')" },
+							predicates: {
+								orders_changed_index: 'amount > 1',
+								orders_new_index: 'amount > 3',
+							},
+						},
+						items: { checks: { items_check: 'amount > 0' } },
+					},
+					['kept_numbers', 'new_numbers'],
+				);
+				const tables = new Map(base.tables);
+				tables.set('customers', {
+					...tables.get('customers')!,
+					columns: [
+						makeCol('id'),
+						makeCol('other', 'text'),
+						makeCol('note', 'text'),
+					],
+					comment: 'after',
+				});
+				tables.set('orders', {
+					...tables.get('orders')!,
+					rlsEnabled: true,
+					policies: [
+						{ name: 'new_policy', command: 'SELECT', using: 'amount > 0' },
+					],
+				});
+				const desired = new ModelIRImpl(
+					tables,
+					new Map(),
+					new Map([
+						['mood', { name: 'mood', values: ['calm', 'glad'] }],
+						['new_mood', { name: 'new_mood', values: ['new'] }],
+					]),
+					undefined,
+					new Map([
+						['kept_numbers', { name: 'kept_numbers', incrementBy: 2 }],
+						['new_numbers', { name: 'new_numbers' }],
+					]),
+				);
+				// Under this path the catalogue names the function without its schema.
+				await session.client.query(`SET search_path = ${SCHEMA}`);
+				const run = () => bothWays(session, desired);
+				const { changes, warnings, matches } = await run();
+				const listed = changes?.map(
+					({ kind, table, details }) => `${kind} ${table}: ${details}`,
+				);
+				expect(warnings).toEqual([]);
+				const texts = changes?.flatMap(({ kind, meta }) =>
+					kind === 'drop_index'
+						? [(meta?.index as IndexText | undefined)?.where]
+						: kind === 'drop_check_constraint'
+							? [(meta?.check as IndexText | undefined)?.expression]
+							: [],
+				);
+				expect(texts).toEqual([
+					'(amount > 0)',
+					`${SCHEMA}.is_open(id)`,
+					'CHECK ((amount > 0))',
+					"CHECK (((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[])))",
+				]);
+				expect(listed).toEqual([
+					"alter_enum_add_value : Add value 'glad' to enum \"mood\" after 'calm'",
+					'create_enum : Create enum "new_mood" with values (new)',
+					'drop_enum : Drop enum "old_mood"',
+					'alter_sequence : Alter sequence "kept_numbers"',
+					'create_sequence : Create sequence "new_numbers"',
+					'drop_sequence : Drop sequence "old_numbers"',
+					'alter_column_type customers: Change type of "note" from integer to text',
+					'add_comment customers: Set comment on table "customers"',
+					'alter_column_nullable orders: Change nullable of "status" from true to false',
+					'alter_column_default orders: Change default of "amount" from 1 to 2',
+					"alter_column_default orders: Change default of \"flag\" from (('a'::character varying)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])) to (('a'::character varying)::text = ANY ((ARRAY['a'::character varying, 'c'::character varying])::text[]))",
+					'add_column orders: Add column "added" (text NOT NULL)',
+					'drop_column orders: Drop column "removed"',
+					'add_primary_key orders: Add primary key (id)',
+					'add_foreign_key orders: Add FK (amount) → customers(id)',
+					'drop_foreign_key orders: Drop FK (removed) → customers(id)',
+					'create_index orders: Create index on (id)',
+					'create_index orders: Create index on (id)',
+					'create_index orders: Create automatic foreign-key index idx_orders_amount on (amount)',
+					'drop_index orders: Drop index orders_changed_index',
+					'drop_index orders: Drop index orders_live_index',
+					'drop_check_constraint orders: Drop CHECK constraint "orders_changed_check" (expression changed)',
+					'add_check_constraint orders: Add CHECK constraint "orders_changed_check" CHECK ((amount > 1))',
+					'validate_constraint orders: Validate CHECK constraint "orders_loose_check"',
+					'add_check_constraint orders: Add CHECK constraint "orders_new_check" CHECK (((status)::text <> \'x\'::text))',
+					'drop_check_constraint orders: Drop CHECK constraint "orders_live_check"',
+					'create_policy orders: Create policy "new_policy" on "orders"',
+					'drop_policy orders: Drop policy "old_policy" on "orders"',
+					'create_table items: Create table "items" with 3 columns',
+					'add_check_constraint items: Add CHECK constraint "items_check" CHECK ((amount > 0))',
+					'drop_table removed_table: Drop table "removed_table"',
+				]);
+				if (process.env[SENT_ALONE] === '1') return;
+
+				session.refuse(holdsSeveralStatements, '42601');
+				const refused = await run();
+				expect(
+					refused.sent.filter(holdsSeveralStatements).length,
+				).toBeGreaterThan(0);
+				expect(refused).toMatchObject({ changes, warnings, matches });
+			}));
+
+		it('sends no text of several statements for a role without temporary tables', async () => {
+			const role = uniquePgName('check_canon_1950_no_temp');
+			const state = await setupNoTempRole(pool, role, 'no-temp-1950', SCHEMA);
+			try {
+				const desired = modelOf({
+					orders: { checks: { orders_check: authored } },
+					items: { checks: { items_check: 'amount > 0' } },
+				});
+				await executeDdl(
+					state.databasePool,
+					generateDDL(desired, { schemaName: state.schemaName }),
+				);
+				if (state.roleToGrantTableRead !== undefined)
+					await grantNoTempRoleTableRead(
+						state.databasePool,
+						state.roleToGrantTableRead,
+						state.schemaName,
+					);
+				await onSession(async (session) => {
+					const usual = await bothWays(session, desired, {
+						schema: state.schemaName,
+					});
+					const denied = (check: string, table: string) =>
+						expect.stringMatching(
+							new RegExp(
+								`^Could not canonicalize CHECK constraint "${check}" on table "${table}" with PostgreSQL; .* Reason: permission denied to create temporary tables in database`,
+								'u',
+							),
+						);
+					expect(usual.warnings).toEqual([
+						denied('orders_check', 'orders'),
+						denied('items_check', 'items'),
+					]);
+					const strict = await bothWays(session, desired, {
+						schema: state.schemaName,
+						requireExpressionCanonicalization: true,
+					});
+					expect(strict.error).toMatchObject({
+						name: 'CheckConstraintCanonicalizationError',
+						table: 'orders',
+						constraints: ['orders_check'],
+					});
+					expect(session.sent.some(isScratch)).toBe(true);
+					expect(session.sent.some(holdsSeveralStatements)).toBe(false);
+				}, state.restrictedDatabaseUrl);
+			} finally {
+				await cleanupNoTempRole(pool, state);
+			}
+		});
+
+		it('checks an adoption one statement at a time once the plan is made', async () => {
+			const list = (check: string) =>
+				modelOf({
+					orders: {
+						checks: { orders_check: check },
+						predicates: { orders_index: check },
+					},
+					items: { checks: { items_check: check } },
+				});
+			const physicalOf = (tables: Map<string, TableIR>) =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: new ModelIRImpl(tables, new Map()),
+					schema: SCHEMA,
+				});
+			// The schema gets its ledger first: a check does not create one.
+			await migratePg(
+				pool,
+				{ physical: physicalOf(new Map()) },
+				{ mode: 'apply', initialize: 'pristine' },
+			);
+			await create(list(once));
+			const physical = physicalOf(
+				new Map(
+					[...list(authored).tables].map(([name, table]) => [
+						name,
+						{ ...table, adopt: true },
+					]),
+				),
+			);
+			const own = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
+			const sent: string[] = [];
+			own.on('connect', (client) => {
+				const query = client.query.bind(client) as (
+					...args: unknown[]
+				) => unknown;
+				client.query = ((...args: unknown[]) => {
+					const first = args[0] as string | { readonly text: string };
+					sent.push(typeof first === 'string' ? first : first.text);
+					return query(...args);
+				}) as typeof client.query;
+			});
+			try {
+				const check = () => migratePg(own, { physical }, { mode: 'check' });
+				const checked = await check();
+				expect(await sentAlone(check)).toEqual(checked);
+				expect(
+					checked.kind === 'would-apply'
+						? checked.steps.map((step) => [step.kind, step.address?.name])
+						: checked,
+				).toEqual([
+					['adopt_table', 'orders'],
+					['adopt_table', 'items'],
+				]);
+				sent.length = 0;
+				const applied = await migratePg(own, { physical }, { mode: 'apply' });
+				expect(applied.kind).toBe('applied');
+				const planned = sent.findIndex((sql) => /INSERT INTO/u.test(sql));
+				expect(planned).toBeGreaterThan(0);
+				expect(sent.slice(planned).some(isScratch)).toBe(true);
+				expect(sent.slice(planned).some(holdsSeveralStatements)).toBe(false);
+			} finally {
+				await own.end();
+			}
+		});
+
+		it('still refuses several commands in one raw call of a caller', () =>
+			onSession(async ({ adapter: on, client }) => {
+				const two = 'SELECT 1; SELECT 2';
+				const refusal =
+					'dbsp cannot reason about a multi-command raw call inside a transaction it manages.';
+				await expect(
+					createPgAdapter(client, {
+						borrowedClient: true,
+						managedTransactions: true,
+					}).transaction((tx) => tx.executeRaw(two)),
+				).rejects.toThrow(refusal);
+				await expect(
+					on.withScratchScope((scratch) => scratch.executeRaw(two)),
+				).rejects.toThrow(refusal);
+				expect((await client.query('SELECT 1 AS one')).rows).toEqual([
+					{ one: 1 },
+				]);
+			}));
+	});
+
 	describe('verify command', () => {
 		it('reports no drift when a CHECK differs only by PostgreSQL rendering', async () => {
 			const desired = schema(
