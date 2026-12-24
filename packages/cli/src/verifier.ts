@@ -13,6 +13,8 @@ import {
 	type SchemaChange,
 	type SchemaDiff,
 } from '@dbsp/adapter-pgsql';
+import { foreignKeyDifference } from '@dbsp/adapter-pgsql/internal';
+import type { ForeignKeyIR } from '@dbsp/types';
 
 // ============================================================================
 // Types
@@ -45,6 +47,7 @@ export type DriftType =
 	| 'missing_fk_in_db'
 	| 'missing_fk_in_schema'
 	| 'fk_on_delete_mismatch'
+	| 'fk_definition_mismatch'
 	// Indexes
 	| 'missing_index_in_db'
 	| 'missing_index_in_schema'
@@ -72,6 +75,7 @@ export type DriftType =
 	| 'constraint_validation_mismatch'
 	| 'fk_not_enforced'
 	| 'fk_name_mismatch'
+	| 'fk_temporal_undeclared'
 	// Row-Level Security
 	| 'rls_enabled_mismatch'
 	| 'missing_policy_in_db'
@@ -130,7 +134,7 @@ const CHANGE_TO_DRIFT: Record<
 	drop_primary_key: { type: 'primary_key_mismatch', severity: 'error' },
 	add_foreign_key: { type: 'missing_fk_in_db', severity: 'error' },
 	drop_foreign_key: { type: 'missing_fk_in_schema', severity: 'warning' },
-	alter_foreign_key: { type: 'fk_on_delete_mismatch', severity: 'warning' },
+	alter_foreign_key: { type: 'fk_definition_mismatch', severity: 'warning' },
 	create_index: { type: 'missing_index_in_db', severity: 'warning' },
 	drop_index: { type: 'missing_index_in_schema', severity: 'info' },
 	// CHECK constraints
@@ -172,12 +176,26 @@ const CHANGE_TO_DRIFT: Record<
 	},
 	foreign_key_not_enforced: { type: 'fk_not_enforced', severity: 'error' },
 	foreign_key_name_mismatch: { type: 'fk_name_mismatch', severity: 'error' },
+	undeclared_temporal_foreign_key: {
+		type: 'fk_temporal_undeclared',
+		severity: 'warning',
+	},
 	// Row-Level Security
 	enable_rls: { type: 'rls_enabled_mismatch', severity: 'warning' },
 	disable_rls: { type: 'rls_enabled_mismatch', severity: 'warning' },
 	create_policy: { type: 'missing_policy_in_db', severity: 'warning' },
 	drop_policy: { type: 'missing_policy_in_schema', severity: 'warning' },
 };
+
+function changesForeignKeyDeletion(change: SchemaChange): boolean {
+	const oldFk = change.meta?.oldFk as ForeignKeyIR | undefined;
+	const fk = change.meta?.fk as ForeignKeyIR | undefined;
+	return (
+		oldFk !== undefined &&
+		fk !== undefined &&
+		foreignKeyDifference(oldFk, fk).deletion
+	);
+}
 
 function changeToDriftIssue(change: SchemaChange): DriftIssue {
 	const mapping = CHANGE_TO_DRIFT[change.kind] ?? {
@@ -212,7 +230,10 @@ function changeToDriftIssue(change: SchemaChange): DriftIssue {
 	}
 	return {
 		severity: mapping.severity,
-		type: mapping.type,
+		type:
+			change.kind === 'alter_foreign_key' && changesForeignKeyDeletion(change)
+				? 'fk_on_delete_mismatch'
+				: mapping.type,
 		table: change.table,
 		...(change.column !== undefined ? { column: change.column } : {}),
 		message: change.details,
@@ -270,6 +291,7 @@ export function verifyFromDiff(
 const RAW_NAME_ISSUES: ReadonlySet<DriftType> = new Set<DriftType>([
 	'fk_not_enforced',
 	'fk_name_mismatch',
+	'fk_temporal_undeclared',
 	'missing_unique_constraint',
 	'unique_constraint_mismatch',
 ]);

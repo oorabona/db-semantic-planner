@@ -872,6 +872,49 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 		).resolves.toMatchObject({ rows: [{ count: 0 }] });
 	});
 
+	it.each([
+		['nothing changes', '', 'completed'],
+		[
+			'its name changes after review',
+			'RENAME CONSTRAINT manual_fk TO other_fk',
+			'completed',
+		],
+		[
+			'its match type changes after review',
+			'DROP CONSTRAINT manual_fk, ADD CONSTRAINT manual_fk FOREIGN KEY (customer_id) REFERENCES $S.customers (id) MATCH FULL',
+			'adoption-refused',
+		],
+	])(
+		'adopts a table whose foreign key has another name than the declared one: %s',
+		async (_label, change, outcome) => {
+			const { pool, schemas: names } = await fixture();
+			const schema = names[0]!;
+			await pool.query(
+				`CREATE TABLE ${quote(schema)}.customers (id integer PRIMARY KEY); CREATE TABLE ${quote(schema)}.orders (id integer PRIMARY KEY, customer_id integer CONSTRAINT manual_fk REFERENCES ${quote(schema)}.customers(id))`,
+			);
+			const schemaFile = await adoptionForeignKeySchemaFile({
+				childHasForeignKey: true,
+			});
+			const planned = await runGeneratorPlan({
+				db: process.env.DATABASE_URL!,
+				schema,
+				schemaFile,
+			});
+			generatorSchemaFiles.set(planned, schemaFile);
+			const reviewed = generatorPlan(planned);
+			expect(reviewed.plan.generator.changes).toContainEqual(
+				expect.objectContaining({ kind: 'adopt_table', table: 'orders' }),
+			);
+			if (change !== '')
+				await pool.query(
+					`ALTER TABLE ${quote(schema)}.orders ${change.replace('$S', quote(schema))}`,
+				);
+			await expect(applyReviewedGenerator(reviewed)).resolves.toMatchObject({
+				outcome,
+			});
+		},
+	);
+
 	describe('P01 explicit adoption routing and ownership', () => {
 		async function countAdoptions(pool: pg.Pool, namespace: string) {
 			const read = await pool.query(

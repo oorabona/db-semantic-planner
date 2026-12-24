@@ -250,8 +250,15 @@ parentId: ref('categories', {
 |--------|-------------|
 | `nullable` | Make the FK optional (0..N instead of 1..N) |
 | `unique` | Make the relation 1:1 instead of N:1 |
-| `onDelete` | `'CASCADE'`, `'SET NULL'`, `'RESTRICT'`, `'NO ACTION'` |
+| `onDelete` | `'CASCADE'`, `'SET NULL'`, `'SET DEFAULT'`, `'RESTRICT'`, `'NO ACTION'` |
+| `onDeleteColumns` | The columns that `'SET NULL'` or `'SET DEFAULT'` changes; every column of the key by default |
 | `onUpdate` | Same options as `onDelete` |
+| `match` | `'FULL'` for `MATCH FULL`: the columns of a key are all null or all set |
+| `deferrable` | Let a transaction defer the check (`DEFERRABLE INITIALLY IMMEDIATE`) |
+| `deferred` | Defer the check by default (`DEFERRABLE INITIALLY DEFERRED`) |
+| `notValid` | Do not check the existing rows when the foreign key is added (`NOT VALID`) |
+| `notEnforced` | Never check the foreign key (`NOT ENFORCED`, PostgreSQL 18 and later) |
+| `name` | The constraint's name in the database, exactly as written: `dbCasing` does not map it |
 | `as` | Custom name for this relation direction |
 | `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
 | `roles` | Required for self-referential tables: `{ parent, children }` |
@@ -272,6 +279,61 @@ function buildSchema(options?: { nullable: true; as: 'editor' }) {
 ```
 
 The planner uses these relations to auto-resolve `.include()` calls and choose optimal join strategies.
+
+### Foreign key attributes
+
+Here a department belongs to an area. Deleting a department clears the department of its employees and keeps their area,
+and a transaction can insert an employee before the department:
+
+```typescript
+import { ref, schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+
+const staffDb = schema(
+  {
+    departments: {
+      areaCode: { type: 'integer', primaryKey: true },
+      code: { type: 'integer', primaryKey: true },
+    },
+    employees: {
+      id: { type: 'integer', primaryKey: true },
+      areaCode: 'integer',
+      departmentCode: { type: 'integer', nullable: true },
+    },
+  },
+  {
+    employees: {
+      foreignKeys: [
+        ref('departments', {
+          columns: ['areaCode', 'departmentCode'],
+          references: ['areaCode', 'code'],
+          onDelete: 'SET NULL',
+          onDeleteColumns: ['departmentCode'],
+          deferrable: true,
+        }),
+      ],
+    },
+  },
+);
+
+const staffDDL = generateDDL(
+  createPgPhysicalModel({ mode: 'logical', model: staffDb.model, schema: 'hr', dbCasing: 'snake_case' }),
+);
+expect(staffDDL.at(-1)).toBe(
+  'ALTER TABLE "hr"."employees" ADD CONSTRAINT "fk_employees_area_code_department_code" FOREIGN KEY ("area_code", "department_code") REFERENCES "hr"."departments" ("area_code", "code") ON DELETE SET NULL ("department_code") DEFERRABLE;',
+);
+```
+
+`schema()` refuses a declaration that PostgreSQL would refuse, and says what to write: a column list that is empty,
+repeats a column, names a column outside the key or comes without `'SET NULL'` or `'SET DEFAULT'`; `deferred: true` with
+`deferrable: false`; `notEnforced` with `notValid`.
+
+`dbsp introspect` writes these options for the foreign keys it finds, so the exported file creates the same definitions
+again. Two cases are not exact copies:
+
+- a temporal foreign key (`PERIOD`) cannot be declared: the export leaves it out and warns;
+- a column with a foreign key to a column `id` that is not the primary key takes the type of the primary key
+  ([#1743](https://github.com/oorabona/db-semantic-planner/issues/1743)).
 
 ---
 

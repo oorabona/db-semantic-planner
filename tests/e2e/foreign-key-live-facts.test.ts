@@ -8,6 +8,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
 	comparePgDatabaseSchema,
+	compareSchemata,
 	createPgAdapter,
 	createPgPhysicalModel,
 	generateDDL,
@@ -18,7 +19,7 @@ import {
 	generateMigrationSQL,
 	migratePgInternal,
 } from '@dbsp/adapter-pgsql/internal';
-import { ModelIRImpl } from '@dbsp/core';
+import { ModelIRImpl, ref, schema } from '@dbsp/core';
 import type { ForeignKeyIR, TableIR } from '@dbsp/types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runGeneratorPlan } from '../../packages/cli/src/commands/generator-plan.js';
@@ -211,7 +212,7 @@ function child(prepared: Prepared) {
 
 /** The repair statement the structured detail ends with. */
 function repairOf(detail: string): string {
-	const match = /(?:then run|rename it with) (ALTER TABLE .*)$/u.exec(detail);
+	const match = /then run (ALTER TABLE .*)$/u.exec(detail);
 	if (!match?.[1]) throw new Error(`no repair statement in: ${detail}`);
 	return match[1];
 }
@@ -320,7 +321,7 @@ describe('live foreign-key facts through the CLI', {
 		expect(json(again)).toMatchObject(NO_DRIFT);
 	});
 
-	it('refuses an alter of a renamed NOT VALID foreign key whose declared name a CHECK holds', async () => {
+	it('replaces a renamed NOT VALID foreign key under its live name when a CHECK holds the declared one', async () => {
 		const prepared = await recordedNotValid();
 		await sql(
 			prepared,
@@ -334,25 +335,27 @@ describe('live foreign-key facts through the CLI', {
 			parentTable,
 			childTable([toParent('parent_id', { onDelete: 'CASCADE' })]),
 		]);
-		const details = `foreign key renamed_fk on fk_child: it is named renamed_fk, not ${DECLARED}; rename it with ALTER TABLE ${child(prepared)} RENAME CONSTRAINT "renamed_fk" TO ${quoteIdent(DECLARED)}`;
-
 		const gui = await guiDiff(prepared);
 		expect(gui.changes.filter((change) => change.table === 'fk_child')).toEqual(
 			[
 				expect.objectContaining({
-					kind: 'foreign_key_name_mismatch',
-					details,
+					kind: 'alter_foreign_key',
+					details:
+						'Alter FK (parent_id) — ON DELETE NO ACTION → ON DELETE CASCADE; NOT VALID → VALID',
 				}),
 				expect.objectContaining({ kind: 'drop_check_constraint' }),
 			],
 		);
-		expect(gui.upSQL).toEqual([]);
+		expect(gui.upSQL).toEqual([
+			`ALTER TABLE ${child(prepared)} DROP CONSTRAINT "renamed_fk", ADD CONSTRAINT "renamed_fk" FOREIGN KEY ("parent_id") REFERENCES ${quoteIdent(prepared.schema)}."fk_parent" ("id") ON DELETE CASCADE;`,
+		]);
 
 		const applied = apply(prepared);
 		expect(applied.status, applied.output).toBe(29);
 		expect(json(applied)).toEqual({
 			outcome: 'apply-failed',
-			error: `generator planning refuses ${details}`,
+			error:
+				'generator planning refuses to replace foreign key "renamed_fk" on table "fk_child": dbsp apply cannot do it; run a reviewed manual migration for it, then plan again',
 		});
 		const check = await prepared.pool.query(
 			`SELECT count(*)::int AS count FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND conname = $2 AND contype = 'c'`,
@@ -392,7 +395,7 @@ export default schema({
 		await expect(
 			runGeneratorPlan({ ...planning, schemaFile: prepared.schemaFile }),
 		).rejects.toThrow(
-			`Named foreign key replacement is not supported on fk_child: "${DECLARED}"`,
+			`generator planning refuses to replace foreign key "${DECLARED}" on table "fk_child"`,
 		);
 		expect(render).not.toHaveBeenCalled();
 		const controlPath = join(prepared.directory, 'control.ts');
@@ -411,7 +414,7 @@ export default schema({
 		expect(json(applied)).toMatchObject({
 			outcome: 'apply-failed',
 			error: expect.stringMatching(
-				/replacement.*fk_child.*fk_fk_child_parent_id/i,
+				/refuses to replace foreign key "fk_fk_child_parent_id" on table "fk_child"/,
 			),
 		});
 		expect(await foreignKeys(prepared)).toEqual(before);
@@ -425,7 +428,7 @@ export default schema({
 		).toEqual([]);
 	});
 
-	it('keeps the name mismatch diagnostic ahead of a named FK replacement', async () => {
+	it('reports the changed action of a named foreign key that has another live name', async () => {
 		const prepared = await recordedNotValid();
 		await sql(
 			prepared,
@@ -446,17 +449,16 @@ export default schema({
 `,
 		);
 		const result = verify(prepared);
-		expect(result.status, result.output).toBe(1);
+		expect(result.status, result.output).toBe(0);
 		expect(json(result)).toMatchObject({
-			valid: false,
+			valid: true,
 			issues: expect.arrayContaining([
 				{
-					severity: 'error',
-					type: 'fk_name_mismatch',
+					severity: 'warning',
+					type: 'fk_on_delete_mismatch',
 					table: 'fk_child',
-					message: expect.stringContaining(
-						`RENAME CONSTRAINT "actual_fk" TO "${DECLARED}"`,
-					),
+					message:
+						'Alter FK (parent_id) — ON DELETE NO ACTION → ON DELETE CASCADE; NOT VALID → VALID',
 				},
 			]),
 		});
@@ -527,7 +529,7 @@ export default schema({
 		expect(gui.upSQL).toEqual([]);
 	});
 
-	it('reports a renamed NOT VALID foreign key and validates it after the rename it prints', async () => {
+	it('validates a managed foreign key only under the name dbsp recorded', async () => {
 		const prepared = await recordedNotValid();
 		const live = 'renamed "fk\\';
 		await sql(
@@ -536,36 +538,18 @@ export default schema({
 		);
 		const [before] = await foreignKeys(prepared);
 		await declare(prepared, [parentTable, childTable([toParent('parent_id')])]);
-		const details = `foreign key ${live} on fk_child: it is named ${live}, not ${DECLARED}; rename it with ALTER TABLE ${child(prepared)} RENAME CONSTRAINT ${quoteIdent(live)} TO ${quoteIdent(DECLARED)}`;
-
-		const verifiedResult = verify(prepared);
-		expect(verifiedResult.status, verifiedResult.output).toBe(1);
-		expect(json(verifiedResult)).toMatchObject({
-			valid: false,
-			issues: [
-				{
-					severity: 'error',
-					type: 'fk_name_mismatch',
-					table: 'fk_child',
-					message: details,
-				},
-			],
-		});
-		const text = verify(prepared, false);
-		expect(text.status, text.output).toBe(1);
-		// Text output escapes the backslash; the JSON message above is exact.
-		const escaped = 'renamed "fk\\\\';
-		expect(text.stdout).toContain(
-			`foreign key ${escaped} on fk_child: it is named ${escaped}, not ${DECLARED}; rename it with ALTER TABLE ${child(prepared)} RENAME CONSTRAINT "renamed ""fk\\\\" TO ${quoteIdent(DECLARED)}`,
-		);
-		expect(text.stdout).not.toContain(details);
-
 		const refused = apply(prepared);
 		expect(refused.status, refused.output).toBe(29);
-		const error = json(refused).error as string;
-		expect(error).toBe(`generator planning refuses ${details}`);
+		expect(json(refused)).toEqual({
+			outcome: 'apply-failed',
+			error: `generator planning refuses validate_constraint for foreign key ${live} on fk_child: dbsp does not manage it`,
+		});
+		expect(await foreignKeys(prepared)).toEqual([before]);
 
-		await sql(prepared, repairOf(error));
+		await sql(
+			prepared,
+			`ALTER TABLE ${child(prepared)} RENAME CONSTRAINT ${quoteIdent(live)} TO ${quoteIdent(DECLARED)}`,
+		);
 		const applied = apply(prepared);
 		expect(applied.status, applied.output).toBe(0);
 		expect(json(applied)).toMatchObject({ outcome: 'completed' });
@@ -590,7 +574,13 @@ export default schema({
 		await declare(prepared, [parentTable, childTable([toParent('parent_id')])]);
 		const refused = apply(prepared);
 		expect(refused.status, refused.output).toBe(29);
-		await sql(prepared, repairOf(json(refused).error as string));
+		expect(json(refused).error).toBe(
+			`generator planning refuses validate_constraint for foreign key ${live} on fk_child: dbsp does not manage it`,
+		);
+		await sql(
+			prepared,
+			`ALTER TABLE ${child(prepared)} RENAME CONSTRAINT ${quoteIdent(live)} TO ${quoteIdent(DECLARED)}`,
+		);
 
 		const applied = apply(prepared);
 		expect(applied.status, applied.output).toBe(56);
@@ -857,7 +847,7 @@ async function handWritten(
 	await sql(
 		prepared,
 		`CREATE TABLE ${schema}.fk_parent (id integer PRIMARY KEY, a integer, b integer, UNIQUE (a, b));
-		 CREATE TABLE ${schema}.fk_room (id int4range, held daterange, PRIMARY KEY (id, held WITHOUT OVERLAPS));
+		 CREATE TABLE ${schema}.fk_room (id int4range, held daterange, CONSTRAINT fk_room_pair UNIQUE (id, held), CONSTRAINT fk_room_period UNIQUE (id, held WITHOUT OVERLAPS));
 		 CREATE TABLE ${schema}.fk_child (id integer PRIMARY KEY, parent_id integer, other_id integer, room int4range, held daterange${columns});
 		 CREATE INDEX fk_child_parent_id_index ON ${schema}.fk_child (parent_id);`,
 	);
@@ -1044,80 +1034,38 @@ describe('SQL rendered for a live foreign key', { concurrent: false }, () => {
 	});
 
 	it.each([
-		['MATCH FULL', 'manual_fk', `${COMPOSITE} MATCH FULL`, ''],
-		[
-			'a delete action naming its columns',
-			'manual_fk',
-			`${COMPOSITE} ON DELETE SET NULL (other_id)`,
-			'',
-		],
-		['PERIOD', 'manual_fk', TEMPORAL, ''],
+		['a plain name', 'manual_fk', 'manual_fk'],
 		[
 			'a name holding a line break',
 			'manual\nDROP TABLE x; --',
-			`${COMPOSITE} MATCH FULL`,
-			'',
+			'manual\\nDROP TABLE x; --',
 		],
 		[
 			'a name holding a carriage return',
 			'manual\rDROP TABLE x; --',
-			`${COMPOSITE} MATCH FULL`,
-			'',
-		],
-		[
-			'a column the identifier rule refuses',
-			'manual_fk',
-			'FOREIGN KEY ("parent id") REFERENCES $S.fk_parent (id)',
-			', "parent id" integer',
+			'manual\\rDROP TABLE x; --',
 		],
 	])(
-		'says it cannot restore a foreign key it cannot express: %s',
-		async (_label, name, clause, columns) => {
-			const prepared = await handWritten([{ name, clause }], columns);
+		'says on one line that it cannot restore a key whose column the identifier rule refuses: %s',
+		async (_label, name, printed) => {
+			const prepared = await handWritten(
+				[
+					{
+						name,
+						clause: 'FOREIGN KEY ("parent id") REFERENCES $S.fk_parent (id)',
+					},
+				],
+				', "parent id" integer',
+			);
 			const diff = await compared(prepared, removeAll);
 			await runAll(prepared, up(diff));
 			expect(await definitions(prepared)).toEqual([]);
 			expect(down(diff)).toEqual([
-				`-- WARNING: Cannot reverse drop_foreign_key "${name.replace('\n', '\\n').replace('\r', '\\r')}" on "fk_child" -- dbsp cannot restore its live definition`,
+				`-- WARNING: Cannot reverse drop_foreign_key "${printed}" on "fk_child" -- dbsp cannot restore its live definition`,
 			]);
 			expect(down(diff, false)).toEqual([]);
 		},
 	);
-
-	it('says it cannot restore a foreign key it cannot express: a changed MATCH FULL', async () => {
-		const prepared = await handWritten([
-			{ name: 'manual_fk', clause: `${COMPOSITE} MATCH FULL` },
-		]);
-		const diff = await compared(
-			prepared,
-			redeclare('manual_fk', { onDelete: 'CASCADE' }),
-		);
-		expect(diff.changes.map(({ kind }) => kind)).toEqual(['alter_foreign_key']);
-		expect(up(diff, false)).toEqual([]);
-		expect(down(diff, false)).toEqual([]);
-		expect(down(diff)).toEqual([
-			'-- WARNING: Cannot reverse alter_foreign_key "manual_fk" on "fk_child" -- dbsp cannot restore its live definition',
-		]);
-	});
-
-	it('keeps the timing of a changed foreign key it cannot restore', async () => {
-		const prepared = await handWritten([
-			{
-				name: 'manual_fk',
-				clause: `${COMPOSITE} MATCH FULL DEFERRABLE INITIALLY IMMEDIATE`,
-			},
-		]);
-		const diff = await compared(
-			prepared,
-			redeclare('manual_fk', { onDelete: 'CASCADE' }),
-		);
-		await runAll(prepared, up(diff));
-		expect(
-			(await definitions(prepared)).map(({ definition }) => definition),
-		).toEqual([
-			`FOREIGN KEY (parent_id, other_id) REFERENCES ${prepared.schema}.fk_parent(a, b) ON DELETE CASCADE DEFERRABLE`,
-		]);
-	});
 
 	it('validates a foreign key whose name needs quoting', async () => {
 		const prepared = await handWritten([
@@ -1156,6 +1104,678 @@ describe('SQL rendered for a live foreign key', { concurrent: false }, () => {
 			}
 		},
 	);
+});
+
+/** The keys of `fk_child` that `schema()` makes from these `ref()`. */
+const fromRefs = (...keys: ReturnType<typeof ref>[]) => {
+	const integer = { type: 'integer', nullable: true } as const;
+	const declared = schema(
+		{
+			fk_parent: { id: 'integer', a: integer, b: integer },
+			fk_child: { id: 'integer', parent_id: integer, other_id: integer },
+		},
+		{ fk_child: { foreignKeys: keys } },
+	).model.getTable('fk_child')?.foreignKeys;
+	if (!declared) throw new Error('missing fk_child');
+	return () => declared;
+};
+
+type RefOptions = NonNullable<Parameters<typeof ref>[1]>;
+const compositeRef = (options: RefOptions = {}) =>
+	ref('fk_parent', {
+		columns: ['parent_id', 'other_id'],
+		references: ['a', 'b'],
+		as: 'parent',
+		inverse: 'children',
+		...options,
+	});
+
+/** The oid of `manual_fk`, which `ALTER CONSTRAINT` keeps and a replacement does not. */
+async function oidOf(prepared: Prepared) {
+	return (await foreignKeys(prepared)).find(({ name }) => name === 'manual_fk')
+		?.oid;
+}
+
+describe('attributes of a live foreign key that change (#1255)', {
+	concurrent: false,
+}, () => {
+	const alter = (prepared: Prepared, clauses: string) =>
+		`ALTER TABLE ${child(prepared)} ALTER CONSTRAINT "manual_fk" ${clauses};`;
+	const replace = (prepared: Prepared, clauses: string) =>
+		`ALTER TABLE ${child(prepared)} DROP CONSTRAINT "manual_fk", ADD CONSTRAINT "manual_fk" FOREIGN KEY ("parent_id", "other_id") REFERENCES "${prepared.schema}"."fk_parent" ("a", "b")${clauses};`;
+
+	const TIMINGS = [
+		['NOT DEFERRABLE', '', {}],
+		[
+			'DEFERRABLE INITIALLY IMMEDIATE',
+			' DEFERRABLE INITIALLY IMMEDIATE',
+			{ deferrable: true },
+		],
+		[
+			'DEFERRABLE INITIALLY DEFERRED',
+			' DEFERRABLE INITIALLY DEFERRED',
+			{ deferred: true, name: 'declared_fk' },
+		],
+	] as const;
+	const LISTED = {
+		match: 'FULL',
+		onDelete: 'SET NULL',
+		onDeleteColumns: ['other_id'],
+	} as const;
+
+	it.each(
+		TIMINGS.flatMap(([from, clause]) =>
+			TIMINGS.filter(([to]) => to !== from).map(
+				([to, , options]) => [from, to, clause, options] as const,
+			),
+		),
+	)(
+		'changes the timing in place: %s to %s',
+		async (from, to, clause, options) => {
+			const prepared = await handWritten([
+				{
+					name: 'manual_fk',
+					clause: `${COMPOSITE} MATCH FULL ON DELETE SET NULL (other_id)${clause}`,
+				},
+			]);
+			const before = await definitions(prepared);
+			const oid = await oidOf(prepared);
+			const declared = fromRefs(compositeRef({ ...LISTED, ...options }));
+			const diff = await compared(prepared, declared);
+			expect(diff.changes).toMatchObject([
+				{
+					kind: 'alter_foreign_key',
+					destructive: false,
+					details: `Alter FK (parent_id, other_id) — ${from} → ${to}`,
+				},
+			]);
+			expect(up(diff, false)).toEqual([alter(prepared, to)]);
+			await runAll(prepared, up(diff, false));
+			expect((await compared(prepared, declared)).changes).toEqual([]);
+			expect(await definitions(prepared)).toMatchObject([
+				{
+					definition: expect.stringContaining(
+						'MATCH FULL ON DELETE SET NULL (other_id)',
+					),
+				},
+			]);
+			expect(await oidOf(prepared)).toBe(oid);
+			expect(down(diff, false)).toEqual([alter(prepared, from)]);
+			await runAll(prepared, down(diff, false));
+			expect(await definitions(prepared)).toEqual(before);
+			expect(await oidOf(prepared)).toBe(oid);
+		},
+	);
+
+	type Change = {
+		readonly title: string;
+		readonly live: string;
+		readonly declared: RefOptions;
+		readonly details: string;
+		readonly up: readonly ['alter' | 'replace', string];
+		readonly down: readonly ['alter' | 'replace', string];
+		/** Whether UP, and DOWN, accept rows that the key refused. */
+		readonly loses: readonly [boolean, boolean];
+	};
+	it.each<Change>([
+		{
+			title: 'MATCH FULL gained',
+			live: '',
+			declared: { match: 'FULL' },
+			details: 'MATCH SIMPLE → MATCH FULL',
+			up: ['replace', ' MATCH FULL'],
+			down: ['replace', ''],
+			loses: [false, true],
+		},
+		{
+			title: 'MATCH FULL lost',
+			live: ' MATCH FULL',
+			declared: { name: 'declared_fk' },
+			details: 'MATCH FULL → MATCH SIMPLE',
+			up: ['replace', ''],
+			down: ['replace', ' MATCH FULL'],
+			loses: [true, false],
+		},
+		{
+			title: 'a column list gained',
+			live: ' ON DELETE SET NULL',
+			declared: { onDelete: 'SET NULL', onDeleteColumns: ['other_id'] },
+			details: 'ON DELETE SET NULL → ON DELETE SET NULL (other_id)',
+			up: ['replace', ' ON DELETE SET NULL ("other_id")'],
+			down: ['replace', ' ON DELETE SET NULL'],
+			loses: [false, false],
+		},
+		{
+			title: 'a column list lost',
+			live: ' ON DELETE SET NULL (other_id)',
+			declared: { onDelete: 'SET NULL' },
+			details: 'ON DELETE SET NULL (other_id) → ON DELETE SET NULL',
+			up: ['replace', ' ON DELETE SET NULL'],
+			down: ['replace', ' ON DELETE SET NULL ("other_id")'],
+			loses: [false, false],
+		},
+		{
+			title: 'the enforcement lost',
+			live: '',
+			declared: { notEnforced: true },
+			details: 'ENFORCED → NOT ENFORCED',
+			up: ['alter', 'NOT ENFORCED'],
+			down: ['alter', 'ENFORCED'],
+			loses: [true, false],
+		},
+		{
+			title: 'the enforcement lost and another timing',
+			live: '',
+			declared: { notEnforced: true, deferrable: true, name: 'declared_fk' },
+			details:
+				'NOT DEFERRABLE → DEFERRABLE INITIALLY IMMEDIATE; ENFORCED → NOT ENFORCED',
+			up: ['alter', 'DEFERRABLE INITIALLY IMMEDIATE NOT ENFORCED'],
+			down: ['alter', 'NOT DEFERRABLE ENFORCED'],
+			loses: [true, false],
+		},
+		{
+			title: 'NOT VALID declared notEnforced',
+			live: ' NOT VALID',
+			declared: { notEnforced: true },
+			details: 'ENFORCED → NOT ENFORCED',
+			up: ['alter', 'NOT ENFORCED'],
+			down: ['replace', ' NOT VALID'],
+			loses: [true, false],
+		},
+		{
+			title: 'the enforcement lost with another action',
+			live: '',
+			declared: { notEnforced: true, onDelete: 'CASCADE' },
+			details:
+				'ON DELETE NO ACTION → ON DELETE CASCADE; ENFORCED → NOT ENFORCED',
+			up: ['replace', ' ON DELETE CASCADE NOT ENFORCED'],
+			down: ['replace', ''],
+			loses: [true, false],
+		},
+		{
+			title: 'NOT VALID declared valid with another action',
+			live: ' NOT VALID',
+			declared: { onDelete: 'CASCADE' },
+			details: 'ON DELETE NO ACTION → ON DELETE CASCADE; NOT VALID → VALID',
+			up: ['replace', ' ON DELETE CASCADE'],
+			down: ['replace', ' NOT VALID'],
+			loses: [false, true],
+		},
+		{
+			title: 'notValid with another action',
+			live: '',
+			declared: { onDelete: 'CASCADE', notValid: true },
+			details: 'ON DELETE NO ACTION → ON DELETE CASCADE; VALID → NOT VALID',
+			up: ['replace', ' ON DELETE CASCADE NOT VALID'],
+			down: ['replace', ''],
+			loses: [true, false],
+		},
+	])('gives one statement each way: $title', async (change) => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: `${COMPOSITE}${change.live}` },
+		]);
+		const statement = ([form, clauses]: Change['up']) =>
+			form === 'alter' ? alter(prepared, clauses) : replace(prepared, clauses);
+		const before = await definitions(prepared);
+		const oid = await oidOf(prepared);
+		const declared = fromRefs(compositeRef(change.declared));
+		const diff = await compared(prepared, declared);
+		expect(diff.changes).toMatchObject([
+			{
+				kind: 'alter_foreign_key',
+				destructive: change.loses[0],
+				details: `Alter FK (parent_id, other_id) — ${change.details}`,
+			},
+		]);
+		expect(up(diff)).toEqual([statement(change.up)]);
+		expect(up(diff, false)).toEqual(change.loses[0] ? [] : up(diff));
+		await runAll(prepared, up(diff));
+		expect((await compared(prepared, declared)).changes).toEqual([]);
+		expect((await oidOf(prepared)) === oid).toBe(change.up[0] === 'alter');
+		expect(down(diff)).toEqual([statement(change.down)]);
+		// A plan without destructive changes has no DOWN for the UP it leaves out.
+		expect(down(diff, false)).toEqual(
+			change.loses[0] || change.loses[1] ? [] : down(diff),
+		);
+		await runAll(prepared, down(diff));
+		expect(await definitions(prepared)).toEqual(before);
+	});
+
+	it('changes the timing of a NOT VALID key, then validates it', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: `${COMPOSITE} NOT VALID` },
+		]);
+		const [before] = await definitions(prepared);
+		const declared = fromRefs(compositeRef({ deferrable: true }));
+		const diff = await compared(prepared, declared);
+		expect(diff.changes.map(({ kind }) => kind)).toEqual([
+			'alter_foreign_key',
+			'validate_constraint',
+		]);
+		expect(diff.changes[0]?.details).toBe(
+			'Alter FK (parent_id, other_id) — NOT DEFERRABLE → DEFERRABLE INITIALLY IMMEDIATE',
+		);
+		expect(up(diff, false)).toEqual([
+			alter(prepared, 'DEFERRABLE INITIALLY IMMEDIATE'),
+			`ALTER TABLE ${child(prepared)} VALIDATE CONSTRAINT "manual_fk";`,
+		]);
+		await runAll(prepared, up(diff, false));
+		expect((await compared(prepared, declared)).changes).toEqual([]);
+		await runAll(prepared, down(diff));
+		expect(await definitions(prepared)).toEqual([
+			{
+				...before,
+				validated: true,
+				definition: before?.definition.replace(' NOT VALID', ''),
+			},
+		]);
+	});
+
+	it('only validates a NOT VALID key declared valid', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: `${COMPOSITE} NOT VALID` },
+		]);
+		const declared = fromRefs(compositeRef({ name: 'declared_fk' }));
+		const diff = await compared(prepared, declared);
+		expect(up(diff)).toEqual([
+			`ALTER TABLE ${child(prepared)} VALIDATE CONSTRAINT "manual_fk";`,
+		]);
+		await runAll(prepared, up(diff));
+		expect((await compared(prepared, declared)).changes).toEqual([]);
+	});
+
+	it('changes the timing of a NOT ENFORCED key without validating it', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: `${COMPOSITE} NOT ENFORCED` },
+		]);
+		const before = await definitions(prepared);
+		const declared = fromRefs(
+			compositeRef({ notEnforced: true, deferrable: true }),
+		);
+		const diff = await compared(prepared, declared);
+		expect(up(diff)).toEqual([
+			alter(prepared, 'DEFERRABLE INITIALLY IMMEDIATE'),
+		]);
+		await runAll(prepared, up(diff));
+		expect((await compared(prepared, declared)).changes).toEqual([]);
+		await runAll(prepared, down(diff));
+		expect(await definitions(prepared)).toEqual(before);
+	});
+
+	it('reports a NOT ENFORCED key declared enforced, without SQL', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: `${COMPOSITE} NOT ENFORCED` },
+		]);
+		const diff = await compared(
+			prepared,
+			fromRefs(compositeRef({ match: 'FULL', deferrable: true })),
+		);
+		expect(diff.changes.map(({ kind }) => kind)).toEqual([
+			'foreign_key_not_enforced',
+		]);
+		expect(up(diff)).toEqual([]);
+		expect(down(diff)).toEqual([]);
+	});
+
+	it('gives the same SQL for a snapshot as for the connected database', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: `${COMPOSITE} MATCH FULL DEFERRABLE` },
+		]);
+		const adapter = createPgAdapter(prepared.pool);
+		const live = await adapter.introspect({ schema: prepared.schema });
+		const [key] = fromRefs(
+			compositeRef({ match: 'FULL', name: 'declared_fk', onDelete: 'CASCADE' }),
+		)();
+		const snapshot = createPgPhysicalModel({
+			mode: 'physical',
+			schema: prepared.schema,
+			model: live,
+		});
+		const desired = createPgPhysicalModel({
+			mode: 'physical',
+			schema: prepared.schema,
+			model: modelOf(
+				[...live.tables.values()].map((table) =>
+					table.name === 'fk_child'
+						? { ...table, foreignKeys: [key as ForeignKeyIR] }
+						: table,
+				),
+			),
+		});
+		const pure = compareSchemata(desired, snapshot);
+		const connected = await comparePgDatabaseSchema(adapter, desired);
+		const expected = [
+			[replace(prepared, ' MATCH FULL ON DELETE CASCADE')],
+			[replace(prepared, ' MATCH FULL DEFERRABLE')],
+		];
+		expect([up(connected), down(connected)]).toEqual(expected);
+		expect([
+			renderMigrationSQL(pure, { includeDestructive: true }),
+			generateDownSQL(pure, { includeDestructive: true }),
+		]).toEqual(expected);
+	});
+
+	it('keeps the old key when rows break the new one', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: COMPOSITE },
+		]);
+		await sql(
+			prepared,
+			`INSERT INTO ${child(prepared)} (id, parent_id) VALUES (1, 7)`,
+		);
+		const before = await foreignKeys(prepared);
+		const diff = await compared(
+			prepared,
+			fromRefs(compositeRef({ match: 'FULL' })),
+		);
+		await expect(runAll(prepared, up(diff))).rejects.toMatchObject({
+			code: '23503',
+		});
+		expect(await foreignKeys(prepared)).toEqual(before);
+	});
+
+	it('fails and adds nothing when the live key is gone', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: COMPOSITE },
+		]);
+		const diff = await compared(
+			prepared,
+			fromRefs(compositeRef({ match: 'FULL' })),
+		);
+		await sql(
+			prepared,
+			`ALTER TABLE ${child(prepared)} DROP CONSTRAINT manual_fk`,
+		);
+		await expect(runAll(prepared, up(diff))).rejects.toMatchObject({
+			code: '42704',
+		});
+		expect(await foreignKeys(prepared)).toEqual([]);
+	});
+
+	it.each([
+		['a plain name', 'manual_fk'],
+		['a name holding a line break', 'manual\nDROP TABLE x; --'],
+	])(
+		'restores a removed key with MATCH FULL and a list: %s',
+		async (_label, name) => {
+			const prepared = await handWritten([
+				{
+					name,
+					clause: `${COMPOSITE} MATCH FULL ON DELETE SET NULL (other_id)`,
+				},
+			]);
+			const before = await definitions(prepared);
+			const diff = await compared(prepared, removeAll);
+			await runAll(prepared, up(diff));
+			expect(await definitions(prepared)).toEqual([]);
+			await runAll(prepared, down(diff));
+			expect(await definitions(prepared)).toEqual(before);
+		},
+	);
+
+	it.each<[string, string, (live: ForeignKeyIR) => ForeignKeyIR]>([
+		[
+			'a list in another order',
+			' MATCH FULL ON DELETE SET NULL (other_id, parent_id)',
+			(live) => ({ ...live, onDeleteColumns: ['parent_id', 'other_id'] }),
+		],
+		[
+			'a list of every column against none',
+			' ON DELETE SET NULL (other_id, parent_id)',
+			({ onDeleteColumns: _columns, ...live }) => live,
+		],
+		[
+			'deferrable false against absent',
+			'',
+			(live) => ({ ...live, deferrable: false }),
+		],
+		[
+			'notValid against a validated key',
+			'',
+			(live) => ({ ...live, notValid: true }),
+		],
+	])(
+		'gives no change for %s, connected and on a snapshot',
+		async (_label, clause, declare) => {
+			const prepared = await handWritten([
+				{ name: 'manual_fk', clause: `${COMPOSITE}${clause}` },
+			]);
+			const adapter = createPgAdapter(prepared.pool);
+			const live = await adapter.introspect({ schema: prepared.schema });
+			const physical = (model: ReturnType<typeof modelOf> | typeof live) =>
+				createPgPhysicalModel({
+					mode: 'physical',
+					schema: prepared.schema,
+					model,
+				});
+			const desired = physical(
+				modelOf(
+					[...live.tables.values()].map((table) => ({
+						...table,
+						foreignKeys: table.foreignKeys.map(declare),
+					})),
+				),
+			);
+			expect((await comparePgDatabaseSchema(adapter, desired)).changes).toEqual(
+				[],
+			);
+			expect(compareSchemata(desired, physical(live)).changes).toEqual([]);
+		},
+	);
+
+	it.each([
+		['a new action', { onDelete: 'CASCADE' } as const, ' ON DELETE CASCADE'],
+		['nothing else', {}, undefined],
+	])(
+		'keeps a name chosen by PostgreSQL when none is declared: %s',
+		async (_label, options, clauses) => {
+			const prepared = await handWritten([]);
+			await sql(
+				prepared,
+				`ALTER TABLE ${child(prepared)} ADD ${COMPOSITE.replace('$S', quoteIdent(prepared.schema))}`,
+			);
+			const [created] = await foreignKeys(prepared);
+			expect(created?.name).toBe('fk_child_parent_id_other_id_fkey');
+			const diff = await compared(prepared, fromRefs(compositeRef(options)));
+			expect(up(diff)).toEqual(
+				clauses === undefined
+					? []
+					: [
+							replace(prepared, clauses).replaceAll(
+								'"manual_fk"',
+								'"fk_child_parent_id_other_id_fkey"',
+							),
+						],
+			);
+			expect(diff.changes).toHaveLength(clauses === undefined ? 0 : 1);
+		},
+	);
+
+	it.each([
+		['another timing', ' DEFERRABLE', {}, 'fk_definition_mismatch'],
+		['ON UPDATE alone', ' ON UPDATE CASCADE', {}, 'fk_definition_mismatch'],
+		[
+			'a list alone',
+			' ON DELETE SET NULL (other_id)',
+			{ onDelete: 'SET NULL' as const },
+			'fk_on_delete_mismatch',
+		],
+	])(
+		'gives verify --json the type of the difference: %s',
+		async (_label, clause, declared, type) => {
+			const prepared = await handWritten([
+				{ name: 'manual_fk', clause: `${COMPOSITE}${clause}` },
+			]);
+			await declare(prepared, [
+				{
+					...parentTable,
+					columns: [
+						...parentTable.columns,
+						{ name: 'a', type: 'integer', nullable: true },
+						{ name: 'b', type: 'integer', nullable: true },
+					],
+				},
+				childTable([
+					{
+						columns: ['parent_id', 'other_id'],
+						references: { table: 'fk_parent', columns: ['a', 'b'] },
+						...declared,
+					},
+				]),
+			]);
+			expect(
+				json(verify(prepared)).issues.filter(({ type }: { type: string }) =>
+					type.startsWith('fk_'),
+				),
+			).toMatchObject([{ type, severity: 'warning', table: 'fk_child' }]);
+		},
+	);
+});
+
+describe('temporal foreign keys', { concurrent: false }, () => {
+	const plain = (): ForeignKeyIR => ({
+		columns: ['room', 'held'],
+		references: { table: 'fk_room', columns: ['id', 'held'] },
+	});
+	const details = (name: string) =>
+		`foreign key ${name} on fk_child: it is temporal (PERIOD); dbsp cannot declare it and does not plan its removal`;
+
+	it('reports an undeclared key and plans no removal of it', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: TEMPORAL },
+		]);
+		const before = await foreignKeys(prepared);
+		const diff = await compared(prepared, removeAll);
+		expect(diff.changes).toMatchObject([
+			{
+				kind: 'undeclared_temporal_foreign_key',
+				table: 'fk_child',
+				destructive: false,
+				details: details('manual_fk'),
+			},
+		]);
+		expect([up(diff), down(diff)]).toEqual([[], []]);
+		expect(await foreignKeys(prepared)).toEqual(before);
+	});
+
+	it('refuses to render a plain declaration on the columns of a temporal key', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: TEMPORAL },
+		]);
+		const diff = await compared(prepared, () => [plain()]);
+		expect(diff.changes.map(({ kind }) => kind)).toEqual(['alter_foreign_key']);
+		const message =
+			'Cannot change foreign key manual_fk on fk_child: it uses PERIOD, which dbsp cannot render';
+		expect(() => up(diff)).toThrow(message);
+		expect(() => down(diff)).toThrow(message);
+	});
+
+	it.each([
+		['before', 'a_fk'],
+		['after', 'z_fk'],
+	])(
+		'compares the ordinary key when its name sorts %s that of the temporal one',
+		async (_label, name) => {
+			const prepared = await handWritten([
+				{ name: 'manual_fk', clause: TEMPORAL },
+			]);
+			await sql(
+				prepared,
+				`ALTER TABLE ${child(prepared)} ADD CONSTRAINT ${name} FOREIGN KEY (room, held) REFERENCES "${prepared.schema}".fk_room (id, held) ON DELETE CASCADE`,
+			);
+			const diff = await compared(prepared, () => [plain()]);
+			expect(diff.changes.map(({ kind, details }) => [kind, details])).toEqual([
+				[
+					'alter_foreign_key',
+					'Alter FK (room, held) — ON DELETE CASCADE → ON DELETE NO ACTION',
+				],
+				['undeclared_temporal_foreign_key', details('manual_fk')],
+			]);
+			expect(up(diff)).toEqual([
+				`ALTER TABLE ${child(prepared)} DROP CONSTRAINT "${name}", ADD CONSTRAINT "${name}" FOREIGN KEY ("room", "held") REFERENCES "${prepared.schema}"."fk_room" ("id", "held");`,
+			]);
+		},
+	);
+
+	it('throws, naming the key, for the snapshot and its migration to an empty schema', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual\nfk', clause: TEMPORAL },
+		]);
+		const target = fixtures.schemaName();
+		await createSchema(target);
+		const adapter = createPgAdapter(prepared.pool);
+		const live = await adapter.introspect({ schema: prepared.schema });
+		expect(live.warnings).toContain(
+			'Foreign key "manual\\nfk" on table "fk_child" is temporal (PERIOD), which a schema cannot declare and generateDDL does not recreate',
+		);
+		const desired = createPgPhysicalModel({
+			mode: 'physical',
+			schema: target,
+			model: live,
+		});
+		expect(() => generateDDL(desired)).toThrow(
+			'generateDDL cannot recreate a temporal foreign key (PERIOD): "manual\\nfk" on table "fk_child"',
+		);
+		const diff = await comparePgDatabaseSchema(adapter, desired);
+		expect(() => up(diff)).toThrow(
+			'Cannot render foreign key manual\\nfk on fk_child: it uses PERIOD, which dbsp cannot render',
+		);
+	});
+
+	it('leaves the key out of the counts of a managed run and warns in verify', async () => {
+		const prepared = await fixtures.prepared('');
+		const tables = (extra: TableIR['columns'] = []): readonly TableIR[] => {
+			const base = childTable([]);
+			return [
+				parentTable,
+				{
+					...base,
+					columns: [
+						...base.columns,
+						{ name: 'room', type: 'int4range', nullable: true },
+						{ name: 'held', type: 'daterange', nullable: true },
+						...extra,
+					],
+				},
+			];
+		};
+		await declare(prepared, tables());
+		migrate(prepared);
+		const rooms = fixtures.schemaName();
+		await createSchema(rooms);
+		await sql(
+			prepared,
+			`CREATE TABLE "${rooms}".fk_room (id int4range, held daterange, PRIMARY KEY (id, held WITHOUT OVERLAPS));
+			 ALTER TABLE ${child(prepared)} ADD CONSTRAINT "manual\nfk" FOREIGN KEY (room, PERIOD held) REFERENCES "${rooms}".fk_room (id, PERIOD held)`,
+		);
+		const verified = verify(prepared);
+		expect(verified.status, verified.output).toBe(0);
+		expect(json(verified).issues).toEqual([
+			{
+				severity: 'warning',
+				type: 'fk_temporal_undeclared',
+				table: 'fk_child',
+				message: details('manual\nfk'),
+			},
+		]);
+		const text = verify(prepared, false);
+		expect(text.status, text.output).toBe(0);
+		expect(text.stdout).toContain(details('manual\\nfk'));
+		await expect(
+			migratePgInternal(prepared.pool, modelOf(tables()), {
+				schema: prepared.schema,
+				mode: 'check',
+			}),
+		).resolves.toEqual({ kind: 'no-drift' });
+		await declare(
+			prepared,
+			tables([{ name: 'note', type: 'integer', nullable: true }]),
+		);
+		const applied = apply(prepared, ['--dry-run']);
+		expect(applied.status, applied.output).toBe(0);
+		expect(applied.stdout).toContain('ADD COLUMN \\"note\\"');
+		expect(applied.stdout).not.toContain('manual');
+	});
 });
 
 describe('dbsp apply on a removed or changed foreign key', {

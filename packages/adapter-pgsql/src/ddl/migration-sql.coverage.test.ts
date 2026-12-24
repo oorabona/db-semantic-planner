@@ -58,7 +58,7 @@ describe('migration-sql coverage', () => {
 	});
 
 	describe('alter_foreign_key (drop + re-add)', () => {
-		it('generates drop + add statements', () => {
+		it('replaces the key in one statement', () => {
 			const fk: ForeignKeyIR = {
 				columns: ['user_id'],
 				references: { table: 'users', columns: ['id'] },
@@ -74,10 +74,9 @@ describe('migration-sql coverage', () => {
 				},
 			]);
 			const sql = generateMigrationSQL(diff);
-			expect(sql).toHaveLength(1);
-			expect(sql[0]).toContain('DROP CONSTRAINT IF EXISTS');
-			expect(sql[0]).toContain('ADD CONSTRAINT');
-			expect(sql[0]).toContain('ON DELETE CASCADE');
+			expect(sql).toEqual([
+				'ALTER TABLE "posts" DROP CONSTRAINT "fk_posts_user_id", ADD CONSTRAINT "fk_posts_user_id" FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON DELETE CASCADE;',
+			]);
 		});
 
 		it('returns undefined when meta.fk is missing', () => {

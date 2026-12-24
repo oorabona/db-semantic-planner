@@ -183,7 +183,8 @@ interface RawForeignKey {
 	enforced: boolean;
 	period: boolean;
 	match_full: boolean;
-	delete_column_list: boolean;
+	/** The columns the delete action is limited to, in catalogue order; null when it changes them all. */
+	delete_columns: readonly (string | null)[] | null;
 }
 
 /** Catalogue facts of a live foreign key, kept off the IR (`notEnforced` is read where the server has `conenforced`). */
@@ -260,7 +261,7 @@ function liveForeignKeyFacts(
 			deferrable: row.is_deferrable === 'YES',
 			initiallyDeferred: row.initially_deferred === 'YES',
 			matchFull: row.match_full === true,
-			deleteColumnList: row.delete_column_list === true,
+			deleteColumnList: (row.delete_columns ?? null) !== null,
 		});
 	}
 	return [...byConstraint.values()].map((entry) => ({
@@ -744,7 +745,16 @@ async function queryAllCatalogs(
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conperiod')::boolean, false) AS period,
 			   c.confmatchtype = 'f' AS match_full,
-			   (pg_catalog.to_jsonb(c) ->> 'confdelsetcols') IS NOT NULL AS delete_column_list
+			   (SELECT pg_catalog.array_agg(listed_attr.attname::text ORDER BY listed.ord)
+			      FROM pg_catalog.jsonb_array_elements_text(
+			        CASE pg_catalog.jsonb_typeof(pg_catalog.to_jsonb(c) -> 'confdelsetcols')
+			          WHEN 'array' THEN pg_catalog.to_jsonb(c) -> 'confdelsetcols'
+			        END
+			      ) WITH ORDINALITY AS listed(attnum, ord)
+			      LEFT JOIN pg_attribute listed_attr
+			        ON listed_attr.attrelid = c.conrelid
+			        AND listed_attr.attnum = listed.attnum::smallint
+			   ) AS delete_columns
 			 FROM pg_constraint c
 			 JOIN pg_class source_rel ON source_rel.oid = c.conrelid
 			 JOIN pg_namespace source_ns ON source_ns.oid = source_rel.relnamespace
@@ -1329,7 +1339,42 @@ interface FKEntry {
 	refs: string[];
 	deleteRule: string;
 	updateRule: string;
-	deferred: boolean;
+	attributes: Pick<
+		ForeignKeyIR,
+		| 'match'
+		| 'onDeleteColumns'
+		| 'deferrable'
+		| 'deferred'
+		| 'notEnforced'
+		| 'notValid'
+		| 'period'
+	>;
+}
+
+/** The attributes of a key that differ from their default. */
+function foreignKeyAttributes(row: RawForeignKey): FKEntry['attributes'] {
+	const onDeleteColumns = row.delete_columns?.map((column) => {
+		if (column === null)
+			throw new Error(
+				`Cannot read the ON DELETE columns of foreign key ${JSON.stringify(row.constraint_name)} on table ${JSON.stringify(row.source_table)}`,
+			);
+		return column;
+	});
+	return {
+		...(row.match_full === true ? { match: 'FULL' } : {}),
+		...(onDeleteColumns === undefined ? {} : { onDeleteColumns }),
+		...(row.is_deferrable !== 'YES'
+			? {}
+			: row.initially_deferred === 'YES'
+				? { deferred: true }
+				: { deferrable: true }),
+		...(row.enforced === false
+			? { notEnforced: true }
+			: row.not_valid === true
+				? { notValid: true }
+				: {}),
+		...(row.period === true ? { period: true } : {}),
+	};
 }
 
 /** Build a Map<sourceTable + constraintName, FKEntry> from raw FK rows. */
@@ -1351,7 +1396,7 @@ function buildFKMap(rows: RawForeignKey[]): Map<string, FKEntry> {
 				refs: [fk.target_column],
 				deleteRule: fk.delete_rule,
 				updateRule: fk.update_rule,
-				deferred: fk.is_deferrable === 'YES' && fk.initially_deferred === 'YES',
+				attributes: foreignKeyAttributes(fk),
 			});
 		}
 	}
@@ -1728,11 +1773,15 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			},
 			...(onDelete !== 'NO ACTION' ? { onDelete } : {}),
 			...(onUpdate !== 'NO ACTION' ? { onUpdate } : {}),
-			...(fk.deferred ? { deferred: true } : {}),
+			...fk.attributes,
 		};
 		foreignKeys.push(
 			recordForeignKeyName(entry, { name: fk.name, source: 'catalog' }),
 		);
+		if (entry.period)
+			ctx.warnings.push(
+				`Foreign key ${JSON.stringify(fk.name)} on table ${JSON.stringify(tableName)} is temporal (PERIOD), which a schema cannot declare and generateDDL does not recreate`,
+			);
 	}
 
 	if (!pkCols) {
@@ -2148,15 +2197,6 @@ async function readIntrospectionCatalog(
 					nullsNotDistinct: row.nulls_not_distinct,
 					deferrable: row.is_deferrable,
 					initiallyDeferred: row.initially_deferred,
-				})),
-			temporalForeignKeys: foreignKeyFacts
-				.filter((fact) => fact.period)
-				.map(({ table, name, columns, references }) => ({
-					table,
-					catalogTable: table,
-					name,
-					columns,
-					references,
 				})),
 		} satisfies PgObservedConstraints,
 		hierarchies,

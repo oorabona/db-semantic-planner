@@ -4437,7 +4437,9 @@ describe('FK enhancements — compareForeignKeys', () => {
 		);
 		const change = diff.changes.find((c) => c.kind === 'alter_foreign_key');
 		expect(change).toBeDefined();
-		expect(change?.details).toContain('onDelete/onUpdate/deferred');
+		expect(change?.details).toBe(
+			'Alter FK (user_id) — ON UPDATE NO ACTION → ON UPDATE CASCADE',
+		);
 	});
 
 	it('should detect deferred change', () => {
@@ -4455,7 +4457,9 @@ describe('FK enhancements — compareForeignKeys', () => {
 		);
 		const change = diff.changes.find((c) => c.kind === 'alter_foreign_key');
 		expect(change).toBeDefined();
-		expect(change?.details).toContain('onDelete/onUpdate/deferred');
+		expect(change?.details).toBe(
+			'Alter FK (user_id) — NOT DEFERRABLE → DEFERRABLE INITIALLY DEFERRED',
+		);
 	});
 
 	it('should detect combined onDelete+onUpdate+deferred change', () => {
@@ -5661,13 +5665,12 @@ describe('live foreign-key facts and matches', () => {
 			schema: 'app',
 			liveForeignKeyFacts: [
 				fact('child', 'a_fk'),
-				fact('child', 'z_fk', { notValid: true, period: true }),
+				fact('child', 'z_fk', { notValid: true }),
 			],
 		});
 		expect(diff.matches?.foreignKeys.map((pair) => pair.liveFacts)).toEqual([
-			fact('child', 'z_fk', { notValid: true, period: true }),
+			fact('child', 'z_fk', { notValid: true }),
 		]);
-		expect(diff.matches?.foreignKeys[0]?.liveFacts?.period).toBe(true);
 		expect(
 			withoutAutomaticCreations(diff.changes).map((change) => change.kind),
 		).toEqual(['validate_constraint']);
@@ -5998,7 +6001,45 @@ describe('live foreign-key facts and matches', () => {
 		]);
 	});
 
-	it('reports a renamed NOT VALID foreign key instead of validating it', () => {
+	it('compares an ordinary declaration with the ordinary key and reports the temporal one', () => {
+		const declared = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [toParent()],
+			}),
+		]);
+		const live = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [toParent({ name: 'a_fk' }), toParent({ name: 'z_fk' })],
+			}),
+		]);
+		const diff = compareSchemata(declared, live, {
+			schema: 'app',
+			liveForeignKeyFacts: [
+				fact('child', 'a_fk'),
+				fact('child', 'z_fk', { period: true }),
+			],
+		});
+		expect(diff.matches?.foreignKeys.map((pair) => pair.liveFacts)).toEqual([
+			fact('child', 'a_fk'),
+		]);
+		expect(withoutAutomaticCreations(diff.changes)).toMatchObject([
+			{
+				kind: 'undeclared_temporal_foreign_key',
+				table: 'child',
+				destructive: false,
+				details:
+					'foreign key z_fk on child: it is temporal (PERIOD); dbsp cannot declare it and does not plan its removal',
+			},
+		]);
+	});
+
+	it('validates a renamed NOT VALID foreign key under its live name', () => {
 		const declared = makeModel([
 			parent,
 			makeTable({
@@ -6013,17 +6054,13 @@ describe('live foreign-key facts and matches', () => {
 		});
 		expect(withoutAutomaticCreations(diff.changes)).toEqual([
 			{
-				kind: 'foreign_key_name_mismatch',
+				kind: 'validate_constraint',
 				table: 'child',
 				destructive: false,
-				details:
-					'foreign key renamed "fk on child: it is named renamed "fk, not fk_child_parent_id; rename it with ALTER TABLE "app"."child" RENAME CONSTRAINT "renamed ""fk" TO "fk_child_parent_id"',
+				details: 'Validate FK constraint on (parent_id)',
 				meta: {
 					fk: toParent(),
-					liveName: 'renamed "fk',
-					declaredName: 'fk_child_parent_id',
-					repair:
-						'ALTER TABLE "app"."child" RENAME CONSTRAINT "renamed ""fk" TO "fk_child_parent_id"',
+					live: { name: 'renamed "fk', period: false },
 				},
 			},
 		]);

@@ -399,7 +399,7 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 		expect(await constraints(COPY, 'u')).toEqual(unique);
 		expect(await constraints(COPY, 'f')).toEqual([
 			`child | child_parent | FOREIGN KEY (a, c) REFERENCES ${COPY}.parent(area, code)`,
-			`loose | loose_parent | FOREIGN KEY (a, c) REFERENCES ${COPY}.parent(area, code)`,
+			`loose | loose_parent | FOREIGN KEY (a, c) REFERENCES ${COPY}.parent(area, code) NOT VALID`,
 			`unrelated | unrelated_parent_id_fkey | FOREIGN KEY (parent_id) REFERENCES ${COPY}.parent(id)`,
 		]);
 	});
@@ -732,21 +732,25 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 				{ name: 'booking_fk', period: true },
 				{ name: 'floor_building_id_fkey', period: false },
 			]);
-			const refusal =
-				'generateDDL cannot recreate a temporal foreign key (PERIOD): "booking_fk" on table "roomBooking"';
+			const refusal = (key: string, table: string) =>
+				`generateDDL cannot recreate a temporal foreign key (PERIOD): "${key}" on table "${table}"`;
 			const physical = createPgPhysicalModel({
 				mode: 'physical',
 				model,
 				schema: COPY,
 			});
-			expect(() => generateDDL(physical)).toThrow(refusal);
+			expect(() => generateDDL(physical)).toThrow(
+				refusal('booking_fk', 'roomBooking'),
+			);
 			const mapped = createPgPhysicalModel({
 				mode: 'logical',
 				model,
 				schema: COPY,
 				dbCasing: 'snake_case',
 			});
-			expect(() => generateDDL(mapped)).toThrow(refusal);
+			expect(() => generateDDL(mapped)).toThrow(
+				refusal('booking_fk', 'room_booking'),
+			);
 
 			const compared = await comparePgDatabaseSchema(
 				await createPgsqlAdapterForSchema(SOURCE),
@@ -771,7 +775,9 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 				...booking,
 				foreignKeys: foreignKeys.map((fk) => ({ ...fk })),
 			});
-			expect(() => render(copied)).toThrow(refusal);
+			expect(() => render(copied)).toThrow(
+				refusal('(roomId, valid)', 'roomBooking'),
+			);
 			const qualified = await introspectSource();
 			(qualified.tables as Map<string, unknown>).set('roomBooking', {
 				...booking,
@@ -780,14 +786,18 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 					references: { ...fk.references, schema: COPY },
 				})),
 			});
-			expect(() => render(qualified)).toThrow(refusal);
+			expect(() => render(qualified)).toThrow(
+				refusal('(roomId, valid)', 'roomBooking'),
+			);
 			const mappedCopy = createPgPhysicalModel({
 				mode: 'logical',
 				model: copied,
 				schema: COPY,
 				dbCasing: 'snake_case',
 			});
-			expect(() => generateDDL(mappedCopy)).toThrow(refusal);
+			expect(() => generateDDL(mappedCopy)).toThrow(
+				refusal('fk_room_booking_room_id_valid', 'room_booking'),
+			);
 
 			const rest = [
 				`CREATE TABLE "${COPY}"."building" (\n  "id" INT4 NOT NULL,\n  CONSTRAINT "pk_building" PRIMARY KEY ("id")\n);`,

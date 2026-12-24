@@ -294,11 +294,26 @@ export interface ForeignKeyIR {
 	/** Update behavior */
 	readonly onUpdate?: OnDeleteAction;
 
-	/** Whether this FK constraint is deferrable (DEFERRABLE INITIALLY DEFERRED) */
+	/** `MATCH FULL`: a key is entirely null or entirely set. Absent for `MATCH SIMPLE`. */
+	readonly match?: 'FULL';
+
+	/** The columns that `ON DELETE SET NULL` or `SET DEFAULT` changes. Absent for every column of the key. */
+	readonly onDeleteColumns?: readonly string[];
+
+	/** Whether this FK constraint is deferrable; `INITIALLY IMMEDIATE` unless `deferred` is true. */
+	readonly deferrable?: boolean;
+
+	/** Whether this FK constraint is deferrable and initially deferred (DEFERRABLE INITIALLY DEFERRED) */
 	readonly deferred?: boolean;
+
+	/** Whether PostgreSQL does not check the constraint (`NOT ENFORCED`, PostgreSQL 18 and later). */
+	readonly notEnforced?: boolean;
 
 	/** If true, add the constraint WITHOUT scanning existing rows (NOT VALID). Use validate_constraint to validate later. */
 	readonly notValid?: boolean;
+
+	/** Whether the key is temporal (`PERIOD`), as introspection reads it. A schema cannot declare one. */
+	readonly period?: boolean;
 }
 
 /**

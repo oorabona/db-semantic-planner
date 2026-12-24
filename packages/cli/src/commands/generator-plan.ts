@@ -31,6 +31,7 @@ import {
 	createPgDeclaredAdoptionStep,
 	formatPgIndexRemovalPrecondition,
 	generateMigrationSQL as generateMigrationSQLForPhysicalDiff,
+	managedSchemaDiff,
 	modelForDeclaredAdoption,
 	pgDeclaredAdoptionDeclaration,
 } from '@dbsp/adapter-pgsql/internal';
@@ -409,6 +410,7 @@ function getGeneratorPhase(
 			return 16;
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'undeclared_temporal_foreign_key':
 		case 'unique_constraint_mismatch':
 			return 16;
 		case 'enable_rls':
@@ -606,7 +608,7 @@ export async function runGeneratorPlan(input: {
 	}
 	const { pool } = await createDbConnection(input.db);
 	try {
-		const diff = await comparePgDatabaseSchema(
+		const compared = await comparePgDatabaseSchema(
 			createPgAdapter(pool),
 			physical.model,
 			{
@@ -619,6 +621,7 @@ export async function runGeneratorPlan(input: {
 				ignoreUnmanagedExtensions: true,
 			},
 		);
+		const diff = managedSchemaDiff(compared);
 		const declaredLifecycleWork = [...loaded.model.tables.values()].some(
 			(table) =>
 				table.adopt === true ||

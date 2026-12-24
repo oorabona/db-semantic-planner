@@ -631,11 +631,9 @@ describe('generateMigrationSQL', () => {
 				]),
 			);
 
-			expect(sql).toHaveLength(1);
-			// Single statement with drop + add (joined by newline)
-			expect(sql[0]).toContain('DROP CONSTRAINT IF EXISTS "fk_posts_user_id"');
-			expect(sql[0]).toContain('ADD CONSTRAINT "fk_posts_user_id"');
-			expect(sql[0]).toContain('ON DELETE SET NULL');
+			expect(sql).toEqual([
+				'ALTER TABLE "posts" DROP CONSTRAINT "fk_posts_user_id", ADD CONSTRAINT "fk_posts_user_id" FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON DELETE SET NULL;',
+			]);
 		});
 	});
 
@@ -2298,9 +2296,9 @@ describe('generateDownSQL', () => {
 				]),
 			);
 
-			expect(sql).toHaveLength(1);
-			expect(sql[0]).toContain('DROP CONSTRAINT IF EXISTS "fk_orders_user_id"');
-			expect(sql[0]).toContain('ON DELETE SET NULL');
+			expect(sql).toEqual([
+				'ALTER TABLE "orders" DROP CONSTRAINT "fk_orders_user_id", ADD CONSTRAINT "fk_orders_user_id" FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON DELETE SET NULL;',
+			]);
 		});
 	});
 
@@ -2992,10 +2990,10 @@ describe('generateDownSQL', () => {
 
 			expect(generateMigrationSQL(diff)).toEqual([
 				'CREATE UNIQUE INDEX "parents_external_id_unique" ON "parents" ("external_id");',
-				'ALTER TABLE "children" DROP CONSTRAINT IF EXISTS "fk_children_parent_external_id";\nALTER TABLE "children" ADD CONSTRAINT "fk_children_parent_external_id" FOREIGN KEY ("parent_external_id") REFERENCES "parents" ("external_id") ON DELETE CASCADE;',
+				'ALTER TABLE "children" DROP CONSTRAINT "fk_children_parent_external_id", ADD CONSTRAINT "fk_children_parent_external_id" FOREIGN KEY ("parent_external_id") REFERENCES "parents" ("external_id") ON DELETE CASCADE;',
 			]);
 			expect(generateDownSQL(diff)).toEqual([
-				'ALTER TABLE "children" DROP CONSTRAINT IF EXISTS "fk_children_parent_external_id";\nALTER TABLE "children" ADD CONSTRAINT "fk_children_parent_external_id" FOREIGN KEY ("parent_external_id") REFERENCES "parents" ("external_id");',
+				'ALTER TABLE "children" DROP CONSTRAINT "fk_children_parent_external_id", ADD CONSTRAINT "fk_children_parent_external_id" FOREIGN KEY ("parent_external_id") REFERENCES "parents" ("external_id");',
 				'DROP INDEX IF EXISTS "parents_external_id_unique";',
 			]);
 		});
@@ -6697,9 +6695,8 @@ describe('foreign keys compared with their catalogue state', () => {
 		deleteColumnList: false,
 	});
 
-	const add = (action: string, notValid: boolean) =>
-		`ALTER TABLE "child" ADD CONSTRAINT "manual_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id")${action}${notValid ? ' NOT VALID' : ''};`;
-	const drop = 'ALTER TABLE "child" DROP CONSTRAINT IF EXISTS "manual_fk";';
+	const replacement = (action: string, notValid: boolean) =>
+		`ALTER TABLE "child" DROP CONSTRAINT "manual_fk", ADD CONSTRAINT "manual_fk" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id")${action}${notValid ? ' NOT VALID' : ''};`;
 
 	it.each([
 		['validated to NOT VALID', true, false, true, true, false, false],
@@ -6737,12 +6734,10 @@ describe('foreign keys compared with their catalogue state', () => {
 			]);
 			const additive = { includeDestructive: false };
 			expect(generateMigrationSQL(diff, additive)).toEqual(
-				hasUp
-					? [`${drop}\n${add(' ON DELETE CASCADE', declaredNotValid)}`]
-					: [],
+				hasUp ? [replacement(' ON DELETE CASCADE', declaredNotValid)] : [],
 			);
 			expect(generateDownSQL(diff, additive)).toEqual(
-				hasDown ? [`${drop}\n${add('', liveNotValid)}`] : [],
+				hasDown ? [replacement('', liveNotValid)] : [],
 			);
 		},
 	);
@@ -6780,12 +6775,10 @@ describe('foreign keys compared with their catalogue state', () => {
 			[toParent()],
 		);
 		expect(generatePhysicalMigrationSQL(change)).toEqual([
-			'ALTER TABLE "public"."child" DROP CONSTRAINT IF EXISTS "fk_child_parent_id";\n' +
-				'ALTER TABLE "public"."child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id") ON DELETE CASCADE;',
+			'ALTER TABLE "public"."child" DROP CONSTRAINT "fk_child_parent_id", ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id") ON DELETE CASCADE;',
 		]);
 		expect(generatePhysicalDownSQL(change)).toEqual([
-			'ALTER TABLE "public"."child" DROP CONSTRAINT IF EXISTS "fk_child_parent_id";\n' +
-				'ALTER TABLE "public"."child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id");',
+			'ALTER TABLE "public"."child" DROP CONSTRAINT "fk_child_parent_id", ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id");',
 		]);
 	});
 
@@ -6804,11 +6797,11 @@ describe('foreign keys compared with their catalogue state', () => {
 			expect(generatePhysicalMigrationSQL(diff)).toEqual([
 				`ALTER TABLE "public"."child" DROP CONSTRAINT IF EXISTS "${name}";`,
 			]);
-			// Only a complete fact states what the DOWN must restore.
+			// A fact that states less than introspection leaves the definition unknown.
 			expect(generatePhysicalDownSQL(diff)).toEqual(
-				facts?.[0] !== undefined && 'matchFull' in facts[0]
+				facts?.[0] === undefined || 'matchFull' in facts[0]
 					? [
-							'ALTER TABLE "public"."child" ADD CONSTRAINT "live_fk" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id");',
+							`ALTER TABLE "public"."child" ADD CONSTRAINT "${name}" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id");`,
 						]
 					: warning(name),
 			);
@@ -6822,11 +6815,14 @@ describe('foreign keys compared with their catalogue state', () => {
 		);
 		expect(diff.changes).toMatchObject([
 			{
-				kind: 'foreign_key_name_mismatch',
-				meta: { liveName: 'recorded_fk', declaredName: 'declared_fk' },
+				kind: 'alter_foreign_key',
+				details:
+					'Alter FK (parent_id) — ON DELETE NO ACTION → ON DELETE CASCADE',
 			},
 		]);
-		expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
+		expect(generatePhysicalMigrationSQL(diff)).toEqual([
+			'ALTER TABLE "public"."child" DROP CONSTRAINT "recorded_fk", ADD CONSTRAINT "recorded_fk" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id") ON DELETE CASCADE;',
+		]);
 	});
 
 	it.each([
@@ -6835,7 +6831,7 @@ describe('foreign keys compared with their catalogue state', () => {
 			toParent(),
 			toParent({ onDelete: 'CASCADE' }),
 			[
-				'ALTER TABLE "child" DROP CONSTRAINT IF EXISTS "fk_child_parent_id";\nALTER TABLE "child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id") ON DELETE CASCADE;',
+				'ALTER TABLE "child" DROP CONSTRAINT "fk_child_parent_id", ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "parent" ("id") ON DELETE CASCADE;',
 			],
 		],
 		[
@@ -6890,7 +6886,7 @@ describe('foreign keys compared with their catalogue state', () => {
 			modelWith([recorded('manual_fk')]),
 		);
 		expect(generateMigrationSQL(diff)).toEqual([
-			`${drop}\n${add(' ON DELETE CASCADE', false)}`,
+			replacement(' ON DELETE CASCADE', false),
 		]);
 	});
 });

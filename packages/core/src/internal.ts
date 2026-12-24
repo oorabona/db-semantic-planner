@@ -81,6 +81,11 @@ export {
 export { compileNqlRead, createBindingFinalPlan } from './dx/nql.js';
 export { type RefDefinition, validateSchemaIndexOptions } from './dx/schema.js';
 export {
+	describeForeignKeyProblem,
+	foreignKeyAttributeProblem,
+	statedForeignKeyAttributes,
+} from './foreign-key-attributes.js';
+export {
 	readForeignKeyName,
 	recordForeignKeyName,
 } from './foreign-key-name.js';

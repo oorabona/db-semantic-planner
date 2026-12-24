@@ -1097,6 +1097,61 @@ describe('PostgreSQL generated managed-step manifest', () => {
 		});
 	});
 
+	it.each([
+		[
+			'a deferrable key',
+			{ deferrable: true },
+			{
+				deferrable: true,
+				initiallyDeferred: false,
+				enforced: true,
+				notValid: false,
+			},
+		],
+		[
+			'a deferred key',
+			{ deferred: true },
+			{
+				deferrable: true,
+				initiallyDeferred: true,
+				enforced: true,
+				notValid: false,
+			},
+		],
+		[
+			'a key that is not enforced',
+			{ notEnforced: true },
+			{
+				deferrable: false,
+				initiallyDeferred: false,
+				enforced: false,
+				notValid: true,
+			},
+		],
+	])(
+		'records the timing, the enforcement and the validity of %s',
+		(_label, attributes, constraint) => {
+			expect(
+				generatedPostconditionForChange({
+					change: {
+						kind: 'add_foreign_key',
+						table: 'orders',
+						destructive: false,
+						details: 'foreign key with attributes',
+						meta: {
+							fk: {
+								columns: ['account_id'],
+								references: { table: 'accounts', columns: ['id'] },
+								...attributes,
+							},
+						},
+					},
+					schema: 'public',
+				})?.value,
+			).toMatchObject({ declaration: { kind: 'constraint', constraint } });
+		},
+	);
+
 	it('refuses non-boolean CHECK notValid and unused index opclass keys', () => {
 		expect(() =>
 			generatedPostconditionForChange({

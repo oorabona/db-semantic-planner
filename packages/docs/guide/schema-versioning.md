@@ -50,23 +50,39 @@ drop it, change the key and recreate it in a reviewed manual migration, then
 plan again. The schema comparison still reports the change, with the foreign
 keys in `meta.referencedBy`.
 
-SQL rendered from `comparePgDatabaseSchema` drops, replaces or validates a
-foreign key under the name PostgreSQL holds for it at the comparison. Compare
+The comparison matches a foreign key by its columns and the key it references. It compares its actions, the columns
+that `ON DELETE` changes, its match type, when it is checked, and whether it is enforced and valid. The change names each
+attribute that differs with both values, such as `MATCH FULL → MATCH SIMPLE`.
+
+SQL rendered from `comparePgDatabaseSchema` drops, alters, replaces or validates a
+foreign key under the name PostgreSQL holds for it at the comparison, whatever name the schema declares, and the
+comparison does not report that the names differ. Compare
 again after another migration has run: the SQL carries no identity of the
 constraint. A model built from an introspection keeps that name too; without
-one, the SQL uses the declared or derived name.
+one, the SQL uses the declared or derived name. The database side of a
+comparison must describe the database, the names of its foreign keys included.
 
-- `generateDownSQL` restores a removed or replaced foreign key with its name,
-  columns, actions, deferrability and validity, and `NOT ENFORCED` for a removed
-  one. When dbsp cannot render its definition (`MATCH FULL`,
-  `ON DELETE SET NULL (column)`, a removed `PERIOD` one, or an identifier dbsp
-  refuses), or the comparison had only its name, the output holds a
-  `-- WARNING: Cannot reverse …` comment instead, and the change is destructive.
-- A replacement that turns a validated foreign key into a `NOT VALID` one is
-  destructive too, so `includeDestructive: false` leaves it out.
-- A replacement keeps a live `DEFERRABLE INITIALLY IMMEDIATE`, which a schema
-  cannot declare, unless the schema declares `deferred: true`.
-- Both renderers throw on a change of the actions or deferrability of a `PERIOD`
-  foreign key.
+- Another action, column list or match type replaces the constraint in one
+  statement, `ALTER TABLE … DROP CONSTRAINT …, ADD CONSTRAINT …`. If rows break
+  the new definition, the statement fails and the old constraint stays.
+- Another timing, or a foreign key declared `notEnforced`, changes the constraint
+  in place with `ALTER CONSTRAINT`. A `NOT VALID` foreign key declared valid is
+  validated in place.
+- A foreign key that is `NOT ENFORCED` in the database and declared enforced gives
+  no SQL: the change is a diagnostic with the statement to run.
+- A change after which PostgreSQL accepts rows that it refused is destructive, so
+  `includeDestructive: false` leaves it out: `MATCH FULL` lost, the
+  enforcement lost, or a validated foreign key replaced by a `NOT VALID` one.
+  `generateDownSQL` applies the same rule to its own statements.
+- `generateDownSQL` restores the live definition of an altered, replaced or
+  removed foreign key, under its name. It gives a `-- WARNING: Cannot reverse …`
+  comment instead when it lacks a part of that definition or when dbsp refuses an
+  identifier in it, and for a validation: the foreign key stays valid. If rows
+  written in between break a foreign key that DOWN enforces again, PostgreSQL
+  refuses the statement and the foreign key keeps its state.
+- A schema cannot declare a temporal foreign key (`PERIOD`). The comparison
+  reports one that no declaration matches as `undeclared_temporal_foreign_key`,
+  without SQL, and never plans its removal; removing its table or its columns
+  removes it. When a declaration has its columns, both renderers throw.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a
   reviewed manual migration for it.

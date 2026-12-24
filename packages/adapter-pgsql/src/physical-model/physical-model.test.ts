@@ -1,4 +1,7 @@
-import { declarationSetFromModel } from '@dbsp/core/internal';
+import {
+	declarationSetFromModel,
+	recordForeignKeyName,
+} from '@dbsp/core/internal';
 import type { ModelIR, TableIR } from '@dbsp/types';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -881,4 +884,165 @@ describe('createPgPhysicalModel', () => {
 			).toBe(expected);
 		},
 	);
+});
+
+describe('foreign key attributes of a hand-built model', () => {
+	const column = (name: string) => ({
+		name,
+		type: 'integer' as const,
+		nullable: true,
+	});
+	const withKey = (attributes: object, dbCasing?: 'snake_case') =>
+		createPgPhysicalModel({
+			mode: 'logical',
+			schema: 'app',
+			...(dbCasing === undefined ? {} : { dbCasing }),
+			model: model([
+				{
+					name: 'parents',
+					columns: [column('id'), column('areaCode')],
+					foreignKeys: [],
+					indexes: [],
+				},
+				{
+					name: 'children',
+					columns: [column('parentId'), column('areaCode')],
+					foreignKeys: [
+						{
+							columns: ['parentId', 'areaCode'],
+							references: { table: 'parents', columns: ['id', 'areaCode'] },
+							...attributes,
+						},
+					],
+					indexes: [],
+				},
+			]),
+		});
+	const keyOf = (physical: ReturnType<typeof withKey>) =>
+		physical.model.getTable('children')?.foreignKeys[0];
+
+	it.each<[string, object, string]>([
+		[
+			'deferred with deferrable false',
+			{ deferred: true, deferrable: false },
+			"'deferred: true' needs a deferrable key; remove 'deferrable: false'.",
+		],
+		[
+			'a list that is not strings',
+			{ onDelete: 'SET NULL', onDeleteColumns: [1] },
+			"Foreign key 'onDeleteColumns' must be a list of column names.",
+		],
+		[
+			'an empty list',
+			{ onDelete: 'SET NULL', onDeleteColumns: [] },
+			"'onDeleteColumns' is empty; name the columns to change, or leave it out to change every column of the key.",
+		],
+		[
+			'a repeated column',
+			{ onDelete: 'SET NULL', onDeleteColumns: ['parentId', 'parentId'] },
+			'\'onDeleteColumns\' repeats "parentId"; name it once.',
+		],
+		[
+			'a column outside the key',
+			{ onDelete: 'SET NULL', onDeleteColumns: ['id'] },
+			'\'onDeleteColumns\' names "id", which is not a column of the key; use only its columns.',
+		],
+		[
+			'a list without SET NULL or SET DEFAULT',
+			{ onDelete: 'CASCADE', onDeleteColumns: ['parentId'] },
+			"'onDeleteColumns' needs onDelete: 'SET NULL' or onDelete: 'SET DEFAULT'.",
+		],
+		[
+			'notEnforced with notValid',
+			{ notEnforced: true, notValid: true },
+			"'notEnforced' and 'notValid' cannot both be true; keep 'notEnforced' alone, because PostgreSQL never validates such a key.",
+		],
+		[
+			'another match value',
+			{ match: 'PARTIAL' },
+			"Foreign key 'match' must be 'FULL'; leave it out for MATCH SIMPLE.",
+		],
+		[
+			'a flag that is not a boolean',
+			{ deferrable: 'yes' },
+			"Foreign key 'deferrable' must be a boolean.",
+		],
+	])('refuses %s', (_label, attributes, problem) => {
+		expect(() => withKey(attributes)).toThrow(
+			new Error(
+				`Foreign key (parentId, areaCode) on table "children": ${problem}`,
+			),
+		);
+	});
+
+	it('maps the listed columns into a list of its own', () => {
+		const onDeleteColumns = ['areaCode'];
+		const physical = withKey(
+			{
+				match: 'FULL',
+				onDelete: 'SET NULL',
+				onDeleteColumns,
+				deferrable: true,
+				notValid: true,
+			},
+			'snake_case',
+		);
+		onDeleteColumns.push('parentId');
+		expect(keyOf(physical)).toMatchObject({
+			columns: ['parent_id', 'area_code'],
+			match: 'FULL',
+			onDeleteColumns: ['area_code'],
+			deferrable: true,
+			notValid: true,
+		});
+		expect(
+			generateDDL(physical).filter((statement) =>
+				statement.includes('FOREIGN KEY'),
+			),
+		).toEqual([
+			'ALTER TABLE "app"."children" ADD CONSTRAINT "fk_children_parent_id_area_code" FOREIGN KEY ("parent_id", "area_code") REFERENCES "app"."parents" ("id", "area_code") MATCH FULL ON DELETE SET NULL ("area_code") DEFERRABLE NOT VALID;',
+		]);
+	});
+
+	it('keeps a stated deferrable false', () => {
+		expect(keyOf(withKey({ deferrable: false }))?.deferrable).toBe(false);
+	});
+
+	it('refuses to replace a named key that was not read from a database', () => {
+		const compare = () => {
+			const desired = withKey({ onDelete: 'CASCADE' });
+			for (const table of desired.model.tables.values())
+				for (const fk of table.foreignKeys)
+					recordForeignKeyName(fk, {
+						name: 'declared_fk',
+						source: 'declaration',
+					});
+			return compareSchemata(desired, withKey({}));
+		};
+		expect(compare).toThrow(
+			'Named foreign key replacement is not supported on children: "fk_children_parentId_areaCode"',
+		);
+	});
+
+	it('refuses to render a temporal key', () => {
+		const desired = withKey({ period: true });
+		expect(() => generateDDL(desired)).toThrow(
+			'generateDDL cannot recreate a temporal foreign key (PERIOD): "fk_children_parentId_areaCode" on table "children"',
+		);
+		const live = createPgPhysicalModel({
+			mode: 'logical',
+			schema: 'app',
+			model: model(
+				[...desired.model.tables.values()].map((table) => ({
+					...table,
+					foreignKeys: [],
+				})),
+			),
+		});
+		expect(() =>
+			generateMigrationSQL(compareSchemata(desired, live), {
+				includeDestructive: true,
+			}),
+		).toThrow('it uses PERIOD, which dbsp cannot render');
+	});
 });

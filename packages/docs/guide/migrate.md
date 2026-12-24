@@ -190,7 +190,7 @@ A role that appends needs `USAGE` on the schema `dbsp_meta` and these privileges
 - **Removal of an index it manages** once the model stops declaring it.
 - **Indexes on tables it manages**, only when the program sets `existingTableIndexes: 'build-in-transaction'`,
   and **foreign keys on tables it manages**, added then validated (added only when declared
-  `notValid: true`), with the validation of a `NOT VALID` foreign key it manages once the model
+  `notValid: true` or `notEnforced: true`), with the validation of a `NOT VALID` foreign key it manages once the model
   declares it valid (see
   [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables)).
 
@@ -269,7 +269,8 @@ adopted or not managed by dbsp follows its own rules above.
   `partially-applied` when an earlier step of the call committed (the addition, for example), and
   refuses `execution-refused` when the validation was its only step. Fix the rows and call converge
   again, which plans the validation alone. A
-  foreign key declared `notValid: true` is added and stays `NOT VALID`.
+  foreign key declared `notValid: true` is added and stays `NOT VALID`; one declared
+  `notEnforced: true` is added and never validated.
 - **Foreign key from a created table to an existing one.** One addition inside the created tables'
   transaction, rendered as declared. It holds its lock on the existing table until that transaction
   commits. A unique index the call builds on the existing table for its key runs just before that
@@ -289,8 +290,27 @@ adopted or not managed by dbsp follows its own rules above.
   referenced. A foreign key between two tables the same
   call creates keeps its rule, partitioned or not.
 - **Validation of a foreign key you made `NOT VALID`.** When the model declares a foreign key valid
-  and its live constraint is `NOT VALID`, converge validates it if dbsp manages a constraint of that
-  name on that table; otherwise it refuses `unmanaged-object`.
+  and its live constraint is `NOT VALID`, converge validates it under its name in the database if dbsp
+  manages a constraint of that name on that table; otherwise it refuses `unmanaged-object`.
+- **Foreign key whose definition differs.** Refused `unsupported-change`, with both values of each
+  attribute that differs: an action, the columns `ON DELETE` changes, the match type, the timing or the
+  enforcement. An adoption is refused `adoption-refused` for the same differences; run `dbsp verify` to
+  read them. Declare the attribute, which `dbsp introspect` writes for you, or change the constraint in a
+  reviewed migration. This query lists the foreign keys of a database that need `match`,
+  `onDeleteColumns`, `deferrable` or `notEnforced` in their declaration:
+
+  ```sql
+  SELECT c.conrelid::regclass AS table_name, c.conname AS constraint_name, pg_get_constraintdef(c.oid) AS definition
+  FROM pg_constraint c
+  WHERE c.contype = 'f' AND c.conparentid = 0
+    AND (c.confmatchtype = 'f' OR c.confdelsetcols IS NOT NULL
+      OR (c.condeferrable AND NOT c.condeferred)
+      OR to_jsonb(c) ->> 'conenforced' = 'false')
+  ORDER BY 1, 2;
+  ```
+
+- **Foreign key that is not a change.** Converge ignores a foreign key whose name in the database is not
+  the declared one, and a temporal foreign key (`PERIOD`) that the model does not declare.
 - **Order.** Steps keep their order otherwise, so a plan without such a dependency is unchanged.
 
 ### Index records and removals

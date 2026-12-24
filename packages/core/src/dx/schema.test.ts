@@ -3142,6 +3142,167 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 		});
 	});
 
+	describe('foreign key attributes', () => {
+		const parents = {
+			a: { type: 'integer', primaryKey: true },
+			b: { type: 'integer', primaryKey: true },
+		} as const;
+		const compositeKey = (options: RefOptions) =>
+			schema(
+				{ parents, children: { a: 'integer', b: 'integer' } },
+				{
+					children: {
+						foreignKeys: [
+							ref('parents', {
+								columns: ['a', 'b'],
+								references: ['a', 'b'],
+								...options,
+							}),
+						],
+					},
+				},
+			).model.tables.get('children')?.foreignKeys[0];
+		const columnKey = (options: RefOptions) =>
+			schema({
+				parents: { id: 'integer' },
+				children: { parentId: ref('parents', options) },
+			}).model.tables.get('children')?.foreignKeys[0];
+
+		it('carries each attribute from both forms of ref()', () => {
+			const list = ['b'];
+			const composite = compositeKey({
+				match: 'FULL',
+				onDelete: 'SET NULL',
+				onDeleteColumns: list,
+				deferrable: true,
+				notValid: true,
+			});
+			list.push('a');
+			expect(composite).toEqual({
+				columns: ['a', 'b'],
+				references: { table: 'parents', columns: ['a', 'b'] },
+				match: 'FULL',
+				onDelete: 'SET NULL',
+				onDeleteColumns: ['b'],
+				deferrable: true,
+				notValid: true,
+			});
+			expect(
+				columnKey({
+					onDelete: 'SET DEFAULT',
+					onDeleteColumns: ['parentId'],
+					deferred: true,
+					notEnforced: true,
+				}),
+			).toEqual({
+				columns: ['parentId'],
+				references: { table: 'parents', columns: ['id'] },
+				onDelete: 'SET DEFAULT',
+				onDeleteColumns: ['parentId'],
+				deferred: true,
+				notEnforced: true,
+			});
+		});
+
+		it('leaves out an attribute at its default', () => {
+			expect(
+				compositeKey({
+					deferrable: false,
+					deferred: false,
+					notEnforced: false,
+					notValid: false,
+				}),
+			).toEqual({
+				columns: ['a', 'b'],
+				references: { table: 'parents', columns: ['a', 'b'] },
+			});
+		});
+
+		it.each([
+			['deferrable', "Foreign key 'deferrable' must be a boolean."],
+			['deferred', "Foreign key 'deferred' must be a boolean."],
+			['notEnforced', "Foreign key 'notEnforced' must be a boolean."],
+			['notValid', "Foreign key 'notValid' must be a boolean."],
+			[
+				'match',
+				"Foreign key 'match' must be 'FULL'; leave it out for MATCH SIMPLE.",
+			],
+			[
+				'onDeleteColumns',
+				"Foreign key 'onDeleteColumns' must be a list of column names.",
+			],
+		])('ref() refuses a wrong %s', (name, message) => {
+			expect(() => ref('parents', { [name]: 'yes' } as RefOptions)).toThrow(
+				new SchemaValidationError(message),
+			);
+		});
+
+		it('ref() refuses a list that holds something else than names', () => {
+			expect(() =>
+				ref('parents', { onDeleteColumns: ['a', 1] } as unknown as RefOptions),
+			).toThrow(
+				new SchemaValidationError(
+					"Foreign key 'onDeleteColumns' must be a list of column names.",
+				),
+			);
+		});
+
+		it.each<[string, RefOptions, string]>([
+			[
+				'deferred with deferrable: false',
+				{ deferred: true, deferrable: false },
+				"'deferred: true' needs a deferrable key; remove 'deferrable: false'.",
+			],
+			[
+				'notEnforced with notValid',
+				{ notEnforced: true, notValid: true },
+				"'notEnforced' and 'notValid' cannot both be true; keep 'notEnforced' alone, because PostgreSQL never validates such a key.",
+			],
+			[
+				'an empty list',
+				{ onDelete: 'SET NULL', onDeleteColumns: [] },
+				"'onDeleteColumns' is empty; name the columns to change, or leave it out to change every column of the key.",
+			],
+			[
+				'a repeated column',
+				{ onDelete: 'SET NULL', onDeleteColumns: ['b', 'b'] },
+				'\'onDeleteColumns\' repeats "b"; name it once.',
+			],
+			[
+				'a column outside the key',
+				{ onDelete: 'SET NULL', onDeleteColumns: ['c'] },
+				'\'onDeleteColumns\' names "c", which is not a column of the key; use only its columns.',
+			],
+			[
+				'a list without an action',
+				{ onDeleteColumns: ['b'] },
+				"'onDeleteColumns' needs onDelete: 'SET NULL' or onDelete: 'SET DEFAULT'.",
+			],
+			[
+				'a list with another action',
+				{ onDelete: 'CASCADE', onDeleteColumns: ['b'] },
+				"'onDeleteColumns' needs onDelete: 'SET NULL' or onDelete: 'SET DEFAULT'.",
+			],
+		])('schema() refuses %s', (_title, options, message) => {
+			expect(() => compositeKey(options)).toThrow(
+				new SchemaValidationError(
+					`Foreign key (a, b) on table "children": ${message}`,
+					'children',
+				),
+			);
+		});
+
+		it('schema() refuses the same on a column', () => {
+			expect(() => columnKey({ onDeleteColumns: ['parentId'] })).toThrow(
+				new SchemaValidationError(
+					"Foreign key (parentId) on table \"children\": 'onDeleteColumns' needs onDelete: 'SET NULL' or onDelete: 'SET DEFAULT'.",
+					'children',
+					'parentId',
+				),
+			);
+		});
+	});
+
 	describe('composite indexes (table-level constraints)', () => {
 		it('should add composite index from schema constraints', () => {
 			const s = schema(

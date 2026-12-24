@@ -31,7 +31,10 @@ import {
 } from '../physical-model/observed-constraints.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
 import { validateIdentifier, validateSqlExpression } from '../validate.js';
-import { normalizeOptionalBoolean } from './generated-source-normalizers.js';
+import {
+	foreignKeyClausesSQL,
+	foreignKeyLabel,
+} from './foreign-key-definition.js';
 import { quoteCatalogIdentifier } from './index-operations.js';
 import {
 	assertCreateIndexesSupported,
@@ -60,7 +63,7 @@ import {
 	collectModelScopeEvidence,
 	MODEL_SCHEMA_SCOPE_SUBJECT,
 } from './schema-scope.js';
-import { mapColumnType, mapOnDeleteAction } from './type-mapping.js';
+import { mapColumnType } from './type-mapping.js';
 import { uniqueConstraintIndexSpec } from './unique-constraint.js';
 
 // ============================================================================
@@ -142,6 +145,18 @@ export function generateDDL(
 	options: GenerateDDLOptions = {},
 ): string[] {
 	const { naming, ...renderOptions } = options;
+	const temporal = [...schema.tables.values()].flatMap((table) =>
+		table.foreignKeys
+			.filter((fk) => fk.period === true)
+			.map(
+				(fk) =>
+					`${JSON.stringify(foreignKeyLabel(fk))} on table ${JSON.stringify(table.name)}`,
+			),
+	);
+	if (temporal.length > 0)
+		throw new Error(
+			`generateDDL cannot recreate a temporal foreign key (PERIOD): ${temporal.join(', ')}`,
+		);
 	for (const table of schema.tables.values()) {
 		validateIdentifier(table.name, 'alias');
 		for (const column of table.columns)
@@ -203,17 +218,7 @@ export function generateDDL(
 		...(observed?.unique ?? []),
 		...tables.flatMap(declaredPgUniqueConstraints),
 	];
-	const temporal = observed?.temporalForeignKeys ?? [];
-	if (temporal.length > 0) {
-		throw new Error(
-			`generateDDL cannot recreate a temporal foreign key (PERIOD): ${temporal
-				.map(
-					(fk) =>
-						`${JSON.stringify(fk.name)} on table ${JSON.stringify(fk.catalogTable)}`,
-				)
-				.join(', ')}`,
-		);
-	}
+
 	assertUniqueConstraintNamesAreFree(
 		uniqueConstraints,
 		tables,
@@ -563,23 +568,9 @@ export function generateAlterTableAddFK(
 		.map((col) => quoteIdentifier(col))
 		.join(', ');
 
-	// ON DELETE / ON UPDATE / DEFERRABLE actions
-	const onDelete = fk.onDelete
-		? ` ON DELETE ${mapOnDeleteAction(fk.onDelete)}`
-		: '';
-	const onUpdate = fk.onUpdate
-		? ` ON UPDATE ${mapOnDeleteAction(fk.onUpdate)}`
-		: '';
-	const deferred =
-		normalizeOptionalBoolean(fk.deferred, 'foreign key deferred') === true
-			? ' DEFERRABLE INITIALLY DEFERRED'
-			: '';
-	const notValid =
-		normalizeOptionalBoolean(fk.notValid, 'foreign key notValid') === true
-			? ' NOT VALID'
-			: '';
+	const clauses = foreignKeyClausesSQL(tableName, fk, quoteIdentifier);
 
-	return `ALTER TABLE ${qualifiedTable} ADD CONSTRAINT ${constraintName} FOREIGN KEY (${fkCols}) REFERENCES ${refTable} (${refCols})${onDelete}${onUpdate}${deferred}${notValid};`;
+	return `ALTER TABLE ${qualifiedTable} ADD CONSTRAINT ${constraintName} FOREIGN KEY (${fkCols}) REFERENCES ${refTable} (${refCols})${clauses};`;
 }
 
 // ============================================================================

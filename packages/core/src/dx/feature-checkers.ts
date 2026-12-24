@@ -177,7 +177,7 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 				const usages: FeatureUsage[] = [];
 				for (const [tableName, table] of model.tables) {
 					for (const fk of table.foreignKeys) {
-						if (fk.deferred) {
+						if (fk.deferrable || fk.deferred) {
 							usages.push({
 								table: tableName,
 								detail: `${tableName} FK → ${fk.references.table}`,

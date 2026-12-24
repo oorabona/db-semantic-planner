@@ -84,6 +84,10 @@ const internalAdditions = [
 	// FK declaration and catalog provenance shared by the adapter and CLI.
 	'readForeignKeyName',
 	'recordForeignKeyName',
+	// The rules on foreign key attributes, shared by the adapter and CLI.
+	'describeForeignKeyProblem',
+	'foreignKeyAttributeProblem',
+	'statedForeignKeyAttributes',
 ];
 // The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
 const internalTypeAdditions = ['PlanScope'];
