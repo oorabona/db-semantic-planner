@@ -1,4 +1,12 @@
-import { createOrm, eq, inArray, planRecursive, ref, schema } from '@dbsp/core';
+import {
+	createOrm,
+	eq,
+	InvalidOperationError,
+	inArray,
+	planRecursive,
+	ref,
+	schema,
+} from '@dbsp/core';
 import type { RecursiveIntent } from '@dbsp/types';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
@@ -205,5 +213,176 @@ describe('#891 adjacency recursion and public CTE includes', () => {
 			node(rootA, [node(rootA, [node(childA, [node(leafA, [])])])]),
 			node(rootB, [node(rootB, [node(childB, [node(leafB, [])])])]),
 		]);
+	});
+});
+
+const HIERARCHY_SCHEMA = 'hierarchy_parent_id';
+const hierarchyDb = schema({
+	employees: {
+		id: { type: 'integer', primaryKey: true },
+		manager_id: ref('employees', {
+			roles: {
+				parent: 'manager',
+				children: 'reports',
+				ancestors: 'managerChain',
+				descendants: 'reportTree',
+			},
+			nullable: true,
+		}),
+		mentor_id: ref('employees', {
+			roles: {
+				parent: 'mentor',
+				children: 'mentees',
+				ancestors: 'mentorChain',
+				descendants: 'menteeTree',
+			},
+			nullable: true,
+		}),
+	},
+	categories: {
+		id: { type: 'integer', primaryKey: true },
+		parent_id: ref('categories', {
+			roles: { parent: 'parent', children: 'children' },
+			nullable: true,
+		}),
+	},
+});
+
+// Two hierarchies on one table: 4 reports to 2, who reports to 1; 3 mentors 2 and 4.
+const employees = [
+	{ id: 1, manager_id: null, mentor_id: null },
+	{ id: 2, manager_id: 1, mentor_id: 3 },
+	{ id: 3, manager_id: null, mentor_id: null },
+	{ id: 4, manager_id: 2, mentor_id: 3 },
+] as const;
+const employee = (id: number, depth: number) => ({
+	...employees.find((row) => row.id === id),
+	depth,
+});
+
+const hierarchyCases = [
+	['ancestors', 4, 'manager_id', [employee(2, 1), employee(1, 2)]],
+	['ancestors', 4, 'mentor_id', [employee(3, 1)]],
+	['descendants', 1, 'manager_id', [employee(2, 1), employee(4, 2)]],
+	['descendants', 1, 'mentor_id', []],
+	['descendants', 3, 'mentor_id', [employee(2, 1), employee(4, 1)]],
+	['descendants', 3, 'manager_id', []],
+] as const;
+
+describe('#1833 listAncestors and listDescendants follow parentId', () => {
+	beforeAll(async () => {
+		await dropSchema(HIERARCHY_SCHEMA);
+		await createSchema(HIERARCHY_SCHEMA);
+		const pool = await getTestPool();
+		const table = sql.ref(`${HIERARCHY_SCHEMA}.employees`);
+		await sql`CREATE TABLE ${table} (
+			id INTEGER PRIMARY KEY,
+			manager_id INTEGER REFERENCES ${table}(id),
+			mentor_id INTEGER REFERENCES ${table}(id)
+		)`.execute(pool);
+		// Parents first: 3 is referenced by 2.
+		for (const row of [...employees].sort(
+			(x, y) => (x.mentor_id ?? 0) - (y.mentor_id ?? 0) || x.id - y.id,
+		)) {
+			await sql`INSERT INTO ${table} (id, manager_id, mentor_id)
+				VALUES (${row.id}, ${row.manager_id}, ${row.mentor_id})`.execute(pool);
+		}
+		const tree = sql.ref(`${HIERARCHY_SCHEMA}.categories`);
+		await sql`CREATE TABLE ${tree} (
+			id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES ${tree}(id)
+		)`.execute(pool);
+		for (const row of categories) {
+			await sql`INSERT INTO ${tree} (id, parent_id)
+				VALUES (${row.id}, ${row.parent_id})`.execute(pool);
+		}
+	});
+	afterAll(async () => {
+		await dropSchema(HIERARCHY_SCHEMA);
+	});
+
+	const watchedOrm = async () => {
+		const pool = await getTestPool();
+		const sent: string[] = [];
+		const watched = new Proxy(pool, {
+			get(target, key, receiver) {
+				if (key === 'query' || key === 'connect')
+					return (...args: unknown[]) => {
+						sent.push(String(key));
+						return (
+							Reflect.get(target, key, target) as (...a: unknown[]) => unknown
+						).apply(target, args);
+					};
+				return Reflect.get(target, key, receiver);
+			},
+		});
+		const adapter = createPgAdapter(watched, { model: hierarchyDb.model });
+		const orm = createOrm({ schema: hierarchyDb, adapter }).withSchema(
+			HIERARCHY_SCHEMA,
+		);
+		return { orm, sent };
+	};
+
+	it.each(hierarchyCases)(
+		'lists the %s of %i through %s',
+		async (direction, id, parentId, expected) => {
+			const { orm } = await watchedOrm();
+			const rows =
+				direction === 'ancestors'
+					? await orm.listAncestors('employees', id, { parentId })
+					: await orm.listDescendants('employees', id, { parentId });
+			expect(rows).toEqual(expected);
+		},
+	);
+
+	it.each([
+		[
+			'listAncestors',
+			{ parentId: 'managerId' },
+			"parentId does not name a self-referencing foreign key of table 'employees'; write one of 'manager_id', 'mentor_id'",
+		],
+		[
+			'listDescendants',
+			{ parentId: 'id' },
+			"parentId does not name a self-referencing foreign key of table 'employees'; write one of 'manager_id', 'mentor_id'",
+		],
+		[
+			'listAncestors',
+			{},
+			"parentId is required; write one of 'manager_id', 'mentor_id'",
+		],
+	] as const)(
+		'refuses %s with %j on a table with two self-references',
+		async (method, options, reason) => {
+			const { orm, sent } = await watchedOrm();
+			await expect(
+				orm[method]('employees', 4, options as unknown as { parentId: string }),
+			).rejects.toThrow(new InvalidOperationError(method, reason));
+			expect(sent).toEqual([]);
+		},
+	);
+
+	it('follows the only self-reference when parentId names it', async () => {
+		const { orm } = await watchedOrm();
+		expect(
+			await orm.listAncestors('categories', leafA.id, {
+				parentId: 'parent_id',
+			}),
+		).toEqual([
+			{ ...childA, depth: 1 },
+			{ ...rootA, depth: 2 },
+		]);
+	});
+
+	it('refuses a parentId the only self-reference does not have', async () => {
+		const { orm, sent } = await watchedOrm();
+		await expect(
+			orm.listDescendants('categories', rootA.id, { parentId: 'parentId' }),
+		).rejects.toThrow(
+			new InvalidOperationError(
+				'listDescendants',
+				"parentId does not name a self-referencing foreign key of table 'categories'; write 'parent_id'",
+			),
+		);
+		expect(sent).toEqual([]);
 	});
 });
