@@ -141,6 +141,54 @@ Two value positions cannot hold an expression yet and refuse one with `NotYetSup
 - a `like()` pattern, or `$like`/`$ilike` (#1066). Strings and `param()` are bound;
 - an element of `inArray()`, `any()` or `$in` (#1064). `param(v)` elements bind `v`.
 
+#### The right side of a condition
+
+A relation path on the left moves only the left side. The right side is read from the row the condition is
+written on, as it is beside a plain column:
+
+```typescript
+import { schema, createOrm, eq, exists, outerRef, ref } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({
+  departments: { id: { type: 'integer', primaryKey: true }, name: 'text', code: 'text' },
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    name: 'text',
+    department_id: ref('departments', { as: 'department', inverse: 'staff' }),
+  },
+} as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter({ model: db.model }) });
+
+// Employees who have the name of their department
+orm.select('employees').where(eq('department.name', ref('name'))).dump();
+// WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_0
+//   WHERE employees.department_id = departments_exists_0.id AND departments_exists_0.name = employees.name)
+
+// Two columns of the department: write the condition on the department
+orm.select('employees').where(exists('department', { where: eq('name', ref('code')) })).dump();
+// ... AND departments_exists_0.name = departments_exists_0.code)
+```
+
+| Condition written | `ref('name')` | `outerRef('name')` |
+|---|---|---|
+| in a statement's own `where`, `having`, `caseWhen()` or `filter()` | the row of the statement | refused: no query is around |
+| in the `where` of `exists()`, `some()`, `every()`, `none()` | the related row | the row the predicate is written on |
+| in the same places of a subquery | the subquery's row | the row of the enclosing query |
+| in the `on` of a join | the row of the first table | the joined row |
+
+A condition inside the right side, in a `caseWhen()` or a subquery, does not see the row that the path on the left
+reached either: `orm.tables.employees.department.name` opens a department of its own there. After
+`.join('department')`, it reads the joined row in a `caseWhen()`; in a subquery, `outerRef('department.name')` does. To
+test one related row on both sides, write the condition in `exists()`.
+
+The `where` of a query does not see an included relation by name: `ref('profile.id')` needs `.join('profile')` there.
+Inside a body, `outerRef('profile.id')` reads a relation included with a join.
+
+In `having`, the alias of an aggregate can be compared with a relation path when the aggregate reads a column of the
+group: `count('id', 'total')`. The path is an `EXISTS`, and PostgreSQL refuses in it an aggregate that names no such
+column, neither in its argument nor in its `filter()`: a plain `count(*)`.
+
 ### Object filters and a `kind` column
 
 `where()` reads an object as a condition built by a helper only when its `kind` names a condition kind and it
