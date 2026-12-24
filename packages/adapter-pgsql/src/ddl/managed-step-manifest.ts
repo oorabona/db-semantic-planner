@@ -550,6 +550,16 @@ function constraintPostcondition(
 			initiallyDeferred: false,
 			enforced: true,
 		};
+	if (change.kind === 'add_unique_constraint') {
+		const constraint = requiredRecord(meta?.uniqueConstraint, change.kind);
+		return {
+			type: 'u',
+			columns: requiredColumnList(constraint.columns, `${change.kind} columns`),
+			deferrable: constraint.deferrable === true,
+			initiallyDeferred: constraint.initiallyDeferred === true,
+			enforced: true,
+		};
+	}
 	const target =
 		change.kind === 'validate_constraint'
 			? validateConstraintTarget(change)
@@ -712,6 +722,7 @@ function generatedPostconditionForChangeUnchecked(input: {
 		change.kind === 'alter_foreign_key' ||
 		change.kind === 'validate_constraint' ||
 		change.kind === 'add_check_constraint' ||
+		change.kind === 'add_unique_constraint' ||
 		(change.kind === 'alter_column_unique' && change.destructive !== true)
 	) {
 		const constraint = constraintPostcondition(change, schema);
@@ -892,10 +903,12 @@ export function assertDeclarableChangeKind(
 	| 'alter_column_auto_increment'
 	| 'foreign_key_not_enforced'
 	| 'foreign_key_name_mismatch'
+	| 'unique_constraint_mismatch'
 > {
 	switch (kind) {
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'unique_constraint_mismatch':
 			throw new Error(
 				`generator planning refuses ${kind}: it is diagnostic-only and non-declarable`,
 			);
@@ -930,6 +943,7 @@ export function assertDeclarableChangeKind(
 		case 'drop_index':
 		case 'add_check_constraint':
 		case 'drop_check_constraint':
+		case 'add_unique_constraint':
 		case 'create_enum':
 		case 'alter_enum_add_value':
 		case 'drop_enum':
@@ -1082,6 +1096,8 @@ export function addressForChange(input: {
 		case 'add_check_constraint':
 		case 'drop_check_constraint':
 			return constraint(nestedName(meta, 'check', change.kind));
+		case 'add_unique_constraint':
+			return constraint(nestedName(meta, 'uniqueConstraint', change.kind));
 		case 'create_enum':
 		case 'alter_enum_add_value':
 		case 'drop_enum':
@@ -1119,6 +1135,7 @@ export function addressForChange(input: {
 		case 'drop_policy':
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'unique_constraint_mismatch':
 			throw new Error(
 				`generator planning refuses ${change.kind}: it is diagnostic-only and non-declarable`,
 			);
@@ -1140,6 +1157,7 @@ function createsAddress(change: SchemaChange): boolean {
 		'add_foreign_key',
 		'create_index',
 		'add_check_constraint',
+		'add_unique_constraint',
 		'create_enum',
 		'create_extension',
 		'create_sequence',

@@ -46,6 +46,8 @@ const rootTypeAdditions = [
 	// What `.as()` and `.asExpr()` accept beside the alias (#1733).
 	'ExpressionReadOptions',
 	'SetOperationOrderBySpec',
+	// Declared multi-column UNIQUE constraints (#1763).
+	'SchemaUniqueConstraintOptions',
 ];
 const internalAdditions = [
 	// The mutation value rule's leaf and resolver (ADR 0011 delivery 4).
