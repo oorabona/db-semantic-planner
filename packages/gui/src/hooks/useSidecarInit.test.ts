@@ -119,6 +119,20 @@ describe('useSidecarInit', () => {
 		expect(useSidecarStore.getState().error).toBe('spawn failed');
 	});
 
+	it('shows the reason that the app gives when the spawn fails', async () => {
+		// Tauri rejects with the text of the Rust error, not with an Error.
+		mockInvoke.mockRejectedValue('Failed to spawn sidecar: node not found');
+
+		renderHook(() => useSidecarInit());
+
+		await vi.waitFor(() => {
+			expect(useSidecarStore.getState().status).toBe('stopped');
+		});
+		expect(useSidecarStore.getState().error).toBe(
+			'Failed to spawn sidecar: node not found',
+		);
+	});
+
 	it('sets error and stopped status on connect failure', async () => {
 		mockConnect.mockRejectedValue(new Error('handshake failed'));
 

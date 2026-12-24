@@ -54,8 +54,7 @@ export function useSidecarInit(): void {
 				setStatus('ready');
 			} catch (err) {
 				if (!mounted.current) return;
-				const message =
-					err instanceof Error ? err.message : 'Sidecar init failed';
+				const message = err instanceof Error ? err.message : String(err);
 				console.error('[sidecar] Boot failed:', message, err);
 				setStatus('stopped');
 				setError(message);

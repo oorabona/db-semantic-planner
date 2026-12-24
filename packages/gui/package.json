@@ -51,6 +51,7 @@
 		"@vitejs/plugin-react": "catalog:",
 		"jsdom": "catalog:",
 		"tailwindcss": "catalog:",
+		"tsx": "catalog:",
 		"typescript": "catalog:",
 		"vite": "catalog:",
 		"vitest": "catalog:"

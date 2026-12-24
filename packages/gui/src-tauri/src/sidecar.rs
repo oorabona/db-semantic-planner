@@ -1,13 +1,10 @@
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Sidecar state managed by Tauri.
-/// The Node.js sidecar is spawned directly via std::process::Command —
-/// no platform-specific shell scripts or externalBin required.
 pub struct SidecarState {
     inner: Mutex<Option<SidecarInner>>,
 }
@@ -25,28 +22,18 @@ impl SidecarState {
     }
 }
 
-/// Resolve tsx binary and sidecar script paths.
+/// The command that starts the sidecar from the source tree.
 ///
-/// Walks up from CWD to find the gui package root (directory containing both
-/// `sidecar/index.ts` and `node_modules/.bin/tsx`). Works regardless of whether
-/// CWD is the gui package root, src-tauri/, or target/debug/.
-fn resolve_sidecar_paths() -> Result<(PathBuf, PathBuf), String> {
-    let cwd = std::env::current_dir().map_err(|e| format!("Cannot get CWD: {e}"))?;
-
-    let mut dir = cwd.as_path();
-    loop {
-        let tsx = dir.join("node_modules/.bin/tsx");
-        let script = dir.join("sidecar/index.ts");
-        if script.exists() && tsx.exists() {
-            return Ok((tsx, script));
-        }
-        dir = dir.parent().ok_or_else(|| {
-            format!(
-                "Cannot find gui package root from {}: need sidecar/index.ts + node_modules/.bin/tsx",
-                cwd.display()
-            )
-        })?;
-    }
+/// Node runs it directly, with tsx as a loader: `node_modules/.bin/tsx` is a
+/// shell script that Windows cannot start, and it would add a second process.
+fn sidecar_command() -> Command {
+    // The gui package, where `tsx` is declared and `sidecar/` lives.
+    let gui_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+    let mut command = Command::new("node");
+    command
+        .args(["--import", "tsx", "sidecar/index.ts"])
+        .current_dir(gui_dir);
+    command
 }
 
 /// Kill a process by PID (cross-platform).
@@ -63,7 +50,7 @@ fn kill_pid(pid: u32) {
     }
 }
 
-/// Spawn the sidecar process (tsx sidecar/index.ts) and return its PID.
+/// Spawn the sidecar process and return its PID.
 #[tauri::command]
 pub async fn sidecar_spawn(app: AppHandle) -> Result<u32, String> {
     let state = app.state::<SidecarState>();
@@ -75,21 +62,13 @@ pub async fn sidecar_spawn(app: AppHandle) -> Result<u32, String> {
         drop(existing.stdin);
     }
 
-    let (tsx, script) = resolve_sidecar_paths()?;
-
-    let mut child = Command::new(&tsx)
-        .arg(&script)
+    let mut command = sidecar_command();
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            format!(
-                "Failed to spawn sidecar ({} {}): {e}",
-                tsx.display(),
-                script.display()
-            )
-        })?;
+        .map_err(|e| format!("Failed to spawn sidecar ({command:?}): {e}"))?;
 
     let pid = child.id();
     let stdin = child
@@ -168,4 +147,29 @@ pub async fn sidecar_kill(app: AppHandle) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sidecar_command_answers_a_handshake() {
+        let mut child = sidecar_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the sidecar starts");
+        let request =
+            r#"{"jsonrpc":"2.0","id":1,"method":"handshake","params":{"version":"1.0.0"}}"#;
+        // Dropping stdin after the request makes the sidecar answer, then stop.
+        writeln!(child.stdin.take().unwrap(), "{request}").expect("the sidecar reads");
+
+        let output = child.wait_with_output().expect("the sidecar stops");
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .expect("the sidecar writes one JSON answer");
+        assert_eq!(answer["id"], 1);
+        assert_eq!(answer["result"]["version"], "1.0.0");
+        assert!(output.status.success());
+    }
 }
