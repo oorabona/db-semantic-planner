@@ -239,11 +239,11 @@ if (constant.sql !== 'SELECT 9007199254740993 AS n FROM users' || constant.param
 ```
 
 - A whole number from -9007199254740991 to 9007199254740991 (`Number.MAX_SAFE_INTEGER`), and a decimal that JavaScript prints with the same value, are sent as a JavaScript number: `007` is sent as `7`, `1.50` as `1.5`.
-- Any other number keeps its digits. On its own, as in `where id = …`, `in (…)`, `between`, or `set amount = …`, it is a parameter. Inside an expression, as in a `select`, arithmetic, a function argument, a `case` result, or the default of `lag` and `lead`, it is written into the SQL text, and PostgreSQL types it `bigint` or `numeric` from its digits.
+- Any other number keeps its digits. On its own, as in `where id = …`, `in (…)`, `between`, or `set amount = …`, it is a parameter. Inside an expression, as in a `select`, arithmetic, an argument of a function that is not an aggregate, a `case` result, or the default of `lag` and `lead`, it is written into the SQL text, and PostgreSQL types it `bigint` or `numeric` from its digits.
 - A number inside an expression, whether selected, filtered on or assigned, can therefore appear in the SQL text. [Parameter redaction](../guide/production.md#logging-redaction) covers parameters, not that text: pass a sensitive number as a parameter (`:name` or `${value}`).
 - A function that takes text needs the digits of such a number quoted: `lower('9007199254740993')`. PostgreSQL refuses `lower(9007199254740993)`, because it has no `lower(bigint)`.
 - After `->` or `->>`, a number names the key made of its text: `meta->>007` reads the key `7`.
-- `limit`, `offset`, a depth such as `descendant[3].name`, and the offset of `lag` and `lead` take a whole number, at most 9007199254740991; a depth is at most 100. `limit 1.9` is refused; `limit 1.0` is `limit 1`.
+- `limit`, `offset`, a depth such as `descendant[3].name`, and the offset of `lag` and `lead` take a whole number, at most 9007199254740991; a traversal goes at most 100 levels deep. `limit 1.9` is refused; `limit 1.0` is `limit 1`.
 
 ---
 

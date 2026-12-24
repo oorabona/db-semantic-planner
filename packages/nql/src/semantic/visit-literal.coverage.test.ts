@@ -403,13 +403,20 @@ describe('number literals keep the digits written', () => {
 		expect(boundFor(written)).toBe(bound);
 	});
 
-	it('reads very long digits without repeated scans', () => {
+	it('keeps the value of very long digits', () => {
 		const zeros = '0'.repeat(200_000);
 		expect(boundFor(`${zeros}7`)).toBe(7);
 		expect(boundFor(`1.5${zeros}`)).toBe(1.5);
 		expect(boundFor(`0.${zeros}1`)).toBe(`0.${zeros}1`);
 		expect(boundFor(`1${zeros}`)).toBe(`1${zeros}`);
 		expect(boundFor(`0.1${zeros}1`)).toBe(`0.1${zeros}1`);
+	});
+
+	it.each([
+		'users | select meta->>-9007199254740993 as n',
+		'users | select meta->-5 as n',
+	])('refuses a signed key in %s', (text) => {
+		expect(parse(text).errors[0]?.message).toMatch(/but found: '-'$/);
 	});
 
 	it.each([

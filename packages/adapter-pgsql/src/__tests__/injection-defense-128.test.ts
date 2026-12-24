@@ -1750,6 +1750,7 @@ describe('an exact number is written into the SQL only when it is a number', () 
 
 	it.each(paths)('writes a valid one through %s', (_path, compiled, sql) => {
 		expect(compiled('-12.50')).toBe(sql);
+		expect(compiled('-1.5')).toBe(sql.replace('-12.50', '-1.5'));
 	});
 
 	it.each(

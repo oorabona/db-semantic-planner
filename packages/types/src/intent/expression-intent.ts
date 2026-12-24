@@ -220,7 +220,7 @@ export interface ExactNumber {
 }
 
 /**
- * Literal value expression: string, number, boolean, or null.
+ * Literal value expression: string, number, exact number, boolean, or null.
  * Used in CASE THEN/ELSE clauses for constant values.
  */
 export interface LiteralExpressionIntent {

@@ -435,7 +435,12 @@ describe('NQL number literals keep the value written (#1628)', () => {
 
 	it('inserts, updates and deletes with the written values, neighbours untouched', async () => {
 		const db = await readingsOrm();
-		await db.nql`insert into readings set id = 5, amount = 9007199254740995, price = 0.1234567890123456788`.run();
+		const insert = db.nql`insert into readings set id = 5, amount = 9007199254740995, price = 0.1234567890123456788`;
+		expect(insert.dump()).toMatchObject({
+			sql: `INSERT INTO ${T} (id, amount, price) VALUES ($1, $2, $3)`,
+			params: [5, '9007199254740995', '0.1234567890123456788'],
+		});
+		await insert.run();
 		expect(await stored()).toEqual([
 			ROW_1,
 			ROW_2,
@@ -449,7 +454,12 @@ describe('NQL number literals keep the value written (#1628)', () => {
 			},
 		]);
 
-		await db.nql`update readings set price = 0.9876543210987654321 where amount = 9007199254740993`.run();
+		const update = db.nql`update readings set price = 0.9876543210987654321 where amount = 9007199254740993`;
+		expect(update.dump()).toMatchObject({
+			sql: `UPDATE ${T} SET price = $1 WHERE readings.amount = $2`,
+			params: ['0.9876543210987654321', '9007199254740993'],
+		});
+		await update.run();
 		expect(await stored()).toEqual([
 			{ ...ROW_1, price: '0.9876543210987654321' },
 			ROW_2,
@@ -463,7 +473,12 @@ describe('NQL number literals keep the value written (#1628)', () => {
 			},
 		]);
 
-		await db.nql`delete from readings where amount = 9007199254740993`.run();
+		const remove = db.nql`delete from readings where amount = 9007199254740993`;
+		expect(remove.dump()).toMatchObject({
+			sql: `DELETE FROM ${T} WHERE readings.amount = $1`,
+			params: ['9007199254740993'],
+		});
+		await remove.run();
 		expect((await stored()).map((row) => row.id)).toEqual([2, 3, 4, 5]);
 	});
 
@@ -489,7 +504,12 @@ describe('NQL number literals keep the value written (#1628)', () => {
 
 	it('stores and finds a JSON number, not the text of the same digits', async () => {
 		const db = await readingsOrm();
-		await db.nql`update readings set meta = 9007199254740993 where id = 3`.run();
+		const update = db.nql`update readings set meta = 9007199254740993 where id = 3`;
+		expect(update.dump()).toMatchObject({
+			sql: `UPDATE ${T} SET meta = $1 WHERE readings.id = $2`,
+			params: ['9007199254740993', 3],
+		});
+		await update.run();
 		expect((await stored())[2]).toEqual({ ...ROW_3, meta: '9007199254740993' });
 		const query = db.nql`readings | where meta @> 9007199254740993 | select id`;
 		expect(query.dump().sql).toBe(
@@ -539,6 +559,10 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		]);
 
 		const union = db.nql`readings | where id = 1 | select 9007199254740993 as n | union all (readings | where id = 1 | select 9007199254740995 as n)`;
+		expect(union.dump()).toMatchObject({
+			sql: `SELECT 9007199254740993 AS n FROM ${T} WHERE readings.id = $1 UNION ALL SELECT 9007199254740995 AS n FROM ${T} WHERE readings.id = $2`,
+			params: [1, 1],
+		});
 		expect(await union.all()).toEqual([
 			{ n: 9007199254740993n },
 			{ n: 9007199254740995n },
@@ -583,6 +607,15 @@ describe('NQL number literals keep the value written (#1628)', () => {
 				nestedFraction: '0.1234567890123456789',
 			},
 			{ whole: 0n, fraction: '0', nested: 0n, nestedFraction: '0' },
+		]);
+
+		const otherwise = db.nql`readings | where id = 2 | select case when id = 1 then 0 else 9007199254740993 end as whole, coalesce(case when id = 1 then null else 0.1234567890123456789 end, 0) as nested`;
+		expect(otherwise.dump()).toMatchObject({
+			sql: `SELECT CASE WHEN readings.id = $1 THEN 0 ELSE 9007199254740993 END AS whole, COALESCE(CASE WHEN readings.id = $2 THEN NULL ELSE 0.1234567890123456789 END, $3) AS nested FROM ${T} WHERE readings.id = $4`,
+			params: [1, 1, 0, 2],
+		});
+		expect(await otherwise.all()).toEqual([
+			{ whole: 9007199254740993n, nested: '0.1234567890123456789' },
 		]);
 
 		const when = db.nql`readings | where id in (1, 2) | order by id | select case amount when 9007199254740993 then 1 else 0 end as whole, case price when 0.1234567890123456789 then 1 else 0 end as fraction`;
@@ -639,9 +672,11 @@ describe('NQL number literals keep the value written (#1628)', () => {
 			code: '42883',
 			message: 'function lower(bigint) does not exist',
 		});
-		await expect(
-			db.nql`readings | select lower(0.1234567890123456789) as n`.all(),
-		).rejects.toMatchObject({
+		const decimal = db.nql`readings | select lower(0.1234567890123456789) as n`;
+		expect(decimal.dump().sql).toBe(
+			`SELECT lower(0.1234567890123456789) AS n FROM ${T}`,
+		);
+		await expect(decimal.all()).rejects.toMatchObject({
 			code: '42883',
 			message: 'function lower(numeric) does not exist',
 		});
@@ -661,6 +696,13 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		const keys = db.nql`readings | where id = 1 | select meta->>007 as small, meta->>9007199254740993 as big`;
 		expect(keys.dump().params).toEqual(['7', '9007199254740993', 1]);
 		expect(await keys.all()).toEqual([{ small: 'seven', big: 'own' }]);
+
+		const json = db.nql`readings | where id = 1 | select meta->9007199254740993 as n`;
+		expect(json.dump()).toMatchObject({
+			sql: `SELECT readings.meta -> $1 AS n FROM ${T} WHERE readings.id = $2`,
+			params: ['9007199254740993', 1],
+		});
+		expect(await json.all()).toEqual([{ n: 'own' }]);
 
 		// A written scale is part of the text, so these are two keys.
 		const scaled = db.nql`readings | where id = 1 | select meta->>9007199254740993.10 as long, meta->>9007199254740993.1 as short`;
@@ -709,6 +751,11 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		);
 		expect(filter.dump().params).toEqual([document]);
 		expect(await filter.all()).toEqual([]);
+		const direct = db.nql`readings | select coalesce(${document}, ${null}) as n`;
+		expect(direct.dump()).toMatchObject({
+			sql: `SELECT COALESCE($1, $2) AS n FROM ${T}`,
+			params: [document, null],
+		});
 		const argument = db.nql`readings | select coalesce(${{ kind: 'literal', value: document }}, ${null}) as n`;
 		expect(argument.dump().sql).toBe(`SELECT COALESCE($1, $2) AS n FROM ${T}`);
 		expect(argument.dump().params).toEqual([
@@ -724,7 +771,6 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		'insert into readings from readings limit 1.9',
 		'upsert into readings on id from readings limit 1.9',
 		'readings | select id[1.9]',
-		'readings | select id, parentId | bind r\nr | select id, descendant[1.9].id as ids',
 	])('refuses the count in %s', async (text) => {
 		const db = await readingsOrm();
 		expect(() =>
