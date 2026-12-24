@@ -1,4 +1,5 @@
 import {
+	aggOrderBy,
 	array,
 	arrayAgg,
 	avg,
@@ -5332,8 +5333,8 @@ describe('read type of expression outputs (#1733)', () => {
 
 		it('reads the arrays of an expression like one value, without the parsers of the pool', async () => {
 			const collected = [
-				arrayAgg('amount').as('amounts'),
-				arrayAgg('ratio').as('ratios'),
+				arrayAgg('amount', aggOrderBy('id')).as('amounts'),
+				arrayAgg('ratio', aggOrderBy('id')).as('ratios'),
 			];
 			const options = parsers((oid) => {
 				if (oid === 1016 || oid === 1231)
@@ -5508,9 +5509,9 @@ describe('read type of expression outputs (#1733)', () => {
 
 		it('leaves orm.sql() to the driver', async () => {
 			const db = await orm();
-			const arrays = `SELECT array_agg(id::bigint) AS ids FROM ${READS}.orders WHERE id > $1`;
+			const arrays = `SELECT array_agg(id::bigint) AS ids, array_agg(ratio) AS ratios FROM ${READS}.orders WHERE id > $1`;
 			await expect(db.sql(arrays, [2]).all()).resolves.toStrictEqual([
-				{ ids: ['3'] },
+				{ ids: ['3'], ratios: [0.25] },
 			]);
 			const text = `SELECT count(*) AS n FROM ${READS}.orders WHERE id > $1`;
 			await expect(db.sql(text, [0]).all()).resolves.toStrictEqual([
@@ -5730,7 +5731,7 @@ describe('read type of expression outputs (#1733)', () => {
 					},
 					async (_db, pool) => {
 						await pool.query(
-							"CREATE TEMP TABLE flags (id serial PRIMARY KEY, code text UNIQUE, active boolean); INSERT INTO flags (code, active) VALUES ('b', true)",
+							"CREATE TEMP TABLE flags (id serial PRIMARY KEY, code text UNIQUE, active boolean, ids bigint[] DEFAULT '{7,NULL}', rates numeric[] DEFAULT '{1.10}'); INSERT INTO flags (code, active) VALUES ('b', true)",
 						);
 						const db = createOrm({
 							schema: schema({
@@ -5742,6 +5743,12 @@ describe('read type of expression outputs (#1733)', () => {
 									},
 									code: { type: 'text', unique: true },
 									active: 'boolean',
+									ids: { type: 'bigint', dbType: 'int8[]', nullable: true },
+									rates: {
+										type: 'decimal',
+										dbType: 'numeric[]',
+										nullable: true,
+									},
 								},
 							}),
 							adapter: createPgAdapter(pool),
@@ -5756,12 +5763,14 @@ describe('read type of expression outputs (#1733)', () => {
 								])
 								.onConflict(['code'])
 								.doNothing()
-								.returning(['code', 'active'], { matchInput: true })
+								.returning(['code', 'active', 'ids', 'rates'], {
+									matchInput: true,
+								})
 								.execute(),
 						).resolves.toStrictEqual([
-							{ code: 'a', active: 'mark' },
+							{ code: 'a', active: 'mark', ids: [7n, null], rates: ['1.10'] },
 							null,
-							{ code: 'c', active: 'mark' },
+							{ code: 'c', active: 'mark', ids: [7n, null], rates: ['1.10'] },
 						]);
 					},
 				);
