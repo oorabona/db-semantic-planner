@@ -7,6 +7,7 @@
 import {
 	type AggregateFunction,
 	type AggregateWindowIntent,
+	EXPRESSION_BRAND,
 	type ExpressionIntent,
 	isNqlSelectWindowFunctionAllowed,
 	isParamIntent,
@@ -49,9 +50,12 @@ import {
 	expressionToValue,
 	isAggregateFunction,
 	isBindingTable,
+	negatedNumberLiteral,
+	refuseValueExpression,
 	resolveBindingRecursiveRelationColumn,
 	resolveBindingRelationColumn,
 	resolveIntegerCount,
+	type ValuePosition,
 	validateColumnForTable,
 } from './expression-utils.js';
 import type { CompilerContext, CompilerFns } from './types.js';
@@ -165,6 +169,7 @@ function validateSelectPathExpression(
 	const targetTable = ctx.validator.resolveRelationPathTarget(
 		ctx.currentFromTable,
 		segments.slice(0, -1),
+		`'${segments.join('.')}'`,
 	);
 	if (targetTable && !ctx.validator.isKnownCteTable(targetTable)) {
 		ctx.validator.validateColumn(targetTable, segments[segments.length - 1]!);
@@ -280,6 +285,27 @@ function expressionToSelectValue(
 		compileExpressionToIntent(valueExpr, ctx, fns),
 		NQL_EXPRESSION_IDENTITY,
 	);
+}
+
+/**
+ * Lower an operand of an arithmetic intent. The intent reads a plain string
+ * operand as a column, so a string literal is passed as a literal intent: in
+ * `salary + 'bonus'`, `'bonus'` is text, never the column `bonus`.
+ */
+function arithmeticOperand(
+	operand: NqlExpression,
+	ctx: CompilerContext,
+	fns: CompilerFns,
+): unknown {
+	const field = expressionToValidatedField(operand, ctx);
+	if (field) return field;
+	if (operand.type === 'string') {
+		return issueValue(
+			literalExpressionIntent(operand.value),
+			NQL_EXPRESSION_IDENTITY,
+		);
+	}
+	return expressionToSelectValue(operand, ctx, fns);
 }
 
 /**
@@ -544,13 +570,11 @@ function compileSelectExpression(
 		expr.type === 'binary' &&
 		['+', '-', '*', '/', '%'].includes(expr.operator)
 	) {
-		const leftField = expressionToValidatedField(expr.left, ctx);
-		const rightField = expressionToValidatedField(expr.right, ctx);
 		return {
 			kind: 'arithmetic',
-			left: leftField ?? expressionToSelectValue(expr.left, ctx, fns),
+			left: arithmeticOperand(expr.left, ctx, fns),
 			operator: expr.operator as '+' | '-' | '*' | '/' | '%',
-			right: rightField ?? expressionToSelectValue(expr.right, ctx, fns),
+			right: arithmeticOperand(expr.right, ctx, fns),
 			...(exprItem.alias !== undefined && { as: exprItem.alias }),
 		};
 	}
@@ -559,12 +583,11 @@ function compileSelectExpression(
 	if (expr.type === 'unary') {
 		const unary = expr as NqlUnaryExpression;
 		if (unary.operator === '-') {
-			const operandField = expressionToValidatedField(unary.operand, ctx);
 			return {
 				kind: 'arithmetic',
 				left: -1,
 				operator: '*',
-				right: operandField ?? expressionToSelectValue(unary.operand, ctx, fns),
+				right: arithmeticOperand(unary.operand, ctx, fns),
 				...(exprItem.alias !== undefined && { as: exprItem.alias }),
 			};
 		}
@@ -763,6 +786,7 @@ function compileMultiSegmentPath(
 			ctx.validator.resolveRelationPathTarget(
 				ctx.currentFromTable,
 				segments.slice(0, -1),
+				`'${segments.join('.')}'`,
 			);
 		if (targetTable && !ctx.validator.isKnownCteTable(targetTable)) {
 			ctx.validator.validateColumn(targetTable, column);
@@ -828,7 +852,7 @@ function compileCaseExpression(
 				kind: 'comparison' as const,
 				field: subjectField,
 				operator: 'eq' as const,
-				value: expressionToValue(wc.condition, ctx),
+				value: expressionToOperand(wc.condition, ctx, fns),
 			};
 			return {
 				condition,
@@ -882,7 +906,7 @@ function compileExpressionToIntent(
 			validateSelectPathExpression(cmp.right, ctx);
 		}
 		const column = (cmp.left as NqlPathExpression).segments.join('.');
-		const value = expressionToValue(cmp.right, ctx);
+		const value = expressionToOperand(cmp.right, ctx, fns);
 		const intent = {
 			kind: 'comparison' as const,
 			column,
@@ -915,6 +939,86 @@ function compileExpressionToIntent(
 		expression: expr,
 	};
 	return compileSelectExpression(selectItem, ctx, fns);
+}
+
+/**
+ * Lower an NQL expression written where a value goes, in a position whose
+ * value core compiles as an expression: a comparison's right side, a CASE
+ * condition value, a mutation assignment (#1815).
+ *
+ * Arithmetic, a function call, a unary minus over a non-literal and a CASE
+ * are lowered to the ExpressionIntent a SELECT item compiles to, wrapped as
+ * an expression value; everything else goes through `expressionToValue`,
+ * which returns a literal or a parameter, carries a path as a binding
+ * reference and refuses the rest.
+ * A JSON extraction anywhere inside the expression is refused: value
+ * positions do not resolve it.
+ */
+export function expressionToOperand(
+	expr: NqlExpression,
+	ctx: CompilerContext,
+	fns: CompilerFns,
+): unknown {
+	const compiles =
+		(expr.type === 'binary' && !['and', 'or'].includes(expr.operator)) ||
+		(expr.type === 'unary' &&
+			expr.operator === '-' &&
+			negatedNumberLiteral(expr) === undefined) ||
+		expr.type === 'function' ||
+		expr.type === 'case';
+	if (
+		expr.type === 'jsonAccess' ||
+		(compiles && containsJsonExtraction(expr))
+	) {
+		refuseValueExpression(expr, JSON_VALUE_POSITION);
+	}
+	if (!compiles) return expressionToValue(expr, ctx);
+	return issueValue(
+		{ intent: compileExpressionToIntent(expr, ctx, fns) },
+		EXPRESSION_BRAND,
+	);
+}
+
+const JSON_VALUE_POSITION: ValuePosition = {
+	where: 'here',
+	reason: 'a JSON extraction is not compiled inside a value expression',
+	instead:
+		'Write the JSON extraction on the left of the comparison, or select it first and bind the result.',
+};
+
+function containsJsonExtraction(expr: NqlExpression): boolean {
+	switch (expr.type) {
+		case 'jsonAccess':
+			return true;
+		case 'function':
+			return (
+				JSON_FUNCTION_NAMES.has(expr.name.toLowerCase()) ||
+				expr.args.some(containsJsonExtraction)
+			);
+		case 'binary':
+			return (
+				containsJsonExtraction(expr.left) || containsJsonExtraction(expr.right)
+			);
+		case 'unary':
+			return containsJsonExtraction(expr.operand);
+		case 'comparison':
+			return (
+				containsJsonExtraction(expr.left) || containsJsonExtraction(expr.right)
+			);
+		case 'case':
+			return (
+				(expr.subject !== undefined && containsJsonExtraction(expr.subject)) ||
+				expr.whenClauses.some(
+					(wc) =>
+						containsJsonExtraction(wc.condition) ||
+						containsJsonExtraction(wc.result),
+				) ||
+				(expr.elseClause !== undefined &&
+					containsJsonExtraction(expr.elseClause))
+			);
+		default:
+			return false;
+	}
 }
 
 // ============================================================================

@@ -6,7 +6,7 @@ describe('Transaction Safety Checks (DDL-TABLE-001)', () => {
 	function makeTxAdapter(inTransaction = true) {
 		const executeDDL = vi.fn().mockResolvedValue(undefined);
 		const generateVacuum = vi.fn().mockReturnValue('VACUUM users');
-		const generateDropIndex = vi.fn().mockReturnValue('DROP INDEX idx');
+		const dropIndex = vi.fn().mockResolvedValue(undefined);
 		const adapter = {
 			executeDDL,
 			inTransaction,
@@ -19,7 +19,7 @@ describe('Transaction Safety Checks (DDL-TABLE-001)', () => {
 			withSchema: vi.fn().mockReturnThis(),
 			validateIdentifier: vi.fn(),
 			generateVacuum,
-			generateDropIndex,
+			dropIndex,
 			generateDDL: vi.fn(),
 			dbCasing: 'snake_case',
 		} as unknown as Adapter<unknown>;
@@ -27,7 +27,7 @@ describe('Transaction Safety Checks (DDL-TABLE-001)', () => {
 			adapter,
 			executeDDL,
 			generateVacuum,
-			generateDropIndex,
+			dropIndex,
 		};
 	}
 
@@ -49,7 +49,7 @@ describe('Transaction Safety Checks (DDL-TABLE-001)', () => {
 	});
 
 	it('throws when dropping index CONCURRENTLY inside a transaction', async () => {
-		const { adapter, executeDDL, generateDropIndex } = makeTxAdapter(true);
+		const { adapter, executeDDL, dropIndex } = makeTxAdapter(true);
 		const tables = wrapTablesProxyWithDDL(
 			{ users: mockTable },
 			adapter,
@@ -62,6 +62,6 @@ describe('Transaction Safety Checks (DDL-TABLE-001)', () => {
 			'DROP INDEX CONCURRENTLY cannot run inside a transaction block',
 		);
 		expect(executeDDL).not.toHaveBeenCalled();
-		expect(generateDropIndex).not.toHaveBeenCalled();
+		expect(dropIndex).not.toHaveBeenCalled();
 	});
 });

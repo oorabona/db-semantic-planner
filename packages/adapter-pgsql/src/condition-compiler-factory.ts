@@ -1,9 +1,6 @@
-import type { WhereIntent } from '@dbsp/types';
+import type { ResolvedCondition, WhereIntent } from '@dbsp/types';
 import { NotYetSupportedError } from '@dbsp/types';
-import {
-	getTrustedNqlRelationFilterFields,
-	resolveDeclaredRelationPath,
-} from '@dbsp/types/internal';
+import { getTrustedNqlRelationFilterFields } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
 import type {
 	ConditionCompilerCtx,
@@ -23,20 +20,6 @@ import { compileResolvedCondition } from './resolved-condition-compiler.js';
  *
  * @internal
  */
-
-/** Resolve logical names and the unique target aliases exposed by orm.tables. */
-function resolveConditionRelation(
-	model: NonNullable<WhereCompilerCtx['model']>,
-	source: string,
-	name: string,
-) {
-	const declared = resolveDeclaredRelationPath(model, source, [name]);
-	if (declared.ok) return declared.relations[0];
-	const targets = model
-		.getRelationsFrom(source)
-		.filter((rel) => rel.target === name);
-	return targets.length === 1 ? targets[0] : undefined;
-}
 
 /** Validate every condition position before lowering can discard recursive options. */
 function assertNoRecursiveAnchorRelations(intent: WhereIntent): void {
@@ -80,45 +63,27 @@ function assertNoRecursiveAnchorRelations(intent: WhereIntent): void {
 	visit(intent);
 }
 
-/** Refuse junction-less model relation predicates before either root lowering. */
-export function assertNoManyToManyRootRelations(
-	intent: WhereIntent,
-	source: string,
-	model: WhereCompilerCtx['model'],
-	position = 'WHERE',
+/** Refuse a many-to-many hop on the relations core resolved, never on their names. */
+function assertNoManyToManyRelations(
+	condition: ResolvedCondition,
+	position: string,
 ): void {
-	if (!model) return;
-	const visit = (node: WhereIntent, table: string): void => {
-		if (node.kind === 'and' || node.kind === 'or') {
-			for (const child of node.conditions) visit(child, table);
-		} else if (node.kind === 'not') {
-			visit(node.condition, table);
-		} else if (
-			node.kind === 'exists' ||
-			node.kind === 'notExists' ||
-			node.kind === 'relationFilter'
-		) {
-			const path =
-				typeof node.relation === 'string'
-					? node.relation.split('.')
-					: node.relation;
-			let target = table;
-			for (const hop of path) {
-				const relation = resolveConditionRelation(model, target, hop);
-				if (!relation) return;
-				if (relation.type === 'belongsToMany') {
-					throw new NotYetSupportedError(
-						`many-to-many traversal ${node.kind}('${path.join('.')}')`,
-						`${position} condition`,
-						787,
-					);
-				}
-				target = relation.target;
-			}
-			if (node.where) visit(node.where, target);
-		}
-	};
-	visit(intent, source);
+	if (condition.kind === 'and' || condition.kind === 'or') {
+		for (const child of condition.conditions)
+			assertNoManyToManyRelations(child, position);
+	} else if (condition.kind === 'not') {
+		assertNoManyToManyRelations(condition.condition, position);
+	} else if (condition.kind === 'relation') {
+		for (const { path } of [condition, ...condition.joins])
+			if (path.relations.some(({ type }) => type === 'belongsToMany'))
+				throw new NotYetSupportedError(
+					`many-to-many traversal ${condition.quantifier}('${path.logicalSegments.join('.')}')`,
+					`${position} condition`,
+					787,
+				);
+		if (condition.predicate)
+			assertNoManyToManyRelations(condition.predicate, position);
+	}
 }
 
 /** Refuse root relation recursion before routing or lowering can discard it. */
@@ -257,12 +222,7 @@ export function createConditionCompiler(
 					: 'WHERE';
 		if (['subquery', 'having', 'case-when'].includes(ctx.position))
 			assertNoRecursiveRootRelations(intent, position);
-		assertNoManyToManyRootRelations(
-			intent,
-			ctx.logicalSourceTable,
-			ctx.model,
-			position,
-		);
+		assertNoManyToManyRelations(resolved, position);
 		if (ctx.position === 'recursive-anchor')
 			assertNoRecursiveAnchorRelations(intent);
 		const normalized: WhereCompilerCtx = {

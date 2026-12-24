@@ -58,6 +58,7 @@ const model = schema({
 	authors: { id, label: 'text' },
 	snapshots: { id, payload: 'jsonb' },
 	shadow: { id, label: 'text' },
+	tasks: { id, done: { type: 'boolean', nullable: true } },
 	nodes: {
 		id,
 		parentId: ref('nodes', {
@@ -98,6 +99,8 @@ beforeAll(async () => {
 		CREATE TABLE snapshots (id integer PRIMARY KEY, payload jsonb NOT NULL);
 		CREATE TABLE shadow (id integer PRIMARY KEY, label text, __dbsp_cursor_0 integer);
 		INSERT INTO shadow VALUES (1, 'a', 1111), (2, 'b', 2222);
+		CREATE TABLE tasks (id integer PRIMARY KEY, done boolean);
+		INSERT INTO tasks VALUES (1, true), (2, false), (3, NULL), (4, true), (5, false);
 		CREATE FUNCTION __dbsp_cursor_0() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 9';
 		CREATE TABLE nodes (id integer PRIMARY KEY, parent_id integer REFERENCES nodes(id));
 		CREATE TABLE posts (
@@ -1349,7 +1352,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				if (key === 'posts.author') {
 					return ['posts.title', { ...relation, name: 'title' }];
 				}
-				if (key === 'authors.author_posts') {
+				if (key === 'authors.posts') {
 					return ['authors.title_posts', { ...relation, name: 'title_posts' }];
 				}
 				return [key, relation];
@@ -1449,6 +1452,52 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		expect(first.data).toEqual([{ id: 5 }]);
 		expect(second.data).toEqual([{ id: 2 }]);
 		expect(second.nextCursor).toBeNull();
+	});
+
+	it('resumes from a boolean key, true, false or NULL', async () => {
+		const db = await orm();
+		const read = db
+			.select('tasks')
+			.columns(['id'])
+			.orderBy('done')
+			.orderBy('id');
+		const positions = [
+			{ done: false, id: 2 },
+			{ done: false, id: 5 },
+			{ done: true, id: 1 },
+			{ done: true, id: 4 },
+		];
+		let cursor: string | null = null;
+		for (const position of positions) {
+			const page = await read.cursorPaginate({ limit: 1, cursor });
+			expect(page.data).toEqual([{ id: position.id }]);
+			expect(page.nextCursor).toBe(token(position));
+			cursor = page.nextCursor;
+		}
+		const last = await read.cursorPaginate({ limit: 1, cursor });
+		expect(last.data).toEqual([{ id: 3 }]);
+		expect(last.nextCursor).toBeNull();
+		expect(last.prevCursor).toBe(token({ done: null, id: 3 }));
+	});
+
+	it('counts the groups of the scoped schema for offset pages', async () => {
+		const db = await orm();
+		const read = db
+			.select('tasks')
+			.columns(['id'])
+			.groupBy(['id'])
+			.orderBy('id');
+		expect(await read.paginate({ page: 2, perPage: 3 })).toEqual({
+			data: [{ id: 4 }, { id: 5 }],
+			pagination: {
+				page: 2,
+				perPage: 3,
+				total: 5,
+				totalPages: 2,
+				hasNextPage: false,
+				hasPrevPage: true,
+			},
+		});
 	});
 
 	it('keeps a PostgreSQL floating value exact at lower output precision', async () => {
@@ -1658,6 +1707,19 @@ describe.each([false, true])(
 			});
 			expect(submitted[0]?.sql).toMatch(/LIMIT 0$/);
 		});
+
+		it.each([-1, 1.5, Number.NaN])(
+			'refuses the cap %s of a hook before dispatch',
+			async (cap) => {
+				const db = await orm(limitHooks(cap, 0, bound));
+				await expect(
+					db.select('posts').orderBy('id').cursorPaginate({ limit: 2 }),
+				).rejects.toThrow(
+					'SQL LIMIT and OFFSET must be non-negative safe integers',
+				);
+				expect(submitted).toEqual([]);
+			},
+		);
 
 		it('refuses a positive cap below the required lookahead before dispatch', async () => {
 			const db = await orm(limitHooks(2, 0, bound));

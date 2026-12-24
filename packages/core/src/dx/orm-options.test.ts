@@ -7,6 +7,8 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { plan } from '../planner.js';
+import { ErrorCode, Errors } from './errors.js';
 import { createOrm } from './orm.js';
 import { schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
@@ -19,6 +21,32 @@ const testSchema = schema({
 		id: { type: 'integer', primaryKey: true },
 		name: 'string',
 	},
+});
+
+describe('options of the automatic relation choice', () => {
+	it('are absent from the types, with their error code and helpers', () => {
+		const options = { schema: testSchema, adapter: createMockAdapter() };
+		const orm = createOrm(options);
+		const query = orm.select('users');
+		// @ts-expect-error -- a relation is never chosen automatically
+		createOrm({ ...options, strictMode: true });
+		// @ts-expect-error -- `via` or the relation's name replaces it
+		createOrm({ ...options, planOptions: { disambiguate: {} } });
+		// @ts-expect-error -- `via` or the relation's name replaces it
+		query.withPlanOptions({ disambiguate: {} });
+		const intent = { type: 'select', from: 'users' } as const;
+		// @ts-expect-error -- `via` or the relation's name replaces it
+		plan(intent, testSchema.model, { disambiguate: {} });
+		expect(orm).not.toHaveProperty('strictMode');
+		// @ts-expect-error -- absent from the ORM's type as well
+		expect(orm.strictMode).toBeUndefined();
+		expect(query).not.toHaveProperty('withStrictMode');
+		// @ts-expect-error -- absent from the builder's type as well
+		expect(query.withStrictMode).toBeUndefined();
+		expect(ErrorCode).not.toHaveProperty('AMBIGUOUS_RELATION');
+		expect(Errors).not.toHaveProperty('ambiguousRelation');
+		expect(Errors).not.toHaveProperty('isAmbiguousRelation');
+	});
 });
 
 describe('compileCache limits', () => {
@@ -157,12 +185,11 @@ describe('NQL-ALIGN Block 3: Global ORM Options', () => {
 	});
 
 	describe('options with other settings', () => {
-		it('should work with strictMode enabled', () => {
+		it('should work with several limits', () => {
 			// Arrange & Act
 			const orm = createOrm({
 				adapter: createMockAdapter(),
 				schema: testSchema,
-				strictMode: true,
 				maxDepth: 10,
 				maxTableHops: 5,
 				maxNestedCase: 10,

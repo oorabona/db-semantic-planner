@@ -1365,6 +1365,19 @@ employees | select name, title, manager.name
 
 The same refusal applies to a chained traversal such as `manager.manager.name`.
 
+### Conditions on a Hierarchy
+
+A condition on `allReports` or `managementChain` reads every level. This keeps the employees who have employee 7 below
+them, at any level:
+
+```nql
+employees | where some(allReports, id = 7)
+```
+
+A depth is not supported in a condition: `allReports[3].name = 'Ada'` is refused with a message that names the path to
+write, `allReports.name`. For one level, use `directReports` or `manager`. The forms, costs and limits are in
+[Conditions on a Hierarchy](../guide/includes.md#conditions-on-a-hierarchy).
+
 ### Recursive Ancestors (CTE)
 
 `managementChain` walks from the immediate manager toward the root. The correlated scalar aggregate tracks non-null referenced keys, stops before a node repeats, without an error, and stops at the relation's `maxDepth` (10 here).
@@ -1571,6 +1584,38 @@ WHERE products.sku = $2
 ```
 </details>
 
+An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes its pattern as a value, never as an expression. Text in single quotes is always a string value, never a column: `salary + '5'` adds 5, and `salary + bonus` (no quotes) adds the column `bonus`.
+
+```nql
+update products set price = price * 1.1, name = upper(name) where stock > 0!
+```
+
+<details><summary>SQL</summary>
+
+```sql
+UPDATE ch5_ecommerce.products
+SET price = products.price * $1, name = upper(products.name)
+WHERE products.stock > $2
+-- params: [1.1, 0]
+```
+</details>
+
+```nql
+products | where price > stock * 2 | select sku
+```
+
+<details><summary>SQL</summary>
+
+```sql
+SELECT products.sku
+FROM ch5_ecommerce.products
+WHERE products.price > (products.stock * $1)
+-- params: [2]
+```
+</details>
+
+PostgreSQL types the expression and checks it against the column, as it would for SQL you write yourself: `set meta = level + 1` on a `jsonb` column is refused by the database with `column "meta" is of type jsonb but expression is of type integer`, and the row stays unchanged. A list after `in` is bound as data, so an expression there is refused before anything is sent; write the comparisons instead, for example `price = cost * 2 or price = 5`. The same refusal applies to a value expression that contains a JSON extraction such as `meta->>'tag'`, and to one compared with a relation column or inside a relation filter; write the JSON extraction on the left of the comparison, and compare relation columns with a literal or a named parameter.
+
 ### DELETE
 
 Remove rows matching a condition. Like all mutations, the `!` suffix is required as a confirmation guard.
@@ -1664,6 +1709,20 @@ When NQL is used through the TypeScript `orm.nql` tag, final mutation statements
 | `.dump()` | Compiles only. Returns mutation SQL, `params`, intent, and metadata without executing or firing hooks. |
 | `.run()` | Executes the query or mutation and discards returned rows. Mutation hooks run. |
 | `.all()` | Executes the query or mutation. For mutations with `| select ...`, returned rows flow through `afterMutation` hooks; mutations without `RETURNING` return no rows from PostgreSQL. |
+
+The `| select` that ends a mutation returns columns of the written rows, renamed with `as` if needed. An expression there, `distinct` or a relation's `.*` is refused before the write is sent. As in a read, a later `select` replaces an earlier one. To compute something from the written rows, bind them and read the binding. A read of a binding has limits of its own, and its error names what it refuses:
+
+```typescript
+const renamed = orm.nql<unknown>`
+  update users set name = ${'Bob'} where email = ${'bob@example.com'} | select id, name | bind renamed_user
+  renamed_user | select id, upper(name) as shout
+`.dump();
+
+if (renamed.sequence?.length !== 2 || renamed.sequence[0]?.bindName !== 'renamed_user') {
+  throw new Error('expected the update, then a read of its rows');
+}
+console.log(renamed.sql);
+```
 
 Use `.dump()` when you want SQL and parameters without touching the database:
 
@@ -2067,7 +2126,7 @@ SELECT users.*, "userRoles_lat_0".id AS "userRoles.id", "userRoles_lat_0".user_i
 Supports dotted paths for nested relations — all ancestors in the path are automatically switched to LATERAL:
 
 ```nql
-users | select *, userRoles.* | limit userRoles.role 1
+users | select *, userRoles.*, userRoles.role.* | limit userRoles.role 1
 ```
 
 *Schema: test-locking*
@@ -2279,7 +2338,7 @@ Requires a self-referencing FK with roles defined in the schema:
 
 Each include column uses its explicit alias, or its declared model name when no alias is supplied. Physical database names never become payload keys: `dbCasing` affects SQL references only. This includes aliases that happen to equal a physical name and bigint read conversions, which run under the public key.
 
-A relation uses the requested include name at every depth. For example, `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, even when the model resolves that child to a relation named `post_comments`.
+A non-recursive include returns its rows under the relation's own name at every depth; a recursive one keeps the name you wrote. For example, `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`. The name is one that the table declares, or that `schema()` derives: see [Relation names](../guide/includes.md#relation-names).
 
 NQL's unaliased `relation.column` label is a default flat label, not an explicit alias. Flat SQL keeps that label; nested JSON uses the column's declared name. An explicit `as` supplies the public column key.
 

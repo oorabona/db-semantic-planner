@@ -11,7 +11,7 @@
  *     previously convention-compiled an undeclared inner relation; now throws.
  *
  * (3) outerRef rejection on the direct compile-where path (the WHERE lowering /
- *     handleRawExistsIntent).  The decisions path already rejected this; the direct
+ *     handleExistsSubqueryIntent).  The decisions path already rejected this; the direct
  *     path now matches.
  */
 
@@ -20,11 +20,11 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	or,
 	outerRef,
 	POSTGRESQL_CAPABILITIES,
 	plan,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -190,7 +190,9 @@ describe('nested exists — fail-closed for undeclared inner relation', () => {
 					}),
 				)
 				.dump();
-		}).toThrow(/no relation 'unknownRelation' is declared on table 'posts'/i);
+		}).toThrow(
+			"exists('unknownRelation'): 'unknownRelation' is not a relation of table 'posts'.",
+		);
 	});
 
 	it('top-level exists with undeclared relation still throws (regression guard)', () => {
@@ -200,18 +202,20 @@ describe('nested exists — fail-closed for undeclared inner relation', () => {
 				.select('users')
 				.where((exists as any)('noSuchTable', {}))
 				.dump();
-		}).toThrow(/no relation 'noSuchTable'.*declared/i);
+		}).toThrow(
+			"exists('noSuchTable'): 'noSuchTable' is not a relation of table 'users'.",
+		);
 	});
 });
 
 // ---------------------------------------------------------------------------
-// Defect 3 — rawExists + outerRef on the direct the WHERE lowering path
+// Defect 3 — existsSubquery + outerRef on the direct the WHERE lowering path
 // ---------------------------------------------------------------------------
 
-describe('rawExists + outerRef on the ORM path', () => {
-	it('rawExists + outerRef on ORM path keeps outer qualifier', () => {
+describe('existsSubquery + outerRef on the ORM path', () => {
+	it('existsSubquery + outerRef on ORM path keeps outer qualifier', () => {
 		const orm = buildOrm();
-		const correlated = rawExists(
+		const correlated = existsSubquery(
 			new SubqueryExpression({
 				type: 'select',
 				from: 'posts',
@@ -463,9 +467,7 @@ describe('nested multi-hop fail-closed for undeclared hops', () => {
 		expect(() =>
 			adapter.compile(planReport(), { model: testSchema.model }),
 		).toThrow(
-			new Error(
-				'relationFilter(["comments","undeclared"]): no relation \'undeclared\' declared on table \'comments\'. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.',
-			),
+			"some('comments.undeclared'): 'undeclared' is not a relation of table 'comments'. Relations: 'post'.",
 		);
 	});
 
@@ -497,7 +499,9 @@ describe('nested multi-hop fail-closed for undeclared hops', () => {
 			);
 		expect(() =>
 			adapter.compile(planReport(), { model: testSchema.model }),
-		).toThrow(/no relation 'undeclared' (?:is )?declared on table 'posts'/i);
+		).toThrow(
+			"some('undeclared'): 'undeclared' is not a relation of table 'posts'.",
+		);
 	});
 
 	it('exists(posts) wrapping inner relationFilter(["comments"]) — fully-declared does not throw (regression)', () => {

@@ -18,7 +18,7 @@
 		},
 		{
 			"position": "dotted-two-hop",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "leaf",
 			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1))",
 			"params": [53],
@@ -26,7 +26,7 @@
 		},
 		{
 			"position": "dotted-two-hop",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "and",
 			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)) AND EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))",
 			"params": [53, 13],
@@ -34,7 +34,7 @@
 		},
 		{
 			"position": "dotted-two-hop",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "or",
 			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)) OR EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $2))",
 			"params": [53, 13],
@@ -42,7 +42,7 @@
 		},
 		{
 			"position": "dotted-two-hop",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "not",
 			"sql": "SELECT users.* FROM users WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)))",
 			"params": [53],
@@ -50,7 +50,7 @@
 		},
 		{
 			"position": "dotted-two-hop",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "two-level",
 			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2))) OR EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $3)))",
 			"params": [13, 53, 17],

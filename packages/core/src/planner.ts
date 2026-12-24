@@ -6,6 +6,7 @@ import {
 	QUANTIFIER_SCOPE,
 	REWRITTEN_SUBQUERY,
 } from './dx/symbols.js';
+import { recursivePredicateDecisions } from './recursive-predicates.js';
 import type { RelationRanges } from './relation-ranges.js';
 import {
 	type OriginFrame,
@@ -44,11 +45,11 @@ import { resolveJsonAggOrderKey, toColumnList } from '@dbsp/types';
 import {
 	belongsToManyTraversalRefusal,
 	dropsJoinIncludeData,
+	findDeclaredRelation,
 	markPlannedReport,
 	resolveDeclaredRelationKeys,
-	resolveIncludeRelationName,
 } from '@dbsp/types/internal';
-import { InvalidOperationError } from './dx/errors.js';
+import { InvalidOperationError, unknownRelationError } from './dx/errors.js';
 import { validateLimit } from './dx/limit-validation.js';
 import {
 	getNodeIdAlias,
@@ -118,31 +119,6 @@ import { getRelationalReadPolicy } from './relational-read-plans.js';
 // ============================================================================
 // Errors
 // ============================================================================
-
-/**
- * Error thrown when plan cannot be created due to ambiguity
- */
-export class AmbiguousPlanError extends Error {
-	readonly sourceTable: string;
-	readonly targetTable: string;
-	readonly options: readonly string[];
-
-	constructor(
-		sourceTable: string,
-		targetTable: string,
-		options: readonly string[],
-		intentPath?: string,
-	) {
-		super(
-			`Ambiguous relation from "${sourceTable}" to "${targetTable}"${intentPath ? ` at "${intentPath}"` : ''}. ` +
-				`Use "via" to specify one of: ${options.join(', ')}`,
-		);
-		this.name = 'AmbiguousPlanError';
-		this.sourceTable = sourceTable;
-		this.targetTable = targetTable;
-		this.options = options;
-	}
-}
 
 /**
  * Error thrown when recursive CTE base/recursive cases have incompatible shapes.
@@ -385,7 +361,6 @@ export function planInScope(
 		enableCTEs: options.enableCTEs ?? true,
 		cteThreshold: options.cteThreshold ?? 2,
 		maxIncludeDepth: options.maxIncludeDepth ?? 5,
-		disambiguate: options.disambiguate ?? {},
 		defaultIncludeStrategy: options.defaultIncludeStrategy ?? 'auto',
 		dialectCapabilities: options.dialectCapabilities as DialectCapabilities,
 	};
@@ -541,6 +516,12 @@ export function planInScope(
 		bodyWarningSinks.pop();
 	}
 	state.warnings.push(...bodyWarnings);
+	// Read from the resolved conditions, so every spelling of a path counts.
+	state.decisions.push(
+		...recursivePredicateDecisions(resolution.recursivePredicates, () =>
+			generateDecisionId(state, 'filter-strategy'),
+		),
+	);
 	const report: PlanReport = {
 		rootTable: intent.from,
 		execution: resolution.execution,
@@ -756,6 +737,12 @@ export function planRecursive(
 			suggestion: `Consider if you really need traversal depth > 100. Large values may cause performance issues.`,
 		});
 	}
+
+	state.decisions.push(
+		...recursivePredicateDecisions(allocator.recursivePredicates, () =>
+			generateDecisionId(state, 'filter-strategy'),
+		),
+	);
 
 	const planningTimeMs = performance.now() - startTime;
 
@@ -1216,8 +1203,8 @@ function processWhere(
 		// them directly from the intent. Explicit cases here prevent silent
 		// fallthrough and keep the switch exhaustive.
 
-		case 'rawExists':
-		case 'rawNotExists':
+		case 'existsSubquery':
+		case 'notExistsSubquery':
 			// The subquery is an arbitrary QueryIntent — no FK-based relation
 			// resolution to perform at plan time. The adapter handles compilation.
 			break;
@@ -1265,7 +1252,8 @@ function processRelationFilter(
 	state.relationsAnalyzed++;
 
 	// Normalize relation path to array (SPEC-002: multi-hop support)
-	const relations = Array.isArray(relationPath) ? relationPath : [relationPath];
+	const relations =
+		typeof relationPath === 'string' ? relationPath.split('.') : relationPath;
 
 	// Process each relation in the chain
 	let currentSource = sourceTable;
@@ -1277,18 +1265,10 @@ function processRelationFilter(
 		const chainPath = `${intentPath}[${i}]`;
 
 		// Find the relation
-		const relation = disambiguateRelation(
-			relationName,
-			currentSource,
-			model,
-			state,
-			opts,
-			chainPath,
-		);
+		const relation = findDeclaredRelation(model, currentSource, relationName);
 
-		if (!relation) {
-			return; // Error already added to warnings or exception thrown
-		}
+		// The resolver, later in this plan, refuses the name or reads a local source.
+		if (!relation) return;
 
 		// Validate traversal even for plan() callers; compilation resolves physical pairs.
 		resolveDeclaredRelationKeys(model, currentSource, relation);
@@ -1362,6 +1342,8 @@ function processInclude(
 	ancestorIsLeftJoin = false,
 	parentIncludePath = '',
 	queryIntent?: QueryIntent,
+	/** The names the caller gave the parents, for a refusal. */
+	writtenParents: readonly string[] = [],
 ): void {
 	state.relationsAnalyzed++;
 	const pathSegment = include.via || include.relation;
@@ -1379,31 +1361,15 @@ function processInclude(
 		});
 	}
 
-	// Use via hint if provided, otherwise use relation name
 	const relationName = include.via ?? include.relation;
-
-	// Resolve exact names, target-table names, then camelCase aliases through the shared helper.
-	const relation = resolveIncludeRelationName(
-		model,
-		sourceTable,
-		relationName,
-		() =>
-			disambiguateRelation(
-				relationName,
-				sourceTable,
-				model,
-				state,
-				opts,
-				fullPath,
-				include.via,
-			),
-		fullPath,
-	);
-
+	const relation = findDeclaredRelation(model, sourceTable, relationName);
 	if (!relation) {
-		throw new InvalidOperationError(
-			'include',
-			`Unknown relation "${relationName}" from table "${sourceTable}" at "${fullPath}"`,
+		const path = [...writtenParents, relationName].join('.');
+		throw unknownRelationError(
+			model,
+			sourceTable,
+			relationName,
+			`include('${path}')`,
 		);
 	}
 
@@ -1645,6 +1611,7 @@ function processInclude(
 					nextAncestorIsLeftJoin,
 					fullPath,
 					queryIntent,
+					[...writtenParents, include.relation],
 				);
 			}
 		}
@@ -1652,83 +1619,6 @@ function processInclude(
 
 	// Remove from visited after processing (allow same relation at different depths)
 	if (!isSelfReferentialRelation) state.visitedIncludes.delete(includePath);
-}
-
-// ============================================================================
-// Relation Resolution
-// ============================================================================
-
-function disambiguateRelation(
-	relationName: string,
-	sourceTable: string,
-	model: ModelIR,
-	state: PlannerState,
-	opts: Required<PlanOptions>,
-	intentPath: string,
-	viaHint?: string,
-): RelationIR | undefined {
-	// Try direct lookup first
-	const directRelation = model.getRelation(`${sourceTable}.${relationName}`);
-	if (directRelation) {
-		return directRelation;
-	}
-
-	// Check if this might be a target table name (ambiguous case)
-	const relationsToTarget = model
-		.getRelationsFrom(sourceTable)
-		.filter((r) => r.target === relationName);
-
-	if (relationsToTarget.length === 0) {
-		// Check for virtual recursive relations (ancestors/descendants)
-		// These are auto-inferred from self-referential relations and handled by the compiler
-		if (relationName === 'ancestors' || relationName === 'descendants') {
-			const selfReferentialRelations = model
-				.getRelationsFrom(sourceTable)
-				.filter((r) => r.source === r.target);
-			if (selfReferentialRelations.length > 0) {
-				// Virtual recursive relation - return the underlying self-referential relation
-				// The compiler will handle the actual recursive CTE generation
-				return selfReferentialRelations[0];
-			}
-		}
-
-		// No relation found
-		state.warnings.push({
-			code: 'AMBIGUOUS_RELATION',
-			message: `Unknown relation "${relationName}" from table "${sourceTable}"`,
-			suggestion: `Check that the relation exists in the schema`,
-		});
-		return undefined;
-	}
-
-	if (relationsToTarget.length === 1) {
-		// Unambiguous - only one relation to target
-		return relationsToTarget[0];
-	}
-
-	// Multiple relations - need disambiguation
-	const options = relationsToTarget.map((r) => r.name);
-
-	// Check for via hint
-	if (viaHint) {
-		const resolved = relationsToTarget.find((r) => r.name === viaHint);
-		if (resolved) {
-			return resolved;
-		}
-	}
-
-	// Check disambiguate option
-	const disambiguateKey = `${sourceTable}.${relationName}`;
-	const disambiguated = opts.disambiguate[disambiguateKey];
-	if (disambiguated) {
-		const resolved = relationsToTarget.find((r) => r.name === disambiguated);
-		if (resolved) {
-			return resolved;
-		}
-	}
-
-	// Ambiguous - throw error
-	throw new AmbiguousPlanError(sourceTable, relationName, options, intentPath);
 }
 
 // ============================================================================
@@ -2511,7 +2401,7 @@ export function validateRecursiveSetOperation(
 			parent = '',
 		): void => {
 			for (const [index, include] of items.entries()) {
-				const relation = resolveIncludeRelationName(
+				const relation = findDeclaredRelation(
 					leafModel,
 					source,
 					include.via ?? include.relation,

@@ -6,6 +6,11 @@ import {
 	stripDbTypeSchema,
 } from '../db-type.js';
 import {
+	connectPgCheckout,
+	queryPgCheckout,
+	releasePgCheckout,
+} from '../pool-checkout.js';
+import {
 	applyPgGeneratedDdlSettings,
 	readPgGeneratedDdlSettings,
 } from '../transition/generated-ddl-settings.js';
@@ -133,7 +138,7 @@ export function mintGeneratedPostconditionSession(
 			);
 			state.queriesInFlight += 1;
 			try {
-				return await session.query(sql, params);
+				return await queryPgCheckout(session, () => session.query(sql, params));
 			} finally {
 				state.queriesInFlight -= 1;
 			}
@@ -195,7 +200,7 @@ export async function withGeneratedPostconditionSession<T>(
 	work: (session: GeneratedPostconditionSession) => Promise<T>,
 	lockTimeoutMs?: number,
 ): Promise<T> {
-	const client = await executor.connect();
+	const client = await connectPgCheckout(executor);
 	let result!: T;
 	let failed = false;
 	let failure: unknown;
@@ -217,14 +222,15 @@ export async function withGeneratedPostconditionSession<T>(
 		failed && !isSafeGeneratedPostconditionFailure(failure, capability);
 	try {
 		if (shouldEvict)
-			await client.release(
+			await releasePgCheckout(
+				client,
 				failure instanceof Error
 					? failure
 					: new Error('generated postcondition verification failed', {
 							cause: failure,
 						}),
 			);
-		else await client.release();
+		else await releasePgCheckout(client);
 	} catch (releaseError) {
 		if (failed)
 			throw new AggregateError(
@@ -1777,8 +1783,8 @@ function columnDbTypesEqual(
 			? actual.type
 			: `${quoteTypeSchemaIdentifier(actual.typeSchema)}.${stripDbTypeSchema(actual.type)}`;
 	if (dbTypesEqual(catalogRendering, expected)) return true;
-	// The catalog retains a public type's namespace but not whether the authored
-	// model used target or absolute scope.  Both are valid emitted spellings.
+	// A plan saved by an earlier release names a type of `public` without its
+	// schema; the catalog says that this is the type the column has.
 	if (
 		actual.typeSchema === 'public' &&
 		dbTypesEqual(stripDbTypeSchema(catalogRendering), expected)

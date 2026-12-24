@@ -720,7 +720,17 @@ describe('PostgreSQL generated managed-step manifest', () => {
 				meta: {
 					table: {
 						name: 'accounts',
-						columns: [{ name: 'id', type: 'bigint', nullable: false }],
+						columns: [
+							{ name: 'id', type: 'bigint', nullable: false },
+							{
+								name: 'state',
+								type: 'string',
+								nullable: false,
+								originalDbType: 'status',
+								originalDbTypeSchema: 'public',
+								originalDbTypeSchemaScope: 'target',
+							},
+						],
 						primaryKey: ['id'],
 						foreignKeys: [],
 						indexes: [],
@@ -740,6 +750,13 @@ describe('PostgreSQL generated managed-step manifest', () => {
 					{
 						name: 'id',
 						type: 'BIGINT',
+						nullable: false,
+						authoredCollation: null,
+						default: { defaultKind: 'none', hasDefault: false, identity: null },
+					},
+					{
+						name: 'state',
+						type: '"public".status',
 						nullable: false,
 						authoredCollation: null,
 						default: { defaultKind: 'none', hasDefault: false, identity: null },
@@ -1056,6 +1073,42 @@ describe('PostgreSQL generated managed-step manifest', () => {
 				check: {
 					expression: { canonicalFormVersion: 1, sql: 'CHECK (total > 0)' },
 					notValid: false,
+				},
+			},
+		});
+	});
+
+	it('records the columns and the deferral of an added UNIQUE constraint', () => {
+		expect(
+			generatedPostconditionForChange({
+				change: {
+					kind: 'add_unique_constraint',
+					table: 'orders',
+					destructive: false,
+					details: 'deferred constraint',
+					meta: {
+						uniqueConstraint: {
+							table: 'orders',
+							name: 'orders_pair',
+							columns: ['account_id', 'total'],
+							include: [],
+							nullsNotDistinct: false,
+							deferrable: true,
+							initiallyDeferred: true,
+						},
+					},
+				},
+				schema: 'public',
+			})?.value,
+		).toMatchObject({
+			declaration: {
+				kind: 'constraint',
+				constraint: {
+					type: 'u',
+					columns: ['account_id', 'total'],
+					deferrable: true,
+					initiallyDeferred: true,
+					enforced: true,
 				},
 			},
 		});

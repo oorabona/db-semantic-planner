@@ -30,6 +30,7 @@ function makePgMock() {
 		query = poolQuery;
 		connect = connect;
 		end = poolEnd;
+		on = vi.fn();
 	}
 
 	return { release, clientQuery, poolQuery, poolEnd, connect, MockPool };

@@ -283,7 +283,7 @@ export interface PlanDeps {
 	) => Promise<ModelIR>;
 	readonly readContext: (
 		pool: PlanPool,
-		schema?: string,
+		schema: string,
 		expectedTargetIdentity?: PostgreSqlObservationTargetIdentity,
 	) => Promise<ObservationContext>;
 	readonly createPlanner: () => PlanPlanner;

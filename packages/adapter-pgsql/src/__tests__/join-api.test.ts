@@ -560,9 +560,7 @@ describe('#982: multi-hop relation join', () => {
 		expect(() =>
 			buildOrm().select('calls').join('callee.nope').plan(),
 		).toThrowError(
-			new Error(
-				"join('callee.nope'): relation 'nope' not found on table 'symbols'. Available: file, caller_calls, callee_calls",
-			),
+			"join('callee.nope'): 'nope' is not a relation of table 'symbols'. Relations: 'file', 'caller_calls', 'callee_calls'.",
 		);
 	});
 

@@ -120,19 +120,58 @@ When you supply a checked-out client to an API that accepts one, you own its lif
 The adapter leaves that client with you. Event triggers may have changed its session,
 so check or clean up that state before reusing the client.
 
-## Appending a journal intent
+## Appending journal events
 
 After persisting the run and its plan, call `openPgTransitionJournalRun(executor, runId)`
 from `@dbsp/adapter-pgsql`, then pass the handle to `appendIntentJournal`. The handle
-uses the opening executor. If you checked out a client, append before releasing it.
+uses the opening executor. If you checked out a client, wait for each append to finish
+before releasing it.
 
 The bound plan must be visible in the writing statement's PostgreSQL snapshot.
 A Repeatable Read transaction can use an earlier snapshot. Concurrent manual edits
 to dbsp-owned plan rows are outside this contract.
 
+A completion or an observation is appended by the runtime of its operation, such as
+`createManualSqlOperationRuntime()`. `client` is the `TransitionExecutionClient` that `apply` hands
+to the runtime, not a client of your pool. Give the metadata of the run, as `readTransitionJournal`
+returns them:
+
+- `writeCompletionJournal(client, operation, record, run)`
+- `writeObservedJournal(client, journal)`, with the run in `journal.intent.run`
+
+The write is then refused when the stored metadata differ, or when the plan is no longer bound to
+the run. The stored start time is compared to the millisecond with the one you give, then to the
+microsecond with the one read when the append opened the run. A replacement that passes this
+comparison is not told apart from your run.
+
+Without the run, the event is appended by run ID alone. The write requires that the run holding this
+ID has a plan and an earlier event visible to the writing statement. It does not prove that this run
+is the one you executed: if that one was rolled back and another run with the same ID already has an
+event, yours is written on the other run. Pass the run to add the comparison above.
+
+To authorize a run, open it, read what you approve, then call
+`appendTransitionAuthorization(handle, record)` with that same handle. Opening the run again means
+approving it again. The authorization is refused when the stored metadata differ from those opened, when the plan is no longer bound to the
+run, or when the writing statement sees an event of the run. The start time is compared to the
+microsecond here. The statement does not see an event that a row policy hides, or one committed
+after its snapshot: a write waiting for another transaction can miss the event that transaction
+commits, and so can a Repeatable Read transaction. `applyPgTransitionRun` locks the run before it
+reads.
+
+A role that appends needs `USAGE` on the schema `dbsp_meta` and these privileges:
+
+| Table | By run ID alone | With the run, and for an intent | Authorization |
+|---|---|---|---|
+| `dbsp_transition_run` | `SELECT` and `UPDATE` on `run_id` | also `SELECT` on `plan_digest`, `target_context_digest`, `database_id`, `core_version`, `replayability`, `started_at` | as with the run |
+| `dbsp_transition_run_plan` | `SELECT` on `run_id` | also `SELECT` on `bound_run_id` | as with the run |
+| `dbsp_transition_journal` | `INSERT`, `SELECT` on `run_id` and `seq` | the same | `SELECT` on `run_id` |
+| `dbsp_transition_authorization` | none | none | `INSERT`, `SELECT` on `run_id` and `seq` |
+
+`UPDATE` is what PostgreSQL asks for to lock the row of the run; the append does not change it.
+
 ## What converge applies
 
-- **New tables**, with the indexes, CHECK constraints and foreign keys declared on them, except that
+- **New tables**, with the indexes, CHECK constraints, UNIQUE constraints and foreign keys declared on them, except that
   [owned CHECKs and indexes](#owned-surfaces) are left to their assertion.
 - **New sequences.** A sequence is created under its physical name, the declared name mapped through
   `dbCasing` like a table's (`orderNumberSeq` becomes `order_number_seq` under `snake_case`). A raw
@@ -156,14 +195,16 @@ to dbsp-owned plan rows are outside this contract.
   [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables)).
 
 The supported changes to existing definitions are listed above. Converge does not add CHECK constraints
-to a table that already exists, and it refuses `replace` and `readdress`, except that
+or UNIQUE constraints over several columns to a table that already exists (`dbsp apply` adds the latter),
+and it refuses `replace` and `readdress`, except that
 an assert may change an [owned CHECK, index or column type](#owned-surfaces). Owned CHECKs and indexes
 on an existing table are left to that assert. It does not create enums or extensions: those the model
 uses must already exist. An enum's declared name is its physical PostgreSQL type name under every
 `dbCasing`, the name its columns' types refer to, so declare `mood_type` to match a live `mood_type`.
 
-- A foreign key needs its referenced columns covered by a primary key, a unique column or a declared
-  unique index that is neither partial nor on an expression. Between two tables the same call
+- A foreign key needs its referenced columns covered by a primary key, a unique column, a declared
+  UNIQUE constraint that is not deferrable, or a declared unique index that is neither partial nor on
+  an expression. Between two tables the same call
   creates, for an uncovered single-column referencing key, converge creates the model's automatic
   foreign-key index (enabled by default); a declared covering or single-column index suppresses it.
   A foreign key that involves a table that already exists follows
@@ -236,8 +277,8 @@ adopted or not managed by dbsp follows its own rules above.
 - **Admission.** A foreign key added to an existing table needs a name no constraint of that table
   already holds. The referenced table must be in the converge schema, declared, created by the call
   or managed, and not adopted by the same call (adopt it first with a model without the foreign key, then add the foreign key). The
-  referenced columns must be a primary key, a unique column or a declared unique index that is
-  neither partial nor on an expression. A single-column referencing key on an existing table needs a
+  referenced columns must be a primary key, a unique column, a declared UNIQUE constraint that is not
+  deferrable, or a declared unique index that is neither partial nor on an expression. A single-column referencing key on an existing table needs a
   declared index on that column (a primary key or unique column on it, a declared btree index with it
   as first column, without predicate or expression, or any declared single-column index on it): this
   is a declared-index rule, not a promise of an index usable before the addition. On a created table

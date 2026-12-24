@@ -1,5 +1,13 @@
 # Changelog
 
+## [10.2.0](https://github.com/oorabona/db-semantic-planner/compare/types-v10.1.0...types-v10.2.0) (2026-12-24)
+
+
+### Features
+
+* **core,adapter-pgsql,types:** Ask for the plan of a read with explain() ([#1818](https://github.com/oorabona/db-semantic-planner/issues/1818)) ([#1889](https://github.com/oorabona/db-semantic-planner/issues/1889)) ([2f0913c](https://github.com/oorabona/db-semantic-planner/commit/2f0913c02143c329f0c447a662b45cc1dfd5ffda))
+* **core:** Declare UNIQUE constraints over several columns ([#1804](https://github.com/oorabona/db-semantic-planner/issues/1804)) ([cf28501](https://github.com/oorabona/db-semantic-planner/commit/cf285018399d50f48c68df4a3fca1939a32f96ea)), closes [#1763](https://github.com/oorabona/db-semantic-planner/issues/1763)
+
 ## [10.1.0](https://github.com/oorabona/db-semantic-planner/compare/types-v10.0.0...types-v10.1.0) (2026-12-23)
 
 

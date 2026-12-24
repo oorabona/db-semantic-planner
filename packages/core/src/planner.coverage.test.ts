@@ -322,7 +322,7 @@ describe('planner coverage', () => {
 		};
 
 		expect(() => plan(intent, testSchema)).toThrow(
-			'Invalid include: Unknown relation "nonexistent_relation" from table "users" at "nonexistent_relation"',
+			"include('nonexistent_relation'): 'nonexistent_relation' is not a relation of table 'users'.",
 		);
 	});
 
@@ -1599,13 +1599,13 @@ describe('planner coverage', () => {
 // ============================================================================
 
 describe('processWhere handles all WhereIntent kinds (exhaustiveness)', () => {
-	it('should not throw for rawExists WhereIntent (adapter-only kind)', () => {
-		// rawExists carries a subquery QueryIntent; planner defers entirely to adapter
+	it('should not throw for existsSubquery WhereIntent (adapter-only kind)', () => {
+		// existsSubquery carries a subquery QueryIntent; planner defers entirely to adapter
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'users',
 			where: {
-				kind: 'rawExists',
+				kind: 'existsSubquery',
 				subquery: { type: 'select', from: 'posts' },
 			} as never,
 		};
@@ -1614,12 +1614,12 @@ describe('processWhere handles all WhereIntent kinds (exhaustiveness)', () => {
 		expect(() => plan(intent, testSchema)).not.toThrow();
 	});
 
-	it('should not throw for rawNotExists WhereIntent (adapter-only kind)', () => {
+	it('should not throw for notExistsSubquery WhereIntent (adapter-only kind)', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'users',
 			where: {
-				kind: 'rawNotExists',
+				kind: 'notExistsSubquery',
 				subquery: { type: 'select', from: 'posts' },
 			} as never,
 		};
@@ -1714,16 +1714,22 @@ describe('processWhere handles all WhereIntent kinds (exhaustiveness)', () => {
 		);
 	});
 
-	it('should handle rawExists nested inside and (recurse)', () => {
-		// Verifies the recursive processWhere calls also reach rawExists correctly
+	it('should handle existsSubquery nested inside and (recurse)', () => {
+		// Verifies the recursive processWhere calls also reach existsSubquery correctly
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'users',
 			where: {
 				kind: 'and',
 				conditions: [
-					{ kind: 'rawExists', subquery: { type: 'select', from: 'posts' } },
-					{ kind: 'rawNotExists', subquery: { type: 'select', from: 'posts' } },
+					{
+						kind: 'existsSubquery',
+						subquery: { type: 'select', from: 'posts' },
+					},
+					{
+						kind: 'notExistsSubquery',
+						subquery: { type: 'select', from: 'posts' },
+					},
 				],
 			} as never,
 		};

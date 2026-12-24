@@ -9,6 +9,7 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	inSubquery,
@@ -19,7 +20,6 @@ import {
 	plan,
 	rangeContains,
 	rangeOverlaps,
-	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
@@ -339,12 +339,10 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 	const plainOrm = createOrm({
 		schema: plainDb,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	const filteredOrm = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	const variants = [
 		{ name: 'plain', db: plainDb, orm: plainOrm, on: false },
@@ -424,9 +422,9 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 			params: ['x'],
 		},
 		{
-			name: 'rawExists()',
+			name: 'existsSubquery()',
 			build: () =>
-				rawExists(
+				existsSubquery(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'posts',
@@ -437,23 +435,23 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 			params: ['x'],
 		},
 		{
-			name: 'rawExists() of an issued builder',
+			name: 'existsSubquery() of an issued builder',
 			build: (v) =>
-				rawExists(
+				existsSubquery(
 					v.orm
 						.select('posts')
 						.where(eq('title', 'x')) as unknown as Parameters<
-						typeof rawExists
+						typeof existsSubquery
 					>[0],
 				),
 			where: rawBody,
 			params: ['x'],
 		},
 		{
-			name: 'rawNotExists',
+			name: 'notExistsSubquery',
 			build: () =>
 				({
-					kind: 'rawNotExists',
+					kind: 'notExistsSubquery',
 					subquery: { type: 'select', from: 'posts', where: eq('title', 'x') },
 				}) as WhereIntent,
 			where: (on) => `NOT (${rawBody(on)})`,
@@ -529,13 +527,13 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 		);
 	});
 
-	it('AC15 a correlated rawExists in aggregates[].filter compiles with outerRef bound to the root', () => {
+	it('AC15 a correlated existsSubquery in aggregates[].filter compiles with outerRef bound to the root', () => {
 		for (const v of variants)
 			expect(
 				compiled(
 					aggregateFilter(
 						v,
-						rawExists(
+						existsSubquery(
 							new SubqueryExpression({
 								type: 'select',
 								from: 'posts',

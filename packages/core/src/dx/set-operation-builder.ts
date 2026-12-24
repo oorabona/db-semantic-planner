@@ -14,7 +14,10 @@ import {
 	type CompiledQuery,
 	type Dump,
 	type DumpMeta,
+	type ExplainRead,
+	type ExplainReadOptions,
 	executeCompiledQuery,
+	explainWith,
 } from '../adapter.js';
 import type {
 	QueryIntent,
@@ -45,6 +48,25 @@ export interface SetOperationOrderBySpec {
 // ============================================================================
 
 /**
+ * A query combined with another one. The database aligns the queries by
+ * position and names the rows after the first, so the names of the others are
+ * free. It requires the same number of columns, with a common type at each
+ * position.
+ */
+// biome-ignore lint/suspicious/noExplicitAny: a combined query can have any filter type and source
+export type SetOperand = QueryBuilder<any, any, any>;
+
+/** A query with the same row type, whatever it reads or filters. */
+// biome-ignore lint/suspicious/noExplicitAny: only the row type matters here
+export type SameRowOperand<TResult> = QueryBuilder<TResult, any, any>;
+
+/**
+ * The rows of queries with different columns keep the names of the first
+ * query. A value can come from either query, so its type is `unknown`.
+ */
+export type CombinedRow<TResult> = { [Key in keyof TResult]: unknown };
+
+/**
  * Fluent builder for set operations (UNION / INTERSECT / EXCEPT).
  *
  * @typeParam TResult - Result row type
@@ -66,22 +88,28 @@ export interface SetOperationOrderBySpec {
  */
 export interface SetOperationBuilder<TResult = unknown> {
 	/** Combine via UNION (deduplicates rows). */
-	union(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	union(other: SameRowOperand<TResult>): SetOperationBuilder<TResult>;
+	union(other: SetOperand): SetOperationBuilder<CombinedRow<TResult>>;
 
 	/** Combine via UNION ALL (keeps duplicates). */
-	unionAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	unionAll(other: SameRowOperand<TResult>): SetOperationBuilder<TResult>;
+	unionAll(other: SetOperand): SetOperationBuilder<CombinedRow<TResult>>;
 
 	/** Combine via INTERSECT (rows in both). */
-	intersect(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	intersect(other: SameRowOperand<TResult>): SetOperationBuilder<TResult>;
+	intersect(other: SetOperand): SetOperationBuilder<CombinedRow<TResult>>;
 
 	/** Combine via INTERSECT ALL (rows in both, with duplicates). */
-	intersectAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	intersectAll(other: SameRowOperand<TResult>): SetOperationBuilder<TResult>;
+	intersectAll(other: SetOperand): SetOperationBuilder<CombinedRow<TResult>>;
 
 	/** Combine via EXCEPT (rows in left but not right). */
-	except(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	except(other: SameRowOperand<TResult>): SetOperationBuilder<TResult>;
+	except(other: SetOperand): SetOperationBuilder<CombinedRow<TResult>>;
 
 	/** Combine via EXCEPT ALL (rows in left but not right, with duplicates). */
-	exceptAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+	exceptAll(other: SameRowOperand<TResult>): SetOperationBuilder<TResult>;
+	exceptAll(other: SetOperand): SetOperationBuilder<CombinedRow<TResult>>;
 
 	/**
 	 * Order the combined rows by output columns of the first query: a column
@@ -111,6 +139,15 @@ export interface SetOperationBuilder<TResult = unknown> {
 
 	/** Compile to SQL and return a Dump (no execution). Requires adapter. */
 	dump(): Dump;
+
+	/**
+	 * Ask the database for the plan of the read `.all()` would send. The read
+	 * runs only with `analyze: true`.
+	 */
+	explain(
+		options?: ExplainReadOptions & { readonly format?: 'text' },
+	): Promise<string>;
+	explain(options?: ExplainReadOptions): Promise<unknown>;
 
 	/** Execute and return all rows. Requires adapter. */
 	all(): Promise<TResult[]>;
@@ -161,27 +198,45 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		issueValue(this, NON_SUBQUERY_BUILDER_BRAND);
 	}
 
-	union(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	union(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return this.combine('union', false, other);
 	}
 
-	unionAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	unionAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return this.combine('union', true, other);
 	}
 
-	intersect(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	intersect(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return this.combine('intersect', false, other);
 	}
 
-	intersectAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	intersectAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return this.combine('intersect', true, other);
 	}
 
-	except(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	except(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return this.combine('except', false, other);
 	}
 
-	exceptAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
+	exceptAll(
+		other: SetOperand,
+		// biome-ignore lint/suspicious/noExplicitAny: the interface overloads give the row type
+	): SetOperationBuilder<any> {
 		return this.combine('except', true, other);
 	}
 
@@ -273,7 +328,7 @@ export class SetOperationBuilderImpl<TResult = unknown>
 	private combine(
 		op: SetOperationType,
 		all: boolean,
-		other: QueryBuilder<TResult>,
+		other: SetOperand,
 	): SetOperationBuilder<TResult> {
 		const rightIntent = readIntent(other as unknown as QueryIntentSource);
 		const newIntent: SetOperationIntent = {
@@ -309,6 +364,15 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		};
 	}
 
+	explain(
+		options?: ExplainReadOptions & { readonly format?: 'text' },
+	): Promise<string>;
+	explain(options?: ExplainReadOptions): Promise<unknown>;
+	async explain(options?: ExplainReadOptions): Promise<unknown> {
+		const explain = explainWith(this.requireAdapter(), options);
+		return this.read('all', explain);
+	}
+
 	async all(): Promise<TResult[]> {
 		return this.read('all');
 	}
@@ -318,7 +382,10 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		return rows[0];
 	}
 
-	private async read(resultType: QueryResultType): Promise<TResult[]> {
+	private async read(
+		resultType: QueryResultType,
+		explain?: ExplainRead,
+	): Promise<TResult[]> {
 		const adapter = this.requireAdapter();
 		const store = this.hooks?.hookStore;
 		const limitFirst =
@@ -334,6 +401,7 @@ export class SetOperationBuilderImpl<TResult = unknown>
 			rawIntent: leftmostOperand(this.intent),
 			resultType,
 			schemaName: this.schemaName,
+			explain,
 			compile: () => adapter.compileSetOperation<TResult>(intent, this.model),
 			execute: (compiled) =>
 				executeCompiledQuery(

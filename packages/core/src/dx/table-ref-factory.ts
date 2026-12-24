@@ -8,8 +8,7 @@
  * @since DX-040
  */
 
-import { issueValue } from '@dbsp/types/internal';
-import { isDeclaredNamedForeignKeyRelation } from '../foreign-key-name.js';
+import { findDeclaredRelation, issueValue } from '@dbsp/types/internal';
 import type { ModelIR } from '../model-ir.js';
 import {
 	CALLBACK_SCOPE,
@@ -210,50 +209,17 @@ export function createRelationRef(
 				);
 			}
 
-			// Check if this is a relation from the target table (chained relations)
-			for (const rel of model.getRelationsFrom(targetTable)) {
-				if (rel.name === prop) {
-					return createRelationRef(
-						rel.target,
-						mapRelationType(rel.type),
-						model,
-						prop as string,
-						currentPath,
-						origin,
-					);
-				}
-			}
-
-			const shortcuts =
-				typeof prop === 'string'
-					? namedRelationShortcuts(model, targetTable, prop)
-					: undefined;
-			if (shortcuts) {
-				const [resolved] = shortcuts;
-				return shortcuts.length === 1 && resolved
-					? createRelationRef(
-							resolved.target,
-							mapRelationType(resolved.type),
-							model,
-							resolved.name,
-							currentPath,
-							origin,
-						)
-					: Reflect.get(target, prop, receiver);
-			}
-
-			// Check inverse relations
-			for (const rel of model.getRelationsTo(targetTable)) {
-				if (rel.source === prop) {
-					return createRelationRef(
-						rel.source,
-						'hasMany',
-						model,
-						prop as string,
-						currentPath,
-						origin,
-					);
-				}
+			// A relation the target table declares (chained relations)
+			const relation = findDeclaredRelation(model, targetTable, prop as string);
+			if (relation) {
+				return createRelationRef(
+					relation.target,
+					mapRelationType(relation.type),
+					model,
+					relation.name,
+					currentPath,
+					origin,
+				);
 			}
 
 			return Reflect.get(target, prop, receiver);
@@ -314,51 +280,13 @@ export function createTableRef(tableName: string, model: ModelIR): object {
 		[BRAND]: 'TableRef' as const,
 	};
 
-	// Build relations map: relation name -> { targetTable, relationType }
-	// Include both direct relations (from this table) and inverse relations (to this table)
-	const relations = new Map<
-		string,
-		{ target: string; type: RelationType; name?: string }
-	>();
-
-	// Direct relations (belongsTo) - where this table is the source
-	for (const relation of model.getRelationsFrom(tableName)) {
-		const relationType = mapRelationType(relation.type);
-		relations.set(relation.name, {
-			target: relation.target,
-			type: relationType,
-		});
-	}
-	for (const target of new Set(
-		model.getRelationsFrom(tableName).map(({ target }) => target),
-	)) {
-		const shortcuts = namedRelationShortcuts(model, tableName, target);
-		const resolved = shortcuts?.length === 1 ? shortcuts[0] : undefined;
-		if (resolved && !relations.has(target)) {
-			relations.set(target, {
-				target,
-				name: resolved.name,
-				type: mapRelationType(resolved.type),
-			});
-		}
-	}
-
-	// Inverse relations (hasMany/hasOne) - where this table is the target
-	for (const relation of model.getRelationsTo(tableName)) {
-		// Skip if the relation is from this table to itself (would be handled above)
-		if (relation.source === tableName) continue;
-
-		// Derive inverse relation name: use explicit inverse option or default to source table name
-		// The inverse name should be on the relation itself if specified
-		const inverseName = relation.source; // Default: source table name (e.g., 'posts')
-		if (namedRelationShortcuts(model, tableName, inverseName)) continue;
-
-		// Only add if not already present (direct relations take precedence)
-		if (!relations.has(inverseName)) {
-			// Inverse of belongsTo is hasMany (or hasOne if the FK is unique, but we default to hasMany)
-			relations.set(inverseName, { target: relation.source, type: 'hasMany' });
-		}
-	}
+	// The relations this table declares, by name: a table name is none.
+	const relations = new Map(
+		model
+			.getRelationsFrom(tableName)
+			.filter(({ source }) => source === tableName)
+			.map((relation) => [relation.name, relation] as const),
+	);
 
 	return new Proxy(base, {
 		get(target, prop, receiver) {
@@ -385,9 +313,9 @@ export function createTableRef(tableName: string, model: ModelIR): object {
 				// Pass relation name for building relation path (DX-040 Block 7)
 				return createRelationRef(
 					relation.target,
-					relation.type,
+					mapRelationType(relation.type),
 					model,
-					relation.name ?? propStr,
+					relation.name,
 					undefined,
 					{ fromTable: tableName },
 				);
@@ -436,18 +364,6 @@ export function createTableRef(tableName: string, model: ModelIR): object {
 			return Reflect.getOwnPropertyDescriptor(target, prop);
 		},
 	});
-}
-
-function namedRelationShortcuts(model: ModelIR, table: string, target: string) {
-	const candidates = model
-		.getRelationsFrom(table)
-		.filter((relation) => relation.target === target);
-	return candidates.length > 0 &&
-		candidates.every((relation) =>
-			isDeclaredNamedForeignKeyRelation(model, relation),
-		)
-		? candidates
-		: undefined;
 }
 
 /**

@@ -71,7 +71,6 @@ export {
 	isWhereIntent,
 	type OrderByRecord,
 	objectToWhereIntent,
-	rawNotExists,
 	stringAgg,
 	validateTypeName,
 } from './dx/index.js';

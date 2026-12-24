@@ -37,6 +37,7 @@ import {
 	eq,
 	every,
 	exists,
+	existsSubquery,
 	exprRef,
 	fn,
 	gt,
@@ -53,7 +54,6 @@ import {
 	or,
 	outerRef,
 	param,
-	rawExists,
 	ref,
 	relationColumn,
 	rowNumber,
@@ -1301,8 +1301,8 @@ it('aggregates the join that the alias names, and refuses the name of a table jo
 			orm.select('calls').join('caller').join('callee').sum(field, 's').all();
 		const totals = [];
 		for (const field of ['caller.weight', 'callee.weight'])
-			totals.push((await sum(field)).map(({ s }) => Number(s)));
-		expect(totals).toEqual([[20], [3200]]);
+			totals.push(await sum(field));
+		expect(totals).toEqual([[{ s: '20' }], [{ s: '3200' }]]);
 		await expect((async () => sum('symbols.weight'))()).rejects.toThrow(
 			new Error("Qualifier 'symbols' is ambiguous between 'callee', 'caller'."),
 		);
@@ -1524,7 +1524,7 @@ it('reads in every position the table joined under the name of a CTE, and the CT
 			[
 				'outer reference of an EXISTS body',
 				'id',
-				kept(rawExists(body())),
+				kept(existsSubquery(body())),
 				[1, 3],
 				[2],
 			],
@@ -1802,7 +1802,6 @@ it('reads the rows of the batch or the CTE a FROM names, beside a table of that 
 				borrowedClient: true,
 				dbCasing: 'snake_case',
 			}),
-			suppressDxWarnings: true,
 		});
 		const ids = () => batchValues([[6]], ['id'], ['integer']);
 		await expect(
@@ -2296,7 +2295,7 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 							.where(
 								and(
 									inArray('id', [1, 2, 7]),
-									rawExists(
+									existsSubquery(
 										subquery('employees').where(
 											and(eq('id', 5), eq('points', outerRef(path))),
 										),
@@ -2320,7 +2319,7 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 					query()
 						.columns(['id'])
 						.where(
-							rawExists(
+							existsSubquery(
 								subquery('employees').where(
 									and(eq('id', 8), eq('id', outerRef('mentor.id'))),
 								),

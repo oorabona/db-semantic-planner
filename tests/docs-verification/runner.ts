@@ -167,7 +167,7 @@ const __defaultDb = __doctestSchema({
 	},
 	comments: {
 		id: { type: 'uuid', primaryKey: true },
-		postId: __doctestRef('posts'),
+		postId: __doctestRef('posts', { inverse: 'comments' }),
 		authorId: __doctestRef('users', { as: 'author', nullable: true }),
 		body: 'string',
 	},

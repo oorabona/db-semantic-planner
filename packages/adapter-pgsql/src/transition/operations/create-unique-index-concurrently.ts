@@ -16,6 +16,7 @@ import type {
 	ResourceAddress,
 	StepJournal,
 	TransactionalCompletionRecord,
+	TransitionRunMetadata,
 	TransitionSessionClient,
 } from '@dbsp/types';
 import {
@@ -1175,8 +1176,14 @@ export function createCreateUniqueIndexConcurrentlyOperationRuntime() {
 			client: TransitionExecutionClient,
 			operation: PhysicalOperation,
 			record: TransactionalCompletionRecord,
+			run?: TransitionRunMetadata,
 		) {
-			await appendCompletionJournal(clientQuery(client), operation, record);
+			await appendCompletionJournal(
+				clientQuery(client),
+				operation,
+				record,
+				run,
+			);
 		},
 		async commit(_client: TransitionExecutionClient) {
 			throw new Error(

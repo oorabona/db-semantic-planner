@@ -36,15 +36,18 @@ import type {
 	NqlUnaryExpression,
 } from '../parser/ast.js';
 import { compileNestedQuery } from './compile-query.js';
+import { expressionToOperand } from './compile-select.js';
 import { expandDateRange, isDateRangePattern } from './date-range-patterns.js';
 import {
 	coerceToStringKey,
 	expressionToField,
 	expressionToRangeValue,
 	mapComparisonOperator,
+	RELATION_FILTER_VALUE_POSITION,
 	resolveBindingRelationFilter,
 	resolveFilterValue,
 	resolveNamedParam,
+	type ValuePosition,
 	validateWhereField,
 } from './expression-utils.js';
 import type { CompilerContext, CompilerFns } from './types.js';
@@ -121,10 +124,52 @@ function compileLogical(
 	);
 }
 
+/**
+ * The right side of a comparison: an expression compiles into the predicate
+ * (#1815). Inside a relation filter, or against a column reached through a
+ * relation, the table an expression's columns would be read from is not
+ * settled, so values keep their data-only resolution, which refuses an
+ * expression. `outerAliases` is defined only inside a relation filter
+ * (`compileRelationFilter` passes at least `[]`), so it marks that scope
+ * with or without a schema validator.
+ */
+function inRelationScope(
+	ctx: CompilerContext,
+	field: string,
+	aliasContext?: string,
+	outerAliases?: string[],
+): boolean {
+	return (
+		aliasContext !== undefined ||
+		outerAliases !== undefined ||
+		ctx.currentRelationTarget !== undefined ||
+		field.includes('.')
+	);
+}
+
+function filterOperand(
+	expr: NqlExpression,
+	ctx: CompilerContext,
+	fns: CompilerFns,
+	field: string,
+	aliasContext?: string,
+	outerAliases?: string[],
+): unknown {
+	return inRelationScope(ctx, field, aliasContext, outerAliases)
+		? resolveFilterValue(
+				expr,
+				ctx,
+				aliasContext,
+				outerAliases,
+				RELATION_FILTER_VALUE_POSITION,
+			)
+		: expressionToOperand(expr, ctx, fns);
+}
+
 function compileComparison(
 	expr: NqlExpression,
 	ctx: CompilerContext,
-	_fns: CompilerFns,
+	fns: CompilerFns,
 	aliasContext?: string,
 	outerAliases?: string[],
 ): WhereIntent {
@@ -143,9 +188,11 @@ function compileComparison(
 		}
 		/* v8 ignore stop -- @preserve */
 		const operator = mapComparisonOperator(comp.operator);
-		const value = resolveFilterValue(
+		const value = filterOperand(
 			comp.right,
 			ctx,
+			fns,
+			baseField,
 			aliasContext,
 			outerAliases,
 		);
@@ -188,9 +235,11 @@ function compileComparison(
 				.slice(1)
 				.map((a) => coerceToStringKey(a, `${fn}() path argument`, ctx));
 			const operator = mapComparisonOperator(comp.operator);
-			const value = resolveFilterValue(
+			const value = filterOperand(
 				comp.right,
 				ctx,
+				fns,
+				baseField,
 				aliasContext,
 				outerAliases,
 			);
@@ -209,8 +258,8 @@ function compileComparison(
 	const havingAggregateComparison = compileHavingAggregateComparison(
 		comp,
 		ctx,
+		fns,
 		aliasContext,
-		outerAliases,
 	);
 	if (havingAggregateComparison) return havingAggregateComparison;
 
@@ -239,7 +288,14 @@ function compileComparison(
 	}
 
 	const operator = mapComparisonOperator(comp.operator);
-	const value = resolveFilterValue(comp.right, ctx, aliasContext, outerAliases);
+	const value = filterOperand(
+		comp.right,
+		ctx,
+		fns,
+		field,
+		aliasContext,
+		outerAliases,
+	);
 
 	const intent: WhereComparisonIntent = {
 		kind: 'comparison',
@@ -253,8 +309,8 @@ function compileComparison(
 function compileHavingAggregateComparison(
 	comp: NqlComparisonExpression,
 	ctx: CompilerContext,
+	fns: CompilerFns,
 	aliasContext?: string,
-	outerAliases?: string[],
 ): WhereExpressionIntent | null {
 	if (
 		ctx.currentHavingAliases === undefined ||
@@ -278,7 +334,7 @@ function compileHavingAggregateComparison(
 		kind: 'expression',
 		expr: exprIntent,
 		operator: mapComparisonOperator(comp.operator),
-		value: resolveFilterValue(comp.right, ctx, aliasContext, outerAliases),
+		value: expressionToOperand(comp.right, ctx, fns),
 	};
 }
 
@@ -391,8 +447,26 @@ function compileMembership(
 
 	let values: unknown[];
 	if (Array.isArray(inExpr.values)) {
+		// Inside a relation filter, a comparison of a column with an
+		// expression is refused too, so the list gets the relation message
+		// rather than advice to write such comparisons.
+		const position: ValuePosition = inRelationScope(
+			ctx,
+			field,
+			aliasContext,
+			outerAliases,
+		)
+			? RELATION_FILTER_VALUE_POSITION
+			: {
+					where: 'in an IN list',
+					reason: 'the list is bound as data',
+					instead: (text) => {
+						const comparison = `${field} = ${text ?? '<expression>'} or ...`;
+						return `Write the comparisons instead (${inExpr.negated ? `not (${comparison})` : comparison}), or use literals and named parameters in the list.`;
+					},
+				};
 		values = inExpr.values.map((v) =>
-			resolveFilterValue(v, ctx, aliasContext, outerAliases),
+			resolveFilterValue(v, ctx, aliasContext, outerAliases, position),
 		);
 
 		// Amendment 11: detect if ALL values are date range patterns → expand to OR of ANDs
@@ -689,6 +763,7 @@ function compileRelationFilter(
 				ctx.validator.resolveRelationPathTarget(
 					ctx.currentFromTable,
 					relFilter.relation,
+					`${relFilter.mode}('${relFilter.relation.join('.')}')`,
 				);
 		}
 	}

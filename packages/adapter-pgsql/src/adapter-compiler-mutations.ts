@@ -5,6 +5,7 @@ import {
 	isIssuedValue,
 	issuedValueMark,
 	issueValue,
+	markPlannedReport,
 	OUTER_REF_BRAND,
 	PARAM_INTENT_IDENTITY,
 } from '@dbsp/types/internal';
@@ -16,6 +17,7 @@ import {
  */
 
 import {
+	Errors,
 	InvalidOperationError,
 	isSqlRaw,
 	POSTGRESQL_CAPABILITIES,
@@ -101,6 +103,7 @@ import {
 	columnArrayTransport,
 	dbTypeCastTarget,
 	nonCommaDelimiterType,
+	normalizeIdentifierForComparison,
 	quoteTypeIdentifier,
 	renderColumnDbType,
 	serialTransportType,
@@ -681,11 +684,7 @@ function getColumnTypes(
 			const authored = columnIR.originalDbType?.trim();
 			const renderedType =
 				authored !== undefined && authored !== ''
-					? validateDbType(
-							renderColumnDbType(columnIR, targetSchema, {
-								qualifyTargetPublic: true,
-							}),
-						)
+					? validateDbType(renderColumnDbType(columnIR, targetSchema))
 					: columnIR.type;
 			const transportType = splitDbType(renderedType).isArray
 				? arrayAssignmentBaseType(renderedType)
@@ -1703,6 +1702,21 @@ export function compileNqlWriteSourcePolicy(
 	return { predicate, parameters: state.parameters };
 }
 
+/**
+ * The filter of an update or a delete. An intent without one must say so with
+ * `allowAll`. The caller compiles the returned value, the one checked here.
+ */
+function authorizedWhere(
+	intent: UpdateIntent | DeleteIntent,
+): UpdateIntent['where'] {
+	const where = intent.where;
+	if (where || intent.allowAll === true) return where;
+	throw Errors.unsafeOperation(
+		intent.type,
+		'WHERE clause required. Add `where` to the intent, or `allowAll: true` to write every row.',
+	);
+}
+
 // ============================================================================
 // compileUpdate
 // ============================================================================
@@ -1716,6 +1730,7 @@ export function compileUpdate(
 	_options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
+	const where = authorizedWhere(intent);
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
@@ -1728,7 +1743,7 @@ export function compileUpdate(
 		undefined,
 		'update',
 	);
-	const whereCompiler = resolvedMutationWhere(intent.where, intent.table, deps);
+	const whereCompiler = resolvedMutationWhere(where, intent.table, deps);
 
 	const prepare = mutationValuePreparer(deps, intent.table, 'update');
 	const config: UpdateConfig = {
@@ -2028,12 +2043,13 @@ export function compileDelete(
 	_options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
+	const where = authorizedWhere(intent);
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
 
 	// Core's root condition resolver resolves the WHERE, relations included.
-	const whereCompiler = resolvedMutationWhere(intent.where, intent.table, deps);
+	const whereCompiler = resolvedMutationWhere(where, intent.table, deps);
 
 	const config: DeleteConfig = {
 		table: declaredMutationTable(deps, intent.table),
@@ -3055,9 +3071,7 @@ function compileMatchInput(
 			return refuse(
 				`cannot be used when a row sets the generated column '${column}', which OVERRIDING SYSTEM VALUE would let through`,
 			);
-		const rendered = renderColumnDbType(modelColumn, deps.schemaName, {
-			qualifyTargetPublic: true,
-		});
+		const rendered = renderColumnDbType(modelColumn, deps.schemaName);
 		const catalogType = modelColumn.originalPgCatalogTypeName;
 		const hasDeclaredType = !!modelColumn.originalDbType?.trim();
 		let declared = rendered;
@@ -3252,6 +3266,48 @@ function matchInputBinary(cell: ArrayBufferView): Buffer | undefined {
 }
 
 /**
+ * A batch type written without a schema for a target type of `public` is that
+ * type: it is given the target's name, so its cast does not depend on the
+ * `search_path`. Any other declaration is kept.
+ */
+function batchTypeInPublic(declared: string, targetType: string): string {
+	const target = splitDbType(targetType);
+	const named = splitQualifiedIdentifier(target.base);
+	const batch = splitDbType(declared.trim());
+	if (
+		named === null ||
+		normalizeIdentifierForComparison(named.schema) !== 'public' ||
+		splitQualifiedIdentifier(batch.base) !== null ||
+		normalizeIdentifierForComparison(batch.base) !==
+			normalizeIdentifierForComparison(named.name)
+	)
+		return declared;
+	const modifier = batch.modifier === undefined ? '' : `(${batch.modifier})`;
+	return `${target.base}${modifier}${batch.isArray ? '[]' : ''}`;
+}
+
+/** The same plan, its batch read under `types`. */
+function withBatchTypes(
+	report: PlanReport,
+	types: readonly string[],
+): PlanReport {
+	const retyped = <T extends PlanReport['intent']>(read: T): T =>
+		read?.batchValuesSource === undefined
+			? read
+			: {
+					...read,
+					batchValuesSource: { ...read.batchValuesSource, types },
+				};
+	return markPlannedReport({
+		...report,
+		...(report.intent && { intent: retyped(report.intent) }),
+		...(report.executableIntent && {
+			executableIntent: retyped(report.executableIntent),
+		}),
+	});
+}
+
+/**
  * Plan a select-form intent's batch read and check it (#1189): the read that
  * is compiled is the issuer's plan, or the plan of `select` under the compile
  * options' filters when the issuer did not register it. The checks run on
@@ -3357,6 +3413,7 @@ export function prepareBatchSelect(
 	const targetColumns = new Map(
 		(table?.columns ?? []).map((column) => [column.name, column]),
 	);
+	const types = [...bv.types];
 	names.forEach((name, index) => {
 		const target = targetColumns.get(name);
 		const isOrd = index >= bv.columns.length;
@@ -3369,9 +3426,10 @@ export function prepareBatchSelect(
 			throw fail(
 				`the batch column '${name}' is not inserted; an insert batch holds only the inserted columns`,
 			);
-		const targetType = canonicalDbTypeParts(
-			validateDbType(renderColumnDbType(target, deps.schemaName)),
+		const renderedTarget = validateDbType(
+			renderColumnDbType(target, deps.schemaName),
 		);
+		const targetType = canonicalDbTypeParts(renderedTarget);
 		if (targetType.isArray)
 			throw fail(
 				`the target column '${name}' is an array type; a batch cannot insert into it`,
@@ -3379,12 +3437,12 @@ export function prepareBatchSelect(
 		if (isOrd) return;
 		// The read casts the declared type with one trailing `[]` stripped.
 		const batchDeclared = bv.types[index] as string;
-		const batchType = canonicalDbTypeParts(
-			batchDeclared.trim().endsWith('[]')
-				? batchDeclared.trim().slice(0, -2)
-				: batchDeclared,
-			'cast',
-		);
+		const castType = batchTypeInPublic(batchDeclared, renderedTarget).trim();
+		types[index] = castType;
+		const castDeclared = castType.endsWith('[]')
+			? castType.slice(0, -2)
+			: castType;
+		const batchType = canonicalDbTypeParts(castDeclared, 'cast');
 		const mismatch = () =>
 			fail(
 				`the batch column '${name}' has type ${batchDeclared}, but ${intent.table}.${name} is ${targetType.base}${targetType.modifier === undefined ? '' : `(${targetType.modifier})`}`,
@@ -3394,9 +3452,6 @@ export function prepareBatchSelect(
 		// A declared length (a bare `char` or `bit` included, which means 1)
 		// would shorten a value before the target column checks it (#1280);
 		// refused before the widths are compared, so every width gets the advice.
-		const castDeclared = batchDeclared.trim().endsWith('[]')
-			? batchDeclared.trim().slice(0, -2)
-			: batchDeclared.trim();
 		const unbounded = batchTransportType(castDeclared);
 		if (unbounded !== castDeclared)
 			throw fail(
@@ -3429,7 +3484,7 @@ export function prepareBatchSelect(
 		operation,
 	);
 	bv.columns.forEach((column, index) => {
-		const declared = bv.types[index] as string;
+		const declared = types[index] as string;
 		const delimiter = nonCommaDelimiterType(declared);
 		if (delimiter !== undefined)
 			throw fail(
@@ -3479,7 +3534,9 @@ export function prepareBatchSelect(
 		}
 	});
 	return {
-		report,
+		report: types.some((type, index) => type !== bv.types[index])
+			? withBatchTypes(report, types)
+			: report,
 		rows,
 		columns: insertedColumns,
 		...(assignments && { assignments }),

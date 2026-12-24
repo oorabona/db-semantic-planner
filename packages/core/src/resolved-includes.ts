@@ -11,6 +11,7 @@ import {
 	type ResolvedIncludeNode,
 	type ResolvedJoin,
 	type ResolvedRange,
+	type ResolvedRelationPredicate,
 	type SelectExecution,
 	toColumnList,
 	type WhereIntent,
@@ -18,6 +19,7 @@ import {
 import {
 	belongsToManyTraversalRefusal,
 	FIELD_REF_INTENT_IDENTITY,
+	findDeclaredRelation,
 	getTrustedNqlRelationFilterFields,
 	inheritValueMarks,
 	isFieldRef,
@@ -26,7 +28,6 @@ import {
 	OUTER_REF_BRAND,
 	resolveDeclaredRelationKeys,
 	resolveDeclaredRelationPath,
-	resolveIncludeRelationName,
 } from '@dbsp/types/internal';
 import { singularize } from './conventions.js';
 import {
@@ -37,6 +38,7 @@ import {
 	refuseTypedFunctionObjects,
 	refuseTypedFunctionOriginRef,
 } from './dx/coerce.js';
+import { unknownRelationError } from './dx/errors.js';
 import { relationJoinHops } from './dx/relation-join-path.js';
 import { RAW_SUBQUERY_WHERE } from './dx/symbols.js';
 import { isBoundPayload } from './intent-payload.js';
@@ -97,8 +99,8 @@ function absorbsBody(node: Record<string, unknown>): boolean {
 			'exists',
 			'notExists',
 			'relationFilter',
-			'rawExists',
-			'rawNotExists',
+			'existsSubquery',
+			'notExistsSubquery',
 		].includes(String(node.kind)) ||
 		((node.kind === 'subquery' || node.kind === 'in') &&
 			(node.subquery !== undefined || node.query !== undefined))
@@ -408,7 +410,12 @@ export function resolveReportIncludes(
 			readonly origin?: OriginFrame;
 		};
 	} = {},
-): { readonly execution: SelectExecution; readonly intent: QueryIntent } {
+): {
+	readonly execution: SelectExecution;
+	readonly intent: QueryIntent;
+	/** The predicates of this query and its bodies that read a recursive role. */
+	readonly recursivePredicates: readonly ResolvedRelationPredicate[];
+} {
 	assertSupportedIncludeWhere(
 		intent.include,
 		new Map(
@@ -420,6 +427,8 @@ export function resolveReportIncludes(
 	const nested = options.nested;
 	const allocator =
 		nested?.allocator ?? new RangeAllocator([], options.classifySource);
+	// A body shares its statement's allocator, and reports its own predicates only.
+	const firstRecursive = allocator.recursivePredicates.length;
 	// A body's range is generated in its own SQL scope, after every enclosing
 	// alias and every earlier body alias was reserved.
 	const body =
@@ -489,22 +498,16 @@ export function resolveReportIncludes(
 				`join('${relationPath}'): relation-mode join requires a model for FK resolution.`,
 			);
 		const { segments, aliases } = relationJoinHops(relationPath, alias);
-		const notFound = (segmentIndex: number, table: string): Error => {
-			const available = model
-				.getRelationsFrom(table)
-				.map((r) => r.name)
-				.join(', ');
-			return new Error(
-				segmentIndex === 0
-					? `join('${relationPath}'): relation not found on table '${table}'. Available: ${available}`
-					: `join('${relationPath}'): relation '${segments[segmentIndex]}' not found on table '${table}'. Available: ${available}`,
+		const notFound = (segmentIndex: number, table: string): Error =>
+			unknownRelationError(
+				model,
+				table,
+				segments[segmentIndex]!,
+				`join('${relationPath}')`,
 			);
-		};
 		let table = intent.from;
 		for (const [segmentIndex, segment] of segments.entries()) {
-			const relation = model
-				.getRelationsFrom(table)
-				.find((r) => r.name === segment);
+			const relation = findDeclaredRelation(model, table, segment);
 			if (!relation) throw notFound(segmentIndex, table);
 			if (relation.type === 'belongsToMany')
 				throw belongsToManyTraversalRefusal(
@@ -645,13 +648,7 @@ export function resolveReportIncludes(
 			const context = decision?.context;
 			const name = context?.relation ?? include.via ?? include.relation;
 			const relation =
-				model &&
-				(model.getRelation(`${sourceRange.table}.${name}`) ??
-					resolveIncludeRelationName(
-						model,
-						sourceRange.table,
-						include.via ?? include.relation,
-					));
+				model && findDeclaredRelation(model, sourceRange.table, name);
 			const targetTable = relation?.target ?? context?.target;
 			if (!targetTable)
 				throw new Error(`Include ${intentPath} has no resolved target`);
@@ -1230,8 +1227,8 @@ export function resolveReportIncludes(
 				'exists',
 				'notExists',
 				'relationFilter',
-				'rawExists',
-				'rawNotExists',
+				'existsSubquery',
+				'notExistsSubquery',
 			].includes(String(node.kind)) ||
 			(node.kind === 'subquery' && node.subquery) ||
 			(node.kind === 'in' && node.subquery) ||
@@ -1361,6 +1358,7 @@ export function resolveReportIncludes(
 			...(model !== undefined && { rootsResolved: true as const }),
 		},
 		intent: executable,
+		recursivePredicates: allocator.recursivePredicates.slice(firstRecursive),
 	};
 }
 /** Include decisions retain observations only; resolved authority belongs to execution. */

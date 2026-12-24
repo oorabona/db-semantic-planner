@@ -3,7 +3,10 @@ import type { IncludeIntent, IncludeRecursiveOptions } from './intent-ast.js';
 import type { RelationType } from './model-ir.js';
 import { getNamingPluginForDbCasing } from './naming-plugin.js';
 import type { ResolvedIncludeStrategy } from './planner.js';
-import type { ResolvedCondition } from './resolved-conditions.js';
+import type {
+	ResolvedCondition,
+	ResolvedRelationPredicate,
+} from './resolved-conditions.js';
 
 /** Identity of a query range, independent of table identity. */
 export type RangeId = string & { readonly __rangeId: unique symbol };
@@ -43,6 +46,8 @@ export class RangeAllocator {
 		}
 		return out + suffix;
 	}
+	/** The resolved relation predicates that read a recursive role, outer ones first. */
+	readonly recursivePredicates: ResolvedRelationPredicate[] = [];
 	private readonly names: Set<string>;
 	private readonly tableSpellings = new Map<string, Set<string>>();
 	private nextId = 0;

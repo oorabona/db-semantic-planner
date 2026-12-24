@@ -18,7 +18,7 @@
 		},
 		{
 			"position": "update-where",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "leaf",
 			"sql": "UPDATE users SET score = $1 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2))",
 			"params": [41, 53],
@@ -26,7 +26,7 @@
 		},
 		{
 			"position": "update-where",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "and",
 			"sql": "UPDATE users SET score = $1 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2)) AND users.score = $3",
 			"params": [41, 53, 13],
@@ -34,7 +34,7 @@
 		},
 		{
 			"position": "update-where",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "or",
 			"sql": "UPDATE users SET score = $1 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2)) OR users.score = $3",
 			"params": [41, 53, 13],
@@ -42,7 +42,7 @@
 		},
 		{
 			"position": "update-where",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "not",
 			"sql": "UPDATE users SET score = $1 WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2)))",
 			"params": [41, 53],
@@ -50,7 +50,7 @@
 		},
 		{
 			"position": "update-where",
-			"kind": "rawNotExists",
+			"kind": "notExistsSubquery",
 			"shape": "two-level",
 			"sql": "UPDATE users SET score = $1 WHERE users.score = $2 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $3))) OR users.score = $4)",
 			"params": [41, 13, 53, 17],

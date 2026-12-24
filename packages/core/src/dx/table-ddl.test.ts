@@ -13,11 +13,11 @@ import type {
 	Adapter,
 	AlterColumnOptions,
 	CreateIndexOptions,
-	DropIndexOptions,
 	TruncateOptions,
 	VacuumOptions,
 } from '../adapter.js';
 import { createOrmInstance, wrapTablesProxyWithDDL } from './orm-instance.js';
+import type { TableIndexes } from './table-ddl-types.js';
 import { createMockAdapter } from './test-utils.js';
 
 // -----------------------------------------------------------------------
@@ -75,18 +75,10 @@ function makeDDLAdapter() {
 	const generateCreateIndex = vi
 		.fn()
 		.mockReturnValue('adapter index statement');
-	const generateDropIndex = vi.fn(
-		(name: string, schemaName: string, options?: DropIndexOptions) => {
-			const parts: string[] = ['DROP INDEX'];
-			if (options?.concurrently) parts.push('CONCURRENTLY');
-			if (options?.ifExists) parts.push('IF EXISTS');
-			parts.push(`${schemaName}.${name}`);
-			if (options?.cascade) parts.push('CASCADE');
-			return parts.join(' ');
-		},
-	);
+	const dropIndex = vi.fn().mockResolvedValue(undefined);
 	const fakeIndexRows = [
 		{
+			id: '1',
 			name: 'idx_a',
 			definition: 'CREATE INDEX ...',
 			unique: false,
@@ -105,7 +97,7 @@ function makeDDLAdapter() {
 		generateVacuum,
 		generateAlterColumn,
 		generateCreateIndex,
-		generateDropIndex,
+		dropIndex,
 		listIndexes,
 		indexExists,
 		storageSize,
@@ -120,7 +112,7 @@ function makeDDLAdapter() {
 		generateVacuum,
 		generateAlterColumn,
 		generateCreateIndex,
-		generateDropIndex,
+		dropIndex,
 		listIndexes,
 		indexExists,
 		storageSize,
@@ -539,120 +531,106 @@ describe('orm.tables.X.indexes.create()', () => {
 // -----------------------------------------------------------------------
 
 describe('orm.tables.X.indexes.drop()', () => {
-	type IndexProxy = {
-		drop(name: string, options?: DropIndexOptions): Promise<void>;
-	};
-	function getIndexes(adapter: Adapter<unknown>): IndexProxy {
-		const proxy = wrapTablesProxyWithDDL({ users: {} }, adapter, undefined) as {
-			users: { indexes: IndexProxy };
-		};
-		return proxy.users.indexes;
-	}
-
-	function getScopedIndexes(
+	type IndexProxy = Pick<TableIndexes, 'drop'>;
+	function getIndexes(
 		adapter: Adapter<unknown>,
-		schema: string,
+		schemaName?: string,
 	): IndexProxy {
-		const proxy = wrapTablesProxyWithDDL({ users: {} }, adapter, schema) as {
-			users: { indexes: IndexProxy };
-		};
+		const proxy = wrapTablesProxyWithDDL(
+			{ users: {} },
+			adapter,
+			schemaName,
+		) as { users: { indexes: IndexProxy } };
 		return proxy.users.indexes;
 	}
 
-	it('delegates to adapter.generateDropIndex and calls executeDDL', async () => {
-		const { adapter, executeDDL, generateDropIndex } = makeDDLAdapter();
+	it('hands the name, the schema and the table to the adapter', async () => {
+		const { adapter, dropIndex, executeDDL } = makeDDLAdapter();
 		await getIndexes(adapter).drop('idx_users_email');
-		expect(generateDropIndex).toHaveBeenCalledWith(
+		expect(dropIndex).toHaveBeenCalledExactlyOnceWith(
 			'idx_users_email',
 			'public',
 			undefined,
+			'users',
 		);
-		expect(executeDDL).toHaveBeenCalledWith(
-			expect.stringContaining('DROP INDEX'),
-		);
+		expect(executeDDL).not.toHaveBeenCalled();
 	});
 
-	it('strips a legacy schema option when table drop uses the generic generator', async () => {
-		const { adapter, generateDropIndex } = makeDDLAdapter();
-		const options = { schema: 'displaced_schema', ifExists: true };
-		await getScopedIndexes(adapter, 'tenant_7').drop(
-			'idx_users_email',
-			options,
-		);
-		expect(generateDropIndex).toHaveBeenCalledExactlyOnceWith(
-			'idx_users_email',
+	it('hands an entry of list() to the adapter unchanged', async () => {
+		const { adapter, dropIndex } = makeDDLAdapter();
+		const entry = {
+			id: '1',
+			name: 'idx_a',
+			definition: 'CREATE INDEX ...',
+			unique: false,
+			method: 'btree',
+		};
+		await getIndexes(adapter, 'tenant_7').drop(entry);
+		expect(dropIndex).toHaveBeenCalledExactlyOnceWith(
+			entry,
 			'tenant_7',
-			{ ifExists: true },
+			undefined,
+			'users',
 		);
 	});
 
-	it('passes options to adapter.generateDropIndex', async () => {
-		const { adapter, generateDropIndex } = makeDDLAdapter();
-		await getIndexes(adapter).drop('idx_users_email', {
+	it('passes the options without a legacy schema option', async () => {
+		const { adapter, dropIndex } = makeDDLAdapter();
+		const options = {
+			schema: 'displaced_schema',
 			concurrently: true,
 			ifExists: true,
 			cascade: true,
-		});
-		expect(generateDropIndex).toHaveBeenCalledWith(
+		};
+		await getIndexes(adapter, 'tenant_7').drop('idx_users_email', options);
+		expect(dropIndex).toHaveBeenCalledExactlyOnceWith(
 			'idx_users_email',
-			'public',
-			{
-				concurrently: true,
-				ifExists: true,
-				cascade: true,
-			},
+			'tenant_7',
+			{ concurrently: true, ifExists: true, cascade: true },
+			'users',
 		);
 	});
 
-	it('uses the scoped generator and keeps the selected schema on success and refusal', async () => {
-		const { adapter, executeDDL, generateDropIndex } = makeDDLAdapter();
-		const generateTableDropIndex = vi
-			.fn()
-			.mockReturnValue('scoped drop statement');
-		const table = wrapTablesProxyWithDDL(
-			{ users: {} },
-			{ ...adapter, generateTableDropIndex } as Adapter,
-			'selected_schema',
-		) as { users: { indexes: IndexProxy } };
-		const options = { schema: 'displaced_schema', ifExists: true };
-		await table.users.indexes.drop('idx_users', options);
-		expect(generateTableDropIndex).toHaveBeenCalledExactlyOnceWith(
-			'users',
-			'idx_users',
-			'selected_schema',
-			{ ifExists: true },
+	it('refuses an adapter without dropIndex()', async () => {
+		const { adapter, executeDDL } = makeDDLAdapter();
+		Reflect.deleteProperty(adapter, 'dropIndex');
+		Reflect.deleteProperty(adapter, 'inTransaction');
+		await expect(
+			getIndexes(adapter).drop('idx_users_email', { concurrently: true }),
+		).rejects.toThrow('that implements dropIndex()');
+		Reflect.deleteProperty(adapter, 'executeDDL');
+		await expect(getIndexes(adapter).drop('idx_users_email')).rejects.toThrow(
+			'indexes.drop() requires an adapter that implements dropIndex()',
 		);
-		expect(executeDDL).toHaveBeenCalledExactlyOnceWith('scoped drop statement');
-		const refusal = new Error('Scoped generator refused');
-		generateTableDropIndex.mockImplementation(() => {
-			throw refusal;
-		});
-		await expect(table.users.indexes.drop('idx_users', options)).rejects.toBe(
-			refusal,
-		);
-		expect(generateDropIndex).not.toHaveBeenCalled();
-		expect(executeDDL).toHaveBeenCalledOnce();
+		expect(executeDDL).not.toHaveBeenCalled();
+	});
+
+	it('needs dropIndex() only', async () => {
+		const { adapter, dropIndex } = makeDDLAdapter();
+		Reflect.deleteProperty(adapter, 'executeDDL');
+		await getIndexes(adapter).drop('idx_users_email');
+		expect(dropIndex).toHaveBeenCalledOnce();
 	});
 
 	it('throws when CONCURRENTLY inside transaction', async () => {
-		const { adapter } = makeDDLAdapter();
+		const { adapter, dropIndex } = makeDDLAdapter();
 		Object.defineProperty(adapter, 'inTransaction', { value: true });
 		await expect(
 			getIndexes(adapter).drop('idx_users_email', { concurrently: true }),
 		).rejects.toThrow(
 			'DROP INDEX CONCURRENTLY cannot run inside a transaction',
 		);
+		expect(dropIndex).not.toHaveBeenCalled();
 	});
 
 	it('refuses CONCURRENTLY when adapter omits inTransaction', async () => {
-		const { adapter, executeDDL, generateDropIndex } = makeDDLAdapter();
+		const { adapter, dropIndex } = makeDDLAdapter();
 		Reflect.deleteProperty(adapter, 'inTransaction');
 
 		await expect(
 			getIndexes(adapter).drop('idx_users_email', { concurrently: true }),
 		).rejects.toThrow('inTransaction: boolean');
-		expect(generateDropIndex).not.toHaveBeenCalled();
-		expect(executeDDL).not.toHaveBeenCalled();
+		expect(dropIndex).not.toHaveBeenCalled();
 	});
 });
 
@@ -683,6 +661,7 @@ describe('orm.tables.X.indexes.list()', () => {
 		expect(listIndexes).toHaveBeenCalledWith('users', 'public', undefined);
 		expect(result).toEqual([
 			{
+				id: '1',
 				name: 'idx_a',
 				definition: 'CREATE INDEX ...',
 				unique: false,
@@ -775,34 +754,63 @@ describe('orm.tables.X.indexes.exists()', () => {
 // -----------------------------------------------------------------------
 
 describe('orm.ddl.dropIndex()', () => {
-	it('delegates to adapter.generateDropIndex and calls executeDDL', async () => {
-		const { adapter, executeDDL, generateDropIndex } = makeDDLAdapter();
+	it('hands the name and the schema to the adapter', async () => {
+		const { adapter, executeDDL, dropIndex } = makeDDLAdapter();
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			adapter,
 			undefined,
 		);
 		await orm.ddl.dropIndex('idx_foo', { ifExists: true });
-		expect(generateDropIndex).toHaveBeenCalledWith('idx_foo', 'public', {
+		expect(dropIndex).toHaveBeenCalledWith('idx_foo', 'public', {
 			ifExists: true,
 		});
-		expect(executeDDL).toHaveBeenCalledWith(
-			expect.stringContaining('DROP INDEX'),
-		);
+		expect(executeDDL).not.toHaveBeenCalled();
 	});
 
-	it('throws when adapter has no executeDDL', async () => {
+	it('refuses an adapter without dropIndex()', async () => {
+		const { adapter, executeDDL } = makeDDLAdapter();
+		Reflect.deleteProperty(adapter, 'dropIndex');
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
+			{},
+			adapter,
+			undefined,
+		);
+		Reflect.deleteProperty(adapter, 'inTransaction');
+		await expect(
+			orm.ddl.dropIndex('idx_foo', { concurrently: true }),
+		).rejects.toThrow('that implements dropIndex()');
+		Reflect.deleteProperty(adapter, 'executeDDL');
+		await expect(orm.ddl.dropIndex('idx_foo')).rejects.toThrow(
+			'ddl.dropIndex() requires an adapter that implements dropIndex()',
+		);
+		expect(executeDDL).not.toHaveBeenCalled();
+	});
+
+	it('needs dropIndex() only', async () => {
+		const { adapter, dropIndex } = makeDDLAdapter();
+		Reflect.deleteProperty(adapter, 'executeDDL');
+		const orm = createOrmInstance(
+			{ tables: {} } as never,
+			{},
+			adapter,
+			undefined,
+		);
+		await orm.ddl.dropIndex('idx_foo');
+		expect(dropIndex).toHaveBeenCalledOnce();
+	});
+
+	it('names dropIndex() when there is no adapter', async () => {
+		const orm = createOrmInstance(
+			{ tables: {} } as never,
 			{},
 			undefined,
 			undefined,
 		);
 		await expect(orm.ddl.dropIndex('idx_foo')).rejects.toThrow(
-			'executeDDL() requires an adapter',
+			'ddl.dropIndex() requires an adapter that implements dropIndex()',
 		);
 	});
 
@@ -810,11 +818,10 @@ describe('orm.ddl.dropIndex()', () => {
 	// same statement reaching the same database, and it must refuse it too — going
 	// there to be told so aborts the transaction the caller was in.
 	it('refuses DROP INDEX CONCURRENTLY inside a transaction', async () => {
-		const { adapter, executeDDL, generateDropIndex } = makeDDLAdapter();
+		const { adapter, executeDDL, dropIndex } = makeDDLAdapter();
 		Object.defineProperty(adapter, 'inTransaction', { value: true });
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			adapter,
 			undefined,
@@ -825,16 +832,15 @@ describe('orm.ddl.dropIndex()', () => {
 		).rejects.toThrow(
 			'DROP INDEX CONCURRENTLY cannot run inside a transaction',
 		);
-		expect(generateDropIndex).not.toHaveBeenCalled();
+		expect(dropIndex).not.toHaveBeenCalled();
 		expect(executeDDL).not.toHaveBeenCalled();
 	});
 
 	it('refuses DROP INDEX CONCURRENTLY when adapter omits inTransaction', async () => {
-		const { adapter, executeDDL, generateDropIndex } = makeDDLAdapter();
+		const { adapter, executeDDL, dropIndex } = makeDDLAdapter();
 		Reflect.deleteProperty(adapter, 'inTransaction');
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			adapter,
 			undefined,
@@ -843,7 +849,7 @@ describe('orm.ddl.dropIndex()', () => {
 		await expect(
 			orm.ddl.dropIndex('idx_foo', { concurrently: true }),
 		).rejects.toThrow('inTransaction: boolean');
-		expect(generateDropIndex).not.toHaveBeenCalled();
+		expect(dropIndex).not.toHaveBeenCalled();
 		expect(executeDDL).not.toHaveBeenCalled();
 	});
 
@@ -851,10 +857,9 @@ describe('orm.ddl.dropIndex()', () => {
 	// leaves PostgreSQL to resolve the bare name through search_path — which, in a
 	// multi-tenant database, can drop an index belonging to a different tenant.
 	it('passes the ORM schema scope to the adapter', async () => {
-		const { adapter, generateDropIndex } = makeDDLAdapter();
+		const { adapter, dropIndex } = makeDDLAdapter();
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			adapter,
 			'tenant_7',
@@ -862,16 +867,15 @@ describe('orm.ddl.dropIndex()', () => {
 
 		await orm.ddl.dropIndex('idx_foo', { ifExists: true });
 
-		expect(generateDropIndex).toHaveBeenCalledWith('idx_foo', 'tenant_7', {
+		expect(dropIndex).toHaveBeenCalledWith('idx_foo', 'tenant_7', {
 			ifExists: true,
 		});
 	});
 
 	it('ignores a legacy schema option at runtime and keeps ORM scope', async () => {
-		const { adapter, generateDropIndex } = makeDDLAdapter();
+		const { adapter, dropIndex } = makeDDLAdapter();
 		const orm = createOrmInstance(
 			{ tables: {} } as never,
-			false,
 			{},
 			adapter,
 			'tenant_7',
@@ -879,11 +883,7 @@ describe('orm.ddl.dropIndex()', () => {
 
 		await orm.ddl.dropIndex('idx_foo', { schema: 'other' } as never);
 
-		expect(generateDropIndex).toHaveBeenCalledWith(
-			'idx_foo',
-			'tenant_7',
-			undefined,
-		);
+		expect(dropIndex).toHaveBeenCalledWith('idx_foo', 'tenant_7', undefined);
 	});
 });
 

@@ -239,7 +239,6 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			expect(typeof member(orm, 'update')).toBe('function');
 			expect(typeof member(orm, 'delete')).toBe('function');
 			expect(orm.withSchema).toBeDefined();
-			expect(typeof orm.strictMode).toBe('boolean');
 		});
 
 		it('introspects tables from database', async () => {

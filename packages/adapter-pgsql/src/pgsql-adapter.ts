@@ -5,6 +5,13 @@ import {
 	resolveReportIncludes,
 	validateRecursiveSetOperation,
 } from '@dbsp/core/internal';
+import {
+	connectPgCheckout,
+	lostPgCheckout,
+	notePgCheckoutError,
+	queryPgCheckout,
+	releasePgCheckout,
+} from './pool-checkout.js';
 import { assertRelationalOutput } from './relational-output.js';
 /**
  * PgAdapter - Implements the Adapter interface for PostgreSQL using native pg driver.
@@ -48,6 +55,7 @@ import type {
 	DialectCapabilities,
 	Dump,
 	DumpMeta,
+	ExplainReadOptions,
 	ExpressionIntent,
 	InsertFromIntent,
 	InsertIntent,
@@ -629,6 +637,8 @@ const BORROWED_TRANSACTION_ABORT_SIGNAL_MESSAGE =
 const BORROWED_PINNED_CONNECTION_ABORT_SIGNAL_MESSAGE =
 	'AbortSignal is only supported for a pool-owned withPinnedConnection(); it cannot be used with a borrowed or nested pinned connection because dbsp does not own that connection.';
 
+const ADVISORY_LOCK_LOST_MESSAGE =
+	'The connection was lost before PostgreSQL confirmed the release of the advisory lock. Another session may have taken the lock while the callback was running. Work that was already committed stays committed.';
 const ADVISORY_LOCK_CLEANUP_OWNERSHIP_MESSAGE =
 	'the session may still hold the advisory lock; pool-owned connections are destroyed to free it, but borrowed connections remain caller-owned and must not be returned to a pool while they may still hold the lock';
 
@@ -782,6 +792,8 @@ type StatementExecutionOptions = {
 	readonly prepareEligible?: boolean;
 	readonly positional?: boolean;
 	readonly textResults?: ResultDecodingMode;
+	/** Return the text PostgreSQL sent, whatever parsers the application set. */
+	readonly serverText?: boolean;
 	readonly rawSqlStatement?: boolean;
 	readonly arrayInput?: ArrayInputCheck;
 	readonly nqlArrayCapture?: NqlArrayCapture;
@@ -2302,8 +2314,8 @@ function* legacyPredicateSources(
 			yield* legacyPredicateSources(where.condition, source, model);
 			break;
 		case 'in':
-		case 'rawExists':
-		case 'rawNotExists':
+		case 'existsSubquery':
+		case 'notExistsSubquery':
 		case 'subquery':
 			if (where.subquery) yield* legacyReadSources(where.subquery, model);
 			break;
@@ -6195,6 +6207,38 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	}
 
 	/**
+	 * Return PostgreSQL's plan of a compiled query, through the same pool,
+	 * client or transaction and parameter handling as `execute()`.
+	 */
+	async explain(
+		query: CompiledQuery,
+		options?: ExplainReadOptions,
+	): Promise<unknown> {
+		this.requireConnection('explain');
+		const { analyze, format = 'text' } = options ?? {};
+		if (format !== 'text' && format !== 'json')
+			throw new Error("explain: the format is unknown. Pass 'text' or 'json'.");
+		const guardedQuery = guardCompiledQuery(query, 'execute');
+		const sites = statementProjectionFor(guardedQuery)?.arrayInput;
+		const parameters = parametersForExecution(guardedQuery, sites);
+		const json = format === 'json';
+		const prefix = `EXPLAIN (ANALYZE ${analyze === true}, FORMAT ${json ? 'JSON' : 'TEXT'}) `;
+		const arrayInput = arrayInputCheck(sites, parameters, prefix.length);
+		const { rows } = await this.executeQueryProtectingOpenTransaction<string[]>(
+			prefix + guardedQuery.sql,
+			parameters,
+			{
+				positional: true,
+				serverText: true,
+				...(arrayInput !== undefined && { arrayInput }),
+			},
+		);
+		if (rows.length === 0) throw new Error('PostgreSQL returned no plan.');
+		const plan = rows.map(([line]) => line).join('\n');
+		return json ? JSON.parse(plan) : plan;
+	}
+
+	/**
 	 * Execute a query and return rows plus PostgreSQL result metadata.
 	 * Map the returned positions to the public keys of the compiled result.
 	 */
@@ -6553,7 +6597,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 
 			// Otherwise, acquire a client and create a transaction
 			const pool = adapter.requireConnection(operation) as Pool;
-			const client = await pool.connect();
+			const client = await connectPgCheckout(pool);
 			let begun = false;
 			let committed = false;
 			let streamFailed = false;
@@ -6633,6 +6677,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						);
 					} catch (rollbackErr) {
 						releaseError = rollbackErr instanceof Error ? rollbackErr : true;
+						if (lostPgCheckout(client)) throw transactionError;
 						throw createCleanupFailureError(
 							'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream failed',
 							transactionError,
@@ -6659,10 +6704,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						);
 					} catch (rollbackErr) {
 						releaseError = rollbackErr instanceof Error ? rollbackErr : true;
-						cleanupErrorToThrow = createCleanupOnlyError(
-							'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream was closed early',
-							rollbackErr,
-						);
+						cleanupErrorToThrow =
+							lostPgCheckout(client) ??
+							createCleanupOnlyError(
+								'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream was closed early',
+								rollbackErr,
+							);
 					}
 				}
 				releaseScope?.();
@@ -6758,13 +6805,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				try {
 					await recoverFromFetchFailure();
 				} catch (cleanupErr) {
-					raise(
-						createCleanupFailureError(
-							'PostgreSQL stream cleanup failed: rollback failed after FETCH failed',
-							streamError,
-							cleanupErr,
-						),
-					);
+					// PostgreSQL rolled back when the session ended.
+					if (!lostPgCheckout(client))
+						raise(
+							createCleanupFailureError(
+								'PostgreSQL stream cleanup failed: rollback failed after FETCH failed',
+								streamError,
+								cleanupErr,
+							),
+						);
 				}
 			} else if (!scope?.streamRecoveryStarted) {
 				try {
@@ -6778,6 +6827,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						},
 					);
 				} catch (cleanupErr) {
+					const lost = lostPgCheckout(client);
+					if (lost) raise(streamError ?? lost);
 					if (streamError !== undefined) {
 						raise(addCleanupErrorToOriginal(streamError, cleanupErr));
 					}
@@ -7089,6 +7140,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				try {
 					await this.rollbackTransactionIfOpen(client, scopeToken, scopeState);
 				} catch (rollbackErr) {
+					if (lostPgCheckout(client)) throw transactionError;
 					throw createCleanupFailureError(
 						'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream failed',
 						transactionError,
@@ -7108,10 +7160,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				try {
 					await this.rollbackTransactionIfOpen(client, scopeToken, scopeState);
 				} catch (rollbackErr) {
-					cleanupErrorToThrow = createCleanupOnlyError(
-						'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream was closed early',
-						rollbackErr,
-					);
+					cleanupErrorToThrow =
+						lostPgCheckout(client) ??
+						createCleanupOnlyError(
+							'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream was closed early',
+							rollbackErr,
+						);
 				}
 			}
 			releaseScope?.();
@@ -7305,6 +7359,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				try {
 					await this.unlockAdvisoryLock(pgLocked, lockKey);
 				} catch (cleanupError) {
+					const lost = pgLocked.client && lostPgCheckout(pgLocked.client);
+					if (lost) {
+						if (hasOriginalError) throw originalError;
+						// Another session may have held the lock while the callback ran.
+						throw new Error(ADVISORY_LOCK_LOST_MESSAGE, { cause: lost.cause });
+					}
 					if (hasOriginalError) {
 						throw createCleanupFailureError(
 							`PostgreSQL advisory lock cleanup failed: pg_advisory_unlock failed after the advisory lock body failed; ${ADVISORY_LOCK_CLEANUP_OWNERSHIP_MESSAGE}`,
@@ -7495,6 +7555,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			this.closeScopeAndAssertChildren(scopeState);
 			await this.drainScopeWork(scopeState);
 			this.throwIfScopePoisoned(scopeState);
+			// No check for a lost connection: completed statements are committed,
+			// and a rejection would invite the caller to run them again.
 			return result;
 		} catch (error) {
 			let pinnedError = error;
@@ -7724,7 +7786,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 		return this.observeChildTransaction(
 			(async () => {
-				const client = await pool.connect();
+				const client = await connectPgCheckout(pool);
 				let releaseError: Error | boolean | undefined;
 				try {
 					return await this.transactionWithClientTransaction(
@@ -8024,8 +8086,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					}
 					await this.drainScopeChildren(scopeState);
 					if (
-						isRawSqlTransactionControlError(transactionError) &&
-						isSavepointUnavailableError(cleanupErr)
+						lostPgCheckout(client) ||
+						(isRawSqlTransactionControlError(transactionError) &&
+							isSavepointUnavailableError(cleanupErr))
 					) {
 						scopeFailure = { error: transactionError };
 						throw transactionError;
@@ -8061,10 +8124,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							{ ignoreNoActiveTransaction: false },
 						);
 					} catch (rollbackErr) {
-						const cleanupFailure = createCleanupOnlyError(
-							'PostgreSQL scratch scope cleanup failed: ROLLBACK TO SAVEPOINT failed after the scratch body returned',
-							rollbackErr,
-						);
+						const cleanupFailure =
+							lostPgCheckout(client) ??
+							createCleanupOnlyError(
+								'PostgreSQL scratch scope cleanup failed: ROLLBACK TO SAVEPOINT failed after the scratch body returned',
+								rollbackErr,
+							);
 						scopeFailure = { error: cleanupFailure };
 						throw cleanupFailure;
 					}
@@ -8310,6 +8375,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						false,
 					);
 				} catch (rollbackErr) {
+					const lost = lostPgCheckout(client);
+					if (lost) {
+						scopeFailure = { error: lost };
+						throw lost;
+					}
 					const cleanupFailure = createCleanupOnlyError(
 						'PostgreSQL scratch scope cleanup failed: ROLLBACK failed after the scratch body returned',
 						rollbackErr,
@@ -8361,6 +8431,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						scopeFailure = { error: expired };
 						throw expired;
 					}
+					// PostgreSQL rolled back when the session ended.
+					if (lostPgCheckout(client)) {
+						scopeFailure = { error: transactionError };
+						await this.drainScopeChildren(scopeState);
+						throw transactionError;
+					}
 					const cleanupFailure = createCleanupFailureError(
 						'PostgreSQL transaction cleanup failed: ROLLBACK failed after the transaction body failed',
 						transactionError,
@@ -8398,12 +8474,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Wait for a pool client until the signal aborts. pg cannot withdraw a waiting
 	 * `connect()`, so a client that arrives after the abort goes back unused.
 	 */
-	private connectUnlessAborted(
+	private async connectUnlessAborted(
 		pool: Pool,
 		signal: AbortSignal | undefined,
 		createAbortError: () => Error,
 	): Promise<PoolClient> {
-		if (signal === undefined) return pool.connect();
+		if (signal === undefined) return await connectPgCheckout(pool);
 		return new Promise<PoolClient>((deliver, reject) => {
 			let abandoned = false;
 			const onAbort = (): void => {
@@ -8413,7 +8489,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			signal.addEventListener('abort', onAbort, { once: true });
 			void (async () => {
 				try {
-					const client = await pool.connect();
+					const client = await connectPgCheckout(pool);
 					if (abandoned) this.releaseClient(client);
 					else deliver(client);
 				} catch (error) {
@@ -8434,12 +8510,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			!hasPreparedStatementQuarantine(client) &&
 			!rawClientExposures.has(client)
 		) {
-			client.release();
+			releasePgCheckout(client);
 			return;
 		}
 		// A quarantined or externally aliased physical client must not return to
 		// the pool as healthy.
-		client.release(
+		releasePgCheckout(
+			client,
 			error ?? new Error('dbsp released an externally exposed pool client'),
 		);
 	}
@@ -8525,7 +8602,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const session = transactionSessions.get(client);
 		const interruption = session?.failure ?? session?.recoveryFailure;
 		if (interruption) return interruption;
-		if (!session?.deadlineScope) return undefined;
+		// A lost connection has no deadline left to preserve, and rejecting the
+		// outer transaction here would not wait for its callback.
+		if (!session?.deadlineScope || lostPgCheckout(client)) return undefined;
 		const failure = new PgTransactionAbortedError(
 			new Error(
 				'PostgreSQL transaction_timeout could not be preserved during savepoint recovery',
@@ -8715,7 +8794,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		scopeState: DbspScopeState,
 		releaseErr: unknown,
 		cleanupAction: string,
-	): Promise<Error> {
+	): Promise<unknown> {
+		if (lostPgCheckout(client)) return releaseErr;
 		try {
 			await this.rollbackSavepoint(
 				client,
@@ -9443,6 +9523,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		let pendingError: unknown;
 		let result: QueryResult<T> | undefined;
 		try {
+			const lost = client && lostPgCheckout(client);
+			if (lost) throw lost;
 			const rawResult = await this.issueConnectionQuery<T>(
 				executor,
 				sql,
@@ -9454,6 +9536,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				options.arrayInput,
 				options.nqlArrayCapture,
 				options.markJsonNulls,
+				options.serverText,
 			);
 			if (client) {
 				const session = transactionSessions.get(client);
@@ -9474,7 +9557,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			result = lastQueryResult(rawResult);
 		} catch (error) {
 			pendingError = error;
-			if (client) notePgTransactionQueryError(client, error);
+			if (client) {
+				notePgCheckoutError(client, error);
+				notePgTransactionQueryError(client, error);
+			}
 			if (
 				client &&
 				options.inspectTransactionControl !== false &&
@@ -9483,7 +9569,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				this.poisonClientScope(
 					client,
 					allowedScopeToken,
-					new PgTransactionAbortedError(error),
+					new PgTransactionAbortedError(
+						// PostgreSQL's error stays the direct cause for the next calls.
+						lostPgCheckout(client)?.cause ?? error,
+					),
 				);
 			}
 		}
@@ -9562,8 +9651,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				);
 			} catch (cleanupErr) {
 				if (
-					isRawSqlTransactionControlError(error) &&
-					isSavepointUnavailableError(cleanupErr)
+					lostPgCheckout(client) ||
+					(isRawSqlTransactionControlError(error) &&
+						isSavepointUnavailableError(cleanupErr))
 				) {
 					throw error;
 				}
@@ -9628,6 +9718,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		arrayInput?: ArrayInputCheck,
 		nqlArrayCapture?: NqlArrayCapture,
 		markJsonNulls = false,
+		serverText = false,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],
@@ -9649,6 +9740,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				...(positional && { rowMode: 'array' as const }),
 				...(name !== undefined && { name }),
 				...(values !== undefined && { values }),
+				...(serverText && { types: { getTypeParser: () => String } }),
 			};
 			const poolOptions = isPoolClientLike(executor)
 				? undefined
@@ -9678,7 +9770,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				};
 			}
 			const submitOnClient = (client: PoolClient) => {
-				if (typeof client.getTypeParser === 'function') {
+				if (!serverText && typeof client.getTypeParser === 'function') {
 					query.types = {
 						getTypeParser(oid, format) {
 							if (
@@ -9793,20 +9885,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				return executor.query<T>(query);
 			// Text conversion and binary pools need the chosen physical client's parser.
 			// Prepared-statement replay remains governed by the caller's ownership.
-			const client = await executor.connect();
-			// While checked out, pg rejects the active query and emits a client
-			// error on transport failure. A normal pool.query handles that event.
-			const onTransportError = () => {};
-			client.on('error', onTransportError);
+			const client = await connectPgCheckout(executor);
 			let releaseError: Error | boolean | undefined;
 			try {
-				return await submitOnClient(client);
+				return await queryPgCheckout(client, () => submitOnClient(client));
 			} catch (error) {
 				releaseError = error instanceof Error ? error : true;
 				throw error;
 			} finally {
-				client.removeListener('error', onTransportError);
-				client.release(releaseError);
+				releasePgCheckout(client, releaseError);
 			}
 		};
 		if (
@@ -10185,7 +10272,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			this.explicitSchema(schema) ?? null,
 		];
 		let sql =
-			'SELECT indexname, indexdef FROM pg_indexes ' +
+			'SELECT indexname, indexdef, (SELECT i.oid::pg_catalog.text FROM pg_catalog.pg_class i ' +
+			'JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace ' +
+			'WHERE i.relname = indexname AND n.nspname = schemaname) AS id FROM pg_catalog.pg_indexes ' +
 			`WHERE tablename = $1 AND schemaname = COALESCE($2, ${RESOLVE_TABLE_SCHEMA_SQL('$1')})`;
 		if (options?.namePattern) {
 			sql += ' AND indexname LIKE $3';
@@ -10193,6 +10282,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 		sql += ' ORDER BY indexname';
 		const result = await this.executeQueryProtectingOpenTransaction<{
+			id: string;
 			indexname: string;
 			indexdef: string;
 		}>(sql, params);
@@ -10201,12 +10291,49 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const unique = /\bCREATE UNIQUE INDEX\b/i.test(def);
 			const methodMatch = /\bUSING\s+(\w+)/i.exec(def);
 			const method = methodMatch?.[1] ?? 'btree';
-			return { name: row.indexname, definition: def, unique, method };
+			return {
+				id: row.id,
+				name: row.indexname,
+				definition: def,
+				unique,
+				method,
+			};
 		});
 	}
 
 	/**
-	 * Check whether an index with the given name exists on a table.
+	 * What a caller's index name can designate: the index of that exact name, and
+	 * the one declared under it, on `table` or else anywhere in the model.
+	 */
+	private indexNameCandidates(
+		name: string,
+		schema: string | undefined,
+		table: string | undefined,
+	): {
+		readonly exact: string;
+		readonly declared?: { readonly name: string; readonly table: string };
+	} {
+		const names = this.helperDeclaredNames(schema);
+		if (table === undefined) {
+			const declared = names?.uniqueIndex(name);
+			if (declared !== undefined) return { exact: name, declared };
+		} else {
+			const declared = names?.index(table, name);
+			if (declared !== undefined)
+				return {
+					exact: name,
+					declared: {
+						name: declared,
+						table: this.helperTableName(table, schema),
+					},
+				};
+		}
+		return { exact: identifierText(catalogName(name)) };
+	}
+
+	/**
+	 * Check whether the table has an index that the name designates: the index of
+	 * that exact name, or the one declared under it.
 	 *
 	 * @param name - Index name
 	 * @param table - Table name
@@ -10218,18 +10345,119 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		schema?: string,
 	): Promise<boolean> {
 		this.requireConnection('indexExists');
-		const names = this.helperDeclaredNames(schema);
-		const physicalName =
-			names?.index(table, name) ?? identifierText(catalogName(name));
+		const { exact, declared } = this.indexNameCandidates(name, schema, table);
 		const physicalTable = this.helperTableName(table, schema);
 		const result = await this.executeQueryProtectingOpenTransaction<{
 			exists: boolean;
 		}>(
-			'SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = $1 AND tablename = $2 ' +
+			'SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_indexes WHERE indexname = ANY ($1::pg_catalog.text[]) AND tablename = $2 ' +
 				`AND schemaname = COALESCE($3, ${RESOLVE_TABLE_SCHEMA_SQL('$2')})) AS exists`,
-			[physicalName, physicalTable, this.explicitSchema(schema) ?? null],
+			[
+				[...new Set([exact, declared?.name ?? exact])],
+				physicalTable,
+				this.explicitSchema(schema) ?? null,
+			],
 		);
 		return result.rows[0]?.exists ?? false;
+	}
+
+	/**
+	 * Drop the one live index that `target` designates.
+	 * Implements TableDDLGeneratorAdapter.dropIndex.
+	 */
+	async dropIndex(
+		target: string | IndexInfo,
+		schemaName: string,
+		options?: DropIndexOptions,
+		table?: string,
+	): Promise<void> {
+		this.requireConnection('dropIndex');
+		const physicalTable =
+			table === undefined ? undefined : this.helperTableName(table, schemaName);
+		// pg_temp is the session's alias of a schema with another name.
+		const inSchema =
+			"CASE WHEN $1::pg_catalog.text = 'pg_temp' THEN n.oid = pg_catalog.pg_my_temp_schema() ELSE n.nspname = $1::pg_catalog.text END";
+		const readIndexes = (condition: string, designated: unknown) =>
+			this.executeQueryProtectingOpenTransaction<{
+				indexname: string;
+				tablename: string;
+				schemaname: string;
+				inschema: boolean;
+			}>(
+				`SELECT i.relname AS indexname, t.relname AS tablename, n.nspname AS schemaname, ${inSchema} AS inschema ` +
+					'FROM pg_catalog.pg_index x ' +
+					'JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid ' +
+					'JOIN pg_catalog.pg_class t ON t.oid = x.indrelid ' +
+					'JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace ' +
+					`WHERE ${condition} ORDER BY i.relname`,
+				[schemaName, designated],
+			);
+		if (typeof target !== 'string') {
+			const {
+				rows: [listed],
+			} = await readIndexes('i.oid = $2::pg_catalog.oid', target.id);
+			if (listed === undefined) {
+				if (options?.ifExists) return;
+				throw new InvalidOperationError(
+					'dropIndex',
+					`the listed index "${target.name}" no longer exists. Nothing was removed.`,
+				);
+			}
+			if (
+				!listed.inschema ||
+				(physicalTable !== undefined && listed.tablename !== physicalTable)
+			)
+				throw new InvalidOperationError(
+					'dropIndex',
+					`the listed index "${listed.indexname}" belongs to table "${listed.schemaname}"."${listed.tablename}", not to ${physicalTable === undefined ? `schema "${schemaName}"` : `table "${schemaName}"."${physicalTable}"`}. Nothing was removed.`,
+				);
+			await this.executeDDL(
+				generateDropIndexSQL(listed.indexname, schemaName, options),
+			);
+			return;
+		}
+		const { exact, declared } = this.indexNameCandidates(
+			target,
+			schemaName,
+			table,
+		);
+		const { rows } = await readIndexes(
+			`${inSchema} AND i.relname = ANY ($2::pg_catalog.text[])`,
+			[...new Set([exact, declared?.name ?? exact])],
+		);
+		const matches = rows.filter((row) =>
+			physicalTable === undefined
+				? row.indexname === exact || row.tablename === declared?.table
+				: row.tablename === physicalTable,
+		);
+		const [match] = matches;
+		if (match === undefined) {
+			if (options?.ifExists) return;
+			const other = declared !== undefined && declared.name !== exact;
+			const missing =
+				physicalTable === undefined
+					? `schema "${schemaName}" has no index "${exact}"${other ? `, nor "${declared.name}" on table "${declared.table}"` : ''}.`
+					: `table "${schemaName}"."${physicalTable}" has no index "${exact}"${other ? ` or "${declared.name}"` : ''}.`;
+			const elsewhere = rows.map(
+				(row) =>
+					` Table "${schemaName}"."${row.tablename}" holds the index "${row.indexname}".`,
+			);
+			throw new InvalidOperationError(
+				'dropIndex',
+				`${missing}${elsewhere.join('')} Nothing was removed.`,
+			);
+		}
+		if (matches.length > 1) {
+			const on = (name: string | undefined) =>
+				`"${name}" on table "${matches.find((row) => row.indexname === name)?.tablename}"`;
+			throw new InvalidOperationError(
+				'dropIndex',
+				`"${exact}" designates two indexes of schema "${schemaName}": ${on(exact)}, which has that exact name, and ${on(declared?.name)}, which the schema declares under it. Nothing was removed. Pass the entry that indexes.list() returns to indexes.drop().`,
+			);
+		}
+		await this.executeDDL(
+			generateDropIndexSQL(match.indexname, schemaName, options),
+		);
 	}
 
 	/**
@@ -10366,37 +10594,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					this.dialectCapabilities,
 				),
 			},
-		);
-	}
-
-	/**
-	 * Generate SQL for DROP INDEX.
-	 * Implements TableDDLGeneratorAdapter.generateDropIndex.
-	 */
-	generateDropIndex(
-		name: string,
-		schemaName: string,
-		options?: DropIndexOptions,
-	): string {
-		const names = this.helperDeclaredNames(schemaName);
-		return generateDropIndexSQL(
-			names?.uniqueIndex(name) ?? identifierText(catalogName(name)),
-			schemaName ?? this.schemaName,
-			options,
-		);
-	}
-
-	generateTableDropIndex(
-		table: string,
-		name: string,
-		schemaName: string,
-		options?: DropIndexOptions,
-	): string {
-		const names = this.helperDeclaredNames(schemaName);
-		return generateDropIndexSQL(
-			names?.index(table, name) ?? identifierText(catalogName(name)),
-			schemaName ?? this.schemaName,
-			options,
 		);
 	}
 
