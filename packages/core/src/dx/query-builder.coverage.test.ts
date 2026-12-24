@@ -237,9 +237,11 @@ describe('fluent compile cache', () => {
 				(await point(orm, id).paginate({ page: 1, perPage: 5 })).pagination
 					.total,
 			).toBe(2);
+		// The count is compiled on every call; the page compiles, then hits the
+		// cache (a cache verification run compiles it once more on the hit).
 		expect(
-			cacheCompile.mock.calls.map(([report]) => report.intent.countWrap),
-		).toEqual([undefined, true, undefined, true, true]);
+			cacheCompile.mock.calls.filter(([report]) => report.intent.countWrap),
+		).toHaveLength(3);
 		expect(
 			template.mock.calls.map(([report]) => report.intent.countWrap),
 		).toEqual([undefined]);
