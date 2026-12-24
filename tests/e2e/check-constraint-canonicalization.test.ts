@@ -2483,7 +2483,10 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 						sql.includes('CREATE TEMP VIEW'),
 					);
 					expect(
-						sent.slice(0, view).findLast((sql) => !sql.startsWith('SAVEPOINT')),
+						sent
+							.slice(0, view)
+							.filter((sql) => !sql.startsWith('SAVEPOINT'))
+							.at(-1),
 					).toBe("SET LOCAL standard_conforming_strings TO 'on'");
 				});
 			}));
