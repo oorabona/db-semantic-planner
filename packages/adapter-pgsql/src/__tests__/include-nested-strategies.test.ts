@@ -75,7 +75,6 @@ describe('#894 nested strategy refusal', () => {
 	for (const [parent, child] of [
 		['join', 'json_agg'],
 		['json_agg', 'join'],
-		['cte', 'cte'],
 	] as const) {
 		it(`refuses public ${parent}→${child} before returning SQL`, () =>
 			refuses(

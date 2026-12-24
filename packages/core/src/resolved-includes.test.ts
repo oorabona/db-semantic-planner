@@ -218,23 +218,15 @@ describe('the source recorded on each range', () => {
 		expect(execution.rootRange.source).toBe('local');
 		expect(execution.joins.map((join) => join.range.source)).toEqual(['local']);
 	});
-	it('records the generated outputs of an include as local and its scan as declared', () => {
-		const strategies = (strategy: 'cte' | 'lateral') =>
-			plan(
-				{ type: 'select', from: 'posts', include: [{ relation: 'author' }] },
-				model,
-				{
-					defaultIncludeStrategy: strategy,
-					dialectCapabilities: POSTGRESQL_CAPABILITIES,
-				},
-			).execution!.includes[0]!;
-		const cte = strategies('cte');
-		expect([
-			cte.targetRange.source,
-			cte.outputRange.source,
-			cte.cteRange?.source,
-		]).toEqual(['declared', 'local', 'local']);
-		const lateral = strategies('lateral');
+	it('records the generated output of a lateral include as local and its scan as declared', () => {
+		const lateral = plan(
+			{ type: 'select', from: 'posts', include: [{ relation: 'author' }] },
+			model,
+			{
+				defaultIncludeStrategy: 'lateral',
+				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			},
+		).execution!.includes[0]!;
 		expect([lateral.targetRange.source, lateral.outputRange.source]).toEqual([
 			'declared',
 			'local',

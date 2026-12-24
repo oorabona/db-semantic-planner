@@ -1897,7 +1897,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				const json = parseVerifyJson(result);
 
 				expect(result.stderr).toContain(
-					'Could not canonicalize one CHECK constraint',
+					'Could not canonicalize CHECK constraint "jobs_status_skipped_check" on table "jobs"',
 				);
 				expect(result.stderr).toContain(
 					'Reason: permission denied to create temporary tables',
