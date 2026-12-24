@@ -737,6 +737,7 @@ insert into copied from saved | select id`.all(),
 			});
 			const snapshots: unknown[] = [];
 			const readErrors: unknown[] = [];
+			const received: unknown[] = [];
 			const hooks = createHookManager()
 				.observeAfterQuery((context, rows) => {
 					if (context.table === 'source') snapshots.push([context.sql, rows]);
@@ -745,8 +746,8 @@ insert into copied from saved | select id`.all(),
 					if (context.table === 'source') snapshots.push([context.sql, rows]);
 				})
 				.onError((context) => {
-					if (context.table === 'source' && context.operation === 'select')
-						readErrors.push([context.phase, context.sql]);
+					readErrors.push([context.phase, context.sql]);
+					received.push(context.error);
 				});
 			const db = createOrm({
 				schema: model,
@@ -832,13 +833,19 @@ saved | select source_id`.all();
 				[aliasSql, aliasRows],
 			]);
 			sent.mockClear();
-			await expect(
-				db.nql`source | select id, weight, tags | order by weight asc, id asc | limit 2 | for update | bind saved
+			const refusal: unknown =
+				await db.nql`source | select id, weight, tags | order by weight asc, id asc | limit 2 | for update | bind saved
 update audit set label = 'touched' where id = 1 | select id | bind written
-saved | select id`.all(),
-			).rejects.toThrow(
-				'Invalid NQL binding saved.tags: cannot preserve the result order of a row-locking producer',
-			);
+saved | select id`
+					.all()
+					.catch((error: unknown) => error);
+			expect(refusal).toMatchObject({
+				message: expect.stringContaining(
+					'Invalid NQL binding saved.tags: cannot preserve the result order of a row-locking producer',
+				),
+			});
+			expect(received).toHaveLength(1);
+			expect(received[0]).toBe(refusal);
 			expect(
 				sent.mock.calls.some(([query]) =>
 					submittedSql(query)?.includes(`${scope}.source`),
@@ -898,6 +905,20 @@ saved | select id`.all(),
 				string | undefined,
 				string,
 			][] = [];
+			const received: unknown[] = [];
+			/** The rejection of a statement, which onError received once as the same object. */
+			const rejection = async (statement: Promise<unknown>) => {
+				const caught = await statement.then(
+					() => {
+						throw new Error('the statement did not fail');
+					},
+					(error: unknown) => error,
+				);
+				const reported = received.splice(0);
+				expect(reported).toHaveLength(1);
+				expect(reported[0]).toBe(caught);
+				return caught;
+			};
 			const reads: unknown[] = [];
 			const transformationFailure = new Error(
 				'guarded producer transformation failed',
@@ -929,11 +950,7 @@ saved | select id`.all(),
 						]);
 				})
 				.onError((context) => {
-					if (
-						context.operation !== 'select' ||
-						(context.table !== 'source' && context.table !== 'missing')
-					)
-						return;
+					received.push(context.error);
 					const error = context.error as Error & {
 						code?: string;
 						position?: string;
@@ -1042,17 +1059,21 @@ saved | select id`.all();
 				]);
 				await pool.query('SET array_nulls TO off');
 				resetWire();
-				await expect(saved()).rejects.toMatchObject({ code: '22P02' });
+				await expect(rejection(saved())).resolves.toMatchObject({
+					code: '22P02',
+				});
 				expect(errors.splice(0)).toStrictEqual([
 					[parsed()[2], '22P02', undefined, 'execute'],
 				]);
 				await pool.query('SET array_nulls TO on');
 				parse.mockClear();
 				await expect(
-					db.nql`missing | select id, tags | bind saved
+					rejection(
+						db.nql`missing | select id, tags | bind saved
 update audit set label = 'touched' where id = 1 | select id | bind written
 saved | select id`.all(),
-				).rejects.toMatchObject({ code: '42P01' });
+					),
+				).resolves.toMatchObject({ code: '42P01' });
 				const missingErrors = errors.splice(0);
 				expect(missingErrors).toHaveLength(1);
 				const [failedSql, code, position, phase] = missingErrors[0]!;
@@ -1073,7 +1094,9 @@ saved | select id`.all(),
 						more,
 					),
 				);
-				await expect(saved()).rejects.toMatchObject({ code: '08P01' });
+				await expect(rejection(saved())).resolves.toMatchObject({
+					code: '08P01',
+				});
 				expect(bind.mock.calls[0]?.[0]?.values).toStrictEqual([]);
 				expect(parsed()[1]).toContain('pg_catalog.pg_type');
 				expect(errors.splice(0)).toStrictEqual([
@@ -1085,7 +1108,7 @@ saved | select id`.all(),
 				});
 				connection.prependOnceListener('dataRow', rejectedTypeList);
 				try {
-					await expect(saved()).rejects.toThrow();
+					await expect(rejection(saved())).resolves.toBeInstanceOf(Error);
 					expect(rejectedTypeList).toHaveBeenCalledTimes(1);
 					expect(errors.splice(0)).toStrictEqual([
 						[parsed()[0], undefined, undefined, 'execute'],
@@ -1100,10 +1123,12 @@ saved | select id`.all(),
 				});
 				resetWire();
 				await expect(
-					db.nql`source | where id = ${{ toPostgres: serialize }} | select id, tags | bind saved
+					rejection(
+						db.nql`source | where id = ${{ toPostgres: serialize }} | select id, tags | bind saved
 update audit set label = 'touched' where id = 1 | select id | bind written
 saved | select id`.all(),
-				).rejects.toBe(invalidValue);
+					),
+				).resolves.toBe(invalidValue);
 				expect(serialize).toHaveBeenCalledTimes(1);
 				expect(parsed()).toHaveLength(3);
 				expect(parsed()[2]).toContain(guardedInput);
@@ -1112,7 +1137,7 @@ saved | select id`.all(),
 				]);
 				resetWire();
 				failTransformation = true;
-				await expect(saved()).rejects.toBe(transformationFailure);
+				await expect(rejection(saved())).resolves.toBe(transformationFailure);
 				failTransformation = false;
 				expect(completed).toContain('SELECT 1');
 				expect(parsed()[2]).toContain(guardedInput);
@@ -1121,7 +1146,9 @@ saved | select id`.all(),
 				]);
 				await pool.query('SET array_nulls TO off');
 				resetWire();
-				await expect(ordinary.all()).rejects.toMatchObject({ code: '22P02' });
+				await expect(rejection(ordinary.all())).resolves.toMatchObject({
+					code: '22P02',
+				});
 				expect(frameCounts()).toStrictEqual([3, 2, 3, 2]);
 				expect(completed).toStrictEqual(['SELECT 1']);
 				expect(errors.splice(0)).toStrictEqual([
@@ -2363,7 +2390,9 @@ insert into copied from saved | select id`.all(),
 					copied: { id, first_cell: cell, second_cell: cell },
 				});
 				const failures: unknown[] = [];
+				const received: unknown[] = [];
 				const hooks = createHookManager().onError((context) => {
+					received.push(context.error);
 					failures.push([
 						context.operation,
 						context.phase,
@@ -2423,9 +2452,16 @@ update source set label = 'touched' where id = 1 | select id | bind touched
 insert into copied from saved | select id`
 							: db.nql`update source set label = 'touched' where id = 1 | select id, first_cell, second_cell | bind saved
 insert into copied from saved | select id`;
-					await expect(copy.all()).rejects.toThrow(
-						`Invalid NQL binding saved.${missing === 'field' ? 'first_cell' : 'second_cell'}: cannot read PostgreSQL array text from the producer projection`,
-					);
+					const refusal: unknown = await copy
+						.all()
+						.catch((error: unknown) => error);
+					expect(refusal).toMatchObject({
+						message: expect.stringContaining(
+							`Invalid NQL binding saved.${missing === 'field' ? 'first_cell' : 'second_cell'}: cannot read PostgreSQL array text from the producer projection`,
+						),
+					});
+					expect(received).toHaveLength(1);
+					expect(received[0]).toBe(refusal);
 					expect(modified).toHaveBeenCalledTimes(1);
 					expect(described).toHaveBeenCalledTimes(missing === 'field' ? 1 : 0);
 					// The private column is in the text sent, not in the compiled one.

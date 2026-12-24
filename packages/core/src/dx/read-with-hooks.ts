@@ -185,7 +185,7 @@ export async function runReadWithHooks<R, TRow = unknown>(
 		const result = prepared.result ? prepared.result(rows) : rows;
 
 		phase = 'hydrate';
-		await prepared.finish?.(rows);
+		if (prepared.finish) await prepared.finish(rows);
 
 		phase = 'afterQuery';
 		const afterCtx: QueryHookContext = {

@@ -129,9 +129,11 @@ export type MutationHookContext<T = unknown> = {
  * - `beforeQuery`, `beforeMutation`: a before hook, or the check of the context
  *   it returned
  * - `prepare`: planning or compiling the statement
- * - `execute`: running it, or reading the rows it returned
+ * - `execute`: running it, decoding the rows the server returned included
  * - `hydrate`: adding the included relations to the rows of a read
- * - `afterQuery`, `afterMutation`: an after hook; the statement had completed
+ * - `afterQuery`: an after hook; the read had completed
+ * - `afterMutation`: an after hook, or reading the list it returned; the
+ *   statement had completed
  *
  * `stream().throw(error)` also reports `afterQuery`, whether or not the read
  * had started.
@@ -248,8 +250,8 @@ export type ObserverErrorHandler = (
 
 /** @internal Normalize unknown thrown values without allowing coercion to throw. */
 export function normalizeHookError(error: unknown): Error {
-	if (error instanceof Error) return error;
 	try {
+		if (error instanceof Error) return error;
 		return new Error(String(error), { cause: error });
 	} catch {
 		return new Error('Unknown hook error', { cause: error });

@@ -1390,22 +1390,19 @@ describe('Error Handling Integration (SC-10 to SC-12)', () => {
 			// Arrange
 			const adapter = createSpyAdapterForHooks([]);
 			// Make execute throw to simulate a DB error
-			adapter._spies.execute.mockRejectedValueOnce(
-				new Error('connection refused'),
-			);
+			const refused = new Error('connection refused');
+			adapter._spies.execute.mockRejectedValueOnce(refused);
 			const onErrorSpy = vi.fn((ctx: ErrorHookContext) => ctx.error);
 			const hooks = createHookManager().onError(onErrorSpy as never);
 			const orm = createOrm({ schema: testSchema, adapter, hooks });
 
 			// Act & Assert
-			await expect(orm.select('users').all()).rejects.toThrow(
-				'connection refused',
-			);
+			await expect(orm.select('users').all()).rejects.toBe(refused);
 			expect(onErrorSpy).toHaveBeenCalledOnce();
 			const ctx = onErrorSpy.mock.calls[0]![0];
 			expect(ctx.table).toBe('users');
 			expect(ctx.operation).toBe('select');
-			expect(ctx.error.message).toBe('connection refused');
+			expect(ctx.error).toBe(refused);
 			expect(ctx.phase).toBe('execute');
 			expect(ctx.sql).toBe('SELECT "users".* FROM "users"');
 		});
@@ -1720,6 +1717,7 @@ describe('Edge Cases (SC-16 to SC-22)', () => {
 
 			await expect(orm.select('users').exists()).resolves.toBe(true);
 
+			expect(afterContexts).toHaveLength(2);
 			for (const ctx of afterContexts) {
 				expect(ctx.table).toBe('users');
 				expect(ctx.inTransaction).toBeUndefined();
@@ -3909,7 +3907,10 @@ describe('Statement read hooks', () => {
 	it('routes failures to onError by phase', async () => {
 		const seen: string[] = [];
 		const calls: string[] = [];
+		const received: Error[] = [];
+		const lost = new Error('connection lost');
 		const onError = (ctx: { phase: string; sql?: string; error: Error }) => {
+			received.push(ctx.error);
 			seen.push(
 				`${ctx.phase}:${String(JSON.stringify(ctx.sql))}:${ctx.error.message}`,
 			);
@@ -3922,7 +3923,7 @@ describe('Statement read hooks', () => {
 				(adapter as unknown as { execute: unknown }).execute = vi.fn(
 					async () => {
 						calls.push('execute-failed');
-						throw new Error('connection lost');
+						throw lost;
 					},
 				);
 			const orm = ormOf(adapter, hooks);
@@ -4001,6 +4002,8 @@ describe('Statement read hooks', () => {
 			'observe-ok',
 			'after-first',
 		]);
+		expect(received).toHaveLength(3);
+		expect(received[1]).toBe(lost);
 		expect(seen).toEqual([
 			'beforeQuery:undefined:before failed',
 			'execute:"A:setop":connection lost',
@@ -4031,7 +4034,7 @@ describe('onError stages', () => {
 			readonly hooks?: (
 				manager: ReturnType<typeof createHookManager>,
 			) => ReturnType<typeof createHookManager>;
-			readonly onHookError?: () => 'continue' | 'abort';
+			readonly onHookError?: HookErrorHandler;
 		} = {},
 	) {
 		const log: string[] = [];
@@ -4358,11 +4361,20 @@ describe('onError stages', () => {
 		]);
 		expect(refused.log).toEqual(['before', 'onError']);
 
-		const continued = setup({
-			hooks: refusedReturn,
-			onHookError: () => 'continue',
+		const compiledBefore: number[] = [];
+		const onHookError = vi.fn((_error: Error): 'continue' => {
+			compiledBefore.push(
+				continued.log.filter((entry) => entry === 'compile').length,
+			);
+			return 'continue';
 		});
+		const continued = setup({ hooks: refusedReturn, onHookError });
 		await continued.insert();
+		expect(onHookError).toHaveBeenCalledOnce();
+		expect(onHookError.mock.calls[0]?.[0]).toMatchObject({
+			message: expect.stringContaining('schemaName'),
+		});
+		expect(compiledBefore).toEqual([0]);
 		expect(continued.errors).toEqual([]);
 		expect(continued.log).toEqual(['before', 'compile', 'execute']);
 	});
@@ -4412,6 +4424,20 @@ describe('onError stages', () => {
 		},
 	);
 
+	it('reports a thrown value that cannot be inspected', async () => {
+		const { proxy, revoke } = Proxy.revocable({}, {});
+		revoke();
+		const { exists, errors } = setup({
+			compile: () => {
+				throw proxy;
+			},
+		});
+		const caught = await exists().catch((error: unknown) => error);
+		expect(errors.map(stage)).toStrictEqual([{ phase: 'prepare' }]);
+		expect(errors[0]?.error.message).toBe('Unknown hook error');
+		expect(caught === errors[0]?.error).toBe(true);
+	});
+
 	it('keeps the stage and SQL of statements that fail while others run', async () => {
 		const unplanned = new Error('compile failed');
 		const lost = new Error('connection lost');
@@ -4444,10 +4470,13 @@ describe('onError stages', () => {
 		for (const outcome of running) expect(await outcome).toBe(lost);
 
 		expect(errors[0]?.error).toBe(unplanned);
-		expect(errors.map(stage)).toStrictEqual([
-			{ phase: 'prepare' },
-			{ phase: 'execute', sql: 'set operation' },
-			{ phase: 'execute', sql: INSERT },
-		]);
+		expect(errors.map(stage)[0]).toStrictEqual({ phase: 'prepare' });
+		expect(errors).toHaveLength(3);
+		expect(new Set(errors.slice(1).map(stage))).toStrictEqual(
+			new Set([
+				{ phase: 'execute', sql: 'set operation' },
+				{ phase: 'execute', sql: INSERT },
+			]),
+		);
 	});
 });

@@ -752,7 +752,7 @@ describe('NQL mutation hook lifecycle', () => {
 
 		await expect(
 			orm.nql<unknown>`insert into users set name = ${'Alice'}`.run(),
-		).rejects.toThrow('transformed NQL mutation error');
+		).rejects.toBe(transformed);
 		expect(errors).toEqual([
 			expect.objectContaining({
 				table: 'users',
@@ -1946,6 +1946,7 @@ active_users | select id, name`.all();
 		const db = createParamTestSchema();
 		// Hooks and the driver write to one log, in call order.
 		const calls: string[] = [];
+		const lost = new Error('connection lost');
 		const read = (
 			hooks: ReturnType<typeof createHookManager>,
 			fail = false,
@@ -1954,14 +1955,16 @@ active_users | select id, name`.all();
 			const execute = adapter.execute;
 			adapter.execute = (async (query: CompiledQuery) => {
 				calls.push(fail ? 'execute-failed' : 'execute');
-				if (fail) throw new Error('connection lost');
+				if (fail) throw lost;
 				return execute?.(query);
 			}) as unknown as NonNullable<Adapter['execute']>;
 			return createOrm({ schema: db, adapter, hooks })
 				.nql`users | select id`.all();
 		};
 		const seen: string[] = [];
+		const received: Error[] = [];
 		const onError = (ctx: { phase: string; sql?: string; error: Error }) => {
+			received.push(ctx.error);
 			seen.push(
 				`${ctx.phase}:${String(JSON.stringify(ctx.sql))}:${ctx.error.message}`,
 			);
@@ -2027,9 +2030,11 @@ active_users | select id, name`.all();
 					.onError(onError),
 			),
 		).rejects.toThrow('after failed');
-		await expect(
-			read(createHookManager().onError(onError), true),
-		).rejects.toThrow('connection lost');
+		await expect(read(createHookManager().onError(onError), true)).rejects.toBe(
+			lost,
+		);
+		expect(received[1]).toBe(lost);
+		expect(received[3]).toBe(lost);
 		// No execution after a failing beforeQuery; no observer or afterQuery
 		// after a failed execution; the observers and the failing afterQuery
 		// after a successful one, the later afterQuery skipped.
