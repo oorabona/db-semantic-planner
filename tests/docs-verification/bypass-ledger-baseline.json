@@ -232,8 +232,8 @@
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/upgrading.md": {
-			"explicit-skip": 11,
-			"real-db-only": 10,
+			"explicit-skip": 12,
+			"real-db-only": 11,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/why-dbsp.md": {

@@ -32,6 +32,7 @@ the published release returns for the same code.
 | filters an include with a typed path in a query that also has a `.join()` with `on` | `orm.tables.` inside `include(` | [include filters](#a-typed-path-in-the-where-of-an-include-reads-the-include-of-its-relation) |
 | reads `ctx.phase` in an `onError` hook | `onError(` | [`onError` phases](#onerror-receives-the-stage-that-failed) |
 | calls `listAncestors()` or `listDescendants()` on a table with two self-references | `listAncestors(`, `listDescendants(` | [hierarchy shortcuts](#listancestors-and-listdescendants-follow-the-parentid-you-give) |
+| reads `pagination.total` of a `paginate()` on a distinct, grouped, joined or inner-include read, or under a `beforeQuery` hook | `paginate(` | [paginate totals](#a-paginate-total-counts-the-rows-the-read-returns) |
 | reads its schema from the database, and a foreign key references a unique `id` column that is not the primary key | `getSchemaFromDb(`, `introspect(` | [introspected foreign keys](#an-introspected-foreign-key-joins-the-column-it-references) |
 
 <!-- One row per change below, in the same order: the most common uses first, then the writes that reach other rows. -->
@@ -659,6 +660,74 @@ try {
 
 **Find it:** `listAncestors(` and `listDescendants(` on a table with more than one self-reference.
 
+### A `paginate()` total counts the rows the read returns
+
+`paginate()` now counts the page's own read, after the `beforeQuery` hooks and the default filters, without its
+`limit` and `offset` ([#1956](https://github.com/oorabona/db-semantic-planner/pull/1956)). Before, it rebuilt a
+count of its own, which counted other rows for a distinct, grouped, joined or inner-include read and for a read a
+hook had changed. `total`, `totalPages` and `hasNextPage` change with it.
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+await orm.select('staff').columns(['office']).distinct().orderBy('office').paginate({ page: 1, perPage: 2 });
+// before: total 5, the rows of the table; all() returns 3
+// now:    total 3
+```
+
+::: details Complete example, run against PostgreSQL
+
+```typescript
+// doctest: real-db-only — reads real rows
+import { createOrm, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_paginate;
+  CREATE TABLE upgrade_paginate.staff (id integer PRIMARY KEY, name text NOT NULL, office integer);
+  INSERT INTO upgrade_paginate.staff VALUES (1, 'Ada', 1), (2, 'Bob', 1), (3, 'Cid', 2), (4, 'Dan', NULL), (5, 'Eve', 1);
+`);
+try {
+  const db = schema({
+    staff: { id: { type: 'integer', primaryKey: true }, name: 'text', office: { type: 'integer', nullable: true } },
+  });
+  const orm = createOrm({ schema: db, adapter: createPgAdapter(pool) }).withSchema('upgrade_paginate');
+  const offices = orm.select('staff').columns(['office']).distinct().orderBy('office');
+  expect(await offices.all()).toHaveLength(3);
+  expect((await offices.paginate({ page: 1, perPage: 2 })).pagination).toEqual({
+    page: 1,
+    perPage: 2,
+    total: 3,
+    totalPages: 2,
+    hasNextPage: true,
+    hasPrevPage: false,
+  });
+  const grouped = orm.select('staff').columns(['office']).groupBy(['office']).orderBy('office');
+  expect((await grouped.paginate({ page: 1, perPage: 2 })).pagination.total).toBe(3);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_paginate CASCADE');
+  await pool.end();
+}
+```
+
+:::
+
+| Read, five rows, offices 1, 1, 2, NULL, 1 | `total` before | `total` now |
+|---|---|---|
+| `.columns(['office']).distinct()` | 5 | 3 |
+| `.columns(['office']).groupBy(['office'])` | PostgreSQL error `42803` | 3 |
+| a `beforeQuery` hook keeping four rows, and `.join('office')` that keeps three | 4 | 3 |
+| a hook keeping four rows, with `groupBy(['office'])` | PostgreSQL error `42803` | 3 |
+| `.forUpdate()` | PostgreSQL error: `FOR UPDATE is not allowed with aggregate functions` | 5; the page is locked, the count is not |
+
+The count runs the hooks again: a `beforeQuery` hook that filters only reads with a `limit` reaches the page and not
+the total. A read with an inner include now counts through its join, which costs more than the old count of the
+wrong rows: 437 ms against 196 ms on 2,000,000 rows.
+
+**Find it:** `paginate(` on a read with `.distinct()`, `.distinctOn()`, `groupBy(`, `.join(`, an inner include, or
+with `beforeQuery` hooks on the ORM.
+
 ### An introspected foreign key joins the column it references
 
 In a schema read with `getSchemaFromDb()` or `introspect()`, a foreign key that references a unique column named
@@ -896,6 +965,9 @@ For temporal keys: `pg_get_constraintdef(oid) LIKE '%PERIOD%'` with `contype = '
 | Foreign keys ([#1918](https://github.com/oorabona/db-semantic-planner/pull/1918), [#1810](https://github.com/oorabona/db-semantic-planner/pull/1810)) | typed `number \| string` | typed as the column they reference, for example `bigint` or `boolean` | `ref(` to a key that is not an integer |
 | Column options chosen at run time ([#1810](https://github.com/oorabona/db-semantic-planner/pull/1810)) | typed with one choice | typed with every choice, `null` included | `nullable`, `js`, `type` or `references` that are not literals |
 | Foreign key attributes that PostgreSQL has no key for ([#1917](https://github.com/oorabona/db-semantic-planner/pull/1917)) | accepted | `schema()` and `createPgPhysicalModel()` refuse them, for example `deferred: true` with `deferrable: false`, or `onDeleteColumns` without `onDelete: 'SET NULL'` or `'SET DEFAULT'`; the message says what to write | `deferred:`, `onDeleteColumns:` in `ref(` |
+| `paginate()` with an adapter that does not count reads ([#1956](https://github.com/oorabona/db-semantic-planner/pull/1956)) | counted with raw SQL | throws `InvalidOperationError` before the page read; use the adapter released with it, or `paginate({ withCount: false })` | an adapter you implement |
+| An `afterQuery` hook that replaces the rows of the `paginate()` count ([#1956](https://github.com/oorabona/db-semantic-planner/pull/1956)) | no check | they must be one row with a whole non-negative `_count`, else `paginate()` throws | `afterQuery` hooks that replace rows |
+| A `beforeQuery` hook that turns the `paginate()` count into an exists read ([#1956](https://github.com/oorabona/db-semantic-planner/pull/1956)) | no check | refused | hooks that set `existsWrap` |
 | `js: 'number'` on a value it cannot hold exactly ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | no such option | throws `RangeError` | `js: 'number'` |
 
 ### `@dbsp/nql`
