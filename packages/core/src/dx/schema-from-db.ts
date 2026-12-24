@@ -2,13 +2,11 @@
  * Read a schema from the database when the program starts.
  */
 
+import type { DbCasing, IntrospectionResult, ModelIR } from '@dbsp/types';
 import type {
-	DbCasing,
 	IntrospectionOptions,
-	IntrospectionResult,
-	ModelIR,
 	SchemaTranslationAnswers,
-} from '@dbsp/types';
+} from '@dbsp/types/internal';
 import {
 	casingChanges,
 	introspectionWarnings,

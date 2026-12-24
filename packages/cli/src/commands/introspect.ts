@@ -87,7 +87,7 @@ export const introspectCommand = new Command('introspect')
 						schema: options.schemaName,
 						...(excludePatterns ? { exclude: excludePatterns } : {}),
 						...(includePatterns ? { include: includePatterns } : {}),
-						catalogNames: options.dbCasing !== 'preserve',
+						catalogNames: options.dbCasing === 'snake_case',
 					});
 
 					// Report what we found

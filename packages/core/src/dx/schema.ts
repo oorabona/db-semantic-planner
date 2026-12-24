@@ -24,15 +24,11 @@ import type { DbCasing } from '../adapter.js';
 import { copyDeclaredExtensions } from '../extension-declaration.js';
 import {
 	describeForeignKeyProblem,
-	type ForeignKeyAttributes,
 	foreignKeyAttributeProblem,
 	foreignKeyAttributeTypeProblem,
 	statedForeignKeyAttributes,
 } from '../foreign-key-attributes.js';
-import {
-	readForeignKeyName,
-	recordForeignKeyName,
-} from '../foreign-key-name.js';
+import { recordForeignKeyName } from '../foreign-key-name.js';
 import { ModelIRImpl } from '../model-impl.js';
 import type {
 	CheckConstraintIR,

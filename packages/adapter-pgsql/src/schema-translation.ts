@@ -1,16 +1,14 @@
-import type { SchemaTranslationAnswers } from '@dbsp/types';
+import type { SchemaTranslationAnswers } from '@dbsp/types/internal';
 import { generateCreateIndex } from './ddl/ddl-generator.js';
-import { getNamingPluginForDbCasing } from './naming-plugin.js';
-import { truncatePgIdentifier } from './physical-model/automatic-indexes.js';
 import {
+	pgDatabaseName,
 	pgPrimaryKeyName,
 	pgUniqueConstraintName,
 } from './physical-model/index.js';
 
 /** What core asks PostgreSQL's adapter to translate an introspected model. */
 export const pgSchemaTranslationAnswers: SchemaTranslationAnswers = {
-	databaseName: (name, casing) =>
-		truncatePgIdentifier(getNamingPluginForDbCasing(casing).toDatabase(name)),
+	databaseName: pgDatabaseName,
 	primaryKeyName: pgPrimaryKeyName,
 	uniqueConstraintName: pgUniqueConstraintName,
 	indexRefusal(table, index) {

@@ -72,7 +72,6 @@ import type {
 	PlanReport,
 	QueryIntent,
 	RecursivePlanReport,
-	SchemaTranslationAnswers,
 	SetOperationIntent,
 	TableIR,
 	TransactionBeginOptions,
@@ -89,6 +88,7 @@ import {
 	compiledQueryFromProjection,
 	requiresUnnamedCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
+import type { SchemaTranslationAnswers } from '@dbsp/types/internal';
 import {
 	type ConnectionAvailability,
 	cursorSlotsOf,

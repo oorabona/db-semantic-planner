@@ -2428,16 +2428,18 @@ void dbSchema.tables.parents.child;
 					EMPLOYEES,
 					casing,
 				);
+				const bob = { [first]: 'Bob', [department]: 1 };
+				const transfer: Record<string, unknown> = { [department]: 2 };
 				for (const { model } of await both()) {
 					await pool.query(`DELETE FROM "${source}".employees WHERE id > 10`);
 					const orm = connect(model);
 					await orm
 						.insert('employees')
-						.values({ id: 11, [first]: 'Bob', [department]: 1 })
+						.values({ id: 11, ...bob } as Record<string, unknown>)
 						.execute();
 					await orm
 						.update('employees')
-						.set({ [department]: 2 })
+						.set(transfer)
 						.where(eq(first, 'Bob'))
 						.execute();
 					expect(

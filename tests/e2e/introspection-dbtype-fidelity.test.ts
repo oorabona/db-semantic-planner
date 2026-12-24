@@ -312,11 +312,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 			const insert = (id: number, types: readonly string[]) =>
 				orm.insert(table).from(batch(id, types));
 			const upsert = (id: number, types: readonly string[]) =>
-				orm
-					.upsert(table)
-					.from(batch(id, types))
-					.onConflict(['id'])
-					.doNothing();
+				orm.upsert(table).from(batch(id, types)).onConflict(['id']).doNothing();
 			const bare = [PUBLIC_ENUM_TYPE, 'dbsp_285_short'];
 			const qualified = bare.map((type) => `public.${type}`);
 			const body = (schema: string) =>

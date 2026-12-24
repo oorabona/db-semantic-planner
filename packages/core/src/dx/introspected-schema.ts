@@ -11,11 +11,11 @@ import type {
 	IndexIR,
 	IntrospectionResult,
 	ModelIR,
-	SchemaTranslationAnswers,
 	SequenceIR,
 	TableIR,
 	UniqueConstraintIR,
 } from '@dbsp/types';
+import type { SchemaTranslationAnswers } from '@dbsp/types/internal';
 import { getNamingPluginForDbCasing } from '@dbsp/types/internal';
 import { statedForeignKeyAttributes } from '../foreign-key-attributes.js';
 import { copyForeignKeyName, readForeignKeyName } from '../foreign-key-name.js';
