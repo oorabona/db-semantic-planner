@@ -267,7 +267,12 @@ function canonicalTypeName(typeName: string): string {
 		return `${withoutQuotes(qualified.schema)}.${withoutQuotes(qualified.name)}`;
 	// Alone, a quoted name can differ from the keyword: "char" is not char.
 	const name = withoutQuotes(base);
-	return isPgBuiltInTypeName(name) ? base : name;
+	return isPgBuiltInTypeName(name) ||
+		isPgKeywordType(name) ||
+		name === 'nchar' ||
+		name === 'dec'
+		? base
+		: name;
 }
 
 function canonicalizeDbType(type: string): string {

@@ -628,6 +628,18 @@ describe('db-type utilities', () => {
 		['"a.b".status', 'a.b', false],
 		['"char"', 'char', false],
 		['"text"', 'text', false],
+		['"nchar"', 'nchar', false],
+		['"dec"', 'dec', false],
+		['"decimal"', 'decimal', false],
+		['"int"', 'int', false],
+		['"real"', 'real', false],
+		['"float"', 'float', false],
+		['"serial"', 'serial', false],
+		['"bigserial"', 'bigserial', false],
+		['"varchar"', 'varchar', false],
+		['"bit"', 'bit', false],
+		['"interval"', 'interval', false],
+		['"timestamp"', 'timestamp', false],
 	])(
 		'compares %s with %s as PostgreSQL reads the names',
 		(left, right, equal) => {
