@@ -50,7 +50,6 @@ const symbolsDb = schema({
 const symbolsOrm = createOrm({
 	schema: symbolsDb,
 	adapter: createPgCompileOnlyAdapter({ model: symbolsDb.model }),
-	suppressDxWarnings: true,
 });
 
 // ---------------------------------------------------------------------------
@@ -276,7 +275,6 @@ describe('fullTextSearch and textScore leaves (ADR 0011 delivery 6)', () => {
 	const orm = createOrm({
 		schema: d6Db,
 		adapter: createPgCompileOnlyAdapter({ model: d6Db.model }),
-		suppressDxWarnings: true,
 	});
 	const posts = orm.tables.posts;
 	const one = [{ name: 'title', boost: 2 }];
@@ -449,7 +447,6 @@ describe('the left operand of @@@ (#1084)', () => {
 	const o = createOrm({
 		schema: db,
 		adapter: createPgCompileOnlyAdapter({ model: db.model }),
-		suppressDxWarnings: true,
 	});
 	const P = o.tables.posts;
 	const out = (
@@ -497,7 +494,6 @@ describe('the left operand of @@@ (#1084)', () => {
 		const j = createOrm({
 			schema: joined,
 			adapter: createPgCompileOnlyAdapter({ model: joined.model }),
-			suppressDxWarnings: true,
 		});
 		const fromJoin = () =>
 			j.select('users').join('posts', {
@@ -564,7 +560,6 @@ describe('the left operand of @@@ (#1084)', () => {
 			const so = createOrm({
 				schema: self,
 				adapter: createPgCompileOnlyAdapter({ model: self.model }),
-				suppressDxWarnings: true,
 			});
 			expect(
 				so
@@ -678,7 +673,6 @@ describe('the left operand of @@@ (#1084)', () => {
 		const n = createOrm({
 			schema: nested,
 			adapter: createPgCompileOnlyAdapter({ model: nested.model }),
-			suppressDxWarnings: true,
 		});
 		const correlated = (operand: string) =>
 			n

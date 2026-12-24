@@ -593,12 +593,10 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 	const plain = createOrm({
 		schema: plainDb,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	const filtered = createOrm({
 		schema: filteredDb,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	const orms = [
 		['plain', plain],
@@ -1217,7 +1215,6 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 			const o = createOrm({
 				schema: schema(tables, undefined, { defaultFilters: { users: c } }),
 				adapter: createPgCompileOnlyAdapter(),
-				suppressDxWarnings: true,
 			});
 			const expected = {
 				sql: 'SELECT users.* FROM users WHERE users.id = $1 GROUP BY users.id HAVING users.id = $2',
@@ -1420,7 +1417,6 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 		const editedOrm = createOrm({
 			schema: editedDb,
 			adapter: createPgCompileOnlyAdapter(),
-			suppressDxWarnings: true,
 		});
 		const joined = () =>
 			editedOrm.select('posts').join('author').join('editor');
@@ -1564,7 +1560,6 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 			const o = createOrm({
 				schema: db,
 				adapter: createPgCompileOnlyAdapter(),
-				suppressDxWarnings: true,
 			});
 			const c = eq('author.name', 'x');
 			const filter = (alias: string) =>
@@ -2273,7 +2268,6 @@ describe('@@@ in HAVING (#1084)', () => {
 	const o = createOrm({
 		schema: db,
 		adapter: createPgCompileOnlyAdapter({ model: db.model }),
-		suppressDxWarnings: true,
 	});
 	it('@@@ follows the HAVING aggregate-alias precedence', () => {
 		const having = (operator: string) =>

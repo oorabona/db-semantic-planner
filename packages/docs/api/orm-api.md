@@ -862,13 +862,12 @@ orm.select('products')
 
 ```typescript
 // doctest: skip — exec-only operation; requires a real PostgreSQL connection (products table not in default preamble schema)
-import { subquery, outerRef } from '@dbsp/core';
+import { eq, gt, outerRef, subquery } from '@dbsp/core';
 
 // Correlated subquery: products with above-average price in their category
 orm.select('products')
   .where(gt('price',
     subquery('products')
-      .select('avgPrice')
       .where(eq('categoryId', outerRef('categoryId')))
       .avg('price')
   ))
@@ -895,14 +894,14 @@ Use a subquery as a computed column in SELECT.
 
 ```typescript
 // doctest: skip — exec-only (uses `await orm.select(...).all()`); see compile-only `.asExpr()` example near the bottom of this file for a runnable variant
-import { subquery, eq } from '@dbsp/core';
+import { eq, outerRef, subquery } from '@dbsp/core';
 
 // Count posts per user as a computed column
 const users = await orm.select('users')
   .columns([
     'id',
     'name',
-    subquery('posts').count().where(eq('authorId', outerRef('id'))).asExpr('post_count')
+    subquery('posts').where(eq('authorId', outerRef('id'))).count().asExpr('post_count')
   ])
   .all();
 // SQL: SELECT id, name, (SELECT count(*) FROM posts WHERE author_id = users.id) AS post_count FROM users
@@ -1362,7 +1361,7 @@ All errors have a `code` property for programmatic handling and a `name` propert
 | `AmbiguousRelationError` | `DBSP_E003` | Strict mode + ambiguous relation |
 | `RelationNotFoundError` | `DBSP_E004` | Requested relation doesn't exist |
 | `InvalidOperationError` | `DBSP_E005` | Malformed operation |
-| `UnsafeOperationError` | `DBSP_E006` | `update()`/`delete()` without WHERE |
+| `UnsafeOperationError` | `DBSP_E006` | `update()`/`delete()` without WHERE, or an update/delete intent given to `PgAdapter` with neither `where` nor `allowAll: true` |
 | `TableNotFoundError` | `DBSP_E007` | Table not in schema |
 | `ColumnNotFoundError` | `DBSP_E008` | Column not on table |
 

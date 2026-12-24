@@ -147,7 +147,6 @@ it('carries a joined composite type through a flat NQL binding (#1412)', async (
 			adapter: createPgAdapter(client, {
 				borrowedClient: true,
 			}),
-			suppressDxWarnings: true,
 		});
 		const read = orm.nql`users | select id, posts.pair as pairs | flat | bind p
 p | where pairs = ${'(1,hi)'} | select id`;
@@ -2330,7 +2329,6 @@ rr | select *`.all(),
 		const orm = createOrm({
 			schema: db,
 			adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
-			suppressDxWarnings: true,
 		});
 		await pool.query(`
 			CREATE TABLE ${SCHEMA}.categories (id int4, name text);
@@ -3671,7 +3669,6 @@ describe('characterisation: values read through local relations (#1237)', () => 
 			orm: createOrm({
 				schema: localSchema,
 				adapter,
-				suppressDxWarnings: true,
 			}) as any,
 		};
 	};
@@ -3712,7 +3709,6 @@ describe('characterisation: values read through local relations (#1237)', () => 
 				schemaName: LOCAL,
 				...(dbCasing !== undefined && { dbCasing }),
 			}),
-			suppressDxWarnings: true,
 		}) as any;
 	};
 
@@ -3787,7 +3783,6 @@ authors | select *`.all(),
 		const orm = createOrm({
 			schema: partialSchema,
 			adapter,
-			suppressDxWarnings: true,
 		}) as any;
 		const root = await orm.select('authors').columns(['*']).all();
 		expect(root[0]).toMatchObject({ extra: 'server-extra' });
@@ -3931,7 +3926,6 @@ articles | select title as "author.rootValue", author.*`.all();
 			const orm = createOrm({
 				model,
 				adapter: createPgAdapter(client, { borrowedClient: true, model }),
-				suppressDxWarnings: true,
 			}) as any;
 			const read = orm.nql`with p03_open_authors as (p03_open_authors | select *)
 p03_open_articles | select title, author.*, author.profile.*`;
@@ -4106,7 +4100,6 @@ articles | select title, author.* | flat`.all(),
 		const orm = createOrm({
 			schema: localSchema,
 			adapter,
-			suppressDxWarnings: true,
 		}) as any;
 		const parsed = compileNql(
 			'with snake_authors as (snake_authors | select *)\nsnake_articles | select author.*',
@@ -4146,7 +4139,6 @@ snake_articles | select author.*`.all(),
 			const orm = createOrm({
 				schema: definition,
 				adapter: createPgAdapter(client, { borrowedClient: true }),
-				suppressDxWarnings: true,
 			}) as any;
 			const rows =
 				await orm.nql`with p03_proto_authors as (p03_proto_authors | select *)
@@ -4180,7 +4172,6 @@ p03_proto_articles | select author.*, author.name`.all();
 			const orm = createOrm({
 				schema: localSchema,
 				adapter,
-				suppressDxWarnings: true,
 			}) as any;
 			const flatRead = orm.nql`with snake_authors as (snake_authors | select *)
 snake_articles | select author.* | flat`;
@@ -4246,7 +4237,6 @@ articles | select author.*, editor.* | flat`.all(),
 			const orm = createOrm({
 				schema: definition,
 				adapter: createPgAdapter(client, { borrowedClient: true }),
-				suppressDxWarnings: true,
 			}) as any;
 			const read = orm.nql`with p03_join_alpha as (p03_join_alpha | select *), p03_join_beta as (p03_join_beta | select *)
 p03_join_root | select alpha.*, beta.* | flat`;
@@ -4398,7 +4388,6 @@ articles | select title, author.* | flat`.all();
 			const orm = createOrm({
 				model,
 				adapter: new OptionAdapter(pool, { model, schemaName: LOCAL }),
-				suppressDxWarnings: true,
 			}) as any;
 			return selection === 'author.*'
 				? orm.nql`with authors as (authors | select id, lower)
@@ -5037,7 +5026,6 @@ describe('read type of expression outputs (#1733)', () => {
 				model: readsSchema.model,
 				schemaName: READS,
 			}),
-			suppressDxWarnings: true,
 		});
 	const orm = async (): Promise<any> => ormOn(await getTestPool());
 	/** A pool whose parser lookup is `override`, or the standard one. */
@@ -5285,7 +5273,6 @@ describe('read type of expression outputs (#1733)', () => {
 						model: readsSchema.model,
 						schemaName: READS,
 					}),
-					suppressDxWarnings: true,
 					hooks: createHookManager().afterQuery(
 						<R>(_ctx: unknown, rows: R): R => {
 							seen.push(structuredClone(rows));

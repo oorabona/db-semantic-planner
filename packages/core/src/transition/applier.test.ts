@@ -15,6 +15,7 @@ import type {
 	SemanticArtifactRef,
 	StepJournal,
 	TransitionLessor,
+	TransitionRunMetadata,
 } from '@dbsp/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestTransitionLessor } from './__fixtures__/transition-lessor.js';
@@ -673,6 +674,21 @@ function runtime(
 		}),
 		isLockTimeout: () => false,
 	};
+}
+
+/** Each completion was given the run its step executes, as the intent recorded it. */
+function expectCompletionsToCarryRun(
+	rt: OperationRuntime,
+	stepIds: readonly string[],
+): void {
+	const [intent] = vi.mocked(rt.writeIntentJournal).mock.calls;
+	const run = intent?.[1].run;
+	expect(run?.runId).toBeTypeOf('string');
+	expect(
+		vi
+			.mocked(rt.writeCompletionJournal)
+			.mock.calls.map(([, , record, given]) => [record.stepId, given]),
+	).toEqual(stepIds.map((stepId) => [stepId, run]));
 }
 
 function nonTransactionalRuntime(
@@ -2484,6 +2500,7 @@ describe('createApplier', () => {
 		]);
 		expect(log).toContain('execute:op:b:2');
 		expect(log).toContain('commit:2');
+		expectCompletionsToCarryRun(rt, ['step:op:a', 'step:op:b']);
 	});
 
 	it('orders observed journal write warnings chronologically across prior and terminal outcomes', async () => {
@@ -2628,6 +2645,7 @@ describe('createApplier', () => {
 		expect(log).toContain('execute:op:a:1');
 		expect(log).toContain('execute:op:b:2');
 		expect(log).toContain('commit:2');
+		expectCompletionsToCarryRun(rt, ['step:op:a', 'step:op:b']);
 	});
 
 	it('observes after-commit postconditions only after committing their own segment', async () => {
@@ -2690,6 +2708,7 @@ describe('createApplier', () => {
 		expect(result.journals[0]?.outcome).toBe('completed');
 		expect(log.indexOf('commit')).toBeLessThan(log.indexOf('observe:after'));
 		expect(observed[0]?.outcome).toBe('completed');
+		expectCompletionsToCarryRun(rt, ['step:op']);
 	});
 
 	it('rejects after-commit postcondition operations coalesced in an atomic multi-step segment', async () => {
@@ -3544,6 +3563,7 @@ describe('createApplier', () => {
 				},
 			},
 		);
+		const persist = vi.fn(async (_run: TransitionRunMetadata) => undefined);
 		const registry = createPackRegistry([
 			{
 				rules: [],
@@ -3555,7 +3575,7 @@ describe('createApplier', () => {
 			},
 		]);
 
-		const result = await createApplier(registry, persister).apply(
+		const result = await createApplier(registry, { persist }).apply(
 			{ plan: plan(), assessment: assessment() },
 			acceptsOperationPolicy(),
 			executionTarget(),
@@ -3571,6 +3591,9 @@ describe('createApplier', () => {
 		);
 		expect(result.journals[0]?.outcome).toBe('unknown-step-result');
 		expect(observed[0]?.outcome).toBe('unknown-step-result');
+		// The first event of its run: only its metadata lets the ledger accept it.
+		expect(persist).toHaveBeenCalledOnce();
+		expect(observed[0]?.intent.run).toEqual(persist.mock.calls[0]?.[0]);
 		expect(rt.writeIntentJournal).not.toHaveBeenCalled();
 		expect(executeOperation).not.toHaveBeenCalled();
 	});
