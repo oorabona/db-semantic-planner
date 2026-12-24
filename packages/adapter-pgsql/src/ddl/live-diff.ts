@@ -1581,6 +1581,8 @@ function hasEmittedPredicateBearingCreateIndex(
 		...diff,
 		changes: diff.changes.filter(
 			(change) =>
+				// It emits no index, and rendering a PERIOD one is refused.
+				change.kind !== 'alter_foreign_key' &&
 				change.meta?.protectedIndexRemoval !== true &&
 				change.meta?.unsafePartitionIndexCreation !== true &&
 				change.meta?.lookupDependentColumnRemoval === undefined &&

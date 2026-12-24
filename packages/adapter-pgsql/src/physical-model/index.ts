@@ -359,6 +359,37 @@ export function assertPgExportedForeignKeyNames(
 	}
 }
 
+/** The introspected foreign keys whose catalogue name no other constraint of the modelled table claims. */
+function availableCatalogueForeignKeyNames(
+	table: TableIR,
+	physicalTable: string,
+	isClaimed: (constraint: string) => boolean,
+	name: (value: string) => string,
+): ReadonlySet<ForeignKeyIR> {
+	const derived = (fk: ForeignKeyIR) =>
+		pgForeignKeyName(physicalTable, fk.columns.map(name));
+	const taken = new Set(
+		(table.checkConstraints ?? []).map((check) => name(check.name)),
+	);
+	const kept = new Map<ForeignKeyIR, string>();
+	for (const fk of table.foreignKeys) {
+		const recorded = readForeignKeyName(fk);
+		if (recorded?.source === 'catalog') kept.set(fk, recorded.name);
+		else taken.add(recorded?.name ?? derived(fk));
+	}
+	// A foreign key that gives up its name takes its derived one, which another may hold.
+	for (let changed = true; changed; ) {
+		changed = false;
+		for (const [fk, recorded] of kept) {
+			if (!taken.has(recorded) && !isClaimed(recorded)) continue;
+			kept.delete(fk);
+			taken.add(derived(fk));
+			changed = true;
+		}
+	}
+	return new Set(kept.keys());
+}
+
 function foreignKeyClaim(table: string, fk: ForeignKeyIR): string {
 	return `foreign key ${table}.${fk.columns.join(',')} to ${fk.references.table}.${fk.references.columns.join(',')}`;
 }
@@ -535,10 +566,21 @@ export function createPgPhysicalModel(
 			);
 		}
 
+		const catalogueNames = physical
+			? availableCatalogueForeignKeyNames(
+					table,
+					physicalTable,
+					(constraint) =>
+						claims.has('constraint', tableSchema, physicalTable, constraint),
+					name,
+				)
+			: undefined;
 		const foreignKeys = table.foreignKeys.map((foreignKey) => {
 			const nameMetadata = readForeignKeyName(foreignKey);
 			const explicit =
-				physical && nameMetadata?.source === 'declaration'
+				physical &&
+				(nameMetadata?.source === 'declaration' ||
+					catalogueNames?.has(foreignKey))
 					? nameMetadata
 					: undefined;
 			if (explicit !== undefined) {
@@ -1297,9 +1339,26 @@ function entry(
 			};
 }
 
+function claimKey(
+	namespace: PgPhysicalNamespace,
+	schema: string,
+	table: string | undefined,
+	physicalName: string,
+): string {
+	return `${namespace}\u0000${schema}\u0000${table ?? ''}\u0000${physicalName}`;
+}
+
 class ClaimCollector {
 	readonly values: PgPhysicalNameClaim[] = [];
 	#seen = new Map<string, PgPhysicalNameClaim>();
+	has(
+		namespace: PgPhysicalNamespace,
+		schema: string,
+		table: string | undefined,
+		physicalName: string,
+	): boolean {
+		return this.#seen.has(claimKey(namespace, schema, table, physicalName));
+	}
 	add(
 		namespace: PgPhysicalNamespace,
 		schema: string,
@@ -1314,7 +1373,7 @@ class ClaimCollector {
 			physicalName,
 			logicalOrigin,
 		});
-		const key = `${namespace}\u0000${schema}\u0000${table ?? ''}\u0000${physicalName}`;
+		const key = claimKey(namespace, schema, table, physicalName);
 		const first = this.#seen.get(key);
 		if (first)
 			throw new PgPhysicalNameCollisionError({
