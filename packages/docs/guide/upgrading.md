@@ -998,6 +998,23 @@ schema.
 SELECT extname, extnamespace::regnamespace AS schema_name FROM pg_extension;
 ```
 
+### An enum whose labels are in another order
+
+PostgreSQL sorts and compares an enum in the order of its labels. The schema comparison reports an enum whose labels
+are in another order than the declared one as `enum_value_order`, a change that needs a data migration
+([#1996](https://github.com/oorabona/db-semantic-planner/pull/1996)). This includes a database where an earlier
+release added a label at the end instead of in its declared place. `generateMigrationSQL()` and `generateDownSQL()`
+throw `DataMigrationRequiredError`, `migratePg` and `dbsp apply` refuse it, and `dbsp verify` reports it as a warning.
+PostgreSQL has no statement that moves a label: [the schema versioning guide](./schema-versioning#an-enum-whose-labels-are-in-another-order)
+shows the data migration that replaces the type.
+
+**Find it:** `dbsp verify` names each enum and both orders. In the database, the order of each enum is:
+
+```sql
+SELECT enumtypid::regtype AS enum_name, array_agg(enumlabel ORDER BY enumsortorder) AS labels
+FROM pg_enum GROUP BY enumtypid;
+```
+
 ### A removal no longer cascades
 
 Generated migration SQL used `DROP … CASCADE`, and could remove views, foreign keys and columns that the plan did not
@@ -1159,6 +1176,7 @@ For temporal keys: `pg_get_constraintdef(oid) LIKE '%PERIOD%'` with `contype = '
 | A replaced foreign key ([#1917](https://github.com/oorabona/db-semantic-planner/pull/1917)) | one string, `DROP CONSTRAINT IF EXISTS …;` then `ADD CONSTRAINT …;` | one statement, `ALTER TABLE … DROP CONSTRAINT …, ADD CONSTRAINT …;`, without `IF EXISTS`: if rows break the new key, the old one stays; a change of timing alone is `ALTER CONSTRAINT` | tests or scripts that compare or split this SQL |
 | Generated SQL names the schema of `public` types ([#1836](https://github.com/oorabona/db-semantic-planner/pull/1836)) | `"shade"` | `"public"."shade"`; update stored SQL snapshots | snapshots of generated SQL |
 | A changed partitioning and a removed enum value ([#1868](https://github.com/oorabona/db-semantic-planner/pull/1868)) | `drop_table` with `isPartitionChange`, `drop_enum` with `isValueRemoval` | `partition_change`, `enum_value_removal`; `generateMigrationSQL()` throws `DataMigrationRequiredError` | those kinds |
+| Enum labels in another order than the declared one ([#1996](https://github.com/oorabona/db-semantic-planner/pull/1996)) | a label added at the end, a reorder ignored | a label is added in its declared place; a reorder is `enum_value_order`, and `generateMigrationSQL()` throws `DataMigrationRequiredError` | an exhaustive `switch` over `ChangeKind`; see [an enum whose labels are in another order](#an-enum-whose-labels-are-in-another-order) |
 | Extensions ([#1867](https://github.com/oorabona/db-semantic-planner/pull/1867)) | `'vector'` | `{ name: 'vector', schema: 'public' }`; `ModelIR.extensions` holds these objects | `extensions:` |
 | Ledger writes ([#1890](https://github.com/oorabona/db-semantic-planner/pull/1890)) | `appendTransitionAuthorization()` took an executor | it takes the run from `openPgTransitionJournalRun()`; a run ID alone is refused when that run has no event | `appendTransitionAuthorization(`, `writeCompletionJournal(` |
 | Observation contexts ([#1808](https://github.com/oorabona/db-semantic-planner/pull/1808)) | an omitted schema meant `public` | the `schema` argument is required | `readPgObservationContextFrom` |
