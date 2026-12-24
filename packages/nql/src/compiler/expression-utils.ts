@@ -644,6 +644,7 @@ export function refuseValueExpression(
  */
 export function negatedNumberLiteral(
 	expr: NqlExpression,
+	lower: typeof lowerNumber = lowerNumber,
 ): LoweredNumber | undefined {
 	let negative = false;
 	let operand = expr;
@@ -651,9 +652,7 @@ export function negatedNumberLiteral(
 		negative = !negative;
 		operand = operand.operand;
 	}
-	return operand.type === 'number'
-		? lowerNumber(operand.value, negative)
-		: undefined;
+	return operand.type === 'number' ? lower(operand.value, negative) : undefined;
 }
 
 /**
