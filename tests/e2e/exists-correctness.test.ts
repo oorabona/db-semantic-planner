@@ -2323,6 +2323,11 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 			() => manager().include('mentor', none) as Employees,
 			() =>
 				through('manager')(employees().include('mentor', none) as Employees),
+			// So it does when the row joins its mentor under another alias.
+			() =>
+				through('manager')(
+					employees().join('mentor', { as: 'm', type: 'left' }) as any,
+				),
 		];
 		for (const query of withOwn) {
 			await expect(test(query(), eq('mentor.points', 80))).resolves.toEqual([
@@ -2408,8 +2413,10 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 				[null, -1, -1],
 			]);
 		}
-		for (const query of withOwn)
-			await expect(read(query(), 'mentor')).resolves.toEqual([
+		for (const [index, query] of withOwn.entries())
+			await expect(
+				read(query(), 'mentor', index === 2 ? 'x' : 'mentor.x'),
+			).resolves.toEqual([
 				[null, -1, -1],
 				[null, -1, -1],
 				[80, 80, 80],

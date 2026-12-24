@@ -130,12 +130,12 @@ export class StatementRanges {
 	 * the table or the CTE of that name, then the one include of that relation.
 	 */
 	find(qualifier: string): StatementRange | undefined {
-		const { written, reads } = this.index;
+		const { written } = this.index;
 		return (
 			written.get(qualifier) ??
 			this.atPath(qualifier) ??
 			this.include(qualifier) ??
-			this.only(qualifier, [], reads.get(qualifier) ?? []) ??
+			this.only(qualifier, [], this.readers(qualifier)) ??
 			this.branch(qualifier)
 		);
 	}
@@ -252,11 +252,9 @@ export class StatementRanges {
 	}
 
 	/**
-	 * The range that a whole-row operand (`alias` or `alias.*`) names: an alias
-	 * the caller wrote, an include, the one declared table of that name, else the
-	 * one include of that relation. The nearest query that knows the name answers,
-	 * but the alias of an enclosing FROM comes before a nearer include that
-	 * reads a table of another name.
+	 * The range that a whole-row operand (`alias` or `alias.*`) names. The nearest
+	 * query that knows the name answers, but the alias of an enclosing FROM comes
+	 * before a nearer include that reads a table of another name.
 	 */
 	wholeRow(
 		qualifier: string,
@@ -266,35 +264,21 @@ export class StatementRanges {
 		for (const [index, statement] of statements.entries()) {
 			const named =
 				statement.includes(qualifier) &&
-				statement.tables(qualifier).length === 0
+				statement.readers(qualifier).length === 0
 					? statements
 							.slice(index)
 							.map((outer) => outer.index.written.get(qualifier))
 							.find(Boolean)
 					: undefined;
-			const range = named ?? statement.ownWholeRow(qualifier);
+			const range = named ?? statement.find(qualifier);
 			if (range) return range;
 		}
 		return undefined;
 	}
 
-	/** The ranges that read the declared table of that name. */
-	private tables(name: string): StatementRange[] {
-		return (this.index.reads.get(name) ?? []).filter(
-			({ binding }) => binding.kind === 'declared-table',
-		);
-	}
-
-	private ownWholeRow(qualifier: string): StatementRange | undefined {
-		const { written, paths } = this.index;
-		return (
-			written.get(qualifier) ??
-			(paths.get(qualifier)?.some(({ included }) => included)
-				? this.atPath(qualifier)
-				: this.include(qualifier)) ??
-			this.only(qualifier, [], this.tables(qualifier)) ??
-			this.branch(qualifier)
-		);
+	/** The ranges that read the table or the CTE of that name. */
+	private readers(name: string): readonly StatementRange[] {
+		return this.index.reads.get(name) ?? [];
 	}
 
 	/**
