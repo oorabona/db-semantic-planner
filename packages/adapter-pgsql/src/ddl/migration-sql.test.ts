@@ -1216,7 +1216,7 @@ describe('generateMigrationSQL', () => {
 					conflicts,
 				);
 				const advice =
-					'may depend on it. dbsp cannot tell because the key that backs that foreign key is not modeled (#319). ' +
+					'may depend on it. dbsp cannot tell because the key that backs that foreign key is not modeled (#1869). ' +
 					'Keep the key unchanged, or run a reviewed manual migration that drops the foreign key, changes the key and recreates the foreign key, then plan again. ' +
 					'Do not retry with CASCADE.';
 				expect((error as Error).message).toBe(

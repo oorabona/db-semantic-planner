@@ -705,7 +705,7 @@ export async function runGeneratorPlan(input: {
 		const blocking = executableDiff.changes.find(
 			(change) =>
 				change.kind === 'foreign_key_not_enforced' ||
-				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'foreign_key_name_taken' ||
 				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
 				needsDataMigration(change),

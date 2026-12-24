@@ -122,6 +122,8 @@ export type ChangeKind =
 	// Diagnostic-only foreign-key states: they render no SQL and refuse to plan
 	| 'foreign_key_not_enforced'
 	| 'foreign_key_name_mismatch'
+	// Diagnostic-only: another constraint has the name of the key to add
+	| 'foreign_key_name_taken'
 	// Diagnostic-only: a live temporal key, which a schema cannot declare
 	| 'undeclared_temporal_foreign_key'
 	// Indexes
@@ -1254,7 +1256,7 @@ function formatReferencedKeyRemovalConflict(
 		`Refusing to remove or replace ${namedKey} on ${formatDiagnosticIdentifier(conflict.table)} ` +
 		`${formatDiagnosticColumns(conflict.keyColumns)}: foreign key ` +
 		`${formatDiagnosticIdentifier(conflict.referencingTable)}${formatDiagnosticColumns(conflict.foreignKeyColumns)} ` +
-		'may depend on it. dbsp cannot tell because the key that backs that foreign key is not modeled (#319). ' +
+		'may depend on it. dbsp cannot tell because the key that backs that foreign key is not modeled (#1869). ' +
 		'Keep the key unchanged, or run a reviewed manual migration that drops the foreign key, changes the key and recreates the foreign key, then plan again. ' +
 		'Do not retry with CASCADE.'
 	);
@@ -1440,8 +1442,18 @@ function withInheritedForeignKey(
 	changesOf: (table: string) => readonly SchemaChange[],
 	comparedSchema: string | undefined,
 ): SchemaChange | undefined {
-	if (catalog === undefined || catalog.ancestors.length === 0) return change;
 	const fk = change.meta?.fk as ForeignKeyIR;
+	if (catalog === undefined) return change;
+	const declaredName =
+		change.kind === 'add_foreign_key' ? declaredForeignKeyName(fk) : undefined;
+	const declaredNameIsTaken =
+		declaredName !== undefined &&
+		catalog.constraintNames?.includes(declaredName) === true;
+	const addition = () =>
+		declaredNameIsTaken
+			? foreignKeyNameTaken(change.table, fk, declaredName)
+			: change;
+	if (catalog.ancestors.length === 0) return addition();
 	const isDeclared = (candidate: ForeignKeyIR) =>
 		sameForeignKey(candidate, fk, comparedSchema);
 	const ancestorChanges = catalog.ancestors
@@ -1460,7 +1472,8 @@ function withInheritedForeignKey(
 	const allInherited = catalog.inheritedForeignKeys ?? [];
 	const inherited = allInherited.filter(isDeclared);
 	const addedName = fk.name ?? pgForeignKeyName(change.table, fk.columns);
-	const nameIsTaken = allInherited.some(({ name }) => name === addedName);
+	const namesake = allInherited.find(({ name }) => name === addedName);
+	let nameIsFreed = false;
 	let followsDestructiveChange = false;
 	let followsParentKey = false;
 	for (const { kind, meta, destructive } of ancestorChanges) {
@@ -1480,11 +1493,19 @@ function withInheritedForeignKey(
 			inherited.pop();
 			followsDestructiveChange ||= destructive;
 		}
+		const replacement =
+			kind === 'alter_foreign_key' ? (meta?.fk as ForeignKeyIR) : undefined;
+		if (
+			namesake !== undefined &&
+			isTakenForSame(namesake, removed, comparedSchema) &&
+			(replacement === undefined ||
+				foreignKeyDifference(removed, replacement).replaces)
+		)
+			nameIsFreed = true;
 		// The replacement has no name to validate yet.
-		if (kind === 'alter_foreign_key') {
+		if (replacement !== undefined) {
 			// The partition still has a foreign key of that name from its parent.
-			followsParentKey ||= nameIsTaken;
-			const replacement = meta?.fk as ForeignKeyIR;
+			followsParentKey ||= namesake !== undefined;
 			if (
 				isDeclared(replacement) &&
 				(fk.notValid === true || replacement.notValid !== true)
@@ -1492,7 +1513,10 @@ function withInheritedForeignKey(
 				return undefined;
 		}
 	}
-	if (inherited.length === 0)
+	if (inherited.length === 0) {
+		if (declaredNameIsTaken) return addition();
+		if (namesake !== undefined && !nameIsFreed)
+			return foreignKeyNameTaken(change.table, fk, addedName);
 		return {
 			...change,
 			meta: {
@@ -1501,6 +1525,7 @@ function withInheritedForeignKey(
 				...(followsParentKey ? { followsParentKey } : {}),
 			},
 		};
+	}
 	if (
 		fk.notValid === true ||
 		inherited.some(({ notValid }) => notValid !== true)
@@ -2142,17 +2167,13 @@ function compareForeignKeys(
 	// FKs in schema but not in DB → add
 	for (const [key, declaration] of schemaFKMap) {
 		const name = readForeignKeyName(declaration);
-		const named = name?.source === 'declaration' ? name.name : undefined;
-		// A standalone operation on an existing table keeps the old migration
-		// address. The catalog name is used for fresh DDL.
+		const declaredName = declaredForeignKeyName(declaration);
 		const fk =
-			named === undefined
+			declaredName === undefined
 				? declaration
-				: {
-						...declaration,
-						name: pgForeignKeyName(schema.name, declaration.columns),
-					};
-		// So does a catalogue name of the declaration the live side does not confirm.
+				: recordForeignKeyName({ ...declaration, name: declaredName }, name);
+		// A name that introspection recorded is not declared: an addition to an
+		// existing table takes the derived one.
 		const addressed =
 			name?.source === 'catalog' && name.name === declaration.name
 				? {
@@ -2171,16 +2192,19 @@ function compareForeignKeys(
 		} else {
 			// FK exists in both. An ordinary declaration takes an ordinary key before a temporal one.
 			const occurrences = dbFKMap.get(key)!;
+			const sameKind = occurrences.filter(
+				(occurrence) =>
+					(occurrence.fk.period === true) === (fk.period === true),
+			);
 			const {
 				fk: dbFK,
 				facts,
 				live,
-			} = occurrences
-				.filter(
-					(occurrence) =>
-						(occurrence.fk.period === true) === (fk.period === true),
-				)
-				.at(-1) ?? occurrences.at(-1)!;
+			} = (declaredName === undefined
+				? undefined
+				: sameKind.find(({ live }) => live?.name === declaredName)) ??
+			sameKind.at(-1) ??
+			occurrences.at(-1)!;
 			matched.add(dbFK);
 			fkMatches.push({
 				table: schema.name,
@@ -2198,21 +2222,35 @@ function compareForeignKeys(
 				(temporal && (difference.startsEnforcing || difference.validates));
 			const changeMeta =
 				live === undefined ? { fk: addressed } : { fk: addressed, live };
+			const currentName = live?.name ?? dbFK.name;
+			if (
+				declaredName !== undefined &&
+				currentName !== undefined &&
+				currentName !== declaredName
+			)
+				changes.push(
+					foreignKeyNameMismatch(
+						schema.name,
+						fk,
+						{ live: currentName, declared: declaredName },
+						db.catalog?.constraintNames,
+						comparedSchema,
+					),
+				);
 			// A blocking state is a diagnostic change that renders no SQL and replaces any DDL for the pair.
 			if (difference.startsEnforcing && !temporal) {
-				const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
-				const declaredName =
+				const addedName =
 					fk.name ??
 					catalogueForeignKeyName(fk) ??
 					pgForeignKeyName(schema.name, fk.columns);
-				const liveName = live?.name ?? dbFK.name ?? declaredName;
-				const repair = `ALTER TABLE ${quote(comparedSchema ?? 'public')}.${quote(schema.name)} ALTER CONSTRAINT ${quote(liveName)} ENFORCED`;
+				const liveName = currentName ?? addedName;
+				const repair = `ALTER TABLE ${quoteAny(comparedSchema ?? 'public')}.${quoteAny(schema.name)} ALTER CONSTRAINT ${quoteAny(liveName)} ENFORCED`;
 				changes.push({
 					kind: 'foreign_key_not_enforced',
 					table: schema.name,
 					destructive: false,
 					details: `foreign key ${liveName} on ${schema.name}: it is NOT ENFORCED; remove the rows that break it, then run ${repair}`,
-					meta: { fk, liveName, declaredName, repair },
+					meta: { fk, liveName, declaredName: addedName, repair },
 				});
 				continue;
 			}
@@ -2273,12 +2311,73 @@ function compareForeignKeys(
 	}
 }
 
+/** Quotes any name for a statement that the user runs. */
+function quoteAny(name: string): string {
+	return `"${name.replaceAll('"', '""')}"`;
+}
+
+/** The name that `ref({ name })` gives the key. */
+function declaredForeignKeyName(fk: ForeignKeyIR): string | undefined {
+	const recorded = readForeignKeyName(fk);
+	return recorded?.source === 'declaration' ? recorded.name : undefined;
+}
+
+/** The key has another name than the declared one. The user runs the statement that renames it. */
+function foreignKeyNameMismatch(
+	table: string,
+	fk: ForeignKeyIR,
+	names: { readonly live: string; readonly declared: string },
+	constraintNames: readonly string[] | undefined,
+	comparedSchema: string | undefined,
+): SchemaChange {
+	const { live, declared } = names;
+	const rename = `ALTER TABLE ${quoteAny(comparedSchema ?? 'public')}.${quoteAny(table)} RENAME CONSTRAINT ${quoteAny(live)} TO ${quoteAny(declared)}`;
+	// Names that do not hold the live one were read at another moment.
+	const known = constraintNames?.includes(live) ? constraintNames : undefined;
+	const taken = known?.includes(declared);
+	const advice =
+		taken === undefined
+			? `; check that no other constraint of the table has that name, then rename it`
+			: taken
+				? `, and another constraint of the table has that name; rename or remove that one, then compare again`
+				: `; rename it with ${rename}`;
+	return {
+		kind: 'foreign_key_name_mismatch',
+		table,
+		destructive: false,
+		details: `foreign key ${live} on ${table}: it is named ${live}, not ${declared}${advice}`,
+		meta: {
+			fk,
+			liveName: live,
+			declaredName: declared,
+			...(taken === false ? { repair: rename } : {}),
+		},
+	};
+}
+
+/** Takes the place of the addition of a key whose name another constraint has. */
+function foreignKeyNameTaken(
+	table: string,
+	fk: ForeignKeyIR,
+	name: string,
+): SchemaChange {
+	return {
+		kind: 'foreign_key_name_taken',
+		table,
+		destructive: false,
+		details: `foreign key ${name} on ${table}: it cannot be added, because another constraint of the table is named ${name}; rename or remove that one, then compare again`,
+		meta: { fk, liveName: name, declaredName: name },
+	};
+}
+
 /** The difference a managed run acts on: a diagnostic about a key that dbsp leaves alone is no drift. */
 export function managedSchemaDiff(diff: SchemaDiff): SchemaDiff {
 	return {
 		...diff,
 		changes: diff.changes.filter(
-			({ kind }) => kind !== 'undeclared_temporal_foreign_key',
+			({ kind }) =>
+				kind !== 'undeclared_temporal_foreign_key' &&
+				kind !== 'foreign_key_name_mismatch',
 		),
 	};
 }

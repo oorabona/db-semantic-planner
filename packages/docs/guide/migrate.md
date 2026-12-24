@@ -312,8 +312,11 @@ adopted or not managed by dbsp follows its own rules above.
   ORDER BY 1, 2;
   ```
 
+- **Foreign key whose name is taken.** When another constraint of the table has the declared name of a
+  foreign key to add, the call is refused `unsupported-change` and changes nothing. Rename or remove that
+  constraint, then run the call again.
 - **Foreign key that is not a change.** Converge ignores a foreign key whose name in the database is not
-  the declared one, and a temporal foreign key (`PERIOD`) that the model does not declare.
+  the declared one: `dbsp verify` reports it with the statement that renames it. It also ignores a temporal foreign key (`PERIOD`) that the model does not declare.
 - **Order.** Steps keep their order otherwise, so a plan without such a dependency is unchanged.
 
 ### Index records and removals

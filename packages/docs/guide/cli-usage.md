@@ -61,6 +61,13 @@ repairs it; verify again after it to read the other differences. A temporal
 foreign key (`PERIOD`) that the schema does not declare, on a table it declares,
 is no change to apply; `verify` gives it a warning, `fk_temporal_undeclared`.
 
+`verify` also gives an error, `fk_name_mismatch`, for a foreign key whose name in the
+database is not the [declared one](/guide/schema-versioning#keys-and-foreign-keys), with the statement
+that renames it. `plan` and `apply` ignore that difference. The text output doubles
+each backslash of a name; copy the statement from the `--json` output then.
+When another constraint of the table has the name of a foreign key to add,
+`verify` gives the error `fk_name_taken` and `apply` refuses the plan.
+
 `dbsp introspect` writes the
 [attributes of each foreign key](/guide/schema#foreign-key-attributes), except a
 temporal one, which it leaves out with a warning.

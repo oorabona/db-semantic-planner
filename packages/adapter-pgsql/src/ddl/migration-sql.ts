@@ -412,6 +412,7 @@ function isChangeSupported(
 			return isValidateConstraintSupported(change, caps);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
 		case 'undeclared_temporal_foreign_key':
 		case 'unique_constraint_mismatch':
 		case 'drop_unique_constraint':
@@ -966,6 +967,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 			return 17;
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
 		case 'undeclared_temporal_foreign_key':
 		case 'partition_change':
 		case 'undeclared_partition':
@@ -1393,12 +1395,7 @@ function liveForeignKey(change: SchemaChange): LiveForeignKeyState | undefined {
 function foreignKeyAddress(change: SchemaChange, fk: ForeignKeyIR): string {
 	const live = liveForeignKey(change);
 	return live === undefined
-		? quoteIdent(
-				requiredName(fk.name, `foreign key for ${change.table}`, () =>
-					pgForeignKeyName(change.table, fk.columns),
-				),
-				'alias',
-			)
+		? declaredForeignKeyAddress(change.table, fk)
 		: quoteCatalogIdentifier(live.name);
 }
 
@@ -1439,7 +1436,7 @@ function upDropForeignKey(
 	const fk = change.meta?.fk as ForeignKeyIR;
 	if (!fk) return undefined;
 	const constraintName = foreignKeyAddress(change, fk);
-	// Without a live name, the derived one can name an absent constraint (#319).
+	// Without a live name, the derived one can name an absent constraint.
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName};`;
 }
 
@@ -1711,6 +1708,7 @@ function changeToUpSQL(
 			return upValidateConstraint(change, schemaName);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
@@ -2384,6 +2382,7 @@ function changeToDownSQL(
 
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':

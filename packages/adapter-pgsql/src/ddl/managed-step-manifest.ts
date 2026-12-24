@@ -909,6 +909,7 @@ export function assertDeclarableChangeKind(
 	| 'alter_column_auto_increment'
 	| 'foreign_key_not_enforced'
 	| 'foreign_key_name_mismatch'
+	| 'foreign_key_name_taken'
 	| 'undeclared_temporal_foreign_key'
 	| 'partition_change'
 	| 'undeclared_partition'
@@ -919,6 +920,7 @@ export function assertDeclarableChangeKind(
 	switch (kind) {
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
 		case 'undeclared_temporal_foreign_key':
 		case 'partition_change':
 		case 'undeclared_partition':
@@ -1153,6 +1155,7 @@ export function addressForChange(input: {
 		case 'drop_policy':
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
 		case 'undeclared_temporal_foreign_key':
 		case 'partition_change':
 		case 'undeclared_partition':

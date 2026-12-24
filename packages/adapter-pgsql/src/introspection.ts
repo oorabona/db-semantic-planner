@@ -487,6 +487,7 @@ interface RawPartition {
 	partitioned?: boolean;
 	ancestor_schemas?: string[];
 	ancestor_names?: string[];
+	constraint_names?: string[];
 	key_owner_schema?: string | null;
 	key_owner_name?: string | null;
 	extension?: string | null;
@@ -972,6 +973,8 @@ async function queryAllCatalogs(
 			   c.relkind = 'p' AS partitioned,
 			   ancestor.schemas AS ancestor_schemas,
 			   ancestor.names AS ancestor_names,
+			   ARRAY(SELECT k.conname::pg_catalog.text FROM pg_constraint k
+			          WHERE k.conrelid = c.oid ORDER BY k.conname) AS constraint_names,
 			   key_owner.schema AS key_owner_schema,
 			   key_owner.name AS key_owner_name,
 			   (SELECT e.extname::pg_catalog.text
@@ -1303,6 +1306,9 @@ function buildTableCatalogMap(
 			})),
 			...(row.extension ? { extension: row.extension } : {}),
 			...(inherited ? { inheritedForeignKeys: inherited } : {}),
+			...(row.constraint_names === undefined
+				? {}
+				: { constraintNames: row.constraint_names }),
 			...(row.key_owner_schema && row.key_owner_name
 				? {
 						primaryKeyOwner: {

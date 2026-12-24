@@ -252,7 +252,9 @@ async function declareNamed(
 	name: string,
 	options = '',
 	columns = '',
+	adopt = false,
 ) {
+	const adopted = adopt ? 'adopt: true, ' : '';
 	await writeFile(
 		prepared.schemaFile,
 		`
@@ -261,10 +263,10 @@ export default schema({
   fk_parent: { id: { type: 'integer', primaryKey: true } },
   fk_child: {
     id: { type: 'integer', primaryKey: true },
-    parent_id: ref('fk_parent', { name: '${name}', nullable: true${options} }),
+    parent_id: ref('fk_parent', { name: ${JSON.stringify(name)}, nullable: true${options} }),
     other_id: { type: 'integer', nullable: true },${columns}
   },
-}, { fk_child: { indexes: [
+}, { ${adopt ? 'fk_parent: { adopt: true }, ' : ''}fk_child: { ${adopted}indexes: [
   { columns: ['parent_id'], name: 'fk_child_parent_id_index' },
   { columns: ['other_id'], name: 'fk_child_other_id_index' },
 ] } });
@@ -463,10 +465,16 @@ export default schema({
 		);
 		await declareNamed(prepared, DECLARED, ", onDelete: 'CASCADE'");
 		const result = verify(prepared);
-		expect(result.status, result.output).toBe(0);
+		expect(result.status, result.output).toBe(1);
 		expect(json(result)).toMatchObject({
-			valid: true,
+			valid: false,
 			issues: expect.arrayContaining([
+				{
+					severity: 'error',
+					type: 'fk_name_mismatch',
+					table: 'fk_child',
+					message: `foreign key actual_fk on fk_child: it is named actual_fk, not ${DECLARED}; rename it with ALTER TABLE ${child(prepared)} RENAME CONSTRAINT "actual_fk" TO "${DECLARED}"`,
+				},
 				{
 					severity: 'warning',
 					type: 'fk_on_delete_mismatch',
@@ -973,13 +981,14 @@ function withUniqueKeys(table: TableIR): TableIR {
 async function compared(
 	prepared: Prepared,
 	declare: (live: readonly ForeignKeyIR[]) => readonly ForeignKeyIR[],
+	mode: 'physical' | 'logical' = 'physical',
 ) {
 	const adapter = createPgAdapter(prepared.pool);
 	const live = await adapter.introspect({ schema: prepared.schema });
 	return comparePgDatabaseSchema(
 		adapter,
 		createPgPhysicalModel({
-			mode: 'physical',
+			mode,
 			schema: prepared.schema,
 			model: modelOf(
 				[...live.tables.values()].map((table) => ({
@@ -1786,6 +1795,666 @@ describe('attributes of a live foreign key that change (#1255)', {
 			]);
 		},
 	);
+});
+
+describe('declared names of foreign keys (#319)', { concurrent: false }, () => {
+	const singleRef = (options: RefOptions = {}) =>
+		ref('fk_parent', {
+			columns: ['parent_id'],
+			references: ['id'],
+			as: 'parent',
+			inverse: 'children',
+			...options,
+		});
+	const named = (name: string, options: RefOptions = {}) =>
+		fromRefs(singleRef({ ...options, name }));
+	/** The comparison with declarations, whose names dbsp derives unless `ref()` gives one. */
+	const comparedNames = async (
+		prepared: Prepared,
+		declare: Parameters<typeof compared>[1],
+	) => {
+		const diff = await compared(prepared, declare, 'logical');
+		return {
+			...diff,
+			changes: diff.changes.filter(({ kind }) => kind !== 'create_index'),
+		};
+	};
+	const rename = (prepared: Prepared, from: string, to: string) =>
+		`ALTER TABLE ${child(prepared)} RENAME CONSTRAINT ${quoteIdent(from)} TO ${quoteIdent(to)}`;
+	const mismatch = (prepared: Prepared, live: string, declared: string) => ({
+		kind: 'foreign_key_name_mismatch',
+		table: 'fk_child',
+		destructive: false,
+		details: `foreign key ${live} on fk_child: it is named ${live}, not ${declared}; rename it with ${rename(prepared, live, declared)}`,
+		meta: expect.objectContaining({ repair: rename(prepared, live, declared) }),
+	});
+	const add = (prepared: Prepared, name: string) =>
+		`ALTER TABLE ${child(prepared)} ADD CONSTRAINT ${quoteIdent(name)} FOREIGN KEY ("parent_id") REFERENCES "${prepared.schema}"."fk_parent" ("id");`;
+
+	it.each(['declared_fk', 'Billing "Link" key', 'back\\slash'])(
+		'adds a missing key under its declared name: %s',
+		async (name) => {
+			const prepared = await handWritten([]);
+			const diff = await comparedNames(prepared, named(name));
+			expect(up(diff)).toEqual([add(prepared, name)]);
+			expect(down(diff)).toEqual([
+				`ALTER TABLE ${child(prepared)} DROP CONSTRAINT IF EXISTS ${quoteIdent(name)};`,
+			]);
+			await runAll(prepared, up(diff));
+			expect((await foreignKeys(prepared)).map((key) => key.name)).toEqual([
+				name,
+			]);
+			expect((await comparedNames(prepared, named(name))).changes).toEqual([]);
+			await runAll(prepared, down(diff));
+			expect(await foreignKeys(prepared)).toEqual([]);
+		},
+	);
+
+	it.each(['declared_fk', 'Billing "Link" key', 'back\\slash'])(
+		'reports another live name with the statement that renames it: %s',
+		async (name) => {
+			const prepared = await handWritten([
+				{ name: 'manual_fk', clause: TO_PARENT },
+			]);
+			const diff = await comparedNames(prepared, named(name));
+			expect(diff.changes).toEqual([mismatch(prepared, 'manual_fk', name)]);
+			expect([up(diff), down(diff)]).toEqual([[], []]);
+			await sql(prepared, diff.changes[0]?.meta?.repair as string);
+			expect((await comparedNames(prepared, named(name))).changes).toEqual([]);
+		},
+	);
+
+	it('uses the declared name as written under snake_case', async () => {
+		const name = 'Billing "Link" key';
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: TO_PARENT },
+		]);
+		await sql(
+			prepared,
+			`ALTER TABLE ${child(prepared)} DROP COLUMN room, DROP COLUMN held;
+			 DROP TABLE ${quoteIdent(prepared.schema)}.fk_room`,
+		);
+		const integer = { type: 'integer', nullable: true } as const;
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			schema: prepared.schema,
+			dbCasing: 'snake_case',
+			model: schema(
+				{
+					fkParent: { id: 'integer', a: integer, b: integer },
+					fkChild: { id: 'integer', parentId: integer, otherId: integer },
+				},
+				{
+					fkChild: {
+						foreignKeys: [
+							ref('fkParent', {
+								columns: ['parentId'],
+								references: ['id'],
+								name,
+							}),
+						],
+					},
+				},
+			).model,
+		});
+		const compareCased = async () => {
+			const diff = await comparePgDatabaseSchema(
+				createPgAdapter(prepared.pool),
+				desired,
+			);
+			return {
+				...diff,
+				changes: diff.changes.filter(({ kind }) =>
+					kind.includes('foreign_key'),
+				),
+			};
+		};
+		expect((await compareCased()).changes).toEqual([
+			mismatch(prepared, 'manual_fk', name),
+		]);
+		await sql(
+			prepared,
+			`ALTER TABLE ${child(prepared)} DROP CONSTRAINT manual_fk`,
+		);
+		const missing = await compareCased();
+		expect(up(missing)).toEqual([add(prepared, name)]);
+		await runAll(prepared, up(missing));
+		expect((await compareCased()).changes).toEqual([]);
+	});
+
+	it('says nothing about the name of a key that declares none', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: TO_PARENT },
+		]);
+		expect(
+			(await comparedNames(prepared, fromRefs(singleRef()))).changes,
+		).toEqual([]);
+	});
+
+	it('replaces a changed key under its live name beside the diagnostic', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: TO_PARENT },
+		]);
+		const declared = named('declared_fk', { onDelete: 'CASCADE' });
+		const diff = await comparedNames(prepared, declared);
+		expect(diff.changes).toEqual([
+			mismatch(prepared, 'manual_fk', 'declared_fk'),
+			expect.objectContaining({ kind: 'alter_foreign_key' }),
+		]);
+		expect(up(diff)).toEqual([
+			`ALTER TABLE ${child(prepared)} DROP CONSTRAINT "manual_fk", ADD CONSTRAINT "manual_fk" FOREIGN KEY ("parent_id") REFERENCES "${prepared.schema}"."fk_parent" ("id") ON DELETE CASCADE;`,
+		]);
+		await runAll(prepared, up(diff));
+		expect((await comparedNames(prepared, declared)).changes).toEqual([
+			mismatch(prepared, 'manual_fk', 'declared_fk'),
+		]);
+	});
+
+	it('reports the name beside a key that is not enforced', async () => {
+		const prepared = await handWritten([
+			{ name: 'manual_fk', clause: `${TO_PARENT} NOT ENFORCED` },
+		]);
+		const diff = await comparedNames(prepared, named('declared_fk'));
+		expect(diff.changes).toEqual([
+			mismatch(prepared, 'manual_fk', 'declared_fk'),
+			expect.objectContaining({ kind: 'foreign_key_not_enforced' }),
+		]);
+		expect(up(diff)).toEqual([]);
+	});
+
+	it.each([
+		['first', 'a_fk'],
+		['last', 'z_fk'],
+	])(
+		'compares the key of the declared name among several on the same columns: %s',
+		async (_label, name) => {
+			const prepared = await handWritten([
+				{
+					name: 'a_fk',
+					clause: `${TO_PARENT}${name === 'a_fk' ? ' ON DELETE CASCADE' : ''}`,
+				},
+				{
+					name: 'z_fk',
+					clause: `${TO_PARENT}${name === 'z_fk' ? ' ON DELETE CASCADE' : ''}`,
+				},
+			]);
+			expect(
+				(await comparedNames(prepared, named(name, { onDelete: 'CASCADE' })))
+					.changes,
+			).toEqual([]);
+		},
+	);
+
+	it.each([
+		['the primary key', 'fk_child_pkey', []],
+		[
+			'another foreign key',
+			'other_fk',
+			[
+				{
+					name: 'other_fk',
+					clause: 'FOREIGN KEY (other_id) REFERENCES $S.fk_parent (id)',
+				},
+			],
+		],
+	])(
+		'gives no statement when %s has the declared name',
+		async (_label, name, others) => {
+			const prepared = await handWritten([
+				{ name: 'manual_fk', clause: TO_PARENT },
+				...others,
+			]);
+			const diff = await comparedNames(prepared, (live) => [
+				...named(name)(),
+				...live.filter(({ columns }) => columns[0] === 'other_id'),
+			]);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'foreign_key_name_mismatch',
+					table: 'fk_child',
+					destructive: false,
+					details: `foreign key manual_fk on fk_child: it is named manual_fk, not ${name}, and another constraint of the table has that name; rename or remove that one, then compare again`,
+					meta: expect.not.objectContaining({ repair: expect.anything() }),
+				},
+			]);
+		},
+	);
+
+	it('does not add a key whose declared name is taken, and keeps the other changes', async () => {
+		const prepared = await handWritten([
+			{
+				name: 'declared_fk',
+				clause: 'FOREIGN KEY (other_id) REFERENCES $S.fk_parent (id)',
+			},
+		]);
+		const desired = (live: readonly ForeignKeyIR[]) => [
+			...live.filter(({ columns }) => columns[0] === 'other_id'),
+			...named('declared_fk')(),
+		];
+		const taken = {
+			kind: 'foreign_key_name_taken',
+			table: 'fk_child',
+			destructive: false,
+			details:
+				'foreign key declared_fk on fk_child: it cannot be added, because another constraint of the table is named declared_fk; rename or remove that one, then compare again',
+			meta: expect.objectContaining({ declaredName: 'declared_fk' }),
+		};
+		const adapter = createPgAdapter(prepared.pool);
+		const live = await adapter.introspect({ schema: prepared.schema });
+		const model = createPgPhysicalModel({
+			mode: 'logical',
+			schema: prepared.schema,
+			model: modelOf(
+				[...live.tables.values()].map((table) =>
+					table.name === 'fk_child'
+						? {
+								...table,
+								columns: [
+									...table.columns,
+									{ name: 'note', type: 'integer', nullable: true },
+								],
+								foreignKeys: desired(table.foreignKeys),
+							}
+						: withUniqueKeys(table),
+				),
+			),
+		});
+		const snapshot = createPgPhysicalModel({
+			mode: 'physical',
+			schema: prepared.schema,
+			model: live,
+		});
+		for (const diff of [
+			await comparePgDatabaseSchema(adapter, model),
+			compareSchemata(model, snapshot),
+		]) {
+			expect(
+				diff.changes.filter(({ kind }) => kind.startsWith('foreign_key')),
+			).toEqual([taken]);
+			expect(
+				renderMigrationSQL(diff).filter((statement) =>
+					statement.startsWith('ALTER TABLE'),
+				),
+			).toEqual([`ALTER TABLE ${child(prepared)} ADD COLUMN "note" INTEGER;`]);
+			expect(
+				generateDownSQL(diff, { includeDestructive: true }).filter(
+					(statement) => statement.startsWith('ALTER TABLE'),
+				),
+			).toEqual([`ALTER TABLE ${child(prepared)} DROP COLUMN "note";`]);
+		}
+		await sql(prepared, rename(prepared, 'declared_fk', 'other_fk'));
+		const again = await comparedNames(prepared, desired);
+		expect(up(again)).toEqual([add(prepared, 'declared_fk')]);
+		await runAll(prepared, up(again));
+		expect((await comparedNames(prepared, desired)).changes).toEqual([]);
+	});
+
+	it('says to check the names of a table that were not read', () => {
+		const [declared] = named('declared_fk')();
+		const physical = (mode: 'logical' | 'physical', key: ForeignKeyIR) =>
+			createPgPhysicalModel({
+				mode,
+				schema: 'hr',
+				model: modelOf([parentTable, childTable([key])]),
+			});
+		const { changes } = compareSchemata(
+			physical('logical', declared as ForeignKeyIR),
+			physical('physical', toParent('parent_id', { name: 'manual_fk' })),
+		);
+		expect(changes).toEqual([
+			{
+				kind: 'foreign_key_name_mismatch',
+				table: 'fk_child',
+				destructive: false,
+				details:
+					'foreign key manual_fk on fk_child: it is named manual_fk, not declared_fk; check that no other constraint of the table has that name, then rename it',
+				meta: expect.not.objectContaining({ repair: expect.anything() }),
+			},
+		]);
+	});
+
+	it('gives verify the exact statement in JSON and an escaped one in text', async () => {
+		const prepared = await recordedNotValid();
+		const name = 'back\\slash';
+		await declareNamed(prepared, name, ', notValid: true');
+		const result = verify(prepared);
+		expect(result.status, result.output).toBe(1);
+		const [issue, ...others] = json(result).issues;
+		expect(others).toEqual([]);
+		const statement = rename(prepared, DECLARED, name);
+		expect(issue).toEqual({
+			severity: 'error',
+			type: 'fk_name_mismatch',
+			table: 'fk_child',
+			message: `foreign key ${DECLARED} on fk_child: it is named ${DECLARED}, not ${name}; rename it with ${statement}`,
+		});
+		expect(verify(prepared, false).output).toContain(
+			`rename it with ${statement.replace('\\', '\\\\')}`,
+		);
+		await sql(prepared, issue.message.split('rename it with ')[1]);
+		expect(json(verify(prepared))).toMatchObject({ valid: true, issues: [] });
+	});
+
+	/** A managed table whose `other_id` key has the name that `parent_id` declares. */
+	const takenName = async (name: string) => {
+		const prepared = await fixtures.prepared('');
+		await declare(prepared, [parentTable, childTable([])]);
+		migrate(prepared);
+		await sql(
+			prepared,
+			`ALTER TABLE ${child(prepared)} ADD CONSTRAINT ${quoteIdent(name)} CHECK (id > 0)`,
+		);
+		await declareNamed(prepared, name);
+		return prepared;
+	};
+
+	it('prints a taken name on one line in verify', async () => {
+		const prepared = await takenName('two\nlines');
+		const result = verify(prepared, false);
+		expect(result.status, result.output).toBe(1);
+		expect(result.output).toContain(
+			String.raw`foreign key two\nlines on fk_child: it cannot be added, because another constraint of the table is named two\nlines; rename or remove that one, then compare again`,
+		);
+		expect(json(verify(prepared)).issues).toContainEqual(
+			expect.objectContaining({ type: 'fk_name_taken', severity: 'error' }),
+		);
+	});
+
+	it('says which name is taken when it refuses to migrate a managed table', async () => {
+		const prepared = await takenName('declared_fk');
+		const { default: declared } = await import(prepared.schemaFile);
+		await expect(
+			migratePgInternal(prepared.pool, declared.model, {
+				schema: prepared.schema,
+			}),
+		).rejects.toMatchObject({
+			refusal: 'unsupported-change',
+			message: expect.stringContaining(
+				'converge refuses foreign key declared_fk on fk_child: it cannot be added, because another constraint of the table is named declared_fk; rename or remove that one, then compare again',
+			),
+		});
+	});
+
+	it.each(['migrate', 'apply'])(
+		'refuses a managed key whose declared name is taken, through dbsp %s',
+		async (command) => {
+			const prepared = await takenName('declared_fk');
+			const result =
+				command === 'apply'
+					? apply(prepared)
+					: run(prepared, [
+							'migrate',
+							'./schema.ts',
+							'--db',
+							prepared.databaseUrl,
+							'--schema',
+							prepared.schema,
+							'--format',
+							'json',
+						]);
+			expect(result.status, result.output).toBe(command === 'apply' ? 29 : 74);
+			expect(result.stdout).toContain(
+				'another constraint of the table is named declared_fk; rename or remove that one, then compare again',
+			);
+			expect(await foreignKeys(prepared)).toEqual([]);
+		},
+	);
+
+	it('leaves the name of a managed key to the user and applies the other changes', async () => {
+		const prepared = await recordedNotValid();
+		const before = await foreignKeys(prepared);
+		await declareNamed(prepared, 'declared_fk', ', notValid: true');
+		const { default: declared } = await import(prepared.schemaFile);
+		await expect(
+			migratePgInternal(prepared.pool, declared.model, {
+				schema: prepared.schema,
+				mode: 'check',
+			}),
+		).resolves.toEqual({ kind: 'no-drift' });
+		expect(json(apply(prepared))).toMatchObject(NO_DRIFT);
+		await declareNamed(
+			prepared,
+			'declared_fk',
+			', notValid: true',
+			"\n    note: { type: 'integer', nullable: true },",
+		);
+		migrate(prepared);
+		expect(
+			(
+				await prepared.pool.query(
+					'SELECT attname FROM pg_attribute WHERE attrelid = $1::regclass AND attname = $2',
+					[`${prepared.schema}.fk_child`, 'note'],
+				)
+			).rows,
+		).toEqual([{ attname: 'note' }]);
+		expect(await foreignKeys(prepared)).toEqual(before);
+	});
+
+	it('adds a named key to a managed table under its declared name', async () => {
+		const prepared = await fixtures.prepared('');
+		await declare(prepared, [parentTable, childTable([])]);
+		migrate(prepared);
+		await declareNamed(prepared, 'Billing "Link" key');
+		migrate(prepared);
+		expect(await foreignKeys(prepared)).toEqual([
+			expect.objectContaining({ name: 'Billing "Link" key', validated: true }),
+		]);
+		expect(json(verify(prepared))).toMatchObject({ valid: true, issues: [] });
+		expect(json(apply(prepared))).toMatchObject(NO_DRIFT);
+	});
+
+	/** Unmanaged tables that match `declareNamed`, whose key PostgreSQL named. */
+	const unmanaged = async () => {
+		const prepared = await fixtures.prepared('');
+		const target = quoteIdent(prepared.schema);
+		await sql(
+			prepared,
+			`CREATE TABLE ${target}.fk_parent (id integer PRIMARY KEY);
+			 CREATE TABLE ${target}.fk_child (id integer PRIMARY KEY, parent_id integer REFERENCES ${target}.fk_parent (id), other_id integer);
+			 CREATE INDEX fk_child_parent_id_index ON ${target}.fk_child (parent_id);
+			 CREATE INDEX fk_child_other_id_index ON ${target}.fk_child (other_id);`,
+		);
+		await declareNamed(prepared, 'declared_fk', '', '', true);
+		return prepared;
+	};
+	const LIVE = [expect.objectContaining({ name: 'fk_child_parent_id_fkey' })];
+
+	it('adopts a table whose key has another name, through dbsp migrate', async () => {
+		const prepared = await unmanaged();
+		migrate(prepared);
+		expect(await foreignKeys(prepared)).toEqual(LIVE);
+		expect(json(verify(prepared)).issues).toMatchObject([
+			{ type: 'fk_name_mismatch' },
+		]);
+	});
+
+	it('adopts a table whose key has another name, through dbsp apply', async () => {
+		const prepared = await unmanaged();
+		const applied = apply(prepared);
+		expect(applied.status, applied.output).toBe(0);
+		expect(json(applied)).toMatchObject({ outcome: 'completed' });
+		expect(await foreignKeys(prepared)).toEqual(LIVE);
+	});
+
+	it('adopts a table whose key is renamed between the plan and its execution', async () => {
+		const prepared = await unmanaged();
+		const planned = run(prepared, [
+			'apply',
+			'--schema-file',
+			'./schema.ts',
+			'--db',
+			prepared.databaseUrl,
+			'--schema',
+			prepared.schema,
+			'--format',
+			'json',
+		]);
+		const { runId, planDigest } = json(planned);
+		await sql(
+			prepared,
+			rename(prepared, 'fk_child_parent_id_fkey', 'renamed_fk'),
+		);
+		const applied = run(prepared, [
+			'apply',
+			runId,
+			'--plan-digest',
+			planDigest,
+			'--db',
+			prepared.databaseUrl,
+			'--format',
+			'json',
+		]);
+		expect(applied.status, applied.output).toBe(0);
+		expect(json(applied)).toMatchObject({ outcome: 'completed' });
+		expect(await foreignKeys(prepared)).toEqual([
+			expect.objectContaining({ name: 'renamed_fk' }),
+		]);
+	});
+
+	it.each([
+		['keeps the key', ' DEFERRABLE', { deferrable: true }],
+		['changes only its timing', '', { deferrable: true }],
+	])(
+		'does not add a key to a partition under the name of the one its parent has, when the parent %s',
+		async (_label, clause, parent) => {
+			const prepared = await fixtures.prepared('');
+			const schema = quoteIdent(prepared.schema);
+			await sql(
+				prepared,
+				`CREATE TABLE ${schema}.r (id integer PRIMARY KEY);
+				 CREATE TABLE ${schema}.p (id integer NOT NULL, ref integer, CONSTRAINT fk_l_ref FOREIGN KEY (ref) REFERENCES ${schema}.r (id)${clause}) PARTITION BY RANGE (id);
+				 CREATE TABLE ${schema}.l PARTITION OF ${schema}.p FOR VALUES FROM (0) TO (5);`,
+			);
+			const columns: TableIR['columns'] = [
+				{ name: 'id', type: 'integer', nullable: false },
+				{ name: 'ref', type: 'integer', nullable: true },
+			];
+			const key = (extra: Partial<ForeignKeyIR>): ForeignKeyIR => ({
+				columns: ['ref'],
+				references: { table: 'r', columns: ['id'] },
+				...extra,
+			});
+			const desired = createPgPhysicalModel({
+				mode: 'logical',
+				schema: prepared.schema,
+				model: modelOf([
+					{
+						name: 'r',
+						columns: [{ name: 'id', type: 'integer', nullable: false }],
+						primaryKey: 'id',
+						foreignKeys: [],
+						indexes: [],
+					},
+					{
+						name: 'p',
+						columns,
+						partition: { strategy: 'RANGE', columns: ['id'] },
+						foreignKeys: [key(parent)],
+						indexes: [],
+					},
+					{ name: 'l', columns, foreignKeys: [key({})], indexes: [] },
+				]),
+			});
+			const adapter = createPgAdapter(prepared.pool);
+			const compare = async () =>
+				(await comparePgDatabaseSchema(adapter, desired)).changes.filter(
+					({ kind }) => kind.includes('foreign_key'),
+				);
+			const taken = {
+				kind: 'foreign_key_name_taken',
+				table: 'l',
+				destructive: false,
+				details:
+					'foreign key fk_l_ref on l: it cannot be added, because another constraint of the table is named fk_l_ref; rename or remove that one, then compare again',
+				meta: expect.objectContaining({ declaredName: 'fk_l_ref' }),
+			};
+			const diff = await comparePgDatabaseSchema(adapter, desired);
+			expect(await compare()).toContainEqual(taken);
+			await runAll(
+				prepared,
+				renderMigrationSQL(diff, { includeDestructive: true }),
+			);
+			expect(await compare()).toEqual([taken]);
+		},
+	);
+
+	it('adds a key to a partition under the name that the removal of its parent key frees', async () => {
+		const prepared = await fixtures.prepared('');
+		const schema = quoteIdent(prepared.schema);
+		await sql(
+			prepared,
+			`CREATE TABLE ${schema}.r (id integer PRIMARY KEY);
+			 CREATE TABLE ${schema}.p (id integer NOT NULL, ref integer, CONSTRAINT fk_l_ref FOREIGN KEY (ref) REFERENCES ${schema}.r (id)) PARTITION BY RANGE (id);
+			 CREATE TABLE ${schema}.l PARTITION OF ${schema}.p FOR VALUES FROM (0) TO (5);`,
+		);
+		const columns: TableIR['columns'] = [
+			{ name: 'id', type: 'integer', nullable: false },
+			{ name: 'ref', type: 'integer', nullable: true },
+		];
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			schema: prepared.schema,
+			model: modelOf([
+				{
+					name: 'r',
+					columns: [{ name: 'id', type: 'integer', nullable: false }],
+					primaryKey: 'id',
+					foreignKeys: [],
+					indexes: [],
+				},
+				{
+					name: 'p',
+					columns,
+					partition: { strategy: 'RANGE', columns: ['id'] },
+					foreignKeys: [],
+					indexes: [],
+				},
+				{
+					name: 'l',
+					columns,
+					foreignKeys: [
+						{
+							columns: ['ref'],
+							references: { table: 'r', columns: ['id'] },
+							deferrable: true,
+						},
+					],
+					indexes: [],
+				},
+			]),
+		});
+		const adapter = createPgAdapter(prepared.pool);
+		const compare = async () =>
+			(await comparePgDatabaseSchema(adapter, desired)).changes
+				.filter(({ kind }) => kind.includes('foreign_key'))
+				.map(({ kind, table }) => `${kind} ${table}`);
+		expect((await compare()).sort()).toEqual([
+			'add_foreign_key l',
+			'drop_foreign_key p',
+		]);
+		await runAll(
+			prepared,
+			renderMigrationSQL(await comparePgDatabaseSchema(adapter, desired), {
+				includeDestructive: true,
+			}),
+		);
+		expect(await compare()).toEqual([]);
+		expect(
+			(
+				await prepared.pool.query(
+					`SELECT conname, pg_get_constraintdef(oid) AS definition, conparentid <> 0 AS inherited FROM pg_constraint WHERE conrelid = '${schema}.l'::regclass AND contype = 'f'`,
+				)
+			).rows,
+		).toEqual([
+			{
+				conname: 'fk_l_ref',
+				definition: expect.stringMatching(
+					/^FOREIGN KEY \(ref\) REFERENCES .*r\(id\) DEFERRABLE$/,
+				),
+				inherited: false,
+			},
+		]);
+	});
 });
 
 describe('temporal foreign keys', { concurrent: false }, () => {
