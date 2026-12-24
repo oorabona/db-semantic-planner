@@ -297,6 +297,18 @@ describe('#1624 GUI NQL programs', () => {
 		});
 	});
 
+	it('shows the included rows of a bound read as the same read alone', async () => {
+		const alone = await run(
+			'source_rows | select id, child_rows.* | where id = 1',
+		);
+		const bound = await run(
+			'source_rows | where id = 1 | bind b\nb | select id, child_rows.*',
+		);
+
+		expect(bound.rows).toEqual(alone.rows);
+		expect(JSON.stringify(bound.rows)).toContain('"2026-01-02 03:04:05+00"');
+	});
+
 	it('stores nothing when the last read fails', async () => {
 		await expect(
 			run(`${boundWrite}\nsource_rows | select id / (id - id) as ratio`),

@@ -133,7 +133,7 @@ export interface RefOptions {
 	notValid?: boolean;
 	/** Marks a column-level ref as an explicit primary key column. */
 	isPrimaryKey?: boolean;
-	/** Target schema name (omit for same-schema references) */
+	/** Target schema name (omit for same-schema references). The target table and `references` are then database names, which `dbCasing` does not map. */
 	schema?: string;
 
 	// FK column constraints
@@ -1466,37 +1466,9 @@ function deriveInverseRelation(
 // ============================================================================
 
 /**
- * Returns the ColumnType of the primary key in the target table definition.
- * Falls back to 'uuid' if the target is not found or has no explicit PK.
- */
-function getTargetPkType(
-	definition: SchemaDefinition,
-	target: string,
-): ColumnType {
-	const targetDef = definition[target];
-	if (!targetDef) return 'uuid';
-
-	for (const [, colDef] of Object.entries(targetDef)) {
-		if (isRef(colDef)) continue;
-		const def = normalizeColumnDef(colDef);
-		if (def.primaryKey) return def.type;
-	}
-
-	if ('id' in targetDef) {
-		const idDef = targetDef.id;
-		if (idDef)
-			return isRef(idDef)
-				? (idDef.options.type ?? 'uuid')
-				: normalizeColumnDef(idDef).type;
-	}
-	return 'uuid';
-}
-
-/**
  * Returns the ColumnType for a specific named column in a target table definition.
- * Used by buildRefColumn to derive the source column type when `references` points
- * to a non-PK unique column. For a ref without an explicit type, follow the
- * referenced column to infer its type. Returns `undefined` when unresolved.
+ * Used by buildRefColumn to derive the source column type. For a ref without an
+ * explicit type, follow the referenced column to infer its type. Returns `undefined` when unresolved.
  */
 function getReferencedColumnType(
 	targetDef: TableDef,
@@ -1545,10 +1517,6 @@ function buildRefColumn(
 	columnDef: RefDefinition,
 	definition: SchemaDefinition,
 ): { col: ColumnIR; fk: ForeignKeyIR } {
-	// R5-1: When options.references specifies a single target column, derive the
-	// source column type from THAT column's type rather than the target's PK type.
-	// This prevents a type mismatch when the FK points at a unique non-PK column
-	// that has a different type than the table's PK (e.g. email:string vs id:uuid).
 	const targetDef = definition[columnDef.target];
 	const externalSchema = normalizeReferenceSchema(columnDef.options.schema);
 	if (externalSchema !== undefined) {
@@ -1558,16 +1526,20 @@ function buildRefColumn(
 			columnName,
 		);
 	}
-	const targetCol =
-		columnDef.options.references?.length === 1
-			? columnDef.options.references[0]
-			: undefined;
+	if (
+		columnDef.options.references &&
+		columnDef.options.references.length !== 1
+	) {
+		throw new SchemaValidationError(
+			`FK column '${columnName}' got 'references' with ${columnDef.options.references.length} columns; column-level FK requires exactly one target column (use table-level foreignKeys for composite FKs).`,
+		);
+	}
+	// The foreign key references `id` when `references` is absent, so the type comes from it too.
+	const targetCol = columnDef.options.references?.[0] ?? 'id';
 	const type =
 		columnDef.options.type ??
-		(targetCol && targetDef
-			? (getReferencedColumnType(targetDef, targetCol, definition) ??
-				getTargetPkType(definition, columnDef.target))
-			: getTargetPkType(definition, columnDef.target));
+		(targetDef && getReferencedColumnType(targetDef, targetCol, definition)) ??
+		'uuid';
 	const col: Mutable<ColumnIR> = {
 		name: columnName,
 		type,
@@ -1580,14 +1552,6 @@ function buildRefColumn(
 	if (columnDef.options.unique) col.unique = true;
 	if (columnDef.options.autoIncrement) col.autoIncrement = true;
 
-	if (
-		columnDef.options.references &&
-		columnDef.options.references.length !== 1
-	) {
-		throw new SchemaValidationError(
-			`FK column '${columnName}' got 'references' with ${columnDef.options.references.length} columns; column-level FK requires exactly one target column (use table-level foreignKeys for composite FKs).`,
-		);
-	}
 	const fk: Mutable<ForeignKeyIR> = {
 		columns: [columnName],
 		references: {

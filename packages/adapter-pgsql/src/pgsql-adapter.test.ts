@@ -1912,7 +1912,8 @@ describe('owned compiled reads', () => {
 				.orderBy('call_line')
 				.all();
 		await read(any('callee_id', [3, 4, 5]), 1, 'jsx_close');
-		await read(any('callee_id', [9]), 2, 'jsx_close');
+		// NaN is not equal to itself: the list still counts as unconverted.
+		await read(any('callee_id', [Number.NaN]), 2, 'jsx_close');
 		const node = any('callee_id', [4, 6]);
 		const assertHit = hitCounters();
 		await read(node, 3, 'jsx');

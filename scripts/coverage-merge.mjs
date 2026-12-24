@@ -13,8 +13,14 @@ import { CoverageReport } from 'monocart-coverage-reports';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const packages = ['types', 'nql', 'core', 'adapter-pgsql'];
-// The unit runs that scripts/run-unit-tests.mjs collects, and the E2E suite.
-const runs = [...packages, 'cli', 'mcp-server', 'e2e'];
+// The unit runs that scripts/run-unit-tests.mjs collects, and the E2E suite:
+// one directory e2e, or one e2e-<shard> per shard.
+const profileRoot = resolve(root, 'coverage/profiles');
+const e2e = existsSync(profileRoot)
+	? readdirSync(profileRoot).filter((name) => name === 'e2e' || name.startsWith('e2e-'))
+	: [];
+if (e2e.length === 0) throw new Error(`no E2E coverage profile in ${profileRoot}`);
+const runs = [...packages, 'cli', 'mcp-server', ...e2e.sort()];
 
 const shipped = new Set();
 for (const name of packages) {
@@ -25,7 +31,7 @@ for (const name of packages) {
 	}
 }
 
-const profiles = runs.map((run) => resolve(root, 'coverage/profiles', run, 'raw'));
+const profiles = runs.map((run) => resolve(profileRoot, run, 'raw'));
 const missing = profiles.filter(
 	(profile) => !existsSync(profile) || !readdirSync(profile).some((file) => file.startsWith('coverage-')),
 );

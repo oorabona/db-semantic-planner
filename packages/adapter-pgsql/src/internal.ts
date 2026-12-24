@@ -41,6 +41,8 @@ export {
 	managedSchemaDiff,
 	needsDataMigration,
 } from './ddl/schema-diff.js';
+export { showIncludedValues } from './included-values.js';
+export { truncatePgIdentifier } from './physical-model/automatic-indexes.js';
 export {
 	assertPgExportedForeignKeyNames,
 	pgUniqueConstraintName,

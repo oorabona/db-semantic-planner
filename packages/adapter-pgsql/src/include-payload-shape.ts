@@ -15,11 +15,13 @@ import {
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import { truncateIdentifier } from './column-metadata.js';
 import { chosenRelationColumnAlias } from './handlers/include/json-agg.js';
+import { keepsValueInJson } from './included-values.js';
 import {
 	jsonAggContainerShape,
 	resolveJsonAggColumnReadHandling,
 } from './json-agg-read-handling.js';
 import type { PlanDecision } from './plan-decision.js';
+import { resultSlotForOutput } from './projection-envelope.js';
 import {
 	assertProjectedJsonContainerCanBeAggregated,
 	requireRelationTargetColumn,
@@ -411,6 +413,29 @@ export function resolveIncludePayloadShapes(
 				descriptor?.requestedRead?.option === undefined
 					? { ...handling, outputKey: publicKey }
 					: undefined;
+			// Inside JSON, the declaration decides how the value travels.
+			const producer = descriptor
+				? descriptor.source.kind === 'modelColumn' &&
+					descriptor.shape.kind === 'scalar'
+					? (descriptor.producerColumn ??
+						model
+							?.getTable(descriptor.source.table)
+							?.columns.find(
+								({ name }) =>
+									name === (descriptor.source as { column: string }).column,
+							))
+					: undefined
+				: declared;
+			const typedCell =
+				(strategy === 'json_agg' || strategy === 'cte') &&
+				readHandling === undefined &&
+				(descriptor?.requestedRead !== undefined ||
+					producer === undefined ||
+					!keepsValueInJson(producer))
+					? descriptor
+						? resultSlotForOutput(descriptor)
+						: {}
+					: undefined;
 			columns.push({
 				logicalName,
 				physicalName,
@@ -424,6 +449,7 @@ export function resolveIncludePayloadShapes(
 									: `${path}.${publicKey}`,
 							),
 				...(readHandling && { readHandling }),
+				...(typedCell && { typedCell }),
 			});
 		}
 		const children: IncludePayloadShape[] = [];
@@ -540,6 +566,7 @@ export function resolveIncludePayloadShapes(
 			),
 			columns,
 			children,
+			valuesRead: true,
 			...(presence && { presence }),
 		};
 		resolved.set(path, shape);

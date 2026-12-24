@@ -367,6 +367,26 @@ and `lateral` limit rows per parent. Refusals identify the full nested include p
 
 Each modeled include column uses its explicit alias, or its declared model name when no alias is supplied. `dbCasing` affects SQL references, while known columns keep their public keys and read conversions. A local CTE that relays a physical `SELECT *` also exposes columns absent from the model: a nested `author.*` include keeps their PostgreSQL JSON keys and values, and `author.* | flat` keeps every returned position under `author.<server name>` with the driver's value. Fluent API inference declares only modeled columns; `orm.nql<T>` uses the caller's type. PostgreSQL JSON represents an undeclared bigint as a JSON number and an undeclared timestamp as text; use an explicit modeled selection when their read conversion matters.
 
+### Values of included columns
+
+A declared column of an included row has the value that selecting the same column directly returns, at every depth, with `json_agg`, `lateral`, `join` and recursive includes. With the default parsers of the driver:
+
+| Column | Value in an included row |
+|---|---|
+| `date`, `timestamp` | `Date`; `Infinity` or `-Infinity` for an infinite one |
+| `bigint`, `decimal` | The type its `js` option asks for, or its default (`bigint`, exact text) |
+| `bytea` | `Buffer` |
+| Arrays, `interval`, `point` and other types | What the parser of the connection returns |
+
+`include()` and the NQL relation selections, the outputs of an included named query (`sum`, `count`, `max`), and every method that returns included rows follow this rule. `stream()` gives the read values in the transport field.
+
+Rows that travel as JSON (`json_agg` and recursive includes) keep the value that JSON holds in two cases:
+
+- A column declared `string`, `text`, `uuid`, `integer`, `boolean`, `json` or `jsonb` travels as plain JSON, unless its `dbType` names a type of another kind. `varchar` and `text` are of one kind, and `json` without a `dbType` is a `jsonb` column. A parser that your pool replaces for one of these types applies to a direct select and not to an included row. Declare the real type of the column in `dbType` when it differs, for example `{ type: 'json', dbType: 'json' }` for a native `json` column.
+- A column that the schema does not declare, when the include takes every column (`sales.*`) of a named query over `select *`. Name the column in the include, as in `sales.extra`, to read it like a selected one.
+
+In that same form, PostgreSQL turns the whole row into `jsonb`, declared columns included, so it refuses a native `json` document that holds `\u0000`. Name the columns in the include, or use `sales.* | flat`.
+
 A non-recursive include returns its rows under the name of its relation at every depth: `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, and `include('users', { via: 'author' })` returns `author`. A recursive include keeps the written name, also with `via`.
 
 NQL's unaliased `relation.column` label is a default flat label, not an explicit alias. Flat SQL keeps that label; nested JSON uses the column's declared name. An explicit `as` supplies the public column key.
