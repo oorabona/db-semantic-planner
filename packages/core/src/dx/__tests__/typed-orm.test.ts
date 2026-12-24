@@ -65,6 +65,7 @@ import { createOrm } from '../orm.js';
 import type { OrmInstance } from '../orm-instance-types.js';
 import type { AnyQueryBuilder, QueryBuilder } from '../query-builder-types.js';
 import { rangeContainedBy, rangeContains, rangeOverlaps } from '../range.js';
+import type { getSchemaFromDb } from '../schema.js';
 import {
 	type InferredRangeValue,
 	type JsonValue,
@@ -1931,14 +1932,23 @@ describe('column names of a typed query (#1729)', () => {
 		const untyped = createOrm({ model: staff.model, adapter });
 		const anything = null as any;
 		compiled(() => {
-			for (const t of [untyped.select('employees')]) {
+			const introspected = createOrm({
+				schema: null as unknown as Awaited<ReturnType<typeof getSchemaFromDb>>,
+				adapter,
+			});
+			for (const t of [
+				untyped.select('employees'),
+				introspected.select('employees'),
+			]) {
 				t.where(eq(name, 1)).having(eq('x.y', 1)).orderBy('zz');
 				t.groupBy(['zz']).distinctOn('zz').sum('zz');
 				t.columns(['zz']).coalesce(['zz', 'yy'], 'x').count('zz');
 				t.orderBy({ zz: 'asc' }).orderBy([{ column: 'zz' }]);
 				t.where({ zz: 1 });
 			}
-			anything.where(eq('zz', 1)).columns(['zz']);
+			const ofAny = (t: QueryBuilder<any>) =>
+				t.where(eq('zz', 1)).columns(['zz']).orderBy('zz').max('zz');
+			ofAny(anything);
 			const w = db
 				.withCte('v')
 				.fromUnnest({ id: [1] }, { id: 'int4' })

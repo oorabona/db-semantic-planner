@@ -653,6 +653,28 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 
 		// A CTE lists its columns even on this ORM; a condition typed WhereIntent has no names.
 		const wrong = (name: string): WhereIntent => eq(name, 1);
+		it('keeps the class of each refusal', () => {
+			const name = (run: () => unknown) => {
+				try {
+					run();
+				} catch (error) {
+					return (error as Error).name;
+				}
+				return 'not refused';
+			};
+			expect(name(() => orders().where(eq('nope', 1)).dump())).toBe('Error');
+			expect(
+				name(() =>
+					paid()
+						.query((q) => q.select('paid').where(wrong('nope')))
+						.dump(),
+				),
+			).toBe('Error');
+			expect(name(() => joined().where(eq('x.name', 1)).dump())).toBe(
+				'RelationNotFoundError',
+			);
+		});
+
 		const paid = () => orm.withCte('paid').as(orders().columns(['id']));
 		const PAID = "CTE 'paid' does not project column 'nope'.";
 		it.each([
