@@ -23,6 +23,7 @@ import type {
 	A_Indirection,
 	Alias,
 	BoolExpr,
+	BooleanTest,
 	CaseExpr,
 	CaseWhen,
 	ClosePortalStmt,
@@ -117,6 +118,8 @@ export function deparse(node: Node): string {
 			return deparseTypeName(inner as TypeName);
 		case 'NullTest':
 			return deparseNullTest(inner as NullTest);
+		case 'BooleanTest':
+			return deparseBooleanTest(inner as BooleanTest);
 		case 'SubLink':
 			return deparseSubLink(inner as SubLink);
 		case 'ParamRef':
@@ -739,6 +742,12 @@ function deparseNullTest(node: NullTest): string {
 		return `${arg} IS NULL`;
 	}
 	return `${arg} IS NOT NULL`;
+}
+
+/** `IS` binds tighter than `NOT`, `AND` and `OR`: the operand is in parentheses. */
+function deparseBooleanTest(node: BooleanTest): string {
+	const arg = node.arg ? deparse(node.arg) : '';
+	return `(${arg}) ${node.booltesttype!.replaceAll('_', ' ')}`;
 }
 
 // ---------------------------------------------------------------------------

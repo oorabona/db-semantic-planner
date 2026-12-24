@@ -2384,9 +2384,9 @@ describe('Bug regressions', () => {
 			const { sql, params } = blogToSQL(
 				'authors | where every(posts).published = true',
 			);
-			// every(posts).published = true → NOT EXISTS (... AND NOT (published = $1))
-			expect(sql).toContain('not (exists');
-			expect(sql).toContain('and not (');
+			expect(sql).toBe(
+				'select authors.* from authors where not (exists (select 1 from posts as posts_exists_0 where authors.id = posts_exists_0."authorid" and (not (posts_exists_0.published = $1) or not (posts_exists_0.published is distinct from null))))',
+			);
 			expect(params).toContain(true);
 			// Must only have ONE parameter (not duplicated)
 			expect(params).toHaveLength(1);

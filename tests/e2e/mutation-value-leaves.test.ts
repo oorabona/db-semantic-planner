@@ -20541,6 +20541,67 @@ copied | select id`;
 		});
 		afterEach(async () => fixture.end());
 
+		it.each(['final read', 'write source'] as const)(
+			'refuses an ordinary cte include in the %s of a composed write (#1776)',
+			async (place) => {
+				const definition = schema(tables);
+				const relation = definition.model.getRelation('posts.author');
+				if (relation === undefined)
+					throw new Error('Expected the author relation');
+				Object.assign(relation, { includeStrategy: 'cte' });
+				const adapter = createPgAdapter(fixture, { model: definition.model });
+				const read = (
+					from: string,
+					include: boolean,
+					fields = ['id', 'score'],
+				): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields },
+					...(include ? { include: [{ relation: 'author' }] } : {}),
+				});
+				const source = read('posts', place === 'write source');
+				const bundle: CompiledNqlQuery = {
+					bindings: new Map([['written', read('narrow', false)]]),
+					mutationBindings: new Map([
+						[
+							'written',
+							{
+								type: 'insert_from',
+								table: 'narrow',
+								source: 'observed',
+								sourceQuery: source,
+								columns: ['id', 'score'],
+								returning: ['id'],
+							},
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'walk',
+								base: read('users', false, ['id']),
+								step: read('walk', false, ['id']),
+								unionAll: false,
+							},
+						],
+						query: read('posts', place === 'final read'),
+					},
+				};
+				expect(() => adapter.compile(bundle)).toThrow(
+					new InvalidOperationError(
+						'include',
+						"Include include[0](author) cannot use 'cte', the includeStrategy hint of relation 'author': only a recursive include reads its relation through a CTE. Change that hint.",
+					),
+				);
+				expect(
+					(await fixture.query('SELECT count(*)::int AS n FROM narrow')).rows,
+				).toStrictEqual([{ n: 0 }]);
+			},
+		);
+
 		const fixtureOrm = (
 			defaultFilters: Record<string, WhereIntent> = {},
 			hooks?: ReturnType<typeof createHookManager>,
@@ -22620,80 +22681,6 @@ upsert into narrow on id from sourceRows where id in (source_rows | select id) |
 			},
 		);
 
-		it('keeps the text output of an include CTE visible in the final recursive scope', async () => {
-			await fixture.query(`
-				CREATE TEMP TABLE author_cte (id int4, email pg_catalog.uuid);
-				CREATE TEMP TABLE audit (id int4, email text)
-			`);
-			const definition = schema({
-				...tables,
-				author_cte: { id, email: { type: 'uuid', dbType: 'pg_catalog.uuid' } },
-				audit: { id, email: 'text' },
-			});
-			const adapter = createPgAdapter(fixture, { model: definition.model });
-			const db = createOrm({ schema: definition, adapter });
-			const builder = db
-				.select('posts')
-				.include('author')
-				.withPlanOptions({ defaultIncludeStrategy: 'cte' });
-			const leaf = (
-				builder as typeof builder & {
-					buildRelationalReadIntent(
-						path: string,
-						cteNames: string[],
-					): QueryIntent;
-				}
-			).buildRelationalReadIntent('CTE query', ['walk']);
-			const read = (from: string, fields: string[]): QueryIntent => ({
-				type: 'select',
-				from,
-				select: { type: 'fields', fields },
-			});
-			const source = read('author_cte', ['id', 'email']);
-			const compiled = adapter.compile({
-				bindings: new Map([
-					['observed', source],
-					['written', source],
-				]),
-				mutationBindings: new Map([
-					[
-						'written',
-						{
-							type: 'insert_from',
-							table: 'audit',
-							source: 'observed',
-							sourceQuery: source,
-							where: any('email', ['a@x']),
-							returning: ['id'],
-						},
-					],
-				]),
-				cteQuery: {
-					kind: 'cteQuery',
-					ctes: [
-						{
-							kind: 'rawCte',
-							name: 'walk',
-							base: read('users', ['id']),
-							step: read('walk', ['id']),
-							unionAll: false,
-						},
-					],
-					query: leaf,
-				},
-			});
-			expect
-				.soft([compiled.sql, compiled.parameters])
-				.toStrictEqual([
-					'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT author_cte.id, author_cte.email FROM author_cte), written AS (INSERT INTO audit (id, email) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.email AS email FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.email = ANY ($1) RETURNING audit.id AS id), walk AS (SELECT users.id FROM users UNION SELECT walk.id FROM walk), author_cte AS (SELECT users_inner_0.* FROM users AS users_inner_0) SELECT posts.* FROM posts LEFT JOIN author_cte AS author_ref_0 ON posts.uid = author_ref_0.id',
-					[['a@x']],
-				]);
-			await adapter.execute(compiled);
-			expect(
-				(await fixture.query('SELECT id, email FROM audit')).rows,
-			).toStrictEqual([{ id: 1, email: 'a@x' }]);
-		});
-
 		it.each([
 			{
 				recursive: false,
@@ -23567,76 +23554,6 @@ copied | select id`,
 			).toStrictEqual([{ id: 2, key: 'word' }]);
 		});
 
-		it('types the UUID output of a fallback with its own include CTE', async () => {
-			const plain = { id, key: 'text' } as const;
-			const definition = schema({
-				...tables,
-				posts: {
-					...tables.posts,
-					key: { type: 'uuid', dbType: 'pg_catalog.uuid' },
-				},
-				observed: plain,
-				sink: plain,
-			});
-			const relation = definition.model.getRelation('posts.author');
-			if (relation === undefined)
-				throw new Error('Expected the author relation');
-			Object.assign(relation, { includeStrategy: 'cte' });
-			await fixture.query('CREATE TEMP TABLE sink (id int4, key text)');
-			const adapter = createPgAdapter(fixture, { model: definition.model });
-			const readIds = (from: string): QueryIntent => ({
-				type: 'select',
-				from,
-				select: { type: 'fields', fields: ['id'] },
-			});
-			const observed: QueryIntent = {
-				type: 'select',
-				from: 'posts',
-				select: { type: 'fields', fields: ['id', 'key'] },
-				include: [{ relation: 'author' }],
-			};
-			const compiled = adapter.compile({
-				bindings: new Map([['written', observed]]),
-				mutationBindings: new Map([
-					[
-						'written',
-						{
-							type: 'insert_from',
-							table: 'sink',
-							source: 'observed',
-							sourceQuery: observed,
-							columns: ['id', 'key'],
-							where: any('key', [key1]),
-							returning: ['id'],
-						},
-					],
-				]),
-				cteQuery: {
-					kind: 'cteQuery',
-					ctes: [
-						{
-							kind: 'rawCte',
-							name: 'walk',
-							base: readIds('users'),
-							step: readIds('walk'),
-							unionAll: false,
-						},
-					],
-					query: readIds('written'),
-				},
-			});
-			expect
-				.soft([compiled.sql, compiled.parameters])
-				.toStrictEqual([
-					'WITH RECURSIVE written AS (WITH __dbsp_write_source_1 AS (WITH author_cte AS (SELECT users_inner_0.* FROM users AS users_inner_0) SELECT posts.id, posts.key FROM posts LEFT JOIN author_cte AS author_ref_0 ON posts.uid = author_ref_0.id) INSERT INTO sink (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS pg_catalog.uuid[])) RETURNING sink.id AS id), walk AS (SELECT users.id FROM users UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
-					[[key1]],
-				]);
-			await adapter.execute(compiled);
-			expect(
-				(await fixture.query('SELECT id, key FROM sink')).rows,
-			).toStrictEqual([{ id: 1, key: key1 }]);
-		});
-
 		it('keeps direct write targets physical and preserves partial source mapping', async () => {
 			await fixture.query(
 				'CREATE TEMP TABLE sink (id int4 PRIMARY KEY, score int4 DEFAULT 77, extra int4 DEFAULT 99)',
@@ -24076,107 +23993,6 @@ upsert into archive on id from posts`.dump();
 				[],
 			);
 		});
-
-		it.each(['(SELECT max(id) FROM __dbsp_write_source_1)', '7'])(
-			'preserves a nested include name and refuses opaque expression %s',
-			async (expression) => {
-				const definition = schema({ ...tables, audit: { id: 'integer' } });
-				const relation = definition.model.getRelation('posts.author');
-				if (relation === undefined)
-					throw new Error('Expected the author relation');
-				Object.assign(relation, { includeStrategy: 'cte' });
-				await fixture.query(
-					'CREATE TEMP TABLE audit (id int4); UPDATE posts SET uid = 1',
-				);
-				const adapter = createPgAdapter(fixture, { model: definition.model });
-				const picked: QueryIntent = {
-					type: 'select',
-					from: 'posts',
-					select: {
-						type: 'expressions',
-						columns: [{ kind: 'columnAlias', column: 'uid', alias: 'id' }],
-					},
-				};
-				const read: QueryIntent = {
-					type: 'select',
-					from: 'posts',
-					select: { type: 'fields', fields: ['id'] },
-					include: [{ relation: 'author' }],
-				};
-				const bundle: CompiledNqlQuery = {
-					bindings: new Map([
-						['author_cte', picked],
-						['copied', picked],
-					]),
-					mutationBindings: new Map([
-						[
-							'copied',
-							{
-								type: 'insert_from',
-								table: 'audit',
-								source: 'author_cte',
-								sourceQuery: picked,
-								returning: ['id'],
-							},
-						],
-					]),
-					mutation: {
-						type: 'insert_from',
-						table: 'narrow',
-						source: 'inner',
-						sourceQuery: read,
-						columns: ['id'],
-					},
-				};
-				const refused: CompiledNqlQuery = {
-					...bundle,
-					mutation: {
-						type: 'insert_from',
-						table: 'narrow',
-						source: 'inner',
-						columns: ['id'],
-						sourceQuery: {
-							...read,
-							select: {
-								type: 'expressions',
-								columns: [raw(expression, 'id').intent],
-							},
-						},
-					},
-				};
-				const sent = vi.spyOn(fixture, 'query');
-				try {
-					await expect
-						.soft((async () => adapter.execute(adapter.compile(refused)))())
-						.rejects.toThrow(
-							"Opaque SQL can see the write source binding 'author_cte'. Use a structured reference or read the source table directly.",
-						);
-					expect.soft(sent).not.toHaveBeenCalled();
-				} finally {
-					sent.mockRestore();
-				}
-				expect(
-					(await fixture.query('SELECT id FROM audit')).rows,
-				).toStrictEqual([]);
-				expect(
-					(await fixture.query('SELECT id FROM narrow')).rows,
-				).toStrictEqual([]);
-				const compiled = adapter.compile(bundle);
-				expect
-					.soft([compiled.sql, compiled.parameters])
-					.toStrictEqual([
-						'WITH __dbsp_write_source_1 AS (SELECT posts.uid AS id FROM posts), copied AS (INSERT INTO audit (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 RETURNING audit.id AS id), __dbsp_write_source_2 AS (WITH author_cte AS (SELECT users_inner_0.* FROM users AS users_inner_0) SELECT posts.id FROM posts LEFT JOIN author_cte AS author_ref_0 ON posts.uid = author_ref_0.id) INSERT INTO narrow (id) SELECT __dbsp_write_source_2.id AS id FROM __dbsp_write_source_2',
-						[],
-					]);
-				await adapter.execute(compiled);
-				expect(
-					(await fixture.query('SELECT id FROM audit')).rows,
-				).toStrictEqual([{ id: 1 }, { id: 1 }]);
-				expect(
-					(await fixture.query('SELECT id FROM narrow ORDER BY id')).rows,
-				).toStrictEqual([{ id: 1 }, { id: 2 }]);
-			},
-		);
 
 		it.each(['(SELECT max(id) FROM posts)', '7'])(
 			'refuses opaque final projection %s before the composed write reaches PostgreSQL',
@@ -25855,117 +25671,6 @@ insert into forwarded_text from forwarded where forwarded_key = ANY(${[uuid]}) |
 			}
 		}
 	});
-
-	it.each(['insert_from', 'upsert_from'] as const)(
-		'nql: keeps a declared %s source beside a generated final include CTE',
-		async (type) => {
-			const client = await (await getTestPool()).connect();
-			try {
-				await client.query(`
-					CREATE TEMP TABLE users (id int4 PRIMARY KEY, email text);
-					CREATE TEMP TABLE posts (id int4 PRIMARY KEY, "authorId" int4);
-					CREATE TEMP TABLE author_cte (id int4 PRIMARY KEY, email text, score int4);
-					CREATE TEMP TABLE sink (id int4 PRIMARY KEY, email text);
-					INSERT INTO users VALUES (1, 'user@x');
-					INSERT INTO posts VALUES (1, 1);
-					INSERT INTO author_cte VALUES (3, 'physical@x', 0), (4, 'excluded@x', 1)
-				`);
-				const id = { type: 'integer', primaryKey: true } as const;
-				const cols = { id, email: 'text' } as const;
-				const definition = schema({
-					users: cols,
-					posts: { id, authorId: ref('users', { as: 'author' }) },
-					author_cte: { ...cols, score: 'integer' },
-					sink: cols,
-				});
-				const adapter = createPgAdapter(client, {
-					borrowedClient: true,
-					model: definition.model,
-				});
-				const db = createOrm({ schema: definition, adapter });
-				const ids = (from: string): QueryIntent => ({
-					type: 'select',
-					from,
-					select: { type: 'fields', fields: ['id'] },
-				});
-				const builder = db
-					.select('posts')
-					.include('author')
-					.withPlanOptions({ defaultIncludeStrategy: 'cte' });
-				const read = (
-					builder as typeof builder & {
-						buildRelationalReadIntent(
-							path: string,
-							cteNames: string[],
-						): QueryIntent;
-					}
-				).buildRelationalReadIntent('CTE query', ['walk']);
-				const columns = {
-					table: 'sink',
-					source: 'author_cte',
-					columns: ['id', 'email'],
-					returning: ['id'],
-				};
-				const mutation =
-					type === 'insert_from'
-						? { type, ...columns }
-						: { type, ...columns, conflictColumns: ['id'] };
-				const conflict =
-					type === 'upsert_from'
-						? ' ON CONFLICT (id) DO UPDATE SET email = excluded.email'
-						: '';
-				for (const recursive of [true, false]) {
-					await client.query('TRUNCATE sink');
-					const bundle: CompiledNqlQuery = {
-						bindings: new Map([['written', ids('sink')]]),
-						mutationBindings: new Map([['written', mutation]]),
-						cteQuery: {
-							kind: 'cteQuery',
-							ctes: recursive
-								? [
-										{
-											kind: 'rawCte',
-											name: 'walk',
-											base: ids('users'),
-											step: ids('walk'),
-											unionAll: false,
-										},
-									]
-								: [{ kind: 'simpleCte', name: 'walk', query: ids('users') }],
-							query: read,
-						},
-					};
-					const compiled = adapter.compile(bundle, {
-						defaultFilters: { author_cte: eq('score', 0) },
-					});
-					const prefix = recursive ? 'WITH RECURSIVE' : 'WITH';
-					const walk = recursive
-						? 'SELECT users.id FROM users UNION SELECT walk.id FROM walk'
-						: 'SELECT users.id FROM users';
-					const include = recursive ? '__dbsp_write_source_1' : 'author_cte';
-					expect({
-						sql: compiled.sql,
-						params: compiled.parameters,
-					}).toStrictEqual({
-						sql: `${prefix} written AS (INSERT INTO sink (id, email) SELECT author_cte.id AS id, author_cte.email AS email FROM author_cte WHERE author_cte.score = $1${conflict} RETURNING sink.id AS id), walk AS (${walk}), ${include} AS (SELECT users_inner_0.* FROM users AS users_inner_0) SELECT posts.* FROM posts LEFT JOIN ${include} AS author_ref_0 ON posts."authorId" = author_ref_0.id`,
-						params: [0],
-					});
-					await client.query(compiled.sql, [...compiled.parameters]);
-					expect(
-						(await client.query('SELECT id, email FROM sink ORDER BY id')).rows,
-					).toStrictEqual([{ id: 3, email: 'physical@x' }]);
-				}
-			} finally {
-				try {
-					await client.query(
-						'DROP TABLE IF EXISTS pg_temp.sink, pg_temp.author_cte, pg_temp.posts, pg_temp.users',
-					);
-				} finally {
-					client.release();
-				}
-			}
-		},
-	);
 
 	it('nql: upsert-from where id in (binding) upserts the bound rows', async () => {
 		await query(

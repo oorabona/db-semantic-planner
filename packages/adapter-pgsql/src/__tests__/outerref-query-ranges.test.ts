@@ -1375,23 +1375,20 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 	const missingKey =
 		"Relation 'posts' target 'posts' resolves to the CTE 'posts', which does not project 'userId' (join key). Available: id";
 	it.each([
-		...(['cte', 'lateral'] as const).map(
-			(strategy) =>
-				[
-					`the join key of a ${strategy} include`,
-					() =>
-						blog()
-							.withCte('posts')
-							.fromUnnest({ id: [1] }, { id: 'int4' })
-							.query((db) =>
-								db
-									.select('users')
-									.include('posts')
-									.withPlanOptions({ defaultIncludeStrategy: strategy }),
-							),
-					missingKey,
-				] as const,
-		),
+		[
+			'the join key of a lateral include',
+			() =>
+				blog()
+					.withCte('posts')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.query((db) =>
+						db
+							.select('users')
+							.include('posts')
+							.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+					),
+			missingKey,
+		] as const,
 		[
 			'a filter on an include of an EXISTS',
 			() =>

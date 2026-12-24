@@ -258,8 +258,7 @@ orm
   condition (`.join('raw', { as: 'r', on: … })`) and in a scalar subquery (`subquery('raw').count()`). A body does
   not see its own name or a later CTE's name: such a name reads the declared table of that name, and is refused when
   there is none. A relation join or include whose target table shares a visible CTE's name reads that CTE, as
-  [Joins](./joins#names-under-a-cte-or-binding) states for every CTE, except the `cte` and `lateral` include
-  strategies described there.
+  [Joins](./joins#names-under-a-cte-or-binding) states for every CTE, with the refusals listed there.
 - **Default filters.** Each body keeps the filter policy of the builder it comes from: `orm.select(...)` carries its
   ORM's default filters, `orm.withoutDefaultFilters().select(...)` carries none. A read of a CTE takes no table's
   default filter, even when the CTE is named like a table; the tables a body reads keep theirs.
