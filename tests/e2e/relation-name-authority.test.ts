@@ -3,7 +3,10 @@ import {
 	createOrm,
 	eq,
 	exists,
+	not,
 	type OrmInstance,
+	outerRef,
+	rawExists,
 	ref,
 	schema,
 } from '@dbsp/core';
@@ -65,6 +68,9 @@ describe('a relation name reads the rows of its own foreign key', () => {
 			INSERT INTO employees VALUES (1, 'Ann', 1, NULL), (2, 'Bob', 2, 1), (3, 'Cid', 2, 2);
 			INSERT INTO projects VALUES (1, 1, 2, 3), (2, 2, 1, 3);
 			INSERT INTO tasks VALUES (10, 1), (20, 2);
+			CREATE TABLE people (id int PRIMARY KEY, home_id int, work_id int);
+			CREATE TABLE jobs (id int PRIMARY KEY, person_id int, note text);
+			INSERT INTO people VALUES (1, 1, 2), (2, 2, 1);
 			RESET search_path;
 		`);
 		const adapter = await getTestAdapter();
@@ -248,4 +254,77 @@ describe('a relation name reads the rows of its own foreign key', () => {
 			{ id: 20, project_id: 2 },
 		]);
 	});
+
+	// The `department` of the body is its workplace. The enclosing schema calls
+	// the home `department`, or declares no such relation.
+	describe.each([['home_id'], [undefined]])(
+		'a rawExists() body from another schema, `department` on %s outside',
+		(outerKey) => {
+			const over = async (key?: string): Promise<any> => {
+				const department = (column: string) =>
+					column === key ? ref('departments', { as: 'department' }) : 'integer';
+				const tables = {
+					departments: { id, name: 'text' },
+					people: {
+						id,
+						home_id: department('home_id'),
+						work_id: department('work_id'),
+					},
+					jobs: {
+						id,
+						note: 'text',
+						person_id: ref('people', { as: 'person' }),
+					},
+				} as any;
+				return (
+					createOrm({
+						schema: schema(tables),
+						adapter: await getTestAdapter(),
+					}) as any
+				).withSchema(SCHEMA);
+			};
+
+			it.each([
+				['the body', false, 20, 10],
+				['its negation', true, 10, 20],
+			])(
+				'reads and writes the same row: %s',
+				async (_name, negated, hit, other) => {
+					const outer = await over(outerKey);
+					const body = rawExists(
+						(await over('work_id'))
+							.select('jobs')
+							.where(eq('id', outerRef('id')))
+							.where(
+								exists('person', {
+									include: { department: inner },
+									where: eq('department.name', 'Sales'),
+								}),
+							),
+					);
+					const condition = negated ? not(body) : body;
+					const jobs = () =>
+						outer.select('jobs').columns(['id', 'note']).orderBy('id');
+					const pool = await getTestPool();
+					await pool.query(
+						`TRUNCATE "${SCHEMA}".jobs; INSERT INTO "${SCHEMA}".jobs VALUES (10, 1, ''), (20, 2, '')`,
+					);
+
+					expect(await jobs().where(condition).all()).toEqual([
+						{ id: hit, note: '' },
+					]);
+					await outer
+						.update('jobs')
+						.set({ note: 'x' })
+						.where(condition)
+						.execute();
+					expect(await jobs().where(eq('note', 'x')).all()).toEqual([
+						{ id: hit, note: 'x' },
+					]);
+					await outer.delete('jobs').where(condition).execute();
+					expect(await jobs().all()).toEqual([{ id: other, note: '' }]);
+				},
+			);
+		},
+	);
 });
