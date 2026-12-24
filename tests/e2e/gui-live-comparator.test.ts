@@ -101,6 +101,16 @@ beforeAll(async () => {
 		CREATE TABLE ${quoteIdent(SCHEMA)}.final_rows (id integer PRIMARY KEY);
 		CREATE TABLE ${quoteIdent(SCHEMA)}.source_rows (id integer PRIMARY KEY);
 		INSERT INTO ${quoteIdent(SCHEMA)}.source_rows VALUES (1), (2), (3);
+		CREATE TABLE ${quoteIdent(SCHEMA)}.child_rows (
+			id integer PRIMARY KEY,
+			source_row_id integer REFERENCES ${quoteIdent(SCHEMA)}.source_rows,
+			detail jsonb,
+			big bigint,
+			at timestamptz
+		);
+		INSERT INTO ${quoteIdent(SCHEMA)}.child_rows VALUES
+			(31, 1, '{"a": [1]}', 9007199254740993, '2026-01-02 03:04:05+00'),
+			(32, 1, NULL, NULL, NULL);
 	`);
 
 	mkdirSync(FIXTURE_ROOT, { recursive: true });
@@ -235,6 +245,87 @@ describe('#1624 GUI NQL programs', () => {
 		expect(result.params).toEqual([[11], [22]]);
 	});
 
+	it('runs the statements between the first and the last, in order', async () => {
+		const result = await run(
+			`${boundWrite}\nfinal_rows | select id | bind before\ninsert into final_rows set id = 22 | select id | bind x\nbefore | select id | where id > 1 and id < 30`,
+		);
+
+		// The bound read ran before the second write.
+		expect(result.rows).toEqual([]);
+		expect(result.columns).toEqual(['id']);
+		expect(await stored('first_rows')).toEqual([11]);
+		expect(await stored('final_rows')).toEqual([22]);
+		const statements = result.sql?.split(';\n') ?? [];
+		expect(statements).toHaveLength(4);
+		expect(statements[1]).toContain('FROM final_rows');
+		expect(statements[2]).toContain('INSERT INTO final_rows');
+		expect(result.params).toEqual([[11], [], [22], [1, 30]]);
+	});
+
+	it('shows the values a statement took from an earlier one', async () => {
+		const result = await run(`${boundWrite}\nw | select id`);
+
+		expect(result.params).toEqual([[11], [11]]);
+	});
+
+	it('counts the rows of a last write that returns none', async () => {
+		const result = await run(
+			`${boundWrite}\ninsert into final_rows set id = 22`,
+		);
+
+		expect(result.rows).toEqual([]);
+		expect(result.totalRows).toBe(1);
+		expect(result.truncated).toBe(false);
+		expect(result.cursorId).toBeUndefined();
+	});
+
+	it.each([
+		['with rows', 'child_rows | select * | order by id'],
+		['without rows', 'child_rows | select id, detail | where id = 999'],
+		['with a relation', 'source_rows | select id, child_rows.* | order by id'],
+	])('shows a last read %s as the same read alone', async (_name, read) => {
+		const alone = await run(read);
+		const last = await run(`${boundWrite}\n${read}`);
+
+		expect(last.rows).toEqual(alone.rows);
+		expect(last.columns).toEqual(alone.columns);
+		expect(alone.columns.length).toBeGreaterThan(1);
+		expect(alone.plan).toBeDefined();
+		expect(last.plan).toEqual({
+			...(alone.plan as object),
+			metadata: expect.anything(),
+		});
+	});
+
+	it('stores nothing when the last read fails', async () => {
+		await expect(
+			run(`${boundWrite}\nsource_rows | select id / (id - id) as ratio`),
+		).rejects.toThrow('division by zero');
+
+		expect(await stored('first_rows')).toEqual([]);
+	});
+
+	it('refuses a union after a bound write, and stores nothing', async () => {
+		await expect(
+			run(
+				`${boundWrite}\nsource_rows | select id | union (final_rows | select id)`,
+			),
+		).rejects.toThrow();
+
+		expect(await stored('first_rows')).toEqual([]);
+	});
+
+	it('does not mark a result of exactly the row limit', async () => {
+		const result = await run(
+			`${boundWrite}\nsource_rows | select id | order by id`,
+			3,
+		);
+
+		expect(result.rows).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+		expect(result.totalRows).toBe(3);
+		expect(result.truncated).toBe(false);
+	});
+
 	it('stores nothing when the last statement fails', async () => {
 		await expect(
 			run(`${boundWrite}\ninsert into final_rows set id = null`),
@@ -251,18 +342,24 @@ describe('#1624 GUI NQL programs', () => {
 
 		expect(result.rows).toEqual([{ id: 1 }, { id: 2 }]);
 		expect(result.truncated).toBe(true);
+		expect(result.totalRows).toBe(3);
 		expect(result.cursorId).toBeUndefined();
 	});
 
 	it('reads a bound read page by page', async () => {
 		const first = await run(
-			'source_rows | select id | order by id | bind b\nb | select id | order by id',
-			2,
+			'source_rows | select id | where id > 1 | bind b\nb | select id as code, id as copy | order by id',
+			1,
 		);
-		expect(first.rows).toEqual([{ id: 1 }, { id: 2 }]);
+		expect(first.rows).toEqual([{ code: 2, copy: 2 }]);
+		expect(first.columns).toEqual(['code', 'copy']);
 		expect(first.truncated).toBe(true);
+		expect(first.plan).toBeDefined();
 
 		const next = await handleFetchMore({ cursorId: first.cursorId! }, getPool);
-		expect(next.rows).toEqual([{ id: 3 }]);
+		expect(next.rows).toEqual([{ code: 3, copy: 3 }]);
+		expect(next.columns).toEqual(['code', 'copy']);
+		expect(next.truncated).toBe(false);
+		expect(next.cursorId).toBeUndefined();
 	});
 });
