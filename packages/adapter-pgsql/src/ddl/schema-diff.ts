@@ -1124,6 +1124,7 @@ function foreignKeyDefinition(
 function repeatsParentChange(
 	change: SchemaChange,
 	parent: SchemaChange,
+	targetSchema: string | undefined,
 ): boolean {
 	if (change.kind !== parent.kind || change.column !== parent.column)
 		return false;
@@ -1133,8 +1134,10 @@ function repeatsParentChange(
 	if (column === undefined || parentColumn === undefined) return false;
 	const sameType =
 		dbTypesEqual(
-			renderColumnDbType(column),
-			renderColumnDbType(parentColumn),
+			renderColumnDbType(column, targetSchema, { qualifyTargetPublic: true }),
+			renderColumnDbType(parentColumn, targetSchema, {
+				qualifyTargetPublic: true,
+			}),
 		) && column.collation === parentColumn.collation;
 	if (change.kind !== 'add_column') return sameType;
 	const rest = ({
@@ -1178,30 +1181,41 @@ function withInheritedForeignKey(
 		return change;
 	const fk = change.meta?.fk as ForeignKeyIR;
 	const definition = foreignKeyDefinition(fk, comparedSchema);
-	const ancestorChange = catalog.ancestors
+	const isDeclared = (candidate: ForeignKeyIR) =>
+		foreignKeyDefinition(candidate, comparedSchema) === definition;
+	const inherited = catalog.inheritedForeignKeys.filter(isDeclared);
+	let followsDestructiveChange = false;
+	const ancestorChanges = catalog.ancestors
 		.filter((ancestor) => ancestor.schema === catalog.schema)
-		.flatMap((ancestor) => changesOf(ancestor.name))
-		.find(
-			({ kind, meta }) =>
-				(kind === 'drop_foreign_key' || kind === 'alter_foreign_key') &&
-				fkKey(meta?.fk as ForeignKeyIR, comparedSchema) ===
-					fkKey(fk, comparedSchema),
-		);
-	const inherited =
-		ancestorChange === undefined
-			? catalog.inheritedForeignKeys
-			: ancestorChange.kind === 'alter_foreign_key'
-				? [ancestorChange.meta?.fk as ForeignKeyIR]
-				: [];
-	const same = inherited.filter(
-		(candidate) =>
-			foreignKeyDefinition(candidate, comparedSchema) === definition,
-	);
-	if (same.length === 0) return change;
-	if (fk.notValid === true || same.some(({ notValid }) => notValid !== true))
+		.flatMap((ancestor) => changesOf(ancestor.name));
+	for (const { kind, meta, destructive } of ancestorChanges) {
+		if (kind !== 'drop_foreign_key' && kind !== 'alter_foreign_key') continue;
+		const removed = (
+			kind === 'drop_foreign_key' ? meta?.fk : meta?.oldFk
+		) as ForeignKeyIR;
+		if (inherited.length > 0 && isDeclared(removed)) {
+			inherited.pop();
+			followsDestructiveChange ||= destructive;
+		}
+		// The replacement has no name to validate yet.
+		if (kind === 'alter_foreign_key') {
+			const replacement = meta?.fk as ForeignKeyIR;
+			if (
+				isDeclared(replacement) &&
+				(fk.notValid === true || replacement.notValid !== true)
+			)
+				return undefined;
+		}
+	}
+	if (inherited.length === 0)
+		return followsDestructiveChange
+			? { ...change, meta: { ...change.meta, followsDestructiveChange } }
+			: change;
+	if (
+		fk.notValid === true ||
+		inherited.some(({ notValid }) => notValid !== true)
+	)
 		return undefined;
-	// The replacement of the ancestor's constraint has no name to validate yet.
-	if (ancestorChange !== undefined) return change;
 	return {
 		kind: 'validate_constraint',
 		table: change.table,
@@ -1210,7 +1224,7 @@ function withInheritedForeignKey(
 		meta: {
 			fk,
 			live: {
-				name: same[0]!.name!,
+				name: inherited[0]!.name!,
 				period: false,
 				deferrableImmediate: false,
 			} satisfies LiveForeignKeyState,
@@ -1266,7 +1280,9 @@ function planPartitionTrees(
 		if (
 			PARENT_ONLY_KINDS.has(change.kind) &&
 			ancestors?.some((name) =>
-				changesOf(name).some((parent) => repeatsParentChange(change, parent)),
+				changesOf(name).some((parent) =>
+					repeatsParentChange(change, parent, catalog?.schema),
+				),
 			)
 		)
 			return [];

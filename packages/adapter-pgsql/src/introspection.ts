@@ -1174,8 +1174,15 @@ async function queryAllCatalogs(
 		),
 		pks: pksResult.rows,
 		fks: fksResult.rows.filter((row) => row.inherited !== true),
+		// One that does more than a declaration can state does not stand for it.
 		inheritedFks: fksResult.rows.filter(
-			(row) => row.inherited === true && row.enforced !== false,
+			(row) =>
+				row.inherited === true &&
+				row.enforced !== false &&
+				!row.period &&
+				!row.match_full &&
+				!row.delete_column_list &&
+				(row.is_deferrable !== 'YES' || row.initially_deferred === 'YES'),
 		),
 		indexes: indexesResult.rows.filter(
 			(row): row is RawIndex => row.index_name !== null,

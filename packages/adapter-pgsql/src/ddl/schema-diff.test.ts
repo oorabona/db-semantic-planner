@@ -5152,6 +5152,43 @@ describe('Partitioning', () => {
 		},
 	);
 
+	it('plans once a type of public that the tree qualifies in two ways', () => {
+		const events = (
+			name: string,
+			column: Partial<ColumnIR>,
+			leaf: boolean,
+		) => ({
+			...makePartitionedTable(name, leaf ? undefined : range),
+			columns: [makeCol({ name: 'note', type: 'string', ...column })],
+			catalog: {
+				schema: 'public',
+				partitioned: !leaf,
+				ancestors: leaf ? [{ schema: 'public', name: 'events' }] : [],
+			},
+		});
+		const shade = (scope: 'target' | 'absolute') =>
+			({
+				originalDbType: 'shade',
+				originalDbTypeSchema: 'public',
+				originalDbTypeSchemaScope: scope,
+			}) as const;
+		const live = { originalDbType: 'text' };
+		const { changes } = compareSchemata(
+			makeModel([
+				events('events', shade('target'), false),
+				events('events_2024', shade('absolute'), true),
+			]),
+			makeModel([
+				events('events', live, false),
+				events('events_2024', live, true),
+			]),
+			{ schema: 'public' },
+		);
+		expect(changes.map(({ kind, table }) => ({ kind, table }))).toEqual([
+			{ kind: 'alter_column_type', table: 'events' },
+		]);
+	});
+
 	describe('undeclared partitions', () => {
 		const at = (schema: string, name: string) => ({ schema, name });
 		const live = (

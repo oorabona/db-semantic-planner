@@ -143,16 +143,18 @@ When the schema declares a partitioned table and its partitions, the plan treats
 changes together:
 
 - **Column added, removed, or given another type or collation.** A partition has the
-  columns of its parent, so the change is planned on the parent only. A partition that
-  declares the column differently keeps its own change, which PostgreSQL refuses.
+  columns of its parent, so the change is planned on the parent only and reaches every
+  partition, even one that the schema declares differently. Declare the column the same
+  way on both: PostgreSQL refuses a different one.
 - **Index, primary key, `UNIQUE`, `CHECK`, foreign key, `NOT NULL`.** The plan has one
   statement per table. It adds them to the partitions first, so that PostgreSQL attaches
   them to those of the parent, and removes them from the parent first.
 - **Default.** A default belongs to each table. The one of the parent is set with
   `ALTER TABLE ONLY`, and each partition keeps its own until the schema declares another.
-  A partition that the schema does not declare keeps its old default too: a row inserted
-  through the parent takes the default of the parent, and only a row inserted directly
-  into that partition takes the old one.
+  A partition that the schema does not declare then keeps its old default too: a row
+  inserted through the parent takes the default of the parent, and only a row inserted
+  directly into that partition takes the old one. When the schema declares none of the
+  partitions, the new default of the parent goes to all of them.
 
 A foreign key that a partition has through its parent counts as declared on the
 partition. Identity columns are compared table by table.

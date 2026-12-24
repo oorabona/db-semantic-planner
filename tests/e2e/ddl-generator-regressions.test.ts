@@ -1595,6 +1595,17 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				],
 			},
 			{
+				name: 'a removed foreign key and its index',
+				live: 'id integer NOT NULL, ref integer, CONSTRAINT fk_p_ref FOREIGN KEY (ref) REFERENCES $S.r (id)',
+				more: ['CREATE INDEX idx_p_ref ON $S.p (ref)'],
+				columns: [id, integer('ref')],
+				sql: [
+					'ALTER TABLE "$S"."p" DROP CONSTRAINT IF EXISTS "fk_p_ref";',
+					'DROP INDEX IF EXISTS "$S"."idx_p_ref";',
+					'DROP INDEX IF EXISTS "$S"."l_ref_idx";',
+				],
+			},
+			{
 				name: 'a removed CHECK constraint',
 				live: 'id integer NOT NULL, CONSTRAINT positive CHECK (id > 0)',
 				columns: [id],
@@ -1626,12 +1637,18 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 			),
 		});
 
-		it.each(cases)(
-			'plans $name for the parent and its partition',
+		it.each(
+			cases.flatMap((item) => [
+				{ ...item, first: 'partition' },
+				{ ...item, first: 'parent' },
+			]),
+		)(
+			'plans $name for the parent and its partition, the $first declared first',
 			async (item) => {
 				await live(item.live, ...(item.more ?? []));
 				const before = await tree();
 				const tables = declared(item.columns, item.fields);
+				if (item.first === 'parent') tables.reverse();
 				const diff = await compare(tables);
 				expect(generatePhysicalMigrationSQL(diff)).toEqual(item.sql.map(at));
 				expect(await migrate(diff)).toBeUndefined();
@@ -1884,6 +1901,87 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				]);
 				expect(summary(await compare(tables))).toEqual([]);
 			});
+
+			it('keeps the one of a middle partition when the root loses another', async () => {
+				await executeDdl(
+					[
+						'CREATE TABLE $S.r (id integer PRIMARY KEY)',
+						'CREATE TABLE $S.p (id integer NOT NULL, ref integer) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S.m PARTITION OF $S.p FOR VALUES FROM (0) TO (5) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S.l PARTITION OF $S.m FOR VALUES FROM (0) TO (5)',
+						'ALTER TABLE $S.m ADD CONSTRAINT fk_m_ref FOREIGN KEY (ref) REFERENCES $S.r (id) ON DELETE CASCADE',
+						'ALTER TABLE $S.p ADD CONSTRAINT fk_p_ref FOREIGN KEY (ref) REFERENCES $S.r (id)',
+						'CREATE INDEX idx_p_ref ON $S.p (ref)',
+					].map(at),
+				);
+				const cascade = fk({ onDelete: 'CASCADE' });
+				const tables = [
+					r,
+					table('l', columns, cascade),
+					table('m', columns, { ...cascade, ...byId }),
+					table('p', columns, byId),
+				];
+				const diff = await compare(tables);
+				expect(
+					summary(diff).filter(({ kind }) => kind.endsWith('foreign_key')),
+				).toEqual([{ kind: 'drop_foreign_key', table: 'p' }]);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(await actions()).toEqual([
+					{ name: `${target}.l`, action: 'c' },
+					{ name: `${target}.m`, action: 'c' },
+				]);
+			});
+
+			it('gets its former action back after the new one of the parent', async () => {
+				await live('id integer NOT NULL, ref integer');
+				expect(await migrate(await compare(trees(fk())))).toBeUndefined();
+				const before = await actions();
+				const tables = trees(fk({ onDelete: 'CASCADE' }), fk());
+				const diff = await compare(tables);
+				expect(await migrate(diff)).toBeUndefined();
+				expect(await actions()).toEqual([
+					{ name: `${target}.l`, action: 'a' },
+					{ name: `${target}.l`, action: 'c' },
+					{ name: `${target}.p`, action: 'c' },
+				]);
+				expect(summary(await compare(tables))).toEqual([]);
+				expect(await migrate(diff, generatePhysicalDownSQL)).toBeUndefined();
+				expect(await actions()).toEqual(before);
+			});
+
+			it('gets none of its own while the removal on the parent is left out', async () => {
+				await inherited('');
+				const diff = await compare(trees({}, fk()));
+				const options = { includeDestructive: false };
+				expect(
+					generatePhysicalMigrationSQL(diff, options).filter((sql) =>
+						sql.includes('FOREIGN KEY'),
+					),
+				).toEqual([]);
+				expect(
+					generatePhysicalDownSQL(diff, options).filter((sql) =>
+						sql.includes('CONSTRAINT'),
+					),
+				).toEqual([]);
+			});
+
+			it.each([
+				'MATCH FULL',
+				'DEFERRABLE INITIALLY IMMEDIATE',
+				'ON DELETE SET NULL (ref)',
+			])(
+				'adds the declared one when the parent has it with %s',
+				async (clause) => {
+					await inherited(clause);
+					const tables = trees(
+						fk(clause.startsWith('ON') ? { onDelete: 'SET NULL' } : {}),
+					);
+					const diff = await compare(tables);
+					expect(
+						summary(diff).filter(({ kind }) => kind === 'add_foreign_key'),
+					).toEqual([{ kind: 'add_foreign_key', table: 'l' }]);
+				},
+			);
 
 			it('validates it when only the partition declares it valid', async (context) => {
 				const [version] = (await rows(

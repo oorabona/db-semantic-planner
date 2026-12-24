@@ -427,7 +427,7 @@ export interface TableCatalogIR {
 	}[];
 	/** Extension the table belongs to. */
 	readonly extension?: string;
-	/** Enforced foreign keys that a partition has only through an ancestor's. */
+	/** Enforced foreign keys that a partition has only through an ancestor's, when a declaration can state them. */
 	readonly inheritedForeignKeys?: readonly ForeignKeyIR[];
 }
 

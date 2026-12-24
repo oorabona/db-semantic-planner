@@ -572,7 +572,9 @@ function changesAppliedByUp(
 	const includeDestructive = options?.includeDestructive ?? true;
 	const filteredChanges = includeDestructive
 		? diff.changes
-		: diff.changes.filter((c) => !c.destructive);
+		: diff.changes.filter(
+				(c) => !c.destructive && c.meta?.followsDestructiveChange !== true,
+			);
 
 	const caps = options?.dialectCapabilities;
 	const supportedChanges = (
@@ -895,9 +897,10 @@ export function getPhase(kind: SchemaChange['kind']): number {
 			return 10;
 		case 'create_index':
 			return 11;
-		case 'add_foreign_key':
-			return 12;
+		// A replacement on a parent frees the name that its partition has
 		case 'alter_foreign_key':
+			return 12;
+		case 'add_foreign_key':
 			return 13;
 		case 'add_check_constraint':
 			return 14;
