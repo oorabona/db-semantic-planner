@@ -621,6 +621,87 @@ const CASES: readonly Case[] = [
 		after:
 			'posts[10:a,11:b] departments[100:z,101:d2] members[300,301] logs[10,11]',
 	},
+	{
+		label: 'R-B14 binding none, declared inner relation',
+		nql: 'posts | select id, writer_id | bind p\np | where none(author, some(written, id = 11)) | select id',
+		sql: 'WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) SELECT p.id FROM p WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE p.writer_id = users_exists_0.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.posts AS posts_exists_1 WHERE users_exists_0.id = posts_exists_1.writer_id AND posts_exists_1.id = $1)))',
+		params: [11],
+		rows: [{ id: 10 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'R-B15 binding every, declared inner relation',
+		nql: 'posts | select id, writer_id | bind p\np | where every(author, some(written, id = 11)) | select id',
+		sql: 'WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) SELECT p.id FROM p WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE p.writer_id = users_exists_0.id AND NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.posts AS posts_exists_1 WHERE users_exists_0.id = posts_exists_1.writer_id AND posts_exists_1.id = $1))))',
+		params: [11],
+		rows: [{ id: 11 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'U-B6 update via binding none, declared inner relation',
+		nql: "posts | select id, writer_id | bind p\nupdate posts set title = 'z' where id in (p | where none(author, some(written, id = 11)) | select id) | select id",
+		sql: 'WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) UPDATE nql_nested_quantifiers_e2e.posts SET title = $1 WHERE posts.id = ANY (SELECT p_subq_0.id FROM p AS p_subq_0 WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_1 WHERE p_subq_0.writer_id = users_exists_1.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.posts AS posts_exists_2 WHERE users_exists_1.id = posts_exists_2.writer_id AND posts_exists_2.id = $2)))) RETURNING posts.id AS id',
+		params: ['z', 11],
+		rows: [{ id: 10 }],
+		after:
+			'posts[10:z,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'D-B6 delete via binding every, declared inner relation',
+		nql: 'posts | select id, writer_id | bind p\ndelete from logs where id in (p | where every(author, some(written, id = 11)) | select id) | select id',
+		sql: 'WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) DELETE FROM nql_nested_quantifiers_e2e.logs WHERE logs.id = ANY (SELECT p_subq_0.id FROM p AS p_subq_0 WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_1 WHERE p_subq_0.writer_id = users_exists_1.id AND NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.posts AS posts_exists_2 WHERE users_exists_1.id = posts_exists_2.writer_id AND posts_exists_2.id = $1))))) RETURNING logs.id AS id',
+		params: [11],
+		rows: [{ id: 11 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10]',
+	},
+	{
+		label: 'R-B16 renamed key, third level back on posts',
+		nql: 'posts | select id, writer_id as w | bind q\nq | where some(author, some(written, some(author, id = 3))) and some(author, id = 3) | select id',
+		sql: 'WITH q AS (SELECT posts.id, posts.writer_id AS w FROM nql_nested_quantifiers_e2e.posts) SELECT q.id FROM q WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE q.w = users_exists_0.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.posts AS posts_exists_1 WHERE users_exists_0.id = posts_exists_1.writer_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_2 WHERE posts_exists_1.writer_id = users_exists_2.id AND users_exists_2.id = $1))) AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_3 WHERE q.w = users_exists_3.id AND users_exists_3.id = $2)',
+		params: [3, 3],
+		rows: [{ id: 11 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'U-B7 update via binding, three declared levels',
+		nql: "posts | select id, writer_id as w | bind q\nupdate posts set title = 'z' where id in (q | where some(author, some(written, some(author, id = 3))) | select id) | select id",
+		sql: 'WITH q AS (SELECT posts.id, posts.writer_id AS w FROM nql_nested_quantifiers_e2e.posts) UPDATE nql_nested_quantifiers_e2e.posts SET title = $1 WHERE posts.id = ANY (SELECT q_subq_0.id FROM q AS q_subq_0 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_1 WHERE q_subq_0.w = users_exists_1.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.posts AS posts_exists_2 WHERE users_exists_1.id = posts_exists_2.writer_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_3 WHERE posts_exists_2.writer_id = users_exists_3.id AND users_exists_3.id = $2)))) RETURNING posts.id AS id',
+		params: ['z', 3],
+		rows: [{ id: 11 }],
+		after:
+			'posts[10:a,11:z] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'D-B7 delete via binding, three declared levels',
+		nql: 'posts | select id, writer_id as w | bind q\ndelete from logs where id in (q | where some(author, some(written, some(author, id = 3))) | select id) | select id',
+		sql: 'WITH q AS (SELECT posts.id, posts.writer_id AS w FROM nql_nested_quantifiers_e2e.posts) DELETE FROM nql_nested_quantifiers_e2e.logs WHERE logs.id = ANY (SELECT q_subq_0.id FROM q AS q_subq_0 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_1 WHERE q_subq_0.w = users_exists_1.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.posts AS posts_exists_2 WHERE users_exists_1.id = posts_exists_2.writer_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_3 WHERE posts_exists_2.writer_id = users_exists_3.id AND users_exists_3.id = $1)))) RETURNING logs.id AS id',
+		params: [3],
+		rows: [{ id: 11 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10]',
+	},
+	{
+		label: 'D-T12 delete, subquery column of enclosing table',
+		nql: 'delete from departments where some(teams, id in (members | where department_id = 100 | select team_id)) | select id',
+		refused:
+			"NQL compilation failed: Column 'department_id' does not exist on table 'members'. Available columns: id, team_id, name",
+	},
+	{
+		label: 'U-T11 update, subquery relation declared only on enclosing table',
+		nql: "update departments set name = 'z' where some(teams, id in (members | where some(department, id = 100) | select team_id)) | select id",
+		refused:
+			"NQL compilation failed: Relation 'department' is not declared on table 'members'.",
+	},
+	{
+		label: 'R-T24 HAVING alias still refused after a sub-query',
+		nql: "departments | group by id | where some(teams, id in (members | where name = 'x' | select team_id)) and name = 'd1' | select id, count(*) as name",
+		refused:
+			"NQL compilation failed: HAVING cannot reference SELECT alias 'name'. PostgreSQL does not allow SELECT aliases in HAVING; repeat the aggregate expression or filter the result in an outer query.",
+	},
 ];
 
 describe('nested NQL relation quantifiers (#1828)', () => {
@@ -761,6 +842,28 @@ p | where some(author, some(author, id = ${person})) | select id`,
 			expect(program.dump().params).toEqual([person]);
 			expect(await program.all()).toEqual(read);
 			expect(sent).toEqual([['query', sql, [person]]]);
+		},
+	);
+
+	it.each([
+		[2, [{ id: 10 }]],
+		[1, []],
+	])(
+		'starts a third level from people when the user is %i',
+		async (user, read) => {
+			const { adapter, sent } = await watchedPool();
+			const db = createOrm({ schema: leadDefinition, adapter }).withSchema(
+				LEAD_SCHEMA,
+			);
+			const program = db.nql([
+				`posts | select id, writer_id | bind p
+p | where some(author, some(author, some(led, id = ${user}))) | select id`,
+			] as unknown as TemplateStringsArray);
+			const sql = `WITH p AS (SELECT posts.id, posts.writer_id FROM ${LEAD_SCHEMA}.posts) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.users AS users_exists_0 WHERE p.writer_id = users_exists_0.id AND EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.people AS people_exists_1 WHERE users_exists_0.lead_id = people_exists_1.id AND EXISTS (SELECT 1 FROM ${LEAD_SCHEMA}.users AS users_exists_2 WHERE people_exists_1.id = users_exists_2.lead_id AND users_exists_2.id = $1)))`;
+			expect(program.dump().sql).toBe(sql);
+			expect(program.dump().params).toEqual([user]);
+			expect(await program.all()).toEqual(read);
+			expect(sent).toEqual([['query', sql, [user]]]);
 		},
 	);
 
