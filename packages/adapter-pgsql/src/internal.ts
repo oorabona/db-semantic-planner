@@ -39,6 +39,7 @@ export {
 	compareSchemata,
 	needsDataMigration,
 } from './ddl/schema-diff.js';
+export { showIncludedValues } from './included-values.js';
 export {
 	assertPgExportedForeignKeyNames,
 	pgUniqueConstraintName,

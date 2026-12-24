@@ -1,0 +1,525 @@
+/**
+ * The value of an included row is the value a direct select of the same column
+ * returns, whatever strategy carries the row.
+ */
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { createOrm, ref, schema } from '@dbsp/core';
+import pg from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { closeTestDb, getTestPool } from './testkit/index.js';
+
+const SCOPE = 'included_row_values_e2e';
+const WIDE = 9007199254740993n;
+const AWKWARD = 'a"b\\c,(d)\n';
+
+/** name: [PostgreSQL type, declaration, SQL literal, value read] */
+const TYPES = {
+	date: ['date', 'date', `'2026-01-02'`, new Date(2026, 0, 2)],
+	date_inf: ['date', 'date', `'infinity'`, Number.POSITIVE_INFINITY],
+	ts: [
+		'timestamp',
+		'timestamp',
+		`'2026-01-02 03:04:05.123456'`,
+		new Date(2026, 0, 2, 3, 4, 5, 123),
+	],
+	ts_inf: ['timestamp', 'timestamp', `'-infinity'`, Number.NEGATIVE_INFINITY],
+	tstz: [
+		'timestamptz',
+		'timestamp',
+		`'2026-01-02 03:04:05.123456+02'`,
+		new Date('2026-01-02T01:04:05.123Z'),
+	],
+	tstz_inf: [
+		'timestamptz',
+		'timestamp',
+		`'infinity'`,
+		Number.POSITIVE_INFINITY,
+	],
+	time: ['time', 'time', `'03:04:05.5'`, '03:04:05.5'],
+	big: ['bigint', 'bigint', `${WIDE}`, WIDE],
+	big_num: ['bigint', { type: 'bigint', js: 'number' }, '42', 42],
+	big_str: ['bigint', { type: 'bigint', js: 'string' }, `${WIDE}`, `${WIDE}`],
+	num: [
+		'numeric',
+		'decimal',
+		'0.12345678901234567890',
+		'0.12345678901234567890',
+	],
+	num_num: ['numeric', { type: 'decimal', js: 'number' }, '1.5', 1.5],
+	dbl_nan: [
+		'double precision',
+		{ type: 'number', dbType: 'double precision' },
+		`'NaN'`,
+		Number.NaN,
+	],
+	dbl_zero: [
+		'double precision',
+		{ type: 'number', dbType: 'double precision' },
+		`'-0'`,
+		-0,
+	],
+	bytes: [
+		'bytea',
+		{ type: 'string', dbType: 'bytea' },
+		`'\\xdeadbeef'`,
+		Buffer.from('deadbeef', 'hex'),
+	],
+	doc: ['jsonb', 'jsonb', `'{"a":[1,2]}'`, { a: [1, 2] }],
+	doc_null: ['jsonb', 'jsonb', `'null'`, null],
+	raw_doc: [
+		'json',
+		{ type: 'json', dbType: 'json' },
+		`'{"escape":"\\u0000"}'`,
+		{ escape: '\u0000' },
+	],
+	texts: [
+		'text[]',
+		{ type: 'string', dbType: 'text[]' },
+		`ARRAY['a"b\\c,(d)' || chr(10), NULL, '']`,
+		[AWKWARD, null, ''],
+	],
+	ints: ['int[]', { type: 'integer', dbType: 'integer[]' }, `'{1,2}'`, [1, 2]],
+	days: [
+		'date[]',
+		{ type: 'date', dbType: 'date[]' },
+		`'{2026-01-02}'`,
+		[new Date(2026, 0, 2)],
+	],
+	docs: [
+		'jsonb[]',
+		{ type: 'jsonb', dbType: 'jsonb[]' },
+		`ARRAY['{"a":1}'::jsonb]`,
+		[{ a: 1 }],
+	],
+	mood: [
+		`${SCOPE}.mood`,
+		{ type: 'string', dbType: 'mood' },
+		`'a"b\\c,(d)' || chr(10)`,
+		AWKWARD,
+	],
+	mood_empty: [`${SCOPE}.mood`, { type: 'string', dbType: 'mood' }, `''`, ''],
+	padded: ['char(5)', { type: 'string', dbType: 'char(5)' }, `'ab'`, 'ab   '],
+	point: [
+		'point',
+		{ type: 'string', dbType: 'point' },
+		`'(1.5,2)'`,
+		{ x: 1.5, y: 2 },
+	],
+	domain_day: [
+		`${SCOPE}.day`,
+		{ type: 'date', dbType: 'day' },
+		`'2026-01-02'`,
+		new Date(2026, 0, 2),
+	],
+} as const;
+const NAMES = Object.keys(TYPES) as (keyof typeof TYPES)[];
+const VALUES = Object.fromEntries(
+	NAMES.map((name) => [name, TYPES[name][3] as unknown]),
+);
+const NULLS = Object.fromEntries(NAMES.map((name) => [name, null]));
+
+const id = { type: 'integer', primaryKey: true } as const;
+const declared = Object.fromEntries(
+	NAMES.map((name) => [name, TYPES[name][1]]),
+) as unknown as Record<string, 'text'>;
+const db = schema({
+	tops: { id, ...declared },
+	mids: {
+		id,
+		topId: ref('tops', { as: 'top', inverse: 'mids' }),
+		bossId: ref('mids', {
+			nullable: true,
+			roles: { parent: 'boss', children: 'reports' },
+		}),
+		...declared,
+	},
+	leaves: {
+		id,
+		midId: ref('mids', { as: 'mid', inverse: 'leaves' }),
+		...declared,
+	},
+	shops: { id, opened: 'date' },
+	sales: {
+		id,
+		shopId: ref('shops', { as: 'shop', inverse: 'sales' }),
+		amount: 'bigint',
+		at: 'timestamp',
+	},
+});
+
+type Row = Record<string, any>;
+const typed = (row: Row | undefined): Row =>
+	Object.fromEntries(NAMES.map((name) => [name, row?.[name]]));
+const byId = (rows: readonly Row[], wanted: number): Row | undefined =>
+	rows.find((row) => row.id === wanted);
+const ormOn = (pool: pg.Pool) =>
+	createOrm({
+		schema: db,
+		adapter: createPgAdapter(pool, { schemaName: SCOPE }),
+	}) as any;
+
+beforeAll(async () => {
+	const pool = await getTestPool();
+	const columns = NAMES.map((name) => `${name} ${TYPES[name][0]}`).join(', ');
+	const values = NAMES.map(
+		(name) => `(${TYPES[name][2]})::${TYPES[name][0]}`,
+	).join(', ');
+	const nulls = NAMES.map(() => 'NULL').join(', ');
+	await pool.query(`
+		DROP SCHEMA IF EXISTS ${SCOPE} CASCADE;
+		CREATE SCHEMA ${SCOPE};
+		CREATE TYPE ${SCOPE}.mood AS ENUM (E'a"b\\\\c,(d)\\n', '');
+		CREATE DOMAIN ${SCOPE}.day AS date;
+		CREATE TABLE ${SCOPE}.tops (id integer PRIMARY KEY, ${columns});
+		CREATE TABLE ${SCOPE}.mids (
+			id integer PRIMARY KEY, "topId" integer REFERENCES ${SCOPE}.tops,
+			"bossId" integer REFERENCES ${SCOPE}.mids, ${columns}
+		);
+		CREATE TABLE ${SCOPE}.leaves (
+			id integer PRIMARY KEY, "midId" integer REFERENCES ${SCOPE}.mids, ${columns}
+		);
+		INSERT INTO ${SCOPE}.tops VALUES (1, ${values}), (2, ${nulls});
+		INSERT INTO ${SCOPE}.mids VALUES
+			(1, 1, NULL, ${values}), (2, 2, 1, ${nulls}), (3, 2, 1, ${values});
+		INSERT INTO ${SCOPE}.leaves VALUES (1, 1, ${values}), (2, 2, ${nulls});
+		CREATE TABLE ${SCOPE}.shops (id integer PRIMARY KEY, opened date);
+		CREATE TABLE ${SCOPE}.sales (
+			id integer PRIMARY KEY, "shopId" integer REFERENCES ${SCOPE}.shops,
+			amount bigint, at timestamptz, extra date
+		);
+		INSERT INTO ${SCOPE}.shops VALUES (1, '2026-01-02'), (2, NULL);
+		INSERT INTO ${SCOPE}.sales VALUES
+			(1, 1, ${WIDE}, '2026-01-02 03:04:05+00', '2026-05-06'),
+			(2, 1, 1, '2026-01-03 03:04:05+00', '2026-05-07'),
+			(3, 2, 2, '2026-01-04 03:04:05+00', '2026-05-08'),
+			(4, 2, 3, '2026-01-05 03:04:05+00', '2026-05-09');
+	`);
+});
+
+afterAll(async () => {
+	await (await getTestPool()).query(`DROP SCHEMA IF EXISTS ${SCOPE} CASCADE`);
+	await closeTestDb();
+});
+
+const pools: readonly [string, pg.PoolConfig & { binary?: boolean }][] = [
+	['the default pool', {}],
+	['a binary pool', { binary: true }],
+	[
+		'a pool that leaves JSON as text',
+		{
+			types: {
+				getTypeParser: ((oid: number, format: 'text') =>
+					oid === 114 || oid === 3802
+						? (value: string) => value
+						: pg.types.getTypeParser(oid, format)) as never,
+			},
+		},
+	],
+];
+
+describe.each(pools)('values of included rows on %s', (name, config) => {
+	let pool: pg.Pool;
+	let orm: any;
+	beforeAll(() => {
+		pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+			...config,
+		});
+		orm = ormOn(pool);
+	});
+	afterAll(() => pool.end());
+
+	// Without a JSON parser a direct select returns a document as its text.
+	const documents =
+		name === 'a pool that leaves JSON as text'
+			? {
+					doc: '{"a": [1, 2]}',
+					doc_null: 'null',
+					raw_doc: '{"escape":"\\u0000"}',
+				}
+			: {};
+	const check = (full: Row | undefined, empty: Row | undefined) => {
+		// A jsonb value stays a document inside the JSON of its row.
+		const { doc: _doc, doc_null: _null, ...rest } = typed(full);
+		const {
+			doc: _expectedDoc,
+			doc_null: _expectedNull,
+			...expected
+		} = { ...VALUES, ...documents } as Row;
+		expect(rest).toEqual(expected);
+		expect(Object.is(full?.dbl_zero, -0)).toBe(true);
+		expect(typed(empty)).toStrictEqual(NULLS);
+	};
+
+	it('reads the expected values by a direct select', async () => {
+		const rows = await orm.select('leaves').orderBy('id').all();
+		check(rows[0], rows[1]);
+		expect(rows[0].doc).toEqual({ ...VALUES, ...documents }.doc);
+	});
+
+	describe.each(['json_agg', 'lateral', 'join'] as const)('%s', (strategy) => {
+		const from = (table: string) =>
+			orm.select(table).withPlanOptions({ defaultIncludeStrategy: strategy });
+
+		it('reads a to-one row at one and two levels', async () => {
+			const rows = await from('leaves')
+				.include('mid')
+				.include('mid.top')
+				.orderBy('id')
+				.all();
+			check(rows[0].mid, rows[1].mid);
+			check(rows[0].mid.top, rows[1].mid.top);
+			expect(rows[0].mid.doc).toEqual(
+				strategy === 'json_agg'
+					? { a: [1, 2] }
+					: { ...VALUES, ...documents }.doc,
+			);
+		});
+
+		// A join cannot carry a to-many relation.
+		it.runIf(strategy !== 'join')(
+			'reads to-many rows at one and two levels',
+			async () => {
+				const rows = (
+					await from('tops')
+						.include('mids')
+						.include('mids.leaves')
+						.orderBy('id')
+						.all()
+				).flatMap((top: Row) => [top.mids].flat()) as Row[];
+				const mids = [byId(rows, 1), byId(rows, 2)];
+				check(mids[0], mids[1]);
+				check([mids[0]?.leaves].flat()[0], [mids[1]?.leaves].flat()[0]);
+			},
+		);
+	});
+
+	it.each([false, true])(
+		'reads the rows of a recursive include (flat: %s)',
+		async (flat) => {
+			const rows = await orm
+				.select('mids')
+				.include('reports', {
+					recursive: true,
+					direction: 'descendants',
+					flat,
+				})
+				.orderBy('id')
+				.all();
+			const reports = flat
+				? rows[0].reports
+				: rows[0].reports.flatMap((row: Row) => [row, ...row.reports]);
+			check(byId(reports, 3), byId(reports, 2));
+		},
+	);
+});
+
+describe('included rows by entry point', () => {
+	const sales = [
+		{
+			id: 1,
+			shopId: 1,
+			amount: WIDE,
+			at: new Date('2026-01-02T03:04:05.000Z'),
+		},
+		{ id: 2, shopId: 1, amount: 1n, at: new Date('2026-01-03T03:04:05.000Z') },
+	];
+	const shop = { id: 1, opened: new Date(2026, 0, 2), sales };
+	const read = async () =>
+		ormOn(await getTestPool())
+			.select('shops')
+			.include('sales')
+			.orderBy('id') as any;
+
+	it('reads the same values by first, paginate, cursorPaginate and NQL', async () => {
+		const query = await read();
+		expect((await query.all())[0]).toEqual(shop);
+		expect(await query.first()).toEqual(shop);
+		expect((await query.paginate({ page: 1, perPage: 1 })).data).toEqual([
+			shop,
+		]);
+		expect((await query.cursorPaginate({ limit: 1 })).data).toEqual([shop]);
+		expect(
+			await ormOn(await getTestPool())
+				.nql`shops | where id = 1 | select id, opened, sales.*`.all(),
+		).toEqual([shop]);
+	});
+
+	it('streams the read values in the transport field', async () => {
+		const rows: Row[] = [];
+		for await (const row of (await read()).stream({ chunkSize: 1 }))
+			rows.push(row);
+		expect(rows[0]).toEqual({
+			id: 1,
+			opened: new Date(2026, 0, 2),
+			sales_json: sales,
+		});
+		expect(rows).toHaveLength(2);
+	});
+
+	it('keeps the order and the limit of rows ordered by a date', async () => {
+		const rows = await ormOn(await getTestPool())
+			.select('shops')
+			.include('sales', {
+				orderBy: [{ field: 'at', direction: 'desc' }],
+				limit: 1,
+			})
+			.orderBy('id')
+			.all();
+		expect(rows.map((row: Row) => row.sales)).toEqual([
+			[sales[1]],
+			[
+				{
+					id: 4,
+					shopId: 2,
+					amount: 3n,
+					at: new Date('2026-01-05T03:04:05.000Z'),
+				},
+			],
+		]);
+	});
+
+	it('reads the aggregates of an included named query', async () => {
+		const orm = ormOn(await getTestPool());
+		expect(
+			await orm.nql`sales | group by id, shopId | select id, shopId, sum(amount) as total, max(at) as latest, count(*) as n | bind sales
+shops | where id = 1 | select id, sales.*`.all(),
+		).toEqual([
+			{
+				id: 1,
+				sales: [
+					{
+						id: 1,
+						shopId: 1,
+						total: `${WIDE}`,
+						latest: sales[0]?.at,
+						n: 1n,
+					},
+					{
+						id: 2,
+						shopId: 1,
+						total: '1',
+						latest: sales[1]?.at,
+						n: 1n,
+					},
+				],
+			},
+		]);
+	});
+
+	it('leaves an undeclared column of an open named query as its JSON value', async () => {
+		const orm = ormOn(await getTestPool());
+		expect(
+			await orm.nql`sales | where id = 1 | bind sales
+shops | where id = 1 | select id, sales.*`.all(),
+		).toEqual([{ id: 1, sales: [{ ...sales[0], extra: '2026-05-06' }] }]);
+	});
+});
+
+describe('the client that runs the statement', () => {
+	const clientPool = () =>
+		new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 1 });
+
+	it('decides the parser, at the time it holds the client', async () => {
+		const pool = clientPool();
+		try {
+			const client = await pool.connect();
+			client.setTypeParser(1082, 'text', (value) => `client:${value}`);
+			client.release();
+			pool.on('release', (_error, released) => {
+				(released as pg.PoolClient).setTypeParser(
+					1082,
+					'text',
+					(value) => `later:${value}`,
+				);
+			});
+			const read = () =>
+				ormOn(pool)
+					.select('sales')
+					.include('shop', { select: { type: 'fields', fields: ['opened'] } })
+					.columns(['id'])
+					.first();
+			expect(await read()).toEqual({
+				id: 1,
+				shop: { opened: 'client:2026-01-02' },
+			});
+			expect(await read()).toEqual({
+				id: 1,
+				shop: { opened: 'later:2026-01-02' },
+			});
+		} finally {
+			await pool.end();
+		}
+	});
+
+	it.each(['all', 'stream'] as const)(
+		'names the column whose parser fails and stays usable (%s)',
+		async (terminal) => {
+			const pool = clientPool();
+			try {
+				const cause = new Error('no such day');
+				const client = await pool.connect();
+				client.setTypeParser(1082, 'text', () => {
+					throw cause;
+				});
+				client.release();
+				await ormOn(pool).transaction(async (tx: any) => {
+					const query = tx
+						.select('sales')
+						.columns(['id'])
+						.include('shop', {
+							select: { type: 'fields', fields: ['opened'] },
+						});
+					const run = async () => {
+						if (terminal === 'all') return query.all();
+						for await (const _row of query.stream({ chunkSize: 1 })) {
+							// The first page fails.
+						}
+					};
+					const error: any = await run().then(
+						() => undefined,
+						(reason: unknown) => reason,
+					);
+					expect(error.message).toContain(
+						"The parser of type 1082 failed on column 'opened' of include 'shop'.",
+					);
+					expect(error.message).not.toContain('2026');
+					expect(error.statementExecuted).toBe(true);
+					expect(error.cause.cause).toBe(cause);
+					expect(await tx.select('shops').columns(['id']).all()).toEqual([
+						{ id: 1 },
+						{ id: 2 },
+					]);
+				});
+			} finally {
+				await pool.end();
+			}
+		},
+	);
+
+	it('refuses a bigint that a number cannot hold, as executed', async () => {
+		const unsafe = schema({
+			shops: { id },
+			sales: {
+				id,
+				shopId: ref('shops', { inverse: 'sales' }),
+				amount: { type: 'bigint', js: 'number' },
+			},
+		});
+		const orm = createOrm({
+			schema: unsafe,
+			adapter: createPgAdapter(await getTestPool(), { schemaName: SCOPE }),
+		}) as any;
+		const error = await orm
+			.select('shops')
+			.include('sales')
+			.all()
+			.catch((reason: unknown) => reason);
+		expect(error).toBeInstanceOf(RangeError);
+		expect(error.message).toBe(
+			'PostgreSQL statement executed, but Cannot convert PostgreSQL bigint column "sales.amount" output key "amount" to number: outside Number.MAX_SAFE_INTEGER; use js:\'bigint\' or omit js.',
+		);
+		expect(error.statementExecuted).toBe(true);
+	});
+});

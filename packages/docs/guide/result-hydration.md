@@ -64,7 +64,16 @@ only those owned labels; unrelated row keys remain untouched.
 Pass the compiled query to `hydrateJoinIncludes(rows, report, compiled)` or
 `hydrateJsonAggIncludes(rows, report, compiled)`. JSON values may arrive as parsed
 values or strings. To-one payloads become an object or `null`; to-many JSON
-payloads become arrays. Read conversions use public payload keys.
+payloads become arrays.
+
+The PostgreSQL adapter reads the values of included rows before it returns them, so hydration only places them. Inside the JSON of an include, a column whose JSON value differs from the value of a direct select travels as text that holds its type and its value:
+
+```sql
+jsonb_build_object('id', __t__.id, 'day', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.day, NULL)) AS oid), __t__.day) AS text))
+-- {"id": 1, "day": "(1082,2026-01-02)"}
+```
+
+A query that you copy from `dump()` and run on your own connection returns this text. `ResultHydrator` does not decode it: run the query through the adapter to read the values. See [Values of included columns](./includes.md#values-of-included-columns).
 
 Hydration is atomic per row: if a read conversion fails, that row retains its
 original keys and values.

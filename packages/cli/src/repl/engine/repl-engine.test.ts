@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { schema } from '@dbsp/core';
+import { ref, schema } from '@dbsp/core';
 import { describe, expect, it, vi } from 'vitest';
 import { executeBatch } from '../batch.js';
 import { createDbConnection, type DbConnection } from '../db-connection.js';
@@ -57,6 +57,47 @@ describe('ReplEngine', () => {
 		engine.on((e) => events.push(e));
 		return events;
 	}
+
+	it('shows the text of an included date', async () => {
+		const definition = {
+			shops: { id: { type: 'integer', primaryKey: true } },
+			sales: {
+				id: { type: 'integer', primaryKey: true },
+				shopId: ref('shops', { inverse: 'sales' }),
+				day: 'date',
+			},
+		} as const;
+		vi.mocked(createDbConnection).mockResolvedValueOnce({
+			executeRaw: vi.fn().mockResolvedValue({
+				rows: [{ id: 1, sales_json: [{ day: '(1082,2026-01-02)' }] }],
+				columns: ['id', 'sales_json'],
+				rowCount: 1,
+				executionTimeMs: 1,
+			}),
+			ping: vi.fn().mockResolvedValue(true),
+			close: vi.fn().mockResolvedValue(undefined),
+			getPool: vi.fn(),
+			beginTransaction: vi.fn(),
+			commitTransaction: vi.fn(),
+			rollbackTransaction: vi.fn(),
+			inTransaction: false,
+		});
+		const batch = await executeBatch({
+			schema: {
+				definition,
+				model: schema(definition).model,
+				tableNames: ['shops', 'sales'],
+			},
+			schemaPath: 'shops.schema.ts',
+			databaseUrl: 'postgres://localhost/shops',
+			queries: ['shops | select id, sales.day'],
+			format: 'json',
+		});
+		expect(batch.results[0]).toMatchObject({
+			dbSuccess: true,
+			rows: [{ id: 1, sales_json: [{ day: '2026-01-02' }] }],
+		});
+	});
 
 	it('reports a rejected .begin as an attempted database failure in batch assertions', async () => {
 		const definition = {

@@ -336,6 +336,54 @@ describe('query-executor', () => {
 	});
 });
 
+describe('handleExecuteNQL — included rows', () => {
+	it.each([
+		['offset', 'shops | select id, sales.day'],
+		['keyset', 'shops | select id, sales.day | order by id'],
+	])(
+		'shows the text of an included date on each page (%s)',
+		async (_page, nql) => {
+			const { ref, schema } = await import('@dbsp/core');
+			const model = schema({
+				shops: { id: { type: 'integer', primaryKey: true } },
+				sales: {
+					id: { type: 'integer', primaryKey: true },
+					shopId: ref('shops', { inverse: 'sales' }),
+					day: 'date',
+				},
+			}).model;
+			const mod = await import('./query-executor.js');
+			const row = (id: number, day: string) => ({
+				id,
+				sales_json: [{ day: `(1082,${day})` }],
+			});
+			const fields = [{ name: 'id' }, { name: 'sales_json' }];
+			const query = vi
+				.fn()
+				.mockResolvedValueOnce({
+					rows: [row(1, '2026-01-02'), row(2, '2026-01-03')],
+					fields,
+				})
+				.mockResolvedValue({ rows: [row(2, '2026-01-03')], fields });
+			const first = await mod.handleExecuteNQL(
+				{ connectionId: 'c1', nql, maxRows: 1 },
+				() => ({ query }) as never,
+				async () => model,
+			);
+			expect(first.rows).toEqual([
+				{ id: 1, sales_json: [{ day: '2026-01-02' }] },
+			]);
+			const next = await mod.handleFetchMore(
+				{ cursorId: first.cursorId!, maxRows: 1 },
+				() => ({ query }) as never,
+			);
+			expect(next.rows).toEqual([
+				{ id: 2, sales_json: [{ day: '2026-01-03' }] },
+			]);
+		},
+	);
+});
+
 const mutationCases: [string, string, unknown[]][] = [
 	[
 		"update users set name = 'x' where some(posts as p, p.id = id)",
