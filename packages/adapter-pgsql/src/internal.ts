@@ -39,7 +39,7 @@ export {
 } from './ddl/schema-diff.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
 export {
-	lostPgCheckout,
+	queryPgCheckout,
 	releasePgCheckout,
 	watchPgCheckout,
 } from './pool-checkout.js';

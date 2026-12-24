@@ -1,12 +1,29 @@
 /** What a caller sees when PostgreSQL ends a connection dbsp took from a pool. */
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createPgAdapter, type PgAdapter } from '@dbsp/adapter-pgsql';
+import {
+	acquirePgTransitionClient,
+	createPgAdapter,
+	createPgPhysicalModel,
+	migratePg,
+	type PgAdapter,
+	runPgReinitializePreflight,
+	withGeneratedPostconditionSession,
+	withPgTransitionRunLock,
+} from '@dbsp/adapter-pgsql';
+import {
+	readPgLedgerReservationsForPair,
+	recoverPgOutcomeClaim,
+} from '@dbsp/adapter-pgsql/internal';
+import { schema } from '@dbsp/core';
+import { acquireExclusiveTransitionLease } from '@dbsp/core/internal';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { executeDdl } from '../../packages/cli/src/ddl-executor.js';
 import { createSchema, dropSchema } from './testkit/index.js';
 
 const SCHEMA = 'lost_connection_e2e';
+const MIGRATED = 'lost_connection_migrated_e2e';
 const CHILD = fileURLToPath(
 	new URL('./lost-connection-child.ts', import.meta.url),
 );
@@ -18,18 +35,26 @@ type Report = {
 };
 
 /** A process of its own shows whether Node survives. */
-function run(scenario: string): Promise<{ code: unknown; report?: Report }> {
-	return new Promise((resolve) => {
+async function run(
+	scenario: string,
+): Promise<{ code: unknown; report?: Report; stderr?: string }> {
+	const { code, output } = await new Promise<{
+		code: unknown;
+		output: string;
+	}>((resolve) => {
 		execFile(
 			process.execPath,
 			['--import', 'tsx', CHILD, scenario, SCHEMA],
 			{ encoding: 'utf8', timeout: 40_000 },
 			(error, stdout, stderr) => {
-				if (error) resolve({ code: error.code ?? stderr });
-				else resolve({ code: 0, report: JSON.parse(stdout) as Report });
+				if (error) resolve({ code: error.code ?? 'timed out', output: stderr });
+				else resolve({ code: 0, output: stdout });
 			},
 		);
 	});
+	return code === 0
+		? { code, report: JSON.parse(output) as Report }
+		: { code, stderr: output };
 }
 
 const killed = {
@@ -40,78 +65,100 @@ const idle = {
 	message: 'terminating connection due to idle-in-transaction timeout',
 	code: '25P03',
 };
-const lost = (cause: { readonly message: string }) => ({
-	message: `PostgreSQL connection lost while dbsp held it: ${cause.message}`,
-});
+const lostKilled = {
+	message:
+		'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command',
+};
+const lostIdle = {
+	message:
+		'PostgreSQL connection lost while dbsp held it: terminating connection due to idle-in-transaction timeout',
+};
+/** The very error the callback threw. */
+const own = 'the error of the callback';
 
-beforeAll(() => createSchema(SCHEMA));
-afterAll(() => dropSchema(SCHEMA));
+beforeAll(async () => {
+	await createSchema(SCHEMA);
+	await createSchema(MIGRATED);
+});
+afterAll(async () => {
+	await dropSchema(SCHEMA);
+	await dropSchema(MIGRATED);
+});
 
 describe('a connection lost while dbsp holds it', () => {
 	it.each([
-		['transaction, next call', [lost(killed), killed]],
-		['transaction, end', [lost(killed), killed]],
+		['transaction, next call', [lostKilled, killed]],
+		['transaction, end', [lostKilled, killed]],
 		['transaction, running statement', [killed]],
 		['transaction, running commit', [killed]],
-		[
-			'transaction, error of the callback',
-			[{ message: 'application failure' }],
-		],
-		['nested transaction', [lost(killed), killed]],
-		[
-			'nested transaction, error of the callback',
-			[{ message: 'application failure' }],
-		],
-		['idle limit, next call', [lost(idle), idle]],
-		['idle limit, end', [lost(idle), idle]],
-		['pinned, next call', [lost(killed), killed]],
+		['transaction, error of the callback', own],
+		['nested transaction', [lostKilled, killed]],
+		['nested transaction, error of the callback', own],
+		['nested transaction, outer callback goes on', [lostKilled, killed]],
+		['idle limit, next call', [lostIdle, idle]],
+		['idle limit, end', [lostIdle, idle]],
+		['pinned, next call', [lostKilled, killed]],
 		['pinned, running statement', [killed]],
 		['pinned, statement that ends the session', [killed]],
+		['pinned, stream', [lostKilled, killed]],
+		['pinned, stream, early break', [lostKilled, killed]],
+		['pinned, stream, error of the callback', own],
+		['transaction, stream', [lostKilled, killed]],
+		['transaction, stream, early break', [lostKilled, killed]],
 		['pinned, introspection', [killed]],
 		[
 			'advisory lock',
 			[
 				{
 					message:
-						'PostgreSQL released the advisory lock before the callback ended, because the connection was lost. Another session may have taken it. Work that was already committed stays committed.',
+						'The connection was lost before PostgreSQL confirmed the release of the advisory lock. Another session may have taken the lock while the callback was running. Work that was already committed stays committed.',
 				},
 				killed,
 			],
 		],
-		[
-			'advisory lock, error of the callback',
-			[{ message: 'application failure' }],
-		],
-		['scratch scope', [lost(killed), killed]],
-		['stream', [lost(killed), killed]],
-		['stream, early break', [lost(killed), killed]],
-		['run lock, next call', [lost(killed), killed]],
+		['advisory lock, error of the callback', own],
+		['nested scratch scope', [lostKilled, killed]],
+		['scratch scope', [lostKilled, killed]],
+		['stream', [lostKilled, killed]],
+		['stream, early break', [lostKilled, killed]],
+		['run lock, next call', [lostKilled, killed]],
+		['run lock, call after its session ended', [lostKilled, killed]],
+		['run lock, operation that ends the session', [killed]],
+		// An error the callback received is reported as the callback's.
 		[
 			'application step, next call',
 			[
-				{ message: `application step wait: ${lost(killed).message}` },
-				lost(killed),
-				lost(killed),
+				{
+					message:
+						'application step wait: PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command',
+				},
+				lostKilled,
+				lostKilled,
 				killed,
 			],
 		],
 		[
 			'application step, end',
 			[
-				{ message: `application step wait: ${lost(killed).message}` },
-				lost(killed),
-				lost(killed),
+				{
+					message:
+						'application step wait: 57P01 terminating connection due to administrator command',
+				},
 				killed,
 			],
 		],
 		['DDL executor', [killed]],
-		['REPL transaction', [lost(killed), killed]],
+		['REPL transaction', [lostKilled, killed]],
 	])(
 		'rejects the caller and drops the client: %s',
-		async (scenario, chain) => {
+		async (scenario, error) => {
 			expect(await run(scenario)).toEqual({
 				code: 0,
-				report: { outcome: { chain }, clientsLeft: 0, usable: 7 },
+				report: {
+					outcome: error === own ? { own: true } : { chain: error },
+					clientsLeft: 0,
+					usable: 7,
+				},
 			});
 		},
 		60_000,
@@ -119,10 +166,14 @@ describe('a connection lost while dbsp holds it', () => {
 
 	it.each([
 		// Its statements are committed one by one.
-		['pinned, end', [{ n: 1 }]],
+		['pinned, end', { rows: [{ id: 1 }], saved: [{ id: 1 }] }],
 		// The callback's outcome stands: PostgreSQL released the lock itself.
-		['run lock, end', { kind: 'acquired' }],
-		['REPL at the prompt', 'usable'],
+		['run lock, end', { kind: 'acquired', value: 'done' }],
+		['REPL at the prompt', null],
+		[
+			'REPL transaction, next statement',
+			'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command',
+		],
 	])(
 		'goes on: %s',
 		async (scenario, value) => {
@@ -136,33 +187,111 @@ describe('a connection lost while dbsp holds it', () => {
 });
 
 describe('listeners on a client that keeps working', () => {
-	it('leaves only the listener of the pool on a client that goes back', async () => {
-		const pool = new pg.Pool({
-			connectionString: process.env.DATABASE_URL,
-			max: 1,
-		});
-		const clients: pg.PoolClient[] = [];
-		pool.on('connect', (client) => clients.push(client));
-		try {
-			const adapter = createPgAdapter(pool) as PgAdapter;
-			const held: number[] = [];
-			const hold = async () => {
-				held.push(clients[0]?.listenerCount('error') ?? -1);
-			};
-			for (let turn = 0; turn < 2; turn++) {
-				await adapter.transaction(hold);
-				await adapter.withPinnedConnection(hold);
-				await adapter.withAdvisoryLock(1789n, hold);
-				for await (const _ of adapter.streamRaw('SELECT 1 AS n')) await hold();
-				await adapter.introspect({ schema: SCHEMA });
-				expect(clients[0]?.listenerCount('error')).toBe(1);
+	/** Each function that takes a client from a pool, on a connection that works. */
+	const uses: Record<string, (pool: pg.Pool) => Promise<unknown>> = {
+		transaction: (pool) =>
+			adapterOf(pool).transaction((tx) => tx.executeRaw('SELECT 1')),
+		'transaction with a signal': (pool) =>
+			adapterOf(pool).transaction((tx) => tx.executeRaw('SELECT 1'), {
+				signal: new AbortController().signal,
+			}),
+		'pinned connection': (pool) =>
+			adapterOf(pool).withPinnedConnection((pinned) =>
+				pinned.executeRaw('SELECT 1'),
+			),
+		'advisory lock': (pool) =>
+			adapterOf(pool).withAdvisoryLock(1789n, async () => {}),
+		stream: async (pool) => {
+			for await (const _ of adapterOf(pool).streamRaw('SELECT 1 AS n')) {
 			}
-			expect(held).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
-			expect(clients).toHaveLength(1);
-		} finally {
-			await pool.end();
-		}
-	});
+		},
+		'scratch scope': (pool) =>
+			adapterOf(pool).withScratchScope((scratch) =>
+				scratch.executeRaw('SELECT 1'),
+			),
+		'statement of a binary pool': (pool) =>
+			adapterOf(pool).executeRaw('SELECT 1'),
+		'introspection of the current schema': (pool) =>
+			adapterOf(pool).introspect(),
+		'introspection of a named schema': (pool) =>
+			adapterOf(pool).introspect({ schema: SCHEMA }),
+		'run lock': (pool) =>
+			withPgTransitionRunLock(pool, 'run-1', async (target) => {
+				const { session } = await acquireExclusiveTransitionLease(target);
+				await session.query('SELECT 1');
+			}),
+		'transition client': async (pool) => {
+			const lease = await acquirePgTransitionClient(pool);
+			await lease.query('SELECT 1');
+			await lease.release();
+		},
+		'postcondition check': (pool) =>
+			withGeneratedPostconditionSession(pool, (session) =>
+				session.query('SELECT 1'),
+			),
+		'ledger reservations': (pool) =>
+			readPgLedgerReservationsForPair(pool, 'pair-1'),
+		'outcome recovery': (pool) =>
+			recoverPgOutcomeClaim(pool, {
+				address: { kind: 'table', schema: SCHEMA, name: 'employees' },
+				reservations: [{}],
+			} as never),
+		'reinitialization preflight': (pool) =>
+			runPgReinitializePreflight({
+				pool,
+				schemas: [SCHEMA],
+				declarations: {
+					declarations: [],
+				} as never,
+				writeAdoptionFile: async () => {},
+			}),
+		migration: (pool) =>
+			migratePg(
+				pool,
+				{
+					physical: createPgPhysicalModel({
+						mode: 'logical',
+						model: schema({ employees: { id: 'integer' } }).model,
+						schema: MIGRATED,
+					}),
+				},
+				{ initialize: 'pristine' },
+			),
+		'DDL executor': (pool) => executeDdl(pool, ['SELECT 1']),
+	};
+	const adapterOf = (pool: pg.Pool) => createPgAdapter(pool) as PgAdapter;
+
+	it.each(Object.keys(uses))(
+		'listens to every client it uses: %s',
+		async (use) => {
+			const pool = new pg.Pool({
+				connectionString: process.env.DATABASE_URL,
+				binary: use === 'statement of a binary pool',
+			});
+			const clients: pg.PoolClient[] = [];
+			const listeners: number[] = [];
+			pool.on('connect', (client) => {
+				clients.push(client);
+				const query = client.query;
+				client.query = function (this: unknown, ...args: unknown[]) {
+					listeners.push(client.listenerCount('error'));
+					return Reflect.apply(query, client, args);
+				} as typeof client.query;
+			});
+			try {
+				await uses[use]?.(pool);
+				expect(listeners.length).toBeGreaterThan(0);
+				expect(listeners.filter((count) => count !== 1)).toEqual([]);
+				// Only the listener of the pool is left.
+				expect(clients.map((client) => client.listenerCount('error'))).toEqual(
+					clients.map(() => 1),
+				);
+			} finally {
+				await pool.end();
+			}
+		},
+		60_000,
+	);
 
 	it('leaves the events of a lent client to the application', async () => {
 		const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
@@ -182,9 +311,10 @@ describe('listeners on a client that keeps working', () => {
 			await expect(
 				adapter.transaction(async () => {
 					expect(client.listenerCount('error')).toBe(1);
-					await admin.query('SELECT pg_catalog.pg_terminate_backend($1)', [
-						(client as unknown as { processID: number }).processID,
-					]);
+					await admin.query(
+						'SELECT pg_catalog.pg_terminate_backend($1::integer)',
+						[(client as unknown as { processID: number }).processID],
+					);
 					await ended;
 				}),
 			).rejects.toThrow();

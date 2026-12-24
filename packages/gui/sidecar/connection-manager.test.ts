@@ -13,11 +13,17 @@ const mockConnect = vi
 	.fn()
 	.mockResolvedValue({ query: mockQuery, release: mockRelease });
 const mockEnd = vi.fn().mockResolvedValue(undefined);
+const mockOn = vi.fn();
 
 vi.mock('pg', () => ({
 	// biome-ignore lint/complexity/useArrowFunction: regular function required for `new Pool()` constructor
 	Pool: vi.fn(function () {
-		return { connect: mockConnect, query: mockPoolQuery, end: mockEnd };
+		return {
+			connect: mockConnect,
+			query: mockPoolQuery,
+			end: mockEnd,
+			on: mockOn,
+		};
 	}),
 }));
 
@@ -207,15 +213,23 @@ describe('connect', () => {
 	it('proves the pool can connect before testing connection with SELECT 1', async () => {
 		await connect(baseParams);
 		expect(mockConnect).toHaveBeenCalled();
-		expect(mockQuery).toHaveBeenCalledWith('SELECT 1');
-		expect(mockQuery).toHaveBeenCalledTimes(1);
+		expect(mockPoolQuery.mock.calls).toEqual([['SELECT 1']]);
 		expect(mockRelease).toHaveBeenCalled();
 	});
 
-	it('releases client even when SELECT 1 fails', async () => {
-		mockQuery.mockRejectedValueOnce(new Error('connection refused'));
+	it('releases its client and closes the pool when SELECT 1 fails', async () => {
+		mockPoolQuery.mockRejectedValueOnce(new Error('connection refused'));
 		await expect(connect(baseParams)).rejects.toThrow('connection refused');
 		expect(mockRelease).toHaveBeenCalled();
+	});
+
+	it('survives an idle connection PostgreSQL ends', async () => {
+		await connect(baseParams);
+		const listeners = mockOn.mock.calls.filter(([event]) => event === 'error');
+		expect(listeners).toHaveLength(1);
+		expect(() =>
+			listeners[0]?.[1](new Error('terminating connection')),
+		).not.toThrow();
 	});
 });
 

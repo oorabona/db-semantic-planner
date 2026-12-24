@@ -3,6 +3,7 @@
  * prints what the caller received. Runs in its own process: an `error` event
  * without a listener ends Node.
  */
+import { setTimeout } from 'node:timers/promises';
 import {
 	createPgAdapter,
 	createPgPhysicalModel,
@@ -12,7 +13,10 @@ import {
 	withPgTransitionRunLock,
 } from '@dbsp/adapter-pgsql';
 import { schema as defineSchema } from '@dbsp/core';
-import { acquireExclusiveTransitionLease } from '@dbsp/core/internal';
+import {
+	acquireExclusiveTransitionLease,
+	planOperationSession,
+} from '@dbsp/core/internal';
 import pg from 'pg';
 import { executeDdl } from '../../packages/cli/src/ddl-executor.js';
 import { createDbConnection } from '../../packages/cli/src/repl/db-connection.js';
@@ -23,6 +27,8 @@ const admin = new pg.Client({ connectionString });
 await admin.connect();
 
 const clients: pg.PoolClient[] = [];
+let clientsLeft: number | undefined;
+let usable: unknown;
 const pool = new pg.Pool({
 	connectionString,
 	max: 1,
@@ -41,7 +47,7 @@ function connectionEnd(client: pg.PoolClient): Promise<void> {
 async function lose(client = clients.at(-1)): Promise<void> {
 	if (!client) throw new Error('No client was checked out');
 	const ended = connectionEnd(client);
-	await admin.query('SELECT pg_catalog.pg_terminate_backend($1)', [
+	await admin.query('SELECT pg_catalog.pg_terminate_backend($1::integer)', [
 		(client as unknown as { processID: number }).processID,
 	]);
 	await ended;
@@ -53,22 +59,70 @@ async function expire(): Promise<void> {
 
 const adapter = createPgAdapter(pool) as PgAdapter;
 const sleep = 'SELECT pg_catalog.pg_sleep(30)';
+const endsItsSession =
+	'SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid())';
+const threeRows = [
+	'SELECT pg_catalog.generate_series(1, 3) AS n',
+	[],
+	{ chunkSize: 1 },
+] satisfies Parameters<PgAdapter['streamRaw']>;
+const applicationFailure = new Error('application failure');
+
+/** Waits until PostgreSQL runs a statement of the client dbsp holds. */
+async function running(statement: string): Promise<void> {
+	const { processID } = clients.at(-1) as unknown as { processID: number };
+	for (let attempt = 0; attempt < 200; attempt++) {
+		const { rowCount } = await admin.query(
+			"SELECT FROM pg_catalog.pg_stat_activity WHERE pid = $1 AND state = 'active' AND query = $2",
+			[processID, statement],
+		);
+		if (rowCount) return;
+		await setTimeout(50);
+	}
+	throw new Error(`PostgreSQL never ran ${statement}`);
+}
+
+/** Fails when the caller is told before a callback that still works has ended. */
+async function untilTheEnd(
+	call: (work: () => Promise<void>) => Promise<unknown>,
+	end: () => Promise<void> = lose,
+): Promise<unknown> {
+	let ended = false;
+	try {
+		return await call(async () => {
+			await end();
+			await setTimeout(200);
+			ended = true;
+		});
+	} catch (error) {
+		if (!ended) throw new Error('Rejected while the callback was working');
+		throw error;
+	}
+}
 /** Ends the backend while the statement of the callback is running. */
 async function loseDuring(statement: Promise<unknown>): Promise<unknown> {
-	const [, result] = await Promise.allSettled([lose(), statement]);
+	const [, result] = await Promise.allSettled([
+		running(sleep).then(() => lose()),
+		statement,
+	]);
 	if (result.status === 'rejected') throw result.reason;
 	return result.value;
 }
 
-/** Ends the backend once its COMMIT is running. */
-async function loseDuringCommit(): Promise<void> {
-	const { processID } = clients.at(-1) as unknown as { processID: number };
-	for (;;) {
-		const { rowCount } = await admin.query(
-			"SELECT FROM pg_catalog.pg_stat_activity WHERE pid = $1 AND state = 'active' AND query = 'COMMIT'",
-			[processID],
-		);
-		if (rowCount) return lose();
+/** Loses the connection of a prompt, then reports on the pool of that prompt. */
+async function atThePrompt(
+	use: (
+		connection: Awaited<ReturnType<typeof createDbConnection>>,
+	) => Promise<unknown>,
+): Promise<unknown> {
+	const connection = await createDbConnection(connectionString as string);
+	connection.getPool().on('acquire', (client) => clients.push(client));
+	try {
+		return await use(connection);
+	} finally {
+		clientsLeft = connection.getPool().totalCount;
+		usable = (await connection.executeRaw('SELECT 7 AS value')).rows[0]?.value;
+		await connection.close();
 	}
 }
 
@@ -101,7 +155,7 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 			await lose();
 			return tx.executeRaw('SELECT 1');
 		}),
-	'transaction, end': () => adapter.transaction(() => lose()),
+	'transaction, end': () => untilTheEnd((work) => adapter.transaction(work)),
 	'transaction, running statement': () =>
 		adapter.transaction((tx) => loseDuring(tx.executeRaw(sleep))),
 	'transaction, running commit': async () => {
@@ -115,7 +169,7 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 					'INSERT INTO pg_temp.employees VALUES (1)',
 				])
 					await tx.executeRaw(sql);
-				losing = loseDuringCommit();
+				losing = running('COMMIT').then(() => lose());
 			});
 		} finally {
 			await losing;
@@ -124,7 +178,7 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 	'transaction, error of the callback': () =>
 		adapter.transaction(async () => {
 			await lose();
-			throw new Error('application failure');
+			throw applicationFailure;
 		}),
 	'nested transaction': () =>
 		adapter.transaction((tx) => tx.transaction(() => lose())),
@@ -132,10 +186,23 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 		adapter.transaction((tx) =>
 			tx.transaction(async () => {
 				await lose();
-				throw new Error('application failure');
+				throw applicationFailure;
 			}),
 		),
-	'idle limit, end': () => adapter.transaction(() => expire()),
+	'nested transaction, outer callback goes on': () =>
+		untilTheEnd(
+			(work) =>
+				adapter.transaction(
+					async (tx) => {
+						await tx.transaction(() => lose()).catch(() => {});
+						await work();
+					},
+					{ transactionTimeoutMs: 20_000 },
+				),
+			async () => {},
+		),
+	'idle limit, end': () =>
+		untilTheEnd((work) => adapter.transaction(work), expire),
 	'idle limit, next call': () =>
 		adapter.transaction(async (tx) => {
 			await expire();
@@ -148,9 +215,14 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 		}),
 	'pinned, end': () =>
 		adapter.withPinnedConnection(async (pinned) => {
-			const rows = await pinned.executeRaw('SELECT 1 AS n');
+			const employees = `"${target}"."pinned_employees"`;
+			await pinned.executeRaw(`CREATE TABLE ${employees} (id integer)`);
+			const rows = await pinned.executeRaw(
+				`INSERT INTO ${employees} VALUES (1) RETURNING id`,
+			);
 			await lose();
-			return rows;
+			const saved = await admin.query(`SELECT id FROM ${employees}`);
+			return { rows, saved: saved.rows };
 		}),
 	'pinned, running statement': () =>
 		adapter.withPinnedConnection((pinned) =>
@@ -158,11 +230,38 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 		),
 	// The client goes back on PostgreSQL's reply, before the socket closes.
 	'pinned, statement that ends the session': () =>
-		adapter.withPinnedConnection((pinned) =>
-			pinned.executeRaw(
-				'SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid())',
-			),
-		),
+		adapter.withPinnedConnection((pinned) => pinned.executeRaw(endsItsSession)),
+	'pinned, stream': () =>
+		adapter.withPinnedConnection(async (pinned) => {
+			for await (const _ of (pinned as PgAdapter).streamRaw(...threeRows))
+				await lose();
+		}),
+	'pinned, stream, early break': () =>
+		adapter.withPinnedConnection(async (pinned) => {
+			for await (const _ of (pinned as PgAdapter).streamRaw(...threeRows)) {
+				await lose();
+				break;
+			}
+		}),
+	'pinned, stream, error of the callback': () =>
+		adapter.withPinnedConnection(async (pinned) => {
+			for await (const _ of (pinned as PgAdapter).streamRaw(...threeRows)) {
+				await lose();
+				throw applicationFailure;
+			}
+		}),
+	'transaction, stream': () =>
+		adapter.transaction(async (tx) => {
+			for await (const _ of (tx as PgAdapter).streamRaw(...threeRows))
+				await lose();
+		}),
+	'transaction, stream, early break': () =>
+		adapter.transaction(async (tx) => {
+			for await (const _ of (tx as PgAdapter).streamRaw(...threeRows)) {
+				await lose();
+				break;
+			}
+		}),
 	'pinned, introspection': () =>
 		adapter.withPinnedConnection(async (pinned) => {
 			const client = clients.at(-1) as pg.PoolClient;
@@ -177,27 +276,26 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 			}) as typeof client.query;
 			return (pinned as PgAdapter).introspect({ schema: target });
 		}),
-	'advisory lock': () => adapter.withAdvisoryLock(1789n, () => lose()),
+	'advisory lock': () =>
+		adapter.withAdvisoryLock(1789n, async (locked) => {
+			await locked.executeRaw('SELECT 1');
+			await lose();
+		}),
 	'advisory lock, error of the callback': () =>
 		adapter.withAdvisoryLock(1789n, async () => {
 			await lose();
-			throw new Error('application failure');
+			throw applicationFailure;
 		}),
 	'scratch scope': () => adapter.withScratchScope(() => lose()),
+	'nested scratch scope': () =>
+		adapter.transaction((tx) =>
+			(tx as PgAdapter).withScratchScope(() => lose()),
+		),
 	stream: async () => {
-		for await (const _ of adapter.streamRaw(
-			'SELECT pg_catalog.generate_series(1, 10) AS n',
-			[],
-			{ chunkSize: 1 },
-		))
-			await lose();
+		for await (const _ of adapter.streamRaw(...threeRows)) await lose();
 	},
 	'stream, early break': async () => {
-		for await (const _ of adapter.streamRaw(
-			'SELECT pg_catalog.generate_series(1, 10) AS n',
-			[],
-			{ chunkSize: 1 },
-		)) {
+		for await (const _ of adapter.streamRaw(...threeRows)) {
 			await lose();
 			break;
 		}
@@ -208,13 +306,29 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 			await lose();
 			return lease.session.query('SELECT 1');
 		}),
-	'run lock, end': () => withPgTransitionRunLock(pool, 'run-1', () => lose()),
+	// PostgreSQL's reason must outlive the statement that received it.
+	'run lock, call after its session ended': () =>
+		withPgTransitionRunLock(pool, 'run-1', async (target) => {
+			const { session } = await acquireExclusiveTransitionLease(target);
+			await session.query(endsItsSession).catch(() => {});
+			return session.query('SELECT 1');
+		}),
+	'run lock, operation that ends the session': () =>
+		withPgTransitionRunLock(pool, 'run-1', async (target) => {
+			const { session } = await acquireExclusiveTransitionLease(target);
+			return planOperationSession(session).query(endsItsSession);
+		}),
+	'run lock, end': () =>
+		withPgTransitionRunLock(pool, 'run-1', async () => {
+			await lose();
+			return 'done';
+		}),
 	'application step, next call': () =>
 		applicationStep(async (tx) => {
 			await lose();
 			await tx.query('SELECT 1');
 		}),
-	'application step, end': () => applicationStep(() => lose()),
+	'application step, end': () => untilTheEnd((work) => applicationStep(work)),
 	'DDL executor': () =>
 		executeDdl(
 			{
@@ -232,25 +346,25 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 			} as unknown as pg.Pool,
 			[sleep],
 		),
-	'REPL transaction': async () => {
-		const connection = await createDbConnection(connectionString as string);
-		connection.getPool().on('acquire', (client) => clients.push(client));
-		await connection.beginTransaction();
-		await lose();
-		const failure = await connection.commitTransaction().catch((e) => e);
-		if (!(await connection.ping())) throw new Error('The REPL stayed broken');
-		await connection.close();
-		throw failure;
-	},
-	'REPL at the prompt': async () => {
-		const connection = await createDbConnection(connectionString as string);
-		connection.getPool().on('acquire', (client) => clients.push(client));
-		await connection.ping();
-		await lose();
-		if (!(await connection.ping())) throw new Error('The REPL stayed broken');
-		await connection.close();
-		return 'usable';
-	},
+	'REPL transaction': () =>
+		atThePrompt(async (connection) => {
+			await connection.beginTransaction();
+			await lose();
+			await connection.commitTransaction();
+		}),
+	'REPL transaction, next statement': () =>
+		atThePrompt(async (connection) => {
+			await connection.beginTransaction();
+			await lose();
+			const { error } = await connection.executeRaw('SELECT 1');
+			await connection.rollbackTransaction().catch(() => {});
+			return error;
+		}),
+	'REPL at the prompt': () =>
+		atThePrompt(async (connection) => {
+			await connection.ping();
+			await lose();
+		}),
 };
 
 const run = scenarios[scenario ?? ''];
@@ -258,6 +372,7 @@ if (!run) throw new Error(`Unknown scenario ${scenario}`);
 const outcome = await run().then(
 	(value) => ({ value: value ?? null }),
 	(error: unknown) => {
+		if (error === applicationFailure) return { own: true };
 		const chain: { message: string; code?: string }[] = [];
 		for (
 			let current = error as Error & { code?: string };
@@ -271,9 +386,8 @@ const outcome = await run().then(
 		return { chain };
 	},
 );
-const clientsLeft = pool.totalCount;
-const usable = (await pool.query<{ value: number }>('SELECT 7 AS value'))
-	.rows[0]?.value;
+clientsLeft ??= pool.totalCount;
+usable ??= (await pool.query('SELECT 7 AS value')).rows[0]?.value;
 console.log(JSON.stringify({ outcome, clientsLeft, usable }));
 await pool.end();
 await admin.end();

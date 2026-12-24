@@ -81,7 +81,7 @@ PostgreSQL can end a connection at any time: an administrator ends the session, 
 
 If the callback is doing other work at that moment, dbsp reports the loss at the callback's next statement, or when the callback ends. dbsp cannot stop your code, and rejecting earlier would let you retry while the first attempt is still running. The two session-ending limits of the previous section, set as options, reject without waiting for the callback.
 
-To retry safely, look for the result of the first attempt before the second one. Here the user's id is chosen before the transaction, so the check knows what to look for. The example ends its own session on the first attempt, as an administrator could:
+After a loss during the commit, look for the result of the first attempt before you retry. Finding it proves that the commit succeeded. Not finding it proves nothing: PostgreSQL may still be finishing the first commit. So make the second attempt harmless too. Here the user's id is chosen before the transaction, and the insert does nothing if that id exists. The example ends its own session on the first attempt, before the commit:
 
 ```typescript
 // doctest: real-db-only — requires a live PostgreSQL connection
@@ -103,7 +103,7 @@ const saveUser = () =>
   orm.transaction(async (tx) => {
     attempts++;
     await tx
-      .into(tx.tables.users)
+      .upsert('users')
       .values({
         id,
         name: 'Ada',
@@ -111,14 +111,13 @@ const saveUser = () =>
         createdAt: new Date(),
         active: true,
       })
+      .onConflict(['id'])
+      .doNothing()
       .execute();
     if (attempts === 1) {
-      // Only to show the loss: another connection ends this one.
-      const [session] = await tx
-        .sql<{ pid: number }>('SELECT pg_catalog.pg_backend_pid() AS pid')
-        .all();
-      await orm
-        .sql('SELECT pg_catalog.pg_terminate_backend($1)', [session?.pid])
+      // Only to show the loss: the session ends itself.
+      await tx
+        .sql('SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid())')
         .all();
     }
   });
@@ -130,7 +129,7 @@ try {
   await saveUser();
 } catch (error) {
   if (pgCode(error) !== '57P01') throw error;
-  // The commit may have succeeded before the connection was lost.
+  // The first commit may have succeeded, or may still be running.
   if (!(await isSaved())) await saveUser();
 }
 

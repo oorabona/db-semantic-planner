@@ -636,7 +636,7 @@ const BORROWED_PINNED_CONNECTION_ABORT_SIGNAL_MESSAGE =
 	'AbortSignal is only supported for a pool-owned withPinnedConnection(); it cannot be used with a borrowed or nested pinned connection because dbsp does not own that connection.';
 
 const ADVISORY_LOCK_LOST_MESSAGE =
-	'PostgreSQL released the advisory lock before the callback ended, because the connection was lost. Another session may have taken it. Work that was already committed stays committed.';
+	'The connection was lost before PostgreSQL confirmed the release of the advisory lock. Another session may have taken the lock while the callback was running. Work that was already committed stays committed.';
 const ADVISORY_LOCK_CLEANUP_OWNERSHIP_MESSAGE =
 	'the session may still hold the advisory lock; pool-owned connections are destroyed to free it, but borrowed connections remain caller-owned and must not be returned to a pool while they may still hold the lock';
 
@@ -6668,10 +6668,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						);
 					} catch (rollbackErr) {
 						releaseError = rollbackErr instanceof Error ? rollbackErr : true;
-						cleanupErrorToThrow = createCleanupOnlyError(
-							'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream was closed early',
-							rollbackErr,
-						);
+						cleanupErrorToThrow =
+							lostPgCheckout(client) ??
+							createCleanupOnlyError(
+								'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream was closed early',
+								rollbackErr,
+							);
 					}
 				}
 				releaseScope?.();
@@ -6789,11 +6791,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						},
 					);
 				} catch (cleanupErr) {
+					const lost = lostPgCheckout(client);
+					if (lost) raise(streamError ?? lost);
 					if (streamError !== undefined) {
 						raise(addCleanupErrorToOriginal(streamError, cleanupErr));
 					}
-					const lost = lostPgCheckout(client);
-					if (lost) raise(lost);
 					raise(
 						createCleanupOnlyError(
 							'PostgreSQL stream cleanup failed: CLOSE cursor failed',
@@ -7006,6 +7008,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							);
 						}
 					} catch (cleanupErr) {
+						const lost = lostPgCheckout(client);
+						if (lost) raise(streamError ?? lost);
 						if (streamError !== undefined) {
 							raise(
 								createCleanupFailureError(
@@ -7102,6 +7106,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				try {
 					await this.rollbackTransactionIfOpen(client, scopeToken, scopeState);
 				} catch (rollbackErr) {
+					if (lostPgCheckout(client)) throw transactionError;
 					throw createCleanupFailureError(
 						'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream failed',
 						transactionError,
@@ -7121,10 +7126,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				try {
 					await this.rollbackTransactionIfOpen(client, scopeToken, scopeState);
 				} catch (rollbackErr) {
-					cleanupErrorToThrow = createCleanupOnlyError(
-						'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream was closed early',
-						rollbackErr,
-					);
+					cleanupErrorToThrow =
+						lostPgCheckout(client) ??
+						createCleanupOnlyError(
+							'PostgreSQL stream cleanup failed: ROLLBACK failed after the stream was closed early',
+							rollbackErr,
+						);
 				}
 			}
 			releaseScope?.();
@@ -8083,10 +8090,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							{ ignoreNoActiveTransaction: false },
 						);
 					} catch (rollbackErr) {
-						const cleanupFailure = createCleanupOnlyError(
-							'PostgreSQL scratch scope cleanup failed: ROLLBACK TO SAVEPOINT failed after the scratch body returned',
-							rollbackErr,
-						);
+						const cleanupFailure =
+							lostPgCheckout(client) ??
+							createCleanupOnlyError(
+								'PostgreSQL scratch scope cleanup failed: ROLLBACK TO SAVEPOINT failed after the scratch body returned',
+								rollbackErr,
+							);
 						scopeFailure = { error: cleanupFailure };
 						throw cleanupFailure;
 					}
@@ -8131,10 +8140,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				if (interruption) {
 					scopeFailure = { error: interruption };
 					throw interruption;
-				}
-				if (lostPgCheckout(client)) {
-					scopeFailure = { error: releaseErr };
-					throw releaseErr;
 				}
 				const cleanupFailure = await this.rollbackSavepointAfterReleaseFailure(
 					client,
@@ -8563,7 +8568,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const session = transactionSessions.get(client);
 		const interruption = session?.failure ?? session?.recoveryFailure;
 		if (interruption) return interruption;
-		if (!session?.deadlineScope) return undefined;
+		// A lost connection has no deadline left to preserve, and rejecting the
+		// outer transaction here would not wait for its callback.
+		if (!session?.deadlineScope || lostPgCheckout(client)) return undefined;
 		const failure = new PgTransactionAbortedError(
 			new Error(
 				'PostgreSQL transaction_timeout could not be preserved during savepoint recovery',
@@ -8753,7 +8760,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		scopeState: DbspScopeState,
 		releaseErr: unknown,
 		cleanupAction: string,
-	): Promise<Error> {
+	): Promise<unknown> {
+		if (lostPgCheckout(client)) return releaseErr;
 		try {
 			await this.rollbackSavepoint(
 				client,
@@ -9605,8 +9613,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				);
 			} catch (cleanupErr) {
 				if (
-					isRawSqlTransactionControlError(error) &&
-					isSavepointUnavailableError(cleanupErr)
+					lostPgCheckout(client) ||
+					(isRawSqlTransactionControlError(error) &&
+						isSavepointUnavailableError(cleanupErr))
 				) {
 					throw error;
 				}

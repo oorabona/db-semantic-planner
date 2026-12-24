@@ -8,8 +8,28 @@ describe('a statement error on a pinned connection', () => {
 		['FATAL with any code', { severity: 'FATAL', code: 'XX000' }, true],
 		['PANIC with any code', { severity: 'PANIC', code: 'XX000' }, true],
 		[
-			'a translated severity with a code that ends the session',
+			'a translated severity with 25P03',
+			{ severity: 'FATALE', code: '25P03' },
+			true,
+		],
+		[
+			'a translated severity with 25P04',
+			{ severity: 'FATALE', code: '25P04' },
+			true,
+		],
+		[
+			'a translated severity with 57P01',
 			{ severity: 'FATALE', code: '57P01' },
+			true,
+		],
+		[
+			'a translated severity with 57P02',
+			{ severity: 'FATALE', code: '57P02' },
+			true,
+		],
+		[
+			'a translated severity with 57P05',
+			{ severity: 'FATALE', code: '57P05' },
 			true,
 		],
 		[

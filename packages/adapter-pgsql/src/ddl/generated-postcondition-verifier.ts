@@ -5,7 +5,11 @@ import {
 	quoteTypeSchemaIdentifier,
 	stripDbTypeSchema,
 } from '../db-type.js';
-import { releasePgCheckout, watchPgCheckout } from '../pool-checkout.js';
+import {
+	queryPgCheckout,
+	releasePgCheckout,
+	watchPgCheckout,
+} from '../pool-checkout.js';
 import {
 	applyPgGeneratedDdlSettings,
 	readPgGeneratedDdlSettings,
@@ -134,7 +138,7 @@ export function mintGeneratedPostconditionSession(
 			);
 			state.queriesInFlight += 1;
 			try {
-				return await session.query(sql, params);
+				return await queryPgCheckout(session, () => session.query(sql, params));
 			} finally {
 				state.queriesInFlight -= 1;
 			}

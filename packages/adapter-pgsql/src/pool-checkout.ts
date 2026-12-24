@@ -11,7 +11,7 @@
 type ErrorListener = (error: Error) => void;
 
 interface PgCheckout {
-	/** The error PostgreSQL ended the session with, when a statement received it. */
+	/** The error of a statement that ended the session, or may have ended it. */
 	fatal?: Error;
 	/** Set once the connection is known to be lost. */
 	lost?: Error;
@@ -67,15 +67,31 @@ export function notePgCheckoutError(client: object, error: unknown): void {
 	const checkout = checkouts.get(client);
 	if (checkout === undefined || !(error instanceof Error)) return;
 	const { code, severity } = error as { code?: unknown; severity?: unknown };
-	if (
-		severity === 'FATAL' ||
-		severity === 'PANIC' ||
-		// PostgreSQL localizes severity.
-		(severity !== 'ERROR' &&
-			typeof code === 'string' &&
-			SESSION_ENDING_SQLSTATES.has(code))
+	if (severity === 'FATAL' || severity === 'PANIC') {
+		checkout.fatal ??= error;
+		checkout.lost ??= lostConnectionError(error);
+	} else if (
+		// PostgreSQL localizes severity, so only the driver's event confirms this.
+		severity !== 'ERROR' &&
+		typeof code === 'string' &&
+		SESSION_ENDING_SQLSTATES.has(code)
 	)
 		checkout.fatal ??= error;
+}
+
+/** Sends a statement on a client, unless its connection is known to be lost. */
+export async function queryPgCheckout<Result>(
+	client: object,
+	send: () => Promise<Result>,
+): Promise<Result> {
+	const lost = lostPgCheckout(client);
+	if (lost) throw lost;
+	try {
+		return await send();
+	} catch (error) {
+		notePgCheckoutError(client, error);
+		throw error;
+	}
 }
 
 /** Stops watching a client, before its release. Returns why the pool must drop it. */
@@ -83,7 +99,7 @@ export function endPgCheckout(client: object): Error | undefined {
 	const checkout = checkouts.get(client);
 	checkouts.delete(client);
 	checkout?.stopListening();
-	return checkout?.lost ?? checkout?.fatal;
+	return checkout?.fatal ?? checkout?.lost;
 }
 
 /** Stops watching a client and gives it back. A lost one leaves the pool. */

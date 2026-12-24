@@ -13,6 +13,7 @@ import type { Pool, PoolClient } from 'pg';
 import {
 	endPgCheckout,
 	lostPgCheckout,
+	queryPgCheckout,
 	watchPgCheckout,
 } from '../pool-checkout.js';
 import { classifyPgWrite } from './database-writability.js';
@@ -147,14 +148,19 @@ export async function acquirePgTransitionClient(
 		);
 	}
 	watchPgCheckout(client);
+	let released = false;
 	const releaseLease = (error?: unknown) => {
-		const lost = endPgCheckout(client);
+		// The client of a second release may already serve another caller.
+		const lost = released ? undefined : endPgCheckout(client);
+		released = true;
 		return release.call(client, error || lost);
 	};
+	const send = (sql: string, params?: unknown) =>
+		queryPgCheckout<{
+			readonly rows: readonly Record<string, unknown>[];
+		}>(client, () => query.call(client, sql, params));
 	try {
-		await configurePgUtf8({
-			query: (sql, params) => query.call(client, sql, params),
-		});
+		await configurePgUtf8({ query: send });
 	} catch (error) {
 		try {
 			releaseLease(error instanceof Error ? error : new Error(String(error)));
@@ -165,7 +171,7 @@ export async function acquirePgTransitionClient(
 	}
 	return Object.freeze({
 		client,
-		query: (sql: string, params?: unknown) => query.call(client, sql, params),
+		query: send,
 		release: releaseLease,
 	});
 }
@@ -202,11 +208,9 @@ export async function withPgTransitionRunLock<T>(
 	const query = async (sql: string, params?: unknown) => {
 		refuseAfterLeaseReleaseFailure();
 		try {
-			const lost = lostPgCheckout(client);
-			if (lost) throw lost;
-			return (await client.query(sql, params as never)) as {
-				readonly rows: readonly Record<string, unknown>[];
-			};
+			return (await queryPgCheckout(client, () =>
+				client.query(sql, params as never),
+			)) as { readonly rows: readonly Record<string, unknown>[] };
 		} catch (error) {
 			if (isDeadPgConnectionError(error))
 				deadConnectionFailure = asError(error);
@@ -256,6 +260,8 @@ export async function withPgTransitionRunLock<T>(
 					try {
 						await assertDurablePlanOperationInvariants(query, key, invariants);
 					} catch (error) {
+						// The check cannot run either: report why the operation failed.
+						if (queryFailure && lostPgCheckout(client)) throw queryFailure;
 						planOperationViolatedInvariant = true;
 						throw error;
 					}

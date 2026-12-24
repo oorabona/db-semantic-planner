@@ -12,7 +12,7 @@ import {
 	renderOwnedTableChecksInScratchScope,
 } from '../expression-canonicalizer.js';
 import { createPgAdapter, type PgRollbackOnlyScope } from '../pgsql-adapter.js';
-import { lostPgCheckout } from '../pool-checkout.js';
+import { lostPgCheckout, queryPgCheckout } from '../pool-checkout.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
 import type { TransitionJournalQueryable } from './journal.js';
 import {
@@ -506,8 +506,7 @@ function createRevocablePgApplicationStepTx(
 				values: values === undefined ? [] : [...values],
 				queryMode: 'extended',
 			};
-			const lost = lostPgCheckout(client);
-			return lost ? Promise.reject(lost) : client.query(query);
+			return queryPgCheckout(client, () => client.query(query));
 		},
 		revoke: () => {
 			active = false;
@@ -540,13 +539,11 @@ async function withPgApplicationStepTx<T>(
 	onCallback?: () => void,
 ): Promise<T> {
 	const tx = createRevocablePgApplicationStepTx(client);
+	let result: T;
 	try {
 		try {
 			onCallback?.();
-			const result = await callback(tx);
-			const lost = lostPgCheckout(client);
-			if (lost) throw lost;
-			return result;
+			result = await callback(tx);
 		} finally {
 			tx.revoke();
 		}
@@ -558,6 +555,15 @@ async function withPgApplicationStepTx<T>(
 			{ cause: error, callbackFailure: true },
 		);
 	}
+	const lost = lostPgCheckout(client);
+	if (lost)
+		throw new PgApplicationStepError(
+			'application-step-failed',
+			stepId,
+			lost.message,
+			{ cause: lost },
+		);
+	return result;
 }
 
 async function controller(client: PoolClient) {

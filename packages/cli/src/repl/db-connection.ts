@@ -5,7 +5,7 @@
  */
 
 import {
-	lostPgCheckout,
+	queryPgCheckout,
 	releasePgCheckout,
 	watchPgCheckout,
 } from '@dbsp/adapter-pgsql/internal';
@@ -102,9 +102,8 @@ export async function createDbConnection(
 			throw new Error('No active transaction. Use .begin first.');
 		}
 		try {
-			const lost = lostPgCheckout(txClient);
-			if (lost) throw lost;
-			await txClient.query(sql);
+			const client = txClient;
+			await queryPgCheckout(client, () => client.query(sql));
 		} finally {
 			releasePgCheckout(txClient);
 			txClient = null;
@@ -122,9 +121,9 @@ export async function createDbConnection(
 		const target = txClient ?? pool;
 
 		try {
-			const lost = lostPgCheckout(target);
-			if (lost) throw lost;
-			const poolResult = await target.query(query, [...params]);
+			const poolResult = await queryPgCheckout(target, () =>
+				target.query(query, [...params]),
+			);
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);
 
@@ -170,8 +169,9 @@ export async function createDbConnection(
 
 		async close(): Promise<void> {
 			if (txClient) {
+				const client = txClient;
 				try {
-					await txClient.query('ROLLBACK');
+					await queryPgCheckout(client, () => client.query('ROLLBACK'));
 				} catch {
 					// Best-effort rollback on close
 				}
@@ -191,9 +191,10 @@ export async function createDbConnection(
 					'Transaction already active. Use .commit or .rollback first.',
 				);
 			}
-			txClient = watchPgCheckout(await pool.connect());
+			const client = watchPgCheckout(await pool.connect());
+			txClient = client;
 			try {
-				await txClient.query('BEGIN');
+				await queryPgCheckout(client, () => client.query('BEGIN'));
 			} catch (err) {
 				// M4: release client on BEGIN failure to avoid pool deadlock (max: 1)
 				releasePgCheckout(txClient);
