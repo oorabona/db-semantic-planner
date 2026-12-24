@@ -5,8 +5,17 @@
  * executeNQL: compiles NQL → SQL via @dbsp/core + @dbsp/nql, then executes.
  * fetchMore: loads the next page of a paginated result set via OFFSET/LIMIT.
  */
-import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
-import { extractPseudoColumnKeywords, plan } from '@dbsp/core';
+import {
+	createPgAdapter,
+	createPgCompileOnlyAdapter,
+} from '@dbsp/adapter-pgsql';
+import {
+	createOrm,
+	extractPseudoColumnKeywords,
+	type ModelIR,
+	nqlRaw,
+	plan,
+} from '@dbsp/core';
 import { compile as compileNql } from '@dbsp/nql';
 import type { Pool } from 'pg';
 
@@ -246,10 +255,34 @@ export async function handleExecuteSQL(
 
 // ── executeNQL ──────────────────────────────────────────────────
 
+/**
+ * Run a program whose statements are sent one by one, in one transaction.
+ * It cannot be read again page by page, because that would write again.
+ */
+async function executeProgram(
+	program: { all(): Promise<unknown[]> },
+	steps: readonly { sql: string; params: readonly unknown[] }[],
+	maxRows: number,
+): Promise<QueryResponse> {
+	const start = performance.now();
+	const allRows = (await program.all()) as Record<string, unknown>[];
+	const durationMs = Math.round(performance.now() - start);
+	return {
+		rows: allRows.slice(0, maxRows),
+		columns: Object.keys(allRows[0] ?? {}),
+		durationMs,
+		totalRows: allRows.length,
+		truncated: allRows.length > maxRows,
+		sql: steps.map((step) => step.sql).join(';\n'),
+		// Each statement numbers its own parameters.
+		params: steps.map((step) => step.params),
+	};
+}
+
 export async function handleExecuteNQL(
 	params: ExecuteNqlParams,
 	getPool: (connectionId: string) => Pool,
-	introspect: (connectionId: string) => Promise<import('@dbsp/core').ModelIR>,
+	introspect: (connectionId: string) => Promise<ModelIR>,
 ): Promise<QueryResponse> {
 	const pool = getPool(params.connectionId);
 	const model = await introspect(params.connectionId);
@@ -274,7 +307,19 @@ export async function handleExecuteNQL(
 	let planReport: unknown;
 	let isQuery = false;
 
-	if (compiled.query) {
+	if ((compiled.bindings?.size ?? 0) > 0) {
+		// Compiling the last statement alone would lose the ones it follows.
+		const program = createOrm({ model, adapter: createPgAdapter(pool) })
+			.nql`${nqlRaw(params.nql)}`;
+		const dump = program.dump();
+		if (dump.sequence !== undefined) {
+			return executeProgram(program, dump.sequence, maxRows);
+		}
+		sql = dump.sql;
+		sqlParams = dump.params;
+		planReport = 'plan' in dump ? dump.plan : undefined;
+		isQuery = compiled.mutation === undefined;
+	} else if (compiled.query) {
 		const report = plan(compiled.query, model, {
 			dialectCapabilities: adapter.dialectCapabilities,
 		});
