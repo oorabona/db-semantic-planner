@@ -2,6 +2,11 @@
  * Schema Apply Handler — executes UP SQL from schema diff.
  * Runs statements sequentially within a transaction.
  */
+import {
+	connectPgCheckout,
+	queryPgCheckout,
+	releasePgCheckout,
+} from '@dbsp/adapter-pgsql/internal';
 import type { Pool } from 'pg';
 import { getPool } from './connection-manager.js';
 
@@ -27,21 +32,22 @@ export async function handleSchemaApply(
 	}
 
 	const pool = getPoolFn(connectionId);
-	const client = await pool.connect();
+	const client = await connectPgCheckout(pool);
+	const run = (sql: string) => queryPgCheckout(client, () => client.query(sql));
 	try {
-		await client.query('BEGIN');
+		await run('BEGIN');
 		let applied = 0;
 		for (const sql of statements) {
-			await client.query(sql);
+			await run(sql);
 			applied++;
 		}
-		await client.query('COMMIT');
+		await run('COMMIT');
 		return { applied, success: true };
 	} catch (err) {
-		await client.query('ROLLBACK').catch(() => {});
+		await run('ROLLBACK').catch(() => {});
 		const message = err instanceof Error ? err.message : String(err);
 		return { applied: 0, success: false, error: message };
 	} finally {
-		client.release();
+		releasePgCheckout(client);
 	}
 }
