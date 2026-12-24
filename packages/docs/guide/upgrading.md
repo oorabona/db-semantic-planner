@@ -22,11 +22,36 @@ Each of these changes keeps your code compiling and running. A query returns oth
 reaches other rows, or a hook sees another phase. Each example runs against PostgreSQL; the "before" column is what
 the published release returns for the same code.
 
+| You are concerned if your code… | Search for | Read |
+|---|---|---|
+| reads a count, a sum or another `bigint` or `numeric` output | `count`, `sum`, `avg`, `fn(`, `.asExpr(`, NQL aggregates | [bigint outputs](#counts-and-other-bigint-outputs-are-bigint-values) |
+| filters, updates or deletes on an `ancestors` or `descendants` role | the role names in `roles: { ancestors, descendants }` | [recursive roles](#a-condition-on-a-recursive-role-reads-every-level) |
+| writes numbers of more than 15 digits in NQL text | long numbers in NQL | [NQL numbers](#a-number-written-in-nql-keeps-its-digits) |
+| passes a body built by another `createOrm()` to `existsSubquery()` (`rawExists()`) | `rawExists(`, `rawNotExists(` | [subquery bodies](#an-existssubquery-body-built-by-another-orm-follows-its-own-schema) |
+| nests NQL quantifiers over a `bind` | `bind` with nested `some`, `none`, `every` | [NQL bindings](#a-nested-nql-quantifier-over-a-binding-follows-the-table-it-reached) |
+| filters an include with a typed path in a query that also has a `.join()` with `on` | `orm.tables.` inside `include(` | [include filters](#a-typed-path-in-the-where-of-an-include-reads-the-include-of-its-relation) |
+| reads `ctx.phase` in an `onError` hook | `onError(` | [`onError` phases](#onerror-receives-the-stage-that-failed) |
+| calls `listAncestors()` or `listDescendants()` on a table with two self-references | `listAncestors(`, `listDescendants(` | [hierarchy shortcuts](#listancestors-and-listdescendants-follow-the-parentid-you-give) |
+
+<!-- One row per change below, in the same order: the most common uses first, then the writes that reach other rows. -->
+
 ### Counts and other `bigint` outputs are `bigint` values
 
 An expression, an aggregate or a column the schema does not declare is read by the type PostgreSQL reports for it
 ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)). A `count(*)` was the string `'3'`; it is now
 `3n`. `sum()` over an `integer` column is a `bigint` too. A `numeric` output, such as `avg()`, is its exact text.
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+const [row] = await orm
+  .select('employees')
+  .columns([fn('count', star()).as('n'), fn('sum', exprRef('salary')).as('total')])
+  .all();
+// before: { n: '3', total: '13000' }
+// now:    { n: 3n, total: 13000n }
+```
+
+::: details Complete example, run against PostgreSQL
 
 ```typescript
 // doctest: real-db-only — reads real rows
@@ -64,6 +89,8 @@ try {
 }
 ```
 
+:::
+
 | | `n` | `total` | `mean` |
 |---|---|---|---|
 | Before | `'3'` | `'13000'` | `'4333.3333333333333333'` |
@@ -86,12 +113,323 @@ through `*` must be named to carry the option.
 `.asExpr(`; columns read through `*` that the schema does not declare; and the code that compares, adds or
 serializes what they return.
 
+### A condition on a recursive role reads every level
+
+A condition on an `ancestors` or `descendants` role tests every row the hierarchy reaches, in reads and in writes,
+instead of the first level ([#1861](https://github.com/oorabona/db-semantic-planner/pull/1861)). Ada (1) manages
+Bob (2), and Bob manages Carol (3):
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+const managesCarol = exists('allReports', { where: eq('name', 'Carol') });
+await orm.select('employees').where(managesCarol).all();
+// before: Bob        now: Ada, Bob
+await orm.update('employees').set({ flagged: true }).where(managesCarol).execute();
+// before: flags Bob  now: flags Ada and Bob
+```
+
+::: details Complete example, run against PostgreSQL
+
+```typescript
+// doctest: real-db-only — reads and writes real rows
+import { createOrm, eq, exists, ref, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_levels;
+  CREATE TABLE upgrade_levels.employees (
+    id int PRIMARY KEY, name text NOT NULL, flagged boolean NOT NULL DEFAULT false,
+    "managerId" int REFERENCES upgrade_levels.employees
+  );
+  INSERT INTO upgrade_levels.employees (id, name, "managerId") VALUES (1, 'Ada', NULL), (2, 'Bob', 1), (3, 'Carol', 2);
+`);
+try {
+  const orm = createOrm({
+    schema: schema({
+      employees: {
+        id: { type: 'integer', primaryKey: true },
+        name: 'text',
+        flagged: 'boolean',
+        managerId: ref('employees', {
+          nullable: true,
+          roles: { parent: 'manager', children: 'reports', ancestors: 'allManagers', descendants: 'allReports' },
+        }),
+      },
+    }),
+    adapter: createPgAdapter(pool),
+  }).withSchema('upgrade_levels');
+  const managesCarol = exists('allReports', { where: eq('name', 'Carol') });
+
+  const read = await orm.select('employees').where(managesCarol).orderBy('id').all();
+  expect(read.map((row) => row.name)).toEqual(['Ada', 'Bob']);
+
+  await orm.update('employees').set({ flagged: true }).where(managesCarol).execute();
+  const flagged = await orm.select('employees').where(eq('flagged', true)).orderBy('id').all();
+  expect(flagged.map((row) => row.name)).toEqual(['Ada', 'Bob']);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_levels CASCADE');
+  await pool.end();
+}
+```
+
+:::
+
+| Statement | Before | Now |
+|---|---|---|
+| `select('employees').where(exists('allReports', { where: eq('name', 'Carol') }))` | Bob | Ada, Bob |
+| `update('employees').set({ flagged: true })` with the same condition | updates Bob | updates Ada and Bob |
+| `exists('reports', { where: eq('name', 'Carol') })` | Bob | Bob |
+
+The same holds for `notExists`, `some`, `every`, `none`, a dotted column such as `eq('allReports.name', …)` and NQL
+conditions. To keep one level, name the direct role: `reports` or `manager`.
+
+**Find it:** the names your schema gives in `roles: { ancestors: …, descendants: … }`, and every condition,
+`update()` and `delete()` that uses them.
+
+### A number written in NQL keeps its digits
+
+An NQL number literal that JavaScript cannot hold exactly is no longer rounded
+([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)). `where id = 9007199254740993` looked for
+`9007199254740992`, and could read, update or delete the neighbouring row.
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+await orm.nql`update employees set badge = 'x' where id = 9007199254740993`.run();
+// before: updates the row 9007199254740992
+// now:    updates the row 9007199254740993
+```
+
+::: details Complete example, run against PostgreSQL
+
+```typescript
+// doctest: real-db-only — reads and writes real rows
+import { createOrm, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_digits;
+  CREATE TABLE upgrade_digits.employees (id bigint PRIMARY KEY, name text NOT NULL, badge text);
+  INSERT INTO upgrade_digits.employees VALUES (9007199254740992, 'Ada', NULL), (9007199254740993, 'Bob', NULL);
+`);
+try {
+  const orm = createOrm({
+    schema: schema({
+      employees: { id: { type: 'bigint', primaryKey: true }, name: 'text', badge: { type: 'text', nullable: true } },
+    }),
+    adapter: createPgAdapter(pool),
+  }).withSchema('upgrade_digits');
+
+  const read = orm.nql`employees | where id = 9007199254740993 | select name`;
+  expect(read.dump().params).toEqual(['9007199254740993']);
+  expect(await read.all()).toEqual([{ name: 'Bob' }]);
+
+  await orm.nql`update employees set badge = 'x' where id = 9007199254740993`.run();
+  expect(await orm.select('employees').columns(['name', 'badge']).orderBy('id').all()).toEqual([
+    { name: 'Ada', badge: null },
+    { name: 'Bob', badge: 'x' },
+  ]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_digits CASCADE');
+  await pool.end();
+}
+```
+
+:::
+
+| NQL | Before | Now |
+|---|---|---|
+| `employees \| where id = 9007199254740993` | parameter `9007199254740992`: Ada | parameter `'9007199254740993'`: Bob |
+| `update employees set badge = 'x' where id = 9007199254740993` | updates Ada | updates Bob |
+| `select 9007199254740993 as n` | `SELECT 9007199254740992 AS n` | `SELECT 9007199254740993 AS n` |
+| `where price = 0.1234567890123456789` | parameter `0.12345678901234568`: another row | parameter `'0.1234567890123456789'` |
+| `meta->>9007199254740993` | reads the key `9007199254740992` | reads the key `9007199254740993` |
+
+A whole number up to 9007199254740991, and a decimal that JavaScript prints with the same value, compile as before.
+A decimal with more digits than JavaScript keeps was rounded the same way.
+
+**Find it:** numbers of more than 15 significant digits, whole or decimal, written in NQL text, in filters, assignments, `select`
+expressions and JSON keys.
+
+### An `existsSubquery()` body built by another ORM follows its own schema
+
+An `existsSubquery()` body (`rawExists()` before) can be built by an ORM whose schema is not the one of the
+enclosing query. An `include` inside an `exists()` of that body took its foreign key from the enclosing schema; it now
+follows the schema of the body ([#1866](https://github.com/oorabona/db-semantic-planner/pull/1866)). **An `UPDATE` or
+`DELETE` of this form can reach other rows.** Here `department` is `home_id` in the enclosing schema and `work_id` in
+the body's:
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+const worksInSales = work
+  .select('jobs')
+  .where(eq('id', outerRef('id')))
+  .where(exists('employee', { include: { department: { join: 'inner' } }, where: eq('department.name', 'Sales') }));
+await home.delete('jobs').where(existsSubquery(worksInSales)).execute();
+// before: the department joined by home's foreign key
+// now:    the department joined by work's foreign key
+```
+
+::: details Complete example, run against PostgreSQL
+
+```typescript
+// doctest: real-db-only — writes real rows
+import { createOrm, eq, exists, existsSubquery, outerRef, ref, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_bodies;
+  CREATE TABLE upgrade_bodies.departments (id int PRIMARY KEY, name text NOT NULL);
+  INSERT INTO upgrade_bodies.departments VALUES (1, 'Sales'), (2, 'Legal');
+  CREATE TABLE upgrade_bodies.employees (id int PRIMARY KEY, name text NOT NULL, home_id int NOT NULL, work_id int NOT NULL);
+  INSERT INTO upgrade_bodies.employees VALUES (1, 'Ada', 1, 2), (2, 'Bob', 2, 1);
+  CREATE TABLE upgrade_bodies.jobs (id int PRIMARY KEY, employee_id int NOT NULL);
+  INSERT INTO upgrade_bodies.jobs VALUES (10, 1), (20, 2);
+`);
+try {
+  const tables = (department: 'home_id' | 'work_id') => ({
+    departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+    employees: {
+      id: { type: 'integer', primaryKey: true },
+      name: 'text',
+      home_id: department === 'home_id' ? ref('departments', { as: 'department' }) : 'integer',
+      work_id: department === 'work_id' ? ref('departments', { as: 'department' }) : 'integer',
+    },
+    jobs: { id: { type: 'integer', primaryKey: true }, employee_id: ref('employees', { as: 'employee' }) },
+  });
+  const home = createOrm({ schema: schema(tables('home_id')), adapter: createPgAdapter(pool) }).withSchema('upgrade_bodies');
+  const work = createOrm({ schema: schema(tables('work_id')), adapter: createPgAdapter(pool) }).withSchema('upgrade_bodies');
+
+  const worksInSales = work
+    .select('jobs')
+    .where(eq('id', outerRef('id')))
+    .where(exists('employee', { include: { department: { join: 'inner' } }, where: eq('department.name', 'Sales') }));
+  await home.delete('jobs').where(existsSubquery(worksInSales)).execute();
+
+  const left = await pool.query('SELECT id FROM upgrade_bodies.jobs ORDER BY id');
+  expect(left.rows).toEqual([{ id: 10 }]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_bodies CASCADE');
+  await pool.end();
+}
+```
+
+:::
+
+| Employee of the job | Before | Now |
+|---|---|---|
+| Ada: lives in Sales, works in Legal (job 10) | deleted | kept |
+| Bob: lives in Legal, works in Sales (job 20) | kept | deleted |
+
+**Find it:** `rawExists(` and `rawNotExists(` (now `existsSubquery()` and `notExistsSubquery()`) whose body comes
+from another `createOrm()`, above all in `update()` and `delete()`.
+
+### A nested NQL quantifier over a binding follows the table it reached
+
+A relation quantifier nested in another one looks its relation up on the table the enclosing quantifier reached
+([#1870](https://github.com/oorabona/db-semantic-planner/pull/1870)). From a binding, the inner level applied the
+binding's key again, and joined the reached table on an ordinary column with the same name. When the reached table
+also declares a relation with the inner name, a write now reaches other rows. Below, `teams.boss_id` is the relation
+`boss` to `employees`; `employees` also has an ordinary column `boss_id`, and its own relation `boss` reads
+`coach_id`:
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+const program = `teams | select id, boss_id | bind t
+delete from logs where id in (t | where some(boss, some(boss, id = 5)) | select id)`;
+// before: the inner boss joined employees.boss_id, an ordinary column
+// now:    the inner boss follows employees' relation boss (coach_id)
+```
+
+::: details Complete example, run against PostgreSQL
+
+```typescript
+// doctest: real-db-only — writes real rows
+import { createOrm, ref, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_bindings;
+  CREATE TABLE upgrade_bindings.coaches (id int PRIMARY KEY);
+  INSERT INTO upgrade_bindings.coaches VALUES (1), (5);
+  CREATE TABLE upgrade_bindings.employees (id int PRIMARY KEY, boss_id int, coach_id int REFERENCES upgrade_bindings.coaches);
+  INSERT INTO upgrade_bindings.employees VALUES (1, NULL, NULL), (2, 1, 5);
+  CREATE TABLE upgrade_bindings.teams (id int PRIMARY KEY, boss_id int REFERENCES upgrade_bindings.employees);
+  INSERT INTO upgrade_bindings.teams VALUES (10, 2);
+  CREATE TABLE upgrade_bindings.logs (id int PRIMARY KEY);
+`);
+try {
+  const orm = createOrm({
+    schema: schema({
+      coaches: { id: { type: 'integer', primaryKey: true } },
+      employees: {
+        id: { type: 'integer', primaryKey: true },
+        boss_id: { type: 'integer', nullable: true },
+        coach_id: ref('coaches', { as: 'boss', inverse: 'coached', nullable: true }),
+      },
+      teams: { id: { type: 'integer', primaryKey: true }, boss_id: ref('employees', { as: 'boss', inverse: 'teams' }) },
+      logs: { id: { type: 'integer', primaryKey: true } },
+    }),
+    adapter: createPgAdapter(pool),
+  }).withSchema('upgrade_bindings');
+
+  const logsLeftAfterDeleting = async (coach: number) => {
+    await pool.query('TRUNCATE upgrade_bindings.logs; INSERT INTO upgrade_bindings.logs VALUES (10), (11)');
+    const program = `teams | select id, boss_id | bind t
+delete from logs where id in (t | where some(boss, some(boss, id = ${coach})) | select id)`;
+    await orm.nql([program] as unknown as TemplateStringsArray).all();
+    return (await pool.query('SELECT id FROM upgrade_bindings.logs ORDER BY id')).rows.map((row) => row.id);
+  };
+  expect(await logsLeftAfterDeleting(5)).toEqual([11]);
+  expect(await logsLeftAfterDeleting(1)).toEqual([10, 11]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_bindings CASCADE');
+  await pool.end();
+}
+```
+
+:::
+
+Team 10's boss is employee 2, whose coach is 5 and whose ordinary `boss_id` is 1:
+
+| Coach in the program | Before | Now |
+|---|---|---|
+| 5 | deletes nothing | deletes log 10 |
+| 1 | deletes log 10 | deletes nothing |
+
+The same programs written from `teams` instead of the binding already gave the new answer. A nested level whose name
+the reached table does not declare is now refused, instead of joining on that column.
+
+**Find it:** NQL programs with `bind` whose binding is the source of a nested `some`, `none` or `every`, above all in
+`update` and `delete`.
+
 ### A typed path in the `where` of an include reads the include of its relation
 
 In the `where` of an include, a typed path such as `orm.tables.employees.department.name` reads an include of its
 relation before a join written with `on`
 ([#1866](https://github.com/oorabona/db-semantic-planner/pull/1866)). Below, `department` is also the name of a view on
 `departments`, joined by hand as `d`; the relation `employees.department` reads the table `departments`.
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+orm
+  .select('employees')
+  .columns(['name'])
+  .join('department', { as: 'd', on: eq('employees.department_id', exprRef('d.id')) })
+  .include('boss', { join: 'left', include: [{ relation: 'department', join: 'left' }] })
+  .include('buddy', { join: 'left', where: eq(orm.tables.employees.department.name, 'Sales') });
+// before: Bob (the employee's department)
+// now:    Cid (the boss's department)
+```
+
+::: details Complete example, run against PostgreSQL
 
 ```typescript
 // doctest: real-db-only — reads real rows
@@ -153,6 +491,8 @@ try {
 }
 ```
 
+:::
+
 | Employee | Department | Boss |
 |---|---|---|
 | Ada | Research | |
@@ -170,73 +510,22 @@ Before, the path read `d` because its table has the name of the relation. Now it
 **Find it:** typed paths (`orm.tables.…`) in the `where` of an `include()` of a query that also has a `.join()`
 written with `on`, or several includes of the same relation. Compare `.dump().sql` before and after the upgrade.
 
-### A condition on a recursive role reads every level
-
-A condition on an `ancestors` or `descendants` role tests every row the hierarchy reaches, in reads and in writes,
-instead of the first level ([#1861](https://github.com/oorabona/db-semantic-planner/pull/1861)). Ada (1) manages
-Bob (2), and Bob manages Carol (3):
-
-```typescript
-// doctest: real-db-only — reads and writes real rows
-import { createOrm, eq, exists, ref, schema } from '@dbsp/core';
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
-import { Pool } from 'pg';
-
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-await pool.query(`
-  CREATE SCHEMA upgrade_levels;
-  CREATE TABLE upgrade_levels.employees (
-    id int PRIMARY KEY, name text NOT NULL, flagged boolean NOT NULL DEFAULT false,
-    "managerId" int REFERENCES upgrade_levels.employees
-  );
-  INSERT INTO upgrade_levels.employees (id, name, "managerId") VALUES (1, 'Ada', NULL), (2, 'Bob', 1), (3, 'Carol', 2);
-`);
-try {
-  const orm = createOrm({
-    schema: schema({
-      employees: {
-        id: { type: 'integer', primaryKey: true },
-        name: 'text',
-        flagged: 'boolean',
-        managerId: ref('employees', {
-          nullable: true,
-          roles: { parent: 'manager', children: 'reports', ancestors: 'allManagers', descendants: 'allReports' },
-        }),
-      },
-    }),
-    adapter: createPgAdapter(pool),
-  }).withSchema('upgrade_levels');
-  const managesCarol = exists('allReports', { where: eq('name', 'Carol') });
-
-  const read = await orm.select('employees').where(managesCarol).orderBy('id').all();
-  expect(read.map((row) => row.name)).toEqual(['Ada', 'Bob']);
-
-  await orm.update('employees').set({ flagged: true }).where(managesCarol).execute();
-  const flagged = await orm.select('employees').where(eq('flagged', true)).orderBy('id').all();
-  expect(flagged.map((row) => row.name)).toEqual(['Ada', 'Bob']);
-} finally {
-  await pool.query('DROP SCHEMA upgrade_levels CASCADE');
-  await pool.end();
-}
-```
-
-| Statement | Before | Now |
-|---|---|---|
-| `select('employees').where(exists('allReports', { where: eq('name', 'Carol') }))` | Bob | Ada, Bob |
-| `update('employees').set({ flagged: true })` with the same condition | updates Bob | updates Ada and Bob |
-| `exists('reports', { where: eq('name', 'Carol') })` | Bob | Bob |
-
-The same holds for `notExists`, `some`, `every`, `none`, a dotted column such as `eq('allReports.name', …)` and NQL
-conditions. To keep one level, name the direct role: `reports` or `manager`.
-
-**Find it:** the names your schema gives in `roles: { ancestors: …, descendants: … }`, and every condition,
-`update()` and `delete()` that uses them.
-
 ### `onError` receives the stage that failed
 
 `onError` receives the stage that failed, and runs for more failures
 ([#1872](https://github.com/oorabona/db-semantic-planner/pull/1872)). A hook that tells a database failure by its
 phase stops seeing it:
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+createHookManager().onError((ctx) => {
+  if (ctx.phase === 'afterQuery') alert(ctx.error); // before: a refused read
+  if (ctx.phase === 'execute') alert(ctx.error); // now: a refused read or write
+  return undefined;
+});
+```
+
+::: details Complete example, run against PostgreSQL
 
 ```typescript
 // doctest: real-db-only — needs failures from a live PostgreSQL connection
@@ -278,6 +567,8 @@ try {
 }
 ```
 
+:::
+
 | Failure | Phase before | Phase now |
 |---|---|---|
 | a read, a set operation, an NQL read or `explain()` the server refuses (`42P01`) | `afterQuery` | `execute`, with `sql` |
@@ -297,66 +588,20 @@ A hook that looks for `afterQuery` or `beforeMutation` to find a database failur
 
 **Find it:** `onError(` hooks that read `ctx.phase`, and alerting or retry code downstream of them.
 
-### A number written in NQL keeps its digits
-
-An NQL number literal that JavaScript cannot hold exactly is no longer rounded
-([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)). `where id = 9007199254740993` looked for
-`9007199254740992`, and could read, update or delete the neighbouring row.
-
-```typescript
-// doctest: real-db-only — reads and writes real rows
-import { createOrm, schema } from '@dbsp/core';
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
-import { Pool } from 'pg';
-
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-await pool.query(`
-  CREATE SCHEMA upgrade_digits;
-  CREATE TABLE upgrade_digits.employees (id bigint PRIMARY KEY, name text NOT NULL, badge text);
-  INSERT INTO upgrade_digits.employees VALUES (9007199254740992, 'Ada', NULL), (9007199254740993, 'Bob', NULL);
-`);
-try {
-  const orm = createOrm({
-    schema: schema({
-      employees: { id: { type: 'bigint', primaryKey: true }, name: 'text', badge: { type: 'text', nullable: true } },
-    }),
-    adapter: createPgAdapter(pool),
-  }).withSchema('upgrade_digits');
-
-  const read = orm.nql`employees | where id = 9007199254740993 | select name`;
-  expect(read.dump().params).toEqual(['9007199254740993']);
-  expect(await read.all()).toEqual([{ name: 'Bob' }]);
-
-  await orm.nql`update employees set badge = 'x' where id = 9007199254740993`.run();
-  expect(await orm.select('employees').columns(['name', 'badge']).orderBy('id').all()).toEqual([
-    { name: 'Ada', badge: null },
-    { name: 'Bob', badge: 'x' },
-  ]);
-} finally {
-  await pool.query('DROP SCHEMA upgrade_digits CASCADE');
-  await pool.end();
-}
-```
-
-| NQL | Before | Now |
-|---|---|---|
-| `employees \| where id = 9007199254740993` | parameter `9007199254740992`: Ada | parameter `'9007199254740993'`: Bob |
-| `update employees set badge = 'x' where id = 9007199254740993` | updates Ada | updates Bob |
-| `select 9007199254740993 as n` | `SELECT 9007199254740992 AS n` | `SELECT 9007199254740993 AS n` |
-| `where price = 0.1234567890123456789` | parameter `0.12345678901234568`: another row | parameter `'0.1234567890123456789'` |
-| `meta->>9007199254740993` | reads the key `9007199254740992` | reads the key `9007199254740993` |
-
-A whole number up to 9007199254740991, and a decimal that JavaScript prints with the same value, compile as before.
-A decimal with more digits than JavaScript keeps was rounded the same way.
-
-**Find it:** numbers of more than 15 significant digits, whole or decimal, written in NQL text, in filters, assignments, `select`
-expressions and JSON keys.
-
 ### `listAncestors()` and `listDescendants()` follow the `parentId` you give
 
 The two shortcuts followed the first self-reference declared on the table, whatever `parentId` said
 ([#1891](https://github.com/oorabona/db-semantic-planner/pull/1891)). On a table with two hierarchies, the one you
 name is now the one you get:
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+await orm.listAncestors('employees', 3, { parentId: 'mentor_id', nodeId: 'id' });
+// before: the ancestors through manager_id
+// now:    the ancestors through mentor_id
+```
+
+::: details Complete example, run against PostgreSQL
 
 ```typescript
 // doctest: real-db-only — reads real rows
@@ -403,6 +648,8 @@ try {
 }
 ```
 
+:::
+
 | Ancestors of Cid | Before | Now |
 |---|---|---|
 | `parentId: 'mentor_id'` | Bob, Ada: the managers | Ada |
@@ -411,136 +658,7 @@ try {
 
 **Find it:** `listAncestors(` and `listDescendants(` on a table with more than one self-reference.
 
-### An `existsSubquery()` body built by another ORM follows its own schema
-
-An `existsSubquery()` body (`rawExists()` before) can be built by an ORM whose schema is not the one of the
-enclosing query. An `include` inside an `exists()` of that body took its foreign key from the enclosing schema; it now
-follows the schema of the body ([#1866](https://github.com/oorabona/db-semantic-planner/pull/1866)). **An `UPDATE` or
-`DELETE` of this form can reach other rows.** Here `department` is `home_id` in the enclosing schema and `work_id` in
-the body's:
-
-```typescript
-// doctest: real-db-only — writes real rows
-import { createOrm, eq, exists, existsSubquery, outerRef, ref, schema } from '@dbsp/core';
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
-import { Pool } from 'pg';
-
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-await pool.query(`
-  CREATE SCHEMA upgrade_bodies;
-  CREATE TABLE upgrade_bodies.departments (id int PRIMARY KEY, name text NOT NULL);
-  INSERT INTO upgrade_bodies.departments VALUES (1, 'Sales'), (2, 'Legal');
-  CREATE TABLE upgrade_bodies.employees (id int PRIMARY KEY, name text NOT NULL, home_id int NOT NULL, work_id int NOT NULL);
-  INSERT INTO upgrade_bodies.employees VALUES (1, 'Ada', 1, 2), (2, 'Bob', 2, 1);
-  CREATE TABLE upgrade_bodies.jobs (id int PRIMARY KEY, employee_id int NOT NULL);
-  INSERT INTO upgrade_bodies.jobs VALUES (10, 1), (20, 2);
-`);
-try {
-  const tables = (department: 'home_id' | 'work_id') => ({
-    departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
-    employees: {
-      id: { type: 'integer', primaryKey: true },
-      name: 'text',
-      home_id: department === 'home_id' ? ref('departments', { as: 'department' }) : 'integer',
-      work_id: department === 'work_id' ? ref('departments', { as: 'department' }) : 'integer',
-    },
-    jobs: { id: { type: 'integer', primaryKey: true }, employee_id: ref('employees', { as: 'employee' }) },
-  });
-  const home = createOrm({ schema: schema(tables('home_id')), adapter: createPgAdapter(pool) }).withSchema('upgrade_bodies');
-  const work = createOrm({ schema: schema(tables('work_id')), adapter: createPgAdapter(pool) }).withSchema('upgrade_bodies');
-
-  const worksInSales = work
-    .select('jobs')
-    .where(eq('id', outerRef('id')))
-    .where(exists('employee', { include: { department: { join: 'inner' } }, where: eq('department.name', 'Sales') }));
-  await home.delete('jobs').where(existsSubquery(worksInSales)).execute();
-
-  const left = await pool.query('SELECT id FROM upgrade_bodies.jobs ORDER BY id');
-  expect(left.rows).toEqual([{ id: 10 }]);
-} finally {
-  await pool.query('DROP SCHEMA upgrade_bodies CASCADE');
-  await pool.end();
-}
-```
-
-| Employee of the job | Before | Now |
-|---|---|---|
-| Ada: lives in Sales, works in Legal (job 10) | deleted | kept |
-| Bob: lives in Legal, works in Sales (job 20) | kept | deleted |
-
-**Find it:** `rawExists(` and `rawNotExists(` (now `existsSubquery()` and `notExistsSubquery()`) whose body comes
-from another `createOrm()`, above all in `update()` and `delete()`.
-
-### A nested NQL quantifier over a binding follows the table it reached
-
-A relation quantifier nested in another one looks its relation up on the table the enclosing quantifier reached
-([#1870](https://github.com/oorabona/db-semantic-planner/pull/1870)). From a binding, the inner level applied the
-binding's key again, and joined the reached table on an ordinary column with the same name. When the reached table
-also declares a relation with the inner name, a write now reaches other rows. Below, `teams.boss_id` is the relation
-`boss` to `employees`; `employees` also has an ordinary column `boss_id`, and its own relation `boss` reads
-`coach_id`:
-
-```typescript
-// doctest: real-db-only — writes real rows
-import { createOrm, ref, schema } from '@dbsp/core';
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
-import { Pool } from 'pg';
-
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-await pool.query(`
-  CREATE SCHEMA upgrade_bindings;
-  CREATE TABLE upgrade_bindings.coaches (id int PRIMARY KEY);
-  INSERT INTO upgrade_bindings.coaches VALUES (1), (5);
-  CREATE TABLE upgrade_bindings.employees (id int PRIMARY KEY, boss_id int, coach_id int REFERENCES upgrade_bindings.coaches);
-  INSERT INTO upgrade_bindings.employees VALUES (1, NULL, NULL), (2, 1, 5);
-  CREATE TABLE upgrade_bindings.teams (id int PRIMARY KEY, boss_id int REFERENCES upgrade_bindings.employees);
-  INSERT INTO upgrade_bindings.teams VALUES (10, 2);
-  CREATE TABLE upgrade_bindings.logs (id int PRIMARY KEY);
-`);
-try {
-  const orm = createOrm({
-    schema: schema({
-      coaches: { id: { type: 'integer', primaryKey: true } },
-      employees: {
-        id: { type: 'integer', primaryKey: true },
-        boss_id: { type: 'integer', nullable: true },
-        coach_id: ref('coaches', { as: 'boss', inverse: 'coached', nullable: true }),
-      },
-      teams: { id: { type: 'integer', primaryKey: true }, boss_id: ref('employees', { as: 'boss', inverse: 'teams' }) },
-      logs: { id: { type: 'integer', primaryKey: true } },
-    }),
-    adapter: createPgAdapter(pool),
-  }).withSchema('upgrade_bindings');
-
-  const logsLeftAfterDeleting = async (coach: number) => {
-    await pool.query('TRUNCATE upgrade_bindings.logs; INSERT INTO upgrade_bindings.logs VALUES (10), (11)');
-    const program = `teams | select id, boss_id | bind t
-delete from logs where id in (t | where some(boss, some(boss, id = ${coach})) | select id)`;
-    await orm.nql([program] as unknown as TemplateStringsArray).all();
-    return (await pool.query('SELECT id FROM upgrade_bindings.logs ORDER BY id')).rows.map((row) => row.id);
-  };
-  expect(await logsLeftAfterDeleting(5)).toEqual([11]);
-  expect(await logsLeftAfterDeleting(1)).toEqual([10, 11]);
-} finally {
-  await pool.query('DROP SCHEMA upgrade_bindings CASCADE');
-  await pool.end();
-}
-```
-
-Team 10's boss is employee 2, whose coach is 5 and whose ordinary `boss_id` is 1:
-
-| Coach in the program | Before | Now |
-|---|---|---|
-| 5 | deletes nothing | deletes log 10 |
-| 1 | deletes log 10 | deletes nothing |
-
-The same programs written from `teams` instead of the binding already gave the new answer. A nested level whose name
-the reached table does not declare is now refused, instead of joining on that column.
-
-**Find it:** NQL programs with `bind` whose binding is the source of a nested `some`, `none` or `every`, above all in
-`update` and `delete`.
-
-<!-- Add a change of this kind as a level-3 heading here: what changes, a runnable example, before and after, "Find it". -->
+<!-- Add a change of this kind as a level-3 heading here, and its row in the table at the top of this part: what changes, a short excerpt, the complete example in a details block, before and after, "Find it". -->
 
 ## What to check in the database before the upgrade
 
