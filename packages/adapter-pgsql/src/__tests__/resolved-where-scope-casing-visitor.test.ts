@@ -535,6 +535,16 @@ describe('the right side beside a relation path', () => {
 			'SELECT employees.id FROM employees JOIN employees AS manager ON employees.manager_id = manager.id WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees.department_id = departments_exists_1.id AND departments_exists_1.name = manager.name)',
 		],
 		[
+			'a joined row, by its name in ref()',
+			() =>
+				orm
+					.select('employees')
+					.columns(['id'])
+					.join('manager')
+					.where(eq('department.name', ref('manager.name'))),
+			'SELECT employees.id FROM employees JOIN employees AS manager ON employees.manager_id = manager.id WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees.department_id = departments_exists_1.id AND departments_exists_1.name = manager.name)',
+		],
+		[
 			'the same beside a column',
 			() =>
 				orm
@@ -690,6 +700,57 @@ describe('the right side beside a relation path', () => {
 			"SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND employees_exists_0.name = CASE WHEN EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE departments.id = employees_exists_1.department_id AND employees_exists_1.nick = $1) THEN 'a' ELSE 'b' END)",
 		],
 		[
+			'a typed path in a CASE, where its relation is joined',
+			() =>
+				orm
+					.select('employees')
+					.columns(['id'])
+					.join('department')
+					.where(
+						eq(
+							'manager.name',
+							caseWhen(eq(employees.department.name, 'x'), literal('a')).else(
+								literal('b'),
+							),
+						),
+					),
+			"SELECT employees.id FROM employees JOIN departments AS department ON employees.department_id = department.id WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE employees.manager_id = employees_exists_1.id AND employees_exists_1.name = CASE WHEN department.name = $1 THEN 'a' ELSE 'b' END)",
+		],
+		[
+			'a typed path in a subquery opens its relation, joined or not',
+			() =>
+				orm
+					.select('employees')
+					.columns(['id'])
+					.join('department')
+					.where(
+						inSubquery(
+							'manager.name',
+							subquery('badges')
+								.select('name')
+								.where(eq(employees.department.name, 'x')),
+						),
+					),
+			'SELECT employees.id FROM employees JOIN departments AS department ON employees.department_id = department.id WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE employees.manager_id = employees_exists_1.id AND employees_exists_1.name = ANY (SELECT badges_subq_2.name FROM badges AS badges_subq_2 WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_3 WHERE employees.department_id = departments_exists_3.id AND departments_exists_3.name = $1)))',
+		],
+		[
+			'outerRef() to a joined row in the subquery of an IN',
+			() =>
+				orm
+					.select('employees')
+					.columns(['id'])
+					.join('department')
+					.where(
+						inSubquery(
+							'manager.name',
+							subquery('badges')
+								.select('name')
+								.where(eq('name', outerRef('department.name'))),
+						),
+					),
+			'SELECT employees.id FROM employees JOIN departments AS department ON employees.department_id = department.id WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE employees.manager_id = employees_exists_1.id AND employees_exists_1.name = ANY (SELECT badges_subq_2.name FROM badges AS badges_subq_2 WHERE badges_subq_2.name = department.name))',
+		],
+		[
 			'a scalar subquery',
 			() =>
 				select().where(
@@ -712,6 +773,15 @@ describe('the right side beside a relation path', () => {
 					}),
 				),
 			"SELECT employees.id FROM employees WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_0 WHERE employees.department_id = departments_exists_0.id AND departments_exists_0.open && int4range(employees.low, employees.id, '[)'))",
+		],
+		[
+			'the bounds of a range beside a column',
+			() =>
+				orm
+					.select('departments')
+					.columns(['id'])
+					.where(rangeOverlaps('open', { lower: ref('id'), upper: ref('id') })),
+			"SELECT departments.id FROM departments WHERE departments.open && int4range(departments.id, departments.id, '[)')",
 		],
 		[
 			'a typed path from a row around the body',
@@ -778,6 +848,18 @@ describe('the right side beside a relation path', () => {
 		);
 	});
 
+	it('refuses outerRef() to a relation of the path, by its name', () => {
+		expect(() =>
+			select()
+				.where(
+					exists('badges', { where: eq('owner.name', outerRef('owner.name')) }),
+				)
+				.dump(),
+		).toThrow(
+			/^outerRef qualifier 'owner' is not visible in an enclosing query\.$/,
+		);
+	});
+
 	it('refuses outerRef() to the row of the body, by its name', () => {
 		for (const left of ['name', 'owner.name'])
 			expect(() =>
@@ -817,8 +899,12 @@ describe('the right side beside a relation path', () => {
 				.decisions.filter((d) => d.type === 'filter-strategy')
 				.map((d) => d.choice);
 		expect(forms('ada')).toEqual(['recursive-set']);
-		for (const right of [ref('name'), exprRef('name')])
+		for (const right of [ref('name'), exprRef('name')]) {
 			expect(forms(right)).toEqual(['recursive-per-row']);
+			expect(select().where(eq('allManagers.name', right)).dump().sql).toBe(
+				'SELECT employees.id FROM employees WHERE EXISTS (WITH RECURSIVE employees_exists_0_walk(link, key, hit) AS (SELECT employees.manager_id, employees.id, false UNION SELECT employees_exists_0.manager_id, employees_exists_0.id, employees_exists_0.name = employees.name FROM employees_exists_0_walk JOIN employees AS employees_exists_0 ON employees_exists_0.id = employees_exists_0_walk.link WHERE employees_exists_0.id IS DISTINCT FROM NULL) SELECT 1 FROM employees_exists_0_walk WHERE employees_exists_0_walk.hit AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)',
+			);
+		}
 		expect(() => forms(outerRef('name'))).toThrow(
 			/^outerRef\(\) requires an enclosing query range\.$/,
 		);

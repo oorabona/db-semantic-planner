@@ -33,6 +33,7 @@ import {
 	batchValues,
 	caseWhen,
 	cast,
+	count,
 	createHookManager,
 	createOrm,
 	eq,
@@ -2813,9 +2814,8 @@ it('the right side beside a relation path reads the row the condition is written
 					.columns(['id'])
 					.join('departments', { as: 'd', on }),
 			);
-		expect(await joined(eq('owner.name', ref('name')))).toEqual([
-			11, 11, 13, 13,
-		]);
+		for (const right of [ref('name'), exprRef('name')])
+			expect(await joined(eq('owner.name', right))).toEqual([11, 11, 13, 13]);
 		expect(await joined(eq('owner.name', outerRef('name')))).toEqual([12, 13]);
 		// The same with a list of values: the employee, or the joined value.
 		const listed = (on: WhereIntent) =>
@@ -2867,6 +2867,18 @@ it('the right side beside a relation path reads the row the condition is written
 			(
 				await client.query('SELECT id, name FROM employees ORDER BY id')
 			).rows.map((row) => `${row.id} ${row.name}`);
+		// A filter() on a column of the group keeps the count there: one ada in each.
+		expect(
+			await orm
+				.select('employees')
+				.columns([
+					'department_id',
+					count().filter(eq('name', 'ada')).as('total'),
+				])
+				.groupBy(['department_id'])
+				.having(eq('department.id', exprRef('total')))
+				.all(),
+		).toMatchObject([{ department_id: 1 }]);
 		await client.query('SAVEPOINT seeded');
 		// PostgreSQL takes a count(*) for one of the EXISTS.
 		await expect(
