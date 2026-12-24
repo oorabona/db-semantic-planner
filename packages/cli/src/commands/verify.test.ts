@@ -271,6 +271,28 @@ describe('verify command live diff integration', () => {
 		expect(process.exitCode).toBe(0);
 	});
 
+	it('reports an enum reorder as the comparison gives it, without a table', async () => {
+		const details = `Cannot reorder enum "shade": the labels that the database and the schema both hold are in the order ["red","blue"] in the database and ["blue","red"] in the schema`;
+		mockComparePgsqlDatabaseSchema.mockResolvedValue(
+			makeDiff([
+				{ kind: 'enum_value_order', table: '', destructive: true, details },
+			]),
+		);
+
+		await runVerify(['--json']);
+		const { issues } = JSON.parse(readStdout(logSpy));
+		expect(issues).toHaveLength(1);
+		expect(issues[0]).toMatchObject({
+			type: 'enum_value_mismatch',
+			severity: 'warning',
+			message: details,
+		});
+
+		logSpy.mockClear();
+		await runVerify();
+		expect(readStdout(logSpy)).toContain(`   ${details}`);
+	});
+
 	it.each([
 		'enum_value_removal',
 		'enum_value_order',

@@ -4506,7 +4506,7 @@ describe('ENUM types', () => {
 			};
 		};
 		const reorder = (dbOrder: string, declaredOrder: string) =>
-			`Cannot reorder enum "status": the labels that the database and the schema both hold are in the order (${dbOrder}) in the database and (${declaredOrder}) in the schema, and PostgreSQL has no statement that moves a label. Create a type with the declared labels in their order and the owner and privileges of "status", remove what names a label of "status" on the columns that use it (a default, a CHECK, an index predicate, a view), convert each of those columns to the new type with USING column::text::new_type, drop "status", rename the new type and create again what you removed`;
+			`Cannot reorder enum "status": the labels that the database and the schema both hold are in the order ${dbOrder} in the database and ${declaredOrder} in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index`;
 
 		it('reports labels held in another order as one destructive change that counts nothing', () => {
 			const { liveEnum, diff } = compareEnum(['blue', 'red'], ['red', 'blue']);
@@ -4515,7 +4515,7 @@ describe('ENUM types', () => {
 					kind: 'enum_value_order',
 					table: '',
 					destructive: true,
-					details: reorder("'red', 'blue'", "'blue', 'red'"),
+					details: reorder('["red","blue"]', '["blue","red"]'),
 					meta: {
 						enum: liveEnum,
 						declaredOrder: ['blue', 'red'],
@@ -4558,7 +4558,7 @@ describe('ENUM types', () => {
 					kind: 'enum_value_order',
 					table: '',
 					destructive: true,
-					details: reorder("'red', 'blue'", "'blue', 'red'"),
+					details: reorder('["red","blue"]', '["blue","red"]'),
 					meta: {
 						enum: liveEnum,
 						declaredOrder: ['blue', 'red'],
@@ -4572,6 +4572,33 @@ describe('ENUM types', () => {
 					details: `Cannot remove 'old' from enum "status": PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
 					meta: { enum: liveEnum, removedValues: ['old'] },
 				},
+			]);
+		});
+
+		it('reports a reorder that keeps the first shared label in place', () => {
+			const { liveEnum, diff } = compareEnum(
+				['red', 'green', 'blue'],
+				['red', 'blue', 'green'],
+			);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'enum_value_order',
+					table: '',
+					destructive: true,
+					details: reorder('["red","blue","green"]', '["red","green","blue"]'),
+					meta: {
+						enum: liveEnum,
+						declaredOrder: ['red', 'green', 'blue'],
+						dbOrder: ['red', 'blue', 'green'],
+					},
+				},
+			]);
+		});
+
+		it('keeps the boundaries of a label that contains a quote and a comma', () => {
+			const { diff } = compareEnum(["x', 'x", 'x'], ['x', "x', 'x"]);
+			expect(diff.changes.map(({ details }) => details)).toEqual([
+				reorder(`["x","x', 'x"]`, `["x', 'x","x"]`),
 			]);
 		});
 

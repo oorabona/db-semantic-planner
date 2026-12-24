@@ -144,33 +144,28 @@ An enum created before this check could have its labels in another order than th
 first was added last. The comparison reports `enum_value_order`, and the message names the type and the order of the labels
 that the database and the schema both hold, in each of them; a label added or removed by the same diff is not in
 those lists. `generateMigrationSQL` throws on it; until the repair, `includeDestructive: false` renders the rest of
-the diff. To repair it, in one transaction:
-
-- create a type with every declared label, in the declared order;
-- give it the owner and the privileges of the old type: a new type has the default privileges, so a `REVOKE` on the
-  old one does not carry over;
-- remove what names a label of the old type on the columns that use it: a default, a `CHECK`, the predicate of a
-  partial index, a view;
-- convert each column that uses the type with `USING column::text::new_type`;
-- drop the old type, rename the new one, and create again what you removed.
-
-An index on the column itself is rebuilt by the conversion. The example has a default and such an index:
+the diff. The repair is a data migration that replaces the type: create a type with every declared label in the
+declared order, convert each column that uses the old type to it, drop the old type and rename the new one. The
+example does it in one transaction, for a column with a default and an index; the index is rebuilt by the conversion,
+and the default is dropped before it and set again after it:
 
 ```typescript
-// doctest: real-db-only — changes a type in the database
+// doctest: real-db-only — changes a type in the database, in a transaction it rolls back
 import { Pool } from 'pg';
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const client = await pool.connect();
 try {
-  await pool.query(`
+  await client.query('BEGIN');
+  await client.query(`
     CREATE SCHEMA enum_repair;
     CREATE TYPE enum_repair.level AS ENUM ('medium', 'high', 'low');
     CREATE TABLE enum_repair.tasks (id integer, priority enum_repair.level DEFAULT 'medium');
     CREATE INDEX tasks_priority ON enum_repair.tasks (priority);
     INSERT INTO enum_repair.tasks VALUES (1, 'low'), (2, 'high');
   `);
-  await pool.query(`
-    BEGIN;
+  // The repair.
+  await client.query(`
     CREATE TYPE enum_repair.level_ordered AS ENUM ('low', 'medium', 'high');
     ALTER TABLE enum_repair.tasks ALTER COLUMN priority DROP DEFAULT;
     ALTER TABLE enum_repair.tasks
@@ -178,41 +173,46 @@ try {
     ALTER TABLE enum_repair.tasks ALTER COLUMN priority SET DEFAULT 'medium';
     DROP TYPE enum_repair.level;
     ALTER TYPE enum_repair.level_ordered RENAME TO level;
-    COMMIT;
   `);
-  const { rows: [labels] } = await pool.query(
+  const { rows: [labels] } = await client.query(
     'SELECT enum_range(NULL::enum_repair.level)::text AS labels',
   );
   expect(labels).toEqual({ labels: '{low,medium,high}' });
-  const { rows } = await pool.query(
+  const { rows } = await client.query(
     'SELECT id, priority::text AS label FROM enum_repair.tasks ORDER BY priority',
   );
   expect(rows).toEqual([
     { id: 1, label: 'low' },
     { id: 2, label: 'high' },
   ]);
-  const { rows: [added] } = await pool.query(
+  const { rows: [added] } = await client.query(
     'INSERT INTO enum_repair.tasks (id) VALUES (3) RETURNING priority::text AS priority',
   );
   expect(added).toEqual({ priority: 'medium' });
-  const { rows: indexes } = await pool.query(
+  const { rows: indexes } = await client.query(
     "SELECT indexdef FROM pg_catalog.pg_indexes WHERE schemaname = 'enum_repair'",
   );
   expect(indexes).toEqual([
     { indexdef: 'CREATE INDEX tasks_priority ON enum_repair.tasks USING btree (priority)' },
   ]);
 } finally {
-  try {
-    await pool.query('DROP SCHEMA IF EXISTS enum_repair CASCADE');
-  } finally {
-    await pool.end();
-  }
+  await client.query('ROLLBACK');
+  client.release();
+  await pool.end();
 }
 ```
 
-Without the `DROP DEFAULT`, PostgreSQL refuses the conversion: the default cannot be cast automatically. A `CHECK` or
-an index predicate that names a label of the old type is refused the same way, and a view that reads the column stops
-the conversion.
+The example covers that case only. Each of these needs its own steps, and the list is not complete:
+
+- a new type has the default privileges: give it the owner and privileges of the old one;
+- PostgreSQL refuses the conversion while a default, a `CHECK` or the predicate of a partial index names a label of
+  the old type, and while a view reads the column;
+- a column of an array of the type needs a cast to the new array type, not to the new type;
+- a column in a partition key cannot change type in place;
+- a label that the schema no longer declares and that rows still hold has no place in the new type: decide what
+  those rows become before the conversion.
+
+The conversion rewrites the table under an `ACCESS EXCLUSIVE` lock.
 
 ### Partitions
 

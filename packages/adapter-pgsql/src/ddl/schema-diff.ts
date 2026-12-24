@@ -3241,7 +3241,7 @@ function compareEnums(
 					kind: 'enum_value_order',
 					table: '',
 					destructive: true,
-					details: `Cannot reorder enum "${name}": the labels that the database and the schema both hold are in the order (${dbOrder.map((value) => `'${value}'`).join(', ')}) in the database and (${declaredOrder.map((value) => `'${value}'`).join(', ')}) in the schema, and PostgreSQL has no statement that moves a label. Create a type with the declared labels in their order and the owner and privileges of "${name}", remove what names a label of "${name}" on the columns that use it (a default, a CHECK, an index predicate, a view), convert each of those columns to the new type with USING column::text::new_type, drop "${name}", rename the new type and create again what you removed`,
+					details: `Cannot reorder enum "${name}": the labels that the database and the schema both hold are in the order ${JSON.stringify(dbOrder)} in the database and ${JSON.stringify(declaredOrder)} in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index`,
 					meta: { enum: dbEnum, declaredOrder, dbOrder },
 				});
 			}
