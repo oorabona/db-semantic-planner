@@ -284,7 +284,7 @@ for (const position of ['raw', 'scalar', 'in'] as const) {
 	};
 	it(`${position} undeclared refusal`, () =>
 		expect(() => run(exists('typo'))).toThrow(
-			"no relation 'typo' is declared on table 'posts'",
+			"'typo' is not a relation of table 'posts'.",
 		));
 	it(`${position} recursive refusal`, () =>
 		expect(() =>

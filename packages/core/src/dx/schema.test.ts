@@ -2768,12 +2768,11 @@ describe('schema.tables runtime metadata (DX-040)', () => {
 				users: { id: 'integer', name: 'string' },
 				posts: {
 					id: 'integer',
-					authorId: ref('users'),
+					authorId: ref('users', { inverse: 'posts' }),
 				},
 			});
 
 			// Act - hasMany inverse relation (users -> posts)
-			// posts table has authorId ref to users, so users has inverse 'posts' relation
 			const postsRelation =
 				/* A derived relation is reachable at runtime. */ Reflect.get(
 					s.tables.users,

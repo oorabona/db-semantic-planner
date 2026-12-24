@@ -720,7 +720,17 @@ describe('PostgreSQL generated managed-step manifest', () => {
 				meta: {
 					table: {
 						name: 'accounts',
-						columns: [{ name: 'id', type: 'bigint', nullable: false }],
+						columns: [
+							{ name: 'id', type: 'bigint', nullable: false },
+							{
+								name: 'state',
+								type: 'string',
+								nullable: false,
+								originalDbType: 'status',
+								originalDbTypeSchema: 'public',
+								originalDbTypeSchemaScope: 'target',
+							},
+						],
 						primaryKey: ['id'],
 						foreignKeys: [],
 						indexes: [],
@@ -740,6 +750,13 @@ describe('PostgreSQL generated managed-step manifest', () => {
 					{
 						name: 'id',
 						type: 'BIGINT',
+						nullable: false,
+						authoredCollation: null,
+						default: { defaultKind: 'none', hasDefault: false, identity: null },
+					},
+					{
+						name: 'state',
+						type: '"public".status',
 						nullable: false,
 						authoredCollation: null,
 						default: { defaultKind: 'none', hasDefault: false, identity: null },

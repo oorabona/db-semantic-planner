@@ -198,7 +198,7 @@ export function stream<TResult>(
 						}),
 						...builder.ctx.planOptionsOverride,
 					};
-					const planReport = builder.planWithAmbiguityHandling(
+					const planReport = builder.planBuiltIntent(
 						intentWithHints,
 						planOptions,
 					);

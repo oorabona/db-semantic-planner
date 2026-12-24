@@ -80,11 +80,6 @@ export interface SimplifiedOrmOptions<
 	 */
 	readonly adapter: Adapter<unknown>;
 
-	/**
-	 * Enable strict mode validation (default: false).
-	 */
-	readonly strictMode?: boolean;
-
 	// ============================================================
 	// Global Limits (NQL-ALIGN Block 3)
 	// ============================================================
@@ -180,7 +175,7 @@ function tablesForSnapshot(model: ModelIR): object {
  *   Keys are table names, values are row types.
  *   When provided, query() provides autocomplete and type inference.
  *
- * @param options - Configuration options including model and strictMode
+ * @param options - Configuration options including the model and the adapter
  * @returns An ORM instance for building and planning queries
  *
  * @example With schema() + ref() API (recommended)
@@ -244,7 +239,6 @@ export function createOrm<T extends SchemaDefinition>(
 		schema: schemaObj,
 		model: modelDirect,
 		adapter,
-		strictMode = false,
 		planOptions: globalPlanOptions,
 		hooks: hookManager,
 		onHookError,
@@ -336,7 +330,6 @@ export function createOrm<T extends SchemaDefinition>(
 		// Cast to InferDB<T> since createOrmInstance uses internal types
 		const orm = createOrmInstance(
 			model,
-			strictMode,
 			{}, // relationHints removed in ARCH-006
 			executionAdapter,
 			undefined, // schemaName

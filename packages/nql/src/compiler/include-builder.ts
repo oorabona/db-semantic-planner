@@ -67,6 +67,7 @@ export function buildNestedIncludes(
 /**
  * Apply a per-include limit to the correct level of a nested include tree.
  * Also sets strategy to 'flat' (LATERAL required for per-parent limiting).
+ * The caller has checked that every segment of `path` is included.
  */
 export function applyIncludeLimit(
 	includes: IncludeIntent[],
@@ -76,8 +77,6 @@ export function applyIncludeLimit(
 	const segments = path.split('.');
 	const root = segments[0]!;
 	const idx = includes.findIndex((inc) => inc.relation === root);
-	/* v8 ignore next — defensive: callers always pass valid relation paths -- @preserve */
-	if (idx === -1) return;
 
 	if (segments.length === 1) {
 		// Top-level: apply limit + implicit flat (LATERAL required for per-parent limit)
@@ -89,7 +88,7 @@ export function applyIncludeLimit(
 	} else {
 		// Deep path: force flat on intermediate segment (LATERAL cascade required)
 		// and recurse into nested includes
-		const nested = [...(includes[idx]?.include ?? [])];
+		const nested = [...includes[idx]!.include!];
 		applyIncludeLimit(nested, segments.slice(1).join('.'), limit);
 		includes[idx] = { ...includes[idx]!, strategy: 'flat', include: nested };
 	}

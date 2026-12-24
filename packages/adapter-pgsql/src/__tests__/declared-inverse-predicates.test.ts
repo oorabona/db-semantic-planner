@@ -24,12 +24,12 @@ const db = schema({
 	},
 	posts: {
 		id: { type: 'integer', primaryKey: true },
-		userId: ref('users'),
+		userId: ref('users', { inverse: 'posts' }),
 		published: { type: 'boolean' },
 	},
 	comments: {
 		id: { type: 'integer', primaryKey: true },
-		postId: ref('posts'),
+		postId: ref('posts', { inverse: 'comments' }),
 		authorName: { type: 'text' },
 	},
 } as const);
@@ -207,9 +207,7 @@ it('retains the exact refusal for a truly undeclared relation', () => {
 			.where({ ...rawPosts, relation: 'missing' })
 			.dump(),
 	).toThrow(
-		new Error(
-			"relationFilter('missing'): no relation 'missing' declared on table 'users'. Use existsSubquery(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.",
-		),
+		"some('missing'): 'missing' is not a relation of table 'users'. Relations: 'posts'.",
 	);
 });
 

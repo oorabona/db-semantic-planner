@@ -427,7 +427,7 @@ function comparisonType(
 			: col?.originalPgCatalogTypeName
 				? `pg_catalog.${quoteTypeIdentifier(col.originalPgCatalogTypeName)}`
 				: col?.originalDbType
-					? renderColumnDbType(col, ctx.schema, { qualifyTargetPublic: true })
+					? renderColumnDbType(col, ctx.schema)
 					: undefined;
 	const provenComposite = col?.originalDbTypeKind === 'composite';
 	if (declared === undefined && !provenComposite) return undefined;

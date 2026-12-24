@@ -536,7 +536,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 			});
 		});
 
-		describe('an include written with its table name', () => {
+		describe('an include of a table that a nested include reads too', () => {
 			// `nested` names the relation from definitions to files.
 			const ormWith = (nested: string) => {
 				const tables = schema({
@@ -557,46 +557,34 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				});
 			};
 
-			it.each([
-				['its key, taken as an alias by a nested include', 'files', 'file'],
-				[
-					'its relation, taken as an alias by a nested include',
-					'file',
-					'file_1',
-				],
-			])('resolves %s', (_name, nested, alias) => {
-				const { sql, params } = ormWith(nested)
+			it('resolves its relation, taken as an alias by a nested include', () => {
+				const { sql, params } = ormWith('file')
 					.select('uses')
 					.columns(['id'])
 					.include('definition', {
 						join: 'left',
 						select: id,
-						include: [{ relation: nested, join: 'left', select: id }],
+						include: [{ relation: 'file', join: 'left', select: id }],
 					})
-					.include('files' as 'file', {
+					.include('file', {
 						join: 'left',
 						select: id,
-						where: eq(`${nested}.path`, 'a'),
+						where: eq('file.path', 'a'),
 					})
 					.dump();
 				expect({ sql, params }).toEqual({
-					sql: `SELECT uses.id, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, ${nested}.id AS "definition.${nested}.id", ${nested}.id AS "__dbsp_presence_definition.${nested}", ${alias}.id AS "files.id", ${alias}.id AS __dbsp_presence_files FROM uses LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS ${nested} ON definition."fileId" = ${nested}.id LEFT JOIN files AS ${alias} ON uses."fileId" = ${alias}.id WHERE ${alias}.path = $1`,
+					sql: 'SELECT uses.id, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, file.id AS "definition.file.id", file.id AS "__dbsp_presence_definition.file", file_1.id AS "file.id", file_1.id AS __dbsp_presence_file FROM uses LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS file ON definition."fileId" = file.id LEFT JOIN files AS file_1 ON uses."fileId" = file_1.id WHERE file_1.path = $1',
 					params: ['a'],
 				});
 			});
 
 			it.each([
-				['its relation', 'file.path', {}, 'files'],
-				[
-					'the relation it names with via',
-					'file.path',
-					{ via: 'file' },
-					'file',
-				],
-				['its alias, which no relation declares', 'file_1.path', {}, 'files'],
+				['its relation', 'file.path', {}],
+				['the relation it names with via', 'file.path', { via: 'file' }],
+				['its alias, which no relation declares', 'file_1.path', {}],
 			] as const)(
 				'resolves %s in the filter of a sibling',
-				(_name, field, options, key) => {
+				(_name, field, options) => {
 					const { sql, params } = ormWith('file')
 						.select('uses')
 						.columns(['id'])
@@ -606,14 +594,14 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 							where: eq(field, 'a'),
 							include: [{ relation: 'file', join: 'left', select: id }],
 						})
-						.include('files' as 'file', {
+						.include('file', {
 							join: 'left',
 							select: id,
 							...options,
 						})
 						.dump();
 					expect({ sql, params }).toEqual({
-						sql: `SELECT uses.id, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, file.id AS "definition.file.id", file.id AS "__dbsp_presence_definition.file", file_1.id AS "${key}.id", file_1.id AS __dbsp_presence_${key} FROM uses LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS file ON definition."fileId" = file.id LEFT JOIN files AS file_1 ON uses."fileId" = file_1.id WHERE file_1.path = $1`,
+						sql: `SELECT uses.id, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, file.id AS "definition.file.id", file.id AS "__dbsp_presence_definition.file", file_1.id AS "file.id", file_1.id AS __dbsp_presence_file FROM uses LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS file ON definition."fileId" = file.id LEFT JOIN files AS file_1 ON uses."fileId" = file_1.id WHERE file_1.path = $1`,
 						params: ['a'],
 					});
 				},
@@ -647,7 +635,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				const { sql, params } = ormWith('file')
 					.select('uses')
 					.columns(['id'])
-					.include('files' as 'file', {
+					.include('file', {
 						join: 'left',
 						select: id,
 						where: existsSubquery(
@@ -660,7 +648,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 					})
 					.dump();
 				expect({ sql, params }).toEqual({
-					sql: 'SELECT uses.id, file.id AS "files.id", file.id AS __dbsp_presence_files FROM uses LEFT JOIN files AS file ON uses."fileId" = file.id WHERE EXISTS (SELECT 1 FROM files AS files_sq WHERE files_sq.path = $1)',
+					sql: 'SELECT uses.id, file.id AS "file.id", file.id AS __dbsp_presence_file FROM uses LEFT JOIN files AS file ON uses."fileId" = file.id WHERE EXISTS (SELECT 1 FROM files AS files_sq WHERE files_sq.path = $1)',
 					params: ['a'],
 				});
 			});
@@ -669,7 +657,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				const { sql, params } = ormWith('file')
 					.select('uses')
 					.columns(['id'])
-					.include('files' as 'file', { join: 'left', select: id })
+					.include('file', { join: 'left', select: id })
 					.include('definition', {
 						join: 'left',
 						select: id,
@@ -684,7 +672,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 					})
 					.dump();
 				expect({ sql, params }).toEqual({
-					sql: 'SELECT uses.id, file.id AS "files.id", file.id AS __dbsp_presence_files, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, file_1.id AS "definition.file.id", file_1.id AS "__dbsp_presence_definition.file" FROM uses LEFT JOIN files AS file ON uses."fileId" = file.id LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS file_1 ON definition."fileId" = file_1.id WHERE file_1.path = $1',
+					sql: 'SELECT uses.id, file.id AS "file.id", file.id AS __dbsp_presence_file, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, file_1.id AS "definition.file.id", file_1.id AS "__dbsp_presence_definition.file" FROM uses LEFT JOIN files AS file ON uses."fileId" = file.id LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS file_1 ON definition."fileId" = file_1.id WHERE file_1.path = $1',
 					params: ['a'],
 				});
 			});
@@ -743,7 +731,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 			},
 		);
 
-		it('reads a typed path from a nested include written with its table name', () => {
+		it('reads a typed path from a nested include', () => {
 			const { sql, params } = orm
 				.select('uses')
 				.columns(['id'])
@@ -755,47 +743,23 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				.include('definition', {
 					join: 'left',
 					select: id,
-					include: [{ relation: 'files', join: 'left', select: id }],
+					include: [{ relation: 'file', join: 'left', select: id }],
 				})
 				.dump();
 			expect({ sql, params }).toEqual({
-				sql: 'SELECT uses.id, file.id AS "file.id", file.id AS __dbsp_presence_file, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, file_1.id AS "definition.files.id", file_1.id AS "__dbsp_presence_definition.files" FROM uses LEFT JOIN files AS file ON uses."fileId" = file.id LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS file_1 ON definition."fileId" = file_1.id WHERE file_1.path = $1',
+				sql: 'SELECT uses.id, file.id AS "file.id", file.id AS __dbsp_presence_file, definition.id AS "definition.id", definition.id AS __dbsp_presence_definition, file_1.id AS "definition.file.id", file_1.id AS "__dbsp_presence_definition.file" FROM uses LEFT JOIN files AS file ON uses."fileId" = file.id LEFT JOIN definitions AS definition ON uses."defId" = definition.id LEFT JOIN files AS file_1 ON definition."fileId" = file_1.id WHERE file_1.path = $1',
 				params: ['a'],
 			});
 		});
 
-		it('keeps a manual join alias ahead of the relation of an include', () => {
-			const tables = schema({
-				files: { id: { type: 'integer', primaryKey: true } },
-				audit: { id: { type: 'integer', primaryKey: true } },
-				uses: {
-					id: { type: 'integer', primaryKey: true },
-					fileId: ref('files', { as: 'file', inverse: 'uses' }),
-				},
-			});
-			const db = createOrm({
-				schema: tables,
-				adapter: createPgCompileOnlyAdapter({ model: tables.model }),
-			});
-			const dump = (where: Where) => {
-				const { sql, params } = db
+		it('refuses a manual join alias that is also the key of an include', () => {
+			expect(() =>
+				orm
 					.select('uses')
-					.columns(['id'])
-					.join('audit', { as: 'file', on: eq('uses.id', exprRef('file.id')) })
-					.include('files' as 'file', {
-						join: 'left',
-						select: id,
-						where,
-					})
-					.dump();
-				return { sql, params };
-			};
-			const expected = {
-				sql: 'SELECT uses.id, file_1.id AS "files.id", file_1.id AS __dbsp_presence_files FROM uses JOIN audit AS file ON uses.id = file.id LEFT JOIN files AS file_1 ON uses."fileId" = file_1.id WHERE file.id = $1',
-				params: [5],
-			};
-			expect(dump(eq('file.id', 5))).toEqual(expected);
-			expect(dump(eq(db.tables.uses.file.id, 5))).toEqual(expected);
+					.join('definitions', { as: 'file', on: eq('id', 1) })
+					.include('file', { join: 'left' })
+					.dump(),
+			).toThrow("Join alias 'file' conflicts with include 'file'.");
 		});
 
 		it('keeps the table name of an include beside a relation of that name', () => {
@@ -999,20 +963,20 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				});
 			});
 
-			it('reads a typed path in the first of two other branches', () => {
+			it('refuses a typed path that two other branches have', () => {
 				const mentor = { relation: 'mentor', ...left };
-				const { sql, params } = query()
-					.include('manager', { ...left, include: [mentor] })
-					.include('employees', { ...left, include: [mentor] })
-					.include('team', {
-						...left,
-						where: eq(staff.tables.employees.mentor.id, 5),
-					})
-					.dump();
-				expect({ sql, params }).toEqual({
-					sql: 'SELECT employees.id, manager.id AS "manager.id", manager.id AS __dbsp_presence_manager, mentor.id AS "manager.mentor.id", mentor.id AS "__dbsp_presence_manager.mentor", employees_1.id AS "employees.id", employees_1.id AS __dbsp_presence_employees, mentor_1.id AS "employees.mentor.id", mentor_1.id AS "__dbsp_presence_employees.mentor", team.id AS "team.id", team.id AS __dbsp_presence_team FROM employees LEFT JOIN employees AS manager ON employees."managerId" = manager.id LEFT JOIN employees AS mentor ON manager."mentorId" = mentor.id LEFT JOIN employees AS employees_1 ON employees."selfId" = employees_1.id LEFT JOIN employees AS mentor_1 ON employees_1."mentorId" = mentor_1.id LEFT JOIN teams AS team ON employees."teamId" = team.id WHERE mentor.id = $1',
-					params: [5],
-				});
+				expect(() =>
+					query()
+						.include('manager', { ...left, include: [mentor] })
+						.include('employees', { ...left, include: [mentor] })
+						.include('team', {
+							...left,
+							where: eq(staff.tables.employees.mentor.id, 5),
+						})
+						.dump(),
+				).toThrow(
+					"Invalid include where: the path from 'employees' to 'mentor' matches several includes: 'manager.mentor', 'employees.mentor'. None is on the path of the filtered include 'team'.",
+				);
 			});
 
 			it('resolves a sibling written in a later call', () => {

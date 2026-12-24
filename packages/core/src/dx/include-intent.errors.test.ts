@@ -66,13 +66,9 @@ describe('parseDotNotationInclude — error paths', () => {
 	});
 
 	it('should throw on path with double dots (empty middle segment)', () => {
-		// 'posts..author' splits into ['posts', '', 'author']
-		// The last part 'author' is valid, but the empty middle segment is skipped
-		// Actually the empty segment in the middle is skipped by the continue,
-		// so this should still produce a valid result — let's verify it doesn't throw
-		// This is a non-error edge case; the function skips empty middle segments
-		const result = parseDotNotationInclude('posts..author');
-		expect(result.relation).toBe('posts');
+		expect(() => parseDotNotationInclude('posts..author')).toThrow(
+			'Invalid include path: empty segment',
+		);
 	});
 
 	it('should throw on path consisting of only a dot', () => {

@@ -85,7 +85,6 @@ export type OrmOptions<DB = unknown> =
  * Base options shared by all ORM option variants.
  */
 interface OrmOptionsBase<DB = unknown> {
-	readonly strictMode?: boolean;
 	readonly relationHints?: RelationHints;
 	readonly adapter?: Adapter<DB>;
 
@@ -579,11 +578,6 @@ export interface OrmInstance<
 		never,
 		InputRowForRef<TTable, Inputs>
 	>;
-
-	/**
-	 * The strict mode setting for this ORM instance.
-	 */
-	readonly strictMode: boolean;
 
 	/**
 	 * Whether the connection backing this ORM instance is inside a transaction.

@@ -1783,8 +1783,8 @@ function columnDbTypesEqual(
 			? actual.type
 			: `${quoteTypeSchemaIdentifier(actual.typeSchema)}.${stripDbTypeSchema(actual.type)}`;
 	if (dbTypesEqual(catalogRendering, expected)) return true;
-	// The catalog retains a public type's namespace but not whether the authored
-	// model used target or absolute scope.  Both are valid emitted spellings.
+	// A plan saved by an earlier release names a type of `public` without its
+	// schema; the catalog says that this is the type the column has.
 	if (
 		actual.typeSchema === 'public' &&
 		dbTypesEqual(stripDbTypeSchema(catalogRendering), expected)
