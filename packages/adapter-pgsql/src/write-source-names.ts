@@ -38,20 +38,49 @@ function statementFields(node: Node | undefined): StatementFields | undefined {
 		: undefined;
 }
 
-/** The first of these tables that the statement names without a schema. */
-export function tableRead(
-	node: unknown,
+function withCtes(node: Node): readonly Node[] {
+	return statementFields(node)?.withClause?.ctes ?? [];
+}
+
+function cteName(node: Node | undefined): string | undefined {
+	return node && 'CommonTableExpr' in node
+		? node.CommonTableExpr.ctename
+		: undefined;
+}
+
+/**
+ * For each binding, a table that it names without a schema and that a final CTE
+ * of a recursive WITH hides. The finished statement has the private names, so
+ * a name that still reaches a final CTE reads that CTE in PostgreSQL.
+ */
+export function hiddenTableReads(
+	assembled: Node,
+	named: Node,
+	bindingCount: number,
 	tables: ReadonlySet<string>,
-): string | undefined {
-	if (node === null || typeof node !== 'object') return undefined;
-	const range = (node as { RangeVar?: RangeVar }).RangeVar;
-	if (range?.relname !== undefined && !range.schemaname)
-		return tables.has(range.relname) ? range.relname : undefined;
-	for (const child of Object.values(node)) {
-		const table = tableRead(child, tables);
-		if (table !== undefined) return table;
+): readonly (string | undefined)[] {
+	const originals = withCtes(assembled);
+	const ctes = withCtes(named);
+	const hidden = new Map<string, string>();
+	for (const [position, cte] of ctes.entries()) {
+		if (position < bindingCount) continue;
+		const table = cteName(originals[position]);
+		const name = cteName(cte);
+		if (name !== undefined && table !== undefined && tables.has(table))
+			hidden.set(name, table);
 	}
-	return undefined;
+	const hiddenTable = (node: unknown): string | undefined => {
+		if (node === null || typeof node !== 'object') return undefined;
+		const range = (node as { RangeVar?: RangeVar }).RangeVar;
+		if (range?.relname !== undefined)
+			return range.schemaname ? undefined : hidden.get(range.relname);
+		for (const child of Object.values(node)) {
+			const table = hiddenTable(child);
+			if (table !== undefined) return table;
+		}
+		return undefined;
+	};
+	return ctes.slice(0, bindingCount).map(hiddenTable);
 }
 
 export function disambiguateNqlWriteSources(

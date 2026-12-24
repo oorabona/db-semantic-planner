@@ -563,7 +563,7 @@ import {
 import { validateIdentifier } from './validate.js';
 import {
 	disambiguateNqlWriteSources,
-	tableRead,
+	hiddenTableReads,
 } from './write-source-names.js';
 import {
 	isCatalogUuidColumn,
@@ -5064,9 +5064,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			...(bundle.runtimeBindings?.keys() ?? []),
 			...(bundle.mutationBindings?.keys() ?? []),
 		]);
-		const retainReadScope = (read: QueryIntent, position: number): void => {
+		const retainReadScope = (
+			read: QueryIntent,
+			position: number,
+			viaNamesake = false,
+		): void => {
 			for (const name of legacyReadSources(read, model))
-				retainBinding(name, position);
+				retainBinding(name, position, viaNamesake);
 			const select = read.select;
 			const aggregates =
 				select?.type === 'aggregate'
@@ -5092,15 +5096,22 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			}
 		};
 		const legacyVisited = new Set<string>();
-		const retainBinding = (name: string, before: number): void => {
+		const namesakeDependencies = new Set<string>();
+		const retainBinding = (
+			name: string,
+			before: number,
+			viaNamesake = false,
+		): void => {
 			const position = bindingPositions.get(name);
 			if (position === undefined || position >= before) return;
 			referencedBeforeLeaf.add(name);
 			if (capturedBindings.has(name)) return;
+			if (viaNamesake) namesakeDependencies.add(name);
 			if (legacyVisited.has(name)) return;
 			legacyVisited.add(name);
 			const read = bundle.bindings?.get(name);
-			if (read !== undefined) retainReadScope(read, position);
+			if (read !== undefined)
+				retainReadScope(read, position, viaNamesake || finalNames.has(name));
 		};
 		for (const [position, name] of orderedBindings.entries()) {
 			const mutation = bundle.runtimeBindings?.has(name)
@@ -5139,6 +5150,27 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const shadowedBindings = new Set(
 			localCteNames.filter((name) => referencedBeforeLeaf.has(name)),
 		);
+		if (bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte')) {
+			for (const name of namesakeDependencies) {
+				const read = bundle.bindings?.get(name);
+				if (
+					read === undefined ||
+					shadowedBindings.has(name) ||
+					!finalNames.has(read.from) ||
+					getRelationalReadPolicy(read) !== undefined
+				)
+					continue;
+				const position = bindingPositions.get(name)!;
+				if (
+					(bindingPositions.get(read.from) ?? position) >= position &&
+					model.getTable(read.from) !== undefined
+				)
+					throw new InvalidOperationError(
+						'NQL write source',
+						`The read binding '${name}' uses the physical table '${read.from}' with a recursive CTE namesake. Give the CTE a distinct name.`,
+					);
+			}
+		}
 		const bindingNamesInOrder = removeShadowedNqlBindingNames(
 			orderedBindings,
 			localCteNames.filter((name) => !shadowedBindings.has(name)),
@@ -5473,53 +5505,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingProjections,
 			writeSources,
 		);
-		const boundWrites = bindingNamesInOrder.map((name) =>
-			bundle.runtimeBindings?.has(name)
-				? undefined
-				: bundle.mutationBindings?.get(name),
-		);
-		// Under WITH RECURSIVE the final CTEs hide a table of their name from every
-		// binding. Only a write whose source has its own query may read the CTE.
-		if (
-			resolvedLocalProjections === undefined &&
-			rawCteNames.size > 0 &&
-			boundWrites.some(
-				(write) =>
-					write !== undefined &&
-					!(
-						(write.type === 'insert_from' || write.type === 'upsert_from') &&
-						write.sourceKind === undefined &&
-						write.sourceQuery !== undefined &&
-						write.where === undefined
-					),
-			)
-		) {
-			const tables = new Set(
-				[...model.tables.keys()]
-					.map((table) =>
-						identifierText(
-							resolveDeclaredIdentifier(
-								deps.declaredNames,
-								deps.dbCasing ?? 'preserve',
-								{ kind: 'table', table },
-							),
-						),
-					)
-					.filter((table) => finalNames.has(table)),
-			);
-			for (const [position, name] of bindingNamesInOrder.entries()) {
-				// The CTE gets a private name for these reads.
-				const type = boundWrites[position]?.type;
-				if (type === 'insert_from' || type === 'upsert_from') continue;
-				const table = tableRead(ctes[position], tables);
-				if (table !== undefined)
-					throw new InvalidOperationError(
-						'NQL write source',
-						`The ${type ?? 'read'} binding '${name}' uses the physical table '${table}' with a recursive CTE namesake. Give the CTE a distinct name.`,
-					);
-			}
-		}
-
 		if (
 			resolvedLocalProjections === undefined &&
 			rawCteNames.size > 0 &&
@@ -5584,7 +5569,27 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			writes,
 			deps,
 		);
+		const boundWrites = bindingNamesInOrder.map((name) =>
+			bundle.runtimeBindings?.has(name)
+				? undefined
+				: bundle.mutationBindings?.get(name),
+		);
+		// A write whose source has its own query may read a final CTE.
+		const checked =
+			rawCteNames.size > 0 &&
+			boundWrites.some(
+				(write) =>
+					write !== undefined &&
+					!(
+						(write.type === 'insert_from' || write.type === 'upsert_from') &&
+						write.sourceKind === undefined &&
+						write.sourceQuery !== undefined &&
+						[...legacyPredicateSources(write.where, write.source, model)]
+							.length === 0
+					),
+			);
 		if (
+			!checked &&
 			selectedSources.size === 0 &&
 			fallbackSources.size === 0 &&
 			declaredWrites.size === 0 &&
@@ -5604,6 +5609,45 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			writePositions,
 			shadowedBindings,
 		);
+		if (checked) {
+			const tables = new Set(
+				[...model.tables.keys()].map((table) =>
+					identifierText(
+						resolveDeclaredIdentifier(
+							deps.declaredNames,
+							deps.dbCasing ?? 'preserve',
+							{ kind: 'table', table },
+						),
+					),
+				),
+			);
+			const reads = hiddenTableReads(
+				filteredAst,
+				ast,
+				bindingNamesInOrder.length,
+				tables,
+			);
+			const lastWrite = boundWrites.reduce(
+				(last, write, position) => (write === undefined ? last : position),
+				-1,
+			);
+			for (const [position, table] of reads.entries()) {
+				if (table === undefined) continue;
+				const name = bindingNamesInOrder[position]!;
+				const read = bundle.bindings?.get(name);
+				// An issued read that follows every write may read a final CTE.
+				if (
+					position > lastWrite &&
+					read !== undefined &&
+					getRelationalReadPolicy(read) !== undefined
+				)
+					continue;
+				throw new InvalidOperationError(
+					'NQL write source',
+					`The ${boundWrites[position]?.type ?? 'read'} binding '${name}' uses the physical table '${table}' with a recursive CTE namesake. Give the CTE a distinct name.`,
+				);
+			}
+		}
 		if (ast === filteredAst) return filtered;
 		return finalizeEnvelope<T>(
 			preserveOneToOne<T>(envelope, {

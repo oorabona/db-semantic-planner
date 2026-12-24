@@ -22213,11 +22213,35 @@ second | select id, score`,
 					]),
 				},
 				{
-					form: 'a write from a binding that also has the name of the table',
-					reader: "read binding 'dep'",
-					refused: statement({ written: { ...upsert, source: 'dep' } }, [
-						['dep', fields('dep')],
-					]),
+					form: 'a write with its own source query, whose condition names the table',
+					reader: "upsert_from binding 'written'",
+					refused: statement(
+						{
+							written: {
+								...upsert,
+								source: 'copy',
+								sourceQuery: fields('posts'),
+								where: inSubquery('id', subquery('dep').select('id')),
+							},
+						},
+						[],
+					),
+				},
+				{
+					form: 'an update that reads a binding with the name of the table',
+					reader: "update binding 'written'",
+					refused: statement(
+						{
+							written: {
+								type: 'update',
+								table: 'narrow',
+								set: { score: 99 },
+								where: inSubquery('id', subquery('dep').select('id')),
+								returning: ['id', 'score'],
+							},
+						},
+						[['dep', { ...fields('posts'), where: eq('id', 1) }]],
+					),
 				},
 				{
 					form: 'a CTE that does not recurse, beside one that does',
@@ -22256,6 +22280,36 @@ second | select id, score`,
 					),
 				).toThrow(
 					"Invalid NQL write source: The read binding 'observed' uses the physical table 'source_rows' with a recursive CTE namesake. Give the CTE a distinct name.",
+				);
+			});
+
+			it('refuses a CTE that an include adds to the final WITH', async () => {
+				await fixture.query(
+					'CREATE TEMP TABLE author_cte (id int4, score int4)',
+				);
+				const definition = schema({ ...tables, author_cte: tables.narrow });
+				const adapter = createPgAdapter(fixture, { model: definition.model });
+				const builder = createOrm({ schema: definition, adapter })
+					.select('posts')
+					.include('author')
+					.withPlanOptions({ defaultIncludeStrategy: 'cte' });
+				const query = (
+					builder as typeof builder & {
+						buildRelationalReadIntent(
+							path: string,
+							cteNames: string[],
+						): QueryIntent;
+					}
+				).buildRelationalReadIntent('CTE query', ['walk']);
+				expect(() =>
+					adapter.compile({
+						...statement({ written: named }, [
+							['observed', fields('author_cte')],
+						]),
+						cteQuery: { kind: 'cteQuery', ctes: [recursive('walk')], query },
+					}),
+				).toThrow(
+					"Invalid NQL write source: The read binding 'observed' uses the physical table 'author_cte' with a recursive CTE namesake. Give the CTE a distinct name.",
 				);
 			});
 
@@ -22317,18 +22371,6 @@ second | select id, score`,
 					options: { schemaName: 'pg_temp' },
 					parameters: [2],
 					sql: 'WITH RECURSIVE observed AS (SELECT dep.id, dep.score FROM pg_temp.dep), written AS (INSERT INTO pg_temp.narrow (id, score) SELECT observed.id AS id, observed.score AS score FROM observed RETURNING narrow.id AS id, narrow.score AS score), dep AS (SELECT posts.id, posts.score FROM pg_temp.posts WHERE posts.id = $1 UNION SELECT dep.id, dep.score FROM dep) SELECT written.id, written.score FROM written',
-				},
-				{
-					form: 'a schema qualifies the table behind a binding that has the name of another CTE',
-					source: 'peer',
-					bindings: [
-						['relay', fields('dep')],
-						['peer', fields('relay')],
-					] as const,
-					ctes: ['peer', 'dep'],
-					options: { schemaName: 'pg_temp' },
-					parameters: [2, 2],
-					sql: 'WITH RECURSIVE relay AS (SELECT dep.id, dep.score FROM pg_temp.dep), __dbsp_write_source_1 AS (SELECT relay.id, relay.score FROM relay), written AS (INSERT INTO pg_temp.narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id, narrow.score AS score), peer AS (SELECT posts.id, posts.score FROM pg_temp.posts WHERE posts.id = $1 UNION SELECT peer.id, peer.score FROM peer), dep AS (SELECT posts.id, posts.score FROM pg_temp.posts WHERE posts.id = $2 UNION SELECT dep.id, dep.score FROM dep) SELECT written.id, written.score FROM written',
 				},
 			])(
 				'copies the row of the table when $form',
