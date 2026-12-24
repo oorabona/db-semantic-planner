@@ -496,27 +496,34 @@ column names are known only when the program runs, so TypeScript does not check 
 code, write it with `schema()` or generate the file with `dbsp introspect`.
 
 The adapter's own `introspect()` returns the model without building a schema. There, the option to keep tables is named
-`include` instead of `tables`.
+`include` instead of `tables`, tables and columns keep their database names, and the relations have
+[other names](#keeping-the-names-of-the-adapter-s-introspect).
 
-### Relation names of an introspected schema
+### Names in an introspected schema
 
-`getSchemaFromDb()` infers both directions of every foreign key declared between the tables it reads. The copy a partition inherits from its parent table is not one of them, and constraints that repeat a foreign key, with its columns in the same order, count once. A relation takes the first of these names that no other relation of its table could also take:
+`getSchemaFromDb()` uses the names of the file that `dbsp introspect` writes for the same database and the same `dbCasing`.
+You can start with one and move to the other without changing your queries.
 
-| Direction | Short name | Longer name | Full name |
-|-----------|------------|-------------|-----------|
-| `belongsTo` | first column, without a final `_id` or `Id`, unless that is its whole name | all columns, then the referenced table | the same with the exact columns, then the referenced columns |
-| `hasMany` | referencing table | all columns, then the referencing table | the same with the exact columns, then the referenced columns |
+**Tables and columns.** With an adapter whose `dbCasing` is `snake_case`, `department_id` becomes `departmentId`, in the
+schema, in queries, in writes and in rows. With `preserve`, the default, names stay as they are in the database.
+`tables` and `exclude` always take the names of the database.
 
-| Foreign keys | Relations |
+**Relations.** Every foreign key between two tables that are read gives a relation to each of them. The copy that a
+partition inherits from its parent table is not one of them, and constraints that repeat a foreign key, with its columns in
+the same order, count once.
+
+| Foreign keys, with `preserve` | Relations |
 |--------------|-----------|
-| `posts.author_id` to `users` | `author` on `posts`, `posts` on `users` |
+| `posts.author_id` to `users` | `author` on `posts`, `author_posts` on `users` |
 | `posts.author_id` and `posts.editor_id` to `users` | `author` and `editor` on `posts`, `author_posts` and `editor_posts` on `users` |
-| `assets.owner_id` to both `teams` and `vendors` | `owner_teams` and `owner_vendors` on `assets`, `assets` on each of the two |
-| `orders (tenant_id, buyer_id)` and `orders (tenant_id, seller_id)` to `members` | `tenant_buyer_members` and `tenant_seller_members` on `orders`, `tenant_buyer_orders` and `tenant_seller_orders` on `members` |
+| `assets.owner_id` to both `teams` and `vendors` | `owner_teams` and `owner_vendors` on `assets`, `owner_assets` on each of the two |
+| `employees.manager_id` to `employees` | `manager`, `managers`, `ancestors` and `descendants` on `employees` |
+| `employees.manager_id` and `employees.mentor_id` to `employees` | `manager`, `managers`, `manager_ancestors` and `manager_descendants`, and the same four for `mentor` |
 
-When a table references itself, the longer `belongsTo` names end with `parent` instead of the table name. In every name a dot becomes an underscore, because `include()` reads a dot as a path. A longer or full name that is a column of the table is not used. If all three names are taken, the relation is left out and the introspection result has a warning.
-
-A foreign key added to the database can therefore change the name of an existing relation, and a query that uses the former name is refused. That name never moves to the new foreign key:
+A relation is named after the first column of its foreign key. When another foreign key could take that name, neither gets
+it: both take a longer one, built from all the columns, the table or the constraint name. So a foreign key added to the
+database can change the name of an existing relation, and a query that uses the former name is refused. That name never moves
+to the new foreign key. In the rare case where no name is left, `getSchemaFromDb()` throws and lists the names that it tried.
 
 ```typescript
 // doctest: real-db-only — requires a live PostgreSQL connection
@@ -527,37 +534,55 @@ import { Pool } from 'pg';
 const blogPool = new Pool({ connectionString: process.env.DATABASE_URL });
 await blogPool.query('CREATE SCHEMA blog');
 await blogPool.query('CREATE TABLE blog.users (id int PRIMARY KEY)');
-await blogPool.query('CREATE TABLE blog.posts (id int PRIMARY KEY, author_id int REFERENCES blog.users, editor_id int)');
+await blogPool.query('CREATE TABLE blog.posts (id int PRIMARY KEY, author_id int REFERENCES blog.users, editor_id int REFERENCES blog.users)');
 await blogPool.query('INSERT INTO blog.users VALUES (1), (2)');
 await blogPool.query('INSERT INTO blog.posts VALUES (10, 1, 2)');
 
 try {
-  const blogAdapter = createPgAdapter(blogPool);
-  const readBlog = async () =>
-    createOrm({ schema: await getSchemaFromDb(blogAdapter, { schema: 'blog' }), adapter: blogAdapter }).withSchema('blog');
+  const blogAdapter = createPgAdapter(blogPool, { dbCasing: 'snake_case' });
+  const blogDb = await getSchemaFromDb(blogAdapter, { schema: 'blog' });
+  const blog = createOrm({ schema: blogDb, adapter: blogAdapter }).withSchema('blog');
 
-  const before = await readBlog();
-  await before.select('users').include('posts').all();
-
-  await blogPool.query('ALTER TABLE blog.posts ADD FOREIGN KEY (editor_id) REFERENCES blog.users');
-
-  // `posts` could now mean two foreign keys: each relation has its longer name
-  const after = await readBlog();
-  const users = await after.select('users').include('author_posts').orderBy('id').all();
+  const users = await blog.select('users').include('author_posts').orderBy('id').all();
   expect(users).toEqual([
-    { id: 1, author_posts: [{ id: 10, author_id: 1, editor_id: 2 }] },
+    { id: 1, author_posts: [{ id: 10, authorId: 1, editorId: 2 }] },
     { id: 2, author_posts: [] },
   ]);
-  await expect(after.select('users').include('posts').all()).rejects.toThrow(
-    "'posts' is not a relation of table 'users'. One of its relations may be meant: 'author_posts' (posts.author_id), 'editor_posts' (posts.editor_id)."
-  );
 } finally {
   await blogPool.query('DROP SCHEMA blog CASCADE');
   await blogPool.end();
 }
 ```
 
-To choose the names, declare the schema with `ref()` and its `as` and `inverse` options.
+**Warnings.** What a schema cannot express is left out, and `warnings` on the result says what. The function prints nothing,
+and the field is absent when there is nothing to say.
+
+**Names that do not come back.** With `snake_case`, `"userName"` becomes `userName`, which a query writes as `user_name`:
+`warnings` names such a table or column. When the new name belongs to another column of the table, or to another table, view
+or sequence of the PostgreSQL schema, also one left out with `exclude`, `getSchemaFromDb()` throws and names both. Read the
+schema with an adapter whose `dbCasing` is `preserve` to use these names.
+
+To choose the names, generate the file with `dbsp introspect` and change `as` and `inverse` in it, or `roles` for a foreign
+key to its own table.
+
+### Keeping the names of the adapter's `introspect()`
+
+The model of `adapter.introspect()` keeps the database names of tables and columns, and has its own relation names:
+`posts` on `users`, not `author_posts`, when `posts` has one foreign key to `users`. Pass it as `model` to use these names:
+
+```typescript
+// doctest: skip — needs an existing database
+const orm = createOrm({ model: await adapter.introspect({ schema: 'hr' }), adapter }).withSchema('hr');
+```
+
+There, a relation takes the first of these names that no other relation of its table could also take:
+
+| Direction | Short name | Longer name | Full name |
+|-----------|------------|-------------|-----------|
+| `belongsTo` | first column, without a final `_id` or `Id`, unless that is its whole name | all columns, then the referenced table | the same with the exact columns, then the referenced columns |
+| `hasMany` | referencing table | all columns, then the referencing table | the same with the exact columns, then the referenced columns |
+
+When a table references itself, the longer `belongsTo` names end with `parent` instead of the table name. In every name a dot becomes an underscore, because `include()` reads a dot as a path. A longer or full name that is a column of the table is not used. If all three names are taken, the relation is left out and the introspection result has a warning.
 
 ---
 

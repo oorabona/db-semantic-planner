@@ -788,7 +788,11 @@ export interface SchemaDiff {
 export interface IntrospectingAdapter extends BaseAdapter {
 	/** Database column casing convention */
 	readonly dbCasing?: DbCasing;
-	/** Introspect the database schema and return a ModelIR. */
+	/**
+	 * Introspect the database schema and return a ModelIR. It keeps the database
+	 * names of tables and columns, and has its own relation names, which differ
+	 * from those of getSchemaFromDb() and of an exported file.
+	 */
 	introspect(options?: IntrospectionOptions): Promise<IntrospectionResult>;
 
 	/** What a schema made from the introspected model asks of this database. */
