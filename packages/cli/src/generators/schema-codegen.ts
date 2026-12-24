@@ -284,15 +284,16 @@ export function generateSchemaFileWithDiagnostics(
 		pgSchemaTranslationAnswers,
 	);
 	assertPgExportedForeignKeyNames(
-		tables.map((table) => {
-			const primaryKey = translatedPrimaryKey(table, casing);
-			return {
-				...table,
-				...(primaryKey !== undefined && { primaryKey }),
-				foreignKeys: table.foreignKeys.filter(
+		tables.map((source) => {
+			const table = {
+				...source,
+				foreignKeys: source.foreignKeys.filter(
 					(fk) => !translated.unreadForeignKeys.has(fk),
 				),
 			};
+			// The key that schema() infers depends on the foreign keys of the file.
+			const primaryKey = translatedPrimaryKey(table, casing);
+			return primaryKey === undefined ? table : { ...table, primaryKey };
 		}),
 		options.schemaName ?? 'public',
 		databaseName,

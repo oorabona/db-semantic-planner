@@ -655,7 +655,7 @@ function uniqueNotExpressed(
 				table: table.name,
 				kind: 'UNIQUE constraint',
 				name: constraint.name,
-				reason: `is left out of the schema: dbsp computes the same name for the ${owner}. A comparison with this schema proposes to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.`,
+				reason: `is left out of the schema: dbsp computes the same name for the ${owner}. A comparison with this schema can propose to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.`,
 			};
 }
 

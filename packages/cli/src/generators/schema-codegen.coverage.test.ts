@@ -658,6 +658,60 @@ describe('generateSchemaFileWithDiagnostics — coverage', () => {
 				'Foreign key <unnamed> on table "posts" is left out of the schema: column "author_id" of table "posts" was not read. The role of the connection needs a privilege on it.',
 			]);
 		});
+
+		it('checks the constraint names of the keys that the file declares', () => {
+			const table = (
+				name: string,
+				columns: readonly string[],
+				foreignKeys: TableIR['foreignKeys'],
+			): [string, TableIR] => [
+				name,
+				{
+					name,
+					columns: columns.map((column) => ({
+						name: column,
+						type: 'integer',
+						nullable: false,
+					})),
+					foreignKeys,
+					indexes: [],
+				},
+			];
+			const tables = new Map<string, TableIR>([
+				table('areas', ['region', 'code'], []),
+				// Without the key that was not read, schema() infers no primary key,
+				// so nothing else is named pk_sites.
+				table(
+					'sites',
+					['region', 'code', 'areaId'],
+					[
+						{
+							name: 'hidden',
+							columns: ['area_id'],
+							references: { table: 'areas', columns: ['code'] },
+						},
+						{
+							name: 'pk_sites',
+							columns: ['region', 'code'],
+							references: { table: 'areas', columns: ['region', 'code'] },
+						},
+					],
+				),
+			]);
+			const model: ModelIR = {
+				tables,
+				relations: new Map(),
+				getTable: (n) => tables.get(n),
+				getRelation: () => undefined,
+				getRelationsFrom: () => [],
+				getRelationsTo: () => [],
+				isAmbiguous: () => ({ ambiguous: false, options: [] }),
+			};
+
+			expect(generateSchemaFileWithDiagnostics(model).code).toContain(
+				"name: 'pk_sites'",
+			);
+		});
 	});
 
 	// -----------------------------------------------------------------------

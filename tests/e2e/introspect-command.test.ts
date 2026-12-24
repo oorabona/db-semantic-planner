@@ -3271,7 +3271,7 @@ void dbSchema.tables.parents.child;
 			).toHaveLength(2);
 			expect((await read()).warnings).toEqual([
 				'Table "notes" has no primary key',
-				'UNIQUE constraint "assets_area_code_key" on table "assets" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". A comparison with this schema proposes to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.',
+				'UNIQUE constraint "assets_area_code_key" on table "assets" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". A comparison with this schema can propose to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.',
 				'dbCasing "snake_case" does not give back these names, so a query or a statement of generateDDL() uses another name: column "userName" of table "assets" becomes "user_name". Read the schema with an adapter whose dbCasing is "preserve" to use them, or leave a table out with exclude.',
 			]);
 			for (const spy of spies) expect(spy).not.toHaveBeenCalled();
@@ -3283,7 +3283,7 @@ void dbSchema.tables.parents.child;
 					CONSTRAINT pk_employees UNIQUE (area, code));
 				INSERT INTO $S.employees VALUES (1, 2, 3);`);
 			const warning =
-				'UNIQUE constraint "pk_employees" on table "employees" is left out of the schema: dbsp computes the same name for the primary key. A comparison with this schema proposes to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.';
+				'UNIQUE constraint "pk_employees" on table "employees" is left out of the schema: dbsp computes the same name for the primary key. A comparison with this schema can propose to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.';
 			const result = await read();
 			expect(result.warnings).toEqual([warning]);
 			const exported = await introspectInto(source, []);
@@ -4927,7 +4927,7 @@ void dbSchema.tables.parents.child;
 			expect(
 				exported.stdout.split('\n').filter((line) => line.includes('left out')),
 			).toEqual([
-				'   ⚠️  UNIQUE constraint "employees_area_code_key" on table "employees" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". A comparison with this schema proposes to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.',
+				'   ⚠️  UNIQUE constraint "employees_area_code_key" on table "employees" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". A comparison with this schema can propose to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.',
 			]);
 			const { model } = await loadSchema(fixture.schemaFile);
 			expect(model.getTable('employees')?.uniqueConstraints).toEqual([
