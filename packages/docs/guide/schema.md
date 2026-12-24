@@ -265,7 +265,7 @@ Use `ref()` to define foreign key relationships. The planner auto-infers `belong
 
 ```typescript
 // doctest: skip — illustrative data/type literal fragment (not executable code)
-// Simple FK — targets the primary key of the referenced table
+// Simple FK — targets the column `id` of the referenced table
 authorId: ref('users'),
 
 // Optional FK (nullable)
@@ -287,7 +287,7 @@ parentId: ref('categories', {
 }),
 ```
 
-The column takes the type of the column it references: `id`, or the one that `references` names, whichever column is the primary key. When that column is itself a `ref()`, dbsp follows it to the end. Set `type` to choose another type.
+A `ref()` references the column `id`, or the one that `references` names, which must be a primary key or unique. It takes the type of that column. When that column is itself a `ref()`, it takes the type that column gets in the same way. Set `type` when the two columns have different types, and on one of the columns when `ref()` columns reference each other in a circle: without it they are `uuid`. TypeScript follows at most twelve `ref()` columns in a row; set `type` in a longer chain.
 
 A foreign key to a boolean, date, time or JSON column is read with the type of that column, unless its own options set `type` or `js`. To write one that references a JSON column, pass the JSON text, for example `JSON.stringify(value)`. Here `shifts.day` is a `Date` and `shifts.endsAt` a `string`:
 

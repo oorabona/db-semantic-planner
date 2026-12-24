@@ -1001,6 +1001,39 @@ describe('getReferencedColumnType chain resolution (R5-1, R6-5)', () => {
 		]);
 	});
 
+	it('gives uuid to an id that references itself without a type (#1743)', () => {
+		const db = schema({
+			nodes: {
+				nodeKey: { type: 'integer', primaryKey: true },
+				id: ref('nodes', {
+					unique: true,
+					roles: { parent: 'parent', children: 'children' },
+				}),
+			},
+		});
+		expect(db.model.getTable('nodes')?.columns).toEqual([
+			{ name: 'nodeKey', type: 'integer', nullable: false },
+			{ name: 'id', type: 'uuid', nullable: false, unique: true },
+		]);
+	});
+
+	it('refuses two referenced columns before it reads their types (#1743)', () => {
+		expect(() =>
+			schema({
+				departments: { id: 'bigint', active: 'boolean' },
+				employees: {
+					id: 'integer',
+					departmentId: ref('departments', {
+						references: ['active', 'id'],
+						js: 'number',
+					}),
+				},
+			}),
+		).toThrow(
+			"FK column 'departmentId' got 'references' with 2 columns; column-level FK requires exactly one target column (use table-level foreignKeys for composite FKs).",
+		);
+	});
+
 	it('R6-5b: visited-Set cycle guard prevents infinite recursion on circular ref chains', () => {
 		// Construct a schema where two tables point to each other via non-PK ref()
 		// columns with explicit references clauses, forming a cycle in the

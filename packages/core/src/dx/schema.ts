@@ -1526,6 +1526,14 @@ function buildRefColumn(
 			columnName,
 		);
 	}
+	if (
+		columnDef.options.references &&
+		columnDef.options.references.length !== 1
+	) {
+		throw new SchemaValidationError(
+			`FK column '${columnName}' got 'references' with ${columnDef.options.references.length} columns; column-level FK requires exactly one target column (use table-level foreignKeys for composite FKs).`,
+		);
+	}
 	// The foreign key references `id` when `references` is absent, so the type comes from it too.
 	const targetCol = columnDef.options.references?.[0] ?? 'id';
 	const type =
@@ -1544,14 +1552,6 @@ function buildRefColumn(
 	if (columnDef.options.unique) col.unique = true;
 	if (columnDef.options.autoIncrement) col.autoIncrement = true;
 
-	if (
-		columnDef.options.references &&
-		columnDef.options.references.length !== 1
-	) {
-		throw new SchemaValidationError(
-			`FK column '${columnName}' got 'references' with ${columnDef.options.references.length} columns; column-level FK requires exactly one target column (use table-level foreignKeys for composite FKs).`,
-		);
-	}
 	const fk: Mutable<ForeignKeyIR> = {
 		columns: [columnName],
 		references: {

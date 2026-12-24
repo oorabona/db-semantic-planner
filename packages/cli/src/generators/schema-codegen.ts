@@ -186,6 +186,8 @@ interface ColumnForeignKey {
 	/** The options of `ref()` for the attributes that are not at their default. */
 	attributes: readonly string[];
 	relationNames?: ForeignKeyRelationNames;
+	/** Whether schema() could give the column another type than its own. */
+	statesType: boolean;
 }
 
 function generateColumnCode(
@@ -251,6 +253,23 @@ function generateColumnCode(
 }
 
 /**
+ * A ref() without `type` takes the type of the column it references. A column
+ * that is itself a ref() may lead back to this one, so it does not count.
+ */
+function inheritsType(
+	column: ColumnIR,
+	target: TableIR | undefined,
+	referenced: string,
+): boolean {
+	return (
+		target === undefined ||
+		(target.columns.find(({ name }) => name === referenced)?.type ===
+			column.type &&
+			!target.foreignKeys.some((fk) => fk.columns.includes(referenced)))
+	);
+}
+
+/**
  * Generate ref() call for a foreign key column.
  * ARCH-005: Use ref() instead of references: { table, column }
  */
@@ -288,10 +307,10 @@ function generateRefCode(
 		refOptions.push('isPrimaryKey: true');
 	}
 
-	if (hasGeneratedSequence(column)) {
+	const generated = hasGeneratedSequence(column);
+	if (generated || fkInfo.statesType)
 		refOptions.push(`type: ${singleQuoteEscape(column.type)}`);
-		refOptions.push('autoIncrement: true');
-	}
+	if (generated) refOptions.push('autoIncrement: true');
 
 	// Nullable FK
 	if (fkInfo.nullable || column.nullable) {
@@ -348,6 +367,7 @@ function generateRefCode(
  */
 function generateTableCode(
 	table: TableIR,
+	model: ModelIR,
 	options: SchemaCodegenOptions,
 	relationNames: ReadonlyMap<
 		TableIR['foreignKeys'][number],
@@ -383,6 +403,9 @@ function generateTableCode(
 				...(fkName === undefined ? {} : { name: fkName }),
 				attributes: foreignKeyAttributeOptions(fk, options),
 				...(names ? { relationNames: names } : {}),
+				statesType:
+					colDef !== undefined &&
+					!inheritsType(colDef, model.tables.get(fk.references.table), refCol),
 			};
 
 			// Only include column if not 'id' (the default)
@@ -1134,7 +1157,7 @@ export function generateSchemaFileWithDiagnostics(
 	const tables = Array.from(model.tables.values());
 	const relationNames = allocateRelationNames(model, options);
 	const tableLines = tables.map((table) =>
-		generateTableCode(table, options, relationNames),
+		generateTableCode(table, model, options, relationNames),
 	);
 	lines.push(tableLines.join(',\n\n'));
 
