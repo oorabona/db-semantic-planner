@@ -153,7 +153,10 @@ describe('dialectCapabilities', () => {
 		});
 		const model = {
 			...testSchema.model,
-			extensions: ['vector', 'pg_trgm'],
+			extensions: [
+				{ name: 'vector', schema: 'public' },
+				{ name: 'pg_trgm', schema: 'public' },
+			],
 			getTable: (name: string) => testSchema.model.getTable(name),
 		};
 
