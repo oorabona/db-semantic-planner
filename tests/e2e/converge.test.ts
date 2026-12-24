@@ -17524,7 +17524,20 @@ describe('PostgreSQL schema migration', () => {
 			'FOREIGN KEY (parent_id) REFERENCES parent(id) MATCH FULL ON DELETE SET NULL (parent_id) DEFERRABLE INITIALLY DEFERRED';
 
 		it.each([
-			['a new table', LISTED, LISTED_SQL, true, ['create_table']],
+			[
+				'a new table',
+				LISTED,
+				LISTED_SQL,
+				true,
+				['create_table', 'create_index', 'add_foreign_key'],
+			],
+			[
+				'a new table, deferrable alone',
+				{ deferrable: true },
+				'FOREIGN KEY (parent_id) REFERENCES parent(id) DEFERRABLE',
+				true,
+				['create_table', 'create_index', 'add_foreign_key'],
+			],
 			[
 				'an existing table',
 				LISTED,
@@ -17550,13 +17563,16 @@ describe('PostgreSQL schema migration', () => {
 					parentTable(),
 					childTable([fkTo('parent_id', 'parent', attributes)]),
 				]);
-				const result = await migratePgInternal(pool, desired, {
-					schema: target,
-				});
-				expect(result).toMatchObject({
-					kind: 'applied',
-					applied: expect.arrayContaining([...applied]),
-				});
+				// The public entry, unlike the other cases here.
+				await expect(
+					migratePg(pool, {
+						physical: createPgPhysicalModel({
+							mode: 'logical',
+							schema: target,
+							model: desired,
+						}),
+					}),
+				).resolves.toEqual({ kind: 'applied', applied: [...applied] });
 				expect(await definedKey(target)).toMatchObject({ definition });
 				await expect(
 					migratePgInternal(pool, desired, { schema: target, mode: 'check' }),
@@ -17580,7 +17596,7 @@ describe('PostgreSQL schema migration', () => {
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: expect.stringContaining(
-					'DEFERRABLE INITIALLY IMMEDIATE → NOT DEFERRABLE',
+					'DEFERRABLE INITIALLY IMMEDIATE → NOT DEFERRABLE (foreign key fk_child_parent_id on child)',
 				),
 			});
 			expect(await definedKey(target)).toEqual(before);
@@ -17603,17 +17619,27 @@ describe('PostgreSQL schema migration', () => {
 					mode: 'check',
 				}),
 			).resolves.toEqual({ kind: 'no-drift' });
-			const [parent, child] = desired;
+			const parent = parentTable();
+			const child = childTable([
+				recordForeignKeyName(fkTo('parent_id', 'parent'), {
+					name: 'declared_fk',
+					source: 'declaration',
+				}),
+			]);
+			await expect(
+				migratePgInternal(pool, model([parent, child]), {
+					schema: target,
+					mode: 'check',
+				}),
+			).resolves.toEqual({ kind: 'no-drift' });
 			const wider = model([
-				parent as TableIR,
-				{
-					...(child as TableIR),
-					columns: [...(child as TableIR).columns, intColumn('extra', true)],
-				},
+				parent,
+				{ ...child, columns: [...child.columns, intColumn('extra', true)] },
 			]);
 			await expect(
 				migratePgInternal(pool, wider, { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
+			await pool.query(`SELECT extra FROM "${target}".child`);
 			expect(await definedKey(target)).toEqual(before);
 		});
 
@@ -17632,15 +17658,22 @@ describe('PostgreSQL schema migration', () => {
 			) {
 				const parent: TableIR = {
 					name: 'parent',
-					columns: [intColumn('id'), intColumn('a'), intColumn('b')],
+					columns: [
+						intColumn('id'),
+						intColumn('a'),
+						intColumn('b'),
+						intColumn('c'),
+					],
 					primaryKey: 'id',
 					foreignKeys: [],
-					indexes: [{ name: 'parent_pair', columns: ['a', 'b'], unique: true }],
+					indexes: [
+						{ name: 'parent_key', columns: ['a', 'b', 'c'], unique: true },
+					],
 				};
 				const target = await managedTables([parent]);
 				const pool = await getTestPool();
 				await pool.query(
-					`CREATE TABLE "${target}".child (id integer CONSTRAINT pk_child PRIMARY KEY, a integer, b integer, CONSTRAINT manual_fk FOREIGN KEY (a, b) REFERENCES "${target}".parent (a, b) ${live})`,
+					`CREATE TABLE "${target}".child (id integer CONSTRAINT pk_child PRIMARY KEY, a integer, b integer, c integer, CONSTRAINT manual_fk FOREIGN KEY (a, b, c) REFERENCES "${target}".parent (a, b, c) ${live})`,
 				);
 				const before = await definedKey(target);
 				const result = await migratePgInternal(
@@ -17654,12 +17687,13 @@ describe('PostgreSQL schema migration', () => {
 								intColumn('id'),
 								intColumn('a', true),
 								intColumn('b', true),
+								intColumn('c', true),
 							],
 							primaryKey: 'id',
 							foreignKeys: [
 								{
-									columns: ['a', 'b'],
-									references: { table: 'parent', columns: ['a', 'b'] },
+									columns: ['a', 'b', 'c'],
+									references: { table: 'parent', columns: ['a', 'b', 'c'] },
 									...attributes,
 								},
 							],
@@ -17699,7 +17733,7 @@ describe('PostgreSQL schema migration', () => {
 				],
 				[
 					'a list of every column against none',
-					'ON DELETE SET NULL (b, a)',
+					'ON DELETE SET NULL (c, b, a)',
 					{ onDelete: 'SET NULL' },
 				],
 				['deferrable false against absent', '', { deferrable: false }],

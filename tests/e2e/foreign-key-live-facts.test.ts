@@ -577,9 +577,19 @@ export default schema({
 		const prepared = await recordedNotValid();
 		const [before] = await foreignKeys(prepared);
 		await declareNamed(prepared, 'declared_fk');
+		const steps = async () =>
+			(
+				await prepared.pool.query<{ name: string }>(
+					`SELECT address_name AS name FROM ${quoteIdent(prepared.schema)}.dbsp_ledger_event WHERE address_kind = 'constraint' ORDER BY event_id`,
+				)
+			).rows.map(({ name }) => name);
+		const recorded = await steps();
 		const applied = apply(prepared);
 		expect(applied.status, applied.output).toBe(0);
 		expect(json(applied)).toMatchObject({ outcome: 'completed' });
+		expect(new Set((await steps()).slice(recorded.length))).toEqual(
+			new Set([DECLARED]),
+		);
 		expect(await foreignKeys(prepared)).toEqual([
 			{ name: DECLARED, oid: before?.oid, validated: true, enforced: true },
 		]);
@@ -587,6 +597,8 @@ export default schema({
 
 	it('plans a new column beside a managed key that has another name', async () => {
 		const prepared = await recordedNotValid();
+		await declareNamed(prepared, 'declared_fk', ', notValid: true');
+		expect(json(apply(prepared))).toMatchObject(NO_DRIFT);
 		await declareNamed(
 			prepared,
 			'declared_fk',
@@ -597,6 +609,46 @@ export default schema({
 		expect(planned.status, planned.output).toBe(0);
 		expect(planned.stdout).toContain('ADD COLUMN \\"note\\"');
 		expect(planned.stdout).not.toContain('CONSTRAINT');
+	});
+
+	it('reads the delete list as a set through dbsp apply', async () => {
+		const three = ['a', 'b', 'c'];
+		const columns = (nullable: boolean) => [
+			{ name: 'id', type: 'integer' as const, nullable: false },
+			...three.map((name) => ({ name, type: 'integer' as const, nullable })),
+		];
+		const parent: TableIR = {
+			...parentTable,
+			columns: columns(false),
+			indexes: [{ name: 'fk_parent_key', columns: three, unique: true }],
+		};
+		const listing = (onDeleteColumns: string[]): TableIR => ({
+			name: 'fk_child',
+			columns: columns(true),
+			primaryKey: 'id',
+			foreignKeys: [
+				{
+					columns: three,
+					references: { table: 'fk_parent', columns: three },
+					onDelete: 'SET NULL',
+					onDeleteColumns,
+				},
+			],
+			indexes: [{ name: 'fk_child_key_index', columns: three }],
+		});
+		const prepared = await fixtures.prepared('');
+		await declare(prepared, [parent]);
+		migrate(prepared);
+		await declare(prepared, [parent, listing(['c', 'b'])]);
+		migrate(prepared);
+		await declare(prepared, [parent, listing(['b', 'c'])]);
+		expect(json(apply(prepared))).toMatchObject(NO_DRIFT);
+		await declare(prepared, [parent, listing(['a', 'c'])]);
+		const refused = apply(prepared);
+		expect(refused.status, refused.output).toBe(29);
+		expect(json(refused).error).toContain(
+			'refuses to replace foreign key "fk_fk_child_a_b_c" on table "fk_child"',
+		);
 	});
 
 	it('refuses to validate a constraint re-created by hand under the renamed name', async () => {
@@ -1122,14 +1174,16 @@ describe('SQL rendered for a live foreign key', { concurrent: false }, () => {
 		]);
 	});
 
-	it.each([
-		['another ON UPDATE', { onUpdate: 'CASCADE' as const }],
+	it.each<[string, Partial<ForeignKeyIR>, string?]>([
+		['another ON UPDATE', { onUpdate: 'CASCADE' }],
 		['another timing', { deferred: true }],
+		['enforced again', { notEnforced: false }, ' NOT ENFORCED'],
+		['validated', { notValid: false }, ' NOT VALID'],
 	])(
 		'refuses to change a PERIOD foreign key: %s',
-		async (_label, overrides) => {
+		async (_label, overrides, state = '') => {
 			const prepared = await handWritten([
-				{ name: 'manual_fk', clause: TEMPORAL },
+				{ name: 'manual_fk', clause: `${TEMPORAL}${state}` },
 			]);
 			const diff = await compared(prepared, redeclare('manual_fk', overrides));
 			expect(diff.changes.map(({ kind }) => kind)).toEqual([
@@ -1783,14 +1837,14 @@ describe('temporal foreign keys', { concurrent: false }, () => {
 
 	it('throws, naming the key, for the snapshot and its migration to an empty schema', async () => {
 		const prepared = await handWritten([
-			{ name: 'manual\nfk', clause: TEMPORAL },
+			{ name: 'manual\nf\u202ek', clause: TEMPORAL },
 		]);
 		const target = fixtures.schemaName();
 		await createSchema(target);
 		const adapter = createPgAdapter(prepared.pool);
 		const live = await adapter.introspect({ schema: prepared.schema });
 		expect(live.warnings).toContain(
-			'Foreign key "manual\\nfk" on table "fk_child" is temporal (PERIOD), which a schema cannot declare and generateDDL does not recreate',
+			'Foreign key "manual\\nf\\u202ek" on table "fk_child" is temporal (PERIOD), which a schema cannot declare and generateDDL does not recreate',
 		);
 		const desired = createPgPhysicalModel({
 			mode: 'physical',
@@ -1798,11 +1852,11 @@ describe('temporal foreign keys', { concurrent: false }, () => {
 			model: live,
 		});
 		expect(() => generateDDL(desired)).toThrow(
-			'generateDDL cannot recreate a temporal foreign key (PERIOD): "manual\\nfk" on table "fk_child"',
+			'generateDDL cannot recreate a temporal foreign key (PERIOD): "manual\\nf\\u202ek" on table "fk_child"',
 		);
 		const diff = await comparePgDatabaseSchema(adapter, desired);
 		expect(() => up(diff)).toThrow(
-			'Cannot render foreign key manual\\nfk on fk_child: it uses PERIOD, which dbsp cannot render',
+			'Cannot render foreign key manual\\nf\\u202ek on fk_child: it uses PERIOD, which dbsp cannot render',
 		);
 	});
 
@@ -1844,7 +1898,9 @@ describe('temporal foreign keys', { concurrent: false }, () => {
 		]);
 		const text = verify(prepared, false);
 		expect(text.status, text.output).toBe(0);
-		expect(text.stdout).toContain(details('manual\\nfk'));
+		expect(text.stdout).toContain(
+			`1 warning(s):\n   ${details('manual\\nfk')}`,
+		);
 		await expect(
 			migratePgInternal(prepared.pool, modelOf(tables()), {
 				schema: prepared.schema,

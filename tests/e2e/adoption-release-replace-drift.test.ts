@@ -242,6 +242,7 @@ async function adoptionDefaultSchemaFile(input: {
 
 async function adoptionForeignKeySchemaFile(input: {
 	readonly childHasForeignKey: boolean;
+	readonly name?: string;
 }): Promise<string> {
 	const path = `${process.cwd()}/.unit13-${unique('adoption-foreign-key')}.mjs`;
 	await writeFile(
@@ -251,7 +252,7 @@ async function adoptionForeignKeySchemaFile(input: {
 			'export default schema(',
 			'  {',
 			"    customers: { id: { type: 'integer', primaryKey: true } },",
-			`    orders: { id: { type: 'integer', primaryKey: true }, customer_id: ${input.childHasForeignKey ? "ref('customers', { nullable: true })" : "{ type: 'integer', nullable: true }"} },`,
+			`    orders: { id: { type: 'integer', primaryKey: true }, customer_id: ${input.childHasForeignKey ? `ref('customers', ${JSON.stringify({ nullable: true, name: input.name })})` : "{ type: 'integer', nullable: true }"} },`,
 			'  },',
 			'  { customers: { adopt: true }, orders: { adopt: true } },',
 			');',
@@ -894,6 +895,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			);
 			const schemaFile = await adoptionForeignKeySchemaFile({
 				childHasForeignKey: true,
+				name: 'declared_fk',
 			});
 			const planned = await runGeneratorPlan({
 				db: process.env.DATABASE_URL!,

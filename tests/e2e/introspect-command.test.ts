@@ -1421,7 +1421,11 @@ void dbSchema.tables.parents.child;
 				{ ...expected, references: source },
 			]);
 
-			const { model } = await exportCatalog(source);
+			const { model, output } = await exportCatalog(source);
+			// A key on one column is written on it, the others on the table.
+			expect(/\bforeignKeys:/.test(await readFile(output, 'utf8'))).toBe(
+				COMPOSITE_FOREIGN_KEY_CASES.includes(key),
+			);
 			await copyInto(target, model);
 
 			expect(await readForeignKeys(pool, target)).toEqual([
@@ -1624,6 +1628,9 @@ void dbSchema.tables.parents.child;
 				}),
 				{ ignoreUnmanagedExtensions: true },
 			);
+			expect(diff.changes.map(({ kind }) => kind)).toEqual([
+				'alter_foreign_key',
+			]);
 			const statements = generateMigrationSQL(diff);
 			expect(statements).toEqual([
 				`ALTER TABLE "${target}"."child" DROP CONSTRAINT "to_q", ADD CONSTRAINT "to_q" FOREIGN KEY ("q_id") REFERENCES "${target}"."q" ("id") ON DELETE CASCADE;`,

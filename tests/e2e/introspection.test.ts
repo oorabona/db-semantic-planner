@@ -536,7 +536,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			await dropSchema(FACTS_SCHEMA);
 		});
 
-		it('keeps each foreign key in its IR shape and reads validity and enforcement beside it', async () => {
+		it('gives each foreign key its state and reads validity and enforcement beside it', async () => {
 			const model = await createPgAdapter(await getTestPool()).introspect({
 				schema: FACTS_SCHEMA,
 			});
@@ -546,8 +546,8 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			});
 			// Catalogue order: by constraint name.
 			expect(model.getTable('child')?.foreignKeys).toEqual([
-				toParent('c'),
-				toParent('b'),
+				{ ...toParent('c'), notEnforced: true },
+				{ ...toParent('b'), notValid: true },
 				toParent('a'),
 			]);
 			expect(
