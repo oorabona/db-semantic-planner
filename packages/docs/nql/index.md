@@ -238,12 +238,13 @@ if (constant.sql !== 'SELECT 9007199254740993 AS n FROM users' || constant.param
 }
 ```
 
-- A whole number from -9007199254740991 to 9007199254740991 (`Number.MAX_SAFE_INTEGER`), and a decimal that JavaScript prints with the same value, are sent as a JavaScript number: `007` is sent as `7`, `1.50` as `1.5`.
-- Any other number keeps its digits. On its own, as in `where id = …`, `in (…)`, `between`, or `set amount = …`, it is a parameter. Inside an expression, as in a `select`, arithmetic, an argument of a function that is not an aggregate, a `case` result, or the default of `lag` and `lead`, it is written into the SQL text, and PostgreSQL types it `bigint` or `numeric` from its digits.
-- A number inside an expression, whether selected, filtered on or assigned, can therefore appear in the SQL text. [Parameter redaction](../guide/production.md#logging-redaction) covers parameters, not that text: pass a sensitive number as a parameter (`:name` or `${value}`).
-- A function that takes text needs the digits of such a number quoted: `lower('9007199254740993')`. PostgreSQL refuses `lower(9007199254740993)`, because it has no `lower(bigint)`.
+- On its own, as in `where id = …`, `in (…)`, `between`, or `set amount = …`, a number is a parameter. A whole number from -9007199254740991 to 9007199254740991 (`Number.MAX_SAFE_INTEGER`), and a decimal that JavaScript prints with the same value, are sent as a JavaScript number: `007` is sent as `7`, `1.50` as `1.5`. Any other number is sent as its digits.
+- Inside an expression, as in a `select`, arithmetic, an argument of a function that is not an aggregate, a `case` result, or the default of `lag` and `lead`, a number is a constant written into the SQL text, and PostgreSQL types it `integer`, `bigint` or `numeric` from its digits. `salary * 1.1` is `numeric` even when `salary` is an integer. The point and the zeros after it count: `salary / 7` is an integer division, `salary / 7.0` is not, and `100 * 1.50` is `150.00`.
+- A number inside an expression, whether selected, filtered on or assigned, therefore appears in the SQL text. [Parameter redaction](../guide/production.md#logging-redaction) masks a parameter that is itself a string and matches one of its patterns. It leaves the SQL text, the numbers and the contents of a list as they are. Do not log a query that holds a sensitive number, or log its SQL alone and pass the number as a parameter (`:name` or `${value}`).
+- A number that changes from one run to the next is better passed as a parameter: the SQL text then stays the same, and a [prepared statement](../guide/production.md#prepared-statements) can be reused. PostgreSQL types a parameter from the expression around it. When the other side of `+`, `-`, `*` or `/` is an integer column, the parameter is an integer: `salary / ${7.0}` is an integer division, and PostgreSQL refuses `salary * ${1.5}`. Write `salary * (0.0 + ${1.5})` to calculate with a `numeric`.
+- Where text goes in an expression, quote the digits: `lower('42')`, `coalesce(name, '0')`, `lag(name, 1, '0')`. PostgreSQL refuses `lower(42)`, because it has no `lower(integer)`, and `coalesce(name, 0)`, because `name` is text.
 - After `->` or `->>`, a number names the key made of its text: `meta->>007` reads the key `7`.
-- `limit`, `offset`, a depth such as `descendant[3].name`, and the offset of `lag` and `lead` take a whole number, at most 9007199254740991. A depth written on a recursive traversal in a `select` is from 1 to 100. `limit 1.9` is refused; `limit 1.0` is `limit 1`.
+- `limit`, `offset`, a depth such as `descendant[3].name`, and the offset of `lag` and `lead` take a whole number, at most 9007199254740991; PostgreSQL refuses an offset of `lag` or `lead` above 2147483647. A depth written on a recursive traversal in a `select` is from 1 to 100. `limit 1.9` is refused; `limit 1.0` is `limit 1`.
 
 ---
 
@@ -573,7 +574,7 @@ customers | select *, orders.*
 <details><summary>SQL</summary>
 
 ```sql
-SELECT customers.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'orderNumber', __t__.order_number, 'customerId', __t__.customer_id, 'status', __t__.status, 'total', __t__.total, 'shippingAddressId', __t__.shipping_address_id, 'billingAddressId', __t__.billing_address_id, 'createdAt', __t__.created_at, 'updatedAt', __t__.updated_at) ORDER BY __t__.id ASC NULLS LAST) FROM ch5_ecommerce.orders AS __t__ WHERE __t__.customer_id = customers.id), '[]'::json) AS orders_json FROM ch5_ecommerce.customers
+SELECT customers.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'orderNumber', __t__.order_number, 'customerId', __t__.customer_id, 'status', __t__.status, 'total', CAST(__t__.total AS text), 'shippingAddressId', __t__.shipping_address_id, 'billingAddressId', __t__.billing_address_id, 'createdAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.created_at, NULL)) AS oid), __t__.created_at) AS text), 'updatedAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.updated_at, NULL)) AS oid), __t__.updated_at) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM ch5_ecommerce.orders AS __t__ WHERE __t__.customer_id = customers.id), '[]'::json) AS orders_json FROM ch5_ecommerce.customers
 ```
 </details>
 
@@ -1417,7 +1418,7 @@ employees | select name, managementChain.*
 <details><summary>SQL</summary>
 
 ```sql
-SELECT employees.name, COALESCE((WITH RECURSIVE "managementChain_walk" AS (SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, 1 AS __depth, array_remove(ARRAY[employees.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM hierarchy.employees AS __n WHERE __n.id = employees.manager_id AND __n.id IS DISTINCT FROM employees.id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, "managementChain_walk".__depth + 1 AS __depth, "managementChain_walk".__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM "managementChain_walk" JOIN hierarchy.employees AS __n ON __n.id = "managementChain_walk".manager_id WHERE "managementChain_walk".__depth < 10 AND __n.id <> ALL ("managementChain_walk".__visited)) SELECT json_agg(json_build_object('id', "managementChain_walk".id, 'name', "managementChain_walk".name, 'email', "managementChain_walk".email, 'title', "managementChain_walk".title, 'departmentId', "managementChain_walk".department_id, 'managerId', "managementChain_walk".manager_id, 'hireDate', "managementChain_walk".hire_date, 'salary', "managementChain_walk".salary, '__dbsp_node', "managementChain_walk".__node_text, '__dbsp_parent', "managementChain_walk".__parent_text, '__dbsp_depth', "managementChain_walk".__depth) ORDER BY "managementChain_walk".__depth, "managementChain_walk".id) FROM "managementChain_walk"), '[]'::json) AS "managementChain_json" FROM hierarchy.employees
+SELECT employees.name, COALESCE((WITH RECURSIVE "managementChain_walk" AS (SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, 1 AS __depth, array_remove(ARRAY[employees.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM hierarchy.employees AS __n WHERE __n.id = employees.manager_id AND __n.id IS DISTINCT FROM employees.id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, "managementChain_walk".__depth + 1 AS __depth, "managementChain_walk".__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM "managementChain_walk" JOIN hierarchy.employees AS __n ON __n.id = "managementChain_walk".manager_id WHERE "managementChain_walk".__depth < 10 AND __n.id <> ALL ("managementChain_walk".__visited)) SELECT json_agg(json_build_object('id', "managementChain_walk".id, 'name', "managementChain_walk".name, 'email', "managementChain_walk".email, 'title', "managementChain_walk".title, 'departmentId', "managementChain_walk".department_id, 'managerId', "managementChain_walk".manager_id, 'hireDate', CAST(ROW(CAST(pg_typeof(COALESCE("managementChain_walk".hire_date, NULL)) AS oid), "managementChain_walk".hire_date) AS text), 'salary', CAST("managementChain_walk".salary AS text), '__dbsp_node', "managementChain_walk".__node_text, '__dbsp_parent', "managementChain_walk".__parent_text, '__dbsp_depth', "managementChain_walk".__depth) ORDER BY "managementChain_walk".__depth, "managementChain_walk".id) FROM "managementChain_walk"), '[]'::json) AS "managementChain_json" FROM hierarchy.employees
 ```
 </details>
 
@@ -1432,7 +1433,7 @@ employees | select name, allReports.*
 <details><summary>SQL</summary>
 
 ```sql
-SELECT employees.name, COALESCE((WITH RECURSIVE "allReports_walk" AS (SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, 1 AS __depth, array_remove(ARRAY[employees.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM hierarchy.employees AS __n WHERE __n.manager_id = employees.id AND __n.id IS DISTINCT FROM employees.id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, "allReports_walk".__depth + 1 AS __depth, "allReports_walk".__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM "allReports_walk" JOIN hierarchy.employees AS __n ON __n.manager_id = "allReports_walk".id WHERE "allReports_walk".__depth < 10 AND __n.id <> ALL ("allReports_walk".__visited)) SELECT json_agg(json_build_object('id', "allReports_walk".id, 'name', "allReports_walk".name, 'email', "allReports_walk".email, 'title', "allReports_walk".title, 'departmentId', "allReports_walk".department_id, 'managerId', "allReports_walk".manager_id, 'hireDate', "allReports_walk".hire_date, 'salary', "allReports_walk".salary, '__dbsp_node', "allReports_walk".__node_text, '__dbsp_parent', "allReports_walk".__parent_text, '__dbsp_depth', "allReports_walk".__depth) ORDER BY "allReports_walk".__depth, "allReports_walk".id) FROM "allReports_walk"), '[]'::json) AS "allReports_json" FROM hierarchy.employees
+SELECT employees.name, COALESCE((WITH RECURSIVE "allReports_walk" AS (SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, 1 AS __depth, array_remove(ARRAY[employees.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM hierarchy.employees AS __n WHERE __n.manager_id = employees.id AND __n.id IS DISTINCT FROM employees.id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, "allReports_walk".__depth + 1 AS __depth, "allReports_walk".__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM "allReports_walk" JOIN hierarchy.employees AS __n ON __n.manager_id = "allReports_walk".id WHERE "allReports_walk".__depth < 10 AND __n.id <> ALL ("allReports_walk".__visited)) SELECT json_agg(json_build_object('id', "allReports_walk".id, 'name', "allReports_walk".name, 'email', "allReports_walk".email, 'title', "allReports_walk".title, 'departmentId', "allReports_walk".department_id, 'managerId', "allReports_walk".manager_id, 'hireDate', CAST(ROW(CAST(pg_typeof(COALESCE("allReports_walk".hire_date, NULL)) AS oid), "allReports_walk".hire_date) AS text), 'salary', CAST("allReports_walk".salary AS text), '__dbsp_node', "allReports_walk".__node_text, '__dbsp_parent', "allReports_walk".__parent_text, '__dbsp_depth', "allReports_walk".__depth) ORDER BY "allReports_walk".__depth, "allReports_walk".id) FROM "allReports_walk"), '[]'::json) AS "allReports_json" FROM hierarchy.employees
 ```
 </details>
 
@@ -1622,9 +1623,9 @@ update products set price = price * 1.1, name = upper(name) where stock > 0!
 
 ```sql
 UPDATE ch5_ecommerce.products
-SET price = products.price * $1, name = upper(products.name)
-WHERE products.stock > $2
--- params: [1.1, 0]
+SET price = products.price * 1.1, name = upper(products.name)
+WHERE products.stock > $1
+-- params: [0]
 ```
 </details>
 
@@ -1637,8 +1638,8 @@ products | where price > stock * 2 | select sku
 ```sql
 SELECT products.sku
 FROM ch5_ecommerce.products
-WHERE products.price > (products.stock * $1)
--- params: [2]
+WHERE products.price > (products.stock * 2)
+-- params: []
 ```
 </details>
 
@@ -2104,6 +2105,24 @@ WITH active_users AS (SELECT users.id, users.username FROM iam_example.users WHE
 | 1  | alice    |
 
 *(1 row — the final query reads from the `active_users` binding)*
+
+**A named query that has the name of a table replaces that table** in the statements after it, as `WITH` does in SQL. This holds for a source you write and for a relation that reaches the table: a condition such as `some()`, a `flat` join, a relation in a `select`, and the condition of an `update` or a `delete`. The table that a write changes is always the table itself. Use the rule to narrow a table on purpose:
+
+```text
+employees | where active = true | bind employees
+departments | where some(staff, salary > 100) | select id
+```
+
+`staff` reads the active employees only.
+
+Do not give the name of one table to the rows of another. Nothing refuses it, and a write then changes the wrong rows:
+
+```text
+logs | select id | bind departments
+delete from employees where some(department, id = 3) | select id
+```
+
+`department` looks for the key of the employee among the ids of `logs`: when a log has the id 3, the employees of department 3 are deleted, whether that department exists or not. Choose a name that no table has, such as `recent_logs`.
 
 **Related subquery usage** — parenthesized queries can also feed `IN`:
 

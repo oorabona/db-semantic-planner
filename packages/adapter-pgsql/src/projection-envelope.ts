@@ -302,7 +302,7 @@ function provenArrayFamily(
 	return undefined;
 }
 
-function resultSlotForOutput(output: OutputProjection): ResultSlot {
+export function resultSlotForOutput(output: OutputProjection): ResultSlot {
 	const handling = resolveOutputReadHandling(output);
 	return {
 		name: output.outputKey,

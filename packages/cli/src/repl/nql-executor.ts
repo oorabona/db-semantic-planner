@@ -159,6 +159,8 @@ export interface NqlCompileOnlyResult {
 	intent: IntentSummary;
 	/** Full plan report (only for queries — mutations don't have one) */
 	planReport?: PlanReport;
+	/** How the compiled SQL returns included rows. */
+	includePayloads?: PlanReport['includePayloads'];
 }
 
 /**
@@ -271,6 +273,7 @@ export async function compileNqlToSql(
 			params: result.parameters,
 			intentType,
 			...(hasWrites && { hasWrites }),
+			includePayloads: result.hydrationPlan?.includePayloads,
 			intent: summary,
 			...(read
 				? { planReport: read.planReport }
@@ -298,6 +301,7 @@ export async function compileNqlToSql(
 		return {
 			sql: compiledQuery.sql,
 			params: compiledQuery.parameters,
+			includePayloads: compiledQuery.hydrationPlan?.includePayloads,
 			intentType: 'query',
 			intent: extractIntentSummary(compiled, 'query'),
 			planReport,

@@ -343,7 +343,7 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 
 			// Enumerated payload fields mention published as a key and value; only EXISTS filters it.
 			expect(compiled.sql).toBe(
-				"SELECT authors.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'content', __t__.content, 'authorId', __t__.author_id, 'published', __t__.published, 'createdAt', __t__.created_at) ORDER BY __t__.id ASC NULLS LAST) FROM nql_v21_flat_e2e.posts AS __t__ WHERE __t__.author_id = authors.id), '[]'::json) AS posts_json FROM nql_v21_flat_e2e.authors WHERE EXISTS (SELECT 1 FROM nql_v21_flat_e2e.posts AS posts_exists_0 WHERE authors.id = posts_exists_0.author_id AND posts_exists_0.published = $1)",
+				"SELECT authors.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'content', __t__.content, 'authorId', __t__.author_id, 'published', __t__.published, 'createdAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.created_at, NULL)) AS oid), __t__.created_at) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM nql_v21_flat_e2e.posts AS __t__ WHERE __t__.author_id = authors.id), '[]'::json) AS posts_json FROM nql_v21_flat_e2e.authors WHERE EXISTS (SELECT 1 FROM nql_v21_flat_e2e.posts AS posts_exists_0 WHERE authors.id = posts_exists_0.author_id AND posts_exists_0.published = $1)",
 			);
 
 			// Execute and verify results

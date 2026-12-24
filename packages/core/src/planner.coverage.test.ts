@@ -671,28 +671,35 @@ describe('planner coverage', () => {
 		).toThrow(UnsupportedStrategyError);
 	});
 
-	it('should provide alternatives based on dialect capabilities', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'users',
-			include: [{ relation: 'posts' }],
-		};
+	it.each([
+		['nested', { relation: 'posts' }, 'json_agg', []],
+		['nested with a limit', { relation: 'posts', limit: 2 }, 'json_agg', []],
+		['flat', { relation: 'posts', strategy: 'flat' }, 'join', ['lateral']],
+	] as const)(
+		'lists the alternatives of a %s to-many include (#1987)',
+		(_shape, include, choice, alternatives) => {
+			const intent: QueryIntent = {
+				type: 'select',
+				from: 'users',
+				include: [include],
+			};
 
-		const report = plan(intent, testSchema, {
-			dialectCapabilities: {
-				name: 'PostgreSQL',
-				supportsJsonAgg: true,
-				supportsLateralJoin: true,
-				supportsRecursiveCTE: true,
-			},
-		});
+			const report = plan(intent, testSchema, {
+				dialectCapabilities: {
+					name: 'PostgreSQL',
+					supportsJsonAgg: true,
+					supportsLateralJoin: true,
+					supportsRecursiveCTE: true,
+				},
+			});
 
-		const includeDecision = report.decisions.find(
-			(d) => d.type === 'include-strategy',
-		);
-		expect(includeDecision?.alternatives).toBeDefined();
-		expect(includeDecision?.alternatives?.length).toBeGreaterThan(0);
-	});
+			const includeDecision = report.decisions.find(
+				(d) => d.type === 'include-strategy',
+			);
+			expect(includeDecision?.choice).toBe(choice);
+			expect(includeDecision?.alternatives).toEqual(alternatives);
+		},
+	);
 
 	it('should handle alternatives without capabilities', () => {
 		const intent: QueryIntent = {

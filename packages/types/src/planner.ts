@@ -163,6 +163,8 @@ export interface IncludePayloadShape {
 	readonly table: string;
 	readonly isToOne: boolean;
 	readonly outputLabel: string;
+	/** The adapter returns the values already read: hydration only places them. */
+	readonly valuesRead?: true;
 	/** Private null-extension witness; never a public payload key. */
 	readonly presence?: {
 		readonly outputLabel: string;
@@ -174,6 +176,8 @@ export interface IncludePayloadShape {
 		readonly publicKey: string;
 		readonly outputLabel: string;
 		readonly readHandling?: NestedOutputReadHandling;
+		/** Adapter-owned: the value travels with its database type, read this way. */
+		readonly typedCell?: Readonly<Record<string, unknown>>;
 	}[];
 	readonly privateFields?: readonly {
 		readonly role: 'node' | 'parent' | 'depth';
@@ -272,8 +276,13 @@ export interface PlanOptions {
 	/**
 	 * Default include strategy for relations when set to 'auto'.
 	 * - 'join': Use JOIN (single query, database optimizes) - RECOMMENDED for to-one
-	 * - 'cte': Use CTE-based include (good for recursive/hierarchical)
-	 * - 'lateral': Use LATERAL JOIN (PostgreSQL) / CROSS APPLY (MSSQL)
+	 * - 'cte': refused when it is the strategy selected for a non-recursive
+	 *   include (an explicit join or a relation hint is selected before this
+	 *   default); an include node whose own strategy is 'flat' does not apply
+	 *   it (NQL `| flat` marks every node), and recursive includes use 'cte'
+	 *   regardless
+	 * - 'lateral': Use LATERAL JOIN (PostgreSQL) / CROSS APPLY (MSSQL); a nested
+	 *   to-many include repeats the root row (#1987)
 	 * - 'json_agg': Use JSON aggregation (PostgreSQL/MySQL/DuckDB)
 	 * - 'auto': Smart selection based on relation type + dialect capabilities
 	 * Applies only to non-recursive includes. Recursive includes always use 'cte',
