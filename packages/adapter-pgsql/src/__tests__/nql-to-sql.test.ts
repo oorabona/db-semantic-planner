@@ -5061,3 +5061,29 @@ describe('typed function intent arguments (#1116)', () => {
 		});
 	});
 });
+
+describe('whole-table authorization of NQL mutations (#1686)', () => {
+	const database = schema({
+		orders: { id: { type: 'integer', primaryKey: true }, status: 'text' },
+	});
+	const adapter = createPgCompileOnlyAdapter({ model: database.model });
+
+	it.each([
+		[
+			'delete from orders | select id',
+			'DELETE FROM orders RETURNING orders.id AS id',
+			[],
+		],
+		[
+			"update orders set status = 'closed'",
+			'UPDATE orders SET status = $1',
+			['closed'],
+		],
+	])('keeps the NQL authorization of %s', (text, sql, parameters) => {
+		const { ast } = compile(text, database.model, undefined, {
+			allowUnfilteredMutations: true,
+		});
+		const compiled = adapter.compile(ast!, { model: database.model });
+		expect([compiled.sql, compiled.parameters]).toEqual([sql, parameters]);
+	});
+});

@@ -16,9 +16,9 @@ import {
 	ref,
 	SubqueryExpression,
 	schema as schemaFn,
+	UnsafeOperationError,
 } from '@dbsp/core';
 
-import { compile as compileNql } from '@dbsp/nql';
 import type {
 	ColumnIR,
 	DeleteIntent,
@@ -1760,7 +1760,9 @@ describe('whole-table authorization of direct intents (#1686)', () => {
 				message: `Unsafe ${operation}: ${fix}`,
 				operation,
 				fix,
+				code: 'DBSP_E006',
 			});
+			expect(() => compile[entry](intent)).toThrow(UnsafeOperationError);
 			expect(() => compile[entry](intent)).toThrow(refusal);
 			expect(() => compile[entry]({ ...intent, allowAll: false })).toThrow(
 				refusal,
@@ -1784,40 +1786,29 @@ describe('whole-table authorization of direct intents (#1686)', () => {
 		},
 	);
 
-	it.each(['direct', 'bundle'] as const)(
-		'compiles a filtered %s intent without allowAll',
-		(entry) => {
-			const deleted = compile[entry]({ ...remove, where: eq('id', 7) });
+	it.each([
+		['direct', {}],
+		['direct', { allowAll: false }],
+		['direct', { allowAll: true }],
+		['bundle', {}],
+		['bundle', { allowAll: false }],
+		['bundle', { allowAll: true }],
+	] as const)(
+		'keeps the filter of a %s intent with %o',
+		(entry, authorization) => {
+			const where = eq('id', 7);
+			const deleted = compile[entry]({ ...remove, ...authorization, where });
 			expect([deleted.sql, deleted.parameters]).toEqual([
 				'DELETE FROM orders WHERE orders.id = $1',
 				[7],
 			]);
-			const updated = compile[entry]({ ...update, where: eq('id', 7) });
+			const updated = compile[entry]({ ...update, ...authorization, where });
 			expect([updated.sql, updated.parameters]).toEqual([
 				'UPDATE orders SET status = $1 WHERE orders.id = $2',
 				['closed', 7],
 			]);
 		},
 	);
-
-	it.each([
-		[
-			'delete from orders | select id',
-			'DELETE FROM orders RETURNING orders.id AS id',
-			[],
-		],
-		[
-			"update orders set status = 'closed'",
-			'UPDATE orders SET status = $1',
-			['closed'],
-		],
-	])('keeps the NQL authorization of %s', (text, sql, parameters) => {
-		const { ast } = compileNql(text, database.model, undefined, {
-			allowUnfilteredMutations: true,
-		});
-		const compiled = adapter.compile(ast!, { model: database.model });
-		expect([compiled.sql, compiled.parameters]).toEqual([sql, parameters]);
-	});
 });
 
 // ============================================================================

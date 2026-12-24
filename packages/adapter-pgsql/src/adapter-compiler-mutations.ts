@@ -16,10 +16,10 @@ import {
  */
 
 import {
+	Errors,
 	InvalidOperationError,
 	isSqlRaw,
 	POSTGRESQL_CAPABILITIES,
-	UnsafeOperationError,
 } from '@dbsp/core';
 import {
 	assertCompatibleValue,
@@ -1718,7 +1718,7 @@ export function compileNqlWriteSourcePolicy(
 /** A statement without a WHERE writes the whole table: the intent must say so. */
 function assertWholeTableAuthorized(intent: UpdateIntent | DeleteIntent): void {
 	if (intent.where || intent.allowAll === true) return;
-	throw new UnsafeOperationError(
+	throw Errors.unsafeOperation(
 		intent.type,
 		'WHERE clause required. Add `where` to the intent, or `allowAll: true` to write every row.',
 	);
