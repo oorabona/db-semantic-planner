@@ -371,6 +371,13 @@ describe('#310 bigint js read type e2e', () => {
 				},
 				{ shortForm: null, longForm: null, simple: 42n },
 			]);
+			const counted = orm.select('default_bigint_samples').count({ as: 'n' });
+			const rows: { readonly n: bigint }[] = await counted.all();
+			expect(rows).toStrictEqual([{ n: 2n }]);
+			const streamed: unknown[] = [];
+			for await (const row of counted.stream({ chunkSize: 1 }))
+				streamed.push(row);
+			expect(streamed).toStrictEqual([{ n: 2n }]);
 		} finally {
 			await pool.query(`DROP TABLE ${SCHEMA}.default_bigint_samples`);
 		}
