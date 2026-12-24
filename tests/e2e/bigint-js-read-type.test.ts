@@ -19,6 +19,7 @@ import {
 	param,
 	type QueryHookContext,
 	ref,
+	rowNumber,
 	schema,
 	star,
 	subquery,
@@ -5107,6 +5108,36 @@ describe('read type of expression outputs (#1733)', () => {
 			).resolves.toStrictEqual([totalsRow]);
 		});
 
+		it('names the output or the column whose decimal a number cannot hold', async () => {
+			const db = await orm();
+			const pool = await getTestPool();
+			await expect(
+				db
+					.selectExpression(
+						numeric('0.1234567890123456789').as('n', { js: 'number' }),
+					)
+					.execute(),
+			).rejects.toThrow(
+				'Cannot convert decimal output "n" to number: value is not exactly representable as a JavaScript number.',
+			);
+			await pool.query(
+				`INSERT INTO ${READS}.samples (id, "decimalNumber") VALUES (2, 0.1234567890123456789)`,
+			);
+			try {
+				await expect(
+					db
+						.select('samples')
+						.columns(['decimalNumber'])
+						.where(eq('id', 2))
+						.all(),
+				).rejects.toThrow(
+					'Cannot convert decimal column "samples.decimalNumber" output key "decimalNumber" to number: value is not exactly representable as a JavaScript number.',
+				);
+			} finally {
+				await pool.query(`DELETE FROM ${READS}.samples WHERE id = 2`);
+			}
+		});
+
 		it('keeps the type min and max return for their column', async () => {
 			const db = await orm();
 			await expect(
@@ -6314,6 +6345,16 @@ counted | select n | union all (written | select n)`,
 									db
 										.select('orders')
 										.columns([exprRef('amount').as('n', js)])
+										.where(eq('id', 1))
+										.asExpr('v'),
+								)
+								.execute(),
+						() =>
+							db
+								.selectExpression(
+									db
+										.select('orders')
+										.columns([rowNumber().orderBy('id').as('n', js)])
 										.where(eq('id', 1))
 										.asExpr('v'),
 								)
