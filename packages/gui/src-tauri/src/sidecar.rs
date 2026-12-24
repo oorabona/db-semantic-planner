@@ -22,7 +22,7 @@ impl SidecarState {
     }
 }
 
-/// The command that starts the sidecar from the source tree.
+/// The command that starts the sidecar from the source tree that built the app.
 ///
 /// Node runs it directly, with tsx as a loader: `node_modules/.bin/tsx` is a
 /// shell script that Windows cannot start, and it would add a second process.
@@ -162,14 +162,19 @@ mod tests {
             .expect("the sidecar starts");
         let request =
             r#"{"jsonrpc":"2.0","id":1,"method":"handshake","params":{"version":"1.0.0"}}"#;
-        // Dropping stdin after the request makes the sidecar answer, then stop.
-        writeln!(child.stdin.take().unwrap(), "{request}").expect("the sidecar reads");
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{request}").expect("the sidecar reads");
 
-        let output = child.wait_with_output().expect("the sidecar stops");
-        let answer: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .expect("the sidecar writes one JSON answer");
+        // The app keeps stdin open, so the answer must come before it closes.
+        let answer = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(&line.unwrap()).unwrap())
+            .find(|message| message["method"] != "heartbeat")
+            .expect("the sidecar answers");
         assert_eq!(answer["id"], 1);
         assert_eq!(answer["result"]["version"], "1.0.0");
-        assert!(output.status.success());
+
+        drop(stdin);
+        assert!(child.wait().expect("the sidecar stops").success());
     }
 }

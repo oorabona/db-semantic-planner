@@ -61,7 +61,15 @@ jobs:
           overwrite: true
 
   rust-check:
-    runs-on: ubuntu-latest
+    # Branch protection requires the check named `rust-check`.
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: rust-check, os: ubuntu-latest }
+          - { name: rust-check-windows, os: windows-latest }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust (stable)
@@ -73,6 +81,7 @@ jobs:
         with:
           workspaces: packages/gui/src-tauri
       - name: Install Linux dependencies
+        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -89,10 +98,7 @@ jobs:
       # The Rust test starts the sidecar from the source tree, and the sidecar
       # imports the built packages.
       - run: pnpm install --frozen-lockfile
-      - run: pnpm -C packages/types build
-      - run: pnpm -C packages/nql build
-      - run: pnpm -C packages/core build
-      - run: pnpm -C packages/adapter-pgsql build
+      - run: pnpm --filter @dbsp/adapter-pgsql... build
       - name: Test the Rust side
         working-directory: packages/gui/src-tauri
         run: cargo test --locked
