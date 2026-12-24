@@ -934,7 +934,7 @@ async function queryAllCatalogs(
 			 CROSS JOIN LATERAL (
 			   SELECT coalesce(array_agg(an.nspname::pg_catalog.text ORDER BY t.n), '{}') AS schemas,
 			          coalesce(array_agg(ac.relname::pg_catalog.text ORDER BY t.n), '{}') AS names
-			     FROM pg_partition_ancestors(c.oid) WITH ORDINALITY AS t(relid, n)
+			     FROM pg_catalog.pg_partition_ancestors(c.oid) WITH ORDINALITY AS t(relid, n)
 			     JOIN pg_class ac ON ac.oid = t.relid
 			     JOIN pg_namespace an ON an.oid = ac.relnamespace
 			    WHERE t.relid <> c.oid

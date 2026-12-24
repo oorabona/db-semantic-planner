@@ -354,16 +354,20 @@ function changeTargetsDeclaredTable(
 }
 
 /**
- * Managed steps run in the order of generated migration SQL, except that a
- * removed enum goes before the column changes: its own step converts the columns
- * that use it.
+ * Managed steps run in the order of generated migration SQL, except for a removed
+ * enum. When its own step converts columns, it goes just before the column
+ * changes. Otherwise it goes before the creations, which can take its name.
  */
 function stepOrder(change: SchemaDiff['changes'][number]): number {
 	if (change.meta?.lookupReplacement !== undefined)
 		return getPhase('create_index') + 0.5;
-	return change.kind === 'drop_enum'
-		? getPhase('alter_column_type') - 0.5
-		: getPhase(change.kind);
+	if (change.kind !== 'drop_enum') return getPhase(change.kind);
+	const conversions = change.meta?.columnTransitions as
+		| readonly unknown[]
+		| undefined;
+	return (
+		getPhase(conversions?.length ? 'alter_column_type' : 'create_enum') - 0.5
+	);
 }
 
 function requiredAdoptionIdentity(

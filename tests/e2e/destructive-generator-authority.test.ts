@@ -579,11 +579,12 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		const source = (
 			tables: readonly { name: string }[],
 			enums: unknown[] = [],
+			sequences?: unknown[],
 		) =>
 			[
 				"import { ModelIRImpl, schema } from '@dbsp/core';",
 				`const named = (items) => new Map(items.map((item) => [item.name, item]));`,
-				`const model = new ModelIRImpl(named(${JSON.stringify(tables)}), new Map(), named(${JSON.stringify(enums)}));`,
+				`const model = new ModelIRImpl(named(${JSON.stringify(tables)}), new Map(), named(${JSON.stringify(enums)}), undefined, ${sequences && `named(${JSON.stringify(sequences)})`});`,
 				'export default { ...schema({}), model };',
 			].join('\n');
 		const tree = [
@@ -712,6 +713,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				ddl: [
 					'CREATE TABLE $S.kept (id integer NOT NULL, gone integer)',
 					'CREATE INDEX kept_gone ON $S.kept (gone)',
+					'INSERT INTO $S.kept VALUES (1, 2)',
 				],
 				managed: [
 					['table', 'kept'],
@@ -720,8 +722,8 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				] as const,
 				tables: [table('kept')],
 				outcome: { outcome: 'completed' },
-				read: "SELECT to_regclass('$S.kept_gone') AS index, (SELECT array_agg(attname::text) FROM pg_attribute WHERE attrelid = '$S.kept'::regclass AND attnum > 0 AND NOT attisdropped) AS columns",
-				left: [{ index: null, columns: ['id'] }],
+				read: "SELECT (SELECT array_agg(id) FROM $S.kept) AS ids, to_regclass('$S.kept_gone') AS index, (SELECT array_agg(attname::text) FROM pg_attribute WHERE attrelid = '$S.kept'::regclass AND attnum > 0 AND NOT attisdropped) AS columns",
+				left: [{ ids: [1], index: null, columns: ['id'] }],
 			},
 		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
 			const { result, rows } = await run({
@@ -731,6 +733,20 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			});
 			expect(await rows(read)).toEqual(left);
 			expect(result).toEqual(outcome);
+		});
+
+		it('removes an unused enum before a sequence takes its name', async () => {
+			const { result, rows } = await run({
+				ddl: ["CREATE TYPE $S.tone AS ENUM ('low')"],
+				managed: [['enum', 'tone']],
+				source: source([], [], [{ name: 'tone' }]),
+			});
+			expect(
+				await rows(
+					"SELECT to_regtype('$S.tone') AS type, to_regclass('$S.tone') IS NOT NULL AS sequence",
+				),
+			).toEqual([{ type: null, sequence: true }]);
+			expect(result).toEqual({ outcome: 'completed' });
 		});
 
 		it('leaves an undeclared partition of a declared parent, without a plan (#1800)', async () => {

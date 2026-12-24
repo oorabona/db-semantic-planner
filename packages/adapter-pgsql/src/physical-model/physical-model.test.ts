@@ -114,8 +114,8 @@ describe('createPgPhysicalModel', () => {
 			},
 		]);
 		expect(generateMigrationSQL(diff)).toEqual([
-			'CREATE EXTENSION IF NOT EXISTS "plpgsql_check";',
 			'DROP EXTENSION "hstore";',
+			'CREATE EXTENSION IF NOT EXISTS "plpgsql_check";',
 		]);
 		expect(
 			generateMigrationSQL(

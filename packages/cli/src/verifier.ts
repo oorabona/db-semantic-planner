@@ -264,6 +264,7 @@ const RAW_CATALOGUE_TEXT: ReadonlySet<DriftIssue['type']> = new Set([
 	'fk_not_enforced',
 	'fk_name_mismatch',
 	'enum_value_mismatch',
+	'partition_mismatch',
 	'undeclared_partition',
 ]);
 

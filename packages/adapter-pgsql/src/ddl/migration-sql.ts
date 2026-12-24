@@ -790,6 +790,7 @@ export function generateMigrationSQL(
 	const pairedDrops = new Set([...paired.values()].flat());
 
 	const phases = groupByPhase(changes);
+	const creationPhase = getPhase('create_extension');
 	const transitions = enumTransitions(changes);
 	const absorbed = changesInTransitions(changes, transitions);
 
@@ -809,7 +810,9 @@ export function generateMigrationSQL(
 			const sql = grouped.has(change)
 				? grouped.get(change)
 				: drops === undefined
-					? changeToUpSQL(change, schemaName, indexContext)
+					? isPartitionDefaultInTransition(change, transitions)
+						? upAlterColumnDefault(change, schemaName, 'ONLY ')
+						: changeToUpSQL(change, schemaName, indexContext)
 					: replacementSQL(change, drops, schemaName, indexContext, 'up');
 			if (sql) {
 				const preconditions = options?.managedStep
@@ -827,7 +830,14 @@ export function generateMigrationSQL(
 										),
 									];
 						});
-				statements.push([...preconditions, sql].join('\n'));
+				const statement = [...preconditions, sql].join('\n');
+				statements.push(
+					!options?.managedStep &&
+						number === creationPhase &&
+						canNeedFreedName(change, phases[UNUSED_OBJECT_PHASE]!)
+						? withNameReuseHint(statement)
+						: statement,
+				);
 				collectChangeScopeEvidence(change, scope);
 			}
 		}
@@ -919,6 +929,37 @@ const COLUMN_CHANGE_PHASE = 6;
 const UNUSED_OBJECT_PHASE = 7;
 const LAST_PHASE = 19;
 
+/**
+ * Whether a new object can need a name that one of these later removals frees.
+ * The plan does not list the names that an extension owns: any can collide.
+ */
+function canNeedFreedName(
+	created: SchemaChange,
+	removals: readonly SchemaChange[],
+): boolean {
+	const name = ({ meta }: SchemaChange) =>
+		((meta?.enum ?? meta?.sequence) as { name: string } | undefined)?.name;
+	return removals.some(
+		(removal) =>
+			removal.kind.startsWith('drop_') &&
+			(created.kind === 'create_extension' ||
+				removal.kind === 'drop_extension' ||
+				name(removal) === name(created)),
+	);
+}
+
+/** PostgreSQL's refusal says what to do. */
+function withNameReuseHint(sql: string): string {
+	return buildDoBlock(`BEGIN
+  ${sql}
+EXCEPTION WHEN duplicate_object OR duplicate_table OR duplicate_function THEN
+  RAISE EXCEPTION USING
+    ERRCODE = SQLSTATE,
+    MESSAGE = SQLERRM,
+    HINT = 'If this migration also removes the object that has this name, use two migrations: first the column changes and the removal, then the new object.';
+END`);
+}
+
 function groupByPhase(changes: readonly SchemaChange[]): SchemaChange[][] {
 	const phases = Array.from(
 		{ length: LAST_PHASE + 1 },
@@ -944,7 +985,9 @@ function groupByPhase(changes: readonly SchemaChange[]): SchemaChange[][] {
 	// Only a column change can still need the old object beside the new one.
 	// Without any, the removals free their names before the creations.
 	if (
-		phases[COLUMN_CHANGE_PHASE]!.length === 0 &&
+		phases[COLUMN_CHANGE_PHASE]!.every(
+			({ kind }) => kind === 'alter_sequence',
+		) &&
 		enumTransitions(changes).length === 0
 	) {
 		const creations = getPhase('create_extension');
@@ -1085,6 +1128,21 @@ function enumTransitions(
 }
 
 /** The column's own changes that its transition already makes. */
+/** Its own partitions keep their default, as those of the converted parent do. */
+function isPartitionDefaultInTransition(
+	{ kind, table, column }: SchemaChange,
+	transitions: readonly EnumColumnTransition[],
+): boolean {
+	return (
+		kind === 'alter_column_default' &&
+		transitions.some(
+			(transition) =>
+				transition.column.name === column &&
+				transition.partitions.includes(table),
+		)
+	);
+}
+
 function changesInTransitions(
 	changes: readonly SchemaChange[],
 	transitions: readonly EnumColumnTransition[],
@@ -1177,12 +1235,13 @@ function upAlterColumnNullable(
 function upAlterColumnDefault(
 	change: SchemaChange,
 	schemaName?: string,
+	only: 'ONLY ' | '' = '',
 ): string {
 	const def = change.meta?.default;
 	if (def === undefined || def === null) {
-		return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} DROP DEFAULT;`;
+		return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} DROP DEFAULT;`;
 	}
-	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(def)};`;
+	return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(def)};`;
 }
 
 function addColumnUniqueSQL(

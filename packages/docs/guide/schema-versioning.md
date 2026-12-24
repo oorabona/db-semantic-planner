@@ -33,14 +33,20 @@ under the caller's own controls. It is not part of the managed apply protocol.
 A generated `DROP` removes the object the plan names and what PostgreSQL treats as
 part of it, such as the indexes of a dropped column. The SQL of
 `generateMigrationSQL`, `generateDownSQL` and `generateDDL` contains no `DROP … CASCADE`.
-When an object the plan does not remove still depends on the removed one,
-PostgreSQL refuses the statement with `2BP01` and names that object, in whatever
-schema it is. Remove or change it first, then run the migration again.
+When PostgreSQL records that an object the plan does not remove depends on the
+removed one, it refuses the statement, usually with `2BP01`, and names that object,
+in whatever schema it is. Remove or change it first, then run the migration again.
+PostgreSQL does not record a name that only appears in the body of a function
+written as a string, as in PL/pgSQL: that function stays and fails when it runs.
+
+An index, materialized view, trigger or routine marked `DEPENDS ON EXTENSION` goes
+with its extension, without a refusal.
 
 Run the SQL in one transaction, so that a refusal leaves nothing half done:
 
 ```typescript
 // doctest: real-db-only — runs the generated SQL
+import assert from 'node:assert/strict';
 import {
   comparePgDatabaseSchema,
   createPgAdapter,
@@ -50,7 +56,6 @@ import {
 import { schema } from '@dbsp/core';
 
 await pool.query(`
-  DROP SCHEMA IF EXISTS removal_guide, removal_reports CASCADE;
   CREATE SCHEMA removal_guide;
   CREATE SCHEMA removal_reports;
   CREATE TABLE removal_guide.employees (id integer CONSTRAINT pk_employees PRIMARY KEY, badge integer);
@@ -63,7 +68,9 @@ const diff = await comparePgDatabaseSchema(
   createPgPhysicalModel({ mode: 'logical', model: app.model, schema: 'removal_guide' }),
 );
 const statements = generateMigrationSQL(diff);
-// ALTER TABLE "removal_guide"."employees" DROP COLUMN "badge";
+assert.deepEqual(statements, [
+  'ALTER TABLE "removal_guide"."employees" DROP COLUMN "badge";',
+]);
 
 async function migrate() {
   const client = await pool.connect();
@@ -80,12 +87,13 @@ async function migrate() {
   }
 }
 
-const refused = await migrate();
-// view removal_reports.badges depends on column badge of table removal_guide.employees
+assert.equal(
+  await migrate(),
+  'view removal_reports.badges depends on column badge of table removal_guide.employees',
+);
 
 await pool.query('DROP VIEW removal_reports.badges');
-const done = await migrate();
-// migrated
+assert.equal(await migrate(), 'migrated');
 ```
 
 This applies to newly rendered SQL. A plan that `dbsp apply` already recorded keeps
@@ -100,7 +108,8 @@ its statements.
 - When the diff also changes existing columns, removed enums, extensions and
   sequences go after those changes, so after the new enums, extensions and
   sequences are created. If a new one takes a name that a removed one still holds,
-  PostgreSQL refuses it: make the column changes in a first migration.
+  PostgreSQL refuses it, and the error's hint says to use two migrations: first the
+  column changes and the removal, then the new object.
 - A policy that reads a removed column must be in the plan too. When the schema
   does not declare `policies` for that table, dbsp does not compare them, and
   PostgreSQL refuses the column.
@@ -115,7 +124,9 @@ statement that removes a value from an enum. The comparison reports them as
 `generateMigrationSQL` and `generateDownSQL` throw `DataMigrationRequiredError`,
 with the changes in `changes`. Write that migration by hand, or pass
 `includeDestructive: false` to render the rest without its removals.
-`dbsp apply` and `migratePg` refuse them with the same reason. `dbsp verify` reports
+`dbsp apply` and `migratePg` refuse them with the same reason, except that
+`dbsp apply` follows the directive of a table that the schema marks `adopt` or
+`replace`, and reports its outcome. `dbsp verify` reports
 them as `partition_mismatch` and `enum_value_mismatch`.
 
 ### Partitions
@@ -124,6 +135,10 @@ A partition is removed only when the plan removes all its ancestors too. A live
 partition that the schema does not declare, under a parent that stays, is left
 alone: the comparison reports `undeclared_partition`, which renders no SQL, and
 `dbsp verify` reports it with severity `info`.
+
+A removal that involves partitions locks the tables first. The role that runs it
+needs the right to lock them, for example as their owner: owning only the schema is
+not enough.
 
 A plan never detaches a partition. When it removes a parent and the schema still
 declares one of its partitions, or a partition is in another schema, the drop is
@@ -174,8 +189,9 @@ CREATE TYPE "hr"."shade" AS ENUM ('red', 'blue');
 ```
 
 **DOWN undoes an UP that succeeded, and the database model of the diff must
-describe the database.** If that model omits a table or an extension that already
-exists, the diff creates it, and DOWN then removes the existing one.
+describe the database.** If that model omits an extension that already exists, UP
+succeeds without creating it, and DOWN then removes the existing one. If it omits a
+table that already exists, UP fails: do not run DOWN, it could remove that table.
 
 DOWN does not restore everything:
 

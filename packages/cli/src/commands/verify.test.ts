@@ -270,7 +270,11 @@ describe('verify command live diff integration', () => {
 		expect(process.exitCode).toBe(0);
 	});
 
-	it.each(['enum_value_removal', 'undeclared_partition'] as const)(
+	it.each([
+		'enum_value_removal',
+		'partition_change',
+		'undeclared_partition',
+	] as const)(
 		'escapes the catalogue text of %s for the terminal and keeps it raw in JSON',
 		async (kind) => {
 			const details = 'left \u001b[2J\nas it is';

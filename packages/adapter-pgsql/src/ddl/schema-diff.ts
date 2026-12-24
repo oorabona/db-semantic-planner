@@ -2630,6 +2630,8 @@ function enumColumnTransitions(
 ): readonly EnumColumnTransition[] {
 	const usesEnum = (column: ColumnIR) =>
 		column.originalDbType !== undefined &&
+		// An enum can have the bare name of a built-in type.
+		column.originalPgCatalogTypeName === undefined &&
 		enumReferenceKind(
 			column.originalDbType,
 			enumDef.name,
