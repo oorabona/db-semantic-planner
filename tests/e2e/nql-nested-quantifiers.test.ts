@@ -816,6 +816,39 @@ const CASES: readonly Case[] = [
 		after:
 			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
 	},
+	{
+		label: 'S12 bare left under every',
+		nql: "departments | where every(teams as t, name = 'd1') | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND NOT (departments.name = $1)))',
+		params: ['d1'],
+		rows: [{ id: 100 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S13 outer alias with the name of the inner table, DELETE',
+		nql: 'delete from logs where id in (departments | where some(teams as members, some(members as m, members.id = m.id)) | select id) | select id',
+		sql: 'DELETE FROM nql_nested_quantifiers_e2e.logs WHERE logs.id = ANY (SELECT departments_subq_0.id FROM nql_nested_quantifiers_e2e.departments AS departments_subq_0 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_1 WHERE departments_subq_0.id = teams_exists_1.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_2 WHERE teams_exists_1.id = members_exists_2.team_id AND teams_exists_1.id = members_exists_2.id))) RETURNING logs.id AS id',
+		params: [],
+		rows: [],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S14 outer alias in a body without one',
+		nql: "departments | where some(teams as t, some(members, t.name = 't2' and name = 'y')) | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND teams_exists_0.name = $1 AND members_exists_1.name = $2))',
+		params: ['t2', 'y'],
+		rows: [{ id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S15 bare left, column the binding does not project',
+		nql: 'posts | select writer_id | bind p\np | where some(author as a, id = 10) | select writer_id',
+		refused:
+			"NQL compilation failed: Column 'id' is not projected by NQL binding 'p'. Available columns: writer_id",
+	},
 	// #1886: a select alias of the query is not visible in a quantifier's body.
 	{
 		label: 'H1 select alias',

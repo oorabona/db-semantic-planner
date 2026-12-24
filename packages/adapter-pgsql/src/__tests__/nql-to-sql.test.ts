@@ -5238,14 +5238,22 @@ describe('the row a name reads in an NQL quantifier (#1874)', () => {
 		rows: Readonly<Record<string, string>>,
 	][] = [
 		[(c) => `some(staff, some(badges, ${c}))`, { '': B }],
-		[(c) => `some(staff as s, some(badges, ${c}))`, { '': B }],
-		[(c) => `some(staff, some(badges as b, ${c}))`, { '': E, 'b.': B }],
+		[(c) => `some(staff as s, some(badges, ${c}))`, { '': B, 's.': E }],
+		[
+			(c) => `some(staff, some(badges as b, ${c}))`,
+			{ '': E, 'b.': B, 'employees.': E, 'badges.': B },
+		],
 		[
 			(c) => `some(staff as s, some(badges as b, ${c}))`,
 			{ '': E, 's.': E, 'b.': B },
 		],
 		// The inner alias hides the outer one.
 		[(c) => `some(staff as x, some(badges as x, ${c}))`, { '': E, 'x.': B }],
+		// An alias comes before the name of the table the inner one reaches.
+		[
+			(c) => `some(staff as badges, some(badges as b, ${c}))`,
+			{ '': E, 'badges.': E, 'b.': B },
+		],
 	];
 	/** A condition on the column `N`, and its SQL on the table `T`. */
 	const forms: readonly [condition: string, sql: string][] = [
@@ -5261,7 +5269,12 @@ describe('the row a name reads in an NQL quantifier (#1874)', () => {
 			'T.id = ANY (SELECT badges_subq_2.id FROM badges AS badges_subq_2)',
 		],
 		["Ndata ? 'k'", 'T.data ? $1'],
+		["Nname in '2024-Q1'", 'T.name >= $1 AND T.name < $2'],
 		["Ndata @> '{}'", 'T.data @> $1'],
+		["Ndata <@ '{}'", 'T.data <@ $1'],
+		["json_contains(Ndata, '{}')", 'T.data @> $1'],
+		["json_contained_by(Ndata, '{}')", 'T.data <@ $1'],
+		["json_extract_text(Ndata, 'k') = 'a'", '(T.data ->> $1) = $2'],
 		["Ndata->>'k' = 'a'", '(T.data ->> $1) = $2'],
 		["json_exists(Ndata, 'k')", 'T.data ? $1'],
 		['Nperiod overlaps [2024-01-01, 2024-01-31]', 'T.period && $1'],
@@ -5272,7 +5285,7 @@ describe('the row a name reads in an NQL quantifier (#1874)', () => {
 			it(`reads ${name}column from ${table} in ${body('…')}`, () => {
 				for (const [condition, sql] of forms)
 					expect(sqlOf(body(condition.replace('N', name)))).toBe(
-						`SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM badges AS badges_exists_1 WHERE employees_exists_0.id = badges_exists_1.employee_id AND ${sql.replace('T', table)}))`,
+						`SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM badges AS badges_exists_1 WHERE employees_exists_0.id = badges_exists_1.employee_id AND ${sql.replaceAll('T.', `${table}.`)}))`,
 					);
 			});
 
@@ -5281,6 +5294,8 @@ describe('the row a name reads in an NQL quantifier (#1874)', () => {
 		['s.name', 'name', E, D],
 		['s.name', 's.name', E, E],
 		['name', 'name', D, D],
+		['name', 'employees.name', D, E],
+		['employees.name', 'departments.name', E, D],
 	])('compares %s with %s on their own rows', (left, right, from, to) => {
 		const start =
 			'SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND ';
@@ -5290,20 +5305,75 @@ describe('the row a name reads in an NQL quantifier (#1874)', () => {
 		expect(sqlOf(`some(staff as s, ${left} in (${right}, 'a'))`)).toBe(
 			`${start}(${from}.name = ANY ($1) OR ${from}.name = ${to}.name))`,
 		);
+		expect(sqlOf(`some(staff as s, ${left} not in (${right}, 'a'))`)).toBe(
+			`${start}NOT (${from}.name = ANY ($1) OR ${from}.name = ${to}.name))`,
+		);
+		expect(sqlOf(`some(staff as s, ${left} in (${right}, ${right}))`)).toBe(
+			`${start}(${from}.name = ${to}.name OR ${from}.name = ${to}.name))`,
+		);
 	});
 
-	it('starts a relation path from the row its first name reads', () => {
-		const paths = (left: string) =>
-			sqlOf(`some(staff as s, some(badges as b, ${left} = name))`).slice(
-				'SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM badges AS badges_exists_1 WHERE employees_exists_0.id = badges_exists_1.employee_id AND '
-					.length,
+	it.each([
+		['some(badges as b, some(holder as h, h.name < s.name))', 'h.name'],
+		['some(badges, some(holder, name < s.name))', 'name'],
+	])('names an outer row from two levels below: %s', (body) => {
+		expect(sqlOf(`some(staff as s, ${body})`)).toBe(
+			'SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM badges AS badges_exists_1 WHERE employees_exists_0.id = badges_exists_1.employee_id AND EXISTS (SELECT 1 FROM employees AS employees_exists_2 WHERE badges_exists_1.employee_id = employees_exists_2.id AND employees_exists_2.name < employees_exists_0.name)))',
+		);
+	});
+
+	it.each(['teams', 'marks'])(
+		'reads a binding a path reaches before the write between them: %s',
+		(relation) => {
+			// `flags` is a binding of the statement, reached from an outer row by a
+			// relation that can have the name of its own table.
+			const program = createOrm({
+				schema: schema({
+					departments: { id, name: 'text' },
+					teams: {
+						id,
+						department_id: ref('departments', {
+							as: 'department',
+							inverse: 'staffed',
+						}),
+					},
+					members: { id, team_id: 'integer' },
+					flags: {
+						id,
+						team_id: ref('teams', { as: 'flagged', inverse: relation }),
+					},
+					logs: { id },
+				}),
+				adapter: createPgCompileOnlyAdapter(),
+			}).nql([
+				`members | select id, team_id | bind flags
+update members set team_id = 201 where id = 300 | select id | bind changed
+departments | where some(staffed as t, some(department as d, t.${relation}.id = 300)) | select id | bind chosen
+insert into logs from chosen | select id`,
+			] as unknown as TemplateStringsArray);
+			expect(program.dump().sql).toBe(
+				'WITH flags(id, team_id) AS (SELECT NULL::integer AS id, NULL::integer AS team_id WHERE false), __dbsp_write_source_1 AS (SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE teams_exists_0.department_id = departments_exists_1.id AND EXISTS (SELECT 1 FROM flags AS flags_exists_2 WHERE teams_exists_0.id = flags_exists_2.team_id AND flags_exists_2.id = $1)))) INSERT INTO logs (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 RETURNING logs.id AS id',
 			);
+		},
+	);
+
+	it('starts a relation path from the row its first name reads', () => {
+		const paths = (left: string, right = 'name') =>
+			sqlOf(`some(staff as s, some(badges as b, ${left} = ${right}))`);
+		const start =
+			'SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM badges AS badges_exists_1 WHERE employees_exists_0.id = badges_exists_1.employee_id AND ';
 		const department =
+			start +
 			'EXISTS (SELECT 1 FROM departments AS departments_exists_2 WHERE employees_exists_0.department_id = departments_exists_2.id AND departments_exists_2.name = employees_exists_0.name)))';
 		expect(paths('department.name')).toBe(department);
 		expect(paths('s.department.name')).toBe(department);
+		expect(paths('b.holder.name', 'b.name')).toBe(
+			start +
+				'EXISTS (SELECT 1 FROM employees AS employees_exists_2 WHERE badges_exists_1.employee_id = employees_exists_2.id AND employees_exists_2.name = badges_exists_1.name)))',
+		);
 		expect(paths('b.holder.name')).toBe(
-			'EXISTS (SELECT 1 FROM employees AS employees_exists_2 WHERE badges_exists_1.employee_id = employees_exists_2.id AND employees_exists_2.name = employees_exists_0.name)))',
+			start +
+				'EXISTS (SELECT 1 FROM employees AS employees_exists_2 WHERE badges_exists_1.employee_id = employees_exists_2.id AND employees_exists_2.name = employees_exists_0.name)))',
 		);
 	});
 
@@ -5311,6 +5381,18 @@ describe('the row a name reads in an NQL quantifier (#1874)', () => {
 		[
 			's.data @> data',
 			"Column 'data' cannot be the value of '@>', which is bound as data. Use a literal or a named parameter.",
+		],
+		[
+			's.data <@ data',
+			"Column 'data' cannot be the value of '<@', which is bound as data. Use a literal or a named parameter.",
+		],
+		[
+			'json_contains(s.data, data)',
+			"Column 'data' cannot be the value of json_contains(), which is bound as data. Use a literal or a named parameter.",
+		],
+		[
+			'json_contained_by(s.data, data)',
+			"Column 'data' cannot be the value of json_contained_by(), which is bound as data. Use a literal or a named parameter.",
 		],
 	])('refuses a column where a value is bound: %s', (condition, message) => {
 		expect(() => sqlOf(`some(staff as s, ${condition})`)).toThrow(

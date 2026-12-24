@@ -86,19 +86,28 @@ export function predicateScopes(
 	];
 }
 
-/** The table whose row a condition's `field` starts from. */
-export function predicateFieldTable(
-	node: WhereFieldScope,
+/**
+ * The relations a condition's dotted `field` follows, and the table they start
+ * from. The first name can be that table, except after an alias, which already
+ * chose the row.
+ */
+export function predicateFieldPath(
+	node: WhereFieldScope & { readonly field: string },
 	scopes: readonly PredicateScope[],
-): string {
+): { readonly table: string; readonly relations: readonly string[] } {
 	const [current, ...enclosing] = scopes;
 	if (current === undefined) throw new Error('A condition has no scope.');
-	if (node.fieldScope !== 'outer') return current.table;
 	const scope =
-		node.fieldAlias === undefined
-			? enclosing[0]
-			: enclosing.find((s) => s.alias === node.fieldAlias);
-	return (scope ?? current).table;
+		node.fieldScope !== 'outer'
+			? current
+			: node.fieldAlias === undefined
+				? enclosing[0]
+				: enclosing.find((s) => s.alias === node.fieldAlias);
+	const { table } = scope ?? current;
+	const relations = node.field.split('.').slice(0, -1);
+	if (node.fieldAlias === undefined && relations[0] === table)
+		relations.shift();
+	return { table, relations };
 }
 
 export interface WhereComparisonIntent extends WhereFieldScope {

@@ -104,7 +104,7 @@ import {
 	NQL_BINDING_SUBMITTED_SQL,
 	type NqlBindingProducer,
 	type PredicateScope,
-	predicateFieldTable,
+	predicateFieldPath,
 	predicateScopes,
 	recordCursorCells,
 	resolveDeclaredRelationPath,
@@ -2283,12 +2283,10 @@ function* legacyPredicateSources(
 	if (where === undefined) return;
 	const relationPath = (segments: readonly string[], from = source) =>
 		resolveDeclaredRelationPath(model, from, segments);
-	if ('field' in where && where.field.includes('.')) {
-		const segments = where.field.split('.');
-		const from = predicateFieldTable(where, scopes);
-		if (segments[0] === from) segments.shift();
-		if (segments.length > 1) {
-			const path = relationPath(segments.slice(0, -1), from);
+	if ('field' in where) {
+		const { table, relations } = predicateFieldPath(where, scopes);
+		if (relations.length > 0) {
+			const path = relationPath(relations, table);
 			if (path.ok) for (const hop of path.hops) yield hop.toTable;
 		}
 	}

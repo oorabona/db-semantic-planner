@@ -27,7 +27,7 @@ import {
 	getTrustedNqlRelationFilterFields,
 	isNqlBindingRef,
 	type PredicateScope,
-	predicateFieldTable,
+	predicateFieldPath,
 	predicateScopes,
 } from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
@@ -79,11 +79,9 @@ export function collectPredicateBindings(
 			return path.targetTable;
 		}
 	};
-	if ('field' in where && where.field.includes('.')) {
-		const segments = where.field.split('.');
-		const from = predicateFieldTable(where, scopes);
-		if (segments[0] === from) segments.shift();
-		if (segments.length > 1) recordPath(segments.slice(0, -1), from);
+	if ('field' in where) {
+		const { table, relations } = predicateFieldPath(where, scopes);
+		if (relations.length > 0) recordPath(relations, table);
 	}
 	switch (where.kind) {
 		case 'and':

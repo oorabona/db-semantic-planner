@@ -497,6 +497,21 @@ describe('Column Validation', () => {
 				'users | where some(orders, some(products as p, p.name = email))',
 				"Column 'email' does not exist on table 'orders'. Available columns: id, userId, total, status, createdAt",
 			],
+			[
+				'the alias of an outer quantifier, in a body without one',
+				"users | where some(orders as o, some(products, o.email = 'x'))",
+				"Column 'email' does not exist on table 'orders'. Available columns: id, userId, total, status, createdAt",
+			],
+			[
+				'a bare name after a sub-query, on the same row as before it',
+				"users | where some(orders, some(products as p, p.id in (products | select id) and email = 'x'))",
+				"Column 'email' does not exist on table 'orders'. Available columns: id, userId, total, status, createdAt",
+			],
+			[
+				'a bare name after a nested quantifier, on the same row as before it',
+				"users | where some(orders as o, some(products as p, p.name = 'x') and status = 'x')",
+				"Column 'status' does not exist on table 'users'. Available columns: id, name, email, active, createdAt",
+			],
 		])('validates %s', (_, input, message) => {
 			expect(compile(input, schema).errors.map((e) => e.message)).toEqual([
 				message,

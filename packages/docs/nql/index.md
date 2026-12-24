@@ -1180,17 +1180,22 @@ WHERE EXISTS (
 
 *(3 rows — only departments that have at least one active employee)*
 
-`some(relation, condition)`, `none(…)` and `every(…)` write the same test with a condition of any form. Without an alias,
-a column in the condition belongs to the related row. With an alias, `alias.column` belongs to the related row, and a
-column without the alias belongs to the row the quantifier starts from, on both sides of a comparison. This keeps the
-departments that pay one of their employees more than their own budget:
+`some(relation, condition)`, `none(…)` and `every(…)` write the same test with a condition of several columns or a
+nested quantifier. Without an alias, a column in the condition belongs to the related row. With an alias, `alias.column`
+belongs to the related row, and a column or a relation path without the alias belongs to the row the quantifier starts
+from. This keeps the departments that pay one of their employees more than their own budget:
 
 ```nql
 departments | where some(employees as e, e.salary > budget)
 ```
 
-A quantifier inside another one starts from the row the outer one reached, and can also name that row by the outer
-alias. The condition tests one related row at a time, so an aggregate such as `count(*)` is refused there.
+- With an alias, the right side of a comparison and the members of an `in (…)` list can be columns too. A relation path
+  stays on the left. `like` patterns, `between` bounds and JSON values are data.
+- A quantifier inside another one starts from the row the outer one reached. It can also name that row by the outer
+  alias, whether or not it has an alias of its own.
+- The name of the related table reads the related row, as the alias does, unless it is an outer alias or the table the
+  quantifier starts from.
+- The condition tests one related row at a time, so an aggregate such as `count(*)` is refused there.
 
 ---
 
