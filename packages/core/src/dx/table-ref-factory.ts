@@ -285,7 +285,7 @@ const TABLE_COLUMNS = Symbol('dbsp:table-columns');
  * const sort = columnName(orm.tables.orders, request.query.sort);
  * orm.select('orders').orderBy(sort);
  * orm.select('orders')
- *   .join('customers', { as: 'c', on: eq('c.id', ref('orders.customerId')) })
+ *   .join('customers', { as: 'c', on: eq('c.id', exprRef('orders.customerId')) })
  *   .orderBy(`c.${columnName(orm.tables.customers, name)}`);
  * ```
  */
