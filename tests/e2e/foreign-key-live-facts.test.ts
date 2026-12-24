@@ -3079,7 +3079,7 @@ export default { ...schema({}), model: new ModelIRImpl(new Map(tables.map((table
 			);
 			const { diff, kinds } = await compare();
 			expect(kinds).toEqual(['validate_constraint l', 'validate_constraint p']);
-			expect(renderMigrationSQL(diff).sort()).toEqual([
+			expect([...renderMigrationSQL(diff)].sort()).toEqual([
 				`ALTER TABLE ${target}."l" VALIDATE CONSTRAINT "z_fk";`,
 				`ALTER TABLE ${target}."p" VALIDATE CONSTRAINT "z_fk";`,
 			]);
