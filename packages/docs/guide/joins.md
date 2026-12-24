@@ -527,25 +527,28 @@ in the call of the position:
 | a subquery body, for a column of the enclosing query | `outerRef('a.score')` in its conditions; in the expressions of a scalar body, `exprRef('a.score')` |
 
 The expressions of a scalar subquery body look a qualified name up in the body, then in the enclosing queries. A string
-or a typed column given to its `.orderBy()`, `.groupBy()` or `.distinctOn()` reads the body only. When `users` appears at
-two enclosing levels:
+or a typed column given to its `.orderBy()`, `.groupBy()` or `.distinctOn()` reads the body only. When several enclosing
+queries know the name `users`, each form has its own order:
 
-- `exprRef('users.score')` reads the query whose `FROM` has the name `users` itself, before a nearer one that reads the
+- `exprRef('users.score')` reads the nearest query whose `FROM` emits the name `users`, as an alias or as a table without
+  one. When none does, it reads the nearest query that includes a relation `users`, then the nearest one that reads the
   table under another alias, such as a relation predicate that joins `users` as `reviewer`.
-- `outerRef('users.score')` reads the nearest enclosing query that reads `users`, whatever its alias. In that query it
-  reads the range called `users`, else the only one that reads the table; it is refused when two aliases read it and
-  neither is `users`.
+- `outerRef('users.score')` reads the nearest query that knows the name in any of these ways.
+- `op('@@@', exprRef('users.*'), …)`, a whole row, does the same, except that an outer query whose `FROM` has the name
+  comes before a nearer include.
 
-A name that an include joins, the `include` of a relation predicate too, follows one rule in both: the nearest enclosing
-query that knows the name answers. In that query, `outerRef('mentor.points')` reads the `mentor` that the root includes,
-whatever the order of the includes. When the root includes none and several branches join one, the name is refused and the
-message lists the paths: write `outerRef('manager.mentor.points')`. When one branch joins one, the name reads a joined table
-called `mentor`, under any alias, and without such a table that branch.
+dbsp renames a table that a nested query reads again: in `FROM users AS users_1`, that query does not emit the name `users`.
+Give the ranges distinct aliases, or write the path of an include, and the three forms read the same row.
 
-A whole row, `op('@@@', exprRef('mentor.*'), …)`, follows the same rule. `relationColumn('mentor', 'points', 'points')`
-names a join by its alias or its relation path, so a table called `mentor` that is joined under another alias does not count.
-The paths of includes are `relationColumn('manager.mentor', 'points', 'points')`, whose value is in the `manager.mentor`
-object of the row, and `exprRef('manager.mentor.*')`.
+Inside one query, the name reads the `mentor` that the root includes, whatever the order of the includes. When the root
+includes none and several branches join one, the name is refused and the message lists the paths: write
+`outerRef('manager.mentor.points')`. When a single branch joins one and a table called `mentor` is joined too, write the
+alias of the join or the path of the include. The bare name of a table that is joined twice under other aliases is refused.
+
+`relationColumn('mentor', 'points', 'points')` names a join by its alias or by the relation that it follows
+(`.join('mentor', { as: 'm' })`), then an include by its relation. A table called `mentor` that is joined with `on` under
+another alias does not count. The path of an include is `relationColumn('manager.mentor', 'points', 'points')`, whose value
+is in the `manager.mentor` object of the row.
 
 ```typescript
 import { createOrm, eq, exprRef, schema } from '@dbsp/core';

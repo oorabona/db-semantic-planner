@@ -140,6 +140,15 @@ export class StatementRanges {
 		);
 	}
 
+	/** Whether an include of this statement joins that name. */
+	private includes(name: string): boolean {
+		return this.ranges.some(
+			({ emittedAs, included, path }) =>
+				included &&
+				(emittedAs === name || path === name || relationName(path!) === name),
+		);
+	}
+
 	/** The include of this relation, whose alias may have taken a suffix. */
 	private branch(relation: string): StatementRange | undefined {
 		return this.index.includes.get(relation)?.[0];
@@ -196,8 +205,8 @@ export class StatementRanges {
 
 	/**
 	 * The range and the column a written name reads, or a refusal. Of the
-	 * enclosing queries, one whose FROM or included relation has that very name
-	 * comes before one that reads the table of that name under another alias.
+	 * enclosing queries, one whose FROM has that very name comes first, then one
+	 * that includes it, then one that reads its table under another alias.
 	 */
 	read(
 		name: string,
@@ -207,53 +216,47 @@ export class StatementRanges {
 		readonly binding: RelationBinding | undefined;
 		readonly column: string;
 	} {
-		const statements = [this, ...enclosing];
 		const own = this.split(name);
 		if (own.qualifier === undefined)
 			return { binding: undefined, column: own.column };
 		// A table has no dotted column: the name is a path, joined further out.
+		const isPath = (binding: RelationBinding, column: string) =>
+			column.includes('.') && binding.kind === 'declared-table';
 		const answer = (
-			range: StatementRange,
+			{ binding }: StatementRange,
 			column: string,
-			outer: readonly StatementRanges[],
+			from: number,
 		) => {
-			const further =
-				column.includes('.') && range.binding.kind === 'declared-table'
-					? outer
-							.map((statement) => ({ statement, ...statement.split(name) }))
-							.find(({ qualifier }) => qualifier!.includes('.'))
-					: undefined;
-			return further
-				? {
-						binding: further.statement.find(further.qualifier!)!.binding,
-						column: further.column,
-					}
-				: { binding: range.binding, column };
+			if (isPath(binding, column))
+				for (const statement of enclosing.slice(from)) {
+					const further = statement.split(name);
+					if (!further.qualifier!.includes('.')) continue;
+					const joined = statement.find(further.qualifier!)!.binding;
+					if (!isPath(joined, further.column))
+						return { binding: joined, column: further.column };
+				}
+			return { binding, column };
 		};
 		const local = this.find(own.qualifier);
-		if (local) return answer(local, own.column, enclosing);
+		if (local) return answer(local, own.column, 0);
 		for (const lookup of [
-			(statement: StatementRanges, qualifier: string) => {
-				const range = statement.ranges.find(
-					({ emittedAs, included, path }) =>
-						emittedAs === qualifier ||
-						(included &&
-							(path === qualifier || relationName(path!) === qualifier)),
-				);
-				// Core chose the alias of an include: it may only share the name.
-				return range?.included ? statement.find(qualifier) : range;
-			},
+			(statement: StatementRanges, qualifier: string) =>
+				statement.ranges.find(
+					({ emittedAs, included }) => !included && emittedAs === qualifier,
+				),
+			(statement: StatementRanges, qualifier: string) =>
+				statement.includes(qualifier) ? statement.find(qualifier) : undefined,
 			(statement: StatementRanges, qualifier: string) =>
 				statement.find(qualifier),
 		])
 			for (const [index, statement] of enclosing.entries()) {
 				const { qualifier, column } = statement.split(name);
 				const range = lookup(statement, qualifier!);
-				if (range) return answer(range, column, enclosing.slice(index + 1));
+				if (range) return answer(range, column, index + 1);
 			}
 		throw new Error(
 			invisibleQualifierMessage('Qualifier', own.qualifier, [
-				...new Set(statements.flatMap(({ names }) => names)),
+				...new Set([this, ...enclosing].flatMap(({ names }) => names)),
 			]),
 		);
 	}
@@ -261,9 +264,28 @@ export class StatementRanges {
 	/**
 	 * The range that a whole-row operand (`alias` or `alias.*`) names: an alias
 	 * the caller wrote, an include, the one declared table of that name, else the
-	 * one include of that relation.
+	 * one include of that relation. The nearest query that knows the name answers,
+	 * but the alias of an enclosing FROM comes before a nearer include.
 	 */
-	wholeRow(qualifier: string): StatementRange | undefined {
+	wholeRow(
+		qualifier: string,
+		enclosing: readonly StatementRanges[] = [],
+	): StatementRange | undefined {
+		const statements = [this, ...enclosing];
+		for (const [index, statement] of statements.entries()) {
+			const named = statement.includes(qualifier)
+				? statements
+						.slice(index)
+						.map((outer) => outer.index.written.get(qualifier))
+						.find(Boolean)
+				: undefined;
+			const range = named ?? statement.ownWholeRow(qualifier);
+			if (range) return range;
+		}
+		return undefined;
+	}
+
+	private ownWholeRow(qualifier: string): StatementRange | undefined {
 		const { written, paths, reads } = this.index;
 		return (
 			written.get(qualifier) ??

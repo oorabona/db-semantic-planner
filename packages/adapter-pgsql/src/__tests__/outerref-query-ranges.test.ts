@@ -2374,33 +2374,18 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 	] as const)(
 		'refuses in %s of a scalar body a key of the enclosing query',
 		(_call, by) => {
-			for (const compile of [
-				(body: any) => users().columns(['id', body.asExpr('x')]),
-				(body: any) => users().columns(['id']).where(eq('id', body)),
-			])
-				expect(() =>
-					compile(by(ranges.select('others'), 'users.rootValue')).dump(),
-				).toThrow(
-					new Error(
-						"Qualifier 'users' is not visible in this query. The query reads 'others'.",
-					),
-				);
-			expect(() =>
-				users()
-					.columns([
-						'id',
-						ranges
-							.select('others')
-							.columns(['id'])
-							.orderBy(ranges.tables.users.rootValue as any)
-							.asExpr('x'),
-					])
-					.dump(),
-			).toThrow(
-				new Error(
-					"Qualifier 'users' is not visible in this query. The query reads 'others'.",
-				),
-			);
+			for (const key of ['users.rootValue', ranges.tables.users.rootValue])
+				for (const compile of [
+					(body: any) => users().columns(['id', body.asExpr('x')]),
+					(body: any) => users().columns(['id']).where(eq('id', body)),
+				])
+					expect(() =>
+						compile(by(ranges.select('others'), key)).dump(),
+					).toThrow(
+						new Error(
+							"Qualifier 'users' is not visible in this query. The query reads 'others'.",
+						),
+					);
 		},
 	);
 
@@ -3266,6 +3251,158 @@ describe('a relation path names the range its joins emit', () => {
 			});
 		},
 	);
+
+	/** `site` is a table and a relation; `lead` starts from it. */
+	const crewSites = createOrm({
+		schema: schema({
+			employees: {
+				id,
+				points: 'integer',
+				managerId: self('manager'),
+				siteId: ref('site', { as: 'site', inverse: 'crew' }),
+			},
+			site: {
+				id,
+				points: 'integer',
+				leadId: ref('employees', { as: 'lead', inverse: 'leads' }),
+			},
+			accounts: { id, points: 'integer' },
+			tags: { id, points: 'integer' },
+		}),
+		adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+	});
+	/** A predicate that joins `site.lead` as `lead_1`. */
+	const withLead = (where: any) =>
+		exists('managerOf', {
+			include: { site: { join: 'inner' }, lead: { join: 'inner' } },
+			where,
+		});
+
+	it.each([
+		[
+			'exprRef()',
+			(name: string) =>
+				gt(subquery('site').select(exprRef(name)).asExpr('v') as any, 0),
+			(range: string) => `(SELECT ${range}.points FROM site AS site_2) > $1`,
+			[0],
+		],
+		[
+			'outerRef()',
+			(name: string) =>
+				existsSubquery(
+					crewSites.select('site').where(eq('points', outerRef(name))),
+				),
+			(range: string) =>
+				`EXISTS (SELECT 1 FROM site AS site_sq WHERE site_sq.points = ${range}.points)`,
+			[],
+		],
+		[
+			'outerRef() under two bodies',
+			(name: string) =>
+				existsSubquery(
+					crewSites
+						.select('site')
+						.where(
+							existsSubquery(
+								crewSites.select('tags').where(eq('points', outerRef(name))),
+							),
+						),
+				),
+			(range: string) =>
+				`EXISTS (SELECT 1 FROM site AS site_sq WHERE EXISTS (SELECT 1 FROM tags AS tags_sq WHERE tags_sq.points = ${range}.points))`,
+			[],
+		],
+	] as const)(
+		'reads the whole path of an include beyond a nearer query that joins its beginning, with %s',
+		(_form, body, BODY, params) => {
+			for (const [name, range] of [
+				['site.lead.manager.points', 'manager'],
+				['site.lead.points', 'lead_1'],
+			] as const)
+				expect(
+					crewSites
+						.select('employees')
+						.include('site', none)
+						.include('site.lead', none)
+						.include('site.lead.manager', none)
+						.columns(['id'])
+						.where(withLead(body(name)))
+						.dump(),
+				).toMatchObject({
+					sql: `SELECT employees.id, site.id AS "site.id", site.points AS "site.points", site.lead_id AS "site.leadId", site.id AS __dbsp_presence_site, lead.id AS "site.lead.id", lead.points AS "site.lead.points", lead.manager_id AS "site.lead.managerId", lead.site_id AS "site.lead.siteId", lead.id AS "__dbsp_presence_site.lead", manager.id AS "__dbsp_presence_site.lead.manager" FROM employees LEFT JOIN site AS site ON employees.site_id = site.id LEFT JOIN employees AS lead ON site.lead_id = lead.id LEFT JOIN employees AS manager ON lead.manager_id = manager.id WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_6 JOIN site AS site_1 ON employees_exists_6.site_id = site_1.id JOIN employees AS lead_1 ON site_1.lead_id = lead_1.id WHERE employees.id = employees_exists_6.manager_id AND ${BODY(range)})`,
+					params,
+				});
+		},
+	);
+
+	it.each([
+		[
+			'a column',
+			gt(subquery('tags').select(exprRef('lead.points')).asExpr('v') as any, 0),
+			'(SELECT lead.points FROM tags) > $1',
+			[0],
+		],
+		[
+			'a whole row',
+			gt(subquery('tags').select(matches('lead.*')).asExpr('v') as any, 0),
+			"(SELECT lead.* @@@ 'x' FROM tags) > $1",
+			[0],
+		],
+		[
+			'outerRef(), which reads the nearest query',
+			existsSubquery(
+				crewSites.select('tags').where(eq('points', outerRef('lead.points'))),
+			),
+			'EXISTS (SELECT 1 FROM tags AS tags_sq WHERE tags_sq.points = lead_1.points)',
+			[],
+		],
+	] as const)(
+		'keeps the alias of an outer join before a nearer include of that name: %s',
+		(_form, body, BODY, params) => {
+			expect(
+				crewSites
+					.select('employees')
+					.join('accounts', {
+						as: 'lead',
+						on: eq('employees.id', exprRef('lead.id')),
+					})
+					.columns(['id'])
+					.where(withLead(body))
+					.dump(),
+			).toMatchObject({
+				sql: `SELECT employees.id FROM employees JOIN accounts AS lead ON employees.id = lead.id WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_1 JOIN site AS site ON employees_exists_1.site_id = site.id JOIN employees AS lead_1 ON site.lead_id = lead_1.id WHERE employees.id = employees_exists_1.manager_id AND ${BODY})`,
+				params,
+			});
+		},
+	);
+
+	it('reads the dotted output of a CTE in a body before the path of an outer include', () => {
+		expect(
+			crews
+				.withCte('site')
+				.as(
+					crews
+						.select('tags')
+						.columns(['id', exprRef('score').as('manager.points')]),
+				)
+				.query((db: any) =>
+					db
+						.select('employees')
+						.include('site', none)
+						.include('site.manager', none)
+						.columns([
+							'id',
+							subquery('site')
+								.select(exprRef('site.manager.points'))
+								.asExpr('x'),
+						]),
+				)
+				.dump(),
+		).toMatchObject({
+			sql: 'WITH site AS (SELECT tags.id, score AS "manager.points" FROM tags) SELECT employees.id, (SELECT site_1."manager.points" FROM site AS site_1) AS x, site.id AS "site.id", site.manager_id AS "site.managerId", site.id AS __dbsp_presence_site, manager.id AS "__dbsp_presence_site.manager" FROM employees LEFT JOIN sites AS site ON employees.site_id = site.id LEFT JOIN employees AS manager ON site.manager_id = manager.id',
+			params: [],
+		});
+	});
 
 	describe.each([
 		[

@@ -927,9 +927,15 @@ export function resolveConditionContext(
 					let path = relationsIn(scope, true)?.split(name);
 					found = path?.range ?? matchQualifier(qualifier, scope, true);
 					// A table has no dotted column: the name is a path, joined further out.
-					if (!path && found?.source === 'declared' && parts.length > 1) {
-						for (const outer of enclosing.slice(index + 1))
-							path ??= relationsIn(outer, true)?.split(name);
+					const isPath = (range: ResolvedRange, column: string) =>
+						range.source === 'declared' && column.includes('.');
+					if (found && isPath(found, path?.column ?? parts.join('.'))) {
+						path =
+							enclosing
+								.slice(index + 1)
+								.map((outer) => relationsIn(outer, true)?.split(name))
+								.find((next) => next && !isPath(next.range, next.column)) ??
+							path;
 						found = path?.range ?? found;
 					}
 					if (path) parts.splice(0, parts.length, path.column);

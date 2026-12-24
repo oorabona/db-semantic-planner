@@ -193,8 +193,9 @@ export function namedColumn(
 export function expressionNativeArrayType(
 	column: string,
 	ctx: ExpressionCompilerContext,
+	/** Where the column was found, when its name is not one to resolve. */
+	{ binding, column: nameInBinding } = namedColumn(column, ctx),
 ): string | undefined {
-	const { binding, column: nameInBinding } = namedColumn(column, ctx);
 	const output =
 		binding.outputs?.get(queryLocal(nameInBinding)) ??
 		binding.outputsByLogicalKey?.get(nameInBinding);
@@ -226,8 +227,8 @@ export function expressionNativeArrayType(
 export function expressionHasArrayFamily(
 	column: string,
 	ctx: ExpressionCompilerContext,
+	{ binding, column: name } = namedColumn(column, ctx),
 ): boolean {
-	const { binding, column: name } = namedColumn(column, ctx);
 	const output =
 		binding.outputs?.get(queryLocal(name)) ??
 		binding.outputsByLogicalKey?.get(name);
@@ -443,21 +444,17 @@ export function expressionWholeRowRef(
 	// A range is addressed as `qualifier.*`, never by its bare name, which
 	// PostgreSQL would bind to a same-named column first (#1145). A name that
 	// is no range stays the bare reference the caller wrote.
-	const statements = [
-		ctx.statementRanges ?? NO_RANGES,
-		// A correlated body also reads the ranges of the enclosing queries.
-		...(ctx.enclosingRanges ?? []),
-	];
-	for (const statement of statements) {
-		const range = statement.wholeRow(qualifier);
-		if (range) return sqlColumnRefStar(range.binding.qualifier);
-	}
+	const own = ctx.statementRanges ?? NO_RANGES;
+	// A correlated body also reads the ranges of the enclosing queries.
+	const enclosing = ctx.enclosingRanges ?? [];
+	const range = own.wholeRow(qualifier, enclosing);
+	if (range) return sqlColumnRefStar(range.binding.qualifier);
 	if (explicitStar)
 		throw new Error(
 			invisibleQualifierMessage(
 				'Qualifier',
 				qualifier,
-				statements.flatMap(({ names }) => names),
+				[own, ...enclosing].flatMap(({ names }) => names),
 			),
 		);
 	return sqlColumnRef(queryLocal(qualifier));
