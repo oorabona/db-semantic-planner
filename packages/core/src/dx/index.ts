@@ -97,6 +97,7 @@ export {
 	every,
 	// Relation
 	exists,
+	existsSubquery,
 	gt,
 	gte,
 	inArray,
@@ -119,12 +120,11 @@ export {
 	none,
 	not,
 	notExists,
+	notExistsSubquery,
 	or,
 	rank,
 	// Raw SQL escape hatch
 	raw,
-	rawExists,
-	rawNotExists,
 	// Relation column (select from joined table)
 	relationColumn,
 	rowNumber,
@@ -212,14 +212,12 @@ export {
 // E10: Injectable Logger
 export {
 	defaultLogger,
-	type EmitWarningOptions,
 	emitWarning,
 	getLogger,
 	type Logger,
 	resetLogger,
 	setLogger,
 	silentLogger,
-	type WarningCategory,
 } from './logger.js';
 // Mutation Builders (DX-010, DX-026)
 export {

@@ -314,8 +314,8 @@ for (const predicate of [
 			{ kind: 'subquery', field: 'id', operator: 'eq', subquery: body },
 		],
 		['IN', { kind: 'in', field: 'id', subquery: body }],
-		['rawExists', { kind: 'rawExists', subquery: body }],
-		['rawNotExists', { kind: 'rawNotExists', subquery: body }],
+		['existsSubquery', { kind: 'existsSubquery', subquery: body }],
+		['notExistsSubquery', { kind: 'notExistsSubquery', subquery: body }],
 		[
 			'expression',
 			{
@@ -347,8 +347,11 @@ for (const predicate of [
 		[
 			'deep query',
 			{
-				kind: 'rawExists',
-				subquery: { ...body, where: { kind: 'rawNotExists', subquery: body } },
+				kind: 'existsSubquery',
+				subquery: {
+					...body,
+					where: { kind: 'notExistsSubquery', subquery: body },
+				},
 			},
 		],
 	] as const) {

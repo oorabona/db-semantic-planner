@@ -604,7 +604,6 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 	const o = createOrm({
 		schema: db,
 		adapter: createPgAdapter(pool, { model: db.model }),
-		suppressDxWarnings: true,
 	});
 	const refuseResult = async (
 		execute: () => Promise<unknown>,
@@ -730,7 +729,6 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 				model: cased.model,
 				dbCasing: 'snake_case',
 			}),
-			suppressDxWarnings: true,
 		});
 		query.mockResolvedValueOnce({
 			rows: [['root', [1]]],
@@ -767,7 +765,6 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 				model: cased.model,
 				dbCasing: 'snake_case',
 			}),
-			suppressDxWarnings: true,
 		});
 		query.mockResolvedValueOnce({
 			rows: [['root', 'text']],
@@ -789,7 +786,6 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 		const l = createOrm({
 			schema: local,
 			adapter: createPgCompileOnlyAdapter({ model: local.model }),
-			suppressDxWarnings: true,
 		});
 		expect(
 			l
@@ -1010,7 +1006,6 @@ describe('characterisation: include payloads over a CTE named like their target 
 	const orm = createOrm({
 		schema: db,
 		adapter: createPgCompileOnlyAdapter(),
-		suppressDxWarnings: true,
 	});
 	it("refuses a body's unaliased expression in a star payload", () => {
 		expect(() =>

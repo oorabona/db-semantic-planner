@@ -862,13 +862,12 @@ orm.select('products')
 
 ```typescript
 // doctest: skip — exec-only operation; requires a real PostgreSQL connection (products table not in default preamble schema)
-import { subquery, outerRef } from '@dbsp/core';
+import { eq, gt, outerRef, subquery } from '@dbsp/core';
 
 // Correlated subquery: products with above-average price in their category
 orm.select('products')
   .where(gt('price',
     subquery('products')
-      .select('avgPrice')
       .where(eq('categoryId', outerRef('categoryId')))
       .avg('price')
   ))
@@ -895,14 +894,14 @@ Use a subquery as a computed column in SELECT.
 
 ```typescript
 // doctest: skip — exec-only (uses `await orm.select(...).all()`); see compile-only `.asExpr()` example near the bottom of this file for a runnable variant
-import { subquery, eq } from '@dbsp/core';
+import { eq, outerRef, subquery } from '@dbsp/core';
 
 // Count posts per user as a computed column
 const users = await orm.select('users')
   .columns([
     'id',
     'name',
-    subquery('posts').count().where(eq('authorId', outerRef('id'))).asExpr('post_count')
+    subquery('posts').where(eq('authorId', outerRef('id'))).count().asExpr('post_count')
   ])
   .all();
 // SQL: SELECT id, name, (SELECT count(*) FROM posts WHERE author_id = users.id) AS post_count FROM users
@@ -1361,7 +1360,7 @@ All errors have a `code` property for programmatic handling and a `name` propert
 | `AmbiguousRelationError` | `DBSP_E003` | Strict mode + ambiguous relation |
 | `RelationNotFoundError` | `DBSP_E004` | Requested relation doesn't exist |
 | `InvalidOperationError` | `DBSP_E005` | Malformed operation |
-| `UnsafeOperationError` | `DBSP_E006` | `update()`/`delete()` without WHERE |
+| `UnsafeOperationError` | `DBSP_E006` | `update()`/`delete()` without WHERE, or an update/delete intent given to `PgAdapter` with neither `where` nor `allowAll: true` |
 | `TableNotFoundError` | `DBSP_E007` | Table not in schema |
 | `ColumnNotFoundError` | `DBSP_E008` | Column not on table |
 
@@ -1419,6 +1418,8 @@ console.log(mutationDump.params); // ['Alice', 'alice@example.com']
 Interpolated values are bound as SQL parameters. NQL tag mutations support `.dump()`, `.run()`, and `.all()`; executed tag mutations run the normal mutation hook lifecycle. Use `nqlRaw()` only for trusted NQL structure. See [Named Parameters and Template Binding](../nql/#named-parameters-and-template-binding) and [TypeScript Tag Mutations](../nql/#typescript-tag-mutations) for the detailed binding and mutation contracts.
 
 ### Hierarchy Shortcuts
+
+`parentId` names the self-referencing foreign key to follow, as the column is declared in the schema (`managerId`, not `manager_id`, when the schema says `managerId`). A table with several self-references, such as a manager and a mentor, lists the hierarchy of the column given. `parentId` must be one of the single-column self-referencing foreign keys with a relation in the direction asked; a missing `parentId`, or one that is none of them, is refused with an `InvalidOperationError` that lists them. The traversal can still be refused afterwards, for example on a table with its own `depth` column (#1896).
 
 ```typescript
 // doctest: skip — exec-only operation; listAncestors/listDescendants require a real PostgreSQL connection and an employees table not in default preamble

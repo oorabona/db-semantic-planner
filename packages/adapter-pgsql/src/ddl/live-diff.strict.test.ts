@@ -1,4 +1,4 @@
-import { ModelIRImpl } from '@dbsp/core';
+import { ModelIRImpl, resetLogger, setLogger } from '@dbsp/core';
 import type { ColumnIR, EnumIR, ModelIR, TableIR } from '@dbsp/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -9,7 +9,10 @@ import type { PgAdapter } from '../pgsql-adapter.js';
 import { pgIndexInventory } from '../physical-model/automatic-indexes.js';
 import { createPgPhysicalModel } from '../physical-model/index.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
-import type { CheckConstraintNewEnumValueError as CheckConstraintNewEnumValueErrorType } from './live-diff.js';
+import type {
+	CheckConstraintNewEnumValueError as CheckConstraintNewEnumValueErrorType,
+	ComparePgDatabaseSchemaOptions,
+} from './live-diff.js';
 import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
 import {
 	ExpressionCanonicalizationUnavailableError,
@@ -39,16 +42,22 @@ const {
 } = await import('./live-diff.js');
 
 function comparePgDatabaseSchema(
-	...args: Parameters<typeof comparePgsqlDatabaseSchemaForPhysicalModel>
+	adapter: Parameters<typeof comparePgsqlDatabaseSchemaForPhysicalModel>[0],
+	desired: ModelIR,
+	options: Partial<ComparePgDatabaseSchemaOptions> = {},
 ) {
-	const [adapter, desired, options] = args;
-	if (options?.dbCasing === undefined)
-		return comparePgsqlDatabaseSchemaForPhysicalModel(...args);
-	const { dbCasing, ...physicalOptions } = options;
+	const { dbCasing, ...rest } = options;
+	const physicalOptions = { schema: 'public', ...rest };
+	if (dbCasing === undefined)
+		return comparePgsqlDatabaseSchemaForPhysicalModel(
+			adapter,
+			desired,
+			physicalOptions,
+		);
 	const physical = createPgPhysicalModel({
 		mode: 'logical',
 		model: desired,
-		schema: options.schema ?? 'public',
+		schema: physicalOptions.schema,
 		dbCasing,
 	});
 	return comparePgsqlDatabaseSchemaForPhysicalModel(adapter, physical.model, {
@@ -697,18 +706,41 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 			throw tempError;
 		});
 		const onWarning = vi.fn();
+		const logged = vi.fn();
+		setLogger({ warn: logged });
 
 		const diff = await comparePgDatabaseSchema(adapter, desired, {
 			onWarning,
-		});
+		}).finally(resetLogger);
 
 		expect(mockCanonicalizeExpressionSurfaces).not.toHaveBeenCalled();
 		expect(onWarning).toHaveBeenCalledWith(
 			expect.stringContaining('Could not canonicalize one CHECK constraint'),
 		);
+		expect(logged).not.toHaveBeenCalled();
 		expect(diff.changes.map((change) => change.kind)).toEqual([
 			'drop_check_constraint',
 			'add_check_constraint',
+		]);
+	});
+
+	it('sends a fallback warning to the core logger without a callback', async () => {
+		const { desired, dbModel } = makeCheckFallbackModels();
+		const adapter = makeAdapter(dbModel, async () => {
+			throw tempTablePermissionDeniedError();
+		});
+		const warning = vi.fn();
+		setLogger({ warn: warning });
+		try {
+			await comparePgDatabaseSchema(adapter, desired);
+		} finally {
+			resetLogger();
+		}
+
+		expect(warning.mock.calls).toEqual([
+			[
+				'Warning: Could not canonicalize one CHECK constraint with PostgreSQL; falling back to best-effort raw string comparison. Inspect the warning table and constraint fields for its identity. Reason: permission denied to create temporary tables in database "dbsp_test"',
+			],
 		]);
 	});
 

@@ -11,6 +11,7 @@ import {
 	type ResolvedIncludeNode,
 	type ResolvedJoin,
 	type ResolvedRange,
+	type ResolvedRelationPredicate,
 	type SelectExecution,
 	toColumnList,
 	type WhereIntent,
@@ -96,8 +97,8 @@ function absorbsBody(node: Record<string, unknown>): boolean {
 			'exists',
 			'notExists',
 			'relationFilter',
-			'rawExists',
-			'rawNotExists',
+			'existsSubquery',
+			'notExistsSubquery',
 		].includes(String(node.kind)) ||
 		((node.kind === 'subquery' || node.kind === 'in') &&
 			(node.subquery !== undefined || node.query !== undefined))
@@ -405,7 +406,12 @@ export function resolveReportIncludes(
 			readonly origin?: OriginFrame;
 		};
 	} = {},
-): { readonly execution: SelectExecution; readonly intent: QueryIntent } {
+): {
+	readonly execution: SelectExecution;
+	readonly intent: QueryIntent;
+	/** The predicates of this query and its bodies that read a recursive role. */
+	readonly recursivePredicates: readonly ResolvedRelationPredicate[];
+} {
 	assertSupportedIncludeWhere(
 		intent.include,
 		new Map(
@@ -417,6 +423,8 @@ export function resolveReportIncludes(
 	const nested = options.nested;
 	const allocator =
 		nested?.allocator ?? new RangeAllocator([], options.classifySource);
+	// A body shares its statement's allocator, and reports its own predicates only.
+	const firstRecursive = allocator.recursivePredicates.length;
 	// A body's range is generated in its own SQL scope, after every enclosing
 	// alias and every earlier body alias was reserved.
 	const body =
@@ -1225,8 +1233,8 @@ export function resolveReportIncludes(
 				'exists',
 				'notExists',
 				'relationFilter',
-				'rawExists',
-				'rawNotExists',
+				'existsSubquery',
+				'notExistsSubquery',
 			].includes(String(node.kind)) ||
 			(node.kind === 'subquery' && node.subquery) ||
 			(node.kind === 'in' && node.subquery) ||
@@ -1355,6 +1363,7 @@ export function resolveReportIncludes(
 			...(model !== undefined && { rootsResolved: true as const }),
 		},
 		intent: executable,
+		recursivePredicates: allocator.recursivePredicates.slice(firstRecursive),
 	};
 }
 /** Include decisions retain observations only; resolved authority belongs to execution. */

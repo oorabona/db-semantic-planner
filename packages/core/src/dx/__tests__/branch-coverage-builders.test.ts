@@ -419,23 +419,23 @@ describe('adapter identifier admission for mutation targets', () => {
 // ---------------------------------------------------------------------------
 
 describe('createOrmInstance — ddl.dropIndex branches', () => {
-	it('should throw InvalidOperationError when ddl.dropIndex is called with adapter that has no executeDDL', async () => {
-		// ormWithMock uses createMockAdapter which has no executeDDL
+	it('should throw InvalidOperationError when ddl.dropIndex is called with adapter that has no dropIndex', async () => {
+		// ormWithMock uses createMockAdapter which has no dropIndex
 		await expect(() => ormWithMock.ddl.dropIndex('my_idx')).rejects.toThrow(
 			InvalidOperationError,
 		);
 	});
 
-	it('should use adapter-provided generateDropIndex in ddl.dropIndex when available', async () => {
+	it('should use adapter-provided dropIndex in ddl.dropIndex', async () => {
 		const executeDDL = vi.fn().mockResolvedValue(undefined);
-		const generateDropIndex = vi.fn().mockReturnValue('CUSTOM DROP');
-		const ddlAdapter = makeDDLAdapter({ executeDDL, generateDropIndex });
+		const dropIndex = vi.fn().mockResolvedValue(undefined);
+		const ddlAdapter = makeDDLAdapter({ executeDDL, dropIndex });
 		const orm = createOrm({
 			schema: testSchema,
 			adapter: ddlAdapter as ReturnType<typeof createMockAdapter>,
 		});
 		await orm.ddl.dropIndex('my_idx');
-		expect(generateDropIndex).toHaveBeenCalledOnce();
+		expect(dropIndex).toHaveBeenCalledOnce();
 	});
 });
 

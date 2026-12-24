@@ -2570,54 +2570,58 @@ END $$;`),
 			expect(await rows(types)).toEqual([{ schema: other }]);
 		});
 
-		it('is the type of a column that the same UP adds, with the label it adds', async () => {
-			await executeDdl([
-				`CREATE TYPE public.${shade} AS ENUM ('red')`,
-				`CREATE TABLE public.${shade}_t (id integer)`,
-			]);
-			const side = (values: string[], columns: ColumnIR[]) =>
-				createPgPhysicalModel({
-					mode: 'physical',
-					schema: 'public',
-					model: new ModelIRImpl(
-						new Map([[`${shade}_t`, table(`${shade}_t`, columns)]]),
-						new Map(),
-						new Map([[shade, { name: shade, values, schema: 'public' }]]),
-					),
-				});
-			try {
-				const refusal = await migrate(
-					comparePhysicalSchemata(
-						side(
-							['red', 'blue'],
-							[
-								integer('id'),
-								{
-									name: 'c',
-									type: 'string',
-									nullable: true,
-									originalDbType: shade,
-									originalDbTypeSchema: 'public',
-								},
-							],
-						),
-						side(['red'], [integer('id')]),
-					),
-					shadowed(generatePhysicalMigrationSQL),
-				);
-				expect(
-					await rows(
-						`SELECT n.nspname AS schema, (SELECT array_agg(enumlabel::text ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = t.oid) AS labels, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.${shade}_t') AND attname = 'c' AND atttypid = t.oid) AS used FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typname = '${shade}' ORDER BY 1`,
-					),
-				).toEqual([
-					{ schema: other, labels: ['own'], used: false },
-					{ schema: 'public', labels: ['red', 'blue'], used: true },
+		it.each(['absolute', 'target'] as const)(
+			'is the type of a column that the same UP adds, with the label it adds (%s)',
+			async (scope) => {
+				await executeDdl([
+					`CREATE TYPE public.${shade} AS ENUM ('red')`,
+					`CREATE TABLE public.${shade}_t (id integer)`,
 				]);
-				expect(refusal).toBeUndefined();
-			} finally {
-				await executeDdl([`DROP TABLE public.${shade}_t`]);
-			}
-		});
+				const side = (values: string[], columns: ColumnIR[]) =>
+					createPgPhysicalModel({
+						mode: 'physical',
+						schema: 'public',
+						model: new ModelIRImpl(
+							new Map([[`${shade}_t`, table(`${shade}_t`, columns)]]),
+							new Map(),
+							new Map([[shade, { name: shade, values, schema: 'public' }]]),
+						),
+					});
+				try {
+					const refusal = await migrate(
+						comparePhysicalSchemata(
+							side(
+								['red', 'blue'],
+								[
+									integer('id'),
+									{
+										name: 'c',
+										type: 'string',
+										nullable: true,
+										originalDbType: shade,
+										originalDbTypeSchema: 'public',
+										originalDbTypeSchemaScope: scope,
+									},
+								],
+							),
+							side(['red'], [integer('id')]),
+						),
+						shadowed(generatePhysicalMigrationSQL),
+					);
+					expect(
+						await rows(
+							`SELECT n.nspname AS schema, (SELECT array_agg(enumlabel::text ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = t.oid) AS labels, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.${shade}_t') AND attname = 'c' AND atttypid = t.oid) AS used FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typname = '${shade}' ORDER BY 1`,
+						),
+					).toEqual([
+						{ schema: other, labels: ['own'], used: false },
+						{ schema: 'public', labels: ['red', 'blue'], used: true },
+					]);
+					expect(refusal).toBeUndefined();
+				} finally {
+					await executeDdl([`DROP TABLE public.${shade}_t`]);
+				}
+			},
+		);
 	});
 
 	describe('dependents of a removed object', () => {

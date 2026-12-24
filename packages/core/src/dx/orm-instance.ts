@@ -236,38 +236,29 @@ function buildIndexAPI(
 			await a.executeDDL?.(sql);
 		},
 
-		async drop(name: string, options?: DropIndexOptions): Promise<void> {
-			const a = requireAdapter();
-			if (options?.concurrently) {
-				assertOutsideTransaction(a, 'dropIndex', 'DROP INDEX CONCURRENTLY');
-			}
-			const ddlSchemaName = resolveDDLSchemaName(schemaName, a);
-			const sanitizedOptions = sanitizeDropIndexOptions(options);
-			const scopedDropGenerator = a as Adapter<unknown> & {
-				generateTableDropIndex?: (
-					table: string,
-					name: string,
-					schema: string,
-					options?: DropIndexOptions,
-				) => string;
-			};
-			let sql: string;
-			if (scopedDropGenerator.generateTableDropIndex) {
-				sql = scopedDropGenerator.generateTableDropIndex(
-					tableName,
-					name,
-					ddlSchemaName,
-					sanitizedOptions,
-				);
-			} else if (a.generateDropIndex) {
-				sql = a.generateDropIndex(name, ddlSchemaName, sanitizedOptions);
-			} else {
+		async drop(
+			index: string | IndexInfo,
+			options?: DropIndexOptions,
+		): Promise<void> {
+			if (!adapter?.dropIndex) {
 				throw new InvalidOperationError(
 					'indexes.drop',
-					'indexes.drop() requires an adapter that implements generateDropIndex().',
+					'indexes.drop() requires an adapter that implements dropIndex().',
 				);
 			}
-			await a.executeDDL?.(sql);
+			if (options?.concurrently) {
+				assertOutsideTransaction(
+					adapter,
+					'dropIndex',
+					'DROP INDEX CONCURRENTLY',
+				);
+			}
+			await adapter.dropIndex(
+				index,
+				resolveDDLSchemaName(schemaName, adapter),
+				sanitizeDropIndexOptions(options),
+				tableName,
+			);
 		},
 
 		async list(options?: { namePattern?: string }): Promise<IndexInfo[]> {
@@ -720,13 +711,21 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			const safeMaxDepth = Math.min(rawMaxDepth, MAX_RECURSION_DEPTH);
 
 			// Find the self-referential relation that matches the parent direction
-			const selfRefRelation = findSelfRefRelation(model, table, 'ancestors');
-			if (!selfRefRelation) {
+			const selfRef = findSelfRefRelation(
+				model,
+				table,
+				'ancestors',
+				options.parentId,
+			);
+			if (!selfRef) {
 				throw new InvalidOperationError(
 					'listAncestors',
-					'Table has no self-referential belongsTo/hasOne relation for ancestor traversal',
+					'Table has no single-column self-referential belongsTo/hasOne relation for ancestor traversal',
 				);
 			}
+			if ('refusal' in selfRef)
+				throw new InvalidOperationError('listAncestors', selfRef.refusal);
+			const selfRefRelation = selfRef.relation;
 
 			const nodeIdCol = options.nodeId ?? 'id';
 
@@ -795,13 +794,21 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			const safeMaxDepth = Math.min(rawMaxDepth, MAX_RECURSION_DEPTH);
 
 			// Find the self-referential relation that matches the children direction
-			const selfRefRelation = findSelfRefRelation(model, table, 'descendants');
-			if (!selfRefRelation) {
+			const selfRef = findSelfRefRelation(
+				model,
+				table,
+				'descendants',
+				options.parentId,
+			);
+			if (!selfRef) {
 				throw new InvalidOperationError(
 					'listDescendants',
-					'Table has no self-referential hasMany relation for descendant traversal',
+					'Table has no single-column self-referential hasMany relation for descendant traversal',
 				);
 			}
+			if ('refusal' in selfRef)
+				throw new InvalidOperationError('listDescendants', selfRef.refusal);
+			const selfRefRelation = selfRef.relation;
 
 			const nodeIdCol = options.nodeId ?? 'id';
 
@@ -1196,10 +1203,10 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			 * @param options - Optional DROP INDEX options
 			 */
 			async dropIndex(name: string, options?: DropIndexOptions): Promise<void> {
-				if (!adapter?.executeDDL) {
+				if (!adapter?.dropIndex) {
 					throw new InvalidOperationError(
 						'ddl.dropIndex',
-						'executeDDL() requires an adapter that supports DDL execution.',
+						'ddl.dropIndex() requires an adapter that implements dropIndex().',
 					);
 				}
 				// The table-scoped `.indexes.drop()` refuses this; so must the global
@@ -1216,19 +1223,11 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				// FIND-003: Validate index name and schema before building SQL
 				validateAdapterIdentifier(adapter, name, 'index');
 				const ddlSchemaName = resolveDDLSchemaName(schemaName, adapter);
-				const sanitizedOptions = sanitizeDropIndexOptions(options);
-				if (!adapter.generateDropIndex) {
-					throw new InvalidOperationError(
-						'ddl.dropIndex',
-						'ddl.dropIndex() requires an adapter that implements generateDropIndex().',
-					);
-				}
-				const sql = adapter.generateDropIndex(
+				await adapter.dropIndex(
 					name,
 					ddlSchemaName,
-					sanitizedOptions,
+					sanitizeDropIndexOptions(options),
 				);
-				await adapter.executeDDL(sql);
 			},
 		},
 	};

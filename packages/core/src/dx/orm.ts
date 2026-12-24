@@ -160,24 +160,6 @@ export interface SimplifiedOrmOptions<
 	readonly unsupportedFeatures?:
 		| UnsupportedFeatureBehavior
 		| FeatureBehaviorConfig;
-
-	/**
-	 * Suppress `'dx'` warnings for this ORM instance (#159). dbsp emits none
-	 * today, so the option currently has no effect.
-	 *
-	 * Deliberately DX-only (not `WarningCategory[]`): `'runtime'` warnings
-	 * (raw-SQL usage) are emitted by the adapter's compiler, which has no
-	 * per-ORM-instance context, so a `'runtime'` entry here would silently
-	 * do nothing. `'runtime'` warnings are controlled only by the adapter's
-	 * `NODE_ENV` gate and the global logger (e.g. `silentLogger`) — not by
-	 * `DBSP_SUPPRESS_DX_WARNINGS` or this option.
-	 *
-	 * @example
-	 * ```typescript
-	 * const orm = createOrm({ schema, adapter, suppressDxWarnings: true });
-	 * ```
-	 */
-	readonly suppressDxWarnings?: boolean;
 }
 
 const snapshotTables = new WeakMap<ModelIR, object>();

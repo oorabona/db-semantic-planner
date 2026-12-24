@@ -5,7 +5,8 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { ExpressionRef } from './expressions.js';
+import { InvalidOperationError } from './errors.js';
+import { ExpressionRef, ref as exprRef, fn, literal } from './expressions.js';
 import { objectToWhereIntent } from './object-filter.js';
 import {
 	isSubqueryExpression,
@@ -656,12 +657,162 @@ describe('edge cases', () => {
 		});
 	});
 
-	it('should use aggregate select even when explicit select was set', () => {
-		const expr = subquery('products').select('some_field').sum('total');
-		// Aggregate overrides explicit select
-		expect(expr.intent.select).toEqual({
+	it.each([
+		['max', () => subquery('scores').select('id').max('score'), "'id'"],
+		['min', () => subquery('scores').select('id').min('score'), "'id'"],
+		['sum', () => subquery('scores').select('id').sum('score'), "'id'"],
+		['avg', () => subquery('scores').select('id').avg('score'), "'id'"],
+		['count', () => subquery('scores').select('id').count('score'), "'id'"],
+		[
+			'max',
+			() =>
+				subquery('scores')
+					.select(fn('abs', exprRef('score')))
+					.max('score'),
+			'an expression',
+		],
+		[
+			'max',
+			() => subquery('scores').select(exprRef('users.score')).max('score'),
+			"'users.score'",
+		],
+		[
+			'max',
+			() => subquery('scores').select(exprRef('id')).max('score'),
+			"'id'",
+		],
+		[
+			'max',
+			() =>
+				subquery('scores')
+					.select('id')
+					.where({
+						kind: 'comparison',
+						field: 'userId',
+						operator: 'eq',
+						value: outerRef('id'),
+					})
+					.max('score'),
+			"'id'",
+		],
+		[
+			'max',
+			() => subquery('scores').select('posts.score').max('users.score'),
+			"'posts.score'",
+			'users.score',
+		],
+		[
+			'max',
+			() => subquery('scores').select(literal(0)).max('score'),
+			'an expression',
+		],
+		[
+			'max',
+			() =>
+				subquery('scores')
+					.select(new ExpressionRef({ kind: 'column', column: 'id' }))
+					.max('score'),
+			"'id'",
+		],
+	])(
+		'refuses %s of a column other than the selected one (#1475)',
+		(name, build, selected, field = 'score') => {
+			expect(build).toThrowError(InvalidOperationError);
+			expect(build).toThrowError(
+				expect.objectContaining({
+					code: 'DBSP_E005',
+					message: `Invalid ${name}: subquery('scores') selects ${selected} and aggregates '${field}', but an aggregate replaces the selection. Drop .select() and aggregate a column of 'scores'.`,
+				}),
+			);
+		},
+	);
+
+	it.each([
+		['its name', () => subquery('scores').select('score').max('score')],
+		[
+			'its qualified name',
+			() => subquery('scores').select('scores.score').max('score'),
+		],
+		[
+			'a reference',
+			() => subquery('scores').select(exprRef('score')).max('score'),
+		],
+		['a star', () => subquery('scores').select('*').max('score')],
+		[
+			'its name, and aggregated by its qualified name',
+			() => subquery('scores').select('score').max('scores.score'),
+			'scores.score',
+		],
+		[
+			'its qualified name, and aggregated by it',
+			() => subquery('scores').select('scores.score').max('scores.score'),
+			'scores.score',
+		],
+		[
+			'a column expression',
+			() =>
+				subquery('scores')
+					.select(new ExpressionRef({ kind: 'column', column: 'score' }))
+					.max('score'),
+		],
+	])(
+		'aggregates a column selected by %s (#1475)',
+		(_name, build, field = 'score') => {
+			expect(build().intent.select).toEqual({
+				type: 'aggregate',
+				aggregates: [{ function: 'max', field }],
+			});
+		},
+	);
+
+	it.each([
+		[
+			'count() after a column',
+			() => subquery('scores').select('id').count(),
+			'*',
+		],
+		[
+			"count('*') after a column",
+			() => subquery('scores').select('id').count('*'),
+			'*',
+		],
+		[
+			'count() after an expression',
+			() =>
+				subquery('scores')
+					.select(fn('abs', exprRef('score')))
+					.count(),
+			'*',
+		],
+		[
+			'count of the selected column',
+			() => subquery('scores').select('id').count('id'),
+			'id',
+		],
+	])('accepts %s (#1475)', (_name, build, field) => {
+		expect(build().intent.select).toEqual({
 			type: 'aggregate',
-			aggregates: [{ function: 'sum', field: 'total' }],
+			aggregates: [{ function: 'count', field }],
+		});
+	});
+
+	it.each([
+		['sum', () => subquery('scores').select('score').sum('score')],
+		['avg', () => subquery('scores').select('score').avg('score')],
+		['min', () => subquery('scores').select('score').min('score')],
+	])('builds %s of the selected column (#1475)', (name, build) => {
+		expect(build().intent.select).toEqual({
+			type: 'aggregate',
+			aggregates: [{ function: name, field: 'score' }],
+		});
+	});
+
+	it('keeps the selection of a builder that an aggregate was read from', () => {
+		const base = subquery('sales').select('amount');
+		base.sum('amount');
+		expect(base.build().intent.select).toEqual({
+			type: 'fields',
+			fields: ['amount'],
 		});
 	});
 });
