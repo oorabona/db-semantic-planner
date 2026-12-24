@@ -52,7 +52,7 @@ import {
 } from '../physical-model/automatic-indexes.js';
 import type { PgPhysicalModel } from '../physical-model/index.js';
 import { resolvePgAutomaticIndexes } from '../physical-model/index.js';
-import { observedPgConstraints } from '../physical-model/observed-constraints.js';
+import { observedPgUniqueConstraintsByTable } from '../physical-model/observed-constraints.js';
 import { DBSP_META_SCHEMA, DBSP_TRANSITION_RUN_TABLE } from './constants.js';
 import {
 	createPgExecutionContract,
@@ -305,11 +305,14 @@ export async function planPgTransitionRun(
 		transitionIndexView(physical.model, automatic),
 		observedForeignKeyView(
 			physical.model,
-			transitionIndexView(
-				withObservedUniqueConstraints(current),
-				[],
-				false,
-				inventory === undefined ? [] : automatic,
+			observedUniqueConstraintView(
+				transitionIndexView(
+					current,
+					[],
+					false,
+					inventory === undefined ? [] : automatic,
+				),
+				observedPgUniqueConstraintsByTable(current),
 			),
 			pgLiveForeignKeyFacts(current) ?? [],
 			schema,
@@ -398,23 +401,17 @@ export async function planPgTransitionRun(
 }
 
 /** The live constraints in the field where the comparator reads the declared ones. */
-function withObservedUniqueConstraints(model: ModelIR): ModelIR {
-	const observed = observedPgConstraints(model)?.unique ?? [];
-	if (observed.length === 0) return model;
-	return {
-		...model,
-		tables: new Map(
-			[...model.tables].map(([key, table]) => [
-				key,
-				{
-					...table,
-					uniqueConstraints: observed.filter(
-						(constraint) => constraint.table === table.name,
-					),
-				},
-			]),
-		),
-	};
+function observedUniqueConstraintView(
+	model: ModelIR,
+	observed: ReturnType<typeof observedPgUniqueConstraintsByTable>,
+): ModelIR {
+	const tables = new Map(model.tables);
+	for (const [key, table] of tables) {
+		const uniqueConstraints = observed.get(table.name);
+		if (uniqueConstraints !== undefined)
+			tables.set(key, { ...table, uniqueConstraints });
+	}
+	return { ...model, tables, getTable: (name) => tables.get(name) };
 }
 
 function transitionIndexView(

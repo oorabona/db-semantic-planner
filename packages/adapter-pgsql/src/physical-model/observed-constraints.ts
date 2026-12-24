@@ -94,6 +94,19 @@ function isObservedForeignKey(
 	);
 }
 
+/** The observed UNIQUE constraints of each table that has some, in catalogue order. */
+export function observedPgUniqueConstraintsByTable(
+	model: ModelIR,
+): ReadonlyMap<string, readonly PgObservedUniqueConstraint[]> {
+	const byTable = new Map<string, PgObservedUniqueConstraint[]>();
+	for (const constraint of observedPgConstraints(model)?.unique ?? []) {
+		const group = byTable.get(constraint.table);
+		if (group === undefined) byTable.set(constraint.table, [constraint]);
+		else group.push(constraint);
+	}
+	return byTable;
+}
+
 /** The observed constraints whose table, columns and foreign key are still in the model. */
 export function observedPgConstraints(
 	model: ModelIR,

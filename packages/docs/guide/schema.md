@@ -200,9 +200,14 @@ expect(recreated.slice(2)).toEqual([
 ]);
 ```
 
-A declared constraint that the database lacks is a change to apply. One that differs, that exists under another name, or
-whose columns only have a unique index is reported as a mismatch that names both sides and plans nothing: change the
-declaration or the database yourself.
+A declared constraint that the database lacks is a change to apply. In three cases it is instead reported as a mismatch
+that names both sides and plans nothing:
+
+- the database has a constraint of that name with another definition;
+- it has the same definition under another name, on a constraint that no other declaration already matches;
+- it only has a unique index on these columns, which no index declared in the schema uses or names.
+
+Change the declaration or the database yourself.
 
 A constraint that the database has and the schema does not declare is not reported, so removing a
 declaration does not remove the constraint ([#1784](https://github.com/oorabona/db-semantic-planner/issues/1784)).

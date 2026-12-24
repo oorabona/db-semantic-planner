@@ -1115,6 +1115,16 @@ describe('#1763 declared multi-column UNIQUE constraints against a database (rea
 			live: 'no such constraint but unique indexes on these columns: "pair_a" on ("area", "code"), "pair_b" on ("area", "code") (partial, WHERE (id > 0))',
 		},
 		{
+			title: 'a partial index alone',
+			sql: [`CREATE UNIQUE INDEX pair_a ON ${TABLE} (area, code) WHERE id > 0`],
+			live: 'no such constraint but a unique index on these columns: "pair_a" on ("area", "code") (partial, WHERE (id > 0))',
+		},
+		{
+			title: 'an index that repeats a column',
+			sql: [`CREATE UNIQUE INDEX pair_a ON ${TABLE} (area, code, area)`],
+			live: 'no such constraint but a unique index on these columns: "pair_a" on ("area", "code", "area")',
+		},
+		{
 			title: 'an invalid index',
 			sql: [
 				`CREATE UNIQUE INDEX pair_a ON ${TABLE} (area, code)`,
@@ -1193,7 +1203,9 @@ describe('#1763 declared multi-column UNIQUE constraints against a database (rea
 		const kinds = (diff: ReturnType<typeof compareSchemata>) =>
 			diff.changes.map(({ kind }) => kind);
 		expect(kinds(compareSchemata(declared, snapshot))).toEqual([]);
-		expect(kinds(compareSchemata(declared, declared))).toEqual([]);
+		expect(kinds(compareSchemata(declared, physical(declare([PAIR]))))).toEqual(
+			[],
+		);
 		expect(kinds(compareSchemata(declared, missing))).toEqual([
 			'add_unique_constraint',
 		]);
@@ -1202,6 +1214,77 @@ describe('#1763 declared multi-column UNIQUE constraints against a database (rea
 			undefined,
 		);
 		expect(kinds(compareSchemata(snapshot, missing))).toEqual([]);
+	});
+
+	it('compares explicit empty and false options as absent ones', async () => {
+		await createLive(['CONSTRAINT employees_pair UNIQUE (area, code)']);
+		const explicit = {
+			...PAIR,
+			include: [],
+			nullsNotDistinct: false,
+			deferrable: false,
+			initiallyDeferred: false,
+		};
+		expect(await changesOf(declare([explicit]))).toEqual([]);
+		// A model that does not come from schema() keeps what its author wrote.
+		const model = declare([PAIR]);
+		const employees = model.getTable('employees')!;
+		const written = { ...employees, uniqueConstraints: [explicit] };
+		const tables = new Map([['employees', written]]);
+		expect(
+			await changesOf(
+				Object.assign(Object.create(model) as typeof model, {
+					tables,
+					getTable: (name: string) => tables.get(name),
+				}),
+			),
+		).toEqual([]);
+	});
+
+	it('reads the live constraints from the option first, then from the introspection', async () => {
+		await createLive(['CONSTRAINT employees_pair UNIQUE (area, code)']);
+		const introspected = await (
+			await createPgsqlAdapterForSchema(TARGET)
+		).introspect({ schema: TARGET });
+		const live = (model: typeof introspected) =>
+			createPgPhysicalModel({ mode: 'physical', model, schema: TARGET });
+		// Rebuilt from its named parts, the model loses what introspection recorded beside its tables.
+		const rebuilt = live({
+			tables: introspected.tables,
+			relations: introspected.relations,
+			getTable: (name) => introspected.getTable(name),
+			getRelation: (name) => introspected.getRelation(name),
+			getRelationsFrom: (name) => introspected.getRelationsFrom(name),
+			getRelationsTo: (name) => introspected.getRelationsTo(name),
+			isAmbiguous: (source, target) => introspected.isAmbiguous(source, target),
+		} as typeof introspected);
+		const recorded = live({ ...introspected, extensions: [] });
+		const fact = {
+			...PAIR,
+			table: 'employees',
+			include: [],
+			nullsNotDistinct: false,
+			deferrable: false,
+			initiallyDeferred: false,
+		};
+		const changes = (
+			db: typeof recorded,
+			liveUniqueConstraints?: readonly (typeof fact)[],
+		) =>
+			compareSchemata(
+				physical(declare([PAIR])),
+				db,
+				liveUniqueConstraints === undefined
+					? undefined
+					: { liveUniqueConstraints },
+			).changes.map(({ kind, details }) => ({ kind, details }));
+		expect(changes(rebuilt)).toEqual([addition(DECLARED)]);
+		expect(changes(rebuilt, [fact])).toEqual([]);
+		expect(changes(recorded)).toEqual([]);
+		expect(changes(recorded, [])).toEqual([addition(DECLARED)]);
+		expect(changes(recorded, [{ ...fact, columns: ['code', 'area'] }])).toEqual(
+			[mismatch(DECLARED, 'that name on UNIQUE ("code", "area")')],
+		);
 	});
 
 	it('stops at the address of a re-addressed table, as for its CHECK constraints', async () => {

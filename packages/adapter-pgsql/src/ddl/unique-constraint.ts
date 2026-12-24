@@ -153,7 +153,7 @@ export function compareUniqueConstraints(
 	return { mismatches, missing };
 }
 
-/** Whether an index makes the constraint's key columns unique, in any order. */
+/** Whether an index has the constraint's key columns, in any order: PostgreSQL lets an index repeat one. */
 export function uniqueIndexHolds(
 	index: IndexIR,
 	constraint: PgObservedUniqueConstraint,
@@ -161,7 +161,7 @@ export function uniqueIndexHolds(
 	return (
 		index.unique === true &&
 		!index.expressions?.length &&
-		sameColumnSet(index.columns, constraint.columns)
+		sameColumnSet([...new Set(index.columns)], constraint.columns)
 	);
 }
 

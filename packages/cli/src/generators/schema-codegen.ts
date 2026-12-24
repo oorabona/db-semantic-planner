@@ -12,7 +12,7 @@ import {
 } from '@dbsp/adapter-pgsql';
 import {
 	assertPgExportedForeignKeyNames,
-	observedPgConstraints,
+	observedPgUniqueConstraintsByTable,
 } from '@dbsp/adapter-pgsql/internal';
 import type { ModelIR, TableIR } from '@dbsp/core';
 import {
@@ -834,13 +834,13 @@ function generateTableConstraintCode(
 	>,
 ): string | undefined {
 	const tableBlocks: string[] = [];
-	const observedUnique = observedPgConstraints(model)?.unique ?? [];
+	const observedUnique = observedPgUniqueConstraintsByTable(model);
 	for (const table of model.tables.values()) {
 		const fks = tableLevelForeignKeys(table);
 		const indexes = tableLevelIndexes(table);
 		const uniqueConstraints = [
 			...(table.uniqueConstraints ?? []),
-			...observedUnique.filter((constraint) => constraint.table === table.name),
+			...(observedUnique.get(table.name) ?? []),
 		];
 		if (
 			fks.length === 0 &&
