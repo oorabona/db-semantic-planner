@@ -33,9 +33,11 @@ orm.select('users').include('user_posts').dump();
 orm.select('users').join('posts', { as: 'p', on: eq('users.id', exprRef('p.userId')) }).dump();
 ```
 
-`include('posts')` is refused at `plan()`, before SQL, and the message gives the name to write:
+`include('posts')` is refused at `plan()`, before SQL, and the message gives the relation of the table, with the table and the foreign key column it reads:
 
-> `include('posts'): 'posts' is not a relation of table 'users'. Write 'user_posts', or name this relation 'posts' in the schema with inverse.`
+> `include('posts'): 'posts' is not a relation of table 'users'. Its only relation is 'user_posts' (posts.userId).`
+
+When the table has several relations, the message lists them all.
 
 Declare the name you want to write to make it a relation:
 
