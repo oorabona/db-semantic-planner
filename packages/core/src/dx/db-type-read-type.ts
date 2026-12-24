@@ -4,8 +4,8 @@
  * The adapter decides the value: it reads int8, numeric and their arrays itself
  * and leaves the other types to the parsers of the driver. These maps are the
  * only place where the types say what it does.
- * `tests/e2e/db-type-read-types.test.ts` reads every name from PostgreSQL and
- * fails when a value and its type differ.
+ * `tests/e2e/db-type-read-types.test.ts` reads a value of every name from
+ * PostgreSQL and compares its kind with the one of the map.
  */
 
 import type { JsonValue } from './schema.js';
@@ -142,8 +142,11 @@ type WithoutModifier<S extends string> =
 		? `${Trim<Name>}${Rest}`
 		: S;
 
+/** `pg_catalog.char` is the one-byte type `"char"`, not `char`. */
 type WithoutCatalog<S extends string> = S extends `pg_catalog.${infer Name}`
-	? Name
+	? Name extends `char${'' | '[]' | ' []'}`
+		? S
+		: Name
 	: S;
 
 type WithoutIntervalFields<S extends string> = S extends `interval ${string}`
@@ -170,8 +173,10 @@ export type DbTypeReadType<D extends string, Unknown> = string extends D
 			? DbTypeValues[B]
 			: Unknown;
 
-/** Read types that PostgreSQL also takes in a write. */
-export type WritableReadType<Read> = Exclude<
-	Read,
-	PointValue | (PointValue | null)[]
->;
+/**
+ * Read types that can be written back. A JSON value is not one of them: only a
+ * column whose `type` is JSON has its values encoded as JSON.
+ */
+export type WritableReadType<Read> = [JsonValue[]] extends [Read]
+	? never
+	: Exclude<Read, PointValue | (PointValue | null)[]>;

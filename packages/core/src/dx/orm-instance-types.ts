@@ -251,13 +251,21 @@ type RowToColumnRefs<TTable extends string, TRow, TInputRow> = {
 					?
 							| number
 							| Extract<TRow[K], bigint>
+							| ObjectReadBack<TRow[K], TInputRow[K]>
 							| TextBesideRead<TRow[K], TInputRow[K]>
 					: bigint extends TInputRow[K]
-						? bigint
-						: TRow[K] | TextBesideRead<TRow[K], TInputRow[K]>
+						? bigint | ObjectReadBack<TRow[K], TInputRow[K]>
+						: [TRow[K]] extends [TInputRow[K]]
+							? TRow[K] | TextBesideRead<TRow[K], TInputRow[K]>
+							: Exclude<TInputRow[K], undefined>
 			: TRow[K]
 	>;
 };
+
+/** The JSON values and arrays that are read, when the column also takes them. */
+type ObjectReadBack<Read, Input> = [Read] extends [Input]
+	? Extract<Read, object>
+	: never;
 
 /** `string` when the column is written as text but read as something else. */
 type TextBesideRead<Read, Input> = string extends Input

@@ -168,18 +168,16 @@ const columns = [
 		name: `a${i}`,
 		dbType: `${element}[]`,
 		literal: `{${JSON.stringify(literal)},NULL}`,
-		kind: `${kind}[]`,
+		kind: `[${kind},null]`,
 	})),
 ];
 
 function kindOf(value: unknown): string {
-	if (Array.isArray(value)) {
-		const kinds = new Set(value.filter((v) => v !== null).map(kindOf));
-		return `${[...kinds].join('|')}[]`;
-	}
+	if (value === null) return 'null';
+	if (Array.isArray(value)) return `[${value.map(kindOf).join()}]`;
 	if (value instanceof Date) return 'Date';
 	if (value instanceof Uint8Array) return 'bytes';
-	if (value === null || typeof value !== 'object') return typeof value;
+	if (typeof value !== 'object') return typeof value;
 	if ('toPostgres' in value && 'days' in value) return 'interval';
 	const keys = Object.keys(value).join();
 	return { 'x,y': 'point', 'x,y,radius': 'circle', a: 'json' }[keys] ?? keys;
@@ -231,7 +229,7 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 		expect(read(included as Record<string, unknown>)).toEqual(expected);
 	});
 
-	it('reads every other type of PostgreSQL as its text', async () => {
+	it('finds no parser of the driver for the other types of PostgreSQL', async () => {
 		const pool = await getTestPool();
 		const known = columns
 			.filter(({ dbType }) => !/serial/.test(dbType))
@@ -264,9 +262,10 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 		expectTypeOf<Read<'numeric(10, 2)'>>().toEqualTypeOf<string>();
 		expectTypeOf<Read<'double  precision'>>().toEqualTypeOf<number>();
 		expectTypeOf<Read<'timestamp(3) with time zone'>>().toEqualTypeOf<Date>();
-		expectTypeOf<Read<'interval day to second(3)'>>().toEqualTypeOf<
-			Read<'interval'>
-		>();
+		expectTypeOf<
+			Read<'interval day to second(3)'>
+		>().toEqualTypeOf<IntervalValue>();
+		expectTypeOf<Read<'char[]'>>().toEqualTypeOf<(string | null)[]>();
 		expectTypeOf<Read<'character varying(20)[]'>>().toEqualTypeOf<
 			(string | null)[]
 		>();
@@ -274,6 +273,7 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 			(number | null)[]
 		>();
 		// Names that dbsp does not know, and a type that is not literal.
+		expectTypeOf<Read<'pg_catalog.char[]'>>().toEqualTypeOf<'unknown'>();
 		expectTypeOf<Read<'varchar(20)'>>().toEqualTypeOf<'unknown'>();
 		expectTypeOf<Read<'vector(768)'>>().toEqualTypeOf<'unknown'>();
 		expectTypeOf<Read<'app.int8'>>().toEqualTypeOf<'unknown'>();
@@ -354,6 +354,7 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 			.all();
 		expect(rows.map(({ ownerId }) => ownerId)).toEqual([1, 2, 3]);
 		expect(rows[1]).toEqual({ ...row, ownerId: 2 });
+		expect(rows[2]).toEqual({ ...row, ownerId: 3, v19: '2' });
 		const text = await orm
 			.from(samples)
 			.columns([...written])
@@ -367,19 +368,6 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 			.orderBy('ownerId')
 			.all();
 		expect(text.map(({ ownerId }) => ownerId)).toEqual([1, 2, 3]);
-	});
-
-	it('types a reference by the dbType of the key', () => {
-		const db = schema({
-			big: { id: { type: 'integer', dbType: 'int8', primaryKey: true } },
-			exact: { id: { type: 'integer', dbType: 'numeric', primaryKey: true } },
-			small: { id: { type: 'bigint', dbType: 'int4', primaryKey: true } },
-			links: { big: ref('big'), exact: ref('exact'), small: ref('small') },
-		} as const);
-		const { links } = db.tables;
-		expectTypeOf(links.big._type).toEqualTypeOf<bigint>();
-		expectTypeOf(links.exact._type).toEqualTypeOf<string>();
-		expectTypeOf(links.small._type).toEqualTypeOf<number | string>();
 	});
 
 	it('keeps the type written when the dbType is widened', () => {

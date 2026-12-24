@@ -173,10 +173,15 @@ export type ExpressionLeftOperand = Exclude<
 	string | ColumnRef<string, string, unknown>
 >;
 
+/** An object that is read is compared only when the column also takes it. */
+type ComparableValue<V, TSql> = unknown extends TSql
+	? V
+	: TSql | Exclude<V, object> | Extract<V, Date>;
+
 type ComparisonFilter = {
 	<T extends string, C extends string, V, TSql>(
 		field: ColumnRef<T, C, V, TSql>,
-		value: V | (unknown extends TSql ? never : TSql) | ValueExpression,
+		value: ComparableValue<V, TSql> | ValueExpression,
 	): WhereComparisonIntent;
 	(field: string, value: unknown): WhereComparisonIntent;
 	(field: ExpressionLeftOperand, value: unknown): WhereExpressionIntent;
@@ -335,7 +340,7 @@ export function like(
  */
 export function inArray<T extends string, C extends string, V, TSql>(
 	field: ColumnRef<T, C, V, TSql>,
-	values: readonly (V | (unknown extends TSql ? never : TSql))[],
+	values: readonly ComparableValue<V, TSql>[],
 ): WhereInIntent;
 export function inArray(
 	field: string,

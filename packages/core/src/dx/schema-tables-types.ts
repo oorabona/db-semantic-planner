@@ -9,7 +9,7 @@ import { REF_BRAND } from '@dbsp/types';
  * @since DX-040
  */
 
-import type { DbTypeReadType } from './db-type-read-type.js';
+import type { DbTypeReadType, WritableReadType } from './db-type-read-type.js';
 import type { JsonValue } from './schema.js';
 import type {
 	ColumnRef,
@@ -213,19 +213,6 @@ type ColumnReadOfType<Type, C> = Type extends 'bigint'
 			? StorageReadType<C, MapColumnTypeToTS<Type>>
 			: never;
 
-/** The number type that a key's `dbType` gives, whatever `type` it declares. */
-type ReferencedType<C> = [StorageReadType<C, never>] extends [infer Read]
-	? [Read] extends [never]
-		? ExtractColumnType<C>
-		: [Read] extends [bigint]
-			? 'bigint'
-			: [Read] extends [string]
-				? 'decimal'
-				: [Read] extends [number]
-					? 'integer'
-					: ExtractColumnType<C>
-	: never;
-
 /**
  * The logical types a declaration can take, one per choice: 'missing' when the
  * target is not in the schema, 'unresolved' when the declaration does not say
@@ -239,7 +226,7 @@ type ResolveColumn<
 	? 'unresolved'
 	: C extends RefDefinition
 		? ResolveRef<S, C['target'], C['options'], Depth>
-		: ReferencedType<C>;
+		: ExtractColumnType<C>;
 
 type ResolveInTable<
 	S extends SchemaDefinition,
@@ -415,9 +402,17 @@ type InferColumnReadType<
 		? ColumnReadOfType<ExtractColumnType<C>, C> | NullOf<C>
 		: never;
 
+/** The values of `type`, and those read from `dbType` that can be sent back. */
 type ColumnSqlOfType<Type, C> = Type extends 'decimal'
 	? number
-	: ColumnReadOfType<Type, C> | NullOf<C>;
+	:
+			| (Type extends 'bigint'
+					? JsReadOr<C, bigint>
+					: Type extends SchemaColumnType
+						? MapColumnTypeToTS<Type>
+						: never)
+			| WritableReadType<StorageReadType<C, never>>
+			| NullOf<C>;
 
 type InferColumnSqlType<S extends SchemaDefinition, C> = C extends RefDefinition
 	? InferRefSqlTypeFromSchema<S, C>
