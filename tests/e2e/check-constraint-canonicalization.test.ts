@@ -506,10 +506,12 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 		const flagTwice =
 			"(('a'::character varying)::text = ANY (ARRAY[('a'::character varying)::text, ('b'::character varying)::text]))";
 
+		type ModelIndexes = readonly (readonly [string | undefined, string])[];
+
 		function orders(
 			condition: string,
 			flag: string,
-			indexName: string | undefined = 'orders_open_index',
+			indexes: ModelIndexes = [['orders_open_index', condition]],
 		): ModelIR {
 			return new ModelIRImpl(
 				new Map([
@@ -529,13 +531,11 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 							],
 							primaryKey: 'id',
 							foreignKeys: [],
-							indexes: [
-								{
-									...(indexName === undefined ? {} : { name: indexName }),
-									columns: ['id'],
-									where: condition,
-								},
-							],
+							indexes: indexes.map(([name, where]) => ({
+								...(name === undefined ? {} : { name }),
+								columns: ['id'],
+								where,
+							})),
 							checkConstraints: [
 								{ name: 'orders_status_check', expression: condition },
 							],
@@ -604,8 +604,100 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 
 		it('pairs an index declared without a name by its columns', async () => {
 			await createOrders(once, flagOnce);
-			const desired = orders(authored, flagAuthored, undefined);
+			const desired = orders(authored, flagAuthored, [[undefined, authored]]);
+			const diff = await compare(desired);
+			expect(diff.changes).toEqual([]);
+			expect(
+				diff.matches?.indexes.map(({ declared, live }) => [
+					declared.name,
+					live.name,
+				]),
+			).toEqual([[undefined, 'orders_open_index']]);
+		});
+
+		it('pairs each declared index with its own live index', async () => {
+			await createOrders(authored, flagAuthored);
+			await pool.query(
+				`CREATE INDEX orders_other_index ON ${quoteIdent(SCHEMA)}.orders (id) WHERE ${once}`,
+			);
+			const desired = orders(authored, flagAuthored, [
+				['orders_open_index', authored],
+				['orders_renamed_index', once],
+			]);
 			expect((await compare(desired)).changes).toEqual([]);
+		});
+
+		it('finds no difference when both texts change at the next reading', async () => {
+			const other = authored.replace("'closed'", "'new'");
+			const otherOnce = once.replace('closed', 'new');
+			await createOrders(`${once} OR ${other}`, flagAuthored);
+			const desired = orders(`${authored} OR ${otherOnce}`, flagAuthored);
+			expect((await compare(desired)).changes).toEqual([]);
+		});
+
+		it('still validates a CHECK whose text agrees', async () => {
+			await createOrders(authored, flagAuthored);
+			await pool.query(`
+				ALTER TABLE ${quoteIdent(SCHEMA)}.orders
+					DROP CONSTRAINT orders_status_check,
+					ADD CONSTRAINT orders_status_check CHECK (${once}) NOT VALID`);
+			const diff = await compare(orders(authored, flagAuthored));
+			expect(generateMigrationSQL(diff, { schemaName: SCHEMA })).toEqual([
+				`ALTER TABLE "${SCHEMA}"."orders" VALIDATE CONSTRAINT "orders_status_check";`,
+			]);
+		});
+
+		it('reports a function of the session path that hides a built-in one', async () => {
+			await pool.query(`
+				CREATE FUNCTION ${quoteIdent(SCHEMA)}.lower(text) RETURNS text
+					IMMUTABLE LANGUAGE sql AS 'SELECT $1'`);
+			const builtIn = "pg_catalog.lower(status) = 'open'";
+			const hiding = `${quoteIdent(SCHEMA)}.lower(status) = 'open'`;
+			await createOrders(builtIn, flagAuthored);
+			const { current_database: database } = (
+				await pool.query<{ current_database: string }>(
+					'SELECT current_database()',
+				)
+			).rows[0]!;
+			const sessionPool = new pg.Pool({
+				connectionString: databaseUrlForDatabase(database),
+				options: `-c search_path=${SCHEMA},pg_catalog`,
+			});
+			try {
+				const diff = await comparePgDatabaseSchema(
+					createPgAdapter(sessionPool),
+					orders(hiding, flagAuthored),
+					{ schema: SCHEMA, ignoreUnmanagedExtensions: true },
+				);
+				expect(changeKinds(diff).sort()).toEqual([
+					'add_check_constraint',
+					'create_index',
+					'drop_check_constraint',
+					'drop_index',
+				]);
+			} finally {
+				await sessionPool.end();
+			}
+		});
+
+		it('compares a stored expression without running its functions', async () => {
+			await pool.query(`
+				CREATE FUNCTION ${quoteIdent(SCHEMA)}.is_open(integer) RETURNS boolean
+					IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN true; END'`);
+			await createOrders(
+				`${quoteIdent(SCHEMA)}.is_open(1) AND id > 0`,
+				flagAuthored,
+			);
+			await pool.query(`
+				CREATE OR REPLACE FUNCTION ${quoteIdent(SCHEMA)}.is_open(integer) RETURNS boolean
+					IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''is_open was run''; END'`);
+			const diff = await compare(orders(authored, flagAuthored));
+			expect(changeKinds(diff).sort()).toEqual([
+				'add_check_constraint',
+				'create_index',
+				'drop_check_constraint',
+				'drop_index',
+			]);
 		});
 
 		it('still reports a changed list on each kind of expression', async () => {

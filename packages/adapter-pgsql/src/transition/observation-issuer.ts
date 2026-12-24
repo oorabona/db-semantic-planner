@@ -31,8 +31,8 @@ import {
 	canonicalizeIndexPredicate,
 	deparseIndexPredicate,
 	type PgsqlCanonicalizationScope,
+	renderedChecksAgree,
 	renderedExpressionsAgree,
-	rereadIndexPredicateWith,
 } from '../expression-canonicalizer.js';
 import { validateCheckExpression } from '../validate.js';
 import { stampedClaim, stampedClaimForRequest } from './claim-stamping.js';
@@ -1081,7 +1081,26 @@ function observationScratchScope(
 	const scope: Parameters<typeof canonicalizationScope>[0] = {
 		executeRaw: async <T>(sql: string, parameters?: readonly unknown[]) =>
 			(await executor.query(sql, parameters)).rows as T[],
-		transaction: (fn) => fn(scope),
+		transaction: async (fn) => {
+			const savepoint = quoteIdent(
+				`_dbsp_observation_${++observationSequence}`,
+				'table',
+			);
+			await executor.query(`SAVEPOINT ${savepoint}`);
+			try {
+				const result = await fn(scope);
+				await executor.query(`RELEASE SAVEPOINT ${savepoint}`);
+				return result;
+			} catch (error) {
+				try {
+					await executor.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+					await executor.query(`RELEASE SAVEPOINT ${savepoint}`);
+				} catch (cleanupError) {
+					throw observationDeparseAndCleanupFailure(error, cleanupError);
+				}
+				throw error;
+			}
+		},
 	};
 	return canonicalizationScope(scope);
 }
@@ -1192,15 +1211,12 @@ async function observeIndexPredicateDeparse(
 		}
 		const scope = observationScratchScope(executor);
 		const relation = `${quoteIdent(target.schema, 'schema')}.${quoteIdent(target.table, 'table')}`;
-		const scratch = {
+		const renderedDesired = await canonicalizeIndexPredicate(scope, {
 			table: target.table,
+			predicate: request.detail.expression,
 			likeTable: relation,
 			tempPrefix,
 			options: { schemaName: target.schema },
-		};
-		const renderedDesired = await canonicalizeIndexPredicate(scope, {
-			...scratch,
-			predicate: request.detail.expression,
 		});
 		const catalogCanonical = await deparseIndexPredicate(
 			scope,
@@ -1211,9 +1227,9 @@ async function observeIndexPredicateDeparse(
 		const desiredCanonical =
 			catalogCanonical !== undefined &&
 			(await renderedExpressionsAgree(
-				renderedDesired,
-				catalogCanonical,
-				rereadIndexPredicateWith(scope, scratch),
+				scope,
+				{ text: renderedDesired, table: `${tempPrefix}_table` },
+				{ text: catalogCanonical, table: `${tempPrefix}_table` },
 			))
 				? catalogCanonical
 				: renderedDesired;
@@ -1320,22 +1336,12 @@ async function observeTableCheckDeparse(
 			tempTable,
 			target.constraint,
 		);
-		const rereadCheck = async (clause: string): Promise<string> => {
-			const table = quoteIdent(tempTable, 'table');
-			const constraint = quoteIdent(target.constraint, 'alias');
-			await scope.executeScratchDdl(
-				`ALTER TABLE ${table} DROP CONSTRAINT ${constraint}, ADD CONSTRAINT ${constraint} ${clause}`,
-			);
-			return (
-				await readTempCheckCanonical(executor, tempTable, target.constraint)
-			).expression;
-		};
 		const desiredCanonical =
 			catalogCanonical !== undefined &&
-			(await renderedExpressionsAgree(
-				renderedDesired.expression,
-				catalogCanonical.expression,
-				rereadCheck,
+			(await renderedChecksAgree(
+				scope,
+				{ text: renderedDesired.expression, table: tempTable },
+				{ text: catalogCanonical.expression, table: tempTable },
 			))
 				? catalogCanonical
 				: renderedDesired;

@@ -166,8 +166,11 @@ describe('owned CHECK rendering', () => {
 	});
 
 	it('reports canonical definition and validation state without exposing rendered text', async () => {
+		let readBack = '';
 		const scope = {
 			executeRaw: async (sql: string) => {
+				if (sql.startsWith('CREATE TEMP VIEW')) readBack = sql;
+				if (sql.includes('pg_get_viewdef')) return [{ definition: readBack }];
 				if (sql.includes("current_setting('search_path')"))
 					return [{ search_path: 'app, public' }];
 				if (sql.includes('SELECT pg_catalog.to_regclass'))
@@ -292,6 +295,7 @@ class FakePgClient {
 	readonly canonicalDatabaseExpressions = new Map<string, string>();
 	readonly canonicalDefaults = new Map<string, string>();
 	readonly canonicalPredicates = new Map<string, string>();
+	readonly viewExpressions = new Map<string, string>();
 	canonicalPredicateFallback: string | undefined;
 	canonicalPredicateFromCreateIndex = false;
 	requiredPredicateSearchPathSchema: string | undefined;
@@ -376,6 +380,18 @@ class FakePgClient {
 				throw new Error(`relation "${tempTableName}" already exists`);
 			}
 			this.tempTables.add(tempTableName);
+		}
+		const createViewMatch =
+			/^CREATE TEMP VIEW "([^"]+)" AS SELECT (.+) AS dbsp_expression FROM /u.exec(
+				normalized,
+			);
+		if (createViewMatch)
+			this.viewExpressions.set(createViewMatch[1]!, createViewMatch[2]!);
+		if (normalized.startsWith('SELECT pg_catalog.pg_get_viewdef(')) {
+			const expression = this.viewExpressions.get(String(parameters?.[0]));
+			return fakeQueryResult([
+				{ definition: ` SELECT ${expression} AS dbsp_expression FROM scratch` },
+			]);
 		}
 		const createIndexMatch =
 			/^CREATE INDEX "([^"]+)" ON "([^"]+)" \(\(1\)\) WHERE (.+)$/u.exec(
@@ -3074,7 +3090,6 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 
 	it('keeps a real canonical predicate change as an index replacement', async () => {
 		const client = new FakePgClient();
-		client.canonicalPredicateFromCreateIndex = true;
 		client.canonicalPredicates.set(
 			'"public"."jobs".idx_jobs_active',
 			"((state)::text = 'inactive'::text)",

@@ -2662,7 +2662,8 @@ describe('PostgreSQL schema migration', () => {
 						"status" varchar(255) NOT NULL,
 						CONSTRAINT "${name}_check" CHECK (${once})
 					);
-					CREATE INDEX "${name}_partial" ON "${schema}"."${name}" ("id") WHERE ${once};`);
+					CREATE INDEX "${name}_partial" ON "${schema}"."${name}" ("id") WHERE ${once};
+					ALTER TABLE "${schema}"."${name}" ADD CONSTRAINT "${name}_row" CHECK ("${name}" IS NOT NULL);`);
 				const issuer = createPgObservationIssuer();
 				const context = await readPgObservationContextFromLessor(
 					createPgTransitionLessor(pool),
@@ -2693,6 +2694,22 @@ describe('PostgreSQL schema migration', () => {
 					surface: 'table-check',
 					constraint: `${name}_check`,
 				};
+				// PostgreSQL names the table in a whole-row condition, so the scratch
+				// table cannot read it back.
+				expect(
+					await observe({
+						surface: 'table-check',
+						constraint: `${name}_row`,
+						expression: 'id > 0',
+					}),
+				).toMatchObject({
+					result: {
+						value: {
+							equivalentToCatalog: false,
+							desiredCanonical: 'CHECK ((id > 0))',
+						},
+					},
+				});
 				const index = { surface: 'index-predicate', index: `${name}_partial` };
 				expect(await observe({ ...check, expression: authored })).toMatchObject(
 					{
