@@ -21,6 +21,7 @@ import {
 	param,
 	schema,
 } from '@dbsp/core';
+import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -499,6 +500,8 @@ describe('explain() on the builders', () => {
 				{ Plan: { 'Relation Name': 'employees' } },
 			]);
 			await expect(read.all()).resolves.toEqual(rows);
+			const own = await client.query(`SELECT '[1]'::json AS value`);
+			expect(own.rows).toEqual([{ value: { wrapped: '[1]' } }]);
 		} finally {
 			client.release(true);
 			await pool.end();
@@ -507,15 +510,21 @@ describe('explain() on the builders', () => {
 
 	it('refuses an unknown format given to the adapter itself', async () => {
 		const adapter = await getTestAdapter();
-		const start = await callsMade();
-		const query = {
-			sql: `SELECT n FROM ${SCHEMA}.counted`,
-			parameters: [],
-		} as unknown as CompiledQuery;
-		await expect(
-			adapter.explain?.(query, { analyze: true, format: 'yaml' as never }),
-		).rejects.toThrow('the format is unknown');
-		expect(await callsMade()).toBe(start);
+		const compiled = projectionlessCompiledQuery(
+			{ sql: `SELECT n FROM ${SCHEMA}.counted`, parameters: [] },
+			'The test reads only its plan.',
+		);
+		const query = vi.spyOn(pg.Client.prototype, 'query');
+		try {
+			await expect(
+				adapter.explain?.(compiled, { format: 'yaml' as never }),
+			).rejects.toThrow('the format is unknown');
+			expect(query).not.toHaveBeenCalled();
+			await adapter.explain?.(compiled);
+			expect(query).toHaveBeenCalled();
+		} finally {
+			query.mockRestore();
+		}
 	});
 
 	it('keeps the check all() makes on the cells of an array', async () => {
