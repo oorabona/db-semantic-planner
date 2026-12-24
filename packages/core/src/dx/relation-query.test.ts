@@ -25,13 +25,13 @@ function createTestSchema() {
 			content: 'text',
 			published: 'boolean',
 			flagged: 'boolean',
-			author: ref('users'),
+			author: ref('users', { inverse: 'posts' }),
 		},
 		comments: {
 			id: 'uuid',
 			body: 'text',
 			approved: 'boolean',
-			post: ref('posts'),
+			post: ref('posts', { inverse: 'comments' }),
 			author: ref('users'),
 		},
 	});

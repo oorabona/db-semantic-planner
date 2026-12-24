@@ -618,9 +618,7 @@ function cursorTransport(
 			keepsDistinctness?: true;
 	  }
 	| undefined {
-	const physical = renderColumnDbType(declaration, undefined, {
-		qualifyTargetPublic: true,
-	});
+	const physical = renderColumnDbType(declaration);
 	const { base, isArray } = splitDbType(physical);
 	if (isArray) return undefined;
 	const qualified = splitQualifiedIdentifier(base);

@@ -419,9 +419,9 @@ try {
         // Schema mismatch
         logger.error('Table not found', { table: error.table });
         break;
-      case ErrorCode.AMBIGUOUS_RELATION:
-        // Schema needs explicit relation
-        logger.error('Ambiguous relation', { details: error.message });
+      case ErrorCode.RELATION_NOT_FOUND:
+        // The message names the relations of the table
+        logger.error('Relation not found', { details: error.message });
         break;
       case ErrorCode.EXECUTION_ERROR:
         // Database error
@@ -553,7 +553,7 @@ setLogger({
 | Query count | Queries per second | Anomaly detection |
 | Error rate | Failed queries | > 1% |
 | Pool utilization | `waiting / max` | > 80% |
-| Plan warnings | Ambiguous relations | Any |
+| Plan warnings | Entries of `plan.warnings`, such as an include deeper than `maxIncludeDepth` | Any |
 
 ---
 

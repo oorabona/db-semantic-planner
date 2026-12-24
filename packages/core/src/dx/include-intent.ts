@@ -5,7 +5,7 @@
  * @module include-intent
  */
 
-import type { Mutable } from '@dbsp/types/internal';
+import { findDeclaredRelation, type Mutable } from '@dbsp/types/internal';
 import {
 	type DialectCapabilities,
 	POSTGRESQL_CAPABILITIES,
@@ -13,7 +13,7 @@ import {
 import type { IncludeIntent, IncludeRecursiveOptions } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import { validateRecursiveIncludeStrategy } from '../planner.js';
-import { InvalidOperationError } from './errors.js';
+import { InvalidOperationError, unknownRelationError } from './errors.js';
 import { explicitWhereCondition } from './read-condition.js';
 import type {
 	IncludeOptionsWithRecursive,
@@ -133,16 +133,13 @@ export function parseDotNotationInclude(
 	options?: IncludeOptionsWithRecursive,
 ): IncludeIntent {
 	const parts = path.split('.');
-	if (parts.length === 0) {
-		throw new Error('Invalid include path');
+	const lastPart = parts.at(-1);
+	if (!lastPart || parts.includes('')) {
+		throw new Error('Invalid include path: empty segment');
 	}
 
 	// Build from the end (deepest level) to the beginning
 	// Options apply to the deepest (last) relation
-	const lastPart = parts[parts.length - 1];
-	if (!lastPart) {
-		throw new Error('Invalid include path: empty segment');
-	}
 	let current: IncludeIntent = includeOptionsToIntent(lastPart, options);
 
 	// Work backwards through the path, wrapping each level.
@@ -152,8 +149,7 @@ export function parseDotNotationInclude(
 	// with no join → json_agg strategy → 'a' table not in outer FROM →
 	// the leaf 'b' JOIN ON clause references a table missing from outer FROM.
 	for (let i = parts.length - 2; i >= 0; i--) {
-		const part = parts[i];
-		if (!part) continue;
+		const part = parts[i]!;
 		current =
 			options?.join !== undefined
 				? { relation: part, join: options.join, include: [current] }
@@ -177,13 +173,14 @@ export function validateRecursiveInclude(
 	options: RecursiveIncludeOptions,
 	capabilities: DialectCapabilities = POSTGRESQL_CAPABILITIES,
 ): void {
-	// Get the relation from the model
-	const qualifiedName = `${sourceTable}.${options.via ?? relationName}`;
-	const relation = model.getRelation(qualifiedName);
+	const name = options.via ?? relationName;
+	const relation = findDeclaredRelation(model, sourceTable, name);
 
 	if (!relation) {
-		// Let the planner handle the "relation not found" error
-		return;
+		// A hint may still name the relation: the planner decides. A `via` is the
+		// name itself.
+		if (options.via === undefined) return;
+		throw unknownRelationError(model, sourceTable, name, `include('${name}')`);
 	}
 
 	// Check if direction is provided (INV-2)

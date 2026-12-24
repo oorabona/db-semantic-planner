@@ -11,8 +11,10 @@
 
 import {
 	comparePgDatabaseSchema,
+	createPgAdapter,
 	createPgPhysicalModel,
 	generateMigrationSQL as generatePhysicalMigrationSQL,
+	migratePg,
 } from '@dbsp/adapter-pgsql';
 import {
 	compareSchemata,
@@ -24,8 +26,10 @@ import {
 	eq,
 	getSchemaFromDb,
 	ModelIRImpl,
+	rangeOverlaps,
 	schema,
 } from '@dbsp/core';
+import type { ExtensionIR } from '@dbsp/types';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -237,7 +241,7 @@ DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
 		).toEqual([createEnum, createTable]);
 	});
 
-	it('keeps public custom scalar and array type output unqualified', async () => {
+	it('introspects public custom types by their bare name and generates them with their schema', async () => {
 		const adapter = await createPgsqlAdapterForSchema('public');
 		const publicModel = await adapter.introspect({
 			schema: 'public',
@@ -252,18 +256,159 @@ DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
 		expect(byName.get('state')).toBe(PUBLIC_ENUM_TYPE);
 		expect(byName.get('history')).toBe(`${PUBLIC_ENUM_TYPE}[]`);
 
-		const createEnum = `CREATE TYPE "${PUBLIC_ENUM_TYPE}" AS ENUM ('active', 'inactive');`;
-		const createTable = `CREATE TABLE "${PUBLIC_TABLE}" (
+		const createEnum = `CREATE TYPE "public"."${PUBLIC_ENUM_TYPE}" AS ENUM ('active', 'inactive');`;
+		const createTable = `CREATE TABLE "public"."${PUBLIC_TABLE}" (
   "id" INT4 NOT NULL,
-  "state" ${PUBLIC_ENUM_TYPE} NOT NULL,
-  "history" ${PUBLIC_ENUM_TYPE}[] NOT NULL,
+  "state" "public".${PUBLIC_ENUM_TYPE} NOT NULL,
+  "history" "public".${PUBLIC_ENUM_TYPE}[] NOT NULL,
   CONSTRAINT "pk_${PUBLIC_TABLE}" PRIMARY KEY ("id")
 );`;
+		expect(() => generateDDL(publicModel)).toThrow(
+			'generateDDL requires an explicit schemaName',
+		);
 		expect(
-			generateDDL(publicModel).filter(
+			generateDDL(publicModel, { schemaName: 'public' }).filter(
 				(stmt) => stmt === createEnum || stmt === createTable,
 			),
 		).toEqual([createEnum, createTable]);
+	});
+
+	it('casts a batch to the public type of its column, named with or without its schema', async () => {
+		const pool = await getTestPool();
+		const target = 'dbsp_285_batch_target';
+		const shadow = 'dbsp_285_batch_shadow';
+		const reset = `DROP TABLE IF EXISTS public.${target}; DROP DOMAIN IF EXISTS public.dbsp_285_short; DROP SCHEMA IF EXISTS ${shadow} CASCADE;`;
+		await pool.query(`${reset}
+			CREATE SCHEMA ${shadow};
+			CREATE DOMAIN public.dbsp_285_short AS text;
+			CREATE DOMAIN ${shadow}.dbsp_285_short AS varchar(2);
+			CREATE TABLE public.${target} (id integer PRIMARY KEY, state public.${PUBLIC_ENUM_TYPE} NOT NULL, code public.dbsp_285_short NOT NULL)`);
+		const client = await pool.connect();
+		try {
+			await client.query(`SET search_path = ${shadow}, public`);
+			const introspected = await getSchemaFromDb(
+				await createPgsqlAdapterForSchema('public'),
+				{ schema: 'public', tables: [target] },
+			);
+			const orm = createOrm({
+				schema: introspected,
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					dbCasing: 'snake_case',
+				}),
+			});
+			const batch = (id: number, types: readonly string[]) =>
+				orm.batchValues(
+					[[id], ['active'], ['long']],
+					['id', 'state', 'code'],
+					['integer', ...types],
+				);
+			const insert = (id: number, types: readonly string[]) =>
+				orm.insert(target).from(batch(id, types));
+			const upsert = (id: number, types: readonly string[]) =>
+				orm
+					.upsert(target)
+					.from(batch(id, types))
+					.onConflict(['id'])
+					.doNothing();
+			const bare = [PUBLIC_ENUM_TYPE, 'dbsp_285_short'];
+			const qualified = bare.map((type) => `public.${type}`);
+			const body = (schema: string) =>
+				`INSERT INTO ${target} (id, state, code) SELECT batch.id, batch.state, batch.code FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS ${schema}.${bare[0]}[])) AS state, pg_catalog.unnest(CAST($3 AS ${schema}.${bare[1]}[])) AS code) AS batch`;
+			const nothing = ' ON CONFLICT (id) DO NOTHING';
+			expect(insert(1, bare).dump().sql).toBe(body('"public"'));
+			expect(upsert(1, bare).dump().sql).toBe(`${body('"public"')}${nothing}`);
+			expect(insert(1, qualified).dump().sql).toBe(body('public'));
+			expect(upsert(1, qualified).dump().sql).toBe(
+				`${body('public')}${nothing}`,
+			);
+			for (const foreign of [
+				`${shadow}.dbsp_285_short`,
+				'pg_catalog.dbsp_285_short',
+				'dbsp_285_other',
+			]) {
+				const types = [PUBLIC_ENUM_TYPE, foreign];
+				const refusal = `the batch column 'code' has type ${foreign}, but ${target}.code is public.dbsp_285_short`;
+				expect(() => insert(9, types).dump()).toThrow(refusal);
+				expect(() => upsert(9, types).dump()).toThrow(refusal);
+			}
+			await insert(1, bare).execute();
+			await orm
+				.insert(target)
+				.from(
+					orm.batchValues(
+						[
+							[5, 6],
+							['active', 'inactive'],
+							['kept', 'left'],
+						],
+						['id', 'state', 'code'],
+						['integer', ...bare],
+					),
+				)
+				.where(eq('code', 'kept'))
+				.execute();
+			await upsert(2, bare).execute();
+			await insert(3, qualified).execute();
+			await upsert(4, qualified).execute();
+			// The homonym on the search_path holds two characters and refuses `long`.
+			expect(
+				(
+					await pool.query(
+						`SELECT id, state, code FROM public.${target} ORDER BY id`,
+					)
+				).rows,
+			).toEqual(
+				[1, 2, 3, 4, 5].map((id) => ({
+					id,
+					state: 'active',
+					code: id === 5 ? 'kept' : 'long',
+				})),
+			);
+		} finally {
+			// Discarded, so its search_path cannot reach another test.
+			client.release(true);
+			await pool.query(reset);
+		}
+	});
+
+	it('builds a range value with the public range type of its column', async () => {
+		const pool = await getTestPool();
+		const target = 'dbsp_285_ranges';
+		const shadow = 'dbsp_285_range_shadow';
+		const reset = `DROP TABLE IF EXISTS public.${target}; DROP TYPE IF EXISTS public.dbsp_285_span; DROP SCHEMA IF EXISTS ${shadow} CASCADE;`;
+		await pool.query(`${reset}
+			CREATE SCHEMA ${shadow};
+			CREATE TYPE ${shadow}.dbsp_285_span AS RANGE (subtype = integer);
+			CREATE TYPE public.dbsp_285_span AS RANGE (subtype = integer);
+			CREATE TABLE public.${target} (id integer PRIMARY KEY, span public.dbsp_285_span NOT NULL);
+			INSERT INTO public.${target} VALUES (1, '[1,5)'), (2, '[7,9)')`);
+		const client = await pool.connect();
+		try {
+			await client.query(`SET search_path = ${shadow}, public`);
+			const orm = createOrm({
+				schema: await getSchemaFromDb(
+					await createPgsqlAdapterForSchema('public'),
+					{ schema: 'public', tables: [target] },
+				),
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					dbCasing: 'snake_case',
+				}),
+			});
+			const query = orm
+				.select(target)
+				.columns(['id'])
+				.where(rangeOverlaps('span', { lower: 4, upper: 6 }));
+			expect(query.dump().sql).toBe(
+				`SELECT ${target}.id FROM ${target} WHERE ${target}.span && public.dbsp_285_span($1, $2, '[)')`,
+			);
+			expect(await query.all()).toEqual([{ id: 1 }]);
+		} finally {
+			// Discarded, so its search_path cannot reach another test.
+			client.release(true);
+			await pool.query(reset);
+		}
 	});
 
 	it('uses the bounded column’s comparison context without truncating the parameter', async () => {
@@ -289,6 +434,67 @@ DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
 		).toHaveLength(0);
 	});
 
+	it.each([
+		'dbsp_type_home.shade',
+		'"dbsp_type_home"."shade"',
+		'public.dbsp_type_shade',
+		'"public".dbsp_type_shade',
+	])('creates and keeps a column declared %s', async (dbType) => {
+		const target = 'dbsp_type_home';
+		const pool = await getTestPool();
+		const dropPublicType = () =>
+			pool.query('DROP DOMAIN IF EXISTS public.dbsp_type_shade CASCADE');
+		await dropSchema(target);
+		await dropPublicType();
+		await createSchema(target);
+		try {
+			await pool.query(`CREATE DOMAIN ${target}.shade AS text`);
+			await pool.query('CREATE DOMAIN public.dbsp_type_shade AS text');
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema: target,
+				model: schema({
+					paint: {
+						id: { type: 'integer', primaryKey: true },
+						tint: { type: 'string', dbType },
+					},
+				}).model,
+			});
+			const migrate = async () =>
+				(
+					await migratePg(
+						pool,
+						{ physical },
+						{ mode: 'apply', initialize: 'pristine' },
+					)
+				).kind;
+			expect(await migrate()).toBe('applied');
+			expect(await migrate()).toBe('no-drift');
+			const adapter = await createPgsqlAdapterForSchema(target);
+			const compare = async () =>
+				generatePhysicalMigrationSQL(
+					await comparePgDatabaseSchema(adapter, physical, {}),
+				);
+			expect(await compare()).toEqual([]);
+
+			// A type of the same name in another schema is still a change.
+			await pool.query(`DROP SCHEMA IF EXISTS ${TENANT_SCHEMA}_types CASCADE`);
+			await pool.query(`CREATE SCHEMA ${TENANT_SCHEMA}_types`);
+			const name = dbType.includes('public') ? 'dbsp_type_shade' : 'shade';
+			await pool.query(`CREATE DOMAIN ${TENANT_SCHEMA}_types.${name} AS text`);
+			await pool.query(
+				`ALTER TABLE ${target}.paint ALTER COLUMN tint TYPE ${TENANT_SCHEMA}_types.${name}`,
+			);
+			expect(await compare()).toEqual([
+				`ALTER TABLE "dbsp_type_home"."paint" ALTER COLUMN "tint" TYPE ${dbType};`,
+			]);
+		} finally {
+			await dropSchema(`${TENANT_SCHEMA}_types`);
+			await dropSchema(target);
+			await dropPublicType();
+		}
+	});
+
 	it('converges with or without a declaration of the implicit plpgsql extension', async () => {
 		const target = 'dbsp_implicit_plpgsql';
 		await createSchema(target);
@@ -303,7 +509,7 @@ DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
 			expect(before).toEqual([{ oid: expect.any(Number), extname: 'plpgsql' }]);
 			const otherExtensions =
 				(await adapter.introspect({ schema: target })).extensions ?? [];
-			const desired = (extensions: string[]) =>
+			const desired = (extensions: readonly ExtensionIR[]) =>
 				createPgPhysicalModel({
 					mode: 'logical',
 					schema: target,
@@ -314,9 +520,12 @@ DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
 						{ extensions },
 					).model,
 				});
-			const compare = (extensions: string[]) =>
+			const compare = (extensions: readonly ExtensionIR[]) =>
 				comparePgDatabaseSchema(adapter, desired(extensions));
-			const declared = [...otherExtensions, 'plpgsql'];
+			const declared = [
+				...otherExtensions,
+				{ name: 'plpgsql', schema: 'pg_catalog' },
+			];
 			const statements = generatePhysicalMigrationSQL(await compare(declared));
 			expect(statements).toEqual([
 				'CREATE TABLE "dbsp_implicit_plpgsql"."widgets" (\n  "id" INTEGER NOT NULL,\n  CONSTRAINT "pk_widgets" PRIMARY KEY ("id")\n);',

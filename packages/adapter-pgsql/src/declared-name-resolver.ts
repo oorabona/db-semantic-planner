@@ -22,7 +22,9 @@ export interface DeclaredNameResolver {
 	constraint(table: string, name: string): string | undefined;
 	enum(name: string): string | undefined;
 	/** Resolve an index only when its logical name is unique across the model. */
-	uniqueIndex(name: string): string | undefined;
+	uniqueIndex(
+		name: string,
+	): { readonly name: string; readonly table: string } | undefined;
 }
 
 function requireResolver(
@@ -114,12 +116,27 @@ export function createDeclaredNameResolver(
 	// DDL helper lookup permits a logical index name only when it is unique
 	// across the model. Build that reverse lookup once with the cached physical
 	// model rather than scanning the inventory for every helper call.
-	const uniqueIndexes = new Map<string, string | undefined>();
+	const uniqueIndexes = new Map<
+		string,
+		{ readonly name: string; readonly table: string } | undefined
+	>();
 	const logicalColumns = new Map<string, string>();
 	for (const entry of inventory.entries) {
 		if (entry.logical.kind !== 'index') continue;
 		const seen = uniqueIndexes.has(entry.logical.name);
-		uniqueIndexes.set(entry.logical.name, seen ? undefined : entry.physical);
+		uniqueIndexes.set(
+			entry.logical.name,
+			seen
+				? undefined
+				: {
+						name: entry.physical,
+						table: inventory.get({
+							kind: 'table',
+							schema,
+							name: entry.logical.table,
+						}),
+					},
+		);
 	}
 	for (const entry of inventory.entries) {
 		if (entry.logical.kind !== 'column') continue;

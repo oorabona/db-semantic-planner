@@ -190,7 +190,9 @@ describe('nested exists — fail-closed for undeclared inner relation', () => {
 					}),
 				)
 				.dump();
-		}).toThrow(/no relation 'unknownRelation' is declared on table 'posts'/i);
+		}).toThrow(
+			"exists('unknownRelation'): 'unknownRelation' is not a relation of table 'posts'.",
+		);
 	});
 
 	it('top-level exists with undeclared relation still throws (regression guard)', () => {
@@ -200,7 +202,9 @@ describe('nested exists — fail-closed for undeclared inner relation', () => {
 				.select('users')
 				.where((exists as any)('noSuchTable', {}))
 				.dump();
-		}).toThrow(/no relation 'noSuchTable'.*declared/i);
+		}).toThrow(
+			"exists('noSuchTable'): 'noSuchTable' is not a relation of table 'users'.",
+		);
 	});
 });
 
@@ -463,9 +467,7 @@ describe('nested multi-hop fail-closed for undeclared hops', () => {
 		expect(() =>
 			adapter.compile(planReport(), { model: testSchema.model }),
 		).toThrow(
-			new Error(
-				'relationFilter(["comments","undeclared"]): no relation \'undeclared\' declared on table \'comments\'. Use existsSubquery(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.',
-			),
+			"some('comments.undeclared'): 'undeclared' is not a relation of table 'comments'. Relations: 'post'.",
 		);
 	});
 
@@ -497,7 +499,9 @@ describe('nested multi-hop fail-closed for undeclared hops', () => {
 			);
 		expect(() =>
 			adapter.compile(planReport(), { model: testSchema.model }),
-		).toThrow(/no relation 'undeclared' (?:is )?declared on table 'posts'/i);
+		).toThrow(
+			"some('undeclared'): 'undeclared' is not a relation of table 'posts'.",
+		);
 	});
 
 	it('exists(posts) wrapping inner relationFilter(["comments"]) — fully-declared does not throw (regression)', () => {

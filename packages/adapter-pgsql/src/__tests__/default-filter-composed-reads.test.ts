@@ -486,24 +486,23 @@ describe('a name reads the visible CTE of that name', () => {
 	});
 
 	it.each(['cte', 'lateral'] as const)(
-		'refuses a filtered %s include of the shadowed target until #1196, by role and by table name',
+		'refuses a filtered %s include of the shadowed target until #1196',
 		(strategy) => {
 			const { local, under } = shadowedCte();
 			const refusal =
 				'a default-filtered include of a CTE-shadowed target with the cte or lateral strategy in an include is not supported yet (#1196).';
 			for (const o of [local, local.withSchema('probe')])
-				for (const relation of ['author', 'users'])
-					expect(() =>
-						under(
-							o,
-							true,
-						)(
-							o
-								.select('posts')
-								.include(relation)
-								.withPlanOptions({ defaultIncludeStrategy: strategy }),
-						).dump(),
-					).toThrowError(refusal);
+				expect(() =>
+					under(
+						o,
+						true,
+					)(
+						o
+							.select('posts')
+							.include('author')
+							.withPlanOptions({ defaultIncludeStrategy: strategy }),
+					).dump(),
+				).toThrowError(refusal);
 		},
 	);
 
@@ -709,7 +708,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		});
 	});
 
-	it('filters a relation named by its target table', () => {
+	it('filters a relation scanned by exists()', () => {
 		expect(
 			dumped(
 				underCte(
@@ -717,7 +716,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 						new SubqueryExpression({
 							type: 'select',
 							from: 'entries',
-							where: exists('users'),
+							where: exists('owner'),
 						}),
 					),
 				),
@@ -830,7 +829,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 						new SubqueryExpression({
 							type: 'select',
 							from: 'entries',
-							where: exists('users'),
+							where: exists('owner'),
 						}),
 					),
 				),

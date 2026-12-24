@@ -23,7 +23,7 @@ import {
 	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl, schema } from '@dbsp/core';
-import type { EnumIR, SequenceIR, TableIR } from '@dbsp/types';
+import type { EnumIR, ModelIR, SequenceIR, TableIR } from '@dbsp/types';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -72,7 +72,7 @@ describe('#484 generated DROP guards', () => {
 	async function compare(
 		tables: readonly TableIR[] = [],
 		enums?: Map<string, EnumIR>,
-		extensions?: readonly string[],
+		extensions?: ModelIR['extensions'],
 		sequences?: Map<string, SequenceIR>,
 	) {
 		const physical = createPgPhysicalModel({
@@ -178,7 +178,7 @@ describe('#484 generated DROP guards', () => {
 		const diff = await compare(
 			[],
 			enumModel,
-			['dbsp_484_unapplied_ext'],
+			[{ name: 'dbsp_484_unapplied_ext', schema: 'public' }],
 			new Map([['unapplied_seq', { name: 'unapplied_seq' }]]),
 		);
 		const down = generatePhysicalDownSQL(diff, { includeDestructive: true });

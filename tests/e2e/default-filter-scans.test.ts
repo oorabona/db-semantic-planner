@@ -799,10 +799,10 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 				exists('group', { include: { owner: { join: 'inner' } } }),
 		},
 		{
-			name: 'C1 target-table synonym',
+			name: 'C1 exists() on a relation',
 			model: scoped,
 			bodyTable: 'entries',
-			condition: () => exists('users'),
+			condition: () => exists('owner'),
 		},
 		{
 			name: 'S1 some() over an enclosing range',

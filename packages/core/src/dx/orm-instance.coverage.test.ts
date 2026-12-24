@@ -48,7 +48,7 @@ describe('orm.transaction() promise contract', () => {
 			throw boom;
 		};
 
-		const orm = createOrmInstance(model, false, undefined, adapter);
+		const orm = createOrmInstance(model, undefined, adapter);
 
 		// The point: a `.catch()` must see it. A synchronous throw would sail past.
 		let caught: unknown;
@@ -71,7 +71,7 @@ describe('orm.transaction() promise contract', () => {
 		});
 		adapter.transaction = () => adapterPromise as Promise<undefined>;
 
-		const orm = createOrmInstance(model, false, undefined, adapter);
+		const orm = createOrmInstance(model, undefined, adapter);
 		const returned = orm.transaction(async () => undefined);
 
 		// Not merely "resolves to the same value" — the SAME object. An async wrapper
@@ -179,37 +179,31 @@ describe('orm-instance coverage', () => {
 
 	describe('createOrmInstance - basic creation', () => {
 		it('should create ORM with minimal options', () => {
-			const orm = createOrmInstance(model, false, {});
+			const orm = createOrmInstance(model, {});
 			expect(orm).toBeDefined();
-			expect(orm.strictMode).toBe(false);
-		});
-
-		it('should create ORM with strictMode enabled', () => {
-			const orm = createOrmInstance(model, true, {});
-			expect(orm.strictMode).toBe(true);
 		});
 
 		it('should create ORM without adapter', () => {
-			const orm = createOrmInstance(model, false, {});
+			const orm = createOrmInstance(model, {});
 			expect(orm.select).toBeDefined();
 			expect(orm.insert).toBeDefined();
 		});
 
 		it('should create ORM with adapter', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			expect(orm.withSchema).toBeDefined();
 		});
 
 		it('should create ORM with schemaName', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter, 'tenant_123');
+			const orm = createOrmInstance(model, {}, adapter, 'tenant_123');
 			expect(orm).toBeDefined();
 		});
 
 		it('should create ORM with dialectCapabilities', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter, undefined, {
+			const orm = createOrmInstance(model, {}, adapter, undefined, {
 				supportsReturning: true,
 				supportsSchemas: true,
 				supportsRecursiveCTE: true,
@@ -228,7 +222,6 @@ describe('orm-instance coverage', () => {
 			const schemaDefinition = { users: { id: 'uuid' } };
 			const orm = createOrmInstance(
 				model,
-				false,
 				{},
 				adapter,
 				undefined,
@@ -242,7 +235,6 @@ describe('orm-instance coverage', () => {
 			const adapter = createMockAdapter();
 			const orm = createOrmInstance(
 				model,
-				false,
 				{},
 				adapter,
 				undefined,
@@ -257,7 +249,6 @@ describe('orm-instance coverage', () => {
 			const adapter = createMockAdapter();
 			const orm = createOrmInstance(
 				model,
-				false,
 				{},
 				adapter,
 				undefined,
@@ -274,7 +265,6 @@ describe('orm-instance coverage', () => {
 			const hookStore = new Map();
 			const orm = createOrmInstance(
 				model,
-				false,
 				{},
 				adapter,
 				undefined,
@@ -292,7 +282,6 @@ describe('orm-instance coverage', () => {
 			const onHookError = vi.fn();
 			const orm = createOrmInstance(
 				model,
-				false,
 				{},
 				adapter,
 				undefined,
@@ -310,7 +299,6 @@ describe('orm-instance coverage', () => {
 			const adapter = createMockAdapter();
 			const orm = createOrmInstance(
 				model,
-				false,
 				{},
 				adapter,
 				undefined,
@@ -329,7 +317,7 @@ describe('orm-instance coverage', () => {
 	describe('withSchema', () => {
 		it('should create schema-scoped ORM', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const scoped = orm.withSchema('tenant_123');
 			expect(scoped).toBeDefined();
 		});
@@ -337,7 +325,7 @@ describe('orm-instance coverage', () => {
 		it('should validate schema name via adapter', () => {
 			const adapter = createMockAdapter();
 			const validateSpy = vi.spyOn(adapter, 'validateIdentifier');
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			orm.withSchema('tenant_123');
 			expect(validateSpy).toHaveBeenCalledWith('tenant_123', 'schema');
 		});
@@ -345,7 +333,7 @@ describe('orm-instance coverage', () => {
 		it('should call adapter.withSchema', () => {
 			const adapter = createMockAdapter();
 			const withSchemaSpy = vi.spyOn(adapter, 'withSchema');
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			orm.withSchema('tenant_123');
 			expect(withSchemaSpy).toHaveBeenCalledWith('tenant_123');
 		});
@@ -356,7 +344,6 @@ describe('orm-instance coverage', () => {
 			const onHookError = vi.fn();
 			const orm = createOrmInstance(
 				model,
-				true,
 				{},
 				adapter,
 				undefined,
@@ -368,13 +355,12 @@ describe('orm-instance coverage', () => {
 				onHookError,
 			);
 			const scoped = orm.withSchema('tenant_123');
-			expect(scoped.strictMode).toBe(true);
 		});
 	});
 
 	describe('listAncestors', () => {
 		it('should throw if no adapter', async () => {
-			const orm = createOrmInstance(model, false, {});
+			const orm = createOrmInstance(model, {});
 			await expect(
 				orm.listAncestors('categories', 'node-1', { nodeId: 'id' }),
 			).rejects.toThrow('listAncestors() requires an adapter');
@@ -382,7 +368,7 @@ describe('orm-instance coverage', () => {
 
 		it('should throw if table is not self-referential', async () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			await expect(
 				orm.listAncestors('users', 'user-1', { nodeId: 'id' }),
 			).rejects.toThrow(InvalidOperationError);
@@ -390,7 +376,7 @@ describe('orm-instance coverage', () => {
 
 		it('should accept options with nodeId', () => {
 			// Just test that the options are accepted without throwing during setup
-			const orm = createOrmInstance(model, false, {});
+			const orm = createOrmInstance(model, {});
 			// The promise will reject without adapter, but we're only testing that
 			// the function accepts the options without a sync throw
 			const promise = orm.listAncestors('categories', 'node-1', {
@@ -404,7 +390,7 @@ describe('orm-instance coverage', () => {
 		});
 
 		it('should accept options with maxDepth', () => {
-			const orm = createOrmInstance(model, false, {});
+			const orm = createOrmInstance(model, {});
 			const promise = orm.listAncestors('categories', 'node-1', {
 				maxDepth: 50,
 			});
@@ -415,7 +401,7 @@ describe('orm-instance coverage', () => {
 		});
 
 		it('should throw error with correct operation name', async () => {
-			const orm = createOrmInstance(model, false, {});
+			const orm = createOrmInstance(model, {});
 			try {
 				await orm.listAncestors('categories', 'node-1', {});
 			} catch (error) {
@@ -427,7 +413,7 @@ describe('orm-instance coverage', () => {
 
 	describe('listDescendants', () => {
 		it('should throw if no adapter', async () => {
-			const orm = createOrmInstance(model, false, {});
+			const orm = createOrmInstance(model, {});
 			await expect(
 				orm.listDescendants('categories', 'node-1', { nodeId: 'id' }),
 			).rejects.toThrow('listDescendants() requires an adapter');
@@ -435,14 +421,14 @@ describe('orm-instance coverage', () => {
 
 		it('should throw if table is not self-referential', async () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			await expect(
 				orm.listDescendants('users', 'user-1', { nodeId: 'id' }),
 			).rejects.toThrow(InvalidOperationError);
 		});
 
 		it('should accept options with nodeId', () => {
-			const orm = createOrmInstance(model, false, {});
+			const orm = createOrmInstance(model, {});
 			const promise = orm.listDescendants('categories', 'node-1', {
 				nodeId: 'customId',
 			});
@@ -453,7 +439,7 @@ describe('orm-instance coverage', () => {
 		});
 
 		it('should accept options with maxDepth', () => {
-			const orm = createOrmInstance(model, false, {});
+			const orm = createOrmInstance(model, {});
 			const promise = orm.listDescendants('categories', 'node-1', {
 				maxDepth: 50,
 			});
@@ -464,7 +450,7 @@ describe('orm-instance coverage', () => {
 		});
 
 		it('should throw error with correct operation name', async () => {
-			const orm = createOrmInstance(model, false, {});
+			const orm = createOrmInstance(model, {});
 			try {
 				await orm.listDescendants('categories', 'node-1', {});
 			} catch (error) {
@@ -477,42 +463,42 @@ describe('orm-instance coverage', () => {
 	describe('mutation methods', () => {
 		it('should create InsertBuilder', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const builder = orm.insert('users');
 			expect(builder).toBeDefined();
 		});
 
 		it('should create UpdateBuilder', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const builder = orm.update('users');
 			expect(builder).toBeDefined();
 		});
 
 		it('should create DeleteBuilder', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const builder = orm.delete('users');
 			expect(builder).toBeDefined();
 		});
 
 		it('should create UpdateBuilder with allowAll', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const builder = orm.updateAll('users');
 			expect(builder).toBeDefined();
 		});
 
 		it('should create DeleteBuilder with allowAll', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const builder = orm.deleteAll('users');
 			expect(builder).toBeDefined();
 		});
 
 		it('should create UpsertBuilder', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const builder = orm.upsert('users');
 			expect(builder).toBeDefined();
 		});
@@ -520,7 +506,7 @@ describe('orm-instance coverage', () => {
 
 	describe('transaction', () => {
 		it('should throw if no adapter', async () => {
-			const orm = createOrmInstance(model, false, {});
+			const orm = createOrmInstance(model, {});
 			await expect(
 				orm.transaction(async () => {
 					return 42;
@@ -536,7 +522,7 @@ describe('orm-instance coverage', () => {
 				...createMockAdapter(),
 				transaction: transactionSpy,
 			};
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 
 			let error: unknown;
 			try {
@@ -561,7 +547,7 @@ describe('orm-instance coverage', () => {
 				.mockImplementation(async (fn) => {
 					return fn(adapter);
 				});
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			await orm.transaction(async () => {
 				return 42;
 			});
@@ -573,7 +559,7 @@ describe('orm-instance coverage', () => {
 			adapter.transaction = vi.fn().mockImplementation(async (fn) => {
 				return fn(adapter);
 			});
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			let txOrm: unknown;
 			await orm.transaction(async (tx) => {
 				txOrm = tx;
@@ -589,7 +575,6 @@ describe('orm-instance coverage', () => {
 			});
 			const orm = createOrmInstance(
 				model,
-				true,
 				{},
 				adapter,
 				'tenant_123',
@@ -607,7 +592,7 @@ describe('orm-instance coverage', () => {
 
 	describe('sql', () => {
 		it('can dump without an adapter and refuses both execution terminals', async () => {
-			const orm = createOrmInstance(model, false, {});
+			const orm = createOrmInstance(model, {});
 			const statement = orm.sql('SELECT 1');
 			expect(statement.dump()).toEqual({ sql: 'SELECT 1', params: [] });
 			await expect(statement.all()).rejects.toThrow(
@@ -625,7 +610,7 @@ describe('orm-instance coverage', () => {
 				const executeRaw = vi
 					.spyOn(adapter, 'executeRaw')
 					.mockResolvedValue([]);
-				const orm = createOrmInstance(model, false, {}, adapter);
+				const orm = createOrmInstance(model, {}, adapter);
 				const toPostgres = vi.fn(() => 'driver value');
 				const toJSON = vi.fn(() => 'JSON value');
 				const object = { toPostgres, toJSON };
@@ -669,7 +654,7 @@ describe('orm-instance coverage', () => {
 			const executeRawSpy = vi
 				.spyOn(adapter, 'executeRaw')
 				.mockResolvedValue([]);
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const statement = orm.sql('SELECT 1');
 			expect(Reflect.has(statement, 'then')).toBe(false);
 			expect(await statement).toBe(statement);
@@ -691,7 +676,7 @@ describe('orm-instance coverage', () => {
 			adapter.executeRaw = vi
 				.fn()
 				.mockResolvedValue([{ id: '1', email: 'test@example.com' }]);
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const statement = orm.sql<{ id: string; email: string }>(
 				'SELECT * FROM users WHERE id = $1',
 				['1'] as const,
@@ -717,7 +702,7 @@ describe('orm-instance coverage', () => {
 					.mockReturnValueOnce(first)
 					.mockReturnValueOnce(second);
 				adapter.executeRaw = executeRaw;
-				const orm = createOrmInstance(model, false, {}, adapter);
+				const orm = createOrmInstance(model, {}, adapter);
 				const statement = orm.sql('SELECT 1');
 				const firstCall = statement[terminal]();
 				const secondCall = statement[terminal]();
@@ -756,7 +741,7 @@ describe('orm-instance coverage', () => {
 					})
 					.mockRejectedValueOnce(failure);
 				adapter.executeRaw = executeRaw;
-				const orm = createOrmInstance(model, false, {}, adapter);
+				const orm = createOrmInstance(model, {}, adapter);
 				const statement = orm.sql('SELECT 1');
 				await expect(statement[terminal]()).rejects.toBe(failure);
 				await expect(statement[terminal]()).rejects.toBe(failure);
@@ -771,7 +756,7 @@ describe('orm-instance coverage', () => {
 			const adapter = createMockAdapter();
 			const rows = [{ n: '42' }];
 			adapter.executeRaw = vi.fn().mockResolvedValue(rows);
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const bigintReads: { n: 'bigint' | 'number' } = { n: 'bigint' };
 			const statement = orm.sql<{ n: bigint }>('SELECT 42::bigint AS n', [], {
 				bigintReads,
@@ -786,7 +771,7 @@ describe('orm-instance coverage', () => {
 		it('should coerce declared raw bigint reads to number', async () => {
 			const adapter = createMockAdapter();
 			adapter.executeRaw = vi.fn().mockResolvedValue([{ n: '42' }]);
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const result = await orm
 				.sql<{ n: number }>('SELECT 42::bigint AS n', [], {
 					bigintReads: { n: 'number' },
@@ -800,7 +785,7 @@ describe('orm-instance coverage', () => {
 			adapter.executeRaw = vi
 				.fn()
 				.mockResolvedValue([{ n: '9007199254740992' }]);
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 
 			let thrown: unknown;
 			try {
@@ -820,7 +805,7 @@ describe('orm-instance coverage', () => {
 		it('should leave declared raw bigint string reads unchanged', async () => {
 			const adapter = createMockAdapter();
 			adapter.executeRaw = vi.fn().mockResolvedValue([{ n: '42' }]);
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const result = await orm
 				.sql<{ n: string }>('SELECT 42::bigint AS n', [], {
 					bigintReads: { n: 'string' },
@@ -832,7 +817,7 @@ describe('orm-instance coverage', () => {
 		it('keeps a custom parser value for raw bigint string reads', async () => {
 			const adapter = createMockAdapter();
 			adapter.executeRaw = vi.fn().mockResolvedValue([{ n: 42 }]);
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			await expect(
 				orm
 					.sql('SELECT 42::bigint AS n', [], {
@@ -846,7 +831,7 @@ describe('orm-instance coverage', () => {
 			const adapter = createMockAdapter();
 			const rows = [{ n: '42' }];
 			adapter.executeRaw = vi.fn().mockResolvedValue(rows);
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 
 			const withoutOptions = await orm
 				.sql<{ n: string }>('SELECT 42::bigint AS n')
@@ -868,7 +853,7 @@ describe('orm-instance coverage', () => {
 		it('should ignore absent declared raw bigint keys without injecting them', async () => {
 			const adapter = createMockAdapter();
 			adapter.executeRaw = vi.fn().mockResolvedValue([{ n: '42' }]);
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const result = await orm
 				.sql<{ n: bigint; missing?: number }>('SELECT 42::bigint AS n', [], {
 					bigintReads: { n: 'bigint', missing: 'number' },
@@ -882,7 +867,7 @@ describe('orm-instance coverage', () => {
 		it('should pass null through for declared raw bigint reads', async () => {
 			const adapter = createMockAdapter();
 			adapter.executeRaw = vi.fn().mockResolvedValue([{ n: null }]);
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const result = await orm
 				.sql<{ n: null }>('SELECT NULL::bigint AS n', [], {
 					bigintReads: { n: 'bigint' },
@@ -895,15 +880,8 @@ describe('orm-instance coverage', () => {
 	describe('select', () => {
 		it('should create QueryBuilder', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			const builder = orm.select('users');
-			expect(builder).toBeDefined();
-		});
-
-		it('should pass strictMode to QueryBuilder', () => {
-			const adapter = createMockAdapter();
-			const ormStrict = createOrmInstance(model, true, {}, adapter);
-			const builder = ormStrict.select('users');
 			expect(builder).toBeDefined();
 		});
 
@@ -912,7 +890,7 @@ describe('orm-instance coverage', () => {
 			const relationHints = {
 				'users.posts': { strategy: 'json_agg' as const },
 			};
-			const orm = createOrmInstance(model, false, relationHints, adapter);
+			const orm = createOrmInstance(model, relationHints, adapter);
 			const builder = orm.select('users');
 			expect(builder).toBeDefined();
 		});
@@ -921,7 +899,6 @@ describe('orm-instance coverage', () => {
 			const adapter = createMockAdapter();
 			const orm = createOrmInstance(
 				model,
-				true,
 				{},
 				adapter,
 				'tenant_123',
@@ -947,7 +924,7 @@ describe('orm-instance coverage', () => {
 	describe('nql', () => {
 		it('should have nql template tag', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, false, {}, adapter);
+			const orm = createOrmInstance(model, {}, adapter);
 			expect(orm.nql).toBeDefined();
 		});
 	});
@@ -980,7 +957,7 @@ describe('orm.inTransaction', () => {
 	};
 
 	it('is false for a top-level instance on an idle connection', () => {
-		const orm = createOrmInstance(model, false, undefined, createMockAdapter());
+		const orm = createOrmInstance(model, undefined, createMockAdapter());
 		expect(orm.inTransaction).toBe(false);
 	});
 
@@ -988,7 +965,7 @@ describe('orm.inTransaction', () => {
 		// A top-level ORM (construction flag undefined) built on an adapter that is
 		// ALREADY mid-transaction must report true — the connection IS in a transaction,
 		// which the construction flag alone cannot see.
-		const orm = createOrmInstance(model, false, undefined, txAwareMock(true));
+		const orm = createOrmInstance(model, undefined, txAwareMock(true));
 		expect(orm.inTransaction).toBe(true);
 	});
 
@@ -1001,7 +978,7 @@ describe('orm.inTransaction', () => {
 		adapter.transaction = ((fn: (a: unknown) => unknown) =>
 			Promise.resolve(fn(txAwareMock(true)))) as typeof adapter.transaction;
 
-		const orm = createOrmInstance(model, false, undefined, adapter);
+		const orm = createOrmInstance(model, undefined, adapter);
 		let observed: boolean | undefined;
 		await orm.transaction(async (tx) => {
 			observed = tx.inTransaction;
@@ -1014,14 +991,12 @@ describe('orm.inTransaction', () => {
 
 	it('preserves the connection transaction state across withSchema()', () => {
 		expect(
-			createOrmInstance(model, false, undefined, txAwareMock(true)).withSchema(
-				'blog',
-			).inTransaction,
+			createOrmInstance(model, undefined, txAwareMock(true)).withSchema('blog')
+				.inTransaction,
 		).toBe(true);
 		expect(
-			createOrmInstance(model, false, undefined, txAwareMock(false)).withSchema(
-				'blog',
-			).inTransaction,
+			createOrmInstance(model, undefined, txAwareMock(false)).withSchema('blog')
+				.inTransaction,
 		).toBe(false);
 	});
 });

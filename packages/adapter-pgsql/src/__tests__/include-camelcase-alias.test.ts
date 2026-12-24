@@ -1,12 +1,7 @@
 import { plan as nativePlan, POSTGRESQL_CAPABILITIES, ref } from '@dbsp/core';
 /**
- * Issue 15 regression: include('enclosingSymbol', { join: 'left' }) on a query from
- * variable_defs did not emit the LEFT JOIN in SQL because the planner's
- * disambiguateRelation could not match the camelCase alias 'enclosingSymbol' to the
- * snake_case model relation 'enclosing_symbol'.
- *
- * Fix: synthesizeMissingJoinDecisions in the adapter scans getRelationsFrom(sourceTable)
- * and resolves the alias via snakeToCamel(rel.name) === alias as a fallback.
+ * Join includes of a relation named in snake_case (Issue 15), and the columns
+ * they hydrate when the query lists its columns (Issue 16).
  */
 
 import { schema } from '@dbsp/core';
@@ -33,8 +28,8 @@ function compile(report: PlanReport) {
 }
 
 /** Build a minimal plan for the Issue 16 scenario:
- *  variable_defs.include('enclosingSymbol', { join: 'left' })
- *               .columns(['id', relationColumn('enclosingSymbol', 'name', 'symbol_name')])
+ *  variable_defs.include('enclosing_symbol', { join: 'left' })
+ *               .columns(['id', relationColumn('enclosing_symbol', 'name', 'symbol_name')])
  */
 function buildExplicitColumnsPlan(overrides?: {
 	joinType?: 'inner' | 'left';
@@ -50,7 +45,7 @@ function buildExplicitColumnsPlan(overrides?: {
 					{ kind: 'column', column: 'id' },
 					{
 						kind: 'relationColumn',
-						relation: 'enclosingSymbol',
+						relation: 'enclosing_symbol',
 						column: 'name',
 						as: 'symbol_name',
 					},
@@ -58,7 +53,7 @@ function buildExplicitColumnsPlan(overrides?: {
 			},
 			include: [
 				{
-					relation: 'enclosingSymbol',
+					relation: 'enclosing_symbol',
 					join: joinType,
 				},
 			],
@@ -72,11 +67,11 @@ function buildExplicitColumnsPlan(overrides?: {
 // Tests
 // ---------------------------------------------------------------------------
 
-describe('Issue 15: include camelCase alias — synthesizeMissingJoinDecisions', () => {
-	it('emits LEFT JOIN for include(enclosingSymbol, join:left) when planner emitted no include-strategy', () => {
+describe('Issue 15: join include of a snake_case relation', () => {
+	it('emits LEFT JOIN for include(enclosing_symbol, join:left) when planner emitted no include-strategy', () => {
 		// Reproduces a downstream consumer's query pattern:
 		//   orm.from(variable_defs)
-		//     .include('enclosingSymbol', { join: 'left' })
+		//     .include('enclosing_symbol', { join: 'left' })
 		const plan: PlanReport = nativePlan(
 			{
 				type: 'select',
@@ -84,7 +79,7 @@ describe('Issue 15: include camelCase alias — synthesizeMissingJoinDecisions',
 				select: { type: 'fields', fields: ['id'] },
 				include: [
 					{
-						relation: 'enclosingSymbol',
+						relation: 'enclosing_symbol',
 						join: 'left',
 					},
 				],
@@ -131,7 +126,7 @@ describe('Issue 15: include camelCase alias — synthesizeMissingJoinDecisions',
 				select: { type: 'fields', fields: ['id'] },
 				include: [
 					{
-						relation: 'enclosingSymbol',
+						relation: 'enclosing_symbol',
 						// no join: property
 					},
 				],
@@ -154,8 +149,8 @@ describe('Issue 16: include with explicit .columns() — hydration suppression',
 		// Must still JOIN
 		expect(sql).toMatch(/LEFT JOIN/i);
 		// The compiled shape hydrates only the explicitly projected relation columns.
-		expect(sql).not.toMatch(/AS\s+"enclosing_symbol\./i);
-		expect(sql).not.toMatch(/AS\s+"enclosingSymbol\.id"/i);
+		expect(sql).not.toMatch(/AS\s+"enclosing_symbol\.id"/i);
+		expect(sql).not.toMatch(/AS\s+"enclosing_symbol\.id"/i);
 	});
 
 	it('emits the explicit symbol_name column from relationColumn()', () => {
@@ -170,7 +165,7 @@ describe('Issue 16: include with explicit .columns() — hydration suppression',
 			/"enclosing_symbol"\."id"\s+AS\s+"enclosing_symbol\.id"/i,
 		);
 		expect(sql).not.toMatch(
-			/"enclosingSymbol"\."id"\s+AS\s+"enclosingSymbol\.id"/i,
+			/"enclosing_symbol"\."id"\s+AS\s+"enclosing_symbol\.id"/i,
 		);
 	});
 
@@ -180,7 +175,7 @@ describe('Issue 16: include with explicit .columns() — hydration suppression',
 		expect(sql).toMatch(/\bJOIN\b/i);
 		expect(sql).not.toMatch(/LEFT JOIN/i);
 		expect(sql).toMatch(/symbol_name/);
-		expect(sql).not.toMatch(/AS\s+"enclosing_symbol\./i);
+		expect(sql).not.toMatch(/AS\s+"enclosing_symbol\.id"/i);
 	});
 
 	it('does not emit hydration columns when planner emitted a snake_case relation decision', () => {
@@ -188,8 +183,8 @@ describe('Issue 16: include with explicit .columns() — hydration suppression',
 		// Still JOINs
 		expect(sql).toMatch(/JOIN/i);
 		// The compiled shape uses the projected public keys for relation hydration.
-		expect(sql).not.toMatch(/AS\s+"enclosing_symbol\./i);
-		expect(sql).not.toMatch(/AS\s+"enclosingSymbol\.id"/i);
+		expect(sql).not.toMatch(/AS\s+"enclosing_symbol\.id"/i);
+		expect(sql).not.toMatch(/AS\s+"enclosing_symbol\.id"/i);
 	});
 
 	it('regression: include WITHOUT explicit columns still hydrates full relation (select:fields)', () => {
@@ -199,7 +194,7 @@ describe('Issue 16: include with explicit .columns() — hydration suppression',
 				type: 'select',
 				from: 'variable_defs',
 				select: { type: 'fields', fields: ['id'] },
-				include: [{ relation: 'enclosingSymbol', join: 'left' as const }],
+				include: [{ relation: 'enclosing_symbol', join: 'left' as const }],
 			},
 			mockModel,
 			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },

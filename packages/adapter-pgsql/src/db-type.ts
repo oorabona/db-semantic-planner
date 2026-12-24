@@ -253,12 +253,37 @@ export function splitQualifiedIdentifier(
 	return null;
 }
 
+/**
+ * The name without quotes that change nothing. Alone, the quoted name of a
+ * built-in type keeps them, since `"char"` is not `char`.
+ */
+function canonicalTypeName(typeName: string): string {
+	const base = normalizeBase(typeName);
+	if (!base.includes('"'))
+		return TYPE_ALIASES.get(base.toLowerCase()) ?? base.toLowerCase();
+	const withoutQuotes = (identifier: string): string => {
+		const name = normalizeIdentifierForComparison(identifier);
+		return /^[a-z_][a-z0-9_$]*$/.test(name) ? name : identifier;
+	};
+	const qualified = splitQualifiedIdentifier(base);
+	if (qualified !== null)
+		return `${withoutQuotes(qualified.schema)}.${withoutQuotes(qualified.name)}`;
+	const name = withoutQuotes(base);
+	return isPgBuiltInTypeName(name) ||
+		isPgKeywordType(name) ||
+		name === 'nchar' ||
+		name === 'dec'
+		? base
+		: name;
+}
+
 function canonicalizeDbType(type: string): string {
 	const split = splitDbType(type);
-	const base = normalizeBase(split.base);
-	const canonicalBase = base.includes('"')
-		? base
-		: (TYPE_ALIASES.get(base.toLowerCase()) ?? base.toLowerCase());
+	const canonicalBase = canonicalTypeName(split.base);
+	return `${canonicalBase}${canonicalTypeSuffix(split)}`;
+}
+
+function canonicalTypeSuffix(split: ReturnType<typeof splitDbType>): string {
 	// Normalize whitespace only AROUND the comma so numeric(10, 2) canonicalizes
 	// equal to numeric(10,2) (format_type emits no spaces; authored DSL may) —
 	// without collapsing space WITHIN a token, so a malformed varchar(1 20) does
@@ -269,7 +294,7 @@ function canonicalizeDbType(type: string): string {
 			: `(${split.modifier.replace(/\s*,\s*/g, ',').trim()})`;
 	const arraySuffix = split.isArray ? '[]' : '';
 
-	return `${canonicalBase}${modifier}${arraySuffix}`;
+	return `${modifier}${arraySuffix}`;
 }
 
 /**
@@ -830,12 +855,12 @@ export function stripDbTypeSchema(dbType: string): string {
 /**
  * Render a column's PostgreSQL type at an emission site. Structural custom type
  * identity lives in `originalDbTypeSchema`/`originalDbTypeSchemaScope`; this
- * function decides whether and how to qualify against the current target schema.
+ * function qualifies every custom type whose schema is known, `public` included,
+ * so its resolution never depends on the session's search_path.
  */
 export function renderColumnDbType(
 	col: ColumnIR,
 	targetSchema?: string,
-	options?: { readonly qualifyTargetPublic?: boolean },
 ): string {
 	const originalDbType = col.originalDbType?.trim();
 	if (!originalDbType) return mapColumnTypeFallback(col.type);
@@ -853,16 +878,6 @@ export function renderColumnDbType(
 		const scope = col.originalDbTypeSchemaScope ?? 'absolute';
 		const effectiveSchema =
 			scope === 'absolute' ? originalSchema : (targetSchema ?? originalSchema);
-		// Keep the default target-public spelling. Callers that use the emitted
-		// type to classify a cast need its known schema even when it is public.
-		if (
-			effectiveSchema === 'public' &&
-			scope === 'target' &&
-			!isPgSerialPseudoType(stripDbTypeSchema(originalDbType)) &&
-			!options?.qualifyTargetPublic
-		) {
-			return stripDbTypeSchema(originalDbType);
-		}
 		return `${quoteTypeSchemaIdentifier(effectiveSchema)}.${stripDbTypeSchema(originalDbType)}`;
 	}
 
@@ -908,6 +923,46 @@ export function columnDbTypeSchemaIdentity(col: ColumnIR): string | undefined {
 		return `absolute:${normalizeIdentifierForComparison(qualified.schema)}`;
 	}
 	return undefined;
+}
+
+/**
+ * True when a declared type and the live type of a column differ. The live
+ * column gives its schema from the catalog, so a declaration that names the
+ * target schema is the same address as one that leaves it out.
+ */
+export function columnDbTypesDiffer(
+	declared: ColumnIR & { readonly originalDbType: string },
+	live: ColumnIR & { readonly originalDbType: string },
+): boolean {
+	const declaredSchema = columnDbTypeSchemaIdentity(declared);
+	const liveSchema = columnDbTypeSchemaIdentity(live);
+	if (declaredSchema !== undefined && liveSchema !== undefined) {
+		if (
+			declaredSchema !== liveSchema &&
+			!(
+				liveSchema === 'target' &&
+				declaredSchema === `absolute:${live.originalDbTypeSchema}`
+			)
+		)
+			return true;
+		// In a schema of its own, a type is known by its name: `int4` and
+		// `serial4` there are two types, and quotes only keep the case.
+		if (liveSchema !== 'builtin')
+			return (
+				customTypeName(declared.originalDbType) !==
+				customTypeName(live.originalDbType)
+			);
+	}
+	return !dbTypesEqual(
+		stripDbTypeSchema(declared.originalDbType),
+		stripDbTypeSchema(live.originalDbType),
+	);
+}
+
+function customTypeName(type: string): string {
+	const split = splitDbType(type);
+	const name = splitQualifiedIdentifier(split.base)?.name ?? split.base;
+	return `${JSON.stringify(normalizeIdentifierForComparison(name))}${canonicalTypeSuffix(split)}`;
 }
 
 /**

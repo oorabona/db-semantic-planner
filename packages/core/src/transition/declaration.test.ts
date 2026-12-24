@@ -59,7 +59,7 @@ describe('managed declaration slicing', () => {
 			),
 			enums: new Map([['status', { name: 'status', values: ['active'] }]]),
 			sequences: new Map([['users_id_seq', { name: 'users_id_seq' }]]),
-			extensions: ['pgcrypto'],
+			extensions: [{ name: 'pgcrypto', schema: 'public' }],
 		};
 		const declarations = declarationSetFromModel(declarableModel, context);
 		expect(
@@ -78,6 +78,36 @@ describe('managed declaration slicing', () => {
 		expect(JSON.stringify(declarations)).not.toContain('logical-users');
 		expect(JSON.stringify(declarations)).not.toContain('not declarable');
 		expect(JSON.stringify(declarations)).not.toContain('tenant');
+	});
+
+	it('declares the schema of an extension under a database-scoped address', () => {
+		const declare = (schema: string) =>
+			declarationSetFromModel(
+				{ ...model(table()), extensions: [{ name: 'hstore', schema }] },
+				context,
+			);
+		const extension = (set: ReturnType<typeof declare>) =>
+			set.declarations.find((item) => item.address.kind === 'extension');
+		const managed = declare('managed');
+		const tenant = declare('tenant');
+
+		expect(extension(managed)?.address).toEqual({
+			engine: 'postgresql',
+			database: 'db',
+			kind: 'extension',
+			name: 'hstore',
+		});
+		expect(extension(tenant)?.address).toEqual(extension(managed)?.address);
+		expect(extension(managed)?.fragment).toEqual({
+			name: 'hstore',
+			schema: 'managed',
+		});
+		expect(extension(tenant)?.fragment).toEqual({
+			name: 'hstore',
+			schema: 'tenant',
+		});
+		expect(extension(tenant)?.digest).not.toBe(extension(managed)?.digest);
+		expect(tenant.digest).not.toBe(managed.digest);
 	});
 
 	it('SC-25: refuses a function column default with its path', () => {

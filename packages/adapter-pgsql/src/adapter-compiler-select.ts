@@ -57,7 +57,10 @@ import { requireParameterType, stripArraySuffix } from './compiler-utils.js';
 import { serialTransportType, validateDbType } from './db-type.js';
 import { declaredColumnName } from './declared-name-resolver.js';
 import { type CompilerContext, createCompilerState } from './handlers/types.js';
-import { resolveIncludePayloadShapes } from './include-payload-shape.js';
+import {
+	planningNodeAtPath,
+	resolveIncludePayloadShapes,
+} from './include-payload-shape.js';
 import { intentToDecisions } from './intent-to-decisions.js';
 import {
 	jsonAggColumnDescriptor,
@@ -1666,14 +1669,4 @@ function assertScalarBodyArity(ast: Node, star: number | undefined): void {
 		throw new Error(
 			`scalar subquery body projects ${columns} columns; a scalar subquery yields one value.`,
 		);
-}
-
-function planningNodeAtPath(intent: unknown, path: string): unknown {
-	let node = intent;
-	for (const key of path.replaceAll('[', '.').replaceAll(']', '').split('.')) {
-		if (!node || typeof node !== 'object')
-			throw new Error(`Missing planned expression at ${path}`);
-		node = (node as Record<string, unknown>)[key];
-	}
-	return node;
 }
