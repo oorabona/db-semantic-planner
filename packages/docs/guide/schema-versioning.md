@@ -358,7 +358,7 @@ DOWN does not restore everything:
 `plan` refuses a change that removes or replaces a unique index, a primary key
 or a unique constraint when a foreign key in the compared schema
 references the same columns, and so does `generateMigrationSQL` with
-`includeDestructive`. dbsp does not know which key backs that foreign key (#319):
+`includeDestructive`. dbsp does not know which key backs that foreign key (#1869):
 drop it, change the key and recreate it in a reviewed manual migration, then
 plan again. The schema comparison still reports the change, with the foreign
 keys in `meta.referencedBy`.
@@ -368,12 +368,35 @@ that `ON DELETE` changes, its match type, when it is checked, and whether it is 
 attribute that differs with both values, such as `MATCH FULL → MATCH SIMPLE`.
 
 SQL rendered from `comparePgDatabaseSchema` drops, alters, replaces or validates a
-foreign key under the name PostgreSQL holds for it at the comparison, whatever name the schema declares, and the
-comparison does not report that the names differ. Compare
+foreign key under the name PostgreSQL holds for it at the comparison, whatever name the schema declares. Compare
 again after another migration has run: the SQL carries no identity of the
 constraint. A model built from an introspection keeps that name too; without
 one, the SQL uses the declared or derived name. The database side of a
 comparison must describe the database, the names of its foreign keys included.
+
+A name declared with [`ref(…, { name })`](/guide/schema#foreign-key-attributes) counts too:
+
+- A foreign key that the database lacks is added under its declared name. Without one, the
+  name is `fk_<table>_<columns>`.
+- A foreign key that has another name in the database gives a `foreign_key_name_mismatch`
+  change. It renders no SQL. Its details, and those of `dbsp verify`, give the statement to run:
+  `ALTER TABLE … RENAME CONSTRAINT … TO …`. When another constraint of the table has the
+  declared name, or the names of the table were not read, they say what to check instead.
+- When another constraint of the table has the name of a foreign key to add, a
+  `foreign_key_name_taken` change replaces the addition and renders no SQL. Rename or remove the
+  other constraint, then compare again. `dbsp apply` and `migratePg` refuse this change. A partition
+  can give it too when its parent gets, in the same migration, another foreign key of that name.
+- Several foreign keys of a table can have the same columns and the same reference. The comparison then
+  takes an ordinary one before a temporal one, and among them the one that has the declared name.
+  When none has it, keys that are alike are interchangeable. Keys that differ give a
+  `foreign_key_ambiguous` change, which renders no SQL: its details name the keys, say what differs, and give the
+  statements that rename one of them when the declared name is free. `dbsp apply` and `migratePg` refuse this change.
+- A partition has the foreign keys of its parent, each under a name of its own. Among them, the one whose
+  definition is the declared one is compared. When the parent's is
+  replaced, a comparison made after that migration reports the name that differs on the partition.
+- A foreign key declared without a name matches whatever its name is. So does one of a schema
+  built from an introspection, whose names are not declarations. Its names only choose, as a declared
+  name does, between several foreign keys on the same columns.
 
 - Another action, column list or match type replaces the constraint in one
   statement, `ALTER TABLE … DROP CONSTRAINT …, ADD CONSTRAINT …`. If rows break
