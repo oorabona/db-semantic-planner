@@ -5,7 +5,15 @@
  * never bound as data.
  */
 
-import { createOrm, exprRef, fn, literal, ref, schema } from '@dbsp/core';
+import {
+	createOrm,
+	exprRef,
+	fn,
+	literal,
+	namedArg,
+	ref,
+	schema,
+} from '@dbsp/core';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import { closeTestDb, getTestPool } from './testkit/index.js';
@@ -1495,22 +1503,37 @@ b | group by case when id in (b) then 1 else 0 end | select count(*) as n`,
 		expect(await query.all()).toEqual([{ id: 1 }, { id: 4 }]);
 	});
 
-	it.each(['coalesce', 'Coalesce'])(
-		'calls %s through fn() (#1109)',
-		async (name) => {
+	it('calls coalesce through fn() (#1109)', async () => {
+		const query = (await scoped())
+			.select('employees')
+			.columns([fn('coalesce', exprRef('bonus'), literal(0)).as('b')])
+			.orderBy('id', 'asc');
+		expect(query.dump().sql).toBe(
+			'SELECT COALESCE(bonus, 0) AS b FROM nql_value_expressions_e2e.employees ORDER BY employees.id ASC',
+		);
+		expect(await query.all()).toEqual([{ b: 7 }, { b: 9 }, { b: 8 }, { b: 0 }]);
+	});
+
+	it.each([
+		[
+			fn('Coalesce', exprRef('bonus'), literal(0)),
+			'SELECT "Coalesce"(bonus, 0) AS b FROM nql_value_expressions_e2e.employees',
+		],
+		[
+			fn('s.coalesce', exprRef('bonus'), literal(0)),
+			'SELECT s."coalesce"(bonus, 0) AS b FROM nql_value_expressions_e2e.employees',
+		],
+		[
+			fn('coalesce', namedArg('value', exprRef('bonus'))),
+			'SELECT "coalesce"(value => bonus) AS b FROM nql_value_expressions_e2e.employees',
+		],
+	])(
+		'keeps a function call that is not the coalesce of SQL (#1109)',
+		async (call, sql) => {
 			const query = (await scoped())
 				.select('employees')
-				.columns([fn(name, exprRef('bonus'), literal(0)).as('b')])
-				.orderBy('id', 'asc');
-			expect(query.dump().sql).toBe(
-				'SELECT COALESCE(bonus, 0) AS b FROM nql_value_expressions_e2e.employees ORDER BY employees.id ASC',
-			);
-			expect(await query.all()).toEqual([
-				{ b: 7 },
-				{ b: 9 },
-				{ b: 8 },
-				{ b: 0 },
-			]);
+				.columns([call.as('b')]);
+			expect(query.dump().sql).toBe(sql);
 		},
 	);
 });
