@@ -965,6 +965,7 @@ async function queryAllCatalogs(
 			            -- 0 stands for the whole row.
 			            AND (a.attnum = ANY (c.conkey) OR 0 = ANY (c.conkey))
 			          ORDER BY a.attnum) AS columns,
+			   COALESCE(0 = ANY (c.conkey), false) AS whole_row,
 			   r.relname AS raw_table
 			 FROM pg_constraint c
 			 JOIN pg_class r ON r.oid = c.conrelid
@@ -1356,6 +1357,7 @@ interface RawCheck {
 	no_inherit: boolean;
 	enforced: boolean;
 	columns: string[];
+	whole_row: boolean;
 }
 
 /** Build a Map<tableName, CheckConstraintIR[]> from raw check rows. */
@@ -1395,6 +1397,7 @@ function buildDeclarableChecks(
 			name: row.name,
 			expression: escapeCanonicalSqlLiterals(row.predicate),
 			columns: row.columns,
+			...(row.whole_row && { wholeRow: true }),
 			...(row.not_valid && { notValid: true }),
 			...(row.no_inherit && { noInherit: true }),
 			...(!row.enforced && { notEnforced: true }),

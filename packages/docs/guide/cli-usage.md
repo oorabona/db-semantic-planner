@@ -77,8 +77,8 @@ temporal one, which it leaves out with a warning. It also writes the exact type 
 columns, the CHECK constraints, the enums and the sequences that no column owns. A
 warning names each of them that
 [the schema does not declare](/guide/schema#names-in-an-introspected-schema).
-Read the warnings before `apply`: when one says that an object is left out, a comparison
-with the file proposes to remove it. An enum of the PostgreSQL schema keeps the name of
+Read the warnings before `apply`: some say that a comparison with the file proposes to
+remove an object that is left out. An enum of the PostgreSQL schema keeps the name of
 that schema in the types of the columns: to copy the tables with their enums, give
 `generate ddl` a schema of the same name.
 

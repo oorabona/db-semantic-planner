@@ -4195,6 +4195,12 @@ describe('ref() with the default and the type of the database', () => {
 					type: 'integer',
 					dbType: 'int2' as 'int2' | 'int8',
 				}),
+				json: { type: 'jsonb', dbType: 'app.document' },
+				jsonRef: ref('codes', {
+					as: 'e',
+					type: 'jsonb',
+					dbType: 'app.document',
+				}),
 			},
 		});
 		type Row = InferDB<typeof db.definition>['pairs'];
@@ -4204,10 +4210,46 @@ describe('ref() with the default and the type of the database', () => {
 		expectTypeOf<Row['moodRef']>().toEqualTypeOf<Row['mood']>();
 		expectTypeOf<Row['eitherRef']>().toEqualTypeOf<Row['either']>();
 		expectTypeOf<Row['twoRef']>().toEqualTypeOf<Row['two']>();
+		expectTypeOf<Row['jsonRef']>().toEqualTypeOf<Row['json']>();
 		expectTypeOf<Input['codeRef']>().toEqualTypeOf<Input['code']>();
 		expectTypeOf<Input['moodRef']>().toEqualTypeOf<Input['mood']>();
 		expectTypeOf<Input['eitherRef']>().toEqualTypeOf<Input['either']>();
 		expectTypeOf<Input['twoRef']>().toEqualTypeOf<Input['two']>();
+	});
+
+	it('adds the values of a dbType that an option may give', () => {
+		const chosen = Date.now() > 0;
+		const dbType: 'int8' | undefined = chosen ? 'int8' : undefined;
+		const db = schema({
+			targets: { id: 'integer' },
+			sources: {
+				without: ref('targets', { as: 'a', type: 'integer' }),
+				options: ref(
+					'targets',
+					chosen
+						? { as: 'b', type: 'integer', dbType: 'int8' }
+						: { as: 'b', type: 'integer' },
+				),
+				value: ref('targets', {
+					as: 'c',
+					type: 'integer',
+					...(dbType && { dbType }),
+				}),
+			},
+		});
+		type Row = InferDB<typeof db.definition>['sources'];
+		type Input = InferDBInput<typeof db.definition>['sources'];
+		expectTypeOf<Row['without']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['options']>().toEqualTypeOf<number | bigint>();
+		expectTypeOf<Row['value']>().toEqualTypeOf<number | bigint>();
+		expectTypeOf<Extract<Input['without'], bigint>>().toEqualTypeOf<never>();
+		expectTypeOf<Extract<Input['options'], bigint>>().toEqualTypeOf<bigint>();
+		expectTypeOf<Extract<Input['value'], bigint>>().toEqualTypeOf<bigint>();
+		const { sources } = db.tables;
+		// @ts-expect-error an integer is not compared with a bigint
+		eq(sources.without, 1n);
+		eq(sources.options, 1n);
+		eq(sources.value, 1n);
 	});
 
 	it('compares with the values of every dbType chosen at run time', () => {

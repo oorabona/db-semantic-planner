@@ -752,6 +752,7 @@ function translateChecks(
 		answers.databaseName?.(name, casing) ??
 		getNamingPluginForDbCasing(casing).toDatabase(name);
 	const columns = new Set(table.columns.map(({ name }) => name));
+	const tableRenamed = written(schemaName(table.name, casing)) !== table.name;
 	return (model.checkConstraints?.get(table.name) ?? []).flatMap((check) => {
 		const { name, expression } = check;
 		const say = (reason: string) =>
@@ -774,18 +775,24 @@ function translateChecks(
 					? `column ${JSON.stringify(unread)} was not read, and the role of the connection needs a privilege on it`
 					: renamed !== undefined
 						? `dbCasing ${JSON.stringify(casing)} does not give back the name of column ${JSON.stringify(renamed)}`
-						: written(name) !== name
-							? `dbCasing ${JSON.stringify(casing)} does not give back its name`
-							: refusal === undefined
-								? undefined
-								: `the DDL emitter rejected it: ${refusal}`;
+						: check.wholeRow && tableRenamed
+							? `it uses the whole row, and dbCasing ${JSON.stringify(casing)} does not give back the name of the table`
+							: written(name) !== name
+								? `dbCasing ${JSON.stringify(casing)} does not give back its name`
+								: refusal === undefined
+									? undefined
+									: `the DDL emitter rejected it: ${refusal}`;
 		if (cause !== undefined) {
 			say(`is left out of the schema: ${cause}. ${REMOVED}`);
 			return [];
 		}
 		if (check.notValid)
 			say(
-				'is NOT VALID in the database, which a schema cannot declare. A comparison with this schema proposes to validate it.',
+				`is NOT VALID in the database, which a schema cannot declare.${
+					tableRenamed
+						? ''
+						: ' A comparison with this schema proposes to validate it.'
+				}`,
 			);
 		return [{ name, expression }];
 	});

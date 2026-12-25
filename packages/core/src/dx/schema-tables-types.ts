@@ -328,12 +328,14 @@ type DeclaredReadOr<Declared, Default> = Declared extends 'decimal'
  * With a `dbType`, a ref is read as a plain column of its type. `Default` when
  * the `dbType` may be absent, or the type is not known.
  */
-type RefStorageReadType<Options, Type, Default> =
+type RefStorageReadType<Options, Type, Default, Json> =
 	Held<Options, 'dbType'> extends infer D
 		? D extends string
-			? Type extends 'json' | 'jsonb' | 'missing' | 'unresolved' | undefined
-				? DbTypeReadType<D, Default>
-				: ColumnReadOfType<Type, { readonly dbType: D }>
+			? Type extends 'json' | 'jsonb'
+				? DbTypeReadType<D, Json>
+				: Type extends 'missing' | 'unresolved' | undefined
+					? DbTypeReadType<D, Default>
+					: ColumnReadOfType<Type, { readonly dbType: D }>
 			: Default
 		: never;
 
@@ -344,7 +346,8 @@ export type InferRefOptionsReadType<Options> = Options extends unknown
 			RefStorageReadType<
 				Options,
 				Held<Options, 'type'>,
-				DeclaredReadOr<Held<Options, 'type'>, number | string>
+				DeclaredReadOr<Held<Options, 'type'>, number | string>,
+				JsonValue
 			>
 		>
 	: never;
@@ -366,7 +369,8 @@ type ReadOfRefOptions<
 						ResolveTarget<S, Target, Held<Options, 'references'>, []>,
 						Json
 					>
-				>
+				>,
+				Json
 			>
 		>
 	: never;

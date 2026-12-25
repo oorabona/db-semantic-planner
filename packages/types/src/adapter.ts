@@ -755,6 +755,8 @@ export interface IntrospectedCheckConstraint {
 	readonly expression: string;
 	/** The columns that the condition uses, by their database names. */
 	readonly columns: readonly string[];
+	/** The condition uses the whole row, by the name of the table. */
+	readonly wholeRow?: true;
 	readonly notValid?: true;
 	readonly noInherit?: true;
 	readonly notEnforced?: true;
