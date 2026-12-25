@@ -19,6 +19,7 @@ import {
 	op,
 	outerRef,
 	param,
+	type QueryBuilder,
 	raw,
 	ref,
 	relationColumn,
@@ -253,18 +254,16 @@ it('snake_case collisions reserve logical and emitted root qualifiers', () => {
 			dbCasing: 'snake_case',
 		}),
 	});
-	for (const alias of ['userProfiles', 'user_profiles']) {
+	for (const alias of ['userProfiles', 'user_profiles'] as const) {
 		for (const relationMode of [false, true]) {
 			expect(() =>
-				local
-					.select('userProfiles')
-					.join(
-						relationMode ? 'file' : 'files',
-						relationMode
-							? { as: alias }
-							: { as: alias, on: eq(`${alias}.id`, 1) },
-					)
-					.dump(),
+				(relationMode
+					? local.select('userProfiles').join('file', { as: alias })
+					: local.select('userProfiles').join('files', {
+							as: alias,
+							on: eq(`${alias}.id`, 1),
+						})
+				).dump(),
 			).toThrow(`Query scope already binds qualifier '${alias}'.`);
 		}
 	}
@@ -299,18 +298,16 @@ it('physical-name mappings reserve logical and emitted root qualifiers', () => {
 			declaredNames: createDeclaredNameResolver(physicalModel),
 		});
 	const local = createOrm({ schema: db, adapter });
-	for (const alias of ['userProfiles', 'account_profiles']) {
+	for (const alias of ['userProfiles', 'account_profiles'] as const) {
 		for (const relationMode of [false, true]) {
 			expect(() =>
-				local
-					.select('userProfiles')
-					.join(
-						relationMode ? 'file' : 'files',
-						relationMode
-							? { as: alias }
-							: { as: alias, on: eq(`${alias}.id`, 1) },
-					)
-					.dump(),
+				(relationMode
+					? local.select('userProfiles').join('file', { as: alias })
+					: local.select('userProfiles').join('files', {
+							as: alias,
+							on: eq(`${alias}.id`, 1),
+						})
+				).dump(),
 			).toThrow(`Query scope already binds qualifier '${alias}'.`);
 		}
 	}
@@ -1087,11 +1084,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 			});
 		expect(() =>
 			read(() => root().columns([exprRef('walk.scoreValue').as('v')] as never)),
-		).toThrow(
-			new Error(
-				"Local relation 'walk' does not project expression column 'scoreValue'.",
-			),
-		);
+		).toThrow(new Error("Batch 'walk' has no column 'scoreValue'."));
 	});
 
 	const batchBody = () =>
@@ -1410,7 +1403,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 							}),
 						),
 					),
-			"Local relation 'author' does not project expression column 'score'.",
+			"CTE 'users' does not project column 'score'.",
 		],
 		[
 			'the result of a nested CASE',
@@ -1431,7 +1424,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 									.as('n'),
 							]),
 					),
-			"Local relation 'f' does not project expression column 'score'.",
+			"CTE 'few' does not project column 'score'.",
 		],
 	] as const)(
 		'refuses a column its CTE does not return in %s (#770)',
@@ -1461,7 +1454,8 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 		adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
 	});
 	const users = () => ranges.select('users');
-	type Users = ReturnType<typeof users>;
+	// A query that says nothing of its columns: most names here are wrong on purpose.
+	type Users = QueryBuilder<unknown>;
 	type Answer =
 		| { readonly reads: string }
 		| {
@@ -1602,9 +1596,9 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			join: walkAs('w'),
 			from: () => W,
 			answer: {
-				refused: 'users.scoreValue',
+				refused: "Table 'users' has no column 'scoreValue'",
 				message:
-					"Declared column 'users.scoreValue' is absent from the physical model. The query reads it as 'w.scoreValue'.",
+					"Table 'users' has no column 'scoreValue'. The query reads it as 'w.scoreValue'.",
 				proposes: {
 					'w.scoreValue': 'w."scoreValue"',
 				},
@@ -1615,9 +1609,9 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			join: accountsAs('a'),
 			from: () => ' JOIN accounts AS a ON users.id = a.id',
 			answer: {
-				refused: 'users.scoreValue',
+				refused: "Table 'users' has no column 'scoreValue'",
 				message:
-					"Declared column 'users.scoreValue' is absent from the physical model. The query reads it as 'a.scoreValue'.",
+					"Table 'users' has no column 'scoreValue'. The query reads it as 'a.scoreValue'.",
 				proposes: {
 					'a.scoreValue': 'a.score_value',
 				},
@@ -1629,9 +1623,9 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			from: batchFrom,
 			params: [[2], [19]],
 			answer: {
-				refused: 'users.scoreValue',
+				refused: "Table 'users' has no column 'scoreValue'",
 				message:
-					"Declared column 'users.scoreValue' is absent from the physical model. The query reads it as 'b.scoreValue'.",
+					"Table 'users' has no column 'scoreValue'. The query reads it as 'b.scoreValue'.",
 				proposes: {
 					'b.scoreValue': 'b."scoreValue"',
 				},
@@ -1642,9 +1636,9 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			join: (q) => walkAs('w')(accountsAs('a')(q)),
 			from: () => ` JOIN accounts AS a ON users.id = a.id${W}`,
 			answer: {
-				refused: 'users.scoreValue',
+				refused: "Table 'users' has no column 'scoreValue'",
 				message:
-					"Declared column 'users.scoreValue' is absent from the physical model. The query reads it as 'a.scoreValue', 'w.scoreValue'.",
+					"Table 'users' has no column 'scoreValue'. The query reads it as 'a.scoreValue', 'w.scoreValue'.",
 				proposes: {
 					'a.scoreValue': 'a.score_value',
 					'w.scoreValue': 'w."scoreValue"',
@@ -2038,8 +2032,7 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 
 	it('reads in the first ON of a CTE joined twice the range it joins', () => {
 		const twice = (second: string) =>
-			users()
-				.columns(['id'])
+			(users().columns(['id']) as Users)
 				.join('walk', { as: 'w', on: eq('users.id', exprRef('walk.id')) })
 				.join('walk', { as: 'v', on: eq('users.id', exprRef(second)) });
 		const sql = (build: (q: Users) => Users) =>
@@ -2057,8 +2050,7 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 	});
 
 	it('does not propose in an ON a range that a later join adds', () => {
-		const missing =
-			"Declared column 'users.scoreValue' is absent from the physical model.";
+		const missing = "Table 'users' has no column 'scoreValue'.";
 		const joined = (as: string, on: string) => (q: Users) =>
 			q.join('others', {
 				as,
@@ -2519,8 +2511,7 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 				.query((db) =>
 					db.select('users').columns([
 						'id',
-						db
-							.select('opaque')
+						(db.select('opaque') as QueryBuilder<unknown>)
 							.columns([exprRef(name).as('s')])
 							.limit(1)
 							.asExpr('v'),
@@ -2831,8 +2822,7 @@ describe('one name that several ranges of two queries have', () => {
 			const { message } = error as Error;
 			if (/is not visible/.test(message)) return '-';
 			if (/joined by several includes|is ambiguous/.test(message)) return '2';
-			if (/is absent from the physical|does not project/.test(message))
-				return 'no column';
+			if (/has no column|does not project/.test(message)) return 'no column';
 			throw error;
 		}
 		const read = READ.exec(statement);
@@ -3118,8 +3108,9 @@ describe('a relation path names the range its joins emit', () => {
 		join: 'left',
 		select: { type: 'fields', fields: [] },
 	} as const;
-	const employees = () => staff.select('employees');
-	type Employees = ReturnType<typeof employees>;
+	// A query that says nothing of its columns: the names here are built from strings.
+	type Employees = QueryBuilder<unknown>;
+	const employees = (): Employees => staff.select('employees');
 	const through = (branch: 'manager' | 'buddy') => (q: Employees) =>
 		q.include(branch, none).include(`${branch}.mentor`, none) as Employees;
 	const MANAGER =
@@ -3750,7 +3741,7 @@ describe('a relation path names the range its joins emit', () => {
 		],
 		[
 			'outerRef()',
-			(name: string) =>
+			(name: any) =>
 				existsSubquery(
 					crewSites.select('site').where(eq('points', outerRef(name))),
 				),
@@ -3760,7 +3751,7 @@ describe('a relation path names the range its joins emit', () => {
 		],
 		[
 			'outerRef() under two bodies',
-			(name: string) =>
+			(name: any) =>
 				existsSubquery(
 					crewSites
 						.select('site')
@@ -4105,8 +4096,8 @@ describe('a relation path names the range its joins emit', () => {
 			}),
 			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
 		});
-		type Firm = ReturnType<typeof firm.select<'employees'>>;
-		const start = () => firm.select('employees').columns(['id']) as Firm;
+		type Firm = QueryBuilder<unknown>;
+		const start = (): Firm => firm.select('employees').columns(['id']);
 		const include = (...paths: string[]) =>
 			paths.reduce((q, path) => q.include(path, none) as Firm, start());
 		const READS: Record<string, (q: Firm, name: string) => Firm> = {
@@ -4286,8 +4277,7 @@ describe('a relation path names the range its joins emit', () => {
 		});
 
 		it('proposes the column of an include only where a name reads it', () => {
-			const missing =
-				"Declared column 'employees.rank' is absent from the physical model.";
+			const missing = "Table 'employees' has no column 'rank'.";
 			const query = () => include('dept');
 			const inCase = () => caseWhen(eq('rank', 1), literal(1)).else(literal(0));
 			for (const read of [

@@ -515,7 +515,7 @@ forms read the joined row ([Names in an include `where`](./includes.md#names-in-
 
 **Without a qualifier**, a name reads the root, or in `.orderBy()` the output of that name. When the root does not have
 the column and a join returns it, the message gives the qualified name:
-`Declared column 'employees.score' is absent from the physical model. The query reads it as 'a.score'.` Write that name
+`Table 'employees' has no column 'score'. The query reads it as 'a.score'.` Write that name
 in the call of the position:
 
 | Position | Call |

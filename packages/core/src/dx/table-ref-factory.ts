@@ -8,14 +8,20 @@
  * @since DX-040
  */
 
-import { findDeclaredRelation, issueValue } from '@dbsp/types/internal';
+import {
+	findDeclaredRelation,
+	issueValue,
+	unknownColumnMessage,
+} from '@dbsp/types/internal';
 import type { ModelIR } from '../model-ir.js';
+import { InvalidOperationError } from './errors.js';
 import {
 	CALLBACK_SCOPE,
 	RELATION_FROM_TABLE,
 	RELATION_REROOT,
 } from './symbols.js';
 import {
+	type AllColumns,
 	BRAND,
 	COLUMN_META,
 	RELATION_META,
@@ -262,6 +268,52 @@ export function createRelationRef(
 	});
 }
 
+/** The declared column names of a table reference: a DDL helper can hide a column of its name. */
+const TABLE_COLUMNS = Symbol('dbsp:table-columns');
+
+/**
+ * Check a column name that only the running program knows, and type it as one
+ * of the table's columns, so that every clause of a query accepts it.
+ *
+ * @param table - The table reference that declares the column
+ * @param name - The name to check: a declared column, not a relation or `'*'`
+ * @returns `name`, typed as the union of the table's column names
+ * @throws Error when the table declares no column of this name
+ *
+ * @example
+ * ```typescript
+ * const sort = columnName(orm.tables.orders, request.query.sort);
+ * orm.select('orders').orderBy(sort);
+ * orm.select('orders')
+ *   .join('customers', { as: 'c', on: eq('c.id', exprRef('orders.customerId')) })
+ *   .orderBy(`c.${columnName(orm.tables.customers, name)}`);
+ * ```
+ */
+export function columnName<TRow extends Record<string, unknown>>(
+	table: { readonly '*': AllColumns<string, TRow> },
+	name: string,
+): Exclude<keyof TRow & string, '*'> {
+	const columns = (table as { [TABLE_COLUMNS]?: readonly string[] })[
+		TABLE_COLUMNS
+	];
+	if (columns === undefined)
+		throw new InvalidOperationError(
+			'columnName',
+			'the first argument is a table reference, such as orm.tables.orders',
+		);
+	if (name === '*' || !columns.includes(name))
+		throw new Error(
+			unknownColumnMessage(
+				{
+					kind: 'table',
+					name: (table as unknown as { [TABLE_META]: string })[TABLE_META],
+				},
+				name,
+			),
+		);
+	return name as Exclude<keyof TRow & string, '*'>;
+}
+
 /**
  * Create a TableRef object with columns and relations via Proxy.
  *
@@ -278,6 +330,7 @@ export function createTableRef(tableName: string, model: ModelIR): object {
 	const base = {
 		[TABLE_META]: tableName,
 		[BRAND]: 'TableRef' as const,
+		[TABLE_COLUMNS]: getColumnNames(tableIR.columns),
 	};
 
 	// The relations this table declares, by name: a table name is none.

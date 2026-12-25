@@ -877,10 +877,9 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			).rejects.toThrow("Use orderBy(exprRef('table.column'))");
 		}
 		await expect(
+			// @ts-expect-error not a column of posts
 			db.select('posts').orderBy('undeclared').cursorPaginate(),
-		).rejects.toThrow(
-			"Declared column 'posts.undeclared' is absent from the physical model",
-		);
+		).rejects.toThrow("Table 'posts' has no column 'undeclared'");
 		expect(submitted).toEqual([]);
 		await db.transaction(async (tx) => {
 			const single = tx.select('posts').columns(['id']).orderBy('id');

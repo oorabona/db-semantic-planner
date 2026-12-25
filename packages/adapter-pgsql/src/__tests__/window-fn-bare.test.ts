@@ -145,11 +145,10 @@ describe('window fields: qualified names through the ORM', () => {
 			orm
 				.select('symbols')
 				.join('file')
+				// @ts-expect-error path is a column of the joined table
 				.columns(['id', rowNumber().partitionBy('path').as('rn')])
 				.dump(),
-		).toThrow(
-			"Declared column 'symbols.path' is absent from the physical model.",
-		);
+		).toThrow("Table 'symbols' has no column 'path'.");
 	});
 
 	it('ORDER BY a relation join alias', () => {
@@ -206,9 +205,7 @@ describe('window fields: qualified names through the ORM', () => {
 				.join('file')
 				.columns(['id', rowNumber().partitionBy('file.nope').as('rn')])
 				.dump(),
-		).toThrow(
-			"Declared column 'files.nope' is absent from the physical model.",
-		);
+		).toThrow("Table 'files' has no column 'nope'.");
 	});
 });
 

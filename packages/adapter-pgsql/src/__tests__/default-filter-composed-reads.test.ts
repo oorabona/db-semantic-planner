@@ -15,10 +15,12 @@ import {
 	type QueryBuilder,
 	RawCteQueryBuilder,
 	ref,
+	type SubqueryBuilder,
 	SubqueryExpression,
 	schema,
 	some,
 	subquery,
+	type WhereIntent,
 } from '@dbsp/core';
 import { getRelationalReadPolicy } from '@dbsp/core/internal';
 import type { RecursiveIntent } from '@dbsp/types';
@@ -446,9 +448,7 @@ describe('a name reads the visible CTE of that name', () => {
 		const { local, under } = shadowedCte();
 		const body = local.select('posts').where(eq('author.active', true));
 		expect(() => under(local)(body).dump()).toThrowError(
-			new Error(
-				"Local relation 'users_exists_0' does not project expression column 'active'.",
-			),
+			new Error("CTE 'users' does not project column 'active'."),
 		);
 		expect(dumped(under(local, true)(body))).toEqual({
 			sql: `${USERS_ACTIVE_CTE} SELECT posts.* FROM posts WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts."authorId" = users_exists_0.id AND users_exists_0.active = $3)`,
@@ -461,7 +461,7 @@ describe('a name reads the visible CTE of that name', () => {
 		(as) => {
 			const { local, under } = shadowedCte();
 			const probe = local.withSchema('probe');
-			const joined = (body: ReturnType<typeof subquery>) =>
+			const joined = (body: SubqueryBuilder) =>
 				under(probe)(
 					probe.select('posts').join('lookup', {
 						as,
@@ -475,9 +475,7 @@ describe('a name reads the visible CTE of that name', () => {
 			expect(() =>
 				joined(subquery('users').select('id').where(eq('active', true))).dump(),
 			).toThrowError(
-				new Error(
-					"Local relation 'users_subq_0' does not project expression column 'active'.",
-				),
+				new Error("CTE 'users' does not project column 'active'."),
 			);
 		},
 	);
@@ -663,10 +661,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 				where: eq('entries.group.owner.id', 1),
 			}),
 		);
-	const underCte = (
-		where: Parameters<ReturnType<typeof filtered.select>['where']>[0],
-		name = 'w',
-	) =>
+	const underCte = (where: WhereIntent, name = 'w') =>
 		filtered
 			.withCte(name)
 			.fromUnnest({ id: [1] }, { id: 'int4' })
@@ -763,9 +758,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 			adapter,
 		});
 		const users = typed.tables.users;
-		const under = (
-			where: Parameters<ReturnType<typeof typed.select>['where']>[0],
-		) =>
+		const under = (where: WhereIntent) =>
 			typed
 				.withCte('w')
 				.fromUnnest({ id: [1] }, { id: 'int4' })

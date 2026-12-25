@@ -454,6 +454,13 @@ describe('#310 bigint js read type e2e', () => {
 				},
 				{ shortForm: null, longForm: null, simple: 42n },
 			]);
+			const counted = orm.select('default_bigint_samples').count({ as: 'n' });
+			const rows: { readonly n: bigint }[] = await counted.all();
+			expect(rows).toStrictEqual([{ n: 2n }]);
+			const streamed: unknown[] = [];
+			for await (const row of counted.stream({ chunkSize: 1 }))
+				streamed.push(row);
+			expect(streamed).toStrictEqual([{ n: 2n }]);
 		} finally {
 			await pool.query(`DROP TABLE ${SCHEMA}.default_bigint_samples`);
 		}
@@ -2786,9 +2793,11 @@ rr | select *`.all(),
 		`);
 		try {
 			const read = () =>
-				orm
-					.select('documents')
-					.columns([exprRef('documents.file_path'), literal(7).as('filePath')]);
+				orm.select('documents').columns([
+					// @ts-expect-error the declared name is filePath
+					exprRef('documents.file_path'),
+					literal(7).as('filePath'),
+				]);
 			await expect(read().unionAll(read()).all()).rejects.toThrow(
 				/statement executed.*duplicate public key "filePath"/,
 			);
@@ -7236,7 +7245,7 @@ counted | select n | union all (written | select n)`,
 						],
 						[
 							() => db.select('ledger').columns([sum('nope').as('s')]),
-							"Declared column 'ledger.nope' is absent from the physical model.",
+							"Table 'ledger' has no column 'nope'.",
 						],
 					];
 					for (const [query, message] of refused) {
@@ -7263,6 +7272,12 @@ counted | select n | union all (written | select n)`,
 
 		it('refuses at the call, before any query', async () => {
 			const db = await orm();
+			const named: Record<string, (field: string) => unknown> = {
+				sum,
+				avg,
+				min,
+				max,
+			};
 			const refused: readonly [() => unknown, string][] = [
 				[
 					() => countRows(''),
@@ -7291,11 +7306,11 @@ counted | select n | union all (written | select n)`,
 				...(['sum', 'avg', 'min', 'max'] as const).flatMap(
 					(name): [() => unknown, string][] => [
 						[
-							() => ({ sum, avg, min, max })[name](''),
+							() => named[name]?.(''),
 							`Invalid ${name}: field is empty; name the column to aggregate`,
 						],
 						[
-							() => ({ sum, avg, min, max })[name]('*'),
+							() => named[name]?.('*'),
 							`Invalid ${name}: ${name}('*') names no column; name the column to aggregate`,
 						],
 					],
