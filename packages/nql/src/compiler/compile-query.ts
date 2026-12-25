@@ -60,6 +60,7 @@ import { resolveBindingsInWhere } from './compile-mutation.js';
 import {
 	assertNoBindingRelationConstruct,
 	assertNoBindingRelationPath,
+	conditionRows,
 	expressionToField,
 	expressionToSql,
 	getKnownBindingColumns,
@@ -107,12 +108,14 @@ export function compileNestedQuery(
 	const savedContext = {
 		currentFromTable: ctx.currentFromTable,
 		currentRelationTarget: ctx.currentRelationTarget,
+		quantifiers: ctx.quantifiers,
 		currentHavingAliases: ctx.currentHavingAliases,
 	};
 
 	// A sub-query starts from its own table, outside any quantifier and any
 	// enclosing grouping (#1828).
 	ctx.currentRelationTarget = undefined;
+	ctx.quantifiers = undefined;
 	ctx.currentHavingAliases = undefined;
 	try {
 		const nestedBindings = bindings ?? activeBindingScopes.get(ctx);
@@ -123,7 +126,23 @@ export function compileNestedQuery(
 	} finally {
 		ctx.currentFromTable = savedContext.currentFromTable;
 		ctx.currentRelationTarget = savedContext.currentRelationTarget;
+		ctx.quantifiers = savedContext.quantifiers;
 		ctx.currentHavingAliases = savedContext.currentHavingAliases;
+	}
+}
+
+/** Compile a subquery of a condition or a SELECT list: it can name the rows around it. */
+export function compileSubquery(
+	query: NqlQuery,
+	ctx: CompilerContext,
+	fns: CompilerFns,
+): QueryIntent {
+	const enclosingRows = ctx.enclosingRows;
+	ctx.enclosingRows = conditionRows(ctx);
+	try {
+		return compileNestedQuery(query, ctx, fns) as QueryIntent;
+	} finally {
+		ctx.enclosingRows = enclosingRows;
 	}
 }
 

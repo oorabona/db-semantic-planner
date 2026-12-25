@@ -25,6 +25,7 @@ import {
 	isUpdateIntent,
 	isUpsertIntent,
 	literal,
+	type ModelIR,
 	NotYetSupportedError,
 	nqlRaw,
 	op,
@@ -2498,10 +2499,10 @@ describe('Bug regressions', () => {
 			const { sql, params } = nqlToSQLWithParams(
 				'employees | select lead(salary, 1, 0) over (order by name) as next_salary',
 			);
-			expect(sql).toContain('lead(');
-			expect(sql).toContain('salary');
-			expect(params).toContain(1);
-			expect(params).toContain(0);
+			expect(sql).toBe(
+				'select lead(employees.salary, $1, 0) over (order by employees.name asc) as next_salary from employees',
+			);
+			expect(params).toEqual([1]);
 		});
 
 		it('unwraps named params in lag/lead default values before binding', () => {
@@ -3900,12 +3901,10 @@ describe('CASE expression enhancements', () => {
 		const { sql, params } = nqlToSQLWithParams(
 			'employees | select case when salary > 50000 then salary * 1.1 else salary end as adjusted',
 		);
-		expect(sql).toContain('case when');
-		// salary should be a column ref in THEN and ELSE, with arithmetic
-		expect(sql).toMatch(/employees\.salary\s*\*/);
-		// 1.1 and 50000 should be parameters
-		expect(params).toContain(50000);
-		expect(params).toContain(1.1);
+		expect(sql).toBe(
+			'select case when employees.salary > $1 then employees.salary * 1.1 else employees.salary end as adjusted from employees',
+		);
+		expect(params).toEqual([50000]);
 	});
 
 	it('compiles CASE with AND in WHEN condition', () => {
@@ -5101,7 +5100,7 @@ describe('exact number of an NQL function argument (#1628)', () => {
 		],
 		[
 			'coalesce(lead(id, 1, 9007199254740993) over (order by id), 0)',
-			'SELECT COALESCE(lead(items.id, $1, -1.5) OVER (ORDER BY items.id ASC), $2) AS m FROM items',
+			'SELECT COALESCE(lead(items.id, $1, -1.5) OVER (ORDER BY items.id ASC), 0) AS m FROM items',
 		],
 	])(
 		'writes replaced digits in %s only when they are a number',
@@ -5197,5 +5196,662 @@ describe('whole-table authorization of NQL mutations (#1686)', () => {
 				}),
 			).toThrow(UnsafeOperationError);
 		}
+	});
+});
+
+describe('the row a name reads in an NQL quantifier (#1874)', () => {
+	const own = { name: 'text', data: 'jsonb', period: 'daterange' } as const;
+	const id = { type: 'integer', primaryKey: true } as const;
+	const model = schema({
+		departments: { id, ...own },
+		employees: {
+			id,
+			department_id: ref('departments', {
+				as: 'department',
+				inverse: 'staff',
+			}),
+			...own,
+		},
+		badges: {
+			id,
+			employee_id: ref('employees', { as: 'holder', inverse: 'badges' }),
+			...own,
+		},
+	});
+	const orm = createOrm({
+		schema: model,
+		adapter: createPgCompileOnlyAdapter(),
+	});
+	/** The SQL when the text is compiled before a model is known. */
+	const lateSql = (text: string, late: ModelIR, params = {}) =>
+		createPgCompileOnlyAdapter().compile(
+			compile(text, null, undefined, { params }).ast!,
+			{ model: late },
+		).sql;
+	/** The SQL of a condition, the same with the model known first or last. */
+	const sqlOf = (where: string) => {
+		const text = `departments | where ${where} | select id`;
+		const { sql } = orm.nql([text] as unknown as TemplateStringsArray).dump();
+		expect(lateSql(text, model.model)).toBe(sql);
+		return sql;
+	};
+
+	const D = 'departments';
+	const E = 'employees_exists_0';
+	const B = 'badges_exists_1';
+	/** The table each name starts from, by the aliases of the two quantifiers. */
+	const levels: readonly [
+		body: (condition: string) => string,
+		rows: Readonly<Record<string, string>>,
+	][] = [
+		[(c) => `some(staff, some(badges, ${c}))`, { '': B }],
+		[(c) => `some(staff as s, some(badges, ${c}))`, { '': B, 's.': E }],
+		[
+			(c) => `some(staff, some(badges as b, ${c}))`,
+			{ '': E, 'b.': B, 'employees.': E, 'badges.': B },
+		],
+		[
+			(c) => `some(staff as s, some(badges as b, ${c}))`,
+			{ '': E, 's.': E, 'b.': B },
+		],
+		// The inner alias hides the outer one.
+		[(c) => `some(staff as x, some(badges as x, ${c}))`, { '': E, 'x.': B }],
+		// An alias comes before the name of the table the inner one reaches.
+		[
+			(c) => `some(staff as badges, some(badges as b, ${c}))`,
+			{ '': E, 'badges.': E, 'b.': B },
+		],
+	];
+	/** A condition on the column `N`, and its SQL on the table `T`. */
+	const forms: readonly [condition: string, sql: string][] = [
+		["Nname = 'a'", 'T.name = $1'],
+		["Nname != 'a'", 'T.name <> $1'],
+		["Nname like 'a%'", 'T.name LIKE $1'],
+		["Nname in ('a', 'b')", 'T.name = ANY ($1)'],
+		["Nname between 'a' and 'b'", 'T.name BETWEEN $1 AND $2'],
+		['Nname is null', 'T.name IS NULL'],
+		['Nname is not null', 'T.name IS NOT NULL'],
+		[
+			'Nid in (badges | select id)',
+			'T.id = ANY (SELECT badges_subq_2.id FROM badges AS badges_subq_2)',
+		],
+		["Ndata ? 'k'", 'T.data ? $1'],
+		["Nname in '2024-Q1'", 'T.name >= $1 AND T.name < $2'],
+		["Ndata @> '{}'", 'T.data @> $1'],
+		["Ndata <@ '{}'", 'T.data <@ $1'],
+		["json_contains(Ndata, '{}')", 'T.data @> $1'],
+		["json_contained_by(Ndata, '{}')", 'T.data <@ $1'],
+		["json_extract_text(Ndata, 'k') = 'a'", '(T.data ->> $1) = $2'],
+		["Ndata->>'k' = 'a'", '(T.data ->> $1) = $2'],
+		["json_exists(Ndata, 'k')", 'T.data ? $1'],
+		['Nperiod overlaps [2024-01-01, 2024-01-31]', 'T.period && $1'],
+	];
+
+	for (const [body, rows] of levels)
+		for (const [name, table] of Object.entries(rows))
+			it(`reads ${name}column from ${table} in ${body('…')}`, () => {
+				for (const [condition, sql] of forms) {
+					const expected = `SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM badges AS badges_exists_1 WHERE employees_exists_0.id = badges_exists_1.employee_id AND ${sql.replaceAll('T.', `${table}.`)}))`;
+					expect(sqlOf(body(condition.replace('N', name)))).toBe(expected);
+				}
+			});
+
+	it.each([
+		[
+			'opens a relation on the left, also when the query joins it',
+			"badges.name = 'x'",
+			'EXISTS (SELECT 1 FROM badges AS badges_exists_2 WHERE employees.id = badges_exists_2.employee_id AND badges_exists_2.name = $1)',
+		],
+		[
+			'reads a joined column on the right of a column',
+			'd.name = badges.name',
+			'departments_exists_1.name = badges.name',
+		],
+		[
+			'reads a joined column on the right of a path',
+			'd.staff.name = badges.name',
+			'EXISTS (SELECT 1 FROM employees AS employees_exists_2 WHERE departments_exists_1.id = employees_exists_2.department_id AND employees_exists_2.name = badges.name)',
+		],
+	])('%s', (_, condition, sql) => {
+		const text = `employees | where some(department as d, ${condition}) | select id, badges.name | flat`;
+		const expected = `SELECT employees.id, badges.name AS "badges.name" FROM employees LEFT JOIN badges AS badges ON employees.id = badges.employee_id WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees.department_id = departments_exists_1.id AND ${sql})`;
+		expect(orm.nql([text] as unknown as TemplateStringsArray).dump().sql).toBe(
+			expected,
+		);
+		expect(lateSql(text, model.model)).toBe(expected);
+	});
+
+	it('reads the array test of a name on the row of the name', () => {
+		const text =
+			'departments | where some(staff as s, id = any(:ids) and s.id = any(:ids)) | select id';
+		const params = { ids: [1, 2] };
+		const expected =
+			'SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND departments.id = ANY ($1) AND employees_exists_0.id = ANY ($2))';
+		const { ast } = compile(text, model.model, undefined, { params });
+		expect(
+			createPgCompileOnlyAdapter().compile(ast!, { model: model.model }).sql,
+		).toBe(expected);
+		expect(lateSql(text, model.model, params)).toBe(expected);
+	});
+
+	it.each([
+		['name', 's.name', D, E],
+		['s.name', 'name', E, D],
+		['s.name', 's.name', E, E],
+		['name', 'name', D, D],
+		['name', 'employees.name', D, E],
+		['employees.name', 'departments.name', E, D],
+	])('compares %s with %s on their own rows', (left, right, from, to) => {
+		const start =
+			'SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND ';
+		expect(sqlOf(`some(staff as s, ${left} < ${right})`)).toBe(
+			`${start}${from}.name < ${to}.name)`,
+		);
+		expect(sqlOf(`some(staff as s, ${left} in (${right}, 'a'))`)).toBe(
+			`${start}(${from}.name = ANY ($1) OR ${from}.name = ${to}.name))`,
+		);
+		expect(sqlOf(`some(staff as s, ${left} not in (${right}, 'a'))`)).toBe(
+			`${start}NOT (${from}.name = ANY ($1) OR ${from}.name = ${to}.name))`,
+		);
+		expect(sqlOf(`some(staff as s, ${left} in (${right}, ${right}))`)).toBe(
+			`${start}(${from}.name = ${to}.name OR ${from}.name = ${to}.name))`,
+		);
+	});
+
+	it.each([
+		['some(badges as b, some(holder as h, h.name < s.name))', 'h.name'],
+		['some(badges, some(holder, name < s.name))', 'name'],
+	])('names an outer row from two levels below: %s', (body) => {
+		expect(sqlOf(`some(staff as s, ${body})`)).toBe(
+			'SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM badges AS badges_exists_1 WHERE employees_exists_0.id = badges_exists_1.employee_id AND EXISTS (SELECT 1 FROM employees AS employees_exists_2 WHERE badges_exists_1.employee_id = employees_exists_2.id AND employees_exists_2.name < employees_exists_0.name)))',
+		);
+	});
+
+	it.each([
+		['teams', 't.teams.id'],
+		['marks', 't.marks.id'],
+		// The name of the table, which is no relation of the row it is read from.
+		['marks', 'teams.marks.id'],
+	])(
+		'reads a binding a path reaches before the write between them: %s, %s',
+		(relation, path) => {
+			// `flags` is a binding of the statement, reached from an outer row by a
+			// relation that can have the name of its own table.
+			const program = createOrm({
+				schema: schema({
+					departments: { id, name: 'text' },
+					teams: {
+						id,
+						department_id: ref('departments', {
+							as: 'department',
+							inverse: 'staffed',
+						}),
+					},
+					members: { id, team_id: 'integer' },
+					flags: {
+						id,
+						team_id: ref('teams', { as: 'flagged', inverse: relation }),
+					},
+					logs: { id },
+				}),
+				adapter: createPgCompileOnlyAdapter(),
+			}).nql([
+				`members | select id, team_id | bind flags
+update members set team_id = 201 where id = 300 | select id | bind changed
+departments | where some(staffed as t, some(department as d, ${path} = 300)) | select id | bind chosen
+insert into logs from chosen | select id`,
+			] as unknown as TemplateStringsArray);
+			expect(program.dump().sql).toBe(
+				'WITH flags(id, team_id) AS (SELECT NULL::integer AS id, NULL::integer AS team_id WHERE false), __dbsp_write_source_1 AS (SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE teams_exists_0.department_id = departments_exists_1.id AND EXISTS (SELECT 1 FROM flags AS flags_exists_2 WHERE teams_exists_0.id = flags_exists_2.team_id AND flags_exists_2.id = $1)))) INSERT INTO logs (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 RETURNING logs.id AS id',
+			);
+		},
+	);
+
+	it('starts a relation path from the row its first name reads', () => {
+		const paths = (left: string, right = 'name') =>
+			sqlOf(`some(staff as s, some(badges as b, ${left} = ${right}))`);
+		const start =
+			'SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM badges AS badges_exists_1 WHERE employees_exists_0.id = badges_exists_1.employee_id AND ';
+		const department =
+			start +
+			'EXISTS (SELECT 1 FROM departments AS departments_exists_2 WHERE employees_exists_0.department_id = departments_exists_2.id AND departments_exists_2.name = employees_exists_0.name)))';
+		expect(paths('department.name')).toBe(department);
+		expect(paths('s.department.name')).toBe(department);
+		expect(paths('b.holder.name', 'b.name')).toBe(
+			start +
+				'EXISTS (SELECT 1 FROM employees AS employees_exists_2 WHERE badges_exists_1.employee_id = employees_exists_2.id AND employees_exists_2.name = badges_exists_1.name)))',
+		);
+		expect(paths('b.holder.name')).toBe(
+			start +
+				'EXISTS (SELECT 1 FROM employees AS employees_exists_2 WHERE badges_exists_1.employee_id = employees_exists_2.id AND employees_exists_2.name = employees_exists_0.name)))',
+		);
+	});
+
+	it.each([
+		[
+			's.data @> data',
+			"Column 'data' cannot be the value of '@>', which is bound as data. Use a literal or a named parameter.",
+		],
+		[
+			's.data <@ data',
+			"Column 'data' cannot be the value of '<@', which is bound as data. Use a literal or a named parameter.",
+		],
+		[
+			'json_contains(s.data, data)',
+			"Column 'data' cannot be the value of json_contains(), which is bound as data. Use a literal or a named parameter.",
+		],
+		[
+			'json_contained_by(s.data, data)',
+			"Column 'data' cannot be the value of json_contained_by(), which is bound as data. Use a literal or a named parameter.",
+		],
+	])('refuses a column where a value is bound: %s', (condition, message) => {
+		expect(() => sqlOf(`some(staff as s, ${condition})`)).toThrow(
+			new Error(`NQL compilation failed: ${message}`),
+		);
+	});
+
+	describe('a first word with several meanings', () => {
+		const named = schema({
+			departments: { id, name: 'text' },
+			employees: {
+				id,
+				name: 'text',
+				department_id: ref('departments', {
+					as: 'department',
+					inverse: { name: 'staff', many: true },
+				}),
+				manager_id: ref('employees', {
+					nullable: true,
+					roles: { parent: 'manager', children: 'reports' },
+				}),
+			},
+			// A table with a relation of its own name.
+			teams: {
+				id,
+				name: 'text',
+				parent_id: ref('teams', {
+					nullable: true,
+					roles: { parent: 'parent', children: 'teams' },
+				}),
+				department_id: ref('departments', {
+					as: 'department',
+					inverse: { name: 'teams', many: true },
+				}),
+			},
+		});
+		const adapter = createPgCompileOnlyAdapter({ model: named.model });
+		const namedOrm = createOrm({ schema: named, adapter });
+		const dump = (query: string) =>
+			namedOrm.nql([query] as unknown as TemplateStringsArray).dump().sql;
+		const dumpLate = (query: string) => lateSql(query, named.model);
+		const inTeams = (condition: string) =>
+			`SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND ${condition})`;
+		const inReports = (condition: string) =>
+			`SELECT employees.id FROM employees WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE employees.id = employees_exists_0.manager_id AND ${condition})`;
+		const inStaff = (condition: string) =>
+			`SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND ${condition})`;
+
+		it.each([
+			[
+				'after an alias, a relation of the name of its own table',
+				'departments | where some(teams as t, t.teams.id = 1)',
+				inTeams(
+					'EXISTS (SELECT 1 FROM teams AS teams_exists_1 WHERE teams_exists_0.id = teams_exists_1.parent_id AND teams_exists_1.id = $1)',
+				),
+			],
+			[
+				'without an alias, the table of the related row before its relation',
+				'departments | where some(teams, teams.id = 1)',
+				inTeams('teams_exists_0.id = $1'),
+			],
+			[
+				'without an alias, a relation of the related row before a table around it',
+				"teams | where some(department, teams.name = 'x')",
+				'SELECT teams.id FROM teams WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_0 WHERE teams.department_id = departments_exists_0.id AND EXISTS (SELECT 1 FROM teams AS teams_exists_1 WHERE departments_exists_0.id = teams_exists_1.department_id AND teams_exists_1.name = $1))',
+			],
+			[
+				'the same inside a quantifier with an alias',
+				"departments | where some(teams as t, some(department, teams.name = 'x'))",
+				inTeams(
+					'EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE teams_exists_0.department_id = departments_exists_1.id AND EXISTS (SELECT 1 FROM teams AS teams_exists_2 WHERE departments_exists_1.id = teams_exists_2.department_id AND teams_exists_2.name = $1))',
+				),
+			],
+			[
+				'with an alias, the table around before a relation of the related row',
+				"departments | where some(teams, some(department as d, teams.name = 'x'))",
+				inTeams(
+					'EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE teams_exists_0.department_id = departments_exists_1.id AND teams_exists_0.name = $1)',
+				),
+			],
+			[
+				'without an alias, a table around where no relation has the name',
+				"employees | where some(manager, some(department, employees.name = 'x'))",
+				'SELECT employees.id FROM employees WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE employees.manager_id = employees_exists_0.id AND EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees_exists_0.department_id = departments_exists_1.id AND employees_exists_0.name = $1))',
+			],
+			[
+				'the nearest row without an alias, past a row with one, on the left',
+				"employees | where some(reports, some(reports as r, employees.name = 'x'))",
+				inReports(
+					'EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE employees_exists_0.id = employees_exists_1.manager_id AND employees_exists_0.name = $1)',
+				),
+			],
+			[
+				'the only row of a table, which has an alias, on the left',
+				"departments | where some(teams as t, teams.name = 'x')",
+				inTeams('teams_exists_0.name = $1'),
+			],
+			[
+				'the only row of a table, which has an alias, on the right',
+				'departments | where some(teams as t, name = teams.name)',
+				inTeams('departments.name = teams_exists_0.name'),
+			],
+			[
+				'the nearest row without an alias, past a row with one',
+				'employees | where some(reports, some(reports as r, r.name = employees.name))',
+				inReports(
+					'EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE employees_exists_0.id = employees_exists_1.manager_id AND employees_exists_1.name = employees_exists_0.name)',
+				),
+			],
+			[
+				'the row without an alias on the right',
+				'employees | where some(reports as r, r.name = employees.name)',
+				inReports('employees_exists_0.name = employees.name'),
+			],
+			[
+				'the row without an alias on the left',
+				"employees | where some(reports as r, employees.name = 'x')",
+				inReports('employees.name = $1'),
+			],
+			[
+				'the nearest of two rows without an alias',
+				"employees | where some(reports, employees.name = 'x')",
+				inReports('employees_exists_0.name = $1'),
+			],
+			[
+				'the row without an alias from two quantifiers further in',
+				'employees | where some(reports as r, some(reports as q, employees.name = q.name))',
+				inReports(
+					'EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE employees_exists_0.id = employees_exists_1.manager_id AND employees.name = employees_exists_1.name)',
+				),
+			],
+			[
+				'the starting table from a quantifier without an alias',
+				"departments | where some(staff, departments.name = 'x')",
+				inStaff('departments.name = $1'),
+			],
+			[
+				'a path from the starting table',
+				'departments | where some(staff as s, departments.teams.name = s.name)',
+				inStaff(
+					'EXISTS (SELECT 1 FROM teams AS teams_exists_1 WHERE departments.id = teams_exists_1.department_id AND teams_exists_1.name = employees_exists_0.name)',
+				),
+			],
+			[
+				'an alias before a relation of the same name',
+				"departments | where some(staff as teams, teams.name = 'x')",
+				inStaff('employees_exists_0.name = $1'),
+			],
+			[
+				'an alias before the table of the same name',
+				"departments | where some(staff as departments, departments.name = 'x')",
+				inStaff('employees_exists_0.name = $1'),
+			],
+			[
+				'an alias before a relation of the same name, on the right',
+				'departments | where some(staff as teams, name = teams.name)',
+				inStaff('departments.name = employees_exists_0.name'),
+			],
+			[
+				'an alias before the table of the same name, on the right',
+				'departments | where some(staff as departments, name = departments.name)',
+				inStaff('departments.name = employees_exists_0.name'),
+			],
+			[
+				'the inner of two equal aliases, on the right',
+				'departments | where some(staff as x, some(reports as x, name = x.name))',
+				inStaff(
+					'EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE employees_exists_0.id = employees_exists_1.manager_id AND employees_exists_0.name = employees_exists_1.name)',
+				),
+			],
+			[
+				'in a subquery, the row of the query around it, on the right',
+				'employees | where department_id in (departments | where some(staff as s, s.name = employees.name) | select id)',
+				'SELECT employees.id FROM employees WHERE employees.department_id = ANY (SELECT departments_subq_0.id FROM departments AS departments_subq_0 WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE departments_subq_0.id = employees_exists_1.department_id AND employees_exists_1.name = employees.name))',
+			],
+			[
+				'in a subquery, the row of the query around it, on the left',
+				"employees | where department_id in (departments | where some(staff as s, employees.name = 'x') | select id)",
+				'SELECT employees.id FROM employees WHERE employees.department_id = ANY (SELECT departments_subq_0.id FROM departments AS departments_subq_0 WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE departments_subq_0.id = employees_exists_1.department_id AND employees.name = $1))',
+			],
+			[
+				'the same where the subquery becomes an EXISTS',
+				"departments | where id in (employees | where some(reports as r, departments.name = 'x') | select department_id)",
+				inStaff(
+					'EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE employees_exists_0.id = employees_exists_1.manager_id AND departments.name = $1)',
+				),
+			],
+			[
+				'the same on the right',
+				'departments | where id in (employees | where some(reports as r, r.name = departments.name) | select department_id)',
+				inStaff(
+					'EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE employees_exists_0.id = employees_exists_1.manager_id AND employees_exists_1.name = departments.name)',
+				),
+			],
+			[
+				'in a subquery, the alias of a quantifier around it',
+				'departments | where some(staff as s, s.manager_id in (employees | where some(department as d, d.name = s.name) | select id))',
+				inStaff(
+					'employees_exists_0.manager_id = ANY (SELECT employees_subq_1.id FROM employees AS employees_subq_1 WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_2 WHERE employees_subq_1.department_id = departments_exists_2.id AND departments_exists_2.name = employees_exists_0.name))',
+				),
+			],
+			[
+				'in a subquery, the alias of a quantifier around it, on the left',
+				'departments | where some(staff as s, s.manager_id in (employees | where some(department as d, s.name = d.name) | select id))',
+				inStaff(
+					'employees_exists_0.manager_id = ANY (SELECT employees_subq_1.id FROM employees AS employees_subq_1 WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_2 WHERE employees_subq_1.department_id = departments_exists_2.id AND employees_exists_0.name = departments_exists_2.name))',
+				),
+			],
+		])('%s', (_name, query, sql) => {
+			expect(dump(`${query} | select id`)).toBe(sql);
+			expect(dumpLate(`${query} | select id`)).toBe(sql);
+		});
+
+		it.each([
+			['s.name = employees.name', 'employees_exists_0.name = employees.name'],
+			["employees.name = 'x'", 'employees.name = $1'],
+		])('reads the row around a selected subquery: %s', (where, condition) => {
+			const query = `employees | select id, (departments | where some(staff as s, ${where}) | select count(*)) as n`;
+			const sql = `SELECT employees.id, (SELECT count(*) FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND ${condition})) AS n FROM employees`;
+			expect(dump(query)).toBe(sql);
+			expect(dumpLate(query)).toBe(sql);
+		});
+
+		it.each([
+			[
+				"some(reports as q, employees.name = 'x')",
+				"3 rows of 'employees', and each of them has an alias. Write the one you mean: 'q.name' or 'r.name' or 's.name'.",
+			],
+			[
+				'some(reports as q, q.name = employees.name)',
+				"3 rows of 'employees', and each of them has an alias. Write the one you mean: 'q.name' or 'r.name' or 's.name'.",
+			],
+			// `r.name` would be the inner row for both.
+			[
+				'some(reports as r, r.name = employees.name)',
+				"3 rows of 'employees', and each of them has an alias. Give each of them its own alias, then write the one you mean.",
+			],
+		])('names the rows to choose from: %s', (condition, message) => {
+			const query = `departments | where some(staff as s, some(reports as r, ${condition})) | select id`;
+			expect(() => dump(query)).toThrow(
+				expect.objectContaining({
+					message: `NQL compilation failed: 'employees.name' can be read from ${message}`,
+				}),
+			);
+			expect(() => dumpLate(query)).toThrow(
+				expect.objectContaining({
+					message: `'employees.name' can be read from ${message}`,
+				}),
+			);
+		});
+
+		it.each(["employees.name = 'x'", 't.name = employees.name'])(
+			'refuses the name of two aliased rows, one on each side of a subquery: %s',
+			(condition) => {
+				const query = `departments | where some(staff as s, s.department_id in (departments | where some(staff as t, ${condition}) | select id)) | select id`;
+				const message =
+					"'employees.name' can be read from 2 rows of 'employees', and each of them has an alias. Write the one you mean: 't.name' or 's.name'.";
+				expect(() => dump(query)).toThrow(
+					expect.objectContaining({
+						message: `NQL compilation failed: ${message}`,
+					}),
+				);
+				expect(() => dumpLate(query)).toThrow(
+					expect.objectContaining({ message }),
+				);
+			},
+		);
+
+		it.each(['m.name = d.name', 'd.name = m.name'])(
+			'reads the binding a quantifier starts from: %s',
+			(condition) => {
+				const [left, right] = condition
+					.replace('d.', 'departments_exists_0.')
+					.split(' = ');
+				expect(
+					dump(`employees | select id, name, department_id | bind m
+m | where some(department as d, ${condition}) | select id`),
+				).toBe(
+					`WITH m AS (SELECT employees.id, employees.name, employees.department_id FROM employees) SELECT m.id FROM m WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_0 WHERE m.department_id = departments_exists_0.id AND ${left} = ${right})`,
+				);
+			},
+		);
+
+		it.each([
+			["employees.name = 'x'", "'r.name' or 's.name'"],
+			['r.name = employees.name', "'r.name' or 's.name'"],
+			[
+				"employees.department.name = 'x'",
+				"'r.department.name' or 's.department.name'",
+			],
+			[
+				'some(department as d, d.name = employees.name)',
+				"'r.name' or 's.name'",
+			],
+			[
+				'r.department_id in (departments | where some(teams as t, t.name = employees.name) | select id)',
+				"'r.name' or 's.name'",
+			],
+		])(
+			'refuses the name of a table whose rows all have an alias: %s',
+			(condition, aliases) => {
+				const name = aliases.includes('department')
+					? 'employees.department.name'
+					: 'employees.name';
+				const query = `departments | where some(staff as s, some(reports as r, ${condition})) | select id`;
+				const message = `'${name}' can be read from 2 rows of 'employees', and each of them has an alias. Write the one you mean: ${aliases}.`;
+				expect(() => dump(query)).toThrow(
+					expect.objectContaining({
+						message: `NQL compilation failed: ${message}`,
+					}),
+				);
+				expect(() => dumpLate(query)).toThrow(
+					expect.objectContaining({ message }),
+				);
+			},
+		);
+
+		it.each([
+			["m.name = 'x'", 'departments_exists_0.name = $1'],
+			['name = m.name', 'm.name = departments_exists_0.name'],
+		])(
+			'reads an alias before the binding of the same name: %s',
+			(where, sql) => {
+				expect(
+					dump(`employees | select id, name, department_id | bind m
+m | where some(department as m, ${where}) | select id`),
+				).toBe(
+					`WITH m AS (SELECT employees.id, employees.name, employees.department_id FROM employees) SELECT m.id FROM m WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_0 WHERE m.department_id = departments_exists_0.id AND ${sql})`,
+				);
+			},
+		);
+
+		it.each([
+			'some(staff as s, s.department.name = :x)',
+			'some(staff, department.name = :x)',
+		])('follows a path from a binding that a relation reaches: %s', (where) => {
+			const query = `employees | select id, department_id | bind employees
+departments | where ${where.replace(':x', "'x'")} | select id`;
+			const sql = `WITH employees AS (SELECT employees.id, employees.department_id FROM employees) ${inStaff('EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees_exists_0.department_id = departments_exists_1.id AND departments_exists_1.name = $1)')}`;
+			expect(dump(query)).toBe(sql);
+			expect(dumpLate(query)).toBe(sql);
+		});
+
+		it('refuses a column on the right in a quantifier without an alias', () => {
+			expect(() =>
+				dump('departments | where some(staff, id = id) | select id'),
+			).toThrow(
+				"NQL binding reference marker 'id' survived into emitted SQL parameters",
+			);
+		});
+
+		it.each([
+			[
+				's.name = s.department.name',
+				"'department.name' is a relation path, and a compared value is a column of one row. Put the path on the left side.",
+			],
+			[
+				's.department.name = s.department.name',
+				"'department.name' is a relation path, and a compared value is a column of one row. Put the path on the left side.",
+			],
+			[
+				's.name = departments.teams.name',
+				"'teams.name' is a relation path, and a compared value is a column of one row. Put the path on the left side.",
+			],
+			[
+				's.name = teams.name',
+				"outerRef qualifier 'teams' is not visible in an enclosing query.",
+			],
+			[
+				's.name = nope.name',
+				"outerRef qualifier 'nope' is not visible in an enclosing query.",
+			],
+			[
+				"nope.name = 'x'",
+				"condition 'nope.name': 'nope' is not a relation of table 'departments'. One of its relations may be meant: 'staff' (employees.department_id), 'teams' (teams.department_id).",
+			],
+		])('refuses %s', (condition, message) => {
+			const query = `departments | where some(staff as s, ${condition}) | select id`;
+			expect(() => dump(query)).toThrow(expect.objectContaining({ message }));
+			expect(() => dumpLate(query)).toThrow(
+				expect.objectContaining({ message }),
+			);
+		});
+
+		it('refuses a row that the condition does not have', () => {
+			const query = (row: number) => () =>
+				namedOrm
+					.select('departments')
+					.columns(['id'])
+					.where({
+						kind: 'relationFilter',
+						relation: 'staff',
+						mode: 'some',
+						where: {
+							kind: 'comparison',
+							field: 'name',
+							row,
+							operator: 'eq',
+							value: 'x',
+						},
+					})
+					.dump().sql;
+			expect(query(1)()).toBe(inStaff('departments.name = $1'));
+			for (const row of [2, -1, 0.5])
+				expect(query(row)).toThrow(
+					new Error(
+						`Column 'name' is read from row ${row}, and the condition has 2.`,
+					),
+				);
+		});
 	});
 });

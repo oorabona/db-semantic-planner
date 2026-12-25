@@ -712,7 +712,7 @@ describe('compile-expression: relation filter with alias', () => {
 });
 
 // ===========================================================================
-// ROUND 2: OR with aliasContext/outerAliases (line 73)
+// OR and NOT in a quantifier with an alias
 // ===========================================================================
 
 describe('compile-expression: OR in relation filter context', () => {
@@ -733,7 +733,7 @@ describe('compile-expression: OR in relation filter context', () => {
 // ===========================================================================
 
 describe('compile-expression: NOT in WHERE', () => {
-	it('NOT wrapping a comparison passes aliasContext down', () => {
+	it('NOT over a comparison keeps the alias of the quantifier', () => {
 		const where = getWhere(
 			compileNql('users | where some(orders as o, not o.total > 100)'),
 		) as WhereRelationFilterIntent;

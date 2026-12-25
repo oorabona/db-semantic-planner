@@ -70,7 +70,10 @@ describe('FIX-12: non-string type-confusion guards for SQL-splice helpers', () =
 		};
 	}
 
-	function makeAlterEnumAddValueDiff(value: string): SchemaDiff {
+	function makeAlterEnumAddValueDiff(
+		value: string,
+		position: { readonly after?: string; readonly before?: string } = {},
+	): SchemaDiff {
 		return {
 			changes: [
 				{
@@ -78,7 +81,11 @@ describe('FIX-12: non-string type-confusion guards for SQL-splice helpers', () =
 					table: '',
 					destructive: false,
 					details: '',
-					meta: { enum: { name: 'status', values: ['active'] }, value },
+					meta: {
+						enum: { name: 'status', values: ['active'] },
+						value,
+						...position,
+					},
 				},
 			],
 			hasDestructive: false,
@@ -144,6 +151,20 @@ describe('FIX-12: non-string type-confusion guards for SQL-splice helpers', () =
 		expect(() =>
 			generateMigrationSQL(makeAlterEnumAddValueDiff(forgedNonString())),
 		).toThrow(/Invalid enum value: expected a string, received object/);
+		expect(() =>
+			generateMigrationSQL(
+				makeAlterEnumAddValueDiff('pending', { after: forgedNonString() }),
+			),
+		).toThrow(
+			/Invalid enum AFTER position: expected a string, received object/,
+		);
+		expect(() =>
+			generateMigrationSQL(
+				makeAlterEnumAddValueDiff('pending', { before: forgedNonString() }),
+			),
+		).toThrow(
+			/Invalid enum BEFORE position: expected a string, received object/,
+		);
 	});
 
 	it('DDL enum phase literal escaping rejects a forged non-string value', () => {
