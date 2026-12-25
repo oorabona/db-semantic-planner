@@ -924,7 +924,9 @@ function buildTrustedRelationColumnOutputDescriptor(
 	const { js, readFamily } = source;
 	// The values of a local relation are those of its body, not of the table.
 	const list =
-		shape.kind === 'array' && local.outputs === undefined
+		shape.kind === 'array' &&
+		local.cteName === undefined &&
+		local.outputs === undefined
 			? columnListRead(
 					column,
 					js && {

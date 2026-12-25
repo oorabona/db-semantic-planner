@@ -184,7 +184,43 @@ const TYPES = {
 		'(1,"a b")',
 	],
 	oids: ['oid', { type: 'string', dbType: 'oid' }, '123', 123],
-	quoted: ['float8', { type: 'number', dbType: '"float8"' }, '1.75', 1.75],
+	quoted: [
+		'float8',
+		{ type: 'number', dbType: '"float8"' },
+		`'Infinity'`,
+		Number.POSITIVE_INFINITY,
+	],
+	zone: [
+		'timetz',
+		{ type: 'time', dbType: 'timetz' },
+		`'03:04:05+02'`,
+		'03:04:05+02',
+	],
+	zones: [
+		'timetz[]',
+		{ type: 'time', dbType: 'timetz[]' },
+		`'{03:04:05+02,03:04:05-05:30}'`,
+		['03:04:05+02', '03:04:05-05:30'],
+	],
+	fields: [
+		'interval day to second',
+		{ type: 'string', dbType: 'interval day to second' },
+		`'1 day 02:00'`,
+		{ days: 1, hours: 2 },
+	],
+	blobs: [
+		'bytea[]',
+		{ type: 'string', dbType: 'bytea[]' },
+		`ARRAY['\\xdeadbeef'::bytea]`,
+		[Buffer.from('deadbeef', 'hex')],
+	],
+	// An enum can have the name of a type of PostgreSQL.
+	date_enum: [
+		`${SCOPE}."date"`,
+		{ type: 'string', dbType: { enum: 'date' } },
+		`'pending'`,
+		'pending',
+	],
 	bigs_named: [
 		'bigint[]',
 		{ type: 'bigint', dbType: '_int8' },
@@ -223,36 +259,41 @@ const arrays = {
 const ARRAY_COLUMNS = `ids bigint[] DEFAULT '[0:0]={${WIDE}}',
 	rates numeric[] DEFAULT '{1234567890.12345678901,NULL}'`;
 const ARRAY_VALUES = { ids: [WIDE], rates: ['1234567890.12345678901', null] };
-const db = schema({
-	tops: { id, ...declared },
-	mids: {
-		id,
-		topId: ref('tops', { as: 'top', inverse: 'mids' }),
-		bossId: ref('mids', {
-			nullable: true,
-			roles: {
-				parent: 'boss',
-				children: 'reports',
-				ascendant: 'ascendant',
-				descendant: 'descendant',
-			},
-		}),
-		...declared,
+const db = schema(
+	{
+		tops: { id, ...declared },
+		mids: {
+			id,
+			topId: ref('tops', { as: 'top', inverse: 'mids' }),
+			bossId: ref('mids', {
+				nullable: true,
+				roles: {
+					parent: 'boss',
+					children: 'reports',
+					ascendant: 'ascendant',
+					descendant: 'descendant',
+				},
+			}),
+			...declared,
+		},
+		leaves: {
+			id,
+			midId: ref('mids', { as: 'mid', inverse: 'leaves' }),
+			...declared,
+		},
+		shops: { id, opened: 'date', ...arrays },
+		sales: {
+			id,
+			shopId: ref('shops', { as: 'shop', inverse: 'sales' }),
+			amount: 'bigint',
+			at: 'timestamp',
+			...arrays,
+		},
 	},
-	leaves: {
-		id,
-		midId: ref('mids', { as: 'mid', inverse: 'leaves' }),
-		...declared,
-	},
-	shops: { id, opened: 'date', ...arrays },
-	sales: {
-		id,
-		shopId: ref('shops', { as: 'shop', inverse: 'sales' }),
-		amount: 'bigint',
-		at: 'timestamp',
-		...arrays,
-	},
-});
+	undefined,
+	undefined,
+	{ enums: { date: ['ok', 'pending'] } },
+);
 
 type Row = Record<string, any>;
 const typed = (row: Row | undefined): Row =>
@@ -278,6 +319,7 @@ beforeAll(async () => {
 		DROP SCHEMA IF EXISTS ${SCOPE} CASCADE;
 		CREATE SCHEMA ${SCOPE};
 		CREATE TYPE ${SCOPE}.mood AS ENUM (E'a"b\\\\c,(d)\\n', '', U&'a\\00A0b');
+		CREATE TYPE ${SCOPE}."date" AS ENUM ('ok', 'pending');
 		CREATE DOMAIN ${SCOPE}.day AS date;
 		CREATE DOMAIN ${SCOPE}.ratio AS float8;
 		CREATE TYPE ${SCOPE}.pair AS (n integer, label text);
@@ -1111,6 +1153,34 @@ s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
 		}
 	});
 
+	it('leaves a jsonb column beside a list to the parser of the client', async () => {
+		const thrown = new TypeError('refused');
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		const program =
+			'tops | select id, doc | bind t\nt | where id = 1 | select doc, mids.big as v';
+		const read = (): Promise<unknown> =>
+			ormOn(pool)
+				.nql(Object.assign([program], { raw: [program] }))
+				.all();
+		try {
+			const client = await pool.connect();
+			client.setTypeParser(3802, 'text', (value) => `seen:${value}`);
+			client.release();
+			expect(await read()).toEqual([{ doc: 'seen:{"a": [1, 2]}', v: [WIDE] }]);
+			const again = await pool.connect();
+			again.setTypeParser(3802, 'text', () => {
+				throw thrown;
+			});
+			again.release();
+			expect(await read().catch((reason: unknown) => reason)).toBe(thrown);
+		} finally {
+			await pool.end();
+		}
+	});
+
 	it('gives the parser of an array the text of a direct select', async () => {
 		const pool = new pg.Pool({
 			connectionString: process.env.DATABASE_URL,
@@ -1129,6 +1199,145 @@ s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
 			).toEqual([{ v: ['seen:{2026-01-02}'] }]);
 		} finally {
 			await pool.end();
+		}
+	});
+
+	it('knows its type from the declaration of the column', async () => {
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		try {
+			const client = await pool.connect();
+			for (const oid of [23, 701])
+				client.setTypeParser(oid, 'text', (value) => `seen:${value}`);
+			client.release();
+			const query =
+				'tops | select id, 1 as one | bind t\nt | where id = 1 | select mids.quoted as quoted, mids.ratio as ratio, mids.id as ids';
+			expect(
+				await ormOn(pool)
+					.nql(Object.assign([query], { raw: [query] }))
+					.all(),
+			).toEqual([{ quoted: ['seen:Infinity'], ratio: [1.75], ids: [1] }]);
+			// The declaration of a domain over a time does not say its time zone.
+			const domain = schema({
+				shops: { id },
+				sales: {
+					id,
+					shopId: ref('shops', { inverse: 'sales' }),
+					amount: 'bigint',
+					at: { type: 'timestamp', dbType: `${SCOPE}.local_time` },
+				},
+			});
+			expect(
+				await nqlOn(pool, 'l | where id = 1 | select t', domain).all(),
+			).toEqual([
+				{ t: ['2026-01-02T03:04:05+00:00', '2026-01-03T03:04:05+00:00'] },
+			]);
+		} finally {
+			await pool.end();
+		}
+	});
+
+	it('has the ISO style of JSON under another DateStyle', async () => {
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+			options: '-c DateStyle=German -c TimeZone=UTC',
+		});
+		try {
+			expect(await nqlOn(pool, 'l | where id = 1 | select t').all()).toEqual([
+				{
+					t: [
+						new Date('2026-01-02T03:04:05.000Z'),
+						new Date('2026-01-03T03:04:05.000Z'),
+					],
+				},
+			]);
+		} finally {
+			await pool.end();
+		}
+	});
+
+	it('is compared only as jsonb', async () => {
+		const distinct = 's | select distinct id, sales.amount as v';
+		expect(
+			valuesOf(await (await nql(`${distinct} | union (${distinct})`)).all()),
+		).toEqual([first, second]);
+		for (const program of ['l | select distinct v', 'l | union (l)'])
+			await expect((await nql(program)).all()).rejects.toThrow(
+				'could not identify an equality operator for type json',
+			);
+		const refused =
+			'tops | select id | bind t\nt | select distinct id, mids.raw_doc as v';
+		await expect(
+			ormOn(await getTestPool())
+				.nql(Object.assign([refused], { raw: [refused] }))
+				.all(),
+		).rejects.toThrow('unsupported Unicode escape sequence');
+	});
+
+	it('applies the js option that both branches have', async () => {
+		const text = schema({
+			shops: { id },
+			sales: {
+				id,
+				shopId: ref('shops', { inverse: 'sales' }),
+				amount: { type: 'bigint', js: 'string' },
+				at: 'timestamp',
+			},
+		});
+		const rows = await nqlOn(
+			await getTestPool(),
+			'l | where id = 1 | union all (l | where id = 1)',
+			text,
+		).all();
+		const row = {
+			id: 1,
+			v: ['2', `${WIDE}`],
+			t: [
+				new Date('2026-01-02T03:04:05.000Z'),
+				new Date('2026-01-03T03:04:05.000Z'),
+			],
+			n: [1, 2],
+		};
+		expect(rows).toEqual([row, row]);
+	});
+
+	it('is found beside the columns of an open star and under its own casing', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCOPE}.crew_teams (id integer PRIMARY KEY, extra text);
+			CREATE TABLE ${SCOPE}.crew_people (id integer, team_id integer, badge_no bigint);
+			INSERT INTO ${SCOPE}.crew_teams VALUES (1, 'x');
+			INSERT INTO ${SCOPE}.crew_people VALUES (1, 1, ${WIDE});
+		`);
+		try {
+			const model = schema({
+				crewTeams: { id },
+				crewPeople: {
+					id,
+					teamId: ref('crewTeams', { as: 'team', inverse: 'people' }),
+					badgeNo: 'bigint',
+				},
+			});
+			const program =
+				'crewTeams | bind t\nt | select *, people.badgeNo as badges';
+			expect(
+				await (
+					createOrm({
+						schema: model,
+						adapter: createPgAdapter(pool, {
+							schemaName: SCOPE,
+							dbCasing: 'snake_case',
+						}),
+					}) as any
+				)
+					.nql(Object.assign([program], { raw: [program] }))
+					.all(),
+			).toEqual([{ id: 1, extra: 'x', badges: [WIDE] }]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCOPE}.crew_people, ${SCOPE}.crew_teams`);
 		}
 	});
 

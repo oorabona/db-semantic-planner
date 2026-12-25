@@ -13,7 +13,12 @@ import {
 	convertDeclaredNumericReadValue,
 } from '@dbsp/types/internal';
 import type { FieldDef } from 'pg';
-import { canonicalDbTypeParts, renderColumnDbType } from './db-type.js';
+import {
+	canonicalDbTypeParts,
+	isDeclaredEnumType,
+	isIntervalTypeName,
+	renderColumnDbType,
+} from './db-type.js';
 import type { TextParserOf } from './included-values.js';
 import { slotRead } from './result-projection.js';
 
@@ -51,14 +56,15 @@ const TYPES: readonly (readonly [string, string, number, number])[] = [
 const NUMBER_OIDS: ReadonlySet<number> = new Set([
 	20, 1016, 700, 1021, 701, 1022, 1700, 1231,
 ]);
-const TIMESTAMP_OIDS: ReadonlySet<number> = new Set([1114, 1115, 1184, 1185]);
-/** The logical types that name one PostgreSQL type, also for a domain. */
+/** The types that JSON writes with a `T` or with all of a time zone. */
+const TEMPORAL_OIDS: ReadonlySet<number> = new Set([
+	1114, 1115, 1184, 1185, 1266, 1270,
+]);
+/** The logical types that name one PostgreSQL type, for a domain over it. */
 const EXACT_LOGICAL_TYPES: ReadonlySet<string> = new Set([
 	'bigint',
 	'decimal',
 	'date',
-	'time',
-	'timestamp',
 ]);
 
 function knownType(
@@ -67,7 +73,9 @@ function knownType(
 	const { base, isArray } = canonicalDbTypeParts(declaration);
 	const plain = base.replace(/^pg_catalog\./, '');
 	const quoted = /^"([^"]+)"$/.exec(plain)?.[1];
-	const name = quoted ?? plain.toLowerCase();
+	const name = isIntervalTypeName(plain)
+		? 'interval'
+		: (quoted ?? plain.toLowerCase());
 	// PostgreSQL names the array of `int8` `_int8`.
 	const element = name.startsWith('_') ? name.slice(1) : undefined;
 	for (const [spelling, catalogName, typeOid, arrayOid] of TYPES) {
@@ -83,6 +91,8 @@ export function columnListRead(
 	column: ColumnIR,
 	conversion: CompiledColumnMetadata | undefined,
 ): ListRead | undefined {
+	// An enum can have the name of a type of PostgreSQL.
+	if (isDeclaredEnumType(column)) return undefined;
 	const type =
 		knownType(renderColumnDbType(column)) ??
 		(EXACT_LOGICAL_TYPES.has(column.type)
@@ -204,7 +214,7 @@ export function readList(
 		{ name: outputKey, dataTypeID: list.typeOid } as FieldDef,
 	);
 	const parse = numeric ? undefined : parserOf(list.typeOid);
-	const elementText = TIMESTAMP_OIDS.has(list.typeOid)
+	const elementText = TEMPORAL_OIDS.has(list.typeOid)
 		? temporalText
 		: (value: string) => value;
 	const readValue = (text: string): unknown => {
