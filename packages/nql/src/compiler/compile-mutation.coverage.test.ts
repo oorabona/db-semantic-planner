@@ -837,7 +837,7 @@ describe('compile-mutation: RETURNING with alias', () => {
 
 		expect(result.success).toBe(false);
 		expect(result.errors[0]?.message).toBe(
-			"The select after a mutation can only return columns of the written table, not 'posts.id'. Write the bare column name, or read 'posts.id' in a separate query.",
+			"The select after a mutation can only return columns of the written table, not 'posts.id'. Write the bare column name, or read the other table or the relation in a separate query.",
 		);
 	});
 

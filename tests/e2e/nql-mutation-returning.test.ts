@@ -125,15 +125,15 @@ update employees set level = 9 where id = 2 | select upper(name) as n`,
 		],
 		[
 			"update employees set name = 'b' where id = 1 | select posts.id",
-			"The select after a mutation can only return columns of the written table, not 'posts.id'. Write the bare column name, or read 'posts.id' in a separate query.",
+			"The select after a mutation can only return columns of the written table, not 'posts.id'. Write the bare column name, or read the other table or the relation in a separate query.",
 		],
 		[
 			"update employees set name = 'b' where id = 1 | select posts.id as n",
-			"The select after a mutation can only return columns of the written table, not 'posts.id'. Write the bare column name, or read 'posts.id' in a separate query.",
+			"The select after a mutation can only return columns of the written table, not 'posts.id'. Write the bare column name, or read the other table or the relation in a separate query.",
 		],
 		[
 			"update employees set name = 'b' where id = 1 | select employees.posts.id",
-			"The select after a mutation can only return columns of the written table, not 'employees.posts.id'. Write the bare column name, or read 'employees.posts.id' in a separate query.",
+			"The select after a mutation can only return columns of the written table, not 'employees.posts.id'. Write the bare column name, or read the other table or the relation in a separate query.",
 		],
 		[
 			'update employees set name = \'b\' where id = 1 | select employees."*"',
@@ -141,11 +141,11 @@ update employees set level = 9 where id = 2 | select upper(name) as n`,
 		],
 		[
 			"update employees set name = 'b' where id = 1 | select name[2]",
-			"The select after a mutation can only return columns of the written table, not 'name[2]'. Write the bare column name, or read 'name[2]' in a separate query.",
+			"The select after a mutation can only return columns of the written table, not 'name[2]'. Write the bare column name, or read the other table or the relation in a separate query.",
 		],
 		[
 			"update employees set name = 'b' where id = 1 | select employees[2].name",
-			"The select after a mutation can only return columns of the written table, not 'employees[2].name'. Write the bare column name, or read 'employees[2].name' in a separate query.",
+			"The select after a mutation can only return columns of the written table, not 'employees[2].name'. Write the bare column name, or read the other table or the relation in a separate query.",
 		],
 		[
 			'update employees set name = \'b\' where id = 1 | select "employees.name" as n',

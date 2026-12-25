@@ -543,7 +543,7 @@ function returnedColumn(
 	].join('.');
 	throw new NqlSemanticException(
 		NqlErrorCodes.SEM_INVALID_SYNTAX,
-		`The select after a mutation can only return columns of the written table, not '${written}'. Write the bare column name, or read '${written}' in a separate query.`,
+		`The select after a mutation can only return columns of the written table, not '${written}'. Write the bare column name, or read the other table or the relation in a separate query.`,
 	);
 }
 
