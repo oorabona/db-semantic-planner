@@ -66,6 +66,7 @@ import {
 } from '../physical-model/observed-constraints.js';
 import {
 	defaultFactsOf,
+	isLiveGeneratedDefault,
 	sameDefaultByFact,
 	sequenceOfDefault,
 } from '../schema-binding.js';
@@ -1955,6 +1956,10 @@ function compareColumns(
 				{ column: schemaCol, fact: facts.schema?.get(name) },
 				{ column: dbCol, fact: facts.db?.get(name) },
 			),
+			isLiveGeneratedDefault(schemaCol, {
+				column: dbCol,
+				fact: facts.db?.get(name),
+			}),
 		);
 	}
 
@@ -1978,13 +1983,15 @@ function compareColumnDetails(
 	db: ColumnIR,
 	changes: SchemaChange[],
 	sameDefault: boolean | undefined,
+	liveGeneratedDefault: boolean,
 ): void {
 	const changeStart = changes.length;
 	const declaredGeneratedSequence =
 		schema.autoIncrement === true && schema.default === undefined;
 	const liveGeneratedSequence = db.autoIncrement === true;
 	const generatedSequenceChanged =
-		declaredGeneratedSequence !== liveGeneratedSequence;
+		declaredGeneratedSequence !== liveGeneratedSequence &&
+		!liveGeneratedDefault;
 	if (generatedSequenceChanged) {
 		const direction = declaredGeneratedSequence ? 'Enable' : 'Disable';
 		changes.push({
@@ -2094,6 +2101,7 @@ function compareColumnDetails(
 	const dbDefault = normalizeDefault(db.default);
 	const ignoreGeneratedSequenceDefault =
 		generatedSequenceChanged ||
+		liveGeneratedDefault ||
 		(declaredGeneratedSequence &&
 			liveGeneratedSequence &&
 			schema.default === undefined &&

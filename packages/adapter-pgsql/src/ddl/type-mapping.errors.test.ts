@@ -88,6 +88,8 @@ describe('mapColumnType', () => {
 		});
 
 		it.each([
+			['smallint', 'SMALLSERIAL'],
+			['pg_catalog.int2', 'SMALLSERIAL'],
 			['integer', 'SERIAL'],
 			['bigint', 'BIGSERIAL'],
 			['pg_catalog.int4', 'SERIAL'],

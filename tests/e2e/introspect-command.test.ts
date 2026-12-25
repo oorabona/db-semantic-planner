@@ -9697,7 +9697,64 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 		}
 	});
 
-	it('re-emits introspected SERIAL and BIGSERIAL with independent owned sequences', async () => {
+	it.each([
+		[
+			'another increment',
+			'ALTER SEQUENCE %s.items_n_seq INCREMENT 5',
+			'items_n_seq',
+		],
+		[
+			'another name',
+			'ALTER SEQUENCE %s.items_n_seq RENAME TO numbers',
+			'numbers',
+		],
+		['its own options', '', 'items_n_seq'],
+	])(
+		'reports no change for a default that names the live sequence with %s (#2087)',
+		async (_kind, change, sequence) => {
+			const live = 'dbsp_serial_live';
+			await createSchema(live);
+			try {
+				const pool = await getTestPool();
+				await pool.query(
+					`CREATE TABLE ${live}.items (n smallserial CONSTRAINT pk_items PRIMARY KEY); ${change.replace('%s', live)}`,
+				);
+				const adapter = await createPgsqlAdapterForSchema(live);
+				const changesFor = async (name: string) =>
+					(
+						await comparePgDatabaseSchema(
+							adapter,
+							createPgPhysicalModel({
+								mode: 'logical',
+								model: schema({
+									items: {
+										n: {
+											type: 'integer',
+											dbType: 'int2',
+											primaryKey: true,
+											default: {
+												sql: `nextval('${live}.${name}'::regclass)`,
+											},
+										},
+									},
+								}).model,
+								schema: live,
+							}),
+							{ ignoreUnmanagedExtensions: true },
+						)
+					).changes.map(({ kind }) => kind);
+				expect(await changesFor(sequence)).toEqual([]);
+				await pool.query(`CREATE SEQUENCE ${live}.unrelated`);
+				expect(await changesFor('unrelated')).toContain(
+					'alter_column_auto_increment',
+				);
+			} finally {
+				await dropSchema(live);
+			}
+		},
+	);
+
+	it('re-emits introspected SERIAL, BIGSERIAL and SMALLSERIAL (#2087) with independent owned sequences', async () => {
 		const source = 'dbsp_serial_source';
 		const target = 'dbsp_serial_target';
 		await createSchema(source);
@@ -9705,7 +9762,7 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 		try {
 			const pool = await getTestPool();
 			await pool.query(
-				'CREATE TABLE dbsp_serial_source.widgets (id SERIAL PRIMARY KEY, counter BIGSERIAL)',
+				'CREATE TABLE dbsp_serial_source.widgets (id SERIAL PRIMARY KEY, counter BIGSERIAL, small SMALLSERIAL)',
 			);
 			await pool.query('INSERT INTO dbsp_serial_source.widgets DEFAULT VALUES');
 			const adapter = await createPgsqlAdapterForSchema(target);
@@ -9713,7 +9770,9 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 			expect(introspected.model.getTable('widgets')?.columns).toEqual([
 				expect.objectContaining({ name: 'id', autoIncrement: true }),
 				expect.objectContaining({ name: 'counter', autoIncrement: true }),
+				expect.objectContaining({ name: 'small', autoIncrement: true }),
 			]);
+			expect(introspected.warnings).toBeUndefined();
 			const desired = createPgPhysicalModel({
 				mode: 'logical',
 				model: introspected.model,
@@ -9721,32 +9780,33 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 			});
 			const statements = generateDDL(desired);
 			expect(schemaStatements(statements)).toEqual([
-				'CREATE TABLE "dbsp_serial_target"."widgets" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  CONSTRAINT "widgets_pkey" PRIMARY KEY ("id")\n);',
+				'CREATE TABLE "dbsp_serial_target"."widgets" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  "small" SMALLSERIAL,\n  CONSTRAINT "widgets_pkey" PRIMARY KEY ("id")\n);',
 			]);
 			for (const statement of statements) await pool.query(statement);
 			const owned = await pool.query(
-				"SELECT pg_get_serial_sequence('dbsp_serial_target.widgets', 'id') AS id, pg_get_serial_sequence('dbsp_serial_target.widgets', 'counter') AS counter",
+				"SELECT pg_get_serial_sequence('dbsp_serial_target.widgets', 'id') AS id, pg_get_serial_sequence('dbsp_serial_target.widgets', 'counter') AS counter, pg_get_serial_sequence('dbsp_serial_target.widgets', 'small') AS small",
 			);
 			expect(owned.rows).toEqual([
 				{
 					id: 'dbsp_serial_target.widgets_id_seq',
 					counter: 'dbsp_serial_target.widgets_counter_seq',
+					small: 'dbsp_serial_target.widgets_small_seq',
 				},
 			]);
 			expect(
 				(
 					await pool.query(
-						'INSERT INTO dbsp_serial_target.widgets DEFAULT VALUES RETURNING id, counter',
+						'INSERT INTO dbsp_serial_target.widgets DEFAULT VALUES RETURNING id, counter, small',
 					)
 				).rows,
-			).toEqual([{ id: 1, counter: '1' }]);
+			).toEqual([{ id: 1, counter: '1', small: 1 }]);
 			expect(
 				(
 					await pool.query(
-						'INSERT INTO dbsp_serial_target.widgets DEFAULT VALUES RETURNING id, counter',
+						'INSERT INTO dbsp_serial_target.widgets DEFAULT VALUES RETURNING id, counter, small',
 					)
 				).rows,
-			).toEqual([{ id: 2, counter: '2' }]);
+			).toEqual([{ id: 2, counter: '2', small: 2 }]);
 			expect(
 				(
 					await comparePgDatabaseSchema(adapter, desired, {

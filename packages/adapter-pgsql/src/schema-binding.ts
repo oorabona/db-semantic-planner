@@ -117,6 +117,24 @@ export function sameDefaultByFact(
 		: undefined;
 }
 
+/**
+ * Whether a declared default is the very text of the generated default that the
+ * database has. The column of a SERIAL has no default in its model, only the fact.
+ */
+export function isLiveGeneratedDefault(
+	declared: ColumnIR,
+	live: ComparedDefault,
+): boolean {
+	const sqlOf = (value: unknown) =>
+		(value as { readonly sql?: unknown } | null | undefined)?.sql;
+	const sql = sqlOf(declared.default);
+	return (
+		live.column.autoIncrement === true &&
+		sql !== undefined &&
+		sql === (sqlOf(live.column.default) ?? live.fact?.sql)
+	);
+}
+
 /** Refuse a model that still uses objects of another schema than its target. */
 export function assertModelTarget(model: ModelIR, schema: string): void {
 	const { boundTo } = model;
