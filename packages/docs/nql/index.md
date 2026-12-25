@@ -1520,6 +1520,11 @@ SELECT employees.name, COALESCE((WITH RECURSIVE "allReports_walk" AS (SELECT __n
 ```
 </details>
 
+In a column of the list, a depth after the name stops the walk there: `allReports[2].name` returns the first two levels.
+It is a whole number from 1 to 100, and it replaces the relation's `maxDepth`. The star takes no depth. In a query
+that reads a table, the columns of one hierarchy are read from the same rows, so each of them writes the same depth: `allReports[2].name, allReports.title`
+is refused.
+
 Selected pseudo-column fields use the same payload resolver and private traversal keys:
 
 ```nql
