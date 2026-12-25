@@ -6053,4 +6053,76 @@ describe('default filters given to a compiled NQL bundle', () => {
 			['open'],
 		]);
 	});
+
+	it('compiles the column when only the source of the binding has a filter', () => {
+		expect(
+			compiled(`${own}employees | select id, dept.name`, {
+				employees: filters.employees,
+			}),
+		).toEqual([
+			'WITH departments AS (SELECT departments.id, departments.name FROM departments), employees AS (SELECT employees.id, employees.name, employees.dept_id, employees.manager_id FROM employees WHERE employees.name = $1) SELECT employees.id, (SELECT rc_0.name FROM departments AS rc_0 WHERE rc_0.id = employees.dept_id) AS "dept.name" FROM employees',
+			['open'],
+		]);
+	});
+
+	// The name of the binding is not the name that PostgreSQL gives to the table.
+	const cased = schema(
+		{
+			skills: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+			staffMembers: {
+				id: { type: 'integer', primaryKey: true },
+				name: 'text',
+				boss_id: ref('staffMembers', {
+					nullable: true,
+					roles: { parent: 'boss', children: 'team' },
+				}),
+			},
+			staffSkills: {
+				member_id: ref('staffMembers', { inverse: 'links' }),
+				skill_id: ref('skills', { inverse: 'holders' }),
+			},
+		},
+		undefined,
+		{
+			relations: {
+				staffMembers: {
+					skills: manyToMany('skills', {
+						through: 'staffSkills',
+						sourceForeignKey: ['member_id'],
+						targetForeignKey: ['skill_id'],
+						inverse: 'experts',
+					}),
+				},
+			},
+		},
+	);
+	it.each([
+		['the rows below', 'descendant.name', 'staffMembers', 'id'],
+		['the rows above', 'ascendant.name', 'staffMembers', 'id'],
+		['a junction table', 'skills.name', 'staffSkills', 'member_id'],
+	])(
+		'refuses the column under snake_case names: %s',
+		(_, column, table, key) => {
+			const { ast } = compile(
+				`staffSkills | select member_id | bind staffSkills
+staffMembers | select id, name, boss_id | bind staffMembers
+staffMembers | select id, ${column}`,
+				cased.model,
+			);
+			const adapter = createPgCompileOnlyAdapter({
+				model: cased.model,
+				dbCasing: 'snake_case',
+			});
+			expect(() =>
+				adapter.compile(ast as NonNullable<typeof ast>, {
+					model: cased.model,
+					defaultFilters: { [table]: eq(key, 1) },
+				}),
+			).toThrow(
+				new Error(
+					`Default filter for table '${table}' is not supported at expression.relationColumn.`,
+				),
+			);
+		},
+	);
 });
