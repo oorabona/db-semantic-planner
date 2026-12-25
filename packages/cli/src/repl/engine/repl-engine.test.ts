@@ -189,8 +189,16 @@ describe('ReplEngine', () => {
 			const readSql = 'SELECT source_rows.id FROM source_rows';
 			const shadowedWrite =
 				'insert into target_rows from source_rows | select id | bind copied\nwith copied as (source_rows | select id) copied | select id';
-			const shadowedWriteSql =
-				'WITH copied AS (SELECT source_rows.id FROM source_rows) SELECT copied.id FROM copied';
+			const renamedWrite =
+				'insert into target_rows from source_rows | select id | bind copied\nwith kept as (copied | select id) kept | select id';
+			const renamedWriteSql =
+				'WITH copied AS (INSERT INTO target_rows (id) SELECT id AS id FROM source_rows RETURNING target_rows.id AS id), kept AS (SELECT copied.id FROM copied) SELECT kept.id FROM kept';
+			const withRead =
+				'source_rows | select id | bind picked\nwith kept as (picked | select id) kept | select id';
+			const withReadSql =
+				'WITH picked AS (SELECT source_rows.id FROM source_rows), kept AS (SELECT picked.id FROM picked) SELECT kept.id FROM kept';
+			const nameError =
+				"NQL name 'copied' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them, and every use of it: '| bind <other name>' or 'with <other name> as (...)'.";
 			const explainedWriteSql = `EXPLAIN ${writeSql}`;
 			const commentBang = `${write} # confirm later!`;
 
@@ -203,6 +211,10 @@ describe('ReplEngine', () => {
 						`${write}!`,
 						read,
 						shadowedWrite,
+						`${shadowedWrite}!`,
+						renamedWrite,
+						`${renamedWrite}!`,
+						withRead,
 						'.explain on',
 						`${write}!`,
 					],
@@ -214,11 +226,26 @@ describe('ReplEngine', () => {
 					{ success: true, type: 'mutation', sql: writeSql, dbSuccess: true },
 					{ success: true, type: 'query', sql: readSql, dbSuccess: true },
 					{
+						success: false,
+						error: expect.stringContaining(nameError),
+					},
+					{
+						success: false,
+						error: expect.stringContaining(nameError),
+					},
+					{
 						success: true,
-						type: 'query',
-						sql: shadowedWriteSql,
+						type: 'mutation',
+						sql: renamedWriteSql,
+						requiresConfirmation: true,
+					},
+					{
+						success: true,
+						type: 'mutation',
+						sql: renamedWriteSql,
 						dbSuccess: true,
 					},
+					{ success: true, type: 'query', sql: withReadSql, dbSuccess: true },
 					{ success: true, type: 'command' },
 					{
 						success: true,
@@ -230,7 +257,8 @@ describe('ReplEngine', () => {
 				expect.soft(executeRaw.mock.calls).toStrictEqual([
 					[writeSql, []],
 					[readSql, []],
-					[shadowedWriteSql, []],
+					[renamedWriteSql, []],
+					[withReadSql, []],
 					[explainedWriteSql, []],
 				]);
 				executeRaw.mockClear();
@@ -326,7 +354,29 @@ describe('ReplEngine', () => {
 					expect.soft(executeRaw).not.toHaveBeenCalled();
 					await engine.submit(`${write}!`);
 					await engine.submit(read);
-					await engine.submit(shadowedWrite);
+					const sent = executeRaw.mock.calls.length;
+					for (const refused of [shadowedWrite, `${shadowedWrite}!`]) {
+						events.length = 0;
+						await engine.submit(refused);
+						expect(events).toContainEqual(
+							expect.objectContaining({
+								type: 'query-result',
+								result: expect.objectContaining({
+									error: expect.stringContaining(nameError),
+								}),
+							}),
+						);
+					}
+					await engine.submit(renamedWrite);
+					expect(events).toContainEqual(
+						expect.objectContaining({
+							type: 'query-result',
+							result: expect.objectContaining({ sql: renamedWriteSql }),
+						}),
+					);
+					expect.soft(executeRaw).toHaveBeenCalledTimes(sent);
+					await engine.submit(`${renamedWrite}!`);
+					await engine.submit(withRead);
 					await engine.submit('.explain on');
 					await engine.submit(`${write}!`);
 				} finally {
@@ -335,7 +385,8 @@ describe('ReplEngine', () => {
 				expect(executeRaw.mock.calls).toStrictEqual([
 					[writeSql, []],
 					[readSql, []],
-					[shadowedWriteSql, []],
+					[renamedWriteSql, []],
+					[withReadSql, []],
 					[explainedWriteSql, []],
 				]);
 			}

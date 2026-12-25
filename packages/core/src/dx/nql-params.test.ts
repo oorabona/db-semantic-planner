@@ -1391,6 +1391,25 @@ with active_users as (users | select id, name) active_users | select id, name`.a
 		expect(execute).not.toHaveBeenCalled();
 	});
 
+	it('refuses a CTE that takes the name of a bind before execution (#2096)', async () => {
+		const db = createMutationPipelineTestSchema();
+		const adapter = createPgCompileOnlyAdapter() as unknown as Adapter;
+		const execute = vi.fn<NonNullable<Adapter['execute']>>(
+			async <T>() => [] as T[],
+		);
+		adapter.execute = execute as unknown as NonNullable<Adapter['execute']>;
+		markExecutionAvailable(adapter);
+		const orm = createOrm({ schema: db, adapter });
+
+		await expect(
+			orm.nql<unknown>`users | where name = ${'Ada'} | select id | bind picked
+with a as (picked | select id), picked as (users | select id) a | select id`.all(),
+		).rejects.toThrow(
+			"NQL name 'picked' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them, and every use of it: '| bind <other name>' or 'with <other name> as (...)'.",
+		);
+		expect(execute).not.toHaveBeenCalled();
+	});
+
 	it('explain() of an NQL read follows the beforeQuery hooks', async () => {
 		const db = createParamTestSchema();
 		const adapter = createPgCompileOnlyAdapter() as unknown as Adapter;

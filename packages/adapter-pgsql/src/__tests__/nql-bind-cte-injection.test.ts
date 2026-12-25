@@ -726,16 +726,27 @@ describe('NQL bind CTE identifier injection defense', () => {
 		expect(sql).toContain('WITH ids AS (');
 	});
 
-	it('lets a local WITH CTE shadow a read binding without emitting duplicate CTE names', () => {
-		const bundle = compileNqlBundle(
-			'items | select id | bind e\nwith e as (archivedItems | select id) e | select id',
+	it('lets a CTE of a built bundle shadow a read binding without emitting duplicate CTE names', () => {
+		// NQL refuses this name (#2096); a caller can still build the bundle.
+		const { cteQuery, ...bundle } = compileNqlBundle(
+			'items | select id | bind e\nwith local as (archivedItems | select id) local | select id',
 		);
+		if (cteQuery === undefined) throw new Error('expected a WITH query');
+		expect([...(bundle.bindings?.keys() ?? [])]).toEqual(['e']);
 
-		const { error, sql } = tryCompileNqlBundle(bundle);
+		const { error, sql } = tryCompileNqlBundle({
+			...bundle,
+			cteQuery: {
+				...cteQuery,
+				ctes: cteQuery.ctes.map((cte) => ({ ...cte, name: 'e' })),
+				query: { ...cteQuery.query, from: 'e' },
+			},
+		});
 
 		expect(error).toBeUndefined();
-		expect(sql?.match(/\be AS \(/g)).toHaveLength(1);
-		expect(sql).toContain('FROM "archivedItems"');
+		expect(sql).toBe(
+			'WITH e AS (SELECT "archivedItems".id FROM "archivedItems") SELECT e.id FROM e',
+		);
 	});
 
 	it('keeps distinct local CTE names distinct under snake_case', () => {

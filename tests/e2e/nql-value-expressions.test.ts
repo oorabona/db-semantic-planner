@@ -1202,8 +1202,8 @@ paid | where pay > bonus | select id`,
 			[{ department_id: 1, n: 2n }],
 		],
 		[
-			'with a as (employees | where id in (bonus) | select id), b as (employees | where id in (a) | select id as key) employees | where id in (b) and id in (bonus) | select id',
-			[{ id: 1 }],
+			'with a as (employees | where id not in (bonus) and id < 4 | select id), b as (employees | where id in (a) and id > 2 | select id as key) employees | where id in (b) or id in (bonus) | select id | order by id',
+			[{ id: 1 }, { id: 3 }],
 		],
 		[
 			'employees | where id < 3 | select id, case when id in (bonus) then 1 end as x | order by id',
@@ -1257,50 +1257,12 @@ departments | where some(staff as s, s.id in (budget)) | select id`,
 
 	it('reads in a subquery a column of the row an alias names', async () => {
 		const query = await program(
-			'departments | where some(staff as s, s.id in (departments | where id = s.department_id | select id)) | select id',
+			'departments | where some(staff as s, s.id in (departments | where budget > s.bonus | select id)) | select id',
 		);
 		// Without the correlation, employee 3 would also keep department 2.
 		const pool = await getTestPool();
 		await pool.query(`INSERT INTO ${S}.departments VALUES (3, 1)`);
 		expect(await query.all()).toEqual([{ id: 1 }]);
-	});
-
-	it.each([
-		'with a as (employees | where id in (bonus) | select id), bonus as (employees | select salary) employees | where id in (a) | select id',
-		'with a as (employees | where id in (bonus | select id) | select id), bonus as (employees | select salary) a | select id',
-		'with bonus as (bonus | select id) bonus | select id',
-		'employees | where id in (bonus) | select id | bind chosen\nwith bonus as (employees | select salary) chosen | select id',
-		'bonus | select id | bind chosen\nchosen | select id | bind last\nwith bonus as (employees | select salary), a as (last | select id) a | select id',
-	])(
-		'refuses a with clause that takes the name of a bound query still read: %s',
-		async (text) => {
-			const query = await program(
-				`employees | where salary > 9 | select id | bind bonus\n${text}`,
-			);
-			expect(() => query.dump()).toThrow(
-				"The with clause names a query 'bonus', and this statement still reads the bound query 'bonus'. Give one of them another name.",
-			);
-		},
-	);
-
-	it('reads the table in a query bound before another query takes its name', async () => {
-		const query = await program(
-			`departments | where budget > 9 | select id | bind rich
-employees | where salary > 9 | select id | bind departments
-with departments as (employees | select salary) rich | select id`,
-		);
-		expect(query.dump().sql).toBe(
-			`WITH rich AS (SELECT departments.id FROM ${S}.departments WHERE departments.budget > $1), departments AS (SELECT employees.salary FROM ${S}.employees) SELECT rich.id FROM rich`,
-		);
-		expect(await query.all()).toEqual([{ id: 1 }]);
-	});
-
-	it('reads the query of a with clause that takes the name of a bound query', async () => {
-		const query = await program(
-			`employees | where salary > 9 | select id | bind bonus
-with bonus as (employees | where salary < 8 | select id) employees | where id in (bonus) | select id`,
-		);
-		expect(await query.all()).toEqual([{ id: 2 }]);
 	});
 
 	it('reads the column in a simple case and in a condition on groups', async () => {
@@ -1377,7 +1339,7 @@ ids | where id > bonus | select id`,
 			'employees | where salary > wage | select id',
 			"NQL compilation failed: Column 'wage' does not exist on table 'employees'. Available columns: id, name, nickname, salary, bonus, data, department_id",
 		],
-	])('refuses %s and names the column', async (text, message) => {
+	])('refuses %s with its message', async (text, message) => {
 		const query = program(text).then((written) => written.dump());
 		await expect(query).rejects.toThrow(expect.objectContaining({ message }));
 	});
