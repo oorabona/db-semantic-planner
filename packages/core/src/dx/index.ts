@@ -316,7 +316,6 @@ export {
 	type InferDB,
 	type InferRefColumn,
 	type InferRow,
-	type InferredRangeValue,
 	type InferSchemaDB,
 	isRef,
 	type JsonValue,

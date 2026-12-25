@@ -13,12 +13,7 @@ import { eq, every, gt, like, none, some } from './filters.js';
 import type { SimplifiedOrmOptions } from './orm.js';
 import { createOrm } from './orm.js';
 import type { OrmInstance, OrmOf } from './orm-instance-types.js';
-import type {
-	InferDB,
-	InferDBInput,
-	InferredRangeValue,
-	JsonValue,
-} from './schema.js';
+import type { InferDB, InferDBInput, JsonValue } from './schema.js';
 import { manyToMany, ref, schema } from './schema.js';
 import {
 	type AliasedColumn,
@@ -366,7 +361,7 @@ describe('declared relations on table maps', () => {
 		expectTypeOf<Row['indexes']>().toEqualTypeOf<string>();
 		expectTypeOf<Row['*']>().toEqualTypeOf<string>();
 		expectTypeOf<Row['details']>().toEqualTypeOf<JsonValue>();
-		expectTypeOf<Row['tenure']>().toEqualTypeOf<InferredRangeValue<number>>();
+		expectTypeOf<Row['tenure']>().toEqualTypeOf<string>();
 		expectTypeOf<
 			ReturnType<typeof orm.tables.users.indexes.list>
 		>().not.toBeAny();

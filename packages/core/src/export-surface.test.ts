@@ -130,6 +130,10 @@ const rootTypeAdditions = [
 	// The field an aggregate helper reads and the expression type (#1920).
 	'AggregateField',
 	'AggregateExpressionRef',
+	// The values of interval, point and circle columns (#1922).
+	'IntervalValue',
+	'PointValue',
+	'CircleValue',
 	...inferredTypes,
 ];
 const internalAdditions = [

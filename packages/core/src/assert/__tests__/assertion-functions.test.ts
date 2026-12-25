@@ -631,6 +631,39 @@ describe('assertDbValueEquals', () => {
 		expect(out.passed).toBe(true);
 	});
 
+	it('should read a null value under the exact column name (#2058)', () => {
+		const spec = { row: 0, column: 'hiredAt' };
+		const alone = makeResult({ rows: [{ hiredAt: null }] });
+		const both = makeResult({ rows: [{ hiredAt: null, hired_at: 'Monday' }] });
+
+		expect(assertDbValueEquals(alone, { ...spec, value: null }).passed).toBe(
+			true,
+		);
+		expect(assertDbValueEquals(both, { ...spec, value: null }).passed).toBe(
+			true,
+		);
+		expect(
+			assertDbValueEquals(both, { ...spec, value: 'Monday' }),
+		).toMatchObject({
+			passed: false,
+			actual: null,
+			message: 'Value at [0]["hiredAt"]: expected "Monday", got null',
+		});
+	});
+
+	it.each([
+		['hiredAt', { hiredAt: 'Tuesday' }, 'Tuesday', true],
+		['hiredAt', { hiredAt: 'Tuesday', hired_at: 'Monday' }, 'Tuesday', true],
+		['hiredAt', { hired_at: null }, null, true],
+		['hiredAt', { id: 1 }, null, false],
+		['toString', { to_string: 'text' }, 'text', true],
+	])('should read %s in %j', (column, row, value, passed) => {
+		const result = makeResult({ rows: [row] });
+		expect(assertDbValueEquals(result, { row: 0, column, value }).passed).toBe(
+			passed,
+		);
+	});
+
 	it('should use row=0, column="", value=spec when spec is non-object', () => {
 		const result = makeResult({ rows: [{ '': 'direct' }] });
 		// empty-string column fallback to direct primitive
