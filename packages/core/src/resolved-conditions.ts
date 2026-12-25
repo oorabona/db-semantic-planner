@@ -1534,6 +1534,8 @@ export function resolveConditionContext(
 						hops: hopRanges.map((hop) => hop.to),
 						...(typeof token === 'object' && token !== null && { token }),
 					};
+		const previousModel = compiledModel;
+		compiledModel = model ?? previousModel;
 		const predicate =
 			vacuous || !(nested || dotted)
 				? undefined
@@ -1543,6 +1545,7 @@ export function resolveConditionContext(
 							? visit(dotted.node, target, innerRanges, outer, dotted.field)
 							: visit(nested!, target, innerRanges, outer);
 					});
+		compiledModel = previousModel;
 		const resolved: ResolvedRelationPredicate = {
 			kind: 'relation',
 			path,
@@ -1597,6 +1600,8 @@ export function resolveConditionContext(
 			joins: includes,
 			...(predicate && { predicate }),
 		};
+		if (model && model !== compiledModel)
+			registerDeclaringModel(resolved, model);
 		// A vacuous `every` is the constant true: it reads no role.
 		if (
 			!vacuous &&

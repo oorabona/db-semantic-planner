@@ -17,6 +17,7 @@ import type {
 	ResolvedParameter,
 	ResolvedProjection,
 	ResolvedRange,
+	ResolvedRelationPredicate,
 	ResolvedRhs,
 	ResolvedSubqueryBody,
 } from '@dbsp/types';
@@ -316,12 +317,15 @@ export function withReadModel(
 			};
 }
 
-/** A column of an enclosing query has the names and types of its own schema. */
-function operandContext(
-	operand: ResolvedColumnOperand,
+/**
+ * A column of an enclosing query, or a relation from it, has the names and types
+ * of the schema that declares it.
+ */
+function declaringContext(
+	read: ResolvedColumnOperand | ResolvedRelationPredicate,
 	ctx: CompilerContext,
 ): CompilerContext {
-	const model = getDeclaringModel(operand);
+	const model = getDeclaringModel(read);
 	return model === undefined || model === ctx.model
 		? ctx
 		: {
@@ -349,7 +353,7 @@ function address(
 			: operand.range.alias;
 	return resolveAddressedColumn(
 		{ ...operand, range: { ...operand.range, alias } },
-		operandContext(operand, ctx),
+		declaringContext(operand, ctx),
 		correlationRelation,
 		enclosing,
 	);
@@ -367,7 +371,7 @@ function metadata(
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
-	ctx = operandContext(operand, ctx);
+	ctx = declaringContext(operand, ctx);
 	const { binding } = address(operand, ctx);
 	return resolveAddressedColumnMetadata(
 		binding.pendingOutputNames === undefined
@@ -383,7 +387,7 @@ function columnType(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): string | undefined {
-	ctx = operandContext(operand, ctx);
+	ctx = declaringContext(operand, ctx);
 	const { binding, identifier } = address(operand, ctx);
 	const output =
 		binding.outputs?.get(identifier) ??
@@ -421,7 +425,7 @@ function operandDeclaration(
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
-	ctx = operandContext(operand, ctx);
+	ctx = declaringContext(operand, ctx);
 	const { binding, identifier } = address(operand, ctx);
 	const output =
 		binding.outputs?.get(identifier) ??
@@ -527,7 +531,7 @@ function comparisonType(
 	state: CompilerState,
 ): ComparisonParameterType | undefined {
 	if (operand.kind === 'aggregate') return undefined;
-	ctx = operandContext(operand, ctx);
+	ctx = declaringContext(operand, ctx);
 	const { output, col } = operandDeclaration(operand, ctx, state);
 	const source = output?.source;
 	const declared =
@@ -1534,6 +1538,9 @@ function compileResolvedConditionUnchecked(
 		}
 		case 'relation': {
 			if (tree.vacuous) return booleanConstNode(true);
+			const declaring = declaringContext(tree, ctx);
+			if (declaring !== ctx)
+				return compileResolvedConditionUnchecked(tree, declaring, state);
 			let predicate = tree.predicate && visit(tree.predicate);
 			// A row for which the condition is NULL does not satisfy it.
 			if (predicate && tree.quantifier === 'every')
