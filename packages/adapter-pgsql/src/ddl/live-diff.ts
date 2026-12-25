@@ -3,6 +3,8 @@ import { emitWarning } from '@dbsp/core';
 import {
 	assertDeclaredEnumMapIdentity,
 	defaultIndexName,
+	readForeignKeyName,
+	recordForeignKeyName,
 	requireServerBoolean,
 } from '@dbsp/core/internal';
 import type {
@@ -178,6 +180,21 @@ export function modelForDeclaredAdoption(table: TableIR): ModelIR {
 		getRelationsTo: () => [],
 		isAmbiguous: () => ({ ambiguous: false, options: [] }),
 	};
+}
+
+/**
+ * The same model for a plan that is recorded, then read back as JSON. JSON keeps the name
+ * of a foreign key but not that it was declared, so both comparisons take it as recorded.
+ */
+export function modelForRecordedAdoption(table: TableIR): ModelIR {
+	return modelForDeclaredAdoption({
+		...table,
+		foreignKeys: table.foreignKeys.map((fk) =>
+			fk.name === undefined || readForeignKeyName(fk) !== undefined
+				? fk
+				: recordForeignKeyName({ ...fk }, { name: fk.name, source: 'catalog' }),
+		),
+	});
 }
 
 function isPoolClient(

@@ -67,7 +67,6 @@ export {
 // ARCH-005: Unified Schema API
 export {
 	type ColumnDef,
-	getSchemaFromDb,
 	isRef,
 	type JsonValue,
 	type ManyToManyDefinition,
@@ -84,6 +83,8 @@ export {
 	schema,
 	type TableDef,
 } from './dx/schema.js';
+// ARCH-006: Database introspection → Schema
+export { getSchemaFromDb } from './dx/schema-from-db.js';
 
 // ============================================================================
 // Conventions (pluralization and casing)

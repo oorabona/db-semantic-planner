@@ -22,14 +22,23 @@ function quoteIdent(value: string): string {
 	return `"${value.replaceAll('"', '""')}"`;
 }
 
-function execute(directory: string, args: readonly string[]) {
+function execute(
+	directory: string,
+	args: readonly string[],
+	timeZone?: string,
+) {
 	const cliPath = fileURLToPath(
 		new URL('../../packages/cli/src/index.ts', import.meta.url),
 	);
 	return spawnSync(process.execPath, ['--import', 'tsx', cliPath, ...args], {
 		cwd: directory,
 		encoding: 'utf8',
-		env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: undefined },
+		env: {
+			...process.env,
+			FORCE_COLOR: '0',
+			NO_COLOR: undefined,
+			...(timeZone && { TZ: timeZone }),
+		},
 	});
 }
 
@@ -296,6 +305,152 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			expect(shown.slice(start, end === -1 ? undefined : end)).toEqual(lines);
 		}
 	}, 120_000);
+
+	describe.each(['Europe/Paris', 'America/New_York'])(
+		'the values of PostgreSQL, with the time zone %s',
+		(timeZone) => {
+			// name, type, value, and the cells of a report by the name of their column
+			const values: [string, string, string, Record<string, string>][] = [
+				['day', 'date', '2026-01-02', { day: '2026-01-02' }],
+				['no_end', 'date', 'infinity', { no_end: 'infinity' }],
+				[
+					'local',
+					'timestamp',
+					'2026-01-02 00:00:00.123456',
+					{ local: '2026-01-02 00:00:00.123456' },
+				],
+				[
+					'instant',
+					'timestamptz',
+					'2026-01-02 03:04:05.678901+00',
+					{ instant: '2026-01-02 03:04:05.678901+00' },
+				],
+				['no_start', 'timestamptz', '-infinity', { no_start: '-infinity' }],
+				['badge', 'bytea', '\\x00ff', { badge: '\\x00ff' }],
+				[
+					'leave',
+					'interval',
+					'1 day 02:00:00',
+					{ leave_days: '1', leave_hours: '2' },
+				],
+				['no_leave', 'interval', '00:00:00', { no_leave: '00:00:00' }],
+				['desk', 'point', '(1,2)', { desk_x: '1', desk_y: '2' }],
+				['teams', 'integer[]', '{1,2}', { teams: '[1,2]' }],
+				['names', 'text[]', '{a,"b,c"}', { names: '["a","b,c"]' }],
+				[
+					'days',
+					'date[]',
+					'{2026-01-02,infinity}',
+					{ days: '{2026-01-02,infinity}' },
+				],
+				['badges', 'bytea[]', '{"\\\\x00ff"}', { badges: '{"\\\\x00ff"}' }],
+				['active', 'boolean', 'true', { active: 'true' }],
+				[
+					'salary',
+					'numeric',
+					'12345678901234567890.10',
+					{ salary: '12345678901234567890.10' },
+				],
+				['ratio', 'float8', 'Infinity', { ratio: 'Infinity' }],
+				['attributes_tier', 'text', 'gold', { attributes_tier: 'gold' }],
+				['attributes', 'jsonb', '{"tier": 1}', { attributes: '{"tier": 1}' }],
+				['note', 'jsonb', '"text"', { note: 'text' }],
+				['nothing', 'jsonb', '{}', { nothing: '{}' }],
+				['unset', 'jsonb', 'null', { unset: 'null' }],
+			];
+			const run = async (lines: string[]) => {
+				const databaseUrl = process.env.DATABASE_URL;
+				if (!databaseUrl)
+					throw new Error('DATABASE_URL is required for CLI E2E');
+				const directory = await mkdtemp(
+					join(repositoryRoot, '.dbsp-cli-usage-'),
+				);
+				directories.push(directory);
+				await writeFile(
+					join(directory, 'dbsp.schema.ts'),
+					"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: 'integer' } });\n",
+				);
+				await writeFile(join(directory, 'input.dbsp'), lines.join('\n'));
+				const result = execute(
+					directory,
+					['repl', '--db', databaseUrl, '--input', 'input.dbsp'],
+					timeZone,
+				);
+				expect(result.status, result.stderr).toBe(0);
+				return result.stdout;
+			};
+
+			it('are all in a CSV and in a table report', async () => {
+				const read = `!SELECT ${values
+					.map(([name, type, value]) => `'${value}'::${type} AS ${name}`)
+					.join(', ')}`;
+				const lines = (
+					await run([
+						'!SET TIME ZONE 0',
+						'.output csv',
+						read,
+						'.output table',
+						read,
+					])
+				).split('\n');
+				const expected = Object.assign(
+					{},
+					...values.map(([, , , cells]) => cells),
+				) as Record<string, string>;
+
+				const cells = (line = '') => line.split('|').map((c) => c.trim());
+				const table = lines.findIndex((line) => /^day +\|/.test(line));
+				const header = cells(lines[table]);
+				expect([...header].sort()).toEqual(Object.keys(expected).sort());
+				const shown = cells(lines[table + 2]);
+				expect(shown).toHaveLength(header.length);
+				expect(
+					Object.fromEntries(header.map((name, i) => [name, shown[i]])),
+				).toEqual(expected);
+
+				const csv = lines.indexOf(
+					'day,no_end,local,instant,no_start,badge,no_leave,teams,names,days,badges,active,salary,ratio,attributes_tier,attributes,note,nothing,unset,leave_days,leave_hours,desk_x,desk_y',
+				);
+				expect(lines[csv + 1]).toBe(
+					String.raw`2026-01-02,infinity,2026-01-02 00:00:00.123456,2026-01-02 03:04:05.678901+00,-infinity,\x00ff,00:00:00,"[1,2]","[""a"",""b,c""]","{2026-01-02,infinity}","{""\\x00ff""}",true,12345678901234567890.10,Infinity,gold,"{""tier"": 1}",text,{},null,1,2,1,2`,
+				);
+			}, 60_000);
+
+			it('keep the form of the driver in a JSON report', async () => {
+				const report = await run([
+					"!SELECT DATE '2026-01-02' AS day, 'infinity'::date AS no_end",
+				]);
+				const day = {
+					'Europe/Paris': '2026-01-01T23:00:00.000Z',
+					'America/New_York': '2026-01-02T05:00:00.000Z',
+				}[timeZone];
+				expect(report).toContain(
+					`[\n  {\n    "day": "${day}",\n    "no_end": null\n  }\n]`,
+				);
+			}, 60_000);
+
+			it('are the same for a read in a transaction, in another DateStyle, and past the 100th row', async () => {
+				const dates = `!SELECT DATE '2026-01-02' - i AS day, CASE WHEN i = 1 THEN '{}' ELSE ARRAY[DATE '2026-01-02'] END AS days FROM generate_series(0, 101) AS i`;
+				const lines = (
+					await run([
+						'.output csv',
+						'.begin',
+						dates,
+						'.rollback',
+						"!SET DateStyle TO 'SQL, DMY'",
+						"!SELECT DATE '2026-01-02' AS british",
+					])
+				).split('\n');
+				const start = lines.indexOf('day,days');
+				expect(lines.slice(start + 1, start + 3)).toEqual([
+					'2026-01-02,{2026-01-02}',
+					'2026-01-01,{}',
+				]);
+				expect(lines[start + 102]).toBe('2025-09-23,{2026-01-02}');
+				expect(lines[lines.indexOf('british') + 1]).toBe('02/01/2026');
+			}, 60_000);
+		},
+	);
 
 	it('keeps the existing CLI target when the session defaults to a different schema', async () => {
 		const databaseUrl = process.env.DATABASE_URL;

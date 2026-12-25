@@ -42,9 +42,11 @@ describe('ConversationManager', () => {
 		const manager = new ConversationManager();
 		const entry = manager.addEntry('test');
 		const rows = Array.from({ length: 101 }, (_, i) => ({ id: i + 1 }));
+		const texts = rows.map(({ id }) => ({ id: `${id}` }));
 
 		const result = {
 			rows,
+			texts,
 			columns: ['id'],
 			rowCount: 101,
 			executionTimeMs: 5,
@@ -61,8 +63,11 @@ describe('ConversationManager', () => {
 		expect(event.result.rows).toEqual(
 			Array.from({ length: 100 }, (_, i) => ({ id: i + 1 })),
 		);
+		expect(event.result.texts).toHaveLength(100);
+		expect(event.result.texts?.[99]).toEqual({ id: '100' });
 		// The panel and a batch report read the same result: it stays whole.
 		expect(result.rows).toHaveLength(101);
+		expect(result.texts).toHaveLength(101);
 	});
 
 	it('ignores appending to non-existent entry', () => {

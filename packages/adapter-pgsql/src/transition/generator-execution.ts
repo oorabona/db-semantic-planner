@@ -39,7 +39,7 @@ import {
 } from '../ddl/generated-postcondition-verifier.js';
 import {
 	comparePgDeclaredAdoptionSchema,
-	modelForDeclaredAdoption,
+	modelForRecordedAdoption,
 	type PgAdoptionCatalogRead,
 } from '../ddl/live-diff.js';
 import { pgDeclaredSequenceAdoptionDeclaration } from '../ddl/managed-step-manifest.js';
@@ -217,7 +217,7 @@ async function adoptionShapeMatches(
 ): Promise<boolean> {
 	const diff = await comparePgDeclaredAdoptionSchema({
 		executor: executor as Pool | PoolClient,
-		model: modelForDeclaredAdoption(shape),
+		model: modelForRecordedAdoption(shape),
 		schema,
 		// The recorded shape is the declared (logical) table: the plan's casing names it physically.
 		dbCasing,

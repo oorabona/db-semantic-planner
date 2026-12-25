@@ -9,6 +9,7 @@ import { Box, Text } from 'ink';
 import React from 'react';
 import { config } from '../config.js';
 import type { ExecutionResult } from './db-connection.js';
+import { printedRows } from './printed-rows.js';
 
 /** Rows the interactive table shows. This limit does not apply to exports and batch reports. */
 export const MAX_DISPLAYED_ROWS = 100;
@@ -20,7 +21,6 @@ function formatValue(value: unknown): string {
 	if (typeof value === 'string') return value;
 	if (typeof value === 'number') return String(value);
 	if (typeof value === 'boolean') return value ? 'true' : 'false';
-	if (value instanceof Date) return value.toISOString();
 	if (Array.isArray(value)) return JSON.stringify(value);
 	if (typeof value === 'object') return JSON.stringify(value);
 	return String(value);
@@ -84,7 +84,10 @@ export function ExecutionResultDisplay({
 	const tableConfig = config.getTable();
 
 	// Format data for @oclif/table
-	const formattedData = rows.slice(0, MAX_DISPLAYED_ROWS).map((row) => {
+	const formattedData = printedRows({
+		...result,
+		rows: rows.slice(0, MAX_DISPLAYED_ROWS),
+	}).map((row) => {
 		const formatted: Record<string, string> = {};
 		for (const col of columns) {
 			formatted[col] = formatValue(row[col]);
