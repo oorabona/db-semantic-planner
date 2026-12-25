@@ -48,8 +48,8 @@ export function generateVacuumSQL(
 
 // M-6: formatDefault is now a thin alias for the shared formatSqlDefault from phases/utils.
 // The duplicate implementations have been consolidated.
-function formatDefault(value: unknown): string {
-	return formatSqlDefault(value, 'table-operations default');
+function formatDefault(value: unknown, schema: string): string {
+	return formatSqlDefault(value, 'table-operations default', schema);
 }
 
 export function generateAlterColumnSQL(
@@ -88,7 +88,7 @@ export function generateAlterColumnSQL(
 	}
 	if (options.setDefault !== undefined) {
 		statements.push(
-			`${prefix} SET DEFAULT ${formatDefault(options.setDefault)}`,
+			`${prefix} SET DEFAULT ${formatDefault(options.setDefault, schemaName)}`,
 		);
 	}
 	if (options.dropDefault === true) {

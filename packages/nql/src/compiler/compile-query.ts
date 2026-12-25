@@ -57,7 +57,6 @@ import {
 	relationCardinality,
 	scalarRelationJoinColumns,
 } from './binding-relation-utils.js';
-import { resolveBindingsInWhere } from './compile-mutation.js';
 import {
 	assertNoBindingRelationConstruct,
 	assertNoBindingRelationPath,
@@ -66,6 +65,7 @@ import {
 	expressionToSql,
 	getKnownBindingColumns,
 	isBindingTable,
+	namedQueryInList,
 	resolveBindingRecursiveRelationColumn,
 	resolveBindingRelationColumn,
 	resolveBindingRelationFilter,
@@ -832,6 +832,7 @@ function validateBindingFinalExpression(
 				allowRelationFilters,
 			);
 			if (Array.isArray(expr.values)) {
+				if (namedQueryInList(expr.values, ctx) !== undefined) break;
 				for (const value of expr.values) {
 					validateBindingFinalExpression(
 						value,
@@ -1169,13 +1170,10 @@ function compileQueryInternal(
 					ctx.currentHavingAliases = havingAliases;
 					const condition = (() => {
 						try {
-							return resolveBindingsInWhere(
-								fns.compileExpression(
-									(clause as NqlWhereClause).condition,
-									ctx,
-									fns,
-								),
-								bindings,
+							return fns.compileExpression(
+								(clause as NqlWhereClause).condition,
+								ctx,
+								fns,
 							);
 						} finally {
 							ctx.currentHavingAliases = previousHavingAliases;
@@ -1186,13 +1184,10 @@ function compileQueryInternal(
 					currentIncludeBatch &&
 					currentIncludeBatch.length > 0
 				) {
-					const condition = resolveBindingsInWhere(
-						fns.compileExpression(
-							(clause as NqlWhereClause).condition,
-							ctx,
-							fns,
-						),
-						bindings,
+					const condition = fns.compileExpression(
+						(clause as NqlWhereClause).condition,
+						ctx,
+						fns,
 					);
 					const targetInclude =
 						currentIncludeBatch[currentIncludeBatch.length - 1]!;
@@ -1206,13 +1201,10 @@ function compileQueryInternal(
 						mutableInclude.where = condition;
 					}
 				} /* v8 ignore stop -- @preserve */ else {
-					const condition = resolveBindingsInWhere(
-						fns.compileExpression(
-							(clause as NqlWhereClause).condition,
-							ctx,
-							fns,
-						),
-						bindings,
+					const condition = fns.compileExpression(
+						(clause as NqlWhereClause).condition,
+						ctx,
+						fns,
 					);
 					whereConditions.push(condition);
 				}

@@ -1,5 +1,37 @@
 # Changelog
 
+## [6.0.0](https://github.com/oorabona/db-semantic-planner/compare/nql-v5.0.2...nql-v6.0.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* **nql:** a program where a with clause and a bind share a name is refused, also when it was right. Rename one of the two queries, and every use of it.
+* **nql,core,adapter-pgsql,types:** in an NQL quantifier with an alias, a name written without the alias no longer reads the related row, without an error: `departments | where some(staff as s, name = 'x')` compares the name of the department. Write `s.name` for the employee. The name of a table that several aliased rows could mean, `count(*)` in the condition of a quantifier, a JSON condition on an unknown column and a column as the value of `@>` or `<@` are refused.
+* **nql,adapter-pgsql:** round(2.5) is 3 and no longer 2, and salary / 7.0 is no longer an integer division; write salary / 7 to keep it. PostgreSQL now refuses a number where text goes: write lower('42'), coalesce(name, '0').
+* **nql:** a nested NQL quantifier named by the target table of the enclosing level's relation, rather than by a relation that table declares, is now refused in reads, UPDATE and DELETE. Write the relation's name, for example some(teams, some(roster, ...)), or name the inverse relation after the table in the schema.
+* **adapter-pgsql:** relations read from a database where two foreign keys derive one name have other names: with posts.author_id and posts.editor_id to users, posts on users becomes author_posts and editor_posts. A query with a former name is refused, and the refusal lists the relations. Write the new name, or declare the schema with ref() and its as and inverse options.
+* **nql,types,adapter-pgsql:** NqlNumberLiteral.value is the text written, and LiteralExpressionIntent.value may be an ExactNumber. limit, offset, a depth and the offset of lag and lead refuse a number that is not whole or is above 9007199254740991: limit 1.9 was read as 1; limit 1.0 stays limit 1. A text function needs such a whole number or decimal quoted: write lower('9007199254740993') for text, 9007199254740993 for a number. A JSON key written as a large number is no longer rounded.
+* **core:** write the name of the relation where a table name or a camelCase form was accepted; rows are then under that name. strictMode, withStrictMode, disambiguate and the ambiguous relation errors are removed; use via or the name of the relation. In the where of an include, a typed path reads a join of its relation, an include first, and is refused when there is none, so it can filter on another row than before. An existsSubquery body built by an ORM with another schema follows that schema in its includes, so an UPDATE or DELETE can reach other rows.
+* **core:** `exists`, `some`, `every`, `none` and dotted columns on an `ancestors` or `descendants` role match rows at every level, so an update or a delete can reach more rows; name the direct role (`parent` or `children`) for one level. Grouped queries must group by the columns the condition reads from the starting row. A depth written in an NQL condition is refused; remove it.
+
+### Bug Fixes
+
+* **adapter-pgsql:** Never give a relation name to another foreign key ([#1755](https://github.com/oorabona/db-semantic-planner/issues/1755)) ([6b00398](https://github.com/oorabona/db-semantic-planner/commit/6b00398b5a178439e892b74824e6143db8ebc8d1)), closes [#1523](https://github.com/oorabona/db-semantic-planner/issues/1523) [#1814](https://github.com/oorabona/db-semantic-planner/issues/1814) [#1750](https://github.com/oorabona/db-semantic-planner/issues/1750)
+* **core:** Read every level in a condition on a recursive role ([#1861](https://github.com/oorabona/db-semantic-planner/issues/1861)) ([c935d23](https://github.com/oorabona/db-semantic-planner/commit/c935d23ca57964f0380d6178e5ee995313d6fe2a)), closes [#1706](https://github.com/oorabona/db-semantic-planner/issues/1706)
+* **core:** Refuse a name that no declared relation bears ([#1866](https://github.com/oorabona/db-semantic-planner/issues/1866)) ([fbe3573](https://github.com/oorabona/db-semantic-planner/commit/fbe357377153997247634a0d54e218c41b1b66c3)), closes [#1688](https://github.com/oorabona/db-semantic-planner/issues/1688) [#1679](https://github.com/oorabona/db-semantic-planner/issues/1679) [#1811](https://github.com/oorabona/db-semantic-planner/issues/1811) [#1820](https://github.com/oorabona/db-semantic-planner/issues/1820) [#1575](https://github.com/oorabona/db-semantic-planner/issues/1575)
+* **nql,adapter-pgsql:** Write numbers in expressions as constants ([#1981](https://github.com/oorabona/db-semantic-planner/issues/1981)) ([f7e513d](https://github.com/oorabona/db-semantic-planner/commit/f7e513dc6325160569105352e803d0ab421b2e76)), closes [#1837](https://github.com/oorabona/db-semantic-planner/issues/1837)
+* **nql,core,adapter-pgsql,types:** Read a name in a quantifier on one row ([#1992](https://github.com/oorabona/db-semantic-planner/issues/1992)) ([8de53c9](https://github.com/oorabona/db-semantic-planner/commit/8de53c924c5007ba31002dcb5864b0b99b4652bc)), closes [#1874](https://github.com/oorabona/db-semantic-planner/issues/1874) [#1878](https://github.com/oorabona/db-semantic-planner/issues/1878) [#1886](https://github.com/oorabona/db-semantic-planner/issues/1886) [#1887](https://github.com/oorabona/db-semantic-planner/issues/1887)
+* **nql,types,adapter-pgsql:** Keep the number written in an NQL literal ([#1910](https://github.com/oorabona/db-semantic-planner/issues/1910)) ([7020c3e](https://github.com/oorabona/db-semantic-planner/commit/7020c3e52b10c775010bd26bbf784e1503abf910)), closes [#1628](https://github.com/oorabona/db-semantic-planner/issues/1628)
+* **nql:** Refuse a with clause that takes the name of a bind ([#2098](https://github.com/oorabona/db-semantic-planner/issues/2098)) ([88f0c70](https://github.com/oorabona/db-semantic-planner/commit/88f0c700c534b325b80e8fc96dadda9f71163acc)), closes [#2096](https://github.com/oorabona/db-semantic-planner/issues/2096)
+* **nql:** Start a nested quantifier from the table its enclosing one reached ([#1870](https://github.com/oorabona/db-semantic-planner/issues/1870)) ([fb27f94](https://github.com/oorabona/db-semantic-planner/commit/fb27f94306cd27ffd9aef0d8178f4a5ea086991a))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 11.0.0
+
 ## [5.0.2](https://github.com/oorabona/db-semantic-planner/compare/nql-v5.0.1...nql-v5.0.2) (2026-12-24)
 
 
