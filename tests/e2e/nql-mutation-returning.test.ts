@@ -136,6 +136,10 @@ update employees set level = 9 where id = 2 | select upper(name) as n`,
 			"The select after a mutation can only return columns of the written table, not 'employees.posts.id'. Write the bare column name, or read 'employees.posts.id' in a separate query.",
 		],
 		[
+			'update employees set name = \'b\' where id = 1 | select employees."*"',
+			"The table 'employees' has no column '*'. Write 'select *' to return every column of the written rows.",
+		],
+		[
 			"update employees set name = 'b' where id = 1 | select name[2]",
 			"The select after a mutation can only return columns of the written table, not 'name[2]'. Write the bare column name, or read 'name[2]' in a separate query.",
 		],

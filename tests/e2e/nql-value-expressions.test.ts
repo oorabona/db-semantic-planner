@@ -13,6 +13,7 @@ import {
 	namedArg,
 	ref,
 	schema,
+	star,
 } from '@dbsp/core';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
@@ -1556,6 +1557,14 @@ employees | group by case when wage in (b) then 1 else 0 end | select count(*) a
 		[
 			fn('coalesce', namedArg('value', exprRef('bonus'))),
 			'SELECT "coalesce"(value => bonus) AS b FROM nql_value_expressions_e2e.employees',
+		],
+		[
+			fn('coalesce'),
+			'SELECT "coalesce"() AS b FROM nql_value_expressions_e2e.employees',
+		],
+		[
+			fn('coalesce', star()),
+			'SELECT "coalesce"(*) AS b FROM nql_value_expressions_e2e.employees',
 		],
 		[
 			fn('coalesce', exprRef('bonus'), namedArg('fallback', literal(0))),

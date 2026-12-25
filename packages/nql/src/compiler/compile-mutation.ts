@@ -522,6 +522,11 @@ function returnedColumn(
 ): string {
 	const { segments, depthHint } = path;
 	const [first, column] = segments;
+	if (segments.length > 1 && segments.at(-1) === '*')
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			`The table '${table}' has no column '*'. Write 'select *' to return every column of the written rows.`,
+		);
 	if (segments.length === 1 && depthHint === undefined && first !== undefined)
 		return first;
 	if (

@@ -613,13 +613,20 @@ function deparseBoolExpr(node: BoolExpr): string {
 function deparseFuncCall(node: FuncCall): string {
 	// An unqualified coalesce(...) is the COALESCE expression of SQL's grammar,
 	// not a catalog function: "coalesce" quoted calls none (#1109). A name in
-	// another case is a quoted name of its own, and COALESCE names no argument.
+	// another case is a quoted name of its own, and COALESCE takes one value
+	// or more, none of them named or `*`.
 	const only = node.funcname?.length === 1 ? node.funcname[0] : undefined;
 	if (
 		only !== undefined &&
 		'String' in only &&
 		only.String.sval === 'coalesce' &&
-		!(node.args ?? []).some((arg) => 'NamedArgExpr' in arg) &&
+		(node.args?.length ?? 0) > 0 &&
+		!(node.args ?? []).some(
+			(arg) =>
+				'NamedArgExpr' in arg ||
+				('ColumnRef' in arg &&
+					(arg.ColumnRef.fields ?? []).some((field) => 'A_Star' in field)),
+		) &&
 		!node.agg_star &&
 		!node.agg_distinct &&
 		!node.agg_order?.length &&
