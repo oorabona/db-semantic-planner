@@ -7966,14 +7966,17 @@ export const dbCasing = 'snake_case' as const;
 					(
 						await run(
 							schemaName,
-							`SELECT conname::text AS name, contype::text AS kind FROM pg_constraint
+							`SELECT conname::text AS name, conrelid::regclass::text || ' ' || pg_get_constraintdef(oid) AS definition FROM pg_constraint
 						  WHERE connamespace = '$S'::regnamespace AND contype <> 'n' AND conname IN ('pk_notes', 'notes_pkey')
 						  UNION ALL
 						 SELECT relname::text, relkind::text FROM pg_class
 						  WHERE relnamespace = '$S'::regnamespace AND relkind = 'S'
 						  ORDER BY 1`,
 						)
-					).rows;
+					).rows.map((row) => ({
+						...row,
+						definition: row.definition.replaceAll(`${schemaName}.`, ''),
+					}));
 				const source = await database(`
 				CREATE TABLE $S.areas (id integer PRIMARY KEY);
 				${other}
@@ -8091,6 +8094,7 @@ export const dbCasing = 'snake_case' as const;
 			const { model } = await loadSchema(exported.output);
 			for (const [name, key] of Object.entries(file)) {
 				const table = model.getTable(name);
+				expect(table?.name).toBe(name);
 				expect(
 					table?.primaryKey && [table.primaryKey, table.primaryKeyName],
 				).toEqual(key);
@@ -8252,7 +8256,7 @@ export const dbCasing = 'snake_case' as const;
 			expect(() =>
 				generateMigrationSQL(diff, { includeDestructive: false }),
 			).toThrow(
-				'the primary key of table notes has the name pk_notes in the database',
+				'the primary key of table notes has the name pk_notes in the database. Its removal is destructive and is left out of this SQL: include the destructive changes, or give one of the two another name.',
 			);
 			await run(source, generateMigrationSQL(diff).join('\n'));
 			expect(await changesOf(declared, source)).toEqual([]);
@@ -8261,7 +8265,8 @@ export const dbCasing = 'snake_case' as const;
 		it('refuses a key or a table under the name of a key that stays', async () => {
 			const source = await database(`
 				CREATE TABLE $S.notes (id integer CONSTRAINT taken PRIMARY KEY);
-				CREATE TABLE $S.places (id integer NOT NULL);`);
+				CREATE TABLE $S.places (id integer NOT NULL);
+				CREATE TABLE $S.old (id integer CONSTRAINT leaving PRIMARY KEY);`);
 			const id = { type: 'integer', primaryKey: true } as const;
 			for (const declared of [
 				schema(
@@ -8273,6 +8278,20 @@ export const dbCasing = 'snake_case' as const;
 					{
 						places: { primaryKey: false },
 						fresh: { primaryKey: { name: 'taken' } },
+					},
+				),
+				// The name of the table is free after the change, the one of its key is not.
+				schema(
+					{
+						notes: { id },
+						places: { id: 'integer' },
+						old: { id: 'integer' },
+						leaving: { id },
+					},
+					{
+						places: { primaryKey: false },
+						old: { primaryKey: false },
+						leaving: { primaryKey: { name: 'taken' } },
 					},
 				),
 				schema(

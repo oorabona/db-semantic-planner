@@ -255,17 +255,19 @@ expect(
 one, and `false` for a table that has no key and would get one. When the role of the connection cannot read the whole key,
 `getSchemaFromDb()` warns, writes no option for that table and gives its model no key. `schema()` can then still take a key
 from a column `id` or from the `ref()` columns of the definition. `getSchemaFromDb()` fails when a foreign key of one
-column refers to such a key, unless that column is named `id` or is unique by itself. A foreign key with a column that
-the role cannot read is left out, with a warning. To keep the key, read the schema as the owner of the table; `SELECT`
+column refers to such a key, unless that column is named `id` or is unique by itself. A foreign key is left out, with a
+warning, when the role cannot read one of its columns or, in a table of the same schema, a column that it refers to. To keep the key, read the schema as the owner of the table; `SELECT`
 on its columns is not enough. `dbsp introspect` writes the whole key of every table that it reads.
 
 A comparison ignores the name: a key with another name in the database is no change. `.onConflictConstraint(name)` takes the
-declared name. It also takes `pk_<table>`, with the name of the table in the schema: it becomes `pk_` and the name of the
-table in the database. The database must have a constraint with that name, and `dbsp verify` does not check it.
+declared name. When no constraint is declared as `pk_<table>`, with the name of the
+table in the schema, it also takes that name, and uses the one that dbsp computes for the key of that table. The database
+must have a constraint with the computed name, and `dbsp verify` does not check it.
 
-A comparison never renames a key. When the schema gives the name that a key has in the database to something else, such as
-a CHECK or UNIQUE constraint, an index or a sequence, generating the SQL of the change fails and names the key. Rename the
-constraint of the key in the database first.
+A comparison never renames a key. When a key stays in the database under a name that a new object needs, such as a CHECK
+constraint of the same table, or an index or a sequence of the schema, generating the SQL of the change fails and names
+the key. Rename the constraint of the key in the database first. A key also stays when its removal is left out of the SQL
+as destructive: the message then says so.
 
 ## Unique constraints over several columns
 

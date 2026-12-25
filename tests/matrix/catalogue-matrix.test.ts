@@ -1179,6 +1179,15 @@ matrixDescribe(matrixSuiteName, () => {
 							}),
 						).join('\n'),
 					);
+				for (const name of [target, directTarget])
+					expect(
+						(
+							await pool.query(
+								'SELECT tablename::text AS name FROM pg_tables WHERE schemaname = $1 ORDER BY 1',
+								[name],
+							)
+						).rows.map((row) => row.name),
+					).toEqual(['assignments', 'badge', 'dept', 'measures']);
 				const keys = [
 					{
 						table: 'dept',

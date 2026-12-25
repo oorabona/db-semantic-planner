@@ -2494,8 +2494,8 @@ export class UpsertBuilder<
 	 * Alternative to onConflict() for named constraints. The constraint must be
 	 * declared on this table; it is resolved to its physical database name, and
 	 * an undeclared name is rejected at compilation. `pk_<table>` is also accepted
-	 * when the primary key has another name: it becomes `pk_` and the name of the
-	 * table in the database.
+	 * when no constraint is declared under that name: it stands for the name that
+	 * is computed for the primary key of the table.
 	 */
 	onConflictConstraint(
 		constraintName: string,

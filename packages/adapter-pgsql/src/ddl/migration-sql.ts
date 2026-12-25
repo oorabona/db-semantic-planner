@@ -661,18 +661,17 @@ function changesAppliedByUp(
 			`Cannot replace index ${escapeDiagnosticText(requiredPhysicalIndexName(index, nameConflict.table, options?.schemaName))} at its existing address while changing lookup coverage; apply the distinct lookup first`,
 		);
 	}
-	const keyOf = ({ meta }: SchemaChange) =>
-		meta?.namedKey as
-			| { name: string; table: string; removed: boolean }
-			| undefined;
-	const taken = supportedChanges.find((change) => {
-		const key = keyOf(change);
-		return key !== undefined && !(key.removed && includeDestructive);
-	});
-	const key = taken && keyOf(taken);
-	if (taken && key) {
+	for (const { details, meta } of supportedChanges) {
+		const key = (
+			(meta?.namedKeys ?? []) as readonly {
+				name: string;
+				table: string;
+				removed: boolean;
+			}[]
+		).find(({ removed }) => !(removed && includeDestructive));
+		if (key === undefined) continue;
 		throw new Error(
-			`${escapeDiagnosticText(taken.details)}: the primary key of table ${escapeDiagnosticText(key.table)} has the name ${escapeDiagnosticText(key.name)} in the database. A comparison does not rename a key: rename its constraint in the database first, then compare again.`,
+			`${escapeDiagnosticText(details)}: the primary key of table ${escapeDiagnosticText(key.table)} has the name ${escapeDiagnosticText(key.name)} in the database. ${key.removed ? 'Its removal is destructive and is left out of this SQL: include the destructive changes, or give one of the two another name.' : 'A comparison does not rename a key: rename its constraint in the database first, then compare again.'}`,
 		);
 	}
 	const conflict = supportedChanges.find(

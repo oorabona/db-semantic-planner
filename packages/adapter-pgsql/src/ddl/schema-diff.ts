@@ -1052,14 +1052,18 @@ function annotateKeyNames(
 		if (primaryKeyName !== undefined) keys.set(primaryKeyName, name);
 	return changes.map((change) => {
 		const { relation, constraint } = createdNames(change);
-		const name =
-			constraint !== undefined && keys.get(constraint) === change.table
-				? constraint
-				: relation.find((item) => item !== undefined && keys.has(item));
-		if (name === undefined) return change;
-		const table = keys.get(name) as string;
-		const namedKey = { name, table, removed: removed.has(table) };
-		return { ...change, meta: { ...change.meta, namedKey } };
+		const namedKeys = [
+			...relation,
+			keys.get(constraint ?? '') === change.table ? constraint : undefined,
+		].flatMap((name) => {
+			const table = name === undefined ? undefined : keys.get(name);
+			return table === undefined
+				? []
+				: [{ name, table, removed: removed.has(table) }];
+		});
+		return namedKeys.length === 0
+			? change
+			: { ...change, meta: { ...change.meta, namedKeys } };
 	});
 }
 
