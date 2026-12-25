@@ -6,6 +6,7 @@ import type {
 	QueryIntent,
 	ResolvedColumnOperand,
 	ResolvedRange,
+	ResolvedRelationPredicate,
 } from '@dbsp/types';
 import { issuedValueMark, issueValue } from '@dbsp/types/internal';
 import type { Adapter } from './adapter.js';
@@ -118,18 +119,18 @@ export function retainRelationalReadPolicy<T extends object>(
 }
 
 /**
- * Keep the model that declares a column or a range of an enclosing query, when
- * the nested query that reads it is compiled with another model.
+ * Keep the model that declares a column or a range of an enclosing query, or a
+ * relation from it, when the nested query is compiled with another model.
  */
 export function registerDeclaringModel(
-	read: ResolvedColumnOperand | ResolvedRange,
+	read: ResolvedColumnOperand | ResolvedRange | ResolvedRelationPredicate,
 	model: ModelIR,
 ): void {
 	issueValue(read, DECLARING_MODEL, model);
 }
 
 export function getDeclaringModel(
-	read: ResolvedColumnOperand | ResolvedRange,
+	read: ResolvedColumnOperand | ResolvedRange | ResolvedRelationPredicate,
 ): ModelIR | undefined {
 	return issuedValueMark(read, DECLARING_MODEL) as ModelIR | undefined;
 }

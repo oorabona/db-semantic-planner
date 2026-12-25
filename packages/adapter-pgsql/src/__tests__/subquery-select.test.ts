@@ -1195,6 +1195,81 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			]);
 		});
 
+		it('reads a relation of an enclosing query with the schema that declares it', () => {
+			const adapter = createPgCompileOnlyAdapter();
+			const id = { type: 'integer', primaryKey: true } as const;
+			const tags = (dbType: string) => ({ type: 'text', dbType }) as const;
+			const outer = createOrm({
+				schema: schema({
+					docs: { id },
+					comments: {
+						id,
+						docId: ref('docs', { as: 'doc', inverse: 'comments' }),
+					},
+					replies: {
+						id,
+						commentId: ref('comments', { as: 'comment', inverse: 'replies' }),
+						tags: tags('text[]'),
+					},
+					details: { id },
+				}),
+				adapter,
+			});
+			const matches = (expr: ReturnType<typeof outerRef>): WhereIntent => ({
+				kind: 'expression',
+				expr,
+				operator: 'eq',
+				value: param(['a', null]),
+			});
+			const bound = (type: string) =>
+				`CASE WHEN CASE WHEN NOT ((CAST($1 AS ${type}))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS ${type}))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END`;
+			for (const others of [
+				{},
+				{ replies: { id, tags: tags('bool[]') } },
+			] as Record<string, never>[]) {
+				const inner = createOrm({
+					schema: schema({ notes: { id, tags: tags('varchar[]') }, ...others }),
+					adapter,
+				});
+				for (const [where, condition] of [
+					[
+						eq('tags', ['a', null] as never),
+						`replies_exists_1.tags = ${bound('text[]')}`,
+					],
+					[
+						matches(outerRef('notes.tags')),
+						`notes_sq.tags = ${bound('varchar[]')}`,
+					],
+					[
+						existsSubquery(subquery('details')),
+						'EXISTS (SELECT 1 FROM details AS details_sq)',
+					],
+				] as const) {
+					const { sql } = outer
+						.select('docs')
+						.columns(['id'])
+						.where(
+							some(Reflect.get(outer.tables.docs, 'comments'), (comment) =>
+								existsSubquery(
+									inner
+										.select('notes')
+										.where(
+											some(
+												Reflect.get(comment, 'replies') as never,
+												() => where,
+											),
+										),
+								),
+							),
+						)
+						.dump();
+					expect(sql).toBe(
+						`SELECT docs.id FROM docs WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE docs.id = comments_exists_0."docId" AND EXISTS (SELECT 1 FROM notes AS notes_sq WHERE EXISTS (SELECT 1 FROM replies AS replies_exists_1 WHERE comments_exists_0.id = replies_exists_1."commentId" AND ${condition})))`,
+					);
+				}
+			}
+		});
+
 		describe('a column of an enclosing query', () => {
 			const array = (dbType: string) => ({ type: 'text', dbType }) as const;
 			const orm = <T extends Parameters<typeof schema>[0]>(tables: T) =>
