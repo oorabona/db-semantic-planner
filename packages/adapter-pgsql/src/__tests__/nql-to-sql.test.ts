@@ -5185,10 +5185,6 @@ describe('exact number of an NQL function argument (#1628)', () => {
 			'select sum(9007199254740993) as n',
 			'SELECT sum(9007199254740993) AS n FROM items',
 		],
-		[
-			'order by id + 9007199254740993 | select id',
-			'SELECT items.id FROM items ORDER BY items.id + 9007199254740993 ASC',
-		],
 	])('writes the number in the expression of %s (#2009)', (text, sql) => {
 		const orm = createOrm({
 			schema: items,

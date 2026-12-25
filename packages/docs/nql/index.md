@@ -497,9 +497,8 @@ WHERE NOT (employees.department_id = ANY ($1))
 
 ### ORDER BY
 
-Sort results by any column. Defaults to `asc`; specify `desc` for descending order. An item can also be an
-expression of the row: arithmetic, a function call, a `case` or a JSON access, such as
-`order by coalesce(bonus, 0) desc, lower(name), data->>'rank'`. A window function there is refused.
+Sort results by any column. Defaults to `asc`; specify `desc` for descending order. An expression there is refused,
+as in `group by`, and the message names it.
 
 ```nql
 posts | order by viewCount desc
@@ -886,8 +885,8 @@ SELECT count(DISTINCT comments.author_name)
 ### RANK with PARTITION BY
 
 Rank products by price within each category. `PARTITION BY` creates independent ranking groups — NQL mirrors the SQL window function syntax exactly.
-The argument of a window function and the items of its `partition by` and `order by` are columns: an expression there
-is refused, as in `group by`.
+The items of the `partition by` and `order by` of a window, and the value that a window function reads, are columns: an
+expression there is refused, as in `group by`. The offset of `lag` and `lead` is a non-negative integer, and their default a value, not a column.
 
 ```nql
 products | select *, rank() over (partition by categoryId order by price desc) as priceRank

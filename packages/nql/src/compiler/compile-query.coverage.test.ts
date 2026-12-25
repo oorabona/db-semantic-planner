@@ -3436,20 +3436,27 @@ describe('flat mode with pre-existing includes', () => {
 // ============================================================================
 
 describe('ORDER BY edge cases', () => {
-	it('ORDER BY with arithmetic sorts on the expression (#2009)', () => {
-		const result = compileNql('orders | order by total + id desc');
-		expect(result.ast?.query?.orderBy).toEqual([
-			{
-				expression: {
-					kind: 'customOp',
-					operator: '+',
-					left: { kind: 'ref', column: 'orders.total' },
-					right: { kind: 'ref', column: 'orders.id' },
-				},
-				direction: 'desc',
-			},
-		]);
-	});
+	it.each([
+		[
+			'orders | order by total + id desc',
+			"Compile error: order by takes a column, and 'total + id' is an arithmetic expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'users | order by upper(name) desc',
+			"Compile error: order by takes a column, and 'upper(name)' is a function call. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'users | order by 2',
+			"Compile error: order by takes a column, and '2' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+	])(
+		'ORDER BY refuses the expression of %s by naming it (#2009)',
+		(text, message) => {
+			expect(() => compileNql(text)).toThrow(
+				expect.objectContaining({ message }),
+			);
+		},
+	);
 });
 
 // ============================================================================
@@ -3540,20 +3547,6 @@ describe('GROUP BY edge cases', () => {
 // ============================================================================
 
 describe('ORDER BY with non-field expression', () => {
-	it('ORDER BY with a function sorts on the call (#2009)', () => {
-		const result = compileNql('users | order by upper(name) desc');
-		expect(result.ast?.query?.orderBy).toEqual([
-			{
-				expression: {
-					kind: 'customFn',
-					name: 'upper',
-					args: [{ kind: 'ref', column: 'users.name' }],
-				},
-				direction: 'desc',
-			},
-		]);
-	});
-
 	it('ORDER BY with schema validates field (line 352)', () => {
 		const result = compile('users | order by name desc', schema);
 		expect(result.success).toBe(true);

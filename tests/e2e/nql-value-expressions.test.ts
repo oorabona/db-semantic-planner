@@ -1398,15 +1398,57 @@ ids | where id > bonus | select id`,
 			"NQL compilation failed: count(distinct ...) takes a column, and 'salary * 2' is an arithmetic expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
 		],
 		[
+			'employees | select id | order by coalesce(bonus, 0) desc, lower(name)',
+			"NQL compilation failed: order by takes a column, and 'coalesce(bonus, 0)' is a function call. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			"employees | select id | order by data->>'nick' desc",
+			"NQL compilation failed: order by takes a column, and this is a JSON access expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'employees | select id | order by case when salary > bonus then 0 else 1 end',
+			"NQL compilation failed: order by takes a column, and this is a CASE expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'employees | select id | order by id + 9007199254740993',
+			"NQL compilation failed: order by takes a column, and 'id + 9007199254740993' is an arithmetic expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
 			'employees | select id | order by rank() over (order by id)',
-			"NQL compilation failed: order by takes a column, arithmetic, a function call, a CASE or a JSON access, and this is a window expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+			"NQL compilation failed: order by takes a column, and this is a window expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			"employees | select count(distinct data->>'nick') as n",
+			"NQL compilation failed: count(distinct ...) takes a column, and this is a JSON access expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'employees | select id, sum(case when id = 1 then 1 else 0 end) over (order by id) as r',
+			"NQL compilation failed: The argument of sum() over (...) takes a column, and this is a CASE expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			"employees | select id, rank() over (partition by data->>'nick' order by id) as r",
+			"NQL compilation failed: partition by of a window takes a column, and this is a JSON access expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'employees | select id, rank() over (order by case when id = 1 then 1 else 0 end) as r',
+			"NQL compilation failed: order by of a window takes a column, and this is a CASE expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'employees | select id | order by -salary',
+			"NQL compilation failed: order by takes a column, and '- salary' is a unary expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			`employees | select id | bind b
+b | select id | order by case when id in (b) then 1 else 0 end`,
+			"NQL compilation failed: order by takes a column, and this is a CASE expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			`employees | select id | bind b
+b | group by case when id in (b) then 1 else 0 end | select count(*) as n`,
+			"NQL compilation failed: group by takes a column, and this is a CASE expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
 		],
 		[
 			'employees | select sum(wage * 2) as n',
-			"NQL compilation failed: Column 'wage' does not exist on table 'employees'. Available columns: id, name, nickname, salary, bonus, data, department_id",
-		],
-		[
-			'employees | select id | order by lower(wage)',
 			"NQL compilation failed: Column 'wage' does not exist on table 'employees'. Available columns: id, name, nickname, salary, bonus, data, department_id",
 		],
 	])('refuses %s with its message', async (text, message) => {
@@ -1423,70 +1465,12 @@ ids | where id > bonus | select id`,
 
 	it('aggregates an expression (#2009)', async () => {
 		const db = await scoped();
-		const query = db.nql`employees | select sum(salary * 2) as s, sum(coalesce(bonus, 0)) as b, sum(case when bonus > 7 then 1 else 0 end) as c`;
+		const query = db.nql`employees | select sum(salary * ${2}) as s, sum(coalesce(bonus, 0)) as b, sum(case when bonus > 7 then 1 else 0 end) as c`;
 		expect(query.dump().sql).toBe(
-			'SELECT sum(employees.salary * 2) AS s, sum(COALESCE(employees.bonus, 0)) AS b, sum(CASE WHEN employees.bonus > $1 THEN 1 ELSE 0 END) AS c FROM nql_value_expressions_e2e.employees',
+			'SELECT sum(employees.salary * $1) AS s, sum(COALESCE(employees.bonus, 0)) AS b, sum(CASE WHEN employees.bonus > $2 THEN 1 ELSE 0 END) AS c FROM nql_value_expressions_e2e.employees',
 		);
-		expect(query.dump().params).toEqual([7]);
+		expect(query.dump().params).toEqual([2, 7]);
 		expect(await query.all()).toEqual([{ s: 68n, b: 24n, c: 2n }]);
-	});
-
-	it.each([
-		[
-			'coalesce(bonus, 0) desc, lower(name)',
-			'COALESCE(employees.bonus, 0) DESC, lower(employees.name) ASC',
-			[],
-			[2, 3, 1, 4],
-		],
-		[
-			"data->>'nick' desc, id",
-			'employees.data ->> $1 DESC, employees.id ASC',
-			['nick'],
-			[3, 4, 2, 1],
-		],
-		[
-			"json_extract_text(data, 'nick') desc, id",
-			'employees.data ->> $1 DESC, employees.id ASC',
-			['nick'],
-			[3, 4, 2, 1],
-		],
-		[
-			'case when salary > bonus then 0 else 1 end desc, id',
-			'CASE WHEN employees.salary > employees.bonus THEN 0 ELSE 1 END DESC, employees.id ASC',
-			[],
-			[2, 3, 4, 1],
-		],
-		[
-			'id + null, salary',
-			'employees.id + NULL ASC, employees.salary ASC',
-			[],
-			[2, 3, 4, 1],
-		],
-	])('sorts on %s (#2009)', async (order, sql, params, ids) => {
-		const db = await scoped();
-		const query = db.nql([
-			`employees | select id | order by ${order}`,
-		] as unknown as TemplateStringsArray);
-		expect(query.dump().sql).toBe(
-			`SELECT employees.id FROM nql_value_expressions_e2e.employees ORDER BY ${sql}`,
-		);
-		expect(query.dump().params).toEqual(params);
-		expect(await query.all()).toEqual(ids.map((id) => ({ id })));
-	});
-
-	it('sorts on a call with an interpolated value (#2009)', async () => {
-		const db = await scoped();
-		const query = db.nql`employees | select id | order by coalesce(bonus, ${10}), id`;
-		expect(query.dump().sql).toBe(
-			'SELECT employees.id FROM nql_value_expressions_e2e.employees ORDER BY COALESCE(employees.bonus, $1) ASC, employees.id ASC',
-		);
-		expect(query.dump().params).toEqual([10]);
-		expect(await query.all()).toEqual([
-			{ id: 1 },
-			{ id: 3 },
-			{ id: 2 },
-			{ id: 4 },
-		]);
 	});
 
 	it('refuses a group by expression that holds an interpolated value (#2009)', async () => {

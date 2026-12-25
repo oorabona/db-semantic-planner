@@ -558,19 +558,13 @@ describe('NQL Compiler - ORDER BY Clauses', () => {
 		expect(query.orderBy![1]!.direction).toBe('desc');
 	});
 
-	it('compiles order by with expression (#2009)', () => {
-		const result = compileNql('products | order by price * qty desc');
-		expect(result.query!.orderBy).toEqual([
-			{
-				expression: {
-					kind: 'customOp',
-					operator: '*',
-					left: { kind: 'ref', column: 'products.price' },
-					right: { kind: 'ref', column: 'products.qty' },
-				},
-				direction: 'desc',
-			},
-		]);
+	it('refuses an expression in order by by naming it (#2009)', () => {
+		expect(() => compileNql('products | order by price * qty desc')).toThrow(
+			expect.objectContaining({
+				message:
+					"Compile error: order by takes a column, and 'price * qty' is an arithmetic expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+			}),
+		);
 	});
 });
 

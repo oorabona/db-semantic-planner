@@ -757,7 +757,7 @@ export function refuseExpressionIn(
 	const kind = ['string', 'number', 'boolean', 'null'].includes(expr.type)
 		? 'constant'
 		: describeValueExpression(expr);
-	const written = `${/^[aeiou]/i.test(kind) ? 'an' : 'a'} ${kind}`;
+	const written = `${/^(?!un(?:ary|i))[aeiou]/i.test(kind) ? 'an' : 'a'} ${kind}`;
 	throw new NqlSemanticException(
 		NqlErrorCodes.SEM_INVALID_SYNTAX,
 		`${place} takes ${takes}, and ${text === undefined ? `this is ${written}` : `'${text}' is ${written}`}. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.`,

@@ -1256,7 +1256,7 @@ function compileQueryInternal(
 				currentIncludeBatch = undefined;
 				break;
 			case 'orderBy':
-				orderBy = compileOrderByClause(clause as NqlOrderByClause, ctx, fns);
+				orderBy = compileOrderByClause(clause as NqlOrderByClause, ctx);
 				break;
 			case 'limit': {
 				const lc = clause as NqlLimitClause;
@@ -2086,88 +2086,14 @@ function compileGroupByClause(
 	ctx: CompilerContext,
 ): readonly string[] {
 	return clause.expressions.map((expr) => {
+		if (expr.type !== 'path') return refuseExpressionIn('group by', expr);
 		validateNqlExpressionPaths(expr, ctx);
-		if (expr.type === 'path') {
-			const field = expr.segments.join('.');
-			if (ctx.currentFromTable && !field.includes('.')) {
-				validateColumnForTable(ctx, ctx.currentFromTable, field);
-			}
-			return field;
+		const field = expr.segments.join('.');
+		if (ctx.currentFromTable && !field.includes('.')) {
+			validateColumnForTable(ctx, ctx.currentFromTable, field);
 		}
-		return refuseExpressionIn('group by', expr);
+		return field;
 	});
-}
-
-/**
- * The expression primitives an ORDER BY expression compiles from, for the
- * SELECT item intent of the same NQL expression (#2009): a column name is a
- * ref, arithmetic an operator, a function call a call.
- */
-function sortExpression(
-	value: unknown,
-	table: string | undefined,
-): ExpressionIntent | undefined {
-	const column = (name: string): ExpressionIntent => ({
-		kind: 'ref',
-		column:
-			table !== undefined && !name.includes('.') ? `${table}.${name}` : name,
-	});
-	if (typeof value === 'string') return column(value);
-	if (typeof value === 'number' || value === null)
-		return { kind: 'literal', value };
-	const intent = value as ExpressionIntent;
-	switch (intent.kind) {
-		case 'arithmetic': {
-			const left = sortExpression(intent.left, table);
-			const right = sortExpression(intent.right, table);
-			return left && right
-				? { kind: 'customOp', operator: intent.operator, left, right }
-				: undefined;
-		}
-		case 'function': {
-			const args = intent.args.map((arg) => sortExpression(arg, table));
-			return args.every((arg) => arg !== undefined)
-				? { kind: 'customFn', name: intent.name, args }
-				: undefined;
-		}
-		case 'jsonExtract':
-			// Each key is bound; the last step gives text when the access does.
-			return intent.path.reduce<ExpressionIntent>(
-				(left, key, index) => ({
-					kind: 'customOp',
-					operator:
-						index === intent.path.length - 1 && intent.mode === 'text'
-							? '->>'
-							: '->',
-					left,
-					right: typeof key === 'string' ? { kind: 'param', value: key } : key,
-				}),
-				column(intent.field),
-			);
-		case 'jsonPathExtract':
-			return {
-				kind: 'customOp',
-				operator: intent.mode === 'text' ? '#>>' : '#>',
-				left: column(intent.field),
-				right: {
-					kind: 'param',
-					value: intent.path.map((key) =>
-						typeof key === 'string' ? key : key.value,
-					),
-				},
-			};
-		case 'literal':
-		case 'param':
-		case 'case':
-		case 'cast':
-		case 'unary':
-		case 'ref':
-		case 'customOp':
-		case 'customFn':
-			return intent;
-		default:
-			return undefined;
-	}
 }
 
 /**
@@ -2176,9 +2102,8 @@ function sortExpression(
 function compileOrderByClause(
 	clause: NqlOrderByClause,
 	ctx: CompilerContext,
-	fns: CompilerFns,
 ): readonly OrderByIntent[] {
-	return clause.items.map((item) => compileOrderItem(item, ctx, fns));
+	return clause.items.map((item) => compileOrderItem(item, ctx));
 }
 
 /**
@@ -2187,11 +2112,10 @@ function compileOrderByClause(
 function compileOrderItem(
 	item: NqlOrderItem,
 	ctx: CompilerContext,
-	fns: CompilerFns,
 ): OrderByIntent {
-	validateNqlExpressionPaths(item.expression, ctx);
 	const field = expressionToField(item.expression);
 	if (field) {
+		validateNqlExpressionPaths(item.expression, ctx);
 		if (
 			ctx.currentFromTable &&
 			field.includes('.') &&
@@ -2215,15 +2139,5 @@ function compileOrderItem(
 			'Choose a trusted structural path for dynamic ordering, such as nqlRaw("order by ...") or the query builder after validating the requested column and direction.',
 		);
 	}
-	const expression = sortExpression(
-		compileExpressionToIntent(item.expression, ctx, fns),
-		ctx.currentFromTable,
-	);
-	if (expression === undefined)
-		refuseExpressionIn(
-			'order by',
-			item.expression,
-			'a column, arithmetic, a function call, a CASE or a JSON access',
-		);
-	return { expression, direction: item.direction };
+	return refuseExpressionIn('order by', item.expression);
 }
