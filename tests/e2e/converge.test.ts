@@ -16127,6 +16127,18 @@ describe('PostgreSQL schema migration', () => {
 					kind: 'applied',
 					applied: ['adopt_table', 'adopt_index'],
 				});
+				// The record holds what the database has, not the declared text.
+				expect(
+					(await indexEvents(target, 'orders_index')).at(-1),
+				).toMatchObject({
+					event_kind: 'adopt',
+					observed: {
+						projection: {
+							predicate:
+								"((status)::text = ANY (ARRAY[('open'::character varying)::text, ('closed'::character varying)::text]))",
+						},
+					},
+				});
 				await expect(run([partial])).resolves.toMatchObject({
 					kind: 'no-drift',
 				});
@@ -16162,6 +16174,23 @@ describe('PostgreSQL schema migration', () => {
 				} finally {
 					client.release();
 				}
+			});
+
+			it('reports another key collation beside such a predicate', async () => {
+				const target = await restoredOrders(
+					`(status COLLATE "C") WHERE ${rendered}`,
+				);
+				await expect(
+					migratePgInternal(
+						await getTestPool(),
+						model([orders([{ ...partial, columns: ['status'] }])]),
+						{ schema: target, initialize: 'adopt-existing' },
+					),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail:
+						'converge refuses index orders_index on orders: its live definition differs from its declaration in a key collation; recreate it as declared',
+				});
 			});
 		});
 

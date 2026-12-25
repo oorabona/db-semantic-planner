@@ -12,8 +12,8 @@
  * scratch copy.
  *
  * PostgreSQL can store one predicate in two texts, as after a dump and a
- * restore. When only the predicates differ, both are read back through a view
- * on the scratch table and compared again.
+ * restore. Two predicates that differ are read back through views on the
+ * scratch table and compared again.
  *
  * The caller holds the parent table lock it needs; this proof takes none.
  */
@@ -184,7 +184,8 @@ function errorCode(error: unknown): string | undefined {
 
 /**
  * Whether PostgreSQL renders two predicates alike once it has read their texts
- * back. A view is parsed and never planned, so no function of a predicate runs.
+ * back. The views are parsed and never planned, so the functions that a
+ * predicate calls do not run; only the types of its literals read their text.
  * A text that PostgreSQL refuses proves nothing; the caller's savepoint undoes
  * that failure.
  */
@@ -211,11 +212,11 @@ async function rereadPredicatesAgree(
 		}
 	const row = (
 		await executor.query(
-			'SELECT pg_catalog.pg_get_viewdef($1::pg_catalog.regclass, false) = pg_catalog.pg_get_viewdef($2::pg_catalog.regclass, false) AS agree',
+			'SELECT pg_catalog.pg_get_viewdef($1::pg_catalog.regclass, false) AS live, pg_catalog.pg_get_viewdef($2::pg_catalog.regclass, false) AS expected',
 			views,
 		)
 	).rows[0];
-	return row?.agree === true;
+	return typeof row?.live === 'string' && row.live === row.expected;
 }
 
 let scratchSequence = 0;
@@ -302,21 +303,22 @@ export async function provePgIndexDefinition(
 					'converge index definition proof lost its scratch index',
 				);
 			const scratch = observation(row).projection;
-			const differingFields = differingDefinitionFields(
-				live.projection,
-				scratch,
-			);
+			let differingFields = differingDefinitionFields(live.projection, scratch);
+			if (
+				differingFields.includes('predicate') &&
+				(await rereadPredicatesAgree(
+					executor,
+					runScratchDdl,
+					scratchTable,
+					suffix,
+					[live.projection.predicate, scratch.predicate],
+				))
+			)
+				differingFields = differingFields.filter(
+					(field) => field !== 'predicate',
+				);
 			outcome =
-				differingFields.length === 0 ||
-				(differingFields.length === 1 &&
-					differingFields[0] === 'predicate' &&
-					(await rereadPredicatesAgree(
-						executor,
-						runScratchDdl,
-						scratchTable,
-						suffix,
-						[live.projection.predicate, scratch.predicate],
-					)))
+				differingFields.length === 0
 					? { kind: 'match', ...live }
 					: { kind: 'differs', differingFields, ...live };
 		}
