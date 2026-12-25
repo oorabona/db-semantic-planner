@@ -621,12 +621,14 @@ describe('compile-expression: BETWEEN', () => {
 		expect(where.operator).toBe('between');
 	});
 
-	it('throws when BETWEEN bounds are path-expressions instead of literals (L-6 actionable message)', () => {
-		// L-6: message now names which bound failed and what type was rejected.
-		expect(() =>
-			compileNql('users | where age between minAge and maxAge'),
-		).toThrow(/BETWEEN lower bound must be a literal number, string, or date/);
-	});
+	it.each(['minAge and 9', '1 and minAge'])(
+		'refuses a column as a bound: between %s',
+		(bounds) => {
+			expect(() => compileNql(`users | where age between ${bounds}`)).toThrow(
+				"Column 'minAge' cannot be a BETWEEN bound, which is bound as data. Use a literal or a named parameter.",
+			);
+		},
+	);
 });
 
 // ===========================================================================

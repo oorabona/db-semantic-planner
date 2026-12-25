@@ -154,7 +154,7 @@ describe('Column Validation', () => {
 
 		it('should accept valid IN columns', () => {
 			const result = compile(
-				'orders | where status in ("pending", "shipped")',
+				"orders | where status in ('pending', 'shipped')",
 				schema,
 			);
 			expect(result.success).toBe(true);
@@ -166,13 +166,13 @@ describe('Column Validation', () => {
 		});
 
 		it('should accept valid LIKE column', () => {
-			const result = compile('users | where name like "%john%"', schema);
+			const result = compile("users | where name like '%john%'", schema);
 			expect(result.success).toBe(true);
 		});
 
 		it('should accept valid INSERT columns', () => {
 			const result = compile(
-				'insert into users set name = "John", email = "john@example.com"',
+				"insert into users set name = 'John', email = 'john@example.com'",
 				schema,
 			);
 			expect(result.success).toBe(true);
@@ -188,7 +188,7 @@ describe('Column Validation', () => {
 
 		it('should accept valid UPSERT columns', () => {
 			const result = compile(
-				'upsert into users on (email) set name = "John", email = "john@example.com"',
+				"upsert into users on (email) set name = 'John', email = 'john@example.com'",
 				schema,
 			);
 			expect(result.success).toBe(true);
@@ -196,7 +196,7 @@ describe('Column Validation', () => {
 
 		it('should accept valid RETURNING columns', () => {
 			const result = compile(
-				'insert into users set name = "John" | select id, name',
+				"insert into users set name = 'John' | select id, name",
 				schema,
 			);
 			expect(result.success).toBe(true);
@@ -282,7 +282,7 @@ describe('Column Validation', () => {
 		});
 
 		it('should reject non-existent column in INSERT', () => {
-			const result = compile('insert into users set namee = "John"', schema);
+			const result = compile("insert into users set namee = 'John'", schema);
 			expect(result.success).toBe(false);
 			expect(result.errors[0]?.message).toContain(
 				"Column 'namee' does not exist on table 'users'",
@@ -302,7 +302,7 @@ describe('Column Validation', () => {
 
 		it('should reject non-existent column in UPSERT', () => {
 			const result = compile(
-				'upsert into users on (email) set namee = "John", email = "john@example.com"',
+				"upsert into users on (email) set namee = 'John', email = 'john@example.com'",
 				schema,
 			);
 			expect(result.success).toBe(false);
@@ -313,7 +313,7 @@ describe('Column Validation', () => {
 
 		it('should reject non-existent column in RETURNING', () => {
 			const result = compile(
-				'insert into users set name = "John" | select id, namee',
+				"insert into users set name = 'John' | select id, namee",
 				schema,
 			);
 			expect(result.success).toBe(false);
@@ -333,7 +333,7 @@ describe('Column Validation', () => {
 
 		it('should reject non-existent column in IN', () => {
 			const result = compile(
-				'orders | where statusX in ("pending", "shipped")',
+				"orders | where statusX in ('pending', 'shipped')",
 				schema,
 			);
 			expect(result.success).toBe(false);

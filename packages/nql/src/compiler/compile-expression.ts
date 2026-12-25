@@ -17,7 +17,11 @@ import type {
 	WhereRangeIntent,
 	WhereRelationFilterIntent,
 } from '@dbsp/types';
-import { isFieldRef, markNqlTrustedRelationFilter } from '@dbsp/types/internal';
+import {
+	createNqlBindingRef,
+	isFieldRef,
+	markNqlTrustedRelationFilter,
+} from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
 	NqlAnyExpression,
@@ -43,6 +47,7 @@ import {
 	type FilterField,
 	filterField,
 	isAggregateFunction,
+	isBindingTable,
 	mapComparisonOperator,
 	RELATION_FILTER_VALUE_POSITION,
 	resolveBindingRelationFilter,
@@ -117,11 +122,10 @@ function compileLogical(
 }
 
 /**
- * The right side of a comparison: an expression compiles into the predicate
- * (#1815). Inside a relation filter, or against a column reached through a
- * relation, the table an expression's columns would be read from is not
- * settled, so values keep their data-only resolution, which refuses an
- * expression.
+ * The right side of a comparison: a name is read like one on the left, and an
+ * expression compiles into the predicate (#1815). Inside a relation filter, or
+ * against a column reached through a relation, the table an expression's
+ * columns would be read from is not settled, so an expression is refused.
  */
 function inRelationScope(ctx: CompilerContext, field: string): boolean {
 	return ctx.quantifiers !== undefined || field.includes('.');
@@ -133,7 +137,7 @@ function filterOperand(
 	fns: CompilerFns,
 	field: string,
 ): unknown {
-	return inRelationScope(ctx, field)
+	return expr.type === 'path' || inRelationScope(ctx, field)
 		? resolveFilterValue(expr, ctx, RELATION_FILTER_VALUE_POSITION)
 		: expressionToOperand(expr, ctx, fns);
 }
@@ -398,7 +402,15 @@ function compileMembership(
 						return `Write the comparisons instead (${inExpr.negated ? `not (${comparison})` : comparison}), or use literals and named parameters in the list.`;
 					},
 				};
-		values = inExpr.values.map((v) => resolveFilterValue(v, ctx, position));
+		// `in (name)` reads the named query of that name, if there is one.
+		const [only, ...others] = inExpr.values;
+		const binding =
+			others.length === 0 && only?.type === 'path' && !ctx.quantifiers
+				? only.segments.join('.')
+				: undefined;
+		values = isBindingTable(ctx, binding)
+			? [createNqlBindingRef(binding!)]
+			: inExpr.values.map((v) => resolveFilterValue(v, ctx, position));
 
 		// Amendment 11: detect if ALL values are date range patterns → expand to OR of ANDs
 		const dateRangeValues = values.filter(
@@ -486,6 +498,7 @@ function compileBetween(
 
 	const lower = resolveFilterValue(between.low, ctx);
 	const upper = resolveFilterValue(between.high, ctx);
+	for (const bound of [lower, upper]) assertNoColumn(bound, 'a BETWEEN bound');
 	const lowerValue = paramValue(lower);
 	const upperValue = paramValue(upper);
 

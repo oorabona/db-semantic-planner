@@ -15,6 +15,7 @@ NQL (Natural Query Language) is a pipe-based query language that compiles to par
 - [Basic Queries](#basic-queries)
 - [Named Parameters and Template Binding](#named-parameters-and-template-binding)
 - [Number Literals](#number-literals)
+- [Names and Texts](#names-and-texts)
 - [Filtering (WHERE)](#filtering-where)
 - [Sorting and Pagination](#sorting-and-pagination)
 - [Relations and Includes](#relations-and-includes)
@@ -247,6 +248,23 @@ if (constant.sql !== 'SELECT 9007199254740993 AS n FROM users' || constant.param
 - `limit`, `offset`, a depth such as `descendant[3].name`, and the offset of `lag` and `lead` take a whole number, at most 9007199254740991; PostgreSQL refuses an offset of `lag` or `lead` above 2147483647. A depth written on a recursive traversal in a `select` is from 1 to 100. `limit 1.9` is refused; `limit 1.0` is `limit 1`.
 
 ---
+
+## Names and Texts
+
+A word without quotes, or in double quotes, is a name. A text is in single quotes.
+
+| Written | Meaning |
+|---------|---------|
+| `where salary > bonus` | compares two columns of the row |
+| `where salary > "bonus"` | the same |
+| `where salary in (bonus, 7)` | compares with the column `bonus` and with 7 |
+| `update employees set salary = bonus where id = 1` | copies the column `bonus` |
+| `where name = 'bonus'` | compares with the text `bonus` |
+| `where id in (vip)` | reads the named query `vip`, if there is one |
+
+A list reads a named query only when it holds nothing else and stands in the `where` itself, not in `some(…)` or in a `case`. Everywhere else, write `id in (vip | select id)`.
+
+`insert` and `upsert` refuse a column as a value: the new row has none to read. A bound of `between`, the value of `@>`, `<@`, `json_contains()` and `json_contained_by()`, and the default of `lag()` and `lead()` are sent as data, so a column is refused there too. Write `salary >= bonus and salary <= 9` instead of `salary between bonus and 9`.
 
 ## Filtering (WHERE)
 

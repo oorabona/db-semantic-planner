@@ -5,7 +5,7 @@
  * never bound as data.
  */
 
-import { createOrm, schema } from '@dbsp/core';
+import { createOrm, ref, schema } from '@dbsp/core';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import { closeTestDb, getTestPool } from './testkit/index.js';
@@ -1035,5 +1035,167 @@ describe('NQL number literals keep the value written (#1628)', () => {
 		expect(db.nql`readings | limit 1.0 | select id`.dump().sql).toBe(
 			`SELECT readings.id FROM ${T} LIMIT 1`,
 		);
+	});
+});
+
+describe('a column compared with or assigned from a column of its row (#1844)', () => {
+	const S = SCHEMA;
+	const columns = schema({
+		departments: {
+			id: { type: 'integer', primaryKey: true },
+			budget: 'integer',
+		},
+		employees: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'text',
+			nickname: 'text',
+			salary: 'integer',
+			bonus: 'integer',
+			data: 'jsonb',
+			department_id: ref('departments', { as: 'department', inverse: 'staff' }),
+		},
+	});
+	const program = async (text: string) =>
+		createOrm({
+			schema: columns,
+			adapter: createPgAdapter(await getTestPool()),
+		})
+			.withSchema(S)
+			.nql<{ id: number }>([text] as unknown as TemplateStringsArray);
+
+	beforeEach(async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			DROP SCHEMA IF EXISTS ${S} CASCADE;
+			CREATE SCHEMA ${S};
+			CREATE TABLE ${S}.departments (id integer PRIMARY KEY, budget integer);
+			CREATE TABLE ${S}.employees (
+				id integer PRIMARY KEY, name text, nickname text, salary integer,
+				bonus integer, data jsonb,
+				department_id integer REFERENCES ${S}.departments
+			);
+			INSERT INTO ${S}.departments VALUES (1, 20), (2, 5);
+			INSERT INTO ${S}.employees VALUES
+				(1, 'ann', 'ann', 10, 7, '{"nick": "ann"}', 1),
+				(2, 'bob', 'nickname', 7, 9, '{"nick": "rob"}', 1),
+				(3, 'cy', NULL, 8, 8, '{}', 2),
+				(4, 'nickname', 'dee', 9, NULL, '{}', 2);
+		`);
+	});
+
+	it.each([
+		['salary > bonus', 'employees.salary > employees.bonus', [], [1]],
+		['salary > employees.bonus', 'employees.salary > employees.bonus', [], [1]],
+		['salary > "bonus"', 'employees.salary > employees.bonus', [], [1]],
+		['name = nickname', 'employees.name = employees.nickname', [], [1]],
+		["name = 'nickname'", 'employees.name = $1', ['nickname'], [4]],
+		[
+			'salary in (bonus, 7)',
+			'employees.salary = ANY ($1) OR employees.salary = employees.bonus',
+			[[7]],
+			[2, 3],
+		],
+		[
+			'salary not in (bonus, 7)',
+			'NOT (employees.salary = ANY ($1) OR employees.salary = employees.bonus)',
+			[[7]],
+			[1],
+		],
+		[
+			"data->>'nick' = name",
+			'(employees.data ->> $1) = employees.name',
+			['nick'],
+			[1],
+		],
+		[
+			'department.budget < salary',
+			`EXISTS (SELECT 1 FROM ${S}.departments AS departments_exists_0 WHERE employees.department_id = departments_exists_0.id AND departments_exists_0.budget < employees.salary)`,
+			[],
+			[3, 4],
+		],
+	])('reads the column in %s', async (where, sql, params, ids) => {
+		const query = await program(
+			`employees | where ${where} | select id | order by id`,
+		);
+		expect(query.dump()).toMatchObject({
+			sql: `SELECT employees.id FROM ${S}.employees WHERE ${sql} ORDER BY employees.id ASC`,
+			params,
+		});
+		expect((await query.all()).map(({ id }) => id)).toEqual(ids);
+	});
+
+	it('reads the column of the related row in a quantifier, and of the row around it', async () => {
+		const staff = (condition: string) =>
+			program(`departments | where some(staff, ${condition}) | select id`);
+		expect(await (await staff('salary > bonus')).all()).toEqual([{ id: 1 }]);
+		expect(await (await staff('salary > departments.budget')).all()).toEqual([
+			{ id: 2 },
+		]);
+	});
+
+	it('reads the column of a named query', async () => {
+		const query = await program(
+			`employees | select id, salary as pay, bonus | bind paid
+paid | where pay > bonus | select id`,
+		);
+		expect(await query.all()).toEqual([{ id: 1 }]);
+	});
+
+	it('reads the column in a condition of a case', async () => {
+		const query = await program(
+			'employees | select id, case when salary > bonus then 1 when salary in (bonus) then 2 else 3 end as x | order by id',
+		);
+		expect(await query.all()).toEqual([
+			{ id: 1, x: 1 },
+			{ id: 2, x: 3 },
+			{ id: 3, x: 2 },
+			{ id: 4, x: 3 },
+		]);
+	});
+
+	it('assigns a column to another in an update', async () => {
+		const query = await program(
+			'update employees set salary = bonus where id = 2 | select id, salary',
+		);
+		expect(query.dump()).toMatchObject({
+			sql: `UPDATE ${S}.employees SET salary = employees.bonus WHERE employees.id = $1 RETURNING employees.id AS id, employees.salary AS salary`,
+			params: [2],
+		});
+		expect(await query.all()).toEqual([{ id: 2, salary: 9 }]);
+	});
+
+	it('keeps the named query in a list that holds only its name', async () => {
+		// The query is called like a column of the table it filters.
+		const query = await program(
+			`employees | where salary > 8 | select id | bind bonus
+employees | where id in (bonus) | select id | order by id`,
+		);
+		expect(await query.all()).toEqual([{ id: 1 }, { id: 4 }]);
+	});
+
+	it.each([
+		[
+			'insert into employees set id = 5, salary = bonus',
+			"Invalid insert: values() cannot read column 'bonus'; an INSERT row has no columns in scope. Use a value, param(), literal() or an uncorrelated subquery",
+		],
+		[
+			'employees | where data @> data | select id',
+			"NQL compilation failed: Column 'data' cannot be the value of '@>', which is bound as data. Use a literal or a named parameter.",
+		],
+		[
+			'employees | where json_contains(data, data) | select id',
+			"NQL compilation failed: Column 'data' cannot be the value of json_contains(), which is bound as data. Use a literal or a named parameter.",
+		],
+		[
+			'employees | select id, lag(salary, 1, bonus) over (order by id) as x',
+			"NQL compilation failed: The column 'bonus' cannot be used as a value here: this position binds its value as data. Use a literal or a named parameter.",
+		],
+		[
+			'employees | where salary > wage | select id',
+			"NQL compilation failed: Column 'wage' does not exist on table 'employees'. Available columns: id, name, nickname, salary, bonus, data, department_id",
+		],
+	])('refuses %s and names the column', async (text, message) => {
+		const query = program(text).then((written) => written.dump());
+		await expect(query).rejects.toThrow(expect.objectContaining({ message }));
 	});
 });

@@ -6,7 +6,6 @@
  * isAggregateFunction, mapComparisonOperator, filterField, validateWhereField.
  */
 
-import { getNqlBindingRefName, isNqlBindingRef } from '@dbsp/types/internal';
 import { describe, expect, it, vi } from 'vitest';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
@@ -33,11 +32,6 @@ import {
 	validateWhereField,
 } from './expression-utils.js';
 import type { CompilerContext } from './types.js';
-
-function expectNqlBindingRef(value: unknown, name: string): void {
-	expect(isNqlBindingRef(value)).toBe(true);
-	expect(getNqlBindingRefName(value)).toBe(name);
-}
 
 // ============================================================================
 // expressionToField
@@ -108,23 +102,14 @@ describe('expressionToValue', () => {
 		expect(expressionToValue(expr)).toBeNull();
 	});
 
-	it('converts path to branded binding ref', () => {
-		const expr: NqlPathExpression = { type: 'path', segments: ['name'] };
-		const value = expressionToValue(expr);
-
-		expectNqlBindingRef(value, 'name');
-		expect(isNqlBindingRef({ name: 'name' })).toBe(false);
-		expect(isNqlBindingRef({ $ref: 'name' })).toBe(false);
-		expect(isNqlBindingRef(JSON.parse(JSON.stringify(value)))).toBe(false);
-	});
-
-	it('converts dotted path to branded binding ref', () => {
-		const expr: NqlPathExpression = {
-			type: 'path',
-			segments: ['users', 'name'],
-		};
-		expectNqlBindingRef(expressionToValue(expr), 'users.name');
-	});
+	it.each([[['name']], [['users', 'name']]])(
+		'refuses the column %j',
+		(segments) => {
+			expect(() => expressionToValue({ type: 'path', segments })).toThrow(
+				`The column '${segments.join('.')}' cannot be used as a value here: this position binds its value as data. Use a literal or a named parameter.`,
+			);
+		},
+	);
 
 	it('converts unary minus with number operand to negated number', () => {
 		const expr: NqlUnaryExpression = {
@@ -481,7 +466,7 @@ describe('resolveFilterValue', () => {
 		...overrides,
 	});
 
-	it('delegates to expressionToValue outside of a quantifier', () => {
+	it('keeps a text as data outside of a quantifier', () => {
 		const ctx = makeCtx();
 		const expr: NqlStringLiteral = { type: 'string', value: 'hello' };
 		expect(resolveFilterValue(expr, ctx)).toBe('hello');

@@ -14,7 +14,6 @@ import {
 } from '@dbsp/types';
 import {
 	CAPTURED_ARRAY_SOURCE,
-	createNqlBindingRef,
 	explainUnsupportedNqlBindingIncludeHop,
 	FIELD_REF_INTENT_IDENTITY,
 	issueValue,
@@ -597,6 +596,8 @@ function describeValueExpression(expr: NqlExpression): string {
 			return 'CASE expression';
 		case 'jsonAccess':
 			return 'JSON access expression';
+		case 'path':
+			return 'column';
 		default:
 			return `${expr.type} expression`;
 	}
@@ -653,8 +654,7 @@ export function negatedNumberLiteral(
 
 /**
  * Convert an expression to a plain value for use in intents: a literal, a
- * resolved named parameter, a range literal, or a path carried as a binding
- * reference (which only a `| bind` result resolves). Every
+ * resolved named parameter or a range literal. Every
  * other expression is refused — this function never builds an object that
  * the adapter would bind as data. Positions that compile an expression into
  * SQL lower it first (`expressionToOperand` in compile-select.ts).
@@ -681,27 +681,6 @@ export function expressionToValue(
 			return expr.value;
 		case 'null':
 			return null;
-		case 'path':
-			// Path in value context -> internal field reference for computed columns.
-			if (ctx) {
-				const field = expr.segments.join('.');
-				const isBindingReference =
-					expr.segments.length === 1 && isBindingTable(ctx, field);
-				if (isBindingReference) {
-					return createNqlBindingRef(field);
-				}
-				const sourceTable = ctx.currentFromTable;
-				const isVirtualBindingSource =
-					sourceTable !== undefined && isBindingTable(ctx, sourceTable);
-				if (isVirtualBindingSource) {
-					if (field.includes('.')) {
-						assertNoBindingRelationPath(ctx, sourceTable, field);
-					} else {
-						validateColumnForTable(ctx, sourceTable, field);
-					}
-				}
-			}
-			return createNqlBindingRef(expr.segments.join('.'));
 		case 'unary': {
 			// A negative number literal (-5) is a value; any other unary is an
 			// expression.
@@ -715,6 +694,7 @@ export function expressionToValue(
 			const ub = range.upperInclusive ? ']' : ')';
 			return `${lb}${range.lower},${range.upper}${ub}`;
 		}
+		case 'path':
 		case 'dateRange':
 		case 'function':
 		case 'binary':
@@ -813,29 +793,25 @@ export function expressionToRangeValue(expr: NqlExpression): string {
 }
 
 /**
- * Resolve a filter RHS value, producing FieldRef when inside an aliased relation filter.
- * Outside alias context, delegates to expressionToValue().
+ * Resolve a value a condition compares with: a name is a column of a row the
+ * condition can read, anything else is data.
  */
 export function resolveFilterValue(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	position?: ValuePosition,
 ): unknown {
-	// Only path expressions can produce FieldRef
 	if (expr.type === 'path') {
-		const written = nameInCondition(expr.segments, ctx);
-		if (written.settled || insideAlias(ctx)) {
-			const named = validateNamedField(ctx, written);
-			return issueValue(
-				{
-					kind: 'fieldRef',
-					column: named.name,
-					scope: named.row === 0 ? 'inner' : 'outer',
-					...rowFields(named),
-				} satisfies FieldRef,
-				FIELD_REF_INTENT_IDENTITY,
-			);
-		}
+		const named = validateNamedField(ctx, nameInCondition(expr.segments, ctx));
+		return issueValue(
+			{
+				kind: 'fieldRef',
+				column: named.name,
+				scope: named.row === 0 ? 'inner' : 'outer',
+				...rowFields(named),
+			} satisfies FieldRef,
+			FIELD_REF_INTENT_IDENTITY,
+		);
 	}
 	// Without an alias, a value is data (literals, branded refs, etc.)
 	if (!insideAlias(ctx)) return expressionToValue(expr, ctx, position);
