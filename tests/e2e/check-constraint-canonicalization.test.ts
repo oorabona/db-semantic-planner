@@ -3296,6 +3296,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					['adopt_table', 'orders'],
 					['adopt_table', 'items'],
 					['adopt_index', 'orders_amount_index'],
+					['adopt_index', 'orders_index'],
 				]);
 				sent.length = 0;
 				await check();
