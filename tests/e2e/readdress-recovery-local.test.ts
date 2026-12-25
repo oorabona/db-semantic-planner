@@ -2162,25 +2162,29 @@ describe('dbsp apply with a declared re-address (#1793)', {
 				},
 			),
 		).resolves.toMatchObject({ kind: 'applied', applied: ['drop_column'] });
-		// Added again, memo comes last and its chain keeps the drop's declaration.
+		// Added again, memo comes last and its chain records the digest of that creation.
 		expect(
 			(await apply(schema, `schema({ employees: ${withMemo} })`)).document
 				.outcome,
 		).toBe('completed');
-		const dropped = { kind: 'column', name: 'memo', position: 3 };
 		expect(
-			await terminal(schema, databaseId, 'memo', 'employees', 'column'),
-		).toMatchObject({ declared: { value: dropped } });
+			Object.keys(
+				((await terminal(schema, databaseId, 'memo', 'employees', 'column'))
+					.declared?.value ?? {}) as object,
+			),
+		).toEqual(['creationDigest', 'creationDigestFormat']);
 		expect(
 			await apply(schema, move('employees', 'staff', withMemo)),
 		).toMatchObject(COMPLETED);
-		expect(
-			await terminal(schema, databaseId, 'memo', 'staff', 'column'),
-		).toMatchObject({ eventKind: 'readdressed-from' });
-		expect(
-			(await terminal(schema, databaseId, 'memo', 'staff', 'column')).declared
-				?.value,
-		).toEqual(dropped);
+		// A creation record is not carried: the new address records the plain declaration.
+		const moved = await terminal(schema, databaseId, 'memo', 'staff', 'column');
+		expect({
+			eventKind: moved.eventKind,
+			declared: moved.declared?.value,
+		}).toEqual({
+			eventKind: 'readdressed-from',
+			declared: { kind: 'column', name: 'memo' },
+		});
 		expect((await state(schema)).columns).toEqual([
 			'staff.id integer not null',
 			'staff.area integer not null',
