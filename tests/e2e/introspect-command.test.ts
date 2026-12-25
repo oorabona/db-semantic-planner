@@ -4870,6 +4870,13 @@ void dbSchema.tables.parents.child;
 					result: {
 						refusal: { withheldAuthority: 'destructive ownership authority' },
 					},
+					refusal: {
+						address: { kind: 'constraint', name: 'employees_hand' },
+						refusal: {
+							state: 'unknown',
+							withheldAuthority: 'destructive ownership authority',
+						},
+					},
 				},
 			});
 			expect(await definitions(fixture.schema)).toEqual([

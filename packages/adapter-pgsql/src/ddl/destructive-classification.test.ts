@@ -57,6 +57,7 @@ const FROZEN_CHANGE_KIND_CLASSIFICATIONS: Readonly<
 	enum_value_removal: 'refuses',
 	enum_value_order: 'refuses',
 	extension_schema_mismatch: 'refuses',
+	policy_roles_undeclared: 'refuses',
 	unique_constraint_mismatch: 'refuses',
 };
 
