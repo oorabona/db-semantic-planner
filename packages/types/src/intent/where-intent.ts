@@ -125,10 +125,16 @@ export function namedRow(
 			named.find(({ alias }) => alias === undefined) ??
 			(named.length === 1 ? named[0] : undefined);
 		if (found) return { row: found.index, names: rest, byTable: true };
-		if (named.length > 0)
+		if (named.length > 0) {
+			const aliases = new Set(named.map(({ alias }) => alias));
+			const advice =
+				aliases.size < named.length
+					? 'Give each of them its own alias, then write the one you mean.'
+					: `Write the one you mean: ${[...aliases].map((alias) => `'${[alias, ...rest].join('.')}'`).join(' or ')}.`;
 			throw new Error(
-				`'${name}' can be read from ${named.length} rows of '${first}', and each of them has an alias. Write the one you mean: ${[...new Set(named.map(({ alias }) => `'${[alias, ...rest].join('.')}'`))].join(' or ')}.`,
+				`'${name}' can be read from ${named.length} rows of '${first}', and each of them has an alias. ${advice}`,
 			);
+		}
 	}
 	return { row, names, byTable: false };
 }

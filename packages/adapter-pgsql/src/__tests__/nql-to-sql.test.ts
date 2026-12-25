@@ -5529,6 +5529,13 @@ insert into logs from chosen | select id`,
 				'SELECT employees.id FROM employees WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE employees.manager_id = employees_exists_0.id AND EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees_exists_0.department_id = departments_exists_1.id AND employees_exists_0.name = $1))',
 			],
 			[
+				'the nearest row without an alias, past a row with one, on the left',
+				"employees | where some(reports, some(reports as r, employees.name = 'x'))",
+				inReports(
+					'EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE employees_exists_0.id = employees_exists_1.manager_id AND employees_exists_0.name = $1)',
+				),
+			],
+			[
 				'the only row of a table, which has an alias, on the left',
 				"departments | where some(teams as t, teams.name = 'x')",
 				inTeams('teams_exists_0.name = $1'),
@@ -5637,18 +5644,54 @@ insert into logs from chosen | select id`,
 					'employees_exists_0.manager_id = ANY (SELECT employees_subq_1.id FROM employees AS employees_subq_1 WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_2 WHERE employees_subq_1.department_id = departments_exists_2.id AND departments_exists_2.name = employees_exists_0.name))',
 				),
 			],
+			[
+				'in a subquery, the alias of a quantifier around it, on the left',
+				'departments | where some(staff as s, s.manager_id in (employees | where some(department as d, s.name = d.name) | select id))',
+				inStaff(
+					'employees_exists_0.manager_id = ANY (SELECT employees_subq_1.id FROM employees AS employees_subq_1 WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_2 WHERE employees_subq_1.department_id = departments_exists_2.id AND employees_exists_0.name = departments_exists_2.name))',
+				),
+			],
 		])('%s', (_name, query, sql) => {
 			expect(dump(`${query} | select id`)).toBe(sql);
 			expect(dumpLate(`${query} | select id`)).toBe(sql);
 		});
 
-		it('reads the row around a selected subquery', () => {
-			const query =
-				'employees | select id, (departments | where some(staff as s, s.name = employees.name) | select count(*)) as n';
-			const sql =
-				'SELECT employees.id, (SELECT count(*) FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND employees_exists_0.name = employees.name)) AS n FROM employees';
+		it.each([
+			['s.name = employees.name', 'employees_exists_0.name = employees.name'],
+			["employees.name = 'x'", 'employees.name = $1'],
+		])('reads the row around a selected subquery: %s', (where, condition) => {
+			const query = `employees | select id, (departments | where some(staff as s, ${where}) | select count(*)) as n`;
+			const sql = `SELECT employees.id, (SELECT count(*) FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND ${condition})) AS n FROM employees`;
 			expect(dump(query)).toBe(sql);
 			expect(dumpLate(query)).toBe(sql);
+		});
+
+		it.each([
+			[
+				"some(reports as q, employees.name = 'x')",
+				"3 rows of 'employees', and each of them has an alias. Write the one you mean: 'q.name' or 'r.name' or 's.name'.",
+			],
+			[
+				'some(reports as q, q.name = employees.name)',
+				"3 rows of 'employees', and each of them has an alias. Write the one you mean: 'q.name' or 'r.name' or 's.name'.",
+			],
+			// `r.name` would be the inner row for both.
+			[
+				'some(reports as r, r.name = employees.name)',
+				"3 rows of 'employees', and each of them has an alias. Give each of them its own alias, then write the one you mean.",
+			],
+		])('names the rows to choose from: %s', (condition, message) => {
+			const query = `departments | where some(staff as s, some(reports as r, ${condition})) | select id`;
+			expect(() => dump(query)).toThrow(
+				expect.objectContaining({
+					message: `NQL compilation failed: 'employees.name' can be read from ${message}`,
+				}),
+			);
+			expect(() => dumpLate(query)).toThrow(
+				expect.objectContaining({
+					message: `'employees.name' can be read from ${message}`,
+				}),
+			);
 		});
 
 		it.each(["employees.name = 'x'", 't.name = employees.name'])(
@@ -5754,6 +5797,10 @@ departments | where ${where.replace(':x', "'x'")} | select id`;
 		it.each([
 			[
 				's.name = s.department.name',
+				"'department.name' is a relation path, and a compared value is a column of one row. Put the path on the left side.",
+			],
+			[
+				's.department.name = s.department.name',
 				"'department.name' is a relation path, and a compared value is a column of one row. Put the path on the left side.",
 			],
 			[

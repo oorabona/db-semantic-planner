@@ -1207,7 +1207,8 @@ table the name can also start with a relation, `department.name`.
 - A quantifier inside another one starts from the row the outer one reached, and it can name every row around it. In a
   subquery, a quantifier can also name the rows around the subquery.
 - As in SQL, an alias takes the place of the table's name. Where several rows of a table have an alias and none is
-  without one, the name of the table is refused, and the error lists the aliases. Where the only row of the table has an
+  without one, the name of the table is refused, and the error lists the aliases, or asks for
+  different ones where two rows share an alias. Where the only row of the table has an
   alias, SQL refuses the name and NQL reads that row: in
   `departments | where some(employees as e, employees.salary > 10)`, `employees.salary` is `e.salary`.
 - In a quantifier with an alias, the right side of a comparison and the members of an `in (…)` list can be columns too.
