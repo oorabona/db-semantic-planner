@@ -919,12 +919,13 @@ function isIdentifierContinuationBeforeStringLiteralPrefix(
 	return /[A-Za-z0-9_$]/.test(ch) || (ch.codePointAt(0) ?? 0) > 127;
 }
 
+/** PostgreSQL accepts every character outside ASCII in a tag, as in a name. */
 function isDollarQuoteTagStart(ch: string | undefined): boolean {
-	return ch !== undefined && /[A-Za-z_]/.test(ch);
+	return ch !== undefined && (/[A-Za-z_]/.test(ch) || ch.charCodeAt(0) > 127);
 }
 
 function isDollarQuoteTagContinuation(ch: string | undefined): boolean {
-	return ch !== undefined && /[A-Za-z0-9_]/.test(ch);
+	return isDollarQuoteTagStart(ch) || (ch !== undefined && /[0-9]/.test(ch));
 }
 
 /**

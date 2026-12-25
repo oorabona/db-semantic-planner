@@ -94,6 +94,7 @@ import {
 	isQualifyingUniqueIndex,
 	sameColumnSet,
 } from './key-column-set.js';
+import { escapeCanonicalSqlLiterals } from './rendered-sql.js';
 import {
 	addUniqueConstraintChange,
 	compareUniqueConstraints,
@@ -4185,6 +4186,19 @@ function compareSequences(
 // RLS Policy Comparison
 // ============================================================================
 
+/** PostgreSQL writes a backslash of a literal alone, and a declaration writes it in `E'…'`. */
+function withEscapedLiterals(policy: PolicyIR): PolicyIR {
+	return {
+		...policy,
+		...(policy.using === undefined
+			? {}
+			: { using: escapeCanonicalSqlLiterals(policy.using) }),
+		...(policy.withCheck === undefined
+			? {}
+			: { withCheck: escapeCanonicalSqlLiterals(policy.withCheck) }),
+	};
+}
+
 function comparePolicies(
 	schema: TableIR,
 	db: TableIR,
@@ -4219,7 +4233,7 @@ function comparePolicies(
 
 	if (!managesPolicies) return;
 	const schemaPolicies = schema.policies!;
-	const dbPolicies = db.policies ?? [];
+	const dbPolicies = (db.policies ?? []).map(withEscapedLiterals);
 
 	const schemaMap = new Map<string, PolicyIR>(
 		schemaPolicies.map((p) => [p.name, p]),
@@ -4252,7 +4266,7 @@ function comparePolicies(
 				});
 				continue;
 			}
-			const declared = comparablePolicy(policy);
+			const declared = comparablePolicy(withEscapedLiterals(policy));
 			const changed =
 				declared.command !== live.command ||
 				declared.using !== live.using ||

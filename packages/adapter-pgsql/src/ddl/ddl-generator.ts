@@ -538,8 +538,7 @@ export function generateColumnDef(
 /**
  * Format a default value for SQL.
  *
- * @security The `{ sql: string }` escape hatch is validated via validateSchemaExpression()
- * before interpolation to prevent injection of multi-statement or comment-bearing strings.
+ * @security See formatSqlDefault, which checks an authored `{ sql: string }`.
  */
 // M-6: formatDefaultValue is now a thin alias for the shared formatSqlDefault from phases/utils.
 // The duplicate implementations have been consolidated.

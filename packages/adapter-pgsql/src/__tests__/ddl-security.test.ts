@@ -1693,6 +1693,8 @@ describe('SQL tokens inside a literal of a schema expression (#2092)', () => {
 			"(name || '$$')",
 			String.raw`(name || E'\\')`,
 			'(name || $x$;$x$)',
+			'(name || $$;$$)',
+			'(name || $é1$;$é1$)',
 			'("a;b")',
 		])('writes %s as it is', async (sql) => {
 			expect(await sites[site]!(sql)).toContain(written[site]!(sql));
@@ -1718,6 +1720,11 @@ describe('SQL tokens inside a literal of a schema expression (#2092)', () => {
 				'contains a backslash in an ordinary single-quoted string literal',
 			],
 			['$x$a$x$; DROP TABLE x', 'forbidden token ";" outside string literal'],
+			// PostgreSQL accepts any letter in the tag, so the quote is text here.
+			[
+				"$é$ ' $é$; DROP TABLE x; --'",
+				'forbidden token ";" outside string literal',
+			],
 		])('refuses %j', async (sql, message) => {
 			await expect(sites[site]!(sql)).rejects.toThrow(message);
 		});

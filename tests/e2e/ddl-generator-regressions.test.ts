@@ -585,6 +585,61 @@ export default db;
 			},
 		);
 
+		it('compares a literal by its value, and creates its policy and CHECK again in DOWN (#2092)', async () => {
+			const policy = {
+				name: 'p',
+				using: String.raw`(note <> E'C:\\temp; --'::text)`,
+				withCheck: String.raw`(note <> E'\\'::text)`,
+			};
+			const columns: TableIR['columns'] = [
+				id,
+				{ name: 'note', type: 'text', nullable: true },
+			];
+			const declared = {
+				...declare(policy, columns),
+				checkConstraints: [
+					{ name: 'digits', expression: String.raw`note ~ E'^\\d+$'` },
+				],
+			};
+			const checks = async () =>
+				(
+					await (
+						await getTestPool()
+					).query(
+						"SELECT pg_get_constraintdef(oid) AS sql FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'c'",
+						[`${namespace}.employees`],
+					)
+				).rows;
+			const digits = [{ sql: String.raw`CHECK ((note ~ '^\d+$'::text))` }];
+			await executeDdl(generatePhysicalMigrationSQL(await compare([declared])));
+			const before = await livePolicy();
+			expect(before).toMatchObject([
+				{
+					qual: String.raw`(note <> 'C:\temp; --'::text)`,
+					with_check: String.raw`(note <> '\'::text)`,
+				},
+			]);
+			expect((await compare([declared])).changes).toEqual([]);
+			const other = {
+				...policy,
+				using: String.raw`(note <> E'C:\\tmp'::text)`,
+			};
+			expect(
+				(await compare([{ ...declared, policies: [other] }])).changes.map(
+					({ kind }) => kind,
+				),
+			).toEqual(['drop_policy', 'create_policy']);
+			expect(await checks()).toEqual(digits);
+			const removed = await compare([
+				{ ...declared, policies: [], checkConstraints: [] },
+			]);
+			await executeDdl(generatePhysicalMigrationSQL(removed));
+			expect([await livePolicy(), await checks()]).toEqual([[], []]);
+			await executeDdl(generatePhysicalDownSQL(removed));
+			expect(await livePolicy()).toEqual(before);
+			expect(await checks()).toEqual(digits);
+		});
+
 		it.each([{}, { includeDestructive: false }])(
 			'creates a removed policy again with its role, with the options %o',
 			async (options) => {

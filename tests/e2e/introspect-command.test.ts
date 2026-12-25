@@ -5965,6 +5965,7 @@ void dbSchema.tables.parents.child;
 						comment text DEFAULT 'a /* b */',
 						dollar text DEFAULT '$$',
 						called text DEFAULT concat('a;', 'b'),
+						two text DEFAULT concat('C:\\in', 'D:\\out'),
 						CONSTRAINT notes_slash CHECK (slash <> 'x\\y')
 					)`);
 				const connect = (setting: string) => {
@@ -6013,6 +6014,7 @@ void dbSchema.tables.parents.child;
 						comment: 'a /* b */',
 						dollar: '$$',
 						called: 'a;b',
+						two: 'C:\\inD:\\out',
 					},
 				]);
 				await expect(

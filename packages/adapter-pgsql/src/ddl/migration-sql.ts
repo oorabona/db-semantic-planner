@@ -2223,9 +2223,11 @@ function changeToDownSQL(
 		case 'drop_check_constraint': {
 			const check = change.meta?.check as CheckConstraintIR | undefined;
 			if (!check) return { sql: undefined, destructive: true };
-			const canonicalCheck = isEngineCanonicalCheck(check);
-			const expression = renderCheckConstraintClause(check);
-			if (!canonicalCheck) {
+			// PostgreSQL wrote this text, so its backslashes are read as they are.
+			const expression = escapeCanonicalSqlLiterals(
+				renderCheckConstraintClause(check),
+			);
+			if (!isEngineCanonicalCheck(check)) {
 				validateCheckExpression(
 					expression,
 					'migration check constraint (down)',
@@ -2238,9 +2240,7 @@ function changeToDownSQL(
 						' ADD CONSTRAINT ' +
 						quoteIdent(check.name, 'alias') +
 						' ' +
-						(canonicalCheck
-							? escapeCanonicalSqlLiterals(expression)
-							: expression) +
+						expression +
 						'; EXCEPTION WHEN duplicate_object THEN NULL; END',
 				),
 				// Allowlisted: re-adds the dropped CHECK constraint from metadata.

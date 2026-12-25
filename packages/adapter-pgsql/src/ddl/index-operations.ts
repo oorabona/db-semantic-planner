@@ -250,7 +250,7 @@ function validateSchemaName(schemaName: string): string {
  * @param options - Index creation options
  *
  * @security index name and column names are identifier-quoted.
- * `where` (S-1) and expression columns (S-1) are validated via validateSqlExpression()
+ * `where` (S-1) and expression columns (S-1) are checked for SQL tokens outside a literal
  * before interpolation. WITH parameter keys are validated via validateIdentifier().
  */
 export function generateCreateIndexSQL(
