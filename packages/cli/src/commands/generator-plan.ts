@@ -373,6 +373,18 @@ function stepOrder(change: SchemaDiff['changes'][number]): number {
 	);
 }
 
+/**
+ * A removed partition goes before its parent: PostgreSQL removes the partitions
+ * of a table with it, and the step of the partition would then find nothing.
+ */
+function partitionDepth(change: SchemaDiff['changes'][number]): number {
+	if (change.kind !== 'drop_table') return 0;
+	const catalog = change.meta?.catalog as
+		| { readonly ancestors: readonly unknown[] }
+		| undefined;
+	return catalog?.ancestors.length ?? 0;
+}
+
 function requiredAdoptionIdentity(
 	identities: ReadonlyMap<string, CatalogueIdentity>,
 	table: string,
@@ -781,7 +793,9 @@ export async function runGeneratorPlan(input: {
 			return false;
 		});
 		const phaseOrderedChanges = [...standaloneChanges].sort(
-			(left, right) => stepOrder(left) - stepOrder(right),
+			(left, right) =>
+				stepOrder(left) - stepOrder(right) ||
+				partitionDepth(right) - partitionDepth(left),
 		);
 		const referencedKeyConflicts =
 			collectReferencedKeyRemovalConflicts(phaseOrderedChanges);
