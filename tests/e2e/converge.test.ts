@@ -16086,6 +16086,85 @@ describe('PostgreSQL schema migration', () => {
 			}
 		});
 
+		describe('an index whose predicate needs a second reading (#2046)', () => {
+			const rendered = `((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[]))`;
+			const orders = (indexes: TableIR['indexes']): TableIR => ({
+				name: 'orders',
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{
+						name: 'status',
+						type: 'string',
+						originalDbType: 'varchar(255)',
+						nullable: true,
+					},
+				],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes,
+			});
+			const partial = {
+				name: 'orders_index',
+				columns: ['id'],
+				where: "status IN ('open', 'closed')",
+			};
+			const restoredOrders = async (index: string) => {
+				const target = await indexSchema();
+				await (await getTestPool()).query(
+					`CREATE TABLE "${target}".orders (id integer PRIMARY KEY, status varchar(255)); CREATE INDEX orders_index ON "${target}".orders ${index}`,
+				);
+				return target;
+			};
+
+			it('records it with its table and removes it later', async () => {
+				const target = await restoredOrders(`(id) WHERE ${rendered}`);
+				const run = async (indexes: TableIR['indexes']) =>
+					migratePgInternal(await getTestPool(), model([orders(indexes)]), {
+						schema: target,
+						initialize: 'adopt-existing',
+					});
+				await expect(run([partial])).resolves.toEqual({
+					kind: 'applied',
+					applied: ['adopt_table', 'adopt_index'],
+				});
+				await expect(run([partial])).resolves.toMatchObject({
+					kind: 'no-drift',
+				});
+				await expect(run([])).resolves.toEqual({
+					kind: 'applied',
+					applied: ['drop_index'],
+				});
+				const { rows } = await (await getTestPool()).query(
+					'SELECT pg_catalog.to_regclass($1) AS oid',
+					[`"${target}".orders_index`],
+				);
+				expect(rows).toEqual([{ oid: null }]);
+			});
+
+			it.each([
+				['another value', { ...partial, where: "status IN ('open', 'sent')" }],
+				['no predicate', { name: 'orders_index', columns: ['id'] }],
+			])('still tells another predicate apart: %s', async (_case, expected) => {
+				const target = await restoredOrders(`(id) WHERE ${rendered}`);
+				const client = await (await getTestPool()).connect();
+				try {
+					await expect(
+						provePgIndexDefinition(client, {
+							schema: target,
+							table: 'orders',
+							name: 'orders_index',
+							expected,
+						}),
+					).resolves.toMatchObject({
+						kind: 'differs',
+						differingFields: ['predicate'],
+					});
+				} finally {
+					client.release();
+				}
+			});
+		});
+
 		describe('concurrent reindex (#1187)', () => {
 			const titled = { name: 'idx_symbols_title', columns: ['title'] };
 			const archiveTitle = { name: 'idx_archive_title', columns: ['title'] };
