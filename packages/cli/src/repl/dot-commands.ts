@@ -636,7 +636,7 @@ async function handleLoad(
 			const result = await state.dbConnection.executeRaw(sql, params);
 			if (result.error !== undefined) {
 				return {
-					output: `❌ Insert failed at row ${i + 1}: ${result.error}`,
+					output: `❌ Insert failed in the batch that starts at row ${i + 1}: ${result.error}`,
 					success: false,
 					dbSuccess,
 					error: result.error,

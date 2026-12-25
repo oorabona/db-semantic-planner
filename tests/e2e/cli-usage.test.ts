@@ -526,7 +526,9 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			).toEqual([[200, 'Zoé', 'Zoé']]);
 
 			const refused = await run(['.load --detect employees bad.csv']);
-			expect(refused.stdout + refused.stderr).toContain('row 101');
+			expect(refused.stdout + refused.stderr).toContain(
+				'Insert failed in the batch that starts at row 101: ',
+			);
 
 			// PostgreSQL refuses this read when it commits, after the last row.
 			const late = await run(['.dump late late.csv']);

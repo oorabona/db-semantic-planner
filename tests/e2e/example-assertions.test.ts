@@ -462,7 +462,9 @@ describe('Database execution assertions in a connected batch', () => {
 				[false, undefined],
 				[false, undefined],
 			]);
-		expect(results[1]?.error).toContain('Insert failed at row 101');
+		expect(results[1]?.error).toContain(
+			'Insert failed in the batch that starts at row 101: ',
+		);
 		expect(assertions.map(({ passed }) => passed)).toEqual([
 			true,
 			true,

@@ -603,7 +603,7 @@ describe('processDotCommand — coverage', () => {
 			],
 			[undefined, 'connection timeout', undefined, 'connection timeout'],
 		])(
-			'reports the error %s with its line, without the line itself',
+			'reports the error %s with its line, without the text that the context quotes',
 			async (code, message, where, error) => {
 				const csvFile = join(testDir, 'refused.csv');
 				writeFileSync(csvFile, 'email,id\nsecret\n');
@@ -899,6 +899,7 @@ describe('processDotCommand — coverage', () => {
 			const temporary = join(testDir, 'temporary');
 			mkdirSync(temporary);
 			vi.stubEnv('TMPDIR', temporary);
+			vi.stubEnv('TEMP', temporary);
 			const state = createState({
 				dbConnection: createMockDbConnection({
 					copyTo: async (_sql, write) => {

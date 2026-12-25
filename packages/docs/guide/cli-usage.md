@@ -210,7 +210,8 @@ inserts none.
 whether it has a header. Use it for a file of another tool, for example with `;` between the cells.
 It also inserts the rows without `COPY`, which refuses most views, and a table when its row-level
 security applies to you. `COPY` runs the triggers of a table, but not its `ON INSERT` rules: use
-`--detect` for a table that has such a rule.
+`--detect` for a table that has such a rule. It cannot give a value to an identity column that is
+`GENERATED ALWAYS`.
 
 ```text
 .load --detect employees export.csv
