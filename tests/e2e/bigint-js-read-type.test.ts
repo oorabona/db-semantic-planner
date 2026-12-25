@@ -1,4 +1,5 @@
 import {
+	aggOrderBy,
 	array,
 	arrayAgg,
 	avg,
@@ -453,6 +454,13 @@ describe('#310 bigint js read type e2e', () => {
 				},
 				{ shortForm: null, longForm: null, simple: 42n },
 			]);
+			const counted = orm.select('default_bigint_samples').count({ as: 'n' });
+			const rows: { readonly n: bigint }[] = await counted.all();
+			expect(rows).toStrictEqual([{ n: 2n }]);
+			const streamed: unknown[] = [];
+			for await (const row of counted.stream({ chunkSize: 1 }))
+				streamed.push(row);
+			expect(streamed).toStrictEqual([{ n: 2n }]);
 		} finally {
 			await pool.query(`DROP TABLE ${SCHEMA}.default_bigint_samples`);
 		}
@@ -2785,9 +2793,11 @@ rr | select *`.all(),
 		`);
 		try {
 			const read = () =>
-				orm
-					.select('documents')
-					.columns([exprRef('documents.file_path'), literal(7).as('filePath')]);
+				orm.select('documents').columns([
+					// @ts-expect-error the declared name is filePath
+					exprRef('documents.file_path'),
+					literal(7).as('filePath'),
+				]);
 			await expect(read().unionAll(read()).all()).rejects.toThrow(
 				/statement executed.*duplicate public key "filePath"/,
 			);
@@ -5330,6 +5340,33 @@ describe('read type of expression outputs (#1733)', () => {
 			).resolves.toStrictEqual([totalsRow]);
 		});
 
+		it('reads the arrays of an expression like one value, without the parsers of the pool', async () => {
+			const collected = [
+				arrayAgg('amount', aggOrderBy('id')).as('amounts'),
+				arrayAgg('ratio', aggOrderBy('id')).as('ratios'),
+			];
+			const options = parsers((oid) => {
+				if (oid === 1016 || oid === 1231)
+					throw new Error(`parser of type ${oid} requested`);
+				return undefined;
+			});
+			await withPool(options, async (db) => {
+				await expect(
+					db.select('orders').columns(collected).all(),
+				).resolves.toStrictEqual([
+					{ amounts: [LARGE, 5n, 7n], ratios: ['1.5', '2.25', '0.25'] },
+				]);
+				await expect(
+					db
+						.select('orders')
+						.columns([arrayAgg('amount').as('n', { js: 'number' })])
+						.all(),
+				).rejects.toThrow(
+					'output "n" has a js option and its type is neither bigint nor numeric',
+				);
+			});
+		});
+
 		it('names the output or the column whose decimal a number cannot hold', async () => {
 			const db = await orm();
 			const pool = await getTestPool();
@@ -5479,15 +5516,26 @@ describe('read type of expression outputs (#1733)', () => {
 			).resolves.toStrictEqual([{ n: LARGE }]);
 		});
 
-		it('leaves an array of bigint and orm.sql() to the driver', async () => {
+		it('leaves orm.sql() to the driver', async () => {
 			const db = await orm();
-			await expect(
-				db
-					.select('orders')
-					.columns([arrayAgg('amount').as('amounts')])
-					.where(eq('customerId', 2))
-					.all(),
-			).resolves.toStrictEqual([{ amounts: ['7'] }]);
+			const arrays = `SELECT array_agg(id::bigint) AS ids, array_agg(ratio) AS ratios FROM ${READS}.orders WHERE id > $1`;
+			await expect(db.sql(arrays, [2]).all()).resolves.toStrictEqual([
+				{ ids: ['3'], ratios: [0.25] },
+			]);
+			await withPool(
+				parsers((oid) =>
+					oid === 1016
+						? () => 'P1016'
+						: oid === 1231
+							? () => 'P1231'
+							: undefined,
+				),
+				async (custom) => {
+					await expect(custom.sql(arrays, [2]).all()).resolves.toStrictEqual([
+						{ ids: 'P1016', ratios: 'P1231' },
+					]);
+				},
+			);
 			const text = `SELECT count(*) AS n FROM ${READS}.orders WHERE id > $1`;
 			await expect(db.sql(text, [0]).all()).resolves.toStrictEqual([
 				{ n: '3' },
@@ -5706,7 +5754,7 @@ describe('read type of expression outputs (#1733)', () => {
 					},
 					async (_db, pool) => {
 						await pool.query(
-							"CREATE TEMP TABLE flags (id serial PRIMARY KEY, code text UNIQUE, active boolean); INSERT INTO flags (code, active) VALUES ('b', true)",
+							"CREATE TEMP TABLE flags (id serial PRIMARY KEY, code text UNIQUE, active boolean, ids bigint[] DEFAULT '{7,NULL}', rates numeric[] DEFAULT '{1.10}'); INSERT INTO flags (code, active) VALUES ('b', true)",
 						);
 						const db = createOrm({
 							schema: schema({
@@ -5718,6 +5766,12 @@ describe('read type of expression outputs (#1733)', () => {
 									},
 									code: { type: 'text', unique: true },
 									active: 'boolean',
+									ids: { type: 'bigint', dbType: 'int8[]', nullable: true },
+									rates: {
+										type: 'decimal',
+										dbType: 'numeric[]',
+										nullable: true,
+									},
 								},
 							}),
 							adapter: createPgAdapter(pool),
@@ -5732,12 +5786,14 @@ describe('read type of expression outputs (#1733)', () => {
 								])
 								.onConflict(['code'])
 								.doNothing()
-								.returning(['code', 'active'], { matchInput: true })
+								.returning(['code', 'active', 'ids', 'rates'], {
+									matchInput: true,
+								})
 								.execute(),
 						).resolves.toStrictEqual([
-							{ code: 'a', active: 'mark' },
+							{ code: 'a', active: 'mark', ids: [7n, null], rates: ['1.10'] },
 							null,
-							{ code: 'c', active: 'mark' },
+							{ code: 'c', active: 'mark', ids: [7n, null], rates: ['1.10'] },
 						]);
 					},
 				);
@@ -7189,7 +7245,7 @@ counted | select n | union all (written | select n)`,
 						],
 						[
 							() => db.select('ledger').columns([sum('nope').as('s')]),
-							"Declared column 'ledger.nope' is absent from the physical model.",
+							"Table 'ledger' has no column 'nope'.",
 						],
 					];
 					for (const [query, message] of refused) {
@@ -7216,6 +7272,12 @@ counted | select n | union all (written | select n)`,
 
 		it('refuses at the call, before any query', async () => {
 			const db = await orm();
+			const named: Record<string, (field: string) => unknown> = {
+				sum,
+				avg,
+				min,
+				max,
+			};
 			const refused: readonly [() => unknown, string][] = [
 				[
 					() => countRows(''),
@@ -7244,11 +7306,11 @@ counted | select n | union all (written | select n)`,
 				...(['sum', 'avg', 'min', 'max'] as const).flatMap(
 					(name): [() => unknown, string][] => [
 						[
-							() => ({ sum, avg, min, max })[name](''),
+							() => named[name]?.(''),
 							`Invalid ${name}: field is empty; name the column to aggregate`,
 						],
 						[
-							() => ({ sum, avg, min, max })[name]('*'),
+							() => named[name]?.('*'),
 							`Invalid ${name}: ${name}('*') names no column; name the column to aggregate`,
 						],
 					],

@@ -43,7 +43,6 @@ function QuerySummary({
 			`${execResult.rowCount} row${execResult.rowCount !== 1 ? 's' : ''}`,
 		);
 		parts.push(`${execResult.executionTimeMs.toFixed(0)}ms`);
-		if (execResult.truncated) parts.push('truncated');
 	}
 
 	if (queryResult) {

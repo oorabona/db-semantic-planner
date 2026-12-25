@@ -180,7 +180,7 @@
 			"position": "upsert-guard",
 			"kind": "every",
 			"shape": "leaf",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $4)))",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $4) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [1, 43, 47, 61],
 			"error": null
 		},
@@ -188,7 +188,7 @@
 			"position": "upsert-guard",
 			"kind": "every",
 			"shape": "and",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $4))) AND users.score = $5",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $4) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))) AND users.score = $5",
 			"params": [1, 43, 47, 61, 13],
 			"error": null
 		},
@@ -196,7 +196,7 @@
 			"position": "upsert-guard",
 			"kind": "every",
 			"shape": "or",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $4))) OR users.score = $5",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $4) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))) OR users.score = $5",
 			"params": [1, 43, 47, 61, 13],
 			"error": null
 		},
@@ -204,7 +204,7 @@
 			"position": "upsert-guard",
 			"kind": "every",
 			"shape": "not",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $4))))",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $4) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [1, 43, 47, 61],
 			"error": null
 		},
@@ -212,7 +212,7 @@
 			"position": "upsert-guard",
 			"kind": "every",
 			"shape": "two-level",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $5)))) OR users.score = $6)",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $5) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))) OR users.score = $6)",
 			"params": [1, 43, 47, 13, 61, 17],
 			"error": null
 		},
@@ -460,7 +460,7 @@
 			"position": "upsert-guard",
 			"kind": "every-custom-authorities",
 			"shape": "leaf",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $4)))",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $4) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [1, 43, 47, 61],
 			"error": null
 		},
@@ -468,7 +468,7 @@
 			"position": "upsert-guard",
 			"kind": "every-custom-authorities",
 			"shape": "and",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $4))) AND users.score = $5",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $4) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))) AND users.score = $5",
 			"params": [1, 43, 47, 61, 13],
 			"error": null
 		},
@@ -476,7 +476,7 @@
 			"position": "upsert-guard",
 			"kind": "every-custom-authorities",
 			"shape": "or",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $4))) OR users.score = $5",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $4) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))) OR users.score = $5",
 			"params": [1, 43, 47, 61, 13],
 			"error": null
 		},
@@ -484,7 +484,7 @@
 			"position": "upsert-guard",
 			"kind": "every-custom-authorities",
 			"shape": "not",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $4))))",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $4) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [1, 43, 47, 61],
 			"error": null
 		},
@@ -492,7 +492,7 @@
 			"position": "upsert-guard",
 			"kind": "every-custom-authorities",
 			"shape": "two-level",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $5)))) OR users.score = $6)",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $5) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))) OR users.score = $6)",
 			"params": [1, 43, 47, 13, 61, 17],
 			"error": null
 		},
@@ -660,7 +660,7 @@
 			"position": "upsert-guard",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "leaf",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $4)))",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $4) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))",
 			"params": [1, 43, 47, 61],
 			"error": null
 		},
@@ -668,7 +668,7 @@
 			"position": "upsert-guard",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "and",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $4))) AND users.score = $5",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $4) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))) AND users.score = $5",
 			"params": [1, 43, 47, 61, 13],
 			"error": null
 		},
@@ -676,7 +676,7 @@
 			"position": "upsert-guard",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "or",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $4))) OR users.score = $5",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $4) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))) OR users.score = $5",
 			"params": [1, 43, 47, 61, 13],
 			"error": null
 		},
@@ -684,7 +684,7 @@
 			"position": "upsert-guard",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "not",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $4))))",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $4) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL)))))",
 			"params": [1, 43, 47, 61],
 			"error": null
 		},
@@ -692,7 +692,7 @@
 			"position": "upsert-guard",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "two-level",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $5)))) OR users.score = $6)",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (NOT (posts_exists_0.score = $5) OR NOT (posts_exists_0.score IS DISTINCT FROM NULL))))) OR users.score = $6)",
 			"params": [1, 43, 47, 13, 61, 17],
 			"error": null
 		},

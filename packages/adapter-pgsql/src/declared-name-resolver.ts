@@ -7,8 +7,9 @@
  * deliberately left to the caller: they are query-local SQL identifiers.
  */
 import type { ModelIR } from '@dbsp/types';
+import { unknownColumnMessage } from '@dbsp/types/internal';
 import {
-	createPgPhysicalModel,
+	buildPgPhysicalModel,
 	type PgPhysicalModel,
 } from './physical-model/index.js';
 
@@ -61,7 +62,7 @@ export function declaredColumnName(
 	const physical = requireResolver(resolver).column(table, column);
 	if (physical === undefined) {
 		throw new Error(
-			`Declared column '${table}.${column}' is absent from the physical model.`,
+			unknownColumnMessage({ kind: 'table', name: table }, column),
 		);
 	}
 	return physical;
@@ -96,7 +97,7 @@ export function getCachedPgPhysicalModel(
 	const key = `${schema}\u0000${dbCasing}`;
 	const cached = byKey.get(key);
 	if (cached !== undefined) return cached;
-	const physical = createPgPhysicalModel({
+	const physical = buildPgPhysicalModel({
 		mode: 'logical',
 		model,
 		schema,

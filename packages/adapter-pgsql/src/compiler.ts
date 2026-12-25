@@ -93,6 +93,7 @@ import { compileCondition } from './condition-compiler.js';
 import {
 	canonicalDbTypeParts,
 	catalogTypeFromDeclaration,
+	isDeclaredEnumType,
 	normalizeIdentifierForComparison,
 	renderColumnDbType,
 	serialTransportType,
@@ -110,6 +111,7 @@ import {
 import {
 	exactNumberNode,
 	isExactNumber,
+	numericLiteralNode,
 } from './handlers/expression/numeric-literal.js';
 import { bindParameter } from './handlers/expression/param-value.js';
 import { buildRecursiveScalarSubquery } from './handlers/expression/pseudo.js';
@@ -147,6 +149,7 @@ import {
 } from './handlers/types.js';
 import { buildKeyCorrelation } from './handlers/where/exists.js';
 import { compileValue } from './handlers/where/utils.js';
+import { emitsJsonDocument } from './json-array-cells.js';
 import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { inheritedOutput } from './projection-envelope.js';
@@ -512,6 +515,7 @@ export type CompiledTargetRecord = {
 		readonly requestedRead?: RequestedRead;
 		readonly nativeArrayType?: string;
 		readonly arrayFamily?: true;
+		readonly jsonDocument?: true;
 	};
 	readonly unnamed?: true;
 	readonly transportName?: string;
@@ -636,6 +640,8 @@ function cursorTransport(
 			keepsDistinctness?: true;
 	  }
 	| undefined {
+	// A declared enum can share its name with a built-in type.
+	if (isDeclaredEnumType(declaration)) return undefined;
 	const physical = renderColumnDbType(declaration);
 	const { base, isArray } = splitDbType(physical);
 	if (isArray) return undefined;
@@ -1992,8 +1998,9 @@ export class PlanCompiler {
 					if (!('value' in record)) {
 						throw new Error('NQL literal expression requires a value');
 					}
-					return isExactNumber(record.value)
-						? exactNumberNode(record.value)
+					if (isExactNumber(record.value)) return exactNumberNode(record.value);
+					return typeof record.value === 'number'
+						? numericLiteralNode(record.value)
 						: compileValue(record.value, state);
 
 				case 'function': {
@@ -2315,6 +2322,7 @@ export class PlanCompiler {
 				}),
 				...requestedReadOf(inherited),
 				...(inherited.arrayFamily && { arrayFamily: true }),
+				...(inherited.jsonDocument && { jsonDocument: true }),
 			};
 		}
 		if (binding.logicalTable === undefined) return undefined;
@@ -2441,6 +2449,7 @@ export class PlanCompiler {
 							shape: { kind: 'scalar', cardinality: 'one' },
 							...(nativeArrayType !== undefined && { nativeArrayType }),
 							...(arrayFamily && { arrayFamily: true }),
+							...(emitsJsonDocument(value) && { jsonDocument: true }),
 						},
 					};
 		if (fields?.at(-1) && 'A_Star' in fields.at(-1)!) {
@@ -2998,6 +3007,9 @@ export class PlanCompiler {
 										...(inherited.producerColumn && {
 											producerColumn: inherited.producerColumn,
 										}),
+										...(inherited.jsonDocument && {
+											jsonDocument: true as const,
+										}),
 										...(inherited.agreedConversion && {
 											agreedConversion: inherited.agreedConversion,
 										}),
@@ -3330,7 +3342,10 @@ export class PlanCompiler {
 	 * range core gave the decision, when there is one.
 	 */
 	private compileFieldRef(field: string, table: string | undefined): Node {
-		const ctx = this.handlerCtx();
+		const own = this.handlerCtx();
+		const fields = own.statementRanges?.fields;
+		const ctx = fields ? { ...own, statementRanges: fields } : own;
+		if (field.includes('.')) fields?.refuseSourceName(field);
 		return table === undefined || field.includes('.')
 			? expressionNamedColumnRef(field, ctx)
 			: expressionQualifiedColumnRef(field, table, ctx);

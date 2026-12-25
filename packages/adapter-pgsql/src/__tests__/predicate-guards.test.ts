@@ -76,7 +76,7 @@ describe('#888 include preflight', () => {
 			});
 		}
 	}
-	for (const strategy of ['lateral', 'cte', 'json_agg'] as const) {
+	for (const strategy of ['lateral', 'json_agg'] as const) {
 		it(`refuses forced ${strategy} include`, () => {
 			expect(() =>
 				orm
@@ -264,7 +264,7 @@ it('everyHandler negates both conditions and binds both parameters', () => {
 		)
 		.dump();
 	expect({ sql: result.sql, params: result.params }).toEqual({
-		sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND NOT (posts_exists_0.id = $1 AND posts_exists_0."authorId" = $2)))',
+		sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId" AND (NOT (posts_exists_0.id = $1) OR NOT (posts_exists_0.id IS DISTINCT FROM NULL) OR NOT (posts_exists_0."authorId" = $2) OR NOT (posts_exists_0."authorId" IS DISTINCT FROM NULL))))',
 		params: [1, 2],
 	});
 });

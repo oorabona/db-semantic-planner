@@ -294,7 +294,7 @@ export function resolveIncludePayloadShapes(
 			!flatPaths.has(path)
 		)
 			throw new Error(
-				`Include ${d.intentPath ?? path}(${path}) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg/lateral include.`,
+				`Include ${d.intentPath ?? path}(${path}) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg include.`,
 			);
 		const intent = plan.executableIntent ?? plan.intent;
 		if (

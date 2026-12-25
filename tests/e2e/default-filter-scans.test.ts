@@ -521,6 +521,56 @@ p | select *, author.*`.all();
 			.all();
 		expect(unfiltered.map((row) => row.id)).toEqual([1, 2, 3]);
 	});
+
+	it('the where of an update or a delete tests the filtered children too', async () => {
+		// User 3 has one post, filtered out and not 'live': a read keeps the
+		// user, a write does not reach it. User 4 has no post.
+		const pool = await getTestPool();
+		const client = await pool.connect();
+		try {
+			await client.query('BEGIN');
+			const orm = createOrm({
+				schema: db,
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					dbCasing: 'snake_case',
+				}),
+			}).withSchema(SCHEMA);
+			const live = {
+				kind: 'relationFilter',
+				relation: 'authored',
+				mode: 'every',
+				where: eq('title', 'live'),
+			} as const;
+			const ids = (rows: readonly unknown[]) =>
+				rows.map((row) => (row as { id: number }).id).sort();
+			expect(ids(await orm.select('users').where(live).all())).toEqual([
+				1, 3, 4,
+			]);
+			expect(
+				ids(
+					await orm
+						.update('users')
+						.set({ deletedAt: null })
+						.where(live)
+						.returning(['id'])
+						.execute(),
+				),
+			).toEqual([2, 4]);
+			expect(
+				ids(
+					await orm
+						.delete('users')
+						.where(and(live, gt('id', 2)))
+						.returning(['id'])
+						.execute(),
+				),
+			).toEqual([4]);
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
 });
 
 describe('scalar subquery bodies select the rows a hand-written query selects (#891 slice 5b)', () => {

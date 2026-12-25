@@ -18,21 +18,17 @@ import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
  * ```
  */
 
-import type { ExtensionIR, WhereIntent } from '@dbsp/types';
+import type { EnumIR, ExtensionIR, WhereIntent } from '@dbsp/types';
 import type { Mutable } from '@dbsp/types/internal';
 import type { DbCasing } from '../adapter.js';
 import { copyDeclaredExtensions } from '../extension-declaration.js';
 import {
 	describeForeignKeyProblem,
-	type ForeignKeyAttributes,
 	foreignKeyAttributeProblem,
 	foreignKeyAttributeTypeProblem,
 	statedForeignKeyAttributes,
 } from '../foreign-key-attributes.js';
-import {
-	readForeignKeyName,
-	recordForeignKeyName,
-} from '../foreign-key-name.js';
+import { recordForeignKeyName } from '../foreign-key-name.js';
 import { ModelIRImpl } from '../model-impl.js';
 import type {
 	CheckConstraintIR,
@@ -46,6 +42,7 @@ import type {
 	PseudoColumnMetadata,
 	RelationIR,
 	RelationType,
+	SchemaBinding,
 	TableIR,
 	TableReaddressDeclaration,
 	UniqueConstraintIR,
@@ -55,9 +52,11 @@ import {
 	assertScanDefaultFilter,
 	resolveConditionContext,
 } from '../resolved-conditions.js';
+import type { WritableReadType } from './db-type-read-type.js';
 import { isWhereIntent } from './object-filter.js';
 import type {
-	DecimalColumnReadType,
+	DecimalStorageReadType,
+	Held,
 	InferRefInputFromSchema,
 	InferRefOptionsReadType,
 	InferRefReadTypeFromSchema,
@@ -65,6 +64,8 @@ import type {
 	JsReadOr,
 	NullInputOf,
 	NullOf,
+	RefTypeFromSchema,
+	StorageReadType,
 } from './schema-tables-types.js';
 import { createTablesProxy } from './table-ref-factory.js';
 
@@ -80,6 +81,13 @@ export type { ColumnJsReadType } from '../model-ir.js';
  */
 export type SchemaColumnType = ColumnType;
 
+/** An enum that the fourth argument of `schema()` declares, or an array of it. */
+export interface DeclaredEnumType {
+	/** Its key in `enums`. */
+	readonly enum: string;
+	readonly array?: true;
+}
+
 /**
  * Column definition - short form (just type) or long form (with options).
  */
@@ -88,14 +96,15 @@ export type ColumnDef =
 	| {
 			type: SchemaColumnType;
 			js?: ColumnJsReadType;
-			dbType?: string;
+			/** The PostgreSQL type, as text or as an enum of this schema. `type` gives the TypeScript type of an enum. */
+			dbType?: string | DeclaredEnumType;
 			/** Assert that dbType is a named, schema-qualified PostgreSQL composite. */
 			dbTypeKind?: 'composite';
 			nullable?: boolean;
 			unique?: boolean;
 			primaryKey?: boolean;
 			autoIncrement?: boolean;
-			/** Default value (optional). `{ sql: string }` and a string ending in `()` are emitted as SQL text; column names in that text are database names after `dbCasing`, which does not rewrite them. */
+			/** Default value (optional). `{ sql: string }` and a string ending in `()` are emitted as SQL text; column names in that text are database names after `dbCasing`, which does not rewrite them. `{ sequence: string }` is the next value of a sequence of `sequences`. */
 			default?: unknown;
 			index?: boolean;
 	  };
@@ -147,6 +156,10 @@ export interface RefOptions {
 	autoIncrement?: boolean;
 	/** Optional read-side JavaScript representation for bigint/int8 FK columns */
 	js?: ColumnJsReadType;
+	/** PostgreSQL type of a column-level ref(), as `dbType` of a plain column. */
+	dbType?: string | DeclaredEnumType;
+	/** Default value of a column-level ref(), as `default` of a plain column. */
+	default?: unknown;
 
 	// FK behavior
 	/** ON DELETE action */
@@ -309,7 +322,7 @@ export interface SchemaTableOptions {
 export type SchemaConstraints = Record<string, SchemaTableOptions>;
 
 /**
- * Top-level schema-wide DDL objects: extensions, sequences.
+ * Top-level schema-wide DDL objects: extensions, enums, sequences.
  */
 export interface SchemaExtras {
 	/**
@@ -318,6 +331,13 @@ export interface SchemaExtras {
 	 * used as written. The implicit plpgsql extension is unmanaged.
 	 */
 	extensions?: readonly ExtensionIR[];
+	/**
+	 * Enum types: the name, then its labels in the order that PostgreSQL sorts
+	 * them, for example `{ mood: ['sad', 'ok'] }`. The name is the one of the
+	 * database, which `dbCasing` does not map. A column uses it as
+	 * `dbType: { enum: 'mood' }`, or `{ enum: 'mood', array: true }`.
+	 */
+	enums?: Readonly<Record<string, readonly string[]>>;
 	/**
 	 * Sequences to create (CREATE SEQUENCE), or, with `adopt: true`, an existing standalone
 	 * sequence for `migratePg` to take into management. Key = sequence name
@@ -334,6 +354,13 @@ export interface SchemaExtras {
 			adopt?: true;
 		}
 	>;
+	/**
+	 * The items that still use an object of the schema that the file was read
+	 * from, as `dbsp introspect` writes them. dbsp refuses to create or change
+	 * another schema from the file. Remove an entry once its item uses an object
+	 * of the new schema, or to accept that it uses the one of the source.
+	 */
+	boundTo?: SchemaBinding;
 }
 
 /**
@@ -489,6 +516,11 @@ export interface Schema<T extends SchemaDefinition> {
 	 */
 	readonly introspectedAt?: Date;
 	/**
+	 * What getSchemaFromDb() could not take from the database, or changed.
+	 * Absent when there is nothing to say.
+	 */
+	readonly warnings?: readonly string[];
+	/**
 	 * Default filters per table. See SchemaOptions.defaultFilters for scope and opt-outs.
 	 */
 	readonly defaultFilters?: DefaultFilters;
@@ -508,16 +540,6 @@ export type JsonValue =
 	| null
 	| JsonValue[]
 	| { [key: string]: JsonValue };
-
-/**
- * Range value type for PostgreSQL range types.
- */
-export interface InferredRangeValue<T> {
-	readonly start: T | null;
-	readonly end: T | null;
-	readonly startInclusive?: boolean;
-	readonly endInclusive?: boolean;
-}
 
 /**
  * Maps a ColumnType string to its TypeScript type.
@@ -541,17 +563,17 @@ export type InferColumnType<T extends SchemaColumnType> =
 						: // JSON types
 							T extends 'json' | 'jsonb'
 							? JsonValue
-							: // PostgreSQL range types
-								T extends 'daterange'
-								? InferredRangeValue<Date>
-								: T extends 'tsrange' | 'tstzrange'
-									? InferredRangeValue<Date>
-									: T extends 'int4range' | 'int8range'
-										? InferredRangeValue<number>
-										: T extends 'numrange'
-											? InferredRangeValue<number>
-											: // Fallback
-												unknown;
+							: // A range is read as its text, `[1,3)`
+								T extends
+										| 'daterange'
+										| 'tsrange'
+										| 'tstzrange'
+										| 'int4range'
+										| 'int8range'
+										| 'numrange'
+								? string
+								: // Fallback
+									unknown;
 
 /**
  * Extracts the type string from a ColumnDef (handles short and long forms).
@@ -565,17 +587,17 @@ type ExtractColumnType<C extends ColumnDef> = C extends SchemaColumnType
 /**
  * Infers the non-null TypeScript type for a single column definition.
  * Exact decimal columns read as text by default; bigint columns read as bigint.
- * Floating storage reads as number.
+ * A `dbType` that dbsp knows decides the type, whatever `type` says.
  */
 export type InferColumnNonNull<C extends ColumnDef> = C extends unknown
 	? ColumnReadOfType<ExtractColumnType<C>, C>
 	: never;
 
 type ColumnReadOfType<Type extends SchemaColumnType, C> = Type extends 'bigint'
-	? JsReadOr<C, bigint>
+	? JsReadOr<C, StorageReadType<C, bigint>>
 	: Type extends 'decimal'
-		? DecimalColumnReadType<C>
-		: InferColumnType<Type>;
+		? JsReadOr<C, DecimalStorageReadType<C>>
+		: StorageReadType<C, InferColumnType<Type>>;
 
 /**
  * Infers the TypeScript type for a single column definition.
@@ -640,6 +662,7 @@ export type InferRow<T extends TableDef> = {
  * //   posts: { id: number; title: string; authorId: number | string };
  * // }
  * ```
+ * @internal
  */
 export type InferDB<S extends SchemaDefinition> = {
 	[TableName in keyof S]: {
@@ -651,7 +674,12 @@ export type InferDB<S extends SchemaDefinition> = {
 	};
 };
 
-type ColumnInputOfType<
+/** What a write accepts: the values of `type`, and those read from `dbType`. */
+type ColumnInputOfType<Type extends SchemaColumnType, C> =
+	| DeclaredInputOfType<Type, C>
+	| WritableReadType<StorageReadType<C, never>>;
+
+type DeclaredInputOfType<
 	Type extends SchemaColumnType,
 	C,
 > = Type extends 'decimal'
@@ -665,17 +693,46 @@ type ColumnInputOfType<
 		}
 		? number
 		: number | string
-	: ColumnReadOfType<Type, C> | (Type extends 'bigint' ? bigint : never);
+	: Type extends 'bigint'
+		? JsReadOr<C, bigint> | bigint
+		: InferColumnType<Type>;
 
 type InferColumnInput<C extends ColumnDef> =
 	| (C extends unknown ? ColumnInputOfType<ExtractColumnType<C>, C> : never)
 	| NullInputOf<C>;
 
 type InferRefColumnInput<S extends SchemaDefinition, R extends RefDefinition> =
-	| InferRefInputFromSchema<S, R>
+	| ([Held<R['options'], 'dbType'>] extends [undefined]
+			? InferRefInputFromSchema<S, R>
+			: RefInputOfChoice<S, R['target'], R['options']>)
 	| NullInputOf<R['options']>;
 
-/** Values accepted for writes and predicates; exact numeric reads remain strings. */
+/**
+ * With a `dbType`, a ref accepts what a plain column of its type accepts. Each
+ * choice of options made at run time adds the values it accepts.
+ */
+type RefInputOfChoice<
+	S extends SchemaDefinition,
+	Target extends string,
+	Options,
+> = Options extends RefOptions
+	?
+			| (undefined extends Held<Options, 'dbType'>
+					? InferRefInputFromSchema<S, RefDefinition<Target, Options>>
+					: never)
+			| ([Held<Options, 'dbType'>] extends [undefined]
+					? never
+					: RefTypeFromSchema<S, Target, Options> extends infer Type
+						? Type extends SchemaColumnType
+							? ColumnInputOfType<Type, Options>
+							: InferRefInputFromSchema<S, RefDefinition<Target, Options>>
+						: never)
+	: never;
+
+/**
+ * Values accepted for writes and predicates; exact numeric reads remain strings.
+ * @internal
+ */
 export type InferDBInput<S extends SchemaDefinition> = {
 	[TableName in keyof S]: {
 		[K in keyof S[TableName]]: S[TableName][K] extends RefDefinition
@@ -993,13 +1050,15 @@ export function schemaToModelIR(
 	relations.validate(tables);
 	if (inverseCardinalityError) throw inverseCardinalityError;
 
+	validateDeclaredObjects(tables, extras);
+
 	// Phase 5: Build ModelIR
 	const tableMap = new Map<string, TableIR>();
 	for (const table of tables) {
 		tableMap.set(table.name, table);
 	}
 
-	// Phase 6: Build extras (extensions, sequences)
+	// Phase 6: Build extras (extensions, enums, sequences)
 	const extensions =
 		extras?.extensions &&
 		copyDeclaredExtensions(
@@ -1025,9 +1084,97 @@ export function schemaToModelIR(
 	return new ModelIRImpl(
 		tableMap,
 		relations.modelRelations,
-		undefined,
+		readDeclaredEnums(extras?.enums),
 		extensions,
 		sequenceMap,
+		undefined,
+		extras?.boundTo,
+	);
+}
+
+/** Refuse an enum or a sequence that a column names and nothing declares. */
+function validateDeclaredObjects(
+	tables: readonly TableIR[],
+	extras: SchemaExtras | undefined,
+): void {
+	const declares = (items: object | undefined, name: unknown) =>
+		typeof name === 'string' &&
+		items !== undefined &&
+		Object.hasOwn(items, name);
+	for (const table of tables)
+		for (const column of table.columns) {
+			const refuse = (kind: string, name: unknown, list: string) => {
+				throw new SchemaValidationError(
+					`Column "${table.name}.${column.name}" uses ${kind} ${JSON.stringify(name)}, which ${list} of the fourth argument of schema() does not declare`,
+					table.name,
+					column.name,
+				);
+			};
+			if (
+				column.originalDbTypeSchemaScope === 'target' &&
+				column.originalDbType !== undefined
+			) {
+				const enumName = column.originalDbType
+					.replace(/\[\]$/, '')
+					.slice(1, -1)
+					.replaceAll('""', '"');
+				if (!declares(extras?.enums, enumName))
+					refuse('enum', enumName, 'enums');
+			}
+			const value = column.default;
+			if (
+				typeof value === 'object' &&
+				value !== null &&
+				!('sql' in value) &&
+				'sequence' in value &&
+				!declares(extras?.sequences, value.sequence)
+			)
+				refuse('sequence', value.sequence, 'sequences');
+		}
+}
+
+/** Write the declared database type of a column. */
+function applyDbType(
+	column: Mutable<ColumnIR>,
+	dbType: string | DeclaredEnumType | undefined,
+): void {
+	if (typeof dbType === 'object') {
+		column.originalDbType = enumTypeText(dbType);
+		column.originalDbTypeSchemaScope = 'target';
+	} else if (dbType?.trim()) column.originalDbType = dbType.trim();
+}
+
+function enumTypeText({ enum: name, array }: DeclaredEnumType): string {
+	return `"${String(name).replaceAll('"', '""')}"${array === true ? '[]' : ''}`;
+}
+
+function readDeclaredEnums(
+	enums: SchemaExtras['enums'],
+): Map<string, EnumIR> | undefined {
+	if (enums === undefined) return undefined;
+	return new Map(
+		Object.entries(enums).map(([name, values]) => {
+			if (name === '')
+				throw new SchemaValidationError('enums has an empty name');
+			const place = `enums[${JSON.stringify(name)}]`;
+			if (!Array.isArray(values) || values.length === 0)
+				throw new SchemaValidationError(
+					`${place} must be a list of one or more labels`,
+				);
+			const seen = new Set<unknown>();
+			for (const value of values) {
+				if (typeof value !== 'string')
+					throw new SchemaValidationError(
+						`${place} has a label that is not text: ${String(value)}`,
+					);
+				if (seen.has(value))
+					throw new SchemaValidationError(
+						`${place} has the label ${JSON.stringify(value)} twice`,
+					);
+				seen.add(value);
+			}
+			return [name, { name, values: [...values] }];
+		}),
 	);
 }
 
@@ -1546,11 +1693,19 @@ function buildRefColumn(
 		nullable: columnDef.options.nullable ?? false,
 	};
 	if (columnDef.options.js !== undefined) {
-		validateColumnJsReadType(columnName, type, columnDef.options.js);
+		validateColumnJsReadType(
+			columnName,
+			type,
+			columnDef.options.js,
+			dbTypeText(columnDef.options.dbType),
+		);
 		col.js = columnDef.options.js;
 	}
+	applyDbType(col, columnDef.options.dbType);
 	if (columnDef.options.unique) col.unique = true;
 	if (columnDef.options.autoIncrement) col.autoIncrement = true;
+	if (columnDef.options.default !== undefined)
+		col.default = columnDef.options.default;
 
 	const fk: Mutable<ForeignKeyIR> = {
 		columns: [columnName],
@@ -1635,10 +1790,15 @@ function buildRegularColumn(
 		nullable: def.nullable ?? false,
 	};
 	if (def.js !== undefined) {
-		validateColumnJsReadType(columnName, def.type, def.js, def.dbType);
+		validateColumnJsReadType(
+			columnName,
+			def.type,
+			def.js,
+			dbTypeText(def.dbType),
+		);
 		col.js = def.js;
 	}
-	if (def.dbType?.trim()) col.originalDbType = def.dbType.trim();
+	applyDbType(col, def.dbType);
 	if (def.dbTypeKind === 'composite')
 		Object.defineProperty(col, 'originalDbTypeKind', { value: def.dbTypeKind });
 	if (def.unique) col.unique = def.unique;
@@ -1695,7 +1855,7 @@ function buildColumnsForTable(
  *   3. FK columns (composite PK for junction tables — applies regardless of option)
  *   4. No primary key
  */
-function inferPrimaryKey(
+export function inferPrimaryKey(
 	primaryKey: string[],
 	foreignKeys: ForeignKeyIR[],
 	columns: ColumnIR[],
@@ -1893,6 +2053,12 @@ function buildTableConstraints(
 					tableName,
 				);
 			}
+			for (const option of ['default', 'dbType'] as const)
+				if (fkRef.options[option] !== undefined)
+					throw new SchemaValidationError(
+						`Table-level foreignKeys cannot use '${option}'; declare it on the column instead.`,
+						tableName,
+					);
 			if (!fkRef.options.columns?.length) {
 				throw new SchemaValidationError(
 					`Composite FK on "${tableName}" → "${fkRef.target}" requires 'columns' option`,
@@ -1986,7 +2152,7 @@ function buildTables(
 function normalizeColumnDef(def: ColumnDef): {
 	type: SchemaColumnType;
 	js?: ColumnJsReadType;
-	dbType?: string;
+	dbType?: string | DeclaredEnumType;
 	dbTypeKind?: 'composite';
 	nullable?: boolean;
 	unique?: boolean;
@@ -2003,6 +2169,12 @@ function normalizeColumnDef(def: ColumnDef): {
 
 function formatJsReadType(js: unknown): string {
 	return typeof js === 'string' ? js : String(js);
+}
+
+function dbTypeText(
+	dbType: string | DeclaredEnumType | undefined,
+): string | undefined {
+	return typeof dbType === 'object' ? enumTypeText(dbType) : dbType;
 }
 
 function validateColumnJsReadType(
@@ -2678,318 +2850,6 @@ function addExportedSingletonRelations(
 			);
 		}
 	}
-}
-
-// ============================================================================
-// Database Introspection → Schema
-// ============================================================================
-
-/**
- * Options for getSchemaFromDb.
- */
-export interface GetSchemaFromDbOptions {
-	/** Catalog schema name to introspect. Omission uses the adapter's default. */
-	readonly schema?: string;
-	/** Tables to include (default: all). */
-	readonly tables?: readonly string[];
-	/** Tables to exclude (glob patterns supported). */
-	readonly exclude?: readonly string[];
-}
-
-/**
- * Map ColumnType from ModelIR to JS-friendly runtime type strings.
- * Used by getSchemaFromDb to create user-friendly schema definitions.
- *
- * Tests expect: 'serial/integer' → 'number', 'varchar/text' → 'string'
- */
-function columnTypeToJsType(type: ColumnType): SchemaColumnType {
-	switch (type) {
-		// Numeric types → 'number' (includes integer, bigint, decimal)
-		case 'integer':
-		case 'bigint':
-		case 'decimal':
-			return 'number';
-		// String types → 'string' (includes text, uuid)
-		case 'text':
-		case 'uuid':
-			return 'string';
-		// All other types pass through as-is (they're valid SchemaColumnType)
-		default:
-			return type;
-	}
-}
-
-/**
- * Adapter interface for introspection.
- * Must have introspect() method and optionally dbCasing.
- */
-interface IntrospectableAdapter {
-	readonly dbCasing?: DbCasing;
-	introspect(options?: {
-		schema?: string;
-		include?: readonly string[];
-		exclude?: readonly string[];
-	}): Promise<ModelIR & { introspectedAt?: Date }>;
-}
-
-/**
- * Create a Schema from database introspection.
- *
- * This function introspects the database schema and returns a Schema<T>
- * that can be used with createOrm().
- *
- * @example
- * ```typescript
- * const adapter = createPgAdapter(pool);
- * const schema = await getSchemaFromDb(adapter, { schema: 'public' });
- * const orm = createOrm({ schema, adapter });
- * ```
- *
- * @param adapter - An adapter that implements introspect()
- * @param options - Introspection options (schema name, table filters)
- * @returns A Schema<T> with definition, model, and type-safe tables
- */
-export async function getSchemaFromDb<
-	T extends SchemaDefinition = SchemaDefinition,
->(
-	adapter: IntrospectableAdapter,
-	options?: GetSchemaFromDbOptions,
-): Promise<Schema<T>> {
-	// Build introspection options, only including defined values
-	const introspectOptions: {
-		schema?: string;
-		include?: readonly string[];
-		exclude?: readonly string[];
-	} = {};
-	if (options?.schema !== undefined) introspectOptions.schema = options.schema;
-	if (options?.tables !== undefined) introspectOptions.include = options.tables;
-	if (options?.exclude !== undefined)
-		introspectOptions.exclude = options.exclude;
-
-	// Call adapter introspection
-	const introspectionResult = await adapter.introspect(introspectOptions);
-
-	const model = introspectionResult;
-	const introspectedAt = introspectionResult.introspectedAt;
-
-	// Build FK lookup: column name → target table
-	// ForeignKeyIR uses columns[] array and references.table
-	const fkLookup = new Map<
-		string,
-		Map<
-			string,
-			{
-				target: string;
-				refs: readonly string[];
-				schema?: string;
-				nullable: boolean;
-				unique: boolean;
-				onDelete?: OnDeleteAction;
-				onUpdate?: RefOptions['onUpdate'];
-				name?: string;
-				attributes: ForeignKeyAttributes;
-			}
-		>
-	>();
-	const tableLevelFkLookup = new Map<string, ForeignKeyIR[]>();
-	for (const table of model.tables.values()) {
-		// A schema cannot declare a temporal key; the model keeps it.
-		const foreignKeys = table.foreignKeys.filter((fk) => fk.period !== true);
-		const localSingletons = new Map<string, number>();
-		for (const fk of foreignKeys) {
-			const column = fk.columns[0];
-			if (
-				column !== undefined &&
-				fk.columns.length === 1 &&
-				fk.references.columns.length === 1 &&
-				!hasExternalSchema(fk.references.schema)
-			) {
-				localSingletons.set(column, (localSingletons.get(column) ?? 0) + 1);
-			}
-		}
-		const tableFks = new Map<
-			string,
-			{
-				target: string;
-				refs: readonly string[];
-				schema?: string;
-				nullable: boolean;
-				unique: boolean;
-				onDelete?: OnDeleteAction;
-				onUpdate?: RefOptions['onUpdate'];
-				name?: string;
-				attributes: ForeignKeyAttributes;
-			}
-		>();
-		for (const fk of foreignKeys) {
-			const externalSchema = normalizeReferenceSchema(fk.references.schema);
-			const name = readForeignKeyName(fk)?.name ?? fk.name;
-			if (
-				(externalSchema !== undefined && fk.columns.length > 1) ||
-				(localSingletons.get(fk.columns[0] ?? '') ?? 0) > 1
-			) {
-				const tableFks = tableLevelFkLookup.get(table.name) ?? [];
-				tableFks.push(fk);
-				tableLevelFkLookup.set(table.name, tableFks);
-				continue;
-			}
-
-			// Existing per-column emission path for same-schema FKs and single-column external FKs.
-			const fkColumn = fk.columns[0];
-			if (!fkColumn) continue;
-
-			// Find the column to check nullable/unique
-			const column = table.columns.find((c) => c.name === fkColumn);
-			tableFks.set(fkColumn, {
-				target: fk.references.table,
-				refs: fk.references.columns,
-				...(externalSchema !== undefined ? { schema: externalSchema } : {}),
-				nullable: column?.nullable ?? true,
-				unique: column?.unique ?? false,
-				...(name === undefined ? {} : { name }),
-				attributes: statedForeignKeyAttributes(fk),
-				...(fk.onDelete !== undefined ? { onDelete: fk.onDelete } : {}),
-				...(fk.onUpdate !== undefined ? { onUpdate: fk.onUpdate } : {}),
-			});
-		}
-		fkLookup.set(table.name, tableFks);
-	}
-
-	// Convert ModelIR to SchemaDefinition
-	const definition: Record<string, TableDef> = {};
-	const constraints: SchemaConstraints = {};
-
-	for (const table of model.tables.values()) {
-		const tableDef: TableDef = {};
-		const tableFks = fkLookup.get(table.name) ?? new Map();
-		const tableLevelFks = tableLevelFkLookup.get(table.name) ?? [];
-		const promotedColumns = new Set(
-			tableLevelFks
-				.filter(
-					(fk) =>
-						fk.columns.length === 1 && !hasExternalSchema(fk.references.schema),
-				)
-				.flatMap((fk) => fk.columns),
-		);
-
-		for (const column of table.columns) {
-			const fk = tableFks.get(column.name);
-
-			if (fk) {
-				if (fk.schema !== undefined) {
-					const sourceColumn: Mutable<Exclude<ColumnDef, SchemaColumnType>> = {
-						type: columnTypeToJsType(column.type),
-						nullable: fk.nullable,
-					};
-					if (fk.unique) sourceColumn.unique = true;
-					tableDef[column.name] = sourceColumn;
-					constraints[table.name] ??= {};
-					// biome-ignore lint/style/noNonNullAssertion: constraints entry is initialized above
-					const tableConstraints = constraints[table.name]!;
-					tableConstraints.foreignKeys ??= [];
-					const foreignKeys = tableConstraints.foreignKeys;
-					foreignKeys.push(
-						ref(fk.target, {
-							schema: fk.schema,
-							...(fk.name === undefined ? {} : { name: fk.name }),
-							...fk.attributes,
-							columns: [column.name],
-							references: fk.refs,
-							...(fk.onDelete !== undefined ? { onDelete: fk.onDelete } : {}),
-							...(fk.onUpdate !== undefined ? { onUpdate: fk.onUpdate } : {}),
-						}),
-					);
-					continue;
-				}
-
-				// FK column → ref() definition
-				const usesDefaultReferences =
-					fk.refs.length === 1 && fk.refs[0] === 'id';
-				tableDef[column.name] = ref(fk.target, {
-					nullable: fk.nullable,
-					unique: fk.unique,
-					...(fk.name === undefined ? {} : { name: fk.name }),
-					...fk.attributes,
-					...(!usesDefaultReferences ? { references: fk.refs } : {}),
-					...(fk.onDelete !== undefined && fk.onDelete !== 'NO ACTION'
-						? { onDelete: fk.onDelete }
-						: {}),
-					...(fk.onUpdate !== undefined && fk.onUpdate !== 'NO ACTION'
-						? { onUpdate: fk.onUpdate }
-						: {}),
-				});
-			} else if (promotedColumns.has(column.name)) {
-				const keys =
-					typeof table.primaryKey === 'string'
-						? [table.primaryKey]
-						: table.primaryKey;
-				tableDef[column.name] = {
-					type: columnTypeToJsType(column.type),
-					nullable: column.nullable,
-					...(keys?.includes(column.name) ? { primaryKey: true } : {}),
-					...(column.unique ? { unique: true } : {}),
-					...(column.autoIncrement ? { autoIncrement: true } : {}),
-				};
-			} else {
-				// Regular column → JS type
-				tableDef[column.name] = columnTypeToJsType(column.type);
-			}
-		}
-
-		for (const fk of tableLevelFks) {
-			const externalSchema = normalizeReferenceSchema(fk.references.schema);
-			const name = readForeignKeyName(fk)?.name ?? fk.name;
-			constraints[table.name] ??= {};
-			// biome-ignore lint/style/noNonNullAssertion: constraints entry is initialized above
-			const tableConstraints = constraints[table.name]!;
-			tableConstraints.foreignKeys ??= [];
-			const foreignKeys = tableConstraints.foreignKeys;
-			foreignKeys.push(
-				ref(fk.references.table, {
-					...(externalSchema === undefined ? {} : { schema: externalSchema }),
-					...(name === undefined ? {} : { name }),
-					...statedForeignKeyAttributes(fk),
-					columns: fk.columns,
-					references: fk.references.columns,
-					...(fk.onDelete !== undefined ? { onDelete: fk.onDelete } : {}),
-					...(fk.onUpdate !== undefined ? { onUpdate: fk.onUpdate } : {}),
-				}),
-			);
-		}
-
-		definition[table.name] = tableDef;
-	}
-
-	const tableNames = Object.keys(definition) as (keyof T)[];
-	const generatedConstraints =
-		Object.keys(constraints).length > 0 ? constraints : undefined;
-
-	// Create type-safe tables proxy
-	const tables = createTablesProxy(
-		model,
-		tableNames as string[],
-	) as InferTables<T>;
-
-	// Build result with optional properties only if defined
-	const result: Mutable<Schema<T>> = {
-		definition: definition as T,
-		model,
-		tableNames,
-		tables,
-	};
-
-	// Add optional properties only if they have values
-	if (generatedConstraints !== undefined) {
-		result.constraints = generatedConstraints;
-	}
-	if (adapter.dbCasing !== undefined) {
-		result.dbCasing = adapter.dbCasing;
-	}
-	if (introspectedAt !== undefined) {
-		result.introspectedAt = introspectedAt;
-	}
-
-	return result;
 }
 
 function buildManyToManyRelations(

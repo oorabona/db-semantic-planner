@@ -13,9 +13,6 @@ import pg from 'pg';
 
 const { Pool } = pg;
 
-/** Maximum rows to return from a query */
-const MAX_ROWS = 100;
-
 export interface DbConnection {
 	/** Execute a raw SQL query */
 	executeRaw(
@@ -38,13 +35,50 @@ export interface DbConnection {
 	readonly inTransaction: boolean;
 }
 
+/**
+ * The values of every column, by position. `rows` cannot hold them all when
+ * columns have the same name.
+ */
+export interface RepeatedColumns {
+	rows: unknown[][];
+	texts: (string | null)[][];
+}
+
 export interface ExecutionResult {
+	/** The rows by column name. A repeated name holds the last of its columns. */
 	rows: Record<string, unknown>[];
+	/** The text that PostgreSQL sent for each value of `rows`. */
+	texts?: Record<string, string | null>[];
+	/** Present when columns have the same name. */
+	repeated?: RepeatedColumns;
 	columns: string[];
 	rowCount: number;
 	executionTimeMs: number;
 	error?: string;
-	truncated?: boolean;
+}
+
+/** Read the rows as the driver does, from the text of their values. */
+function readRows(
+	texts: (string | null)[][],
+	fields: readonly pg.FieldDef[],
+): Pick<ExecutionResult, 'rows' | 'texts' | 'repeated'> {
+	const parsers = fields.map(({ dataTypeID }) =>
+		pg.types.getTypeParser(dataTypeID),
+	);
+	const rows = texts.map((row) =>
+		row.map((text, i) => (text === null ? null : parsers[i]?.(text))),
+	);
+	// Like the driver, put the last value of a name where the name comes first.
+	const named = [...new Map(fields.map(({ name }, i) => [name, i]))];
+	const byName = <V>(values: V[][]): Record<string, V>[] =>
+		values.map((row) =>
+			Object.fromEntries(named.map(([name, i]) => [name, row[i] as V])),
+		);
+	return {
+		rows: byName(rows),
+		texts: byName(texts),
+		...(named.length < fields.length && { repeated: { rows, texts } }),
+	};
 }
 
 /**
@@ -122,24 +156,21 @@ export async function createDbConnection(
 
 		try {
 			const poolResult = await queryPgCheckout(target, () =>
-				target.query(query, [...params]),
+				target.query({
+					text: query,
+					values: [...params],
+					rowMode: 'array',
+					types: { getTypeParser: () => String },
+				}),
 			);
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);
 
-			const rows = (poolResult.rows ?? []) as Record<string, unknown>[];
+			const result = readRows(poolResult.rows ?? [], poolResult.fields ?? []);
 			const columns = poolResult.fields?.map((f) => f.name) ?? [];
-			const rowCount = poolResult.rowCount ?? rows?.length ?? 0;
-			const truncated = rows.length > MAX_ROWS;
-			const limitedRows = truncated ? rows.slice(0, MAX_ROWS) : rows;
+			const rowCount = poolResult.rowCount ?? result.rows.length;
 
-			return {
-				rows: limitedRows,
-				columns,
-				rowCount,
-				executionTimeMs,
-				truncated,
-			};
+			return { ...result, columns, rowCount, executionTimeMs };
 		} catch (error) {
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);

@@ -315,7 +315,7 @@ it('4a item 3 retains nested includes in EXISTS', () => {
 });
 it('4a item 4 refuses recursive relations before dotted sibling routing', () => {
 	for (const kind of ['exists', 'notExists', 'relationFilter'] as const) {
-		for (const field of ['posts.score', 'score']) {
+		for (const field of ['posts.score', 'score'] as const) {
 			const condition = {
 				kind,
 				relation: 'posts',
@@ -1123,12 +1123,12 @@ describe('HAVING, CASE WHEN and aggregate FILTER resolve through the root resolv
 			params: ['x'],
 		});
 		expect(inFunction(plain)).toEqual({
-			sql: `SELECT users.id, COALESCE(CASE WHEN ${relationExists(1)} THEN $2 END, $3) AS v FROM users`,
-			params: ['x', 1, 0],
+			sql: `SELECT users.id, COALESCE(CASE WHEN ${relationExists(1)} THEN 1 END, 0) AS v FROM users`,
+			params: ['x'],
 		});
 		expect(inFunction(filtered)).toEqual({
-			sql: `SELECT users.id, COALESCE(CASE WHEN ${relationExists(1, true)} THEN $2 END, $3) AS v FROM users`,
-			params: ['x', 1, 0],
+			sql: `SELECT users.id, COALESCE(CASE WHEN ${relationExists(1, true)} THEN 1 END, 0) AS v FROM users`,
+			params: ['x'],
 		});
 	});
 
@@ -1415,7 +1415,7 @@ u | select id, case when name = 'x' then 1 else 0 end as flag`.dump() as {
 					},
 				},
 			} as never);
-		const filterSql = (o: typeof plain, field: string) =>
+		const filterSql = (o: typeof plain, field: 'users.score' | 'score') =>
 			sql(
 				o
 					.select('users')

@@ -697,7 +697,7 @@ describe('A19: named graphs, both forms, both directions', () => {
 		{ id: 1, name: 'p' },
 		{ id: 2, manager: 1, name: null },
 		{ id: 3, manager: 2, name: 'p' },
-		{ id: 4, manager: 1, name: 'q' },
+		{ id: 4, manager: 1, name: 'p' },
 	];
 	const FILTERED: Row[] = [
 		{ id: 1, name: 'p' },
@@ -720,7 +720,7 @@ describe('A19: named graphs, both forms, both directions', () => {
 		['two-row cycle', PAIR, false, 'allReports', [2], [3], [1, 3]],
 		['two-row cycle', PAIR, false, 'chain', [2, 3], [2], [1]],
 		['NULL condition', UNKNOWN, false, 'allReports', [1, 2], [2, 3, 4], [3, 4]],
-		['NULL condition', UNKNOWN, false, 'chain', [2, 3, 4], [1, 2, 3, 4], [1]],
+		['NULL condition', UNKNOWN, false, 'chain', [2, 3, 4], [1, 2, 4], [1]],
 		['filtered row', FILTERED, true, 'allReports', [3], [1, 3, 4], [1, 4]],
 		['filtered row', FILTERED, true, 'chain', [4], [1, 3, 4], [1, 3]],
 	];

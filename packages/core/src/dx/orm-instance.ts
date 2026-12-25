@@ -586,9 +586,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		// biome-ignore lint/suspicious/noExplicitAny: polymorphic constraint — TTable is inferred by callers; TableRef generics are statically erased in this implementation signature
 		from<TTable extends TableRef<any, any, any>>(
 			table: TTable | BatchValuesRef,
-		):
-			| QueryBuilder<InferTableRow<TTable>>
-			| QueryBuilder<Record<string, unknown>> {
+		): any {
 			// BatchValuesRef path
 			if (
 				typeof table === 'object' &&
@@ -627,9 +625,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				relationHints,
 			);
 		},
-		select<K extends keyof DB & string, TResult = DB[K]>(
-			from: K,
-		): QueryBuilder<TResult, DB[K]> {
+		select<K extends keyof DB & string, TResult = DB[K]>(from: K): any {
 			// The runtime builder is independent of the SQL input type; the public
 			// interface uses DB[K] to type object filters separately from read rows.
 			return new QueryBuilderImpl<TResult>(

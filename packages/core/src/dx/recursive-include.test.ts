@@ -276,5 +276,14 @@ describe('ORM path for recursive includes (DX-017)', () => {
 		const recursiveCte = ctes.find((cte) => cte.recursive === true);
 		expect(recursiveCte).toBeDefined();
 		expect(recursiveCte?.name).toContain('categories');
+		expect(ctes).toEqual([
+			{
+				name: 'cte_categories_children',
+				purpose: 'Recursive include for self-referential "children"',
+				referencedBy: ['include[0]'],
+				sourceIntent: 'categories.children',
+				recursive: true,
+			},
+		]);
 	});
 });

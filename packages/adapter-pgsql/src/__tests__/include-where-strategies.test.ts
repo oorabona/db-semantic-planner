@@ -126,7 +126,7 @@ describe('#888 non-join include refusal', () => {
 		);
 	});
 
-	for (const strategy of ['json_agg', 'lateral', 'cte'] as const) {
+	for (const strategy of ['json_agg', 'lateral'] as const) {
 		for (const [name, where] of [
 			['comparison', eq('published', true)],
 			['empty OR', or()],
@@ -173,11 +173,10 @@ const mainSql = {
 		"SELECT users.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'published', __t__.published, 'score', __t__.score, 'authorId', __t__.\"authorId\") ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__.\"authorId\" = users.id), '[]'::json) AS posts_json FROM users",
 	lateral:
 		'SELECT users.*, posts_lat_0.id AS "posts.id", posts_lat_0.published AS "posts.published", posts_lat_0.score AS "posts.score", posts_lat_0."authorId" AS "posts.authorId", posts_lat_0.__dbsp_presence_posts AS __dbsp_presence_posts FROM users LEFT JOIN LATERAL (SELECT posts_inner_0.id, posts_inner_0.published, posts_inner_0.score, posts_inner_0."authorId", posts_inner_0.id AS __dbsp_presence_posts FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id) AS posts_lat_0 ON true',
-	cte: 'WITH posts_cte AS (SELECT posts_inner_0.* FROM posts AS posts_inner_0) SELECT users.* FROM users LEFT JOIN posts_cte AS posts_ref_0 ON users.id = posts_ref_0."authorId"',
 	join: 'SELECT users.*, posts.id AS "posts.id", posts.published AS "posts.published", posts.score AS "posts.score", posts."authorId" AS "posts.authorId", posts.id AS __dbsp_presence_posts FROM users LEFT JOIN posts AS posts ON users.id = posts."authorId"',
 };
 describe('#888 includes without where preserve main SQL', () => {
-	for (const strategy of ['json_agg', 'lateral', 'cte', 'join'] as const) {
+	for (const strategy of ['json_agg', 'lateral', 'join'] as const) {
 		it(`${strategy} without where matches main`, () => {
 			const result = orm
 				.select('users')

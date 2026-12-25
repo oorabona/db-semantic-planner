@@ -105,9 +105,9 @@ describe('introspect command warnings', () => {
 	});
 
 	it.each([
-		['snake_case', 1],
-		['camelCase', 0],
-		['preserve', 0],
+		['snake_case', true],
+		['camelCase', false],
+		['preserve', false],
 	])(
 		'reads the names of the catalogue only when %s maps them',
 		async (casing, reads) => {
@@ -115,10 +115,9 @@ describe('introspect command warnings', () => {
 				join(process.cwd(), '.tmp-introspect-command-'),
 			);
 			vi.spyOn(console, 'log').mockImplementation(() => {});
-			const query = vi.fn().mockResolvedValue({ rows: [] });
 			mocks.poolEnd.mockResolvedValue(undefined);
 			mocks.createDbConnection.mockResolvedValue({
-				pool: { end: mocks.poolEnd, query },
+				pool: { end: mocks.poolEnd },
 			});
 			mocks.introspect.mockResolvedValue(makeIntrospectedModel());
 			try {
@@ -138,7 +137,10 @@ describe('introspect command warnings', () => {
 			} finally {
 				rmSync(tmpDir, { recursive: true, force: true });
 			}
-			expect(query).toHaveBeenCalledTimes(reads);
+			expect(mocks.introspect).toHaveBeenLastCalledWith(
+				expect.anything(),
+				expect.objectContaining({ catalogNames: reads }),
+			);
 		},
 	);
 });
