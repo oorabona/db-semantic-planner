@@ -224,7 +224,12 @@ async function runTransactionAction(
 		};
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		return { output: `❌ ${cfg.failPrefix}: ${message}`, dbSuccess: false };
+		return {
+			output: `❌ ${cfg.failPrefix}: ${message}`,
+			// The connection gives its client back even when the command fails.
+			stateChange: { inTransaction: state.dbConnection.inTransaction },
+			dbSuccess: false,
+		};
 	}
 }
 

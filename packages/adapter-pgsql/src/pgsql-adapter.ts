@@ -1,5 +1,4 @@
 import {
-	copyDefaultFilters,
 	planInScope,
 	requireServerBoolean,
 	resolveFromlessExpression,
@@ -5081,17 +5080,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			const queryFromBinding = hasBindingName(bindingNames, bundle.query.from);
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
-			const scanFilters = options?.defaultFilters
-				? copyDefaultFilters(
-						options.defaultFilters,
-						(table) => !hasBindingName(bindingNames, table),
-					)
-				: undefined;
 			const issued = issuedReadPlan(
 				bundle.query,
 				bindingNames,
 				deps.scope,
-				scanFilters,
+				options?.defaultFilters,
 			);
 			const suppliedPlan =
 				getRelationalReadPolicy(bundle.query) === undefined
