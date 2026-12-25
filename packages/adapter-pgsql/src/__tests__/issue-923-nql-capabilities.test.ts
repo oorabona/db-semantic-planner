@@ -224,8 +224,18 @@ const boundReads = [
 		path: 'author.posts.*',
 		nested: 1,
 		sql: "WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'fileId', __t__.\"fileId\") || jsonb_build_object('posts', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'authorId', __t1__.\"authorId\", 'title', __t1__.title) ORDER BY __t1__.id ASC NULLS LAST) FROM posts AS __t1__ WHERE __t1__.\"authorId\" = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
-		sent: { posts: [{ id: 10, authorId: 2, title: 'Notes' }] },
-		read: { posts: [{ id: 10, authorId: 2, title: 'Notes' }] },
+		sent: {
+			posts: [
+				{ id: 10, authorId: 2, title: 'Notes' },
+				{ id: 11, authorId: 2, title: 'Sketch' },
+			],
+		},
+		read: {
+			posts: [
+				{ id: 10, authorId: 2, title: 'Notes' },
+				{ id: 11, authorId: 2, title: 'Sketch' },
+			],
+		},
 	},
 	{
 		path: 'author.posts.author.*',
@@ -303,6 +313,13 @@ for (const strategy of [
 			expect(await query.all()).toEqual([
 				{ id: 10, authorId: 2, author: { ...ada, ...read } },
 			]);
+			expect(
+				vi
+					.mocked(pool.query)
+					.mock.calls.map(([text]) =>
+						driverQueryText(text as unknown as string),
+					),
+			).toEqual([sql]);
 		},
 	);
 }
