@@ -1099,6 +1099,24 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 				),
 			).toEqual([2]);
 		});
+		it('a lateral include whose target the CTE shadows', async () => {
+			const o = await scopedOrm();
+			// Group 2's owner is user 2: the CTE holds it, the filtered table
+			// does not. Group 1's owner is in the table alone.
+			expect(
+				await shadow(o, (x) =>
+					x
+						.select('groups')
+						.columns(['id'])
+						.include('owner')
+						.orderBy('id')
+						.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+				),
+			).toEqual([
+				{ id: 1, owner: null },
+				{ id: 2, owner: { id: 2 } },
+			]);
+		});
 		it('an ORM-issued body in an include filter reads the CTE (#1182)', async () => {
 			const o = await scopedOrm();
 			// Group 2's owner is user 2: the CTE holds it, the filtered table
