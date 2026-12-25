@@ -755,8 +755,10 @@ function expandDateRangeList(
 ): WhereIntent {
 	const conditions = patterns.map((pattern) => {
 		const { start, end } = expandDateRange(pattern);
+		// Both bounds test one value: through a relation, one related row.
 		return {
 			kind: 'and',
+			oneRow: true,
 			conditions: [
 				{
 					kind: 'comparison',

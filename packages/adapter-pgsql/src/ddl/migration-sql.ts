@@ -88,6 +88,7 @@ import {
 	type LiveForeignKeyState,
 	needsDataMigration,
 	orderPartitionTrees,
+	PolicyRolesUndeclaredError,
 	ReferencedKeyRemovalError,
 	type SchemaChange,
 	type SchemaDiff,
@@ -434,6 +435,7 @@ function isChangeSupported(
 		case 'disable_rls':
 		case 'create_policy':
 		case 'drop_policy':
+		case 'policy_roles_undeclared':
 			return caps.supportsDDLRowLevelSecurity === true;
 		default:
 			return true;
@@ -577,6 +579,13 @@ function assertNoDataMigration(
 	if (changes.length > 0) throw new DataMigrationRequiredError(changes);
 }
 
+function assertPolicyRolesDeclared(changes: readonly SchemaChange[]): void {
+	const undeclared = changes.filter(
+		({ kind }) => kind === 'policy_roles_undeclared',
+	);
+	if (undeclared.length > 0) throw new PolicyRolesUndeclaredError(undeclared);
+}
+
 function changesAppliedByUp(
 	diff: SchemaDiff,
 	options?: MigrationSQLOptions,
@@ -597,10 +606,20 @@ function changesAppliedByUp(
 			);
 	}
 	const includeDestructive = options?.includeDestructive ?? true;
+	// `disable_rls` is left out together with the policies of the same table.
+	const policyRolesUndeclared = new Set(
+		diff.changes
+			.filter(({ kind }) => kind === 'policy_roles_undeclared')
+			.map(({ table }) => table),
+	);
 	const filteredChanges = includeDestructive
 		? diff.changes
 		: diff.changes.filter(
-				(c) => !c.destructive && c.meta?.followsDestructiveChange !== true,
+				(c) =>
+					!c.destructive &&
+					c.meta?.followsDestructiveChange !== true &&
+					c.kind !== 'policy_roles_undeclared' &&
+					!(c.kind === 'disable_rls' && policyRolesUndeclared.has(c.table)),
 			);
 
 	const caps = options?.dialectCapabilities;
@@ -820,6 +839,7 @@ export function generateMigrationSQL(
 	assertNoAutoIncrementTransitions(diff, 'up');
 	const schemaName = options?.schemaName;
 	const changes = changesAppliedByUp(diff, options);
+	assertPolicyRolesDeclared(changes);
 	const referencedKeyConflicts = collectReferencedKeyRemovalConflicts(changes);
 	if (referencedKeyConflicts.length > 0)
 		throw new ReferencedKeyRemovalError(referencedKeyConflicts);
@@ -978,6 +998,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'policy_roles_undeclared':
 			return 17;
 		case 'enable_rls':
 		case 'disable_rls':
@@ -1257,7 +1278,7 @@ function enumTransitionSQL(
 		...(column.default === undefined || column.default === null
 			? []
 			: [
-					`ALTER TABLE ONLY ${target} ALTER COLUMN ${name} SET DEFAULT ${formatDefault(column.default)};`,
+					`ALTER TABLE ONLY ${target} ALTER COLUMN ${name} SET DEFAULT ${formatDefault(column.default, schemaName)};`,
 				]),
 	];
 }
@@ -1282,7 +1303,9 @@ function upAddColumn(
 			? ' NOT NULL'
 			: '';
 	const def =
-		col.default !== undefined ? ` DEFAULT ${formatDefault(col.default)}` : '';
+		col.default !== undefined
+			? ` DEFAULT ${formatDefault(col.default, schemaName)}`
+			: '';
 	const unique = col.unique ? ' UNIQUE' : '';
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD COLUMN ${quoteIdent(col.name, 'alias')} ${typeName}${notNull}${def}${unique};`;
 }
@@ -1317,7 +1340,7 @@ function upAlterColumnDefault(
 	if (def === undefined || def === null) {
 		return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} DROP DEFAULT;`;
 	}
-	return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(def)};`;
+	return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(def, schemaName)};`;
 }
 
 function addColumnUniqueSQL(
@@ -1813,6 +1836,8 @@ function changeToUpSQL(
 				? `DROP POLICY IF EXISTS ${quoteIdent(policy.name, 'alias')} ON ${qualifyTable(change.table, schemaName)};`
 				: undefined;
 		}
+		case 'policy_roles_undeclared':
+			throw new PolicyRolesUndeclaredError([change]);
 	}
 }
 
@@ -1927,7 +1952,7 @@ function changeToDownSQL(
 				};
 			}
 			return {
-				sql: `ALTER TABLE ${onlyWithoutPartitions(change)}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(oldDefault)};`,
+				sql: `ALTER TABLE ${onlyWithoutPartitions(change)}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(oldDefault, schemaName)};`,
 				// Allowlisted: restores the recorded prior default value.
 				destructive: false,
 			};
@@ -2444,6 +2469,8 @@ function changeToDownSQL(
 				destructive: false,
 			};
 		}
+		case 'policy_roles_undeclared':
+			throw new PolicyRolesUndeclaredError([change]);
 
 		default:
 			return failSafeUnknownDownChange(change.kind);
@@ -2493,6 +2520,7 @@ export function generateDownMigrationSQL(
 		changesAppliedByUp(diff, options),
 		'down',
 	);
+	assertPolicyRolesDeclared(changes);
 	const indexContext = indexContextFromOptions(options);
 
 	const phases = groupByPhase(changes);
@@ -2552,7 +2580,7 @@ function generateCreateTableSQL(table: TableIR, schemaName?: string): string {
 		if (!col.nullable && typeName !== 'SERIAL' && typeName !== 'BIGSERIAL')
 			parts.push('NOT NULL');
 		if (col.default !== undefined)
-			parts.push(`DEFAULT ${formatDefault(col.default)}`);
+			parts.push(`DEFAULT ${formatDefault(col.default, schemaName)}`);
 		if (col.unique) parts.push('UNIQUE');
 		// S-2: validate collation name before quoting — uses quoteCollation which
 		// accepts locale strings like `en_US.utf8`, `en-US-x-icu`, `C.UTF-8`
@@ -2639,6 +2667,6 @@ function addForeignKeyClause(
 // M-6: formatDefault is now a thin alias for the shared formatSqlDefault from phases/utils.
 // The duplicate implementations in migration-sql.ts, table-operations.ts, and ddl-generator.ts
 // have been consolidated. See formatSqlDefault in packages/adapter-pgsql/src/ddl/phases/utils.ts.
-function formatDefault(value: unknown): string {
-	return formatSqlDefault(value, 'migration-sql default');
+function formatDefault(value: unknown, schema: string | undefined): string {
+	return formatSqlDefault(value, 'migration-sql default', schema);
 }
