@@ -73,7 +73,17 @@ one and none has its name.
 
 `dbsp introspect` writes the
 [attributes of each foreign key](/guide/schema#foreign-key-attributes), except a
-temporal one, which it leaves out with a warning.
+temporal one, which it leaves out with a warning. It also writes the exact type of the
+columns, the CHECK constraints, the enums and the sequences that no column owns. A
+warning names each of them that
+[the schema does not declare](/guide/schema#names-in-an-introspected-schema).
+Read the warnings before `apply`: some say that a comparison with the file proposes to
+remove an object that is left out.
+
+You can create the tables in another PostgreSQL schema from this file, with their enums and
+sequences. That schema must exist. Some items can still use the schema that was read, such as a default that calls a
+function of it. The file lists them in `boundTo`, and the commands refuse another schema until
+[you have handled each one](/guide/schema#names-in-an-introspected-schema).
 
 For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and

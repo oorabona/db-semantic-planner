@@ -204,6 +204,8 @@ export {
 	type RedactionPattern,
 	redactParams,
 } from './redact-params.js';
+// The refusal of a schema that still uses the one it was read from
+export { PgSchemaBindingError } from './schema-binding.js';
 // Set operations (UNION/INTERSECT/EXCEPT)
 export type { SetOperationResult } from './set-operation.js';
 // Streaming (cursor-based)
