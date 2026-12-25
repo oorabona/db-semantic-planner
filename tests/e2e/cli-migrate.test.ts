@@ -363,6 +363,58 @@ describe('dbsp migrate CLI convergence', { concurrent: false }, () => {
 		});
 	});
 
+	it('creates a table with the declared name of its key, then changes nothing (#1742)', async () => {
+		const name = fixtures.schemaName();
+		const pool = await getTestPool();
+		await createSchema(name);
+		const areas = { id: { type: 'integer', primaryKey: true } } as const;
+		const migrate = (
+			model: ReturnType<typeof defineSchema>['model'],
+			options = {},
+		) =>
+			migratePg(
+				pool,
+				{
+					physical: createPgPhysicalModel({
+						mode: 'logical',
+						schema: name,
+						model,
+					}),
+				},
+				options,
+			);
+		await migrate(defineSchema({ areas }).model, { initialize: 'pristine' });
+		const declared = defineSchema(
+			{
+				areas,
+				visits: {
+					areaId: { type: 'integer', primaryKey: true },
+					day: { type: 'date', primaryKey: true },
+				},
+			},
+			{
+				visits: {
+					primaryKey: { columns: ['day', 'areaId'], name: 'Visit key' },
+				},
+			},
+		).model;
+		await expect(migrate(declared)).resolves.toMatchObject({ kind: 'applied' });
+		expect(
+			(
+				await pool.query(
+					`SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint
+					  WHERE contype = 'p' AND conrelid = $1::regclass`,
+					[`"${name}".visits`],
+				)
+			).rows,
+		).toEqual([
+			{ conname: 'Visit key', definition: 'PRIMARY KEY (day, "areaId")' },
+		]);
+		await expect(migrate(declared)).resolves.toMatchObject({
+			kind: 'no-drift',
+		});
+	});
+
 	it('refuses an uninitialized ledger before creating declared tables', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');

@@ -1,3 +1,4 @@
+import { schema } from '@dbsp/core';
 import {
 	declarationSetFromModel,
 	recordForeignKeyName,
@@ -1234,5 +1235,86 @@ describe('foreign key attributes of a hand-built model', () => {
 		expect(() => generateDownSQL(replaced)).toThrow(
 			'it uses PERIOD, which dbsp cannot render',
 		);
+	});
+
+	describe('a declared name of a primary key (#1742)', () => {
+		const named = (name: string, area: string = 'area') =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				schema: 'app',
+				dbCasing: 'snake_case',
+				model: schema(
+					{ staffBadges: { id: 'integer', [area]: 'integer' } },
+					{ staffBadges: { primaryKey: { name } } },
+				).model,
+			});
+
+		it('writes the name as it is and resolves it', () => {
+			for (const name of ['staffKey', 'Key of "staff"', '€'.repeat(21)]) {
+				const physical = named(name);
+				expect(physical.model.getTable('staff_badges')?.primaryKeyName).toBe(
+					name,
+				);
+				expect(
+					physical.inventory.get({
+						kind: 'constraint',
+						schema: 'app',
+						table: 'staffBadges',
+						name,
+					}),
+				).toBe(name);
+				expect(generateDDL(physical)).toEqual([
+					`CREATE TABLE "app"."staff_badges" (\n  "id" INTEGER NOT NULL,\n  "area" INTEGER NOT NULL,\n  CONSTRAINT "${name.replaceAll('"', '""')}" PRIMARY KEY ("id")\n);`,
+				]);
+			}
+		});
+
+		it.each([
+			[`${'é'.repeat(40)}`, 'has a name longer than 63 bytes'],
+			['a'.repeat(64), 'has a name longer than 63 bytes'],
+			['a\0b', 'has a name that PostgreSQL cannot store'],
+		])('refuses the name %j', (name, reason) => {
+			expect(() => named(name)).toThrow(
+				`PRIMARY KEY constraint ${JSON.stringify(name)} on table "staffBadges" ${reason}`,
+			);
+		});
+
+		it('refuses two keys with one name, which would be the name of two indexes', () => {
+			expect(() =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					schema: 'app',
+					model: schema(
+						{ areas: { id: 'integer' }, badges: { id: 'integer' } },
+						{
+							areas: { primaryKey: { name: 'k' } },
+							badges: { primaryKey: { name: 'k' } },
+						},
+					).model,
+				}),
+			).toThrow(PgPhysicalNameCollisionError);
+		});
+
+		it('refuses a key with the name of a UNIQUE constraint of another table', () => {
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema: 'app',
+				model: schema(
+					{
+						areas: { id: 'integer' },
+						badges: { area: 'integer', code: 'integer' },
+					},
+					{
+						areas: { primaryKey: { name: 'k' } },
+						badges: {
+							uniqueConstraints: [{ name: 'k', columns: ['area', 'code'] }],
+						},
+					},
+				).model,
+			});
+			expect(() => generateDDL(physical)).toThrow(
+				'UNIQUE constraint "k" on table "badges" has the name of another table or index in the generated DDL',
+			);
+		});
 	});
 });

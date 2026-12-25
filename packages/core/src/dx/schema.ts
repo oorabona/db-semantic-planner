@@ -295,7 +295,19 @@ export interface SchemaUniqueConstraintOptions {
 	initiallyDeferred?: boolean;
 }
 
+export interface SchemaPrimaryKeyOptions {
+	/** All the columns of the key, in its order (default: the order of the declaration). */
+	columns?: readonly string[];
+	/** The name of the constraint in the database, used as written (default: `pk_<table>`). */
+	name?: string;
+}
+
 export interface SchemaTableOptions {
+	/**
+	 * Corrects the primary key that the columns give (`primaryKey: true`, `id`, or
+	 * the foreign keys): its order, its name, or `false` for a table without one.
+	 */
+	primaryKey?: false | SchemaPrimaryKeyOptions;
 	/** Indexes for this table (simple, composite, partial, GIN, HNSW, BM25, etc.) */
 	indexes?: SchemaIndexOptions[];
 	/** CHECK constraints for this table */
@@ -1023,6 +1035,12 @@ export function schemaToModelIR(
 	const refsByTable = collectRefs(definition);
 	const constraintsByTable = readConstraintEntries(authoredConstraints);
 	validateConstraintInverseOptions(tableNames, constraintsByTable);
+	for (const [table, { primaryKey }] of constraintsByTable)
+		if (primaryKey !== undefined && !Object.hasOwn(definition, table))
+			throw new SchemaValidationError(
+				`Option primaryKey names table "${table}", which the schema does not define.`,
+				table,
+			);
 
 	// Phase 3: Build tables (columns, PKs, FKs, indexes) — inferPrimaryKey runs here
 	const tables = buildTables(
@@ -1884,21 +1902,73 @@ export function inferPrimaryKey(
 	return undefined;
 }
 
+/** Applies the `primaryKey` option of a table to the key that its columns give. */
+function declarePrimaryKey(
+	tableName: string,
+	option: SchemaTableOptions['primaryKey'],
+	marked: readonly string[],
+	inferred: string | readonly string[] | undefined,
+): Pick<TableIR, 'primaryKey' | 'primaryKeyName'> {
+	const refuse = (message: string): never => {
+		throw new SchemaValidationError(
+			`Option primaryKey of table "${tableName}" ${message}`,
+			tableName,
+		);
+	};
+	const list = (names: readonly string[]) =>
+		names.map((name) => `"${name}"`).join(', ');
+	if (option === undefined)
+		return inferred === undefined ? {} : { primaryKey: inferred };
+	if (option === false) {
+		if (marked.length > 0)
+			refuse(
+				`is false, and the table marks ${list(marked)} as primary key. Remove the option or the mark.`,
+			);
+		return {};
+	}
+	const { columns, name } = option;
+	if (columns === undefined && name === undefined)
+		refuse("needs 'columns' or 'name', or the value false.");
+	if (name === '') refuse('has an empty name.');
+	const key = [inferred ?? []].flat();
+	if (inferred === undefined)
+		refuse(
+			"needs a key: mark its columns with 'primaryKey: true' ('isPrimaryKey: true' in a ref()).",
+		);
+	if (
+		columns !== undefined &&
+		(columns.length !== key.length ||
+			new Set(columns).size !== key.length ||
+			columns.some((column) => !key.includes(column)))
+	)
+		refuse(
+			`has the columns (${list(columns)}), and the columns of the table give the key (${list(key)}). List the same columns, or mark the ones of the key with 'primaryKey: true' ('isPrimaryKey: true' in a ref()).`,
+		);
+	const ordered = [...(columns ?? key)];
+	return {
+		primaryKey: ordered.length === 1 ? (ordered[0] as string) : ordered,
+		...(name === undefined ? {} : { primaryKeyName: name }),
+	};
+}
+
 /**
  * Builds pseudo-columns for self-referential FKs with roles.
  */
 function buildPseudoColumns(
 	tableName: string,
 	refsByTable: Map<string, CollectedRef[]>,
-	finalPk: string | readonly string[] | undefined,
+	foreignKeys: readonly ForeignKeyIR[],
 ): PseudoColumnMetadata[] {
 	const pseudoColumns: PseudoColumnMetadata[] = [];
 	const refs = refsByTable.get(tableName) ?? [];
-	const pkColumn =
-		typeof finalPk === 'string' ? finalPk : (finalPk?.[0] ?? 'id');
+	const referenced = new Map(
+		foreignKeys.map((fk) => [fk.columns[0], fk.references.columns[0]]),
+	);
 
 	for (const ref of refs) {
+		const target = referenced.get(ref.columnName);
 		if (
+			target !== undefined &&
 			!hasExternalSchema(ref.options.schema) &&
 			ref.options.roles &&
 			ref.target === tableName
@@ -1907,7 +1977,7 @@ function buildPseudoColumns(
 				createPseudoColumnMetadata(
 					tableName,
 					ref.columnName,
-					pkColumn,
+					target,
 					ref.options.roles.parent,
 					ref.options.roles.children,
 				),
@@ -2116,8 +2186,17 @@ function buildTables(
 			tableDef,
 			definition,
 		);
-		const finalPk = inferPrimaryKey(primaryKey, foreignKeys, columns, options);
-		const pseudoColumns = buildPseudoColumns(tableName, refsByTable, finalPk);
+		const finalPk = declarePrimaryKey(
+			tableName,
+			tableConstraints?.primaryKey,
+			primaryKey,
+			inferPrimaryKey(primaryKey, foreignKeys, columns, options),
+		);
+		const pseudoColumns = buildPseudoColumns(
+			tableName,
+			refsByTable,
+			foreignKeys,
+		);
 		const columnIndexes = buildColumnIndexes(tableName, tableDef);
 		const { extraIndexes, checkConstraints, extraForeignKeys } =
 			buildTableConstraints(tableName, tableConstraints);
@@ -2135,7 +2214,7 @@ function buildTables(
 				? { readdress: tableConstraints.readdress }
 				: {}),
 			columns,
-			...(finalPk !== undefined ? { primaryKey: finalPk } : {}),
+			...finalPk,
 			foreignKeys: [...foreignKeys, ...extraForeignKeys],
 			indexes: [...columnIndexes, ...extraIndexes],
 			...(checkConstraints.length > 0 ? { checkConstraints } : {}),
