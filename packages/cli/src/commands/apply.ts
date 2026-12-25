@@ -1497,6 +1497,9 @@ async function runApplyInternal(
 								refusal: {
 									...defaultRefusal.refusal,
 									withheldAuthority,
+									...(withheldAuthority === 'destructive ownership authority'
+										? { state: 'unknown' as const }
+										: {}),
 								},
 							};
 				result = generatorApplyCommandResult(
