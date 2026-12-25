@@ -783,6 +783,37 @@ describe('a relation that has the SQL name of the root, in ORDER BY, GROUP BY an
 		);
 	});
 
+	it('reads an include of the root, and the relation in NQL', () => {
+		const orm = build({ score: 'integer' });
+		const read = () =>
+			orm
+				.select('userProfiles')
+				.columns(['id'])
+				.include('user_profiles', { join: 'left' });
+		const included =
+			'user_profiles.id, user_profiles_1.id AS "user_profiles.id", user_profiles_1.score AS "user_profiles.score", user_profiles_1.id AS __dbsp_presence_user_profiles FROM user_profiles LEFT JOIN people AS user_profiles_1 ON user_profiles.person_id = user_profiles_1.id';
+		expect(read().orderBy('user_profiles.score').dump().sql).toBe(
+			`SELECT ${included} ORDER BY user_profiles_1.score ASC`,
+		);
+		expect(read().distinctOn('user_profiles.score').dump().sql).toBe(
+			`SELECT DISTINCT ON (user_profiles_1.score) ${included}`,
+		);
+		const joined =
+			'user_profiles_1.score AS "user_profiles.score" FROM user_profiles JOIN people AS user_profiles_1 ON user_profiles.person_id = user_profiles_1.id';
+		expect(
+			orm.nql`userProfiles | select id, user_profiles.score | flat | order by user_profiles.score`.dump()
+				.sql,
+		).toBe(
+			`SELECT user_profiles.id, ${joined} ORDER BY user_profiles_1.score ASC`,
+		);
+		expect(
+			orm.nql`userProfiles | group by user_profiles.score | select user_profiles.score, count(id) as n | flat`.dump()
+				.sql,
+		).toBe(
+			`SELECT count(user_profiles.id) AS n, ${joined} GROUP BY user_profiles_1.score`,
+		);
+	});
+
 	it('does not read a nested query by the alias that the compiler gives its table', () => {
 		const orm = createOrm({
 			schema: schema({
@@ -795,27 +826,39 @@ describe('a relation that has the SQL name of the root, in ORDER BY, GROUP BY an
 			}),
 			adapter: createPgCompileOnlyAdapter(),
 		});
-		const nested = (name: any) =>
-			orm
-				.select('users')
-				.columns(['id'])
-				.where(
-					eq(
-						'score',
-						orm
-							.select('users')
-							.columns(['score'])
-							.orderBy(name)
-							.limit(1) as any,
-					),
-				)
-				.dump();
-		expect(() => nested(orm.tables.users.users_1.score)).toThrow(
-			unseen('users_1', "'users'"),
-		);
-		expect(nested('users.score').sql).toBe(
-			'SELECT users.id FROM users WHERE users.score = (SELECT users_1.score FROM users AS users_1 ORDER BY users_1.score ASC LIMIT 1)',
-		);
+		const body = () => orm.select('users').columns(['score']);
+		const clauses: [(name: any) => any, string][] = [
+			[
+				(name) => body().orderBy(name),
+				'users_1.score FROM users AS users_1 ORDER BY users_1.score ASC',
+			],
+			[
+				(name) => body().distinctOn(name),
+				'DISTINCT ON (users_1.score) users_1.score FROM users AS users_1',
+			],
+			[
+				(name) =>
+					orm
+						.select('users')
+						.columns([count('id').as('n')])
+						.groupBy([name]),
+				'count(users_1.id) AS n FROM users AS users_1 GROUP BY users_1.score',
+			],
+		];
+		for (const [clause, sql] of clauses) {
+			const nested = (name: unknown) =>
+				orm
+					.select('users')
+					.columns(['id'])
+					.where(eq('score', clause(name).limit(1)))
+					.dump();
+			expect(() => nested(orm.tables.users.users_1.score)).toThrow(
+				unseen('users_1', "'users'"),
+			);
+			expect(nested('users.score').sql).toBe(
+				`SELECT users.id FROM users WHERE users.score = (SELECT ${sql} LIMIT 1)`,
+			);
+		}
 	});
 
 	it('expressions keep the name of the root', () => {
