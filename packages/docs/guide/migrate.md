@@ -271,7 +271,7 @@ managed by dbsp follows its own rules above.
   PostgreSQL builds the declared index on a temporary copy of the table and the definitions are
   compared. The texts are compared when the role may not create temporary tables, when the
   transaction is read-only, or when PostgreSQL cannot build the index on the copy, as for an
-  expression that names its own table (`lower(employees.code)`).
+  expression that names its schema (`lower(app.employees.code)`).
 - **Foreign key on an existing table.** Planned as two steps in the same call, with no option: an
   `add_foreign_key` that adds the constraint `NOT VALID`, then a `validate_constraint` that validates
   it. The addition takes `SHARE ROW EXCLUSIVE` on both tables, briefly; while it waits for its lock,

@@ -20388,7 +20388,7 @@ describe('PostgreSQL schema migration', () => {
 								typeof args[0] === 'string'
 									? args[0]
 									: (args[0] as { text: string }).text;
-							if (/CREATE TEMP TABLE "dbsp_index_proof/.test(sql))
+							if (/CREATE TEMP TABLE "keyed"/.test(sql))
 								copies.push(sql.slice(sql.indexOf('(LIKE')));
 							return query(...args);
 						}) as typeof client.query;
@@ -20398,7 +20398,7 @@ describe('PostgreSQL schema migration', () => {
 							{ schema: target, ...options },
 						);
 						const left = await query(
-							"SELECT 1 FROM pg_catalog.pg_class WHERE relname LIKE 'dbsp_index_proof%' AND relnamespace = pg_catalog.pg_my_temp_schema()",
+							"SELECT 1 FROM pg_catalog.pg_class WHERE relkind IN ('r', 'i') AND relnamespace = pg_catalog.pg_my_temp_schema()",
 						);
 						return {
 							kinds: diff.changes.map((change) => change.kind).sort(),
@@ -20489,6 +20489,11 @@ describe('PostgreSQL schema migration', () => {
 				});
 
 				it.each([
+					[
+						'an expression that names its table',
+						stored,
+						{ columns: [], expressions: ['lower(keyed.code)'] },
+					],
 					[
 						'an expression and a predicate',
 						"CREATE INDEX keyed_index ON keyed (lower(code)) WHERE code <> 'x'",
