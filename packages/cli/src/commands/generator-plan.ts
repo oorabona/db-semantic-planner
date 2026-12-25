@@ -621,11 +621,21 @@ export async function runGeneratorPlan(input: {
 				);
 			// One re-address per run: a refusal never follows a move already committed.
 			const [, secondReaddress] = readdresses;
-			if (secondReaddress !== undefined)
+			if (secondReaddress !== undefined) {
+				// A directive left over a completed move is validated, and its refusal could follow a commit.
+				const done = readdresses.find(
+					(change) => change.meta?.readdressAssessment === 'target-only',
+				);
+				if (done !== undefined)
+					refuse(
+						done,
+						'this re-address is already done; remove its directive, then apply again',
+					);
 				refuse(
 					secondReaddress,
-					`a run re-addresses one table (${firstReaddress.details} is in the same run); apply each re-address alone`,
+					`a run renames one table (${firstReaddress.details} is in the same run); rename each table with its own apply`,
 				);
+			}
 			const database = await databaseId(pool);
 			for (const change of readdresses) {
 				const declaration = change.meta?.readdress as TableReaddressDeclaration;

@@ -1313,7 +1313,7 @@ describe('dbsp apply with a declared re-address (#1793)', {
 			detail: () =>
 				refuses(
 					'Re-address table "employees" to "people"',
-					`a run re-addresses one table (${MOVE} is in the same run); apply each re-address alone`,
+					`a run renames one table (${MOVE} is in the same run); rename each table with its own apply`,
 				),
 		},
 		{
@@ -1353,11 +1353,55 @@ describe('dbsp apply with a declared re-address (#1793)', {
 			refusal(
 				refuses(
 					'Re-address table "departments" to "divisions"',
-					`a run re-addresses one table (${MOVE} is in the same run); apply each re-address alone`,
+					`a run renames one table (${MOVE} is in the same run); rename each table with its own apply`,
 				),
 			),
 		);
 		expect(await state(schema)).toEqual(before);
+	});
+
+	it('refuses a second move beside a directive left over a completed one, until that directive is removed', async () => {
+		const { schema } = await fixture();
+		const departments = (name: string) =>
+			`${name}: { id: { type: 'integer', primaryKey: true } }`;
+		const divisions = `divisions: { readdress: { from: { name: 'departments' }, to: { name: 'divisions' } } }`;
+		expect(
+			(
+				await apply(
+					schema,
+					`schema({ employees: ${columns()}, ${departments('departments')} })`,
+				)
+			).document.outcome,
+		).toBe('completed');
+		expect(
+			(
+				await apply(
+					schema,
+					`schema({ staff: ${columns()}, ${departments('departments')} }, ${directive()})`,
+				)
+			).document.outcome,
+		).toBe('completed');
+		const moved = await state(schema);
+		expect(
+			await apply(
+				schema,
+				`schema({ staff: ${columns()}, ${departments('divisions')} }, { staff: { readdress: { from: { name: 'employees' }, to: { name: 'staff' } } }, ${divisions} })`,
+			),
+		).toMatchObject(
+			refusal(
+				refuses(
+					'Validate completed re-address table "employees" to "staff"',
+					'this re-address is already done; remove its directive, then apply again',
+				),
+			),
+		);
+		expect(await state(schema)).toEqual(moved);
+		expect(
+			await apply(
+				schema,
+				`schema({ staff: ${columns()}, ${departments('divisions')} }, { ${divisions} })`,
+			),
+		).toMatchObject({ document: { outcome: 'completed' }, exitCode: 0 });
 	});
 
 	it('refuses a change to another table beside a directive left over a completed move', async () => {
