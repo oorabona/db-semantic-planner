@@ -93,6 +93,7 @@ import { compileCondition } from './condition-compiler.js';
 import {
 	canonicalDbTypeParts,
 	catalogTypeFromDeclaration,
+	isDeclaredEnumType,
 	normalizeIdentifierForComparison,
 	renderColumnDbType,
 	serialTransportType,
@@ -637,6 +638,8 @@ function cursorTransport(
 			keepsDistinctness?: true;
 	  }
 	| undefined {
+	// Only the name of an enum can be the one of a type of PostgreSQL.
+	if (isDeclaredEnumType(declaration)) return undefined;
 	const physical = renderColumnDbType(declaration);
 	const { base, isArray } = splitDbType(physical);
 	if (isArray) return undefined;

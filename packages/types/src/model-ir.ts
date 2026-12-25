@@ -730,12 +730,13 @@ export interface SchemaBinding {
 	readonly uses: readonly SchemaUse[];
 }
 
-/** What the database says that a default is, beside its SQL. */
+/** What the database says that a default is. It is about that SQL only. */
 export type ColumnDefaultFact =
 	/** Exactly this label of the enum of the column. */
-	| { readonly label: string }
+	| { readonly sql: string; readonly label: string }
 	/** Exactly the next value of this sequence, by its database name. */
 	| {
+			readonly sql: string;
 			readonly sequence: string;
 			/** Its schema, when it is not the one that was read. */
 			readonly schema?: string;

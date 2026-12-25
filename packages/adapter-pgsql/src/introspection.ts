@@ -702,16 +702,18 @@ const schemaUsesQuery = `WITH item AS (
 			   WHERE NOT (
 			           dependency.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
 			           AND dependency.refobjid = item.relation
+			           -- A default that names its own table uses the table, not a column.
+			           AND (item.kind <> 'default' OR dependency.refobjsubid <> 0)
 			         )
 			     -- PostgreSQL converts a default to the domain of its column without
-			     -- a word in the SQL: without the name, that SQL does not use the type.
+			     -- a word in the SQL: without the cast, that SQL does not use the type.
 			     AND NOT (
 			           dependency.refclassid = 'pg_catalog.pg_type'::pg_catalog.regclass
 			           AND dependency.refobjid = item.type
 			           AND EXISTS (
 			             SELECT 1 FROM pg_catalog.pg_type own
 			             WHERE own.oid = item.type AND own.typtype = 'd'
-			               AND pg_catalog.strpos(item.sql, pg_catalog.replace(own.typname::text, '"', '""')) = 0
+			               AND pg_catalog.strpos(item.sql, '::' || pg_catalog.format_type(own.oid, NULL)) = 0
 			           )
 			         )
 			 ), described AS (
@@ -2030,11 +2032,13 @@ function buildSchemaUses(
 		} else {
 			const column = table.columns.find((candidate) => candidate.name === name);
 			if (column?.default === undefined) continue;
+			const { sql } = column.default as { readonly sql: string };
 			const fact: ColumnDefaultFact | undefined =
 				row.label !== null
-					? { label: row.label }
+					? { sql, label: row.label }
 					: row.sequence !== null
 						? {
+								sql,
 								sequence: row.sequence,
 								...(row.sequence_schema !== null &&
 									row.sequence_schema !== schema && {
@@ -2046,7 +2050,6 @@ function buildSchemaUses(
 				const ofTable = facts.get(table.name) ?? new Map();
 				facts.set(table.name, ofTable.set(name, fact));
 			}
-			const { sql } = column.default as { readonly sql: string };
 			const text = literalNextval.exec(sql)?.[1];
 			const all =
 				text === undefined

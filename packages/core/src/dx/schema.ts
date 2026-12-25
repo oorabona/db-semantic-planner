@@ -1125,6 +1125,7 @@ function validateDeclaredObjects(
 			if (
 				typeof value === 'object' &&
 				value !== null &&
+				!('sql' in value) &&
 				'sequence' in value &&
 				!declares(extras?.sequences, value.sequence)
 			)

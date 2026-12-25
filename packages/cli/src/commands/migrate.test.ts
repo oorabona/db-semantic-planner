@@ -3,6 +3,7 @@ import {
 	type PgMigrateRefusal,
 	PgMigrateRefusalError,
 	type PgMigrateResult,
+	PgSchemaBindingError,
 } from '@dbsp/adapter-pgsql';
 import { ModelIRImpl } from '@dbsp/core';
 import pg from 'pg';
@@ -618,6 +619,30 @@ describe('dbsp migrate outcomes', () => {
 			expect(rendered).not.toContain('top-secret');
 			expect(rendered).toContain('<redacted>');
 		}
+	});
+
+	it('redacts the refusal of another schema, and keeps its lines', async () => {
+		const boundTo = {
+			schema: 'hr',
+			uses: [
+				{ table: 'top-secret', default: 'n', objects: ['function hr.f()'] },
+			],
+		};
+		const { value } = await migrate(
+			{ kind: 'no-drift', applied: [] },
+			{
+				migrate: vi
+					.fn()
+					.mockRejectedValue(
+						new PgSchemaBindingError(boundTo, boundTo.uses, 'hr2'),
+					),
+			},
+		);
+		const rendered = formatMigrateHuman(value, db);
+		expect(rendered).not.toContain('top-secret');
+		expect(rendered.split('\n')).toContain(
+			'- default of column "n" of table "<redacted>": function hr.f()',
+		);
 	});
 
 	it('redacts decoded and raw password query values from diagnostics only', async () => {

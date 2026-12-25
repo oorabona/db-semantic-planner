@@ -6392,6 +6392,119 @@ void dbSchema.tables.parents.child;
 			},
 		);
 
+		it('reads a declared enum through a binding, and holds none in a cursor', async () => {
+			const target = await emptySchema();
+			const { model } = schema(
+				{
+					votes: {
+						id: { type: 'integer', primaryKey: true },
+						moods: { type: 'string', dbType: { enum: 'mood', array: true } },
+						rank: { type: 'string', dbType: { enum: 'int4' } },
+					},
+				},
+				undefined,
+				undefined,
+				{ enums: { mood: ['sad', 'ok'], int4: ['01', '1', '2'] } },
+			);
+			await create(model, target, 'preserve');
+			await run(
+				`INSERT INTO "${target}".votes VALUES (1, '{ok,sad}', '01'), (2, '{}', '1'), (3, '{sad}', '2')`,
+			);
+			const pool = new Pool({ connectionString: url() });
+			onTestFinished(() => pool.end());
+			const orm = createOrm({
+				schema: { model } as never,
+				adapter: createPgAdapter(pool, { schemaName: target }),
+			});
+			expect(
+				await orm.nql`votes | where id = 1 | select moods | bind saved
+saved | select moods`.all(),
+			).toEqual(await orm.nql`votes | where id = 1 | select moods`.all());
+			// No cursor holds an enum: a label is not the value of the type that has its name.
+			await expect(
+				orm.select('votes').orderBy('rank').cursorPaginate({ limit: 1 }),
+			).rejects.toThrow("No exact cursor transport for 'rank'");
+		});
+
+		it('does not use what the database said of a default that was changed', async () => {
+			const source = await database(people('badgeNo'));
+			const adapter = await createPgsqlAdapterForSchema(source);
+			const model = await adapter.introspect({ schema: source });
+			const without = (value: object | undefined) => {
+				const tables = new Map(model.tables);
+				const table = model.getTable('people')!;
+				tables.set('people', {
+					...table,
+					columns: table.columns.map(({ default: former, ...column }) =>
+						column.name === 'badgeNo'
+							? { ...column, ...(value && { default: value }) }
+							: { ...column, ...(former !== undefined && { default: former }) },
+					),
+				});
+				return Object.assign(
+					Object.create(Object.getPrototypeOf(model)),
+					model,
+					{ tables },
+				);
+			};
+			const kinds = (changed: ModelIR) =>
+				compareSchemata(
+					physical(changed, source, 'preserve'),
+					physical(model, source, 'preserve'),
+				).changes.map(({ kind, column }) => ({ kind, column }));
+			expect(kinds(model)).toEqual([]);
+			for (const value of [undefined, { sql: '7' }])
+				expect(kinds(without(value))).toEqual([
+					{ kind: 'alter_column_default', column: 'badgeNo' },
+				]);
+		});
+
+		it('sees that a kept link and the sequence of the copy are two sequences', async () => {
+			const sql = `CREATE SEQUENCE $S.badge;
+				CREATE TABLE $S.people (id integer PRIMARY KEY, badge bigint DEFAULT nextval('$S.badge'));`;
+			const [source, target] = [await database(sql), await database(sql)];
+			const read = async (name: string) => {
+				const { boundTo: _handled, ...model } = await (
+					await createPgsqlAdapterForSchema(name)
+				).introspect({ schema: name });
+				return physical(model as never, target, 'preserve');
+			};
+			expect(
+				compareSchemata(await read(source), await read(target)).changes.map(
+					({ kind, column }) => ({ kind, column }),
+				),
+			).toEqual([{ kind: 'alter_column_default', column: 'badge' }]);
+		});
+
+		it('keeps a default in SQL that has a property more', () => {
+			const { model } = schema({
+				notes: {
+					id: { type: 'integer', primaryKey: true },
+					n: {
+						type: 'integer',
+						default: { sql: '7', sequence: 'note' } as never,
+					},
+				},
+			});
+			expect(
+				generateDDL(physical(model as never, 'hr2', 'preserve')).join('\n'),
+			).toContain('"n" INTEGER NOT NULL DEFAULT 7');
+		});
+
+		it('lists a default that names its own table, and no domain that the SQL does not name', async () => {
+			const source = await database(
+				`CREATE DOMAIN $S.rating AS text;
+				CREATE TABLE $S.notes (id integer PRIMARY KEY, r $S.rating DEFAULT 'rating', own regclass,
+					CONSTRAINT c_row CHECK (notes IS DISTINCT FROM NULL));
+				ALTER TABLE $S.notes ALTER own SET DEFAULT '$S.notes'::regclass`,
+			);
+			const { read } = await exported(source);
+			expect(read.extras?.boundTo?.uses).toEqual([
+				{ table: 'notes', default: 'own', objects: [`table ${source}.notes`] },
+				{ table: 'notes', type: 'r', objects: [`type ${source}.rating`] },
+			]);
+		});
+
 		it('takes no number from the sequence of its source', async () => {
 			const source = await database(people('badgeNo'));
 			const target = await emptySchema();
@@ -6825,17 +6938,17 @@ void dbSchema.tables.parents.child;
 			const name = (text: string) => `"${text}\\\\n- none\\\\"\\u009b\\u2028"`;
 			const object = String.raw`function "hr\n- none""\u009b\u2028"."f\n- none""\u009b\u2028"()`;
 			const message = [
-				`This schema was read from ${name('hr')}, and the target is "hr2". These items still use objects of ${name('hr')}:`,
+				`This schema was read from ${name('hr')}, and the target is ${name('hr2')}. These items still use objects of ${name('hr')}:`,
 				`- CHECK constraint "k" of table ${name('t')}: ${object}`,
 				`- default of column ${name('c')} of table ${name('t')}: ${object}`,
 				'For each item, do one of these, then remove its entry from boundTo:',
-				'- Create the object in "hr2" if the schema does not declare it, and write the SQL text or the dbType for "hr2".',
+				`- Create the object in ${name('hr2')} if the schema does not declare it, and write the SQL text or the dbType for ${name('hr2')}.`,
 				"- For nextval of a text, point the default at the sequence of the copy: { sequence: '<name>' }.",
 				'- For what a declaration cannot say with a schema, such as an operator class, remove the index and create it yourself.',
 				`- To keep the link to ${name('hr')}, change nothing in the item.`,
 			].join('\n');
 			for (const args of [
-				['plan', file, '--db', url(), '--schema', 'hr2'],
+				['plan', file, '--db', url(), '--schema', evil('hr2')],
 				[
 					'apply',
 					'--db',
@@ -6843,18 +6956,26 @@ void dbSchema.tables.parents.child;
 					'--schema-file',
 					file,
 					'--schema',
-					'hr2',
+					evil('hr2'),
 					'--yes',
 				],
-				['migrate', file, '--db', url(), '--schema', 'hr2'],
-				['verify', '--db', url(), '--schema', file, '--schema-name', 'hr2'],
-				['generate', 'ddl', '--schema', file, '--schema-name', 'hr2'],
+				['migrate', file, '--db', url(), '--schema', evil('hr2')],
+				[
+					'verify',
+					'--db',
+					url(),
+					'--schema',
+					file,
+					'--schema-name',
+					evil('hr2'),
+				],
+				['generate', 'ddl', '--schema', file, '--schema-name', evil('hr2')],
 			]) {
 				const answer = executeCli(directory, args);
 				expect(answer.status, args[0]).not.toBe(0);
 				const printed = `${answer.stdout}\n${answer.stderr}`;
 				expect(printed, args[0]).toContain(message);
-				expect(printed, args[0]).not.toMatch(/[\u0080-\u009f\u2028]/);
+				expect(printed, args[0]).not.toMatch(/[\u0080-\u009f\u2028]|^- none/m);
 			}
 		});
 

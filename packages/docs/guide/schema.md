@@ -199,7 +199,8 @@ expect(generateDDL(inHr)).toEqual([
 ]);
 ```
 
-dbsp writes the schema that it creates in front of both names. `schema()` refuses an enum or a sequence that it does not
+dbsp writes the target schema in front of both names. It does not create that schema: run `CREATE SCHEMA` first when it does
+not exist. `schema()` refuses an enum or a sequence that it does not
 declare. An enum keeps the name that you give it, and `dbCasing` maps the name of a sequence. `type` gives the TypeScript
 type of an enum column. A sequence default follows the declared sequence: a comparison finds a change when the database uses
 another one.
@@ -686,7 +687,8 @@ try {
 **Copying to another schema.** The enums and the sequences that the file declares are created in the schema that you name, and
 the columns use those. Everything else that comes from the source schema keeps its link to it: a default or a CHECK constraint that
 calls a function of that schema, a column with a domain. `extras.boundTo`, or `boundTo` in the file, lists these items with the objects
-that they use, because dropping the source schema would take them from the copy. While the list names an item that you
+that they use. Dropping the source schema with `CASCADE` removes them from the copy, except `nextval` of a text: that default stays,
+and an insert then fails or takes its number from another sequence. While the list names an item that you
 declare, `generate ddl`, `verify`, `plan`, `apply`, `migrate` and `createPgPhysicalModel()` refuse another schema and print the list.
 Queries do not refuse. For each item, do one of these, then remove its entry:
 

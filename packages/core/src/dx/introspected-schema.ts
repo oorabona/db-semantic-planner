@@ -1002,7 +1002,11 @@ export function translateIntrospectedModel(
 	);
 	const defaultOf = (table: string, column: ColumnIR): unknown => {
 		const fact = source.defaultFacts?.get(table)?.get(column.name);
-		if (fact === undefined) return column.default;
+		const value = column.default as
+			| { readonly sql?: unknown }
+			| null
+			| undefined;
+		if (fact === undefined || value?.sql !== fact.sql) return column.default;
 		// A text that ends with () is SQL in a declaration.
 		if ('label' in fact)
 			return fact.label.endsWith('()') ? column.default : fact.label;

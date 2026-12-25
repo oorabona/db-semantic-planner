@@ -15,6 +15,7 @@ import { escapeDiagnosticText } from './validate.js';
 export function sequenceOfDefault(value: unknown): string | undefined {
 	return typeof value === 'object' &&
 		value !== null &&
+		!('sql' in value) &&
 		'sequence' in value &&
 		typeof value.sequence === 'string'
 		? value.sequence
@@ -44,14 +45,25 @@ type ComparedDefault = {
 	readonly fact: ColumnDefaultFact | undefined;
 };
 
+/** The fact, when the column still has the default that it is about. */
+function currentFact({
+	column,
+	fact,
+}: ComparedDefault): ColumnDefaultFact | undefined {
+	const value = column.default as { readonly sql?: unknown } | null | undefined;
+	return fact !== undefined && value?.sql === fact.sql ? fact : undefined;
+}
+
 /**
  * Whether two defaults are the same label of one enum or the same sequence.
  * `undefined` when that does not decide: their SQL does.
  */
 export function sameDefaultByFact(
-	left: ComparedDefault,
-	right: ComparedDefault,
+	leftSide: ComparedDefault,
+	rightSide: ComparedDefault,
 ): boolean | undefined {
+	const left = { ...leftSide, fact: currentFact(leftSide) };
+	const right = { ...rightSide, fact: currentFact(rightSide) };
 	const sequence = ({ column, fact }: ComparedDefault) => {
 		const declared = sequenceOfDefault(column.default);
 		if (declared !== undefined)
@@ -62,12 +74,14 @@ export function sameDefaultByFact(
 	};
 	const leftSequence = sequence(left);
 	const rightSequence = sequence(right);
-	if (leftSequence !== undefined && rightSequence !== undefined)
+	// Two models that were read can come from two schemas: their SQL names each.
+	if (leftSequence?.declared || rightSequence?.declared)
 		return (
+			leftSequence !== undefined &&
+			rightSequence !== undefined &&
 			leftSequence.sequence === rightSequence.sequence &&
 			leftSequence.schema === rightSequence.schema
 		);
-	if (leftSequence?.declared || rightSequence?.declared) return false;
 	const leftType = left.column.originalDbType;
 	const rightType = right.column.originalDbType;
 	if (

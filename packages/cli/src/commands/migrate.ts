@@ -16,7 +16,6 @@ import { Command } from 'commander';
 import type { Pool } from 'pg';
 import { createDbConnection } from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
-import { printedError } from '../utils/printed-error.js';
 import { type LoadedSchema, loadSchema } from '../utils/schema-loader.js';
 
 export type MigrateFormat = 'text' | 'json';
@@ -487,7 +486,8 @@ export function formatMigrateHuman(result: MigrateResult, db: string): string {
 			);
 	}
 	if (safe.error !== undefined)
-		lines.push(printedError(safe.thrown ?? safe.error));
+		// The list of what still uses another schema has a line per item, escaped already.
+		lines.push(safe.thrown === undefined ? diagnostic(safe.error) : safe.error);
 	if (safe.cleanupError !== undefined)
 		lines.push(`Connection cleanup failed: ${diagnostic(safe.cleanupError)}`);
 	return lines.join('\n');

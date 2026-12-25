@@ -81,7 +81,7 @@ Read the warnings before `apply`: some say that a comparison with the file propo
 remove an object that is left out.
 
 You can create the tables in another PostgreSQL schema from this file, with their enums and
-sequences. Some items can still use the schema that was read, such as a default that calls a
+sequences. That schema must exist. Some items can still use the schema that was read, such as a default that calls a
 function of it. The file lists them in `boundTo`, and the commands refuse another schema until
 [you have handled each one](/guide/schema#names-in-an-introspected-schema).
 
