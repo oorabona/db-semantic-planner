@@ -145,6 +145,8 @@ export interface CompilerContext {
 	readonly pseudoColumnKeywords: ReadonlySet<string>;
 	readonly recursiveKeywords: ReadonlySet<string>;
 	readonly validator: ColumnValidator | null;
+	/** The queries a condition can read by name: bound by `bind` or by `with`. */
+	namedQueries: ReadonlyMap<string, QueryIntent>;
 	readonly bindingOutputColumns: Map<string, readonly string[] | undefined>;
 	readonly bindingRelationFilters: Map<
 		string,

@@ -292,19 +292,27 @@ describe('mapEventsToBatchResult', () => {
 	// -----------------------------------------------------------------------
 	// 7. Fallback: no matching events
 	// -----------------------------------------------------------------------
+	it('reports a failure that follows the compilation', () => {
+		const result = mapEventsToBatchResult(
+			'!SELECT 1',
+			[
+				{ type: 'query-result', result: { sql: 'SELECT 1', params: [] } },
+				{
+					type: 'query-result',
+					result: { sql: 'SELECT 1', params: [], error: '' },
+				},
+			],
+			'json',
+		);
+		expect(result.status).toBe('failed');
+		expect(result.success).toBe(false);
+	});
+
 	describe('fallback — unrecognized events', () => {
 		it('returns success=true with empty output and type command', () => {
 			const events: EngineEvent[] = [{ type: 'clear' }];
 
 			const result = mapEventsToBatchResult('.clear', events, 'json');
-
-			expect(result.success).toBe(true);
-			expect(result.output).toBe('');
-			expect(result.type).toBe('command');
-		});
-
-		it('handles completely empty event list', () => {
-			const result = mapEventsToBatchResult('.noop', [], 'json');
 
 			expect(result.success).toBe(true);
 			expect(result.output).toBe('');

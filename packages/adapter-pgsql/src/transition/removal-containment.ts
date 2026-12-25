@@ -44,7 +44,8 @@ export interface PgRemovalEffectAddress {
 	 * type, its array type, toast relation, index, or constraint). It remains
 	 * cascade evidence, but is accounted by that relation rather than requiring
 	 * a separate ledger ownership lookup. The index of a removed constraint is
-	 * one too: PostgreSQL drops it with that constraint.
+	 * one too: PostgreSQL drops it with that constraint. So is the NOT NULL of a
+	 * removed column, which PostgreSQL 18 stores as a constraint.
 	 */
 	readonly internalOwned?: boolean;
 }
@@ -239,6 +240,26 @@ export function removalClosureDigest(
  * Classifies a fully enumerated cascade. Non-declarable dependent kinds refuse
  * before SQL; adopted-extension members are the sole parent-accounted carveout.
  */
+/** PostgreSQL's own description of a dependent object (`rule _RETURN on view s.v`), or its id. */
+async function describedObject(
+	executor: Queryable,
+	row: Readonly<Record<string, unknown>>,
+): Promise<string> {
+	const id = typeof row.object_id === 'string' ? row.object_id : '<unknown>';
+	if (
+		typeof row.class_id !== 'string' ||
+		typeof row.object_id !== 'string' ||
+		typeof row.object_subid !== 'string'
+	)
+		return id;
+	const described = await executor.query(
+		'SELECT pg_catalog.pg_describe_object($1::pg_catalog.oid, $2::pg_catalog.oid, $3::pg_catalog.int4) AS description',
+		[row.class_id, row.object_id, row.object_subid],
+	);
+	const description = described.rows[0]?.description;
+	return typeof description === 'string' ? description : id;
+}
+
 export function classifyRemovalEffectsClosure(input: {
 	readonly root: LedgerAddress;
 	readonly effects: readonly PgRemovalEffectAddress[];
@@ -523,6 +544,14 @@ export async function readPgRemovalEffectsClosure(input: {
 			const reason = await constraintRemovalReach(input.executor, oid);
 			if (reason !== undefined) return { kind: 'undecidable', reason };
 		}
+		if (observedRoot.kind === 'column') {
+			const reason = await columnRemovalReach(
+				input.executor,
+				oid,
+				observedRoot.name,
+			);
+			if (reason !== undefined) return { kind: 'undecidable', reason };
+		}
 		// Internal pg_depend edges include a table's implicit row type. They are
 		// still cascade edges: excluding them hides functions and composites that
 		// PostgreSQL will drop through that type. Attributes are not dependency
@@ -537,7 +566,7 @@ export async function readPgRemovalEffectsClosure(input: {
 				// The trigger that checks a deferrable UNIQUE constraint is part of it.
 				`SELECT classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype FROM cascade WHERE NOT (classid = 'pg_trigger'::regclass AND $2::regclass = 'pg_constraint'::regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_trigger check_trigger JOIN pg_catalog.pg_constraint checked ON checked.oid = check_trigger.tgconstraint WHERE check_trigger.oid = cascade.objid AND check_trigger.tgisinternal AND checked.oid = $1::oid AND checked.contype = 'u')) ` +
 				`UNION SELECT 'pg_class'::regclass, attribute.attrelid, attribute.attnum, NULL::oid, NULL::oid, NULL::int4, NULL::"char" FROM pg_catalog.pg_attribute attribute WHERE $3::boolean AND attribute.attrelid = $1::oid AND attribute.attnum > 0 AND NOT attribute.attisdropped` +
-				`) SELECT CASE WHEN catalogue_class.class_key = 'relation' AND c.objsubid <> 0 THEN 'column' WHEN catalogue_class.class_key = 'relation' THEN CASE relation.relkind WHEN 'i' THEN 'index' WHEN 'I' THEN 'index' WHEN 'S' THEN 'sequence' ELSE 'table' END WHEN catalogue_class.class_key = 'constraint' THEN 'constraint' WHEN catalogue_class.class_key = 'type' THEN CASE WHEN type.typtype = 'e' THEN 'enum' ELSE 'undeclarable' END WHEN catalogue_class.class_key = 'attribute_default' THEN 'undeclarable' WHEN catalogue_class.class_key = 'extension' THEN 'extension' ELSE 'undeclarable' END AS kind, namespace.nspname AS schema, CASE WHEN catalogue_class.class_key = 'attribute_default' THEN 'pg_attrdef:' || c.objid::text ELSE COALESCE(attribute.attname::text, constraint_row.conname::text, type.typname::text, relation.relname::text, extension.extname::text, c.objid::text) END AS name, default_attribute.attname::text AS default_column_name, COALESCE(attribute.attrelid::text, default_item.adrelid::text, constraint_row.conrelid::text, index_definition.indrelid::text, CASE WHEN c.deptype IN ('a', 'i') AND c.refclassid = (SELECT classid FROM catalogue_classes WHERE class_key = 'relation') THEN c.refobjid::text END) AS parent_oid, parent_relation.relname::text AS parent_name, parent_namespace.nspname::text AS parent_schema, c.classid::text AS class_id, c.objid::text AS object_id, c.objsubid::text AS object_subid, c.refclassid::text AS parent_class_id, c.refobjid::text AS parent_object_id, c.refobjsubid::text AS parent_object_subid, c.classid::regclass::text AS catalogue_class, c.deptype::text AS dependency_type, catalogue_class.class_key = 'attribute_default' AS attribute_default, CASE WHEN catalogue_class.classid IS NULL THEN c.classid::regclass::text END AS unhandled_class, EXISTS (SELECT 1 FROM pg_catalog.pg_depend extension_member WHERE extension_member.classid = c.classid AND extension_member.objid = c.objid AND extension_member.refclassid = (SELECT classid FROM catalogue_classes WHERE class_key = 'extension') AND extension_member.deptype = 'e') AS extension_member, catalogue_class.class_key = 'attribute_default' OR (c.deptype = 'i' AND (type.typrelid = c.refobjid OR type.typelem = c.refobjid OR index_definition.indrelid = c.refobjid OR constraint_row.conrelid = c.refobjid OR (index_definition.indexrelid IS NOT NULL AND $2::regclass = 'pg_constraint'::regclass AND c.refclassid = $2::regclass AND c.refobjid = $1::oid) OR EXISTS (SELECT 1 FROM pg_catalog.pg_class internal_parent WHERE internal_parent.oid = c.refobjid AND internal_parent.reltoastrelid = c.objid))) AS internal_owned FROM removal_effects c LEFT JOIN catalogue_classes catalogue_class ON catalogue_class.classid = c.classid LEFT JOIN pg_catalog.pg_class relation ON catalogue_class.class_key = 'relation' AND relation.oid = c.objid LEFT JOIN pg_catalog.pg_index index_definition ON catalogue_class.class_key = 'relation' AND index_definition.indexrelid = c.objid LEFT JOIN pg_catalog.pg_constraint constraint_row ON catalogue_class.class_key = 'constraint' AND constraint_row.oid = c.objid LEFT JOIN pg_catalog.pg_attrdef default_item ON catalogue_class.class_key = 'attribute_default' AND default_item.oid = c.objid LEFT JOIN pg_catalog.pg_attribute attribute ON catalogue_class.class_key = 'relation' AND c.objsubid <> 0 AND attribute.attrelid = c.objid AND attribute.attnum = c.objsubid LEFT JOIN pg_catalog.pg_attribute default_attribute ON default_attribute.attrelid = default_item.adrelid AND default_attribute.attnum = default_item.adnum LEFT JOIN pg_catalog.pg_class parent_relation ON parent_relation.oid::text = COALESCE(attribute.attrelid::text, default_item.adrelid::text, constraint_row.conrelid::text, index_definition.indrelid::text, CASE WHEN c.deptype IN ('a', 'i') AND c.refclassid = (SELECT classid FROM catalogue_classes WHERE class_key = 'relation') THEN c.refobjid::text END) LEFT JOIN pg_catalog.pg_namespace parent_namespace ON parent_namespace.oid = parent_relation.relnamespace LEFT JOIN pg_catalog.pg_type type ON catalogue_class.class_key = 'type' AND type.oid = c.objid LEFT JOIN pg_catalog.pg_extension extension ON catalogue_class.class_key = 'extension' AND extension.oid = c.objid LEFT JOIN pg_catalog.pg_namespace namespace ON namespace.oid = COALESCE(relation.relnamespace, type.typnamespace, parent_relation.relnamespace) ORDER BY kind, schema, parent_oid, name`,
+				`) SELECT CASE WHEN catalogue_class.class_key = 'relation' AND c.objsubid <> 0 THEN 'column' WHEN catalogue_class.class_key = 'relation' THEN CASE relation.relkind WHEN 'i' THEN 'index' WHEN 'I' THEN 'index' WHEN 'S' THEN 'sequence' ELSE 'table' END WHEN catalogue_class.class_key = 'constraint' THEN 'constraint' WHEN catalogue_class.class_key = 'type' THEN CASE WHEN type.typtype = 'e' THEN 'enum' ELSE 'undeclarable' END WHEN catalogue_class.class_key = 'attribute_default' THEN 'undeclarable' WHEN catalogue_class.class_key = 'extension' THEN 'extension' ELSE 'undeclarable' END AS kind, namespace.nspname AS schema, CASE WHEN catalogue_class.class_key = 'attribute_default' THEN 'pg_attrdef:' || c.objid::text ELSE COALESCE(attribute.attname::text, constraint_row.conname::text, type.typname::text, relation.relname::text, extension.extname::text, c.objid::text) END AS name, default_attribute.attname::text AS default_column_name, COALESCE(attribute.attrelid::text, default_item.adrelid::text, constraint_row.conrelid::text, index_definition.indrelid::text, CASE WHEN c.deptype IN ('a', 'i') AND c.refclassid = (SELECT classid FROM catalogue_classes WHERE class_key = 'relation') THEN c.refobjid::text END) AS parent_oid, parent_relation.relname::text AS parent_name, parent_namespace.nspname::text AS parent_schema, c.classid::text AS class_id, c.objid::text AS object_id, c.objsubid::text AS object_subid, c.refclassid::text AS parent_class_id, c.refobjid::text AS parent_object_id, c.refobjsubid::text AS parent_object_subid, c.classid::regclass::text AS catalogue_class, c.deptype::text AS dependency_type, catalogue_class.class_key = 'attribute_default' AS attribute_default, CASE WHEN catalogue_class.classid IS NULL THEN c.classid::regclass::text END AS unhandled_class, EXISTS (SELECT 1 FROM pg_catalog.pg_depend extension_member WHERE extension_member.classid = c.classid AND extension_member.objid = c.objid AND extension_member.refclassid = (SELECT classid FROM catalogue_classes WHERE class_key = 'extension') AND extension_member.deptype = 'e') AS extension_member, catalogue_class.class_key = 'attribute_default' OR (constraint_row.contype = 'n' AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute removed WHERE removed.attrelid = $1::oid AND removed.attrelid = constraint_row.conrelid AND removed.attname = $4::text AND removed.attnum = c.refobjsubid)) OR (c.deptype = 'i' AND (type.typrelid = c.refobjid OR type.typelem = c.refobjid OR index_definition.indrelid = c.refobjid OR constraint_row.conrelid = c.refobjid OR (index_definition.indexrelid IS NOT NULL AND $2::regclass = 'pg_constraint'::regclass AND c.refclassid = $2::regclass AND c.refobjid = $1::oid) OR EXISTS (SELECT 1 FROM pg_catalog.pg_class internal_parent WHERE internal_parent.oid = c.refobjid AND internal_parent.reltoastrelid = c.objid))) AS internal_owned FROM removal_effects c LEFT JOIN catalogue_classes catalogue_class ON catalogue_class.classid = c.classid LEFT JOIN pg_catalog.pg_class relation ON catalogue_class.class_key = 'relation' AND relation.oid = c.objid LEFT JOIN pg_catalog.pg_index index_definition ON catalogue_class.class_key = 'relation' AND index_definition.indexrelid = c.objid LEFT JOIN pg_catalog.pg_constraint constraint_row ON catalogue_class.class_key = 'constraint' AND constraint_row.oid = c.objid LEFT JOIN pg_catalog.pg_attrdef default_item ON catalogue_class.class_key = 'attribute_default' AND default_item.oid = c.objid LEFT JOIN pg_catalog.pg_attribute attribute ON catalogue_class.class_key = 'relation' AND c.objsubid <> 0 AND attribute.attrelid = c.objid AND attribute.attnum = c.objsubid LEFT JOIN pg_catalog.pg_attribute default_attribute ON default_attribute.attrelid = default_item.adrelid AND default_attribute.attnum = default_item.adnum LEFT JOIN pg_catalog.pg_class parent_relation ON parent_relation.oid::text = COALESCE(attribute.attrelid::text, default_item.adrelid::text, constraint_row.conrelid::text, index_definition.indrelid::text, CASE WHEN c.deptype IN ('a', 'i') AND c.refclassid = (SELECT classid FROM catalogue_classes WHERE class_key = 'relation') THEN c.refobjid::text END) LEFT JOIN pg_catalog.pg_namespace parent_namespace ON parent_namespace.oid = parent_relation.relnamespace LEFT JOIN pg_catalog.pg_type type ON catalogue_class.class_key = 'type' AND type.oid = c.objid LEFT JOIN pg_catalog.pg_extension extension ON catalogue_class.class_key = 'extension' AND extension.oid = c.objid LEFT JOIN pg_catalog.pg_namespace namespace ON namespace.oid = COALESCE(relation.relnamespace, type.typnamespace, parent_relation.relnamespace) ORDER BY kind, schema, parent_oid, name`,
 			[
 				oid,
 				rootClass,
@@ -555,7 +584,7 @@ export async function readPgRemovalEffectsClosure(input: {
 			if (unhandledClass)
 				return {
 					kind: 'undecidable',
-					reason: `undecidable: unhandled catalogue class ${unhandledClass} for ${typeof row.object_id === 'string' ? row.object_id : '<unknown>'}`,
+					reason: `undecidable: unhandled catalogue class ${unhandledClass} for ${await describedObject(input.executor, row)}`,
 				};
 			const effect = addressFromRow(observedRoot, oid, row);
 			if (!effect)
@@ -685,6 +714,46 @@ async function constraintRemovalReach(
 	return row.replica_identity === true
 		? `the constraint is the replica identity of ${table}; choose another REPLICA IDENTITY first`
 		: `the removal also removes the copy of the constraint on partition ${table}; remove the constraint with the SQL of generateMigrationSQL or by hand`;
+}
+
+/**
+ * What the removal of a column takes away from the partitions and the other
+ * tables that inherit it, in any schema, or what blocks it: the key of a
+ * partitioned table, or the expression of a generated column. PostgreSQL removes
+ * the column from a table that has it from the removed one only, and that does
+ * not declare it; the walk stops at a table that keeps the column.
+ *
+ * On the table itself, only the key and the generated columns are read here: its
+ * other objects are in the dependencies that the caller reads. The copies of an
+ * object of the parent, the default and the NOT NULL go with the column.
+ */
+async function columnRemovalReach(
+	executor: Queryable,
+	oid: string,
+	column: string,
+): Promise<string | undefined> {
+	const { rows } = await executor.query(
+		`WITH RECURSIVE lost(oid, attnum) AS (SELECT attribute.attrelid, attribute.attnum FROM pg_catalog.pg_attribute attribute WHERE attribute.attrelid = $1::pg_catalog.oid AND attribute.attname = $2::pg_catalog.text AND NOT attribute.attisdropped ` +
+			`UNION SELECT attribute.attrelid, attribute.attnum FROM lost JOIN pg_catalog.pg_inherits link ON link.inhparent = lost.oid JOIN pg_catalog.pg_attribute attribute ON attribute.attrelid = link.inhrelid AND attribute.attname = $2::pg_catalog.text AND NOT attribute.attisdropped AND NOT attribute.attislocal AND attribute.attinhcount = 1), ` +
+			// PostgreSQL records the key of a partitioned table as a dependency of the column on its own table.
+			`blocker(oid, reason, dependent) AS (SELECT lost.oid, 'key', NULL::pg_catalog.text FROM lost JOIN pg_catalog.pg_depend key ON key.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND key.objid = lost.oid AND key.objsubid = lost.attnum AND key.refclassid = key.classid AND key.refobjid = lost.oid AND key.refobjsubid = 0 AND key.deptype = 'i' ` +
+			`UNION ALL SELECT lost.oid, 'generated', generated.attname::pg_catalog.text FROM lost JOIN pg_catalog.pg_depend dependency ON dependency.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND dependency.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dependency.refobjid = lost.oid AND dependency.refobjsubid = lost.attnum JOIN pg_catalog.pg_attrdef expression ON expression.oid = dependency.objid AND expression.adnum <> lost.attnum JOIN pg_catalog.pg_attribute generated ON generated.attrelid = expression.adrelid AND generated.attnum = expression.adnum ` +
+			`UNION ALL SELECT lost.oid, 'object', pg_catalog.pg_describe_object(dependency.classid, dependency.objid, dependency.objsubid) FROM lost ` +
+			`JOIN pg_catalog.pg_depend dependency ON dependency.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dependency.refobjid = lost.oid AND dependency.refobjsubid = lost.attnum AND dependency.classid <> 'pg_catalog.pg_attrdef'::pg_catalog.regclass ` +
+			`LEFT JOIN pg_catalog.pg_class index_copy ON dependency.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND index_copy.oid = dependency.objid AND index_copy.relispartition ` +
+			`LEFT JOIN pg_catalog.pg_constraint part ON dependency.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass AND part.oid = dependency.objid AND (part.contype = 'n' OR part.conparentid <> 0 OR NOT part.conislocal) ` +
+			`WHERE lost.oid <> $1::pg_catalog.oid AND index_copy.oid IS NULL AND part.oid IS NULL) ` +
+			`SELECT namespace.nspname::text AS schema, relation.relname::text AS name, blocker.reason, blocker.dependent FROM blocker JOIN pg_catalog.pg_class relation ON relation.oid = blocker.oid JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace ORDER BY schema, name, reason, dependent LIMIT 1`,
+		[oid, column],
+	);
+	const row = rows[0];
+	if (row === undefined) return undefined;
+	const table = qualifiedName(row.schema, row.name);
+	if (row.reason === 'key')
+		return `the column is in the partition key of ${table}, so PostgreSQL cannot remove it`;
+	if (row.reason === 'generated')
+		return `the generated column "${String(row.dependent).replaceAll('"', '""')}" of ${table} reads the column; change or remove that generated column first`;
+	return `the column is also removed from ${table}, where it has an object of its own: ${String(row.dependent)}; remove that object first`;
 }
 
 async function readManagementOwnership(
