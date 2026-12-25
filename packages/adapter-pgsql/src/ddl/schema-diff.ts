@@ -30,12 +30,11 @@ import type { PartitionIR, TableCatalogIR } from '@dbsp/types/internal';
 import { assertNoCheckConstraintNameCollisions } from '../check-constraint-name.js';
 import { splitCheckConstraintState } from '../check-expression.js';
 import {
-	columnDbTypeSchemaIdentity,
 	columnDbTypesDiffer,
 	dbTypesEqual,
+	emitsLiveBuiltInType,
 	enumReferenceKind,
 	renderColumnDbType,
-	stripDbTypeSchema,
 } from '../db-type.js';
 import { identityNaming, type NamingPlugin } from '../naming-plugin.js';
 import {
@@ -165,7 +164,9 @@ export type ChangeKind =
 	| 'enable_rls'
 	| 'disable_rls'
 	| 'create_policy'
-	| 'drop_policy';
+	| 'drop_policy'
+	// Diagnostic-only: the live policy is limited to roles that the schema does not declare
+	| 'policy_roles_undeclared';
 
 export interface SchemaChange {
 	readonly kind: ChangeKind;
@@ -385,6 +386,19 @@ export class DataMigrationRequiredError extends Error {
 			`${changes.map(({ details }) => details).join('\n')}\nWrite this data migration by hand, or pass includeDestructive: false to render the rest of the diff without its removals.`,
 		);
 		this.name = 'DataMigrationRequiredError';
+	}
+}
+
+/**
+ * Refusal raised when UP or DOWN SQL is rendered from a diff where a live policy
+ * is limited to roles and the schema declares none for it.
+ */
+export class PolicyRolesUndeclaredError extends Error {
+	constructor(public readonly changes: readonly SchemaChange[]) {
+		super(
+			`${changes.map(({ details }) => details).join('\n')}\nOr pass includeDestructive: false to leave the policy as it is.`,
+		);
+		this.name = 'PolicyRolesUndeclaredError';
 	}
 }
 
@@ -1864,7 +1878,6 @@ function compareColumnDetails(
 	// Compare via dbTypesEqual so equivalent spellings (varchar ≡ character varying,
 	// timestamptz ≡ timestamp with time zone, int4 ≡ integer) do NOT false-diff, while
 	// real modifier changes (timestamptz(3) → timestamptz(6)) still do.
-	const dbTypeIdentity = columnDbTypeSchemaIdentity(db);
 	// Compare the BARE type spelling for equality (so `public.status` ≡ a bare
 	// `status` carrying an equal schema identity) and let the schema IDENTITY carry
 	// any schema difference — avoids double-counting the schema and false-diffing a
@@ -1883,17 +1896,7 @@ function compareColumnDetails(
 			{ ...schema, originalDbType: schemaOriginalDbType },
 			{ ...db, originalDbType: dbOriginalDbType },
 		);
-	const emittedTypeMatchesLiveOriginalDbType =
-		schemaOriginalDbType === undefined &&
-		dbOriginalDbType !== undefined &&
-		// A rendered built-in must not match a custom type with the same bare
-		// spelling (for example tenant.int4). Introspection gives every built-in
-		// the `builtin` identity and custom types a target or absolute identity.
-		dbTypeIdentity === 'builtin' &&
-		dbTypesEqual(
-			stripDbTypeSchema(renderColumnDbType(schema)),
-			stripDbTypeSchema(dbOriginalDbType),
-		);
+	const emittedTypeMatchesLiveOriginalDbType = emitsLiveBuiltInType(schema, db);
 	const typeChanged = bothCarryOriginalDbType
 		? physicalTypesDiffer
 		: !areTypesEquivalent(schema.type, db.type) &&
@@ -3848,6 +3851,16 @@ function compareSequences(
 // RLS Policy Comparison
 // ============================================================================
 
+/**
+ * The roles of a policy as one text. Their order has no meaning, and PostgreSQL
+ * keeps no other role beside PUBLIC.
+ */
+function policyRoles({ roles = [] }: PolicyIR): string {
+	return JSON.stringify(
+		roles.includes('public') ? [] : [...new Set(roles)].sort(),
+	);
+}
+
 function comparePolicies(
 	schema: TableIR,
 	db: TableIR,
@@ -3902,13 +3915,24 @@ function comparePolicies(
 		} else {
 			// Policy exists in both — compare all fields; if changed → drop + recreate
 			const dbPolicy = dbMap.get(name)!;
+			// A schema without roles says nothing about them.
+			if (!policy.roles?.length && policyRoles(dbPolicy) !== '[]') {
+				const roles = `[${dbPolicy.roles!.map((role) => JSON.stringify(role)).join(', ')}]`;
+				changes.push({
+					kind: 'policy_roles_undeclared',
+					table: schema.name,
+					destructive: false,
+					details: `policy "${name}" on "${schema.name}": the database limits it to the roles ${roles}, and the schema does not declare its roles; write roles: ${roles} to keep them, or roles: ["public"] to open the policy to all roles`,
+					meta: { policy, livePolicy: dbPolicy },
+				});
+				continue;
+			}
 			const changed =
-				policy.command !== dbPolicy.command ||
+				(policy.command ?? 'ALL') !== (dbPolicy.command ?? 'ALL') ||
 				policy.using !== dbPolicy.using ||
 				policy.withCheck !== dbPolicy.withCheck ||
-				policy.permissive !== dbPolicy.permissive ||
-				JSON.stringify(policy.roles ?? []) !==
-					JSON.stringify(dbPolicy.roles ?? []);
+				(policy.permissive ?? true) !== (dbPolicy.permissive ?? true) ||
+				policyRoles(policy) !== policyRoles(dbPolicy);
 			if (changed) {
 				changes.push({
 					kind: 'drop_policy',
@@ -4014,6 +4038,7 @@ function buildSummary(changes: readonly SchemaChange[]): DiffSummary {
 			case 'disable_rls':
 			case 'create_policy':
 			case 'drop_policy':
+			case 'policy_roles_undeclared':
 			case 'partition_change':
 			case 'undeclared_partition':
 				// Schema-level or metadata changes; not counted in table/column/index/constraint summaries
