@@ -32,6 +32,7 @@ import {
 	isEngineCanonicalSqlDefault,
 	markEngineCanonicalCheck,
 } from './expression-provenance.js';
+import { pgGroupedTextSender } from './grouped-text.js';
 import * as namingPlugin from './naming-plugin.js';
 import { PgAdapter } from './pgsql-adapter.js';
 import { createPgPhysicalModel } from './physical-model/index.js';
@@ -83,9 +84,7 @@ describe('owned CHECK rendering', () => {
 		const executeRaw = vi.fn(async (sql: string) => {
 			if (sql.includes("current_setting('search_path')"))
 				return [{ search_path: 'app, public' }];
-			if (sql.includes('SELECT pg_catalog.to_regclass'))
-				return [{ exists: true }];
-			if (sql.includes('FROM pg_catalog.pg_constraint c')) return [];
+			if (sql.includes('JOIN pg_catalog.pg_constraint c')) return [];
 			return [];
 		});
 		const scope = {
@@ -119,11 +118,10 @@ describe('owned CHECK rendering', () => {
 		const executeRaw = vi.fn(async (sql: string, parameters?: unknown[]) => {
 			if (sql.includes("current_setting('search_path')"))
 				return [{ search_path: 'app, public' }];
-			if (sql.includes('SELECT pg_catalog.to_regclass'))
-				return [{ exists: true }];
-			if (sql.includes('FROM pg_catalog.pg_constraint c'))
+			if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 				return [
 					{
+						place: '0',
 						name: 'present_check',
 						expression: 'CHECK ((state > 0))',
 						validated: true,
@@ -176,21 +174,22 @@ describe('owned CHECK rendering', () => {
 					return [{ definition: readBack.shift() }];
 				if (sql.includes("current_setting('search_path')"))
 					return [{ search_path: 'app, public' }];
-				if (sql.includes('SELECT pg_catalog.to_regclass'))
-					return [{ exists: true }];
-				if (sql.includes('FROM pg_catalog.pg_constraint c'))
+				if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 					return [
 						{
+							place: '0',
 							name: 'healthy_check',
 							expression: 'CHECK ((state > 0))',
 							validated: true,
 						},
 						{
+							place: '0',
 							name: 'not_valid_check',
 							expression: 'CHECK ((state > 0)) NOT VALID',
 							validated: false,
 						},
 						{
+							place: '0',
 							name: 'different_check',
 							expression: 'CHECK ((state < 0))',
 							validated: true,
@@ -282,7 +281,7 @@ function legacyCanonicalizationName(name: string): string {
 
 /** Sent once, before the first scratch statement. */
 const EVENT_TRIGGER_PROBE =
-	"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger";
+	"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger, pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP') AS may_create_temp, pg_catalog.current_setting('standard_conforming_strings') AS standard_conforming_strings, pg_catalog.current_setting('search_path') AS search_path";
 
 class FakePgClient {
 	readonly statements: string[] = [];
@@ -577,6 +576,48 @@ function createdTempTableNames(client: FakePgClient): string[] {
 	}
 	return names;
 }
+
+describe('a text of several scratch statements', () => {
+	const text =
+		'CREATE TEMP TABLE a (id integer); CREATE TEMP TABLE b (id integer)';
+
+	/** The scratch scope of a client that answers `text` with these commands. */
+	async function send(
+		commands: readonly string[],
+		how: (scratch: PgAdapter) => Promise<unknown>,
+	): Promise<unknown> {
+		const client = new FakePgClient();
+		const query = client.query.bind(client);
+		client.query = (async (sql: string, parameters?: readonly unknown[]) =>
+			sql === text
+				? commands.map((command) => ({ ...fakeQueryResult([]), command }))
+				: query(sql, parameters)) as typeof client.query;
+		return adapterForPool(new FakePgPool(client)).withScratchScope((scratch) =>
+			how(scratch as unknown as PgAdapter),
+		);
+	}
+	const grouped = (scratch: PgAdapter) =>
+		pgGroupedTextSender(scratch)?.(text) ??
+		Promise.reject(new Error('no sender'));
+
+	it('is accepted from the comparison only', async () => {
+		const created = ['CREATE', 'CREATE'];
+		await expect(send(created, grouped)).resolves.toBe(2);
+		await expect(
+			send(created, (scratch) => scratch.executeRaw(text)),
+		).rejects.toThrow('multi-command raw call');
+	});
+
+	it('is refused when one of its commands ended the transaction', async () => {
+		await expect(send(['CREATE', 'COMMIT'], grouped)).rejects.toThrow('COMMIT');
+	});
+
+	it('has no way through outside a scratch scope', () => {
+		expect(
+			pgGroupedTextSender(adapterForPool(new FakePgPool(new FakePgClient()))),
+		).toBeUndefined();
+	});
+});
 
 describe('canonicalizeCheckConstraints', () => {
 	it('refuses an enum key/name mismatch before scratch enum staging', async () => {

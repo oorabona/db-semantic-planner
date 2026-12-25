@@ -46,10 +46,13 @@ import {
 import { recordedIndexSpellings } from '../physical-model/index.js';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import {
+	pgLedgerAddressChainRead,
 	pgLedgerEventTable,
 	readPgLedgerAddressChain,
 } from './chain-reader.js';
 import type { TransitionJournalQueryable } from './journal.js';
+import { type PgRead, pgReadText } from './pg-read.js';
+import { pgPhaseReads } from './phase-reads.js';
 
 type Queryable = TransitionJournalQueryable;
 
@@ -349,17 +352,22 @@ interface LiveIndexFacts {
 	readonly dependents: readonly string[];
 }
 
+function liveIndexFactsRead(schema: string, table: string): PgRead {
+	return {
+		statement: (parameter) =>
+			`SELECT index_relation.relname AS name, index_relation.oid::text AS oid, (index_meta.indisvalid AND index_meta.indisready AND index_meta.indislive) AS usable, index_relation.relkind = 'I' AS partitioned, (SELECT parent.relname FROM pg_catalog.pg_inherits inheritance JOIN pg_catalog.pg_class parent ON parent.oid = inheritance.inhparent WHERE inheritance.inhrelid = index_relation.oid LIMIT 1) AS attached_to, index_meta.indisreplident AS replica_identity, ARRAY(SELECT pg_catalog.format('constraint %s on %s', dependent.conname, dependent_table.relname) FROM pg_catalog.pg_constraint dependent JOIN pg_catalog.pg_class dependent_table ON dependent_table.oid = dependent.conrelid WHERE dependent.conindid = index_relation.oid ORDER BY dependent.conname) AS dependents FROM pg_catalog.pg_index index_meta JOIN pg_catalog.pg_class index_relation ON index_relation.oid = index_meta.indexrelid JOIN pg_catalog.pg_class relation ON relation.oid = index_meta.indrelid JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace WHERE namespace.nspname = ${parameter(1)} AND relation.relname = ${parameter(2)}`,
+		types: ['name', 'name'],
+		values: [schema, table],
+	};
+}
+
 async function liveIndexFacts(
 	executor: Queryable,
 	schema: string,
 	table: string,
 ): Promise<ReadonlyMap<string, LiveIndexFacts>> {
-	const rows = (
-		await executor.query(
-			`SELECT index_relation.relname AS name, index_relation.oid::text AS oid, (index_meta.indisvalid AND index_meta.indisready AND index_meta.indislive) AS usable, index_relation.relkind = 'I' AS partitioned, (SELECT parent.relname FROM pg_catalog.pg_inherits inheritance JOIN pg_catalog.pg_class parent ON parent.oid = inheritance.inhparent WHERE inheritance.inhrelid = index_relation.oid LIMIT 1) AS attached_to, index_meta.indisreplident AS replica_identity, ARRAY(SELECT pg_catalog.format('constraint %s on %s', dependent.conname, dependent_table.relname) FROM pg_catalog.pg_constraint dependent JOIN pg_catalog.pg_class dependent_table ON dependent_table.oid = dependent.conrelid WHERE dependent.conindid = index_relation.oid ORDER BY dependent.conname) AS dependents FROM pg_catalog.pg_index index_meta JOIN pg_catalog.pg_class index_relation ON index_relation.oid = index_meta.indexrelid JOIN pg_catalog.pg_class relation ON relation.oid = index_meta.indrelid JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace WHERE namespace.nspname = $1 AND relation.relname = $2`,
-			[schema, table],
-		)
-	).rows;
+	const read = liveIndexFactsRead(schema, table);
+	const { rows } = await executor.query(pgReadText(read), read.values);
 	return new Map(
 		rows.map((row) => [
 			String(row.name),
@@ -731,25 +739,62 @@ export async function planDeclaredIndexAdoptions(input: {
 			[],
 			`converge refuses index ${text(name)} on ${text(table)}: its live definition differs from its declaration in ${hidden}; recreate it as declared`,
 		);
-	for (const table of model.tables.values()) {
-		if (input.createdTables.has(table.name)) continue;
+	const considered = [...model.tables.values()].flatMap((table) => {
+		if (input.createdTables.has(table.name)) return [];
 		const candidates = table.indexes.filter(
 			(index) =>
 				typeof index.name === 'string' &&
 				index.name.length > 0 &&
 				!input.ownedIndexKeys.has(ownedKey(table.name, index.name)),
 		);
-		if (candidates.length === 0) continue;
+		return candidates.length === 0 ? [] : [{ table, candidates }];
+	});
+	const together = pgPhaseReads(client, input.check);
+	if (together !== undefined) {
+		await together.askOwnership(
+			considered
+				.filter(({ table }) => !input.adoptedTables.has(table.name))
+				.map(({ table }) => tableAddress(database, schema, table.name)),
+			() => home(schema),
+		);
+		await together.ask(
+			considered.map(({ table }) => liveIndexFactsRead(schema, table.name)),
+		);
+		await together.ask(
+			considered.flatMap(({ table, candidates }) => {
+				const live = new Set(
+					together
+						.rowsOf(liveIndexFactsRead(schema, table.name))
+						.map((row) => row.name),
+				);
+				return candidates
+					.filter(({ name }) => live.has(name))
+					.map((index) =>
+						pgLedgerAddressChainRead(
+							home(schema),
+							pgIndexAddress(
+								database,
+								schema,
+								table.name,
+								index.name as string,
+							),
+						),
+					);
+			}),
+		);
+	}
+	const reads = together ?? client;
+	for (const { table, candidates } of considered) {
 		const adoptedHere = input.adoptedTables.has(table.name);
 		const managed =
 			adoptedHere ||
 			(await managedUnderLiveIdentity(
-				client,
+				reads,
 				schema,
 				tableAddress(database, schema, table.name),
 			));
 		if (!managed) continue;
-		const facts = await liveIndexFacts(client, schema, table.name);
+		const facts = await liveIndexFacts(reads, schema, table.name);
 		for (const index of candidates) {
 			const name = index.name as string;
 			const address = pgIndexAddress(database, schema, table.name, name);
@@ -758,7 +803,7 @@ export async function planDeclaredIndexAdoptions(input: {
 				: input.staleIndexes.get(removalKey(table.name, name));
 			if (candidate !== undefined) {
 				const chain = await readPgLedgerAddressChain(
-					client,
+					reads,
 					home(schema),
 					address,
 				);
@@ -829,7 +874,7 @@ export async function planDeclaredIndexAdoptions(input: {
 			const live = facts.get(name);
 			if (!live?.usable) continue;
 			const chain = await readPgLedgerAddressChain(
-				client,
+				reads,
 				home(schema),
 				address,
 			);

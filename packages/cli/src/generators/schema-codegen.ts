@@ -13,12 +13,15 @@ import {
 } from '@dbsp/adapter-pgsql/internal';
 import { isRef, type ModelIR, type TableIR } from '@dbsp/core';
 import {
+	casingChanges,
+	introspectionWarnings,
 	notExpressedMessage,
 	type RefDefinition,
 	schemaName,
 	type TranslatedSchema,
 	translatedPrimaryKey,
 	translateIntrospectedModel,
+	withoutTemporalForeignKeys,
 } from '@dbsp/core/internal';
 import type { DbCasing } from '@dbsp/types';
 import { redactDbUrl } from '../utils/db-utils.js';
@@ -230,91 +233,27 @@ function emitTableConstraints(
 	return [`\t${quoteKey(tableName)}: {\n${blocks.join(',\n')}\n\t}`];
 }
 
-function modelWarnings(model: ModelIR): readonly string[] {
-	const warnings = (model as ModelIR & { readonly warnings?: unknown })
-		.warnings;
-	return Array.isArray(warnings) && warnings.every((w) => typeof w === 'string')
-		? warnings
-		: [];
-}
-
-/**
- * Refuse a name that dbCasing turns into the name of something else, and return
- * a warning for the names that it turns into a name the database does not have.
- */
+/** Refuse a name that dbCasing turns into the name of something else. */
 function dbCasingWarnings(
-	model: ModelIR,
-	options: SchemaCodegenOptions,
-	databaseName: (name: string) => string,
+	tables: readonly TableIR[],
+	casing: DbCasing,
+	catalog: SchemaCodegenOptions['catalogColumns'],
 ): string[] {
-	const refused: string[] = [];
-	const lost: string[] = [];
-	const check = (
-		names: readonly string[],
-		describe: (name: string) => string,
-		kind: string,
-		taken: ReadonlySet<string>,
-		owner: string,
-	) => {
-		const claims = new Map<string, string>();
-		for (const name of names) {
-			const becomes = databaseName(name);
-			if (becomes === name) continue;
-			const change = `${describe(name)} becomes ${JSON.stringify(becomes)}`;
-			const other = claims.get(becomes);
-			if (taken.has(becomes)) refused.push(`${change}, the name of ${owner}`);
-			else if (other !== undefined)
-				refused.push(`${change}, like ${kind} ${JSON.stringify(other)}`);
-			else {
-				claims.set(becomes, name);
-				lost.push(change);
-			}
-		}
-	};
-	const tables = [...model.tables.values()];
-	const tableNames = tables.map(({ name }) => name);
-	check(
-		tableNames,
-		(name) => `table ${JSON.stringify(name)}`,
-		'table',
-		new Set([...tableNames, ...(options.catalogColumns?.keys() ?? [])]),
-		'another relation of the schema',
+	const { refused, lost } = casingChanges(
+		{ tables, catalog },
+		casing,
+		pgSchemaTranslationAnswers,
 	);
-	for (const table of tables) {
-		const columns = table.columns.map(({ name }) => name);
-		check(
-			columns,
-			(name) =>
-				`column ${JSON.stringify(name)} of table ${JSON.stringify(table.name)}`,
-			'column',
-			new Set([...columns, ...(options.catalogColumns?.get(table.name) ?? [])]),
-			'another column',
-		);
-	}
-	const casing = `dbCasing ${JSON.stringify(options.dbCasing)}`;
+	const subject = `dbCasing ${JSON.stringify(casing)}`;
 	if (refused.length > 0)
 		throw new Error(
-			`${casing} gives two names of the database one name: ${refused.join('; ')}. Export with --db-casing preserve, or rename one of them in the database.`,
+			`${subject} gives two names of the database one name: ${refused.join('; ')}. Export with --db-casing preserve, or rename one of them in the database.`,
 		);
 	return lost.length === 0
 		? []
 		: [
-				`${casing} does not give back these names, so a query cannot read them: ${lost.join('; ')}. Export with --db-casing preserve to use them, or leave a table out with --exclude.`,
+				`${subject} does not give back these names, so a query cannot read them: ${lost.join('; ')}. Export with --db-casing preserve to use them, or leave a table out with --exclude.`,
 			];
-}
-
-/** A schema cannot declare a temporal key; introspection warns about each one. */
-function withoutTemporalForeignKeys(model: ModelIR): ModelIR {
-	const tables = new Map(
-		[...model.tables].map(([name, table]) => [
-			name,
-			{
-				...table,
-				foreignKeys: table.foreignKeys.filter((fk) => fk.period !== true),
-			},
-		]),
-	);
-	return { ...model, tables, getTable: (name) => tables.get(name) };
 }
 
 /**
@@ -334,22 +273,33 @@ export function generateSchemaFileWithDiagnostics(
 	const databaseName = (name: string) =>
 		truncatePgIdentifier(naming.toDatabase(schemaName(name, casing)));
 	const tables = [...model.tables.values()];
-	const casingWarnings = dbCasingWarnings(model, options, databaseName);
-	assertPgExportedForeignKeyNames(
-		tables.map((table) => {
-			const primaryKey = translatedPrimaryKey(table, casing);
-			return primaryKey === undefined ? table : { ...table, primaryKey };
-		}),
-		options.schemaName ?? 'public',
-		databaseName,
+	const casingWarnings = dbCasingWarnings(
+		tables,
+		casing,
+		options.catalogColumns,
 	);
 	const translated = translateIntrospectedModel(
 		model,
 		casing,
 		pgSchemaTranslationAnswers,
 	);
+	assertPgExportedForeignKeyNames(
+		tables.map((source) => {
+			const table = {
+				...source,
+				foreignKeys: source.foreignKeys.filter(
+					(fk) => !translated.unreadForeignKeys.has(fk),
+				),
+			};
+			// The key that schema() infers depends on the foreign keys of the file.
+			const primaryKey = translatedPrimaryKey(table, casing);
+			return primaryKey === undefined ? table : { ...table, primaryKey };
+		}),
+		options.schemaName ?? 'public',
+		databaseName,
+	);
 	const warnings = [
-		...modelWarnings(model),
+		...introspectionWarnings(model),
 		...translated.notExpressed.map(notExpressedMessage),
 		...casingWarnings,
 	];

@@ -27223,16 +27223,17 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 
 		// A duplicate on a row the filter excludes.
 		expect(
-			await batch(
-				orm,
-				'dm_num',
-				[
-					{ k: '6', v: 1 },
-					{ k: '6.0', v: 2 },
-					{ k: '5', v: 4 },
-				],
-				ON,
-			)
+			await orm
+				.update('dm_num')
+				.batchSet(
+					'k',
+					[
+						{ k: '6', v: 1 },
+						{ k: '6.0', v: 2 },
+						{ k: '5', v: 4 },
+					],
+					ON,
+				)
 				.where(eq('note', 'kept'))
 				.affectedRows(),
 		).toBe(1);
@@ -27262,15 +27263,16 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 
 		// A filter that selects no row.
 		expect(
-			await batch(
-				orm,
-				'dm_num',
-				[
-					{ k: '5', v: 1 },
-					{ k: '5.0', v: 2 },
-				],
-				ON,
-			)
+			await orm
+				.update('dm_num')
+				.batchSet(
+					'k',
+					[
+						{ k: '5', v: 1 },
+						{ k: '5.0', v: 2 },
+					],
+					ON,
+				)
 				.where(inArray('id', []))
 				.affectedRows(),
 		).toBe(0);

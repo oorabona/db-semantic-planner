@@ -479,8 +479,10 @@ export function assertDbValueEquals(
 		};
 	}
 
-	// Try both exact column name and snake_case
-	const actual = rowData[column] ?? rowData[toSnakeCase(column)];
+	// The name in snake case is for a row that does not have the exact name
+	const actual = Object.hasOwn(rowData, column)
+		? rowData[column]
+		: rowData[toSnakeCase(column)];
 	const passed = JSON.stringify(actual) === JSON.stringify(value);
 
 	return {

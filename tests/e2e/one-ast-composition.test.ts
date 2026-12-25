@@ -1203,7 +1203,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							and(eq('score', 20), eq('score', outerRef('p05_targets.score'))),
 						),
 				);
-				let replacement = projected;
+				let replacement: WhereIntent = projected;
 				let guardFixed = false;
 				const hook = vi.fn((context: QueryHookContext) =>
 					guardFixed && context.fixed
@@ -1572,10 +1572,11 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					}).withSchema(SCHEMA);
 					const missing = source
 						.select('widgets')
+						// @ts-expect-error label is not a column of this schema's widgets
 						.where(eq('label', 'label-9'));
 					const diagnostic =
 						form === 'missing field'
-							? "Declared column 'widgets.label' is absent from the physical model."
+							? "Table 'widgets' has no column 'label'."
 							: 'scalar subquery body projects 2 columns; a scalar subquery yields one value.';
 					const query =
 						form === 'missing field'
@@ -2960,7 +2961,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						from,
 						select: { type: 'fields', fields },
 					});
-					const keys =
+					const keys: ('valueKey' | 'rowIndex')[] =
 						layout === 'unnest producer'
 							? ['valueKey', 'rowIndex']
 							: ['valueKey'];
@@ -3375,7 +3376,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						select: { type: 'fields', fields },
 					});
 					const ids = ['id'];
-					const cols = ['id', 'title'];
+					const cols: ('id' | 'title')[] = ['id', 'title'];
 					const local = [
 						{ id: 1, title: 'local one' },
 						{ id: 2, title: 'local two' },
@@ -3527,7 +3528,9 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							scopeName === undefined ? issuer : issuer.withSchema(scopeName);
 						const builder = scoped
 							.select('eligibleItems')
-							.columns(badProjection ? ['id', 'missingTitle'] : cols);
+							.columns(
+								(badProjection ? ['id', 'missingTitle'] : cols) as typeof cols,
+							);
 						const source = (
 							optOut ? builder.withoutDefaultFilters() : builder
 						).asExpr('read');
@@ -4395,8 +4398,7 @@ describe('outer clauses on a recursive caller walk (#1319)', () => {
 		);
 		const originalQuery = pg.Client.prototype.query;
 		await withStatementCount(async (count) => {
-			const message =
-				"Local relation 'walk' does not project expression column 'nope'.";
+			const message = "CTE 'walk' does not project column 'nope'.";
 			await expect(
 				walk().columns(['id']).distinctOn('nope').all(),
 			).rejects.toMatchObject({ message });

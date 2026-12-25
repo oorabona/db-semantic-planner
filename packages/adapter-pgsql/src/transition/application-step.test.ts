@@ -23,7 +23,8 @@ const mocks = vi.hoisted(() => ({
 	appendResolution: vi.fn(async () => undefined),
 }));
 
-vi.mock('./chain-reader.js', () => ({
+vi.mock('./chain-reader.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('./chain-reader.js')>()),
 	readPgLedgerAddressChain: (
 		_client: unknown,
 		ledger: LedgerHome,
@@ -708,8 +709,6 @@ describe('converge application steps', () => {
 				if (text === 'ROLLBACK') client._txStatus = 'I';
 				if (text.includes("current_setting('search_path')"))
 					return { rows: [{ search_path: 'public' }] };
-				if (text.includes('IS NOT NULL AS exists'))
-					return { rows: [{ exists: false }] };
 				return { rows: [] };
 			});
 			await expect(
@@ -842,9 +841,7 @@ describe('converge application steps', () => {
 			if (text === 'ROLLBACK') client._txStatus = 'I';
 			if (text.includes("current_setting('search_path')"))
 				return { rows: [{ search_path: 'public' }] };
-			if (text.includes('IS NOT NULL AS exists'))
-				return { rows: [{ exists: false }] };
-			if (text.includes('FROM pg_catalog.pg_constraint c')) return { rows: [] };
+			if (text.includes('JOIN pg_catalog.pg_constraint c')) return { rows: [] };
 			return { rows: [] };
 		});
 		const inspect = vi.fn(async (_tx: PgApplicationStepTx, owned) => {
@@ -917,14 +914,13 @@ describe('converge application steps', () => {
 				if (text === 'ROLLBACK') client._txStatus = 'I';
 				if (text.includes("current_setting('search_path')"))
 					return { rows: [{ search_path: 'public' }] };
-				if (text.includes('SELECT pg_catalog.to_regclass'))
-					return { rows: [{ exists: true }] };
-				if (text.includes('FROM pg_catalog.pg_constraint c'))
-					return values?.[0] === '"public"."projects"'
+				if (text.includes('JOIN pg_catalog.pg_constraint c'))
+					return String(values?.[1]) === '"public"."projects"'
 						? { rows: [] }
 						: {
 								rows: [
 									{
+										place: '0',
 										name: 'positive',
 										expression: 'CHECK ((score > 0))',
 										validated: true,
@@ -1029,12 +1025,11 @@ describe('converge application steps', () => {
 				if (text === 'ROLLBACK') client._txStatus = 'I';
 				if (text.includes("current_setting('search_path')"))
 					return { rows: [{ search_path: 'public' }] };
-				if (text.includes('SELECT pg_catalog.to_regclass'))
-					return { rows: [{ exists: true }] };
-				if (text.includes('FROM pg_catalog.pg_constraint c'))
+				if (text.includes('JOIN pg_catalog.pg_constraint c'))
 					return {
 						rows: [
 							{
+								place: '0',
 								name: 'positive',
 								expression: 'CHECK ((score > 0))',
 								validated: true,
@@ -1121,12 +1116,11 @@ describe('converge application steps', () => {
 				if (text === 'ROLLBACK') client._txStatus = 'I';
 				if (text.includes("current_setting('search_path')"))
 					return { rows: [{ search_path: 'public' }] };
-				if (text.includes('SELECT pg_catalog.to_regclass'))
-					return { rows: [{ exists: true }] };
-				if (text.includes('FROM pg_catalog.pg_constraint c'))
+				if (text.includes('JOIN pg_catalog.pg_constraint c'))
 					return {
 						rows: [
 							{
+								place: '0',
 								name: 'positive',
 								expression: 'CHECK ((score > 0))',
 								validated: true,
@@ -1217,12 +1211,11 @@ describe('converge application steps', () => {
 				if (text.startsWith('BEGIN')) client._txStatus = 'T';
 				if (text.startsWith('ROLLBACK TO SAVEPOINT')) throw cleanupError;
 				if (text === 'ROLLBACK') client._txStatus = 'I';
-				if (text.includes('SELECT pg_catalog.to_regclass'))
-					return { rows: [{ exists: true }] };
-				if (text.includes('FROM pg_catalog.pg_constraint c'))
+				if (text.includes('JOIN pg_catalog.pg_constraint c'))
 					return {
 						rows: [
 							{
+								place: '0',
 								name: 'positive',
 								expression: 'CHECK ((score > 0))',
 								validated: true,

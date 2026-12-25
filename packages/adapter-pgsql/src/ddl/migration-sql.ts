@@ -88,6 +88,7 @@ import {
 	type LiveForeignKeyState,
 	needsDataMigration,
 	orderPartitionTrees,
+	PolicyRolesUndeclaredError,
 	ReferencedKeyRemovalError,
 	type SchemaChange,
 	type SchemaDiff,
@@ -413,6 +414,8 @@ function isChangeSupported(
 			return isValidateConstraintSupported(change, caps);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'unique_constraint_mismatch':
 		case 'drop_unique_constraint':
@@ -432,6 +435,7 @@ function isChangeSupported(
 		case 'disable_rls':
 		case 'create_policy':
 		case 'drop_policy':
+		case 'policy_roles_undeclared':
 			return caps.supportsDDLRowLevelSecurity === true;
 		default:
 			return true;
@@ -575,6 +579,13 @@ function assertNoDataMigration(
 	if (changes.length > 0) throw new DataMigrationRequiredError(changes);
 }
 
+function assertPolicyRolesDeclared(changes: readonly SchemaChange[]): void {
+	const undeclared = changes.filter(
+		({ kind }) => kind === 'policy_roles_undeclared',
+	);
+	if (undeclared.length > 0) throw new PolicyRolesUndeclaredError(undeclared);
+}
+
 function changesAppliedByUp(
 	diff: SchemaDiff,
 	options?: MigrationSQLOptions,
@@ -595,10 +606,20 @@ function changesAppliedByUp(
 			);
 	}
 	const includeDestructive = options?.includeDestructive ?? true;
+	// `disable_rls` is left out together with the policies of the same table.
+	const policyRolesUndeclared = new Set(
+		diff.changes
+			.filter(({ kind }) => kind === 'policy_roles_undeclared')
+			.map(({ table }) => table),
+	);
 	const filteredChanges = includeDestructive
 		? diff.changes
 		: diff.changes.filter(
-				(c) => !c.destructive && c.meta?.followsDestructiveChange !== true,
+				(c) =>
+					!c.destructive &&
+					c.meta?.followsDestructiveChange !== true &&
+					c.kind !== 'policy_roles_undeclared' &&
+					!(c.kind === 'disable_rls' && policyRolesUndeclared.has(c.table)),
 			);
 
 	const caps = options?.dialectCapabilities;
@@ -818,6 +839,7 @@ export function generateMigrationSQL(
 	assertNoAutoIncrementTransitions(diff, 'up');
 	const schemaName = options?.schemaName;
 	const changes = changesAppliedByUp(diff, options);
+	assertPolicyRolesDeclared(changes);
 	const referencedKeyConflicts = collectReferencedKeyRemovalConflicts(changes);
 	if (referencedKeyConflicts.length > 0)
 		throw new ReferencedKeyRemovalError(referencedKeyConflicts);
@@ -967,6 +989,8 @@ export function getPhase(kind: SchemaChange['kind']): number {
 			return 17;
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'partition_change':
 		case 'undeclared_partition':
@@ -974,6 +998,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'policy_roles_undeclared':
 			return 17;
 		case 'enable_rls':
 		case 'disable_rls':
@@ -1395,12 +1420,7 @@ function liveForeignKey(change: SchemaChange): LiveForeignKeyState | undefined {
 function foreignKeyAddress(change: SchemaChange, fk: ForeignKeyIR): string {
 	const live = liveForeignKey(change);
 	return live === undefined
-		? quoteIdent(
-				requiredName(fk.name, `foreign key for ${change.table}`, () =>
-					pgForeignKeyName(change.table, fk.columns),
-				),
-				'alias',
-			)
+		? declaredForeignKeyAddress(change.table, fk)
 		: quoteCatalogIdentifier(live.name);
 }
 
@@ -1441,7 +1461,7 @@ function upDropForeignKey(
 	const fk = change.meta?.fk as ForeignKeyIR;
 	if (!fk) return undefined;
 	const constraintName = foreignKeyAddress(change, fk);
-	// Without a live name, the derived one can name an absent constraint (#319).
+	// Without a live name, the derived one can name an absent constraint.
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName};`;
 }
 
@@ -1721,6 +1741,8 @@ function changeToUpSQL(
 			return upValidateConstraint(change, schemaName);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
@@ -1812,6 +1834,8 @@ function changeToUpSQL(
 				? `DROP POLICY IF EXISTS ${quoteIdent(policy.name, 'alias')} ON ${qualifyTable(change.table, schemaName)};`
 				: undefined;
 		}
+		case 'policy_roles_undeclared':
+			throw new PolicyRolesUndeclaredError([change]);
 	}
 }
 
@@ -2395,6 +2419,8 @@ function changeToDownSQL(
 
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
@@ -2441,6 +2467,8 @@ function changeToDownSQL(
 				destructive: false,
 			};
 		}
+		case 'policy_roles_undeclared':
+			throw new PolicyRolesUndeclaredError([change]);
 
 		default:
 			return failSafeUnknownDownChange(change.kind);
@@ -2490,6 +2518,7 @@ export function generateDownMigrationSQL(
 		changesAppliedByUp(diff, options),
 		'down',
 	);
+	assertPolicyRolesDeclared(changes);
 	const indexContext = indexContextFromOptions(options);
 
 	const phases = groupByPhase(changes);

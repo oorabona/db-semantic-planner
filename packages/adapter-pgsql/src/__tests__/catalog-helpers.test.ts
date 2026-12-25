@@ -112,9 +112,7 @@ describe('#762 physical names through public ORM helpers', () => {
 			adapter.generateAlterColumn('userProfiles', 'public', 'missingColumn', {
 				setNotNull: true,
 			}),
-		).toThrow(
-			'Declared column "userProfiles.missingColumn" is missing from the physical inventory',
-		);
+		).toThrow("Table 'userProfiles' has no column 'missingColumn'.");
 	});
 
 	it('refuses a malformed logical model with the physical-model error', () => {

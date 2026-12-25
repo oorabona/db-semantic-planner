@@ -552,6 +552,7 @@ export type {
 	CompileOnlyAdapter,
 	ConnectionAvailability,
 	IntrospectionOptions,
+	SchemaTranslationAnswers,
 } from './adapter.js';
 export {
 	type DeclaredRelationPathHop,
@@ -562,7 +563,11 @@ export {
 	resolveDeclaredRelationKeys,
 	resolveDeclaredRelationPath,
 } from './declared-relation-path.js';
-export { escapeDiagnosticText } from './diagnostic-text.js';
+export {
+	type ColumnSource,
+	escapeDiagnosticText,
+	unknownColumnMessage,
+} from './diagnostic-text.js';
 // Re-export all public types for convenience
 export * from './index.js';
 export type { SubqueryExpressionIntent } from './intent/expression-intent.js';
@@ -573,7 +578,13 @@ export {
 	NQL_SELECT_WINDOW_FUNCTIONS,
 } from './intent/select-function-allowlist.js';
 export { isSubqueryRef } from './intent/type-guards.js';
-export { isFieldRef } from './intent/where-intent.js';
+export {
+	isFieldRef,
+	namedRow,
+	type PredicateScope,
+	predicateFieldPath,
+	predicateScopes,
+} from './intent/where-intent.js';
 export type {
 	AuthorAttestedNativeDefault,
 	HierarchyIR,

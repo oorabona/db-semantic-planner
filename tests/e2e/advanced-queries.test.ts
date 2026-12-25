@@ -208,7 +208,7 @@ describe('E2E-ADV: Advanced Query Patterns', () => {
 					.execute();
 
 				expect(result).toHaveLength(1);
-				expect(Number((result[0] as { count: string }).count)).toBe(8);
+				expect(result[0]?.count).toBe(8n);
 			});
 
 			it('should count products by category', async () => {
@@ -225,10 +225,8 @@ describe('E2E-ADV: Advanced Query Patterns', () => {
 
 				expect(result.length).toBeGreaterThan(0);
 				// Verify we have counts per category
-				const electronics = result.find(
-					(r: any) => r.category === 'electronics',
-				) as { productCount: string };
-				expect(Number(electronics?.productCount)).toBe(3); // Laptop, Mouse, USB Cable
+				const electronics = result.find((r) => r.category === 'electronics');
+				expect(electronics?.productCount).toBe(3n); // Laptop, Mouse, USB Cable
 			});
 		});
 
@@ -689,7 +687,7 @@ describe('E2E-ADV: Advanced Query Patterns', () => {
 					.count()
 					.execute();
 
-				expect(Number((countResult[0] as { count: string }).count)).toBe(8);
+				expect(countResult[0]?.count).toBe(8n);
 			});
 		});
 

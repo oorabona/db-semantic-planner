@@ -1215,7 +1215,9 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				}),
 				adapter,
 			});
-			const matches = (expr: ReturnType<typeof outerRef>): WhereIntent => ({
+			const matches = (
+				expr: Extract<WhereIntent, { kind: 'expression' }>['expr'],
+			): WhereIntent => ({
 				kind: 'expression',
 				expr,
 				operator: 'eq',
@@ -1389,7 +1391,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			);
 
 			it('has the type of its own query through a join and two levels', () => {
-				const same = (name: string) =>
+				const same = <const N extends string>(name: N) =>
 					op('=', exprRef(name), param(labels)).as('v');
 				expect(
 					read(
@@ -1417,7 +1419,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 					links: { id, tags: array('bool[]') },
 					notes: { id },
 				});
-				const nested = (name: string) =>
+				const nested = (name: 'docs.tags' | 'links.tags') =>
 					read(
 						outer
 							.select('docs')
@@ -2231,7 +2233,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		// case uses '*'.
 		it.each(configs)('T2 qualified-star-field-refused (%s)', (_name, o) => {
 			expect(() => projected(o, fields('tags', 'tags.*'))).toThrow(
-				"Declared column 'tags.tags.*' is absent from the physical model.",
+				"Table 'tags' has no column 'tags.*'.",
 			);
 		});
 		it.each(configs)(
@@ -2246,9 +2248,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 						})
 						.columns([exprRef('joined.*')])
 						.dump(),
-				).toThrow(
-					"Declared column 'users.*' is absent from the physical model.",
-				);
+				).toThrow("Table 'users' has no column '*'.");
 			},
 		);
 		it.each(configs)('T2 star-one-column (%s)', (_name, o) => {
@@ -3453,8 +3453,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				error:
-					"Local relation 'recent' does not project expression column 'nope'.",
+				error: "CTE 'recent' does not project column 'nope'.",
 			},
 		],
 		[
@@ -3522,8 +3521,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				error:
-					"Local relation 'recent_1' does not project expression column 'name'.",
+				error: "CTE 'recent' does not project column 'name'.",
 			},
 		],
 		[

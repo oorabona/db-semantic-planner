@@ -1181,6 +1181,41 @@ WHERE EXISTS (
 
 *(3 rows — only departments that have at least one active employee)*
 
+`some(relation, condition)`, `none(…)` and `every(…)` write the same test with a condition of several columns or a
+nested quantifier. This keeps the departments that pay one of their employees more than their own budget:
+
+```nql
+departments | where some(employees as e, e.salary > budget)
+```
+
+Each name in the condition reads one row, and its first word says which one:
+
+| First word | Row |
+|---|---|
+| an alias | the row of the nearest quantifier with that alias, before a table or a relation of the same name |
+| the name of a table or a binding with a row around the condition | the nearest row of it without an alias; if its only row has an alias, that row |
+| anything else, in a quantifier without an alias | the related row |
+| anything else, in a quantifier with an alias | the row the quantifier starts from |
+
+What follows the first word is a column, or relations and a column: `e.department.name`. In the last two rows of the
+table the name can also start with a relation, `department.name`.
+
+- In a quantifier without an alias, the first word is the related row's own table, or else one of its relations, or else
+  the name of a table around it.
+- In a quantifier with an alias, `e.badges.name` follows the relation `badges` and `badges.name` is the table `badges`.
+  Where quantifiers are nested, the nearest one decides.
+- A quantifier inside another one starts from the row the outer one reached, and it can name every row around it. In a
+  subquery, a quantifier can also name the rows around the subquery.
+- As in SQL, an alias takes the place of the table's name. Where several rows of a table have an alias and none is
+  without one, the name of the table is refused, and the error lists the aliases, or asks for
+  different ones where two rows share an alias. Where the only row of the table has an
+  alias, SQL refuses the name and NQL reads that row: in
+  `departments | where some(employees as e, employees.salary > 10)`, `employees.salary` is `e.salary`.
+- In a quantifier with an alias, the right side of a comparison and the members of an `in (…)` list can be columns too.
+  In a quantifier without one, only `alias.column`, with the alias of an outer quantifier, is a column there. It is a
+  column of one row: a relation path stays on the left. `like` patterns, `between` bounds and JSON values are data.
+- The condition tests one related row at a time, so an aggregate such as `count(*)` is refused there.
+
 ---
 
 ## Set Operations
@@ -1363,6 +1398,15 @@ recent_users | select username, createdAt
 
 - CTE names are reserved: they act as table references in the outer query
 - Duplicate CTE names are a semantic error
+- A CTE cannot take the name that an earlier statement of the same program is bound to. Rename one of the two, with every use of it, to a name that no table and no other query has. With two tables `products` and `archive` that both have `id` and `price`, this program is refused, because `src` names two queries:
+
+  ```text
+  products | where price > 9 | select id, price | bind src
+  insert into archive from src | select id | bind added
+  with src as (added | select id) src | select id
+  ```
+
+  With `with copied as (added | select id) copied | select id` as the last line, `dbsp repl` accepts it when it gets the three lines as one program: in one `--eval`, or in an `--input` file with ` \` at the end of the first two lines. With `--db`, add `!` at the end to run the write. `orm.nql` supports no `with` after a write.
 - A set operation (`| union`, `| intersect`, `| except`) as a CTE body or as the outer query of a `with` is not supported yet (#1080): `compile()` reports it with the code `ERR-NOTYET-001` and the fields `construct`, `position` and `issue`, and `orm.nql` throws `NotYetSupportedError`
 - `with` is now a **reserved keyword** — identifiers named `with` require quoting
 
@@ -1967,7 +2011,7 @@ if (!nonProjectedColumn.includes("Column 'email' is not projected by NQL binding
 Constraints to rely on:
 
 - Every non-final statement in a multi-statement tag template must end with `| bind <name>`.
-- Binding names must be unique within one NQL program.
+- Binding names must be unique within one NQL program, and a later `with` clause cannot reuse one.
 - A bound mutation must include `| select ...` / `RETURNING` so it produces a referenceable result.
 - Later statements may reference only columns projected by the bound query or mutation.
 - Bound mutation rows are materialized for later statements as standard SQL CTEs: runtime rows use `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false UNION ALL VALUES (...)`, while compile-only empty bindings use only the typed `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false` branch. Column types come from the model schema, so the CTE is correctly typed even with zero rows. They are not PostgreSQL writable CTEs.

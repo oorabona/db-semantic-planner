@@ -19,7 +19,6 @@ import {
 	type OffsetWindowIntent,
 	type ParamIntent,
 	type PseudoColumnTraversal,
-	type QueryIntent,
 	type RankingWindowIntent,
 	type SelectIntent,
 	type WindowFunction,
@@ -50,7 +49,7 @@ import type {
 	NqlUnaryExpression,
 	NqlWindowExpression,
 } from '../parser/ast.js';
-import { compileNestedQuery } from './compile-query.js';
+import { compileSubquery } from './compile-query.js';
 import {
 	assertNoBindingRelationConstruct,
 	assertNoBindingRelationPath,
@@ -571,7 +570,7 @@ function compileSelectExpression(
 	if (expr.type === 'subquery') {
 		return {
 			kind: 'subquery',
-			query: compileNestedQuery(expr.query, ctx, fns) as QueryIntent,
+			query: compileSubquery(expr.query, ctx, fns),
 			...(exprItem.alias !== undefined && { as: exprItem.alias }),
 		};
 	}
