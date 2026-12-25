@@ -473,9 +473,10 @@ f | where renamed = ${value} | select id`.all(),
 
 	it('compares an output that both parts of recursive() cast', async () => {
 		const scoped = await orm;
-		const known = (column: string) => cast(exprRef(column), 'jsonb').as('doc');
+		const known = <const C extends string>(column: C) =>
+			cast(exprRef(column), 'jsonb').as('doc');
 		// Returns jsonb, which the compiler does not know.
-		const opaque = (column: string) =>
+		const opaque = <const C extends string>(column: C) =>
 			fn('jsonb_strip_nulls', exprRef(column)).as('doc');
 		const walk = (base: typeof known, step: typeof known) =>
 			scoped
@@ -489,7 +490,7 @@ f | where renamed = ${value} | select id`.all(),
 						])
 						.where(inArray('id', [1, 4])),
 					step: scoped
-						.select('walk' as 'docs')
+						.select('walk' as never)
 						.columns([
 							'id',
 							step('doc'),
