@@ -169,6 +169,7 @@ export function compileMutationPipeline(
 	},
 ): { mutation: MutationIntent; returning?: readonly string[] } {
 	ctx.currentFromTable = pipeline.mutation.table;
+	ctx.currentFromWritten = false;
 
 	let mutation = compileMutation(pipeline.mutation, ctx, fns, bindings);
 	if (mutation.type === 'insert_from' || mutation.type === 'upsert_from') {
@@ -215,6 +216,7 @@ export function compileMutationPipeline(
 	// so source validation and alias sources resolve against the emitted
 	// table (#217).
 	ctx.currentFromTable = pipeline.mutation.table;
+	ctx.currentFromWritten = true;
 
 	// Extract RETURNING from select clauses
 	let returning: readonly string[] | undefined;
@@ -300,7 +302,7 @@ function compileInsert(
 	const values = insert.rows.map((row) => {
 		const rowValues: Record<string, unknown> = {};
 		for (const assignment of row) {
-			ctx.validator?.validateColumn(insert.table, assignment.column);
+			ctx.validator?.validatePhysicalColumn(insert.table, assignment.column);
 			assignMutationValue(
 				rowValues,
 				assignment.column,
@@ -366,10 +368,11 @@ function compileUpdate(
 	fns: CompilerFns,
 ): UpdateIntent {
 	ctx.currentFromTable = update.table;
+	ctx.currentFromWritten = true;
 	ctx.validator?.validateTable(update.table);
 	const set: Record<string, unknown> = {};
 	for (const assignment of update.assignments) {
-		ctx.validator?.validateColumn(update.table, assignment.column);
+		ctx.validator?.validatePhysicalColumn(update.table, assignment.column);
 		assignMutationValue(set, assignment.column, assignment.value, ctx, fns);
 	}
 
@@ -402,6 +405,7 @@ function compileDelete(
 	fns: CompilerFns,
 ): DeleteIntent {
 	ctx.currentFromTable = del.table;
+	ctx.currentFromWritten = true;
 	ctx.validator?.validateTable(del.table);
 	if (del.where) {
 		return {
@@ -430,15 +434,16 @@ function compileUpsert(
 	fns: CompilerFns,
 ): UpsertIntent {
 	ctx.currentFromTable = upsert.table;
+	ctx.currentFromWritten = true;
 	ctx.validator?.validateTable(upsert.table);
 	const values: Record<string, unknown> = {};
 	for (const assignment of upsert.assignments) {
-		ctx.validator?.validateColumn(upsert.table, assignment.column);
+		ctx.validator?.validatePhysicalColumn(upsert.table, assignment.column);
 		assignMutationValue(values, assignment.column, assignment.value, ctx, fns);
 	}
 
 	for (const col of upsert.conflictColumns) {
-		ctx.validator?.validateColumn(upsert.table, col);
+		ctx.validator?.validatePhysicalColumn(upsert.table, col);
 	}
 
 	return {
@@ -471,7 +476,7 @@ function compileUpsertFrom(
 	}
 	// Validate conflict columns against the target table schema
 	for (const col of upsertFrom.conflictColumns) {
-		ctx.validator?.validateColumn(upsertFrom.table, col);
+		ctx.validator?.validatePhysicalColumn(upsertFrom.table, col);
 	}
 	ctx.currentFromTable = upsertFrom.source;
 
@@ -559,7 +564,7 @@ function extractReturningItems(
 			if (field) {
 				const aliased = item.alias !== undefined;
 				if (ctx.currentFromTable) {
-					ctx.validator?.validateColumn(ctx.currentFromTable, field);
+					ctx.validator?.validatePhysicalColumn(ctx.currentFromTable, field);
 				}
 				const output = item.alias ?? field;
 				if (outputs.has(output)) {

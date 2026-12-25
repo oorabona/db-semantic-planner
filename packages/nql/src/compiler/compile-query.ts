@@ -108,6 +108,7 @@ export function compileNestedQuery(
 ): QueryIntent | SetOperationIntent {
 	const savedContext = {
 		currentFromTable: ctx.currentFromTable,
+		currentFromWritten: ctx.currentFromWritten,
 		currentRelationTarget: ctx.currentRelationTarget,
 		quantifiers: ctx.quantifiers,
 		currentHavingAliases: ctx.currentHavingAliases,
@@ -126,6 +127,7 @@ export function compileNestedQuery(
 		return fns.compileQuery(query, ctx);
 	} finally {
 		ctx.currentFromTable = savedContext.currentFromTable;
+		ctx.currentFromWritten = savedContext.currentFromWritten;
 		ctx.currentRelationTarget = savedContext.currentRelationTarget;
 		ctx.quantifiers = savedContext.quantifiers;
 		ctx.currentHavingAliases = savedContext.currentHavingAliases;
@@ -1150,6 +1152,7 @@ function compileQueryInternal(
 	const isBindingSource =
 		bindingSource !== undefined || isBindingTable(ctx, query.table);
 	ctx.currentFromTable = query.table;
+	ctx.currentFromWritten = false;
 	ctx.validator?.validateTable(query.table);
 	if (isBindingSource) {
 		validateBindingFinalQuery(query, ctx);

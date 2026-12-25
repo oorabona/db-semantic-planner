@@ -178,6 +178,23 @@ update employees set level = 9 where id = 2 | select upper(name) as n`,
 		expect(await rows()).toEqual([{ ...SEED[0], name: 'b' }, SEED[1]]);
 	});
 
+	it('writes the table when a binding has its name (#2045)', async () => {
+		const { db } = await watchedOrm();
+		// A subquery of the condition reads the binding, as PostgreSQL reads the
+		// CTE: only bob has a level above 5, and both rows have one above 0.
+		const updated = db.nql`employees | where level > 5 | select id | bind employees
+update employees set name = 'z' where level > 0 and id in (employees) | select id, name`;
+		expect(await updated.all()).toEqual([{ id: 2, name: 'z' }]);
+		expect(await rows()).toEqual([SEED[0], { ...SEED[1], name: 'z' }]);
+		const deleted = db.nql`employees | where level > 5 | select id | bind employees
+delete from employees where name = 'ann' | select id`;
+		expect(deleted.dump().sql).toBe(
+			'WITH employees AS (SELECT employees.id FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) DELETE FROM nql_mutation_returning_e2e.employees WHERE employees.name = $2 RETURNING employees.id AS id',
+		);
+		expect(await deleted.all()).toEqual([{ id: 1 }]);
+		expect(await rows()).toEqual([{ ...SEED[1], name: 'z' }]);
+	});
+
 	it('computes an expression from the bound rows of the mutation', async () => {
 		const { db } = await watchedOrm();
 		const program = db.nql`update employees set name = 'b' where id = 1 | select id, name | bind written

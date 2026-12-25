@@ -566,7 +566,7 @@ export function validateColumnForTable(
 	column: string,
 ): void {
 	if (table === undefined || column === '*') return;
-	if (isBindingTable(ctx, table)) {
+	if (!writtenRow(ctx, table) && isBindingTable(ctx, table)) {
 		const columns = bindingColumns(ctx, table);
 		if (columns === undefined) return;
 		if (!columns.some((c) => c === column)) {
@@ -578,7 +578,9 @@ export function validateColumnForTable(
 		}
 		return;
 	}
-	ctx.validator?.validateColumn(table, column);
+	if (writtenRow(ctx, table))
+		ctx.validator?.validatePhysicalColumn(table, column);
+	else ctx.validator?.validateColumn(table, column);
 }
 
 /**
@@ -1024,8 +1026,13 @@ export function validateWhereField(ctx: CompilerContext, field: string): void {
 	const table = ctx.currentFromTable;
 	if (table === undefined) return;
 	if (!isPath) validateColumnForTable(ctx, table, field);
-	else if (isBindingTable(ctx, table))
+	else if (!writtenRow(ctx, table) && isBindingTable(ctx, table))
 		assertNoBindingRelationPath(ctx, table, field);
+}
+
+/** `table` is the row that the current write writes, not a binding of its name. */
+function writtenRow(ctx: CompilerContext, table: string): boolean {
+	return ctx.currentFromWritten === true && ctx.currentFromTable === table;
 }
 
 /**
