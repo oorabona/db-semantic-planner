@@ -13,9 +13,13 @@ import {
 	eq,
 	every,
 	exprRef,
+	gte,
+	inSubquery,
+	lt,
 	param,
 	ref,
 	schema,
+	subquery,
 } from '@dbsp/core';
 import type { WhereIntent } from '@dbsp/types';
 import type pg from 'pg';
@@ -1558,6 +1562,20 @@ describe('a period through a relation tests one related row (#2011)', () => {
 			rows: [{ id: 2 }],
 		},
 		{
+			label: 'two comparisons joined by and, each on its own related row',
+			nql: "employees | where purchases.placed_at >= '2024-01-01' and purchases.placed_at < '2024-04-01' | select id",
+			sql: `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND orders_exists_0.placed_at >= $1) AND EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_1 WHERE employees.id = orders_exists_1.employee_id AND orders_exists_1.placed_at < $2)`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 1 }, { id: 2 }],
+		},
+		{
+			label: 'the same comparisons in a quantifier, on one related row',
+			nql: "employees | where some(purchases, placed_at >= '2024-01-01' and placed_at < '2024-04-01') | select id",
+			sql: `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')})`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 2 }],
+		},
+		{
 			label: 'a path of two relations',
 			nql: "departments | where staff.purchases.placed_at in '2024-Q1' | select id",
 			sql: `SELECT departments.id FROM ${PERIOD}.departments WHERE EXISTS (SELECT 1 FROM ${PERIOD}.employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_1 WHERE employees_exists_0.id = orders_exists_1.employee_id AND ${inQuarter('orders_exists_1')}))`,
@@ -1595,7 +1613,11 @@ describe('a period through a relation tests one related row (#2011)', () => {
 		const { adapter, sent } = await watchedPool();
 		const observed: unknown[] = [];
 		const hooks = createHookManager()
-			.beforeQuery((ctx) => ({ ...ctx, intent: structuredClone(ctx.intent) }))
+			// The copy also narrows the read, so only a read of the copy sends its limit.
+			.beforeQuery((ctx) => ({
+				...ctx,
+				intent: { ...structuredClone(ctx.intent), limit: 1 },
+			}))
 			.observeAfterQuery((ctx) => {
 				observed.push(ctx.intent.where);
 			});
@@ -1606,7 +1628,7 @@ describe('a period through a relation tests one related row (#2011)', () => {
 		}).withSchema(PERIOD);
 		const rows =
 			await db.nql`employees | where purchases.placed_at in '2024-Q1' | select id`.all();
-		const sql = `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')})`;
+		const sql = `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')}) LIMIT 1`;
 		expect(byId(rows)).toEqual([{ id: 2 }]);
 		expect(sent).toEqual([['query', sql, ['2024-01-01', '2024-04-01']]]);
 		// The observer's copy of the read still says one row.
@@ -1669,33 +1691,90 @@ describe('a period through a relation tests one related row (#2011)', () => {
 		expect(sent).toEqual([['query', sql, ['2024-01-01', 10]]]);
 	});
 
-	it('refuses a oneRow condition whose columns are reached through different paths', async () => {
+	const placedFrom = {
+		kind: 'comparison',
+		field: 'purchases.placed_at',
+		operator: 'gte',
+		value: '2024-01-01',
+	} as const;
+
+	it('keeps a oneRow condition whole when a second where narrows a mutation', () => {
+		const db = createOrm({
+			schema: periodDefinition,
+			adapter: createPgAdapter(new Pool()),
+		}).withSchema(PERIOD);
+		const { sql, params } = db
+			.delete('employees')
+			.where(
+				oneRow(placedFrom, {
+					...placedFrom,
+					operator: 'lt',
+					value: '2024-04-01',
+				}),
+			)
+			.where({ kind: 'comparison', field: 'id', operator: 'eq', value: 1 })
+			.dump();
+		expect(sql).toBe(
+			`DELETE FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')}) AND employees.id = $3`,
+		);
+		expect(params).toEqual(['2024-01-01', '2024-04-01', 1]);
+	});
+
+	const REFUSED =
+		'A oneRow condition needs comparisons on columns named through the same relation path; write some(relation, condition) to test several conditions on one related row.';
+
+	it.each([
+		{
+			label: 'columns reached through different paths',
+			where: (): WhereIntent =>
+				oneRow(placedFrom, {
+					kind: 'comparison',
+					field: 'department.name',
+					operator: 'eq',
+					value: 'd1',
+				}),
+		},
+		{
+			label: 'a condition that is not a comparison',
+			where: (): WhereIntent =>
+				oneRow(placedFrom, {
+					kind: 'in',
+					field: 'purchases.id',
+					values: [10],
+				} as WhereIntent),
+		},
+		{
+			label: 'an IN sub-query the planner rewrites',
+			where: (): WhereIntent =>
+				oneRow(
+					placedFrom,
+					inSubquery('id', subquery('orders').select('employee_id')),
+				),
+		},
+		{
+			label: 'typed column references',
+			where: (db: { tables: Record<string, any> }): WhereIntent =>
+				oneRow(
+					gte(db.tables.employees.purchases.placed_at, '2024-01-01'),
+					lt(db.tables.employees.purchases.placed_at, '2024-04-01'),
+				),
+		},
+		{
+			label: 'no condition, under every',
+			where: (): WhereIntent => ({
+				kind: 'relationFilter',
+				relation: 'purchases',
+				mode: 'every',
+				where: oneRow(),
+			}),
+		},
+	])('refuses a oneRow condition with $label, and sends nothing', async (c) => {
 		const { adapter, sent } = await watchedPool();
 		const db = createOrm({ schema: periodDefinition, adapter }).withSchema(
 			PERIOD,
 		);
-		const query = db
-			.select('employees')
-			.columns(['id'])
-			.where(
-				oneRow(
-					{
-						kind: 'comparison',
-						field: 'purchases.placed_at',
-						operator: 'gte',
-						value: '2024-01-01',
-					},
-					{
-						kind: 'comparison',
-						field: 'department.name',
-						operator: 'eq',
-						value: 'd1',
-					},
-				),
-			);
-		await expect(query.all()).rejects.toThrow(
-			'A oneRow condition needs conditions on columns reached through the same relation path; write some(relation, condition) to test several conditions on one related row.',
-		);
+		const query = db.select('employees').columns(['id']).where(c.where(db));
+		await expect(query.all()).rejects.toThrow(REFUSED);
 		expect(sent).toEqual([]);
 	});
 });

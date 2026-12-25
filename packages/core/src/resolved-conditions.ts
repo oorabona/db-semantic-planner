@@ -1476,7 +1476,9 @@ export function resolveConditionContext(
 		const vacuous =
 			quantifier === 'every' &&
 			(!nested ||
-				(nested.kind === 'and' && nested.conditions.length === 0) ||
+				(nested.kind === 'and' &&
+					!nested.oneRow &&
+					nested.conditions.length === 0) ||
 				(testsNothing(nested) &&
 					path.hops.some((_, i) => recursiveDirection(path, i))));
 		const subqueryScope = `where-relation-${scopeIndex++}`;
@@ -1979,8 +1981,8 @@ export function resolveConditionContext(
 		// Where the name of a condition of a `oneRow` condition leads: the row it
 		// starts from, the relations it follows and the column it ends on.
 		const reach = (child: WhereIntent) => {
-			if (!('field' in child) || (child as { readonly pathRef?: true }).pathRef)
-				return undefined;
+			// Comparisons naming their column; a typed column reference is refused.
+			if (child.kind !== 'comparison' || child.pathRef) return undefined;
 			if (child.row !== undefined || child.rowByName) {
 				const read = rowOf(child.field, child, current, ranges, enclosing);
 				return {
@@ -1992,6 +1994,7 @@ export function resolveConditionContext(
 			const parts = child.field.split('.');
 			const havingAlias =
 				aliasActive(ranges) && mode!.havingAliases!.has(child.field);
+			// A group's aggregate and an include filter open no relation path.
 			if (havingAlias || mode?.include || parts.length === 1)
 				return { range: current, relations: [], column: child.field };
 			const found = matchQualifier(parts[0]!, ranges, false);
@@ -2015,7 +2018,7 @@ export function resolveConditionContext(
 				)
 			)
 				throw new Error(
-					'A oneRow condition needs conditions on columns reached through the same relation path; write some(relation, condition) to test several conditions on one related row.',
+					'A oneRow condition needs comparisons on columns named through the same relation path; write some(relation, condition) to test several conditions on one related row.',
 				);
 			if (first.relations.length === 0) return undefined;
 			const lead = carrier.conditions[0] as FieldNode;

@@ -364,8 +364,9 @@ export interface WhereAndIntent {
 	 * One row holds all of the conditions: where their columns are reached
 	 * through a relation, one related row meets every one of them. NQL sets it
 	 * on the two bounds of a period; by hand, write `some(relation, condition)`.
-	 * Every condition must be on a column reached through the same relation
-	 * path, or the condition is refused.
+	 * Every condition must be a comparison naming its column, all through the
+	 * same relation path, or the condition is refused; with no relation path
+	 * it is a plain `and`.
 	 */
 	readonly oneRow?: true;
 }

@@ -17,7 +17,8 @@ export function andWhere(
 	if (previous === undefined) return next;
 	// Extend an existing AND instead of nesting it, so a long chain of calls
 	// stays one level deep for the recursive resolvers.
-	return previous.kind === 'and'
+	// A `oneRow` condition stays whole: its conditions hold on one related row.
+	return previous.kind === 'and' && !previous.oneRow
 		? { kind: 'and', conditions: [...previous.conditions, next] }
 		: { kind: 'and', conditions: [previous, next] };
 }

@@ -469,6 +469,17 @@ describe('every level of the hierarchy is tested', () => {
 	});
 });
 
+it('refuses a oneRow condition that tests nothing under every on a recursive relation (#2011)', () => {
+	const tested = quantified('every', 'allReports', {
+		kind: 'and',
+		oneRow: true,
+		conditions: [{ kind: 'and', conditions: [] }],
+	});
+	expect(() => orm.select('employees').where(tested).dump()).toThrow(
+		'A oneRow condition needs comparisons on columns named through the same relation path; write some(relation, condition) to test several conditions on one related row.',
+	);
+});
+
 describe('cycles, filters and paths', () => {
 	it('A9: no row of a cycle is its own descendant', async () => {
 		await load([
