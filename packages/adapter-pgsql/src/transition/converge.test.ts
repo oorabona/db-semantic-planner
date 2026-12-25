@@ -926,11 +926,10 @@ describe('migratePgInternal refusal boundary', () => {
 				executeRaw: async (sql: string) => {
 					if (sql.includes("current_setting('search_path')"))
 						return [{ search_path: 'public' }];
-					if (sql.includes('SELECT pg_catalog.to_regclass'))
-						return [{ exists: true }];
-					if (sql.includes('FROM pg_catalog.pg_constraint c'))
+					if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 						return [
 							{
+								place: '0',
 								name: 'positive',
 								expression: 'CHECK ((score > 0))',
 								validated: true,
@@ -998,11 +997,10 @@ describe('migratePgInternal refusal boundary', () => {
 				executeRaw: async (sql: string) => {
 					if (sql.includes("current_setting('search_path')"))
 						return [{ search_path: 'public' }];
-					if (sql.includes('SELECT pg_catalog.to_regclass'))
-						return [{ exists: true }];
-					if (sql.includes('FROM pg_catalog.pg_constraint c'))
+					if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 						return [
 							{
+								place: '0',
 								name: 'positive',
 								expression: 'CHECK ((score > 0))',
 								validated: true,
@@ -1096,11 +1094,10 @@ describe('migratePgInternal refusal boundary', () => {
 				executeRaw: async (sql: string) => {
 					if (sql.includes("current_setting('search_path')"))
 						return [{ search_path: 'public' }];
-					if (sql.includes('SELECT pg_catalog.to_regclass'))
-						return [{ exists: true }];
-					if (sql.includes('FROM pg_catalog.pg_constraint c'))
+					if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 						return [
 							{
+								place: '0',
 								name: 'positive',
 								expression: 'CHECK ((score > 0))',
 								validated: true,

@@ -632,8 +632,12 @@ A call sends more queries when:
 The time of a call has two parts, which dbsp does not report apart: its own work, and the work of
 your [application steps](#application-steps). To see them, time the whole call, and add up the time
 spent inside each `inspect` and `apply` you wrote; the rest is dbsp. That rest includes what dbsp
-does for the steps: a few queries for each one, and about 19 queries for each table whose CHECKs an
-`assert` [owns](#owned-surfaces), because it reads these CHECKs one table at a time.
+does for the steps. A check reads the ledger records of all steps with one query, so a recorded `once`
+adds none of its own. Each `assert` that it inspects adds a few queries, plus those of your `inspect`.
+The CHECKs that an `assert` [owns](#owned-surfaces) are compared together, whatever the number of
+tables: about 20 to 35 more queries for that step when PostgreSQL accepts every expression. An apply
+that runs a step reads the ledger for each step, and its owned CHECKs one table at a time, about 20
+queries per table.
 
 If PostgreSQL stops the comparison for another reason, such as a timeout or a cancellation, the call
 fails at once. When the expressions were sent together, the error says how many expression texts were

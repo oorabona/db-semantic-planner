@@ -9,11 +9,16 @@ import type { LedgerAddress, LedgerHome, LedgerPayload } from '@dbsp/types';
 import type { PoolClient, QueryConfig } from 'pg';
 import {
 	type OwnedCheckState,
+	type RenderedOwnedTableCheck,
+	renderOwnedChecksInScratchScope,
 	renderOwnedTableChecksInScratchScope,
 } from '../expression-canonicalizer.js';
 import { createPgAdapter, type PgRollbackOnlyScope } from '../pgsql-adapter.js';
 import { lostPgCheckout, queryPgCheckout } from '../pool-checkout.js';
-import { readPgLedgerAddressChain } from './chain-reader.js';
+import {
+	pgLedgerAddressChainRead,
+	readPgLedgerAddressChain,
+} from './chain-reader.js';
 import type { TransitionJournalQueryable } from './journal.js';
 import {
 	acquirePgLedgerLocks,
@@ -30,6 +35,7 @@ import {
 	rollbackPgOutcomeGroup,
 	setPgTransitionLockTimeout,
 } from './outcome-protocol.js';
+import { pgPhaseReads } from './phase-reads.js';
 
 /** The intentionally narrow query facade passed to application callbacks. */
 export interface PgApplicationStepTx {
@@ -566,7 +572,7 @@ async function withPgApplicationStepTx<T>(
 	return result;
 }
 
-async function controller(client: PoolClient) {
+async function controller(client: TransitionJournalQueryable) {
 	const row = (
 		await client.query(
 			'SELECT current_user AS current_user, current_user::regrole::oid::text AS current_user_oid',
@@ -579,10 +585,11 @@ async function controller(client: PoolClient) {
 }
 
 async function admission(
-	client: PoolClient,
+	client: TransitionJournalQueryable,
 	database: string,
 	schema: string,
 	step: PgMigrateApplicationStep,
+	readController = () => controller(client),
 ) {
 	const stepAddress = address(database, schema, step.id);
 	const chain = await readPgLedgerAddressChain(
@@ -627,7 +634,7 @@ async function admission(
 			'application step once digest changed',
 		);
 	const currentController =
-		projection.stableState === 'managed' ? await controller(client) : undefined;
+		projection.stableState === 'managed' ? await readController() : undefined;
 	if (projection.stableState === 'managed') {
 		if (
 			!currentController ||
@@ -741,7 +748,7 @@ async function renderPgApplicationStepOwnedChecks(
 	schema: string,
 	step: PgMigrateAssertStep,
 	checks: readonly PgApplicationStepResolvedOwnedCheck[],
-	configureScope: boolean,
+	planning: boolean,
 ): Promise<PgApplicationStepOwnedState> {
 	if (checks.length === 0) return { checks: [] };
 	try {
@@ -751,7 +758,7 @@ async function renderPgApplicationStepOwnedChecks(
 		});
 		const statesByPhysicalTable = await adapter.withScratchScope(
 			async (scope) => {
-				if (configureScope) {
+				if (planning) {
 					const session = scratchScopeSession(scope);
 					await setPgApplicationStepSearchPath(session, schema);
 					await setPgTransitionLockTimeout(session, step.lockTimeoutMs);
@@ -773,20 +780,47 @@ async function renderPgApplicationStepOwnedChecks(
 					string,
 					Map<string, PgOwnedCheckState>
 				>();
-				for (const [physicalTable, tableChecks] of byTable) {
-					const rendered = await renderOwnedTableChecksInScratchScope(scope, {
-						schema,
-						physicalTable,
-						checks: tableChecks.map((check) => ({
-							physicalName: check.physicalName,
-							expression: check.expression,
-						})),
-						tempPrefix: `dbsp_owned_check_${randomUUID().replaceAll('-', '')}`,
-					});
+				const requested = (
+					own: readonly PgApplicationStepResolvedOwnedCheck[],
+				) =>
+					own.map((check) => ({
+						physicalName: check.physicalName,
+						expression: check.expression,
+					}));
+				const tempPrefix = () =>
+					`dbsp_owned_check_${randomUUID().replaceAll('-', '')}`;
+				const keep = (
+					physicalTable: string,
+					rendered: readonly RenderedOwnedTableCheck[],
+				) =>
 					renderedByPhysicalTable.set(
 						physicalTable,
 						new Map(rendered.map((state) => [state.physicalName, state.state])),
 					);
+				if (planning) {
+					const tables = [...byTable].map(([physicalTable, own]) => ({
+						physicalTable,
+						checks: requested(own),
+					}));
+					const rendered = await renderOwnedChecksInScratchScope(
+						scope,
+						schema,
+						tables,
+						tempPrefix(),
+					);
+					for (const [index, { physicalTable }] of tables.entries())
+						keep(physicalTable, rendered[index]!);
+					return renderedByPhysicalTable;
+				}
+				// The step has started: each table is read when it is its turn.
+				for (const [physicalTable, tableChecks] of byTable) {
+					const rendered = await renderOwnedTableChecksInScratchScope(scope, {
+						schema,
+						physicalTable,
+						checks: requested(tableChecks),
+						tempPrefix: tempPrefix(),
+					});
+					keep(physicalTable, rendered);
 				}
 				return renderedByPhysicalTable;
 			},
@@ -824,6 +858,7 @@ async function admitPgApplicationStepsDuringPlanning(
 		readonly client: PoolClient;
 		readonly database: string;
 		readonly schema: string;
+		readonly check?: boolean;
 	},
 	steps: readonly PgMigrateApplicationStep[],
 ): Promise<ReadonlySet<string>> {
@@ -834,12 +869,25 @@ async function admitPgApplicationStepsDuringPlanning(
 	try {
 		await beginPgOutcomeTransaction(input.client, 'BEGIN READ ONLY');
 		begun = true;
+		const together = pgPhaseReads(input.client, input.check === true, true);
+		await together?.ask(
+			steps.map((step) =>
+				pgLedgerAddressChainRead(
+					home(input.schema),
+					address(input.database, input.schema, step.id),
+				),
+			),
+		);
+		// The role cannot change here: no code of a step runs in this transaction.
+		let role: ReturnType<typeof controller> | undefined;
+		const readController = together && (() => (role ??= controller(together)));
 		for (const step of steps) {
 			const state = await admission(
-				input.client,
+				together ?? input.client,
 				input.database,
 				input.schema,
 				step,
+				readController,
 			);
 			if (step.kind === 'once' && !state.complete) pendingOnceIds.add(step.id);
 		}

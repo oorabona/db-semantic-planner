@@ -84,9 +84,7 @@ describe('owned CHECK rendering', () => {
 		const executeRaw = vi.fn(async (sql: string) => {
 			if (sql.includes("current_setting('search_path')"))
 				return [{ search_path: 'app, public' }];
-			if (sql.includes('SELECT pg_catalog.to_regclass'))
-				return [{ exists: true }];
-			if (sql.includes('FROM pg_catalog.pg_constraint c')) return [];
+			if (sql.includes('JOIN pg_catalog.pg_constraint c')) return [];
 			return [];
 		});
 		const scope = {
@@ -120,11 +118,10 @@ describe('owned CHECK rendering', () => {
 		const executeRaw = vi.fn(async (sql: string, parameters?: unknown[]) => {
 			if (sql.includes("current_setting('search_path')"))
 				return [{ search_path: 'app, public' }];
-			if (sql.includes('SELECT pg_catalog.to_regclass'))
-				return [{ exists: true }];
-			if (sql.includes('FROM pg_catalog.pg_constraint c'))
+			if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 				return [
 					{
+						place: '0',
 						name: 'present_check',
 						expression: 'CHECK ((state > 0))',
 						validated: true,
@@ -177,21 +174,22 @@ describe('owned CHECK rendering', () => {
 					return [{ definition: readBack.shift() }];
 				if (sql.includes("current_setting('search_path')"))
 					return [{ search_path: 'app, public' }];
-				if (sql.includes('SELECT pg_catalog.to_regclass'))
-					return [{ exists: true }];
-				if (sql.includes('FROM pg_catalog.pg_constraint c'))
+				if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 					return [
 						{
+							place: '0',
 							name: 'healthy_check',
 							expression: 'CHECK ((state > 0))',
 							validated: true,
 						},
 						{
+							place: '0',
 							name: 'not_valid_check',
 							expression: 'CHECK ((state > 0)) NOT VALID',
 							validated: false,
 						},
 						{
+							place: '0',
 							name: 'different_check',
 							expression: 'CHECK ((state < 0))',
 							validated: true,
