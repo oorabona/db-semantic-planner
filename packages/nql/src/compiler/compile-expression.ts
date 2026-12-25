@@ -53,6 +53,7 @@ import {
 	resolveFilterValue,
 	resolveNamedParam,
 	type ValuePosition,
+	writtenRow,
 } from './expression-utils.js';
 import type { CompilerContext, CompilerFns } from './types.js';
 
@@ -770,11 +771,13 @@ function compileRelationFilter(
 	const prevRelationTarget = ctx.currentRelationTarget;
 	// A nested quantifier starts from the table its enclosing quantifier
 	// reached; only the outermost one starts from the query's table, which
-	// may be a binding (#1828).
+	// may be a binding (#1828). The row that a write writes is its table's,
+	// even when a binding has the table's name (#2045).
 	const sourceTable = prevRelationTarget ?? ctx.currentFromTable;
 	const bindingRelation =
 		prevRelationTarget === undefined &&
 		ctx.currentFromTable &&
+		!writtenRow(ctx, ctx.currentFromTable) &&
 		relFilter.relation[0]
 			? resolveBindingRelationFilter(
 					ctx,

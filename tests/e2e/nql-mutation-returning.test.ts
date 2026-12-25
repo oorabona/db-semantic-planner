@@ -230,6 +230,26 @@ delete from employees where name = 'ann' | select id`;
 			{ ...SEED[1], name: 'y' },
 			{ id: 3, name: 'cy', level: 1 },
 		]);
+		// The binding names the key projected_id: the conflict key, the condition of
+		// the update and the returned columns are the table's.
+		const renamed = (text: string) =>
+			db.nql<{ id: number }>([
+				`employees | where level > 5 | select id as projected_id, name | bind employees\n${text}`,
+			] as unknown as TemplateStringsArray);
+		const guarded = renamed(
+			"upsert into employees on id set id = 1, name = 'x', level = 5 where level > 9 | select id",
+		);
+		expect(guarded.dump().sql).toBe(
+			'WITH employees AS (SELECT employees.id AS projected_id, employees.name FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) INSERT INTO nql_mutation_returning_e2e.employees (id, name, level) VALUES ($2, $3, $4) ON CONFLICT (id) DO UPDATE SET id = $5, name = $6, level = $7 WHERE employees.level > $8 RETURNING employees.id AS id',
+		);
+		expect(await guarded.all()).toEqual([]);
+		expect(() =>
+			renamed(
+				"update employees set name = 'x' where id = 1 | select projected_id",
+			).dump(),
+		).toThrow(
+			"NQL compilation failed: Column 'projected_id' does not exist on table 'employees'. Available columns: id, name, level",
+		);
 		// A relation path is read on the table, not refused as a path over a binding.
 		expect(() =>
 			run("delete from employees where posts.title = 'x' | select id").dump(),

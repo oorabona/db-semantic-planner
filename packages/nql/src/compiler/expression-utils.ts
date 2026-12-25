@@ -1051,7 +1051,8 @@ export function validateWhereField(ctx: CompilerContext, field: string): void {
 }
 
 /** `table` is the row that the current write writes, not a binding of its name. */
-function writtenRow(ctx: CompilerContext, table: string): boolean {
+/** Whether `table` names the row that the statement writes, not a binding. */
+export function writtenRow(ctx: CompilerContext, table: string): boolean {
 	return ctx.currentFromWritten === true && ctx.currentFromTable === table;
 }
 
