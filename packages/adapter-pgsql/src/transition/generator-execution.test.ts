@@ -2410,7 +2410,7 @@ describe('generator execution fixture shim', () => {
 			[
 				'AC4/format-differs',
 				chainOf(intentA),
-				{ format: 2, digest: intentA.digest },
+				{ format: 2, digest: 'b'.repeat(64) },
 				'format-differs',
 			],
 			[
@@ -2438,10 +2438,51 @@ describe('generator execution fixture shim', () => {
 			},
 		);
 
+		it("AC6/binding: records the stored step's digest on its creation claim, as stored (#1998)", async () => {
+			const { client, pool } = lendingPool();
+			madeBy([], client);
+			executePgAdmittedOperation.mockResolvedValue({
+				kind: 'executed-outcome',
+			});
+			const stored = { format: 1, digest: 'f'.repeat(64) };
+			const step = {
+				...replayStep('fresh:0', 0, stored),
+				classification: 'non-destructive' as const,
+			};
+
+			await expect(
+				executeGeneratorPlan(planInput(pool, [step]).input),
+			).resolves.toEqual({ outcome: 'completed' });
+			const admission = executePgAdmittedOperation.mock.calls[0]?.[1] as {
+				readonly operation: {
+					readonly request: { readonly plan: { readonly declared?: unknown } };
+				};
+			};
+			expect(admission.operation.request.plan.declared).toEqual(
+				pgCreationRecord(stored),
+			);
+		});
+
 		it('AC4/catalogue-still-refuses: a step without a digest is still refused by its catalogue check, without an entry (#1998)', async () => {
 			const { client, pool } = lendingPool();
 			madeBy('plan:0', client, chainOf(null));
 			const step = replayStep('plan:0', 0, null);
+			const mismatch = new Error('index definition differs');
+			replayReads.divergent.add(mismatch);
+			proofFails(step, mismatch);
+			const { attempt, input } = planInput(pool, [step]);
+			const result = await executeGeneratorPlan(input);
+			expect(result).toEqual({
+				outcome: 'execution-failed',
+				detail: refusal(attempt.executionId, step),
+			});
+			expect(executePgAdmittedOperation).not.toHaveBeenCalled();
+		});
+
+		it('AC4/catalogue-still-refuses: a step with the recorded digest is still refused by its catalogue check (#1998)', async () => {
+			const { client, pool } = lendingPool();
+			madeBy('plan:0', client, chainOf(intentA));
+			const step = replayStep('plan:0', 0, intentA);
 			const mismatch = new Error('index definition differs');
 			replayReads.divergent.add(mismatch);
 			proofFails(step, mismatch);

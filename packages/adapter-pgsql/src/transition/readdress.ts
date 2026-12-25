@@ -232,6 +232,18 @@ function generatedDeclaration(
 	};
 }
 
+/**
+ * The source declaration a re-address carries to its target. A creation record
+ * (the digest of a creation's intent) is no declaration, so it is not carried.
+ */
+function transferableDeclaration(
+	declaration: LedgerPayload | undefined,
+): LedgerPayload | undefined {
+	return recordedPgCreationDigest(declaration) === undefined
+		? declaration
+		: undefined;
+}
+
 export function rekeyDeclaration(
 	declaration: LedgerPayload | undefined,
 	target: LedgerAddress,
@@ -593,7 +605,7 @@ async function verifyPgTargetOnlyReaddressNoOp(
 						`readdress:${target.kind}:${target.name}`,
 					);
 					const recordedSourceTransfer = rekeyDeclaration(
-						sourceProjection.declaration,
+						transferableDeclaration(sourceProjection.declaration),
 						target,
 					);
 					if (
@@ -865,15 +877,11 @@ export async function executePgPersistedTableReaddress(
 				: claimId(pairId, 'source', member.source);
 			const targetClaimId = claimId(pairId, 'target', member.target);
 			const sourceProjection = projectLedgerChain(member.sourceChain);
-			const projectedDeclaration =
+			const sourceDeclared = transferableDeclaration(
 				sourceProjection.kind === 'projected-ledger-chain'
 					? sourceProjection.declaration
-					: undefined;
-			// A creation record (the digest of a creation's intent) is no declaration.
-			const sourceDeclared =
-				recordedPgCreationDigest(projectedDeclaration) === undefined
-					? projectedDeclaration
-					: undefined;
+					: undefined,
+			);
 			const targetDeclared = rekeyDeclaration(sourceDeclared, member.target);
 			const sourceIsRoot = sameLedgerAddress(member.source, source);
 			const postDdlProof = readdressMemberReadBack(

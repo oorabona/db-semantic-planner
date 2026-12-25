@@ -931,6 +931,20 @@ type ApplyHumanResult =
 	  };
 
 export function formatApplyHuman(result: ApplyHumanResult): string {
+	const unverified =
+		'result' in result && !('assessment' in result.result)
+			? (result.result.unverified ?? [])
+			: [];
+	return [
+		formatApplyOutcomeHuman(result),
+		...unverified.map(
+			(entry) =>
+				`step ${escapeDiagnosticText(entry.stepKey)}: not compared with the creation recorded at its address (${UNVERIFIED_REASON_TEXT[entry.reason]}); its identity and catalogue checks passed`,
+		),
+	].join('\n');
+}
+
+function formatApplyOutcomeHuman(result: ApplyHumanResult): string {
 	const line = `${escapeDiagnosticText(result.outcome)}: ${escapeDiagnosticText(result.runId)}`;
 	if (result.refusal) {
 		if ('address' in result.refusal)
@@ -964,14 +978,7 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 		const detail = result.result.assessment.reasons[0]?.detail;
 		return detail ? `${line}\n${escapeDiagnosticText(detail)}` : line;
 	}
-	const execution = result.result;
-	return [
-		formatGeneratorExecutionHuman(line, execution, result.runId),
-		...(execution.unverified ?? []).map(
-			(entry) =>
-				`step ${escapeDiagnosticText(entry.stepKey)}: not compared with the creation recorded at its address (${UNVERIFIED_REASON_TEXT[entry.reason]}); its identity and catalogue checks passed`,
-		),
-	].join('\n');
+	return formatGeneratorExecutionHuman(line, result.result, result.runId);
 }
 
 const UNVERIFIED_REASON_TEXT: Readonly<

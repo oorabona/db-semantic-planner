@@ -31,6 +31,7 @@ import type {
 import { ledgerAddressKey } from '@dbsp/types/internal';
 import type { Pool, PoolClient } from 'pg';
 import {
+	isStandaloneAutomaticForeignKeyIndex,
 	pgCreationRecord,
 	recordedPgCreationDigest,
 } from '../ddl/creation-digest.js';
@@ -457,17 +458,25 @@ async function alreadyAppliedCreation(
 		!isDeepStrictEqual(terminal.catalogueIdentity, live.catalogueIdentity)
 	)
 		return { kind: 'unproven' };
+	// A standalone automatic foreign key index records no digest: its
+	// catalogue check alone decides, without an entry.
+	const automatic = isStandaloneAutomaticForeignKeyIndex(step);
 	const recorded = recordedCreationDigest(chain.events, terminal);
 	const planned = step.creationDigest;
-	const unverified: CreationUnverifiedReason | undefined =
-		recorded === undefined
+	const unverified: CreationUnverifiedReason | undefined = automatic
+		? undefined
+		: recorded === undefined
 			? 'record-without-digest'
 			: planned === undefined
 				? 'plan-without-digest'
 				: recorded.format !== planned.format
 					? 'format-differs'
 					: undefined;
-	if (unverified === undefined && recorded?.digest !== planned?.digest)
+	if (
+		!automatic &&
+		unverified === undefined &&
+		recorded?.digest !== planned?.digest
+	)
 		return { kind: 'divergent', declarationDiffers: true };
 	try {
 		await prove((session) =>

@@ -467,4 +467,45 @@ describe('creations a replay skipped without comparing them (#1998)', () => {
 			].join('\n'),
 		);
 	});
+
+	it('AC7/lines: prints them after the refusal document of a withheld authority that followed the skip', () => {
+		expect(
+			formatApplyHuman({
+				outcome: 'destructive-authority-refused',
+				runId: 'run-3',
+				result: {
+					outcome: 'destructive-authority-refused',
+					detail: 'refused',
+					unverified: [{ stepKey: 'generator:0', reason: 'format-differs' }],
+				},
+				refusal: {
+					address: {
+						engine: 'postgresql',
+						database: 'app',
+						schema: 'public',
+						kind: 'column',
+						name: 'b',
+						scope: 'schema',
+					},
+					refusal: {
+						code: 'ERR-01',
+						cause: 'a destructive step needs authority',
+						state: 'recorded-plan',
+						withheldAuthority: 'destructive declaration authority',
+						resolvingCommand: 'dbsp apply --accept <id>',
+					},
+				},
+			}),
+		).toBe(
+			[
+				'destructive-authority-refused: run-3',
+				'refusal: a destructive step needs authority',
+				'address: {"engine":"postgresql","database":"app","schema":"public","kind":"column","name":"b","scope":"schema"}',
+				'state: recorded-plan',
+				'withheld authority: destructive declaration authority',
+				'resolving command: dbsp apply --accept <id>',
+				'step generator:0: not compared with the creation recorded at its address (recorded by another dbsp release); its identity and catalogue checks passed',
+			].join('\n'),
+		);
+	});
 });

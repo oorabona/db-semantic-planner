@@ -330,6 +330,14 @@ describe('validated managed-step manifests', () => {
 		expect(accepted.ok).toBe(true);
 		if (!accepted.ok) return;
 		expect(accepted.manifest.steps[0]?.creationDigest).toEqual(creationDigest);
+		// A step stored before creation digests decodes without the key, so the
+		// digest of a plan stored then is unchanged.
+		const earlier = validateNormalizedManagedStepManifest([addressedStep({})]);
+		expect(earlier.ok).toBe(true);
+		if (!earlier.ok) return;
+		expect(Object.keys(earlier.manifest.steps[0] ?? {})).not.toContain(
+			'creationDigest',
+		);
 		for (const malformed of [
 			{ format: 0, digest: 'a'.repeat(64) },
 			{ format: 1.5, digest: 'a'.repeat(64) },

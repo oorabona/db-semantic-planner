@@ -1059,6 +1059,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 						step: 'generator:0',
 						claim: 'intent',
 						lifecycle: 'adoption-refused',
+						digest: false,
 						attempts: 1,
 					},
 				],
@@ -1077,12 +1078,14 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 						step: 'generator:0:replacement-retire',
 						claim: 'retire-intent',
 						lifecycle: null,
+						digest: false,
 						attempts: 1,
 					},
 					{
 						step: 'generator:0:replacement-create',
 						claim: 'intent',
 						lifecycle: null,
+						digest: true,
 						attempts: 1,
 					},
 				],
@@ -1100,7 +1103,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				// The persisted plan records what the directive decided.
 				expect(
 					await rows(
-						`SELECT step->>'stepKey' AS step, step->>'claimKind' AS claim, step->'lifecycle'->>'kind' AS lifecycle, (SELECT count(*)::int FROM dbsp_meta.${DBSP_TRANSITION_JOURNAL_TABLE} j WHERE j.run_id = p.run_id) AS attempts FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step WHERE step->'address'->>'schema' = '${schema}' ORDER BY (step->>'order')::int, 1`,
+						`SELECT step->>'stepKey' AS step, step->>'claimKind' AS claim, step->'lifecycle'->>'kind' AS lifecycle, step ? 'creationDigest' AS digest, (SELECT count(*)::int FROM dbsp_meta.${DBSP_TRANSITION_JOURNAL_TABLE} j WHERE j.run_id = p.run_id) AS attempts FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step WHERE step->'address'->>'schema' = '${schema}' ORDER BY (step->>'order')::int, 1`,
 					),
 				).toEqual(steps);
 				expect(
@@ -2624,7 +2627,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			);
 		}
 
-		/** The constraints, sequences, tables and hstore of `schema`, and its ledger events. */
+		/** The constraints, sequences, tables and hstore of `schema`, its ledger events and the database's extension events. */
 		async function state(schema: string) {
 			const pool = await getTestPool();
 			const live = await pool.query(
@@ -2639,9 +2642,19 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			const events = await pool.query(
 				`SELECT count(*)::int AS events FROM ${quote(schema)}.dbsp_ledger_event`,
 			);
+			// An extension's ledger is the database's, not the schema's.
+			const ledger = await pool.query(
+				`SELECT to_regclass('dbsp_meta.dbsp_ledger_event') IS NOT NULL AS present`,
+			);
+			const databaseEvents = ledger.rows[0].present
+				? await pool.query(
+						`SELECT count(*)::int AS events FROM dbsp_meta.dbsp_ledger_event WHERE address_kind = 'extension'`,
+					)
+				: { rows: [{ events: 0 }] };
 			return {
 				live: live.rows.map((row) => row.fact as string),
 				events: events.rows[0].events as number,
+				databaseEvents: databaseEvents.rows[0].events as number,
 			};
 		}
 
@@ -2733,6 +2746,13 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				table(`id: { type: 'integer', primaryKey: true }, b: 'text'`),
 			],
 			[
+				'AC1/column-inline-unique',
+				'x',
+				`schema({ ${emp} })`,
+				`schema({ employees: { id: { type: 'integer', primaryKey: true }, code: 'text', kind: 'text', area: 'text', x: { type: 'text', unique: true } } })`,
+				`schema({ employees: { id: { type: 'integer', primaryKey: true }, code: 'text', kind: 'text', area: 'text', x: 'text' } })`,
+			],
+			[
 				'AC1/sequence-increment',
 				's',
 				`schema({ ${emp} })`,
@@ -2796,6 +2816,52 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 		);
 
+		it('AC5/automatic-index: keeps an automatic index read automatic and an authored one authored, and replays both without an entry', async () => {
+			const { schema } = await fixture();
+			const kids = (extra: string) =>
+				`kids: { id: { type: 'integer', primaryKey: true }, b: 'text', parent_id: ${extra} }`;
+			const parents = `parents: { id: { type: 'integer', primaryKey: true } }`;
+			expect(
+				(
+					await applySource(
+						schema,
+						`schema({ ${parents}, ${kids(`'integer'`)} })`,
+						true,
+					)
+				).outcome,
+			).toBe('completed');
+			const declaration = `schema({ ${parents}, ${kids(`ref('parents')`)} }, { kids: { indexes: [{ name: 'kids_b', columns: ['b'] }] } })`;
+			const planA = await applySource(schema, declaration, false);
+			expect(planA.outcome).toBe('confirmation-required');
+			expect((await applySource(schema, declaration, true)).outcome).toBe(
+				'completed',
+			);
+			const intents = await (await getTestPool()).query(
+				`SELECT address_name AS name, declared FROM ${quote(schema)}.dbsp_ledger_event
+				  WHERE address_kind = 'index' AND event_kind = 'intent' ORDER BY address_name`,
+			);
+			expect(
+				intents.rows.map((row) => [
+					row.name,
+					row.declared?.declaration?.automaticForeignKeyIndex ?? null,
+					Object.keys(row.declared ?? {}).sort(),
+				]),
+			).toEqual([
+				[
+					'idx_kids_parent_id',
+					true,
+					['declaration', 'postconditionVersion', 'targetBinding'],
+				],
+				['kids_b', null, ['creationDigest', 'creationDigestFormat']],
+			]);
+
+			expect(await replay(planA)).toEqual({
+				outcome: 'completed',
+				runId: planA.runId,
+				result: { outcome: 'completed' },
+			});
+		});
+
 		it('AC3/recreated-from-managed: compares a replay with the creation that re-created the object', async () => {
 			const { schema } = await fixture();
 			expect(
@@ -2806,8 +2872,10 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				sequence('incrementBy: 5'),
 				false,
 			);
+			// The first creation declares another increment: only the creation
+			// that re-created the object counts.
 			expect(
-				(await applySource(schema, sequence('incrementBy: 5'), true)).outcome,
+				(await applySource(schema, sequence('incrementBy: 1'), true)).outcome,
 			).toBe('completed');
 			await (await getTestPool()).query(`DROP SEQUENCE ${quote(schema)}.s`);
 			expect(

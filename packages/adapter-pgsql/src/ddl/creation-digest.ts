@@ -13,7 +13,11 @@ import type {
  */
 export const PG_CREATION_DIGEST_FORMAT = 1;
 
-function isStandaloneAutomaticForeignKeyIndex(
+/**
+ * A standalone automatic foreign key index step: it records no creation digest,
+ * and its replay is decided by its catalogue check alone.
+ */
+export function isStandaloneAutomaticForeignKeyIndex(
 	step: NormalizedManagedStep,
 ): boolean {
 	return (

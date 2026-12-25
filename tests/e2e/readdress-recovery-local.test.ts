@@ -648,13 +648,13 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 				),
 			).toEqual(['creationDigest', 'creationDigestFormat']);
 
-			const result = await applyPersistedReaddress({
+			const request = {
 				database: databaseId,
 				targetSchema: schema,
 				declaration: { from: { name: 'source' }, to: { name: 'renamed' } },
 				table: declaredTable('renamed', indexed),
-			});
-			requireCompleted(result);
+			} as const;
+			requireCompleted(await applyPersistedReaddress(request));
 			const target = await readPgLedgerAddressChain(
 				pool,
 				{ scope: 'schema', schema },
@@ -665,6 +665,16 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 					.filter((event) => event.eventKind === 'readdressed-from')
 					.map((event) => event.declared?.value),
 			).toEqual([{ kind: 'table', name: 'renamed' }]);
+			// Running it again finds the re-address done and appends nothing.
+			expect(await applyPersistedReaddress(request)).toEqual({
+				outcome: 'completed',
+			});
+			const repeated = await readPgLedgerAddressChain(
+				pool,
+				{ scope: 'schema', schema },
+				address(schema, databaseId, 'renamed'),
+			);
+			expect(repeated.events).toHaveLength(target.events.length);
 		});
 
 		it('AC3/renamed: keeps the catalogue answer over a table re-addressed onto the address', async () => {

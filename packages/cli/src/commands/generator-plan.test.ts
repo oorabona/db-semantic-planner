@@ -1,3 +1,4 @@
+import { pgCreationDigest } from '@dbsp/adapter-pgsql';
 import { validateNormalizedManagedStepManifest } from '@dbsp/core/internal';
 import type { NormalizedManagedStep } from '@dbsp/types';
 import { describe, expect, it, vi } from 'vitest';
@@ -686,6 +687,23 @@ describe('generated managed-step dependencies', () => {
 		expect(validateNormalizedManagedStepManifest(first)).toMatchObject({
 			ok: true,
 		});
+		// Its statements count in their order.
+		const [statement] = first[0]!.statementBundle.statements;
+		const withStatements = (sql: readonly string[]) =>
+			pgCreationDigest({
+				...first[0]!,
+				statementBundle: {
+					...first[0]!.statementBundle,
+					statements: sql.map((text) => ({ ...statement!, sql: text })),
+				},
+			});
+		expect(withStatements(['SQL a', 'SQL b'])).not.toEqual(
+			withStatements(['SQL b', 'SQL a']),
+		);
+		// The step's key and order are not part of its digest.
+		expect(
+			pgCreationDigest({ ...first[0]!, stepKey: 'generator:9', order: 9 }),
+		).toEqual(first[0]?.creationDigest);
 		const again = await plan('SQL unique index');
 		expect(again.map((planned) => planned.creationDigest)).toEqual(
 			first.map((planned) => planned.creationDigest),
