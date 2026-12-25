@@ -16153,6 +16153,21 @@ describe('PostgreSQL schema migration', () => {
 				expect(rows).toEqual([{ oid: null }]);
 			});
 
+			it('removes it when only the adoption of its table was recorded', async () => {
+				const target = await restoredOrders(`(id) WHERE ${rendered}`);
+				const run = async (indexes: TableIR['indexes']) =>
+					migratePgInternal(await getTestPool(), model([orders(indexes)]), {
+						schema: target,
+						initialize: 'adopt-existing',
+					});
+				await run([partial]);
+				await deleteIndexChain(target, 'orders_index');
+				await expect(run([])).resolves.toEqual({
+					kind: 'applied',
+					applied: ['adopt_index', 'drop_index'],
+				});
+			});
+
 			it.each([
 				['another value', { ...partial, where: "status IN ('open', 'sent')" }],
 				['no predicate', { name: 'orders_index', columns: ['id'] }],
