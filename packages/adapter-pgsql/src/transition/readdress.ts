@@ -314,9 +314,48 @@ function tableBindingAddress(
 }
 
 /** The decode-and-dispatch definition for root admission, no-op and table proofs. */
+type ColumnPosition = { readonly name: string; readonly position: number };
+
+/**
+ * The column positions a move may record at its target: those the source
+ * table's own observation already proved, still at the same attribute number,
+ * for columns with no ledger history of their own (a released column keeps its
+ * refusal).
+ */
+function transferableColumnPositions(
+	rootChain: ClosureMember['sourceChain'],
+	members: readonly ClosureMember[],
+): readonly ColumnPosition[] {
+	const projection = projectLedgerChain(rootChain);
+	const recorded =
+		projection.kind === 'projected-ledger-chain'
+			? (projection.observation?.value as
+					| { readonly verifiedColumnPositions?: unknown }
+					| undefined)
+			: undefined;
+	const positions = recorded?.verifiedColumnPositions;
+	if (!Array.isArray(positions)) return [];
+	const withHistory = new Set(
+		members
+			.filter(
+				(member) =>
+					member.source.kind === 'column' &&
+					member.sourceChain.events.length > 0,
+			)
+			.map((member) => member.source.name),
+	);
+	return positions.filter(
+		(item): item is ColumnPosition =>
+			typeof item?.name === 'string' &&
+			typeof item.position === 'number' &&
+			!withHistory.has(item.name),
+	);
+}
+
 function generatedPostconditionProof(
 	declaration: LedgerPayload | undefined,
 	address: LedgerAddress,
+	transferable: readonly ColumnPosition[] = [],
 ): GeneratedProof {
 	if (!declaration)
 		throw new Error(
@@ -346,10 +385,16 @@ function generatedPostconditionProof(
 						postcondition,
 						address: tableBindingAddress(address),
 					});
-					// The shape creation records, so a later drop finds its positions.
+					// The shape creation records, so a later drop finds the positions the source proved.
 					return observe({
 						kind: verified.kind,
-						verifiedColumnPositions: verified.projection.columnPositions,
+						verifiedColumnPositions: verified.projection.columnPositions.filter(
+							(live) =>
+								transferable.some(
+									(item) =>
+										item.name === live.name && item.position === live.position,
+								),
+						),
 						columns: verified.projection.columns.map((column) => ({
 							name: column.name,
 							type: column.type,
@@ -387,6 +432,7 @@ function generatedPostconditionProof(
 function readdressMemberReadBack(
 	declaration: LedgerPayload | undefined,
 	address: LedgerAddress,
+	transferable: readonly ColumnPosition[] = [],
 ): GeneratedProof | undefined {
 	if (!declaration) return undefined;
 	const postcondition = decodeGeneratedPostconditionPayload(
@@ -394,7 +440,7 @@ function readdressMemberReadBack(
 		`readdress:${address.kind}:${address.name}`,
 	);
 	if (postcondition.declaration.kind !== 'table') return undefined;
-	return generatedPostconditionProof(declaration, address);
+	return generatedPostconditionProof(declaration, address, transferable);
 }
 
 function endpointAddress(
@@ -904,6 +950,9 @@ export async function executePgPersistedTableReaddress(
 			const postDdlProof = readdressMemberReadBack(
 				sourceIsRoot ? input.step.expectedDeclaration : sourceDeclared,
 				member.target,
+				sourceIsRoot
+					? transferableColumnPositions(member.sourceChain, members)
+					: [],
 			);
 			return {
 				source: member.source,

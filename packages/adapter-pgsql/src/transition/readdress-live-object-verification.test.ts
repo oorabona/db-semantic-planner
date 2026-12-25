@@ -474,6 +474,7 @@ describe('re-address live-object verification', () => {
 		});
 		expect(member).not.toHaveProperty('postDdlReadBack');
 		expect(member).toHaveProperty('postDdlVerify');
+		expect(member).toMatchObject({ untracked: true });
 		const verify = member?.postDdlVerify as (executor: {
 			query(sql: string, params?: readonly unknown[]): Promise<unknown>;
 		}) => Promise<void>;
@@ -481,6 +482,57 @@ describe('re-address live-object verification', () => {
 			verify({ query: vi.fn(async () => ({ rows: [] })) }),
 		).rejects.toThrow('is not dependent on target table orders_archive');
 	});
+
+	it.each([
+		['becomes tracked', 'absent', 'managed'],
+		['stops being tracked', 'managed', 'absent'],
+	] as const)(
+		'refuses a member that %s between the closure read and the locked re-read',
+		async (_label, first, locked) => {
+			setupAdmission();
+			const priorReadChain = mocks.readChain.getMockImplementation()!;
+			const priorProject = mocks.project.getMockImplementation()!;
+			let reads = 0;
+			mocks.readChain.mockImplementation(async (session, home, address) => {
+				if (address.kind !== 'sequence')
+					return priorReadChain(session, home, address);
+				reads += 1;
+				return {
+					marker: reads === 1 ? 'first' : 'locked',
+					events: [{}],
+					terminalMember: { catalogueIdentity: identity },
+				};
+			});
+			mocks.project.mockImplementation((chain) =>
+				chain.marker === 'first' || chain.marker === 'locked'
+					? {
+							kind: 'projected-ledger-chain',
+							stableState: chain.marker === 'first' ? first : locked,
+						}
+					: priorProject(chain),
+			);
+			await expect(
+				executePgPersistedTableReaddress({
+					executor: executor([
+						{ kind: 'table', name: source.name },
+						{ kind: 'sequence', name: 'orders_id_seq' },
+					]),
+					run: {} as never,
+					manifest: {} as never,
+					recomputedPlanDigest: 'plan',
+					approval: { approvals: [] },
+					executionId: 'attempt',
+					step: step(),
+					database: source.database,
+					targetSchema: source.schema,
+				}),
+			).resolves.toEqual({
+				outcome: 'readdress-refused',
+				detail:
+					'source sequence orders_id_seq changed its ledger state while member ledger homes were locked',
+			});
+		},
+	);
 
 	it('refuses a pre-flip v2 index member before it can append a claim', async () => {
 		setupAdmission();
@@ -594,41 +646,103 @@ describe('re-address live-object verification', () => {
 		expect(mocks.verifyTable).toHaveBeenCalledTimes(1);
 	});
 
-	it('carries verifier projection as the post-DDL observed payload', async () => {
-		setupAdmission();
-		mocks.verifyTable.mockResolvedValue({
-			kind: 'table',
-			projection: {
-				columns: [{ name: 'id', type: 'integer', nullable: false }],
-				columnPositions: [{ name: 'id', position: 1 }],
-			},
-		});
-		let readBack: ((session: unknown) => Promise<unknown>) | undefined;
-		mocks.execute.mockImplementation(async (_executor, input) => {
-			readBack = input.operation.request.members[0].postDdlReadBack;
-			return { kind: 'executed-paired-readdress' };
-		});
-		await executePgPersistedTableReaddress({
-			executor: executor(),
-			run: {} as never,
-			manifest: {} as never,
-			recomputedPlanDigest: 'plan',
-			approval: { approvals: [] },
-			executionId: 'attempt',
-			step: step(),
-			database: source.database,
-			targetSchema: source.schema,
-		});
-		await expect(readBack?.({})).resolves.toStrictEqual({
-			payloadKind: 'generated-structural-observation',
-			digest: expect.any(String),
-			value: {
+	it.each([
+		{
+			label: 'the positions the source proved, for columns without history',
+			recorded: [
+				{ name: 'id', position: 1 },
+				{ name: 'note', position: 2 },
+				{ name: 'memo', position: 4 },
+			],
+			expected: [{ name: 'id', position: 1 }],
+		},
+		{
+			label: 'no position when the source proved none',
+			recorded: undefined,
+			expected: [],
+		},
+	])(
+		'carries verifier projection as the post-DDL observed payload, with $label',
+		async ({ recorded, expected }) => {
+			setupAdmission();
+			const priorReadChain = mocks.readChain.getMockImplementation()!;
+			const priorProject = mocks.project.getMockImplementation()!;
+			// memo was released: it has ledger history of its own.
+			mocks.readChain.mockImplementation(async (session, home, address) =>
+				address.kind === 'column'
+					? {
+							marker: 'column',
+							events: address.name === 'memo' ? [{}] : [],
+						}
+					: priorReadChain(session, home, address),
+			);
+			mocks.project.mockImplementation((chain) =>
+				chain.marker === 'column'
+					? { kind: 'projected-ledger-chain', stableState: 'absent' }
+					: chain.marker === 'source'
+						? {
+								...priorProject(chain),
+								...(recorded === undefined
+									? {}
+									: {
+											observation: {
+												value: { verifiedColumnPositions: recorded },
+											},
+										}),
+							}
+						: priorProject(chain),
+			);
+			mocks.verifyTable.mockResolvedValue({
 				kind: 'table',
-				verifiedColumnPositions: [{ name: 'id', position: 1 }],
-				columns: [{ name: 'id', type: 'integer', nullable: false }],
-			},
-		});
-	});
+				projection: {
+					columns: [
+						{ name: 'id', type: 'integer', nullable: false },
+						{ name: 'note', type: 'text', nullable: true },
+						{ name: 'memo', type: 'text', nullable: true },
+					],
+					columnPositions: [
+						{ name: 'id', position: 1 },
+						{ name: 'note', position: 3 },
+						{ name: 'memo', position: 4 },
+					],
+				},
+			});
+			let readBack: ((session: unknown) => Promise<unknown>) | undefined;
+			mocks.execute.mockImplementation(async (_executor, input) => {
+				readBack = input.operation.request.members[0].postDdlReadBack;
+				return { kind: 'executed-paired-readdress' };
+			});
+			await executePgPersistedTableReaddress({
+				executor: executor([
+					{ kind: 'table', name: source.name },
+					{ kind: 'column', name: 'id' },
+					{ kind: 'column', name: 'note' },
+					{ kind: 'column', name: 'memo' },
+				]),
+				run: {} as never,
+				manifest: {} as never,
+				recomputedPlanDigest: 'plan',
+				approval: { approvals: [] },
+				executionId: 'attempt',
+				step: step(),
+				database: source.database,
+				targetSchema: source.schema,
+			});
+			await expect(readBack?.({})).resolves.toStrictEqual({
+				payloadKind: 'generated-structural-observation',
+				digest: expect.any(String),
+				value: {
+					kind: 'table',
+					verifiedColumnPositions: expected,
+					columns: [
+						{ name: 'id', type: 'integer', nullable: false },
+						{ name: 'note', type: 'text', nullable: true },
+						{ name: 'memo', type: 'text', nullable: true },
+					],
+				},
+			});
+		},
+	);
 
 	it.each([
 		['identity mismatch', { ...identity, value: { oid: '99' } }, identity],

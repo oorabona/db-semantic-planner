@@ -593,6 +593,18 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 			),
 		);
 		expect(moved.terminalMember?.eventKind).toBe('readdressed-from');
+		const left = await readPgLedgerAddressChain(
+			pool,
+			{ scope: 'schema', schema },
+			address(
+				schema,
+				databaseId,
+				index.name,
+				'index',
+				address(schema, databaseId, 'source'),
+			),
+		);
+		expect(left.terminalMember?.eventKind).toBe('readdressed-to');
 		const renamed = { ...readdressTable('renamed'), indexes: [index] };
 		const renamedTables = new Map([[renamed.name, renamed]]);
 		await expect(
@@ -1262,10 +1274,11 @@ describe('dbsp apply with a declared re-address (#1793)', {
 			(
 				await apply(
 					schema,
-					`schema({ employees: ${columns(", note: { type: 'text', nullable: true }, memo: { type: 'text', nullable: true }")} })`,
+					`schema({ employees: ${columns(", memo: { type: 'text', nullable: true }, note: { type: 'text', nullable: true }")} })`,
 				)
 			).document.outcome,
 		).toBe('completed');
+		// Dropping memo leaves a gap: note keeps its attribute number 4.
 		await expect(drop('employees', 'memo', withNote)).resolves.toStrictEqual({
 			kind: 'applied',
 			applied: ['drop_column'],
@@ -1448,6 +1461,32 @@ describe('dbsp apply with a declared re-address (#1793)', {
 		expect(await state(schema)).toEqual(before);
 	});
 
+	it('refuses a replacement beside a re-address, and renames nothing', async () => {
+		const { schema } = await fixture();
+		const departments =
+			"departments: { id: { type: 'integer', primaryKey: true } }";
+		expect(
+			(
+				await apply(
+					schema,
+					`schema({ employees: ${columns()}, ${departments} })`,
+				)
+			).document.outcome,
+		).toBe('completed');
+		const before = await state(schema);
+		expect(
+			await apply(
+				schema,
+				`schema({ staff: ${columns()}, ${departments} }, { staff: { readdress: { from: { name: 'employees' }, to: { name: 'staff' } } }, departments: { replace: true } })`,
+			),
+		).toMatchObject(
+			refusal(
+				'generator planning refuses the re-address of table "employees": a run that re-addresses a table holds nothing else (removal table "departments"; non-destructive table "departments"); apply the re-address alone, then remove the directive and run the other changes after; no re-address manifest was created',
+			),
+		);
+		expect(await state(schema)).toEqual(before);
+	});
+
 	it('refuses two tables re-addressed in one run, and renames neither', async () => {
 		const { schema } = await fixture();
 		const departments = (name: string) =>
@@ -1508,7 +1547,7 @@ describe('dbsp apply with a declared re-address (#1793)', {
 			refusal(
 				refuses(
 					'Validate completed re-address table "employees" to "staff"',
-					'this re-address is already done; remove its directive, then apply again',
+					'its target is present and its source absent, as after a completed move; remove its directive, or apply it alone to check it, then apply again',
 				),
 			),
 		);
@@ -1541,7 +1580,7 @@ describe('dbsp apply with a declared re-address (#1793)', {
 		expect(await state(schema)).toEqual(moved);
 	});
 
-	it('moves a table with an outgoing foreign key; without the directive, the next apply replaces its index', async () => {
+	it('moves a table with an outgoing foreign key; without the directive, the next apply adds an index and keeps the old one', async () => {
 		const { schema } = await fixture();
 		const pool = await getTestPool();
 		const departments =

@@ -629,7 +629,7 @@ export async function runGeneratorPlan(input: {
 				if (done !== undefined)
 					refuse(
 						done,
-						'this re-address is already done; remove its directive, then apply again',
+						'its target is present and its source absent, as after a completed move; remove its directive, or apply it alone to check it, then apply again',
 					);
 				refuse(
 					secondReaddress,
@@ -1089,6 +1089,21 @@ export async function runGeneratorPlan(input: {
 				...lifecycleSteps.filter((step) => !isAdoption(step)),
 			].map((step, order) => ({ ...step, order })),
 		);
+		// Steps added after the change filter (a replacement, an adoption) are held to the same rule.
+		const readdressStep = steps.find(
+			(step) => step.lifecycle?.kind === 'readdress',
+		);
+		if (readdressStep !== undefined && steps.length > 1) {
+			const others = steps
+				.filter((step) => step !== readdressStep)
+				.map(
+					(step) =>
+						`${step.lifecycle?.kind ?? step.classification} ${step.address?.kind ?? 'object'} "${step.address?.name ?? step.stepKey}"`,
+				);
+			throw new Error(
+				`generator planning refuses the re-address of table "${readdressStep.address?.name}": a run that re-addresses a table holds nothing else (${others.join('; ')}); apply the re-address alone, then remove the directive and run the other changes after; no re-address manifest was created`,
+			);
+		}
 		const plan = asDurableGeneratorPlan(material, steps);
 		const planDigest = transitionPlanDigest(
 			plan as unknown as InProcessProvenPlan,
