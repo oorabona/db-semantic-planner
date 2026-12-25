@@ -315,7 +315,7 @@ it('4a item 3 retains nested includes in EXISTS', () => {
 });
 it('4a item 4 refuses recursive relations before dotted sibling routing', () => {
 	for (const kind of ['exists', 'notExists', 'relationFilter'] as const) {
-		for (const field of ['posts.score', 'score']) {
+		for (const field of ['posts.score', 'score'] as const) {
 			const condition = {
 				kind,
 				relation: 'posts',
@@ -1415,7 +1415,7 @@ u | select id, case when name = 'x' then 1 else 0 end as flag`.dump() as {
 					},
 				},
 			} as never);
-		const filterSql = (o: typeof plain, field: string) =>
+		const filterSql = (o: typeof plain, field: 'users.score' | 'score') =>
 			sql(
 				o
 					.select('users')

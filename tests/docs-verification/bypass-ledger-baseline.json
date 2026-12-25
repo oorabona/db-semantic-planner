@@ -71,6 +71,11 @@
 			"real-db-only": 0,
 			"heuristic-fragment": 0
 		},
+		"packages/docs/guide/column-names.md": {
+			"explicit-skip": 0,
+			"real-db-only": 0,
+			"heuristic-fragment": 0
+		},
 		"packages/docs/guide/converge.md": {
 			"explicit-skip": 0,
 			"real-db-only": 0,
