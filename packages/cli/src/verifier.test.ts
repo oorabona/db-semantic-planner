@@ -842,7 +842,7 @@ describe('formatVerifyResult', () => {
 
 		const output = formatVerifyResult(result);
 
-		expect(output).toContain('✅ Schema matches database');
+		expect(output.split('\n')[0]).toBe('✅ Schema matches database');
 		expect(output).toContain('Tables in schema: 2');
 		expect(output).toContain('Tables in database: 2');
 	});
@@ -859,7 +859,7 @@ describe('formatVerifyResult', () => {
 
 		const output = formatVerifyResult(result);
 
-		expect(output).toContain('❌ Schema drift detected');
+		expect(output.split('\n')[0]).toBe('❌ Schema drift detected');
 		expect(output).toContain('1 error(s)');
 	});
 
@@ -875,7 +875,8 @@ describe('formatVerifyResult', () => {
 
 		const output = formatVerifyResult(result);
 
-		expect(output).toContain('✅ Schema matches database');
+		expect(result.valid).toBe(true);
+		expect(output.split('\n')[0]).toBe('⚠️  Schema drift detected (no errors)');
 		expect(output).toContain('1 warning(s)');
 	});
 });

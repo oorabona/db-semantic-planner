@@ -230,8 +230,8 @@ describe('PlanCompiler', () => {
 			const dump = orm.nql`orders | select price * 1.1 as with_tax`.dump();
 
 			expect(compiled(dump)).toEqual({
-				sql: 'SELECT orders.price * $1 AS with_tax FROM orders',
-				params: [1.1],
+				sql: 'SELECT orders.price * 1.1 AS with_tax FROM orders',
+				params: [],
 			});
 		});
 

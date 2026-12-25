@@ -33,7 +33,7 @@ import {
 	generateMigrationSQL as generateMigrationSQLForPhysicalDiff,
 	getPhase,
 	managedSchemaDiff,
-	modelForDeclaredAdoption,
+	modelForRecordedAdoption,
 	needsDataMigration,
 	pgDeclaredAdoptionDeclaration,
 } from '@dbsp/adapter-pgsql/internal';
@@ -373,6 +373,18 @@ function stepOrder(change: SchemaDiff['changes'][number]): number {
 	);
 }
 
+/**
+ * A removed partition goes before its parent: PostgreSQL removes the partitions
+ * of a table with it, and the step of the partition would then find nothing.
+ */
+function partitionDepth(change: SchemaDiff['changes'][number]): number {
+	if (change.kind !== 'drop_table') return 0;
+	const catalog = change.meta?.catalog as
+		| { readonly ancestors: readonly unknown[] }
+		| undefined;
+	return catalog?.ancestors.length ?? 0;
+}
+
 function requiredAdoptionIdentity(
 	identities: ReadonlyMap<string, CatalogueIdentity>,
 	table: string,
@@ -621,10 +633,17 @@ export async function runGeneratorPlan(input: {
 			adoptionPhysicalNames.set(table.name, physicalName);
 			const compared = await comparePgDeclaredAdoptionSchema({
 				executor: pool,
-				model: modelForDeclaredAdoption(table),
+				model: modelForRecordedAdoption(table),
 				schema,
 				dbCasing,
 			});
+			const refused = compared.changes.find(
+				({ kind }) =>
+					kind === 'foreign_key_ambiguous' ||
+					kind === 'policy_roles_undeclared',
+			);
+			if (refused)
+				throw new Error(`generator planning refuses ${refused.details}`);
 			if (compared.changes.length > 0) adoptionMismatches.add(physicalName);
 		}
 		const database = await databaseId(pool);
@@ -705,9 +724,11 @@ export async function runGeneratorPlan(input: {
 		const blocking = executableDiff.changes.find(
 			(change) =>
 				change.kind === 'foreign_key_not_enforced' ||
-				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'foreign_key_name_taken' ||
+				change.kind === 'foreign_key_ambiguous' ||
 				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
+				change.kind === 'policy_roles_undeclared' ||
 				needsDataMigration(change),
 		);
 		if (blocking)
@@ -775,7 +796,9 @@ export async function runGeneratorPlan(input: {
 			return false;
 		});
 		const phaseOrderedChanges = [...standaloneChanges].sort(
-			(left, right) => stepOrder(left) - stepOrder(right),
+			(left, right) =>
+				stepOrder(left) - stepOrder(right) ||
+				partitionDepth(right) - partitionDepth(left),
 		);
 		const referencedKeyConflicts =
 			collectReferencedKeyRemovalConflicts(phaseOrderedChanges);
@@ -865,7 +888,8 @@ export async function runGeneratorPlan(input: {
 						},
 					];
 				}),
-				...[...loaded.model.tables.values()]
+				// The physical declaration has the database names of the sequences.
+				...[...physical.model.tables.values()]
 					.filter((table) => table.replace === true)
 					.map((table) => ({
 						kind: 'replace_table',
@@ -911,9 +935,7 @@ export async function runGeneratorPlan(input: {
 				table: change.table,
 			};
 			if (change.kind === 'replace_table' && change.replacement) {
-				const replacementTable = [...loaded.model.tables.values()].find(
-					(table) => table.name === change.table,
-				);
+				const replacementTable = physical.model.tables.get(change.table);
 				const replacementPostcondition = generatedPostconditionForChange({
 					change: {
 						kind: 'create_table',

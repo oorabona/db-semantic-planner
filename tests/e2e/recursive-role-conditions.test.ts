@@ -469,6 +469,17 @@ describe('every level of the hierarchy is tested', () => {
 	});
 });
 
+it('refuses a oneRow condition that tests nothing under every on a recursive relation (#2011)', () => {
+	const tested = quantified('every', 'allReports', {
+		kind: 'and',
+		oneRow: true,
+		conditions: [{ kind: 'and', conditions: [] }],
+	});
+	expect(() => orm.select('employees').where(tested).dump()).toThrow(
+		'A oneRow condition needs comparisons on columns named through the same relation path; write some(relation, condition) to test several conditions on one related row.',
+	);
+});
+
 describe('cycles, filters and paths', () => {
 	it('A9: no row of a cycle is its own descendant', async () => {
 		await load([
@@ -697,7 +708,7 @@ describe('A19: named graphs, both forms, both directions', () => {
 		{ id: 1, name: 'p' },
 		{ id: 2, manager: 1, name: null },
 		{ id: 3, manager: 2, name: 'p' },
-		{ id: 4, manager: 1, name: 'q' },
+		{ id: 4, manager: 1, name: 'p' },
 	];
 	const FILTERED: Row[] = [
 		{ id: 1, name: 'p' },
@@ -720,7 +731,7 @@ describe('A19: named graphs, both forms, both directions', () => {
 		['two-row cycle', PAIR, false, 'allReports', [2], [3], [1, 3]],
 		['two-row cycle', PAIR, false, 'chain', [2, 3], [2], [1]],
 		['NULL condition', UNKNOWN, false, 'allReports', [1, 2], [2, 3, 4], [3, 4]],
-		['NULL condition', UNKNOWN, false, 'chain', [2, 3, 4], [1, 2, 3, 4], [1]],
+		['NULL condition', UNKNOWN, false, 'chain', [2, 3, 4], [1, 2, 4], [1]],
 		['filtered row', FILTERED, true, 'allReports', [3], [1, 3, 4], [1, 4]],
 		['filtered row', FILTERED, true, 'chain', [4], [1, 3, 4], [1, 3]],
 	];

@@ -238,12 +238,13 @@ if (constant.sql !== 'SELECT 9007199254740993 AS n FROM users' || constant.param
 }
 ```
 
-- A whole number from -9007199254740991 to 9007199254740991 (`Number.MAX_SAFE_INTEGER`), and a decimal that JavaScript prints with the same value, are sent as a JavaScript number: `007` is sent as `7`, `1.50` as `1.5`.
-- Any other number keeps its digits. On its own, as in `where id = …`, `in (…)`, `between`, or `set amount = …`, it is a parameter. Inside an expression, as in a `select`, arithmetic, an argument of a function that is not an aggregate, a `case` result, or the default of `lag` and `lead`, it is written into the SQL text, and PostgreSQL types it `bigint` or `numeric` from its digits.
-- A number inside an expression, whether selected, filtered on or assigned, can therefore appear in the SQL text. [Parameter redaction](../guide/production.md#logging-redaction) covers parameters, not that text: pass a sensitive number as a parameter (`:name` or `${value}`).
-- A function that takes text needs the digits of such a number quoted: `lower('9007199254740993')`. PostgreSQL refuses `lower(9007199254740993)`, because it has no `lower(bigint)`.
+- On its own, as in `where id = …`, `in (…)`, `between`, or `set amount = …`, a number is a parameter. A whole number from -9007199254740991 to 9007199254740991 (`Number.MAX_SAFE_INTEGER`), and a decimal that JavaScript prints with the same value, are sent as a JavaScript number: `007` is sent as `7`, `1.50` as `1.5`. Any other number is sent as its digits.
+- Inside an expression, as in a `select`, arithmetic, an argument of a function that is not an aggregate, a `case` result, or the default of `lag` and `lead`, a number is a constant written into the SQL text, and PostgreSQL types it `integer`, `bigint` or `numeric` from its digits. `salary * 1.1` is `numeric` even when `salary` is an integer. The point and the zeros after it count: `salary / 7` is an integer division, `salary / 7.0` is not, and `100 * 1.50` is `150.00`.
+- A number inside an expression, whether selected, filtered on or assigned, therefore appears in the SQL text. [Parameter redaction](../guide/production.md#logging-redaction) masks a parameter that is itself a string and matches one of its patterns. It leaves the SQL text, the numbers and the contents of a list as they are. Do not log a query that holds a sensitive number, or log its SQL alone and pass the number as a parameter (`:name` or `${value}`).
+- A number that changes from one run to the next is better passed as a parameter: the SQL text then stays the same, and a [prepared statement](../guide/production.md#prepared-statements) can be reused. PostgreSQL types a parameter from the expression around it. When the other side of `+`, `-`, `*` or `/` is an integer column, the parameter is an integer: `salary / ${7.0}` is an integer division, and PostgreSQL refuses `salary * ${1.5}`. Write `salary * (0.0 + ${1.5})` to calculate with a `numeric`.
+- Where text goes in an expression, quote the digits: `lower('42')`, `coalesce(name, '0')`, `lag(name, 1, '0')`. PostgreSQL refuses `lower(42)`, because it has no `lower(integer)`, and `coalesce(name, 0)`, because `name` is text.
 - After `->` or `->>`, a number names the key made of its text: `meta->>007` reads the key `7`.
-- `limit`, `offset`, a depth such as `descendant[3].name`, and the offset of `lag` and `lead` take a whole number, at most 9007199254740991. A depth written on a recursive traversal in a `select` is from 1 to 100. `limit 1.9` is refused; `limit 1.0` is `limit 1`.
+- `limit`, `offset`, a depth such as `descendant[3].name`, and the offset of `lag` and `lead` take a whole number, at most 9007199254740991; PostgreSQL refuses an offset of `lag` or `lead` above 2147483647. A depth written on a recursive traversal in a `select` is from 1 to 100. `limit 1.9` is refused; `limit 1.0` is `limit 1`.
 
 ---
 
@@ -1180,6 +1181,58 @@ WHERE EXISTS (
 
 *(3 rows — only departments that have at least one active employee)*
 
+A period such as `'2024-Q1'` is one value, from its first day up to the first day after it. Through a relation, one
+related row holds both of its bounds. The first query keeps the departments that hired someone in that quarter, and
+`not in` keeps those that hired nobody then:
+
+```nql
+departments | where employees.hireDate in '2024-Q1'
+```
+
+Two comparisons joined by `and` are two conditions, and each one asks whether some related row meets it, so the first
+query below also keeps a department that hired one person before the quarter and another after it. To test both on the
+same row, put them in a quantifier: the second query is the test the period makes.
+
+```nql
+departments | where employees.hireDate >= '2024-01-01' and employees.hireDate < '2024-04-01'
+departments | where some(employees, hireDate >= '2024-01-01' and hireDate < '2024-04-01')
+```
+
+`some(relation, condition)`, `none(…)` and `every(…)` write the same test with a condition of several columns or a
+nested quantifier. This keeps the departments that pay one of their employees more than their own budget:
+
+```nql
+departments | where some(employees as e, e.salary > budget)
+```
+
+Each name in the condition reads one row, and its first word says which one:
+
+| First word | Row |
+|---|---|
+| an alias | the row of the nearest quantifier with that alias, before a table or a relation of the same name |
+| the name of a table or a binding with a row around the condition | the nearest row of it without an alias; if its only row has an alias, that row |
+| anything else, in a quantifier without an alias | the related row |
+| anything else, in a quantifier with an alias | the row the quantifier starts from |
+
+What follows the first word is a column, or relations and a column: `e.department.name`. In the last two rows of the
+table the name can also start with a relation, `department.name`.
+
+- In a quantifier without an alias, the first word is the related row's own table, or else one of its relations, or else
+  the name of a table around it.
+- In a quantifier with an alias, `e.badges.name` follows the relation `badges` and `badges.name` is the table `badges`.
+  Where quantifiers are nested, the nearest one decides.
+- A quantifier inside another one starts from the row the outer one reached, and it can name every row around it. In a
+  subquery, a quantifier can also name the rows around the subquery.
+- As in SQL, an alias takes the place of the table's name. Where several rows of a table have an alias and none is
+  without one, the name of the table is refused, and the error lists the aliases, or asks for
+  different ones where two rows share an alias. Where the only row of the table has an
+  alias, SQL refuses the name and NQL reads that row: in
+  `departments | where some(employees as e, employees.salary > 10)`, `employees.salary` is `e.salary`.
+- In a quantifier with an alias, the right side of a comparison and the members of an `in (…)` list can be columns too.
+  In a quantifier without one, only `alias.column`, with the alias of an outer quantifier, is a column there. It is a
+  column of one row: a relation path stays on the left. `like` patterns, `between` bounds and JSON values are data.
+- The condition tests one related row at a time, so an aggregate such as `count(*)` is refused there.
+
 ---
 
 ## Set Operations
@@ -1362,6 +1415,15 @@ recent_users | select username, createdAt
 
 - CTE names are reserved: they act as table references in the outer query
 - Duplicate CTE names are a semantic error
+- A CTE cannot take the name that an earlier statement of the same program is bound to. Rename one of the two, with every use of it, to a name that no table and no other query has. With two tables `products` and `archive` that both have `id` and `price`, this program is refused, because `src` names two queries:
+
+  ```text
+  products | where price > 9 | select id, price | bind src
+  insert into archive from src | select id | bind added
+  with src as (added | select id) src | select id
+  ```
+
+  With `with copied as (added | select id) copied | select id` as the last line, `dbsp repl` accepts it when it gets the three lines as one program: in one `--eval`, or in an `--input` file with ` \` at the end of the first two lines. With `--db`, add `!` at the end to run the write. `orm.nql` supports no `with` after a write.
 - A set operation (`| union`, `| intersect`, `| except`) as a CTE body or as the outer query of a `with` is not supported yet (#1080): `compile()` reports it with the code `ERR-NOTYET-001` and the fields `construct`, `position` and `issue`, and `orm.nql` throws `NotYetSupportedError`
 - `with` is now a **reserved keyword** — identifiers named `with` require quoting
 
@@ -1622,9 +1684,9 @@ update products set price = price * 1.1, name = upper(name) where stock > 0!
 
 ```sql
 UPDATE ch5_ecommerce.products
-SET price = products.price * $1, name = upper(products.name)
-WHERE products.stock > $2
--- params: [1.1, 0]
+SET price = products.price * 1.1, name = upper(products.name)
+WHERE products.stock > $1
+-- params: [0]
 ```
 </details>
 
@@ -1637,8 +1699,8 @@ products | where price > stock * 2 | select sku
 ```sql
 SELECT products.sku
 FROM ch5_ecommerce.products
-WHERE products.price > (products.stock * $1)
--- params: [2]
+WHERE products.price > (products.stock * 2)
+-- params: []
 ```
 </details>
 
@@ -1966,7 +2028,7 @@ if (!nonProjectedColumn.includes("Column 'email' is not projected by NQL binding
 Constraints to rely on:
 
 - Every non-final statement in a multi-statement tag template must end with `| bind <name>`.
-- Binding names must be unique within one NQL program.
+- Binding names must be unique within one NQL program, and a later `with` clause cannot reuse one.
 - A bound mutation must include `| select ...` / `RETURNING` so it produces a referenceable result.
 - Later statements may reference only columns projected by the bound query or mutation.
 - Bound mutation rows are materialized for later statements as standard SQL CTEs: runtime rows use `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false UNION ALL VALUES (...)`, while compile-only empty bindings use only the typed `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false` branch. Column types come from the model schema, so the CTE is correctly typed even with zero rows. They are not PostgreSQL writable CTEs.
@@ -2104,6 +2166,24 @@ WITH active_users AS (SELECT users.id, users.username FROM iam_example.users WHE
 | 1  | alice    |
 
 *(1 row — the final query reads from the `active_users` binding)*
+
+**A named query that has the name of a table replaces that table** in the statements after it, as `WITH` does in SQL. This holds for a source you write and for a relation that reaches the table: a condition such as `some()`, a `flat` join, a relation in a `select`, and the condition of an `update` or a `delete`. The table that a write changes is always the table itself. Use the rule to narrow a table on purpose:
+
+```text
+employees | where active = true | bind employees
+departments | where some(staff, salary > 100) | select id
+```
+
+`staff` reads the active employees only.
+
+Do not give the name of one table to the rows of another. Nothing refuses it, and a write then changes the wrong rows:
+
+```text
+logs | select id | bind departments
+delete from employees where some(department, id = 3) | select id
+```
+
+`department` looks for the key of the employee among the ids of `logs`: when a log has the id 3, the employees of department 3 are deleted, whether that department exists or not. Choose a name that no table has, such as `recent_logs`.
 
 **Related subquery usage** — parenthesized queries can also feed `IN`:
 

@@ -41,7 +41,7 @@ export const verifyCommand = new Command('verify')
 				console.log(`🔍 Verifying schema: ${schemaPath}`);
 				console.log(`   Database: ${redactedUrl}`);
 				if (options.schemaName) {
-					console.log(`   Schema: ${options.schemaName}`);
+					console.log(`   Schema: ${escapeDiagnosticText(options.schemaName)}`);
 				}
 				console.log('');
 			}

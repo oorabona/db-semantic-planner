@@ -26,6 +26,7 @@ import type {
 } from './intent-ast.js';
 import type {
 	CheckConstraintIR,
+	ColumnDefaultFacts,
 	ColumnIR,
 	ColumnJsReadType,
 	ColumnReadFamily,
@@ -37,8 +38,10 @@ import type {
 	ModelIR,
 	NqlBindingRelationType,
 	PartitionIR,
+	SchemaBinding,
 	SequenceIR,
 	TableIR,
+	UniqueConstraintIR,
 } from './model-ir.js';
 import type { OutputDescriptor } from './output-provenance.js';
 import type { PlanReport, RecursivePlanReport } from './planner.js';
@@ -710,6 +713,8 @@ export interface IntrospectionOptions {
 	readonly include?: readonly string[];
 	/** Tables to exclude, as names or as patterns the adapter describes. */
 	readonly exclude?: readonly string[];
+	/** Also give `catalogNames` in the result. */
+	readonly catalogNames?: boolean;
 }
 
 /**
@@ -721,8 +726,46 @@ export interface IntrospectionResult extends ModelIR {
 	readonly introspectedAt: Date;
 	/** Warnings from introspection (e.g., unsupported types) */
 	readonly warnings?: readonly string[];
+	/** Those of `warnings` that are about the relations of this model only. */
+	readonly relationWarnings?: readonly string[];
+	/**
+	 * The tables, views and sequences of the catalog schema with all their
+	 * columns, also those that the options leave out. Only when asked for.
+	 */
+	readonly catalogNames?: ReadonlyMap<string, readonly string[]>;
 	/** Hierarchy patterns detected during introspection (adjacency-list / edge-table) */
 	readonly hierarchies?: readonly HierarchyIR[];
+	/**
+	 * The UNIQUE constraints over several columns that the database has, by table.
+	 * `TableIR.uniqueConstraints` holds declared ones, so it stays absent here.
+	 */
+	readonly uniqueConstraints?: ReadonlyMap<
+		string,
+		readonly UniqueConstraintIR[]
+	>;
+	/** The CHECK constraints that the database has, by table, to declare them. */
+	readonly checkConstraints?: ReadonlyMap<
+		string,
+		readonly IntrospectedCheckConstraint[]
+	>;
+	/** The defaults that are exactly a label of an enum or the next value of a sequence. */
+	readonly defaultFacts?: ColumnDefaultFacts;
+	/** The columns whose type is an object of the schema that was read. */
+	readonly schemaTypes?: SchemaBinding;
+}
+
+/** A CHECK constraint of the database. */
+export interface IntrospectedCheckConstraint {
+	readonly name: string;
+	/** The condition alone, in SQL that the adapter accepts in a declaration. */
+	readonly expression: string;
+	/** The columns that the condition uses, by their database names. */
+	readonly columns: readonly string[];
+	/** The condition uses the whole row, by the name of the table. */
+	readonly wholeRow?: true;
+	readonly notValid?: true;
+	readonly noInherit?: true;
+	readonly notEnforced?: true;
 }
 
 /**
@@ -770,8 +813,50 @@ export interface SchemaDiff {
 export interface IntrospectingAdapter extends BaseAdapter {
 	/** Database column casing convention */
 	readonly dbCasing?: DbCasing;
-	/** Introspect the database schema and return a ModelIR. */
+	/**
+	 * Introspect the database schema and return a ModelIR. It keeps the database
+	 * names of tables and columns, and has its own relation names, which differ
+	 * from those of getSchemaFromDb() and of an exported file.
+	 */
 	introspect(options?: IntrospectionOptions): Promise<IntrospectionResult>;
+
+	/** What a schema made from the introspected model asks of this database. */
+	readonly schemaTranslation?: SchemaTranslationAnswers;
+}
+
+/** The rules of the database that a schema made from it must respect. */
+export interface SchemaTranslationAnswers {
+	/** The database name written for a name of the schema. */
+	readonly databaseName?: (name: string, casing: DbCasing) => string;
+	/** The name computed for the primary key of a table. */
+	readonly primaryKeyName?: (table: string) => string;
+	/** The name computed for the UNIQUE constraint of a `unique: true` column. */
+	readonly uniqueConstraintName?: (table: string, column: string) => string;
+	/** Why the adapter cannot create this index, or nothing. */
+	readonly indexRefusal?: (table: string, index: IndexIR) => string | undefined;
+	/** How to declare the type of a column, with the enums that are declared. */
+	readonly columnType?: (
+		column: ColumnIR,
+		enums: readonly EnumIR[],
+	) => {
+		/** The `dbType` to write. Absent when the schema type is enough. */
+		readonly dbType?: string | { readonly enum: string; readonly array?: true };
+		/** A type that the adapter does not create. */
+		readonly missing?: string;
+		/** Why the type cannot be written. */
+		readonly refusal?: string;
+	};
+	/** Why the adapter cannot create this enum, or nothing. */
+	readonly enumRefusal?: (value: EnumIR) => string | undefined;
+	/** Why the adapter cannot create a sequence of this name, or nothing. */
+	readonly sequenceRefusal?: (name: string) => string | undefined;
+	/** Why the adapter cannot write this default from a declaration, or nothing. */
+	readonly defaultRefusal?: (value: unknown) => string | undefined;
+	/** Why the adapter cannot create this CHECK constraint, or nothing. */
+	readonly checkRefusal?: (
+		name: string,
+		expression: string,
+	) => string | undefined;
 }
 
 /**

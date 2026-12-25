@@ -15,10 +15,12 @@ import {
 	type QueryBuilder,
 	RawCteQueryBuilder,
 	ref,
+	type SubqueryBuilder,
 	SubqueryExpression,
 	schema,
 	some,
 	subquery,
+	type WhereIntent,
 } from '@dbsp/core';
 import { getRelationalReadPolicy } from '@dbsp/core/internal';
 import type { RecursiveIntent } from '@dbsp/types';
@@ -446,9 +448,7 @@ describe('a name reads the visible CTE of that name', () => {
 		const { local, under } = shadowedCte();
 		const body = local.select('posts').where(eq('author.active', true));
 		expect(() => under(local)(body).dump()).toThrowError(
-			new Error(
-				"Local relation 'users_exists_0' does not project expression column 'active'.",
-			),
+			new Error("CTE 'users' does not project column 'active'."),
 		);
 		expect(dumped(under(local, true)(body))).toEqual({
 			sql: `${USERS_ACTIVE_CTE} SELECT posts.* FROM posts WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts."authorId" = users_exists_0.id AND users_exists_0.active = $3)`,
@@ -461,7 +461,7 @@ describe('a name reads the visible CTE of that name', () => {
 		(as) => {
 			const { local, under } = shadowedCte();
 			const probe = local.withSchema('probe');
-			const joined = (body: ReturnType<typeof subquery>) =>
+			const joined = (body: SubqueryBuilder) =>
 				under(probe)(
 					probe.select('posts').join('lookup', {
 						as,
@@ -475,9 +475,7 @@ describe('a name reads the visible CTE of that name', () => {
 			expect(() =>
 				joined(subquery('users').select('id').where(eq('active', true))).dump(),
 			).toThrowError(
-				new Error(
-					"Local relation 'users_subq_0' does not project expression column 'active'.",
-				),
+				new Error("CTE 'users' does not project column 'active'."),
 			);
 		},
 	);
@@ -505,45 +503,37 @@ describe('a name reads the visible CTE of that name', () => {
 		});
 	});
 
-	it.each(['cte', 'lateral'] as const)(
-		'refuses a filtered %s include of the shadowed target until #1196',
-		(strategy) => {
-			const { local, under } = shadowedCte();
-			const refusal =
-				'a default-filtered include of a CTE-shadowed target with the cte or lateral strategy in an include is not supported yet (#1196).';
-			for (const o of [local, local.withSchema('probe')])
-				expect(() =>
-					under(
-						o,
-						true,
-					)(
-						o
-							.select('posts')
-							.include('author')
-							.withPlanOptions({ defaultIncludeStrategy: strategy }),
-					).dump(),
-				).toThrowError(refusal);
-		},
-	);
+	it('refuses a filtered lateral include of the shadowed target until #1196', () => {
+		const { local, under } = shadowedCte();
+		const refusal =
+			'a default-filtered include of a CTE-shadowed target with the lateral strategy in an include is not supported yet (#1196).';
+		for (const o of [local, local.withSchema('probe')])
+			expect(() =>
+				under(
+					o,
+					true,
+				)(
+					o
+						.select('posts')
+						.include('author')
+						.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+				).dump(),
+			).toThrowError(refusal);
+	});
 
 	it('uses the visible CTE for an opted-out lateral include of the shadowed target', () => {
 		const { local, under } = shadowedCte();
 		const off = local.withoutDefaultFilters().withSchema('probe');
-		const body = (strategy: 'cte' | 'lateral') =>
-			under(
-				off,
-				true,
-			)(
-				off
-					.select('posts')
-					.include('author')
-					.withPlanOptions({ defaultIncludeStrategy: strategy }),
-			);
-		expect(dumped(body('cte'))).toEqual({
-			sql: `${USERS_ACTIVE_CTE}, author_cte AS (SELECT users_inner_0.* FROM probe.users AS users_inner_0) SELECT posts.* FROM probe.posts LEFT JOIN author_cte AS author_ref_0 ON posts."authorId" = author_ref_0.id`,
-			params: [[1], [false]],
-		});
-		expect(dumped(body('lateral'))).toEqual({
+		const body = under(
+			off,
+			true,
+		)(
+			off
+				.select('posts')
+				.include('author')
+				.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+		);
+		expect(dumped(body)).toEqual({
 			sql: `${USERS_ACTIVE_CTE} SELECT posts.*, users_lat_0.id AS "author.id", users_lat_0.active AS "author.active", users_lat_0.__dbsp_presence_author AS __dbsp_presence_author FROM probe.posts LEFT JOIN LATERAL (SELECT users_inner_0.id, users_inner_0.active, users_inner_0.id AS __dbsp_presence_author FROM users AS users_inner_0 WHERE users_inner_0.id = posts."authorId") AS users_lat_0 ON true`,
 			params: [[1], [false]],
 		});
@@ -671,10 +661,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 				where: eq('entries.group.owner.id', 1),
 			}),
 		);
-	const underCte = (
-		where: Parameters<ReturnType<typeof filtered.select>['where']>[0],
-		name = 'w',
-	) =>
+	const underCte = (where: WhereIntent, name = 'w') =>
 		filtered
 			.withCte(name)
 			.fromUnnest({ id: [1] }, { id: 'int4' })
@@ -771,9 +758,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 			adapter,
 		});
 		const users = typed.tables.users;
-		const under = (
-			where: Parameters<ReturnType<typeof typed.select>['where']>[0],
-		) =>
+		const under = (where: WhereIntent) =>
 			typed
 				.withCte('w')
 				.fromUnnest({ id: [1] }, { id: 'int4' })
@@ -1129,6 +1114,13 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 								subquery('userProfiles').max('id').toWhereIntent('id', 'eq'),
 							),
 					),
+				lateralInclude: () =>
+					under(
+						o
+							.select('posts')
+							.include('profile')
+							.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+					),
 			};
 		};
 		it.each([
@@ -1173,6 +1165,20 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 				params,
 			});
 		});
+		it.each([
+			['without a schema, the CTE', '', ''],
+			['with a schema, the table', 'probe', 'probe.'],
+		] as const)(
+			'reads, through a lateral include %s (#1196)',
+			(_case, schemaName, prefix) => {
+				const o = schemaName ? base.withSchema(schemaName) : base;
+				const filter = filterOn('"userProfiles_inner_0"');
+				expect(dumped(forms(o).lateralInclude())).toEqual({
+					sql: `${CTE} SELECT posts.*, "userProfiles_lat_0".id AS "profile.id", "userProfiles_lat_0".active AS "profile.active", "userProfiles_lat_0".__dbsp_presence_profile AS __dbsp_presence_profile FROM ${prefix}posts LEFT JOIN LATERAL (SELECT "userProfiles_inner_0".id, "userProfiles_inner_0".active, "userProfiles_inner_0".id AS __dbsp_presence_profile FROM ${prefix}user_profiles AS "userProfiles_inner_0" WHERE "userProfiles_inner_0".id = posts.profile_id${filter ? ` AND ${filter}` : ''}) AS "userProfiles_lat_0" ON true`,
+					params,
+				});
+			},
+		);
 		it('keeps the refusal of a root and of a scalar projection, with and without a schema', () => {
 			for (const o of [base, base.withSchema('probe')]) {
 				const under = (body: ReturnType<typeof o.select>) =>

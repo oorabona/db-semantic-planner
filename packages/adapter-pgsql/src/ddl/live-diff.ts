@@ -3,6 +3,8 @@ import { emitWarning } from '@dbsp/core';
 import {
 	assertDeclaredEnumMapIdentity,
 	defaultIndexName,
+	readForeignKeyName,
+	recordForeignKeyName,
 	requireServerBoolean,
 } from '@dbsp/core/internal';
 import type {
@@ -24,6 +26,7 @@ import {
 	isExpressionCanonicalizationInfrastructureUnavailableError,
 	PlannedSchemaStagingError,
 } from '../expression-canonicalizer.js';
+import { groupsAreOff } from '../expression-groups.js';
 import { isEngineCanonicalIndex } from '../expression-provenance.js';
 import type {
 	IntrospectedModelIR,
@@ -45,6 +48,7 @@ import {
 	recordedIndexSpellings,
 } from '../physical-model/index.js';
 import { observedPgConstraints } from '../physical-model/observed-constraints.js';
+import { assertModelTarget } from '../schema-binding.js';
 import {
 	declaredSequenceNamesFromInventory,
 	LegacySequenceNameError,
@@ -178,6 +182,21 @@ export function modelForDeclaredAdoption(table: TableIR): ModelIR {
 		getRelationsTo: () => [],
 		isAmbiguous: () => ({ ambiguous: false, options: [] }),
 	};
+}
+
+/**
+ * The same model for a plan that is recorded, then read back as JSON. JSON keeps the name
+ * of a foreign key but not that it was declared, so both comparisons take it as recorded.
+ */
+export function modelForRecordedAdoption(table: TableIR): ModelIR {
+	return modelForDeclaredAdoption({
+		...table,
+		foreignKeys: table.foreignKeys.map((fk) =>
+			fk.name === undefined || readForeignKeyName(fk) !== undefined
+				? fk
+				: recordForeignKeyName({ ...fk }, { name: fk.name, source: 'catalog' }),
+		),
+	});
 }
 
 function isPoolClient(
@@ -463,8 +482,25 @@ export async function lookupIndexHistory(
  * PostgreSQL-aware comparison for declared adoption. A borrowed adapter keeps
  * the comparison on the executor holding the adoption locks.
  */
-export async function comparePgDeclaredAdoptionSchema(
+export function comparePgDeclaredAdoptionSchema(
 	input: ComparePgDeclaredAdoptionSchemaInput,
+): Promise<SchemaDiff> {
+	return compareDeclaredAdoptionSchema(input, false);
+}
+
+/**
+ * The same comparison before any step has started: the expressions of all
+ * tables are sent to PostgreSQL together.
+ */
+export function planPgDeclaredAdoptionSchema(
+	input: ComparePgDeclaredAdoptionSchemaInput,
+): Promise<SchemaDiff> {
+	return compareDeclaredAdoptionSchema(input, true);
+}
+
+async function compareDeclaredAdoptionSchema(
+	input: ComparePgDeclaredAdoptionSchemaInput,
+	groupExpressions: boolean,
 ): Promise<SchemaDiff> {
 	const adapter = isPoolClient(input.executor)
 		? createPgAdapter(input.executor, {
@@ -585,7 +621,7 @@ export async function comparePgDeclaredAdoptionSchema(
 			return Reflect.get(target, property, receiver);
 		},
 	});
-	const compared = await comparePgDatabaseSchema(
+	const compared = await comparePgDatabaseSchemaGrouped(
 		declarationScopedAdapter,
 		desired,
 		{
@@ -601,6 +637,7 @@ export async function comparePgDeclaredAdoptionSchema(
 			]),
 			managedIndexNames: history.managed,
 		},
+		groupExpressions,
 	);
 	const masked: SchemaDiff = {
 		...compared,
@@ -779,11 +816,26 @@ export async function comparePgDatabaseSchema(
 	desired: ModelIR,
 	options: ComparePgDatabaseSchemaOptions,
 ): Promise<SchemaDiff> {
+	return comparePgDatabaseSchemaGrouped(adapter, desired, options, true);
+}
+
+async function comparePgDatabaseSchemaGrouped(
+	adapter: PgAdapter,
+	desired: ModelIR,
+	options: ComparePgDatabaseSchemaOptions,
+	groupExpressions: boolean,
+): Promise<SchemaDiff> {
 	let live: ModelIR | undefined;
 	try {
-		return await compareLiveSchema(adapter, desired, options, (model) => {
-			live = model;
-		});
+		return await compareLiveSchema(
+			adapter,
+			desired,
+			options,
+			(model) => {
+				live = model;
+			},
+			groupExpressions && !groupsAreOff(),
+		);
 	} catch (error) {
 		// No diff carries the misplaced extensions now, so the error lists them:
 		// an expression that names the declared schema of one is a possible cause.
@@ -804,9 +856,11 @@ async function compareLiveSchema(
 	desired: ModelIR,
 	options: ComparePgDatabaseSchemaOptions,
 	onIntrospected: (model: ModelIR) => void,
+	groupExpressions: boolean,
 ): Promise<SchemaDiff> {
 	if (typeof options?.schema !== 'string' || options.schema.length === 0)
 		throw new PgPhysicalModelInputError('schema');
+	assertModelTarget(desired, options.schema);
 	const physicalDesired =
 		options?.physicalIndexModel ??
 		(options?.dbCasing === undefined
@@ -917,6 +971,7 @@ async function compareLiveSchema(
 					hasRawIndexPredicateFallback = rawFallback;
 					rawIndexPredicateFallbackCause = cause;
 				},
+				groupExpressions,
 			)
 		: {
 				desired: desiredModel,
@@ -1213,6 +1268,7 @@ async function canonicalizeLiveExpressions(
 		rawFallback: boolean,
 		cause?: unknown,
 	) => void,
+	groupExpressions: boolean,
 ): Promise<{
 	readonly desired: ModelIR;
 	readonly database: ModelIR;
@@ -1243,6 +1299,7 @@ async function canonicalizeLiveExpressions(
 				desired,
 				dbModel,
 				canonicalizerOptions,
+				groupExpressions,
 			),
 		);
 		recordRawDefaultExpressionSurfaces(
@@ -1664,6 +1721,7 @@ function hasEmittedPredicateBearingCreateIndex(
 				change.kind !== 'alter_foreign_key' &&
 				change.kind !== 'add_foreign_key' &&
 				!needsDataMigration(change) &&
+				change.kind !== 'policy_roles_undeclared' &&
 				change.meta?.protectedIndexRemoval !== true &&
 				change.meta?.unsafePartitionIndexCreation !== true &&
 				change.meta?.lookupDependentColumnRemoval === undefined &&

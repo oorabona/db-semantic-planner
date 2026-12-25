@@ -1,4 +1,4 @@
-import type { ModelIR, TableIR } from '@dbsp/types';
+import type { ModelIR, TableIR, UniqueConstraintIR } from '@dbsp/types';
 
 /** A multi-column UNIQUE constraint with each option written out, read from the catalogue or declared. */
 export interface PgObservedUniqueConstraint {
@@ -58,12 +58,25 @@ export function assertPgUniqueConstraintName(
 
 export const pgObservedConstraints = Symbol('PostgreSQL observed constraints');
 
-/** The observed UNIQUE constraints of each table that has some, in catalogue order. */
+/** The observed UNIQUE constraints of each table that has some, as a table would declare them. */
 export function observedPgUniqueConstraintsByTable(
 	model: ModelIR,
-): ReadonlyMap<string, readonly PgObservedUniqueConstraint[]> {
-	return groupPgUniqueConstraintsByTable(
+): ReadonlyMap<string, readonly UniqueConstraintIR[]> {
+	const byTable = groupPgUniqueConstraintsByTable(
 		observedPgConstraints(model)?.unique ?? [],
+	);
+	return new Map(
+		[...byTable].map(([table, constraints]) => [
+			table,
+			constraints.map((constraint) => ({
+				name: constraint.name,
+				columns: constraint.columns,
+				...(constraint.include.length > 0 && { include: constraint.include }),
+				...(constraint.nullsNotDistinct && { nullsNotDistinct: true }),
+				...(constraint.deferrable && { deferrable: true }),
+				...(constraint.initiallyDeferred && { initiallyDeferred: true }),
+			})),
+		]),
 	);
 }
 

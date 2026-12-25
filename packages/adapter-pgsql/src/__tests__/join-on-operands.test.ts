@@ -65,7 +65,7 @@ describe('join ON root qualifiers', () => {
 				});
 		}
 		const orm = createOrm({ schema: db, adapter });
-		for (const field of ['id', 'userProfiles.id']) {
+		for (const field of ['id', 'userProfiles.id'] as const) {
 			it(`emits the ${declared ? 'declared' : 'snake_case'} root qualifier for ${field} in a table ON`, () => {
 				expect(
 					orm

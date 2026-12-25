@@ -21,7 +21,7 @@ import {
 	executeGeneratorPlan,
 	type GeneratorExecutionResult,
 	lockPgJournalRun,
-	modelForDeclaredAdoption,
+	modelForRecordedAdoption,
 } from '@dbsp/adapter-pgsql/internal';
 import {
 	acquireExclusiveTransitionLease,
@@ -52,6 +52,7 @@ import { Command } from 'commander';
 import type { Pool } from 'pg';
 import { createDbConnection } from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
+import { printedError } from '../utils/printed-error.js';
 import {
 	decodeGeneratorPlanMaterial,
 	type GeneratorDurablePlan,
@@ -933,7 +934,14 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 	const line = `${escapeDiagnosticText(result.outcome)}: ${escapeDiagnosticText(result.runId)}`;
 	if (result.refusal) {
 		if ('address' in result.refusal)
-			return formatPreAppendRefusalHuman(line, result.refusal);
+			return [
+				formatPreAppendRefusalHuman(line, result.refusal),
+				...('result' in result &&
+				result.outcome === 'destructive-authority-refused' &&
+				'detail' in result.result
+					? [`detail: ${escapeDiagnosticText(String(result.result.detail))}`]
+					: []),
+			].join('\n');
 		return [
 			line,
 			`refusal: ${escapeDiagnosticText(result.refusal.cause)}`,
@@ -1448,7 +1456,7 @@ async function runApplyInternal(
 								// Outcome protocol provides its claimed pg session here. It is
 								// intentionally not the outer pool held by runApply.
 								executor,
-								model: modelForDeclaredAdoption(step.lifecycle.shape),
+								model: modelForRecordedAdoption(step.lifecycle.shape),
 								schema: recordedSchema,
 								dbCasing: material.dbCasing,
 								...(catalogRead === undefined ? {} : { catalogRead }),
@@ -1483,9 +1491,16 @@ async function runApplyInternal(
 						? defaultRefusal
 						: {
 								...defaultRefusal,
+								...(execution.outcome === 'destructive-authority-refused' &&
+								execution.refusal?.address !== undefined
+									? { address: execution.refusal.address }
+									: {}),
 								refusal: {
 									...defaultRefusal.refusal,
 									withheldAuthority,
+									...(withheldAuthority === 'destructive ownership authority'
+										? { state: 'unknown' as const }
+										: {}),
 								},
 							};
 				result = generatorApplyCommandResult(
@@ -1629,6 +1644,7 @@ export const applyCommand = new Command('apply')
 	.action(async (runId: string | undefined, options: ApplyOptions) => {
 		if (runId === undefined) {
 			let result: NoArgumentApplyResult | { readonly error: string };
+			let thrown: unknown;
 			try {
 				result = await runNoArgumentApply(
 					options,
@@ -1640,6 +1656,7 @@ export const applyCommand = new Command('apply')
 								console.log(formatPlanHuman(plan, options.dryRun === true)),
 				);
 			} catch (error) {
+				thrown = error;
 				result = {
 					error: error instanceof Error ? error.message : String(error),
 				};
@@ -1647,7 +1664,7 @@ export const applyCommand = new Command('apply')
 			if ('error' in result) {
 				if (options.format === 'json')
 					printCliJson({ outcome: 'apply-failed', ...result });
-				else console.error(`❌ ${escapeDiagnosticText(result.error)}`);
+				else console.error(`❌ ${printedError(thrown)}`);
 				process.exitCode = exitCodeForApplyOutcome('apply-failed');
 				return;
 			}

@@ -155,7 +155,6 @@ export interface ResolvedIncludeNode {
 	}[];
 	readonly targetRange: ResolvedRange;
 	readonly outputRange: ResolvedRange;
-	readonly cteRange?: ResolvedRange;
 	readonly relationType: RelationType;
 	readonly cardinality: 'one' | 'many';
 	readonly strategy: ResolvedIncludeStrategy;

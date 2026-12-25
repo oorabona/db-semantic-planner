@@ -41,8 +41,8 @@ describe('verifier coverage', () => {
 		const result = verifyFromDiff(diff, ['users'], ['users']);
 		const output = formatVerifyResult(result);
 
-		// Should be valid (no errors)
-		expect(output).toContain('Schema matches database');
+		expect(result.valid).toBe(true);
+		expect(output.split('\n')[0]).toBe('ℹ️  Schema drift detected (info only)');
 		// Should contain info section
 		expect(output).toContain('2 info:');
 	});

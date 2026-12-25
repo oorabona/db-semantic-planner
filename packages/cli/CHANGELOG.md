@@ -1,5 +1,60 @@
 # Changelog
 
+## [9.0.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v8.1.0...cli-v9.0.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* **nql:** a program where a with clause and a bind share a name is refused, also when it was right. Rename one of the two queries, and every use of it.
+* **core,types,adapter-pgsql,cli:** getSchemaFromDb() no longer uses the relation names of adapter.introspect(): include('posts') on users becomes include('author_posts'). With dbCasing "snake_case", column author_id becomes authorId. A recursive include with direction 'ancestors' through the inverse of a UNIQUE foreign key to the same table is refused: use 'descendants'.
+* **adapter-pgsql:** dbsp verify fails on a foreign key whose name differs from the declared one. A missing foreign key is added under its declared name instead of the derived one. ChangeKind has two new members.
+* **adapter-pgsql,cli:** ChangeKind gains enum_value_order. generateMigrationSQL() and generateDownSQL() throw DataMigrationRequiredError for a diff whose enum labels are in another order, which they rendered as nothing before. dbsp apply and migratePg refuse it, and dbsp verify reports it as a warning.
+* **core:** a ref() without `references` to a table whose `id` is not the primary key now has the type of `id`, not the type of the primary key. Set `type` on the ref() to keep another type.
+* **adapter-pgsql:** an included date or timestamp is a Date, an infinite one is a number, bytea is a Buffer, and intervals, points and arrays are what the parser of the connection returns. The SQL of dump() changes for them.
+* **cli:** some relations of an exported schema have another name. With two foreign keys (tenant_id, buyer_id) and (tenant_id, seller_id) to `members`, `tenant` and `tenant_ref` become `tenant_buyer` and `tenant_seller`. Export the schema again and use the name that the error lists.
+* **adapter-pgsql,cli:** under dbCasing snake_case, the target of ref() with a schema option is no longer converted. Write database names, such as ref('user_accounts', { schema: 'auth', references: ['account_id'] }), or export the schema again. An export that is now refused works with --db-casing preserve.
+* **core:** a comparison now reports a foreign key whose MATCH FULL, ON DELETE column list or DEFERRABLE INITIALLY IMMEDIATE is missing from the schema, and migratePg refuses it. Declare the attribute in ref(), as dbsp introspect writes it.
+* **adapter-pgsql:** a database with an undeclared UNIQUE constraint over several columns no longer compares as equal to the schema. Declare the constraint in uniqueConstraints to keep it; dbsp introspect writes these declarations.
+* **adapter-pgsql:** a migration that relied on CASCADE fails with 2BP01. Before, `ALTER TABLE "hr"."employees" DROP COLUMN "badge" CASCADE;` also removed a view that reads the column; after, it has no CASCADE and is refused: remove or change that view first. A changed partitioning and a removed enum value are the changes partition_change and enum_value_removal, in place of drop_table with isPartitionChange and drop_enum with isValueRemoval: generateMigrationSQL() and generateDownSQL() throw DataMigrationRequiredError, or leave them out with includeDestructive: false. dbsp verify reports partition_mismatch, enum_value_mismatch and undeclared_partition. Removing a table that is a partition or has some needs the right to lock it. A new enum, sequence or extension under the name of a removed one needs two migrations when the plan also changes an existing column.
+* **adapter-pgsql:** an extension is declared with its schema: `{ name: 'vector', schema: 'public' }` instead of `'vector'`. Use the schema where it is installed. `ModelIR.extensions` holds these objects. `migratePg` and `dbsp verify` report an extension installed in another schema.
+* **adapter-pgsql:** `readPgObservationContextFromLessor` and `readPgObservationContextFromClient` require their `schema` argument. Pass the schema the transition targets, for example `'public'`.
+
+### Features
+
+* **adapter-pgsql:** Plan the removal of an undeclared UNIQUE constraint ([#1928](https://github.com/oorabona/db-semantic-planner/issues/1928)) ([421ea72](https://github.com/oorabona/db-semantic-planner/commit/421ea7230dad20f3de8b788575352248798a9997)), closes [#1784](https://github.com/oorabona/db-semantic-planner/issues/1784)
+* **adapter-pgsql:** Use the declared name of a foreign key ([#2007](https://github.com/oorabona/db-semantic-planner/issues/2007)) ([262780a](https://github.com/oorabona/db-semantic-planner/commit/262780abf8faabceab7c61f744526a03ebe62e31))
+* **core,types,adapter-pgsql,cli:** Name an introspected schema like its export ([#2051](https://github.com/oorabona/db-semantic-planner/issues/2051)) ([bbe26dc](https://github.com/oorabona/db-semantic-planner/commit/bbe26dc7f701ef583a74e882064f20e48c54243f))
+* **core:** Carry the attributes of foreign keys ([#1917](https://github.com/oorabona/db-semantic-planner/issues/1917)) ([5cf8ac2](https://github.com/oorabona/db-semantic-planner/commit/5cf8ac2826aca4582da490f1b124ecc6eda5fed1)), closes [#1255](https://github.com/oorabona/db-semantic-planner/issues/1255) [#1762](https://github.com/oorabona/db-semantic-planner/issues/1762)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,cli:** Keep the database names that dbCasing does not give back ([#1946](https://github.com/oorabona/db-semantic-planner/issues/1946)) ([948d2e5](https://github.com/oorabona/db-semantic-planner/commit/948d2e59f39a0a78c7000e284c636ac1b8312f66)), closes [#1522](https://github.com/oorabona/db-semantic-planner/issues/1522) [#1520](https://github.com/oorabona/db-semantic-planner/issues/1520)
+* **adapter-pgsql,cli:** Keep the declared order of enum labels ([#1996](https://github.com/oorabona/db-semantic-planner/issues/1996)) ([47e2cf1](https://github.com/oorabona/db-semantic-planner/commit/47e2cf10a2b68b9f2d37d2fab4d07697c2ae01cc)), closes [#1831](https://github.com/oorabona/db-semantic-planner/issues/1831) [#1846](https://github.com/oorabona/db-semantic-planner/issues/1846)
+* **adapter-pgsql:** Declare and install extensions in a chosen schema ([#1867](https://github.com/oorabona/db-semantic-planner/issues/1867)) ([c41c861](https://github.com/oorabona/db-semantic-planner/commit/c41c861e0028f030662b2cdcf84ea5a6de5b59b3))
+* **adapter-pgsql:** Read an included column like a selected one ([#1960](https://github.com/oorabona/db-semantic-planner/issues/1960)) ([bb66803](https://github.com/oorabona/db-semantic-planner/commit/bb668033245dddf64d92dca53bd1ca1d385ac6bd)), closes [#1915](https://github.com/oorabona/db-semantic-planner/issues/1915)
+* **adapter-pgsql:** Read and compare the roles of a policy ([#2138](https://github.com/oorabona/db-semantic-planner/issues/2138)) ([ae15981](https://github.com/oorabona/db-semantic-planner/commit/ae15981913cfe5511976cf59d428417abdfc9586)), closes [#2074](https://github.com/oorabona/db-semantic-planner/issues/2074)
+* **adapter-pgsql:** Refuse to remove a table without its partitions ([#2118](https://github.com/oorabona/db-semantic-planner/issues/2118)) ([5790fe4](https://github.com/oorabona/db-semantic-planner/commit/5790fe43d1d43459a00a56f744794763e018540a)), closes [#2110](https://github.com/oorabona/db-semantic-planner/issues/2110)
+* **adapter-pgsql:** Remove only what the migration plan names ([#1868](https://github.com/oorabona/db-semantic-planner/issues/1868)) ([bd83c18](https://github.com/oorabona/db-semantic-planner/commit/bd83c186f7a584119b94fdc24231abef93e633c6)), closes [#1653](https://github.com/oorabona/db-semantic-planner/issues/1653) [#1655](https://github.com/oorabona/db-semantic-planner/issues/1655) [#1656](https://github.com/oorabona/db-semantic-planner/issues/1656) [#1658](https://github.com/oorabona/db-semantic-planner/issues/1658) [#1665](https://github.com/oorabona/db-semantic-planner/issues/1665) [#1585](https://github.com/oorabona/db-semantic-planner/issues/1585) [#1800](https://github.com/oorabona/db-semantic-planner/issues/1800)
+* **adapter-pgsql:** Require the target schema of managed operations ([#1808](https://github.com/oorabona/db-semantic-planner/issues/1808)) ([061a4ae](https://github.com/oorabona/db-semantic-planner/commit/061a4aee9d2a235cf6ffba6ca9ab5f292d7a0d44))
+* **cli:** Export and report every row of a result ([#1974](https://github.com/oorabona/db-semantic-planner/issues/1974)) ([db33812](https://github.com/oorabona/db-semantic-planner/commit/db33812b4c8ec000ce660b74499a3766f68338bb)), closes [#1580](https://github.com/oorabona/db-semantic-planner/issues/1580)
+* **cli:** Never give an exported relation name to another foreign key ([#1986](https://github.com/oorabona/db-semantic-planner/issues/1986)) ([c1acc5a](https://github.com/oorabona/db-semantic-planner/commit/c1acc5a3e665fec1415b8a05a52b9febb9ae6da5)), closes [#1898](https://github.com/oorabona/db-semantic-planner/issues/1898)
+* **cli:** Report the values as PostgreSQL writes them ([#2042](https://github.com/oorabona/db-semantic-planner/issues/2042)) ([21228c8](https://github.com/oorabona/db-semantic-planner/commit/21228c8dcda2ee7c677b81cf89c2c9946180e39b)), closes [#2036](https://github.com/oorabona/db-semantic-planner/issues/2036)
+* **cli:** Say that the schema matches only when verify finds no issue ([#2027](https://github.com/oorabona/db-semantic-planner/issues/2027)) ([0f87bdd](https://github.com/oorabona/db-semantic-planner/commit/0f87bddae3b0e80463485f7b4449239f35114034)), closes [#2023](https://github.com/oorabona/db-semantic-planner/issues/2023)
+* **cli:** Show only the user, host, port and database of a connection ([#1947](https://github.com/oorabona/db-semantic-planner/issues/1947)) ([6362aed](https://github.com/oorabona/db-semantic-planner/commit/6362aeda3ca5834208bcc1dfc73747ced73df14b))
+* **core:** Give a ref() column the type of the column it references ([#1991](https://github.com/oorabona/db-semantic-planner/issues/1991)) ([c5be640](https://github.com/oorabona/db-semantic-planner/commit/c5be640eb39c1b797f2a2bda948d8591d14eb217)), closes [#1743](https://github.com/oorabona/db-semantic-planner/issues/1743) [#1530](https://github.com/oorabona/db-semantic-planner/issues/1530)
+* **nql:** Refuse a with clause that takes the name of a bind ([#2098](https://github.com/oorabona/db-semantic-planner/issues/2098)) ([88f0c70](https://github.com/oorabona/db-semantic-planner/commit/88f0c700c534b325b80e8fc96dadda9f71163acc)), closes [#2096](https://github.com/oorabona/db-semantic-planner/issues/2096)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 14.0.0
+    * @dbsp/core bumped to 12.0.0
+    * @dbsp/nql bumped to 6.0.0
+    * @dbsp/types bumped to 11.0.0
+
 ## [8.1.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v8.1.0...cli-v8.1.1) (2026-12-24)
 
 Connection addresses are now shown without any password. If you gave the password as a `?password=` parameter to `dbsp introspect`, check the header of the generated file, and change that password if the file was shared.
