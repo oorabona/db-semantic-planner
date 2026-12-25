@@ -42,6 +42,14 @@ export function keepsValueInJson(column: ColumnIR): boolean {
 	return !isArray && storages.includes(base);
 }
 
+/** Whether a column stores `json`, whose values `jsonb` can alter or refuse. */
+export function storesJson(column: ColumnIR | undefined): boolean {
+	return (
+		column?.originalDbType !== undefined &&
+		canonicalDbTypeParts(column.originalDbType).base === 'json'
+	);
+}
+
 /** The SQL of one value of an included row. */
 export function includedValueNode(value: Node, column: PayloadColumn): Node {
 	if (column.typedCell !== undefined) return typedCellNode(value);

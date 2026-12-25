@@ -148,6 +148,7 @@ import {
 } from './handlers/types.js';
 import { buildKeyCorrelation } from './handlers/where/exists.js';
 import { compileValue } from './handlers/where/utils.js';
+import { storesJson } from './included-values.js';
 import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { inheritedOutput } from './projection-envelope.js';
@@ -2789,7 +2790,10 @@ export class PlanCompiler {
 								...(decision.alias ? { name: decision.alias } : {}),
 							},
 						};
-						if (trusted.cardinality === 'many')
+						const selected = this.model
+							?.getTable(trusted.targetTable)
+							?.columns.find(({ name }) => name === trusted.selectedColumn);
+						if (trusted.cardinality === 'many' && !storesJson(selected))
 							this.relatedListTargets.add(target);
 						targetList.push(target);
 						break;
@@ -3784,13 +3788,14 @@ export class PlanCompiler {
 
 	/**
 	 * Read the lists of related rows as `jsonb`: SELECT DISTINCT compares every
-	 * value of a row, and PostgreSQL has no equality for `json`.
+	 * value of a row, and PostgreSQL has no equality for `json`. A list of stored
+	 * `json` values stays as it is, and PostgreSQL refuses it like the column.
 	 */
 	private compareRelatedLists(targets: readonly Node[]): void {
 		for (const target of targets) {
 			if (!this.relatedListTargets.has(target)) continue;
 			const { ResTarget } = target as { ResTarget: { val: Node } };
-			ResTarget.val = typeCast(ResTarget.val, 'jsonb');
+			ResTarget.val = typeCast(ResTarget.val, 'pg_catalog.jsonb');
 		}
 	}
 

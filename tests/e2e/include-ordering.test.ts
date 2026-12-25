@@ -170,4 +170,41 @@ describe('distinct() on a query that reads related rows (#2117)', () => {
 			['Other', 961_003],
 		]);
 	});
+
+	it('reads two lists, and the columns of a lateral include', async () => {
+		const posts = (await blog())
+			.select('posts')
+			.columns(['title'])
+			.where(eq('authorId', 961_003))
+			.distinct();
+		expect(
+			await posts.include('author').include('comments').all(),
+		).toMatchObject([
+			{ title: 'Other', author: { name: 'Ana' }, comments: [] },
+		]);
+		expect(
+			await posts
+				.include('author')
+				.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+				.all(),
+		).toMatchObject([{ title: 'Other', author: { id: 961_003, name: 'Ana' } }]);
+	});
+
+	it('reads a list and a single value from an NQL binding', async () => {
+		const orm = await blog();
+		const lists = await orm.nql<{ titles: string[] }>`authors
+			| where id >= ${961_001} and id <= ${961_005} | select id | bind a
+a
+			| select distinct posts.title as titles`.all();
+		expect(lists.map(({ titles }) => titles).sort()).toEqual([
+			[],
+			['First'],
+			['Other'],
+		]);
+		const names = await orm.nql<{ writer: string }>`posts
+			| where id >= ${961_101} and id <= ${961_103} | select id, authorId | bind p
+p
+			| select distinct author.name as writer`.all();
+		expect(names).toEqual([{ writer: 'Ana' }]);
+	});
 });
