@@ -85,7 +85,7 @@ features:
     <div class="step-number">2</div>
     <div class="step-content">
       <h3>Planner decides</h3>
-      <p>The semantic planner selects relation filters by cardinality, selects includes by query shape and capabilities, extracts CTEs, optimizes.</p>
+      <p>The semantic planner selects relation filters by cardinality and includes by query shape and capabilities.</p>
       <code class="step-code">include-strategy: json_agg (PostgreSQL default)</code>
     </div>
   </div>

@@ -42,7 +42,7 @@ console.log(dump.plan);    // PlanReport with decisions + reasoning
 
 ## Key features
 
-- **Intent-first** — Declare what to fetch; the planner decides JOIN vs EXISTS, aliasing, CTE extraction
+- **Intent-first** — Declare what to fetch; the planner decides JOIN vs EXISTS and aliasing
 - **Type-safe** — Full TypeScript inference from schema definition to query result types
 - **Observable** — Every query exposes `dump()` returning plan decisions, SQL, and bound parameters
 - **Deterministic** — Same inputs always produce the same SQL and plan (stable aliasing)
