@@ -93,6 +93,9 @@ function perRowReason(
 				? 'the condition reads inside a JSON value'
 				: (left(condition.left) ?? right(condition.right));
 		case 'like':
+			return condition.jsonPath
+				? 'the condition reads inside a JSON value'
+				: left(condition.left);
 		case 'any':
 		case 'null':
 			return left(condition.left);

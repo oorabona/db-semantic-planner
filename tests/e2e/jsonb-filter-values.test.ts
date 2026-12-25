@@ -535,6 +535,24 @@ d | where document = ${value} | select id`.all(),
 		).toEqual([{ id: 1 }]);
 	});
 
+	it('matches like on the text of a JSON value in NQL (#2000)', async () => {
+		const scoped = await orm;
+		const arrow = scoped.nql`docs | where body->>'a' like '[1%' | select id`;
+		expect(arrow.dump().sql).toBe(
+			`SELECT docs.id FROM ${SCHEMA}.docs WHERE docs.body ->> $1 LIKE $2`,
+		);
+		expect(arrow.dump().params).toEqual(['a', '[1%']);
+		expect(await arrow.all()).toEqual([{ id: 2 }]);
+		expect(
+			await scoped.nql`docs | where json_extract_text(body, 'a') like '%2]' | select id`.all(),
+		).toEqual([{ id: 2 }]);
+		expect(() =>
+			scoped.nql`docs | where body->'a' like '[1%' | select id`.dump(),
+		).toThrow(
+			'like matches text, and -> gives a JSON value. Extract the text with ->> or json_extract_text().',
+		);
+	});
+
 	it('reads a related column that the root table does not have', async () => {
 		const rows = await (await orm)
 			.select('notes')

@@ -2281,6 +2281,9 @@ export function resolveConditionContext(
 				return {
 					kind: 'like',
 					left: left(),
+					...(node.jsonPath && {
+						jsonPath: node.jsonPath.map((v) => parameter(v)),
+					}),
 					pattern: parameter(node.pattern),
 					caseInsensitive: node.caseInsensitive === true,
 					...(node.escape !== undefined && { escape: parameter(node.escape) }),

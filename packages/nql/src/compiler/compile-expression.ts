@@ -16,6 +16,7 @@ import type {
 	WhereIntent,
 	WhereJsonContainsIntent,
 	WhereJsonExistsIntent,
+	WhereLikeIntent,
 	WhereRangeIntent,
 	WhereRelationFilterIntent,
 } from '@dbsp/types';
@@ -214,6 +215,8 @@ function compileComparison(
 			);
 		}
 		/* v8 ignore stop -- @preserve */
+		if (comp.operator === 'like')
+			return jsonLike(comp, base, jsonLeft.path, jsonLeft.mode, '->', ctx);
 		const operator = mapComparisonOperator(comp.operator);
 		const value = filterOperand(comp.right, ctx, fns, base.field);
 		const intent = {
@@ -254,6 +257,15 @@ function compileComparison(
 			const keys = comp.left.args
 				.slice(1)
 				.map((a) => coerceToStringKey(a, `${fn}() path argument`, ctx));
+			if (comp.operator === 'like')
+				return jsonLike(
+					comp,
+					base,
+					keys,
+					fn === 'json_extract' ? 'json' : 'text',
+					'json_extract()',
+					ctx,
+				);
 			const operator = mapComparisonOperator(comp.operator);
 			const value = filterOperand(comp.right, ctx, fns, base.field);
 			const intent = {
@@ -315,6 +327,28 @@ function compileComparison(
 		value,
 	};
 	return intent;
+}
+
+/** `like` on the text of a JSON value: `data->>'x' like 'a%'`. */
+function jsonLike(
+	comp: NqlComparisonExpression,
+	base: NonNullable<ReturnType<typeof filterField>>,
+	jsonPath: readonly (string | ParamIntent)[],
+	mode: 'json' | 'text',
+	written: string,
+	ctx: CompilerContext,
+): WhereLikeIntent {
+	if (mode === 'json')
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			`like matches text, and ${written} gives a JSON value. Extract the text with ->> or json_extract_text().`,
+		);
+	return {
+		kind: 'like',
+		...base,
+		pattern: coerceToStringKey(comp.right, 'LIKE pattern', ctx),
+		jsonPath,
+	};
 }
 
 function compileHavingAggregateComparison(
