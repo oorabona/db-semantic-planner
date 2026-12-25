@@ -581,6 +581,69 @@ describe('processDotCommand — coverage', () => {
 			expect(result.output).toContain('empty');
 		});
 
+		it.each([
+			[
+				'22P04',
+				'missing data for column "id"',
+				'COPY users, line 2: "secret"',
+				'missing data for column "id" (COPY users, line 2). For a file of another tool, or a view or a table that COPY refuses, use .load --detect',
+			],
+			[
+				'23505',
+				'duplicate key value violates unique constraint "users_pkey"',
+				'COPY users, line 2',
+				'duplicate key value violates unique constraint "users_pkey" (COPY users, line 2)',
+			],
+			[undefined, 'connection timeout', undefined, 'connection timeout'],
+		])(
+			'reports the error %s with its line, without the text of the file',
+			async (code, message, where, error) => {
+				const csvFile = join(testDir, 'refused.csv');
+				writeFileSync(csvFile, 'email,id\nsecret\n');
+				const copyFrom = vi
+					.fn()
+					.mockRejectedValue(
+						Object.assign(new Error(message), { code, where }),
+					);
+
+				const result = await processDotCommand(
+					`.load users ${csvFile}`,
+					mockSchema,
+					createState({ dbConnection: createMockDbConnection({ copyFrom }) }),
+				);
+
+				expect(result).toEqual({
+					output: `❌ Load failed: ${error}`,
+					success: false,
+					dbSuccess: false,
+					error,
+				});
+			},
+		);
+
+		it('does not run COPY for a file that is empty or that it cannot read', async () => {
+			const emptyFile = join(testDir, 'nothing.csv');
+			writeFileSync(emptyFile, '');
+			const connection = createMockDbConnection();
+			const load = (file: string) =>
+				processDotCommand(
+					`.load users ${file}`,
+					mockSchema,
+					createState({ dbConnection: connection }),
+				);
+
+			expect(await load(emptyFile)).toEqual({
+				output: '⚠️ CSV file is empty — no rows to import',
+			});
+			const error = 'EISDIR: illegal operation on a directory, read';
+			expect(await load(testDir)).toEqual({
+				output: `❌ Load failed: ${error}`,
+				success: false,
+				error,
+			});
+			expect(connection.copyFrom).not.toHaveBeenCalled();
+		});
+
 		it('gives PostgreSQL the columns in the order of the file', async () => {
 			const csvFile = join(testDir, 'copy.csv');
 			writeFileSync(
@@ -601,7 +664,7 @@ describe('processDotCommand — coverage', () => {
 
 			expect(copyFrom.mock.calls).toEqual([
 				[
-					'COPY "my_tenant"."users" ("email", "first\nname", "id") FROM STDIN (FORMAT csv, HEADER)',
+					'COPY "my_tenant"."users" ("email", "first\nname", "id") FROM STDIN (FORMAT csv, HEADER, ENCODING \'UTF8\')',
 					csvFile,
 				],
 			]);
@@ -782,12 +845,15 @@ describe('processDotCommand — coverage', () => {
 			expect(result.output).toContain('Table not found: unknown_table');
 		});
 
-		it('writes the output of COPY to the file', async () => {
+		it('replaces the file with the output of COPY', async () => {
 			const outFile = join(testDir, 'dump-output.csv');
+			writeFileSync(outFile, 'an earlier and longer file\n'.repeat(9));
 			const copyTo = vi.fn(
 				async (_sql: string, write: (chunk: Buffer) => Promise<void>) => {
-					await write(Buffer.from('id,name\n1,'));
-					await write(Buffer.from('Alice\n'));
+					// A chunk may end inside a character.
+					const output = Buffer.from('id,name\n1,Zoé\n');
+					await write(output.subarray(0, -2));
+					await write(output.subarray(-2));
 					return 1;
 				},
 			);
@@ -803,14 +869,14 @@ describe('processDotCommand — coverage', () => {
 			);
 
 			expect(copyTo.mock.calls[0]?.[0]).toBe(
-				'COPY (SELECT * FROM "tenant_x"."users") TO STDOUT (FORMAT csv, HEADER)',
+				'COPY (SELECT * FROM "tenant_x"."users") TO STDOUT (FORMAT csv, HEADER, ENCODING \'UTF8\')',
 			);
 			expect(result).toEqual({
 				output: `✅ Dumped 1 rows from users to ${outFile}`,
 				success: true,
 				dbSuccess: true,
 			});
-			expect(readFileSync(outFile, 'utf8')).toBe('id,name\n1,Alice\n');
+			expect(readFileSync(outFile, 'utf8')).toBe('id,name\n1,Zoé\n');
 		});
 
 		it('returns the error of COPY', async () => {

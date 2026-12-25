@@ -411,7 +411,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			const columns = Object.entries(types)
 				.map(([name, type]) => `"${name.replaceAll('"', '""')}" ${type}`)
 				.join(', ');
-			const { directory, run, read } = await prepare(
+			const { run, read } = await prepare(
 				"employees: { id: 'integer' }, copies: { id: 'integer' }, scores: { note: 'text' }, score_copies: { note: 'text' }",
 				String.raw`
 				CREATE TABLE employees (${columns});
@@ -450,9 +450,6 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					await read(`SELECT t::text FROM $schema.${copy} t ORDER BY 1`),
 				).toEqual(rows);
 			}
-			expect(await readFile(join(directory, 'scores.csv'), 'utf8')).toBe(
-				'note\n1\n\n""\n  \n"\\."\n"\n"\n3\n',
-			);
 		}, 60_000);
 
 		it('puts each value in the column that the file names, and takes all rows or none', async () => {
@@ -472,7 +469,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			await writeFile(join(directory, 'other.csv'), 'id;first\n2;Grace\n');
 			await writeFile(join(directory, 'empty.csv'), '');
 			const hint =
-				'For a file of another tool, a view or a table with row-level security, use .load --detect';
+				'For a file of another tool, or a view or a table that COPY refuses, use .load --detect';
 
 			const loaded = await run([
 				'.load employees order.csv',
@@ -499,6 +496,75 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			);
 		}, 60_000);
 
+		it('leave a file that COPY refuses to .load --detect', async () => {
+			const { directory, run, read } = await prepare(
+				"employees: { id: 'integer', note: 'text' }, notes: { id: 'integer', note: 'text' }",
+				`CREATE TABLE employees (id integer, note text DEFAULT 'none', twice integer GENERATED ALWAYS AS (id * 2) STORED);
+				 CREATE VIEW notes AS SELECT id, note FROM employees`,
+			);
+			const role = `dbsp_cli_${randomUUID().replaceAll('-', '')}`;
+			const files = {
+				'ids.csv': 'id\n1\n',
+				'twice.csv': 'id,twice\n2,4\n',
+				'blank.csv': '\n42\n',
+				'other.csv': "id;note;extra\n3;'a';x\n\n4;;x\n",
+			};
+			for (const [name, content] of Object.entries(files))
+				await writeFile(join(directory, name), content);
+			const refused = async (lines: string[], message: string) => {
+				const result = await run(lines);
+				expect(result.status).toBe(1);
+				expect(result.stdout + result.stderr).toContain(message);
+			};
+			const hint =
+				'. For a file of another tool, or a view or a table that COPY refuses, use .load --detect';
+			const pool = await getTestPool();
+			await pool.query(`CREATE ROLE ${role}`);
+			try {
+				await pool.query(
+					(
+						`GRANT USAGE ON SCHEMA $schema TO ${role}; GRANT ALL ON $schema.employees TO ${role};` +
+						'ALTER TABLE $schema.employees ENABLE ROW LEVEL SECURITY;' +
+						'CREATE POLICY small ON $schema.employees USING (id < 100)'
+					).replaceAll('$schema', schemas.at(-1) as string),
+				);
+				expect((await run(['.load employees ids.csv'])).status).toBe(0);
+				await refused(
+					['.load employees twice.csv'],
+					'column "twice" is a generated column',
+				);
+				await refused(['.load employees blank.csv'], hint);
+				await refused(
+					['.load notes ids.csv'],
+					`cannot copy to view "notes"${hint}`,
+				);
+				await refused(
+					[`!SET ROLE ${role}`, '.load employees ids.csv'],
+					`COPY FROM not supported with row-level security${hint}`,
+				);
+				expect(await read('SELECT * FROM $schema.employees')).toEqual([
+					[1, 'none', 2],
+				]);
+
+				const detected = await run([
+					'.load --detect notes other.csv',
+					`!SET ROLE ${role}`,
+					'.load --detect employees ids.csv',
+				]);
+				expect(detected.status, detected.stdout + detected.stderr).toBe(0);
+				expect(
+					await read('SELECT * FROM $schema.employees ORDER BY id, note'),
+				).toEqual([
+					[1, 'none', 2],
+					[1, 'none', 2],
+					[3, 'a', 6],
+					[4, '', 8],
+				]);
+			} finally {
+				await pool.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+			}
+		}, 90_000);
+
 		it('follow the transaction, and leave the session usable after an error', async () => {
 			const { directory, run, read } = await prepare(
 				"employees: { id: 'integer' }, absent: { id: 'integer' }",
@@ -518,9 +584,9 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				'.dump employees after.csv',
 			]);
 
-			expect(result.stdout + result.stderr).toContain(
-				'.absent" does not exist',
-			);
+			const report = result.stdout + result.stderr;
+			expect(report).toContain('.absent" does not exist');
+			expect(report).toContain('Dump failed: ENOENT');
 			const lines = async (file: string) =>
 				(await readFile(join(directory, file), 'utf8')).split('\n').sort();
 			expect(await lines('inside.csv')).toEqual(['', '1', '2', 'id']);

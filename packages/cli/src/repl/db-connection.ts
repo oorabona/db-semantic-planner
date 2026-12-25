@@ -199,11 +199,15 @@ export async function createDbConnection(
 	async function runCopy(
 		copy: (client: pg.PoolClient) => Promise<number>,
 	): Promise<number> {
-		const client = txClient ?? (await connectPgCheckout(pool));
+		if (txClient) {
+			const client = txClient;
+			return queryPgCheckout(client, () => copy(client));
+		}
+		const client = await connectPgCheckout(pool);
 		try {
 			return await queryPgCheckout(client, () => copy(client));
 		} finally {
-			if (client !== txClient) releasePgCheckout(client);
+			releasePgCheckout(client);
 		}
 	}
 
@@ -214,6 +218,10 @@ export async function createDbConnection(
 			runCopy(async (client) => {
 				const output = client.query(copyToStdout(sql));
 				for await (const chunk of output) await write(chunk);
+				// The output ends before PostgreSQL confirms the command and gives its
+				// number of rows. The next query waits for both, or fails.
+				output.on('error', () => {});
+				await client.query('');
 				return output.rowCount;
 			}),
 

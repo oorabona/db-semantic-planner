@@ -52,6 +52,18 @@ const DOT_COMMANDS = [
 		description: 'Execute SQL file (DDL, seed data)',
 	},
 	{
+		command: '.load <table> <file>',
+		description: 'Load a CSV file, in the format of PostgreSQL',
+	},
+	{
+		command: '.load --detect <table> <file>',
+		description: 'Load a CSV file of another tool, guessing its format',
+	},
+	{
+		command: '.dump <table> <file>',
+		description: 'Write a table to a CSV file, in the format of PostgreSQL',
+	},
+	{
 		command: '.parse [on|off]',
 		description: 'Toggle parse tree (AST) output for queries',
 	},

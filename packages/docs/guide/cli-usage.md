@@ -196,20 +196,20 @@ CSV file:
 .load employees rows.csv
 ```
 
-Both use `COPY`, with the CSV format of PostgreSQL. An empty cell is `NULL`, and `""` is an empty
-text. The rows that `.dump` writes come back the same from `.load`, into a table with the same
-columns and the same `DateStyle` and `IntervalStyle`. `.load` inserts all the rows, or none if one
-row fails.
+Both use `COPY`, with the CSV format of PostgreSQL, in UTF-8. An empty cell is `NULL`, and `""` is
+an empty text. `.load` can read back what `.dump` wrote, into a table with the same columns, except
+a table with a generated column. PostgreSQL writes some types by the settings of the session, such
+as `DateStyle`, `extra_float_digits` and `lc_monetary`: keep the same settings for both commands,
+with the default `extra_float_digits`.
 
 `.load` reads the names of the columns in the first line. The file may leave columns out or have
-another order. PostgreSQL refuses a name that the table does not have, and a value for a generated
-column.
+another order. PostgreSQL refuses a name that the table does not have. If it refuses a row, `.load`
+inserts none.
 
 `.load --detect` guesses the format of a file instead: its separator, its quote character, and
-whether it has a header. Use it
-
-- for a file of another tool, for example with `;` between the cells;
-- to load into a view, or into a table with row-level security, which `COPY` refuses.
+whether it has a header. Use it for a file of another tool, for example with `;` between the cells.
+It also inserts the rows without `COPY`, which refuses most views, and a table when its row-level
+security applies to you.
 
 ```text
 .load --detect employees export.csv
@@ -217,7 +217,8 @@ whether it has a header. Use it
 
 Do not use it to copy a table. An empty cell becomes an empty text, a blank line is skipped, a cell
 between apostrophes can lose them, and a column that the schema file does not have is left out. The
-rows are inserted 100 at a time, and an error keeps the rows inserted before it.
+rows are inserted 100 at a time: outside a transaction, an insert that fails keeps the rows of the
+inserts before it.
 
 ## Published internal adapter export
 

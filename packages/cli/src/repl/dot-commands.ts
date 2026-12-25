@@ -462,19 +462,31 @@ function splitFirstWord(text: string): [word: string, rest: string] {
 	return [word, trimmed.slice(word.length).trim()];
 }
 
-const LOAD_DETECT_HINT =
-	'For a file of another tool, a view or a table with row-level security, use .load --detect';
+/** Errors on the format of the file, or on a target that COPY cannot write to. */
+const LOAD_DETECT_SQLSTATES = new Set([
+	'0A000', // feature_not_supported: row-level security
+	'22007', // invalid_datetime_format
+	'22P02', // invalid_text_representation
+	'22P04', // bad_copy_file_format
+	'42601', // syntax_error: a column without a name
+	'42703', // undefined_column
+	'42809', // wrong_object_type: a view
+]);
 
-/** The message of an error, and the line of the file where PostgreSQL found it. */
-function copyErrorMessage(err: unknown): string {
+/** Say why a load failed, and name the other reader when it may read the file. */
+function loadErrorMessage(err: unknown): string {
 	if (!(err instanceof Error)) return String(err);
-	const { where } = err as { where?: unknown };
-	return typeof where === 'string' && where !== ''
-		? `${err.message} (${where})`
-		: err.message;
+	const { code, where } = err as { code?: unknown; where?: unknown };
+	// "COPY employees, line 3, column hired: "…"": the text of the file is left out.
+	const place = typeof where === 'string' ? where.split(': "')[0] : '';
+	const message = place ? `${err.message} (${place})` : err.message;
+	return err instanceof CsvParseError ||
+		(typeof code === 'string' && LOAD_DETECT_SQLSTATES.has(code))
+		? `${message}. For a file of another tool, or a view or a table that COPY refuses, use .load --detect`
+		: message;
 }
 
-/** Load a file with `COPY`: PostgreSQL reads every value, and takes all rows or none. */
+/** Load a file with one `COPY`: if PostgreSQL refuses a row, it inserts none. */
 async function loadWithCopy(
 	connection: DbConnection,
 	table: string,
@@ -484,7 +496,7 @@ async function loadWithCopy(
 	let dbSuccess: boolean | undefined;
 	try {
 		const columns = await readCopyCsvHeader(filePath);
-		if (columns.length === 0) {
+		if (columns === undefined) {
 			return { output: '⚠️ CSV file is empty — no rows to import' };
 		}
 		// COPY skips the header without reading it, so the names have to say where
@@ -494,7 +506,7 @@ async function loadWithCopy(
 			.join(', ');
 		dbSuccess = false;
 		const rowCount = await connection.copyFrom(
-			`COPY ${target} (${columnList}) FROM STDIN (FORMAT csv, HEADER)`,
+			`COPY ${target} (${columnList}) FROM STDIN (FORMAT csv, HEADER, ENCODING 'UTF8')`,
 			filePath,
 		);
 		return {
@@ -503,10 +515,7 @@ async function loadWithCopy(
 			dbSuccess: true,
 		};
 	} catch (err) {
-		const message = copyErrorMessage(err);
-		// A file that cannot be read stays so with the other reader.
-		const readable = dbSuccess !== undefined || err instanceof CsvParseError;
-		const error = readable ? `${message}. ${LOAD_DETECT_HINT}` : message;
+		const error = loadErrorMessage(err);
 		return {
 			output: `❌ Load failed: ${error}`,
 			success: false,
@@ -634,7 +643,7 @@ async function handleLoad(
 				};
 			}
 			dbSuccess = true;
-			totalInserted += batch.length;
+			totalInserted += result.rowCount;
 		}
 
 		const formatInfo = `separator: '${csvData.format.separator === '\t' ? '\\t' : csvData.format.separator}', header: ${csvData.format.hasHeader ? 'yes' : 'no'}`;
@@ -697,8 +706,8 @@ async function handleDump(
 	let dbSuccess: boolean | undefined;
 	let directory: string | undefined;
 	try {
-		// The rows go through a temporary file, so that a dump that fails leaves an
-		// earlier file as it was.
+		// The rows go through a temporary file, so that an earlier file stays as it
+		// was when PostgreSQL refuses the dump.
 		directory = await mkdtemp(join(tmpdir(), 'dbsp-dump-'));
 		const temporaryPath = join(directory, 'rows.csv');
 		const file = await open(temporaryPath, 'w');
@@ -707,7 +716,7 @@ async function handleDump(
 		try {
 			dbSuccess = false;
 			rowCount = await state.dbConnection.copyTo(
-				`COPY (SELECT * FROM ${schemaPrefix}"${dumpTableName}") TO STDOUT (FORMAT csv, HEADER)`,
+				`COPY (SELECT * FROM ${schemaPrefix}"${dumpTableName}") TO STDOUT (FORMAT csv, HEADER, ENCODING 'UTF8')`,
 				async (chunk) => {
 					if (fileError !== undefined) return;
 					try {
@@ -733,7 +742,7 @@ async function handleDump(
 			dbSuccess,
 		};
 	} catch (err) {
-		const message = copyErrorMessage(err);
+		const message = err instanceof Error ? err.message : String(err);
 		return {
 			output: `❌ Dump failed: ${message}`,
 			success: false,

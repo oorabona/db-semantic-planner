@@ -596,24 +596,26 @@ export async function parseCsvFile(
 
 /**
  * Read the column names in the first record of a file that `COPY` reads with its
- * default CSV options. Returns no name for an empty file.
+ * default CSV options. Returns `undefined` for an empty file.
  */
-export async function readCopyCsvHeader(filePath: string): Promise<string[]> {
-	let header = '';
+export async function readCopyCsvHeader(
+	filePath: string,
+): Promise<string[] | undefined> {
+	let header: string | undefined;
 	let inQuotes = false;
 	read: for await (const chunk of createReadStream(filePath, 'utf-8')) {
 		for (let i = 0; i < chunk.length; i++) {
 			if (chunk[i] === '"') inQuotes = !inQuotes;
 			else if (!inQuotes && (chunk[i] === '\n' || chunk[i] === '\r')) {
-				header += chunk.slice(0, i);
+				header = (header ?? '') + chunk.slice(0, i);
 				break read;
 			}
 		}
-		header += chunk;
+		header = (header ?? '') + chunk;
 	}
+	if (header === undefined) return undefined;
 	// Some tools start a UTF-8 file with a byte order mark.
-	header = header.replace(/^\uFEFF/, '');
-	return header === '' ? [] : parseCsvLine(header, ',', '"', 1);
+	return parseCsvLine(header.replace(/^\uFEFF/, ''), ',', '"', 1);
 }
 
 // ============================================================================

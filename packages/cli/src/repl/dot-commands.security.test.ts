@@ -265,7 +265,7 @@ describe('[SEC-S2] CSV column names in .load', () => {
 			createState({ dbConnection: db }),
 		);
 		expect(db.copyFrom).toHaveBeenCalledWith(
-			'COPY "users" ("id", "x"") FROM STDIN; --") FROM STDIN (FORMAT csv, HEADER)',
+			'COPY "users" ("id", "x"") FROM STDIN; --") FROM STDIN (FORMAT csv, HEADER, ENCODING \'UTF8\')',
 			csvFile,
 		);
 	});
