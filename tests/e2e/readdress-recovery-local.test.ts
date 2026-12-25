@@ -6,8 +6,10 @@ import type { SchemaChange } from '@dbsp/adapter-pgsql';
 import {
 	acquirePgLedgerLocks,
 	createPgGeneratedManagedStep,
+	createPgPhysicalModel,
 	createPgTransitionRunPersister,
 	generatedPostconditionForChange,
+	migratePg,
 	readPgCatalogueIdentity,
 	readPgLedgerAddressChain,
 	readPgLedgerReservationsForExecution,
@@ -36,6 +38,7 @@ import {
 } from '../../packages/cli/src/commands/apply.js';
 import type { GeneratorDurablePlan } from '../../packages/cli/src/commands/generator-plan.js';
 import { runInspect } from '../../packages/cli/src/commands/inspect.js';
+import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
 import { openFixtureOutcomeClaim } from './outcome-claim-fixture.js';
 import { dropSchema, getTestPool } from './testkit/index.js';
 
@@ -576,6 +579,33 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 			declaration: { from: { name: 'source' }, to: { name: 'renamed' } },
 		});
 		requireCompleted(result);
+		// The adopted index is tracked, so it moves with the table; migratePg
+		// then reads the renamed table and its index without drift.
+		const moved = await readPgLedgerAddressChain(
+			pool,
+			{ scope: 'schema', schema },
+			address(
+				schema,
+				databaseId,
+				index.name,
+				'index',
+				address(schema, databaseId, 'renamed'),
+			),
+		);
+		expect(moved.terminalMember?.eventKind).toBe('readdressed-from');
+		const renamed = { ...readdressTable('renamed'), indexes: [index] };
+		const renamedTables = new Map([[renamed.name, renamed]]);
+		await expect(
+			migratePgInternal(
+				pool,
+				{
+					...desired,
+					tables: renamedTables,
+					getTable: (name) => renamedTables.get(name),
+				},
+				{ schema },
+			),
+		).resolves.toMatchObject({ kind: 'no-drift', applied: [] });
 	});
 
 	it('SC-54: cross-schema move carries the table, index, owned sequence, and one pair id', async () => {
@@ -1188,6 +1218,93 @@ describe('dbsp apply with a declared re-address (#1793)', {
 		}
 	});
 
+	/** Each ledger event of the schema as `kind parent.name event`, in recording order (ties unordered). */
+	async function ledger(schema: string) {
+		return (
+			await (
+				await getTestPool()
+			).query(
+				`SELECT address_kind || ' ' || coalesce(address_parent->>'name' || '.', '') || address_name || ' ' || event_kind AS event
+				   FROM ${quote(schema)}.dbsp_ledger_event ORDER BY recorded_at, event_id`,
+			)
+		).rows.map((row) => row.event as string);
+	}
+
+	it('records only the table on the move, so migratePg drops columns before and after it', async () => {
+		const { schema } = await fixture();
+		const pool = await getTestPool();
+		// Event triggers some server images install; a drop refuses unless they are named.
+		const allowEventTriggers = (
+			await pool.query('SELECT evtname FROM pg_catalog.pg_event_trigger')
+		).rows.map((row) => row.evtname as string);
+		const drop = async (table: string, column: string, kept: string) => {
+			const path = `${process.cwd()}/.readdress2097-${randomUUID()}.mjs`;
+			files.push(path);
+			await writeFile(
+				path,
+				`import { schema } from '@dbsp/core';\nexport default schema({ ${table}: ${kept} });\n`,
+			);
+			const loaded = await loadSchema(path);
+			return migratePg(
+				pool,
+				{
+					physical: createPgPhysicalModel({
+						mode: 'logical',
+						schema,
+						model: loaded.model,
+					}),
+				},
+				{ allowDropColumns: [{ table, column }], allowEventTriggers },
+			);
+		};
+		const withNote = columns(", note: { type: 'text', nullable: true }");
+		expect(
+			(
+				await apply(
+					schema,
+					`schema({ employees: ${columns(", note: { type: 'text', nullable: true }, memo: { type: 'text', nullable: true }")} })`,
+				)
+			).document.outcome,
+		).toBe('completed');
+		await expect(drop('employees', 'memo', withNote)).resolves.toStrictEqual({
+			kind: 'applied',
+			applied: ['drop_column'],
+		});
+		const before = await ledger(schema);
+		expect([...before].sort()).toEqual([
+			'column employees.memo absent',
+			'column employees.memo adopt',
+			'column employees.memo adopt-intent',
+			'column employees.memo retire-intent',
+			'table employees intent',
+			'table employees observed',
+		]);
+		expect(
+			(await apply(schema, `schema({ staff: ${withNote} }, ${directive()})`))
+				.document.outcome,
+		).toBe('completed');
+		// Only the managed table gets pair events; its columns, key and index,
+		// which the ledger never recorded, keep no chain at either name, and the
+		// dropped column's chain stays at the old name.
+		expect((await ledger(schema)).slice(before.length).sort()).toEqual([
+			'table employees readdress-intent',
+			'table employees readdressed-to',
+			'table staff readdress-intent',
+			'table staff readdressed-from',
+		]);
+		expect(
+			(await apply(schema, `schema({ staff: ${withNote} })`)).document.outcome,
+		).toBe('not-executable');
+		await expect(drop('staff', 'note', columns())).resolves.toStrictEqual({
+			kind: 'applied',
+			applied: ['drop_column'],
+		});
+		expect((await state(schema)).columns).toEqual([
+			'staff.id integer not null',
+			'staff.area integer not null',
+		]);
+	});
+
 	const NOTICE =
 		'Only the address of table "staff" was handled; its other differences were not compared: remove the readdress directive and run dbsp apply again.';
 	const other = "other: { id: { type: 'integer', primaryKey: true } }";
@@ -1459,14 +1576,15 @@ describe('dbsp apply with a declared re-address (#1793)', {
 			'staff.idx_employees_area',
 			'staff.pk_employees',
 		]);
-		// The plain comparison wants the index under the new name; the old one
-		// waits for destructive acceptance.
+		// The plain comparison wants the index under the new name; the old one,
+		// which the ledger never recorded, is not removed.
 		expect(await apply(schema, body('staff'))).toMatchObject({
 			document: {
 				outcome: 'partially-applied',
 				apply: {
 					result: {
-						detail: 'operator acceptance is absent',
+						detail:
+							'ownership is unknown; catalogue identity is differs; operator acceptance is absent',
 						completedStepKeys: ['generator:0'],
 						notStartedStepKeys: ['generator:1'],
 					},

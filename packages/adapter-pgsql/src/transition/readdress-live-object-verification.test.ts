@@ -262,7 +262,7 @@ describe('re-address live-object verification', () => {
 		setupAdmission();
 		mocks.verifyTable.mockResolvedValue({
 			kind: 'table',
-			projection: { columns: [] },
+			projection: { columns: [], columnPositions: [] },
 		});
 		mocks.execute.mockResolvedValue({ kind: 'executed-paired-readdress' });
 		const client = executor();
@@ -576,7 +576,7 @@ describe('re-address live-object verification', () => {
 		);
 		mocks.verifyTable.mockResolvedValue({
 			kind: 'table',
-			projection: { columns: [] },
+			projection: { columns: [], columnPositions: [] },
 		});
 		await expect(
 			executePgPersistedTableReaddress({
@@ -600,6 +600,7 @@ describe('re-address live-object verification', () => {
 			kind: 'table',
 			projection: {
 				columns: [{ name: 'id', type: 'integer', nullable: false }],
+				columnPositions: [{ name: 'id', position: 1 }],
 			},
 		});
 		let readBack: ((session: unknown) => Promise<unknown>) | undefined;
@@ -618,8 +619,14 @@ describe('re-address live-object verification', () => {
 			database: source.database,
 			targetSchema: source.schema,
 		});
-		await expect(readBack?.({})).resolves.toMatchObject({
-			value: { columns: [{ name: 'id', type: 'integer', nullable: false }] },
+		await expect(readBack?.({})).resolves.toStrictEqual({
+			payloadKind: 'generated-structural-observation',
+			digest: expect.any(String),
+			value: {
+				kind: 'table',
+				verifiedColumnPositions: [{ name: 'id', position: 1 }],
+				columns: [{ name: 'id', type: 'integer', nullable: false }],
+			},
 		});
 	});
 
@@ -705,7 +712,7 @@ describe('re-address live-object verification', () => {
 		);
 		mocks.verifyTable.mockResolvedValue({
 			kind: 'table',
-			projection: { columns: [] },
+			projection: { columns: [], columnPositions: [] },
 		});
 		const client = executor();
 		const checkedOutClient = { query: client.query };
@@ -773,7 +780,7 @@ describe('re-address live-object verification', () => {
 		);
 		mocks.verifyTable.mockResolvedValue({
 			kind: 'table',
-			projection: { columns: [] },
+			projection: { columns: [], columnPositions: [] },
 		});
 
 		await expect(
@@ -886,7 +893,7 @@ describe('re-address live-object verification', () => {
 			);
 			mocks.verifyTable.mockResolvedValue({
 				kind: 'table',
-				projection: { columns: [] },
+				projection: { columns: [], columnPositions: [] },
 			});
 			const client = executor();
 			await expect(

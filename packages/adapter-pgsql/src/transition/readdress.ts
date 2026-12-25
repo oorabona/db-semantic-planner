@@ -346,7 +346,10 @@ function generatedPostconditionProof(
 						postcondition,
 						address: tableBindingAddress(address),
 					});
+					// The shape creation records, so a later drop finds its positions.
 					return observe({
+						kind: verified.kind,
+						verifiedColumnPositions: verified.projection.columnPositions,
 						columns: verified.projection.columns.map((column) => ({
 							name: column.name,
 							type: column.type,
@@ -856,6 +859,18 @@ export async function executePgPersistedTableReaddress(
 	const pairId = outcomeClaimId(executionId, plannedClaimKey, source);
 	const closureKey = (member: ClosureMember) =>
 		JSON.stringify([member.source, member.target]);
+	// The ledger accepts pair events only from a managed source; any other
+	// member keeps no chain at either address and is checked by identity alone.
+	const tracksMember = (member: ClosureMember) => {
+		const projection = projectLedgerChain(member.sourceChain);
+		return (
+			projection.kind === 'projected-ledger-chain' &&
+			projection.stableState === 'managed'
+		);
+	};
+	const tracked = new Set(
+		members.filter(tracksMember).map((member) => closureKey(member)),
+	);
 	let operationMembers: PgPairedReaddressOperation['request']['members'];
 	try {
 		operationMembers = members.map((member) => {
@@ -863,6 +878,22 @@ export async function executePgPersistedTableReaddress(
 				? pairId
 				: claimId(pairId, 'source', member.source);
 			const targetClaimId = claimId(pairId, 'target', member.target);
+			if (!tracked.has(closureKey(member)))
+				return {
+					source: member.source,
+					target: member.target,
+					sourceClaimId,
+					targetClaimId,
+					targetDeclared: rekeyDeclaration(undefined, member.target),
+					targetObserved: observed(member.target),
+					untracked: true,
+					...(member.target.kind === 'sequence'
+						? {
+								postDdlVerify: (session: TransitionJournalQueryable) =>
+									verifyPgOwnedSequenceTarget(session, member.target),
+							}
+						: {}),
+				};
 			const sourceProjection = projectLedgerChain(member.sourceChain);
 			const sourceDeclared =
 				sourceProjection.kind === 'projected-ledger-chain'
@@ -929,20 +960,24 @@ export async function executePgPersistedTableReaddress(
 				pairId,
 				executionId: request.executionId,
 				members: operationMembers,
-				reservations: operationMembers.flatMap((member) => [
-					reservation(
-						member.source,
-						request.executionId,
-						pairId,
-						member.sourceClaimId,
-					),
-					reservation(
-						member.target,
-						request.executionId,
-						pairId,
-						member.targetClaimId,
-					),
-				]),
+				reservations: operationMembers.flatMap((member) =>
+					member.untracked
+						? []
+						: [
+								reservation(
+									member.source,
+									request.executionId,
+									pairId,
+									member.sourceClaimId,
+								),
+								reservation(
+									member.target,
+									request.executionId,
+									pairId,
+									member.targetClaimId,
+								),
+							],
+				),
 				statements,
 				manifestPlan,
 				verifyLiveAdmission: async (session, currentController) => {
@@ -989,17 +1024,13 @@ export async function executePgPersistedTableReaddress(
 								kind: 'outcome-protocol-refused',
 								reason: `source ${member.source.kind} ${member.source.name} has no managed chain`,
 							};
-						// Closure members (constraints, indexes and owned sequences) do
-						// not require a pre-existing chain. An empty chain receives its
-						// first source-side pair event; an existing chain must be closable.
-						if (
-							!sourceIsRoot &&
-							member.sourceChain.events.length > 0 &&
-							!['managed', 'unknown'].includes(sourceProjection.stableState)
-						)
+						// A member tracked when the move was prepared must still be, and
+						// an untracked one still untracked: the pair writes events only
+						// for the members it prepared as tracked.
+						if (tracksMember(member) !== tracked.has(closureKey(member)))
 							return {
 								kind: 'outcome-protocol-refused',
-								reason: `source ${member.source.kind} ${member.source.name} has no closable chain`,
+								reason: `source ${member.source.kind} ${member.source.name} changed its ledger state while member ledger homes were locked`,
 							};
 						const recorded = member.sourceChain.terminalMember;
 						if (

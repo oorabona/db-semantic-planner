@@ -485,6 +485,12 @@ export interface PgPairedReaddressOperation {
 			readonly targetDeclared: GeneratedDeclarationPayload;
 			readonly targetObserved: GeneratedIdentityObservation;
 			/**
+			 * A member the ledger does not manage at its source: its identity is
+			 * checked like any member's, but no claim or terminal is written at
+			 * either address, so it stays untracked under its new name.
+			 */
+			readonly untracked?: boolean;
+			/**
 			 * Optional structural proof for a typed table declaration. The paired
 			 * protocol invokes it after DDL on its pinned transaction session, so
 			 * the observed ledger fact is the catalogue projection it just read.
@@ -2686,6 +2692,7 @@ async function runPgPairedReaddressOperation(
 			readonly targetObserved: GeneratedPostconditionObservation;
 		}[] = [];
 		for (const member of request.members) {
+			if (member.untracked) continue;
 			for (const [address, eventId] of [
 				[member.source, member.sourceClaimId],
 				[member.target, member.targetClaimId],
@@ -2749,6 +2756,10 @@ async function runPgPairedReaddressOperation(
 					`re-address target read-back is absent for ${member.target.name}`,
 				);
 			assertPgPairedReaddressTargetWitness(witnesses, member, liveTarget);
+			if (member.untracked) {
+				await member.postDdlVerify?.(executor);
+				continue;
+			}
 			const sourceReservation = request.reservations.find(
 				(candidate) =>
 					sameLedgerAddress(candidate.address, member.source) &&
