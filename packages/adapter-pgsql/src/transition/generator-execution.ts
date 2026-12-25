@@ -162,7 +162,7 @@ type DestructiveRefusal = {
 	readonly withheldAuthority: string;
 	/** The object that the refusal names, when it names one. */
 	readonly address?: LedgerAddress;
-	/** What the ledger records of that object, when the refusal read it. */
+	/** `managed` when the ledger records that dbsp manages the object, else `unknown`. */
 	readonly state?: 'managed' | 'unknown';
 };
 

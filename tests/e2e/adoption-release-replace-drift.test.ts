@@ -2318,7 +2318,9 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				"replace_me: { id: 'integer' }, replace_too: { id: 'integer' }";
 			for (const name of ['replace_me', 'replace_too']) {
 				await pool.query(`CREATE TABLE ${quote(schema)}.${name} (id integer)`);
-				if (state === 'managed') await adopt(address(schema, databaseId, name));
+				// Only one of the two is managed.
+				if ((state === 'managed') === (name === 'replace_me'))
+					await adopt(address(schema, databaseId, name));
 			}
 			await declare(
 				`{ added: { id: 'integer' }, ${tables} }, { replace_me: { replace: true }, replace_too: { replace: true } }`,
