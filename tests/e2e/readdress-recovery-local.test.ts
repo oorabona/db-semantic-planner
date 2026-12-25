@@ -1320,12 +1320,13 @@ describe('dbsp apply with a declared re-address (#1793)', {
 			label: 'a target in another database',
 			body: () =>
 				`schema({ staff: ${columns()} }, { staff: { readdress: { from: { name: 'employees' }, to: { name: 'staff', database: 'elsewhere' } } } })`,
-			detail: () => refuses(MOVE, 'a re-address stays in database "postgres"'),
+			detail: (_schema: string, database: string) =>
+				refuses(MOVE, `a re-address stays in database "${database}"`),
 		},
 	])('refuses $label before renaming anything', async (c) => {
-		const { schema, before } = await managedEmployees();
+		const { schema, databaseId, before } = await managedEmployees();
 		expect(await apply(schema, c.body())).toMatchObject(
-			refusal(c.detail(schema)),
+			refusal(c.detail(schema, databaseId)),
 		);
 		expect(await state(schema)).toEqual(before);
 	});
