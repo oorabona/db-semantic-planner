@@ -1518,6 +1518,56 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 		expect(rediff.changes).toEqual([]);
 	});
 
+	it('reports a changed type that PostgreSQL does not convert by itself (#2076)', async () => {
+		const adapter = createPgAdapter(pool);
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.retyped_columns (
+				id INTEGER PRIMARY KEY,
+				active BOOLEAN DEFAULT true,
+				notes TEXT,
+				CONSTRAINT retyped_id CHECK (id > 0),
+				CONSTRAINT retyped_notes CHECK (notes <> 'x')
+			);
+			CREATE INDEX retyped_active ON ${SCHEMA}.retyped_columns (id) WHERE active;
+		`);
+		const model = schema(
+			{
+				retyped_columns: {
+					id: { type: 'integer', primaryKey: true },
+					active: { type: 'boolean', default: true, nullable: true },
+					notes: { type: 'json', dbType: 'JSONB', nullable: true },
+				},
+			},
+			{
+				retyped_columns: {
+					checkConstraints: [
+						{ name: 'retyped_id', expression: 'id > 0' },
+						{ name: 'retyped_notes', expression: "notes <> 'x'" },
+					],
+					indexes: [
+						{ name: 'retyped_active', columns: ['id'], where: 'active' },
+					],
+				},
+			},
+		).model;
+		const warnings: string[] = [];
+		const diff = await comparePgDatabaseSchema(adapter, model, {
+			schema: SCHEMA,
+			ignoreUnmanagedExtensions: true,
+			onExpressionCanonicalizationWarning: (warning) =>
+				warnings.push(`${warning.kind} ${warning.table}.${warning.name}`),
+		});
+		// PostgreSQL cannot read `notes <> 'x'` on jsonb, so its text is compared.
+		expect(diff.changes.map(({ details }) => details)).toEqual([
+			'Change type of "notes" from text to JSONB',
+			'Drop CHECK constraint "retyped_notes" (expression changed)',
+			`Add CHECK constraint "retyped_notes" CHECK (notes <> 'x')`,
+		]);
+		expect(warnings).toEqual([
+			'check_constraint retyped_columns.retyped_notes',
+		]);
+	});
+
 	it('canonicalizes CHECK constraints inside a mixed-case database schema under snake_case dbCasing', async () => {
 		const tenantSchema = 'tenantOne';
 		await dropSchema(tenantSchema);

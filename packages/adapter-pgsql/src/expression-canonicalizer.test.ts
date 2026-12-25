@@ -1668,7 +1668,7 @@ describe('canonicalizeCheckConstraints', () => {
 		expect(
 			client.queries.map((q) => normalizeCanonicalizationSql(q.sql)),
 		).toContain(
-			'ALTER TABLE "_dbsp_check_canon_0" ALTER COLUMN "state" TYPE INTEGER',
+			'ALTER TABLE "_dbsp_check_canon_0" ALTER COLUMN "state" TYPE INTEGER USING NULL',
 		);
 	});
 
@@ -2556,7 +2556,7 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 		).toContain('(LIKE "public"."jobs") ON COMMIT DROP');
 		expect(client.statements).toContainEqual(
 			expect.stringMatching(
-				/ALTER COLUMN "value" TYPE VARCHAR\(255\) COLLATE "nondeterministic_icu"$/u,
+				/ALTER COLUMN "value" TYPE VARCHAR\(255\) COLLATE "nondeterministic_icu" USING NULL$/u,
 			),
 		);
 	});

@@ -3038,8 +3038,10 @@ async function createProjectedScratchRelation(
 			const collation = desiredColumn.collation
 				? ` COLLATE ${quoteCollation(desiredColumn.collation)}`
 				: '';
+			// The copy has no rows: without `USING`, PostgreSQL still refuses a
+			// type that it does not convert to by itself.
 			changes.push(
-				`ALTER COLUMN ${quoteIdent(databaseName, 'column')} TYPE ${mapColumnType(desiredColumn, request.options?.schemaName)}${collation}`,
+				`ALTER COLUMN ${quoteIdent(databaseName, 'column')} TYPE ${mapColumnType(desiredColumn, request.options?.schemaName)}${collation} USING NULL`,
 			);
 		}
 		if (desiredColumn.nullable !== databaseColumn.nullable) {
