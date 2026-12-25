@@ -348,13 +348,12 @@ export function resolveBindingRelationFilter(
 
 /** Refuse a depth `[n]` outside 1 to 100. */
 export function assertDepthHint(depthHint: number): void {
-	/* v8 ignore start — defensive: parser produces valid finite integers for depth hints -- @preserve */
-	if (!Number.isFinite(depthHint) || depthHint < 1 || depthHint > 100) {
-		throw new Error(
+	if (!Number.isInteger(depthHint) || depthHint < 1 || depthHint > 100) {
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
 			`Invalid depth hint [${depthHint}]: must be an integer between 1 and 100.`,
 		);
 	}
-	/* v8 ignore stop -- @preserve */
 }
 
 function withMaxDepth(

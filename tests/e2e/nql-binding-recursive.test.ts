@@ -266,6 +266,57 @@ describe('NQL binding over a table with several hierarchies', () => {
 		},
 	);
 
+	it('reads one role to a depth of its own in each column', async () => {
+		expect(
+			await read(
+				managerFirst,
+				'id, manager_id, mentor_id',
+				'where id = 1 | select mentor_descendants[1].id as near, mentor_descendants.id as far',
+			),
+		).toEqual([{ near: [3], far: [3, 5] }]);
+	});
+
+	it('gives the generic words to the first hierarchy whose column is selected', async () => {
+		expect(
+			await read(
+				managerFirst,
+				'id, mentor_id',
+				'where id = 5 | select ascendant.id as above',
+			),
+		).toEqual([{ above: [3, 1] }]);
+		const mixed = schema({ employees: { id, code, manager_id, lead_code } });
+		expect(
+			await read(
+				mixed,
+				'code',
+				'where code = 10 | select descendant.id as below',
+			),
+		).toEqual([{ below: [5] }]);
+	});
+
+	it('reads a role whose name another table gives to a parent', async () => {
+		const db = schema({
+			employees: { id, manager_id, mentor_id },
+			teams: {
+				id,
+				parent_id: ref('teams', {
+					nullable: true,
+					roles: {
+						parent: 'mentor_descendants',
+						children: 'mentor_ancestors',
+					},
+				}),
+			},
+		});
+		expect(
+			await read(
+				db,
+				'id, manager_id, mentor_id',
+				'where id = 3 | select mentor_descendants.id as below, mentor_ancestors[1].id as above',
+			),
+		).toEqual([{ below: [5], above: [1] }]);
+	});
+
 	it('names the column that the binding lacks to follow a role', async () => {
 		await expect(
 			read(managerFirst, 'id, manager_id', 'select mentor_ancestors.id'),
@@ -292,6 +343,12 @@ describe('NQL binding over a table with several hierarchies', () => {
 			read(mixed, 'id', 'select lead_descendants.id'),
 		).rejects.toThrow(
 			"recursive traversal 'lead_descendants' target key column 'code' is not projected as a direct source-column projection by binding 'e' (available columns: id)",
+		);
+		// A computed value is not the key, whatever its name.
+		await expect(
+			read(mixed, 'id, id * 10 as code', 'select lead_descendants.id'),
+		).rejects.toThrow(
+			"recursive traversal 'lead_descendants' target key column 'code' is not projected as a direct source-column projection by binding 'e' (available columns: id, code)",
 		);
 	});
 
@@ -335,14 +392,40 @@ describe('NQL binding over a table with several hierarchies', () => {
 				'where id = 1 | select descendant.id as below',
 			),
 		).toEqual([{ below: [3, 5] }]);
+		const upward = schema({
+			employees: {
+				id,
+				manager_id: ref('employees', {
+					nullable: true,
+					roles: { ...roles('manager'), ancestors: 'descendant' },
+				}),
+			},
+		});
+		expect(
+			await read(
+				upward,
+				'id, manager_id',
+				'where id = 4 | select descendant.id as above',
+			),
+		).toEqual([{ above: [2, 1] }]);
+		await expect(read(upward, 'id', 'select descendant.id')).rejects.toThrow(
+			"recursive traversal 'descendant' self-ref FK column 'manager_id' is not projected as a direct source-column projection by binding 'e' (available columns: id)",
+		);
 	});
 
-	it('refuses the name of a role in a condition', async () => {
+	it('refuses the name of a role in a condition or an order', async () => {
 		await expect(
 			read(
 				managerOnly,
 				'id, manager_id',
 				'where manager_descendants.id = 2 | select id',
+			),
+		).rejects.toThrow("Query 'e' reads from an NQL binding and cannot");
+		await expect(
+			read(
+				managerOnly,
+				'id, manager_id',
+				'select id | order by manager_descendants.id',
 			),
 		).rejects.toThrow("Query 'e' reads from an NQL binding and cannot");
 	});
@@ -390,7 +473,7 @@ describe('NQL binding over a table with several hierarchies', () => {
 			);
 			await execInSchema(
 				orgSchema,
-				'INSERT INTO employees VALUES (1, 10, NULL), (2, 20, 10), (3, NULL, 20)',
+				'INSERT INTO employees VALUES (1, 10, NULL), (2, 20, 10), (3, NULL, 20), (4, 40, 50), (5, 50, 40)',
 			);
 			const model = schema({
 				employees: { id, code: { ...code, nullable: true }, lead_code },
@@ -399,10 +482,13 @@ describe('NQL binding over a table with several hierarchies', () => {
 				await createOrm({ model, adapter: await getTestAdapter() }).withSchema(
 					orgSchema,
 				).nql`employees | select id, code, lead_code | bind e
-e | where id in (1, 3) | select id, lead_descendants.id as below, lead_ancestors.id as above | order by id`.all(),
+e | where id in (1, 2, 3, 4) | select id, lead_descendants.id as below, lead_ancestors.id as above | order by id`.all(),
 			).toEqual([
 				{ id: 1, below: [2, 3], above: [] },
+				{ id: 2, below: [3], above: [1] },
 				{ id: 3, below: [], above: [2, 1] },
+				// A cycle: the walk comes back to its first row, then stops.
+				{ id: 4, below: [5, 4], above: [5, 4] },
 			]);
 		} finally {
 			await dropSchema(orgSchema);

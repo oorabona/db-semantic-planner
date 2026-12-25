@@ -548,13 +548,13 @@ describe('NQL Reference Guide — Plan Validation', () => {
 
 	it('compiles a binding with the statement that reads it, and no binding alone', async () => {
 		const bound = allBlocks.filter(({ nql }) => /\| bind \w+/.test(nql));
-		expect(bound.map(({ nql }) => nql)).toEqual([
-			'employees | select id, name, managerId | bind staff\nstaff | select name, allReports.name',
-		]);
-		const { sql } = compileQuery(
-			bound[0]!.nql,
-			await loadExampleSchema('hierarchy'),
-		);
+		const example =
+			'employees | select id, name, managerId | bind staff\nstaff | select name, allReports.name';
+		expect(bound.map(({ nql }) => nql)).toContain(example);
+		expect(
+			bound.filter(({ nql }) => /\| bind \w+$/.test(nql)).map(({ nql }) => nql),
+		).toEqual([]);
+		const { sql } = compileQuery(example, await loadExampleSchema('hierarchy'));
 		expect(sql).toMatch(/^WITH staff AS \(/);
 		expect(sql).toMatch(/ AS "allReports\.name" FROM staff$/);
 	});

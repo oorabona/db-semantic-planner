@@ -645,8 +645,16 @@ function getBindingRelationFilterMetadata(
 		);
 		if (recursiveRelation) {
 			hierarchies.push(recursiveRelation.named);
-			if (recursiveRelation.generic)
-				genericHierarchies.push(recursiveRelation.generic);
+			const { generic } = recursiveRelation;
+			// A hierarchy that has the name of the keyword never gives way to another.
+			if (
+				generic &&
+				!recursiveDirection(
+					ctx.validator?.getRelation(sourceTable, generic.relation)?.recursive,
+				)
+			) {
+				genericHierarchies.push(generic);
+			}
 		}
 		const virtualRelation = virtualRelationForBinding(
 			relation,
