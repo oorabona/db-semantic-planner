@@ -1,6 +1,8 @@
 /** Restored live guarantees for the current PostgreSQL DDL generator. */
 
 import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
 	camelCaseNaming,
 	comparePgDatabaseSchema,
@@ -14,6 +16,8 @@ import {
 	generateDownSQL as generatePhysicalDownSQL,
 	generateMigrationSQL as generatePhysicalMigrationSQL,
 	IndexFeatureUnsupportedError,
+	migratePg,
+	PolicyRolesUndeclaredError,
 	readGeneratedPostcondition,
 	withGeneratedPostconditionSession,
 } from '@dbsp/adapter-pgsql';
@@ -23,7 +27,7 @@ import {
 	generateDownSQL,
 	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql/internal';
-import { ModelIRImpl, schema } from '@dbsp/core';
+import { getSchemaFromDb, ModelIRImpl, schema } from '@dbsp/core';
 import type {
 	ColumnIR,
 	EnumIR,
@@ -42,6 +46,7 @@ import {
 	it,
 } from 'vitest';
 import { guardedDrop } from '../../packages/adapter-pgsql/src/__tests__/helpers/guarded-drop.js';
+import { CliFixtures, executeCli } from './testkit/cli.js';
 import {
 	closeTestDb,
 	createSchema,
@@ -49,6 +54,7 @@ import {
 	getTestPool,
 } from './testkit/index.js';
 
+const cliFixtures = new CliFixtures('ddl_policy');
 const suffix = randomUUID().replaceAll('-', '').slice(0, 12);
 const NAMING_SCHEMA = `MixedCaseSchema${suffix}`;
 const INDEX_SCHEMA = `ddl_index_features_${suffix}`;
@@ -114,6 +120,438 @@ describe('#484 generated DROP guards', () => {
 		await pool.query(sql);
 		await expect(pool.query(bare)).rejects.toMatchObject({ code });
 	}
+
+	describe('policies of a live table', () => {
+		const [reader, writer] = [`a_reader_${suffix}`, `z_writer_${suffix}`];
+		type Policy = NonNullable<TableIR['policies']>[number];
+		const declare = (policy: Policy, columns: TableIR['columns'] = [id]) =>
+			table('employees', { columns, rlsEnabled: true, policies: [policy] });
+
+		beforeEach(async () => {
+			await executeDdl([
+				`CREATE ROLE ${writer}`,
+				`CREATE ROLE ${reader}`,
+				`CREATE TABLE ${namespace}.employees (id integer NOT NULL)`,
+				`ALTER TABLE ${namespace}.employees ENABLE ROW LEVEL SECURITY`,
+			]);
+		});
+		afterEach(async () => {
+			await cliFixtures.cleanup();
+			await dropSchema(target);
+			await executeDdl([
+				`DROP ROLE IF EXISTS ${reader}`,
+				`DROP ROLE IF EXISTS ${writer}`,
+			]);
+		});
+
+		async function liveRoles() {
+			const { rows } = await (await getTestPool()).query(
+				'SELECT ARRAY(SELECT unnest(roles)::text COLLATE "C" ORDER BY 1) AS roles FROM pg_policies WHERE schemaname = $1',
+				[target],
+			);
+			return rows;
+		}
+
+		async function livePolicy() {
+			const { rows } = await (await getTestPool()).query(
+				'SELECT cmd, permissive, qual, with_check, ARRAY(SELECT unnest(roles)::text COLLATE "C" ORDER BY 1) AS roles FROM pg_policies WHERE schemaname = $1',
+				[target],
+			);
+			return rows;
+		}
+
+		it.each<[string, string, Policy]>([
+			['no option', '', { name: 'p' }],
+			[
+				'the default options',
+				'',
+				{ name: 'p', command: 'ALL', permissive: true, roles: ['public'] },
+			],
+			['one role', `TO ${reader}`, { name: 'p', roles: [reader] }],
+			[
+				'two roles in the other order',
+				`TO ${reader}, ${writer}`,
+				{ name: 'p', roles: [writer, reader] },
+			],
+			[
+				'a role written twice',
+				`TO ${reader}`,
+				{ name: 'p', roles: [reader, reader] },
+			],
+			['public beside a role', '', { name: 'p', roles: [reader, 'public'] }],
+		])('finds no change for %s', async (_, to, policy) => {
+			await executeDdl([
+				`CREATE POLICY p ON ${namespace}.employees ${to} USING (true)`,
+			]);
+			const diff = await compare([declare({ ...policy, using: 'true' })]);
+			expect(diff.changes).toEqual([]);
+		});
+
+		it('reports a policy whose role the declaration leaves out', async () => {
+			await executeDdl([
+				`CREATE POLICY p ON ${namespace}.employees TO ${reader} USING (true)`,
+			]);
+			const same = { name: 'p', using: 'true' };
+			for (const policy of [
+				same,
+				{ ...same, roles: [] },
+				{ ...same, using: 'false' },
+				{ ...same, withCheck: 'false' },
+				{ ...same, command: 'SELECT' as const },
+				{ ...same, permissive: false, roles: [] },
+			]) {
+				const diff = await compare([declare(policy)]);
+				expect(diff.changes.map(({ kind }) => kind)).toEqual([
+					'policy_roles_undeclared',
+				]);
+				const message = `policy "p" on "employees": the database limits it to the roles ["${reader}"], and the schema does not declare its roles; write roles: ["${reader}"] to keep them, or roles: ["public"] to open the policy to all roles`;
+				for (const render of [
+					generatePhysicalMigrationSQL,
+					generatePhysicalDownSQL,
+				]) {
+					expect(() => render(diff)).toThrow(PolicyRolesUndeclaredError);
+					expect(() => render(diff)).toThrow(
+						expect.objectContaining({
+							name: 'PolicyRolesUndeclaredError',
+							message: `${message}\nOr pass includeDestructive: false to leave the policy as it is.`,
+							changes: diff.changes,
+						}),
+					);
+				}
+			}
+		});
+
+		it('renders the rest of the diff and leaves the policy when removals are excluded', async () => {
+			await executeDdl([
+				`CREATE POLICY p ON ${namespace}.employees TO ${reader} USING (true)`,
+			]);
+			const diff = await compare([
+				declare({ name: 'p', using: 'false' }, [
+					id,
+					{ name: 'note', type: 'text', nullable: true },
+				]),
+			]);
+			const options = { includeDestructive: false };
+			expect(generatePhysicalMigrationSQL(diff, options)).toEqual([
+				`ALTER TABLE ${namespace}."employees" ADD COLUMN "note" TEXT;`,
+			]);
+			expect(generatePhysicalDownSQL(diff, options)).toEqual([]);
+			for (const render of [
+				generatePhysicalMigrationSQL,
+				generatePhysicalDownSQL,
+			])
+				expect(() => render(diff)).toThrow(PolicyRolesUndeclaredError);
+		});
+
+		it('keeps row-level security and the reversible changes when removals are excluded', async () => {
+			await executeDdl([
+				`CREATE POLICY p ON ${namespace}.employees TO ${reader} USING (true)`,
+			]);
+			const diff = await compare([
+				table('employees', {
+					columns: [{ ...id, default: 1 }],
+					rlsEnabled: false,
+					policies: [{ name: 'p', using: 'true' }],
+				}),
+			]);
+			expect(diff.changes.map(({ kind }) => kind)).toContain('disable_rls');
+			const options = { includeDestructive: false };
+			expect(generatePhysicalMigrationSQL(diff, options)).toEqual([
+				`ALTER TABLE ${namespace}."employees" ALTER COLUMN "id" SET DEFAULT 1;`,
+			]);
+			expect(generatePhysicalDownSQL(diff, options)).toEqual([
+				`ALTER TABLE ${namespace}."employees" ALTER COLUMN "id" DROP DEFAULT;`,
+			]);
+		});
+
+		it('leaves the policy as it is in verify, apply and migratePg', async () => {
+			const { databaseUrl, directory, pool, schema, schemaFile } =
+				await cliFixtures.prepared(`import { schema } from '@dbsp/core';
+const db = schema({ employees: { id: { type: 'integer', nullable: true }, name: { type: 'text', nullable: true } } });
+const { tables } = db.model;
+tables.set('employees', { ...tables.get('employees'), rlsEnabled: true, policies: [{ name: 'p', using: 'true' }] });
+export default db;
+`);
+			await pool.query(`
+				CREATE TABLE ${schema}.employees (id integer);
+				ALTER TABLE ${schema}.employees ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY p ON ${schema}.employees TO ${reader} USING (true)`);
+			const details = `policy "p" on "employees": the database limits it to the roles ["${reader}"], and the schema does not declare its roles; write roles: ["${reader}"] to keep them, or roles: ["public"] to open the policy to all roles`;
+			const cli = (...args: string[]) =>
+				executeCli(directory, [...args, '--db', databaseUrl]);
+			const unchanged = async (step: string) => {
+				const { rows } = await pool.query(
+					`SELECT p.policyname, p.roles::text[] AS roles, p.cmd, p.permissive, p.qual, p.with_check,
+					        c.relrowsecurity, (SELECT count(*)::int FROM pg_attribute WHERE attrelid = c.oid AND attnum > 0) AS columns
+					 FROM pg_policies p JOIN pg_class c ON c.oid = '${schema}.employees'::regclass
+					 WHERE p.schemaname = $1`,
+					[schema],
+				);
+				expect(rows, step).toEqual([
+					{
+						policyname: 'p',
+						roles: [reader],
+						cmd: 'ALL',
+						permissive: 'PERMISSIVE',
+						qual: 'true',
+						with_check: null,
+						relrowsecurity: true,
+						columns: 1,
+					},
+				]);
+			};
+
+			const text = cli(
+				'verify',
+				'--schema',
+				schemaFile,
+				'--schema-name',
+				schema,
+			);
+			expect(text.status, text.stderr).toBe(1);
+			expect(text.stdout).toContain(details);
+			const planned = cli(
+				'plan',
+				schemaFile,
+				'--schema',
+				schema,
+				'--dry-run',
+				'--format',
+				'json',
+			);
+			expect(planned.status, planned.stderr).toBe(1);
+			expect(JSON.parse(planned.stdout)).toMatchObject({
+				compareKind: 'unsupported',
+				proveKind: 'blocked',
+			});
+			await unchanged('verify and plan');
+			const verified = cli(
+				'verify',
+				'--schema',
+				schemaFile,
+				'--schema-name',
+				schema,
+				'--json',
+			);
+			expect(verified.status, verified.stderr).toBe(1);
+			expect(JSON.parse(verified.stdout).issues).toContainEqual({
+				severity: 'error',
+				type: 'policy_roles_undeclared',
+				table: 'employees',
+				message: details,
+			});
+			const adopting = join(directory, 'adopting.ts');
+			await writeFile(
+				adopting,
+				(await readFile(schemaFile, 'utf8')).replace(
+					'rlsEnabled',
+					'adopt: true, rlsEnabled',
+				),
+			);
+			for (const file of [schemaFile, adopting]) {
+				const applied = cli(
+					'apply',
+					'--schema-file',
+					file,
+					'--schema',
+					schema,
+					'--yes',
+					'--format',
+					'json',
+				);
+				expect(applied.status, applied.stderr).not.toBe(0);
+				expect(applied.stdout).toContain(JSON.stringify(details).slice(1, -1));
+				await unchanged(file);
+			}
+			const model = (policy: Policy) =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					schema,
+					model: new ModelIRImpl(
+						new Map([
+							['employees', declare(policy, [{ ...id, nullable: true }])],
+						]),
+						new Map(),
+					),
+				});
+			await expect(
+				migratePg(
+					pool,
+					{ physical: model({ name: 'p', using: 'true' }) },
+					{ initialize: 'adopt-existing' },
+				),
+			).rejects.toThrow(
+				`declared adoption for employees refuses live shape mismatch; ${details}`,
+			);
+			await unchanged('first adoption');
+			const live = { name: 'p', using: 'true', roles: [reader] };
+			await migratePg(
+				pool,
+				{ physical: model(live) },
+				{ initialize: 'adopt-existing' },
+			);
+			for (const mode of ['check', 'apply'] as const) {
+				await expect(
+					migratePg(
+						pool,
+						{ physical: model({ name: 'p', using: 'true' }) },
+						{ mode },
+					),
+				).rejects.toThrow(`converge refuses ${details}`);
+				await unchanged(mode);
+			}
+		});
+
+		it('renders the declared roles when the declaration names public', async () => {
+			await executeDdl([
+				`CREATE POLICY p ON ${namespace}.employees TO ${reader} USING (true)`,
+			]);
+			const diff = await compare([
+				declare({ name: 'p', using: 'true', roles: ['public'] }),
+			]);
+			await executeDdl(generatePhysicalMigrationSQL(diff));
+			expect(await liveRoles()).toEqual([{ roles: ['public'] }]);
+			await executeDdl(generatePhysicalDownSQL(diff));
+			expect(await liveRoles()).toEqual([{ roles: [reader] }]);
+		});
+
+		it('creates a new policy without roles for all roles', async () => {
+			const diff = await compare([declare({ name: 'p', using: 'true' })]);
+			await executeDdl(generatePhysicalMigrationSQL(diff));
+			expect(await liveRoles()).toEqual([{ roles: ['public'] }]);
+		});
+
+		it.each<[string, Partial<Policy>, object]>([
+			['USING', { using: 'false' }, { qual: 'false' }],
+			['WITH CHECK', { withCheck: 'false' }, { with_check: 'false' }],
+			['command', { command: 'SELECT' }, { cmd: 'SELECT' }],
+			['permissive', { permissive: false }, { permissive: 'RESTRICTIVE' }],
+			['roles', { roles: [writer] }, { roles: [writer] }],
+			['public', { roles: [reader, 'public'] }, { roles: ['public'] }],
+		])(
+			'changes the policy as declared, and back, for %s',
+			async (_, change, expected) => {
+				await executeDdl([
+					`CREATE POLICY p ON ${namespace}.employees TO ${reader}, ${writer} USING (true)`,
+				]);
+				const roles = [writer, reader, reader];
+				const diff = await compare([
+					declare({ name: 'p', using: 'true', roles, ...change }),
+				]);
+				await executeDdl(generatePhysicalMigrationSQL(diff));
+				const live = {
+					cmd: 'ALL',
+					permissive: 'PERMISSIVE',
+					qual: 'true',
+					with_check: null,
+					roles: [reader, writer],
+				};
+				expect(await livePolicy()).toEqual([{ ...live, ...expected }]);
+				await executeDdl(generatePhysicalDownSQL(diff));
+				expect(await livePolicy()).toEqual([live]);
+			},
+		);
+
+		it.each([{}, { includeDestructive: false }])(
+			'creates a removed policy again with its role, with the options %o',
+			async (options) => {
+				await executeDdl([
+					`CREATE POLICY p ON ${namespace}.employees TO ${reader} USING (true)`,
+				]);
+				const diff = await compare([
+					table('employees', { rlsEnabled: true, policies: [] }),
+				]);
+				await executeDdl(generatePhysicalMigrationSQL(diff, options));
+				expect(await liveRoles()).toEqual([]);
+				await executeDdl(generatePhysicalDownSQL(diff, options));
+				expect(await liveRoles()).toEqual([{ roles: [reader] }]);
+			},
+		);
+
+		it('does not touch a policy when another change is made and reversed', async () => {
+			await executeDdl([
+				`CREATE POLICY p ON ${namespace}.employees TO ${reader} USING (true)`,
+			]);
+			const diff = await compare([
+				declare({ name: 'p', using: 'true', roles: [reader] }, [
+					id,
+					{ name: 'note', type: 'text', nullable: true },
+				]),
+			]);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				`ALTER TABLE ${namespace}."employees" ADD COLUMN "note" TEXT;`,
+			]);
+			expect(generatePhysicalDownSQL(diff)).toEqual([
+				`ALTER TABLE ${namespace}."employees" DROP COLUMN "note";`,
+			]);
+		});
+
+		it('creates the policies that it read on a new database with their roles', async () => {
+			const spaced = `Read Only ${suffix}`;
+			await executeDdl([
+				`CREATE ROLE "${spaced}"`,
+				`CREATE POLICY p ON ${namespace}.employees TO ${reader}, "${spaced}" USING (true)`,
+			]);
+			try {
+				const { model } = await getSchemaFromDb(
+					createPgAdapter(await getTestPool()),
+					{ schema: target },
+				);
+				await dropSchema(target);
+				await createSchema(target);
+				await executeDdl(
+					generatePhysicalDDL(
+						createPgPhysicalModel({ mode: 'logical', schema: target, model }),
+					),
+				);
+				expect(await liveRoles()).toEqual([{ roles: [spaced, reader] }]);
+			} finally {
+				await dropSchema(target);
+				await executeDdl([`DROP ROLE "${spaced}"`]);
+			}
+		});
+
+		it('renders the row-level security of a partitioned table in DOWN and on a new database', async () => {
+			const pool = await getTestPool();
+			const enabled = async () =>
+				(
+					await pool.query(
+						'SELECT relrowsecurity AS enabled FROM pg_class WHERE oid = $1::regclass',
+						[`${namespace}.employees`],
+					)
+				).rows;
+			await executeDdl([
+				`DROP TABLE ${namespace}.employees`,
+				`CREATE TABLE ${namespace}.employees (id integer NOT NULL) PARTITION BY RANGE (id)`,
+				`ALTER TABLE ${namespace}.employees ENABLE ROW LEVEL SECURITY`,
+				`CREATE POLICY p ON ${namespace}.employees TO ${reader} USING (true)`,
+			]);
+			const diff = await compare([
+				table('employees', {
+					columns: [id, { name: 'note', type: 'text', nullable: true }],
+					partition: { strategy: 'RANGE', columns: ['id'] },
+					rlsEnabled: true,
+					policies: [{ name: 'p', using: 'true', roles: [reader] }],
+				}),
+			]);
+			await executeDdl(generatePhysicalMigrationSQL(diff));
+			await executeDdl(generatePhysicalDownSQL(diff));
+			expect(await enabled()).toEqual([{ enabled: true }]);
+
+			const { model } = await getSchemaFromDb(createPgAdapter(pool), {
+				schema: target,
+			});
+			await dropSchema(target);
+			await createSchema(target);
+			await executeDdl(
+				generatePhysicalDDL(
+					createPgPhysicalModel({ mode: 'logical', schema: target, model }),
+				),
+			);
+			expect(await enabled()).toEqual([{ enabled: true }]);
+			expect(await liveRoles()).toEqual([{ roles: [reader] }]);
+		});
+	});
 
 	it('reports a stale forward enum drop', async () => {
 		const pool = await getTestPool();
