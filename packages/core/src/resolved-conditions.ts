@@ -2100,7 +2100,7 @@ export function resolveConditionContext(
 					written: lead.field,
 					relation: names[0]!,
 					table,
-					label: currentLabel(),
+					label: mode?.joinedSoFar ? 'JOIN ON' : currentLabel(),
 				},
 				visible,
 				label === 'CASE WHEN',

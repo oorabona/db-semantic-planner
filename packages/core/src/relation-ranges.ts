@@ -46,10 +46,9 @@ function bySource(entries: readonly RelationRange[]): Joined {
 	for (const { source, relation, range } of entries) {
 		const from = index.get(source.id) ?? { source, relations: new Map() };
 		index.set(source.id, from);
-		from.relations.set(relation, [
-			...(from.relations.get(relation) ?? []),
-			range,
-		]);
+		const ranges = from.relations.get(relation);
+		if (ranges) ranges.push(range);
+		else from.relations.set(relation, [range]);
 	}
 	return index;
 }
@@ -90,11 +89,11 @@ export class RelationRanges {
 		) => string | undefined,
 	) {
 		this.joined = bySource(joined);
-		for (const { path, range } of joined)
-			this.joinedByPath.set(path, [
-				...(this.joinedByPath.get(path) ?? []),
-				range,
-			]);
+		for (const { path, range } of joined) {
+			const ranges = this.joinedByPath.get(path);
+			if (ranges) ranges.push(range);
+			else this.joinedByPath.set(path, [range]);
+		}
 		this.pathOf = new Map(included.map(({ range, path }) => [range.id, path]));
 		this.byPath = new Map(included.map(({ range, path }) => [path, range]));
 		// Two includes may follow one relation from one range: the first answers.
@@ -224,8 +223,9 @@ export class RelationRanges {
 
 	/**
 	 * The range that a condition of the query reads for the first relation of a
-	 * typed path, or none: the condition then tests the relation. A range that
-	 * only shares a name with the relation never answers.
+	 * typed path, or none: the condition then tests the relation. A join of its
+	 * target table with a written `on` answers first when the caller gave it the
+	 * name of the relation; no other range answers for its name.
 	 */
 	readBy(
 		{ relation, table, label }: TypedPath,
@@ -233,6 +233,14 @@ export class RelationRanges {
 		/** A CASE test reads the relation under any alias, or as an include. */
 		anyAlias: boolean,
 	): ResolvedRange | undefined {
+		const target = this.targetOf(table, relation);
+		const written = this.written.find(
+			(range) =>
+				range.alias === relation &&
+				range.table === target &&
+				range.source === 'declared',
+		);
+		if (written) return written;
 		const starts =
 			this.root.table === table
 				? [this.root]
@@ -240,7 +248,6 @@ export class RelationRanges {
 		const following = (joined: Joined) =>
 			starts.flatMap(({ id }) => joined.get(id)?.relations.get(relation) ?? []);
 		const joins = following(this.joined);
-		const target = this.targetOf(table, relation);
 		const followed = anyAlias ? [...following(this.included), ...joins] : joins;
 		const named = followed.find(({ alias }) => alias === relation);
 		if (named) return named;
@@ -253,14 +260,7 @@ export class RelationRanges {
 					ranges.map(({ alias }) => alias),
 				),
 			);
-		if (ranges[0]) return ranges[0];
-		// The caller gave a join with a written `on` the name of the relation.
-		return this.written.find(
-			(range) =>
-				range.alias === relation &&
-				range.table === target &&
-				range.source === 'declared',
-		);
+		return ranges[0];
 	}
 
 	/** Without an include, the relation of a `.join()`, or a join that has its name. */
