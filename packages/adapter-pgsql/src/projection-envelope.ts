@@ -72,6 +72,8 @@ export type ProjectionEnvelope<T = unknown> = {
 	readonly localCteProjections?: ReadonlyMap<string, ProjectionEnvelope>;
 	/** The relations that an NQL binding keeps, for the reads of its rows. */
 	readonly bindingRelations?: NqlBindingRelationFilterMetadata;
+	/** The statement that reads the binding also writes, and reads its tables as they were before. */
+	readonly besideWrite?: true;
 	/** Explicit names available before a forward producer is emitted. */
 	readonly pendingOutputNames?: ReadonlySet<string>;
 	/** A recursive source lacks a completed issuing target record at this boundary. */

@@ -231,7 +231,6 @@ it.each([
 it.each([
 	"users | where active = true | select id, name | bind active_users\nactive_users | select id, name | union (users | where name = 'Ada' | select id, name)",
 	'users | select id | bind u\nwith selected as (u | select id)\nselected | select *',
-	'users | select id | bind u\nwith selected as (posts | select id)\nu | select *, posts.*',
 ])('unplanned binding read parity: %s', async (text) => {
 	const cli = await compileNqlToSql(text, bindingDb.model);
 	const orm = createOrm({
@@ -246,17 +245,28 @@ it.each([
 	expect(tag.plan).toBeUndefined();
 });
 
-it('reads a relation of a binding after a write', async () => {
-	const cli = await compileNqlToSql(
-		"users | select id | bind u\ninsert into posts set id = 9, title = 'x' | select id | bind w\nu | select id, posts.*",
-		bindingDb.model,
+it('refuses the relation of a binding after a write in the same statement', async () => {
+	await expect(
+		compileNqlToSql(
+			"users | select id | bind u\ninsert into posts set id = 9, title = 'x' | select id | bind w\nu | select id, posts.*",
+			bindingDb.model,
+		),
+	).rejects.toThrow(
+		"'posts' of the binding 'u' would be read as it was before the write",
 	);
+});
+
+it('reads a relation of a binding after a with', async () => {
+	const text =
+		'users | select id | bind u\nwith selected as (posts | select id) u | select id, posts.*';
+	const cli = await compileNqlToSql(text, bindingDb.model);
 	expect(cli.sql).toBe(
-		`WITH u AS (SELECT users.id FROM users), w AS (INSERT INTO posts (id, title) VALUES ($1, $2) RETURNING posts.id AS id) SELECT u.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'authorId', __t__."authorId") ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__."authorId" = u.id), '[]'::json) AS posts_json FROM u`,
+		`WITH u AS (SELECT users.id FROM users), selected AS (SELECT posts.id FROM posts) SELECT u.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'authorId', __t__."authorId") ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__."authorId" = u.id), '[]'::json) AS posts_json FROM u`,
 	);
-	expect(cli.params).toEqual([9, 'x']);
-	expect(cli.hasWrites).toBe(true);
-	expect(cli.planReport?.decisions).toHaveLength(1);
+	expect(cli.params).toEqual([]);
+	expect(cli.includePayloads).toMatchObject([
+		{ path: 'posts', table: 'posts', outputLabel: 'posts_json' },
+	]);
 });
 
 it('binding include parity preserves adapter schema and casing options', async () => {

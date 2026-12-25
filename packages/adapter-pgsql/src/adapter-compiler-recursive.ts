@@ -189,9 +189,10 @@ function getRegisteredProjection(
 
 /** What the binding that a query reads keeps of its table's relations. */
 export function bindingOf(query: QueryIntent, deps: AdapterCompilerDeps) {
+	const source = deps.relationTargetProjections?.get(query.from);
 	return {
-		relations: deps.relationTargetProjections?.get(query.from)
-			?.bindingRelations,
+		relations: source?.bindingRelations,
+		besideWrite: source?.besideWrite,
 		dialectCapabilities: deps.dialectCapabilities,
 	};
 }
@@ -204,11 +205,18 @@ export function createPlanReportForQuery(
 	classifySource?: (name: string) => 'local' | 'declared',
 	binding?: {
 		readonly relations: NqlBindingRelationFilterMetadata | undefined;
+		readonly besideWrite: true | undefined;
 		readonly dialectCapabilities: DialectCapabilities | undefined;
 	},
 ): PlanReport {
 	// Only a binding keeps relations; another local name has none to include.
 	const relations = binding?.relations;
+	const included = query.include?.[0];
+	if (binding?.besideWrite && included)
+		throw new InvalidOperationError(
+			'NQL relation read after a write',
+			`'${included.relation}' of the binding '${query.from}' would be read as it was before the write, because both are in one statement. Run the write first, then the read, or run the program with orm.nql.`,
+		);
 	const decisions =
 		model && relations
 			? createBindingIncludeDecisions(

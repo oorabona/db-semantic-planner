@@ -5284,11 +5284,19 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const bindingProjections = new Map<string, ProjectionEnvelope>(
 			resolvedLocalProjections,
 		);
+		const besideWrite = [...(bundle.mutationBindings?.keys() ?? [])].some(
+			(name) => !bundle.runtimeBindings?.has(name),
+		);
 		const bindingRelationsOf = (
 			name: string,
-		): Pick<ProjectionEnvelope, 'bindingRelations'> => {
+		): Pick<ProjectionEnvelope, 'bindingRelations' | 'besideWrite'> => {
 			const relations = bundle.bindingOutputSchemas?.get(name)?.relationFilters;
-			return relations === undefined ? {} : { bindingRelations: relations };
+			return relations === undefined
+				? {}
+				: {
+						bindingRelations: relations,
+						...(besideWrite && { besideWrite }),
+					};
 		};
 		const selectedSources = new Set<string>();
 		const fallbackSources = new Map<number, string>();
