@@ -16,8 +16,9 @@ permissions:
 
 concurrency:
   # Keyed by ref so a PR build never queues behind (or cancels) the pages deploy.
+  # A push to a pull request cancels the build of the head it replaces.
   group: pages-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
