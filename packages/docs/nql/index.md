@@ -1495,6 +1495,7 @@ staff | select name, allReports.name
 ```
 
 - The column holds the values alone, nearest level first and without `depth`: `{ "name": "Ada", "allReports.name": ["Grace", "Linus"] }`. `allReports[1].name` stops at the first level.
+- The values are JSON values: a `bigint` or a `decimal` in the list is a number and can lose digits. Read such a column without the `bind` to keep them.
 - The binding must select the column that the walk starts from: the foreign key (`managerId`) for `managementChain`, the key it references (`id`) for `allReports`.
 - `ascendant` and `descendant` stand for the two directions without the name of a role. When the table has several hierarchies, they follow the first one of the schema whose column the binding selects. Write the name of the role there. A hierarchy that is itself called `ascendant` or `descendant` is read under that name.
 - In a cycle, a walk that comes back to its starting row returns that row too, once. Without a binding, the starting row is left out.
