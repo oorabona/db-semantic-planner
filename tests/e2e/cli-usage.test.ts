@@ -313,6 +313,34 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				);
 			}, 60_000);
 
+			it('are all in the reports when columns have the same name (#2055)', async () => {
+				const read =
+					"!SELECT 1 AS id, DATE '2026-01-02' AS day, 2 AS id, 'infinity'::date AS day, '{\"a\":3}'::json AS tag, '{\"a\":4}'::json AS tag";
+				const report = await run([
+					'.output csv',
+					read,
+					'.output table',
+					read,
+					'.output json',
+					"!SELECT 1 AS id, 'x' AS note, 2 AS id",
+				]);
+				expect(report).toContain(
+					'\nid,day,id,day,tag_a,tag_a\n1,2026-01-02,2,infinity,3,4\n',
+				);
+				expect(report).toContain(
+					[
+						'',
+						'id | day        | id | day      | tag_a | tag_a',
+						'---+------------+----+----------+-------+------',
+						'1  | 2026-01-02 | 2  | infinity | 3     | 4    ',
+						'',
+					].join('\n'),
+				);
+				expect(report).toContain(
+					'[\n  {\n    "id": 2,\n    "note": "x"\n  }\n]',
+				);
+			}, 60_000);
+
 			it('keep the form of the driver in a JSON report', async () => {
 				const report = await run([
 					"!SELECT DATE '2026-01-02' AS day, 'infinity'::date AS no_end",

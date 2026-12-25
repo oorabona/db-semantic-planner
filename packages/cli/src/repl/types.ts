@@ -5,6 +5,7 @@ import type React from 'react';
 
 import type { IntentSummary } from '@dbsp/core';
 import type { LoadedSchema } from '../utils/schema-loader.js';
+import type { RepeatedColumns } from './db-connection.js';
 
 /**
  * REPL Configuration passed from CLI command
@@ -170,6 +171,8 @@ export interface ExecutionResult {
 	rows: Record<string, unknown>[];
 	/** The text that PostgreSQL sent for each value of `rows`. */
 	texts?: Record<string, string | null>[];
+	/** Values of the columns whose name comes again later in the result */
+	repeated?: RepeatedColumns;
 	/** Column names in order */
 	columns: string[];
 	/** Row count */

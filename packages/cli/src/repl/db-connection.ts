@@ -10,6 +10,7 @@ import {
 	releasePgCheckout,
 } from '@dbsp/adapter-pgsql/internal';
 import pg from 'pg';
+import { repeatedColumnKey } from './printed-rows.js';
 
 const { Pool } = pg;
 
@@ -35,10 +36,24 @@ export interface DbConnection {
 	readonly inTransaction: boolean;
 }
 
+/**
+ * The values that `rows` cannot hold, because a later column has the same name.
+ * Each of these columns has its own key.
+ */
+export interface RepeatedColumns {
+	/** The key of every column of the result: its name, or its own key. */
+	keys: string[];
+	rows: Record<string, unknown>[];
+	texts: Record<string, string | null>[];
+}
+
 export interface ExecutionResult {
+	/** The rows by column name. A repeated name holds the last of its columns. */
 	rows: Record<string, unknown>[];
 	/** The text that PostgreSQL sent for each value of `rows`. */
 	texts?: Record<string, string | null>[];
+	/** Present when columns have the same name. */
+	repeated?: RepeatedColumns;
 	columns: string[];
 	rowCount: number;
 	executionTimeMs: number;
@@ -46,25 +61,40 @@ export interface ExecutionResult {
 }
 
 /** Read the rows as the driver does, from the text of their values. */
-function parseRows(
-	texts: Record<string, string | null>[],
+function readRows(
+	values: (string | null)[][],
 	fields: readonly pg.FieldDef[],
-): Record<string, unknown>[] {
-	// Like the driver, keep the last of the columns that have the same name.
-	const parsers = new Map(
-		fields.map(({ name, dataTypeID }) => [
-			name,
-			pg.types.getTypeParser(dataTypeID),
-		]),
-	);
-	return texts.map((row) =>
-		Object.fromEntries(
-			Object.entries(row).map(([name, text]) => [
-				name,
-				text === null ? null : (parsers.get(name)?.(text) ?? null),
-			]),
+): Pick<ExecutionResult, 'rows' | 'texts' | 'repeated'> {
+	const lastIndex = new Map(fields.map(({ name }, i) => [name, i]));
+	const columns = fields.map(({ name, dataTypeID }, i) => ({
+		index: i,
+		key: lastIndex.get(name) === i ? name : repeatedColumnKey(name, i),
+		parse: pg.types.getTypeParser(dataTypeID),
+	}));
+	const read = (selected: typeof columns) => ({
+		rows: values.map((row) =>
+			Object.fromEntries(
+				selected.map(({ index, key, parse }) => {
+					const text = row[index] ?? null;
+					return [key, text === null ? null : parse(text)];
+				}),
+			),
 		),
-	);
+		texts: values.map((row) =>
+			Object.fromEntries(
+				selected.map(({ index, key }) => [key, row[index] ?? null]),
+			),
+		),
+	});
+	// Like the driver, put the last value of a name where the name comes first.
+	const named = [...lastIndex.values()].flatMap((i) => columns[i] ?? []);
+	const repeated = columns.filter((column) => !named.includes(column));
+	return {
+		...read(named),
+		...(repeated.length > 0 && {
+			repeated: { keys: columns.map(({ key }) => key), ...read(repeated) },
+		}),
+	};
 }
 
 /**
@@ -145,18 +175,18 @@ export async function createDbConnection(
 				target.query({
 					text: query,
 					values: [...params],
+					rowMode: 'array',
 					types: { getTypeParser: () => String },
 				}),
 			);
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);
 
-			const texts = (poolResult.rows ?? []) as Record<string, string | null>[];
-			const rows = parseRows(texts, poolResult.fields ?? []);
+			const result = readRows(poolResult.rows ?? [], poolResult.fields ?? []);
 			const columns = poolResult.fields?.map((f) => f.name) ?? [];
-			const rowCount = poolResult.rowCount ?? rows?.length ?? 0;
+			const rowCount = poolResult.rowCount ?? result.rows.length;
 
-			return { rows, texts, columns, rowCount, executionTimeMs };
+			return { ...result, columns, rowCount, executionTimeMs };
 		} catch (error) {
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);

@@ -9,28 +9,37 @@
 
 import { escapeCsvField } from './csv.js';
 import type { ExecutionResult } from './db-connection.js';
-import { printedRows } from './printed-rows.js';
+import {
+	columnLabel,
+	printedRows,
+	withRepeatedColumns,
+} from './printed-rows.js';
 
 export type OutputMode = 'json' | 'table' | 'csv';
 
 /**
  * Format rows according to the specified output mode.
  * `texts` holds the text that PostgreSQL sent for each value of `rows`.
+ * `repeated` holds the values of the columns whose name comes again. JSON
+ * leaves them out, because an object has one value for each name.
  */
 export function formatOutput(
 	rows: Record<string, unknown>[],
 	columns: string[],
 	mode: OutputMode,
 	texts?: ExecutionResult['texts'],
+	repeated?: ExecutionResult['repeated'],
 ): string {
-	switch (mode) {
-		case 'json':
-			return formatAsJson(rows);
-		case 'table':
-			return formatAsTable(rows, columns, texts);
-		case 'csv':
-			return formatAsCsv(rows, columns, texts);
-	}
+	if (mode === 'json') return formatAsJson(rows);
+	const all = withRepeatedColumns({
+		rows,
+		columns,
+		...(texts && { texts }),
+		...(repeated && { repeated }),
+	});
+	return mode === 'table'
+		? formatAsTable(all.rows, all.columns, all.texts)
+		: formatAsCsv(all.rows, all.columns, all.texts);
 }
 
 /**
@@ -64,13 +73,13 @@ function formatAsTable(
 		// Spreading a large result into Math.max() overflows the stack.
 		return flattenedRows.reduce(
 			(width, row) => Math.max(width, formatValue(row[col]).length),
-			col.length,
+			columnLabel(col).length,
 		);
 	});
 
 	// Header row
 	const header = allColumns
-		.map((col, i) => col.padEnd(widths[i] ?? 0))
+		.map((col, i) => columnLabel(col).padEnd(widths[i] ?? 0))
 		.join(' | ');
 	const separator = widths.map((w) => '-'.repeat(w)).join('-+-');
 
@@ -101,7 +110,9 @@ function formatAsCsv(
 	const allColumns = getAllColumns(flattenedRows, columns);
 
 	// Header row
-	const header = allColumns.map((col) => escapeCsvField(col)).join(',');
+	const header = allColumns
+		.map((col) => escapeCsvField(columnLabel(col)))
+		.join(',');
 
 	// Data rows
 	const dataRows = flattenedRows.map((row) =>

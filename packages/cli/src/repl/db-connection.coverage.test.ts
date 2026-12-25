@@ -81,7 +81,7 @@ describe('createDbConnection', () => {
 		it('returns rows, columns, rowCount on success', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
 			mockQuery.mockResolvedValueOnce({
-				rows: [{ id: '1', name: 'Alice' }],
+				rows: [['1', 'Alice']],
 				fields: [
 					{ name: 'id', dataTypeID: 23 },
 					{ name: 'name', dataTypeID: 25 },
@@ -110,15 +110,10 @@ describe('createDbConnection', () => {
 			// Like the driver, read each value with the parser that the query gives.
 			mockQuery.mockImplementationOnce(async ({ types }) => ({
 				rows: [
-					{
-						...Object.fromEntries(
-							sent.map(([name, type, text]) => [
-								name,
-								types.getTypeParser(type)(text),
-							]),
-						),
-						left: null,
-					},
+					[
+						...sent.map(([, type, text]) => types.getTypeParser(type)(text)),
+						null,
+					],
 				],
 				fields: [
 					...sent.map(([name, dataTypeID]) => ({ name, dataTypeID })),
@@ -171,15 +166,16 @@ describe('createDbConnection', () => {
 
 		it('returns every row of a large result', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
-			const manyRows = Array.from({ length: 150 }, (_, i) => ({ id: i }));
+			const manyRows = Array.from({ length: 150 }, (_, i) => [String(i)]);
 			mockQuery.mockResolvedValueOnce({
 				rows: manyRows,
-				fields: [{ name: 'id' }],
+				fields: [{ name: 'id', dataTypeID: 23 }],
 				rowCount: 150,
 			});
 
 			const result = await conn.executeRaw('SELECT * FROM big_table');
 			expect(result.rows).toHaveLength(150);
+			expect(result.rows[149]).toEqual({ id: 149 });
 		});
 
 		it('handles null/undefined fields gracefully', async () => {
@@ -197,7 +193,7 @@ describe('createDbConnection', () => {
 		it('handles null rowCount', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
 			mockQuery.mockResolvedValueOnce({
-				rows: [{ id: '1' }],
+				rows: [['1']],
 				fields: [{ name: 'id', dataTypeID: 23 }],
 				rowCount: null,
 			});
@@ -253,7 +249,7 @@ describe('createDbConnection', () => {
 			await conn.beginTransaction();
 
 			mockClientQuery.mockResolvedValueOnce({
-				rows: [{ id: '1' }],
+				rows: [['1']],
 				fields: [{ name: 'id', dataTypeID: 23 }],
 				rowCount: 1,
 			});

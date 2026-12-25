@@ -9,7 +9,11 @@ import { Box, Text } from 'ink';
 import React from 'react';
 import { config } from '../config.js';
 import type { ExecutionResult } from './db-connection.js';
-import { printedRows } from './printed-rows.js';
+import {
+	columnLabel,
+	printedRows,
+	withRepeatedColumns,
+} from './printed-rows.js';
 
 /** Rows the interactive table shows. This limit does not apply to exports and batch reports. */
 export const MAX_DISPLAYED_ROWS = 100;
@@ -57,16 +61,17 @@ export function ExecutionResultDisplay({
 		);
 	}
 
-	const { columns, rows, rowCount, executionTimeMs } = result;
+	const { rowCount, executionTimeMs } = result;
+	const { columns, rows, texts } = withRepeatedColumns({
+		...result,
+		rows: result.rows.slice(0, MAX_DISPLAYED_ROWS),
+	});
 
 	// Get table configuration
 	const tableConfig = config.getTable();
 
 	// Format data for @oclif/table
-	const formattedData = printedRows({
-		...result,
-		rows: rows.slice(0, MAX_DISPLAYED_ROWS),
-	}).map((row) => {
+	const formattedData = printedRows({ rows, texts }).map((row) => {
 		const formatted: Record<string, string> = {};
 		for (const col of columns) {
 			formatted[col] = formatValue(row[col]);
@@ -77,7 +82,7 @@ export function ExecutionResultDisplay({
 	// Build column config with configured overflow
 	const columnConfig = columns.map((col) => ({
 		key: col,
-		name: col,
+		name: columnLabel(col),
 		overflow: tableConfig.overflow,
 	}));
 

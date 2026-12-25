@@ -186,6 +186,10 @@ In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant,
 infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
 column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
 
+When columns of a result have the same name, the CSV and table reports write each of them. The JSON
+report and the assertions `db.value.equals` and `db.output` read a value by its name, and get the
+last one. Give each column its own name with `AS` to read them all.
+
 ## `.dump` and `.load` do not copy a table
 
 In `dbsp repl`, `.dump` writes the rows of a table to a CSV file, and `.load` inserts the rows of a

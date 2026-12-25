@@ -6,6 +6,46 @@
 
 import type { ExecutionResult } from './db-connection.js';
 
+/** A name of PostgreSQL cannot hold this character. */
+const MARK = '\0';
+
+/** The key of a column whose name comes again later in the result. */
+export function repeatedColumnKey(name: string, index: number): string {
+	return `${name}${MARK}${index}${MARK}`;
+}
+
+/** The name to print for a column key, or for a name made from it. */
+export function columnLabel(key: string): string {
+	return key
+		.split(MARK)
+		.filter((_, i) => i !== 1)
+		.join('');
+}
+
+/** The result with one key for each column, the repeated names included. */
+export function withRepeatedColumns<
+	T extends Pick<ExecutionResult, 'rows' | 'texts' | 'columns' | 'repeated'>,
+>(result: T): T {
+	const { rows, texts, repeated } = result;
+	if (!repeated) return result;
+	const merge = <V>(
+		named: Record<string, V>[],
+		others: Record<string, V>[],
+	): Record<string, V>[] =>
+		named.map((row, i) => {
+			const all = { ...others[i], ...row };
+			return Object.fromEntries(
+				repeated.keys.map((key) => [key, all[key] as V]),
+			);
+		});
+	return {
+		...result,
+		columns: repeated.keys,
+		rows: merge(rows, repeated.rows),
+		...(texts && { texts: merge(texts, repeated.texts) }),
+	};
+}
+
 /** Whether JavaScript cannot print the value as PostgreSQL holds it. */
 function isUnprintable(value: unknown): boolean {
 	if (typeof value === 'number') return !Number.isFinite(value);

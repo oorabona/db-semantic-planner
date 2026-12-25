@@ -57,6 +57,22 @@ describe('ExecutionResultDisplay', () => {
 		expect(output).not.toContain('truncated');
 	});
 
+	it('shows each of the columns that have the same name (#2055)', () => {
+		const output = display({
+			rows: [{ id: 2 }],
+			texts: [{ id: '2' }],
+			repeated: {
+				keys: ['id\x000\x00', 'id'],
+				rows: [{ 'id\x000\x00': 1 }],
+				texts: [{ 'id\x000\x00': '1' }],
+			},
+			columns: ['id', 'id'],
+			rowCount: 1,
+		});
+		expect(output).toMatch(/id +id/);
+		expect(output).toMatch(/1 +2\n/);
+	});
+
 	it('shows the text of PostgreSQL where JavaScript cannot print the value', () => {
 		const output = display({
 			rows: [
