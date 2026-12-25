@@ -1032,6 +1032,8 @@ function optimizeInToExists(
 
 		case 'and': {
 			const andWhere = where as WhereAndIntent;
+			// A `oneRow` condition reaches the resolver as written, which checks it.
+			if (andWhere.oneRow) return where;
 			const optimized = andWhere.conditions.map((c) =>
 				optimizeInToExists(c, sourceTable, model, classifySource, negated),
 			);
