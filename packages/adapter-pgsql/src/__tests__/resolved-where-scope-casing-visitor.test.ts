@@ -118,7 +118,7 @@ for (const [name, predicate, sql] of cases)
 	});
 // Reached from the body above; beside a path or a column, no query is around.
 it('an included relation is not an enclosing query of the root condition', () => {
-	for (const left of ['posts.id', 'id'])
+	for (const left of ['posts.id', 'id'] as const)
 		expect(() =>
 			orm
 				.select('users')
@@ -263,7 +263,7 @@ describe('the right side beside a relation path', () => {
 			'(employees.name || employees.nick)',
 		],
 	] as const)('%s is read from the tested row', (_name, right, sql) => {
-		const query = (left: string) =>
+		const query = (left: 'department.name' | 'nick') =>
 			orm.select('employees').columns(['id']).where(eq(left, right)).dump().sql;
 		expect(query('department.name')).toBe(
 			`SELECT employees.id FROM employees WHERE ${ofEmployee(sql)}`,
@@ -815,7 +815,7 @@ describe('the right side beside a relation path', () => {
 	});
 
 	it('reads the alias of an aggregate beside a path as beside a column', () => {
-		const groups = (left: string) =>
+		const groups = (left: 'department_id' | 'department.id') =>
 			orm
 				.select('employees')
 				.columns(['department_id'])
@@ -875,7 +875,7 @@ describe('the right side beside a relation path', () => {
 		['exprRef()', exprRef('manager.name')],
 		['ref()', ref('manager.name')],
 	] as const)('refuses %s where it would open a relation', (_name, right) => {
-		for (const left of ['name', 'department.name'])
+		for (const left of ['name', 'department.name'] as const)
 			expect(() => select().where(eq(left, right)).dump()).toThrow(
 				/^WHERE qualifier 'manager' is not visible in this query\.$/,
 			);

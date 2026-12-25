@@ -15,6 +15,15 @@ import type {
 	WhereIntent,
 } from '../intent-ast.js';
 import { coerceColumnName } from './coerce.js';
+import type {
+	BareOf,
+	BodyOf,
+	LeafUses,
+	OuterOf,
+	QualifiedOf,
+	SameUses,
+	Uses,
+} from './column-names.js';
 import { InvalidOperationError } from './errors.js';
 import type { ExpressionReadOptions } from './expression-read-options.js';
 import { ExpressionRef } from './expressions.js';
@@ -51,13 +60,7 @@ type AggregateValue<TValue, TNull, TOptions> = TOptions extends {
 			: TValue
 		: TValue;
 
-/**
- * An aggregate expression, with the type of the value it reads.
- *
- * `TValue` is the value without a `js` option; `TNull` is `null` for an
- * aggregate that gives `null` over no rows, and `never` for `count`.
- */
-export class AggregateExpressionRef<
+class AggregateExpression<
 	TValue = unknown,
 	TNull = null,
 > extends ExpressionRef {
@@ -72,7 +75,9 @@ export class AggregateExpressionRef<
 	 */
 	override as<const TAlias extends string>(
 		alias: TAlias,
-	): AggregateExpressionRef<TValue, TNull> & AliasedExprColumn<TAlias, TValue>;
+	): AggregateExpressionRef<TValue, TNull> &
+		AliasedExprColumn<TAlias, TValue> &
+		SameUses<this>;
 	override as<
 		const TAlias extends string,
 		const TOptions extends ExpressionReadOptions | undefined,
@@ -80,13 +85,14 @@ export class AggregateExpressionRef<
 		alias: TAlias,
 		options: TOptions,
 	): AggregateExpressionRef<TValue, TNull> &
-		AliasedExprColumn<TAlias, AggregateValue<TValue, TNull, TOptions>>;
+		AliasedExprColumn<TAlias, AggregateValue<TValue, TNull, TOptions>> &
+		SameUses<this>;
 	override as(
 		alias: string,
 		options?: ExpressionReadOptions,
 	): AggregateExpressionRef<TValue, TNull> {
 		const named = super.as(alias, options);
-		return new AggregateExpressionRef(
+		return new AggregateExpression(
 			named.intent as AggregateExpressionIntent,
 		) as never;
 	}
@@ -97,17 +103,32 @@ export class AggregateExpressionRef<
 	 *
 	 * @example count().filter(eq('status', 'paid')).as('paid')
 	 */
-	override filter(
-		condition: WhereIntent,
-	): this extends AliasedExprColumn<infer TAlias, infer TRead>
+	override filter<const W extends WhereIntent>(
+		condition: W,
+	): (this extends AliasedExprColumn<infer TAlias, infer TRead>
 		? AggregateExpressionRef<TValue, TNull> & AliasedExprColumn<TAlias, TRead>
-		: AggregateExpressionRef<TValue, TNull> {
-		return new AggregateExpressionRef({
+		: AggregateExpressionRef<TValue, TNull>) &
+		Uses<
+			NoInfer<BareOf<this> | BareOf<W>>,
+			NoInfer<QualifiedOf<this> | QualifiedOf<W>>,
+			NoInfer<OuterOf<this> | OuterOf<W>>,
+			NoInfer<BodyOf<this> | BodyOf<W>>
+		> {
+		return new AggregateExpression({
 			...this.intent,
 			filter: condition,
 		}) as never;
 	}
 }
+
+/**
+ * An aggregate expression, with the type of the value it reads.
+ *
+ * `TValue` is the value without a `js` option; `TNull` is `null` for an
+ * aggregate that gives `null` over no rows, and `never` for `count`.
+ */
+export interface AggregateExpressionRef<TValue = unknown, TNull = null>
+	extends AggregateExpression<TValue, TNull> {}
 
 function emptyField(helper: AggregateFunction): never {
 	throw new InvalidOperationError(
@@ -166,18 +187,20 @@ function aggregate(
  * @example count(distinct('customerId')).as('c') // count(DISTINCT orders."customerId") AS c
  * @throws InvalidOperationError for an empty field, `distinct('*')` or `star()`
  */
-export function count(
-	field?: AggregateField | DistinctField,
-): AggregateExpressionRef<bigint, never> {
+export function count<const F extends AggregateField | DistinctField = '*'>(
+	field?: F,
+): AggregateExpressionRef<bigint, never> & LeafUses<F> {
 	if (field === undefined)
-		return new AggregateExpressionRef({
+		return new AggregateExpression<bigint, never>({
 			kind: 'aggregate',
 			function: 'count',
 			field: '*',
 		});
 	if (field instanceof ExpressionRef && field.intent.kind === 'star')
 		throw new InvalidOperationError('count', 'count(*) is written count()');
-	return new AggregateExpressionRef(aggregate('count', field, true));
+	return new AggregateExpression<bigint, never>(
+		aggregate('count', field, true),
+	);
 }
 
 /**
@@ -186,10 +209,10 @@ export function count(
  *
  * @example sum('total').as('s', { js: 'number' }) // number | null
  */
-export function sum(
-	field: AggregateField | DistinctField,
-): AggregateExpressionRef {
-	return new AggregateExpressionRef(aggregate('sum', field, true));
+export function sum<const F extends AggregateField | DistinctField>(
+	field: F,
+): AggregateExpressionRef & LeafUses<F> {
+	return new AggregateExpression<unknown, null>(aggregate('sum', field, true));
 }
 
 /**
@@ -198,10 +221,10 @@ export function sum(
  *
  * @example avg('total').as('a', { js: 'string' }) // string | null
  */
-export function avg(
-	field: AggregateField | DistinctField,
-): AggregateExpressionRef {
-	return new AggregateExpressionRef(aggregate('avg', field, true));
+export function avg<const F extends AggregateField | DistinctField>(
+	field: F,
+): AggregateExpressionRef & LeafUses<F> {
+	return new AggregateExpression<unknown, null>(aggregate('avg', field, true));
 }
 
 /**
@@ -211,8 +234,10 @@ export function avg(
  *
  * @example min('createdAt').as('first')
  */
-export function min(field: AggregateField): AggregateExpressionRef {
-	return new AggregateExpressionRef(aggregate('min', field, false));
+export function min<const F extends AggregateField>(
+	field: F,
+): AggregateExpressionRef & LeafUses<F> {
+	return new AggregateExpression<unknown, null>(aggregate('min', field, false));
 }
 
 /**
@@ -220,6 +245,8 @@ export function min(field: AggregateField): AggregateExpressionRef {
  *
  * @example max('createdAt').as('last')
  */
-export function max(field: AggregateField): AggregateExpressionRef {
-	return new AggregateExpressionRef(aggregate('max', field, false));
+export function max<const F extends AggregateField>(
+	field: F,
+): AggregateExpressionRef & LeafUses<F> {
+	return new AggregateExpression<unknown, null>(aggregate('max', field, false));
 }

@@ -71,6 +71,11 @@
 			"real-db-only": 0,
 			"heuristic-fragment": 0
 		},
+		"packages/docs/guide/column-names.md": {
+			"explicit-skip": 0,
+			"real-db-only": 0,
+			"heuristic-fragment": 0
+		},
 		"packages/docs/guide/converge.md": {
 			"explicit-skip": 0,
 			"real-db-only": 0,
@@ -229,6 +234,11 @@
 		"packages/docs/guide/transactions.md": {
 			"explicit-skip": 1,
 			"real-db-only": 11,
+			"heuristic-fragment": 0
+		},
+		"packages/docs/guide/upgrading.md": {
+			"explicit-skip": 16,
+			"real-db-only": 17,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/why-dbsp.md": {
