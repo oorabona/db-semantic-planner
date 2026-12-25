@@ -37,7 +37,7 @@ import type {
 	NqlUpsertFrom,
 } from '../parser/ast.js';
 import { expressionToOperand } from './compile-select.js';
-import { expressionToField, resolveIntegerCount } from './expression-utils.js';
+import { resolveIntegerCount } from './expression-utils.js';
 import type {
 	CompilerContext,
 	CompilerFns,

@@ -57,7 +57,6 @@ import {
 	relationCardinality,
 	scalarRelationJoinColumns,
 } from './binding-relation-utils.js';
-import { compileExpressionToIntent } from './compile-select.js';
 import {
 	assertNoBindingRelationConstruct,
 	assertNoBindingRelationPath,
