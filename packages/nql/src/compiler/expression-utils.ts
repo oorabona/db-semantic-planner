@@ -748,11 +748,7 @@ export function expressionToValue(
  * Refuse an expression where the intent holds a column name only, naming the
  * expression and the place (#2009).
  */
-export function refuseExpressionIn(
-	place: string,
-	expr: NqlExpression,
-	takes = 'a column',
-): never {
+export function refuseExpressionIn(place: string, expr: NqlExpression): never {
 	const text = valueExpressionText(expr);
 	const kind = ['string', 'number', 'boolean', 'null'].includes(expr.type)
 		? 'constant'
@@ -760,7 +756,7 @@ export function refuseExpressionIn(
 	const written = `${/^(?!un(?:ary|i))[aeiou]/i.test(kind) ? 'an' : 'a'} ${kind}`;
 	throw new NqlSemanticException(
 		NqlErrorCodes.SEM_INVALID_SYNTAX,
-		`${place} takes ${takes}, and ${text === undefined ? `this is ${written}` : `'${text}' is ${written}`}. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.`,
+		`${place} takes a column, and ${text === undefined ? `this is ${written}` : `'${text}' is ${written}`}. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.`,
 	);
 }
 

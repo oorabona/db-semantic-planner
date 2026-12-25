@@ -3523,12 +3523,11 @@ describe('set operation column count validation', () => {
 // ============================================================================
 
 describe('GROUP BY edge cases', () => {
-	it('GROUP BY with expression falls through to expressionToSql (line 329)', () => {
+	it('GROUP BY a column gives its name', () => {
 		const result = compileNql(
 			'users | select department, count(id) | group by department',
 		);
-		expect(result.ast?.query?.groupBy).toBeDefined();
-		expect(result.ast?.query?.groupBy).toContain('department');
+		expect(result.ast?.query?.groupBy).toEqual(['department']);
 	});
 
 	it('GROUP BY with validator validates column (line 324)', () => {

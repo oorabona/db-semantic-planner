@@ -570,6 +570,13 @@ d | where document = ${value} | select id`.all(),
 			const bound = scoped.nql`docs | where body->'a'->>'b' like ${pattern} | select id`;
 			expect(bound.dump().params).toEqual(['a', 'b', 'a%']);
 			expect(await bound.all()).toEqual([{ id: 41 }]);
+			const key = 'a';
+			const keyed = scoped.nql`docs | where json_extract_text(body, ${key}, 'b') like 'x%' | select id`;
+			expect(keyed.dump().sql).toBe(
+				`SELECT docs.id FROM ${SCHEMA}.docs WHERE (docs.body -> $1) ->> $2 LIKE $3`,
+			);
+			expect(keyed.dump().params).toEqual(['a', 'b', 'x%']);
+			expect(await keyed.all()).toEqual([{ id: 40 }]);
 			expect(() =>
 				scoped.nql`docs | where json_extract(body, 'a') like '[1%' | select id`.dump(),
 			).toThrow(
