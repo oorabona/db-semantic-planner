@@ -906,7 +906,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				outcome: {
 					...undecidable(),
 					detail: expect.stringMatching(
-						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for \d+; destructive closure changed under lock; replan required$/,
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for trigger RI_ConstraintTrigger_[ac]_\d+ on table \S+; destructive closure changed under lock; replan required$/,
 					),
 				},
 				read: "SELECT to_regclass('$S.a') IS NOT NULL AS a, to_regclass('$S.b') IS NOT NULL AS b",
@@ -945,6 +945,27 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				outcome: { outcome: 'completed' },
 				read: "SELECT (SELECT array_agg(id) FROM $S.kept) AS ids, to_regclass('$S.kept_gone') AS index, (SELECT array_agg(attname::text) FROM pg_attribute WHERE attrelid = '$S.kept'::regclass AND attnum > 0 AND NOT attisdropped) AS columns",
 				left: [{ ids: [1], index: null, columns: ['id'] }],
+			},
+			{
+				name: 'a column a view reads stays, and the refusal names the view (#1722)',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL, gone integer)',
+					'CREATE VIEW $S.reader AS SELECT gone FROM $S.kept',
+					'INSERT INTO $S.kept VALUES (1, 2)',
+				],
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+				] as const,
+				tables: [table('kept')],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_rewrite for rule _RETURN on view destructive_generator_[0-9a-f]+\.reader; destructive closure changed under lock; replan required$/,
+					),
+				},
+				read: "SELECT (SELECT array_agg(gone) FROM $S.kept) AS gone, to_regclass('$S.reader') IS NOT NULL AS reader",
+				left: [{ gone: [2], reader: true }],
 			},
 		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
 			const { result, rows } = await run({

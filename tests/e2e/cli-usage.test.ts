@@ -696,4 +696,80 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 			address: { schema, kind: 'table', name: 'users' },
 		});
 	});
+
+	it('plans, verifies and applies nothing for a view the schema does not declare (#1722)', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const schema = testSchema();
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		const pool = await getTestPool();
+		schemas.push(schema);
+		directories.push(directory);
+		await createSchema(schema);
+		await runPgReinitializePreflight({
+			pool,
+			schemas: [schema],
+			declarations: { version: 1, digest: `view-${schema}`, declarations: [] },
+			writeAdoptionFile: async () => {},
+		});
+		await pool.query(
+			`CREATE VIEW ${quoteIdent(schema)}.${quoteIdent('reader')} AS SELECT 1 AS x`,
+		);
+		await writeFile(
+			join(directory, 'schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({});\n",
+			'utf8',
+		);
+		const common = ['--db', databaseUrl];
+
+		const planned = execute(directory, [
+			'plan',
+			'./schema.ts',
+			...common,
+			'--schema',
+			schema,
+			'--dry-run',
+			'--format',
+			'json',
+		]);
+		expect(planned.status, `${planned.stdout}\n${planned.stderr}`).toBe(0);
+		expect(JSON.parse(planned.stdout)).toMatchObject({
+			compareKind: 'no-drift',
+			proveKind: 'no-drift',
+		});
+
+		const verified = execute(directory, [
+			'verify',
+			...common,
+			'--schema',
+			'./schema.ts',
+			'--schema-name',
+			schema,
+			'--json',
+		]);
+		expect(verified.status, `${verified.stdout}\n${verified.stderr}`).toBe(0);
+		expect(JSON.parse(verified.stdout)).toMatchObject({ issues: [] });
+
+		const applied = execute(directory, [
+			'apply',
+			...common,
+			'--schema-file',
+			'./schema.ts',
+			'--schema',
+			schema,
+			'--yes',
+			'--format',
+			'json',
+		]);
+		expect(applied.status, `${applied.stdout}\n${applied.stderr}`).toBe(0);
+		expect(JSON.parse(applied.stdout)).toMatchObject({
+			outcome: 'not-executable',
+			exitCode: 0,
+		});
+		await expect(
+			pool.query('SELECT to_regclass($1) IS NOT NULL AS kept', [
+				`${quoteIdent(schema)}.reader`,
+			]),
+		).resolves.toMatchObject({ rows: [{ kept: true }] });
+	});
 });

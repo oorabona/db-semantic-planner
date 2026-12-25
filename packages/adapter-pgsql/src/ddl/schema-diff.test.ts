@@ -5578,6 +5578,7 @@ describe('Partitioning', () => {
 				columns: [makeCol({ name: 'note', type: 'string', ...column })],
 				catalog: {
 					schema: 'public',
+					relation: 'table' as const,
 					partitioned: !leaf,
 					ancestors: leaf ? [{ schema: 'public', name: 'events' }] : [],
 				},
@@ -5622,6 +5623,7 @@ describe('Partitioning', () => {
 			...makePartitionedTable(name, partition),
 			catalog: {
 				schema: 'app',
+				relation: 'table',
 				partitioned: partition !== undefined,
 				ancestors,
 			},

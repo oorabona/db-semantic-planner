@@ -3813,6 +3813,60 @@ END $$;`),
 		);
 	});
 
+	describe('relations that are not tables (#1722)', () => {
+		const wrapper = `ddl_keep_fdw_${suffix}`;
+		const server = `ddl_keep_server_${suffix}`;
+		afterEach(async () => {
+			await executeDdl([
+				`DROP SERVER IF EXISTS ${server} CASCADE`,
+				`DROP FOREIGN DATA WRAPPER IF EXISTS ${wrapper} CASCADE`,
+			]);
+		});
+
+		it.each([
+			{
+				name: 'a view',
+				ddl: ['CREATE VIEW $S.reader AS SELECT 1 AS x'],
+			},
+			{
+				name: 'a foreign table',
+				ddl: [
+					`CREATE FOREIGN DATA WRAPPER ${wrapper}`,
+					`CREATE SERVER ${server} FOREIGN DATA WRAPPER ${wrapper}`,
+					`CREATE FOREIGN TABLE $S.remote (x integer) SERVER ${server}`,
+				],
+			},
+		])(
+			'proposes nothing for $name the model does not declare',
+			async ({ ddl }) => {
+				await executeDdl(['CREATE TABLE $S.kept (id integer)', ...ddl].map(at));
+				const diff = await compare([table('kept', [integer('id')])]);
+				expect(diff.changes).toEqual([]);
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
+			},
+		);
+
+		it('removes a column a view reads only with the view, which it leaves', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.kept (id integer, gone integer)',
+					'CREATE VIEW $S.reader AS SELECT gone FROM $S.kept',
+				].map(at),
+			);
+			const diff = await compare([table('kept', [integer('id')])]);
+			expect(diff.changes.map(({ kind, table }) => [kind, table])).toEqual([
+				['drop_column', 'kept'],
+			]);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				`ALTER TABLE "${target}"."kept" DROP COLUMN "gone";`,
+			]);
+			expect(await migrate(diff)).toMatchObject({ code: '2BP01' });
+			expect(
+				await rows("SELECT to_regclass('$S.reader') IS NOT NULL AS kept"),
+			).toEqual([{ kept: true }]);
+		});
+	});
+
 	describe('dependents of a removed object', () => {
 		it.each([
 			{

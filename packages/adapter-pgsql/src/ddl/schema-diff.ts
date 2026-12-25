@@ -774,12 +774,14 @@ export function compareSchemata(
 
 	// 2. Tables that exist in DB but not in schema → drop_table, unless the table
 	// is a partition of one that stays: dropping it would remove that table's rows.
+	// A view or a foreign table the schema does not declare is not a difference.
 	const undeclaredTables = new Set(
 		[...dbTables.keys()].filter(
 			(name) =>
 				!schemaTables.has(name) &&
 				!externalTables.has(name) &&
-				!readdressSources.has(name),
+				!readdressSources.has(name) &&
+				(dbTables.get(name)?.catalog?.relation ?? 'table') === 'table',
 		),
 	);
 	for (const name of undeclaredTables) {

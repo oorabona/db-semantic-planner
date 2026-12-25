@@ -525,10 +525,15 @@ function externalTableNames(
 	current: ModelIR,
 ): ReadonlySet<string> {
 	const desiredManagedTables = new Set(desired.tables.keys());
+	// A view or a foreign table the declaration does not name is not dbsp's.
+	const relations = [...current.tables.values()]
+		.filter((table) => (table.catalog?.relation ?? 'table') !== 'table')
+		.map((table) => table.name);
 	return new Set(
 		[
 			...(desired.externalTables ?? []),
 			...(current.externalTables ?? []),
+			...relations,
 		].filter((table) => !desiredManagedTables.has(table)),
 	);
 }
