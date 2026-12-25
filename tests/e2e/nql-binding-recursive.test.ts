@@ -251,18 +251,29 @@ describe('NQL binding over a table with several hierarchies', () => {
 	});
 
 	it.each([
-		['manager_id first', managerFirst, [2, 4], [2, 1]],
-		['mentor_id first', mentorFirst, [3, 5], []],
+		[
+			'descendant',
+			managerFirst,
+			"'manager_descendants' (manager_id), 'mentor_descendants' (mentor_id)",
+		],
+		[
+			'ascendant',
+			mentorFirst,
+			"'mentor_ancestors' (mentor_id), 'manager_ancestors' (manager_id)",
+		],
 	])(
-		'reads the generic words as the first hierarchy, with %s',
-		async (_, db, below, above) => {
-			const columns = 'id, manager_id, mentor_id';
-			expect(
-				await read(db, columns, 'where id = 1 | select descendant.id as below'),
-			).toEqual([{ below }]);
-			expect(
-				await read(db, columns, 'where id = 4 | select ascendant.id as above'),
-			).toEqual([{ above }]);
+		'refuses %s, which may mean two hierarchies',
+		async (keyword, db, names) => {
+			const refusal = `table 'employees' has several hierarchies, and '${keyword}' does not say which one to follow. Use the name of one: ${names}`;
+			for (const columns of [
+				'id, manager_id, mentor_id',
+				'id, manager_id',
+				'manager_id',
+			]) {
+				await expect(read(db, columns, `select ${keyword}.id`)).rejects.toThrow(
+					refusal,
+				);
+			}
 		},
 	);
 
@@ -274,24 +285,6 @@ describe('NQL binding over a table with several hierarchies', () => {
 				'where id = 1 | select mentor_descendants[1].id as near, mentor_descendants.id as far',
 			),
 		).toEqual([{ near: [3], far: [3, 5] }]);
-	});
-
-	it('gives the generic words to the first hierarchy whose column is selected', async () => {
-		expect(
-			await read(
-				managerFirst,
-				'id, mentor_id',
-				'where id = 5 | select ascendant.id as above',
-			),
-		).toEqual([{ above: [3, 1] }]);
-		const mixed = schema({ employees: { id, code, manager_id, lead_code } });
-		expect(
-			await read(
-				mixed,
-				'code',
-				'where code = 10 | select descendant.id as below',
-			),
-		).toEqual([{ below: [5] }]);
 	});
 
 	it('reads a role whose name another table gives to a parent', async () => {

@@ -536,6 +536,13 @@ export class ColumnValidator {
 						ColumnValidator.recursiveDirection(relation.recursive) ===
 						direction,
 				);
+		if (!named && recursiveRelations.length > 1) {
+			const names = recursiveRelations.map(
+				(relation) =>
+					`'${relation.name}' (${toColumnList(relation.foreignKey).join(', ')})`,
+			);
+			return `table '${sourceTable}' has several hierarchies, and '${relationName}' does not say which one to follow. Use the name of one: ${names.join(', ')}`;
+		}
 		if (recursiveRelations.length === 0) {
 			return `recursive traversal '${relationName}' is missing recursive relation metadata for direction '${direction}' (ref-#193)`;
 		}
