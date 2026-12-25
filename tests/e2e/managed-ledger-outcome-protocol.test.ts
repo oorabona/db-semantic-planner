@@ -278,40 +278,56 @@ describe('managed ledger outcome protocol (SC-32, SC-40…42)', {
 						...(canonicalParent ? { schema } : {}),
 						within: canonicalParent ? canonicalResourceParent(parent) : parent,
 					};
-			const refusedApprovals: Array<{
-				readonly withinScope?: readonly ResourceSelector[];
-			}> = [];
+			const within = (inSchema: string, name: string, more = '') =>
+				`{"database":"${parent.database}","engine":"postgresql","kind":"table","name":"${name}","schema":"${inSchema}"${more}}`;
+			const ownScope = ',"scope":"schema"';
+			// Each approval is refused, and the refusal shows its whole scope.
+			const refusedApprovals: Array<
+				readonly [
+					{ readonly withinScope?: readonly ResourceSelector[] },
+					string,
+				]
+			> = [];
 			if (canonicalParent)
 				refusedApprovals.push(
-					{},
-					{ withinScope: [] },
-					{ withinScope: [{ kind: 'column', schema, name: 'obsolete' }] },
-					{ withinScope: [{ ...selector, schema: 'other_schema' }] },
-					{
-						withinScope: [
-							{ ...selector, within: { ...parent, schema: 'other_schema' } },
-						],
-					},
-					{
-						withinScope: [
-							{ ...selector, within: { ...parent, name: 'other_table' } },
-						],
-					},
+					[{}, '[]'],
+					[{ withinScope: [] }, '[]'],
+					[
+						{ withinScope: [{ kind: 'column', schema, name: 'obsolete' }] },
+						`[{"kind":"column","name":"obsolete","schema":"${schema}"}]`,
+					],
+					[
+						{ withinScope: [{ ...selector, schema: 'other_schema' }] },
+						`[{"kind":"column","name":"obsolete","schema":"other_schema","within":${within(schema, parent.name)}}]`,
+					],
+					[
+						{
+							withinScope: [
+								{ ...selector, within: { ...parent, schema: 'other_schema' } },
+							],
+						},
+						`[{"kind":"column","name":"obsolete","schema":"${schema}","within":${within('other_schema', parent.name, ownScope)}}]`,
+					],
+					[
+						{
+							withinScope: [
+								{ ...selector, within: { ...parent, name: 'other_table' } },
+							],
+						},
+						`[{"kind":"column","name":"obsolete","schema":"${schema}","within":${within(schema, 'other_table', ownScope)}}]`,
+					],
 				);
 			if (rootByName)
-				refusedApprovals.push({
-					withinScope: [{ ...selector, name: 'other_table' }],
-				});
-			for (const refused of refusedApprovals) {
+				refusedApprovals.push([
+					{ withinScope: [{ ...selector, name: 'other_table' }] },
+					`[{"kind":"table","name":"other_table","schema":"${schema}"}]`,
+				]);
+			for (const [refused, scope] of refusedApprovals) {
 				await expect(
 					runAdmitted(pool, retirement, refused),
 				).resolves.toStrictEqual({
 					kind: 'outcome-protocol-refused',
-					reason: expect.stringContaining(
-						root
-							? `operator acceptance does not cover table "${schema}"."${parent.name}": its scope is [`
-							: `operator acceptance does not cover column "obsolete" of table "${schema}"."${parent.name}": its scope is [`,
-					),
+					reason: `operator acceptance does not cover ${root ? 'table' : 'column "obsolete" of table'} "${schema}"."${parent.name}": its scope is ${scope}`,
 				});
 			}
 			if (refusedApprovals.length > 0) {

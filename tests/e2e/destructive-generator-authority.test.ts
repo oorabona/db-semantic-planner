@@ -1643,30 +1643,63 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 					expect(result).toEqual({ outcome: 'completed' });
 					expect(await rows(read)).toEqual([{ kept: false }]);
 				});
+
+				const parent = managed.find((entry) => entry[1] === name)?.[2];
+				if (parent === undefined) return;
+				it('keeps it when the scope is within another table', async () => {
+					const { result, rows, schema } = await run({
+						ddl,
+						managed,
+						source,
+						scope: [{ within: 'another' }],
+					});
+					expect(await rows(read)).toEqual([{ kept: true }]);
+					expect(unnamed(result, schema)).toMatchObject({
+						outcome,
+						detail: `operator acceptance does not cover ${label}: its scope is [{"schema":"$S","within":{"database":"${await database()}","engine":"postgresql","kind":"table","name":"another","schema":"$S"}}]`,
+					});
+				});
+
+				it('changes it when the scope is within its table', async () => {
+					const { result, rows } = await run({
+						ddl,
+						managed,
+						source,
+						scope: [{ within: parent }],
+					});
+					expect(result).toEqual({ outcome: 'completed' });
+					expect(await rows(read)).toEqual([{ kept: false }]);
+				});
 			},
 		);
 
-		it.each(['children', 'parents'])(
-			'takes an index of children for one within $S.%s only when it is (#2163)',
-			async (within) => {
-				const { result, rows } = await run({
-					ddl: foreignKeyIndex,
-					managed: [
-						['table', 'children'],
-						['index', 'aaa_full', 'children'],
-					],
-					source: withForeignKey,
-					scope: [{ kind: 'index', within }],
-				});
-				const inside = within === 'children';
-				expect(result).toMatchObject({
-					outcome: inside ? 'completed' : 'execution-failed',
-				});
-				expect(
-					await rows("SELECT to_regclass('$S.aaa_full') IS NOT NULL AS kept"),
-				).toEqual([{ kept: !inside }]);
-			},
-		);
+		it('keeps the second of two indexes when the scope names the first (#2163)', async () => {
+			const { result, rows, schema } = await run({
+				ddl: [
+					...foreignKeyIndex,
+					'CREATE INDEX aab_full ON $S.children (parent_id)',
+				],
+				managed: [
+					['table', 'children'],
+					['index', 'aaa_full', 'children'],
+					['index', 'aab_full', 'children'],
+				],
+				source: withForeignKey,
+				scope: [{ kind: 'index', name: 'aaa_full' }],
+			});
+			expect(unnamed(result, schema)).toEqual({
+				outcome: 'partially-applied',
+				detail:
+					'operator acceptance does not cover index "aab_full" of table "$S"."children": its scope is [{"kind":"index","name":"aaa_full","schema":"$S"}]',
+				completedStepKeys: ['generator:0'],
+				notStartedStepKeys: ['generator:1'],
+			});
+			expect(
+				await rows(
+					"SELECT to_regclass('$S.aaa_full') IS NOT NULL AS first, to_regclass('$S.aab_full') IS NOT NULL AS second",
+				),
+			).toEqual([{ first: false, second: true }]);
+		});
 
 		it('removes an unused enum before a sequence takes its name', async () => {
 			const { result, rows } = await run({
