@@ -1206,6 +1206,7 @@ s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
 		const pool = new pg.Pool({
 			connectionString: process.env.DATABASE_URL,
 			max: 1,
+			options: '-c TimeZone=UTC',
 		});
 		try {
 			const client = await pool.connect();
@@ -1263,6 +1264,10 @@ s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
 		const distinct = 's | select distinct id, sales.amount as v';
 		expect(
 			valuesOf(await (await nql(`${distinct} | union (${distinct})`)).all()),
+		).toEqual([first, second]);
+		const relayed = `${distinct} | bind d\nd`;
+		expect(
+			valuesOf(await (await nql(`${relayed} | select distinct *`)).all()),
 		).toEqual([first, second]);
 		for (const program of ['l | select distinct v', 'l | union (l)'])
 			await expect((await nql(program)).all()).rejects.toThrow(

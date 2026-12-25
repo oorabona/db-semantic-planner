@@ -398,14 +398,14 @@ shops | select id | bind s
 s | select id, sales.amount as amounts
 ```
 
-PostgreSQL sends this list as JSON. dbsp reads each value as a direct select of `sales.amount` returns it: a `bigint`, the exact text of a `decimal`, a `Date`. The `js` option of the column applies. This holds when the list is selected by its name, by `*`, under another name, through other bindings and `with` queries, and through a to-one relation whose table is a binding that holds the list. It also holds in a `union all` whose branches all have a list of the same type at that position; when their `js` options differ, the values are read as if none had this option, as for plain columns. PostgreSQL cannot compare `json` values, so it refuses `distinct`, `union`, `intersect` and `except` on a list that comes from a binding.
+PostgreSQL sends this list as JSON. dbsp reads each value as a direct select of `sales.amount` returns it: a `bigint`, the exact text of a `decimal`, a `Date`. The `js` option of the column applies. This holds when the list is selected by its name, by `*`, under another name, through other bindings and `with` queries, and through a to-one relation whose table is a binding that holds the list. It also holds in a `union all` whose branches all have a list of the same type at that position; when their `js` options differ, the values are read as if none had this option, as for plain columns.
 
-A select that builds the list can be `distinct`: the list is then `jsonb`, which PostgreSQL can compare, also in a `union`. `jsonb` writes numbers in its own form, so the `-0` of a `double precision` becomes `0`, and it refuses a native `json` document that holds `\u0000`.
+The list is a `json` value. PostgreSQL cannot compare such values, so it refuses `distinct`, `union`, `intersect` and `except` on a list that a binding holds. A select that builds the list can itself be `distinct`: the list is then `jsonb`, and PostgreSQL can compare it there and after a `bind`. `jsonb` writes numbers in its own form, so the `-0` of a `double precision` becomes `0`, and it refuses a native `json` document that holds `\u0000`.
 
 In these cases dbsp does not know the column of the list, and the parser of the connection for JSON reads it, as for any JSON output. The default one is `JSON.parse()`: it can round, without an error, an integer beyond `Number.MAX_SAFE_INTEGER` or a number with more digits than a double holds, and a date is text:
 
 - a list inside an expression, such as `coalesce()` or `case`;
-- a `union all` where another branch has `null`, a list of another type or an ordinary column at that position;
+- a `union all`, or another set operation, where another branch has `null`, a list of another type or an ordinary column at that position;
 - a list read by a scalar subquery;
 - a list that is built from the rows of a binding or a `with` query named like the table of the relation, also when each value is itself a list;
 - a list that such a binding holds, read with `flat`.
