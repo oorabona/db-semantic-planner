@@ -868,7 +868,6 @@ async function queryAllCatalogs(
 			        (CASE WHEN attribute.attgenerated = ''
 			          THEN pg_catalog.pg_get_expr(default_value.adbin, default_value.adrelid)
 			        END)::varchar AS column_default,
-			        pg_catalog.current_setting('standard_conforming_strings') AS conforming_strings,
 			        (
 			          SELECT collation_row.collname
 			          FROM pg_catalog.pg_collation collation_row
@@ -888,7 +887,8 @@ async function queryAllCatalogs(
 			        pg_catalog.has_column_privilege(table_relation.oid, attribute.attnum, 'SELECT') AS selectable,
 			        (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
 			          OR pg_catalog.has_column_privilege(table_relation.oid, attribute.attnum,
-			            'SELECT, INSERT, UPDATE, REFERENCES')) AS visible
+			            'SELECT, INSERT, UPDATE, REFERENCES')) AS visible,
+			        pg_catalog.current_setting('standard_conforming_strings') AS conforming_strings
 			 FROM pg_catalog.pg_class table_relation
 			 JOIN pg_catalog.pg_namespace table_namespace
 			   ON table_namespace.oid = table_relation.relnamespace
