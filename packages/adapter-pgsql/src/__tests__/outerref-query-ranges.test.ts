@@ -1914,7 +1914,7 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			['ORDER BY field', 'GROUP BY', 'DISTINCT ON'],
 			{
 				refused:
-					"Qualifier 'walk' is not visible in this query. The query reads the CTE 'walk' as 'w'.",
+					"Qualifier 'walk' is not visible in this query. The query reads 'users', 'w'. A table or a CTE joined under an alias is read by that alias.",
 			},
 		),
 		...known(
@@ -1922,7 +1922,7 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			['ORDER BY field', 'GROUP BY', 'DISTINCT ON'],
 			{
 				refused:
-					"Qualifier 'accounts' is not visible in this query. The query reads the table 'accounts' as 'a'.",
+					"Qualifier 'accounts' is not visible in this query. The query reads 'a', 'users'. A table or a CTE joined under an alias is read by that alias.",
 			},
 		),
 	]);

@@ -611,13 +611,13 @@ describe('a typed ref of a relation in ORDER BY, GROUP BY and DISTINCT ON (#1939
 	const counted = () => orm.select('posts').columns([count('id').as('n')]);
 	const notes = () => orm.select('notes').columns(['id']);
 	const editor = 'JOIN author AS editor ON posts."editorId" = editor.id';
-	const unseen = (name: string, alias: string) =>
+	const unseen = (name: string, ranges: string) =>
 		new Error(
-			`Qualifier '${name}' is not visible in this query. The query reads the table '${name}' as '${alias}'.`,
+			`Qualifier '${name}' is not visible in this query. The query reads ${ranges}. A table or a CTE joined under an alias is read by that alias.`,
 		);
 
 	it('is refused when only another relation joins the table', () => {
-		const refusal = unseen('author', 'editor');
+		const refusal = unseen('author', "'editor', 'posts'");
 		const read = () => posts().join('editor');
 		expect(() => read().orderBy(author.name).dump()).toThrow(refusal);
 		expect(() =>
@@ -636,7 +636,10 @@ describe('a typed ref of a relation in ORDER BY, GROUP BY and DISTINCT ON (#1939
 
 	it('is refused when its text names the table of another join', () => {
 		const read = () => notes().join('post.writer').join('backup');
-		const refusal = unseen('writer', 'backup');
+		const refusal = unseen(
+			'writer',
+			"'backup', 'notes', 'post', 'post_writer'",
+		);
 		expect(() => read().orderBy(writer.name).dump()).toThrow(refusal);
 		expect(() => read().distinctOn(writer.name).dump()).toThrow(refusal);
 	});

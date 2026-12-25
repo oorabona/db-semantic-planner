@@ -503,10 +503,10 @@ returns `category.title`, `eligible.category.title` reads that column. The quali
 3. the alias chosen for an include;
 4. the one range that reads the table or the CTE of that name.
 
-Step 4 does not apply to a name written directly in `.orderBy()`, `.groupBy()` or `.distinctOn()`: with `accounts` joined
-as `a`, `.orderBy('accounts.score')` is refused, as in PostgreSQL, and the message gives the alias: write `a.score`.
-`.orderBy(exprRef('accounts.score'))` reads `a`. A typed ref through a relation follows the same rule there: when `posts` has the relations `author` and
-`editor` to the table `author` and the query joins only `editor`, `.orderBy(orm.tables.posts.author.name)` is refused.
+Step 4 does not apply to a name written directly in `.orderBy()`, `.groupBy()` or `.distinctOn()`: a table or a CTE
+joined under an alias is read there by that alias. `.orderBy()` reads an output of that name first, then a range. An
+`exprRef()` in `.orderBy()` keeps step 4. A typed ref through a relation, such as `orm.tables.posts.author.name`, is the
+name `author.name` in these three calls and follows the same steps.
 
 It is refused when several ranges match at the same step (`Qualifier 'accounts' is ambiguous between 'a', 'b'.`) and when
 none does (`Qualifier 'tags' is not visible in this query. The query reads 'a', 'employees'.`). Write one of the names
