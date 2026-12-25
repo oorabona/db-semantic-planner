@@ -76,13 +76,15 @@ export {
 	validateTypeName,
 } from './dx/index.js';
 export {
+	casingChanges,
+	introspectionWarnings,
 	type NotExpressed,
 	notExpressedMessage,
-	type SchemaTranslationAnswers,
 	schemaName,
 	type TranslatedSchema,
 	translatedPrimaryKey,
 	translateIntrospectedModel,
+	withoutTemporalForeignKeys,
 } from './dx/introspected-schema.js';
 export {
 	readMutationCell,

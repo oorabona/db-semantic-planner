@@ -101,6 +101,8 @@ export interface IntrospectionOptions extends SchemaScopeOptions {
 	readonly exclude?: readonly string[];
 	/** Tables to include, with the same patterns (default: all). Applied before exclude. */
 	readonly include?: readonly string[];
+	/** Also give `catalogNames` in the result. */
+	readonly catalogNames?: boolean;
 }
 
 /** Hierarchy pattern detected during introspection */
@@ -125,6 +127,8 @@ export interface IntrospectedModelIR extends ModelIR {
 	readonly uniqueConstraints?: NonNullable<
 		IntrospectionResult['uniqueConstraints']
 	>;
+	readonly relationWarnings?: readonly string[];
+	readonly catalogNames?: NonNullable<IntrospectionResult['catalogNames']>;
 }
 
 // ============================================================================
@@ -492,6 +496,7 @@ interface RawPartition {
 	partitioned?: boolean;
 	ancestor_schemas?: string[];
 	ancestor_names?: string[];
+	constraint_names?: string[];
 	key_owner_schema?: string | null;
 	key_owner_name?: string | null;
 	extension?: string | null;
@@ -922,7 +927,8 @@ async function queryAllCatalogs(
 			 JOIN pg_namespace n ON n.oid = t.typnamespace
 			 WHERE t.typtype = 'e'
 			   AND n.nspname = $1
-			 GROUP BY t.typname, n.nspname`,
+			 GROUP BY t.typname, n.nspname
+			 ORDER BY t.typname`,
 				[schema],
 			),
 		() =>
@@ -961,7 +967,8 @@ async function queryAllCatalogs(
 			 JOIN pg_class r ON r.oid = c.conrelid
 			 JOIN pg_namespace n ON n.oid = r.relnamespace
 			 WHERE c.contype = 'c'
-			   AND n.nspname = $1`,
+			   AND n.nspname = $1
+			 ORDER BY r.relname, c.conname`,
 				[schema],
 			),
 		() =>
@@ -977,6 +984,8 @@ async function queryAllCatalogs(
 			   c.relkind = 'p' AS partitioned,
 			   ancestor.schemas AS ancestor_schemas,
 			   ancestor.names AS ancestor_names,
+			   ARRAY(SELECT k.conname::pg_catalog.text FROM pg_constraint k
+			          WHERE k.conrelid = c.oid ORDER BY k.conname) AS constraint_names,
 			   key_owner.schema AS key_owner_schema,
 			   key_owner.name AS key_owner_name,
 			   (SELECT e.extname::pg_catalog.text
@@ -1054,7 +1063,8 @@ async function queryAllCatalogs(
 				       AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
 				       AND d.refobjsubid > 0
 				       AND d.deptype IN ('a', 'i')
-				   )`,
+				   )
+				 ORDER BY s.sequencename`,
 				[schema],
 			),
 		() =>
@@ -1064,7 +1074,7 @@ async function queryAllCatalogs(
 			 FROM pg_class c
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
 			 WHERE n.nspname = $1
-			   AND c.relkind = 'r'`,
+			   AND c.relkind IN ('r', 'p')`,
 				[schema],
 			),
 		() =>
@@ -1082,14 +1092,16 @@ async function queryAllCatalogs(
 			   c.relname AS table_name,
 			   p.polname AS policy_name,
 			   p.polcmd AS cmd,
-			   ARRAY(SELECT rolname FROM pg_roles WHERE oid = ANY(p.polroles)) AS roles,
+			   ARRAY(SELECT rolname::pg_catalog.text FROM pg_catalog.pg_roles
+			          WHERE oid = ANY(p.polroles) ORDER BY rolname) AS roles,
 			   p.polpermissive AS permissive,
 			   pg_get_expr(p.polqual, p.polrelid) AS using_expr,
 			   pg_get_expr(p.polwithcheck, p.polrelid) AS with_check_expr
 			 FROM pg_policy p
 			 JOIN pg_class c ON c.oid = p.polrelid
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
-			 WHERE n.nspname = $1`,
+			 WHERE n.nspname = $1
+			 ORDER BY c.relname, p.polname`,
 				[schema],
 			),
 		() =>
@@ -1308,6 +1320,9 @@ function buildTableCatalogMap(
 			})),
 			...(row.extension ? { extension: row.extension } : {}),
 			...(inherited ? { inheritedForeignKeys: inherited } : {}),
+			...(row.constraint_names === undefined
+				? {}
+				: { constraintNames: row.constraint_names }),
 			...(row.key_owner_schema && row.key_owner_name
 				? {
 						primaryKeyOwner: {
@@ -1655,12 +1670,14 @@ function buildRLSMaps(
 	};
 	for (const row of policiesRows) {
 		const command = cmdMap[row.cmd] ?? 'ALL';
+		if (!Array.isArray(row.roles))
+			throw new Error(
+				`Cannot read the roles of policy "${escapeDiagnosticText(row.policy_name)}" on table "${escapeDiagnosticText(row.table_name)}": the pool does not parse text[] as an array.`,
+			);
 		const policyIR: PolicyIR = {
 			name: row.policy_name,
 			command,
-			...(Array.isArray(row.roles) && row.roles.length > 0
-				? { roles: row.roles as readonly string[] }
-				: {}),
+			...(row.roles.length > 0 ? { roles: row.roles } : {}),
 			...(!row.permissive ? { permissive: false } : {}),
 			...(row.using_expr ? { using: row.using_expr } : {}),
 			...(row.with_check_expr ? { withCheck: row.with_check_expr } : {}),
@@ -2247,6 +2264,24 @@ export function introspectWithExecutor(
 		: read(executor);
 }
 
+/** The relations of the schema with their columns, system columns included. */
+async function queryCatalogNames(
+	pool: CatalogQueryExecutor,
+	schema: string,
+): Promise<ReadonlyMap<string, readonly string[]>> {
+	const { rows } = await pool.query<{ relation: string; columns: string[] }>(
+		`SELECT c.relname::pg_catalog.text AS relation, ARRAY(
+			SELECT a.attname::pg_catalog.text FROM pg_catalog.pg_attribute a
+			WHERE a.attrelid = c.oid AND NOT a.attisdropped
+		) AS columns
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')`,
+		[schema],
+	);
+	return new Map(rows.map(({ relation, columns }) => [relation, columns]));
+}
+
 async function readIntrospectionCatalog(
 	pool: CatalogQueryExecutor,
 	schema: string,
@@ -2333,7 +2368,14 @@ async function readIntrospectionCatalog(
 	}
 
 	const sequenceMap = buildSequenceMap(raw.sequences);
-	const relations = inferRelations(fksByConstraint, tables, schema, warnings);
+	const relationWarnings: string[] = [];
+	const relations = inferRelations(
+		fksByConstraint,
+		tables,
+		schema,
+		relationWarnings,
+	);
+	warnings.push(...relationWarnings);
 	const hierarchies = detectHierarchies(
 		tables,
 		fksByConstraint,
@@ -2395,6 +2437,10 @@ async function readIntrospectionCatalog(
 	});
 	return Object.assign(model, {
 		uniqueConstraints: observedPgUniqueConstraintsByTable(model),
+		relationWarnings,
+		...(options?.catalogNames && {
+			catalogNames: await queryCatalogNames(pool, schema),
+		}),
 	}) as IntrospectedModelIR;
 }
 

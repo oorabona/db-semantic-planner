@@ -13,6 +13,7 @@ import {
 	aggOrderBy,
 	arrayAgg,
 	createOrm,
+	type ExpressionRef,
 	exprRef,
 	fn,
 	literal,
@@ -144,7 +145,7 @@ describe('fn() with aggOrderBy — SQL output', () => {
 		schema: sqlDb,
 		adapter: createPgCompileOnlyAdapter({ model: sqlDb.model }),
 	});
-	const names = (expr: ReturnType<typeof fn>) =>
+	const names = (expr: ExpressionRef) =>
 		sqlOrm
 			.select('symbols')
 			.columns([expr.as('names')])
@@ -283,7 +284,7 @@ describe('aggOrderBy() — qualified names through the ORM', () => {
 
 	it('a column absent from the qualified table is refused', () => {
 		expect(() => joined(aggOrderBy('file.nope'))).toThrow(
-			"Declared column 'files.nope' is absent from the physical model.",
+			"Table 'files' has no column 'nope'.",
 		);
 	});
 });

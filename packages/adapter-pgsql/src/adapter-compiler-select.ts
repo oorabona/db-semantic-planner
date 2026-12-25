@@ -200,6 +200,7 @@ function batchValuesBinding(
 	return relationBinding({
 		qualifier: queryLocal(alias),
 		kind: 'batch-values',
+		reads: batch.alias,
 		outputs: new Map(
 			columns.map((column, index) => {
 				const declaration =

@@ -909,6 +909,8 @@ export function assertDeclarableChangeKind(
 	| 'alter_column_auto_increment'
 	| 'foreign_key_not_enforced'
 	| 'foreign_key_name_mismatch'
+	| 'foreign_key_name_taken'
+	| 'foreign_key_ambiguous'
 	| 'undeclared_temporal_foreign_key'
 	| 'partition_change'
 	| 'undeclared_partition'
@@ -916,10 +918,13 @@ export function assertDeclarableChangeKind(
 	| 'enum_value_order'
 	| 'extension_schema_mismatch'
 	| 'unique_constraint_mismatch'
+	| 'policy_roles_undeclared'
 > {
 	switch (kind) {
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'partition_change':
 		case 'undeclared_partition':
@@ -927,6 +932,7 @@ export function assertDeclarableChangeKind(
 		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'policy_roles_undeclared':
 			throw new Error(
 				`generator planning refuses ${kind}: it is diagnostic-only and non-declarable`,
 			);
@@ -1155,6 +1161,8 @@ export function addressForChange(input: {
 		case 'drop_policy':
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'partition_change':
 		case 'undeclared_partition':
@@ -1162,6 +1170,7 @@ export function addressForChange(input: {
 		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'policy_roles_undeclared':
 			throw new Error(
 				`generator planning refuses ${change.kind}: it is diagnostic-only and non-declarable`,
 			);

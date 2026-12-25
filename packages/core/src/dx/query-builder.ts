@@ -1,4 +1,3 @@
-import type { RowSource } from './types.js';
 /* biome-ignore-all lint/style/noNonNullAssertion: Builder internals use non-null assertions on validated state */
 
 import type { Mutable } from '@dbsp/types/internal';
@@ -131,8 +130,6 @@ import {
 	type OrderBySpec,
 	type PaginatedResult,
 	type PaginateOptions,
-	type ProjectedRow,
-	type ProjectionEntry,
 	type QueryBuilder,
 	type RelationHints,
 	type SortDirection,
@@ -243,19 +240,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		return builder;
 	}
 
-	// Overload: names, expressions and references → one key per entry
-	columns<const T extends readonly ProjectionEntry<TResult>[]>(
-		columns: T,
-	): QueryBuilder<
-		ProjectedRow<RowSource<string, TResult>, T>,
-		TResult,
-		RowSource<string, TResult>
-	>;
-	// Implementation — cast to TResult to match the most general overload signature.
-	// The overloads above refine the type; the implementation signature is intentionally
-	// broad to satisfy every overload (TypeScript requires an assignable
-	// implementation signature).
-	// biome-ignore lint/suspicious/noExplicitAny: implementation signature accepts erased type — public overloads above guarantee the correct narrowed return type for callers
+	// biome-ignore lint/suspicious/noExplicitAny: the interface types the row
 	columns(columns: readonly unknown[]): QueryBuilder<any> {
 		const builder = this.clone();
 
@@ -340,7 +325,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			| ColumnRef<string, string, unknown>
 			| DistinctField,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 
 		let field: string | undefined;
@@ -395,7 +380,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	sum(
 		field: string | ColumnRef<string, string, unknown> | DistinctField,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		const isDistinct = isDistinctField(field);
 		const fieldName = isDistinct
@@ -414,7 +399,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	avg(
 		field: string | ColumnRef<string, string, unknown> | DistinctField,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		const isDistinct = isDistinctField(field);
 		const fieldName = isDistinct
@@ -433,7 +418,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	min(
 		field: string | ColumnRef<string, string, unknown>,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		const agg: AggregateIntent = {
 			function: 'min',
@@ -447,7 +432,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	max(
 		field: string | ColumnRef<string, string, unknown>,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		const agg: AggregateIntent = {
 			function: 'max',
@@ -652,16 +637,11 @@ export class QueryBuilderImpl<TResult = unknown>
 		return builder;
 	}
 
-	where(
-		condition:
-			| WhereIntent
-			| PredicateRef
-			| WhereFilter<
-					[TResult] extends [never] ? Record<string, unknown> : TResult
-			  >,
-	): QueryBuilder<TResult> {
+	where(condition: object): QueryBuilder<any, any, any> {
 		const builder = this.clone();
-		builder.whereIntents.push(readCondition(condition));
+		builder.whereIntents.push(
+			readCondition(condition as WhereIntent | PredicateRef | WhereFilter),
+		);
 		return builder;
 	}
 
@@ -669,10 +649,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		relationOrTableOrBatch: string | BatchValuesRef,
 		opts?: {
 			type?: 'inner' | 'left';
-			on?: WhereIntent;
+			on?: any;
 			as?: string | readonly string[];
 		},
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		if (isQueryBuilderSource(relationOrTableOrBatch))
 			throw new InvalidOperationError(
 				'join',

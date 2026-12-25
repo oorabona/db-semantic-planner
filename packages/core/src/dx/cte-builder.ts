@@ -1,3 +1,4 @@
+import type { BareNames, RootRanges } from './column-names.js';
 import type { RowSource } from './types.js';
 /**
  * `withCte()`: a `WITH` built from fluent sources (#1190, BATCH-001 Block 5).
@@ -38,7 +39,7 @@ import {
 	UpsertBuilder,
 } from './mutation-builders.js';
 import { QueryBuilderImpl } from './query-builder.js';
-import type { QueryBuilder } from './query-builder-types.js';
+import type { GivenQuery, QueryBuilder } from './query-builder-types.js';
 import {
 	readHooksOf,
 	runStatementRead,
@@ -98,23 +99,72 @@ type CteTableInput<DB, Inputs, K extends keyof DB> = K extends keyof Inputs
  * model's tables and the CTEs declared so far, with the row type of
  * `CteScopeRows`.
  */
+type CteRow<Rows, K extends string> = K extends keyof Rows ? Rows[K] : unknown;
+/**
+ * The columns of a CTE, by name. `unknown` when the type cannot list them: a
+ * star beside other entries, an alias in a variable, or a row type written by
+ * hand. An output without an alias has no name to read.
+ */
+type CteOutputs<TRow, S extends RowSource> = 0 extends 1 & S['projection']
+	? TRow
+	: S['projection'] extends 'all' | 'none'
+		? [S['aggregates']] extends [never]
+			? string extends S['names']
+				? unknown
+				: Record<S['names'], unknown>
+			: KnownOutputs<TRow, S>
+		: S['projection'] extends 'star'
+			? unknown
+			: KnownOutputs<TRow, S>;
+type KnownOutputs<TRow, S extends RowSource> = [
+	Extract<S['aggregates'], { readonly unnamed: true }>,
+] extends [never]
+	? [S['names']] extends [keyof S['row']]
+		? TRow
+		: unknown
+	: unknown;
+/** What a join may read: the tables, and each CTE by the row of its body. */
+type CteJoinable<DB, Names extends string, Rows> = Omit<DB, Names> & {
+	[K in Names]: K extends keyof Rows ? Rows[K] : unknown;
+};
+
 export interface CteScope<
 	DB,
 	Names extends string = never,
 	Dynamic extends boolean = false,
 	Inputs = DB,
+	Rows = {},
 > {
 	select<K extends keyof CteScopeRows<DB, Names, Dynamic> & string>(
 		name: K,
 	): QueryBuilder<
 		CteScopeRows<DB, Names, Dynamic>[K],
 		Dynamic extends true ? unknown : CteScopeInput<Inputs, Names, K>,
-		RowSource<K, CteScopeRows<DB, Names, Dynamic>[K]>
+		RowSource<
+			K,
+			CteScopeRows<DB, Names, Dynamic>[K],
+			BareNames<
+				K extends Names ? CteRow<Rows, K> : CteScopeRows<DB, Names, Dynamic>[K]
+			>,
+			RootRanges<
+				K,
+				K extends Names ? CteRow<Rows, K> : CteScopeRows<DB, Names, Dynamic>[K]
+			>,
+			Dynamic extends true
+				? Record<string, unknown>
+				: CteJoinable<DB, Names, Rows>,
+			'all',
+			never,
+			never,
+			K,
+			never,
+			never
+		>
 	>;
 	/** A name typed `string` type-checks; the compiler checks it. */
 	select<K extends string>(
 		name: string extends K ? K : never,
-	): QueryBuilder<unknown>;
+	): QueryBuilder<unknown, unknown, RowSource>;
 }
 
 /** A body or outer query given as a callback over the chain's scope. */
@@ -123,7 +173,8 @@ export type CteBodyCallback<
 	Names extends string,
 	Dynamic extends boolean,
 	Inputs = DB,
-> = (db: CteScope<DB, Names, Dynamic, Inputs>) => QueryBuilder<unknown>;
+	Rows = {},
+> = (db: CteScope<DB, Names, Dynamic, Inputs, Rows>) => QueryBuilder<unknown>;
 
 /**
  * The scope a `query()` callback receives: `select` as in a body, and the
@@ -135,7 +186,8 @@ export interface CteClosingScope<
 	Names extends string = never,
 	Dynamic extends boolean = false,
 	Inputs = DB,
-> extends CteScope<DB, Names, Dynamic, Inputs> {
+	Rows = {},
+> extends CteScope<DB, Names, Dynamic, Inputs, Rows> {
 	insert<K extends keyof DB & string>(
 		table: K,
 	): InsertBuilder<
@@ -150,7 +202,9 @@ export interface CteClosingScope<
 		DB[K],
 		void,
 		Dynamic extends true ? string : Names,
-		CteTableInput<DB, Inputs, K>
+		CteTableInput<DB, Inputs, K>,
+		BareNames<DB[K]>,
+		DB
 	>;
 }
 
@@ -161,6 +215,7 @@ type ClosingScopeOf<
 	Current extends string,
 	Dynamic extends boolean,
 	Inputs = DB,
+	Rows = {},
 > = CteClosingScope<
 	DB,
 	Names | Current,
@@ -169,7 +224,8 @@ type ClosingScopeOf<
 		: IsSingleLiteral<Current> extends true
 			? false
 			: true,
-	Inputs
+	Inputs,
+	Rows
 >;
 
 /** Options of one CTE of a `withCte` chain. */
@@ -281,6 +337,8 @@ export class CteBuilder<
 	/** The CTE this link declares. */
 	Current extends string = never,
 	Inputs = DB,
+	/** The rows of the bodies given to `as()`, by CTE name. */
+	Rows = {},
 > {
 	private readonly cteName: string;
 	private readonly context: CteChainContext;
@@ -351,9 +409,21 @@ export class CteBuilder<
 	 * `(db) => builder` whose `db.select` also reads the CTEs declared
 	 * before this one. The body keeps its own default-filter policy.
 	 */
-	as(
-		body: QueryBuilder<unknown> | CteBodyCallback<DB, Names, Dynamic, Inputs>,
-	): this {
+	// biome-ignore lint/suspicious/noExplicitAny: `as<Row>(…)` says nothing of the source
+	as<TRow, TSource extends RowSource = any>(
+		body:
+			| QueryBuilder<TRow, any, TSource>
+			| ((
+					db: CteScope<DB, Names, Dynamic, Inputs, Rows>,
+			  ) => QueryBuilder<TRow, any, TSource>),
+	): CteBuilder<
+		DB,
+		Names,
+		Dynamic,
+		Current,
+		Inputs,
+		Rows & { readonly [K in Current]: CteOutputs<TRow, TSource> }
+	> {
 		if (this.source !== undefined)
 			refuse(`CTE '${this.cteName}' already has a source`);
 		if (this.indexColumnName !== undefined)
@@ -364,7 +434,7 @@ export class CteBuilder<
 			);
 		const builder =
 			typeof body === 'function'
-				? this.checkedBuilder(body(this.scope()), BODY_KIND_REASON)
+				? this.checkedBuilder((body as any)(this.scope()), BODY_KIND_REASON)
 				: this.checkedBuilder(body, BODY_KIND_REASON);
 		if (
 			typeof body !== 'function' &&
@@ -380,7 +450,7 @@ export class CteBuilder<
 		if (this.indexColumnName !== undefined)
 			refuse('withIndex() applies only to a CTE from fromUnnest()');
 		this.source = { kind: 'query', body: builder };
-		return this;
+		return this as any;
 	}
 
 	/**
@@ -403,7 +473,8 @@ export class CteBuilder<
 					? false
 					: true,
 		Next,
-		Inputs
+		Inputs,
+		Rows
 	> {
 		const materialized = readCteMaterialized(options);
 		const declarations = this.declarations();
@@ -434,10 +505,7 @@ export class CteBuilder<
 	 * `db.upsert(table)` reading a CTE of the chain with `from(name, { columns })`
 	 * (#1212); `query()` then returns that builder.
 	 */
-	query<TResult>(
-		// biome-ignore lint/suspicious/noExplicitAny: a projection leaves the filter type apart from the row type
-		selectBuilder: QueryBuilder<TResult, any, any>,
-	): CteQueryBuilder<TResult>;
+	query<TResult>(selectBuilder: GivenQuery<TResult>): CteQueryBuilder<TResult>;
 	/**
 	 * Close the chain with an insert or upsert reading one of its CTEs
 	 * (#1212): the callback's `db.insert(table).from(name, { columns })` or
@@ -447,16 +515,17 @@ export class CteBuilder<
 		// biome-ignore lint/suspicious/noExplicitAny: any row and result type
 		B extends InsertBuilder<any, any, any> | UpsertBuilder<any, any, any>,
 	>(
-		callback: (db: ClosingScopeOf<DB, Names, Current, Dynamic, Inputs>) => B,
+		callback: (
+			db: ClosingScopeOf<DB, Names, Current, Dynamic, Inputs, Rows>,
+		) => B,
 	): B;
 	query<TResult = unknown>(
 		callback: (
-			db: ClosingScopeOf<DB, Names, Current, Dynamic, Inputs>,
-		) => QueryBuilder<unknown>,
+			db: ClosingScopeOf<DB, Names, Current, Dynamic, Inputs, Rows>,
+		) => GivenQuery,
 	): CteQueryBuilder<TResult>;
 	query<TResult = unknown>(
-		// biome-ignore lint/suspicious/noExplicitAny: a projection leaves the filter type apart from the row type
-		outer: QueryBuilder<TResult, any, any> | ((db: never) => unknown),
+		outer: GivenQuery<TResult> | ((db: never) => unknown),
 	): unknown {
 		const declarations = this.declarations();
 		let builder: QueryBuilderImpl<unknown>;
@@ -474,7 +543,7 @@ export class CteBuilder<
 			}
 			builder = this.checkedBuilder(result, QUERY_CALLBACK_REASON);
 		} else {
-			builder = outer as QueryBuilderImpl<unknown>;
+			builder = outer as unknown as QueryBuilderImpl<unknown>;
 			this.checkSourceModel(builder);
 		}
 		return setReadHooks(
@@ -510,7 +579,9 @@ export class CteBuilder<
 		];
 	}
 
-	private scope(chain?: CteChainSource): CteScope<DB, Names, Dynamic, Inputs> {
+	private scope(
+		chain?: CteChainSource,
+	): CteScope<DB, Names, Dynamic, Inputs, Rows> {
 		const select = this.context.select;
 		if (select === undefined)
 			refuse('a callback body requires a CTE chain created by orm.withCte()');
@@ -522,7 +593,7 @@ export class CteBuilder<
 					insert: (table: string) => mutate.insert(table, chain),
 					upsert: (table: string) => mutate.upsert(table, chain),
 				}),
-		} as CteScope<DB, Names, Dynamic, Inputs>;
+		} as unknown as CteScope<DB, Names, Dynamic, Inputs, Rows>;
 	}
 
 	/** What an insert or upsert ending this chain needs from it (#1212). */
