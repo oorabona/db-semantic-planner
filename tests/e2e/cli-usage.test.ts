@@ -214,7 +214,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		const pool = await getTestPool();
 		await pool.query(`
 			CREATE TABLE ${quoteIdent(schema)}.departments (id integer PRIMARY KEY, attributes jsonb, opened date);
-			CREATE TABLE ${quoteIdent(schema)}.employees (id integer PRIMARY KEY, "departmentId" integer, amounts numeric[]);
+			CREATE TABLE ${quoteIdent(schema)}.employees (id integer PRIMARY KEY, "departmentId" integer, amounts numeric[], department_json numeric[]);
 			INSERT INTO ${quoteIdent(schema)}.departments VALUES (1, '{"n":9007199254740993}', '2025-01-02');
 			INSERT INTO ${quoteIdent(schema)}.employees VALUES (7, 1, '{9007199254740993,1.50}');
 		`);
@@ -241,6 +241,10 @@ export default schema({
 				read,
 				'.output json',
 				read,
+				// The table has a column of this name, which the schema does not declare.
+				'employees | select *, department.opened, department.attributes',
+				'.output csv',
+				'employees | select *, department.opened, department.attributes',
 			].join('\n'),
 		);
 		const result = execute(directory, [
@@ -262,6 +266,12 @@ export default schema({
 		);
 		expect(result.stdout.replace(/\s/g, '')).toContain(
 			'[{"id":7,"department_json":[{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]}]',
+		);
+		expect(result.stdout.replace(/\s/g, '')).toContain(
+			'"amounts":[9007199254740993,1.50],"department_json":[{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]}]',
+		);
+		expect(result.stdout).toContain(
+			'\nid,departmentId,amounts,department_json,department_json\n7,1,"[9007199254740993,1.50]",null,"[{""opened"":""2025-01-02"",""attributes"":{""n"":9007199254740993}}]"\n',
 		);
 	}, 60_000);
 
@@ -474,6 +484,7 @@ export default schema({
 					"!SELECT ARRAY['Infinity', 9007199254740993]::numeric[] AS unknown",
 					'.output json',
 					'!SELECT \'{"x":1}\'::json AS id, 5 AS id',
+					"!SELECT i AS id, ARRAY[json_build_object('n', 9007199254740992 + i, 's', '00123')] AS items, CASE WHEN i = 1 THEN ARRAY[]::numeric[] END AS amounts FROM generate_series(1, 2) AS i ORDER BY i",
 					'!SELECT 5 AS id, \'{"x":9007199254740993}\'::json AS id',
 					read,
 				]);
@@ -504,6 +515,9 @@ export default schema({
 				expect(report).toContain('\nunknown\n"{NaN,9007199254740993}"\n');
 				expect(report).toContain(
 					'\n0.1234567890123456789 | [[9007199254740993,null],[0.1234567890123456789,2.50]] | [{"n":9007199254740993},null] | 1.5   | 9007199254740993 | [1.50,{"x":-1e400}]\n',
+				);
+				expect(report.replace(/\s/g, '')).toContain(
+					'[{"id":1,"items":[{"n":9007199254740993,"s":"00123"}],"amounts":[]},{"id":2,"items":[{"n":9007199254740994,"s":"00123"}],"amounts":null}]',
 				);
 				const json = report.slice(report.lastIndexOf('[\n  {\n    "a"'));
 				expect(json.slice(0, json.indexOf('\n]') + 2).replace(/\s/g, '')).toBe(

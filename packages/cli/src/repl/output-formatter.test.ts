@@ -159,14 +159,14 @@ describe('formatOutput', () => {
 		},
 	);
 
-	it('writes the rows of a JSON value nested too deep to keep its numbers', () => {
-		const text = `${'['.repeat(3500)}1${']'.repeat(3500)}`;
+	it('writes a JSON value nested too deep to keep its numbers', () => {
+		const text = `${'['.repeat(3500)}9007199254740993${']'.repeat(3500)}`;
 		expect(
 			formatOutput([{ v: JSON.parse(text) }], ['v'], 'csv', {
 				texts: [{ v: text }],
 				types: [114],
 			}),
-		).toBe(`v\n${text}`);
+		).toBe(`v\n${'['.repeat(3500)}9007199254740992${']'.repeat(3500)}`);
 	});
 
 	it('quotes a carriage return in CSV', () => {

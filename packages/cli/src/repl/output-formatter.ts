@@ -16,7 +16,7 @@ export type OutputMode = 'json' | 'table' | 'csv';
 
 /**
  * Format rows according to the specified output mode.
- * `sent` holds what PostgreSQL sent for these rows. JSON does not use its
+ * `sent` holds the texts and the types to print them from. JSON does not use its
  * `repeated`, because an object has one value for each name.
  */
 export function formatOutput(
@@ -95,7 +95,7 @@ function formatAsCsv(result: PrintedTable): string {
 		.join('\n');
 }
 
-/** Whether the value has keys of its own. */
+/** Whether the value is an object to flatten. */
 function isNested(value: unknown): value is object {
 	return (
 		typeof value === 'object' &&

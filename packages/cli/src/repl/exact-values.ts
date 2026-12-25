@@ -72,7 +72,8 @@ function exactJson(text: string): unknown {
 	try {
 		return JSON.parse(text, exact);
 	} catch (error) {
-		// Only the reading of exact numbers has a limit of depth, 2200 levels or more.
+		// Exact numbers cannot be read some 2200 levels deep, where the driver still
+		// reads the value.
 		if (error instanceof RangeError) return JSON.parse(text);
 		throw error;
 	}
@@ -80,19 +81,23 @@ function exactJson(text: string): unknown {
 
 /** Show the values of the included rows, in the rows and in their texts. */
 export function showIncluded(
-	{ rows, columns, types, texts }: ExecutionResult,
+	{ rows, columns, types, texts, repeated }: ExecutionResult,
 	includes: Parameters<typeof showIncludedValues>[1],
 ): void {
 	showIncludedValues(rows, includes);
 	for (const include of includedValueShapes(includes) ?? []) {
 		const name = include.outputLabel;
-		const type = types?.[columns.indexOf(name)];
-		for (const row of texts ?? []) {
+		const column = columns.lastIndexOf(name);
+		for (const [i, row] of (texts ?? []).entries()) {
 			const text = row[name] ?? null;
 			if (text === null) continue;
-			const shown = { [name]: exactValue(type, text, text) };
+			const shown = { [name]: exactValue(types?.[column], text, text) };
 			showIncludedValues([shown], [include]);
 			row[name] = JSON.stringify(shown[name]);
+			const values = repeated?.rows[i];
+			const cells = repeated?.texts[i];
+			if (values) values[column] = rows[i]?.[name];
+			if (cells) cells[column] = row[name];
 		}
 	}
 }

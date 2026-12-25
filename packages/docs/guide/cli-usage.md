@@ -187,16 +187,11 @@ infinite date as `null`. It also writes `null` for a date in a `DateStyle` other
 column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
 
 The reports write a number inside a JSON value or a `numeric[]` with the digits that PostgreSQL sent,
-also when JavaScript cannot hold it. `db.value.equals` and the `rows` of `--format json` hold the
-number of JavaScript: a rounded one, and `null` in `rows` for one that is too large. Some values are
-not in the reports as PostgreSQL holds them:
-
-- the JSON report writes `null` for `NaN` and the infinite values of a `numeric[]`;
-- a key written twice in one object of a `json` value has its last value only;
-- a JSON value nested deeper than about 2,000 levels has the numbers of JavaScript;
-- an array has its items without its bounds.
-
-Cast the column to text to get exactly what PostgreSQL holds.
+also when JavaScript cannot hold it, unless the value is nested thousands of levels deep.
+`db.value.equals` and the `rows` of `--format json` hold the number of JavaScript: a rounded one, and
+`null` in `rows` for one that is too large. The rest of such a value can change in a report: `NaN`
+can be `null`, a key written twice can have one value, and an array can lose its bounds. Cast the
+column to text to get exactly what PostgreSQL holds.
 
 When columns of a result have the same name, the CSV and table reports write each of them, in the
 order of the query, if the result has rows. The JSON report and the assertions `db.value.equals` and
