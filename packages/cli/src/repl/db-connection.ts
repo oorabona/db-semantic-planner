@@ -123,7 +123,8 @@ export async function createDbConnection(
 		connectionString,
 		max: 1, // Single connection for REPL
 		connectionTimeoutMillis: 10000,
-		idleTimeoutMillis: 30000,
+		// A raw BEGIN leaves its transaction on the idle connection.
+		idleTimeoutMillis: 0,
 	});
 
 	// The pool drops an idle client whose connection is lost. The next query

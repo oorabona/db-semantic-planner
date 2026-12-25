@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runPgReinitializePreflight } from '@dbsp/adapter-pgsql';
 import { Pool } from 'pg';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDbConnection } from '../../packages/cli/src/repl/db-connection.js';
 import { createSchema, dropSchema, getTestPool } from './testkit/index.js';
 
@@ -238,6 +238,47 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			`✅ Imported: table.sql (schema: ${schema})`,
 		]);
 	}, 60_000);
+
+	it.each([
+		['COMMIT', [{ id: 1 }]],
+		['ROLLBACK', []],
+	])(
+		'keeps a transaction opened by a raw BEGIN over a pause, until %s (#2184)',
+		async (end, stored) => {
+			const databaseUrl = process.env.DATABASE_URL;
+			if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+			const schema = testSchema();
+			schemas.push(schema);
+			await createSchema(schema);
+			const table = `${quoteIdent(schema)}.employees`;
+			await (await getTestPool()).query(
+				`CREATE TABLE ${table} (id integer PRIMARY KEY)`,
+			);
+
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			const connection = await createDbConnection(databaseUrl);
+			try {
+				expect((await connection.executeRaw('BEGIN')).error).toBeUndefined();
+				await vi.advanceTimersByTimeAsync(3_600_000);
+				expect(
+					(await connection.executeRaw(`INSERT INTO ${table} VALUES (1)`))
+						.affectedRows,
+				).toBe(1);
+				expect(
+					(await connection.executeRaw(`SELECT id FROM ${table}`)).rows,
+				).toEqual([{ id: 1 }]);
+				expect((await connection.executeRaw(end)).error).toBeUndefined();
+			} finally {
+				await connection.close();
+				vi.useRealTimers();
+			}
+
+			const { rows } = await (await getTestPool()).query(
+				`SELECT id FROM ${table}`,
+			);
+			expect(rows).toEqual(stored);
+		},
+	);
 
 	it('exports and reports every row of a table larger than the interactive display', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
