@@ -20388,7 +20388,11 @@ describe('PostgreSQL schema migration', () => {
 					live: string,
 					index: Index,
 					options: Record<string, unknown> = {},
-					{ before = '', codeType = 'text', cancel = false } = {},
+					{
+						before = '',
+						cancel = false,
+						change = (table: TableIR): TableIR => table,
+					} = {},
 				) {
 					const target = await indexSchema();
 					const pool = await getTestPool();
@@ -20421,7 +20425,7 @@ describe('PostgreSQL schema migration', () => {
 						}) as typeof client.query;
 						const diff = await comparePgDatabaseSchema(
 							createPgAdapter(client, { borrowedClient: true }),
-							model([keyed(index, codeType)]),
+							model([change(keyed(index))]),
 							{ schema: target, ...options },
 						);
 						const left = await query(
@@ -20523,13 +20527,72 @@ describe('PostgreSQL schema migration', () => {
 					).resolves.toMatchObject({ kinds: changed, copies: [] });
 				});
 
-				it('compares the texts when the type of a column changes too', async () => {
-					await expect(
-						compared(stored, spaced, {}, { codeType: 'varchar' }),
-					).resolves.toMatchObject({
-						kinds: ['alter_column_type', ...changed],
-					});
-				});
+				it.each([
+					[
+						'the type of its column',
+						'code',
+						'type',
+						{ originalDbType: 'varchar' },
+					],
+					[
+						'the type of another column',
+						'group_id',
+						'type',
+						{ type: 'bigint', originalDbType: 'bigint' },
+					],
+					[
+						'the collation of its column',
+						'code',
+						'collation',
+						{ collation: 'C' },
+					],
+				] as [string, string, string, Partial<TableIR['columns'][number]>][])(
+					'compares the texts when %s changes too',
+					async (_name, column, kind, facts) => {
+						await expect(
+							compared(
+								stored,
+								spaced,
+								{},
+								{
+									change: (table) => ({
+										...table,
+										columns: table.columns.map((item) =>
+											item.name === column ? { ...item, ...facts } : item,
+										),
+									}),
+								},
+							),
+						).resolves.toMatchObject({
+							kinds: [`alter_column_${kind}`, ...changed],
+						});
+					},
+				);
+
+				it.each([
+					[
+						'names its table',
+						stored,
+						{ columns: [], expressions: ['lower(keyed.code)'] },
+					],
+					[
+						'uses a feature its method does not have',
+						'CREATE INDEX keyed_index ON keyed (code, group_id)',
+						{
+							columns: ['code', 'group_id'],
+							method: 'hash',
+							opclass: { code: 'text_ops' },
+						},
+					],
+				] as [string, string, Index][])(
+					'compares the texts when the index %s',
+					async (_name, live, index) => {
+						await expect(compared(live, index)).resolves.toMatchObject({
+							kinds: changed,
+							copies: oneCopy,
+						});
+					},
+				);
 
 				it('throws a cancellation instead of comparing the texts', async () => {
 					await expect(

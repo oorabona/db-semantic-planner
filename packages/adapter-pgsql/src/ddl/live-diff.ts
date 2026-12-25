@@ -1360,7 +1360,8 @@ async function proveRespelledIndexes(
 				// PostgreSQL refused the definition or the copy of the table: nothing
 				// is proven. Any other failure says nothing about the index.
 				const code = (error as { readonly code?: unknown } | null)?.code;
-				if (typeof code !== 'string' || !/^(?:22|42)/.test(code)) throw error;
+				if (typeof code !== 'string' || !/^(?:0A|22|42)/.test(code))
+					throw error;
 			}
 	});
 	return proven;

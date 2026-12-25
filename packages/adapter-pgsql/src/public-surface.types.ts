@@ -70,9 +70,9 @@ import type {
 export type SurfaceTypeChecks = [
 	NewComparePgDatabaseSchemaOptionsindex,
 	OldComparePgDatabaseSchemaOptionsindex,
-	// @ts-expect-error The proof comes from PostgreSQL, never from the caller.
+	// @ts-expect-error Internal to the live comparison, not a public option.
 	NewComparePgDatabaseSchemaOptionsindex['provenIndexNames'],
-	// @ts-expect-error The proof comes from PostgreSQL, never from the caller.
+	// @ts-expect-error Internal to the live comparison, not a public option.
 	CompareSchemataOptions['provenIndexNames'],
 	NewComparePgDatabaseSchemaOptionsinternal,
 	OldComparePgDatabaseSchemaOptionsinternal,
