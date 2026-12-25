@@ -562,6 +562,27 @@ export function resolveReportIncludes(
 			};
 		});
 	};
+	const targetOf = (table: string, relation: string): string | undefined =>
+		model?.getRelation(`${table}.${relation}`)?.target;
+	const followedByJoins = (
+		joined: readonly Pick<ResolvedJoin, 'range' | 'sourceRange' | 'path'>[],
+	): RelationRange[] =>
+		joined.flatMap(({ range, sourceRange, path }) =>
+			path
+				? [
+						{
+							source: sourceRange,
+							relation: path.logicalSegments.at(-1)!,
+							range,
+							path: path.logicalSegments.join('.'),
+						},
+					]
+				: [],
+		);
+	const joinsSoFar: Pick<
+		ResolvedJoin,
+		'kind' | 'range' | 'sourceRange' | 'path'
+	>[] = [];
 	const joins: ResolvedJoin[] = (intent.joins ?? []).flatMap(
 		(join, intentIndex) => {
 			const hops =
@@ -582,6 +603,18 @@ export function resolveReportIncludes(
 				);
 				allocator.reserve(range.alias);
 				visibleJoinRanges.push(range);
+				const kind =
+					join.relation !== undefined
+						? 'relation'
+						: join.batchValues
+							? 'values'
+							: 'table';
+				joinsSoFar.push({
+					kind,
+					range,
+					sourceRange,
+					...(hop.path && { path: hop.path }),
+				});
 				const defaultFilter = join.batchValues
 					? undefined
 					: resolveScanDefaultFilter(options.defaultFilters, range, model);
@@ -601,17 +634,22 @@ export function resolveReportIncludes(
 							: 'Subquery in JOIN ON condition is not supported.',
 						firstJoinByQualifier,
 						intentIndex,
+						joinedSoFar: () =>
+							new RelationRanges(
+								rootRange,
+								[],
+								followedByJoins(joinsSoFar),
+								joinsSoFar
+									.filter((joined) => joined.kind === 'table')
+									.map((joined) => joined.range),
+								targetOf,
+							),
 					},
 				);
 				const resolvedJoin: ResolvedJoin = {
 					intentPath: `join[${intentIndex}]`,
 					intentIndex,
-					kind:
-						join.relation !== undefined
-							? 'relation'
-							: join.batchValues
-								? 'values'
-								: 'table',
+					kind,
 					type: join.type,
 					range,
 					sourceRange,
@@ -927,20 +965,9 @@ export function resolveReportIncludes(
 	const relations = new RelationRanges(
 		rootRange,
 		includedRelations.filter(({ range }) => includeIds.has(range.id)),
-		joins.flatMap(({ range, sourceRange, path }) =>
-			path
-				? [
-						{
-							source: sourceRange,
-							relation: path.logicalSegments.at(-1)!,
-							range,
-							path: path.logicalSegments.join('.'),
-						},
-					]
-				: [],
-		),
+		followedByJoins(joins),
 		joins.filter(({ kind }) => kind === 'table').map(({ range }) => range),
-		(table, relation) => model?.getRelation(`${table}.${relation}`)?.target,
+		targetOf,
 	);
 	/** The range of an include, then its sources up to the root. */
 	const lineOf = (node: ResolvedIncludeNode): readonly ResolvedRange[] => {

@@ -3823,16 +3823,28 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 			['recursive-set', 'recursive-per-row'],
 		],
 		[
-			'A6: a column reference on a joined range keeps its reading',
+			'A6: a name on a joined range keeps its reading',
+			() =>
+				o
+					.select('employees')
+					.columns(['id'])
+					.join('reports', { as: 'allReports' })
+					.where(eq('allReports.id', 3)),
+			'SELECT employees.id FROM employees JOIN employees AS "allReports" ON employees.id = "allReports".manager_id WHERE "allReports".id = $1',
+			[3],
+			[],
+		],
+		[
+			'a typed reference of the role reads every level beside a join that has its name',
 			() =>
 				o
 					.select('employees')
 					.columns(['id'])
 					.join('reports', { as: 'allReports' })
 					.where(eq(e.allReports.id, 3)),
-			'SELECT employees.id FROM employees JOIN employees AS "allReports" ON employees.id = "allReports".manager_id WHERE "allReports".id = $1',
+			'SELECT employees.id FROM employees JOIN employees AS "allReports" ON employees.id = "allReports".manager_id WHERE EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_1_walk(key, link) AS (SELECT employees_exists_1.id, employees_exists_1.manager_id FROM employees AS employees_exists_1 WHERE employees_exists_1.id IS DISTINCT FROM NULL AND employees_exists_1.id = $1 UNION SELECT employees_exists_1_walk.key, employees_exists_1_step.manager_id FROM employees_exists_1_walk JOIN employees AS employees_exists_1_step ON employees_exists_1_step.id = employees_exists_1_walk.link WHERE employees_exists_1_step.id IS DISTINCT FROM NULL) SELECT employees_exists_1_walk.* FROM employees_exists_1_walk) AS employees_exists_1_walk WHERE employees_exists_1_walk.link = employees.id AND employees_exists_1_walk.key IS DISTINCT FROM employees.id)',
 			[3],
-			[],
+			['recursive-set'],
 		],
 		[
 			'A12: notExists() on the descendants, without a condition',

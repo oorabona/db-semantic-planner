@@ -99,7 +99,7 @@ import {
 	createSchemaScopeAccumulator,
 	MIGRATION_SCHEMA_SCOPE_SUBJECT,
 } from './schema-scope.js';
-import { mapColumnType } from './type-mapping.js';
+import { impliesNotNull, mapColumnType } from './type-mapping.js';
 import {
 	addUniqueConstraintSQL,
 	dropUniqueConstraintSQL,
@@ -1314,10 +1314,7 @@ function upAddColumn(
 	const col = change.meta?.column as ColumnIR | undefined;
 	if (!col) return undefined;
 	const typeName = mapColumnType(col, schemaName);
-	const notNull =
-		!col.nullable && typeName !== 'SERIAL' && typeName !== 'BIGSERIAL'
-			? ' NOT NULL'
-			: '';
+	const notNull = !col.nullable && !impliesNotNull(typeName) ? ' NOT NULL' : '';
 	const def =
 		col.default !== undefined
 			? ` DEFAULT ${formatDefault(col.default, schemaName)}`
@@ -2595,8 +2592,7 @@ function generateCreateTableSQL(table: TableIR, schemaName?: string): string {
 	for (const col of table.columns) {
 		const typeName = mapColumnType(col, schemaName);
 		const parts: string[] = [quoteIdent(col.name, 'alias'), typeName];
-		if (!col.nullable && typeName !== 'SERIAL' && typeName !== 'BIGSERIAL')
-			parts.push('NOT NULL');
+		if (!col.nullable && !impliesNotNull(typeName)) parts.push('NOT NULL');
 		if (col.default !== undefined)
 			parts.push(`DEFAULT ${formatDefault(col.default, schemaName)}`);
 		if (col.unique) parts.push('UNIQUE');

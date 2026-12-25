@@ -902,6 +902,7 @@ async function queryAllCatalogs(
 			            AND seq.seqstart = 1 AND seq.seqincrement = 1
 			            AND seq.seqmin = 1 AND seq.seqcache = 1 AND NOT seq.seqcycle
 			            AND seq.seqmax = CASE
+			              WHEN attribute.atttypid = 'pg_catalog.int2'::pg_catalog.regtype THEN 32767
 			              WHEN attribute.atttypid = 'pg_catalog.int4'::pg_catalog.regtype THEN 2147483647
 			              ELSE 9223372036854775807
 			            END
@@ -931,7 +932,7 @@ async function queryAllCatalogs(
 									attrdef: 'default_value',
 								})}) owned
 			          JOIN pg_catalog.pg_sequence seq ON seq.seqrelid = owned.oid
-			          WHERE attribute.atttypid IN ('pg_catalog.int4'::pg_catalog.regtype, 'pg_catalog.int8'::pg_catalog.regtype)
+			          WHERE attribute.atttypid IN ('pg_catalog.int2'::pg_catalog.regtype, 'pg_catalog.int4'::pg_catalog.regtype, 'pg_catalog.int8'::pg_catalog.regtype)
 			        ) owned_sequence ON true
 			 WHERE table_namespace.nspname = $1
 			   AND table_relation.relkind IN ('r', 'p', 'v', 'f')
@@ -2130,6 +2131,13 @@ function buildSchemaUses(
 	const facts = new Map<string, Map<string, ColumnDefaultFact>>();
 	const uses: SchemaUse[] = [];
 	const schemaTypes: SchemaUse[] = [];
+	const generatedDefaults = new Map<string, string>();
+	for (const row of raw.columns)
+		if (row.is_generated_sequence_default && row.column_default !== null)
+			generatedDefaults.set(
+				JSON.stringify([row.table_name, row.column_name]),
+				row.column_default,
+			);
 	for (const row of raw.schemaUses) {
 		const table = tables.get(row.table_name);
 		if (table === undefined) continue;
@@ -2145,8 +2153,11 @@ function buildSchemaUses(
 				uses.push({ ...base, index: name });
 		} else {
 			const column = table.columns.find((candidate) => candidate.name === name);
-			if (column?.default === undefined) continue;
-			const { sql } = column.default as { readonly sql: string };
+			if (column === undefined) continue;
+			const sql =
+				(column.default as { readonly sql: string } | undefined)?.sql ??
+				generatedDefaults.get(JSON.stringify([table.name, name]));
+			if (sql === undefined) continue;
 			const fact: ColumnDefaultFact | undefined =
 				row.label !== null
 					? { sql, label: row.label }
@@ -2164,6 +2175,8 @@ function buildSchemaUses(
 				const ofTable = facts.get(table.name) ?? new Map();
 				facts.set(table.name, ofTable.set(name, fact));
 			}
+			// SERIAL creates its own sequence again.
+			if (column.default === undefined) continue;
 			const text = literalNextval.exec(sql)?.[1];
 			const all =
 				text === undefined

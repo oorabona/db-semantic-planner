@@ -2,13 +2,17 @@
  * Type Mapping - Maps ModelIR ColumnType to PostgreSQL data types
  *
  * Supports both manual schemas and introspected schemas (preserving originalDbType).
- * Handles auto-increment via SERIAL/BIGSERIAL types.
+ * Handles auto-increment via SMALLSERIAL/SERIAL/BIGSERIAL types.
  *
  * @module ddl/type-mapping
  */
 
 import type { ColumnIR } from '@dbsp/types';
-import { isPgBuiltInTypeName, renderColumnDbType } from '../db-type.js';
+import {
+	isPgBuiltInTypeName,
+	isPgSerialPseudoType,
+	renderColumnDbType,
+} from '../db-type.js';
 import { validateDbTypeName } from '../validate.js';
 import { decideColumnEmission } from './column-emission-decision.js';
 
@@ -23,6 +27,7 @@ import { decideColumnEmission } from './column-emission-decision.js';
  */
 export function mapColumnType(col: ColumnIR, targetSchema?: string): string {
 	const decision = decideColumnEmission(col, targetSchema);
+	if (decision.type === 'smallserial') return 'SMALLSERIAL';
 	if (decision.type === 'serial') return 'SERIAL';
 	if (decision.type === 'bigserial') return 'BIGSERIAL';
 
@@ -30,6 +35,11 @@ export function mapColumnType(col: ColumnIR, targetSchema?: string): string {
 	return isPgBuiltInTypeName(dbType)
 		? uppercaseOutsideQuotedIdentifiers(dbType)
 		: dbType;
+}
+
+/** Whether a type that mapColumnType() wrote makes its column NOT NULL. */
+export function impliesNotNull(typeName: string): boolean {
+	return isPgSerialPseudoType(typeName);
 }
 
 function uppercaseOutsideQuotedIdentifiers(type: string): string {

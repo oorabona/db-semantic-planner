@@ -346,30 +346,40 @@ describe('migration-sql coverage', () => {
 			expect(sql[0]).toContain('UNIQUE');
 		});
 
-		it('creates table with autoIncrement column (not NOT NULL)', () => {
-			const table: TableIR = {
-				name: 't',
-				columns: [
-					{ name: 'id', type: 'integer', nullable: false, autoIncrement: true },
-				],
-				primaryKey: 'id',
-				foreignKeys: [],
-				indexes: [],
-			};
-			const diff = makeDiff([
-				{
-					kind: 'create_table',
-					table: 't',
-					destructive: false,
-					details: 'create',
-					meta: { table },
-				},
-			]);
-			const sql = generateMigrationSQL(diff);
-			// autoIncrement skips NOT NULL
-			expect(sql[0]).not.toContain('NOT NULL');
-			expect(sql[0]).toContain('SERIAL');
-		});
+		it.each([
+			['integer', 'SERIAL'],
+			['smallint', 'SMALLSERIAL'],
+		])(
+			'creates and adds an autoIncrement %s as %s without NOT NULL',
+			(originalDbType, serial) => {
+				const column = {
+					name: 'id',
+					type: 'integer',
+					originalDbType,
+					nullable: false,
+					autoIncrement: true,
+				} as const;
+				const table: TableIR = {
+					name: 't',
+					columns: [column],
+					primaryKey: 'id',
+					foreignKeys: [],
+					indexes: [],
+				};
+				const change = { table: 't', destructive: false, details: '' };
+				const [created] = generateMigrationSQL(
+					makeDiff([{ ...change, kind: 'create_table', meta: { table } }]),
+				);
+				expect(created).toBe(
+					`CREATE TABLE "t" (\n  "id" ${serial},\n  CONSTRAINT "pk_t" PRIMARY KEY ("id")\n);`,
+				);
+				expect(
+					generateMigrationSQL(
+						makeDiff([{ ...change, kind: 'add_column', meta: { column } }]),
+					),
+				).toEqual([`ALTER TABLE "t" ADD COLUMN "id" ${serial};`]);
+			},
+		);
 
 		it('keeps an authored autoIncrement default plain and non-null for create and add', () => {
 			const column = {
