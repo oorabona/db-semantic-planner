@@ -772,6 +772,11 @@ export interface IntrospectionResult extends ModelIR {
 	 * columns, also those that the options leave out. Only when asked for.
 	 */
 	readonly catalogNames?: ReadonlyMap<string, readonly string[]>;
+	/**
+	 * The tables whose primary key the role of the connection cannot read whole, so
+	 * that the model gives them none. Absent when there is no such table.
+	 */
+	readonly unreadPrimaryKeys?: readonly string[];
 	/** Hierarchy patterns detected during introspection (adjacency-list / edge-table) */
 	readonly hierarchies?: readonly HierarchyIR[];
 	/**

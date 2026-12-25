@@ -11,6 +11,7 @@ import { unknownColumnMessage } from '@dbsp/types/internal';
 import {
 	buildPgPhysicalModel,
 	type PgPhysicalModel,
+	pgReplacedPrimaryKeyName,
 } from './physical-model/index.js';
 
 export interface DeclaredNameResolver {
@@ -21,6 +22,8 @@ export interface DeclaredNameResolver {
 	logicalColumn(table: string, physicalName: string): string | undefined;
 	index(table: string, name: string): string | undefined;
 	constraint(table: string, name: string): string | undefined;
+	/** Whether an upsert on this constraint is one on the primary key. */
+	isPrimaryKey(table: string, name: string): boolean;
 	enum(name: string): string | undefined;
 	/** Resolve an index only when its logical name is unique across the model. */
 	uniqueIndex(
@@ -151,6 +154,16 @@ export function createDeclaredNameResolver(
 	): string | undefined =>
 		inventory.has(address) ? inventory.get(address) : undefined;
 
+	const replacedPrimaryKey = (
+		table: string,
+		name: string,
+	): string | undefined => {
+		const physicalTable = get({ kind: 'table', schema, name: table });
+		return physicalTable === undefined || name !== `pk_${table}`
+			? undefined
+			: pgReplacedPrimaryKeyName(physicalModel, physicalTable);
+	};
+
 	const resolver = Object.freeze({
 		physicalModel,
 		table: (name: string) => get({ kind: 'table', schema, name }),
@@ -161,7 +174,26 @@ export function createDeclaredNameResolver(
 		index: (table: string, name: string) =>
 			get({ kind: 'index', schema, table, name }),
 		constraint: (table: string, name: string) =>
-			get({ kind: 'constraint', schema, table, name }),
+			get({ kind: 'constraint', schema, table, name }) ??
+			replacedPrimaryKey(table, name),
+		isPrimaryKey: (table: string, name: string) => {
+			const declared = get({ kind: 'constraint', schema, table, name });
+			const physicalTable = get({ kind: 'table', schema, name: table });
+			const replaced =
+				declared === undefined ? replacedPrimaryKey(table, name) : undefined;
+			return declared === undefined
+				? replaced !== undefined &&
+						// Once mapped, the name can be the one of a declared constraint.
+						!inventory.entries.some(
+							({ logical, physical }) =>
+								logical.kind === 'constraint' &&
+								logical.table === table &&
+								physical === replaced,
+						)
+				: physicalTable !== undefined &&
+						physicalModel.model.getTable(physicalTable)?.primaryKeyName ===
+							declared;
+		},
 		enum: (name: string) => get({ kind: 'enum', schema, name }),
 		uniqueIndex: (name: string) => uniqueIndexes.get(name),
 	});

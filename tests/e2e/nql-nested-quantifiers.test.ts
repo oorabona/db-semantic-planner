@@ -1110,6 +1110,24 @@ describe('nested NQL relation quantifiers (#1828)', () => {
 			]);
 		},
 	);
+
+	it('reads the relation of a binding after a with (#2140)', async () => {
+		const orm = createOrm({
+			schema: definition,
+			adapter: createPgAdapter(await getTestPool()),
+		}).withSchema(SCHEMA);
+		expect(
+			await orm.nql`posts | select id, writer_id | bind b
+with kept as (users | where id = 2 | select id) b | where writer_id in (kept) | select id, author.*`.all(),
+		).toEqual([{ id: 10, author: { id: 2, name: 'u2', writer_id: 1 } }]);
+		expect(
+			await orm.nql`posts | select id, writer_id | bind b
+with kept as (users | where id = 2 | select id) b | select id, author.* | order by id`.all(),
+		).toEqual([
+			{ id: 10, author: { id: 2, name: 'u2', writer_id: 1 } },
+			{ id: 11, author: { id: 3, name: 'u3', writer_id: null } },
+		]);
+	});
 });
 
 // The reached table declares a relation with the inner name, on another column

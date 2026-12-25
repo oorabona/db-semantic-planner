@@ -56,6 +56,7 @@ import {
 	pgForeignKeyName,
 	pgIndexName,
 	pgPrimaryKeyName,
+	pgUniqueConstraintName,
 	resolvePgAutomaticIndexes,
 } from '../physical-model/index.js';
 import {
@@ -921,7 +922,10 @@ export function compareSchemata(
 		),
 	);
 	return {
-		changes: annotatePartialIndexNameConflicts(annotatedChanges, dbTables),
+		changes: annotateKeyNames(
+			annotatePartialIndexNameConflicts(annotatedChanges, dbTables),
+			dbTables,
+		),
 		hasDestructive: annotatedChanges.some((c) => c.destructive),
 		summary: buildSummary(annotatedChanges),
 		matches: { foreignKeys: fkMatches, indexes: indexMatches },
@@ -985,6 +989,88 @@ export function partialIndexAdditionNames(
 		}
 	}
 	return additions;
+}
+
+/** The names that a change creates: `relation` ones are unique in the schema. */
+function createdNames({ kind, table, column, meta }: SchemaChange): {
+	readonly relation: readonly (string | undefined)[];
+	readonly constraint?: string | undefined;
+} {
+	switch (kind) {
+		case 'add_check_constraint':
+			return {
+				relation: [],
+				constraint: (meta?.check as CheckConstraintIR | undefined)?.name,
+			};
+		case 'add_unique_constraint':
+			return {
+				relation: [
+					(meta?.uniqueConstraint as PgObservedUniqueConstraint | undefined)
+						?.name,
+				],
+			};
+		case 'alter_column_unique':
+			return {
+				relation:
+					meta?.unique === true && column !== undefined
+						? [
+								(meta.constraintName as string | undefined) ??
+									pgUniqueConstraintName(table, column),
+							]
+						: [],
+			};
+		case 'add_foreign_key':
+			return {
+				relation: [],
+				constraint: (meta?.fk as ForeignKeyIR | undefined)?.name,
+			};
+		case 'create_index':
+			return { relation: [(meta?.index as IndexIR | undefined)?.name] };
+		case 'create_sequence':
+			return { relation: [(meta?.sequence as SequenceIR | undefined)?.name] };
+		case 'create_table':
+			return {
+				relation: [table, (meta?.table as TableIR | undefined)?.primaryKeyName],
+			};
+		case 'add_primary_key':
+			return { relation: [meta?.name as string | undefined] };
+		default:
+			return { relation: [] };
+	}
+}
+
+/**
+ * Marks the additions that need the name of a primary key of the database. A key that
+ * stays keeps that name when the schema declares another one, so the names of the
+ * schema can be distinct and still collide there. `removed`: the diff removes the key.
+ */
+function annotateKeyNames(
+	changes: readonly SchemaChange[],
+	dbTables: ReadonlyMap<string, TableIR>,
+): readonly SchemaChange[] {
+	const removed = new Set(
+		changes.flatMap(({ kind, table }) =>
+			kind === 'drop_primary_key' || kind === 'drop_table' ? [table] : [],
+		),
+	);
+	const keys = new Map<string, string>();
+	for (const [name, { primaryKeyName }] of dbTables)
+		if (primaryKeyName !== undefined) keys.set(primaryKeyName, name);
+	return changes.map((change) => {
+		const { relation, constraint } = createdNames(change);
+		const namedKeys = [
+			...relation,
+			keys.get(constraint ?? '') === change.table ? constraint : undefined,
+		].flatMap((name) => {
+			const table = name === undefined ? undefined : keys.get(name);
+			return table === undefined
+				? []
+				: [{ name, table, removed: removed.has(table) }];
+		});
+		return namedKeys.length === 0
+			? change
+			: { ...change, meta: { ...change.meta, namedKeys } };
+	});
 }
 
 export interface PartialIndexNameOccupant {

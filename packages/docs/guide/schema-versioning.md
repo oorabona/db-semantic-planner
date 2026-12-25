@@ -105,7 +105,8 @@ its statements.
 - Forward removals name an object that must exist where the statement has no
   `IF EXISTS`: an extension, an enum or an identity already gone is an error.
 - A primary key is removed under the name it has in the database, such as
-  `employees_pkey` when PostgreSQL named it. One that dbsp adds to a table is `pk_<table>`,
+  `employees_pkey` when PostgreSQL named it. One that dbsp adds to a table has the
+  [name that the schema declares](/guide/schema#primary-key-its-order-its-name-or-none), or `pk_<table>`,
   shortened when it exceeds 63 bytes. PostgreSQL names the ones it creates on partitions.
 - Removed tables go in one statement, and so do removed extensions, so two that
   depend on each other can both go.

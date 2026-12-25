@@ -617,11 +617,11 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					).filter(
 						(statement) =>
 							statement.includes('FOREIGN KEY') ||
-							statement.includes('"pk_child"'),
+							statement.includes('"child_pkey"'),
 					),
 				).toEqual([
-					`CREATE TABLE "${scope}"."child" (\n  "id" INT4 NOT NULL,\n  "parent_id" INT4,\n  CONSTRAINT "pk_child" PRIMARY KEY ("id")\n);`,
-					`ALTER TABLE "${scope}"."child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "${scope}"."parent" ("id");`,
+					`CREATE TABLE "${scope}"."child" (\n  "id" INT4 NOT NULL,\n  "parent_id" INT4,\n  CONSTRAINT "child_pkey" PRIMARY KEY ("id")\n);`,
+					`ALTER TABLE "${scope}"."child" ADD CONSTRAINT "pk_child" FOREIGN KEY ("parent_id") REFERENCES "${scope}"."parent" ("id");`,
 				]);
 			} finally {
 				await dropSchema(scope);

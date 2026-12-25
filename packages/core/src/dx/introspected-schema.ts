@@ -55,6 +55,7 @@ export type TranslatableModel = ModelIR & {
 	readonly defaultFacts?: IntrospectionResult['defaultFacts'];
 	readonly schemaTypes?: IntrospectionResult['schemaTypes'];
 	readonly unsaid?: IntrospectionResult['unsaid'];
+	readonly unreadPrimaryKeys?: IntrospectionResult['unreadPrimaryKeys'];
 };
 
 /** An object of the database that the schema leaves out. */
@@ -99,7 +100,7 @@ export function schemaName(name: string, casing: DbCasing): string {
  * A foreign key counts even when the model does not have its column, which a role
  * may not be allowed to read. `schema()` does not see that foreign key.
  */
-export function translatedPrimaryKey(
+function translatedPrimaryKey(
 	table: TableIR,
 	casing: DbCasing,
 ): TableIR['primaryKey'] {
@@ -113,6 +114,54 @@ export function translatedPrimaryKey(
 			name: schemaName(column.name, casing),
 		})),
 	);
+}
+
+/** The primary key of a translated table: what `schema()` is told, and what it gives. */
+export interface ExportedPrimaryKey {
+	/** The option that corrects the key of the columns. */
+	readonly option?: NonNullable<SchemaTableOptions['primaryKey']>;
+	/** The columns to mark, in database names. */
+	readonly marked: ReadonlySet<string>;
+	/** The columns of the key of the schema, in database names and in their order. */
+	readonly columns: readonly string[];
+	readonly name?: string;
+}
+
+export function exportedPrimaryKey(
+	source: TranslatableModel,
+	table: TableIR,
+	casing: DbCasing,
+): ExportedPrimaryKey {
+	const declaredName = (column: string) => schemaName(column, casing);
+	const key = [table.primaryKey ?? []].flat();
+	if (key.length > 0) {
+		const columns = declaredKeyColumns(table, key, declaredName);
+		const ordered = columns.every((column, index) => column === key[index]);
+		const { primaryKeyName: name } = table;
+		return {
+			marked: new Set(key),
+			columns: key,
+			...((!ordered || name !== undefined) && {
+				option: {
+					...(!ordered && { columns: key.map(declaredName) }),
+					...(name !== undefined && { name }),
+				},
+			}),
+			...(name !== undefined && { name }),
+		};
+	}
+	const inferred = translatedPrimaryKey(table, casing);
+	// A key that the role cannot read is not "no key": the file says neither.
+	if (!source.unreadPrimaryKeys?.includes(table.name))
+		return {
+			marked: new Set(),
+			columns: [],
+			...(inferred !== undefined && { option: false }),
+		};
+	return {
+		marked: new Set(),
+		columns: declaredKeyColumns(table, inferred, declaredName),
+	};
 }
 
 export function notExpressedMessage(entry: NotExpressed): string {
@@ -667,6 +716,7 @@ function indexNotExpressed(
 
 /** The schema cannot declare two constraints of one name (#1881). */
 function uniqueNotExpressed(
+	source: TranslatableModel,
 	table: TableIR,
 	constraint: UniqueConstraintIR,
 	casing: DbCasing,
@@ -675,6 +725,7 @@ function uniqueNotExpressed(
 	const written = (name: string) =>
 		answers.databaseName?.(schemaName(name, casing), casing) ?? name;
 	const tableName = written(table.name);
+	const primaryKey = exportedPrimaryKey(source, table, casing);
 	const column = table.columns.find(
 		({ name, unique }) =>
 			unique === true &&
@@ -683,8 +734,9 @@ function uniqueNotExpressed(
 	);
 	const owner = column
 		? `UNIQUE constraint of column ${JSON.stringify(column.name)}`
-		: answers.primaryKeyName?.(tableName) === constraint.name &&
-				translatedPrimaryKey(table, casing) !== undefined
+		: primaryKey.columns.length > 0 &&
+				(primaryKey.name ?? answers.primaryKeyName?.(tableName)) ===
+					constraint.name
 			? 'primary key'
 			: undefined;
 	return owner === undefined
@@ -1048,14 +1100,14 @@ export function translateIntrospectedModel(
 				.filter((fk) => !constraintKeys.has(fk))
 				.map((fk) => [fk.columns[0], fk]),
 		);
-		const primaryKey = new Set([table.primaryKey ?? []].flat());
+		const primaryKey = exportedPrimaryKey(source, table, casing);
 		definition.push([
 			name,
 			// An assignment would lose a column named __proto__.
 			Object.fromEntries(
 				table.columns.map((column) => {
 					const fk = columnKeys.get(column.name);
-					const isPrimaryKey = primaryKey.has(column.name);
+					const isPrimaryKey = primaryKey.marked.has(column.name);
 					const dbType = dbTypeOf(table.name, column);
 					return [
 						schemaName(column.name, casing),
@@ -1085,7 +1137,8 @@ export function translateIntrospectedModel(
 					({ columns, include = [] }) =>
 						[...columns, ...include].every((column) => columnNames.has(column)),
 				),
-				(constraint) => uniqueNotExpressed(table, constraint, casing, answers),
+				(constraint) =>
+					uniqueNotExpressed(source, table, constraint, casing, answers),
 			),
 		].map((constraint) => translateUnique(constraint, casing));
 		const indexes = keep(table.indexes, (index) =>
@@ -1102,15 +1155,19 @@ export function translateIntrospectedModel(
 			notExpressed,
 		);
 		if (
+			primaryKey.option !== undefined ||
 			indexes.length +
 				uniqueConstraints.length +
 				foreignKeys.length +
 				checkConstraints.length >
-			0
+				0
 		)
 			constraints.push([
 				name,
 				{
+					...(primaryKey.option !== undefined && {
+						primaryKey: primaryKey.option,
+					}),
 					...(indexes.length > 0 && { indexes }),
 					...(uniqueConstraints.length > 0 && { uniqueConstraints }),
 					...(foreignKeys.length > 0 && { foreignKeys }),
@@ -1138,10 +1195,10 @@ export function translateIntrospectedModel(
 		...(Object.keys(extras).length > 0 && { extras }),
 		notExpressed,
 		unreadForeignKeys,
-		unsaid: unsaidFacts(model.tables.values(), source.unsaid, (table) =>
-			declaredKeyColumns(table, translatedPrimaryKey(table, casing), (name) =>
-				schemaName(name, casing),
-			),
+		unsaid: unsaidFacts(
+			model.tables.values(),
+			source.unsaid,
+			(table) => exportedPrimaryKey(source, table, casing).columns,
 		),
 	};
 }
@@ -1241,6 +1298,7 @@ export function renameIntrospectedModel(
 	source: ModelIR & {
 		readonly hierarchies?: IntrospectionResult['hierarchies'];
 		readonly defaultFacts?: IntrospectionResult['defaultFacts'];
+		readonly unreadPrimaryKeys?: IntrospectionResult['unreadPrimaryKeys'];
 	},
 	{ definition, constraints, extras, unreadForeignKeys }: TranslatedSchema,
 	casing: DbCasing,
@@ -1357,6 +1415,9 @@ export function renameIntrospectedModel(
 		nodeIdColumn: rename(hierarchy.nodeIdColumn),
 	}));
 	return Object.assign(model, {
+		...(source.unreadPrimaryKeys && {
+			unreadPrimaryKeys: source.unreadPrimaryKeys.map(rename),
+		}),
 		...(hierarchies && { hierarchies }),
 		...(defaultFacts && { defaultFacts }),
 	});
