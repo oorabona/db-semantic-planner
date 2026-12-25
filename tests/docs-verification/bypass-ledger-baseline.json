@@ -76,11 +76,6 @@
 			"real-db-only": 0,
 			"heuristic-fragment": 0
 		},
-		"packages/docs/guide/migrate.md": {
-			"explicit-skip": 3,
-			"real-db-only": 2,
-			"heuristic-fragment": 0
-		},
 		"packages/docs/guide/ddl-helpers.md": {
 			"explicit-skip": 10,
 			"real-db-only": 2,
@@ -134,6 +129,11 @@
 		"packages/docs/guide/locking.md": {
 			"explicit-skip": 4,
 			"real-db-only": 0,
+			"heuristic-fragment": 0
+		},
+		"packages/docs/guide/migrate.md": {
+			"explicit-skip": 3,
+			"real-db-only": 2,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/migrating-from-drizzle.md": {
@@ -213,7 +213,7 @@
 		},
 		"packages/docs/guide/schema.md": {
 			"explicit-skip": 4,
-			"real-db-only": 3,
+			"real-db-only": 4,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/set-operations.md": {

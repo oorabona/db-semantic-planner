@@ -101,6 +101,8 @@ export interface IntrospectionOptions extends SchemaScopeOptions {
 	readonly exclude?: readonly string[];
 	/** Tables to include, with the same patterns (default: all). Applied before exclude. */
 	readonly include?: readonly string[];
+	/** Also give `catalogNames` in the result. */
+	readonly catalogNames?: boolean;
 }
 
 /** Hierarchy pattern detected during introspection */
@@ -125,6 +127,8 @@ export interface IntrospectedModelIR extends ModelIR {
 	readonly uniqueConstraints?: NonNullable<
 		IntrospectionResult['uniqueConstraints']
 	>;
+	readonly relationWarnings?: readonly string[];
+	readonly catalogNames?: NonNullable<IntrospectionResult['catalogNames']>;
 }
 
 // ============================================================================
@@ -2253,6 +2257,24 @@ export function introspectWithExecutor(
 		: read(executor);
 }
 
+/** The relations of the schema with their columns, system columns included. */
+async function queryCatalogNames(
+	pool: CatalogQueryExecutor,
+	schema: string,
+): Promise<ReadonlyMap<string, readonly string[]>> {
+	const { rows } = await pool.query<{ relation: string; columns: string[] }>(
+		`SELECT c.relname::pg_catalog.text AS relation, ARRAY(
+			SELECT a.attname::pg_catalog.text FROM pg_catalog.pg_attribute a
+			WHERE a.attrelid = c.oid AND NOT a.attisdropped
+		) AS columns
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')`,
+		[schema],
+	);
+	return new Map(rows.map(({ relation, columns }) => [relation, columns]));
+}
+
 async function readIntrospectionCatalog(
 	pool: CatalogQueryExecutor,
 	schema: string,
@@ -2339,7 +2361,14 @@ async function readIntrospectionCatalog(
 	}
 
 	const sequenceMap = buildSequenceMap(raw.sequences);
-	const relations = inferRelations(fksByConstraint, tables, schema, warnings);
+	const relationWarnings: string[] = [];
+	const relations = inferRelations(
+		fksByConstraint,
+		tables,
+		schema,
+		relationWarnings,
+	);
+	warnings.push(...relationWarnings);
 	const hierarchies = detectHierarchies(
 		tables,
 		fksByConstraint,
@@ -2401,6 +2430,10 @@ async function readIntrospectionCatalog(
 	});
 	return Object.assign(model, {
 		uniqueConstraints: observedPgUniqueConstraintsByTable(model),
+		relationWarnings,
+		...(options?.catalogNames && {
+			catalogNames: await queryCatalogNames(pool, schema),
+		}),
 	}) as IntrospectedModelIR;
 }
 

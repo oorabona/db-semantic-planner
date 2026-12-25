@@ -1,9 +1,15 @@
-import type { SchemaTranslationAnswers } from '@dbsp/core/internal';
+import type { SchemaTranslationAnswers } from '@dbsp/types/internal';
 import { generateCreateIndex } from './ddl/ddl-generator.js';
-import { pgUniqueConstraintName } from './physical-model/index.js';
+import {
+	pgDatabaseName,
+	pgPrimaryKeyName,
+	pgUniqueConstraintName,
+} from './physical-model/index.js';
 
 /** What core asks PostgreSQL's adapter to translate an introspected model. */
 export const pgSchemaTranslationAnswers: SchemaTranslationAnswers = {
+	databaseName: pgDatabaseName,
+	primaryKeyName: pgPrimaryKeyName,
 	uniqueConstraintName: pgUniqueConstraintName,
 	indexRefusal(table, index) {
 		try {
