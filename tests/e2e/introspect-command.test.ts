@@ -12,6 +12,7 @@ import {
 	generateDDL,
 	generateDownSQL,
 	generateMigrationSQL,
+	migratePg,
 	readPgLedgerAddressChain,
 } from '@dbsp/adapter-pgsql';
 import {
@@ -3348,6 +3349,44 @@ void dbSchema.tables.parents.child;
 					},
 				);
 				expect(await compare(db, model, 'snake_case')).toEqual([]);
+			});
+
+			it('migrates a database that has both names, and creates no table that needs both', async () => {
+				const { pool, source, read } = await database(
+					`CREATE TABLE $S.employees (id integer CONSTRAINT pk_employees PRIMARY KEY, ${COLUMNS}, UNIQUE (area, code), UNIQUE (area_code));`,
+				);
+				const { model } = await read();
+				const migrate = (target: string) =>
+					migratePg(
+						pool,
+						{
+							physical: createPgPhysicalModel({
+								mode: 'logical',
+								model,
+								schema: target,
+								dbCasing: 'snake_case',
+							}),
+						},
+						{
+							mode: 'apply',
+							initialize: target === source ? 'adopt-existing' : 'pristine',
+						},
+					);
+				expect(await migrate(source)).toMatchObject({
+					applied: ['adopt_table'],
+				});
+				expect(await migrate(source)).toMatchObject({ kind: 'no-drift' });
+				const empty = await emptySchema();
+				await expect(migrate(empty)).rejects.toThrow(
+					'"employees_area_code_key" is claimed by column-UNIQUE employees.areaCode and UNIQUE constraint employees.employees_area_code_key',
+				);
+				expect(
+					(
+						await pool.query('SELECT to_regclass($1) AS name', [
+							`${empty}.employees`,
+						])
+					).rows,
+				).toEqual([{ name: null }]);
 			});
 
 			it('still gives its derived name to a foreign key that has the name of the primary key', async () => {
