@@ -832,7 +832,7 @@ describe('ReplEngine', () => {
 		expect(engine.getState().planVerbosity).toBe('verbose');
 	});
 
-	it('names every table that a condition reads through relations (#2182)', async () => {
+	it('names each table on the relation paths of the main where (#2182)', async () => {
 		const id = { type: 'integer', primaryKey: true } as const;
 		const { model } = schema({
 			companies: { id, active: 'boolean' },

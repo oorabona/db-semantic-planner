@@ -763,25 +763,28 @@ export class ReplEngine {
 				node.targetRange.table,
 				...includeTables(node.children),
 			]);
-		/** The tables that the relations of a condition read. */
-		const conditionTables = (
+		/** Adds the tables on the relation paths of a condition. */
+		const addConditionTables = (
 			condition: ResolvedCondition | undefined,
-		): string[] => {
+			tables: Set<string>,
+		): Set<string> => {
 			switch (condition?.kind) {
 				case 'and':
 				case 'or':
-					return condition.conditions.flatMap(conditionTables);
+					for (const part of condition.conditions)
+						addConditionTables(part, tables);
+					break;
 				case 'not':
-					return conditionTables(condition.condition);
+					addConditionTables(condition.condition, tables);
+					break;
 				case 'relation':
-					return [
-						...condition.hops.flatMap(({ from, to }) => [from.table, to.table]),
-						...condition.joins.map(({ range }) => range.table),
-						...conditionTables(condition.predicate),
-					];
-				default:
-					return [];
+					for (const { from, to } of condition.hops)
+						tables.add(from.table).add(to.table);
+					for (const { range } of condition.joins) tables.add(range.table);
+					addConditionTables(condition.predicate, tables);
+					break;
 			}
+			return tables;
 		};
 		return {
 			sql: finalSql,
@@ -810,7 +813,7 @@ export class ReplEngine {
 							? [
 									pr.execution.rootRange.table,
 									...includeTables(pr.execution.includes),
-									...conditionTables(pr.execution.where),
+									...addConditionTables(pr.execution.where, new Set()),
 								]
 							: []),
 					]),

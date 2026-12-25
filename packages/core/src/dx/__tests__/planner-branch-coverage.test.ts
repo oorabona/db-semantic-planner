@@ -9,7 +9,7 @@
  * - determineJoinType: forceJoinType, joinDefault hint, required vs optional,
  *   optional+filter
  * - determineIncludeStrategy: UnsupportedStrategyError for lateral/json_agg/cte
- * - plan: enableCTEs=false, batchValuesSource skip root validation,
+ * - plan: batchValuesSource skip root validation,
  *   ambiguousDecision in metadata
  */
 
@@ -410,7 +410,7 @@ describe('planner: recursive flag on non-self-referential relation', () => {
 // ============================================================================
 
 describe('planner: CTE deduplication', () => {
-	it('reports one CTE for a recursive relation, and none for the conditions on it', () => {
+	it('reports the CTE of the recursive children, and none for two conditions on parent', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'categories',

@@ -1,5 +1,5 @@
 /**
- * The CTEs that the query plan reports, one for each recursive include.
+ * The CTEs that the query plan reports, one for each relation that recursive includes read.
  */
 import { Braces, RotateCw } from 'lucide-react';
 

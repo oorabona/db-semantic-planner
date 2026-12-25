@@ -601,22 +601,24 @@ describe('Semantic Planner', () => {
 
 	describe('Q3: Ambiguity detection', () => {
 		it('decides each of two relations to one table, in the order written', () => {
-			const report = plan(
-				{
-					type: 'select',
-					from: 'posts',
-					include: [{ relation: 'editor' }, { relation: 'creator' }],
-				},
-				q3Schema,
-			);
-			expect(
-				report.decisions
-					.filter(({ type }) => type === 'include-strategy')
-					.map(({ context }) => context.intentPath),
-			).toEqual(['include[0]', 'include[1]']);
-			expect(
-				report.execution?.includes.map(({ relationPath }) => relationPath),
-			).toEqual(['editor', 'creator']);
+			const intent: QueryIntent = {
+				type: 'select',
+				from: 'posts',
+				include: [{ relation: 'editor' }, { relation: 'creator' }],
+			};
+			for (const report of [plan(intent, q3Schema), plan(intent, q3Schema)]) {
+				expect(
+					report.decisions
+						.filter(({ type }) => type === 'include-strategy')
+						.map(({ context, choice }) => [context.intentPath, choice]),
+				).toEqual([
+					['include[0]', 'join'],
+					['include[1]', 'join'],
+				]);
+				expect(
+					report.execution?.includes.map(({ relationPath }) => relationPath),
+				).toEqual(['editor', 'creator']);
+			}
 		});
 
 		it('should resolve with via hint', () => {
