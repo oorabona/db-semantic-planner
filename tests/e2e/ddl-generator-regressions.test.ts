@@ -597,6 +597,12 @@ export default db;
 					options: `-c standard_conforming_strings=${setting}`,
 				});
 				onTestFinished(() => pool.end());
+				expect(
+					(await pool.query('SHOW standard_conforming_strings')).rows,
+				).toEqual([{ standard_conforming_strings: setting }]);
+				const run = async (statements: readonly string[]) => {
+					for (const statement of statements) await pool.query(statement);
+				};
 				const read = (tables: readonly TableIR[]) =>
 					compare(tables, undefined, undefined, undefined, pool);
 				const policy = {
@@ -624,7 +630,7 @@ export default db;
 						)
 					).rows;
 				const digits = [{ sql: String.raw`CHECK ((note ~ '^\d+$'::text))` }];
-				await executeDdl(generatePhysicalMigrationSQL(await read([declared])));
+				await run(generatePhysicalMigrationSQL(await read([declared])));
 				const before = await livePolicy();
 				expect(before).toMatchObject([
 					{
@@ -646,9 +652,9 @@ export default db;
 				const removed = await read([
 					{ ...declared, policies: [], checkConstraints: [] },
 				]);
-				await executeDdl(generatePhysicalMigrationSQL(removed));
+				await run(generatePhysicalMigrationSQL(removed));
 				expect([await livePolicy(), await checks()]).toEqual([[], []]);
-				await executeDdl(generatePhysicalDownSQL(removed));
+				await run(generatePhysicalDownSQL(removed));
 				expect(await livePolicy()).toEqual(before);
 				expect(await checks()).toEqual(digits);
 			},
