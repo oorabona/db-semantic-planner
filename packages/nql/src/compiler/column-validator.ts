@@ -536,7 +536,7 @@ export class ColumnValidator {
 						ColumnValidator.recursiveDirection(relation.recursive) ===
 						direction,
 				);
-		// The hierarchies that share the word, whatever columns the binding selects.
+		// The roles that share the word, whatever columns the binding selects.
 		const sharing = named
 			? []
 			: hierarchies.filter((relation) =>
@@ -558,7 +558,7 @@ export class ColumnValidator {
 				);
 		if (sharing.length > 1) {
 			const names = sharing.map((relation) => `'${relation.name}'`);
-			return `table '${sourceTable}' has several hierarchies, and '${relationName}' does not say which one to follow. Read a column of one of them by its name: ${names.join(', ')}`;
+			return `'${relationName}' may mean several roles of table '${sourceTable}'. Read a column of one of them by its name: ${names.join(', ')}`;
 		}
 		if (recursiveRelations.length === 0) {
 			return `recursive traversal '${relationName}' is missing recursive relation metadata for direction '${direction}' (ref-#193)`;

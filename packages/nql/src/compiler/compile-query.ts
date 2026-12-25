@@ -683,7 +683,7 @@ function getBindingRelationFilterMetadata(
 			),
 			// Another relation does not answer for a word that is refused.
 			...scalarRelations.filter(
-				({ relation }) => !ambiguousWords.has(relation),
+				({ relation }) => !ambiguousWords.has(relation.toLowerCase()),
 			),
 		],
 	};

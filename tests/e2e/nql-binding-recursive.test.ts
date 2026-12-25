@@ -281,7 +281,7 @@ describe('NQL binding over a table with several hierarchies', () => {
 					).rejects.toMatchObject({
 						message: expect.stringMatching(
 							new RegExp(
-								`table 'employees' has several hierarchies, and '${word}' does not say which one to follow\\. Read a column of one of them by its name: ${names}\\.$`,
+								`'${word}' may mean several roles of table 'employees'\\. Read a column of one of them by its name: ${names}\\.$`,
 							),
 						),
 					});
@@ -290,31 +290,44 @@ describe('NQL binding over a table with several hierarchies', () => {
 		},
 	);
 
-	it('lets no other relation answer for a word that is refused', async () => {
-		const team = schema({
-			units: { id },
-			teams: { id, unit_id: ref('units', { as: 'unit', nullable: true }) },
-			employees: {
-				id,
-				manager_id,
-				mentor_id,
-				lead_code: ref('teams', { as: 'descendant', nullable: true }),
-			},
-		});
-		for (const column of ['id', '*', 'unit.*']) {
-			await expect(
-				read(team, 'id, lead_code', `select descendant.${column}`),
-			).rejects.toThrow(
-				"table 'employees' has several hierarchies, and 'descendant' does not say which one to follow.",
-			);
-		}
-	});
+	it.each([
+		['ascendant', "'manager_ancestors', 'mentor_ancestors'"],
+		['descendant', "'manager_descendants', 'mentor_descendants'"],
+		['Descendant', "'manager_descendants', 'mentor_descendants'"],
+	])(
+		'lets no other relation answer for %s, which is refused',
+		async (word, names) => {
+			const team = schema({
+				units: { id },
+				teams: { id, unit_id: ref('units', { as: 'unit', nullable: true }) },
+				employees: {
+					id,
+					manager_id,
+					mentor_id,
+					lead_code: ref('teams', { as: word, nullable: true }),
+				},
+			});
+			for (const columns of ['id, lead_code', 'lead_code']) {
+				for (const column of ['id', '*', 'unit.*']) {
+					await expect(
+						read(team, columns, `select ${word}.${column}`),
+					).rejects.toMatchObject({
+						message: expect.stringMatching(
+							new RegExp(
+								`'${word}' may mean several roles of table 'employees'\\. Read a column of one of them by its name: ${names}\\.$`,
+							),
+						),
+					});
+				}
+			}
+		},
+	);
 
 	it('refuses descendant where the binding selects the key of one hierarchy', async () => {
 		await expect(
 			read(threeHierarchies, 'code', 'select descendant.id'),
 		).rejects.toThrow(
-			"table 'employees' has several hierarchies, and 'descendant' does not say which one to follow.",
+			"'descendant' may mean several roles of table 'employees'.",
 		);
 	});
 
