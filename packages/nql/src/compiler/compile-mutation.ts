@@ -29,6 +29,7 @@ import type {
 	NqlInsertFrom,
 	NqlMutation,
 	NqlMutationPipeline,
+	NqlPathExpression,
 	NqlSelectClause,
 	NqlStatement,
 	NqlUpdate,
@@ -512,16 +513,32 @@ function compileUpsertFrom(
  */
 /**
  * The column of the written table that a select after a mutation names: a path
- * starting with the name of that table reads its column; any other path is refused.
+ * of that table's name and one column reads the column; a path with more
+ * segments or a depth is refused. A quoted name is one segment, so one column.
  */
-function returnedColumn(field: string, table: string | undefined): string {
-	if (!field.includes('.')) return field;
-	const [first, column, ...rest] = field.split('.');
-	if (table !== undefined && first === table && rest.length === 0 && column)
+function returnedColumn(
+	path: NqlPathExpression,
+	table: string | undefined,
+): string {
+	const { segments, depthHint } = path;
+	const [first, column] = segments;
+	if (segments.length === 1 && depthHint === undefined && first !== undefined)
+		return first;
+	if (
+		segments.length === 2 &&
+		depthHint === undefined &&
+		table !== undefined &&
+		first === table &&
+		column !== undefined
+	)
 		return column;
+	const written = [
+		`${first}${depthHint === undefined ? '' : `[${depthHint}]`}`,
+		...segments.slice(1),
+	].join('.');
 	throw new NqlSemanticException(
 		NqlErrorCodes.SEM_INVALID_SYNTAX,
-		`The select after a mutation can only return columns of the written table, not '${field}'. Write the bare column name, or read '${field}' in a separate query.`,
+		`The select after a mutation can only return columns of the written table, not '${written}'. Write the bare column name, or read '${written}' in a separate query.`,
 	);
 }
 
@@ -558,9 +575,10 @@ function extractReturningItems(
 			return 'star';
 		}
 		if (item.type === 'expression') {
-			const written = expressionToField(item.expression);
 			const field =
-				written === null ? null : returnedColumn(written, ctx.currentFromTable);
+				item.expression.type === 'path'
+					? returnedColumn(item.expression, ctx.currentFromTable)
+					: null;
 			if (field) {
 				const aliased = item.alias !== undefined;
 				if (ctx.currentFromTable) {
