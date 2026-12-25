@@ -817,29 +817,11 @@ export function compareSchemata(
 		options?.schema,
 	);
 
-	if (options?.physicalIndexModel !== undefined) {
-		const creations = new Set(
-			plannedChanges.flatMap(({ kind, table, column, meta }) =>
-				kind === 'create_table' ||
-				kind === 'add_primary_key' ||
-				(kind === 'alter_column_unique' && meta?.unique === true)
-					? [
-							`${kind}\0${table}\0${kind === 'alter_column_unique' ? column : ''}`,
-						]
-					: [],
-			),
-		);
-		assertPgComputedNamesAreFree(
+	if (options?.physicalIndexModel?.computedNameCollisions.length)
+		assertComputedNamesOfPlanAreFree(
 			options.physicalIndexModel,
-			({ table, column }) =>
-				creations.has(`create_table\0${table}\0`) ||
-				creations.has(
-					column === undefined
-						? `add_primary_key\0${table}\0`
-						: `alter_column_unique\0${table}\0${column}`,
-				),
+			plannedChanges,
 		);
-	}
 	if (namedLogicalPlan) assertNamedForeignKeyPlan(plannedChanges);
 
 	// Partial creations can contend with a retained lookup on another table.
@@ -2179,6 +2161,59 @@ function normalizePK(pk: string | readonly string[] | undefined): string[] {
 	if (!pk) return [];
 	if (typeof pk === 'string') return [pk];
 	return Array.from(pk);
+}
+
+function assertComputedNamesOfPlanAreFree(
+	physical: PgPhysicalModel,
+	changes: readonly SchemaChange[],
+): void {
+	const key = (...parts: readonly (string | undefined)[]) => parts.join('\0');
+	const creations = new Set<string>();
+	const declared = new Set<string>();
+	for (const change of changes) {
+		const { kind, table, column, meta } = change;
+		const constraint = (name: string) =>
+			declared.add(key('constraint', table, name));
+		const relation = (name: string) =>
+			declared.add(key('pg_class', undefined, name));
+		if (kind === 'create_table' || kind === 'add_primary_key')
+			creations.add(key(kind, table));
+		else if (
+			kind === 'add_column' ||
+			(kind === 'alter_column_unique' && meta?.unique === true)
+		)
+			creations.add(key(kind, table, column));
+		else if (kind === 'add_check_constraint') {
+			const check = meta?.check as CheckConstraintIR | undefined;
+			if (check !== undefined) constraint(check.name);
+		} else if (kind === 'add_foreign_key') {
+			const fk = meta?.fk as ForeignKeyIR | undefined;
+			if (fk !== undefined) constraint(foreignKeyLabel(fk));
+		} else if (kind === 'add_unique_constraint') {
+			const name = uniqueConstraintForChange(change)?.name;
+			if (name !== undefined) {
+				constraint(name);
+				relation(name);
+			}
+		} else if (kind === 'create_index') {
+			const name = indexForChange(change)?.name;
+			if (name !== undefined) relation(name);
+		}
+	}
+	assertPgComputedNamesAreFree(
+		physical,
+		({ table, column }, collision) =>
+			creations.has(key('create_table', table)) ||
+			(column === undefined
+				? creations.has(key('add_primary_key', table))
+				: creations.has(key('alter_column_unique', table, column)) ||
+					// PostgreSQL gives a new column a free name, but it does so before it creates
+					// the declared object, which then finds its own name taken.
+					(creations.has(key('add_column', table, column)) &&
+						declared.has(
+							key(collision.namespace, collision.table, collision.physicalName),
+						))),
+	);
 }
 
 // ============================================================================

@@ -10729,6 +10729,13 @@ describe('PostgreSQL schema migration', () => {
 					detail:
 						'migration program.physical must preserve the snapshot from createPgPhysicalModel in this adapter instance',
 				});
+				await expect(
+					migratePg(
+						pool,
+						{ physical: { ...withOldCarrier, computedNameCollisions: [] } },
+						{ mode: 'check' },
+					),
+				).rejects.toMatchObject({ refusal: 'invalid-options' });
 				const compared = await comparePhysicalDatabaseSchema(
 					createPgAdapter(pool),
 					withOldCarrier,

@@ -53,13 +53,15 @@ sequence names are whatever PostgreSQL holds, and PostgreSQL already keeps them 
 The model checks every claim in its PostgreSQL namespace when it is built: `pg_class` and `pg_type` (row types and
 implicit array types included) per effective schema, and columns, constraints and policies per table. A collision
 refuses the model with `PgPhysicalNameCollisionError`, naming the namespace, the physical name and both logical origins,
-unless one of the names is predicted for a constraint.
+unless one of the names is the predicted name of a primary key or of a column `UNIQUE`.
 
 The name of a primary key or of an unnamed column `UNIQUE` is a prediction, not a fact about an existing database: the
 real one can differ, and another object can have the predicted name (#1881). A collision with such a name is kept with the
 model, and refused by what creates the constraint: DDL generation, and a comparison that creates its table, adds the
-primary key or makes the column unique. An added `UNIQUE` column is not refused: PostgreSQL chooses a free name. In the
-inventory a declared constraint takes the place of a predicted one that has its name, as written or in the database.
+primary key or makes the column unique. For an added `UNIQUE` column PostgreSQL chooses a free name, before it creates the
+declared objects of the same plan: the comparison refuses only when it creates the object with that name too. The
+inventory has no predicted name that is disputed, or that a declared constraint has as written: such a name could lead
+`ON CONFLICT` to another constraint.
 
 `@dbsp/types` owns the dialect-neutral part: an immutable logical-address-to-physical-name inventory and the
 generic duplicate rule (tables per schema, columns per table). The adapter uses the inventory while it builds
@@ -87,8 +89,8 @@ and internal symbols do not (#860 tracks the convention for the existing exports
   the comparison matches those constraints by their columns (a foreign key also by its reference), as it did before
   this decision.
 - A model where two declared names collide is refused before any SQL is rendered, any connection is made, or any ledger
-  row is written. A collision with a predicted name is refused before any SQL of the schema is rendered; a comparison
-  has read the database by then, and `migratePg()` may have created the ledger that `initialize` asks for.
+  row is written. A collision with a predicted name is refused before any SQL of the schema is rendered. A comparison
+  with a database has read it by then, and `migratePg()` may have created the ledger that `initialize` asks for.
 - The table physicalisation is exhaustive: adding a field to `TableIR` without classifying it fails the type
   check, so a field cannot be silently dropped again.
 

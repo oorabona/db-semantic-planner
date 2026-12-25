@@ -312,9 +312,14 @@ await pool.query('DROP SCHEMA unique_guide CASCADE');
 dbsp computes a name for a constraint that a schema declares without one: `employees_area_code_key` for the UNIQUE
 constraint of column `area_code`, `pk_employees` for the primary key. Another object of the database can have such a name:
 PostgreSQL itself calls `UNIQUE (area, code)` `employees_area_code_key`. The schema declares it under that name, and a
-comparison finds no difference. What is refused is to create the primary key or the column's constraint while the schema
-declares its name for another object: by `generateDDL()`, and by a comparison that creates it or its table, also when the
-other object exists already. Rename the declared one.
+comparison finds no difference.
+
+What is refused is to create the primary key or the column's constraint while another object of the schema has its name.
+`generateDDL()` refuses it. A comparison refuses it when it creates the table, adds the primary key or makes the column
+unique, also when the other object exists already. A new column is different: PostgreSQL gives its constraint a free
+name, so the comparison refuses only when it creates the other object at the same time. Rename the declared one.
+
+`.onConflictConstraint()` does not accept a computed name that another object of the schema has: use the columns.
 
 A declared constraint that the database lacks is a change to apply. In three cases it is instead reported as a mismatch
 that names both sides and plans nothing:

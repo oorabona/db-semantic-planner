@@ -157,10 +157,14 @@ export interface PgComputedNameCollision {
  */
 export function assertPgComputedNamesAreFree(
 	physical: PgPhysicalModel,
-	creates: (owner: PgComputedNameOwner) => boolean,
+	creates: (
+		owner: PgComputedNameOwner,
+		collision: PgPhysicalNameCollision,
+	) => boolean,
 ): void {
-	const refused = physical.computedNameCollisions.find(({ owners }) =>
-		owners.some(creates),
+	const refused = physical.computedNameCollisions.find(
+		({ owners, collision }) =>
+			owners.some((owner) => creates(owner, collision)),
 	);
 	if (refused !== undefined)
 		throw new PgPhysicalNameCollisionError(refused.collision, refused.remedy);
@@ -520,7 +524,10 @@ export function createPgPhysicalModel(
 					? pgUniqueConstraintName(physicalTable, physicalColumn)
 					: column.uniqueConstraintName!;
 				uniqueConstraintName = physicalUnique;
-				const owner = { table: physicalTable, column: physicalColumn };
+				const owner = Object.freeze({
+					table: physicalTable,
+					column: physicalColumn,
+				});
 				computedEntries.push(
 					entry(
 						'constraint',
@@ -580,7 +587,7 @@ export function createPgPhysicalModel(
 			const physicalPk = physical
 				? pgPrimaryKeyName(physicalTable)
 				: table.primaryKeyName!;
-			const owner = { table: physicalTable };
+			const owner = Object.freeze({ table: physicalTable });
 			computedEntries.push(
 				entry('constraint', tableSchema, table.name, logicalPk, physicalPk),
 			);
@@ -968,15 +975,15 @@ export function createPgPhysicalModel(
 		sequences,
 		physical ? name : (value) => value,
 	);
-	// A constraint declared under a computed name, or under the database name of one, takes its place:
-	// the computed name would lead to a constraint that is not the primary key or the column's.
+	// A computed name leads nowhere when a declared constraint has it, as written or in the database,
+	// or when another object of the model claims it: it could lead to another constraint.
+	const disputedNames = new Set(
+		claims.computedCollisions.map(({ collision }) => collision.physicalName),
+	);
 	const declaredNames = new Set(
-		entries.flatMap(({ logical, physical }) =>
+		entries.flatMap(({ logical }) =>
 			logical.kind === 'constraint'
-				? [
-						`logical\0${logical.table}\0${logical.name}`,
-						`physical\0${logical.table}\0${physical}`,
-					]
+				? [`${logical.table}\0${logical.name}`]
 				: [],
 		),
 	);
@@ -985,8 +992,8 @@ export function createPgPhysicalModel(
 		...computedEntries.filter(
 			({ logical, physical }) =>
 				logical.kind !== 'constraint' ||
-				(!declaredNames.has(`logical\0${logical.table}\0${logical.name}`) &&
-					!declaredNames.has(`physical\0${logical.table}\0${physical}`)),
+				(!disputedNames.has(physical) &&
+					!declaredNames.has(`${logical.table}\0${logical.name}`)),
 		),
 	]);
 	const physicalModel: PgPhysicalModel = Object.freeze({

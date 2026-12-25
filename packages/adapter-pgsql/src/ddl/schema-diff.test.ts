@@ -6890,6 +6890,21 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 					catalogue(employees({ uniqueConstraints })),
 				),
 			).toThrow(KEY);
+			// Other columns for the key: it is dropped and added again.
+			expect(() =>
+				comparePhysicalSchemata(
+					physical(
+						employees({ primaryKey: ['id', 'area'], uniqueConstraints }),
+					),
+					catalogue(
+						employees({
+							primaryKey: 'id',
+							primaryKeyName: 'employees_pkey',
+							uniqueConstraints,
+						}),
+					),
+				),
+			).toThrow(KEY);
 		});
 
 		it('refuses to make a column unique when its name is declared, and accepts another column', () => {
@@ -6929,6 +6944,110 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 					catalogue(employees({ uniqueConstraints: taken })),
 				),
 			).toThrow(COLUMN);
+		});
+
+		it.each([
+			{
+				kind: 'add_foreign_key',
+				options: {
+					foreignKeys: [
+						recordForeignKeyName(
+							{
+								columns: ['area'],
+								references: { table: 'departments', columns: ['id'] },
+							},
+							{ name: 'employees_code_key', source: 'declaration' },
+						),
+					],
+				},
+			},
+			{
+				kind: 'add_check_constraint',
+				options: {
+					checkConstraints: [
+						{ name: 'employees_code_key', expression: 'area > 0' },
+					],
+				},
+			},
+			{
+				kind: 'add_unique_constraint',
+				options: {
+					uniqueConstraints: [
+						{ name: 'employees_code_key', columns: ['id', 'area'] },
+					],
+				},
+			},
+			{
+				kind: 'create_index',
+				options: {
+					indexes: [{ name: 'employees_code_key', columns: ['area'] }],
+				},
+			},
+		])(
+			'refuses a new unique column before $kind of its computed name',
+			({ kind, options }) => {
+				const area = [makeCol({ name: 'id' }), makeCol({ name: 'area' })];
+				const departments = makeTable({
+					name: 'departments',
+					columns: [makeCol({ name: 'id' })],
+					primaryKey: 'id',
+					primaryKeyName: 'departments_pkey',
+				});
+				const desired = (code: ColumnIR[]) =>
+					physical(
+						employees({ columns: [...area, ...code], ...options }),
+						makeTable({
+							name: 'departments',
+							columns: [makeCol({ name: 'id' })],
+							primaryKey: 'id',
+						}),
+					);
+				const live = catalogue(employees({ columns: area }), departments);
+				expect(
+					comparePhysicalSchemata(desired([]), live).changes.map(
+						(change) => change.kind,
+					),
+				).toContain(kind);
+				expect(() =>
+					comparePhysicalSchemata(desired([unique('code')]), live),
+				).toThrow('"employees_code_key" is claimed by column-UNIQUE');
+			},
+		);
+
+		it('keeps the constraints of a table that gets another address', () => {
+			const options = {
+				primaryKey: 'id',
+				uniqueConstraints: named('pk_employees'),
+			};
+			const desired = physical({
+				...employees(options),
+				readdress: { from: { name: 'staff' }, to: { name: 'employees' } },
+			});
+			expect(
+				comparePhysicalSchemata(
+					desired,
+					catalogue({
+						...employees(options),
+						name: 'staff',
+						primaryKeyName: 'staff_pkey',
+					}),
+				).changes.map(({ kind }) => kind),
+			).toEqual(['readdress_table']);
+		});
+
+		it('names the schema of a relation that has a computed name', () => {
+			expect(() =>
+				generateDDL(
+					physical(
+						employees({
+							primaryKey: 'id',
+							indexes: [{ name: 'pk_employees', columns: ['area'] }],
+						}),
+					),
+				),
+			).toThrow(
+				'PostgreSQL physical name collision in pg_class schema "app": "pk_employees" is claimed by primary-key index employees and declared index employees.pk_employees',
+			);
 		});
 
 		it('accepts a new table whose index has the name computed for an existing one', () => {

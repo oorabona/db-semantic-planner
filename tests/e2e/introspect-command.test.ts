@@ -3239,19 +3239,22 @@ void dbSchema.tables.parents.child;
 				{ adapter, source }: Awaited<ReturnType<typeof database>>,
 				model: ModelIR,
 				dbCasing: Casing,
-			) =>
-				generateMigrationSQL(
-					await comparePgDatabaseSchema(
-						adapter,
-						createPgPhysicalModel({
-							mode: 'logical',
-							model,
-							schema: source,
-							dbCasing,
-						}),
-						{ ignoreUnmanagedExtensions: true },
-					),
+			) => {
+				const diff = await comparePgDatabaseSchema(
+					adapter,
+					createPgPhysicalModel({
+						mode: 'logical',
+						model,
+						schema: source,
+						dbCasing,
+					}),
+					{ ignoreUnmanagedExtensions: true },
 				);
+				const sql = generateMigrationSQL(diff);
+				// A diagnostic renders no SQL.
+				expect(diff.changes).toHaveLength(sql.length);
+				return sql;
+			};
 			const LOOKUP = [
 				'CREATE INDEX "idx_employees_department_id" ON "$S"."employees" ("department_id");',
 			];
@@ -3272,12 +3275,14 @@ void dbSchema.tables.parents.child;
 						holder: 'a foreign key with the name of the primary key',
 						sql: `CREATE TABLE $S.departments (id integer PRIMARY KEY);
 							CREATE TABLE $S.employees (id integer PRIMARY KEY, department_id integer CONSTRAINT pk_employees REFERENCES $S.departments);`,
+						foreignKey: 'pk_employees',
 						changes: LOOKUP,
 					},
 					{
 						holder: 'a foreign key with the name of a column constraint',
 						sql: `CREATE TABLE $S.departments (id integer PRIMARY KEY);
 							CREATE TABLE $S.employees (id integer PRIMARY KEY, code integer CONSTRAINT c_uq UNIQUE, department_id integer CONSTRAINT employees_code_key REFERENCES $S.departments);`,
+						foreignKey: 'employees_code_key',
 						changes: LOOKUP,
 					},
 					{
@@ -3310,13 +3315,14 @@ void dbSchema.tables.parents.child;
 					(['snake_case', 'preserve'] as const).map((casing) => ({
 						changes: [] as string[],
 						unique: undefined as string[] | undefined,
+						foreignKey: undefined as string | undefined,
 						...row,
 						casing,
 					})),
 				),
 			)(
 				'reads and compares $holder with $casing',
-				async ({ sql, unique, changes, casing }) => {
+				async ({ sql, unique, foreignKey, changes, casing }) => {
 					const db = await database(sql, casing);
 					const print = vi
 						.spyOn(console, 'log')
@@ -3329,13 +3335,20 @@ void dbSchema.tables.parents.child;
 								.getTable('employees')
 								?.uniqueConstraints?.map(({ name }) => name),
 						).toEqual(unique);
+						expect(
+							model
+								.getTable('employees')
+								?.foreignKeys.map(
+									(fk) => readForeignKeyName(fk)?.name ?? fk.name,
+								),
+						).toEqual(foreignKey === undefined ? [] : [foreignKey]);
 						expect(await compare(db, model, casing)).toEqual(
 							changes.map((sql) => sql.replaceAll('$S', db.source)),
 						);
 					}
 					const printed = print.mock.calls.flat().join('\n');
 					expect(printed).toContain('Introspecting database');
-					expect(printed).not.toContain('left out');
+					expect(printed).not.toMatch(/left out|collision|claimed/);
 				},
 			);
 
@@ -3361,6 +3374,140 @@ void dbSchema.tables.parents.child;
 					},
 				);
 				expect(await compare(db, model, 'snake_case')).toEqual([]);
+			});
+
+			it('refuses to create two objects with one name, with the names of the database', async () => {
+				const create = (sql: string, options: object, extra = {}) => ({
+					sql,
+					model: schema(
+						{
+							userAccounts: {
+								id: { type: 'integer', primaryKey: true },
+								areaCode: { type: 'integer', nullable: true, unique: true },
+								area: { type: 'integer', nullable: true },
+								...extra,
+							},
+						},
+						{ userAccounts: options },
+					).model,
+				});
+				const key = {
+					uniqueConstraints: [
+						{ name: 'pk_user_accounts', columns: ['area', 'id'] },
+					],
+				};
+				const column = 'user_accounts_area_code_key';
+				const named = {
+					uniqueConstraints: [{ name: column, columns: ['area', 'id'] }],
+				};
+				const check = {
+					checkConstraints: [{ name: column, expression: 'area > 0' }],
+				};
+				const index = { indexes: [{ name: column, columns: ['area'] }] };
+				const without = `CREATE TABLE $S.user_accounts (id integer PRIMARY KEY, area integer)`;
+				for (const { sql, model, claimed } of [
+					{ ...create('SELECT 1', key), claimed: 'primary key userAccounts' },
+					{
+						...create('SELECT 1', named),
+						claimed: 'column-UNIQUE userAccounts.areaCode',
+					},
+					{
+						...create(
+							'CREATE TABLE $S.user_accounts (id integer NOT NULL, area_code integer CONSTRAINT c_uq UNIQUE, area integer, CONSTRAINT pk_user_accounts UNIQUE (area, id))',
+							key,
+						),
+						claimed: 'primary key userAccounts',
+					},
+					{
+						...create(
+							`CREATE TABLE $S.user_accounts (id integer PRIMARY KEY, area_code integer, area integer, CONSTRAINT ${column} UNIQUE (area, id))`,
+							named,
+						),
+						claimed: 'column-UNIQUE userAccounts.areaCode',
+					},
+					// A new column takes the name before the declared object is created.
+					...[named, check, index].map((options) => ({
+						...create(without, options),
+						claimed: 'column-UNIQUE',
+					})),
+				]) {
+					const db = await database(sql);
+					await expect(compare(db, model, 'snake_case')).rejects.toThrow(
+						`is claimed by ${claimed}`,
+					);
+				}
+				for (const existing of [
+					`, CONSTRAINT ${column} CHECK (area > 0)`,
+					`); CREATE INDEX ${column} ON $S.user_accounts (area`,
+				]) {
+					const db = await database(without.replace(/\)$/, `${existing})`));
+					const { model } = create(
+						'',
+						existing.includes('CHECK') ? check : index,
+					);
+					const statements = await compare(db, model, 'snake_case');
+					expect(statements).toEqual([
+						`ALTER TABLE "${db.source}"."user_accounts" ADD COLUMN "area_code" INTEGER UNIQUE;`,
+					]);
+					await db.pool.query(statements[0]!);
+					expect(await compare(db, model, 'snake_case')).toEqual([]);
+				}
+			});
+
+			it('takes no computed name in ON CONFLICT that two objects can have', async () => {
+				const long = 'c'.repeat(50);
+				const { pool, source, read, connect } = await database(
+					`CREATE TABLE $S.employees (id integer PRIMARY KEY, ${long}_aaaaaaa1 integer UNIQUE, ${long}_aaaaaaa2 integer UNIQUE, note text);
+					CREATE TABLE $S.badges (id integer PRIMARY KEY, area_code integer UNIQUE);
+					CREATE TABLE $S.badges_area (id integer PRIMARY KEY, code integer UNIQUE);
+					INSERT INTO $S.employees VALUES (1, 10, 20, 'a'), (2, 11, 21, 'b');`,
+					'preserve',
+				);
+				const orm = connect((await read()).model);
+				const row = {
+					id: 3,
+					[`${long}_aaaaaaa1`]: 10,
+					[`${long}_aaaaaaa2`]: 21,
+					note: 'c',
+				};
+				for (const column of [1, 2])
+					await expect(
+						orm
+							.upsert('employees')
+							.values([row] as never)
+							.onConflictConstraint(`employees_${long}_aaaaaaa${column}_key`)
+							.doUpdate({ note: 'wrong' })
+							.execute(),
+					).rejects.toThrow('is absent from the physical model');
+				expect(
+					(
+						await pool.query(
+							`SELECT id, note FROM "${source}".employees ORDER BY id`,
+						)
+					).rows,
+				).toEqual([
+					{ id: 1, note: 'a' },
+					{ id: 2, note: 'b' },
+				]);
+				for (const [table, column] of [
+					['badges', 'area_code'],
+					['badges_area', 'code'],
+				] as const) {
+					const upsert = () =>
+						orm.upsert(table).values([{ id: 1, [column]: 1 }] as never);
+					expect(() =>
+						upsert()
+							.onConflictConstraint('badges_area_code_key')
+							.doNothing()
+							.dump(),
+					).toThrow('is absent from the physical model');
+					expect(
+						upsert()
+							.onConflict([column] as never)
+							.doNothing()
+							.dump().sql,
+					).toContain(`ON CONFLICT (${column}) DO NOTHING`);
+				}
 			});
 
 			it('migrates a database that has both names, and creates no table that needs both', async () => {
@@ -5130,6 +5277,9 @@ void dbSchema.tables.parents.child;
 					outcome: 'not-executable',
 					plan: { proveKind: 'no-drift' },
 				});
+				expect((await run(fixture, 'apply', source)).output).toContain(
+					'Database already matches the target',
+				);
 				expect(await definitions(fixture.schema)).toEqual(before);
 			},
 			120_000,
@@ -5226,6 +5376,14 @@ void dbSchema.tables.parents.child;
 			);
 			const indexed = "indexes: [{ name: 'pk_employees', columns: ['area'] }]";
 			await run(fixture, 'apply', employees(indexed, legacy));
+			expect(
+				(
+					await fixture.pool.query(
+						'SELECT tablename FROM pg_indexes WHERE schemaname = $1 AND indexname = $2',
+						[fixture.schema, 'pk_employees'],
+					)
+				).rows,
+			).toEqual([{ tablename: 'employees' }]);
 			const replaced = await run(
 				fixture,
 				'apply',
