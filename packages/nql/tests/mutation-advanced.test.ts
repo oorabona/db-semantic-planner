@@ -570,7 +570,7 @@ describe('F16: Mutation bind with RETURNING', () => {
 				"insert into users set name = 'Alice' | bind newUser\nusers | select id",
 			),
 		).toThrowError(
-			"Compile error: statement 1 of 2 binds 'newUser' but produces no referenceable result — a mutation used as a binding must include a `returning` clause.",
+			"Compile error: statement 1 of 2 binds 'newUser' but returns no rows. Add '| select <columns>' before '| bind newUser'.",
 		);
 	});
 

@@ -521,6 +521,7 @@ export class NqlCompiler {
 			pseudoColumnKeywords,
 			recursiveKeywords,
 			validator,
+			namedQueries: new Map(),
 			bindingOutputColumns: new Map(),
 			bindingRelationFilters: new Map(),
 			params: {},
@@ -551,6 +552,7 @@ export class NqlCompiler {
 			return this.compileProgram(program);
 		} finally {
 			this.ctx.params = {};
+			this.ctx.namedQueries = new Map();
 			this.ctx.bindingOutputColumns.clear();
 			this.ctx.bindingRelationFilters.clear();
 			this.ctx.lastMutationReturningItems = undefined;
@@ -585,9 +587,9 @@ export class NqlCompiler {
 
 		// Multi-statement: build bindings map, resolve references
 		const bindings = new Map<string, QueryIntent>();
+		this.ctx.namedQueries = bindings;
 		const bindingOutputSchemas = new Map<string, NqlBindingOutputSchema>();
 		const mutationBindings = new Map<string, MutationIntent>();
-		const materializedBindStatements = new Set<number>();
 		const seenBindNames = new Map<string, number>();
 		const nqlProgramSequence: NqlProgramSequenceStepWithDependencies[] = [];
 		const readBindingDefinitions = new Map<string, number>();
@@ -726,7 +728,6 @@ export class NqlCompiler {
 								: 'addVirtualBindingTable'
 						](bindName, outputSchema.columns, outputSchema.relationFilters);
 					}
-					materializedBindStatements.add(i);
 					readBindingDefinitions.set(bindName, i);
 					definedBindingNames.add(bindName);
 					bindingDependencies.set(bindName, [...readBindingReferences]);
@@ -759,12 +760,22 @@ export class NqlCompiler {
 							outputSchema.relationFilters,
 						);
 					}
-					materializedBindStatements.add(i);
 					definedBindingNames.add(bindName);
 					bindingDependencies.set(bindName, []);
 				}
 				// Note: set operations cannot currently be bound as CTE sources
 				// Note: mutations without RETURNING cannot be bound (no output to reference)
+				if (
+					!definedBindingNames.has(bindName) &&
+					i < program.statements.length - 1
+				)
+					throw new Error(
+						`statement ${i + 1} of ${program.statements.length} binds '${bindName}' ${
+							lastResult.setOperation
+								? 'to a set operation, which later statements cannot read.'
+								: `but returns no rows. Add '| select <columns>' before '| bind ${bindName}'.`
+						}`,
+					);
 			}
 			const sequenceStep = programSequenceStepFromResult(
 				lastResult,
@@ -775,15 +786,6 @@ export class NqlCompiler {
 			);
 			if (sequenceStep !== undefined) {
 				nqlProgramSequence.push(sequenceStep);
-			}
-		}
-
-		for (let i = 0; i < program.statements.length - 1; i++) {
-			const bindName = extractBindName(program.statements[i]!);
-			if (bindName && !materializedBindStatements.has(i)) {
-				throw new Error(
-					`statement ${i + 1} of ${program.statements.length} binds '${bindName}' but produces no referenceable result — a mutation used as a binding must include a \`returning\` clause.`,
-				);
 			}
 		}
 
