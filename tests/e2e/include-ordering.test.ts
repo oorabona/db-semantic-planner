@@ -65,7 +65,7 @@ describe('include json_agg ordering', () => {
 });
 
 describe('distinct() on a query that reads related rows (#2117)', () => {
-	const ids = [961_001, 961_002, 961_003, 961_004, 961_005];
+	const ids = [961_001, 961_002, 961_003, 961_004, 961_005, 961_006];
 	const blog = async () =>
 		createOrm({
 			model: blogModel,
@@ -79,7 +79,8 @@ describe('distinct() on a query that reads related rows (#2117)', () => {
 			VALUES
 				(961001, 'Ana', 'd1@example.com'), (961002, 'Ana', 'd2@example.com'),
 				(961003, 'Ana', 'd3@example.com'),
-				(961004, 'Bo', 'd4@example.com'), (961005, 'Bo', 'd5@example.com')
+				(961004, 'Bo', 'd4@example.com'), (961005, 'Bo', 'd5@example.com'),
+				(961006, 'Cy', 'd6@example.com')
 		`.execute(pool);
 		await sql`
 			INSERT INTO ${sql.ref(SCHEMA)}.posts
@@ -88,6 +89,10 @@ describe('distinct() on a query that reads related rows (#2117)', () => {
 				(961101, 'First', '', 961001, true, NOW()),
 				(961102, 'First', '', 961002, true, NOW()),
 				(961103, 'Other', '', 961003, true, NOW())
+		`.execute(pool);
+		await sql`
+			INSERT INTO ${sql.ref(SCHEMA)}.comments (id, post_id, author_name, content)
+			VALUES (961201, 961103, 'Dee', 'Read twice')
 		`.execute(pool);
 	});
 
@@ -110,6 +115,7 @@ describe('distinct() on a query that reads related rows (#2117)', () => {
 			[961_003, [961_103]],
 			[961_004, []],
 			[961_005, []],
+			[961_006, []],
 		]);
 	});
 
@@ -135,8 +141,9 @@ describe('distinct() on a query that reads related rows (#2117)', () => {
 			['Ana', [961_102]],
 			['Ana', [961_103]],
 			['Bo', []],
+			['Cy', []],
 		]);
-		expect(page.pagination.total).toBe(4);
+		expect(page.pagination.total).toBe(5);
 	});
 
 	it('merges the authors whose related values are equal', async () => {
@@ -180,14 +187,23 @@ describe('distinct() on a query that reads related rows (#2117)', () => {
 		expect(
 			await posts.include('author').include('comments').all(),
 		).toMatchObject([
-			{ title: 'Other', author: { name: 'Ana' }, comments: [] },
+			{
+				title: 'Other',
+				author: { name: 'Ana' },
+				comments: [{ id: 961_201, content: 'Read twice' }],
+			},
 		]);
 		expect(
 			await posts
 				.include('author')
 				.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
 				.all(),
-		).toMatchObject([{ title: 'Other', author: { id: 961_003, name: 'Ana' } }]);
+		).toMatchObject([
+			{
+				title: 'Other',
+				author: { id: 961_003, name: 'Ana', email: 'd3@example.com' },
+			},
+		]);
 	});
 
 	it('reads a list and a single value from an NQL binding', async () => {

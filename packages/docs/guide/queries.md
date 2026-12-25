@@ -378,7 +378,7 @@ if (
 }
 ```
 
-`.distinct()` compares the values that the SQL query returns for a row. The list of related rows that `.include()` reads by default is one of them, and is then read as `jsonb`. Two root rows are merged only when their lists are equal as well: select the key to keep them apart. A value of type `json` has no equality in PostgreSQL, which refuses it under `.distinct()`: declare the column `jsonb`, or leave it out.
+`.distinct()` compares the values that the SQL query returns for a row. A list of related rows is one of them, whether `.include()` reads it by default or an NQL query selects it. PostgreSQL has no equality for the type `json`, so the list is then read as `jsonb`: two root rows are merged only when their lists are equal as well, and a value in the list is the one that `jsonb` keeps, without the order of the keys of an object. Select the key to keep the root rows apart. PostgreSQL refuses a selected column of type `json` under `.distinct()`: declare the column `jsonb`, or leave it out.
 
 ---
 
