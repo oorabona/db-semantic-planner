@@ -7,6 +7,7 @@ import {
 	invisibleQualifierMessage,
 	severalBranchesMessage,
 } from '@dbsp/core/internal';
+import type { ModelIR } from '@dbsp/types';
 import type { RelationBinding } from './binding-registry.js';
 import { identifierText } from './sql-identifier.js';
 
@@ -19,6 +20,8 @@ export interface StatementRange {
 	readonly included?: true;
 	/** In an enclosing query: its alias in that FROM, or its table without one. */
 	readonly emittedAs?: string;
+	/** The model that declares the range, when it belongs to an enclosing query. */
+	readonly model?: ModelIR | undefined;
 }
 
 const aliasOf = (range: StatementRange): string =>
@@ -215,6 +218,7 @@ export class StatementRanges {
 	): {
 		readonly binding: RelationBinding | undefined;
 		readonly column: string;
+		readonly model?: ModelIR | undefined;
 	} {
 		const own = this.split(name);
 		if (own.qualifier === undefined)
@@ -224,8 +228,11 @@ export class StatementRanges {
 		const isPath = (binding: RelationBinding, column: string) =>
 			column.includes('.') && binding.kind === 'declared-table';
 		const local = this.find(own.qualifier);
-		let first = local && { binding: local.binding, column: own.column };
-		if (first && !isPath(first.binding, first.column)) return first;
+		let first: ReturnType<StatementRanges['read']> | undefined = local && {
+			binding: local.binding,
+			column: own.column,
+		};
+		if (first && !isPath(local!.binding, own.column)) return first;
 		for (const lookup of [
 			(statement: StatementRanges, qualifier: string) =>
 				statement.ranges.find(
@@ -238,10 +245,11 @@ export class StatementRanges {
 		])
 			for (const statement of enclosing) {
 				const { qualifier, column } = statement.split(name);
-				const binding = lookup(statement, qualifier!)?.binding;
-				if (!binding) continue;
-				if (!isPath(binding, column)) return { binding, column };
-				first ??= { binding, column };
+				const range = lookup(statement, qualifier!);
+				if (!range) continue;
+				const { binding, model } = range;
+				if (!isPath(binding, column)) return { binding, column, model };
+				first ??= { binding, column, model };
 			}
 		if (first) return first;
 		throw new Error(

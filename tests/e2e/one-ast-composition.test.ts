@@ -189,11 +189,11 @@ it('reads the column types of the model that issued a nested query (#2044)', asy
 		await client.query(`
 			CREATE TYPE pg_temp.nq_price AS (n int4, amount numeric);
 			CREATE TYPE pg_temp.nq_rounded AS (n int4, amount numeric(3,0));
-			CREATE TEMP TABLE nq_docs (id integer PRIMARY KEY);
+			CREATE TEMP TABLE nq_docs (id integer PRIMARY KEY, tags text[]);
 			CREATE TEMP TABLE nq_notes (
 				id integer PRIMARY KEY, doc_id integer, span int4range, price pg_temp.nq_price
 			);
-			INSERT INTO nq_docs VALUES (1), (2), (3);
+			INSERT INTO nq_docs VALUES (1, ARRAY['blue', NULL]), (2, ARRAY['red']), (3, NULL);
 			INSERT INTO nq_notes VALUES
 				(1, 1, '[1,5)', '(7,1.4)'), (2, 2, '[8,9)', '(7,1)'), (3, 3, NULL, NULL);
 		`);
@@ -225,20 +225,67 @@ it('reads the column types of the model that issued a nested query (#2044)', asy
 			correlated().where(rangeOverlaps('span', { lower: 1, upper: 3 }));
 		for (const read of [
 			(where: WhereIntent) =>
-				lacking.select('nq_docs').where(where).orderBy('id').all(),
+				lacking
+					.select('nq_docs')
+					.columns(['id'])
+					.where(where)
+					.orderBy('id')
+					.all(),
 			(where: WhereIntent) =>
-				differing.select('nq_docs').where(where).orderBy('id').all(),
+				differing
+					.select('nq_docs')
+					.columns(['id'])
+					.where(where)
+					.orderBy('id')
+					.all(),
 		]) {
 			expect(await read(existsSubquery(overlapping()))).toStrictEqual([
 				{ id: 1 },
 			]);
 			expect(await read(existsSubquery(priced()))).toStrictEqual([{ id: 1 }]);
 		}
+		// 'blue' is no integer: a cast to the type of the inner model would fail.
+		const tagged = (dbType: 'text[]' | 'int4[]') => ({
+			id,
+			tags: { type: 'text', dbType } as const,
+		});
+		const inner = createOrm({
+			schema: schema({
+				nq_docs: tagged('int4[]'),
+				nq_notes: notes('int4range', 'pg_temp.nq_price'),
+			}),
+			adapter,
+		});
+		const same = op('=', exprRef('nq_docs.tags'), param(['blue', null]));
+		expect(
+			await createOrm({
+				schema: schema({ nq_docs: tagged('text[]') }),
+				adapter,
+			})
+				.select('nq_docs')
+				.columns([
+					'id',
+					inner
+						.select('nq_notes')
+						.columns([same.as('v')])
+						.where(eq('id', 1))
+						.asExpr('found'),
+				])
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([
+			{ id: 1, found: true },
+			{ id: 2, found: false },
+			{ id: 3, found: null },
+		]);
 	} finally {
-		await client.query(
-			'DROP TABLE IF EXISTS pg_temp.nq_docs, pg_temp.nq_notes; DROP TYPE IF EXISTS pg_temp.nq_price, pg_temp.nq_rounded',
-		);
-		client.release();
+		try {
+			await client.query(
+				'DROP TABLE IF EXISTS pg_temp.nq_docs, pg_temp.nq_notes; DROP TYPE IF EXISTS pg_temp.nq_price, pg_temp.nq_rounded',
+			);
+		} finally {
+			client.release();
+		}
 	}
 });
 
@@ -2169,7 +2216,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			});
 		});
 
-		it('compares an enum that only the issuing model declares', async () => {
+		it('compares an enum with the declaration of the issuing model', async () => {
 			await withBorrowed(async (client, adapter) => {
 				await client.query(`
 					CREATE TYPE ${SCHEMA}.stage AS ENUM ('ready', 'deleted');
@@ -2186,6 +2233,12 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							'stage',
 							{ schema: SCHEMA, name: 'stage', values: ['ready', 'deleted'] },
 						],
+					]),
+				});
+				const containing = schema(tables);
+				Object.assign(containing.model, {
+					enums: new Map([
+						['stage', { schema: 'other', name: 'stage', values: ['ready'] }],
 					]),
 				});
 				const issuer = createOrm({
@@ -2208,7 +2261,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							select: { type: 'fields', fields: ['id'] },
 						},
 					},
-					{ model: schema(tables).model, schemaName: SCHEMA },
+					{ model: containing.model, schemaName: SCHEMA },
 				);
 				expect(compiled.sql).toBe(
 					'WITH early AS (SELECT jobs.id FROM one_ast_composition_e2e.jobs WHERE jobs.stage = $1) SELECT early.id FROM early',

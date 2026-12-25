@@ -6,7 +6,10 @@ import { lowerResolvedIncludes } from './resolved-include-decisions.js';
  * @internal
  */
 
-import { countDistinctRelationPathsByName } from '@dbsp/core/internal';
+import {
+	countDistinctRelationPathsByName,
+	getOuterOperandModel,
+} from '@dbsp/core/internal';
 import type {
 	BatchValuesJoinPayload,
 	CompiledQuery,
@@ -1568,6 +1571,7 @@ export function nestedSelectCompiler(
 							...named.get(enclosing.alias),
 							binding,
 							emittedAs: enclosing.alias,
+							model: getOuterOperandModel(enclosing),
 						};
 					}),
 				),

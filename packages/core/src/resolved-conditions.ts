@@ -1095,6 +1095,9 @@ export function resolveConditionContext(
 			(scope) => writtenQualifiers.get(scope) ?? new Map(),
 		);
 		const relations = scopes.map((scope) => relationsOf.get(scope));
+		// The body can come from another schema: each range keeps its own.
+		for (const range of scopes.flat())
+			registerOuterOperandModel(range, modelFor(range));
 		const select = planNestedSelect(
 			query,
 			bodyModel,
