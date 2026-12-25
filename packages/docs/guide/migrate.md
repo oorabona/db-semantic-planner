@@ -312,8 +312,15 @@ adopted or not managed by dbsp follows its own rules above.
   ORDER BY 1, 2;
   ```
 
-- **Foreign key that is not a change.** Converge ignores a foreign key whose name in the database is not
-  the declared one, and a temporal foreign key (`PERIOD`) that the model does not declare.
+- **Foreign key whose name is taken.** When another constraint of the table has the declared name of a
+  foreign key to add, the call is refused `unsupported-change` and changes nothing. Rename or remove that
+  constraint, then run the call again.
+- **Foreign key that could be several.** When several foreign keys have the columns and the reference of the
+  declared one, none has its name and they differ, the call is refused `unsupported-change` too, or
+  `adoption-refused` when it adopts the table. Rename the right one to the declared name.
+- **Foreign key that is not a change.** Converge ignores the name of a foreign key that is not the
+  declared one, and applies or refuses its other differences as usual. `dbsp verify`
+  [reports the name](/guide/schema-versioning#keys-and-foreign-keys). It also ignores a temporal foreign key (`PERIOD`) that the model does not declare.
 - **Order.** Steps keep their order otherwise, so a plan without such a dependency is unchanged.
 
 ### Index records and removals
@@ -581,6 +588,40 @@ claims it, can still refuse that apply. A literal or a type with a required `mod
 `PgMigrateCheckResult`. An options value typed as `MigratePgOptions` yields the union of the check and apply results.
 [ADR 0008](https://github.com/oorabona/db-semantic-planner/blob/main/docs/adr/0008-convergence-program.md)
 records the decision.
+
+### What a check costs
+
+PostgreSQL itself renders the CHECKs, the defaults and the predicates of partial indexes before they
+are compared. The expressions of all tables are sent together, so on an up-to-date schema the number
+of queries of this comparison depends on the kinds of expressions the schema holds, not on the number
+of tables. Planning an apply and comparing with `dbsp verify` work the same way. The reads of the
+ledger that follow still take about eight queries per table.
+
+The comparison sends more queries when:
+
+- **PostgreSQL refuses an expression.** Each check then sends up to four more queries per table for
+  each of the two rounds of expressions, and compares the table with the refused expression one
+  expression at a time. For a CHECK, the warning `Could not canonicalize …` names the table and the
+  constraint to correct. For a default or an index predicate of the model, the comparison fails. The
+  message does not name the expression: read the `table` and `column` fields of the error for a
+  default, and its `rejectedPredicates` field for a predicate. `dbsp verify` prints the message only.
+  When PostgreSQL accepts an expression but refuses to read its own text a second time, the
+  comparison goes on and can report a difference.
+- **The role may not create temporary tables.** Nothing is sent together, and the warnings and
+  refusals are the usual ones. The same holds for a session with `standard_conforming_strings` off
+  when the database has a partial index and the model declares none.
+- **There is work to do.** Differences, objects without a ledger record and application steps have
+  queries of their own. The first check of a schema you adopt is therefore slower than the next ones.
+
+If PostgreSQL stops the comparison for another reason, such as a timeout or a cancellation, the call
+fails at once. When the expressions were sent together, the error says how many expression texts were
+to be read, not which one was running.
+
+An event trigger sees this work. `TimeZone`, `DateStyle`, `IntervalStyle`, `search_path` and
+`standard_conforming_strings` are put back after each statement on a temporary table. A trigger that
+changes another setting can change what is compared, and one that reads the text of the running query,
+with `current_query()` for example, sees many statements at once. So does one that looks at the other
+temporary tables and views: they are not created in the same order as one expression at a time.
 
 ## Application steps
 
